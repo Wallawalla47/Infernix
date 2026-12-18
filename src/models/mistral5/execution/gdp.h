@@ -1,0 +1,39 @@
+#pragma once
+
+#include "core/device.h"
+#include "core/gdn_replay_records.h"
+#include "infernix/ops/linear.h"
+
+namespace infernix::models::mistral5 {
+
+struct GdpOperands {
+    Weight input, gates, output; // QKVZ, decay/beta, Wo
+    Tensor taps;                 // [16896,4] in tap-major storage
+    Tensor a_log, dt_bias;       // FP32 [24]
+    Tensor norm;                 // BF16 [64,24]
+    float eps;
+    ops::LinearPolicy policy = ops::LinearPolicy::A16Only;
+};
+
+struct GdpState {
+    Tensor history;   // BF16 [16896,3,slots]
+    Tensor recurrent; // FP32 [128,64,24,slots]
+};
+
+[[nodiscard]] std::size_t gdp_workspace_bytes(const GdpOperands& p, int columns);
+
+// One sequence, explicit states (may be the same). State views name one slot.
+void gdp_sequence(const GdpOperands& p, const Tensor& x, const GdpState& initial, GdpState& final_state,
+                  Tensor& out, WorkspaceArena& work, DeviceExecutionView device);
+
+// One column per independent row. Destinations are distinct and never
+// another row's source. Each row may update its own slot in place.
+void gdp_decode(const GdpOperands& p, const Tensor& x, GdpState& pool, const Tensor& sources,
+                const Tensor& destinations, Tensor& out, WorkspaceArena& work, DeviceExecutionView device);
+
+// Speculative chain: the pool remains read-only. The convolution's
+// projected inputs go directly into the replay record's history plane.
+void gdp_verify(const GdpOperands& p, const Tensor& x, const GdpState& pool, const Tensor& sources,
+                GdnReplayRecordLayer records, Tensor& out, WorkspaceArena& work, DeviceExecutionView device);
+
+} // namespace infernix::models::mistral5

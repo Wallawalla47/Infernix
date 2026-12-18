@@ -241,6 +241,11 @@ TextConfig parse_text_config(const Json& config) {
     out.norm_eps                = positive(params, "norm_eps");
     out.relu2_clamp             = positive(params, "squared_relu_tanh_clamp_scale");
     out.residual_streams        = size(params, "residual.wide_residual.num_residuals");
+    const auto& forget = require(params, "residual.wide_residual.retention.max_forget");
+    if (!forget.is_number() || !(forget.get<double>() >= 0 && forget.get<double>() <= 1)) {
+        refuse("residual.wide_residual.retention.max_forget must be in [0,1]");
+    }
+    out.max_forget = forget.get<float>();
     if (out.hidden % 32 != 0) { refuse("dim must be a multiple of 32"); }
     out.gdp = {.qk_heads    = size(params, "gdp.n_qk_heads"),
                .v_heads     = size(params, "gdp.n_v_heads"),

@@ -71,6 +71,7 @@ struct TextConfig {
     float norm_eps                        = 0;
     float relu2_clamp                     = 0; // squared_relu_tanh_clamp_scale
     std::uint32_t residual_streams        = 0; // wide_residual.num_residuals
+    float max_forget                      = 0; // wide_residual.retention.max_forget
     GdpConfig gdp;
     SparseMqaConfig mqa;
     MoeConfig moe;

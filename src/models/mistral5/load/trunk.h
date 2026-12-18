@@ -1,0 +1,64 @@
+#pragma once
+
+#include "models/mistral5/load/ffn.h"
+#include "models/mistral5/load/gdp.h"
+#include "models/mistral5/load/latent.h"
+#include "models/mistral5/load/sparse_mqa.h"
+#include "models/mistral5/load/wide.h"
+
+#include <variant>
+
+namespace infernix::models::mistral5 {
+
+struct LayerBinding {
+    WideBlockBinding wide;
+    std::variant<GdpBinding, SparseMqaBinding> mixer;
+    std::optional<FfnBinding> ffn;
+    std::optional<LatentBinding> latent;
+    std::optional<artifact::ObjectHandle> bank;
+};
+
+struct TrunkPlan {
+    TextConfig config;
+    artifact::MaterializationPlan direct;
+    LoadMatrixPlan converted;
+    std::vector<GdpConstants> constants;
+    std::vector<LayerBinding> layers;
+    artifact::ParameterReference embedding;
+    artifact::ObjectHandle head;
+    WideReadBinding readout;
+
+    [[nodiscard]] std::size_t constant_bytes() const;
+    [[nodiscard]] std::size_t device_bytes() const;
+};
+
+struct LayerParameters {
+    WideBlock wide;
+    std::variant<GdpOperands, SparseMqaOperands> mixer;
+    std::optional<FfnOperands> ffn;
+    std::optional<LatentOperands> latent;
+    std::optional<ExpertBankPlanes> bank;
+};
+
+// Native operands borrow only from this instance's model allocations.
+// No Program state or residency tables are shared between executions.
+struct TextTrunk {
+    TextConfig config;
+    artifact::MaterializedArtifact backing;
+    LoadedMatrices converted;
+    DeviceBuffer constants;
+    std::unique_ptr<AddressReservation> reservation;
+    std::vector<LayerParameters> layers;
+    Weight embedding, head;
+    WideRead readout;
+    const std::uint16_t* expert_activation = nullptr;
+};
+
+[[nodiscard]] TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set);
+
+// A null device prepares the same native views without CUDA or reading
+// the matrix/embedding/bank payloads. The plan belongs to reader.
+[[nodiscard]] TextTrunk load_trunk(const artifact::Reader& reader, TrunkPlan&& plan, DeviceContext* device,
+                                   std::stop_token stop = {});
+
+} // namespace infernix::models::mistral5

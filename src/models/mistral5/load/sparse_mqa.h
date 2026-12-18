@@ -1,13 +1,11 @@
 #pragma once
 
 #include "models/mistral5/execution/sparse_mqa.h"
-#include "models/q8_weights.h"
+#include "models/mistral5/load/projection.h"
 
 #include <optional>
 
 namespace infernix::models::mistral5 {
-
-enum class WeightSet { Default, Served, Exact };
 
 // Logical declarations can be collected for all blocks before either
 // backing allocation. A null block index names the MTP component.

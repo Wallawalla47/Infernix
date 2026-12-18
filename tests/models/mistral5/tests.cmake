@@ -63,3 +63,28 @@ infernix_add_test(infernix_mistral5_sparse_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sparse_real.cpp"
   LIBRARIES infernix_model_runtime infernix::json)
 set_tests_properties(infernix_mistral5_sparse_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
+infernix_add_test(infernix_mistral5_gdp_real_test GPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gdp_real.cpp"
+  LIBRARIES infernix_model_runtime infernix::json)
+set_tests_properties(infernix_mistral5_gdp_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
+infernix_add_test(infernix_mistral5_ffn_real_test GPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ffn_real.cpp"
+  LIBRARIES infernix_model_runtime infernix::json)
+set_tests_properties(infernix_mistral5_ffn_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
+infernix_add_test(infernix_mistral5_prefix_real_test GPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefix_real.cpp"
+  LIBRARIES infernix_model_runtime infernix::json)
+set_tests_properties(infernix_mistral5_prefix_real_test PROPERTIES SKIP_RETURN_CODE 77)
+
+infernix_add_test(infernix_mistral5_latent_test GPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_latent.cpp"
+  LIBRARIES infernix_model_runtime infernix::json)
+set_tests_properties(infernix_mistral5_latent_test PROPERTIES SKIP_RETURN_CODE 77)
+
+infernix_add_test(infernix_mistral5_trunk_real_test GPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_trunk_real.cpp"
+  LIBRARIES infernix_model_runtime infernix::json)
+set_tests_properties(infernix_mistral5_trunk_real_test PROPERTIES SKIP_RETURN_CODE 77)

@@ -85,7 +85,7 @@ int main() {
         const auto count = [&](char ch) { return static_cast<std::uint32_t>(std::count(pattern.begin(), pattern.end(), ch)); };
         check(c.hidden == 3072 && c.vocab_size == 262144 && c.pattern_positions == 72 && c.dense_intermediate == 12288 &&
                   c.max_position_embeddings == 1048576 && c.norm_eps == 1e-5F && c.relu2_clamp == 16.0F &&
-                  c.residual_streams == 3 && c.mtp_depth == 3,
+                  c.residual_streams == 3 && c.max_forget == 0.1F && c.mtp_depth == 3,
               "the model's sizes");
         check(c.gdp.qk_heads == 24 && c.gdp.v_heads == 24 && c.gdp.qk_head_dim == 128 && c.gdp.v_head_dim == 64 &&
                   c.gdp.conv_kernel == 4 && c.gdp.householder == 3,
@@ -189,6 +189,8 @@ int main() {
              "gdp.num_householder must be a positive integer"},
             {"no residual stream", [](Json& p) { p["residual"]["wide_residual"]["num_residuals"] = 0; },
              "residual.wide_residual.num_residuals must be a positive integer"},
+            {"overlarge forget", [](Json& p) { p["residual"]["wide_residual"]["retention"]["max_forget"] = 1.1; },
+             "residual.wide_residual.retention.max_forget must be in [0,1]"},
             {"dim not a multiple of 32", [](Json& p) { p["dim"] = 3000; }, "dim must be a multiple of 32"},
             {"top-k above the experts", [](Json& p) { p["moe"]["num_experts_per_tok"] = 513; },
              "moe.num_experts_per_tok exceeds moe.num_experts"},

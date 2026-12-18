@@ -1,0 +1,43 @@
+#pragma once
+
+#include "models/mistral5/load/trunk.h"
+
+#include <span>
+
+namespace infernix::models::mistral5 {
+
+// Program-owned fork/join events. Both streams use independent scratch.
+// The caller drains both on submission failure before recycling buffers.
+struct ExpertStream {
+    cudaStream_t stream;
+    CudaCompletionEvent& ready;
+    CudaCompletionEvent& done;
+};
+
+struct TrunkWorkspace {
+    std::size_t main, experts;
+};
+
+// State views in execution order within each kind. A sequence names one
+// in-place GDP slot per layer. A compact decode names the full pools and
+// supplies both selectors. The caller owns the position and append tables.
+struct TrunkCall {
+    std::span<GdpState> recurrent;
+    std::span<SparseMqaCache> attention;
+    std::span<const ops::MoeExpertSource> residency;
+    SparseMqaCall sparse;
+    Tensor source_slots, destination_slots;
+    const GdnReplayRecords* records = nullptr; // verification, source slots only
+    DeviceFault fault;
+};
+
+[[nodiscard]] TrunkWorkspace trunk_workspace_bytes(const TextTrunk& trunk, int max_columns, int max_context,
+                                                    KvCacheStorage storage);
+
+// Unpadded single-sequence or compact decode. States are prospective:
+// commit lengths and publish destination slots only after success.
+// BF16 hidden [3072,T], I32 token ids [T], optional FP32 logits [vocab,T].
+void trunk_forward(const TextTrunk& trunk, const Tensor& ids, TrunkCall& call, Tensor& hidden, Tensor* logits,
+                   WorkspaceArena& work, WorkspaceArena& expert_work, DeviceExecutionView device, ExpertStream experts);
+
+} // namespace infernix::models::mistral5

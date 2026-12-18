@@ -1,0 +1,121 @@
+#include "models/mistral5/load/trunk.h"
+
+#include "artifact/views.h"
+#include "ops/offloaded_sparse_moe/cpu/mxfp4_expert.h"
+
+#include <stdexcept>
+
+namespace infernix::models::mistral5 {
+namespace {
+
+constexpr std::size_t kReluWords = 65536;
+
+artifact::ObjectHandle expert_bank(artifact::Binder& binder, const Block& block) {
+    const auto a = "text/blocks/" + std::to_string(block.index) + "/moe/";
+    const auto ref = binder.parameter(a + "experts", {512, 768, 4096}, artifact::Residency::HostPinned,
+                                      QType::MXFP4_E2M1_G32_E8M0);
+    const auto& use = binder.use(ref.name, a + "latent_input");
+    const auto& part = ref.binding.parts.front();
+    const auto& g = binder.reader().geometry(part.object);
+    if (!use.activation_policy || ref.binding.parts.size() != 1 || part.begin || part.end != g.elements ||
+        g.layout != QuantLayout::Mxfp4ExpertRg16 || g.shape != ref.shape) {
+        throw artifact::ArtifactError(a + "expected one complete MXFP4 bank");
+    }
+    return part.object;
+}
+
+} // namespace
+
+std::size_t TrunkPlan::constant_bytes() const {
+    return constants.size() * sizeof(GdpConstants) + kReluWords * sizeof(std::uint16_t);
+}
+
+std::size_t TrunkPlan::device_bytes() const {
+    return direct.device_capacity_bytes + converted.bytes + constant_bytes();
+}
+
+TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set) {
+    artifact::Binder binder(reader);
+    TrunkPlan plan;
+    auto& cfg = plan.config;
+    cfg = parse_text_config(reader.directory().components.at("text").config);
+    if (cfg.hidden != 3072 || cfg.blocks.empty() || cfg.dense_intermediate != 12288 ||
+        cfg.gdp.qk_heads != 24 || cfg.gdp.v_heads != 24 || cfg.gdp.qk_head_dim != 128 ||
+        cfg.gdp.v_head_dim != 64 || cfg.gdp.householder != 3 || cfg.gdp.conv_kernel != 4 ||
+        cfg.mqa.heads != 16 || cfg.mqa.head_dim != 256 || cfg.mqa.topk != 2048 ||
+        cfg.mqa.index_heads != 4 || cfg.mqa.index_head_dim != 128 || cfg.mqa.index_norm_eps != 1e-6F) {
+        throw artifact::ArtifactError("unsupported Mistral 5 trunk geometry");
+    }
+    plan.embedding = binder.parameter("text/token_embedding", {cfg.vocab_size, cfg.hidden},
+                                       artifact::Residency::HostPinned, QType::BF16);
+    const auto mode = set == WeightSet::Default ? ProjectionForm::Q8 : ProjectionForm::Stored;
+    plan.head = projection(binder, plan.converted, {{"text/output_head", cfg.vocab_size}},
+                           cfg.hidden, "text/final_hidden", mode);
+    plan.readout = bind_readout(binder);
+    plan.constants.reserve(cfg.blocks_of(Mixer::Gdp));
+    for (const auto& block : cfg.blocks) {
+        auto& layer = plan.layers.emplace_back();
+        layer.wide = bind_wide_block(binder, block, cfg);
+        if (block.mixer == Mixer::Gdp) {
+            layer.mixer = bind_gdp(binder, plan.converted, block.index, set, cfg.norm_eps,
+                                   plan.constants.emplace_back());
+        } else {
+            layer.mixer = bind_sparse_mqa(binder, plan.converted, block.index, set);
+        }
+        if (block.ffn != Ffn::None) {
+            layer.ffn = bind_ffn(binder, plan.converted, block, set, cfg.relu2_clamp);
+        }
+        if (block.ffn == Ffn::Moe) {
+            layer.latent = bind_latent(binder, plan.converted, block.index, set, cfg);
+            layer.bank = expert_bank(binder, block);
+        }
+    }
+    plan.direct = std::move(binder).finish();
+    plan.direct.later_pinned_bytes += 2 * plan.converted.slot_bytes;
+    return plan;
+}
+
+TextTrunk load_trunk(const artifact::Reader& reader, TrunkPlan&& plan, DeviceContext* device, std::stop_token stop) {
+    if (plan.direct.source != &reader) { throw std::invalid_argument("trunk plan belongs to a different reader"); }
+    if (stop.stop_requested()) { throw std::runtime_error("trunk load cancelled"); }
+    TextTrunk trunk;
+    trunk.config = std::move(plan.config);
+    trunk.backing = device ? artifact::materialize(reader, std::move(plan.direct), *device)
+                           : artifact::materialize_geometry(reader, std::move(plan.direct));
+    trunk.converted = load_matrices(reader, plan.converted, device, stop);
+    const auto constants_size = plan.constants.size() * sizeof(GdpConstants);
+    if (device) {
+        trunk.constants = DeviceBuffer(plan.constant_bytes());
+        if (constants_size) { trunk.constants.copy_from_host(plan.constants.data(), constants_size); }
+        std::vector<std::uint16_t> table(kReluWords);
+        ops::offloaded_moe::mxfp4_relu2_table(trunk.config.relu2_clamp, table.data());
+        trunk.constants.copy_from_host(table.data(), table.size() * sizeof(table[0]), constants_size);
+    } else {
+        trunk.reservation = std::make_unique<AddressReservation>(plan.constant_bytes());
+    }
+    auto* base = device ? static_cast<std::byte*>(trunk.constants.p) : trunk.reservation->data();
+    trunk.expert_activation = reinterpret_cast<const std::uint16_t*>(base + constants_size);
+    trunk.embedding = device_native_weight(artifact::bind_view(plan.embedding, trunk.backing));
+    trunk.head = projection_weight(plan.head, trunk.backing, trunk.converted);
+    trunk.readout = wide_read(plan.readout, trunk.backing);
+    std::size_t i = 0;
+    for (const auto& binding : plan.layers) {
+        auto& layer = trunk.layers.emplace_back();
+        layer.wide = wide_block(binding.wide, trunk.backing);
+        if (const auto* g = std::get_if<GdpBinding>(&binding.mixer)) {
+            layer.mixer = gdp_operands(*g, trunk.backing, trunk.converted,
+                                       reinterpret_cast<GdpConstants*>(base) + i++);
+        } else {
+            layer.mixer = sparse_mqa_operands(std::get<SparseMqaBinding>(binding.mixer), trunk.backing, trunk.converted);
+        }
+        if (binding.ffn) { layer.ffn = ffn_operands(*binding.ffn, trunk.backing, trunk.converted); }
+        if (binding.latent) {
+            layer.latent = latent_operands(*binding.latent, trunk.backing, trunk.converted);
+            layer.bank = expert_bank_planes(trunk.backing.pinned_parent(*binding.bank));
+        }
+    }
+    if (stop.stop_requested()) { throw std::runtime_error("trunk load cancelled"); }
+    return trunk;
+}
+
+} // namespace infernix::models::mistral5

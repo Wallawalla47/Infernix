@@ -2,29 +2,15 @@
 // Plan every sparse layer without CUDA, check all deployed MXFP8 planes,
 // and score a real first token at the mixer boundary in each weight set.
 #include "models/mistral5/load/sparse_mqa.h"
+#include "models/mistral5/load/mtp.h"
+#include "infernix/ops/resident_moe.h"
+#include "ops/offloaded_sparse_moe/cpu/mxfp4_expert.h"
 #include "models/mistral5/config.h"
-#include "ops/op_tester.h"
+#include "real_matrix.h"
 
-#include <algorithm>
-#include <cmath>
-#include <cstdint>
-#include <cstdio>
-#include <cstdlib>
-#include <stdexcept>
 #include <string_view>
-#include <vector>
 
 namespace {
-
-using namespace infernix;
-namespace m = infernix::models::mistral5;
-namespace t = infernix::test;
-using Word = std::uint16_t;
-using Byte = std::uint8_t;
-
-void check(bool ok, const char* what) {
-    if (!ok) { throw std::runtime_error(what); }
-}
 
 Byte encode(float x) {
     int e;
@@ -62,37 +48,6 @@ void inspect_planes(const artifact::Reader& reader, const models::LoadMatrix& it
         }
     }
 }
-
-struct Matrix {
-    int k;
-    QType type;
-    std::vector<Word> bf16, half;
-    std::vector<Byte> codes, scales;
-
-    explicit Matrix(const Weight& w) : k(w.k), type(w.qtype) {
-        const auto n = static_cast<std::size_t>(w.n) * k;
-        if (type == QType::BF16) { bf16 = t::from_device<Word>(w.qdata, n); }
-        else {
-            codes = t::from_device<Byte>(w.qdata, n);
-            if (type == QType::FP8_E4M3FN_G32_E8M0) { scales = t::from_device<Byte>(w.scales, n / 32); }
-            else {
-                check(type == QType::Q8_G32_FP16, "test requires the BF16 or Q8 draft projection fixture");
-                half = t::from_device<Word>(w.scales, n / 32);
-            }
-        }
-    }
-
-    double operator()(int row, int d) const {
-        const auto at = row * k + d;
-        if (!bf16.empty()) { return t::bf16_to_f32(bf16[at]); }
-        const int code = codes[at];
-        if (!half.empty()) { return (code >= 128 ? code - 256 : code) * t::fp16_to_f32(half[at / 32]); }
-        const int e = (code >> 3) & 15;
-        const int s = scales[(row / 16 * (k / 32) + d / 32) * 16 + row % 16];
-        const double v = std::ldexp((e ? 8 : 0) + (code & 7), std::max(1, e) - 10 + s - 127);
-        return code & 128 ? -v : v;
-    }
-};
 
 // Position zero attends only to itself, so the output is Wo times
 // 16 copies of V, including V's BF16 projection and FP16 cache casts.
@@ -140,6 +95,252 @@ void first_token(const m::SparseMqaOperands& p, DeviceContext& device, const cha
 }
 
 
+void resident_oracle(const m::DraftBlock& draft, const std::vector<Word>& table, const Word* activation,
+                     DeviceContext& device) {
+    constexpr int H = 768, I = 4096;
+    const std::vector<int> experts{511, 0, 177, 256, 7, 1, 393, 9, 214, 510};
+    const auto& up = draft.experts_up;
+    const auto& down = draft.experts_down;
+    check(up.qtype == QType::Q2_G64_FP16, "expected initial Q2 MTP expert fixture");
+    auto ids = t::to_device(experts);
+    std::vector<Word> input(H);
+    input[67] = t::f32_to_bf16(1);
+    auto x = t::to_device(input);
+    DeviceBuffer h(I * 10 * 2), y(H * 10 * 2);
+    Tensor tmp(h.p, DType::BF16, {I, 10}), out(y.p, DType::BF16, {H, 10});
+    ops::resident_latent_experts(Tensor(x.p, DType::BF16, {H, 1}), Tensor(ids.p, DType::I32, {10, 1}),
+                                 up, down, activation, tmp, out, device.stream);
+    device.synchronize();
+    const auto middle = t::from_device<Word>(h, I * 10);
+    const auto actual = t::from_device<Word>(y, H * 10);
+    const auto decode = [](const auto& codes, const auto& scales, int i) {
+        const int u = (codes[i / 4] >> (2 * (i % 4))) & 3;
+        return static_cast<double>(u < 2 ? u : u - 4) * t::fp16_to_f32(scales[i / 64]);
+    };
+    double a = 0, b = 0, gross = 0, peak = 0;
+    for (int t0 = 0; t0 < 10; ++t0) {
+        const std::size_t first = std::size_t(experts[t0]) * I * H;
+        const auto codes = [&](const Weight& w) {
+            return t::from_device<Byte>(static_cast<const Byte*>(w.qdata) + first / 4, H * I / 4);
+        };
+        const auto scales = [&](const Weight& w) {
+            return t::from_device<Word>(static_cast<const Word*>(w.scales) + first / 64, H * I / 64);
+        };
+        const auto u = codes(up), d = codes(down);
+        const auto us = scales(up), ds = scales(down);
+        std::vector<double> values(I);
+        for (int i = 0; i < I; ++i) {
+            const auto word = t::f32_to_bf16(static_cast<float>(decode(u, us, i * H + 67)));
+            check(middle[t0 * I + i] == table[word], "MTP expert or routed activation");
+            values[i] = t::bf16_to_f32(table[word]);
+        }
+        for (int i = 0; i < H; ++i) {
+            double ref = 0;
+            for (int j = 0; j < I; ++j) { ref += values[j] * decode(d, ds, i * I + j); }
+            const double diff = ref - t::bf16_to_f32(actual[t0 * H + i]);
+            a += diff * diff;
+            b += ref * ref;
+            gross = std::max(gross, std::abs(diff));
+            peak = std::max(peak, std::abs(ref));
+        }
+    }
+    std::printf("MTP Q2 experts L2=%.9g max=%.9g peak=%.9g\n", std::sqrt(a / b), gross, peak);
+    check(b > 0 && std::sqrt(a / b) <= 0.0028 && gross <= 0.001 + peak * 0.004, "MTP expert projection");
+}
+
+// Trial controls. Allocate the actual bank geometry, populating only
+// selected experts. Every nonzero product and partial sum is exact.
+void trial_banks(const std::vector<Word>& table, const Word* activation, DeviceContext& device, bool packed) {
+    constexpr std::size_t H = 768, I = 4096, size = H * I;
+    const auto bytes = packed ? size / 2 : 2 * size;
+    const auto scales = packed ? size / 64 * 2 : 0;
+    DeviceBuffer up(512 * (bytes + scales)), down(up.bytes);
+    const std::vector<int> selected{511, 16, 1, 0, 300, 17, 70, 443, 118, 267};
+    std::vector<Word> input(H);
+    input[234] = t::f32_to_bf16(1);
+    auto x = t::to_device(input), ids = t::to_device(selected);
+    DeviceBuffer middle(I * 10 * 2), output(H * 10 * 2);
+    Tensor h(middle.p, DType::BF16, {4096, 10}), y(output.p, DType::BF16, {768, 10});
+    const auto make = [&](const DeviceBuffer& buffer, int n, int k) {
+        Weight w;
+        w.n = w.shape[0] = w.padded_shape[0] = n * 512;
+        w.k = w.shape[1] = w.padded_shape[1] = k;
+        w.ndim = 2;
+        w.qtype = packed ? QType::Q4_G64_FP16 : QType::BF16;
+        w.layout = packed ? QuantLayout::RowSplit : QuantLayout::Contiguous;
+        w.qdata = buffer.p;
+        if (packed) {
+            w.scales = static_cast<Byte*>(buffer.p) + bytes * 512;
+            w.group_size = w.group = 64;
+            w.scale_dtype = DType::FP16;
+        }
+        return w;
+    };
+    for (int expert : selected) {
+        const int code = 1 + expert % 7;
+        if (packed) {
+            std::vector<Byte> words(bytes, static_cast<Byte>(0x80 | code));
+            up.copy_from_host(words.data(), bytes, bytes * expert);
+            std::fill(words.begin(), words.end(), 0xf3);
+            down.copy_from_host(words.data(), bytes, bytes * expert);
+            std::vector<Word> factors(size / 64, t::f32_to_fp16_saturated(0.125F));
+            for (auto* buffer : {&up, &down}) {
+                buffer->copy_from_host(factors.data(), scales, 512 * bytes + scales * expert);
+            }
+        } else {
+            std::vector<Word> words(size, t::f32_to_bf16(code * 0.125F));
+            up.copy_from_host(words.data(), bytes, bytes * expert);
+            std::fill(words.begin(), words.end(), t::f32_to_bf16(0.125F));
+            down.copy_from_host(words.data(), bytes, bytes * expert);
+        }
+    }
+    ops::resident_latent_experts(Tensor(x.p, DType::BF16, {768, 1}), Tensor(ids.p, DType::I32, {10, 1}),
+                                 make(up, I, H), make(down, H, I), activation, h, y, device.stream);
+    device.synchronize();
+    auto got = t::from_device<Word>(output, H * 10);
+    for (std::size_t i = 0; i < got.size(); ++i) {
+        const auto u = t::f32_to_bf16((1 + selected[i / H] % 7) * 0.125F);
+        const auto expected = t::f32_to_bf16(t::bf16_to_f32(table[u]) * 512);
+        check(got[i] == expected, "trial bank result");
+    }
+    std::printf("PASS %s trial control\n", packed ? "Q4" : "BF16");
+}
+
+void history(const m::DraftBlock& draft, DeviceContext& device) {
+    const auto& p = draft.stem;
+    std::vector<Word> table_words(65536);
+    ops::offloaded_moe::mxfp4_relu2_table(16, table_words.data());
+    auto lut = t::to_device(table_words);
+    const auto* activation = static_cast<const Word*>(lut.p);
+    resident_oracle(draft, table_words, activation, device);
+    trial_banks(table_words, activation, device, true);
+    trial_banks(table_words, activation, device, false);
+    constexpr int H = 3072, N = 5;
+    std::vector<Word> next(H * N), prior(H * N);
+    for (int i = 0; i < N; ++i) {
+        next[i * H + 7 + i] = t::f32_to_bf16(1);
+        prior[i * H + 2013 + i] = t::f32_to_bf16(-0.5F);
+    }
+    auto emb = t::to_device(next), h = t::to_device(prior);
+    auto positions = t::to_device(std::vector<int>{0, 1, 2, 3, 4});
+    const Tensor table(positions.p, DType::I32, {1});
+    DeviceBuffer keys(64 * 256 * 2), values(keys.bytes), codes(64 * 128), scales(64 * 4);
+    m::SparseMqaCache cache;
+    cache.index_codes = Tensor(codes.p, DType::FP8_E4M3FN, {128, 64, 1, 1});
+    cache.index_scales = Tensor(scales.p, DType::FP32, {1, 64, 1, 1});
+    cache.layer.kv = {.k_pages = Tensor(keys.p, DType::BF16, {256, 64, 1, 1}),
+                      .v_pages = Tensor(values.p, DType::FP16, {256, 64, 1, 1}),
+                      .head_dim = 256, .num_kv_heads = 1};
+    const auto clear = [&] {
+        keys.fill(0x55);
+        values.fill(0x55);
+        codes.fill(0x55);
+        scales.fill(0x55);
+    };
+    const auto snapshot = [&] {
+        device.synchronize();
+        std::vector<Byte> bytes;
+        for (const auto* buf : {&keys, &values, &codes, &scales}) {
+            const auto plane = t::from_device<Byte>(*buf, buf->bytes);
+            bytes.insert(bytes.end(), plane.begin(), plane.end());
+        }
+        return bytes;
+    };
+    const auto bytes = m::mtp_history_workspace_bytes(p, N);
+    WorkspaceArena work(bytes);
+    WorkspaceArena full(m::sparse_mqa_workspace_bytes(p.attention, N, 64, KvCacheStorage::BFloat16));
+    WorkspaceArena proposal(m::draft_workspace_bytes(draft, N, 64));
+    DeviceBuffer stem(H * N * 2), norm(stem.bytes), result(stem.bytes);
+    const auto run = [&](int start, int n, bool project, bool complete = false) {
+        Tensor pos(static_cast<int*>(positions.p) + start, DType::I32, {n});
+        m::SparseMqaCall call{.batch = {.block_tables = table, .table_rows = table, .positions = pos,
+                                      .batch = 1, .width = n},
+                              .index_tables = table, .index_slots = pos, .max_context = 64};
+        Tensor e(static_cast<Word*>(emb.p) + start * H, DType::BF16, {H, n});
+        Tensor x(static_cast<Word*>(h.p) + start * H, DType::BF16, {H, n});
+        if (!project) {
+            m::mtp_history(p, e, x, cache, call, work, device.stream);
+            return;
+        }
+        Tensor residual(stem.p, DType::BF16, {H, n}), z(norm.p, DType::BF16, {H, n});
+        Tensor y(result.p, DType::BF16, {H, n});
+        if (complete) {
+            m::draft_forward(draft, e, x, cache, call, activation, y, proposal, device.stream);
+            return;
+        }
+        m::mtp_stem(p, e, x, residual, z, work, device.stream);
+        m::sparse_mqa(p.attention, z, cache, call, y, full, device.stream);
+    };
+    clear();
+    run(0, N, true);
+    const auto expected = snapshot();
+    const auto original = t::from_device<Word>(result, H * N);
+    // The basis rows let the independent stem oracle read just two
+    // columns of each projection row after the two norm casts.
+    const auto ew = t::from_device<Word>(p.embedding_norm.data, H);
+    const auto hw = t::from_device<Word>(p.hidden_norm.data, H);
+    const auto aw = t::from_device<Word>(p.attention_norm.data, H);
+    const auto raw = t::from_device<Word>(stem, H * N), z = t::from_device<Word>(norm, H * N);
+    const Matrix matrix(p.stem);
+    const auto round = [](double v) { return t::bf16_to_f32(t::f32_to_bf16(static_cast<float>(v))); };
+    double err = 0, reference = 0;
+    for (int i = 0; i < N; ++i) {
+        const float a = round(round(1 / std::sqrt(1.0 / H + 1e-5)) * t::bf16_to_f32(ew[7 + i]));
+        const float b = round(round(-0.5 / std::sqrt(0.25 / H + 1e-5)) * t::bf16_to_f32(hw[2013 + i]));
+        double ss = 0;
+        for (int d = 0; d < H; ++d) {
+            const double y = a * matrix(d, 7 + i) + b * matrix(d, H + 2013 + i);
+            const double value = t::bf16_to_f32(raw[i * H + d]);
+            const double diff = value - y;
+            err += diff * diff;
+            reference += y * y;
+            ss += value * value;
+        }
+        for (int d = 0; d < H; ++d) {
+            const auto j = i * H + d;
+            const auto ref = round(round(t::bf16_to_f32(raw[j]) / std::sqrt(ss / H + 1e-5)) * t::bf16_to_f32(aw[d]));
+            check(t::bf16_to_f32(z[j]) == ref, "MTP norm");
+        }
+    }
+    std::printf("MTP stem L2 %.9g history bytes %zu\n", std::sqrt(err / reference), bytes);
+    check(reference > 0 && std::sqrt(err / reference) <= 0.0028, "MTP stem");
+    for (int split = 0; split <= N; ++split) {
+        clear();
+        if (split) { run(0, split, false); }
+        for (int i = split; i < N; ++i) { run(i, 1, false); }
+        check(snapshot() == expected, "MTP history differs from attention");
+    }
+    clear();
+    run(0, 2, false);
+    run(2, 2, false);
+    run(4, 1, true);
+    check(snapshot() == expected, "ragged MTP cache");
+    const auto last = t::from_device<Word>(result, H);
+    check(std::equal(last.begin(), last.end(), original.begin() + 4 * H), "next draft attention");
+    clear();
+    run(0, N, true, true);
+    check(snapshot() == expected, "proposal cache");
+    const auto features = t::from_device<Word>(result, H * N);
+    clear();
+    run(0, 4, false);
+    run(4, 1, true, true);
+    check(snapshot() == expected, "history + proposal cache");
+    const auto next_hidden = t::from_device<Word>(result, H);
+    check(std::equal(next_hidden.begin(), next_hidden.end(), features.begin() + 4 * H), "next draft features");
+    check(std::all_of(features.begin(), features.end(), [](Word v) { return std::isfinite(t::bf16_to_f32(v)); }),
+          "nonfinite draft features");
+    next[4 * H + 11] = 0;
+    next[4 * H + 19] = t::f32_to_bf16(1);
+    emb.copy_from_host(next.data(), emb.bytes);
+    run(4, 1, false);
+    const auto replaced = snapshot();
+    check(replaced != expected, "stale rejected pair");
+    clear();
+    run(0, N, true);
+    check(snapshot() == replaced, "replacement pair differs from replay");
+    std::puts("PASS MTP history splits, next attention and replacement");
+}
+
 void run(const artifact::Reader& reader, m::WeightSet set, DeviceContext* device) {
     artifact::Binder binder(reader);
     models::LoadMatrixPlan plan;
@@ -152,8 +353,7 @@ void run(const artifact::Reader& reader, m::WeightSet set, DeviceContext* device
         }
     }
     check(bound.size() == 8, "wrong sparse block count");
-    (void)m::parse_mtp_config(reader.directory().components.at("mtp").config, cfg);
-    const auto draft = m::bind_sparse_mqa(binder, plan, std::nullopt, set);
+    const auto draft = m::bind_draft(binder, plan, text);
     auto direct = std::move(binder).finish();
     const bool exact = set == m::WeightSet::Exact;
     check(plan.matrices.size() == (exact ? 0 : 24) && plan.slot_bytes <= (16u << 20) &&
@@ -188,11 +388,14 @@ void run(const artifact::Reader& reader, m::WeightSet set, DeviceContext* device
               p.index_key.n == 132, "wrong sparse weight projection");
         (void)m::sparse_mqa_workspace_bytes(p, 16, 8192, KvCacheStorage::BFloat16);
     }
-    const auto d = m::sparse_mqa_operands(draft, backing, converted);
+    const auto d = m::draft_operands(draft, backing, converted);
     if (device) {
         for (const auto& item : plan.matrices) { inspect_planes(reader, item, converted); }
         first_token(m::sparse_mqa_operands(bound.front(), backing, converted), *device, exact ? "BF16" : "served");
-        if (!exact) { first_token(d, *device, "draft"); }
+        if (!exact) {
+            first_token(d.stem.attention, *device, "draft");
+            history(d, *device);
+        }
     }
     std::printf("converted %zu objects, %llu bytes, slot %zu bytes\n", plan.matrices.size(),
                 static_cast<unsigned long long>(plan.bytes), plan.slot_bytes);

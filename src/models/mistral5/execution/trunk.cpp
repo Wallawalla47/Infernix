@@ -1,0 +1,190 @@
+#include "models/mistral5/execution/trunk.h"
+
+#include "core/layout.h"
+#include "infernix/ops/embedding.h"
+#include "infernix/ops/projection_fp32.h"
+#include "models/mistral5/execution/block.h"
+
+#include <algorithm>
+#include <stdexcept>
+#include <type_traits>
+
+namespace infernix::models::mistral5 {
+namespace {
+
+namespace moe = ops::offloaded_moe;
+constexpr int kExperts = 512, kTop = 10, kLatent = 768;
+constexpr auto kPolicy = ops::LinearPolicy::A16ColumnInvariant;
+
+template <class Arena>
+void routed_branch(const LayerParameters& layer, const std::uint16_t* table, const ops::MoeExpertSource* residency,
+                   int n, const Tensor& shortcut, Tensor& routed, Arena& work, cudaStream_t stream) {
+    constexpr bool run = std::is_same_v<Arena, WorkspaceArena>;
+    auto p = *layer.latent;
+    p.policy = kPolicy;
+    const int entries = n * kTop, jobs = std::min(kExperts, entries);
+    auto frame = work.scope();
+    ops::MoeRouting routing{work.alloc(DType::I32, {kTop, n}), work.alloc(DType::FP32, {kTop, n}),
+                            work.alloc(DType::FP32, {n}), {}};
+    auto results = work.alloc(DType::BF16, {kLatent, entries});
+    {
+        auto experts = work.scope();
+        auto input = work.alloc(DType::BF16, {kLatent, n});
+        if constexpr (run) {
+            latent_route(p, shortcut, routing, input, work, stream);
+        } else {
+            auto route = work.scope();
+            (void)work.alloc_bytes(latent_workspace_bytes(p, n));
+        }
+        const auto dispatch = work.alloc_bytes(ops::moe_dispatch_bytes(kExperts, entries));
+        const auto scratch = work.alloc_bytes(ops::moe_experts_workspace_bytes(
+            moe::kMistral5Shape, jobs, entries, n, moe::ExpertActivation::kA16, moe::WideA16::kExact));
+        if constexpr (run) {
+            auto batch = ops::carve_moe_dispatch(dispatch.data, kExperts, entries);
+            ops::moe_dispatch(routing, kExperts, batch, nullptr, stream);
+            const auto& bank = *layer.bank;
+            auto source = *residency;
+            source.host_records = reinterpret_cast<const std::uint8_t*>(bank.device_records);
+            source.record_stride = bank.record_stride;
+            source.activation = moe::ExpertActivation::kA16;
+            source.shape = moe::kMistral5Shape;
+            source.wide_a16 = moe::WideA16::kExact;
+            source.ggml = {.gate_up_format = bank.gate_up_format, .down_format = bank.down_format,
+                           .record_bytes = bank.record_bytes, .relu2 = table};
+            ops::moe_experts(input, batch, source, kTop, jobs, scratch.data, results, stream);
+        }
+    }
+    if constexpr (run) {
+        latent_output(p, results, routing, routed, work, stream);
+    } else {
+        (void)work.alloc_bytes(latent_workspace_bytes(p, n));
+    }
+}
+
+template <class Arena>
+void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage, const Tensor& ids,
+             TrunkCall& call, Tensor& hidden, Tensor* logits, Arena& work, Arena& expert_work,
+             DeviceExecutionView device, const ExpertStream* experts) {
+    constexpr bool run = std::is_same_v<Arena, WorkspaceArena>;
+    const auto stream = device.stream;
+    if (n <= 0 || n > 2147483647 / kTop || trunk.layers.empty()) {
+        throw std::invalid_argument("invalid Mistral 5 trunk width or depth");
+    }
+    auto frame = work.scope();
+    Tensor streams = work.alloc(DType::BF16, {9216, n});
+    Tensor x = work.alloc(DType::BF16, {3072, n});
+    Tensor shortcut = work.alloc(DType::BF16, {3072, n});
+    Tensor update = work.alloc(DType::BF16, {3072, n});
+    const auto reads = [&](std::size_t i) -> BlockReads {
+        if (i == trunk.layers.size()) { return {trunk.readout.into(hidden), std::nullopt}; }
+        const auto& w = trunk.layers[i].wide;
+        return block_reads(w, x, w.shortcut ? shortcut : Tensor{});
+    };
+    if constexpr (run) {
+        ops::embedding(ids, trunk.embedding, update, stream, call.fault);
+        expand_streams(update, streams, reads(0), stream);
+    }
+    std::size_t recurrent = 0, attention = 0, bank = 0;
+    for (std::size_t i = 0; i < trunk.layers.size(); ++i) {
+        const auto& layer = trunk.layers[i];
+        auto block = work.scope();
+        Tensor routed;
+        if (layer.latent) {
+            routed = work.alloc(DType::BF16, {3072, n});
+            if constexpr (run) {
+                experts->ready.record(stream);
+                experts->ready.wait(experts->stream);
+                routed_branch(layer, trunk.expert_activation, &call.residency[bank++], n, shortcut, routed,
+                              expert_work, experts->stream);
+                experts->done.record(experts->stream);
+            } else {
+                routed_branch(layer, trunk.expert_activation, nullptr, n, shortcut, routed, expert_work, nullptr);
+            }
+        }
+        if (const auto* gdp = std::get_if<GdpOperands>(&layer.mixer)) {
+            auto p = *gdp;
+            p.policy = kPolicy;
+            if constexpr (run) {
+                auto& state = call.recurrent[recurrent++];
+                if (call.records) {
+                    const auto r = call.records->layer(static_cast<int>(recurrent - 1), call.sparse.batch.batch);
+                    gdp_verify(p, x, state, call.source_slots, r, update, work, device);
+                } else if (call.source_slots.data) {
+                    gdp_decode(p, x, state, call.source_slots, call.destination_slots, update, work, device);
+                } else {
+                    gdp_sequence(p, x, state, state, update, work, device);
+                }
+            } else {
+                auto scope = work.scope();
+                (void)work.alloc_bytes(gdp_workspace_bytes(p, n));
+            }
+        } else {
+            auto p = std::get<SparseMqaOperands>(layer.mixer);
+            p.policy = kPolicy;
+            if constexpr (run) {
+                sparse_mqa(p, x, call.attention[attention++], call.sparse, update, work, stream);
+            } else {
+                auto scope = work.scope();
+                (void)work.alloc_bytes(sparse_mqa_workspace_bytes(p, n, context, storage));
+            }
+        }
+        auto branch = layer.ffn;
+        if (branch) { branch->policy = kPolicy; }
+        const auto* ffn = branch ? &*branch : nullptr;
+        if constexpr (run) {
+            finish_block(layer.wide, ffn, streams, update, layer.latent ? &routed : nullptr, reads(i + 1), work,
+                         stream, layer.latent ? &experts->done : nullptr);
+        } else if (ffn) {
+            (void)work.alloc_bytes(finish_block_workspace_bytes(ffn, n));
+        }
+    }
+    if constexpr (run) {
+        if (logits) {
+            if (trunk.head.qtype == QType::BF16) {
+                const Tensor head(const_cast<void*>(trunk.head.qdata), DType::BF16, {trunk.head.k, trunk.head.n});
+                const Tensor* weights[] = {&head};
+                ops::projection_fp32(hidden, weights, *logits, stream);
+            } else {
+                ops::projection_fp32(hidden, trunk.head, *logits, stream);
+            }
+        }
+    }
+}
+
+} // namespace
+
+TrunkWorkspace trunk_workspace_bytes(const TextTrunk& trunk, int max_columns, int max_context, KvCacheStorage storage) {
+    WorkspaceLayoutBuilder plan, experts;
+    Tensor hidden;
+    TrunkCall call;
+    forward(trunk, max_columns, max_context, storage, {}, call, hidden, nullptr, plan, experts, {}, nullptr);
+    return {plan.peak_bytes(), experts.peak_bytes()};
+}
+
+void trunk_forward(const TextTrunk& trunk, const Tensor& ids, TrunkCall& call, Tensor& hidden, Tensor* logits,
+                   WorkspaceArena& work, WorkspaceArena& expert_work, DeviceExecutionView device, ExpertStream experts) {
+    const auto& cfg = trunk.config;
+    const auto& batch = call.sparse.batch;
+    const int n = ids.ne[0];
+    if (trunk.backing.geometry_only() || call.recurrent.size() != cfg.blocks_of(Mixer::Gdp) ||
+        call.attention.size() != cfg.blocks_of(Mixer::SparseMqa) || call.residency.size() != cfg.ffns_of(Ffn::Moe) ||
+        batch.batch <= 0 || batch.width <= 0 || std::int64_t(batch.batch) * batch.width != n ||
+        batch.batch > 8) {
+        throw std::invalid_argument("Mistral 5 trunk state or batch mismatch");
+    }
+    if (call.records) {
+        const auto& spec = call.records->spec;
+        if (!call.source_slots.data || call.destination_slots.data || spec.width != batch.width ||
+            spec.layers != static_cast<int>(call.recurrent.size()) || spec.record_capacity < batch.batch ||
+            spec.steps != 3 || batch.width < 2 || batch.width > (batch.batch == 1 ? 64 : 16)) {
+            throw std::invalid_argument("Mistral 5 trunk verification mismatch");
+        }
+    } else if (bool(call.destination_slots.data) != bool(call.source_slots.data) ||
+               (call.source_slots.data ? batch.width != 1 : batch.batch != 1)) {
+        throw std::invalid_argument("Mistral 5 trunk sequence or decode mismatch");
+    }
+    forward(trunk, n, call.sparse.max_context, KvCacheStorage::BFloat16, ids, call, hidden, logits, work,
+            expert_work, device, &experts);
+}
+
+} // namespace infernix::models::mistral5

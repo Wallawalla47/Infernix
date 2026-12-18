@@ -5,48 +5,9 @@
 #include <string>
 
 namespace infernix::models::mistral5 {
-namespace {
 
-using artifact::ArtifactError;
 using artifact::ObjectHandle;
 using artifact::Residency;
-
-struct Member {
-    std::string name;
-    std::uint64_t rows;
-};
-
-// Resolve physical parents from logical bindings. Neither the order of
-// objects in the file nor physical IDs are part of the model contract.
-ObjectHandle projection(artifact::Binder& binder, LoadMatrixPlan& plan, std::initializer_list<Member> group,
-                        std::uint64_t k, const std::string& input, bool draft, bool scaled, WeightSet set) {
-    const bool convert = !draft && scaled && set != WeightSet::Exact;
-    std::vector<const artifact::Use*> uses;
-    ObjectHandle handle;
-    std::uint64_t rows = 0, cursor = 0;
-    for (const auto& m : group) {
-        const auto& use = binder.use(m.name, input);
-        if (!use.activation_policy) { throw ArtifactError(m.name + ": missing activation policy"); }
-        uses.push_back(&use);
-        const auto ref = binder.parameter(m.name, {m.rows, k}, convert ? Residency::Values : Residency::Device);
-        for (const auto& part : ref.binding.parts) {
-            if (!cursor) { handle = part.object; }
-            if (handle != part.object || part.begin != cursor) {
-                throw ArtifactError(m.name + ": incompatible sparse projection parent order");
-            }
-            cursor = part.end;
-        }
-        rows += m.rows;
-    }
-    const auto& g = binder.reader().geometry(handle);
-    if (g.shape != artifact::Shape{rows, k} || cursor != g.elements || (!draft && g.format != QType::BF16)) {
-        throw ArtifactError(input + ": incompatible sparse projection geometry or format");
-    }
-    if (convert) { plan.add(binder.reader(), uses, artifact::LoadForm::Mxfp8Stored); }
-    return handle;
-}
-
-} // namespace
 
 SparseMqaBinding bind_sparse_mqa(artifact::Binder& binder, LoadMatrixPlan& plan,
                                   std::optional<std::uint32_t> block, WeightSet set) {
@@ -54,7 +15,9 @@ SparseMqaBinding bind_sparse_mqa(artifact::Binder& binder, LoadMatrixPlan& plan,
     const auto a = prefix + "attention/", i = a + "indexer/", x = prefix + "mixer_input";
     const auto matrix = [&](std::initializer_list<Member> members, std::uint64_t k,
                             const std::string& input, bool scaled) {
-        return projection(binder, plan, members, k, input, !block, scaled, set);
+        const auto form = !block ? ProjectionForm::Draft
+                        : scaled && set != WeightSet::Exact ? ProjectionForm::Mxfp8 : ProjectionForm::Stored;
+        return projection(binder, plan, members, k, input, form);
     };
     SparseMqaBinding result;
     result.qkv = matrix({{a + "query", 4096}, {a + "key", 256}, {a + "value", 256}}, 3072, x, true);
@@ -82,9 +45,7 @@ SparseMqaBinding bind_sparse_mqa(artifact::Binder& binder, LoadMatrixPlan& plan,
 SparseMqaOperands sparse_mqa_operands(const SparseMqaBinding& b, const artifact::MaterializedArtifact& backing,
                                       const LoadedMatrices& converted) {
     const auto weight = [&](ObjectHandle object) {
-        const auto it = converted.parents.find(object.index);
-        const auto& parent = it == converted.parents.end() ? backing.device_parent(object) : it->second;
-        return native_weight({parent.geometry.shape, {{&parent, 0, parent.geometry.elements}}});
+        return projection_weight(object, backing, converted);
     };
     const auto norm = [&](const artifact::ParameterReference& ref) {
         const auto region = contiguous_weight_region(artifact::bind_view(ref, backing));

@@ -1,0 +1,18 @@
+#pragma once
+
+#include "infernix/ops/linear.h"
+
+namespace infernix::models::mistral5 {
+
+struct FfnOperands {
+    Weight up, down;
+    ops::LinearPolicy policy = ops::LinearPolicy::A16Only;
+};
+
+[[nodiscard]] std::size_t ffn_workspace_bytes(const FfnOperands& p, int max_columns);
+
+// The dense FFN or the shared branch of a shortcut MoE, disjoint BF16
+// [3072,T] input and output. The boundary combines any routed result.
+void ffn(const FfnOperands& p, const Tensor& x, Tensor& out, WorkspaceArena& work, cudaStream_t stream);
+
+} // namespace infernix::models::mistral5
