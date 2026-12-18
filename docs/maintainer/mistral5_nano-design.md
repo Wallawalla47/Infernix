@@ -4785,6 +4785,13 @@ Tests taken from bugs other engines found on related Ops:
 
 ### 14.4 Model-level quality
 
+- **Claimed (2026-12-18, Codex)** — Check the pinned llama.cpp
+  comparator from the existing Y: comparison tree. Start with the
+  full-vocabulary 4,5 slice, independently check tokenizer, tensor
+  mapping, scale behavior and logits before extending any comparison.
+  Keep the native container unchanged. No external download or
+  publication. No assumption that a GGUF is a rounding oracle.
+
 - **Built (2026-12-18, Codex)** — Full-depth blocked-reference
   pilot for `aafe0c8da` using `apps/perplexity/main.cpp` on
   `08de01cc9` (proposal trial in this binary unused by scoring).
