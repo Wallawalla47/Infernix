@@ -4,6 +4,7 @@
 
 #include <cstddef>
 #include <iterator>
+#include <string>
 #include <string_view>
 #include <unordered_map>
 #include <utility>
@@ -14,42 +15,59 @@ namespace infernix::product {
 // The tool results that answer one assistant turn's calls follow the calls' order, as on the
 // Responses and Messages endpoints: the template renders results without their ids, so results a
 // client returns as they finish (parallel tool runners) would otherwise read as answers to the wrong
-// calls. Only a run whose ids are unique and name exactly the turn's calls is reordered; any other
-// run keeps the order received. Turn is a chat message with role, tool_calls and tool_call_id (the
+// calls. A run that is a prefix of the turn's calls is put into call order. Turn is a chat message with role, tool_calls and tool_call_id (the
 // Engine's ChatMessage, or the serving layer's ChatTurn): the CLI history and the Chat endpoint
 // share this one implementation.
-template <class Turn> void order_tool_results(std::vector<Turn>& messages) {
+//
+// The results after a turn of two or more calls (unique ids) must be a prefix of the calls, each once,
+// as on the Responses endpoint: a run that answers a later call without the earlier ones, repeats an id
+// or names another call would read as the answers of the earlier calls, so it is refused. The returned
+// text is the refusal reason (empty when the history is accepted); the caller reports it in its own way.
+template <class Turn> [[nodiscard]] std::string order_tool_results(std::vector<Turn>& messages) {
     for (std::size_t index = 0; index < messages.size(); ++index) {
         const auto& calls = messages[index].tool_calls;
         if (messages[index].role != ChatRole::Assistant || calls.size() < 2) { continue; }
         const std::size_t first = index + 1;
         std::size_t end         = first;
         while (end < messages.size() && messages[end].role == ChatRole::Tool) { ++end; }
-        if (end - first != calls.size()) { continue; }
+        if (end == first) { continue; }
         std::unordered_map<std::string_view, std::size_t> position;
         position.reserve(calls.size());
-        bool ordered = true, unique = true;
+        bool unique = true;
         for (std::size_t call = 0; call < calls.size() && unique; ++call) {
             unique = !calls[call].id.empty() && position.emplace(calls[call].id, call).second;
         }
-        std::vector<std::size_t> slot(calls.size());
+        if (!unique) { continue; }
+        const std::size_t count = end - first;
+        std::vector<std::size_t> slot(count);
         std::vector<bool> taken(calls.size(), false);
-        for (std::size_t result = first; result < end && unique; ++result) {
-            const auto found = position.find(messages[result].tool_call_id);
-            unique           = found != position.end() && !taken[found->second];
-            if (!unique) { break; }
+        bool ordered = true;
+        for (std::size_t result = first; result < end; ++result) {
+            const std::string& id = messages[result].tool_call_id;
+            const auto found      = position.find(id);
+            if (found == position.end()) {
+                return "tool result \"" + id + "\" names no call of the preceding assistant message";
+            }
+            if (taken[found->second]) { return "tool result \"" + id + "\" is repeated"; }
             taken[found->second] = true;
             slot[result - first] = found->second;
             ordered              = ordered && found->second == result - first;
         }
-        if (!unique || ordered) { continue; }
-        std::vector<Turn> results(calls.size());
+        for (std::size_t call = 0; call < count; ++call) {
+            if (!taken[call]) {
+                return "the tool results must answer the preceding assistant message's calls from the first, "
+                       "but the result of call \"" + calls[call].id + "\" is missing";
+            }
+        }
+        if (ordered) { continue; }
+        std::vector<Turn> results(count);
         for (std::size_t result = first; result < end; ++result) {
             results[slot[result - first]] = std::move(messages[result]);
         }
         std::move(results.begin(), results.end(), messages.begin() + static_cast<std::ptrdiff_t>(first));
         index = end - 1;
     }
+    return {};
 }
 
 } // namespace infernix::product

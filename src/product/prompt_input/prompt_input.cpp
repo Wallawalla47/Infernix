@@ -56,8 +56,16 @@ bool has_scheme(std::string_view value, std::string_view prefix) {
 // The local path a `file:` URI names (RFC 8089): an empty or `localhost` authority, a percent-encoded path, and on
 // Windows `/C:/dir/file` for drive C. A host that is not this machine's is refused.
 std::string file_uri_path(std::string_view uri) {
-    std::string_view rest = uri.substr(7); // after "file://"
+    std::string_view rest = uri.substr(5); // after "file:"
     std::string_view authority;
+    // `file:/dir/file` (no authority) names the same file as `file:///dir/file` (RFC 8089, RX-919).
+    if (!rest.starts_with("//")) {
+        if (rest.empty() || rest.front() != '/') {
+            throw std::invalid_argument("a file URI must name an absolute path: " + std::string(uri));
+        }
+    } else {
+        rest.remove_prefix(2);
+    }
     if (!rest.empty() && rest.front() != '/') {
         const std::size_t slash = rest.find('/');
         authority               = rest.substr(0, slash == std::string_view::npos ? rest.size() : slash);
@@ -68,7 +76,8 @@ std::string file_uri_path(std::string_view uri) {
             authority = {};
         } else {
             rest = slash == std::string_view::npos ? std::string_view{} : rest.substr(slash);
-            if (!authority.empty() && authority != "localhost") {
+            // A host name is case-insensitive.
+            if (!authority.empty() && !(authority.size() == 9 && has_scheme(authority, "localhost"))) {
                 throw std::invalid_argument("a file URI must name this machine: " + std::string(uri));
             }
             authority = {};
@@ -113,8 +122,26 @@ std::string data_media_type(std::string_view value) {
     return std::string(value.substr(5, end - 5));
 }
 
+// OpenAI's image detail on an `image_url` object, as Serve reads it (RX-900): 'low' scales the image's longest side
+// to at most 512 pixels before the model's own resize (serve/request.h kLowDetailLongSide), 'auto' and 'high' take the
+// native geometry, and any other value is a profile the frontends cannot apply.
+std::uint32_t image_detail_long_side(const Json& part, MediaKind kind) {
+    constexpr std::uint32_t kLowDetailLongSide = 512;
+    if (kind != MediaKind::Image || !part.contains("image_url") || !part.at("image_url").is_object()) { return 0; }
+    const Json& value = part.at("image_url");
+    if (!value.contains("detail") || value.at("detail").is_null()) { return 0; }
+    if (!value.at("detail").is_string()) { throw std::invalid_argument("image_url.detail must be a string"); }
+    const std::string& detail = value.at("detail").get_ref<const std::string&>();
+    if (detail != "auto" && detail != "high" && detail != "low") {
+        throw std::invalid_argument("image_url.detail='" + detail + "' requests a preprocessing profile Infernix's Vision "
+                                    "frontends cannot apply; use 'auto', 'high' or 'low'");
+    }
+    return detail == "low" ? kLowDetailLongSide : 0U;
+}
+
 OwnedMedia acquire_media(const Json& part, MediaKind kind, std::size_t& remaining_media_bytes, std::size_t message_index,
                          std::size_t part_index) {
+    const std::uint32_t max_long_side = image_detail_long_side(part, kind);
     std::string value = media_value(part, kind);
     std::string media_type;
     if (part.contains("media_type") && part.at("media_type").is_string()) {
@@ -134,7 +161,7 @@ OwnedMedia acquire_media(const Json& part, MediaKind kind, std::size_t& remainin
         if (media_type.empty()) { media_type = data_media_type(value); }
     } else {
         source.kind = media_acquire::SourceKind::Path;
-        if (has_scheme(value, "file://")) { value = file_uri_path(value); }
+        if (has_scheme(value, "file:")) { value = file_uri_path(value); }
     }
     source.value = value;
 
@@ -156,7 +183,8 @@ OwnedMedia acquire_media(const Json& part, MediaKind kind, std::size_t& remainin
     result.media_type = std::move(media_type);
     result.source_name =
         source.kind == media_acquire::SourceKind::Data ? "inline data URI" : source.value;
-    result.bytes = std::move(bytes);
+    result.bytes               = std::move(bytes);
+    result.image_max_long_side = max_long_side;
     return result;
 }
 
@@ -408,7 +436,9 @@ PromptInput prompt_from_messages(const std::filesystem::path& path,
         input.messages.push_back(parse_message(root.at(i), i, vision_enabled, remaining_media_bytes));
     }
     validate_tool_results(input.messages);
-    order_tool_results(input.messages);
+    if (const std::string refusal = order_tool_results(input.messages); !refusal.empty()) {
+        throw std::invalid_argument(refusal);
+    }
     return input;
 }
 

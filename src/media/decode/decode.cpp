@@ -29,6 +29,7 @@ extern "C" {
 #include <limits>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -369,6 +370,24 @@ std::int64_t seek_packet(void* opaque, std::int64_t offset, int whence) {
     return static_cast<std::int64_t>(cursor.offset);
 }
 
+// A named matrix the converter has no coefficients for (constant luminance, YCgCo, ICtCp, derived): its samples
+// converted as BT.601 would be the wrong colors, so the media is refused (DR-285). Any other tag passes.
+void refuse_unsupported_matrix(AVColorSpace space) {
+    switch (space) {
+        case AVCOL_SPC_BT2020_CL:
+        case AVCOL_SPC_SMPTE2085:
+        case AVCOL_SPC_CHROMA_DERIVED_NCL:
+        case AVCOL_SPC_CHROMA_DERIVED_CL:
+        case AVCOL_SPC_ICTCP:
+        case AVCOL_SPC_YCGCO:
+            throw Error(ErrorKind::InvalidInput, std::string("media color matrix ") +
+                                                     (av_color_space_name(space) != nullptr ? av_color_space_name(space)
+                                                                                            : "unknown") +
+                                                     " is not supported");
+        default: break;
+    }
+}
+
 class Decoder {
 public:
     Decoder(std::span<const std::uint8_t> input, std::uint64_t max_decoded_pixels,
@@ -460,16 +479,38 @@ public:
 
     [[nodiscard]] AVStream* stream() const noexcept { return stream_; }
 
+    // The decoder reads one still image: its frame keeps the coded geometry and takes the high byte of a 16-bit RGB
+    // sample, as the native PNG path and Pillow do (RX-1426, RX-1416).
+    void still() noexcept { still_ = true; }
+
+    // The color matrix a YUV frame is tagged with must be one the conversion has coefficients for: the refusal
+    // conversion makes, without converting a pixel (so the SDK's count refuses what generation would; RX-1371).
+    static void require_supported_colorspace(const AVFrame* frame) {
+        const AVPixFmtDescriptor* descriptor = av_pix_fmt_desc_get(static_cast<AVPixelFormat>(frame->format));
+        if (descriptor == nullptr || (descriptor->flags & AV_PIX_FMT_FLAG_RGB) != 0 ||
+            (descriptor->flags & AV_PIX_FMT_FLAG_PAL) != 0) {
+            return;
+        }
+        refuse_unsupported_matrix(frame->colorspace);
+    }
+
     [[nodiscard]] double duration_seconds() const noexcept {
         if (stream_->duration > 0) {
             return static_cast<double>(stream_->duration) * av_q2d(stream_->time_base);
         }
-        // The container's duration is evidence for the video only when no other stream (a longer audio track) can have
-        // set it (DR-473).
-        const bool video_only = std::all_of(format_->streams, format_->streams + format_->nb_streams, [](const AVStream* s) {
-            return s->codecpar->codec_type == AVMEDIA_TYPE_VIDEO;
-        });
-        if (video_only && format_->duration > 0) { return static_cast<double>(format_->duration) / AV_TIME_BASE; }
+        // The container's duration is evidence for the video only when no other stream (a longer audio track, or a longer
+        // alternate video track) can have set it (DR-473, RX-827). A cover picture attached to the file has no timeline.
+        std::size_t tracks = 0;
+        bool only_video    = true;
+        for (unsigned i = 0; i < format_->nb_streams; ++i) {
+            const AVStream* s = format_->streams[i];
+            if ((s->disposition & AV_DISPOSITION_ATTACHED_PIC) != 0) { continue; }
+            if (s->codecpar->codec_type != AVMEDIA_TYPE_VIDEO) { only_video = false; }
+            ++tracks;
+        }
+        if (only_video && tracks == 1 && format_->duration > 0) {
+            return static_cast<double>(format_->duration) / AV_TIME_BASE;
+        }
         return 0.0;
     }
 
@@ -530,7 +571,10 @@ public:
         const int height = frame->height;
         if (width <= 0 || height <= 0) { throw_invalid_media("decoded media dimensions are invalid"); }
         ImageInfo info{.width = width, .height = height};
-        const AVRational sar = av_guess_sample_aspect_ratio(format_, stream_, const_cast<AVFrame*>(frame));
+        // A still image keeps its coded geometry (the native PNG path ignores pHYs as well; RX-1426): only a video's
+        // sample aspect ratio is part of what a viewer shows.
+        const AVRational sar = still_ ? AVRational{0, 1}
+                                      : av_guess_sample_aspect_ratio(format_, stream_, const_cast<AVFrame*>(frame));
         if (sar.num > 0 && sar.den > 0 && sar.num != sar.den) {
             constexpr double kMaxSide = static_cast<double>(std::numeric_limits<int>::max());
             if (sar.num > sar.den) {
@@ -561,9 +605,12 @@ public:
     double time_base_seconds() const { return av_q2d(stream_->time_base); }
 
     // composite_alpha (video): alpha over white. keep_alpha (an image for a processor that composites it): the colour
-    // samples as stored and the alpha plane beside them.
+    // samples as stored and the alpha plane beside them. stored_transparent (a GIF still): the colour the file stores for
+    // its transparent index, which the decoder replaces with white; transparent pixels take it back, as Pillow's and the
+    // native PNG path's stored colour (RX-1414). Only the colour changes: opaque pixels convert as before.
     Image rgb(const AVFrame* frame, int orientation, bool composite_alpha = false, bool keep_alpha = false,
-              const std::function<void()>& checkpoint = {}) {
+              const std::function<void()>& checkpoint = {},
+              const std::array<std::uint8_t, 3>* stored_transparent = nullptr) {
         const ImageInfo display = display_size(frame);
         const int width         = display.width;
         const int height        = display.height;
@@ -575,16 +622,26 @@ public:
         const bool has_alpha = descriptor != nullptr && (descriptor->flags & AV_PIX_FMT_FLAG_ALPHA) != 0;
         const bool alpha     = composite_alpha && has_alpha;
         const bool keep      = keep_alpha && has_alpha && !composite_alpha;
+        // The converted frame carries its alpha plane when the caller keeps it or a stored colour is put back.
+        const bool restore   = stored_transparent != nullptr && has_alpha && !composite_alpha;
         const std::size_t pixels = static_cast<std::size_t>(width) * height;
         const bool lossy_webp =
             webp_codec(codec_->codec_id) && width == frame->width && height == frame->height &&
             (frame->format == AV_PIX_FMT_YUV420P || frame->format == AV_PIX_FMT_YUVA420P);
+        // The request's checkpoint is polled between the library's indivisible calls and along the rows this code owns,
+        // so a cancelled image or frame stops before its conversion finishes (RX-1171).
+        const auto poll = [&checkpoint](int row) {
+            if (checkpoint && (row & 15) == 0) { checkpoint(); }
+        };
+        if (checkpoint) { checkpoint(); }
         if (lossy_webp) {
             out.rgb.resize(pixels * 3);
             webp_rgb(frame, out.rgb.data());
+            if (checkpoint) { checkpoint(); }
             if (keep && frame->format == AV_PIX_FMT_YUVA420P) {
                 out.alpha.resize(pixels);
                 for (int y = 0; y < height; ++y) {
+                    poll(y);
                     std::memcpy(out.alpha.data() + static_cast<std::size_t>(y) * width,
                                 frame->data[3] + static_cast<std::ptrdiff_t>(y) * frame->linesize[3],
                                 static_cast<std::size_t>(width));
@@ -592,6 +649,7 @@ public:
             }
             if (alpha) {
                 for (int y = 0; y < height; ++y) {
+                    poll(y);
                     const std::uint8_t* a_row =
                         frame->data[3] + static_cast<std::ptrdiff_t>(y) * frame->linesize[3];
                     std::uint8_t* row = out.rgb.data() + static_cast<std::size_t>(y) * width * 3;
@@ -604,9 +662,35 @@ public:
                     }
                 }
             }
+            if (checkpoint) { checkpoint(); }
             return apply_orientation(std::move(out), orientation, checkpoint);
         }
-        const AVPixelFormat destination_format = alpha || keep ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24;
+        // A still image's 16-bit samples keep their high byte (the native PNG decoder's and Pillow's reduction), where
+        // swscale would round them (RX-1416). Alpha is dropped unless the caller keeps it, as everywhere else.
+        const bool rgb16_big    = frame->format == AV_PIX_FMT_RGB48BE || frame->format == AV_PIX_FMT_RGBA64BE;
+        const bool rgb16_alpha  = frame->format == AV_PIX_FMT_RGBA64LE || frame->format == AV_PIX_FMT_RGBA64BE;
+        if (still_ && !alpha && width == frame->width && height == frame->height &&
+            (rgb16_alpha || frame->format == AV_PIX_FMT_RGB48LE || frame->format == AV_PIX_FMT_RGB48BE)) {
+            const std::size_t high   = rgb16_big ? 0 : 1; // the high byte of a sample
+            const std::size_t stride = rgb16_alpha ? 8 : 6;
+            out.rgb.resize(pixels * 3);
+            if (keep) { out.alpha.resize(pixels); }
+            for (int y = 0; y < height; ++y) {
+                poll(y);
+                const std::uint8_t* source = frame->data[0] + static_cast<std::ptrdiff_t>(y) * frame->linesize[0];
+                std::uint8_t* destination  = out.rgb.data() + static_cast<std::size_t>(y) * width * 3;
+                for (int x = 0; x < width; ++x) {
+                    const std::uint8_t* pixel = source + stride * static_cast<std::size_t>(x);
+                    destination[3 * x]     = pixel[high];
+                    destination[3 * x + 1] = pixel[2 + high];
+                    destination[3 * x + 2] = pixel[4 + high];
+                    if (keep) { out.alpha[static_cast<std::size_t>(y) * width + x] = pixel[6 + high]; }
+                }
+            }
+            if (checkpoint) { checkpoint(); }
+            return apply_orientation(std::move(out), orientation, checkpoint);
+        }
+        const AVPixelFormat destination_format = alpha || keep || restore ? AV_PIX_FMT_RGBA : AV_PIX_FMT_RGB24;
         AvImageBuffer converted(width, height, destination_format);
         // Subsampled chroma is interpolated to every pixel and rounded accurately, as libjpeg's
         // fancy upsampling does for JPEG images, instead of repeating the nearest chroma sample.
@@ -624,10 +708,28 @@ public:
         const int rows = sws_scale(sws_, frame->data, frame->linesize, 0, frame->height, converted.data(),
                                    converted.linesize());
         if (rows != height) { throw std::runtime_error("failed to convert media frame to RGB"); }
+        if (checkpoint) { checkpoint(); }
         out.rgb.resize(pixels * 3);
-        if (keep) {
+        if (restore) {
+            // A still GIF: the transparent pixels carry the stored palette colour, the alpha plane stays only when kept.
+            if (keep) { out.alpha.resize(pixels); }
+            for (int y = 0; y < height; ++y) {
+                poll(y);
+                const std::uint8_t* source =
+                    converted.data()[0] + static_cast<std::size_t>(y) * converted.linesize()[0];
+                std::uint8_t* destination = out.rgb.data() + static_cast<std::size_t>(y) * width * 3;
+                for (int x = 0; x < width; ++x) {
+                    const bool transparent = source[4 * x + 3] == 0;
+                    for (std::size_t c = 0; c < 3; ++c) {
+                        destination[3 * x + c] = transparent ? (*stored_transparent)[c] : source[4 * x + c];
+                    }
+                    if (keep) { out.alpha[static_cast<std::size_t>(y) * width + x] = source[4 * x + 3]; }
+                }
+            }
+        } else if (keep) {
             out.alpha.resize(pixels);
             for (int y = 0; y < height; ++y) {
+                poll(y);
                 const std::uint8_t* source =
                     converted.data()[0] + static_cast<std::size_t>(y) * converted.linesize()[0];
                 std::uint8_t* destination = out.rgb.data() + static_cast<std::size_t>(y) * width * 3;
@@ -642,6 +744,7 @@ public:
         } else if (!alpha) {
             const std::size_t row_bytes = static_cast<std::size_t>(width) * 3;
             for (int y = 0; y < height; ++y) {
+                poll(y);
                 std::memcpy(out.rgb.data() + static_cast<std::size_t>(y) * row_bytes,
                             converted.data()[0] +
                                 static_cast<std::size_t>(y) * converted.linesize()[0],
@@ -649,6 +752,7 @@ public:
             }
         } else {
             for (int y = 0; y < height; ++y) {
+                poll(y);
                 const std::uint8_t* source =
                     converted.data()[0] + static_cast<std::size_t>(y) * converted.linesize()[0];
                 std::uint8_t* destination =
@@ -662,6 +766,7 @@ public:
                 }
             }
         }
+        if (checkpoint) { checkpoint(); }
         return apply_orientation(std::move(out), orientation, checkpoint);
     }
 
@@ -682,20 +787,7 @@ private:
             case AVCOL_SPC_SMPTE170M: matrix = SWS_CS_ITU601; break;
             case AVCOL_SPC_SMPTE240M: matrix = SWS_CS_SMPTE240M; break;
             case AVCOL_SPC_BT2020_NCL: matrix = SWS_CS_BT2020; break;
-            // A named matrix the converter has no coefficients for (constant luminance, YCgCo, ICtCp, derived): its
-            // samples converted as BT.601 would be the wrong colors, so the media is refused (DR-285).
-            case AVCOL_SPC_BT2020_CL:
-            case AVCOL_SPC_SMPTE2085:
-            case AVCOL_SPC_CHROMA_DERIVED_NCL:
-            case AVCOL_SPC_CHROMA_DERIVED_CL:
-            case AVCOL_SPC_ICTCP:
-            case AVCOL_SPC_YCGCO:
-                throw Error(ErrorKind::InvalidInput, std::string("media color matrix ") +
-                                                         (av_color_space_name(frame->colorspace) != nullptr
-                                                              ? av_color_space_name(frame->colorspace)
-                                                              : "unknown") +
-                                                         " is not supported");
-            default: break;
+            default: refuse_unsupported_matrix(frame->colorspace); break;
         }
         // The cached context keeps what the previous frame set, so every frame starts from the defaults of a fresh
         // context (captured once per context): an untagged frame after a tagged one must not inherit its tags (RX-606).
@@ -768,6 +860,7 @@ private:
     SwsDefaults sws_default_;
     std::array<int, 7> sws_key_{};
     bool sws_defaults_valid_ = false;
+    bool still_              = false;
     BufferCursor cursor_;
     int stream_index_                 = -1;
     std::uint64_t max_decoded_pixels_ = 0;
@@ -788,6 +881,16 @@ int matrix_orientation(const std::int32_t* matrix, int fallback) {
     const double a = matrix[0], b = matrix[1], c = matrix[3], d = matrix[4];
     const double determinant = a * d - b * c;
     if (determinant == 0.0 || !std::isfinite(determinant)) { return fallback; }
+    // Only a rotation or reflection (a turn, with any uniform scale) maps onto an EXIF orientation: the images of the
+    // two axes must be perpendicular and of one length. A shear or a non-uniform scale would be shown as a plain
+    // rotation, so it is refused (RX-883). The tolerance covers a rotation stored in 16.16 fixed point.
+    const double x_length = std::hypot(a, b), y_length = std::hypot(c, d);
+    constexpr double kTolerance = 1.0 / 128.0;
+    if (std::fabs(a * c + b * d) > kTolerance * x_length * y_length ||
+        std::fabs(x_length - y_length) > kTolerance * std::max(x_length, y_length)) {
+        throw Error(ErrorKind::InvalidInput,
+                    "media display matrix is not a rotation or reflection (a shear or non-uniform scale is not supported)");
+    }
     const bool reflected = determinant < 0.0;
     const double theta   = reflected ? std::atan2(-b, -a) : std::atan2(b, a);
     double degrees       = theta * 180.0 / 3.14159265358979323846;
@@ -803,7 +906,8 @@ int matrix_orientation(const std::int32_t* matrix, int fallback) {
     return reflected ? kReflection[quarter] : kRotation[quarter];
 }
 
-int orientation_of(const AVStream* stream) {
+// A stream's legacy "rotate" tag as an EXIF orientation (1 when it has none).
+int legacy_rotate_orientation(const AVStream* stream) {
     int orientation              = 1;
     const AVDictionaryEntry* tag = av_dict_get(stream->metadata, "rotate", nullptr, 0);
     if (tag != nullptr) {
@@ -818,11 +922,21 @@ int orientation_of(const AVStream* stream) {
         }
         orientation = rotation == 90 ? 6 : rotation == 180 ? 3 : rotation == 270 ? 8 : 1;
     }
+    return orientation;
+}
+
+// The stream's display matrix when it has a usable one: a remuxed file whose matrix was corrected may keep an obsolete
+// "rotate" tag, which then decides nothing and is not even read (RX-882).
+int orientation_of(const AVStream* stream) {
     const AVPacketSideData* side =
         av_packet_side_data_get(stream->codecpar->coded_side_data,
                                 stream->codecpar->nb_coded_side_data, AV_PKT_DATA_DISPLAYMATRIX);
-    if (side == nullptr || side->size < 9 * sizeof(std::int32_t)) { return orientation; }
-    return matrix_orientation(reinterpret_cast<const std::int32_t*>(side->data), orientation);
+    if (side != nullptr && side->size >= 9 * sizeof(std::int32_t)) {
+        const auto* matrix       = reinterpret_cast<const std::int32_t*>(side->data);
+        const double determinant = static_cast<double>(matrix[0]) * matrix[4] - static_cast<double>(matrix[1]) * matrix[3];
+        if (determinant != 0.0 && std::isfinite(determinant)) { return matrix_orientation(matrix, 1); }
+    }
+    return legacy_rotate_orientation(stream);
 }
 
 // A decoded frame's orientation: its own display matrix (an H.264 display-orientation SEI, exported on the frame and
@@ -839,6 +953,58 @@ int still_orientation(std::span<const std::uint8_t> bytes, const Decoder& decode
     if (is_png(bytes)) { return tiff_orientation(png_exif_payload(bytes)); }
     if (const auto webp = webp_exif_payload(bytes); !webp.empty()) { return tiff_orientation(webp); }
     return orientation_of(decoder.stream());
+}
+
+// The colour a GIF stores for its first image's transparent index: the first image's graphic control extension names
+// the index, its local colour table (else the global one) holds the colour. FFmpeg's GIF decoder replaces that colour
+// with white before the frame reaches this file, while Pillow, which the processors' pixels follow, keeps it and drops
+// the alpha (RX-1414). Empty when the input is no GIF, has no transparent index, or is malformed (the decoder then
+// reports it).
+std::optional<std::array<std::uint8_t, 3>> gif_transparent_colour(std::span<const std::uint8_t> bytes) {
+    constexpr std::size_t kHeader = 13; // signature, version and the logical screen descriptor
+    if (bytes.size() < kHeader || std::memcmp(bytes.data(), "GIF8", 4) != 0 ||
+        (bytes[4] != '7' && bytes[4] != '9') || bytes[5] != 'a') {
+        return std::nullopt;
+    }
+    const auto table_bytes = [](std::uint8_t packed) -> std::size_t {
+        return (packed & 0x80U) != 0 ? std::size_t{3} << ((packed & 7U) + 1U) : 0;
+    };
+    const std::size_t global_bytes = table_bytes(bytes[10]);
+    const std::size_t global_at    = kHeader;
+    std::size_t at                 = global_at + global_bytes;
+    int transparent                = -1;
+    while (at < bytes.size()) {
+        const std::uint8_t introducer = bytes[at++];
+        if (introducer == 0x21) { // an extension: a label, then data sub-blocks
+            if (at >= bytes.size()) { return std::nullopt; }
+            const std::uint8_t label = bytes[at++];
+            bool first_block         = true;
+            while (at < bytes.size() && bytes[at] != 0) {
+                const std::size_t size = bytes[at];
+                if (at + 1 + size > bytes.size()) { return std::nullopt; }
+                if (first_block && label == 0xF9 && size >= 4) {
+                    transparent = (bytes[at + 1] & 1U) != 0 ? static_cast<int>(bytes[at + 4]) : -1;
+                }
+                first_block = false;
+                at += 1 + size;
+            }
+            ++at; // the block terminator
+        } else if (introducer == 0x2C) { // the first image's descriptor
+            if (transparent < 0 || at + 9 > bytes.size()) { return std::nullopt; }
+            const std::uint8_t packed = bytes[at + 8];
+            const std::size_t local   = table_bytes(packed);
+            const std::size_t palette = local != 0 ? at + 9 : global_at;
+            const std::size_t length  = local != 0 ? local : global_bytes;
+            const std::size_t entry   = palette + 3 * static_cast<std::size_t>(transparent);
+            if (3 * static_cast<std::size_t>(transparent) + 3 > length || entry + 3 > bytes.size()) {
+                return std::nullopt;
+            }
+            return std::array<std::uint8_t, 3>{bytes[entry], bytes[entry + 1], bytes[entry + 2]};
+        } else {
+            return std::nullopt; // the trailer or garbage: no image
+        }
+    }
+    return std::nullopt;
 }
 
 double fps_of(const AVStream* stream) {
@@ -1056,6 +1222,14 @@ VideoScan scan_video(std::span<const std::uint8_t> bytes, const Policy& policy, 
     return scan;
 }
 
+// The duration a video reports: the container's, else the frame count over the nominal rate, and never less than the
+// presentation time of a frame the scan selected (a sparse variable-rate clip's nominal-rate estimate can fall short of
+// it; RX-921). Call after the scan, which fills the timestamps.
+double reported_duration(const VideoPlan& plan) {
+    const double stated = plan.duration > 0.0 ? plan.duration : static_cast<double>(plan.total_frames) / plan.fps;
+    return plan.timestamps.empty() ? stated : std::max(stated, plan.timestamps.back());
+}
+
 std::mutex library_log_mutex;
 std::shared_ptr<const LibraryLogHandler> library_log_handler;
 
@@ -1168,7 +1342,10 @@ ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& polic
         if (exif_orientation(bytes, policy.checkpoint) >= 5) { std::swap(result.width, result.height); }
         return result;
     }
+    const std::vector<std::uint8_t> poster = png_poster_without_animation(bytes);
+    if (!poster.empty()) { bytes = poster; }
     Decoder decoder(bytes, policy.max_decoded_pixels, &policy.checkpoint);
+    decoder.still();
     const int orientation = still_orientation(bytes, decoder);
     ImageInfo result;
     decoder.frames([&](int index, const AVFrame* frame) {
@@ -1191,15 +1368,15 @@ VideoInfo inspect_video(std::span<const std::uint8_t> bytes, const Policy& polic
     if (policy.checkpoint) { policy.checkpoint(); }
     VideoPlan plan       = make_video_plan(bytes, policy, target_fps, min_frames, max_frames);
     const VideoScan scan =
-        scan_video(bytes, policy, plan, [](Decoder&, const AVFrame*, int) {}, [] {});
+        scan_video(bytes, policy, plan,
+                   [](Decoder&, const AVFrame* frame, int) { Decoder::require_supported_colorspace(frame); }, [] {});
     VideoInfo out;
     out.width          = scan.first_frame.width;
     out.height         = scan.first_frame.height;
     out.total_frames   = plan.total_frames;
     out.sampled_frames = scan.sampled_frames;
     out.fps            = plan.fps;
-    out.duration =
-        plan.duration > 0.0 ? plan.duration : static_cast<double>(plan.total_frames) / plan.fps;
+    out.duration       = reported_duration(plan);
     out.indices    = std::move(plan.indices);
     out.timestamps = std::move(plan.timestamps);
     return out;
@@ -1228,13 +1405,18 @@ Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy) {
     if (is_jpeg(bytes)) {
         return apply_orientation(decode_jpeg(bytes, policy), exif_orientation(bytes, policy.checkpoint), policy.checkpoint);
     }
+    const std::vector<std::uint8_t> poster = png_poster_without_animation(bytes);
+    if (!poster.empty()) { bytes = poster; }
     Decoder decoder(bytes, policy.max_decoded_pixels, &policy.checkpoint);
+    decoder.still();
     const int orientation = still_orientation(bytes, decoder);
     Image result;
+    const auto gif_transparent = gif_transparent_colour(bytes);
     decoder.frames([&](int index, const AVFrame* frame) {
         if (policy.checkpoint) { policy.checkpoint(); }
         if (index == 0) {
-            result = decoder.rgb(frame, orientation, false, policy.keep_alpha, policy.checkpoint);
+            result = decoder.rgb(frame, orientation, false, policy.keep_alpha, policy.checkpoint,
+                                 gif_transparent ? &*gif_transparent : nullptr);
             return false;
         }
         return true;
@@ -1258,8 +1440,7 @@ Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, do
         [&] { out.frames.clear(); });
     out.total_frames = plan.total_frames;
     out.fps          = plan.fps;
-    out.duration =
-        plan.duration > 0.0 ? plan.duration : static_cast<double>(plan.total_frames) / plan.fps;
+    out.duration     = reported_duration(plan);
     out.width      = scan.first_frame.width;
     out.height     = scan.first_frame.height;
     out.indices    = std::move(plan.indices);

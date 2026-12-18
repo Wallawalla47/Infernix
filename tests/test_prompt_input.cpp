@@ -117,6 +117,18 @@ int main() {
                   media.messages[0].parts[0].kind == infernix::MessagePartKind::Media &&
                   media.messages[0].parts[0].media.kind == infernix::MediaKind::Image,
               "an explicit image part was not acquired as an image");
+        // RX-900: image_url.detail is applied as Serve applies it: 'low' scales the longest side to 512 pixels,
+        // 'auto' and 'high' keep the native geometry, another profile is refused.
+        const auto side_for = [&](const std::string& detail) {
+            return accepts(input_file,
+                           user_part(R"({"type":"image_url","image_url":{"url":)" + image + R"(,"detail":")" + detail + R"("}})"),
+                           true)
+                .messages[0].parts[0].media.image_max_long_side;
+        };
+        check(side_for("low") == 512 && side_for("high") == 0 && side_for("auto") == 0,
+              "image_url.detail was not applied to the native CLI's image");
+        check(rejects(input_file, user_part(R"({"type":"image_url","image_url":{"url":)" + image + R"(,"detail":"ultra"}})"), true),
+              "an image_url.detail the frontends cannot apply was accepted");
         const infernix::PromptInput text = accepts(input_file, user_part(R"({"type":"text","text":"hi"})"));
         check(text.messages[0].parts.size() == 1 && text.messages[0].parts[0].text == "hi",
               "an explicit text part was not read as text");
@@ -141,6 +153,11 @@ int main() {
           "a tool result naming no call was accepted");
     check(rejects(input_file, "[" + calls + result("A", "x") + "," + result("A", "y") + "]"),
           "a repeated tool result was accepted");
+    // RX-915: the results after parallel calls are a prefix of the calls (the template renders them without ids).
+    check(rejects(input_file, "[" + calls + result("B", "y") + "]"),
+          "a result of the second call without the first was accepted");
+    check(accepts(input_file, "[" + calls + result("A", "x") + "]").messages.size() == 3,
+          "a prefix of the parallel results was refused");
     check(rejects(input_file, R"([{"role":"user","content":"go"},)" + result("A", "x") + "]"),
           "a tool result with no preceding call was accepted");
 
@@ -180,7 +197,9 @@ int main() {
                 uri += c;
             }
         }
-        for (const std::string& source : {json_path, uri, "FILE" + uri.substr(4)}) {
+        // RX-919: the same file as `file:/path` (no authority) and with an upper-case `LOCALHOST` authority.
+        for (const std::string& source : {json_path, uri, "FILE" + uri.substr(4), "file:" + uri.substr(7),
+                                          "file://LOCALHOST" + uri.substr(7)}) {
             bool read = false;
             try {
                 const infernix::PromptInput media =

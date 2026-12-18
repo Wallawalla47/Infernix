@@ -94,7 +94,7 @@ using func_hptr     = value(const func_args&);
 using func_handler  = std::function<func_hptr>;
 using func_builtins = std::map<std::string, func_handler>;
 
-enum value_compare_op { eq, ge, gt, lt, ne };
+enum value_compare_op { eq, ge, gt, le, lt, ne };
 
 bool value_compare(const value& a, const value& b, value_compare_op op);
 
@@ -577,6 +577,9 @@ struct value_tuple_t : public value_array_t {
     virtual std::string type() const override { return "Tuple"; }
 
     virtual bool is_immutable() const override { return true; }
+
+    // A (grouper, list) pair of the groupby filter: also read as `.grouper` and `.list`.
+    bool group_pair = false;
 };
 
 using value_tuple = std::shared_ptr<value_tuple_t>;

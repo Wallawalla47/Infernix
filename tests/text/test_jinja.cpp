@@ -578,6 +578,23 @@ int jinja2_language_parity() {
         {"DR-856", "{{ {'k\n': 'v\n'} }}|{{ ['é', '北京', '\001'] }}|{{ 'x'|string }}|{{ ['a'] | string }}", "{}", "{'k\\n': 'v\\n'}|['é', '北京', '\\x01']|x|['a']"},
         {"DR-146", "{{ {'n': 1000000}|tojson }}", "{}", "{\"n\": 1000000}"},
         {"DR-266b", "{% macro m(x) %}{{ x is mapping }}{{ x is iterable }}{% endmacro %}{{ m({}) }}{{ m('s') }}", "{}", "TrueTrueFalseTrue"},
+        // Jinja2 3.1.6 gives each expected text below.
+        {"RX-737", "{{ (1, 2) + (3, 4) }}|{{ [1] + [2] }}|{{ [1] + (2, 3) }}", "{}", "(1, 2, 3, 4)|[1, 2]|[1, 2, 3]"},
+        {"RX-738a", "{{ 'The quick brown fox jumps'|truncate(15) }}|{{ 'The quick brown fox jumps'|truncate(15, true) }}|{{ 'abc'|truncate(10) }}", "{}", "The quick...|The quick br...|abc"},
+        {"RX-738b", "{{ 'abcdefghij'|truncate(8, false, '!', 0) }}|{{ 'abcdefghijklmnopq'|truncate(15) }}|{{ 'hello world foo'|truncate(length=6, end='>') }}|{{ '北京 上海 广州 深圳 杭州'|truncate(8) }}", "{}", "abcdefg!|abcdefghijklmnopq|hello>|北京..."},
+        {"RX-739a", "{% for g in people|groupby('city') %}{{ g.grouper }}:{{ g.list|map(attribute='n')|join('+') }};{% endfor %}", R"JT({"people":[{"n":"a","city":"Paris"},{"n":"b","city":"bath"},{"n":"c","city":"paris"}]})JT", "bath:b;paris:a+c;"},
+        {"RX-739b", "{% for k, items in people|groupby('city', case_sensitive=true) %}{{ k }}={{ items|length }},{% endfor %}|{% for k, items in people|groupby('x', default='z') %}{{ k }}={{ items|length }},{% endfor %}", R"JT({"people":[{"n":"a","city":"Paris"},{"n":"b","city":"bath"},{"n":"c","city":"paris"}]})JT", "Paris=1,bath=1,paris=1,|z=3,"},
+        {"RX-748a", "{% macro m() %}{{ kwargs.keys()|list|join(',') }}{% endmacro %}{{ m(z=1, a=2, m=3) }}", "{}", "z,a,m"},
+        {"RX-748b", "{% macro m() %}{{ kwargs['caller'] }}|{{ kwargs|length }}{% endmacro %}{{ m(caller=5, b=1) }}", "{}", "5|2"},
+        {"RX-780", "{{ [1, 2, 3]|batch(2, none)|list|tojson }}|{{ [1, 2, 3]|batch(2, 0)|list|tojson }}", "{}", "[[1, 2], [3]]|[[1, 2], [3, 0]]"},
+        {"RX-803a", "{{ '%.4d'|format(7) }}|{{ '%5.3d'|format(7) }}|{{ ('%600d'|format(1))|length }}|{{ ('%.700f'|format(1.5))|length }}", "{}", "0007|  007|600|702"},
+        {"RX-805", "{{ ['no', 'yes'][true] }}|{{ 'ab'[false] }}|{{ (1, 2)[true] }}", "{}", "yes|a|2"},
+        {"RX-817", "{{ 'a' < 'b' }}|{{ 'b' <= 'a' }}|{{ 'abc' > 'abd' }}|{{ 'é' >= 'e' }}|{{ 'a' < 'a' }}|{{ 'a' <= 'a' }}", "{}", "True|False|False|True|False|True"},
+        {"RX-818a", "{% with a, b = (1, 2) %}{{ a }}{{ b }}{% endwith %}|{% with (a, (b, c)) = [1, [2, 3]], d = 4 %}{{ a }}{{ b }}{{ c }}{{ d }}{% endwith %}", "{}", "12|1234"},
+        {"RX-818b", "{% set a = 1 %}{% with a = 2, b = a %}{{ a }}{{ b }}{% endwith %}{{ a }}", "{}", "211"},
+        {"RX-819", "{{ [1, 2, 3]|select('le', 2)|list|tojson }}|{{ [1, 2, 3]|select('lt', 2)|list|tojson }}", "{}", "[1, 2]|[1]"},
+        {"RX-820", "{{ true is number }}|{{ true is integer }}|{{ 1 is number }}|{{ 1.5 is number }}|{{ 'x' is number }}", "{}", "True|False|True|True|False"},
+        {"RX-821", "{{ '%s-%s' % ('a', 2) }}|{{ '%d%%' % 50 }}|{{ '%(k)s' % {'k': 'v'} }}|{{ '%s' % [1] }}|{{ '%s' % {'a': 1} }}|{{ 7 % 3 }}", "{}", "a-2|50%|v|[1]|{'a': 1}|1"},
     };
     // Python Jinja2 raises on these (a zero divisor, assignment into a plain mapping).
     const Refusal refusals[]{
@@ -588,6 +605,10 @@ int jinja2_language_parity() {
         {"DR-995c", "{% macro m(x) %}{{ x }}{% endmacro %}{{ m(1, 2) }}", "{}"},
         {"DR-056b", "{% set a, b = 'xyz' %}{{ a }}", "{}"},
         {"DR-180a", "{% set d = {} %}{% set d.x = 1 %}{{ d.x }}", "{}"},
+        {"RX-818c", "{% with a, b = (1, 2, 3) %}{{ a }}{% endwith %}", "{}"},
+        {"RX-818d", "{% with x.y = 1 %}{% endwith %}", "{}"},
+        {"RX-803b", "{{ '%99999999d'|format(1) }}", "{}"},
+        {"RX-821b", "{{ '%s-%s' % ('a',) }}", "{}"},
     };
     int failures = 0;
     for (const auto& item : cases) {

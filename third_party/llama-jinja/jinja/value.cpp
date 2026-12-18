@@ -685,6 +685,11 @@ static value percent_format(const func_args& args) {
             }
         }
         if (j >= text.size()) throw raised_exception("format: incomplete format");
+        // a width or precision this large is a template error, not a gigabyte of padding
+        constexpr size_t kMaxFieldDigits = 7;
+        if (width.size() > kMaxFieldDigits || precision.size() > kMaxFieldDigits + 1) {
+            throw raised_exception("format: width or precision too large");
+        }
         const char conv = text[j];
         begin           = j + 1;
         i               = j;
@@ -720,19 +725,29 @@ static value percent_format(const func_args& args) {
         } else if (conv == 'd' || conv == 'i' || conv == 'f' || conv == 'x') {
             if (!subject->is_numeric()) throw raised_exception("format: a number is required");
             std::string spec = "%" + flags + width;
-            char buffer[512];
-            if (conv == 'f') {
+            const bool is_float_conv = conv == 'f';
+            if (is_float_conv) {
                 spec += (precision.empty() ? ".6" : precision) + "f";
-                std::snprintf(buffer, sizeof(buffer), spec.c_str(), subject->as_float());
             } else {
-                spec += "ll";
+                // an integer precision is the minimum digit count: %.4d of 7 is 0007
+                spec += precision + "ll";
                 spec += conv == 'x' ? 'x' : 'd';
-                const long long number = is_val<value_float>(subject)
-                                             ? static_cast<long long>(subject->as_float())
-                                             : static_cast<long long>(subject->as_int());
-                std::snprintf(buffer, sizeof(buffer), spec.c_str(), number);
             }
-            piece = buffer;
+            const double real = is_float_conv ? subject->as_float() : 0.0;
+            const long long number = is_float_conv ? 0
+                                     : is_val<value_float>(subject)
+                                         ? static_cast<long long>(subject->as_float())
+                                         : static_cast<long long>(subject->as_int());
+            // the formatted length is asked for first, so no number is cut at a fixed buffer
+            const auto format_into = [&](char* out, size_t capacity) {
+                return is_float_conv ? std::snprintf(out, capacity, spec.c_str(), real)
+                                     : std::snprintf(out, capacity, spec.c_str(), number);
+            };
+            const int needed = format_into(nullptr, 0);
+            if (needed < 0) throw raised_exception("format: failed to format a number");
+            piece.assign(static_cast<size_t>(needed) + 1, '\0');
+            format_into(piece.data(), piece.size());
+            piece.resize(static_cast<size_t>(needed));
         } else {
             throw not_implemented_exception(std::string("format: unsupported conversion %") + conv);
         }
@@ -896,7 +911,8 @@ const func_builtins& global_builtins() {
         {"test_is_string", test_type_fn<value_string>},
         {"test_is_integer", test_type_fn<value_int>},
         {"test_is_float", test_type_fn<value_float>},
-        {"test_is_number", test_type_fn<value_int, value_float>},
+        // a boolean is a number, as in Python, but not an integer (test_is_integer)
+        {"test_is_number", test_type_fn<value_int, value_float, value_bool>},
         {"test_is_iterable", test_type_fn<value_array, value_string, value_object, value_undefined>},
         {"test_is_sequence", test_type_fn<value_array, value_string, value_object, value_undefined>},
         {"test_is_mapping", test_type_fn<value_object>},
@@ -921,6 +937,7 @@ const func_builtins& global_builtins() {
         {"test_is_eq", test_compare_fn<value_compare_op::eq>},
         {"test_is_equalto", test_compare_fn<value_compare_op::eq>},
         {"test_is_ge", test_compare_fn<value_compare_op::ge>},
+        {"test_is_le", test_compare_fn<value_compare_op::le>},
         {"test_is_gt", test_compare_fn<value_compare_op::gt>},
         {"test_is_greaterthan", test_compare_fn<value_compare_op::gt>},
         {"test_is_lt", test_compare_fn<value_compare_op::lt>},
@@ -1183,6 +1200,44 @@ const func_builtins& value_string_t::get_builtins() const {
              args.ensure_vals<value_string>();
              jinja::string str = args.get_pos(0)->as_string().capitalize();
              return mk_val<value_string>(str);
+         }},
+        {"truncate",
+         [](const func_args& args) -> value {
+             // Jinja2's do_truncate(s, length=255, killwords=False, end='...', leeway=5)
+             args.ensure_count(1, 5);
+             if (!is_val<value_string>(args.get_pos(0))) {
+                 throw raised_exception("truncate() first argument must be a string");
+             }
+             const value val_length = args.get_kwarg_or_pos("length", 1);
+             const bool killwords   = args.get_kwarg_or_pos("killwords", 2)->as_bool();
+             const value val_end    = args.get_kwarg_or_pos("end", 3);
+             const value val_leeway = args.get_kwarg_or_pos("leeway", 4);
+             const int64_t length   = val_length->is_undefined() ? 255 : val_length->as_int();
+             const int64_t leeway = val_leeway->is_undefined() || val_leeway->is_none()
+                                        ? 5
+                                        : val_leeway->as_int();
+             const jinja::string end = val_end->is_undefined() ? jinja::string("...")
+                                                               : val_end->as_string();
+             const int64_t end_length = static_cast<int64_t>(end.length());
+             if (length < end_length) {
+                 throw raised_exception("truncate: length must be at least the length of end");
+             }
+             if (leeway < 0) throw raised_exception("truncate: leeway must not be negative");
+             const jinja::string source = args.get_pos(0)->as_string();
+             const std::string text     = source.str();
+             const auto characters      = unicode::characters(text);
+             const int64_t total        = static_cast<int64_t>(characters.size());
+             if (length > INT64_MAX - leeway || total <= length + leeway) return args.get_pos(0);
+             const size_t keep = static_cast<size_t>(length - end_length);
+             size_t cut        = keep < characters.size() ? characters[keep].begin : text.size();
+             if (!killwords) {
+                 // the kept prefix ends before its last space, if it has one
+                 const size_t space = text.rfind(' ', cut == 0 ? 0 : cut - 1);
+                 if (cut > 0 && space != std::string::npos && space < cut) cut = space;
+             }
+             jinja::string result = source.cut_bytes(0, cut);
+             result.append(end);
+             return mk_val<value_string>(result);
          }},
         {"length",
          [](const func_args& args) -> value {
@@ -1471,6 +1526,48 @@ const func_builtins& value_array_t::get_builtins() const {
              }
              return mk_val<value_array>(std::move(kept));
          }},
+        {"groupby",
+         [](const func_args& args) -> value {
+             // Jinja2's groupby(value, attribute, default=none, case_sensitive=false): the items
+             // stably sorted by the attribute, then cut into (grouper, list) pairs. Unless
+             // case_sensitive, string keys are lower-cased and the grouper is the lower-cased key.
+             args.ensure_count(2, 4);
+             if (!is_val<value_array>(args.get_pos(0))) {
+                 throw raised_exception("groupby: first argument must be an array");
+             }
+             const auto paths = parse_attr_paths(args.get_kwarg_or_pos("attribute", 1), false, "groupby");
+             if (paths.empty()) throw raised_exception("groupby: missing attribute");
+             value fallback = args.get_kwarg_or_pos("default", 2);
+             if (fallback->is_undefined() || fallback->is_none()) fallback = nullptr;
+             const bool case_sensitive = args.get_kwarg_or_pos("case_sensitive", 3)->as_bool();
+             const auto& items         = args.get_pos(0)->as_array();
+             value undef               = mk_val<value_undefined>();
+             std::vector<value> keys;
+             keys.reserve(items.size());
+             for (const auto& item : items) {
+                 args.ctx.checkpoint();
+                 keys.push_back(fold_case(attr_lookup(paths.front(), item, undef, fallback),
+                                          case_sensitive));
+             }
+             std::vector<value> groups;
+             std::vector<value> grouper, members;
+             const auto close_group = [&]() {
+                 if (members.empty()) return;
+                 auto pair = mk_val<value_tuple>(
+                     std::vector<value>{grouper.front(), mk_val<value_array>(std::move(members))});
+                 pair->group_pair = true;
+                 groups.push_back(pair);
+                 members.clear();
+                 grouper.clear();
+             };
+             for (const size_t i : order_by_keys(keys, 1, items.size(), false)) {
+                 if (!members.empty() && !(*grouper.front() == *keys[i])) close_group();
+                 if (members.empty()) grouper.push_back(keys[i]);
+                 members.push_back(items[i]);
+             }
+             close_group();
+             return mk_val<value_array>(std::move(groups));
+         }},
         {"batch",
          [](const func_args& args) -> value {
              args.ensure_count(2, 3);
@@ -1488,7 +1585,8 @@ const func_builtins& value_array_t::get_builtins() const {
                  current.push_back(item);
              }
              if (!current.empty()) {
-                 if (!fill->is_undefined()) {
+                 // omitted and fill_with=none both leave the last batch short, as in Jinja2
+                 if (!fill->is_undefined() && !fill->is_none()) {
                      while (static_cast<int64_t>(current.size()) < size) current.push_back(fill);
                  }
                  groups.push_back(mk_val<value_array>(std::move(current)));
@@ -1785,12 +1883,14 @@ bool value_compare(const value& a, const value& b, value_compare_op op) {
     auto compare = [op](const auto& lhs, const auto& rhs) {
         if (op == ge) return lhs >= rhs;
         if (op == gt) return lhs > rhs;
+        if (op == le) return lhs <= rhs;
         return lhs < rhs;
     };
     if (a->is_numeric() && b->is_numeric()) {
         const int order = numeric_order(*a, *b); // exact over int64; a NaN orders as nothing
         if (op == ge) return order == 0 || order == 1;
         if (op == gt) return order == 1;
+        if (op == le) return order == 0 || order == -1;
         return order == -1;
     }
     if (is_val<value_string>(a) && is_val<value_string>(b))
