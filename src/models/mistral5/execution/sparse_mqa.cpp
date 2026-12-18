@@ -114,8 +114,26 @@ void mixer(const SparseMqaOperands& p, int n, int context, KvCacheStorage storag
                     ops::kv_cache_append_batch(append.k, append.v, batch.positions.view({batch.width, batch.batch}),
                                                batch.table_rows, target, stream);
                 }
-                ops::qsa_mqa_attention(query, ids, counts, cache.layer, batch, temp.data, bytes, a, stream,
-                                       vq ? &append : nullptr);
+                // The prompt MMA kernel rounds differently from the
+                // fixed-split verification kernel. Preserve the latter's
+                // reduction at every width on the column-invariant path.
+                constexpr int tile = 16;
+                if (p.policy == ops::LinearPolicy::A16ColumnInvariant && n > tile && batch.batch == 1) {
+                    for (int first = 0; first < n; first += tile) {
+                        auto part = batch;
+                        part.width = std::min(tile, n - first);
+                        part.positions = batch.positions.slice(0, first, part.width);
+                        auto dst = a.slice(2, first, part.width);
+                        const ops::QsaAppend rows{append.k.slice(2, first, part.width),
+                                                  append.v.slice(2, first, part.width)};
+                        ops::qsa_mqa_attention(query.slice(2, first, part.width), ids.slice(1, first, part.width),
+                                               counts.slice(0, first, part.width), cache.layer, part,
+                                               temp.data, bytes, dst, stream, vq ? &rows : nullptr);
+                    }
+                } else {
+                    ops::qsa_mqa_attention(query, ids, counts, cache.layer, batch, temp.data, bytes, a, stream,
+                                           vq ? &append : nullptr);
+                }
             }
         }
     }
