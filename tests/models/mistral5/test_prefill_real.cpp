@@ -123,6 +123,68 @@ void wide_test(const char* path, const char* corpus, bool draft) {
     std::puts("PASS wide call logits and successors");
 }
 
+void graph_test(const char* path, const char* corpus) {
+    std::ifstream input(corpus);
+    std::vector<TokenId> ids(4096);
+    for (auto& id : ids) {
+        if (!(input >> id)) { throw std::runtime_error("need 4096 Tekken IDs"); }
+    }
+    EngineOptions opts;
+    opts.artifact_path = path;
+    opts.max_context = 4100;
+    opts.kv_cache = KvCacheStorage::Int8Group64;
+    opts.kv_capacity = KvCapacityPolicy::automatic();
+    opts.context_cache.enabled = opts.fast_paths = false;
+    std::vector<std::uint32_t> reference[2];
+    std::vector<TokenId> expected;
+    unsigned long long gold_drafts = 0, gold_accepted = 0;
+    for (int mode = 0; mode < 4; ++mode) {
+        const bool draft = mode >= 2;
+        opts.use_cuda_graph = (mode & 1) != 0;
+        if (draft) {
+            opts.speculative.backend = SpeculativeBackend::Mtp;
+            opts.speculative.draft_tokens = 1;
+        }
+        const auto plan = Engine::plan(opts);
+        Engine engine(opts);
+        const auto memory = engine.memory_summary();
+        if (!plan.fits || engine.options().use_cuda_graph != opts.use_cuda_graph ||
+            bool(memory.cuda_graph_allowance_bytes) != opts.use_cuda_graph ||
+            memory.cuda_graph_allowance_bytes != plan.vram.graph_allowance_bytes) {
+            throw std::runtime_error("graph allowance or route");
+        }
+        std::printf("draft %d graph %d allowance %llu measured %llu frames %u\n", draft, opts.use_cuda_graph,
+                    static_cast<unsigned long long>(memory.cuda_graph_allowance_bytes),
+                    static_cast<unsigned long long>(memory.cuda_graph_measured_bytes), memory.expert_cache.value().frames);
+        // The second and third draws straddle the two graph shapes.
+        for (int i = 0; i < 2; ++i) {
+            auto got = capture(engine, ids, i ? 4096 : 2047, true);
+            if (reference[i].empty()) { reference[i] = got; }
+            if (got != reference[i]) { throw std::runtime_error("captured target logits changed"); }
+        }
+        RequestOptions r;
+        r.output.raw = true;
+        r.stop.include_model_defaults = false;
+        r.execution.requested_output_tokens = 31;
+        r.execution.sampling.temperature = 0.0F;
+        auto run = engine.generate(engine.prepare_tokens(std::vector<TokenId>(ids.begin(), ids.begin() + 2047)), r);
+        if (expected.empty()) { expected = run.generated_token_ids; }
+        if (expected.size() != 31 || run.generated_token_ids != expected) {
+            throw std::runtime_error("graph or MTP changed the sparse continuation");
+        }
+        const auto& s = run.speculative;
+        if (mode == 2) {
+            gold_drafts = s.drafted_tokens;
+            gold_accepted = s.accepted_tokens;
+        }
+        if (draft && (!s.drafted_tokens || s.drafted_tokens != gold_drafts || s.accepted_tokens != gold_accepted)) {
+            throw std::runtime_error("graph changed proposal verification");
+        }
+        std::printf("sparse continuation accepted %llu/%llu\n", gold_accepted, gold_drafts);
+    }
+    std::puts("PASS eager and graph dense/sparse logits, greedy IDs and K1 acceptance");
+}
+
 void test(const char* path, const char* corpus) {
     std::ifstream input(corpus);
     std::vector<TokenId> ids(4096);
@@ -184,7 +246,9 @@ int main() {
         const auto* path = std::getenv("INFERNIX_TEST_MISTRAL5_FULL");
         const auto* corpus = std::getenv("INFERNIX_TEST_MISTRAL5_CORPUS");
         if (!path || !*path || !corpus || !*corpus) { return 77; }
-        if (const auto* mode = std::getenv("INFERNIX_TEST_MISTRAL5_WIDE")) {
+        if (std::getenv("INFERNIX_TEST_MISTRAL5_GRAPHS")) {
+            graph_test(path, corpus);
+        } else if (const auto* mode = std::getenv("INFERNIX_TEST_MISTRAL5_WIDE")) {
             wide_test(path, corpus, *mode == '1');
         } else {
             test(path, corpus);
