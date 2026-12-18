@@ -2253,13 +2253,52 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.8 MXFP4 routed experts (D6): the largest item
 
-- **Claimed (2026-12-18, Codex)** — Complete the MXFP4 expert
-  tier path. Exercise mixed host slots, demand reads, GPU fetch,
-  CPU service, serial landing, failure propagation and reuse
-  against the same exact expert oracle. Integrate the existing
-  offload tier with Nano planning, loading and execution. Compare
-  forced logits and generated IDs under RAM pressure with the full
-  bank. Keep SSD traffic, startup and steady state costs separate.
+- **Built (2026-12-18, Codex)** — `7633b3c76` (claim `277235955`).
+  Engine storage and execution for streamed native RG16 banks. Plan
+  slots and ring with the shared RAM ledger. Generation uses the same
+  cache controller and keeps addresses live for graph replay. Scoring
+  without frames retires the fetch ring at each chunk. Account for
+  the device pointer table, staging words, pinned and pageable slots.
+  CLI, server and launcher accept RAM and pin limits, exclusive layout
+  and stripe. NVFP4 CSF still refused.
+  - Files `src/models/mistral5/{sources.cmake,load/trunk.{cpp,h},
+    program/{cpu_assist,expert_tier,experts,lanes,score}.cpp,program/program.h}`,
+    `src/runtime/{engine/mistral5_instance,contract/option_table}.cpp`,
+    `src/serve/serve_options.cpp`, `apps/cli/options.cpp`, `include/infernix/types.h`,
+    `apps/launcher/{web/src/pages/configure/options.ts,assets/index.html.gz}`,
+    `tests/{test_launcher.cpp,fixtures/option_matrix.golden.txt,
+    models/mistral5/{tests.cmake,test_tier_real.cpp}}`,
+    `tools/bench/mistral5_drafting.py`, `docs/{cli,serving}.md`.
+  - Windows i9-13900K, RTX 5090, CUDA 13.4 MSVC Release,
+    `npm.cmd --prefix apps/launcher/web run build` passed with the
+    same Node deprecation and package licence-file warnings (877106 B
+    compressed). `build_native_target.bat infernix_mistral5_tier_real_test
+    infernix_mistral5_generation_real_test infernix-serve infernix
+    infernix-perplexity infernix_option_matrix_test infernix_launcher_test
+    infernix_serve_options_test infernix_mistral5_cpu_assist_real_test
+    infernix_ops_offloaded_moe_test` passed. Ran option matrix, serve
+    options and launcher tests in tests/Release, all passed (launcher
+    backup recovery exercised). `python -B -m tools.bench.mistral5_drafting
+    --help` showed the new layout comparison.
+  - `INFERNIX_TEST_MISTRAL5_TIER=<artifact>
+    infernix_mistral5_tier_real_test.exe` on M1, again with
+    `INFERNIX_TEST_MISTRAL5_STRIPE=m1-native.stripe`, and full Nano
+    unstriped all passed. Each compared 21 × 262144 logits twice on
+    three-chunk scoring and twice on forced CUDA Graph generation
+    with the full-bank staged control. Every float and forced ID exact.
+    Pin cap mutated to 32 MiB refused, trace targeting stripe refused.
+    INT8 KV, chunk 8, state off. Expert RAM 802160640 B (240 pinned
+    slots, 96 records initially loaded, no frames) scoring, 1069547520 B
+    generation (also 80 pageable, 144 initially loaded). M1 both
+    491 frames, 63 hits/12 adopted/345 CPU. Full 8215 frames,
+    4064 hits/304 adopted/7390 CPU, out of 14336 distinct experts.
+    Test overhead included, no inference timing claim.
+  - `infernix_ops_offloaded_moe_test.exe offloaded_moe_layer --idle-only`
+    exceeded the 246 s bound after passing the earlier configurations.
+    The non-idle member passed above. Actual two-drive speed,
+    automatic sizing on a smaller host, RAM resizing of the expert
+    tier and broad mixed traffic remain unqualified. `git diff
+    --cached --check`, local links and table widths passed.
 
 - **Built (2026-12-18, Codex)** — `071412bfa`, Op part of `277235955`.
   `src/ops/offloaded_sparse_moe/{cpu/miss_service.cpp,cuda/moe_layer.cu}`,
@@ -4982,6 +5021,12 @@ Tests taken from bugs other engines found on related Ops:
   - tensor-core sparse-MQA decode, fused single-rounding wide-residual write, dead-row skipping.
 
 ### 14.4 Model-level quality
+
+- **Claimed (2026-12-18, Codex)** — Run the IQS reference,
+  verification, prefill and decode arms with native Nano artifacts.
+  Preserve the effective weight set, expert arithmetic and KV type
+  in every comparison. Measure the independent corpus and report
+  any windows or routes that cannot be qualified.
 
 - **Built (2026-12-18, Codex)** — `ffd726964` (claim `7905bfe0a`).
   O17 exact 4,5 pilot, independent CPU engine, fixed inputs.
