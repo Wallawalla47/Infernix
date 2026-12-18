@@ -1358,6 +1358,14 @@ form, and `gdn_replay_fold`'s GDP geometry).
 
 ### 9.3 GDP parent projection, conv and output
 
+- **Claimed (2026-12-18, Codex)** — Measure the GDP Q8
+  [18432,3072] parent through the real split entry at decode,
+  verification and prefill widths. Compare the current invariant
+  SIMT route with fixed-reduction MMA, retaining only a measured
+  improvement subject to the independent Op oracle, bitwise
+  request invariance and real-model gates. Recheck prefill,
+  K0/K1 decode and quality if arithmetic changes.
+
 - **Built (2026-12-18, Codex)** — claim `5204ec2e0`, implementation `540ec8e92`.
   `src/models/mistral5/{load,execution}/gdp.{h,cpp}`, `load/projection.{h,cpp}`,
   `load/sparse_mqa.{h,cpp}`, `tests/models/mistral5/{real_matrix.h,test_gdp_real.cpp}`.
@@ -3563,10 +3571,67 @@ Tests taken from bugs other engines found on related Ops:
 
 ### 14.4 Model-level quality
 
-- **Claimed (2026-12-18, Codex)** — Probe the first GDP in the
-  4,5 slice. Compare input, parent projection, decay and beta,
-  readout, gated norm and output to an instrumented prefill and
-  repeat. Verify the tapped and untapped histories match.
+- **Claimed (2026-12-18, Codex)** — Add a separately identified
+  native IR RMSNorm control on the fork's native residual read.
+  Require actual dispatch counts and rerun both weight layouts,
+  holding the original captures fixed. Keep SQ5 unchanged.
+
+- **Built (2026-12-18, Codex)** — `da9b48c78`, claim `b89fc22c3`.
+  Optional first-GDP taps on extended prefill and repeat, paired
+  with exact checkpoint oracles. Files
+  `src/models/mistral5/execution/{gdp,trunk}.{h,cpp}`,
+  `tests/models/mistral5/{test_pair_real.cpp,test_r1_captures.py,check_gdp_trace.py}`,
+  `tools/mistral5/{upstream_check.py,reference/{r1_capture.py,README.md}}`.
+  - Windows RTX 5090, CUDA 13.4.92, MSVC Release (serial multi-pass
+    experiment also in tree, inactive on reference routes).
+    WSL pinned fork, Python 3.11.15 for host comparisons.
+    ```powershell
+    .\build_native_target.bat infernix_mistral5_pair_real_test infernix_mistral5_engine_real_test infernix_bench infernix-perplexity
+    & $py -B -m unittest discover -s tests/models/mistral5 -p test_r1_captures.py -v
+    & $py -m py_compile tools/mistral5/reference/r1_capture.py tools/mistral5/upstream_check.py tests/models/mistral5/test_r1_captures.py tests/models/mistral5/check_gdp_trace.py
+    & $py -B tests/models/mistral5/check_gdp_trace.py --help
+    ```
+    Build, seven CPU tests, syntax (two explicit test filenames
+    above), help, 55 local links, table shapes and owned
+    `git diff --check` passed. The test found a changed word and
+    rejected truncation, infinity and a duplicate boundary.
+  - Repeated the R1-SB and R1-EB plain/native commands below
+    with `--probe-gdp --repeat` on the same 64 IDs, using fresh
+    `$case-g1` captures and `engine-$case-g1` traces. Same paired
+    executable and `-m tools.mistral5.upstream_check` commands,
+    REFERENCE=1 for SB and LOSSLESS=1 for EB only. All passed
+    structural checks. Python `torch.load(..., map_location="cpu",
+    weights_only=True, mmap=True)` compared block words and IDs
+    with frozen runs, `Path.read_bytes()` compared four Engine
+    binaries per row (prefill and forced streams and logits).
+    Engine identical, all histories identical, fork GDP streams
+    identical. **Fork sparse streams varied** against those runs.
+    EB-native/SB-native/SB/EB changed 2098/0/4423/6274 words on
+    extended prefill and 2058/2339/0/2234 on repeat. Even before
+    attaching hooks, changed 23551/25057/27321/28077 words on the
+    first prompt and 1521–1991 per one-token step.
+  - Identical GDP inputs and all six boundaries across the four
+    captures within each implementation (CPU `torch.equal` and
+    `read_bytes`). No repeat variation. Engine vs fork differs
+    from position 0. Input/parent/gates/readout/gated norm/output
+    differing values 56391/673297/3726/81694/87110/165660, worst
+    relative L2 0.003530/0.003838/0.005238/0.010721/0.010338/0.010956.
+    ```powershell
+    & $py -B tests/models/mistral5/check_gdp_trace.py --source "$slice\served" --r1 "$slice\$case-g1" --engine "$slice\engine-$case-g1"
+    ```
+    All four on rows 0 and 70 plus sampled later ops, then all
+    input rows for SB-native. First 6144 words 1310 differences,
+    full 218112 words 56391. **Zero Engine errors** against SQ5.
+    Mutating the oracle to defer the BF16 cast until after the
+    norm weight matched every fork input word, including native
+    wide reads. Selecting that branch alone does not force the
+    norm Op's own native implementation. Later exact checks on
+    Engine operands passed 11 parent and 7 gate dots, all 64
+    readouts of head 0 at position 0, 192 gated norm words and 4
+    output dots. Corresponding fork differences 5/3/36/131/4.
+    Those samples include inherited error. This attributes the
+    first mismatch only. Full GDP trajectories and sparse-block
+    discrepancies remain open.
 
 - **Built (2026-12-18, Codex)** — `9ba3165e3`. Public M1 route for
   generation and scoring with BF16 KV and BF16 expert inputs.
