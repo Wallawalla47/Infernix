@@ -237,6 +237,23 @@ def test_the_verifier_refuses_a_changed_vision_word(tmp_path):
         verify(tmp_path / "source", out)
 
 
+def test_the_verifier_refuses_swapped_mtp_experts(tmp_path):
+    # Two same-shape experts exchanged in the source after conversion: each stored payload now meets the other's
+    # values, which no drafting format reproduces.
+    from tools.convert.verify_mistral5 import verify
+
+    _, out = _convert(tmp_path, components="text,mtp")
+
+    def swap(tensors):
+        a, b = "mtp_layers.0.experts.1.w2.", "mtp_layers.0.experts.2.w2."
+        for leaf in ("weight", "weight_scale"):
+            tensors[a + leaf], tensors[b + leaf] = tensors[b + leaf], tensors[a + leaf]
+
+    _rewrite(tmp_path / "source", swap)
+    with pytest.raises(AssertionError, match="decoded values differ"):
+        verify(tmp_path / "source", out)
+
+
 def test_the_verifier_refuses_a_changed_mtp_router(tmp_path):
     from tools.convert.verify_mistral5 import verify
 
