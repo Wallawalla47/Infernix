@@ -31,7 +31,7 @@
 #include "models/inkling2/program/test_taps.h"
 #include "runtime/speculative/ngram_proposer.h"
 #include "runtime/speculative/ngram_tree.h"
-#include "runtime/expert_offload/ram_monitor.h"
+#include "runtime/expert_offload/prefix_pressure.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/prefix_cache/prefix_holds.h"
 #include "runtime/prefix_cache/source_policy.h"
@@ -1169,9 +1169,7 @@ public:
         return prefix_ ? prefix_->ssd_retry_at() : std::nullopt;
     }
 
-    // ---- RAM pressure (Program::start_ram_resize, runtime::expert_offload::RamMonitor) ----
-    // As Qwen3.8-Flash-Next's (qwen4 ram_pressure.cpp maintain_ram), for the one RAM tier this Program has: the
-    // prefix cache's Host tier.
+    // The Engine can supply its maintenance waker before or after startup.
     void set_maintenance_waker(std::function<void()> waker) {
         const std::lock_guard<std::mutex> lock(waker_mutex_);
         if (ram_) { ram_->set_waker(waker); }
@@ -1180,49 +1178,15 @@ public:
 
     void start_ram_resize(std::uint64_t reserve_bytes, bool trim_host_tier) {
         if (!prefix_) { return; }
-        ram_ = std::make_unique<runtime::expert_offload::RamMonitor>(reserve_bytes, device_.device,
-                                                                     inkling2::testing::ram_available());
-        ram_->set_room(prefix_->host_tier_shrinkable_bytes(), prefix_->host_tier_growable_bytes());
-        ram_reserve_ = reserve_bytes;
-        ram_trim_    = trim_host_tier;
-        ram_->set_busy(ram_trim_); // the first maintenance trims
+        ram_ = std::make_unique<runtime::paged_prefix::HostPressure>(
+            *prefix_, device_.device, reserve_bytes, trim_host_tier, o_.diagnostics);
         const std::lock_guard<std::mutex> lock(waker_mutex_);
         if (waker_) { ram_->set_waker(waker_); }
     }
-
-    // The Host tier's resize, idle (maintain) and between rounds while requests run (maintain_busy). It advances the
-    // resize under way (the tier commits its moves and links or releases its chunks as the monitor's worker finishes
-    // them) and, with none under way, starts the one the monitor finds due: a release of whole chunks (the lowest-valued
-    // entries go, the rest are copied below the cut), or a growth of one step. A release is logged once complete, the
-    // growth steps together once they stop.
-    void maintain_ram(bool idle);
-
-    // Once, at the first maintenance after the start (the Engine is ready): an automatic Host tier was sized from the
-    // start's plan, and the process holds more than the plan counts once it runs (its CUDA context, the driver's copy
-    // of its code, runtime buffers), so it gives back what keeps less than --ram-free-mib available, whole chunks, to
-    // leave the reserve free as auto promises. Whether a release started.
-    bool trim_host_tier(HostMemoryWorker& worker) {
-        ram_trim_                     = false;
-        const std::uint64_t available = ram_->measure();
-        if (available >= ram_reserve_) { return false; }
-        if (prefix_->begin_host_release(ram_reserve_ - available, worker) == 0) { return false; }
-        ram_resize_ = RamResize{.release = true, .trim = true, .asked_at = available};
-        ram_->set_busy(true);
-        return true;
+    void maintain_ram(bool idle) {
+        if (ram_) { ram_->maintain(idle); }
     }
-    void report_trim(std::uint64_t available, std::uint64_t prefix) const {
-        if (prefix == 0) { return; }
-        constexpr double kGiB = 1024.0 * 1024.0 * 1024.0;
-        char text[256];
-        std::snprintf(text, sizeof(text),
-                      "RAM after the start: %.1f GiB available, under --ram-free-mib %.1f GiB: the automatic prefix "
-                      "cache gave back %.2f GiB",
-                      static_cast<double>(available) / kGiB, static_cast<double>(ram_reserve_) / kGiB,
-                      static_cast<double>(prefix) / kGiB);
-        report(DiagnosticLevel::Info, text);
-    }
-    // A release with the reading that asked for it; a growth with what is available after it.
-    void report_ram(bool release, std::uint64_t available, std::uint64_t prefix) const;
+
     void report(DiagnosticLevel level, const char* text) const noexcept {
         if (!o_.diagnostics.callback) { return; }
         try {
@@ -2011,19 +1975,7 @@ private:
     std::deque<std::uint64_t> rows_graph_order_;               // rows_graph's keys, least recently used first
     bool round_captured_ = false; // the decode round captured or evicted a graph
     std::uint64_t rows_captures_ = 0, rows_evictions_ = 0; // rows_graph's (report_rows)
-    // RAM pressure (start_ram_resize): the monitor, the reserve, the start's trim still to make, the resize under way,
-    // the growth not yet reported, and the Engine's waker.
-    struct RamResize {
-        bool release            = false;
-        bool trim               = false;
-        std::uint64_t asked_at  = 0;
-        std::uint64_t prefix    = 0;
-    };
-    std::unique_ptr<runtime::expert_offload::RamMonitor> ram_;
-    std::uint64_t ram_reserve_ = 0;
-    bool ram_trim_             = false;
-    std::optional<RamResize> ram_resize_;
-    std::uint64_t ram_grown_ = 0;
+    std::unique_ptr<runtime::paged_prefix::HostPressure> ram_;
     std::mutex waker_mutex_;
     std::function<void()> waker_;
     std::int32_t vocab_ = 0;

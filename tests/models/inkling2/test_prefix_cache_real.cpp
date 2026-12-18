@@ -41,6 +41,7 @@
 #include "models/inkling2/drafter_choice.h"
 #include "media/decode/decode.h"
 #include "models/inkling2/program/test_taps.h"
+#include "runtime/expert_offload/prefix_pressure.h"
 #include "models/resume_cold_probe.h"
 
 #include <algorithm>
@@ -211,10 +212,10 @@ void ssd_tier(const std::filesystem::path& artifact) {
 //     entries copied below the cut; at 4.5 GiB (between the two thresholds) nothing more changes; the continuation then
 //     resumes from the moved slabs and equals its cold run; 64 GiB available takes the tier back to its startup size.
 void ram_resize(const std::filesystem::path& artifact) {
-    namespace inkling_testing = infernix::models::inkling2::testing;
+    namespace pressure = infernix::runtime::paged_prefix::testing;
     constexpr std::uint64_t kGiB = 1ULL << 30U;
     std::atomic<std::uint64_t> available{64 * kGiB};
-    inkling_testing::set_ram_available([&available] { return available.load(); });
+    pressure::set_ram_available([&available] { return available.load(); });
     infernix::EngineOptions options = cache_options(artifact, infernix::KvCacheStorage::BFloat16, 4096, kContext);
     options.context_cache.host_capacity_bytes = 4 * kGiB;
     options.ram_resize                        = true;
@@ -255,7 +256,7 @@ void ram_resize(const std::filesystem::path& artifact) {
         await("no growth back to the startup size", [&](std::uint64_t now) { return now >= startup; }, 90);
         std::cout << "ram resize: grown back to " << host() / 1048576 << " MiB\n";
     }
-    inkling_testing::set_ram_available({});
+    pressure::set_ram_available({});
 }
 
 } // namespace

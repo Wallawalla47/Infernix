@@ -39,7 +39,6 @@ target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/program/pause_replay.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/prefix_program.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/program_setup.cpp"
-  "${CMAKE_CURRENT_LIST_DIR}/program/ram_pressure.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/rows_program.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/score.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/tree_program.cpp"

@@ -31,20 +31,9 @@ std::atomic<TreePolicy> trees_policy{TreePolicy::Cost};
 std::atomic<std::uint64_t> tree_round_count{0}, tree_side_wins{0}, tree_side_tokens{0}, shadow_full_syncs{0},
     shadow_syncs{0};
 std::mutex ram_mutex;
-std::function<std::uint64_t()> ram_reader; // ram_mutex
 ContextObserver context_watcher;           // ram_mutex
 
 } // namespace
-
-void set_ram_available(std::function<std::uint64_t()> reader) {
-    const std::lock_guard<std::mutex> lock(ram_mutex);
-    ram_reader = std::move(reader);
-}
-
-std::function<std::uint64_t()> ram_available() {
-    const std::lock_guard<std::mutex> lock(ram_mutex);
-    return ram_reader;
-}
 
 void set_context_observer(ContextObserver observer) {
     const std::lock_guard<std::mutex> lock(ram_mutex);

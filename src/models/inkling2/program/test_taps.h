@@ -95,11 +95,6 @@ struct TreeRounds {
 void record_known_captures(std::uint64_t count) noexcept;
 [[nodiscard]] std::uint64_t known_captures() noexcept;
 
-// The available RAM a Program's RAM monitor reads (start_ram_resize), for Programs started after the call: `reader`, or
-// the system's reading when empty (the default). The prefix cache test drives a release and a growth with it.
-void set_ram_available(std::function<std::uint64_t()> reader);
-[[nodiscard]] std::function<std::uint64_t()> ram_available();
-
 // With `on`, every Program takes the host prompt readout (the logits walked on the host, as the lossless route does) in
 // place of the device readout of ops::readout_logits, for the prompts that complete after the call. Off by default. The
 // constrained-decoding test's proof that the two agree.
