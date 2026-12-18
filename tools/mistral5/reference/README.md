@@ -135,6 +135,14 @@ The reference and lossless Nano paths both keep BF16 V. Treat the
 FP16 counts as a storage control, and the association between route
 changes and stream errors as observational.
 
+After verifying that pair, run
+`python tests/models/mistral5/check_sparse_trace.py --source SERVED --r1 CAPTURE --engine TRACE`.
+It evaluates the exact shortcut mixture, RMSNorm, router projection,
+sigmoid and biased top ten on each set of saved post-GDP streams at
+position zero and every route exchange. The gaps are between ranks
+ten and eleven. The fork-side calculation is a counterfactual on its
+inputs. Only Infernix must match that definition.
+
 The two default diagnostics use A16 activations in Infernix. For R1-SB the fork
 uses MXFP8 activations on selected projections. Treat every envelope
 exceedance as a finding requiring attribution. This does not qualify

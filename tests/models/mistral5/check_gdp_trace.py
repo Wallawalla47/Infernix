@@ -24,6 +24,10 @@ from tools.mistral5.upstream_check import GDP_WIDTHS  # noqa: E402
 def input_row(embedding, logits, gain, eps):
     mix = sum(op.bf16_of(op.cr32(op.cr.SIGMOID, op.bf16_value(v))) for v in logits)
     row = [op.round_fraction(mix * op.bf16_value(v), 8) for v in embedding]
+    return normalized_row(row, gain, eps)
+
+
+def normalized_row(row, gain, eps):
     mean = op.f32_of(sum(op.bf16_value(v)**2 for v in row) / len(row))
     inv = op.cr32(op.cr.RSQRT, op.f32_of(mean + op.f32_value(op.f32_bits(eps))))
     answer, single_cast = [], []
@@ -36,10 +40,10 @@ def input_row(embedding, logits, gain, eps):
     return answer, single_cast
 
 
-def dot(x, y):
-    # Exact signed integer product in units of 2^-298. A single BF16 rounding.
+def dot(x, y, precision=8):
+    # Exact signed integer product in units of 2^-298. One final rounding.
     return op.round_scaled(sum(op.f32_int(a << 16) * op.f32_int(b << 16)
-                               for a, b in zip(x, y, strict=True)), 2 * op.F32_SCALE, 8)
+                               for a, b in zip(x, y, strict=True)), 2 * op.F32_SCALE, precision)
 
 
 def probes(a, b):
