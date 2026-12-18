@@ -2613,6 +2613,15 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 11. Decode pipeline and prefill
 
+- **Claimed (2026-12-18, Codex)** — Measure pp4096 at 128, 512,
+  1,024, 2,048 and 4,096 columns on the same 4,096-token context,
+  default load, INT8 KV, one lane, drafting off. One fresh load per
+  width, first repetition and both repeats shown separately. Use the
+  §2 Tekken file starting at offset zero (wrap after 3,000). Profile
+  the 512-column prefill and depth-one tg32 to locate the expensive
+  kernels before changing their schedules. Verify the selected width
+  against the same tokens and the reference checks before promotion.
+
 - **Decode.** Every per-(B, T) shape is captured as a graph at startup (L22). Each chain is PDL. The expert stream runs
   the routed branch from the block input (D10). Miss service follows Flash-Next's multiplicity planner with its
   link-price floor. Calibrated expert order and `.expert-state` give the warm start.
@@ -2991,11 +3000,95 @@ Tests taken from bugs other engines found on related Ops:
 
 ### 14.4 Model-level quality
 
-- **Claimed (2026-12-18, Codex)** — Upstream comparison on a frozen R1
-  slice. Capture all three post-block streams, teacher-forced target
-  logits and greedy divergence, with explicit history and route checks.
-  Diagnose served A16 against R1-SB and its native wide-read control
-  separately. Neither is the future exact arithmetic M1 gate.
+- **Built (2026-12-18, Codex)** — `c82f9cf34`, registration `be0076926`,
+  invariant sparse mixer `7abc3f114`, tests registered alongside §12.
+  `src/models/mistral5/execution/trunk.{h,cpp}`,
+  `tests/models/mistral5/{test_pair_real.cpp,tests.cmake,test_r1_captures.py}`,
+  `tools/mistral5/{upstream_check.py,reference/{r1_capture.py,README.md}}`.
+  Capture complete BF16 post-write streams. Check tapped scoring and
+  forced decoding against the corresponding public Engine logits, keep
+  the first free divergence, then compare the same forced histories.
+  - Windows Python 3.11.15:
+    ```powershell
+    $env:OPENBLAS_NUM_THREADS='1'
+    E:\Infernix\.local\venv311-cuda\Scripts\python.exe -B -m unittest discover -s tests/models/mistral5 -p test_r1_captures.py -v
+    E:\Infernix\.local\venv311-cuda\Scripts\python.exe -m py_compile tools/mistral5/reference/r1_capture.py tools/mistral5/reference/capture_checks.py tests/models/mistral5/test_r1_captures.py tools/mistral5/upstream_check.py
+    ```
+    Five CPU tests passed, including the follow-up separate decode
+    traces. Caught changes to the prompt, suffix, positions, arithmetic,
+    manifest, residual control and the internal equality marker. The
+    synthetic greedy divergence was correctly recorded at output zero
+    while logit comparison still included the last forced row.
+  - Windows RTX 5090, MSVC Release, CUDA 13.4.92, WSL R1 at `16916ca`,
+    same locks as §12. First used the binaries from §12's first build.
+    ```powershell
+    $source='E:\Infernix-Models\sources\NemoChonk-Nano-95B-A7B-Preview'
+    $slice='E:\Infernix\.local\nemochonk\slices\codex-m1-1218'
+    $py='E:\Infernix\.local\venv311-cuda\Scripts\python.exe'
+    & $py -I tools/mistral5/reference/build_slices.py $source $slice --source $source
+    & $py -B -m tools.convert --model "$slice\served" --recipe mistral5_nano --components text --device cpu --out "$slice\m1.infernix"
+    $linux='/mnt/e/Infernix/.local/nemochonk/slices/codex-m1-1218'
+    $code='/mnt/e/Infernix/.local/wt-mistral5-design/tools/mistral5/reference'
+    wsl.exe --exec timeout -k 10s 220s bash "$code/run_r1.sh" "$linux/served" "$linux/R1-SB" --ids "$code/r1_prompt_ids.json" --prompt-tokens 64 --kv-cache-dtype bfloat16 --repeat
+    wsl.exe --exec timeout -k 10s 220s bash "$code/run_r1.sh" "$linux/served" "$linux/R1-SB-native" --ids "$code/r1_prompt_ids.json" --prompt-tokens 64 --kv-cache-dtype bfloat16 --repeat --native-wide-reads
+    $env:INFERNIX_TEST_MISTRAL5_SLICE="$slice\m1.infernix"
+    $env:INFERNIX_TEST_MISTRAL5_R1="$slice\R1-SB"
+    $env:INFERNIX_TEST_MISTRAL5_TRACE="$slice\engine-R1-SB"
+    .\build-windows\tests\Release\infernix_mistral5_pair_real_test.exe
+    ```
+    Full vocabulary, M*E, 2,104/2,097 tensors, 50 artifact objects.
+    Both fork runs passed, 40 native gate evaluations for the control.
+    Optional torchcodec missing, text unaffected. Initial Engine pairing
+    failed forced decode vs scoring. Retried before (v2) and after
+    (v3, binaries from §12 depth sweep) changing
+    `src/models/mistral5/execution/sparse_mqa.cpp`. Use the following
+    commands once per version with fresh directories.
+    ```powershell
+    $v='v3' # v2 for the failing control
+    foreach ($case in @('R1-SB','R1-SB-native')) {
+        $env:INFERNIX_TEST_MISTRAL5_R1="$slice\$case"
+        $env:INFERNIX_TEST_MISTRAL5_TRACE="$slice\engine-$case-$v"
+        .\build-windows\tests\Release\infernix_mistral5_pair_real_test.exe
+        & $py -B -m tools.mistral5.upstream_check --source "$slice\served" --r1 "$slice\$case" --engine "$slice\engine-$case-$v" --out "$slice\compare-$case-$v.json"
+    }
+    ```
+    Both v2 controls failed. Comparing little-endian BF16 words of
+    `streams.bf16` and `decode-streams.bf16` reshaped [2,71,9216]
+    isolated 5,893 unequal words in the sparse block at positions
+    64–70, zero in GDP. Internal max logit delta 0.00901222, KL
+    1.57e-6 despite 8/8 top-1. Prompt MMA above 16 columns changed
+    rounding. The single-row A16ColumnInvariant path now tiles the
+    same fixed-split attention as verification. Prefill bits can
+    change. Both v3 tests passed the strict check with zero unequal
+    words in all streams, zero logit difference and zero KL. Tapped
+    and public paths agree. No further synthetic mutation.
+  - **External quality still open.** Served weights, BF16 KV, A16
+    engine versus the fork with its own activation rounding. SB and
+    native respectively, max KL and top-1.
+    * Against fork decode, 0.00093924 and 0.00094098, both 7/8
+      before and after. Free greedy first disagrees at output index
+      5 (position 68), 96721 versus 10087. Against fork prefill,
+      0.00091599 and 0.00090080 before, slightly worse 0.00091611
+      and 0.00090336 after, 9/9 and 8/9 throughout.
+    * Fork decode versus its own prefill is 0.00102669 and
+      0.00106052, 7/8 and 8/8. The engine loses one native winner
+      and both mean decode KLs (0.00017213 and 0.00016125) exceed
+      these self comparisons (0.00015043 and 0.00015550).
+    * Worst v3 stream relative L2 in GDP is 0.639%, native third
+      stream exact. Sparse block reaches 24.308% and 23.315% vs
+      decode, 21.454% and 24.292% vs prefill. Investigate activation
+      rounding and route changes before any parity claim. This is
+      neither the exact M1 gate nor a full-model quality evaluation.
+  - Repeated the §2 plain `infernix_bench -pg 128,32` and
+    `run_serve_ttft_campaign.py --campaign mistral5` commands with
+    only output names changed to `tile-1.json` and `ttft-tile-1`.
+    Both passed. Tok/s in order, prefill 159.55/183.93/202.47,
+    decode 63.96/95.07/109.57. All lower than the initial runs.
+    Short TTFT ms 472.22/404.95/342.56, long
+    24462.75/16572.31/16518.09, all higher (worst relative increase
+    13.2% short warm-1). Same token counts. Single triplets across
+    builds with the §12 changes too, no isolated causal claim.
+    Keep the equality fix, investigate the extra launches.
 
 - **Built (2026-12-18, Codex)** — `f9e25a702`, isolated native residual
   control and capture validation. `tools/mistral5/reference/{README.md,r1_capture.py,capture_checks.py,run_r1.sh}`
