@@ -5,6 +5,11 @@ infernix_add_test(infernix_mistral5_tokenizer_golden_real_test CPU
   LIBRARIES infernix_text infernix::json
   NEEDS_SOURCE_DIR)
 set_tests_properties(infernix_mistral5_tokenizer_golden_real_test PROPERTIES SKIP_RETURN_CODE 77)
+# The text config on the checkpoint's params.json: sizes, blocks and every refusal (CPU only, fixture in the tree).
+infernix_add_test(infernix_mistral5_config_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_config.cpp"
+  LIBRARIES infernix_model_loading infernix::json
+  NEEDS_SOURCE_DIR)
 # The v15 chat encoding against mistral-common's ids, and its Python JSON against Python's (CPU only): skips without
 # INFERNIX_TEST_MISTRAL5_TEKKEN (generate_chat_golden.py writes the golden).
 infernix_add_test(infernix_mistral5_chat_encoding_golden_real_test CPU
