@@ -1435,6 +1435,8 @@ std::string format_json(const BenchEnvironment& env, const std::vector<std::stri
         << "    \"planned_slack_bytes\": " << env.memory.planned_slack_bytes << ",\n"
         << "    \"cuda_graph_allowance_bytes\": " << env.memory.cuda_graph_allowance_bytes << ",\n"
         << "    \"cuda_graph_measured_bytes\": " << env.memory.cuda_graph_measured_bytes << ",\n"
+        << "    \"expert_frames\": "
+        << (env.memory.expert_cache ? std::to_string(env.memory.expert_cache->frames) : "null") << ",\n"
         << "    \"kv_payload_bytes\": " << env.memory.kv_payload_bytes << "\n"
         << "  },\n"
         << "  \"config\": {\n"
@@ -1581,6 +1583,11 @@ std::string format_json(const BenchEnvironment& env, const std::vector<std::stri
                 << "          \"constraint_draft_wait_exposed_seconds\": "
                 << number(rep.constraint_draft_wait_exposed_seconds) << ",\n";
             append_timings_json(out, rep.timings, "          ");
+            if (const auto& cache = rep.expert_cache) {
+                out << ",\n          \"expert_cache_interval\": {\"routed\": " << cache->routed
+                    << ", \"hits\": " << cache->hits << ", \"decode_routed\": " << cache->decode_routed
+                    << ", \"decode_hits\": " << cache->decode_hits << '}';
+            }
             out << ",\n";
             append_speculative_json(out, rep.speculative, "          ");
             out << "\n        }" << (r + 1 == result.reps.size() ? "" : ",") << '\n';

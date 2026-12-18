@@ -123,6 +123,11 @@ For Mistral 5 Nano, pass the artifact path to `--weights` and select the
 with `--weight-set`. The benchmark reports the resolved set in the table,
 CSV and JSON (`config.weight_set`, schema 32). Keep it fixed for timing
 comparisons. Measure user-facing TTFT with the HTTP campaign linked above.
+For a model with offloaded experts, JSON also reports the number of
+GPU frames in `memory.expert_frames` and, where available, each row's
+`expert_cache_interval`. These are engine-wide lookup and hit deltas
+during the request, including other lanes when they overlap. Do not sum
+overlapping intervals. Decode counts include verification calls.
 
 `--prompt-ids FILE` replaces corpus slices with one exact prompt (comma- or space-separated ids, such
 as a chat-templated fixture); each `-n N` then prefills it and decodes `N` tokens (`-p` and `-pg` are

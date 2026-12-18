@@ -139,6 +139,7 @@ struct RepTiming {
     std::uint32_t generated_output_tokens = 0;
     std::optional<ConstraintObservation> constraint;
     double constraint_draft_wait_exposed_seconds = 0.0;
+    std::optional<ExpertCacheStats> expert_cache;
 };
 
 // The concurrent rows' prompts as built (RX-41): how many differ, and the longest prefix two of them share. Equal

@@ -177,7 +177,8 @@ void run_repetition(infernix::Engine& engine, const infernix::bench::BenchEnviro
         if (measured) {
             measured->reps.push_back({result.timings, std::move(result.speculative), count,
                                       result.constraint,
-                                      result.engine_timing.constraint_draft_wait_exposed_seconds});
+                                      result.engine_timing.constraint_draft_wait_exposed_seconds,
+                                      result.expert_cache});
         }
     }
     if (measured) { measured->repetition_wall_seconds.push_back(wall_seconds); }

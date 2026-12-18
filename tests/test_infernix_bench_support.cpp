@@ -588,6 +588,13 @@ int test_report_contract() {
                        "report schema v32, weight set absent on other families");
     auto nano = env;
     nano.load.weights_converted_at_load.emplace().weight_set = "exact";
+    nano.memory.expert_cache.emplace().frames = 322;
+    auto measured = results;
+    measured.front().reps.front().expert_cache = infernix::ExpertCacheStats{81, 31, 21, 6};
+    const auto interval = Json::parse(qb::format_json(nano, {"bench"}, measured));
+    failures += expect(interval["memory"]["expert_frames"] == 322 &&
+                       interval["tests"][0]["reps"][0]["expert_cache_interval"]["decode_hits"] == 6,
+                       "benchmark records the frame count and the per-request hit interval");
     failures += expect(Json::parse(qb::format_json(nano, {"bench"}, results)).at("config").at("weight_set") == "exact" &&
                            qb::format_csv(nano, results).find(",exact,") != std::string::npos &&
                            qb::format_table(nano, results).find(" weight_set=exact") != std::string::npos,
