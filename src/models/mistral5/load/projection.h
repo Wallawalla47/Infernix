@@ -1,13 +1,14 @@
 #pragma once
 
 #include "models/q8_weights.h"
+#include "infernix/types.h"
 
 #include <initializer_list>
 #include <string>
 
 namespace infernix::models::mistral5 {
 
-enum class WeightSet { Default, Served, Exact };
+using WeightSet = Mistral5Weights;
 enum class ProjectionForm { Stored, Q8, Mxfp8, Draft };
 
 struct Member {

@@ -28,11 +28,17 @@ struct TrunkCall {
     SparseMqaCall sparse;
     Tensor source_slots, destination_slots;
     const GdnReplayRecords* records = nullptr; // verification, source slots only
+    // Optional BF16 [3072,layers] next-mixer features (last: final
+    // readout) at one input column, for score_tokens hidden readout.
+    Tensor readout;
+    int readout_column = -1;
     DeviceFault fault;
 };
 
 [[nodiscard]] TrunkWorkspace trunk_workspace_bytes(const TextTrunk& trunk, int max_columns, int max_context,
                                                     KvCacheStorage storage);
+
+void vocabulary_logits(const Weight& head, const Tensor& hidden, Tensor& logits, cudaStream_t stream);
 
 // Unpadded single-sequence or compact decode. States are prospective:
 // commit lengths and publish destination slots only after success.

@@ -1,0 +1,185 @@
+#include "runtime/engine/mistral5_instance.h"
+
+#include "core/startup.h"
+#include "models/registry.h"
+#include "runtime/engine/diagnostics.h"
+#include "runtime/engine/engine_plan.h"
+#include "runtime/engine/instance_common.h"
+#include "runtime/engine/kv_capacity.h"
+#include "runtime/expert_offload/memory_plan.h"
+#include "text/tokenizer.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <stdexcept>
+
+namespace infernix::runtime {
+namespace m = models::mistral5;
+
+EngineOptions normalize_mistral5_options(EngineOptions o) {
+    if (o.purpose != EnginePurpose::CausalScoring) {
+        throw std::invalid_argument("Mistral 5 currently supports offline causal scoring only");
+    }
+    if (o.max_context_auto) { throw std::invalid_argument(kMaxContextAutoScoring); }
+    if (o.max_context < 2 || o.max_context > 1048576 || o.rope_yarn_factor != 1.0F) {
+        throw std::invalid_argument("Mistral 5 requires a native context in [2,1048576] and no YaRN override");
+    }
+    if (o.lossless || o.reference || o.lossless_noise_seed || o.logits_dtype != LogitsDtype::FP32 ||
+        o.expert_a4_activations || o.a8_activations || o.q8_weights || o.kv_window_cache ||
+        !o.fast_path_candidates.empty() || !o.fast_path_exclusions.empty() || o.expert_tail_skip ||
+        o.original_int8_prefill_kernel || o.original_nvfp4_prefill_kernel) {
+        throw std::invalid_argument("Mistral 5 scoring requires A16, FP32 logits and --weights default|served|exact");
+    }
+    if (!o.lora_path.empty() || !o.loop_adapter_path.empty() || !o.ablate_sidecar_path.empty() ||
+        !o.chat_template_path.empty() || o.dynamic_ablation || o.loop_passes || o.loop_default_passes ||
+        o.loop_prompt_split || o.loop_cd_omega != 0 || !o.ngram_volume_path.empty()) {
+        throw std::invalid_argument("Mistral 5 scoring takes native text without adapters or ablation");
+    }
+    if (o.expert_ram_bytes || o.expert_ram_layout || o.expert_csf || o.expert_pin_bytes ||
+        !o.expert_stripe_path.empty() || !o.expert_state_path.empty() || !o.route_trace_path.empty()) {
+        throw std::invalid_argument("Mistral 5 scoring uses full pinned MXFP4 expert banks");
+    }
+    if (o.mistral5_weights != Mistral5Weights::Default && o.mistral5_weights != Mistral5Weights::Served &&
+        o.mistral5_weights != Mistral5Weights::Exact) {
+        throw std::invalid_argument("invalid Mistral 5 weights");
+    }
+    if (o.prefill_chunk > 4096) { throw std::invalid_argument("Mistral 5 scoring chunk exceeds 4096"); }
+    o.prefill_chunk = std::min(o.max_context, o.prefill_chunk ? o.prefill_chunk : 128U);
+    o.kv_capacity = KvCapacityPolicy::explicit_capacity(o.max_context);
+    if (o.max_concurrency > 1 || o.enable_vision || !o.context_cache.hybrid.persistent_file.empty() ||
+        o.speculative.backend != SpeculativeBackend::None || o.speculative.backend_auto ||
+        !o.speculative.draft_model.empty() || o.speculative.ngram_draft_tokens) {
+        publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5 scoring uses one window without vision, speculation or prefix reuse");
+    }
+    o.max_concurrency = 1;
+    o.max_pending_requests = 1;
+    o.decision_lanes = 0;
+    o.context_cache = ContextCacheOptions{.enabled = false};
+    o.enable_vision = false;
+    o.speculative = {};
+    o.fast_paths = false;
+    o.embedding_host = true;
+    o.use_cuda_graph = false;
+    return o;
+}
+
+ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& device, EnginePlan* planned) {
+    const auto start = std::chrono::steady_clock::now();
+    artifact::Reader reader(o.artifact_path);
+    StartupPhaseScope planning(o.startup_observer, StartupPhase::TargetPlan);
+    artifact::Binder resources(reader);
+    const auto token = resources.resource("text", "tekken.json");
+    auto plan = m::plan_trunk(reader, o.mistral5_weights);
+    plan.direct.host_reserve_bytes = o.ram_free_bytes;
+    const auto weights = plan.device_bytes();
+    const auto pinned = plan.direct.pinned_capacity_bytes;
+    const auto host = host_memory_snapshot();
+    const auto vram = open_vram_budget_source(device.device, o.vram_past_budget)->query();
+    const auto headroom = expert_offload::display_headroom(vram.display, false, o.vram_headroom_bytes);
+    const auto arch = std::string(models::architecture_name(models::Architecture::Mistral5));
+    const auto allocations = std::array<std::uint64_t, 3>{plan.direct.device_capacity_bytes,
+                                                         plan.converted.bytes, plan.constant_bytes()};
+    const auto required = planned_start_device_bytes(allocations);
+    const auto free = free_device_bytes(vram);
+    const auto after = planned_free_after_weights(free, required);
+    const auto budget = after > headroom ? after - headroom : 0;
+    const auto ram = pinned + plan.direct.later_pinned_bytes;
+    auto reason = artifact::pinned_shortfall(plan.direct, host.available_physical);
+    if (reason.empty() && host.available_commit < ram) { reason = "Mistral 5 scoring exceeds available host commit"; }
+    // Prepare native views at the same offsets as a load. Planning only
+    // reads the small binding constants and never allocates the payloads.
+    auto geometry = m::load_trunk(reader, m::TrunkPlan(plan), nullptr);
+    auto layout = m::plan_score(geometry, o);
+    const auto pages = layout.state.spec.main_pages;
+    const auto payload = layout.state.main.payload_bytes();
+    if (planned) {
+        planned->architecture = arch;
+        plan_readings(*planned, device.props.name, vram, host, o);
+        auto& v = planned->vram;
+        v.weights_bytes = weights;
+        v.kv_bytes = payload;
+        v.kv_tokens = pages * 64;
+        v.page_group_tokens = 64;
+        v.bytes_per_page_group = payload / pages;
+        v.workspace_bytes = layout.bytes - layout.state.bytes;
+        v.minimum_reservation_bytes = layout.bytes;
+        v.planned_bytes = required + layout.bytes;
+        v.headroom_bytes = headroom;
+        v.left_bytes = budget > layout.bytes ? budget - layout.bytes : 0;
+        planned->ram.pinned_bytes = pinned;
+        planned->ram.experts_bytes = pinned - 2ULL * geometry.config.vocab_size * geometry.config.hidden;
+        planned->ram.tier = EnginePlanExpertTier::Full;
+        plan_ram_totals(*planned, ram);
+        if (!reason.empty()) { plan_refuse(*planned, reason); }
+        if (layout.bytes > budget) { plan_refuse(*planned, "Mistral 5 scoring exceeds available VRAM"); }
+        planning.complete();
+        return {};
+    }
+    if (!reason.empty()) { throw std::runtime_error(reason); }
+    if (layout.bytes > budget) { throw std::runtime_error("Mistral 5 scoring exceeds available VRAM"); }
+    const SequenceCapacityCurve curve{64, pages, pages, layout.bytes, payload / pages};
+    auto resolution = resolve_kv_capacity(o.kv_capacity, curve, budget, 0);
+    resolution.automatic_headroom_bytes = headroom;
+    planning.complete();
+    ConstructedMistral5 out;
+    auto& summary = out.load;
+    summary.model_name = o.artifact_path.stem().string();
+    summary.architecture = arch;
+    summary.weight_formats = {"bf16", "fp32", "mxfp4_e2m1_g32_e8m0"};
+    if (o.mistral5_weights != Mistral5Weights::Exact) { summary.weight_formats.push_back("fp8_e4m3fn_g32_e8m0"); }
+    if (o.mistral5_weights == Mistral5Weights::Default) { summary.weight_formats.push_back("q8_g32_fp16"); }
+    summary.prefill_signature = "mistral5-a16";
+    summary.prefill_chunk = o.prefill_chunk;
+    summary.fast_paths_disabled = true;
+    summary.request_invariant = true;
+    const char* set = o.mistral5_weights == Mistral5Weights::Default ? "default (MXFP8 + lossy Q8)"
+                    : o.mistral5_weights == Mistral5Weights::Served ? "served (MXFP8 + BF16)" : "exact (BF16)";
+    publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
+                       "Mistral 5 weights %s, %zu converted matrices, MXFP4 experts pinned, A16, FP32 logits",
+                       set, plan.converted.matrices.size());
+    std::uint64_t upload = 0;
+    for (const auto& item : plan.converted.matrices) {
+        upload += reader.geometry(item.object).bytes + (item.scales.empty() ? 0 : item.geometry.elements / 16);
+    }
+    StartupPhaseScope frontend_phase(o.startup_observer, StartupPhase::FrontendInitialize);
+    const auto json = resources.host_object(token);
+    auto tokenizer = std::make_shared<const text::Tokenizer>(text::TokenizerResources{
+        .tokenizer_json = std::string_view(reinterpret_cast<const char*>(json.data()), json.size()),
+        .pipeline = text::TokenizerPipeline::Tekken});
+    if (tokenizer->vocab_size() != geometry.config.vocab_size) {
+        throw artifact::ArtifactError("Mistral 5 Tekken and vocabulary sizes differ");
+    }
+    m::Frontend frontend({tokenizer}, {.max_context = o.max_context,
+                                      .thinking_budget_message = o.thinking_budget_message,
+                                      .grammar_cache_bytes = o.grammar_cache_bytes});
+    frontend_phase.complete();
+    auto& metadata = out.metadata;
+    metadata = base_metadata(summary.model_name, tokenizer->vocab_size(), geometry.config.hidden,
+                             geometry.config.max_position_embeddings);
+    metadata.weights_id = "mxfp4_e2m1_g32_e8m0";
+    for (const auto& [name, binding] : reader.directory().bindings) {
+        if (name.starts_with("text/")) { metadata.parameters += binding.elements; }
+    }
+    // Encoded weight payloads exclude arena padding and the derived activation LUT.
+    for (const auto& item : plan.direct.device_objects) { metadata.weight_bytes += item.bytes; }
+    for (const auto& item : plan.direct.pinned_objects) { metadata.weight_bytes += item.bytes; }
+    for (const auto& item : plan.converted.matrices) { metadata.weight_bytes += item.prefix_bytes + item.geometry.bytes; }
+    metadata.weight_bytes += plan.constants.size() * (4 * 16896 * 2 + 48 * 4 + 1536 * 2);
+    StartupPhaseScope materialize(o.startup_observer, StartupPhase::WeightsMaterialize);
+    auto trunk = m::load_trunk(reader, std::move(plan), &device);
+    materialize.complete();
+    fill_load_stats(summary, trunk.backing.stats(), false, start);
+    summary.artifact_bytes_read += upload + json.size();
+    summary.host_to_device_bytes += upload + trunk.constants.bytes;
+    summary.peak_staging_bytes = std::max<std::uint64_t>(summary.peak_staging_bytes, 2 * plan.converted.slot_bytes);
+    summary.device_object_count += plan.converted.matrices.size();
+    StartupPhaseScope init(o.startup_observer, StartupPhase::ProgramInitialize);
+    out.instance.reset(new Mistral5Instance{std::move(trunk), std::move(frontend), resolution, nullptr});
+    out.instance->program = std::make_unique<m::ScoreProgram>(out.instance->model, std::move(layout), device);
+    init.complete();
+    return out;
+}
+
+} // namespace infernix::runtime

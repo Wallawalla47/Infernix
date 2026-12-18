@@ -425,6 +425,10 @@ enum class EnginePurpose : std::uint8_t {
     CausalScoring,
 };
 
+// Mistral 5 trunk weight representation. Exact refers to the stored
+// weights and does not select correctly rounded execution.
+enum class Mistral5Weights : std::uint8_t { Default, Served, Exact };
+
 enum class KvCapacityMode : std::uint8_t {
     Explicit,
     Automatic,
@@ -996,6 +1000,7 @@ struct EngineOptions {
     // Every route stays column- and request-invariant. Other artifacts, the reproducible route and the lossless route
     // refuse it.
     bool q8_weights                    = false;
+    Mistral5Weights mistral5_weights   = Mistral5Weights::Default;
     // Qwen3.5-family artifacts (--embedding-host): keep the token embedding in pinned host memory and
     // gather its rows zero-copy, as artifacts with offloaded experts already do, so its VRAM (1.18 GiB on
     // the 27B) goes to the KV and prefix caches. Same bits; a prefill chunk reads its rows over the link.

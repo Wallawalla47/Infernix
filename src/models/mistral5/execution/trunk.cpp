@@ -134,24 +134,38 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
         if constexpr (run) {
             finish_block(layer.wide, ffn, streams, update, layer.latent ? &routed : nullptr, reads(i + 1), work,
                          stream, layer.latent ? &experts->done : nullptr);
+            if (call.readout.data) {
+                const auto& from = i + 1 == trunk.layers.size() ? hidden : x;
+                CUDA_CHECK(cudaMemcpyAsync(static_cast<std::uint16_t*>(call.readout.data) + i * 3072,
+                                           static_cast<const std::uint16_t*>(from.data) + call.readout_column * 3072,
+                                           3072 * 2, cudaMemcpyDeviceToDevice, stream));
+            }
         } else if (ffn) {
             (void)work.alloc_bytes(finish_block_workspace_bytes(ffn, n));
         }
     }
     if constexpr (run) {
-        if (logits) {
-            if (trunk.head.qtype == QType::BF16) {
-                const Tensor head(const_cast<void*>(trunk.head.qdata), DType::BF16, {trunk.head.k, trunk.head.n});
-                const Tensor* weights[] = {&head};
-                ops::projection_fp32(hidden, weights, *logits, stream);
-            } else {
-                ops::projection_fp32(hidden, trunk.head, *logits, stream);
-            }
-        }
+        if (logits) { vocabulary_logits(trunk.head, hidden, *logits, stream); }
     }
 }
 
 } // namespace
+
+void vocabulary_logits(const Weight& head, const Tensor& hidden, Tensor& logits, cudaStream_t stream) {
+    if (head.qtype != QType::BF16) {
+        ops::projection_fp32(hidden, head, logits, stream);
+        return;
+    }
+    // The BF16 head's tensor-core reduction order is fixed at widths
+    // 1..16. Wider calls use that same order on consecutive tiles.
+    const Tensor rows(const_cast<void*>(head.qdata), DType::BF16, {head.k, head.n});
+    const Tensor* weights[] = {&rows};
+    for (int start = 0; start < hidden.ne[1]; start += 16) {
+        const int n = std::min(16, hidden.ne[1] - start);
+        auto out = logits.slice(1, start, n);
+        ops::projection_fp32(hidden.slice(1, start, n), weights, out, stream);
+    }
+}
 
 TrunkWorkspace trunk_workspace_bytes(const TextTrunk& trunk, int max_columns, int max_context, KvCacheStorage storage) {
     WorkspaceLayoutBuilder plan, experts;
@@ -166,6 +180,11 @@ void trunk_forward(const TextTrunk& trunk, const Tensor& ids, TrunkCall& call, T
     const auto& cfg = trunk.config;
     const auto& batch = call.sparse.batch;
     const int n = ids.ne[0];
+    if (call.readout.data && (call.readout_column < 0 || call.readout_column >= n ||
+        call.readout.dtype != DType::BF16 || !call.readout.is_contiguous() || call.readout.ne[0] != 3072 ||
+        call.readout.ne[1] != static_cast<int>(trunk.layers.size()))) {
+        throw std::invalid_argument("invalid Mistral 5 readout");
+    }
     if (trunk.backing.geometry_only() || call.recurrent.size() != cfg.blocks_of(Mixer::Gdp) ||
         call.attention.size() != cfg.blocks_of(Mixer::SparseMqa) || call.residency.size() != cfg.ffns_of(Ffn::Moe) ||
         batch.batch <= 0 || batch.width <= 0 || std::int64_t(batch.batch) * batch.width != n ||

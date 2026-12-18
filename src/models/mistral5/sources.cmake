@@ -21,6 +21,7 @@ target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/execution/trunk.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/mtp.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/state.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/score.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/sparse_mqa.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/chat_encoding.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/constraints.cpp"

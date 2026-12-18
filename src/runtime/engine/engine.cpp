@@ -20,6 +20,7 @@
 #include "runtime/engine/context_cache/hybrid_resource_manager.h"
 #include "runtime/engine/model_instance.h"
 #include "runtime/engine/inkling2_instance.h"
+#include "runtime/engine/mistral5_instance.h"
 #include "runtime/engine/model_shelf.h"
 #include "runtime/engine/stop_request.h"
 #include "runtime/engine/qwen4_instance.h"
@@ -111,10 +112,17 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
     runtime::ArtifactHeads heads;
     std::vector<std::filesystem::path> dflash2_companions;
     std::exception_ptr unreadable;
-    bool inkling2 = false, inkling2_drafter = false, inkling2_ranking = false;
+    bool inkling2 = false, inkling2_drafter = false, inkling2_ranking = false, mistral5 = false;
     std::vector<std::filesystem::path> inkling2_companions;
     try {
         const artifact::Reader reader(engine_options.artifact_path);
+        const auto text = reader.directory().components.find("text");
+        if (text != reader.directory().components.end()) {
+            const auto& config = text->second.config;
+            mistral5 = config.value("model_type", "") == "mistral_large5" &&
+                       config.value("architectures", nlohmann::json{}) ==
+                           nlohmann::json::array({"MistralLarge5ForCausalLM"});
+        }
         inkling2         = runtime::artifact_is_inkling2(reader);
         inkling2_drafter = inkling2 && runtime::artifact_has_inkling2_drafter(reader);
         inkling2_ranking = inkling2 && reader.directory().bindings.contains("proposal/token_rank");
@@ -124,6 +132,13 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
             inkling2_companions = runtime::inkling2_dflash2_companions_beside(engine_options.artifact_path, reader.directory());
         }
     } catch (const std::exception&) {}
+    if (mistral5) {
+        architecture = models::Architecture::Mistral5;
+        return runtime::normalize_mistral5_options(std::move(engine_options));
+    }
+    if (engine_options.mistral5_weights != Mistral5Weights::Default) {
+        throw std::invalid_argument("--weights served and exact require Mistral 5");
+    }
     if (inkling2) { // its own options (runtime/engine/inkling2_instance.h); none of the Qwen families' defaults apply
         architecture = models::Architecture::Inkling2Loop;
         return runtime::normalize_inkling2_options(std::move(engine_options), inkling2_drafter, inkling2_companions,
@@ -201,7 +216,8 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
 class PreparedPrompt::Impl {
 public:
     // The prompt of the Engine's model family: Qwen3.5's frontend (Qwen3.5 and Qwen3.8-Flash-Next) or Inkling 2's.
-    using Value = std::variant<models::qwen3_5::PreparedPrompt, models::inkling2::PreparedPrompt>;
+    using Value = std::variant<models::qwen3_5::PreparedPrompt, models::inkling2::PreparedPrompt,
+                               models::mistral5::PreparedPrompt>;
 
     template <class Prepared>
     Impl(PromptSummary prompt_summary, PromptPreparationStats preparation, SamplingMode mode, Prepared prepared)
@@ -443,13 +459,16 @@ public:
     // Inkling 2: the common cores over its own frontend and Program.
     using Inkling2Core        = runtime::EngineCore<runtime::Inkling2Instance>;
     using Inkling2ScoringCore = runtime::CausalScoreCore<runtime::Inkling2Instance>;
+    using Mistral5ScoringCore = runtime::CausalScoreCore<runtime::Mistral5Instance>;
     using Core = std::variant<std::monostate, std::unique_ptr<GenerationCore>, std::unique_ptr<ScoringCore>,
                               std::unique_ptr<Qwen4Core>, std::unique_ptr<Qwen4ScoringCore>,
-                              std::unique_ptr<Inkling2Core>, std::unique_ptr<Inkling2ScoringCore>>;
+                              std::unique_ptr<Inkling2Core>, std::unique_ptr<Inkling2ScoringCore>,
+                              std::unique_ptr<Mistral5ScoringCore>>;
     template <class CoreState>
     static constexpr bool kScoring = std::is_same_v<CoreState, std::unique_ptr<ScoringCore>> ||
                                      std::is_same_v<CoreState, std::unique_ptr<Qwen4ScoringCore>> ||
-                                     std::is_same_v<CoreState, std::unique_ptr<Inkling2ScoringCore>>;
+                                     std::is_same_v<CoreState, std::unique_ptr<Inkling2ScoringCore>> ||
+                                     std::is_same_v<CoreState, std::unique_ptr<Mistral5ScoringCore>>;
 
     const std::uint64_t identity = g_engine_identities.fetch_add(1, std::memory_order_relaxed) + 1;
 
@@ -477,6 +496,19 @@ public:
         // The host's idle page-locked expert chunks serve a Qwen4 start only: another family's start (whose model the
         // shelf drops from a Qwen4 switch too) would hold them idle beside its own RAM plan (RX-1396).
         if (slot_pool && architecture != models::Architecture::Qwen4) { slot_pool->release_idle(); }
+        if (architecture == models::Architecture::Mistral5) {
+            if (shelf) { shelf->release(); }
+            auto constructed = runtime::construct_mistral5(options, device);
+            mistral = std::move(constructed.instance);
+            load = std::move(constructed.load);
+            model_metadata = std::move(constructed.metadata);
+            load.cuda_sync_mode = device.sync_mode();
+            sampling_defaults = mistral->frontend.sampling_defaults();
+            StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
+            core = std::make_unique<Mistral5ScoringCore>(*mistral, device);
+            finalize_phase.complete();
+            return;
+        }
         if (architecture == models::Architecture::Inkling2Loop) {
             auto constructed    = runtime::construct_inkling2(options, device, nullptr, shelf);
             options             = std::move(constructed.options);
@@ -639,11 +671,13 @@ public:
     // Calls `f` with the model family's frontend (Qwen3.5's for Qwen3.5 and Qwen3.8-Flash-Next, Inkling 2's).
     template <class F>
     decltype(auto) with_frontend(F&& f) const {
+        if (mistral != nullptr) { return std::forward<F>(f)(mistral->frontend); }
         if (inkling != nullptr) { return std::forward<F>(f)(inkling->frontend); }
         return std::forward<F>(f)(qwen4 != nullptr ? qwen4->frontend : active->frontend);
     }
 
     [[nodiscard]] std::uint32_t capacity() const {
+        if (mistral != nullptr) { return options.max_context; }
         if (inkling != nullptr) { return inkling->capacity; }
         return qwen4 != nullptr ? qwen4->capacity : active->capacity;
     }
@@ -657,6 +691,7 @@ public:
     std::unique_ptr<runtime::ModelInstance> active;
     std::unique_ptr<runtime::Qwen4Instance> qwen4;
     std::unique_ptr<runtime::Inkling2Instance> inkling;
+    std::unique_ptr<runtime::Mistral5Instance> mistral;
     LoadSummary load;
     ModelMetadata model_metadata;
     ModelSamplingDefaults sampling_defaults;
@@ -804,7 +839,9 @@ EnginePlan Engine::plan(EngineOptions engine_options) {
     // reads is the free memory a start would read.
     DeviceContext device = initialize_device(options);
     EnginePlan plan;
-    if (architecture == models::Architecture::Inkling2Loop) {
+    if (architecture == models::Architecture::Mistral5) {
+        (void)runtime::construct_mistral5(options, device, &plan);
+    } else if (architecture == models::Architecture::Inkling2Loop) {
         (void)runtime::construct_inkling2(options, device, &plan);
     } else if (architecture == models::Architecture::Qwen4) {
         (void)runtime::construct_qwen4(options, device, &plan);

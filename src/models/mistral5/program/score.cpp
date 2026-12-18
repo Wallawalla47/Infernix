@@ -1,0 +1,230 @@
+#include "models/mistral5/program/score.h"
+
+#include "infernix/ops/logits_validity.h"
+#include "infernix/ops/target_logprobs.h"
+#include "infernix/ops/top_logprobs.h"
+#include "models/score_logits.h"
+
+#include <algorithm>
+#include <bit>
+#include <numeric>
+#include <stdexcept>
+
+namespace infernix::models::mistral5 {
+namespace {
+
+constexpr int kTile = 16;
+constexpr int kWidth = 3072;
+constexpr int kMaximumK = kMaximumScoreTopTokens;
+
+void download(void* dest, const void* src, std::size_t words, cudaStream_t stream) {
+    CUDA_CHECK(cudaMemcpyAsync(dest, src, words * sizeof(float), cudaMemcpyDeviceToHost, stream));
+}
+
+} // namespace
+
+ScoreLayout plan_score(const TextTrunk& trunk, const EngineOptions& options) {
+    ScoreLayout plan;
+    plan.context = static_cast<int>(options.max_context);
+    plan.chunk = static_cast<int>(options.prefill_chunk);
+    if (plan.context < 2 || plan.context > trunk.config.max_position_embeddings ||
+        plan.chunk < 1 || plan.chunk > plan.context) {
+        throw std::invalid_argument("Mistral 5 scoring context or chunk exceeds its bounds");
+    }
+    const auto pages = (options.max_context + 63) / 64;
+    plan.state = plan_state(trunk.config, {1, 1, pages, 0, options.kv_cache});
+    LayoutBuilder b;
+    (void)b.add(plan.state.bytes, 256, "Mistral 5 state");
+    const auto scratch = trunk_workspace_bytes(trunk, plan.chunk, plan.context, options.kv_cache);
+    plan.main = b.add(scratch.main, 256, "main workspace");
+    plan.experts = b.add(scratch.experts, 256, "expert workspace");
+    plan.staging_slots = std::min(32, 10 * plan.chunk);
+    plan.staging = b.add(ops::offloaded_moe::mxfp4_record_bytes(ops::offloaded_moe::kMistral5Shape) *
+                         plan.staging_slots, 256, "MXFP4 staging");
+    plan.ids = b.add_tensor(DType::I32, {plan.context}, 256, "tokens");
+    plan.positions = b.add_tensor(DType::I32, {plan.context}, 256, "positions");
+    plan.pages = b.add_tensor(DType::I32, {static_cast<int>(pages)}, 256, "main and index table");
+    plan.missing = b.add_tensor(DType::I32, {512}, 256, "nonresident frames");
+    plan.hidden = b.add_tensor(DType::BF16, {kWidth, plan.chunk}, 256, "hidden");
+    plan.readout = b.add_tensor(DType::BF16, {kWidth, static_cast<int>(trunk.layers.size())}, 256, "layer features");
+    plan.invalid = b.add_tensor(DType::I32, {1}, 256, "invalid logits");
+    const int tile = std::min(kTile, plan.chunk);
+    plan.logits = b.add_tensor(DType::FP32, {trunk.head.n, tile}, 256, "logits");
+    plan.logprobs = b.add_tensor(DType::FP32, {1, tile}, 256, "target scores");
+    plan.top_ids = b.add_tensor(DType::I32, {kMaximumK, tile}, 256, "top ids");
+    plan.top_values = b.add_tensor(DType::FP32, {kMaximumK, tile}, 256, "top scores");
+    plan.candidates = b.add_tensor(DType::I32, {kMaximumK, tile}, 256, "candidates");
+    plan.candidate_values = b.add_tensor(DType::FP32, {kMaximumK, tile}, 256, "candidate scores");
+    plan.bytes = b.finish(256);
+    return plan;
+}
+
+ScoreProgram::ScoreProgram(const TextTrunk& trunk, ScoreLayout plan, DeviceContext& device)
+    : model_(trunk), plan_(std::move(plan)), device_(device), arena_(plan_.bytes),
+      backing_{arena_.p, arena_.bytes}, main_(plan_.main.bind(backing_)), expert_(plan_.experts.bind(backing_)),
+      ready_(device), done_(device) {
+    std::vector<int> sequence(plan_.context);
+    std::iota(sequence.begin(), sequence.end(), 0);
+    arena_.copy_from_host(sequence.data(), plan_.positions.region.bytes, plan_.positions.region.offset);
+    arena_.copy_from_host(sequence.data(), plan_.pages.region.bytes, plan_.pages.region.offset);
+    const std::vector<int> frames(512, -1);
+    arena_.copy_from_host(frames.data(), plan_.missing.region.bytes, plan_.missing.region.offset);
+    std::span<std::int32_t> flags;
+    if (plan_.state.flag_bytes) {
+        flags_ = std::make_unique<PinnedHostBuffer>(plan_.state.flag_bytes);
+        void* ptr = nullptr;
+        CUDA_CHECK(cudaHostGetDevicePointer(&ptr, flags_->data(), 0));
+        flags = {static_cast<int*>(ptr), 1};
+    }
+    const auto zero = plan_.positions.bind(backing_).slice(0, 0, 1);
+    state_ = plan_.state.bind(backing_, zero, flags);
+    sources_.resize(trunk.config.ffns_of(Ffn::Moe));
+    for (auto& src : sources_) {
+        src.frames = static_cast<int*>(plan_.missing.bind(backing_).data);
+        src.staging_slots = plan_.staging_slots;
+        src.staging_base = static_cast<std::uint8_t*>(plan_.staging.bind(backing_).data);
+    }
+}
+
+MemorySummary ScoreProgram::memory_summary() const {
+    MemorySummary m;
+    m.device = device_.device;
+    m.max_context = plan_.context;
+    m.kv_capacity = plan_.state.spec.main_pages * kPagedKVPageSize;
+    m.kv_cache = *plan_.state.spec.storage;
+    m.kv_payload_bytes = plan_.state.main.payload_bytes();
+    const auto weights = model_.backing.stats().device_capacity_bytes + model_.converted.storage.bytes +
+                         model_.constants.bytes;
+    m.weights = {weights, weights, weights};
+    m.sequence = {plan_.state.bytes, plan_.state.bytes, plan_.state.bytes};
+    const auto workspace = plan_.bytes - plan_.state.bytes;
+    const auto fixed = workspace - plan_.main.bytes - plan_.experts.bytes;
+    m.workspace_logical_peak_bytes = fixed + main_.peak_used() + expert_.peak_used();
+    m.workspace = {workspace, fixed, m.workspace_logical_peak_bytes};
+    return m;
+}
+
+void ScoreProgram::reset_memory_peaks() noexcept {
+    main_.reset_peak();
+    expert_.reset_peak();
+}
+
+ScoreResult ScoreProgram::causal_score(PreparedPrompt&& prompt, std::uint32_t first, const ScoreOptions& options) {
+    const auto tokens = prompt.token_ids();
+    const int n = static_cast<int>(tokens.size()), vocab = model_.head.n;
+    if (n < 2 || n > plan_.context || first == 0 || first >= tokens.size() || !prompt.data().images.empty()) {
+        throw std::invalid_argument("Mistral 5 scoring needs a text window and 0 < first_target < count");
+    }
+    const int top = static_cast<int>(options.top_k), per = static_cast<int>(options.candidates_per_position);
+    const auto count = tokens.size() - first;
+    if (options.top_k > std::min<std::uint32_t>(kMaximumK, vocab) || options.candidates_per_position > kMaximumK ||
+        options.candidates.size() != per * count ||
+        std::any_of(options.candidates.begin(), options.candidates.end(), [=](int id) { return id < 0 || id >= vocab; })) {
+        throw std::invalid_argument("Mistral 5 scoring candidate or top-k outside vocabulary");
+    }
+    ScoreResult result;
+    result.logprobs.resize(count);
+    result.top_ids.resize(count * top);
+    result.top_logprobs.resize(count * top);
+    result.candidate_logprobs.resize(count * per);
+    result.logits.resize(score_logits_words(options.logits_positions.size(), vocab));
+    ScoreLogitsCursor requested(options.logits_positions);
+    std::vector<ScoreLogitsRun> runs;
+    std::vector<std::uint16_t> features;
+    if (options.prompt_hidden_states) { features.resize(plan_.readout.region.bytes / 2); }
+
+    const auto stream = device_.stream;
+    auto token_ids = plan_.ids.bind(backing_);
+    auto positions = plan_.positions.bind(backing_);
+    const auto pages = plan_.pages.bind(backing_);
+    const auto table_row = positions.slice(0, 0, 1);
+    auto* invalid = static_cast<int*>(plan_.invalid.bind(backing_).data);
+    int failed = 0;
+    if (flags_) { *static_cast<int*>(flags_->data()) = 0; }
+    try {
+        // All valid KV and index rows are overwritten by ascending absolute
+        // positions. Recurrent state and VQ hashes must not survive a job.
+        for (auto& r : state_.recurrent) {
+            CUDA_CHECK(cudaMemsetAsync(r.history.data, 0, r.history.bytes(), stream));
+            CUDA_CHECK(cudaMemsetAsync(r.recurrent.data, 0, r.recurrent.bytes(), stream));
+        }
+        for (auto& a : state_.attention) {
+            auto& tags = a.layer.kv.window.tags;
+            if (tags.data) { CUDA_CHECK(cudaMemsetAsync(tags.data, 0, tags.bytes(), stream)); }
+        }
+        CUDA_CHECK(cudaMemsetAsync(invalid, 0, sizeof(int), stream));
+        CUDA_CHECK(cudaMemcpyAsync(token_ids.data, tokens.data(), tokens.size_bytes(), cudaMemcpyHostToDevice, stream));
+        const int begin = static_cast<int>(first) - 1;
+        for (int start = 0; start < n - 1; start += plan_.chunk) {
+            const int width = std::min(n - 1 - start, plan_.chunk);
+            const auto pos = positions.slice(0, start, width);
+            TrunkCall call{.recurrent = state_.recurrent, .attention = state_.attention, .residency = sources_};
+            call.sparse = {.batch = {.block_tables = pages, .table_rows = table_row, .positions = pos,
+                                      .batch = 1, .width = width},
+                           .index_tables = pages, .index_slots = pos, .max_context = plan_.context};
+            if (!features.empty() && start <= begin && begin < start + width) {
+                call.readout = plan_.readout.bind(backing_);
+                call.readout_column = begin - start;
+            }
+            Tensor hidden = plan_.hidden.bind(backing_).slice(1, 0, width);
+            trunk_forward(model_, token_ids.slice(0, start, width), call, hidden, nullptr, main_, expert_,
+                          device_.execution_view(), {device_.transfer_stream, ready_, done_});
+            for (int at = std::max(start, begin); at < start + width; at += kTile) {
+                const int columns = std::min(kTile, start + width - at);
+                const std::size_t offset = at - begin;
+                auto logits = plan_.logits.bind(backing_).slice(1, 0, columns);
+                vocabulary_logits(model_.head, hidden.slice(1, at - start, columns), logits, stream);
+                ops::flag_invalid_logit_columns(logits, vocab, invalid, stream);
+                auto targets = token_ids.slice(0, at + 1, columns).view({1, columns});
+                auto values = plan_.logprobs.bind(backing_).slice(1, 0, columns);
+                ops::target_logprobs(logits, targets, vocab, values, stream);
+                download(result.logprobs.data() + offset, values.data, columns, stream);
+                if (top) {
+                    Tensor ids(plan_.top_ids.bind(backing_).data, DType::I32, {top, columns});
+                    Tensor scores(plan_.top_values.bind(backing_).data, DType::FP32, {top, columns});
+                    ops::top_logprobs(logits, vocab, ids, scores, stream);
+                    download(result.top_ids.data() + offset * top, ids.data, columns * top, stream);
+                    download(result.top_logprobs.data() + offset * top, scores.data, columns * top, stream);
+                }
+                if (per) {
+                    Tensor ids(plan_.candidates.bind(backing_).data, DType::I32, {per, columns});
+                    Tensor scores(plan_.candidate_values.bind(backing_).data, DType::FP32, {per, columns});
+                    CUDA_CHECK(cudaMemcpyAsync(ids.data, options.candidates.data() + offset * per, ids.bytes(),
+                                               cudaMemcpyHostToDevice, stream));
+                    ops::target_logprobs(logits, ids, vocab, scores, stream);
+                    download(result.candidate_logprobs.data() + offset * per, scores.data, columns * per, stream);
+                }
+                requested.tile(offset, columns, runs);
+                for (const auto& run : runs) {
+                    download(result.logits.data() + run.row * vocab,
+                             static_cast<const float*>(logits.data) + run.column * vocab, vocab, stream);
+                }
+            }
+        }
+        if (!features.empty()) {
+            CUDA_CHECK(cudaMemcpyAsync(features.data(), plan_.readout.bind(backing_).data, plan_.readout.region.bytes,
+                                       cudaMemcpyDeviceToHost, stream));
+        }
+        download(&failed, invalid, 1, stream);
+        device_.synchronize();
+    } catch (...) {
+        // A failure may interrupt the fork before its join.
+        (void)cudaStreamSynchronize(device_.transfer_stream);
+        (void)cudaStreamSynchronize(stream);
+        throw;
+    }
+    if (failed) { throw std::runtime_error("Mistral 5 produced invalid logits"); }
+    if (flags_ && *static_cast<int*>(flags_->data())) {
+        throw std::runtime_error("Mistral 5 key or value is outside packed BF16 range");
+    }
+    if (!features.empty()) {
+        result.hidden_state_layers = static_cast<std::uint32_t>(model_.layers.size());
+        result.hidden_states.reserve(features.size());
+        for (auto word : features) {
+            result.hidden_states.push_back(std::bit_cast<float>(static_cast<std::uint32_t>(word) << 16));
+        }
+    }
+    return result;
+}
+
+} // namespace infernix::models::mistral5
