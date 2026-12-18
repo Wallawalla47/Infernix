@@ -649,6 +649,16 @@ MTP_PROJECTION_FORMS = {"bf16": cast_direct, "q8_g32_fp16": grouped_absmax, "q4_
 MTP_EXPERT_FORMS = {"bf16": cast_direct, "q4_g64_fp16": grouped_mse, "q2_g64_fp16": grouped_mse}
 
 
+def mtp_encoding(forms: dict[str, str]) -> dict:
+    """Bump the recipe version when source reconstruction changes, and a method's
+    version when its encoded rows change. The trial compares both to the payload digests."""
+    versions = {cast_direct: 1, grouped_absmax: 1, grouped_mse: 1}
+    methods = {"projections": MTP_PROJECTION_FORMS[forms["projections"]],
+               "experts": MTP_EXPERT_FORMS[forms["experts"]]}
+    return {"recipe_version": 1, **{part: {"method": method.__name__, "version": versions[method]}
+                                    for part, method in methods.items()}}
+
+
 def parse_mtp_forms(text: str) -> dict[str, str]:
     """``--mtp-forms projections=FORMAT,experts=FORMAT`` (a part it omits keeps its starting form) as assign_mtp's
     keywords."""

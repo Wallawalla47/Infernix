@@ -473,8 +473,25 @@ def test_a_component_rebuild_changes_the_mtp_forms_alone(tmp_path):
     assert report["provenance"]["mtp_forms"] == {"projections": "q4_g64_fp16", "experts": "q4_g64_fp16"}
     assert _report(start)["provenance"]["mtp_forms"] == {"projections": "q8_g32_fp16", "experts": "q2_g64_fp16"}
 
+    from tools.convert.verify_mistral5 import verify
+
+    initial, changed, fresh = (verify(tmp_path / "source", path)["mtp_trial"] for path in (start, rebuilt, direct))
+    assert changed == fresh
+    assert changed["source_sha256"] == initial["source_sha256"]
+    assert changed["encoding"] == {
+        "recipe_version": 1,
+        "projections": {"method": "grouped_absmax", "version": 1},
+        "experts": {"method": "grouped_mse", "version": 1},
+    }
+    assert set(initial["payload_sha256"]) == {"bf16", "fp32", "q8_g32_fp16", "q2_g64_fp16"}
+    assert set(changed["payload_sha256"]) == {"bf16", "fp32", "q4_g64_fp16"}
+    for form in ("bf16", "fp32"):
+        assert changed["payload_sha256"][form] == initial["payload_sha256"][form]
+
 
 def test_the_bf16_mtp_forms_are_the_drafters_exact_values(tmp_path):
+    from tools.convert.verify_mistral5 import verify
+
     # An expert's exact MXFP4 values, and a scaled projection's BF16 words as stored: the words are the weights, and
     # the scale beside them is the step MXFP8 would quantize them with (on the real checkpoint every scale is
     # 2^ceil(log2(amax/448)) of its block's words), which no drafting form applies.
@@ -489,6 +506,21 @@ def test_the_bf16_mtp_forms_are_the_drafters_exact_values(tmp_path):
         exact = mxfp4_matrix_values(store, "mtp_layers.0.experts.2.w2.", (h, i)).values().to(torch.bfloat16)
         assert _bound(artifact, artifact.directory.bindings["mtp/moe/experts/2/down"]) == _words(exact)
         assert _bound(artifact, artifact.directory.bindings["mtp/stem"]) == _words(tensors[stem.tensor])
+
+    before = verify(tmp_path / "source", out)["mtp_trial"]
+    # An unused source scale changes the source identity only. Changing a
+    # retained word and rebuilding must also change its format's digest.
+    _rewrite(tmp_path / "source", lambda t: _bump(t, stem.qscale))
+    rescaled = verify(tmp_path / "source", out)["mtp_trial"]
+    assert rescaled["source_sha256"] != before["source_sha256"]
+    assert rescaled["payload_sha256"] == before["payload_sha256"]
+    _rewrite(tmp_path / "source", lambda t: _bump(t, stem.tensor))
+    other = tmp_path / "updated.infernix"
+    _main(tmp_path, other, "--mtp-forms", "projections=bf16,experts=bf16", components="text,mtp")
+    updated = verify(tmp_path / "source", other)["mtp_trial"]
+    assert updated["source_sha256"] != rescaled["source_sha256"]
+    assert updated["payload_sha256"]["bf16"] != rescaled["payload_sha256"]["bf16"]
+    assert updated["payload_sha256"]["fp32"] == rescaled["payload_sha256"]["fp32"]
 
 
 def _changed_use_recipe(tmp_path, parameter, source_input):

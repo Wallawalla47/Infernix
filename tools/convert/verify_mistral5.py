@@ -28,6 +28,7 @@ lists.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from math import prod
 from pathlib import Path
@@ -126,6 +127,7 @@ class _Checkpoint:
             self.files[file] = (header, 8 + length, np.memmap(root / file, dtype=np.uint8, mode="r"))
             self.header.update({name: (file, info) for name, info in header.items()})
         self.used: set[str] = set()
+        self.mtp_sources: dict[str, str] = {}
 
     def info(self, name: str) -> dict:
         return self.header[name][1]
@@ -136,6 +138,10 @@ class _Checkpoint:
         begin, end = info["data_offsets"]
         self.used.add(name)
         raw = torch.from_numpy(np.array(data[base + begin:base + end]))
+        if name.startswith("mtp_"):
+            digest = hashlib.sha256(json.dumps([info["dtype"], info["shape"]]).encode())
+            digest.update(raw.numpy())
+            self.mtp_sources[name] = digest.hexdigest()
         return raw.view(_DTYPES[info["dtype"]]).reshape(info["shape"])
 
 
@@ -259,8 +265,19 @@ class _Payloads:
 
     def __init__(self, artifact: Artifact):
         self.artifact, self.words = artifact, {}
+        self.digests = {}
 
-    def rows(self, part: dict, k: int) -> torch.Tensor:
+    def record(self, name: str, form: str, shape, *planes) -> None:
+        # Sorted logical names, including their row shape and the byte count
+        # of each plane. Object IDs, file offsets and alignment gaps are immaterial.
+        if form not in self.digests:
+            self.digests[form] = hashlib.sha256()
+        digest = self.digests[form]
+        digest.update(json.dumps([name, form, list(shape), [len(p) for p in planes]]).encode())
+        for plane in planes:
+            digest.update(plane)
+
+    def rows(self, name: str, part: dict, k: int) -> torch.Tensor:
         obj = self.artifact.object(part["object"])
         if obj.id not in self.words:  # the MTP's grouped objects, ~1 GB in all, each read once
             self.words[obj.id] = memoryview(self.artifact.read_object(obj.id))
@@ -268,10 +285,12 @@ class _Payloads:
         if first % k or last % k or obj.shape[-1] != k:
             raise AssertionError(f"{obj.id}: a drafting part is not whole rows of K {k}")
         if obj.format == "bf16":
+            self.record(name, obj.format, ((last - first) // k, k), self.words[obj.id][2 * first:2 * last])
             words = np.frombuffer(self.words[obj.id], dtype=np.int16, count=last - first, offset=2 * first).copy()
             return torch.from_numpy(words).view(torch.bfloat16).reshape(-1, k).to(torch.float32)
         geometry = row_split_geometry(obj.format, obj.shape)
         planes = split_row_planes(self.words[obj.id], geometry, first // k, (last - first) // k)
+        self.record(name, obj.format, (planes.rows, k), planes.base, planes.high, planes.scale)
         return dequantize_row_split(planes, obj.format, ((last - first) // k, k), dtype=torch.float32)
 
 
@@ -293,7 +312,7 @@ def _verify_drafting_form(artifact: Artifact, name: str, binding: dict, ck: _Che
         values = ck.get(source).to(torch.float32)
     if "object" in binding and list(artifact.object(binding["object"]).shape) != list(shape):
         raise AssertionError(f"{name}: shape {artifact.object(binding['object']).shape} differs from {shape}")
-    decoded = torch.cat([payloads.rows(part, shape[1]) for part in binding.get("parts", [binding])])
+    decoded = torch.cat([payloads.rows(name, part, shape[1]) for part in binding.get("parts", [binding])])
     if list(decoded.shape) != list(shape):
         raise AssertionError(f"{name}: its parts hold {list(decoded.shape)}, the matrix is {shape}")
     scale = float(values.square().mean().sqrt())
@@ -305,7 +324,9 @@ def _verify_drafting_form(artifact: Artifact, name: str, binding: dict, ck: _Che
             raise AssertionError(f"{name}: decoded values differ from {source} by {error:.3f} (bound "
                                  f"{_DRAFT_ERROR[expected]})")
         errors[expected] = max(errors.get(expected, 0.0), round(error, 4))
-    ck.used.update(word for word in words if word in ck.header)
+    for word in words:
+        if word in ck.header and word not in ck.used:
+            ck.get(word)  # include optional source scales, even when the drafting form uses only BF16 words
 
 
 def _verify_uses(artifact: Artifact, ck: _Checkpoint, layers) -> dict:
@@ -394,8 +415,12 @@ def verify(model: Path, artifact_path: Path) -> dict:
                 continue
             info = ck.info(source)
             _check_geometry(artifact, name, binding, info)
-            if _bound(artifact, binding) != _bytes(ck.get(source)):
+            stored = _bound(artifact, binding)
+            if stored != _bytes(ck.get(source)):
                 raise AssertionError(f"{name}: the artifact's words differ from {source}")
+            if name.startswith("mtp/"):
+                payloads.record(name, _FORMAT[info["dtype"]], info["shape"], stored)
+            del stored
             counts["direct"] += 1
         counts.update(_verify_uses(artifact, ck, layers))
         held = set(directory.components)
@@ -411,6 +436,13 @@ def verify(model: Path, artifact_path: Path) -> dict:
         raise AssertionError(f"checkpoint tensors not in the artifact: {unused[:8]} ({len(unused)})")
     if draft_errors:
         counts["mtp_draft_error"] = draft_errors
+    if "mtp" in held:
+        counts["mtp_trial"] = {
+            "forms": _declared_forms(directory),
+            "encoding": directory.provenance.get("mtp_encoding"),
+            "source_sha256": hashlib.sha256(json.dumps(ck.mtp_sources, sort_keys=True).encode()).hexdigest(),
+            "payload_sha256": {form: digest.hexdigest() for form, digest in sorted(payloads.digests.items())},
+        }
     return {**counts, "unconverted": unconverted, "seconds": round(time.time() - began, 1)}
 
 

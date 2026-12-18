@@ -510,6 +510,7 @@ def main(argv=None):
             provenance["screen_heads"] = {"format": "q2_g64_fp16", "method": "grouped_mse_norm"}
         if mtp_forms is not None:
             provenance["mtp_forms"] = mtp_forms
+            provenance["mtp_encoding"] = mistral5.mtp_encoding(mtp_forms)
         if grafts:
             provenance["grafts"] = {graft.component: graft.provenance() for graft in grafts}
         if rebuilt is not None:
@@ -525,7 +526,8 @@ def main(argv=None):
                 rows_per_chunk=args.rows_per_chunk,
                 max_file_bytes=args.max_file_bytes,
                 progress=progress,
-                provenance_updates={"mtp_forms": mtp_forms} if rebuilt == "mtp" else None,
+                provenance_updates={key: provenance[key] for key in ("mtp_forms", "mtp_encoding")}
+                if rebuilt == "mtp" else None,
             )
             print(f"wrote {args.out}: {rebuilt} rebuilt from {rebuild_path} ({len(report['rebuild']['objects'])} "
                   f"objects: {report['rebuild']['formats']}), {report['rebuild']['seconds']:.1f}s", flush=True)
