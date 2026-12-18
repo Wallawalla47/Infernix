@@ -4749,6 +4749,44 @@ Tests taken from bugs other engines found on related Ops:
 
 ### 14.4 Model-level quality
 
+- **Built (2026-12-18, Codex)** — `8826ab9f9`,
+  `tests/models/mistral5/{test_pair_real.cpp,test_r1_captures.py}`
+  and `tools/mistral5/{upstream_check.py,reference/README.md}`.
+  R1-E8 control. Exact dense weights, explicit BF16 expert inputs,
+  blocked FP8 KV. Full-vocabulary 4,5 slice, same Windows RTX 5090
+  sm_120a, MSVC Release CUDA 13.4.92, pinned WSL R1 and paths as
+  the long check below. `$py` is the Windows venv Python 3.11.
+  ```powershell
+  & $py -m py_compile tools/mistral5/upstream_check.py tests/models/mistral5/test_r1_captures.py
+  & $py -B -m pytest -q tests/models/mistral5/test_r1_captures.py
+  .\build_native_target.bat infernix_mistral5_pair_real_test infernix_mistral5_chain_real_test infernix_mistral5_prefill_real_test infernix_mistral5_multimodal_real_test infernix-serve infernix infernix_bench infernix-perplexity
+  $tag='R1-E8-64'
+  wsl.exe --exec timeout -k 10s 315s bash "$code/run_r1.sh" "$linux/exact" "$linux/$tag" --ids "$code/r1_prompt_ids.json" --prompt-tokens 64 --kv-cache-dtype fp8_ds_mla --repeat
+  $env:INFERNIX_TEST_MISTRAL5_SLICE="$slice\m1.infernix"
+  $env:INFERNIX_TEST_MISTRAL5_REFERENCE='1'
+  $env:INFERNIX_TEST_MISTRAL5_R1="$slice\$tag"
+  $env:INFERNIX_TEST_MISTRAL5_TRACE="$slice\engine-$tag"
+  .\build-windows\tests\Release\infernix_mistral5_pair_real_test.exe
+  & $py -B -m tools.mistral5.upstream_check --source "$slice\served" --r1 "$slice\$tag" --engine "$slice\engine-$tag" --out "$slice\compare-$tag.json"
+  ```
+  All commands passed, 8 unit tests and 15 subtests. Wrong weight
+  layout, cache or expert mode rejected. Auto KV picked blocked,
+  replacing BF16 expert inputs by MXFP8 changed logits consistently
+  across widths. R1 reported unquantized BF16 QKV, GDP, indexer
+  and shared expert projections and the SM90 MXFP4 × BF16 branch.
+  Engine converted zero matrices. Matching internal blocks and all
+  forced rows. **Greedy mismatch** at position 68, output index 5,
+  fork 10087 vs Engine 96721. Prefill/decode agreement 8/9 and 7/8,
+  mean KL .00014517/.00015958, max .00090589/.00092253 at 70.
+  Max stream relative L2 .21291 at 70 vs prefill, .24131 at 60
+  vs decode. All six exceeded repeat and five exceeded the fork's
+  own decode-vs-prefill variation. `$py -B -` memmapped the Engine
+  `logits.f32` at position 68 in the EB-lossless, E8-64 and S8-64
+  reports. On the same history, score(10087) − score(96721) was
+  +.012172, −.001492 and +.001938. The exact-weight Engine
+  decision changes with cache storage. Further upstream controls
+  needed. No release or full-depth match claimed.
+
 - **Built (2026-12-18, Codex)** — `393688c68`,
   `tools/mistral5/reference/{r1_capture.py,README.md}` and
   `tests/models/mistral5/check_sparse_trace.py`. Extended
@@ -5428,7 +5466,7 @@ Tests taken from bugs other engines found on related Ops:
     |---|---|---|---|---|---|
     | R1-S8 | MXFP8 / MXFP4 | MXFP8 / BF16 (Hopper arithmetic, patch 2) | FP8 `fp8_ds_mla` | `--reference --weights served --reference-experts bf16 --kv-dtype fp8-blocked` | Spike ran at 32,768 vocabulary rows. Full vocabulary 64+8 executed, greedy agrees, hidden drift unresolved (§13, `aafe0c8da`) |
     | R1-SB (**M1 row, frozen**) | MXFP8 / MXFP4 | MXFP8 / BF16 | BF16 | `--reference --weights served --reference-experts bf16 --kv-dtype bf16` | Spike ran at 32,768 vocabulary rows. Full vocabulary through 2048+8 executed, greedy agrees, hidden and routing drift unresolved (§14.4, `8f1e73860`) |
-    | R1-E8 | BF16 / MXFP4 | BF16 / BF16 | FP8 `fp8_ds_mla` | `--weights exact`, `fp8-blocked` KV, BF16 dense and expert inputs. Confirm both activation routes before claiming a match | ran (spike, 2 blocks) |
+    | R1-E8 | BF16 / MXFP4 | BF16 / BF16 | FP8 `fp8_ds_mla` | `--reference --weights exact --reference-experts bf16 --kv-dtype fp8-blocked` | Spike and 2-block full vocabulary 64+8. First mismatch at 68 (`8826ab9f9`) |
     | R1-EB (**the `--lossless` pairing**) | BF16 / MXFP4 | BF16 / BF16 | BF16 | `--lossless` | Pending after M1 in Phase 5 |
     | R1-EB-short | BF16 / MXFP4 | BF16 / BF16 | BF16 | `--lossless` on a prompt under 2,048 tokens (top-2,048 then selects every key, so the indexer drops out of the comparison) | **not yet run**; with R1-EB |
     | R1-EB-repeat | BF16 / MXFP4 | BF16 / BF16 | BF16 | R1-EB's prefill run twice: R1's own run-to-run spread, which bounds the per-block criterion | **not yet run**; with R1-EB |
