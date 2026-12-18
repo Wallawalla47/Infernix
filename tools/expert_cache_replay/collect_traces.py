@@ -10,7 +10,8 @@ The task set:
 - with --agent-plan, agent turns with tools: each actor's opening conversation from a bench/agentic_ab plan.json (a
   coding agent's resumed session of tool calls and results, its subagents' and reviewers' first turns) with its
   persona's tools.
-Every request samples with the model's default settings and a fixed seed, at most --max-new tokens. Each arm writes
+Each request uses a fixed seed and at most --max-new tokens. Nano uses explicit top-20 to exercise sampled
+MTP verification on the bounded sampler. Other models use default sampling. Each arm writes
 <out>/<arm>.bin (the trace), <arm>.requests.jsonl (each request's name, domain and token counts) and <arm>.log (the
 server's output). The server runs with --expert-state off, so no saved expert state is read or overwritten, and one
 lane, so the trace's requests are the task set's in order after the server's warm-up (one request, then one a lane),
@@ -78,6 +79,7 @@ def fixture_tasks(max_new, *, mistral5=False):
                 # Nano always reasons. Preserve the two task classes
                 # using its supported low and high effort settings.
                 body['reasoning_effort'] = 'high' if case['thinking'] else 'low'
+                body['top_k'] = 20
             else:
                 body['enable_thinking'] = bool(case['thinking'])
             tasks.append((name, domain, body))

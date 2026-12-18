@@ -309,7 +309,7 @@ def test_nano_collection_preserves_tasks_and_respects_mandatory_reasoning(monkey
     assert calls[0][2] == calls[1][2]
     for (name, domain, body), (key, kind, native) in zip(ct.fixture_tasks(256), calls[0][2], strict=True):
         assert (name, domain) == (key, kind)
-        assert native == {'messages': body['messages'], 'max_completion_tokens': body['max_completion_tokens'],
+        assert native == {'messages': body['messages'], 'top_k': 20, 'max_completion_tokens': body['max_completion_tokens'],
                           'reasoning_effort': 'high' if body['enable_thinking'] else 'low'}
     with pytest.raises(SystemExit):
         ct.main(argv + ['--arms', 'dflash2'])
