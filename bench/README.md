@@ -1027,6 +1027,9 @@ precomputed IDs evenly spaced across each visible prefix, including the query's
 position. The median includes the VQ append where applicable and excludes FP8
 selection. Widths through 16 exercise split decode and wider calls exercise prompt
 attention. The reported workspace capacity also covers narrower calls.
+Use `--storage fp8-blocked` alone with the same head flags to time
+`qsa_mqa_fp8_attention`. This reads interleaved 528-byte rows and uses the same
+32 splits at all widths. The fixture writes the rows before timing.
 
 The bandwidth and FLOP fields are semantic useful-work models. They do not infer private scratch
 traffic, launch decomposition, or selected implementation from kernel names; physical traffic and

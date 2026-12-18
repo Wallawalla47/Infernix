@@ -1,6 +1,6 @@
 #pragma once
 
-#include "core/tensor.h"
+#include "infernix/ops/qsa.h"
 
 #include <cuda_runtime.h>
 
@@ -21,5 +21,14 @@ void qsa_mqa_fp8_write(const Tensor& k, const Tensor& v, const Tensor& slots,
 // decoded from the stored bytes and scales. Negative slots leave output intact.
 void qsa_mqa_fp8_gather(const Tensor& cache, const Tensor& slots, Tensor& out,
                         cudaStream_t stream);
+
+// Same Q, token IDs, counts, batch and output as qsa_mqa_attention. Read
+// the 16-byte aligned U8 [528,64,pages] device cache directly. Finite
+// FP32 intermediates, valid table IDs. All widths use fixed 64-token
+// partitions with a shared FP32 merge. Disjoint 256-byte aligned scratch.
+[[nodiscard]] std::size_t qsa_mqa_fp8_workspace_bytes(std::int32_t max_columns);
+void qsa_mqa_fp8_attention(const Tensor& q, const Tensor& selected, const Tensor& counts,
+                           const Tensor& cache, const QsaBatch& batch, void* workspace,
+                           std::size_t workspace_bytes, Tensor& out, cudaStream_t stream);
 
 } // namespace infernix::ops

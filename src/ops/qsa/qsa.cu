@@ -5,6 +5,7 @@
 // and k4v2.
 
 #include "infernix/ops/qsa.h"
+#include "infernix/ops/qsa_mqa_fp8_cache.h"
 #include "infernix/ops/rope.h"
 
 #include "core/grid_rows.h"
@@ -21,6 +22,7 @@
 #include "ops/kv_cache/q4_lloyd_codec.cuh"
 #include "ops/kv_cache/vq2_codec.cuh"
 #include "ops/qsa/page_spaces.cuh"
+#include "ops/qsa/blocked_mqa.cuh"
 #include "ops/qsa/qsa_prompt.h"
 #include "ops/qsa/qsa_select.h"
 #include "ops/qsa/vq_window.cuh"
@@ -1498,10 +1500,8 @@ std::size_t qsa_mqa_workspace_bytes(std::int32_t max_columns, KvCacheStorage sto
     return std::max(narrow, wide);
 }
 
-void qsa_mqa_attention(const Tensor& q, const Tensor& selected, const Tensor& counts,
-                       const QsaKVLayer& layer, const QsaBatch& batch, void* workspace,
-                       std::size_t workspace_bytes, Tensor& out, cudaStream_t stream,
-                       const QsaAppend* append) {
+static void require_mqa(const Tensor& q, const Tensor& selected, const Tensor& counts,
+                        const QsaBatch& batch, const void* workspace, const Tensor& out) {
     const int columns = q.ne[2];
     const auto matrix = [](const Tensor& t, int n, int m) {
         return contiguous(t, DType::I32) && t.ne[0] == n && t.ne[1] == m && t.ne[2] == 1 && t.ne[3] == 1 &&
@@ -1514,6 +1514,50 @@ void qsa_mqa_attention(const Tensor& q, const Tensor& selected, const Tensor& co
                 q.ne[3] == 1 && out.ne[3] == 1 && reinterpret_cast<std::uintptr_t>(q.data) % 16 == 0,
             "invalid MQA selection or batch");
     require(reinterpret_cast<std::uintptr_t>(workspace) % 256 == 0, "misaligned MQA workspace");
+}
+
+std::size_t qsa_mqa_fp8_workspace_bytes(std::int32_t max_columns) {
+    require(max_columns > 0, "MQA requires positive columns");
+    return sizeof(float) * std::min(max_columns, detail::kBlockedBatch) * detail::kBlockedSplits *
+           kMqa.heads * (kHeadDim + 2);
+}
+
+void qsa_mqa_fp8_attention(const Tensor& q, const Tensor& selected, const Tensor& counts,
+                           const Tensor& cache, const QsaBatch& batch, void* workspace,
+                           std::size_t workspace_bytes, Tensor& out, cudaStream_t stream) {
+    require_mqa(q, selected, counts, batch, workspace, out);
+    const int columns = q.ne[2];
+    require_batch(batch, columns, false);
+    require(contiguous(q, DType::BF16) && q.ne[0] == kHeadDim && q.ne[1] == kMqa.heads &&
+                contiguous(out, DType::BF16) && out.ne[0] == kHeadDim && out.ne[1] == kMqa.heads &&
+                out.ne[2] == columns && contiguous(cache, DType::U8) && cache.ne[0] == 528 &&
+                cache.ne[1] == kPagedKVPageSize && cache.ne[2] > 0 && cache.ne[3] == 1 &&
+                reinterpret_cast<std::uintptr_t>(cache.data) % 16 == 0,
+            "invalid blocked FP8 MQA operands");
+    require(workspace && workspace_bytes >= qsa_mqa_fp8_workspace_bytes(columns), "short FP8 MQA workspace");
+    constexpr int splits = detail::kBlockedSplits;
+    for (int first = 0; first < columns;) {
+        const int n = std::min(columns - first, detail::kBlockedBatch);
+        CUDA_CHECK(pdl::launch_consumer(
+            {dim3(splits, n), dim3(256), 0, stream}, detail::blocked_mqa_kernel,
+            static_cast<const unsigned*>(q.data), static_cast<const detail::BlockedTile::Row*>(cache.data),
+            static_cast<const int*>(batch.block_tables.data), batch.block_tables.ne[0],
+            static_cast<const int*>(batch.table_rows.data), static_cast<const int*>(batch.positions.data),
+            batch.width, static_cast<const int*>(selected.data), static_cast<const int*>(counts.data),
+            first, static_cast<float*>(workspace)));
+        CUDA_CHECK(pdl::launch_consumer(
+            {dim3(kMqa.heads, n), dim3(kHeadDim), 0, stream}, merge_kernel,
+            static_cast<const float*>(workspace), kMqa.heads, splits,
+            static_cast<bf16*>(out.data) + static_cast<std::size_t>(first) * kMqa.heads * kHeadDim));
+        first += n;
+    }
+}
+
+void qsa_mqa_attention(const Tensor& q, const Tensor& selected, const Tensor& counts,
+                       const QsaKVLayer& layer, const QsaBatch& batch, void* workspace,
+                       std::size_t workspace_bytes, Tensor& out, cudaStream_t stream,
+                       const QsaAppend* append) {
+    require_mqa(q, selected, counts, batch, workspace, out);
     const auto& kv = layer.kv;
     const auto layout = paged_kv_storage_layout(kv.storage, kHeadDim);
     const int pages = kv.k_pages.ne[3];

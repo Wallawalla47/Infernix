@@ -8,6 +8,7 @@
 // Plane contents are fixed finite fixture values; the timing does not depend on them.
 
 #include "infernix/ops/qsa.h"
+#include "infernix/ops/qsa_mqa_fp8_cache.h"
 
 #include "core/device.h"
 #include "core/temporary_switches.h"
@@ -46,6 +47,7 @@ ops::QsaGeometry kGeometry{.heads          = 24,
                                  .eps            = 1.0e-6F};
 
 struct Options {
+    bool blocked = false;
     std::vector<KvCacheStorage> storages{KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64};
     std::vector<int> contexts{8192, 131072};
     std::vector<int> widths{1, 5};
@@ -125,7 +127,11 @@ Options parse_options(int argc, char** argv) {
         };
         if (arg == "--storage") {
             o.storages.clear();
-            for (const auto part : split(value())) { o.storages.push_back(parse_storage(part)); }
+            const auto names = value();
+            o.blocked = names == "fp8-blocked";
+            if (!o.blocked) {
+                for (const auto part : split(names)) { o.storages.push_back(parse_storage(part)); }
+            }
         } else if (arg == "--contexts") {
             o.contexts = ints(value());
         } else if (arg == "--widths") {
@@ -161,6 +167,7 @@ Options parse_options(int argc, char** argv) {
                         "[--contexts 8192,131072] [--widths 1,5] [--warmup N] [--repeat N] [--prompt-v2 0,1,1,0] "
                         "[--unpack 0|1] [--digest 0|1] [--heads 24|16] [--kv-heads 2|1] [--shared -1,0] [--iq-mix 0..1]\n"
                         "  --heads 16 --kv-heads 1 times sparse MQA over precomputed token IDs, excluding selection\n"
+                        "  --storage fp8-blocked alone times direct MQA on the 528-byte reference rows\n"
                         "  --shared: at 16 heads, the prompt kernels timed per case in this order (-1 the default, "
                         "the 8-head kernels; 0 the per-column kernel)\n"
                         "  --iq-mix: index-query overlap between columns (0 independent, 1 identical)\n"
@@ -175,7 +182,7 @@ Options parse_options(int argc, char** argv) {
             throw std::invalid_argument("unknown option " + std::string(arg));
         }
     }
-    if (o.kv_heads != 2 && (o.kv_heads != 1 || o.heads != 16)) {
+    if ((o.blocked || o.kv_heads != 2) && (o.kv_heads != 1 || o.heads != 16)) {
         throw std::invalid_argument("MQA needs --heads 16 --kv-heads 1");
     }
     if (o.kv_heads == 1 && (o.select_only || o.warm || o.digest || o.bound || o.max_context || !o.unpack ||
@@ -216,7 +223,7 @@ Tensor plane(const DeviceBuffer& b, DType dtype, int leading, int pages) {
 struct Case {
     int width, context, pages;
     DeviceBuffer k, v, ks, vs, pooled, q, iq, tables, positions, rows, slots, workspace, out;
-    DeviceBuffer selected, counts;
+    DeviceBuffer selected, counts, blocked;
     DeviceBuffer call_k, call_v, window_k, window_v, window_ks, window_vs, window_tags; // vq2, k4v2
     std::size_t workspace_bytes = 0;
     ops::QsaKVLayer layer;
@@ -340,8 +347,31 @@ struct Case {
         }
     }
 
+    void prepare_blocked() {
+        const int n = pages * kPage;
+        std::vector<int> mapping(n);
+        for (int i = 0; i < n; ++i) { mapping[i] = i; }
+        DeviceBuffer map(n * sizeof(int));
+        bench::upload(map.p, mapping.data(), map.bytes);
+        blocked = DeviceBuffer(static_cast<std::size_t>(n) * 528);
+        Tensor cache(blocked.p, DType::U8, {528, kPage, pages});
+        ops::qsa_mqa_fp8_write(Tensor(k.p, DType::BF16, {kD, n}), Tensor(v.p, DType::BF16, {kD, n}),
+                               Tensor(map.p, DType::I32, {n}), cache, 0.0F, nullptr);
+        CUDA_CHECK(cudaDeviceSynchronize());
+        workspace_bytes = ops::qsa_mqa_fp8_workspace_bytes(width);
+        workspace = DeviceBuffer(workspace_bytes);
+    }
+
     void attention(cudaStream_t s) {
         Tensor o(out.p, DType::BF16, {kD, kGeometry.heads, width});
+        if (blocked.p) {
+            ops::qsa_mqa_fp8_attention(Tensor(q.p, DType::BF16, {kD, 16, width}),
+                                       Tensor(selected.p, DType::I32, {kBudget, width}),
+                                       Tensor(counts.p, DType::I32, {width}),
+                                       Tensor(blocked.p, DType::U8, {528, kPage, pages}),
+                                       batch, workspace.p, workspace_bytes, o, s);
+            return;
+        }
         if (kGeometry.kv_heads == 1) {
             ops::qsa_mqa_attention(Tensor(q.p, DType::BF16, {kD, 16, width}),
                                    Tensor(selected.p, DType::I32, {kBudget, width}),
@@ -415,14 +445,18 @@ int main(int argc, char** argv) {
         g_iq_mix        = options.iq_mix;
         if (options.kv_heads == 1) {
             std::printf("MQA 16/1, preselected IDs, median of %d cold L2 graph replays\n", options.repeat);
-            for (const auto storage : options.storages) {
+            auto storages = options.storages;
+            if (options.blocked) { storages.push_back(KvCacheStorage::BFloat16); }
+            for (const auto storage : storages) {
                 for (int context : options.contexts) {
                     for (int width : options.widths) {
                         Case data(storage, width, context, false);
+                        if (options.blocked) { data.prepare_blocked(); }
                         const auto result = time(flush, stream, options.warmup, options.repeat,
                                                  [&](cudaStream_t s) { data.attention(s); });
                         std::printf("mqa %s context %d width %d workspace %zu bytes median_us %.2f\n",
-                                    storage_name(storage), context, width, data.workspace_bytes, result.median_us);
+                                    options.blocked ? "fp8-blocked" : storage_name(storage), context, width,
+                                    data.workspace_bytes, result.median_us);
                     }
                 }
             }
