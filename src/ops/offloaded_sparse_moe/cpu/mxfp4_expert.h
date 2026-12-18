@@ -20,7 +20,8 @@ namespace infernix::ops::offloaded_moe {
 
 inline constexpr std::size_t kMxfp4UnitBytes = 272;
 
-// Mistral 5 Nano's routed experts: the latent 768 and the intermediate 4,096.
+// Mistral 5 Nano's routed experts: the latent 768 and the intermediate 4,096. ExpertShape's record methods
+// (gate_up_row_groups, record_bytes, ...) are the gated NVFP4 record's: an MXFP4 bank uses mxfp4_*_bytes instead.
 inline constexpr ExpertShape kMistral5Shape{768, 4096};
 
 [[nodiscard]] constexpr std::size_t mxfp4_up_bytes(const ExpertShape& shape) {
@@ -43,12 +44,16 @@ void mxfp4_row_sums(CpuIsa isa, const std::uint8_t* matrix, int blocks, int rg_b
                     const A16CpuBlock* const* acts, const std::uint8_t* const* narrow, int ncols, exact::I128* r,
                     int* e_ref, int prefetch_bytes = kDefaultPrefetchBytes);
 
-// Up rows [16 rg_begin, 16 rg_end) of a record (rg_end <= I / 16) through the clamped ReLU² (mxfp4::expert_relu2_bf16;
-// `clamp` the checkpoint's activation_tanh_clamp_scale): h[col][row] in BF16. `x[col]`: H / 16 encoded blocks, narrow
-// flags x_narrow[col], A16 exponent x_emax[col].
+// The routed experts' clamped ReLU² of every BF16 input (table[u] = mxfp4::expert_relu2_bf16(u, clamp); `clamp` the
+// checkpoint's activation_tanh_clamp_scale), built once by a bank's owner: 65,536 entries.
+void mxfp4_relu2_table(float clamp, std::uint16_t* table);
+
+// Up rows [16 rg_begin, 16 rg_end) of a record (rg_end <= I / 16) through the clamped ReLU² (`relu2`, the bank's
+// mxfp4_relu2_table): h[col][row] in BF16. `x[col]`: H / 16 encoded blocks, narrow flags x_narrow[col], A16 exponent
+// x_emax[col].
 void mxfp4_up(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const A16CpuBlock* const* x,
-              const std::uint8_t* const* x_narrow, const int* x_emax, int ncols, int rg_begin, int rg_end, float clamp,
-              std::uint16_t* const* h, int prefetch_bytes = kDefaultPrefetchBytes);
+              const std::uint8_t* const* x_narrow, const int* x_emax, int ncols, int rg_begin, int rg_end,
+              const std::uint16_t* relu2, std::uint16_t* const* h, int prefetch_bytes = kDefaultPrefetchBytes);
 
 // Down rows [16 rg_begin, 16 rg_end) of a record (rg_end <= H / 16): y[col][row] in BF16. `h[col]`: I / 16 encoded
 // blocks, narrow flags h_narrow[col], A16 exponent h_emax[col].

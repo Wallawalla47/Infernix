@@ -610,8 +610,8 @@ infernix_add_family_op_test(infernix_offloaded_moe_ggml_cpu_test FAMILY offloade
 infernix_add_family_op_test(infernix_mxfp4_exact_test FAMILY offloaded_moe
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mxfp4_exact.cpp"
   LIBRARIES infernix_offloaded_moe_cpu)
-# The CPU route of MXFP4 expert banks (Mistral 5) on every ISA and width 1-8, bit-equal to the exact expert; a real
-# checkpoint expert with INFERNIX_MXFP4_EXPERT_FIXTURE; host-only.
+# The CPU route of MXFP4 expert banks (Mistral 5) on every ISA and width 1-8, bit-equal to the exact expert and within
+# its bounds of an FP64 oracle; checkpoint experts with INFERNIX_MXFP4_EXPERT_FIXTURE; host-only.
 infernix_add_family_op_test(infernix_offloaded_moe_mxfp4_cpu_test FAMILY offloaded_moe
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_mxfp4_cpu.cpp"
   LIBRARIES infernix_offloaded_moe_cpu)

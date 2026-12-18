@@ -1028,6 +1028,24 @@ within ~10 % are provisional until Phase 4 tunes them. The register records "def
 - **(c) CPU miss kernels.** `cpu/w4a16_expert.cpp` (exact A16, narrow and three-limb blocks, AVX2/AVX-VNNI on the
   13900K, AVX-512 under SDE) and `cpu/w4a8_expert.cpp` (A8). The decode is a `vpshufb` LUT of doubled codes, 8 quads a
   unit. Estimated rate ~0.83× Flash-Next's experts a second.
+  - **Built (2026-12-18, `cpu/mxfp4_expert.{h,cpp}`; not yet called by the expert team or the miss service).** The
+    exact A16 route of one expert (`mxfp4_up` through the bank's 65,536-entry activation table, `mxfp4_down`) on the
+    W4A16 CPU encoding: an MXFP4 block is two `A16CpuBlock`s, each in its narrow or wide form.
+  - **Per-row sums.** A row group's plan takes a row's smallest scale word as its reference when all its words span at
+    most 26 binades (no liveness test), else its smallest live word; the vector kernels (AVX2, AVX-VNNI, AVX-512 VNNI)
+    sum P_b·2^(e_b − e_ref) in int64 with the shift saturated to [0, 26] (outside it a block is dead), and rows whose
+    live words span more are recomputed in int128 by the scalar reference. On the checkpoint that is 279 of layer 5's
+    expert 74's down rows and no other row (the census of §6.2).
+  - **Evidence.** `infernix_offloaded_moe_mxfp4_cpu_test`: every ISA of the i9-13900K (scalar, AVX2, AVX-VNNI) at
+    widths 1-8 bit-equal to `mxfp4_exact.h` on random experts (spreads 2, 26, 27, 32, dead and all-dead rows,
+    narrow and wide column blocks, a NaN column) and on layer 5's expert 74 and layer 30's expert 1 (fixtures from
+    `python -m tools.mistral5.expert_fixture`, whose converter-encoded record equals the test's own packing). Against
+    FP64 (independently decoded weights over the BF16 inputs), every up output and every output lies within half a
+    BF16 ulp + 2^−24|v| + 2^(emax−148)·Σ|w| (worst 0.999 of the bound, from BF16 rounding); outputs whose bound is
+    mostly the A16 term reach at most 0.50 of it, and the outputs' relative L2 error against the FP64 chain is 0.0016
+    to 0.0017, a BF16 rounding's. So A16's 21-bit columns hold ReLU²'s h without visible loss, and the limb form
+    stands for the GPU kernels.
+  - **Not yet measured or run:** AVX-512 (SDE), the Linux build, and the speed against the NVFP4 CPU kernels.
 - **(d) Lossless.** `Mxfp4Rg16Format` in `lossless/linear_impl.cuh` (weight `2c × 2^(e−128)`, group 32) and
   `Route::Mxfp4Rg16`, reached through `lossless_expert.cuh`.
 - **Candidate.** Dead-row skipping. Up to ~12 % of `w1` rows sit near 2^-60 in the worst sampled layer (layer 5),

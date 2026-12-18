@@ -312,9 +312,13 @@ void mxfp4_row_sums(CpuIsa isa, const std::uint8_t* matrix, int blocks, int rg_b
     }
 }
 
+void mxfp4_relu2_table(float clamp, std::uint16_t* table) {
+    for (unsigned u = 0; u < 65536; ++u) { table[u] = mxfp4::expert_relu2_bf16(static_cast<std::uint16_t>(u), clamp); }
+}
+
 void mxfp4_up(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const A16CpuBlock* const* x,
-              const std::uint8_t* const* x_narrow, const int* x_emax, int ncols, int rg_begin, int rg_end, float clamp,
-              std::uint16_t* const* h, int prefetch_bytes) {
+              const std::uint8_t* const* x_narrow, const int* x_emax, int ncols, int rg_begin, int rg_end,
+              const std::uint16_t* relu2, std::uint16_t* const* h, int prefetch_bytes) {
     if (rg_end > shape.intermediate / 16) { throw std::invalid_argument("offloaded_moe: MXFP4 up rows beyond I"); }
     exact::I128 r[16 * kMaxColumns];
     int e[16];
@@ -323,7 +327,7 @@ void mxfp4_up(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, 
         for (int row = 0; row < 16; ++row) {
             for (int c = 0; c < ncols; ++c) {
                 const std::uint16_t u = mxfp4::output_bf16(r[row * ncols + c], e[row], x_emax[c]);
-                h[c][16 * rg + row]   = mxfp4::expert_relu2_bf16(u, clamp);
+                h[c][16 * rg + row]   = relu2[u];
             }
         }
     }

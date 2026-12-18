@@ -6,8 +6,8 @@
 //   reference), at K = 768 and 4,096 with live spreads 0, 26, 27, 32, 62, 63 and 90. Rows include two top blocks
 //   that cancel exactly (their 2^spread terms pass through int128), dead blocks with extreme scale words (3, 246),
 //   all-dead rows; columns include N(0, 1), a range wider than A16's 13 exact binades, all zeros and a non-finite one.
-// - INFERNIX_MXFP4_MATRIX_FIXTURE (optional; paths separated by ';'): real checkpoint matrices written by
-//   .local/nemochonk/scripts/expert_fixture.py (int32 rows, int32 k, the codes [rows, k / 2], the scale words
+// - INFERNIX_MXFP4_MATRIX_FIXTURE (optional; paths separated by ';'): real checkpoint matrices, the up.bin and down.bin
+//   `python -m tools.mistral5.expert_fixture` writes (int32 rows, int32 k, the codes [rows, k / 2], the scale words
 //   [rows, k / 32]), e.g. layer 5's expert 74, whose 768 down rows span 24-32 binades; every row at the N(0, 1),
 //   wide-range and non-finite columns.
 // - The clamped ReLU² for all 65,536 BF16 inputs: NaN, the infinities, zeros and negatives exactly; for each positive
