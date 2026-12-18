@@ -250,6 +250,9 @@ weight sets).
 
 ### 5.1 Family, Program and ownership (D1, D2)
 
+- **Claimed (2026-12-18, Codex)** — Full text trunk parameter planning, pinned
+  MXFP4 dispatch and sequential forward composition through the vocabulary head.
+
 - **Built (2026-12-18, Codex)** — model sparse mixer, claim `43b73038b`,
   implementation `bbddc360a`. Files `src/models/mistral5/execution/sparse_mqa.{h,cpp}`,
   `src/models/mistral5/sources.cmake`, `tests/models/mistral5/{test_sparse_mqa.cpp,tests.cmake}`.
@@ -1145,6 +1148,10 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.4 Static wide residual (D9)
 
+- **Claimed (2026-12-18, Codex)** — Bind the native wide reads and writes,
+  compose the consecutive dense GDP blocks and check split execution against
+  whole-sequence outputs and states.
+
 - **Built (2026-12-18, Codex)** — WS5, commit `b2b46d9d9`. Eight BF16 variants cover expansion,
   read-only access, one update or a two-branch update, each with one or two normalized reads.
   Files are [wide_residual.h](../../include/infernix/ops/wide_residual.h),
@@ -1620,6 +1627,9 @@ the code before it the cases fail (an unregistered profile).
   `qsa_attention_bench --heads 16`.
 
 ### 9.7 Router and latent projections
+
+- **Claimed (2026-12-18, Codex)** — Score-space biased top-10, weighted latent
+  reduction and RMSNorm, and native router and latent projections.
 
 - **Router + latent down: one launch.**
   - `projection_fp32` with two weight segments: 512 router rows with FP32 output, and 768 down rows with BF16 output
