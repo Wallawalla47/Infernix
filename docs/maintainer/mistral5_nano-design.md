@@ -3290,12 +3290,74 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 12. Speculation (D11)
 
-- **Claimed (2026-12-18, Codex)** — Compare K0/K1/K2/K3 on
-  varied chat requests from the four decode corpus domains. Fix
-  chunk, context, greedy sampling and order. Use a fresh server for
-  each depth, compare first and repeated passes, verify all output
-  IDs against plain and report both aggregate and individual
-  prompt and decode times including slowdowns.
+- **Claimed (2026-12-18, Codex)** — Resolve automatic Nano
+  speculation in the measured single-lane INT8 default-weight
+  configuration with a bundled Q2 MTP. Check depth, disabled,
+  missing-component, scoring and unsupported lane cases. Preserve
+  explicit choice and verify exact greedy and sampled outputs.
+
+- **Built (2026-12-18, Codex)** — `15b6f1bba`, claim
+  `135bec851`, verification landing check `7f255be83`.
+  `tools/bench/mistral5_drafting.py`, `bench/README.md`,
+  `tests/models/mistral5/test_chain_real.cpp`. The first K1
+  request must adopt more records than all its prefill lookups
+  combined. This guards against crediting prefill work when no
+  verification records landed.
+  - Windows RTX 5090, CUDA 13.4.92, Release MSVC, Python 3.11.15,
+    after `dbe8f538c`, before any Q8 reduction change. §2 full
+    artifact. Passed owned diff checks and these commands.
+    ```powershell
+    .\build_native_target.bat infernix_mistral5_chain_real_test infernix-serve infernix-perplexity
+    .\build-windows\tests\Release\infernix_mistral5_chain_real_test.exe
+    & $py -m py_compile tools/bench/mistral5_drafting.py
+    & $py -B -m tools.bench.mistral5_drafting --serve .\build-windows\apps\Release\infernix-serve.exe --artifact $env:INFERNIX_TEST_MISTRAL5_FULL --out "$base\varied-1"
+    ```
+    All 21 greedy and sampled cases passed including the stronger
+    assertion, injection and recovery. Python `-B -` calling
+    `prompts` and `compare` checked eight distinct excerpts, 3
+    intervals / 30 ms = 100 tok/s and 150 ms mean prompt. Removing,
+    swapping, changing one ID or changing termination was rejected.
+  - Four fresh single-lane servers, depths 0 through 3 in order.
+    Default weights, Q2 draft, full head, INT8 KV, context 1024,
+    chunk 512, no prefix reuse, low reasoning budget 5. Two
+    320-character excerpts per decode-4m domain at offsets 0 and
+    4096. Only the initial request of each server starts cold.
+    64/64 requests agreed in IDs and finish, 128 outputs each.
+    Prompt including first token / 127 decode intervals in ms,
+    from JSON timings. One observation per cell.
+
+  | Phase, source, offset, prompt tokens | Plain | K1 | K2 | K3 |
+  |---|---:|---:|---:|---:|
+  | first pg19-00-0 112 | 552.0 / 1108.9 | 551.8 / 995.0 | 552.2 / 1084.6 | 558.6 / 1332.8 |
+  | first pg19-00-4096 115 | 189.3 / 1005.0 | 195.9 / 796.8 | 195.9 / 791.2 | 200.1 / 878.1 |
+  | first wikitext-00-0 117 | 219.9 / 1192.2 | 231.6 / 1100.5 | 231.2 / 1198.2 | 233.2 / 1407.9 |
+  | first wikitext-00-4096 104 | 171.4 / 1077.5 | 185.5 / 924.3 | 181.8 / 947.3 | 181.8 / 1093.1 |
+  | first zhwiki-00-0 243 | 421.7 / 1278.7 | 442.7 / 1102.2 | 440.2 / 1172.5 | 439.7 / 1341.5 |
+  | first zhwiki-00-4096 238 | 340.5 / 1007.0 | 360.8 / 740.5 | 348.9 / 716.3 | 354.8 / 810.3 |
+  | first sglang-00-0 114 | 322.1 / 1709.5 | 335.4 / 1735.0 | 326.3 / 1811.3 | 328.9 / 2031.5 |
+  | first sglang-00-4096 121 | 349.6 / 1446.7 | 361.3 / 1501.1 | 353.2 / 1686.8 | 353.6 / 2012.1 |
+  | repeat pg19-00-0 112 | 308.0 / 1204.4 | 304.4 / 1040.8 | 294.0 / 1098.5 | 293.0 / 1277.3 |
+  | repeat pg19-00-4096 115 | 245.0 / 1055.0 | 241.0 / 817.1 | 235.3 / 812.6 | 234.5 / 882.1 |
+  | repeat wikitext-00-0 117 | 262.2 / 1181.2 | 269.1 / 1074.5 | 262.2 / 1151.9 | 261.5 / 1356.6 |
+  | repeat wikitext-00-4096 104 | 193.6 / 1081.5 | 205.8 / 900.1 | 202.3 / 936.7 | 203.3 / 1067.1 |
+  | repeat zhwiki-00-0 243 | 426.8 / 1139.2 | 439.8 / 891.9 | 434.0 / 912.0 | 434.0 / 1024.7 |
+  | repeat zhwiki-00-4096 238 | 349.7 / 990.1 | 363.6 / 719.5 | 359.9 / 700.7 | 360.4 / 767.7 |
+  | repeat sglang-00-0 114 | 323.4 / 1570.4 | 336.2 / 1499.9 | 326.5 / 1519.5 | 326.8 / 1686.9 |
+  | repeat sglang-00-4096 121 | 345.3 / 1375.5 | 356.6 / 1319.5 | 350.2 / 1480.7 | 347.4 / 1714.8 |
+
+  - Total intervals / summed decode seconds, first and repeat
+    tok/s, then sequential client seconds including prompt.
+    K0 103.41/105.86 and 12.412/12.071, K1 114.22/122.95 and
+    11.606/10.831, K2 107.99/117.97 and 12.077/11.142, K3
+    93.15/103.91 and 13.602/12.273. Accepted per pass 411/593,
+    510/979, 542/1353. K1 won on aggregate. Relative to K0 its
+    decode rate ranged −3.6 to +37.6%, K2 −14.2 to +41.3%,
+    K3 −28.1 to +29.0%. Slower decode on 2/4/10 of 16 requests
+    respectively. Wall slower on 2/4/11, worst +4.71/13.57/32.75%.
+    Prompt slower on 13/14/13, worst +8.23/6.09/6.06%.
+    Mean prompt ms K0 320.81/306.75 vs K1 333.12/314.56,
+    K2 328.71/308.04, K3 331.32/307.63. No sampled throughput,
+    high concurrency or statistically independent repeats.
 
 - **Built (2026-12-18, Codex)** — Reran the §12 chain gate and
   K0/K1 pilot after `24d606f01` and `c8fe0ac0f`, before landing.
