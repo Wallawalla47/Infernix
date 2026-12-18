@@ -37,8 +37,6 @@ __global__ void product_kernel(const Byte* x, const Byte* ex, int k, const Byte*
             if (!lane) { out[target] = 0; }
             continue;
         }
-        lossless::Wide<19> sum;
-        sum.clear();
         const int groups = k / 32;
         const auto* codes = x + static_cast<std::size_t>(src) * k;
         const auto* scales = ex + static_cast<std::size_t>(src) * groups;
@@ -47,20 +45,58 @@ __global__ void product_kernel(const Byte* x, const Byte* ex, int k, const Byte*
             constexpr std::size_t up_bytes = (4096 / 16) * (768 / 32) * 272;
             matrix = tiles[t / 64].record + (k == 768 ? 0 : up_bytes);
         }
-        for (int g = 0; g < groups; ++g) {
-            const int a = signed_code(codes[32 * g + lane]);
+        const auto exponent_at = [&](int g) {
             const auto unit = static_cast<std::size_t>(row / 16) * groups + g;
-            int b, exponent;
+            if constexpr (Expert) { return scales[g] + matrix[unit * 272 + 256 + row % 16]; }
+            else { return scales[g] + ew[unit * 16 + row % 16]; }
+        };
+        const auto term_at = [&](int g) {
+            const int a = signed_code(codes[32 * g + lane]);
+            int b;
             if constexpr (Expert) {
+                const auto unit = static_cast<std::size_t>(row / 16) * groups + g;
                 const auto* u = matrix + unit * 272;
                 const unsigned pair = u[32 * (lane / 4) + 4 * (row % 8) + lane % 4];
                 b = canon::e2m1_x2((pair >> ((row & 8) ? 4 : 0)) & 15);
-                exponent = scales[g] + u[256 + row % 16];
             } else {
                 b = signed_code(matrix[static_cast<std::size_t>(row) * k + 32 * g + lane]);
-                exponent = scales[g] + ew[unit * 16 + row % 16];
             }
-            const long long term = static_cast<long long>(a) * b;
+            return static_cast<long long>(a) * b;
+        };
+        // A signed dense sum needs at most 36 + 14 magnitude
+        // bits before alignment (K <= 12288), an expert sum
+        // 18 + 4 + 12 (K <= 4096). These bounds apply to every
+        // subset too. Keep outliers on the full accumulator.
+        int lo = 512, hi = 0;
+        for (int g = lane; g < groups; g += 32) {
+            const int exponent = exponent_at(g);
+            lo = min(lo, exponent);
+            hi = max(hi, exponent);
+        }
+        lo = __reduce_min_sync(0xffffffff, lo);
+        hi = __reduce_max_sync(0xffffffff, hi);
+        constexpr int bias = Expert ? 264 : 272;
+        if (hi - lo <= (Expert ? 29 : 13)) {
+            unsigned long long bits = 0;
+            for (int g = 0; g < groups; ++g) {
+                bits += static_cast<unsigned long long>(term_at(g)) << (exponent_at(g) - lo);
+            }
+            for (int step = 16; step; step >>= 1) {
+                bits += __shfl_down_sync(0xffffffff, bits, step);
+            }
+            if (!lane) {
+                const bool negative = (bits >> 63) != 0;
+                if (negative) { bits = 0ULL - bits; }
+                const std::uint32_t mag[] = {static_cast<std::uint32_t>(bits), static_cast<std::uint32_t>(bits >> 32)};
+                out[target] = static_cast<std::uint16_t>(lossless::round_magnitude(mag, lo - bias, negative, true));
+            }
+            continue;
+        }
+        lossless::Wide<19> sum;
+        sum.clear();
+        for (int g = 0; g < groups; ++g) {
+            const int exponent = exponent_at(g);
+            const long long term = term_at(g);
             const long long high = term >> 20;
             sum.add(term - high * (1LL << 20), exponent);
             sum.add(high, exponent + 20);
@@ -69,8 +105,7 @@ __global__ void product_kernel(const Byte* x, const Byte* ex, int k, const Byte*
         if (!lane) {
             std::uint32_t mag[19];
             const bool negative = sum.finish(mag);
-            out[target] = static_cast<std::uint16_t>(lossless::round_magnitude(mag, Expert ? -264 : -272,
-                                                                              negative, true));
+            out[target] = static_cast<std::uint16_t>(lossless::round_magnitude(mag, -bias, negative, true));
         }
     }
 }

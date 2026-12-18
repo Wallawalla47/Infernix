@@ -99,7 +99,7 @@ void run(int k, int tokens, ops::Mxfp8ZeroScale zero) {
 }
 // Two products far outside binary32 cancel. Only the small middle
 // contribution, with a different sign and scale per row, survives.
-void products(int k, bool expert) {
+void products(int k, bool expert, int spread = 0) {
     const int rows = expert ? (k == 768 ? 4096 : 768) : 32;
     const int groups = k / 32;
     std::vector<std::uint8_t> x(2 * k), ex(2 * groups, 127);
@@ -107,6 +107,11 @@ void products(int k, bool expert) {
         x[t * k] = x[t * k + 64] = 126;
         ex[t * groups] = ex[t * groups + 2] = 227;
         x[t * k + 32 + 31] = t ? 184 : 56;
+        if (spread) {
+            std::fill_n(x.begin() + t * k, k, t ? 254 : 126); // +/-448
+            ex[t * groups] = 127;
+            std::fill_n(ex.begin() + t * groups + 1, groups - 1, static_cast<std::uint8_t>(127 + spread));
+        }
     }
     auto codes = t::to_device(x), scales = t::to_device(ex);
     Tensor q(codes.p, DType::FP8_E4M3FN, {k, 2}), s(scales.p, DType::U8, {groups, 2});
@@ -115,6 +120,16 @@ void products(int k, bool expert) {
         const int mag = ((122 + i % 16) << 7) | (expert ? 0 : (i % 8) << 4);
         expected[i] = static_cast<std::uint16_t>(mag | ((i / 8 % 2) << 15));
         expected[rows + i] = expected[i] ^ 0x8000;
+        if (spread) {
+            // Each term is 448 times 448 or 6. The first 32 terms
+            // have unit scale. The others all have scale 2^spread.
+            // These integer sums are exactly representable in FP64.
+            const double sum = 448.0 * (expert ? 6 : 448) * (32 + std::ldexp(double(k - 32), spread));
+            const int e = std::ilogb(sum);
+            const int significand = static_cast<int>(std::nearbyint(std::ldexp(sum, 7 - e)));
+            expected[i] = static_cast<std::uint16_t>((126 + e) * 128 + significand);
+            expected[rows + i] = expected[i] | 0x8000;
+        }
     }
     t::GuardedDeviceBuffer output(2 * expected.size());
     Tensor y(output.data(), DType::BF16, {rows, 2});
@@ -130,6 +145,10 @@ void products(int k, bool expert) {
             exp[0] = exp[32] = 227;
             data[63] = static_cast<std::uint8_t>((56 + i % 8) | ((i / 8 % 2) << 7));
             exp[16] = static_cast<std::uint8_t>(122 + i % 16);
+        }
+        if (spread) {
+            std::fill_n(w.payload.begin(), rows * k, 126);
+            std::fill(w.payload.begin() + rows * k, w.payload.end(), 127);
         }
         auto mem = t::to_device(w.payload);
         ops::lossless_mxfp8_product(q, s, w.device_weight(mem.p), y, nullptr);
@@ -149,6 +168,12 @@ void products(int k, bool expert) {
             u[272 + 224 + at + 3] |= (shift ? 10 : 2) << shift;
             u[272 + 256 + i % 16] = static_cast<std::uint8_t>(122 + i % 16);
         }
+        if (spread) {
+            for (int i = 0; i < half; i += 272) {
+                std::fill_n(data + i, 256, 0x77);
+                std::fill_n(data + i + 256, 16, 127);
+            }
+        }
         auto mem = t::to_device(record);
         const ops::LosslessTile tile{static_cast<const std::uint8_t*>(mem.p), {}};
         auto tiles = t::to_device(std::vector<ops::LosslessTile>{tile});
@@ -164,14 +189,18 @@ void products(int k, bool expert) {
         t::from_device<std::uint16_t>(output.data(), expected.size()) != expected) {
         throw std::runtime_error("MX product cancellation or scale placement");
     }
-    std::printf("PASS MX product K=%d rows=%d expert=%d\n", k, rows, expert);
+    std::printf("PASS MX product K=%d rows=%d expert=%d spread=%d\n", k, rows, expert, spread);
 }
 } // namespace
 
 INFERNIX_OP_TEST(mxfp8_activation) {
     if (t::cuda_unavailable()) { return 77; }
-    for (int k : {3072, 4096, 12288}) { products(k, false); }
-    for (int k : {768, 4096}) { products(k, true); }
+    for (int k : {3072, 4096, 12288}) {
+        for (int spread : {0, 13, 14}) { products(k, false, spread); }
+    }
+    for (int k : {768, 4096}) {
+        for (int spread : {0, 29, 30}) { products(k, true, spread); }
+    }
     for (auto zero : {ops::Mxfp8ZeroScale::MinimumPower, ops::Mxfp8ZeroScale::FlushToZero}) {
         run(768, 17, zero);
         run(3072, 340, zero);
