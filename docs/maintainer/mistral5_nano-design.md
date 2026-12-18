@@ -5626,6 +5626,12 @@ Tests taken from bugs other engines found on related Ops:
     - The decide alphabet is built from the tokenizer when the engine attaches (`src/serve/http_server.cpp:769`). A
       label without a native token sequence gets a clear capability result, never a silent remapping.
 - **Sampling preset.** temperature 1.0, top_p 1.0, min_p 0.005 (the card).
+- **Claimed (2026-12-18, Codex)** — Correct Nano's full-vocabulary
+  sampler and MTP verification. The preset is top-k 0, temperature 1,
+  top-p 1 and min-p .005. Previously this combination reached a
+  top-20 cap and disabled verification. Test the full domain,
+  threshold ties, penalties, bans, masks, nucleus boundaries and
+  exact seeded agreement of plain and drafted requests.
 
 ---
 
