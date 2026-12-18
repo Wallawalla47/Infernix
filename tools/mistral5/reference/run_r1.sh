@@ -7,7 +7,7 @@
 #   Examples:  run_r1.sh /mnt/e/slices/served /mnt/e/r1/R1-SB --ids /mnt/e/r1/spike-ids.json --kv-cache-dtype bfloat16
 #              run_r1.sh /mnt/e/slices/exact  /mnt/e/r1/R1-EB --ids /mnt/e/r1/spike-ids.json --kv-cache-dtype bfloat16 --repeat
 # R1_ROOT (default ~/nemochonk) holds the venv from install_r1.sh.
-set -uo pipefail
+set -euo pipefail
 SLICE=$1
 OUT=$2
 shift 2
@@ -21,8 +21,8 @@ fi
 source "$ROOT/venv/bin/activate"
 mkdir -p "$OUT"
 printf '%q ' "$0" "$SLICE" "$OUT" "$@" > "$OUT/command.txt"
-python "$HERE/r1_capture.py" "$LOCAL" "$OUT" "$@" > "$OUT/log.txt" 2>&1
-status=$?
+status=0
+python "$HERE/r1_capture.py" "$LOCAL" "$OUT" "$@" > "$OUT/log.txt" 2>&1 || status=$?
 echo "exit=$status" >> "$OUT/log.txt"
 tail -40 "$OUT/log.txt"
 exit $status

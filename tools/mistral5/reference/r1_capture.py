@@ -2,11 +2,12 @@
 (docs/maintainer/mistral5_nano-design.md §14.4, the R1 coverage matrix).
 
 The fork does all the work itself: config adaptation, weight mapping and quantization, layer classes, attention and
-GDP metadata, KV cache, kernels. The only changes are two runtime patches choosing paths the fork already has, so
+GDP metadata, KV cache, kernels. The default uses two runtime patches choosing paths the fork already has, so
 that it runs on SM120 (listed in the report):
   1. the sparse-MQA backend's capability gate also accepts major 12 (its Triton kernels and indexer then run);
   2. the MXFP4 routed experts take the fork's SM90 branch (MXFP4 x BF16, Humming), because its CuTe-DSL
      MXFP4 x MXFP8 experts run on SM100/SM103 only. This is the `--reference-experts bf16` arithmetic.
+An optional --native-wide-reads control takes the fork's own native residual branch in isolation.
 
 Captures (captures.pt): each block's output streams (forward hooks on the decoder layers) and the full-vocabulary
 logits copied inside `compute_logits`, before any logprob or top-k step. Prompt logprobs are requested only so that
@@ -27,6 +28,8 @@ import os
 import subprocess
 import sys
 import time
+
+from capture_checks import NativeWideReads, check_captures
 
 os.environ.setdefault("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
 
@@ -124,7 +127,7 @@ def prompt_ids(args, vocab):
     if args.ids:
         with open(args.ids, encoding="utf-8") as f:
             ids = json.load(f)
-        if any(not 0 <= t < vocab for t in ids):
+        if not isinstance(ids, list) or not ids or any(type(t) is not int or not 0 <= t < vocab for t in ids):
             raise SystemExit("an id in %s is outside the slice's vocabulary of %d" % (args.ids, vocab))
         return ids[:args.prompt_tokens]
     from mistral_common.tokens.tokenizers.tekken import Tekkenizer
@@ -145,10 +148,6 @@ def snapshot():
     return taken
 
 
-def rel_l2(a, b):
-    return float((a - b).norm() / b.norm())
-
-
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("slice")
@@ -161,7 +160,10 @@ def main():
     parser.add_argument("--prompt-tokens", type=int, default=3000)
     parser.add_argument("--max-tokens", type=int, default=8)
     parser.add_argument("--repeat", action="store_true", help="run the extended prefill again (run-to-run spread)")
+    parser.add_argument("--native-wide-reads", action="store_true", help="isolate native residual rounding")
     args = parser.parse_args()
+    if args.prompt_tokens < 1 or args.max_tokens < 1:
+        parser.error("token limits must be positive")
     os.makedirs(args.out, exist_ok=True)
 
     patch_sparse_mqa_capability()
@@ -169,9 +171,19 @@ def main():
 
     from vllm import LLM, SamplingParams
     from vllm.inputs import TokensPrompt
+    from vllm.models.mistral.mistral_large5.nvidia import wide_residual
+
+    if wide_residual.envs.VLLM_BATCH_INVARIANT:
+        parser.error("unset VLLM_BATCH_INVARIANT to avoid changing unrelated kernels")
+    native = None
+    if args.native_wide_reads:
+        native = NativeWideReads(wide_residual.envs)
+        wide_residual.envs = native
+        PATCHES.append("wide_residual.wide_reads only: select native write/read/norm branch")
 
     with open(os.path.join(args.slice, "params.json"), encoding="utf-8") as f:
-        vocab = json.load(f)["vocab_size"]
+        params = json.load(f)
+        vocab = params["vocab_size"]
     if args.corpus and not args.tokenizer:
         parser.error("--corpus needs --tokenizer")
     ids = prompt_ids(args, vocab)
@@ -188,6 +200,8 @@ def main():
     load_seconds = time.time() - start
     kinds = llm.apply_model(install_hooks)[0]
     methods = llm.apply_model(quant_methods)[0]
+    if native:
+        native.calls = 0  # exclude model load and warmup
 
     decode = SamplingParams(max_tokens=args.max_tokens, temperature=0.0, logprobs=5, detokenize=False)
     generated = list(llm.generate([TokensPrompt(prompt_token_ids=ids)], decode, use_tqdm=False)[0]
@@ -213,29 +227,19 @@ def main():
         "load_seconds": round(load_seconds, 1),
         "prompt_tokens": len(ids),
         "generated": generated,
-        "finite": all(torch.isfinite(t).all().item() for _, t in first["blocks"]) and all(
-            torch.isfinite(t).all().item() for t in first["logits"]),
+        "native_wide_reads": native is not None,
+        "native_gate_checks": native.calls if native else 0,
     }
-    # Decode against prefill at the same positions, per block: the decode steps' rows (every call after the first)
-    # against the extended prefill's rows from position len(ids) on.
-    n = len(ids)
-    spread = {}
-    for block in sorted({i for i, _ in first["blocks"]}):
-        steps = [t for i, t in first["blocks"] if i == block][1:]
-        prefilled = [t for i, t in second["blocks"] if i == block]
-        if steps and prefilled:
-            rows = prefilled[0][n:n + len(steps)]
-            spread[block] = [rel_l2(step[0], row) for step, row in zip(steps, rows)]
-    report["decode_vs_prefill_block_rel_l2"] = spread
-    if third is not None:  # the extended prefill run twice: R1's own run-to-run spread
-        report["repeat_block_rel_l2"] = {i: rel_l2(b, a) for (i, a), (_, b) in zip(second["blocks"], third["blocks"])}
-        report["repeat_logits_max_abs"] = max(
-            (float((b - a).abs().max()) for a, b in zip(second["logits"], third["logits"]) if a.shape == b.shape),
-            default=None)
+    if native and not native.calls:
+        raise RuntimeError("native wide-read gate never evaluated during capture")
+    report["comparison"] = check_captures(
+        first, second, third, prompt=len(ids), generated=len(generated), layers=len(kinds),
+        dim=params["dim"], streams=params["residual"]["wide_residual"]["num_residuals"], vocab=vocab)
+    report["finite"] = True
     torch.save({"ids": ids, "generated": generated, "first": first, "second": second, "repeat": third},
                os.path.join(args.out, "captures.pt"))
     with open(os.path.join(args.out, "report.json"), "w", encoding="utf-8") as f:
-        json.dump(report, f, indent=2)
+        json.dump(report, f, indent=2, allow_nan=False)
     print(json.dumps({k: v for k, v in report.items() if k != "quant_methods"}, indent=2))
 
 

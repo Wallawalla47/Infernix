@@ -10,6 +10,7 @@ full-vocabulary logits for Infernix's per-block and logit checks. The rows it se
 | `install_r1.sh` | WSL | Installs the fork at commit `16916ca8d880553d3fa46e40715654c1b6d2f2c3` from its precompiled base wheel (`5443de9e…`) with torch 2.14.0+cu130 |
 | `run_r1.sh` | WSL | Copies a slice layout to the WSL disk and runs `r1_capture.py`, saving the command line, log, `report.json`, `ids.json` and `captures.pt` |
 | `r1_capture.py` | WSL, the fork's venv | Applies the two SM120 patches (sparse-MQA capability; MXFP4 experts on the fork's Hopper path, MXFP4 × BF16), runs prefill + greedy decode, the extended prefill, and with `--repeat` the extended prefill again |
+| `capture_checks.py` | CPU, NumPy | Checks row geometry and finite values, then measures per-stream errors, KL and top-1 agreement. Provides the isolated native wide-read control |
 | `r1_prompt_ids.json` | – | The spike's 3,000 prompt ids (tekken v15, BOS first; text from the fork's Markdown docs), so later rows score the same tokens |
 
 ## Full-vocabulary comparison
@@ -33,7 +34,26 @@ After installing the fork with `tools/mistral5/reference/install_r1.sh /mnt/e/pa
 ```bash
 tools/mistral5/reference/run_r1.sh "$out/served" "$out/R1-SB" \
     --ids tools/mistral5/reference/r1_prompt_ids.json --kv-cache-dtype bfloat16 --repeat
+tools/mistral5/reference/run_r1.sh "$out/served" "$out/R1-SB-native" \
+    --ids tools/mistral5/reference/r1_prompt_ids.json --kv-cache-dtype bfloat16 --repeat \
+    --native-wide-reads
 ```
+
+Leave `VLLM_BATCH_INVARIANT` unset. The second run selects the native branch
+only in the pinned fork's `wide_residual.wide_reads`. Check that
+`native_gate_checks` is positive on that run. Keep both baselines. If their
+greedy continuations differ, compare only positions with the same input history.
+
+The report's `comparison` uses zero-based absolute input positions.
+For N prompt tokens and G actual generated tokens, the first prediction
+is at N−1 and the last at N+G−2. The pinned GPU runner samples the last
+position first and then evaluates all prompt positions in chunks.
+The report separates the additional sample from the prompt rows. It checks
+every block at every input, including the initial prompt, and compares
+the G decode logits with their corresponding extended prefill rows.
+KL uses extended prefill as the reference. `repeat_vs_prefill` measures
+repeat spread across the whole extended input. A missing repeat leaves
+that comparison open.
 
 Pass mixer positions in execution order. For the dense FFN check, build in a separate directory with
 `--positions 0,4,5`. The pattern becomes `M-M*E`. The dense FFN has its own tensor position (1), while
