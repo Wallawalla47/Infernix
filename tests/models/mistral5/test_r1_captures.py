@@ -199,6 +199,15 @@ class TestCaptureChecks(unittest.TestCase):
         self.assertEqual(result["reference"], "R1-EB")
         self.assertTrue(result["diagnostic_only"])
         self.assertEqual(pair(route="exact-lossless-bf16kv")["reference"], "R1-EB")
+        e8 = "exact-reference-bf16experts-fp8blockedkv"
+        with self.assertRaises(ValueError):
+            pair(route=e8)
+        report["kv_cache_dtype"] = "fp8_ds_mla"
+        self.assertEqual(pair(route=e8)["reference"], "R1-E8")
+        for incompatible in (s8, "exact-lossless-bf16kv", "exact-reference-mxfp8experts-fp8blockedkv"):
+            with self.assertRaises(ValueError):
+                pair(route=incompatible)
+        report["kv_cache_dtype"] = "bfloat16"
         report.update(native_wide_reads=True, native_gate_checks=1, native_wide_norm=True)
         flags = dict(route="exact-lossless-bf16kv", native_wide_reads=True)
         with self.assertRaises(ValueError):

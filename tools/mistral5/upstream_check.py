@@ -137,6 +137,7 @@ def compare(report, reference, engine, stream_bits, logits, decode_bits, decode_
         ("served", "bfloat16"): ("served-a16-bf16kv", "served-reference-bf16experts-bf16kv"),
         ("exact", "bfloat16"): ("exact-a16-bf16kv", "exact-lossless-bf16kv"),
         ("served", "fp8_ds_mla"): ("served-reference-bf16experts-fp8blockedkv",),
+        ("exact", "fp8_ds_mla"): ("exact-reference-bf16experts-fp8blockedkv",),
     }
     if (manifest != engine["slice_manifest"] or layout not in ("served", "exact") or
             manifest["vocab"] != vocab or report["fork_commit"] != FORK or
@@ -208,7 +209,7 @@ def compare(report, reference, engine, stream_bits, logits, decode_bits, decode_
     divergence = next((i for i, (x, y) in enumerate(zip(generated, free, strict=True)) if x != y), None)
     return {
         "route": engine["route"],
-        "reference": ("R1-S8" if kv == "fp8_ds_mla" else "R1-SB" if layout == "served" else "R1-EB") + (
+        "reference": ("R1-" + ("S" if layout == "served" else "E") + ("8" if kv == "fp8_ds_mla" else "B")) + (
             "-native-norm" if precast else "-native" if native else ""),
         "slice_sha256": manifest["sha256"], "diagnostic_only": True,
         "first_greedy_difference": None if divergence is None else {

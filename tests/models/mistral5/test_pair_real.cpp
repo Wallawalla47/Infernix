@@ -140,14 +140,14 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out, 
     const auto layout = manifest.at("layout").get<std::string>();
     const bool exact = layout == "exact";
     check(!lossless || exact, "lossless comparison requires R1-EB");
-    check(!serving || !exact, "served reference requires R1-SB or R1-S8");
     const bool blocked = report.at("kv_cache_dtype") == "fp8_ds_mla";
+    check(!serving || !exact || blocked, "use lossless for R1-EB");
     check(!blocked || (serving && !lossless && !report.value("probe_sparse", false)),
-          "R1-S8 needs served reference arithmetic without the BF16-only V probe");
+          "R1-S8 and R1-E8 require reference arithmetic without the BF16-only V probe");
     const auto weights = exact ? m::WeightSet::Exact : m::WeightSet::Served;
     check((exact || layout == "served") && manifest.at("vocab") == V &&
           (blocked || report.at("kv_cache_dtype") == "bfloat16") && report.at("finite").get<bool>() &&
-          report.at("comparison").contains("repeat_vs_prefill"), "need full R1-SB, R1-S8 or R1-EB with repeat");
+          report.at("comparison").contains("repeat_vs_prefill"), "need full R1-SB, R1-S8, R1-EB or R1-E8 with repeat");
     const auto prompt = read_json(reference / "ids.json").get<std::vector<TokenId>>();
     const auto generated = report.at("generated").get<std::vector<TokenId>>();
     check(!prompt.empty() && !generated.empty() && generated.size() <= 64 &&
@@ -199,14 +199,19 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out, 
     save(out / "logits.f32", logits);
     if (serving && !report.at("native_wide_reads").get<bool>()) {
         // Deliberately omit the expert override. This must resolve
-        // to the other arithmetic, never qualify as a paired R1-SB.
+        // to the other arithmetic, never qualify as a paired BF16 expert run.
         auto other = opts;
         other.mistral5_reference_experts.reset();
+        if (blocked) {
+            other.kv_cache = KvCacheStorage::Fp8E4M3Row256;
+            other.reference_kv_auto = true;
+        }
         std::vector<float> mx;
         for (unsigned width : {128U, 17U}) {
             other.prefill_chunk = width;
             Engine engine(other);
-            check(engine.options().mistral5_reference_experts == Mistral5ReferenceExperts::Mxfp8 &&
+            check(!engine.options().reference_kv_auto && engine.options().kv_cache == opts.kv_cache &&
+                  engine.options().mistral5_reference_experts == Mistral5ReferenceExperts::Mxfp8 &&
                   engine.load_summary().prefill_signature == (blocked ? "mistral5-reference-mxfp8-fp8-blocked"
                                                                     : "mistral5-reference-mxfp8"), "expert default");
             const auto result = engine.score_tokens(tokens, 1, query);

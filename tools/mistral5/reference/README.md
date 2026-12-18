@@ -103,6 +103,16 @@ fresh directories. The public Engine and tapped calls must resolve
 to served weights, BF16 KV and explicitly selected BF16 expert inputs.
 The default MXFP8 expert activation route is a different comparison.
 
+For R1-S8 (served) and R1-E8 (exact), use those respective slice
+directories with `--kv-cache-dtype fp8_ds_mla --repeat`. Set
+`INFERNIX_TEST_MISTRAL5_REFERENCE=1` and leave the lossless switch
+unset. Each test uses the BF16 expert input override and the
+`fp8-blocked` trunk cache. R1-E8 uses BF16 dense operands, while
+R1-S8 converts the matrices with checkpoint scales to MXFP8.
+Use `--source "$out/served"` for both artifact checks. Keep separate
+capture and trace directories for each pairing. The projected V
+control with `--probe-sparse` requires BF16 KV.
+
 For first-block attribution, use a fresh capture with `--probe-gdp --repeat`
 on a GDP-first slice and at most 128 prompt plus generated inputs. The
 hooks start after generation, so they never sample unused fused decode
