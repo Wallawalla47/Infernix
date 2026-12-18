@@ -3,7 +3,6 @@
 #include "core/layout.h"
 #include "infernix/ops/gelu.h"
 #include "infernix/ops/residual_add.h"
-#include "infernix/ops/rmsnorm.h"
 #include "infernix/ops/silu_mul.h"
 #include "infernix/ops/softmax_attention.h"
 #include "infernix/ops/vision_patches.h"
@@ -67,7 +66,7 @@ void encode(const VisionTower& tower, int cells, const Tensor& rope, const Proce
             }
             weights = staged;
         }
-        if constexpr (run) { ops::rmsnorm(input, weights, epsilon, false, output, stream); }
+        if constexpr (run) { ops::pixtral_rmsnorm(input, weights, epsilon, output, stream); }
     };
     {
         auto patch = work.scope();
@@ -129,7 +128,7 @@ void encode(const VisionTower& tower, int cells, const Tensor& rope, const Proce
             Tensor delta = work.alloc(DType::BF16, {H, n});
             {
                 auto attention = work.scope();
-                if constexpr (run) { ops::rmsnorm(x, layer.attention_norm, eps, false, z, stream); }
+                if constexpr (run) { ops::pixtral_rmsnorm(x, layer.attention_norm, eps, z, stream); }
                 Tensor qkv = work.alloc(DType::BF16, {3 * H, n});
                 project(z, layer.qkv, qkv, n);
                 Tensor joined = work.alloc(DType::BF16, {H, n});
@@ -148,7 +147,7 @@ void encode(const VisionTower& tower, int cells, const Tensor& rope, const Proce
                 project(joined, layer.output, delta, n);
                 if constexpr (run) { ops::residual_add(delta, x, stream); }
             }
-            if constexpr (run) { ops::rmsnorm(x, layer.ffn_norm, eps, false, z, stream); }
+            if constexpr (run) { ops::pixtral_rmsnorm(x, layer.ffn_norm, eps, z, stream); }
             Tensor active = work.alloc(DType::BF16, {F, n});
             {
                 auto gate = work.scope();

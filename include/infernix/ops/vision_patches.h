@@ -37,6 +37,11 @@ void vision_expand_still_patches(const std::uint8_t* samples, Tensor& out, cudaS
 // aligned patch rows. No scratch.
 void pixtral_patches(const Tensor& image, Tensor& patches, Tensor& positions, cudaStream_t stream);
 
+// BF16 [2048,N], N in [1,12100]. Normalize each patch in FP32,
+// round to BF16, then apply the BF16 [2048] gain and round again.
+// Contiguous, 4-byte aligned, disjoint output. No scratch.
+void pixtral_rmsnorm(const Tensor& x, const Tensor& gain, float eps, Tensor& out, cudaStream_t stream);
+
 // BF16 [2048,2*C,2*R] after the pre-projector norm. Unfold 2x2
 // neighborhoods into BF16 [8192,C,R] in raster order, feature
 // 4*d + 2*y + x holding channel d at local offset (y,x). Preserve

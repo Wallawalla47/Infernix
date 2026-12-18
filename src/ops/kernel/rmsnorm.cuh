@@ -15,6 +15,7 @@ namespace infernix::ops {
 enum class RmsEpilogue {
     Offset,
     Plain,
+    RoundBeforeWeight, // BF16(x * inv) * weight
     Gated,        // x * inv * weight * SiLU(z)
     SigmoidGated, // x * inv * weight * sigmoid(z)
 };
@@ -26,6 +27,9 @@ enum class RmsEpilogue {
 template <RmsEpilogue Epilogue>
 __device__ __forceinline__ float rmsnorm_epilogue(float x, float inv, float weight, float z) {
     if constexpr (Epilogue == RmsEpilogue::Offset) { weight += 1.0f; }
+    if constexpr (Epilogue == RmsEpilogue::RoundBeforeWeight) {
+        return __bfloat162float(__float2bfloat16_rn(x * inv)) * weight;
+    }
     float value = x * inv * weight;
     if constexpr (Epilogue == RmsEpilogue::Gated) { value *= silu(z); }
     if constexpr (Epilogue == RmsEpilogue::SigmoidGated) { value *= 1.0f / (1.0f + expf(-z)); }
@@ -243,7 +247,7 @@ __launch_bounds__(Block) __global__
 }
 
 // Implements: include/infernix/ops/rmsnorm.h
-// Match: aligned contiguous BF16, plain epilogue, D=2048, sm_120a.
+// Match: aligned contiguous BF16, ungated epilogue, D=2048, sm_120a.
 // Algorithm assumptions: exactly two BF16x2 values per thread; one 512-thread CTA owns one row.
 template <RmsEpilogue Epilogue>
 __launch_bounds__(512) __global__

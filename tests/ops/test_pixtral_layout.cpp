@@ -6,6 +6,7 @@
 #include "infernix/ops/vision_patches.h"
 
 #include <bit>
+#include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <stdexcept>
@@ -31,6 +32,50 @@ void reject(F&& launch) {
     try { launch(); }
     catch (const std::invalid_argument&) { return; }
     throw std::runtime_error("accepted invalid Pixtral geometry");
+}
+
+void normalization() {
+    constexpr int d = 2048;
+    constexpr float eps = 1e-5F;
+    // Exact dyadic inputs at varied scales, including rows dominated by epsilon.
+    const auto round = [](float x) {
+        const auto bits = std::bit_cast<std::uint32_t>(x);
+        return Word((bits + 0x7fffU + ((bits >> 16) & 1U)) >> 16);
+    };
+    const auto value = [](Word x) { return std::bit_cast<float>(std::uint32_t(x) << 16); };
+    for (int n : {4, 84, 12100}) {
+        std::vector<Word> input(d * n), weights(d), expected(d * n);
+        for (int i = 0; i < d; ++i) { weights[i] = round((i % 221 - 91) / 64.0F); }
+        int changed = 0;
+        for (int j = 0; j < n; ++j) {
+            double sum = 0;
+            for (int i = 0; i < d; ++i) {
+                const double x = std::ldexp(((i + j) % 128) - 61, j % 17 - 16);
+                input[d * j + i] = round(static_cast<float>(x));
+                sum += x * x;
+            }
+            const double rms = std::sqrt(sum / d + eps);
+            for (int i = 0; i < d; ++i) {
+                const double z = value(input[d * j + i]) / rms;
+                const auto w = value(weights[i]);
+                const auto ref = round(value(round(static_cast<float>(z))) * w);
+                expected[d * j + i] = ref;
+                changed += ref != round(static_cast<float>(z * w));
+            }
+        }
+        if (!changed) { throw std::runtime_error("unobservable Pixtral cast mutation"); }
+        infernix::DeviceBuffer a(2 * input.size()), b(2 * weights.size());
+        a.copy_from_host(input.data(), 2 * input.size());
+        b.copy_from_host(weights.data(), 2 * weights.size());
+        t::GuardedDeviceBuffer out(2 * input.size());
+        Tensor x(a.p, DType::BF16, {d, n}), gain(b.p, DType::BF16, {d}), y(out.data(), DType::BF16, {d, n});
+        ops::pixtral_rmsnorm(x, gain, eps, y, nullptr);
+        t::cuda_synchronize(nullptr);
+        expect(out, expected, "Pixtral BF16 before gain");
+        reject([&] { ops::pixtral_rmsnorm(x, gain, 0, y, nullptr); });
+        reject([&] { ops::pixtral_rmsnorm(x, gain.slice(0, 0, d - 1), eps, y, nullptr); });
+        std::printf("PASS Pixtral RMSNorm %d rows, %d single-cast differences\n", n, changed);
+    }
 }
 
 void run(int cols, int rows) {
@@ -118,6 +163,7 @@ void run(int cols, int rows) {
 
 INFERNIX_OP_TEST(pixtral_layout) {
     if (t::cuda_unavailable()) { return 77; }
+    normalization();
     run(1, 1);
     run(2, 7);
     run(55, 1);

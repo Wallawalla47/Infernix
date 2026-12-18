@@ -2,9 +2,11 @@
 
 #include "core/device.h"
 #include "core/pdl.cuh"
+#include "ops/kernel/rmsnorm.cuh"
 
 #include <cuda_bf16.h>
 
+#include <cmath>
 #include <cstdint>
 #include <stdexcept>
 
@@ -74,6 +76,19 @@ void pixtral_patches(const Tensor& image, Tensor& patches, Tensor& positions, cu
     CUDA_CHECK(pdl::launch_consumer({dim3(count), dim3(kThreads), 0, stream}, pack_patches,
                                     static_cast<const float2*>(image.data), width, height, width / 14,
                                     static_cast<__nv_bfloat162*>(patches.data), static_cast<int2*>(positions.data)));
+}
+
+void pixtral_rmsnorm(const Tensor& x, const Tensor& gain, float eps, Tensor& out, cudaStream_t stream) {
+    const int n = x.ne[1];
+    if (n < 1 || n > 12100 || !(eps > 0) || !std::isfinite(eps) ||
+        !dense(x, 4, DType::BF16, 2048, n) || !dense(gain, 4, DType::BF16, 2048, 1) ||
+        !dense(out, 4, DType::BF16, 2048, n) || out.data == gain.data || out.data == x.data) {
+        throw std::invalid_argument("Pixtral normalization layout or epsilon");
+    }
+    rmsnorm_d2048_bf16x2_kernel<RmsEpilogue::RoundBeforeWeight><<<n, 512, 0, stream>>>(
+        static_cast<const __nv_bfloat162*>(x.data), static_cast<const __nv_bfloat162*>(gain.data), nullptr,
+        static_cast<__nv_bfloat162*>(out.data), n, eps);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void pixtral_merge(const Tensor& features, Tensor& cells, cudaStream_t stream) {
