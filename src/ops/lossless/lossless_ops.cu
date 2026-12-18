@@ -1,5 +1,7 @@
 #include "infernix/ops/lossless_ops.h"
+#include "infernix/ops/clamped_relu2.h"
 #include "infernix/ops/layer_norm.h"
+#include "infernix/ops/latent_moe.h"
 #include "infernix/ops/wide_residual.h"
 
 #include "core/device.h"
@@ -35,6 +37,13 @@ __device__ __forceinline__ float bf16_bits_float(std::uint16_t bits) {
 }
 
 __device__ __forceinline__ std::uint16_t bf16_bits_rn(float v) { return __bfloat16_as_ushort(__float2bfloat16_rn(v)); }
+
+__global__ void clamped_relu2_exact_kernel(std::uint16_t* data) {
+    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const float x = bf16_bits_float(data[i]);
+    const float y = x <= 0 ? 0.0F : __fmul_rn(16.0F, lossless::cr_tanh(__fmul_rn(x, 0.0625F)));
+    data[i] = bf16_bits_rn(__fmul_rn(y, y));
+}
 
 // Mistral 5 indexer. Exact signed sum at unit 2^-150. Divide the
 // magnitude with 64 extra fractional bits, carrying the remainder
@@ -170,6 +179,35 @@ __global__ void wide_mix_kernel(std::uint16_t* streams, const std::uint16_t* emb
         }
         mix_exact(a, features, i);
         if (b.output) { mix_exact(b, features, i); }
+    }
+}
+
+// One warp owns a complete latent column, with its combined BF16
+// row held in the output until the normalization pass reads it.
+__global__ void lossless_latent_kernel(const std::uint16_t* experts, const float* weights,
+                                       const std::uint16_t* gain, MoeColumnMask mask, std::uint16_t* dst) {
+    const std::size_t t = blockIdx.x;
+    const int lane = threadIdx.x;
+    auto* out = dst + t * 768;
+    if (mask.valid && t % mask.width >= static_cast<unsigned>(mask.valid[t / mask.width])) {
+        for (int d = lane; d < 768; d += 32) { out[d] = 0; }
+        return;
+    }
+    for (int d = lane; d < 768; d += 32) {
+        lossless::F32Sum sum;
+        sum.clear();
+        for (int j = 0; j < 10; ++j) {
+            const auto slot = t * 10 + j;
+            sum.add(__fmul_rn(weights[slot], bf16_bits_float(experts[slot * 768 + d])));
+        }
+        out[d] = bf16_bits_rn(sum.result());
+    }
+    bool nan = false;
+    const float m = row_non_finite(out, 768, lane, nan) ? (nan ? NAN : INFINITY) : row_mean_square(out, 768, lane);
+    const float inv = lossless::cr_rsqrt(__fadd_rn(m, 1e-5F));
+    for (int d = lane; d < 768; d += 32) {
+        const auto n = bf16_bits_rn(__fmul_rn(bf16_bits_float(out[d]), inv));
+        out[d] = __bfloat16_as_ushort(__hmul_rn(__ushort_as_bfloat16(n), __ushort_as_bfloat16(gain[d])));
     }
 }
 
@@ -453,6 +491,33 @@ void lossless_wide_residual_boundary(Tensor& streams, const WideResidualWrite& w
                                      const Tensor* extra, const WideResidualRead& first,
                                      const WideResidualRead* second, cudaStream_t stream) {
     exact_wide(streams, nullptr, write, &update, extra, first, second, stream);
+}
+
+void lossless_latent_combine_norm(const Tensor& experts, const MoeRouting& routing, const Tensor& weight,
+                                  Tensor& out, cudaStream_t stream) {
+    const int n = out.ne[1];
+    const auto valid = [](const Tensor& v, DType dtype, int rows, int cols) {
+        return v.data && contiguous(v, dtype) && v.ne[0] == rows && v.ne[1] == cols && v.ne[2] == 1 && v.ne[3] == 1;
+    };
+    require(n > 0 && n <= 2147483647 / 10 && valid(experts, DType::BF16, 768, 10 * n) &&
+            valid(routing.weights, DType::FP32, 10, n) && valid(weight, DType::BF16, 768, 1) &&
+            valid(out, DType::BF16, 768, n) &&
+            (!routing.mask.valid || (routing.mask.width > 0 && n % routing.mask.width == 0)), "latent expert shape");
+    lossless_latent_kernel<<<n, 32, 0, stream>>>(static_cast<const std::uint16_t*>(experts.data),
+        static_cast<const float*>(routing.weights.data), static_cast<const std::uint16_t*>(weight.data),
+        routing.mask, static_cast<std::uint16_t*>(out.data));
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void lossless_clamped_relu2(Tensor& x, cudaStream_t stream) {
+    constexpr int threads = 256;
+    require(x.data && contiguous(x, DType::BF16) && reinterpret_cast<std::uintptr_t>(x.data) % 16 == 0 &&
+                (x.ne[0] == 4096 || x.ne[0] == 12288) && x.ne[1] > 0 && x.ne[2] == 1 && x.ne[3] == 1 &&
+                x.numel() / threads <= 2147483647,
+            "clamped ReLU squared needs contiguous BF16 dense or shared rows");
+    clamped_relu2_exact_kernel<<<blocks_for(x.numel(), threads), threads, 0, stream>>>(
+        static_cast<std::uint16_t*>(x.data));
+    CUDA_CHECK(cudaGetLastError());
 }
 
 void lossless_index_layer_norm(const Tensor& x, const Tensor& weight, const Tensor& bias,

@@ -7,7 +7,9 @@
 #include "core/device.h"
 #include "infernix/ops/lossless_ops.h"
 #include "infernix/ops/layer_norm.h"
+#include "infernix/ops/latent_moe.h"
 #include "infernix/ops/wide_residual.h"
+#include "infernix/ops/clamped_relu2.h"
 #include "infernix/ops/lossless_quantize.h"
 
 #include <cstdint>
@@ -64,7 +66,7 @@ const char* kNames[] = {"rmsnorm",       "rmsnorm_gated", "add",          "silu_
                          "ple_conv_slots", "qsa_cache", "qsa_select_positions", "attention_paged_select",
                          "quantize_nvfp4", "quantize_nvfp4_scaled", "quantize_fp8_token", "round_fp16",
                          "quantize_fp8_static", "codec_attention", "gdp_gates", "gdp_slots",
-                         "rmsnorm_gate_first", "index_layer_norm", "wide_residual"};
+                         "rmsnorm_gate_first", "index_layer_norm", "wide_residual", "clamped_relu2", "latent_moe"};
 
 // One codec plane of the oracle's rows (key j, KV head h at j Hkv + h; per row its code units and scale units,
 // each one u32) packed into lossless_codec_attention's page order: per row the code bytes (VQ2: 16-bit words)
@@ -814,6 +816,35 @@ INFERNIX_OP_TEST(lossless_ops) {
                 const auto values = download16(*result, count);
                 got.insert(got.end(), values.begin(), values.end());
                 if (!pair) { break; }
+            }
+            break;
+        }
+        case 43: {
+            DeviceBuffer x = upload16(inputs[0]);
+            Tensor tx(x.p, DType::BF16, {static_cast<int>(dims[0]), static_cast<int>(dims[1])});
+            ops::lossless_clamped_relu2(tx, nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            got = download16(x, tx.numel());
+            break;
+        }
+        case 44: {
+            const int n = static_cast<int>(dims[0]);
+            float scale;
+            std::memcpy(&scale, &dims[1], sizeof(scale));
+            auto logits = upload32(inputs[0]), bias = upload32(inputs[1]), valid = upload32(inputs[4]);
+            auto values = upload16(inputs[2]), gain = upload16(inputs[3]);
+            DeviceBuffer ids(n * 40), weights(n * 40), gate(n * 4), output(n * 768 * 2);
+            ops::MoeRouting routing{Tensor(ids.p, DType::I32, {10, n}), Tensor(weights.p, DType::FP32, {10, n}),
+                                    Tensor(gate.p, DType::FP32, {n}), {static_cast<int*>(valid.p), 3}};
+            ops::lossless_moe_route_sigmoid(Tensor(logits.p, DType::FP32, {512, n}),
+                                            Tensor(bias.p, DType::FP32, {512}), scale, routing, nullptr);
+            Tensor y(output.p, DType::BF16, {768, n});
+            ops::lossless_latent_combine_norm(Tensor(values.p, DType::BF16, {768, 10 * n}), routing,
+                                              Tensor(gain.p, DType::BF16, {768}), y, nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            got = download32(ids, n * 10);
+            for (const auto& v : {download32(weights, n * 10), download32(gate, n), download16(output, n * 768)}) {
+                got.insert(got.end(), v.begin(), v.end());
             }
             break;
         }

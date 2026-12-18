@@ -7,6 +7,7 @@ namespace infernix::models::mistral5 {
 struct FfnOperands {
     Weight up, down;
     ops::LinearPolicy policy = ops::LinearPolicy::A16Only;
+    bool lossless = false;
 };
 
 [[nodiscard]] std::size_t ffn_workspace_bytes(const FfnOperands& p, int max_columns);

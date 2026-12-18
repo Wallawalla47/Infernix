@@ -5,7 +5,9 @@
 #include "infernix/ops/gated_delta_product.h"
 #include "infernix/ops/gated_rmsnorm.h"
 #include "infernix/ops/gdn_input_proj.h"
+#include "infernix/ops/lossless_ops.h"
 #include "infernix/ops/rows.h"
+#include "models/mistral5/execution/projection.h"
 
 #include <stdexcept>
 #include <type_traits>
@@ -27,14 +29,9 @@ void mixer(const GdpOperands& p, int n, const Tensor& x, const GdpState& initial
         (p.input.qtype != QType::BF16 && p.input.qtype != QType::Q8_G32_FP16)) {
         throw std::invalid_argument("Mistral 5 GDP projection shape or format");
     }
+    if (p.lossless && records) { throw std::invalid_argument("lossless GDP requires direct state updates"); }
     const auto project = [&](const Tensor& in, const Weight& weight, Tensor& result) {
-        auto scope = work.scope();
-        if constexpr (run) {
-            ops::linear(in, weight, result, p.policy, work, stream);
-        } else {
-            const auto bytes = ops::linear_workspace_capacity_bytes(weight.qtype, weight.n, weight.k, p.policy, 1, n);
-            if (bytes) { (void)work.alloc_bytes(bytes); }
-        }
+        project_columns(in, weight, result, n, p.policy, p.lossless, work, stream);
     };
     auto frame = work.scope();
     Tensor y = work.alloc(DType::BF16, {64, 24, n});
@@ -44,13 +41,33 @@ void mixer(const GdpOperands& p, int n, const Tensor& x, const GdpState& initial
         Tensor readout = work.alloc(DType::BF16, {1536, n});
         {
             auto recurrence = work.scope();
-            Tensor q = work.alloc(DType::BF16, {3072, n});
-            Tensor k = work.alloc(DType::BF16, {9216, n});
-            Tensor v = work.alloc(DType::BF16, {4608, n});
+            Tensor q, k, v, convolved, zero;
+            if (p.lossless) {
+                convolved = work.alloc(DType::BF16, {16896, n});
+                if (!batch) {
+                    zero = work.alloc(DType::I32, {1});
+                    if constexpr (run) {
+                        CUDA_CHECK(cudaMemsetAsync(zero.data, 0, sizeof(int), stream));
+                        const auto copy = [stream](const Tensor& src, Tensor& dst) {
+                            if (src.bytes() != dst.bytes()) { throw std::invalid_argument("GDP state extent"); }
+                            if (src.data != dst.data) {
+                                CUDA_CHECK(cudaMemcpyAsync(dst.data, src.data, src.bytes(), cudaMemcpyDeviceToDevice,
+                                                           stream));
+                            }
+                        };
+                        copy(initial.history, final_state.history);
+                        copy(initial.recurrent, final_state.recurrent);
+                    }
+                }
+            } else {
+                q = work.alloc(DType::BF16, {3072, n});
+                k = work.alloc(DType::BF16, {9216, n});
+                v = work.alloc(DType::BF16, {4608, n});
+            }
             {
                 auto convolution = work.scope();
                 Tensor qkv = records ? records->conv.view({16896, n}) : work.alloc(DType::BF16, {16896, n});
-                if (p.input.qtype == QType::Q8_G32_FP16) {
+                if (!p.lossless && p.input.qtype == QType::Q8_G32_FP16) {
                     if constexpr (run) {
                         ops::gdn_input_proj(x, p.input, qkv, z, p.policy, work, stream);
                     } else {
@@ -67,7 +84,14 @@ void mixer(const GdpOperands& p, int n, const Tensor& x, const GdpState& initial
                     }
                 }
                 if constexpr (run) {
-                    if (records) {
+                    if (p.lossless) {
+                        ops::lossless_causal_conv_slots(qkv, p.taps, batch ? n : 1, final_state.history,
+                                                        batch ? sources : zero, batch ? destinations : zero,
+                                                        convolved, stream);
+                        q = convolved.slice(0, 0, 3072);
+                        k = convolved.slice(0, 3072, 9216);
+                        v = convolved.slice(0, 12288, 4608);
+                    } else if (records) {
                         ops::causal_conv1d_silu_from_states_split(records->conv, p.taps, initial.history,
                                                                   sources, q, k, v, stream);
                     } else if (batch) {
@@ -82,13 +106,19 @@ void mixer(const GdpOperands& p, int n, const Tensor& x, const GdpState& initial
             Tensor logits = work.alloc(DType::BF16, {96, n});
             project(x, p.gates, logits);
             Tensor g, beta;
-            if (!batch) {
+            if (p.lossless || !batch) {
                 g = work.alloc(DType::FP32, {24, n});
                 beta = work.alloc(DType::FP32, {3, 24, n});
             }
             if constexpr (run) {
                 const ops::GdpGating gates{logits.slice(0, 0, 24), logits.slice(0, 24, 72), p.a_log, p.dt_bias};
-                if (records) {
+                if (p.lossless) {
+                    ops::lossless_gdp_gates(logits.slice(0, 0, 24), logits.slice(0, 24, 72), p.a_log, p.dt_bias,
+                                            g, beta, stream);
+                    ops::lossless_gated_delta_product(q, k, v, g, beta, batch ? n : 1, final_state.recurrent,
+                                                      batch ? sources : zero, batch ? destinations : zero,
+                                                      readout, stream);
+                } else if (records) {
                     const int width = records->conv.ne[1], rows = records->conv.ne[2];
                     auto o = readout.view({64, 24, width, rows});
                     ops::gated_delta_product_replay_record(q.view({128, 24, width, rows}),
@@ -107,7 +137,12 @@ void mixer(const GdpOperands& p, int n, const Tensor& x, const GdpState& initial
             }
         }
         if constexpr (run) {
-            ops::gated_rmsnorm_gate_first(readout.view({64, 24, n}), p.norm, z.view({64, 24, n}), p.eps, y, device);
+            if (p.lossless) {
+                ops::lossless_rmsnorm_gate_first(readout.view({64, 24, n}), z.view({64, 24, n}), p.norm,
+                                                p.eps, y, stream);
+            } else {
+                ops::gated_rmsnorm_gate_first(readout.view({64, 24, n}), p.norm, z.view({64, 24, n}), p.eps, y, device);
+            }
         }
     }
     project(y.view({1536, n}), p.output, out);

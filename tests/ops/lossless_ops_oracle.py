@@ -24,7 +24,7 @@ import lossless_cr_oracle as cr  # noqa: E402
  QSA_POOL, QSA_SELECT, ATTENTION_SELECT, ROUTER_BF16, MOE_COMBINE_ENTRIES, CONV_SLOTS, DELTA_RULE_SLOTS, ATTENTION_PAGED,
  PLE_CONV_SLOTS, QSA_CACHE, QSA_SELECT_POSITIONS, ATTENTION_PAGED_SELECT, QUANTIZE_NVFP4, QUANTIZE_NVFP4_SCALED,
  QUANTIZE_FP8_TOKEN, ROUND_FP16, QUANTIZE_FP8_STATIC, CODEC_ATTENTION, GDP_GATES, GDP_SLOTS,
- RMSNORM_GATE_FIRST, INDEX_LAYER_NORM, WIDE_RESIDUAL) = range(43)
+ RMSNORM_GATE_FIRST, INDEX_LAYER_NORM, WIDE_RESIDUAL, CLAMPED_RELU2, LATENT_MOE) = range(45)
 
 
 def bf16_value(bits: int) -> Fraction:
@@ -779,6 +779,63 @@ def index_layer_norm_rows(xs, ws, bias, pitch):
     return out
 
 
+def latent_cases():
+    n, k, width, experts = 6, 10, 768, 512
+    scale = f32_value(f32_bits(3.16))
+    bias = [Fraction(1, 2) if i % 32 == 31 and i >= 320 else Fraction(0) for i in range(experts)]
+    rng = random.Random(615)
+    gain = [random_bf16(rng, 2) for _ in range(width)]
+    valid = [3, 1]
+    logits, ids, weights, values, result = [], [], [], [], []
+    for col in range(n):
+        row = [Fraction(rng.randint(-300, 300), 32) if col else Fraction(0) for _ in range(experts)]
+        logits.extend(round_fraction(v, 24) for v in row)
+        sig = [cr32(cr.SIGMOID, v) for v in row]
+        order = sorted(range(experts), key=lambda i: (-f32_of(sig[i] + bias[i]), i))[:k]
+        ids.extend(order)
+        denom = f32_of(sum(sig[i] for i in order))
+        w = [f32_of(f32_of(sig[i] / denom) * scale) for i in order]
+        weights.extend(round_fraction(v, 24) for v in w)
+        # Ten directed terms per feature. A sequential sum loses the
+        # middle term in row zero, whose routing weights are all equal.
+        slots = [[random_bf16(rng, 6) for _ in range(32)] for _ in range(k)]
+        if col == 0:
+            for j, v in enumerate([2**80, 1, -(2**80)] + [0] * 7):
+                slots[j][0] = round_fraction(Fraction(v), 8)
+        for slot in slots:
+            values.extend(slot * (width // 32))
+        if col % 3 >= valid[col // 3]:
+            result.extend([0] * width)
+            continue
+        combined = []
+        for d in range(32):
+            total = sum(f32_of(w[j] * bf16_value(slots[j][d])) for j in range(k))
+            combined.append(round_fraction(f32_of(total), 8))
+        m = f32_of(sum(bf16_value(v)**2 for v in combined) / 32)
+        inv = cr32(cr.RSQRT, f32_of(m + f32_value(f32_bits(1e-5))))
+        for i, g in enumerate(gain):
+            v = combined[i % 32]
+            z = signed_round(f32_of(bf16_value(v) * inv), 8, bool(v >> 15))
+            result.append(signed_round(bf16_value(z) * bf16_value(g), 8, bool((z ^ g) >> 15)))
+    yield (LATENT_MOE, [n, f32_bits(float(scale))],
+           [logits, [round_fraction(v, 24) for v in bias], values, gain, valid],
+           ids + weights + [f32_bits(1.)] * n + result)
+
+
+def clamped_relu2_cases():
+    # All finite BF16 words. Replace nonfinite encodings by zeros.
+    words = [i if (i & 0x7fff) < 0x7f80 else 0 for i in range(65536)]
+    expected = []
+    for word in words:
+        x = bf16_value(word)
+        y = f32_of(16 * cr32(cr.TANH, f32_of(x / 16))) if x > 0 else Fraction(0)
+        expected.append(round_fraction(f32_of(y * y), 8))
+    yield CLAMPED_RELU2, [4096, 16], [words], expected
+    # Sweep both signs through the nonlinear region in the wide FFN.
+    indices = [i | sign for sign in (0, 0x8000) for i in range(0x3000, 0x4800)]
+    yield CLAMPED_RELU2, [12288, 1], [[words[i] for i in indices]], [expected[i] for i in indices]
+
+
 def index_norm_cases():
     rng = random.Random(517)
     for width, pitch, count in ((128, 128, 1), (128, 132, 9), (3072, 3072, 3)):
@@ -859,6 +916,8 @@ def wide_residual_cases():
 def mistral5_cases(rng: random.Random):
     """Mistral 5 Gated DeltaProduct and indexer operations (§9.11)."""
     yield from index_norm_cases()
+    yield from clamped_relu2_cases()
+    yield from latent_cases()
     yield from wide_residual_cases()
     # Gates: 24 heads over 9 columns of the [96, T] gating rows (decay rows over a wide range: strong and weak decay).
     heads, cols = 24, 9

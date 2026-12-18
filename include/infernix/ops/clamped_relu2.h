@@ -12,4 +12,8 @@ namespace infernix::ops {
 // has a different definition). No caller scratch.
 void clamped_relu2(Tensor& x, cudaStream_t stream);
 
+// Same shape, in place. Round x/16, tanh, multiplication by 16 and
+// the rectified square individually to binary32, then once to BF16.
+void lossless_clamped_relu2(Tensor& x, cudaStream_t stream);
+
 } // namespace infernix::ops

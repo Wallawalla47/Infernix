@@ -2,6 +2,8 @@
 
 #include "core/pdl.cuh"
 #include "ops/common/canonical_math.h"
+#include "ops/lossless/cr_math.cuh"
+#include "ops/lossless/wide.cuh"
 
 #include <cuda_bf16.h>
 #include <cmath>
@@ -20,6 +22,7 @@ __device__ __forceinline__ unsigned rank_key(float x) {
     return bits >> 31 ? ~bits : bits ^ 0x80000000U;
 }
 
+template <bool Exact>
 __global__ void sigmoid_route_kernel(const float* logits, const float* bias, int columns, float scale,
                                       int* ids, float* weights, float* gate) {
     pdl::enter();
@@ -31,10 +34,14 @@ __global__ void sigmoid_route_kernel(const float* logits, const float* bias, int
 #pragma unroll
     for (int j = 0; j < 16; ++j) {
         const int id = lane + 32 * j;
-        prob[j] = canon::sigmoid_c(logits[static_cast<std::size_t>(col) * 512 + id]);
+        const float logit = logits[static_cast<std::size_t>(col) * 512 + id];
+        if constexpr (Exact) { prob[j] = lossless::cr_sigmoid(logit); }
+        else { prob[j] = canon::sigmoid_c(logit); }
         key[j] = rank_key(canon::add_rn(prob[j], bias[id]));
     }
     float sum = 0, selected = 0;
+    lossless::F32Sum denominator;
+    if constexpr (Exact) { denominator.clear(); }
     int expert = 0;
 #pragma unroll 1
     for (int r = 0; r < 10; ++r) {
@@ -64,13 +71,15 @@ __global__ void sigmoid_route_kernel(const float* logits, const float* bias, int
             }
         }
         value = __shfl_sync(kWarp, value, id & 31);
-        sum = canon::add_rn(sum, value);
+        if constexpr (Exact) { denominator.add(value); }
+        else { sum = canon::add_rn(sum, value); }
         if (lane == r) {
             expert = id;
             selected = value;
         }
     }
     if (lane < 10) {
+        if constexpr (Exact) { sum = denominator.result(); }
         const std::size_t offset = static_cast<std::size_t>(col) * 10 + lane;
         ids[offset] = expert;
         weights[offset] = canon::mul_rn(canon::div_rn(selected, sum), scale);
@@ -121,8 +130,8 @@ void require(const Tensor& x, DType type, int n, int columns) {
 
 } // namespace
 
-void moe_route_sigmoid(const Tensor& logits, const Tensor& bias, float scale, MoeRouting& routing,
-                       cudaStream_t stream) {
+template <bool Exact>
+static void route(const Tensor& logits, const Tensor& bias, float scale, MoeRouting& routing, cudaStream_t stream) {
     const int n = logits.ne[1];
     require(logits, DType::FP32, 512, n);
     require(bias, DType::FP32, 512, 1);
@@ -131,10 +140,19 @@ void moe_route_sigmoid(const Tensor& logits, const Tensor& bias, float scale, Mo
     require(routing.shared_gate, DType::FP32, n, 1);
     if (!std::isfinite(scale) || scale <= 0) { throw std::invalid_argument("invalid routed scale"); }
     const pdl::LaunchConfig config{dim3((unsigned(n) + 3) / 4), dim3(128), 0, stream};
-    const auto error = pdl::launch_consumer(config, sigmoid_route_kernel, static_cast<const float*>(logits.data),
+    const auto error = pdl::launch_consumer(config, sigmoid_route_kernel<Exact>, static_cast<const float*>(logits.data),
         static_cast<const float*>(bias.data), n, scale, static_cast<int*>(routing.ids.data),
         static_cast<float*>(routing.weights.data), static_cast<float*>(routing.shared_gate.data));
     if (error != cudaSuccess) { throw std::runtime_error(cudaGetErrorString(error)); }
+}
+
+void moe_route_sigmoid(const Tensor& logits, const Tensor& bias, float scale, MoeRouting& routing, cudaStream_t stream) {
+    route<false>(logits, bias, scale, routing, stream);
+}
+
+void lossless_moe_route_sigmoid(const Tensor& logits, const Tensor& bias, float scale, MoeRouting& routing,
+                                cudaStream_t stream) {
+    route<true>(logits, bias, scale, routing, stream);
 }
 
 void latent_combine_norm(const Tensor& experts, const MoeRouting& routing, const Tensor& weight,

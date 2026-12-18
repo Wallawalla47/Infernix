@@ -181,7 +181,7 @@ void verify_prefixes(const m::GdpOperands& p, const m::TextConfig& cfg, const st
     std::puts("PASS verification read-only, 0..4 folded prefixes, zero sibling");
 }
 
-void exercise(const artifact::Reader& reader, m::WeightSet set, DeviceContext& device) {
+void exercise(const artifact::Reader& reader, m::WeightSet set, DeviceContext& device, bool lossless = false) {
     artifact::Binder binder(reader);
     models::LoadMatrixPlan plan;
     auto host = std::make_unique<m::GdpConstants>();
@@ -195,6 +195,7 @@ void exercise(const artifact::Reader& reader, m::WeightSet set, DeviceContext& d
     for (const auto& item : plan.matrices) { check_q8(reader, item, converted); }
     auto p = m::gdp_operands(binding, backing, converted, static_cast<m::GdpConstants*>(constants.p));
     p.policy = ops::LinearPolicy::A16ColumnInvariant;
+    p.lossless = lossless;
     const Reference oracle(p, reader);
     std::vector<Word> input(H * steps);
     for (int i = 0; i < steps; ++i) { input[i * H + basis[i]] = t::f32_to_bf16(1); }
@@ -215,7 +216,26 @@ void exercise(const artifact::Reader& reader, m::WeightSet set, DeviceContext& d
     check(t::from_device<Word>(history, 3 * C) == oracle.history, "conv history");
     check(agrees(final_state, oracle.state, 0.0028), "GDP state");
     check(agrees(got, oracle.result, 0.005), "GDP output");
-    verify_prefixes(p, cfg, input, got, device);
+    if (!lossless) {
+        verify_prefixes(p, cfg, input, got, device);
+    } else {
+        // A one-slot sequence may read a different initial snapshot.
+        // Leave it read-only and require every state and output bit.
+        DeviceBuffer initial_h(history.bytes), initial_s(state.bytes);
+        initial_h.fill();
+        initial_s.fill();
+        m::GdpState initial{Tensor(initial_h.p, DType::BF16, {C, 3}),
+                            Tensor(initial_s.p, DType::FP32, {128, 64, 24})};
+        state.fill(0xff);
+        history.fill(0xff);
+        m::gdp_sequence(p, Tensor(x.p, DType::BF16, {H, steps}), initial, single, out, work, device.execution_view());
+        device.synchronize();
+        check(t::from_device<Word>(result, H * steps) == got &&
+              t::from_device<float>(state, S) == final_state &&
+              t::from_device<Word>(history, 3 * C) == oracle.history, "GDP snapshot");
+        check(t::from_device<Word>(initial_h, 3 * C) == std::vector<Word>(3 * C) &&
+              t::from_device<float>(initial_s, S) == std::vector<float>(S), "GDP source mutated");
+    }
     check(!agrees(got, Reference(p, reader, true).result, 0.005), "reversed taps escaped");
 
     // Fan out a zero slot, then update two rows in place. The source
@@ -260,6 +280,8 @@ int main() {
         DeviceContext device;
         exercise(reader, m::WeightSet::Default, device);
         exercise(reader, m::WeightSet::Served, device);
+        std::puts("Lossless GDP projections and recurrence");
+        exercise(reader, m::WeightSet::Exact, device, true);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

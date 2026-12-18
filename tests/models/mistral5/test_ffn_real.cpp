@@ -45,7 +45,7 @@ void exhaustive(DeviceContext& device, int rows) {
 }
 
 void exercise(const artifact::Reader& reader, const std::optional<m::Block>& block, m::WeightSet set,
-              DeviceContext& device) {
+              DeviceContext& device, bool lossless = false) {
     artifact::Binder binder(reader);
     models::LoadMatrixPlan plan;
     const auto cfg = m::parse_text_config(reader.directory().components.at("text").config);
@@ -54,6 +54,7 @@ void exercise(const artifact::Reader& reader, const std::optional<m::Block>& blo
     auto converted = models::load_matrices(reader, plan, &device);
     auto p = m::ffn_operands(binding, backing, converted);
     p.policy = ops::LinearPolicy::A16ColumnInvariant;
+    p.lossless = lossless;
     const Matrix up(p.up), down(p.down);
     constexpr int H = 3072, N = 3;
     constexpr int basis[N] = {31, 1224, 3071};
@@ -67,6 +68,15 @@ void exercise(const artifact::Reader& reader, const std::optional<m::Block>& blo
     m::ffn(p, Tensor(x.p, DType::BF16, {H, N}), out, work, device.stream);
     device.synchronize();
     const auto got = t::from_device<Word>(result, H * N);
+    if (lossless) {
+        result.fill(0xff);
+        for (int col = 0; col < N; ++col) {
+            auto column = out.slice(1, col, 1);
+            m::ffn(p, Tensor(x.p, DType::BF16, {H, N}).slice(1, col, 1), column, work, device.stream);
+        }
+        device.synchronize();
+        check(t::from_device<Word>(result, H * N) == got, "lossless FFN split columns");
+    }
     double error = 0, norm = 0, max_error = 0, peak = 0;
     for (int col = 0; col < N; ++col) {
         std::vector<double> h(p.up.n);
@@ -111,6 +121,8 @@ int main() {
             check(it != cfg.blocks.end(), "missing block");
             exercise(reader, *it, m::WeightSet::Exact, device);
             exercise(reader, *it, m::WeightSet::Served, device);
+            std::puts("Lossless FFN");
+            exercise(reader, *it, m::WeightSet::Exact, device, true);
         }
         exercise(reader, std::nullopt, m::WeightSet::Default, device);
         return 0;

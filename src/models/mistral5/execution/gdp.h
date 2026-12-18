@@ -13,6 +13,7 @@ struct GdpOperands {
     Tensor norm;                 // BF16 [64,24]
     float eps;
     ops::LinearPolicy policy = ops::LinearPolicy::A16Only;
+    bool lossless = false;
 };
 
 struct GdpState {
