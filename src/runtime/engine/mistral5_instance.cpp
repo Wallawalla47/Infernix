@@ -18,10 +18,8 @@ namespace infernix::runtime {
 namespace m = models::mistral5;
 
 EngineOptions normalize_mistral5_options(EngineOptions o) {
-    if (o.purpose != EnginePurpose::CausalScoring) {
-        throw std::invalid_argument("Mistral 5 currently supports offline causal scoring only");
-    }
-    if (o.max_context_auto) { throw std::invalid_argument(kMaxContextAutoScoring); }
+    const bool scoring = o.purpose == EnginePurpose::CausalScoring;
+    if (o.max_context_auto) { throw std::invalid_argument(scoring ? kMaxContextAutoScoring : kMaxContextAutoOffloaded); }
     if (o.max_context < 2 || o.max_context > 1048576 || o.rope_yarn_factor != 1.0F) {
         throw std::invalid_argument("Mistral 5 requires a native context in [2,1048576] and no YaRN override");
     }
@@ -29,33 +27,58 @@ EngineOptions normalize_mistral5_options(EngineOptions o) {
         o.expert_a4_activations || o.a8_activations || o.q8_weights || o.kv_window_cache ||
         !o.fast_path_candidates.empty() || !o.fast_path_exclusions.empty() || o.expert_tail_skip ||
         o.original_int8_prefill_kernel || o.original_nvfp4_prefill_kernel) {
-        throw std::invalid_argument("Mistral 5 scoring requires A16, FP32 logits and --weights default|served|exact");
+        throw std::invalid_argument("Mistral 5 requires A16, FP32 logits and --weights default|served|exact");
     }
     if (!o.lora_path.empty() || !o.loop_adapter_path.empty() || !o.ablate_sidecar_path.empty() ||
         !o.chat_template_path.empty() || o.dynamic_ablation || o.loop_passes || o.loop_default_passes ||
         o.loop_prompt_split || o.loop_cd_omega != 0 || !o.ngram_volume_path.empty()) {
-        throw std::invalid_argument("Mistral 5 scoring takes native text without adapters or ablation");
+        throw std::invalid_argument("Mistral 5 takes native text without adapters or ablation");
     }
+    // Both launchers supply this default sidecar for every architecture.
+    // This route has no persistent cache of expert frames.
+    auto default_state = o.artifact_path;
+    default_state += ".expert-state";
+    if (o.expert_state_path == default_state) { o.expert_state_path.clear(); }
     if (o.expert_ram_bytes || o.expert_ram_layout || o.expert_csf || o.expert_pin_bytes ||
         !o.expert_stripe_path.empty() || !o.expert_state_path.empty() || !o.route_trace_path.empty()) {
-        throw std::invalid_argument("Mistral 5 scoring uses full pinned MXFP4 expert banks");
+        throw std::invalid_argument("Mistral 5 uses full pinned MXFP4 expert banks");
     }
     if (o.mistral5_weights != Mistral5Weights::Default && o.mistral5_weights != Mistral5Weights::Served &&
         o.mistral5_weights != Mistral5Weights::Exact) {
         throw std::invalid_argument("invalid Mistral 5 weights");
     }
-    if (o.prefill_chunk > 4096) { throw std::invalid_argument("Mistral 5 scoring chunk exceeds 4096"); }
+    if (o.prefill_chunk > 4096) { throw std::invalid_argument("Mistral 5 chunk exceeds 4096"); }
     o.prefill_chunk = std::min(o.max_context, o.prefill_chunk ? o.prefill_chunk : 128U);
-    o.kv_capacity = KvCapacityPolicy::explicit_capacity(o.max_context);
-    if (o.max_concurrency > 1 || o.enable_vision || !o.context_cache.hybrid.persistent_file.empty() ||
+    if (scoring && (o.max_concurrency > 1 || o.enable_vision || !o.context_cache.hybrid.persistent_file.empty() ||
         o.speculative.backend != SpeculativeBackend::None || o.speculative.backend_auto ||
-        !o.speculative.draft_model.empty() || o.speculative.ngram_draft_tokens) {
+        !o.speculative.draft_model.empty() || o.speculative.ngram_draft_tokens)) {
         publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
                            "Mistral 5 scoring uses one window without vision, speculation or prefix reuse");
     }
-    o.max_concurrency = 1;
-    o.max_pending_requests = 1;
-    o.decision_lanes = 0;
+    if (scoring) {
+        o.max_concurrency = 1;
+        o.max_pending_requests = 1;
+        o.decision_lanes = 0;
+        o.kv_capacity = KvCapacityPolicy::explicit_capacity(o.max_context);
+    } else {
+        if (!o.max_concurrency || o.max_concurrency > 8 || o.decision_lanes >= o.max_concurrency ||
+            !o.max_pending_requests || !o.pending_timeout_ms) {
+            throw std::invalid_argument("invalid Mistral 5 queue or concurrency bounds");
+        }
+        if (o.enable_vision || !o.context_cache.hybrid.persistent_file.empty() ||
+            o.speculative.backend != SpeculativeBackend::None || !o.speculative.draft_model.empty() ||
+            o.speculative.ngram_draft_tokens) {
+            throw std::invalid_argument("Mistral 5 plain generation requires text and no explicit drafting or cache file");
+        }
+        const auto tokens = ((o.max_context + 63) / 64) * 64 * o.max_concurrency;
+        if (o.kv_capacity.mode == KvCapacityMode::Explicit &&
+            (o.kv_capacity.explicit_tokens + 63ULL) / 64 != tokens / 64) {
+            throw std::invalid_argument("Mistral 5 plain generation reserves one full KV context per lane, use automatic capacity");
+        }
+        o.kv_capacity = KvCapacityPolicy::explicit_capacity(tokens);
+        publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5 plain generation, one private context per lane, eager execution without prefix reuse");
+    }
     o.context_cache = ContextCacheOptions{.enabled = false};
     o.enable_vision = false;
     o.speculative = {};
@@ -91,7 +114,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& de
     // Prepare native views at the same offsets as a load. Planning only
     // reads the small binding constants and never allocates the payloads.
     auto geometry = m::load_trunk(reader, m::TrunkPlan(plan), nullptr);
-    auto layout = m::plan_score(geometry, o);
+    auto layout = m::plan_program(geometry, o);
     const auto pages = layout.state.spec.main_pages;
     const auto payload = layout.state.main.payload_bytes();
     if (planned) {
@@ -118,7 +141,7 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& de
         return {};
     }
     if (!reason.empty()) { throw std::runtime_error(reason); }
-    if (layout.bytes > budget) { throw std::runtime_error("Mistral 5 scoring exceeds available VRAM"); }
+    if (layout.bytes > budget) { throw std::runtime_error("Mistral 5 execution exceeds available VRAM"); }
     const SequenceCapacityCurve curve{64, pages, pages, layout.bytes, payload / pages};
     auto resolution = resolve_kv_capacity(o.kv_capacity, curve, budget, 0);
     resolution.automatic_headroom_bytes = headroom;
@@ -170,6 +193,8 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& de
     metadata.weight_bytes += plan.constants.size() * (4 * 16896 * 2 + 48 * 4 + 1536 * 2);
     StartupPhaseScope materialize(o.startup_observer, StartupPhase::WeightsMaterialize);
     auto trunk = m::load_trunk(reader, std::move(plan), &device);
+    resolution.available_after_weights_bytes =
+        free_device_bytes(open_vram_budget_source(device.device, o.vram_past_budget)->query());
     materialize.complete();
     fill_load_stats(summary, trunk.backing.stats(), false, start);
     summary.artifact_bytes_read += upload + json.size();
@@ -178,7 +203,9 @@ ConstructedMistral5 construct_mistral5(const EngineOptions& o, DeviceContext& de
     summary.device_object_count += plan.converted.matrices.size();
     StartupPhaseScope init(o.startup_observer, StartupPhase::ProgramInitialize);
     out.instance.reset(new Mistral5Instance{std::move(trunk), std::move(frontend), resolution, nullptr});
-    out.instance->program = std::make_unique<m::ScoreProgram>(out.instance->model, std::move(layout), device);
+    out.instance->program = std::make_unique<m::Program>(out.instance->model, std::move(layout), device);
+    out.instance->kv_capacity_resolution.available_after_startup_bytes =
+        free_device_bytes(open_vram_budget_source(device.device, o.vram_past_budget)->query());
     init.complete();
     return out;
 }

@@ -23,6 +23,7 @@
 #include "models/mistral5/frontend/constraints.h"
 #include "models/mistral5/frontend/output_session.h"
 #include "runtime/prefix_cache/tap_planner.h"
+#include "runtime/speculative/ngram.h"
 
 #include <cstdint>
 #include <memory>
@@ -105,6 +106,12 @@ public:
     [[nodiscard]] explicit operator bool() const noexcept { return data_ != nullptr; }
     [[nodiscard]] const PreparedPromptData& data() const { return *data_; }
     [[nodiscard]] std::unique_ptr<PreparedPromptData> take() && noexcept { return std::move(data_); }
+    [[nodiscard]] std::unique_ptr<runtime::speculative::NgramArchive::Request>
+    bind_ngram(runtime::speculative::NgramArchive& archive, const NgramSessionHints& hints) const {
+        if (hints.reset) { archive.clear(hints.key); }
+        const runtime::speculative::NgramSourceView source{token_ids()};
+        return archive.begin(hints.key, {&source, 1}, {}, hints.parent, hints.parent_generation);
+    }
 
 private:
     std::unique_ptr<PreparedPromptData> data_;

@@ -460,10 +460,11 @@ public:
     using Inkling2Core        = runtime::EngineCore<runtime::Inkling2Instance>;
     using Inkling2ScoringCore = runtime::CausalScoreCore<runtime::Inkling2Instance>;
     using Mistral5ScoringCore = runtime::CausalScoreCore<runtime::Mistral5Instance>;
+    using Mistral5Core = runtime::EngineCore<runtime::Mistral5Instance>;
     using Core = std::variant<std::monostate, std::unique_ptr<GenerationCore>, std::unique_ptr<ScoringCore>,
                               std::unique_ptr<Qwen4Core>, std::unique_ptr<Qwen4ScoringCore>,
                               std::unique_ptr<Inkling2Core>, std::unique_ptr<Inkling2ScoringCore>,
-                              std::unique_ptr<Mistral5ScoringCore>>;
+                              std::unique_ptr<Mistral5ScoringCore>, std::unique_ptr<Mistral5Core>>;
     template <class CoreState>
     static constexpr bool kScoring = std::is_same_v<CoreState, std::unique_ptr<ScoringCore>> ||
                                      std::is_same_v<CoreState, std::unique_ptr<Qwen4ScoringCore>> ||
@@ -505,7 +506,11 @@ public:
             load.cuda_sync_mode = device.sync_mode();
             sampling_defaults = mistral->frontend.sampling_defaults();
             StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
-            core = std::make_unique<Mistral5ScoringCore>(*mistral, device);
+            if (options.purpose == EnginePurpose::CausalScoring) {
+                core = std::make_unique<Mistral5ScoringCore>(*mistral, device);
+            } else {
+                core = std::make_unique<Mistral5Core>(*mistral, device, options);
+            }
             finalize_phase.complete();
             return;
         }

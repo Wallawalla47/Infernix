@@ -1,6 +1,7 @@
-#include "models/mistral5/program/score.h"
+#include "models/mistral5/program/program.h"
 
 #include "infernix/ops/logits_validity.h"
+#include "infernix/ops/sampling.h"
 #include "infernix/ops/target_logprobs.h"
 #include "infernix/ops/top_logprobs.h"
 #include "models/score_logits.h"
@@ -23,29 +24,49 @@ void download(void* dest, const void* src, std::size_t words, cudaStream_t strea
 
 } // namespace
 
-ScoreLayout plan_score(const TextTrunk& trunk, const EngineOptions& options) {
-    ScoreLayout plan;
+ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options) {
+    ProgramLayout plan;
     plan.context = static_cast<int>(options.max_context);
     plan.chunk = static_cast<int>(options.prefill_chunk);
     if (plan.context < 2 || plan.context > trunk.config.max_position_embeddings ||
         plan.chunk < 1 || plan.chunk > plan.context) {
-        throw std::invalid_argument("Mistral 5 scoring context or chunk exceeds its bounds");
+        throw std::invalid_argument("Mistral 5 context or chunk exceeds its bounds");
     }
-    const auto pages = (options.max_context + 63) / 64;
-    plan.state = plan_state(trunk.config, {1, 1, pages, 0, options.kv_cache});
+    plan.generation = options.purpose == EnginePurpose::Generation;
+    plan.lanes = static_cast<int>(options.max_concurrency);
+    plan.pages_per_lane = (plan.context + 63) / 64;
+    const int pages = plan.pages_per_lane * plan.lanes;
+    const int columns = std::max(plan.lanes, plan.chunk);
+    plan.state = plan_state(trunk.config, {plan.lanes, plan.lanes, static_cast<unsigned>(pages), 0, options.kv_cache});
     LayoutBuilder b;
     (void)b.add(plan.state.bytes, 256, "Mistral 5 state");
-    const auto scratch = trunk_workspace_bytes(trunk, plan.chunk, plan.context, options.kv_cache);
+    const auto scratch = trunk_workspace_bytes(trunk, columns, plan.context, options.kv_cache);
     plan.main = b.add(scratch.main, 256, "main workspace");
     plan.experts = b.add(scratch.experts, 256, "expert workspace");
-    plan.staging_slots = std::min(32, 10 * plan.chunk);
+    plan.staging_slots = std::min(32, 10 * columns);
     plan.staging = b.add(ops::offloaded_moe::mxfp4_record_bytes(ops::offloaded_moe::kMistral5Shape) *
                          plan.staging_slots, 256, "MXFP4 staging");
-    plan.ids = b.add_tensor(DType::I32, {plan.context}, 256, "tokens");
+    plan.ids = b.add_tensor(DType::I32, {std::max(plan.lanes, plan.context)}, 256, "tokens");
     plan.positions = b.add_tensor(DType::I32, {plan.context}, 256, "positions");
-    plan.pages = b.add_tensor(DType::I32, {static_cast<int>(pages)}, 256, "main and index table");
+    plan.pages = b.add_tensor(DType::I32, {plan.pages_per_lane, plan.lanes}, 256, "main and index table");
     plan.missing = b.add_tensor(DType::I32, {512}, 256, "nonresident frames");
-    plan.hidden = b.add_tensor(DType::BF16, {kWidth, plan.chunk}, 256, "hidden");
+    plan.hidden = b.add_tensor(DType::BF16, {kWidth, columns}, 256, "hidden");
+    if (plan.generation) {
+        const int lanes = plan.lanes, vocab = trunk.head.n;
+        plan.rows = b.add_tensor(DType::I32, {lanes}, 256, "execution rows");
+        plan.slots = b.add_tensor(DType::I32, {lanes}, 256, "state slots");
+        plan.locations = b.add_tensor(DType::I32, {columns}, 256, "positions");
+        plan.append = b.add_tensor(DType::I32, {columns}, 256, "append slots");
+        plan.logits = b.add_tensor(DType::FP32, {vocab, lanes}, 256, "logits");
+        plan.configs = b.add_tensor(DType::U8, {static_cast<int>(sizeof(ops::SamplingConfig)), lanes}, 256, "draws");
+        plan.sampled = b.add_tensor(DType::I32, {lanes}, 256, "sampled tokens");
+        plan.counts = b.add_tensor(DType::I32, {vocab, lanes}, 256, "generated token counts");
+        plan.masks = b.add_tensor(DType::I32, {(vocab + 31) / 32, lanes}, 256, "legal tokens");
+        plan.nonfinite = b.add_tensor(DType::I32, {lanes}, 256, "non-finite flags");
+        plan.sample = b.add(ops::sampling_workspace_capacity_bytes(vocab, 1, lanes), 256, "sampler");
+        plan.bytes = b.finish(256);
+        return plan;
+    }
     plan.readout = b.add_tensor(DType::BF16, {kWidth, static_cast<int>(trunk.layers.size())}, 256, "layer features");
     plan.invalid = b.add_tensor(DType::I32, {1}, 256, "invalid logits");
     const int tile = std::min(kTile, plan.chunk);
@@ -59,11 +80,11 @@ ScoreLayout plan_score(const TextTrunk& trunk, const EngineOptions& options) {
     return plan;
 }
 
-ScoreProgram::ScoreProgram(const TextTrunk& trunk, ScoreLayout plan, DeviceContext& device)
+Program::Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& device)
     : model_(trunk), plan_(std::move(plan)), device_(device), arena_(plan_.bytes),
       backing_{arena_.p, arena_.bytes}, main_(plan_.main.bind(backing_)), expert_(plan_.experts.bind(backing_)),
       ready_(device), done_(device) {
-    std::vector<int> sequence(plan_.context);
+    std::vector<int> sequence(std::max(plan_.context, plan_.lanes * plan_.pages_per_lane));
     std::iota(sequence.begin(), sequence.end(), 0);
     arena_.copy_from_host(sequence.data(), plan_.positions.region.bytes, plan_.positions.region.offset);
     arena_.copy_from_host(sequence.data(), plan_.pages.region.bytes, plan_.pages.region.offset);
@@ -74,10 +95,14 @@ ScoreProgram::ScoreProgram(const TextTrunk& trunk, ScoreLayout plan, DeviceConte
         flags_ = std::make_unique<PinnedHostBuffer>(plan_.state.flag_bytes);
         void* ptr = nullptr;
         CUDA_CHECK(cudaHostGetDevicePointer(&ptr, flags_->data(), 0));
-        flags = {static_cast<int*>(ptr), 1};
+        flags = {static_cast<int*>(ptr), static_cast<std::size_t>(plan_.lanes)};
     }
     const auto zero = plan_.positions.bind(backing_).slice(0, 0, 1);
     state_ = plan_.state.bind(backing_, zero, flags);
+    if (plan_.generation) {
+        lanes_.resize(plan_.lanes);
+        masks_.resize(plan_.masks.region.bytes / 4);
+    }
     sources_.resize(trunk.config.ffns_of(Ffn::Moe));
     for (auto& src : sources_) {
         src.frames = static_cast<int*>(plan_.missing.bind(backing_).data);
@@ -86,7 +111,7 @@ ScoreProgram::ScoreProgram(const TextTrunk& trunk, ScoreLayout plan, DeviceConte
     }
 }
 
-MemorySummary ScoreProgram::memory_summary() const {
+MemorySummary Program::memory_summary() const {
     MemorySummary m;
     m.device = device_.device;
     m.max_context = plan_.context;
@@ -104,12 +129,13 @@ MemorySummary ScoreProgram::memory_summary() const {
     return m;
 }
 
-void ScoreProgram::reset_memory_peaks() noexcept {
+void Program::reset_memory_peaks() noexcept {
     main_.reset_peak();
     expert_.reset_peak();
 }
 
-ScoreResult ScoreProgram::causal_score(PreparedPrompt&& prompt, std::uint32_t first, const ScoreOptions& options) {
+ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, const ScoreOptions& options) {
+    if (plan_.generation) { throw std::logic_error("scoring on a generation Program"); }
     const auto tokens = prompt.token_ids();
     const int n = static_cast<int>(tokens.size()), vocab = model_.head.n;
     if (n < 2 || n > plan_.context || first == 0 || first >= tokens.size() || !prompt.data().images.empty()) {

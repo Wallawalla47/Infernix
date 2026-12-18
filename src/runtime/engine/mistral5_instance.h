@@ -1,19 +1,17 @@
 #pragma once
 
-#include "models/mistral5/program/score.h"
+#include "models/mistral5/program/program.h"
 #include "runtime/contract/resources.h"
 
 namespace infernix::runtime {
 
 struct Mistral5Instance {
-    struct ModelContract {
-        using PreparedPrompt = models::mistral5::PreparedPrompt;
-    };
+    using ModelContract = models::mistral5::RuntimeTypes;
 
     models::mistral5::TextTrunk model;
     models::mistral5::Frontend frontend;
     KvCapacityResolution kv_capacity_resolution;
-    std::unique_ptr<models::mistral5::ScoreProgram> program;
+    std::unique_ptr<models::mistral5::Program> program;
 };
 
 struct ConstructedMistral5 {

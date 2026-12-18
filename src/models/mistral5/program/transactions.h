@@ -1,0 +1,198 @@
+#pragma once
+
+#include "models/mistral5/frontend/frontend.h"
+#include "runtime/contract/execution.h"
+#include "runtime/contract/resources.h"
+#include "runtime/contract/timing.h"
+#include "runtime/prefix_cache/persist_result.h"
+#include "runtime/prefix_cache/ssd_stats.h"
+#include "runtime/speculative/ngram.h"
+
+#include <array>
+#include <functional>
+#include <optional>
+#include <utility>
+
+namespace infernix::models::mistral5 {
+
+class Program;
+constexpr int kMaxLanes = 8;
+
+struct SequenceHandle {
+    const Program* owner = nullptr;
+    std::uint32_t lane = 0;
+    std::uint64_t epoch = 0;
+    friend bool operator==(SequenceHandle, SequenceHandle) = default;
+};
+
+struct RequestBasePlan {
+    std::shared_ptr<const PreparedPromptData> prompt;
+    runtime::ResolvedExecutionOptions options;
+    runtime::RequestPlanSummary limits;
+    [[nodiscard]] const auto& summary() const noexcept { return limits; }
+};
+
+struct Lane {
+    std::uint64_t epoch = 0;
+    std::uint32_t prompt = 0, processed = 0, replay_end = 0;
+    std::vector<TokenId> tokens;
+    runtime::ResolvedExecutionOptions options;
+    std::vector<ConstrainedDraw> draws;
+    GenerationTimings timings;
+    bool active = false;
+};
+
+struct ResumeState {
+    Lane saved;
+    [[nodiscard]] std::uint32_t frontier() const noexcept { return saved.processed; }
+};
+
+struct SourceCandidate {
+    std::uint32_t reused_tokens = 0;
+    PrefixReusePath reuse_path = PrefixReusePath::Root;
+    std::uint32_t cached_block_tokens = 0;
+};
+
+struct BindingReservation {
+    bool reserved = false, source_valid = true, capacity_possible = true;
+    runtime::ContextResourceUsage shortage;
+    bool reclaim_cache = false;
+    std::exception_ptr refusal;
+    explicit operator bool() const noexcept { return reserved; }
+};
+
+enum class ExecutionUnitKind { Prefill, Replay, Decode, Control, Normalize };
+struct ExecutionUnit {
+    SequenceHandle sequence;
+    ExecutionUnitKind kind;
+    std::uint32_t tokens = 0;
+};
+
+class PendingBatch {
+public:
+    PendingBatch() = default;
+    PendingBatch(const PendingBatch&) = delete;
+    PendingBatch& operator=(const PendingBatch&) = delete;
+    PendingBatch(PendingBatch&& other) noexcept
+        : owner_(std::exchange(other.owner_, nullptr)), serial_(other.serial_),
+          rows_(std::exchange(other.rows_, 0)), tokens_(other.tokens_), failures_(other.failures_),
+          timing_(other.timing_) {}
+    [[nodiscard]] std::size_t row_count() const noexcept { return rows_; }
+    [[nodiscard]] std::span<const TokenId> tokens() const noexcept { return {tokens_.data(), rows_}; }
+    [[nodiscard]] std::span<const int> row_counts() const noexcept { return {}; }
+    [[nodiscard]] std::uint32_t row_stride() const noexcept { return 1; }
+    [[nodiscard]] runtime::PendingRowFailure row_failure(std::size_t row) const { return failures_.at(row); }
+    [[nodiscard]] runtime::ExecutionTiming execution_timing() const noexcept { return timing_; }
+
+private:
+    friend class Program;
+    const Program* owner_ = nullptr;
+    std::uint64_t serial_ = 0;
+    std::size_t rows_ = 0;
+    std::array<TokenId, kMaxLanes> tokens_{};
+    std::array<runtime::PendingRowFailure, kMaxLanes> failures_{};
+    runtime::ExecutionTiming timing_;
+};
+
+struct PrefillProgress {
+    runtime::BeginSummary summary;
+    std::uint32_t rewound_prompt_tokens = 0, processed_prompt_tokens = 0, recut_prompt_tokens = 0;
+    bool complete = false, capacity_released = false, snapshot_published = false;
+    runtime::ExecutionTiming timing;
+    std::optional<PendingBatch> pending;
+    std::optional<PromptReadout> readout;
+};
+
+struct CommitRow {
+    runtime::CommitDisposition disposition = runtime::CommitDisposition::Active;
+    GenerationTimings timings;
+    SpeculativeStats speculative;
+    struct Counters {
+        std::uint64_t rounds = 0, drafted_tokens = 0, accepted_tokens = 0, fallback_steps = 0;
+    } speculative_counters;
+};
+
+struct CommitResult {
+    std::array<CommitRow, kMaxLanes> rows{};
+    std::size_t row_count = 0;
+    runtime::ExecutionTiming timing;
+};
+
+struct DiscardResult {
+    runtime::ConsumeStatus status = runtime::ConsumeStatus::InvariantMismatch;
+    std::size_t row_count = 0;
+};
+
+struct FinishResult {
+    runtime::ConsumeStatus status = runtime::ConsumeStatus::InvariantMismatch;
+    GenerationTimings timings;
+    SpeculativeStats speculative;
+    std::optional<AblationGateDecision> ablation_gate;
+    std::vector<ConstrainedDraw> constrained_draws;
+    std::optional<ExpertCacheStats> expert_cache;
+    std::optional<std::uint32_t> cache_created_prompt_tokens;
+    std::exception_ptr device_error;
+};
+
+struct ReplayProgress {
+    std::uint32_t processed_tokens = 0;
+    bool complete = false;
+    runtime::ExecutionTiming timing;
+};
+
+struct ContextProgress {
+    enum class Kind { Bind, Pause };
+    Kind kind = Kind::Bind;
+    bool advanced = false, complete = false, published = false;
+    std::optional<SequenceHandle> sequence;
+    std::optional<ResumeState> paused;
+    bool replaying = false;
+    runtime::ContextOperationCounts operations;
+    std::optional<GenerationTimings> request_timings;
+    SpeculativeStats request_speculative;
+};
+
+struct PhysicalUsage {
+    runtime::ContextResourceUsage occupied, capacity;
+};
+
+// The plain route holds no reusable snapshots or backing tiers.
+struct CacheStats {
+    std::uint64_t nodes = 0, snapshots = 0, device_resident_blocks = 0, device_evictable_blocks = 0;
+    std::uint64_t host_slabs = 0, host_free_slabs = 0, host_slab_bytes = 0, snapshot_hits = 0;
+    std::uint64_t reused_tokens = 0, blocks_inserted = 0, blocks_reattached = 0, blocks_duplicate = 0;
+    std::uint64_t taps_created = 0, taps_skipped = 0, endpoints_created = 0;
+    std::uint64_t host_image_writes = 0, host_block_writes = 0, host_image_restores = 0, host_block_restores = 0;
+    std::uint64_t prefetched_blocks = 0, host_write_bytes = 0, host_restore_bytes = 0, evicted_blocks = 0;
+    std::uint64_t host_snapshot_evictions = 0, host_dead_reclaims = 0, unbacked_node_losses = 0;
+    std::uint64_t held_snapshots = 0, held_device_evictions = 0, held_host_refusals = 0, host_move_refusals = 0;
+    std::uint64_t held_snapshot_losses = 0, tool_call_holds = 0;
+    runtime::prefix_cache::SsdTierStats ssd;
+};
+
+struct RuntimeTypes {
+    using NgramArchive = runtime::speculative::NgramArchive;
+    using HybridPrefixCacheStats = CacheStats;
+    using Frontend = mistral5::Frontend;
+    using PreparedPrompt = mistral5::PreparedPrompt;
+    using OutputSession = mistral5::OutputSession;
+    using PublishedOutput = mistral5::PublishedOutput;
+    using RequestBasePlan = mistral5::RequestBasePlan;
+    using SequenceHandle = mistral5::SequenceHandle;
+    using SourceCandidate = mistral5::SourceCandidate;
+    using ResumeState = mistral5::ResumeState;
+    using ExecutionUnit = mistral5::ExecutionUnit;
+    using ExecutionUnitKind = mistral5::ExecutionUnitKind;
+    using ContextProgress = mistral5::ContextProgress;
+    using PendingBatch = mistral5::PendingBatch;
+    using PrefillProgress = mistral5::PrefillProgress;
+    using ReplayProgress = mistral5::ReplayProgress;
+    using CommitResult = mistral5::CommitResult;
+    using DiscardResult = mistral5::DiscardResult;
+    using FinishResult = mistral5::FinishResult;
+    using BindingReservation = mistral5::BindingReservation;
+    using Program = mistral5::Program;
+    using AbortResult = FinishResult;
+};
+
+} // namespace infernix::models::mistral5
