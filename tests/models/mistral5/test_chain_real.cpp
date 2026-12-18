@@ -156,6 +156,14 @@ void test(const char* path) {
                 check(stats.rounds && stats.drafted_tokens <= stats.rounds * depth, "missing verification");
                 check(result.expert_cache && result.expert_cache->decode_routed > 0 &&
                       result.expert_cache->decode_hits <= result.expert_cache->decode_routed, "cache interval");
+                if (depth == 1 && &t == &cases.front()) {
+                    // The first prompt can land every prefill miss.
+                    // Require additional landings during verification.
+                    const auto cache = engine.runtime_stats().expert_cache;
+                    const auto& uses = *result.expert_cache;
+                    check(cache && cache->landed > uses.routed - uses.decode_routed,
+                          "no verification records landed");
+                }
             }
             accepted += stats.accepted_tokens;
             drafted += stats.drafted_tokens;
@@ -173,9 +181,6 @@ void test(const char* path) {
         const auto stats = engine.runtime_stats();
         check(stats.memory.device.mtp_kv && !stats.device_main_kv_occupied_pages &&
               stats.speculative_accepted_tokens >= accepted, "chain resource and acceptance counters");
-        if (depth == 1) {
-            check(stats.expert_cache && stats.expert_cache->landed > 0, "no verification records landed");
-        }
     }
     std::puts("PASS greedy and sampled MTP, termination, frontier and fault recovery");
 }
