@@ -439,6 +439,8 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
 - Not built yet: the proposal head and the tekken frequency ranking it needs, the screens, the report hook, the
   calibrated expert order (`route_trace`), §6.1's tokenizer and settings resources beyond `tekken.json`, `--refresh
   mtp=`/`vision=`, `--rebuild-component`, and the Linux allowlist entries for the MXFP8 shapes.
+  - **In progress (2026-12-18, Claude):** `--screen-heads`, `--proposal`, `--rebuild-component mtp=`, `--refresh
+    mtp=`/`vision=` and the report hook for this family, in `tools/convert` and `tests/convert` (Python only).
 
 - **Sources.** The consolidated Mistral format, with the pattern-position tensor names mapped to blocks. A later
   HF-format release ("both checkpoints" on the card; the `nemotron_shortcut` naming) gets its own source mapping when
