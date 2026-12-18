@@ -167,6 +167,44 @@ uses MXFP8 activations on selected projections. Treat every envelope
 exceedance as a finding requiring attribution. This does not qualify
 the design reference, the lossless route or full-model quality.
 
+## Second-engine check on blocks 4 and 5
+
+The standalone probe uses ggml-org/llama.cpp at
+`80ca635e13fe0baadbb82861e5937b0400ce7ba2`. Build a CPU-only Release
+library with `GGML_CUDA=OFF` and `BUILD_SHARED_LIBS=ON`. Compile
+`llama_capture.cpp` as C++20 with the checkout's `include` and
+`ggml/include`, linking to that build's llama import library.
+Use the pinned checkout's own converter under Python 3.11.
+
+```sh
+python -B "$LLAMA/convert_hf_to_gguf.py" "$SLICE/exact" --mistral-format \
+    --outtype bf16 --outfile "$WORK/m1.gguf"
+python -B -c 'import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+print(*(d["prompt"] + d["generated"][:-1]))' \
+    "$SLICE/engine-R1-EB-lossless/engine.json" > "$WORK/history.txt"
+nano-llama-capture "$WORK/m1.gguf" "$WORK/history.txt" "$WORK/capture"
+PYTHONPATH="$LLAMA/gguf-py" python -B -m tools.mistral5.reference.llama_check \
+    "$SLICE" "$WORK/m1.gguf" "$WORK/capture"
+```
+
+Run the checker from the repository root with the matching R1-EB
+and Engine captures in `SLICE/R1-EB` and `SLICE/engine-R1-EB-lossless`.
+Use a new capture directory each time. The probe bypasses text
+rendering, records every token spelling separately and evaluates
+the same history as a batch and as singleton steps with BF16 KV.
+It uses eight CPU threads and disables flash attention. The checker
+validates the source digest, GGUF tensor mapping including every
+expert code and scale, and the paired inputs. It reports top-1
+differences, maximum absolute error and KL from each reference
+distribution to llama.cpp. The forced suffix in the fork and Engine
+starts after batched prefill, while the probe's singleton run
+processes even the prompt token by token.
+
+This is an arithmetic diagnostic on the exact slice. The served
+checkpoint's weight scales, MTP, image tower, chat encoding and
+generation speed require separate comparisons.
+
 ## Historical spike
 
 The 2026-12-17 spike used a vocabulary prefix. Its logits have a different softmax denominator.

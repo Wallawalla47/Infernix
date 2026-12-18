@@ -9,10 +9,35 @@ import numpy as np
 
 from tools.mistral5.reference.capture_checks import NativeWideReads, check_captures
 from tools.mistral5.reference.build_slices import write_safetensors
+from tools.mistral5.reference.llama_check import check_expert, compare_rows, step_order
 from tools.mistral5.upstream_check import DIM, FORK, GDP_WIDTHS, compare, compare_gdp, compare_sparse, reference_digest
 
 
 class TestCaptureChecks(unittest.TestCase):
+    def test_comparator(self):
+        # In checkpoint order the first 16 codes increase, then 16 decrease.
+        src = np.array([list(range(16)) + list(range(15, -1, -1))], dtype=np.uint8)
+        adj = src[:, ::2] + 16 * src[:, 1::2]
+        scale = np.array([[129]], dtype=np.uint8)
+        block = np.array([[[129] + [i + 16 * (15 - i) for i in range(16)]]], dtype=np.uint8)
+        check_expert(block, adj, scale)
+        for index, what in [(0, "scale"), (1, "code"), (16, "code")]:
+            bad = block.copy()
+            bad[0, 0, index] ^= 129
+            with self.assertRaisesRegex(ValueError, what):
+                check_expert(bad, adj, scale)
+        order = step_order(np.arange(24 * 3 * 2).reshape(-1, 1))
+        for head in range(24):
+            for step in range(3):
+                self.assertEqual(order[2 * (step * 24 + head) + 1, 0], 6 * head + 2 * step + 1)
+        a = np.array([[1., 0.], [2., -3.]])
+        b = a.copy()
+        b[1, 1] = 4.
+        report = compare_rows(a, b, [0, 63])
+        self.assertEqual(report["mismatch_positions"], [63])
+        self.assertEqual(report["max_kl_position"], 63)
+        self.assertEqual(report["max_abs"], 7.)
+
     def test_sparse_probe(self):
         routes = np.tile(np.arange(10, dtype=np.int32), (3, 1))
         values = np.ones((3, 256), dtype=np.float32)
