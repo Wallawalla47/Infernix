@@ -7,13 +7,14 @@
 // object gets a Q8 WeightParent (row views of it address their rows' codes and scales), and the caller points its
 // bound views at them (repoint) before freeing the BF16 copies (MaterializedArtifact::release_transient).
 
-#include "artifact/materializer.h"
+#include "artifact/binder.h"
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/weight_view.h"
 
 #include <cstdint>
 #include <memory>
+#include <stop_token>
 #include <unordered_map>
 #include <vector>
 
@@ -46,5 +47,37 @@ struct Q8Object {
 
 // Points the parts of `view` whose parent was converted at the Q8 parent.
 void repoint(WeightView& view, const Q8Weights& q8);
+
+// Load forms declared by Uses. Unlike the transient-device conversion
+// above, a source is never allocated in full. Each part names BF16 words
+// in the artifact and optional row-major scale words in the same order.
+struct LoadMatrix {
+    artifact::ObjectHandle object;
+    WeightGeometry geometry;
+    std::vector<artifact::Part> scales;
+    std::uint64_t offset = 0;
+};
+
+struct LoadMatrixPlan {
+    std::vector<LoadMatrix> matrices;
+    std::uint64_t bytes = 0;
+    std::size_t slot_bytes = 0; // two slots each on host and device
+
+    // The Uses must cover the complete parent, in row order. The caller
+    // chooses the form, this checks every Use permits it.
+    void add(const artifact::Reader& reader, std::span<const artifact::Use* const> uses,
+             artifact::LoadForm form);
+};
+
+struct LoadedMatrices {
+    DeviceBuffer storage;
+    std::unique_ptr<AddressReservation> reservation;
+    std::unordered_map<std::size_t, WeightParent> parents;
+};
+
+// device == nullptr is geometry only. The resulting parents are backed
+// by address reservations and no artifact bytes are read.
+[[nodiscard]] LoadedMatrices load_matrices(const artifact::Reader& reader, const LoadMatrixPlan& plan,
+                                            DeviceContext* device, std::stop_token stop = {});
 
 } // namespace infernix::models

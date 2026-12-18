@@ -2,6 +2,7 @@
 # Config interpretation joins infernix_model_loading.
 target_sources(infernix_model_loading PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/config.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/load/sparse_mqa.cpp"
 )
 # Frontend: the v15 chat encoding (a native port of mistral-common's), the Python JSON it renders tool calls with, and
 # the reply parser (channels and calls of a generated turn) and the output session around it.

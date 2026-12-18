@@ -1,9 +1,12 @@
 #include "models/q8_weights.h"
 
 #include "core/device.h"
+#include "infernix/ops/load_weight.h"
 #include "infernix/ops/q8_g32.h"
 
 #include <array>
+#include <algorithm>
+#include <limits>
 #include <chrono>
 #include <stdexcept>
 
@@ -81,6 +84,166 @@ void repoint(WeightView& view, const Q8Weights& q8) {
     for (auto& part : view.parts) {
         if (const auto found = q8.replaced.find(part.parent); found != q8.replaced.end()) { part.parent = found->second; }
     }
+}
+
+namespace {
+
+constexpr std::size_t kTileLimit = 16U << 20;
+
+std::size_t rows_per_tile(const WeightGeometry& g) {
+    const auto stride = g.shape[1] * 2 + (g.format == QType::FP8_E4M3FN_G32_E8M0 ? g.shape[1] / 16 : 0);
+    const std::size_t rows = (kTileLimit / stride) & ~std::size_t{15};
+    if (!rows) { throw artifact::ArtifactError("load form: one row group exceeds the staging slot"); }
+    return std::min<std::size_t>(g.shape[0], rows);
+}
+
+void read_scales(const artifact::Reader& reader, const std::vector<artifact::Part>& parts,
+                 std::uint64_t skip, std::span<std::byte> out) {
+    for (const auto& part : parts) {
+        const auto count = part.end - part.begin;
+        if (skip >= count) {
+            skip -= count;
+            continue;
+        }
+        const auto& tensor = reader.directory().tensor(part.object);
+        const auto n = std::min<std::size_t>(out.size(), 2 * (count - skip));
+        reader.read_into(tensor.offset + 2 * (part.begin + skip), out.first(n));
+        out = out.subspan(n);
+        if (out.empty()) { return; }
+        skip = 0;
+    }
+    throw artifact::ArtifactError("load form: missing scale words");
+}
+
+struct LoadSlot {
+    PinnedHostBuffer host;
+    DeviceBuffer device;
+    CudaCompletionEvent done;
+    bool busy = false;
+
+    LoadSlot(std::size_t bytes, DeviceContext& ctx) : host(bytes), device(bytes), done(ctx) {}
+};
+
+} // namespace
+
+void LoadMatrixPlan::add(const artifact::Reader& reader, std::span<const artifact::Use* const> uses,
+                         artifact::LoadForm form) {
+    LoadMatrix item;
+    std::uint64_t cursor = 0;
+    const bool mx = form == artifact::LoadForm::Mxfp8Stored;
+    for (const auto* use : uses) {
+        if (!use || std::find(use->load_forms.begin(), use->load_forms.end(), form) == use->load_forms.end()) {
+            throw artifact::ArtifactError("load form not declared for every projection");
+        }
+        const auto& binding = reader.directory().bindings.at(use->parameter);
+        for (const auto& part : binding.parts) {
+            if (!cursor) { item.object = part.object; }
+            if (item.object != part.object || cursor != part.begin) {
+                throw artifact::ArtifactError(use->parameter + ": expected consecutive rows of one parent");
+            }
+            cursor = part.end;
+        }
+        if (mx) {
+            const auto& aux = use->auxiliaries.at(std::string(artifact::kLoadFormScaleRole));
+            for (const auto& part : aux.parts) {
+                (void)reader.geometry(part.object);
+                item.scales.push_back(part);
+            }
+        }
+    }
+    if (!cursor) { throw artifact::ArtifactError("load form: empty matrix"); }
+    const auto& g = reader.geometry(item.object);
+    if (g.format != QType::BF16 || g.layout != QuantLayout::Contiguous || g.shape.size() != 2 ||
+        cursor != g.elements || g.shape[1] % 32 || g.shape[1] > std::numeric_limits<int>::max()) {
+        throw artifact::ArtifactError("load form: expected a complete group-aligned BF16 parent");
+    }
+    item.geometry = mx ? weight_geometry(QType::FP8_E4M3FN_G32_E8M0, QuantLayout::G32ScaleRows16, g.shape)
+                       : q8_geometry(g, Q8Order::Rows);
+    for (const auto& existing : matrices) {
+        if (existing.object == item.object) { throw artifact::ArtifactError("duplicate load-form parent"); }
+    }
+    const auto rows = rows_per_tile(item.geometry);
+    const auto need = rows * (2 * g.shape[1] + (mx ? g.shape[1] / 16 : 0));
+    item.offset = bytes;
+    const auto size = align_256(item.geometry.bytes);
+    if (size < item.geometry.bytes || bytes > std::numeric_limits<std::size_t>::max() - size) {
+        throw artifact::ArtifactError("load form: allocation overflow");
+    }
+    matrices.push_back(std::move(item));
+    bytes += size;
+    slot_bytes = std::max<std::size_t>(slot_bytes, need);
+}
+
+LoadedMatrices load_matrices(const artifact::Reader& reader, const LoadMatrixPlan& plan,
+                             DeviceContext* device, std::stop_token stop) {
+    LoadedMatrices out;
+    if (plan.matrices.empty()) { return out; }
+    const auto check_stop = [&] {
+        if (stop.stop_requested()) { throw std::runtime_error("weight conversion cancelled"); }
+    };
+    check_stop();
+    if (device) { out.storage = DeviceBuffer(plan.bytes); }
+    else { out.reservation = std::make_unique<AddressReservation>(plan.bytes); }
+    auto* base = device ? static_cast<std::byte*>(out.storage.p) : out.reservation->data();
+    for (const auto& item : plan.matrices) {
+        auto& parent = out.parents[item.object.index];
+        parent.geometry = item.geometry;
+        parent.data = parent.device = base + item.offset;
+    }
+    if (!device) { return out; }
+
+    LoadSlot slots[] = {{plan.slot_bytes, *device}, {plan.slot_bytes, *device}};
+    DeviceBuffer status(sizeof(std::uint32_t));
+    status.fill();
+    auto stream = device->stream;
+    int next = 0;
+    try {
+        for (const auto& item : plan.matrices) {
+            const auto& source = reader.directory().tensor(item.object);
+            const auto& g = item.geometry;
+            const int k = static_cast<int>(g.shape[1]);
+            const bool mx = g.format == QType::FP8_E4M3FN_G32_E8M0;
+            const auto step = rows_per_tile(g);
+            for (std::size_t row = 0; row < g.shape[0]; row += step) {
+                check_stop();
+                auto& slot = slots[next];
+                next ^= 1;
+                if (slot.busy) { slot.done.synchronize(); }
+                const auto n = std::min<std::size_t>(step, g.shape[0] - row);
+                const auto bytes = 2 * n * k;
+                const auto scales = mx ? bytes / 32 : 0;
+                auto* host = static_cast<std::byte*>(slot.host.data());
+                reader.read_into(source.offset + row * k * 2, {host, bytes});
+                if (mx) { read_scales(reader, item.scales, row * k / 32, {host + bytes, scales}); }
+                upload_pinned(slot.device.p, host, bytes + scales, stream);
+                const auto* src = static_cast<const std::uint16_t*>(slot.device.p);
+                auto* codes = base + item.offset + row * g.code_bytes_per_row;
+                auto* scale = base + item.offset + g.scale_offset + row * g.scale_bytes_per_row;
+                auto* error = static_cast<std::uint32_t*>(status.p);
+                if (mx) {
+                    ops::mxfp8_stored_v1(src, src + n * k, static_cast<int>(n), k,
+                                          reinterpret_cast<std::uint8_t*>(codes),
+                                          reinterpret_cast<std::uint8_t*>(scale), error, stream);
+                } else {
+                    ops::q8_g32_canonical_v1(src, static_cast<int>(n), k, reinterpret_cast<std::int8_t*>(codes),
+                                             reinterpret_cast<std::uint16_t*>(scale), error, stream);
+                }
+                slot.done.record(stream);
+                slot.busy = true;
+            }
+        }
+        device->synchronize();
+    } catch (...) {
+        // Even when a read or launch fails, queued uploads can still
+        // reference a slot. Drain before releasing either ring or result.
+        device->synchronize();
+        throw;
+    }
+    std::uint32_t error = 0;
+    status.copy_to_host(&error, sizeof(error));
+    if (error) { throw artifact::ArtifactError("invalid weights or scales in load-time conversion"); }
+    check_stop();
+    return out;
 }
 
 } // namespace infernix::models
