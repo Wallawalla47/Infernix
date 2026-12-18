@@ -60,6 +60,8 @@ def test_malformed_patterns(pattern):
         ("dsa.fp8_kv_cache", False),
         ("quantization.block_size_in", 128),
         ("mtp.n_layers", 2),
+        ("mtp.dsa.sharing", "full"),
+        ("mtp.dsa.rope_head_dim", 64),
         ("n_kv_heads", 2),
     ],
 )

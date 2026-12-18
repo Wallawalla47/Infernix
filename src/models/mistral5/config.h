@@ -85,4 +85,42 @@ struct TextConfig {
 // implemented mathematics or not a usable size.
 [[nodiscard]] TextConfig parse_text_config(const nlohmann::json& config);
 
+// The MTP drafter (component "mtp", {"architectures": ["MistralLarge5MTP"]}): one shortcut-MoE block whose mathematics
+// params.json's "mtp" declares (the text config checks its choices); its sparse MQA's indexer sizes, and whether its
+// keys are stored as FP8 (the checkpoint's MTP keeps them 16-bit).
+struct MtpConfig {
+    std::uint32_t depth          = 0; // drafting steps a round
+    std::uint32_t topk           = 0;
+    std::uint32_t index_heads    = 0;
+    std::uint32_t index_head_dim = 0;
+    float index_norm_eps         = 0;
+    bool fp8_kv_cache            = false;
+};
+
+[[nodiscard]] MtpConfig parse_mtp_config(const nlohmann::json& mtp_component, const nlohmann::json& text_config);
+
+// The Pixtral tower (component "vision", {"model_type": "pixtral", "vision_encoder": {...}}; design §9.10): its sizes
+// and image tokens; the projector's choices (patch merge 2 x 2, pre-projector norm, no adapter bias, GELU-tanh, three
+// channels) are checked as the converter's validate_vision does.
+struct VisionConfig {
+    std::uint32_t hidden          = 0;
+    std::uint32_t intermediate    = 0;
+    std::uint32_t layers          = 0;
+    std::uint32_t heads           = 0;
+    std::uint32_t patch           = 0;
+    std::uint32_t image_size      = 0;
+    std::uint32_t max_image_size  = 0;
+    std::uint32_t merge           = 0;
+    std::uint32_t channels        = 0;
+    float rope_theta              = 0;
+    std::int32_t image_token       = 0;
+    std::int32_t image_break_token = 0;
+    std::int32_t image_end_token   = 0;
+
+    [[nodiscard]] std::uint32_t head_dim() const noexcept { return hidden / heads; }
+    [[nodiscard]] std::uint32_t patch_width() const noexcept { return channels * patch * patch; }
+};
+
+[[nodiscard]] VisionConfig parse_vision_config(const nlohmann::json& vision_component);
+
 } // namespace infernix::models::mistral5

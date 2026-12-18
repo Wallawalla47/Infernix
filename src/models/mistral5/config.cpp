@@ -87,6 +87,11 @@ void require_choices(const Json& params) {
         {"mtp.norm_strategy", "megatron"},
         {"mtp.dspark", nullptr},
         {"mtp.ragged_attention", nullptr},
+        {"mtp.dsa.rope_head_dim", 0},
+        {"mtp.dsa.match_nope", true},
+        {"mtp.dsa.ssmax_scaling", false},
+        {"mtp.dsa.sharing", nullptr},
+        {"mtp.dsa.fp8_indexer", true},
     };
     for (const auto& [path, expected] : choices) {
         const Json& value = require(params, path);
@@ -98,13 +103,21 @@ void require_choices(const Json& params) {
     }
 }
 
+// A non-negative integer of either JSON integer kind (a parsed literal is unsigned, a built value may be signed).
+std::optional<std::uint64_t> natural(const Json& value) {
+    if (value.is_number_unsigned()) { return value.get<std::uint64_t>(); }
+    if (value.is_number_integer() && value.get<std::int64_t>() >= 0) {
+        return static_cast<std::uint64_t>(value.get<std::int64_t>());
+    }
+    return std::nullopt;
+}
+
 std::uint32_t size(const Json& params, std::string_view path) {
-    const Json& value = require(params, path);
-    if (!value.is_number_unsigned() || value.get<std::uint64_t>() == 0 ||
-        value.get<std::uint64_t>() > std::numeric_limits<std::uint32_t>::max()) {
+    const auto n = natural(require(params, path));
+    if (!n || *n == 0 || *n > std::numeric_limits<std::uint32_t>::max()) {
         refuse(std::string(path) + " must be a positive integer below 2^32");
     }
-    return static_cast<std::uint32_t>(value.get<std::uint64_t>());
+    return static_cast<std::uint32_t>(*n);
 }
 
 float positive(const Json& params, std::string_view path) {
@@ -249,6 +262,67 @@ TextConfig parse_text_config(const Json& config) {
                .routed_scale = positive(params, "moe.routed_scale")};
     if (out.moe.top_k > out.moe.experts) { refuse("moe.num_experts_per_tok exceeds moe.num_experts"); }
     out.mtp_depth = size(params, "mtp.depth");
+    return out;
+}
+
+MtpConfig parse_mtp_config(const Json& mtp_component, const Json& text_config) {
+    if (!mtp_component.is_object() ||
+        mtp_component.value("architectures", Json()) != Json::array({"MistralLarge5MTP"})) {
+        throw std::invalid_argument("Mistral 5 MTP config: expected {\"architectures\": [\"MistralLarge5MTP\"]}");
+    }
+    (void)parse_text_config(text_config); // the drafter's mathematics is declared (and checked) there
+    const Json& params = text_config.at("params");
+    const Json& fp8    = require(params, "mtp.dsa.fp8_kv_cache");
+    if (!fp8.is_boolean()) { refuse("mtp.dsa.fp8_kv_cache must be a boolean"); }
+    return {.depth          = size(params, "mtp.depth"),
+            .topk           = size(params, "mtp.dsa.topk"),
+            .index_heads    = size(params, "mtp.dsa.n_heads"),
+            .index_head_dim = size(params, "mtp.dsa.head_dim"),
+            .index_norm_eps = positive(params, "mtp.dsa.norm_eps"),
+            .fp8_kv_cache   = fp8.get<bool>()};
+}
+
+VisionConfig parse_vision_config(const Json& vision_component) {
+    if (!vision_component.is_object() || vision_component.value("model_type", Json()) != "pixtral" ||
+        !vision_component.contains("vision_encoder") || !vision_component.at("vision_encoder").is_object()) {
+        throw std::invalid_argument("Mistral 5 vision config: expected {\"model_type\": \"pixtral\", "
+                                    "\"vision_encoder\": {...}}");
+    }
+    const Json& root = vision_component;
+    for (const auto& [path, expected] :
+         {std::pair<std::string_view, Json>{"vision_encoder.mm_projector_id", "patch_merge"},
+          {"vision_encoder.add_pre_mm_projector_layer_norm", true},
+          {"vision_encoder.adapter_bias", false},
+          {"vision_encoder.projector_gelu_tanh_approximate", true},
+          {"vision_encoder.num_channels", 3},
+          {"vision_encoder.spatial_merge_size", 2}}) {
+        const Json& value = require(root, path);
+        if (value.is_boolean() != expected.is_boolean() || value != expected) {
+            throw std::invalid_argument("Mistral 5 vision config: " + std::string(path) + " is " + value.dump() +
+                                        "; the implemented tower needs " + expected.dump());
+        }
+    }
+    const auto token = [&](std::string_view path) {
+        const auto n = natural(require(root, path));
+        if (!n || *n > static_cast<std::uint64_t>(std::numeric_limits<std::int32_t>::max())) {
+            refuse(std::string(path) + " must be a token id");
+        }
+        return static_cast<std::int32_t>(*n);
+    };
+    VisionConfig out{.hidden            = size(root, "vision_encoder.hidden_size"),
+                     .intermediate      = size(root, "vision_encoder.intermediate_size"),
+                     .layers            = size(root, "vision_encoder.num_hidden_layers"),
+                     .heads             = size(root, "vision_encoder.num_attention_heads"),
+                     .patch             = size(root, "vision_encoder.patch_size"),
+                     .image_size        = size(root, "vision_encoder.image_size"),
+                     .max_image_size    = size(root, "vision_encoder.max_image_size"),
+                     .merge             = size(root, "vision_encoder.spatial_merge_size"),
+                     .channels          = size(root, "vision_encoder.num_channels"),
+                     .rope_theta        = positive(root, "vision_encoder.rope_theta"),
+                     .image_token       = token("vision_encoder.image_token_id"),
+                     .image_break_token = token("vision_encoder.image_break_token_id"),
+                     .image_end_token   = token("vision_encoder.image_end_token_id")};
+    if (out.hidden % out.heads != 0) { refuse("vision_encoder: hidden_size must split into its heads"); }
     return out;
 }
 

@@ -158,6 +158,11 @@ def validate_params(params: Mapping) -> list[Block]:
         ("mtp.norm_strategy", "megatron"),
         ("mtp.dspark", None),
         ("mtp.ragged_attention", None),
+        ("mtp.dsa.rope_head_dim", 0),
+        ("mtp.dsa.match_nope", True),
+        ("mtp.dsa.ssmax_scaling", False),
+        ("mtp.dsa.sharing", None),
+        ("mtp.dsa.fp8_indexer", True),
     ):
         _equal(params, path, expected)
     pattern = params.get("hybrid_layer_pattern")
