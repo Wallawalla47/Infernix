@@ -16,6 +16,10 @@ def trace_fixture():
         trace.rounds.append(Round(kind, 1, width, width, 0, pos, np.array([0]),
                                   np.arange(width) < live, np.empty(0), 4096))
 
+    add(PREFILL, 16, 16)
+    add(VERIFY, 3, 2)
+    add(PREFILL, 16, 16)
+    add(VERIFY, 4, 3)
     add(PREFILL, 512, 512)
     add(PREFILL, 10, 10, 512)
     add(VERIFY, 4, 4)  # all three matched, one bonus
@@ -26,12 +30,13 @@ def trace_fixture():
     add(VERIFY, 2, 2)  # short round at the limit, match plus bonus
     add(DECODE, 1, 1)
 
-    def request(offers, matched, counts):
+    def request(length, offers, matched, counts):
         return dict(phase="test", name="example", ids=list(range(10)), drafted=offers, accepted=sum(matched),
+                    timings=dict(prompt_n=length),
                     verification=dict(rounds=sum(counts), accepted_per_position=matched, rounds_by_draft_length=counts,
                                       ngram_rounds=0, tree_rounds=0))
 
-    return trace, [request(8, [3, 1, 1], [0, 1, 2]), request(4, [1, 0, 0], [1, 0, 1])]
+    return trace, [request(522, 8, [3, 1, 1], [0, 1, 2]), request(73, 4, [1, 0, 0], [1, 0, 1])]
 
 
 class AcceptanceTest(unittest.TestCase):
@@ -47,7 +52,8 @@ class AcceptanceTest(unittest.TestCase):
 
     def test_inconsistent_arms(self):
         reference, records = trace_fixture()
-        for damage in ("depth", "pool", "round", "hole", "truncated", "overcount", "ngram", "offers", "live"):
+        for damage in ("depth", "pool", "round", "hole", "truncated", "overcount", "ngram", "offers", "live",
+                       "missing warmup", "extra warmup", "wrong length", "gap"):
             with self.subTest(damage=damage), self.assertRaises(ValueError):
                 trace, rows = copy.deepcopy((reference, records))
                 if damage == "depth":
@@ -55,9 +61,17 @@ class AcceptanceTest(unittest.TestCase):
                 elif damage == "pool":
                     trace.header["frames"] -= 1
                 elif damage == "round":
-                    trace.rounds[2].frames -= 1
+                    trace.rounds[6].frames -= 1
                 elif damage == "hole":
-                    trace.rounds[3].live[:] = [1, 0, 1, 0]
+                    trace.rounds[7].live[:] = [1, 0, 1, 0]
+                elif damage == "missing warmup":
+                    del trace.rounds[:2]
+                elif damage == "extra warmup":
+                    trace.rounds[:0] = trace.rounds[:2]
+                elif damage == "wrong length":
+                    rows[1]["timings"]["prompt_n"] -= 1
+                elif damage == "gap":
+                    trace.rounds[5].position -= 1
                 elif damage == "truncated":
                     rows.pop()
                 elif damage == "overcount":
@@ -67,7 +81,7 @@ class AcceptanceTest(unittest.TestCase):
                 elif damage == "offers":
                     rows[1]["drafted"] += 1
                 else:
-                    trace.rounds[2].live[:] = False
+                    trace.rounds[6].live[:] = False
                 list(pair_rounds(trace, rows, 4096, 3))
 
 

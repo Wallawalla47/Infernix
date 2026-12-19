@@ -23,21 +23,31 @@ def pair_rounds(trace, rows, frames, depth):
     if any(trace.header.get(k) != v for k, v in wanted.items()):
         raise ValueError("unexpected frame count, route geometry or draft depth")
     requests = []
+    prompt_lengths = []
     for r in trace.rounds:
         if r.frames != frames or r.rows != 1 or int(r.lanes[0]) != 0:
             raise ValueError("frame count or lane changed during the run")
         if r.kind == PREFILL and r.position == 0:
             requests.append([])
+            prompt_lengths.append(0)
         if not requests:
             raise ValueError("round outside a fresh request")
+        if r.kind == PREFILL:
+            if r.position != prompt_lengths[-1] or not r.live.all():
+                raise ValueError("noncontiguous prompt in the route trace")
+            prompt_lengths[-1] += r.width
         if r.kind == VERIFY:
             live = int(r.live.sum())
             if not 2 <= r.width <= depth + 1 or not 0 < live <= r.width or not r.live[:live].all():
                 raise ValueError("invalid verification width or non-prefix live mask")
             requests[-1].append((r.width - 1, live))
-    if len(requests) != len(rows):
-        raise ValueError("request count differs from the route trace")
-    for row, rounds in zip(rows, requests, strict=True):
+    # GenerationService::warmup issues "hi" twice at C1, once
+    # before its staggered batch. Both are recorded in the trace
+    # before READY, neither is an HTTP completion. Match the entire
+    # sequence rather than silently taking a suffix of the trace.
+    if prompt_lengths != [16, 16, *(row["timings"]["prompt_n"] for row in rows)]:
+        raise ValueError("startup or measured prompts differ from the route trace")
+    for row, rounds in zip(rows, requests[2:], strict=True):
         stats = row["verification"]
         histogram = Counter(width for width, _ in rounds)
         matched = stats["accepted_per_position"]
