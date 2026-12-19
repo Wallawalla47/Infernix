@@ -2615,6 +2615,18 @@ the code before it the cases fail (an unregistered profile).
     accuracy result here. Links, tables, `git diff --cached --check`
     passed.
 
+- **Claimed (2026-12-19, Codex)** — Exact W4A16 integer
+  tensor-core prompt passes. Evaluate three K32 integer MMAs
+  on the encoded A16 limbs and doubled E2M1 values, with
+  scale-relative exact accumulation and a wide fallback.
+  Re-encode h once per routed entry. Reuse the existing
+  workspace. Compare with the per-column kernels for identical
+  weights and dispatches. Require zero bit differences against
+  the scalar oracle including wide exponents, partial tiles,
+  mixed records, landing logs and concurrent traffic. Test
+  the full model with staging and the new arithmetic separately
+  and together before selecting widths.
+
 - **Built (2026-12-18, Codex)** — `e8e7897aa` in
   `src/runtime/expert_offload/expert_residency.cpp`. Compute the
   contiguous bank pointer only for full RAM banks. The streamed
