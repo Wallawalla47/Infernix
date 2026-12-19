@@ -4553,6 +4553,54 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
     explicit staging and cache costs. Automatic selection open.
     Links, tables, `git diff --cached --check` passed.
 
+- **Built (2026-12-19, Codex)** — `4b070d096` in
+  `src/ops/offloaded_sparse_moe/cuda/{moe_layer.cu,narrow_mxfp4.cuh,passes.h}`,
+  `include/infernix/ops/offloaded_sparse_moe.h`,
+  `tests/ops/test_offloaded_moe_mxfp4.cu`,
+  `src/models/mistral5/program/{score,experts}.cpp`. A sliced
+  pass with room for all its jobs can index staging by miss
+  number even with a reservation log longer than 32. Keep
+  the fixed-size prefix list for compacted slots. The geometry
+  check excludes the longer list for oversubscribed calls.
+  - §11 `de5fc5c33` Windows build passed with §9.8 `c0a315713`
+    (fixture fault and retest there). Same full model, RTX 5090,
+    CUDA 13.4 MSVC Release. Same `infernix_bench` command and
+    Python sums as `landing-pp-1`, now `landing-pp-3`, no A8.
+    K0 order c,d,e,f and K1 f,e,d,c. `INFERNIX_TMP_MISTRAL5_MX_NOTIFY`
+    0 for c, 3 for others (serialize at ≥16 columns, per-pair
+    signal below). `INFERNIX_TMP_MISTRAL5_LANDING_OVERLAP`
+    2,2,3,4 (32/32/64/128 jobs per pass, two halves).
+    All began half seeded. Four fresh 4096+128 requests per
+    process, K1 accepted 46/81 on each. Totals exclude startup.
+
+  | K | Arm | Load s | Frames | Workspace B | Prefill s in order | Pooled prompt tok/s | Pooled decode tok/s | Total s |
+  |---|---|---:|---:|---:|---|---:|---:|---:|
+  | 0 | c | 10.71 | 6984 | 1472063744 | 3.206,2.851,2.875,2.852 | 1390.54 | 133.87 | 15.654 |
+  | 0 | d | 10.76 | 6984 | 1472063744 | 3.025,2.735,2.753,2.735 | 1456.68 | 134.93 | 15.086 |
+  | 0 | e | 10.77 | 6920 | 1685973248 | 2.853,2.441,2.484,2.483 | 1596.62 | 134.18 | 14.123 |
+  | 0 | f | 10.71 | 6792 | 2113792256 | 2.867,2.324,2.374,2.385 | 1646.58 | 133.95 | 13.819 |
+  | 1 | c | 10.86 | 6668 | 1528468480 | 3.214,2.862,2.898,2.889 | 1381.12 | 152.95 | 15.265 |
+  | 1 | d | 10.86 | 6668 | 1528468480 | 3.022,2.758,2.786,2.772 | 1445.03 | 151.85 | 14.766 |
+  | 1 | e | 10.91 | 6604 | 1742377984 | 2.863,2.462,2.504,2.512 | 1584.47 | 153.23 | 13.741 |
+  | 1 | f | 10.85 | 6476 | 2170196992 | 2.834,2.346,2.407,2.423 | 1636.84 | 152.36 | 13.432 |
+
+  - Changes in time vs previous arm, K0/K1. d saved 4.54/4.42%
+    prefill, e 8.76/8.80%, f 3.03/3.20%. Total time improved
+    23/24 pairs. First K0 f prefill +0.49%, total +0.25%.
+    Decode changes d −0.79/+0.73%, e +0.56/−0.90%, f +0.17/+0.57%.
+    Individual worst d +1.13%, e +1.73%, f +1.52%. K1 d lost all
+    four decode comparisons despite the same hits as c. K1 f
+    lost 6/33/20/12 decode hits to e, 30090 routed per request.
+    The 128-job pass displaced 128 more frames than e (+408 MiB).
+    Choose the serialized wide pass. Test short prompts and
+    preserve a smaller plan before settling buffer capacity.
+  - Same `infernix_mistral5_prefill_real_test` graph command
+    with f and notify 3 passed K0/K1 cold, 6798/6482 frames,
+    logits, 31 IDs and 12/18 accepted on both K1 arms. No new
+    arithmetic mutations. No matched external quality or timing
+    claim here. Local links, tables and `git diff --cached --check`
+    passed.
+
 - **Built (2026-12-19, Codex)** — Served prefill timing for
   `c8bffd1bc` and `dc565f913`. Retry after the short input
   above. Windows i9-13900K RTX 5090, MSVC Release CUDA 13.4,
