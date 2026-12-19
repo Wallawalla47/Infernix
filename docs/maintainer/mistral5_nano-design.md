@@ -1879,6 +1879,36 @@ walk, and the chunked prefill. Files: `src/ops/linear_attention/gated_delta_net`
   times needed to decide whether the extra overlap pays.
   `git diff --cached --check` passed.
 
+- **Built (2026-12-19, Codex)** — Whole-model check of
+  `52a029173` on the §16.9 K3 workloads. Windows RTX 5090
+  and §9.9 `7b513e7ba` build. `infernix_bench.exe` with
+  the same arguments as `9193d00f7` in §16.9, including
+  `--fast-path bf16-prompt-mma` and chunk equal to prompt.
+  One warmup, three measured. Four / eight / eight / four
+  warps by process pair, via
+  `INFERNIX_TMP_MISTRAL5_GDP_WIDE_BLOCK` 0/1/1/0. MX
+  tile override unset. Python 3.11 `-B -c` verified JSON
+  switches, activation, count, cache and prompt configuration.
+  Medians (control → eight warps) in order.
+
+  | Prompt | TTFT ms forward | Reverse | Prefill tok/s forward | Reverse |
+  | --- | --- | --- | --- | --- |
+  | 4096 | 1476.16 → 1453.22 | 1446.39 → 1438.70 | 2782.26 → 2825.25 | 2838.04 → 2853.87 |
+  | 16384 | 4025.73 → 3881.02 | 3992.16 → 3874.18 | 4074.57 → 4226.96 | 4108.91 → 4234.61 |
+
+  TTFT fell on 12/12 matched pairs, by 0.53–4.05%.
+  6553 / 5382 frames, same hits in each pair. Same
+  `nsys profile` flags as §16.9 on 16K at eight warps,
+  one measured. CPU switch warning again. SQLite
+  interval sweep vs the previous four-warp trace shows
+  GDP rising 329 → 394 ms but its overlap with the expert
+  tiles increasing 8 → 241 ms. Expert tiles rose 2050 →
+  2087 ms. Staging rose 1431 → 1435 ms and exposed wait
+  and transfer 80 → 91 ms. Span fell 4010 → 3862 ms.
+  Prefer eight warps from 4096 for the whole-model win
+  despite the standalone cost. No additional fault
+  injection or smaller-width model evidence.
+
 **Built (2026-12-18, Claude): the replay records, tree walk and fold** (`gated_delta_product_replay_record`, its tree
 form, and `gdn_replay_fold`'s GDP geometry).
 - **Records.** `GdnReplayRecordSpec` gains `steps` (1 for GDN). A column records each step's key and value and the
@@ -3228,6 +3258,15 @@ the code before it the cases fail (an unregistered profile).
   to +25.93%). At 512 two tiles won (−29.49/−28.76%).
   Four won from 1024, −36.23 to −47.18% vs the original.
   No staged-model timing claim here.
+
+- **Claimed (2026-12-19, Codex)** — Locate the expert-tile
+  crossover with the eight-warp GDP schedule and invariant
+  index projection active. Same §16.9 K3 workload and
+  precision. Compare original against two tiles at 512–8192
+  tokens, and against four at 4096/8192/16384. Match capacity
+  within each width. Require lower median TTFT in both
+  process orders, check hits and individual regressions,
+  and leave shorter calls unchanged.
 
 - **Built (2026-12-19, Codex)** — `020539117`, claim
   `833855f5f`, `src/core/temporary_switches.cpp` and
