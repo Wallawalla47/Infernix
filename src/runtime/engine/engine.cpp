@@ -998,8 +998,10 @@ ScoreResult Engine::score_tokens(std::vector<TokenId> tokens, std::uint32_t firs
             throw std::invalid_argument("score_tokens argmax_only excludes top_k, candidates, logits_positions and "
                                         "prompt_hidden_states");
         }
-        // Inkling 2's Program finds it in its own kernel; the other families' scoring ranks on the device: top_k = 1.
-        if (!std::holds_alternative<std::unique_ptr<Impl::Inkling2ScoringCore>>(impl_->core)) {
+        // Inkling 2 and Nano select winners directly. Qwen's
+        // scoring computes the first rank and discards its scores.
+        if (!std::holds_alternative<std::unique_ptr<Impl::Inkling2ScoringCore>>(impl_->core) &&
+            !std::holds_alternative<std::unique_ptr<Impl::Mistral5ScoringCore>>(impl_->core)) {
             options.argmax_only = false;
             options.top_k       = 1;
             argmax_by_top_k     = true;

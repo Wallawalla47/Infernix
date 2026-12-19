@@ -243,8 +243,8 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
         throw std::invalid_argument("Mistral 5 scoring candidate or top-k outside vocabulary");
     }
     ScoreResult result;
-    result.logprobs.resize(count);
-    result.top_ids.resize(count * top);
+    if (!options.argmax_only) { result.logprobs.resize(count); }
+    result.top_ids.resize(options.argmax_only ? count : count * top);
     result.top_logprobs.resize(count * top);
     result.candidate_logprobs.resize(count * per);
     result.logits.resize(score_logits_words(options.logits_positions.size(), vocab));
@@ -307,6 +307,14 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
                 auto logits = plan_.logits.bind(backing_).slice(1, 0, columns);
                 vocabulary_logits(model_, hidden.slice(1, at - start, columns), logits, main_, stream);
                 ops::flag_invalid_logit_columns(logits, vocab, invalid, stream);
+                if (options.argmax_only) {
+                    // Ranking needs just the winning IDs. Reuse the
+                    // top-k tile and avoid normalizing the vocabulary.
+                    Tensor ids(plan_.top_ids.bind(backing_).data, DType::I32, {columns});
+                    ops::argmax(logits, ids, vocab, stream);
+                    download(result.top_ids.data() + offset, ids.data, columns, stream);
+                    continue;
+                }
                 auto targets = token_ids.slice(0, at + 1, columns).view({1, columns});
                 auto values = plan_.logprobs.bind(backing_).slice(1, 0, columns);
                 ops::target_logprobs(logits, targets, vocab, values, stream);
