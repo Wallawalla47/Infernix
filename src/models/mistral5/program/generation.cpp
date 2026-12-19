@@ -212,7 +212,7 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
             source.tail_skip_rank = decode ? plan_.tail_skip_rank : 0;
             // Decode forks only one-pass jobs. The prompt path
             // double-buffers a loan from the expert cache instead.
-            source.fork_stream = decode && (plan_.drafts <= 1 || stage_.verify_bytes) ? stage_.transfer : nullptr;
+            source.fork_stream = decode && stage_.fork ? stage_.transfer : nullptr;
             source.overlap_stream = !decode && borrowed.data ? stage_.transfer : nullptr;
             source.staging_base = static_cast<std::uint8_t*>(staging.data);
             source.staging_slots = borrowed.data ? static_cast<int>(staging.bytes / source.frame_stride)
@@ -283,6 +283,11 @@ void Program::decode_head(std::span<const SequenceHandle> rows, int width, runti
     if (model_.bf16_logits) { ops::round_bf16_in_place(logits, stream); }
 }
 
+int Program::prompt_limit() const noexcept {
+    const bool lent = !plan_.prompt_required || (cache_ && cache_->lendable_bytes() >= plan_.prompt_required);
+    return lent ? plan_.chunk : std::min(plan_.chunk, plan_.resident_columns);
+}
+
 void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, bool head, bool verify,
                   runtime::TokenMaskProvider* masks) {
     const int batch = static_cast<int>(rows.size());
@@ -323,20 +328,58 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     if (cpu_ && decode) { cpu_->wake(); }
     using Cache = runtime::expert_offload::ExpertResidency;
     Cache::LeaseHold hold;
-    if (!decode && stage_.transfer && n >= 512) {
-        // Only the full pinned bank uses this stream. All of its
-        // frames have the same pitch. After an image window has
-        // returned, lend before reserving any landing destinations.
+    // A wide prompt call runs in arenas inside the loan. They go back
+    // before the loan does, on every path.
+    struct Arenas {
+        WorkspaceArena &main, &expert;
+        std::optional<WorkspaceArena> saved_main, saved_expert;
+        void enter(DeviceSpan m, DeviceSpan e) {
+            saved_main.emplace(std::exchange(main, WorkspaceArena(m)));
+            saved_expert.emplace(std::exchange(expert, WorkspaceArena(e)));
+        }
+        void leave() noexcept {
+            if (saved_main) { main = std::move(*saved_main); }
+            if (saved_expert) { expert = std::move(*saved_expert); }
+            saved_main.reset();
+            saved_expert.reset();
+        }
+        ~Arenas() { leave(); }
+    } arenas{main_, expert_, {}, {}};
+    DeviceSpan staged;
+    const bool wide = !decode && n > plan_.resident_columns;
+    if (!decode && cache_ && (wide || (stage_.transfer && n >= 512))) {
         const auto available = cache_->lendable_bytes();
         const auto pitch = cache_->lend_pitch();
-        // Two 128-job buffers won at 512 and 1024 tokens,
-        // two 64-job buffers at 2048 and 4096. Fall back to
-        // the smaller loan, then the fixed serial buffer.
-        for (int slots = n < 2048 ? 256 : 128; pitch && slots >= 128; slots /= 2) {
-            if (slots * pitch > available) { continue; }
-            const std::array writers{device_.transfer_stream, stage_.transfer};
-            hold = Cache::LeaseHold(*cache_, cache_->lend(slots * pitch, stream, writers), stream);
-            break;
+        TrunkWorkspace need{};
+        if (wide) {
+            need = prompt_workspace_bytes(model_, n, plan_.context, plan_.state.spec.storage, plan_.a4_prompt);
+        }
+        const auto scratch = wide ? prompt_loan_bytes(need) : 0;
+        std::size_t staging = 0;
+        if (stage_.transfer && n >= 512) {
+            // Only the full pinned bank uses this stream. All of its
+            // frames have the same pitch. After an image window has
+            // returned, lend before reserving any landing destinations.
+            // Two 128-job buffers won at 512 and 1024 tokens,
+            // two 64-job buffers at 2048 and 4096. Fall back to
+            // the smaller loan, then the fixed serial buffer.
+            for (int slots = n < 2048 ? 256 : 128; pitch && slots >= 128; slots /= 2) {
+                if (slots * pitch + scratch > available) { continue; }
+                staging = slots * pitch;
+                break;
+            }
+        }
+        if (staging + scratch) {
+            const std::array writers{device_.transfer_stream, stage_.transfer ? stage_.transfer : device_.transfer_stream};
+            hold = Cache::LeaseHold(*cache_, cache_->lend(staging + scratch, stream, writers), stream);
+            auto* base = static_cast<std::byte*>(hold.get().memory.data);
+            if (staging) { staged = {base, staging}; }
+            if (wide) {
+                auto at = reinterpret_cast<std::uintptr_t>(base + staging);
+                at = (at + 255) / 256 * 256;
+                const auto expert_at = (at + need.main + 255) / 256 * 256;
+                arenas.enter({reinterpret_cast<void*>(at), need.main}, {reinterpret_cast<void*>(expert_at), need.experts});
+            }
         }
     }
     if (cache_) { cache_->before_round(stream, !model_.lossless && decode); }
@@ -353,7 +396,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
             const auto& l = lane(rows.front());
             const bool probe = !decode && !l.replay_end && l.gate.limit() == l.processed + width - 1;
             forward_body(sparse, recurrent, decode, head, cache_ ? static_cast<int>(cache_->reserved_per_layer()) : 0,
-                         embedded, hold.get().memory, probe);
+                         embedded, staged, probe);
         } catch (...) {
             if (hold.get().valid()) {
                 // A partial launch can fail before the expert merge
@@ -365,14 +408,15 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
             }
             throw;
         }
-        // All expert branches have joined compute. The route log
-        // and actual landings are separate from staged records.
-        if (hold.get().valid()) { hold.give_back(); }
     }
     if (decode && head && model_.target_screen) { decode_head(rows, width, masks); }
     if (plan_.drafts && !verify) {
         for (int i = 0; i < batch; ++i) { record_history(rows[i], i * width, width, false, embedded); }
     }
+    // All expert branches and the draft history have joined compute. The
+    // route log and actual landings are separate from staged records.
+    arenas.leave();
+    if (hold.get().valid()) { hold.give_back(); }
     if (cache_) {
         // The compute stream has joined the expert stream at every merge.
         // Reuse the sampler's fence for a final chunk or decode batch.

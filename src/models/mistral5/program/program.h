@@ -46,11 +46,23 @@ inline runtime::expert_offload::ExpertLayout expert_layout(std::uint32_t banks, 
     return {banks, 512, 10, lossless ? 0U : 512U};
 }
 
+// Scratch that calls borrow from the expert cache instead of keeping
+// it resident: the image encoder's, and that of prompt calls wider than
+// kResidentPromptColumns.
+struct WorkspaceLoans {
+    bool vision = false, prompt = false;
+};
+inline constexpr int kResidentPromptColumns = 128;
+
 struct ProgramLayout {
     StateLayout state;
     LayoutRegion main, experts, staging;
     LayoutRegion vision_window; // aliases main + expert scratch between rounds
     std::size_t vision_required = 0;
+    // The widest call main and experts hold, and the loan of one chunk
+    // with its smaller pair of staging buffers (0: every call fits).
+    int resident_columns = 0;
+    std::size_t prompt_required = 0;
     TensorRegion ids, positions, pages, missing, hidden, logits, readout, invalid;
     TensorRegion logprobs, top_ids, top_values, candidates, candidate_values;
     TensorRegion rows, slots, locations, append, configs, sampled, counts, masks, nonfinite;
@@ -77,8 +89,14 @@ struct ProgramLayout {
     std::size_t prefix_image_bytes() const noexcept;
 };
 
+// The scratch of one prompt call with its draft history, and a loan that
+// holds both arenas. Two staging buffers of half these slots each follow.
+inline constexpr std::size_t kPromptStagingSlots = 128;
+[[nodiscard]] TrunkWorkspace prompt_workspace_bytes(const TextTrunk& trunk, int columns, int context,
+                                                    KvCacheStorage storage, bool a4);
+[[nodiscard]] std::size_t prompt_loan_bytes(const TrunkWorkspace& need) noexcept;
 [[nodiscard]] ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
-                                         std::uint32_t physical_pages, bool borrow_frames = false);
+                                         std::uint32_t physical_pages, WorkspaceLoans loans = {});
 
 // One Program per Engine. Scoring and generation share native forward storage.
 class Program {
@@ -189,6 +207,9 @@ private:
     static std::uint32_t pages_through(std::uint32_t end) noexcept {
         return (end + kPagedKVPageSize - 1) / kPagedKVPageSize;
     }
+    // The widest prompt call now: a chunk, or the resident columns while
+    // the expert cache cannot lend a chunk's scratch.
+    int prompt_limit() const noexcept;
     void run(std::span<const SequenceHandle> rows, int width, bool decode, bool head, bool verify = false,
              runtime::TokenMaskProvider* masks = nullptr);
     void decode_head(std::span<const SequenceHandle> rows, int width, runtime::TokenMaskProvider* masks);
@@ -270,6 +291,7 @@ private:
     struct Stage {
         cudaStream_t transfer = nullptr;
         std::size_t verify_bytes = 0;
+        bool fork = false; // decode graphs stage their one-pass jobs here
         cudaEvent_t events[5]{};
         Stage() = default;
         Stage(const Stage&) = delete;

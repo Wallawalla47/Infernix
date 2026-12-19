@@ -3146,10 +3146,21 @@ the code before it the cases fail (an unregistered profile).
     | pp4096, chunk 4096 | −2.99% / −2.64% | – | – |
     | conv, 39 + 127 tokens | −20.37% / −20.46% | +6.73% / +6.45% | −6.79% / −7.98% |
 
+    **Corrected 2026-12-19 (later the same evening).** The new binary also held the per-unit KV, RAM pressure and prompt
+    staging changes, so these rows are the build's, not the kernel's alone. On conv the kernel cannot explain the gain:
+    attention was 5.7 of 837 ms in §16.9's trace, and the new bits changed the history (one round and some misses
+    fewer). On pp16384 a fresh trace of the default route has `int8_mqa_kernel` at 61 ms with nothing beside it,
+    against 538 for the scalar kernel in an earlier trace of the opt-in MMA route.
+
     Better in all 18 pairs. The smallest TTFT gain of a pair was 0.12% (conv, whose repetitions vary with the expert
     cache). The new bits changed conv's route a little: 66 of 183 drafts accepted against 65 of 184, and 32,662 routed
     records against 32,585. Not measured: other KV storages (unchanged code), more than one lane, and quality on the
     evaluation windows. The accuracy evidence is the Op oracle only.
+  - Quality, added the same evening. `infernix-certify prefill <full> --weights served --kv-dtype int8 --prefill-chunk
+    4096` on §14.4's eight windows and mask, against `a16-int8-a` (scalar kernel): mean KL .0685 → .0720, clipped .01220
+    → .01227, flips 5.631% both, p99.9 8.75 → 8.64, mean ΔNLL −.0040 → −.0019. Lower mean KL in three windows of eight.
+    Nearly all of the rise is window 24 (chat, .4615 → .4869), which dominates every arm. No noise floor at this size
+    of change is established. The gate fails as it did before (upper .2041, control .1937, budget .1715).
 
 - **Built (2026-12-18, Codex)** — direct FP8-blocked sparse MQA, claim
   `4621b899f`, implementation `2b5ef8bda`. Files `include/infernix/ops/qsa_mqa_fp8_cache.h`,
@@ -6519,6 +6530,48 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
   every lane count and KV storage use the double-buffered staging.
   Measure 128, 4096 and lent 4096 on short and long prompts at K3,
   and two BF16 lanes, before changing the automatic chunk.
+
+- **Built (2026-12-19, Claude)** — Scratch of prompt calls wider
+  than 128 columns on loan from the expert cache, and double-buffered
+  prompt staging for every lane count and KV storage. Files
+  `src/models/mistral5/program/{experts.cpp,generation.cpp,lanes.cpp,
+  program.h,score.cpp}`, `src/runtime/engine/mistral5_instance.cpp`.
+  The plan keeps the resident scratch where the cache could not
+  lend it, and on an SSD tier. `prompt_limit` falls back to 128
+  columns while the cache cannot lend (an image window out).
+  - Windows RTX 5090, MSVC, CUDA 13.4 Release. K3 graph test with
+    the verification fork and the served wide K1 test passed.
+    Cancellation, a refused loan and image windows on this path are
+    not covered yet.
+  - K3, INT8 KV, served, one lane, processes in both orders, three
+    repetitions each. "Lent" and "resident" are chunk 4096. Change
+    against the implicit chunk of 128, per order:
+
+    | Case | Resident | Lent |
+    | --- | --- | --- |
+    | pp4096 TTFT | −74.5% / −73.5% | −74.5% / −73.6% |
+    | conv TTFT | +19.8% / +16.7% | +0.3% / −0.6% |
+    | conv total | +13.7% / +12.5% | +0.5% / −0.2% |
+    | struct TTFT | +32.7% / +33.5% | +7.2% / +8.0% |
+    | struct total | +6.9% / +6.6% | +0.8% / −0.8% |
+    | frames (128: 6,924) | 6,553 | 6,866 |
+
+    Worst lent pairs: conv TTFT +25.8%, struct TTFT +13.0%, total
+    +2.8%. Both arms ran 4096 at equal bits. A 4096-token prompt at
+    128 takes 6.4–6.8 s, 1.7 s at 4096.
+  - Two lanes, BF16 KV, plain decode, two requests at once. pp4096
+    TTFT 8.64 and 8.66 s at 128, 2.75 and 2.74 s at 4096 with
+    serial staging and resident scratch (older build), 2.50 and
+    2.52 s lent with double buffering. prose total within 0.7% in
+    every arm. Frames 7,202 / 6,839 / 7,194.
+  - Fresh traces of this build at K3 (`nsys`, one repetition). Time
+    with nothing else running: conv 730 ms, CPU wait 104, BF16 GEMV
+    74, expert up 59 and down 54, head 55, copies 25. pp4096 at its
+    own chunk 1,704 ms, BF16 prompt grid 442, staging 292, expert
+    tiles 146. pp16384 at its own chunk 4,332 ms, BF16 prompt grid
+    1,767, expert tiles 290, GDP 134, staging 74.
+  - Decision: the lent 4096 chunk becomes the automatic one at K3 and
+    two lanes once the uncovered paths above pass.
 
 - **Built (2026-12-19, Claude)** — Checks of the handed-over build, no
   code change. Windows RTX 5090, binaries of `4e16b782d`, artifact

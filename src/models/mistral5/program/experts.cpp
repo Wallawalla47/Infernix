@@ -126,21 +126,25 @@ void Program::start_expert_history(const EngineOptions& o, std::string identity,
             expert_diagnostic(DiagnosticLevel::Info, "Nano warm cap MiB " + std::to_string(budget));
         }
     }
-    // Full-bank prompts have the same staging geometry at every
-    // draft depth. Decode uses this stream only for one-pass jobs.
-    if (cpu_ && !tier && plan_.lanes == 1 && (plan_.drafts <= 1 || plan_.chunk >= 512) &&
-        o.mistral5_weights == Mistral5Weights::Served && o.kv_cache == KvCacheStorage::Int8Group64) {
+    // Full-bank prompts have the same staging geometry at every draft
+    // depth, lane count and KV storage: a prompt call holds one lane.
+    // Decode forks only in the profile its graphs were measured in.
+    const bool profile = plan_.lanes == 1 && o.mistral5_weights == Mistral5Weights::Served &&
+                         o.kv_cache == KvCacheStorage::Int8Group64;
+    if (cpu_ && !tier && (plan_.chunk >= 512 || (profile && plan_.drafts <= 1))) {
         stage_.start();
+        stage_.fork = profile && plan_.drafts <= 1;
         // All four widths of a K3 graph use the same expert arena.
         // Extra staging is a scoped slice only on calls exceeding
         // the fixed slots. The wide prompt and verification cannot
         // execute concurrently in a Program.
-        if (plan_.drafts == 3) {
+        if (profile && plan_.drafts == 3) {
             const auto stride = ops::offloaded_moe::mxfp4_record_bytes(ops::offloaded_moe::kMistral5Shape);
             const auto bytes = stride * 10 * (1 + plan_.drafts);
             const auto decode = trunk_workspace_bytes(model_, 1 + plan_.drafts, plan_.context, o.kv_cache);
             if (bytes <= plan_.experts.bytes && decode.experts <= plan_.experts.bytes - bytes) {
                 stage_.verify_bytes = bytes;
+                stage_.fork = true;
                 expert_diagnostic(DiagnosticLevel::Info, "Nano K3 verification stages 40 records in expert workspace");
             }
         }

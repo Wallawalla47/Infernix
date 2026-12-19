@@ -272,7 +272,7 @@ ReplayProgress Program::advance_replay(SequenceHandle s, runtime::ExecutionTimin
     wait_ns_ = 0;
     auto& l = lane(s);
     if (pending_ || l.replay_end <= l.processed) { throw std::logic_error("invalid Mistral 5 replay"); }
-    const auto n = std::min<std::uint32_t>(plan_.chunk, l.replay_end - l.processed);
+    const auto n = std::min<std::uint32_t>(prompt_limit(), l.replay_end - l.processed);
     run({&s, 1}, n, false, false);
     l.processed += n;
     const bool complete = l.processed == l.replay_end;
@@ -368,7 +368,7 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
     wait_ns_ = 0;
     auto& l = lane(s);
     if (pending_ || l.processed >= l.prompt) { throw std::logic_error("invalid Mistral 5 prefill frontier"); }
-    auto n = std::min<std::uint32_t>(plan_.chunk, l.prompt - l.processed);
+    auto n = std::min<std::uint32_t>(prompt_limit(), l.prompt - l.processed);
     const auto probe = l.gate.limit();
     if (probe) {
         if (*probe < l.processed) { throw std::logic_error("missed Mistral 5 gate probe"); }
@@ -415,7 +415,7 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
         auto& l = lane(s);
         // A control row can have additional committed input tokens.
         while (l.processed + 1 < l.tokens.size()) {
-            const auto n = std::min<std::size_t>(plan_.chunk, l.tokens.size() - 1 - l.processed);
+            const auto n = std::min<std::size_t>(prompt_limit(), l.tokens.size() - 1 - l.processed);
             run({&s, 1}, static_cast<int>(n), false, false);
             if (route_columns_) {
                 sync();

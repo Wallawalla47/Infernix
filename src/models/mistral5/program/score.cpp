@@ -29,8 +29,19 @@ void download(void* dest, const void* src, std::size_t words, cudaStream_t strea
 
 } // namespace
 
+TrunkWorkspace prompt_workspace_bytes(const TextTrunk& trunk, int columns, int context, KvCacheStorage storage, bool a4) {
+    auto bytes = trunk_workspace_bytes(trunk, columns, context, storage, a4);
+    if (trunk.draft) { bytes.main = std::max(bytes.main, mtp_history_workspace_bytes(trunk.draft->stem, columns)); }
+    return bytes;
+}
+
+std::size_t prompt_loan_bytes(const TrunkWorkspace& need) noexcept {
+    // Both arenas start on a 256-byte boundary inside the loan.
+    return (need.main + 255) / 256 * 256 + need.experts + 256;
+}
+
 ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options, std::uint32_t physical_pages,
-                           bool borrow_frames) {
+                           WorkspaceLoans loans) {
     ProgramLayout plan;
     plan.context = static_cast<int>(options.max_context);
     plan.chunk = static_cast<int>(options.prefill_chunk);
@@ -58,7 +69,25 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
     plan.a4_prompt = options.expert_a4_activations;
     plan.bf16_prompt_mma = std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(),
                                      FastPath::Bf16PromptMma) != options.fast_path_candidates.end();
-    auto scratch = trunk_workspace_bytes(trunk, columns, plan.context, options.kv_cache, plan.a4_prompt);
+    const auto record = ops::offloaded_moe::mxfp4_record_bytes(ops::offloaded_moe::kMistral5Shape);
+    plan.resident_columns = columns;
+    if (loans.prompt) {
+        plan.resident_columns = std::min(columns, std::max(kResidentPromptColumns, plan.lanes * (plan.drafts + 1)));
+    }
+    const int resident = plan.resident_columns;
+    auto scratch = trunk_workspace_bytes(trunk, resident, plan.context, options.kv_cache, plan.a4_prompt);
+    if (resident < columns) {
+        plan.prompt_required = prompt_loan_bytes(prompt_workspace_bytes(trunk, plan.chunk, plan.context,
+                                                                         options.kv_cache, plan.a4_prompt)) +
+                               kPromptStagingSlots * record;
+        if (plan.lanes == 1 && plan.drafts == 3) {
+            // The verification of a K3 round stages its records beside
+            // its own scratch (Program::start_expert_history).
+            const auto verify = trunk_workspace_bytes(trunk, plan.drafts + 1, plan.context, options.kv_cache);
+            scratch.experts = std::max(scratch.experts, (verify.experts + 255) / 256 * 256 +
+                                                            record * 10 * (plan.drafts + 1));
+        }
+    }
     if (plan.generation && plan.a4_prompt) {
         // The A16 workspace for a short prompt can exceed the
         // packed prompt layout. Include every verification column.
@@ -72,13 +101,13 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         // an image on every lane. Keep only that image per lane.
         const int cells = static_cast<int>(std::min({3025U, options.vision_max_merged_tokens, options.max_context}));
         plan.vision_required = vision_workspace_bytes(*trunk.vision, cells);
-        if (!borrow_frames && plan.vision_required > scratch.experts) {
+        if (!loans.vision && plan.vision_required > scratch.experts) {
             main = std::max(main, plan.vision_required - scratch.experts);
         }
         plan.image_cells = b.add_tensor(DType::BF16, {kWidth, cells, plan.lanes}, 256, "image cells");
     }
     if (trunk.draft) {
-        main = std::max({main, mtp_history_workspace_bytes(trunk.draft->stem, columns),
+        main = std::max({main, mtp_history_workspace_bytes(trunk.draft->stem, resident),
                          draft_workspace_bytes(*trunk.draft, plan.lanes, plan.context)});
     }
     plan.main = b.add(main, 256, "main workspace");

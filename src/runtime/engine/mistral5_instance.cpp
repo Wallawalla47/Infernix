@@ -478,22 +478,30 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
             limit = {sizing.headroom, sizing.reserve};
         }
     };
-    // Avoid permanently reserving a separate window when it can be
-    // borrowed. With a small cache retain a fixed scratch extension
-    // already priced in the KV fit. This also covers cacheless slices.
-    if (geometry.vision && geometry.vision->offload && shape.layers) {
-        auto alternate = m::plan_program(geometry, o, pages, true);
-        if (alternate.bytes < layout.bytes) {
+    // Avoid permanently reserving scratch that a call can borrow from the
+    // expert cache: the image encoder's and a wide prompt's. With a small
+    // cache retain the fixed scratch already priced in the KV fit. This
+    // also covers cacheless slices. An SSD tier keeps its prompt scratch:
+    // every lent frame would be read from the artifact again.
+    if (shape.layers) {
+        const bool vision = geometry.vision && geometry.vision->offload;
+        const bool prompt = layout.generation && !o.lossless && !streamed && layout.chunk > m::kResidentPromptColumns;
+        for (const m::WorkspaceLoans loans : {m::WorkspaceLoans{vision, prompt}, m::WorkspaceLoans{false, prompt},
+                                              m::WorkspaceLoans{vision, false}}) {
+            if (!loans.vision && !loans.prompt) { continue; }
+            auto alternate = m::plan_program(geometry, o, pages, loans);
+            if (alternate.bytes >= layout.bytes) { continue; }
             std::swap(layout, alternate);
             size_cache();
             const std::vector<std::uint64_t> pitches(shape.layers, stride);
-            if (!frames || !expert_offload::lend_capacity(pitches, 512, frames).lends(layout.vision_required)) {
-                layout = std::move(alternate);
-                frames = 0;
-                tables = frame_bytes = 0;
-            } else {
-                minimum_bytes = m::plan_program(geometry, o, minimum, true).bytes;
+            const auto loaned = std::max(loans.vision ? layout.vision_required : std::size_t{0}, layout.prompt_required);
+            if (frames && expert_offload::lend_capacity(pitches, 512, frames).lends(loaned)) {
+                minimum_bytes = m::plan_program(geometry, o, minimum, loans).bytes;
+                break;
             }
+            layout = std::move(alternate);
+            frames = 0;
+            tables = frame_bytes = 0;
         }
     }
     if (!frames) { size_cache(); }
