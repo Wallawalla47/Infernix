@@ -1,4 +1,4 @@
-"""Audit the pinned llama.cpp M*E BF16 slice and compare frozen R1-EB histories on CPU."""
+"""Audit the pinned llama.cpp BF16 conversion and compare the R1-EB slice or full IQS histories."""
 
 import argparse
 import hashlib
@@ -53,36 +53,58 @@ def check_expert(blocks, weights, scales):
         raise ValueError("MXFP4 code")
 
 
-def tensors():
+def block_positions(pattern):
+    """The source numbers mixers and dense FFNs separately. A shortcut MoE uses the mixer's number."""
+    offset = 0
+    while offset < len(pattern):
+        kind = pattern[offset]
+        if kind not in ("M", "*"):
+            raise ValueError("invalid mixer position")
+        suffix = pattern[offset + 1:offset + 2]
+        ffn = suffix if suffix in ("-", "E") else None
+        yield offset, kind, ffn
+        offset += 1 + int(ffn is not None)
+
+
+def tensors(pattern="M*E"):
     yield "tok_embeddings.weight", "token_embd.weight"
     yield "output.weight", "output.weight"
     yield "norm.weight", "output_norm.weight"
     yield "wide_residual_readout.read_logit", "hc_head_read.weight"
-    for i in (0, 1):
-        layer, block = f"layers.{i}.", f"blk.{i}."
+    for i, (pos, mixer, ffn) in enumerate(block_positions(pattern)):
+        layer, block = f"layers.{pos}.", f"blk.{i}."
         yield layer + "attention_norm.weight", block + "attn_norm.weight"
         for a, b in zip("qkvo", ("q", "k", "v", "output"), strict=True):
             yield layer + f"attention.w{a}.weight", block + f"attn_{b}.weight"
-        for a, b in [("attention", "attn")] + ([("ffn", "ffn")] if i else []):
+        ffn_layer = f"layers.{pos + int(ffn == '-')}."
+        for parent, a, b in [(layer, "attention", "attn")] + ([(ffn_layer, "ffn", "ffn")] if ffn else []):
             for x, y in (("reader.read", "read"), ("writer.write", "write"),
                          ("writer.discount.retention", "mix")):
-                yield layer + f"{a}_connection.{x}_logit", block + f"hc_{b}_{y}.weight"
-    for a, b in (("wo_gate", "attn_gate"), ("w_beta", "ssm_beta"), ("w_decay", "ssm_alpha"),
-                 ("o_norm", "ssm_norm")):
-        yield f"layers.0.attention.{a}.weight", f"blk.0.{b}.weight"
-    yield "layers.0.attention.decay.A_log", "blk.0.ssm_a.weight"
-    yield "layers.0.attention.decay.dt_bias", "blk.0.ssm_dt.bias"
-    for a, b in (("q_input_norm", "q_norm"), ("k_norm", "k_norm"), ("wk", "attn_k"),
-                 ("wq_b", "attn_q_b"), ("weights_proj", "proj")):
-        for suffix in (["weight", "bias"] if a.endswith("norm") else ["weight"]):
-            yield f"layers.1.attention.indexer.{a}.{suffix}", f"blk.1.indexer.{b}.{suffix}"
-    for a, b in (("ffn_norm", "norm"), ("gate", "gate_inp"), ("routed_expert_down_proj", "latent_down"),
-                 ("routed_expert_up_proj", "latent_up"), ("routed_expert_norm", "routed_norm"),
-                 ("shared_experts.w1", "up_shexp"), ("shared_experts.w2", "down_shexp"),
-                 ("shortcut_moe_pre_norm", "pre_exp_norm")):
-        yield f"layers.1.{a}.weight", f"blk.1.ffn_{b}.weight"
-    yield "layers.1.router_biases", "blk.1.exp_probs_b.bias"
-    yield "layers.1.shortcut_moe_reader.read_logit", "blk.1.hc_moe_read.weight"
+                yield parent + f"{a}_connection.{x}_logit", block + f"hc_{b}_{y}.weight"
+        if mixer == "M":
+            for a, b in (("wo_gate", "attn_gate"), ("w_beta", "ssm_beta"), ("w_decay", "ssm_alpha"),
+                         ("o_norm", "ssm_norm")):
+                yield layer + f"attention.{a}.weight", block + f"{b}.weight"
+            yield layer + "attention.decay.A_log", block + "ssm_a.weight"
+            yield layer + "attention.decay.dt_bias", block + "ssm_dt.bias"
+        else:
+            for a, b in (("q_input_norm", "q_norm"), ("k_norm", "k_norm"), ("wk", "attn_k"),
+                         ("wq_b", "attn_q_b"), ("weights_proj", "proj")):
+                for suffix in (["weight", "bias"] if a.endswith("norm") else ["weight"]):
+                    yield layer + f"attention.indexer.{a}.{suffix}", block + f"indexer.{b}.{suffix}"
+        if ffn:
+            yield ffn_layer + "ffn_norm.weight", block + "ffn_norm.weight"
+        if ffn == "-":
+            yield ffn_layer + "ffn.ffn.w1.weight", block + "ffn_up.weight"
+            yield ffn_layer + "ffn.ffn.w2.weight", block + "ffn_down.weight"
+        elif ffn == "E":
+            for a, b in (("gate", "gate_inp"), ("routed_expert_down_proj", "latent_down"),
+                         ("routed_expert_up_proj", "latent_up"), ("routed_expert_norm", "routed_norm"),
+                         ("shared_experts.w1", "up_shexp"), ("shared_experts.w2", "down_shexp"),
+                         ("shortcut_moe_pre_norm", "pre_exp_norm")):
+                yield layer + f"{a}.weight", block + f"ffn_{b}.weight"
+            yield layer + "router_biases", block + "exp_probs_b.bias"
+            yield layer + "shortcut_moe_reader.read_logit", block + "hc_moe_read.weight"
 
 
 def step_order(x):
@@ -91,20 +113,48 @@ def step_order(x):
 
 
 def audit_weights(gguf_path, source):
+    from contextlib import ExitStack
     import gguf
     import torch
     from safetensors import safe_open
 
     reader = gguf.GGUFReader(gguf_path)
     remaining = {t.name: t for t in reader.tensors}
-    if len(remaining) != 49 or len(reader.tensors) != 49:
-        raise ValueError("expected 49 GGUF tensors")
-    with safe_open(source, framework="pt", device="cpu") as s:
-        keys = set(s.keys())
+    if len(remaining) != len(reader.tensors):
+        raise ValueError("duplicate GGUF tensor")
+    full = source.is_dir()
+    with ExitStack() as stack:
+        if full:
+            params = metadata(source / "params.json")
+            pattern = params["hybrid_layer_pattern"]
+            if len(list(block_positions(pattern))) != 40 or pattern.count("E") != 28:
+                raise ValueError("expected complete Nano trunk")
+            index = metadata(source / "consolidated.safetensors.index.json")["weight_map"]
+            names = {name: shard for name, shard in index.items() if name.startswith("layers.") or
+                     name in ("tok_embeddings.weight", "output.weight", "norm.weight", "wide_residual_readout.read_logit")}
+            files = {shard: stack.enter_context(safe_open(source / shard, framework="pt", device="cpu"))
+                     for shard in set(names.values())}
+
+            def fetch(name):
+                return files[names[name]].get_tensor(name)
+
+            keys = set(names)
+        else:
+            pattern = "M*E"
+            s = stack.enter_context(safe_open(source, framework="pt", device="cpu"))
+            fetch = s.get_tensor
+            keys = set(s.keys())
+            if len(remaining) != 49 or len(keys) != 2097:
+                raise ValueError("expected the two-block slice")
+        total = len(keys)
+        dropped = 0
+        blocks = list(block_positions(pattern))
+        gdp = {f"layers.{pos}.attention.{kind}.weight" for pos, m, _ in blocks if m == "M"
+               for kind in ("wk", "wv", "w_beta")}
 
         def read(name):
             keys.remove(name)
-            return s.get_tensor(name)
+            return fetch(name)
 
         def verify(name, values):
             t = remaining.pop(name)
@@ -118,11 +168,20 @@ def audit_weights(gguf_path, source):
                 raise ValueError(f"{name} precision {t.tensor_type} vs {values.dtype}")
             if not np.array_equal(values, target):
                 raise ValueError(f"{name} contents")
-
-        for src, dst in tensors():
+        for src, dst in tensors(pattern):
             x = read(src)
-            # conversion/base.py promotes BF16 before modify_tensors.
-            # Reordering and exact BF16 copies below use the original words.
+            # The pinned converter drops qscale_weight for a BF16 source.
+            # Check the plane itself and verify the matrix's unscaled words.
+            scale = src.removesuffix(".weight") + ".qscale_weight"
+            if scale in keys:
+                scales = read(scale)
+                if (x.dtype != torch.bfloat16 or scales.dtype != torch.float32 or
+                        tuple(scales.shape) != (x.shape[0], x.shape[1] // 32)):
+                    raise ValueError(f"{src} unexpected scales")
+                bits = scales.numpy().view(np.uint32)
+                if (bits & 0x807fffff).any() or (bits >> 23).min() < 3 or (bits >> 23).max() > 246:
+                    raise ValueError(f"{src} invalid UE8M0 plane")
+                dropped += 1
             if src.endswith(("_logit", ".A_log")):
                 x = x.float()
             if src.endswith(".read_logit"):
@@ -133,28 +192,34 @@ def audit_weights(gguf_path, source):
                 x = torch.diag(1 - 0.1 * torch.sigmoid(-x))
             elif src.endswith(".A_log"):
                 x = -torch.exp(x)
-            if src in ("layers.0.attention.wk.weight", "layers.0.attention.wv.weight",
-                       "layers.0.attention.w_beta.weight"):
+            if src in gdp:
                 verify(dst, step_order(x.view(torch.uint16).numpy()))
-            elif (x.ndim == 2 and dst not in ("blk.1.indexer.proj.weight", "blk.1.ffn_gate_inp.weight")
-                  and not dst.endswith("_mix.weight")):
+            elif x.ndim == 2 and not dst.endswith((".indexer.proj.weight", ".ffn_gate_inp.weight", "_mix.weight")):
                 verify(dst, x.view(torch.uint16).numpy())
             else:
                 verify(dst, x.float().numpy())
-        q, k, v = (read(f"layers.0.attention.{p}_conv1d.weight").float().numpy() for p in "qkv")
-        verify("blk.0.ssm_conv1d.weight", np.concatenate([q, step_order(k), step_order(v)]))
-        for part, direction, rows, cols in [(1, "up", 4096, 768), (2, "down", 768, 4096)]:
-            t = remaining.pop(f"blk.1.ffn_{direction}_exps.weight")
-            if t.tensor_type != gguf.GGMLQuantizationType.MXFP4 or tuple(t.shape) != (cols, rows, 512):
-                raise ValueError("wrong expert storage")
-            blocks = t.data.reshape(512, rows, cols // 32, 17)
-            for i in range(512):
-                name = f"layers.1.experts.{i}.w{part}.weight"
-                check_expert(blocks[i], read(name).view(torch.uint8).numpy(),
-                             read(name + "_scale").view(torch.uint8).numpy())
+        if full and dropped != 104:
+            raise ValueError(f"unexpected number of checkpoint scale planes: {dropped}")
+        experts = 0
+        for index, (pos, mixer, ffn) in enumerate(blocks):
+            if mixer == "M":
+                q, k, v = (read(f"layers.{pos}.attention.{p}_conv1d.weight").float().numpy() for p in "qkv")
+                verify(f"blk.{index}.ssm_conv1d.weight", np.concatenate([q, step_order(k), step_order(v)]))
+            if ffn != "E":
+                continue
+            for part, direction, rows, cols in [(1, "up", 4096, 768), (2, "down", 768, 4096)]:
+                t = remaining.pop(f"blk.{index}.ffn_{direction}_exps.weight")
+                if t.tensor_type != gguf.GGMLQuantizationType.MXFP4 or tuple(t.shape) != (cols, rows, 512):
+                    raise ValueError("wrong expert storage")
+                packed = t.data.reshape(512, rows, cols // 32, 17)
+                for i in range(512):
+                    name = f"layers.{pos}.experts.{i}.w{part}.weight"
+                    check_expert(packed[i], read(name).view(torch.uint8).numpy(),
+                                 read(name + "_scale").view(torch.uint8).numpy())
+                    experts += 1
         if keys or remaining:
             raise ValueError(f"unaccounted source or GGUF tensors {sorted(keys)[:3]} {list(remaining)[:3]}")
-    return dict(source=2097, gguf=49, expert_matrices=1024)
+    return dict(source=total, gguf=len(reader.tensors), expert_matrices=experts, dropped_scales=dropped)
 
 
 def compare_rows(ref, got, positions):
@@ -200,22 +265,89 @@ def compare_history(capture, engine, reference):
                 llama_batch_vs_single=compare_rows(batch, single, range(len(history))))
 
 
+def compare_full(capture, exact, sequence, offset):
+    """Compare the same next-token distributions in nats, including target negative log likelihood."""
+    tokens = sequence["tokens"]
+    positions = sequence["positions"]
+    if (not positions or sorted(set(positions)) != positions or positions[0] < 0 or positions[-1] >= len(tokens) - 1 or
+            any(not 0 <= x < VOCAB for x in tokens)):
+        raise ValueError("invalid sequence or capture positions")
+    if np.fromfile(capture / "ids.i32", dtype="<i4").tolist() != tokens:
+        raise ValueError("llama.cpp history differs from Engine")
+    ref = exact[offset:offset + len(positions)]
+    if ref.shape != (len(positions), VOCAB) or not np.isfinite(ref).all():
+        raise ValueError("missing or invalid lossless rows")
+    targets = [tokens[p + 1] for p in positions]
+
+    def read(file):
+        x = np.memmap(capture / file, mode="r", dtype="<f4").reshape(-1, VOCAB)
+        if x.shape != (len(tokens), VOCAB) or not np.isfinite(x).all():
+            raise ValueError(f"invalid llama.cpp capture: {file}")
+        return x[positions]
+
+    def compare(a, b):
+        def nll(row, target):
+            shifted = row.astype(np.float64) - float(row[target])
+            peak = shifted.max()
+            return peak + np.log(np.exp(shifted - peak).sum())
+
+        result = compare_rows(a, b, positions)
+        delta = [nll(y, t) - nll(x, t) for x, y, t in zip(a, b, targets, strict=True)]
+        return {**result, "mean_dnll": float(np.mean(delta)), "max_abs_dnll": float(np.max(np.abs(delta)))}
+
+    batch = read("prefill.f32")
+    single = read("decode.f32")
+    return {"id": sequence["id"], "domain": sequence["domain"], "positions": len(positions),
+            "exact_vs_batch": compare(ref, batch), "exact_vs_single": compare(ref, single),
+            "batch_vs_single": compare(batch, single)}
+
+
+def full_comparison(source, gguf, folder):
+    meta = metadata(folder / "exact.json")
+    if (meta["route"] != "lossless" or meta["vocab"] != VOCAB or
+            meta["load"]["mistral5"]["weights"] != "exact"):
+        raise ValueError("expected an exact-weight lossless Engine capture")
+    sequences = meta["sequences"]
+    if [s["index"] for s in sequences] != [0, 8, 16, 24]:
+        raise ValueError("expected four matched domains")
+    weights = audit_weights(gguf, source)
+    print("weights", json.dumps(weights), flush=True)
+    tekken = metadata(source / "tekken.json")
+    for seq in sequences:
+        vocab = check_vocab(folder / seq["id"] / "pieces.bin", tekken)
+        if vocab["mismatches"]:
+            raise ValueError(f"token spellings differ: {vocab}")
+    print("vocabulary", json.dumps(vocab), flush=True)
+    exact = np.memmap(folder / "exact.f32", dtype="<f4", mode="r").reshape(-1, VOCAB)
+    if len(exact) != sum(len(seq["positions"]) for seq in sequences):
+        raise ValueError("capture and logits file disagree")
+    offset = 0
+    for seq in sequences:
+        result = compare_full(folder / seq["id"], exact, seq, offset)
+        print("logits", json.dumps(result, allow_nan=False), flush=True)
+        offset += len(seq["positions"])
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("slice", type=Path)
+    parser.add_argument("source", type=Path, help="slice folder or, with --full, original checkpoint")
     parser.add_argument("gguf", type=Path)
     parser.add_argument("capture", type=Path)
+    parser.add_argument("--full", action="store_true", help="compare the full model using an IQS lossless capture")
     args = parser.parse_args()
-    source = args.slice / "exact"
+    if args.full:
+        full_comparison(args.source, args.gguf, args.capture)
+        return
+    source = args.source / "exact"
     manifest = metadata(source / "slice.json")
     with (source / "consolidated.safetensors").open("rb") as stream:
-        if (manifest != metadata(args.slice / "R1-EB" / "report.json")["slice_manifest"] or
+        if (manifest != metadata(args.source / "R1-EB" / "report.json")["slice_manifest"] or
                 hashlib.file_digest(stream, "sha256").hexdigest() != manifest["sha256"]):
             raise ValueError("wrong reference slice")
     vocab = check_vocab(args.capture / "pieces.bin", metadata(source / "tekken.json"))
     print("vocabulary", json.dumps(vocab), flush=True)
-    print("logits", json.dumps(compare_history(args.capture, args.slice / "engine-R1-EB-lossless",
-                                               args.slice / "R1-EB"), allow_nan=False), flush=True)
+    print("logits", json.dumps(compare_history(args.capture, args.source / "engine-R1-EB-lossless",
+                                               args.source / "R1-EB"), allow_nan=False), flush=True)
     print("weights", json.dumps(audit_weights(args.gguf, source / "consolidated.safetensors")))
     if vocab["mismatches"]:
         raise ValueError("token spellings differ")

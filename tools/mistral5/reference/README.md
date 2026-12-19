@@ -205,6 +205,71 @@ This is an arithmetic diagnostic on the exact slice. The served
 checkpoint's weight scales, MTP, image tower, chat encoding and
 generation speed require separate comparisons.
 
+### Full text trunk
+
+Use the same checkout and CPU probe. Set `SOURCE` to the original
+checkpoint directory and `ARTIFACT` to its Infernix conversion.
+Use a fresh `WORK` directory. The pinned converter keeps BF16 values
+and omits the projection scales, so the control is exact-weight
+lossless scoring. The four histories are frozen IQS-1 prefixes.
+
+```sh
+python -B "$LLAMA/convert_hf_to_gguf.py" "$SOURCE" --mistral-format \
+    --outtype bf16 --outfile "$WORK/trunk.gguf"
+infernix-certify capture "$ARTIFACT" --corpus eval/corpora/iqs-1/manifest.json \
+    --out "$WORK/exact" --windows 0,8,16,24 --tokens 129 --every 1
+python -B - "$WORK" <<'PY'
+import json, pathlib, subprocess, sys
+d = pathlib.Path(sys.argv[1])
+for s in json.loads((d / "exact.json").read_text(encoding="utf-8"))["sequences"]:
+    ids = d / (s["id"] + ".ids")
+    ids.write_text(" ".join(map(str, s["tokens"])), encoding="ascii")
+    subprocess.run(["nano-llama-capture", d / "trunk.gguf", ids, d / s["id"]], check=True)
+PY
+PYTHONPATH="$LLAMA/gguf-py" python -B -m tools.mistral5.reference.llama_check \
+    --full "$SOURCE" "$WORK/trunk.gguf" "$WORK"
+```
+
+The checker accounts for the 40 text blocks including standalone
+dense FFNs, validates the omitted scales and matches token histories
+and spellings. For each history it compares the first 128 next-token
+distributions. KL is from the first engine to the second. ΔNLL is
+second minus first on the actual next ID, in nats. This short comparison
+does not test long-context retrieval or certify a serving profile.
+
+### Locating chat drift
+
+The full-model prefix diagnostic takes the same `exact.json`. It
+checks the chat history in window 24 with a second forward pass
+that records each block's three residual streams and every routed
+expert ID. The marker file is written after all 128 vocabulary rows
+agree with Engine scoring. Use a fresh directory for each mode.
+
+```sh
+for mode in reference hopper a16 a8 exact; do
+    infernix_mistral5_pair_real_test --prefix "$ARTIFACT" "$WORK/exact.json" \
+        "$TRACES/$mode" "$mode"
+done
+python -B -m tests.models.mistral5.check_prefix_trace "$SOURCE" "$ARTIFACT" \
+    "$WORK" "$TRACES" --other a16 a8 hopper exact
+python -B -m tests.models.mistral5.check_prefix_trace "$SOURCE" "$ARTIFACT" \
+    "$WORK" "$TRACES" --base exact --other reference --llama
+```
+
+`reference` uses the served matrices with MXFP8 expert inputs and
+`hopper` uses BF16 expert inputs. Both use exact products.
+`a16` and `a8` use the same weights with native products. These
+four paths use FP8-blocked KV. `exact` uses lossless arithmetic
+on the stored BF16 matrices and BF16 KV. The final command also
+requires the llama.cpp chat capture and checks the lossless trace
+against `exact.f32` first.
+
+Each JSON line reports the first differing block, the number of
+expert substitutions ignoring rank, and KL from the base to the
+other output. Layer RMS is taken over the position and stream
+relative L2 errors. A changed route can amplify earlier differences.
+The trace alone cannot identify which arithmetic was correct.
+
 ## Historical spike
 
 The 2026-12-17 spike used a vocabulary prefix. Its logits have a different softmax denominator.

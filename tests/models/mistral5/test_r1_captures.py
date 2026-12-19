@@ -4,12 +4,13 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 import unittest
+from unittest.mock import patch
 
 import numpy as np
 
 from tools.mistral5.reference.capture_checks import NativeWideReads, check_captures
 from tools.mistral5.reference.build_slices import write_safetensors
-from tools.mistral5.reference.llama_check import check_expert, compare_rows, step_order
+from tools.mistral5.reference.llama_check import block_positions, check_expert, compare_full, compare_rows, step_order, tensors
 from tools.mistral5.upstream_check import DIM, FORK, GDP_WIDTHS, compare, compare_gdp, compare_sparse, reference_digest
 
 
@@ -37,6 +38,47 @@ class TestCaptureChecks(unittest.TestCase):
         self.assertEqual(report["mismatch_positions"], [63])
         self.assertEqual(report["max_kl_position"], 63)
         self.assertEqual(report["max_abs"], 7.)
+
+    def test_dense_shortcut_offsets(self):
+        pattern = "M-M*EME"
+        self.assertEqual(list(block_positions(pattern)), [(0, "M", "-"), (2, "M", None),
+                                                         (3, "*", "E"), (5, "M", "E")])
+        names = list(tensors(pattern))
+        by_target = {dst: src for src, dst in names}
+        self.assertEqual(len(names), len(by_target))
+        self.assertEqual(len(names), len(dict(names)))
+        self.assertEqual(by_target["blk.0.ffn_up.weight"], "layers.1.ffn.ffn.w1.weight")
+        self.assertNotIn("blk.1.ffn_norm.weight", by_target)
+        self.assertEqual(by_target["blk.2.indexer.proj.weight"], "layers.3.attention.indexer.weights_proj.weight")
+        self.assertEqual(by_target["blk.3.ffn_gate_inp.weight"], "layers.5.gate.weight")
+        with self.assertRaisesRegex(ValueError, "mixer"):
+            list(block_positions("M-EE"))
+
+    @patch("tools.mistral5.reference.llama_check.VOCAB", 3)
+    def test_matched_history(self):
+        with TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            seq = dict(id="tiny", domain="chat", positions=[0, 2], tokens=[2, 0, 1, 2])
+            np.array(seq["tokens"], dtype="<i4").tofile(d / "ids.i32")
+            batch = np.zeros((4, 3), dtype="<f4")
+            batch[1, 1] = 12
+            batch.tofile(d / "prefill.f32")
+            batch[2, 2] = np.log(2)
+            batch.tofile(d / "decode.f32")
+            exact = np.zeros((3, 3), dtype="<f4")
+            exact[0, 1] = 8
+            got = compare_full(d, exact, seq, 1)
+            self.assertEqual(got["exact_vs_batch"]["mean_kl"], 0.)
+            self.assertEqual(got["batch_vs_single"]["mismatch_positions"], [2])
+            self.assertAlmostEqual(got["exact_vs_single"]["mean_dnll"], np.log(2 / 3) / 2)
+            with self.assertRaisesRegex(ValueError, "history"):
+                compare_full(d, exact, dict(seq, tokens=[2, 0, 0, 2]), 1)
+            with self.assertRaisesRegex(ValueError, "positions"):
+                compare_full(d, exact, dict(seq, positions=[0, 3]), 1)
+            batch[2, 1] = np.nan
+            batch.tofile(d / "prefill.f32")
+            with self.assertRaisesRegex(ValueError, "invalid llama"):
+                compare_full(d, exact, seq, 1)
 
     def test_sparse_probe(self):
         routes = np.tile(np.arange(10, dtype=np.int32), (3, 1))
