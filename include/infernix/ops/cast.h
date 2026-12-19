@@ -30,4 +30,15 @@ namespace infernix::ops {
  */
 void cast_fp32_to_bf16(const Tensor& source, Tensor& destination, cudaStream_t stream);
 
+// Exact BF16 to FP32 widening. Each source bit pattern becomes
+// the high 16 bits of the corresponding destination with zero low
+// bits, including signed zeros and NaN payloads. Contiguous disjoint
+// tensors of equal shape. Writes every destination, no workspace.
+void cast_bf16_to_fp32(const Tensor& source, Tensor& destination, cudaStream_t stream);
+
+// In-place contiguous FP32. Each element is rounded to BF16 with
+// ties to even, then represented exactly in FP32. Infinities keep
+// their sign and NaNs remain NaNs. No workspace or other effects.
+void round_bf16_in_place(Tensor& values, cudaStream_t stream);
+
 } // namespace infernix::ops

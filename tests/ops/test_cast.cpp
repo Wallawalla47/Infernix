@@ -51,6 +51,44 @@ int run_case(const char* label, std::int32_t rows, std::int32_t columns, std::ui
     return failures;
 }
 
+int check_bf16_values(int count) {
+    // Sweep every BF16 encoding. Each group straddles a midpoint
+    // between adjacent representable values, including subnormals
+    // and the last finite bin of either sign.
+    std::vector<std::uint16_t> narrow(count);
+    std::vector<std::uint32_t> raw(count), exact(count), rounded(count);
+    constexpr std::uint32_t tails[] = {0, 0x7fff, 0x8000, 0x8001};
+    for (int i = 0; i < count; ++i) {
+        narrow[i] = static_cast<std::uint16_t>(i);
+        exact[i] = std::uint32_t(narrow[i]) << 16;
+        const auto bin = static_cast<std::uint32_t>(i >> 2);
+        const auto tail = tails[i % 4];
+        raw[i] = (bin << 16) | tail;
+        const bool up = tail > 0x8000 || (tail == 0x8000 && (bin & 1U));
+        rounded[i] = (bin + static_cast<unsigned>(up)) << 16;
+    }
+    GuardedDeviceBuffer src(count * 2), dst(count * 4);
+    src.copy_from_host(narrow.data(), src.bytes());
+    Tensor b(src.data(), DType::BF16, {count}), f(dst.data(), DType::FP32, {count});
+    ops::cast_bf16_to_fp32(b, f, nullptr);
+    cuda_synchronize();
+    int failures = verify_exact("BF16 widening", from_device<std::uint32_t>(dst.data(), count), exact);
+    failures += verify_exact("BF16 input", from_device<std::uint16_t>(src.data(), count), narrow);
+    dst.copy_from_host(raw.data(), dst.bytes());
+    ops::round_bf16_in_place(f, nullptr);
+    cuda_synchronize();
+    auto got = from_device<std::uint32_t>(dst.data(), count);
+    for (int i = 0; i < count; ++i) {
+        if ((raw[i] & 0x7fffffffU) > 0x7f800000U) {
+            // NaN payloads are unspecified after narrowing.
+            failures += (got[i] & 0x7fffffffU) <= 0x7f800000U || (got[i] & 0xffffU) != 0;
+            rounded[i] = got[i];
+        }
+    }
+    failures += verify_exact("RNE BF16 in FP32", got, rounded);
+    return failures + src.verify_guards("BF16 input") + dst.verify_guards("FP32 output");
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(cast) {
@@ -60,6 +98,8 @@ INFERNIX_OP_TEST(cast) {
     }
 
     int failures = 0;
+    failures += check_bf16_values(262144);
+    failures += check_bf16_values(262143);
     failures += run_case("cast [1536,1]", 1536, 1, 101u);
     failures += run_case("cast [1536,257]", 1536, 257, 201u);
     failures += run_case("cast edge-length tensor", 13, 1, 301u);

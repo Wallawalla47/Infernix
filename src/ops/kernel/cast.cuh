@@ -41,4 +41,34 @@ __global__ void cast_fp32_to_bf16_scalar_kernel(const float* source, __nv_bfloat
     }
 }
 
+template<bool Vector>
+__global__ void widen_bf16_kernel(const std::uint16_t* __restrict__ source,
+                                   std::uint32_t* __restrict__ out, std::int64_t count) {
+    const auto stride = std::int64_t(gridDim.x) * blockDim.x;
+    for (auto i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += stride) {
+        if constexpr (Vector) {
+            const auto bits = reinterpret_cast<const uint2*>(source)[i];
+            reinterpret_cast<uint4*>(out)[i] =
+                make_uint4(bits.x << 16, bits.x & 0xffff0000U, bits.y << 16, bits.y & 0xffff0000U);
+        } else {
+            out[i] = std::uint32_t(source[i]) << 16;
+        }
+    }
+}
+
+template<bool Vector>
+__global__ void round_bf16_kernel(float* data, std::int64_t count) {
+    const auto stride = std::int64_t(gridDim.x) * blockDim.x;
+    for (auto i = std::int64_t(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += stride) {
+        if constexpr (Vector) {
+            auto& v = reinterpret_cast<float4*>(data)[i];
+            const float2 lo = __bfloat1622float2(__floats2bfloat162_rn(v.x, v.y));
+            const float2 hi = __bfloat1622float2(__floats2bfloat162_rn(v.z, v.w));
+            v = make_float4(lo.x, lo.y, hi.x, hi.y);
+        } else {
+            data[i] = __bfloat162float(__float2bfloat16_rn(data[i]));
+        }
+    }
+}
+
 } // namespace infernix::ops
