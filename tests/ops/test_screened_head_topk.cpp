@@ -516,8 +516,8 @@ INFERNIX_OP_TEST(screened_head_topk) {
         nvfp4_divisor.weight_scale_divisor = 81.0F;
         nvfp4_divisor.input_scale_divisor  = 1.0F;
         check_head("nvfp4 divisor head", qw::make_patterned_weight(QType::NVFP4, kRows, kK, 0x44U, nvfp4_divisor), x);
-        // A load-time fit at screened_head_top's widths (Flash-Next's 2,560, Qwen4-35B-A3B's 2,048).
-        for (const int k : {2560, 2048}) {
+        // A load-time fit at screened_head_top's widths.
+        for (const int k : {2560, 2048, 3072}) {
             const std::string at = " at " + std::to_string(k);
             check_fit_width("fp8 row head" + at, qw::make_patterned_weight(QType::FP8_E4M3FN_ROW_BF16, 512, k, 0x51U), 512, k);
             check_fit_width("q8 head" + at, qw::make_patterned_weight(QType::Q8_G32_FP16, 512, k, 0x52U, q8), 512, k);

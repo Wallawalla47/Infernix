@@ -621,7 +621,7 @@ void validate_topk_policy(const ScreenedHeadPolicy& policy) {
 std::size_t screened_head_screen_bytes(std::int32_t rows, std::int32_t width) {
     if (rows <= 0 || rows % kItemRows != 0 || !screened_head_fit_width(width)) {
         throw std::invalid_argument("screened_head_screen_bytes: rows a positive multiple of 16 and a screened width "
-                                    "(5,120, 2,560 or 2,048)");
+                                    "(5,120, 3,072, 2,560 or 2,048)");
     }
     return align256(static_cast<std::size_t>(rows) * (width / 4)) +
            align256(static_cast<std::size_t>(rows) * (width / 64) * 2);
@@ -631,7 +631,7 @@ Weight screened_head_screen(void* storage, std::int32_t rows, std::int32_t width
     if (storage == nullptr || !aligned16(storage) || rows <= 0 || rows % kItemRows != 0 ||
         !screened_head_fit_width(width)) {
         throw std::invalid_argument("screened_head_screen: aligned storage, rows a positive multiple of 16 and a "
-                                    "screened width (5,120, 2,560 or 2,048)");
+                                    "screened width (5,120, 3,072, 2,560 or 2,048)");
     }
     const std::size_t code_bytes = align256(static_cast<std::size_t>(rows) * (width / 4));
     Weight w;
@@ -655,7 +655,7 @@ Weight screened_head_screen(void* storage, std::int32_t rows, std::int32_t width
 }
 
 void screened_head_fit(const Weight& head, const Weight& screen, cudaStream_t stream) {
-    require(screened_head_fit_width(head.k), "the head's width must be 5,120, 2,560 or 2,048");
+    require(screened_head_fit_width(head.k), "the head's width must be 5,120, 3,072, 2,560 or 2,048");
     const HeadView view = head_view(head, head.k);
     validate_screen(screen, head.n, head.k);
     const FitParams p{.head   = view,

@@ -1,7 +1,8 @@
 // screened_head (include/infernix/ops/screened_head.h) at Qwen3.8-Flash-Next's shapes: the MTP proposal
 // head [131072, 2560] (q4_g64_fp16, the top form) and the LM head [248320, 2560] (BF16 and q8_g32_fp16,
 // the logits form), each with a 2-bit screen (q2_g64_fp16) fitted as the converter fits it (MSE codes,
-// each group's scale stretched to keep its norm); then the same heads at Qwen4-35B-A3B's width, 2,048.
+// each group's scale stretched to keep its norm). Also Qwen4-35B-A3B at width 2,048 and Nano
+// at width 3,072 with 262,144 target rows.
 //
 // Checks, against an FP64 oracle of the screen (the copy's decoded codes and scales times the column's
 // int8 copy as the contract defines it) and against projection_fp32 (the exact head the Op mirrors):
@@ -49,8 +50,7 @@ using infernix::Weight;
 using infernix::WorkspaceArena;
 namespace qw = infernix::test::quantized_weight::detail;
 
-// The head width under test: Qwen3.8-Flash-Next's 2,560, then Qwen4-35B-A3B's 2,048 (width_cases sets
-// both).
+// width_cases sets the hidden dimension and number of groups together.
 int K      = 2560;
 int Groups = K / 64;
 
@@ -678,15 +678,20 @@ void top_case(std::uint64_t seed) {
     const auto run = [&](const Tensor& x, std::int32_t ranks, bool mapped, const infernix::ops::ScreenedHeadPolicy& p,
                          std::vector<std::int32_t>& rows_out, std::vector<float>& logprobs_out, std::vector<std::int32_t>& tokens_out) {
         const std::int32_t T = x.ne[1];
-        DeviceArray<std::int32_t> rows(static_cast<std::size_t>(ranks) * T), tokens(static_cast<std::size_t>(T));
+        DeviceArray<std::int32_t> rows(static_cast<std::size_t>(ranks) * T);
+        // Nano writes a proposal immediately after its packed anchor.
+        DeviceArray<std::int32_t> tokens(std::vector<std::int32_t>(T + 2, -71));
         DeviceArray<float> logprobs(static_cast<std::size_t>(ranks) * T);
         Tensor r(rows.p, DType::I32, {ranks, T}), l(logprobs.p, DType::FP32, {ranks, T});
-        Tensor tk = mapped ? Tensor(tokens.p, DType::I32, {T}) : Tensor{};
+        Tensor tk = mapped ? Tensor(tokens.p + 1, DType::I32, {T}) : Tensor{};
         infernix::ops::screened_head_top(x, head, copy, R, p, r, l, mapped ? row_ids_tensor : Tensor{}, tk, work, nullptr);
         cuda(cudaDeviceSynchronize(), "screened_head_top");
         rows_out     = rows.host();
         logprobs_out = logprobs.host();
-        tokens_out   = mapped ? tokens.host() : std::vector<std::int32_t>{};
+        const auto packed = tokens.host();
+        check(packed.front() == -71 && packed.back() == -71, "screen clobbered adjacent draft slots");
+        tokens_out.clear();
+        if (mapped) { tokens_out.assign(packed.begin() + 1, packed.end() - 1); }
     };
 
     // The screen's grid (one CTA per SM, at most 256) and each fixture column's FP64 screen scores, once.
@@ -839,8 +844,8 @@ void width_cases(int width, std::uint64_t seed) {
         // The FP4-Local / FP8 LM head: BF16 rows.
         LogitsHead head;
         head.label = "BF16 head";
-        head.rows  = 248320;
-        head.valid = 248077;
+        head.rows  = width == 3072 ? 262144 : 248320;
+        head.valid = width == 3072 ? 262144 : 248077;
         const auto bits = make_head(head.rows, seed + 202);
         head.values.resize(bits.size());
         parallel_for(bits.size(), [&](std::size_t b, std::size_t e) {
@@ -857,8 +862,8 @@ void width_cases(int width, std::uint64_t seed) {
         // Recipe B / C's 8-bit LM head; the screen fits its represented values.
         LogitsHead head;
         head.label = "Q8 head";
-        head.rows  = 248320;
-        head.valid = 248077;
+        head.rows  = width == 3072 ? 262144 : 248320;
+        head.valid = width == 3072 ? 262144 : 248077;
         const auto bits = make_head(head.rows, seed + 404);
         std::vector<float> values(bits.size());
         parallel_for(bits.size(), [&](std::size_t b, std::size_t e) {
@@ -890,6 +895,7 @@ INFERNIX_OP_TEST(screened_head) {
     try {
         width_cases(2560, 0);
         width_cases(2048, 1000);
+        width_cases(3072, 2000);
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";
         return 1;

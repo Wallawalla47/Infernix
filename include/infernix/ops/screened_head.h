@@ -31,9 +31,10 @@ struct ScreenedHeadPolicy {
 
 // Columns the screened heads (screened_head_top, screened_head_logits) serve in one call (1..16).
 inline constexpr std::int32_t kScreenedHeadMaxColumns = 16;
-// The head widths screened_head_top and screened_head_logits are built for: 2,560 (Qwen3.8-Flash-Next) and 2,048
-// (Qwen4-35B-A3B). A model of another width keeps its heads unscreened.
-[[nodiscard]] constexpr bool screened_head_width(std::int32_t hidden) noexcept { return hidden == 2560 || hidden == 2048; }
+// The head widths built for Nano, Flash-Next and Qwen4-35B-A3B.
+[[nodiscard]] constexpr bool screened_head_width(std::int32_t hidden) noexcept {
+    return hidden == 3072 || hidden == 2560 || hidden == 2048;
+}
 // The ranks screened_head_top returns per column (1..4).
 inline constexpr std::int32_t kScreenedHeadMaxRanks = 4;
 
@@ -66,13 +67,14 @@ inline constexpr std::int32_t kScreenedHeadMaxRanks = 4;
  *   tokens[t] = row_ids[rows[0,t]].
  *
  * Logical shapes:
- *   x BF16 [K, T] with K = 2560 and T in [1, 16]; head and screen [R, K] with R a positive multiple
+ *   x BF16 [K, T] with screened_head_width(K) and T in [1, 16]; head and screen [R, K] with R a positive multiple
  *   of 16; 1 <= valid_rows <= R; rows I32 [n, T], logprobs FP32 [n, T], n = ranks in [1, 4]; row_ids
  *   I32 [R] and tokens I32 [T], both empty or both present.
  *
  * Supported domain:
  *   head: row-split q4_g64_fp16 (a proposal head). screen: row-split q2_g64_fp16 of the same rows.
- *   Weight planes and tensors 16-byte aligned.
+ *   The scalar token stores accept any I32-aligned slot in a packed draft sequence.
+ *   Weight planes and other tensors are 16-byte aligned.
  *
  * Numeric:
  *   e[r,t] for every row of P_t carries exactly projection_fp32's bits for that row and column (the
@@ -102,7 +104,7 @@ void screened_head_top(const Tensor& x, const Weight& head, const Weight& screen
  *     logits[r,t] = e[r,t] for r in P_t, s[r,t] otherwise.
  *
  * Logical shapes:
- *   x BF16 [K, T] with K = 2560 and T in [1, 16]; head [R, K] and screen [R, K] with R a positive
+ *   x BF16 [K, T] with screened_head_width(K) and T in [1, 16]; head [R, K] and screen [R, K] with R a positive
  *   multiple of 16; logits FP32 [R, T]; 1 <= valid_rows <= R.
  *
  * Supported domain:
@@ -132,7 +134,7 @@ void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight
 inline constexpr std::int32_t kScreenedTopkHidden     = 5120;
 inline constexpr std::int32_t kScreenedTopkCandidates = 16;
 
-// The widths screened_head_fit fits: the screened top sixteen's (5,120) and screened_head_top's (2,560, 2,048).
+// The widths screened_head_fit fits: the screened top sixteen's (5,120) and screened_head_top's.
 [[nodiscard]] constexpr bool screened_head_fit_width(std::int32_t width) noexcept {
     return width == kScreenedTopkHidden || screened_head_width(width);
 }
@@ -168,8 +170,8 @@ inline constexpr std::int32_t kScreenedTopkCandidates = 16;
  *   Writes every code and scale of `screen`; preserves the head. One launch; deterministic.
  */
 void screened_head_fit(const Weight& head, const Weight& screen, cudaStream_t stream);
-// (Domain, at every width: head [R, K] and screen [R, K] with K = 5,120, 2,560 or 2,048 (screened_head_fit_width);
-// an NVFP4 head's K a multiple of 64. A 2,560- or 2,048-wide screen is the one screened_head_top and
+// (Domain, at every width: head [R, K] and screen [R, K] with screened_head_fit_width(K);
+// an NVFP4 head's K a multiple of 64. A 3,072-, 2,560- or 2,048-wide screen is the one screened_head_top and
 // screened_head_logits read: a load-time fit of a head the artifact stores no screen/output_head for.)
 
 /**

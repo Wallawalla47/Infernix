@@ -56,25 +56,25 @@ using bf16 = __nv_bfloat16;
 constexpr int kScreenWarps   = 4;                // K split of an item: warp w takes groups [kWarpGroups w, ...)
 constexpr int kScreenThreads = kScreenWarps * 32;
 constexpr int kItemRows      = 16;               // one m16 row tile
-constexpr int kStages        = 4;
 static_assert(kScreenThreads == 128);
 
-// The geometry of a head width: 2,560 (Qwen3.8-Flash-Next) or 2,048 (Qwen4-35B-A3B). Every kernel and helper below
+// The geometry of a head width: 3,072 (Nano), 2,560 (Flash-Next) or 2,048 (Qwen4-35B-A3B). Every kernel below
 // takes it as a template parameter and names the constants it reads locally.
 template <int Hidden>
 struct ScreenWidth {
     static constexpr int kHidden         = Hidden;
-    static constexpr int kGroups         = Hidden / 64;            // 40 or 32 weight groups of 64 per row
+    static constexpr int kGroups         = Hidden / 64;
     static constexpr int kWarpGroups     = kGroups / kScreenWarps;
-    static constexpr int kCodeRowBytes   = Hidden / 4;             // 640 or 512: four 2-bit codes per byte
+    static constexpr int kCodeRowBytes   = Hidden / 4;             // four 2-bit codes per byte
     static constexpr int kCodePitch      = kCodeRowBytes + 16;     // rows g and g + 8 of a quad's word on distinct banks
-    static constexpr int kScaleRowBytes  = kGroups * 2;            // 80 or 64
+    static constexpr int kScaleRowBytes  = kGroups * 2;
     static constexpr int kStageCodeBytes = kItemRows * kCodePitch;
     static constexpr int kStageBytes     = kStageCodeBytes + kItemRows * kScaleRowBytes;
     static constexpr int kColumnPitch    = Hidden + 64;            // a column's int8 copy; 16 banks apart from the next
     static_assert(kGroups % kScreenWarps == 0);
     static_assert(kStageBytes % 16 == 0 && kStageCodeBytes % 16 == 0);
 };
+using Width3072 = ScreenWidth<3072>;
 using Width2560 = ScreenWidth<2560>;
 using Width2048 = ScreenWidth<2048>;
 
@@ -83,14 +83,27 @@ __host__ __device__ constexpr int screen_columns() {
     return Tiles * 8;
 }
 
+// Nano at 16 columns needs 116736 B with the four-stage schedule.
+// Three stages plus independent partials still take 102656 B. Recycle
+// the current item's code tile after the warps finish reading it.
+template <class W, int Tiles>
+inline constexpr bool reuse_stage = W::kHidden == 3072 && Tiles == 2;
+
+template <class W, int Tiles>
+inline constexpr int stage_count = reuse_stage<W, Tiles> ? 3 : 4;
+
 // Dynamic shared memory of the screen kernel: the item ring, the int8 columns, each (column, group)'s
 // FP32 scale and twice its code sum, and the four warps' partial sums (warp 0's slot then holds the
 // item's scores).
 template <class W, int Tiles>
 constexpr int screen_shared_bytes() {
     constexpr int C = screen_columns<Tiles>();
-    return kStages * W::kStageBytes + C * W::kColumnPitch + C * W::kGroups * 8 + kScreenWarps * kItemRows * C * 4;
+    constexpr int sums = kScreenWarps * kItemRows * C * 4;
+    static_assert(!reuse_stage<W, Tiles> || sums <= W::kStageCodeBytes);
+    return stage_count<W, Tiles> * W::kStageBytes + C * W::kColumnPitch + C * W::kGroups * 8 +
+           (reuse_stage<W, Tiles> ? 0 : sums);
 }
+static_assert(screen_shared_bytes<Width3072, 1>() <= 101376 && screen_shared_bytes<Width3072, 2>() == 98560);
 static_assert(screen_shared_bytes<Width2560, 2>() <= 101376 && screen_shared_bytes<Width2048, 2>() <= 101376,
               "the screen kernel's ring and columns fit one CTA");
 
@@ -160,6 +173,7 @@ __global__ void __launch_bounds__(kScreenThreads, 1) screen_kernel(ScreenParams 
                   kStageCodeBytes = W::kStageCodeBytes, kStageBytes = W::kStageBytes, kColumnPitch = W::kColumnPitch;
     extern __shared__ __align__(16) std::uint8_t shared[];
     constexpr int C        = screen_columns<Tiles>();
+    constexpr int kStages  = stage_count<W, Tiles>;
     std::uint8_t* stages   = shared;
     std::uint8_t* xq       = shared + kStages * kStageBytes;
     float2* xs             = reinterpret_cast<float2*>(xq + C * kColumnPitch);
@@ -243,6 +257,14 @@ __global__ void __launch_bounds__(kScreenThreads, 1) screen_kernel(ScreenParams 
                 acc[nt][2] = fmaf(s1 * x0.x, static_cast<float>(c2) - x0.y, acc[nt][2]);
                 acc[nt][3] = fmaf(s1 * x1.x, static_cast<float>(c3) - x1.y, acc[nt][3]);
             }
+        }
+        if constexpr (reuse_stage<W, Tiles>) {
+            // Finish every code and scale read before overwriting
+            // this stage. The next iteration's first CTA barrier
+            // drains all readers of the scores before its issue()
+            // wraps onto this stage. Other stages can be in flight.
+            __syncthreads();
+            partial = reinterpret_cast<float*>(stages + (k % kStages) * kStageBytes);
         }
         float* own = partial + warp * kItemRows * C;
 #pragma unroll
@@ -592,7 +614,7 @@ void validate_policy(const ScreenedHeadPolicy& policy) {
 void validate_x(const Tensor& x) {
     require(x.data != nullptr && x.dtype == DType::BF16 && x.is_contiguous() && screened_head_width(x.ne[0]) &&
                 x.ne[2] == 1 && x.ne[3] == 1 && x.ne[1] >= 1 && x.ne[1] <= kScreenedHeadMaxColumns && aligned16(x.data),
-            "x must be contiguous, aligned BF16 [2560 or 2048, T] with T in [1, 16]");
+            "x must be contiguous, aligned BF16 [3072, 2560 or 2048 by T] with T in [1, 16]");
 }
 
 void validate_screen(const Weight& screen, std::int32_t hidden) {
@@ -606,7 +628,9 @@ void validate_screen(const Weight& screen, std::int32_t hidden) {
 // The call's head width as its ScreenWidth (validate_x admitted it).
 template <class F>
 void with_width(std::int32_t hidden, F&& body) {
-    if (hidden == Width2560::kHidden) {
+    if (hidden == Width3072::kHidden) {
+        body(Width3072{});
+    } else if (hidden == Width2560::kHidden) {
         body(Width2560{});
     } else {
         body(Width2048{});

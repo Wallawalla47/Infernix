@@ -14,8 +14,7 @@ or ``--override`` replaces it; ``Recipe.effective_source``):
   copy; a copy of their own keeps the draft screen one contiguous read of only the rows it drafts from.
 
 Mistral 5's heads are 262,144 x 3,072 and, with ``--proposal``, 131,072 x 3,072 (design §6.1: ~226 MB and ~113 MB).
-The engine's screen kernels do not take width 3,072 yet (ops::screened_head_width, design §9.9), so until they do an
-engine binds neither copy.
+The screen kernels accept width 3,072. The model selects a copy only on a qualified screening route.
 
 They are extra parameters outside the logical model, added after every other parameter: the existing
 tensors keep their bytes and their order, and an engine binds a copy only for the path that reads it.
