@@ -4664,6 +4664,51 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
     claim here. Local links, tables and `git diff --cached --check`
     passed.
 
+- **Built (2026-12-19, Codex)** — Short chat cost of the
+  `4b070d096` staging allocation with `f0c36a005` and
+  `4a860a415`, same files as the prior staging and head trials.
+  Windows RTX 5090 MSVC Release CUDA 13.4.92, pending observed
+  history edits (these prompts are unconstrained).
+  `build_native_target.bat infernix-serve infernix-certify
+  infernix infernix_bench infernix_mistral5_chain_real_test
+  infernix_mistral5_generation_real_test` passed. Python 3.11
+  `-B -m tools.bench.mistral5_drafting --artifact nano-indexed-1.infernix
+  --serve infernix-serve.exe --out staging-chat-1-<level>
+  --max-depth 1 --seeded --weights served --sample` passed.
+  `INFERNIX_TMP_MISTRAL5_LANDING_OVERLAP` 0,4,3 in that order.
+  Layouts below **0/3/4** (32,128,256 slots). Same §9.12
+  workload and sums. None reaches 512 tokens to use the
+  additional staging. Python `compare(..., same_depth=True)`
+  passed all 16 requests per depth across all levels. K1
+  accepted 377/564 each pass. No injected mutations.
+  - K0 ready s 13.691/13.408/13.378. Ready plus wall s
+    34.328/34.268/34.439. Frames 7356/7260/7132, half seeded.
+    First TTFT 474.67/471.49/478.90 ms, mean 361.58/363.89/376.53.
+    Pooled prefill 404.04/401.39/387.90, decode 129.93/128.89/128.53
+    tok/s. Levels 3/4 faster than 0 (worst) out of 16. TTFT
+    3/0 (+4.11/+10.44%), prompt rate 3/0 (−3.98/−9.47%),
+    decode 5/2 (−2.97/−2.28%), wall 4/1 (+4.04/+4.84%).
+  - Indexed K1 ready s 13.463/13.159/13.600, ready plus wall
+    s 32.180/31.955/32.813. Frames 6991/6895/6767, seeded
+    3496/3448/3384. First TTFT 503.24/496.59/494.99 ms,
+    mean 379.22/381.33/392.04. Prefill 385.23/383.11/372.67,
+    decode 153.14/152.20/149.83 tok/s. Same counts for 3/4.
+    TTFT 3/2 (+3.12/+9.11%), prompt rate 3/2 (−2.86/−8.45%),
+    decode 6/1 (−2.44/−4.84%), wall 5/1 (+2.84/+5.48%).
+  - Level 3 started sooner but lost pooled prompt and decode
+    rates. Level 4 lost more. Avoid permanent expansion.
+    No direct cache-hit attribution. Links, tables and
+    `git diff --cached --check` passed.
+
+- **Claimed (2026-12-19, Codex)** — Test temporary lending
+  of contiguous expert frames for staging long Nano prompts.
+  Keep short and graph execution on their original buffer.
+  Use the existing lease mechanism with stream ordering,
+  return before the next round and fall back within available
+  capacity. Check placement, logits, continuation, hot/cold
+  throughput and memory against dedicated staging. Include the
+  §9.8 integer MMA candidate in this decision.
+
 - **Built (2026-12-19, Codex)** — Served prefill timing for
   `c8bffd1bc` and `dc565f913`. Retry after the short input
   above. Windows i9-13900K RTX 5090, MSVC Release CUDA 13.4,
