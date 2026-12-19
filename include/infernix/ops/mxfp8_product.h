@@ -6,6 +6,16 @@
 
 namespace infernix::ops {
 
+// Block-scaled E4M3 GEMM on the represented inputs described below.
+// Native sm_120a MMA, FP32 accumulation in increasing groups of 32,
+// one BF16 output cast. No scratch or split K. Operand planes are
+// contiguous, disjoint and aligned to 16 B. Normal activation and
+// weight scales must keep products and accumulations finite.
+// Supports Nano's [N,K] = [4608|512|4096|12288,3072] and
+// [3072,4096|12288], T in [1,16384]. A column is independent of T.
+void mxfp8_product(const Tensor& codes, const Tensor& scales, const Weight& weight, Tensor& output,
+                   cudaStream_t stream);
+
 // Lossless products on the declared MX codes. The dynamic quantization
 // step is outside the product. Activation codes FP8_E4M3FN [K,T] and
 // scales U8 [K/32,T] in mxfp8_activation order. Groups decode with a

@@ -321,16 +321,22 @@ struct Fp8A8PairBlock32Operands {
     int rows, k, tokens;
 };
 
-template <class Base>
+// Nano supplies one native E4M3 term with its scale words in token-major
+// order. Share the K-order, TMA pipeline and output tile with the pair
+// route. The single-term form stages just two code tiles and its
+// consumers load one activation scale word per token and K tile.
+template <class Base, bool Single = false>
 struct Fp8A8TmaPairBlock32Schedule : Base {
+    static constexpr bool kSingle = Single;
+    static constexpr int kActivationTerms = Single ? 1 : 2;
     static_assert(Base::kSplitWaveCtas == 0, "the pair route has no split-K plan");
     static_assert(Base::kBlockK == kFp8A8PairBlock32K,
                   "a stage's scale word holds its K tile's four 32-value blocks");
     // Both terms' scale words of one stage: one 32-bit word per token and term.
     static constexpr int kScaleStageBytes = Base::kBlockTokens * 4;
     static constexpr int kCodeBytes =
-        Base::kStages * (2 * Base::kBlockTokens + Base::kBlockRows) * Base::kBlockK;
-    static constexpr int kPipelineBytes      = kCodeBytes + Base::kStages * 2 * kScaleStageBytes;
+        Base::kStages * (kActivationTerms * Base::kBlockTokens + Base::kBlockRows) * Base::kBlockK;
+    static constexpr int kPipelineBytes = kCodeBytes + (Single ? 0 : Base::kStages * 2 * kScaleStageBytes);
     static constexpr int kOutputStagingBytes = Base::kBlockTokens * (Base::kBlockRows + 8) * 2;
     static constexpr int kStorageBytes =
         kPipelineBytes > kOutputStagingBytes ? kPipelineBytes : kOutputStagingBytes;
@@ -438,8 +444,10 @@ fp8_mma_pair_block32_k_step(const std::uint8_t* activation_hi, const std::uint8_
         const int physical_byte = fp8_mma_shared_byte<Schedule>(row, KStep * 32 + a_column_byte);
         ldmatrix_x4(a_hi[mma_token][0], a_hi[mma_token][1], a_hi[mma_token][2], a_hi[mma_token][3],
                     smem_addr(activation_hi + row * BK + physical_byte));
-        ldmatrix_x4(a_lo[mma_token][0], a_lo[mma_token][1], a_lo[mma_token][2], a_lo[mma_token][3],
-                    smem_addr(activation_lo + row * BK + physical_byte));
+        if constexpr (!Schedule::kSingle) {
+            ldmatrix_x4(a_lo[mma_token][0], a_lo[mma_token][1], a_lo[mma_token][2], a_lo[mma_token][3],
+                        smem_addr(activation_lo + row * BK + physical_byte));
+        }
     }
     const auto mma = [&](float (&c)[4], const unsigned (&a)[4], const unsigned (&w)[2], unsigned scale_a,
                          int mma_row) {
@@ -458,11 +466,13 @@ fp8_mma_pair_block32_k_step(const std::uint8_t* activation_hi, const std::uint8_
             mma(accumulators[mma_token][mma_row], a_hi[mma_token], b[mma_row], scale_hi[mma_token], mma_row);
         }
     }
+    if constexpr (!Schedule::kSingle) {
 #pragma unroll
-    for (int mma_token = 0; mma_token < Tokens; ++mma_token) {
+        for (int mma_token = 0; mma_token < Tokens; ++mma_token) {
 #pragma unroll
-        for (int mma_row = 0; mma_row < Rows; ++mma_row) {
-            mma(accumulators[mma_token][mma_row], a_lo[mma_token], b[mma_row], scale_lo[mma_token], mma_row);
+            for (int mma_row = 0; mma_row < Rows; ++mma_row) {
+                mma(accumulators[mma_token][mma_row], a_lo[mma_token], b[mma_row], scale_lo[mma_token], mma_row);
+            }
         }
     }
 }
@@ -514,10 +524,10 @@ fp8_a8_pair_block32_tma_mma_kernel(
     extern __shared__ __align__(1024) unsigned char fp8_pair_block32_shared[];
     auto* activation_hi = fp8_pair_block32_shared;
     auto* activation_lo = activation_hi + plane_bytes;
-    auto* weight        = activation_lo + plane_bytes;
+    auto* weight        = activation_hi + Schedule::kActivationTerms * plane_bytes;
     auto* scales_hi =
         reinterpret_cast<std::uint32_t*>(fp8_pair_block32_shared + Schedule::kCodeBytes);
-    auto* scales_lo = scales_hi + S * BT;
+    auto* scales_lo = scales_hi + (Schedule::kSingle ? 0 : S * BT);
     auto* full      = reinterpret_cast<std::uint64_t*>(
         fp8_pair_block32_shared + fp8_tma_scratch_bytes<Schedule, LinearIdentityEpilogue>);
     auto* empty = full + S;
@@ -535,27 +545,32 @@ fp8_a8_pair_block32_tma_mma_kernel(
         if (threadIdx.x == 0) {
 #ifdef _WIN32
             acquire_staged_tensor_map<InPlace>(&descriptors.activation_hi);
-            acquire_staged_tensor_map<InPlace>(&descriptors.activation_lo);
             acquire_staged_tensor_map<InPlace>(&descriptors.weight);
-            acquire_staged_tensor_map<InPlace>(&descriptors.scales_hi);
-            acquire_staged_tensor_map<InPlace>(&descriptors.scales_lo);
+            if constexpr (!Schedule::kSingle) {
+                acquire_staged_tensor_map<InPlace>(&descriptors.activation_lo);
+                acquire_staged_tensor_map<InPlace>(&descriptors.scales_hi);
+                acquire_staged_tensor_map<InPlace>(&descriptors.scales_lo);
+            }
 #endif
 #pragma unroll 1
             for (int kt = 0; kt < tiles_k; ++kt) {
                 const int stage = kt % S;
                 cta_mbarrier_wait(empty + stage, 1U ^ ((kt / S) & 1U));
-                cta_mbarrier_arrive_expect_tx(full + stage,
-                                              (2 * BT + BR) * BK + 2 * Schedule::kScaleStageBytes);
+                cta_mbarrier_arrive_expect_tx(full + stage, Schedule::kPipelineBytes / S);
                 fp8_tma_load(activation_hi + stage * BT * BK, &descriptors.activation_hi, kt * BK,
                              token_begin, full + stage);
-                fp8_tma_load(activation_lo + stage * BT * BK, &descriptors.activation_lo, kt * BK,
-                             token_begin, full + stage);
+                if constexpr (!Schedule::kSingle) {
+                    fp8_tma_load(activation_lo + stage * BT * BK, &descriptors.activation_lo, kt * BK,
+                                 token_begin, full + stage);
+                }
                 fp8_tma_load(weight + stage * BR * BK, &descriptors.weight, kt * BK, row_begin,
                              full + stage);
-                fp8_tma_load(scales_hi + stage * BT, &descriptors.scales_hi, token_begin, kt,
-                             full + stage);
-                fp8_tma_load(scales_lo + stage * BT, &descriptors.scales_lo, token_begin, kt,
-                             full + stage);
+                if constexpr (!Schedule::kSingle) {
+                    fp8_tma_load(scales_hi + stage * BT, &descriptors.scales_hi, token_begin, kt,
+                                 full + stage);
+                    fp8_tma_load(scales_lo + stage * BT, &descriptors.scales_lo, token_begin, kt,
+                                 full + stage);
+                }
             }
         }
         return;
@@ -587,8 +602,14 @@ fp8_a8_pair_block32_tma_mma_kernel(
         unsigned scale_hi[Schedule::kMmaTokens], scale_lo[Schedule::kMmaTokens];
 #pragma unroll
         for (int mma_token = 0; mma_token < Schedule::kMmaTokens; ++mma_token) {
-            scale_hi[mma_token] = scales_hi[stage * BT + scale_token + mma_token * 16];
-            scale_lo[mma_token] = scales_lo[stage * BT + scale_token + mma_token * 16];
+            if constexpr (Schedule::kSingle) {
+                const int token = token_begin + scale_token + mma_token * 16;
+                scale_hi[mma_token] = token < token_offset + count
+                    ? operands.block_scales_hi[static_cast<std::size_t>(token) * tiles_k + kt] : 0;
+            } else {
+                scale_hi[mma_token] = scales_hi[stage * BT + scale_token + mma_token * 16];
+                scale_lo[mma_token] = scales_lo[stage * BT + scale_token + mma_token * 16];
+            }
         }
         fp8_mma_pair_block32_compute_stage<Schedule, BlockScaledWeights>(
             activation_hi + stage * BT * BK, activation_lo + stage * BT * BK,
@@ -630,10 +651,10 @@ void launch_fp8_a8_pair_block32_tma_mma(const Fp8A8PairBlock32Operands& p, Outpu
         return v && reinterpret_cast<std::uintptr_t>(v) % alignment == 0;
     };
     if (p.rows <= 0 || p.k <= 0 || p.tokens <= 0 || !aligned(p.x, 16) || !aligned(p.codes, 16) ||
-        !aligned(p.x_lo, 16) || !aligned(p.block_scales_hi, 16) || !aligned(p.block_scales_lo, 16) ||
+        !aligned(p.block_scales_hi, 16) ||
+        (!Schedule::kSingle && (!aligned(p.x_lo, 16) || !aligned(p.block_scales_lo, 16))) ||
         (BlockScaledWeights ? !aligned(p.weight_block_scales, 16) || p.rows % 16 != 0 : !aligned(p.scales, 4)))
-        throw std::invalid_argument("FP8 A8 pair block32 requires positive N/K/T, an aligned second term, "
-                                    "block scales and the weight's scales");
+        throw std::invalid_argument("FP8 block32 requires positive N/K/T, aligned code planes and scales");
     if constexpr (Schedule::kStaticK > 0) {
         if (p.k != Schedule::kStaticK)
             throw std::invalid_argument("FP8 template static K does not match operands");
@@ -645,10 +666,10 @@ void launch_fp8_a8_pair_block32_tma_mma(const Fp8A8PairBlock32Operands& p, Outpu
     // Descriptors are launch-owned values, copied into kernel parameters during Graph capture.
     const Fp8TmaPairBlock32Descriptors descriptors{
         fp8_tma_map(p.x, p.tokens, p.k, Schedule::kBlockTokens, Schedule::kBlockK),
-        fp8_tma_map(p.x_lo, p.tokens, p.k, Schedule::kBlockTokens, Schedule::kBlockK),
+        Schedule::kSingle ? CUtensorMap{} : fp8_tma_map(p.x_lo, p.tokens, p.k, Schedule::kBlockTokens, Schedule::kBlockK),
         fp8_tma_map(p.codes, p.rows, p.k, Schedule::kBlockRows, Schedule::kBlockK),
-        fp8_tma_scale_map(p.block_scales_hi, p.tokens, k_tiles, stride, Schedule::kBlockTokens),
-        fp8_tma_scale_map(p.block_scales_lo, p.tokens, k_tiles, stride, Schedule::kBlockTokens)};
+        Schedule::kSingle ? CUtensorMap{} : fp8_tma_scale_map(p.block_scales_hi, p.tokens, k_tiles, stride, Schedule::kBlockTokens),
+        Schedule::kSingle ? CUtensorMap{} : fp8_tma_scale_map(p.block_scales_lo, p.tokens, k_tiles, stride, Schedule::kBlockTokens)};
     const auto launch_slices = [&]<bool InPlace>(std::bool_constant<InPlace>, const auto& parameter) {
         for_each_token_slice(p.tokens, Schedule::kBlockTokens, [&](int offset, int count) {
             const int blocks  = p.rows / Schedule::kBlockRows * div_up(count, Schedule::kBlockTokens);

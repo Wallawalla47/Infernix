@@ -1,6 +1,7 @@
 target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/mxfp8_activation.cu"
   "${CMAKE_CURRENT_LIST_DIR}/mxfp8_product.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/mxfp8_mma.cu"
   "${CMAKE_CURRENT_LIST_DIR}/mxfp8_format.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/mxfp8_dispatch.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n16384_k2560.cu"
