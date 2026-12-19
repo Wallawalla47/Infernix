@@ -7239,6 +7239,53 @@ Tests taken from bugs other engines found on related Ops:
     hardware probe from these tests. Links, table widths
     and `git diff --cached --check` passed.
 
+- **Built (2026-12-19, Codex)** — `9f9ec431e`, claim
+  `505463bc2`. `tools/quality/shadow/{__main__,mistral5}.py`,
+  `tests/quality/test_mistral5_shadow.py`,
+  `docs/maintainer/lossless-route.md`. Resolve
+  `--mistral-fork` against the pinned R1 source. Verify
+  normalized source digests before extracting the trunk,
+  decoder layer and its input reads, dense and latent
+  forward methods and Householder expansion. Single rank,
+  CPU, separate reads and writes. Supply the fused operations
+  from §2c of the lossless definition, read packed E2M1 and
+  UE8M0 directly, and compare every requested vocabulary
+  element. The 512-token protocol fits entirely below the
+  index budget. Refuse more than 2048 tokens.
+  - Windows i9-13900K Python 3.11.15 with CUDA hidden,
+    `OMP_NUM_THREADS=MKL_NUM_THREADS=OPENBLAS_NUM_THREADS=1`,
+    pytest plugin autoload off and
+    `INFERNIX_MISTRAL5_FORK=<fork-src>`. `git -C <fork-src>
+    rev-parse HEAD` returned
+    `16916ca8d880553d3fa46e40715654c1b6d2f2c3`. Python
+    `-B -c` reading UTF-8 with universal newlines and
+    hashing `model.py`, `mlp.py`, `moe.py`, `gdp.py`
+    under `vllm/models/mistral/mistral_large5/nvidia`,
+    then `publisher(Path(...))` resolved all six callables.
+    `python -B -m py_compile` on all three Python files
+    and `python -B -m pytest -p no:cacheprovider -q
+    tests/quality/test_mistral5_shadow.py --tb=short`
+    passed 6/6. Adding `tests/quality/test_shadow.py` and
+    the causal MQA case passed 42/42. Adding the integer
+    GDP state and readout oracle passed 43/43.
+    Tests include low/high nibble signs and exponent offsets,
+    a bias that changes routing, zeroing a Householder key,
+    pre-mixer shortcut order, output regression and a changed
+    publisher file refused before execution.
+  - Same CPU, six threads for OMP and MKL, OpenBLAS
+    one thread. `python -B -c` reading
+    `ll-full-1/exact.{json,f32}`, checking artifact identity
+    and lossless route, calling
+    `mistral5.run(Weights(full),[tokens[:4]],[[0,1,2,3]],log,fork)`
+    and `shadow.__main__.compare` with the corresponding
+    unmasked rows of en-ref-0. First 40-block CPU replay
+    reached the head in 63.0 s. Zero differing rows, zero
+    differing words in 1048576 FP32 values, four matching
+    maxima. Four positions of one history only. The full
+    four-sequence 512-token G1 comparison and long-context
+    index selection are still open. Links, table widths and
+    `git diff --cached --check` passed.
+
 - **Claimed (2026-12-18, Codex)** — O3/D4(b) weight decision.
   Predeclared criterion before the matched trial. Use the existing
   8-bit mean KL ceiling, 0.00136 nats, on the upper 97.5% bootstrap
