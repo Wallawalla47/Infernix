@@ -39,7 +39,13 @@ with checkpoint scales and how many to Q8 with an FP16 scale per 32 values.
 It gives the Q8 head separately, both payload sizes and wall time for the
 conversion, including reading and transferring those matrices.
 
-Generation uses 16-bit activations and FP32 logits. The engine captures
+Generation uses 16-bit activations and defaults to FP32 logits.
+For comparisons, `--logits-dtype bf16` rounds each vocabulary score
+before selection, sampling, verification and scoring. This includes
+the draft head. The lossless and design routes round exact head sums
+directly to BF16. The ordinary route rounds FP32 head sums to BF16.
+Readouts and captured logits return those rounded values as FP32.
+The engine captures
 CUDA graphs for target decode and combined MTP proposal and verification
 at startup. Prompt, sampling and commit steps run eagerly. Use `--no-cuda-graph`
 for eager execution throughout. Scoring and exact arithmetic use eager

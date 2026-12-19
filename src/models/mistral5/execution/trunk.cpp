@@ -1,6 +1,7 @@
 #include "models/mistral5/execution/trunk.h"
 
 #include "core/layout.h"
+#include "infernix/ops/cast.h"
 #include "infernix/ops/embedding.h"
 #include "infernix/ops/projection_fp32.h"
 #include "models/mistral5/execution/block.h"
@@ -165,12 +166,22 @@ void vocabulary_logits(const TextTrunk& trunk, const Tensor& hidden, Tensor& log
         for (int start = 0; start < hidden.ne[1]; start += 16) {
             const int n = std::min(16, hidden.ne[1] - start);
             auto out = logits.slice(1, start, n);
-            project_columns(hidden.slice(1, start, n), head, out, n, kPolicy, true, work, stream);
+            // Round the exact accumulator directly to the requested
+            // precision. Rounding an FP32 intermediary can change a tie.
+            if (trunk.bf16_logits) {
+                auto scope = work.scope();
+                auto narrow = work.alloc(DType::BF16, {head.n, n});
+                project_columns(hidden.slice(1, start, n), head, narrow, n, kPolicy, true, work, stream);
+                ops::cast_bf16_to_fp32(narrow, out, stream);
+            } else {
+                project_columns(hidden.slice(1, start, n), head, out, n, kPolicy, true, work, stream);
+            }
         }
         return;
     }
     if (head.qtype != QType::BF16) {
         ops::projection_fp32(hidden, head, logits, stream);
+        if (trunk.bf16_logits) { ops::round_bf16_in_place(logits, stream); }
         return;
     }
     // The BF16 head's tensor-core reduction order is fixed at widths
@@ -182,6 +193,7 @@ void vocabulary_logits(const TextTrunk& trunk, const Tensor& hidden, Tensor& log
         auto out = logits.slice(1, start, n);
         ops::projection_fp32(hidden.slice(1, start, n), weights, out, stream);
     }
+    if (trunk.bf16_logits) { ops::round_bf16_in_place(logits, stream); }
 }
 
 TrunkWorkspace trunk_workspace_bytes(const TextTrunk& trunk, int max_columns, int max_context, KvCacheStorage storage) {
@@ -190,7 +202,9 @@ TrunkWorkspace trunk_workspace_bytes(const TextTrunk& trunk, int max_columns, in
     TrunkCall call;
     forward(trunk, max_columns, max_context, storage, {}, call, hidden, plan, experts, {}, nullptr);
     if (trunk.lossless) {
-        (void)plan.alloc_bytes(projection_scratch(trunk.head, std::min(16, max_columns), kPolicy, true));
+        const int n = std::min(16, max_columns);
+        if (trunk.bf16_logits) { (void)plan.alloc(DType::BF16, {trunk.head.n, n}); }
+        (void)plan.alloc_bytes(projection_scratch(trunk.head, n, kPolicy, true));
     }
     return {plan.peak_bytes(), experts.peak_bytes()};
 }

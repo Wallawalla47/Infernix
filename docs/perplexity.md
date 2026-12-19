@@ -11,9 +11,14 @@ The text scoring Engine reads the Tekken tokenizer and the trunk of a
 `MistralLarge5ForCausalLM` artifact. `--weights default` uses the checkpoint's
 scales for MXFP8 and converts eligible unscaled matrices and the head to Q8.
 `--weights served` keeps the unscaled weights and head in BF16. `--weights exact`
-uses the stored BF16 matrices. All three keep the routed MXFP4 experts and
-embedding in pinned host memory (49.53 GB for Nano, plus staging and the RAM
-reserve). They use 16-bit activations and FP32 logits. Exact selects stored
+uses the stored BF16 matrices. The full routed MXFP4 banks and BF16
+embedding use 49.53 GB of pinned RAM plus staging and reserve. With
+limited RAM the Engine can fetch records from the artifact. An optional
+`--expert-stripe FILE` supplies their tails from another drive.
+Ordinary scoring uses 16-bit activations and defaults to FP32 logits.
+For comparisons `--logits-dtype bf16` rounds each head sum to BF16
+before computing the normalization and all token scores. The exact
+routes round the exact head sum directly to BF16. Exact selects stored
 weights only. For experimental lossless text scoring use
 `--lossless --kv-dtype bf16` with `--weights exact` or omit the
 weight selection. This also preserves BF16 values in the KV cache.

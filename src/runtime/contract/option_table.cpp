@@ -37,7 +37,7 @@ constexpr std::array kRules = {
     // These controls have no effect or are refused on Nano's plain text route.
     OptionRule{"--a8-activations", kQwenModels | kInkling, 0, "", nullptr},
     OptionRule{"--ablate", kQwenModels | kInkling, 0, "", nullptr},
-    OptionRule{"--logits-dtype", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--logits-dtype", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
     OptionRule{"--vision", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
     OptionRule{"--vision-offload", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
     OptionRule{"--vision-max-merged", kQwenModels | kInkling | kMistral5, 0, "", nullptr},

@@ -119,7 +119,7 @@ std::string usage_text() {
            "       [--lossless] (Qwen3.5/3.6/3.8, Qwen3.8-Flash-Next, Mistral 5 and Inkling 2: the quality\n"
            "        reference's route, every operation of the model correctly rounded; no fast path,\n"
            "        use --prefill-chunk equal to the context for Qwen. Inkling 2 always scores a\n"
-           "        window in one pass. Mistral 5 allows split text windows with BF16 KV and FP32 logits)\n"
+           "        window in one pass. Mistral 5 allows split text windows with BF16 KV)\n"
            "       [--reference] (the design reference: --lossless with the configuration's declared\n"
            "        steps applied exactly, the activation quantization its artifact permits and\n"
            "        the --kv-dtype's codec; implies --lossless)\n"
@@ -149,7 +149,7 @@ std::string usage_text() {
            "        evaluator that writes a --kl-reference of the same windows)\n"
            "       [--kl-reference <file>] (KL divergence from a --save-top-tokens run of the\n"
            "        same corpus, context and stride, by context length)\n"
-           "       [--expert-stripe <file>] (offloaded experts, Qwen3.8-Flash-Next and Qwen3.5-122B:\n"
+           "       [--expert-stripe <file>] (offloaded Qwen and Mistral 5 experts:\n"
            "        the expert record tails on a second drive, read beside the artifact by the SSD\n"
            "        expert tier)\n"
            "       [--log-level trace|debug|info|warning|error|critical|off]\n";

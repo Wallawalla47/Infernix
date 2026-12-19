@@ -276,8 +276,9 @@ power. Expert MXFP8 applies to the latent input and the post-activation
 values. Products keep the codes and their group scales through the exact
 sum. The SM100 expert path still requires hardware comparison.
 
-- **Matrices.** Decode weights exactly, sum products exactly and round to BF16, except the router and the
-  vocabulary head which return FP32. In an MXFP4 expert unit each signed E2M1 code has the group's
+- **Matrices.** Decode weights exactly, sum products exactly and round to BF16. The router returns FP32.
+  The vocabulary head defaults to FP32. With `--logits-dtype bf16` round the exact logit sum directly
+  to BF16 and widen it exactly for scoring or sampling. In an MXFP4 expert unit each signed E2M1 code has the group's
   power-of-two UE8M0 scale. The lossless path uses all BF16 input bits.
 - **Sparse attention.** Affine query and key LayerNorm use an exact mean rounded to FP32, FP32 centering
   and squaring, exact mean square rounded to FP32, then FP32 epsilon addition, reciprocal square root,

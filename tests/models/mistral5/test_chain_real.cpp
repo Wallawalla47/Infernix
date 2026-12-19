@@ -292,6 +292,7 @@ void test(const char* path) {
     opts.max_context = 128;
     opts.prefill_chunk = 13;
     opts.expert_state_off = true; // exercise cold landings explicitly
+    if (std::getenv("INFERNIX_TEST_MISTRAL5_BF16")) { opts.logits_dtype = LogitsDtype::BF16; }
     opts.kv_capacity = KvCapacityPolicy::automatic();
     opts.context_cache.enabled = false;
     opts.use_cuda_graph = false;

@@ -475,6 +475,7 @@ void test_library() {
             const auto defaults = default_args(serve_table(), LibraryScan{}, nano);
             check(supports_option(serve_table(), nano, "--cpu-rates"), "Nano saved CPU expert rates");
             check(supports_option(serve_table(), nano, "--spec-min-p"), "Nano explicit MTP confidence gate");
+            check(supports_option(serve_table(), nano, "--logits-dtype"), "Nano BF16 logits");
             for (const char* option : {"--expert-ram-mib", "--expert-ram-layout", "--expert-pin-mib", "--expert-stripe"}) {
                 check(supports_option(serve_table(), nano, option), "Nano expert tier options");
             }

@@ -9,6 +9,8 @@ See [CUDA synchronization](cli.md#cuda-synchronization) for the shared `INFERNIX
 
 For [Mistral 5 Nano text generation](cli.md#mistral-5-nano-text-generation),
 use `--kv-capacity auto` and choose `--weights default|served|exact`.
+Nano defaults to FP32 logits. Use `--logits-dtype bf16` for comparison
+with engines that round the vocabulary scores before selection.
 With one lane, INT8 KV, default weights and a bundled Q2 drafter,
 automatic speculation selects one MTP draft. Use `--spec off` for
 plain generation. Other configurations default to plain.

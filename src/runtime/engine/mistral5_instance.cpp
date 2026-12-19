@@ -101,11 +101,14 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft) {
         throw std::invalid_argument("Mistral 5 --lossless requires bf16 KV and --reference accepts bf16 or fp8-blocked "
                                     "KV. Both require no --a16-activations and no speculation");
     }
-    if (o.lossless_noise_seed || o.logits_dtype != LogitsDtype::FP32 ||
+    if (o.logits_dtype != LogitsDtype::FP32 && o.logits_dtype != LogitsDtype::BF16) {
+        throw std::invalid_argument("Mistral 5 requires fp32 or bf16 logits");
+    }
+    if (o.lossless_noise_seed ||
         o.expert_a4_activations || o.a8_activations || o.q8_weights || o.kv_window_cache ||
         !o.fast_path_candidates.empty() || !o.fast_path_exclusions.empty() || o.expert_tail_skip ||
         o.original_int8_prefill_kernel || o.original_nvfp4_prefill_kernel) {
-        throw std::invalid_argument("Mistral 5 requires A16, FP32 logits and --weights default|served|exact");
+        throw std::invalid_argument("Mistral 5 requires A16 and --weights default|served|exact");
     }
     if (!o.lora_path.empty() || !o.loop_adapter_path.empty() || !o.ablate_sidecar_path.empty() ||
         !o.chat_template_path.empty() || o.dynamic_ablation || o.loop_passes || o.loop_default_passes ||
@@ -246,6 +249,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
                                o.lossless, o.mistral5_reference_experts,
                                o.enable_vision ? std::optional(o.vision_offload) : std::nullopt, streamed, probe);
         p.direct.host_reserve_bytes = o.ram_free_bytes;
+        p.bf16_logits = o.logits_dtype == LogitsDtype::BF16;
         if (streamed) { p.expert_stripe = o.expert_stripe_path; }
         return p;
     };
@@ -513,6 +517,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         : o.lossless ? "mistral5-lossless" : "mistral5-a16";
     summary.prefill_chunk = o.prefill_chunk;
     if (o.kv_cache == KvCacheStorage::Fp8Blocked) { summary.prefill_signature += "-fp8-blocked"; }
+    if (plan.bf16_logits) { summary.prefill_signature += "-bf16-logits"; }
     summary.fast_paths_disabled = true;
     summary.request_invariant = true;
     const char* set = probe_name ? conversion.weight_set.c_str()
@@ -520,14 +525,15 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
                     : o.mistral5_weights == Mistral5Weights::Served ? "served (MXFP8 + BF16)" : "exact (BF16)";
     publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
                        "Mistral 5 weights %s, %zu converted matrices, %.2f GiB resident on GPU, "
-                       "%.2f GiB pinned, %s, FP32 logits",
+                       "%.2f GiB pinned, %s, %s logits",
                        set, plan.converted.matrices.size(), weights / 1073741824.0, pinned / 1073741824.0,
                        o.reference ? (o.kv_cache == KvCacheStorage::Fp8Blocked
                                          ? (bf16_experts ? "reference, BF16 expert inputs and FP8-blocked KV"
                                                          : "reference, MXFP8 expert inputs and FP8-blocked KV")
                                          : (bf16_experts ? "reference, BF16 expert inputs and KV"
                                                          : "reference, MXFP8 expert inputs and BF16 KV"))
-                                   : o.lossless ? "lossless, BF16 K and V" : "A16");
+                                   : o.lossless ? "lossless, BF16 K and V" : "A16",
+                       plan.bf16_logits ? "BF16" : "FP32");
     std::uint64_t upload = 0;
     for (const auto& item : plan.converted.matrices) {
         upload += reader.geometry(item.object).bytes + (item.scales.empty() ? 0 : item.geometry.elements / 16);

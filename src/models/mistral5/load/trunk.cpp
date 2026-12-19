@@ -122,6 +122,7 @@ TextTrunk load_trunk(const artifact::Reader& reader, TrunkPlan&& plan, DeviceCon
     if (stop.stop_requested()) { throw std::runtime_error("trunk load cancelled"); }
     TextTrunk trunk;
     trunk.lossless = plan.lossless;
+    trunk.bf16_logits = plan.bf16_logits;
     trunk.config = std::move(plan.config);
     trunk.draft_weight_bytes = plan.draft_weight_bytes;
     trunk.backing = device ? artifact::materialize(reader, std::move(plan.direct), *device)

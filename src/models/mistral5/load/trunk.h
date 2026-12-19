@@ -23,6 +23,7 @@ struct LayerBinding {
 
 struct TrunkPlan {
     bool lossless = false;
+    bool bf16_logits = false;
     bool stream_experts = false;
     std::filesystem::path expert_stripe;
     std::optional<Mistral5ReferenceExperts> reference;
@@ -55,6 +56,7 @@ struct LayerParameters {
 // No Program state or residency tables are shared between executions.
 struct TextTrunk {
     bool lossless = false;
+    bool bf16_logits = false;
     TextConfig config;
     artifact::MaterializedArtifact backing;
     std::optional<runtime::expert_offload::ExpertStore> expert_store;
