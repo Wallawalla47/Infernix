@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/layout.h"
+#include "infernix/ops/bf16_p12.h"
 #include "infernix/ops/linear.h"
 #include "infernix/ops/lossless_linear.h"
 #include "infernix/ops/mxfp8_activation.h"
@@ -11,6 +12,27 @@
 
 namespace infernix::models::mistral5 {
 
+// A packed BF16 matrix serves short calls directly, 16 columns a
+// pass. Past this width, and where the prompt path asks for its one
+// reduction order, the call decodes it and runs the BF16 route.
+inline constexpr int kPackedColumns = 48;
+
+inline bool decodes_rows(const Weight& weight, int columns, ops::LinearPolicy policy) {
+    return weight.qtype == QType::BF16_P12 && (columns > kPackedColumns || policy == ops::LinearPolicy::A16Only);
+}
+
+inline Weight decoded_weight(const Weight& packed, const Tensor& rows) {
+    Weight w;
+    w.qtype = QType::BF16;
+    w.payload = w.qdata = rows.data;
+    w.payload_bytes = rows.bytes();
+    w.shape[0] = w.padded_shape[0] = w.n = packed.n;
+    w.shape[1] = w.padded_shape[1] = w.k = packed.k;
+    w.ndim = 2;
+    w.layout = QuantLayout::Contiguous;
+    return w;
+}
+
 // Whole dense projections share the same scratch lifetime in the
 // planner and at execution, including a lossless BF16 weight scan.
 inline std::size_t projection_scratch(const Weight& weight, int columns, ops::LinearPolicy policy, bool lossless,
@@ -19,6 +41,13 @@ inline std::size_t projection_scratch(const Weight& weight, int columns, ops::Li
         WorkspaceLayoutBuilder layout;
         (void)layout.alloc(DType::FP8_E4M3FN, {weight.k, columns});
         (void)layout.alloc(DType::U8, {weight.k / 32, columns});
+        return layout.peak_bytes();
+    }
+    if (decodes_rows(weight, columns, policy)) {
+        WorkspaceLayoutBuilder layout;
+        (void)layout.alloc(DType::BF16, {weight.k, weight.n});
+        const auto bytes = ops::linear_workspace_capacity_bytes(QType::BF16, weight.n, weight.k, policy, 1, columns);
+        if (bytes) { (void)layout.alloc_bytes(bytes); }
         return layout.peak_bytes();
     }
     return lossless ? ops::lossless_linear_workspace_bytes(weight, weight.n, columns)
@@ -38,6 +67,10 @@ void project_columns(const Tensor& input, const Weight& weight, Tensor& output, 
             else { ops::mxfp8_product(codes, scales, weight, output, stream); }
         } else if (lossless) {
             ops::lossless_linear(input, weight, 0, weight.n, output, 0, work, stream);
+        } else if (decodes_rows(weight, columns, policy)) {
+            auto rows = work.alloc(DType::BF16, {weight.k, weight.n});
+            ops::bf16_p12_decode(weight, rows, stream);
+            ops::linear(input, decoded_weight(weight, rows), output, policy, work, stream);
         } else {
             ops::linear(input, weight, output, policy, work, stream);
         }

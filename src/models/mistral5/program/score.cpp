@@ -271,7 +271,7 @@ MemorySummary Program::memory_summary() const {
     m.cuda_graph_allowance_bytes = graph_allowance_;
     m.cuda_graph_measured_bytes = graph_bytes_;
     const auto weights = model_.backing.stats().device_capacity_bytes + model_.converted.storage.bytes +
-                         model_.constants.bytes;
+                         model_.packed.storage.bytes + model_.constants.bytes;
     m.weights = {weights, weights, weights};
     m.adapter_bytes = model_.adapter_bytes();
     m.sequence = {plan_.state.bytes, plan_.state.bytes, plan_.state.bytes};

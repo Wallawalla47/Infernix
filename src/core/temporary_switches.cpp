@@ -28,6 +28,9 @@ constexpr Registration kSwitches[] = {
     {"INFERNIX_TMP_MISTRAL5_DRAFT_FRAMES", Scope::Mistral5, Kind::Value, "2026-12-19"},
     // §16.9. Next-layer cache warm during host expert waits, in MiB.
     {"INFERNIX_TMP_MISTRAL5_L2_MIB", Scope::Mistral5, Kind::Value, "2026-12-19"},
+    // §9.9. =0 leaves the GDP input matrices as stored BF16 rows
+    // (models/mistral5/load/trunk.cpp). Same bits.
+    {"INFERNIX_TMP_MISTRAL5_P12", Scope::Mistral5, Kind::Value, "2026-12-19"},
     // Groupwise Q4/Q5/Q6 sliced-K kernels (ops/linear/common/sliced_k_route.cpp): a forced <rows>x<stages>
     // shape of the one-wave pipelined kernel. Same bits.
     {"INFERNIX_TMP_GW_SHAPE", Scope::Qwen3_5, Kind::Value, "2026-10-25"},

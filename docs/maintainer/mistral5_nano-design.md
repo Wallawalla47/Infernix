@@ -6551,10 +6551,66 @@ the code before it the cases fail (an unregistered profile).
     It moves the mean from .013 to .036. INT8 KV moves it by .0001
     and neither prompt path raises it. On stored weights Nano is
     within llama.cpp's own range, with the served set it is not.
-    These weights are the ones Mistral's server runs, and §14.4's
-    28,626 positions give them a target NLL .002 lower than
-    lossless, so the distance is a difference from the stored BF16
-    model and no measured loss (SQ1 stays open).
+    These weights are the ones Mistral's server runs.
+    **Corrected the same evening:** this paragraph first said that
+    §14.4's 28,626 positions put their target NLL .002 below
+    lossless. Those positions are scored against `main0.ref` and
+    `served-a.ref`, which are Mistral's own 8-bit setup (MXFP8
+    weights, activations and expert inputs). They say nothing about
+    the exact model. An exact reference on the same windows is the
+    next run.
+  - Noise. One-ULP noise on the operations of a single group of
+    that 8-bit reference, window 24, mean KL from it: experts .489,
+    attention .504, recurrence .504, linear .506, elementwise .528,
+    all groups with another seed .543. The INT8 default route is at
+    .487 there. The window which fails §14.4's gate is at its noise
+    floor, so no kernel's precision can lower it.
+
+- **Built (2026-12-19, Claude)** — GDP input matrices in `bf16_p12`,
+  §12's fourth trial and §9.9's claim. With `served` and `exact`
+  weights on the native routes, the 32 parents [18432, 3072] are
+  packed at load and their BF16 rows freed before KV and expert
+  frames are sized. Calls up to 48 columns read the packed rows.
+  Wider ones, and every call of `bf16-prompt-mma`, decode the matrix
+  into workspace and run the BF16 routes. Files
+  `src/models/mistral5/{load/trunk.{h,cpp},execution/{projection.h,
+  gdp.cpp},program/score.cpp}`, `include/infernix/ops/bf16_p12.h`,
+  `src/ops/linear/bf16_p12/bf16_p12_linear.cu`,
+  `src/runtime/engine/mistral5_instance.cpp`.
+  `INFERNIX_TMP_MISTRAL5_P12=0` keeps the stored rows for an A/B.
+  - Sweep on the real matrices (`infernix_bf16_p12_sweep --nano`,
+    cold L2 graph medians, µs, stored / packed). GDP input: T=1–3
+    66.1 / 51.8, 4 66.7 / 53.7, 5 68.2 / 62.1, 7 68.2 / 64.1, 8 68.2 /
+    74.9, 9 70.2 / 76.5, 16 78.5 / 86.7, 17 98.9 / 137.8, 128 408 /
+    677, 4096 11942 / 22461. No output bit changes at any width.
+    12.015 bits a weight, 133 escapes a million. Vocabulary head:
+    T=1–8 889 / 679, 17 1783 / 699, 65 4455 / 1682, outputs differ by
+    up to 1.1e-6 (another reduction order). GDP output and latent
+    matrices are level or slower packed and stay as stored.
+  - Bits, full model, served. Packed and stored rows give the same
+    logits on four histories of 128. Packed K0 and K1 generation
+    equals scoring on all of them. With both prompt paths, chunks
+    128 to 4096 agree on 1,572,864 logits.
+  - Engine, K3, INT8, two processes a side, the same tokens and
+    accepted drafts. 6866 → 7107 frames, workspace +86.5 MiB.
+    Change against stored rows with 6 CPU workers, per process:
+
+    | Case | Packed, TTFT | Packed, total | Packed and 16 workers, total |
+    | --- | --- | --- | --- |
+    | conv | **+4.5% / +3.8%** | −4.1% / −5.4% | −4.3% / −4.7% |
+    | struct | −19.8% / −19.1% | −6.8% / −7.6% | −10.9% / −10.7% |
+    | code | −13.5% / −11.4% | −7.0% / −8.3% | −8.6% / −7.2% |
+    | zh | −0.5% / −6.0% | −4.0% / −3.5% | −4.4% / −5.2% |
+    | pp4096 | −2.3% / −2.2% | −2.3% / −2.1% | −2.4% / −2.1% |
+
+    Total time was lower in 30 of 30 repeats, decode 3.4 to 7.0%
+    faster. The conv first token is 1.6 ms later, the cost of the
+    packed rows at 39 columns.
+  - CPU team, stored rows, against 8 workers: 6 workers +1.9% total on
+    struct in both orders and level on conv, 12 level, 16 −1.2% on
+    struct and level on conv. Six is the present default.
+  - Open: the head, whose packed form would change the last bits of
+    every logit and save another 400 MB.
 
 ## 10. Census (provisional, decode T = 1 unless noted) and per-op targets
 

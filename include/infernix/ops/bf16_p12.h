@@ -1,5 +1,8 @@
 #pragma once
 
+#include "core/tensor.h"
+#include "core/weight.h"
+
 #include <cuda_runtime.h>
 
 #include <cstddef>
@@ -31,6 +34,9 @@ void bf16_p12_count(const void* bf16, std::int32_t n, std::int32_t k, void* scra
 // (256-byte aligned, of bf16_p12_geometry(n, k, escapes).bytes). Enqueued on `stream`.
 void bf16_p12_pack(const void* bf16, std::int32_t n, std::int32_t k, std::uint64_t escapes, void* scratch, void* dst,
                    cudaStream_t stream);
+
+// Decodes a packed matrix into contiguous BF16 rows [k, n], bit for bit. Enqueued on `stream`.
+void bf16_p12_decode(const Weight& weight, Tensor& rows, cudaStream_t stream);
 
 // Whether ops::linear registers tuned routes for a packed [n, k] matrix (every other shape runs the packed skinny
 // GEMV, 16 columns a pass): a loader packs only such matrices.

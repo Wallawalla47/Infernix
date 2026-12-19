@@ -398,8 +398,8 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     plan.direct.later_pinned_bytes += channel;
     const auto headroom = expert_offload::display_headroom(vram.display, false, o.vram_headroom_bytes);
     const auto arch = std::string(models::architecture_name(models::Architecture::Mistral5));
-    const auto allocations = std::array<std::uint64_t, 7>{plan.direct.device_capacity_bytes, plan.converted.bytes,
-        plan.constant_bytes(), plan.lora.bytes, plan.cut_bytes(), assist ? sizeof(std::uint32_t) : 0,
+    const auto allocations = std::array<std::uint64_t, 8>{plan.direct.device_capacity_bytes, plan.converted.bytes,
+        plan.packed_bytes, plan.constant_bytes(), plan.lora.bytes, plan.cut_bytes(), assist ? sizeof(std::uint32_t) : 0,
         streamed ? sizeof(std::uint32_t) : 0};
     const auto required = planned_start_device_bytes(allocations);
     const auto free = free_device_bytes(vram);

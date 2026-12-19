@@ -26,7 +26,8 @@ void mixer(const GdpOperands& p, int n, const Tensor& x, const GdpState& initial
     const auto stream = device.stream;
     if (n < 1 || p.input.n != 18432 || p.input.k != 3072 || p.gates.n != 96 || p.gates.k != 3072 ||
         p.output.n != 3072 || p.output.k != 1536 || p.gates.qtype != QType::BF16 ||
-        (p.input.qtype != QType::BF16 && p.input.qtype != QType::Q8_G32_FP16)) {
+        (p.input.qtype != QType::BF16 && p.input.qtype != QType::Q8_G32_FP16 &&
+         (p.lossless || p.input.qtype != QType::BF16_P12))) {
         throw std::invalid_argument("Mistral 5 GDP projection shape or format");
     }
     if (p.lossless && records) { throw std::invalid_argument("lossless GDP requires direct state updates"); }

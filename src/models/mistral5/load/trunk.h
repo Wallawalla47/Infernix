@@ -5,6 +5,7 @@
 #include "models/mistral5/load/latent.h"
 #include "models/mistral5/load/lora.h"
 #include "models/ablate/parameters.h"
+#include "models/bf16_packing.h"
 #include "models/mistral5/load/mtp.h"
 #include "models/mistral5/load/sparse_mqa.h"
 #include "models/mistral5/load/vision.h"
@@ -36,6 +37,9 @@ struct TrunkPlan {
     TextConfig config;
     artifact::MaterializationPlan direct;
     LoadMatrixPlan converted;
+    // BF16 matrices packed after the load, and a bound on their bytes.
+    std::vector<artifact::ObjectHandle> packed_objects;
+    std::uint64_t packed_bytes = 0;
     LoraBinding lora;
     std::optional<AblateSidecarBinding> ablate;
 
@@ -73,6 +77,7 @@ struct TextTrunk {
     std::shared_ptr<const text::Tokenizer> tokenizer;
     std::optional<runtime::expert_offload::ExpertStore> expert_store;
     LoadedMatrices converted;
+    PackedWeights packed;
     LoraParameters lora;
     std::optional<AblateParameters> ablate;
     std::optional<artifact::AblateSidecar::Gate> gate;
@@ -94,7 +99,8 @@ struct TextTrunk {
     const std::uint16_t* expert_activation = nullptr;
 
     [[nodiscard]] std::uint64_t device_weight_bytes() const noexcept {
-        return backing.stats().device_capacity_bytes + converted.storage.bytes + constants.bytes + adapter_bytes();
+        return backing.stats().device_capacity_bytes + converted.storage.bytes + packed.storage.bytes + constants.bytes +
+               adapter_bytes();
     }
 
     [[nodiscard]] std::uint64_t pinned_weights() const {

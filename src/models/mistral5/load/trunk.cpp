@@ -1,6 +1,7 @@
 #include "models/mistral5/load/trunk.h"
 
 #include "artifact/views.h"
+#include "core/temporary_switches.h"
 #include "infernix/ops/vision_rope.h"
 #include "ops/offloaded_sparse_moe/cpu/mxfp4_expert.h"
 
@@ -41,7 +42,7 @@ std::size_t TrunkPlan::constant_bytes() const {
 }
 
 std::size_t TrunkPlan::device_bytes() const {
-    return direct.device_capacity_bytes + converted.bytes + constant_bytes() + lora.bytes + cut_bytes();
+    return direct.device_capacity_bytes + converted.bytes + packed_bytes + constant_bytes() + lora.bytes + cut_bytes();
 }
 
 TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions options) {
@@ -121,6 +122,18 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions
             }
         }
     }
+    // Lossless 12-bit rows for the GDP input matrices. Their reader
+    // takes both forms. The stored rows leave the device before the KV
+    // pages and expert frames are allocated.
+    if (!lossless && set != WeightSet::Default && temporary_switches::integer("INFERNIX_TMP_MISTRAL5_P12", 1, 0, 1)) {
+        for (const auto& layer : plan.layers) {
+            const auto* gdp = std::get_if<GdpBinding>(&layer.mixer);
+            if (!gdp) { continue; }
+            binder.mark_device_transient(gdp->input);
+            plan.packed_objects.push_back(gdp->input);
+            plan.packed_bytes += packed_estimate(reader.geometry(gdp->input));
+        }
+    }
     plan.direct = std::move(binder).finish();
     if (draft) {
         std::vector<bool> selected(plan.direct.object_count);
@@ -151,6 +164,28 @@ TextTrunk load_trunk(const artifact::Reader& reader, TrunkPlan&& plan, DeviceCon
     trunk.converted = load_matrices(reader, plan.converted, device, stop);
     if (device && !plan.converted.matrices.empty()) {
         trunk.conversion_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    }
+    if (device) { trunk.packed = pack_bf16_objects(trunk.backing, plan.packed_objects, {}, *device); }
+    for (const auto object : plan.packed_objects) {
+        const auto& stored = trunk.backing.device_parent(object);
+        WeightParent parent;
+        if (device) {
+            parent = *trunk.packed.replaced.at(&stored);
+        } else {
+            // Geometry only. The addresses are never read.
+            const auto& g = stored.geometry;
+            parent.geometry = bf16_p12_geometry(g.shape[0], g.shape[1], g.elements / 1024);
+            parent.data = stored.data;
+            parent.device = stored.device;
+        }
+        trunk.converted.parents.emplace(object.index, parent);
+    }
+    if (device && !plan.packed_objects.empty()) {
+        if (trunk.packed.storage.bytes > plan.packed_bytes) {
+            throw artifact::ArtifactError("packed GDP matrices exceed their planned device bytes");
+        }
+        trunk.packed.replaced.clear();
+        trunk.backing.release_transient();
     }
     const auto constants_size = plan.constants.size() * sizeof(GdpConstants);
     if (device) {
