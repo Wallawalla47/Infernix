@@ -2214,6 +2214,18 @@ form, and `gdn_replay_fold`'s GDP geometry).
     `git diff --cached --check` passed. Rebuild after
     removing the trial guard still due.
 
+- **Built (2026-12-19, Codex)** — Post-switch verification of
+  `c1a12b284` with the §9.9 `7b513e7ba` Windows RTX 5090
+  build. Same files and same
+  `infernix_mistral5_prefill_real_test.exe` command and test
+  variables as above. No verification trial switch. Both
+  `52a029173` experimental overrides unset. Eager and graphs
+  passed again, 560/560 eager and 56/56 captured calls took
+  the fork with 12 MiB of graph usage for K3. K0/K1/K3 agreed
+  on the 2047 and 4096 forced histories and 31 greedy tokens,
+  with K1 6/23 and K3 7/63 acceptance. No new mutations.
+  The tight-workspace fallback has no dedicated K3 check yet.
+
 - **Built (2026-12-18, Codex)** — `b551fcde1`, claim
   `87d0c20d3`, benchmark `e66712fb6`. Shared split and contiguous
   BF16-output column-invariant path in
@@ -3267,6 +3279,33 @@ the code before it the cases fail (an unregistered profile).
   within each width. Require lower median TTFT in both
   process orders, check hits and individual regressions,
   and leave shorter calls unchanged.
+
+- **Built (2026-12-19, Codex)** — Whole-model MXFP4
+  comparison of `52a029173`. Same Windows RTX 5090 build
+  and K3 `infernix_bench.exe` commands as the GDP comparison
+  in §9.2, 4K/16K exact prompt IDs, matching chunk and
+  `--fast-path bf16-prompt-mma`. GDP block trial unset.
+  Mutated `INFERNIX_TMP_MISTRAL5_MX_TILES` 0/4/4/0, one
+  warmup and three repetitions per process. Python 3.11
+  `-B -c` compared JSON profile metadata, matching hits
+  and routing counts. Medians (control → four tiles).
+
+  | Prompt | TTFT ms forward | Reverse | Prefill tok/s forward | Reverse |
+  | --- | --- | --- | --- | --- |
+  | 4096 | 1433.25 → 1496.16 | 1440.50 → 1468.44 | 2864.48 → 2744.15 | 2851.05 → 2795.73 |
+  | 16384 | 4008.86 → 3726.46 | 3975.54 → 3705.49 | 4091.68 → 4402.19 | 4126.47 → 4427.12 |
+
+  TTFT higher in all six 4096 pairs (+0.99–4.39%).
+  Lower at 16384 on all six (−6.43 to −7.84%). No
+  automatic selection from resident timings. No new
+  fault injection. At 16384 repeated `nsys profile` with
+  §16.9 flags and Python SQLite analysis, same warning
+  about CPU switches. Against §16.9's prior four-warp
+  trace, span 4010.08 → 3676.94 ms. Expert tiles 2050.30
+  → 1604.91, staging 1430.84 → 1330.25, overlap of
+  the two 1265 → 1054. Exposed transfers/waits increased
+  80.16 → 161.32 ms. No claim that this explains the
+  4096 regression. Check those traces separately.
 
 - **Built (2026-12-19, Codex)** — `020539117`, claim
   `833855f5f`, `src/core/temporary_switches.cpp` and
