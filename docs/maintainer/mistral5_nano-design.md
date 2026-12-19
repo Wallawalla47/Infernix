@@ -6404,6 +6404,27 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
     pending. Links, table widths and `git diff --cached --check`
     passed.
 
+- **Built (2026-12-19, Codex)** — `c83cadb4c`.
+  `tools/bench/mistral5_drafting.py`,
+  `tests/models/mistral5/test_acceptance.py`, `bench/README.md`.
+  Added `--sampled-abba K` to compare screened greedy and
+  sampled proposals under the same sampled target and fresh
+  calibrated starts. Verify the selected head and sampler.
+  Pair by prompt, phase and input length. Report changed IDs
+  and finish reasons. Use per-interval costs for pairwise
+  decode comparisons and total intervals over total seconds
+  for pooled rates.
+  - Windows Python 3.11.15 CPU, GPU hidden. `python -B -m
+    py_compile` on both Python files, `python -B -m
+    tools.bench.mistral5_drafting --help` and `python -B -m
+    pytest -p no:cacheprovider -q tests/models/mistral5/test_acceptance.py
+    --tb=short` passed (three tests, 13 subtests). Shortening
+    a response improved wall time but correctly worsened its
+    decode cost in the fixture. A changed input length was
+    rejected. Updated three §16 rows. Live timing and IQS
+    checks pending. Links, tables and `git diff --cached --check`
+    passed.
+
 - **Claimed (2026-12-19, Codex)** — Real MTP verification
   for IQS teacher-forced decode. A single allowed token with
   requested logit observations is a known draw. Compare these
@@ -9602,7 +9623,7 @@ Tests taken from bugs other engines found on related Ops:
 | `--a8-activations` | yes (the checkpoint specifies A8) | 8-bit routes | Build per §9.0 | `a8`; KLD | Opt-in MXFP8 on checkpoint-scaled projections and routed experts, GPU misses. Faster long prefill, slower decode and higher mean KL on the screen (§§9.0, 14.4). No default promotion |
 | `--expert-a4-activations` | if the MXFP4 wrapper passes ptxas | W4A4 prompt experts | Build | KLD; real test | Explicit prompt path built. Op and eager/captured full-model checks passed (§9.8). Approximate, quality and timing trials open |
 | `--q8-weights` (Inkling's opt-in) | superseded by `--weights` | refused with a message naming `--weights` | N/A | refusal | Refused by option matrix (§14.1) |
-| `--fast-path` / `--no-fast-path` | yes | registry rows at hidden 3,072 | Instantiate | `fast_paths` CPU test | Pending |
+| `--fast-path` / `--no-fast-path` | yes | registry rows at hidden 3,072 | Instantiate | `fast_paths` CPU test | Explicit target screen and sampled MTP candidates (§§9.9, 12). Exclusions and automatic qualification still open |
 | `--logits-dtype` | yes | as other families | Instantiate | real test | FP32 and BF16 including exact head ties and drafted generation tested (§14.1) |
 | `--no-head-screens` | yes | as other families | Instantiate | `head_screen` | Disables the proposal copy. Verified planned bytes, confidence-cut bypass and sampled output IDs (§9.9). Target candidate open |
 | `--rope-yarn-factor` | NoPE | refused | N/A (architecture) | refusal | Pending |
@@ -9613,12 +9634,12 @@ Tests taken from bugs other engines found on related Ops:
 |---|---|---|---|---|---|
 | MTP chains, calibrated lengths | yes | drafted output equals plain output under Gumbel-max | Instantiate | `mtp` | Plain token and finish equivalence across sampled and greedy cases (§12). Wider qualification pending |
 | `--draft-tokens auto` | yes, 1-7 measured | calibrated | Instantiate | timing | K1 on C1 INT8 served and D4 with bundled Q2. Other profiles and depths remain open (§12) |
-| `--spec-min-p`, sampled drafts | yes | verify the actual proposal law on target ids (§12) | Instantiate | `speculative_sampling`, `specdist` and shortlist edge cases | Single-request confidence cut and sampled targets verified (§12). Sampled proposal law still pending |
+| `--spec-min-p`, sampled drafts | yes | verify the actual proposal law on target ids (§12) | Instantiate | `speculative_sampling`, `specdist` and shortlist edge cases | Single-row confidence cut, mapped proposal laws, bounded and full-target rejection checked (§12). Distribution and speed trials pending |
 | `mtp-rows` | yes | rows identity | Instantiate | rows identity, timing | Pending |
 | MTP trees | yes (engine has them on Qwen3.5) | greedy identity | Build | tree greedy identity | Pending |
 | N-gram copies, `--ngram-tree-nodes` | yes | as other families | Reuse | `ngram_tree` | Pending |
 | Proposal head, 2-bit screens, `--lm-head-draft` | yes, stored in the artifact | low-bit by default | Instantiate at 3,072 | `head_screen` | Indexed Q4 explicit and automatic K1 checked (§9.12). Stored proposal screen checked through C8, sampled C1 timings in §9.9. Target gate open |
-| MTP drafting weights (Q8 projections and Q2 experts to start) | yes | the fastest end to end in the pre-upload trial; a smaller form wins within noise | Instantiate the Q8 GEMVs and Q2 expert kernels at the MTP shapes (ReLU², latent 768/4096), and the trial's other candidate kernels (NVFP4 and Q4 linear, Q4 and MXFP4 experts) | Stage 1 acceptance and Stage 2 tok/s (§9.12), equality and distribution checks (§12) | Q8/Q2 full-model trial passed. Format sweep pending (§9.12) |
+| MTP drafting weights (Q8 projections and Q2 experts to start) | yes | the fastest end to end in the pre-upload trial; a smaller form wins within noise | Instantiate the Q8 GEMVs and Q2 expert kernels at the MTP shapes (ReLU², latent 768/4096), and the trial's other candidate kernels (NVFP4 and Q4 linear, Q4 and MXFP4 experts) | Stage 1 acceptance and Stage 2 tok/s (§9.12), equality and distribution checks (§12) | Original BF16/MXFP4 control K0–7 at 4096 frames and initial Q8/Q2 checks passed. Matched sweep and Stage 2 open (§9.12) |
 | `--spec auto` | MTP | picks MTP | Instantiate | – | Automatic K1 in the measured INT8 profile, plain elsewhere (§6.1) |
 | DFlash, DFlash2, DSpark, DSpine | no drafter published (searched 2026-12-17) | refused until one is released; then a `--draft-model` companion | N/A now (input; O10) | refusal | Pending |
 | `--draft-model` companion loading | for a drafter released later | the companion path Flash-Next uses | Build when a drafter exists | companion test | – |
