@@ -50,7 +50,7 @@ std::vector<std::uint32_t> capture(Engine& engine, const std::vector<TokenId>& i
     return words;
 }
 
-void wide_test(const char* path, const char* corpus, bool draft) {
+void wide_test(const char* path, const char* corpus, bool draft, Mistral5Weights weights) {
     std::ifstream input(corpus);
     std::vector<TokenId> ids(16384);
     for (auto& id : ids) {
@@ -59,7 +59,7 @@ void wide_test(const char* path, const char* corpus, bool draft) {
     EngineOptions opts;
     opts.artifact_path = path;
     opts.max_context = 16388;
-    opts.mistral5_weights = Mistral5Weights::Default; // explicit D4 wide profile
+    opts.mistral5_weights = weights;
     opts.expert_state_off = true;
     opts.kv_cache = KvCacheStorage::Int8Group64;
     opts.kv_capacity = KvCapacityPolicy::automatic();
@@ -78,6 +78,9 @@ void wide_test(const char* path, const char* corpus, bool draft) {
     invalid.prefill_chunk = 16385;
     reject(invalid);
     invalid.prefill_chunk = 8192;
+    invalid.mistral5_weights = Mistral5Weights::Exact;
+    reject(invalid);
+    invalid.mistral5_weights = weights;
     invalid.max_concurrency = 2;
     invalid.speculative = {};
     reject(invalid);
@@ -330,7 +333,9 @@ int main() {
         if (std::getenv("INFERNIX_TEST_MISTRAL5_GRAPHS")) {
             graph_test(path, corpus);
         } else if (const auto* mode = std::getenv("INFERNIX_TEST_MISTRAL5_WIDE")) {
-            wide_test(path, corpus, *mode == '1');
+            const auto weights = std::getenv("INFERNIX_TEST_MISTRAL5_WIDE_SERVED")
+                                     ? Mistral5Weights::Served : Mistral5Weights::Default;
+            wide_test(path, corpus, *mode == '1', weights);
         } else {
             test(path, corpus);
         }

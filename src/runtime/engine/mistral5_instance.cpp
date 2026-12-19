@@ -178,8 +178,8 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     if (o.prefill_chunk > m::kMaxPrefillChunk) { throw std::invalid_argument("Mistral 5 chunk exceeds 16384"); }
     if (o.prefill_chunk > 4096 && (scoring || o.max_concurrency != 1 || o.lossless ||
                                   o.kv_cache != KvCacheStorage::Int8Group64 ||
-                                  o.mistral5_weights != Mistral5Weights::Default)) {
-        throw std::invalid_argument("Mistral 5 chunks above 4096 require single-lane default weights and INT8 KV");
+                                  o.mistral5_weights == Mistral5Weights::Exact)) {
+        throw std::invalid_argument("Mistral 5 chunks above 4096 require single-lane served or default weights and INT8 KV");
     }
     o.prefill_chunk = std::min(o.max_context, o.prefill_chunk);
     if (scoring && (o.max_concurrency > 1 || o.enable_vision || !o.context_cache.hybrid.persistent_file.empty() ||
