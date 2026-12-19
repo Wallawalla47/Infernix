@@ -4020,6 +4020,35 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
     long-prompt result from this attempt. `git diff --cached
     --check`, links and table widths passed.
 
+- **Built (2026-12-19, Codex)** — `dc565f913` removes the
+  `10162b907` switch, split stream and prompt overlap from
+  `src/core/temporary_switches.cpp`, `src/models/mistral5/program/
+  {program.h,experts.cpp,generation.cpp}`. Keep the single helper
+  stream for served weights with CPU assist and full RAM banks at
+  C1 INT8 K0/1. Release resources after graph destruction. Other
+  profiles keep serial staging.
+  - §6.1 fallback build on the same RTX 5090 Windows MSVC CUDA
+    13.4 machine. Rerun §11's Python 3.11 `measure(serve,full,
+    folder,k,seeded=True,sampled=True)` for K1 then K0, no
+    explicit weights. `compare(serial,rows,same_depth=True)`
+    vs explicit served `stage-01/serial` passed all 32 token
+    sequences and finishes, K1 376/565 per pass. Same 1920
+    intervals and options per depth. Same CPU team size. Rerun
+    had OMP, MKL and OpenBLAS thread limits set to 1 after the
+    converter test. Startups and one-time calibration included.
+  - K0/K1 server ready 13.82/14.43 s, ready plus request
+    walls 34.43/33.75 s (+.07/+1.20 s), first TTFT
+    471.44/504.08 ms. Mean TTFT 359.10/378.93 ms, prefill
+    406.88/385.56 tok/s, decode 129.76/145.37 vs serial
+    127.91/144.06. Faster counts of 16 (worst change) TTFT
+    4/0 (+1.08/+2.93%), prefill 5/0 (−1.06/−2.85%),
+    decode 15/14 (−3.43/−3.01%), request wall 14/9
+    (+2.12/+1.64%). Retain for warm decode. The separate
+    startup and prompt regressions are unresolved. No causal
+    attribution to the decode-only change. No new source
+    mutation or other traffic claims. Links, table widths and
+    `git diff --cached --check` passed.
+
 - **Built (2026-12-18, Codex)** — `71821410a`, `26324e699`, claim `728008222`.
   Startup target CUDA Graphs in
   `src/models/mistral5/{sources.cmake,program/{graphs.cpp,program.h,generation.cpp,score.cpp,lanes.cpp}}`,
