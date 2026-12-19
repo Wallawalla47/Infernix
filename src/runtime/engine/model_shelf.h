@@ -1,20 +1,21 @@
 #pragma once
 
 // What an EngineHost keeps of a model between the Engines started on it (EngineHost, include/infernix/engine.h): the
-// last Inkling 2, Qwen3.5-family or Qwen4 Model a start on the host loaded, its weights in device memory, for the next
+// last Inkling 2, Qwen3.5-family, Qwen4 or Mistral 5 Model on the host, its weights in device memory, for the next
 // start whose weights would be the same (ModelKey). That start takes the Model instead of reading and uploading the
 // artifact again; it builds its own Parameters, Program and frontend as without the host. Inkling 2 and Qwen3.5 starts
 // bind their own --lora and --ablate (host data read at load: the device weights are the same for every adapter); a
 // Qwen4 Model holds its sidecar, so its key keeps --ablate. A Model is kept by one start at a time: a start takes it,
 // and its Engine gives it back when it ends, after its Program. A start whose key differs frees the kept Model before
 // it reads the device's free memory (VRAM holds one model), as every start on the host of another architecture does.
-// A Qwen4 start decides the experts' placement (models::LoadOptions::stream_experts) from the free memory, so it plans
+// Qwen4 and Nano decide the experts' placement (models::LoadOptions::stream_experts) from free memory. The start plans
 // with the matching kept Model's memory counted as free and takes the Model only if the plan chose the same placement
-// (take_qwen4): its plan, and so its expert cache and RAM tier, are a fresh start's. The credit is backed by a lease
-// (lease_qwen4) held from the first reading to the take: the Model stays allocated meanwhile, so no live reading counts
+// (take_qwen4 or take_mistral5). Its expert cache and RAM tier are a fresh start's. A lease backs the credit
+// from the first reading to the take. The Model stays allocated meanwhile, so no live reading counts
 // it twice, and a release (EngineHost::release) or another start's key that would free it waits for the lease's end.
 
 #include "artifact/reader.h"
+#include "core/vram_budget.h"
 #include "infernix/types.h"
 #include "models/registry.h"
 #include "models/load_options.h"
@@ -30,6 +31,9 @@
 #include <utility>
 #include <vector>
 
+namespace infernix::models::mistral5 {
+struct TextTrunk;
+}
 namespace infernix::models::inkling2 {
 class Model;
 }
@@ -63,6 +67,9 @@ struct ModelKey {
     // the file's size and time is still another adapter (candidates RX-314).
     std::string lora_config_sha256;
     models::LoadOptions load;
+    Mistral5Weights nano_weights = Mistral5Weights::Automatic;
+    std::optional<Mistral5ReferenceExperts> nano_experts;
+    LogitsDtype nano_logits = LogitsDtype::FP32;
     bool operator==(const ModelKey&) const = default;
 };
 // A kept key moves into the shelf without allocating (ShelfGiveBack).
@@ -99,9 +106,11 @@ struct KeptMemory {
     std::uint64_t device_bytes = 0; // its weights' device memory
     std::uint64_t host_bytes   = 0; // its host objects (pinned and retained)
     std::uint64_t pinned_bytes = 0; // of host_bytes, page-locked
+
+    [[nodiscard]] VramSnapshot credit(VramSnapshot reading) const noexcept;
 };
 
-// Who holds the kept Model for a plan (ModelShelf::lease_qwen4), apart from the Models. Called under the shelf's mutex.
+// Who holds the kept Model for a plan (ModelShelf::lease_offloaded). Called under the shelf's mutex.
 class LeaseGate {
 public:
     // A new lease's id, or 0 when one is held.
@@ -133,7 +142,7 @@ private:
 
 class ModelShelf {
 public:
-    // A Qwen4 start's hold on the kept Model from before its first memory reading until it takes the Model (or ends):
+    // An offloaded start's hold on the kept Model before its first memory reading until it takes the Model (or ends):
     // the Model stays allocated, so the memory `memory()` credits is in every reading the start takes, once. Empty
     // (memory() zero) when no Model matched or another start holds the shelf.
     class Lease {
@@ -172,19 +181,21 @@ public:
     // is freed first (when a lease holds it, at the lease's end).
     [[nodiscard]] std::unique_ptr<models::inkling2::Model> take_inkling2(const ModelKey& key);
     [[nodiscard]] std::unique_ptr<models::qwen3_5::Model> take_qwen3_5(const ModelKey& key);
-    // A Qwen4 start before it reads the free memory: the lease on the kept Qwen4 Model when its key is `key` but for the
+    // Before reading free memory take a lease on the kept Qwen4 or Nano Model when its key is `key` but for the
     // experts' placement, which the start decides after (the Model stays kept); otherwise an empty lease, and a kept
-    // Model of another key is freed first. The lease must outlive the start's measurements and end in take_qwen4.
-    [[nodiscard]] Lease lease_qwen4(const ModelKey& key);
-    // The kept Qwen4 Model when its key is `key`, placement included (the shelf is empty after), and ends `lease`;
+    // Model of another key is freed first. The lease must outlive the start's measurements and end in the take.
+    [[nodiscard]] Lease lease_offloaded(const ModelKey& key);
+    // The kept Model when its key is `key`, placement included (the shelf is empty after), and ends `lease`;
     // otherwise null, and a kept Model is freed first (a release asked for during the lease is honored too). An empty
     // lease takes only when no other start holds the shelf.
     [[nodiscard]] std::unique_ptr<models::qwen4::Model> take_qwen4(Lease& lease, const ModelKey& key);
+    [[nodiscard]] std::unique_ptr<models::mistral5::TextTrunk> take_mistral5(Lease& lease, const ModelKey& key);
     // Keeps `model` (an Engine's, after its Program ended), freeing what the shelf kept before (the new Model itself
     // when a lease holds the shelf).
     void keep(ModelKey key, std::unique_ptr<models::inkling2::Model> model) noexcept;
     void keep(ModelKey key, std::unique_ptr<models::qwen3_5::Model> model) noexcept;
     void keep(ModelKey key, std::unique_ptr<models::qwen4::Model> model) noexcept;
+    void keep(ModelKey key, std::unique_ptr<models::mistral5::TextTrunk> model) noexcept;
     // Frees the kept Model (EngineHost::release; a start of another architecture), at the lease's end when one holds it.
     void release() noexcept;
     // The kept Model's device weight bytes (0 when none).
@@ -196,6 +207,8 @@ private:
     void release_locked() noexcept;
     void drop_locked() noexcept;
     void end_lease(std::uint64_t id) noexcept;
+    template<class Model>
+    std::unique_ptr<Model> take_leased(Lease& lease, const ModelKey& key, std::unique_ptr<Model>& kept);
 
     mutable std::mutex mutex_;
     LeaseGate gate_;
@@ -203,13 +216,14 @@ private:
     std::unique_ptr<models::inkling2::Model> inkling2_;
     std::unique_ptr<models::qwen3_5::Model> qwen3_5_;
     std::unique_ptr<models::qwen4::Model> qwen4_;
+    std::unique_ptr<models::mistral5::TextTrunk> mistral5_;
 };
 
 // A start's guard over a Model it may give back to the EngineHost's shelf: if the start fails while `model` still
 // holds it (the instance did not take it) and `give_back` is set, the Model goes back to the shelf under `key`, which
 // the guard moves out (the return never allocates, so a failing start's error is not replaced by a termination: a
-// destructor's keep is noexcept). Every family's start keeps a Model taken from the shelf, and the Qwen3.5 family and
-// Inkling 2 one loaded for keeping too. `Shelf` is ModelShelf (a parameter for tests).
+// destructor's keep is noexcept). Every family keeps a Model taken from the shelf. The Qwen3.5 family, Inkling 2
+// and Nano keep a newly loaded Model too. `Shelf` is ModelShelf (a parameter for tests).
 template <class Model, class Shelf = ModelShelf>
 struct ShelfGiveBack {
     const std::shared_ptr<Shelf>& shelf;

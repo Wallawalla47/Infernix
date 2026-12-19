@@ -517,8 +517,7 @@ public:
         // shelf drops from a Qwen4 switch too) would hold them idle beside its own RAM plan (RX-1396).
         if (slot_pool && architecture != models::Architecture::Qwen4) { slot_pool->release_idle(); }
         if (architecture == models::Architecture::Mistral5) {
-            if (shelf) { shelf->release(); }
-            auto constructed = runtime::construct_mistral5(options, device);
+            auto constructed = runtime::construct_mistral5(options, device, nullptr, shelf);
             mistral = std::move(constructed.instance);
             load = std::move(constructed.load);
             load.temporary_switches = temporary_switches::describe(temporary_switches::Scope::Mistral5);
@@ -739,7 +738,7 @@ public:
     // cudaFreeHost), shared with every Program started on the host.
     std::shared_ptr<runtime::expert_offload::HostSlotPool> slots =
         std::make_shared<runtime::expert_offload::HostSlotPool>([](void* p) { (void)cudaFreeHost(p); });
-    // The resident model (Inkling 2, the Qwen3.5 family's) the last Engine on the host kept, for the next start of the
+    // The immutable model the last Engine on the host kept, for the next start of the
     // same weights (runtime/engine/model_shelf.h).
     std::shared_ptr<runtime::ModelShelf> models = std::make_shared<runtime::ModelShelf>();
 };

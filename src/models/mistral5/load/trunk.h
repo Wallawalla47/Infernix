@@ -11,6 +11,10 @@
 
 #include <variant>
 
+namespace infernix::text {
+class Tokenizer;
+}
+
 namespace infernix::models::mistral5 {
 
 struct LayerBinding {
@@ -59,6 +63,7 @@ struct TextTrunk {
     bool bf16_logits = false;
     TextConfig config;
     artifact::MaterializedArtifact backing;
+    std::shared_ptr<const text::Tokenizer> tokenizer;
     std::optional<runtime::expert_offload::ExpertStore> expert_store;
     LoadedMatrices converted;
     double conversion_seconds = 0;
@@ -72,6 +77,10 @@ struct TextTrunk {
     Tensor vision_rope;
     std::uint64_t draft_weight_bytes = 0;
     const std::uint16_t* expert_activation = nullptr;
+
+    [[nodiscard]] std::uint64_t device_weight_bytes() const noexcept {
+        return backing.stats().device_capacity_bytes + converted.storage.bytes + constants.bytes;
+    }
 
     [[nodiscard]] std::uint64_t pinned_weights() const {
         return std::uint64_t(embedding.n) * embedding.k * 2 + (vision && vision->offload ? vision->bytes : 0);

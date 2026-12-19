@@ -3000,7 +3000,8 @@ struct LoadSummary {
     std::optional<WeightConversionSummary> weights_converted_at_load;
     std::string prefill_signature;
     // A start on an EngineHost that took the model an earlier Engine on the host kept (Inkling 2, the Qwen3.5 family's
-    // resident models and Qwen4; EngineHost): no artifact bytes read or uploaded, so the counts below are 0.
+    // resident models, Qwen4 and Nano). There is no read or upload for the weights on the shelf.
+    // The new Program's own expert tier can still read records and report those bytes.
     bool weights_reused                = false;
     double load_seconds                = 0.0;
     double upload_seconds              = 0.0;

@@ -53,7 +53,7 @@ namespace {
 
 unsigned long long mib(std::uint64_t bytes) { return static_cast<unsigned long long>(bytes >> 20); }
 
-// The device's readings with a Model the EngineHost kept counted as free (ModelShelf::lease_qwen4): its weights' device
+// The device's readings with a Model the EngineHost kept counted as free (ModelShelf::lease_offloaded): its device
 // memory, and its page-locked host memory in the shared system memory use, until clear(). The plan a start makes with
 // it is the plan of a start without the kept Model.
 class CreditedVramSource final : public VramBudgetSource {
@@ -61,14 +61,7 @@ public:
     CreditedVramSource(std::unique_ptr<VramBudgetSource> source, const KeptMemory& kept)
         : source_(std::move(source)), kept_(kept) {}
     VramSnapshot query() override {
-        VramSnapshot reading = source_->query();
-        const auto less      = [](std::uint64_t value, std::uint64_t bytes) { return value - std::min(value, bytes); };
-        reading.device_free += kept_.device_bytes;
-        reading.local_usage    = less(reading.local_usage, kept_.device_bytes);
-        reading.physical_used  = less(reading.physical_used, kept_.device_bytes);
-        if (reading.physical_free != 0) { reading.physical_free += kept_.device_bytes; }
-        reading.nonlocal_usage = less(reading.nonlocal_usage, kept_.pinned_bytes);
-        return reading;
+        return kept_.credit(source_->query());
     }
     void* change_event() override { return source_->change_event(); }
     void clear() noexcept { kept_ = {}; }
@@ -615,7 +608,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
                                                                      lora->adapter->config_text()}
                                                          : LoraFiles{};
             shelf_key   = model_key(models::Architecture::Qwen4, options, qwen4_load(false, resident_experts), reader, lora_files);
-            shelf_lease = shelf->lease_qwen4(*shelf_key);
+            shelf_lease = shelf->lease_offloaded(*shelf_key);
         } else {
             shelf->release();
         }

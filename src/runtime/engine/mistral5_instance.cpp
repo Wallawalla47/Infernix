@@ -232,7 +232,13 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft) {
     return o;
 }
 
-ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, EnginePlan* planned) {
+Mistral5Instance::~Mistral5Instance() {
+    program.reset();
+    if (shelf && key && model) { shelf->keep(std::move(*key), std::move(model)); }
+}
+
+ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, EnginePlan* planned,
+                                       const std::shared_ptr<ModelShelf>& shelf) {
     const auto start = std::chrono::steady_clock::now();
     artifact::Reader reader(o.artifact_path);
     check_outputs(o, reader);
@@ -281,9 +287,32 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
             conversion.q8_projection_parameters += count;
         }
     }
-    const auto host = host_memory_snapshot();
+    // Placement depends on the host budget. Hold a matching model
+    // through that reading, then require the chosen placement too.
+    std::optional<ModelKey> shelf_key;
+    ModelShelf::Lease lease;
+    if (shelf && !planned) {
+        if (probe) {
+            shelf->release();
+        } else {
+            models::LoadOptions load;
+            load.vision = o.enable_vision;
+            load.vision_offload = o.enable_vision && o.vision_offload != VisionOffload::Off;
+            if (plan.draft) {
+                load.speculative = SpeculativeBackend::Mtp;
+                load.proposal_head = o.speculative.proposal_head;
+            }
+            load.lossless = o.lossless;
+            load.reference = o.reference;
+            shelf_key = model_key(models::Architecture::Mistral5, o, load, reader);
+            lease = shelf->lease_offloaded(*shelf_key);
+        }
+    }
+    auto host = host_memory_snapshot();
+    host.available_physical += lease.memory().host_bytes;
+    host.available_commit += lease.memory().host_bytes;
     auto readings = open_vram_budget_source(device.device, o.vram_past_budget);
-    const auto vram = readings->query();
+    const auto vram = lease.memory().credit(readings->query());
     auto& cache = o.context_cache;
     const auto stride = ops::offloaded_moe::mxfp4_record_bytes(ops::offloaded_moe::kMistral5Shape);
     const auto keys = static_cast<std::uint64_t>(plan.config.ffns_of(m::Ffn::Moe)) * 512;
@@ -550,11 +579,23 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     for (const auto& item : plan.converted.matrices) {
         upload += reader.geometry(item.object).bytes + (item.scales.empty() ? 0 : item.geometry.elements / 16);
     }
+    std::unique_ptr<m::TextTrunk> model;
+    if (shelf_key) {
+        shelf_key->load.stream_experts = streamed;
+        model = shelf->take_mistral5(lease, *shelf_key);
+    }
+    const bool reused = model != nullptr;
+    const ShelfGiveBack<m::TextTrunk> give_back{shelf, shelf_key, model};
     StartupPhaseScope frontend_phase(o.startup_observer, StartupPhase::FrontendInitialize);
-    const auto json = resources.host_object(token);
-    auto tokenizer = std::make_shared<const text::Tokenizer>(text::TokenizerResources{
-        .tokenizer_json = std::string_view(reinterpret_cast<const char*>(json.data()), json.size()),
-        .pipeline = text::TokenizerPipeline::Tekken});
+    std::uint64_t tokenizer_bytes = 0;
+    auto tokenizer = reused ? model->tokenizer : nullptr;
+    if (!tokenizer) {
+        const auto json = resources.host_object(token);
+        tokenizer_bytes = json.size();
+        tokenizer = std::make_shared<const text::Tokenizer>(text::TokenizerResources{
+            .tokenizer_json = std::string_view(reinterpret_cast<const char*>(json.data()), json.size()),
+            .pipeline = text::TokenizerPipeline::Tekken});
+    }
     if (tokenizer->vocab_size() != geometry.config.vocab_size) {
         throw artifact::ArtifactError("Mistral 5 Tekken and vocabulary sizes differ");
     }
@@ -578,30 +619,38 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     for (const auto& item : plan.converted.matrices) { metadata.weight_bytes += item.prefix_bytes + item.geometry.bytes; }
     metadata.weight_bytes += plan.constants.size() * (4 * 16896 * 2 + 48 * 4 + 1536 * 2);
     StartupPhaseScope materialize(o.startup_observer, StartupPhase::WeightsMaterialize);
-    auto trunk = m::load_trunk(reader, std::move(plan), &device);
-    conversion.seconds = trunk.conversion_seconds;
+    if (reused) {
+        report_weights_reused(o, "Mistral 5: ", model->device_weight_bytes());
+    } else {
+        model = std::make_unique<m::TextTrunk>(m::load_trunk(reader, std::move(plan), &device));
+        model->tokenizer = tokenizer;
+        conversion.seconds = model->conversion_seconds;
+    }
     summary.weights_converted_at_load = conversion;
-    if (conversion.matrices) {
+    if (!reused && conversion.matrices) {
         publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
                            "Converted BF16 weights at load in %.3f s, %llu parameters to MXFP8 with "
                            "checkpoint scales, %llu projection and %llu head parameters to lossy Q8 "
                            "with one FP16 scale per 32. Payload %.3f to %.3f GiB. "
                            "Use --weights exact for stored weights or --weights served to omit Q8.",
-                           trunk.conversion_seconds, static_cast<unsigned long long>(conversion.mxfp8_parameters),
+                           model->conversion_seconds, static_cast<unsigned long long>(conversion.mxfp8_parameters),
                            static_cast<unsigned long long>(conversion.q8_projection_parameters),
                            static_cast<unsigned long long>(conversion.q8_head_parameters),
                            conversion.bf16_bytes / 1073741824.0, conversion.encoded_bytes / 1073741824.0);
     }
     resolution.available_after_weights_bytes = free_device_bytes(readings->query());
     materialize.complete();
-    fill_load_stats(summary, trunk.backing.stats(), false, start);
-    summary.artifact_bytes_read += upload + json.size();
-    summary.host_to_device_bytes += upload + trunk.constants.bytes;
-    summary.peak_staging_bytes = std::max<std::uint64_t>(summary.peak_staging_bytes, 2 * plan.converted.slot_bytes);
+    fill_load_stats(summary, model->backing.stats(), reused, start);
+    if (!reused) {
+        summary.artifact_bytes_read += upload + tokenizer_bytes;
+        summary.host_to_device_bytes += upload + model->constants.bytes;
+        summary.peak_staging_bytes = std::max<std::uint64_t>(summary.peak_staging_bytes, 2 * plan.converted.slot_bytes);
+    }
     summary.device_object_count += plan.converted.matrices.size();
     StartupPhaseScope init(o.startup_observer, StartupPhase::ProgramInitialize);
-    out.instance.reset(new Mistral5Instance{std::move(trunk), std::move(frontend), resolution, nullptr});
-    out.instance->program = std::make_unique<m::Program>(out.instance->model, std::move(layout), device);
+    out.instance.reset(new Mistral5Instance{std::move(model), std::move(frontend), resolution, nullptr,
+                                          shelf, std::move(shelf_key)});
+    out.instance->program = std::make_unique<m::Program>(*out.instance->model, std::move(layout), device);
     if (frames || streamed) {
         auto& program = *out.instance->program;
         program.start_cache(frames, *readings, limit);

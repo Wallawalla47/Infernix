@@ -1,6 +1,7 @@
 #include "runtime/engine/model_shelf.h"
 
 #include "models/inkling2/model.h"
+#include "models/mistral5/load/trunk.h"
 #include "models/qwen3_5/model.h"
 #include "models/qwen4/model.h"
 
@@ -86,6 +87,12 @@ ModelKey model_key(models::Architecture architecture, const EngineOptions& optio
         key.artifacts.push_back(artifact.artifact_id());
     };
     add_artifact(reader);
+    if (architecture == models::Architecture::Mistral5) {
+        key.nano_weights = options.mistral5_weights;
+        key.nano_experts = options.mistral5_reference_experts;
+        key.nano_logits = options.logits_dtype;
+        stamp(options.expert_stripe_path, key.files);
+    }
     if (!load.draft_model.empty()) { add_artifact(artifact::Reader(load.draft_model)); }
     stamp(load.loop_adapter, key.files);
     key.load = load;
@@ -153,20 +160,36 @@ std::unique_ptr<models::qwen3_5::Model> ModelShelf::take_qwen3_5(const ModelKey&
     return nullptr;
 }
 
-ModelShelf::Lease ModelShelf::lease_qwen4(const ModelKey& key) {
+VramSnapshot KeptMemory::credit(VramSnapshot reading) const noexcept {
+    const auto less = [](std::uint64_t value, std::uint64_t bytes) { return value - std::min(value, bytes); };
+    reading.device_free += device_bytes;
+    reading.local_usage = less(reading.local_usage, device_bytes);
+    reading.physical_used = less(reading.physical_used, device_bytes);
+    if (reading.physical_free != 0) { reading.physical_free += device_bytes; }
+    reading.nonlocal_usage = less(reading.nonlocal_usage, pinned_bytes);
+    return reading;
+}
+
+ModelShelf::Lease ModelShelf::lease_offloaded(const ModelKey& key) {
     const std::lock_guard<std::mutex> lock(mutex_);
     if (gate_.held()) { return {}; } // another start's plan counts the kept Model; this one plans without it
-    if (key_ && qwen4_) {
+    if (key_ && (qwen4_ || mistral5_)) {
         ModelKey kept            = *key_;
         kept.load.stream_experts = key.load.stream_experts;
         if (kept == key) {
-            const auto& stats = qwen4_->storage_stats();
             Lease lease;
             lease.shelf_                = this;
             lease.id_                   = gate_.begin();
-            lease.memory_.device_bytes = qwen4_->device_weight_bytes();
-            lease.memory_.host_bytes   = qwen4_->host_weight_bytes();
-            lease.memory_.pinned_bytes = stats.pinned_bytes + qwen4_->packed().host_bytes;
+            if (mistral5_) {
+                const auto& stats = mistral5_->backing.stats();
+                lease.memory_.device_bytes = mistral5_->device_weight_bytes();
+                lease.memory_.host_bytes = stats.pinned_bytes + stats.retained_host_bytes;
+                lease.memory_.pinned_bytes = stats.pinned_bytes;
+            } else {
+                lease.memory_.device_bytes = qwen4_->device_weight_bytes();
+                lease.memory_.host_bytes   = qwen4_->host_weight_bytes();
+                lease.memory_.pinned_bytes = qwen4_->storage_stats().pinned_bytes + qwen4_->packed().host_bytes;
+            }
             return lease;
         }
     }
@@ -175,6 +198,15 @@ ModelShelf::Lease ModelShelf::lease_qwen4(const ModelKey& key) {
 }
 
 std::unique_ptr<models::qwen4::Model> ModelShelf::take_qwen4(Lease& lease, const ModelKey& key) {
+    return take_leased(lease, key, qwen4_);
+}
+
+std::unique_ptr<models::mistral5::TextTrunk> ModelShelf::take_mistral5(Lease& lease, const ModelKey& key) {
+    return take_leased(lease, key, mistral5_);
+}
+
+template<class Model>
+std::unique_ptr<Model> ModelShelf::take_leased(Lease& lease, const ModelKey& key, std::unique_ptr<Model>& kept) {
     const std::lock_guard<std::mutex> lock(mutex_);
     const std::uint64_t id = std::exchange(lease.id_, 0);
     lease.memory_          = {};
@@ -184,9 +216,9 @@ std::unique_ptr<models::qwen4::Model> ModelShelf::take_qwen4(Lease& lease, const
     } else if (gate_.held()) {
         return nullptr; // another start's lease holds the Model; nothing here is this start's to take or free
     }
-    if (!free_now && key_ && *key_ == key && qwen4_) {
+    if (!free_now && key_ && *key_ == key && kept) {
         key_.reset();
-        return std::move(qwen4_);
+        return std::move(kept);
     }
     release_locked();
     return nullptr;
@@ -228,6 +260,18 @@ void ModelShelf::keep(ModelKey key, std::unique_ptr<models::qwen4::Model> model)
     qwen4_ = std::move(model);
 }
 
+void ModelShelf::keep(ModelKey key, std::unique_ptr<models::mistral5::TextTrunk> model) noexcept {
+    const std::lock_guard<std::mutex> lock(mutex_);
+    if (gate_.held()) {
+        destroy_on(key.device, model);
+        return;
+    }
+    release_locked();
+    if (!model) { return; }
+    key_ = std::move(key);
+    mistral5_ = std::move(model);
+}
+
 void ModelShelf::release() noexcept {
     const std::lock_guard<std::mutex> lock(mutex_);
     drop_locked();
@@ -242,6 +286,7 @@ void ModelShelf::release_locked() noexcept {
     inkling2_.reset();
     qwen3_5_.reset();
     qwen4_.reset();
+    mistral5_.reset();
     key_.reset();
     if (restore) { (void)cudaSetDevice(caller); }
 }
@@ -251,6 +296,7 @@ std::uint64_t ModelShelf::kept_device_bytes() const noexcept {
     if (inkling2_) { return inkling2_->device_weight_bytes(); }
     if (qwen3_5_) { return qwen3_5_->storage_stats().device_capacity_bytes + qwen3_5_->draft_artifact_device_bytes(); }
     if (qwen4_) { return qwen4_->device_weight_bytes(); }
+    if (mistral5_) { return mistral5_->device_weight_bytes(); }
     return 0;
 }
 
@@ -260,6 +306,7 @@ std::uint64_t ModelShelf::kept_pinned_bytes() const noexcept {
         return stats.pinned_bytes + (draft != nullptr ? draft->pinned_bytes : 0U);
     };
     if (inkling2_) { return pinned(inkling2_->storage_stats(), inkling2_->draft_storage_stats()); }
+    if (mistral5_) { return mistral5_->backing.stats().pinned_bytes; }
     if (qwen3_5_) { return pinned(qwen3_5_->storage_stats(), qwen3_5_->draft_storage_stats()); }
     if (qwen4_) {
         return pinned(qwen4_->storage_stats(), qwen4_->draft_storage_stats()) + qwen4_->packed().host_bytes;
