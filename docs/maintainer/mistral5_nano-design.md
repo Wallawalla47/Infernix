@@ -2979,6 +2979,14 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.9 Dense projections, ReLU², head
 
+- **Claimed (2026-12-19, Codex)** — Extend both 2-bit head
+  screens to K=3072. At 9–16 columns fit the 5090 shared
+  memory limit with a three-stage ring and reuse a retired stage
+  for partial sums. Exercise Q4 shortlist and BF16/Q8 target
+  heads against the screen and exact-row oracles. Measure the
+  proposal separately. Keep target screening out of ordinary
+  execution pending its own quality and performance gates.
+
 - **Built (2026-12-18, Codex)** — `c8fe0ac0f`, claim `f377e4898`.
   `include/infernix/ops/linear.h`, `src/ops/linear/{linear.cpp,mxfp8/mxfp8_dispatch.{h,cpp}}`,
   `tests/ops/linear/test_mxfp8_a16.cpp`. Reuse the registered MXFP8
