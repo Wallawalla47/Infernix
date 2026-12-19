@@ -5298,6 +5298,24 @@ Tests taken from bugs other engines found on related Ops:
     large chat discrepancy. Projection controls still running. No
     standalone public head quantization setting or acceptance claim.
 
+- **Built (2026-12-19, Codex)** — `f4cf7cf68` control follow-up.
+  Full Nano, §14.1 BF16 build with `f67f30f8f` and `5dd020eac`,
+  Windows MSVC CUDA 13.4 RTX 5090. FP32 logits here. Same full
+  `infernix-certify prefill` and `tools.quality.iqs` calls and
+  references as `head-a` above with the switch mutated to
+  `INFERNIX_TMP_MISTRAL5_Q8_GROUP=gdp`, output `gdp-a`, 391 s.
+  Passed alignment and finiteness checks on 28626 scored rows.
+  **GDP alone reproduces the large KL shift**. Mean .087831
+  (upper .247347), p99.9 9.6133, max 17.7352, clipped .014693,
+  1820 flips (6.358%, upper 11.487%), mean ΔNLL +.002432
+  (upper +.010388). Mean KL and flips by domain in the same order
+  .007286/163, .006655/181, .009328/195, .027904/311,
+  .005049/59, .010662/80, .588407/828, .001122/3.
+  Keep the BF16 GDP of the served fallback. This probe does
+  not isolate the individual GDP projections or recurrent steps.
+  Latent and combined projection controls remain open.
+  Table widths, links and `git diff --cached --check` passed.
+
 - **Built (2026-12-18, Codex)** — `49fdbfb6a` after `98cf252fd`.
   In `tools/quality/iqs.py`, `tests/quality/test_iqs.py` and
   `docs/maintainer/model-quality.md`, require the same identified
