@@ -1372,6 +1372,17 @@ lower the hit rate.
 
 ### 9.0 Precision probe (Phase 2, before integration)
 
+- **Claimed (2026-12-19, Codex)** — Dense W8A8 projection
+  kernels for the six Nano MXFP8 shapes. Reuse the existing
+  E4M3 activation codec and block-scaled MMA. Keep per-32
+  weight and activation exponents, fixed K order and one final
+  BF16 cast. Check independently decoded FP64 products, scale
+  addressing and tails, repeatability under side traffic and
+  column invariance across widths. Measure the entire projection
+  including encoding versus A16 at short and prompt widths.
+  An explicit A8 route also needs expert math. No automatic
+  switch on the strength of a dense microbenchmark.
+
 | Route class | Candidates (existing kernels instantiated at the new shapes, default tiles) | Measured |
 |---|---|---|
 | Decode/verify dense, 1-16 columns | Q8 three-stage / stream GEMV (A16); MXFP8 W8A16 GEMV; MXFP8 W8A8 and Q8 one-limb A8 GEMVs (O4's second reading); `bf16_p12` (`--weights exact`) | op time; error against FP64 |
