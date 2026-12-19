@@ -584,7 +584,8 @@ class Planner:
         if not identities:
             return
         files = [f for c in self.configs if c.representative for f in self.entry_files(c.artifact)]
-        if earlier := self.reused("e2e-sensitivity", files):
+        nano = any(c.representative and c.family == "mistral5" for c in self.configs)
+        if earlier := self.reused("e2e-sensitivity", files, {"reasoning_profile": "mistral5"} if nano else None):
             self.checks.append({"name": f"F identity comparison sensitivity (negative controls, from {self.reuse.name})",
                                 "result": str(earlier)})
             return
@@ -600,6 +601,8 @@ class Planner:
             server.extend(["--weights", c.weights])
         base = [sys.executable, "-m", "tools.quality.iqs_e2e"]
         common = ["--serve", self.serve, "--artifact", self.local[c.artifact]["path"]]
+        if c.family == "mistral5":
+            common.append("--mistral5")
         common += [f"--server-arg={a}" for a in server]
         golden = self.store / c.key / "golden.json"
         control = ["--negative-control"] if c.representative else []
@@ -612,6 +615,8 @@ class Planner:
             # The check's scoring generation and, for the identity check, the golden it compares with (by content): a
             # result scored otherwise or against another baseline is not this one (RX-1328, RX-1336).
             extra = {"e2e_scoring": E2E_SCORING}
+            if c.family == "mistral5":
+                extra["reasoning_profile"] = "mistral5"
             if check == "identity":
                 extra["golden"] = content_digest(golden)
             if earlier := self.reused(f"e2e-{c.key}-{check}", self.entry_files(c.artifact), extra):

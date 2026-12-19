@@ -66,6 +66,8 @@ def test_mistral5_preserves_reference_coverage_and_operand_selection(tmp_path: P
     assert any(s.name == "functional-mistral5-generation" and s.env["INFERNIX_TEST_MISTRAL5_FULL"] == model
                for s in steps)
     assert "e2e-mistral5-specdist" in commands
+    for check in ("identity", "specdist", "tasks"):
+        assert "--mistral5" in commands[f"e2e-mistral5-{check}"]
 
     def value(argv, option):
         return argv[argv.index(option) + 1]

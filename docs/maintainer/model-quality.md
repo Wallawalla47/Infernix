@@ -526,6 +526,16 @@ and residual draws verified by UniVer, arXiv 2605.04543; `gumbel-sampling`: samp
 Gumbel-max, their drafts verified by equality under the same keys) is decided by its distribution test
 (`iqs_e2e.py specdist`); it is registered on every configuration whose drafter it runs on.
 
+For Mistral 5, `certify.py` passes `--mistral5` to `iqs_e2e.py`.
+Chat requires reasoning. Identity and the four-token distribution check use low effort.
+Each category in the latter is the ordered pair of reasoning and answer text, including
+empty channels. Long generation retains the model's thinking default. The task check
+uses low effort with a thinking budget of 256 for GSM8K and one for MMLU, within
+the existing 400 and eight generated tokens respectively. Only answer text is scored.
+Both arms receive identical request settings apart from the independent seeds in
+the distribution check. A default run with greedy proposals cannot qualify sampled
+proposals. Run the candidate on the speculative arm and give both arms the same target sampler.
+
 **A failing path** (owner, 2026-10-20): a certification that fails a registered path removes it from
 that configuration; a candidate that fails is not registered there. Either way the next more precise
 variant of the path that keeps most of its speed (more residual terms, a narrower width range, the
