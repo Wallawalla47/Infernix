@@ -7,6 +7,7 @@
 
 #include <nlohmann/json.hpp>
 
+#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <memory>
@@ -35,7 +36,8 @@ void save(const fs::path& path, const std::vector<T>& values) {
 // chunks. Consume only the same N+G-1 inputs as CausalScoring.
 int trace(const fs::path& file, const fs::path& out, const std::vector<TokenId>& tokens,
           const std::vector<std::uint32_t>& selected, const std::vector<float>& expected,
-          m::WeightSet weights, const EngineOptions& opts, int prompt = 0, bool sparse = false) {
+          m::WeightSet weights, const EngineOptions& opts, int prompt = 0, bool sparse = false,
+          bool full_routes = false) {
     artifact::Reader reader(file);
     DeviceContext device;
     auto model = m::load_trunk(reader, m::plan_trunk(reader, weights, {.lossless = opts.lossless,
@@ -71,6 +73,11 @@ int trace(const fs::path& file, const fs::path& out, const std::vector<TokenId>&
     std::unique_ptr<DeviceBuffer> gdp;
     if (probe) { gdp = std::make_unique<DeviceBuffer>(2ULL * m::kGdpTraceWidth * count); }
     std::unique_ptr<DeviceBuffer> routes;
+    if (full_routes) {
+        check(!sparse && !prompt && layers == 40 && sources.size() == 28, "full probe geometry");
+        routes = std::make_unique<DeviceBuffer>(sizeof(int) * 10ULL * count * sources.size());
+        routes->fill(0xff);
+    }
     if (sparse) {
         check(!prompt && opts.lossless && layers == 2 && views.attention.size() == 1 &&
               sources.size() == 1 && model.layers.back().latent.has_value(), "sparse probe geometry");
@@ -93,9 +100,9 @@ int trace(const fs::path& file, const fs::path& out, const std::vector<TokenId>&
                        .index_tables = table, .index_slots = pos, .blocked_slots = pos, .max_context = count + 1};
         call.block_streams = Tensor(streams.p, DType::BF16, {3 * H, n, layers});
         if (probe) { call.first_gdp_trace = Tensor(gdp->p, DType::BF16, {m::kGdpTraceWidth, count}); }
-        if (sparse) {
+        if (routes) {
             call.route_log = static_cast<int*>(routes->p) + start * 10;
-            call.route_stride = 10 * n;
+            call.route_stride = 10 * count;
         }
         m::trunk_forward(model, input, call, hidden, nullptr, main, expert, device.execution_view(),
                          {device.transfer_stream, ready, done});
@@ -128,9 +135,71 @@ int trace(const fs::path& file, const fs::path& out, const std::vector<TokenId>&
         t::cuda_check(cudaMemcpy(values.data(), v.data, values.size() * sizeof(Word), cudaMemcpyDeviceToHost),
                       "copy sparse V");
         save(out / "values.bf16", values);
-        save(out / "routes.i32", t::from_device<int>(*routes, 10 * count));
+    }
+    if (routes) {
+        auto ids_log = t::from_device<int>(*routes, 10ULL * count * sources.size());
+        check(std::all_of(ids_log.begin(), ids_log.end(), [](int id) { return id >= 0 && id < 512; }),
+              "missing expert id");
+        save(out / "routes.i32", ids_log);
     }
     return layers;
+}
+
+// Same 128 next-token distributions and histories as the full
+// llama.cpp probe. Every layer tap must reproduce public scoring.
+void prefix_trace(const fs::path& file, const fs::path& capture, const fs::path& out, std::string_view mode) {
+    const auto meta = read_json(capture);
+    check(meta.at("route") == "lossless" && meta.at("vocab") == V &&
+          meta.at("load").at("mistral5").at("weights") == "exact", "wrong IQS capture");
+    std::vector<TokenId> tokens;
+    for (const auto& seq : meta.at("sequences")) {
+        if (seq.at("index") == 24) {
+            check(tokens.empty() && seq.at("domain") == "chat", "unexpected chat window");
+            tokens = seq.at("tokens").get<std::vector<TokenId>>();
+        }
+    }
+    check(tokens.size() == chunk + 1 && std::all_of(tokens.begin(), tokens.end(), [](int id) {
+        return id >= 0 && id < V;
+    }), "missing or invalid 129-token prefix");
+    const bool exact = mode == "exact";
+    const bool served = mode == "reference" || mode == "hopper";
+    check(served || exact || mode == "a8" || mode == "a16", "unsupported prefix mode");
+    check(fs::create_directories(out), "prefix capture needs a fresh directory");
+    EngineOptions opts;
+    opts.artifact_path = file;
+    opts.purpose = EnginePurpose::CausalScoring;
+    opts.max_context = chunk + 1;
+    opts.prefill_chunk = chunk;
+    opts.mistral5_weights = exact ? Mistral5Weights::Exact : Mistral5Weights::Served;
+    opts.lossless = exact || served;
+    opts.reference = served;
+    opts.a8_activations = opts.fast_paths = mode == "a8";
+    if (served) {
+        opts.mistral5_reference_experts = mode == "hopper" ? Mistral5ReferenceExperts::Bf16
+                                                          : Mistral5ReferenceExperts::Mxfp8;
+    }
+    opts.kv_cache = exact ? KvCacheStorage::BFloat16 : KvCacheStorage::Fp8Blocked;
+    opts.context_cache.enabled = opts.use_cuda_graph = false;
+    ScoreOptions query;
+    query.logits_positions.resize(chunk);
+    std::iota(query.logits_positions.begin(), query.logits_positions.end(), 0);
+    std::vector<float> logits;
+    std::string signature;
+    {
+        Engine engine(opts);
+        signature = engine.load_summary().prefill_signature;
+        logits = engine.score_tokens(tokens, 1, query).logits;
+        check(logits.size() == chunk * V && std::all_of(logits.begin(), logits.end(),
+              [](float x) { return std::isfinite(x); }), "invalid prefix scores");
+    }
+    trace(file, out, tokens, query.logits_positions, logits, opts.mistral5_weights, opts, 0, false, true);
+    save(out / "logits.f32", logits);
+    std::ofstream marker(out / "engine.json");
+    marker.exceptions(std::ios::failbit | std::ios::badbit);
+    marker << Json{{"tokens", tokens}, {"mode", std::string(mode)}, {"signature", signature},
+                   {"artifact", fs::absolute(file).string()}}.dump(2);
+    marker.close();
+    std::printf("PASS %s, 128 prefix logits, 40 blocks and 28 expert lists\n", signature.c_str());
 }
 
 void pair(const fs::path& file, const fs::path& reference, const fs::path& out, bool lossless, bool serving) {
@@ -291,9 +360,123 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out, 
     std::printf("PASS %d layers, %zu inputs, %zu vocabulary rows, %zu forced steps\n",
                 layers, tokens.size() - 1, query.logits_positions.size(), generated.size());
 }
+// Replay the very same next-token events as the independent engine.
+// Preserve scores only after the two generation modes agree on all
+// reached rows, including bonuses, and every draft was a real proposal.
+void native_histories(const fs::path& file, const fs::path& capture, const fs::path& out, std::string_view mode) {
+    const auto meta = read_json(capture);
+    const bool exact = mode == "exact";
+    check(exact || mode == "served", "unknown native history profile");
+    check(meta.at("route") == "lossless" && meta.at("vocab") == V &&
+          meta.at("load").at("mistral5").at("weights") == "exact", "wrong history input");
+    const auto& sequences = meta.at("sequences");
+    check(sequences.size() == 4, "expected the four O17 windows");
+    std::vector<std::vector<TokenId>> histories;
+    ScoreOptions query;
+    query.logits_positions.resize(chunk);
+    std::iota(query.logits_positions.begin(), query.logits_positions.end(), 0);
+    for (const auto& seq : sequences) {
+        auto ids = seq.at("tokens").get<std::vector<TokenId>>();
+        check(seq.at("index") == 8 * histories.size() && ids.size() == chunk + 1 &&
+              seq.at("positions") == Json(query.logits_positions) &&
+              std::all_of(ids.begin(), ids.end(), [](int id) { return id >= 0 && id < V; }),
+              "wrong O17 window or next-token positions");
+        histories.push_back(std::move(ids));
+    }
+    check(fs::create_directories(out), "fresh native capture directory required");
+    EngineOptions opts;
+    opts.artifact_path = file;
+    opts.mistral5_weights = exact ? Mistral5Weights::Exact : Mistral5Weights::Served;
+    opts.kv_cache = exact ? KvCacheStorage::BFloat16 : KvCacheStorage::Int8Group64;
+    opts.max_context = chunk + 1;
+    opts.prefill_chunk = chunk;
+    opts.kv_capacity = KvCapacityPolicy::automatic();
+    opts.context_cache.enabled = opts.fast_paths = false;
+    opts.expert_state_off = true;
+    opts.purpose = EnginePurpose::CausalScoring;
+    opts.use_cuda_graph = false;
+    std::vector<std::vector<float>> scores;
+    Json result{{"profile", std::string(mode)}, {"artifact", fs::absolute(file).string()},
+                {"sequences", sequences}, {"verification", Json::array()}};
+    {
+        Engine engine(opts);
+        result["signature"] = engine.load_summary().prefill_signature;
+        for (const auto& ids : histories) {
+            auto row = engine.score_tokens(ids, 1, query).logits;
+            check(row.size() == chunk * V && std::all_of(row.begin(), row.end(),
+                  [](float x) { return std::isfinite(x); }), "invalid native scores");
+            scores.push_back(std::move(row));
+        }
+    }
+    opts.purpose = EnginePurpose::Generation;
+    opts.use_cuda_graph = true;
+    for (int k : {0, 1}) {
+        if (k) {
+            opts.speculative.backend = SpeculativeBackend::Mtp;
+            opts.speculative.draft_tokens = 1;
+        }
+        Engine engine(opts);
+        const auto& resolved = engine.options();
+        check(resolved.use_cuda_graph && resolved.mistral5_weights == opts.mistral5_weights &&
+              resolved.kv_cache == opts.kv_cache && !resolved.lossless &&
+              result["signature"] == engine.load_summary().prefill_signature &&
+              resolved.speculative.backend == opts.speculative.backend, "native route changed");
+        for (std::size_t i = 0; i < histories.size(); ++i) {
+            const auto& ids = histories[i];
+            RequestOptions request;
+            request.output.raw = true;
+            request.stop.include_model_defaults = false;
+            request.execution.requested_output_tokens = chunk;
+            request.execution.constraint.capture_logits = true;
+            request.execution.sampling.temperature = 0.0F;
+            for (int j = 1; j <= chunk; ++j) { request.execution.constraint.steps.push_back({ids[j]}); }
+            const auto run = engine.generate(engine.prepare_tokens({ids.front()}), request);
+            const auto& draws = run.constrained_draws;
+            const auto& spec = run.speculative;
+            check(draws.size() == chunk && run.generated_token_ids.size() == chunk &&
+                  std::equal(run.generated_token_ids.begin(), run.generated_token_ids.end(), ids.begin() + 1),
+                  "history changed");
+            check(k ? spec.rounds && spec.accepted_tokens && spec.accepted_tokens < spec.drafted_tokens
+                    : !spec.rounds && !spec.drafted_tokens, "missing proposal matches or corrections");
+            for (int j = 0; j < chunk; ++j) {
+                const auto& row = draws[j].logits;
+                check(draws[j].token == ids[j + 1] && row.size() == V, "missing target observation");
+                const auto* gold = scores[i].data() + j * V;
+                if (std::memcmp(gold, row.data(), V * sizeof(float)) != 0) {
+                    std::fprintf(stderr, "history %zu position %d K%d\n", i, j, k);
+                    throw std::runtime_error("native target scores changed in generation");
+                }
+            }
+            std::printf("PASS history %zu K%d accepted %llu/%llu, 128 identical target distributions\n", i, k,
+                        static_cast<unsigned long long>(spec.accepted_tokens),
+                        static_cast<unsigned long long>(spec.drafted_tokens));
+            if (k) {
+                result["verification"].push_back({{"accepted", spec.accepted_tokens}, {"drafted", spec.drafted_tokens}});
+                save(out / (std::to_string(i) + ".f32"), scores[i]);
+            }
+        }
+    }
+    std::ofstream marker(out / "engine.json");
+    marker.exceptions(std::ios::failbit | std::ios::badbit);
+    marker << result.dump(2);
+    marker.close();
+}
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
+    if (argc != 1) {
+        if (argc != 6) { return 2; }
+        try {
+            const std::string_view action = argv[1];
+            if (action == "--prefix") { prefix_trace(argv[2], argv[3], argv[4], argv[5]); }
+            else if (action == "--native") { native_histories(argv[2], argv[3], argv[4], argv[5]); }
+            else { return 2; }
+            return 0;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "%s\n", e.what());
+            return 1;
+        }
+    }
     const auto* file = std::getenv("INFERNIX_TEST_MISTRAL5_SLICE");
     const auto* reference = std::getenv("INFERNIX_TEST_MISTRAL5_R1");
     const auto* out = std::getenv("INFERNIX_TEST_MISTRAL5_TRACE");

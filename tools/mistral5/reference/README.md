@@ -270,6 +270,30 @@ other output. Layer RMS is taken over the position and stream
 relative L2 errors. A changed route can amplify earlier differences.
 The trace alone cannot identify which arithmetic was correct.
 
+## Native generation on the audited histories
+
+After the full weight, vocabulary and logit audit, use its exact
+capture as the input. Run the public Engine for both profiles.
+Use a fresh output directory for each. The same 512 distributions
+must agree bit for bit between scoring, plain generation and
+generation with one MTP draft on each profile. The request observes
+every target logit and forces the next ID. Neither corrections nor
+bonuses can change the next history.
+
+```bash
+for profile in exact served; do
+    infernix_mistral5_pair_real_test --native "$artifact" "$folder/exact.json" "$out/$profile" "$profile"
+    python3.11 -B -c "import json,sys; from pathlib import Path; from tools.mistral5.reference.llama_check import compare_native; [print('native',json.dumps(r,allow_nan=False)) for r in compare_native(Path(sys.argv[1]),Path(sys.argv[2]))]" "$folder" "$out/$profile"
+done
+```
+
+The exact profile uses BF16 weights and KV. The served profile
+uses the checkpoint's scale planes and INT8 KV. Both use A16
+expert inputs. Only the former matches the weight and cache
+formats of this llama.cpp conversion. Compare the served result
+as a separate diagnostic. Neither run estimates free generation
+throughput.
+
 ## Historical spike
 
 The 2026-12-17 spike used a vocabulary prefix. Its logits have a different softmax denominator.

@@ -265,7 +265,7 @@ def compare_history(capture, engine, reference):
                 llama_batch_vs_single=compare_rows(batch, single, range(len(history))))
 
 
-def compare_full(capture, exact, sequence, offset):
+def compare_full(capture, exact, sequence, offset, *, native=None):
     """Compare the same next-token distributions in nats, including target negative log likelihood."""
     tokens = sequence["tokens"]
     positions = sequence["positions"]
@@ -297,9 +297,37 @@ def compare_full(capture, exact, sequence, offset):
 
     batch = read("prefill.f32")
     single = read("decode.f32")
+    if native is not None:
+        if native.shape != ref.shape or not np.isfinite(native).all():
+            raise ValueError("missing or invalid native rows")
+        return {"id": sequence["id"], "domain": sequence["domain"], "positions": len(positions),
+                "exact_vs_native": compare(ref, native), "batch_vs_native": compare(batch, native),
+                "single_vs_native": compare(single, native)}
     return {"id": sequence["id"], "domain": sequence["domain"], "positions": len(positions),
             "exact_vs_batch": compare(ref, batch), "exact_vs_single": compare(ref, single),
             "batch_vs_single": compare(batch, single)}
+
+
+def compare_native(folder, profile):
+    """Use the audited full captures to assess a forced native generation run."""
+    header = metadata(profile / "engine.json")
+    meta = metadata(folder / "exact.json")
+    sequences = meta["sequences"]
+    if (header["sequences"] != sequences or [s["index"] for s in sequences] != [0, 8, 16, 24] or
+            meta["route"] != "lossless" or meta["load"]["mistral5"]["weights"] != "exact" or
+            header["signature"] != "mistral5-a16" or header["profile"] not in {"exact", "served"}):
+        raise ValueError("native and audited profiles are inconsistent")
+    exact = np.memmap(folder / "exact.f32", mode="r", dtype="<f4").reshape(-1, VOCAB)
+    if len(exact) != sum(len(s["positions"]) for s in sequences):
+        raise ValueError("inconsistent exact row count")
+    offset = 0
+    for i, (seq, counts) in enumerate(zip(sequences, header["verification"], strict=True)):
+        if not 0 < counts["accepted"] < counts["drafted"]:
+            raise ValueError("expected real matches and corrections")
+        native = np.memmap(profile / f"{i}.f32", mode="r", dtype="<f4").reshape(-1, VOCAB)
+        result = compare_full(folder / seq["id"], exact, seq, offset, native=native)
+        yield dict(result, **counts, profile=header["profile"])
+        offset += result["positions"]
 
 
 def full_comparison(source, gguf, folder):

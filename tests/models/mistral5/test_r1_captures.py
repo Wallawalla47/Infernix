@@ -71,6 +71,15 @@ class TestCaptureChecks(unittest.TestCase):
             self.assertEqual(got["exact_vs_batch"]["mean_kl"], 0.)
             self.assertEqual(got["batch_vs_single"]["mismatch_positions"], [2])
             self.assertAlmostEqual(got["exact_vs_single"]["mean_dnll"], np.log(2 / 3) / 2)
+            native = np.zeros((2, 3), dtype="<f4")
+            arm = compare_full(d, exact, seq, 1, native=native)
+            self.assertEqual(arm["batch_vs_native"]["mean_kl"], 0.)
+            self.assertAlmostEqual(arm["single_vs_native"]["mean_dnll"], np.log(1.5) / 2)
+            with self.assertRaisesRegex(ValueError, "native rows"):
+                compare_full(d, exact, seq, 1, native=native[:1])
+            native[1, 0] = np.nan
+            with self.assertRaisesRegex(ValueError, "native rows"):
+                compare_full(d, exact, seq, 1, native=native)
             with self.assertRaisesRegex(ValueError, "history"):
                 compare_full(d, exact, dict(seq, tokens=[2, 0, 0, 2]), 1)
             with self.assertRaisesRegex(ValueError, "positions"):
