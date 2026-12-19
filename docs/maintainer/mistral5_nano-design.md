@@ -1508,6 +1508,57 @@ lower the hit rate.
     performance or quality qualification. Local links, tables
     and `git diff --cached --check` passed.
 
+- **Built (2026-12-19, Codex)** — `f0c36a005` selects the
+  measured A16 schedule (serialize at ≥16, §11), removes the
+  other signal trial and `INFERNIX_TMP_MISTRAL5_MX_NOTIFY`
+  from `src/core/temporary_switches.cpp` and
+  `src/ops/offloaded_sparse_moe/cuda/{narrow_mxfp4.cuh,nvfp4_pass.cu}`.
+  Includes tests of `c0a315713` and `64f4468a2`. Windows MSVC
+  Release CUDA 13.4.92 RTX 5090. `build_native_target.bat
+  infernix_bench infernix_mistral5_prefill_real_test
+  infernix_ops_offloaded_moe_test infernix_mistral5_sparse_mqa_test
+  infernix_mistral5_pair_real_test` passed with the pending teacher
+  forcing and prefix probe edits. `infernix_mistral5_sparse_mqa_test`
+  passed 18 mixer cases including blocked, dense→sparse,
+  lossless and verification. No arithmetic mutation here.
+  - `infernix_ops_offloaded_moe_test offloaded_moe_mxfp4
+    --bench-a8 2 1 2 8 16 64 512 4096` and `--bench` in place
+    of `--bench-a8`. Same resident timings as §9.8, A8, A16,
+    A16, A8 order. µs per call at the seven widths in order.
+    - A16 40.69,60.85,196.90,355.74,1067.42,4426.00,30509.60
+      and 40.69,60.89,197.56,355.63,1067.76,4425.43,30501.22.
+    - A8 65.73,72.89,159.68,277.15,722.57,1725.32,10835.65
+      and 65.81,72.94,159.89,277.42,722.81,1730.45,10857.54.
+      Lost at 1/2, up to +61.7%. Won at 8 and above in both.
+  - `infernix_bench` as §11 `landing-pp-1`, serial staging
+    (overlap unset), using `activation-pp-1`, x=A16, y=add
+    `--a8-activations`. One process per arm, K0 y then x,
+    K1 x then y, INT8 KV, 4096+128 prompt/output, four
+    repetitions each. JSON config checked. Python summed time
+    and tokens by phase. Different math, expert work and tokens
+    possible. A8 includes GPU misses and 336676864 fewer
+    workspace bytes. The comparison is to serial A16. The
+    faster A16 staging experiments are reported separately.
+  - K0 x/y load 11.31/12.57 s, seeded 3508/3559, frames
+    7016/7118. Prefill 1231.28/2092.71 tok/s, 37.34–42.77%
+    less time. Decode 133.48/97.60 tok/s, all four slower
+    (+34.67–39.89%). Wall sum 17.188/13.119 s, 4/4 improved.
+  - K1 x/y load 11.06/10.87 s, seeded 3350/3401, frames
+    6700/6801. Prefill 1220.74/2061.02 tok/s, 37.67–42.10%
+    less time. Decode 151.27/114.31 tok/s, all four slower
+    (+30.01–36.10%). Accepted 46/81 vs 43/84 every time.
+    Wall sum 16.865/12.487 s, 4/4 improved.
+  - `INFERNIX_TEST_MISTRAL5_FULL=<full> INFERNIX_TEST_MISTRAL5_CORPUS=r1-4096.ids
+    INFERNIX_TEST_MISTRAL5_GRAPHS=1 INFERNIX_TEST_MISTRAL5_A8=1
+    infernix_mistral5_prefill_real_test` passed cold logits, IDs
+    and 11/18 accepted, eager vs graphs. K1 frames 6808 vs
+    6807. All steps passed. The shell exited 1 on a duplicated
+    finally after GPU release at 02:18:50. Confirmed one logged
+    take/release and lock absent. Removed duplicate from local
+    driver, rejected nested cleanup and rechecked syntax.
+    No automatic A8 given §14.4 drift and slower decode.
+    Links, tables and `git diff --cached --check` passed.
+
 | Route class | Candidates (existing kernels instantiated at the new shapes, default tiles) | Measured |
 |---|---|---|
 | Decode/verify dense, 1-16 columns | Q8 three-stage / stream GEMV (A16); MXFP8 W8A16 GEMV; MXFP8 W8A8 and Q8 one-limb A8 GEMVs (O4's second reading); `bf16_p12` (`--weights exact`) | op time; error against FP64 |
