@@ -6775,6 +6775,17 @@ Tests taken from bugs other engines found on related Ops:
     context, MTP or vision check. Links, tables and
     `git diff --cached --check` passed.
 
+- **Claimed (2026-12-19, Codex)** — Extend O17 to the
+  native Engine and the actual MTP verification path. Replay
+  the four pinned 129-token histories on exact BF16 and served
+  INT8 KV profiles. Compare every target logit across plain
+  generation, K1 and scoring on each invariant profile. Require
+  real acceptance and corrections. Report full-vocabulary
+  KL, flips, target NLL and extremes against lossless and
+  both llama.cpp modes. Only the exact-weight arm matches
+  the GGUF weight representation. Treat the served comparison
+  as an end-to-end diagnostic, separate from the O3 gate.
+
 - **Built (2026-12-18, Codex)** — Full-depth blocked-reference
   pilot for `aafe0c8da` using `apps/perplexity/main.cpp` on
   `08de01cc9` (proposal trial in this binary unused by scoring).
