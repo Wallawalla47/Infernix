@@ -70,7 +70,7 @@ struct Fixture {
         return std::size_t{kKey} * kValue * kHeads * sequences;
     }
 
-    template <int Rows>
+    template <int Rows, int Columns = 1>
     void tile(cudaStream_t stream) {
         namespace gd = ops::detail::gated_delta_net;
         const gd::GdpDirectAccess access{
@@ -81,7 +81,7 @@ struct Fixture {
             static_cast<const float*>(state.p), static_cast<float*>(state.p), 1.0F / std::sqrt(128.0F)};
         const dim3 grid(kHeads, 1, kValue / (gd::kNumWarps * Rows));
         const dim3 block(32, gd::kNumWarps, 1);
-        CUDA_CHECK(pdl::launch_consumer({grid, block, 0, stream}, gd::gdp_direct_rows_kernel<Rows>, access, columns));
+        CUDA_CHECK(pdl::launch_consumer({grid, block, 0, stream}, gd::gdp_direct_rows_kernel<Rows, Columns>, access, columns));
     }
 
     void direct(cudaStream_t stream) {
@@ -139,6 +139,11 @@ void run(Form form, int columns, int sequences, const Options& o, DeviceContext&
         case Form::Direct:
             if (rows == 1) { f.tile<1>(s); }
             else if (rows == 2) { f.tile<2>(s); }
+            else if (rows == 12) { f.tile<1, 2>(s); }
+            else if (rows == 14) { f.tile<1, 4>(s); }
+            else if (rows == 22) { f.tile<2, 2>(s); }
+            else if (rows == 24) { f.tile<2, 4>(s); }
+            else if (rows == 28) { f.tile<2, 8>(s); }
             else { f.direct(s); }
             break;
         case Form::Gating: f.prepare_gates(s); break;
@@ -165,7 +170,9 @@ void run(Form form, int columns, int sequences, const Options& o, DeviceContext&
     const ColdTiming t = measure_cold_graph_prepared(reset, graph, flush, ctx.stream, o.warmup, o.repeat);
     const double bytes = f.state_bytes(form) + f.input_bytes(form);
     const char* label = form == Form::BatchUpdate ? "batch-update" : form == Form::Gating ? "gdp-gating" :
-                        rows == 1 ? "direct-1" : rows == 2 ? "direct-2" : "direct";
+                        rows == 1 ? "direct-1" : rows == 2 ? "direct-2" : rows == 12 ? "direct-1x2" :
+                        rows == 14 ? "direct-1x4" : rows == 22 ? "direct-2x2" : rows == 24 ? "direct-2x4" :
+                        rows == 28 ? "direct-2x8" : "direct";
     std::printf("%-12s %5s=%-5d median %8.2f us  min %8.2f  p95 %8.2f  state %6.2f MiB + inputs %6.2f MiB  "
                 "%7.1f GB/s  fnv %016llx\n",
                 label, form == Form::BatchUpdate ? "B" : form == Form::Direct ? "T" : "C", columns, t.median_us,
@@ -202,7 +209,7 @@ int main(int argc, char** argv) {
         for (const int b : {1, 2, 4, 8}) { run(Form::BatchUpdate, b, b, o, ctx, flush); }
         for (const int t : {1, 2, 4, 8, 16, 17, 32, 64, 256, 1024, 4096, 16384}) {
             std::vector<unsigned char> expected;
-            for (int rows : {4, 2, 1}) { run(Form::Direct, t, 1, o, ctx, flush, rows, &expected); }
+            for (int rows : {4, 2, 1, 12, 14, 22, 24, 28}) { run(Form::Direct, t, 1, o, ctx, flush, rows, &expected); }
         }
         for (const int c : {1, 8, 128, 1024}) { run(Form::Gating, c, 1, o, ctx, flush); }
         return 0;

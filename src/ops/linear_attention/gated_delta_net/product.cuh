@@ -206,7 +206,7 @@ struct GdpDirectAccess {
 // A direct call owns a single stream of tokens. Give each warp fewer
 // value rows so the 24 heads can occupy more than 96 CTAs. Columns
 // remain serial. Every lane still owns four consecutive key elements.
-template <int Rows>
+template <int Rows, int Columns = 1>
 __global__ void __launch_bounds__(kWarpSize * kNumWarps, 2)
     gdp_direct_rows_kernel(GdpDirectAccess access, std::int32_t width) {
     static_assert(Rows == 1 || Rows == 2);
@@ -218,36 +218,52 @@ __global__ void __launch_bounds__(kWarpSize * kNumWarps, 2)
     for (int r = 0; r < Rows; ++r) {
         load_qk_lane(state[r], access.state_read_base(coord) + (coord.dv_base + r) * kStateDim, coord.dqk_base);
     }
-    for (int t = 0; t < width; ++t) {
-        float g, beta[kGdpSteps];
-        access.gates(coord, t, g, beta);
-        RawQkLane key[kGdpSteps];
-        float v[kGdpSteps];
+    // Fetch independent columns together. Only the final group can
+    // be short. Clamp its unused fetches to the last valid column.
+    for (int start = 0; start < width;) {
+        struct Packet {
+            RawQkLane key[kGdpSteps], q;
+            float v[kGdpSteps], beta[kGdpSteps], g;
+        } input[Columns];
+        const int count = min(width - start, Columns);
 #pragma unroll
-        for (int j = 0; j < kGdpSteps; ++j) {
-            key[j] = load_raw_qk_lane(access.key_ptr(coord, t, j), coord.dqk_base);
-            v[j] = coord.lane < Rows ? __bfloat162float(access.value_ptr(coord, t, j)[coord.dv_base + coord.lane])
-                                    : 0.0f;
+        for (int col = 0; col < Columns; ++col) {
+            const int t = start + min(col, count - 1);
+            auto& in = input[col];
+            access.gates(coord, t, in.g, in.beta);
+#pragma unroll
+            for (int j = 0; j < kGdpSteps; ++j) {
+                in.key[j] = load_raw_qk_lane(access.key_ptr(coord, t, j), coord.dqk_base);
+                in.v[j] = coord.lane < Rows
+                    ? __bfloat162float(access.value_ptr(coord, t, j)[coord.dv_base + coord.lane]) : 0.0f;
+            }
+            in.q = load_raw_qk_lane(access.query_ptr(coord, t), coord.dqk_base);
         }
-        auto q = load_raw_qk_lane(access.query_ptr(coord, t), coord.dqk_base);
 #pragma unroll
-        for (int j = 0; j < kGdpSteps; ++j) {
-            normalize_qk_lane<true>(key[j].value, coord.lane);
-            if (j == 0) { apply_gdp_step<true>(state, key[j].value, v[j], expf(g), beta[j]); }
-            else { apply_gdp_step<false>(state, key[j].value, v[j], 1.0f, beta[j]); }
-        }
-        normalize_qk_lane<true>(q.value, coord.lane);
-        // Same XOR tree as the four-row reduce-scatter.
+        for (int col = 0; col < Columns; ++col) {
+            if (col >= count) { continue; }
+            const int t = start + col;
+            auto& in = input[col];
 #pragma unroll
-        for (int r = 0; r < Rows; ++r) {
-            float sum = 0.0f;
+            for (int j = 0; j < kGdpSteps; ++j) {
+                normalize_qk_lane<true>(in.key[j].value, coord.lane);
+                if (j == 0) { apply_gdp_step<true>(state, in.key[j].value, in.v[j], expf(in.g), in.beta[j]); }
+                else { apply_gdp_step<false>(state, in.key[j].value, in.v[j], 1.0f, in.beta[j]); }
+            }
+            normalize_qk_lane<true>(in.q.value, coord.lane);
+            // Same XOR tree as the four-row reduce-scatter.
 #pragma unroll
-            for (int c = 0; c < kQkPerLane; ++c) { sum += state[r][c] * q.value[c]; }
-            sum = warp_sum<kWarpSize>(sum);
-            if (coord.lane == 0) {
-                access.output_ptr(coord, t)[coord.dv_base + r] = __float2bfloat16(sum * access.scale);
+            for (int r = 0; r < Rows; ++r) {
+                float sum = 0.0f;
+#pragma unroll
+                for (int c = 0; c < kQkPerLane; ++c) { sum += state[r][c] * in.q.value[c]; }
+                sum = warp_sum<kWarpSize>(sum);
+                if (coord.lane == 0) {
+                    access.output_ptr(coord, t)[coord.dv_base + r] = __float2bfloat16(sum * access.scale);
+                }
             }
         }
+        start += count;
     }
 #pragma unroll
     for (int r = 0; r < Rows; ++r) {
