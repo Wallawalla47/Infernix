@@ -63,7 +63,7 @@ class Point:
     artifact: Path
     speculative_mode: str
     speculative_backend: str
-    draft_tokens: int
+    draft_tokens: int | None
     sampling_mode: str
     kv_dtype: str
     suite: str
@@ -119,7 +119,7 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--mode",
         action="append",
-        choices=tuple(corpus.SPECULATIVE_MODES),
+        choices=tuple(corpus.CONCURRENCY_MODES),
         help="speculative mode; repeat to select multiple (default: mtp0 and mtp3)",
     )
     parser.add_argument(
@@ -234,7 +234,7 @@ def build_points(
     points: list[Point] = []
     for target, artifact in artifacts:
         for mode_name in mode_names:
-            backend, draft_tokens = corpus.SPECULATIVE_MODES[mode_name]
+            backend, draft_tokens = corpus.CONCURRENCY_MODES[mode_name]
             for suite in args.suite:
                 for concurrency in args.concurrency:
                     points.append(
@@ -358,7 +358,7 @@ def server_command(
                 "--spec",
                 point.speculative_backend,
                 "--draft-tokens",
-                str(point.draft_tokens),
+                "auto" if point.draft_tokens is None else str(point.draft_tokens),
                 "--lm-head-draft",
             ]
         )
@@ -386,6 +386,16 @@ def server_command(
             ]
         )
     return command
+
+
+def resolved_point(event: dict[str, Any], point: Point) -> Point:
+    """Read the deployed draft window without substituting a benchmark default."""
+    if point.draft_tokens is not None:
+        return point
+    depth = event.get("engine", {}).get("speculative_draft_window")
+    if type(depth) is not int or depth <= 0:
+        raise corpus.CampaignError("automatic MTP did not resolve a positive draft window")
+    return dataclasses.replace(point, draft_tokens=depth)
 
 
 def validate_server_start(
@@ -925,6 +935,7 @@ def run_point(
 
     with corpus.RunningServer(command, "127.0.0.1", args.port, server_log) as server:
         server_start = server.wait_until_ready()
+        point = resolved_point(server_start, point)
         server_instance_id, prefill_signature = validate_server_start(server_start, point, args)
         if point.suite == "corpus-makespan" and point.concurrency == 1:
             # Persist full responses and the existing per-request metrics off the HTTP send path.
@@ -1057,6 +1068,7 @@ SUMMARY_FIELDS = (
     "target",
     "prefill_signature",
     "speculative_mode",
+    "draft_tokens",
     "sampling_mode",
     "kv_dtype",
     "corpus_order_seed",
@@ -1082,6 +1094,7 @@ def summary_row(report: dict[str, Any]) -> dict[str, Any]:
         "target": report["target"],
         "prefill_signature": report["prefill_signature"],
         "speculative_mode": report["speculative_mode"],
+        "draft_tokens": report["draft_tokens"],
         "sampling_mode": report["sampling_mode"],
         "kv_dtype": report["kv_dtype"],
         "corpus_order_seed": report.get("workload_order", {}).get("seed"),
@@ -1174,10 +1187,11 @@ def write_summaries(reports: Sequence[dict[str, Any]], output_dir: Path) -> None
         title = f"## {target} / {prefill_signature} / {kv_dtype} / {mode} / {suite}"
         if suite == "decode-saturation":
             table = markdown_table(
-                ("C", "Requests", "Steady s", "Avg batch", "Decode tok/s", "Speedup"),
+                ("C", "Drafts", "Requests", "Steady s", "Avg batch", "Decode tok/s", "Speedup"),
                 [
                     (
                         str(row["concurrency"]),
+                        str(row["draft_tokens"]),
                         str(row["request_count"]),
                         format_number(row["steady_seconds"]),
                         format_number(row["average_decode_batch"]),
@@ -1191,6 +1205,7 @@ def write_summaries(reports: Sequence[dict[str, Any]], output_dir: Path) -> None
             table = markdown_table(
                 (
                     "C",
+                    "Drafts",
                     "Requests",
                     "Makespan s",
                     "Requests/s",
@@ -1202,6 +1217,7 @@ def write_summaries(reports: Sequence[dict[str, Any]], output_dir: Path) -> None
                 [
                     (
                         str(row["concurrency"]),
+                        str(row["draft_tokens"]),
                         str(row["request_count"]),
                         format_number(row["makespan_seconds"]),
                         format_number(row["requests_per_second"], 4),

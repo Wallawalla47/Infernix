@@ -31,6 +31,10 @@ SPECULATIVE_MODES = {
     "dflash2_7": ("dflash2", 7),
 }
 DEFAULT_MODES = ("mtp0", "mtp3")
+# A concurrency point owns a fresh server and records its resolved
+# window. Serial campaigns can resume across processes and keep fixed
+# depths. Both write per-request summaries for one-lane corpus runs.
+CONCURRENCY_MODES = {**SPECULATIVE_MODES, "mtp-auto": ("mtp", None)}
 SAMPLING_MODES = ("stochastic", "greedy")
 KV_CACHE_NAMES = {
     "bf16": "bf16",
@@ -1148,7 +1152,7 @@ def build_summary_rows(
     rows: list[dict[str, Any]] = []
     for target in target_order:
         for mode_name in mode_names:
-            backend, _ = SPECULATIVE_MODES[mode_name]
+            backend, _ = CONCURRENCY_MODES[mode_name]
             if backend == "none":
                 for fixture in NIAH_FIXTURES:
                     rows.append(
@@ -1249,6 +1253,8 @@ def mode_display_name(mode_name: str) -> str:
         return "MTP0"
     if mode_name == "mtp3":
         return "MTP3"
+    if mode_name == "mtp-auto":
+        return "MTP automatic depth"
     if mode_name == "dflash7":
         return "DFlash block=8 (k=7)"
     if mode_name == "dflash2_7":

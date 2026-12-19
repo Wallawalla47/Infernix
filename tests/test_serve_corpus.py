@@ -221,9 +221,9 @@ def test_case_only_artifact_aliases_do_not_share_a_file_on_a_case_insensitive_fi
 @pytest.mark.parametrize(
     "kv_dtype,cache_name", [("int8", "int8-group64"), ("fp8", "fp8-e4m3-row256")]
 )
-@pytest.mark.parametrize("concurrent", [False, True])
+@pytest.mark.parametrize("concurrent,mode", [(False, "mtp0"), (True, "mtp0"), (True, "mtp-auto")])
 def test_selected_kv_reaches_server_and_is_verified(
-    tmp_path, kv_dtype, cache_name, concurrent
+    tmp_path, kv_dtype, cache_name, concurrent, mode
 ):
     artifact = tmp_path / "model.ninfer"
     artifact.touch()
@@ -233,7 +233,7 @@ def test_selected_kv_reaches_server_and_is_verified(
         "--output",
         str(tmp_path),
         "--mode",
-        "mtp0",
+        mode,
         "--kv-dtype",
         kv_dtype,
     ]
@@ -275,6 +275,25 @@ def test_selected_kv_reaches_server_and_is_verified(
             pending_timeout_ms=concurrency.PENDING_TIMEOUT_MS,
             log_stats_interval_ms=concurrency.STATS_INTERVAL_MS,
         )
+        if mode == "mtp-auto":
+            assert command[command.index("--draft-tokens") + 1] == "auto"
+            assert command[command.index("--spec") + 1] == "mtp" and "--lm-head-draft" in command
+            for bad in (None, False, True, 0, -1, "1"):
+                engine["speculative_draft_window"] = bad
+                with pytest.raises(corpus.CampaignError, match="positive draft window"):
+                    concurrency.resolved_point(event, point)
+            engine.update(speculative_backend="mtp", proposal_head="optimized")
+            for k in (1, 3):
+                engine["speculative_draft_window"] = k
+                resolved = concurrency.resolved_point(event, point)
+                assert resolved.draft_tokens == k and resolved.key == point.key
+                assert concurrency.validate_server_start(event, resolved, args) == ("instance", "bindings")
+            point = resolved
+            for field, value in (("proposal_head", "full"), ("speculative_backend", "none"),
+                                 ("speculative_draft_window", 1)):
+                wrong = dict(event, engine={**engine, field: value})
+                with pytest.raises(corpus.CampaignError, match="configuration mismatch"):
+                    concurrency.validate_server_start(wrong, point, args)
         validate = lambda: concurrency.validate_server_start(event, point, args)
     else:
         args = corpus.parse_args(common)

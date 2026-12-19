@@ -58,6 +58,13 @@ model pages identify that shared source.
 
 ### Corpus makespan
 
+For a deployed MTP depth trial use `run_serve_concurrency.py --mode mtp-auto`.
+This requests `--spec mtp --draft-tokens auto --lm-head-draft` on each
+fresh server. The point and its one-lane request records carry the
+positive draft window reported at startup. Report it at each concurrency.
+Keep fixed-depth comparisons separate. This option does not change the
+corpus order, sampling settings or stopping rules.
+
 Each concurrency point starts a fresh server. The runner shuffles the fixed request set once with
 seed `20260811` and preserves its ordered HTTP send sequence at every C. Exactly C persistent
 workers submit their next request after reading their current response. Makespan starts at worker
