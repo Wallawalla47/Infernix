@@ -15,7 +15,7 @@
 namespace infernix::ops {
 namespace detail::gated_delta_net {
 
-// Both kernels wait before their first read: the state slots' writers (a previous call, a restore or a fold) are not
+// The kernels wait before their first read: the state slots' writers (a previous call, a restore or a fold) are not
 // known to be far enough back in the stream for a read ahead of the wait.
 __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     gdp_recurrent_direct_kernel(GdpDirectAccess access, std::int32_t width) {
@@ -25,6 +25,74 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     load_state_tile(state, access.state_read_base(coord), coord);
     run_gdp_sequence<GdpOutputEffects>(state, access, coord, width);
     store_state_tile(state, access.state_write_base(coord), coord);
+}
+
+// A direct call owns a single stream of tokens. Give each warp fewer
+// value rows so the 24 heads can occupy more than 96 CTAs. Columns
+// remain serial. Every lane still owns four consecutive key elements.
+inline constexpr int kPromptRows = 2, kPromptColumns = 8;
+__global__ void __launch_bounds__(kWarpSize * kNumWarps, 2)
+    gdp_recurrent_prompt_kernel(GdpDirectAccess access, std::int32_t width) {
+    constexpr int Rows = kPromptRows, Columns = kPromptColumns;
+    auto coord = access.coordinates();
+    coord.dv_base = (blockIdx.z * kNumWarps + threadIdx.y) * Rows;
+    pdl::enter_streaming();
+    __align__(16) float state[Rows][kQkPerLane];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        load_qk_lane(state[r], access.state_read_base(coord) + (coord.dv_base + r) * kStateDim, coord.dqk_base);
+    }
+    // Fetch independent columns together. Only the final group can
+    // be short. Clamp its unused fetches to the last valid column.
+    for (int start = 0; start < width;) {
+        struct Packet {
+            RawQkLane key[kGdpSteps], q;
+            float v[kGdpSteps], beta[kGdpSteps], g;
+        } input[Columns];
+        const int count = min(width - start, Columns);
+#pragma unroll
+        for (int col = 0; col < Columns; ++col) {
+            const int t = start + min(col, count - 1);
+            auto& in = input[col];
+            access.gates(coord, t, in.g, in.beta);
+#pragma unroll
+            for (int j = 0; j < kGdpSteps; ++j) {
+                in.key[j] = load_raw_qk_lane(access.key_ptr(coord, t, j), coord.dqk_base);
+                in.v[j] = coord.lane < Rows
+                    ? __bfloat162float(access.value_ptr(coord, t, j)[coord.dv_base + coord.lane]) : 0.0f;
+            }
+            in.q = load_raw_qk_lane(access.query_ptr(coord, t), coord.dqk_base);
+        }
+#pragma unroll
+        for (int col = 0; col < Columns; ++col) {
+            if (col >= count) { continue; }
+            const int t = start + col;
+            auto& in = input[col];
+#pragma unroll
+            for (int j = 0; j < kGdpSteps; ++j) {
+                normalize_qk_lane<true>(in.key[j].value, coord.lane);
+                if (j == 0) { apply_gdp_step<true>(state, in.key[j].value, in.v[j], expf(in.g), in.beta[j]); }
+                else { apply_gdp_step<false>(state, in.key[j].value, in.v[j], 1.0f, in.beta[j]); }
+            }
+            normalize_qk_lane<true>(in.q.value, coord.lane);
+            // Same XOR tree as the four-row reduce-scatter.
+#pragma unroll
+            for (int r = 0; r < Rows; ++r) {
+                float sum = 0.0f;
+#pragma unroll
+                for (int c = 0; c < kQkPerLane; ++c) { sum += state[r][c] * in.q.value[c]; }
+                sum = warp_sum<kWarpSize>(sum);
+                if (coord.lane == 0) {
+                    access.output_ptr(coord, t)[coord.dv_base + r] = __float2bfloat16(sum * access.scale);
+                }
+            }
+        }
+        start += count;
+    }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        store_qk_lane(state[r], access.state_write_base(coord) + (coord.dv_base + r) * kStateDim, coord.dqk_base);
+    }
 }
 
 __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
@@ -357,8 +425,14 @@ void gated_delta_product(const Tensor& q, const Tensor& k, const Tensor& v, cons
                                       {static_cast<const float*>(g.data), static_cast<const float*>(beta.data)},
                                       static_cast<const float*>(state_in.data), static_cast<float*>(state_out.data),
                                       scale};
-    const dim3 grid(static_cast<unsigned>(heads), 1, static_cast<unsigned>(gdp::kGdpStateTiles));
     const dim3 block(kWarpSize, gdp::kNumWarps, 1);
+    if (heads == kGdpHeads && tokens >= gdp::kPromptColumns) {
+        constexpr int tiles = kGdpValueDim / (gdp::kNumWarps * gdp::kPromptRows);
+        const dim3 grid(static_cast<unsigned>(heads), 1, tiles);
+        CUDA_CHECK(pdl::launch_consumer({grid, block, 0, stream}, gdp::gdp_recurrent_prompt_kernel, access, tokens));
+        return;
+    }
+    const dim3 grid(static_cast<unsigned>(heads), 1, static_cast<unsigned>(gdp::kGdpStateTiles));
     CUDA_CHECK(pdl::launch_consumer({grid, block, 0, stream}, gdp::gdp_recurrent_direct_kernel, access, tokens));
 }
 

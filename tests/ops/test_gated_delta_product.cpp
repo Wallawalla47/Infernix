@@ -323,7 +323,7 @@ int check_split_and_form_invariance(std::uint32_t seed) {
     DeviceBuffer split_state = to_device_f32(state);
     DeviceBuffer split_out(out_elements * 2);
     int first = 0;
-    for (const int count : {1, 5, 16, kTokens - 22}) {
+    for (const int count : {1, 7, 8, 9, kTokens - 25}) {
         run_direct(device, first, count, split_state.p, split_state.p, split_out.p);
         first += count;
     }
@@ -1062,7 +1062,9 @@ INFERNIX_OP_TEST(gated_delta_product) {
     }
     int failures = 0;
     std::uint32_t seed = 1000;
-    for (const int tokens : {1, 2, 7, 64, 257}) { failures += check_direct(tokens, Pattern::Ordinary, false, seed++); }
+    for (const int tokens : {1, 2, 7, 8, 9, 15, 16, 17, 64, 257}) {
+        failures += check_direct(tokens, Pattern::Ordinary, false, seed++);
+    }
     for (const Pattern pattern : {Pattern::StrongDecay, Pattern::WeakDecay, Pattern::UnitBeta,
                                   Pattern::NearCollinearKeys, Pattern::ZeroState, Pattern::LargeState}) {
         failures += check_direct(33, pattern, false, seed++);
