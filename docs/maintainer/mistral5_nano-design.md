@@ -2678,6 +2678,104 @@ the code before it the cases fail (an unregistered profile).
   the full model with staging and the new arithmetic separately
   and together before selecting widths.
 
+- **Built (2026-12-19, Codex)** — `020539117`, claim
+  `833855f5f`, `src/core/temporary_switches.cpp` and
+  `src/ops/offloaded_sparse_moe/cuda/{nvfp4_pass.cu,
+  narrow_mxfp4.cuh,mxfp4_a16_mma.cuh}`. One 16×8 warp
+  per row group and column tile. Two signed × unsigned
+  and one signed × signed K32 MMAs recover every block's
+  exact dot. Use 64-bit sums for exponent spreads ≤26,
+  rescan live words if necessary and use 128 bits for
+  wider rows. Reuse the existing h row in place after
+  rounding up and applying the ReLU² table. Split streams
+  keep the per-column implementation. Trial control
+  `INFERNIX_TMP_MISTRAL5_MX_INTEGER` sets the minimum
+  width, zero disables. No artifact change or repack.
+  - Windows RTX 5090 CUDA 13.4.92 MSVC Release, build
+    §12 `658b00df6` rerun. `INFERNIX_MXFP4_EXPERT_FIXTURE=.../fixtures/l5e74;.../fixtures/l30e1
+    infernix_ops_offloaded_moe_test offloaded_moe_mxfp4`
+    passed at 0 and 1. A16 exact per entry, mixed frames,
+    CPU, fetch and fork controls, landing logs, overlap and
+    repeats under traffic. 2 checkpoint + 78 random experts,
+    1/3/9/16/40/300 columns, dead blocks, spread through
+    88. MXFP8 control worst relative L2 .00183239 and
+    error/peak .00383028 both times. Its swapped row halves
+    caught. No additional fault injections.
+  - Same command plus `--bench 2 1 2 8 16 32 64 128 256
+    512 1024 4096`, order 0/1/1/0. Mean of the two runs
+    in µs per whole resident layer call, top-10 of 512,
+    16 routings × 20 CUDA Graph replays. Direction same
+    in both pairs at each width. T counts input columns.
+
+  | T | Per column µs | Integer MMA µs | Change |
+  |---:|---:|---:|---:|
+  | 1 | 40.55 | 63.98 | +57.78% |
+  | 2 | 60.47 | 86.71 | +43.41% |
+  | 8 | 197.46 | 251.41 | +27.32% |
+  | 16 | 354.65 | 495.83 | +39.81% |
+  | 32 | 634.71 | 811.77 | +27.90% |
+  | 64 | 1063.26 | 1225.59 | +15.27% |
+  | 128 | 1643.72 | 1589.47 | −3.30% |
+  | 256 | 2588.87 | 1872.93 | −27.65% |
+  | 512 | 4430.30 | 3142.93 | −29.06% |
+  | 1024 | 8124.04 | 5456.85 | −32.83% |
+  | 4096 | 30535.22 | 19705.54 | −35.47% |
+
+  - `--bench 32 16 64 512 4096` reverse order 1/0,
+    all-wide groups. Baseline → integer µs 373.33 → 606.62,
+    1119.44 → 1351.96, 4981.37 → 3458.93 and
+    34813.63 → 21225.97. Both narrow widths lost again.
+    Test 128 as the minimum on the model.
+  - `infernix_bench --weights <full> --weight-set served
+    --corpus mixed-16k.ids --kv-dtype int8 --max-ctx 8192
+    -o json --prefill-chunk 4096 -pg 4096,128 -r 4 --warmup 0
+    --output-file integer-pp-1/<arm>-k<K>.json` with
+    `--spec off` then `--spec mtp --draft-tokens 1`, one
+    fresh process per arm, calibrated C1. K0 order a→d,
+    K1 d→a. `INFERNIX_TMP_MISTRAL5_LANDING_OVERLAP`
+    0/0/4/4 (32 slots serial or 2×128 overlap) and
+    `INFERNIX_TMP_MISTRAL5_MX_INTEGER` 0/128/0/128.
+    Python 3.11 json, 16384/prefill and 512/decode
+    summed seconds, wall excludes startup. Same K1
+    acceptance 46/81 on all 16 requests.
+
+  | K | Arm | Load s | Frames | Workspace B | Prefill s in order | Prompt tok/s | Decode tok/s | Total s |
+  |---|---|---:|---:|---:|---|---:|---:|---:|
+  | 0 | a | 10.73 | 7016 | 1365108992 | 3.754,3.147,3.149,3.152 | 1240.99 | 134.50 | 17.056 |
+  | 0 | b | 10.63 | 7016 | 1365108992 | 2.579,2.008,2.002,2.008 | 1905.80 | 135.10 | 12.431 |
+  | 0 | c | 10.67 | 6792 | 2113792256 | 2.733,2.317,2.369,2.368 | 1674.24 | 133.44 | 13.669 |
+  | 0 | d | 10.66 | 6792 | 2113792256 | 2.438,1.868,1.857,1.851 | 2044.39 | 134.82 | 11.860 |
+  | 1 | a | 10.88 | 6700 | 1421513728 | 3.755,3.199,3.198,3.186 | 1228.34 | 152.37 | 16.754 |
+  | 1 | b | 10.79 | 6700 | 1421513728 | 2.592,2.063,2.048,2.048 | 1872.19 | 151.39 | 12.188 |
+  | 1 | c | 10.83 | 6476 | 2170196992 | 2.759,2.350,2.391,2.403 | 1654.53 | 152.72 | 13.316 |
+  | 1 | d | 10.84 | 6476 | 2170196992 | 2.480,1.936,1.929,1.923 | 1981.47 | 152.81 | 11.678 |
+
+  - Per-column → integer saved prefill and total time in
+    all 16 matched pairs. Serial K0/K1 prefill −34.88/−34.39%,
+    total −27.12/−27.25%. Overlap prefill −18.11/−16.50%,
+    total −13.24/−12.30%. Decode time changed −.45/+.65%
+    serial (three K1 losses, worst +1.79%) and −1.02/−.06%
+    overlapped (two K1 losses, worst +.54%). Serial K1 gained
+    3/3/1/1 hits, other integer pairs had equal hit counts.
+    Giving the integer path permanent overlap space cost
+    224 frames and saved 6.78/5.51% prefill. Decode time
+    +.21/−.93%, five individual losses through +.98%.
+    Combined d vs a saved 30.47/30.29% total time. Decode
+    −.24/−.29%, five individual losses through +1.06%.
+    This does not establish better decode. Short-prompt
+    losses from permanent capacity still apply (§11).
+  - `INFERNIX_TEST_MISTRAL5_FULL=<full>
+    INFERNIX_TEST_MISTRAL5_CORPUS=r1-4096.ids
+    INFERNIX_TEST_MISTRAL5_GRAPHS=1
+    infernix_mistral5_prefill_real_test` at d passed cold
+    K0/K1, eager and captured. Equal logits at prompts
+    2047 and 4096, same 31 greedy IDs and 12/18 accepted
+    on both K1 runs. K0/K1 frames 6798/6482. No direct
+    external quality comparison in this run. Verify both
+    sides of the width boundary again after removing the
+    control. Local links, tables and `git diff --cached --check`
+    passed.
+
 - **Claimed (2026-12-19, Codex)** — D5 prompt-only W4A4
   experts. Check native K64 MXFP4 × MXFP4, two UE8M0 scales
   per operand, with the release assembler. If supported, add
