@@ -137,7 +137,7 @@ constexpr std::array kRules = {
     // Numerics and routes. Inkling 2 has no RoPE (it refuses YaRN) and no head screens; the Qwen3.5 MoE heads have no
     // screen. Inkling 2's fast paths are registered by its configuration, not selected by name in the launcher.
     OptionRule{"--rope-yarn-factor", kQwenModels, 0, "", nullptr},
-    OptionRule{"--no-head-screens", kDense | kQwen4Models, 0, "", nullptr},
+    OptionRule{"--no-head-screens", kDense | kQwen4Models | kMistral5, 0, "", nullptr},
     OptionRule{"--fast-path", kQwenModels, 0, "", nullptr},
     OptionRule{"--no-fast-path", kQwenModels, 0, "", nullptr},
     // The Qwen4 family runs its decode rounds as CUDA graphs (validate_engine_options).

@@ -3,8 +3,10 @@
 #include "models/mistral5/execution/sparse_mqa.h"
 #include "models/mistral5/execution/latent.h"
 #include "models/mistral5/execution/ffn.h"
+#include "core/weight_view.h"
 
 #include <optional>
+#include <variant>
 
 namespace infernix::models::mistral5 {
 
@@ -30,13 +32,18 @@ void mtp_history(const MtpOperands& p, const Tensor& embedding, const Tensor& hi
 struct IndexedHead {
     Weight weight;
     Tensor ids;
+    std::optional<Weight> screen;
+};
+
+struct DraftRows {
+    Weight up, down;
 };
 
 struct DraftBlock {
     MtpOperands stem;
     LatentOperands latent;
     FfnOperands shared;
-    Weight experts_up, experts_down;
+    std::variant<DraftRows, ExpertBankPlanes> experts;
     Tensor shortcut_norm, ffn_norm, final_norm;
     std::optional<IndexedHead> proposal;
 };

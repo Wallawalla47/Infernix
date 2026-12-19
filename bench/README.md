@@ -152,6 +152,28 @@ Use `--compare-heads` with a Nano artifact containing a Q4 proposal
 head to pair full and indexed drafting. Both arms start with a fresh
 calibrated expert cache. This comparison requires matching generated
 IDs and stop reasons. Proposal and acceptance counts can differ.
+Use `--compare-screens` on a `--proposal --screen-heads` artifact
+to compare the same indexed Q4 proposals with and without the
+2-bit candidate screen. Omit `--spec-min-p` for that experiment.
+
+For the Nano MTP format trial, use a verified component rebuild. Build
+all variants from the same screened artifact and keep the same head.
+
+```bash
+python3.11 -m tools.bench.mistral5_acceptance --serve build/apps/infernix-serve --artifact VARIANT.infernix --report VERIFIED.json --out profiles/bench/nano-ceiling --frames 4096 --head indexed
+```
+
+The report is from `tools.convert.verify_mistral5` for that exact
+artifact. The first run can be the BF16 projection and MXFP4 expert
+control. Add `--control profiles/bench/nano-ceiling/acceptance.json`
+to compare later variants. Each arm checks K0, then depths 1–7
+or a subset such as `--depths 1 3`. Every request checks output
+IDs and termination against K0. The harness sets the trial frame
+cap for the child processes and verifies actual frames in every
+round. It pairs the route trace with the committed draft counts to
+measure conditional acceptance. Use a fresh output directory.
+The traces and fixed capacity make these acceptance runs unsuitable
+for reporting deployment speed.
 
 For a model with offloaded experts, JSON also reports the number of
 GPU frames in `memory.expert_frames` and, where available, each row's

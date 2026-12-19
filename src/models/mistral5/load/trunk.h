@@ -96,6 +96,7 @@ struct TrunkOptions {
     bool stream_experts = false;
     bool draft = false;
     bool indexed_head = false;
+    bool screen = false;
 };
 
 [[nodiscard]] TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions options = {});

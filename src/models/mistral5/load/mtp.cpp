@@ -52,7 +52,8 @@ bool has_q2_draft(const artifact::Reader& reader) {
     return true;
 }
 
-DraftBinding bind_draft(artifact::Binder& binder, LoadMatrixPlan& plan, const TextConfig& cfg, bool indexed) {
+DraftBinding bind_draft(artifact::Binder& binder, LoadMatrixPlan& plan, const TextConfig& cfg, bool indexed,
+                        bool screen) {
     const auto bank = [&](bool up) {
         artifact::ObjectHandle handle;
         const std::uint64_t rows = up ? 4096 : 768, k = up ? 768 : 4096;
@@ -81,11 +82,30 @@ DraftBinding bind_draft(artifact::Binder& binder, LoadMatrixPlan& plan, const Te
     const auto norm = [&](const char* name) {
         return binder.parameter(name, {3072}, artifact::Residency::Device, QType::BF16);
     };
+    const bool packed = binder.contains("mtp/moe/experts");
+    const auto packed_bank = [&] {
+        for (const auto& [name, _] : binder.reader().directory().bindings) {
+            if (name.starts_with("mtp/moe/experts/")) { throw artifact::ArtifactError("mixed MTP expert banks"); }
+        }
+        const auto ref = binder.parameter("mtp/moe/experts", {512, 768, 4096}, artifact::Residency::Device,
+                                          QType::MXFP4_E2M1_G32_E8M0);
+        if (ref.binding.parts.size() != 1 ||
+            binder.use(ref.name, "mtp/moe/latent_input").activation_policy != artifact::ActivationPolicy::A16Only) {
+            throw artifact::ArtifactError("expected one A16 MTP expert bank");
+        }
+        const auto& part = ref.binding.parts.front();
+        const auto& g = binder.reader().geometry(part.object);
+        if (part.begin || part.end != g.elements || g.shape != ref.shape || g.layout != QuantLayout::Mxfp4ExpertRg16) {
+            throw artifact::ArtifactError("incomplete MTP MXFP4 bank");
+        }
+        return part.object;
+    };
     DraftBinding b{bind_mtp_attention(binder, plan),
                    bind_latent(binder, plan, std::nullopt, WeightSet::Default, cfg),
                    bind_ffn(binder, plan, std::nullopt, WeightSet::Default, cfg.relu2_clamp),
-                   bank(true), bank(false), norm("mtp/moe/pre_norm"), norm("mtp/ffn_norm"), norm("mtp/final_norm")};
-    if (binder.reader().geometry(b.up).format != binder.reader().geometry(b.down).format) {
+                   packed ? packed_bank() : bank(true), packed ? std::nullopt : std::optional{bank(false)},
+                   norm("mtp/moe/pre_norm"), norm("mtp/ffn_norm"), norm("mtp/final_norm")};
+    if (b.down && binder.reader().geometry(b.up_or_bank).format != binder.reader().geometry(*b.down).format) {
         throw artifact::ArtifactError("MTP expert banks disagree on format");
     }
     if (indexed) {
@@ -108,6 +128,10 @@ DraftBinding bind_draft(artifact::Binder& binder, LoadMatrixPlan& plan, const Te
             seen[id] = true;
         }
         b.proposal = ProposalBinding{std::move(head), std::move(ids), static_cast<int>(spec->rows)};
+        if (screen && spec->rows % 16 == 0 && binder.contains("screen/proposal_head")) {
+            b.proposal->screen = binder.parameter("screen/proposal_head", {spec->rows, cfg.hidden},
+                                                  artifact::Residency::Device, QType::Q2_G64_FP16);
+        }
     }
     return b;
 }
@@ -118,14 +142,20 @@ DraftBlock draft_operands(const DraftBinding& b, const artifact::MaterializedArt
         return weight_tensor(artifact::bind_view(ref, backing), {3072});
     };
     DraftBlock draft{mtp_operands(b.stem, backing, converted), latent_operands(b.latent, backing, converted),
-                     ffn_operands(b.shared, backing, converted), projection_weight(b.up, backing, converted),
-                     projection_weight(b.down, backing, converted), norm(b.shortcut_norm), norm(b.ffn_norm),
+                     ffn_operands(b.shared, backing, converted), {}, norm(b.shortcut_norm), norm(b.ffn_norm),
                      norm(b.final_norm)};
+    if (b.down) {
+        draft.experts = DraftRows{projection_weight(b.up_or_bank, backing, converted),
+                                  projection_weight(*b.down, backing, converted)};
+    } else {
+        draft.experts = expert_bank_planes(backing.device_parent(b.up_or_bank));
+    }
     draft.latent.policy = draft.shared.policy = ops::LinearPolicy::A16ColumnInvariant;
     if (b.proposal) {
         const auto& p = *b.proposal;
         draft.proposal = IndexedHead{native_weight(artifact::bind_view(p.head, backing)),
                                      weight_tensor(artifact::bind_view(p.ids, backing), {p.rows})};
+        if (p.screen) { draft.proposal->screen = native_weight(artifact::bind_view(*p.screen, backing)); }
     }
     return draft;
 }

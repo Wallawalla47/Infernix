@@ -24,19 +24,23 @@ struct MtpBinding {
 struct ProposalBinding {
     artifact::ParameterReference head, ids;
     int rows;
+    std::optional<artifact::ParameterReference> screen;
 };
 
 struct DraftBinding {
     MtpBinding stem;
     LatentBinding latent;
     FfnBinding shared;
-    artifact::ObjectHandle up, down;
+    // The MXFP4 bank stores both matrices in each expert record.
+    // Other forms have one parent per direction.
+    artifact::ObjectHandle up_or_bank;
+    std::optional<artifact::ObjectHandle> down;
     artifact::ParameterReference shortcut_norm, ffn_norm, final_norm;
     std::optional<ProposalBinding> proposal;
 };
 
 [[nodiscard]] DraftBinding bind_draft(artifact::Binder& binder, LoadMatrixPlan& plan, const TextConfig& cfg,
-                                     bool indexed = false);
+                                     bool indexed = false, bool screen = false);
 [[nodiscard]] DraftBlock draft_operands(const DraftBinding& b, const artifact::MaterializedArtifact& backing,
                                          const LoadedMatrices& converted);
 

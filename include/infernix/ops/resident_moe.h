@@ -1,11 +1,11 @@
 #pragma once
 
-// Routed experts whose banks live whole in device memory: the Qwen4 MTP drafter's 512 experts
-// (design §11.2). Unlike offloaded_sparse_moe there is no residency, staging or host path, and
-// the banks use the row-split grouped-integer codecs.
+// Routed experts whose banks live whole in device memory, including
+// the Qwen4 and Mistral 5 drafters. No staging or host path.
 
 #include "core/tensor.h"
 #include "core/weight.h"
+#include "core/weight_view.h"
 
 #include <cuda_runtime.h>
 
@@ -38,6 +38,12 @@ void resident_moe_experts(const Tensor& x, const Tensor& ids, const Weight& gate
 // B(down*intermediate) [768,10*T] are disjoint caller-owned tensors.
 // x BF16 [768,T]. No extra scratch. All columns reduce in the same order.
 void resident_latent_experts(const Tensor& x, const Tensor& ids, const Weight& up, const Weight& down,
+                             const std::uint16_t* relu2, Tensor& intermediate, Tensor& outputs, cudaStream_t stream);
+
+// Same tensors, BF16 boundaries and FP32 reduction as the BF16
+// control above. Read exact E2M1 and UE8M0 directly from one
+// device-resident mxfp4_expert_rg16_v1 bank [512,768,4096].
+void resident_latent_experts(const Tensor& x, const Tensor& ids, const ExpertBankPlanes& bank,
                              const std::uint16_t* relu2, Tensor& intermediate, Tensor& outputs, cudaStream_t stream);
 
 } // namespace infernix::ops

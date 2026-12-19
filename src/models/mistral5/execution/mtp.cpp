@@ -141,7 +141,12 @@ void draft(const DraftBlock& p, int n, int context, const Tensor& embedding, con
         }
         auto h = work.alloc(DType::BF16, {4096, 10 * n});
         if constexpr (run) {
-            ops::resident_latent_experts(x, routing.ids, p.experts_up, p.experts_down, relu2, h, results, stream);
+            if (const auto* rows = std::get_if<DraftRows>(&p.experts)) {
+                ops::resident_latent_experts(x, routing.ids, rows->up, rows->down, relu2, h, results, stream);
+            } else {
+                ops::resident_latent_experts(x, routing.ids, std::get<ExpertBankPlanes>(p.experts),
+                                             relu2, h, results, stream);
+            }
         }
     }
     if constexpr (run) {

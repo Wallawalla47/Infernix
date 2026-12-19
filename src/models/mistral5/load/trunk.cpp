@@ -45,7 +45,7 @@ std::size_t TrunkPlan::device_bytes() const {
 }
 
 TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions options) {
-    const auto& [lossless, reference, a8, a4_prompt, vision, stream_experts, draft, indexed_head] = options;
+    const auto& [lossless, reference, a8, a4_prompt, vision, stream_experts, draft, indexed_head, screen] = options;
     if (a4_prompt && (lossless || a8)) { throw std::invalid_argument("invalid Mistral 5 A4 combination"); }
     if (a8 && lossless) { throw std::invalid_argument("native A8 and lossless execution are exclusive"); }
     if (set == WeightSet::Automatic) { throw std::invalid_argument("Mistral 5 weight set must be resolved"); }
@@ -95,7 +95,7 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions
         if (!reader.directory().components.contains("mtp")) {
             throw artifact::ArtifactError("Mistral 5 --spec mtp requires an artifact with the mtp component");
         }
-        plan.draft = bind_draft(binder, plan.converted, cfg, indexed_head);
+        plan.draft = bind_draft(binder, plan.converted, cfg, indexed_head, screen);
     }
     if (vision) {
         if (lossless) { throw std::invalid_argument("Mistral 5 exact arithmetic takes text only"); }
@@ -105,7 +105,8 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions
     if (draft) {
         std::vector<bool> selected(plan.direct.object_count);
         for (const auto& [name, binding] : reader.directory().bindings) {
-            if (!name.starts_with("mtp/") && !(indexed_head && name.starts_with("proposal/"))) { continue; }
+            if (!name.starts_with("mtp/") && !(indexed_head && name.starts_with("proposal/")) &&
+                name != "screen/proposal_head") { continue; }
             for (const auto& part : binding.parts) { selected.at(part.object.index) = true; }
         }
         for (const auto& item : plan.direct.device_objects) {

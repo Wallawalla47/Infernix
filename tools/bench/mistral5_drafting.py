@@ -11,6 +11,7 @@ start gets a new sidecar path, so no earlier request can train its seed.
 --weights selects one weight set for all pairs. Omit for the engine's selection.
 --spec-min-p uses the same confidence cut at every positive depth.
 --compare-heads pairs the full and indexed heads on the same artifact.
+--compare-screens pairs indexed proposals with and without the 2-bit screen.
 """
 from __future__ import annotations
 
@@ -59,7 +60,7 @@ def generate(model, prompt, sampled):
 
 
 def measure(serve, artifact, folder, depth, *, eager=False, seeded=False, sampled=False, layout=None,
-            weights=None, spec_min_p=None, head=None):
+            weights=None, spec_min_p=None, head=None, trace=None):
     arm = f"{layout}-" if layout else "seed-" if seeded else "eager-" if eager else ""
     if head:
         arm = head + "-" + arm
@@ -78,27 +79,41 @@ def measure(serve, artifact, folder, depth, *, eager=False, seeded=False, sample
         options.extend(["--spec-min-p", str(spec_min_p)])
     if layout:
         options.extend(["--expert-ram-layout", layout])
-    if not sampled:
+    if trace is not None:
+        options.extend(["--route-trace", str(trace)])
+    elif not sampled:
         options.append("--greedy")
     if eager:
         options.append("--no-cuda-graph")
     options += ["--spec", "mtp", "--draft-tokens", str(depth)] if depth else ["--spec", "off"]
     if head and depth:
-        options.append("--lm-head-draft" if head == "indexed" else "--no-lm-head-draft")
+        options.append("--no-lm-head-draft" if head == "full" else "--lm-head-draft")
+        if head == "indexed":
+            options.append("--no-head-screens")
     command = _server_command(serve, artifact, log, options, [])
     rows = []
     server_log = prefix.with_suffix(".log")
     started = time.perf_counter()
     with RunningServe(command, server_log, 90):
         ready = time.perf_counter() - started
-        for phase in ("first", "repeat"):
-            for name, prompt in prompts():
-                timings, elapsed = generate(artifact.stem, prompt, sampled)
+        workloads = list(prompts())
+        phases = (("first", sampled), ("repeat", sampled))
+        if trace is not None:
+            phases = (("greedy", False), ("sampled", True))
+            workloads.extend([
+                ("chat-plan", "I have carrots, a lemon and red lentils. Give me a simple dinner plan for two."),
+                ("chat-explain", "Explain to a ten-year-old why the moon does not fall straight to Earth."),
+            ])
+        for phase, draw in phases:
+            for name, prompt in workloads:
+                timings, elapsed = generate(artifact.stem, prompt, draw)
                 rows.append(dict(phase=phase, name=name, timings=timings, wall=elapsed, ready=ready,
                                  weights=weights or "auto", spec_min_p=spec_min_p if depth else None, head=head))
     observed = server_log.read_text(encoding="utf-8", errors="replace")
-    if head and depth and ("indexed Q4 head" if head == "indexed" else "full head") not in observed:
-        raise ValueError("requested draft head missing from startup log")
+    if head and depth:
+        tag = {"full": "full", "indexed": "indexed Q4", "screened": "screened indexed Q4"}[head]
+        if f"drafts, {tag} head" not in observed:
+            raise ValueError("requested draft head missing from startup log")
     if layout and (layout == "exclusive") != ("Mistral 5 SSD expert tier" in observed):
         raise ValueError("layout comparison requires a full pinned control and an exclusive tier")
     if seeded != ("routed experts from the calibrated order" in observed):
@@ -115,6 +130,9 @@ def measure(serve, artifact, folder, depth, *, eager=False, seeded=False, sample
                 not all(math.isfinite(t[k]) and t[k] > 0 for k in ("prompt_ms", "predicted_ms"))):
             raise ValueError(f"invalid timing or prefix reuse at {row['name']}")
         times = record["timings_seconds"]
+        if trace is not None:
+            row["verification"] = {key: spec[key] for key in (
+                "rounds", "accepted_per_position", "rounds_by_draft_length", "ngram_rounds", "tree_rounds")}
         if not all(math.isfinite(times[k]) and times[k] > 0 for k in ("prefill", "ttft")):
             raise ValueError("invalid server prefill or first-token duration")
         row.update(ids=ids, finish=result["finish_reason"], accepted=spec["accepted_tokens"],
@@ -162,12 +180,15 @@ def main():
     mode.add_argument("--compare-seed", action="store_true")
     mode.add_argument("--compare-layout", action="store_true")
     mode.add_argument("--compare-heads", action="store_true")
+    mode.add_argument("--compare-screens", action="store_true")
     mode.add_argument("--seeded", action="store_true")
     parser.add_argument("--weights", choices=("default", "served", "exact"))
     parser.add_argument("--spec-min-p", type=float)
     parser.add_argument("--sample", action="store_true", help="use the model's own sampling preset with seed 9017")
     parser.add_argument("--max-depth", type=int, choices=range(1, 8), default=3)
     args = parser.parse_args()
+    if args.compare_screens and args.spec_min_p is not None:
+        parser.error("the confidence cut requires unscreened proposals")
     if args.spec_min_p is not None and not 0 <= args.spec_min_p <= 1:
         parser.error("--spec-min-p must be between 0 and 1")
     folder = args.out.resolve()
@@ -175,11 +196,14 @@ def main():
     plain = {}
     for depth in range(args.max_depth + 1):
         arms = {}
-        paired = args.compare_graphs or args.compare_seed or args.compare_layout or args.compare_heads
+        paired = args.compare_graphs or args.compare_seed or args.compare_layout or args.compare_heads or args.compare_screens
         for variant in ((depth % 2 == 0, depth % 2 != 0) if paired else (False,)):
             eager = variant and args.compare_graphs
-            seeded = args.seeded or args.compare_layout or args.compare_heads or (variant and args.compare_seed)
+            seeded = (args.seeded or args.compare_layout or args.compare_heads or args.compare_screens
+                      or (variant and args.compare_seed))
             head = ("indexed" if variant else "full") if args.compare_heads else None
+            if args.compare_screens:
+                head = "screened" if variant else "indexed"
             layout = ("exclusive" if variant else "full") if args.compare_layout else None
             rows = measure(args.serve.resolve(strict=True), args.artifact.resolve(strict=True), folder, depth,
                            eager=eager, seeded=seeded, sampled=args.sample, layout=layout, weights=args.weights,
@@ -196,9 +220,10 @@ def main():
             for result in compare(arms[False], arms[True], same_depth=True):
                 comparison = "exclusive vs full" if args.compare_layout else "calibrated vs cold"
                 print(comparison, f"K{depth}", json.dumps(result), flush=True)
-        if args.compare_heads:
+        if args.compare_heads or args.compare_screens:
             for result in compare(arms[False], arms[True]):
-                print("indexed vs full", f"K{depth}", json.dumps(result), flush=True)
+                print("screened vs indexed" if args.compare_screens else "indexed vs full",
+                      f"K{depth}", json.dumps(result), flush=True)
         if args.compare_graphs:
             for result in compare(arms[True], arms[False], same_depth=True):
                 print("graph vs eager", f"K{depth}", json.dumps(result), flush=True)

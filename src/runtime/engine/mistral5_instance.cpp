@@ -1,6 +1,7 @@
 #include "runtime/engine/mistral5_instance.h"
 
 #include "core/startup.h"
+#include "core/temporary_switches.h"
 #include "artifact/formats.h"
 #include "models/registry.h"
 #include "runtime/engine/diagnostics.h"
@@ -268,7 +269,8 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
             .a4_prompt = o.expert_a4_activations,
             .vision = o.enable_vision ? std::optional(o.vision_offload) : std::nullopt,
             .stream_experts = streamed, .draft = o.speculative.backend == SpeculativeBackend::Mtp,
-            .indexed_head = o.speculative.proposal_head == ProposalHead::Optimized});
+            .indexed_head = o.speculative.proposal_head == ProposalHead::Optimized,
+            .screen = o.head_screens && !o.speculative.draft_min_p});
         p.direct.host_reserve_bytes = o.ram_free_bytes;
         p.bf16_logits = o.logits_dtype == LogitsDtype::BF16;
         if (streamed) { p.expert_stripe = o.expert_stripe_path; }
@@ -303,6 +305,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         if (plan.draft) {
             load.speculative = SpeculativeBackend::Mtp;
             load.proposal_head = o.speculative.proposal_head;
+            load.proposal_head_screen = plan.draft->proposal && plan.draft->proposal->screen.has_value();
         }
         load.lossless = o.lossless;
         load.reference = o.reference;
@@ -403,6 +406,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     std::uint32_t frames = 0;
     std::uint64_t tables = 0, frame_bytes = 0;
     expert_offload::GrowthLimit limit{};
+    const auto trial_frames = temporary_switches::integer("INFERNIX_TMP_MISTRAL5_DRAFT_FRAMES", 0, 0, 14336);
     const auto size_cache = [&] {
         if (!layout.generation || !shape.layers || layout.bytes >= budget) { return; }
         // Size after the requested KV pool. One uniform-pitch pool with
@@ -419,6 +423,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
             const auto chunks = (room - bytes) / Cache::kChunkBytes;
             frames = static_cast<std::uint32_t>(std::min<std::uint64_t>(
                 sizing.frames - slack, chunks * Cache::kChunkBytes / stride));
+            if (trial_frames) { frames = std::min(frames, static_cast<std::uint32_t>(trial_frames)); }
             tables = bytes;
             frame_bytes = (frames * stride + Cache::kChunkBytes - 1) / Cache::kChunkBytes * Cache::kChunkBytes;
             limit = {sizing.headroom, sizing.reserve};
@@ -543,7 +548,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         summary.weight_formats.push_back("q8_g32_fp16");
     }
     if (plan.draft) {
-        const auto bank = artifact::format_name(reader.geometry(plan.draft->up).format);
+        const auto bank = artifact::format_name(reader.geometry(plan.draft->up_or_bank).format);
         for (const auto& item : plan.direct.device_objects) {
             const auto format = artifact::format_name(reader.geometry(item.object).format);
             if (std::find(summary.weight_formats.begin(), summary.weight_formats.end(), format) ==
@@ -551,7 +556,8 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         }
         publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
                            "Mistral 5 MTP, %u drafts, %s head (%u rows), %.*s experts, %.3f GiB device weights",
-                           o.speculative.draft_tokens, plan.draft->proposal ? "indexed Q4" : "full",
+                           o.speculative.draft_tokens, !plan.draft->proposal ? "full" :
+                               plan.draft->proposal->screen ? "screened indexed Q4" : "indexed Q4",
                            plan.draft->proposal ? static_cast<unsigned>(plan.draft->proposal->rows) : plan.config.vocab_size,
                            static_cast<int>(bank.size()), bank.data(),
                            plan.draft_weight_bytes / 1073741824.0);
@@ -562,6 +568,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         : o.lossless ? "mistral5-lossless" : o.a8_activations ? "mistral5-mxfp8"
         : o.expert_a4_activations ? "mistral5-mxfp4-prompt" : "mistral5-a16";
     summary.prefill_chunk = o.prefill_chunk;
+    summary.draft_head_screen = plan.draft && plan.draft->proposal && plan.draft->proposal->screen.has_value();
     if (o.kv_cache == KvCacheStorage::Fp8Blocked) { summary.prefill_signature += "-fp8-blocked"; }
     if (plan.bf16_logits) { summary.prefill_signature += "-bf16-logits"; }
     summary.fast_paths_disabled = !o.fast_paths;

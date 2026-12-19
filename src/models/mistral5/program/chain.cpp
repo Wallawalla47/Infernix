@@ -3,6 +3,7 @@
 #include "infernix/ops/argmax.h"
 #include "infernix/ops/cast.h"
 #include "infernix/ops/projection_fp32.h"
+#include "infernix/ops/screened_head.h"
 #include "infernix/ops/embedding.h"
 #include "infernix/ops/rows.h"
 #include "infernix/ops/sampling.h"
@@ -100,17 +101,26 @@ int Program::propose(const SparseMqaCall& target) {
             .index_tables = pages, .index_slots = slots, .max_context = plan_.context};
         draft_forward(*model_.draft, embedding, previous, *state_.draft, step,
                       model_.expert_activation, hidden, main_, stream);
-        if (indexed) {
+        const bool screened = indexed && indexed->screen;
+        if (indexed && !screened) {
             ops::projection_fp32(hidden, indexed->weight, proposal, stream);
             if (model_.bf16_logits) { ops::round_bf16_in_place(proposal, stream); }
-        } else {
+        } else if (!indexed) {
             vocabulary_logits(model_, hidden, proposal, main_, stream);
         }
         // Argmax returns one packed column per active row. The
         // verifier consumes all proposals of row b contiguously.
         const bool strided = batch > 1 && drafts > 1;
         token = strided ? winners.slice(0, 0, batch) : offered.slice(0, i, batch);
-        if (batch == 1 && plan_.draft_min_p > 0) {
+        if (screened) {
+            // Reuse the unused target logit tile for the two scratch
+            // outputs. Screen probabilities never gate a proposal.
+            Tensor best(logits.data, DType::I32, {1, batch});
+            Tensor score(static_cast<float*>(logits.data) + vocab, DType::FP32, {1, batch});
+            WorkspaceArena work(plan_.sample.bind(backing_));
+            ops::screened_head_top(hidden, indexed->weight, *indexed->screen, rows, {}, best, score,
+                                   indexed->ids, token, work, stream);
+        } else if (batch == 1 && plan_.draft_min_p > 0) {
             // The candidate is always the greedy head winner, including
             // with a sampled target. No target draw feeds this cut.
             auto confidence = plan_.confidence.bind(backing_);

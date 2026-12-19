@@ -1,6 +1,7 @@
 #include "models/mistral5/program/program.h"
 
 #include "infernix/ops/argmax.h"
+#include "infernix/ops/screened_head.h"
 #include "infernix/ops/logits_validity.h"
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/vocabulary_filter.h"
@@ -112,6 +113,9 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         }
         if (trunk.draft) {
             plan.draft_min_p = options.speculative.draft_min_p.value_or(0.0F);
+            if (const auto& head = trunk.draft->proposal; head && head->screen) {
+                sample = std::max(sample, ops::screened_head_workspace_bytes(head->weight.n, lanes));
+            }
             if (plan.draft_min_p > 0) {
                 plan.confidence = b.add_tensor(DType::FP32, {1}, 256, "one-row MTP head confidence");
                 const int rows = trunk.draft->proposal ? trunk.draft->proposal->weight.n : vocab;

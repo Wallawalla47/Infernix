@@ -88,6 +88,7 @@ void confidence_cut(EngineOptions options, const std::vector<Trial>& cases) {
               "confidence gate discarded at startup");
         if (options.speculative.proposal_head == ProposalHead::Optimized) {
             check(engine.options().speculative.proposal_head == ProposalHead::Optimized, "indexed draft disabled");
+            check(!engine.load_summary().draft_head_screen, "proposal cut used a screened denominator");
         }
         Totals totals;
         for (const auto& t : cases) {
@@ -200,6 +201,8 @@ void automatic_depth(EngineOptions options, const std::vector<Trial>& cases, boo
         const bool selected = options.logits_dtype == LogitsDtype::FP32;
         check(spec.proposal_head == (selected ? ProposalHead::Optimized : ProposalHead::Full),
               "wrong automatic proposal head");
+        const bool screened = std::getenv("INFERNIX_TEST_MISTRAL5_SCREENED") != nullptr;
+        check(engine.load_summary().draft_head_screen == (selected && screened), "wrong automatic screen");
     }
     check(spec.backend == SpeculativeBackend::Mtp && spec.draft_tokens == 1 &&
           !spec.backend_auto && !spec.draft_tokens_auto, "automatic backend unresolved");
@@ -437,6 +440,19 @@ void test(const char* path, bool indexed_test) {
         const auto full = Engine::plan(opts);
         opts.speculative.proposal_head = ProposalHead::Optimized;
         const auto indexed = Engine::plan(opts);
+        auto unscreened = opts;
+        unscreened.head_screens = false;
+        const auto direct = Engine::plan(unscreened);
+        const bool screened = std::getenv("INFERNIX_TEST_MISTRAL5_SCREENED") != nullptr;
+        const auto plane = 131072ULL * (3072 / 4 + 3072 / 64 * 2);
+        check(direct.fits && indexed.vram.weights_bytes == direct.vram.weights_bytes + (screened ? plane : 0),
+              "proposal screen plan");
+        if (screened) {
+            auto cut = opts;
+            cut.speculative.draft_min_p = 0.5F;
+            check(Engine::plan(cut).vram.weights_bytes == direct.vram.weights_bytes,
+                  "cut must use the complete indexed head");
+        }
         check(full.fits && indexed.fits && indexed.vram.weights_bytes >=
               full.vram.weights_bytes + 131072ULL * (3072 / 2 + 3072 / 64 * 2 + 4), "missing indexed weight cost");
         auto automatic = opts;

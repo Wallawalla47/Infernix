@@ -9,6 +9,7 @@
 #include "core/grid_rows.h"
 #include "core/pdl.cuh"
 #include "ops/common/bytes.cuh"
+#include "ops/common/canonical_math.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -258,6 +259,69 @@ void latent_launch(const Tensor& x, const Tensor& ids, const Weight& up, const W
                                     relu2, static_cast<bf16*>(out.data)));
 }
 
+// One RG16 unit per CTA and K32 step. A thread reads one byte
+// (two output rows) for one channel of each block. Transpose once
+// to put the 32 channel sums of a row on one warp, preserving the
+// FMA and butterfly order of latent_kernel<B16>. The four padding
+// words per row make both shared-memory accesses conflict-free.
+template <bool Up>
+__global__ void __launch_bounds__(256)
+latent_mxfp4(const bf16* x, const int* ids, int entries, const std::uint8_t* bank,
+             const std::uint16_t* relu2, bf16* out) {
+    constexpr int k = Up ? 768 : 4096, n = Up ? 4096 : 768;
+    constexpr int groups = k / 32;
+    constexpr int matrix_bytes = n / 16 * groups * 272;
+    __shared__ float sums[2][8][36];
+    const int warp = threadIdx.x / 32, lane = threadIdx.x % 32;
+    const int i = lane / 4, channel = 4 * warp + lane % 4;
+    pdl::enter();
+    for (int entry = blockIdx.y; entry < entries; entry += gridDim.y) {
+        const auto* column = x + static_cast<std::size_t>(Up ? entry / 10 : entry) * k;
+        const auto* matrix = bank + (2 * ids[entry] + (Up ? 0 : 1)) * static_cast<std::size_t>(matrix_bytes);
+        const auto* tile = matrix + blockIdx.x * groups * 272;
+        float lo = 0, hi = 0;
+#pragma unroll 4
+        for (int g = 0; g < groups; ++g) {
+            const auto* unit = tile + g * 272;
+            const unsigned byte = unit[threadIdx.x];
+            // Doubled E2M1 times half the power-of-two scale.
+            const float a = __uint_as_float((unit[256 + i] - 1U) << 23);
+            const float b = __uint_as_float((unit[264 + i] - 1U) << 23);
+            const float v = __bfloat162float(column[32 * g + channel]);
+            lo = __fmaf_rn(v, a * canon::e2m1_x2(byte & 15U), lo);
+            hi = __fmaf_rn(v, b * canon::e2m1_x2(byte >> 4), hi);
+        }
+        if (entry != blockIdx.y) { __syncthreads(); }
+        sums[0][i][channel] = lo;
+        sums[1][i][channel] = hi;
+        __syncthreads();
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            float sum = sums[half][warp][lane];
+#pragma unroll
+            for (int d = 16; d; d >>= 1) { sum += __shfl_xor_sync(0xffffffffU, sum, d); }
+            if (!lane) {
+                auto value = __float2bfloat16_rn(sum);
+                if constexpr (Up) { value = __ushort_as_bfloat16(relu2[__bfloat16_as_ushort(value)]); }
+                out[static_cast<std::size_t>(entry) * n + blockIdx.x * 16 + half * 8 + warp] = value;
+            }
+        }
+    }
+}
+
+void require_latent(const Tensor& x, const Tensor& ids, const std::uint16_t* relu2,
+                    const Tensor& intermediate, const Tensor& outputs) {
+    const int n = x.ne[1];
+    const auto shape = [](const Tensor& t, DType type, int rows, int cols) {
+        return t.data && t.dtype == type && t.is_contiguous() && t.ne[0] == rows && t.ne[1] == cols &&
+               t.ne[2] == 1 && t.ne[3] == 1;
+    };
+    require(n > 0 && n <= (2147483647 - 65535) / 10 && relu2 && shape(x, DType::BF16, 768, n) &&
+                shape(ids, DType::I32, 10, n) &&
+                shape(intermediate, DType::BF16, 4096, 10 * n) && shape(outputs, DType::BF16, 768, 10 * n),
+            "invalid latent expert tensor");
+}
+
 bool row_split(const Weight& w, QType qtype) {
     return w.qtype == qtype && w.layout == QuantLayout::RowSplit && w.qdata != nullptr && w.scales != nullptr &&
            w.qhigh == nullptr;
@@ -306,15 +370,7 @@ void resident_moe_experts(const Tensor& x, const Tensor& ids, const Weight& gate
 
 void resident_latent_experts(const Tensor& x, const Tensor& ids, const Weight& up, const Weight& down,
                              const std::uint16_t* relu2, Tensor& intermediate, Tensor& outputs, cudaStream_t stream) {
-    const int n = x.ne[1];
-    const auto shape = [](const Tensor& t, DType type, int rows, int cols) {
-        return t.data && t.dtype == type && t.is_contiguous() && t.ne[0] == rows && t.ne[1] == cols &&
-               t.ne[2] == 1 && t.ne[3] == 1;
-    };
-    require(n > 0 && n <= (2147483647 - 65535) / 10 && relu2 && shape(x, DType::BF16, 768, n) &&
-                shape(ids, DType::I32, 10, n) &&
-                shape(intermediate, DType::BF16, 4096, 10 * n) && shape(outputs, DType::BF16, 768, 10 * n),
-            "invalid latent expert tensor");
+    require_latent(x, ids, relu2, intermediate, outputs);
     require(up.n == 512 * 4096 && up.k == 768 && down.n == 512 * 768 && down.k == 4096 &&
                 up.qdata && down.qdata && up.qtype == down.qtype, "invalid latent bank shape or format");
     if (up.qtype == QType::BF16 && up.layout == QuantLayout::Contiguous && down.layout == QuantLayout::Contiguous) {
@@ -330,6 +386,27 @@ void resident_latent_experts(const Tensor& x, const Tensor& ids, const Weight& u
     } else {
         throw std::invalid_argument("unsupported MTP latent bank codec");
     }
+}
+
+void resident_latent_experts(const Tensor& x, const Tensor& ids, const ExpertBankPlanes& bank,
+                             const std::uint16_t* relu2, Tensor& intermediate, Tensor& outputs, cudaStream_t stream) {
+    require_latent(x, ids, relu2, intermediate, outputs);
+    constexpr int bytes = 4096 / 16 * (768 / 32) * 272;
+    static_assert((bytes * 2) % 4096 == 0);
+    require(bank.device_records && bank.gate_up_format == QType::MXFP4_E2M1_G32_E8M0 &&
+                bank.down_format == bank.gate_up_format && bank.hidden == 768 && bank.intermediate == 4096 &&
+                bank.experts == 512 && bank.gate_up_bytes == bytes && bank.record_bytes == 2 * bytes &&
+                bank.record_stride == bank.record_bytes, "invalid resident MXFP4 draft bank");
+    const int entries = intermediate.ne[1];
+    const auto* indices = static_cast<const int*>(ids.data);
+    const auto* records = reinterpret_cast<const std::uint8_t*>(bank.device_records);
+    auto* middle = static_cast<bf16*>(intermediate.data);
+    const pdl::LaunchConfig first{dim3(4096 / 16, grid_rows(entries)), dim3(256), 0, stream};
+    const pdl::LaunchConfig last{dim3(768 / 16, grid_rows(entries)), dim3(256), 0, stream};
+    CUDA_CHECK(pdl::launch_consumer(first, latent_mxfp4<true>, static_cast<const bf16*>(x.data),
+                                    indices, entries, records, relu2, middle));
+    CUDA_CHECK(pdl::launch_consumer(last, latent_mxfp4<false>, middle, indices, entries, records,
+                                    relu2, static_cast<bf16*>(outputs.data)));
 }
 
 } // namespace infernix::ops

@@ -8,6 +8,7 @@
 #include "models/mistral5/config.h"
 #include "real_matrix.h"
 
+#include <random>
 #include <string_view>
 
 namespace {
@@ -99,17 +100,18 @@ void resident_oracle(const m::DraftBlock& draft, const std::vector<Word>& table,
                      DeviceContext& device) {
     constexpr int H = 768, I = 4096;
     const std::vector<int> experts{511, 0, 177, 256, 7, 1, 393, 9, 214, 510};
-    const auto& up = draft.experts_up;
-    const auto& down = draft.experts_down;
-    check(up.qtype == QType::Q2_G64_FP16, "expected initial Q2 MTP expert fixture");
+    const auto* bank = std::get_if<ExpertBankPlanes>(&draft.experts);
+    const auto* rows = std::get_if<m::DraftRows>(&draft.experts);
+    check(bank || rows->up.qtype == QType::Q2_G64_FP16, "expected Q2 or packed MXFP4 MTP expert fixture");
     auto ids = t::to_device(experts);
     std::vector<Word> input(H);
     input[67] = t::f32_to_bf16(1);
     auto x = t::to_device(input);
     DeviceBuffer h(I * 10 * 2), y(H * 10 * 2);
     Tensor tmp(h.p, DType::BF16, {I, 10}), out(y.p, DType::BF16, {H, 10});
-    ops::resident_latent_experts(Tensor(x.p, DType::BF16, {H, 1}), Tensor(ids.p, DType::I32, {10, 1}),
-                                 up, down, activation, tmp, out, device.stream);
+    const Tensor in(x.p, DType::BF16, {H, 1}), selected(ids.p, DType::I32, {10, 1});
+    if (bank) { ops::resident_latent_experts(in, selected, *bank, activation, tmp, out, device.stream); }
+    else { ops::resident_latent_experts(in, selected, rows->up, rows->down, activation, tmp, out, device.stream); }
     device.synchronize();
     const auto middle = t::from_device<Word>(h, I * 10);
     const auto actual = t::from_device<Word>(y, H * 10);
@@ -126,17 +128,34 @@ void resident_oracle(const m::DraftBlock& draft, const std::vector<Word>& table,
         const auto scales = [&](const Weight& w) {
             return t::from_device<Word>(static_cast<const Word*>(w.scales) + first / 64, H * I / 64);
         };
-        const auto u = codes(up), d = codes(down);
-        const auto us = scales(up), ds = scales(down);
+        std::vector<Byte> u, d, record;
+        std::vector<Word> us, ds;
+        if (bank) {
+            record = t::from_device<Byte>(bank->device_records + experts[t0] * bank->record_stride, bank->record_bytes);
+        } else {
+            u = codes(rows->up);
+            d = codes(rows->down);
+            us = scales(rows->up);
+            ds = scales(rows->down);
+        }
+        const auto value = [&](bool up, int r, int j) -> double {
+            if (!bank) { return up ? decode(u, us, r * H + j) : decode(d, ds, r * I + j); }
+            const int groups = (up ? H : I) / 32;
+            const auto* block = record.data() + (up ? 0 : bank->gate_up_bytes) + 272 * (r / 16 * groups + j / 32);
+            const int packed = block[32 * ((j % 32) / 4) + 4 * (r % 8) + j % 4];
+            const int code = (packed >> (4 * ((r / 8) % 2))) & 15;
+            constexpr double magnitude[]{0, .5, 1, 1.5, 2, 3, 4, 6};
+            return std::ldexp((code >= 8 ? -1 : 1) * magnitude[code % 8], block[256 + r % 16] - 127);
+        };
         std::vector<double> values(I);
         for (int i = 0; i < I; ++i) {
-            const auto word = t::f32_to_bf16(static_cast<float>(decode(u, us, i * H + 67)));
+            const auto word = t::f32_to_bf16(static_cast<float>(value(true, i, 67)));
             check(middle[t0 * I + i] == table[word], "MTP expert or routed activation");
             values[i] = t::bf16_to_f32(table[word]);
         }
         for (int i = 0; i < H; ++i) {
             double ref = 0;
-            for (int j = 0; j < I; ++j) { ref += values[j] * decode(d, ds, i * I + j); }
+            for (int j = 0; j < I; ++j) { ref += values[j] * value(false, i, j); }
             const double diff = ref - t::bf16_to_f32(actual[t0 * H + i]);
             a += diff * diff;
             b += ref * ref;
@@ -144,7 +163,7 @@ void resident_oracle(const m::DraftBlock& draft, const std::vector<Word>& table,
             peak = std::max(peak, std::abs(ref));
         }
     }
-    std::printf("MTP Q2 experts L2=%.9g max=%.9g peak=%.9g\n", std::sqrt(a / b), gross, peak);
+    std::printf("MTP %s experts L2=%.9g max=%.9g peak=%.9g\n", bank ? "MXFP4" : "Q2", std::sqrt(a / b), gross, peak);
     check(b > 0 && std::sqrt(a / b) <= 0.0028 && gross <= 0.001 + peak * 0.004, "MTP expert projection");
 }
 
@@ -206,6 +225,117 @@ void trial_banks(const std::vector<Word>& table, const Word* activation, DeviceC
     std::printf("PASS %s trial control\n", packed ? "Q4" : "BF16");
 }
 
+// Exercise both resident bank representations against decoded FP64
+// dots. Each column permutes the same ten IDs. Powers of two bound
+// the first dot so that even its unrounded sum fits FP32 exactly.
+void packed_trial(const std::vector<Word>& table, const Word* activation, DeviceContext& device) {
+    constexpr int H = 768, I = 4096, K = 10, T = 8;
+    constexpr std::size_t words = H * I, matrix = words / 32 * 17, stride = 2 * matrix;
+    DeviceBuffer storage(512 * stride), up(512 * words * 2), down(up.bytes);
+    ExpertBankPlanes bank;
+    bank.records = bank.device_records = static_cast<const std::byte*>(storage.p);
+    bank.record_bytes = bank.record_stride = stride;
+    bank.gate_up_bytes = matrix;
+    bank.hidden = H;
+    bank.intermediate = I;
+    bank.experts = 512;
+    bank.gate_up_format = bank.down_format = QType::MXFP4_E2M1_G32_E8M0;
+    const auto dense = [](DeviceBuffer& buffer, int rows, int cols) {
+        Weight w;
+        w.n = w.shape[0] = w.padded_shape[0] = rows * 512;
+        w.k = w.shape[1] = w.padded_shape[1] = cols;
+        w.ndim = 2;
+        w.qtype = QType::BF16;
+        w.layout = QuantLayout::Contiguous;
+        w.qdata = buffer.p;
+        return w;
+    };
+    std::mt19937 rng(5922);
+    const int selected[K]{511, 0, 177, 256, 7, 1, 393, 9, 214, 510};
+    std::vector<int> selection(T * K);
+    std::vector<Word> input(H * T), expected(T * K * I);
+    std::vector<double> gold(T * K * H);
+    for (auto& x : input) { x = t::f32_to_bf16((static_cast<int>(rng() % 17) - 8) * 0.125F); }
+    for (int index = 0; index < K; ++index) {
+        const int id = selected[index];
+        std::vector<Byte> record(stride);
+        for (std::size_t u = 0; u < stride; u += 272) {
+            for (int j = 0; j < 256; ++j) { record[u + j] = static_cast<Byte>(rng()); }
+            for (int j = 256; j < 272; ++j) { record[u + j] = static_cast<Byte>(119 + rng() % 4); }
+        }
+        storage.copy_from_host(record.data(), stride, stride * id);
+        for (bool first : {true, false}) {
+            const auto* data = record.data() + (first ? 0 : matrix);
+            const int n = first ? I : H, k = first ? H : I;
+            std::vector<Word> weights(words);
+            constexpr float e2m1[]{0, .5F, 1, 1.5F, 2, 3, 4, 6, 0, -.5F, -1, -1.5F, -2, -3, -4, -6};
+            for (int r = 0; r < n; ++r) {
+                for (int g = 0; g < k / 32; ++g) {
+                    const auto* unit = data + (r / 16 * (k / 32) + g) * 272;
+                    const int exponent = unit[256 + r % 16] - 127;
+                    for (int j = 0; j < 32; ++j) {
+                        const int byte = unit[32 * (j / 4) + 4 * (r % 8) + j % 4];
+                        const int code = r % 16 < 8 ? byte & 15 : byte >> 4;
+                        weights[r * k + 32 * g + j] = t::f32_to_bf16(std::ldexp(e2m1[code], exponent));
+                    }
+                }
+            }
+            (first ? up : down).copy_from_host(weights.data(), words * 2, words * 2 * id);
+            for (int c = 0; c < T; ++c) {
+                const int entry = K * c + (index + c) % K;
+                selection[entry] = id;
+                const auto* x = first ? input.data() + c * H : expected.data() + entry * I;
+                for (int r = 0; r < n; ++r) {
+                    double y = 0;
+                    for (int j = 0; j < k; ++j) {
+                        y += static_cast<double>(t::bf16_to_f32(weights[r * k + j])) * t::bf16_to_f32(x[j]);
+                    }
+                    if (first) { expected[entry * I + r] = table[t::f32_to_bf16(static_cast<float>(y))]; }
+                    else { gold[entry * H + r] = y; }
+                }
+            }
+        }
+    }
+    auto x = t::to_device(input), ids = t::to_device(selection);
+    DeviceBuffer middle(expected.size() * 2), output(gold.size() * 2);
+    double worst = 0;
+    for (int width : {1, 2, 7, T}) {
+        Tensor in(x.p, DType::BF16, {H, width}), map(ids.p, DType::I32, {K, width});
+        Tensor h(middle.p, DType::BF16, {I, K * width}), y(output.p, DType::BF16, {H, K * width});
+        if (width == 1) {
+            auto invalid = bank;
+            invalid.gate_up_bytes -= 272;
+            bool refused = false;
+            try { ops::resident_latent_experts(in, map, invalid, activation, h, y, device.stream); }
+            catch (const std::invalid_argument&) { refused = true; }
+            check(refused, "bad MTP record boundary");
+        }
+        ops::resident_latent_experts(in, map, bank, activation, h, y, device.stream);
+        device.synchronize();
+        auto inner = t::from_device<Word>(middle, I * K * width);
+        auto result = t::from_device<Word>(output, H * K * width);
+        check(std::equal(inner.begin(), inner.end(), expected.begin()), "MXFP4 draft rounded activation");
+        for (int entry = 0; entry < K * width; ++entry) {
+            double error = 0, norm = 0, gross = 0, peak = 0;
+            for (int j = entry * H; j < (entry + 1) * H; ++j) {
+                const double delta = t::bf16_to_f32(result[j]) - gold[j];
+                error += delta * delta;
+                norm += gold[j] * gold[j];
+                gross = std::max(gross, std::abs(delta));
+                peak = std::max(peak, std::abs(gold[j]));
+            }
+            check(norm > 0 && std::sqrt(error / norm) <= 0.0028 && gross <= 0.001 + peak * 0.004,
+                  "MXFP4 draft FP64 expert");
+            worst = std::max(worst, std::sqrt(error / norm));
+        }
+        ops::resident_latent_experts(in, map, dense(up, I, H), dense(down, H, I), activation, h, y, device.stream);
+        device.synchronize();
+        check(inner == t::from_device<Word>(middle, inner.size()) &&
+              result == t::from_device<Word>(output, result.size()), "packed and expanded draft experts differ");
+    }
+    std::printf("PASS MXFP4 resident draft control worst per-entry L2=%.9g\n", worst);
+}
+
 void history(const m::DraftBlock& draft, DeviceContext& device) {
     const auto& p = draft.stem;
     std::vector<Word> table_words(65536);
@@ -215,6 +345,7 @@ void history(const m::DraftBlock& draft, DeviceContext& device) {
     resident_oracle(draft, table_words, activation, device);
     trial_banks(table_words, activation, device, true);
     trial_banks(table_words, activation, device, false);
+    packed_trial(table_words, activation, device);
     constexpr int H = 3072, N = 5;
     std::vector<Word> next(H * N), prior(H * N);
     for (int i = 0; i < N; ++i) {
