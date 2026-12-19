@@ -242,9 +242,8 @@ private:
     // Graph executables are destroyed before the streams and events
     // they captured. No extra staging buffers are needed.
     struct Stage {
-        bool prefill = false, fork = false;
-        cudaStream_t transfer = nullptr, split = nullptr;
-        cudaEvent_t events[5]{}, split_events[2]{};
+        cudaStream_t transfer = nullptr;
+        cudaEvent_t events[2]{};
         Stage() = default;
         Stage(const Stage&) = delete;
         Stage& operator=(const Stage&) = delete;
