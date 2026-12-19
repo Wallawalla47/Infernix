@@ -2540,6 +2540,46 @@ the code before it the cases fail (an unregistered profile).
   code planes. Do not feed a quantized GPU job to an A16 CPU miss
   worker. Measure end-to-end before selecting any automatic route.
 
+- **Built (2026-12-19, Codex)** — `c0a315713` (claim
+  `6bd01cf95`). `include/infernix/ops/offloaded_sparse_moe.h`,
+  `src/ops/offloaded_sparse_moe/cuda/{wide_expert.h,wide_expert.cu,
+  moe_layer.cu,nvfp4_pass.cu,narrow_mxfp4.cuh,mxfp4_a8.cuh}`
+  and `tests/ops/test_offloaded_moe_mxfp4.cu`. GPU-only
+  MXFP4 × MXFP8, all widths. LUT expands E2M1 to E4M3,
+  K32 block-scaled FP32 MMA, BF16 up, routed ReLU² table,
+  fused re-encoding of 32 hidden channels per warp, down to
+  BF16. Activation storage 792 B per token and 4224 B per entry,
+  vs 2304 and 12288 before the A16 counters and exponents.
+  Refuse A16 CPU dispatch on this path.
+  - Windows RTX 5090 MSVC Release CUDA 13.4.92. Build command
+    §9.0 `1aba53dfa` passed. Rebuild with §11 `de5fc5c33`
+    targets passed. Both ran `INFERNIX_TMP_MISTRAL5_MX_NOTIFY=3
+    INFERNIX_MXFP4_EXPERT_FIXTURE=.../fixtures/l5e74;.../fixtures/l30e1
+    infernix_ops_offloaded_moe_test offloaded_moe_mxfp4`.
+    Initial exit 1 from eight A16 path assertions. `4b070d096`
+    increased the bank to 80 for the larger transfer groups.
+    At 9 and 16 columns the four fork cases still provisioned 64
+    slots for 72 and 80 possible jobs, so the Op correctly chose
+    serial execution. Give fork controls room for every job.
+    Rerun passed with those same assertions. A16 exact, repeatable
+    across mixed placements, including 64-job halves and the
+    large buffer with a partial pass and a 35-entry log.
+  - Both runs passed A8 per-entry oracle. Two fixture and ten
+    generated experts, top-10, 17 distinct inputs, widths
+    1/2/7/8/9/16/17/65/513, odd experts staged three per
+    pass, direct control at 17. Independent E2M1 and UE8M0
+    decoding, nearest MXFP8 via distances, FP64 sums with
+    BF16 rounds for up, clamp and square, second MXFP8
+    quantization. Compared the down result with the unrounded
+    FP64 sum. Worst relative L2 .0018324, max error/peak .003831
+    within .04 and 1/256 + .06 × peak. Swapped row halves failed
+    the oracle. Invalid CPU channel rejected. All repeated prefix
+    columns bit-equal, guards intact, graph and three poisoned
+    repeats at 1/17/513 under side traffic matched eager.
+    No direct intermediate h readback, A8 disk fixture or model
+    accuracy result here. Links, tables, `git diff --cached --check`
+    passed.
+
 - **Built (2026-12-18, Codex)** — `e8e7897aa` in
   `src/runtime/expert_offload/expert_residency.cpp`. Compute the
   contiguous bank pointer only for full RAM banks. The streamed
