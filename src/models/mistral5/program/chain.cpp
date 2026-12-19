@@ -222,7 +222,7 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts
     if (batch == 1 && plan_.draft_min_p > 0) {
         const int kept = propose(page_call(rows, 0, width, true));
         if (!kept) {
-            run(rows, 1, true, true);
+            run(rows, 1, true, true, false, provider);
             return draw(rows, true, provider);
         }
         if (kept < drafts) {
@@ -235,7 +235,7 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts
     auto winners = plan_.winners.bind(backing_).slice(0, 0, columns);
     auto offered = batch == 1 ? ids.slice(0, 1, drafts)
                               : plan_.draft_ids.bind(backing_).slice(0, 0, batch * drafts);
-    run(rows, width, true, true, true);
+    run(rows, width, true, true, true, provider);
     if (need_argmax) { ops::argmax(logits, winners, vocab, stream); }
     auto out = plan_.sampled.bind(backing_).slice(0, 0, columns).view({width, batch});
     WorkspaceArena work(plan_.sample.bind(backing_));

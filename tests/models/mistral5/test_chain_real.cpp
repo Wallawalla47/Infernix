@@ -3,6 +3,7 @@
 #include "infernix/engine.h"
 #include "runtime/contract/execution.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <cstdio>
@@ -355,6 +356,108 @@ void concurrent_chain(EngineOptions options, KvCacheStorage storage, unsigned de
     check(!engine.runtime_stats().device_main_kv_occupied_pages, "MTP pages leaked");
 }
 
+void target_trial(const char* path, Mistral5Weights weights) {
+    EngineOptions control;
+    control.artifact_path = path;
+    control.mistral5_weights = weights;
+    control.max_context = 192;
+    control.prefill_chunk = 128;
+    control.expert_state_off = true;
+    control.kv_cache = KvCacheStorage::Int8Group64;
+    control.kv_capacity = KvCapacityPolicy::automatic();
+    control.context_cache.enabled = false;
+    control.fast_paths = true;
+    auto candidate = control;
+    candidate.fast_path_candidates = {FastPath::ScreenedLmHead};
+    const auto baseline = Engine::plan(control);
+    const auto plan = Engine::plan(candidate);
+    const auto plane = 262144ULL * (3072 / 4 + 3072 / 64 * 2);
+    check(baseline.fits && plan.fits && plan.vram.weights_bytes == baseline.vram.weights_bytes + plane,
+          "wrong target screen weight charge");
+    for (int i = 0; i < 4; ++i) {
+        auto bad = candidate;
+        if (i == 0) { bad.fast_paths = false; }
+        if (i == 1) { bad.head_screens = false; }
+        if (i == 2) { bad.purpose = EnginePurpose::CausalScoring; }
+        if (i == 3) { bad.fast_path_candidates.push_back(FastPath::ScreenedLmHead); }
+        try { (void)Engine::plan(bad); }
+        catch (const std::invalid_argument&) { continue; }
+        throw std::runtime_error("invalid target screen request accepted");
+    }
+    RequestOptions greedy;
+    greedy.output.raw = true;
+    greedy.stop.include_model_defaults = false;
+    greedy.execution.requested_output_tokens = 32;
+    greedy.execution.sampling.temperature = 0;
+    std::array<RequestOptions, 2> exact{greedy, greedy};
+    exact[0].execution.sampling.temperature = .8F;
+    exact[0].execution.sampling.seed = 1199;
+    exact[0].execution.sampling.top_k = 0;
+    exact[1].execution.sampling.frequency_penalty = 1.5F;
+    std::vector<TokenId> input, plain;
+    std::array<std::vector<TokenId>, 2> expected;
+    std::vector<std::vector<float>> reference;
+    const auto replay = [&](Engine& engine, const std::vector<TokenId>& tokens) {
+        auto forced = greedy;
+        forced.execution.constraint.capture_logits = true;
+        for (auto id : tokens) { forced.execution.constraint.steps.push_back({id}); }
+        auto run = engine.generate(engine.prepare_tokens(input), forced);
+        check(run.generated_token_ids == tokens && run.constrained_draws.size() == tokens.size(), "observed history");
+        std::vector<std::vector<float>> rows;
+        for (auto& d : run.constrained_draws) {
+            check(d.logits.size() == 262144, "incomplete target distribution");
+            rows.push_back(std::move(d.logits));
+        }
+        return rows;
+    };
+    {
+        Engine engine(control);
+        input = engine.tokenize_text("Write a Python function that merges two sorted lists.\n\ndef merge(left, right):\n");
+        plain = engine.generate(engine.prepare_tokens(input), greedy).generated_token_ids;
+        check(plain.size() == 32 && engine.load_summary().fast_paths.empty(), "unexpected control");
+        for (int i = 0; i < 2; ++i) {
+            expected[i] = engine.generate(engine.prepare_tokens(input), exact[i]).generated_token_ids;
+        }
+        reference = replay(engine, plain);
+    }
+    std::vector<TokenId> first;
+    for (bool draft : {false, true}) {
+        if (draft) {
+            candidate.speculative.backend = SpeculativeBackend::Mtp;
+            candidate.speculative.draft_tokens = 1;
+            candidate.speculative.proposal_head = ProposalHead::Optimized;
+        }
+        Engine engine(candidate);
+        const auto& report = engine.load_summary();
+        check(report.fast_paths == std::vector<std::string>{"screened-lm-head"} && !report.request_invariant,
+              "target screen not selected");
+        check(replay(engine, plain) == reference, "target screen reached an observed logit");
+        for (int i = 0; i < 2; ++i) {
+            check(engine.generate(engine.prepare_tokens(input), exact[i]).generated_token_ids == expected[i],
+                  "target screen changed a sampled or penalized output");
+        }
+        const auto result = engine.generate(engine.prepare_tokens(input), greedy);
+        const auto& tokens = result.generated_token_ids;
+        check(tokens.size() == 32 && tokens.front() == plain.front(), "target screen reached prefill");
+        if (draft) { check(result.speculative.drafted_tokens && tokens == first, "screened verification diverged"); }
+        first = tokens;
+        const auto rows = replay(engine, tokens);
+        double sum = 0, worst = 0;
+        int changed = 0;
+        for (std::size_t i = 0; i < rows.size(); ++i) {
+            const auto& row = rows[i];
+            const auto best = std::max_element(row.begin(), row.end());
+            const double regret = *best - row.at(tokens[i]);
+            check(std::isfinite(regret) && regret >= 0, "invalid regret");
+            changed += best - row.begin() != tokens[i];
+            sum += regret;
+            worst = std::max(worst, regret);
+        }
+        std::printf("target screen K%d changed %d/%zu on its own history, mean regret %.9g max %.9g\n",
+                    draft, changed, rows.size(), sum / rows.size(), worst);
+    }
+}
+
 void test(const char* path, bool indexed_test) {
     EngineOptions opts;
     opts.artifact_path = path;
@@ -548,10 +651,16 @@ void test(const char* path, bool indexed_test) {
 } // namespace
 
 int main(int argc, char** argv) {
-    const bool indexed = argc == 2 && std::string_view(argv[1]) == "--indexed";
+    const bool target = argc == 2 && std::string_view(argv[1]) == "--target";
+    const bool indexed = target || (argc == 2 && std::string_view(argv[1]) == "--indexed");
     const auto* path = std::getenv(indexed ? "INFERNIX_TEST_MISTRAL5_INDEXED" : "INFERNIX_TEST_MISTRAL5_FULL");
     if (!path || !*path) { return 77; }
     try {
+        if (target) {
+            target_trial(path, Mistral5Weights::Served);
+            target_trial(path, Mistral5Weights::Default);
+            return 0;
+        }
         test(path, indexed);
         return 0;
     } catch (const std::exception& e) {

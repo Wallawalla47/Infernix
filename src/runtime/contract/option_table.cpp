@@ -138,7 +138,7 @@ constexpr std::array kRules = {
     // screen. Inkling 2's fast paths are registered by its configuration, not selected by name in the launcher.
     OptionRule{"--rope-yarn-factor", kQwenModels, 0, "", nullptr},
     OptionRule{"--no-head-screens", kDense | kQwen4Models | kMistral5, 0, "", nullptr},
-    OptionRule{"--fast-path", kQwenModels, 0, "", nullptr},
+    OptionRule{"--fast-path", kQwenModels | kMistral5, 0, "", nullptr},
     OptionRule{"--no-fast-path", kQwenModels, 0, "", nullptr},
     // The Qwen4 family runs its decode rounds as CUDA graphs (validate_engine_options).
     OptionRule{"--no-cuda-graph", kQwen35Models | kInkling | kMistral5, 0, "", nullptr},

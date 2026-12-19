@@ -45,7 +45,8 @@ std::size_t TrunkPlan::device_bytes() const {
 }
 
 TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions options) {
-    const auto& [lossless, reference, a8, a4_prompt, vision, stream_experts, draft, indexed_head, screen] = options;
+    const auto& [lossless, reference, a8, a4_prompt, vision, stream_experts, draft, indexed_head, screen,
+                 target_screen] = options;
     if (a4_prompt && (lossless || a8)) { throw std::invalid_argument("invalid Mistral 5 A4 combination"); }
     if (a8 && lossless) { throw std::invalid_argument("native A8 and lossless execution are exclusive"); }
     if (set == WeightSet::Automatic) { throw std::invalid_argument("Mistral 5 weight set must be resolved"); }
@@ -72,6 +73,13 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions
     const auto mode = set == WeightSet::Default ? ProjectionForm::Q8 : ProjectionForm::Stored;
     plan.head = projection(binder, plan.converted, {{"text/output_head", cfg.vocab_size}},
                            cfg.hidden, "text/final_hidden", mode);
+    if (target_screen) {
+        if (lossless || !binder.contains("screen/output_head")) {
+            throw artifact::ArtifactError("Nano screened-lm-head needs a stored screen/output_head on native generation");
+        }
+        plan.target_screen = binder.parameter("screen/output_head", {cfg.vocab_size, cfg.hidden},
+                                               artifact::Residency::Device, QType::Q2_G64_FP16);
+    }
     plan.readout = bind_readout(binder);
     plan.constants.reserve(cfg.blocks_of(Mixer::Gdp));
     for (const auto& block : cfg.blocks) {
@@ -155,6 +163,9 @@ TextTrunk load_trunk(const artifact::Reader& reader, TrunkPlan&& plan, DeviceCon
     }
     trunk.embedding = device_native_weight(artifact::bind_view(plan.embedding, trunk.backing));
     trunk.head = projection_weight(plan.head, trunk.backing, trunk.converted);
+    if (plan.target_screen) {
+        trunk.target_screen = native_weight(artifact::bind_view(*plan.target_screen, trunk.backing));
+    }
     trunk.readout = wide_read(plan.readout, trunk.backing);
     if (plan.draft) { trunk.draft = draft_operands(*plan.draft, trunk.backing, trunk.converted); }
     std::size_t i = 0;

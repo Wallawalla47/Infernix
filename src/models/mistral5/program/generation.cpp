@@ -1,6 +1,8 @@
 #include "models/mistral5/program/program.h"
 
 #include "infernix/ops/sampling.h"
+#include "infernix/ops/cast.h"
+#include "infernix/ops/screened_head.h"
 #include "infernix/ops/vocabulary_filter.h"
 #include "infernix/ops/embedding.h"
 #include "models/score_logits.h"
@@ -224,14 +226,47 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
     auto hidden = plan_.hidden.bind(backing_).slice(1, 0, n);
     trunk_forward(model_, ids, call, hidden, nullptr, main_, expert_, device_.execution_view(),
                   {device_.transfer_stream, ready_, done_});
-    if (head) {
+    if (head && !(decode && model_.target_screen)) {
         const int scores = verify ? n : batch;
         auto logits = plan_.logits.bind(backing_).slice(1, 0, scores);
         vocabulary_logits(model_, hidden.slice(1, n - scores, scores), logits, main_, stream);
     }
 }
 
-void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, bool head, bool verify) {
+// Only the candidate leaves the head outside the captured trunk.
+// Read the actual compact batch at each step, including any new
+// constraints. Never feed estimates into a sampled distribution,
+// a forced-history observation or a masked/penalized argmax.
+void Program::decode_head(std::span<const SequenceHandle> rows, int width, runtime::TokenMaskProvider* masks) {
+    const int n = static_cast<int>(rows.size()) * width;
+    const auto stream = device_.stream;
+    const auto hidden = plan_.hidden.bind(backing_).slice(1, 0, n);
+    auto logits = plan_.logits.bind(backing_).slice(1, 0, n);
+    bool eligible = n <= ops::kScreenedHeadMaxColumns;
+    for (std::size_t i = 0; eligible && i < rows.size(); ++i) {
+        const auto& request = lane(rows[i]).options;
+        const auto& s = request.sampling;
+        eligible = s.temperature == 0 && !s.presence_penalty && !s.frequency_penalty &&
+                   request.constraint.empty() &&
+                   !(masks && (masks->constrained(i) || masks->reasoning_ban(i).close >= 0));
+    }
+    if (!eligible) {
+        vocabulary_logits(model_, hidden, logits, main_, stream);
+        return;
+    }
+    const auto& head = model_.head;
+    WorkspaceArena work(plan_.sample.bind(backing_));
+    if (head.qtype == QType::BF16) {
+        const Tensor matrix(const_cast<void*>(head.qdata), DType::BF16, {head.k, head.n});
+        ops::screened_head_logits(hidden, matrix, {}, *model_.target_screen, head.n, {}, logits, work, stream);
+    } else {
+        ops::screened_head_logits(hidden, {}, head, *model_.target_screen, head.n, {}, logits, work, stream);
+    }
+    if (model_.bf16_logits) { ops::round_bf16_in_place(logits, stream); }
+}
+
+void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, bool head, bool verify,
+                  runtime::TokenMaskProvider* masks) {
     const int batch = static_cast<int>(rows.size());
     const int n = batch * width;
     if (batch < 1 || batch > plan_.lanes || width < 1 ||
@@ -314,6 +349,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
         // and actual landings are separate from staged records.
         if (hold.get().valid()) { hold.give_back(); }
     }
+    if (decode && head && model_.target_screen) { decode_head(rows, width, masks); }
     if (plan_.drafts && !verify) {
         for (int i = 0; i < batch; ++i) { record_history(rows[i], i * width, width, false, embedded); }
     }

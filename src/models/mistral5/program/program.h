@@ -173,7 +173,9 @@ private:
     void restore_prefix(Lane& lane, std::uint32_t slot, const SourceCandidate& source);
     void capture_prefix(Lane& lane, std::uint32_t slot);
     bool make_room(std::uint32_t pages);
-    void run(std::span<const SequenceHandle> rows, int width, bool decode, bool head, bool verify = false);
+    void run(std::span<const SequenceHandle> rows, int width, bool decode, bool head, bool verify = false,
+             runtime::TokenMaskProvider* masks = nullptr);
+    void decode_head(std::span<const SequenceHandle> rows, int width, runtime::TokenMaskProvider* masks);
     void forward_body(const SparseMqaCall& sparse, std::span<GdpState> recurrent,
                       bool decode, bool head, int landing_slots, Tensor embedded = {}, DeviceSpan borrowed = {});
     Tensor image_input(SequenceHandle s, const Tensor& ids);

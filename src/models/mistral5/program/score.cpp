@@ -108,6 +108,10 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         plan.nonfinite = b.add_tensor(DType::I32, {lanes}, 256, "non-finite flags");
         auto sample = std::max(ops::sampling_workspace_capacity_bytes(vocab, 1, draws),
                                ops::vocabulary_filter_workspace_bytes(vocab));
+        if (trunk.target_screen) {
+            const int screen_limit = std::min(outputs, ops::kScreenedHeadMaxColumns);
+            sample = std::max(sample, ops::screened_head_workspace_bytes(vocab, screen_limit));
+        }
         if (trunk.draft || trunk.vision) {
             plan.embeddings = b.add_tensor(DType::BF16, {kWidth, columns}, 256, "input embeddings");
         }

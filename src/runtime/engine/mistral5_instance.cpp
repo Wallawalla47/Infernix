@@ -116,8 +116,15 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     if (o.expert_a4_activations && (o.lossless || !o.fast_paths || o.expert_a16_activations)) {
         throw std::invalid_argument("Mistral 5 --expert-a4-activations excludes lossless, reproducible and A16");
     }
+    const bool target_screen = !o.fast_path_candidates.empty();
+    if (target_screen && (o.fast_path_candidates.size() != 1 ||
+                          o.fast_path_candidates.front() != FastPath::ScreenedLmHead ||
+                          !o.fast_paths || !o.head_screens || scoring || o.lossless)) {
+        throw std::invalid_argument("Mistral 5 supports only --fast-path screened-lm-head for native generation "
+                                    "with head screens and fast paths enabled");
+    }
     if (o.q8_weights || o.kv_window_cache ||
-        !o.fast_path_candidates.empty() || !o.fast_path_exclusions.empty() ||
+        !o.fast_path_exclusions.empty() ||
         o.original_int8_prefill_kernel || o.original_nvfp4_prefill_kernel) {
         throw std::invalid_argument("Mistral 5 does not support the requested precision or kernel override");
     }
@@ -244,7 +251,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     }
     if (scoring) { o.enable_vision = false; }
     if (!mtp) { o.speculative = {}; }
-    o.fast_paths = o.a8_activations || o.expert_a4_activations || o.expert_tail_skip != 0;
+    o.fast_paths = target_screen || o.a8_activations || o.expert_a4_activations || o.expert_tail_skip != 0;
     o.embedding_host = true;
     if (scoring || o.lossless) { o.use_cuda_graph = false; }
     return o;
@@ -270,7 +277,8 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
             .vision = o.enable_vision ? std::optional(o.vision_offload) : std::nullopt,
             .stream_experts = streamed, .draft = o.speculative.backend == SpeculativeBackend::Mtp,
             .indexed_head = o.speculative.proposal_head == ProposalHead::Optimized,
-            .screen = o.head_screens && !o.speculative.draft_min_p});
+            .screen = o.head_screens && !o.speculative.draft_min_p,
+            .target_screen = !o.fast_path_candidates.empty()});
         p.direct.host_reserve_bytes = o.ram_free_bytes;
         p.bf16_logits = o.logits_dtype == LogitsDtype::BF16;
         if (streamed) { p.expert_stripe = o.expert_stripe_path; }
@@ -300,6 +308,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     ModelShelf::Lease lease;
     if (shelf && !planned) {
         models::LoadOptions load;
+        load.lm_head_screen = plan.target_screen.has_value();
         load.vision = o.enable_vision;
         load.vision_offload = o.enable_vision && o.vision_offload != VisionOffload::Off;
         if (plan.draft) {
@@ -572,7 +581,17 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     if (o.kv_cache == KvCacheStorage::Fp8Blocked) { summary.prefill_signature += "-fp8-blocked"; }
     if (plan.bf16_logits) { summary.prefill_signature += "-bf16-logits"; }
     summary.fast_paths_disabled = !o.fast_paths;
-    summary.request_invariant = !o.expert_a4_activations && o.expert_tail_skip == 0;
+    summary.request_invariant = !o.expert_a4_activations && o.expert_tail_skip == 0 && !plan.target_screen;
+    if (!o.lossless && o.head_screens && o.purpose == EnginePurpose::Generation &&
+        reader.directory().bindings.contains("screen/output_head")) {
+        summary.fast_paths_applicable.emplace_back("screened-lm-head");
+    }
+    if (plan.target_screen) {
+        summary.fast_paths.emplace_back("screened-lm-head");
+        summary.prefill_signature += "-greedy-screen";
+        publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5 screened-lm-head candidate for eligible greedy decode and verification");
+    }
     if (o.expert_tail_skip) {
         // Prefix images can include state produced by decoding a
         // previous answer, including the effects of skipped jobs.

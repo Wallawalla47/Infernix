@@ -38,6 +38,7 @@ struct TrunkPlan {
     std::vector<LayerBinding> layers;
     artifact::ParameterReference embedding;
     artifact::ObjectHandle head;
+    std::optional<artifact::ParameterReference> target_screen;
     WideReadBinding readout;
     std::optional<DraftBinding> draft;
     std::optional<VisionBinding> vision;
@@ -71,6 +72,7 @@ struct TextTrunk {
     std::unique_ptr<AddressReservation> reservation;
     std::vector<LayerParameters> layers;
     Weight embedding, head;
+    std::optional<Weight> target_screen;
     WideRead readout;
     std::optional<DraftBlock> draft;
     std::optional<VisionTower> vision;
@@ -97,6 +99,7 @@ struct TrunkOptions {
     bool draft = false;
     bool indexed_head = false;
     bool screen = false;
+    bool target_screen = false;
 };
 
 [[nodiscard]] TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions options = {});

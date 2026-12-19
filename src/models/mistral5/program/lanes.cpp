@@ -317,7 +317,7 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
             }
         }
         if (drafts) { return speculate(rows, drafts, masks); }
-        run(rows, 1, true, true);
+        run(rows, 1, true, true, false, masks);
         return draw(rows, true, masks);
     }();
     batch.timing_ = elapsed(start, wait_ns_);
