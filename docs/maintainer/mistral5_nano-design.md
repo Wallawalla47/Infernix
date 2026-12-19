@@ -4905,6 +4905,45 @@ the code before it the cases fail (an unregistered profile).
     Acceptance and deployment comparisons still pending.
     Links, tables and `git diff --cached --check` passed.
 
+- **Built (2026-12-19, Codex)** — `28983c488` for the
+  `7865d2071` acceptance trial. `src/runtime/expert_offload/route_trace.{h,cpp}`,
+  `src/models/mistral5/program/lanes.cpp` and
+  `tests/models/mistral5/test_prefix_cache_real.cpp`.
+  Flush the buffered route records at terminal commit, before
+  returning a result. Only when tracing. No timing use of
+  this diagnostic path.
+  - RTX 5090 Windows CUDA 13.4. With
+    `INFERNIX_TEST_MISTRAL5_ARTIFACT=nano-mtp-ceiling-1.infernix`,
+    `infernix_mistral5_sparse_real_test` passed. BF16,
+    served and draft L2 .001649, .001661, .001686, MTP
+    expert L2 .001530, worst resident per-entry .001799,
+    stem .001383. Q4 and BF16 controls, split history
+    (122880 bytes), next attention, replacement, cancellation
+    and wrong scale tests passed.
+  - `python -B -m tools.bench.mistral5_acceptance --artifact
+    nano-mtp-ceiling-1.infernix --serve infernix-serve.exe
+    --out accept-indexed-ceiling-1-1 --report
+    nano-mtp-ceiling-1-verification.json --frames 4096
+    --head indexed` failed at K0. `Get-ChildItem` found
+    exactly 4194304 bytes. Parser detected a truncated round
+    at 3948720. Header read via `IO.BinaryReader.ReadUInt32()`
+    confirmed the expected 4096 frames. Windows process
+    termination by the harness bypassed the buffered close.
+    Keep the failed run separate. No acceptance result from it.
+  - Rebuilt with the `51739a81d` command in §12. With
+    `INFERNIX_TEST_MISTRAL5_FULL=mistral5-nano-full-20261218.infernix`,
+    `infernix_mistral5_prefix_cache_real_test` passed. Same
+    trace before and after stop (390 prompt, 407 committed,
+    eight verify rounds). Prefix reuse 2122 plain, 2314 K1.
+    RAM 402526208 → 67018752 → 402526208 bytes. Restart
+    reused 389/390 or zero as expected after changing weights.
+    Seed hits 3327/3905, mismatch 0/3930, calibrated 2490/3905.
+    Four SSD images, 112525312 written, 28131328 read,
+    one promotion, zero failures. Overlapping model and
+    sidecar paths refused. No injected I/O fault, server
+    retry pending. Links, tables and `git diff --cached --check`
+    passed.
+
 - **Built (2026-12-19, Codex)** — `7865d2071`, claim
   `d8871523c`. `src/core/temporary_switches.cpp`,
   `src/runtime/engine/mistral5_instance.cpp`,
@@ -6193,6 +6232,38 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
     No source mutation, model trial or distribution verdict from
     this check. Links, table widths and `git diff --cached --check`
     passed.
+
+- **Built (2026-12-19, Codex)** — `51739a81d` with
+  `29424205a`. `src/models/mistral5/program/{chain.cpp,score.cpp,program.h}`,
+  `src/runtime/engine/mistral5_instance.cpp`, `include/infernix/types.h`,
+  `tests/models/mistral5/test_chain_real.cpp`, `docs/{cli,serving}.md`.
+  Explicit `--fast-path sampled-mtp-drafts` samples the four
+  leading proposal rows, carrying their actual truncated law as
+  16-slot sparse support with zero fillers. Remap before acceptance,
+  pack by lane and step, apply penalties to target history and
+  verify by rejection. Two 16-word planes per target column,
+  including scratch for strided output. Top-k 1–20 at this commit.
+  - Windows Release RTX 5090 CUDA 13.4. `build_native_target.bat
+    infernix-serve infernix_mistral5_chain_real_test
+    infernix_mistral5_prefix_cache_real_test infernix_decode_quality_gen
+    infernix_decode_quality_judge infernix-certify infernix_bench
+    infernix` passed with C4244 warnings.
+    `INFERNIX_TEST_MISTRAL5_INDEXED=<base>/nano-screens-2.infernix
+    infernix_mistral5_chain_real_test --sampled` passed on served
+    INT8 K2. Checked eight rows per head (17–24 tokens each).
+    Penalized greedy and unlimited top-k fallback matched plain.
+    Prefill matched, all six bounded sampled histories changed
+    per head. Every generated choice was within the independently
+    recomputed top nine on the replayed full target including
+    the .625 presence and .25 frequency penalties on odd rows.
+    Plain planned 7393 frames. Full graph C1 52/128 accepted
+    (7091 frames, 4 of 12 MiB graph allowance), indexed eager
+    C1 61/115 (7026 frames), screened indexed graph C8 44/91
+    (6907 frames, 24 graphs, 76 of 96 MiB). Different histories
+    and batching, no head ranking. Disabling MTP or fast paths,
+    adding a confidence cut or repeating the flag all refused.
+    No injected kernel mutation. Distribution and timing gates
+    remain open. Links, tables and `git diff --cached --check` passed.
 
 - **Claimed (2026-12-19, Codex)** — Real MTP verification
   for IQS teacher-forced decode. A single allowed token with
