@@ -6692,6 +6692,123 @@ Tests taken from bugs other engines found on related Ops:
   and logits at the same positions. Check the exact and independent
   comparator where available. No change to the gate or its masks.
 
+- **Built (2026-12-19, Codex)** — `ff43682f0` (claims
+  `a5c886380`, `1ba0fe435`). `tests/models/mistral5/
+  {test_pair_real.cpp,check_prefix_trace.py,test_prefix_trace.py}`.
+  Capture 40 post-block 3×3072 BF16 residuals, 28 top-10
+  route lists and all 262144 FP32 logits over 128 positions.
+  - Windows Python 3.11 `-B -m py_compile` on the two trace
+    scripts and `-B -m unittest tests.models.mistral5.test_prefix_trace`
+    passed 2/2 including swapped memberships, rank-only changes,
+    corrupt capture, nonfinite, changed stream and logit.
+    Windows RTX 5090 CUDA 13.4.92 MSVC Release, build §9.8
+    `a80315a65` (earlier compilation in §9.0's native A8
+    build). `infernix_mistral5_pair_real_test --prefix <full>
+    ll-full-1/exact.json chat-prefix-1/<mode> <mode>` passed
+    reference, a16, a8, hopper and exact. Each instrumented
+    pass reproduced the public Engine's scores. No speculation.
+  - `python -B -m tests.models.mistral5.check_prefix_trace
+    <checkpoint> <full> ll-full-1 chat-prefix-1 --other a16 a8
+    hopper exact`, then replace the final options with
+    `--base exact --other reference --llama`. Both passed
+    structural checks. Exact logits equal the earlier certified
+    capture and reproduce all three chat rows at `b8ff07a2b`.
+    Reference is the served design with MXFP8 expert inputs.
+    Hopper changes only those inputs to BF16. Native A16
+    and A8 use served weights. All four use FP8-blocked KV.
+    Exact uses lossless BF16 weights and KV. Unmasked,
+    diagnostic KL from left to right. First is zero-based
+    block of the first residual and first route difference.
+
+  | Pair | First | RMS relative L2 at blocks 0 / 3 / 39 | Peak L2 | Changed sets / replacements | Top-1 of 128 | Mean / max KL @ token | Peak logit Δ |
+  |---|---|---|---:|---|---:|---|---:|
+  | reference → a16 | 0/3 | 0.01212 / 0.02722 / 0.18738 | 0.8364 | 1270/1533 | 113 | 0.132314 / 4.8694 @ 96 | 8.2192 |
+  | reference → a8 | 0/3 | 0.00194 / 0.01881 / 0.24646 | 1.5794 | 1360/1797 | 112 | 0.247058 / 8.9845 @ 96 | 11.7425 |
+  | reference → hopper | 3/4 | 0.00000 / 0.01080 / 0.22967 | 1.5681 | 1300/1695 | 113 | 0.206687 / 6.1982 @ 96 | 11.0624 |
+  | reference → exact | 0/3 | 0.01686 / 0.03328 / 0.20559 | 0.9364 | 1440/1789 | 114 | 0.150164 / 3.6377 @ 101 | 9.1864 |
+  | exact → reference | 0/3 | 0.01677 / 0.03319 / 0.20370 | 0.9910 | 1440/1789 | 114 | 0.137403 / 1.9193 @ 115 | 9.1864 |
+
+  - Of 3584 sets, block 37 changed most for all four
+    comparisons to reference, respectively 74/83/79/80 of
+    128. Replacements at tokens 0,31,82,97,102,127 in
+    those comparisons were 4/15/12/7/6/17, 2/17/16/8/10/24,
+    3/14/12/8/9/16 and 7/12/18/7/8/18. Rank changes alone
+    do not count. Native A8 was closer at the first block
+    and further away at the end. Changing just the expert
+    input convention first affected block 3, the first MoE.
+    Drift appears before sparse pruning. No single faulty
+    layer or quality acceptance follows from this trace.
+  - Native replay on the same build.
+    `INFERNIX_TEST_MISTRAL5_ARTIFACT=<full>
+    infernix_mistral5_pair_real_test --native <full>
+    ll-full-1/exact.json native-iqs-1/<profile> <profile>`.
+    Profile exact uses BF16 weights and KV. Profile served
+    uses serving weight scales and INT8 KV. Both A16
+    reproducible execution and FP32 logits. Causal scoring,
+    then cold captured generation forced to the same IDs
+    from one input token, K0 then K1, batch 1. Each mode
+    runs windows 0/8/16/24, all 128 observations per
+    history. No exclusions. No timing claim.
+  - `tools/mistral5/reference/{llama_check.py,README.md}`
+    and `tests/models/mistral5/test_r1_captures.py`.
+    Python 3.11 `-B -m py_compile` on both Python files
+    and `-B -m unittest tests.models.mistral5.test_r1_captures`
+    passed 11/11 including native shape truncation,
+    NaN and the ΔNLL sign check. `python -B -c` calling
+    `compare_native` via README Native generation commands
+    after each replay. Same unmasked measures as
+    `b8ff07a2b` with reference→native KL, positive ΔNLL
+    means native assigned the target less probability.
+    Lossless denotes exact Engine, batch and single are
+    the two pinned CPU llama.cpp captures. These anchors
+    match weight and KV formats only for the exact profile.
+  - Passed both profiles. All 134217728 target logits
+    per profile matched bit for bit between scoring and
+    generation, with and without drafting. K1 accepted
+    exact 29/97, 13/113, 31/95, 22/104. Served 29/97,
+    14/112, 32/94, 24/102. These forced outcomes do
+    not measure unconstrained sampling acceptance.
+
+  | Native | Window | Reference | Matches | Mean KL | Peak KL @ position | Mean ΔNLL | Peak abs ΔNLL | Peak abs logit Δ |
+  |---|---|---|---:|---:|---|---:|---:|---:|
+  | exact | en-ref-0 | lossless | 127 | 0.00092952 | 0.011575 @ 24 | -0.0056886 | 0.30126 | 1.0645 |
+  | exact | zh-0 | lossless | 124 | 0.0027417 | 0.035577 @ 31 | 0.0079257 | 0.39023 | 1.0436 |
+  | exact | code-0 | lossless | 126 | 0.0025916 | 0.040232 @ 44 | 0.014353 | 0.37017 | 1.3425 |
+  | exact | chat-0 | lossless | 124 | 0.045896 | 0.86701 @ 96 | 0.054413 | 3.8843 | 8.0441 |
+  | exact | en-ref-0 | batch | 128 | 0.0015147 | 0.013315 @ 26 | 0.0033720 | 0.40590 | 1.3335 |
+  | exact | zh-0 | batch | 122 | 0.0037914 | 0.079321 @ 97 | 0.0018917 | 0.40676 | 5.5250 |
+  | exact | code-0 | batch | 127 | 0.0028752 | 0.052761 @ 17 | 0.016886 | 0.55248 | 2.3053 |
+  | exact | chat-0 | batch | 118 | 0.035754 | 0.77764 @ 52 | 0.048947 | 3.8195 | 6.1050 |
+  | exact | en-ref-0 | single | 126 | 0.0015392 | 0.011261 @ 54 | 0.000061645 | 0.32849 | 1.0486 |
+  | exact | zh-0 | single | 122 | 0.0027593 | 0.040060 @ 31 | 0.0035175 | 0.38183 | 2.8138 |
+  | exact | code-0 | single | 126 | 0.0031146 | 0.043896 @ 44 | 0.012650 | 0.53308 | 1.5477 |
+  | exact | chat-0 | single | 120 | 0.056227 | 1.6724 @ 96 | 0.082279 | 4.5996 | 7.4563 |
+  | served | en-ref-0 | lossless | 124 | 0.0034752 | 0.027755 @ 54 | -0.014034 | 0.55174 | 1.2113 |
+  | served | zh-0 | lossless | 120 | 0.0070241 | 0.11141 @ 31 | 0.0074361 | 0.58652 | 6.7602 |
+  | served | code-0 | lossless | 124 | 0.0059171 | 0.059018 @ 0 | -0.0063488 | 0.45306 | 2.1158 |
+  | served | chat-0 | lossless | 114 | 0.13482 | 2.5556 @ 96 | 0.12794 | 3.2252 | 9.4452 |
+  | served | en-ref-0 | batch | 125 | 0.0030612 | 0.019663 @ 1 | -0.0049733 | 0.37993 | 1.0158 |
+  | served | zh-0 | batch | 121 | 0.0069398 | 0.079696 @ 97 | 0.0014020 | 0.74052 | 6.4129 |
+  | served | code-0 | batch | 123 | 0.0066179 | 0.068819 @ 19 | -0.0038161 | 0.91573 | 1.9476 |
+  | served | chat-0 | batch | 114 | 0.13256 | 2.5015 @ 56 | 0.12247 | 2.6554 | 9.3703 |
+  | served | en-ref-0 | single | 123 | 0.0031972 | 0.018120 @ 10 | -0.0082837 | 0.30258 | 1.0729 |
+  | served | zh-0 | single | 118 | 0.0068064 | 0.075577 @ 31 | 0.0030278 | 0.61715 | 6.8374 |
+  | served | code-0 | single | 123 | 0.0064889 | 0.048726 @ 0 | -0.0080521 | 0.89633 | 1.7850 |
+  | served | chat-0 | single | 112 | 0.14669 | 2.2463 @ 96 | 0.15580 | 3.4107 | 9.3663 |
+
+  - Equal-length means across all 512 observations.
+    Matches, KL, ΔNLL in reference order lossless, batch,
+    single for exact 501/.013040/+.017751,
+    495/.010984/+.017774, 494/.015910/+.024627.
+    Served 482/.037810/+.028748, 483/.037294/+.028771,
+    476/.040796/+.035624. The matched exact profile lost
+    target NLL to both llama.cpp modes in each window.
+    Served improved English and code but lost more on chat,
+    including +.15580 vs single in that window. No change
+    to thresholds, no approval for wider histories or
+    product quality. Links, tables and
+    `git diff --cached --check` passed.
+
 - **Built (2026-12-18, Codex)** — `49fdbfb6a` after `98cf252fd`.
   In `tools/quality/iqs.py`, `tests/quality/test_iqs.py` and
   `docs/maintainer/model-quality.md`, require the same identified
