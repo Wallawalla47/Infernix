@@ -212,11 +212,12 @@ struct Mxfp4UpShared {
 };
 
 // One CTA per (kMxfp4UpGroups up row groups, job): warp w takes row group kMxfp4UpGroups blockIdx.x + w whole.
+template <int Notify>
 __global__ void __launch_bounds__(kThreads) mxfp4_up_kernel(Mxfp4Args a) {
     __shared__ Mxfp4UpShared sm;
     // The down pass (a programmatic dependent in captured graphs) may launch and load its weights now: it reads h only
     // after its job's count is complete. The trigger stays first on every path (narrow_rows_a16.cuh's reason).
-    pdl::trigger_dependents();
+    if constexpr (Notify != 2) { pdl::trigger_dependents(); }
     const MoeDispatch& dispatch = a.dispatch;
     const int job = a.job_base + static_cast<int>(blockIdx.y);
     if (job >= *dispatch.job_count || (a.cpu_flags != nullptr && a.cpu_flags[job] != 0)) { return; }
@@ -266,8 +267,18 @@ __global__ void __launch_bounds__(kThreads) mxfp4_up_kernel(Mxfp4Args a) {
             std::uint16_t* h = a.h_rows + static_cast<std::size_t>(first + c) * Mxfp4Geometry::kHRowElements + 16 * g;
             h[i]     = __ldg(relu2 + mxfp4::output_bf16(r0, e0, emax));
             h[8 + i] = __ldg(relu2 + mxfp4::output_bf16(r1, e1, emax));
-            // Counted for the job's down CTAs: fire-and-forget, the release orders this thread's two h stores before it.
-            asm volatile("red.release.gpu.global.add.u32 [%0], 2;" ::"l"(a.job_counts + job) : "memory");
+            if constexpr (Notify == 0) {
+                asm volatile("red.release.gpu.global.add.u32 [%0], 2;" ::"l"(a.job_counts + job) : "memory");
+            }
+        }
+    }
+    if constexpr (Notify == 1) {
+        // The down CTAs need all columns. Publish a CTA's entire
+        // contribution after all of its h stores reach the barrier.
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            const unsigned words = 16U * kMxfp4UpGroups * static_cast<unsigned>(count);
+            asm volatile("red.release.gpu.global.add.u32 [%0], %1;" ::"l"(a.job_counts + job), "r"(words) : "memory");
         }
     }
 }
@@ -441,15 +452,17 @@ void launch_pass_mxfp4(const MoeDispatch& dispatch, const MoeExpertSource& sourc
     Mxfp4Args args{dispatch, source, top_k, job_records, flags, base, layout.x_limbs, layout.x_emax,
                    reinterpret_cast<std::uint16_t*>(layout.h_rows), layout.job_ctas, outputs, phase};
     // A split call's down launch is serialized behind its up pass (an event wait), so it needs no wait.
-    args.job_wait = part != PassPart::Down ? 1 : 0;
+    static const auto notify = temporary_switches::integer("INFERNIX_TMP_MISTRAL5_MX_NOTIFY", 0, 0, 2);
+    args.job_wait = part != PassPart::Down && notify != 2 ? 1 : 0;
     if (part != PassPart::Down) {
+        const auto up = notify == 0 ? mxfp4_up_kernel<0> : notify == 1 ? mxfp4_up_kernel<1> : mxfp4_up_kernel<2>;
         CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized,
                                     {dim3(Mxfp4Geometry::kUpRowGroups / kMxfp4UpGroups, jobs), dim3(kThreads), 0, stream},
-                                    mxfp4_up_kernel, args));
+                                    up, args));
         check_launch("MXFP4 up");
     }
     if (part == PassPart::GateUp) { return; }
-    CUDA_CHECK(pdl::launch_with(part == PassPart::Down ? pdl::Dependency::Serialized : pdl::Dependency::Programmatic,
+    CUDA_CHECK(pdl::launch_with(args.job_wait ? pdl::Dependency::Programmatic : pdl::Dependency::Serialized,
                                 {dim3(Mxfp4Geometry::kDownRowGroups, jobs), dim3(kThreads), 0, stream},
                                 mxfp4_down_kernel, args));
     check_launch("MXFP4 down");
