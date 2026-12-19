@@ -5025,6 +5025,39 @@ the code before it the cases fail (an unregistered profile).
     joint trials remain open. Links, tables and
     `git diff --cached --check` passed.
 
+- **Built (2026-12-19, Codex)** — Joint starting form
+  `4afe1dd60279487b91e38c3e87a9f73e` using the `7865d2071`
+  conversion and verification paths and `dd2d6cd35` trial.
+  Windows RTX 5090 Python 3.11.15, OMP/MKL six threads,
+  OpenBLAS one. `python -B -m tools.convert --model <checkpoint>
+  --recipe mistral5_nano --components text,mtp,vision --device cuda
+  --proposal --ranking tekken-rank-1/ranking.train.counts.i64
+  --proposal-rows 131072 --screen-heads --mtp-forms
+  projections=q8_g32_fp16,experts=q2_g64_fp16 --rebuild-component
+  mtp=nano-screens-2.infernix --out nano-mtp-q8q2-1.infernix`
+  passed, 225.7 s reported (311 s through retained checks).
+  25 objects, nine Q8, two Q2, 13 BF16 and one FP32.
+  - `python -B -m tools.convert.verify_mistral5 --model
+    <checkpoint> --artifact nano-mtp-q8q2-1.infernix
+    --report nano-mtp-q8q2-1-verification.json` passed in
+    166.3 s. 1035 drafted tensors, 28 trunk banks, 1346
+    direct tensors, 104 MXFP8 planes, 218 canonical Q8,
+    131072 indexed proposal rows. Maximum relative RMS errors
+    Q8 .0088, Q2 .3660. Worst screen row L2 .438652.
+    No unused checkpoint tensor. Recipe 1, grouped_absmax 1,
+    grouped_mse 1. `python -B -c` with
+    `tools.bench.mistral5_acceptance.qualify` and assertions
+    on the original control's acceptance JSON matched the parent
+    `b2fd56c1660d4e8d80f8a7f241e2023f` and source SHA-256
+    `396ce7ae3180517b543f5b5c3b666ef63d23bafcc88060e97d981de2b63cc309`.
+    Packed payload SHA-256 by format follows. No byte mutation,
+    acceptance or timing conclusion from the rebuild.
+    Links, tables and `git diff --cached --check` passed.
+    - `bf16` `2934b03f13e4642fef0ddcc093642b011415eb14f47a1ad24fbd012665a99fa8`
+    - `fp32` `2d3430082ae3545d42817edc17a7fa4011a152ccc35e99d2978773ba055ba7d7`
+    - `q2_g64_fp16` `5cc0e05a4feedf6c0db4819206d6ec678ebe7f9b60807d7ec25a7b8c3944c642`
+    - `q8_g32_fp16` `ae08e298c3282ff096c05aaad0f0c6b57ef22ec1fe621cc4b548cb9faeaf9363`
+
 - **Built (2026-12-19, Codex)** — `7865d2071`, claim
   `d8871523c`. `src/core/temporary_switches.cpp`,
   `src/runtime/engine/mistral5_instance.cpp`,
