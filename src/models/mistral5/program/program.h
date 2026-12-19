@@ -239,6 +239,19 @@ private:
     int route_columns_ = 0;
     bool route_decode_ = false;
     ExpertCacheStats cache_stats_;
+    // Graph executables are destroyed before the streams and events
+    // they captured. No extra staging buffers are needed.
+    struct Stage {
+        bool prefill = false, fork = false;
+        cudaStream_t transfer = nullptr, split = nullptr;
+        cudaEvent_t events[5]{}, split_events[2]{};
+        Stage() = default;
+        Stage(const Stage&) = delete;
+        Stage& operator=(const Stage&) = delete;
+        ~Stage();
+        void start();
+        bool drain() const noexcept;
+    } stage_;
     std::uint64_t graph_allowance_ = 0, graph_bytes_ = 0;
     std::vector<DecodeGraphExecutable> graphs_;
 };

@@ -1,5 +1,6 @@
 #include "models/mistral5/program/program.h"
 #include "models/mistral5/program/calibrated_order.h"
+#include "core/temporary_switches.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -7,6 +8,37 @@
 #include <utility>
 
 namespace infernix::models::mistral5 {
+
+bool Program::Stage::drain() const noexcept {
+    const bool a = !transfer || cudaStreamSynchronize(transfer) == cudaSuccess;
+    const bool b = !split || cudaStreamSynchronize(split) == cudaSuccess;
+    return a && b;
+}
+
+Program::Stage::~Stage() {
+    (void)drain();
+    for (auto event : events) { if (event) { (void)cudaEventDestroy(event); } }
+    for (auto event : split_events) { if (event) { (void)cudaEventDestroy(event); } }
+    if (split) { (void)cudaStreamDestroy(split); }
+    if (transfer) { (void)cudaStreamDestroy(transfer); }
+}
+
+void Program::Stage::start() {
+    const auto mode = temporary_switches::value("INFERNIX_TMP_MISTRAL5_STAGE");
+    if (!mode || *mode == "serial") { return; }
+    prefill = *mode == "prefill" || *mode == "both" || *mode == "both-split";
+    const bool two = *mode == "split" || *mode == "both-split";
+    fork = two || *mode == "fork" || *mode == "both";
+    if (!prefill && !fork) { throw std::invalid_argument("invalid Nano staging trial"); }
+    int least = 0, greatest = 0;
+    CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+    CUDA_CHECK(cudaStreamCreateWithPriority(&transfer, cudaStreamNonBlocking, greatest));
+    for (auto& event : events) { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
+    if (two) {
+        CUDA_CHECK(cudaStreamCreateWithPriority(&split, cudaStreamNonBlocking, greatest));
+        for (auto& event : split_events) { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
+    }
+}
 
 void Program::start_cache(std::uint32_t frames, VramBudgetSource& vram, runtime::expert_offload::GrowthLimit limit) {
     if ((!model_.expert_store && (!frames || !plan_.generation)) || sources_.empty() || cache_) {
@@ -33,6 +65,7 @@ void Program::start_cache(std::uint32_t frames, VramBudgetSource& vram, runtime:
         throw std::runtime_error("Mistral 5 expert pool cannot lend the planned Pixtral workspace");
     }
     if (!grown.frames && !model_.expert_store) { return; }
+    if (!model_.lossless && !model_.expert_store && plan_.generation) { stage_.start(); }
     const auto slots = runtime::expert_offload::ExpertResidency::landing_stride(shape);
     for (std::uint32_t i = 0; i < shape.layers; ++i) {
         auto& source = sources_[i];
@@ -42,6 +75,11 @@ void Program::start_cache(std::uint32_t frames, VramBudgetSource& vram, runtime:
         if (model_.lossless) { continue; }
         source.landing = cache->landing_table() + i * slots;
         source.landed = cache->landed_log() + i * slots;
+        if (stage_.transfer) {
+            std::copy_n(stage_.events, 5, source.overlap_events);
+            std::copy_n(stage_.events, 2, source.fork_events);
+            std::copy_n(stage_.split_events, 2, source.split_events);
+        }
     }
     cache_ = std::move(cache);
 }

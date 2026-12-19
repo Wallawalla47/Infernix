@@ -196,10 +196,18 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
     }
     TrunkCall call{.recurrent = recurrent, .attention = state_.attention, .residency = sources_};
     if (cache_) {
+        // Only fork when every possible job fits in one staging
+        // pass. Prompt calls with reservations must land misses
+        // in their assigned frames and therefore run serially.
+        const bool fork = decode && stage_.fork && n * 10 <= plan_.staging_slots;
+        const bool overlap = !decode && !landing_slots && stage_.prefill;
         for (std::size_t i = 0; i < sources_.size(); ++i) {
             auto& source = sources_[i];
             if (cpu_) { source.cpu = decode ? cpu_->channel(static_cast<int>(i)) : ops::MoeCpuChannel{}; }
             source.landing_slots = landing_slots;
+            source.overlap_stream = overlap ? stage_.transfer : nullptr;
+            source.fork_stream = fork ? stage_.transfer : nullptr;
+            source.split_stream = fork ? stage_.split : nullptr;
         }
         call.route_log = cache_->route_log();
         call.route_stride = cache_->route_stride();

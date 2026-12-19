@@ -473,10 +473,11 @@ void Program::fail_all_cleanup() noexcept {
 bool Program::recover_after_failure() noexcept {
     const auto a = cudaStreamSynchronize(device_.stream);
     const auto b = cudaStreamSynchronize(device_.transfer_stream);
+    const bool staged = stage_.drain();
     fail_all_cleanup();
     // A failed service or a missed heartbeat poisons its shared
     // channel. Do not admit another round on that instance.
-    return a == cudaSuccess && b == cudaSuccess &&
+    return a == cudaSuccess && b == cudaSuccess && staged &&
            (!expert_error_ || !*static_cast<const std::uint32_t*>(expert_error_->data()));
 }
 

@@ -26,6 +26,7 @@ struct Registration {
 constexpr Registration kSwitches[] = {
     // D4(b) attribution, Mistral 5 exact design scoring only. Select
     // which additional Q8 matrices to use relative to served weights.
+    {"INFERNIX_TMP_MISTRAL5_STAGE", Scope::Mistral5, Kind::Value, "2026-12-19"},
     {"INFERNIX_TMP_MISTRAL5_Q8_GROUP", Scope::Mistral5, Kind::Value, "2026-12-18"},
     // Groupwise Q4/Q5/Q6 sliced-K kernels (ops/linear/common/sliced_k_route.cpp): a forced <rows>x<stages>
     // shape of the one-wave pipelined kernel. Same bits.
