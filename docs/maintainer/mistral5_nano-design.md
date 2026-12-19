@@ -5203,6 +5203,36 @@ Tests taken from bugs other engines found on related Ops:
     the actual 64-window measurement and the separate probe rows.
     This does not establish arithmetic accuracy or comparator parity.
 
+- **Built (2026-12-18, Codex)** — `f4cf7cf68` temporary Q8
+  attribution switch. `src/core/temporary_switches.{h,cpp}`,
+  `src/runtime/engine/{engine,mistral5_instance}.cpp`,
+  `src/models/mistral5/load/{trunk,latent}.{cpp,h}`,
+  `apps/certify/main.cpp`. This lets one group change while all
+  other projections and the head stay at served precision.
+  `build_native_target.bat infernix-certify` in §12's confidence
+  build passed on RTX 5090 Windows MSVC Release CUDA 13.4.
+  `INFERNIX_TMP_MISTRAL5_Q8_GROUP=G infernix-certify prefill
+  m1.infernix --lossless --design --weights served --reference-experts
+  bf16 --corpus mini.json --reference pilot.ref --out pilot-G`
+  passed. Mutating G to invalid without the expert flag returned
+  exit 2 naming all five choices. Python 3.11 csv/json checked
+  `served+q8-G`, 127 finite positions each. Mean/max KL and flips
+  GDP .00002278/.00046536/1, down .00000064/.00000174/0, up
+  .00000063/.00000217/0, head .00000799/.00004065/3, all
+  projections .00002298/.00047766/1. These slice checks exercise
+  the selector. They cannot predict the full model's sensitivity.
+  `git diff --cached --check`, links and table widths passed.
+  - Full model, same `prefill` and Python commands as the eight-domain
+    screen, substituting `--weights served` and `G=head`, `--out head-a`
+    (MXFP8 expert inputs). Passed in 388 s with 28626 scored rows,
+    no nonfinite. Mean KL .00003129 (upper .00004112), max .00052808,
+    p99.9 .00029197, 88 flips (upper .436%), mean ΔNLL +.0000993
+    (upper +.0002235). Mean KL × 10⁶ / flips by domain in the
+    same order 43.95/20, 44.72/8, 34.44/18, 46.42/20, 13.21/2,
+    10.14/3, 27.32/17, 7.90/0. Head alone does not reproduce the
+    large chat discrepancy. Projection controls still running. No
+    standalone public head quantization setting or acceptance claim.
+
 - **Built (2026-12-18, Codex)** — `49fdbfb6a` after `98cf252fd`.
   In `tools/quality/iqs.py`, `tests/quality/test_iqs.py` and
   `docs/maintainer/model-quality.md`, require the same identified
