@@ -584,14 +584,19 @@ int test_report_contract() {
 
     failures += expect(report.at("config").at("rope_yarn_factor") == 2.5,
                        "report preserves runtime YaRN factor");
-    failures += expect(report.at("schema_version") == 32 && report.at("config").at("weight_set").is_null(),
-                       "report schema v32, weight set absent on other families");
+    failures += expect(report.at("schema_version") == 33 && report.at("config").at("weight_set").is_null(),
+                       "report schema v33, weight set absent on other families");
     auto nano = env;
     nano.load.weights_converted_at_load.emplace().weight_set = "exact";
     nano.memory.expert_cache.emplace().frames = 322;
     auto measured = results;
+    measured.front().reps.front().timings.prompt_wall_seconds = 0.037;
+    measured.front().reps.front().timings.generation_wall_seconds = 1.125;
     measured.front().reps.front().expert_cache = infernix::ExpertCacheStats{81, 31, 21, 6};
     const auto interval = Json::parse(qb::format_json(nano, {"bench"}, measured));
+    const auto& timings = interval["tests"][0]["reps"][0]["timings"];
+    failures += expect(timings.at("prompt_wall_seconds") == 0.037 && timings.at("generation_wall_seconds") == 1.125,
+                       "report separates prompt and generation wall intervals");
     failures += expect(interval["memory"]["expert_frames"] == 322 &&
                        interval["tests"][0]["reps"][0]["expert_cache_interval"]["decode_hits"] == 6,
                        "benchmark records the frame count and the per-request hit interval");

@@ -122,8 +122,17 @@ For Mistral 5 Nano, pass the artifact path to `--weights` and select the
 [load-time weight set](../docs/cli.md#mistral-5-nano-text-generation)
 with `--weight-set`. Omitting it selects served. Explicit `default`
 requests the experimental Q8 set. The benchmark reports the resolved set in the table,
-CSV and JSON (`config.weight_set`, schema 32). Keep it fixed for timing
+CSV and JSON (`config.weight_set`, schema 33). Keep it fixed for timing
 comparisons. Measure user-facing TTFT with the HTTP campaign linked above.
+
+For each JSON repetition, `timings.prompt_wall_seconds` starts at the
+successful binding attempt and ends with the first accepted output.
+`timings.generation_wall_seconds` spans the first through last output
+commit. Divide the number of output tokens after the first by that
+interval for the wall-clock decode rate. The phase timers report
+execution work separately. For Basalt's Nano fixtures, see
+`python3.11 -m tools.bench.mistral5_basalt --help`. Its first-token
+measurement also includes the local pipe and request parsing.
 
 For a paired Nano drafting check, run from the repository root with a
 fresh output directory and the full default artifact with MTP.
