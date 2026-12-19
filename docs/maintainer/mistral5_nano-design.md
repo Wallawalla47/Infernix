@@ -6520,6 +6520,30 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
     checks pending. Links, tables and `git diff --cached --check`
     passed.
 
+- **Built (2026-12-19, Codex)** — Unlimited K1 distribution
+  check of `026d54872` and `b76fb7f2c` with `ed4e0326a`.
+  Windows RTX 5090 CUDA 13.4 Release, server binary from the
+  `ae1ff5603` build. Python 3.11.15, OpenBLAS one thread.
+  `python -B -m tools.quality.iqs_e2e specdist --serve
+  infernix-serve.exe --artifact nano-screens-2.infernix
+  --mistral5 --out quality-01/iqs-specdist-top0-k1-1.json
+  --samples 400` with each of `--max-context 1024 --kv-capacity
+  auto --prefill-chunk 512 --weights served --kv-dtype int8
+  --expert-state off --top-k 0` as individual `--server-arg=...`
+  tokens and `--spec mtp --draft-tokens 1 --lm-head-draft
+  --fast-path sampled-mtp-drafts` as individual `--spec-arg=...`
+  tokens. Control `--spec off`.
+  - Passed in 158.4 s. C8, independent seeds, four prompts ×
+    400 four-token draws per arm. Recorded 1611 proposals on
+    the trial and zero on the control. Reasoning plus answer
+    permutation p-values .679432, .018998, .896310, .859614
+    for 7,7,8,6 degrees of freedom. All above .00025, none
+    inconclusive. No mutation of the distributions or pass
+    thresholds. This does not test bounded top-k, other
+    depths, long histories, model drift or whole-model speed.
+    No registration. Links, tables and `git diff --cached --check`
+    passed.
+
 - **Claimed (2026-12-19, Codex)** — Real MTP verification
   for IQS teacher-forced decode. A single allowed token with
   requested logit observations is a known draw. Compare these
