@@ -9703,14 +9703,14 @@ Tests taken from bugs other engines found on related Ops:
 | `--lossless` with `--weights default` or `served` | refused | error naming `--weights exact` | Build | refusal test | Passed both refusals and accepted exact (§6.1) |
 | `--refresh` splice | Preview re-publication | re-published objects spliced | Reuse | refresh test on a changed object | Pending |
 | `.conversion.json` report | yes | as other families | Reuse | conversion test | Report and retained method checks passed (§6.2) |
-| MTP block, re-quantized for drafting | yes | starting forms `q8_g32_fp16` projections and `q2_g64_fp16` experts (`grouped_mse` over the exact MXFP4 values), written at conversion; formats as recipe parameters for the trial; source bytes not stored | Build recipe rows on `_flash_next_drafter` | conversion test; independent decode oracles; pre-upload trial (§9.12) | Starting forms verified on the checkpoint (§6.2). Format trial pending |
+| MTP block, re-quantized for drafting | yes | starting forms `q8_g32_fp16` projections and `q2_g64_fp16` experts (`grouped_mse` over the exact MXFP4 values), written at conversion; formats as recipe parameters for the trial; source bytes not stored | Build recipe rows on `_flash_next_drafter` | conversion test; independent decode oracles; pre-upload trial (§9.12) | Starting forms verified (§6.2). Q8/Q2 averaged fewer emissions per verification round at all depths vs BF16/MXFP4 (§9.12). Format choice open |
 | Proposal head and `proposal/token_ids` | yes | Q4 head over 131,072 tekken tokens from a tekken frequency ranking | Instantiate `add_official_proposal`; Build the tekken ranking | proposal test; `head_screen` | All 131072 Q4 rows, scales and IDs verified on the full artifact (§6.2), paired drafting passed (§9.12) |
 | 2-bit head screens | yes | `screen/output_head` and `screen/proposal_head` written at conversion | Instantiate `--screen-heads` at H 3,072 | screen test; `screened-lm-head` qualification | Both stored and verified on tiny and full artifacts. Proposal screen, synthetic target kernels and paired trials in §§9.9, 9.12. Target qualification open |
 | Vision tower | yes | BF16, bit-exact, vision component | Build mapping | vision golden against R1 | All 276 tensors verified (§6.2). Projector comparison outside target (§9.10), image parity pending |
 | `.cpu-rates` sidecar | yes (CPU miss service) | measured once, reused | Instantiate | real test | CPU team and saved-rate reuse tested (§9.8). Other hosts pending |
 | `.expert-state` warm start | yes | warm start restores the cache | Instantiate | warm-start real test | State restore, cold and calibrated paths tested (§9.8). See seed and startup costs there |
-| Ablation sidecar | yes | as other families | Instantiate | `dynamic_ablation` | Pending |
-| LoRA PEFT folders | yes | read beside the artifact | Instantiate | `lora` | Pending |
+| Ablation sidecar | yes | as other families | Instantiate | `dynamic_ablation` | Native static and gated tests passed (§16.8). Trained fit open |
+| LoRA PEFT folders | yes | read beside the artifact | Instantiate | `lora` | Synthetic binding, planning, lossless and draft tests passed (§16.8). Trained adapters open |
 | Loop adapter | none published for this model | refused | N/A (input) | refusal | Pending |
 | PLE n-gram table and volumes | the model has none | – | N/A (architecture) | – | – |
 | GGUF import | feasibility pending (§24.2 item 4): llama.cpp has the architecture and community Nano GGUFs exist, unverified | comparator gate first; no product import planned | O17 | O17's mapping and logit checks | – |
@@ -9788,12 +9788,12 @@ Tests taken from bugs other engines found on related Ops:
 |---|---|---|---|---|---|
 | MTP chains, calibrated lengths | yes | drafted output equals plain output under Gumbel-max | Instantiate | `mtp` | Plain token and finish equivalence across sampled and greedy cases (§12). Wider qualification pending |
 | `--draft-tokens auto` | yes, 1-7 measured | calibrated | Instantiate | timing | K1 on C1 INT8 served and D4 with bundled Q2. Other profiles and depths remain open (§12) |
-| `--spec-min-p`, sampled drafts | yes | verify the actual proposal law on target ids (§12) | Instantiate | `speculative_sampling`, `specdist` and shortlist edge cases | Single-row confidence cut, mapped proposal laws, bounded and full-target rejection checked (§12). Distribution and speed trials pending |
+| `--spec-min-p`, sampled drafts | yes | verify the actual proposal law on target ids (§12) | Instantiate | `speculative_sampling`, `specdist` and shortlist edge cases | Single-row confidence cut and rejection oracles passed. Full-target K1 specdist passed. Bounded distribution and speed trials open (§12) |
 | `mtp-rows` | yes | rows identity | Instantiate | rows identity, timing | Pending |
 | MTP trees | yes (engine has them on Qwen3.5) | greedy identity | Build | tree greedy identity | Pending |
 | N-gram copies, `--ngram-tree-nodes` | yes | as other families | Reuse | `ngram_tree` | Pending |
 | Proposal head, 2-bit screens, `--lm-head-draft` | yes, stored in the artifact | low-bit by default | Instantiate at 3,072 | `head_screen` | Indexed Q4 explicit and automatic K1 checked (§9.12). Stored proposal screen checked through C8, sampled C1 timings in §9.9. Target gate open |
-| MTP drafting weights (Q8 projections and Q2 experts to start) | yes | the fastest end to end in the pre-upload trial; a smaller form wins within noise | Instantiate the Q8 GEMVs and Q2 expert kernels at the MTP shapes (ReLU², latent 768/4096), and the trial's other candidate kernels (NVFP4 and Q4 linear, Q4 and MXFP4 experts) | Stage 1 acceptance and Stage 2 tok/s (§9.12), equality and distribution checks (§12) | Original BF16/MXFP4 control K0–7 at 4096 frames and initial Q8/Q2 checks passed. Matched sweep and Stage 2 open (§9.12) |
+| MTP drafting weights (Q8 projections and Q2 experts to start) | yes | the fastest end to end in the pre-upload trial; a smaller form wins within noise | Instantiate the Q8 GEMVs and Q2 expert kernels at the MTP shapes (ReLU², latent 768/4096), and the trial's other candidate kernels (NVFP4 and Q4 linear, Q4 and MXFP4 experts) | Stage 1 acceptance and Stage 2 tok/s (§9.12), equality and distribution checks (§12) | Matched K1–7, 4096 frames. Q8/Q2 emitted 0.36–2.89% fewer tokens per round than BF16/MXFP4 by depth and sampling mode. Other formats and Stage 2 open (§9.12) |
 | `--spec auto` | MTP | picks MTP | Instantiate | – | Automatic K1 in the measured INT8 profile, plain elsewhere (§6.1) |
 | DFlash, DFlash2, DSpark, DSpine | no drafter published (searched 2026-12-17) | refused until one is released; then a `--draft-model` companion | N/A now (input; O10) | refusal | Pending |
 | `--draft-model` companion loading | for a drafter released later | the companion path Flash-Next uses | Build when a drafter exists | companion test | – |
@@ -9938,12 +9938,17 @@ Tests taken from bugs other engines found on related Ops:
 
 | Feature | Applicability | Expected behaviour | Work | Check | Result |
 |---|---|---|---|---|---|
-| `--lora` (PEFT, rank ≤ 128, every route, with drafting) | yes: projection epilogues take LoRA terms from the first version (playbook §5 item 6); not the router or routed experts | as other families | Build hooks | `lora` | Pending |
-| `--ablate` | yes: cut-inject on U before the wide write | as other families | Build | `ablate` | Pending |
-| `--dynamic-ablation`, `tools/ablate` fitting, sidecar with gate | yes | as other families | Build port | `dynamic_ablation`; launcher Ablation page | Pending |
+| `--lora` (PEFT, rank ≤ 128, every route, with drafting) | yes: projection epilogues take LoRA terms from the first version (playbook §5 item 6); not the router or routed experts | as other families | Build hooks | `lora` | Projection oracle, M1 scoring, synthetic K2 accepted and rejected drafts passed. See ae1ff5603 and 437825b26 above |
+| `--ablate` | yes: cut-inject on U before the wide write | as other families | Build | `ablate` | Op oracle (§9.4) and static controls on slice and full passed |
+| `--dynamic-ablation`, `tools/ablate` fitting, sidecar with gate | yes | as other families | Build port | `dynamic_ablation`; launcher Ablation page | Lane selection, gate probe, cached decisions and scoring passed (7a69af1a8). End-to-end fit and launcher checks pending |
 | `--loop-adapter` | none published | refused | N/A (input) | refusal | Pending |
 
 ### 16.9 Launcher, docs, comparison
+
+- **Claimed (2026-12-19, Codex)** — Verify the Nano adapter
+  controls against the launcher's model scan and bring the
+  embedded Ablation page, gate help and fitting guide in line
+  with the native user boundary and answer opener.
 
 - **Built (2026-12-18, Codex)** — `07dc271ef`, claim `99d779b4b`.
   `include/infernix/option_table.h`, `src/runtime/{contract/option_table.cpp,engine/model_instance.cpp}`,
