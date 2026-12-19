@@ -90,12 +90,14 @@ void run(const char* file) {
     int pad = 0;
     std::vector<TokenId> greedy;
     std::vector<std::uint32_t> baseline[2];
-    for (int pass = 0; pass < 2; ++pass) {
-        o.prefill_chunk = pass ? 13 : 512;
+    // The last pass borrows the expert cache twice, for the tower's
+    // window and for prompt calls wider than the resident scratch.
+    for (int pass = 0; pass < 3; ++pass) {
+        o.prefill_chunk = pass == 1 ? 13 : 512;
         o.vision_offload = pass ? VisionOffload::Auto : VisionOffload::Off;
         if (pass) {
             o.speculative.backend = SpeculativeBackend::Mtp;
-            o.speculative.draft_tokens = 1;
+            o.speculative.draft_tokens = pass == 1 ? 1 : 3;
         }
         const auto plan = Engine::plan(o);
         check(plan.fits, "Pixtral plan");

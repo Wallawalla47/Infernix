@@ -177,7 +177,7 @@ set_tests_properties(infernix_mistral5_preemption_real_test PROPERTIES SKIP_RETU
 
 infernix_add_test(infernix_mistral5_prefill_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefill_real.cpp"
-  LIBRARIES infernix_engine infernix_core infernix::json)
+  LIBRARIES infernix_engine infernix_model_runtime infernix_core infernix::json)
 set_tests_properties(infernix_mistral5_prefill_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 600)
 
 if(TARGET infernix-serve)

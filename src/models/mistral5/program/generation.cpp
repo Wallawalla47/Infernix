@@ -8,6 +8,7 @@
 #include "models/score_logits.h"
 
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cmath>
 #include <stdexcept>
@@ -284,8 +285,15 @@ void Program::decode_head(std::span<const SequenceHandle> rows, int width, runti
     if (model_.bf16_logits) { ops::round_bf16_in_place(logits, stream); }
 }
 
+namespace {
+std::atomic<bool> prompt_loans{true};
+}
+
+void testing::set_prompt_loans(bool available) { prompt_loans = available; }
+
 int Program::prompt_limit() const noexcept {
-    const bool lent = !plan_.prompt_required || (cache_ && cache_->lendable_bytes() >= plan_.prompt_required);
+    const bool lent = !plan_.prompt_required ||
+                      (prompt_loans && cache_ && cache_->lendable_bytes() >= plan_.prompt_required);
     return lent ? plan_.chunk : std::min(plan_.chunk, plan_.resident_columns);
 }
 

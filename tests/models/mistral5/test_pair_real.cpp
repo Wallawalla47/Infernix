@@ -365,8 +365,23 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out, 
 // reached rows, including bonuses, and every draft was a real proposal.
 void native_histories(const fs::path& file, const fs::path& capture, const fs::path& out, std::string_view mode) {
     const auto meta = read_json(capture);
-    const bool exact = mode == "exact";
-    check(exact || mode == "served", "unknown native history profile");
+    // PROFILE[,kv=bf16|,kv=int8][,experts][,dense][,score]. Any
+    // option scores the histories without the generation comparison.
+    const auto profile = mode.substr(0, mode.find(','));
+    const bool exact = profile == "exact";
+    check(exact || profile == "served", "unknown native history profile");
+    const bool scoring_only = profile.size() != mode.size();
+    bool bf16_kv = exact, experts = false, dense = false;
+    for (auto rest = mode.substr(profile.size()); !rest.empty();) {
+        rest.remove_prefix(1);
+        const auto option = rest.substr(0, rest.find(','));
+        rest.remove_prefix(option.size());
+        if (option == "kv=bf16") { bf16_kv = true; }
+        else if (option == "kv=int8") { bf16_kv = false; }
+        else if (option == "experts") { experts = true; }
+        else if (option == "dense") { dense = true; }
+        else { check(option == "score", "unknown native history option"); }
+    }
     check(meta.at("route") == "lossless" && meta.at("vocab") == V &&
           meta.at("load").at("mistral5").at("weights") == "exact", "wrong history input");
     const auto& sequences = meta.at("sequences");
@@ -387,7 +402,7 @@ void native_histories(const fs::path& file, const fs::path& capture, const fs::p
     EngineOptions opts;
     opts.artifact_path = file;
     opts.mistral5_weights = exact ? Mistral5Weights::Exact : Mistral5Weights::Served;
-    opts.kv_cache = exact ? KvCacheStorage::BFloat16 : KvCacheStorage::Int8Group64;
+    opts.kv_cache = bf16_kv ? KvCacheStorage::BFloat16 : KvCacheStorage::Int8Group64;
     opts.max_context = chunk + 1;
     opts.prefill_chunk = chunk;
     opts.kv_capacity = KvCapacityPolicy::automatic();
@@ -395,14 +410,9 @@ void native_histories(const fs::path& file, const fs::path& capture, const fs::p
     opts.expert_state_off = true;
     opts.purpose = EnginePurpose::CausalScoring;
     opts.use_cuda_graph = false;
-    // The prompt fast paths change scoring only, so there is no
-    // generation to compare with. Dense BF16 tiles need served weights.
-    const bool fast = std::getenv("INFERNIX_TEST_MISTRAL5_FAST") != nullptr;
-    if (fast) {
-        opts.fast_paths = true;
-        opts.fast_path_candidates = {FastPath::Mxfp4Bf16Prompt};
-        if (!exact) { opts.fast_path_candidates.push_back(FastPath::Bf16PromptMma); }
-    }
+    if (experts) { opts.fast_path_candidates.push_back(FastPath::Mxfp4Bf16Prompt); }
+    if (dense) { opts.fast_path_candidates.push_back(FastPath::Bf16PromptMma); }
+    opts.fast_paths = experts || dense;
     std::vector<std::vector<float>> scores;
     Json result{{"profile", std::string(mode)}, {"artifact", fs::absolute(file).string()},
                 {"sequences", sequences}, {"verification", Json::array()}};
@@ -413,15 +423,15 @@ void native_histories(const fs::path& file, const fs::path& capture, const fs::p
             auto row = engine.score_tokens(ids, 1, query).logits;
             check(row.size() == chunk * V && std::all_of(row.begin(), row.end(),
                   [](float x) { return std::isfinite(x); }), "invalid native scores");
-            if (fast) { save(out / (std::to_string(scores.size()) + ".f32"), row); }
+            if (scoring_only) { save(out / (std::to_string(scores.size()) + ".f32"), row); }
             scores.push_back(std::move(row));
         }
     }
-    if (fast) {
+    if (scoring_only) {
         std::ofstream marker(out / "engine.json");
         marker.exceptions(std::ios::failbit | std::ios::badbit);
         marker << result.dump(2);
-        std::puts("PASS fast prompt scores on four histories");
+        std::puts("PASS scores on four histories");
         return;
     }
     opts.purpose = EnginePurpose::Generation;

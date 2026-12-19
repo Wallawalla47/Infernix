@@ -54,6 +54,12 @@ struct WorkspaceLoans {
 };
 inline constexpr int kResidentPromptColumns = 128;
 
+namespace testing {
+// False refuses every prompt loan, as a cache pinned by other work
+// would. Prompts then run in calls the resident scratch holds.
+void set_prompt_loans(bool available);
+}
+
 struct ProgramLayout {
     StateLayout state;
     LayoutRegion main, experts, staging;

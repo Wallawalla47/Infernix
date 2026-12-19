@@ -1,6 +1,7 @@
 // Whole vs split public execution on the same histories. Include the
 // first sparse decision in decode and in prefill, and a full 4K call.
 #include "infernix/engine.h"
+#include "models/mistral5/program/program.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
 #include "runtime/contract/execution.h"
 
@@ -11,6 +12,9 @@
 #include <cstdlib>
 #include <fstream>
 #include <stdexcept>
+#include <thread>
+#include <string>
+#include <chrono>
 #include <string_view>
 #include <vector>
 
@@ -55,6 +59,7 @@ std::vector<std::uint32_t> capture(Engine& engine, const std::vector<TokenId>& i
 void select_prompt_paths(EngineOptions& options) {
     if (!std::getenv("INFERNIX_TEST_MISTRAL5_FAST")) { return; }
     options.fast_paths = true;
+    options.mistral5_weights = Mistral5Weights::Served;
     options.fast_path_candidates = {FastPath::Bf16PromptMma, FastPath::Mxfp4Bf16Prompt};
 }
 
@@ -276,6 +281,84 @@ void graph_test(const char* path, const char* corpus) {
                 deep ? "K1 and K3" : "K1");
 }
 
+// Two K3 lanes whose prompt calls borrow the expert cache. Every
+// output must equal the same request's in calls of at most 128.
+void lent_test(const char* path, const char* corpus) {
+    std::ifstream input(corpus);
+    std::vector<TokenId> ids(4096);
+    for (auto& id : ids) {
+        if (!(input >> id)) { throw std::runtime_error("need 4096 Tekken IDs"); }
+    }
+    EngineOptions opts;
+    opts.artifact_path = path;
+    opts.mistral5_weights = Mistral5Weights::Served;
+    opts.max_context = 4160;
+    opts.max_concurrency = 2;
+    opts.kv_capacity = KvCapacityPolicy::automatic();
+    opts.kv_cache = KvCacheStorage::Int8Group64;
+    opts.context_cache.enabled = opts.fast_paths = false;
+    opts.expert_state_off = true;
+    opts.speculative.backend = SpeculativeBackend::Mtp;
+    opts.speculative.draft_tokens = 3;
+    select_prompt_paths(opts);
+    const std::vector<std::vector<TokenId>> prompts{
+        {ids.begin(), ids.end()}, {ids.begin() + 700, ids.begin() + 2801}, {ids.begin() + 30, ids.begin() + 330}};
+    RequestOptions request;
+    request.execution.requested_output_tokens = 24;
+    request.execution.sampling.temperature = 0.0F;
+    request.stop.include_model_defaults = false;
+    request.output.raw = true;
+    std::vector<std::vector<TokenId>> want;
+    const auto solo = [&](Engine& engine, const char* what) {
+        for (std::size_t i = 0; i < prompts.size(); ++i) {
+            const auto got = engine.generate(engine.prepare_tokens(prompts[i]), request).generated_token_ids;
+            if (want.size() == i) { want.push_back(got); }
+            if (got.size() != 24 || got != want[i]) { throw std::runtime_error(std::string("lent prompt: ") + what); }
+        }
+        std::printf("PASS lent prompt: %s\n", what);
+    };
+    {
+        auto narrow = opts;
+        narrow.prefill_chunk = 128;
+        Engine engine(narrow);
+        solo(engine, "128-token calls");
+    }
+    Engine engine(opts);
+    if (engine.options().prefill_chunk != 4096) { throw std::runtime_error("automatic K3 two-lane chunk is not 4096"); }
+    solo(engine, "automatic chunk");
+    const auto together = [&](bool cancel, const char* what) {
+        std::vector<GenerationHandle> handles;
+        for (const auto& p : prompts) { handles.push_back(engine.submit(engine.prepare_tokens(p), request)); }
+        for (std::size_t i = 0; i < prompts.size(); ++i) {
+            if (cancel && i == 0) {
+                const auto r = handles[i].wait(nullptr, CancellationView([] { return true; }));
+                if (r.finish_reason != FinishReason::Cancelled) { throw std::runtime_error("lent prompt not cancelled"); }
+            } else if (handles[i].wait().generated_token_ids != want[i]) {
+                throw std::runtime_error(std::string("lent prompt: ") + what);
+            }
+        }
+        std::printf("PASS lent prompt: %s\n", what);
+    };
+    together(false, "two lanes and a queued request");
+    together(true, "cancelled beside two others");
+    struct Restore {
+        ~Restore() { models::mistral5::testing::set_prompt_loans(true); }
+    } restore;
+    models::mistral5::testing::set_prompt_loans(false);
+    solo(engine, "every loan refused");
+    std::jthread toggle([](std::stop_token stop) {
+        for (bool lent = true; !stop.stop_requested(); lent = !lent) {
+            models::mistral5::testing::set_prompt_loans(lent);
+            std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        }
+    });
+    together(false, "loans refused and granted in turn");
+    toggle.request_stop();
+    toggle.join();
+    models::mistral5::testing::set_prompt_loans(true);
+    solo(engine, "after the refusals");
+}
+
 void test(const char* path, const char* corpus) {
     std::ifstream input(corpus);
     std::vector<TokenId> ids(4096);
@@ -302,14 +385,21 @@ void test(const char* path, const char* corpus) {
     }
     const auto room = automatic.vram.headroom_bytes + automatic.vram.left_bytes +
                       automatic.vram.expert_cache_bytes.value_or(0);
-    // Leave 512 MiB less than the full-width workspace needs.
-    const auto pressure = room + (512ULL << 20);
+    // Leave the expert cache 512 MiB. That is too little to keep the
+    // full-width scratch or to lend it, so automatic must go narrower.
+    const auto pressure = room - (512ULL << 20);
     auto limited = opts;
     limited.vram_headroom_bytes = pressure;
     forced.vram_headroom_bytes = pressure;
     const auto smaller = Engine::plan(limited);
-    if (!smaller.fits || smaller.vram.workspace_bytes >= fixed.vram.workspace_bytes || Engine::plan(forced).fits) {
-        throw std::runtime_error("automatic vs explicit prefill under pressure");
+    const bool refused = !Engine::plan(forced).fits;
+    std::printf("under pressure: automatic fits %d, explicit 4096 refused %d\n", smaller.fits, refused);
+    if (!smaller.fits || !refused) { throw std::runtime_error("automatic vs explicit prefill under pressure"); }
+    {
+        Engine engine(limited);
+        const auto chunk = engine.options().prefill_chunk;
+        std::printf("under pressure: automatic chunk %u\n", chunk);
+        if (chunk >= 4096) { throw std::runtime_error("automatic prefill ignored the memory pressure"); }
     }
     std::vector<std::uint32_t> reference;
     bool different = false;
@@ -318,6 +408,9 @@ void test(const char* path, const char* corpus) {
         Engine engine(opts);
         if (engine.options().prefill_chunk != chunk || engine.load_summary().prefill_chunk != chunk) {
             throw std::runtime_error("resolved chunk differs at load");
+        }
+        if (engine.load_summary().fast_paths.size() != opts.fast_path_candidates.size()) {
+            throw std::runtime_error("a requested prompt path did not engage");
         }
         std::vector<std::uint32_t> got;
         for (int length : {2047, 4096}) {
@@ -341,6 +434,8 @@ int main() {
         if (!path || !*path || !corpus || !*corpus) { return 77; }
         if (std::getenv("INFERNIX_TEST_MISTRAL5_GRAPHS")) {
             graph_test(path, corpus);
+        } else if (std::getenv("INFERNIX_TEST_MISTRAL5_LENT")) {
+            lent_test(path, corpus);
         } else if (const auto* mode = std::getenv("INFERNIX_TEST_MISTRAL5_WIDE")) {
             const auto weights = std::getenv("INFERNIX_TEST_MISTRAL5_WIDE_SERVED")
                                      ? Mistral5Weights::Served : Mistral5Weights::Default;

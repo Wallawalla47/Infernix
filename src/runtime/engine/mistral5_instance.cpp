@@ -422,15 +422,13 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     const auto shape = m::expert_layout(static_cast<std::uint32_t>(geometry.config.ffns_of(m::Ffn::Moe)), o.lossless);
     if (!o.prefill_chunk) {
         // A wider prompt shares each expert transfer across more
-        // tokens but consumes more workspace. Use the measured C1
-        // schedule only if the requested context still fits with
-        // room for the expert tables and one cache allocation.
+        // tokens but consumes more workspace. Use it only if the
+        // requested context still fits with room for the expert
+        // tables and one cache allocation.
         o.prefill_chunk = std::min(o.max_context, 128U);
-        if (o.purpose == EnginePurpose::Generation && !o.lossless && o.max_concurrency == 1 &&
-            o.max_context >= 4096 && (o.mistral5_weights == Mistral5Weights::Default ||
-                                      o.mistral5_weights == Mistral5Weights::Served) &&
-            o.kv_cache == KvCacheStorage::Int8Group64 &&
-            (o.speculative.backend == SpeculativeBackend::None || o.speculative.draft_tokens == 1)) {
+        if (o.purpose == EnginePurpose::Generation && !o.lossless && o.max_context >= 4096 &&
+            (o.mistral5_weights == Mistral5Weights::Default || o.mistral5_weights == Mistral5Weights::Served) &&
+            (o.kv_cache == KvCacheStorage::Int8Group64 || o.kv_cache == KvCacheStorage::BFloat16)) {
             for (const auto size : {4096U, 2048U, 1024U, 512U}) {
                 o.prefill_chunk = size;
                 const auto wide = m::plan_program(geometry, o, minimum);

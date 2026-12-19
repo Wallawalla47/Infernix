@@ -53,6 +53,14 @@ void compare(Engine& engine, const std::vector<TokenId>& prompt, unsigned reuse)
     }
 }
 
+// The prompt fast paths on the weights that have both.
+void select_prompt_paths(EngineOptions& o) {
+    if (!std::getenv("INFERNIX_TEST_MISTRAL5_FAST")) { return; }
+    o.fast_paths = true;
+    o.mistral5_weights = Mistral5Weights::Served;
+    o.fast_path_candidates = {FastPath::Bf16PromptMma, FastPath::Mxfp4Bf16Prompt};
+}
+
 void exercise(const char* file, bool mtp) {
     std::atomic<std::uint64_t> available{64ULL << 30};
     struct ResetReader {
@@ -70,6 +78,7 @@ void exercise(const char* file, bool mtp) {
     o.ram_resize = mtp;
     o.context_cache.host_capacity_bytes = 1ULL << 20;
     o.fast_paths = o.use_cuda_graph = false;
+    select_prompt_paths(o);
     if (mtp) {
         o.use_cuda_graph = true;
         o.speculative.backend = SpeculativeBackend::Mtp;
@@ -173,6 +182,13 @@ void exercise(const char* file, bool mtp) {
             stats.memory.device.kv_used == 0, "pressure did not restore state and full pages from host");
     require(stats.hybrid_reused_tokens && stats.memory.host.prefix && stats.memory.host.prefix_used,
             "missing prefix use counters");
+    // The next turn repeats the generated tokens as prompt. They were
+    // decoded on another route, so a cached prefix must end before them.
+    auto turn = start;
+    turn.insert(turn.end(), first.generated_token_ids.begin(), first.generated_token_ids.end());
+    const auto question = make(40, 5);
+    turn.insert(turn.end(), question.begin(), question.end());
+    compare(engine, turn, 193);
     std::printf("PASS prefix, MTP=%d reused %llu host used %llu bytes\n", mtp,
                 static_cast<unsigned long long>(stats.hybrid_reused_tokens),
                 static_cast<unsigned long long>(stats.memory.host.prefix_used));
@@ -248,6 +264,7 @@ void restart(const char* file) {
     saved.persistent_file = dir / "prefix.cache";
     saved.persistent_identity = "infernix_mistral5_prefix_cache_real_test";
     o.fast_paths = o.use_cuda_graph = false;
+    select_prompt_paths(o);
     o.speculative.backend = SpeculativeBackend::Mtp;
     o.speculative.draft_tokens = 1;
     o.expert_state_path = dir / "expert.state";
@@ -324,14 +341,20 @@ void restart(const char* file) {
     o.expert_state_off = true;
     // Identical page geometry and artifact. A change of selected weights
     // invalidates both the carried hidden vector and the whole trunk.
-    o.mistral5_weights = Mistral5Weights::Served;
+    // So does another prompt route on the same weights.
+    const auto original = o;
+    if (o.fast_path_candidates.empty()) { o.mistral5_weights = Mistral5Weights::Served; }
+    else {
+        o.fast_path_candidates.clear();
+        o.fast_paths = false;
+    }
     {
         Engine engine(o);
         const auto rejected = engine.load_summary().prefix_cache;
         (void)first_call_hits(engine, false);
-        require(rejected.attempted && !rejected.restored && !rejected.message.empty(), "weight mismatch accepted");
+        require(rejected.attempted && !rejected.restored && !rejected.message.empty(), "weight or route mismatch accepted");
         compare(engine, ids, 0);
-        std::printf("PASS prefix restart, incompatible weights refused (%s)\n", rejected.message.c_str());
+        std::printf("PASS prefix restart, incompatible state refused (%s)\n", rejected.message.c_str());
     }
 
     require(fs::last_write_time(o.expert_state_path) == stamp, "--expert-state off wrote a file");
@@ -339,7 +362,9 @@ void restart(const char* file) {
     // Two host images fit, four do not. Different first tokens rule
     // out borrowing a shorter common prefix or deduplicating the path.
     saved.persistent_file.clear();
-    o.mistral5_weights = Mistral5Weights::Default;
+    o.mistral5_weights = original.mistral5_weights;
+    o.fast_paths = original.fast_paths;
+    o.fast_path_candidates = original.fast_path_candidates;
     o.context_cache.host_capacity_bytes = 68ULL << 20;
     o.context_cache.ssd_directory = dir;
     o.context_cache.ssd_capacity_bytes = 512ULL << 20;
