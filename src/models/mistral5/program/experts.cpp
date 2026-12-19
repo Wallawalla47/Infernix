@@ -20,7 +20,7 @@ Program::Stage::~Stage() {
 }
 
 void Program::Stage::start() {
-    overlap_prefill = temporary_switches::integer("INFERNIX_TMP_MISTRAL5_LANDING_OVERLAP", 0, 0, 2) != 0;
+    overlap_prefill = temporary_switches::integer("INFERNIX_TMP_MISTRAL5_LANDING_OVERLAP", 0, 0, 4) != 0;
     int least = 0, greatest = 0;
     CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
     CUDA_CHECK(cudaStreamCreateWithPriority(&transfer, cudaStreamNonBlocking, greatest));

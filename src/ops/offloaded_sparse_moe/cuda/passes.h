@@ -54,7 +54,7 @@ void launch_prepare_mxfp4(const Tensor& x, int max_jobs, const offloaded_moe::wi
 void launch_pass_mxfp4(const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,
                        const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
                        const offloaded_moe::wide::ExpertsWorkspace& layout, __nv_bfloat16* outputs, cudaStream_t stream,
-                       moe_pass::PassPhase phase, moe_pass::PassPart part);
+                       moe_pass::PassPhase phase, moe_pass::PassPart part, int columns);
 } // namespace moe_nvfp4
 
 namespace moe_tile {

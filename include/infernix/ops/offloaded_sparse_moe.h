@@ -388,8 +388,8 @@ struct MoeExpertSource {
     // (frame_base + landing[n] * record_stride) instead of a staging slot when n < landing_slots
     // and landing[n] >= 0, and stage block 0 writes landed[n] = its expert; other entries of
     // `landed` are left as they are. Device arrays of landing_slots entries. At most kMaxLandingSlots
-    // per pass. MXFP4 may use a larger table with up to 32 staging slots per pass (up to 64 in
-    // two alternating halves). Each pass takes a disjoint slice starting at its first job index
+    // per pass except for non-forked, multi-pass MXFP4 with staging for every job in the pass.
+    // Then each pass takes a disjoint slice starting at its first job index
     // and counts misses from zero inside that slice, even while the preceding pass still runs.
     // The frames must be free (no expert, not read by this call); the caller adopts the landed
     // experts afterwards. Results are unchanged: a landed record is read exactly as a staged one.

@@ -362,7 +362,7 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
 
     const int max_jobs = std::min(experts, top_k * columns);
     std::uint8_t* d_staging = nullptr;
-    cuda_check(cudaMalloc(&d_staging, pitch * 64), "cudaMalloc");
+    cuda_check(cudaMalloc(&d_staging, pitch * 256), "cudaMalloc");
     void* d_workspace = nullptr;
     cuda_check(cudaMalloc(&d_workspace, infernix::ops::moe_experts_workspace_bytes(shape, max_jobs, top_k * columns, columns,
                                                                                   moe::ExpertActivation::kA16,
@@ -416,6 +416,8 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
                               {6, false, false, "three-job halves with landings", false, true, false, true},
                               {32, false, false, "sixteen-job halves with landings", false, true, false, true},
                               {64, false, false, "thirty-two-job halves with landings", false, true, false, true},
+                              {128, false, false, "sixty-four-job halves with landings", false, true, false, true},
+                              {256, false, false, "large buffer with landings", false, true, false, true},
                               {64, true, false, "forked"},
                               {64, true, false, "forked, split staging", true},
                               {64, false, true, "CPU-served misses"},
@@ -591,7 +593,7 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
             cuda_check(cudaFreeHost(mail), "free silent channel");
         }
         // Repeated identical calls (with a side stream's copy beside them) give the first call's bits.
-        if (config.slots == 64 && !config.split && !config.cpu) {
+        if (config.slots >= 64 && !config.split && !config.cpu) {
             const int repeat_bad = infernix::test::verify_repeatable(
                 what, 3, nullptr,
                 [&] {
@@ -789,7 +791,7 @@ INFERNIX_OP_TEST(offloaded_moe_mxfp4) {
             return 0;
         }
         lossless_bank();
-        const Bank bank = make_bank(40, rng);
+        const Bank bank = make_bank(80, rng);
         std::printf("bank: %d checkpoint experts", bank.fixtures);
         for (int e = 0; e < bank.fixtures; ++e) { std::printf(" %s", bank.names[static_cast<std::size_t>(e)].c_str()); }
         std::printf(", %d random\n", static_cast<int>(bank.records.size()) - bank.fixtures);

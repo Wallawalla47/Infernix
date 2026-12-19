@@ -182,10 +182,17 @@ __global__ void __launch_bounds__(kThreads)
     if (jobs <= 0) { return; }
     const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
     const int landing_slots = source.landing != nullptr ? source.landing_slots : 0;
+    // A longer log is only allowed for sliced MXFP4 passes.
+    // Each job has a staging slot, so no prefix list is needed.
+    const bool compact = landing_slots <= offloaded_moe::kMaxLandingSlots;
     if (threadIdx.x == 0) {
         misses           = 0;
         landed_before[0] = 0;
-        for (int n = 0; n < landing_slots; ++n) { landed_before[n + 1] = landed_before[n] + (source.landing[n] >= 0 ? 1 : 0); }
+        if (compact) {
+            for (int n = 0; n < landing_slots; ++n) {
+                landed_before[n + 1] = landed_before[n] + (source.landing[n] >= 0 ? 1 : 0);
+            }
+        }
     }
     __syncthreads();
     for (int base = 0; base < jobs; base += blockDim.x) {
@@ -224,7 +231,7 @@ __global__ void __launch_bounds__(kThreads)
                               static_cast<std::uint64_t>(source.landing[n]) * frame_pitch(source);
                 if (bytes.log && blockIdx.x == 0) { source.landed[n] = expert; }
             } else {
-                const int slot = n - landed_before[min(n, landing_slots)];
+                const int slot = compact ? n - landed_before[min(n, landing_slots)] : n;
                 destination    = source.staging_base + static_cast<std::uint64_t>(slot) * frame_pitch(source);
                 // One pass (MoeExpertSource::one_pass) whose misses exceed the slots: the round fails, nothing overruns.
                 if (slot >= source.staging_slots) {
@@ -826,7 +833,8 @@ void launch_pass(int columns, const bf16* x, const MoeDispatch& dispatch, const 
                 (!wide && !ggml_bank(source) && source.ggml.gate_up_format == QType::NVFP4_MUL),
             "an in-place pass reached a route whose kernels read staged records");
     if (mxfp4_bank(source)) { // every job of the call, whatever its column count (no wide route)
-        launch_pass_mxfp4(dispatch, source, top_k, job_records, flags, base, jobs, layout, outputs, stream, phase, part);
+        launch_pass_mxfp4(dispatch, source, top_k, job_records, flags, base, jobs, layout, outputs, stream, phase, part,
+                          columns);
         return;
     }
     if (source.ggml.gate_up_format == QType::FP8_E4M3FN_B128) {
@@ -2188,7 +2196,7 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
             "experts: the SSD tier's CSF slots need an NVFP4 bank's host table and staging");
     const int pass_capacity = source.overlap_stream ? source.staging_slots / 2 : source.staging_slots;
     const bool sliced_landing = mxfp4 && !source.fork_stream && !source.one_pass &&
-                                pass_capacity > 0 && pass_capacity <= offloaded_moe::kMaxLandingSlots;
+                                pass_capacity > 0;
     require(source.landing_slots >= 0 && (sliced_landing || source.landing_slots <= offloaded_moe::kMaxLandingSlots) &&
                 (source.landing_slots == 0 || (source.landing != nullptr && source.landed != nullptr)),
             "experts landing is incomplete");

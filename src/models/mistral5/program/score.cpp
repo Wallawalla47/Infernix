@@ -76,9 +76,9 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
     plan.staging_slots = std::min(32, 10 * columns);
     if (plan.generation && plan.chunk >= 512 && !trunk.expert_store && cpu_assist_requested(options) &&
         plan.lanes == 1 && plan.drafts <= 1 && options.mistral5_weights == Mistral5Weights::Served &&
-        options.kv_cache == KvCacheStorage::Int8Group64 &&
-        temporary_switches::integer("INFERNIX_TMP_MISTRAL5_LANDING_OVERLAP", 0, 0, 2) == 2) {
-        plan.staging_slots = 64;
+        options.kv_cache == KvCacheStorage::Int8Group64) {
+        const auto level = temporary_switches::integer("INFERNIX_TMP_MISTRAL5_LANDING_OVERLAP", 0, 0, 4);
+        if (level >= 2) { plan.staging_slots = 16 << level; }
     }
     plan.staging = b.add(ops::offloaded_moe::mxfp4_record_bytes(ops::offloaded_moe::kMistral5Shape) *
                          plan.staging_slots, 256, "MXFP4 staging");

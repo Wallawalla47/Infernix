@@ -448,11 +448,12 @@ void launch_prepare_mxfp4(const Tensor& x, int max_jobs, const moe::wide::Expert
 void launch_pass_mxfp4(const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,
                        const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
                        const moe::wide::ExpertsWorkspace& layout, bf16* outputs, cudaStream_t stream, PassPhase phase,
-                       PassPart part) {
+                       PassPart part, int columns) {
     Mxfp4Args args{dispatch, source, top_k, job_records, flags, base, layout.x_limbs, layout.x_emax,
                    reinterpret_cast<std::uint16_t*>(layout.h_rows), layout.job_ctas, outputs, phase};
     // A split call's down launch is serialized behind its up pass (an event wait), so it needs no wait.
-    static const auto notify = temporary_switches::integer("INFERNIX_TMP_MISTRAL5_MX_NOTIFY", 0, 0, 2);
+    static const auto mode = temporary_switches::integer("INFERNIX_TMP_MISTRAL5_MX_NOTIFY", 0, 0, 3);
+    const int notify = mode == 3 ? (columns >= 16 ? 2 : 0) : static_cast<int>(mode);
     args.job_wait = part != PassPart::Down && notify != 2 ? 1 : 0;
     if (part != PassPart::Down) {
         const auto up = notify == 0 ? mxfp4_up_kernel<0> : notify == 1 ? mxfp4_up_kernel<1> : mxfp4_up_kernel<2>;
