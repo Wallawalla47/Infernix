@@ -2011,6 +2011,20 @@ form, and `gdn_replay_fold`'s GDP geometry).
   acceptance across graph and eager execution. Keep the
   single-pass decode overlap limited to K0/K1.
 
+- **Built (2026-12-19, Codex)** — `edb9b733b` reuses
+  two staging buffers borrowed from the full expert cache at
+  prompt widths ≥512 for deeper MTP chains on C1 served INT8
+  with CPU assist. No permanent frame cost. The two-stream
+  decode path is still limited to K0/K1 in this commit.
+  `src/models/mistral5/program/{experts,generation}.cpp`,
+  `tests/models/mistral5/test_prefill_real.cpp`. Same 5090
+  build, invalid configurations, eager and graph checks as
+  `d237f6fde` above, including all K3 target logits, proposal
+  totals and greedy continuations. `git diff --cached --check`
+  passed. See §16.9 for both timed orders, Nsight results and
+  limitations. No source fault injection. K3 is the measured
+  deeper chain. No K2/K4–7 speed claim.
+
 - **Claimed (2026-12-19, Codex)** — Test verification overlap
   at K3 on served C1 INT8. Four target columns can dispatch
   40 jobs, exceeding the 32 fixed staging slots. Use otherwise
@@ -10385,6 +10399,78 @@ Tests taken from bugs other engines found on related Ops:
     prevent attributing that gap to individual code changes.
     No trace mutations or cross-engine quality conclusion.
     Keep these timings as context for within-engine trials.
+
+- **Built (2026-12-19, Codex)** — Served prompt staging in
+  `edb9b733b` and BF16 prompt projections `a86a29c66`,
+  `d237f6fde` (§9.3). Same Windows RTX 5090 executable,
+  build, inputs, timing definitions and command as
+  `5e033bef0` above. Baseline preserved beside the rebuilt
+  executable. The new one includes the inactive L2 experiment,
+  explicit wide-chunk support, and no production GDP or index
+  change yet. Stage runs without extra flags. MMA adds
+  `--fast-path bf16-prompt-mma` to Stage. For each case run 1
+  in control, Stage, MMA order and run 2 reversed. One fresh
+  load per process, automatic CPU/link split, one warmup and
+  three measured repetitions per process, same 6553 frames,
+  workspace 1361.62 MiB. Python 3.11 `-B -c` checked JSON
+  schema, counts, SHA256 of input files against saved Basalt
+  prompts, greedy mode, seed, depth, chunk, weights, KV and
+  signature. Corrected the analysis to read the emitted
+  `int8-group64` label and nested workspace capacity.
+  Compare medians between processes in each order.
+
+  | Prompt / order | Control TTFT ms / tok/s | Stage ms / tok/s | MMA ms / tok/s | Stage rate gain | MMA rate gain vs control |
+  | --- | --- | --- | --- | --- | --- |
+  | 4096 forward | 2498.53 / 1642.94 | 2273.41 / 1804.38 | 1475.15 / 2782.99 | 9.83% | 69.39% |
+  | 4096 reverse | 2410.78 / 1702.53 | 2240.89 / 1831.35 | 1440.80 / 2849.60 | 7.57% | 67.37% |
+  | 16384 forward | 10307.36 / 1590.48 | 9402.23 / 1743.28 | 6337.22 / 2586.91 | 9.61% | 62.65% |
+  | 16384 reverse | 10054.47 / 1630.37 | 9342.25 / 1754.58 | 6288.48 / 2607.05 | 7.62% | 59.91% |
+
+  - All four comparisons used 4096-token chunks. Control and
+    Stage each routed 11536/46679 records. Hits on 4096
+    moved from 6552/6273/6283 to 6412/6425/6425 (first
+    repeat lower), on 16384 from 25112/25132/25132 to
+    25700/25700/25623. MMA routed 11555/46684 records.
+    All four TTFT medians improved, by 7.05–9.01% for
+    Stage and 37.46–40.96% for MMA.
+
+  - Also ran MMA on the same short K3 cases once each,
+    against the original first run. Conversation, structured,
+    prose median first token 33.80/199.23/21.70 ms (−39.93%,
+    −11.37%, −14.12%). Decode median 208.68/211.63/221.58
+    tok/s (+17.95%, **−3.28%**, +6.93%). Respective ranges
+    186.80–210.86, 190.39–216.91, 187.15–236.15. Wall decode
+    medians 205.05/207.97/218.88. This does not isolate decode
+    speed. Acceptance changed from 65/184, 74/159, 66/183
+    to 67/178, 71/168, 68/173 on every repeat.
+  - Same MMA command over pp16384 changing only
+    `--prefill-chunk`. In descending chunk order, one process
+    each. Natural frame counts. No assumption of equal
+    arithmetic when the prompt chunk changes.
+
+    | Chunk | Workspace MiB | Frames | TTFT ms min/median/max | Prefill tok/s min/median/max |
+    | --- | --- | --- | --- | --- |
+    | 16384 | 5080.70 | 5382 | 4567/4595/4620 | 3550/3570/3591 |
+    | 8192 | 2601.32 | 6163 | 4988/5000/5004 | 3277/3280/3287 |
+    | 4096 | 1361.62 | 6553 | 6298/6333/6337 | 2587/2589/2603 |
+
+  - `nsys profile` and read-only SQLite interval analysis as
+    above over MMA with chunk equal to input, one warmup
+    and one measured repetition. CPU switches unavailable.
+    At 4096, 1489.46 ms span, 1479.27 busy, 7842 kernels.
+    Skinny BF16 fell to 2048 calls and 37.95 ms, BF16 TMA
+    78.15 ms. Staging 1000.95, exposed transfer/wait
+    349.58, MXFP4 tiles 761.57 (higher), direct GDP
+    179.04 (higher), attention and merge 213.91 (higher).
+    At 16384, 4612.25 ms span, 4533.54 busy, 42650 kernels.
+    Staging 1512.27, exposed transfer/wait 75.19, MXFP4
+    tiles 1992.69, direct GDP 724.42, attention and merge
+    719.20, 8192 score calls and 8192 list merges taking
+    766.85 and 39.14 ms. Sums overlap. No fault mutation.
+    §9.3 records the IQS miss and the reason for opt-in.
+    The widest case remains well behind Basalt on pp16384.
+    Matched-frame, longer decode and other depth checks
+    remain separate.
 
 - **Claimed (2026-12-19, Codex)** — Test next-layer L2 prefetch
   in existing CPU wait CTAs. Start with served C1 greedy K1 and
