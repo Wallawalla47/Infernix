@@ -3892,6 +3892,63 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
   Compare cold and repeated prompt, TTFT, decode, startup and wall
   time on fixed inputs before adopting a route.
 
+- **Built (2026-12-19, Codex)** — `4d3d571b7` and
+  `10162b907` (claim `cdb305ed4`). `tests/ops/test_offloaded_moe_mxfp4.cu`,
+  `src/core/temporary_switches.cpp`, `src/models/mistral5/program/
+  {program.h,experts.cpp,generation.cpp,lanes.cpp}`. Fork and
+  split variants for one-pass resident and missed experts inside
+  the existing mixer overlap, prompt double buffering without
+  landings. No increase in staging storage. Drain extra streams
+  on recovery. Trial server also included the pending served
+  selection and prefill planner, with set and chunk explicit here.
+  - Windows MSVC CUDA 13.4 Release, i9-13900K, RTX 5090,
+    `build_native_target.bat infernix-serve infernix-certify
+    infernix_bench infernix_ops_offloaded_moe_test
+    infernix_mistral5_prefill_real_test infernix_mistral5_chain_real_test
+    infernix_mistral5_logits_real_test` passed.
+    `infernix_ops_offloaded_moe_test offloaded_moe_mxfp4` passed
+    exact and repeatable, 40 random experts (no checkpoint fixture),
+    widths 1/3/9/16/40/300, including new 6 and 32 slot overlap,
+    old zero-copy, CPU, partial landings, tier and split cases.
+  - Python 3.11 `tools.bench.mistral5_drafting.measure(serve,full,
+    folder,k,seeded=True,sampled=True,weights="served")`,
+    `compare` vs plain and `compare(...,same_depth=True)` vs
+    serial. Mutate `INFERNIX_TMP_MISTRAL5_STAGE` in order
+    serial/prefill/fork/split for K0 and reverse for K1.
+    Same §12 sample, 1920 intervals per trial. All 128 responses
+    matched their baseline IDs and finishes, all K1 arms accepted
+    376/565 on each pass. No source fault injected.
+  - K0 serial/prefill/fork/split, ready 13.48/13.26/13.27/13.09 s,
+    ready plus walls 34.37/34.11/33.77/33.72 s, first TTFT
+    469/470/472/472 ms, mean 358.56/361.62/358.83/359.20 ms.
+    Pooled prefill 407.47/404.03/407.14/406.78 tok/s,
+    decode 127.91/127.67/130.54/129.96. Faster requests of
+    16 (worst regression) prefill/fork/split vs serial for TTFT
+    4 (+7.61%), 7 (+.72%), 6 (+.88%), prefill rate 5 (−7.04%),
+    7 (−.76%), 6 (−.85%), decode rate 5 (−1.93%), 16 (all
+    improved ≥.35%), 14 (−.40%), walls 8 (+2.36%), 16 (all
+    improved ≥.40%), 13 (+1.99%).
+  - K1 same order. Ready 13.20/13.41/13.56/13.08 s, ready plus
+    walls 32.55/32.89/32.77/32.27 s, first TTFT 498/490/494/493
+    ms, mean 372.50/378.11/372.07/371.74 ms. Prefill
+    392.21/386.42/392.63/392.98, decode 144.06/143.36/146.01/
+    146.19 tok/s. Faster TTFT 5 (+9.28%), 8 (+.69%), 10
+    (+.47%), prefill 5 (−8.53%), 8 (−.69%), 10 (−.50%),
+    decode 6 (−2.35%), 14 (−.28%), 12 (−1.56%), walls 4
+    (+3.68%), 12 (+2.36%), 10 (+1.16%). Fork won decode on
+    30/32 vs serial. Split vs fork won 4/16 K0 and 8/16 K1
+    (worst −1.52/−2.59%). Prefer fork at both depths, one
+    helper stream and two events, acknowledging split's small
+    K1 pooled lead and fork's slower K1 startup. Leave prompts
+    serial. No wider lane, long context or other tier conclusion.
+  - `infernix_bench --weights <full> --weight-set served --corpus
+    r1-bench.ids --kv-dtype int8 --max-ctx 4096 -o json
+    --prefill-chunk 128 --spec off -p 4096 -r 3 --warmup 0
+    --output-file served-pp-1/pp128.json` rejected the 3000-ID
+    file. Retry the sweep with the checked 4096-ID file. No
+    long-prompt result from this attempt. `git diff --cached
+    --check`, links and table widths passed.
+
 - **Built (2026-12-18, Codex)** — `71821410a`, `26324e699`, claim `728008222`.
   Startup target CUDA Graphs in
   `src/models/mistral5/{sources.cmake,program/{graphs.cpp,program.h,generation.cpp,score.cpp,lanes.cpp}}`,
