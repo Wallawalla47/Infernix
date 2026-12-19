@@ -492,7 +492,7 @@ def expert_shape(params: Mapping) -> tuple[int, int, int]:
     return moe["num_experts"], moe["expert_latent_dim"], moe["expert_hidden_dim"]
 
 
-def build_model(base: SafetensorsSource, *, components: tuple[str, ...] = ("text",)) -> Model:
+def build_model(base: SafetensorsSource, *, components: tuple[str, ...] = ("text",), packed_mtp=False) -> Model:
     """The logical model of a consolidated Mistral 5 checkpoint (``params.json``, ``tekken.json``, shards): the text
     component and, as ``components`` asks, the MTP drafter (``mtp``) and the Pixtral tower (``vision``, §6.1)."""
 
@@ -522,7 +522,7 @@ def build_model(base: SafetensorsSource, *, components: tuple[str, ...] = ("text
                             "mxfp4_e2m1_g32_e8m0", residency="text"))
     model.packing_groups = groups
     if "mtp" in components:
-        _add_mtp(model, base, params)
+        _add_mtp(model, base, params, packed_mtp)
     if "vision" in components:
         model.components["vision"] = {"config": {"model_type": VISION_MODEL_TYPE,
                                                  "vision_encoder": dict(validate_vision(params))}, "target": "text"}
@@ -570,7 +570,7 @@ def mxfp4_matrix_values(store: SafetensorsSource, prefix: str, shape: tuple[int,
     return LogicalSource((n, k), f"{store.path}:{prefix}*", read)
 
 
-def _add_mtp(model: Model, base: SafetensorsSource, params: Mapping) -> None:
+def _add_mtp(model: Model, base: SafetensorsSource, params: Mapping, packed: bool) -> None:
     """The MTP drafter (design §6.1, §9.12): its dense parameters as stored, and its routed experts per expert as the
     row ranges of two parents (every up, then every down), read through their exact values."""
 
@@ -578,6 +578,13 @@ def _add_mtp(model: Model, base: SafetensorsSource, params: Mapping) -> None:
     entries, groups = mtp_entries(params)
     _add_entries(model, base, entries, "mtp")
     e, h, i = expert_shape(params)
+    if packed:
+        prefix = "mtp_layers.0.experts."
+        bank = Mxfp4ExpertBank((e, h, i), f"{base.path}:{prefix}*", base, prefix)
+        model.add(Parameter("mtp/moe/experts", bank.shape, bank, None, ("mtp/moe/latent_input",),
+                            MTP_MXFP4, residency="mtp"))
+        model.packing_groups.extend(groups)
+        return
     ups, downs = [], []
     for expert in range(e):
         ep, leaf = f"mtp/moe/experts/{expert}/", f"mtp_layers.0.experts.{expert}."
@@ -629,10 +636,14 @@ def assign_text(model: Model, recipe, base: SafetensorsSource) -> None:
                 recipe.use(name, source_input, activation_policy="A16Only", load_forms=["q8_g32_canonical_v1"])
             else:
                 recipe.use(name, source_input, activation_policy="A16Only")
+
+
+def assign_banks(model: Model, recipe) -> None:
+    """Assign each imported RG16 bank once, independent of projection overrides."""
     for name, parameter in model.parameters.items():
         if isinstance(parameter.source, Mxfp4ExpertBank):
             recipe.assign(name, format="mxfp4_e2m1_g32_e8m0", layout="mxfp4_expert_rg16_v1",
-                          method=import_mxfp4_bank, activation_policy="AllowA4")
+                          method=import_mxfp4_bank, activation_policy="AllowA4" if name.startswith("text/") else "A16Only")
             recipe.group(name, shape=parameter.shape)
 
 
@@ -642,17 +653,18 @@ _MTP_BF16 = ("mtp/moe/router", "mtp/attention/indexer/weights")
 MTP_PROJECTIONS, MTP_EXPERTS = "q8_g32_fp16", "q2_g64_fp16"
 # The forms the pre-upload trial (§9.12) may store, each with its method: BF16 is the projections' acceptance ceiling
 # and the experts' exact control (an MXFP4 value is a BF16 value); re-quantized experts take MSE-chosen group scales.
-# The published MXFP4 expert codes themselves are a bank, not these per-expert matrices, and are not offered here; nor
-# are NVFP4 projections yet (their 128-row tiles need a larger test drafter, and the verifier an NVFP4 decoder).
+# The published MXFP4 form uses the original codes and scales in a single RG16 bank.
+MTP_MXFP4 = "mxfp4_e2m1_g32_e8m0"
 MTP_PROJECTION_FORMS = {"bf16": cast_direct, "q8_g32_fp16": grouped_absmax, "q4_g64_fp16": grouped_absmax,
                         "q2_g64_fp16": grouped_absmax}
-MTP_EXPERT_FORMS = {"bf16": cast_direct, "q4_g64_fp16": grouped_mse, "q2_g64_fp16": grouped_mse}
+MTP_EXPERT_FORMS = {"bf16": cast_direct, MTP_MXFP4: import_mxfp4_bank,
+                    "q4_g64_fp16": grouped_mse, "q2_g64_fp16": grouped_mse}
 
 
 def mtp_encoding(forms: dict[str, str]) -> dict:
     """Bump the recipe version when source reconstruction changes, and a method's
     version when its encoded rows change. The trial compares both to the payload digests."""
-    versions = {cast_direct: 1, grouped_absmax: 1, grouped_mse: 1}
+    versions = {cast_direct: 1, grouped_absmax: 1, grouped_mse: 1, import_mxfp4_bank: 1}
     methods = {"projections": MTP_PROJECTION_FORMS[forms["projections"]],
                "experts": MTP_EXPERT_FORMS[forms["experts"]]}
     return {"recipe_version": 1, **{part: {"method": method.__name__, "version": versions[method]}
@@ -684,7 +696,7 @@ def assign_mtp(model: Model, recipe, *, projections: str = MTP_PROJECTIONS, expe
     if projections not in MTP_PROJECTION_FORMS or experts not in MTP_EXPERT_FORMS:
         raise ValueError(f"no MTP drafting form {projections!r} for projections or {experts!r} for experts")
     for name, parameter in model.parameters.items():
-        if not name.startswith("mtp/") or not parameter.inputs or name in _MTP_BF16:
+        if not name.startswith("mtp/") or not parameter.inputs or name in _MTP_BF16 or name == "mtp/moe/experts":
             continue
         if name.startswith("mtp/moe/experts/"):
             recipe.assign(name, format=experts, method=MTP_EXPERT_FORMS[experts])

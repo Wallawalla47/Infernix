@@ -541,6 +541,36 @@ def test_a_component_rebuild_changes_the_mtp_forms_alone(tmp_path):
         assert changed["payload_sha256"][form] == initial["payload_sha256"][form]
 
 
+def test_mtp_packed_bank_rebuild_is_exact_in_both_directions(tmp_path):
+    from tools.convert.verify_mistral5 import verify
+
+    _checkpoint(tmp_path / "source")
+    start, packed, direct, back = (tmp_path / f"{s}.infernix" for s in ("q2", "rebuilt", "direct", "back"))
+    args = ("--mtp-forms", "projections=bf16,experts=mxfp4_e2m1_g32_e8m0")
+    _main(tmp_path, start, components="text,mtp")
+    _main(tmp_path, packed, *args, "--rebuild-component", f"mtp={start}", components="text,mtp")
+    _main(tmp_path, direct, *args, components="text,mtp")
+    _main(tmp_path, back, "--rebuild-component", f"mtp={packed}", components="text,mtp")
+    initial, rebuilt, fresh, reverted = (verify(tmp_path / "source", f) for f in (start, packed, direct, back))
+    assert initial["mtp_trial"] == reverted["mtp_trial"]
+    assert rebuilt["mtp_trial"] == fresh["mtp_trial"]
+    assert rebuilt["mtp_mxfp4_records"] == 4
+    trial = rebuilt["mtp_trial"]
+    assert trial["source_sha256"] == initial["mtp_trial"]["source_sha256"]
+    assert trial["encoding"]["experts"]["method"] == "import_mxfp4_bank"
+    assert "mxfp4_e2m1_g32_e8m0" in trial["payload_sha256"]
+    # A single source nibble or scale byte must invalidate the
+    # packed control, even on the last expert's down matrix.
+    for suffix, field in (("weight", "down_codes"), ("weight_scale", "down_scales")):
+        def change(tensors):
+            tensors[f"mtp_layers.0.experts.3.w2.{suffix}"].view(torch.uint8).reshape(-1)[-1] ^= 1
+
+        _rewrite(tmp_path / "source", change)
+        with pytest.raises(AssertionError, match=field):
+            verify(tmp_path / "source", packed)
+        _rewrite(tmp_path / "source", change)
+
+
 def test_the_bf16_mtp_forms_are_the_drafters_exact_values(tmp_path):
     from tools.convert.verify_mistral5 import verify
 

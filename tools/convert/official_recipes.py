@@ -1110,11 +1110,12 @@ def mistral5_nano(model, recipe, sources):
     mxfp4_expert_rg16_v1), each projection's Use declaring the load-time forms the weight sets choose from (the
     scaled matrices MXFP8 with their stored scales, the D4(b) matrices and the head Q8), so the default 8-bit load,
     Mistral's served set and the exact weights all come from the same bytes."""
-    from .mistral5 import ARCHITECTURE, assign_mtp, assign_text
+    from .mistral5 import ARCHITECTURE, assign_banks, assign_mtp, assign_text
 
     if model.config.get("architectures") != [ARCHITECTURE]:
         raise ValueError("this official recipe requires Mistral 5 mathematics")
     assign_text(model, recipe, sources["base"])
+    assign_banks(model, recipe)
     if "mtp" in model.components:
         assign_mtp(model, recipe)
 

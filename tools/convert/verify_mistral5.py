@@ -218,7 +218,8 @@ def _check_geometry(artifact: Artifact, name: str, binding: dict, info: dict) ->
         raise AssertionError(f"{name}: shape {artifact.object(binding['object']).shape} differs from {shape}")
 
 
-def _verify_bank(artifact: Artifact, name: str, binding: dict, ck: _Checkpoint, position: int, params: dict) -> None:
+def _verify_bank(artifact: Artifact, name: str, binding: dict, ck: _Checkpoint, position: int, params: dict,
+                 draft=None) -> None:
     obj = artifact.object(binding["object"])
     if (obj.format, obj.layout) != ("mxfp4_e2m1_g32_e8m0", "mxfp4_expert_rg16_v1"):
         raise AssertionError(f"{name}: stored as {obj.format}/{obj.layout}")
@@ -231,10 +232,13 @@ def _verify_bank(artifact: Artifact, name: str, binding: dict, ck: _Checkpoint, 
     # artifact's file segments even when a record straddles a part boundary.
     for e in range(shape[0]):
         record = artifact.read_range(obj.offset + e * geometry.record_stride, geometry.record_stride)
+        if draft is not None:
+            draft.record(f"{name}/{e}", obj.format, shape[1:], record)
         words = decode_mxfp4_expert_bank_words(record, (1, *shape[1:]))
         for key, matrix, leaf in (("up_codes", "w1", "weight"), ("up_scales", "w1", "weight_scale"),
                                   ("down_codes", "w2", "weight"), ("down_scales", "w2", "weight_scale")):
-            source = f"layers.{position}.experts.{e}.{matrix}.{leaf}"
+            prefix = "mtp_layers" if draft is not None else "layers"
+            source = f"{prefix}.{position}.experts.{e}.{matrix}.{leaf}"
             if not torch.equal(words[key][0], ck.get(source)):
                 raise AssertionError(f"{name}: {key} differs from the checkpoint's {source}")
         del words, record
@@ -249,7 +253,7 @@ _DRAFT_ERROR = {"bf16": 0.0, "q8_g32_fp16": 0.02, "q4_g64_fp16": 0.4, "q2_g64_fp
 # The forms the pre-upload trial may store each part in (design §9.12); the artifact records its own (provenance
 # ``mtp_forms``), and an artifact without that record holds the starting forms.
 _DRAFT_FORMS = {"projections": ("bf16", "q8_g32_fp16", "q4_g64_fp16", "q2_g64_fp16"),
-                "experts": ("bf16", "q4_g64_fp16", "q2_g64_fp16")}
+                "experts": ("bf16", "mxfp4_e2m1_g32_e8m0", "q4_g64_fp16", "q2_g64_fp16")}
 
 
 def _declared_forms(directory) -> dict[str, str]:
@@ -478,6 +482,10 @@ def verify(model: Path, artifact_path: Path) -> dict:
                 ["MistralLarge5ForCausalLM"], "mistral_large5"):
             raise AssertionError("the text config does not name MistralLarge5ForCausalLM / mistral_large5")
         if "mtp" in directory.components:
+            packed = _declared_forms(directory)["experts"] == "mxfp4_e2m1_g32_e8m0"
+            if packed != ("mtp/moe/experts" in directory.bindings) or (
+                    packed and any(n.startswith("mtp/moe/experts/") for n in directory.bindings)):
+                raise AssertionError("MTP bank and declared expert form disagree")
             if directory.components["mtp"]["config"].get("architectures") != ["MistralLarge5MTP"]:
                 raise AssertionError("the mtp config does not name MistralLarge5MTP")
             # The drafter's logits come from the trunk's head: it needs its own Use there.
@@ -502,6 +510,10 @@ def verify(model: Path, artifact_path: Path) -> dict:
                     raise AssertionError(f"{name}: block {match.group(1)} has no MoE")
                 _verify_bank(artifact, name, binding, ck, ffn, params)
                 counts["mxfp4_banks"] += 1
+                continue
+            if name == "mtp/moe/experts":
+                _verify_bank(artifact, name, binding, ck, 0, params, draft=payloads)
+                counts["mtp_mxfp4_records"] = params["moe"]["num_experts"]
                 continue
             source = _source(name, layers)
             # Every MTP matrix (rank 2: the projections, all but the BF16 two) and expert is stored in a drafting form.

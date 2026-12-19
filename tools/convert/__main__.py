@@ -198,7 +198,8 @@ def main(argv=None):
         "--mtp-forms",
         metavar="projections=FORMAT,experts=FORMAT",
         help="Mistral 5: the MTP drafter's drafting forms (default projections=q8_g32_fp16,experts=q2_g64_fp16; "
-        "projections bf16, q8_g32_fp16, q4_g64_fp16 or q2_g64_fp16; experts bf16, q4_g64_fp16 or q2_g64_fp16)",
+        "projections bf16, q8_g32_fp16, q4_g64_fp16 or q2_g64_fp16; experts bf16, mxfp4_e2m1_g32_e8m0, "
+        "q4_g64_fp16 or q2_g64_fp16)",
     )
     parser.add_argument(
         "--resource",
@@ -378,12 +379,17 @@ def main(argv=None):
 
             mmproj = stack.enter_context(GGUFSource(args.mmproj))
         ngram_out = None
+        mtp_forms = None
+        if is_mistral5 and "mtp" in components:
+            mtp_forms = (mistral5.parse_mtp_forms(args.mtp_forms) if args.mtp_forms is not None else
+                         {"projections": mistral5.MTP_PROJECTIONS, "experts": mistral5.MTP_EXPERTS})
         if components == ("dspine",):
             if not dspine.is_dspine(base.config):
                 raise ValueError("--components dspine converts a DSpineDraftModel checkpoint (--model)")
             model = dspine.build_model(base)
         elif is_mistral5:
-            model = mistral5.build_model(base, components=components)
+            model = mistral5.build_model(base, components=components,
+                                         packed_mtp=bool(mtp_forms and mtp_forms["experts"] == mistral5.MTP_MXFP4))
         elif inkling and companion:
             model = inkling2_loop.build_dflash2_companion(base, sources["dflash2"])
         elif inkling:
@@ -466,12 +472,8 @@ def main(argv=None):
         _function(args.recipe)(model, recipe, sources)
         # A Mistral 5 drafter's forms are recorded whether chosen or the starting ones, so a trial variant says what it
         # holds (the recipe assigns the starting forms; --mtp-forms replaces them).
-        mtp_forms = None
-        if is_mistral5 and "mtp" in components:
-            mtp_forms = {"projections": mistral5.MTP_PROJECTIONS, "experts": mistral5.MTP_EXPERTS}
-            if args.mtp_forms is not None:
-                mtp_forms = mistral5.parse_mtp_forms(args.mtp_forms)
-                mistral5.assign_mtp(model, recipe, **mtp_forms)
+        if args.mtp_forms is not None:
+            mistral5.assign_mtp(model, recipe, **mtp_forms)
         if args.proposal:
             add_official_proposal(recipe, ranking=args.ranking, rows=args.proposal_rows)
         if args.token_rank:

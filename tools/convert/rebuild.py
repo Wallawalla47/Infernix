@@ -12,7 +12,7 @@ Uses are new, and everything else must be what the artifact already holds, or no
 - each kept parameter's binding (its objects' formats, layouts and shapes, its ranges) and each kept Use, a Use
   whose input the component computes included (the trunk head's Use for the drafter's hidden state), with the bytes
   of the auxiliaries it names;
-- the component's parameter names (a rebuild changes formats, not the drafter's structure).
+- the component's parameters, counting one complete MXFP4 MTP bank as the same experts' up and down pairs.
 No object may hold both kept and rebuilt parameters. Once the artifact is written, every kept object is read back from
 it and compared with the artifact's, so the trunk, embedding and head are verified unchanged. A reconversion that keeps
 every format is ``--refresh`` (tools/convert/refresh.py).
@@ -155,7 +155,19 @@ def rebuild_component(
         raise ValueError(f"the recipe converts no objects of {component}")
     names = {name for name in model.parameters if inside(name)}
     old_names = {name for name in old.bindings if inside(name)}
-    if not heads and names != old_names:
+    # The RG16 representation binds one object of paired expert
+    # records. Require the complete, numbered set in the other
+    # representation and identical names everywhere else.
+    def logical(parameters):
+        bank = "mtp/moe/experts"
+        if component != "mtp" or bank not in parameters:
+            return parameters
+        if any(p.startswith(bank + "/") for p in parameters):
+            raise ValueError("mixed MTP expert representations")
+        experts = model.config["params"]["moe"]["num_experts"]
+        return (parameters - {bank}) | {f"{bank}/{e}/{role}" for e in range(experts) for role in ("up", "down")}
+
+    if not heads and logical(names) != logical(old_names):
         raise ValueError(f"--rebuild-component {component}: its parameters differ from the artifact's (missing "
                          f"{sorted(old_names - names)[:4]}, extra {sorted(names - old_names)[:4]})")
     # Kept bindings: the artifact's, apart from object ids; ids maps each kept new object to the artifact's.
