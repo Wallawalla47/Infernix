@@ -96,6 +96,23 @@ bool Program::hybrid_poll_storage() {
     return prefix_->poll_ssd() || before != prefix_->index().availability_revision();
 }
 
+pc::MatchResult Program::usable_prefixes(const RequestBasePlan& base, const ResumeState* resume) {
+    const auto& prompt = *base.prompt;
+    // Until the gate decides, keep the allocation private. A cut rewinds
+    // the request in place. Its resume would need the cut's own keys.
+    if (base.gate.undecided() || !prompt.reusable || !base.options.allow_prefix_reuse ||
+        (resume && (resume->saved.gate.undecided() || resume->saved.gate.cut() != base.gate.cut()))) {
+        return {};
+    }
+    auto match = prefix_->index().match(prompt.token_ids, prompt.block_hashes, prompt.block_extras,
+                                        base.limits.prompt_tokens);
+    std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
+        return c.filling_blocks != 0 || !prompt.can_restore(c.frontier) ||
+               (base.gate.cut() && c.frontier < pc::kBlockTokens) || (resume && c.frontier >= resume->frontier());
+    });
+    return match;
+}
+
 std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base, const ResumeState* resume) {
     SourceCandidate root;
     waiting_for_ssd_ = false;
@@ -103,22 +120,10 @@ std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base
     // Retire device transfers only. A sibling's promotion may have
     // landed during this scan and must wake the next one.
     prefix_->poll();
-    const auto& prompt = *base.prompt;
-    // Until the gate decides, keep the allocation private. A cut
-    // rewinds the request without a second admission or permit.
-    if (resume || base.gate.undecided() || !prompt.reusable || !base.options.allow_prefix_reuse) { return {root}; }
-    const auto& tokens = prompt.token_ids;
     auto& index = prefix_->index();
-    const auto lookup = [&] {
-        return index.match(tokens, prompt.block_hashes, prompt.block_extras, base.limits.prompt_tokens);
-    };
-    auto match = lookup();
-    if (prefix_->await_extended_capture(match.path, tokens)) { match = lookup(); }
+    auto match = usable_prefixes(base, resume);
+    if (prefix_->await_extended_capture(match.path, base.prompt->token_ids)) { match = usable_prefixes(base, resume); }
     root.cached_block_tokens = static_cast<std::uint32_t>(match.path.size()) * pc::kBlockTokens;
-    std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
-        return c.filling_blocks != 0 || !prompt.can_restore(c.frontier) ||
-               (base.gate.cut() && c.frontier < pc::kBlockTokens);
-    });
     if (match.candidates.empty()) { return {root}; }
     const auto chosen = index.choose(match, base.limits.prompt_tokens).candidate;
     if (!chosen) { return {root}; }
@@ -147,18 +152,9 @@ void Program::hybrid_hold_queue(std::span<const RequestBasePlan* const> queue,
     std::size_t count = 0;
     for (std::size_t i = 0; i < queue.size() && count < holds.size(); ++i) {
         const auto* base = queue[i];
-        if (resumes[i] || !base || base->gate.undecided() || !base->prompt ||
-            !base->options.allow_prefix_reuse || !base->prompt->reusable) {
-            continue;
-        }
-        const auto& p = *base->prompt;
-        const auto n = base->limits.prompt_tokens;
-        auto match = index.match(p.token_ids, p.block_hashes, p.block_extras, n);
-        std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
-            return c.filling_blocks != 0 || !p.can_restore(c.frontier) ||
-                   (base->gate.cut() && c.frontier < pc::kBlockTokens);
-        });
-        if (const auto chosen = index.choose(match, n).candidate) {
+        if (!base || !base->prompt) { continue; }
+        const auto match = usable_prefixes(*base, resumes[i]);
+        if (const auto chosen = index.choose(match, base->limits.prompt_tokens).candidate) {
             holds[count++] = match.candidates[*chosen].snapshot;
         }
     }
@@ -182,7 +178,7 @@ bool Program::make_room(std::uint32_t pages) {
     return true;
 }
 
-void Program::restore_prefix(Lane& l, std::uint32_t slot, const SourceCandidate& source) {
+void Program::restore_prefix(Lane& l, std::uint32_t slot, const SourceCandidate& source, bool resumed) {
     const auto& quote = *source.quote;
     auto& index = prefix_->index();
     const auto frontier = source.reused_tokens;
@@ -217,7 +213,8 @@ void Program::restore_prefix(Lane& l, std::uint32_t slot, const SourceCandidate&
     l.processed = l.prefix.base = frontier;
     l.prefix.resume = quote.snapshot;
     l.prefix.path = quote.path;
-    index.note_hit(quote.snapshot);
+    index.note_hit(quote.snapshot, !resumed);
+    if (resumed) { return; }
     ++prefix_->counters().admissions;
     prefix_->counters().reused_tokens += frontier;
 }
@@ -272,6 +269,7 @@ void Program::capture_prefix(Lane& l, std::uint32_t slot) {
 
 void Program::release_prefix(Lane& l) noexcept {
     if (!l.prefix.path.empty()) { prefix_->index().release_path(l.prefix.path); }
+    if (l.prefix.captured > l.prefix.base) { l.cached += l.prefix.captured - l.prefix.base; }
     l.prefix = {};
 }
 

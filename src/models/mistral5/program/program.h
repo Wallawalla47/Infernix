@@ -176,12 +176,19 @@ private:
     bool valid(SequenceHandle) const noexcept;
     void reset_lane(int index);
     void release_prefix(Lane& lane) noexcept;
-    void restore_prefix(Lane& lane, std::uint32_t slot, const SourceCandidate& source);
+    void restore_prefix(Lane& lane, std::uint32_t slot, const SourceCandidate& source, bool resumed);
+    // The cached prefixes a binding can start from, undecided or uncached
+    // requests excluded. A resume restores below its paused frontier.
+    [[nodiscard]] runtime::prefix_cache::MatchResult usable_prefixes(const RequestBasePlan& base,
+                                                                    const ResumeState* resume);
     void capture_prefix(Lane& lane, std::uint32_t slot);
     void switch_cut(std::uint32_t slot, bool cut);
     bool probe_gate(SequenceHandle s);
     [[nodiscard]] std::vector<std::byte> gate_scores() const;
     bool make_room(std::uint32_t pages);
+    static std::uint32_t pages_through(std::uint32_t end) noexcept {
+        return (end + kPagedKVPageSize - 1) / kPagedKVPageSize;
+    }
     void run(std::span<const SequenceHandle> rows, int width, bool decode, bool head, bool verify = false,
              runtime::TokenMaskProvider* masks = nullptr);
     void decode_head(std::span<const SequenceHandle> rows, int width, runtime::TokenMaskProvider* masks);

@@ -170,6 +170,11 @@ infernix_add_test(infernix_mistral5_prefix_cache_real_test GPU
   LIBRARIES infernix_engine infernix_core infernix::json)
 set_tests_properties(infernix_mistral5_prefix_cache_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 600)
 
+infernix_add_test(infernix_mistral5_preemption_real_test GPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_preemption_real.cpp"
+  LIBRARIES infernix_engine infernix_core infernix::json)
+set_tests_properties(infernix_mistral5_preemption_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 600)
+
 infernix_add_test(infernix_mistral5_prefill_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefill_real.cpp"
   LIBRARIES infernix_engine infernix_core infernix::json)

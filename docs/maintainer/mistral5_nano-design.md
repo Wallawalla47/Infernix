@@ -10897,13 +10897,43 @@ Tests taken from bugs other engines found on related Ops:
   penalties, reclaimed pages, and priority work on the public
   Engine. Keep the no-pressure controls.
 
+- **Built (2026-12-19, Claude)** — Per-unit KV pages, pause, Replay
+  and cached resume. Files `src/models/mistral5/program/{lanes.cpp,
+  prefix.cpp,program.h,transactions.h}`,
+  `tests/models/mistral5/{test_preemption_real.cpp,tests.cmake}`.
+  A request binds with the pages of its first prompt call and
+  reserves each later unit. A resumed one holds its whole replay
+  and one round, so it makes new progress before it can be short
+  again. It restores the deepest cached prompt prefix below its
+  paused frontier and replays the rest. Generated tokens are not
+  cached at a pause.
+  - Windows RTX 5090, MSVC, CUDA 13.4 Release, full artifact,
+    512-token pool and context, four requests of 320–420 tokens
+    (greedy, sampled, presence penalty). Every output equalled
+    the same request alone in the same Engine.
+
+    | Case | Pauses | Replayed tokens | Paused |
+    | --- | --- | --- | --- |
+    | plain, INT8, two lanes | 3 | 628 | 1.80 s |
+    | K3, INT8, prefix cache, three lanes | 2 | 162 | 0.66 s |
+    | K1, BF16, three lanes | 3 | 597 | 2.26 s |
+
+    No pages were left allocated. The earlier Program reserved the
+    full output and could not pause, so the test's pause
+    requirement fails there by construction (not rerun on it).
+    `infernix_mistral5_generation_real_test` (eight lanes, no
+    pause) and the prefix cache test passed.
+  - Open: priority decisions under pressure, images and LoRA across
+    a pause, long prompts, and the cost of pauses against queueing
+    under load.
+
 | Feature | Applicability | Expected behaviour | Work | Check | Result |
 |---|---|---|---|---|---|
 | Lanes 1-8 | yes | as `qwen4` | Build in the new Program on Inkling 2's lanes (D2) | lanes real test | Two and eight lanes tested concurrently, outputs matched solo (§13). Wider workload coverage pending |
 | Decision lanes (`/v1/decide` priority) | yes | as `qwen4` | Reuse | `decide` | Pending |
 | FIFO with bypass | yes | as `qwen4` | Reuse | scheduler tests | Pending |
-| Preemption + Replay | yes (GDP replay records, §9.2) | bit-identical resume | Instantiate | `preemption` | Pending |
-| Free-cache resume | yes | as `qwen4` | Instantiate | `resume_cold` (exact model) | Pending |
+| Preemption + Replay | yes (GDP replay records, §9.2) | bit-identical resume | Instantiate | `preemption` | Passed, plain and drafted, INT8 and BF16 (above). Decisions, images and load open |
+| Free-cache resume | yes | as `qwen4` | Instantiate | `resume_cold` (exact model) | Resume from the cached prompt prefix passed (above). Generated state is replayed. `resume_cold` open |
 | Prefill groups | yes | as `qwen4` | Instantiate | `prefill_group` | Pending |
 | `--prefill-chunk` | yes, default 16,384 | width-invariant on reproducible | Instantiate | call-split bit test | Full INT8 served C1 passes 128 through 4096 (§6.1). Explicit D4 wide checks in §11. Other profiles and automatic 16K open |
 | CUDA Graphs at startup | yes | every (B, T) captured | Reuse | `startup_capture` | Captured target and combined proposal/verify widths tested (§§11–12). Additional profiles open |

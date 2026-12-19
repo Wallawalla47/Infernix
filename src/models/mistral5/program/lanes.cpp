@@ -102,16 +102,28 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     if (pending_ || has_context_transaction() || lanes_.at(id.value).active) {
         throw std::logic_error("Mistral 5 overlapping binding");
     }
-    // The last draw is output only. Hold every page up to the last
-    // possible input so a neighbour can never force an arithmetic replay.
+    // The last draw is output only: no input reaches past `extent`.
     const auto extent = base.limits.prompt_tokens + std::max(1U, base.limits.effective_output_tokens) - 1;
-    const auto pages = (extent + kPagedKVPageSize - 1) / kPagedKVPageSize;
+    // A fresh request binds with its first prompt call, and reserve_units
+    // covers each later one. A resumed request holds its whole replay and
+    // one round, so it makes new progress before it can be short again.
+    std::uint32_t end = std::min(base.limits.prompt_tokens,
+                                 source.reused_tokens + static_cast<std::uint32_t>(plan_.chunk));
+    const auto target = resume ? resume->frontier() : 0;
+    if (resume) {
+        end = std::max(end, target);
+        if (target >= base.limits.prompt_tokens) {
+            end = std::min(extent, target + static_cast<std::uint32_t>(plan_.drafts) + 1);
+        }
+    }
+    const auto pages = pages_through(end);
     pc::PathPin pins;
     pc::SnapshotPin image;
     std::uint32_t borrowed = 0;
     if (source.quote) {
         const auto& q = *source.quote;
-        if (!prefix_ || resume || !source.reused_tokens || source.reused_tokens >= base.limits.prompt_tokens ||
+        if (!prefix_ || (resume && source.reused_tokens >= target) || !source.reused_tokens ||
+            source.reused_tokens >= base.limits.prompt_tokens ||
             q.path.size() != source.reused_tokens / pc::kBlockTokens ||
             (plan_.drafts && source.reused_tokens % pc::kBlockTokens == 0)) {
             return {.source_valid = false};
@@ -136,7 +148,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     }
     const std::uint32_t needed = pages - borrowed;
     if (!make_room(needed)) {
-        return {.capacity_possible = pages <= pool_->capacity_pages(),
+        return {.capacity_possible = pages_through(extent) <= pool_->capacity_pages(),
                 .shortage = {.main_kv_pages = static_cast<std::uint32_t>(needed - pool_->available_pages())}};
     }
     auto permit = pool_->reserve(needed);
@@ -145,10 +157,11 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     if (resume) {
         next = std::move(resume->saved);
         next.projected = nullptr;
-        next.replay_end = std::max(next.processed, next.replay_end);
+        next.replay_end = target;
         next.processed = 0;
     } else {
         next.prompt = base.limits.prompt_tokens;
+        next.reused = source.reused_tokens;
         next.cache_at_admission = cache_stats_;
         next.gate = base.gate;
         next.options = base.options;
@@ -165,11 +178,14 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
             stats.rounds_by_draft_length.resize(plan_.drafts);
         }
     }
-    next.pages.reserve(pages);
+    next.pages.reserve(pages_through(extent));
     next.permit = std::move(*permit);
     reset_lane(id.value);
     switch_cut(id.value, next.gate.cut());
-    if (prefix_ && !resume && base.prompt->reusable && base.options.allow_prefix_reuse) {
+    // A resume captures what its prompt still has to compute, under the
+    // keys of its first binding. A cut the gate chose later has others.
+    if (prefix_ && base.prompt->reusable && base.options.allow_prefix_reuse && target < next.prompt &&
+        (!resume || (!next.gate.undecided() && next.gate.cut() == base.gate.cut()))) {
         auto& p = next.prefix;
         p.identity = base.prompt;
         p.path.reserve(next.prompt / pc::kBlockTokens);
@@ -192,10 +208,11 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         if (next.gate.cut()) {
             std::erase_if(p.taps, [](const auto& tap) { return tap.position < pc::kBlockTokens; });
         }
-        if (source.quote) {
-            restore_prefix(next, id.value, source);
-            pins.release();
-        }
+        std::erase_if(p.taps, [&](const auto& tap) { return tap.position <= target; });
+    }
+    if (source.quote) {
+        restore_prefix(next, id.value, source, resume != nullptr);
+        pins.release();
     }
     next.epoch = ++epoch_;
     next.active = true;
@@ -235,7 +252,13 @@ ContextProgress Program::poll_context(runtime::CancellationFlagView cancel) {
 }
 
 std::uint32_t Program::pause_replay_tokens(SequenceHandle s) const noexcept {
-    return valid(s) ? lanes_[s.lane].processed : 0;
+    if (!valid(s)) { return 0; }
+    // What the resume is expected to restore: the deepest snapshot below
+    // the frontier that this binding used or captured.
+    const auto& l = lanes_[s.lane];
+    const auto end = std::max(l.processed, l.replay_end);
+    const auto kept = std::max(l.prefix.base, l.prefix.captured);
+    return end - (kept < end ? kept : 0);
 }
 
 bool Program::start_pause(SequenceHandle s, runtime::ExecutionTiming*) {
@@ -262,10 +285,37 @@ ReplayProgress Program::advance_replay(SequenceHandle s, runtime::ExecutionTimin
     return {n, complete, elapsed(start, wait_ns_)};
 }
 
-runtime::ResourceReservation Program::reserve_units(std::span<const ExecutionUnit> units, runtime::ReserveMode) {
+runtime::ResourceReservation Program::reserve_units(std::span<const ExecutionUnit> units, runtime::ReserveMode mode) {
     if (pending_) { throw std::logic_error("Mistral 5 pending output"); }
-    for (const auto& u : units) { (void)lane(u.sequence); }
-    // The binding permit already covers every unit in the request.
+    for (const auto& u : units) {
+        auto& l = lane(u.sequence);
+        auto end = l.processed;
+        switch (u.kind) {
+        case ExecutionUnitKind::Prefill:
+            end = std::min(l.prompt, l.processed + static_cast<std::uint32_t>(plan_.chunk));
+            break;
+        case ExecutionUnitKind::Replay: end = l.replay_end; break;
+        case ExecutionUnitKind::Decode:
+            // The pending inputs, then at most one draft fewer than the
+            // remaining outputs (decode keeps a correction position).
+            end = static_cast<std::uint32_t>(l.tokens.size()) +
+                  std::min(static_cast<std::uint32_t>(plan_.drafts), std::max(1U, u.tokens) - 1);
+            break;
+        // Control only extends the host ledger. The decode after it
+        // reserves the forced inputs along with its own round.
+        case ExecutionUnitKind::Control:
+        case ExecutionUnitKind::Normalize: continue;
+        }
+        const auto need = pages_through(end);
+        const auto have = static_cast<std::uint32_t>(l.pages.size()) + l.permit.pages();
+        if (need <= have) { continue; }
+        const auto more = need - have;
+        if (mode == runtime::ReserveMode::Reclaim) { (void)make_room(more); }
+        if (const auto free = pool_->available_pages(); free < more) {
+            return {.shortage = {.main_kv_pages = more - free}};
+        }
+        pool_->resize_reservation(l.permit, l.permit.pages() + more);
+    }
     return {.reserved = true};
 }
 
@@ -328,8 +378,8 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
     }
     PrefillProgress result;
     result.summary.prompt_tokens = l.prompt;
-    result.summary.reused_prompt_tokens = l.prefix.base;
-    if (l.prefix.base) { result.summary.prefix_reuse_path = PrefixReusePath::HybridSnapshot; }
+    result.summary.reused_prompt_tokens = l.reused;
+    if (l.reused) { result.summary.prefix_reuse_path = PrefixReusePath::HybridSnapshot; }
     result.processed_prompt_tokens = n;
     result.complete = l.processed + n == l.prompt;
     const bool sample = result.complete && l.options.requested_output_tokens != 0;
@@ -561,10 +611,8 @@ FinishResult Program::finish(SequenceHandle s) noexcept {
                                               cache_stats_.decode_hits - was.decode_hits};
     }
     result.constrained_draws = std::move(l.draws);
-    if (l.prefix.captured > l.prefix.base) {
-        result.cache_created_prompt_tokens = l.prefix.captured - l.prefix.base;
-    }
     release_prefix(l);
+    if (l.cached) { result.cache_created_prompt_tokens = l.cached; }
     l = {};
     if (!expert_file_.empty() && std::none_of(lanes_.begin(), lanes_.end(), [](const Lane& x) { return x.active; })) {
         save_expert_state(false);

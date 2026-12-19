@@ -12,6 +12,7 @@
 #include "runtime/prefix_cache/ssd_stats.h"
 #include "runtime/speculative/ngram.h"
 
+#include <algorithm>
 #include <array>
 #include <functional>
 #include <optional>
@@ -74,6 +75,9 @@ struct Lane {
     std::vector<DeviceKVPageLease> pages;
     std::uint64_t epoch = 0;
     std::uint32_t prompt = 0, processed = 0, replay_end = 0;
+    // Prompt tokens the first binding reused and the request has cached,
+    // across its pauses.
+    std::uint32_t reused = 0, cached = 0;
     std::vector<TokenId> tokens;
     runtime::ResolvedExecutionOptions options;
     std::vector<ConstrainedDraw> draws;
@@ -85,7 +89,8 @@ struct Lane {
 
 struct ResumeState {
     Lane saved;
-    [[nodiscard]] std::uint32_t frontier() const noexcept { return saved.processed; }
+    // A pause inside a replay still owes the tokens up to its end.
+    [[nodiscard]] std::uint32_t frontier() const noexcept { return std::max(saved.processed, saved.replay_end); }
 };
 
 struct SourceCandidate {
