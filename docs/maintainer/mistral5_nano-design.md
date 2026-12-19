@@ -1757,6 +1757,41 @@ walk, and the chunked prefill. Files: `src/ops/linear_attention/gated_delta_net`
   lane's FMA and shuffle order. Check state and output bits,
   direct oracle, replay and graph timings before promotion.
 
+- **Built (2026-12-19, Codex)** — `a5b373bef` adds 1-row
+  and 2-row direct GDP warp variants to
+  `src/ops/linear_attention/gated_delta_net/product.cuh`
+  and compares in `bench/ops/gated_delta_product_bench.cu`.
+  Same RTX 5090 build as `a86a29c66` below. The baseline uses
+  96 CTAs. The two alternatives launch 384 and 192 CTAs.
+  `infernix_gated_delta_product_bench.exe --warmup 3 --repeat 15`
+  passed. All 12 widths matched every BF16 output byte and
+  every FP32 state byte after one in-place call. Cold L2,
+  graph per call, initial state restored. Median/p95 µs.
+
+  | Width | 4 rows (control) | 2 rows | 1 row |
+  | --- | --- | --- | --- |
+  | 1 | 4.99/5.47 | 4.74/5.47 | 4.70/5.50 |
+  | 2 | 5.25/5.47 | 5.44/5.47 | 5.25/5.47 |
+  | 4 | 7.26/8.80 | 6.75/7.52 | 6.94/7.52 |
+  | 8 | 12.93/13.66 | 11.23/11.62 | 11.42/11.62 |
+  | 16 | 21.86/21.86 | 19.14/19.81 | 19.26/19.81 |
+  | 17 | 21.28/22.91 | 19.81/20.86 | 19.81/21.86 |
+  | 32 | 38.24/38.27 | 34.14/35.39 | 35.55/36.16 |
+  | 64 | 72.51/73.09 | 64.32/64.86 | 66.14/66.91 |
+  | 256 | 279.94/281.98 | 245.09/247.01 | 247.17/249.22 |
+  | 1024 | 1109.38/1113.47 | 970.05/972.16 | 975.94/981.63 |
+  | 4096 | 4432.86/4436.58 | 3866.75/3872.58 | 3891.33/3894.91 |
+  | 16384 | 17720.45/17726.78 | 15459.94/15466.08 | 15550.46/15562.88 |
+
+  Two rows lost 3.6% at width two and won by 12.8% at
+  4096 and 16384. One row tied the width-two median and
+  increased p95 slightly at width one. Batch-update and
+  gate controls ran unchanged. No performance claim outside
+  this direct microbenchmark. `git diff --cached --check`
+  passed. No mutation or production change yet. Next check
+  fetching adjacent independent input columns together,
+  then test the winner against the direct and replay oracles.
+
 **Built (2026-12-18, Claude): the replay records, tree walk and fold** (`gated_delta_product_replay_record`, its tree
 form, and `gdn_replay_fold`'s GDP geometry).
 - **Records.** `GdnReplayRecordSpec` gains `steps` (1 for GDN). A column records each step's key and value and the
@@ -1825,6 +1860,89 @@ form, and `gdn_replay_fold`'s GDP geometry).
   Keep the invariant route as control. Require the Op oracle,
   paired end-to-end timing, and IQS qualification for changes
   to the reduction or cast boundaries before enabling by default.
+
+- **Built (2026-12-19, Codex)** — `a86a29c66` selects the
+  four measured BF16 schedules for ordinary A16 above 16
+  columns. `src/ops/linear/bf16/{bf16_dispatch.cpp,bf16_shapes.h,sources.cmake,shapes/mistral5.cu}`
+  and `tests/ops/linear/test_bf16_a16.cpp`. The invariant
+  policy still routes to the skinny kernel. No new workspace.
+  Windows RTX 5090 MSVC Release CUDA 13.4.92. After the §16.9
+  control runs, preserved the 102370304-byte
+  `infernix_bench_basalt_control_5e033bef0.exe` beside the
+  original with Python 3.11 `shutil.copyfileobj` and checked
+  its size. Then ran
+  `build_native_target.bat infernix-serve infernix infernix-perplexity infernix-certify infernix_bench infernix_ops_linear_test infernix_ops_recurrent_test infernix_gated_delta_product_bench infernix_mistral5_prefill_real_test`
+  successfully.
+  - `infernix_ops_linear_test.exe linear_bf16_a16 --shape N K`
+    passed for (18432,3072), (3072,1536), (768,3072) and
+    (3072,768). FP64 against represented inputs at up to
+    32×32 sampled output coordinates, every selector seam
+    and neighbours through 16385, full at 1/4/8. Graph replay
+    with negated inputs, guard words, workspace and policy
+    checks. No injected kernel defect. Python 3.11 `-B -c`
+    mapped selected schedules back to the 11 cold graph CSV
+    widths above. Within 0.84/1.09/0/1.67% of quickest,
+    respectively. At 4096, 1967.68/191.104/111.2/98.944 µs.
+    `git diff --cached --check` passed. The Nano program's
+    opt-in and end-to-end checks follow separately.
+
+- **Built (2026-12-19, Codex)** — `d237f6fde` exposes
+  `--fast-path bf16-prompt-mma` for served generation and
+  scoring. Files `include/infernix/types.h`,
+  `src/runtime/engine/mistral5_instance.cpp`,
+  `src/models/mistral5/{program/{program.h,score.cpp,generation.cpp},execution/trunk.{h,cpp}}`,
+  `src/models/qwen3_5/program/planning/fast_paths.{h,cpp}`,
+  `src/models/qwen4/program/fast_paths.cpp`,
+  `tests/models/mistral5/test_prefill_real.cpp`,
+  `docs/{cli,serving,maintainer/model-quality}.md`.
+  Other families do not select the candidate. Separate
+  signature, no request-invariance claim. No change to
+  target verification or decode scheduling from this flag.
+  Build and machine as for `a86a29c66`.
+  - `infernix_mistral5_prefill_real_test.exe` with
+    `INFERNIX_TEST_MISTRAL5_{FULL,CORPUS,GRAPHS,BF16_MMA,K3}`
+    set respectively to §16.9 `nano-screens-2.infernix`,
+    `baseline-k0-1/pp4096.ids`, 1, 1, 1. Also compiled
+    the pending deeper staging and explicit wide-chunk
+    changes. Invalid fast paths off, default, exact and
+    duplicate selections all rejected. C1 INT8 context
+    4100, chunk 4096, no saved state. K0/1/3 eager and
+    graphs agreed on 3 × 262144 finite logit bits on
+    each of 2047 and 4096 prompt tokens and on 31 greedy
+    output IDs. K1 accepted 10/19, K3 11/53 in both modes.
+    Graph measured/allowance 2/8, 4/16, 10/32 MiB, frames
+    7022/6608/6605. Cold 2047 first tokens 2.186–2.272 s,
+    warm 4096 1.371–1.457 s. No paired timing claim.
+  - `infernix-certify.exe prefill <full> --weights served --fast-path bf16-prompt-mma --kv-dtype KV --corpus eval/corpora/iqs-1/manifest.json --prefill-chunk 4096 --windows 0,4,8,12,16,20,24,28 --reference main0.ref --reference served-a.ref --out OUT`
+    for `fp8-blocked` and `int8` passed execution, 34.52 and
+    34.70 s. Python 3.11 `-B -c`, CUDA hidden, one thread,
+    `tools.quality.iqs.load_arm` with `mask.json`, exact window
+    and position comparison, `point` and per-window means.
+    28626 scored and 4134 unscored. Prior A16 controls
+    `paired-a16-1` and `a16-int8-a` took 41.24/48.88 s in
+    different windows. All compared to the same blocked
+    reference, no separate matched INT8 noise floor.
+
+  | KV, A16 → MMA | Mean KL | Clipped KL | p99.9 / max KL | Flips | Mean ΔNLL |
+  | --- | --- | --- | --- | --- | --- |
+  | blocked | .068777 → .070565 | .012284 → .012353 | 8.341/17.289 → 8.402/17.691 | 1571 → 1598 | −.004124 → −.003594 |
+  | INT8 | .068522 → .068776 | .012202 → .012162 | 8.755/17.964 → 7.966/15.994 | 1612 → 1595 | −.004011 → −.004437 |
+
+  - `floor_of(twin-a-1,mask,candidate=arm)` and `decide`
+    on blocked KV **failed** mean KL upper .199650 vs
+    .171547 budget (control also failed at .194019).
+    Upper flips .101390, p99.9 11.693, clipped .024184 and
+    ΔNLL −.001910. Mean KL higher in English reference,
+    Chinese and chat on both, also code and tools for
+    blocked and math for INT8. Chat dominated both
+    (.461773 → .475875 and .461519 → .464030). Worst
+    ΔNLL movement +.004489 German on blocked and +.005671
+    tools on INT8. Unscored KL .75910 → .74652 and
+    .72471 → .74128, flip rates 30.04 → 29.78% and
+    29.49 → 30.02%. No injected arithmetic mutation or
+    64-window qualification. Remains opt-in. Staged blobs
+    matched the reviewed route, `git diff --cached --check`
+    passed.
 
 - **Built (2026-12-19, Codex)** — `36a737996` extends
   `bench/ops/bf16_flash_next_sweep.cu` with served Nano
