@@ -203,6 +203,7 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
             // All ten jobs per column fit in one pass at K0/K1.
             source.fork_stream = decode ? stage_.transfer : nullptr;
             source.overlap_stream = !decode && n >= 512 && stage_.overlap_prefill ? stage_.transfer : nullptr;
+            source.staging_slots = source.overlap_stream ? plan_.staging_slots : std::min(32, plan_.staging_slots);
         }
         call.route_log = cache_->route_log();
         call.route_stride = cache_->route_stride();

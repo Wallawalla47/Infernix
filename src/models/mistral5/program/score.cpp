@@ -1,4 +1,5 @@
 #include "models/mistral5/program/program.h"
+#include "core/temporary_switches.h"
 
 #include "infernix/ops/argmax.h"
 #include "infernix/ops/logits_validity.h"
@@ -73,6 +74,12 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         plan.vision_window = {plan.main.offset, plan.experts.offset + plan.experts.bytes - plan.main.offset, 256};
     }
     plan.staging_slots = std::min(32, 10 * columns);
+    if (plan.generation && plan.chunk >= 512 && !trunk.expert_store && cpu_assist_requested(options) &&
+        plan.lanes == 1 && plan.drafts <= 1 && options.mistral5_weights == Mistral5Weights::Served &&
+        options.kv_cache == KvCacheStorage::Int8Group64 &&
+        temporary_switches::integer("INFERNIX_TMP_MISTRAL5_LANDING_OVERLAP", 0, 0, 2) == 2) {
+        plan.staging_slots = 64;
+    }
     plan.staging = b.add(ops::offloaded_moe::mxfp4_record_bytes(ops::offloaded_moe::kMistral5Shape) *
                          plan.staging_slots, 256, "MXFP4 staging");
     plan.ids = b.add_tensor(DType::I32, {std::max(columns, plan.context)}, 256, "tokens");
