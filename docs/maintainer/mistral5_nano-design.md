@@ -6495,6 +6495,67 @@ the code before it the cases fail (an unregistered profile).
     full-model chunk independence is unproven. Draft acceptance and
     total time need more short prompts.
 
+- **Measured (2026-12-19, Claude)** — The open items of the record
+  above, and corrections to it. Same machine and toolchain.
+  - Chunk independence, full model, served weights, both paths:
+    1,572,864 logits after 2047 and 4096 tokens are identical at
+    chunks 128, 512, 1024, 2048 and 4096. Leaving the expert cache
+    512 MiB, automatic takes 2048 and an explicit 4096 is refused.
+  - Prefix cache, both paths, BF16 KV and INT8 KV with K3: every
+    restored prompt equals its cold run, also for a next turn that
+    repeats the generated tokens as prompt (reuse ends at 193, the
+    last prompt position; only prompt state is ever stored). The
+    restart half stopped on the test's own assumption of a weight
+    change and is corrected, not yet rerun.
+  - Static checks of `mxfp4_b16.cu`: no stack access in six
+    functions, no programmatic dependent launch. The checkpoint's
+    expert scale bytes span 61 to 126 over all 29 layers, inside
+    the kernel's exact 41 to 168 (`phase1/mxfp4_spread_full.json`).
+  - Seven short prompts, K3, 127 outputs, one process an arm and
+    three repeats, the arm order reversed on every other prompt.
+    Total time against neither path:
+
+    | Prompt | Experts only | Both | Accepted drafts, neither / both |
+    | --- | --- | --- | --- |
+    | conv | +7.6% | **+8.2%** | 66 / 59 |
+    | struct | −7.3% | −8.1% | 72 / 75 |
+    | prose | +4.0% | −9.0% | 66 / 69 |
+    | chat | −4.3% | −6.0% | 61 / 60 |
+    | code | −5.7% | −8.5% | 81 / 82 |
+    | en-ref | −5.7% | −5.7% | 85 / 84 |
+    | zh | −3.8% | −9.8% | 32 / 38 |
+
+    TTFT was 19 to 39% lower with both. Summed totals 5.13 → 4.83 s
+    (−6.0%), accepted drafts 463 of 1272 → 467 of 1249. Conv loses
+    in every repeat of both sessions, so **the speed criterion fails
+    as written**. Its loss is a text with fewer accepted drafts, and
+    the seven together show no such trend.
+  - llama.cpp histories, 512 positions, mean KL from lossless and
+    top-1, every row on this build:
+
+    | Route | Mean KL | Top-1 |
+    | --- | --- | --- |
+    | llama.cpp, batched / one token at a time | .009425 / .013333 | 497 / 499 |
+    | exact weights, BF16 KV | .013040 | 501 |
+    | exact weights, INT8 KV | .013106 | 495 |
+    | served weights, INT8 KV | .035855 | 478 |
+    | served weights, BF16 KV | .037632 | 480 |
+    | served, INT8 KV, experts path | .031566 | 482 |
+    | served, INT8 KV, dense path | .033512 | 485 |
+    | served, INT8 KV, both | .027963 | 483 |
+
+    The record above left the served rows out. With both paths the
+    code window rises from .00599 to .01377, where either path alone
+    gives .0066, while the mean falls.
+  - **Cause of the gap.** The MXFP8 rounding of the dense weights.
+    It moves the mean from .013 to .036. INT8 KV moves it by .0001
+    and neither prompt path raises it. On stored weights Nano is
+    within llama.cpp's own range, with the served set it is not.
+    These weights are the ones Mistral's server runs, and §14.4's
+    28,626 positions give them a target NLL .002 lower than
+    lossless, so the distance is a difference from the stored BF16
+    model and no measured loss (SQ1 stays open).
+
 ## 10. Census (provisional, decode T = 1 unless noted) and per-op targets
 
 Floors are L1's model at the default 8-bit load. Targets are the better of the floor and the nearest kernel's measured
