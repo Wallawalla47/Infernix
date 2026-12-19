@@ -256,6 +256,24 @@ and [the R1 comparisons](mistral5_nano-design.md#144-model-level-quality). The f
 No vision, drafting or activation override on the lossless route.
 The seeded scoring diagnostic in §5 is available for both text references.
 
+For Nano's IQS-2 G1 check use the pinned Mistral vLLM checkout
+(`16916ca8d880553d3fa46e40715654c1b6d2f2c3`) with the capture from
+`tools.quality.certify`. From a Python 3.11 environment run
+
+```bash
+python -m tools.quality.shadow STORE/mistral5/conformance --artifact ART --mistral-fork CHECKOUT --out RUN/checks/shadow-mistral5.json
+```
+
+The CPU shadow verifies the source digests, extracts the publisher's
+trunk, layer, dense and latent forward methods, input reads and
+Householder expansion, and supplies the exact operations below.
+It uses the single-rank branches with separate reads and writes,
+no communication or expert overlap, and reads the stored RG16
+bytes by expert. Capture lengths through 2,048 require no index
+pruning. The check rejects longer sequences. Test the selector
+separately on either side of that boundary. Every captured FP32
+logit must match. A prefix-only run cannot qualify G1.
+
 The separate text design reference uses the same correctly rounded operations
 with explicit weight and activation choices. Its Nano KV step defaults
 to `fp8-blocked` in the CLI and offline evaluator. Split each 256-element
@@ -579,7 +597,7 @@ the artifact and the declared steps, so a reference survives rebuilds like `--lo
 - Whole blocks against an FP64 evaluation at the same rounding points, to within those points'
   roundings.
 - Reference conformance: the route's whole FP32 logits at chosen positions
-  (`infernix-certify capture`) equal, bit for bit, the publisher's transformers code evaluated in exact
+  (`infernix-certify capture`) equal, bit for bit, the publisher's model code evaluated in exact
   arithmetic with each operation rounded to its dtype (`tools/quality/shadow`). Only a comparison of every
   captured sequence stands for it: the certificate requires the result's `"complete": true`, so a partial
   `--sequences` run, or a result written before the shadow recorded its coverage, fails G1. A mismatch is localized

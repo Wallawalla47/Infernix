@@ -1,4 +1,4 @@
-"""IQS-2 G1, reference conformance: the publisher's transformers code in exact arithmetic against --lossless.
+"""IQS-2 G1, reference conformance: the publisher's model code in exact arithmetic against --lossless.
 
     python -m tools.quality.shadow CAPTURE --artifact ART --out RESULT.json [--sequences N] [--ngram-volume V]
 
@@ -9,7 +9,7 @@ publisher's model code correctly rounded to its dtype, and every logit must equa
 
 The publisher's code is pinned per architecture (docs/maintainer/lossless-route.md): Qwen3.5/3.6 on
 transformers 5.5.0 (run with that release first on PYTHONPATH), Qwen3.8-Flash-Next on main 3bb8b727, Qwen4-35B-A3B on
-main e5f7ee3.
+main e5f7ee3. For Nano use --mistral-fork with the pinned vLLM checkout.
 RESULT.json: {"passed", "detail", "rows", "elements", "mismatched_rows", "mismatched_elements", ...}, the form
 tools/quality/iqs.py's certificate reads. Exit status 0 when every logit is equal, 1 otherwise.
 """
@@ -78,6 +78,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--ngram-volume", help="Qwen4 (Qwen3.8-Flash-Next, Qwen4-35B-A3B): the artifact's n-gram "
                                                "volume (BF16 rows)")
     parser.add_argument("--threads", type=int)
+    parser.add_argument("--mistral-fork", type=Path, help="Nano: path to the pinned Mistral vLLM checkout")
     args = parser.parse_args(argv)
     if args.threads:
         torch.set_num_threads(args.threads)
@@ -97,6 +98,8 @@ def main(argv: list[str] | None = None) -> int:
     positions = [s["positions"] for s in sequences]
     log = lambda message: print(f"[{time.time() - started:7.0f} s] {message}", flush=True)
     oracle: dict = {}
+    if args.mistral_fork and model_type != "mistral_large5":
+        raise SystemExit("--mistral-fork requires a Mistral 5 artifact")
     if model_type in ("qwen3_5_text", "qwen3_5_moe_text"):
         from . import qwen3_5
         logits = qwen3_5.run(weights, tokens, positions, log)
@@ -105,6 +108,12 @@ def main(argv: list[str] | None = None) -> int:
         logits = qwen4.run(weights, tokens, positions, log, ngram_volume=args.ngram_volume)
         # distinct dev builds share a version string: the result names the modeling file that was loaded
         oracle = {"oracle_source_sha256": qwen4.source_digest(model_type)}
+    elif model_type == "mistral_large5":
+        from . import mistral5
+        if not args.mistral_fork or args.ngram_volume:
+            raise SystemExit("Nano requires --mistral-fork and no n-gram volume")
+        logits = mistral5.run(weights, tokens, positions, log, args.mistral_fork)
+        oracle = {"mistral_fork": mistral5.FORK, "oracle_source_sha256": mistral5.FILES}
     else:
         raise SystemExit(f"no shadow for {model_type!r}")
     complete = len(sequences) == len(meta["sequences"])
@@ -116,12 +125,17 @@ def main(argv: list[str] | None = None) -> int:
     # comparison of every captured sequence passes, so its JSON cannot stand for G1 (candidates RX-137).
     passed = matched and complete
     coverage = f"{len(sequences)} of {len(meta['sequences'])} sequences"
-    import transformers
+    if model_type == "mistral_large5":
+        source = "Mistral vLLM " + oracle["mistral_fork"]
+    else:
+        import transformers
+        source = "transformers " + transformers.__version__
+        oracle["transformers"] = transformers.__version__
     result = {"passed": passed, "matched": matched, "complete": complete, "sequences_compared": len(sequences),
               "sequences_captured": len(meta["sequences"]), **total, "sequences": results,
-              "transformers": transformers.__version__, **oracle, "artifact": args.artifact, "seconds": time.time() - started,
+              **oracle, "artifact": args.artifact, "seconds": time.time() - started,
               "detail": (f"{total['elements']} logits of {total['rows']} positions ({coverage}) bit-identical to the "
-                         f"publisher's code in exact arithmetic (transformers {transformers.__version__})"
+                         f"publisher's code in exact arithmetic ({source})"
                          + ("" if complete else "; a partial comparison, not a conformance result") if matched else
                          f"{total['mismatched_elements']} of {total['elements']} logits differ in "
                          f"{total['mismatched_rows']} of {total['rows']} positions ({coverage})")}
