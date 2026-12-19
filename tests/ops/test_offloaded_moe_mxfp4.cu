@@ -1007,7 +1007,7 @@ INFERNIX_OP_TEST(offloaded_moe_mxfp4) {
         std::printf("bank: %d checkpoint experts", bank.fixtures);
         for (int e = 0; e < bank.fixtures; ++e) { std::printf(" %s", bank.names[static_cast<std::size_t>(e)].c_str()); }
         std::printf(", %d random\n", static_cast<int>(bank.records.size()) - bank.fixtures);
-        for (const int columns : {1, 3, 9, 16, 40, 300}) { run(bank, columns, relu2, d_relu2, rng); }
+        for (const int columns : {1, 3, 9, 16, 40, 127, 128, 300}) { run(bank, columns, relu2, d_relu2, rng); }
         cudaFree(d_relu2);
         // The miss service takes MXFP4 banks only as Options::mxfp4 at Mistral 5's geometry, from pinned records.
         std::vector<std::uint8_t> records(moe::mxfp4_record_bytes(moe::kMistral5Shape));

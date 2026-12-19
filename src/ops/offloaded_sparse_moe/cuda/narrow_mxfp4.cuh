@@ -452,8 +452,9 @@ void launch_pass_mxfp4(const MoeDispatch& dispatch, const MoeExpertSource& sourc
     }
     Mxfp4Args args{dispatch, source, top_k, job_records, flags, base, layout.x_limbs, layout.x_emax,
                    reinterpret_cast<std::uint16_t*>(layout.h_rows), layout.job_ctas, outputs, phase};
-    static const auto minimum = temporary_switches::integer("INFERNIX_TMP_MISTRAL5_MX_INTEGER", 0, 0, 16384);
-    if (minimum && columns >= minimum && part == PassPart::Both) {
+    // The exact 16x8 tiles amortize their activation encoding
+    // at 128 columns (§9.8). Split passes keep BF16 h until down.
+    if (columns >= 128 && part == PassPart::Both) {
         nano_integer::launch(args, layout.h_emax, jobs, columns, stream);
         return;
     }
