@@ -19,7 +19,7 @@ namespace moe = ops::offloaded_moe;
 using Service = moe::CpuMissService;
 using Mode = temporary_switches::OffloadSwitches::LinkShare;
 constexpr int kJobs = 16;
-constexpr int kWorkers = 6;
+constexpr int kWorkers = 16;
 
 using ProbeRecords = std::span<const std::uint8_t* const>;
 
