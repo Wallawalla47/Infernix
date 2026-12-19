@@ -122,18 +122,22 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions
             }
         }
     }
-    // Lossless 12-bit rows for the GDP input matrices. Their reader
-    // takes both forms. The stored rows leave the device before the KV
-    // pages and expert frames are allocated.
-    if (!lossless && set != WeightSet::Default && temporary_switches::integer("INFERNIX_TMP_MISTRAL5_P12", 1, 0, 1)) {
-        for (const auto& layer : plan.layers) {
-            const auto* gdp = std::get_if<GdpBinding>(&layer.mixer);
-            if (!gdp) { continue; }
-            binder.mark_device_transient(gdp->input);
-            plan.packed_objects.push_back(gdp->input);
-            plan.packed_bytes += packed_estimate(reader.geometry(gdp->input));
-        }
+    // Lossless 12-bit rows for the GDP input matrices and the head.
+    // Their readers take both forms. The stored rows leave the device
+    // before the KV pages and expert frames are allocated.
+    const auto pack = !lossless && set != WeightSet::Default
+                          ? temporary_switches::integer("INFERNIX_TMP_MISTRAL5_P12", 2, 0, 2) : 0;
+    const auto add_packed = [&](artifact::ObjectHandle object) {
+        binder.mark_device_transient(object);
+        plan.packed_objects.push_back(object);
+        plan.packed_bytes += packed_estimate(reader.geometry(object));
+    };
+    for (const auto& layer : plan.layers) {
+        const auto* gdp = std::get_if<GdpBinding>(&layer.mixer);
+        if (pack && gdp) { add_packed(gdp->input); }
     }
+    // The screened target reads the stored rows of its candidates.
+    if (pack == 2 && !target_screen) { add_packed(plan.head); }
     plan.direct = std::move(binder).finish();
     if (draft) {
         std::vector<bool> selected(plan.direct.object_count);
@@ -182,7 +186,7 @@ TextTrunk load_trunk(const artifact::Reader& reader, TrunkPlan&& plan, DeviceCon
     }
     if (device && !plan.packed_objects.empty()) {
         if (trunk.packed.storage.bytes > plan.packed_bytes) {
-            throw artifact::ArtifactError("packed GDP matrices exceed their planned device bytes");
+            throw artifact::ArtifactError("packed matrices exceed their planned device bytes");
         }
         trunk.packed.replaced.clear();
         trunk.backing.release_transient();

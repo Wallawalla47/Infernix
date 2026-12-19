@@ -6609,8 +6609,21 @@ the code before it the cases fail (an unregistered profile).
   - CPU team, stored rows, against 8 workers: 6 workers +1.9% total on
     struct in both orders and level on conv, 12 level, 16 −1.2% on
     struct and level on conv. Six is the present default.
-  - Open: the head, whose packed form would change the last bits of
-    every logit and save another 400 MB.
+  - **Head (Built the same evening).** The vocabulary head is packed
+    too, unless `screened-lm-head` needs its stored rows. Its reader is
+    `ops::projection_fp32`'s packed form, one reduction order at every
+    width. Reproducible logits differ from earlier builds in the last
+    bits (up to 1.1e-6 in the sweep). K0 and K1 generation equals
+    scoring on four histories of 128.
+    `INFERNIX_TMP_MISTRAL5_P12=1` packs the GDP inputs alone.
+    Against that, K3, two processes a side, 7107 → 7226 frames, the
+    same tokens and accepted drafts, total time per process: conv
+    −1.9% / −1.9%, struct −2.9% / −3.7%, code −6.0% / −6.1%, zh −2.0% /
+    −2.2%, pp4096 −1.3% / −1.0%. Lower in 30 of 30 repeats.
+  - With both packed, the two prompt paths of claim `d7a48f3a4`
+    against the packed GDP arm: TTFT −24 to −40% on the chats and −39%
+    on pp4096 (1.62 → .99 s). Total −12 to −13% on code, −12% struct,
+    −11 to −12% zh, −38% pp4096, and conv **+5.1% / +7.2%** again.
 
 - **Measured (2026-12-19, Claude)** — Every weight set against the
   **exact model** (`infernix-certify reference --weights exact`,
