@@ -3612,6 +3612,17 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.12 MTP block
 
+- **Claimed (2026-12-19, Codex)** — Nano proposal head and Tekken
+  ranking, including the direct winner-only scoring route. Match
+  every ranking ID to an independent scan of the logit row including
+  BF16 ties. Keep ranking data disjoint from evaluation prompts.
+  Check the artifact's rank map and packed Q4 head, use mapped
+  IDs for MTP and retain full-vocabulary target selection. Test
+  shortlist omissions, ties, confidence cuts and invalid maps.
+  Evaluate paired acceptance, TTFT and throughput with the same
+  target, state and requests as full-head drafting. No automatic
+  selection before measurements.
+
 - **Built (2026-12-18, Codex)** — `9b3c22b21` and `540ec8e92`.
   `include/infernix/ops/{resident_moe,wide_residual}.h`,
   `src/ops/{resident_moe/resident_moe,wide_residual/wide_residual}.cu`,
