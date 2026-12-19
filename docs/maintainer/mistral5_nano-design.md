@@ -6294,6 +6294,74 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
     No injected kernel mutation. Distribution and timing gates
     remain open. Links, tables and `git diff --cached --check` passed.
 
+- **Built (2026-12-19, Codex)** — `026d54872`,
+  `b76fb7f2c`, `105d045a9`. `include/infernix/{types.h,ops/vocabulary_rejection.h}`,
+  `src/ops/{basic_sources.cmake,launcher/vocabulary_rejection.cu}`,
+  `tests/ops/{tests.cmake,test_vocabulary_rejection.cpp}`,
+  `src/models/mistral5/program/{chain,score}.cpp`,
+  `tests/models/mistral5/test_chain_real.cpp`, `docs/{cli,serving}.md`,
+  `bench/{ops/sampling_select_bench.cu,README.md}`.
+  Extend the candidate to top-k zero. Same filtering and
+  committed-prefix penalties as plain. Like vocabulary_filter,
+  256 threads × four FP32 scores each, FP64 masses. Keep
+  off-list mass separate to avoid cancellation, select a tile
+  then a token in ID order. Two kernels per unlimited row,
+  at most 32768 transient bytes shared with the sampler.
+  Raw verification reads the chosen IDs and checks reached
+  faults. Plain and reproducible retain Gumbel.
+  - Windows RTX 5090 CUDA 13.4 MSVC 14.52 Release.
+    `build_native_target.bat infernix-serve infernix_ops_sampling_test
+    infernix_sampling_select_bench infernix_mistral5_chain_real_test
+    infernix_decode_quality_gen infernix_decode_quality_judge
+    infernix-certify infernix_bench infernix` passed with C4244
+    conversions. Build stamped `windows-2026.12.15-458-gec20be832-dirty`.
+    `infernix_ops_sampling_test vocabulary_rejection` passed every
+    draw against an independent dense FP64 host CDF, 8400 IDs.
+    First column accepted/rejected/off-list corrections at
+    V=1025 K7 202/822/590 and V=262144 K1 0/24/22,
+    K3 0/24/16 and K7 0/8/6. Included permuted IDs,
+    equal and disjoint laws, removing all candidates or all
+    targets, positive infinity, zero proposal mass, 1e−9
+    temperature and a tiny off-list residual. Zero temperature
+    correctly refused. Input and workspace guards intact.
+    `infernix_ops_sampling_test vocabulary_filter` passed
+    including ties, nonfinite and nucleus cases.
+  - `INFERNIX_TEST_MISTRAL5_INDEXED=<base>/nano-screens-2.infernix
+    infernix_mistral5_chain_real_test --sampled` passed. Same K2
+    fixture as `51739a81d`, now four bounded and three
+    unlimited sampled requests, one greedy. Every prefill
+    and greedy control matched. All seven sampled responses
+    changed per proposal head. Full target replay checked
+    probabilities against the top nine, .005 min-p and .84
+    top-p as applicable, plus one untruncated case. Accepted
+    bounded and unlimited respectively, C1 full 33/83 and
+    26/62, C1 indexed 39/74 and 27/60, C8 screened indexed
+    30/64 and 27/51. Same frame counts as the previous test,
+    C8 measured graph storage 78 of 96 MiB, previously 76.
+  - `infernix_sampling_select_bench --vocabulary-rejection`,
+    warmup 20, at least 100 measurements and 500 ms.
+    One sequence, K+1 identical filtered target columns
+    between methods, T=1. Times in µs (median / minimum / p95).
+    Synthetic, excludes filtering, proposal generation and
+    final chain acceptance. Rejection slower on all eight
+    medians and tails, especially the dense case.
+
+  | Live IDs | K | Gumbel | Rejection | Δ median |
+  |---|---|---|---|---|
+  | 128 | 1 | 14.59 / 10.94 / 16.15 | 17.44 / 16.27 / 20.16 | +2.85 |
+  | 128 | 2 | 14.93 / 11.10 / 16.58 | 17.80 / 16.53 / 20.83 | +2.87 |
+  | 128 | 3 | 17.53 / 12.45 / 19.16 | 19.44 / 18.49 / 22.91 | +1.91 |
+  | 128 | 7 | 16.60 / 16.51 / 18.22 | 21.70 / 20.70 / 23.58 | +5.10 |
+  | 262144 | 1 | 14.46 / 10.64 / 17.40 | 39.48 / 39.11 / 40.63 | +25.02 |
+  | 262144 | 2 | 14.85 / 10.80 / 18.94 | 45.68 / 45.29 / 46.72 | +30.83 |
+  | 262144 | 3 | 16.12 / 11.87 / 20.46 | 55.90 / 55.52 / 56.62 | +39.78 |
+  | 262144 | 7 | 18.19 / 14.81 / 22.13 | 88.98 / 88.37 / 91.97 | +70.79 |
+
+  - No injected source mutation. No automatic selection.
+    Distribution, net speed, register use and spill checks
+    pending. Links, table widths and `git diff --cached --check`
+    passed.
+
 - **Claimed (2026-12-19, Codex)** — Real MTP verification
   for IQS teacher-forced decode. A single allowed token with
   requested logit observations is a known draw. Compare these
