@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/pdl.cuh"
+#include "core/temporary_switches.h"
 #include "ops/linear_attention/gated_delta_net/product.cuh"
 
 #include <cuda_bf16.h>
@@ -31,11 +32,12 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
 // value rows so the 24 heads can occupy more than 96 CTAs. Columns
 // remain serial. Every lane still owns four consecutive key elements.
 inline constexpr int kPromptRows = 2, kPromptColumns = 8;
-__global__ void __launch_bounds__(kWarpSize * kNumWarps, 2)
+template <int Warps>
+__global__ void __launch_bounds__(kWarpSize * Warps, 8 / Warps)
     gdp_recurrent_prompt_kernel(GdpDirectAccess access, std::int32_t width) {
     constexpr int Rows = kPromptRows, Columns = kPromptColumns;
     auto coord = access.coordinates();
-    coord.dv_base = (blockIdx.z * kNumWarps + threadIdx.y) * Rows;
+    coord.dv_base = (blockIdx.z * Warps + threadIdx.y) * Rows;
     pdl::enter_streaming();
     __align__(16) float state[Rows][kQkPerLane];
 #pragma unroll
@@ -427,9 +429,15 @@ void gated_delta_product(const Tensor& q, const Tensor& k, const Tensor& v, cons
                                       scale};
     const dim3 block(kWarpSize, gdp::kNumWarps, 1);
     if (heads == kGdpHeads && tokens >= gdp::kPromptColumns) {
-        constexpr int tiles = kGdpValueDim / (gdp::kNumWarps * gdp::kPromptRows);
-        const dim3 grid(static_cast<unsigned>(heads), 1, tiles);
-        CUDA_CHECK(pdl::launch_consumer({grid, block, 0, stream}, gdp::gdp_recurrent_prompt_kernel, access, tokens));
+        static const bool wide = temporary_switches::integer("INFERNIX_TMP_MISTRAL5_GDP_WIDE_BLOCK", 0, 0, 1);
+        const auto prompt = [&]<int Warps>() {
+            constexpr int tiles = kGdpValueDim / (Warps * gdp::kPromptRows);
+            const dim3 grid(static_cast<unsigned>(heads), 1, tiles);
+            CUDA_CHECK(pdl::launch_consumer({grid, dim3(kWarpSize, Warps), 0, stream},
+                                           gdp::gdp_recurrent_prompt_kernel<Warps>, access, tokens));
+        };
+        if (wide) { prompt.template operator()<8>(); }
+        else { prompt.template operator()<4>(); }
         return;
     }
     const dim3 grid(static_cast<unsigned>(heads), 1, static_cast<unsigned>(gdp::kGdpStateTiles));

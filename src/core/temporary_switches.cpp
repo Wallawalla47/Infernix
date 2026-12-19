@@ -26,6 +26,8 @@ struct Registration {
 constexpr Registration kSwitches[] = {
     // §9.12 stage 1: hold draft variants at the same expert capacity.
     {"INFERNIX_TMP_MISTRAL5_DRAFT_FRAMES", Scope::Mistral5, Kind::Value, "2026-12-19"},
+    {"INFERNIX_TMP_MISTRAL5_GDP_WIDE_BLOCK", Scope::Mistral5, Kind::Value, "2026-12-19"},
+    {"INFERNIX_TMP_MISTRAL5_MX_TILES", Scope::Mistral5, Kind::Value, "2026-12-19"},
     // Groupwise Q4/Q5/Q6 sliced-K kernels (ops/linear/common/sliced_k_route.cpp): a forced <rows>x<stages>
     // shape of the one-wave pipelined kernel. Same bits.
     {"INFERNIX_TMP_GW_SHAPE", Scope::Qwen3_5, Kind::Value, "2026-10-25"},
