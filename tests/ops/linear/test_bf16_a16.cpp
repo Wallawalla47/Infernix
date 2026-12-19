@@ -544,6 +544,11 @@ struct Geometry {
 };
 
 constexpr std::array kNewGeometries{
+    // Nano served GDP parent and output, latent down and up.
+    Geometry{18432, 3072, {8, 16, 32, 64, 256, 512, 4096, 16384}},
+    Geometry{3072, 1536, {8, 16, 128, 256, 1024, 4096, 16384}},
+    Geometry{768, 3072, {8, 16, 64, 128, 256, 512, 1024, 4096, 8192, 16384}},
+    Geometry{3072, 768, {8, 16, 64, 128, 256, 2048, 4096, 16384}},
     Geometry{48, 2560, {1, 8, 12, 16, 128}},
     Geometry{96, 2560, {1, 4, 16, 128, 512}},
     Geometry{1664, 2560, {1, 16, 48, 64, 96, 128, 512}},
