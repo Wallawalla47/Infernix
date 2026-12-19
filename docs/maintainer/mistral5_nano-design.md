@@ -821,10 +821,43 @@ Sizes [M + E]:
   | `served` | 5.59 GB | 1.61 GB | 7.20 GB |
   | `exact` | 6.77 GB | 1.61 GB | 8.38 GB |
 
-**Activation permissions (Uses).** The converter also derives each scaled tensor's `AllowA8` Use from the checkpoint's
-`quantization` block (`qformat_act` E4M3, `qscheme_act` BLOCK 1×32, `qdynamic_act`, `use_ue8m0_for_qscales`). The
-routed experts get MXFP8 activations, as the reference serves them. `--reference` applies exactly these declared steps
-(§14.3). Every other tensor is `A16Only`.
+**Activation permissions (Uses).** The converter derives each scaled projection's `AllowA8` Use from the checkpoint's
+`quantization` block (`qformat_act` E4M3, `qscheme_act` BLOCK 1×32, `qdynamic_act`, `use_ue8m0_for_qscales`).
+The recipe gives the routed text banks `AllowA4` for the explicit D5 prompt trial. This permission includes MXFP8.
+The design reference still uses MXFP8 expert inputs by default (§14.3). A bank declaring only `AllowA8` is sufficient
+for that reference and native A8, insufficient for A4. Every other tensor is `A16Only`.
+
+- **Built (2026-12-19, Codex)** — `dc95cfe25` (D5 claim
+  `9b5022d07`). `tools/convert/{mistral5,verify_mistral5}.py`
+  and `tests/convert/test_mistral5_convert.py`. Record permission
+  for the explicit W4A4 trial on every text expert bank.
+  Count the permitted banks separately in verification.
+  No change to the MXFP4 import or MTP activation policies.
+  - Windows i9-13900K, Python 3.11.15, CUDA hidden, OMP,
+    MKL and OpenBLAS one thread, pytest plugin autoload off.
+    `python -B -m py_compile` on the three files passed.
+    `python -B -m pytest -p no:cacheprovider -q
+    tests/convert/test_mistral5_convert.py --tb=short`
+    first 18 passed, 36 failed in the restricted temporary
+    directory (WinError 5 on the writer's hard-link test).
+    Same commands with normal temporary file access passed,
+    54/54 in 8.35 s. Includes checking every tiny expert
+    Use, altered bank data, retained component checks, bad
+    load forms and changed head inputs. No additional fault
+    injections. Existing artifacts untouched. Full text
+    rebuild and GPU execution still pending.
+  - §9.8 assembler gate passed on the same host with release
+    CUDA 13.4 `ptxas -arch=sm_120a -v expert-k64-1.ptx
+    -o expert-k64-1.cubin`. Minimal PTX 8.8 global-load,
+    `kind::mxf4.block_scale.scale_vec::2X.m16n8k64` E2M1
+    × E2M1 with UE8M0, store. 18 registers, zero spills.
+    Python 3.11 `-B -` independent packing check against
+    ceil(log2(peak/6)) over 32640 finite BF16 magnitudes
+    and scalar dot over 2000 seeded K64 pairs passed.
+    Replacing >64 by ≥64 changed 253 scales. Swapping K32
+    groups changed 998/1000 first-row sums. GPU outputs require
+    a separate check. Links, tables and
+    `git diff --cached --check` passed.
 
 ### 6.2 Converter (`tools/convert/mistral5.py`, recipe `mistral5_nano`)
 
