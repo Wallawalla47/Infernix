@@ -3866,6 +3866,54 @@ the code before it the cases fail (an unregistered profile).
   fixed and free histories, recording token changes, regret,
   time and expert frames. No automatic use before the gates.
 
+- **Built (2026-12-19, Codex)** — `553189cfb`, claim `9b3cb2aa5`.
+  `src/models/mistral5/{load/trunk.{h,cpp},program/{program.h,score.cpp,generation.cpp,lanes.cpp,chain.cpp}}`,
+  `src/runtime/{contract/option_table.cpp,engine/mistral5_instance.cpp}`,
+  `tests/models/mistral5/test_chain_real.cpp`, `docs/{cli,serving}.md`.
+  Explicit `--fast-path screened-lm-head` binds the stored full
+  vocabulary Q2 plane. The candidate selects the projection outside
+  the captured trunk per compact batch. One ineligible row keeps
+  the entire call on full logits. Candidate marked request-variant.
+  - RTX 5090, Windows Release MSVC 14.52, CUDA 13.
+    `build_native_target.bat infernix infernix-serve infernix-certify infernix_bench infernix_cli_options_test infernix_serve_options_test infernix_option_matrix_test infernix_mistral5_chain_real_test infernix_decode_quality_gen infernix_decode_quality_judge`
+    passed with C4244 conversions. Ran the first three tests by
+    name without arguments, all passed including matrix golden.
+    `INFERNIX_TEST_MISTRAL5_INDEXED=<base>/nano-screens-2.infernix infernix_mistral5_chain_real_test --target`
+    passed. Plan charged 226,492,416 bytes for the plane. Mutations
+    disabling fast paths, disabling screens, selecting scoring and
+    duplicating the candidate all refused. No kernel fault injection.
+    Served and Default, INT8, K0 and K1. First prefill token and
+    complete observed histories matched controls (32 × 262144
+    logits), sampled and penalty outputs matched, both depths
+    agreed. On the Python merge prompt no disagreements with full
+    greedy on the candidate history, mean and worst regret zero in
+    each of four runs of 32. General mask mixtures not exercised.
+  - Under `.local/nemochonk/codex-score-1218/target-greedy-1`,
+    Python 3.11 `tools.bench.mistral5_drafting.prompts()` to
+    `prompts.txt` with one `<<<END>>>` line per record.
+    `infernix_decode_quality_gen ../nano-screens-2.infernix prompts.txt <arm>-k<K>.txt 8 512 128 prompts kv=int8 debug {plain|mtp drafts=1} [path=screened-lm-head]`.
+    ABBA by process (base1, trial1, trial2, base2) for each depth.
+    Served A16 C1, 89–228 prompt tokens. `Get-FileHash` identical
+    for all eight files (1,024 generated tokens each). Every K1
+    run accepted 408/602, with six plain steps. Seconds below
+    exclude model load. Rates pool 2 × 1,016 decode tokens over
+    both repeats. No separate TTFT measurement here.
+
+  | K | Head | Frames | Wall s | Prefill s | Decode s | Decode tok/s |
+  |---|---|---|---|---|---|---|
+  | 0 | Full | 7333 | 11.047 / 11.001 | 3.294 / 3.244 | 7.630 / 7.631 | 133.15 |
+  | 0 | Screen | 7265 | 10.396 / 10.337 | 3.338 / 3.308 | 6.938 / 6.914 | 146.70 |
+  | 1 | Full | 6933 | 10.015 / 9.956 | 3.434 / 3.395 | 6.447 / 6.426 | 157.85 |
+  | 1 | Screen | 6866 | 9.740 / 9.648 | 3.464 / 3.460 | 6.151 / 6.061 | 166.39 |
+
+  - Pairing by repeat at K0 then K1, screen wall time fell
+    5.90/6.04% and 2.75/3.10%, decode fell 9.07/9.41%
+    and 4.60/5.67%. Prefill worsened 1.32/1.96% and
+    .87/1.92%. Equal outputs here cannot establish a general
+    recall bound. No automatic selection, full qualification
+    and absolute lossless comparisons open. Links, table widths
+    and `git diff --cached --check` passed.
+
 - **Built (2026-12-18, Codex)** — `c8fe0ac0f`, claim `f377e4898`.
   `include/infernix/ops/linear.h`, `src/ops/linear/{linear.cpp,mxfp8/mxfp8_dispatch.{h,cpp}}`,
   `tests/ops/linear/test_mxfp8_a16.cpp`. Reuse the registered MXFP8
