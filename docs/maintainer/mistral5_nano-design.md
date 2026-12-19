@@ -1473,6 +1473,41 @@ lower the hit rate.
     No end-to-end or quality approval. Keep A8 experimental.
     Local links, tables, `git diff --cached --check` passed.
 
+- **Built (2026-12-19, Codex)** — `64f4468a2` connects the
+  two A8 Ops (`1aba53dfa`, `c0a315713`) to Nano. Explicit
+  `--a8-activations` uses the checkpoint scale planes and one
+  E4M3 input term per 32 values on sparse-MQA and shared and
+  dense FFN products with MXFP8 weights. Routed MXFP4 experts
+  use the same activation codec at both boundaries. With exact
+  BF16 weights only the expert bank uses it. Require AllowA8
+  Uses. Exclude CPU compute on misses, give prefix images and
+  the EngineHost model distinct keys, leave MTP weights alone.
+  No automatic A8 or automatic speculation on this profile.
+  - `src/models/mistral5/{load/{ffn,projection,sparse_mqa,trunk}.{h,cpp},
+    execution/{ffn.h,ffn.cpp,projection.h,sparse_mqa.h,sparse_mqa.cpp,trunk.cpp},
+    program/cpu_assist.cpp}`, `src/runtime/{contract/option_table.cpp,
+    engine/{mistral5_instance.cpp,model_shelf.h,model_shelf.cpp}}`,
+    `include/infernix/types.h`, `tests/fixtures/option_matrix.golden.txt`,
+    `tests/models/mistral5/test_{host_real,pair_real,prefill_real,sparse_mqa}.cpp`,
+    `docs/{cli,serving}.md`, `apps/cli/options.cpp`,
+    `src/serve/serve_options.cpp`, `bench/inference/infernix_bench_support.cpp`.
+  - Windows RTX 5090 CUDA 13.4 MSVC, §9.0 build above plus
+    §11 rebuild as in `de5fc5c33` after help edits.
+    `infernix_option_matrix_test` matched. Host command §5.1
+    with M1 passed, test temperature now a float, no C4244.
+    `--reproducible`, simultaneous A16 and lossless mutations
+    with A8 all refused. Switching from A16 to A8 changed the
+    scores and forced a fresh binding (1.569 s). Same scores
+    with chunk 3 or 8 and shelf hit 0.018 s. Back to A16
+    restored the original scores on a cold load (1.576 s).
+    Seven-token generation cold/hit 2.301/0.742 s. Precision,
+    placement and release regressions passed. §9.8 records the
+    unrelated fixture branch failure and fix. Full quality,
+    graph and timing checks follow separately. CLI help,
+    sparse and pair tests not built in this window. No automatic
+    performance or quality qualification. Local links, tables
+    and `git diff --cached --check` passed.
+
 | Route class | Candidates (existing kernels instantiated at the new shapes, default tiles) | Measured |
 |---|---|---|
 | Decode/verify dense, 1-16 columns | Q8 three-stage / stream GEMV (A16); MXFP8 W8A16 GEMV; MXFP8 W8A8 and Q8 one-limb A8 GEMVs (O4's second reading); `bf16_p12` (`--weights exact`) | op time; error against FP64 |
