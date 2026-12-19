@@ -6696,6 +6696,14 @@ Tests taken from bugs other engines found on related Ops:
 
 ### 14.4 Model-level quality
 
+- **Claimed (2026-12-19, Codex)** — Nano scoring noise twin for IQS.
+  Extend the existing seeded rounding to the Nano-only GDP, residual,
+  index, latent and expert operations. Check seed-zero exact oracles,
+  attribution, thinning, repeatability and a paired design-reference
+  capture on the same history. Retain all quantizer rules and the
+  earlier O3 rejection. This measures sensitivity and grants no gate
+  exception.
+
 - **Claimed (2026-12-18, Codex)** — O3/D4(b) weight decision.
   Predeclared criterion before the matched trial. Use the existing
   8-bit mean KL ceiling, 0.00136 nats, on the upper 97.5% bootstrap
