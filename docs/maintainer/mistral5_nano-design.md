@@ -1751,6 +1751,12 @@ walk, and the chunked prefill. Files: `src/ops/linear_attention/gated_delta_net`
   - The chunked prefill for long T (§9.1).
   - The Linux stack and register allowlists (checked on Windows only).
 
+- **Claimed (2026-12-19, Codex)** — The §16.9 trace measured
+  156 ms in direct GDP at 4096. Compare one and two value
+  rows per warp against four at Nano's 24 heads. Keep each
+  lane's FMA and shuffle order. Check state and output bits,
+  direct oracle, replay and graph timings before promotion.
+
 **Built (2026-12-18, Claude): the replay records, tree walk and fold** (`gated_delta_product_replay_record`, its tree
 form, and `gdn_replay_fold`'s GDP geometry).
 - **Records.** `GdnReplayRecordSpec` gains `steps` (1 for GDN). A column records each step's key and value and the
@@ -7172,6 +7178,23 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
   pages, and reached versus rejected packed BF16 failures. Keep
   the draft KV pool BF16 and qualify against plain generation with
   the same target format.
+
+- **Built (2026-12-19, Codex)** — `87d9de1ba` supplies a
+  per-column device failure plane for packed BF16 verification,
+  checks the reached prefix on commit, and admits the remaining
+  five target formats. Draft KV stays BF16.
+  `include/infernix/ops/kv_cache_append.h`,
+  `src/ops/kv_cache/append/{kv_cache_append.cpp,launch.h,bf16p_launch.cu}`,
+  `src/models/mistral5/{execution/sparse_mqa.{h,cpp},program/{program.h,score.cpp,generation.cpp,transactions.h,chain.cpp}}`,
+  `src/runtime/engine/mistral5_instance.cpp`, `docs/{cli,serving}.md`,
+  `tests/ops/test_kv_cache_bf16p.cpp`,
+  `tests/models/mistral5/{test_chain_real.cpp,tests.cmake}`.
+  Windows RTX 5090 MSVC CUDA 13.4.92. §16.9's
+  `build_native_target.bat infernix_bench infernix_bench_support_test infernix_bf16_flash_next_sweep`
+  compiled the implementation. `git diff --cached --check`
+  passed. Added failure and rollback cases. Dedicated test
+  builds, mutations and runs still due. The INT8 benchmark
+  cannot verify the other codecs.
 
 - **Claimed (2026-12-18, Codex)** — Share the host prefix
   tier's existing RAM pressure controller with Nano. Support
