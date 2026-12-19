@@ -138,7 +138,8 @@ void graph_test(const char* path, const char* corpus) {
     opts.expert_state_off = true; // graph comparison starts cold
     const bool blocked = std::getenv("INFERNIX_TEST_MISTRAL5_BLOCKED") != nullptr;
     opts.kv_cache = blocked ? KvCacheStorage::Fp8Blocked : KvCacheStorage::Int8Group64;
-    if (blocked) { opts.prefill_chunk = 4096; }
+    const bool deep = std::getenv("INFERNIX_TEST_MISTRAL5_K3") != nullptr;
+    if (blocked || deep) { opts.prefill_chunk = 4096; }
     opts.kv_capacity = KvCapacityPolicy::automatic();
     opts.context_cache.enabled = false;
     opts.a8_activations = std::getenv("INFERNIX_TEST_MISTRAL5_A8") != nullptr;
@@ -182,12 +183,13 @@ void graph_test(const char* path, const char* corpus) {
     std::vector<std::uint32_t> reference[2];
     std::vector<TokenId> expected;
     unsigned long long gold_drafts = 0, gold_accepted = 0;
-    for (int mode = 0; mode < 4; ++mode) {
+    for (int mode = 0; mode < (deep ? 6 : 4); ++mode) {
         const bool draft = mode >= 2;
         opts.use_cuda_graph = (mode & 1) != 0;
         if (draft) {
             opts.speculative.backend = SpeculativeBackend::Mtp;
-            opts.speculative.draft_tokens = 1;
+            opts.speculative.draft_tokens = mode >= 4 ? 3 : 1;
+            if (mode >= 4) { opts.speculative.proposal_head = ProposalHead::Optimized; }
         }
         const auto plan = Engine::plan(opts);
         Engine engine(opts);
@@ -230,7 +232,7 @@ void graph_test(const char* path, const char* corpus) {
             throw std::runtime_error("graph or MTP changed the sparse continuation");
         }
         const auto& s = run.speculative;
-        if (mode == 2) {
+        if (draft && !opts.use_cuda_graph) {
             gold_drafts = s.drafted_tokens;
             gold_accepted = s.accepted_tokens;
         }
@@ -239,7 +241,8 @@ void graph_test(const char* path, const char* corpus) {
         }
         std::printf("sparse continuation accepted %llu/%llu\n", gold_accepted, gold_drafts);
     }
-    std::puts("PASS eager and graph dense/sparse logits, greedy IDs and K1 acceptance");
+    std::printf("PASS eager and graph dense/sparse logits, greedy IDs and %s acceptance\n",
+                deep ? "K1 and K3" : "K1");
 }
 
 void test(const char* path, const char* corpus) {

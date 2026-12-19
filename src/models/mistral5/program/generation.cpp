@@ -207,7 +207,7 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
             source.landing_slots = landing_slots;
             source.tail_skip_rank = decode ? plan_.tail_skip_rank : 0;
             // All ten jobs per column fit in one pass at K0/K1.
-            source.fork_stream = decode ? stage_.transfer : nullptr;
+            source.fork_stream = decode && plan_.drafts <= 1 ? stage_.transfer : nullptr;
             source.overlap_stream = borrowed.data ? stage_.transfer : nullptr;
             source.staging_base = static_cast<std::uint8_t*>(staging.data);
             source.staging_slots = borrowed.data ? static_cast<int>(staging.bytes / source.frame_stride)

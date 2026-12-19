@@ -91,9 +91,9 @@ void Program::start_expert_history(const EngineOptions& o, std::string identity,
         if (load.state) { eo::expert_cache::continue_ranking(*load.state, order); }
     }
     if (cpu_assist_requested(o)) { start_cpu_assist(o, identity); }
-    // Full-bank served K0/K1: the GPU can execute resident jobs
-    // while the other stream stages and computes just the misses.
-    if (cpu_ && !tier && plan_.lanes == 1 && plan_.drafts <= 1 &&
+    // Full-bank prompts have the same staging geometry at every
+    // draft depth. Decode uses this stream only for one-pass jobs.
+    if (cpu_ && !tier && plan_.lanes == 1 && (plan_.drafts <= 1 || plan_.chunk >= 512) &&
         o.mistral5_weights == Mistral5Weights::Served && o.kv_cache == KvCacheStorage::Int8Group64) {
         stage_.start();
         for (auto& source : sources_) {
