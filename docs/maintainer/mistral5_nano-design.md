@@ -5464,6 +5464,43 @@ Tests taken from bugs other engines found on related Ops:
   Latent and combined projection controls remain open.
   Table widths, links and `git diff --cached --check` passed.
 
+- **Built (2026-12-19, Codex)** — Matched controls follow-up,
+  `f4cf7cf68` selector, §11 staging build (`10162b907`, served
+  fallback pending, staging switch unset). RTX 5090 Windows MSVC
+  CUDA 13.4. Same full `infernix-certify prefill` commands and
+  `tools.quality.iqs` analysis as `gdp-a`, switch changed to
+  `up` and output `up-a`, 396.76 s. Passed input and finiteness
+  checks. 28626 scored, 4134 excluded.
+  - Latent up alone mean KL .078286 (upper .217940), p99.9
+    8.3335, max 15.1576, clipped .014560, 1826 flips
+    (6.379%, upper 11.430%), mean ΔNLL +.003163 (upper
+    +.014092). Mean KL/flips by domain .007248/170, .006630/174,
+    .008409/202, .028658/316, .004698/65, .011901/80,
+    .515903/815, .001480/4. **GDP is not the only sensitive
+    projection.** No additive attribution. Down and aggregate
+    projection controls pending.
+  - Ordinary served weights with INT8 KV. Same input and
+    references, no selector, omit `--lossless --design`, add
+    `--kv-dtype int8 --prefill-chunk 4096 --out a16-int8-a`.
+    48.88 s. Mean KL .068522 (upper .193686), p99.9 8.75456,
+    max 17.9638, clipped .012202, 1612 flips (5.631%, upper
+    10.264%), mean ΔNLL −.004011 (upper −.002290). Domain
+    means/flips .004819/129, .004590/166, .006554/182,
+    .021284/276, .003853/53, .008778/62, .461519/743,
+    .001005/1. All eight ΔNLL means negative. Still large KL.
+    Mixes activation, reduction and KV changes. Not O3 evidence.
+  - Python NumPy CSV and binary `served-a.ref` probe on whole
+    windows including unscored positions. In chat, 509/506/473
+    rows above 1 nat for GDP/combined/up. KL correlations .688
+    GDP vs combined, .618 up vs combined. Among the combined
+    outliers the reference chose ID 34 (`[THINK]` per Tekken)
+    60 times, 77 of 813 in the tool window. Mean reference target
+    NLL in those rows 8.44/10.51. This does not establish cause.
+    No scoring mask or criterion changes. No new code or injected
+    source mutation. Links, tables and `git diff --cached --check`
+    passed. Reference alignment, activation and KV isolation,
+    matched-engine and full-corpus checks remain necessary.
+
 - **Built (2026-12-18, Codex)** — `49fdbfb6a` after `98cf252fd`.
   In `tools/quality/iqs.py`, `tests/quality/test_iqs.py` and
   `docs/maintainer/model-quality.md`, require the same identified
