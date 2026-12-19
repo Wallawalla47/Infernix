@@ -2809,6 +2809,27 @@ the code before it the cases fail (an unregistered profile).
     control. Local links, tables and `git diff --cached --check`
     passed.
 
+- **Built (2026-12-19, Codex)** — `a80315a65` lands the
+  128-column minimum measured in `020539117`. Removed the
+  control from `src/core/temporary_switches.cpp` and
+  `src/ops/offloaded_sparse_moe/cuda/{nvfp4_pass.cu,
+  narrow_mxfp4.cuh}`. Added 127 and 128 to
+  `tests/ops/test_offloaded_moe_mxfp4.cu`.
+  - Windows RTX 5090 MSVC Release CUDA 13.4,
+    `build_native_target.bat infernix-serve infernix-certify
+    infernix_bench infernix_bench_support_test
+    infernix_ops_offloaded_moe_test infernix_mistral5_prefill_real_test
+    infernix_mistral5_chain_real_test infernix_mistral5_logits_real_test
+    infernix_mistral5_pair_real_test infernix_ops_sampling_test`
+    passed. Same fixture pair and `infernix_ops_offloaded_moe_test
+    offloaded_moe_mxfp4` as above, without the integer override.
+    Passed including both new widths. A16 exact, MXFP8 control
+    worst relative L2 .00183239. No new fault injections.
+    No precision relaxation or dependence on frame placement.
+    The next §11 measurements use this build, with a separate
+    transfer policy trial. Links, tables and
+    `git diff --cached --check` passed.
+
 - **Claimed (2026-12-19, Codex)** — D5 prompt-only W4A4
   experts. Check native K64 MXFP4 × MXFP4, two UE8M0 scales
   per operand, with the release assembler. If supported, add
