@@ -256,8 +256,11 @@ struct MoeFetchChannel {
 /// storage layouts §9), or an MXFP4 bank (mxfp4_expert_rg16_v1, both formats MXFP4_E2M1_G32_E8M0: Mistral 5's ungated
 /// experts at kMistral5Shape, the up then the down matrix as 272-byte units; no row bytes; `relu2` its activation table,
 /// docs/maintainer/mistral5_nano-design.md §9.8). gate_up_format == NVFP4_MUL selects the NVFP4 record and its
-/// routes. These banks run exact A16 arithmetic on every column count, so their outputs depend on
-/// neither placement nor batch.
+/// routes. The exact A16 route is independent of placement and column count.
+/// For MXFP4, WideA16::kA8 selects MXFP8 activations at every width. Groups of 32 use
+/// mxfp8_activation with FlushToZero. Each matrix accumulates native scaled E4M3
+/// products in FP32 by ascending K32, rounding to BF16. Apply the routed clamped ReLU²
+/// table to the rounded up output before encoding h. No CPU channel on this route.
 struct MoeGgmlBank {
     QType gate_up_format       = QType::NVFP4_MUL;
     QType down_format          = QType::NVFP4_MUL;

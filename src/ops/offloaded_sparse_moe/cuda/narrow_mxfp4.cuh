@@ -1,6 +1,6 @@
 // Mistral 5's MXFP4 expert banks (mxfp4_expert_rg16_v1; docs/maintainer/mistral5_nano-design.md §9.8) on the GPU,
 // included by nvfp4_pass.cu after the row-pair kernels, whose A16 encoding, h rows and per-job h counts they share.
-// Every job of a call takes these kernels at every column count (an MXFP4 bank has no wide route yet). The arithmetic
+// Every A16 job takes these kernels at every column count. The arithmetic
 // is ops/mxfp4/mxfp4_exact.h, so every output equals the CPU engine's (cpu/mxfp4_expert.h) bit for bit.
 //
 // - The call's x is encoded once (mxfp4_prepare_kernel) into the workspace's x rows as A16Act blocks with its column
@@ -444,11 +444,20 @@ void launch_prepare_mxfp4(const Tensor& x, int max_jobs, const moe::wide::Expert
     check_launch("MXFP4 prepare");
 }
 
+// MXFP8 inputs use a separate grouped product on the same record.
+#include "ops/offloaded_sparse_moe/cuda/mxfp4_a8.cuh"
+
 // One pass: an up CTA per kMxfp4UpGroups row groups and a down CTA per row group of each job.
 void launch_pass_mxfp4(const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,
                        const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
                        const moe::wide::ExpertsWorkspace& layout, bf16* outputs, cudaStream_t stream, PassPhase phase,
                        PassPart part, int columns) {
+    if (source.wide_a16 == moe::WideA16::kA8) {
+        nano_a8::launch({dispatch, source, job_records, layout.x_limbs,
+                         layout.x_limbs + static_cast<std::size_t>(columns) * nano_a8::kX, layout.h_rows,
+                         outputs, base, top_k, phase}, jobs, columns, stream, part);
+        return;
+    }
     Mxfp4Args args{dispatch, source, top_k, job_records, flags, base, layout.x_limbs, layout.x_emax,
                    reinterpret_cast<std::uint16_t*>(layout.h_rows), layout.job_ctas, outputs, phase};
     // A split call's down launch is serialized behind its up pass (an event wait), so it needs no wait.

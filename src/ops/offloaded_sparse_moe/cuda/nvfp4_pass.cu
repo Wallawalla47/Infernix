@@ -5,6 +5,9 @@
 #include "core/temporary_switches.h"
 #include "ops/mxfp4/mxfp4_exact.h"
 #include "ops/offloaded_sparse_moe/cuda/pass_common.cuh"
+#include "ops/common/mma.cuh"
+
+#include <cuda_fp8.h>
 
 namespace infernix::ops::moe_nvfp4 {
 

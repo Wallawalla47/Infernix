@@ -224,6 +224,11 @@ Offsets offsets(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t en
     const ResidualTerms terms = activation == ExpertActivation::kA16 ? residual_terms(wide_a16) : ResidualTerms{};
     if (wide_a16 == WideA16::kLossless) {
         o.lossless = take(lossless_experts_bytes(shape, max_jobs, entries, columns));
+    } else if (shape == kMistral5Shape && wide_a16 == WideA16::kA8) {
+        // One encoded x per token (separate exponent plane) and
+        // one h per routed entry (exponents at the end of the row).
+        o.x_limbs = take(t * (shape.hidden + shape.hidden / 32));
+        o.h_rows = take(e * (shape.intermediate + shape.intermediate / 32));
     } else if (b16) {
         // The BF16 prompt route reads x as given; its only plane is every entry's BF16 h. Smaller than kExact's
         // layout (x limbs, limb-sized h rows, exponents) at every call, so a capacity sized for kExact covers it.
@@ -686,6 +691,9 @@ ExpertsWorkspace carve_experts_workspace(void* base, const ExpertShape& shape, s
     w.pass_tiles  = reinterpret_cast<std::int32_t*>(p + o.pass_tiles);
     if (wide_a16 == WideA16::kLossless) {
         w.lossless = reinterpret_cast<std::uint8_t*>(p + o.lossless);
+    } else if (shape == kMistral5Shape && wide_a16 == WideA16::kA8) {
+        w.x_limbs = reinterpret_cast<std::uint8_t*>(p + o.x_limbs);
+        w.h_rows = reinterpret_cast<std::uint8_t*>(p + o.h_rows);
     } else if (wide_a16 == WideA16::kBf16) {
         w.h_rows = reinterpret_cast<std::uint8_t*>(p + o.h_rows);
     } else if (activation == ExpertActivation::kA16 && residual_terms(wide_a16).x != 0) {
