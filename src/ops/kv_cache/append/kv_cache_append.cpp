@@ -212,7 +212,8 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
 }
 
 void kv_cache_append_batch(const Tensor& k, const Tensor& v, const Tensor& positions,
-                           const Tensor& table_rows, PagedKVBatchLayerView cache, cudaStream_t stream) {
+                           const Tensor& table_rows, PagedKVBatchLayerView cache, cudaStream_t stream,
+                           const Tensor& column_failures) {
     if (k.dtype != DType::BF16 || v.dtype != DType::BF16 || positions.dtype != DType::I32 ||
         table_rows.dtype != DType::I32) {
         throw std::invalid_argument("kv_cache_append_batch: k/v must be BF16, positions and rows I32");
@@ -232,6 +233,16 @@ void kv_cache_append_batch(const Tensor& k, const Tensor& v, const Tensor& posit
     if (cache.head_dim != kFullHeadDim || cache.num_kv_heads != kv_heads || cache.block_tables.dtype != DType::I32 ||
         cache.block_tables.data == nullptr) {
         throw std::invalid_argument("kv_cache_append_batch: invalid cache geometry or storage");
+    }
+    if (column_failures.data) {
+        if (cache.storage != KvCacheStorage::Bf16Packed || cache.unpackable || column_failures.dtype != DType::I32) {
+            throw std::invalid_argument("kv_cache_append_batch: packed column flags replace the sequence flags");
+        }
+        require_shape(column_failures, tokens, batch, 1, 1, kAppendOp, "packed column flags");
+        require_contiguous_nonnull(column_failures, kAppendOp, "packed column flags");
+        detail::kv_cache_append_bf16p_batch_launch(k, v, positions, Tensor{}, table_rows, cache, stream,
+                                                    static_cast<std::int32_t*>(column_failures.data));
+        return;
     }
     if (kv_storage_has_exact_window(cache.storage)) {
         if (cache.window.present() &&

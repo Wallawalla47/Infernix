@@ -98,9 +98,15 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
  * storage included. With a vector-quantized storage's exact window, each sequence's window slots
  * (row cache.window.slots[b]) are written as kv_cache_append writes them. Every row is chosen on the
  * device, so a captured call serves any assignment of sequences to rows.
+ *
+ * During BF16 packed verification the caller can supply a disjoint contiguous device I32
+ * [T,B] column_failures instead of cache.unpackable. Clear it before the first layer.
+ * Any head at (t,b) with an unpackable K or V sets column_failures[t,b] to 1. Successful
+ * rows leave it unchanged, so the caller can check just the reached columns across layers.
  */
 void kv_cache_append_batch(const Tensor& k, const Tensor& v, const Tensor& positions,
-                           const Tensor& table_rows, PagedKVBatchLayerView cache, cudaStream_t stream);
+                           const Tensor& table_rows, PagedKVBatchLayerView cache, cudaStream_t stream,
+                           const Tensor& column_failures = {});
 
 /**
  * Append device-selected BF16 prefixes to batched paged growing-cache storage.

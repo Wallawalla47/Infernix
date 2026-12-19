@@ -209,11 +209,8 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
             if (spec.draft_tokens > m::kMaxDrafts ||
                 (spec.proposal_head != ProposalHead::Auto && spec.proposal_head != ProposalHead::Full &&
                  spec.proposal_head != ProposalHead::Optimized) ||
-                std::any_of(spec.draft_tree_nodes.begin(), spec.draft_tree_nodes.end(), [](auto n) { return n != 0; }) ||
-                (o.kv_cache != KvCacheStorage::BFloat16 && o.kv_cache != KvCacheStorage::Fp8E4M3Row256 &&
-                 o.kv_cache != KvCacheStorage::Fp8Blocked && o.kv_cache != KvCacheStorage::Int8Group64)) {
-                throw std::invalid_argument("Mistral 5 MTP requires 1-7 drafts, full or indexed head, no tree, "
-                                            "and bf16, fp8, fp8-blocked or int8 KV");
+                std::any_of(spec.draft_tree_nodes.begin(), spec.draft_tree_nodes.end(), [](auto n) { return n != 0; })) {
+                throw std::invalid_argument("Mistral 5 MTP requires 1-7 drafts, full or indexed head and no tree");
             }
             if (!spec.draft_tokens || spec.draft_tokens_auto) {
                 const auto depth = single_draft ? 1U : 3U;

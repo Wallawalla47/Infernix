@@ -21,9 +21,10 @@ checkpoint-scaled projections and routed experts, including decode.
 Expert misses run on the GPU. Use explicit MTP to draft in this
 mode. Automatic head and depth selection were calibrated at A16.
 With a bundled MTP component, `--spec mtp --draft-tokens 1` enables
-experimental chain verification for one to eight lanes with BF16, INT8
-or FP8 KV. Nano also accepts `--kv-dtype fp8-blocked`, with four
-power-of-two scales per unrotated trunk K/V pair. The drafter
+experimental chain verification for one to eight lanes. The target
+accepts `bf16`, `bf16p`, `int8`, `fp8`, `nvfp4`, `k8v4`, `vq2`, `k4v2`
+and `fp8-blocked`. The last format uses four power-of-two scales
+per unrotated trunk K/V pair. The drafter
 retains its own BF16 profile. For artifacts with a Q4 proposal head,
 `--spec mtp --lm-head-draft` restricts the greedy draft to the
 artifact's shortlisted token IDs. The target keeps the full vocabulary.

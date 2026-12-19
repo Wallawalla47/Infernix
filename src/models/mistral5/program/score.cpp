@@ -108,6 +108,9 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         plan.counts = b.add_tensor(DType::I32, {vocab, lanes}, 256, "generated token counts");
         plan.masks = b.add_tensor(DType::I32, {(vocab + 31) / 32, lanes}, 256, "legal tokens");
         plan.nonfinite = b.add_tensor(DType::I32, {lanes}, 256, "non-finite flags");
+        if (plan.drafts && plan.state.flag_bytes) {
+            plan.packed_failures = b.add_tensor(DType::I32, {outputs}, 256, "verification KV failures");
+        }
         if (plan.dynamic_ablation) {
             plan.cut_switch = b.add_tensor(DType::U8, {lanes}, 256, "active cut by lane");
             plan.readout = b.add_tensor(DType::BF16, {kWidth, static_cast<int>(trunk.layers.size())},

@@ -27,7 +27,8 @@ void kv_cache_append_bf16p_launch(const Tensor& k, const Tensor& v, const Tensor
 
 void kv_cache_append_bf16p_batch_launch(const Tensor& k, const Tensor& v, const Tensor& positions,
                                         const Tensor& valid_columns, const Tensor& table_rows,
-                                        PagedKVBatchLayerView cache, cudaStream_t stream);
+                                        PagedKVBatchLayerView cache, cudaStream_t stream,
+                                        std::int32_t* column_failures = nullptr);
 
 void kv_cache_append_k8v4_batch_launch(const Tensor& k, const Tensor& v, const Tensor& positions,
                                        const Tensor& valid_columns, const Tensor& table_rows,

@@ -274,6 +274,43 @@ std::vector<std::uint16_t> make_rows(int heads, int tokens, std::uint32_t seed, 
     return out;
 }
 
+// A packed verification append reports the compact column that failed, even
+// when the physical table row differs. Reuse the mask across two layers.
+void verify_columns(int heads, int batch) {
+    constexpr int width = 8;
+    const int n = width * batch;
+    Cache packed(KvCacheStorage::Bf16Packed, heads, 2, 5, 88);
+    auto cache = packed.batch();
+    cache.unpackable = nullptr;
+    const std::vector<int> lanes{4, 0, 2};
+    std::vector<int> positions(n), expected(n, 0);
+    for (int i = 0; i < n; ++i) { positions[i] = 61 + i % width; }
+    const auto ld = to_device(lanes), pd = to_device(positions), fd = to_device(expected);
+    const Tensor rows(ld.p, DType::I32, {batch}), pos(pd.p, DType::I32, {width, batch});
+    const Tensor flags(fd.p, DType::I32, {width, batch});
+    for (int layer = 0; layer < 2; ++layer) {
+        std::vector<std::uint16_t> k(n * heads * kD, 0x3f80U), v = k;
+        for (int b = 0; b < batch; ++b) {
+            const int t = b * width + (layer ? 7 - b : b);
+            for (int h = 0; h < heads; ++h) {
+                const int start = (t * heads + h) * kD;
+                auto* row = (layer ? k : v).data() + start;
+                // Six outliers still fit. The seventh cannot be encoded.
+                std::fill_n(row, h == heads - 1 || b == 1 ? 7 : 6, std::uint16_t{0x5080});
+                if (window_of(row).escapes > kEscapes) { expected[t] = 1; }
+            }
+        }
+        const auto kd = to_device(k), vd = to_device(v);
+        const Tensor keys(kd.p, DType::BF16, {kD, heads, width, batch});
+        const Tensor values(vd.p, DType::BF16, {kD, heads, width, batch});
+        ops::kv_cache_append_batch(keys, values, pos, rows, cache, nullptr, flags);
+        cuda_synchronize();
+        check(from_device<int>(fd, n) == expected, "packed verification fault columns and layer union");
+    }
+    check(std::all_of(packed.flags, packed.flags + packed.rows, [](int f) { return !f; }),
+          "tentative columns changed sequence flags");
+}
+
 void run_codec(int heads) {
     const int tokens = 64 + 7;
     const auto k = make_rows(heads, tokens, 11, true), v = make_rows(heads, tokens, 12, true);
@@ -613,6 +650,9 @@ INFERNIX_OP_TEST(kv_cache_bf16p) {
         run_codec(4);
         run_codec(2);
         run_codec(1);
+        verify_columns(1, 1);
+        verify_columns(1, 3);
+        verify_columns(4, 3);
         run_attention(24, 4, execution);
         run_attention(16, 2, execution);
         run_attention(32, 2, execution);

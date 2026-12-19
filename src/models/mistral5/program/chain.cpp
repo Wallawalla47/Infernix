@@ -344,12 +344,23 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts
     CUDA_CHECK(cudaMemcpyAsync(result.tokens_.data(), out.data, out.bytes(), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaMemcpyAsync(result.licensed_.data(), licensed.data, licensed.bytes(), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaMemcpyAsync(bad.data(), faults.data, faults.bytes(), cudaMemcpyDeviceToHost, stream));
+    std::array<int, kMaxVerifyColumns> unpackable;
+    if (flags_) {
+        CUDA_CHECK(cudaMemcpyAsync(unpackable.data(), plan_.packed_failures.bind(backing_).data,
+                                   columns * sizeof(int), cudaMemcpyDeviceToHost, stream));
+    }
     sync();
     for (int b = 0; b < batch; ++b) {
         if (result.licensed_[b] < 1 || result.licensed_[b] > width) {
             throw std::logic_error("bad MTP acceptance count");
         }
-        if (bad[b] || runtime::testing::take_nonfinite_fault()) {
+        // Replayed history and forced control tokens use the ordinary
+        // lane flag before the compact verification call.
+        if (flags_ && (static_cast<const int*>(flags_->data())[slots[b]] ||
+                       reached_unpackable(unpackable, b, width, result.licensed_[b]))) {
+            static_cast<int*>(flags_->data())[slots[b]] = 1;
+            result.failures_[b] = runtime::PendingRowFailure::UnpackableKv;
+        } else if (bad[b] || runtime::testing::take_nonfinite_fault()) {
             result.failures_[b] = runtime::PendingRowFailure::NonFiniteLogits;
         } else if (const auto& l = lane(rows[b]); !l.options.constraint.empty()) {
             const auto start = l.tokens.size() - l.prompt;

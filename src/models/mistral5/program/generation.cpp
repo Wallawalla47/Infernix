@@ -226,6 +226,11 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
     }
     GdnReplayRecords records;
     if (verify) {
+        if (flags_) {
+            auto& failed = call.sparse.packed_failures;
+            failed = plan_.packed_failures.bind(backing_).slice(0, 0, n).view({width, batch});
+            CUDA_CHECK(cudaMemsetAsync(failed.data, 0, failed.bytes(), stream));
+        }
         records = records_.narrowed(width, plan_.lanes);
         call.source_slots = selectors;
         call.records = &records;

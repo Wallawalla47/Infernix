@@ -1,6 +1,7 @@
 // A chain is a different physical execution of the same sampled requests.
 // Compare to the public plain route, including across a page boundary.
 #include "infernix/engine.h"
+#include "models/mistral5/program/transactions.h"
 #include "runtime/contract/execution.h"
 
 #include <algorithm>
@@ -245,16 +246,52 @@ void automatic_depth(EngineOptions options, const std::vector<Trial>& cases, boo
 
 // The nine-page pool fills with one crossing row and seven one-page
 // rows. A ninth request needs two pages as the earlier rows retire.
+void check_packed_failures() {
+    using namespace models::mistral5;
+    for (int width = 2; width <= kMaxDrafts + 1; ++width) {
+        for (int bad = 0; bad < width * 3; ++bad) {
+            std::array<int, kMaxVerifyColumns> faults{};
+            faults[bad] = 1;
+            for (int row = 0; row < 3; ++row) {
+                for (int kept = 0; kept < width; ++kept) {
+                    const bool visible = bad / width == row && bad % width <= kept;
+                    check(reached_unpackable(faults, row, width, kept + 1) == visible,
+                          "packed fault in wrong lane or outside accepted prefix");
+                }
+            }
+        }
+    }
+}
+
 void concurrent_chain(EngineOptions options, KvCacheStorage storage, unsigned depth) {
     const auto head = options.speculative.proposal_head;
     options.speculative = {};
     options.kv_cache = storage;
     options.max_concurrency = 1;
     options.prefill_chunk = 128;
+    const bool window = storage == KvCacheStorage::Vq2 || storage == KvCacheStorage::Q4KeyVq2Value;
+    if (window) { options.max_context = 1152; }
+    Trial wrap;
+    std::vector<ConstrainedDraw> reference;
     std::vector<Trial> jobs;
     {
         Engine plain(options);
         const auto text = plain.tokenize_text("Paris is the capital of France. The capital of Italy is Rome. ");
+        if (window) {
+            // The first non-sink slot (64) wraps at position 1088.
+            // Force improbable continuations across it and observe
+            // all logits, including those after rejected writes.
+            for (int j = 0; j < 1084; ++j) { wrap.input.push_back(text[j % text.size()]); }
+            auto& r = wrap.request;
+            r.output.raw = true;
+            r.stop.include_model_defaults = false;
+            r.execution.requested_output_tokens = 14;
+            r.execution.sampling.temperature = 0.0F;
+            r.execution.constraint.capture_logits = true;
+            for (int j = 0; j < 14; ++j) { r.execution.constraint.steps.push_back({1200 + j * 881}); }
+            reference = plain.generate(plain.prepare_tokens(wrap.input), r).constrained_draws;
+            check(reference.size() == 14, "missing plain wrap history");
+        }
         for (int i = 0; i < 9; ++i) {
             Trial t;
             const int n = i == 0 ? 60 : i == 8 ? 67 : i + 5;
@@ -283,14 +320,14 @@ void concurrent_chain(EngineOptions options, KvCacheStorage storage, unsigned de
     options.speculative.proposal_head = head;
     options.speculative.draft_tokens = depth;
     const auto full = Engine::plan(options);
-    options.kv_capacity = KvCapacityPolicy::explicit_capacity(513);
+    options.kv_capacity = KvCapacityPolicy::explicit_capacity(window ? 1152 : 513);
     if (storage == KvCacheStorage::Fp8E4M3Row256) {
         const auto room = full.vram.headroom_bytes + full.vram.left_bytes + full.vram.expert_cache_bytes.value_or(0);
         constexpr auto allowance = 1536ULL << 20;
         if (room > allowance) { options.vram_headroom_bytes = room - allowance; }
     }
     const auto plan = Engine::plan(options);
-    check(full.fits && plan.fits && plan.vram.kv_tokens == 576, "shared MTP pool");
+    check(full.fits && plan.fits && plan.vram.kv_tokens == (window ? 1152 : 576), "shared MTP pool");
     Engine engine(options);
     const auto memory = engine.memory_summary();
     check(engine.options().use_cuda_graph == options.use_cuda_graph &&
@@ -354,6 +391,16 @@ void concurrent_chain(EngineOptions options, KvCacheStorage storage, unsigned de
     check(survivor.wait().generated_token_ids == jobs[3].plain, "MTP cancellation damaged sibling");
     check(submit(jobs[4]).wait().generated_token_ids == jobs[4].plain, "MTP slot reuse after cancellation");
     check(!engine.runtime_stats().device_main_kv_occupied_pages, "MTP pages leaked");
+    if (window) {
+        const auto probe = submit(wrap).wait();
+        check(probe.constrained_draws.size() == reference.size() &&
+              probe.speculative.drafted_tokens > probe.speculative.accepted_tokens, "wrap missing rejections");
+        for (std::size_t i = 0; i < reference.size(); ++i) {
+            check(reference[i].logits.size() == 262144 && reference[i].logits == probe.constrained_draws[i].logits,
+                  "VQ wrap or rejected tail changed logits");
+        }
+        std::printf("PASS window wrap K%u 14 x 262144 logits\n", depth);
+    }
 }
 
 void target_trial(const char* path, Mistral5Weights weights) {
@@ -388,7 +435,7 @@ void target_trial(const char* path, Mistral5Weights weights) {
     greedy.output.raw = true;
     greedy.stop.include_model_defaults = false;
     greedy.execution.requested_output_tokens = 32;
-    greedy.execution.sampling.temperature = 0;
+    greedy.execution.sampling.temperature = 0.0F;
     std::array<RequestOptions, 2> exact{greedy, greedy};
     exact[0].execution.sampling.temperature = .8F;
     exact[0].execution.sampling.seed = 1199;
@@ -790,6 +837,26 @@ int main(int argc, char** argv) {
     const auto* path = std::getenv(indexed ? "INFERNIX_TEST_MISTRAL5_INDEXED" : "INFERNIX_TEST_MISTRAL5_FULL");
     if (!path || !*path) { return 77; }
     try {
+        if (argc == 3 && std::string_view(argv[1]) == "--kv") {
+            EngineOptions opts;
+            opts.artifact_path = path;
+            opts.max_context = 128;
+            opts.expert_state_off = true;
+            opts.kv_capacity = KvCapacityPolicy::automatic();
+            opts.context_cache.enabled = false;
+            opts.use_cuda_graph = false;
+            opts.fast_paths = false;
+            const std::string_view codec(argv[2]);
+            using K = KvCacheStorage;
+            if (codec == "bf16p") { check_packed_failures(); concurrent_chain(opts, K::Bf16Packed, 4); }
+            else if (codec == "nvfp4") { concurrent_chain(opts, K::Nvfp4Group16, 2); }
+            else if (codec == "k8v4") { concurrent_chain(opts, K::Fp8KeyNvfp4Value, 3); }
+            else if (codec == "vq2") { concurrent_chain(opts, K::Vq2, 7); }
+            else if (codec == "k4v2") { concurrent_chain(opts, K::Q4KeyVq2Value, 3); }
+            else { return 2; }
+            std::printf("PASS chain vs plain %s\n", argv[2]);
+            return 0;
+        }
         if (sampled) {
             sampled_trial(path);
             return 0;

@@ -42,6 +42,7 @@ struct SparseMqaCall {
     Tensor index_slots;
     Tensor blocked_slots;
     int max_context = 0;
+    Tensor packed_failures; // BF16 packed verification only, I32 [width,batch] across trunk layers
 };
 
 [[nodiscard]] std::size_t sparse_mqa_workspace_bytes(const SparseMqaOperands& p, int max_columns,

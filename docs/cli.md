@@ -129,8 +129,9 @@ This stores unrotated K and V in E4M3FN with four FP32 power-of-two
 scales per token. Explicit `bf16` keeps both K and V in BF16 for the
 reference. The ordinary `fp8` codec is a separate format.
 
-For the bundled MTP component, try `--spec mtp --draft-tokens 1` with
-BF16, INT8, FP8 or FP8-blocked KV. The experimental chain supports one to eight
+For the bundled MTP component, try `--spec mtp --draft-tokens 1`.
+All nine Nano KV formats apply to the target. The draft cache stays
+in BF16. The experimental chain supports one to eight
 lanes with one to seven drafts. With an artifact converted with
 `--proposal`, add `--lm-head-draft` to use the indexed Q4 proposal
 head. The confidence cut then uses probabilities over just the

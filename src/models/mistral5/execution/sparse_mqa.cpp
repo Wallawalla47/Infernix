@@ -188,9 +188,9 @@ void mixer(const SparseMqaOperands& p, int n, int context, KvCacheStorage storag
                     PagedKVBatchLayerView target{.k_pages = kv.k_pages, .v_pages = kv.v_pages,
                         .k_scale_pages = kv.k_scale_pages, .v_scale_pages = kv.v_scale_pages,
                         .block_tables = batch.block_tables, .head_dim = 256, .num_kv_heads = 1,
-                        .storage = storage, .unpackable = kv.unpackable};
+                        .storage = storage, .unpackable = call.packed_failures.data ? nullptr : kv.unpackable};
                     ops::kv_cache_append_batch(append.k, append.v, batch.positions.view({batch.width, batch.batch}),
-                                               batch.table_rows, target, stream);
+                                               batch.table_rows, target, stream, call.packed_failures);
                 }
                 // The prompt MMA kernel rounds differently from the
                 // fixed-split verification kernel. Preserve the latter's
@@ -198,9 +198,12 @@ void mixer(const SparseMqaOperands& p, int n, int context, KvCacheStorage storag
                 constexpr int tile = 16;
                 if (p.policy == ops::LinearPolicy::A16ColumnInvariant && n > tile && batch.batch > 1) {
                     // Compact verification must stay on the same
-                    // reduction too. Slice only between whole rows
-                    // after appending every row to its own pages.
-                    if (vq || batch.width > tile) { throw std::invalid_argument("unsupported MQA verification tile"); }
+                    // reduction too. Slice only between whole rows.
+                    // VQ appends inside attention. Rejected columns
+                    // cannot evict a visible recent key and future
+                    // positions are overwritten before the next read.
+                    static_assert(tile <= kKVWindowInlineWidth);
+                    if (batch.width > tile) { throw std::invalid_argument("unsupported MQA verification tile"); }
                     const int rows = tile / batch.width;
                     for (int i = 0; i < batch.batch; i += rows) {
                         auto part = batch;
@@ -209,9 +212,15 @@ void mixer(const SparseMqaOperands& p, int n, int context, KvCacheStorage storag
                         part.table_rows = batch.table_rows.slice(0, i, part.batch);
                         part.positions = batch.positions.slice(0, start, count);
                         auto dst = a.slice(2, start, count);
+                        auto layer = cache.layer;
+                        ops::QsaAppend rows_kv{};
+                        if (vq) {
+                            layer.kv.window.slots = kv.window.slots.slice(0, i, part.batch);
+                            rows_kv = {append.k.slice(3, i, part.batch), append.v.slice(3, i, part.batch)};
+                        }
                         ops::qsa_mqa_attention(query.slice(2, start, count), ids.slice(1, start, count),
-                                               counts.slice(0, start, count), cache.layer, part, temp.data,
-                                               bytes, dst, stream, nullptr);
+                                               counts.slice(0, start, count), layer, part, temp.data,
+                                               bytes, dst, stream, vq ? &rows_kv : nullptr);
                     }
                 } else if (p.policy == ops::LinearPolicy::A16ColumnInvariant && n > tile) {
                     for (int first = 0; first < n; first += tile) {

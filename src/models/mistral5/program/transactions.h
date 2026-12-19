@@ -15,6 +15,7 @@
 #include <array>
 #include <functional>
 #include <optional>
+#include <span>
 #include <utility>
 
 namespace infernix::models::mistral5 {
@@ -23,6 +24,15 @@ class Program;
 constexpr int kMaxLanes = 8;
 constexpr int kMaxDrafts = 7;
 constexpr int kMaxVerifyColumns = kMaxLanes * (kMaxDrafts + 1);
+
+// The first licensed output consumes the anchor. Each further output
+// consumed one accepted proposal. A rejected suffix will be overwritten.
+inline bool reached_unpackable(std::span<const int> failures, int row, int width, int licensed) noexcept {
+    for (const int f : failures.subspan(row * width, licensed)) {
+        if (f) { return true; }
+    }
+    return false;
+}
 
 struct SequenceHandle {
     const Program* owner = nullptr;
