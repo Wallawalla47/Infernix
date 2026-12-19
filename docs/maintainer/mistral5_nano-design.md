@@ -859,6 +859,28 @@ for that reference and native A8, insufficient for A4. Every other tensor is `A1
     a separate check. Links, tables and
     `git diff --cached --check` passed.
 
+- **Built (2026-12-19, Codex)** — Full-size check of
+  `dc95cfe25`, same files as above. Windows i9-13900K
+  Python 3.11.15, CUDA hidden, OMP and MKL 6, OpenBLAS 1.
+  `python -B -m tools.convert --model <checkpoint> --recipe
+  mistral5_nano --components text,mtp,vision --device cpu
+  --rebuild-component text=<full> --out nano-a4-1.infernix`
+  passed. 198.8 s reported. 904 rebuilt objects (28 MXFP4
+  banks, 848 BF16, 28 FP32), readback of retained objects
+  passed. Two files, 62353999104 B.
+  - `python -B -m tools.convert.verify_mistral5 --model
+    <checkpoint> --artifact nano-a4-1.infernix --report
+    nano-a4-1-verification.json` passed in 151.4 s. Exact
+    words on 1346 direct tensors and every bank, all 28
+    expert Uses permit MXFP4. 104 MXFP8 scale planes, 218
+    canonical Q8 Uses, 322 as stored, 1037 A16 MTP Uses.
+    1035 draft matrices, largest relative L2 .0088 Q8
+    and .366 Q2. No unconverted inputs. Inherited MTP
+    encoding version is null on this original artifact.
+    Rebuild MTP with a version record for the §9.12 trial.
+    No faults injected or arithmetic acceptance here.
+    Local links, tables and `git diff --cached --check` passed.
+
 ### 6.2 Converter (`tools/convert/mistral5.py`, recipe `mistral5_nano`)
 
 - **Built (2026-12-19, Codex)** — `5ec26b9ac`,
