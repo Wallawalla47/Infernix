@@ -5817,6 +5817,17 @@ Tests taken from bugs other engines found on related Ops:
       batched prompts. No served scale handling in this slice,
       full-trunk quality, MTP, vision, template or timing approval.
 
+- **Claimed (2026-12-19, Codex)** — Extend the O17 llama.cpp
+  check to the complete text trunk on the pinned BF16 conversion.
+  Account for all 40 blocks and the original checkpoint's per-group
+  scales. This converter drops the scaled BF16 matrices' scale
+  metadata, so compare that artifact to **exact weights**. Check
+  all vocabulary bytes, routed weights and GDP order before
+  interpreting logits. Start with the same frozen IQS English,
+  Chinese, code and chat histories through both engines. Report
+  batch and singleton top-1 changes, KL and target ΔNLL. Keep
+  the converter and comparator separate from product inference.
+
 - **Built (2026-12-18, Codex)** — Full-depth blocked-reference
   pilot for `aafe0c8da` using `apps/perplexity/main.cpp` on
   `08de01cc9` (proposal trial in this binary unused by scoring).
