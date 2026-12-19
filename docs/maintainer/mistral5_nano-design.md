@@ -7680,7 +7680,7 @@ Tests taken from bugs other engines found on related Ops:
 | `--refresh` splice | Preview re-publication | re-published objects spliced | Reuse | refresh test on a changed object | Pending |
 | `.conversion.json` report | yes | as other families | Reuse | conversion test | Report and retained method checks passed (§6.2) |
 | MTP block, re-quantized for drafting | yes | starting forms `q8_g32_fp16` projections and `q2_g64_fp16` experts (`grouped_mse` over the exact MXFP4 values), written at conversion; formats as recipe parameters for the trial; source bytes not stored | Build recipe rows on `_flash_next_drafter` | conversion test; independent decode oracles; pre-upload trial (§9.12) | Starting forms verified on the checkpoint (§6.2). Format trial pending |
-| Proposal head and `proposal/token_ids` | yes | Q4 head over 131,072 tekken tokens from a tekken frequency ranking | Instantiate `add_official_proposal`; Build the tekken ranking | proposal test; `head_screen` | Tekken training counts built (§9.12). Tiny mapped Q4 and corrupted ID checks passed (§6.2). Full run pending |
+| Proposal head and `proposal/token_ids` | yes | Q4 head over 131,072 tekken tokens from a tekken frequency ranking | Instantiate `add_official_proposal`; Build the tekken ranking | proposal test; `head_screen` | All 131072 Q4 rows, scales and IDs verified on the full artifact (§6.2), paired drafting passed (§9.12) |
 | 2-bit head screens | yes | `screen/output_head` and `screen/proposal_head` written at conversion | Instantiate `--screen-heads` at H 3,072 | screen test; `screened-lm-head` qualification | Both stored, verified on a tiny artifact (§6.2). Execution and qualification pending |
 | Vision tower | yes | BF16, bit-exact, vision component | Build mapping | vision golden against R1 | All 276 tensors verified (§6.2). Projector comparison outside target (§9.10), image parity pending |
 | `.cpu-rates` sidecar | yes (CPU miss service) | measured once, reused | Instantiate | real test | CPU team and saved-rate reuse tested (§9.8). Other hosts pending |
@@ -7729,7 +7729,7 @@ Tests taken from bugs other engines found on related Ops:
 | `--host-context-mib`, `--ssd-context-*` | yes | as `qwen4` | Reuse | prefix tests | Host budget and SSD tests in §13. Further pressure tests pending |
 | `--cache-host-state`, `--device-snapshot-slots`, `--cache-tool-hold-secs` | Qwen3.5-only today | refused (the new Program follows Inkling 2's prefix cache, D2) | N/A | refusal | Pending |
 | `--embedding-host` | always on for offloaded experts | – | Reuse | – | Pending |
-| EngineHost model shelf | yes, keyed by weight set | as other families | Instantiate | `engine_host` | Pending |
+| EngineHost model shelf | yes, keyed by weight set | as other families | Instantiate | `engine_host` | Full and partial-tier handovers, scoring, generation, precision changes and release passed (§5.1). Concurrent starts and multimodal handovers open |
 
 ### 16.4 Vision
 
@@ -7749,8 +7749,8 @@ Tests taken from bugs other engines found on related Ops:
 | `--lossless` | yes (`exact` only) | correctly rounded; bits fixed | Build exact kernels | `lossless`, `lossless_generation` | Full text split and forced generation passed (§6.1). Final qualification open |
 | `--reference` | yes, every weight set | lossless plus declared steps | Build | `lossless` | Full design scoring used for O3. Fork comparisons and open quality gates in §14.4 |
 | `--reference-experts mxfp8\|bf16` | with `--reference` | `mxfp8`: the Blackwell expert arithmetic (default); `bf16`: the Hopper arithmetic R1 runs (§14.3) | Build | the R1-SB and R1-S8 rows (`bf16`); the R1-BW oracle (`mxfp8`) | Both arithmetic profiles implemented. See R1 and IQS findings in §14.4 |
-| `--a16-activations` | yes | 16 bits wherever the default quantizes | Build per §9.0 | KLD; real test | Pending |
-| `--a8-activations` | yes (the checkpoint specifies A8) | 8-bit routes | Build per §9.0 | `a8`; KLD | Pending |
+| `--a16-activations` | yes | 16 bits wherever the default quantizes | Build per §9.0 | KLD; real test | Default A16, explicit restore tested on slice (§9.0). Full A16 controls and quality gaps in §14.4 |
+| `--a8-activations` | yes (the checkpoint specifies A8) | 8-bit routes | Build per §9.0 | `a8`; KLD | Opt-in MXFP8 on checkpoint-scaled projections and routed experts, GPU misses. Faster long prefill, slower decode and higher mean KL on the screen (§§9.0, 14.4). No default promotion |
 | `--expert-a4-activations` | if the MXFP4 wrapper passes ptxas | W4A4 prompt experts | Build | KLD; real test | Pending |
 | `--q8-weights` (Inkling's opt-in) | superseded by `--weights` | refused with a message naming `--weights` | N/A | refusal | Refused by option matrix (§14.1) |
 | `--fast-path` / `--no-fast-path` | yes | registry rows at hidden 3,072 | Instantiate | `fast_paths` CPU test | Pending |
@@ -7768,7 +7768,7 @@ Tests taken from bugs other engines found on related Ops:
 | `mtp-rows` | yes | rows identity | Instantiate | rows identity, timing | Pending |
 | MTP trees | yes (engine has them on Qwen3.5) | greedy identity | Build | tree greedy identity | Pending |
 | N-gram copies, `--ngram-tree-nodes` | yes | as other families | Reuse | `ngram_tree` | Pending |
-| Proposal head, 2-bit screens, `--lm-head-draft` | yes, stored in the artifact | low-bit by default | Instantiate at 3,072 | `head_screen` | Pending |
+| Proposal head, 2-bit screens, `--lm-head-draft` | yes, stored in the artifact | low-bit by default | Instantiate at 3,072 | `head_screen` | Indexed Q4 explicit and automatic K1 checked (§9.12). Screen qualification pending |
 | MTP drafting weights (Q8 projections and Q2 experts to start) | yes | the fastest end to end in the pre-upload trial; a smaller form wins within noise | Instantiate the Q8 GEMVs and Q2 expert kernels at the MTP shapes (ReLU², latent 768/4096), and the trial's other candidate kernels (NVFP4 and Q4 linear, Q4 and MXFP4 experts) | Stage 1 acceptance and Stage 2 tok/s (§9.12), equality and distribution checks (§12) | Q8/Q2 full-model trial passed. Format sweep pending (§9.12) |
 | `--spec auto` | MTP | picks MTP | Instantiate | – | Automatic K1 in the measured INT8 profile, plain elsewhere (§6.1) |
 | DFlash, DFlash2, DSpark, DSpine | no drafter published (searched 2026-12-17) | refused until one is released; then a `--draft-model` companion | N/A now (input; O10) | refusal | Pending |
