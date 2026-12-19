@@ -9171,7 +9171,7 @@ Tests taken from bugs other engines found on related Ops:
 | Recipe `mistral5_nano` | one artifact (D3) | converter writes the checkpoint's bytes, UE8M0 scales, MXFP4 records, Uses | Build | conversion + artifact contract tests; real conversion | Text, MTP and vision converted and independently verified (§6.2). Remaining resources tracked below |
 | MXFP4 import and record codec | yes | exact; refuses out-of-range exponents and row spreads | Built 2026-12-17: `mxfp4_e2m1_g32_e8m0` + `mxfp4_expert_rg16_v1` (Python codec, C++ geometry and registry, docs) | `tests/artifact/test_mxfp4_expert.py`, `test_reader.cpp`; the checkpoint census (every expert's scales; layer 5 round trip) | Codec **passed**. Import enforces the live spread limit of 90 (`test_mistral5_experts.py`), all 28 real banks verified (§6.2) |
 | Load-time codec, `--weights default` | yes (explicit D4) | canonical versioned codecs (`q8_g32_canonical_v1`, MXFP8 stored-scale), scale and code planes bit-identical to the Python encoders; bounded per-object staging; Info disclosure | Device encoders built (§6.3). Integrate with `q8_weights` | edge fixtures; artifact-wide digest; peak-memory, failure-retry and cancellation gates (§6.3); log line; `--plan` | Both CUDA encoders passed Op and sampled checkpoint checks (§6.3). Explicit Q8 works but failed O3 (§14.4). Artifact-wide digest and failure gates open |
-| `--rebuild-component mtp=` | for the MTP format trial | cross-format rebuild with regenerated metadata; trunk, embedding and head digests unchanged | Build | cross-format rebuild; same-format `--refresh`; refusal on a changed shared input or Use | Tiny cross-format rebuild, retained bindings, digests and refusal tests passed (§6.2). Full trial pending |
+| `--rebuild-component mtp=` | for the MTP format trial | cross-format rebuild with regenerated metadata; trunk, embedding and head digests unchanged | Build | cross-format rebuild; same-format `--refresh`; refusal on a changed shared input or Use | Small cross-format and refusal tests passed (§6.2). Full BF16/MXFP4 MTP rebuild and retained digests verified (§9.12). Format choice open |
 | `--weights served` | yes | MXFP8 on scaled tensors, BF16 elsewhere; disclosure | Build | same tests | Implicit for ordinary and reference runs after O3. Plan, full generation and scoring passed (§6.1). Fork drift remains (§14.4) |
 | `--weights exact` | yes | stored bytes bound; no conversion | Build | binding test; `--plan` | Full scoring with zero conversions and lossless split vs forced generation passed (§6.1). Full qualification pending |
 | `--lossless` with `--weights default` or `served` | refused | error naming `--weights exact` | Build | refusal test | Passed both refusals and accepted exact (§6.1) |
@@ -9179,7 +9179,7 @@ Tests taken from bugs other engines found on related Ops:
 | `.conversion.json` report | yes | as other families | Reuse | conversion test | Report and retained method checks passed (§6.2) |
 | MTP block, re-quantized for drafting | yes | starting forms `q8_g32_fp16` projections and `q2_g64_fp16` experts (`grouped_mse` over the exact MXFP4 values), written at conversion; formats as recipe parameters for the trial; source bytes not stored | Build recipe rows on `_flash_next_drafter` | conversion test; independent decode oracles; pre-upload trial (§9.12) | Starting forms verified on the checkpoint (§6.2). Format trial pending |
 | Proposal head and `proposal/token_ids` | yes | Q4 head over 131,072 tekken tokens from a tekken frequency ranking | Instantiate `add_official_proposal`; Build the tekken ranking | proposal test; `head_screen` | All 131072 Q4 rows, scales and IDs verified on the full artifact (§6.2), paired drafting passed (§9.12) |
-| 2-bit head screens | yes | `screen/output_head` and `screen/proposal_head` written at conversion | Instantiate `--screen-heads` at H 3,072 | screen test; `screened-lm-head` qualification | Both stored, verified on a tiny artifact (§6.2). Execution and qualification pending |
+| 2-bit head screens | yes | `screen/output_head` and `screen/proposal_head` written at conversion | Instantiate `--screen-heads` at H 3,072 | screen test; `screened-lm-head` qualification | Both stored and verified on tiny and full artifacts. Proposal screen, synthetic target kernels and paired trials in §§9.9, 9.12. Target qualification open |
 | Vision tower | yes | BF16, bit-exact, vision component | Build mapping | vision golden against R1 | All 276 tensors verified (§6.2). Projector comparison outside target (§9.10), image parity pending |
 | `.cpu-rates` sidecar | yes (CPU miss service) | measured once, reused | Instantiate | real test | CPU team and saved-rate reuse tested (§9.8). Other hosts pending |
 | `.expert-state` warm start | yes | warm start restores the cache | Instantiate | warm-start real test | State restore, cold and calibrated paths tested (§9.8). See seed and startup costs there |
@@ -9249,11 +9249,11 @@ Tests taken from bugs other engines found on related Ops:
 | `--reference-experts mxfp8\|bf16` | with `--reference` | `mxfp8`: the Blackwell expert arithmetic (default); `bf16`: the Hopper arithmetic R1 runs (§14.3) | Build | the R1-SB and R1-S8 rows (`bf16`); the R1-BW oracle (`mxfp8`) | Both arithmetic profiles implemented. See R1 and IQS findings in §14.4 |
 | `--a16-activations` | yes | 16 bits wherever the default quantizes | Build per §9.0 | KLD; real test | Default A16, explicit restore tested on slice (§9.0). Full A16 controls and quality gaps in §14.4 |
 | `--a8-activations` | yes (the checkpoint specifies A8) | 8-bit routes | Build per §9.0 | `a8`; KLD | Opt-in MXFP8 on checkpoint-scaled projections and routed experts, GPU misses. Faster long prefill, slower decode and higher mean KL on the screen (§§9.0, 14.4). No default promotion |
-| `--expert-a4-activations` | if the MXFP4 wrapper passes ptxas | W4A4 prompt experts | Build | KLD; real test | Pending |
+| `--expert-a4-activations` | if the MXFP4 wrapper passes ptxas | W4A4 prompt experts | Build | KLD; real test | Explicit prompt path built. Op and eager/captured full-model checks passed (§9.8). Approximate, quality and timing trials open |
 | `--q8-weights` (Inkling's opt-in) | superseded by `--weights` | refused with a message naming `--weights` | N/A | refusal | Refused by option matrix (§14.1) |
 | `--fast-path` / `--no-fast-path` | yes | registry rows at hidden 3,072 | Instantiate | `fast_paths` CPU test | Pending |
 | `--logits-dtype` | yes | as other families | Instantiate | real test | FP32 and BF16 including exact head ties and drafted generation tested (§14.1) |
-| `--no-head-screens` | yes | as other families | Instantiate | `head_screen` | Pending |
+| `--no-head-screens` | yes | as other families | Instantiate | `head_screen` | Disables the proposal copy. Verified planned bytes, confidence-cut bypass and sampled output IDs (§9.9). Target candidate open |
 | `--rope-yarn-factor` | NoPE | refused | N/A (architecture) | refusal | Pending |
 
 ### 16.6 Speculation
@@ -9266,7 +9266,7 @@ Tests taken from bugs other engines found on related Ops:
 | `mtp-rows` | yes | rows identity | Instantiate | rows identity, timing | Pending |
 | MTP trees | yes (engine has them on Qwen3.5) | greedy identity | Build | tree greedy identity | Pending |
 | N-gram copies, `--ngram-tree-nodes` | yes | as other families | Reuse | `ngram_tree` | Pending |
-| Proposal head, 2-bit screens, `--lm-head-draft` | yes, stored in the artifact | low-bit by default | Instantiate at 3,072 | `head_screen` | Indexed Q4 explicit and automatic K1 checked (§9.12). Screen qualification pending |
+| Proposal head, 2-bit screens, `--lm-head-draft` | yes, stored in the artifact | low-bit by default | Instantiate at 3,072 | `head_screen` | Indexed Q4 explicit and automatic K1 checked (§9.12). Stored proposal screen checked through C8, sampled C1 timings in §9.9. Target gate open |
 | MTP drafting weights (Q8 projections and Q2 experts to start) | yes | the fastest end to end in the pre-upload trial; a smaller form wins within noise | Instantiate the Q8 GEMVs and Q2 expert kernels at the MTP shapes (ReLU², latent 768/4096), and the trial's other candidate kernels (NVFP4 and Q4 linear, Q4 and MXFP4 experts) | Stage 1 acceptance and Stage 2 tok/s (§9.12), equality and distribution checks (§12) | Q8/Q2 full-model trial passed. Format sweep pending (§9.12) |
 | `--spec auto` | MTP | picks MTP | Instantiate | – | Automatic K1 in the measured INT8 profile, plain elsewhere (§6.1) |
 | DFlash, DFlash2, DSpark, DSpine | no drafter published (searched 2026-12-17) | refused until one is released; then a `--draft-model` companion | N/A now (input; O10) | refusal | Pending |
@@ -9290,7 +9290,7 @@ Tests taken from bugs other engines found on related Ops:
 | `--chat-template` override | the override is Jinja; the native encoder needs an equivalent path | override applied | Build | frontend goldens | Pending |
 | `--claude-code-prompt` | yes | as other families | Instantiate | real test | Pending |
 | `--causal-scoring`, `infernix-perplexity` | yes | teacher-forced scoring | Instantiate | `score` | All three weight sets through Engine, short served CLI sample and KL repeat passed (§5.1). Corpus quality pending |
-| `infernix-certify` | yes | certify config row | Instantiate | certify plan | Reference and paired prefill/decode arms, Tekken masks and mixed-arm checks in §14.4. Full certification plan pending |
+| `infernix-certify` | yes | certify config row | Instantiate | certify plan | Reference and paired prefill/decode arms, Tekken masks and mixed-arm checks in §14.4. Plan built. Eight-window seeded comparison missed mean KL, all four metrics and unscored rows reported there. Full certificate pending |
 | Sampling presets | card values | temperature 1, top_p 1, min_p 0.005 | Instantiate | full-support oracle and seeded MTP | Seeded sampled verification on D4 and served (§§12, 15). Exact weights pending |
 
 ### 16.8 Adapters and steering
@@ -9355,7 +9355,7 @@ Tests taken from bugs other engines found on related Ops:
 | "Will it fit?", Ablation page, adapter matching, downloads | yes | as other families | Instantiate | launcher tests | Pending |
 | Model guide, CLI/serving rows, README, performance and quality pages, deploy `.bat`, card | yes | disclosure of the load-time conversion | Phase 7 | links, `git diff --check` | Pending |
 | Engine comparison tables | yes since 2026-12-18 (§24.1): NInfer-all on a 5090; llama.cpp and Basalt as they land | matched rows only: same prompts, lengths, cache and quantization class, warm and cold apart (§24.2 item 2) | Phase 6, downloads on approval (O19) | `docs/performance` methodology | Pending |
-| Certify `Config` row, `CONFORMANCE` and `KV_REPRESENTATIVES` membership, `LOCAL.json` key | yes | as other families | Instantiate | certify plan | Pending |
+| Certify `Config` row, `CONFORMANCE` and `KV_REPRESENTATIVES` membership, `LOCAL.json` key | yes | as other families | Instantiate | certify plan | Plan and split-window tests passed (§14.4). Four-position CPU replay matched. Full G1 and release checks open |
 
 ---
 
