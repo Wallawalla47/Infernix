@@ -7640,6 +7640,15 @@ Tests taken from bugs other engines found on related Ops:
 
 ## 15. Frontend, tools, APIs
 
+- **Claimed (2026-12-19, Codex)** — Enforce
+  `--tool-parameter-names declared` on Nano's constrained
+  non-strict JSON calls. The option currently reaches the
+  prompt but the model drops it. Keep values unrestricted
+  and keys optional, limit each top-level key to one use in
+  any order, preserve parallel calls and transactional masks.
+  Check strict, open, unknown, repeated, nested and split keys
+  without changing the encoded prompt.
+
 - **Built (2026-12-18, Codex)** — `b53efb8c6`, authenticated HTTP smoke
   test in `tests/models/mistral5/{serve_real.py,tests.cmake}`. Uses loopback,
   an ephemeral port and key, and a child server with a bounded lifetime.
