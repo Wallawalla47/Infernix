@@ -3794,6 +3794,15 @@ the code before it the cases fail (an unregistered profile).
     target screening. Free generation comparison pending.
     Links, table widths and `git diff --cached --check` passed.
 
+- **Claimed (2026-12-19, Codex)** — Trial `screened-lm-head`
+  on Nano target logits as an explicit fast-path candidate.
+  Limit it to short greedy generation and verification calls.
+  Preserve full projection for sampling, constrained draws,
+  readout and scoring. Require a stored screen and report its
+  allocation. Compare against the same unscreened controls on
+  fixed and free histories, recording token changes, regret,
+  time and expert frames. No automatic use before the gates.
+
 - **Built (2026-12-18, Codex)** — `c8fe0ac0f`, claim `f377e4898`.
   `include/infernix/ops/linear.h`, `src/ops/linear/{linear.cpp,mxfp8/mxfp8_dispatch.{h,cpp}}`,
   `tests/ops/linear/test_mxfp8_a16.cpp`. Reuse the registered MXFP8
