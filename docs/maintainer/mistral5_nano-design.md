@@ -2386,6 +2386,16 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.8 MXFP4 routed experts (D6): the largest item
 
+- **Claimed (2026-12-19, Codex)** — Reduce inter-kernel
+  synchronization in the exact A16 MXFP4 expert pair. Test one
+  release after all up stores of a CTA, and serialized wide passes
+  without job counters. Preserve overlap for short calls where it
+  pays. Compare against the current per-pair release at fixed shapes
+  and spread, including highly reused prompt experts. Verify every
+  output against the exact oracle across placements, eager and
+  captured integration and compare prompt and decode timing.
+  No change to the encoding, accumulator or clamp.
+
 - **Built (2026-12-18, Codex)** — `e8e7897aa` in
   `src/runtime/expert_offload/expert_residency.cpp`. Compute the
   contiguous bank pointer only for full RAM banks. The streamed
