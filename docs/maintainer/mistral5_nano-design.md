@@ -4292,6 +4292,44 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
     screens or trees here. `git diff --cached --check`, links and
     table widths passed.
 
+- **Built (2026-12-19, Codex)** — `2311d8448`,
+  `tools/bench/mistral5_drafting.py`. Add explicit weights, fresh
+  calibrated starts across depths and an optional min-p cut. Validate
+  the effective draft backend and window. Windows Python 3.11.15
+  `-B -m py_compile tools/bench/mistral5_drafting.py` and `-B -m
+  tools.bench.mistral5_drafting --help` passed. Adding
+  `--artifact x --serve y --out z --spec-min-p nan` without help
+  returned exit 2 as expected. `git diff --cached --check`, links
+  and table widths passed.
+  - §14.1's `f67f30f8f` Release server, RTX 5090, i9-13900K,
+    CUDA 13.4. Python 3.11 `-B -m tools.bench.mistral5_drafting
+    --artifact <full> --serve <Release/infernix-serve.exe>
+    --out served-depth-1 --max-depth 3 --seeded --weights served
+    --sample`, then `compare` and pooled timings on the JSON. C1
+    context 1024, INT8 KV, chunk 512, FP32 logits, graphs, no
+    prefix reuse, seed 9017, top-k 0, min-p .005, 128 output limit.
+    Eight decode-4m chat prompts twice. Sequential fresh servers
+    K0/1/2/3. All 48 drafted token sequences and stops matched their
+    controls, 960 decode intervals per pass. GPU weights K0
+    6.70 GiB then 7.62 GiB, host 46.12 GiB, frames
+    7356/7055/7054/7053 seeded 3678/3528/3527/3527.
+  - K0/1/2/3 ready 13.42/13.20/13.29/13.23 s, ready plus
+    request walls 34.30/32.60/33.06/34.53 s, first TTFT
+    474.18/489.21/497.03/501.32 ms. Combined mean TTFT
+    359.55/371.77/368.09/366.84 ms, prefill 406.33/392.84/
+    396.83/398.23 tok/s, decode **127.66/143.34/138.88/124.52**
+    tok/s. First/repeat decode 125.54/129.85, 137.43/149.79,
+    132.33/146.11, 118.12/131.65. Accepted each pass
+    376/565, 475/933, 504/1298 for K1/2/3.
+  - Faster pairs out of 16 vs K0 (worst change) K1/2/3. TTFT
+    1 (+8.93%), 3 (+9.89%), 5 (+11.22%). Prefill 1 (−8.15%),
+    3 (−9.04%), 5 (−10.10%). Decode 15 (−2.10%), 12 (−16.44%),
+    7 (−29.65%). Wall 14 (+2.46%), 12 (+15.10%), 8 (+30.92%).
+    Pick K1 for this single-lane served profile. It traded prompt
+    latency for decode and total time. This run does not compare
+    quality, a different head, a confidence cut, longer prompts,
+    other lanes or K4–7.
+
 - **Built (2026-12-18, Codex)** — Trial `7b691390c` on
   `08de01cc9`, **rejected**. No retained production change.
   `src/models/mistral5/program/{generation.cpp,chain.cpp,score.cpp}`.
