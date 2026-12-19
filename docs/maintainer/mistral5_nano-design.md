@@ -3813,6 +3813,67 @@ the code before it the cases fail (an unregistered profile).
     99.9686%. This is the observed text trial. Model-winner
     frequencies, proposal acceptance and speed remain separate.
 
+- **Built (2026-12-19, Codex)** — `416d985de` (claim
+  `30d5715bb`). Indexed Q4 MTP with the full verifier.
+  `src/models/mistral5/{execution/mtp.h,load/{mtp,trunk}.{cpp,h},program/{chain,score}.cpp}`,
+  `src/runtime/engine/mistral5_instance.cpp`,
+  `tests/{models/mistral5/{test_chain_real.cpp,tests.cmake},ops/linear/test_projection_fp32.cpp}`,
+  `tools/bench/mistral5_drafting.py`, `docs/{cli,serving}.md`.
+  Require distinct in-range IDs. Map the winner before feeding
+  the next step, including after a shortlist probability cut.
+  Reuse the target logit tile. Targets retain all 262144 entries.
+  - Windows RTX 5090, CUDA 13.4.92 MSVC Release. `build_native_target.bat
+    infernix-serve infernix-certify infernix_bench infernix_mistral5_chain_real_test
+    infernix_ops_sampling_test infernix_option_matrix_test infernix_ops_linear_test`
+    passed. `infernix_option_matrix_test` golden matched.
+    `infernix_ops_linear_test projection_fp32` passed. Q4
+    [131072,3072] T=1/3/8/9/16/17, FP64 from stored codes and
+    FP16 scales at stride 977 plus last, worst 5.464e-5 of bound,
+    first column bit invariant. T=1/8/16 146.624/472.594/914.626 µs.
+    `infernix_ops_sampling_test argmax` passed including both
+    vocabulary sizes. `INFERNIX_TEST_MISTRAL5_INDEXED=nano-indexed-1.infernix
+    infernix_mistral5_chain_real_test --indexed` passed plan cost,
+    single and eight lanes, cancellation and reuse. K3 cuts 0/.5/1
+    offered 254/123/0, accepted 60/51/0, ordinary 4/41/154, .5
+    eager and graphs equal. IDs and stops matched plain. Rejected
+    −.1, 1.01 and NaN. Double penalty would choose 1436 instead
+    of observed 2. Map corruption covered at conversion (§6.2),
+    no new corrupt-file trial.
+  - Windows Python 3.11.15 `-B -m py_compile tools/bench/mistral5_drafting.py`
+    and `-B -m tools.bench.mistral5_drafting --artifact nano-indexed-1.infernix
+    --serve infernix-serve.exe --out indexed-serve-1 --max-depth 3
+    --compare-heads --weights served --sample` passed. As in the
+    served sweep, C1 INT8 graphs, 1024 context, 512 chunk, no prefix,
+    fresh calibrated servers, alternating arm order, eight prompts
+    twice, 960 decode intervals per pass. All IDs and stops paired
+    to plain and across heads. Python sums over JSON as above.
+    Added 214433792 device bytes and dropped 7055 to 6991 frames
+    for K1. K0 repeats plain twice. Pairs below are **full/indexed**.
+  - K0/1/2/3 ready 13.46/14.14, 13.70/13.51, 13.56/13.59,
+    13.74/13.86 s. Ready plus wall 35.52/36.25, 34.31/33.61,
+    34.77/34.01, 36.40/34.90 s. First TTFT 572.67/566.07,
+    585.03/585.84, 574.72/586.59, 580.52/577.99 ms. Mean TTFT
+    441.98/441.78, 453.32/457.52, 439.98/452.43, 438.29/440.56 ms.
+    Pooled prefill 330.25/330.37, 321.99/319.05, 331.81/322.77,
+    333.11/331.40 tok/s. Pooled decode 128.28/128.55,
+    **144.17/150.94**, 136.74/146.93, 123.19/137.75 tok/s.
+    First pass 125.86/126.21, 138.62/144.40, 130.46/138.72,
+    116.85/129.77. Repeat 130.79/130.98, 150.19/158.10,
+    143.66/156.16, 130.25/146.79. K1/2/3 per pass accepted
+    full 376/565, 475/933, 504/1298 and indexed 377/564,
+    473/938, 503/1302.
+  - Indexed faster of 16 (worst change) K0/1/2/3. TTFT
+    9 (+1.23%), 1 (+1.97%), 0 (+4.98%), 5 (+1.55%).
+    Prefill 10 (−1.20%), 2 (−1.93%), 0 (−4.85%), 5 (−1.70%).
+    Decode 10 (−1.56%), 16 (+2.00%), 16 (+2.59%), 16 (+6.23%).
+    Wall 6 (+1.91%), 16 (−0.50%), 14 (+0.32%), 16 (−4.37%).
+    Against its plain run, indexed K1 won decode and wall 15/16
+    (worst −1.77%, +3.28%), TTFT and prefill 2/16 (+9.87%,
+    −9.04%). Choose indexed K1 for this profile. The plain TTFT
+    also rose vs the earlier run, so use only paired comparisons.
+    No automatic dispatch in this commit, no other KV, profile,
+    long context, screen, alternate ranking or model-quality claim.
+
 - **Built (2026-12-18, Codex)** — `9b3c22b21` and `540ec8e92`.
   `include/infernix/ops/{resident_moe,wide_residual}.h`,
   `src/ops/{resident_moe/resident_moe,wide_residual/wide_residual}.cu`,
