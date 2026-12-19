@@ -374,10 +374,12 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
     cuda_check(cudaMalloc(&d_out, expected.size() * sizeof(std::uint16_t)), "cudaMalloc");
     cudaStream_t fork_stream = nullptr, split_stream = nullptr;
     cudaEvent_t fork_events[2]{}, split_events[2]{};
+    cudaEvent_t overlap_events[5]{};
     cuda_check(cudaStreamCreateWithFlags(&fork_stream, cudaStreamNonBlocking), "stream");
     cuda_check(cudaStreamCreateWithFlags(&split_stream, cudaStreamNonBlocking), "stream");
     for (auto& e : fork_events) { cuda_check(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event"); }
     for (auto& e : split_events) { cuda_check(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event"); }
+    for (auto& e : overlap_events) { cuda_check(cudaEventCreateWithFlags(&e, cudaEventDisableTiming), "event"); }
 
     // The CPU route (cpu/mxfp4_expert.h through the MXFP4 team) serving misses.
     moe::CpuMissService service({{.records = host, .record_stride = stride}},
@@ -403,11 +405,14 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
         bool split = false; // a forked call's misses staged in two launches (MoeExpertSource::split_stream)
         bool land = false;
         bool tiered = false;
+        bool overlap = false;
     };
     const Config configs[] = {{0, false, false, "zero-copy"},
                               {3, false, false, "3 staging slots"},
                               {3, false, false, "3 staging slots, partial landing", false, true},
                               {64, false, false, "64 staging slots"},
+                              {32, false, false, "overlapping halves", false, false, false, true},
+                              {6, false, false, "overlap with partial last pass", false, false, false, true},
                               {64, true, false, "forked"},
                               {64, true, false, "forked, split staging", true},
                               {64, false, true, "CPU-served misses"},
@@ -444,6 +449,10 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
             source.landing = d_reservations;
             source.landed = d_log;
             source.landing_slots = slots;
+        }
+        if (config.overlap) {
+            source.overlap_stream = fork_stream;
+            std::copy_n(overlap_events, 5, source.overlap_events);
         }
         if (config.fork) {
             source.fork_stream    = fork_stream;
@@ -620,6 +629,7 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
     cudaStreamDestroy(split_stream);
     for (auto e : fork_events) { cudaEventDestroy(e); }
     for (auto e : split_events) { cudaEventDestroy(e); }
+    for (auto e : overlap_events) { cudaEventDestroy(e); }
 }
 
 // --bench <spread> [columns...]: one layer's expert call (512 experts every one resident, top-10: Mistral 5's routed
