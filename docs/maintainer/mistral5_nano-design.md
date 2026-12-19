@@ -1997,6 +1997,16 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.4 Static wide residual (D9)
 
+- **Claimed (2026-12-19, Codex)** — Direction cuts on
+  the 3072-wide attention and FFN updates. Apply the shared
+  and routed sum's BF16 rounding before the FP32 cut,
+  then write all three streams and form the normal reads.
+  Reuse the direction sidecar, including per-lane selection
+  in compact verifier calls. Check the native arithmetic
+  against a host oracle and require the original bits for
+  every disabled column. Bind the static adapter first,
+  then the dynamic gate and fitting route (§16.8).
+
 - **Built (2026-12-18, Codex)** — `37e8db185`, lossless WS5 component.
   `include/infernix/ops/wide_residual.h`, `src/ops/lossless/lossless_ops.cu`,
   `tests/ops/{test_lossless_ops.cu,lossless_ops_oracle.py}`.
