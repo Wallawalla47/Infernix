@@ -13,15 +13,15 @@ using artifact::Residency;
 ObjectHandle projection(artifact::Binder& binder, LoadMatrixPlan& plan, std::initializer_list<Member> group,
                         std::uint64_t k, const std::string& input, ProjectionForm form) {
     const bool convert = form == ProjectionForm::Q8 || form == ProjectionForm::Mxfp8 ||
-                         form == ProjectionForm::Mxfp8Reference;
+                         form == ProjectionForm::Mxfp8A8;
     std::vector<const artifact::Use*> uses;
     ObjectHandle handle;
     std::uint64_t rows = 0, cursor = 0;
     for (const auto& m : group) {
         const auto& use = binder.use(m.name, input);
         if (!use.activation_policy) { throw ArtifactError(m.name + ": missing activation policy"); }
-        if (form == ProjectionForm::Mxfp8Reference && use.activation_policy != artifact::ActivationPolicy::AllowA8) {
-            throw ArtifactError(m.name + ": reference requires an AllowA8 use");
+        if (form == ProjectionForm::Mxfp8A8 && use.activation_policy != artifact::ActivationPolicy::AllowA8) {
+            throw ArtifactError(m.name + ": MXFP8 inputs require an AllowA8 use");
         }
         uses.push_back(&use);
         const auto ref = binder.parameter(m.name, {m.rows, k}, convert ? Residency::Values : Residency::Device);

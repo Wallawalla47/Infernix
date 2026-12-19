@@ -10,12 +10,12 @@ using artifact::ObjectHandle;
 using artifact::Residency;
 
 SparseMqaBinding bind_sparse_mqa(artifact::Binder& binder, LoadMatrixPlan& plan,
-                                  std::optional<std::uint32_t> block, WeightSet set, bool reference) {
+                                  std::optional<std::uint32_t> block, WeightSet set, bool mxfp8_inputs) {
     const std::string prefix = block ? "text/blocks/" + std::to_string(*block) + "/" : "mtp/";
     const auto a = prefix + "attention/", i = a + "indexer/", x = prefix + "mixer_input";
     const auto matrix = [&](std::initializer_list<Member> members, std::uint64_t k,
                             const std::string& input, bool scaled) {
-        const auto mx = reference ? ProjectionForm::Mxfp8Reference : ProjectionForm::Mxfp8;
+        const auto mx = mxfp8_inputs ? ProjectionForm::Mxfp8A8 : ProjectionForm::Mxfp8;
         const auto form = !block ? ProjectionForm::Draft : scaled && set != WeightSet::Exact ? mx : ProjectionForm::Stored;
         return projection(binder, plan, members, k, input, form);
     };

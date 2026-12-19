@@ -13,7 +13,7 @@ struct FfnBinding {
 // A missing block names the drafter's shared expert.
 [[nodiscard]] FfnBinding bind_ffn(artifact::Binder& binder, LoadMatrixPlan& plan,
                                   const std::optional<Block>& block, WeightSet set, float clamp,
-                                  bool reference = false);
+                                  bool mxfp8_inputs = false);
 
 [[nodiscard]] FfnOperands ffn_operands(const FfnBinding& b, const artifact::MaterializedArtifact& backing,
                                        const LoadedMatrices& converted);

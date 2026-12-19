@@ -527,6 +527,8 @@ std::string usage_text(std::string_view program) {
         << "                              MXFP8 dense projections; on the NVFP4 Qwen3.8-27B artifacts every NVFP4\n"
         << "                              and FP8 text projection at every width (approximate; --reproducible\n"
         << "                              refuses it)\n"
+        << "                              Nano experiment uses MXFP8 activations for checkpoint-scaled\n"
+        << "                              projections and routed experts, including decode. GPU misses.\n"
         << "  --q8-weights                8-bit weights where they measured faster: Inkling 2's attention input\n"
         << "                              projections and head as int8 with an FP16 scale per 32 values\n"
         << "                              (approximate; --reproducible and other artifacts refuse it)\n"

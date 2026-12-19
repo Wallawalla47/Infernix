@@ -13,8 +13,8 @@ namespace infernix::models::mistral5 {
 // Whole dense projections share the same scratch lifetime in the
 // planner and at execution, including a lossless BF16 weight scan.
 inline std::size_t projection_scratch(const Weight& weight, int columns, ops::LinearPolicy policy, bool lossless,
-                                      bool reference = false) {
-    if (reference && weight.qtype == QType::FP8_E4M3FN_G32_E8M0) {
+                                      bool mxfp8_inputs = false) {
+    if (mxfp8_inputs && weight.qtype == QType::FP8_E4M3FN_G32_E8M0) {
         WorkspaceLayoutBuilder layout;
         (void)layout.alloc(DType::FP8_E4M3FN, {weight.k, columns});
         (void)layout.alloc(DType::U8, {weight.k / 32, columns});
@@ -26,21 +26,22 @@ inline std::size_t projection_scratch(const Weight& weight, int columns, ops::Li
 
 template <class Arena>
 void project_columns(const Tensor& input, const Weight& weight, Tensor& output, int columns,
-                     ops::LinearPolicy policy, bool lossless, Arena& work, cudaStream_t stream, bool reference = false) {
+                     ops::LinearPolicy policy, bool lossless, Arena& work, cudaStream_t stream, bool mxfp8_inputs = false) {
     auto scope = work.scope();
     if constexpr (std::is_same_v<Arena, WorkspaceArena>) {
-        if (reference && weight.qtype == QType::FP8_E4M3FN_G32_E8M0) {
+        if (mxfp8_inputs && weight.qtype == QType::FP8_E4M3FN_G32_E8M0) {
             auto codes = work.alloc(DType::FP8_E4M3FN, {weight.k, columns});
             auto scales = work.alloc(DType::U8, {weight.k / 32, columns});
             ops::mxfp8_activation(input, codes, scales, ops::Mxfp8ZeroScale::FlushToZero, stream);
-            ops::lossless_mxfp8_product(codes, scales, weight, output, stream);
+            if (lossless) { ops::lossless_mxfp8_product(codes, scales, weight, output, stream); }
+            else { ops::mxfp8_product(codes, scales, weight, output, stream); }
         } else if (lossless) {
             ops::lossless_linear(input, weight, 0, weight.n, output, 0, work, stream);
         } else {
             ops::linear(input, weight, output, policy, work, stream);
         }
     } else {
-        const auto bytes = projection_scratch(weight, columns, policy, lossless, reference);
+        const auto bytes = projection_scratch(weight, columns, policy, lossless, mxfp8_inputs);
         if (bytes) { (void)work.alloc_bytes(bytes); }
     }
 }

@@ -43,7 +43,18 @@ with checkpoint scales and how many to Q8 with an FP16 scale per 32 values.
 It gives the Q8 head separately, both payload sizes and wall time for the
 conversion, including reading and transferring those matrices.
 
-Generation uses 16-bit activations and defaults to FP32 logits.
+Generation defaults to 16-bit activations and FP32 logits.
+For the experimental Blackwell arithmetic comparison, use
+`--a8-activations`. Checkpoint-scaled dense projections and the
+routed experts then use MXFP8 inputs in prefill and decode.
+With `--weights exact` the dense weights stay BF16, so only the
+experts use MXFP8 inputs. The GDP, latent projections, vocabulary
+head and drafter retain their own formats. This option runs expert
+misses on the GPU and disables automatic drafting. Select
+`--spec mtp --draft-tokens 1` explicitly to measure the combination.
+It can change generated tokens and is incompatible with `--a16-activations`,
+`--reproducible`, `--lossless` and `--reference`. Quality and
+performance qualification are in progress.
 For comparisons, `--logits-dtype bf16` rounds each vocabulary score
 before selection, sampling, verification and scoring. This includes
 the draft head. The lossless and design routes round exact head sums

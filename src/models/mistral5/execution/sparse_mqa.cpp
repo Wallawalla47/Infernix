@@ -32,7 +32,7 @@ void mixer(const SparseMqaOperands& p, int n, int context, KvCacheStorage storag
     require_matrix(p.output, 3072, 4096);
     require_matrix(p.index_query, 512, 3072);
     const bool blocked = storage == KvCacheStorage::Fp8Blocked;
-    if (p.lossless && !(p.reference && blocked) &&
+    if (p.lossless && !(p.mxfp8_inputs && blocked) &&
         (storage != KvCacheStorage::BFloat16 || (run && cache.layer.kv.v_pages.dtype != DType::BF16))) {
         throw std::invalid_argument("lossless Mistral 5 needs BF16 K and V");
     }
@@ -40,7 +40,7 @@ void mixer(const SparseMqaOperands& p, int n, int context, KvCacheStorage storag
     require_matrix(p.index_key, separate ? 128 : 132, 3072);
     if (separate) { require_matrix(p.index_weights, 4, 3072); }
     const auto project = [&](const Tensor& input, const Weight& w, Tensor& result) {
-        project_columns(input, w, result, n, p.policy, p.lossless, work, stream, p.reference);
+        project_columns(input, w, result, n, p.policy, p.lossless, work, stream, p.mxfp8_inputs);
     };
     auto frame = work.scope();
     Tensor attended = work.alloc(DType::BF16, {4096, n});

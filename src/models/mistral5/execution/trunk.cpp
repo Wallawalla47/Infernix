@@ -26,7 +26,8 @@ void routed_branch(const LayerParameters& layer, const std::uint16_t* table, con
     auto p = *layer.latent;
     p.policy = kPolicy;
     const int entries = n * kTop, jobs = std::min(kExperts, entries);
-    const auto arithmetic = p.lossless ? moe::WideA16::kLossless : moe::WideA16::kExact;
+    const auto arithmetic = p.lossless ? moe::WideA16::kLossless :
+                            layer.mxfp8_experts ? moe::WideA16::kA8 : moe::WideA16::kExact;
     auto frame = work.scope();
     ops::MoeRouting routing{work.alloc(DType::I32, {kTop, n}), work.alloc(DType::FP32, {kTop, n}),
                             work.alloc(DType::FP32, {n}), {}};
@@ -53,7 +54,7 @@ void routed_branch(const LayerParameters& layer, const std::uint16_t* table, con
             source.activation = moe::ExpertActivation::kA16;
             source.shape = moe::kMistral5Shape;
             source.wide_a16 = arithmetic;
-            if (layer.mxfp8_experts) { source.lossless_design = moe::LosslessExpertDesign::kMxfp8; }
+            if (p.lossless && layer.mxfp8_experts) { source.lossless_design = moe::LosslessExpertDesign::kMxfp8; }
             source.ggml = {.gate_up_format = bank.gate_up_format, .down_format = bank.down_format,
                            .record_bytes = bank.record_bytes, .relu2 = table};
             ops::moe_experts(input, batch, source, kTop, jobs, scratch.data, results, stream);

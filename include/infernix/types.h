@@ -996,6 +996,8 @@ struct EngineOptions {
     // term; Dense8's BF16 attention parents through 8-bit copies made at load, which its decode and verification calls
     // read too (on 16-bit activations). Every other call keeps its route. An artifact with none of these (the Qwen3.6-35B-A3B and the official
     // Qwen3.8-Flash-Next FP8 import), the reproducible route and the lossless route refuse it.
+    // Nano uses one MXFP8 term per group of 32 on checkpoint-scaled dense and routed
+    // expert products, including decode. The expert misses on this route run on the GPU.
     bool a8_activations                = false;
     // 8-bit weights (--q8-weights; approximate, opt-in, never a default): BF16 projections converted at load to Q8
     // (int8 codes, an FP16 scale per 32 values; include/infernix/ops/q8_g32.h) where that measured faster, and their

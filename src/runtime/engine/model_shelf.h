@@ -70,6 +70,7 @@ struct ModelKey {
     Mistral5Weights nano_weights = Mistral5Weights::Automatic;
     std::optional<Mistral5ReferenceExperts> nano_experts;
     LogitsDtype nano_logits = LogitsDtype::FP32;
+    bool nano_a8 = false;
     bool operator==(const ModelKey&) const = default;
 };
 // A kept key moves into the shelf without allocating (ShelfGiveBack).

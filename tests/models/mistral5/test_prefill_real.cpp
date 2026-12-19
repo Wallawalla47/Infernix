@@ -139,7 +139,9 @@ void graph_test(const char* path, const char* corpus) {
     opts.kv_cache = blocked ? KvCacheStorage::Fp8Blocked : KvCacheStorage::Int8Group64;
     if (blocked) { opts.prefill_chunk = 4096; }
     opts.kv_capacity = KvCapacityPolicy::automatic();
-    opts.context_cache.enabled = opts.fast_paths = false;
+    opts.context_cache.enabled = false;
+    opts.a8_activations = std::getenv("INFERNIX_TEST_MISTRAL5_A8") != nullptr;
+    opts.fast_paths = opts.a8_activations;
     std::vector<std::uint32_t> reference[2];
     std::vector<TokenId> expected;
     unsigned long long gold_drafts = 0, gold_accepted = 0;
@@ -153,6 +155,10 @@ void graph_test(const char* path, const char* corpus) {
         const auto plan = Engine::plan(opts);
         Engine engine(opts);
         const auto memory = engine.memory_summary();
+        if (opts.a8_activations && (!engine.options().a8_activations ||
+            !engine.load_summary().prefill_signature.starts_with("mistral5-mxfp8"))) {
+            throw std::runtime_error("missing native MXFP8 route");
+        }
         if (!plan.fits || engine.options().use_cuda_graph != opts.use_cuda_graph ||
             bool(memory.cuda_graph_allowance_bytes) != opts.use_cuda_graph ||
             memory.cuda_graph_allowance_bytes != plan.vram.graph_allowance_bytes) {

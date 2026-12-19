@@ -93,7 +93,7 @@ eo::SettledCpuRates rates(const EngineOptions& options, std::string identity,
 
 bool cpu_assist_requested(const EngineOptions& o) {
     // An all-PCIe control must not spin up a team or touch a sidecar.
-    if (o.lossless || o.reference || o.purpose != EnginePurpose::Generation) { return false; }
+    if (o.lossless || o.reference || o.a8_activations || o.purpose != EnginePurpose::Generation) { return false; }
     const auto& config = temporary_switches::offload();
     return config.link_share == Mode::kDivisor || config.link_share == Mode::kAuto ||
            (config.link_share == Mode::kFixed && config.link_share_fixed < 1.0);

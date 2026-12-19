@@ -24,7 +24,7 @@ std::size_t ffn_workspace_bytes(const FfnOperands& p, int max_columns) {
     WorkspaceLayoutBuilder plan;
     (void)plan.alloc(DType::BF16, {p.up.n, max_columns});
     const auto size = [&](const Weight& w) {
-        return projection_scratch(w, max_columns, p.policy, p.lossless, p.reference);
+        return projection_scratch(w, max_columns, p.policy, p.lossless, p.mxfp8_inputs);
     };
     const auto bytes = std::max(size(p.up), size(p.down));
     if (bytes) { (void)plan.alloc_bytes(bytes); }
@@ -35,10 +35,10 @@ void ffn(const FfnOperands& p, const Tensor& x, Tensor& out, WorkspaceArena& wor
     check(p, x.ne[1]);
     auto frame = work.scope();
     Tensor h = work.alloc(DType::BF16, {p.up.n, x.ne[1]});
-    project_columns(x, p.up, h, x.ne[1], p.policy, p.lossless, work, stream, p.reference);
+    project_columns(x, p.up, h, x.ne[1], p.policy, p.lossless, work, stream, p.mxfp8_inputs);
     if (p.lossless) { ops::lossless_clamped_relu2(h, stream); }
     else { ops::clamped_relu2(h, stream); }
-    project_columns(h, p.down, out, x.ne[1], p.policy, p.lossless, work, stream, p.reference);
+    project_columns(h, p.down, out, x.ne[1], p.policy, p.lossless, work, stream, p.mxfp8_inputs);
 }
 
 } // namespace infernix::models::mistral5

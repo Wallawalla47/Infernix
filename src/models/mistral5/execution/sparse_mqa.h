@@ -20,7 +20,7 @@ struct SparseMqaOperands {
     ops::QsaIndexKeyNorm key_norm;
     ops::LinearPolicy policy = ops::LinearPolicy::A16Only;
     bool lossless = false; // exact computation, including after reference cache decoding
-    bool reference = false;
+    bool mxfp8_inputs = false;
 };
 
 struct SparseMqaCache {

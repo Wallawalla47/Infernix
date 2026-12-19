@@ -30,7 +30,7 @@ struct TrunkPlan {
     bool bf16_logits = false;
     bool stream_experts = false;
     std::filesystem::path expert_stripe;
-    std::optional<Mistral5ReferenceExperts> reference;
+    bool mxfp8_inputs = false, mxfp8_experts = false;
     TextConfig config;
     artifact::MaterializationPlan direct;
     LoadMatrixPlan converted;
@@ -87,11 +87,17 @@ struct TextTrunk {
     }
 };
 
-[[nodiscard]] TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, bool draft = false,
-                                   bool lossless = false,
-                                   std::optional<Mistral5ReferenceExperts> reference = {},
-                                   std::optional<VisionOffload> vision = {}, bool stream_experts = false,
-                                   bool indexed_head = false);
+struct TrunkOptions {
+    bool lossless = false;
+    std::optional<Mistral5ReferenceExperts> reference;
+    bool a8 = false;
+    std::optional<VisionOffload> vision;
+    bool stream_experts = false;
+    bool draft = false;
+    bool indexed_head = false;
+};
+
+[[nodiscard]] TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions options = {});
 
 // A null device prepares the same native views without CUDA or reading
 // the matrix/embedding/bank payloads. The plan belongs to reader.

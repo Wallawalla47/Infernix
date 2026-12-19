@@ -91,6 +91,7 @@ ModelKey model_key(models::Architecture architecture, const EngineOptions& optio
         key.nano_weights = options.mistral5_weights;
         key.nano_experts = options.mistral5_reference_experts;
         key.nano_logits = options.logits_dtype;
+        key.nano_a8 = options.a8_activations;
         stamp(options.expert_stripe_path, key.files);
     }
     if (!load.draft_model.empty()) { add_artifact(artifact::Reader(load.draft_model)); }

@@ -79,6 +79,29 @@ void test(const char* path) {
     const auto reference = score(true);
     o.prefill_chunk = 3;
     check(reference == score(true), "changed workspace retained a prior sequence");
+    const auto reject = [&](EngineOptions invalid) {
+        try { (void)Engine::plan(invalid); } catch (const std::invalid_argument&) { return; }
+        throw std::runtime_error("incompatible MXFP8 activations were accepted");
+    };
+    o.a8_activations = true;
+    reject(o); // reproducible
+    o.fast_paths = true;
+    auto incompatible = o;
+    incompatible.expert_a16_activations = true;
+    reject(incompatible);
+    incompatible = o;
+    incompatible.lossless = true;
+    incompatible.kv_cache = KvCacheStorage::BFloat16;
+    incompatible.mistral5_weights = Mistral5Weights::Exact;
+    reject(incompatible);
+    const auto mx = score(false);
+    o.prefill_chunk = 8;
+    check(reference != mx && mx == score(true), "stale MXFP8 binding or chunk dependence");
+    o.a8_activations = o.fast_paths = false;
+    o.expert_a16_activations = true;
+    check(reference == score(false), "stale A16 binding");
+    o.expert_a16_activations = false;
+    o.prefill_chunk = 3;
     o.mistral5_weights = Mistral5Weights::Default;
     const auto d4 = score(false);
     check(reference != d4 && score(true) == d4, "stale Q8 binding");

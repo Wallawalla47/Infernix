@@ -34,8 +34,7 @@ constexpr std::array kRules = {
     OptionRule{"--weights", kMistral5, kQwenModels | kInkling, "served and exact require Mistral 5",
                [](const EngineOptions& o) { return o.mistral5_weights == Mistral5Weights::Served ||
                                                   o.mistral5_weights == Mistral5Weights::Exact; }},
-    // These controls have no effect or are refused on Nano's plain text route.
-    OptionRule{"--a8-activations", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--a8-activations", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
     OptionRule{"--ablate", kQwenModels | kInkling, 0, "", nullptr},
     OptionRule{"--logits-dtype", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
     OptionRule{"--vision", kQwenModels | kInkling | kMistral5, 0, "", nullptr},

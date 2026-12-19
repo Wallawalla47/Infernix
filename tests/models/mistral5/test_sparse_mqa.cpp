@@ -215,7 +215,7 @@ int main() {
             std::puts("Lossless sparse mixer");
             run(exact, width, false);
             run(exact, 2, false, true);
-            exact.reference = true;
+            exact.mxfp8_inputs = true;
             run(exact, width, true);
             run(exact, 2, true, true);
         }

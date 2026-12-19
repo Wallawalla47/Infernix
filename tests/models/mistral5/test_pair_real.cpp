@@ -38,8 +38,8 @@ int trace(const fs::path& file, const fs::path& out, const std::vector<TokenId>&
           m::WeightSet weights, const EngineOptions& opts, int prompt = 0, bool sparse = false) {
     artifact::Reader reader(file);
     DeviceContext device;
-    auto model = m::load_trunk(reader, m::plan_trunk(reader, weights, false, opts.lossless,
-                                                   opts.mistral5_reference_experts), &device);
+    auto model = m::load_trunk(reader, m::plan_trunk(reader, weights, {.lossless = opts.lossless,
+        .reference = opts.mistral5_reference_experts, .a8 = opts.a8_activations}), &device);
     const auto layers = static_cast<int>(model.layers.size());
     check(model.head.n == V, "full vocabulary required");
     const int count = static_cast<int>(tokens.size() - 1);

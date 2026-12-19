@@ -70,7 +70,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     // Depth one improved aggregate decode on both passes of the
     // D4 greedy and served sampled comparisons. Use that profile
     // only on a single INT8 lane with the bundled Q2 drafter.
-    const bool single_draft = !scoring && !o.lossless && q2_draft && o.max_concurrency == 1 &&
+    const bool single_draft = !scoring && !o.lossless && !o.a8_activations && q2_draft && o.max_concurrency == 1 &&
                               (o.mistral5_weights == Mistral5Weights::Default ||
                                o.mistral5_weights == Mistral5Weights::Served) &&
                               o.kv_cache == KvCacheStorage::Int8Group64;
@@ -108,11 +108,13 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     if (o.logits_dtype != LogitsDtype::FP32 && o.logits_dtype != LogitsDtype::BF16) {
         throw std::invalid_argument("Mistral 5 requires fp32 or bf16 logits");
     }
-    if (o.lossless_noise_seed ||
-        o.expert_a4_activations || o.a8_activations || o.q8_weights || o.kv_window_cache ||
+    if (o.a8_activations && (o.lossless || !o.fast_paths || o.expert_a16_activations || o.expert_a4_activations)) {
+        throw std::invalid_argument("Mistral 5 --a8-activations excludes lossless, reproducible and other activation overrides");
+    }
+    if (o.lossless_noise_seed || o.expert_a4_activations || o.q8_weights || o.kv_window_cache ||
         !o.fast_path_candidates.empty() || !o.fast_path_exclusions.empty() || o.expert_tail_skip ||
         o.original_int8_prefill_kernel || o.original_nvfp4_prefill_kernel) {
-        throw std::invalid_argument("Mistral 5 requires A16 and --weights default|served|exact");
+        throw std::invalid_argument("Mistral 5 does not support the requested precision or kernel override");
     }
     if (!o.lora_path.empty() || !o.loop_adapter_path.empty() || !o.ablate_sidecar_path.empty() ||
         !o.chat_template_path.empty() || o.dynamic_ablation || o.loop_passes || o.loop_default_passes ||
@@ -232,7 +234,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     }
     if (scoring) { o.enable_vision = false; }
     if (!mtp) { o.speculative = {}; }
-    o.fast_paths = false;
+    o.fast_paths = o.a8_activations;
     o.embedding_host = true;
     if (scoring || o.lossless) { o.use_cuda_graph = false; }
     return o;
@@ -252,10 +254,11 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     artifact::Binder resources(reader);
     const auto token = resources.resource("text", "tekken.json");
     const auto bind = [&](bool streamed) {
-        auto p = m::plan_trunk(reader, o.mistral5_weights, o.speculative.backend == SpeculativeBackend::Mtp,
-                               o.lossless, o.mistral5_reference_experts,
-                               o.enable_vision ? std::optional(o.vision_offload) : std::nullopt, streamed,
-                               o.speculative.proposal_head == ProposalHead::Optimized);
+        auto p = m::plan_trunk(reader, o.mistral5_weights, {
+            .lossless = o.lossless, .reference = o.mistral5_reference_experts, .a8 = o.a8_activations,
+            .vision = o.enable_vision ? std::optional(o.vision_offload) : std::nullopt,
+            .stream_experts = streamed, .draft = o.speculative.backend == SpeculativeBackend::Mtp,
+            .indexed_head = o.speculative.proposal_head == ProposalHead::Optimized});
         p.direct.host_reserve_bytes = o.ram_free_bytes;
         p.bf16_logits = o.logits_dtype == LogitsDtype::BF16;
         if (streamed) { p.expert_stripe = o.expert_stripe_path; }
@@ -543,11 +546,11 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     const bool bf16_experts = o.mistral5_reference_experts == Mistral5ReferenceExperts::Bf16;
     summary.prefill_signature = o.reference
         ? (bf16_experts ? "mistral5-reference-bf16" : "mistral5-reference-mxfp8")
-        : o.lossless ? "mistral5-lossless" : "mistral5-a16";
+        : o.lossless ? "mistral5-lossless" : o.a8_activations ? "mistral5-mxfp8" : "mistral5-a16";
     summary.prefill_chunk = o.prefill_chunk;
     if (o.kv_cache == KvCacheStorage::Fp8Blocked) { summary.prefill_signature += "-fp8-blocked"; }
     if (plan.bf16_logits) { summary.prefill_signature += "-bf16-logits"; }
-    summary.fast_paths_disabled = true;
+    summary.fast_paths_disabled = !o.fast_paths;
     summary.request_invariant = true;
     const char* set = o.mistral5_weights == Mistral5Weights::Default ? "default (MXFP8 + lossy Q8)"
                     : o.mistral5_weights == Mistral5Weights::Served ? "served (MXFP8 + BF16)" : "exact (BF16)";
@@ -560,7 +563,8 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
                                                          : "reference, MXFP8 expert inputs and FP8-blocked KV")
                                          : (bf16_experts ? "reference, BF16 expert inputs and KV"
                                                          : "reference, MXFP8 expert inputs and BF16 KV"))
-                                   : o.lossless ? "lossless, BF16 K and V" : "A16",
+                                   : o.lossless ? "lossless, BF16 K and V"
+                                   : o.a8_activations ? "MXFP8 activations, GPU experts" : "A16",
                        plan.bf16_logits ? "BF16" : "FP32");
     std::uint64_t upload = 0;
     for (const auto& item : plan.converted.matrices) {
