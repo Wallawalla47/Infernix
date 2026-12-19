@@ -3623,6 +3623,20 @@ the code before it the cases fail (an unregistered profile).
   target, state and requests as full-head drafting. No automatic
   selection before measurements.
 
+- **Built (2026-12-19, Codex)** — `5dd020eac` in
+  `src/runtime/engine/engine.cpp` and
+  `src/models/mistral5/program/score.cpp`, test in `f67f30f8f`
+  (`tests/models/mistral5/test_logits_real.cpp`). Winner-only
+  scoring retains nonfinite checks, computes argmax directly in
+  the existing top-ID tile, skips normalization and transfers only
+  the selected IDs. Same §14.1 build and `infernix_mistral5_logits_real_test`
+  command on M1, 5090 Windows CUDA 13.4 Release passed. All 17
+  positions across the 16-row tile boundary matched the lowest
+  maximizing ID in the 262144 scores for each of ordinary FP32,
+  ordinary BF16, lossless BF16 and design BF16. No extra result
+  buffers. No injected mutation, full ranking or timing claim.
+  `git diff --cached --check`, links and table widths passed.
+
 - **Built (2026-12-18, Codex)** — `9b3c22b21` and `540ec8e92`.
   `include/infernix/ops/{resident_moe,wide_residual}.h`,
   `src/ops/{resident_moe/resident_moe,wide_residual/wide_residual}.cu`,
@@ -5108,6 +5122,46 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
   BF16, avoiding a second rounding at an FP32 tie. Verify bit
   patterns, the complete vocabulary, ties, forced steps and request
   invariance. FP32 remains the default.
+
+- **Built (2026-12-19, Codex)** — `c6c28d0c0`, `f67f30f8f`
+  (`3acb00f5d` claim). Ordinary FP32 head scores optionally
+  rounded in place. Exact routes write BF16 sums directly and widen
+  to FP32, using up to 8 MiB temporary head space in the planned
+  arena. Includes the draft and verification scores. FP32 default.
+  - Files `include/infernix/ops/cast.h`,
+    `src/ops/{wrapper/cast.cpp,launcher/cast.{h,cu},kernel/cast.cuh}`,
+    `src/models/mistral5/{load/trunk.{h,cpp},execution/trunk.cpp}`,
+    `src/runtime/{engine/mistral5_instance,contract/option_table}.cpp`,
+    `apps/perplexity/main.cpp`, `docs/{cli,serving,perplexity,maintainer/lossless-route}.md`,
+    `tests/{ops/test_cast.cpp,test_launcher.cpp,fixtures/option_matrix.golden.txt,
+    models/mistral5/{tests.cmake,test_chain_real.cpp,test_logits_real.cpp}}`.
+  - Windows MSVC Release, CUDA 13.4, RTX 5090,
+    `build_native_target.bat infernix-certify infernix-perplexity
+    infernix-serve infernix infernix_mistral5_chain_real_test
+    infernix_ops_elementwise_test infernix_mistral5_logits_real_test
+    infernix_option_matrix_test infernix_launcher_test
+    infernix_serve_options_test` passed. The last three tests passed.
+    `infernix_ops_elementwise_test cast` passed all BF16 encodings
+    and four low-word tails, both vector (262144) and scalar
+    (262143) lengths, bitwise with NaN classification on narrowing.
+    `INFERNIX_TEST_MISTRAL5_SLICE=m1.infernix
+    infernix_mistral5_logits_real_test` passed 17 × 262144 ordinary
+    D4 logit words against integer ties-to-even (4456091 changed).
+    Exact forced-step graph scores, greedy winner, exact and design
+    representation checks. Midpoint sums ±(1 + 2⁻⁸ + ε) with
+    ε zero or ±2⁻²⁶ selected the correct result directly, including
+    cases where rounding through FP32 would give the wrong bit.
+  - `infernix-certify prefill m1.infernix --lossless --design
+    --weights served --logits-dtype bf16 --reference-experts bf16
+    --corpus mini.json --reference pilot.ref --out bf16-logits`
+    passed 127 finite positions (comparison to FP32, no quality claim).
+    `INFERNIX_TEST_MISTRAL5_FULL=<full> INFERNIX_TEST_MISTRAL5_GATE=1
+    INFERNIX_TEST_MISTRAL5_BF16=1 infernix_mistral5_chain_real_test`
+    passed all ten cases per §12 against plain BF16. Offered/accepted/
+    ordinary at p0 271/55/3, p.5 graph and eager both 139/46/48,
+    p1 0/0/154. Negative, NaN and >1 threshold mutations rejected.
+    No source mutation, multi-lane BF16 or comparison engine timing
+    here. `git diff --cached --check`, links and table widths passed.
 
 - **Residuals.** BF16 residual streams.
 - **Router.** FP32 router logits and sigmoid.
