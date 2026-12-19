@@ -6542,6 +6542,14 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
   CPU assist or tiled span claim. The strict matched-frame and larger
   context gates below remain open.
 
+- **Claimed (2026-12-19, Codex)** — Compare the existing
+  implicit 128-token chunk to 4096 at served C1 INT8 K3,
+  using the §16.9 cases conv, struct, prose and pp4096
+  without the BF16 candidate, with natural frame counts
+  and both process orders. Check warm-up, TTFT, prefill,
+  decode and completion costs before choosing the implicit
+  profile. Test the pressure fallback and explicit override.
+
 - **Built (2026-12-18, Codex)** — `9ba3165e3`,
   `src/runtime/engine/mistral5_instance.{h,cpp}`,
   `tests/models/mistral5/test_prefill_real.cpp`,
