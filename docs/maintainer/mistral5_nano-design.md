@@ -6091,6 +6091,17 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 12. Speculation (D11)
 
+- **Claimed (2026-12-19, Codex)** — Sampled MTP proposals.
+  Extend sparse rejection verification to the unpadded
+  262,144-token target. Draw a short ranked law and preserve
+  its mass on global token IDs through verification. Start
+  with bounded top-k and cover full support separately.
+  Keep reproducible, masked and observation routes on the
+  existing target sampler. Test accepted and rejected drafts,
+  varying support including target-only IDs, penalty counts
+  and position keys. Measure real acceptance, cost and
+  distribution before considering automatic use.
+
 - **Claimed (2026-12-19, Codex)** — Real MTP verification
   for IQS teacher-forced decode. A single allowed token with
   requested logit observations is a known draw. Compare these
