@@ -274,6 +274,7 @@ void restart(const char* file) {
         const auto first = engine.generate(engine.prepare_tokens(ids), request(true, 18));
         require(first.expert_cache && first.expert_cache->hits > 0, "missing warm cache telemetry");
         expected = first.generated_token_ids;
+        verify_trace(o.route_trace_path);
         engine.stop();
     }
     verify_trace(o.route_trace_path);

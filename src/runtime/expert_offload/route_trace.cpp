@@ -70,6 +70,12 @@ RouteTrace::RouteTrace(const std::filesystem::path& path, const RouteTraceSetup&
     write(header.data(), sizeof(header));
 }
 
+void RouteTrace::flush() {
+    if (file_ && std::fflush(file_) != 0) {
+        throw std::runtime_error("route trace: flush failed, the trace is incomplete");
+    }
+}
+
 // fclose flushes the last buffered records, so it is where a deferred write error shows: a trace that lost its tail is
 // reported rather than left looking complete.
 void RouteTrace::close() {

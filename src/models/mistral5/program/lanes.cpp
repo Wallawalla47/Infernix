@@ -378,6 +378,11 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
         } else if (route_decode_) { settle_experts(std::span(live).first(decisions.size())); }
         else if (live[0]) { settle_experts(); }
         else { close_tier_round(); route_columns_ = 0; }
+        // A serving client can retire its process as soon as the
+        // response arrives. Publish the last buffered rounds first.
+        if (trace_ && std::any_of(decisions.begin(), decisions.end(), [](const auto& d) { return d.terminal; })) {
+            trace_->flush();
+        }
     }
     if (pending.width_ > 1) {
         // Rows of the replay planes are compact, state slots are
