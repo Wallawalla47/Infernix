@@ -4577,6 +4577,17 @@ the code before it the cases fail (an unregistered profile).
   check the encoded payload and candidate odds against
   the same controls. No change to target weights.
 
+- **Claimed (2026-12-19, Codex)** — Bound Q2/Q4 G64
+  conversion time for the §9.12 trial. The current exact
+  candidate loop runs in NumPy even on CUDA and the original
+  full Q2 conversion exceeded a shared window. Move only
+  candidate scoring to batched CUDA operations on requests
+  for that device. Require identical binary16 scales and
+  codes to the original CPU encoder, including first-minimum
+  ties, tail padding, subnormal scales and screen stretching.
+  Retain host rounding for reciprocals. Measure both speed
+  and device workspace before selecting the path.
+
 - **Pre-upload format trial (Phase 6, before the Hugging Face upload).** The artifact is not finalised for upload until
   this trial has chosen the MTP block's formats.
   - **Candidates.**
