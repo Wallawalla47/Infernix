@@ -3914,6 +3914,23 @@ the code before it the cases fail (an unregistered profile).
     and absolute lossless comparisons open. Links, table widths
     and `git diff --cached --check` passed.
 
+- **Built (2026-12-19, Codex)** — Absolute check of
+  `553189cfb`. Same host and generator files above.
+  Python 3.11 `Path.read_bytes()` comparison found one
+  distinct file, then `infernix_decode_quality_judge --prompts
+  --report judge.json ../nano-screens-2.infernix prompts.txt
+  base1-k0.txt` passed on Windows RTX 5090 Release CUDA 13.4.
+  Exact weights and BF16 KV, lossless on each continuation's
+  actual history. `Get-Content -Raw judge.json | ConvertFrom-Json`
+  gave 124,125,121,124,128,126,127,126 agreements out of
+  128 each. Pooled 1001/1024, mean logprob −.3581, mean
+  regret .0045 nats, median first disagreement 31. One
+  above 1 nat, segment 2 token 113 (26806 versus 6804,
+  1.12667). The same miss occurs without the candidate.
+  No changed token or injected mutation, no long-context
+  or distribution claim. Links, table widths and
+  `git diff --cached --check` passed.
+
 - **Built (2026-12-18, Codex)** — `c8fe0ac0f`, claim `f377e4898`.
   `include/infernix/ops/linear.h`, `src/ops/linear/{linear.cpp,mxfp8/mxfp8_dispatch.{h,cpp}}`,
   `tests/ops/linear/test_mxfp8_a16.cpp`. Reuse the registered MXFP8
@@ -6149,6 +6166,33 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
   varying support including target-only IDs, penalty counts
   and position keys. Measure real acceptance, cost and
   distribution before considering automatic use.
+
+- **Built (2026-12-19, Codex)** — `29424205a`, claim
+  `e2c3c8f12`. `include/infernix/ops/speculative_round.h`,
+  `src/ops/wrapper/speculative_round.cpp` and
+  `tests/ops/test_speculative_round.cpp`. Registered the
+  existing chain verifier for an unpadded 262144-token target,
+  including workspace queries. Kept the separate tree domain.
+  - RTX 5090, Windows Release, CUDA 13.4. First
+    `build_native_target.bat infernix_speculative_round_test`
+    failed before compilation (CTest name). Read
+    `build-windows/tests/CTestTestfile.cmake` and ran
+    `build_native_target.bat infernix_ops_sampling_test`, pass.
+    `infernix_ops_sampling_test speculative_round --unpadded`
+    and `infernix_ops_sampling_test speculative_round --fp32-logits --unpadded`
+    passed, zero failures on each including normalized FP32
+    proposal mass, mapped and unmapped draws, fillers, tiny
+    temperatures, underflow and frequency checks. Independent
+    host oracle for greedy, sampled token and block verification
+    at (K,B) = (1,8), (2,5), (3,4), (7,2), (7,1), (15,1),
+    (63,1). Included corrections outside the proposal, masks
+    reaching the final two token IDs and repeated history.
+    Changed the query domain to 262143, correctly refused.
+    `infernix_ops_sampling_test speculative_round --raw-winners`
+    passed ten padded regression and poison/control cases.
+    No source mutation, model trial or distribution verdict from
+    this check. Links, table widths and `git diff --cached --check`
+    passed.
 
 - **Claimed (2026-12-19, Codex)** — Real MTP verification
   for IQS teacher-forced decode. A single allowed token with
