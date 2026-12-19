@@ -190,6 +190,11 @@ def main(argv=None):
         "recipe and other options ARTIFACT was converted with",
     )
     parser.add_argument(
+        "--rebuild-heads", type=Path, metavar="ARTIFACT",
+        help="Mistral 5: add or replace the proposal and screens selected by --proposal and --screen-heads. "
+        "Copy and verify all other weights, including the MTP banks, from ARTIFACT.",
+    )
+    parser.add_argument(
         "--mtp-forms",
         metavar="projections=FORMAT,experts=FORMAT",
         help="Mistral 5: the MTP drafter's drafting forms (default projections=q8_g32_fp16,experts=q2_g64_fp16; "
@@ -286,6 +291,11 @@ def main(argv=None):
         if graft_paths or args.ngram_out is not None:
             raise ValueError("--refresh copies the artifact's grafts and n-gram binding; give no --graft or --ngram-out")
     rebuilt = None
+    if args.rebuild_heads is not None:
+        if refreshed or args.rebuild_component is not None or args.override or args.recipe != "mistral5_nano":
+            raise ValueError("--rebuild-heads requires mistral5_nano without --refresh, --override or --rebuild-component")
+        if not (args.proposal or args.screen_heads):
+            raise ValueError("--rebuild-heads requires --proposal or --screen-heads")
     if args.rebuild_component is not None:
         rebuilt, separator, rebuild_path = args.rebuild_component.partition("=")
         if not separator or not rebuilt or not rebuild_path or "," in rebuilt:
@@ -314,6 +324,8 @@ def main(argv=None):
         # an artifact so converted: no companion, GGUF, graft, n-gram or resource options.
         model_root = Path(args.model) if Path(args.model).is_dir() else Path(args.model).parent
         is_mistral5 = mistral5.is_mistral5(model_root)
+        if args.rebuild_heads is not None and not is_mistral5:
+            raise ValueError("--rebuild-heads requires a Mistral 5 checkpoint")
         if is_mistral5 and ("text" not in components or not set(components) <= set(mistral5.COMPONENTS) or
                             graft_paths or args.gguf or args.mmproj or args.ngram_out or args.ngram_reuse or
                             overrides):
@@ -513,8 +525,15 @@ def main(argv=None):
             provenance["mtp_encoding"] = mistral5.mtp_encoding(mtp_forms)
         if grafts:
             provenance["grafts"] = {graft.component: graft.provenance() for graft in grafts}
-        if rebuilt is not None:
-            existing = stack.enter_context(Artifact(rebuild_path))
+        if rebuilt is not None or args.rebuild_heads is not None:
+            heads = args.rebuild_heads is not None
+            path = args.rebuild_heads if heads else rebuild_path
+            existing = stack.enter_context(Artifact(path))
+            updates = {}
+            if heads:
+                updates = {key: provenance[key] for key in ("ranking", "screen_heads") if key in provenance}
+            elif rebuilt == "mtp":
+                updates = {key: provenance[key] for key in ("mtp_forms", "mtp_encoding")}
             report = rebuild_component(
                 model,
                 recipe,
@@ -526,10 +545,9 @@ def main(argv=None):
                 rows_per_chunk=args.rows_per_chunk,
                 max_file_bytes=args.max_file_bytes,
                 progress=progress,
-                provenance_updates={key: provenance[key] for key in ("mtp_forms", "mtp_encoding")}
-                if rebuilt == "mtp" else None,
+                provenance_updates=updates,
             )
-            print(f"wrote {args.out}: {rebuilt} rebuilt from {rebuild_path} ({len(report['rebuild']['objects'])} "
+            print(f"wrote {args.out}: {rebuilt or 'heads'} rebuilt from {path} ({len(report['rebuild']['objects'])} "
                   f"objects: {report['rebuild']['formats']}), {report['rebuild']['seconds']:.1f}s", flush=True)
             return
         if refreshed:

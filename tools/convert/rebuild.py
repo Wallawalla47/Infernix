@@ -83,7 +83,7 @@ def rebuild_component(
     existing: Artifact,
     output: str | Path,
     *,
-    component: str,
+    component: str | None,
     sources: dict,
     device: str = "cpu",
     rows_per_chunk: int = 512,
@@ -93,15 +93,42 @@ def rebuild_component(
 ) -> dict:
     """Write ``output``: ``existing`` with ``component`` converted again by ``recipe`` in its formats. ``sources`` is the
     provenance record of the sources the recipe read; ``provenance_updates`` the run's record of the forms it chose
-    (Mistral 5's ``mtp_forms``), which replaces the artifact's own entries."""
+    (Mistral 5's ``mtp_forms``), which replaces the artifact's own entries. With component=None rebuild only
+    proposal and screen objects, checking their source against the exact stored text head."""
     path = Path(output)
     report_path = Path(str(path) + ".conversion.json")
     if path.exists() or report_path.exists():
         raise FileExistsError(f"rebuild output already exists: {path} or {report_path}")
     old = existing.directory
-    if component not in old.components or component not in model.components:
+    heads = component is None
+    components = json.loads(json.dumps(model.components, default=_json_default))
+    if heads:
+        # Only the optional shortlist descriptor may differ in the text component.
+        def without_proposal(records):
+            return {**records, "text": {k: v for k, v in records["text"].items() if k != "proposal"}}
+
+        if without_proposal(components) != without_proposal(old.components):
+            raise ValueError("--rebuild-heads: kept component records differ")
+        if ("proposal" in old.components["text"] and "proposal" not in components["text"]) or (
+                "screen/output_head" in old.bindings and "screen/output_head" not in model.parameters):
+            raise ValueError("--rebuild-heads: specify all existing heads to avoid removing one")
+        # A changed checkpoint can have identical metadata. A proposal
+        # or screen drawn from another vocabulary matrix is not a trial
+        # of the retained target. Compare the BF16 bytes in bounded slabs.
+        head = existing.object(old.bindings["text/output_head"]["object"])
+        source = recipe.effective_source("text/output_head")
+        if head.format != "bf16" or tuple(head.shape) != tuple(source.shape):
+            raise ValueError("--rebuild-heads: expected the original BF16 text head")
+        n, k = head.shape
+        for first in range(0, n, 1024):
+            count = min(n - first, 1024) * k
+            want = existing.read_range(head.offset + 2 * first * k, 2 * count)
+            got = source.values(first * k, first * k + count).to(torch.bfloat16).contiguous()
+            if got.view(torch.uint8).numpy().tobytes() != want:
+                raise ValueError(f"--rebuild-heads: source differs from retained text head near row {first}")
+    elif component not in old.components or component not in model.components:
         raise ValueError(f"--rebuild-component {component}: the artifact and the model must both have this component")
-    if json.loads(json.dumps(model.components, default=_json_default)) != old.components:
+    elif components != old.components:
         raise ValueError(f"--rebuild-component {component}: the component records differ from the artifact's "
                          "(configuration, resources or options); a rebuild changes one component's formats only")
     for key, data in model.resources.items():
@@ -111,7 +138,10 @@ def rebuild_component(
     if {obj.id for obj in old.objects if isinstance(obj, ResourceObject)} != set(model.resources):
         raise ValueError(f"--rebuild-component {component}: the artifact holds other resources")
     start = time.perf_counter()
-    inside = lambda name: _in(name, (component,))
+
+    def inside(name):
+        return name.startswith(("proposal/", "screen/")) if heads else _in(name, (component,))
+
     prepared = recipe.prepare(device=str(torch.device(device)), rows_per_chunk=rows_per_chunk,
                               only=lambda names: any(inside(name) for name in names))
     rebuilt = []
@@ -125,7 +155,7 @@ def rebuild_component(
         raise ValueError(f"the recipe converts no objects of {component}")
     names = {name for name in model.parameters if inside(name)}
     old_names = {name for name in old.bindings if inside(name)}
-    if names != old_names:
+    if not heads and names != old_names:
         raise ValueError(f"--rebuild-component {component}: its parameters differ from the artifact's (missing "
                          f"{sorted(old_names - names)[:4]}, extra {sorted(names - old_names)[:4]})")
     # Kept bindings: the artifact's, apart from object ids; ids maps each kept new object to the artifact's.
@@ -173,7 +203,7 @@ def rebuild_component(
     specs = ([ResourceSpec(key, len(data)) for key, data in model.resources.items()] +
              [job.spec for job in prepared.weights] + [spec for spec, _ in prepared.auxiliaries])
     record = {
-        "component": component,
+        "component": component or "heads",
         "from_artifact": {"path": str(existing.path), "artifact_id": existing.artifact_id.hex()},
         "sources": sources,
         "objects": sorted(rebuilt_ids),
@@ -196,9 +226,9 @@ def rebuild_component(
         new_of = {old_id: new_id for new_id, old_id in ids.items()}
         report = {"methods": [{**m, "object": new_of[m["object"]]} for m in history["methods"]
                               if m["object"] in new_of]}
-    report.update(components=old.components, name=old.metadata.get("name"), objects=len(specs),
+    report.update(components=components, name=old.metadata.get("name"), objects=len(specs),
                   methods=sorted(report.get("methods", []) + methods, key=lambda m: m["object"]))
-    with ArtifactWriter(path, specs, components=old.components, bindings=prepared.bindings, uses=prepared.uses,
+    with ArtifactWriter(path, specs, components=components, bindings=prepared.bindings, uses=prepared.uses,
                         metadata=old.metadata, provenance=provenance, max_file_bytes=max_file_bytes) as writer:
         for key, data in model.resources.items():
             writer.write_object(key, data)

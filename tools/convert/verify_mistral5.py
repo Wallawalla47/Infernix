@@ -329,11 +329,103 @@ def _verify_drafting_form(artifact: Artifact, name: str, binding: dict, ck: _Che
             ck.get(word)  # include optional source scales, even when the drafting form uses only BF16 words
 
 
+def _verify_heads(artifact: Artifact, ck: _Checkpoint, params: dict, tekken: dict) -> dict:
+    """Validate mapped proposal rows against the checkpoint head, independent of the converter's gathers."""
+    directory = artifact.directory
+    spec = directory.components["text"].get("proposal")
+    vocab, k = params["vocab_size"], params["dim"]
+    expected = set()
+    if spec is not None:
+        expected.update(("proposal/head", "proposal/token_ids"))
+    if "screen/output_head" in directory.bindings:
+        expected.add("screen/output_head")
+        if spec is not None:
+            expected.add("screen/proposal_head")
+    actual = {n for n in directory.bindings if n.startswith(("proposal/", "screen/"))}
+    if actual != expected:
+        raise AssertionError(f"inconsistent proposal or screen objects: {sorted(actual ^ expected)}")
+    if not expected:
+        return {}
+    head = ck.get("output.weight")
+    ids = None
+    result = {}
+
+    def tensor(name, fmt, layout, shape):
+        binding = directory.bindings[name]
+        if set(binding) != {"object"}:
+            raise AssertionError(f"{name}: expected a complete object")
+        obj = artifact.object(binding["object"])
+        if (obj.format, obj.layout, tuple(obj.shape)) != (fmt, layout, shape):
+            raise AssertionError(f"{name}: invalid format, layout or shape")
+        return memoryview(artifact.read_object(obj.id))
+
+    if spec is not None:
+        rows = spec["rows"]
+        if spec["domain"] != "indexed" or not 0 < rows <= vocab or "mtp" not in directory.components:
+            raise AssertionError("invalid proposal domain or missing MTP")
+        raw_ids = tensor("proposal/token_ids", "int32", "contiguous_le_v1", (rows,))
+        ids = np.frombuffer(raw_ids, dtype="<i4").astype(np.int64)
+        specials = tekken["config"]["default_num_special_tokens"]
+        if (ids.min() < 0 or ids.max() >= vocab or np.unique(ids).size != rows or
+                np.count_nonzero(ids < specials) != specials):
+            raise AssertionError("proposal token map must be unique, in range and include all specials")
+        if [u["input"] for u in directory.uses if u["parameter"] == "proposal/head"] != ["mtp/final_hidden"]:
+            raise AssertionError("proposal head needs exactly one MTP use")
+        fmt = "q4_g64_fp16"
+        g = row_split_geometry(fmt, (rows, k))
+        raw = tensor("proposal/head", fmt, "row_split_k128_v1", (rows, k))
+        for first in range(0, rows, 1024):
+            indices = ids[first:first + 1024]
+            planes = split_row_planes(raw, g, first, len(indices))
+            # Canonical absmax: binary32 division rounded to half, rescue nonzero
+            # underflows, choose nearest-even codes with the reciprocal of the stored scale.
+            matrix = np.zeros((len(indices), g.k_pad), dtype=np.float32)
+            matrix[:, :k] = head[torch.from_numpy(indices)].float().numpy()
+            groups = matrix.reshape(-1, 64)
+            peak = np.max(np.abs(groups), axis=1)
+            scales = (peak.astype(np.float64) / 7).astype(np.float32).astype("<f2")
+            scales[(peak > 0) & (scales == 0)] = 2.0 ** -24
+            inv = np.divide(1.0, scales.astype(np.float64), out=np.zeros(len(scales)), where=scales != 0)
+            codes = np.rint(groups * inv.astype(np.float32)[:, None]).clip(-8, 7).astype(np.int8).view(np.uint8)
+            packed = (codes[:, 0::2] & 15) | (codes[:, 1::2] << 4)
+            if scales.tobytes() != planes.scale or packed.tobytes() != planes.base:
+                raise AssertionError(f"proposal/head: Q4 codes or scales differ from mapped rows at {first}")
+        result["proposal_rows"] = rows
+        result["proposal_ids_sha256"] = hashlib.sha256(raw_ids).hexdigest()
+    if "screen/output_head" in expected:
+        fmt = "q2_g64_fp16"
+        g = row_split_geometry(fmt, (vocab, k))
+        raw = tensor("screen/output_head", fmt, "row_split_k128_v1", (vocab, k))
+        worst = 0.0
+        for first in range(0, vocab, 1024):
+            n = min(1024, vocab - first)
+            planes = split_row_planes(raw, g, first, n)
+            got = dequantize_row_split(planes, fmt, (n, k), dtype=torch.float32)
+            want = head[first:first + n].float()
+            error = torch.linalg.vector_norm(got - want, dim=1)
+            norm = torch.linalg.vector_norm(want, dim=1)
+            if not torch.isfinite(error).all() or (error > _DRAFT_ERROR[fmt] * norm).any():
+                raise AssertionError(f"screen/output_head: excessive row error from {first}")
+            worst = max(worst, float((error / norm.clamp_min(1e-30)).max()))
+        result["screen_max_relative_l2"] = worst
+        if ids is not None:
+            shape = (len(ids), k)
+            sub = tensor("screen/proposal_head", fmt, "row_split_k128_v1", shape)
+            src = split_row_planes(raw, g)
+            dst = split_row_planes(sub, row_split_geometry(fmt, shape))
+            for part in ("base", "scale"):
+                a = np.frombuffer(getattr(src, part), dtype=np.uint8).reshape(vocab, -1)
+                b = np.frombuffer(getattr(dst, part), dtype=np.uint8).reshape(len(ids), -1)
+                if not np.array_equal(a[ids], b):
+                    raise AssertionError(f"screen/proposal_head: mapped {part} words differ")
+    return result
+
+
 def _verify_uses(artifact: Artifact, ck: _Checkpoint, layers) -> dict:
     counts = {"mxfp8_stored": 0, "q8_canonical": 0, "as_stored": 0, "mtp_a16": 0}
     for use in artifact.directory.uses:
         name = use["parameter"]
-        if name.startswith("mtp/"):  # a drafter reads 16-bit activations and declares no load form
+        if name.startswith("mtp/") or name == "proposal/head":  # drafter uses 16-bit activations
             if use.get("activation_policy", "A16Only") != "A16Only" or "load_forms" in use or "auxiliaries" in use:
                 raise AssertionError(f"{name}: an MTP Use is A16Only with no load form")
             counts["mtp_a16"] += 1
@@ -395,7 +487,11 @@ def verify(model: Path, artifact_path: Path) -> dict:
             raise AssertionError("the vision config is not pixtral with params.json's vision_encoder")
         if artifact.read_object(text["resources"]["tekken.json"]) != (model / "tekken.json").read_bytes():
             raise AssertionError("tekken.json differs from the checkpoint's")
+        if "proposal" in text or any(n.startswith(("proposal/", "screen/")) for n in directory.bindings):
+            counts["heads"] = _verify_heads(artifact, ck, params, json.loads((model / "tekken.json").read_bytes()))
         for name in sorted(directory.bindings):
+            if name.startswith(("proposal/", "screen/")):
+                continue
             binding = directory.bindings[name]
             match = re.fullmatch(r"text/blocks/(\d+)/moe/experts", name)
             if match:

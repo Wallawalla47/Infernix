@@ -347,6 +347,28 @@ def test_the_proposal_head_and_the_screens_convert(tmp_path):
             ("q2_g64_fp16", "row_split_k128_v1", (64, 64)), ("q2_g64_fp16", "row_split_k128_v1", (16, 64))]
         weights = [obj.id for obj in artifact.objects if obj.id.startswith("weight/")]
         assert weights[-2:] == [s.id for s in screens]  # the last weight objects (the Uses' auxiliaries follow)
+        # The tiny fixture fits in one file. Object offsets are
+        # relative to the payload, after the file header.
+        offsets = [artifact.payload_offset + _object(artifact, n).offset for n in (
+            "proposal/token_ids", "proposal/head", "screen/output_head", "screen/proposal_head")]
+    from tools.convert.verify_mistral5 import verify
+
+    result = verify(tmp_path / "source", out)
+    assert result["heads"]["proposal_rows"] == 16
+    assert 0 < result["heads"]["screen_max_relative_l2"] < .75
+    original = out.read_bytes()
+    for offset, error in zip(offsets, ["token map", "Q4 codes", "screen/output_head", "screen/proposal_head"]):
+        changed = bytearray(original)
+        if offset == offsets[0]:
+            changed[offset:offset + 4] = changed[offset + 4:offset + 8]
+        elif offset == offsets[2]:
+            # Replace the entire first Q2 row, including its logical 64 codes.
+            changed[offset:offset + 16] = bytes(16)
+        else:
+            changed[offset] ^= 1
+        out.write_bytes(changed)
+        with pytest.raises(AssertionError, match=error):
+            verify(tmp_path / "source", out)
 
 
 @pytest.mark.parametrize(("components", "ranking", "message"), [
@@ -442,6 +464,35 @@ def test_the_report_records_each_expert_matrix_spread(tmp_path, workers):
 def _main(tmp_path, out, *extra, components="text,mtp,vision", recipe="mistral5_nano"):
     main(["--model", str(tmp_path / "source"), "--recipe", recipe, "--components", components, "--out", str(out),
           "--device", "cpu", *extra])
+
+
+def test_rebuild_heads_without_reencoding_mtp(tmp_path):
+    from tools.convert.verify_mistral5 import verify
+
+    _checkpoint(tmp_path / "source")
+    start, added, direct, changed = (tmp_path / f"{name}.infernix" for name in ("start", "added", "direct", "changed"))
+    _main(tmp_path, start)
+    ranking = _tekken_ranking(tmp_path, [(37 * t) % 64 for t in range(64)])
+    choices = ["--proposal", "--ranking", str(ranking), "--screen-heads"]
+    _main(tmp_path, added, *choices, "--proposal-rows", "16", "--rebuild-heads", str(start))
+    _main(tmp_path, direct, *choices, "--proposal-rows", "16")
+    _main(tmp_path, changed, *choices, "--proposal-rows", "32", "--rebuild-heads", str(added))
+    with Artifact(added) as new, Artifact(direct) as full:
+        assert new.directory.components == full.directory.components
+        assert new.directory.bindings == full.directory.bindings and new.directory.uses == full.directory.uses
+        assert all(new.read_object(o.id) == full.read_object(o.id) for o in full.objects)
+    original = verify(tmp_path / "source", start)
+    info = verify(tmp_path / "source", changed)
+    assert info["mtp_trial"] == original["mtp_trial"]
+    assert info["heads"]["proposal_rows"] == 32
+    assert _report(changed)["components"]["text"]["proposal"]["rows"] == 32
+    refused = tmp_path / "refused.infernix"
+    with pytest.raises(ValueError, match="all existing heads"):
+        _main(tmp_path, refused, "--screen-heads", "--rebuild-heads", str(added))
+    _rewrite(tmp_path / "source", lambda t: t["output.weight"].zero_())
+    with pytest.raises(ValueError, match="source differs from retained text head"):
+        _main(tmp_path, refused, *choices, "--proposal-rows", "16", "--rebuild-heads", str(start))
+    assert not refused.exists()
 
 
 def test_a_component_rebuild_changes_the_mtp_forms_alone(tmp_path):

@@ -54,7 +54,31 @@ this branch occupies about 62.4 GB. The verifier checks the MXFP4
 expert codes and scales and reconstructs the lossy draft payloads
 independently. The [public text route](cli.md#mistral-5-nano-text-generation)
 uses the text component. The additional components are for development.
-Select default, served or exact weights at load from the same file.
+The Engine selects served weights unless you specify a set or choose
+lossless. Explicit `--weights default` selects the smaller experimental
+Q8 set, which exceeded the IQS sample's quality limit.
+
+To try an indexed draft head on the same model, bind a
+[Tekken training ranking](../tools/freq_corpus/README.md#mistral-5-nano-assistant-text-counts)
+to that checkpoint. Reuse the original artifact's MTP and trunk.
+
+```bash
+python3.11 -m tools.convert --model "$source_dir" --recipe mistral5_nano \
+  --components text,mtp,vision --device cpu --proposal \
+  --ranking OUT/ranking.train.counts.i64 --proposal-rows 131072 \
+  --rebuild-heads models/mistral5-nano.infernix --out models/nano-indexed.infernix
+python3.11 -m tools.convert.verify_mistral5 --model "$source_dir" \
+  --artifact models/nano-indexed.infernix
+```
+
+`--rebuild-heads` writes a new artifact. It compares the source
+vocabulary matrix with the retained BF16 head, regenerates only
+the requested proposal and screens, and verifies the copied
+objects byte for byte. Keep the same components and MTP formats.
+Use `--screen-heads` to add the two-bit copies. When updating
+an existing proposal or screens, specify all the heads to keep.
+The verifier checks the ID map, Q4 codes and scales, and any
+screens against the vocabulary matrix.
 
 For Qwen3.6-27B floating-point source weights:
 
