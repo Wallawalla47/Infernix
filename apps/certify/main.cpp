@@ -721,10 +721,15 @@ std::string engine_vocabulary(const infernix::Engine& engine) {
 
 std::vector<perplexity::ReferenceWindow> read_reference(const Options& options, const certify::Corpus& corpus,
                                                         const std::vector<certify::Window>& windows,
-                                                        const std::string& vocabulary) {
+                                                        const std::string& vocabulary, json* nano_baseline = nullptr) {
     std::vector<perplexity::ReferenceWindow> out(windows.size());
     std::vector<bool> found(windows.size(), false);
-    (void)reference_metadata(options);
+    const auto metas = reference_metadata(options);
+    if (nano_baseline && !metas.empty() && metas.front().contains("identity") &&
+        metas.front().at("identity").contains("mistral5")) {
+        // Preserve the operands this arm saw even if a path is reused later.
+        *nano_baseline = metas.front().at("identity");
+    }
     for (const std::filesystem::path& path : options.references) {
         perplexity::ReferenceReader reader(path);
         const perplexity::ReferenceHeader& header = reader.header();
@@ -1218,7 +1223,17 @@ int run_prefill(const Options& options) {
     }
     infernix::Engine engine(engine_options);
     const std::vector<certify::Window> windows = certify::load_windows(engine, corpus);
-    const std::vector<perplexity::ReferenceWindow> references = read_reference(options, corpus, windows, engine_vocabulary(engine));
+    json baseline;
+    const auto references = read_reference(options, corpus, windows, engine_vocabulary(engine), &baseline);
+    if (options.noise_seed && engine.load_summary().weights_converted_at_load) {
+        Options clean = options;
+        clean.noise_seed = 0;
+        clean.noise_units = Options{}.noise_units;
+        clean.noise_scale = 1.0F;
+        if (reference_identity(clean, engine) != baseline) {
+            throw std::invalid_argument("Mistral 5 noise twin requires its own unperturbed reference");
+        }
+    }
     RowWriter rows(std::filesystem::path(options.out.string() + ".positions.csv"),
                    std::filesystem::path(options.out.string() + ".json"));
     for (std::size_t w = 0; w < windows.size(); ++w) {
@@ -1250,6 +1265,7 @@ int run_prefill(const Options& options) {
     meta["kv_dtype"]         = effective_kv(options, engine);
     meta["logits_dtype"]     = options.logits;
     meta["reference"]        = reference_paths(options);
+    if (!baseline.is_null()) { meta["reference_identity"] = baseline; }
     meta["window_identity"]  = window_identity(options, windows);
     meta["prefill_chunk"]    = engine.options().prefill_chunk;
     meta["load"]             = load_json(engine);
@@ -1291,7 +1307,8 @@ int run_decode(const Options& options) {
     engine_options.speculative = decode_speculation(options);
     infernix::Engine engine(engine_options);
     const std::vector<certify::Window> windows = certify::load_windows(engine, corpus);
-    const std::vector<perplexity::ReferenceWindow> references = read_reference(options, corpus, windows, engine_vocabulary(engine));
+    json baseline;
+    const auto references = read_reference(options, corpus, windows, engine_vocabulary(engine), &baseline);
 
     // Window-major: a window's segments run together, so in a prefix-reuse run they resume from its warm prefix.
     std::vector<Segment> segments;
@@ -1413,6 +1430,7 @@ int run_decode(const Options& options) {
     meta["kv_dtype"]             = options.kv;
     meta["logits_dtype"]         = options.logits;
     meta["reference"]            = reference_paths(options);
+    if (!baseline.is_null()) { meta["reference_identity"] = baseline; }
     meta["window_identity"]      = window_identity(options, windows);
     meta["windows"]              = options.windows;
     meta["concurrency"]          = options.concurrency;

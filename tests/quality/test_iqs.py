@@ -113,10 +113,13 @@ def test_a_twin_of_another_artifact_sets_no_floor(tmp_path: Path) -> None:
     meta = json.loads(meta_path.read_text(encoding="utf-8"))
     meta["artifact"] = "D:/models/a.infernix"
     meta_path.write_text(json.dumps(meta), encoding="utf-8")
-    assert iqs.floor_of(twin, artifact="D:/models/a.infernix") is not None
+    path = write_arm(tmp_path, "native", *synthetic(rng, 8, 200, 2.5e-3, 0.004), windows=8)
+    edit_meta(path, artifact="D:/models/a.infernix")
+    assert iqs.floor_of(twin, candidate=iqs.load_arm(path)) is not None
     assert iqs.floor_of(twin) is not None  # a single arm decided by hand names no artifact to hold it to
+    edit_meta(path, artifact="D:/models/b.infernix")
     with pytest.raises(iqs.Unusable, match="not on the arm's artifact"):
-        iqs.floor_of(twin, artifact="D:/models/b.infernix")
+        iqs.floor_of(twin, candidate=iqs.load_arm(path))
 
 
 def test_noise_floor_raises_a_budget_by_kappa(tmp_path: Path) -> None:
@@ -571,6 +574,45 @@ def test_nano_parts_require_matching_weights_and_expert_inputs(tmp_path: Path) -
     (tmp_path / "ref8.bin.json").unlink()
     with pytest.raises(iqs.Unusable, match="missing Mistral 5 reference"):
         iqs.load_arm([a, b])
+
+
+def test_nano_noise_twin_perturbs_the_reference_not_the_candidate(tmp_path: Path) -> None:
+    rng = np.random.default_rng(325)
+    route = {"weights": "served", "reference_experts": "mxfp8"}
+    ref = {"artifact": [{"name": "nano", "modified": 23}], "route": "design", "noise_seed": 0,
+           "mistral5": route, "kv_dtype": "fp8-blocked", "logits_dtype": "fp32",
+           "prefill_signature": "mistral5-reference-mxfp8-fp8-blocked"}
+    a = write_arm(tmp_path, "candidate", *synthetic(rng, 8, 50, 2e-4, 0.002), windows=8)
+    t = write_arm(tmp_path / "t", "twin", *synthetic(rng, 8, 50, 2e-4, 0.002), windows=8, route="noise_twin")
+    edit_meta(tmp_path / "ref0.bin", identity=ref)
+    edit_meta(t.parent / "ref0.bin", identity=ref)
+    edit_meta(a, artifact="nano", reference_identity=ref, kv_dtype="int8", load={"mistral5": {"weights": "default"}})
+    load = {"mistral5": route, "prefill_signature": ref["prefill_signature"]}
+    settings = dict(artifact="nano", arm="prefill", reference_identity=ref, kv_dtype="fp8-blocked", logits_dtype="fp32", load=load,
+                    noise_seed=20261022, noise_scale=1., noise_units=511)
+    edit_meta(t, **settings)
+    candidate = iqs.load_arm(a)
+    assert iqs.floor_of(t, candidate=candidate)
+    for change in ({"reference_identity": None}, {"kv_dtype": "bf16"}, {"logits_dtype": "bf16"},
+                   {"noise_scale": 0.5}, {"noise_seed": 0},
+                   {"noise_units": 7}, {"arm": "decode"}, {"load": {}}, {"load": {**load, "prefill_signature": "x"}},
+                   {"load": {**load, "mistral5": {**route, "weights": "exact"}}},
+                   {"load": {**load, "mistral5": {**route, "reference_experts": "bf16"}}}):
+        edit_meta(t, **(settings | change))
+        with pytest.raises(iqs.Unusable, match="Mistral 5"):
+            iqs.floor_of(t, candidate=candidate)
+    edit_meta(t, **settings)
+    for change in ({"noise_seed": 42}, {"artifact": [{"name": "nano", "modified": 24}]}, {"route": "lossless"}):
+        edit_meta(t.parent / "ref0.bin", identity=ref | change)
+        with pytest.raises(iqs.Unusable, match="Mistral 5"):
+            iqs.floor_of(t, candidate=candidate)
+        edit_meta(t, reference_identity=ref | change)
+        with pytest.raises(iqs.Unusable, match="Mistral 5"):
+            iqs.floor_of(t, candidate=candidate)
+        edit_meta(t, **settings)
+    (t.parent / "ref0.bin.json").unlink()
+    with pytest.raises(iqs.Unusable, match="Mistral 5"):
+        iqs.floor_of(t, candidate=candidate)
 
 
 def test_a_mask_of_another_corpus_or_window_is_refused(tmp_path: Path) -> None:

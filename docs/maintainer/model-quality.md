@@ -74,7 +74,11 @@ reference. Keep the reference metadata with every arm. When pooling
 separately run Nano arms, `iqs.py` checks their reference identities
 in addition to the evaluated configuration. A prefill or decode arm can choose its own `--weights` and KV
 storage. Exact prefill comparisons use `--lossless`, plus `--design` when
-measuring the design reference.
+measuring the design reference. A Nano noise floor requires the full
+seeded prefill twin of the arm's unperturbed reference. Keep the same
+reference identity, weights, expert arithmetic, KV, logits and prefill
+signature on the twin. The evaluated route can differ from that reference.
+Thinned and per-unit runs diagnose sources of drift and cannot set budgets.
 
 Nano decode arms with `--spec mtp` use the Engine's automatic head
 selection. Specify `--lm-head-draft` for a stored shortlist or

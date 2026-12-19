@@ -146,6 +146,7 @@ class Arm:
     domains: dict[int, str] = field(default_factory=dict)
     unscored: dict[str, float] | None = None  # the estimate over the positions the model does not write
     unscored_positions: int = 0
+    nano_reference: dict | None = None  # complete identity across every reference used by this arm
 
     @property
     def name(self) -> str:
@@ -316,27 +317,37 @@ def load_arm(prefix: Path | Sequence[Path], scored: Path | None = None, policy: 
     # one whose reference has gone says so (window_source "missing") rather than losing its domain checks unseen.
     source = "arm"
     nano_reference = None
-    check_reference = len(parts) > 1 and bool((meta.get("load") or {}).get("mistral5"))
+    nano = bool((meta.get("load") or {}).get("mistral5"))
+    check_reference = len(parts) > 1 and nano
+    complete_reference = nano
     for p, (m, _) in zip(parts, loaded):
         recorded = {int(e["index"]): e for e in m.get("window_identity", [])}
+        captured = m.get("reference_identity")
+        if not captured:
+            complete_reference = False
         references = m.get("reference", [])
+        if not references:
+            complete_reference = False
         if check_reference and not references:
             raise Unusable(f"{p}: no Mistral 5 reference for a multi-part arm")
         found = False
         for reference in [references] if isinstance(references, str) else references:
             ref_meta = Path(str(reference) + ".json")
             if not ref_meta.is_file():
+                complete_reference = False
                 if check_reference:
                     raise Unusable(f"{p}: missing Mistral 5 reference metadata {ref_meta}")
                 continue
             found = True
             baseline = json.loads(ref_meta.read_text(encoding="utf-8"))
-            if check_reference:
+            if nano:
                 # Each invocation has validated its own reference
                 # parts. Different invocations might still have used
                 # different operands from the same .infernix file.
                 identity = baseline.get("identity") or {}
-                if not identity.get("mistral5") or (nano_reference is not None and identity != nano_reference):
+                if (check_reference and not identity.get("mistral5") or
+                        captured and identity != captured or
+                        nano_reference is not None and identity != nano_reference):
                     raise Unusable(f"{p}: incompatible Mistral 5 reference identity in {ref_meta}")
                 nano_reference = identity
             for entry in baseline.get("windows", []):
@@ -359,7 +370,8 @@ def load_arm(prefix: Path | Sequence[Path], scored: Path | None = None, policy: 
     prefix = parts[0]
     window, position = data[:, 0].astype(np.int64), data[:, 2].astype(np.int64)
     arm = Arm(prefix=prefix, meta=meta, window=window, kl=data[:, 3], top_mass=data[:, 4], flip=data[:, 5],
-              dnll=data[:, 6], position=position, domains=domains)
+              dnll=data[:, 6], position=position, domains=domains,
+              nano_reference=nano_reference if complete_reference else None)
     if scored is not None:
         flags = load_scored(scored)
         check_mask(scored, ids, meta)
@@ -576,9 +588,33 @@ def disclose(arm: Arm, kv: str | None, policy: Policy = POLICY) -> dict:
             "unscored": {"positions": arm.unscored_positions, "estimate": arm.unscored}}
 
 
+def check_nano_twin(twin: Arm, candidate: Arm | None) -> None:
+    """The twin perturbs the reference. The evaluated route may use other weights and KV."""
+    load = twin.meta.get("load") or {}
+    actual = load.get("mistral5")
+    target = candidate and (candidate.meta.get("load") or {}).get("mistral5")
+    if not actual and not target:
+        return
+    ref = twin.nano_reference
+    if not ref or not ref.get("artifact") or ref.get("noise_seed") != 0 or (
+            candidate is not None and (not target or candidate.nano_reference != ref or
+                                       not candidate.meta.get("artifact"))):
+        raise Unusable(f"{twin.prefix}: missing or incompatible Mistral 5 reference for the noise twin")
+    if (not actual or actual != ref.get("mistral5") or
+            ref.get("route") != ("design" if "reference_experts" in actual else "lossless") or
+            not load.get("prefill_signature") or load["prefill_signature"] != ref.get("prefill_signature") or
+            any(not twin.meta.get(k) or twin.meta[k] != ref.get(k) for k in ("kv_dtype", "logits_dtype"))):
+        raise Unusable(f"{twin.prefix}: Mistral 5 noise twin did not run its reference configuration")
+    # A per-unit or thinned run diagnoses sensitivity. Only the full twin sets budgets.
+    if (twin.meta.get("arm") != "prefill" or not twin.meta.get("artifact") or
+            not twin.meta.get("noise_seed") or twin.meta.get("noise_units") != 0x1ff or
+            twin.meta.get("noise_scale") != 1):
+        raise Unusable(f"{twin.prefix}: expected a full-strength Mistral 5 prefill noise twin")
+
+
 def floor_of(twin: Path | Sequence[Path] | None, scored: Path | None = None,
-             policy: Policy = POLICY, artifact: str | None = None) -> dict[str, float] | None:
-    """The noise floor a twin sets; `artifact`, the decided arm's (its metadata's), must be the twin's own: another
+             policy: Policy = POLICY, *, candidate: Arm | None = None) -> dict[str, float] | None:
+    """The noise floor a twin sets. The decided arm's artifact must be the twin's own: another
     model's twin sets another floor (RX-1335). The set and the KV format may differ by design (a long-set arm takes
     the main-set BF16 twin)."""
     if twin is None:
@@ -587,6 +623,8 @@ def floor_of(twin: Path | Sequence[Path] | None, scored: Path | None = None,
     if arm.meta.get("route") != "noise_twin":
         raise Unusable(f"{twin} is not a noise-twin run")
     measured = arm.meta.get("artifact")
+    artifact = candidate.meta.get("artifact") if candidate is not None else None
+    check_nano_twin(arm, candidate)
     if artifact is not None and measured is not None and measured != artifact:
         raise Unusable(f"{twin}: the noise twin was measured on {measured}, not on the arm's artifact {artifact}")
     # The twin's measurement must be valid as an arm's (C0): an infinite KL in it would raise every budget it sets
@@ -668,7 +706,7 @@ def run_certificate(plan_path: Path, out: Path, policy: Policy) -> int:
             # the noise twin always ran on the main set, whatever set the arm ran on
             twin_scored = base / item["twin_scored"] if item.get("twin_scored") else scored
             arm = load_arm(parts(base, item["arm"]), scored, policy)
-            floor = (floor_of(parts(base, item["twin"]), twin_scored, policy, arm.meta.get("artifact"))
+            floor = (floor_of(parts(base, item["twin"]), twin_scored, policy, candidate=arm)
                      if item.get("twin") else None)
             decision = decide(arm, policy, floor)
             decision["label"] = item.get("label", item["arm"])
@@ -738,7 +776,7 @@ def main(argv: list[str] | None = None) -> int:
             return run_certificate(args.plan, args.out, policy)
         if args.command == "decide":
             arm = load_arm(args.arm, args.scored, policy)
-            result = decide(arm, policy, floor_of(args.twin, args.scored, policy, arm.meta.get("artifact")))
+            result = decide(arm, policy, floor_of(args.twin, args.scored, policy, candidate=arm))
             print_decision(result)
         else:
             result = disclose(load_arm(args.arm, args.scored, policy), args.kv, policy)
