@@ -4869,6 +4869,78 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
   throughput and memory against dedicated staging. Include the
   §9.8 integer MMA candidate in this decision.
 
+- **Built (2026-12-19, Codex)** — `255e637a8`, claim
+  `c76f832e6`. `src/models/mistral5/program/{program.h,
+  experts.cpp,generation.cpp,score.cpp}`. In the §11 C1
+  served INT8 K0/K1 pinned-bank route, borrow a contiguous
+  run of frames on prefill ≥512. Lend after an image encode
+  and before landing reservations, order both expert streams
+  after any relocation, then give back after the trunk joins
+  compute. Fall back within available capacity. Retire the
+  writers before unwinding a partially submitted pass. Graphs
+  and short calls keep their fixed 32-slot buffer.
+  - Windows RTX 5090 MSVC CUDA 13.4 Release, §9.8
+    `a80315a65` build and threshold checks. Same
+    `infernix_bench` arguments and aggregation as
+    `020539117` including `--output-file
+    loan-pp-1/<arm>-k<K>.json`, K0 a/e/f/g/h then
+    K1 reverse. `INFERNIX_TMP_MISTRAL5_LANDING_OVERLAP`
+    0/4/5/6/7 in table order. Serial 32, permanent
+    2×128, then loans 2×64, 2×128, 2×256. Use this
+    window's controls because the absolute timings moved
+    across windows. The two-control comparison to the
+    previous build is included below.
+
+  | K | Arm | Load s | Frames | Workspace B | Prefill s in order | Prompt tok/s | Decode tok/s | Total s |
+  |---|---|---:|---:|---:|---|---:|---:|---:|
+  | 0 | a | 11.10 | 7016 | 1365108992 | 2.945,2.151,2.165,2.149 | 1741.09 | 133.89 | 13.281 |
+  | 0 | e | 10.78 | 6792 | 2113792256 | 2.645,1.946,1.925,1.934 | 1938.67 | 133.78 | 12.325 |
+  | 0 | f | 10.98 | 7016 | 1365108992 | 2.539,1.912,1.907,1.903 | 1983.23 | 134.37 | 12.115 |
+  | 0 | g | 10.78 | 7016 | 1365108992 | 2.606,1.922,1.927,1.941 | 1951.39 | 134.78 | 12.237 |
+  | 0 | h | 10.79 | 7016 | 1365108992 | 2.653,2.009,2.044,2.037 | 1873.93 | 133.13 | 12.621 |
+  | 1 | a | 10.94 | 6700 | 1421513728 | 2.781,2.155,2.136,2.138 | 1778.92 | 151.96 | 12.636 |
+  | 1 | e | 10.89 | 6476 | 2170196992 | 2.643,1.987,1.959,1.961 | 1916.48 | 152.95 | 11.958 |
+  | 1 | f | 10.89 | 6700 | 1421513728 | 2.532,1.948,1.944,1.936 | 1959.72 | 153.40 | 11.752 |
+  | 1 | g | 10.91 | 6700 | 1421513728 | 2.620,1.993,1.975,1.982 | 1911.73 | 153.11 | 11.969 |
+  | 1 | h | 10.93 | 6700 | 1421513728 | 2.658,2.077,2.091,2.089 | 1837.86 | 152.37 | 12.320 |
+
+  - Python 3.11 json sums as above. Compared with §9.8's
+    previous controls b and d, serial prompt rates here
+    fell 8.64/4.98% (K0/K1) and fixed overlap fell
+    5.17/3.28%. No isolated cause. All 20 K1 requests
+    accepted 46/81.
+  - Within this run every staged arm beat serial prefill
+    and total on every request (32 pairs). Decode time vs
+    serial, K0/K1, e +.09/−.64%, f −.35/−.93%, g
+    −.66/−.75%, h +.57/−.26%. Slower decode pairs of 8
+    (largest loss) e 6 (+.59%), f 3 (+.32%), g 2
+    (+.46%), h 4 (+2.43%). K0 g had the best pooled
+    decode despite taking longer to prefill than f.
+  - f saved 12.21/9.23% prefill and 8.78/6.99% total vs
+    a. It beat the permanent buffer e on prefill and total
+    in 8/8 pairs, pooled prefill times −2.25/−2.21%,
+    totals −1.70/−1.72%. Decode −.44/−.29%, three
+    losses through +.71%. K1 f vs e gained 43/51/33/18
+    decode hits. Retained 224 frames, avoided 748683264 B
+    of extra workspace. Doubling the loan f→g then g→h
+    slowed prefill and total in all pairs. Largest increase
+    +6.08% prefill, +4.85% total on the second doubling.
+    f is the 4K candidate. Check across shorter widths.
+  - With g, `INFERNIX_TEST_MISTRAL5_FULL=<full>
+    INFERNIX_TEST_MISTRAL5_CORPUS=r1-4096.ids
+    INFERNIX_TEST_MISTRAL5_GRAPHS=1
+    infernix_mistral5_prefill_real_test` passed. Eager
+    vs graphs matched dense and sparse logits, 31 greedy
+    IDs and K1 12/18 acceptance. K0/K1 7022/6706 frames
+    and 6766/6450 warm prompt hits. Same command without
+    GRAPHS passed automatic planning under pressure and
+    chunk comparisons at 128/512/1024/2048/4096. Each
+    0/1572864 differing raw logits against 128 on two
+    histories, including the serial→overlap change.
+    No new fault injection, no proof of short-width gains,
+    no isolated relocation timing. Links, tables and
+    `git diff --cached --check` passed.
+
 - **Claimed (2026-12-19, Codex)** — §16 explicit
   `--expert-tail-skip` on Nano. Reuse the rank-based
   offload planner in decode and verification, including
