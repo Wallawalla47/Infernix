@@ -1923,6 +1923,14 @@ form, and `gdn_replay_fold`'s GDP geometry).
     `git diff --cached --check` passed. The Nano program's
     opt-in and end-to-end checks follow separately.
 
+- **Claimed (2026-12-19, Codex)** — Try a parallel grid for
+  the original column-invariant BF16 route, including the
+  index key parent left on that route by the MMA candidate.
+  Compare fixed 16-column launches with multi-column grids
+  and warp reduce-scatter in the same XOR order. Require all
+  output bytes and the independent oracle, then paired model
+  timing without changing the weight or arithmetic profile.
+
 - **Built (2026-12-19, Codex)** — `d237f6fde` exposes
   `--fast-path bf16-prompt-mma` for served generation and
   scoring. Files `include/infernix/types.h`,
