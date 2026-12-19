@@ -80,6 +80,27 @@ reference identity, weights, expert arithmetic, KV, logits and prefill
 signature on the twin. The evaluated route can differ from that reference.
 Thinned and per-unit runs diagnose sources of drift and cannot set budgets.
 
+For the Nano IQS plan use a `mistral5` entry in `LOCAL.json` with
+`path` set to the text and MTP artifact. The `--only` keys
+`mistral5`, `mistral5-exact` and `mistral5-q8` select served,
+stored and experimental Q8 weights. They share the original lossless
+capture and replay. Served and Q8 use separate BF16 KV design
+references with MXFP8 expert inputs. The served configuration also
+measures the blocked codec against that same design on BF16 KV, then
+judges native blocked and INT8 runs against blocked serving arithmetic
+and its full twin. This INT8 comparison includes the change of codec.
+The planner has no exact INT8 Nano reference. The experimental Q8
+weight decision remains subject to the separate matched weight gate.
+
+`python -m tools.quality.certify plan --artifacts LOCAL.json --build
+BUILD --store STORE --out RUN --only mistral5 --mode release
+--reference-windows 8` divides each main reference and twin into
+eight-window invocations. Every invocation has its own range in the
+filename. The smaller parts cover the same documents and keep the
+same scored mask. This option does not bound whole candidate arms
+or acquire a GPU reservation. A plan alone cannot qualify the model.
+The independent whole-capture G1 comparison is required.
+
 Nano decode arms with `--spec mtp` use the Engine's automatic head
 selection. Specify `--lm-head-draft` for a stored shortlist or
 `--no-lm-head-draft` for the full-head control. Check

@@ -24,7 +24,8 @@ LOCAL.json maps each artifact key to this machine's files:
   {"q27": {"path": "E:/.../qwen3_8_27b_nvfp4-official.ninfer"},
    "rc": {"path": ".../Uncensored-NVFP4-Infernix-00001-of-00003.infernix", "ngram_volume": ".../x.ngram"},
    "d8": {..., "draft_model": ".../Qwen3.8-Flash-Next-DFlash2-Infernix.infernix"},
-   "q4m": {"path": ".../Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix", "ngram_volume": ".../x.ngram"}, ...}
+   "q4m": {"path": ".../Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix", "ngram_volume": ".../x.ngram"},
+   "mistral5": {"path": ".../mistral5-nano.infernix"}}
 Keys absent from LOCAL.json (or excluded by --only) are left out of the plan, and the certificate says so.
 
 G1 (block B): the run captures the lossless route's logits (STORE/<artifact>/conformance); the CPU comparison
@@ -54,9 +55,9 @@ ROOT = Path(__file__).resolve().parents[2]
 CORPUS = ROOT / "eval" / "corpora" / "iqs-1" / "manifest.json"
 
 KV_FORMATS = ("int8", "fp8", "nvfp4", "k8v4", "vq2", "k4v2")
-KV_REPRESENTATIVES = ("q27gw", "rc")          # one per attention family (Qwen3.5, Qwen3.8-Flash-Next)
+KV_REPRESENTATIVES = ("q27gw", "rc", "mistral5")
 LONG_REPRESENTATIVES = ("q27gw", "q35", "rc")  # dense Qwen3.5, MoE Qwen3.5, Flash-Next
-CONFORMANCE = ("q27gw", "q35", "fp8", "q4m")   # G1: one artifact per architecture (Flash-Next: the official FP8)
+CONFORMANCE = ("q27gw", "q35", "fp8", "q4m", "mistral5")
 CAPTURE = ("--windows", "0,8,16,24", "--tokens", "512", "--every", "16")  # 4 sequences, 31 positions each
 # What a G1 result must record to stand for conformance: a comparison of every captured sequence (RX-137). A result
 # written before the shadow recorded its coverage, or a partial diagnostic run, fails the check until it is rerun.
@@ -87,6 +88,7 @@ STRESS = ("--concurrency", "4", "--prefix-reuse", "--warm-tokens", "200", "--kv-
 TIMED_OUT = -9  # a step's exit code when its watchdog killed it: a failure of the infrastructure, not of the check
 
 FN_MTP = ("--spec", "mtp", "--draft-tokens", "auto", "--ngram-draft-tokens", "7")
+NANO_MTP = ("--spec", "mtp", "--draft-tokens", "auto")
 
 
 @dataclass(frozen=True)
@@ -94,13 +96,20 @@ class Config:
     """One certified configuration: an artifact with the engine options that define its declared design."""
     key: str
     artifact: str                 # LOCAL.json key
-    family: str                   # qwen3_5 | qwen4
+    family: str                   # qwen3_5 | qwen4 | mistral5
     declared: bool                # declares activation quantization: R(A, bf16) is the design reference
     stress: tuple[str, ...]       # the stress arm's speculation: the artifact's default drafter
     extra: tuple[str, ...] = ()   # engine options of the configuration itself
     tree: tuple[str, ...] = ()    # a one-request DFlash2 tree-verification arm
     specdist: bool = False        # end-to-end speculative-sampling distribution check
     representative: bool = False  # long generation and task audits
+    weights: str | None = None    # Nano load policy for design and evaluated arms only
+
+    def codecs(self) -> tuple[str, ...]:
+        # Only FP8-blocked currently has an exact compressed Nano reference.
+        if self.family == "mistral5":
+            return ("fp8-blocked",) if self.declared else ()
+        return KV_FORMATS
 
 
 CONFIGS = (
@@ -122,6 +131,10 @@ CONFIGS = (
     # Qwen4-35B-A3B, its recommended Dense8 artifact (8-bit prompt activations by default: a declared design).
     Config("q4m", "q4m", "qwen4", True,
            ("--spec", "dflash2", "--draft-tokens", "auto", "--lm-head-draft")),
+    Config("mistral5", "mistral5", "mistral5", True, NANO_MTP, specdist=True,
+           representative=True, weights="served"),
+    Config("mistral5-exact", "mistral5", "mistral5", False, NANO_MTP, weights="exact"),
+    Config("mistral5-q8", "mistral5", "mistral5", True, NANO_MTP, weights="default"),
 )
 
 
@@ -153,17 +166,16 @@ def main_windows() -> int:
     return count
 
 
-def layer_path(path: Path, layer: int, legacy: bool = True) -> Path:
-    """Layer k of a stored main-set item: windows 32k .. 32k+31. Layer 0 of a reference keeps the name it had
-    before the corpus grew (legacy); twins and arms always carry their window range."""
-    if layer == 0 and legacy:
+def layer_path(path: Path, layer: int, legacy: bool = True, width: int = LAYER) -> Path:
+    """Only the standard first reference part has no range suffix."""
+    if layer == 0 and legacy and width == LAYER:
         return path
-    suffix = f".w{layer * LAYER}-{(layer + 1) * LAYER - 1}"
+    suffix = f".w{layer * width}-{(layer + 1) * width - 1}"
     return path.with_name(path.stem + suffix + path.suffix) if path.suffix == ".ref" else Path(str(path) + suffix)
 
 
-def window_list(layer: int) -> str:
-    return ",".join(str(w) for w in range(layer * LAYER, (layer + 1) * LAYER))
+def window_list(layer: int, width: int = LAYER) -> str:
+    return ",".join(str(w) for w in range(layer * width, (layer + 1) * width))
 
 
 def exe(build: Path, name: str) -> str:
@@ -193,7 +205,7 @@ def ctest_exe() -> str:
 
 class Planner:
     def __init__(self, local: dict, build: Path, store: Path, run: Path, mode: str, only: set[str] | None,
-                 kv_cells: list[str] = (), reuse: Path | None = None):
+                 kv_cells: list[str] = (), reuse: Path | None = None, reference_windows: int = LAYER):
         self.local, self.build, self.store, self.run, self.mode = local, build, store, run, mode
         # An earlier run on a build whose serving, default and reproducible routes this build leaves unchanged:
         # its end-to-end, functional and conformance results and its single-request default arms are reused.
@@ -210,14 +222,19 @@ class Planner:
         self.left_out = [c.key for c in CONFIGS if c not in self.configs]
         # The KV formats measured beyond BF16, per configuration: every format on the representatives, and
         # the release's rotation cells (KEY:FORMAT).
-        self.kv_cells: dict[str, list[str]] = {key: list(KV_FORMATS) for key in KV_REPRESENTATIVES}
+        codecs = {c.key: c.codecs() for c in CONFIGS}
+        self.kv_cells = {key: list(codecs[key]) for key in KV_REPRESENTATIVES}
         for cell in kv_cells:
             key, _, kv = cell.partition(":")
-            if key not in {c.key for c in CONFIGS} or kv not in KV_FORMATS:
-                raise SystemExit(f"--kv-cell {cell}: expected KEY:FORMAT, FORMAT one of {', '.join(KV_FORMATS)}")
+            if key in codecs and not codecs[key]:
+                raise SystemExit(f"--kv-cell {cell}: {key} uses the lossless BF16 reference only")
+            if key not in codecs or kv not in codecs[key]:
+                raise SystemExit(f"--kv-cell {cell}: expected KEY:FORMAT, FORMAT one of "
+                                 f"{', '.join(codecs.get(key, KV_FORMATS))}")
             if kv not in self.kv_cells.setdefault(key, []):
                 self.kv_cells[key].append(kv)
         self.layers = main_windows() // LAYER
+        self.reference_windows = reference_windows
         self.steps: list[Step] = []
         self.decisions: list[dict] = []
         self.disclosures: list[dict] = []
@@ -242,7 +259,8 @@ class Planner:
 
     def parts(self, path: Path, legacy: bool = True) -> list[Path]:
         """A stored main-set item's layers, in window order."""
-        return [layer_path(path, k, legacy) for k in range(self.layers)]
+        return [layer_path(path, k, legacy, self.reference_windows)
+                for k in range(self.layers * LAYER // self.reference_windows)]
 
     def reference_args(self, path: Path, set_name: str = "main") -> list[str]:
         out = []
@@ -276,7 +294,13 @@ class Planner:
 
     def certify_step(self, block: str, name: str, command: str, config: Config, args: list[str], out: Path,
                      minutes: int, set_name: str = "main", outputs: list[Path] | None = None) -> None:
-        argv = [self.certify, command, *self.artifact_args(config), "--corpus", str(CORPUS), "--set", set_name,
+        # Mask, capture and the shared exact reference must not inherit a
+        # design's load policy. Their input is the original artifact.
+        evaluated = command in ("prefill", "decode") or "--design" in args
+        selection = ["--weights", config.weights] if config.weights and evaluated else []
+        if config.weights and "--design" in args:
+            selection += ["--reference-experts", "mxfp8"]
+        argv = [self.certify, command, *self.artifact_args(config), *selection, "--corpus", str(CORPUS), "--set", set_name,
                 "--out", str(out), *args]
         if outputs is None:
             # done when the payload exists beside its metadata: the reference's scores, an arm's rows (a reader of
@@ -318,8 +342,11 @@ class Planner:
             if c.key in LONG_REPRESENTATIVES:
                 self.certify_step("C4", f"ref-{c.artifact}-long-lossless", "reference", c, [],
                                   self.lossless(c.artifact, "long"), 180, set_name="long")
-        for c in self.configs:
-            if c.key in CONFORMANCE:
+        # The three Nano weight choices share one lossless reference,
+        # capture and replay, including runs of just one choice.
+        artifacts = {c.artifact: c for c in self.configs}
+        for c in artifacts.values():
+            if c.artifact in CONFORMANCE:
                 self.capture(c)
         if self.mode == "release":
             self.spot_checks()
@@ -341,27 +368,29 @@ class Planner:
         return name if layer == 0 else f"{name}-L{layer}"
 
     def design_reference(self, c: Config, kv: str, block: str) -> None:
-        """A design reference, layer by layer, measured against the lossless one in the same pass."""
+        """Compare a Nano KV codec with the same arithmetic on uncompressed KV."""
         design = self.design(c, kv)
+        base = self.reference(c, "bf16") if c.family == "mistral5" and kv != "bf16" else self.lossless(c.artifact)
         for k, part in enumerate(self.parts(design)):
             self.certify_step(block, self.layer_name(f"ref-{c.key}-design-{kv}", k), "reference", c,
-                              ["--design", "--kv-dtype", kv, *self.reference_args(self.lossless(c.artifact)),
-                               "--windows", window_list(k)], part, 120, outputs=compared(part))
+                              ["--design", "--kv-dtype", kv, *self.reference_args(base),
+                               "--windows", window_list(k, self.reference_windows)], part, 120, outputs=compared(part))
 
     def references(self, c: Config) -> None:
         for k, part in enumerate(self.parts(self.lossless(c.artifact))):
             self.certify_step("C1", self.layer_name(f"ref-{c.artifact}-lossless", k), "reference", c,
-                              ["--windows", window_list(k)], part, 120)
+                              ["--windows", window_list(k, self.reference_windows)], part, 120)
         if c.declared:
             self.design_reference(c, "bf16", "C1")
-            self.disclosures.append({"label": f"{c.key} declared design (activation quantization, bf16 KV)",
+            change = "weights and activation quantization" if c.weights else "activation quantization"
+            self.disclosures.append({"label": f"{c.key} declared design ({change}, bf16 KV)",
                                      "arm": [str(p) + ".compare" for p in self.parts(self.design(c, "bf16"))],
                                      "scored": str(self.scored(c))})
 
     def twin_step(self, c: Config, kv: str) -> None:
         """The noise twin of R(A, K) on every main-set window, a layer per part."""
         for k, part in enumerate(self.parts(self.twin(c, kv), legacy=False)):
-            route = ["--lossless", "--noise-seed", str(TWIN_SEED), "--windows", window_list(k),
+            route = ["--lossless", "--noise-seed", str(TWIN_SEED), "--windows", window_list(k, self.reference_windows),
                      *self.reference_args(self.reference(c, kv))]
             if c.declared or kv != "bf16":
                 route[1:1] = ["--design", "--kv-dtype", kv]
@@ -392,7 +421,8 @@ class Planner:
     def spot_checks(self) -> None:
         """C0: window 0 of the lossless reference of each attention family's representative, re-scored bit for bit
         (every lossless kernel serves every artifact of its family)."""
-        refs = [(c, self.lossless(c.artifact)) for c in self.configs if c.key in KV_REPRESENTATIVES]
+        artifacts = {c.artifact: c for c in self.configs}
+        refs = [(c, self.lossless(c.artifact)) for c in artifacts.values() if c.artifact in KV_REPRESENTATIVES]
         for c, ref in refs:
             name = f"verify-{ref.parent.name}-{ref.stem}"
             result = self.run / "checks" / f"{name}.json"
@@ -453,6 +483,17 @@ class Planner:
     def kv_arms(self, c: Config, kv: str) -> None:
         self.arm_steps(c, kv, "E1", [("prefill-default", "prefill", []),
                                      ("decode-default-stress", "decode", [*STRESS, *self.speculation(c, c.stress)])])
+        if c.key == "mistral5" and kv == "fp8-blocked":
+            # The product uses INT8 KV. Judge its total serving drift
+            # against the fork's blocked baseline and that baseline's twin.
+            for name, command, flags in (("prefill", "prefill", ()), ("decode-one", "decode", CHAINED),
+                                         ("decode-stress", "decode", STRESS)):
+                out = self.arm(c, "int8", name)
+                spec = self.speculation(c, c.stress) if command == "decode" else []
+                self.certify_step("E1", f"arm-{c.key}-main-int8-{name}", command, c,
+                                  [*self.reference_args(self.reference(c, kv)), "--kv-dtype", "int8",
+                                   *flags, *spec], out, 90)
+                self.decide(f"{c.key} main int8 {name} vs {kv}", [out], c, kv)
 
     def long_arms(self, c: Config) -> None:
         self.arm_steps(c, "bf16", "E2", [("prefill-default", "prefill", []),
@@ -506,6 +547,10 @@ class Planner:
             env["INFERNIX_QWEN4_DFLASH2"] = draft or ""
             suites.append(("functional-qwen4-rc", ctest + ["-L", "real", "-R", "^infernix_qwen4_",
                                                                 "-E", "lossless"], env, 240))
+        if "mistral5" in keys:
+            env = {"INFERNIX_TEST_MISTRAL5_FULL": self.local["mistral5"]["path"]}
+            suites.append(("functional-mistral5-generation",
+                           [test_exe(self.build, "infernix_mistral5_generation_real_test")], env, 30))
         for name, argv, env, minutes in suites:
             if earlier := self.reused(name, [v for v in env.values() if v]):
                 self.checks.append({"name": f"F {name} (from {self.reuse.name})", "result": str(earlier)})
@@ -551,6 +596,8 @@ class Planner:
 
     def end_to_end(self, c: Config) -> None:
         server = ["--kv-dtype", "bf16", "--max-context", "16384", *self.artifact_args(c)[1:]]
+        if c.weights:
+            server.extend(["--weights", c.weights])
         base = [sys.executable, "-m", "tools.quality.iqs_e2e"]
         common = ["--serve", self.serve, "--artifact", self.local[c.artifact]["path"]]
         common += [f"--server-arg={a}" for a in server]
@@ -675,7 +722,8 @@ def plan_command(args) -> int:
               f"(known: {', '.join(c.key for c in CONFIGS)})", file=sys.stderr)
         return 2
     planner = Planner(local, Path(args.build).resolve(), Path(args.store).resolve(), Path(args.out).resolve(),
-                      args.mode, only, args.kv_cell, Path(args.reuse).resolve() if args.reuse else None)
+                      args.mode, only, args.kv_cell, Path(args.reuse).resolve() if args.reuse else None,
+                      args.reference_windows)
     planner.plan()
     run = planner.run
     (run / "logs").mkdir(parents=True, exist_ok=True)
@@ -860,6 +908,8 @@ def main(argv: list[str] | None = None) -> int:
     plan.add_argument("--out", required=True)
     plan.add_argument("--mode", choices=("full", "release"), default="full")
     plan.add_argument("--only", help="comma-separated configuration keys")
+    plan.add_argument("--reference-windows", type=int, choices=(1, 2, 4, 8, 16, 32), default=LAYER,
+                      help="main windows per reference and noise twin invocation (default 32, same total coverage)")
     plan.add_argument("--reuse", metavar="RUN", help="an earlier run on a build with the same serving, default and "
                       "reproducible routes: reuse its end-to-end, functional and conformance results and the earlier "
                       "windows of its single-request default arms, each only where made from the same files")

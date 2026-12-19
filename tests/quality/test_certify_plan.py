@@ -38,6 +38,77 @@ def test_every_input_is_made_before_it_is_read(tmp_path: Path) -> None:
         assert all(p + ".json" in made for p in d["arm"]), d["label"]
 
 
+def test_mistral5_preserves_reference_coverage_and_operand_selection(tmp_path: Path, monkeypatch) -> None:
+    # Exercise the file planner without probing a workstation or loading a model.
+    monkeypatch.setattr(certify, "provenance", lambda build, mode: {"mode": mode, "build": str(build)})
+    local = tmp_path / "nano.json"
+    model = str(tmp_path / "nano.infernix")
+    local.write_text(json.dumps({"mistral5": {"path": model}}), encoding="utf-8")
+    run = tmp_path / "run"
+    args = ["plan", "--artifacts", str(local), "--build", str(tmp_path / "build"), "--store", str(tmp_path / "store"),
+            "--out", str(run), "--mode", "release", "--reference-windows", "8"]
+    assert certify.main(args) == 0
+    steps, decisions = certify.load_plan(run)
+    commands = {s.name: s.argv for s in steps}
+    made = set()
+    for s in steps:
+        for i, arg in enumerate(s.argv):
+            if arg == "--reference":
+                assert s.argv[i + 1] + ".json" in made, s.name
+        made.update(s.outputs)
+    for d in decisions["decisions"]:
+        assert all(p + ".json" in made for p in d["arm"] + d["twin"]), d["label"]
+    for d in decisions["disclosures"]:
+        assert all(p + ".json" in made for p in d["arm"]), d["label"]
+    assert "capture-mistral5" in commands and "--weights" not in commands["capture-mistral5"]
+    assert any(s.startswith("verify-mistral5-") for s in commands)
+    assert any(c.get("require") == {"complete": True} and "G1" in c["name"] for c in decisions["checks"])
+    assert any(s.name == "functional-mistral5-generation" and s.env["INFERNIX_TEST_MISTRAL5_FULL"] == model
+               for s in steps)
+    assert "e2e-mistral5-specdist" in commands
+
+    def value(argv, option):
+        return argv[argv.index(option) + 1]
+
+    for name in ("ref-mistral5-lossless", "ref-mistral5-design-bf16", "ref-mistral5-design-fp8-blocked",
+                 "twin-mistral5", "twin-mistral5-fp8-blocked", "twin-mistral5-exact", "twin-mistral5-q8"):
+        windows = []
+        for key, argv in commands.items():
+            if key == name or key.startswith(name + "-L"):
+                part = [int(w) for w in value(argv, "--windows").split(",")]
+                assert len(part) == 8 and f".w{part[0]}-{part[-1]}" in value(argv, "--out")
+                windows.extend(part)
+        assert windows == list(range(certify.main_windows()))
+    assert "--weights" not in commands["ref-mistral5-lossless"]
+    assert "--design" not in commands["twin-mistral5-exact"]
+    for key, weights in (("mistral5", "served"), ("mistral5-exact", "exact"), ("mistral5-q8", "default")):
+        native = commands[f"arm-{key}-main-bf16-prefill-default"]
+        assert value(native, "--weights") == weights
+        assert value(commands["twin-" + key], "--weights") == weights
+        assert value(native, "--reference") == value(commands["twin-" + key], "--reference")
+    codec = commands["ref-mistral5-design-fp8-blocked"]
+    assert "design-bf16" in value(codec, "--reference")
+    assert value(codec, "--weights") == "served" and value(codec, "--reference-experts") == "mxfp8"
+    for arm in ("prefill", "decode-one", "decode-stress"):
+        argv = commands["arm-mistral5-main-int8-" + arm]
+        assert value(argv, "--kv-dtype") == "int8" and "design-fp8-blocked" in value(argv, "--reference")
+        if arm.startswith("decode"):
+            assert value(argv, "--spec") == "mtp" and value(argv, "--draft-tokens") == "auto"
+        d = next(d for d in decisions["decisions"] if d["label"] == f"mistral5 main int8 {arm} vs fp8-blocked")
+        assert d["twin"] and all("twin-fp8-blocked" in p for p in d["twin"])
+    import pytest
+    with pytest.raises(SystemExit, match="fp8-blocked"):
+        certify.main(args + ["--kv-cell", "mistral5:nvfp4"])
+    with pytest.raises(SystemExit, match="lossless BF16"):
+        certify.main(args + ["--kv-cell", "mistral5-exact:fp8-blocked"])
+    for key in ("mistral5-exact", "mistral5-q8"):
+        assert certify.main(args + ["--only", key]) == 0
+        steps, _ = certify.load_plan(run)
+        assert sum(s.name == "capture-mistral5" for s in steps) == 1
+        assert sum(s.name.startswith("verify-mistral5-") for s in steps) == 1
+        assert all("--weights" not in s.argv for s in steps if len(s.argv) > 1 and s.argv[1] in ("capture", "verify", "mask"))
+
+
 def test_the_35b_is_certified_with_its_conformance_capture(tmp_path: Path) -> None:
     """Qwen4-35B-A3B (candidates QV-01): its Dense8 design is judged against its design reference, and its lossless
     capture is planned for the shadow's G1 comparison."""
