@@ -4154,6 +4154,39 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
   and repeated 4096-token prefill time, memory and follow-on
   generation. Adopt only after measuring the actual workload.
 
+- **Built (2026-12-19, Codex)** — Served prefill timing for
+  `c8bffd1bc` and `dc565f913`. Retry after the short input
+  above. Windows i9-13900K RTX 5090, MSVC Release CUDA 13.4,
+  `infernix_bench --weights <full> --weight-set served
+  --corpus r1-4096.ids --kv-dtype int8 --max-ctx 4096 -o json
+  --prefill-chunk N --spec off -p 4096 -r 3 --warmup 0
+  --output-file served-pp-2/ppN.json` passed, N in ascending
+  order, fresh process for each N. Python 3.11 JSON, pooled
+  rate = 12288 over summed prefill seconds. Startup separate.
+  **Calibrated**, confirmed by all five startup logs, despite
+  `config.expert_state=off` in these files. No state file.
+  The benchmark overwrote the parsed policy on seeing an empty
+  file path. The first repetition is seeded, not empty-cache.
+  OMP/MKL thread limits 6, OpenBLAS 1.
+
+  | Chunk | Load s | Seeded / frames | Workspace bytes | Prefill tok/s, each repetition | Pooled tok/s | Hits / routed per repetition |
+  |---:|---:|---|---:|---|---:|---|
+  | 128 | 14.30 | 3693 / 7386 | 154545408 | 297.99, 397.27, 403.06 | 359.11 | 135424, 150908, 151430 / 182562 |
+  | 512 | 11.79 | 3676 / 7351 | 271693568 | 444.58, 580.52, 616.82 | 536.37 | 38306, 49727, 52004 / 70962 |
+  | 1024 | 10.75 | 3652 / 7304 | 427890944 | 579.21, 684.38, 744.88 | 662.23 | 18824, 24454, 26957 / 41455 |
+  | 2048 | 10.85 | 3606 / 7211 | 740285952 | 745.78, 830.13, 865.22 | 810.53 | 8700, 11603, 12621 / 23257 |
+  | 4096 | 10.74 | 3512 / 7023 | 1365075968 | 920.33, 1048.00, 1047.25 | 1001.45 | 3144, 5837, 5837 / 12324 |
+
+  - 4096 led in each repetition. It costs 1210530560 more workspace
+    bytes and 363 frames vs 128. Retain automatic 4096 for the
+    tested profile. No decoding measured here. No code mutation.
+    SQLite sum of CUDA kernel durations by name on the earlier
+    `prefill-7/trace-pp.sqlite` D4 diagnostic gave 1278.62 ms
+    staging, 119.70 down and 84.86 up. Different weights and width,
+    profiler overhead and overlapping intervals. Use as motivation
+    for the long landing trial only. Links, tables and
+    `git diff --cached --check` passed.
+
 - **Built (2026-12-18, Codex)** — `71821410a`, `26324e699`, claim `728008222`.
   Startup target CUDA Graphs in
   `src/models/mistral5/{sources.cmake,program/{graphs.cpp,program.h,generation.cpp,score.cpp,lanes.cpp}}`,
