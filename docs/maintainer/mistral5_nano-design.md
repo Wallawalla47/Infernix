@@ -9738,6 +9738,13 @@ Tests taken from bugs other engines found on related Ops:
 
 ### 16.3 Execution, memory, scheduling
 
+- **Claimed (2026-12-19, Codex)** — Replace Nano's full-output
+  page reservation with per-unit coverage on the shared pool.
+  Retain the recovery permit through Replay until new progress.
+  Force contention and check exact plain and drafted outputs,
+  penalties, reclaimed pages, and priority work on the public
+  Engine. Keep the no-pressure controls.
+
 | Feature | Applicability | Expected behaviour | Work | Check | Result |
 |---|---|---|---|---|---|
 | Lanes 1-8 | yes | as `qwen4` | Build in the new Program on Inkling 2's lanes (D2) | lanes real test | Two and eight lanes tested concurrently, outputs matched solo (§13). Wider workload coverage pending |
