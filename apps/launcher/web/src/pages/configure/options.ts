@@ -672,7 +672,7 @@ const THINKING: FormSection = {
       kind: "select",
       flag: "--tool-parameter-names",
       label: "Tool parameter names",
-      help: "On the constrained tool-call route. declared: a call to a non-strict tool that declares parameters may name only those, and a quoted <parameter=NAME> line its call cannot take stays in the value. open (the default): any name.",
+      help: "On the constrained route, declared limits non-strict tools to their declared names when present, each once in any order. Nano checks top-level JSON keys. Qwen also preserves quoted parameter markers the call cannot take. Open allows any name.",
       usage: "Use declared if the model invents parameter names, or when it edits files that contain tool-call markup. Leave open otherwise. Inkling 2 has no such policy.",
       options: [
         { value: "open", label: "open" },
@@ -1086,8 +1086,8 @@ const ROUTES: FormSection = {
       kind: "switch",
       flag: "--expert-a4-activations",
       label: "4-bit expert activations (approximate)",
-      help: "NVIDIA FP4-Local (every call) and Qwen4-35B-A3B (prompts only; decode stays 16-bit): W4A4 experts at the checkpoint's calibrated activation scales, instead of FP4-Local's 16-bit activations or Qwen4-35B-A3B's three A4 prompt terms. Lossier; changes the output. Off by default.",
-      usage: "Leave off unless you want faster prompts at lower precision. Every other artifact refuses it.",
+      help: "NVIDIA FP4-Local uses calibrated scales on every call. Qwen4-35B-A3B uses calibrated scales on prompts. Mistral 5 Nano uses dynamic MXFP4 scales on prompts when the artifact permits it. Both prompt-only modes keep 16-bit expert inputs during decode.",
+      usage: "This changes the output and can reduce quality. Off by default.",
     },
     {
       kind: "switch",
@@ -1100,7 +1100,7 @@ const ROUTES: FormSection = {
       kind: "number",
       flag: "--expert-tail-skip",
       label: "Expert tail skip (approximate)",
-      help: "Offloaded experts: skips a routed expert missing from VRAM that every token of a decode round ranks at R or lower (1 to k-1; k is 10 on Flash-Next, 8 on the 122B). Faster decode, slightly worse output that depends on what the cache holds. Off by default.",
+      help: "Skip a missing expert if every use ranks it at R or lower. R ranges from 1 to 9 on Flash-Next and Mistral 5 Nano, and from 1 to 7 on the 122B. Nano requires CPU assistance and skips jobs of up to eight entries. The output depends on cache contents.",
       usage: "A trade of quality for decode speed; k-1 skips least. Off by default, and refused by the reproducible route. Prefill is unchanged.",
       placeholder: "off",
       min: 1,

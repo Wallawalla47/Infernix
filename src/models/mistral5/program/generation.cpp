@@ -195,12 +195,14 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
         if (cache.layer.kv.window.present()) { cache.layer.kv.window.slots = selectors; }
     }
     TrunkCall call{.recurrent = recurrent, .attention = state_.attention, .residency = sources_};
+    call.a4_prompt = plan_.a4_prompt && !decode;
     if (cache_) {
         const auto staging = borrowed.data ? borrowed : plan_.staging.bind(backing_);
         for (std::size_t i = 0; i < sources_.size(); ++i) {
             auto& source = sources_[i];
             if (cpu_) { source.cpu = decode ? cpu_->channel(static_cast<int>(i)) : ops::MoeCpuChannel{}; }
             source.landing_slots = landing_slots;
+            source.tail_skip_rank = decode ? plan_.tail_skip_rank : 0;
             // All ten jobs per column fit in one pass at K0/K1.
             source.fork_stream = decode ? stage_.transfer : nullptr;
             source.overlap_stream = !decode && n >= 512 && stage_.overlap_prefill ? stage_.transfer : nullptr;

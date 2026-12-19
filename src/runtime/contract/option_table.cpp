@@ -82,7 +82,7 @@ constexpr std::array kRules = {
                [](const EngineOptions& o) { return o.prefill_split_workspace_mib != kDefaultPrefillSplitWorkspaceMiB; }},
     // Routed experts held off the GPU. --expert-tail-skip is also refused on the resident Qwen3.5 models
     // (validate_engine_options).
-    OptionRule{"--expert-tail-skip", kOffload, kInkling, kResidentExperts,
+    OptionRule{"--expert-tail-skip", kOffload | kMistral5, kInkling, kResidentExperts,
                [](const EngineOptions& o) { return o.expert_tail_skip != 0; }},
     OptionRule{"--expert-ram-mib", kOffload | kMistral5, kInkling, kResidentExperts,
                [](const EngineOptions& o) { return o.expert_ram_bytes.has_value(); }},
@@ -152,9 +152,9 @@ constexpr std::array kRules = {
     // parameter-name policy. The server checks them (serve::refuse_unsupported_options).
     OptionRule{"--preserve-thinking", kQwenModels, kInkling,
                "is a Qwen chat template option; Inkling 2's template renders the history's reasoning as given", nullptr},
-    OptionRule{"--tolerant-tool-calls", kQwenModels, kInkling,
+    OptionRule{"--tolerant-tool-calls", kQwenModels | kMistral5, kInkling,
                "on recovers malformed Qwen tool calls; Inkling 2's tool-call parser has no tolerant mode", nullptr},
-    OptionRule{"--tool-parameter-names", kQwenModels, kInkling,
+    OptionRule{"--tool-parameter-names", kQwenModels | kMistral5, kInkling,
                "declared limits the Qwen constrained tool route's parameter names; Inkling 2's constrained route has no "
                "such policy",
                nullptr},

@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <fstream>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -141,7 +142,27 @@ void graph_test(const char* path, const char* corpus) {
     opts.kv_capacity = KvCapacityPolicy::automatic();
     opts.context_cache.enabled = false;
     opts.a8_activations = std::getenv("INFERNIX_TEST_MISTRAL5_A8") != nullptr;
-    opts.fast_paths = opts.a8_activations;
+    opts.expert_a4_activations = std::getenv("INFERNIX_TEST_MISTRAL5_A4") != nullptr;
+    opts.fast_paths = opts.a8_activations || opts.expert_a4_activations;
+    if (opts.expert_a4_activations) {
+        if (const char* restricted = std::getenv("INFERNIX_TEST_MISTRAL5_A8_ONLY")) {
+            auto incompatible = opts;
+            incompatible.artifact_path = restricted;
+            bool denied = false;
+            try { (void)Engine::plan(incompatible); }
+            catch (const std::runtime_error& e) { denied = std::string_view(e.what()).find("AllowA4") != std::string_view::npos; }
+            if (!denied) { throw std::runtime_error("MXFP4 inputs require a permitted bank"); }
+        }
+        for (int i = 0; i < 3; ++i) {
+            auto bad = opts;
+            bad.fast_paths = i != 0;
+            bad.a8_activations = i == 1;
+            bad.expert_a16_activations = i == 2;
+            try { (void)Engine::plan(bad); }
+            catch (const std::invalid_argument&) { continue; }
+            throw std::runtime_error("incompatible A4 combination");
+        }
+    }
     std::vector<std::uint32_t> reference[2];
     std::vector<TokenId> expected;
     unsigned long long gold_drafts = 0, gold_accepted = 0;
@@ -158,6 +179,11 @@ void graph_test(const char* path, const char* corpus) {
         if (opts.a8_activations && (!engine.options().a8_activations ||
             !engine.load_summary().prefill_signature.starts_with("mistral5-mxfp8"))) {
             throw std::runtime_error("missing native MXFP8 route");
+        }
+        if (opts.expert_a4_activations && (!engine.options().expert_a4_activations ||
+            !engine.load_summary().prefill_signature.starts_with("mistral5-mxfp4-prompt") ||
+            engine.load_summary().request_invariant || engine.load_summary().fast_paths_disabled)) {
+            throw std::runtime_error("missing MXFP4 prompt route");
         }
         if (!plan.fits || engine.options().use_cuda_graph != opts.use_cuda_graph ||
             bool(memory.cuda_graph_allowance_bytes) != opts.use_cuda_graph ||

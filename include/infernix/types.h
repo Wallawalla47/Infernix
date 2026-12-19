@@ -892,7 +892,8 @@ struct EngineOptions {
     // free VRAM count it). That memory may be moved to system memory when another program needs
     // VRAM: an expert cache shrinks then, a KV pool stays (slower until the VRAM frees).
     bool vram_past_budget = false;
-    // Qwen3.8-Flash-Next, approximate (--expert-tail-skip R, 1..9; 0 off): in decode and verification
+    // Qwen3.8-Flash-Next and Mistral 5 Nano, approximate (--expert-tail-skip R, 1..9, 0 off).
+    // Nano needs CPU assistance and limits skips to jobs of at most eight entries. In decode and verification
     // rounds, a routed expert not resident in VRAM that every token of the round routes at top-10
     // rank R or lower (0-based, the smallest router weights) is neither copied nor computed; it adds
     // zero and the other experts keep their weights. Faster decode when experts miss VRAM, at the
@@ -960,8 +961,8 @@ struct EngineOptions {
     // Qwen4-family artifacts whose routed experts offer 4-bit activations as an option
     // (nvidia/Qwen3.8-Flash-Next-FP4-Local, and Qwen4-35B-A3B on resident experts, both with calibrated static input
     // scales): run the routed experts W4A4 with their stored activation scales (--expert-a4-activations) instead of
-    // the default 16-bit activations. Other artifacts refuse it, as does the lossless route without the
-    // design reference (and, with it, Qwen4-35B-A3B).
+    // the default expert route. Mistral 5 Nano uses dynamic MXFP4 in prompt and scoring calls when its banks
+    // permit it. Only FP4-Local offers this option in the design reference. Lossless execution refuses it.
     bool expert_a4_activations         = false;
     // 16-bit activations where the checkpoint specifies fewer bits (--a16-activations): Qwen3.8-Flash-Next routed
     // experts that are W4A4 by their checkpoint (NVIDIA's NVFP4 recipes A and B, Dense8, NVFP4-QAD) run the
@@ -1020,7 +1021,7 @@ struct EngineOptions {
     // (the screened-lm-head fast path, artifacts converted with --screen-heads). False: every head is computed whole.
     // A drafter's screen never changes the output (verification decides), only its speed; without the LM head's
     // screen the default route does not select screened-lm-head, and asking for it (--fast-path) is refused.
-    // Inkling 2 has no head screens and refuses false.
+    // Mistral 5 can screen indexed proposals without a confidence cut. Inkling 2 has no screens and refuses false.
     bool head_screens                  = true;
     // Run every fast path qualified for this configuration (model geometry, activation precision
     // and KV format): routes whose arithmetic differs from the reproducible route but whose measured cost
@@ -2981,7 +2982,7 @@ struct ModelMetadata {
 
 struct LoadSummary {
     // Whether a drafter ranks its candidates through a 2-bit head screen (EngineOptions::head_screens): the
-    // Qwen3.8-27B drafter's screened full head, or Qwen4's screened proposal head. head_screens asks for one; this
+    // Qwen3.8-27B drafter's full head or Qwen4's or Mistral 5's proposal head. head_screens asks for one. This
     // says one was bound (the artifact's head and drafter take it).
     bool draft_head_screen = false;
     std::string architecture;

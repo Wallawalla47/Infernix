@@ -123,7 +123,7 @@ qwen35-moe-offloaded	--expert-tail-skip 1	ok
 flash-next	--expert-tail-skip 1	ok
 qwen4-moe	--expert-tail-skip 1	ok
 inkling2	--expert-tail-skip 1	refused: Inkling 2: --expert-tail-skip applies to models with offloaded experts; Inkling 2 keeps its experts in VRAM
-mistral5	--expert-tail-skip 1	refused: Mistral 5 does not support the requested precision or kernel override
+mistral5	--expert-tail-skip 1	ok
 qwen35-dense	--route-trace trace.jsonl	ok
 qwen35-moe	--route-trace trace.jsonl	ok
 qwen35-moe-offloaded	--route-trace trace.jsonl	ok

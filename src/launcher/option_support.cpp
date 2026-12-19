@@ -99,6 +99,7 @@ bool supports_option(const OptionTable& table, const ScannedModel& model, std::s
     // NVFP4 artifacts (RadixArk's NVFP4 experts and their static input scales; opt-in, lossier than the 16-bit default;
     // not the FP8 artifact's block-FP8 experts).
     if (flag == "--expert-a4-activations") {
+        if (kind == ModelKind::Mistral5) { return model.nano_a4_experts; }
         return kind == ModelKind::FlashNext && (fp4_local(model) || qwen4_35b_nvfp4(model));
     }
     if (flag == "--a16-activations") { return takes_a16(model); }

@@ -476,6 +476,15 @@ void test_library() {
             check(supports_option(serve_table(), nano, "--cpu-rates"), "Nano saved CPU expert rates");
             check(supports_option(serve_table(), nano, "--spec-min-p"), "Nano explicit MTP confidence gate");
             check(supports_option(serve_table(), nano, "--logits-dtype"), "Nano BF16 logits");
+            check(!supports_option(serve_table(), nano, "--expert-a4-activations"), "Nano requires A4 permission");
+            for (const auto* policy : {"AllowA4", "AllowA8"}) {
+                directory["uses"] = Json::array({{{"parameter", "text/blocks/2/moe/experts"},
+                                                  {"input", "text/blocks/2/moe/latent_input"},
+                                                  {"activation_policy", policy}}});
+                const auto parsed = parse_artifact_directory("Z:/models/nano.infernix", id, directory, 4096);
+                check(parsed.model && supports_option(serve_table(), *parsed.model, "--expert-a4-activations") ==
+                                      (std::string_view(policy) == "AllowA4"), "Nano A4 expert activation Use");
+            }
             for (const char* option : {"--expert-ram-mib", "--expert-ram-layout", "--expert-pin-mib", "--expert-stripe"}) {
                 check(supports_option(serve_table(), nano, option), "Nano expert tier options");
             }

@@ -38,6 +38,7 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         throw std::invalid_argument("Mistral 5 context or chunk exceeds its bounds");
     }
     plan.generation = options.purpose == EnginePurpose::Generation;
+    plan.tail_skip_rank = static_cast<int>(options.expert_tail_skip);
     plan.lanes = static_cast<int>(options.max_concurrency);
     plan.pages_per_lane = (plan.context + 63) / 64;
     if (trunk.draft) {
@@ -52,7 +53,15 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
                                            trunk.lossless && options.kv_cache == KvCacheStorage::BFloat16});
     LayoutBuilder b;
     (void)b.add(plan.state.bytes, 256, "Mistral 5 state");
-    const auto scratch = trunk_workspace_bytes(trunk, columns, plan.context, options.kv_cache);
+    plan.a4_prompt = options.expert_a4_activations;
+    auto scratch = trunk_workspace_bytes(trunk, columns, plan.context, options.kv_cache, plan.a4_prompt);
+    if (plan.generation && plan.a4_prompt) {
+        // The A16 workspace for a short prompt can exceed the
+        // packed prompt layout. Include every verification column.
+        const auto decode = trunk_workspace_bytes(trunk, plan.lanes * (plan.drafts + 1),
+                                                  plan.context, options.kv_cache);
+        scratch.experts = std::max(scratch.experts, decode.experts);
+    }
     auto main = scratch.main;
     if (trunk.vision) {
         // One prefill runs at a time, but a chunk can end inside
@@ -287,6 +296,7 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
             const int width = std::min(n - 1 - start, plan_.chunk);
             const auto pos = positions.slice(0, start, width);
             TrunkCall call{.recurrent = state_.recurrent, .attention = state_.attention, .residency = sources_};
+            call.a4_prompt = plan_.a4_prompt;
             call.sparse = {.batch = {.block_tables = pages, .table_rows = table_row, .positions = pos,
                                       .batch = 1, .width = width, .context_bound = start + width},
                            .index_tables = pages, .index_slots = pos, .blocked_slots = pos, .max_context = plan_.context};

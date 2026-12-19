@@ -70,7 +70,8 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     // Depth one improved aggregate decode on both passes of the
     // D4 greedy and served sampled comparisons. Use that profile
     // only on a single INT8 lane with the bundled Q2 drafter.
-    const bool single_draft = !scoring && !o.lossless && !o.a8_activations && q2_draft && o.max_concurrency == 1 &&
+    const bool single_draft = !scoring && !o.lossless && !o.a8_activations && !o.expert_a4_activations &&
+                              q2_draft && o.max_concurrency == 1 &&
                               (o.mistral5_weights == Mistral5Weights::Default ||
                                o.mistral5_weights == Mistral5Weights::Served) &&
                               o.kv_cache == KvCacheStorage::Int8Group64;
@@ -111,8 +112,11 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     if (o.a8_activations && (o.lossless || !o.fast_paths || o.expert_a16_activations || o.expert_a4_activations)) {
         throw std::invalid_argument("Mistral 5 --a8-activations excludes lossless, reproducible and other activation overrides");
     }
-    if (o.lossless_noise_seed || o.expert_a4_activations || o.q8_weights || o.kv_window_cache ||
-        !o.fast_path_candidates.empty() || !o.fast_path_exclusions.empty() || o.expert_tail_skip ||
+    if (o.expert_a4_activations && (o.lossless || !o.fast_paths || o.expert_a16_activations)) {
+        throw std::invalid_argument("Mistral 5 --expert-a4-activations excludes lossless, reproducible and A16");
+    }
+    if (o.lossless_noise_seed || o.q8_weights || o.kv_window_cache ||
+        !o.fast_path_candidates.empty() || !o.fast_path_exclusions.empty() ||
         o.original_int8_prefill_kernel || o.original_nvfp4_prefill_kernel) {
         throw std::invalid_argument("Mistral 5 does not support the requested precision or kernel override");
     }
@@ -120,6 +124,11 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
         !o.chat_template_path.empty() || o.dynamic_ablation || o.loop_passes || o.loop_default_passes ||
         o.loop_prompt_split || o.loop_cd_omega != 0 || !o.ngram_volume_path.empty()) {
         throw std::invalid_argument("Mistral 5 takes native text without adapters or ablation");
+    }
+    if (o.expert_tail_skip && (o.expert_tail_skip >= 10 || scoring || !o.fast_paths ||
+                               !m::cpu_assist_requested(o))) {
+        throw std::invalid_argument("Mistral 5 --expert-tail-skip needs rank 1..9, generation with CPU-assisted "
+                                    "A16 decode, and excludes --reproducible and --lossless");
     }
     if (scoring || o.expert_state_off) { o.expert_state_path.clear(); }
     if (scoring && !o.route_trace_path.empty()) {
@@ -234,7 +243,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     }
     if (scoring) { o.enable_vision = false; }
     if (!mtp) { o.speculative = {}; }
-    o.fast_paths = o.a8_activations;
+    o.fast_paths = o.a8_activations || o.expert_a4_activations || o.expert_tail_skip != 0;
     o.embedding_host = true;
     if (scoring || o.lossless) { o.use_cuda_graph = false; }
     return o;
@@ -256,6 +265,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     const auto bind = [&](bool streamed) {
         auto p = m::plan_trunk(reader, o.mistral5_weights, {
             .lossless = o.lossless, .reference = o.mistral5_reference_experts, .a8 = o.a8_activations,
+            .a4_prompt = o.expert_a4_activations,
             .vision = o.enable_vision ? std::optional(o.vision_offload) : std::nullopt,
             .stream_experts = streamed, .draft = o.speculative.backend == SpeculativeBackend::Mtp,
             .indexed_head = o.speculative.proposal_head == ProposalHead::Optimized});
@@ -433,6 +443,9 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         }
     }
     if (!frames) { size_cache(); }
+    if (o.expert_tail_skip && !frames && !streamed && reason.empty()) {
+        reason = "Mistral 5 --expert-tail-skip needs a decode miss planner";
+    }
     if (!frames && !o.route_trace_path.empty() && reason.empty()) {
         reason = "Mistral 5 route tracing needs expert frames";
     }
@@ -546,12 +559,22 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     const bool bf16_experts = o.mistral5_reference_experts == Mistral5ReferenceExperts::Bf16;
     summary.prefill_signature = o.reference
         ? (bf16_experts ? "mistral5-reference-bf16" : "mistral5-reference-mxfp8")
-        : o.lossless ? "mistral5-lossless" : o.a8_activations ? "mistral5-mxfp8" : "mistral5-a16";
+        : o.lossless ? "mistral5-lossless" : o.a8_activations ? "mistral5-mxfp8"
+        : o.expert_a4_activations ? "mistral5-mxfp4-prompt" : "mistral5-a16";
     summary.prefill_chunk = o.prefill_chunk;
     if (o.kv_cache == KvCacheStorage::Fp8Blocked) { summary.prefill_signature += "-fp8-blocked"; }
     if (plan.bf16_logits) { summary.prefill_signature += "-bf16-logits"; }
     summary.fast_paths_disabled = !o.fast_paths;
-    summary.request_invariant = true;
+    summary.request_invariant = !o.expert_a4_activations && o.expert_tail_skip == 0;
+    if (o.expert_tail_skip) {
+        // Prefix images can include state produced by decoding a
+        // previous answer, including the effects of skipped jobs.
+        summary.prefill_signature += "-tail-" + std::to_string(o.expert_tail_skip);
+        publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5 approximate decode skips cold experts used only at ranks %u..9 "
+                           "in jobs of at most eight entries. Results depend on cache contents.",
+                           o.expert_tail_skip);
+    }
     const char* set = o.mistral5_weights == Mistral5Weights::Default ? "default (MXFP8 + lossy Q8)"
                     : o.mistral5_weights == Mistral5Weights::Served ? "served (MXFP8 + BF16)" : "exact (BF16)";
     publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
@@ -564,7 +587,8 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
                                          : (bf16_experts ? "reference, BF16 expert inputs and KV"
                                                          : "reference, MXFP8 expert inputs and BF16 KV"))
                                    : o.lossless ? "lossless, BF16 K and V"
-                                   : o.a8_activations ? "MXFP8 activations, GPU experts" : "A16",
+                                   : o.a8_activations ? "MXFP8 activations, GPU experts"
+                                   : o.expert_a4_activations ? "MXFP4 prompt experts, A16 decode" : "A16",
                        plan.bf16_logits ? "BF16" : "FP32");
     std::uint64_t upload = 0;
     for (const auto& item : plan.converted.matrices) {
@@ -646,6 +670,9 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         auto& program = *out.instance->program;
         program.start_cache(frames, *readings, limit);
         const auto total = program.expert_cache_totals().value_or(ExpertCacheTotals{});
+        if (o.expert_tail_skip && !total.frames && !streamed) {
+            throw std::runtime_error("Mistral 5 --expert-tail-skip lost the planned decode miss planner");
+        }
         publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
                            "Mistral 5 MXFP4 cache %u of %u planned frames, %llu bytes per record",
                            total.frames, frames, static_cast<unsigned long long>(stride));

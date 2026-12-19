@@ -569,6 +569,16 @@ ParsedEntry parse_artifact_directory(const std::filesystem::path& path,
     if (model.model_type == "mistral_large5") {
         const auto& params = text.at("params");
         const auto pattern = params.at("hybrid_layer_pattern").get<std::string>();
+        const auto banks = std::count(pattern.begin(), pattern.end(), 'E');
+        if (auto uses = directory.find("uses"); banks && uses != directory.end() && uses->is_array()) {
+            const auto permitted = std::count_if(uses->begin(), uses->end(), [](const Json& u) {
+                if (!u.is_object()) { return false; }
+                const auto name = json_or<std::string>(u, "parameter", "");
+                return name.starts_with("text/blocks/") && name.ends_with("/moe/experts") &&
+                       json_or<std::string>(u, "activation_policy", "") == "AllowA4";
+            });
+            model.nano_a4_experts = permitted == banks;
+        }
         model.native_context = params.at("max_position_embeddings").get<std::uint64_t>();
         model.hidden_size = params.at("dim").get<std::uint64_t>();
         model.vocab_size = params.at("vocab_size").get<std::uint64_t>();

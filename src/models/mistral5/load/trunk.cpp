@@ -12,13 +12,17 @@ namespace {
 
 constexpr std::size_t kReluWords = 65536;
 
-artifact::ObjectHandle expert_bank(artifact::Binder& binder, const Block& block, bool mx, bool stream) {
+artifact::ObjectHandle expert_bank(artifact::Binder& binder, const Block& block, bool mx, bool a4, bool stream) {
     const auto a = "text/blocks/" + std::to_string(block.index) + "/moe/";
     const auto location = stream ? artifact::Residency::Streamed : artifact::Residency::HostPinned;
     const auto ref = binder.parameter(a + "experts", {512, 768, 4096}, location, QType::MXFP4_E2M1_G32_E8M0);
     const auto& use = binder.use(ref.name, a + "latent_input");
-    if (mx && use.activation_policy != artifact::ActivationPolicy::AllowA8) {
-        throw artifact::ArtifactError(a + "MXFP8 expert inputs require an AllowA8 use");
+    const bool permits_a4 = use.activation_policy == artifact::ActivationPolicy::AllowA4;
+    if (a4 && !permits_a4) {
+        throw artifact::ArtifactError(a + "MXFP4 expert inputs require an AllowA4 use");
+    }
+    if (mx && !permits_a4 && use.activation_policy != artifact::ActivationPolicy::AllowA8) {
+        throw artifact::ArtifactError(a + "MXFP8 expert inputs require an AllowA8 or AllowA4 use");
     }
     const auto& part = ref.binding.parts.front();
     const auto& g = binder.reader().geometry(part.object);
@@ -41,7 +45,8 @@ std::size_t TrunkPlan::device_bytes() const {
 }
 
 TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions options) {
-    const auto& [lossless, reference, a8, vision, stream_experts, draft, indexed_head] = options;
+    const auto& [lossless, reference, a8, a4_prompt, vision, stream_experts, draft, indexed_head] = options;
+    if (a4_prompt && (lossless || a8)) { throw std::invalid_argument("invalid Mistral 5 A4 combination"); }
     if (a8 && lossless) { throw std::invalid_argument("native A8 and lossless execution are exclusive"); }
     if (set == WeightSet::Automatic) { throw std::invalid_argument("Mistral 5 weight set must be resolved"); }
     if ((lossless && ((!reference && set != WeightSet::Exact) || draft)) || (reference && !lossless)) {
@@ -83,7 +88,7 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions
         }
         if (block.ffn == Ffn::Moe) {
             layer.latent = bind_latent(binder, plan.converted, block.index, set, cfg);
-            layer.bank = expert_bank(binder, block, plan.mxfp8_experts, stream_experts);
+            layer.bank = expert_bank(binder, block, plan.mxfp8_experts, a4_prompt, stream_experts);
         }
     }
     if (draft) {

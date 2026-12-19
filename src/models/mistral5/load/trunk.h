@@ -91,6 +91,7 @@ struct TrunkOptions {
     bool lossless = false;
     std::optional<Mistral5ReferenceExperts> reference;
     bool a8 = false;
+    bool a4_prompt = false;
     std::optional<VisionOffload> vision;
     bool stream_experts = false;
     bool draft = false;

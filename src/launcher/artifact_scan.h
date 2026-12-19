@@ -49,6 +49,7 @@ struct ScannedModel {
     bool has_dspark          = false; // Inkling 2's bundled drafter
     bool has_proposal        = false; // a proposal head (--lm-head-draft); on Inkling 2 its proposal/token_rank parameter
     bool offloaded_experts   = false;
+    bool nano_a4_experts     = false; // Every routed text bank permits MXFP4 activations.
     bool needs_ngram_volume  = false;
     bool accepts_draft_model = false; // --draft-model: a DFlash2 companion (Flash-Next, Inkling 2), DSpine (27B)
     bool has_draft_companion = false; // a drafter artifact that fits this model lies in the library (drafter_fits)

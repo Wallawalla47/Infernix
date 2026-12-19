@@ -93,6 +93,54 @@ void run(const char* file, const fs::path& dir) {
         // Keep the rate reading, but start the next arm with no resident ranking.
         require(fs::remove(o.expert_state_path), "missing test expert state");
     }
+
+    auto tail = o;
+    tail.expert_state_off = true;
+    tail.expert_state_path.clear();
+    tail.expert_tail_skip = 1;
+    const auto reject = [](EngineOptions v) {
+        try { (void)Engine::plan(v); } catch (const std::invalid_argument&) { return; }
+        throw std::runtime_error("invalid tail configuration accepted");
+    };
+    reject(tail); // reproducible
+    auto exact = tail;
+    exact.lossless = true;
+    exact.kv_cache = KvCacheStorage::BFloat16;
+    exact.mistral5_weights = Mistral5Weights::Exact;
+    reject(exact);
+    tail.fast_paths = true;
+    auto invalid_rank = tail;
+    invalid_rank.expert_tail_skip = 10;
+    reject(invalid_rank);
+    auto scoring = tail;
+    scoring.purpose = EnginePurpose::CausalScoring;
+    reject(scoring);
+    auto gpu_only = tail;
+    gpu_only.a8_activations = true;
+    reject(gpu_only);
+    for (bool graphs : {false, true}) {
+        tail.use_cuda_graph = graphs;
+        Engine engine(tail);
+        const auto& info = engine.load_summary();
+        require(!info.request_invariant && info.prefill_signature.ends_with("-tail-1") &&
+                !info.fast_paths_disabled && engine.options().expert_tail_skip == 1,
+                "missing approximate tail reporting");
+        const auto run = engine.generate(engine.prepare_tokens({ids.front()}), r);
+        require(run.generated_token_ids.size() == n && run.constrained_draws.size() == n &&
+                std::equal(run.generated_token_ids.begin(), run.generated_token_ids.end(), ids.begin() + 1),
+                "tail changed forced trajectory");
+        int changed = 0;
+        for (int i = 0; i < n; ++i) {
+            const auto& got = run.constrained_draws[i].logits;
+            require(got.size() == 262144 && std::all_of(got.begin(), got.end(), [](float x) { return std::isfinite(x); }),
+                    "invalid tail logits");
+            const bool same = std::equal(got.begin(), got.end(), expected.begin() + i * 262144);
+            require(i || same, "tail affected prompt");
+            changed += !same;
+        }
+        require(changed, "tail did not affect a cold decode");
+        std::printf("PASS rank 1 tail graph=%d changed %d/%d decode rows, prompt equal\n", graphs, changed, n - 1);
+    }
 }
 } // namespace
 

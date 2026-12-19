@@ -63,6 +63,8 @@ struct ProgramLayout {
     int drafts = 0;
     int lanes = 1, pages_per_lane = 0;
     bool generation = false;
+    int tail_skip_rank = 0;
+    bool a4_prompt = false;
     std::size_t bytes = 0;
     int chunk = 0, context = 0, staging_slots = 0;
     int columns() const noexcept { return std::max(chunk, lanes * (drafts + 1)); }

@@ -30,6 +30,7 @@ struct TrunkCall {
     SparseMqaCall sparse;
     Tensor embedded; // optional BF16 [3072,T] for mixed text and image prefill
     Tensor source_slots, destination_slots;
+    bool a4_prompt = false; // prompt and scoring calls only, never verification
     const GdnReplayRecords* records = nullptr; // verification, source slots only
     // Optional BF16 [3072,layers] next-mixer features (last: final
     // readout) at one input column, for score_tokens hidden readout.
@@ -43,7 +44,7 @@ struct TrunkCall {
 };
 
 [[nodiscard]] TrunkWorkspace trunk_workspace_bytes(const TextTrunk& trunk, int max_columns, int max_context,
-                                                    KvCacheStorage storage);
+                                                    KvCacheStorage storage, bool a4_prompt = false);
 
 void vocabulary_logits(const TextTrunk& trunk, const Tensor& hidden, Tensor& logits,
                        WorkspaceArena& work, cudaStream_t stream);
