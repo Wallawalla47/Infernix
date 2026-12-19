@@ -4028,6 +4028,30 @@ the code before it the cases fail (an unregistered profile).
     No automatic dispatch in this commit, no other KV, profile,
     long context, screen, alternate ranking or model-quality claim.
 
+- **Built (2026-12-19, Codex)** — `4a860a415` in
+  `src/runtime/engine/{engine.cpp,mistral5_instance.{cpp,h}}`,
+  `tests/models/mistral5/test_chain_real.cpp` and
+  `docs/{cli,serving}.md`. Use the 131072-row indexed head
+  when present on the measured C1 served A16 INT8 FP32 K1 Q2
+  profile without a confidence cut. An explicit full-head
+  request wins. An implicit shortlist cannot change the
+  denominator of a requested cut.
+  - §9.0 `1aba53dfa` build, Windows RTX 5090 CUDA 13.4 MSVC.
+    `infernix_option_matrix_test` matched golden.
+    `INFERNIX_TEST_MISTRAL5_INDEXED=nano-indexed-1.infernix
+    infernix_mistral5_chain_real_test --indexed` passed. Actual
+    automatic start reported indexed Q4, 1.123 GiB of draft
+    weights and one draft. Plan and graph allowance matched.
+    Plain and graph automatic IDs equal across greedy and sampled
+    cases with nonzero acceptance. Switching to full or adding a
+    cut removed the extra weight allocation. Mutations to fixed
+    depth under auto backend and invalid thresholds rejected.
+    Explicit K3 cutoff totals matched `416d985de` above, including
+    eager vs graph. Eight-lane K2 cancellation and reuse passed.
+    BF16 automatic head and other ranking sizes not exercised
+    here. No benchmark extrapolation from the explicit arms.
+    Links, tables and `git diff --cached --check` passed.
+
 - **Built (2026-12-18, Codex)** — `9b3c22b21` and `540ec8e92`.
   `include/infernix/ops/{resident_moe,wide_residual}.h`,
   `src/ops/{resident_moe/resident_moe,wide_residual/wide_residual}.cu`,
