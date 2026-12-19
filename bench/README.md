@@ -156,6 +156,16 @@ Use `--compare-screens` on a `--proposal --screen-heads` artifact
 to compare the same indexed Q4 proposals with and without the
 2-bit candidate screen. Omit `--spec-min-p` for that experiment.
 
+Use `--sampled-abba 1 --weights served` on that same artifact to time the
+sampled MTP candidate at one draft. Replace 1 with another depth up to 7.
+This mode starts four fresh, calibrated servers with the indexed screen.
+Both arms sample targets at seed 9017. In order, they use greedy proposals,
+sampled proposals twice, then greedy proposals. Output IDs and stop reasons
+can change. Inspect `sampled.json` for those counts, each pair and the
+pooled rates, mean TTFT and wall time. Decode cost ratios compare milliseconds
+per token interval. Wall time can fall simply because a response got shorter.
+Use the separate IQS distribution check before enabling a candidate.
+
 For the Nano MTP format trial, use a verified component rebuild. Build
 all variants from the same screened artifact and keep the same head.
 

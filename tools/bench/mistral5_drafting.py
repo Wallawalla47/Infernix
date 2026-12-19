@@ -12,6 +12,7 @@ start gets a new sidecar path, so no earlier request can train its seed.
 --spec-min-p uses the same confidence cut at every positive depth.
 --compare-heads pairs the full and indexed heads on the same artifact.
 --compare-screens pairs indexed proposals with and without the 2-bit screen.
+--sampled-abba K compares ordinary and sampled screened drafts at fixed depth K using sampled targets.
 """
 from __future__ import annotations
 
@@ -60,7 +61,7 @@ def generate(model, prompt, sampled):
 
 
 def measure(serve, artifact, folder, depth, *, eager=False, seeded=False, sampled=False, layout=None,
-            weights=None, spec_min_p=None, head=None, trace=None):
+            weights=None, spec_min_p=None, head=None, trace=None, sampled_drafts=False):
     arm = f"{layout}-" if layout else "seed-" if seeded else "eager-" if eager else ""
     if head:
         arm = head + "-" + arm
@@ -85,6 +86,8 @@ def measure(serve, artifact, folder, depth, *, eager=False, seeded=False, sample
         options.append("--greedy")
     if eager:
         options.append("--no-cuda-graph")
+    if sampled_drafts:
+        options.extend(["--fast-path", "sampled-mtp-drafts"])
     options += ["--spec", "mtp", "--draft-tokens", str(depth)] if depth else ["--spec", "off"]
     if head and depth:
         options.append("--no-lm-head-draft" if head == "full" else "--lm-head-draft")
@@ -110,6 +113,8 @@ def measure(serve, artifact, folder, depth, *, eager=False, seeded=False, sample
                 rows.append(dict(phase=phase, name=name, timings=timings, wall=elapsed, ready=ready,
                                  weights=weights or "auto", spec_min_p=spec_min_p if depth else None, head=head))
     observed = server_log.read_text(encoding="utf-8", errors="replace")
+    if sampled_drafts != ("sampled-mtp-drafts candidate" in observed):
+        raise ValueError("unexpected sampled MTP selection")
     if head and depth:
         tag = {"full": "full", "indexed": "indexed Q4", "screened": "screened indexed Q4"}[head]
         if f"drafts, {tag} head" not in observed:
@@ -171,6 +176,56 @@ def compare(plain, rows, *, same_depth=False):
                    accepted=sum(r["accepted"] for r in samples), drafted=sum(r["drafted"] for r in samples))
 
 
+def sampled_comparison(control, trial):
+    """Same prompts, independent output lengths. Pool tokens over time, not request rates."""
+    def costs(row):
+        return {"decode_ms_per_token": row["timings"]["predicted_ms"] / (len(row["ids"]) - 1),
+                "prefill_s": row["prefill"], "ttft_s": row["ttft"], "wall_s": row["wall"]}
+
+    def pooled(rows):
+        decode = sum(len(r["ids"]) - 1 for r in rows)
+        prompts = sum(r["timings"]["prompt_n"] for r in rows)
+        return dict(intervals=decode, accepted=sum(r["accepted"] for r in rows), drafted=sum(r["drafted"] for r in rows),
+                    ttft_ms=sum(r["ttft"] for r in rows) * 1000 / len(rows),
+                    prefill_tps=prompts / sum(r["prefill"] for r in rows),
+                    decode_tps=decode * 1000 / sum(r["timings"]["predicted_ms"] for r in rows),
+                    wall_s=sum(r["wall"] for r in rows))
+
+    ratios = {}
+    changes = stops = 0
+    for a, b in zip(control, trial, strict=True):
+        if (a["phase"], a["name"], a["timings"]["prompt_n"]) != (b["phase"], b["name"], b["timings"]["prompt_n"]):
+            raise ValueError("different prompts in the sampled-draft trial")
+        changes += a["ids"] != b["ids"]
+        stops += a["finish"] != b["finish"]
+        baseline = costs(a)
+        for name, value in costs(b).items():
+            ratios.setdefault(name, []).append(value / baseline[name])
+    return dict(control=pooled(control), sampled=pooled(trial), requests=len(control),
+                changed=changes, changed_finish=stops,
+                cost_ratios={key: dict(faster=sum(v < 1 for v in values), best=min(values), worst=max(values))
+                             for key, values in ratios.items()})
+
+
+def sampled_abba(args, folder):
+    records = {}
+    for arm in ("control1", "trial1", "trial2", "control2"):
+        target = folder / arm
+        target.mkdir()
+        records[arm] = measure(args.serve.resolve(strict=True), args.artifact.resolve(strict=True), target,
+                               args.sampled_abba, sampled=True, seeded=True, weights=args.weights,
+                               head="screened", sampled_drafts=arm.startswith("trial"))
+    report = {"depth": args.sampled_abba}
+    for i in ("1", "2"):
+        a, b = records["control" + i], records["trial" + i]
+        report[i] = sampled_comparison(a, b)
+    report["pooled"] = sampled_comparison(records["control1"] + records["control2"],
+                                          records["trial1"] + records["trial2"])
+    text = json.dumps(report, allow_nan=False, indent=2)
+    (folder / "sampled.json").write_text(text, encoding="utf-8")
+    print(text)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     for arg in ("artifact", "serve", "out"):
@@ -181,20 +236,25 @@ def main():
     mode.add_argument("--compare-layout", action="store_true")
     mode.add_argument("--compare-heads", action="store_true")
     mode.add_argument("--compare-screens", action="store_true")
+    mode.add_argument("--sampled-abba", type=int, choices=range(1, 8), metavar="K")
     mode.add_argument("--seeded", action="store_true")
     parser.add_argument("--weights", choices=("default", "served", "exact"))
     parser.add_argument("--spec-min-p", type=float)
     parser.add_argument("--sample", action="store_true", help="use the model's own sampling preset with seed 9017")
-    parser.add_argument("--max-depth", type=int, choices=range(1, 8), default=3)
+    parser.add_argument("--max-depth", type=int, choices=range(1, 8))
     args = parser.parse_args()
+    if args.sampled_abba and (args.spec_min_p is not None or args.max_depth or args.sample):
+        parser.error("--sampled-abba K sets one depth, sampled targets and no confidence cut")
     if args.compare_screens and args.spec_min_p is not None:
         parser.error("the confidence cut requires unscreened proposals")
     if args.spec_min_p is not None and not 0 <= args.spec_min_p <= 1:
         parser.error("--spec-min-p must be between 0 and 1")
     folder = args.out.resolve()
     folder.mkdir(parents=True)
+    if args.sampled_abba:
+        return sampled_abba(args, folder)
     plain = {}
-    for depth in range(args.max_depth + 1):
+    for depth in range((args.max_depth or 3) + 1):
         arms = {}
         paired = args.compare_graphs or args.compare_seed or args.compare_layout or args.compare_heads or args.compare_screens
         for variant in ((depth % 2 == 0, depth % 2 != 0) if paired else (False,)):

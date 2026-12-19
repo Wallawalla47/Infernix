@@ -5,6 +5,7 @@ import unittest
 import numpy as np
 
 from tools.bench.mistral5_acceptance import pair_rounds, totals
+from tools.bench.mistral5_drafting import sampled_comparison
 from tools.expert_cache_replay.host_tier import PREFILL, DECODE, VERIFY, Round, Trace
 
 
@@ -40,6 +41,24 @@ def trace_fixture():
 
 
 class AcceptanceTest(unittest.TestCase):
+    def test_different_output_lengths(self):
+        def row(tokens, ms):
+            return dict(name="example", phase="first", timings=dict(predicted_ms=ms, prompt_n=42),
+                        prefill=.5, wall=.5 + ms / 1000, ttft=.51, ids=list(range(tokens)),
+                        finish="length" if tokens == 8 else "stop", accepted=2, drafted=4)
+
+        a, b = [row(8, 70), row(6, 30)], [row(4, 45), row(6, 25)]
+        report = sampled_comparison(a, b)
+        self.assertEqual(report["changed"], 1)
+        self.assertEqual(report["changed_finish"], 1)
+        self.assertEqual(report["control"]["decode_tps"], 120)
+        self.assertAlmostEqual(report["sampled"]["decode_tps"], 8000 / 70)
+        self.assertEqual(report["cost_ratios"]["decode_ms_per_token"]["faster"], 1)
+        self.assertEqual(report["cost_ratios"]["wall_s"]["faster"], 2)
+        b[0]["timings"]["prompt_n"] += 1
+        with self.assertRaisesRegex(ValueError, "different prompts"):
+            sampled_comparison(a, b)
+
     def test_reached(self):
         trace, rows = trace_fixture()
         requests = list(pair_rounds(trace, rows, 4096, 3))
