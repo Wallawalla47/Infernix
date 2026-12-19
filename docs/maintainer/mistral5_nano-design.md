@@ -2678,6 +2678,14 @@ the code before it the cases fail (an unregistered profile).
   the full model with staging and the new arithmetic separately
   and together before selecting widths.
 
+- **Claimed (2026-12-19, Codex)** — D5 prompt-only W4A4
+  experts. Check native K64 MXFP4 × MXFP4, two UE8M0 scales
+  per operand, with the release assembler. If supported, add
+  the Op, a separate decoded oracle and an explicit opt-in.
+  Keep verification and decode on the selected higher precision
+  route. Compare prompt throughput, matched-history KL and
+  subsequent decode before considering any change of defaults.
+
 - **Built (2026-12-18, Codex)** — `e8e7897aa` in
   `src/runtime/expert_offload/expert_residency.cpp`. Compute the
   contiguous bank pointer only for full RAM banks. The streamed
