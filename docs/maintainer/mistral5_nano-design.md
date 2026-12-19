@@ -1857,6 +1857,12 @@ walk, and the chunked prefill. Files: `src/ops/linear_attention/gated_delta_net`
     All common T≥8 lower by 28.13–43.14%. Wider end-to-end
     changes measured together in §16.9.
 
+- **Claimed (2026-12-19, Codex)** — Test eight warps per
+  prompt block against four. The faster 2×8 warp kernel
+  overlaps fewer expert tiles than the original direct
+  recurrence. Keep update and readout order, compare digests,
+  and decide from full 4K and 16K TTFT with K3.
+
 **Built (2026-12-18, Claude): the replay records, tree walk and fold** (`gated_delta_product_replay_record`, its tree
 form, and `gdn_replay_fold`'s GDP geometry).
 - **Records.** `GdnReplayRecordSpec` gains `steps` (1 for GDN). A column records each step's key and value and the
@@ -2467,6 +2473,32 @@ the code before it the cases fail (an unregistered profile).
   spends 766.85 ms on 8192 calls to `score_shards`. Preserve
   the ordered IDs, the exact path, the one-shard case and the
   workspace envelope for any tighter graph bound.
+
+- **Built (2026-12-19, Codex)** — `4286a5be7`. In
+  `src/ops/qsa/qsa_index_select_fp8.cu` reuse the same
+  maximum of 2176 lists, including intermediate lists, across
+  as many whole queries as fit. A single shard still needs
+  no scratch. Two shards admit 1088 queries per group, up
+  from 16. The maximum remains 34 MiB but at 16384 keys
+  and 16384 queries the Op now asks for 34 MiB instead of
+  512 KiB. Reserve unused list remainders so a tighter
+  execution bound never needs more than the plan.
+  - Same RTX 5090, Windows MSVC CUDA 13.4 build as
+    `9193d00f7`. Extended `tests/ops/test_qsa_index_select_fp8.cpp`.
+    `infernix_ops_attention_test.exe qsa_index_select_fp8`
+    passed. Native and exact IDs and counts against FP64
+    on independently decoded FP8, exact masks and guards,
+    eager and graph replay with changed positions and page
+    rows. New groups at 16384 keys × 1096 columns and
+    133121 × 120 crossed the scratch boundaries. Both
+    requested 35651584 B. Monotone over all 128 shard
+    counts at seven column counts. One-byte-short and short
+    table rejected. CPU oracle mutations to half ReLU,
+    omitting scales, unsigned factors and reversed ties
+    displaced 435, 1111, 1278 and 2048 winners. No device
+    fault injection. `git diff --cached --check` passed.
+    §16.9 measures the combined change with GDP. No isolated
+    whole-model speed claim or million-token timing.
 
 - **Built (2026-12-18, Codex)** — WS2 paged FP8 scoring, shard selection and merge.
   Claim `4553d365f`, implementation `ddde72560`. Files `include/infernix/ops/qsa_index_select_fp8.h`,
@@ -10515,6 +10547,45 @@ Tests taken from bugs other engines found on related Ops:
     The widest case remains well behind Basalt on pp16384.
     Matched-frame, longer decode and other depth checks
     remain separate.
+
+- **Built (2026-12-19, Codex)** — `9193d00f7` production
+  GDP in §9.2 and `4286a5be7` sparse query batching in §9.5.
+  Same §16.9 Windows RTX 5090 K3 command with
+  `--fast-path bf16-prompt-mma`, chunk matching prompt,
+  one warmup, three measured, no prefix reuse. Compared
+  the last measurements above, then two loads of the new
+  binary and one of its preserved control. Verification
+  fork trial unset, no decode. Python 3.11 JSON checks as
+  above. Identical per-repeat frame hits and routing totals,
+  workspace capacity and cache size across builds. Results
+  give median first-token ms / prefill tok/s per process.
+
+  | Input | Prior | New 1 | New 2 | Rerun prior |
+  | --- | --- | --- | --- | --- |
+  | 4096 | 1440.80 / 2849.60 | 1436.32 / 2858.75 | 1446.35 / 2840.45 | 1421.00 / 2889.26 |
+  | 16384 | 4594.97 / 3569.59 | 3996.09 / 4105.65 | 3979.43 / 4123.55 | 4532.12 / 3618.79 |
+
+  - 4K +0.32% then −1.69% paired rate, no consistent
+    improvement. At 16K +15.02% and +13.95%. Only the
+    16K case takes the new query grouping. Per-repetition
+    rates on the two new runs ranged from 2804.90 to
+    2935.86 and 4092.85 to 4129.86.
+  - Same `nsys profile` flags on 16K, one measured,
+    same CPU switch warning. Python 3.11 `-B -c` SQLite
+    interval unions, per-layer sums and intersections
+    by kernel name over this trace and the previous two.
+    4612.25 → 4010.08 ms span, GPU busy 4533.54 → 3960.14.
+    Kernel count 42650 → 26522. Score and merge calls
+    8192 → 128 each. Score time 766.85 → 96.08 and merge
+    39.14 → 10.23 ms. Direct GDP 724.42 → 329.03 ms.
+    Overlap with MXFP4 tiles changed from 456 to 8 ms for
+    GDP and 61 to 66 ms for sparse scoring. Tiles rose from
+    1992.69 to 2050.30 ms and hidden encoding from 173.06
+    to 176.91. Staging 1512.27 → 1430.84, exposed transfer
+    and waits 75.19 → 80.16 ms. Attention 690.93 → 669.00,
+    merge 28.26 → 29.98. These sums overlap. No inference
+    of accuracy from timing. Arithmetic changes, mutations,
+    oracle and replay coverage are recorded by Op.
 
 - **Claimed (2026-12-19, Codex)** — Test next-layer L2 prefetch
   in existing CPU wait CTAs. Start with served C1 greedy K1 and
