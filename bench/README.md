@@ -1507,6 +1507,9 @@ measure Engine inference.
 
 ```bash
 ./build/bench/infernix_sampling_select_bench --matrix
+# Nano, one row, K=1/2/3/7. Compare Gumbel and rejection after filtering
+# the same FP32 target logits to 128 or 262144 active IDs. Draw cost only.
+./build/bench/infernix_sampling_select_bench --vocabulary-rejection
 ./build/bench/infernix_sampling_select_bench --sample --batch 8 --mode stochastic --top-k 20
 ./build/bench/infernix_sampling_select_bench --mtp --mode stochastic --mtp-k 5 --top-k 20
 ./build/bench/infernix_sampling_select_bench \

@@ -8,6 +8,7 @@
 #include "core/tensor.h"
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/speculative_round.h"
+#include "infernix/ops/vocabulary_rejection.h"
 #include "infernix_bench_common.h"
 
 #include <cuda_runtime.h>
@@ -16,6 +17,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -41,6 +43,7 @@ struct Options {
     bool mtp           = false;
     bool dflash2       = false;
     bool matrix        = false;
+    bool rejection     = false;
     bool counts_active = true;
     Mode mode          = Mode::Stochastic;
     int batch          = 1;
@@ -62,7 +65,7 @@ struct Options {
 };
 
 void usage(const char* argv0) {
-    std::printf("usage: %s [--sample|--mtp|--dflash2|--matrix] [--mode greedy|stochastic] "
+    std::printf("usage: %s [--sample|--mtp|--dflash2|--matrix|--vocabulary-rejection] [--mode greedy|stochastic] "
                 "[--batch 1..8] [--mtp-k 1..5] [--drafts 1..15] [--extent 0..K] [--top-k 1..20] "
                 "[--no-counts] [--general] [--mixed] [--reject-at J] [--warmup N] [--repeat N] "
                 "[--graph-calls N] [--full-vocabulary] [--declare-full]\n",
@@ -98,6 +101,8 @@ Options parse_args(int argc, char** argv) {
             options.dflash2 = true;
         } else if (arg == "--matrix") {
             options.matrix = true;
+        } else if (arg == "--vocabulary-rejection") {
+            options.rejection = true;
         } else if (arg == "--mode") {
             const std::string_view mode = need_value("--mode");
             if (mode == "greedy") {
@@ -143,7 +148,10 @@ Options parse_args(int argc, char** argv) {
             throw std::invalid_argument("unknown argument: " + std::string(arg));
         }
     }
-    if (!options.sample && !options.mtp && !options.dflash2 && !options.matrix) {
+    if (options.rejection && (options.sample || options.mtp || options.dflash2 || options.matrix)) {
+        throw std::invalid_argument("--vocabulary-rejection is a separate comparison");
+    }
+    if (!options.sample && !options.mtp && !options.dflash2 && !options.matrix && !options.rejection) {
         options.matrix = true;
     }
     if (options.matrix && (options.sample || options.mtp || options.dflash2)) {
@@ -247,6 +255,59 @@ double stochastic_payload_bytes(int cols, bool counts_active) {
     const double per_col = static_cast<double>(kTokenDomain) * 2.0 +
                            (counts_active ? static_cast<double>(kTokenDomain) * 4.0 : 0.0);
     return per_col * static_cast<double>(cols);
+}
+
+// Equal filtered inputs at Nano's actual vocabulary size. The
+// timings isolate the draws, excluding the common filtering step,
+// proposal generation and subsequent prefix selection.
+void run_rejection(int k, bool dense, const Options& options) {
+    constexpr int vocab = 262144, ranks = ops::kSparseSpeculativeCandidates;
+    const int width = k + 1;
+    std::vector<float> logits(vocab * width, -std::numeric_limits<float>::infinity());
+    std::vector<int> positions(width), support(ranks * k), drafts(k);
+    std::vector<float> probabilities(ranks * k);
+    std::vector<ops::SamplingConfig> configs(width);
+    for (int j = 0; j < width; ++j) {
+        positions[j] = 4096 + j;
+        configs[j].temperature = 1;
+        configs[j].full_vocabulary = true;
+        configs[j].top_k = 0;
+        configs[j].seed = 9017;
+        for (int r = 0; r < (dense ? vocab : 128); ++r) {
+            const int id = (r * 7919 + 97 * j) % vocab;
+            logits[vocab * j + id] = -5.0F * r / (dense ? vocab : 128);
+            if (j < k && r < ranks) {
+                support[ranks * j + r] = id;
+                probabilities[ranks * j + r] = r < 4 ? .25F : 0;
+                if (r == j % 4) { drafts[j] = id; }
+            }
+        }
+    }
+    auto dd = make_i32(drafts), ds = make_i32(support), dp = make_i32(positions);
+    DeviceBuffer x(logits.size() * sizeof(float)), q(probabilities.size() * sizeof(float));
+    DeviceBuffer cfg(configs.size() * sizeof(ops::SamplingConfig)), out(width * sizeof(int));
+    upload(x.p, logits.data(), x.bytes);
+    upload(q.p, probabilities.data(), q.bytes);
+    upload(cfg.p, configs.data(), cfg.bytes);
+    Tensor scores(x.p, DType::FP32, {vocab, width}), ids(dd.p, DType::I32, {k});
+    Tensor candidates(ds.p, DType::I32, {ranks, k}), mass(q.p, DType::FP32, {ranks, k});
+    Tensor tokens(out.p, DType::I32, {width}), pos(dp.p, DType::I32, {width});
+    WorkspaceArena work(std::max(ops::vocabulary_rejection_workspace_bytes(vocab),
+                                 ops::sampling_workspace_capacity_bytes(vocab, width, width)));
+    const auto label = std::string(dense ? "262144 live" : "128 live") + " K=" + std::to_string(k);
+    const auto bytes = double(x.bytes);
+    for (const bool reject : {false, true}) {
+        const auto call = [&](cudaStream_t stream) {
+            if (reject) {
+                ops::vocabulary_rejection(scores, ids, candidates, mass, 1, 9017, 4097, tokens, work, stream);
+            } else {
+                ops::sample(scores, tokens, vocab, static_cast<const ops::SamplingConfig*>(cfg.p), pos,
+                            ops::kSamplePurposeDecode, work, stream, true);
+            }
+        };
+        const auto result = bench_loop(call, bytes, options.warmup, options.repeat);
+        print_result((label + (reject ? " rejection" : " Gumbel")).c_str(), result);
+    }
 }
 
 void run_sample(DeviceBuffer& logits, DeviceBuffer& counts, int batch, Mode mode,
@@ -461,6 +522,12 @@ int main(int argc, char** argv) {
             std::printf("# gpu=%s cuda_runtime=%d %swarmup=%d repeat=%d%s\n", properties.name, CUDART_VERSION,
                         options.dflash2 ? "cache_flush_mib=256 " : "", options.warmup, options.repeat,
                         options.dflash2 ? "" : " (minimum; sampling continues for at least 500 ms)");
+        }
+        if (options.rejection) {
+            for (bool dense : {false, true}) {
+                for (int k : {1, 2, 3, 7}) { run_rejection(k, dense, options); }
+            }
+            return 0;
         }
         const int max_cols =
             options.matrix
