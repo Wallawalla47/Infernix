@@ -79,6 +79,7 @@ def main(argv: list[str] | None = None) -> int:
                                                "volume (BF16 rows)")
     parser.add_argument("--threads", type=int)
     parser.add_argument("--mistral-fork", type=Path, help="Nano: path to the pinned Mistral vLLM checkout")
+    parser.add_argument("--mistral-checkpoint", type=Path, help="Nano: resume and save BF16 residuals after each block")
     args = parser.parse_args(argv)
     if args.threads:
         torch.set_num_threads(args.threads)
@@ -98,8 +99,8 @@ def main(argv: list[str] | None = None) -> int:
     positions = [s["positions"] for s in sequences]
     log = lambda message: print(f"[{time.time() - started:7.0f} s] {message}", flush=True)
     oracle: dict = {}
-    if args.mistral_fork and model_type != "mistral_large5":
-        raise SystemExit("--mistral-fork requires a Mistral 5 artifact")
+    if (args.mistral_fork or args.mistral_checkpoint) and model_type != "mistral_large5":
+        raise SystemExit("Mistral shadow options require a Mistral 5 artifact")
     if model_type in ("qwen3_5_text", "qwen3_5_moe_text"):
         from . import qwen3_5
         logits = qwen3_5.run(weights, tokens, positions, log)
@@ -112,7 +113,10 @@ def main(argv: list[str] | None = None) -> int:
         from . import mistral5
         if not args.mistral_fork or args.ngram_volume:
             raise SystemExit("Nano requires --mistral-fork and no n-gram volume")
-        logits = mistral5.run(weights, tokens, positions, log, args.mistral_fork)
+        if args.mistral_checkpoint:
+            refuse_inputs_as_output(args.out, [args.mistral_checkpoint])
+        logits = mistral5.run(weights, tokens, positions, log, args.mistral_fork,
+                              checkpoint=args.mistral_checkpoint)
         oracle = {"mistral_fork": mistral5.FORK, "oracle_source_sha256": mistral5.FILES}
     else:
         raise SystemExit(f"no shadow for {model_type!r}")

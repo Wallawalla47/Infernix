@@ -81,6 +81,10 @@ def test_publisher_delta_and_convolution(ref):
     op = nano.GDP(w, "", params, ref)
     y = op(torch.arange(2), x, qkv_gate_input=x)
     assert y[:, 0].min() > 1.9 and not y[:, 1:].any()
+    joined = x.repeat(2, 1)
+    op.batch = 2
+    assert torch.equal(op(torch.arange(4), joined, qkv_gate_input=joined), y.repeat(2, 1))
+    op.batch = 1
     matrices["key"][0, 0] = 0
     assert not op(torch.arange(2), x, qkv_gate_input=x).any()
 
@@ -154,8 +158,42 @@ def test_causal_mqa_and_publisher_embedding(ref):
     w = SimpleNamespace(logical=lambda name, shape: weights[name].double().reshape(shape))
     y = nano.MQA(w, "", p)(x, normed_hidden_states=x)
     assert torch.equal(y, torch.stack([x[0], x.mean(0)]))
+    both = torch.cat((x, x.flip(0)))
+    packed = nano.MQA(w, "", p, 2)(both, normed_hidden_states=both)
+    assert torch.equal(packed, torch.stack((x[0], x.mean(0), x[1], x.mean(0))))
     model = SimpleNamespace(embed_input_ids=lambda ids: y[ids], residual_in_fp32=False, num_residual_streams=3,
                             sp_residual=None, start_layer=0, end_layer=1, norm=None,
                             layers=[lambda positions, streams, block_input: (streams, None)],
                             wide_residual_readout=SimpleNamespace(read_normed=lambda streams, norm: streams))
     assert torch.equal(ref.model(model, torch.arange(2), torch.arange(2)), y.repeat(1, 3))
+
+
+def test_pipeline_snapshot_restarts_at_next_layer(ref, tmp_path):
+    class Layers:
+        blocks = range(3)
+        visited = []
+
+        def __getitem__(self, i):
+            self.visited.append(i)
+            return lambda p, s, b: (s * 2 + i, None)
+
+    ids = torch.arange(4)
+    layers = Layers()
+    model = SimpleNamespace(embed_input_ids=lambda x: x.double()[:, None].expand(-1, 3072),
+                            residual_in_fp32=False, num_residual_streams=3, sp_residual=None,
+                            start_layer=0, end_layer=3, norm=None, layers=layers,
+                            wide_residual_readout=SimpleNamespace(read_normed=lambda streams, norm: streams))
+    expected = nano.trunk(model, ref, ids)
+    progress = nano.Progress(tmp_path / "prefix.npz", "first")
+    assert nano.trunk(model, ref, ids, progress, 1) is None
+    layers.visited.clear()
+    with pytest.raises(ValueError, match="incompatible"):
+        nano.Progress(progress.path, "different").restore(4, 3)
+    assert torch.equal(expected, nano.trunk(model, ref, ids, progress))
+    assert layers.visited == [1, 2]
+    with np.load(progress.path) as f:
+        broken = dict(f)
+    broken["streams"][1, 3] ^= 1
+    np.savez(progress.path, **broken)
+    with pytest.raises(ValueError, match="corrupt"):
+        progress.restore(4, 3)

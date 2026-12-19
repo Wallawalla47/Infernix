@@ -274,6 +274,15 @@ pruning. The check rejects longer sequences. Test the selector
 separately on either side of that boundary. Every captured FP32
 logit must match. A prefix-only run cannot qualify G1.
 
+With equal-length histories the shadow groups independent rows across
+sequences for matrix reads. Convolutions, GDP and attention keep their
+sequence dimension. For a bounded run add `--mistral-checkpoint FILE.npz`
+and repeat the same command after interruption. The fork's pipeline
+boundary passes the three BF16 residual streams. Each complete block
+atomically replaces the previous checkpoint. A restart checks content,
+next layer, token order, artifact parts, fork, Torch and shadow code.
+Only the final comparison writes a result.
+
 The separate text design reference uses the same correctly rounded operations
 with explicit weight and activation choices. Its Nano KV step defaults
 to `fp8-blocked` in the CLI and offline evaluator. Split each 256-element

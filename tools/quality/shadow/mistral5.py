@@ -62,7 +62,9 @@ def publisher(root: Path) -> SimpleNamespace:
     types = {"MistralGDPAttention": GDP, "MistralLatentMoE": Latent,
              "WideRead": lambda connection, norm, *args, **kwargs: (connection, norm)}
     ops = SimpleNamespace(vllm=SimpleNamespace(mistral_large5_clamped_relu2=clamped))
+    group = SimpleNamespace(is_first_rank=True, is_last_rank=True)
     return SimpleNamespace(
+        group=group,
         expand=method("gdp", None, "_expand_householder_updates"),
         feed=method("mlp", "ClampedReLU2FeedForward", "forward", torch=SimpleNamespace(ops=ops),
                     call_row_parallel=lambda w, x: w(x)),
@@ -70,7 +72,7 @@ def publisher(root: Path) -> SimpleNamespace:
         inputs=layer("input_reads", **types),
         block=layer("forward", wide_reads=lambda streams, reads: (streams, read_all(streams, reads)), **types),
         model=method("model", "MistralLarge5Model", "forward",
-                     get_pp_group=lambda: SimpleNamespace(is_first_rank=True, is_last_rank=True)),
+                     get_pp_group=lambda: group, IntermediateTensors=lambda data: data),
     )
 
 
@@ -226,8 +228,9 @@ def norm(w, name, params, width=3072):
 class GDP:
     wqkv_gate = None
 
-    def __init__(self, w, path, params, ref):
+    def __init__(self, w, path, params, ref, batch=1):
         self.w, self.path, self.params, self.ref = w, path, params, ref
+        self.batch = batch
 
     def __call__(self, positions, x, *, qkv_gate_input):
         assert qkv_gate_input is x
@@ -242,8 +245,9 @@ class GDP:
         def conv(name, width):
             data = projected(name, width)
             taps = self.w.logical(self.path + name + "_conv", (width, c["conv_kernel_size"]))
-            result = exact_causal_conv(Shadow(data.T[None], BF16), Shadow(taps, BF16), activation="silu")
-            return value(result)[0].T
+            streams = data.reshape(self.batch, -1, width).transpose(1, 2)
+            result = exact_causal_conv(Shadow(streams, BF16), Shadow(taps, BF16), activation="silu")
+            return value(result).transpose(1, 2).reshape(-1, width)
 
         q = conv("query", heads * dk).reshape(-1, heads, dk)
         k = conv("key", heads * steps * dk).reshape(-1, heads, steps, dk)
@@ -254,10 +258,12 @@ class GDP:
         rate = exact.transcendental("exp", self.w.logical(self.path + "a_log", (heads,)), FP32)
         g = f(-rate * exact.softplus(dt, 1., math.inf, FP32))
         expanded = self.ref.expand(q, k, v, g, beta)
-        operands = [Shadow(z, dtype) for z, dtype in zip(expanded, (BF16, BF16, BF16, FP32, FP32), strict=True)]
+        operands = [Shadow(z.reshape(self.batch, -1, *z.shape[2:]), dtype)
+                    for z, dtype in zip(expanded, (BF16, BF16, BF16, FP32, FP32), strict=True)]
         out, _ = fla_gated_delta_rule(*operands, use_qk_l2norm_in_kernel=True)
         gain = self.w.logical(self.path + "output_norm", (heads, dv))
-        y = normalize(value(out)[0, steps - 1::steps], gain, self.params["norm_eps"], gate=gate)
+        readout = value(out)[:, steps - 1::steps].reshape(-1, heads, dv)
+        y = normalize(readout, gain, self.params["norm_eps"], gate=gate)
         return linear(self.w, self.path + "output", heads * dv, h)(y.flatten(1))[0]
 
 
@@ -265,8 +271,9 @@ class MQA:
     # The presence of an indexer makes the publisher keep the normalized input.
     indexer = True
 
-    def __init__(self, w, path, params):
+    def __init__(self, w, path, params, batch=1):
         self.w, self.path, self.params = w, path, params
+        self.batch = batch
 
     def __call__(self, x, *, normed_hidden_states):
         assert x is normed_hidden_states
@@ -274,7 +281,7 @@ class MQA:
 
         def operand(name, count):
             y = linear(self.w, self.path + name, h, count * d)(x)[0]
-            return Shadow(y.reshape(1, len(x), count, d).transpose(1, 2), BF16)
+            return Shadow(y.reshape(self.batch, -1, count, d).transpose(1, 2), BF16)
 
         q, k, v = operand("query", heads), operand("key", 1), operand("value", 1)
         y, _ = exact_attention(None, q, k, v, None, 1 / math.sqrt(d))
@@ -284,7 +291,8 @@ class MQA:
 class Layers:
     """Bind a block when the fork requests it, releasing its weights at the next block."""
 
-    def __init__(self, w, ref, log):
+    def __init__(self, w, ref, log, batch=1):
+        self.batch = batch
         self.w, self.ref, self.log = w, ref, log
         self.params = w.config["params"]
         pattern = self.params["hybrid_layer_pattern"]
@@ -299,7 +307,8 @@ class Layers:
         path = f"text/blocks/{i}/"
         forget = p["residual"]["wide_residual"]["retention"]["max_forget"]
         pattern = self.blocks[i]
-        mixer = (GDP(w, path + "gdp/", p, ref) if pattern[0] == "M" else MQA(w, path + "attention/", p))
+        mixer = (GDP(w, path + "gdp/", p, ref, self.batch) if pattern[0] == "M"
+                 else MQA(w, path + "attention/", p, self.batch))
         mlp = None
         if pattern.endswith("E"):
             mlp = Latent(w, path + "moe/", p, ref)
@@ -336,24 +345,103 @@ def head(w, x):
     return torch.cat(rows, dim=1)
 
 
-def run(w, tokens, positions, log, root):
+def resume_key(w, tokens):
+    """A checkpoint belongs to one artifact, input order, fork and exact operator implementation."""
+    owner = w.artifact
+    stamp = []
+    for i, entry in enumerate(owner.directory.files):
+        file = owner.path.parent / entry.path if i else owner.path
+        info = file.stat()
+        stamp.append((str(file.resolve()), info.st_size, info.st_mtime_ns))
+    digest = hashlib.sha256(repr((owner.artifact_id.hex(), stamp, tokens, FILES, torch.__version__)).encode())
+    for name in ("mistral5", "overrides", "exact", "tensor", "weights"):
+        digest.update(Path(__file__).with_name(name + ".py").read_bytes())
+    return digest.hexdigest()
+
+
+class Progress:
+    """A single atomic snapshot of the publisher's inter-stage BF16 streams."""
+
+    def __init__(self, path, key):
+        self.path, self.key = Path(path), key
+
+    def stamp(self, count, bits):
+        digest = hashlib.sha256(f"{self.key}:{count}:{bits.shape}".encode())
+        digest.update(bits)
+        return digest.hexdigest()
+
+    def restore(self, rows, blocks):
+        if not self.path.exists():
+            return 0, None
+        with np.load(self.path, allow_pickle=False) as saved:
+            n, data = int(saved["completed"].item()), saved["streams"]
+            if (n < 1 or n > blocks or data.shape != (rows, 3 * 3072) or data.dtype != np.uint16 or
+                    self.stamp(n, data) != saved["stamp"].item()):
+                raise ValueError(f"{self.path}: incompatible or corrupt Nano shadow checkpoint")
+        return n, torch.from_numpy(data).view(BF16).double()
+
+    def save(self, completed, streams):
+        import tempfile
+        words = streams.bfloat16().contiguous()
+        if not torch.equal(words.double(), streams):
+            raise ValueError("inter-stage output did not preserve BF16 streams")
+        data = words.view(torch.uint16).numpy()
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=self.path.parent, delete=False) as tmp:
+            np.savez(tmp, completed=completed, streams=data, stamp=self.stamp(completed, data))
+        Path(tmp.name).replace(self.path)
+
+
+def trunk(model, ref, ids, progress=None, until=None):
+    if progress is None:
+        return ref.model(model, ids, torch.arange(len(ids)))
+    # Use the fork's pipeline interface. It passes only the three
+    # residual streams between stages. GDP and attention states are
+    # private to their own layer and never cross such a boundary.
+    blocks = len(model.layers.blocks)
+    first, streams = progress.restore(len(ids), blocks)
+    positions = torch.arange(len(ids))
+    ref.group.is_last_rank = False
+    for layer in range(first, blocks):
+        ref.group.is_first_rank = layer == 0
+        model.start_layer, model.end_layer = layer, layer + 1
+        streams = ref.model(model, ids, positions, intermediate_tensors={"hidden_states": streams})["hidden_states"]
+        progress.save(layer + 1, streams)
+        if until is not None and layer + 1 >= until:
+            return None
+    ref.group.is_first_rank, ref.group.is_last_rank = False, True
+    model.start_layer = model.end_layer = blocks
+    return ref.model(model, ids, positions, intermediate_tensors={"hidden_states": streams})
+
+
+def run(w, tokens, positions, log, root, *, checkpoint=None, until=None):
     ref = publisher(Path(root))
-    layers = Layers(w, ref, log)
-    p = layers.params
+    p = w.config["params"]
+    for sequence, keep in zip(tokens, positions, strict=True):
+        if len(sequence) > p["dsa"]["topk"]:
+            raise ValueError("Nano G1 covers causal prefixes only through the sparse selection budget")
+        if not keep or min(keep) < 0 or max(keep) >= len(sequence):
+            raise ValueError("position outside Nano capture")
+    uniform = len(set(map(len, tokens))) == 1
+    if checkpoint is not None and not uniform:
+        raise ValueError("Nano checkpointing needs equal-length sequences")
+    progress = Progress(checkpoint, resume_key(w, tokens)) if checkpoint is not None else None
+    # Pack only the independent rows. Each convolution, recurrence and
+    # causal attention explicitly restores the sequence dimension.
+    layers = Layers(w, ref, log, len(tokens) if uniform else 1)
     model = SimpleNamespace(
         embed_input_ids=lambda ids: w.rows("text/token_embedding", ids.tolist()),
         residual_in_fp32=False, num_residual_streams=3, sp_residual=None,
         start_layer=0, end_layer=len(layers.blocks), layers=layers,
         norm=norm(w, "text/final_norm", p), wide_residual_readout=Connection(w, "text/readout"),
     )
-    selected = []
-    for sequence, keep in zip(tokens, positions, strict=True):
-        if len(sequence) > p["dsa"]["topk"]:
-            raise ValueError("Nano G1 covers causal prefixes only through the sparse selection budget")
-        if not keep or min(keep) < 0 or max(keep) >= len(sequence):
-            raise ValueError("position outside Nano capture")
-        output = ref.model(model, torch.tensor(sequence), torch.arange(len(sequence)))
-        selected.append(output[keep])
+    if uniform:
+        output = trunk(model, ref, torch.tensor(tokens).flatten(), progress, until)
+        if output is None:
+            return None
+        selected = [seq[keep] for seq, keep in zip(output.chunk(len(tokens)), positions, strict=True)]
+    else:
+        selected = [trunk(model, ref, torch.tensor(seq))[keep] for seq, keep in zip(tokens, positions, strict=True)]
     w.release()
     log("Nano FP32 vocabulary logits")
     return head(w, torch.cat(selected)).split([len(keep) for keep in positions])
