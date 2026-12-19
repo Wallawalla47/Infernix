@@ -1,6 +1,7 @@
 // Whole vs split public execution on the same histories. Include the
 // first sparse decision in decode and in prefill, and a full 4K call.
 #include "infernix/engine.h"
+#include "infernix/ops/offloaded_sparse_moe.h"
 #include "runtime/contract/execution.h"
 
 #include <algorithm>
@@ -184,6 +185,8 @@ void graph_test(const char* path, const char* corpus) {
     std::vector<TokenId> expected;
     unsigned long long gold_drafts = 0, gold_accepted = 0;
     for (int mode = 0; mode < (deep ? 6 : 4); ++mode) {
+        const auto before = ops::testing::moe_forked_calls(4);
+        const auto lost = ops::testing::moe_lost_forks(4);
         const bool draft = mode >= 2;
         opts.use_cuda_graph = (mode & 1) != 0;
         if (draft) {
@@ -240,6 +243,13 @@ void graph_test(const char* path, const char* corpus) {
             throw std::runtime_error("graph changed proposal verification");
         }
         std::printf("sparse continuation accepted %llu/%llu\n", gold_accepted, gold_drafts);
+        if (mode >= 4 && std::getenv("INFERNIX_TEST_MISTRAL5_VERIFY_FORK")) {
+            const auto calls = ops::testing::moe_forked_calls(4) - before;
+            const auto missed = ops::testing::moe_lost_forks(4) - lost;
+            std::printf("four-column expert calls forked %llu missed %llu\n",
+                        static_cast<unsigned long long>(calls), static_cast<unsigned long long>(missed));
+            if (!calls || missed) { throw std::runtime_error("K3 expert staging missed its verification fork"); }
+        }
     }
     std::printf("PASS eager and graph dense/sparse logits, greedy IDs and %s acceptance\n",
                 deep ? "K1 and K3" : "K1");

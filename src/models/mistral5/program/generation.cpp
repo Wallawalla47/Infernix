@@ -199,16 +199,21 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
     TrunkCall call{.recurrent = recurrent, .attention = state_.attention, .residency = sources_};
     call.a4_prompt = plan_.a4_prompt && !decode;
     call.bf16_prompt_mma = plan_.bf16_prompt_mma && !decode;
+    auto expert_call = expert_.scope();
     if (cache_) {
+        if (verify && stage_.verify_bytes && n * 10 > plan_.staging_slots) {
+            borrowed = expert_.alloc_bytes(stage_.verify_bytes);
+        }
         const auto staging = borrowed.data ? borrowed : plan_.staging.bind(backing_);
         for (std::size_t i = 0; i < sources_.size(); ++i) {
             auto& source = sources_[i];
             if (cpu_) { source.cpu = decode ? cpu_->channel(static_cast<int>(i)) : ops::MoeCpuChannel{}; }
             source.landing_slots = landing_slots;
             source.tail_skip_rank = decode ? plan_.tail_skip_rank : 0;
-            // All ten jobs per column fit in one pass at K0/K1.
-            source.fork_stream = decode && plan_.drafts <= 1 ? stage_.transfer : nullptr;
-            source.overlap_stream = borrowed.data ? stage_.transfer : nullptr;
+            // Decode forks only one-pass jobs. The prompt path
+            // double-buffers a loan from the expert cache instead.
+            source.fork_stream = decode && (plan_.drafts <= 1 || stage_.verify_bytes) ? stage_.transfer : nullptr;
+            source.overlap_stream = !decode && borrowed.data ? stage_.transfer : nullptr;
             source.staging_base = static_cast<std::uint8_t*>(staging.data);
             source.staging_slots = borrowed.data ? static_cast<int>(staging.bytes / source.frame_stride)
                 : plan_.staging_slots;

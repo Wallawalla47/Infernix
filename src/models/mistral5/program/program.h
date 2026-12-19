@@ -261,6 +261,7 @@ private:
     // they captured. No extra staging buffers are needed.
     struct Stage {
         cudaStream_t transfer = nullptr;
+        std::size_t verify_bytes = 0;
         cudaEvent_t events[5]{};
         Stage() = default;
         Stage(const Stage&) = delete;

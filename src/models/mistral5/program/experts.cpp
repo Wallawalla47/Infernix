@@ -96,6 +96,19 @@ void Program::start_expert_history(const EngineOptions& o, std::string identity,
     if (cpu_ && !tier && plan_.lanes == 1 && (plan_.drafts <= 1 || plan_.chunk >= 512) &&
         o.mistral5_weights == Mistral5Weights::Served && o.kv_cache == KvCacheStorage::Int8Group64) {
         stage_.start();
+        // All four widths of a K3 graph use the same expert arena.
+        // Extra staging is a scoped slice only on calls exceeding
+        // the fixed slots. The wide prompt and verification cannot
+        // execute concurrently in a Program.
+        if (plan_.drafts == 3) {
+            const auto stride = ops::offloaded_moe::mxfp4_record_bytes(ops::offloaded_moe::kMistral5Shape);
+            const auto bytes = stride * 10 * (1 + plan_.drafts);
+            const auto decode = trunk_workspace_bytes(model_, 1 + plan_.drafts, plan_.context, o.kv_cache);
+            if (bytes <= plan_.experts.bytes && decode.experts <= plan_.experts.bytes - bytes) {
+                stage_.verify_bytes = bytes;
+                expert_diagnostic(DiagnosticLevel::Info, "Nano K3 verification stages 40 records in expert workspace");
+            }
+        }
         for (auto& source : sources_) {
             std::copy_n(stage_.events, 2, source.fork_events);
             std::copy_n(stage_.events, 5, source.overlap_events);
