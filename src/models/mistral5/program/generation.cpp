@@ -199,6 +199,7 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
         if (cache.layer.kv.window.present()) { cache.layer.kv.window.slots = selectors; }
     }
     TrunkCall call{.recurrent = recurrent, .attention = state_.attention, .residency = sources_};
+    call.prompt = prompt_math;
     if (prompt_math) { call.prompt_experts = plan_.prompt_experts; }
     call.bf16_prompt_mma = plan_.bf16_prompt_mma && prompt_math;
     auto expert_call = expert_.scope();

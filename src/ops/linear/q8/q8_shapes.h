@@ -97,6 +97,8 @@ void launch_q8_n16384_k2560_conv_snapshot(const Tensor& x, const Weight& weight,
 void launch_q8_n18432_k3072_invariant(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream);
 void launch_q8_n18432_k3072_split(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
                                   bool column_invariant, cudaStream_t stream);
+// The column-invariant route of its checkpoint-scaled projections (shapes/mistral5.cu), or null for another shape.
+[[nodiscard]] Q8Launch select_q8_mistral5_invariant(std::int32_t n, std::int32_t k) noexcept;
 [[nodiscard]] Q8Launch select_q8_n324_k10240(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n324_k10240_fast(std::int32_t tokens);
 [[nodiscard]] Q8Launch select_q8_n320_k10240(std::int32_t tokens);

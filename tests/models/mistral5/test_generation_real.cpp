@@ -107,7 +107,8 @@ void test(const char* path) {
               "unresolved prefix capacity in request log or metrics");
         check(loaded && plan.weights_converted_at_load && loaded->weight_set == "served" &&
               plan.weights_converted_at_load->weight_set == "served" &&
-              !loaded->q8_head_parameters && !loaded->q8_projection_parameters &&
+              !loaded->q8_head_parameters && loaded->q8_projection_parameters == 1233125376 &&
+              !loaded->mxfp8_parameters &&
               loaded->matrices == 88 && loaded->seconds.value_or(0.0) > 0 &&
               loaded->bf16_bytes == plan.weights_converted_at_load->bf16_bytes &&
               loaded->encoded_bytes == plan.weights_converted_at_load->encoded_bytes,
@@ -229,6 +230,24 @@ void test(const char* path) {
 
     opts.kv_capacity = KvCapacityPolicy::automatic();
     test_pool(opts, prompt);
+    {
+        // A cold engine stages every miss or serves it on the CPU. Its
+        // first run must give the logits the resident experts gave.
+        Engine cold(opts);
+        RequestOptions capture;
+        capture.execution.requested_output_tokens = 6;
+        capture.execution.sampling.temperature = 0.0F;
+        capture.execution.constraint.capture_logits = true;
+        for (const auto token : generated) { capture.execution.constraint.steps.push_back({token}); }
+        capture.stop.include_model_defaults = false;
+        capture.output.raw = true;
+        const auto run = cold.generate(cold.prepare_tokens(prompt), capture);
+        std::vector<float> staged;
+        for (const auto& draw : run.constrained_draws) { staged.insert(staged.end(), draw.logits.begin(), draw.logits.end()); }
+        const auto traffic = cold.runtime_stats().expert_cache;
+        check(traffic && traffic->hits < traffic->routed, "the cold run had no misses");
+        check(staged.size() == 6 * 262144 && staged == cached_logits, "frame vs staged logits");
+    }
     opts.purpose = EnginePurpose::CausalScoring;
     Engine scoring(opts);
     auto ids = prompt;
@@ -237,7 +256,11 @@ void test(const char* path) {
     query.top_k = 1;
     query.logits_positions = {0, 1, 2, 3, 4, 5};
     const auto oracle = scoring.score_tokens(ids, static_cast<std::uint32_t>(prompt.size()), query);
-    check(cached_logits.size() == 6 * 262144 && cached_logits == oracle.logits, "frame vs staged logits");
+    // Served Q8 matrices sum generated tokens in another order than a
+    // prompt, so only the prompt's own row has scoring's exact bits.
+    check(oracle.logits.size() == cached_logits.size() &&
+          std::equal(oracle.logits.begin(), oracle.logits.begin() + 262144, cached_logits.begin()),
+          "prompt logits differ from scoring");
     check(oracle.top_ids == generated, "greedy continuation differs from teacher forcing");
     check(std::abs(oracle.top_logprobs.front() - readout) < 2e-5, "readout differs from teacher forcing");
     std::puts("PASS teacher forcing and readout");

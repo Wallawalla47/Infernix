@@ -15,8 +15,8 @@ SparseMqaBinding bind_sparse_mqa(artifact::Binder& binder, LoadMatrixPlan& plan,
     const auto a = prefix + "attention/", i = a + "indexer/", x = prefix + "mixer_input";
     const auto matrix = [&](std::initializer_list<Member> members, std::uint64_t k,
                             const std::string& input, bool scaled) {
-        const auto mx = mxfp8_inputs ? ProjectionForm::Mxfp8A8 : ProjectionForm::Mxfp8;
-        const auto form = !block ? ProjectionForm::Draft : scaled && set != WeightSet::Exact ? mx : ProjectionForm::Stored;
+        const auto form = !block ? ProjectionForm::Draft
+                                 : scaled && set != WeightSet::Exact ? scaled_form(mxfp8_inputs) : ProjectionForm::Stored;
         return projection(binder, plan, members, k, input, form);
     };
     SparseMqaBinding result;

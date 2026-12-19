@@ -11,6 +11,7 @@ struct FfnOperands {
     ops::LinearPolicy policy = ops::LinearPolicy::A16Only;
     bool lossless = false;
     bool mxfp8_inputs = false;
+    bool prompt = false; // set by the call, not the load
     const LoraLayer* lora = nullptr;
 };
 

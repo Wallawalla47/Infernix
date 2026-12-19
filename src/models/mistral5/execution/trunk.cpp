@@ -136,6 +136,7 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
         } else {
             auto p = std::get<SparseMqaOperands>(layer.mixer);
             p.policy = kPolicy;
+            p.prompt = call.prompt;
             if constexpr (run) {
                 sparse_mqa(p, x, call.attention[attention++], call.sparse, update, work, stream);
             } else {
@@ -144,7 +145,10 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
             }
         }
         auto branch = layer.ffn;
-        if (branch) { branch->policy = kPolicy; }
+        if (branch) {
+            branch->policy = kPolicy;
+            branch->prompt = call.prompt;
+        }
         const auto* ffn = branch ? &*branch : nullptr;
         if constexpr (run) {
             const auto cut = [&](AblateParameters::Lane lane) {

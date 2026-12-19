@@ -604,7 +604,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     summary.model_name = o.artifact_path.stem().string();
     summary.architecture = arch;
     summary.weight_formats = {"bf16", "fp32", "mxfp4_e2m1_g32_e8m0"};
-    if (o.mistral5_weights != Mistral5Weights::Exact) { summary.weight_formats.push_back("fp8_e4m3fn_g32_e8m0"); }
+    if (conversion.mxfp8_parameters) { summary.weight_formats.push_back("fp8_e4m3fn_g32_e8m0"); }
     if (conversion.q8_head_parameters || conversion.q8_projection_parameters) {
         summary.weight_formats.push_back("q8_g32_fp16");
     }
@@ -702,8 +702,12 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
                            "in jobs of at most eight entries. Results depend on cache contents.",
                            o.expert_tail_skip);
     }
-    const char* set = o.mistral5_weights == Mistral5Weights::Default ? "default (MXFP8 + lossy Q8)"
-                    : o.mistral5_weights == Mistral5Weights::Served ? "served (MXFP8 + BF16)" : "exact (BF16)";
+    // Part of the saved prefix identity, so it names the actual forms.
+    const bool mxfp8 = conversion.mxfp8_parameters != 0;
+    const char* set = o.mistral5_weights == Mistral5Weights::Default
+                          ? (mxfp8 ? "default (MXFP8 + lossy Q8)" : "default (Q8)")
+                    : o.mistral5_weights == Mistral5Weights::Served
+                          ? (mxfp8 ? "served (MXFP8 + BF16)" : "served (Q8 + BF16)") : "exact (BF16)";
     publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
                        "Mistral 5 weights %s, %zu converted matrices, %.2f GiB resident on GPU, "
                        "%.2f GiB pinned, %s, %s logits",

@@ -8,12 +8,15 @@ using artifact::ArtifactError;
 using artifact::ObjectHandle;
 using artifact::Residency;
 
+ProjectionForm scaled_form(bool mxfp8_inputs) {
+    return mxfp8_inputs ? ProjectionForm::Mxfp8A8 : ProjectionForm::Q8;
+}
+
 // Resolve physical parents from logical bindings. Neither the order of
 // objects in the file nor physical IDs are part of the model contract.
 ObjectHandle projection(artifact::Binder& binder, LoadMatrixPlan& plan, std::initializer_list<Member> group,
                         std::uint64_t k, const std::string& input, ProjectionForm form) {
-    const bool convert = form == ProjectionForm::Q8 || form == ProjectionForm::Mxfp8 ||
-                         form == ProjectionForm::Mxfp8A8;
+    const bool convert = form == ProjectionForm::Q8 || form == ProjectionForm::Mxfp8A8;
     std::vector<const artifact::Use*> uses;
     ObjectHandle handle;
     std::uint64_t rows = 0, cursor = 0;

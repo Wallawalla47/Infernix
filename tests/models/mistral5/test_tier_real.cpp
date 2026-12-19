@@ -55,13 +55,35 @@ void test(const char* artifact, const char* stripe) {
     std::iota(query.logits_positions.begin(), query.logits_positions.end(), 0);
     const auto full = Engine::plan(o);
     require(full.fits && full.ram.tier == EnginePlanExpertTier::Full, "requires a full-bank control");
-    std::vector<float> expected;
+    RequestOptions r;
+    r.execution.requested_output_tokens = static_cast<std::uint32_t>(ids.size() - 1);
+    r.execution.sampling.temperature = 0.0F;
+    r.execution.constraint.capture_logits = true;
+    r.output.raw = true;
+    r.stop.include_model_defaults = false;
+    for (auto it = ids.begin() + 1; it != ids.end(); ++it) { r.execution.constraint.steps.push_back({*it}); }
+    std::vector<float> expected, decoded;
     std::uint64_t weight_bytes = 0;
     {
         Engine engine(o);
         expected = engine.score_tokens(ids, 1, query).logits;
         require(expected.size() == (ids.size() - 1) * 262144, "control logit rows");
         weight_bytes = engine.model_metadata().weight_bytes;
+    }
+    {
+        // Decode sums in its own order, so its reference is the full
+        // bank's decode. The first row is the prompt's and equals scoring.
+        auto control = o;
+        control.purpose = EnginePurpose::Generation;
+        control.use_cuda_graph = true;
+        Engine engine(control);
+        const auto run = engine.generate(engine.prepare_tokens({ids.front()}), r);
+        require(run.constrained_draws.size() + 1 == ids.size(), "control generation");
+        for (const auto& draw : run.constrained_draws) {
+            decoded.insert(decoded.end(), draw.logits.begin(), draw.logits.end());
+        }
+        require(decoded.size() == expected.size() &&
+                std::equal(decoded.begin(), decoded.begin() + 262144, expected.begin()), "control prompt logits");
     }
     o.expert_ram_bytes = 768 * mib;
     o.expert_pin_bytes = 32 * mib;
@@ -107,13 +129,6 @@ void test(const char* artifact, const char* stripe) {
     require(generation.fits && generation.ram.tier == EnginePlanExpertTier::Ssd, "tier generation plan");
     Engine engine(o);
     check_tier(engine, generation);
-    RequestOptions r;
-    r.execution.requested_output_tokens = static_cast<std::uint32_t>(ids.size() - 1);
-    r.execution.sampling.temperature = 0.0F;
-    r.execution.constraint.capture_logits = true;
-    r.output.raw = true;
-    r.stop.include_model_defaults = false;
-    for (auto it = ids.begin() + 1; it != ids.end(); ++it) { r.execution.constraint.steps.push_back({*it}); }
     const auto check_logits = [&] {
         const auto result = engine.generate(engine.prepare_tokens({ids.front()}), r);
         require(result.generated_token_ids.size() + 1 == ids.size() &&
@@ -121,7 +136,7 @@ void test(const char* artifact, const char* stripe) {
                 result.constrained_draws.size() == r.execution.requested_output_tokens, "forced history");
         for (std::size_t i = 0; i < result.constrained_draws.size(); ++i) {
             const auto& row = result.constrained_draws[i].logits;
-            require(row.size() == 262144 && std::equal(row.begin(), row.end(), expected.begin() + i * 262144),
+            require(row.size() == 262144 && std::equal(row.begin(), row.end(), decoded.begin() + i * 262144),
                     "tiered generation logits");
         }
     };

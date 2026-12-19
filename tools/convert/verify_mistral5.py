@@ -8,7 +8,8 @@ of ``hybrid_layer_pattern`` and its own inverse of every name.
 - Every MoE's ``mxfp4_expert_rg16_v1`` bank decodes to the checkpoint's per-expert ``w1``/``w2`` codes and UE8M0 scale
   words.
 - Each projection's Use declares the forms the design gives it: a matrix stored with a ``qscale_weight`` permits A8
-  and ``mxfp8_stored_v1`` with a ``weight_scale`` plane equal to that scale's exact BF16 words; the head, the GDP
+  and both ``q8_g32_canonical_v1`` and ``mxfp8_stored_v1``, with a ``weight_scale`` plane equal to that scale's exact
+  BF16 words; the head, the GDP
   projections and the latent projections ``q8_g32_canonical_v1``; every other Use nothing.
 - The text component's config carries ``params.json`` and its tokenizer resource is ``tekken.json`` byte for byte;
   the components carry the reference's own names (owner decision O1).
@@ -458,7 +459,7 @@ def _verify_uses(artifact: Artifact, ck: _Checkpoint, layers) -> dict:
         scale = source.removesuffix(".weight") + ".qscale_weight"
         forms = use.get("load_forms")
         if scale in ck.header:
-            if forms != ["mxfp8_stored_v1"] or use.get("activation_policy") != "AllowA8":
+            if forms != ["q8_g32_canonical_v1", "mxfp8_stored_v1"] or use.get("activation_policy") != "AllowA8":
                 raise AssertionError(f"{name}: a scaled matrix declares {forms}, {use.get('activation_policy')}")
             stored = ck.get(scale)
             words = stored.to(torch.bfloat16)

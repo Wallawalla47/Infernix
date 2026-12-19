@@ -36,6 +36,7 @@ struct TrunkCall {
     Tensor source_slots, destination_slots;
     PromptExperts prompt_experts = PromptExperts::A16;
     bool bf16_prompt_mma = false;
+    bool prompt = false; // prompt or scoring, not generated tokens
     const GdnReplayRecords* records = nullptr; // verification, source slots only
     // Optional BF16 [3072,layers] next-mixer features (last: final
     // readout) at one input column, for score_tokens hidden readout.

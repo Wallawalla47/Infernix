@@ -374,6 +374,7 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
             call.stock = plan_.dynamic_ablation;
             call.prompt_experts = plan_.prompt_experts;
             call.bf16_prompt_mma = plan_.bf16_prompt_mma;
+            call.prompt = true;
             call.sparse = {.batch = {.block_tables = pages, .table_rows = table_row, .positions = pos,
                                       .batch = 1, .width = width, .context_bound = start + width},
                            .index_tables = pages, .index_slots = pos, .blocked_slots = pos, .max_context = plan_.context};

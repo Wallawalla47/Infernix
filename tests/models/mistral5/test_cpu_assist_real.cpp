@@ -64,6 +64,10 @@ void run(const char* file, const fs::path& dir) {
         expected = engine.score_tokens(ids, 1, q).logits;
         require(expected.size() == n * 262144 && fs::is_empty(dir), "unrequested expert activity");
     }
+    // Scoring is the reference for the prompt's own row alone. The other
+    // rows are decode's, whose reference is a replay of the same request
+    // once every routed expert is in a GPU frame.
+    bool decode_reference = false;
     const auto verify = [&](bool graphs) {
         o.use_cuda_graph = graphs;
         const auto plan = Engine::plan(o);
@@ -77,11 +81,33 @@ void run(const char* file, const fs::path& dir) {
                 "forced trajectory");
         require(stats.expert_cache && stats.expert_cache->cpu_served && !stats.device_main_kv_occupied_pages,
                 "no CPU jobs or pages leaked");
-        for (int i = 0; i < n; ++i) {
-            const auto& got = result.constrained_draws[i].logits;
-            require(got.size() == 262144 && std::equal(got.begin(), got.end(), expected.begin() + i * 262144),
-                    "CPU-assisted logits changed");
+        const auto equal = [&](const auto& run, int i) {
+            const auto& got = run.constrained_draws[i].logits;
+            return got.size() == 262144 && std::equal(got.begin(), got.end(), expected.begin() + i * 262144);
+        };
+        require(equal(result, 0), "prompt logits differ from scoring");
+        int replays = 0;
+        for (auto last = *stats.expert_cache;; ++replays) {
+            require(replays < 64, "the experts never became resident");
+            const auto run = engine.generate(engine.prepare_tokens({ids.front()}), r);
+            require(run.constrained_draws.size() == n, "replayed trajectory");
+            const auto now = *engine.runtime_stats().expert_cache;
+            const bool resident = now.cpu_served == last.cpu_served && now.hits - last.hits == now.routed - last.routed;
+            last = now;
+            if (!resident) { continue; }
+            if (!decode_reference) {
+                for (int i = 1; i < n; ++i) {
+                    const auto& got = run.constrained_draws[i].logits;
+                    require(got.size() == 262144, "reference logits");
+                    std::copy(got.begin(), got.end(), expected.begin() + i * 262144);
+                }
+                decode_reference = true;
+            }
+            for (int i = 0; i < n; ++i) { require(equal(run, i), "GPU-only logits changed"); }
+            break;
         }
+        for (int i = 1; i < n; ++i) { require(equal(result, i), "CPU-assisted logits changed"); }
+        std::printf("all experts on the GPU after %d replays\n", replays);
         std::printf("PASS CPU assist graph=%d routed=%llu served=%llu pinned staging=%llu bytes\n", graphs,
                     static_cast<unsigned long long>(stats.expert_cache->routed),
                     static_cast<unsigned long long>(stats.expert_cache->cpu_served),

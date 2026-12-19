@@ -620,7 +620,7 @@ def scale_plane(store: SafetensorsSource, name: str, shape: tuple[int, int]) -> 
 def assign_text(model: Model, recipe, base: SafetensorsSource) -> None:
     """The text component of recipe mistral5_nano: every tensor stored as the checkpoint holds it, the routed
     experts exact in mxfp4_expert_rg16_v1, and each projection's Use declaring what the weight sets may do at load
-    (design §6.1-6.3): scaled matrices MXFP8 with their own scales (A8 permitted, as the reference serves them), the
+    (design §6.1-6.3): scaled matrices Q8, or MXFP8 with their own scales (A8 permitted, as the reference serves them), the
     D4(b) matrices and the head Q8, the rest BF16 as stored."""
     entries, _ = text_entries(model.config["params"])
     for entry in entries:
@@ -630,7 +630,7 @@ def assign_text(model: Model, recipe, base: SafetensorsSource) -> None:
         for source_input in model.parameters[name].inputs:
             if entry.qscale:
                 plane = scale_plane(base, entry.qscale, (entry.shape[0], entry.shape[1] // 32))
-                recipe.use(name, source_input, activation_policy="AllowA8", load_forms=["mxfp8_stored_v1"],
+                recipe.use(name, source_input, activation_policy="AllowA8", load_forms=["q8_g32_canonical_v1", "mxfp8_stored_v1"],
                            auxiliaries={"weight_scale": plane})
             elif name == "text/output_head" or name.endswith(_Q8_AT_LOAD):
                 recipe.use(name, source_input, activation_policy="A16Only", load_forms=["q8_g32_canonical_v1"])

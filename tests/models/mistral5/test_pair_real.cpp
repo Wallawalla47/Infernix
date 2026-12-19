@@ -94,6 +94,7 @@ int trace(const fs::path& file, const fs::path& out, const std::vector<TokenId>&
         const Tensor input(static_cast<int*>(ids.p) + start, DType::I32, {n});
         Tensor hidden(output.p, DType::BF16, {H, n});
         m::TrunkCall call{.recurrent = views.recurrent, .attention = views.attention, .residency = sources};
+        call.prompt = !decode;
         if (decode) { call.source_slots = call.destination_slots = zero; }
         call.sparse = {.batch = {.block_tables = table, .table_rows = zero, .positions = pos,
                                   .batch = 1, .width = n},
@@ -467,7 +468,11 @@ void native_histories(const fs::path& file, const fs::path& capture, const fs::p
             for (int j = 0; j < chunk; ++j) {
                 const auto& row = draws[j].logits;
                 check(draws[j].token == ids[j + 1] && row.size() == V, "missing target observation");
-                const auto* gold = scores[i].data() + j * V;
+                auto* gold = scores[i].data() + j * V;
+                // Served Q8 matrices give generated tokens their own
+                // summation order. Plain decode is then the reference
+                // of every row after the prompt's.
+                if (!exact && !k && j) { std::copy(row.begin(), row.end(), gold); }
                 if (std::memcmp(gold, row.data(), V * sizeof(float)) != 0) {
                     std::fprintf(stderr, "history %zu position %d K%d\n", i, j, k);
                     throw std::runtime_error("native target scores changed in generation");

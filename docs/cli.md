@@ -18,8 +18,10 @@ use the plain text route:
 ```
 
 Omitting `--weights` selects `served` for ordinary and reference runs.
-It uses the checkpoint's MXFP8 scales and keeps the unscaled matrices
-and vocabulary head in BF16. Explicit `--weights default` selects the
+It converts the matrices the checkpoint scales to Q8 at load and keeps
+the unscaled matrices and vocabulary head in BF16. `--reference` and
+`--a8-activations` use the checkpoint's own MXFP8 scales for them
+instead. Explicit `--weights default` selects the
 smaller experimental Q8 set. It converts eligible unscaled weights
 and the head to Q8 and exceeded the quality limit on the IQS sample.
 It can change generated tokens substantially.
@@ -38,8 +40,8 @@ Single-lane generation with served or Q8 weights and INT8 KV can also request
 up to 16,384. Larger chunks increase workspace and may reduce the
 expert cache.
 
-The startup log reports how many BF16 parameters were converted to MXFP8
-with checkpoint scales and how many to Q8 with an FP16 scale per 32 values.
+The startup log reports how many BF16 parameters were converted to Q8 with
+an FP16 scale per 32 values, and how many to MXFP8 with checkpoint scales.
 It gives the Q8 head separately, both payload sizes and wall time for the
 conversion, including reading and transferring those matrices.
 

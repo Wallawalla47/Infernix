@@ -186,7 +186,8 @@ def test_every_word_converts_and_every_use_declares_its_load_forms(tmp_path):
                 continue
             use = uses[entry.name]
             if entry.qscale:
-                assert use["activation_policy"] == "AllowA8" and use["load_forms"] == ["mxfp8_stored_v1"]
+                assert use["activation_policy"] == "AllowA8"
+                assert use["load_forms"] == ["q8_g32_canonical_v1", "mxfp8_stored_v1"]
                 plane = artifact.read_object(use["auxiliaries"]["weight_scale"]["object"])
                 assert plane == _words(tensors[entry.qscale].to(torch.bfloat16)), entry.name  # exact powers of two
             elif entry.name == "text/output_head" or "/gdp/" in entry.name and not entry.name.endswith(
@@ -799,7 +800,7 @@ def _bump(tensors, suffix, delta=1):
     (lambda t: _bump(t, "experts.3.w2.weight_scale"), "down_scales"),  # an expert's scale word
     (lambda t: _bump(t, "experts.0.w1.weight"), "up_codes"),            # an expert's codes
     (lambda t: _bump(t, "attention.wq.qscale_weight"), "weight_scale"),  # a scale plane
-    # A GDP matrix with a scale: the design would give its Use mxfp8_stored_v1, the artifact declares Q8.
+    # A GDP matrix with a scale: the design would give its Use mxfp8_stored_v1 too, the artifact declares Q8 alone.
     (lambda t: t.__setitem__("layers.0.attention.wq.qscale_weight", torch.ones(64, 2)), "scaled matrix"),
     (lambda t: t.__setitem__("layers.0.unused_probe.weight", torch.zeros(4, dtype=torch.bfloat16)),
      "not in the artifact"),

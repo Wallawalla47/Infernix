@@ -6655,6 +6655,54 @@ the code before it the cases fail (an unregistered profile).
     does not repeat its rounding. Which of the two is the model is
     SQ1. The exact model predicts the text better than the MXFP8 one.
 
+- **Built (2026-12-19, Claude)** — The native `served` and `default`
+  sets convert the checkpoint-scaled matrices to `q8_g32_fp16`.
+  `--reference` and `--a8-activations` keep `mxfp8_stored_v1`, which
+  their 8-bit inputs need. `src/models/mistral5/load/projection.cpp`,
+  `src/ops/linear/q8/{q8_dispatch.cpp,shapes/mistral5.cu}`,
+  `tools/convert/{mistral5,verify_mistral5}.py`. The trial switch is
+  gone. Each scaled Use declares both load forms, so an artifact
+  converted earlier is refused until its directory declares
+  `q8_g32_canonical_v1` too (no weight changes).
+  - Decode takes sliced-K tiles, prompts and scoring MMA tiles. Each
+    has one reduction order at every width, and they differ from each
+    other, so Replay runs generated tokens apart from prompt tokens.
+    FP64 oracle at 20 widths on all six shapes under both policies,
+    and each column equal to the same column of a 1,040-column call
+    at 14 widths. Full model with both prompt paths, chunks 128 to
+    4096, 0 of 1,572,864 logit words differ. Three preemption
+    profiles passed.
+  - Op times, µs, MXFP8 / Q8 decode tiles. [4608, 3072] T = 1
+    9.3/6.5, T = 4 9.3/7.5, T = 16 10.8/10.1. [12288, 3072] 16.5/12.6,
+    16.5/13.6, 17.0/19.8. [3072, 12288] 25.7/18.3, 24.7/19.5,
+    21.6/28.0. Slower from 16 to 32 columns on the wide shapes.
+    Prompt tiles at 4096 columns 508/715, 1355/1804, 1413/1788.
+  - Quality against the exact model with the prompt tiles, same
+    28,626 positions. Mean KL .0514 → .0314, flips 4.82 → 2.92%,
+    clipped KL .0101 → .0062, target NLL +.0172 → +.0006. Lower KL in
+    8 of 8 windows. With both prompt paths .0311, 3.10%, +.0004.
+  - K3, two processes a side, total time against MXFP8. Code **+4.8%
+    / +3.8%**, zh **+1.6% / +1.5%**, struct −1.9% / −1.3%, pp4096
+    +.2% / +.1%. 11 fewer expert frames. Kernel traces of code and zh
+    show no more dense time (code 705 → 701 ms of kernels, zh 1218 →
+    1227). The zh loss is CPU waits and staging for other misses
+    (+15.7 ms). Code's span grew .6% in its trace, so most of its
+    timed loss is unexplained.
+  - Decode's own distributions on the four llama.cpp histories. Mean
+    KL .0168, top-1 499 of 512 (exact weights .0130 and 501, llama.cpp
+    .0094 and 497 batched, .0133 and 499 single). Plain and one-draft
+    decode gave the same 512 distributions.
+  - `cpu_assist` and `tier` failed at first because they took decode's
+    reference from scoring. `generation` failed on its MXFP8 count. It
+    and `pair --native` made the same comparison and were corrected too.
+    The prompt's row must still equal scoring. Decode is now compared
+    bit for bit with a GPU-only replay (`cpu_assist`, 262 CPU-served
+    experts), the full bank's decode (`tier`), a cold engine
+    (`generation`) and plain decode (`pair --native`). All pass, as do
+    prefix cache, images, lent memory, captured graphs and 100
+    converter and container tests.
+  - Accepted for quality. It is not a speed change.
+
 ## 10. Census (provisional, decode T = 1 unless noted) and per-op targets
 
 Floors are L1's model at the default 8-bit load. Targets are the better of the floor and the nearest kernel's measured
@@ -7545,7 +7593,8 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
   `src/runtime/engine/mistral5_instance.cpp`,
   `tests/models/mistral5/test_prefill_real.cpp`, `docs/cli.md`.
   Explicit chunks through 16384 for one-lane default-weight INT8 generation.
-  Automatic stays at most 4096 pending the natural frame trade-off.
+  Automatic stays at most 4096 pending the natural frame trade-off
+  (since 2026-12-19 up to 16384, §16.9).
   - Shared RTX 5090, MSVC Release, CUDA 13.4.92, §5.1 full artifact.
     Extracted a fixed mixed stream in WSL under the build lock with
     `source "$HOME/nemochonk/venv/bin/activate" && python -B -c "$1"`,

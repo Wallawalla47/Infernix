@@ -72,6 +72,7 @@ struct LayerParameters {
 struct TextTrunk {
     bool lossless = false;
     bool bf16_logits = false;
+    bool prompt_tiles = false; // Q8 dense matrices: prompt calls have their own reduction order
     TextConfig config;
     artifact::MaterializedArtifact backing;
     std::shared_ptr<const text::Tokenizer> tokenizer;

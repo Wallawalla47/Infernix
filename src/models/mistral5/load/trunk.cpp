@@ -248,6 +248,7 @@ TextTrunk load_trunk(const artifact::Reader& reader, TrunkPlan&& plan, DeviceCon
             layer.ffn = ffn_operands(*binding.ffn, trunk.backing, trunk.converted);
             layer.ffn->lossless = trunk.lossless;
             layer.ffn->lora = adapter;
+            trunk.prompt_tiles |= layer.ffn->up.qtype == QType::Q8_G32_FP16;
             layer.ffn->mxfp8_inputs = plan.mxfp8_inputs;
         }
         if (binding.latent) {

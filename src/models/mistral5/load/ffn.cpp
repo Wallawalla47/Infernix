@@ -12,8 +12,7 @@ FfnBinding bind_ffn(artifact::Binder& binder, LoadMatrixPlan& plan, const std::o
     const auto a = prefix + (dense ? "ffn/" : "moe/shared/");
     const std::uint64_t width = dense ? 12288 : 4096;
     const auto mode = !block ? ProjectionForm::Draft
-                             : set == WeightSet::Exact ? ProjectionForm::Stored
-                             : mxfp8_inputs ? ProjectionForm::Mxfp8A8 : ProjectionForm::Mxfp8;
+                             : set == WeightSet::Exact ? ProjectionForm::Stored : scaled_form(mxfp8_inputs);
     return {projection(binder, plan, {{a + "up", width}}, 3072, prefix + "ffn_input", mode),
             projection(binder, plan, {{a + "down", 3072}}, width, a + "activated", mode)};
 }
