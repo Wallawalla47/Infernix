@@ -9984,6 +9984,131 @@ Tests taken from bugs other engines found on related Ops:
   KV parity. Use the results to choose Infernix experiments.
   No quality or speed promotion from an unmatched engine pair.
 
+- **Built (2026-12-19, Codex)** — `a1b7ff7d6`, claim `786ab2348`.
+  Local Windows x64 build of [Basalt main at 07:38 UTC](https://github.com/jesdga95/basalt/tree/6e8f36f1d369f005c683841d57bb78e7a9bbfe27),
+  newer than [v0.9.0](https://github.com/jesdga95/basalt/releases/tag/v0.9.0).
+  Source, build and text pack live under
+  `E:\Infernix\.local\nemochonk\codex-score-1218\basalt-019` outside Git.
+  `Invoke-RestMethod` on GitHub's releases/latest, commits/main
+  and commits for src/models/mistral5 identified the release,
+  revision and changes. Downloaded with
+  `curl.exe --fail --silent --show-error --location --proto =https --max-time 90 https://codeload.github.com/jesdga95/basalt/tar.gz/6e8f36f1d369f005c683841d57bb78e7a9bbfe27 -o basalt.tar.gz`,
+  `tar.exe -xzf basalt.tar.gz --strip-components 1 -C src`.
+  `Get-FileHash -Algorithm SHA256` gave
+  `2e2f7375224a0118620e25ca08af701112bec09c84ddc0391dfe398215329a52`.
+  - RTX 5090, Windows, MSVC 14.52 and CUDA 13.4 via
+    `build-nano.cmd` after `vcvars64.bat`.
+    `cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release
+    -DBASALT_MODELS=mistral5 -DBASALT_PYTHON_ENV=OFF
+    -DBUILD_TESTING=OFF -DBASALT_NVTX=ON` and
+    `cmake --build build -j --target basalt-bench` passed,
+    285 steps. No upstream test-suite claim.
+  - First conversion using the command below failed importing
+    `regex`. A sandboxed uv cache write failed. Retried
+    `uv pip install --python $py --target converter-deps
+    --only-binary :all: --no-deps regex==2026.9.10` with a
+    writable cache, copied the wheel instead of hardlinking.
+    Set `PYTHONPATH` to that folder. `python.exe -B -c`
+    importing tokenizer reported 2026.9.10. The converter ran
+    with the maintainer Python 3.11.15. Basalt's server
+    environment requires 3.12+, and this trial uses the
+    native token protocol directly.
+  - Pinned [prompt execution](https://github.com/jesdga95/basalt/blob/6e8f36f1d369f005c683841d57bb78e7a9bbfe27/src/models/mistral5/session_prompt.cpp)
+    can share staging across three chunks. [Forward](https://github.com/jesdga95/basalt/blob/6e8f36f1d369f005c683841d57bb78e7a9bbfe27/src/models/mistral5/session_forward.cpp)
+    submits CPU jobs ahead of the mixer on the main stream
+    and prefetches the next matrix during the wait.
+    Infernix already overlaps the routed branch but launches
+    the router on a separate stream. Both implementations
+    already merge sparse candidates in stages.
+    [MTP](https://github.com/jesdga95/basalt/blob/6e8f36f1d369f005c683841d57bb78e7a9bbfe27/src/models/mistral5/session_mtp.cpp)
+    uses a two-bit head screen and skips off-card CPU experts
+    when drafting. [Packing](https://github.com/jesdga95/basalt/blob/6e8f36f1d369f005c683841d57bb78e7a9bbfe27/tools/convert/checkpoint_mistral5.py)
+    uses MXFP8 for GDP and the head where served Infernix
+    keeps BF16. No equality assumption for either INT8 cache,
+    draft probabilities, or generated histories.
+  - `tools/bench/mistral5_basalt.py` and
+    `tests/test_mistral5_basalt.py`. From the Infernix worktree
+    with `$s` set to the study folder, `$py` the maintainer
+    interpreter, `$ref` the SHA above, and `$checkpoint` the
+    source directory `E:\Infernix-Models\sources\NemoChonk-Nano-95B-A7B-Preview`. The text-only conversion passed
+    in 87.0 s, eight sections, 55,873,334,870 bytes.
+    ```powershell
+    $pack="$s\Nano-MXFP4.basalt"
+    & $py -B "$s\src\tools\convert\convert.py" --checkpoint $checkpoint --out $pack --workers 12 --no-vision
+    $run=@('-B','-m','tools.bench.mistral5_basalt','--engine',"$s\src\bin\basalt.exe",'--model',$pack,'--fixtures',"$s\src\data\bench\mistral5",'--revision',$ref)
+    foreach($k in 0,3,1){ & $py @run --drafts $k --out "$s\baseline-k$k-1" }
+    & $nsys profile --sample=none --trace=cuda,nvtx --cuda-graph-trace=node --export=sqlite --output "$s\profile-k3-1" $py @run --drafts 3 --out "$s\profile-k3-1" --case conv --case pp4096 --repetitions 1 --profile
+    ```
+    All completed. Compiled sm_120 with 13.4 nvcc, engine
+    reported driver and runtime 13.5. One slot, 32K context,
+    INT8, 23 CPU workers, no file spill. Greedy seed 1.
+    One new engine per depth, startup 32.74/29.29/29.62 s.
+    7896/7830/7830 frames, with RAM backing. The MTP head
+    uses 32768 fixed IDs and 512 contextual slots, a 30 MiB
+    two-bit screen. Prompt cache off. Each case had one
+    discarded warmup then three runs in order. No prompt
+    reuse. 128 outputs on the three short prompts, one
+    on long prompts. Min/median/max per case below. First
+    token includes the pipe and parsing. Phase rates use
+    prompt tokens / prompt time and (outputs − 1) / decode
+    time. The latter removes the first token from Basalt's
+    usual numerator. Acceptance counts pooled. Variants
+    count distinct generated sequences, positions one-based.
+
+  | Drafts | Case | Prompt | First ms | Prompt tok/s | Decode tok/s | Accepted / offered | Variants, first difference |
+  |---:|---|---:|---|---|---|---:|---|
+  | 0 | conv | 39 | 45.94/49.17/52.30 | 886.36/975.00/1054.05 | 213.73/215.25/217.17 | – | 3, 3 |
+  | 0 | struct | 97 | 74.59/77.71/80.23 | 1385.71/1426.47/1469.70 | 216.21/217.76/221.60 | – | 2, 14 |
+  | 0 | prose | 22 | 28.49/28.72/33.06 | 916.67/1100.00/1100.00 | 217.61/223.39/225.74 | – | 2, 95 |
+  | 0 | pp4096 | 4096 | 1182.24/1187.58/1188.58 | 3602.46/3615.18/3634.43 | - | – | 1, – |
+  | 0 | pp16384 | 16384 | 1476.75/1492.73/1496.76 | 11778.58/11787.05/11855.28 | - | – | 1, – |
+  | 3 | conv | 39 | 47.61/50.98/54.30 | 847.83/951.22/1026.32 | 263.87/281.41/286.04 | 191 / 503 | 3, 3 |
+  | 3 | struct | 97 | 80.17/84.37/101.75 | 1065.93/1293.33/1366.20 | 357.65/362.24/370.80 | 233 / 438 | 2, 104 |
+  | 3 | prose | 22 | 30.86/31.27/35.09 | 846.15/1000.00/1000.00 | 327.83/331.77/332.55 | 214 / 430 | 3, 79 |
+  | 3 | pp4096 | 4096 | 1237.01/1246.62/1249.00 | 3433.36/3453.63/3465.31 | - | – | 1, – |
+  | 3 | pp16384 | 16384 | 1547.78/1558.53/1559.60 | 11229.61/11229.61/11322.74 | - | – | 1, – |
+  | 1 | conv | 39 | 46.76/47.11/56.39 | 829.79/1026.32/1026.32 | 255.58/283.29/291.75 | 146 / 231 | 3, 3 |
+  | 1 | struct | 97 | 77.70/79.21/92.33 | 1182.93/1405.80/1426.47 | 293.03/303.17/310.13 | 162 / 219 | 1, – |
+  | 1 | prose | 22 | 29.29/29.31/32.09 | 956.52/1100.00/1100.00 | 299.74/309.08/310.21 | 161 / 220 | 3, 95 |
+  | 1 | pp4096 | 4096 | 1236.65/1239.61/1243.97 | 3450.72/3453.63/3456.54 | - | – | 1, – |
+  | 1 | pp16384 | 16384 | 1551.40/1555.65/1560.57 | 11237.31/11260.48/11291.52 | - | – | 1, – |
+
+  - K3 beat K1 on structured and prose medians and trailed
+    K1 on conversation. All drafted cases had higher median
+    decode than K0. All five K3 first-token medians were worse
+    than K0. Eight of nine short cases produced different IDs
+    across identical requests. No conclusion on the cause.
+    These are workload comparisons, with different generated
+    histories, and cannot establish model quality.
+  - Windows Nsight Systems 2026.5.2. CPU context switches
+    disabled for lack of administrative privileges. Python
+    3.11 `-B -c` read the SQLite export, ordered intervals from
+    `CUPTI_ACTIVITY_KIND_{KERNEL,MEMCPY,MEMSET}` by start,
+    split GPU activity at gaps over 500 ms (driver inserted
+    800 ms), measured the second of each pair, and computed
+    interval unions. Conversation including prefill 580.20 ms,
+    63764 kernels, 60414 in graphs. Kernel union 460.30 ms.
+    Summed MX projection kernels 198.73 ms, staged expert
+    products 118.48 ms, expert merges 60.24 ms. K3 pp4096
+    span 1259.00 ms, 2007 kernels, kernel union 261.42 ms.
+    H2D 24984 MiB, union 1124.78 ms of which 905.29 ms
+    overlapped no other recorded GPU activity. Summed GEMMs
+    136.59 ms and GDP scans 34.14 ms. Sums can overlap.
+    No claim that eliminating copies saves that entire time.
+  - CPU `python.exe -B -m py_compile tools/bench/mistral5_basalt.py tests/test_mistral5_basalt.py`
+    and `python.exe -B -m pytest -q -p no:cacheprovider tests/test_mistral5_basalt.py --tb=short`
+    passed before and after correcting the replay command
+    and after adding multi-token parsing, 4/4 each time.
+    Mutations included short replies, changed prompt lengths,
+    cache reuse and a truncated token batch. An initial
+    `python.exe -B -c` analysis counted one token per line
+    and failed on drafted rounds. Flattened every BT line
+    and verified all 4890 IDs in 64 saved replies including
+    warmups and profiles. Added the decoded IDs to future
+    reports. No need to rerun for the unchanged timers.
+    Design links, tables and `git diff --cached --check`
+    checked. Infernix comparisons and kernel trials follow.
+
 - **Built (2026-12-18, Codex)** — `07dc271ef`, claim `99d779b4b`.
   `include/infernix/option_table.h`, `src/runtime/{contract/option_table.cpp,engine/model_instance.cpp}`,
   `src/serve/serve_options.cpp`, `src/launcher/{artifact_scan.cpp,model_defaults.cpp,option_support.*}`,
