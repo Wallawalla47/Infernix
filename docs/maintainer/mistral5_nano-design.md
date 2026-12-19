@@ -4477,6 +4477,16 @@ the code before it the cases fail (an unregistered profile).
     GPU tests, acceptance and timings pending. Local links,
     tables and `git diff --cached --check` passed.
 
+- **Claimed (2026-12-19, Codex)** — §9.12 stage 1 fixed
+  frame acceptance harness. Cap the same physical trunk
+  frame count on all variants and attest every verification
+  round via the existing route trace. Count the reached
+  denominators from committed columns and actual draft widths.
+  Compare greedy and seeded K1–7 to the same K0 generations,
+  including early termination and changes of depth at the
+  output limit. Keep these trace runs separate from stage 2
+  deployment timings.
+
 - **Pre-upload format trial (Phase 6, before the Hugging Face upload).** The artifact is not finalised for upload until
   this trial has chosen the MTP block's formats.
   - **Candidates.**
