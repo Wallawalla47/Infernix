@@ -198,6 +198,7 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
     }
     TrunkCall call{.recurrent = recurrent, .attention = state_.attention, .residency = sources_};
     call.a4_prompt = plan_.a4_prompt && !decode;
+    call.bf16_prompt_mma = plan_.bf16_prompt_mma && !decode;
     if (cache_) {
         const auto staging = borrowed.data ? borrowed : plan_.staging.bind(backing_);
         for (std::size_t i = 0; i < sources_.size(); ++i) {

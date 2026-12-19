@@ -1995,6 +1995,16 @@ prompts' texts are not compared). The default route's settings were re-timed the
 A change to exact-route bits (6.1) is recorded here with its gate, and so is the acceptance of a
 reference ([lossless route](lossless-route.md)).
 
+**Mistral 5 Nano BF16 prompt projections (2026-12-19, candidate).**
+Use `--weights served --fast-path bf16-prompt-mma` for a qualification
+arm against the same served configuration without the candidate.
+GDP input, gates and output and latent down and up use BF16 tensor
+cores above 16 prompt columns in generation and scoring. The weights
+and BF16 output boundaries stay fixed. Accumulation order can change
+with chunking, including after prefix reuse. The prefill signature
+distinguishes the two routes. The candidate is unavailable under
+`--reproducible` and `--lossless` and has no default registration.
+
 **Mistral 5 Nano Q8 GDP parent (2026-12-18, experimental).** The
 BF16-output 18432 × 3072 column-invariant projection, packed or split,
 now rounds decoded weights to BF16 for tensor cores and sums four fixed

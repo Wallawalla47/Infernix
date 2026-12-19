@@ -31,6 +31,7 @@ struct TrunkCall {
     Tensor embedded; // optional BF16 [3072,T] for mixed text and image prefill
     Tensor source_slots, destination_slots;
     bool a4_prompt = false; // prompt and scoring calls only, never verification
+    bool bf16_prompt_mma = false;
     const GdnReplayRecords* records = nullptr; // verification, source slots only
     // Optional BF16 [3072,layers] next-mixer features (last: final
     // readout) at one input column, for score_tokens hidden readout.

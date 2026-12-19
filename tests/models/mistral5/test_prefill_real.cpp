@@ -144,6 +144,22 @@ void graph_test(const char* path, const char* corpus) {
     opts.a8_activations = std::getenv("INFERNIX_TEST_MISTRAL5_A8") != nullptr;
     opts.expert_a4_activations = std::getenv("INFERNIX_TEST_MISTRAL5_A4") != nullptr;
     opts.fast_paths = opts.a8_activations || opts.expert_a4_activations;
+    const bool mma = std::getenv("INFERNIX_TEST_MISTRAL5_BF16_MMA") != nullptr;
+    if (mma) {
+        opts.fast_paths = true;
+        opts.prefill_chunk = 4096;
+        opts.fast_path_candidates = {FastPath::Bf16PromptMma};
+        for (int i = 0; i < 4; ++i) {
+            auto invalid = opts;
+            if (i == 0) { invalid.fast_paths = false; }
+            if (i == 1) { invalid.mistral5_weights = Mistral5Weights::Default; }
+            if (i == 2) { invalid.mistral5_weights = Mistral5Weights::Exact; }
+            if (i == 3) { invalid.fast_path_candidates.push_back(FastPath::Bf16PromptMma); }
+            try { (void)Engine::plan(invalid); }
+            catch (const std::invalid_argument&) { continue; }
+            throw std::runtime_error("invalid BF16 prompt MMA profile accepted");
+        }
+    }
     if (opts.expert_a4_activations) {
         if (const char* restricted = std::getenv("INFERNIX_TEST_MISTRAL5_A8_ONLY")) {
             auto incompatible = opts;
@@ -179,6 +195,10 @@ void graph_test(const char* path, const char* corpus) {
         if (opts.a8_activations && (!engine.options().a8_activations ||
             !engine.load_summary().prefill_signature.starts_with("mistral5-mxfp8"))) {
             throw std::runtime_error("missing native MXFP8 route");
+        }
+        if (mma && (engine.load_summary().prefill_signature.find("bf16-prompt-mma") == std::string::npos ||
+                    engine.load_summary().request_invariant || engine.load_summary().fast_paths_disabled)) {
+            throw std::runtime_error("missing BF16 prompt MMA candidate");
         }
         if (opts.expert_a4_activations && (!engine.options().expert_a4_activations ||
             !engine.load_summary().prefill_signature.starts_with("mistral5-mxfp4-prompt") ||

@@ -1087,6 +1087,7 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // (2,560 / 512) has no such tiles.
     case FastPath::ExpertFp8Pair: return configuration.fp8_experts && configuration.hidden == kQwen4MoeHidden;
     case FastPath::Q8DualInt8Input: return false; // Qwen3.6-35B-A3B only (the Qwen3.5 family's input projections)
+    case FastPath::Bf16PromptMma: return false; // Mistral 5 only
     // Qwen3.5's dense causal attention only (Flash-Next attends through QSA).
     case FastPath::Bf16PromptSplit: return false;
     // Every Flash-Next artifact's BF16 router (512 experts plus the shared expert's score).

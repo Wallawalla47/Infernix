@@ -56,6 +56,8 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
     LayoutBuilder b;
     (void)b.add(plan.state.bytes, 256, "Mistral 5 state");
     plan.a4_prompt = options.expert_a4_activations;
+    plan.bf16_prompt_mma = std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(),
+                                     FastPath::Bf16PromptMma) != options.fast_path_candidates.end();
     auto scratch = trunk_workspace_bytes(trunk, columns, plan.context, options.kv_cache, plan.a4_prompt);
     if (plan.generation && plan.a4_prompt) {
         // The A16 workspace for a short prompt can exceed the
@@ -335,6 +337,7 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
             TrunkCall call{.recurrent = state_.recurrent, .attention = state_.attention, .residency = sources_};
             call.stock = plan_.dynamic_ablation;
             call.a4_prompt = plan_.a4_prompt;
+            call.bf16_prompt_mma = plan_.bf16_prompt_mma;
             call.sparse = {.batch = {.block_tables = pages, .table_rows = table_row, .positions = pos,
                                       .batch = 1, .width = width, .context_bound = start + width},
                            .index_tables = pages, .index_slots = pos, .blocked_slots = pos, .max_context = plan_.context};

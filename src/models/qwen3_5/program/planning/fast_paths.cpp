@@ -738,6 +738,7 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::Q8DualInt8:
     // Not on the reproducible route (options.fast_paths off): its prompt projections keep their exact arithmetic.
     case FastPath::Q8DualInt8Input: return options.fast_paths && q8_dual_int8_geometry(configuration);
+    case FastPath::Bf16PromptMma: return false; // Mistral 5 only
     case FastPath::ExpertFp8Pair: return false;    // Qwen4-35B-A3B FP8's block-FP8 experts only
     // It is --draft-tokens auto's policy, and runs only where speculation is adaptive
     // (adaptive-speculation selected), see ExecutionSchedule::adaptive_mtp. A fixed --draft-tokens N

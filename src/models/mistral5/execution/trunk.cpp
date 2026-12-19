@@ -21,10 +21,10 @@ constexpr auto kPolicy = ops::LinearPolicy::A16ColumnInvariant;
 template <class Arena>
 void routed_branch(const LayerParameters& layer, const std::uint16_t* table, const ops::MoeExpertSource* residency,
                    int n, const Tensor& shortcut, Tensor& routed, Arena& work, cudaStream_t stream,
-                   bool a4_prompt, std::int32_t* route_log = nullptr) {
+                   bool a4_prompt, bool prompt_mma, std::int32_t* route_log = nullptr) {
     constexpr bool run = std::is_same_v<Arena, WorkspaceArena>;
     auto p = *layer.latent;
-    p.policy = kPolicy;
+    p.policy = prompt_mma ? ops::LinearPolicy::A16Only : kPolicy;
     const int entries = n * kTop, jobs = std::min(kExperts, entries);
     const auto arithmetic = p.lossless ? moe::WideA16::kLossless :
                             layer.mxfp8_experts ? moe::WideA16::kA8 : moe::WideA16::kExact;
@@ -92,6 +92,9 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
         expand_streams(call.embedded.data ? call.embedded : update, streams, reads(0), stream, trunk.lossless);
     }
     std::size_t recurrent = 0, attention = 0, bank = 0;
+    // Both BF16 schedules use zero workspace. Keep the invariant
+    // schedule for all decode, verification and narrow prompt calls.
+    const bool prompt_mma = call.bf16_prompt_mma && n > 16;
     for (std::size_t i = 0; i < trunk.layers.size(); ++i) {
         const auto& layer = trunk.layers[i];
         auto block = work.scope();
@@ -103,17 +106,17 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
                 experts->ready.wait(experts->stream);
                 auto* log = call.route_log ? call.route_log + bank * call.route_stride : nullptr;
                 routed_branch(layer, trunk.expert_activation, &call.residency[bank], n, shortcut, routed,
-                              expert_work, experts->stream, call.a4_prompt, log);
+                              expert_work, experts->stream, call.a4_prompt, prompt_mma, log);
                 ++bank;
                 experts->done.record(experts->stream);
             } else {
                 routed_branch(layer, trunk.expert_activation, nullptr, n, shortcut, routed, expert_work, nullptr,
-                              call.a4_prompt);
+                              call.a4_prompt, prompt_mma);
             }
         }
         if (const auto* gdp = std::get_if<GdpOperands>(&layer.mixer)) {
             auto p = *gdp;
-            p.policy = kPolicy;
+            p.policy = prompt_mma ? ops::LinearPolicy::A16Only : kPolicy;
             if constexpr (run) {
                 auto& state = call.recurrent[recurrent++];
                 if (call.records) {

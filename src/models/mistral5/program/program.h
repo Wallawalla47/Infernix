@@ -70,6 +70,7 @@ struct ProgramLayout {
     bool generation = false;
     int tail_skip_rank = 0;
     bool a4_prompt = false;
+    bool bf16_prompt_mma = false;
     std::size_t bytes = 0;
     int chunk = 0, context = 0, staging_slots = 0;
     int columns() const noexcept { return std::max(chunk, lanes * (drafts + 1)); }
