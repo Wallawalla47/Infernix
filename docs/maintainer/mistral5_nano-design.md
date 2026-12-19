@@ -6612,6 +6612,36 @@ the code before it the cases fail (an unregistered profile).
   - Open: the head, whose packed form would change the last bits of
     every logit and save another 400 MB.
 
+- **Measured (2026-12-19, Claude)** — Every weight set against the
+  **exact model** (`infernix-certify reference --weights exact`,
+  lossless, stored BF16 weights, BF16 KV), windows 0, 4, …, 28 of
+  `iqs-1` main, 28,626 masked positions, INT8 KV, chunk 4096. These
+  are the first corpus numbers against it. §14.4's own references
+  are Mistral's 8-bit setup.
+
+  | Weights and route | Mean KL | Without window 24 | Flips | Clipped KL | Target NLL |
+  | --- | --- | --- | --- | --- | --- |
+  | exact | .0290 | .0018 | 2.99% | .0059 | +.0041 |
+  | served | .0514 | .0049 | 4.82% | .0101 | **+.0172** |
+  | served, both prompt paths | .0528 | .0050 | 4.69% | .0102 | +.0151 |
+  | served with Q8 for MXFP8 | .0331 | .0019 | 3.06% | .0062 | +.0014 |
+  | the same, experts path | .0302 | .0018 | 3.14% | .0061 | +.0007 |
+
+  - The served set is further from the exact model in all eight
+    windows, by KL and by clipped KL, and predicts the text slightly
+    worse. MXFP8 rounds these matrices by 2.7 to 3.4% of their RMS
+    (nine matrices of layers 3 and 39), `q8_g32_fp16` by .54 to
+    .56%, at 8.5 bits a weight for 8.25 (38 MB in all).
+  - Trial `INFERNIX_TMP_MISTRAL5_SCALED_Q8=1` converts the trunk's
+    checkpoint-scaled matrices to Q8 at load. On the llama.cpp
+    histories the mean KL goes .0359 → .0156 and top-1 478 → 495 of
+    512 (llama.cpp .0094 and .0133, 497 and 499). With the experts
+    path it is .0227 and 491.
+  - Against Mistral's 8-bit reference the same trial looks worse
+    (mean KL .0720 → .0777, flips 5.63 → 6.35%), as any set must that
+    does not repeat its rounding. Which of the two is the model is
+    SQ1. The exact model predicts the text better than the MXFP8 one.
+
 ## 10. Census (provisional, decode T = 1 unless noted) and per-op targets
 
 Floors are L1's model at the default 8-bit load. Targets are the better of the floor and the nearest kernel's measured
