@@ -3794,6 +3794,69 @@ the code before it the cases fail (an unregistered profile).
     target screening. Free generation comparison pending.
     Links, table widths and `git diff --cached --check` passed.
 
+- **Built (2026-12-19, Codex)** — Deployment check for
+  `7865d2071` and `7f45e51aa` with the new NVFP4 registrations
+  under test (inactive on this Q8/Q2 artifact). Same files as
+  above. Windows RTX 5090 CUDA 13.4.92 MSVC Release.
+  `python -B -m tools.bench.mistral5_drafting --artifact
+  nano-screens-2.infernix --serve <infernix-serve> --out
+  screened-paired-1 --compare-screens --weights served
+  --sample --max-depth 3` using Python 3.11.15.
+  C1 INT8, graph, calibrated cold start per arm.
+  8 decode-4m excerpts twice in order, preset sampling
+  seed 9017, five thinking tokens, up to 128 output tokens.
+  Indexed Q4 (I), same with Q2 proposal screen (S).
+  K0 neither head active. SI/IS/SI/IS order for K0–3.
+  All 128 responses checked for identical IDs, termination
+  and prompt count per matched request. Full target projection.
+  - `python -B -c` reading completed arm JSON and startup
+    logs, first K0/1, then adding K2 and K3. Each arm
+    2328 prompt tokens and 1920 decode intervals. First,
+    repeat and pooled across 16 requests. Mean TTFT,
+    throughput as total tokens over summed corresponding
+    seconds, summed HTTP wall and total accepted/offered.
+    Verified planned and actual cache frames per startup.
+
+  | K/head | Frames | TTFT ms | Prefill tok/s | Decode tok/s | Wall s | Drafts |
+  |---|---:|---|---|---|---|---:|
+  | 0I | 7356 | 427.00/441.49/434.24 | 341.81/330.68/336.15 | 126.44/131.20/128.78 | 11.030/10.936/21.966 | 0/0 |
+  | 0S | 7356 | 428.09/444.41/436.25 | 340.97/328.46/334.60 | 126.93/131.24/129.05 | 11.017/10.916/21.933 | 0/0 |
+  | 1I | 6991 | 452.30/456.73/454.51 | 322.71/319.69/321.19 | 145.51/158.43/151.70 | 10.283/9.796/20.079 | 754/1128 |
+  | 1S | 6957 | 455.46/457.74/456.60 | 320.47/318.89/319.68 | 145.89/158.04/151.72 | 10.270/9.786/20.056 | 752/1130 |
+  | 2I | 6990 | 445.98/442.41/444.19 | 327.40/329.99/328.69 | 138.47/155.50/146.49 | 10.570/9.739/20.309 | 946/1876 |
+  | 2S | 6956 | 451.96/449.09/450.53 | 322.96/325.13/324.04 | 139.28/155.66/147.02 | 10.551/9.818/20.369 | 944/1876 |
+  | 3I | 6989 | 444.61/439.53/442.07 | 328.32/332.15/330.22 | 128.18/145.69/136.38 | 11.075/10.114/21.188 | 1006/2604 |
+  | 3S | 6956 | 445.16/440.05/442.60 | 327.88/331.86/329.86 | 131.07/147.92/138.99 | 10.909/10.033/20.942 | 1004/2606 |
+
+  - Faster pairs of 16, minimum to maximum percent change
+    in parentheses. Lower times and higher rates win.
+
+  | Comparison | TTFT | Prefill | Decode | HTTP wall |
+  |---|---|---|---|---|
+  | 0 S vs I | 6 (-0.53 to 2.05) | 7 (-2.06 to 0.56) | 7 (-1.09 to 1.16) | 9 (-1.96 to 1.80) |
+  | 1 S vs I | 5 (-0.64 to 2.16) | 5 (-2.11 to 0.54) | 10 (-2.32 to 1.27) | 7 (-2.19 to 2.10) |
+  | 1 I vs 0I | 0 (0.96 to 10.19) | 0 (-9.28 to -0.91) | 16 (0.84 to 40.96) | 15 (-17.32 to 0.75) |
+  | 1 S vs 0S | 0 (0.42 to 12.27) | 0 (-11.14 to -0.49) | 16 (0.01 to 41.93) | 15 (-17.14 to 1.38) |
+  | 2 S vs I | 1 (-1.36 to 2.50) | 1 (-2.27 to 1.38) | 12 (-2.17 to 2.53) | 5 (-1.81 to 3.14) |
+  | 2 I vs 0I | 4 (-4.84 to 10.63) | 4 (-9.71 to 5.13) | 13 (-13.79 to 50.10) | 13 (-21.12 to 11.42) |
+  | 2 S vs 0S | 3 (-3.82 to 9.78) | 2 (-9.12 to 3.89) | 13 (-13.06 to 51.40) | 12 (-20.07 to 11.36) |
+  | 3 S vs I | 7 (-1.40 to 1.41) | 8 (-1.38 to 1.32) | 15 (-0.18 to 3.81) | 15 (-2.78 to 0.95) |
+  | 3 I vs 0I | 5 (-6.21 to 9.99) | 5 (-9.11 to 6.61) | 12 (-23.73 to 39.54) | 11 (-18.18 to 21.85) |
+  | 3 S vs 0S | 7 (-6.74 to 10.05) | 7 (-9.33 to 7.31) | 12 (-20.78 to 44.68) | 11 (-19.08 to 18.62) |
+
+  - At K1, best aggregate wall and decode with either head,
+    at the cost of slower prefill and TTFT on every pair.
+    Screening cost 34 frames at K1 and K2, 33 at K3.
+    Two fewer accepts per depth with the screen. K1 S
+    gained .0255 tok/s pooled, lost on repeat and lost
+    wall on 9/16 pairs. K2 gained .53 tok/s but lost
+    .060 s aggregate wall. K3 S gained 2.61 tok/s
+    with 15/16 decode wins. Single order per depth. No
+    resolved K1 advantage from screening, no change of
+    automatic depth. Further ABBA and C8 timing pending.
+    No token mutation, alternate target or quality threshold
+    change. Links, tables and `git diff --cached --check` passed.
+
 - **Claimed (2026-12-19, Codex)** — Trial `screened-lm-head`
   on Nano target logits as an explicit fast-path candidate.
   Limit it to short greedy generation and verification calls.
