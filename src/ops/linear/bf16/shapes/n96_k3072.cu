@@ -6,7 +6,7 @@ namespace infernix::ops::detail {
 
 // Mistral 5: the GDP decay and beta rows (`w_decay` then `w_beta`, one BF16 parent; gdp_gating's input), T = a call's
 // columns. T <= 8 runs the runtime-shape route's column-invariant skinny GEMV, so the problem keeps its
-// column-invariant route (A16ColumnInvariant: that GEMV at every width). Wider calls take the fastest measured route
+// column-invariant route in bf16_general.cu. Wider A16Only calls take the fastest measured route
 // per interval (bench/ops/bf16_flash_next_sweep.cu --shape m5gdpgate, RTX 5090, cold-L2 graphs, 2 % tolerance, seams
 // at the last measured T, 2026-12-18): 8.8 us from T = 9 to 256 against the fallback's 72-268 us, and 10.9-25.7 us
 // from 384 to 4,096 against 267-282 us.

@@ -58,6 +58,15 @@ using namespace infernix::ops::detail;
 
 namespace {
 
+// Keep the original 16-column control independent of prompt dispatch.
+void serial_invariant(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
+    for (int first = 0; first < x.ne[1]; first += 16) {
+        const int n = std::min(16, x.ne[1] - first);
+        auto dst = out.slice(1, first, n);
+        bf16_column_invariant_launch()(x.slice(1, first, n), w, dst, stream);
+    }
+}
+
 __global__ void compare_invariant(const unsigned short* a, const unsigned short* b, int n, int* bad) {
     for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
         if (a[i] != b[i]) { atomicExch(bad, 1); }
@@ -548,7 +557,7 @@ void sweep_shape(const Shape& shape, const Options& options, std::FILE* csv,
             Tensor xt(x.p, DType::BF16, {shape.k, t});
             Tensor yt(out.p, DType::BF16, {shape.n, t});
             Tensor rt(reference.p, DType::BF16, {shape.n, t});
-            bf16_column_invariant_launch()(xt, weight.weight, rt, stream);
+            serial_invariant(xt, weight.weight, rt, stream);
             const auto check = [&](const char* name, Bf16Launch fn) {
                 CUDA_CHECK(cudaMemsetAsync(out.p, 0xff, yt.bytes(), stream));
                 CUDA_CHECK(cudaMemsetAsync(error.p, 0, sizeof(int), stream));
@@ -566,7 +575,8 @@ void sweep_shape(const Shape& shape, const Options& options, std::FILE* csv,
                              name, timing.median_us, timing.min_us, timing.p95_us,
                              2.0 * shape.n * shape.k * t / timing.median_us * 1e-6);
             };
-            check("control", bf16_column_invariant_launch());
+            check("control", serial_invariant);
+            check("production", bf16_column_invariant_launch());
             check("grid_t16r2w8s1_plain", launch_bf16_prompt_grid<16, 2, 8, 1, false>);
             check("grid_t16r2w8s1", launch_bf16_prompt_grid<16, 2, 8, 1, true>);
             check("grid_t16r2w4s8", launch_bf16_prompt_grid<16, 2, 4, 8, true>);

@@ -6,7 +6,7 @@ namespace infernix::ops::detail {
 
 // Nano GDP input/output and latent down/up. Cold-L2 graph sweep on RTX 5090
 // (bf16_flash_next_sweep, 2026-12-19, T=17..16384, 2% tolerance).
-// A16ColumnInvariant continues to use the skinny GEMV at every width.
+// A16ColumnInvariant has its own prompt grid in bf16_general.cu.
 Bf16Launch select_bf16_n18432_k3072(std::int32_t tokens) {
     if (tokens <= 16) return select_bf16_general_launch(tokens);
     if (tokens <= 32)

@@ -725,7 +725,7 @@ int run_qwen4_35b_widths() {
     return failures;
 }
 
-// The column-invariant route (A16ColumnInvariant: the skinny GEMV in launches of up to 16 columns) of [n, k]: every
+// The column-invariant route (A16ColumnInvariant) of [n, k]: every
 // column of a call of each width equals that column's one-column A16 call bit for bit (the skinny GEMV's bits, which
 // decode rounds of 1-8 columns give it). Columns 0..widest_columns - 1.
 int run_column_invariance(int n, int k, int widest_columns, std::initializer_list<int> widths, std::uint32_t seed) {
@@ -775,6 +775,27 @@ int run_column_invariance(int n, int k, int widest_columns, std::initializer_lis
     cudaFree(weight);
     cudaFree(x);
     cudaFree(y);
+    return failures;
+}
+
+// Full bit comparisons against one column at a time across the grid
+// and tail boundaries. Check represented inputs against FP64 on the
+// wider calls too, including the last parallel width and its successor.
+int run_prompt_grids() {
+    using namespace infernix::test::linear;
+    int failures = 0;
+    std::uint32_t seed = 8637;
+    for (const auto& [n, k] : std::vector<std::pair<int, int>>{{18432, 3072}, {3072, 1536}, {768, 3072},
+                                                                {3072, 768}, {96, 3072}, {132, 3072}}) {
+        failures += run_column_invariance(n, k, 1025, {16, 17, 22, 39, 40, 63, 64, 65, 97, 255, 256, 257,
+                                                      1023, 1024, 1025}, seed++);
+        std::vector<Invocation> calls;
+        for (int t : {17, 39, 40, 64, 65, 256, 257, 1024, 1025, 4096, 8192, 16383, 16384, 16385}) {
+            calls.push_back({t, CallForm::Policy, ops::LinearPolicy::A16ColumnInvariant, t == 65 || t == 4096});
+        }
+        failures += run_shape("BF16 invariant prompt", ActivationCompute::A16, make_bf16_weight,
+                              {n, k, seed++, Comparison::Sampled, true, calls});
+    }
     return failures;
 }
 
@@ -857,18 +878,22 @@ INFERNIX_OP_TEST(linear_bf16_a16) {
 
     try {
         int n = 0, k = 0;
+        const bool prompt = argc == 2 && std::string_view(argv[1]) == "--prompt-grids";
         if (argc == 4 && std::string_view(argv[1]) == "--shape") {
             n = std::stoi(argv[2]);
             k = std::stoi(argv[3]);
             if (n <= 0 || k <= 0) throw std::invalid_argument("BF16 test: positive N/K required");
-        } else if (argc != 1) {
-            throw std::invalid_argument("usage: infernix_linear_bf16_a16_test [--shape N K]");
+        } else if (!prompt && argc != 1) {
+            throw std::invalid_argument("usage: infernix_ops_linear_test linear_bf16_a16 [--shape N K | --prompt-grids]");
         }
-        const int failures =
-            (n == 0 ? run_bf16_linear() + run_general_tile_widths() + run_qwen4_35b_widths() +
-                          run_column_invariant_widths()
-                    : 0) +
-            run_new_bf16(n, k);
+        int failures = n == 0 ? run_prompt_grids() : 0;
+        if (!prompt) {
+            if (n == 0) {
+                failures += run_bf16_linear() + run_general_tile_widths() + run_qwen4_35b_widths() +
+                            run_column_invariant_widths();
+            }
+            failures += run_new_bf16(n, k);
+        }
         std::cout << (failures == 0 ? "OK" : "FAIL") << " BF16_A16 Linear\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

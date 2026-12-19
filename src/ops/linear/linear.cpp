@@ -168,7 +168,7 @@ bool linear_column_invariant_route(QType qtype, std::int32_t output_rows,
     if (qtype == QType::NVFP4_MUL) { return true; }
     // bf16_p12: the packed skinny GEMV, 16 columns a pass (bf16_p12_dispatch.h).
     if (qtype == QType::BF16_P12) { return true; }
-    // BF16: the skinny GEMV, 16 columns a launch, where it is the problem's one-column route (bf16_dispatch.h).
+    // BF16 preserves the skinny GEMV's arithmetic where it is the one-column route (bf16_dispatch.h).
     if (qtype == QType::BF16) { return detail::bf16_column_invariant_route(output_rows, input_rows); }
     return false;
 }
