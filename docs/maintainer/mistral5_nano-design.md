@@ -10194,6 +10194,14 @@ Tests taken from bugs other engines found on related Ops:
     No trace mutations or cross-engine quality conclusion.
     Keep these timings as context for within-engine trials.
 
+- **Claimed (2026-12-19, Codex)** — Test next-layer L2 prefetch
+  in existing CPU wait CTAs. Start with served C1 greedy K1 and
+  K3, cold expert state with one warmup, at 0/8/24/48 MiB.
+  Compare per-case medians, hits and acceptance on the three
+  short prompts. Repeat promising caps in reverse order. No
+  promotion without a repeatable decode gain and a same-history
+  output check.
+
 - **Built (2026-12-18, Codex)** — `07dc271ef`, claim `99d779b4b`.
   `include/infernix/option_table.h`, `src/runtime/{contract/option_table.cpp,engine/model_instance.cpp}`,
   `src/serve/serve_options.cpp`, `src/launcher/{artifact_scan.cpp,model_defaults.cpp,option_support.*}`,
