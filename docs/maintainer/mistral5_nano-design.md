@@ -7099,6 +7099,13 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 13. KV formats, capacity and context
 
+- **Claimed (2026-12-19, Codex)** — Extend chain MTP to the five
+  remaining Nano target KV formats. Exercise compact verification,
+  window wrap and rollback on VQ2 and Q4/VQ2, NVFP4 and FP8/NVFP4
+  pages, and reached versus rejected packed BF16 failures. Keep
+  the draft KV pool BF16 and qualify against plain generation with
+  the same target format.
+
 - **Claimed (2026-12-18, Codex)** — Share the host prefix
   tier's existing RAM pressure controller with Nano. Support
   automatic working-set growth, initial trimming and explicit
