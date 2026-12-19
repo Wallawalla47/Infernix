@@ -313,6 +313,16 @@ weight sets).
 
 ### 5.1 Family, Program and ownership (D1, D2)
 
+- **Claimed (2026-12-19, Codex)** — EngineHost shelf for Nano.
+  Key the immutable trunk by artifact parts, device, resolved
+  weight set, reference arithmetic, proposal and vision bindings
+  and expert storage. Credit its held memory through planning and
+  release unrelated models before measuring. Verify repeated
+  generation and scoring, key changes, cold recovery, retained bytes
+  and release. Keep graphs, caches, tier responders and Program
+  state local to each Engine. Compare startup and outputs on the
+  same model and settings.
+
 - **Built (2026-12-18, Codex)** — `140242d46` native generation and `9ab91092b`
   product switches. `src/models/mistral5/{frontend/frontend.h,sources.cmake}`,
   `program/{program.h,transactions.h,generation.cpp,lanes.cpp,score.cpp}`
