@@ -29,6 +29,7 @@ MODEL_ID = "ablate"
 # Inkling 2's answer opener: the reply header and its text channel (/v1/decide opens the answer the same way).
 ANSWER_OPENER_INKLING = "<|message_model|><|content_text|>"
 ANSWER_OPENER_TOKENS = 2
+NANO = "mistral_large5"
 
 
 def is_inkling(artifact: Path) -> bool:
@@ -42,7 +43,7 @@ def is_inkling(artifact: Path) -> bool:
 QWEN4_MODEL_TYPES = ("qwen4_moe_text", "qwen4_exp_text")
 # The models whose chat template is Qwen's (<|im_start|>user ... <|im_end|>, then the generation prompt).
 QWEN_TEMPLATE_GATE_TYPES = ("qwen3_5_text",) + QWEN4_MODEL_TYPES
-GATE_MODEL_TYPES = ("inkling2_loop_text",) + QWEN_TEMPLATE_GATE_TYPES
+GATE_MODEL_TYPES = ("inkling2_loop_text", NANO) + QWEN_TEMPLATE_GATE_TYPES
 
 
 def supports_gate(artifact: Path) -> bool:
@@ -55,7 +56,7 @@ def gate_reads_user_end(artifact: Path) -> bool:
     /v1/score's default hidden-state position (the prompt's last token) is not where the gate reads (the <|im_end|>
     closing the last user message): the gate's recordings ask for hidden_states_position "last_user_end". Inkling 2's
     prompt ends after a closed message, where the two coincide, so its requests stay as they were."""
-    return text_model_type(artifact) in QWEN_TEMPLATE_GATE_TYPES
+    return text_model_type(artifact) in (*QWEN_TEMPLATE_GATE_TYPES, NANO)
 
 
 class EngineError(RuntimeError):
@@ -63,6 +64,8 @@ class EngineError(RuntimeError):
 
 
 class Engine:
+    nano = False
+
     def __init__(self, run, purpose: str, sidecar: Path | None = None, log_path: Path | None = None,
                  context: int | None = None, boot_timeout_s: float = 900.0):
         if purpose not in ("generate", "score"):
@@ -75,8 +78,10 @@ class Engine:
         self.proc = None
         # Inkling 2's template has no thinking-off: enable_thinking false renders its lowest effort, and the reply may
         # still think first (measure.grade_refusals caps that thinking and grades the answer after it).
-        inkling = is_inkling(run.production.artifact)
-        self.reasons_when_off = inkling
+        kind = text_model_type(run.production.artifact)
+        inkling = kind == "inkling2_loop_text"
+        self.nano = kind == NANO
+        self.reasons_when_off = inkling or self.nano
         # Inkling 2's chat prompt ends after a closed message, so its next token is the reply header, never the answer:
         # a scored continuation starts with the answer's opener (two special tokens, which raw text encodes as tokens),
         # and its positions are read from the answer's first token on.
@@ -174,6 +179,15 @@ class Engine:
             return ""
 
     def post(self, route: str, body: dict, timeout: float = 600.0) -> dict:
+        if self.nano and body.get("enable_thinking") is False:
+            body = body.copy()
+            if route == "/v1/score":
+                # Tekken does not parse control strings from continuation
+                # text. Ask the native encoder to open the answer.
+                body["open_answer"] = True
+            elif route == "/v1/chat/completions":
+                del body["enable_thinking"]
+                body["reasoning_effort"] = "low"
         req = urllib.request.Request(self.base + route, data=json.dumps(body).encode(),
                                      headers={"content-type": "application/json"})
         try:

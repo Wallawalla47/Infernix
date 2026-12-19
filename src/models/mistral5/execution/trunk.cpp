@@ -142,8 +142,19 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
         if (branch) { branch->policy = kPolicy; }
         const auto* ffn = branch ? &*branch : nullptr;
         if constexpr (run) {
+            const auto cut = [&](AblateParameters::Lane lane) {
+                if (call.stock || !trunk.ablate) { return ops::DirectionCut{}; }
+                auto selected = trunk.ablate->cut(static_cast<std::uint32_t>(i), lane);
+                if (call.cut_switch) {
+                    selected.lane_on = call.cut_switch;
+                    selected.slots = static_cast<const int*>(call.sparse.batch.table_rows.data);
+                    selected.width = call.sparse.batch.width;
+                }
+                return selected;
+            };
             finish_block(layer.wide, ffn, streams, update, layer.latent ? &routed : nullptr, reads(i + 1), work,
-                         stream, layer.latent ? &experts->done : nullptr, trunk.lossless);
+                         stream, layer.latent ? &experts->done : nullptr, trunk.lossless,
+                         cut(AblateParameters::Lane::Attn), cut(AblateParameters::Lane::Mlp));
             if (call.block_streams.data) {
                 auto* dst = static_cast<std::byte*>(call.block_streams.data) + i * streams.bytes();
                 CUDA_CHECK(cudaMemcpyAsync(dst, streams.data, streams.bytes(), cudaMemcpyDeviceToDevice, stream));

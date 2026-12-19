@@ -41,12 +41,12 @@ std::size_t TrunkPlan::constant_bytes() const {
 }
 
 std::size_t TrunkPlan::device_bytes() const {
-    return direct.device_capacity_bytes + converted.bytes + constant_bytes() + lora.bytes;
+    return direct.device_capacity_bytes + converted.bytes + constant_bytes() + lora.bytes + cut_bytes();
 }
 
 TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions options) {
     const auto& [lossless, reference, a8, a4_prompt, vision, stream_experts, draft, indexed_head, screen,
-                 target_screen, lora_path] = options;
+                 target_screen, lora_path, ablate_path] = options;
     if (a4_prompt && (lossless || a8)) { throw std::invalid_argument("invalid Mistral 5 A4 combination"); }
     if (a8 && lossless) { throw std::invalid_argument("native A8 and lossless execution are exclusive"); }
     if (set == WeightSet::Automatic) { throw std::invalid_argument("Mistral 5 weight set must be resolved"); }
@@ -110,6 +110,17 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions
         plan.vision = bind_vision(binder, cfg, *vision != VisionOffload::Off);
     }
     plan.lora = bind_lora(cfg, plan.layers, lora_path, lossless);
+    if (!ablate_path.empty()) {
+        if (lossless) { throw std::invalid_argument("Mistral 5 ablation requires native execution"); }
+        plan.ablate = bind_ablate(ablate_path, static_cast<std::uint32_t>(cfg.blocks.size()), cfg.hidden);
+        for (const auto& block : cfg.blocks) {
+            if (block.ffn == Ffn::None &&
+                plan.ablate->sidecar.lane_cut(block.index, AblateParameters::Lane::Mlp)) {
+                throw std::invalid_argument("Mistral 5 ablation targets an absent FFN at block " +
+                                            std::to_string(block.index));
+            }
+        }
+    }
     plan.direct = std::move(binder).finish();
     if (draft) {
         std::vector<bool> selected(plan.direct.object_count);
@@ -173,6 +184,10 @@ TextTrunk load_trunk(const artifact::Reader& reader, TrunkPlan&& plan, DeviceCon
     std::vector<artifact::ObjectHandle> banks;
     std::vector<std::uint64_t> strides;
     trunk.lora = prepare_lora(plan.lora, plan.layers.size(), device != nullptr);
+    if (device && plan.ablate) {
+        trunk.ablate = prepare_ablate(&*plan.ablate, static_cast<std::uint32_t>(plan.layers.size()), trunk.config.hidden);
+        trunk.gate = std::move(plan.ablate->sidecar.gate);
+    }
     for (const auto& binding : plan.layers) {
         const auto* adapter = trunk.lora.layers.empty() ? nullptr : &trunk.lora.layers[trunk.layers.size()];
         auto& layer = trunk.layers.emplace_back();

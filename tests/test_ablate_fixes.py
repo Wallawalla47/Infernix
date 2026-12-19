@@ -26,6 +26,39 @@ def _engine(answer_offset=0):
     return e
 
 
+def test_nano_fit_uses_native_answer_opener_and_checkpoint_positions(monkeypatch, tmp_path):
+    import io
+    import urllib.request
+
+    artifact = tmp_path / "nano.infernix"
+    monkeypatch.setattr(run_module, "text_config", lambda path: {
+        "model_type": "mistral_large5", "params": {"hybrid_layer_pattern": "M-M*EME"}})
+    assert run_module.missing_ffns(artifact, 4) == {1}
+    with pytest.raises(ValueError, match="layer count"):
+        run_module.missing_ffns(artifact, 6)
+    assert engine_module.supports_gate(artifact) and engine_module.gate_reads_user_end(artifact)
+    run = SimpleNamespace(context=256, production=SimpleNamespace(artifact=artifact))
+    engine = engine_module.Engine(run, "score", log_path=tmp_path / "log")
+    assert engine.reasons_when_off and not engine.answer_opener and not engine.answer_offset
+    sent = []
+
+    def post(req, **kwargs):
+        sent.append(json.loads(req.data))
+        reply = _score_reply([_position((27, -0.25))])
+        reply["choices"] = [{"message": {"content": "yes"}}]
+        return io.BytesIO(json.dumps(reply).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", post)
+    assert engine.score("question", "answer", top_k=1, enable_thinking=False) == [{27: -.25}]
+    assert sent[-1]["continuation"] == "answer" and sent[-1]["open_answer"]
+    assert sent[-1]["enable_thinking"] is False
+    engine.chat("question", max_tokens=16, enable_thinking=False, thinking_budget=5)
+    assert sent[-1]["reasoning_effort"] == "low" and "enable_thinking" not in sent[-1]
+    assert sent[-1]["thinking_budget"] == 5
+    engine.chat("question", max_tokens=16, enable_thinking=True)
+    assert sent[-1]["enable_thinking"] is True and "reasoning_effort" not in sent[-1]
+
+
 def _score_reply(positions):
     return {"object": "score", "chat_template_applied": True, "enable_thinking": False, "positions": positions}
 

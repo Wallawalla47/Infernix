@@ -43,6 +43,9 @@ void check_outputs(const EngineOptions& o, const artifact::Reader& reader, const
                              m::cpu_rate_path(o)};
     for (std::size_t i = 0; i < outputs.size(); ++i) {
         if (outputs[i].empty()) { continue; }
+        if (!o.ablate_sidecar_path.empty() && same(outputs[i], o.ablate_sidecar_path)) {
+            throw std::invalid_argument("Mistral 5 output path overlaps the ablation sidecar");
+        }
         if (adapter && (same(outputs[i], adapter->weights_path()) || same(outputs[i], adapter->config_path()))) {
             throw std::invalid_argument("Mistral 5 output path overlaps the LoRA adapter");
         }
@@ -143,10 +146,10 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
         o.original_int8_prefill_kernel || o.original_nvfp4_prefill_kernel) {
         throw std::invalid_argument("Mistral 5 does not support the requested precision or kernel override");
     }
-    if (!o.loop_adapter_path.empty() || !o.ablate_sidecar_path.empty() ||
-        !o.chat_template_path.empty() || o.dynamic_ablation || o.loop_passes || o.loop_default_passes ||
+    if (!o.loop_adapter_path.empty() ||
+        !o.chat_template_path.empty() || o.loop_passes || o.loop_default_passes ||
         o.loop_prompt_split || o.loop_cd_omega != 0 || !o.ngram_volume_path.empty()) {
-        throw std::invalid_argument("Mistral 5 does not support loop adapters, ablation, template overrides or n-gram volumes");
+        throw std::invalid_argument("Mistral 5 does not support loop adapters, template overrides or n-gram volumes");
     }
     if (o.expert_tail_skip && (o.expert_tail_skip >= 10 || scoring || !o.fast_paths ||
                                !m::cpu_assist_requested(o))) {
@@ -293,7 +296,8 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
             .indexed_head = o.speculative.proposal_head == ProposalHead::Optimized,
             .screen = o.head_screens && !o.speculative.draft_min_p,
             .target_screen = candidate(o, FastPath::ScreenedLmHead),
-            .lora_path = streamed ? std::filesystem::path{} : o.lora_path});
+            .lora_path = streamed ? std::filesystem::path{} : o.lora_path,
+            .ablate_path = streamed ? std::filesystem::path{} : o.ablate_sidecar_path});
         p.direct.host_reserve_bytes = o.ram_free_bytes;
         p.bf16_logits = o.logits_dtype == LogitsDtype::BF16;
         if (streamed) { p.expert_stripe = o.expert_stripe_path; }
@@ -301,7 +305,11 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     };
     auto plan = bind(false);
     check_outputs(o, reader, plan.lora.adapter.get());
-    const auto weights = plan.device_bytes() - plan.lora.bytes;
+    if (o.dynamic_ablation && (!plan.ablate || !plan.ablate->sidecar.gate)) {
+        throw std::invalid_argument("--dynamic-ablation on needs a Mistral 5 sidecar with a gate");
+    }
+    const auto adapters = plan.lora.bytes + plan.cut_bytes();
+    const auto weights = plan.device_bytes() - adapters;
     WeightConversionSummary conversion;
     conversion.weight_set = o.mistral5_weights == Mistral5Weights::Default ? "default"
                           : o.mistral5_weights == Mistral5Weights::Served ? "served" : "exact";
@@ -325,6 +333,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     if (shelf && !planned) {
         models::LoadOptions load;
         load.lm_head_screen = plan.target_screen.has_value();
+        load.ablate = o.ablate_sidecar_path;
         load.vision = o.enable_vision;
         load.vision_offload = o.enable_vision && o.vision_offload != VisionOffload::Off;
         if (plan.draft) {
@@ -372,6 +381,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         // same parsed PEFT files and scales that named the lease.
         auto tier = bind(true);
         tier.lora = std::move(plan.lora);
+        tier.ablate = std::move(plan.ablate);
         plan = std::move(tier);
     }
     const auto pinned = plan.direct.pinned_capacity_bytes;
@@ -380,8 +390,9 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     plan.direct.later_pinned_bytes += channel;
     const auto headroom = expert_offload::display_headroom(vram.display, false, o.vram_headroom_bytes);
     const auto arch = std::string(models::architecture_name(models::Architecture::Mistral5));
-    const auto allocations = std::array<std::uint64_t, 6>{plan.direct.device_capacity_bytes, plan.converted.bytes,
-        plan.constant_bytes(), plan.lora.bytes, assist ? sizeof(std::uint32_t) : 0, streamed ? sizeof(std::uint32_t) : 0};
+    const auto allocations = std::array<std::uint64_t, 7>{plan.direct.device_capacity_bytes, plan.converted.bytes,
+        plan.constant_bytes(), plan.lora.bytes, plan.cut_bytes(), assist ? sizeof(std::uint32_t) : 0,
+        streamed ? sizeof(std::uint32_t) : 0};
     const auto required = planned_start_device_bytes(allocations);
     const auto free = free_device_bytes(vram);
     const auto after = planned_free_after_weights(free, required);
@@ -539,7 +550,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         plan_readings(*planned, device.props.name, vram, host, o);
         auto& v = planned->vram;
         v.weights_bytes = weights;
-        if (plan.lora.bytes) { v.adapter_bytes = plan.lora.bytes; }
+        if (adapters) { v.adapter_bytes = adapters; }
         v.kv_bytes = payload;
         v.kv_tokens = pages * 64;
         v.page_group_tokens = 64;
@@ -608,6 +619,12 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     if (o.kv_cache == KvCacheStorage::Fp8Blocked) { summary.prefill_signature += "-fp8-blocked"; }
     if (plan.bf16_logits) { summary.prefill_signature += "-bf16-logits"; }
     summary.fast_paths_disabled = !o.fast_paths;
+    summary.dynamic_ablation = o.dynamic_ablation;
+    if (const auto& cut = plan.ablate) {
+        if (o.dynamic_ablation) { report_ablation_gate(o, *cut->sidecar.gate); }
+        summary.ablate_sidecar = cut->path.string() + ": " + cut->describe();
+        report_ablate_sidecar(o, &*cut, reader.artifact_id());
+    }
     if (const auto& a = plan.lora.adapter) {
         const auto& modules = a->modules();
         const auto [lo, hi] = std::minmax_element(modules.begin(), modules.end(),

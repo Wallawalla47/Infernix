@@ -35,7 +35,7 @@ constexpr std::array kRules = {
                [](const EngineOptions& o) { return o.mistral5_weights == Mistral5Weights::Served ||
                                                   o.mistral5_weights == Mistral5Weights::Exact; }},
     OptionRule{"--a8-activations", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
-    OptionRule{"--ablate", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--ablate", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
     OptionRule{"--logits-dtype", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
     OptionRule{"--vision", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
     OptionRule{"--vision-offload", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
@@ -146,7 +146,7 @@ constexpr std::array kRules = {
     // drafter's min-p cut on the Qwen families; the refusal gate (Inkling 2, the dense 27B, the Qwen4 family).
     OptionRule{"--draft-model", kDense | kQwen4Models | kInkling, 0, "", nullptr},
     OptionRule{"--spec-min-p", kQwenModels | kMistral5, 0, "", nullptr},
-    OptionRule{"--dynamic-ablation", kDense | kQwen4Models | kInkling, 0, "", nullptr},
+    OptionRule{"--dynamic-ablation", kDense | kQwen4Models | kInkling | kMistral5, 0, "", nullptr},
     // infernix-serve's own (thinking and tools): Inkling 2's template has an effort instead of preserve_thinking, its
     // output session has no loop guard or tolerant tool-call parsing, and its constrained tool route has no
     // parameter-name policy. The server checks them (serve::refuse_unsupported_options).

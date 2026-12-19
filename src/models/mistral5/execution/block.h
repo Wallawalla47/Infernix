@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 
+#include "infernix/ops/direction_cut.h"
 #include "models/mistral5/execution/ffn.h"
 #include "models/mistral5/load/wide.h"
 
@@ -28,6 +29,6 @@ void expand_streams(const Tensor& embeddings, Tensor& streams, const BlockReads&
 void finish_block(const WideBlock& block, const FfnOperands* ffn, Tensor& streams,
                   const Tensor& mixer, const Tensor* routed, const BlockReads& next,
                   WorkspaceArena& work, cudaStream_t stream, const CudaCompletionEvent* ready = nullptr,
-                  bool lossless = false);
+                  bool lossless = false, ops::DirectionCut attention_cut = {}, ops::DirectionCut ffn_cut = {});
 
 } // namespace infernix::models::mistral5

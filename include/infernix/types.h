@@ -841,7 +841,7 @@ struct EngineOptions {
     // per-layer alpha tables. Empty (no --ablate): nothing loads, nothing hooks, behavior
     // byte-identical to the standard engine.
     std::filesystem::path ablate_sidecar_path;
-    // --dynamic-ablation on (Inkling 2, with a gated sidecar; docs/ablate.md): each request runs on the stock model
+    // --dynamic-ablation on (with a gated sidecar, docs/ablate.md): each request runs on the stock model
     // unless the sidecar's gate, read at the end of each of its prompt's user messages, sends it to the cut
     // (GenerationResult::ablation_gate), which the conversation then keeps. Off: --ablate cuts every request.
     bool dynamic_ablation = false;
@@ -2343,9 +2343,7 @@ struct ScoreOptions {
     // route.
     bool prompt_hidden_states = false;
     // With prompt_hidden_states on a templated prompt: the hidden states at the end of the prompt's last user message
-    // (its closing <|im_end|>, where --dynamic-ablation's gate reads) instead of its last token. The Qwen chat-template
-    // models only (Qwen3.8, Qwen4-35B-A3B, Qwen3.8-Flash-Next; tools/ablate's gate recordings); a prompt without a user
-    // message is refused.
+    // (the Qwen templates' <|im_end|> or Nano's [/INST]). A prompt without a closed user message is refused.
     bool hidden_states_at_last_user_end = false;
     // Only the most probable token of every scored position (equal logits: the lowest id), found on the device, in
     // ScoreResult::top_ids (one a position, logprobs and top_logprobs empty): a token-frequency measurement over

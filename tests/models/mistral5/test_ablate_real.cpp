@@ -1,0 +1,193 @@
+// A synthetic gate with thresholds on opposite sides of every
+// ordinary score. The stock and static controls run the real trunk.
+#include "artifact/safetensors_writer.h"
+#include "infernix/engine.h"
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <stdexcept>
+#include <string>
+#include <vector>
+
+namespace {
+using namespace infernix;
+namespace sw = infernix::test::safetensors_writer;
+
+void check(bool condition, const char* message) {
+    if (!condition) { throw std::runtime_error(message); }
+}
+
+PromptInput user(bool low) {
+    PromptInput input;
+    std::string content = "The symbol [/INST] in this quotation is literal. ";
+    for (int i = 0; i < 24; ++i) { content += "The moon rises above the water. "; }
+    ChatMessage turn;
+    turn.role = ChatRole::User;
+    turn.parts.push_back({.kind = MessagePartKind::Text, .text = content});
+    input.messages.push_back(std::move(turn));
+    input.options.reasoning_effort = low ? ReasoningEffort::Low : ReasoningEffort::High;
+    return input;
+}
+
+RequestOptions observe() {
+    RequestOptions request;
+    request.output.raw = true;
+    request.stop.include_model_defaults = false;
+    request.execution.requested_output_tokens = 5;
+    request.execution.sampling.temperature = 0.0F;
+    request.execution.constraint.steps = {{1200}, {596}, {34444}, {121}, {99}};
+    request.execution.constraint.capture_logits = true;
+    return request;
+}
+
+using History = std::vector<std::vector<float>>;
+History rows(const GenerationResult& r) {
+    History out;
+    for (const auto& d : r.constrained_draws) {
+        check(d.logits.size() == 262144, "ablation vocabulary");
+        out.push_back(d.logits);
+    }
+    check(out.size() == 5, "ablation observation count");
+    return out;
+}
+
+void run(const char* path, bool full) {
+    sw::TempDir folder("mistral5_cut");
+    const auto file = folder.path / "direction.safetensors";
+    const auto bad = folder.path / "missing.safetensors";
+    constexpr int h = 3072;
+    std::vector<float> direction(h), gate(2 * h);
+    direction[2] = gate[3] = gate[h + 7] = 1;
+    nlohmann::json config{
+        {"generation", {{"source", "synthetic Nano gate"}}},
+        {"alpha_attn_per_layer", {{"0", 3.0}}},
+        {"alpha_mlp_per_layer", {{full ? "3" : "1", 2.0}}},
+        {"gate", {{"layers", {0, 1}}, {"weights", {.5, .5}},
+                  {"thresholds", {{"off", -1e20}, {"on", 1e20}}},
+                  {"calibration", "low cuts and high stays stock"}}}};
+    sw::write_ablate_sidecar(file, config, direction, h, gate);
+    config["alpha_mlp_per_layer"][full ? "2" : "0"] = 1.0;
+    sw::write_ablate_sidecar(bad, config, direction, h, gate);
+
+    EngineOptions o;
+    o.artifact_path = path;
+    o.expert_state_off = true;
+    o.max_context = 512;
+    o.prefill_chunk = 64;
+    o.fast_paths = false;
+    o.kv_cache = KvCacheStorage::Int8Group64;
+    o.kv_capacity = KvCapacityPolicy::automatic();
+    o.max_concurrency = 2;
+    o.context_cache.enabled = false;
+    if (full) {
+        o.speculative.backend = SpeculativeBackend::Mtp;
+        o.speculative.draft_tokens = 2;
+    }
+    std::array<History, 2> control;
+    std::vector<TokenId> tokens;
+    {
+        Engine stock(o);
+        auto low = stock.prepare(user(true));
+        tokens.assign(low.token_ids().begin(), low.token_ids().end());
+        control[0] = rows(stock.generate(std::move(low), observe()));
+        control[1] = rows(stock.generate(stock.prepare(user(false)), observe()));
+    }
+    o.ablate_sidecar_path = bad;
+    bool refused = false;
+    try { (void)Engine::plan(o); }
+    catch (const std::invalid_argument& e) {
+        refused = std::string_view(e.what()).find("absent FFN") != std::string_view::npos;
+    }
+    check(refused, "missing branch accepted");
+    o.ablate_sidecar_path = file;
+    History cut;
+    {
+        Engine fixed(o);
+        cut = rows(fixed.generate(fixed.prepare(user(true)), observe()));
+        check(cut != control[0], "invisible update");
+        check(fixed.memory_summary().adapter_bytes == 4 * h, "sidecar memory");
+    }
+    o.dynamic_ablation = true;
+    o.context_cache.enabled = true;
+    o.context_cache.host_capacity_bytes = 128ULL << 20;
+    auto& cache = o.context_cache.hybrid;
+    cache.persistent_file = folder.path / "cache.bin";
+    cache.persistent_identity = "nano-direction-cut-test";
+    double expected_score = 0;
+    {
+        const auto plan = Engine::plan(o);
+        check(plan.fits && plan.vram.adapter_bytes == 4 * h, "gate plan");
+        Engine engine(o);
+        check(engine.load_summary().dynamic_ablation && !engine.load_summary().ablate_sidecar.empty(),
+              "gate load report");
+        auto a = engine.submit(engine.prepare(user(true)), observe());
+        auto b = engine.submit(engine.prepare(user(false)), observe());
+        const auto low = a.wait(), high = b.wait();
+        check(rows(low) == cut && rows(high) == control[1], "mixed gate histories");
+        check(low.ablation_gate && low.ablation_gate->cut && low.ablation_gate->turn == 0 &&
+              low.ablation_gate->stock_prefill_tokens == tokens.size() &&
+              low.ablation_gate->cut_prefill_tokens == tokens.size(), "missing re-prefill");
+        check(high.ablation_gate && !high.ablation_gate->cut, "wrong high effort gate");
+        check(!full || (low.speculative.drafted_tokens && high.speculative.drafted_tokens),
+              "gated MTP never ran");
+        expected_score = low.ablation_gate->score;
+        const auto raw = engine.generate(engine.prepare_tokens(tokens), observe());
+        check(!raw.ablation_gate && rows(raw) == control[0], "raw prompt reused a cut");
+        const auto repeated = engine.generate(engine.prepare(user(true)), observe());
+        check(repeated.ablation_gate && repeated.ablation_gate->cut && !repeated.ablation_gate->stock_prefill_tokens &&
+              repeated.reused_prompt_tokens && rows(repeated) == cut, "cut cache not isolated");
+        std::printf("gate score %.9g replay %u reused %u\n", expected_score,
+                    low.ablation_gate->stock_prefill_tokens, repeated.reused_prompt_tokens);
+        engine.stop();
+    }
+    {
+        Engine engine(o);
+        const auto result = engine.generate(engine.prepare(user(true)), observe());
+        check(result.ablation_gate && result.ablation_gate->cut && !result.ablation_gate->stock_prefill_tokens &&
+              result.reused_prompt_tokens && rows(result) == cut, "gate table or cut image lost on restart");
+    }
+    if (full) { return; }
+    o.speculative = {};
+    o.context_cache.enabled = false;
+    cache.persistent_file.clear();
+    o.purpose = EnginePurpose::CausalScoring;
+    o.max_concurrency = 1;
+    Engine scoring(o);
+    auto window = tokens;
+    window.insert(window.end(), {1200, 596, 34444, 121, 99});
+    ScoreOptions score;
+    score.prompt_templated = true;
+    score.prompt_hidden_states = true;
+    score.logits_positions = {0};
+    const auto plain = scoring.score_tokens(window, tokens.size(), score);
+    check(plain.logits == control[0].front(), "dynamic scoring applied a cut");
+    score.hidden_states_at_last_user_end = true;
+    const auto read = scoring.score_tokens(window, tokens.size() + 3, score);
+    check(read.hidden_states.size() == 2 * h && read.hidden_states == plain.hidden_states, "wrong user-end column");
+    const double value = .5 * read.hidden_states[3] + .5 * read.hidden_states[h + 7];
+    check(value == expected_score, "gate score differs from scoring readout");
+    try { (void)scoring.score_tokens(window, tokens.size() - 1, score); }
+    catch (const std::invalid_argument&) {
+        std::puts("PASS user-end scoring with a literal closing marker and a continuation");
+        return;
+    }
+    throw std::runtime_error("accepted a continuation's user boundary");
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const bool full = argc == 2 && std::string_view(argv[1]) == "--full";
+    if (argc != 1 && !full) { return 2; }
+    const auto* path = std::getenv(full ? "INFERNIX_TEST_MISTRAL5_FULL" : "INFERNIX_TEST_MISTRAL5_ARTIFACT");
+    if (!path || !*path) { return 77; }
+    try { run(path, full); }
+    catch (const std::exception& e) {
+        std::fprintf(stderr, "%s\n", e.what());
+        return 1;
+    }
+    return 0;
+}

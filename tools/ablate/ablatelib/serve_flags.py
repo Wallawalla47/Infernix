@@ -58,6 +58,7 @@ RULES: dict[str, Rule] = {
     "--a16-activations": Rule(CARRY, _NUMERICS, capture="--expert-a16-activations"),
     "--a8-activations": Rule(CARRY, _NUMERICS, capture="--a8-activations"),
     "--q8-weights": Rule(CARRY, _NUMERICS),  # Inkling 2's 8-bit dense weights: the fit measures the route production runs
+    "--weights": Rule(CARRY, _NUMERICS),  # Nano's served, default or exact projection set
     "--embedding-host": Rule(CARRY, _MEMORY),
     "--no-cuda-graph": Rule(CARRY, "decode route"),
     "--default-max-tokens": Rule(DROP, "every request names its own max_tokens"),

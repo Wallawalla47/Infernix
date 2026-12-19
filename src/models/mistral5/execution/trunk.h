@@ -40,6 +40,8 @@ struct TrunkCall {
     // post-write residual streams to BF16 [9216,T,layers].
     Tensor block_streams;
     Tensor first_gdp_trace; // qualification only, layer zero of a GDP-first slice
+    bool stock = false; // scoring on a dynamically gated engine
+    const std::uint8_t* cut_switch = nullptr;
     DeviceFault fault;
 };
 

@@ -13,10 +13,10 @@ from pathlib import Path
 
 from . import measure as M
 from . import sidecar as SC
-from .engine import MODEL_ID, Engine, is_inkling
+from .engine import MODEL_ID, NANO, Engine, is_inkling
 from .fit import front, open_study
 from .prompts import read_prompts
-from .run import REPO_ROOT, artifact_id, sha256_file, write_json
+from .run import REPO_ROOT, artifact_id, sha256_file, text_model_type, write_json
 
 
 def list_front(run, study_name: str, n: int = 15) -> list[dict]:
@@ -217,7 +217,8 @@ def export(run, candidate: str, name: str, source: str | None = None, out: Path 
         "chat_template": ({"file": Path(template).name, "sha256": hashlib.sha256(template_text.encode()).hexdigest()}
                           if template_text else "the artifact's own"),
         "numerics_options": [f if v is None else f"{f} {v}" for f, v in numerics],
-        "thinking": M.thinking_protocol(is_inkling(prod.artifact)), "tool": "tools/ablate " + tool_version(),
+        "thinking": M.thinking_protocol(is_inkling(prod.artifact) or text_model_type(prod.artifact) == NANO),
+        "tool": "tools/ablate " + tool_version(),
         "engine": f"{run.serve_binary.name} sha256:{sha256_file(run.serve_binary)[:16]}"}
     lora = prod.value("--lora")
     if lora:

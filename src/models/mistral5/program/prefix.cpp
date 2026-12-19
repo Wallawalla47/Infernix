@@ -89,7 +89,9 @@ std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base
     // landed during this scan and must wake the next one.
     prefix_->poll();
     const auto& prompt = *base.prompt;
-    if (resume || !prompt.reusable || !base.options.allow_prefix_reuse) { return {root}; }
+    // Until the gate decides, keep the allocation private. A cut
+    // rewinds the request without a second admission or permit.
+    if (resume || base.gate.undecided() || !prompt.reusable || !base.options.allow_prefix_reuse) { return {root}; }
     const auto& tokens = prompt.token_ids;
     auto& index = prefix_->index();
     const auto lookup = [&] {
@@ -99,7 +101,8 @@ std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base
     if (prefix_->await_extended_capture(match.path, tokens)) { match = lookup(); }
     root.cached_block_tokens = static_cast<std::uint32_t>(match.path.size()) * pc::kBlockTokens;
     std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
-        return c.filling_blocks != 0 || !prompt.can_restore(c.frontier);
+        return c.filling_blocks != 0 || !prompt.can_restore(c.frontier) ||
+               (base.gate.cut() && c.frontier < pc::kBlockTokens);
     });
     if (match.candidates.empty()) { return {root}; }
     const auto chosen = index.choose(match, base.limits.prompt_tokens).candidate;
@@ -129,14 +132,16 @@ void Program::hybrid_hold_queue(std::span<const RequestBasePlan* const> queue,
     std::size_t count = 0;
     for (std::size_t i = 0; i < queue.size() && count < holds.size(); ++i) {
         const auto* base = queue[i];
-        if (resumes[i] || !base || !base->prompt || !base->options.allow_prefix_reuse || !base->prompt->reusable) {
+        if (resumes[i] || !base || base->gate.undecided() || !base->prompt ||
+            !base->options.allow_prefix_reuse || !base->prompt->reusable) {
             continue;
         }
         const auto& p = *base->prompt;
         const auto n = base->limits.prompt_tokens;
         auto match = index.match(p.token_ids, p.block_hashes, p.block_extras, n);
         std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
-            return c.filling_blocks != 0 || !p.can_restore(c.frontier);
+            return c.filling_blocks != 0 || !p.can_restore(c.frontier) ||
+                   (base->gate.cut() && c.frontier < pc::kBlockTokens);
         });
         if (const auto chosen = index.choose(match, n).candidate) {
             holds[count++] = match.candidates[*chosen].snapshot;
@@ -215,8 +220,9 @@ void Program::capture_prefix(Lane& l, std::uint32_t slot) {
         const auto i = p.path.size();
         const auto parent = p.path.empty() ? pc::NodeRef{} : p.path.back();
         const auto block = std::span<const TokenId>(l.tokens).subspan(i * pc::kBlockTokens, pc::kBlockTokens);
-        const auto& extras = p.identity->block_extras;
-        const auto r = prefix_->insert_block(parent, p.identity->block_hashes[i], block,
+        const auto& extras = p.cut_extras.empty() ? p.identity->block_extras : p.cut_extras;
+        const auto& hashes = p.cut_hashes.empty() ? p.identity->block_hashes : p.cut_hashes;
+        const auto r = prefix_->insert_block(parent, hashes[i], block,
                                              extras.empty() ? 0 : extras[i], l.pages[i]);
         p.path.push_back(r.node);
         if (!r.device_attached && index.node(r.node).device == pc::CopyState::Resident) {
@@ -293,10 +299,17 @@ CacheStats Program::hybrid_stats() const noexcept {
     return out;
 }
 
+std::vector<std::byte> Program::gate_scores() const {
+    if (!plan_.dynamic_ablation) { return {}; }
+    return ablate::save_gate_scores(*model_.gate, gate_table_);
+}
+
 pc::PersistResult Program::attach_prefix_file(const std::filesystem::path& path, std::string fingerprint,
                                                const StartupObserver& observer) {
     if (!prefix_) { throw std::logic_error("prefix persistence requires a host cache"); }
-    const auto result = prefix_->load(path, fingerprint, observer);
+    const auto result = prefix_->load(path, fingerprint, observer, [this](std::span<const std::byte> bytes) noexcept {
+        if (plan_.dynamic_ablation) { (void)ablate::load_gate_scores(*model_.gate, bytes, gate_table_); }
+    });
     prefix_file_ = path;
     fingerprint_ = std::move(fingerprint);
     saved_writes_ = prefix_->counters().host_write_bytes;
@@ -312,7 +325,7 @@ std::optional<pc::PersistResult> Program::save_prefix_cache_now(const Cancellati
     prefix_->drain();
     const auto writes = prefix_->counters().host_write_bytes;
     const auto revision = ssd ? ssd->manifest_revision() : 0;
-    auto result = prefix_->save(prefix_file_, fingerprint_, abandoned);
+    auto result = prefix_->save(prefix_file_, fingerprint_, abandoned, gate_scores());
     if (result.ok) {
         saved_writes_ = writes;
         if (ssd) { ssd->manifest_committed(revision); }
@@ -332,7 +345,7 @@ void Program::shutdown_cleanup() noexcept {
         CUDA_CHECK(cudaStreamSynchronize(device_.stream));
         prefix_->drain();
         saved_prefix_ = prefix_->save(prefix_file_, fingerprint_,
-                                      CancellationView([this] { return save_control_.abandoned(); }));
+                                      CancellationView([this] { return save_control_.abandoned(); }), gate_scores());
     } catch (const std::exception& e) {
         saved_prefix_ = pc::PersistResult{.message = e.what()};
     } catch (...) {

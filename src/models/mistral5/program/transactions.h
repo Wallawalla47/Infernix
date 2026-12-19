@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/paged_kv_cache.h"
+#include "models/ablate/request_gate.h"
 #include "models/mistral5/frontend/frontend.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/resources.h"
@@ -34,6 +35,7 @@ struct RequestBasePlan {
     std::shared_ptr<const PreparedPromptData> prompt;
     runtime::ResolvedExecutionOptions options;
     runtime::RequestPlanSummary limits;
+    ablate::RequestGate gate;
     [[nodiscard]] const auto& summary() const noexcept { return limits; }
 };
 
@@ -44,6 +46,9 @@ struct PrefixQuote {
 
 struct LanePrefix {
     std::shared_ptr<const PreparedPromptData> identity;
+    // A previously unknown gate can choose the cut after starting
+    // stock. Preserve the original shared prompt for queued Replay.
+    std::vector<std::uint64_t> cut_hashes, cut_extras;
     std::vector<runtime::prefix_cache::NodeRef> path;
     std::optional<runtime::prefix_cache::SnapshotRef> resume;
     std::vector<runtime::prefix_cache::PlannedTap> taps;
@@ -52,6 +57,7 @@ struct LanePrefix {
 
 struct Lane {
     LanePrefix prefix;
+    ablate::RequestGate gate;
     std::shared_ptr<const PreparedPromptData> media;
     const PromptImage* projected = nullptr; // valid only in this lane's current binding
     DeviceKVPageReservation permit;

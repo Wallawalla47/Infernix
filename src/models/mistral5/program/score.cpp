@@ -39,6 +39,7 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         throw std::invalid_argument("Mistral 5 context or chunk exceeds its bounds");
     }
     plan.generation = options.purpose == EnginePurpose::Generation;
+    plan.dynamic_ablation = options.dynamic_ablation;
     plan.tail_skip_rank = static_cast<int>(options.expert_tail_skip);
     plan.lanes = static_cast<int>(options.max_concurrency);
     plan.pages_per_lane = (plan.context + 63) / 64;
@@ -107,6 +108,11 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         plan.counts = b.add_tensor(DType::I32, {vocab, lanes}, 256, "generated token counts");
         plan.masks = b.add_tensor(DType::I32, {(vocab + 31) / 32, lanes}, 256, "legal tokens");
         plan.nonfinite = b.add_tensor(DType::I32, {lanes}, 256, "non-finite flags");
+        if (plan.dynamic_ablation) {
+            plan.cut_switch = b.add_tensor(DType::U8, {lanes}, 256, "active cut by lane");
+            plan.readout = b.add_tensor(DType::BF16, {kWidth, static_cast<int>(trunk.layers.size())},
+                                        256, "stock features at user boundary");
+        }
         auto sample = std::max(ops::sampling_workspace_capacity_bytes(vocab, 1, draws),
                                ops::vocabulary_filter_workspace_bytes(vocab));
         if (trunk.target_screen) {
@@ -174,6 +180,10 @@ Program::Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& devi
       backing_{arena_.p, arena_.bytes}, main_(plan_.main.bind(backing_)), expert_(plan_.experts.bind(backing_)),
       ready_(device), done_(device) {
     if (trunk.vision) { vision_events_.emplace(device); }
+    if (plan_.dynamic_ablation && plan_.generation) {
+        if (!trunk.gate) { throw std::logic_error("missing Nano ablation gate"); }
+        gate_rows_.resize(kWidth * trunk.gate->layers.size());
+    }
     std::vector<int> sequence(std::max(plan_.context, plan_.lanes * plan_.pages_per_lane));
     std::iota(sequence.begin(), sequence.end(), 0);
     arena_.copy_from_host(sequence.data(), plan_.positions.region.bytes, plan_.positions.region.offset);
@@ -222,7 +232,7 @@ MemorySummary Program::memory_summary() const {
     const auto weights = model_.backing.stats().device_capacity_bytes + model_.converted.storage.bytes +
                          model_.constants.bytes;
     m.weights = {weights, weights, weights};
-    m.adapter_bytes = model_.lora.factors.bytes;
+    m.adapter_bytes = model_.adapter_bytes();
     m.sequence = {plan_.state.bytes, plan_.state.bytes, plan_.state.bytes};
     const auto workspace = plan_.bytes - plan_.state.bytes;
     const auto fixed = workspace - plan_.main.bytes - plan_.experts.bytes;
@@ -284,6 +294,15 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
     std::vector<ScoreLogitsRun> runs;
     std::vector<std::uint16_t> features;
     if (options.prompt_hidden_states) { features.resize(plan_.readout.region.bytes / 2); }
+    int read_at = static_cast<int>(first) - 1;
+    if (options.hidden_states_at_last_user_end) {
+        if (!options.prompt_templated || !options.prompt_hidden_states) {
+            throw std::invalid_argument("last_user_end needs a templated prompt and hidden states");
+        }
+        const auto ends = prompt.data().user_ends(first);
+        if (ends.empty()) { throw std::invalid_argument("last_user_end requires a complete user message"); }
+        read_at = static_cast<int>(ends.back());
+    }
 
     const auto stream = device_.stream;
     auto token_ids = plan_.ids.bind(backing_);
@@ -311,13 +330,14 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
             const int width = std::min(n - 1 - start, plan_.chunk);
             const auto pos = positions.slice(0, start, width);
             TrunkCall call{.recurrent = state_.recurrent, .attention = state_.attention, .residency = sources_};
+            call.stock = plan_.dynamic_ablation;
             call.a4_prompt = plan_.a4_prompt;
             call.sparse = {.batch = {.block_tables = pages, .table_rows = table_row, .positions = pos,
                                       .batch = 1, .width = width, .context_bound = start + width},
                            .index_tables = pages, .index_slots = pos, .blocked_slots = pos, .max_context = plan_.context};
-            if (!features.empty() && start <= begin && begin < start + width) {
+            if (!features.empty() && start <= read_at && read_at < start + width) {
                 call.readout = plan_.readout.bind(backing_);
-                call.readout_column = begin - start;
+                call.readout_column = read_at - start;
             }
             Tensor hidden = plan_.hidden.bind(backing_).slice(1, 0, width);
             if (tier_) {

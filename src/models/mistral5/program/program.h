@@ -57,6 +57,8 @@ struct ProgramLayout {
     LayoutRegion sample;
     TensorRegion draft_ids, carry, previous, embeddings, draft_hidden, winners, acceptance, counts_copy;
     TensorRegion confidence;
+    bool dynamic_ablation = false;
+    TensorRegion cut_switch;
     TensorRegion draft_candidates, draft_q;
     bool sampled_drafts = false;
     float draft_min_p = 0.0F;
@@ -174,12 +176,16 @@ private:
     void release_prefix(Lane& lane) noexcept;
     void restore_prefix(Lane& lane, std::uint32_t slot, const SourceCandidate& source);
     void capture_prefix(Lane& lane, std::uint32_t slot);
+    void switch_cut(std::uint32_t slot, bool cut);
+    bool probe_gate(SequenceHandle s);
+    [[nodiscard]] std::vector<std::byte> gate_scores() const;
     bool make_room(std::uint32_t pages);
     void run(std::span<const SequenceHandle> rows, int width, bool decode, bool head, bool verify = false,
              runtime::TokenMaskProvider* masks = nullptr);
     void decode_head(std::span<const SequenceHandle> rows, int width, runtime::TokenMaskProvider* masks);
     void forward_body(const SparseMqaCall& sparse, std::span<GdpState> recurrent,
-                      bool decode, bool head, int landing_slots, Tensor embedded = {}, DeviceSpan borrowed = {});
+                      bool decode, bool head, int landing_slots, Tensor embedded = {}, DeviceSpan borrowed = {},
+                      bool probe = false);
     Tensor image_input(SequenceHandle s, const Tensor& ids);
     DecodeGraphExecutable& graph(int batch, int width, int bound);
     SparseMqaCall page_call(std::span<const SequenceHandle> rows, int shift, int width, bool verify = false);
@@ -229,6 +235,8 @@ private:
     PrefixCacheSaveControl save_control_;
     std::optional<runtime::prefix_cache::PersistResult> saved_prefix_;
     std::vector<Lane> lanes_;
+    ablate::GateTable gate_table_;
+    std::vector<std::uint16_t> gate_rows_;
     std::vector<ops::MoeExpertSource> sources_;
     // Tear down the CPU worker and residency before the tier and
     // its responder. The immutable Model owns the record locations.

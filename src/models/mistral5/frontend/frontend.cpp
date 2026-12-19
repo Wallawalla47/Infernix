@@ -249,6 +249,7 @@ struct Frontend::Impl {
             request.messages = probed;
         }
         Encoded out;
+        out.effort = request.effort;
         const std::vector<int> ids = encode_chat(*tokenizer, tokens, request, &out.generated, &out.images);
         out.ids.assign(ids.begin(), ids.end());
         if (history) {
@@ -461,6 +462,10 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     }
     data->tools         = impl_->tool_names(input.options);
     data->answer_opened = input.options.open_answer;
+    data->inst = impl_->tokens.inst;
+    data->inst_end = impl_->tokens.inst_end;
+    data->gate_thinking = !data->answer_opened && encoded.effort != Effort::Low;
+    data->gateable = input.options.continuation != PromptContinuationMode::NextTurnHistory;
     const bool continued = input.options.continuation == PromptContinuationMode::ContinueFinalAssistant;
     if (continued) {
         // The continued message's reasoning is open when its last [THINK] has no [/THINK] after it.
@@ -492,6 +497,19 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     data->stats.seconds          = std::chrono::duration<double>(Clock::now() - start).count();
     data->stats.tokenize_seconds = std::chrono::duration<double>(tokenized - start).count();
     return PreparedPrompt(std::move(data));
+}
+
+std::vector<std::uint32_t> PreparedPromptData::user_ends(std::size_t limit) const {
+    std::vector<std::uint32_t> positions;
+    bool user = false;
+    for (std::size_t i = 0; i < std::min(limit, token_ids.size()); ++i) {
+        if (token_ids[i] == inst) { user = true; }
+        if (user && token_ids[i] == inst_end) {
+            positions.push_back(static_cast<std::uint32_t>(i));
+            user = false;
+        }
+    }
+    return positions;
 }
 
 bool PreparedPromptData::can_restore(std::uint32_t frontier) const noexcept {
@@ -532,6 +550,8 @@ PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> token_ids, bool all
     }
     auto data       = std::make_unique<PreparedPromptData>();
     data->token_ids = std::move(token_ids);
+    data->inst = impl_->tokens.inst;
+    data->inst_end = impl_->tokens.inst_end;
     data->reusable  = allow_prefix_identity;
     if (allow_prefix_identity) {
         data->block_hashes = runtime::prefix_cache::block_lookup_hashes(data->token_ids, {});

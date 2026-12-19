@@ -570,7 +570,7 @@ std::string serve_usage_text(const char* argv0) {
            "                             byte-identical to the standard engine. Not combinable\n"
            "                             with --lossless; startup-fixed (graphs bake the hooks)\n"
            "  --dynamic-ablation on|off  on (Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B,\n"
-           "                             Qwen3.8-Flash-Next;\n"
+           "                             Qwen3.8-Flash-Next and Mistral 5 Nano,\n"
            "                             --ablate, gated): each\n"
            "                             request runs on the stock model unless the gate, read\n"
            "                             at the end of one of its user messages, sends it to\n"

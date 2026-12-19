@@ -141,6 +141,18 @@ def text_model_type(artifact: Path) -> str:
     return str(text_config(artifact).get("model_type", ""))
 
 
+def missing_ffns(artifact: Path, layers: int) -> set[int]:
+    """Nano's sidecar indexes mixers. E or - after a mixer supplies its FFN."""
+    config = text_config(artifact)
+    if config.get("model_type") != "mistral_large5":
+        return set()
+    pattern = config["params"]["hybrid_layer_pattern"]
+    positions = [i for i, kind in enumerate(pattern) if kind in "M*"]
+    if len(positions) != layers:
+        raise ValueError("Nano layer count differs from the recorded hidden states")
+    return {block for block, i in enumerate(positions) if i + 1 == len(pattern) or pattern[i + 1] not in "E-"}
+
+
 def loop_of(artifact: Path):
     """The artifact's looped core (sidecar.Loop: Inkling 2 runs layers core_start..core_end-1 `passes` times a token),
     or None for a model that runs each layer once."""

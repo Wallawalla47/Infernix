@@ -183,7 +183,7 @@ Tensor Program::image_input(SequenceHandle s, const Tensor& ids) {
 }
 
 void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recurrent,
-                           bool decode, bool head, int landing_slots, Tensor embedded, DeviceSpan borrowed) {
+                           bool decode, bool head, int landing_slots, Tensor embedded, DeviceSpan borrowed, bool probe) {
     const auto stream = device_.stream;
     const auto selectors = sparse.batch.table_rows;
     const int batch = sparse.batch.batch, width = sparse.batch.width;
@@ -217,6 +217,13 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
     }
     call.sparse = sparse;
     call.embedded = embedded;
+    if (plan_.dynamic_ablation) {
+        call.cut_switch = static_cast<const std::uint8_t*>(plan_.cut_switch.bind(backing_).data);
+        if (probe) {
+            call.readout = plan_.readout.bind(backing_);
+            call.readout_column = width - 1;
+        }
+    }
     GdnReplayRecords records;
     if (verify) {
         records = records_.narrowed(width, plan_.lanes);
@@ -332,8 +339,10 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
         graph(batch, width, sparse.batch.context_bound).launch(stream);
     } else {
         try {
+            const auto& l = lane(rows.front());
+            const bool probe = !decode && !l.replay_end && l.gate.limit() == l.processed + width - 1;
             forward_body(sparse, recurrent, decode, head, cache_ ? static_cast<int>(cache_->reserved_per_layer()) : 0,
-                         embedded, hold.get().memory);
+                         embedded, hold.get().memory, probe);
         } catch (...) {
             if (hold.get().valid()) {
                 // A partial launch can fail before the expert merge

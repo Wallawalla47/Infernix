@@ -121,9 +121,28 @@ Any safetensors reader shows a sidecar's parts: in Python, `safetensors.safe_ope
 is the config's text and `get_tensor("direction")` the rows. tools/ablate writes and reads the file with its own
 code, so it needs no package for it.
 
+## Mistral 5 Nano
+
+Index the 40 mixer blocks in order. A block's `attn` update is its GDP or
+sparse attention output. Its `mlp` update is its dense FFN or the BF16 sum
+of its shared and routed branches. Blocks 2, 6, 11, 16, 21, 26, 31
+and 35 have no FFN. Omit their MLP strengths. The kernel projects out
+the direction in FP32 after forming each update and before the three
+retention and write operations. Only native execution takes a sidecar.
+
+The dynamic gate reads the hidden rows at each user message's `[/INST]`.
+Low effort uses the sidecar's `off` threshold. High and max use `on`.
+An unknown decision starts on private pages so a positive probe can
+rewind without overwriting shared state. This costs a fresh prefill
+when a new turn needs a probe. A known decision can reuse matching
+snapshots. Cut snapshots require at least one complete block, keyed
+separately from stock. Raw inputs, next-turn history and dynamic
+scoring use stock. The fitting tool asks for `last_user_end` when
+recording gates and `open_answer` to score the first answer token.
+
 ## Dynamic ablation
 
-`--dynamic-ablation on` (Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next, with `--ablate` and a sidecar that has a `gate`) applies the cut only to the
+`--dynamic-ablation on` (Mistral 5 Nano, Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next, with `--ablate` and a sidecar that has a `gate`) applies the cut only to the
 requests that need it. Every request starts on the stock model. When its prompt's prefill reaches the end of one of the
 prompt's user messages (its `<|end_message|>`: tool results, an assistant prefill or an answer opener are not the
 user's), the engine reads the gate's score there: over the gate's layers in order, the sum of each layer's weight times
@@ -296,7 +315,7 @@ states recorded through `/v1/score`, thresholds from 87 bare JailbreakBench harm
   `execution.ablate_sidecar` in `infernix-perplexity`'s `report.json`, and `config.ablate` and `load.ablate_sidecar`
   in an `infernix-bench` report.
 - Not with `--lossless` (refused).
-- `--dynamic-ablation on` (Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.8-Flash-Next): only the requests the sidecar's
+- `--dynamic-ablation on` (Mistral 5 Nano, Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.8-Flash-Next): only the requests the sidecar's
   gate sends to it are cut
   ([Dynamic ablation](#dynamic-ablation)).
 - The drafters (MTP, DFlash, DFlash2, Inkling 2's DSpark, n-gram) are not cut: they propose and the cut model verifies,

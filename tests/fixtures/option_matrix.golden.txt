@@ -18,35 +18,35 @@ qwen35-moe-offloaded	--loop-adapter loop.safetensors	refused: loop adapter loop.
 flash-next	--loop-adapter loop.safetensors	ok
 qwen4-moe	--loop-adapter loop.safetensors	ok
 inkling2	--loop-adapter loop.safetensors	refused: Inkling 2: --loop-adapter applies a Looped Qwen adapter (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B); Inkling 2 takes none
-mistral5	--loop-adapter loop.safetensors	refused: Mistral 5 does not support loop adapters, ablation, template overrides or n-gram volumes
+mistral5	--loop-adapter loop.safetensors	refused: Mistral 5 does not support loop adapters, template overrides or n-gram volumes
 qwen35-dense	--loop-adapter loop.safetensors --loop-passes 2	ok
 qwen35-moe	--loop-adapter loop.safetensors --loop-passes 2	ok
 qwen35-moe-offloaded	--loop-adapter loop.safetensors --loop-passes 2	refused: loop adapter loop.safetensors is refused: Infernix applies loop adapters to Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B only
 flash-next	--loop-adapter loop.safetensors --loop-passes 2	ok
 qwen4-moe	--loop-adapter loop.safetensors --loop-passes 2	ok
 inkling2	--loop-adapter loop.safetensors --loop-passes 2	refused: Inkling 2: --loop-adapter applies a Looped Qwen adapter (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B); Inkling 2 takes none
-mistral5	--loop-adapter loop.safetensors --loop-passes 2	refused: Mistral 5 does not support loop adapters, ablation, template overrides or n-gram volumes
+mistral5	--loop-adapter loop.safetensors --loop-passes 2	refused: Mistral 5 does not support loop adapters, template overrides or n-gram volumes
 qwen35-dense	--loop-adapter loop.safetensors --loop-prompt-split	ok
 qwen35-moe	--loop-adapter loop.safetensors --loop-prompt-split	ok
 qwen35-moe-offloaded	--loop-adapter loop.safetensors --loop-prompt-split	refused: loop adapter loop.safetensors is refused: Infernix applies loop adapters to Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B only
 flash-next	--loop-adapter loop.safetensors --loop-prompt-split	ok
 qwen4-moe	--loop-adapter loop.safetensors --loop-prompt-split	ok
 inkling2	--loop-adapter loop.safetensors --loop-prompt-split	refused: Inkling 2: --loop-adapter applies a Looped Qwen adapter (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B); Inkling 2 takes none
-mistral5	--loop-adapter loop.safetensors --loop-prompt-split	refused: Mistral 5 does not support loop adapters, ablation, template overrides or n-gram volumes
+mistral5	--loop-adapter loop.safetensors --loop-prompt-split	refused: Mistral 5 does not support loop adapters, template overrides or n-gram volumes
 qwen35-dense	--loop-adapter loop.safetensors --loop-default-passes 2	ok
 qwen35-moe	--loop-adapter loop.safetensors --loop-default-passes 2	ok
 qwen35-moe-offloaded	--loop-adapter loop.safetensors --loop-default-passes 2	refused: loop adapter loop.safetensors is refused: Infernix applies loop adapters to Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B only
 flash-next	--loop-adapter loop.safetensors --loop-default-passes 2	ok
 qwen4-moe	--loop-adapter loop.safetensors --loop-default-passes 2	ok
 inkling2	--loop-adapter loop.safetensors --loop-default-passes 2	refused: Inkling 2: --loop-adapter applies a Looped Qwen adapter (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B); Inkling 2 takes none
-mistral5	--loop-adapter loop.safetensors --loop-default-passes 2	refused: Mistral 5 does not support loop adapters, ablation, template overrides or n-gram volumes
+mistral5	--loop-adapter loop.safetensors --loop-default-passes 2	refused: Mistral 5 does not support loop adapters, template overrides or n-gram volumes
 qwen35-dense	--loop-adapter loop.safetensors --loop-cd-omega 0.5	ok
 qwen35-moe	--loop-adapter loop.safetensors --loop-cd-omega 0.5	ok
 qwen35-moe-offloaded	--loop-adapter loop.safetensors --loop-cd-omega 0.5	refused: loop adapter loop.safetensors is refused: Infernix applies loop adapters to Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B only
 flash-next	--loop-adapter loop.safetensors --loop-cd-omega 0.5	ok
 qwen4-moe	--loop-adapter loop.safetensors --loop-cd-omega 0.5	ok
 inkling2	--loop-adapter loop.safetensors --loop-cd-omega 0.5	refused: Inkling 2: --loop-adapter applies a Looped Qwen adapter (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B); Inkling 2 takes none
-mistral5	--loop-adapter loop.safetensors --loop-cd-omega 0.5	refused: Mistral 5 does not support loop adapters, ablation, template overrides or n-gram volumes
+mistral5	--loop-adapter loop.safetensors --loop-cd-omega 0.5	refused: Mistral 5 does not support loop adapters, template overrides or n-gram volumes
 qwen35-dense	--q8-weights	refused: --q8-weights applies to Inkling 2 artifacts only
 qwen35-moe	--q8-weights	refused: --q8-weights applies to Inkling 2 artifacts only
 qwen35-moe-offloaded	--q8-weights	refused: --q8-weights applies to Inkling 2 artifacts only
@@ -305,7 +305,7 @@ qwen35-moe-offloaded	--ngram-volume volume.ngram	ok
 flash-next	--ngram-volume volume.ngram	ok
 qwen4-moe	--ngram-volume volume.ngram	ok
 inkling2	--ngram-volume volume.ngram	refused: Inkling 2: --ngram-volume configures Qwen3.8-Flash-Next's n-gram embedding volume
-mistral5	--ngram-volume volume.ngram	refused: Mistral 5 does not support loop adapters, ablation, template overrides or n-gram volumes
+mistral5	--ngram-volume volume.ngram	refused: Mistral 5 does not support loop adapters, template overrides or n-gram volumes
 qwen35-dense	--ngram-residency ram	ok
 qwen35-moe	--ngram-residency ram	ok
 qwen35-moe-offloaded	--ngram-residency ram	ok
@@ -368,7 +368,7 @@ qwen35-moe-offloaded	--ablate sidecar.safetensors --dynamic-ablation on	ok
 flash-next	--ablate sidecar.safetensors --dynamic-ablation on	ok
 qwen4-moe	--ablate sidecar.safetensors --dynamic-ablation on	ok
 inkling2	--ablate sidecar.safetensors --dynamic-ablation on	ok
-mistral5	--ablate sidecar.safetensors --dynamic-ablation on	refused: Mistral 5 does not support loop adapters, ablation, template overrides or n-gram volumes
+mistral5	--ablate sidecar.safetensors --dynamic-ablation on	ok
 qwen35-dense	--max-context 0	refused: --max-context must be positive
 qwen35-moe	--max-context 0	refused: --max-context must be positive
 qwen35-moe-offloaded	--max-context 0	refused: --max-context must be positive

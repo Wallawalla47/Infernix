@@ -67,6 +67,12 @@ void test_parse() {
     const ScoreRequest b = parse_score_request(templated());
     check(b.apply_chat_template && b.chat.messages.size() == 1, "messages parsed by the chat parser");
     check(b.chat.enable_thinking == std::optional<bool>(false), "enable_thinking reaches the template");
+    check(!b.chat.open_answer, "score defaults to the normal chat prompt");
+    auto answer = templated();
+    answer.erase("enable_thinking");
+    answer["open_answer"] = true;
+    const auto opened = parse_score_request(answer);
+    check(opened.chat.open_answer && opened.chat.enable_thinking == false, "score opens the answer");
 
     Json c = raw();
     c["apply_chat_template"] = true;
@@ -93,6 +99,15 @@ void test_parse() {
 }
 
 void test_refusals() {
+    auto answer = raw();
+    answer["open_answer"] = true;
+    check(api_code(answer) == "template_option_without_template", "answer opener needs a template");
+    answer = templated();
+    answer["open_answer"] = 1;
+    check(api_code(answer) == "invalid_open_answer", "answer opener must be boolean");
+    answer["open_answer"] = true;
+    answer["enable_thinking"] = true;
+    check(api_code(answer) == "invalid_open_answer", "answer opener conflicts with thinking");
     check(api_code(Json::array()) == "<no code>", "a non-object body is refused");
     Json body = raw();
     body.erase("apply_chat_template");

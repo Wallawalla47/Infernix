@@ -1,6 +1,7 @@
 #include "models/mistral5/program/program.h"
 
 #include "infernix/ops/sampling.h"
+#include "runtime/prefix_cache/block_hash.h"
 #include "runtime/prefix_cache/prefix_holds.h"
 
 #include <algorithm>
@@ -10,6 +11,23 @@ namespace infernix::models::mistral5 {
 namespace pc = runtime::prefix_cache;
 namespace {
 using Clock = std::chrono::steady_clock;
+
+std::vector<ablate::GateTurn> user_turns(const PreparedPromptData& data) {
+    std::vector<ablate::GateTurn> turns;
+    std::uint64_t hash = 0xcbf29ce484222325ULL;
+    std::size_t next = 0, image = 0;
+    for (const auto end : data.user_ends(data.token_ids.size())) {
+        while (next <= end) {
+            hash ^= static_cast<std::uint32_t>(data.token_ids[next++]);
+            hash *= 0x100000001b3ULL;
+        }
+        while (image < data.images.size() && data.images[image].first_token <= end) { ++image; }
+        auto key = hash ^ (std::uint64_t(end) * 0x9e3779b97f4a7c15ULL);
+        if (image) { key = (key ^ data.images[image - 1].cumulative_key) * 0x100000001b3ULL; }
+        turns.push_back({end, key});
+    }
+    return turns;
+}
 
 runtime::ExecutionTiming elapsed(Clock::time_point begin, std::uint64_t wait = 0) {
     runtime::ExecutionTiming time;
@@ -42,7 +60,16 @@ RequestBasePlan Program::plan_request(PreparedPrompt&& prompt, const runtime::Re
     const auto budget = std::min(capacity, options.requested_output_tokens);
     const auto reason = budget < options.requested_output_tokens ? FinishReason::ContextCapacity
                                                                  : FinishReason::OutputLimit;
-    return {std::move(data), options, {n, options.requested_output_tokens, budget, reason, false, false}};
+    ablate::RequestGate gate;
+    if (plan_.dynamic_ablation && data->gateable) {
+        gate = ablate::plan_request_gate(user_turns(*data), data->gate_thinking, *model_.gate, gate_table_);
+        if (gate.cut() && prefix_ && data->reusable && options.allow_prefix_reuse) {
+            data->block_extras = ablate::cut_extras(std::move(data->block_extras), n);
+            data->block_hashes = pc::block_lookup_hashes(data->token_ids, data->block_extras);
+        }
+    }
+    return {std::move(data), options, {n, options.requested_output_tokens, budget, reason, false, false},
+            std::move(gate)};
 }
 
 void Program::sync() {
@@ -123,6 +150,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     } else {
         next.prompt = base.limits.prompt_tokens;
         next.cache_at_admission = cache_stats_;
+        next.gate = base.gate;
         next.options = base.options;
         next.tokens = base.prompt->token_ids;
         if (!base.prompt->images.empty()) { next.media = base.prompt; }
@@ -140,6 +168,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     next.pages.reserve(pages);
     next.permit = std::move(*permit);
     reset_lane(id.value);
+    switch_cut(id.value, next.gate.cut());
     if (prefix_ && !resume && base.prompt->reusable && base.options.allow_prefix_reuse) {
         auto& p = next.prefix;
         p.identity = base.prompt;
@@ -159,6 +188,9 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
                 return a.position == b.position;
             });
             p.taps.erase(last, p.taps.end());
+        }
+        if (next.gate.cut()) {
+            std::erase_if(p.taps, [](const auto& tap) { return tap.position < pc::kBlockTokens; });
         }
         if (source.quote) {
             restore_prefix(next, id.value, source);
@@ -237,13 +269,63 @@ runtime::ResourceReservation Program::reserve_units(std::span<const ExecutionUni
     return {.reserved = true};
 }
 
+void Program::switch_cut(std::uint32_t slot, bool cut) {
+    if (plan_.dynamic_ablation) {
+        auto* flags = static_cast<std::uint8_t*>(plan_.cut_switch.bind(backing_).data);
+        CUDA_CHECK(cudaMemsetAsync(flags + slot, int(cut), 1, device_.stream));
+    }
+}
+
+bool Program::probe_gate(SequenceHandle s) {
+    auto& l = lane(s);
+    const auto& gate = *model_.gate;
+    const auto hidden = plan_.readout.bind(backing_);
+    for (std::size_t i = 0; i < gate.layers.size(); ++i) {
+        const auto row = hidden.slice(1, gate.layers[i], 1);
+        CUDA_CHECK(cudaMemcpyAsync(gate_rows_.data() + i * 3072, row.data, row.bytes(),
+                                   cudaMemcpyDeviceToHost, device_.stream));
+    }
+    sync();
+    const double score = ablate::gate_score(gate, gate_rows_.data(), 3072);
+    if (!ablate::record_gate_score(l.gate, score, gate, gate_table_)) {
+        expert_diagnostic(DiagnosticLevel::Warning, "Mistral 5 ablation gate ignored nonfinite features");
+    }
+    auto& p = l.prefix;
+    if (!l.gate.cut()) {
+        if (!l.gate.undecided()) {
+            std::erase_if(p.taps, [&](const auto& tap) { return tap.position < l.processed; });
+        }
+        return false;
+    }
+    if (route_columns_) { settle_experts(); }
+    // The undecided pass used private pages and published no
+    // snapshots. Reuse those allocations, overwriting every valid
+    // position. The first successor also replaces the draft carry.
+    reset_lane(s.lane);
+    switch_cut(s.lane, true);
+    l.projected = nullptr;
+    if (p.identity) {
+        p.cut_extras = ablate::cut_extras(p.identity->block_extras, l.prompt);
+        p.cut_hashes = pc::block_lookup_hashes(std::span<const TokenId>(l.tokens).first(l.prompt), p.cut_extras);
+        std::erase_if(p.taps, [](const auto& tap) { return tap.position < pc::kBlockTokens; });
+    }
+    l.processed = 0;
+    return true;
+}
+
 PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTiming*, runtime::TokenMaskProvider* masks) {
     const auto start = Clock::now();
     wait_ns_ = 0;
     auto& l = lane(s);
     if (pending_ || l.processed >= l.prompt) { throw std::logic_error("invalid Mistral 5 prefill frontier"); }
     auto n = std::min<std::uint32_t>(plan_.chunk, l.prompt - l.processed);
-    if (!l.prefix.taps.empty()) { n = std::min(n, l.prefix.taps.front().position - l.processed); }
+    const auto probe = l.gate.limit();
+    if (probe) {
+        if (*probe < l.processed) { throw std::logic_error("missed Mistral 5 gate probe"); }
+        n = std::min(n, *probe + 1 - l.processed);
+    } else if (!l.prefix.taps.empty()) {
+        n = std::min(n, l.prefix.taps.front().position - l.processed);
+    }
     PrefillProgress result;
     result.summary.prompt_tokens = l.prompt;
     result.summary.reused_prompt_tokens = l.prefix.base;
@@ -253,13 +335,19 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
     const bool sample = result.complete && l.options.requested_output_tokens != 0;
     run({&s, 1}, n, false, sample);
     l.processed += n;
-    if (sample) {
+    if (probe) { l.gate.stock_tokens += n; }
+    if (l.gate.cut()) { l.gate.cut_tokens += n; }
+    const auto advanced = l.processed;
+    if (probe && *probe + 1 == advanced && probe_gate(s)) {
+        result.complete = false;
+        result.rewound_prompt_tokens = advanced;
+    } else if (sample) {
         if (!l.options.readout_tokens.empty()) { result.readout.emplace(); }
         result.pending.emplace(draw({&s, 1}, false, masks, result.readout ? &*result.readout : nullptr));
     } else {
         sync();
         if (route_columns_) { settle_experts(); }
-        if (!result.complete) { capture_prefix(l, s.lane); }
+        if (!result.complete && !l.gate.undecided()) { capture_prefix(l, s.lane); }
     }
     result.timing = elapsed(start, wait_ns_);
     l.timings.prefill_seconds += result.timing.elapsed_ns() * 1e-9;
@@ -463,6 +551,7 @@ FinishResult Program::finish(SequenceHandle s) noexcept {
     if (!valid(s)) { return result; }
     auto& l = lanes_[s.lane];
     result.status = runtime::ConsumeStatus::Consumed;
+    if (plan_.dynamic_ablation) { result.ablation_gate = ablate::gate_decision(l.gate, *model_.gate); }
     result.timings = l.timings;
     result.speculative = std::move(l.speculation);
     if (cache_) {
@@ -522,7 +611,7 @@ MemoryUsage Program::memory_usage() const noexcept {
     usage.device.cuda_graphs = graph_bytes_;
     usage.device.reserved = graph_allowance_ > graph_bytes_ ? graph_allowance_ - graph_bytes_ : 0;
     usage.device.weights = memory_summary().weights.capacity_bytes - usage.device.drafter;
-    usage.device.adapter = model_.lora.factors.bytes;
+    usage.device.adapter = model_.adapter_bytes();
     usage.device.kv = plan_.state.main.payload_bytes() + plan_.pages.region.bytes;
     if (plan_.state.draft) { usage.device.mtp_kv = plan_.state.draft->payload_bytes(); }
     usage.device.kv_used = plan_.state.main.payload_bytes() / physical.capacity.main_kv_pages *

@@ -77,6 +77,11 @@ struct PromptTools {
 
 struct PreparedPromptData {
     std::vector<TokenId> token_ids;
+    TokenId inst = -1, inst_end = -1;
+    bool gateable = false, gate_thinking = true;
+    // Control IDs occur only at actual message boundaries in v15.
+    // Stop at the scoring boundary even if the continuation has turns.
+    [[nodiscard]] std::vector<std::uint32_t> user_ends(std::size_t limit) const;
     std::shared_ptr<const PromptTools> tools; // null: nothing is callable
     std::vector<PromptImage> images;          // in prompt order
     // Prefix-cache lookup keys over token_ids (runtime/prefix_cache/block_hash.h), one per full block, and with images
@@ -152,6 +157,7 @@ public:
 
     // The encoded ids, which of them the model writes, and the images' spans in encoded order (tests and tools).
     struct Encoded {
+        Effort effort = Effort::High;
         std::vector<TokenId> ids;
         std::vector<std::uint8_t> generated;
         std::vector<ImageSpan> images;
