@@ -128,6 +128,17 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
             // Only the active rows and the current depth are packed,
             // without padding to the configured depth.
             plan.draft_ids = b.add_tensor(DType::I32, {plan.drafts * lanes}, 256, "proposal IDs");
+            const auto& paths = options.fast_path_candidates;
+            plan.sampled_drafts = std::find(paths.begin(), paths.end(), FastPath::SampledMtpDrafts) != paths.end();
+            if (plan.sampled_drafts) {
+                // One trailing column per row for the packed draw before
+                // scattering each step into a multi-lane verification.
+                const int ranks = ops::kSparseSpeculativeCandidates;
+                plan.draft_candidates = b.add_tensor(DType::I32, {ranks, outputs}, 256, "proposal support");
+                plan.draft_q = b.add_tensor(DType::FP32, {ranks, outputs}, 256, "proposal probabilities");
+                sample = std::max(sample, ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
+                    vocab, {}, 1, plan.drafts, 1, lanes));
+            }
             plan.carry = b.add_tensor(DType::BF16, {kWidth, lanes}, 256, "last verified trunk hidden");
             plan.previous = b.add_tensor(DType::BF16, {kWidth, columns}, 256, "history predecessor rows");
             plan.draft_hidden = b.add_tensor(DType::BF16, {kWidth, 2 * lanes}, 256, "proposal features");

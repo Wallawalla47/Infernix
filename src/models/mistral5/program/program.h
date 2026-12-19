@@ -57,6 +57,8 @@ struct ProgramLayout {
     LayoutRegion sample;
     TensorRegion draft_ids, carry, previous, embeddings, draft_hidden, winners, acceptance, counts_copy;
     TensorRegion confidence;
+    TensorRegion draft_candidates, draft_q;
+    bool sampled_drafts = false;
     float draft_min_p = 0.0F;
     TensorRegion image_cells;
     GdnReplayRecordLayout replay;

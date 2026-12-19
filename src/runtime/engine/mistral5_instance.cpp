@@ -23,6 +23,11 @@ namespace infernix::runtime {
 namespace m = models::mistral5;
 namespace {
 
+bool candidate(const EngineOptions& options, FastPath path) {
+    const auto& paths = options.fast_path_candidates;
+    return std::find(paths.begin(), paths.end(), path) != paths.end();
+}
+
 void check_outputs(const EngineOptions& o, const artifact::Reader& reader) {
     const auto same = [](const std::filesystem::path& a, const std::filesystem::path& b) {
         std::error_code error;
@@ -116,12 +121,18 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     if (o.expert_a4_activations && (o.lossless || !o.fast_paths || o.expert_a16_activations)) {
         throw std::invalid_argument("Mistral 5 --expert-a4-activations excludes lossless, reproducible and A16");
     }
-    const bool target_screen = !o.fast_path_candidates.empty();
-    if (target_screen && (o.fast_path_candidates.size() != 1 ||
-                          o.fast_path_candidates.front() != FastPath::ScreenedLmHead ||
-                          !o.fast_paths || !o.head_screens || scoring || o.lossless)) {
-        throw std::invalid_argument("Mistral 5 supports only --fast-path screened-lm-head for native generation "
-                                    "with head screens and fast paths enabled");
+    const bool target_screen = candidate(o, FastPath::ScreenedLmHead);
+    const bool sampled = candidate(o, FastPath::SampledMtpDrafts);
+    if (o.fast_path_candidates.size() != std::size_t(target_screen) + std::size_t(sampled) ||
+        ((target_screen || sampled) && (!o.fast_paths || scoring || o.lossless))) {
+        throw std::invalid_argument("Mistral 5 candidates require native generation with fast paths enabled. "
+                                    "Specify screened-lm-head or sampled-mtp-drafts at most once each");
+    }
+    if (target_screen && !o.head_screens) {
+        throw std::invalid_argument("Mistral 5 screened-lm-head requires head screens");
+    }
+    if (sampled && (!mtp || o.speculative.draft_min_p)) {
+        throw std::invalid_argument("Mistral 5 sampled-mtp-drafts requires MTP without --spec-min-p");
     }
     if (o.q8_weights || o.kv_window_cache ||
         !o.fast_path_exclusions.empty() ||
@@ -251,7 +262,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     }
     if (scoring) { o.enable_vision = false; }
     if (!mtp) { o.speculative = {}; }
-    o.fast_paths = target_screen || o.a8_activations || o.expert_a4_activations || o.expert_tail_skip != 0;
+    o.fast_paths = target_screen || sampled || o.a8_activations || o.expert_a4_activations || o.expert_tail_skip != 0;
     o.embedding_host = true;
     if (scoring || o.lossless) { o.use_cuda_graph = false; }
     return o;
@@ -278,7 +289,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
             .stream_experts = streamed, .draft = o.speculative.backend == SpeculativeBackend::Mtp,
             .indexed_head = o.speculative.proposal_head == ProposalHead::Optimized,
             .screen = o.head_screens && !o.speculative.draft_min_p,
-            .target_screen = !o.fast_path_candidates.empty()});
+            .target_screen = candidate(o, FastPath::ScreenedLmHead)});
         p.direct.host_reserve_bytes = o.ram_free_bytes;
         p.bf16_logits = o.logits_dtype == LogitsDtype::BF16;
         if (streamed) { p.expert_stripe = o.expert_stripe_path; }
@@ -582,6 +593,16 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     if (plan.bf16_logits) { summary.prefill_signature += "-bf16-logits"; }
     summary.fast_paths_disabled = !o.fast_paths;
     summary.request_invariant = !o.expert_a4_activations && o.expert_tail_skip == 0 && !plan.target_screen;
+    if (plan.draft && !o.speculative.draft_min_p) {
+        summary.fast_paths_applicable.emplace_back("sampled-mtp-drafts");
+    }
+    if (candidate(o, FastPath::SampledMtpDrafts)) {
+        summary.request_invariant = false;
+        summary.fast_paths.emplace_back("sampled-mtp-drafts");
+        summary.prefill_signature += "-sampled-mtp";
+        publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5 sampled-mtp-drafts candidate with four-rank rejection sampling");
+    }
     if (!o.lossless && o.head_screens && o.purpose == EnginePurpose::Generation &&
         reader.directory().bindings.contains("screen/output_head")) {
         summary.fast_paths_applicable.emplace_back("screened-lm-head");

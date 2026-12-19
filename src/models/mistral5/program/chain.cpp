@@ -9,6 +9,7 @@
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/vocabulary_filter.h"
 #include "infernix/ops/speculative_round.h"
+#include "infernix/ops/top_logprobs.h"
 
 #include <stdexcept>
 
@@ -112,7 +113,41 @@ int Program::propose(const SparseMqaCall& target) {
         // verifier consumes all proposals of row b contiguously.
         const bool strided = batch > 1 && drafts > 1;
         token = strided ? winners.slice(0, 0, batch) : offered.slice(0, i, batch);
-        if (screened) {
+        if (plan_.sampled_drafts) {
+            // The verification tile has at least twice as many columns
+            // as this step. Pack both top-four outputs beyond its head.
+            constexpr int ranks = 4, support = ops::kSparseSpeculativeCandidates;
+            auto* tail = static_cast<float*>(logits.data) + vocab * batch;
+            Tensor best(tail, DType::I32, {ranks, batch});
+            Tensor scores(tail + ranks * batch, DType::FP32, {ranks, batch});
+            Tensor unused;
+            if (screened) {
+                WorkspaceArena work(plan_.sample.bind(backing_));
+                ops::screened_head_top(hidden, indexed->weight, *indexed->screen, rows, {}, best, scores,
+                                       {}, unused, work, stream);
+            } else {
+                ops::top_logprobs(proposal, rows, best, scores, stream);
+            }
+            const auto ids_by_row = plan_.draft_candidates.bind(backing_);
+            const auto probabilities = plan_.draft_q.bind(backing_);
+            const int offset = strided ? batch * drafts : i;
+            auto candidates = ids_by_row.slice(1, offset, batch);
+            auto q = probabilities.slice(1, offset, batch);
+            const auto* configs = static_cast<const ops::SamplingConfig*>(plan_.configs.bind(backing_).data);
+            const auto* mapping = indexed ? static_cast<const std::int32_t*>(indexed->ids.data) : nullptr;
+            ops::speculative_sample_sparse_drafts(best, scores, mapping, configs, location, i, token,
+                                                  candidates, q, unused, stream);
+            if (strided) {
+                // Each packed column is 16 words. Preserve its complete
+                // normalized law at the same (lane, depth) as its draw.
+                constexpr auto bytes = support * sizeof(int);
+                for (const auto& plane : {ids_by_row, probabilities}) {
+                    CUDA_CHECK(cudaMemcpy2DAsync(plane.slice(1, i, 1).data, drafts * bytes,
+                                                 plane.slice(1, offset, batch).data, bytes, bytes, batch,
+                                                 cudaMemcpyDeviceToDevice, stream));
+                }
+            }
+        } else if (screened) {
             // Reuse the unused target logit tile for the two scratch
             // outputs. Screen probabilities never gate a proposal.
             Tensor best(logits.data, DType::I32, {1, batch});
@@ -185,7 +220,7 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts
         cfg.top_p = s.top_p;
         cfg.min_p = s.min_p;
         cfg.seed = s.seed;
-        cfg.gumbel_max = true;
+        cfg.gumbel_max = !plan_.sampled_drafts;
         cfg.frequency_penalty = s.frequency_penalty;
         cfg.presence_penalty = s.presence_penalty;
         cfg.nonfinite = static_cast<int*>(faults.data) + b;
@@ -207,6 +242,15 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts
         need_argmax |= cfg.temperature <= 0 && !cfg.token_counts && cfg.reasoning_close < 0;
     }
     auto* configs = static_cast<ops::SamplingConfig*>(plan_.configs.bind(backing_).data);
+    if (plan_.sampled_drafts) {
+        // A full-vocabulary target uses its own Gumbel winners below.
+        // Propose greedily there, including in mixed compact batches.
+        auto proposal = sampling;
+        for (int b = 0; b < batch; ++b) {
+            if (!proposal[b].top_k) { proposal[b].temperature = 0; }
+        }
+        upload_pinned(configs, proposal.data(), sizeof(proposal[0]) * batch, stream);
+    }
     CUDA_CHECK(cudaMemsetAsync(faults.data, 0, faults.bytes(), stream));
     const auto data = plan_.acceptance.bind(backing_);
     upload_pinned(data.data, params.data(), 3 * batch * sizeof(int), stream);
@@ -275,9 +319,20 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts
         cfg.nonfinite = static_cast<int*>(faults.data) + b;
     }
     upload_pinned(configs, sampling.data(), sizeof(sampling[0]) * batch, stream);
-    ops::speculative_accept_greedy_drafts(winners.view({width, batch}), logits.view({vocab, width, batch}),
-                                          offered.view({drafts, batch}), extents, lengths, anchors, out, licensed,
-                                          accepted, vocab, configs, work, stream);
+    if (plan_.sampled_drafts) {
+        const auto laws = [&](const TensorRegion& region) {
+            return region.bind(backing_).slice(1, 0, batch * drafts)
+                .view({ops::kSparseSpeculativeCandidates, drafts, batch});
+        };
+        ops::speculative_accept_sparse_drafts(winners.view({width, batch}), logits.view({vocab, width, batch}),
+                                              offered.view({drafts, batch}), laws(plan_.draft_candidates),
+                                              laws(plan_.draft_q), extents, lengths, anchors, out, licensed,
+                                              accepted, vocab, configs, {}, work, stream);
+    } else {
+        ops::speculative_accept_greedy_drafts(winners.view({width, batch}), logits.view({vocab, width, batch}),
+                                              offered.view({drafts, batch}), extents, lengths, anchors, out, licensed,
+                                              accepted, vocab, configs, work, stream);
+    }
     PendingBatch result;
     CUDA_CHECK(cudaMemcpyAsync(result.tokens_.data(), out.data, out.bytes(), cudaMemcpyDeviceToHost, stream));
     CUDA_CHECK(cudaMemcpyAsync(result.licensed_.data(), licensed.data, licensed.bytes(), cudaMemcpyDeviceToHost, stream));

@@ -458,6 +458,114 @@ void target_trial(const char* path, Mistral5Weights weights) {
     }
 }
 
+// Rejection sampling changes seeded text. Check each draw against
+// the full target on the actual published history, including after
+// another lane shortens a round or leaves the compact batch.
+void sampled_trial(const char* path) {
+    EngineOptions o;
+    o.artifact_path = path;
+    o.mistral5_weights = Mistral5Weights::Served;
+    o.max_context = 192;
+    o.prefill_chunk = 128;
+    o.expert_state_off = true;
+    o.kv_cache = KvCacheStorage::Int8Group64;
+    o.kv_capacity = KvCapacityPolicy::automatic();
+    o.context_cache.enabled = false;
+    o.fast_paths = true;
+    std::vector<Trial> trials;
+    {
+        Engine plain(o);
+        const auto prompt = plain.tokenize_text("There are six ships in the harbor, and each has a flag. ");
+        for (int i = 0; i < 8; ++i) {
+            Trial t;
+            for (int j = 0; j < (i ? 12 + i : 62); ++j) { t.input.push_back(prompt[j % prompt.size()]); }
+            t.request.output.raw = true;
+            t.request.stop.include_model_defaults = false;
+            auto& e = t.request.execution;
+            e.requested_output_tokens = 17 + i;
+            e.sampling.temperature = i == 1 ? 0.0F : 0.9F;
+            e.sampling.seed = 131 + i;
+            e.sampling.top_k = i == 2 ? 0 : 9;
+            e.sampling.top_p = 1.0F;
+            e.sampling.min_p = i == 2 ? .005F : 0.0F;
+            if (i % 2) {
+                e.sampling.frequency_penalty = .25F;
+                e.sampling.presence_penalty = .625F;
+            }
+            t.plain = plain.generate(plain.prepare_tokens(t.input), t.request).generated_token_ids;
+            check(t.plain.size() == e.requested_output_tokens, "sampled control length");
+            trials.push_back(std::move(t));
+        }
+    }
+    o.speculative.backend = SpeculativeBackend::Mtp;
+    o.speculative.draft_tokens = 2;
+    o.fast_path_candidates = {FastPath::SampledMtpDrafts};
+    for (int i = 0; i < 4; ++i) {
+        auto bad = o;
+        if (i == 0) { bad.speculative = {}; }
+        if (i == 1) { bad.speculative.draft_min_p = .65F; }
+        if (i == 2) { bad.fast_paths = false; }
+        if (i == 3) { bad.fast_path_candidates.push_back(FastPath::SampledMtpDrafts); }
+        try { (void)Engine::plan(bad); }
+        catch (const std::invalid_argument&) { continue; }
+        throw std::runtime_error("incompatible sampled route accepted");
+    }
+
+    for (int mode = 0; mode < 3; ++mode) {
+        o.speculative.proposal_head = mode == 0 ? ProposalHead::Full : ProposalHead::Optimized;
+        o.head_screens = mode == 2;
+        o.use_cuda_graph = mode != 1;
+        o.max_concurrency = mode == 2 ? 8 : 1;
+        Engine engine(o);
+        const auto& report = engine.load_summary();
+        check(report.fast_paths == std::vector<std::string>{"sampled-mtp-drafts"} &&
+              report.draft_head_screen == o.head_screens && !report.request_invariant, "sampled path selection");
+        std::vector<GenerationHandle> handles;
+        for (const auto& t : trials) { handles.push_back(engine.submit(engine.prepare_tokens(t.input), t.request)); }
+        unsigned long long accepted = 0, drafted = 0;
+        int changed = 0;
+        for (int i = 0; i < 8; ++i) {
+            const auto result = handles[i].wait();
+            const auto& t = trials[i];
+            const auto& ids = result.generated_token_ids;
+            check(ids.size() == t.plain.size() && ids.front() == t.plain.front(), "sampled prefill or length");
+            if (i == 1 || i == 2) {
+                check(ids == t.plain, "greedy or unbounded fallback changed");
+                continue;
+            }
+            accepted += result.speculative.accepted_tokens;
+            drafted += result.speculative.drafted_tokens;
+            changed += ids != t.plain;
+            auto forced = t.request;
+            forced.execution.sampling.temperature = 0.0F;
+            forced.execution.constraint.capture_logits = true;
+            for (auto id : ids) { forced.execution.constraint.steps.push_back({id}); }
+            const auto replay = engine.generate(engine.prepare_tokens(t.input), forced);
+            check(replay.generated_token_ids == ids && replay.constrained_draws.size() == ids.size(), "sampled replay");
+            std::vector<int> counts(262144);
+            for (std::size_t j = 0; j < ids.size(); ++j) {
+                const auto& logits = replay.constrained_draws[j].logits;
+                check(logits.size() == counts.size(), "sampled target vocabulary");
+                const auto score = [&](int id) {
+                    const int n = counts[id];
+                    return double(logits[id]) - ((i % 2 && n) ? .625 + .25 * n : 0.0);
+                };
+                const double chosen = score(ids[j]);
+                int better = 0;
+                for (int id = 0; id < 262144; ++id) {
+                    const double value = score(id);
+                    better += value > chosen || (value == chosen && id < ids[j]);
+                }
+                check(std::isfinite(chosen) && better < 9, "sampled outside target support");
+                ++counts[ids[j]];
+            }
+        }
+        std::printf("sampled MTP head %d accepted %llu/%llu, changed %d/6\n", mode, accepted, drafted, changed);
+        check(accepted && accepted < drafted && changed, "sampled branch coverage");
+        if (mode == 2) { check(engine.runtime_stats().execution.decode_by_batch[7].count, "missing compact C8"); }
+    }
+}
+
 void test(const char* path, bool indexed_test) {
     EngineOptions opts;
     opts.artifact_path = path;
@@ -652,10 +760,15 @@ void test(const char* path, bool indexed_test) {
 
 int main(int argc, char** argv) {
     const bool target = argc == 2 && std::string_view(argv[1]) == "--target";
-    const bool indexed = target || (argc == 2 && std::string_view(argv[1]) == "--indexed");
+    const bool sampled = argc == 2 && std::string_view(argv[1]) == "--sampled";
+    const bool indexed = target || sampled || (argc == 2 && std::string_view(argv[1]) == "--indexed");
     const auto* path = std::getenv(indexed ? "INFERNIX_TEST_MISTRAL5_INDEXED" : "INFERNIX_TEST_MISTRAL5_FULL");
     if (!path || !*path) { return 77; }
     try {
+        if (sampled) {
+            sampled_trial(path);
+            return 0;
+        }
         if (target) {
             target_trial(path, Mistral5Weights::Served);
             target_trial(path, Mistral5Weights::Default);
