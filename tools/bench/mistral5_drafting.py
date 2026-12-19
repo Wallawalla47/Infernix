@@ -7,6 +7,9 @@ then the same requests repeat without prefix reuse. No staging of weights.
 --compare-seed pairs cold and calibrated starts with graphs. Each seeded
 start gets a new sidecar path, so no earlier request can train its seed.
 --compare-layout pairs full and exclusive expert RAM with fresh calibrated starts.
+--seeded uses a fresh calibrated start at every depth.
+--weights selects one weight set for all pairs. Omit for the engine's selection.
+--spec-min-p uses the same confidence cut at every positive depth.
 """
 from __future__ import annotations
 
@@ -54,7 +57,8 @@ def generate(model, prompt, sampled):
         client.close()
 
 
-def measure(serve, artifact, folder, depth, *, eager=False, seeded=False, sampled=False, layout=None):
+def measure(serve, artifact, folder, depth, *, eager=False, seeded=False, sampled=False, layout=None,
+            weights=None, spec_min_p=None):
     arm = f"{layout}-" if layout else "seed-" if seeded else "eager-" if eager else ""
     prefix = folder / f"{arm}k{depth}"
     log = prefix.with_suffix(".jsonl")
@@ -62,9 +66,13 @@ def measure(serve, artifact, folder, depth, *, eager=False, seeded=False, sample
     if seeded and state.exists():
         raise ValueError("calibrated run needs a fresh sidecar path")
     options = ["--max-context", "1024", "--kv-capacity", "auto", "--max-concurrency", "1",
-               "--kv-dtype", "int8", "--weights", "default", "--no-prefix-reuse",
+               "--kv-dtype", "int8", "--no-prefix-reuse",
                "--default-thinking-budget", "5", "--prefill-chunk", "512",
                "--expert-state", str(state) if seeded else "off"]
+    if weights:
+        options.extend(["--weights", weights])
+    if depth and spec_min_p is not None:
+        options.extend(["--spec-min-p", str(spec_min_p)])
     if layout:
         options.extend(["--expert-ram-layout", layout])
     if not sampled:
@@ -81,7 +89,8 @@ def measure(serve, artifact, folder, depth, *, eager=False, seeded=False, sample
         for phase in ("first", "repeat"):
             for name, prompt in prompts():
                 timings, elapsed = generate(artifact.stem, prompt, sampled)
-                rows.append(dict(phase=phase, name=name, timings=timings, wall=elapsed, ready=ready))
+                rows.append(dict(phase=phase, name=name, timings=timings, wall=elapsed, ready=ready,
+                                 weights=weights or "auto", spec_min_p=spec_min_p if depth else None))
     observed = server_log.read_text(encoding="utf-8", errors="replace")
     if layout and (layout == "exclusive") != ("Mistral 5 SSD expert tier" in observed):
         raise ValueError("layout comparison requires a full pinned control and an exclusive tier")
@@ -91,6 +100,8 @@ def measure(serve, artifact, folder, depth, *, eager=False, seeded=False, sample
         records = [r for r in map(json.loads, f) if "result" in r]
     for row, record in zip(rows, records, strict=True):
         t, result, spec = row["timings"], record["result"], record["speculative"]
+        if depth and (spec["backend"] != "mtp" or spec["draft_window"] != depth):
+            raise ValueError("requested MTP configuration was not active")
         ids = result["generated_token_ids"]
         if (t["cache_n"] or len(ids) != t["predicted_n"] or len(ids) < 2 or
                 t["prompt_n"] != result["prompt_tokens"] or
@@ -101,7 +112,7 @@ def measure(serve, artifact, folder, depth, *, eager=False, seeded=False, sample
             raise ValueError("invalid server prefill or first-token duration")
         row.update(ids=ids, finish=result["finish_reason"], accepted=spec["accepted_tokens"],
                    drafted=spec["drafted_tokens"], prefill=times["prefill"], ttft=times["ttft"])
-    if bool(depth) != any(r["drafted"] for r in rows):
+    if (not depth or not spec_min_p) and bool(depth) != any(r["drafted"] for r in rows):
         raise ValueError("unexpected drafting activity")
     prefix.with_suffix(".json").write_text(json.dumps(rows, indent=2), encoding="utf-8")
     return rows
@@ -143,9 +154,14 @@ def main():
     mode.add_argument("--compare-graphs", action="store_true")
     mode.add_argument("--compare-seed", action="store_true")
     mode.add_argument("--compare-layout", action="store_true")
+    mode.add_argument("--seeded", action="store_true")
+    parser.add_argument("--weights", choices=("default", "served", "exact"))
+    parser.add_argument("--spec-min-p", type=float)
     parser.add_argument("--sample", action="store_true", help="use the model's own sampling preset with seed 9017")
     parser.add_argument("--max-depth", type=int, choices=range(1, 8), default=3)
     args = parser.parse_args()
+    if args.spec_min_p is not None and not 0 <= args.spec_min_p <= 1:
+        parser.error("--spec-min-p must be between 0 and 1")
     folder = args.out.resolve()
     folder.mkdir(parents=True)
     plain = {}
@@ -154,10 +170,11 @@ def main():
         paired = args.compare_graphs or args.compare_seed or args.compare_layout
         for variant in ((depth % 2 == 0, depth % 2 != 0) if paired else (False,)):
             eager = variant and args.compare_graphs
-            seeded = args.compare_layout or (variant and args.compare_seed)
+            seeded = args.seeded or args.compare_layout or (variant and args.compare_seed)
             layout = ("exclusive" if variant else "full") if args.compare_layout else None
             rows = measure(args.serve.resolve(strict=True), args.artifact.resolve(strict=True), folder, depth,
-                           eager=eager, seeded=seeded, sampled=args.sample, layout=layout)
+                           eager=eager, seeded=seeded, sampled=args.sample, layout=layout, weights=args.weights,
+                           spec_min_p=args.spec_min_p)
             arms[variant] = rows
             if not depth:
                 plain[variant] = rows
