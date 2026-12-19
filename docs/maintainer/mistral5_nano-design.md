@@ -4669,6 +4669,14 @@ the code before it the cases fail (an unregistered profile).
   Retain host rounding for reciprocals. Measure both speed
   and device workspace before selecting the path.
 
+- **Claimed (2026-12-19, Codex)** — §9.12 stage 2 measurements.
+  Add automatic MTP depth to the concurrency runner. Use the
+  deployed indexed head and verify the effective backend, depth
+  and head at startup. Preserve the fixed workload, seeds and
+  ordering. Keep the actual draft window in point reports and
+  serial records. Compare at one and eight lanes. Keep bounded
+  diagnostics separate from full-corpus makespan.
+
 - **Pre-upload format trial (Phase 6, before the Hugging Face upload).** The artifact is not finalised for upload until
   this trial has chosen the MTP block's formats.
   - **Candidates.**
