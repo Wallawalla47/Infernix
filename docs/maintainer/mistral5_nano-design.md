@@ -813,6 +813,31 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
     retained the MTP digests. Links and `git diff --cached --check`
     passed. Full-size verification and inference still pending.
 
+- **Built (2026-12-19, Codex)** — Full-size `5ec26b9ac`
+  rebuild on Windows, i9-13900K, Python 3.11.15 with CUDA
+  hidden and six CPU threads. `python -B -m tools.convert --model
+  <checkpoint> --recipe mistral5_nano --components text,mtp,vision
+  --device cpu --proposal --ranking tekken-rank-1/ranking.train.counts.i64
+  --proposal-rows 131072 --rebuild-heads <full> --out
+  nano-indexed-1.infernix` passed including kept-object readback.
+  The 128.69 s in the report excludes final digest verification,
+  elapsed command 223 s. Two new objects, 214433792 B total
+  (Q4 G64 proposal + INT32 map). Total across both parts
+  62568420608 B. Existing target and MTP bytes retained, no
+  screens in this trial. Training counts and overlap exclusions
+  in §9.12. No mutation of either artifact.
+  - Same environment `python -B -m tools.convert.verify_mistral5
+    --model <checkpoint> --artifact nano-indexed-1.infernix
+    --report nano-indexed-1-verification.json` passed in 264.7 s.
+    All 131072 mapped rows exact on Q4 codes and FP16 scales,
+    1346 direct tensors, 28 MXFP4 banks, 1035 MTP matrices,
+    104 stored MXFP8 scale planes, 218 Q8 Uses, 322 as stored
+    and 1038 A16 drafter Uses. No checkpoint tensors unconverted.
+    Worst relative draft errors Q8 .0088, Q2 .366. Encoding
+    revision remains null as in the original legacy MTP payload.
+    No inference claim. Local links, tables and
+    `git diff --cached --check` passed.
+
 - **Built (2026-12-18, Codex)** — `9e611be8d`, `tools/convert/verify_mistral5.py`
   and `tests/convert/test_mistral5_convert.py`. The independent checker reads
   one padded record at a time across artifact parts. It compares the four source
