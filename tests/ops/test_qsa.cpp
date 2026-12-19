@@ -1169,21 +1169,25 @@ struct TokenSelection {
             }
             t::cuda_check(cudaStreamDestroy(stream), "MQA stream destroy");
             expect(t::from_device<std::uint16_t>(out.data, out.numel()) == expected, "MQA replay bits");
-            if (n == 16) {
-                const int last = n - 1;
-                batch.table_rows = Tensor(static_cast<int*>(batch.table_rows.data) + batch.batch - 1, DType::I32, {1});
-                batch.positions = Tensor(static_cast<int*>(batch.positions.data) + last, DType::I32, {1});
-                batch.width = batch.batch = 1;
+        }
+        // INT8 takes one schedule at every width. The others change theirs beyond 16 columns. VQ calls need their own K and V.
+        if (!append && (n == 16 || (n > 1 && layer.kv.storage == KvCacheStorage::Int8Group64))) {
+            const auto expected = t::from_device<std::uint16_t>(out.data, out.numel());
+            for (const int column : {0, n / 2, n - 1}) {
+                auto alone = batch;
+                alone.table_rows = Tensor(static_cast<int*>(batch.table_rows.data) + column / batch.width, DType::I32, {1});
+                alone.positions = Tensor(static_cast<int*>(batch.positions.data) + column, DType::I32, {1});
+                alone.width = alone.batch = 1;
                 DeviceBuffer single(kD * 16 * 2);
                 Tensor one(single.p, DType::BF16, {kD, 16, 1});
-                ops::qsa_mqa_attention(Tensor(static_cast<std::uint16_t*>(dq.p) + last * 16 * kD, DType::BF16, {kD, 16, 1}),
-                                       Tensor(static_cast<int*>(di.p) + last * kBudget, DType::I32, {kBudget, 1}),
-                                       Tensor(static_cast<int*>(dc.p) + last, DType::I32, {1}),
-                                       layer, batch, workspace.data(), bytes, one, nullptr);
+                ops::qsa_mqa_attention(Tensor(static_cast<std::uint16_t*>(dq.p) + column * 16 * kD, DType::BF16, {kD, 16, 1}),
+                                       Tensor(static_cast<int*>(di.p) + column * kBudget, DType::I32, {kBudget, 1}),
+                                       Tensor(static_cast<int*>(dc.p) + column, DType::I32, {1}),
+                                       layer, alone, workspace.data(), bytes, one, nullptr);
                 synchronize("MQA single");
                 const auto actual = download<std::uint16_t>(single, kD * 16);
-                expect(std::equal(actual.begin(), actual.end(), expected.begin() + last * kD * 16),
-                       "MQA single and batched bits");
+                expect(std::equal(actual.begin(), actual.end(), expected.begin() + column * kD * 16),
+                       "MQA single and batched bits, column " + std::to_string(column) + " of " + std::to_string(n));
             }
         }
         expect(download<int>(di, ids.size()) == ids && download<int>(dc, counts.size()) == counts,

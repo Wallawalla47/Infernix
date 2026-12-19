@@ -195,8 +195,11 @@ void mixer(const SparseMqaOperands& p, int n, int context, KvCacheStorage storag
                 // The prompt MMA kernel rounds differently from the
                 // fixed-split verification kernel. Preserve the latter's
                 // reduction at every width on the column-invariant path.
+                // INT8 has one schedule for every width and needs no slices.
                 constexpr int tile = 16;
-                if (p.policy == ops::LinearPolicy::A16ColumnInvariant && n > tile && batch.batch > 1) {
+                const bool sliced = p.policy == ops::LinearPolicy::A16ColumnInvariant && n > tile &&
+                                    storage != KvCacheStorage::Int8Group64;
+                if (sliced && batch.batch > 1) {
                     // Compact verification must stay on the same
                     // reduction too. Slice only between whole rows.
                     // VQ appends inside attention. Rejected columns
@@ -222,7 +225,7 @@ void mixer(const SparseMqaOperands& p, int n, int context, KvCacheStorage storag
                                                counts.slice(0, start, count), layer, part, temp.data,
                                                bytes, dst, stream, vq ? &rows_kv : nullptr);
                     }
-                } else if (p.policy == ops::LinearPolicy::A16ColumnInvariant && n > tile) {
+                } else if (sliced) {
                     for (int first = 0; first < n; first += tile) {
                         auto part = batch;
                         part.width = std::min(tile, n - first);

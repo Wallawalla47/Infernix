@@ -23,6 +23,7 @@
 #include "ops/kv_cache/vq2_codec.cuh"
 #include "ops/qsa/page_spaces.cuh"
 #include "ops/qsa/blocked_mqa.cuh"
+#include "ops/qsa/int8_mqa.cuh"
 #include "ops/qsa/qsa_prompt.h"
 #include "ops/qsa/qsa_select.h"
 #include "ops/qsa/vq_window.cuh"
@@ -1425,7 +1426,12 @@ void attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& layer,
     // QSA uses exact groups of 12 and 8 or the bounded instance.
     const auto launch_storage = [&]<KvCacheStorage Storage>() {
         if (geometry.ratio == 1) {
-            launch.template operator()<Storage, 16, true, 1>();
+            // INT8 has its own kernel (int8_mqa_attention).
+            if constexpr (Storage == KvCacheStorage::Int8Group64) {
+                throw std::logic_error("INT8 MQA on the scalar kernel");
+            } else {
+                launch.template operator()<Storage, 16, true, 1>();
+            }
         } else if (geometry.heads / geometry.kv_heads == 12) {
             launch_stages.template operator()<Storage, 12, true>();
         } else if (geometry.heads / geometry.kv_heads == 8) {
@@ -1489,8 +1495,15 @@ void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& lay
               out, stream, append, unpack, nullptr, nullptr);
 }
 
+// Split partials of one MQA column: 32 splits of 16 heads, each 256 sums with their maximum and mass.
+constexpr std::size_t kMqaPartialBytes =
+    sizeof(float) * detail::kBlockedSplits * kMqa.heads * (kHeadDim + 2);
+// Columns whose partials an INT8 call holds at once.
+constexpr int kInt8MqaColumns = 64;
+
 std::size_t qsa_mqa_workspace_bytes(std::int32_t max_columns, KvCacheStorage storage) {
     require(max_columns > 0, "MQA requires positive columns");
+    if (storage == KvCacheStorage::Int8Group64) { return kMqaPartialBytes * std::min(max_columns, kInt8MqaColumns); }
     // Only decode needs partials and only wide VQ prompts need staging.
     std::size_t narrow = 0, wide = 0;
     (void)carve(nullptr, kMqa, std::min(max_columns, kMqaDecodeColumns), 0, false, narrow);
@@ -1518,8 +1531,38 @@ static void require_mqa(const Tensor& q, const Tensor& selected, const Tensor& c
 
 std::size_t qsa_mqa_fp8_workspace_bytes(std::int32_t max_columns) {
     require(max_columns > 0, "MQA requires positive columns");
-    return sizeof(float) * std::min(max_columns, detail::kBlockedBatch) * detail::kBlockedSplits *
-           kMqa.heads * (kHeadDim + 2);
+    return kMqaPartialBytes * std::min(max_columns, detail::kBlockedBatch);
+}
+
+// Every width takes the same splits and merge, so a column's bits are its own. The partials of as many columns
+// as the workspace holds (at least qsa_mqa_workspace_bytes) are produced and merged at a time.
+static void int8_mqa_attention(const Tensor& q, const Tensor& selected, const Tensor& counts, const PagedKVLayerView& kv,
+                               const QsaBatch& batch, void* workspace, std::size_t workspace_bytes, Tensor& out,
+                               cudaStream_t stream) {
+    const int columns = q.ne[2];
+    require_batch(batch, columns, false);
+    require(contiguous(q, DType::BF16) && q.ne[0] == kHeadDim && q.ne[1] == kMqa.heads &&
+                contiguous(out, DType::BF16) && out.ne[0] == kHeadDim && out.ne[1] == kMqa.heads &&
+                out.ne[2] == columns && kv.num_kv_heads == 1 && kv.head_dim == kHeadDim,
+            "invalid INT8 MQA operands");
+    require(workspace && workspace_bytes >= qsa_mqa_workspace_bytes(columns, KvCacheStorage::Int8Group64),
+            "short INT8 MQA workspace");
+    const auto plane = [](const Tensor& t) { return static_cast<const unsigned char*>(t.data); };
+    const detail::Int8Planes planes{plane(kv.k_pages), plane(kv.v_pages), plane(kv.k_scale_pages), plane(kv.v_scale_pages)};
+    const int room = static_cast<int>(std::min<std::size_t>(workspace_bytes / kMqaPartialBytes, columns));
+    for (int first = 0; first < columns; first += room) {
+        const int n = std::min(columns - first, room);
+        CUDA_CHECK(pdl::launch_consumer(
+            {dim3(detail::kBlockedSplits, n), dim3(256), 0, stream}, detail::int8_mqa_kernel,
+            static_cast<const unsigned*>(q.data), planes, static_cast<const int*>(batch.block_tables.data),
+            batch.block_tables.ne[0], static_cast<const int*>(batch.table_rows.data),
+            static_cast<const int*>(batch.positions.data), batch.width, static_cast<const int*>(selected.data),
+            static_cast<const int*>(counts.data), first, static_cast<float*>(workspace)));
+        CUDA_CHECK(pdl::launch_consumer(
+            {dim3(kMqa.heads, n), dim3(kHeadDim), 0, stream}, merge_kernel, static_cast<const float*>(workspace),
+            kMqa.heads, detail::kBlockedSplits,
+            static_cast<bf16*>(out.data) + static_cast<std::size_t>(first) * kMqa.heads * kHeadDim));
+    }
 }
 
 void qsa_mqa_fp8_attention(const Tensor& q, const Tensor& selected, const Tensor& counts,
@@ -1571,6 +1614,11 @@ void qsa_mqa_attention(const Tensor& q, const Tensor& selected, const Tensor& co
     };
     require(pages > 0 && valid(layout.key, kv.k_pages, kv.k_scale_pages) &&
                 valid(layout.value, kv.v_pages, kv.v_scale_pages), "invalid MQA KV planes");
+    if (kv.storage == KvCacheStorage::Int8Group64) {
+        require(append == nullptr, "INT8 MQA reads rows its caller has appended");
+        int8_mqa_attention(q, selected, counts, kv, batch, workspace, workspace_bytes, out, stream);
+        return;
+    }
     attention(q, {}, layer, batch, kMqa, 1.0F / 16.0F, 0, workspace, workspace_bytes, out, stream,
               append, nullptr, static_cast<const std::int32_t*>(selected.data),
               static_cast<const std::int32_t*>(counts.data));

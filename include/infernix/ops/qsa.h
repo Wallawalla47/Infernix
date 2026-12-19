@@ -278,8 +278,10 @@ void qsa_attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& lay
 /// Same paged formats, append and window rules as qsa_attention, with unrotated
 /// input K. Tensors contiguous, naturally aligned, q and KV planes 16-byte aligned.
 /// Output, inputs and 256-byte aligned workspace disjoint. Capacity covers all
-/// calls through max_columns. Decode/verify through 16 columns use fixed FP32
-/// splits. Wider calls use the tensor-core prompt reduction.
+/// calls through max_columns. INT8 uses one tensor-core schedule of 32 fixed
+/// splits at every width, so a column's bits do not depend on its call. The other
+/// formats use fixed FP32 splits through 16 columns and the tensor-core prompt
+/// reduction beyond. More workspace than required only widens INT8's launches.
 [[nodiscard]] std::size_t qsa_mqa_workspace_bytes(std::int32_t max_columns, KvCacheStorage storage);
 
 void qsa_mqa_attention(const Tensor& q, const Tensor& selected, const Tensor& counts,

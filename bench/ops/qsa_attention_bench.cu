@@ -64,6 +64,8 @@ struct Options {
     // Query heads (24: Qwen3.8-Flash-Next; 16: Qwen4-35B-A3B).
     int heads = 24;
     int kv_heads = 2;
+    // INT8 MQA: columns whose partials the workspace holds (0: the Op's own size).
+    std::vector<int> mqa_batch{0};
     // The prompt kernels timed per case at 8 heads a KV head, in order (-1 the default: the 8-head kernels where
     // they serve; 0 the per-column kernel; e.g. 0,-1,-1,0 for an in-process ABBA).
     std::vector<int> shared{-1};
@@ -150,6 +152,8 @@ Options parse_options(int argc, char** argv) {
             o.heads = std::atoi(value().data());
         } else if (arg == "--kv-heads") {
             o.kv_heads = std::atoi(value().data());
+        } else if (arg == "--mqa-batch") {
+            o.mqa_batch = ints(value());
         } else if (arg == "--shared") {
             o.shared = ints(value());
         } else if (arg == "--max-context") {
@@ -168,6 +172,7 @@ Options parse_options(int argc, char** argv) {
                         "[--unpack 0|1] [--digest 0|1] [--heads 24|16] [--kv-heads 2|1] [--shared -1,0] [--iq-mix 0..1]\n"
                         "  --heads 16 --kv-heads 1 times sparse MQA over precomputed token IDs, excluding selection\n"
                         "  --storage fp8-blocked alone times direct MQA on the 528-byte reference rows\n"
+                        "  --mqa-batch: columns whose INT8 MQA partials are held at once, timed in this order (0 the default)\n"
                         "  --shared: at 16 heads, the prompt kernels timed per case in this order (-1 the default, "
                         "the 8-head kernels; 0 the per-column kernel)\n"
                         "  --iq-mix: index-query overlap between columns (0 independent, 1 identical)\n"
@@ -188,6 +193,10 @@ Options parse_options(int argc, char** argv) {
     if (o.kv_heads == 1 && (o.select_only || o.warm || o.digest || o.bound || o.max_context || !o.unpack ||
                             o.iq_mix != 0 || o.prompt_v2 != std::vector<int>{-1} || o.shared != std::vector<int>{-1})) {
         throw std::invalid_argument("MQA accepts only storage, context, width, warmup and repeat controls");
+    }
+    if (o.mqa_batch != std::vector<int>{0} &&
+        (o.kv_heads != 1 || o.storages != std::vector<KvCacheStorage>{KvCacheStorage::Int8Group64})) {
+        throw std::invalid_argument("--mqa-batch needs --kv-heads 1 --storage int8");
     }
     return o;
 }
@@ -452,11 +461,19 @@ int main(int argc, char** argv) {
                     for (int width : options.widths) {
                         Case data(storage, width, context, false);
                         if (options.blocked) { data.prepare_blocked(); }
-                        const auto result = time(flush, stream, options.warmup, options.repeat,
-                                                 [&](cudaStream_t s) { data.attention(s); });
-                        std::printf("mqa %s context %d width %d workspace %zu bytes median_us %.2f\n",
-                                    options.blocked ? "fp8-blocked" : storage_name(storage), context, width,
-                                    data.workspace_bytes, result.median_us);
+                        for (const int held : options.mqa_batch) {
+                            if (held > 0) {
+                                data.workspace_bytes = std::max(ops::qsa_mqa_workspace_bytes(width, storage),
+                                                                held * ops::qsa_mqa_workspace_bytes(1, storage));
+                                data.workspace = DeviceBuffer(data.workspace_bytes);
+                            }
+                            const auto result = time(flush, stream, options.warmup, options.repeat,
+                                                     [&](cudaStream_t s) { data.attention(s); });
+                            std::printf("mqa %s context %d width %d workspace %zu bytes median_us %.2f\n",
+                                        options.blocked ? "fp8-blocked" : storage_name(storage), context, width,
+                                        data.workspace_bytes, result.median_us);
+                            std::fflush(stdout);
+                        }
                     }
                 }
             }

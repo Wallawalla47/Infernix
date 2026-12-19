@@ -3122,6 +3122,35 @@ the code before it the cases fail (an unregistered profile).
   columns against their batch, pooled INT8 unchanged, and prompt and drafted decode against the current build in both
   orders.
 
+- **Built (2026-12-19, Claude)** — INT8 sparse MQA on tensor cores, claim `e328ba74f`. Files
+  `src/ops/qsa/{int8_mqa.cuh,qsa.cu}`, `include/infernix/ops/qsa.h`, `src/models/mistral5/execution/sparse_mqa.cpp`,
+  `tests/ops/test_qsa.cpp`, `bench/ops/qsa_attention_bench.cu` (`--mqa-batch`). One CTA scores 16 heads x 64 positions
+  (49 KiB, two CTAs an SM). 32 fixed splits a column at every width, so INT8 no longer slices prompts into 16 columns.
+  Route bits change: INT8 output can differ from earlier builds. It stays request-invariant.
+  - Windows RTX 5090, MSVC, CUDA 13.4 Release. `infernix_ops_attention_test qsa --part mqa` passed against the FP64
+    oracle at all eight INT8 widths (worst max error .86 of its cap, L2 .00165–.00172), with columns 0, n/2 and n−1 alone
+    equal to their batch bit for bit at every INT8 width above 1. `qsa --part int8` (pooled INT8) passed. The first run
+    failed in VQ2 because the test's isolated-column check had lost its guard for VQ calls. Fixed in the test, no kernel
+    change. No fault was injected into the new kernel.
+  - `check_pdl_wait.py` on `qsa.cu.obj`: no load before its wait. No stack operations in the kernel's SASS.
+  - Served wide K1 test (4096, 8192 and 16384 chunks, equal logits and successors) passed.
+  - Op, cold L2, context 8192 / 131072, µs a call: width 1 13.4 / 15.5, 4 15.5 / 17.0, 8 19.6 / 21.1, 16 29.3 / 31.3, 256
+    300 / 310. A width of 4096 took 4770 µs with 64 columns of partials held, 4497 with 128 and 5035 with 256. 64 stays:
+    128 would save about 2 ms of a 4096-token prompt and take 32 MiB more scratch.
+  - Engine, old / new / new / old processes of three repetitions, K3, served, INT8, equal frames. Both new runs, medians
+    against the old ones:
+
+    | Case | TTFT | Decode tok/s | Total time |
+    | --- | --- | --- | --- |
+    | pp16384, chunk 16384 | −10.84% / −10.55% | – | – |
+    | pp4096, chunk 4096 | −2.99% / −2.64% | – | – |
+    | conv, 39 + 127 tokens | −20.37% / −20.46% | +6.73% / +6.45% | −6.79% / −7.98% |
+
+    Better in all 18 pairs. The smallest TTFT gain of a pair was 0.12% (conv, whose repetitions vary with the expert
+    cache). The new bits changed conv's route a little: 66 of 183 drafts accepted against 65 of 184, and 32,662 routed
+    records against 32,585. Not measured: other KV storages (unchanged code), more than one lane, and quality on the
+    evaluation windows. The accuracy evidence is the Op oracle only.
+
 - **Built (2026-12-18, Codex)** — direct FP8-blocked sparse MQA, claim
   `4621b899f`, implementation `2b5ef8bda`. Files `include/infernix/ops/qsa_mqa_fp8_cache.h`,
   `src/ops/qsa/{blocked_mqa.cuh,qsa.cu}`, `tests/ops/test_qsa_mqa_fp8_cache.cpp`,
