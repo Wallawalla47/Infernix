@@ -21,7 +21,6 @@ namespace {
 constexpr int kTop     = 2048;
 constexpr int kShard   = 8192;
 constexpr int kFan     = 16;
-constexpr int kGroup   = 16;
 constexpr int kThreads = 512;
 constexpr int kWarps   = kThreads / kWarpSize;
 constexpr int kMax     = 1 << 20;
@@ -285,10 +284,18 @@ Plan plan(int columns, int bound) {
     }
     const int shards   = (bound + kShard - 1) / kShard;
     const int partials = shards > kFan ? (shards + kFan - 1) / kFan : 0;
-    // A single shard writes the final IDs directly. No partial lists
-    // to reuse, so only the grid's Y dimension limits the group.
-    const int group    = std::min(columns, shards == 1 ? 65535 : kGroup);
-    const auto bytes   = shards == 1 ? 0 : sizeof(Winner) * kTop * group * (shards + partials);
+    // Keep the worst case at 16 queries x 136 lists at one million
+    // keys. Shorter contexts fit more independent queries per launch.
+    // Size for all lists up to the cap, including a possible unused
+    // remainder. Rounding the allocation down to a multiple of the
+    // live list count would break monotonic sizing at tighter bounds.
+    constexpr int max_shards = (kMax + kShard - 1) / kShard;
+    constexpr int max_lists = 16 * (max_shards + (max_shards + kFan - 1) / kFan);
+    if (shards == 1) { return {1, 0, std::min(columns, 65535), 0}; }
+    const int per_query = shards + partials;
+    const int group = std::min(columns, max_lists / per_query);
+    const auto bytes = sizeof(Winner) * kTop *
+                       std::min<std::size_t>(max_lists, std::size_t(columns) * per_query);
     return {shards, partials, group, bytes};
 }
 

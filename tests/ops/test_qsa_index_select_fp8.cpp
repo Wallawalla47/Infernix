@@ -370,6 +370,16 @@ Fixture wide_range() {
 INFERNIX_OP_TEST(qsa_index_select_fp8) {
     reject([] { (void)ops::qsa_index_select_fp8_scratch_bytes(0, 1); });
     reject([] { (void)ops::qsa_index_select_fp8_scratch_bytes(1, Max + 1); });
+    // A graph may use a tighter live bound than the one planned at
+    // startup. Crossing a shard boundary must never shrink the budget.
+    for (int columns : {1, 16, 17, 121, 1024, 1089, 16384}) {
+        std::size_t last = 0;
+        for (int bound = 8192; bound <= Max; bound += 8192) {
+            const auto bytes = ops::qsa_index_select_fp8_scratch_bytes(columns, bound);
+            if (bytes < last || bytes > (34U << 20)) { throw std::runtime_error("selection workspace envelope"); }
+            last = bytes;
+        }
+    }
     const Fixture varied(16453, 1, {16453, 8193, 16452, 2048, 2049, 8191, 8192, 16384});
     sensitivity(varied);
     if (t::cuda_unavailable()) { return 77; }
@@ -391,6 +401,19 @@ INFERNIX_OP_TEST(qsa_index_select_fp8) {
         run(Fixture(9200, columns, lengths), columns == 17);
     }
     run(Fixture(133121, 1, {133121, 131073, 132000, 8193, 2048, 1}), true);
+    // Cross the query-group seam on a full and a partial merge
+    // tree. Only rows near the seam need to score long histories.
+    for (const auto bound : {16384, 133121}) {
+        const int rows = bound == 16384 ? 274 : 30;
+        std::vector<int> lengths(rows * 4);
+        for (int row = 0; row < rows; ++row) {
+            std::iota(lengths.begin() + 4 * row, lengths.begin() + 4 * (row + 1),
+                      row >= rows - 3 ? bound - 3 : 2045);
+        }
+        const Fixture seam(bound, 4, lengths);
+        run(seam, true);
+        run(seam, true, true);
+    }
     run(rounding_edges(), false, true, {true, true, false, false});
     // The dot and the weighted product are exactly halfway. A move
     // upward wins the tie against key 2047. With the documented draw
