@@ -2412,6 +2412,12 @@ the code before it the cases fail (an unregistered profile).
     See §9.9 and §11 for the other test results. Performance effects
     measured jointly, no isolated speed claim.
 
+- **Claimed (2026-12-19, Codex)** — Group more sparse queries at
+  medium contexts within the 34 MiB cap. The 16K trace in §16.9
+  spends 766.85 ms on 8192 calls to `score_shards`. Preserve
+  the ordered IDs, the exact path, the one-shard case and the
+  workspace envelope for any tighter graph bound.
+
 - **Built (2026-12-18, Codex)** — WS2 paged FP8 scoring, shard selection and merge.
   Claim `4553d365f`, implementation `ddde72560`. Files `include/infernix/ops/qsa_index_select_fp8.h`,
   `src/ops/qsa/qsa_index_select_fp8.cu`, `src/ops/qsa/sources.cmake`,
