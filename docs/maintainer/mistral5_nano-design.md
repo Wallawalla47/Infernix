@@ -79,11 +79,9 @@ are in `$study`, including `infernix-k3-pp*-combined-*.json` and
 
 **Next work, in order.**
 
-1. Close the last run's verification gap. The build, Op checks, benchmark
-   JSON and trace are confirmed. The session ended before collecting
-   the final graph test's exit status. Rerun the §11 commands below.
-   Check served wide K0/K1 at matched cache capacity as well. Keep the
-   4K regression visible. The combined results and unresolved attribution
+1. Closed 2026-12-19 (Claude, §11): the final graph test and the served
+   wide K0/K1 checks passed on the handed-over build. Keep the 4K
+   regression visible. The combined results and unresolved attribution
    are in §11.
 2. Continue the Basalt-inspired speed work. Run the real-weight P12
    sweep (§9.9), then the disabled L2 trial (§16.9). Compare the
@@ -6486,6 +6484,38 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 11. Decode pipeline and prefill
 
+- **Claimed (2026-12-19, Claude)** — Put the scratch of prompt calls
+  wider than 128 columns on loan from the expert cache, so a wide
+  chunk no longer costs frames outside its own calls. Let prompts of
+  every lane count and KV storage use the double-buffered staging.
+  Measure 128, 4096 and lent 4096 on short and long prompts at K3,
+  and two BF16 lanes, before changing the automatic chunk.
+
+- **Built (2026-12-19, Claude)** — Checks of the handed-over build, no
+  code change. Windows RTX 5090, binaries of `4e16b782d`, artifact
+  `nano-screens-2`, one process at a time. The commands below ran
+  to completion. The K3 graph test with the verification fork
+  passed in 153.5 s, served wide K0 in 75.2 s and K1 in 96.1 s
+  (matched frames, invalid width, exact and two-lane rejection).
+  - Implicit chunk (128) against explicit 4096 at K3, C1, INT8 KV,
+    served weights, context 32768, `--expert-state off`, 127 output
+    tokens, three repetitions a process, both process orders.
+    Equal drafts and acceptance in every pair. 4096 reserves
+    1201 MiB more workspace: 6553 frames against 6931. Medians,
+    first / second order, 4096 relative to 128.
+
+    | Prompt | TTFT | Decode tok/s | Total time |
+    | --- | --- | --- | --- |
+    | conv, 39 tokens | +48.98% / +48.55% | −9.18% / −7.40% | +12.75% / +11.03% |
+    | struct, 97 tokens | +38.24% / +38.07% | +0.48% / +1.37% | +6.92% / +6.37% |
+    | prose, 22 tokens | −1.12% / −1.45% | +2.47% / +0.83% | −2.16% / −0.81% |
+
+    Over the 18 repetition pairs 4096 was better in TTFT 4 times, in
+    decode 13 and in total time 7. The worst TTFT pair was
+    +90.58%. K3 keeps the implicit 128. The frames are the
+    probable cause, not a proven one. Long prompts were not part
+    of this comparison: they gain from the wide call (below).
+
 - **Built (2026-12-19, Codex)** — `819e56127` extends explicit
   single-lane INT8 KV prefill through 16384 to served weights.
   `src/runtime/engine/mistral5_instance.cpp`,
@@ -6496,9 +6526,9 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
   Real served K3 ran at 8192 and 16384. The matched-frame
   K0/K1 tests, invalid width, exact and multiple-lane rejection
   cases in that test are still due. No new numerical mutation.
-  - Rerun the graph check below first. Its last invocation was
-    scheduled after the trace. The GPU log records release, but
-    the final test output and exit code were not retained.
+  - The graph check below passed on 2026-12-19 (Claude, above). Its
+    earlier invocation was scheduled after the trace, and its
+    final test output and exit code were not retained.
     The previous graph test passed (`29dc4b98e`, §9.3).
     Use a fresh shell, the handover variables and a bounded
     protocol window. Split runs across windows if needed.
@@ -10791,7 +10821,7 @@ Tests taken from bugs other engines found on related Ops:
 
 ### 16.2 Offloaded experts
 
-- **Claimed (2026-12-19, Codex)** — Coordinate RAM pressure
+- **Claimed (2026-12-19, Codex; taken over by Claude)** — Coordinate RAM pressure
   across the Nano prefix cache and the SSD expert tier. Release
   prefix slabs first, refill experts first, preserve the pinned
   minimum and test against a fixed expert placement with a
@@ -10811,7 +10841,7 @@ Tests taken from bugs other engines found on related Ops:
 
 ### 16.3 Execution, memory, scheduling
 
-- **Claimed (2026-12-19, Codex)** — Replace Nano's full-output
+- **Claimed (2026-12-19, Codex; taken over by Claude)** — Replace Nano's full-output
   page reservation with per-unit coverage on the shared pool.
   Retain the recovery permit through Replay until new progress.
   Force contention and check exact plain and drafted outputs,
