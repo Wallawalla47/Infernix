@@ -2226,6 +2226,28 @@ form, and `gdn_replay_fold`'s GDP geometry).
   with K1 6/23 and K3 7/63 acceptance. No new mutations.
   The tight-workspace fallback has no dedicated K3 check yet.
 
+- **Built (2026-12-19, Codex)** — `29dc4b98e`. Added the
+  small-arena K3 case to `tests/models/mistral5/test_prefill_real.cpp`.
+  Windows RTX 5090 MSVC CUDA 13.4.92, production BF16
+  prompt grid build in §9.3. Ran
+  `infernix_mistral5_prefill_real_test.exe` with
+  `INFERNIX_TEST_MISTRAL5_{GRAPHS,K3,VERIFY_FORK}=1`,
+  `_FULL=$base/nano-screens-2.infernix` and
+  `_CORPUS=$study/baseline-k0-1/pp4096.ids`. Served INT8.
+  - Mutated K3 chunk from 4096 to 512. At 512,
+    6943 frames, zero four-column forks or missed forks.
+    At 4096, 6605 frames, 560/560 eager and 56/56 graph
+    capture forks. Graph usage reported 0 and 12 MiB
+    respectively (32 MiB allowance). At 512 the 4096-token
+    prompt took 3976.54 ms to first token vs 1687.73 at
+    4096 with graphs on, 48658/66888 vs 6374/11536 hits.
+    Single observations in a correctness test. In all seven
+    configurations the three 262144-entry FP32 logit vectors
+    for each prompt (2047 and 4096) were bit-equal. Same
+    31 greedy tokens, K1 6/23 and K3 7/63. No blocked-KV or
+    multi-lane case. Python 3.11 `-B -c` checked the selected
+    diff against HEAD. `git diff --cached --check` passed.
+
 - **Built (2026-12-18, Codex)** — `b551fcde1`, claim
   `87d0c20d3`, benchmark `e66712fb6`. Shared split and contiguous
   BF16-output column-invariant path in
