@@ -4382,6 +4382,18 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.9 Dense projections, ReLU², head
 
+- **Claimed (2026-12-19, Codex)** — Measure the §6.1 lossless
+  BF16 packing option on the actual vocabulary head, GDP and
+  latent shapes. §16.9 found 137.66 ms of GDP input projection
+  and 56.25 ms of head work in a drafted conversation. Compare
+  the current invariant BF16 and P12 Ops on the same values
+  with cold L2 graph medians in both orders. Check unpacked
+  words, escapes and output changes, including long prompt
+  costs. An exact storage transform need not preserve a GEMM's
+  summation order. Require direct numerical checks and a
+  generation win before enabling any route. Leave lossless,
+  screened targets and explicit Q8 weights alone.
+
 - **Claimed (2026-12-19, Codex)** — Extend both 2-bit head
   screens to K=3072. At 9–16 columns fit the 5090 shared
   memory limit with a three-stage ring and reuse a retired stage
