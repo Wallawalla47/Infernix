@@ -5058,6 +5058,58 @@ the code before it the cases fail (an unregistered profile).
     - `q2_g64_fp16` `5cc0e05a4feedf6c0db4819206d6ec678ebe7f9b60807d7ec25a7b8c3944c642`
     - `q8_g32_fp16` `ae08e298c3282ff096c05aaad0f0c6b57ef22ec1fe621cc4b548cb9faeaf9363`
 
+- **Built (2026-12-19, Codex)** — Joint Q8/Q2 Stage 1
+  check on the same executable as the BF16/MXFP4 control
+  (`dd2d6cd35`, `28983c488`, build in §12, inputs and
+  scripts under `16c184875` and `d4d5f0ca7` above).
+  - Windows Release RTX 5090 CUDA 13.4. With
+    `INFERNIX_TEST_MISTRAL5_ARTIFACT=nano-mtp-q8q2-1.infernix`,
+    `infernix_mistral5_sparse_real_test` passed. BF16, served,
+    draft and Q2 expert L2 .001649, .001661, .001672,
+    .001819. Resident MXFP4 worst .001799, stem .001378,
+    history 122880 bytes. Q4 and BF16 controls, cancellation,
+    wrong scale, split, next attention and replacement passed.
+  - Same Python acceptance command as control, setting
+    `--artifact nano-mtp-q8q2-1.infernix --report
+    nano-mtp-q8q2-1-verification.json --out accept-indexed-q8q2-1-1
+    --control accept-indexed-ceiling-1-3/acceptance.json`.
+    Passed in 513 s, all 140 results matched IDs and termination,
+    4096 frames. Same denominators and position notation as above.
+
+  | K | Target | Rounds | Offered | Accepted/round | Emitted/round | By position |
+  |---|---|---|---|---|---|---|
+  | 1 | greedy | 745 | 745 | 0.672 | 1.671 | 501/745 (100.0, 67.2) |
+  | 1 | sampled | 717 | 717 | 0.660 | 1.660 | 473/717 (100.0, 66.0) |
+  | 2 | greedy | 617 | 1223 | 1.026 | 2.026 | 402/617 (100.0, 65.2), 231/392 (63.5, 58.9) |
+  | 2 | sampled | 599 | 1189 | 0.997 | 1.995 | 390/599 (100.0, 65.1), 207/382 (63.8, 54.2) |
+  | 3 | greedy | 578 | 1696 | 1.164 | 2.163 | 369/578 (100.0, 63.8), 209/358 (61.9, 58.4), 95/205 (35.5, 46.3) |
+  | 3 | sampled | 559 | 1654 | 1.134 | 2.132 | 353/559 (100.0, 63.1), 185/349 (62.4, 53.0), 96/182 (32.6, 52.7) |
+  | 4 | greedy | 558 | 2162 | 1.242 | 2.240 | 355/558 (100.0, 63.6), 199/345 (61.8, 57.7), 88/194 (34.8, 45.4), 51/87 (15.6, 58.6) |
+  | 4 | sampled | 545 | 2132 | 1.193 | 2.191 | 339/545 (100.0, 62.2), 177/335 (61.5, 52.8), 86/173 (31.7, 49.7), 48/86 (15.8, 55.8) |
+  | 5 | greedy | 555 | 2663 | 1.254 | 2.252 | 350/555 (100.0, 63.1), 196/340 (61.3, 57.6), 86/191 (34.4, 45.0), 50/85 (15.3, 58.8), 14/50 (9.0, 28.0) |
+  | 5 | sampled | 538 | 2604 | 1.221 | 2.219 | 337/538 (100.0, 62.6), 172/333 (61.9, 51.7), 85/168 (31.2, 50.6), 47/85 (15.8, 55.3), 16/45 (8.4, 35.6) |
+  | 6 | greedy | 553 | 3158 | 1.262 | 2.260 | 348/553 (100.0, 62.9), 196/338 (61.1, 58.0), 87/191 (34.5, 45.5), 49/86 (15.6, 57.0), 14/49 (8.9, 28.6), 4/14 (2.5, 28.6) |
+  | 6 | sampled | 537 | 3091 | 1.225 | 2.223 | 335/537 (100.0, 62.4), 172/331 (61.6, 52.0), 85/168 (31.3, 50.6), 48/85 (15.8, 56.5), 15/46 (8.6, 32.6), 3/15 (2.8, 20.0) |
+  | 7 | greedy | 553 | 3660 | 1.262 | 2.260 | 348/553 (100.0, 62.9), 196/338 (61.1, 58.0), 87/191 (34.5, 45.5), 49/86 (15.6, 57.0), 14/49 (8.9, 28.6), 4/14 (2.5, 28.6), 0/4 (0.7, 0.0) |
+  | 7 | sampled | 536 | 3575 | 1.229 | 2.228 | 335/536 (100.0, 62.5), 172/331 (61.8, 52.0), 85/168 (31.3, 50.6), 48/85 (15.9, 56.5), 15/46 (8.6, 32.6), 3/15 (2.8, 20.0), 1/3 (0.6, 33.3) |
+
+  - Relative change of emitted tokens per verification round,
+    K1 through K7. Greedy −.62%, −1.46%, −2.52%, −2.89%,
+    −2.73%, −2.56%, −2.56%. Sampled −.36%, −1.84%, −.36%,
+    −1.47%, −1.30%, −1.30%, −1.49%. Every first-position
+    acceptance was lower. Later changes ranged from +2.90
+    points to −41.67 points (last sampled position K7, only
+    three reached versus four). `python -B -c` paired the
+    JSON details by name and depth, confirmed equal targets
+    and compared emitted/round per request. Of 70 greedy pairs,
+    11 higher, 14 equal, 45 lower, range −12.07% (K5 chat-plan)
+    to +4.65% (K7 zhwiki-00-0). Of 70 sampled pairs, 10 higher,
+    22 equal, 38 lower, −7.81% (K2 chat-plan) to +6.98%
+    (K7 sglang-00-0). No extra mutation. Retain for speed
+    comparison, especially K1. No speed verdict, separate-part
+    results or selected format yet. Links, tables and
+    `git diff --cached --check` passed.
+
 - **Built (2026-12-19, Codex)** — `7865d2071`, claim
   `d8871523c`. `src/core/temporary_switches.cpp`,
   `src/runtime/engine/mistral5_instance.cpp`,
