@@ -210,8 +210,9 @@ folder levels deep, reading file headers only:
   rank and modules its config names. It is matched to the models of that base (an adapter of
   `Qwen/Qwen3.8-27B`, or of a repackaging such as `unsloth/Qwen3.8-27B-bnb-4bit`, to the Qwen3.8-27B
   artifacts; one of `Qwen/Qwen4-35B-A3B` to the Qwen4-35B-A3B artifacts, their experts resident or offloaded; one
-  of `thinkingmachines/Inkling-2-Mini` to the Inkling 2 Mini artifacts); whether `infernix-serve`
-  can apply it is the server's to say (below).
+  of `thinkingmachines/Inkling-2-Mini` to the Inkling 2 Mini artifacts).
+  For Mistral 5 Nano, the picker recognizes `mistralai/NemoChonk-Nano-95B-A7B-Preview`
+  and repackagings with a hyphenated suffix. The server validates the actual modules at load.
 - **Ablation sidecars** ([`--ablate`](ablate.md)): a `.safetensors` file in the `ablate-direction-v3`
   format, named by its file (a `tools/ablate` run's `sidecar.safetensors` by its folder), with the layers
   it cuts. It is matched to the models whose hidden size and layer count it fits, the artifact it was
@@ -226,7 +227,7 @@ folder levels deep, reading file headers only:
   why, a sidecar it cannot convert as it stands and never overwrites a file of the new name; a configuration
   still naming a `sidecar.json` is warned about at load. A sidecar with a gate is marked "gated" in the
   **Ablation sidecar** field, where
-  **Dynamic ablation** (`--dynamic-ablation on|off`, shown for Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next when the
+  **Dynamic ablation** (`--dynamic-ablation on|off`, shown for Mistral 5 Nano, Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next when the
   server's `--help` lists it; other models leave it out) lets the gate decide per request whether the cut
   applies; it needs a gated sidecar, and the plan warns when it is on without `--ablate` or with a
   library sidecar that has no gate. The Ablation page's fit starts the plain model without either flag.
@@ -278,7 +279,7 @@ files found and write `--draft-model` and `--ngram-volume`. On the Qwen3.8-27B t
 drafter**, an opt-in for long agent and coding sessions (never a default): naming one writes `--spec dspine` and
 drops `--lm-head-draft`, which DSpine refuses, and clearing it returns to `--spec auto`; the
 **Speculative decoding** select offers DSpine there too. The **LoRA adapter** picker (the dense
-27Bs, Qwen4-35B-A3B and Inkling 2) lists the adapters found, those of the model's base first (another base's is marked, and
+27Bs, Qwen4-35B-A3B, Mistral 5 Nano and Inkling 2) lists the adapters found, those of the model's base first (another base's is marked, and
 picking it warns), or takes a folder or file elsewhere, and writes `--lora`. That picker, the **Ablation sidecar**
 field and every option that names a file or folder (the chat template, log and cache files, the SSD cache folder)
 have **Browse**, a browser of the folders and files of the computer running the launcher (a file the server writes
@@ -482,7 +483,7 @@ steps:
    600) and the sidecar's name, then **Start the run**. The fitter reads the configuration first and
    refuses one it cannot fit, with its reason, before anything changes. The **Include the refusal gate**
    switch (on by default) has the exported sidecar carry a refusal gate for the server's
-   `--dynamic-ablation on` (Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next; the tool leaves it out on other models); off passes
+   `--dynamic-ablation on` on Mistral 5 Nano, Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next. Turning it off passes
    `--no-gate`. The progress shows a Gate step between the test and the export (about 45 minutes:
    it records the stock model on 480 prompts in five contexts and both thinking forms).
 

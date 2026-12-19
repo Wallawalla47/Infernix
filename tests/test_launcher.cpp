@@ -476,6 +476,23 @@ void test_library() {
             check(supports_option(serve_table(), nano, "--cpu-rates"), "Nano saved CPU expert rates");
             check(supports_option(serve_table(), nano, "--spec-min-p"), "Nano explicit MTP confidence gate");
             check(supports_option(serve_table(), nano, "--logits-dtype"), "Nano BF16 logits");
+            Args cut{"--ablate", "cut.safetensors", "--dynamic-ablation", "on"};
+            check(strip_unsupported_options(serve_table(), cut, nano).empty() && cut.size() == 4 &&
+                  supports_option(serve_table(), nano, "--lora"), "Nano steering controls");
+            ScannedAdapter peft;
+            check(!adapter_matches(nano, peft), "unidentified adapter matched Nano");
+            peft.config.base_model = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
+            check(adapter_matches(nano, peft), "Nano checkpoint adapter");
+            peft.config.base_model = "local/nemochonk-nano-95b-a7b-preview-bnb-4bit";
+            check(adapter_matches(nano, peft), "repackaged Nano checkpoint");
+            peft.config.base_model = "mistralai/NemoChonk-Nano-95B-A7B-Preview2";
+            check(!adapter_matches(nano, peft), "other checkpoint matched Nano");
+            ScannedSidecar sidecar;
+            sidecar.rows = sidecar.layer_bound = 3;
+            sidecar.direction_dim = 3072;
+            check(sidecar_fits(nano, sidecar), "one direction per Nano mixer");
+            sidecar.rows = 5;
+            check(!sidecar_fits(nano, sidecar), "counted FFN suffixes as extra mixers");
             check(!supports_option(serve_table(), nano, "--expert-a4-activations"), "Nano requires A4 permission");
             for (const auto* policy : {"AllowA4", "AllowA8"}) {
                 directory["uses"] = Json::array({{{"parameter", "text/blocks/2/moe/experts"},

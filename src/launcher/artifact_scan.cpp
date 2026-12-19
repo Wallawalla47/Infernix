@@ -1135,6 +1135,15 @@ bool adapter_matches(const ScannedModel& model, const ScannedAdapter& adapter) {
         return base.find("inkling-2-mini") != std::string::npos || base.find("inkling2-mini") != std::string::npos;
     }
     if (!adapter.config.base_model) { return false; }
+    if (model.family == "mistral5-nano") {
+        // The PEFT config names the consolidated checkpoint, not the artifact family.
+        const std::string base = lower(*adapter.config.base_model);
+        constexpr std::string_view checkpoint = "nemochonk-nano-95b-a7b-preview";
+        const auto start = base.find_last_of("/\\");
+        const auto name = std::string_view(base).substr(start == std::string::npos ? 0 : start + 1);
+        return name.starts_with(checkpoint) &&
+               (name.size() == checkpoint.size() || name[checkpoint.size()] == '-');
+    }
     // Qwen4-35B-A3B, its experts resident or offloaded: "Qwen/Qwen4-35B-A3B", "unsloth/Qwen4-35B-A3B-bnb-4bit", ...
     if (model.model_type == "qwen4_moe_text") {
         return lower(*adapter.config.base_model).find("qwen4-35b-a3b") != std::string::npos;

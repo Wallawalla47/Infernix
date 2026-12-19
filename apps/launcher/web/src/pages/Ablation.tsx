@@ -496,10 +496,9 @@ function RunCard({ state, library, preselect }: { state: AblationState; library:
           <div>
             <div className="text-sm font-medium">Include the refusal gate</div>
             <div className="mt-0.5 text-xs text-muted-foreground">
-              Writes a refusal gate into the exported sidecar, so the server's --dynamic-ablation on can apply the cut only
-              to conversations that need it (Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next; on other models it is
-              left out). Fitting it adds about 45
-              minutes after the test. Off: the sidecar has no gate.
+              With --dynamic-ablation on, the server applies the cut when a user turn reaches the gate threshold.
+              The tool fits a gate for Mistral 5 Nano, Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next.
+              Fitting adds a scoring pass after the test. Turn this off to export a sidecar without a gate.
             </div>
           </div>
           <Switch checked={gate} onCheckedChange={setGate} aria-label="Include the refusal gate" />

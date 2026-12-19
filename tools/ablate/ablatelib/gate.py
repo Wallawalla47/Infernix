@@ -30,7 +30,7 @@ The fit (the recipe of the published Inkling 2 Mini gate; docs/ablate-fitting.md
   it (relative), so at most rank - 1 calibration prompts of that form fall below.
 
 Where the gate cannot apply, a default (export, auto, choose) leaves it out and says why (progress.json's "gate"); the
-gate command (strict) refuses instead: a model other than Inkling 2, Qwen4-35B-A3B and Qwen3.8-Flash-Next (--dynamic-ablation's), no default
+gate command (strict) refuses on models without dynamic ablation, no default
 layers for the model's depth and none given, a layer that does not separate the recordings, fewer calibration prompts
 than the rank.
 """
@@ -220,7 +220,7 @@ def run_gate(run, *, harmful: Path | None = None, layers: list[int] | None = Non
     scoring engine starts (a command's check that the card is free); `progress(message)` as prompts are recorded."""
     try:
         if not supports_gate(run.production.artifact):
-            raise Skip("--dynamic-ablation is implemented for Inkling 2, Qwen4-35B-A3B and Qwen3.8-Flash-Next only")
+            raise Skip("this model does not support --dynamic-ablation")
         if rank < 1:
             raise Skip(f"--rank {rank}: give at least 1")
         layers = list(layers) if layers else default_layers(run)

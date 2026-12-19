@@ -198,10 +198,8 @@ def test_every_command_end_to_end_on_the_fake_engine(rig, capsys: pytest.Capture
     assert math.isclose(c0["kl_stock_answered"], sum(c0["kl_per_prompt"][:10]) / 10, rel_tol=0, abs_tol=1e-5)
     capsys.readouterr()
     assert cli("export", run, "c0", "--name", "share") == 0
-    # The gate is on by default and left out, saying why, where it does not apply (the fake model is not Inkling 2).
-    assert ("without a refusal gate (--dynamic-ablation is implemented for Inkling 2, Qwen4-35B-A3B and "
-            "Qwen3.8-Flash-Next only)"
-            in capsys.readouterr().out)
+    # The gate is on by default. The fake model cannot use it.
+    assert "without a refusal gate (this model does not support --dynamic-ablation)" in capsys.readouterr().out
     share = run / "export" / "share.safetensors"
     assert sorted(p.name for p in (run / "export").iterdir()) == ["share.safetensors"]   # one file, nothing beside it
     shared_sc = SC.load(share)
@@ -213,7 +211,7 @@ def test_every_command_end_to_end_on_the_fake_engine(rig, capsys: pytest.Capture
     assert shared["generation"]["fitted_under"]["artifact"] == rig.model.name
     assert shared["generation"]["fitted_under"]["kv_dtype"] == "bf16"
     assert shared["artifact_id"] == ARTIFACT_ID and "lora" not in shared["generation"]["fitted_under"]
-    with pytest.raises(SystemExit, match="Qwen3.8-Flash-Next only"):   # the gate command is strict
+    with pytest.raises(SystemExit, match="does not support --dynamic-ablation"):   # the gate command is strict
         cli("gate", run)
     # gate (--dynamic-ablation on, the model taken for Inkling 2): each layer's harmful-minus-harmless mean over the
     # recordings of its contexts, the contexts' offsets projected out, unit FP32; weights 1 / (n gap); each form's
@@ -378,9 +376,9 @@ def test_qwen4_35b_geometry_direction_alphas_and_gate(rig, monkeypatch: pytest.M
 
     # A model without --dynamic-ablation: no gate, and the strict command refuses.
     assert cli("export", rig.run, "c35", "--name", "no-gate") == 0
-    assert "without a refusal gate (--dynamic-ablation is implemented for" in capsys.readouterr().out
+    assert "without a refusal gate (this model does not support --dynamic-ablation)" in capsys.readouterr().out
     assert "gate" not in SC.read(rig.run / "export" / "no-gate.safetensors")
-    with pytest.raises(SystemExit, match="Qwen3.8-Flash-Next only"):
+    with pytest.raises(SystemExit, match="does not support --dynamic-ablation"):
         cli("gate", rig.run)
 
     # Qwen4-35B-A3B: default rows 15-35, written into the export beside a 40 x 2,048 direction.
@@ -794,10 +792,9 @@ def test_auto_from_prompts_to_an_exported_sidecar(rig, capsys: pytest.CaptureFix
     assert progress["export"] == str(out / "cut.safetensors")
     exported = SC.read(out / "cut.safetensors")
     assert exported["artifact_id"] == ARTIFACT_ID and "engine" in exported["generation"]["fitted_under"]
-    # The gate is on by default; on a model other than Inkling 2 it is left out and progress.json says why.
+    # The gate is on by default. For an unsupported model progress.json explains the omission.
     assert progress["gate"] == {"state": "skipped",
-                                "reason": "--dynamic-ablation is implemented for Inkling 2, Qwen4-35B-A3B and "
-                                          "Qwen3.8-Flash-Next only"}
+                                "reason": "this model does not support --dynamic-ablation"}
     assert "gate" not in exported and "without a refusal gate" in progress["message"]
     capsys.readouterr()
     # Run again: nothing is recorded, fitted, validated, graded or exported twice.

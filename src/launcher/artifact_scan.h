@@ -115,7 +115,7 @@ struct ScannedAdapter {
     std::filesystem::path path; // the folder
     std::uint64_t bytes = 0;    // adapter_model.safetensors
     AdapterConfigFacts config;
-    std::vector<std::string> compatible_models; // the dense models of the base model it names
+    std::vector<std::string> compatible_models; // artifacts of the base model named by the adapter
     std::int64_t modified = 0;
 };
 
