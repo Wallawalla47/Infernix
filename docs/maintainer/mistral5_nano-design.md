@@ -1426,6 +1426,53 @@ lower the hit rate.
   An explicit A8 route also needs expert math. No automatic
   switch on the strength of a dense microbenchmark.
 
+- **Built (2026-12-19, Codex)** — `1aba53dfa`, claim `d00813c98`.
+  `include/infernix/ops/mxfp8_product.h`, `src/ops/linear/{mxfp8/{mxfp8_mma.cu,sources.cmake},
+  fp8/fp8_a8_pair_tma_mma.cuh}`, `tests/ops/linear/{test_mxfp8_product.cpp,tests.cmake}`.
+  Native block-scaled FP8, FP32 accumulation in K32 order.
+  Register fragments to 32 columns. Single-term TMA with 64×64
+  tiles to 256 columns, then 128×128. One BF16 cast, no split
+  K or internal allocations. Pair kernels retain both terms.
+  - Windows RTX 5090, MSVC Release CUDA 13.4.92. `build_native_target.bat
+    infernix-serve infernix-certify infernix_bench infernix_ops_linear_test
+    infernix_option_matrix_test infernix_mistral5_host_real_test
+    infernix_ops_offloaded_moe_test infernix_mistral5_prefill_real_test
+    infernix_mistral5_chain_real_test infernix_ops_sampling_test`
+    passed. Independent MXFP4 fixture branch-selection failure
+    in this window recorded in §9.8. `infernix_ops_linear_test`
+    with each member below passed.
+  - `mxfp8_activation` including exact products, cancellation,
+    extremes, eager and graph, both zero modes. `mxfp8_product`
+    then `tma_staging mxfp8_product` on the six geometries below,
+    T=1–17,31/32/33,63/64/65,127/128/129,255/256/257,512,4096,16384.
+    Independently decoded scale planes and FP64 sums, sampled rows
+    and columns including tails. A16 product limits, relative L2
+    ≤1/256 and gross error ≤1/256 + peak/128. Worst L2 .002038,
+    worst error/peak .003177. Short scale plane refused, swapping
+    columns 0 and 32 failed the oracle for each shape. All prefix
+    columns identical, input and guards intact, graphs and four
+    poisoned repeats with concurrent traffic at 1/33/256/257/512
+    identical. `fp8_a8_pair_repeat` also passed all 31 cases
+    (27 at 500 eager/125 graph repeats and 4 at 4000/1000).
+  - `mxfp8_product --bench` hot reused weights, CUDA graph
+    event times, medians of five alternating order comparisons
+    in µs. Each measurement averaged 160 iterations below 256,
+    32 at 256/512, 5 above. A16/A8 includes activation encoding.
+    Widths 1,2,8,16,32,64,256,512,4096,16384. N/K by row.
+    - 4608/3072 11.23/18.48, 11.25/18.50, 12.47/19.29, 13.84/20.52, 14.53/24.62, 41.73/18.38, 43.22/26.78, 79.08/42.47, 508.80/280.43, 2000.98/1076.59.
+    - 512/3072 8.24/18.45, 8.23/18.46, 8.27/18.49, 10.16/19.32, 10.18/19.72, 8.26/16.44, 12.30/18.54, 22.68/37.14, 78.53/61.98, 310.34/232.84.
+    - 4096/3072 10.74/18.47, 10.94/18.50, 12.10/18.90, 14.09/20.57, 14.65/22.57, 41.47/17.94, 43.15/25.12, 78.60/41.15, 503.23/275.93, 1787.89/970.72.
+    - 12288/3072 17.51/20.58, 17.00/20.64, 17.50/22.57, 18.65/30.62, 26.53/40.99, 43.10/22.95, 98.47/63.78, 188.46/109.86, 1362.10/706.52, 5201.34/2667.04.
+    - 3072/4096 12.14/22.67, 11.65/23.84, 13.42/24.62, 10.17/25.81, 14.38/28.72, 20.55/22.55, 55.70/31.17, 101.82/53.74, 480.43/276.22, 1802.06/1019.14.
+    - 3072/12288 27.59/61.80, 27.42/63.00, 30.74/65.56, 22.55/67.90, 34.91/78.34, 53.29/57.64, 155.57/86.63, 294.27/151.97, 1420.51/836.04, 5410.10/3559.08.
+  - A8 faster counts out of 30 by width 0,0,0,0,0,15,25,25,30,30.
+    Every small width lost (worst 3.0124× time at T16). The 512-row
+    projection lost through 512 columns. At 64 only the three
+    shapes with N ≥4096 won. 4096 saved 20.1–48.3% and 16384 saved
+    24.7–48.8% of time across the individual measurements.
+    No end-to-end or quality approval. Keep A8 experimental.
+    Local links, tables, `git diff --cached --check` passed.
+
 | Route class | Candidates (existing kernels instantiated at the new shapes, default tiles) | Measured |
 |---|---|---|
 | Decode/verify dense, 1-16 columns | Q8 three-stage / stream GEMV (A16); MXFP8 W8A16 GEMV; MXFP8 W8A8 and Q8 one-limb A8 GEMVs (O4's second reading); `bf16_p12` (`--weights exact`) | op time; error against FP64 |
