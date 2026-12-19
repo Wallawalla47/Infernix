@@ -2075,6 +2075,57 @@ form, and `gdn_replay_fold`'s GDP geometry).
   check the captured and eager paths and retain serial execution
   when workspace is tight.
 
+- **Built (2026-12-19, Codex)** — `c1a12b284`. In
+  `src/models/mistral5/program/{program.h,experts.cpp,generation.cpp}`
+  try the existing fork stream for K3 verification on
+  full-bank served C1 INT8 with CPU assist and chunks ≥512.
+  Reserve 40 staging slots in the expert arena only for a
+  call exceeding the fixed 32. Use serial passes when it
+  cannot fit alongside the verification workspace.
+  `tests/models/mistral5/test_prefill_real.cpp` checks the
+  actual fork counters. Same Windows 5090 build as
+  `9193d00f7`, temporary `INFERNIX_TMP_MISTRAL5_VERIFY_FORK`
+  in `src/core/temporary_switches.cpp` guarded the
+  `plan_.drafts == 3` branch for comparison. Removed after
+  measurement. No runtime selection based on hit history.
+  - `infernix_mistral5_prefill_real_test.exe` with
+    `INFERNIX_TEST_MISTRAL5_{FULL,CORPUS,GRAPHS,K3,VERIFY_FORK}`
+    set to §16.9 `nano-screens-2.infernix`,
+    `baseline-k0-1/pp4096.ids`, 1, 1, 1. Switch 1. No
+    BF16 MMA. All 560 eager and 56 captured four-column
+    calls took the fork. All K0/1/3 logits and 31 greedy IDs
+    agreed on the same histories as `d237f6fde`. K1 6/23
+    and K3 7/63 accepted, identical eager vs graph.
+    Graph bytes at K3 12 MiB measured / 32 MiB allowance.
+  - Same §16.9 K3 `infernix_bench` command as `5e033bef0`
+    on conv, struct, prose. Switch 0/1/1/0 by fresh
+    process group. No BF16 MMA. Python 3.11 `-B -c` on
+    JSON compared matched repetitions, confirmed arms,
+    routes, frames and acceptance totals. Median decode
+    tok/s (serial → fork) in each process order.
+
+    | Case | Forward | Reverse | Accepted / drafted |
+    | --- | --- | --- | --- |
+    | conv | 179.09 → 183.23 | 180.65 → 180.42 | 65/184 |
+    | struct | 218.54 → 222.71 | 220.85 → 222.71 | 74/159 |
+    | prose | 208.16 → 212.98 | 206.07 → 212.27 | 66/183 |
+
+  - Pooled 1143 decode intervals per order. 196.03 →
+    200.06 and 197.45 → 199.67 tok/s (+2.05%, +1.13%).
+    Across both, 16/18 faster, two slower by 0.13% and
+    0.08%, pooled +1.59%. Total time 13.533 → 13.362 s,
+    17/18 faster, worst +0.42%. TTFT 8/18 faster, sum
+    1.732 → 1.741 s (+0.48%, worst +7.22%). Prefill time
+    7/18 faster, +0.54% pooled, worst +7.95%. Same 6553
+    frames. Hits differed by −14 to +81, +486 summed.
+    Automatic link share 64/256 except 77/256 reverse
+    struct control. Workspace peak 206329600 → 340023040 B
+    within the existing reservation. Retained for the
+    repeated decode and total-time gains. No new numerical
+    mutation, pressure, multi-lane or other depth claim.
+    `git diff --cached --check` passed. Rebuild after
+    removing the trial guard still due.
+
 - **Built (2026-12-18, Codex)** — `b551fcde1`, claim
   `87d0c20d3`, benchmark `e66712fb6`. Shared split and contiguous
   BF16-output column-invariant path in
