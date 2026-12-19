@@ -5,6 +5,7 @@
 #include "infernix/ops/logits_validity.h"
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/vocabulary_filter.h"
+#include "infernix/ops/vocabulary_rejection.h"
 #include "infernix/ops/speculative_round.h"
 #include "infernix/ops/target_logprobs.h"
 #include "infernix/ops/top_logprobs.h"
@@ -136,6 +137,7 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
                 const int ranks = ops::kSparseSpeculativeCandidates;
                 plan.draft_candidates = b.add_tensor(DType::I32, {ranks, outputs}, 256, "proposal support");
                 plan.draft_q = b.add_tensor(DType::FP32, {ranks, outputs}, 256, "proposal probabilities");
+                sample = std::max(sample, ops::vocabulary_rejection_workspace_bytes(vocab));
                 sample = std::max(sample, ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(
                     vocab, {}, 1, plan.drafts, 1, lanes));
             }

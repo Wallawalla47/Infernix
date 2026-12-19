@@ -485,8 +485,8 @@ void sampled_trial(const char* path) {
             e.requested_output_tokens = 17 + i;
             e.sampling.temperature = i == 1 ? 0.0F : 0.9F;
             e.sampling.seed = 131 + i;
-            e.sampling.top_k = i == 2 ? 0 : 9;
-            e.sampling.top_p = 1.0F;
+            e.sampling.top_k = i == 2 || i == 5 || i == 6 ? 0 : 9;
+            e.sampling.top_p = i == 5 ? .84F : 1.0F;
             e.sampling.min_p = i == 2 ? .005F : 0.0F;
             if (i % 2) {
                 e.sampling.frequency_penalty = .25F;
@@ -523,19 +523,27 @@ void sampled_trial(const char* path) {
         std::vector<GenerationHandle> handles;
         for (const auto& t : trials) { handles.push_back(engine.submit(engine.prepare_tokens(t.input), t.request)); }
         unsigned long long accepted = 0, drafted = 0;
-        int changed = 0;
+        int changed = 0, unlimited_changed = 0;
+        unsigned long long unlimited_accepted = 0, unlimited_drafted = 0;
         for (int i = 0; i < 8; ++i) {
             const auto result = handles[i].wait();
             const auto& t = trials[i];
             const auto& ids = result.generated_token_ids;
             check(ids.size() == t.plain.size() && ids.front() == t.plain.front(), "sampled prefill or length");
-            if (i == 1 || i == 2) {
-                check(ids == t.plain, "greedy or unbounded fallback changed");
+            if (i == 1) {
+                check(ids == t.plain, "greedy changed");
                 continue;
             }
-            accepted += result.speculative.accepted_tokens;
-            drafted += result.speculative.drafted_tokens;
-            changed += ids != t.plain;
+            const bool unlimited = t.request.execution.sampling.top_k == 0;
+            if (unlimited) {
+                unlimited_accepted += result.speculative.accepted_tokens;
+                unlimited_drafted += result.speculative.drafted_tokens;
+                unlimited_changed += ids != t.plain;
+            } else {
+                accepted += result.speculative.accepted_tokens;
+                drafted += result.speculative.drafted_tokens;
+                changed += ids != t.plain;
+            }
             auto forced = t.request;
             forced.execution.sampling.temperature = 0.0F;
             forced.execution.constraint.capture_logits = true;
@@ -552,15 +560,32 @@ void sampled_trial(const char* path) {
                 };
                 const double chosen = score(ids[j]);
                 int better = 0;
+                double peak = chosen;
                 for (int id = 0; id < 262144; ++id) {
                     const double value = score(id);
+                    peak = std::max(peak, value);
                     better += value > chosen || (value == chosen && id < ids[j]);
                 }
-                check(std::isfinite(chosen) && better < 9, "sampled outside target support");
+                check(std::isfinite(chosen) && (unlimited || better < 9), "sampled outside target support");
+                if (i == 2) {
+                    check(std::exp((chosen - peak) / .9F) >= .005F, "sampled below target min-p");
+                } else if (i == 5) {
+                    double before = 0, total = 0;
+                    for (int id = 0; id < 262144; ++id) {
+                        const double value = score(id);
+                        const double mass = std::exp((value - peak) / .9F);
+                        total += mass;
+                        if (value > chosen || (value == chosen && id < ids[j])) { before += mass; }
+                    }
+                    check(before < .84F * total, "sampled outside target nucleus");
+                }
                 ++counts[ids[j]];
             }
         }
-        std::printf("sampled MTP head %d accepted %llu/%llu, changed %d/6\n", mode, accepted, drafted, changed);
+        std::printf("sampled MTP head %d bounded %llu/%llu changed %d/4, unlimited %llu/%llu changed %d/3\n",
+                    mode, accepted, drafted, changed, unlimited_accepted, unlimited_drafted, unlimited_changed);
+        check(unlimited_accepted && unlimited_accepted < unlimited_drafted && unlimited_changed,
+              "unlimited branch coverage");
         check(accepted && accepted < drafted && changed, "sampled branch coverage");
         if (mode == 2) { check(engine.runtime_stats().execution.decode_by_batch[7].count, "missing compact C8"); }
     }

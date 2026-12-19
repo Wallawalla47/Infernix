@@ -99,8 +99,8 @@ enum class FastPath : std::uint8_t {
     // (ops::speculative_sample_sparse_drafts), and its rounds verify every draft (no --spec-min-p
     // cut). The output distribution stays the sampler's; a seeded sampled request's text changes,
     // greedy requests are unchanged. Without it the drafts are the head's argmax (one-hot proposals).
-    // Qualified on Flash-Next only. A candidate on Qwen3.5 and Mistral 5 (the latter for
-    // bounded top-k, without a draft confidence cut).
+    // Qualified on Flash-Next only. A candidate on Qwen3.5 and Mistral 5 (without a
+    // draft confidence cut, including full-vocabulary target sampling on Nano).
     SampledMtpDrafts,
     // Chunked Gated DeltaNet calls (prefill and other calls of 16 or more tokens) store the
     // normalized Q/K in FP16 and run the state products with FP16 operands, accumulating each pair

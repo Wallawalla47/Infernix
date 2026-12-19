@@ -8,9 +8,11 @@
 #include "infernix/ops/rows.h"
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/vocabulary_filter.h"
+#include "infernix/ops/vocabulary_rejection.h"
 #include "infernix/ops/speculative_round.h"
 #include "infernix/ops/top_logprobs.h"
 
+#include <algorithm>
 #include <stdexcept>
 
 namespace infernix::models::mistral5 {
@@ -243,13 +245,7 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts
     }
     auto* configs = static_cast<ops::SamplingConfig*>(plan_.configs.bind(backing_).data);
     if (plan_.sampled_drafts) {
-        // A full-vocabulary target uses its own Gumbel winners below.
-        // Propose greedily there, including in mixed compact batches.
-        auto proposal = sampling;
-        for (int b = 0; b < batch; ++b) {
-            if (!proposal[b].top_k) { proposal[b].temperature = 0; }
-        }
-        upload_pinned(configs, proposal.data(), sizeof(proposal[0]) * batch, stream);
+        upload_pinned(configs, sampling.data(), sizeof(sampling[0]) * batch, stream);
     }
     CUDA_CHECK(cudaMemsetAsync(faults.data, 0, faults.bytes(), stream));
     const auto data = plan_.acceptance.bind(backing_);
@@ -297,21 +293,29 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts
         }
         if (!(cfg.temperature > 0) || cfg.top_k) { continue; }
         // Every reachable column has the preceding proposals as its
-        // exact history. Draw with the same keys and sampler as plain.
+        // exact history. Apply its penalties and filters just once.
         auto values = logits.slice(1, b * width, width);
         const auto prefix = offered.slice(0, b * drafts, drafts);
         ops::vocabulary_filter(values, cfg, &prefix, work, stream);
-        std::array<ops::SamplingConfig, kMaxDrafts + 1> draws{};
-        for (int i = 0; i < width; ++i) {
-            draws[i].temperature = cfg.temperature;
-            draws[i].seed = cfg.seed;
-            draws[i].full_vocabulary = true;
-            draws[i].top_k = 0;
-        }
-        upload_pinned(configs, draws.data(), sizeof(draws[0]) * width, stream);
-        const auto logical = plan_.positions.bind(backing_).slice(0, params[batch + b], width);
         auto selected = winners.slice(0, b * width, width);
-        ops::sample(values, selected, vocab, configs, logical, ops::kSamplePurposeDecode, work, stream, true);
+        const int start = params[batch + b];
+        if (plan_.sampled_drafts) {
+            const auto support = plan_.draft_candidates.bind(backing_).slice(1, b * drafts, drafts);
+            const auto q = plan_.draft_q.bind(backing_).slice(1, b * drafts, drafts);
+            ops::vocabulary_rejection(values, prefix, support, q, cfg.temperature, cfg.seed, start + 1,
+                                      selected, work, stream);
+        } else {
+            std::array<ops::SamplingConfig, kMaxDrafts + 1> draws{};
+            for (int i = 0; i < width; ++i) {
+                draws[i].temperature = cfg.temperature;
+                draws[i].seed = cfg.seed;
+                draws[i].full_vocabulary = true;
+                draws[i].top_k = 0;
+            }
+            upload_pinned(configs, draws.data(), sizeof(draws[0]) * width, stream);
+            const auto logical = plan_.positions.bind(backing_).slice(0, start, width);
+            ops::sample(values, selected, vocab, configs, logical, ops::kSamplePurposeDecode, work, stream, true);
+        }
         // Greedy acceptance compares these sampled IDs and checks
         // finiteness only through the reached correction or bonus.
         // Counts are updated for the published prefix on commit.
@@ -324,10 +328,13 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts
             return region.bind(backing_).slice(1, 0, batch * drafts)
                 .view({ops::kSparseSpeculativeCandidates, drafts, batch});
         };
+        const bool raw = std::all_of(sampling.begin(), sampling.begin() + batch, [](const auto& cfg) {
+            return !(cfg.temperature > 0) && !cfg.token_counts && cfg.reasoning_close < 0;
+        });
         ops::speculative_accept_sparse_drafts(winners.view({width, batch}), logits.view({vocab, width, batch}),
                                               offered.view({drafts, batch}), laws(plan_.draft_candidates),
                                               laws(plan_.draft_q), extents, lengths, anchors, out, licensed,
-                                              accepted, vocab, configs, {}, work, stream);
+                                              accepted, vocab, configs, {raw}, work, stream);
     } else {
         ops::speculative_accept_greedy_drafts(winners.view({width, batch}), logits.view({vocab, width, batch}),
                                               offered.view({drafts, batch}), extents, lengths, anchors, out, licensed,
