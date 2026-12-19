@@ -193,7 +193,7 @@ def test_every_word_converts_and_every_use_declares_its_load_forms(tmp_path):
         e, h, i = expert_shape(params)
         for index, position in ((1, 2), (2, 4)):  # the MoEs of blocks 1 (*E at 2) and 2 (ME at 4)
             name = f"text/blocks/{index}/moe/experts"
-            assert uses[name]["activation_policy"] == "AllowA8"
+            assert uses[name]["activation_policy"] == "AllowA4"
             words = decode_mxfp4_expert_bank_words(_bound(artifact, directory.bindings[name]), (e, h, i))
             for expert in range(e):
                 prefix = f"layers.{position}.experts.{expert}."
@@ -241,6 +241,7 @@ def test_the_independent_verifier_accepts_the_artifact(tmp_path):
     result = verify(tmp_path / "source", out)
     # Two MoEs; scaled: the dense FFN's up|down, q|k|v|o and wq_b, and the two shared experts' up|down.
     assert (result["mxfp4_banks"], result["mxfp8_stored"]) == (2, 2 + 5 + 4)
+    assert result["mx4_permitted"] == result["mxfp4_banks"]
     # The MTP's 25 tensors, its 8 scales and 4 experts' codes and scales; the vision tower's 6 and 9 a layer.
     assert result["unconverted"] == {"mtp": 25 + 8 + 4 * 4, "vision": 6 + 2 * 9}
 

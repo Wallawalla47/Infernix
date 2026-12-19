@@ -431,8 +431,10 @@ def _verify_uses(artifact: Artifact, ck: _Checkpoint, layers) -> dict:
             counts["mtp_a16"] += 1
             continue
         if name.endswith("/moe/experts"):
-            if use.get("activation_policy") != "AllowA8" or "load_forms" in use:
-                raise AssertionError(f"{name}: an expert bank's Use permits A8 and declares no load form")
+            if use.get("activation_policy") not in ("AllowA4", "AllowA8") or "load_forms" in use:
+                raise AssertionError(f"{name}: the expert Use must permit reference A8 and declare no load form")
+            if use["activation_policy"] == "AllowA4":
+                counts["mx4_permitted"] = counts.get("mx4_permitted", 0) + 1
             continue
         source = _source(name, layers)
         scale = source.removesuffix(".weight") + ".qscale_weight"

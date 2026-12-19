@@ -632,7 +632,7 @@ def assign_text(model: Model, recipe, base: SafetensorsSource) -> None:
     for name, parameter in model.parameters.items():
         if isinstance(parameter.source, Mxfp4ExpertBank):
             recipe.assign(name, format="mxfp4_e2m1_g32_e8m0", layout="mxfp4_expert_rg16_v1",
-                          method=import_mxfp4_bank, activation_policy="AllowA8")
+                          method=import_mxfp4_bank, activation_policy="AllowA4")
             recipe.group(name, shape=parameter.shape)
 
 
