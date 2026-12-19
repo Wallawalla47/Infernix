@@ -7076,6 +7076,53 @@ Tests taken from bugs other engines found on related Ops:
     pending. Links, table widths and `git diff --cached --check`
     passed.
 
+- **Built (2026-12-19, Codex)** — First matched noise
+  measurement on `b27a85bc0`, `1e519e1be`, same files and
+  build above. Same Windows 5090, FP32 logits and full model.
+  `infernix-certify verify <full> --reference main0.ref
+  --windows 0` returned IDENTICAL. Then
+  `infernix-certify prefill <full> --corpus
+  eval/corpora/iqs-1/manifest.json --weights served --kv-dtype
+  fp8-blocked --reference main0.ref --reference served-a.ref
+  --windows 0,4,8,12,16,20,24,28 --out <prefix>` with
+  `--prefill-chunk 4096` for `paired-a16-1` and
+  `--lossless --design --noise-seed 20261022` for
+  `twin-a-1`. Adding `--reference-experts bf16` to the
+  latter on window 0 was refused as a mismatched baseline.
+  No speculation. Reported times including startup
+  41.24 and 474.82 s.
+  - Windows Python 3.11.15 single-threaded `python -B -c`
+    using `tools.quality.iqs.load_part` (all 32760 native
+    rows identical to `a16-block-a`), `load_arm` on both
+    with `mask.json`, `floor_of(twin,mask,candidate=arm)`
+    and `decide(arm,floor=floor)`. Also NumPy means by
+    window and maximum KL. Matched window and position
+    lists, 28626 scored and 4134 unscored. All finite.
+    Point estimates pooled over scored positions. Upper
+    bounds use the unchanged 10000-resample IQS bootstrap.
+
+  | Criterion | Twin | Native | Native upper | Budget | Result |
+  |---|---:|---:|---:|---:|---|
+  | Mean KL | .085773 | .068777 | .194019 | .171547 | **Fail** |
+  | Flips | .065570 | .054880 | .100860 | .131140 | Pass |
+  | p99.9 KL | 9.39220 | 8.34116 | 11.35296 | 18.78439 | Pass |
+  | Clipped KL | .015005 | .012284 | .024030 | .030010 | Pass |
+
+  - Twin → native mean KL by window 0 .007438 → .005031,
+    4 .007262 → .004630, 8 .010423 → .006413,
+    12 .028552 → .021036, 16 .005891 → .003972,
+    20 .010180 → .010352, 24 .569844 → .461773,
+    28 .001399 → .000872. Math higher, chat dominates
+    both. Twin → native 1877 → 1571 flips, max KL
+    17.0064 → 17.2887 and mean ΔNLL +.003109 →
+    −.004124. Native ΔNLL worse than twin in Chinese
+    (−.003175 vs −.004375). Unscored KL .846204 →
+    .759102, flips 32.27% → 30.04%, p99.9 KL 13.235 →
+    13.557. No change to masks, budgets, O3 or default.
+    Eight documents do not certify the 64-window corpus.
+    Remaining windows, deployed KV and decode still open.
+    Links, table widths and `git diff --cached --check` passed.
+
 - **Claimed (2026-12-19, Codex)** — IQS-2 planning and
   conformance for LOCAL key `mistral5`. Include lossless
   capture, exact replay, served BF16 and FP8-blocked design
