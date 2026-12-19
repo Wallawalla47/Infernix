@@ -3761,6 +3761,39 @@ the code before it the cases fail (an unregistered profile).
     approval. Links, table widths and `git diff --cached --check`
     passed.
 
+- **Built (2026-12-19, Codex)** — `7865d2071`.
+  Screen the indexed proposal only when allowed and no
+  confidence cutoff is requested. Use the complete target
+  head for verification. Account for the stored copy in
+  planning and execution and share the sample workspace.
+  `src/models/mistral5/{load/mtp.h,load/mtp.cpp,
+  execution/mtp.h,load/trunk.h,load/trunk.cpp,
+  program/chain.cpp,program/score.cpp}`,
+  `src/runtime/{engine/mistral5_instance.cpp,contract/option_table.cpp}`,
+  `tests/models/mistral5/test_chain_real.cpp`,
+  `tools/bench/mistral5_drafting.py`, `bench/README.md`,
+  `docs/{cli,serving}.md`. Additional expert bindings and
+  acceptance controls in §9.12.
+  - Same machine and builds as above and §11 at `63dbc9178`.
+    Python 3.11.15 `python -B -m py_compile
+    tools/bench/mistral5_drafting.py` and `python -B -m
+    tools.bench.mistral5_drafting --help` passed.
+    `--serve missing --artifact missing --out missing
+    --compare-screens --spec-min-p 0.5` refused before load.
+  - `INFERNIX_TEST_MISTRAL5_INDEXED=nano-screens-2.infernix
+    INFERNIX_TEST_MISTRAL5_SCREENED=1
+    infernix_mistral5_chain_real_test --indexed` passed.
+    Plan delta 113246208 bytes, zero under the cutoff.
+    Forced target rows matched on 16-token histories,
+    7/7 and 4/10 accepted for both heads. Gate 0 captured
+    60/254, 4 ordinary. Gate .5 eager and captured 51/123,
+    41 ordinary. Gate 1 eager 0/0, 154 ordinary.
+    C8 K2 6 full batches, 137/233 accepted, 6908 frames.
+    24 graphs measured 74 MiB under 96 MiB allowance.
+    Tested single and concurrent token IDs. No approval for
+    target screening. Free generation comparison pending.
+    Links, table widths and `git diff --cached --check` passed.
+
 - **Built (2026-12-18, Codex)** — `c8fe0ac0f`, claim `f377e4898`.
   `include/infernix/ops/linear.h`, `src/ops/linear/{linear.cpp,mxfp8/mxfp8_dispatch.{h,cpp}}`,
   `tests/ops/linear/test_mxfp8_a16.cpp`. Reuse the registered MXFP8
@@ -4663,6 +4696,63 @@ the code before it the cases fail (an unregistered profile).
   including early termination and changes of depth at the
   output limit. Keep these trace runs separate from stage 2
   deployment timings.
+
+- **Built (2026-12-19, Codex)** — `7865d2071`, claim
+  `b74705476`. `include/infernix/ops/resident_moe.h`,
+  `src/ops/resident_moe/resident_moe.cu`,
+  `src/models/mistral5/{load,execution}/mtp.{cpp,h}`,
+  `src/runtime/engine/mistral5_instance.cpp`,
+  `tests/models/mistral5/test_sparse_real.cpp`.
+  Bind a resident RG16 record bank or the alternative pair
+  of row matrices. Check the shape, A16 Use, complete bank
+  and unique representation. Read one code byte per thread
+  per 272-byte unit, accumulate the paired rows in FP32
+  and reduce in the BF16 control's order. Keep the BF16
+  capped activation table. No expert repacking on load.
+  - Windows RTX 5090 MSVC CUDA 13.4 Release, build at
+    `63dbc9178` in §11. `INFERNIX_TEST_MISTRAL5_ARTIFACT=<full>
+    infernix_mistral5_sparse_real_test` passed. 24 conversions,
+    233570304 B, peak slot 16760832 B. Cancellation and
+    redirecting the last scale source to BF16 were detected.
+    First-token relative L2 exact weights .001649, served
+    .001661, draft .001672. Real Q2 expert .001819.
+    Q4 and BF16 controls passed, draft stem .001378 and
+    122880 history bytes. History splits, next attention
+    and replacement matched.
+  - On synthetic 512-expert packed banks with ten selected
+    IDs including 0 and 511, reordered across 1, 2, 7 and
+    8 columns, decode E2M1 and UE8M0 on CPU and accumulate
+    both projections in FP64. Rounded intermediate matched
+    the table exactly. Worst entry relative L2 .001799
+    (limit .0028), gross within .001 + .004 × peak.
+    Packed and expanded BF16 outputs matched bitwise.
+    Moving the record boundary by one unit was refused.
+    Real MXFP4 MTP acceptance and throughput pending.
+    Links, table widths and `git diff --cached --check`
+    passed.
+
+- **Built (2026-12-19, Codex)** — `7865d2071`, claim
+  `d8871523c`. `src/core/temporary_switches.cpp`,
+  `src/runtime/engine/mistral5_instance.cpp`,
+  `tools/bench/{mistral5_acceptance,mistral5_drafting}.py`,
+  `tests/models/mistral5/test_acceptance.py` and
+  `bench/README.md`. Temporary
+  `INFERNIX_TMP_MISTRAL5_DRAFT_FRAMES` caps the resolved
+  count only for trials. Default zero leaves auto sizing
+  active. Match the verified ID, encoder and sources to the
+  comparison. Capture a route trace on the greedy then seeded
+  sequence to count actual verified prefixes and distinguish
+  emitted tokens from accepted drafts.
+  - Build at `63dbc9178` in §11. Windows Python 3.11.15
+    `python -B -m py_compile` on the three Python files,
+    `python -B -m tools.bench.mistral5_acceptance --help`
+    and `python -B -m unittest tests.models.mistral5.test_acceptance`
+    passed 2/2. Correction, bonus and stop-short examples
+    counted, altered frame pool and header, hole or empty
+    live prefix, wrong counters and n-gram/tree rounds
+    rejected. Actual stage 1 and removal of the temporary
+    switch after testing pending. Links, table widths and
+    `git diff --cached --check` passed.
 
 - **Claimed (2026-12-19, Codex)** — Complete the NVFP4
   projection arm of the §9.12 drafting trial. Keep the
@@ -6994,6 +7084,41 @@ Tests taken from bugs other engines found on related Ops:
   the same served BF16 arithmetic separately from total error.
   Require independent whole-capture G1 evidence. Keep plans
   and diagnostics distinct from release certification.
+
+- **Built (2026-12-19, Codex)** — `df93a10fc`, claim
+  `505463bc2`. `tools/quality/certify.py`,
+  `tests/quality/test_certify_plan.py`,
+  `docs/maintainer/model-quality.md`. LOCAL key
+  `mistral5` selects separate served, exact and experimental
+  Q8 configurations sharing a lossless reference. Use
+  `--reference-windows 8` to divide the main references
+  and twins without changing coverage or scoring positions.
+  Served INT8 is judged against the blocked design and its
+  own twin. No exact Nano INT8 reference is claimed.
+  - Windows i9-13900K Python 3.11.15 CUDA hidden, single
+    thread OMP/OpenBLAS, plugin autoload off. `python -B
+    -m py_compile tools/quality/certify.py
+    tests/quality/test_certify_plan.py` passed. For CPU-only
+    planning replace `certify.provenance` with a build and
+    mode stub in the test process to avoid the GPU query.
+    `python -B -c` calling `pytest.main` with
+    `-p no:cacheprovider -q tests/quality/test_certify_plan.py
+    --tb=short -k "mistral5 or every_input_is_made or
+    declared_designs_use or stored_items_are_made or
+    a_kv_format_is_judged"` passed 5/5, 21 deselected.
+    Extended the test to individual `--only` keys. First
+    rerun failed IndexError on a standalone executable with
+    no arguments. Check for a subcommand before reading it.
+    Rerun passed 5/5. With `-k "not a_step_finds and not
+    interrupted_step and not waits_for_it and not another_build
+    and not watchdog and not refused"` passed 20/20,
+    six deselected. Release plan 91 steps, 14 decisions,
+    five disclosures, ten checks. NVFP4 KV and blocked KV
+    on the lossless-only choice refused. G1 is mandatory
+    even for isolated exact or Q8 selections. No whole
+    certificate, independent G1 result or live planner
+    hardware probe from these tests. Links, table widths
+    and `git diff --cached --check` passed.
 
 - **Claimed (2026-12-18, Codex)** — O3/D4(b) weight decision.
   Predeclared criterion before the matched trial. Use the existing
