@@ -2053,6 +2053,85 @@ form, and `gdn_replay_fold`'s GDP geometry).
   from this experiment. Independent oracle and paired
   generation timings still due.
 
+- **Built (2026-12-19, Codex)** — `0c8c65f65`. Parallel BF16
+  prompt tiles for the six shapes in `8d5ac50e0`, T=17–16384.
+  Handles shorter tails with the existing skinny GEMV. No
+  additional storage in the workspace. No user flag. Preserves
+  the order of FMAs and the XOR reduction. Files
+  `src/ops/linear/bf16/{bf16_general.cu,bf16_dispatch.h,bf16_shapes.h,shapes/{mistral5,n96_k3072}.cu}`,
+  `src/ops/linear/linear.cpp`, `include/infernix/ops/linear.h`,
+  `tests/ops/linear/test_bf16_a16.cpp` and
+  `bench/ops/bf16_flash_next_sweep.cu`. Sweep retains the old
+  16-column loop as a separate control.
+  - Windows RTX 5090 MSVC Release CUDA 13.4.92. Python 3.11
+    `-B -c` saved the 102509568-byte benchmark built for
+    `52a029173` as `infernix_bench_invariant_control_c1a12b284.exe`.
+    `build_native_target.bat infernix_bench infernix_ops_linear_test infernix_mistral5_prefill_real_test infernix-serve infernix-certify infernix infernix-perplexity`
+    passed. `infernix_ops_linear_test.exe linear_bf16_a16 --prompt-grids`
+    passed. Per shape, all BF16 words equal one-column
+    A16Only at 15 widths 16–1025 including schedule boundaries.
+    Independent FP64 sampled GEMM on BF16 operands at 14 widths
+    17–16385 including fallback, A16 reduction criterion,
+    workspace bounds, guards and inputs passed. CUDA Graph
+    replay with sign-flipped inputs passed at 65 and 4096.
+    No new arithmetic fault injection. Comment changes came
+    after the build. Full model checks in `29dc4b98e` below.
+  - Same `infernix_bench.exe` arguments and IDs as §16.9
+    `5e033bef0`, K3 served INT8, no MMA, 32768 context.
+    Prompt chunks equal length for pp4096/pp16384, 4096 for
+    short cases. MX and GDP experimental switches unset.
+    Control then production, then production then control
+    for the long prompts. Python 3.11 `-B -c` validated
+    lengths, prompt fixture hashes and decode counts and
+    compared repetition medians within each fresh process.
+    Earlier dry run over the previous MX trial JSON failed
+    on quoting a Python f-string, corrected and reproduced
+    the earlier figures before reading the new reports.
+
+    | Prompt | Median TTFT ms forward | Reverse | Prefill tok/s forward | Reverse |
+    | --- | --- | --- | --- | --- |
+    | 4096 | 2135.73 → 1735.42 | 2136.36 → 1734.85 | 1920.96 → 2364.76 | 1920.35 → 2365.66 |
+    | 16384 | 7850.00 → 5171.57 | 7913.14 → 5326.14 | 2088.40 → 3171.03 | 2071.76 → 3078.81 |
+
+    TTFT fell on all 12 pairs (18.67–19.85% at 4K,
+    32.11–34.49% at 16K). Prefill throughput rose 23.10
+    and 23.19% at 4K, 51.84 and 48.61% at 16K.
+    Identical hits and routes, 6553/5382 frames and
+    340023040/566613760 B peak scratch in each arm.
+  - Forward short cases only (39, 97 and 22 tokens).
+    Median TTFT ms / decode tok/s, control → production.
+    Conv 67.89 → 56.22 / 183.90 → 181.99, struct 206.81 →
+    199.33 / 223.25 → 222.82, prose 25.32 → 24.08 /
+    211.89 → 210.95. Pooled decode −0.40% (200.47 →
+    199.67 tok/s, 2/9 faster, worst −1.26%, best +0.56%).
+    Total TTFT −3.96% and prefill −3.98%, both 8/9 shorter,
+    worst +11.09/+11.20%. Total wall 6.671 → 6.657 s,
+    6/9 shorter, worst +2.20%. Same acceptance and routes,
+    one fewer hit on prose. No decode launch change. Check
+    the reverse order to see whether the small cost recurs.
+  - `nsys profile` with §16.9 flags, one measured K3 pp4096
+    production repetition and one warmup. Same administrative
+    warning, CPU switches unavailable. Python SQLite interval
+    analysis as in §16.9. Span 1759.98 ms, busy 1752.70,
+    5802 kernels. BF16 prompt grid 160 calls, 457.80 ms
+    vs the earlier §16.9 40960 skinny calls. That older
+    trace also predates GDP, staging and index changes.
+    Expert tiles 737.74 ms, staging 846.32, transfers or waits
+    with no overlap 276.81. Attention and merge 208.22,
+    recurrent GDP 83.16. Sums overlap.
+  - Python 3.11 `-B -c` ran `cuobjdump --dump-resource-usage`
+    on `{bf16_general,product,qsa_index_select_fp8,nvfp4_pass}.cu.obj`.
+    BF16 8×8/4×8/16×4 used 212/128/142 registers, no stack.
+    Both GDP grids 172 registers, no stack. Index scores
+    128/64 registers, 128/0 B stack, merge 39 and 0.
+    §9.8 four-tile up/down 126/128 registers and 0 B stack
+    vs two tiles 72 each and 0/16 B stack, original 62/56
+    and 0/8 B. `python.exe -B tools/cuda_stack/check_pdl_wait.py check product.cu.obj qsa_index_select_fp8.cu.obj --cuobjdump $dump --jobs 1`
+    passed 11 kernels, no early loads or unreviewed origins.
+    `git diff --check` and `git diff --cached --check` passed.
+    Rebuilding the modified sweep itself still due. No wider
+    model or artifact claim.
+
 - **Built (2026-12-19, Codex)** — `d237f6fde` exposes
   `--fast-path bf16-prompt-mma` for served generation and
   scoring. Files `include/infernix/types.h`,
