@@ -4803,6 +4803,43 @@ the code before it the cases fail (an unregistered profile).
     Links, table widths and `git diff --cached --check`
     passed.
 
+- **Built (2026-12-19, Codex)** — Full control at
+  `2a81f2bfa`, `33f137de3`, `7865d2071`. Same converter,
+  verifier and native paths as above. Windows i9-13900K
+  Python 3.11.15 CUDA hidden, OMP/MKL six threads, OpenBLAS
+  one. `python -B -m tools.convert --model <checkpoint>
+  --recipe mistral5_nano --components text,mtp,vision
+  --device cpu --proposal --ranking
+  tekken-rank-1/ranking.train.counts.i64 --proposal-rows
+  131072 --screen-heads --mtp-forms
+  projections=bf16,experts=mxfp4_e2m1_g32_e8m0
+  --rebuild-component mtp=nano-screens-2.infernix
+  --out nano-mtp-ceiling-1.infernix` passed. 22 objects,
+  one paired bank, 20 BF16 matrices or vectors and one
+  FP32 object. Reported 102.8 s, 187 s including startup
+  and the retained-object comparison.
+  - `python -B -m tools.convert.verify_mistral5 --model
+    <checkpoint> --artifact nano-mtp-ceiling-1.infernix
+    --report nano-mtp-ceiling-1-verification.json` passed
+    in 140.5 s. ID `fc81d6c6233f4cbcb1c2ef18b6d0b774`.
+    All 512 MTP records checked, BF16 projection error
+    zero. 28 trunk banks, 1346 direct tensors, 104 stored
+    MXFP8 scales, 131072 proposal IDs, maximum screen
+    relative row L2 .438652, no unused checkpoint tensors.
+    Recipe 1, cast_direct 1 and import_mxfp4_bank 1.
+    Source SHA-256
+    `396ce7ae3180517b543f5b5c3b666ef63d23bafcc88060e97d981de2b63cc309`.
+    Packed payload SHA-256
+    `3c24da4af15e26e94366cb8eff4b61382f7d62276a9f7deda7968512e8762228`.
+  - Python 3.11.15 `-B -c` calling
+    `tools.bench.mistral5_acceptance.qualify` accepted
+    that ID with the common parent
+    `b2fd56c1660d4e8d80f8a7f241e2023f`. Substituting the
+    parent and its report correctly refused the unversioned
+    MTP encoder. No byte mutation on the full copy.
+    Acceptance and deployment comparisons still pending.
+    Links, tables and `git diff --cached --check` passed.
+
 - **Built (2026-12-19, Codex)** — `7865d2071`, claim
   `d8871523c`. `src/core/temporary_switches.cpp`,
   `src/runtime/engine/mistral5_instance.cpp`,
@@ -7323,6 +7360,27 @@ Tests taken from bugs other engines found on related Ops:
     four-sequence 512-token G1 comparison and long-context
     index selection are still open. Links, table widths and
     `git diff --cached --check` passed.
+
+- **Built (2026-12-19, Codex)** — `b5b9484bb`, same
+  four files as `9f9ec431e` above. Group equal-length
+  inputs to reuse each selected expert matrix, separating
+  all convolution, recurrence and attention histories.
+  `--mistral-checkpoint FILE.npz` uses the publisher's
+  pipeline handover after each layer. Verify identity,
+  shape and contents before resuming. Require lossless
+  BF16 storage of all three residual streams. This trades
+  checkpoint writes and a larger CPU working set for
+  resumability under bounded windows.
+  - Same Windows CPU environment, pinned fork and syntax
+    command as above. `python -B -m pytest -p no:cacheprovider
+    -q tests/quality/test_mistral5_shadow.py
+    tests/quality/test_shadow.py --tb=short`, 44/44 passed.
+    Checked independent GDP and attention histories, resume
+    at the next layer with no repeated earlier layer and
+    equal final outputs. Changing the identity or flipping a
+    saved residual bit failed restore. Real multi-sequence
+    conformance, memory and speed remain unverified.
+    Links, tables and `git diff --cached --check` passed.
 
 - **Claimed (2026-12-18, Codex)** — O3/D4(b) weight decision.
   Predeclared criterion before the matched trial. Use the existing
