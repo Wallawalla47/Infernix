@@ -222,7 +222,7 @@ void scoring(const char* path) {
     }
 }
 
-void generation(const char* path) {
+void generation(const char* path, bool mild) {
     auto o = options(path);
     o.mistral5_weights = Mistral5Weights::Served;
     o.kv_cache = KvCacheStorage::Int8Group64;
@@ -232,25 +232,40 @@ void generation(const char* path) {
     modules.push_back({"layers.1.ffn.ffn.w2", 12288, 3072});
     write(dir.path, modules);
     o.lora_path = dir.path;
+    if (mild) {
+        const auto config = dir.path / "adapter_config.json";
+        nlohmann::json value;
+        std::ifstream(config) >> value;
+        value["lora_alpha"] = .03125;
+        sw::write_json(config, value);
+    }
     RequestOptions request;
     request.stop.include_model_defaults = false;
     request.execution.requested_output_tokens = 28;
-    request.execution.sampling.temperature = 0;
+    request.execution.sampling.temperature = 0.0F;
     request.output.raw = true;
     std::vector<TokenId> expected;
+    auto input = prompt;
     {
         Engine engine(o);
-        expected = engine.generate(engine.prepare_tokens(prompt), request).generated_token_ids;
+        if (mild) {
+            input = engine.tokenize_text("Write a Python function that merges two sorted lists.\n\ndef merge(left, right):\n");
+        }
+        expected = engine.generate(engine.prepare_tokens(input), request).generated_token_ids;
         check(expected.size() == 28 && engine.memory_summary().adapter_bytes, "adapted prompt");
     }
     o.speculative.backend = SpeculativeBackend::Mtp;
     o.speculative.draft_tokens = 2;
     Engine engine(o);
-    const auto result = engine.generate(engine.prepare_tokens(prompt), request);
+    const auto result = engine.generate(engine.prepare_tokens(input), request);
     check(result.generated_token_ids == expected && result.speculative.drafted_tokens, "adapted MTP target mismatch");
     std::printf("PASS adapted K2 accepted %llu/%llu\n",
                 static_cast<unsigned long long>(result.speculative.accepted_tokens),
                 static_cast<unsigned long long>(result.speculative.drafted_tokens));
+    if (mild) {
+        check(result.speculative.accepted_tokens > 0 &&
+              result.speculative.accepted_tokens < result.speculative.drafted_tokens, "missing mixed MTP coverage");
+    }
 }
 
 } // namespace
@@ -262,10 +277,10 @@ int main(int argc, char** argv) {
             const auto* path = std::getenv("INFERNIX_TEST_MISTRAL5_ARTIFACT");
             if (!path || !*path) { return 77; }
             scoring(path);
-        } else if (argc == 2 && std::string_view(argv[1]) == "--full") {
+        } else if (argc == 2 && (std::string_view(argv[1]) == "--full" || std::string_view(argv[1]) == "--mild")) {
             const auto* path = std::getenv("INFERNIX_TEST_MISTRAL5_FULL");
             if (!path || !*path) { return 77; }
-            generation(path);
+            generation(path, std::string_view(argv[1]) == "--mild");
         } else { return 2; }
         return 0;
     } catch (const std::exception& e) {
