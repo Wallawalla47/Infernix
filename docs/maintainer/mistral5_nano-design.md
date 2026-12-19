@@ -6244,6 +6244,16 @@ Tests taken from bugs other engines found on related Ops:
     floor determination or external quality approval. Links,
     tables and `git diff --cached --check` passed.
 
+- **Claimed (2026-12-19, Codex)** — Locate the early chat
+  drift above on a complete 40-block prefix. Use the forced IQS
+  history at window 24, beginning with positions 0–127. Compare
+  both native activation profiles to served, FP8-blocked, MXFP8
+  design arithmetic at matched weights. Require the tapped logits
+  to agree with public scoring. Track the first differing residual,
+  relative error by layer and token, top-10 expert membership changes
+  and logits at the same positions. Check the exact and independent
+  comparator where available. No change to the gate or its masks.
+
 - **Built (2026-12-18, Codex)** — `49fdbfb6a` after `98cf252fd`.
   In `tools/quality/iqs.py`, `tests/quality/test_iqs.py` and
   `docs/maintainer/model-quality.md`, require the same identified
