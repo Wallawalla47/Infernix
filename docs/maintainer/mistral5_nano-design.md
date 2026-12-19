@@ -5027,6 +5027,15 @@ the code before it the cases fail (an unregistered profile).
     99.9686%. This is the observed text trial. Model-winner
     frequencies, proposal acceptance and speed remain separate.
 
+- **Claimed (2026-12-19, Codex)** — Basalt §16.9 motivates a
+  proposal-screen width trial. Keep all 131072 ranked Q4 and
+  2-bit rows resident for equal memory. Time 32768/65536/all
+  valid rows, rank order unchanged, full target verification,
+  and check generated IDs and acceptance with K1 and K3. A
+  prefix can omit forced specials. This isolates screen work
+  and omits Basalt's context rows. Use the converter for a
+  physical size change only if acceptance and timing warrant it.
+
 - **Built (2026-12-19, Codex)** — `416d985de` (claim
   `30d5715bb`). Indexed Q4 MTP with the full verifier.
   `src/models/mistral5/{execution/mtp.h,load/{mtp,trunk}.{cpp,h},program/{chain,score}.cpp}`,
