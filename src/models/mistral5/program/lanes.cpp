@@ -522,6 +522,7 @@ MemoryUsage Program::memory_usage() const noexcept {
     usage.device.cuda_graphs = graph_bytes_;
     usage.device.reserved = graph_allowance_ > graph_bytes_ ? graph_allowance_ - graph_bytes_ : 0;
     usage.device.weights = memory_summary().weights.capacity_bytes - usage.device.drafter;
+    usage.device.adapter = model_.lora.factors.bytes;
     usage.device.kv = plan_.state.main.payload_bytes() + plan_.pages.region.bytes;
     if (plan_.state.draft) { usage.device.mtp_kv = plan_.state.draft->payload_bytes(); }
     usage.device.kv_used = plan_.state.main.payload_bytes() / physical.capacity.main_kv_pages *

@@ -53,9 +53,9 @@ constexpr std::array kRules = {
     OptionRule{"--ngram-draft-tokens", kQwenModels | kInkling, 0, "", nullptr},
     OptionRule{"--ngram-min-match", kQwenModels | kInkling, 0, "", nullptr},
     OptionRule{"--ngram-tree-nodes", kQwenModels | kInkling, 0, "", nullptr},
-    // Adapters. LoRA: the dense Qwen3.5 models, Qwen4-35B-A3B and Inkling 2; the 122B refuses it (offloaded experts,
-    // validate_engine_options), the resident Qwen3.5 MoE and Flash-Next at their binding.
-    OptionRule{"--lora", kDense | kQwen4Moe | kInkling, 0, "", nullptr},
+    // LoRA supports dense Qwen3.5, Qwen4-35B-A3B, Inkling 2 and Nano.
+    // The resident Qwen3.5 MoE and Flash-Next refuse it at binding.
+    OptionRule{"--lora", kDense | kQwen4Moe | kInkling | kMistral5, 0, "", nullptr},
     // The Looped Qwen adapters (docs/looped-qwen.md): the Qwen3.8-27B's with its pass controls, Flash-Next's and
     // Qwen4-35B-A3B's at a fixed depth (the prompt split only on Qwen4-35B-A3B, whose adapter has no low-rank
     // updates). The 122B refuses them (validate_engine_options), the resident Qwen3.5 MoE at its load.

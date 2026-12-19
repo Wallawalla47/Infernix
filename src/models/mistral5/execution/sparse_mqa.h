@@ -8,6 +8,8 @@
 
 namespace infernix::models::mistral5 {
 
+struct LoraLayer;
+
 // Borrowed operands in converter parent order. Both the trunk and drafter
 // use the same mixer. The caller handles the input RMSNorm and residual.
 struct SparseMqaOperands {
@@ -21,6 +23,7 @@ struct SparseMqaOperands {
     ops::LinearPolicy policy = ops::LinearPolicy::A16Only;
     bool lossless = false; // exact computation, including after reference cache decoding
     bool mxfp8_inputs = false;
+    const LoraLayer* lora = nullptr;
 };
 
 struct SparseMqaCache {

@@ -41,12 +41,12 @@ std::size_t TrunkPlan::constant_bytes() const {
 }
 
 std::size_t TrunkPlan::device_bytes() const {
-    return direct.device_capacity_bytes + converted.bytes + constant_bytes();
+    return direct.device_capacity_bytes + converted.bytes + constant_bytes() + lora.bytes;
 }
 
 TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions options) {
     const auto& [lossless, reference, a8, a4_prompt, vision, stream_experts, draft, indexed_head, screen,
-                 target_screen] = options;
+                 target_screen, lora_path] = options;
     if (a4_prompt && (lossless || a8)) { throw std::invalid_argument("invalid Mistral 5 A4 combination"); }
     if (a8 && lossless) { throw std::invalid_argument("native A8 and lossless execution are exclusive"); }
     if (set == WeightSet::Automatic) { throw std::invalid_argument("Mistral 5 weight set must be resolved"); }
@@ -109,6 +109,7 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions
         if (lossless) { throw std::invalid_argument("Mistral 5 exact arithmetic takes text only"); }
         plan.vision = bind_vision(binder, cfg, *vision != VisionOffload::Off);
     }
+    plan.lora = bind_lora(cfg, plan.layers, lora_path, lossless);
     plan.direct = std::move(binder).finish();
     if (draft) {
         std::vector<bool> selected(plan.direct.object_count);
@@ -171,7 +172,9 @@ TextTrunk load_trunk(const artifact::Reader& reader, TrunkPlan&& plan, DeviceCon
     std::size_t i = 0;
     std::vector<artifact::ObjectHandle> banks;
     std::vector<std::uint64_t> strides;
+    trunk.lora = prepare_lora(plan.lora, plan.layers.size(), device != nullptr);
     for (const auto& binding : plan.layers) {
+        const auto* adapter = trunk.lora.layers.empty() ? nullptr : &trunk.lora.layers[trunk.layers.size()];
         auto& layer = trunk.layers.emplace_back();
         layer.wide = wide_block(binding.wide, trunk.backing);
         if (const auto* g = std::get_if<GdpBinding>(&binding.mixer)) {
@@ -180,18 +183,23 @@ TextTrunk load_trunk(const artifact::Reader& reader, TrunkPlan&& plan, DeviceCon
         } else {
             layer.mixer = sparse_mqa_operands(std::get<SparseMqaBinding>(binding.mixer), trunk.backing, trunk.converted);
         }
-        std::visit([&](auto& p) { p.lossless = trunk.lossless; }, layer.mixer);
+        std::visit([&](auto& p) {
+            p.lossless = trunk.lossless;
+            p.lora = adapter;
+        }, layer.mixer);
         if (auto* sparse = std::get_if<SparseMqaOperands>(&layer.mixer)) {
             sparse->mxfp8_inputs = plan.mxfp8_inputs;
         }
         if (binding.ffn) {
             layer.ffn = ffn_operands(*binding.ffn, trunk.backing, trunk.converted);
             layer.ffn->lossless = trunk.lossless;
+            layer.ffn->lora = adapter;
             layer.ffn->mxfp8_inputs = plan.mxfp8_inputs;
         }
         if (binding.latent) {
             layer.latent = latent_operands(*binding.latent, trunk.backing, trunk.converted);
             layer.latent->lossless = trunk.lossless;
+            layer.latent->lora = adapter;
             layer.mxfp8_experts = plan.mxfp8_experts;
             if (plan.stream_experts) {
                 // MXFP4 carries all exponents in the record itself.

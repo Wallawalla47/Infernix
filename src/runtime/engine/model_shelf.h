@@ -63,7 +63,7 @@ struct ModelKey {
     int device                        = 0;
     std::vector<FileStamp> files;
     std::vector<artifact::ArtifactId> artifacts;
-    // A Qwen4 --lora adapter's configuration, which sets every module's scale (alpha), by content: an edit that keeps
+    // A Qwen4 or Mistral 5 --lora adapter's configuration by content. An edit that keeps
     // the file's size and time is still another adapter (candidates RX-314).
     std::string lora_config_sha256;
     models::LoadOptions load;
@@ -96,8 +96,8 @@ struct LoraFiles {
 // The key of a start of `architecture` with `options` whose loader takes `load` from the artifact `reader` opened
 // (Inkling 2: a start without a drafter loads the same weights for generation and scoring, so the purpose is left out
 // there). A --draft-model companion is opened as the loader opens it: its ID and every file it declares (candidates
-// RX-295), so a refreshed continuation volume is another model. A Qwen4 start's `lora` files are stamped, and its
-// configuration's content digested, whichever form --lora took; other files in the adapter's folder are not the key's.
+// RX-295), so a refreshed continuation volume is another model. Qwen4 and Nano stamp both `lora` files and digest the
+// configuration for either form of --lora. Other files in the folder do not affect the key.
 [[nodiscard]] ModelKey model_key(models::Architecture architecture, const EngineOptions& options,
                                  const models::LoadOptions& load, const artifact::Reader& reader,
                                  const LoraFiles& lora = {});

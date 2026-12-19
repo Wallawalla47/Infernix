@@ -17,6 +17,7 @@
 #include <array>
 #include <chrono>
 #include <cwchar>
+#include <sstream>
 #include <stdexcept>
 
 namespace infernix::runtime {
@@ -28,7 +29,7 @@ bool candidate(const EngineOptions& options, FastPath path) {
     return std::find(paths.begin(), paths.end(), path) != paths.end();
 }
 
-void check_outputs(const EngineOptions& o, const artifact::Reader& reader) {
+void check_outputs(const EngineOptions& o, const artifact::Reader& reader, const artifact::PeftLoraAdapter* adapter) {
     const auto same = [](const std::filesystem::path& a, const std::filesystem::path& b) {
         std::error_code error;
         if (std::filesystem::equivalent(a, b, error)) { return true; }
@@ -42,6 +43,9 @@ void check_outputs(const EngineOptions& o, const artifact::Reader& reader) {
                              m::cpu_rate_path(o)};
     for (std::size_t i = 0; i < outputs.size(); ++i) {
         if (outputs[i].empty()) { continue; }
+        if (adapter && (same(outputs[i], adapter->weights_path()) || same(outputs[i], adapter->config_path()))) {
+            throw std::invalid_argument("Mistral 5 output path overlaps the LoRA adapter");
+        }
         if (!o.expert_stripe_path.empty() && same(outputs[i], o.expert_stripe_path)) {
             throw std::invalid_argument("Mistral 5 output path overlaps the expert stripe");
         }
@@ -139,10 +143,10 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
         o.original_int8_prefill_kernel || o.original_nvfp4_prefill_kernel) {
         throw std::invalid_argument("Mistral 5 does not support the requested precision or kernel override");
     }
-    if (!o.lora_path.empty() || !o.loop_adapter_path.empty() || !o.ablate_sidecar_path.empty() ||
+    if (!o.loop_adapter_path.empty() || !o.ablate_sidecar_path.empty() ||
         !o.chat_template_path.empty() || o.dynamic_ablation || o.loop_passes || o.loop_default_passes ||
         o.loop_prompt_split || o.loop_cd_omega != 0 || !o.ngram_volume_path.empty()) {
-        throw std::invalid_argument("Mistral 5 takes native text without adapters or ablation");
+        throw std::invalid_argument("Mistral 5 does not support loop adapters, ablation, template overrides or n-gram volumes");
     }
     if (o.expert_tail_skip && (o.expert_tail_skip >= 10 || scoring || !o.fast_paths ||
                                !m::cpu_assist_requested(o))) {
@@ -277,7 +281,6 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
                                        const std::shared_ptr<ModelShelf>& shelf) {
     const auto start = std::chrono::steady_clock::now();
     artifact::Reader reader(o.artifact_path);
-    check_outputs(o, reader);
     StartupPhaseScope planning(o.startup_observer, StartupPhase::TargetPlan);
     artifact::Binder resources(reader);
     const auto token = resources.resource("text", "tekken.json");
@@ -289,14 +292,16 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
             .stream_experts = streamed, .draft = o.speculative.backend == SpeculativeBackend::Mtp,
             .indexed_head = o.speculative.proposal_head == ProposalHead::Optimized,
             .screen = o.head_screens && !o.speculative.draft_min_p,
-            .target_screen = candidate(o, FastPath::ScreenedLmHead)});
+            .target_screen = candidate(o, FastPath::ScreenedLmHead),
+            .lora_path = streamed ? std::filesystem::path{} : o.lora_path});
         p.direct.host_reserve_bytes = o.ram_free_bytes;
         p.bf16_logits = o.logits_dtype == LogitsDtype::BF16;
         if (streamed) { p.expert_stripe = o.expert_stripe_path; }
         return p;
     };
     auto plan = bind(false);
-    const auto weights = plan.device_bytes();
+    check_outputs(o, reader, plan.lora.adapter.get());
+    const auto weights = plan.device_bytes() - plan.lora.bytes;
     WeightConversionSummary conversion;
     conversion.weight_set = o.mistral5_weights == Mistral5Weights::Default ? "default"
                           : o.mistral5_weights == Mistral5Weights::Served ? "served" : "exact";
@@ -329,7 +334,11 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         }
         load.lossless = o.lossless;
         load.reference = o.reference;
-        shelf_key = model_key(models::Architecture::Mistral5, o, load, reader);
+        LoraFiles files;
+        if (const auto& a = plan.lora.adapter) {
+            files = {a->weights_path(), a->config_path(), a->config_text()};
+        }
+        shelf_key = model_key(models::Architecture::Mistral5, o, load, reader, files);
         lease = shelf->lease_offloaded(*shelf_key);
     }
     auto host = host_memory_snapshot();
@@ -358,15 +367,21 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     const auto ledger = expert_offload::plan_host_memory(host, demand);
     const bool streamed = keys && (exclusive || !o.expert_stripe_path.empty() ||
                                     ledger.placement == expert_offload::ExpertPlacement::Tier);
-    if (streamed) { plan = bind(true); }
+    if (streamed) {
+        // Tier placement changes only the expert banks. Retain the
+        // same parsed PEFT files and scales that named the lease.
+        auto tier = bind(true);
+        tier.lora = std::move(plan.lora);
+        plan = std::move(tier);
+    }
     const auto pinned = plan.direct.pinned_capacity_bytes;
     const auto channel = (assist ? m::cpu_channel_bytes() : streamed ? sizeof(std::uint32_t) : 0) +
                          (streamed ? m::fetch_channel_bytes() : 0);
     plan.direct.later_pinned_bytes += channel;
     const auto headroom = expert_offload::display_headroom(vram.display, false, o.vram_headroom_bytes);
     const auto arch = std::string(models::architecture_name(models::Architecture::Mistral5));
-    const auto allocations = std::array<std::uint64_t, 5>{plan.direct.device_capacity_bytes, plan.converted.bytes,
-        plan.constant_bytes(), assist ? sizeof(std::uint32_t) : 0, streamed ? sizeof(std::uint32_t) : 0};
+    const auto allocations = std::array<std::uint64_t, 6>{plan.direct.device_capacity_bytes, plan.converted.bytes,
+        plan.constant_bytes(), plan.lora.bytes, assist ? sizeof(std::uint32_t) : 0, streamed ? sizeof(std::uint32_t) : 0};
     const auto required = planned_start_device_bytes(allocations);
     const auto free = free_device_bytes(vram);
     const auto after = planned_free_after_weights(free, required);
@@ -524,6 +539,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         plan_readings(*planned, device.props.name, vram, host, o);
         auto& v = planned->vram;
         v.weights_bytes = weights;
+        if (plan.lora.bytes) { v.adapter_bytes = plan.lora.bytes; }
         v.kv_bytes = payload;
         v.kv_tokens = pages * 64;
         v.page_group_tokens = 64;
@@ -592,6 +608,23 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     if (o.kv_cache == KvCacheStorage::Fp8Blocked) { summary.prefill_signature += "-fp8-blocked"; }
     if (plan.bf16_logits) { summary.prefill_signature += "-bf16-logits"; }
     summary.fast_paths_disabled = !o.fast_paths;
+    if (const auto& a = plan.lora.adapter) {
+        const auto& modules = a->modules();
+        const auto [lo, hi] = std::minmax_element(modules.begin(), modules.end(),
+            [](const auto& x, const auto& y) { return x.rank < y.rank; });
+        const auto [small, large] = std::minmax_element(modules.begin(), modules.end(),
+            [](const auto& x, const auto& y) { return x.scale < y.scale; });
+        std::ostringstream label;
+        label << a->weights_path().parent_path().string() << ": " << modules.size() << " projections, rank "
+              << lo->rank;
+        if (lo->rank != hi->rank) { label << ".." << hi->rank; }
+        label << ", scale " << small->scale;
+        if (small->scale != large->scale) { label << ".." << large->scale; }
+        label << ", " << a->dtype() << " factors, base " << (a->base_model().empty() ? "unnamed" : a->base_model());
+        summary.lora_adapter = label.str();
+        publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info, "Mistral 5 LoRA %s, %.2f MiB device factors",
+                           summary.lora_adapter.c_str(), plan.lora.bytes / 1048576.0);
+    }
     summary.request_invariant = !o.expert_a4_activations && o.expert_tail_skip == 0 && !plan.target_screen;
     if (plan.draft && !o.speculative.draft_min_p) {
         summary.fast_paths_applicable.emplace_back("sampled-mtp-drafts");

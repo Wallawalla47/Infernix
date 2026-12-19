@@ -5,6 +5,8 @@
 
 namespace infernix::models::mistral5 {
 
+struct LoraLayer;
+
 struct LatentOperands {
     Weight router;
     Tensor bias, norm;
@@ -12,6 +14,7 @@ struct LatentOperands {
     float scale;
     ops::LinearPolicy policy = ops::LinearPolicy::A16Only;
     bool lossless = false;
+    const LoraLayer* lora = nullptr;
 };
 
 // One workspace, reused across dispatch. Caller owns the routing buffers,

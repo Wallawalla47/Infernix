@@ -49,8 +49,9 @@ void mixer(const GdpOperands& p, int n, const Tensor& x, const GdpState& initial
         }
         capture(x);
     }
-    const auto project = [&](const Tensor& in, const Weight& weight, Tensor& result) {
+    const auto project = [&](const Tensor& in, const Weight& weight, Tensor& result, LoraGroup LoraLayer::* site) {
         project_columns(in, weight, result, n, p.policy, p.lossless, work, stream);
+        adapt_projection(p.lora, site, in, result, n, p.lossless, work, stream);
     };
     auto frame = work.scope();
     Tensor y = work.alloc(DType::BF16, {64, 24, n});
@@ -90,13 +91,15 @@ void mixer(const GdpOperands& p, int n, const Tensor& x, const GdpState& initial
                     if constexpr (run) {
                         ops::gdn_input_proj(x, p.input, qkv, z, p.policy, work, stream);
                     } else {
+                        auto scratch = work.scope();
                         const auto bytes = ops::gdn_input_proj_workspace_capacity_bytes(
                             p.input.qtype, 18432, 3072, p.policy, 1, n);
                         if (bytes) { (void)work.alloc_bytes(bytes); }
                     }
+                    adapt_projection(p.lora, &LoraLayer::input, x, qkv, n, false, work, stream, &z);
                 } else {
                     Tensor parent = work.alloc(DType::BF16, {18432, n});
-                    project(x, p.input, parent);
+                    project(x, p.input, parent, &LoraLayer::input);
                     if constexpr (run) {
                         capture(parent);
                         Tensor* split[] = {&qkv, &z};
@@ -124,7 +127,7 @@ void mixer(const GdpOperands& p, int n, const Tensor& x, const GdpState& initial
                 }
             }
             Tensor logits = work.alloc(DType::BF16, {96, n});
-            project(x, p.gates, logits);
+            project(x, p.gates, logits, &LoraLayer::gates);
             Tensor g, beta;
             if (p.lossless || !batch) {
                 g = work.alloc(DType::FP32, {24, n});
@@ -168,7 +171,7 @@ void mixer(const GdpOperands& p, int n, const Tensor& x, const GdpState& initial
         }
     }
     capture(y);
-    project(y.view({1536, n}), p.output, out);
+    project(y.view({1536, n}), p.output, out, &LoraLayer::output);
     capture(out);
     if (remaining) { throw std::runtime_error("incomplete GDP capture"); }
 }

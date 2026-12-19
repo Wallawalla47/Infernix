@@ -5,6 +5,7 @@
 #include "infernix/ops/lossless_linear.h"
 #include "infernix/ops/mxfp8_activation.h"
 #include "infernix/ops/mxfp8_product.h"
+#include "models/mistral5/execution/lora.h"
 
 #include <type_traits>
 
@@ -43,6 +44,22 @@ void project_columns(const Tensor& input, const Weight& weight, Tensor& output, 
     } else {
         const auto bytes = projection_scratch(weight, columns, policy, lossless, mxfp8_inputs);
         if (bytes) { (void)work.alloc_bytes(bytes); }
+    }
+}
+
+// Base and adapter run in sequence. Their transients share
+// the same frame, with the rounded base output live through both.
+template <class Arena>
+void adapt_projection(const LoraLayer* layer, LoraGroup LoraLayer::* member,
+                      const Tensor& x, Tensor& y, int columns, bool lossless,
+                      Arena& work, cudaStream_t stream, Tensor* gate = nullptr) {
+    if (!layer || !(layer->*member).count) { return; }
+    const auto& group = layer->*member;
+    if constexpr (std::is_same_v<Arena, WorkspaceArena>) {
+        add_lora(group, x, y, lossless, work, stream, gate);
+    } else {
+        auto scope = work.scope();
+        (void)work.alloc_bytes(lora_workspace_bytes(group, columns, lossless));
     }
 }
 

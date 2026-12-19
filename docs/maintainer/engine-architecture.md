@@ -225,7 +225,14 @@ Mistral 5 Nano uses the same placement lease. The shelf keeps the
 immutable trunk, including its converted weights and Tekken vocabulary.
 The key records the resolved weight set, logit precision, exact or
 reference arithmetic, expert activation choice, drafter, head, vision
-placement and optional stripe. Generation without a drafter or vision
+placement and optional stripe. For LoRA the trunk owns the immutable
+factor allocation. The key includes both PEFT files and a digest of
+the configuration bytes the loader parsed. The binding maps checkpoint
+positions to packed projection rows. Each adapted projection shares
+its temporary space with a subsequent shrink and update of the rounded
+output. The split GDP gate has its own destination. The adapter changes
+the target used for verification and leaves the drafter's weights alone.
+Generation without a drafter or vision
 can hand those weights to scoring. A hit creates a fresh frontend,
 Program, expert cache and tier service. No mutable sequence state,
 graph or in-flight transfer survives the handover.

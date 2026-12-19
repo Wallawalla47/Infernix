@@ -101,9 +101,9 @@ ModelKey model_key(models::Architecture architecture, const EngineOptions& optio
     // absolute) in the load options must not make the same files another model (DR RX-1158).
     key.load.draft_model  = normalized(load.draft_model);
     key.load.loop_adapter = normalized(load.loop_adapter);
-    if (architecture == models::Architecture::Qwen4) {
-        // A Qwen4 Model holds the --lora binding and the --ablate sidecar's binding (its Parameters read their files):
-        // a changed adapter or sidecar is another model. The adapter is its two files as the loader resolved them (the
+    if (architecture == models::Architecture::Qwen4 || architecture == models::Architecture::Mistral5) {
+        // Qwen4 holds the LoRA and ablation bindings. Nano holds its materialized LoRA factors.
+        // A changed adapter or sidecar is another model. The adapter is its two files as the loader resolved them (the
         // configuration's alpha scales every module), not whatever else its folder holds.
         stamp(lora.weights, key.files);
         stamp(lora.config, key.files);

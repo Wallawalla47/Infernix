@@ -114,6 +114,15 @@ infernix_add_test(infernix_mistral5_engine_real_test GPU
   LIBRARIES infernix_engine infernix::json)
 set_tests_properties(infernix_mistral5_engine_real_test PROPERTIES SKIP_RETURN_CODE 77)
 
+infernix_add_test(infernix_mistral5_lora_test GPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lora.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime infernix_core infernix::json)
+foreach(route slice full)
+  add_test(NAME infernix_mistral5_lora_${route}_real_test COMMAND infernix_mistral5_lora_test --${route})
+  set_tests_properties(infernix_mistral5_lora_${route}_real_test PROPERTIES
+    SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS gpu TIMEOUT 450)
+endforeach()
+
 infernix_add_test(infernix_mistral5_host_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_host_real.cpp"
   LIBRARIES infernix_engine infernix::json)

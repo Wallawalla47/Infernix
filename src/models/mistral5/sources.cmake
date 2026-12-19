@@ -8,6 +8,7 @@ target_sources(infernix_model_loading PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/load/wide.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/load/latent.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/load/trunk.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/load/lora.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/load/mtp.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/load/sparse_mqa.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/load/vision.cpp"
@@ -16,6 +17,7 @@ target_sources(infernix_model_loading PRIVATE
 # the reply parser (channels and calls of a generated turn) and the output session around it.
 target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/execution/gdp.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/execution/lora.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/ffn.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/block.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/latent.cpp"

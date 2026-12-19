@@ -3,6 +3,7 @@
 #include "models/mistral5/load/ffn.h"
 #include "models/mistral5/load/gdp.h"
 #include "models/mistral5/load/latent.h"
+#include "models/mistral5/load/lora.h"
 #include "models/mistral5/load/mtp.h"
 #include "models/mistral5/load/sparse_mqa.h"
 #include "models/mistral5/load/vision.h"
@@ -34,6 +35,7 @@ struct TrunkPlan {
     TextConfig config;
     artifact::MaterializationPlan direct;
     LoadMatrixPlan converted;
+    LoraBinding lora;
     std::vector<GdpConstants> constants;
     std::vector<LayerBinding> layers;
     artifact::ParameterReference embedding;
@@ -67,6 +69,7 @@ struct TextTrunk {
     std::shared_ptr<const text::Tokenizer> tokenizer;
     std::optional<runtime::expert_offload::ExpertStore> expert_store;
     LoadedMatrices converted;
+    LoraParameters lora;
     double conversion_seconds = 0;
     DeviceBuffer constants;
     std::unique_ptr<AddressReservation> reservation;
@@ -81,7 +84,7 @@ struct TextTrunk {
     const std::uint16_t* expert_activation = nullptr;
 
     [[nodiscard]] std::uint64_t device_weight_bytes() const noexcept {
-        return backing.stats().device_capacity_bytes + converted.storage.bytes + constants.bytes;
+        return backing.stats().device_capacity_bytes + converted.storage.bytes + constants.bytes + lora.factors.bytes;
     }
 
     [[nodiscard]] std::uint64_t pinned_weights() const {
@@ -100,6 +103,7 @@ struct TrunkOptions {
     bool indexed_head = false;
     bool screen = false;
     bool target_screen = false;
+    std::filesystem::path lora_path;
 };
 
 [[nodiscard]] TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions options = {});

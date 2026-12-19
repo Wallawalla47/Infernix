@@ -39,8 +39,9 @@ void mixer(const SparseMqaOperands& p, int n, int context, KvCacheStorage storag
     const bool separate = p.index_weights.n != 0;
     require_matrix(p.index_key, separate ? 128 : 132, 3072);
     if (separate) { require_matrix(p.index_weights, 4, 3072); }
-    const auto project = [&](const Tensor& input, const Weight& w, Tensor& result) {
+    const auto project = [&](const Tensor& input, const Weight& w, Tensor& result, LoraGroup LoraLayer::* site) {
         project_columns(input, w, result, n, p.policy, p.lossless, work, stream, p.mxfp8_inputs);
+        adapt_projection(p.lora, site, input, result, n, p.lossless, work, stream);
     };
     auto frame = work.scope();
     Tensor attended = work.alloc(DType::BF16, {4096, n});
@@ -70,7 +71,7 @@ void mixer(const SparseMqaOperands& p, int n, int context, KvCacheStorage storag
         if (bound <= 2048) {
             auto index = work.scope();
             Tensor packed = work.alloc(DType::BF16, {p.index_key.n, n});
-            project(x, p.index_key, packed);
+            project(x, p.index_key, packed, &LoraLayer::index_key);
             append_key(packed);
             if constexpr (run) {
                 CUDA_CHECK(cudaMemsetAsync(counts.data, 0xff, counts.bytes(), stream));
@@ -92,14 +93,14 @@ void mixer(const SparseMqaOperands& p, int n, int context, KvCacheStorage storag
                             ops::layer_norm(x, p.query_norm, p.query_bias, 1e-6F, z, stream);
                         }
                     }
-                    project(z, p.index_query, query);
+                    project(z, p.index_query, query, &LoraLayer::index_query);
                 }
                 Tensor packed = work.alloc(DType::BF16, {p.index_key.n, n});
-                project(x, p.index_key, packed);
+                project(x, p.index_key, packed, &LoraLayer::index_key);
                 Tensor weights;
                 if (separate) {
                     weights = work.alloc(DType::BF16, {4, n});
-                    project(x, p.index_weights, weights);
+                    project(x, p.index_weights, weights, &LoraLayer::index_weights);
                 }
                 if constexpr (run) {
                     if (!separate) { weights = packed.slice(0, 128, 4); }
@@ -122,7 +123,7 @@ void mixer(const SparseMqaOperands& p, int n, int context, KvCacheStorage storag
         {
             auto parent = work.scope();
             Tensor projected = work.alloc(DType::BF16, {4608, n});
-            project(x, p.qkv, projected);
+            project(x, p.qkv, projected, &LoraLayer::input);
             if constexpr (run) {
                 Tensor* parts[] = {&q, &k, &v};
                 ops::split_rows(projected, parts, stream);
@@ -231,7 +232,7 @@ void mixer(const SparseMqaOperands& p, int n, int context, KvCacheStorage storag
             }
         }
     }
-    project(attended, p.output, out);
+    project(attended, p.output, out, &LoraLayer::output);
 }
 
 } // namespace

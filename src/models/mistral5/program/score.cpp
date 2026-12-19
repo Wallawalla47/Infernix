@@ -222,6 +222,7 @@ MemorySummary Program::memory_summary() const {
     const auto weights = model_.backing.stats().device_capacity_bytes + model_.converted.storage.bytes +
                          model_.constants.bytes;
     m.weights = {weights, weights, weights};
+    m.adapter_bytes = model_.lora.factors.bytes;
     m.sequence = {plan_.state.bytes, plan_.state.bytes, plan_.state.bytes};
     const auto workspace = plan_.bytes - plan_.state.bytes;
     const auto fixed = workspace - plan_.main.bytes - plan_.experts.bytes;

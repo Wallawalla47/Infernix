@@ -6,6 +6,8 @@
 
 namespace infernix::models::mistral5 {
 
+struct LoraLayer;
+
 struct GdpOperands {
     Weight input, gates, output; // QKVZ, decay/beta, Wo
     Tensor taps;                 // [16896,4] in tap-major storage
@@ -14,6 +16,7 @@ struct GdpOperands {
     float eps;
     ops::LinearPolicy policy = ops::LinearPolicy::A16Only;
     bool lossless = false;
+    const LoraLayer* lora = nullptr;
 };
 
 struct GdpState {

@@ -815,8 +815,8 @@ struct EngineOptions {
     std::filesystem::path artifact_path;
     // A LoRA adapter applied at runtime (--lora): a Hugging Face PEFT adapter's directory, or its
     // adapter_model.safetensors with adapter_config.json beside it. Every projection it targets computes
-    // W x + s B (A x) exactly (include/infernix/ops/lora.h); the artifact is unchanged. Qwen3.5 dense models and
-    // Inkling 2.
+    // W x + s B (A x) under the route's rounding rules (docs/lora.md). Qwen3.5 dense models,
+    // Qwen4-35B-A3B, Inkling 2 and Mistral 5 Nano.
     std::filesystem::path lora_path;
     // A recurrent-depth loop adapter applied at runtime (--loop-adapter, docs/looped-qwen.md): the directory of a
     // Looped Qwen adapter's ckpt_*.safetensors and ckpt_*.json, or that .safetensors. The core layers run loop_passes
