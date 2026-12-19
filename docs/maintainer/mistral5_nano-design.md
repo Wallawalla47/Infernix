@@ -2860,6 +2860,88 @@ the code before it the cases fail (an unregistered profile).
   route. Compare prompt throughput, matched-history KL and
   subsequent decode before considering any change of defaults.
 
+- **Built (2026-12-19, Codex)** — `6e7d2daa2` (claim
+  `9b5022d07`). `include/infernix/ops/offloaded_sparse_moe.h`,
+  `src/ops/common/mma.cuh`, `src/ops/offloaded_sparse_moe/cuda/
+  {moe_layer.cu,narrow_mxfp4.cuh,nvfp4_pass.cu,passes.h,
+  wide_expert.h,wide_expert.cu}`, `mxfp4_a8.cuh` generalized
+  to `mxfp4_mx.cuh`, `tests/ops/test_offloaded_moe_mxfp4.cu`.
+  Two K32 UE8M0 scales per K64 MMA. Encode adjacent groups
+  independently with the smallest exponent covering peak/6.
+  Code zero flushes the group. FP32 accumulation, BF16 up
+  boundary, table ReLU², then the same MXFP4 codec for h.
+  Encoded x 408 B per token, h 2176 B per routed entry.
+  No A16 CPU substitution. Assembler check in §6.1.
+  - Windows RTX 5090 MSVC Release CUDA 13.4.92
+    `build_native_target.bat infernix_ops_offloaded_moe_test
+    infernix_ops_sampling_test infernix_launcher_test
+    infernix_mistral5_constraints_real_test
+    infernix_mistral5_reply_parser_test infernix_mistral5_output_session_test
+    infernix_mistral5_frontend_real_test infernix_option_matrix_test
+    infernix_mistral5_cpu_assist_real_test infernix_mistral5_prefill_real_test`
+    passed. With `INFERNIX_MXFP4_EXPERT_FIXTURE=.../fixtures/l5e74;.../fixtures/l30e1`,
+    `infernix_ops_offloaded_moe_test offloaded_moe_mxfp4`
+    passed. A16 exact. FP64 over unpacked E2M1 and scales
+    with independent nearest-even activation encoding and
+    BF16 boundaries. Per-entry limits .04 relative L2 and
+    1/256 + .06 × peak absolute error. A4 worst
+    .00183825 L2, .00376205 error/peak, A8 .00183239,
+    .00383028. Widths 1,2,7,8,9,16,17,65,513. Includes
+    BF16 peak at 6 and next value, ties, signs, tiny groups,
+    nonuniform scales, guard zones, direct vs staged and
+    graph repeats. Swapped output halves caught, CPU
+    channel rejected.
+  - Same test plus `--bench-a4`, `--bench-a8`, `--bench`,
+    each followed by `2 1 8 16 64 128 512 4096`, that order.
+    Same spread-2 top-10 resident fixture and graph
+    aggregation as `020539117`. Layer call µs below.
+
+  | Columns | A16 | A8 | A4 |
+  |---:|---:|---:|---:|
+  | 1 | 40.45 | 61.54 | 48.26 |
+  | 8 | 197.00 | 157.00 | 155.96 |
+  | 16 | 355.25 | 275.46 | 273.99 |
+  | 64 | 1060.81 | 716.41 | 708.49 |
+  | 128 | 1594.82 | 922.51 | 899.19 |
+  | 512 | 3160.45 | 1739.07 | 1672.79 |
+  | 4096 | 19732.89 | 10824.21 | 10250.94 |
+
+  - A4 lost 19.3% at T1 vs A16 and won at the six larger
+    tested widths. 4096 took 48.05% less time than A16,
+    5.30% less than A8. One run per arm. No claim of
+    deployment benefit, model quality or default eligibility.
+    Local links, tables and `git diff --cached --check` passed.
+
+- **Built (2026-12-19, Codex)** — `e6f711fec`, controls
+  for `6e7d2daa2` and §11 tail skip. `src/models/mistral5/
+  {load/trunk.h,load/trunk.cpp,execution/trunk.h,execution/trunk.cpp,
+  program/program.h,program/generation.cpp,program/score.cpp}`,
+  `src/runtime/{engine/mistral5_instance.cpp,contract/option_table.cpp}`,
+  `include/infernix/types.h`, `apps/cli/options.cpp`,
+  `src/serve/serve_options.cpp`, `bench/inference/infernix_bench_support.cpp`,
+  `docs/{cli,serving}.md`, `src/launcher/{artifact_scan.h,
+  artifact_scan.cpp,option_support.cpp}`,
+  `apps/launcher/web/src/pages/configure/options.ts`,
+  `tests/{test_launcher.cpp,fixtures/option_matrix.golden.txt,
+  models/mistral5/test_cpu_assist_real.cpp,
+  models/mistral5/test_prefill_real.cpp}`. Also expose the
+  §15 declared-name policy. Allow A4 on declared prompt
+  expert Uses only. Plan A16 decode and verification
+  separately, preserve CPU assistance there. Scoring takes
+  the prompt path. Isolate prefix images by precision,
+  report non-invariance and keep both approximations off
+  by default. No new mutable Model state.
+  - Same build above, `npm --prefix apps/launcher/web run
+    typecheck`, `infernix_launcher_test` (including the
+    expected corrupt test store and backup recovery),
+    `infernix_option_matrix_test` passed. Launcher checks
+    missing Use, AllowA8 and AllowA4. Golden includes
+    Nano rank 1. CPU and parser results in §§11 and 15.
+    Full-model A4 still to test, including incompatible
+    settings and missing permissions. No quality or speed
+    claim. Links, tables and `git diff --cached --check`
+    passed.
+
 - **Built (2026-12-18, Codex)** — `e8e7897aa` in
   `src/runtime/expert_offload/expert_residency.cpp`. Compute the
   contiguous bank pointer only for full RAM banks. The streamed
@@ -5019,6 +5101,27 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
   request dependence and a distinct cache identity. Check
   skipped, mixed and resident jobs against the scalar expert
   and measure the effect on the served drafting profile.
+
+- **Built (2026-12-19, Codex)** — `e6f711fec`, files
+  and build in §9.8. Pass the requested rank to the
+  offload planner in CPU-assisted A16 decode and
+  verification. Only nonresident jobs of at most eight
+  entries used exclusively at that rank or lower can drop.
+  Keep the original weights on retained entries.
+  - Windows RTX 5090 MSVC Release CUDA 13.4
+    `INFERNIX_TEST_MISTRAL5_SLICE=m1.infernix
+    INFERNIX_TEST_MISTRAL5_CPU_DIR=<fresh>/cpu-tail-1
+    INFERNIX_TMP_LINK_SHARE=auto
+    infernix_mistral5_cpu_assist_real_test` passed.
+    Off, both eager and captured matched every logit,
+    220/320 routed jobs served on CPU, 6521477 B host
+    staging. At rank 1 both matched the first prompt
+    distribution, then differed in all 31 forced decode
+    distributions. IDs still forced. Reproducible, lossless,
+    score, A8 and rank 10 mutations rejected. This
+    demonstrates the approximation. The Op and deployment
+    comparisons at other ranks remain open. Links, tables
+    and `git diff --cached --check` passed.
 
 - **Built (2026-12-19, Codex)** — Served prefill timing for
   `c8bffd1bc` and `dc565f913`. Retry after the short input
@@ -7906,6 +8009,37 @@ Tests taken from bugs other engines found on related Ops:
   any order, preserve parallel calls and transactional masks.
   Check strict, open, unknown, repeated, nested and split keys
   without changing the encoded prompt.
+
+- **Built (2026-12-19, Codex)** — `0370ec43c` and
+  option exposure in `e6f711fec`. `src/models/mistral5/
+  frontend/{constraints.h,constraints.cpp,frontend.cpp}`,
+  `tests/models/mistral5/test_constraints_real.cpp` and
+  §9.8 option table, serving and launcher files. XGrammar
+  any-order properties keep non-strict values open. Its
+  any-order rule limits counts but can reuse a key. A
+  per-session reader excludes used prefixes, handles nested
+  JSON and restores its state on discard. Vocabulary comma
+  masks are shared. Cache identity includes the key list.
+  No prompt change or change to strict schemas.
+  - Windows MSVC Release, build and option tests §9.8
+    `6e7d2daa2`, `e6f711fec`. Passed
+    `infernix_mistral5_reply_parser_test` whole and byte
+    split, `infernix_mistral5_output_session_test` including
+    previews, bans, calls and budgets, and with
+    `INFERNIX_TEST_MISTRAL5_TEKKEN=<checkpoint>/tekken.json`,
+    `infernix_mistral5_frontend_real_test` and
+    `infernix_mistral5_constraints_real_test`.
+    Natural and single-byte tokenizations accepted reversed,
+    optional and parallel arguments, arbitrary nested values,
+    shared prefixes and escaped quotes. Open and no-name
+    controls accepted other keys. Unknown and repeated
+    names, a comma after exhausting the names and a wrong
+    strict value rejected, including tentative accept and
+    discard. Prompt IDs identical. Random walks to EOS out
+    of six in test order 5,6,6,3,6,6,5,3,5,6. All completed
+    walks valid, others reached the token limit. No
+    end-to-end server or throughput claim here. Links,
+    tables and `git diff --cached --check` passed.
 
 - **Built (2026-12-18, Codex)** — `b53efb8c6`, authenticated HTTP smoke
   test in `tests/models/mistral5/{serve_real.py,tests.cmake}`. Uses loopback,
