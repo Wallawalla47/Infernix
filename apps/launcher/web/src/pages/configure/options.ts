@@ -1066,14 +1066,14 @@ const ROUTES: FormSection = {
       kind: "select",
       flag: "--weights",
       label: "Mistral 5 weights",
-      help: "The default converts eligible weights to MXFP8 or Q8. Served keeps unscaled matrices in BF16. Exact keeps all stored BF16 weights. Every set uses the same MXFP4 experts.",
-      usage: "Nano's GPU weights take about 4.16 GiB by default, 6.70 GiB with served and 7.81 GiB with exact. The full banks and embedding use 46.12 GiB of pinned RAM plus staging and reserve. Lower expert RAM budgets can require disk reads. Check the fit plan for this artifact.",
+      help: "Automatic uses served weights, or exact for lossless. Served keeps unscaled matrices in BF16. The smaller Q8 set changes predictions and failed the quality check. Every set uses the same MXFP4 experts.",
+      usage: "Nano's GPU weights take about 6.70 GiB with served, 4.16 GiB with Q8 and 7.81 GiB with exact. The full banks and embedding use 46.12 GiB of pinned RAM plus staging and reserve. Lower expert RAM budgets can require disk reads. Check the fit plan for this artifact.",
       options: [
-        { value: "default", label: "MXFP8 and Q8" },
+        { value: "default", label: "Experimental · MXFP8 and Q8" },
         { value: "served", label: "Served · MXFP8 and BF16" },
         { value: "exact", label: "Exact · as stored" },
       ],
-      unsetLabel: "MXFP8 and Q8 (default)",
+      unsetLabel: "Automatic · served or lossless exact",
     },
     {
       kind: "switch",

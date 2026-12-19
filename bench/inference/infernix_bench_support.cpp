@@ -465,7 +465,7 @@ std::string usage_text(std::string_view program) {
         << "tg measures G generated tokens after an untimed one-token seed prefill.\n\n"
         << "Options:\n"
         << "  --weights <path>            required .infernix or .ninfer artifact\n"
-        << "  --weight-set <set>          Mistral 5 weights: default, served or exact\n"
+        << "  --weight-set <set>          Mistral 5 weights: served if omitted, default (lossy Q8) or exact\n"
         << "  --corpus <path>             token-id corpus (default: " << kDefaultCorpusPath << ")\n"
         << "  --corpus-offset <n>         prompts start n tokens into the corpus, wrapping (default: 0)\n"
         << "  --prompt-ids <path>         one exact prompt (comma- or space-separated token ids, e.g. a\n"

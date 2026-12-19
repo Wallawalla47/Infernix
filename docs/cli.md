@@ -17,20 +17,24 @@ use the plain text route:
   --reasoning-effort low --thinking-budget 5
 ```
 
-`--weights default` uses the checkpoint scales for MXFP8 and converts eligible
-unscaled weights to Q8. `served` leaves those unscaled matrices in BF16.
+Omitting `--weights` selects `served` for ordinary and reference runs.
+It uses the checkpoint's MXFP8 scales and keeps the unscaled matrices
+and vocabulary head in BF16. Explicit `--weights default` selects the
+smaller experimental Q8 set. It converts eligible unscaled weights
+and the head to Q8 and exceeded the quality limit on the IQS sample.
+It can change generated tokens substantially.
 `exact` uses the stored BF16 matrices. Every mode keeps the original routed
 MXFP4 experts. Exact describes the weights, independent of arithmetic precision.
 The full embedding and expert banks use about 46.12 GiB of page-locked
 system memory plus staging and the RAM reserve. See [perplexity](perplexity.md)
 for offline scoring.
 
-With default weights, INT8 KV, a context of at least 4,096 tokens and
+With served or Q8 weights, INT8 KV, a context of at least 4,096 tokens and
 one lane, plain generation and one-token MTP try a 4,096-token prefill
 chunk. The planner steps down when the workspace would crowd out the
 KV pool and expert cache. Other configurations use up to 128 tokens by
 default. Set `--prefill-chunk` to override the selection, up to 4,096.
-Single-lane generation with default weights and INT8 KV can also request
+Single-lane generation with explicit `--weights default` and INT8 KV can also request
 up to 16,384. Larger chunks increase workspace and may reduce the
 expert cache.
 
@@ -73,7 +77,7 @@ The file holds expert popularity and resident IDs. The engine always loads
 the actual records from the artifact. With a missing or incompatible file,
 Nano uses a built-in ranking of its 28 expert layers. It requests
 all frames for the exclusive layout and for single-lane INT8
-depth-one MTP with full RAM banks and default weights. Other
+depth-one MTP with full RAM banks and explicit `--weights default`. Other
 configurations request half. This adds startup transfers to reduce first-prompt
 misses. A run that routed tokens saves updated ranks
 at shutdown and after ten minutes between requests. `--expert-state off`
@@ -117,7 +121,7 @@ reference. The ordinary `fp8` codec is a separate format.
 For the bundled MTP component, try `--spec mtp --draft-tokens 1` with
 BF16, INT8, FP8 or FP8-blocked KV. The experimental chain supports one to eight
 lanes with one to seven drafts using the full vocabulary head. Automatic selection
-uses one draft with one lane, INT8 KV, default weights and a bundled Q2
+uses one draft with one lane, INT8 KV, served or Q8 weights and a bundled Q2
 drafter. This improved aggregate decode rate on the paired chat sample
 but increased mean prompt latency. Use `--spec off` for plain decoding.
 Other profiles resolve automatic backend selection to plain. Explicit
@@ -510,7 +514,7 @@ The table lists executable defaults. The examples above select FP8 KV and MTP3.
 | `--vision-offload auto\|on\|off` | keep the vision tower in pinned system RAM and borrow Device memory only while encoding; takes effect only with `--vision`. `auto` is on for artifacts with offloaded experts, Qwen3.8-Flash-Next and Qwen3.5-122B-A10B (the expert cache lends the encode memory), and off for the other Qwen3.5 artifacts; for Inkling 2 `auto` is off and `on` keeps its tower's ~0.6 GiB in pinned RAM, streaming it through ~0.1 GiB of Device slots a layer ahead of each image's encode (the same rows; each encode bound by the PCIe link) | `auto` |
 | `--vision-max-merged N` | merged vision tokens per image or video, `64..32768`; larger media is downscaled during preprocessing. Qwen models: the limit holds after the resize's rounding to whole 32-pixel cells (a strip one cell thin gets a shorter long side), and a video of more two-frame groups than `N` is refused with the tokens it needs. Inkling 2: one token per 40-pixel cell; an image within the budget enters unresized (padded to whole cells, as its reference processor does), a larger one is downscaled to the largest whole cells that fit | `32768` |
 | `--no-cuda-graph` | disable CUDA Graph decode (Qwen3.5-family and Inkling 2 artifacts; Qwen3.8-Flash-Next refuses it except under `--lossless`, whose rounds already run without graphs) | graphs on |
-| `--expert-state FILE\|off` | Offloaded experts (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B, the Qwen4-35B-A3B FP8 artifact and Mistral 5 Nano) use the expert cache's saved state. At startup the engine fills the VRAM expert cache with the experts the file ranks highest (about 1 s for a full cache) and starts their use counts from it; it writes the file when it stops and every 10 minutes between requests (through a new `FILE.<pid>-<n>.tmp` beside it and a rename). A file from another artifact or of another size is ignored and replaced. Without a usable file Qwen3.8-Flash-Next and the Qwen4-35B-A3B FP8 artifact seed the cache from their built-in calibrated expert orders instead, and with one the SSD tier's RAM takes the experts the file never ranked in that order; the 122B seeds half its frames. Nano requests a full seed for the exclusive layout and for single-lane INT8 depth-one MTP with full RAM banks and default weights, half otherwise. `off` starts with an empty cache, no seed, and saves nothing; cold benchmarks need it. Beside it, `FILE.cpu-rates` keeps the CPU expert team's settled rates for this CPU, artifact and team. On Nano, Qwen3.8-Flash-Next and the Qwen4-35B-A3B FP8 artifact a start that finds its entry takes those rates with no readings (`infernix-serve --cpu-rates saved`, the default; the CLI has no `--cpu-rates`: delete the file to measure again); the 122B reads the rates at every start, and when its first two readings agree with the stored ones within 10 % it skips the 4 s settling pause (otherwise it settles in full and, on a quiet CPU, stores its own). A changed machine or configuration is simply a new entry | `<artifact>.expert-state` |
+| `--expert-state FILE\|off` | Offloaded experts (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B, the Qwen4-35B-A3B FP8 artifact and Mistral 5 Nano) use the expert cache's saved state. At startup the engine fills the VRAM expert cache with the experts the file ranks highest (about 1 s for a full cache) and starts their use counts from it; it writes the file when it stops and every 10 minutes between requests (through a new `FILE.<pid>-<n>.tmp` beside it and a rename). A file from another artifact or of another size is ignored and replaced. Without a usable file Qwen3.8-Flash-Next and the Qwen4-35B-A3B FP8 artifact seed the cache from their built-in calibrated expert orders instead, and with one the SSD tier's RAM takes the experts the file never ranked in that order; the 122B seeds half its frames. Nano requests a full seed for the exclusive layout and for single-lane INT8 depth-one MTP with full RAM banks and explicit `--weights default`, half otherwise. `off` starts with an empty cache, no seed, and saves nothing; cold benchmarks need it. Beside it, `FILE.cpu-rates` keeps the CPU expert team's settled rates for this CPU, artifact and team. On Nano, Qwen3.8-Flash-Next and the Qwen4-35B-A3B FP8 artifact a start that finds its entry takes those rates with no readings (`infernix-serve --cpu-rates saved`, the default; the CLI has no `--cpu-rates`: delete the file to measure again); the 122B reads the rates at every start, and when its first two readings agree with the stored ones within 10 % it skips the 4 s settling pause (otherwise it settles in full and, on a quiet CPU, stores its own). A changed machine or configuration is simply a new entry | `<artifact>.expert-state` |
 | `--expert-stripe FILE` | Offloaded experts (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B, Mistral 5 Nano) with the SSD expert tier: an expert stripe (`tools/flash_next/expert_stripe.py`) holding the tail of every expert record on a second drive; each record not in RAM is then read in two parts, its head from the artifact and its tail from the stripe, at the same time. The stripe must belong to the artifact. Qwen ignores it when every expert fits in RAM. Nano validates an explicit stripe and uses the tier for its startup reads ([guide](qwen3_8-flash-next.md#ssd-expert-tier)) | none |
 | `--chat-template FILE` | use a local Jinja template | artifact template |
 | `--loop-adapter PATH` | apply a recurrent-depth loop adapter at runtime: a Looped Qwen3.8-27B, Looped Qwen4-35B-A3B or Looped Qwen3.8-Flash-Next adapter's folder, or its `ckpt_*.safetensors` with the `.json` of the same name beside it. Qwen3.5 dense models, Qwen4-35B-A3B and Qwen3.8-Flash-Next ([Looped Qwen](looped-qwen.md); beside `--ablate` on each and `--lora` on the Qwen3.5 dense models and Qwen4-35B-A3B) | none |

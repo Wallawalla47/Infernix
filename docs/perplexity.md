@@ -8,8 +8,11 @@ Only Text weights and resources are loaded; Vision and speculative components ar
 ## Mistral 5 Nano
 
 The text scoring Engine reads the Tekken tokenizer and the trunk of a
-`MistralLarge5ForCausalLM` artifact. `--weights default` uses the checkpoint's
-scales for MXFP8 and converts eligible unscaled matrices and the head to Q8.
+`MistralLarge5ForCausalLM` artifact. Ordinary and reference runs use
+`served` when `--weights` is omitted. Explicit `--weights default`
+uses the checkpoint's scales for MXFP8 and converts eligible unscaled
+matrices and the head to Q8. This smaller set exceeded the IQS
+sample's quality limit.
 `--weights served` keeps the unscaled weights and head in BF16. `--weights exact`
 uses the stored BF16 matrices. The full routed MXFP4 banks and BF16
 embedding use 49.53 GB of pinned RAM plus staging and reserve. With

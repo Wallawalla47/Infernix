@@ -120,7 +120,8 @@ With no `-p`, `-n`, or `-pg`, the matrix is `pp512` and `tg128`.
 
 For Mistral 5 Nano, pass the artifact path to `--weights` and select the
 [load-time weight set](../docs/cli.md#mistral-5-nano-text-generation)
-with `--weight-set`. The benchmark reports the resolved set in the table,
+with `--weight-set`. Omitting it selects served. Explicit `default`
+requests the experimental Q8 set. The benchmark reports the resolved set in the table,
 CSV and JSON (`config.weight_set`, schema 32). Keep it fixed for timing
 comparisons. Measure user-facing TTFT with the HTTP campaign linked above.
 
@@ -140,6 +141,13 @@ to plain decoding. Inspect the per-request JSON and logs as well as the
 summary. Decode rate divides total token intervals by total generation
 time. Prompt times include the first token. This measures drafting on a
 small chat sample and does not qualify model quality.
+
+The drafting check also follows the Engine when `--weights` is
+omitted. Pass `--weights default` to reproduce the Q8
+runs or `--weights exact` for the stored matrices. Use `--seeded` to
+start each depth with a fresh calibrated expert cache and `--sample`
+to use the model sampling preset with seed 9017. `--spec-min-p P`
+applies the same confidence threshold to all nonzero depths.
 
 For a model with offloaded experts, JSON also reports the number of
 GPU frames in `memory.expert_frames` and, where available, each row's

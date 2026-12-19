@@ -427,7 +427,8 @@ enum class EnginePurpose : std::uint8_t {
 
 // Mistral 5 trunk weight representation. Exact refers to the stored
 // weights and does not select correctly rounded execution. Automatic
-// resolves to Exact for lossless and Default for ordinary execution.
+// selects Exact for lossless and Served for ordinary and reference
+// execution. Default names the explicit MXFP8 + Q8 set.
 enum class Mistral5Weights : std::uint8_t { Default, Served, Exact, Automatic };
 enum class Mistral5ReferenceExperts : std::uint8_t { Mxfp8, Bf16 };
 

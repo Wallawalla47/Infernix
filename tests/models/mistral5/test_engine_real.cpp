@@ -25,6 +25,10 @@ ScoreResult run(EngineOptions options) {
                 static_cast<unsigned long long>(plan.vram.workspace_bytes.value()));
     check(plan.fits && plan.architecture == "MistralLarge5ForCausalLM", "Mistral plan");
     Engine engine(options);
+    if (!options.lossless && options.mistral5_weights == Mistral5Weights::Automatic) {
+        check(engine.options().mistral5_weights == Mistral5Weights::Served &&
+              engine.load_summary().weights_converted_at_load->weight_set == "served", "automatic Nano weights");
+    }
     if (options.lossless) {
         check(engine.options().mistral5_weights == Mistral5Weights::Exact &&
               engine.load_summary().prefill_signature == "mistral5-lossless" &&
@@ -130,9 +134,14 @@ int main() {
         check(a.logits == b.logits && a.hidden_states == b.hidden_states && a.logprobs == b.logprobs,
               "chunk dependence");
         options.mistral5_weights = Mistral5Weights::Served;
-        (void)run(options);
+        const auto served = run(options);
+        check(served.logits == b.logits && served.hidden_states == b.hidden_states &&
+              served.logprobs == b.logprobs, "implicit and served disagree");
         options.mistral5_weights = Mistral5Weights::Exact;
         (void)run(options);
+        auto explicit_q8 = options;
+        explicit_q8.mistral5_weights = Mistral5Weights::Default;
+        check(run(explicit_q8).logits != served.logits, "explicit D4 did not exercise Q8");
         options.kv_cache = KvCacheStorage::Fp8E4M3Row256;
         options.max_context = 67;
         options.mistral5_weights = Mistral5Weights::Default;

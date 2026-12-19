@@ -105,8 +105,10 @@ void test(const char* path) {
         const auto& cache = engine.options().context_cache;
         check(!cache.enabled && cache.host_capacity_bytes == 0 && cache.hybrid.device_snapshot_slots == 0,
               "unresolved prefix capacity in request log or metrics");
-        check(loaded && plan.weights_converted_at_load && loaded->weight_set == "default" &&
-              loaded->matrices == 209 && loaded->seconds.value_or(0.0) > 0 &&
+        check(loaded && plan.weights_converted_at_load && loaded->weight_set == "served" &&
+              plan.weights_converted_at_load->weight_set == "served" &&
+              !loaded->q8_head_parameters && !loaded->q8_projection_parameters &&
+              loaded->matrices == 88 && loaded->seconds.value_or(0.0) > 0 &&
               loaded->bf16_bytes == plan.weights_converted_at_load->bf16_bytes &&
               loaded->encoded_bytes == plan.weights_converted_at_load->encoded_bytes,
               "plan and load conversion disclosure");

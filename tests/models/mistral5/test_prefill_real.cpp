@@ -57,6 +57,7 @@ void wide_test(const char* path, const char* corpus, bool draft) {
     EngineOptions opts;
     opts.artifact_path = path;
     opts.max_context = 16388;
+    opts.mistral5_weights = Mistral5Weights::Default; // explicit D4 wide profile
     opts.expert_state_off = true;
     opts.kv_cache = KvCacheStorage::Int8Group64;
     opts.kv_capacity = KvCapacityPolicy::automatic();

@@ -63,12 +63,17 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft) {
         throw std::invalid_argument("Mistral 5 requires a native context in [2,1048576] and no YaRN override");
     }
     if (o.mistral5_weights == Mistral5Weights::Automatic) {
-        o.mistral5_weights = o.lossless && !o.reference ? Mistral5Weights::Exact : Mistral5Weights::Default;
+        // The explicit D4 Q8 set did not meet the matched KL gate.
+        // Keep it selectable, but use the checkpoint's serving weights
+        // when no set is requested, including the design reference.
+        o.mistral5_weights = o.lossless && !o.reference ? Mistral5Weights::Exact : Mistral5Weights::Served;
     }
-    // The paired greedy campaign beat plain decode at depth one
-    // on both passes. Keep automatic selection inside that profile.
+    // Depth one improved aggregate decode on both passes of the
+    // D4 greedy and served sampled comparisons. Use that profile
+    // only on a single INT8 lane with the bundled Q2 drafter.
     const bool single_draft = !scoring && !o.lossless && q2_draft && o.max_concurrency == 1 &&
-                              o.mistral5_weights == Mistral5Weights::Default &&
+                              (o.mistral5_weights == Mistral5Weights::Default ||
+                               o.mistral5_weights == Mistral5Weights::Served) &&
                               o.kv_cache == KvCacheStorage::Int8Group64;
     if (!scoring && o.speculative.backend_auto) {
         if (!o.speculative.draft_tokens_auto || o.speculative.draft_min_p ||
@@ -331,7 +336,8 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         // room for the expert tables and one cache allocation.
         o.prefill_chunk = std::min(o.max_context, 128U);
         if (o.purpose == EnginePurpose::Generation && !o.lossless && o.max_concurrency == 1 &&
-            o.max_context >= 4096 && o.mistral5_weights == Mistral5Weights::Default &&
+            o.max_context >= 4096 && (o.mistral5_weights == Mistral5Weights::Default ||
+                                      o.mistral5_weights == Mistral5Weights::Served) &&
             o.kv_cache == KvCacheStorage::Int8Group64 &&
             (o.speculative.backend == SpeculativeBackend::None || o.speculative.draft_tokens == 1)) {
             for (const auto size : {4096U, 2048U, 1024U, 512U}) {

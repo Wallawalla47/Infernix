@@ -85,16 +85,17 @@ def check_conversion(row, mode):
 
 def check_plans(executable, artifact, common):
     with tempfile.TemporaryDirectory() as directory:
-        for mode in ("served", "exact", "default"):
+        for mode in ("served", "exact", "default", "implicit"):
             path = os.path.join(directory, mode + ".json")
-            subprocess.run([executable, artifact, *common, "--weights", mode, "--plan", path],
+            weights = [] if mode == "implicit" else ["--weights", mode]
+            subprocess.run([executable, artifact, *common, *weights, "--plan", path],
                            check=True, timeout=15, stdout=subprocess.DEVNULL)
             with open(path, encoding="utf-8") as stream:
                 plan = json.load(stream)
             if not plan["fits"]:
                 raise AssertionError(plan["error"])
             conversion = plan["weights_converted_at_load"]
-            check_conversion(conversion, mode)
+            check_conversion(conversion, "served" if mode == "implicit" else mode)
             print(mode, "converted BF16 bytes", conversion["bf16_bytes"], "to", conversion["encoded_bytes"])
 
 
@@ -110,7 +111,7 @@ def main():
     key = secrets.token_hex(16)
     args = [sys.argv[1], artifact,
             "--host", "127.0.0.1", "--port", str(port), "--api-key", key,
-            *common, "--weights", "default"]
+            *common, "--expert-state", "off"]
     with tempfile.TemporaryFile() as log:
         server = subprocess.Popen(args, stdout=log, stderr=subprocess.STDOUT,
                                   creationflags=subprocess.CREATE_NEW_PROCESS_GROUP if os.name == "nt" else 0)
