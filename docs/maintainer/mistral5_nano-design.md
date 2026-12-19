@@ -4669,6 +4669,79 @@ the code before it the cases fail (an unregistered profile).
   Retain host rounding for reciprocals. Measure both speed
   and device workspace before selecting the path.
 
+- **Built (2026-12-19, Codex)** — `4ea550a8c`, claim
+  `15de1c4ca`. `tools/convert/quantization/groupwise.py`,
+  `tests/convert/quantization/test_groupwise_mse.py`.
+  Keep scale rounding, reciprocal rounding and final
+  encoding on the host. Batch up to 2²³ candidate elements
+  on CUDA, accumulate FP64 errors in eight lanes and reduce
+  in NumPy order. First minimum wins.
+  - Windows i9-13900K, Python 3.11.15. With CUDA hidden,
+    OMP/MKL/OpenBLAS one thread, pytest autoload off,
+    `python -B -m py_compile` on both paths and
+    `python -B -m pytest -p no:cacheprovider -q
+    tests/convert/quantization/test_groupwise_mse.py
+    -k g64_ordered_candidate_errors --tb=short` passed 2/2,
+    12 deselected. With 5090, Torch 2.14.1+cu130 and
+    OMP/MKL six threads, omit `-k`. Passed 14/14 in
+    7.34 s with four overflow warnings for deliberately
+    unrepresentable positive scales. Duplicate and negative
+    candidates, invalid entries, all zeros, halfway values,
+    2⁻²⁴, 70000 and a 3073-wide tail exercised. CPU and
+    CUDA agreed exactly on all code and scale words.
+  - `python -B -c`, time `quantize_matrix_mse_norm`
+    for the screen and `quantize_matrix_mse` otherwise.
+    512 rows each, Torch generator 1997, BF16 Gaussian
+    σ=.025 for screen. For expert shapes use those signs
+    with random E2M1 magnitudes times 2ⁿ, uniform n from
+    −12 through −6 shared per 32 elements. Warm CPU and
+    CUDA once apiece. Include copy back, synchronize,
+    compare every word with CPU. Times seconds in order,
+    peak allocated device bytes from Torch after resetting
+    counters per measurement. CPU allocated no GPU memory.
+
+  | Input | K | CPU | CUDA | CUDA | CPU | Both CUDA peaks |
+  |---|---:|---:|---:|---:|---:|---:|
+  | Q2 screen | 3072 | 1.047524 | .057810 | .057817 | 1.051536 | 129790464 |
+  | Q2 expert | 768 | .244990 | .013607 | .013099 | .243142 | 120132096 |
+  | Q2 expert | 4096 | 1.358690 | .067116 | .065784 | 1.437878 | 134084096 |
+  | Q4 expert | 4096 | .272639 | .029946 | .029442 | .274781 | 134085632 |
+
+  - CUDA won all eight paired calls with identical output.
+    This measures conversion chunks only. No injected code
+    fault or inference performance claim.
+  - Full `python -B -m tools.convert --model <checkpoint>
+    --recipe mistral5_nano --components text,mtp,vision
+    --device <device> --proposal --ranking
+    tekken-rank-1/ranking.train.counts.i64 --proposal-rows
+    131072 --screen-heads --rebuild-heads nano-a4-1.infernix
+    --out nano-screens-<N>.infernix`. CPU, N=1, six threads
+    reached the second screen and timed out at 935 s.
+    No artifact published. Under the next conversion lock
+    removed the two temporary parts after checking their
+    exact paths, sizes, creation stamps, lack of links and
+    absence of a published model. CUDA, N=2, same thread
+    limits and original input. Passed the four-object
+    rebuild (Q4 proposal, IDs and both Q2 screens).
+    Reported 168.2 s before final comparison of retained
+    bytes. 253 s command wall including the readback.
+    This does not establish a full conversion speed ratio
+    because the CPU run was censored.
+  - `python -B -m tools.convert.verify_mistral5 --model
+    <checkpoint> --artifact nano-screens-2.infernix
+    --report nano-screens-2-verification.json` passed in
+    158.1 s. ID `b2fd56c1660d4e8d80f8a7f241e2023f`.
+    1346 direct tensors, 28 MXFP4 banks with A4 permitted,
+    1035 draft tensors, no unconverted source. All 131072
+    proposal IDs and rows verified. Both screen code and
+    scale planes matched the mapped rows, maximum full-screen
+    relative row L2 .438652. Existing Q8/Q2 draft errors
+    .0088/.366. Its original MTP encoding metadata is null.
+    Use this artifact for the screen check and as the common
+    parent of versioned MTP rebuilds. Separate acceptance,
+    target qualification and speed tests pending. Links,
+    table widths and `git diff --cached --check` passed.
+
 - **Claimed (2026-12-19, Codex)** — §9.12 stage 2 measurements.
   Add automatic MTP depth to the concurrency runner. Use the
   deployed indexed head and verify the effective backend, depth
@@ -4676,6 +4749,32 @@ the code before it the cases fail (an unregistered profile).
   ordering. Keep the actual draft window in point reports and
   serial records. Compare at one and eight lanes. Keep bounded
   diagnostics separate from full-corpus makespan.
+
+- **Built (2026-12-19, Codex)** — `af71eae1f`, claim
+  `0f500e254`. `tools/bench/{run_serve_concurrency,
+  run_serve_corpus}.py`, `tests/test_serve_corpus.py`,
+  `docs/performance/methodology.md`. Add `--mode mtp-auto`
+  to fresh concurrency points. Capture the server's actual
+  draft window before generating the request records and
+  summaries. The indexed head and MTP backend remain required.
+  Preserve the fixed-depth defaults for resumable serial runs.
+  - Windows i9-13900K Python 3.11.15, CUDA hidden.
+    `python -B -m py_compile` on the three Python files,
+    `python -B -m pytest -p no:cacheprovider -q
+    tests/test_serve_corpus.py --tb=short`, passed 32/32
+    both before and after adding the summary column. K1 and
+    K3 startup records accepted. Missing, boolean, nonpositive
+    or string depths, changed K, backend and head were refused.
+    `python -B -m tools.bench.run_serve_concurrency --dry-run
+    --serve build-windows/apps/Release/infernix-serve.exe
+    --artifact nano=<full> --output corpus-dry --mode mtp-auto
+    --suite corpus-makespan --concurrency 1 --concurrency 8
+    --max-context 131072 --kv-capacity auto --prefill-chunk
+    4096` produced two points of 75 requests each, fixed
+    shuffle 20260811 and the requested automatic MTP arguments.
+    Command generation only. No load or timing on this
+    unscreened fixture. Stage 2 requires the indexed variants.
+    Links, table widths and `git diff --cached --check` passed.
 
 - **Pre-upload format trial (Phase 6, before the Hugging Face upload).** The artifact is not finalised for upload until
   this trial has chosen the MTP block's formats.
