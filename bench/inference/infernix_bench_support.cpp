@@ -487,7 +487,7 @@ std::string usage_text(std::string_view program) {
         << "                              file, as infernix-serve does from <weights>.expert-state; off: an empty\n"
         << "                              cache (cold); default: seeded from the model's built-in calibrated\n"
         << "                              order, no file (Qwen3.8-Flash-Next, the Qwen4-35B-A3B FP8\n"
-        << "                              artifact; half the frames on the Qwen3.5-122B-A10B)\n"
+        << "                              artifact, Mistral 5 Nano and Qwen3.5-122B-A10B)\n"
         << "  --expert-stripe <path>      offloaded experts' stripe (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B):\n"
         << "                              the SSD tier reads each record's tail from it (a second drive)\n"
         << "                              beside its head in the artifact\n"

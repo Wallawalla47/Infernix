@@ -148,6 +148,10 @@ runs or `--weights exact` for the stored matrices. Use `--seeded` to
 start each depth with a fresh calibrated expert cache and `--sample`
 to use the model sampling preset with seed 9017. `--spec-min-p P`
 applies the same confidence threshold to all nonzero depths.
+Use `--compare-heads` with a Nano artifact containing a Q4 proposal
+head to pair full and indexed drafting. Both arms start with a fresh
+calibrated expert cache. This comparison requires matching generated
+IDs and stop reasons. Proposal and acceptance counts can differ.
 
 For a model with offloaded experts, JSON also reports the number of
 GPU frames in `memory.expert_frames` and, where available, each row's
@@ -229,12 +233,12 @@ hardware thread reading its share of 512 MiB before the model loads). `null` is 
 prints the same as one `machine:` line. Each test also carries `execution`: the measured repetitions'
 Engine execution units by kind (`prefill`, `replay`, `control`, `decode`: count, `mean_ms`, and
 `max_ms`, the maxima restarted after the warm-ups) and `decode_by_batch`, the decode rounds of each
-batch size that ran. Schema v26 adds `expert_state` to `config` (`calibrated`: no `--expert-state`, so
-an offloaded model's expert cache starts from its built-in calibrated order, where it has one (Qwen3.8-Flash-Next,
-the Qwen4-35B-A3B FP8 artifact; the Qwen3.5-122B-A10B's is not generated yet, so it starts empty), and no file is read or
-written; `off`: `--expert-state off`, an empty cache, also the default for Mistral 5 Nano without
-a state path; otherwise the state
-file read at startup and written at exit), `ram_free_mib` (`--ram-free-mib`, the RAM the offloaded
+batch size that ran. Schema v26 adds `expert_state` to `config`. Without
+`--expert-state`, the report records `calibrated`. The engine uses the model's
+built-in expert ranking where available and reads or writes no state file.
+For an empty cache use `--expert-state off`, recorded as `off`. Otherwise this
+field names the file read at startup and written at exit.
+Schema v26 also records `ram_free_mib` (`--ram-free-mib`, the RAM the offloaded
 models' RAM plan leaves free) and `a8_activations` (`--a8-activations`, the approximate 8-bit
 activation route; its speeds are not the engine's quoted ones). `config.q8_weights` records `--q8-weights` (Inkling 2's
 approximate 8-bit weights; likewise not the engine's quoted speeds). Schema v27 adds `lora` to `config` (`--lora`,

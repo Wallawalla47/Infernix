@@ -446,7 +446,6 @@ int main(int argc, char** argv) {
         if (env.load.weights_converted_at_load) {
             env.use_cuda_graph = engine.options().use_cuda_graph;
             env.fast_paths = engine.options().fast_paths;
-            if (engine.options().expert_state_path.empty()) { env.expert_state = "off"; }
         }
         env.memory = engine.memory_summary();
         env.head_screens      = options.head_screens;
