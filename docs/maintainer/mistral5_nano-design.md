@@ -5949,6 +5949,46 @@ Tests taken from bugs other engines found on related Ops:
     passed. Reference alignment, activation and KV isolation,
     matched-engine and full-corpus checks remain necessary.
 
+- **Built (2026-12-19, Codex)** — Completed the targeted
+  D4(b) projection controls with `f4cf7cf68`, then removed
+  `INFERNIX_TMP_MISTRAL5_Q8_GROUP` in `ffc6297e7`.
+  `src/core/temporary_switches.cpp`, `src/models/mistral5/load/{latent,trunk}.{h,cpp}`,
+  `src/runtime/engine/mistral5_instance.cpp` and `apps/certify/main.cpp`.
+  The per-group builds are reproducible at `1b5318cf4` with
+  `4a860a415` (ordinary A16, no A8 changes). Windows MSVC
+  CUDA 13.4.92, RTX 5090. Same build targets as §11
+  `de5fc5c33`. Set the switch to `down` then `projections`
+  (all Q8 except the head). Full
+  `infernix-certify prefill <full> --lossless --design --weights
+  served --corpus eval/corpora/iqs-1/manifest.json --windows
+  0,4,8,12,16,20,24,28 --reference main0.ref --reference
+  served-a.ref --out <switch>-a`. FP8-blocked, MXFP8 expert
+  inputs and FP32 logits. Same Python 3.11 IQS checks as above.
+  - Down alone (408 s) 66,060,288 parameters, KL mean
+    .079660 (upper .222079), p99.9 9.1104, max 18.4544,
+    clipped .014741. 1788 flips (6.246%, upper 11.223%).
+    Mean ΔNLL −.003656 (upper −.000780), worse in English
+    reference and code. Mean KL and flips by domain
+    .007004/160, .006548/170, .009373/203, .028697/318,
+    .005078/64, .011042/69, .526043/800, .001200/4.
+  - Combined projections (397 s) 2,095,054,848 parameters.
+    Mean KL .087770 (upper .245620), p99.9 9.7351, max 17.6113,
+    clipped .015036. 1873 flips (6.543%, upper 11.786%). Mean
+    ΔNLL −.003813 (upper +.000614), worse in English reference,
+    German and code. Mean KL/flips .006979/166, .006559/185,
+    .009136/200, .030700/342, .005327/62, .013096/77,
+    .582657/840, .001269/1. The .087811 including the Q8
+    head was close. Keeping the BF16 head alone does not fix
+    the problem.
+  - Each ran to completion, finite, 28626 scored, 4134 masked,
+    matching resolved metadata and window IDs. Both missed
+    the .00136 upper bound. Keep served automatic. No changes
+    to criteria or prompt mask, no source faults injected. The
+    `projections` arm ran the original binary through completion
+    while removing the selector from source. Post-removal build,
+    full 64-window and activation comparisons still pending here.
+    Links, tables, `git diff --cached --check` passed.
+
 - **Built (2026-12-18, Codex)** — `49fdbfb6a` after `98cf252fd`.
   In `tools/quality/iqs.py`, `tests/quality/test_iqs.py` and
   `docs/maintainer/model-quality.md`, require the same identified
