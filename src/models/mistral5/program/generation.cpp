@@ -205,10 +205,10 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
             source.tail_skip_rank = decode ? plan_.tail_skip_rank : 0;
             // All ten jobs per column fit in one pass at K0/K1.
             source.fork_stream = decode ? stage_.transfer : nullptr;
-            source.overlap_stream = !decode && n >= 512 && stage_.overlap_prefill ? stage_.transfer : nullptr;
+            source.overlap_stream = borrowed.data ? stage_.transfer : nullptr;
             source.staging_base = static_cast<std::uint8_t*>(staging.data);
             source.staging_slots = borrowed.data ? static_cast<int>(staging.bytes / source.frame_stride)
-                : source.overlap_stream ? plan_.staging_slots : std::min(32, plan_.staging_slots);
+                : plan_.staging_slots;
         }
         call.route_log = cache_->route_log();
         call.route_stride = cache_->route_stride();
@@ -270,13 +270,16 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     if (cpu_ && decode) { cpu_->wake(); }
     using Cache = runtime::expert_offload::ExpertResidency;
     Cache::LeaseHold hold;
-    if (!decode && stage_.loan_slots && n >= 512) {
+    if (!decode && stage_.transfer && n >= 512) {
         // Only the full pinned bank uses this stream. All of its
         // frames have the same pitch. After an image window has
         // returned, lend before reserving any landing destinations.
         const auto available = cache_->lendable_bytes();
         const auto pitch = cache_->lend_pitch();
-        for (int slots = stage_.loan_slots; pitch && slots >= 64; slots /= 2) {
+        // Two 128-job buffers won at 512 and 1024 tokens,
+        // two 64-job buffers at 2048 and 4096. Fall back to
+        // the smaller loan, then the fixed serial buffer.
+        for (int slots = n < 2048 ? 256 : 128; pitch && slots >= 128; slots /= 2) {
             if (slots * pitch > available) { continue; }
             const std::array writers{device_.transfer_stream, stage_.transfer};
             hold = Cache::LeaseHold(*cache_, cache_->lend(slots * pitch, stream, writers), stream);

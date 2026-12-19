@@ -1,6 +1,5 @@
 #include "models/mistral5/program/program.h"
 #include "models/mistral5/program/calibrated_order.h"
-#include "core/temporary_switches.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -20,9 +19,6 @@ Program::Stage::~Stage() {
 }
 
 void Program::Stage::start() {
-    const auto level = temporary_switches::integer("INFERNIX_TMP_MISTRAL5_LANDING_OVERLAP", 0, 0, 7);
-    overlap_prefill = level != 0;
-    if (level >= 5) { loan_slots = 4 << level; }
     int least = 0, greatest = 0;
     CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
     CUDA_CHECK(cudaStreamCreateWithPriority(&transfer, cudaStreamNonBlocking, greatest));

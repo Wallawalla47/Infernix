@@ -248,8 +248,6 @@ private:
     struct Stage {
         cudaStream_t transfer = nullptr;
         cudaEvent_t events[5]{};
-        bool overlap_prefill = false;
-        int loan_slots = 0;
         Stage() = default;
         Stage(const Stage&) = delete;
         Stage& operator=(const Stage&) = delete;
