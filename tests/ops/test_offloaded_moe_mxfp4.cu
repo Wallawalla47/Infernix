@@ -767,6 +767,37 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
             std::snprintf(what, sizeof what, "mxfp4 experts at %d columns, %s", columns, config.name);
         }
         check(bad == 0, what);
+        if (config.cpu && columns <= 16) {
+            // Reconstruct skip eligibility from the actual routed
+            // IDs and original resident map. In particular a single
+            // high-weight occurrence keeps every entry of the job.
+            std::vector<int> best(experts, top_k), multiplicity(experts);
+            for (int i = 0; i < columns * top_k; ++i) {
+                best[ids[i]] = std::min(best[ids[i]], i % top_k);
+                ++multiplicity[ids[i]];
+            }
+            bool changed = false;
+            for (int rank : {1, 5, 9}) {
+                auto tail = source;
+                tail.tail_skip_rank = rank;
+                auto oracle = expected;
+                for (int i = 0; i < columns * top_k; ++i) {
+                    const int id = ids[i];
+                    if (frames[id] < 0 && multiplicity[id] <= moe::kMaxColumns && best[id] >= rank) {
+                        std::fill_n(oracle.data() + i * H, H, std::uint16_t{0});
+                    }
+                }
+                changed |= oracle != expected;
+                cuda_check(cudaMemset(d_out, 0xff, actual.size() * sizeof(std::uint16_t)), "tail sentinel");
+                infernix::ops::moe_dispatch(routing, experts, dispatch, nullptr, nullptr);
+                infernix::ops::moe_experts(tx, dispatch, tail, top_k, max_jobs, d_workspace, out, nullptr);
+                cuda_check(cudaDeviceSynchronize(), "tail jobs");
+                cuda_check(cudaMemcpy(actual.data(), d_out, actual.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost),
+                           "tail output");
+                check(actual == oracle, std::string(what) + " tail rank " + std::to_string(rank));
+            }
+            check(changed, "tail test did not distinguish dropped contributions");
+        }
         if (config.tiered) {
             if (!config.cpu) { check(tier.requests > fetched, "missing SSD fetch"); }
             if (config.cpu && columns == 1) {
