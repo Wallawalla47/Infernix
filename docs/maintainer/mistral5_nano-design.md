@@ -2007,6 +2007,34 @@ the code before it the cases fail (an unregistered profile).
   every disabled column. Bind the static adapter first,
   then the dynamic gate and fitting route (§16.8).
 
+- **Built (2026-12-19, Codex)** — `6dee67dd6`, claim
+  `e94865a42`. Added the fused direction cut to
+  `include/infernix/ops/wide_residual.h`,
+  `src/ops/wide_residual/wide_residual.cu` and
+  `tests/ops/test_wide_residual.cpp`. Each column uses its
+  compact lane's switch. The reduction is FP32 over the
+  BF16 update or rounded sum. Only an enabled write
+  subtracts the projection. No extra stream-sized buffer.
+  - Windows RTX 5090, CUDA 13.4.92, MSVC Release. Shared
+    ablation and LoRA window, 07:16:43 UK. Ran
+    ```powershell
+    build_native_target.bat infernix-serve infernix infernix-perplexity infernix-certify infernix_bench infernix_score_schema_test infernix_option_matrix_test infernix_ops_elementwise_test infernix_mistral5_ablate_real_test infernix_mistral5_lora_test infernix_mistral5_chain_real_test
+    .\build-windows\tests\Release\infernix_ops_elementwise_test.exe wide_residual
+    ```
+    Both passed. C4244 converting integer zero to optional
+    float in three model tests, changed to float literals.
+    FP64 host oracle on BF16 inputs, H3072, T1/16/226, one
+    or two reads, with and without a second update. Checked
+    every stream bit for exactly representable projections
+    and norm rounding bounds including relative L2 ≤0.002.
+    Mutated signs, shuffled lane IDs, replayed the graph
+    disabled and enabled, split T226 at 97. Disabled streams
+    were identical to stock. Invalid directions and selectors
+    rejected. No compiled mutation, arbitrary dense direction
+    error sweep or isolated performance measurement.
+    Design checks used the PowerShell link and table scan,
+    `git diff --check` and `git diff --cached --check`.
+
 - **Built (2026-12-18, Codex)** — `37e8db185`, lossless WS5 component.
   `include/infernix/ops/wide_residual.h`, `src/ops/lossless/lossless_ops.cu`,
   `tests/ops/{test_lossless_ops.cu,lossless_ops_oracle.py}`.
@@ -9853,6 +9881,60 @@ Tests taken from bugs other engines found on related Ops:
     --no-tests=error` passed 1/1. No trained adapter, per-site
     speed, tier, long-context indexer or quality verdict. Checked
     links, table widths and `git diff --cached --check`.
+
+- **Built (2026-12-19, Codex)** — `437825b26`, additional
+  LoRA verification in `tests/models/mistral5/test_lora.cpp`.
+  Same build and machine as `6dee67dd6` and full artifact as
+  `ae1ff5603`. Ran `infernix_mistral5_lora_test --mild`.
+  Passed 28/28 greedy target tokens vs plain, K2 accepted
+  13/26 proposals, 7401/7101 expert frames, 3.82 MiB factors.
+  Mutated alpha to 0.03125 and changed the raw prompt to a
+  Python merge function. This covers accepted and corrected
+  steps, with both inputs changed since the prior 0/51 case.
+  No isolated alpha effect or throughput comparison. Same
+  design checks as §9.4.
+
+- **Built (2026-12-19, Codex)** — `7a69af1a8`, claim
+  `e94865a42`, Op `6dee67dd6`. Static and per-request cuts,
+  lane switches in captured calls and a stock prefill probe
+  at the user boundary. Separate stock and cut namespaces,
+  persistent turn decisions, no provisional prefix sharing.
+  Added the native answer opener for scoring and taught the
+  fitting tools the absent FFNs and user boundary.
+  - Files under `src/models/mistral5` comprise
+    `execution/{block,trunk}.{h,cpp}`, `load/trunk.{h,cpp}`,
+    `frontend/frontend.{h,cpp}`, `program/{program,transactions}.h`
+    and `program/{generation,lanes,prefix,score}.cpp`.
+    Also `src/runtime/{contract/option_table,engine/engine,engine/mistral5_instance}.cpp`,
+    `src/serve/{score,serve_options}.cpp`, `apps/cli/options.cpp`,
+    `include/infernix/types.h`, `docs/{ablate,cli,serving}.md`,
+    `tests/{test_score_schema.cpp,fixtures/option_matrix.golden.txt}`,
+    `tests/models/mistral5/{tests.cmake,test_ablate_real.cpp}`,
+    `tools/ablate/ablatelib/{engine,serve_flags,candidates,run,fit}.py`
+    and `tests/test_ablate_fixes.py`.
+  - §9.4 build, hardware and design checks. Release
+    `infernix_score_schema_test` and `infernix_option_matrix_test`
+    passed, including opener plus thinking, raw template and
+    wrong type refusals. `infernix_mistral5_ablate_real_test`
+    on `INFERNIX_TEST_MISTRAL5_ARTIFACT=m1.infernix` and
+    `infernix_mistral5_ablate_real_test --full` on
+    `INFERNIX_TEST_MISTRAL5_FULL=mistral5-nano-full-20261218.infernix`
+    passed. Served INT8, C2, chunk 64, synthetic direction
+    e₂ with attention strength 3 and MLP strength 2, low/high
+    thresholds −1e20/+1e20. Each checked 5 × 262144 logits
+    against static or stock, mixed requests, raw stock,
+    warm and restored cache. Full model used K2. Scores
+    0.128479004 and 0.264160156, each replayed 195 then
+    reused 194 tokens. Absent FFN mutation rejected. Literal
+    closing marker and truncated user turn checked on M1.
+  - Windows maintainer Python 3.11.15, CUDA hidden,
+    `python.exe -B -m py_compile` on the six Python files above,
+    `python.exe -B -m pytest -p no:cacheprovider -q tests/test_ablate_fixes.py -k "nano_fit or score_checks or hidden_states or capture_records" --tb=short`
+    passed 4, deselected 5, expected overflow warning on
+    the invalid hidden state. `python.exe -B -c` calling
+    `missing_ffns(Path(full),40)` found 2/6/11/16/21/26/31/35.
+    No Optuna in this environment. No complete fit, trained
+    gate, vision gate, end-to-end HTTP or speed claim here.
 
 | Feature | Applicability | Expected behaviour | Work | Check | Result |
 |---|---|---|---|---|---|
