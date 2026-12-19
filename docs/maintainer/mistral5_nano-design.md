@@ -715,6 +715,34 @@ routed experts get MXFP8 activations, as the reference serves them. `--reference
 
 ### 6.2 Converter (`tools/convert/mistral5.py`, recipe `mistral5_nano`)
 
+- **Built (2026-12-19, Codex)** — `5ec26b9ac`,
+  `tools/convert/{__main__,rebuild,verify_mistral5}.py`,
+  `tests/convert/test_mistral5_convert.py`, `docs/weight-conversion.md`.
+  `--rebuild-heads ARTIFACT` adds or replaces proposal and
+  screen resources while copying the existing MTP and trunk.
+  Compare source head bytes to the retained target before writing.
+  Verify each copied tensor after writing. The independent verifier
+  checks map extent, validity, specials, mapped Q4 nibbles and
+  FP16 scales exactly, Q2 output rows against the checkpoint
+  (relative L2 ≤ .75) and mapped Q2 screen planes byte for byte.
+  - Windows i9-13900K Python 3.11.15. `-B -m py_compile
+    tools/convert/__main__.py tools/convert/rebuild.py
+    tools/convert/verify_mistral5.py tests/convert/test_mistral5_convert.py`
+    passed. `CUDA_VISIBLE_DEVICES=-1 OMP_NUM_THREADS=1
+    MKL_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+    PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 python -B -m pytest -p
+    no:cacheprovider -q tests/convert/test_mistral5_convert.py
+    -k proposal --tb=short` initially 4 passed, 1 failed. Test
+    wrote at a logical offset, missing the intended mutation.
+    Added the file header length. After adding rebuild support
+    the same command without `-k proposal` passed 54/54 in
+    5.02 s. Duplicate ID, Q4 code flip, zeroed output screen
+    row, changed proposal screen, stale source and attempted
+    removal rejected. Fresh vs rebuilt tiny proposal + screens
+    equal on all objects, bindings and Uses. A 16→32-row change
+    retained the MTP digests. Links and `git diff --cached --check`
+    passed. Full-size verification and inference still pending.
+
 - **Built (2026-12-18, Codex)** — `9e611be8d`, `tools/convert/verify_mistral5.py`
   and `tests/convert/test_mistral5_convert.py`. The independent checker reads
   one padded record at a time across artifact parts. It compares the four source
