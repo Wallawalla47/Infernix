@@ -118,7 +118,7 @@ void confidence_cut(EngineOptions options, const std::vector<Trial>& cases) {
     std::puts("PASS confidence cuts and uncapped target draws");
 }
 
-void automatic_depth(EngineOptions options, const std::vector<Trial>& cases) {
+void automatic_depth(EngineOptions options, const std::vector<Trial>& cases, bool indexed_test = false) {
     options.kv_cache = KvCacheStorage::Int8Group64;
     options.max_concurrency = 1;
     options.speculative = {};
@@ -168,6 +168,11 @@ void automatic_depth(EngineOptions options, const std::vector<Trial>& cases) {
           captured.vram.graph_allowance_bytes == engine.memory_summary().cuda_graph_allowance_bytes,
           "startup graph budget for automatic MTP");
     const auto& spec = engine.options().speculative;
+    if (indexed_test) {
+        const bool selected = options.logits_dtype == LogitsDtype::FP32;
+        check(spec.proposal_head == (selected ? ProposalHead::Optimized : ProposalHead::Full),
+              "wrong automatic proposal head");
+    }
     check(spec.backend == SpeculativeBackend::Mtp && spec.draft_tokens == 1 &&
           !spec.backend_auto && !spec.draft_tokens_auto, "automatic backend unresolved");
     for (std::size_t i = 0; i < cases.size(); ++i) {
@@ -378,6 +383,22 @@ void test(const char* path, bool indexed_test) {
         const auto indexed = Engine::plan(opts);
         check(full.fits && indexed.fits && indexed.vram.weights_bytes >=
               full.vram.weights_bytes + 131072ULL * (3072 / 2 + 3072 / 64 * 2 + 4), "missing indexed weight cost");
+        auto automatic = opts;
+        automatic.kv_cache = KvCacheStorage::Int8Group64;
+        automatic.speculative = {};
+        automatic.speculative.backend_auto = automatic.speculative.draft_tokens_auto = true;
+        const auto selected = Engine::plan(automatic);
+        check(selected.fits && selected.vram.weights_bytes ==
+              (opts.logits_dtype == LogitsDtype::FP32 ? indexed : full).vram.weights_bytes, "auto Q4 plan");
+        automatic.speculative.backend_auto = automatic.speculative.draft_tokens_auto = false;
+        automatic.speculative.backend = SpeculativeBackend::Mtp;
+        automatic.speculative.draft_tokens = 1;
+        automatic.speculative.draft_min_p = 0.5F;
+        check(Engine::plan(automatic).vram.weights_bytes == full.vram.weights_bytes, "implicit changed denominator");
+        automatic.speculative.draft_min_p.reset();
+        automatic.speculative.proposal_head = ProposalHead::Full;
+        check(Engine::plan(automatic).vram.weights_bytes == full.vram.weights_bytes, "full head override");
+        automatic_depth(opts, cases, true);
         confidence_cut(opts, cases);
         concurrent_chain(opts, KvCacheStorage::Int8Group64, 2);
         std::puts("PASS Q4 indexed MTP, single and concurrent draft IDs");

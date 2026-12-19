@@ -113,7 +113,7 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
     std::vector<std::filesystem::path> dflash2_companions;
     std::exception_ptr unreadable;
     bool inkling2 = false, inkling2_drafter = false, inkling2_ranking = false, mistral5 = false;
-    bool mistral5_q2_draft = false;
+    bool mistral5_q2_draft = false, mistral5_indexed = false;
     std::vector<std::filesystem::path> inkling2_companions;
     try {
         const artifact::Reader reader(engine_options.artifact_path);
@@ -127,6 +127,8 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
         if (mistral5 && engine_options.purpose == EnginePurpose::Generation &&
             (engine_options.speculative.backend_auto || engine_options.speculative.backend == SpeculativeBackend::Mtp)) {
             mistral5_q2_draft = models::mistral5::has_q2_draft(reader);
+            const auto& proposal = text->second.proposal;
+            mistral5_indexed = proposal && proposal->indexed && proposal->rows == 131072;
         }
         inkling2         = runtime::artifact_is_inkling2(reader);
         inkling2_drafter = inkling2 && runtime::artifact_has_inkling2_drafter(reader);
@@ -143,7 +145,7 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
     }
     if (mistral5) {
         architecture = models::Architecture::Mistral5;
-        return runtime::normalize_mistral5_options(std::move(engine_options), mistral5_q2_draft);
+        return runtime::normalize_mistral5_options(std::move(engine_options), mistral5_q2_draft, mistral5_indexed);
     }
     if (engine_options.mistral5_reference_experts) {
         throw std::invalid_argument("--reference-experts requires Mistral 5");

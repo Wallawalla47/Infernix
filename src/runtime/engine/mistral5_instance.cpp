@@ -55,7 +55,7 @@ void check_outputs(const EngineOptions& o, const artifact::Reader& reader) {
 
 } // namespace
 
-EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft) {
+EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool indexed) {
     validate_common_engine_options(o, /*mistral5=*/true);
     const bool scoring = o.purpose == EnginePurpose::CausalScoring;
     if (o.max_context_auto) { throw std::invalid_argument(scoring ? kMaxContextAutoScoring : kMaxContextAutoOffloaded); }
@@ -184,7 +184,14 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft) {
                 spec.draft_tokens = spec.draft_tokens ? std::min(spec.draft_tokens, depth) : depth;
             }
             spec.backend_auto = spec.draft_tokens_auto = spec.draft_tree_auto = false;
-            if (spec.proposal_head == ProposalHead::Auto) { spec.proposal_head = ProposalHead::Full; }
+            if (spec.proposal_head == ProposalHead::Auto) {
+                // Indexed proposals change the distribution used by the confidence cut.
+                // Keep the full denominator unless that combination was requested.
+                const bool calibrated = single_draft && indexed && spec.draft_tokens == 1 && !spec.draft_min_p &&
+                                        o.mistral5_weights == Mistral5Weights::Served &&
+                                        o.logits_dtype == LogitsDtype::FP32;
+                spec.proposal_head = calibrated ? ProposalHead::Optimized : ProposalHead::Full;
+            }
         } else if (o.speculative.proposal_head == ProposalHead::Optimized) {
             throw std::invalid_argument("Nano --lm-head-draft requires MTP");
         }

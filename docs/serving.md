@@ -23,6 +23,9 @@ power-of-two scales per unrotated trunk K/V pair. The drafter
 retains its own BF16 profile. For artifacts with a Q4 proposal head,
 `--spec mtp --lm-head-draft` restricts the greedy draft to the
 artifact's shortlisted token IDs. The target keeps the full vocabulary.
+The single-lane INT8 profile with served weights, FP32 logits, one
+Q2-backed draft and no confidence cut selects a 131072-row proposal
+head automatically when present. Use `--no-lm-head-draft` to disable it.
 Each row commits its own accepted prefix. The shortest
 remaining output budget bounds draft depth for a batch. If a row
 needs plain sampling the whole batch takes one ordinary step.

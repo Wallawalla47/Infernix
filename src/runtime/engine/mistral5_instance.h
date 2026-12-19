@@ -25,7 +25,8 @@ struct ConstructedMistral5 {
     ModelMetadata metadata;
 };
 
-[[nodiscard]] EngineOptions normalize_mistral5_options(EngineOptions options, bool q2_draft = false);
+[[nodiscard]] EngineOptions normalize_mistral5_options(EngineOptions options, bool q2_draft = false,
+                                                       bool indexed = false);
 [[nodiscard]] ConstructedMistral5 construct_mistral5(EngineOptions& options, DeviceContext& device,
                                                      EnginePlan* plan = nullptr,
                                                      const std::shared_ptr<ModelShelf>& shelf = nullptr);

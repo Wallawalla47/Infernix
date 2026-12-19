@@ -127,7 +127,9 @@ shortlist. Verification, corrections and bonuses still use the full
 vocabulary and original sampling settings. Use `--no-lm-head-draft`
 for the full-head control. Automatic selection
 uses one draft with one lane, INT8 KV, served or Q8 weights and a bundled Q2
-drafter. This improved aggregate decode rate on the paired chat sample
+drafter. With served weights, FP32 logits and no confidence cut, this
+one-draft profile automatically uses the 131072-row indexed proposal
+when present. This improved aggregate decode rate on the paired chat sample
 but increased mean prompt latency. Use `--spec off` for plain decoding.
 Other profiles resolve automatic backend selection to plain. Explicit
 MTP in those profiles defaults to three drafts. Automatic depth is fixed
