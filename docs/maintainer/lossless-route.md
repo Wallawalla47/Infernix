@@ -253,7 +253,8 @@ The authority is Mistral's vLLM fork (`vllm/models/mistral/mistral_large5`), rea
 The experimental text route uses stored BF16 weights and the checkpoint's MXFP4 expert codes and scales.
 Qualification is in progress. See [the operation evidence](mistral5_nano-design.md#911-lossless-and-reproducible-counterparts-every-op)
 and [the R1 comparisons](mistral5_nano-design.md#144-model-level-quality). The full-model quality gate remains open.
-No vision, drafting, noise injection or activation override on the lossless route.
+No vision, drafting or activation override on the lossless route.
+The seeded scoring diagnostic in §5 is available for both text references.
 
 The separate text design reference uses the same correctly rounded operations
 with explicit weight and activation choices. Its Nano KV step defaults
@@ -625,3 +626,17 @@ exact-oracle case with a seed: each output within 16 units in the last place of 
 probability within the bound its logits' units give (one BF16 unit of a logit moves its probability by up to
 e^unit, tens of units at the logits' magnitudes), outputs that move in every rounding operation, none in the
 quantizers and copies, none with the noise confined to other groups, and the oracle's bits again without it.
+
+Nano scoring uses the same seeded rounding on its reference and lossless
+paths. `Elementwise` covers the index and latent normalizations (including
+the weighted reduction), wide residual, convolution, gates, gate-first
+norm and dense ReLU². `DeltaRule` covers all three GDP steps and their
+normalization and readout. `Moe` covers the sigmoid router and routed
+ReLU². `Attention` includes the four-head sparse index selection.
+Projections, expert matrices and head use `Linear`. Quantizers, page
+transfers and index masks keep their specified exact transforms.
+The quality tool checks the full prefill twin against its unperturbed
+reference, including the artifact parts, effective weights, expert
+arithmetic, logits and KV format. Use the same arguments as for
+`infernix-certify reference` with `prefill --lossless --noise-seed 20261022`
+and supply the saved reference with `--reference`.

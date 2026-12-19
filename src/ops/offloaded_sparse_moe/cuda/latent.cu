@@ -3,7 +3,9 @@
 #include "core/pdl.cuh"
 #include "ops/common/canonical_math.h"
 #include "ops/lossless/cr_math.cuh"
+#include "ops/lossless/noise_scalar.cuh"
 #include "ops/lossless/wide.cuh"
+#include "ops/offloaded_sparse_moe/cuda/passes.h"
 
 #include <cuda_bf16.h>
 #include <cmath>
@@ -37,7 +39,7 @@ __global__ void sigmoid_route_kernel(const float* logits, const float* bias, int
         const float logit = logits[static_cast<std::size_t>(col) * 512 + id];
         if constexpr (Exact) { prob[j] = lossless::cr_sigmoid(logit); }
         else { prob[j] = canon::sigmoid_c(logit); }
-        key[j] = rank_key(canon::add_rn(prob[j], bias[id]));
+        key[j] = rank_key(Exact ? lossless::add_n(prob[j], bias[id]) : canon::add_rn(prob[j], bias[id]));
     }
     float sum = 0, selected = 0;
     lossless::F32Sum denominator;
@@ -82,9 +84,23 @@ __global__ void sigmoid_route_kernel(const float* logits, const float* bias, int
         if constexpr (Exact) { sum = denominator.result(); }
         const std::size_t offset = static_cast<std::size_t>(col) * 10 + lane;
         ids[offset] = expert;
-        weights[offset] = canon::mul_rn(canon::div_rn(selected, sum), scale);
+        weights[offset] = Exact ? lossless::mul_n(lossless::div_n(selected, sum), scale)
+                                : canon::mul_rn(canon::div_rn(selected, sum), scale);
     }
     if (!lane) { gate[col] = 1.0F; }
+}
+
+// ML5's routed branch casts the softcap to BF16 before squaring,
+// unlike the dense branch. A BF16 square is exact in binary32 in
+// the normal range. Products below it also round to zero in BF16
+// unless representable to the needed precision.
+__global__ void lossless_routed_relu2_kernel(const std::uint16_t* up, std::size_t elements, std::uint16_t* h) {
+    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= elements) { return; }
+    const float u = __uint_as_float(static_cast<unsigned>(up[i]) << 16);
+    const float capped = u <= 0 ? 0.0F : lossless::mul_n(16.0F, lossless::cr_tanh(lossless::mul_n(u, 0.0625F)));
+    const float r = __bfloat162float(__ushort_as_bfloat16(lossless::bf16_n(capped)));
+    h[i] = lossless::bf16_n(lossless::mul_n(r, r));
 }
 
 __device__ __forceinline__ float warp_sum(float x) {
@@ -173,4 +189,11 @@ void latent_combine_norm(const Tensor& experts, const MoeRouting& routing, const
     if (error != cudaSuccess) { throw std::runtime_error(cudaGetErrorString(error)); }
 }
 
+void moe_pass::lossless_routed_relu2(const std::uint16_t* up, std::size_t elements, std::uint16_t* h,
+                                      cudaStream_t stream) {
+    lossless_routed_relu2_kernel<<<static_cast<unsigned>((elements + 255) / 256), 256, 0, stream>>>(up, elements, h);
+}
+
 } // namespace infernix::ops
+
+INFERNIX_LOSSLESS_NOISE_UNIT(latent)

@@ -13,11 +13,15 @@
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <cstddef>
 #include <cstdint>
 
 namespace infernix::ops {
 
 namespace moe_pass {
+
+// Keep the routed softcap and its noise seed in the latent unit.
+void lossless_routed_relu2(const std::uint16_t* up, std::size_t elements, std::uint16_t* h, cudaStream_t stream);
 
 // Which matrices a pass launch computes: both, or (a split forked call's two launches) the gate/up
 // matrix or the down matrix. A Down launch is an ordinary launch: an event wait precedes it.

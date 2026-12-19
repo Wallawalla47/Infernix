@@ -1,4 +1,5 @@
 #include "ops/op_family.h"
+#include "infernix/ops/lossless_ops.h"
 #include "infernix/ops/qsa_index_select_fp8.h"
 #include "core/decode_graph.h"
 #include "ops/op_tester.h"
@@ -390,6 +391,23 @@ INFERNIX_OP_TEST(qsa_index_select_fp8) {
         run(Fixture(9200, columns, lengths), columns == 17);
     }
     run(Fixture(133121, 1, {133121, 131073, 132000, 8193, 2048, 1}), true);
+    run(rounding_edges(), false, true, {true, true, false, false});
+    // The dot and the weighted product are exactly halfway. A move
+    // upward wins the tie against key 2047. With the documented draw
+    // keyed by each exact value, seed 2 gives (0.1724, 0.4025), seed
+    // 4 (0.9480, 0.3105) and seed 5 (0.3855, 0.8100).
+    constexpr auto attention = static_cast<unsigned>(ops::LosslessNoiseUnit::Attention);
+    ops::lossless_set_noise(2, attention, 1.0F);
+    run(rounding_edges(), false, true, {true, true, true, true});
+    ops::lossless_set_noise(2, attention, 0.5F);
+    run(rounding_edges(), false, true, {true, true, true, false});
+    ops::lossless_set_noise(4, attention, 1.0F);
+    run(rounding_edges(), false, true, {true, true, false, true});
+    ops::lossless_set_noise(5, attention, 1.0F);
+    run(rounding_edges(), false, true, {true, true, true, false});
+    ops::lossless_set_noise(2, ops::kAllLosslessNoiseUnits ^ attention, 1.0F);
+    run(rounding_edges(), false, true, {true, true, false, false});
+    ops::lossless_set_noise_seed(0);
     run(rounding_edges(), false, true, {true, true, false, false});
     run(rounding_edges(), false, false, {false, false, false, false});
     run(Fixture(2049, 3, {2047, 2048, 2049}), false, true);

@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "ops/lossless/cr_math.cuh"
+#include "ops/lossless/noise_scalar.cuh"
 #include "ops/lossless/wide.cuh"
 
 #include <cuda_bf16.h>
@@ -54,16 +55,20 @@ __device__ __forceinline__ float bf16_bits_float(std::uint16_t bits) {
 
 // fp32(1 / sqrt(fp32(sum of squares) + 1e-6)) of one 128-element BF16 vector held four per lane
 // (element lane + 32 i), the sum exact before its rounding; every lane of the warp returns it.
+template <bool Product = false>
 __device__ __forceinline__ float warp_inverse_norm(const float (&x)[4]) {
     F32Sum s;
     s.clear();
 #pragma unroll
-    for (int i = 0; i < 4; ++i) { s.add(__fmul_rn(x[i], x[i])); } // exact: a BF16 square has at most 16 significant bits
+    for (int i = 0; i < 4; ++i) {
+        s.add(Product ? lossless::mul_n(x[i], x[i]) : __fmul_rn(x[i], x[i]));
+    }
     s.acc.warp_sum();
     // Non-finite squares: any lane's flags.
     s.nan     = __any_sync(0xFFFFFFFFU, s.nan) != 0;
     s.pos_inf = __any_sync(0xFFFFFFFFU, s.pos_inf) != 0;
-    return lossless::cr_rsqrt(__fadd_rn(s.result(), 1e-6F));
+    const float ss = s.result();
+    return lossless::cr_rsqrt(Product ? lossless::add_n(ss, 1e-6F) : __fadd_rn(ss, 1e-6F));
 }
 
 // A staged q or k element's position: element e is slice e / 16's row e % 16.
@@ -361,12 +366,12 @@ __global__ __launch_bounds__(kThreads, kMinCtasPerSm) void gated_delta_product_k
             float e[4];
 #pragma unroll
             for (int i = 0; i < 4; ++i) { e[i] = bf16_bits_float(source[lane + 32 * i]); }
-            const float r = warp_inverse_norm(e);
+            const float r = warp_inverse_norm<true>(e);
             float* staged_row = vector == 0 ? qhat[tt] : khat[tt][vector - 1];
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const float x                   = __fmul_rn(e[i], r);
-                staged_row[staged(lane + 32 * i)] = vector == 0 ? __fmul_rn(x, scale) : x;
+                const float x                   = lossless::mul_n(e[i], r);
+                staged_row[staged(lane + 32 * i)] = vector == 0 ? lossless::mul_n(x, scale) : x;
             }
             if (vector == 0 && lane == 0) {
                 decay_s[tt] = lossless::cr_exp(g[t * heads + h]);
@@ -387,9 +392,9 @@ __global__ __launch_bounds__(kThreads, kMinCtasPerSm) void gated_delta_product_k
         for (int tt = 0; tt < n; ++tt) {
             const float decay = decay_s[tt];
 #pragma unroll
-            for (int r = 0; r < kRowsPerThread; ++r) { S[r] = __fmul_rn(S[r], decay); }
+            for (int r = 0; r < kRowsPerThread; ++r) { S[r] = lossless::mul_n(S[r], decay); }
             float terms[kRowsPerThread];
-#pragma unroll
+#pragma unroll 1
             for (int step = 0; step < kGdpSteps; ++step) {
                 float kh[kRowsPerThread];
 #pragma unroll
@@ -399,23 +404,23 @@ __global__ __launch_bounds__(kThreads, kMinCtasPerSm) void gated_delta_product_k
                     kh[4 * r] = k4.x, kh[4 * r + 1] = k4.y, kh[4 * r + 2] = k4.z, kh[4 * r + 3] = k4.w;
                 }
 #pragma unroll
-                for (int r = 0; r < kRowsPerThread; ++r) { terms[r] = __fmul_rn(S[r], kh[r]); }
-                const float delta = __fmul_rn(__fsub_rn(vs[tt][step][jl], group_sum(terms)), beta_s[tt][step]);
+                for (int r = 0; r < kRowsPerThread; ++r) { terms[r] = lossless::mul_n(S[r], kh[r]); }
+                const float delta = lossless::mul_n(lossless::add_n(vs[tt][step][jl], -group_sum(terms)), beta_s[tt][step]);
 #pragma unroll
-                for (int r = 0; r < kRowsPerThread; ++r) { S[r] = __fadd_rn(S[r], __fmul_rn(kh[r], delta)); }
+                for (int r = 0; r < kRowsPerThread; ++r) { S[r] = lossless::add_n(S[r], lossless::mul_n(kh[r], delta)); }
             }
 #pragma unroll
             for (int r = 0; r < kRowsPerThread / 4; ++r) {
                 const float4 q4 = *reinterpret_cast<const float4*>(&qhat[tt][slice * kSliceStride + 4 * r]);
-                terms[4 * r]     = __fmul_rn(S[4 * r], q4.x);
-                terms[4 * r + 1] = __fmul_rn(S[4 * r + 1], q4.y);
-                terms[4 * r + 2] = __fmul_rn(S[4 * r + 2], q4.z);
-                terms[4 * r + 3] = __fmul_rn(S[4 * r + 3], q4.w);
+                terms[4 * r]     = lossless::mul_n(S[4 * r], q4.x);
+                terms[4 * r + 1] = lossless::mul_n(S[4 * r + 1], q4.y);
+                terms[4 * r + 2] = lossless::mul_n(S[4 * r + 2], q4.z);
+                terms[4 * r + 3] = lossless::mul_n(S[4 * r + 3], q4.w);
             }
             const float oj = group_sum(terms);
             if (slice == 0) {
                 const std::size_t t = static_cast<std::size_t>(b) * width + c0 + tt;
-                out[(t * heads + h) * kGdpDv + j] = __bfloat16_as_ushort(__float2bfloat16_rn(oj));
+                out[(t * heads + h) * kGdpDv + j] = lossless::bf16_n(oj);
             }
         }
         __syncthreads(); // the next pass overwrites the staged tokens

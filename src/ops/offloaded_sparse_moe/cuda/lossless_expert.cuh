@@ -163,19 +163,6 @@ __global__ void lossless_swiglu_kernel(const std::uint16_t* __restrict__ gate_up
     h[index]      = __bfloat16_as_ushort(__float2bfloat16_rn(__fmul_rn(a, u))); // the product is exact in binary32
 }
 
-// ML5's routed branch casts the softcap to BF16 before squaring,
-// unlike the dense branch. A BF16 square is exact in binary32 in
-// the normal range. Products below it also round to zero in BF16
-// unless representable to the needed precision.
-__global__ void lossless_routed_relu2_kernel(const std::uint16_t* up, std::size_t elements, std::uint16_t* h) {
-    const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i >= elements) { return; }
-    const float u = __uint_as_float(static_cast<unsigned>(up[i]) << 16);
-    const float capped = u <= 0 ? 0.0F : __fmul_rn(16.0F, lossless::cr_tanh(__fmul_rn(u, 0.0625F)));
-    const float r = __bfloat162float(__float2bfloat16_rn(capped));
-    h[i] = __bfloat16_as_ushort(__float2bfloat16_rn(__fmul_rn(r, r)));
-}
-
 void lossless_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,
                       int max_jobs, const moe::wide::ExpertsWorkspace& layout, FetchCall* fetch, Tensor& outputs,
                       cudaStream_t stream) {
@@ -285,7 +272,7 @@ void lossless_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExp
                 }
             }
             if (gu == QType::MXFP4_E2M1_G32_E8M0) {
-                lossless_routed_relu2_kernel<<<blocks, 256, 0, stream>>>(r.gate_up, elements, r.h);
+                moe_pass::lossless_routed_relu2(r.gate_up, elements, r.h, stream);
                 check_launch("lossless routed ReLU squared");
             } else {
                 lossless_swiglu_kernel<<<blocks, 256, 0, stream>>>(r.gate_up, I, columns, interleaved, r.h);

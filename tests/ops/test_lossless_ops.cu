@@ -12,7 +12,11 @@
 #include "infernix/ops/clamped_relu2.h"
 #include "infernix/ops/lossless_quantize.h"
 
+#include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstdint>
+#include <stdexcept>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -116,30 +120,16 @@ PackedPlane pack_plane(int codec, const std::vector<std::uint32_t>& codes, const
     return p;
 }
 
-} // namespace
+using Words = std::vector<std::uint32_t>;
+using Unit = ops::LosslessNoiseUnit;
 
-INFERNIX_OP_TEST(lossless_ops) {
-    if (argc != 2) {
-        std::cerr << "usage: test_lossless_ops <cases.bin> (run through lossless_ops_oracle.py)\n";
-        return 2;
-    }
-    std::ifstream in(argv[1], std::ios::binary);
-    int failures = 0;
-    while (in.peek() != std::char_traits<char>::eof()) {
-        const auto head = read_u32(in, 2);
-        const std::uint32_t op = head[0];
-        const auto dims = read_u32(in, head[1]);
-        const auto ninputs = read_u32(in, 1)[0];
-        const auto sizes = read_u32(in, ninputs);
-        const auto nexpected = read_u32(in, 1)[0];
-        std::vector<std::vector<std::uint32_t>> inputs;
-        for (const auto s : sizes) { inputs.push_back(read_u32(in, s)); }
-        const auto expected = read_u32(in, nexpected);
-        if (!in) {
-            std::cerr << "FAIL could not read the cases\n";
-            return 1;
-        }
-        std::vector<std::uint32_t> got;
+struct OracleCase {
+    std::uint32_t op;
+    const Words& dims;
+    const std::vector<Words>& inputs;
+
+    Words run() const {
+        Words got;
         switch (op) {
         case 0:
         case 1: {
@@ -848,8 +838,118 @@ INFERNIX_OP_TEST(lossless_ops) {
             }
             break;
         }
-        default: std::cerr << "FAIL unknown op " << op << "\n"; return 1;
+        default: throw std::invalid_argument("unknown lossless op " + std::to_string(op));
         }
+        return got;
+    }
+};
+
+constexpr std::uint64_t seed = 0xADC10469ULL;
+
+// Re-upload inputs on every pass, including slots updated in place.
+// For the fused routing and normalization case, perturb just one
+// stage at a time and check the stage boundary independently.
+bool nano_noise(const OracleCase& test, const Words& oracle) {
+    const auto element = static_cast<unsigned>(Unit::Elementwise);
+    const auto moe = static_cast<unsigned>(Unit::Moe);
+    const auto group = test.op == 39 ? static_cast<unsigned>(Unit::DeltaRule)
+                                     : test.op == 44 ? element | moe : element;
+    ops::lossless_set_noise(seed, ops::kAllLosslessNoiseUnits ^ group, 1.0F);
+    bool pass = test.run() == oracle;
+    ops::lossless_set_noise(seed, group, 1.0F);
+    const auto moved = test.run();
+    pass &= moved.size() == oracle.size() && moved != oracle && moved == test.run();
+    ops::lossless_set_noise(seed + 1, group, 1.0F);
+    pass &= test.run() != moved;
+    if (test.op == 44) {
+        const auto routes = test.dims[0] * 21;
+        ops::lossless_set_noise(seed, element, 1.0F);
+        const auto norm = test.run();
+        pass &= norm != oracle && std::equal(oracle.begin(), oracle.begin() + routes, norm.begin());
+        ops::lossless_set_noise(seed, moe, 1.0F);
+        const auto routing = test.run();
+        pass &= !std::equal(oracle.begin(), oracle.begin() + routes, routing.begin());
+        pass &= std::equal(moved.begin(), moved.begin() + routes, routing.begin());
+    }
+    ops::lossless_set_noise_seed(0);
+    pass &= test.run() == oracle;
+    if (!pass) { std::cerr << "FAIL Nano noise group or replay " << kNames[test.op] << "\n"; }
+    return pass;
+}
+
+// With no update, each written stream exposes one BF16 product.
+// The significands fit in binary32. The discarded 16 bits give
+// the exact move probability, including ties. Each input product
+// is distinct, so the keyed draws are not repeated in the census.
+bool check_retention_noise() {
+    constexpr int width = 3072, rows = 2, count = 3 * width * rows;
+    Words values(count), lower(count), nearest(count);
+    std::vector<double> distance(count);
+    constexpr unsigned gain = 0x3fb7;
+    for (int i = 0; i < count; ++i) {
+        values[i] = (45U << 7) + i;
+        const float exact = std::bit_cast<float>(values[i] << 16) * std::bit_cast<float>(gain << 16);
+        const unsigned bits = std::bit_cast<unsigned>(exact);
+        const unsigned tail = bits & 65535U;
+        lower[i] = bits >> 16;
+        nearest[i] = lower[i] + (tail > 32768 || (tail == 32768 && (lower[i] & 1U)));
+        distance[i] = std::min(tail, 65536U - tail) / 65536.0;
+    }
+    const Words dims{rows, 2, 1};
+    const Words zero(width * rows), one(width, 0x3f80U);
+    const std::vector<Words> inputs{values, zero, zero, one, one, {gain, gain, gain, 0, 0, 0, 0x3f80U, 0, 0, 0, 0, 0}};
+    const OracleCase test{42, dims, inputs};
+    bool pass = true;
+    Words full;
+    for (float scale : {1.0F, 0.25F, 0.0F}) {
+        ops::lossless_set_noise(scale > 0 ? seed : 0, static_cast<unsigned>(Unit::Elementwise), scale > 0 ? scale : 1);
+        const auto got = test.run();
+        if (scale == 1) { full = got; }
+        int moved = 0;
+        double mean = 0, variance = 0;
+        for (int i = 0; i < count; ++i) {
+            const auto p = scale * distance[i];
+            mean += p;
+            variance += p * (1 - p);
+            if (got[i] != nearest[i]) {
+                ++moved;
+                pass &= p > 0 && got[i] == lower[i] + (nearest[i] == lower[i]) && got[i] == full[i];
+            }
+        }
+        pass &= std::abs(moved - mean) <= 6 * std::sqrt(variance);
+        std::printf("retention noise scale %g, %d moved, expected %.2f\n", scale, moved, mean);
+    }
+    if (!pass) { std::cerr << "FAIL stochastic BF16 retention\n"; }
+    return pass;
+}
+
+} // namespace
+
+INFERNIX_OP_TEST(lossless_ops) {
+    if (argc != 2) {
+        std::cerr << "usage: test_lossless_ops <cases.bin> (run through lossless_ops_oracle.py)\n";
+        return 2;
+    }
+    std::ifstream in(argv[1], std::ios::binary);
+    if (!in || in.peek() == std::char_traits<char>::eof()) { return 1; }
+    int failures = !check_retention_noise();
+    while (in.peek() != std::char_traits<char>::eof()) {
+        const auto head = read_u32(in, 2);
+        const std::uint32_t op = head[0];
+        const auto dims = read_u32(in, head[1]);
+        const auto ninputs = read_u32(in, 1)[0];
+        const auto sizes = read_u32(in, ninputs);
+        const auto nexpected = read_u32(in, 1)[0];
+        std::vector<std::vector<std::uint32_t>> inputs;
+        for (const auto s : sizes) { inputs.push_back(read_u32(in, s)); }
+        const auto expected = read_u32(in, nexpected);
+        if (!in) {
+            std::cerr << "FAIL could not read the cases\n";
+            return 1;
+        }
+        const OracleCase test{op, dims, inputs};
+        const auto got = test.run();
+        if (op >= 38 && op <= 44 && !nano_noise(test, expected)) { ++failures; }
         std::size_t wrong = 0;
         for (std::size_t i = 0; i < expected.size(); ++i) {
             if (i >= got.size() || got[i] != expected[i]) {

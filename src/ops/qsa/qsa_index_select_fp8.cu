@@ -6,6 +6,7 @@
 #include "ops/common/score_id_order.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/kernel/paged_kv_address.cuh"
+#include "ops/lossless/noise_scalar.cuh"
 #include "ops/lossless/wide.cuh"
 
 #include <cub/block/block_scan.cuh>
@@ -186,10 +187,10 @@ __device__ unsigned score(const Query& q, Inputs in, const int* table, int id, i
                 dot += __shfl_xor_sync(0xffffffffU, dot, offset, 16);
             }
             if (lane == 0) {
-                total.add(__fmul_rn(q.weights[h], fmaxf(0.0F, __double2float_rn(dot))));
+                total.add(lossless::mul_n(q.weights[h], fmaxf(0.0F, lossless::f32_n(dot))));
             }
         }
-        return lane == 0 ? ordered_score_bits(__fmul_rn(total.result(), in.scales[slot])) : 0;
+        return lane == 0 ? ordered_score_bits(lossless::mul_n(total.result(), in.scales[slot])) : 0;
     }
     float sum = 0;
 #pragma unroll
@@ -387,3 +388,5 @@ void lossless_qsa_index_mask(const Tensor& selected, const Tensor& counts, Tenso
 }
 
 } // namespace infernix::ops
+
+INFERNIX_LOSSLESS_NOISE_UNIT(index)

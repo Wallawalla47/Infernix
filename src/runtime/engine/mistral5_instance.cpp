@@ -115,7 +115,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     if (o.expert_a4_activations && (o.lossless || !o.fast_paths || o.expert_a16_activations)) {
         throw std::invalid_argument("Mistral 5 --expert-a4-activations excludes lossless, reproducible and A16");
     }
-    if (o.lossless_noise_seed || o.q8_weights || o.kv_window_cache ||
+    if (o.q8_weights || o.kv_window_cache ||
         !o.fast_path_candidates.empty() || !o.fast_path_exclusions.empty() ||
         o.original_int8_prefill_kernel || o.original_nvfp4_prefill_kernel) {
         throw std::invalid_argument("Mistral 5 does not support the requested precision or kernel override");

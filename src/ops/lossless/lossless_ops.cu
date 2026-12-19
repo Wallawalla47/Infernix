@@ -6,6 +6,7 @@
 
 #include "core/device.h"
 #include "ops/lossless/cr_math.cuh"
+#include "ops/lossless/noise_scalar.cuh"
 #include "ops/lossless/wide.cuh"
 
 #include <cuda_bf16.h>
@@ -41,8 +42,8 @@ __device__ __forceinline__ std::uint16_t bf16_bits_rn(float v) { return __bfloat
 __global__ void clamped_relu2_exact_kernel(std::uint16_t* data) {
     const std::size_t i = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
     const float x = bf16_bits_float(data[i]);
-    const float y = x <= 0 ? 0.0F : __fmul_rn(16.0F, lossless::cr_tanh(__fmul_rn(x, 0.0625F)));
-    data[i] = bf16_bits_rn(__fmul_rn(y, y));
+    const float y = x <= 0 ? 0.0F : lossless::mul_n(16.0F, lossless::cr_tanh(lossless::mul_n(x, 0.0625F)));
+    data[i] = lossless::bf16_n(lossless::mul_n(y, y));
 }
 
 // Mistral 5 indexer. Exact signed sum at unit 2^-150. Divide the
@@ -78,14 +79,14 @@ __global__ void index_layer_norm_kernel(const std::uint16_t* x, const std::uint1
     const float mean = index_mean(sum, width);
     sum.clear();
     for (int i = lane; i < width; i += 32) {
-        const float d = __fsub_rn(bf16_bits_float(x[i]), mean);
-        sum.add(__fmul_rn(d, d));
+        const float d = lossless::add_n(bf16_bits_float(x[i]), -mean);
+        sum.add(lossless::mul_n(d, d));
     }
-    const float r = lossless::cr_rsqrt(__fadd_rn(index_mean(sum, width), 1e-6F));
+    const float r = lossless::cr_rsqrt(lossless::add_n(index_mean(sum, width), 1e-6F));
     for (int i = lane; i < width; i += 32) {
-        const float d = __fsub_rn(bf16_bits_float(x[i]), mean);
-        const float v = __fmul_rn(__fmul_rn(d, r), bf16_bits_float(weight[i]));
-        out[i] = bf16_bits_rn(__fadd_rn(v, bf16_bits_float(bias[i])));
+        const float d = lossless::add_n(bf16_bits_float(x[i]), -mean);
+        const float v = lossless::mul_n(lossless::mul_n(d, r), bf16_bits_float(weight[i]));
+        out[i] = lossless::bf16_n(lossless::add_n(v, bf16_bits_float(bias[i])));
     }
 }
 
@@ -158,13 +159,29 @@ __device__ void mix_exact(ExactRead read, const std::uint16_t (&features)[3], st
     read.output[i] = static_cast<std::uint16_t>(sum.rounded(true));
 }
 
+// Compute residuals against the exact product and fused update. Splitting
+// the FMA into two noisy operations would invent an extra rounding.
+__device__ __forceinline__ std::uint16_t stream_product(std::uint16_t a, std::uint16_t b) {
+    if (!lossless::noise_active()) {
+        return __bfloat16_as_ushort(__hmul_rn(__ushort_as_bfloat16(a), __ushort_as_bfloat16(b)));
+    }
+    return lossless::bf16_of_double(lossless::bf16_value(a) * lossless::bf16_value(b));
+}
+
+__device__ __forceinline__ float stream_update(float a, float b, float c) {
+    const float r = __fmaf_rn(a, b, c);
+    if (!lossless::noise_active()) { return r; }
+    const auto s = lossless::dd_two_sum(static_cast<double>(a) * b, c);
+    return lossless::f32_noise(r, (s.hi - r) + s.lo, lossless::value_key(s.hi, s.lo));
+}
+
 __global__ void wide_mix_kernel(std::uint16_t* streams, const std::uint16_t* embedding, WideResidualWrite write,
                                 const std::uint16_t* update, const std::uint16_t* extra, ExactRead a, ExactRead b) {
     const std::size_t row = blockIdx.x;
     for (int d = threadIdx.x; d < kWideWidth; d += blockDim.x) {
         const auto i = row * kWideWidth + d;
         float u = update ? bf16_bits_float(update[i]) : 0.0F;
-        if (extra) { u = bf16_bits_float(bf16_bits_rn(__fadd_rn(u, bf16_bits_float(extra[i])))); }
+        if (extra) { u = bf16_bits_float(lossless::bf16_n(lossless::add_n(u, bf16_bits_float(extra[i])))); }
         std::uint16_t features[3];
 #pragma unroll
         for (int s = 0; s < 3; ++s) {
@@ -172,8 +189,8 @@ __global__ void wide_mix_kernel(std::uint16_t* streams, const std::uint16_t* emb
             if (embedding) {
                 x = embedding[i];
             } else if (update) {
-                const auto retained = __hmul_rn(__ushort_as_bfloat16(x), __ushort_as_bfloat16(write.retention[s]));
-                x = bf16_bits_rn(__fmaf_rn(u, bf16_bits_float(write.scale[s]), __bfloat162float(retained)));
+                const auto retained = stream_product(x, write.retention[s]);
+                x = lossless::bf16_n(stream_update(u, bf16_bits_float(write.scale[s]), bf16_bits_float(retained)));
             }
             features[s] = x;
         }
@@ -198,16 +215,16 @@ __global__ void lossless_latent_kernel(const std::uint16_t* experts, const float
         sum.clear();
         for (int j = 0; j < 10; ++j) {
             const auto slot = t * 10 + j;
-            sum.add(__fmul_rn(weights[slot], bf16_bits_float(experts[slot * 768 + d])));
+            sum.add(lossless::mul_n(weights[slot], bf16_bits_float(experts[slot * 768 + d])));
         }
-        out[d] = bf16_bits_rn(sum.result());
+        out[d] = lossless::bf16_n(sum.result());
     }
     bool nan = false;
     const float m = row_non_finite(out, 768, lane, nan) ? (nan ? NAN : INFINITY) : row_mean_square(out, 768, lane);
-    const float inv = lossless::cr_rsqrt(__fadd_rn(m, 1e-5F));
+    const float inv = lossless::cr_rsqrt(lossless::add_n(m, 1e-5F));
     for (int d = lane; d < 768; d += 32) {
-        const auto n = bf16_bits_rn(__fmul_rn(bf16_bits_float(out[d]), inv));
-        out[d] = __bfloat16_as_ushort(__hmul_rn(__ushort_as_bfloat16(n), __ushort_as_bfloat16(gain[d])));
+        const auto n = lossless::bf16_n(lossless::mul_n(bf16_bits_float(out[d]), inv));
+        out[d] = stream_product(n, gain[d]);
     }
 }
 
@@ -218,11 +235,10 @@ __global__ void wide_norm_kernel(ExactRead a, ExactRead b, int rows) {
     auto* x = read.output + row * kWideWidth;
     const int lane = threadIdx.x & 31;
     const float m = row_mean_square(x, kWideWidth, lane);
-    const float inv = lossless::cr_rsqrt(__fadd_rn(m, 1e-5F));
+    const float inv = lossless::cr_rsqrt(lossless::add_n(m, 1e-5F));
     for (int d = lane; d < kWideWidth; d += 32) {
-        const auto normalized = bf16_bits_rn(__fmul_rn(bf16_bits_float(x[d]), inv));
-        x[d] = __bfloat16_as_ushort(__hmul_rn(__ushort_as_bfloat16(normalized),
-                                             __ushort_as_bfloat16(read.weight[d])));
+        const auto normalized = lossless::bf16_n(lossless::mul_n(bf16_bits_float(x[d]), inv));
+        x[d] = stream_product(normalized, read.weight[d]);
     }
 }
 
@@ -317,8 +333,8 @@ __global__ void rmsnorm_gate_first_kernel(const std::uint16_t* __restrict__ x, c
 #pragma unroll
     for (int k = 0; k < 2; ++k) {
         const std::size_t i = base + lane + 32 * k;
-        u[k]                = __fmul_rn(bf16_bits_float(x[i]), lossless::cr_silu(bf16_bits_float(z[i])));
-        squares.add(__fmul_rn(u[k], u[k]));
+        u[k]                = lossless::mul_n(bf16_bits_float(x[i]), lossless::cr_silu(bf16_bits_float(z[i])));
+        squares.add(lossless::mul_n(u[k], u[k]));
     }
     squares.acc.warp_sum();
     squares.nan     = __any_sync(0xFFFFFFFFU, squares.nan);
@@ -333,12 +349,12 @@ __global__ void rmsnorm_gate_first_kernel(const std::uint16_t* __restrict__ x, c
         const bool negative = squares.acc.finish(mag);
         m = __uint_as_float(round_magnitude(mag, -156, negative, false));
     }
-    const float r = lossless::cr_rsqrt(__fadd_rn(m, eps));
+    const float r = lossless::cr_rsqrt(lossless::add_n(m, eps));
     const std::size_t w0 = static_cast<std::size_t>(row % weight_rows) * 64;
 #pragma unroll
     for (int k = 0; k < 2; ++k) {
         const int i = lane + 32 * k;
-        out[base + i] = bf16_bits_rn(__fmul_rn(__fmul_rn(u[k], r), bf16_bits_float(w[w0 + i])));
+        out[base + i] = lossless::bf16_n(lossless::mul_n(lossless::mul_n(u[k], r), bf16_bits_float(w[w0 + i])));
     }
 }
 
@@ -395,8 +411,8 @@ __global__ void gdp_gates_kernel(const std::uint16_t* decay, const std::uint16_t
     if (i >= n) { return; }
     const int h          = static_cast<int>(i % static_cast<std::size_t>(heads));
     const std::int64_t t = static_cast<std::int64_t>(i / static_cast<std::size_t>(heads));
-    const float sp       = lossless::cr_softplus(__fadd_rn(bf16_bits_float(decay[t * decay_ld + h]), dt_bias[h]));
-    g[i]                 = -__fmul_rn(lossless::cr_exp(a_log[h]), sp);
+    const float sp       = lossless::cr_softplus(lossless::add_n(bf16_bits_float(decay[t * decay_ld + h]), dt_bias[h]));
+    g[i]                 = -lossless::mul_n(lossless::cr_exp(a_log[h]), sp);
 #pragma unroll
     for (int j = 0; j < 3; ++j) {
         beta[i * 3 + j] = lossless::cr_sigmoid(bf16_bits_float(beta_logits[t * beta_ld + h * 3 + j]));
@@ -709,6 +725,8 @@ INFERNIX_LOSSLESS_NOISE_UNIT(ops)
 namespace infernix::ops {
 namespace lossless {
 // Each rounding unit's setter (INFERNIX_LOSSLESS_NOISE_UNIT).
+void set_noise_seed_index(unsigned long long seed, float scale);
+void set_noise_seed_latent(unsigned long long seed, float scale);
 void set_noise_seed_attention(unsigned long long seed, float scale);
 void set_noise_seed_flash(unsigned long long seed, float scale);
 void set_noise_seed_gdn(unsigned long long seed, float scale);
@@ -726,6 +744,8 @@ void lossless_set_noise(std::uint64_t seed, std::uint32_t units, float scale) {
         return (units & static_cast<std::uint32_t>(unit)) != 0 ? seed : 0ULL;
     };
     lossless::set_noise_seed_ops(pick(LosslessNoiseUnit::Elementwise), scale);
+    lossless::set_noise_seed_index(pick(LosslessNoiseUnit::Attention), scale);
+    lossless::set_noise_seed_latent(pick(LosslessNoiseUnit::Moe), scale);
     lossless::set_noise_seed_attention(pick(LosslessNoiseUnit::Attention), scale);
     lossless::set_noise_seed_flash(pick(LosslessNoiseUnit::Flash), scale);
     lossless::set_noise_seed_gdn(pick(LosslessNoiseUnit::DeltaRule), scale);
