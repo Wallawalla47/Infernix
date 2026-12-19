@@ -26,7 +26,7 @@ from tools.artifact.codecs.mxfp4_expert import (
 )
 from tools.artifact.layouts import mxfp4_expert_geometry
 
-from .methods import AuxiliaryValue, PrepareRequest, PreparedMethod, cast_direct, grouped_absmax, grouped_mse
+from .methods import AuxiliaryValue, PrepareRequest, PreparedMethod, cast_direct, grouped_absmax, grouped_mse, nvfp4_mse
 from .model import Model, Parameter
 from .sources.logical import LogicalSource
 from .sources.safetensors import SafetensorsSource, tensor_source
@@ -655,7 +655,8 @@ MTP_PROJECTIONS, MTP_EXPERTS = "q8_g32_fp16", "q2_g64_fp16"
 # and the experts' exact control (an MXFP4 value is a BF16 value); re-quantized experts take MSE-chosen group scales.
 # The published MXFP4 form uses the original codes and scales in a single RG16 bank.
 MTP_MXFP4 = "mxfp4_e2m1_g32_e8m0"
-MTP_PROJECTION_FORMS = {"bf16": cast_direct, "q8_g32_fp16": grouped_absmax, "q4_g64_fp16": grouped_absmax,
+MTP_PROJECTION_FORMS = {"bf16": cast_direct, "nvfp4": nvfp4_mse,
+                        "q8_g32_fp16": grouped_absmax, "q4_g64_fp16": grouped_absmax,
                         "q2_g64_fp16": grouped_absmax}
 MTP_EXPERT_FORMS = {"bf16": cast_direct, MTP_MXFP4: import_mxfp4_bank,
                     "q4_g64_fp16": grouped_mse, "q2_g64_fp16": grouped_mse}
@@ -664,7 +665,7 @@ MTP_EXPERT_FORMS = {"bf16": cast_direct, MTP_MXFP4: import_mxfp4_bank,
 def mtp_encoding(forms: dict[str, str]) -> dict:
     """Bump the recipe version when source reconstruction changes, and a method's
     version when its encoded rows change. The trial compares both to the payload digests."""
-    versions = {cast_direct: 1, grouped_absmax: 1, grouped_mse: 1, import_mxfp4_bank: 1}
+    versions = {cast_direct: 1, grouped_absmax: 1, grouped_mse: 1, import_mxfp4_bank: 1, nvfp4_mse: 1}
     methods = {"projections": MTP_PROJECTION_FORMS[forms["projections"]],
                "experts": MTP_EXPERT_FORMS[forms["experts"]]}
     return {"recipe_version": 1, **{part: {"method": method.__name__, "version": versions[method]}

@@ -198,7 +198,7 @@ def main(argv=None):
         "--mtp-forms",
         metavar="projections=FORMAT,experts=FORMAT",
         help="Mistral 5: the MTP drafter's drafting forms (default projections=q8_g32_fp16,experts=q2_g64_fp16; "
-        "projections bf16, q8_g32_fp16, q4_g64_fp16 or q2_g64_fp16; experts bf16, mxfp4_e2m1_g32_e8m0, "
+        "projections bf16, nvfp4, q8_g32_fp16, q4_g64_fp16 or q2_g64_fp16; experts bf16, mxfp4_e2m1_g32_e8m0, "
         "q4_g64_fp16 or q2_g64_fp16)",
     )
     parser.add_argument(

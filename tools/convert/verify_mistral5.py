@@ -40,6 +40,7 @@ import numpy as np
 import torch
 
 from tools.artifact.codecs.mxfp4_expert import decode_mxfp4, decode_mxfp4_expert_bank_words
+from tools.artifact.codecs.nvfp4 import decode_nvfp4_words
 from tools.artifact.codecs.row_split import dequantize_row_split, split_row_planes
 from tools.artifact.layouts import mxfp4_expert_geometry, row_split_geometry
 from tools.artifact.reader import Artifact
@@ -249,10 +250,10 @@ def _verify_bank(artifact: Artifact, name: str, binding: dict, ck: _Checkpoint, 
 # rows (a swapped, misplaced or transposed source) give about 1.4.
 # A Q4 g64 matrix lands near 0.1 on Gaussian values; BF16 holds every drafter value exactly (an MXFP4 value, or a
 # BF16 word), so its bound is equality.
-_DRAFT_ERROR = {"bf16": 0.0, "q8_g32_fp16": 0.02, "q4_g64_fp16": 0.4, "q2_g64_fp16": 0.75}
+_DRAFT_ERROR = {"bf16": 0.0, "nvfp4": 0.25, "q8_g32_fp16": 0.02, "q4_g64_fp16": 0.4, "q2_g64_fp16": 0.75}
 # The forms the pre-upload trial may store each part in (design §9.12); the artifact records its own (provenance
 # ``mtp_forms``), and an artifact without that record holds the starting forms.
-_DRAFT_FORMS = {"projections": ("bf16", "q8_g32_fp16", "q4_g64_fp16", "q2_g64_fp16"),
+_DRAFT_FORMS = {"projections": ("bf16", "nvfp4", "q8_g32_fp16", "q4_g64_fp16", "q2_g64_fp16"),
                 "experts": ("bf16", "mxfp4_e2m1_g32_e8m0", "q4_g64_fp16", "q2_g64_fp16")}
 
 
@@ -288,6 +289,19 @@ class _Payloads:
         first, last = part.get("range", (0, prod(obj.shape)))
         if first % k or last % k or obj.shape[-1] != k:
             raise AssertionError(f"{obj.id}: a drafting part is not whole rows of K {k}")
+        if obj.format == "nvfp4":
+            if obj.layout != "block_scale_k16_m128x4_v1" or first % (128 * k) or last % (128 * k):
+                raise AssertionError(f"{name}: incomplete NVFP4 scale tile")
+            codes, scales, divisor = decode_nvfp4_words(self.words[obj.id], obj.shape)
+            span = slice(first // k, last // k)
+            codes, scales = codes[span], scales[span]
+            self.record(name, obj.format, ((last - first) // k, k), codes.numpy().tobytes(),
+                        scales.numpy().tobytes(), divisor.numpy().tobytes())
+            levels = torch.tensor([0., .5, 1., 1.5, 2., 3., 4., 6., 0., -.5, -1., -1.5, -2., -3., -4., -6.],
+                                  dtype=torch.float64)
+            indices = torch.stack((codes & 15, codes >> 4), dim=-1).reshape(-1, k).long()
+            factors = scales.view(torch.float8_e4m3fn).to(torch.float64) / divisor.double()
+            return levels[indices] * factors.repeat_interleave(16, dim=1)
         if obj.format == "bf16":
             self.record(name, obj.format, ((last - first) // k, k), self.words[obj.id][2 * first:2 * last])
             words = np.frombuffer(self.words[obj.id], dtype=np.int16, count=last - first, offset=2 * first).copy()
@@ -473,6 +487,7 @@ def verify(model: Path, artifact_path: Path) -> dict:
     draft_errors: dict = {}  # the largest relative error per drafting format, and near-dead matrices not judged
     with Artifact(artifact_path) as artifact:
         payloads = _Payloads(artifact)
+        counts["artifact_id"] = artifact.artifact_id.hex()
         directory = artifact.directory
         text = directory.components["text"]
         if text["config"].get("params") != params:

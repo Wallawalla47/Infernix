@@ -42,8 +42,12 @@ def _params(pattern=PATTERN) -> dict:
     return p
 
 
-def _checkpoint(root: Path, *, scale=None, pattern=PATTERN) -> dict:
+def _checkpoint(root: Path, *, scale=None, pattern=PATTERN, whole_tiles=False) -> dict:
     params = _params(pattern)
+    if whole_tiles:
+        params.update(dim=128, head_dim=128)
+        params["moe"].update(expert_hidden_dim=128, expert_latent_dim=128)
+        params["mtp"]["dsa"].update(head_dim=128)
     g = torch.Generator().manual_seed(11)
     tensors = {}
     entries = text_entries(params)[0] + mtp_entries(params)[0] + vision_entries(params)[0]
@@ -555,6 +559,8 @@ def test_mtp_packed_bank_rebuild_is_exact_in_both_directions(tmp_path):
     assert initial["mtp_trial"] == reverted["mtp_trial"]
     assert rebuilt["mtp_trial"] == fresh["mtp_trial"]
     assert rebuilt["mtp_mxfp4_records"] == 4
+    with Artifact(packed) as written:
+        assert rebuilt["artifact_id"] == written.artifact_id.hex()
     trial = rebuilt["mtp_trial"]
     assert trial["source_sha256"] == initial["mtp_trial"]["source_sha256"]
     assert trial["encoding"]["experts"]["method"] == "import_mxfp4_bank"
@@ -673,7 +679,32 @@ def test_every_offered_mtp_form_converts_and_verifies(tmp_path, projections, exp
         assert formats == {"mtp/stem": {projections}, "mtp/moe/experts/0/up": {experts}}
 
 
-@pytest.mark.parametrize("forms", ["experts=mxfp4", "projections=nvfp4", "projections=q8_g32_fp16,projections=bf16",
+def test_nvfp4_draft_has_one_parent_divisor_and_aligned_kv(tmp_path):
+    from tools.convert.verify_mistral5 import verify
+
+    root = tmp_path / "source"
+    _checkpoint(root, whole_tiles=True)
+    out = tmp_path / "nv.infernix"
+    _main(tmp_path, out, "--mtp-forms", "projections=nvfp4,experts=mxfp4_e2m1_g32_e8m0", components="text,mtp")
+    with Artifact(out) as a:
+        b = a.directory.bindings
+        parts = [b[f"mtp/attention/{p}"]["parts"] for p in ("query", "key", "value")]
+        assert all(len(group) == 1 for group in parts)
+        parents = [group[0]["object"] for group in parts]
+        assert len(set(parents)) == 1 and a.object(parents[0]).format == "nvfp4"
+        assert [group[0]["range"] for group in parts] == [
+            [0, 256 * 128], [256 * 128, 384 * 128], [384 * 128, 512 * 128]]
+        assert a.object(b["mtp/moe/router"]["object"]).format == "bf16"
+        assert a.object(b["mtp/attention/indexer/weights"]["object"]).format == "bf16"
+    result = verify(root, out)
+    assert result["mtp_trial"]["encoding"]["projections"]["method"] == "nvfp4_mse"
+    assert 0 < result["mtp_draft_error"]["nvfp4"] < .25
+    _rewrite(root, lambda t: t["mtp_layers.0.attention.wv.weight"].neg_())
+    with pytest.raises(AssertionError, match="decoded values differ"):
+        verify(root, out)
+
+
+@pytest.mark.parametrize("forms", ["experts=mxfp4", "experts=nvfp4", "projections=q8_g32_fp16,projections=bf16",
                                    "experts", "heads=bf16"])
 def test_unknown_or_repeated_mtp_forms_are_refused(tmp_path, forms):
     _checkpoint(tmp_path / "source")
