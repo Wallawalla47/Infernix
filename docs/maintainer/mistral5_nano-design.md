@@ -2942,6 +2942,55 @@ the code before it the cases fail (an unregistered profile).
     claim. Links, tables and `git diff --cached --check`
     passed.
 
+- **Built (2026-12-19, Codex)** — Device checks on
+  `e6f711fec`, `6e7d2daa2` and `cf9d87317`. Same files
+  as above and `tests/models/mistral5/test_prefill_real.cpp`.
+  Windows RTX 5090, MSVC CUDA 13.4 Release, build at
+  `63dbc9178` in §11. Run `infernix_mistral5_prefill_real_test`
+  with `INFERNIX_TEST_MISTRAL5_` variables
+  `CORPUS=r1-4096.ids GRAPHS=1 FULL=<full>`, then
+  `FULL=nano-a4-1.infernix A4=1 A8_ONLY=<full>` with the
+  same corpus and graph flag. Served INT8, 4100 context,
+  full head. The legacy A8-only artifact failed the A4
+  permission check as required. A4 also rejected disabled
+  fast paths, A8 and explicit A16.
+  - Both passed. Per profile, three forced FP32 distributions
+    after 2047 and 4096 prompt tokens and a 31-token greedy
+    continuation after 2047 matched across eager and captured
+    K0/K1. Graph memory measured/planned MiB 2/8 at K0,
+    4/16 at K1. K1 accepted 12/18 A16 and 13/16 A4 in
+    both execution modes. 2047 cold, then 4096 retaining
+    experts. One observation each. First-token seconds and
+    prefill tok/s, no warmup or timing selection.
+
+  | Profile | K | Graph | Frames | 2047 s | tok/s | 4096 s | tok/s |
+  |---|---:|---|---:|---:|---:|---:|---:|
+  | A16 | 0 | off | 7022 | 3.05210 | 671.05 | 2.38926 | 1716.12 |
+  | A16 | 0 | on | 7022 | 2.86480 | 714.85 | 2.31720 | 1769.15 |
+  | A16 | 1 | off | 6706 | 2.81007 | 728.80 | 2.34259 | 1750.02 |
+  | A16 | 1 | on | 6706 | 2.79673 | 732.40 | 2.35599 | 1740.06 |
+  | A4 | 0 | off | 7148 | 2.75544 | 743.25 | 2.17586 | 1884.20 |
+  | A4 | 0 | on | 7148 | 2.64304 | 774.92 | 2.09725 | 1955.11 |
+  | A4 | 1 | off | 6832 | 2.46686 | 830.24 | 2.12090 | 1933.15 |
+  | A4 | 1 | on | 6832 | 2.35291 | 870.65 | 2.09453 | 1957.47 |
+
+  - A16 K1 graph was slower than eager on the second
+    prompt. The profiles also differ in routing (11403
+    versus 11398 cold jobs, 12324 versus 12327 on the
+    second prompt) and cache capacity. No cross-precision
+    equivalence, IQS or speed approval.
+  - With `FULL=<full>`, same corpus and the three
+    graph/A4 variables unset, the served A16 K0 eager
+    chunk and pressure test passed. Pinning headroom
+    512 MiB past available workspace forced automatic
+    narrowing and refused explicit 4096. Normal startup
+    at 128/512/1024/2048/automatic 4096 had exactly
+    7386/7350/7303/7209/7022 planned and actual
+    frames. At each width, 0 of 1572864 FP32 words
+    differed from 128, across both prompts. No A4
+    chunk-invariance claim. Links, tables and
+    `git diff --cached --check` passed.
+
 - **Built (2026-12-18, Codex)** — `e8e7897aa` in
   `src/runtime/expert_offload/expert_residency.cpp`. Compute the
   contiguous bank pointer only for full RAM banks. The streamed
