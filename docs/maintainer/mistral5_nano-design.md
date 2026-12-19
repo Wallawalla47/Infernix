@@ -675,6 +675,76 @@ final boundary: readout Σσ(r̂)X → RMSNorm → head (FP32 logits) → sample
 
 ### 6.1 One artifact, three weight sets
 
+**Effective selection (2026-12-19).** The table names three
+explicit sets. Leaving the flag unset chooses `served` for
+ordinary and reference runs, `exact` for lossless. In earlier
+measurements and estimates `default` denotes D4 (MXFP8 + Q8).
+
+- **Built (2026-12-19, Codex)** — `c8bffd1bc`. O3 fallback after
+  the failed paired screen (§14.4). Omitting the set now gives
+  `served` in ordinary, scoring, benchmark and reference runs,
+  `exact` in lossless. D3's explicit `--weights default` still
+  means the experimental MXFP8 + Q8 set. The implicit choice
+  changes reproducible outputs across builds. This trades 2.53
+  GiB of device memory and throughput for retaining the unscaled
+  matrices in BF16. It does not certify the rest of the route.
+  - Files `include/infernix/types.h`,
+    `src/{runtime/engine/mistral5_instance,serve/serve_options}.cpp`,
+    `apps/{cli/options,perplexity/main}.cpp`,
+    `apps/launcher/{web/src/pages/configure/options.ts,assets/index.html.gz}`,
+    `bench/{inference/infernix_bench_support.{cpp,h},README.md}`,
+    `tests/models/mistral5/{serve_real.py,test_engine_real.cpp,
+    test_generation_real.cpp,test_prefill_real.cpp}`,
+    `docs/{README,cli,serving,perplexity,launcher}.md`. Select
+    automatic K1 (§12) and try up to 4096 prefill for C1 INT8
+    served as for D4 under the same memory check. Larger explicit
+    chunks still require D4. Benchmark defaults use Engine policy.
+  - Windows MSVC Release CUDA 13.4 RTX 5090, i9-13900K.
+    `npm.cmd --prefix apps/launcher/web run build` passed, 877132 B
+    bundle. Node module.register deprecation and missing licence
+    files for some dependencies reported. `build_native_target.bat
+    infernix-certify infernix-perplexity infernix-serve infernix
+    infernix_bench infernix_mistral5_chain_real_test
+    infernix_mistral5_prefill_real_test infernix_mistral5_generation_real_test
+    infernix_mistral5_engine_real_test infernix_mistral5_logits_real_test
+    infernix_option_matrix_test infernix_launcher_test
+    infernix_serve_options_test` passed with the §11 fork and
+    §9.9 screen Ops. Last three test executables passed.
+    `INFERNIX_TEST_MISTRAL5_SLICE=m1.infernix
+    infernix_mistral5_logits_real_test` passed 17 × 262144 served
+    scores including the direct tie cases, 4456102 changed on
+    BF16 narrowing. §11's `served-auto-1` confirmation passed
+    matching plain and drafted results.
+  - With `INFERNIX_TEST_MISTRAL5_FULL=<full>` for all below.
+    Python 3.11 `-B -m py_compile tests/models/mistral5/serve_real.py`
+    and `-B tests/models/mistral5/serve_real.py <infernix-serve.exe>`
+    passed. Implicit and served plan conversions identical
+    (2466250752 → 1271660544 bytes), explicit D4 8266973184 →
+    4353294336, exact none. Constrained response matched eight
+    streamed events. `infernix_mistral5_generation_real_test` passed
+    concurrent draws and teacher forcing, page crossing, nonfinite
+    recovery and cancellation. 7394 frames, 1007/2555 first and
+    2221/2555 repeat hits. At 382 frames 6800 promotions, 23748
+    hits, four eight-row rounds, no preemption or remaining pages.
+  - `infernix_mistral5_engine_real_test` passed first-target scoring,
+    plans and readouts. Implicit chunk 2/5 and served equal
+    logits, hidden states and logprobs. Mutating to D4 changed
+    scores. Largest score vs full-logit normalization error
+    8.63e−7 across the runs. Actual weight bytes served
+    7191212032, D4 4472123392, exact 8385802240. Lossless split
+    and forced decode passed. Lossless FP8, D4, served and draft
+    mutations refused.
+  - `INFERNIX_TEST_MISTRAL5_CORPUS=r1-4096.ids
+    infernix_mistral5_prefill_real_test` passed on prompts of
+    2047 and 4096 tokens, three forced steps each. Zero differing
+    words out of 1572864 for each chunk 128/512/1024/2048/4096
+    vs 128. The automatic chunk resolved to 4096. Increasing
+    headroom to force the smaller plan retained a feasible
+    automatic choice and rejected fixed 4096. No source fault
+    injected here. Full timing sweep, 16K served qualification,
+    activation/KV controls and all 64 IQS windows still open.
+    `git diff --cached --check`, tables and local links passed.
+
 | Object | Stored | `--weights default` (8-bit) | `--weights served` (Mistral's serving set) | `--weights exact` (as stored; `--lossless` always) |
 |---|---|---|---|---|
 | Routed experts (trunk) | MXFP4 records, byte for byte (47.9 GB) | unchanged | unchanged | unchanged |
