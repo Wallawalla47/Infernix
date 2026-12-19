@@ -4569,6 +4569,14 @@ the code before it the cases fail (an unregistered profile).
   output limit. Keep these trace runs separate from stage 2
   deployment timings.
 
+- **Claimed (2026-12-19, Codex)** — Complete the NVFP4
+  projection arm of the §9.12 drafting trial. Keep the
+  router and four index weights BF16. Store grouped NVFP4
+  projections with MSE scales and a parent divisor, qualify
+  A16 execution including sliced history projections, and
+  check the encoded payload and candidate odds against
+  the same controls. No change to target weights.
+
 - **Pre-upload format trial (Phase 6, before the Hugging Face upload).** The artifact is not finalised for upload until
   this trial has chosen the MTP block's formats.
   - **Candidates.**
