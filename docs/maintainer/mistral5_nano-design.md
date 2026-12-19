@@ -9772,6 +9772,57 @@ Tests taken from bugs other engines found on related Ops:
   and dimension mismatches, zero updates and nonzero terms
   against independent arithmetic.
 
+- **Built (2026-12-19, Codex)** — `ae1ff5603`, claim
+  `ec20be832`. PEFT projection binding per checkpoint position.
+  Track a separate allocation for the factors, using BF16 natively
+  and the exact split on lossless and reference arithmetic. Shrink
+  once per adapted parent, update the already rounded projection
+  before its consumers, including the split Q8 GDP gate. No LoRA
+  kernels launched without an adapter. Drafters stay unmodified.
+  - `src/models/mistral5/{sources.cmake,load/{trunk,lora}.{h,cpp},
+    execution/{lora,ffn,gdp,latent,sparse_mqa}.{h,cpp},
+    execution/projection.h,program/{lanes,score}.cpp}`,
+    `src/runtime/{contract/option_table.cpp,engine/{model_shelf.{h,cpp},
+    mistral5_instance.cpp,model_instance.cpp}}`, `include/infernix/types.h`,
+    `apps/{cli/options.cpp,perplexity/main.cpp}`, `src/serve/serve_options.cpp`,
+    `tests/{models/mistral5/{test_lora.cpp,tests.cmake},fixtures/option_matrix.golden.txt}`,
+    `docs/{lora,cli,serving,maintainer/engine-architecture}.md`.
+  - RTX 5090 Windows Release CUDA 13.4 MSVC 14.52.
+    `build_native_target.bat infernix infernix-serve infernix-perplexity
+    infernix-certify infernix_bench infernix_cli_options_test
+    infernix_serve_options_test infernix_option_matrix_test
+    infernix_mistral5_lora_test infernix_mistral5_chain_real_test
+    infernix_decode_quality_gen infernix_model_shelf_test`
+    first failed C2061 on cudaStream_t. Added the explicit
+    CUDA header. Same build passed with C4244 warnings.
+    All three option tests passed by name, including golden.
+  - `infernix_mistral5_lora_test` without arguments passed
+    all 20 modules with dyadic synthetic PEFT factors and exact
+    expected values for nine columns. Native 7446528 bytes,
+    lossless 13809664. Tested ranks 2 through 128 including
+    mixed ranks, packed parents, split Z and the four-row head.
+    Router, routed expert, wrong pattern position, shape
+    substitution and rank 129 all rejected by name.
+  - Same test with `--slice`, `INFERNIX_TEST_MISTRAL5_ARTIFACT=m1.infernix`
+    (M*E), passed Default, Served, exact lossless and served
+    reference scoring. Each compared 3 × 262144 logits.
+    Setting B to zero preserved all logits. Nonzero terms changed
+    scores, repeated loads reused weights and matched exactly.
+    Plan and startup agreed. Changing alpha 8 to 4 with unchanged
+    config size and timestamp correctly invalidated file-form
+    reuse and changed scores. Trace paths colliding with the
+    config or weights were refused.
+  - `INFERNIX_TEST_MISTRAL5_FULL=mistral5-nano-full-20261218.infernix
+    infernix_mistral5_lora_test --full` matched 28/28 greedy
+    IDs with K2 against plain, served INT8, synthetic 3.82 MiB
+    adapter, 7401/7101 frames. **Zero of 51 proposals accepted**.
+    This verifies correction, not the accepted prefix. Keep the
+    case and add a smaller update. `ctest --test-dir build-windows
+    -C Release -R ^infernix_model_shelf_interop_test$ --output-on-failure
+    --no-tests=error` passed 1/1. No trained adapter, per-site
+    speed, tier, long-context indexer or quality verdict. Checked
+    links, table widths and `git diff --cached --check`.
+
 | Feature | Applicability | Expected behaviour | Work | Check | Result |
 |---|---|---|---|---|---|
 | `--lora` (PEFT, rank ≤ 128, every route, with drafting) | yes: projection epilogues take LoRA terms from the first version (playbook §5 item 6); not the router or routed experts | as other families | Build hooks | `lora` | Pending |
