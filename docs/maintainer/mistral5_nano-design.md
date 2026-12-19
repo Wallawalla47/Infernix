@@ -6887,6 +6887,15 @@ Tests taken from bugs other engines found on related Ops:
   earlier O3 rejection. This measures sensitivity and grants no gate
   exception.
 
+- **Claimed (2026-12-19, Codex)** — IQS-2 planning and
+  conformance for LOCAL key `mistral5`. Include lossless
+  capture, exact replay, served BF16 and FP8-blocked design
+  references, matched twins, default and stressed MTP arms,
+  and the deployed INT8 comparison. Measure blocked KV against
+  the same served BF16 arithmetic separately from total error.
+  Require independent whole-capture G1 evidence. Keep plans
+  and diagnostics distinct from release certification.
+
 - **Claimed (2026-12-18, Codex)** — O3/D4(b) weight decision.
   Predeclared criterion before the matched trial. Use the existing
   8-bit mean KL ceiling, 0.00136 nats, on the upper 97.5% bootstrap
