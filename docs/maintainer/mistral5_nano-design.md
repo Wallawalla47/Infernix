@@ -2999,6 +2999,14 @@ the code before it the cases fail (an unregistered profile).
   the full model with staging and the new arithmetic separately
   and together before selecting widths.
 
+- **Claimed (2026-12-19, Codex)** — The §16.9 16K trace
+  accumulated 1.99 s of MXFP4 tile time. Try reusing one
+  16-row weight fragment across two and four 8-column tiles
+  of an expert. Preserve exact integer accumulation, dead
+  block handling, wide fallback and the per-entry output.
+  Compare against `020539117`'s current 16×8 schedule on
+  resident top-10 and on the whole model with host staging.
+
 - **Built (2026-12-19, Codex)** — `020539117`, claim
   `833855f5f`, `src/core/temporary_switches.cpp` and
   `src/ops/offloaded_sparse_moe/cuda/{nvfp4_pass.cu,
