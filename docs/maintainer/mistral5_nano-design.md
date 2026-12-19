@@ -4944,6 +4944,35 @@ the code before it the cases fail (an unregistered profile).
     retry pending. Links, tables and `git diff --cached --check`
     passed.
 
+- **Built (2026-12-19, Codex)** — `dd2d6cd35` in
+  `tools/bench/mistral5_acceptance.py` and
+  `tests/models/mistral5/test_acceptance.py`.
+  - RTX 5090 Windows Release CUDA 13.4, same Python 3.11
+    acceptance command as `28983c488`, changing only the
+    output to `accept-indexed-ceiling-1-2`. Complete 5710608
+    byte K0 trace, failed the request-count check. With
+    `python -B -c`, read little-endian `<8I` record headers
+    and skip route payloads. 22 prefill starts against 20
+    measured rows. Found two initial 16-token requests,
+    corresponding to the two C1 startup generations in
+    `GenerationService::warmup`. Also 21 forced rounds,
+    2491 decode rounds and one graph record.
+  - Validate both warmups and the exact contiguous prompt
+    lengths from the request records before collecting
+    measured verification counts. CPU, CUDA hidden, one thread.
+    `python -B -m py_compile` on both files and
+    `python -B -m pytest -q -p no:cacheprovider
+    tests/models/mistral5/test_acceptance.py --tb=short`
+    passed, two tests and 13 subtests. Missing or extra warmup,
+    wrong measured length and prompt gap all caught. Existing
+    mismatches in depth, pool, per-round frames, mask holes,
+    truncation, match counts, n-gram activity, offers and live
+    counts still caught. `python -B -c` using `read_trace`
+    and `pair_rounds(...,4096,0)` on the actual trace passed,
+    2534 rounds, 20 matched records and no verification rounds.
+    Nonzero depths still pending. Links, table widths and
+    `git diff --cached --check` passed.
+
 - **Built (2026-12-19, Codex)** — `7865d2071`, claim
   `d8871523c`. `src/core/temporary_switches.cpp`,
   `src/runtime/engine/mistral5_instance.cpp`,
@@ -9506,6 +9535,16 @@ Tests taken from bugs other engines found on related Ops:
 | Sampling presets | card values | temperature 1, top_p 1, min_p 0.005 | Instantiate | full-support oracle and seeded MTP | Seeded sampled verification on D4 and served (§§12, 15). Exact weights pending |
 
 ### 16.8 Adapters and steering
+
+- **Claimed (2026-12-19, Codex)** — Nano text LoRA.
+  Bind the checkpoint's mixer and feed-forward projection
+  names to PEFT factors. Keep routers and routed expert banks
+  outside the adapter. Cover served, exact and Q8 projections,
+  including verification with the separate MTP block. Account
+  for adapter storage, identity, workspace, graph calls, scoring
+  and loading via the model shelf. Check invalid targets, rank
+  and dimension mismatches, zero updates and nonzero terms
+  against independent arithmetic.
 
 | Feature | Applicability | Expected behaviour | Work | Check | Result |
 |---|---|---|---|---|---|
