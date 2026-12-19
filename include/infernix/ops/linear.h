@@ -237,7 +237,9 @@ enum class LinearRoutes : std::uint16_t {
  * multipliers (FP8_E4M3FN_ROW_F32, Qwen3.5-122B-A10B's per-row FP8 shared expert down and head)
  * `[3072,1024]` and `[248320,3072]` at every positive T with 16-bit activations under every policy,
  * each with a column-invariant route. The current NVFP4
- * problems register the five non-vocabulary FP8 geometries and accept every positive T. Q8 also
+ * problems register the five non-vocabulary FP8 geometries and accept every positive T. The
+ * Mistral 5 draft NVFP4 A16 problems also register [3072,6144], [4608,3072], [512,3072],
+ * [128,3072], [3072,4096], [4096,3072], [768,3072] and [3072,768], all column-invariant. Q8 also
  * registers the DFlash2 drafters' feature projections `[5120,25600]` and `[2560,12800]` at every
  * positive T. BF16 registers the text problems `[14336,5120]`,
  * `[5120,6144]` and `[256,5120]` and the Vision tower problems `[1152,1536]`, `[3456,1152]`,

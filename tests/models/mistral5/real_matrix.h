@@ -29,10 +29,19 @@ struct Matrix {
     QType type;
     std::vector<Word> bf16, half;
     std::vector<Byte> codes, scales;
+    float divisor = 1;
 
     explicit Matrix(const Weight& w) : k(w.k), type(w.qtype) {
         const auto n = static_cast<std::size_t>(w.n) * k;
         if (type == QType::BF16) { bf16 = t::from_device<Word>(w.qdata, n); }
+        else if (type == QType::NVFP4) {
+            codes = t::from_device<Byte>(w.qdata, n / 2);
+            scales = t::from_device<Byte>(w.scales, n / 16);
+            divisor = w.weight_scale_divisor;
+        } else if (type == QType::Q2_G64_FP16 || type == QType::Q4_G64_FP16) {
+            codes = t::from_device<Byte>(w.qdata, n / (type == QType::Q2_G64_FP16 ? 4 : 2));
+            half = t::from_device<Word>(w.scales, n / 64);
+        }
         else {
             codes = t::from_device<Byte>(w.qdata, n);
             if (type == QType::FP8_E4M3FN_G32_E8M0) { scales = t::from_device<Byte>(w.scales, n / 32); }
@@ -46,6 +55,20 @@ struct Matrix {
     double operator()(int row, int d) const {
         const auto at = row * k + d;
         if (!bf16.empty()) { return t::bf16_to_f32(bf16[at]); }
+        if (type == QType::NVFP4) {
+            const int b = (codes[at / 2] >> ((at % 2) * 4)) & 15;
+            constexpr double e2m1[] = {0., .5, 1., 1.5, 2., 3., 4., 6., 0., -.5, -1., -1.5, -2., -3., -4., -6.};
+            const int tile = (row / 128) * (k / 64) + d / 64;
+            const int s = scales[tile * 512 + (row % 32) * 16 + (row / 32 % 4) * 4 + d / 16 % 4];
+            const int e = s >> 3;
+            return e2m1[b] * std::ldexp((e ? 8 : 0) + (s & 7), std::max(e, 1) - 10) / divisor;
+        }
+        if (type == QType::Q2_G64_FP16 || type == QType::Q4_G64_FP16) {
+            const int bits = type == QType::Q2_G64_FP16 ? 2 : 4;
+            const int code = (codes[at * bits / 8] >> ((at * bits) % 8)) & ((1 << bits) - 1);
+            const int sign = 1 << (bits - 1);
+            return ((code ^ sign) - sign) * t::fp16_to_f32(half[at / 64]);
+        }
         const int code = codes[at];
         if (!half.empty()) { return (code >= 128 ? code - 256 : code) * t::fp16_to_f32(half[at / 32]); }
         const int e = (code >> 3) & 15;

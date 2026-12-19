@@ -30,7 +30,8 @@ MtpOperands mtp_operands(const MtpBinding& b, const artifact::MaterializedArtifa
     // Slice the native parent so codes and all scale planes advance together.
     const auto rows = [&](artifact::ObjectHandle object, std::uint64_t start, std::uint64_t count) {
         const auto& parent = backing.device_parent(object);
-        return native_weight({{count, 3072}, {{&parent, start * 3072, (start + count) * 3072}}});
+        return native_weight({{count, 3072}, {{&parent, start * 3072, (start + count) * 3072}}},
+                             parent.geometry.format == QType::NVFP4 ? 1.0F : 0.0F);
     };
     MtpOperands p{norm(b.embedding_norm), norm(b.hidden_norm), norm(b.attention_norm),
                   projection_weight(b.stem, backing, converted), rows(b.attention.qkv, 4096, 512),

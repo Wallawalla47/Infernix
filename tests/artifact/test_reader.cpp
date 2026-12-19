@@ -129,6 +129,18 @@ void geometry_and_views() {
     require(query.weight_scale_divisor == 2 && query.input_scale_divisor == 3 &&
                 context.input_scale_divisor == 4 && nv_parent.weight_scale_divisor == 2,
             "per-use native parameters changed the parent");
+    std::vector<std::byte> kv_words(3 * 4608 + 4);
+    WeightParent kv_parent{weight_geometry(QType::NVFP4, QuantLayout::BlockScaleK16M128x4,
+                                           std::array<std::uint64_t, 2>{384, 64}), kv_words.data(), 5.0F};
+    const auto kv = native_weight(WeightView{{256, 64}, {{&kv_parent, 128 * 64, 384 * 64}}}, 1.0F);
+    require(kv.qdata == kv_words.data() + 4096 && kv.scales == kv_words.data() + 3 * 4096 + 512 &&
+                kv.weight_scale_divisor == 5.0F && kv.n == 256 && kv.k == 64, "NVFP4 aligned KV slice");
+    rejects<std::invalid_argument>([&] {
+        (void)native_weight(WeightView{{128, 64}, {{&kv_parent, 64 * 64, 192 * 64}}});
+    }, "NVFP4 slice started in a scale tile");
+    rejects<std::invalid_argument>([&] {
+        (void)native_weight(WeightView{{192, 64}, {{&kv_parent, 128 * 64, 320 * 64}}});
+    }, "NVFP4 slice ended in a scale tile");
 
     // Flash-Next expert banks: sizes equal tools/artifact/layouts.py's.
     const auto bank = weight_geometry(QType::NVFP4_MUL, QuantLayout::ExpertRg16,

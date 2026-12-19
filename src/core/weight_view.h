@@ -110,8 +110,9 @@ struct WeightRowPlanes {
 [[nodiscard]] WeightRowPlanes weight_row_planes(const WeightRegion& region);
 [[nodiscard]] Tensor weight_tensor(const WeightView& view,
                                    std::initializer_list<std::int32_t> internal_shape);
-// Existing Weight ABI: complete quantized parents, direct regions, and RowSplit row views.
-// Arbitrary FP8/NVFP4 regions use their explicit planes until a native consumer supports them.
+// Native Weight views include whole 128-row scale tiles of a BlockScale
+// NVFP4 parent. Both planes advance together, keeping its coefficient.
+// The row-scaled FP8 and MXFP8 layouts require a complete parent.
 [[nodiscard]] Weight native_weight(const WeightView& view, float input_divisor = 0.0F);
 // native_weight read by device code from a pinned host parent: its pointers at the parent's device
 // address (WeightParent::device).

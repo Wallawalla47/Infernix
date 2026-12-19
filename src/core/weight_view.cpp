@@ -481,16 +481,18 @@ Weight native_weight(const WeightView& view, float input_divisor) {
                                         : "a ggml_tiles16_v1 native Weight starts on a 16-row tile");
     }
     const auto planes = weight_row_planes(region);
-    if ((g.layout == QuantLayout::RowScale || g.layout == QuantLayout::BlockScaleK16M128x4 ||
-         g.layout == QuantLayout::G32ScaleRows16) &&
-        !is_complete_weight(view)) {
-        throw std::invalid_argument(
-            "this native Weight input requires a complete FP8/NVFP4 parent");
+    if ((g.layout == QuantLayout::RowScale || g.layout == QuantLayout::G32ScaleRows16) && !is_complete_weight(view)) {
+        throw std::invalid_argument("this native Weight input requires a complete FP8 parent");
+    }
+    if (planes.swizzled_scales && (planes.row_begin % 128 || planes.row_count % 128)) {
+        throw std::invalid_argument("an NVFP4 native Weight requires whole 128-row scale tiles");
     }
     out.padded_shape[1]      = dimension(g.padded_columns);
     out.qdata                = planes.codes;
     out.qhigh                = planes.high;
-    out.scales               = planes.scales;
+    out.scales               = planes.swizzled_scales
+                                   ? planes.scales + planes.row_begin * planes.scale_row_bytes
+                                   : planes.scales;
     out.group_size           = static_cast<std::uint32_t>(g.group_size);
     out.group                = g.group_size ? dimension(g.group_size) : 0;
     out.weight_scale_divisor = region.parent->weight_scale_divisor;

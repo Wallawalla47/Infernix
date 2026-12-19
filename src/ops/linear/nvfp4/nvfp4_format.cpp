@@ -63,10 +63,27 @@ Nvfp4WeightGeometry validate_nvfp4_weight(const Weight& weight, const char* oper
         throw std::invalid_argument(std::string(operation) + ": invalid NVFP4 weight");
     }
 
-    const auto* payload = static_cast<const std::byte*>(weight.payload);
-    if (weight.qdata != payload || weight.scales != payload + geometry.scale_plane_offset) {
+    const auto base = reinterpret_cast<std::uintptr_t>(weight.payload);
+    const auto codes = reinterpret_cast<std::uintptr_t>(weight.qdata);
+    const auto scales = reinterpret_cast<std::uintptr_t>(weight.scales);
+    if (codes == base && scales >= base && scales - base == geometry.scale_plane_offset) { return geometry; }
+
+    // A row view retains its full parent's payload and coefficient.
+    // Every 128 x K code tile already ends on a 256-byte boundary.
+    // Recover the parent rows from its exact payload length and require
+    // that both planes name the same complete run of 128-row tiles.
+    const std::uint64_t code_row = weight.k / 2, scale_row = weight.k / 16;
+    const auto body = weight.payload_bytes - sizeof(float);
+    const auto rows = body / (code_row + scale_row);
+    const auto offset = codes - base;
+    const auto first = offset / code_row;
+    if (codes < base || scales < base || body % (code_row + scale_row) || rows % 128 ||
+        offset % (128 * code_row) || first > rows || rows - first < static_cast<std::uint64_t>(weight.n) ||
+        scales - base != rows * code_row + first * scale_row) {
         throw std::invalid_argument(std::string(operation) + ": invalid NVFP4 plane geometry");
     }
+    geometry.scale_plane_offset = scales - base;
+    geometry.required_payload_bytes = weight.payload_bytes;
     return geometry;
 }
 

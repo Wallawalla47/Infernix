@@ -102,7 +102,9 @@ void resident_oracle(const m::DraftBlock& draft, const std::vector<Word>& table,
     const std::vector<int> experts{511, 0, 177, 256, 7, 1, 393, 9, 214, 510};
     const auto* bank = std::get_if<ExpertBankPlanes>(&draft.experts);
     const auto* rows = std::get_if<m::DraftRows>(&draft.experts);
-    check(bank || rows->up.qtype == QType::Q2_G64_FP16, "expected Q2 or packed MXFP4 MTP expert fixture");
+    const int bits = bank ? 0 : rows->up.qtype == QType::Q2_G64_FP16 ? 2 : 4;
+    check(bank || ((rows->up.qtype == QType::Q2_G64_FP16 || rows->up.qtype == QType::Q4_G64_FP16) &&
+                   rows->down.qtype == rows->up.qtype), "expected Q2, Q4 or packed MXFP4 MTP expert fixture");
     auto ids = t::to_device(experts);
     std::vector<Word> input(H);
     input[67] = t::f32_to_bf16(1);
@@ -115,15 +117,15 @@ void resident_oracle(const m::DraftBlock& draft, const std::vector<Word>& table,
     device.synchronize();
     const auto middle = t::from_device<Word>(h, I * 10);
     const auto actual = t::from_device<Word>(y, H * 10);
-    const auto decode = [](const auto& codes, const auto& scales, int i) {
-        const int u = (codes[i / 4] >> (2 * (i % 4))) & 3;
-        return static_cast<double>(u < 2 ? u : u - 4) * t::fp16_to_f32(scales[i / 64]);
+    const auto decode = [bits](const auto& codes, const auto& scales, int i) {
+        const int u = (codes[i * bits / 8] >> (i * bits % 8)) & ((1 << bits) - 1);
+        return static_cast<double>(u < (1 << (bits - 1)) ? u : u - (1 << bits)) * t::fp16_to_f32(scales[i / 64]);
     };
     double a = 0, b = 0, gross = 0, peak = 0;
     for (int t0 = 0; t0 < 10; ++t0) {
         const std::size_t first = std::size_t(experts[t0]) * I * H;
         const auto codes = [&](const Weight& w) {
-            return t::from_device<Byte>(static_cast<const Byte*>(w.qdata) + first / 4, H * I / 4);
+            return t::from_device<Byte>(static_cast<const Byte*>(w.qdata) + first * bits / 8, H * I * bits / 8);
         };
         const auto scales = [&](const Weight& w) {
             return t::from_device<Word>(static_cast<const Word*>(w.scales) + first / 64, H * I / 64);
@@ -163,7 +165,8 @@ void resident_oracle(const m::DraftBlock& draft, const std::vector<Word>& table,
             peak = std::max(peak, std::abs(ref));
         }
     }
-    std::printf("MTP %s experts L2=%.9g max=%.9g peak=%.9g\n", bank ? "MXFP4" : "Q2", std::sqrt(a / b), gross, peak);
+    const char* format = bank ? "MXFP4" : bits == 2 ? "Q2" : "Q4";
+    std::printf("MTP %s experts L2=%.9g max=%.9g peak=%.9g\n", format, std::sqrt(a / b), gross, peak);
     check(b > 0 && std::sqrt(a / b) <= 0.0028 && gross <= 0.001 + peak * 0.004, "MTP expert projection");
 }
 

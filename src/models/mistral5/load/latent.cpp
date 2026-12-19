@@ -45,7 +45,8 @@ LatentOperands latent_operands(const LatentBinding& b, const artifact::Materiali
         p.down = projection_weight(object, backing, converted);
     } else {
         p.router = native_weight(artifact::bind_view(b.router, backing));
-        p.down = native_weight(artifact::bind_view(b.down, backing));
+        const auto down = artifact::bind_view(b.down, backing);
+        p.down = native_weight(down, down.parts.front().parent->geometry.format == QType::NVFP4 ? 1.0F : 0.0F);
     }
     p.norm = weight_tensor(artifact::bind_view(b.norm, backing), {768});
     p.bias = weight_tensor(artifact::bind_view(b.bias, backing), {512});

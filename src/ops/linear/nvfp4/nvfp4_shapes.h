@@ -14,6 +14,16 @@ struct Nvfp4LinearShape {
     bool fp32_output = false;
 };
 
+// Nano MTP including the two history-only projections.
+extern const Nvfp4LinearShape kNvfp4N3072K6144;
+extern const Nvfp4LinearShape kNvfp4N4608K3072;
+extern const Nvfp4LinearShape kNvfp4N512K3072;
+extern const Nvfp4LinearShape kNvfp4N128K3072;
+extern const Nvfp4LinearShape kNvfp4N3072K4096;
+extern const Nvfp4LinearShape kNvfp4N4096K3072;
+extern const Nvfp4LinearShape kNvfp4N768K3072;
+extern const Nvfp4LinearShape kNvfp4N3072K768;
+
 extern const Nvfp4LinearShape kNvfp4N14336K5120;
 extern const Nvfp4LinearShape kNvfp4N16384K5120;
 extern const Nvfp4LinearShape kNvfp4N34816K5120;

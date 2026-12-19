@@ -50,7 +50,9 @@ Weight projection_weight(ObjectHandle object, const artifact::MaterializedArtifa
                          const LoadedMatrices& converted) {
     const auto it = converted.parents.find(object.index);
     const auto& parent = it == converted.parents.end() ? backing.device_parent(object) : it->second;
-    return native_weight({parent.geometry.shape, {{&parent, 0, parent.geometry.elements}}});
+    // A16-only NVFP4 projections have no activation rescaling.
+    return native_weight({parent.geometry.shape, {{&parent, 0, parent.geometry.elements}}},
+                         parent.geometry.format == QType::NVFP4 ? 1.0F : 0.0F);
 }
 
 } // namespace infernix::models::mistral5
