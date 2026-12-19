@@ -5092,6 +5092,53 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
     no isolated relocation timing. Links, tables and
     `git diff --cached --check` passed.
 
+- **Built (2026-12-19, Codex)** — `cf9d87317` selects
+  two 128-job buffers at 512–2047 prompt columns and
+  two 64-job buffers from 2048. Use a smaller grant if
+  possible under pressure, then fall back to the fixed
+  serial buffer. Same files as `255e637a8` plus
+  `src/core/temporary_switches.cpp`. Removed the trial
+  control and permanent buffer variants. The 2048 boundary
+  is the first measured win at a larger width. Intervening
+  widths were not measured.
+  - Windows RTX 5090 MSVC Release CUDA 13.4. Same
+    `infernix_bench` binary as `255e637a8`. Ran in the
+    §9.8 `6e7d2daa2` window. `--weights <full> --weight-set
+    served --corpus mixed-16k.ids --kv-dtype int8 --max-ctx
+    8192 -o json --prefill-chunk 4096 -pg
+    '512,32;1024,32;2048,32;4096,32' -r 3 --warmup 0
+    --output-file loan-width-1/up-<level>.json --spec mtp
+    --draft-tokens 1`, `INFERNIX_TMP_MISTRAL5_LANDING_OVERLAP`
+    0/5/6. Then down in reverse order of both arms and
+    workloads. Calibrated C1, 6700 frames throughout.
+    Python 3.11 json sums. Loads in order 10.977, 10.993,
+    10.863, 10.944, 10.910, 10.875 s. No new fault injections.
+
+  | Order | Prompt | Serial prefill ms, three runs | Prefill time % vs serial, 5/6 | Decode time % vs serial, 5/6 | Total time % vs serial, 5/6 |
+  |---|---:|---|---|---|---|
+  | up | 512 | 1099.9,674.3,605.8 | −7.63/−10.43 | +.67/−2.15 | −5.46/−8.28 |
+  | up | 1024 | 866.4,796.5,745.0 | −9.34/−14.31 | +.55/+.10 | −7.26/−11.35 |
+  | up | 2048 | 1324.7,1327.6,1321.9 | −11.85/−10.76 | −.59/−.57 | −10.03/−9.20 |
+  | up | 4096 | 2169.5,2152.8,2131.9 | −11.01/−9.08 | −.69/−.74 | −10.01/−8.31 |
+  | down | 4096 | 2710.3,2267.1,2182.6 | −9.47/−8.25 | +.31/−.79 | −8.40/−7.42 |
+  | down | 2048 | 1361.0,1300.1,1306.2 | −9.84/−8.95 | +2.05/+2.18 | −7.93/−7.27 |
+  | down | 1024 | 851.6,780.8,737.1 | −8.93/−11.45 | +.42/+1.22 | −6.98/−8.80 |
+  | down | 512 | 489.7,438.6,406.3 | −8.12/−10.47 | −1.35/−3.27 | −5.83/−8.36 |
+
+  - Both arms saved prefill and total time on every
+    paired request. Decode time individually up as much
+    as 3.45% at 5 and 3.16% at 6. Same acceptance on
+    each repeat, 9/22 at 512 and 2048, 11/21 at 1024
+    and 4096. Applying the selected arms to the measured
+    pairs gives prefill 30.048 → 26.794 s (−10.83%),
+    total 36.029 → 32.734 s (−9.14%). Decode 5.823 →
+    5.801 s (−.37%), 11/24 slower through +3.45%.
+    Each trial process used a fixed level. Switching levels
+    within one process could change which experts are
+    cached next. Rebuild and mixed-width checks still
+    pending. Links, tables and `git diff --cached --check`
+    passed.
+
 - **Claimed (2026-12-19, Codex)** — §16 explicit
   `--expert-tail-skip` on Nano. Reuse the rank-based
   offload planner in decode and verification, including
