@@ -2450,6 +2450,39 @@ the code before it the cases fail (an unregistered profile).
   captured integration and compare prompt and decode timing.
   No change to the encoding, accumulator or clamp.
 
+- **Built (2026-12-19, Codex)** — Synchronization trial
+  `c257ee1ad` (claim `ec25aaefa`). `src/core/temporary_switches.cpp`
+  and `src/ops/offloaded_sparse_moe/cuda/{nvfp4_pass.cu,narrow_mxfp4.cuh}`.
+  Windows RTX 5090 CUDA 13.4 MSVC Release, same build command
+  as §11 `de5fc5c33` with `1b5318cf4` present. Set
+  `INFERNIX_TMP_MISTRAL5_MX_NOTIFY` to 0 (baseline release per
+  pair), 1 (one release per CTA after its last column), 2
+  (serialized up/down without counter updates). All three
+  `infernix_ops_offloaded_moe_test offloaded_moe_mxfp4` passed
+  bitwise oracle and repeatability including the landing cases,
+  `INFERNIX_MXFP4_EXPERT_FIXTURE=.../fixtures/l5e74;.../fixtures/l30e1`
+  plus 38 generated expert records. No injected faults.
+  - Same executable and member `--bench 2 1 2 8 16 64 512 4096`
+    order 0,1,2,2,1,0 then `--bench 32 1 2 8 16 64 512` order
+    2,0,1. CUDA Graph event means in µs for resident top-10 of
+    512 with 16 routes × 20 repeats. Two spread-2 runs and
+    one spread-32 run per mode, increasing widths as in commands.
+    - 0 spread 2. 40.51,60.64,196.37,362.47,1087.37,4667.02,32541.25
+      and 40.54,60.67,196.91,362.71,1088.35,4663.54,32526.82.
+    - 1 spread 2. 40.55,60.95,199.73,366.97,1083.89,4448.90,30500.99
+      and 40.57,60.93,199.34,366.94,1084.23,4448.10,30510.33.
+    - 2 spread 2. 42.92,66.69,195.33,354.31,1060.93,4426.86,30512.42
+      and 42.93,66.70,195.92,354.63,1061.83,4426.69,30524.88.
+    - 0/1/2 spread 32. 41.82,63.08,204.70,379.28,1144.86,5186.91
+      / 41.95,63.36,208.47,384.92,1148.26,5000.54
+      / 44.23,69.28,206.19,373.29,1116.85,4979.91.
+  - Mode 2 lost up to 10% on the two shortest calls and
+    regressed at eight columns on spread 32. It won both spreads
+    at 16/64/512, with mode 1 slightly ahead at 4096 only.
+    Try 2 from 16 columns, 0 below, then measure the model.
+    No performance evidence for streamed weights from this bench.
+    Local links, tables, `git diff --cached --check` passed.
+
 - **Built (2026-12-18, Codex)** — `e8e7897aa` in
   `src/runtime/expert_offload/expert_residency.cpp`. Compute the
   contiguous bank pointer only for full RAM banks. The streamed
@@ -4334,6 +4367,34 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
     This compares execution modes within b. The exact Op covers
     a vs b. No evidence yet for the larger staging footprint,
     short prompts, SSD tier, other profiles or sampled behaviour.
+    Links, tables, `git diff --cached --check` passed.
+
+- **Built (2026-12-19, Codex)** — `1b5318cf4`, 64 allocated
+  slots for two 32-job prompt passes. `src/models/mistral5/program/{score,experts,generation}.cpp`.
+  Same Windows GPU, compiler, build, `infernix_bench` and Python
+  JSON commands as `de5fc5c33` above. `c257ee1ad` notification
+  baseline. `landing-pp-2`, c=2, b=1. K0 order c,b and K1 b,c.
+  106954752 B additional workspace, 32 fewer frames. K0 started
+  with 3492/6984 and K1 3334/6668 in c. Both arms calibrated.
+  Exact Op results including this staging geometry in §9.8.
+  - K0 b/c load 10.76/10.72 s. Prefill seconds 3.652, 3.301,
+    3.311, 3.293 vs 3.260, 2.843, 2.876, 2.854. Pooled
+    1208.54/1384.67 tok/s, decode 133.93/134.16. Decode time
+    −0.54% to +0.56%, pooled −0.17%. Total time fell in
+    4/4 by 8.19–10.74%. Wall 17.425/15.695 s.
+  - K1 b/c load 10.89/10.85 s. Prefill seconds 3.643, 3.344,
+    3.337, 3.329 vs 3.261, 2.877, 2.873, 2.878. Pooled
+    1200.04/1378.15 tok/s, decode 152.53/152.51. Decode time
+    −1.15% to +1.40%, pooled +0.018%. Total time fell in
+    4/4 by 7.74–11.41%. Wall 17.066/15.301 s. Accepted
+    46/81 every time. Decode hits fell on all four by 2 to
+    37 of 30090. This is a deployment comparison including
+    the reduced cache. No isolated KV or CPU-rate claim.
+  - Same `infernix_mistral5_prefill_real_test` graph command with
+    overlap=2 passed K0/K1 logits, continuation IDs and 12/18
+    acceptance, cold, 6990 and 6674 frames. No new source mutations.
+    The consistent gain warrants testing groups above 32 with
+    explicit staging and cache costs. Automatic selection open.
     Links, tables, `git diff --cached --check` passed.
 
 - **Built (2026-12-19, Codex)** — Served prefill timing for
