@@ -1,6 +1,8 @@
 #include "models/mistral5/program/program.h"
 
 #include "infernix/ops/argmax.h"
+#include "infernix/ops/cast.h"
+#include "infernix/ops/projection_fp32.h"
 #include "infernix/ops/embedding.h"
 #include "infernix/ops/rows.h"
 #include "infernix/ops/sampling.h"
@@ -78,7 +80,11 @@ int Program::propose(const SparseMqaCall& target) {
     auto embedding = plan_.embeddings.bind(backing_).slice(1, 0, batch);
     auto next = plan_.draft_hidden.bind(backing_);
     auto logits = plan_.logits.bind(backing_).slice(1, 0, columns);
-    auto proposal = logits.slice(1, 0, batch);
+    const auto& indexed = model_.draft->proposal;
+    const int rows = indexed ? indexed->weight.n : vocab;
+    // The proposal is dead before target verification. Pack its
+    // columns contiguously in the front of the target logit tile.
+    Tensor proposal(logits.data, DType::FP32, {rows, batch});
     auto winners = plan_.winners.bind(backing_).slice(0, 0, columns);
     auto offered = batch == 1 ? ids.slice(0, 1, drafts)
                               : plan_.draft_ids.bind(backing_).slice(0, 0, batch * drafts);
@@ -94,7 +100,12 @@ int Program::propose(const SparseMqaCall& target) {
             .index_tables = pages, .index_slots = slots, .max_context = plan_.context};
         draft_forward(*model_.draft, embedding, previous, *state_.draft, step,
                       model_.expert_activation, hidden, main_, stream);
-        vocabulary_logits(model_, hidden, proposal, main_, stream);
+        if (indexed) {
+            ops::projection_fp32(hidden, indexed->weight, proposal, stream);
+            if (model_.bf16_logits) { ops::round_bf16_in_place(proposal, stream); }
+        } else {
+            vocabulary_logits(model_, hidden, proposal, main_, stream);
+        }
         // Argmax returns one packed column per active row. The
         // verifier consumes all proposals of row b contiguously.
         const bool strided = batch > 1 && drafts > 1;
@@ -104,11 +115,16 @@ int Program::propose(const SparseMqaCall& target) {
             // with a sampled target. No target draw feeds this cut.
             auto confidence = plan_.confidence.bind(backing_);
             WorkspaceArena work(plan_.sample.bind(backing_));
-            ops::argmax_with_probability(proposal, token, confidence, vocab, work, stream);
+            ops::argmax_with_probability(proposal, token, confidence, rows, work, stream);
             float probability = 0;
             CUDA_CHECK(cudaMemcpyAsync(&probability, confidence.data, sizeof(probability), cudaMemcpyDeviceToHost, stream));
             sync();
             if (!(probability >= plan_.draft_min_p)) { return i; }
+            if (indexed) {
+                ops::proposal_remap_token_ids(token, static_cast<const std::int32_t*>(indexed->ids.data), rows, stream);
+            }
+        } else if (indexed) {
+            ops::argmax(proposal, indexed->ids, token, rows, stream);
         } else {
             ops::argmax(proposal, token, vocab, stream);
         }

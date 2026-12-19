@@ -52,7 +52,7 @@ bool has_q2_draft(const artifact::Reader& reader) {
     return true;
 }
 
-DraftBinding bind_draft(artifact::Binder& binder, LoadMatrixPlan& plan, const TextConfig& cfg) {
+DraftBinding bind_draft(artifact::Binder& binder, LoadMatrixPlan& plan, const TextConfig& cfg, bool indexed) {
     const auto bank = [&](bool up) {
         artifact::ObjectHandle handle;
         const std::uint64_t rows = up ? 4096 : 768, k = up ? 768 : 4096;
@@ -88,6 +88,27 @@ DraftBinding bind_draft(artifact::Binder& binder, LoadMatrixPlan& plan, const Te
     if (binder.reader().geometry(b.up).format != binder.reader().geometry(b.down).format) {
         throw artifact::ArtifactError("MTP expert banks disagree on format");
     }
+    if (indexed) {
+        const auto& spec = binder.reader().directory().component("text").proposal;
+        if (!spec || !spec->indexed || !spec->rows || spec->rows > cfg.vocab_size) {
+            throw artifact::ArtifactError("Nano --lm-head-draft needs an indexed --proposal head");
+        }
+        auto head = binder.parameter("proposal/head", {spec->rows, cfg.hidden},
+                                     artifact::Residency::Device, QType::Q4_G64_FP16);
+        if (!binder.use(head.name, "mtp/final_hidden").activation_policy) {
+            throw artifact::ArtifactError("Nano proposal head has no MTP activation policy");
+        }
+        auto ids = binder.parameter("proposal/token_ids", {spec->rows}, artifact::Residency::Device, QType::INT32);
+        const auto map = binder.values(ids.binding, QType::INT32).integers();
+        std::vector<bool> seen(cfg.vocab_size);
+        for (auto id : map) {
+            if (id < 0 || static_cast<std::size_t>(id) >= seen.size() || seen[id]) {
+                throw artifact::ArtifactError("Nano proposal token ids must be distinct vocabulary ids");
+            }
+            seen[id] = true;
+        }
+        b.proposal = ProposalBinding{std::move(head), std::move(ids), static_cast<int>(spec->rows)};
+    }
     return b;
 }
 
@@ -101,6 +122,11 @@ DraftBlock draft_operands(const DraftBinding& b, const artifact::MaterializedArt
                      projection_weight(b.down, backing, converted), norm(b.shortcut_norm), norm(b.ffn_norm),
                      norm(b.final_norm)};
     draft.latent.policy = draft.shared.policy = ops::LinearPolicy::A16ColumnInvariant;
+    if (b.proposal) {
+        const auto& p = *b.proposal;
+        draft.proposal = IndexedHead{native_weight(artifact::bind_view(p.head, backing)),
+                                     weight_tensor(artifact::bind_view(p.ids, backing), {p.rows})};
+    }
     return draft;
 }
 

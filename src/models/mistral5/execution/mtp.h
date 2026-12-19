@@ -4,6 +4,8 @@
 #include "models/mistral5/execution/latent.h"
 #include "models/mistral5/execution/ffn.h"
 
+#include <optional>
+
 namespace infernix::models::mistral5 {
 
 struct MtpOperands {
@@ -25,12 +27,18 @@ void mtp_stem(const MtpOperands& p, const Tensor& embedding, const Tensor& hidde
 void mtp_history(const MtpOperands& p, const Tensor& embedding, const Tensor& hidden,
                  SparseMqaCache& cache, const SparseMqaCall& call, WorkspaceArena& work, cudaStream_t stream);
 
+struct IndexedHead {
+    Weight weight;
+    Tensor ids;
+};
+
 struct DraftBlock {
     MtpOperands stem;
     LatentOperands latent;
     FfnOperands shared;
     Weight experts_up, experts_down;
     Tensor shortcut_norm, ffn_norm, final_norm;
+    std::optional<IndexedHead> proposal;
 };
 
 [[nodiscard]] std::size_t draft_workspace_bytes(const DraftBlock& p, int max_columns, int max_context);

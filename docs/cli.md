@@ -120,7 +120,12 @@ reference. The ordinary `fp8` codec is a separate format.
 
 For the bundled MTP component, try `--spec mtp --draft-tokens 1` with
 BF16, INT8, FP8 or FP8-blocked KV. The experimental chain supports one to eight
-lanes with one to seven drafts using the full vocabulary head. Automatic selection
+lanes with one to seven drafts. With an artifact converted with
+`--proposal`, add `--lm-head-draft` to use the indexed Q4 proposal
+head. The confidence cut then uses probabilities over just the
+shortlist. Verification, corrections and bonuses still use the full
+vocabulary and original sampling settings. Use `--no-lm-head-draft`
+for the full-head control. Automatic selection
 uses one draft with one lane, INT8 KV, served or Q8 weights and a bundled Q2
 drafter. This improved aggregate decode rate on the paired chat sample
 but increased mean prompt latency. Use `--spec off` for plain decoding.

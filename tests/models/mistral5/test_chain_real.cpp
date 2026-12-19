@@ -85,6 +85,9 @@ void confidence_cut(EngineOptions options, const std::vector<Trial>& cases) {
         Engine engine(options);
         check(engine.options().speculative.draft_min_p == p && engine.options().use_cuda_graph == graph,
               "confidence gate discarded at startup");
+        if (options.speculative.proposal_head == ProposalHead::Optimized) {
+            check(engine.options().speculative.proposal_head == ProposalHead::Optimized, "indexed draft disabled");
+        }
         Totals totals;
         for (const auto& t : cases) {
             const auto got = engine.generate(engine.prepare_tokens(t.input), t.request);
@@ -178,6 +181,7 @@ void automatic_depth(EngineOptions options, const std::vector<Trial>& cases) {
 // The nine-page pool fills with one crossing row and seven one-page
 // rows. A ninth request needs two pages as the earlier rows retire.
 void concurrent_chain(EngineOptions options, KvCacheStorage storage, unsigned depth) {
+    const auto head = options.speculative.proposal_head;
     options.speculative = {};
     options.kv_cache = storage;
     options.max_concurrency = 1;
@@ -211,6 +215,7 @@ void concurrent_chain(EngineOptions options, KvCacheStorage storage, unsigned de
     options.max_concurrency = 8;
     options.use_cuda_graph = depth != 3;
     options.speculative.backend = SpeculativeBackend::Mtp;
+    options.speculative.proposal_head = head;
     options.speculative.draft_tokens = depth;
     const auto full = Engine::plan(options);
     options.kv_capacity = KvCapacityPolicy::explicit_capacity(513);
@@ -286,7 +291,7 @@ void concurrent_chain(EngineOptions options, KvCacheStorage storage, unsigned de
     check(!engine.runtime_stats().device_main_kv_occupied_pages, "MTP pages leaked");
 }
 
-void test(const char* path) {
+void test(const char* path, bool indexed_test) {
     EngineOptions opts;
     opts.artifact_path = path;
     opts.max_context = 128;
@@ -365,6 +370,19 @@ void test(const char* path) {
     }
     opts.speculative.backend = SpeculativeBackend::Mtp;
     opts.max_concurrency = 1;
+    if (indexed_test) {
+        opts.speculative.draft_tokens = 3;
+        opts.speculative.proposal_head = ProposalHead::Full;
+        const auto full = Engine::plan(opts);
+        opts.speculative.proposal_head = ProposalHead::Optimized;
+        const auto indexed = Engine::plan(opts);
+        check(full.fits && indexed.fits && indexed.vram.weights_bytes >=
+              full.vram.weights_bytes + 131072ULL * (3072 / 2 + 3072 / 64 * 2 + 4), "missing indexed weight cost");
+        confidence_cut(opts, cases);
+        concurrent_chain(opts, KvCacheStorage::Int8Group64, 2);
+        std::puts("PASS Q4 indexed MTP, single and concurrent draft IDs");
+        return;
+    }
     if (std::getenv("INFERNIX_TEST_MISTRAL5_GATE")) {
         confidence_cut(opts, cases);
         return;
@@ -436,11 +454,12 @@ void test(const char* path) {
 }
 } // namespace
 
-int main() {
-    const auto* path = std::getenv("INFERNIX_TEST_MISTRAL5_FULL");
+int main(int argc, char** argv) {
+    const bool indexed = argc == 2 && std::string_view(argv[1]) == "--indexed";
+    const auto* path = std::getenv(indexed ? "INFERNIX_TEST_MISTRAL5_INDEXED" : "INFERNIX_TEST_MISTRAL5_FULL");
     if (!path || !*path) { return 77; }
     try {
-        test(path);
+        test(path, indexed);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

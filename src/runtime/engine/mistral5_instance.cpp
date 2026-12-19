@@ -171,11 +171,12 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft) {
         if (mtp) {
             auto& spec = o.speculative;
             if (spec.draft_tokens > m::kMaxDrafts ||
-                spec.proposal_head == ProposalHead::Optimized ||
+                (spec.proposal_head != ProposalHead::Auto && spec.proposal_head != ProposalHead::Full &&
+                 spec.proposal_head != ProposalHead::Optimized) ||
                 std::any_of(spec.draft_tree_nodes.begin(), spec.draft_tree_nodes.end(), [](auto n) { return n != 0; }) ||
                 (o.kv_cache != KvCacheStorage::BFloat16 && o.kv_cache != KvCacheStorage::Fp8E4M3Row256 &&
                  o.kv_cache != KvCacheStorage::Fp8Blocked && o.kv_cache != KvCacheStorage::Int8Group64)) {
-                throw std::invalid_argument("Mistral 5 MTP requires 1-7 drafts, full head, no tree, "
+                throw std::invalid_argument("Mistral 5 MTP requires 1-7 drafts, full or indexed head, no tree, "
                                             "and bf16, fp8, fp8-blocked or int8 KV");
             }
             if (!spec.draft_tokens || spec.draft_tokens_auto) {
@@ -183,7 +184,9 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft) {
                 spec.draft_tokens = spec.draft_tokens ? std::min(spec.draft_tokens, depth) : depth;
             }
             spec.backend_auto = spec.draft_tokens_auto = spec.draft_tree_auto = false;
-            spec.proposal_head = ProposalHead::Full;
+            if (spec.proposal_head == ProposalHead::Auto) { spec.proposal_head = ProposalHead::Full; }
+        } else if (o.speculative.proposal_head == ProposalHead::Optimized) {
+            throw std::invalid_argument("Nano --lm-head-draft requires MTP");
         }
         const auto lane_pages = (o.max_context + 63) / 64;
         const auto pages = (o.kv_capacity.explicit_tokens + 63ULL) / 64;
@@ -252,7 +255,8 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     const auto bind = [&](bool streamed) {
         auto p = m::plan_trunk(reader, o.mistral5_weights, o.speculative.backend == SpeculativeBackend::Mtp,
                                o.lossless, o.mistral5_reference_experts,
-                               o.enable_vision ? std::optional(o.vision_offload) : std::nullopt, streamed, probe);
+                               o.enable_vision ? std::optional(o.vision_offload) : std::nullopt, streamed, probe,
+                               o.speculative.proposal_head == ProposalHead::Optimized);
         p.direct.host_reserve_bytes = o.ram_free_bytes;
         p.bf16_logits = o.logits_dtype == LogitsDtype::BF16;
         if (streamed) { p.expert_stripe = o.expert_stripe_path; }
@@ -513,8 +517,10 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
                 summary.weight_formats.end()) { summary.weight_formats.emplace_back(format); }
         }
         publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
-                           "Mistral 5 MTP, %u drafts, full head, %.*s experts, %.3f GiB device weights",
-                           o.speculative.draft_tokens, static_cast<int>(bank.size()), bank.data(),
+                           "Mistral 5 MTP, %u drafts, %s head (%u rows), %.*s experts, %.3f GiB device weights",
+                           o.speculative.draft_tokens, plan.draft->proposal ? "indexed Q4" : "full",
+                           plan.draft->proposal ? static_cast<unsigned>(plan.draft->proposal->rows) : plan.config.vocab_size,
+                           static_cast<int>(bank.size()), bank.data(),
                            plan.draft_weight_bytes / 1073741824.0);
     }
     const bool bf16_experts = o.mistral5_reference_experts == Mistral5ReferenceExperts::Bf16;

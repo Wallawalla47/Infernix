@@ -105,7 +105,8 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
             plan.draft_min_p = options.speculative.draft_min_p.value_or(0.0F);
             if (plan.draft_min_p > 0) {
                 plan.confidence = b.add_tensor(DType::FP32, {1}, 256, "one-row MTP head confidence");
-                sample = std::max(sample, ops::argmax_with_probability_workspace_bytes(DType::FP32, vocab, vocab, 1));
+                const int rows = trunk.draft->proposal ? trunk.draft->proposal->weight.n : vocab;
+                sample = std::max(sample, ops::argmax_with_probability_workspace_bytes(DType::FP32, rows, rows, 1));
             }
             // Only the active rows and the current depth are packed,
             // without padding to the configured depth.

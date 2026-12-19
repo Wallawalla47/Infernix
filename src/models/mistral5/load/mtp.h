@@ -21,15 +21,22 @@ struct MtpBinding {
 [[nodiscard]] MtpOperands mtp_operands(const MtpBinding& b, const artifact::MaterializedArtifact& backing,
                                         const LoadedMatrices& converted);
 
+struct ProposalBinding {
+    artifact::ParameterReference head, ids;
+    int rows;
+};
+
 struct DraftBinding {
     MtpBinding stem;
     LatentBinding latent;
     FfnBinding shared;
     artifact::ObjectHandle up, down;
     artifact::ParameterReference shortcut_norm, ffn_norm, final_norm;
+    std::optional<ProposalBinding> proposal;
 };
 
-[[nodiscard]] DraftBinding bind_draft(artifact::Binder& binder, LoadMatrixPlan& plan, const TextConfig& cfg);
+[[nodiscard]] DraftBinding bind_draft(artifact::Binder& binder, LoadMatrixPlan& plan, const TextConfig& cfg,
+                                     bool indexed = false);
 [[nodiscard]] DraftBlock draft_operands(const DraftBinding& b, const artifact::MaterializedArtifact& backing,
                                          const LoadedMatrices& converted);
 

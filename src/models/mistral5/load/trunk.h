@@ -91,7 +91,7 @@ struct Q8Groups {
                                    bool lossless = false,
                                    std::optional<Mistral5ReferenceExperts> reference = {},
                                    std::optional<VisionOffload> vision = {}, bool stream_experts = false,
-                                   std::optional<Q8Groups> probe = {});
+                                   std::optional<Q8Groups> probe = {}, bool indexed_head = false);
 
 // A null device prepares the same native views without CUDA or reading
 // the matrix/embedding/bank payloads. The plan belongs to reader.

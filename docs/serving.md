@@ -20,7 +20,10 @@ With a bundled MTP component, `--spec mtp --draft-tokens 1` enables
 experimental chain verification for one to eight lanes with BF16, INT8
 or FP8 KV. Nano also accepts `--kv-dtype fp8-blocked`, with four
 power-of-two scales per unrotated trunk K/V pair. The drafter
-retains its own BF16 profile. Each row commits its own accepted prefix. The shortest
+retains its own BF16 profile. For artifacts with a Q4 proposal head,
+`--spec mtp --lm-head-draft` restricts the greedy draft to the
+artifact's shortlisted token IDs. The target keeps the full vocabulary.
+Each row commits its own accepted prefix. The shortest
 remaining output budget bounds draft depth for a batch. If a row
 needs plain sampling the whole batch takes one ordinary step.
 With explicit Nano MTP, `--spec-min-p P` checks the greedy proposal
