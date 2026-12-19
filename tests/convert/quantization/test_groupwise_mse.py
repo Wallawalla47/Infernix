@@ -11,9 +11,12 @@ from tools.artifact.codecs.row_split import (
 )
 from tools.artifact.layouts import row_split_geometry
 from tools.convert.quantization.groupwise import (
+    _g64_cuda_minima,
     quantize_matrix,
     quantize_matrix_mse,
+    quantize_matrix_mse_norm,
 )
+from tools.artifact.formats import get_format
 
 
 def _f16_words(values: np.ndarray) -> np.ndarray:
@@ -241,6 +244,56 @@ def test_mse_cuda_matches_cpu(format: str) -> None:
     assert cuda.codes.device.type == "cuda" and cuda.scales.device.type == "cuda"
     assert torch.equal(cuda.codes.cpu(), cpu.codes)
     assert torch.equal(cuda.scales.cpu().view(torch.int16), cpu.scales.view(torch.int16))
+
+
+@pytest.mark.parametrize("bits", [2, 4])
+def test_g64_ordered_candidate_errors(bits):
+    # Run the tensor arithmetic on CPU as well. Include unsigned
+    # ties, a signed Q2 tie, invalid candidates and wide binades.
+    spec = get_format(f"q{bits}_g64_fp16")
+    rng = np.random.default_rng(813)
+    values = rng.normal(size=(257, 64)).astype(np.float32)
+    values[1] = 0.
+    values[2] = np.tile([.5, 1.5, -.5, -1.5], 16)
+    values[3] = np.ldexp(np.ones(64, dtype=np.float32), -24)
+    values[4:] *= np.exp2(rng.integers(-21, 14, values[4:].shape))
+    candidates = np.tile(np.array([1., 1., 0., -1., 2.**-24, 1.125, 42., 65504., np.inf]), (len(values), 1))
+    valid = np.isfinite(candidates)
+    valid[0, :2] = False
+    expected = []
+    for weights, choices, allowed in zip(values, candidates, valid):
+        losses = []
+        for scale, ok in zip(choices, allowed):
+            if not ok:
+                losses.append(np.inf)
+                continue
+            inv = np.float32(1. / scale if scale else 0.)
+            codes = np.clip(np.rint(weights * inv), spec.qmin, spec.qmax)
+            losses.append(((weights.astype(np.float64) - codes.astype(np.float64) * scale)**2).sum())
+        expected.append(np.argmin(losses))
+    assert expected[1] == 0 and expected[3] == 4
+    assert np.array_equal(_g64_cuda_minima(torch.from_numpy(values), candidates, valid, spec), expected)
+
+
+@pytest.mark.parametrize("fmt", ["q2_g64_fp16", "q4_g64_fp16"])
+def test_cuda_g64_draft_and_screen_chunks(fmt):
+    if not torch.cuda.is_available():
+        pytest.skip("CUDA is not available")
+    # More groups than a single scoring batch. Include a padded
+    # tail, exact zeros, underflow rescue, clipping and sign flips.
+    generator = torch.Generator().manual_seed(1977)
+    x = torch.randn((201, 3073), generator=generator)
+    x[:2] = 0.
+    x[2, :64] *= 2.**-27
+    x[3, 0:4] = torch.tensor([.5, 1.5, -.5, -1.5])
+    x[4, -1] = -170.
+    if fmt == "q2_g64_fp16":
+        x[5, 0] = 70000.
+    for method in (quantize_matrix_mse, quantize_matrix_mse_norm):
+        cpu = method(x, fmt, device="cpu")
+        gpu = method(x, fmt, device="cuda")
+        assert torch.equal(gpu.codes.cpu(), cpu.codes)
+        assert torch.equal(gpu.scales.cpu().view(torch.int16), cpu.scales.view(torch.int16))
 
 
 def test_q2_mse_uses_a_signed_scale_when_the_positive_scale_overflows_binary16():
