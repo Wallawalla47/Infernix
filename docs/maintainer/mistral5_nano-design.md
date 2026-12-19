@@ -3647,6 +3647,41 @@ the code before it the cases fail (an unregistered profile).
   buffers. No injected mutation, full ranking or timing claim.
   `git diff --cached --check`, links and table widths passed.
 
+- **Built (2026-12-19, Codex)** — `779c2d488` (claim
+  `30d5715bb`). `tools/freq_corpus/{tekken_counts.py,README.md}`,
+  `tests/convert/test_tekken_counts.py`. Windows i9-13900K,
+  Python 3.11.15 CPU. `-B -m py_compile tools/freq_corpus/tekken_counts.py
+  tests/convert/test_tekken_counts.py` and `-B -m pytest -q -p
+  no:cacheprovider tests/convert/test_tekken_counts.py --tb=short`
+  passed. Duplicate held-out prompt and negative ID mutations
+  rejected, preserving previous counts. Links and
+  `git diff --cached --check` passed.
+  - Reused the **text only** from
+    `E:\Infernix\.local\inkling2\corpus\prepared_full`.
+    Python json/hashlib over train then heldout, grouped by SHA256
+    of first user text (first eight bytes LE mod 10 zero held out).
+    Excluded 23 exact first-prompt matches with the 493 unique
+    IQS chat/tool user strings and drafting benchmark prompts,
+    dropped 180 duplicate IDs. Local output `tekken-rank-1`.
+    No semantic or near-duplicate filter. `python -B -m
+    tools.freq_corpus.tekken_counts --corpus tekken-rank-1
+    --out tekken-rank-1 --tokenizer <checkpoint>/tekken.json`
+    (mistral-common 2.0.0rc1) passed. Train 85687 conversations,
+    43687757 assistant tokens, 189088 distinct. Held out 9533,
+    4842021 tokens, 116233 distinct. `python -B -m
+    tools.freq_corpus.bind_ranking --manifest
+    tekken-rank-1/ranking.train.manifest.json --tokenizer
+    <checkpoint>/tekken.json` passed, fingerprint
+    `e77ef0a2f97c2297`.
+  - Python NumPy counts and `tools.convert.proposal.select_shortlist`
+    checked six-row totals, train vocabulary binding, lengths,
+    uniqueness, forced specials. Held-out text coverage using
+    only train counts at 32768/65536/131072/196608 rows
+    92.0946/96.9043/99.4201/99.9205%. At 131072, English 99.7432%,
+    Chinese 99.8686%, other chat 97.3000%, code 99.9441%, math
+    99.9686%. This is the observed text trial. Model-winner
+    frequencies, proposal acceptance and speed remain separate.
+
 - **Built (2026-12-18, Codex)** — `9b3c22b21` and `540ec8e92`.
   `include/infernix/ops/{resident_moe,wide_residual}.h`,
   `src/ops/{resident_moe/resident_moe,wide_residual/wide_residual}.cu`,
