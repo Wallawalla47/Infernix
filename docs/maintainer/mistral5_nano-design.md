@@ -4225,6 +4225,63 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
   and repeated 4096-token prefill time, memory and follow-on
   generation. Adopt only after measuring the actual workload.
 
+- **Built (2026-12-19, Codex)** — Trial `de5fc5c33` (claim
+  `53d12ee64`), `include/infernix/ops/offloaded_sparse_moe.h`,
+  `src/ops/offloaded_sparse_moe/cuda/moe_layer.cu`,
+  `tests/ops/test_offloaded_moe_mxfp4.cu`,
+  `src/core/temporary_switches.cpp`, `src/models/mistral5/program/{program.h,experts.cpp,generation.cpp}`.
+  The staged expert passes alternate buffers. Reservation lists
+  remain disjoint by absolute job range. Events protect consumption
+  of a half before reuse. `39331fc2d` fixes the calibrated-state
+  label above in `bench/inference/{infernix_bench,infernix_bench_support}.cpp`
+  and documents it and the §9.12 head trial in `bench/README.md`.
+  - Windows RTX 5090 i9-13900K MSVC Release CUDA 13.4.
+    `build_native_target.bat infernix-serve infernix-certify
+    infernix_bench infernix_bench_support_test infernix_ops_offloaded_moe_test
+    infernix_mistral5_prefill_real_test infernix_mistral5_chain_real_test
+    infernix_mistral5_logits_real_test` passed. `infernix_ops_offloaded_moe_test
+    offloaded_moe_mxfp4` passed, 40 random experts, no checkpoint
+    fixture in this trial. Exact and repeatable, including alternating
+    halves of 3/16/32, 35 reservations with every seventh a hole,
+    partial passes, resident and staged, expected log and guard.
+    `infernix_bench_support_test` passed. `infernix_bench --weights
+    <full> --corpus r1-4096.ids --kv-dtype int8 --max-ctx 4096
+    -o json --prefill-chunk 4096 --expert-state off --spec off
+    -p 128 -r 1 --warmup 0 --output-file landing-pp-1/cold.json`
+    correctly reported served and off (0.977 s prefill).
+  - `INFERNIX_TMP_MISTRAL5_LANDING_OVERLAP=0|1 infernix_bench
+    --weights <full> --weight-set served --corpus mixed-16k.ids
+    --kv-dtype int8 --max-ctx 8192 -o json --prefill-chunk 4096
+    -pg 4096,128 -r 4 --warmup 0 --output-file landing-pp-1/<arm>-k<K>.json`
+    with `--spec off` (a then b), `--spec mtp --draft-tokens 1`
+    (b then a). a=0 serial, b=1 two halves of 16. Four calibrated
+    labels correct. JSON via Python 3.11, summed tokens over phase
+    seconds, wall sums exclude startup. Single process per arm.
+    First repetition seeded, remaining three same prompt. K0
+    3508/7016 frames and 1365108992 B workspace. K1 3350/6700
+    and 1421513728 B. 46 of 81 drafts accepted each repetition.
+  - K0 a/b load 10.77/10.87 s. Prefill seconds 4.068, 3.340,
+    3.326, 3.336 vs 3.667, 3.303, 3.307, 3.297. Pooled prefill
+    1164.44/1207.05 tok/s, decode 134.10/133.90. Decode time
+    −0.44% to +0.65%, pooled +0.15%. Total request time improved
+    4/4 (0.47–7.59%). Wall 17.934/17.441 s. First decode hits
+    31202/31046 of 35840, last 35814 both.
+  - K1 a/b load 10.93/10.91 s. Prefill seconds 4.087, 3.400,
+    3.396, 3.393 vs 3.685, 3.351, 3.345, 3.324. Pooled prefill
+    1147.74/1195.45 tok/s, decode 151.96/151.51. Decode time
+    −0.09% to +0.83%, pooled +0.30%. Total request time improved
+    4/4 (1.16–7.62%). Wall 17.700/17.144 s. Decode hits matched
+    on all four. No direct TTFT or token comparison in this bench.
+  - `INFERNIX_TEST_MISTRAL5_FULL=<full> INFERNIX_TEST_MISTRAL5_CORPUS=r1-4096.ids
+    INFERNIX_TEST_MISTRAL5_GRAPHS=1 INFERNIX_TMP_MISTRAL5_LANDING_OVERLAP=1
+    infernix_mistral5_prefill_real_test` passed cold K0/K1 eager
+    vs captured INT8 logits after 2047 and 4096, 31 greedy IDs,
+    K1 accepted 12/18 both. No deliberate arithmetic corruption.
+    This compares execution modes within b. The exact Op covers
+    a vs b. No evidence yet for the larger staging footprint,
+    short prompts, SSD tier, other profiles or sampled behaviour.
+    Links, tables, `git diff --cached --check` passed.
+
 - **Built (2026-12-19, Codex)** — Served prefill timing for
   `c8bffd1bc` and `dc565f913`. Retry after the short input
   above. Windows i9-13900K RTX 5090, MSVC Release CUDA 13.4,
