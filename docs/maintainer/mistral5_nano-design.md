@@ -323,6 +323,49 @@ weight sets).
   state local to each Engine. Compare startup and outputs on the
   same model and settings.
 
+- **Built (2026-12-19, Codex)** — `078c1dcb3` (claim
+  `c359bbdb7`). Nano EngineHost, common placement lease and
+  credit for Qwen4 and Nano. `src/runtime/engine/{engine.cpp,
+  model_shelf.{cpp,h},qwen4_instance.cpp,mistral5_instance.{cpp,h}}`,
+  `src/models/mistral5/load/trunk.h`, `include/infernix/{engine,types}.h`,
+  `docs/maintainer/engine-architecture.md` and
+  `tests/models/mistral5/{tests.cmake,test_host_real.cpp}`.
+  Keep the immutable model and tokenizer. Rebuild the frontend,
+  Program, graphs, expert cache and fetch service on every start.
+  Match both the stamped key and the freshly computed placement.
+  The temporary Q8 probe bypasses reuse.
+  - Windows RTX 5090 i9-13900K CUDA 13.4.92 MSVC Release.
+    `build_native_target.bat infernix_mistral5_host_real_test
+    infernix_model_shelf_test infernix_option_matrix_test infernix-certify
+    infernix-serve infernix_bench infernix_mistral5_chain_real_test`
+    passed. C4244 on the test's integer zero assigned to optional
+    float, changed to 0.0F after this build. `infernix_option_matrix_test`
+    golden matched. Python 3.11.15 `-B tests/runtime/model_shelf_interop.py
+    infernix_model_shelf_test.exe` passed including lease, give-back,
+    changed primary, companion and adapter config.
+  - `INFERNIX_TEST_MISTRAL5_HOST=<file> infernix_mistral5_host_real_test`
+    passed on M1 then the full two-part model, served A16, INT8 KV,
+    128 context, state off, 6 IDs, 7 greedy successors and 5 complete
+    scored rows. Constructor seconds measured once per transition
+    on each (slice/full). Cold generation 2.285/12.234, retained
+    0.756/1.311. Switching to scoring 0.019/0.086, changing chunk
+    8→3 0.018/0.078. All full-bank hits read and uploaded zero
+    weight bytes. Full served cold read 58022964254 B and uploaded
+    8462872576 B. Kept memory remains charged until taken or released.
+  - Mutating to default Q8 forced 1.742/13.772 s cold and changed
+    logits, identical on reuse (0.018/0.081). Restoring served
+    1.583/13.177 and original scores. BF16 logits 1.579/13.191,
+    different, repeated at 0.019/0.075. Back to FP32 with 768 MiB
+    expert RAM 1.453/5.120, repeated at 0.140/0.225. Even on a
+    hit the fresh 240-slot tier read 96 records (320864256 B),
+    no weight upload. Restoring automatic placement forced
+    1.541/10.796 s, restored retention and scores. Release emptied
+    the shelf, cold generation 2.178/11.989, same IDs.
+  - No live Qwen4 reload measurement, simultaneous starts, tier
+    pressure, vision or draft handover tests in this run. Not a
+    steady-state throughput claim. Links, tables and
+    `git diff --cached --check` passed.
+
 - **Built (2026-12-18, Codex)** — `140242d46` native generation and `9ab91092b`
   product switches. `src/models/mistral5/{frontend/frontend.h,sources.cmake}`,
   `program/{program.h,transactions.h,generation.cpp,lanes.cpp,score.cpp}`
