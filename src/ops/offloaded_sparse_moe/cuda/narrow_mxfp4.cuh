@@ -14,7 +14,7 @@
 //   (every row of the checkpoint but 279 down rows of layer 5's expert 74), else the warp (or CTA) sums every row in
 //   int128 (mxfp4::add_block). Exact either way, so the choice changes no bit.
 // - An up row's BF16 output goes through the bank's clamped ReLU² table (MoeGgmlBank::relu2) into the entry's h row,
-//   each element counted (red.release) for the job's down CTAs.
+//   counted (red.release) only for short calls with overlapping up and down grids.
 // - Down: one CTA per down row group of a job, warp w taking units 16 w .. 16 w + 15 (lane l = 8 s + i: units
 //   16 w + s + 4 t), its rows' references from every warp's scale words. The CTA waits for its job's h count (the
 //   intermediate size per column), encodes each column's h under its own exponent in shared memory, and writes the
@@ -212,12 +212,12 @@ struct Mxfp4UpShared {
 };
 
 // One CTA per (kMxfp4UpGroups up row groups, job): warp w takes row group kMxfp4UpGroups blockIdx.x + w whole.
-template <int Notify>
+template <bool Notify>
 __global__ void __launch_bounds__(kThreads) mxfp4_up_kernel(Mxfp4Args a) {
     __shared__ Mxfp4UpShared sm;
     // The down pass (a programmatic dependent in captured graphs) may launch and load its weights now: it reads h only
     // after its job's count is complete. The trigger stays first on every path (narrow_rows_a16.cuh's reason).
-    if constexpr (Notify != 2) { pdl::trigger_dependents(); }
+    if constexpr (Notify) { pdl::trigger_dependents(); }
     const MoeDispatch& dispatch = a.dispatch;
     const int job = a.job_base + static_cast<int>(blockIdx.y);
     if (job >= *dispatch.job_count || (a.cpu_flags != nullptr && a.cpu_flags[job] != 0)) { return; }
@@ -267,18 +267,9 @@ __global__ void __launch_bounds__(kThreads) mxfp4_up_kernel(Mxfp4Args a) {
             std::uint16_t* h = a.h_rows + static_cast<std::size_t>(first + c) * Mxfp4Geometry::kHRowElements + 16 * g;
             h[i]     = __ldg(relu2 + mxfp4::output_bf16(r0, e0, emax));
             h[8 + i] = __ldg(relu2 + mxfp4::output_bf16(r1, e1, emax));
-            if constexpr (Notify == 0) {
+            if constexpr (Notify) {
                 asm volatile("red.release.gpu.global.add.u32 [%0], 2;" ::"l"(a.job_counts + job) : "memory");
             }
-        }
-    }
-    if constexpr (Notify == 1) {
-        // The down CTAs need all columns. Publish a CTA's entire
-        // contribution after all of its h stores reach the barrier.
-        __syncthreads();
-        if (threadIdx.x == 0) {
-            const unsigned words = 16U * kMxfp4UpGroups * static_cast<unsigned>(count);
-            asm volatile("red.release.gpu.global.add.u32 [%0], %1;" ::"l"(a.job_counts + job), "r"(words) : "memory");
         }
     }
 }
@@ -460,12 +451,12 @@ void launch_pass_mxfp4(const MoeDispatch& dispatch, const MoeExpertSource& sourc
     }
     Mxfp4Args args{dispatch, source, top_k, job_records, flags, base, layout.x_limbs, layout.x_emax,
                    reinterpret_cast<std::uint16_t*>(layout.h_rows), layout.job_ctas, outputs, phase};
-    // A split call's down launch is serialized behind its up pass (an event wait), so it needs no wait.
-    static const auto mode = temporary_switches::integer("INFERNIX_TMP_MISTRAL5_MX_NOTIFY", 0, 0, 3);
-    const int notify = mode == 3 ? (columns >= 16 ? 2 : 0) : static_cast<int>(mode);
-    args.job_wait = part != PassPart::Down && notify != 2 ? 1 : 0;
+    // At 16 columns and up the counter traffic costs more than
+    // overlapping the two grids saves (§9.8). A split down pass
+    // already follows its up pass through a stream event.
+    args.job_wait = part != PassPart::Down && columns < 16;
     if (part != PassPart::Down) {
-        const auto up = notify == 0 ? mxfp4_up_kernel<0> : notify == 1 ? mxfp4_up_kernel<1> : mxfp4_up_kernel<2>;
+        const auto up = args.job_wait ? mxfp4_up_kernel<true> : mxfp4_up_kernel<false>;
         CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized,
                                     {dim3(Mxfp4Geometry::kUpRowGroups / kMxfp4UpGroups, jobs), dim3(kThreads), 0, stream},
                                     up, args));
