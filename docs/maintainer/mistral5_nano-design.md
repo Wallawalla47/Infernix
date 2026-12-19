@@ -1829,6 +1829,34 @@ walk, and the chunked prefill. Files: `src/ops/linear_attention/gated_delta_net`
   production promotion in this benchmark commit.
   `git diff --cached --check` passed.
 
+- **Built (2026-12-19, Codex)** — `9193d00f7` selects 2×8
+  direct GDP at 24 heads and T≥8. The shorter and other
+  geometries keep four rows. Replaced the trial kernels in
+  `src/ops/linear_attention/gated_delta_net/product.{cu,cuh}`
+  and `bench/ops/gated_delta_product_bench.cu`, and extended
+  `tests/ops/test_gated_delta_product.cpp`. Same Windows 5090
+  MSVC 14.52 CUDA 13.4.92. Copied the previous 102447616-byte
+  benchmark beside it to `infernix_bench_basalt_mma_d237f6fde.exe`
+  with Python 3.11 `shutil.copyfileobj` and verified size.
+  `build_native_target.bat infernix_bench infernix_mistral5_prefill_real_test infernix_ops_recurrent_test infernix_ops_attention_test infernix_gated_delta_product_bench`
+  passed, with the pending sparse selection and K3 fork trial.
+  - `infernix_ops_recurrent_test.exe gated_delta_product` and
+    `infernix_ops_recurrent_test.exe gated_delta_product_replay`
+    passed. FP64 oracle, split 1/7/8/9/12 vs 37 and batch
+    update, separate and in-place state, record, fold and
+    tree. Direct cases at 7/8/9 and 15/16/17. No new source
+    mutation. `git diff --cached --check` passed.
+  - `infernix_gated_delta_product_bench.exe --warmup 3 --repeat 15`
+    passed. All 12 common output/state digests matched
+    `801e65ced`'s control. Production median µs at T=1/2/4/7
+    5.47/5.31/8.67/11.04. Same short schedule, recorded
+    medians higher by 3.60/3.71/15.29% at 1/2/4 in these
+    separate runs, no earlier 7. T=8/9/15/16/17/32/64
+    8.83/11.30/14.88/15.17/15.71/25.22/44.38,
+    T=256/1024/4096/16384 162.34/633.63/2524.77/10084.99.
+    All common T≥8 lower by 28.13–43.14%. Wider end-to-end
+    changes measured together in §16.9.
+
 **Built (2026-12-18, Claude): the replay records, tree walk and fold** (`gated_delta_product_replay_record`, its tree
 form, and `gdn_replay_fold`'s GDP geometry).
 - **Records.** `GdnReplayRecordSpec` gains `steps` (1 for GDN). A column records each step's key and value and the
