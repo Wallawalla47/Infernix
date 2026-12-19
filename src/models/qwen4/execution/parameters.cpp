@@ -804,7 +804,7 @@ Parameters::Parameters(const Model& source, bool hc_q8, bool parent_q8) : model(
         with_context("dspine2", [&] { derive_dspine2_tables(); });
     }
     if (w.proposal) {
-        draft_head.rows      = prepare.linear({w.proposal->head});
+        if (w.proposal->head.valid()) { draft_head.rows = prepare.linear({w.proposal->head}); }
         draft_head.token_ids = prepare.tensor(w.proposal->token_ids);
         if (w.proposal->screen.valid()) { draft_head.screen = prepare.linear({w.proposal->screen}).weight; }
     }

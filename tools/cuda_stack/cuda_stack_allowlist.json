@@ -1370,6 +1370,7 @@
   "_ZN8infernix3ops9a8_linear_GLOBAL__N__ggml_linear_a8_tiled_cu22tiled_mma_mixed_kernelILNS_5QTypeE12ELS4_13ELi4EEEvNS1_7A8GroupEiPKiiiiii": {"stack": 16, "local": 0, "stl": 3, "ldl": 3},
   "_ZN8infernix3ops9a8_linear_GLOBAL__N__ggml_linear_a8_tiled_cu22tiled_mma_mixed_kernelILNS_5QTypeE12ELS4_17ELi4EEEvNS1_7A8GroupEiPKiiiiii": {"stack": 16, "local": 0, "stl": 3, "ldl": 3},
   "_ZN8infernix3ops9moe_nvfp419gate_up_rows_kernelINS0_13offloaded_moe14ExpertGeometryILi2560ELi640EEELi3EEEvNS1_8RowsArgsE": {"stack": 8, "local": 0, "stl": 1, "ldl": 1},
+  "_ZN8infernix3ops_GLOBAL__N__dspine2_kernels_cu18qsa_prepare_kernelEPK13__nv_bfloat16iS4_PKiS4_S4_S4_fPS2_S7_": {"stack": 32, "local": 0, "stl": 4, "ldl": 3},
   "_ZN8infernix3ops_GLOBAL__N__ggml_linear_cu11tile_kernelILNS_5QTypeE11ELb0ELb0EEEvPKhiiiPKiS7_iPviiS5_": {"stack": 16, "local": 0, "stl": 8, "ldl": 3},
   "_ZN8infernix3ops_GLOBAL__N__ggml_linear_cu11tile_kernelILNS_5QTypeE11ELb0ELb1EEEvPKhiiiPKiS7_iPviiS5_": {"stack": 16, "local": 0, "stl": 8, "ldl": 3},
   "_ZN8infernix3ops_GLOBAL__N__ggml_linear_cu11tile_kernelILNS_5QTypeE11ELb1ELb0EEEvPKhiiiPKiS7_iPviiS5_": {"stack": 16, "local": 0, "stl": 8, "ldl": 3},

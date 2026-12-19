@@ -55,7 +55,7 @@ public:
     // A one-row proposal's tree (DFlash2 trees' rounds): the chain and its side leaves (candidate_chain_tree).
     void build_tree(const DFlash2TreeCall& call);
     // Pass 1's candidates as token ids (the proposal head's rows mapped by its token ids; the text head's unchanged).
-    void remap_candidates(Tensor& candidates);
+    void remap_candidates(Tensor& candidates, cudaStream_t stream);
 
     // Workspace of propose at up to max_batch rows (from the configuration alone: every projection's workspace is the
     // largest of its BF16, Q8 and NVFP4 forms').

@@ -42,6 +42,12 @@ infernix_add_family_op_test(infernix_linear_nvfp4_a8_test FAMILY linear
   LIBRARIES infernix_linear_test_support)
 set_tests_properties(infernix_linear_nvfp4_a8_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# The DSpine2 drafter's projections finished in their own launch (ops::dspine2_linear).
+infernix_add_family_op_test(infernix_dspine2_linear_test FAMILY linear
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dspine2_linear.cpp"
+  LIBRARIES infernix_linear_test_support)
+set_tests_properties(infernix_dspine2_linear_test PROPERTIES SKIP_RETURN_CODE 77)
+
 # ModelOpt's NVFP4 multiplier form (NVIDIA's NVFP4-QAD 27B): the output scales bit for bit, the 27B shapes on
 # the A16 and A4 routes against the FP64 oracle, and the NVFP4 head's column invariance.
 infernix_add_family_op_test(infernix_linear_nvfp4_mul_test FAMILY linear

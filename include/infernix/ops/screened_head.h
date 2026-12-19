@@ -141,6 +141,8 @@ void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight
  *   counts[t] = |P_t|; rows[i, t] for i < counts[t] lists P_t (in list order) and logits[i, t] is its
  *   exact logit e[rows[i, t], t] (lane l sums chunks l, l + 32, ... of eight weights in order, then the
  *   xor butterfly). Entries past counts[t] repeat the first row and its logit.
+ *   With an empty `logits` (no data) the call lists P_t alone and reads neither head: a caller that scores
+ *   the rows itself (a shortlist's rows against the whole vocabulary's head).
  *
  * Workspace:
  *   screened_head_workspace_bytes(R, T, policy).

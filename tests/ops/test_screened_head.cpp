@@ -578,6 +578,13 @@ void check_rows_call(const LogitsHead& head, const std::vector<std::uint16_t>& x
     const auto got_rows = drows.host();
     const auto got      = dlogits.host();
     const auto got_n    = dcounts.host();
+    // Without logits (and without a head) the call lists the same rows.
+    DeviceArray<std::int32_t> lrows(static_cast<std::size_t>(cap) * T), lcounts(static_cast<std::size_t>(T));
+    Tensor only_rows(lrows.p, DType::I32, {cap, T}), only_counts(lcounts.p, DType::I32, {T}), no_logits;
+    infernix::ops::screened_head_rows(x, Tensor{}, Weight{}, head.screen_weight, head.valid, ranks, policy, only_rows,
+                                      no_logits, only_counts, work, nullptr);
+    cuda(cudaStreamSynchronize(nullptr), "screened_head_rows without logits");
+    check(lrows.host() == got_rows && lcounts.host() == got_n, tag + ": the list without logits is the same rows");
     long bad_logits = 0, missed = 0, extra = 0, bad_shape = 0;
     for (std::int32_t t = 0; t < T; ++t) {
         const std::uint16_t* xt = xbits.data() + static_cast<std::size_t>(t) * K;

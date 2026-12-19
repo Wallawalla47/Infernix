@@ -138,10 +138,10 @@ struct DSpine2Weights {
 
 // The optimized proposal head (--lm-head-draft): lm_head rows of a frequency shortlist.
 struct ProposalWeights {
-    WeightId head;      // [rows, H]
+    WeightId head;      // [rows, H]; invalid where DSpine2 drafts from the screen alone
     WeightId token_ids; // I32 [rows]: each row's token id
     // The converter's 2-bit copy of its rows (screen/proposal_head, q2_g64_fp16 [rows, H]), bound for the
-    // MTP drafter when present (LoadOptions::proposal_head_screen); invalid otherwise.
+    // MTP and DSpine2 drafters when present (LoadOptions::proposal_head_screen); invalid otherwise.
     WeightId screen;
 };
 

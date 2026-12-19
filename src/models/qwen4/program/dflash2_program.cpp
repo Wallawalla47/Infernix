@@ -410,7 +410,8 @@ bool ProgramImpl::rows_propose(std::int32_t rows) {
     // Dense8, INT8 KV, the NVFP4 drafter, RTX 5090, 2 x 256 tokens a worker, 2026-12-18, A B B A: four workers 796.7-824.3
     // tok/s drafting against 816.8-857.9 plain, three 712.2-739.7 against 678.2-722.8), its proposal then costing about
     // 1.7-1.9 ms at two and three rows (DFlash2's ~0.5). Before its hops' and readers' branches (a 2.3-2.7 ms
-    // proposal) three rows decoded faster plain too (701-706 against 721).
+    // proposal) three rows decoded faster plain too (701-706 against 721). 2026-12-19, its proposal 5 % shorter, an
+    // eight-lane server, greedy: four to six workers 779-1033 drafting against 851-1096 plain, seven and eight level.
     if (plan_.dspine2 && options_.auto_draft_length && options_.resident_experts && rows > 3) {
         ++c.plain;
         return false;

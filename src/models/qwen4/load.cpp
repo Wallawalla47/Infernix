@@ -949,9 +949,23 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         if (out->config.proposal_rows != 0) {
             const std::uint64_t rows = out->config.proposal_rows;
             ProposalWeights proposal;
-            // A DFlash2 companion records its own Use of the proposal head (checked below).
-            proposal.head      = bindings.parameter("proposal/head", {rows, out->config.text.hidden_size},
-                                                    out->config.mtp ? "mtp/final_hidden" : "");
+            // DSpine2 lists its first pass's candidates from the proposal head's screen and scores them with the text
+            // head, so with the screen the proposal head's own rows stay unloaded. A GGUF text head cannot score them
+            // in place: its drafts read the whole proposal head.
+            const auto& text_head = reader.directory().tensor(
+                bindings.weights.at(out->weights.output_head.index).reference.binding.parts.front().object);
+            const bool listed = out->config.dspine2 && options.proposal_head_screen &&
+                                binder.contains("screen/proposal_head") &&
+                                ops::screened_head_width(static_cast<std::int32_t>(out->config.text.hidden_size)) &&
+                                !is_ggml_matrix_layout(artifact::parse_layout(text_head.layout));
+            if (listed) {
+                proposal.screen = bindings.parameter("screen/proposal_head", {rows, out->config.text.hidden_size}, {},
+                                                     QType::Q2_G64_FP16);
+            } else {
+                // A DFlash2 companion records its own Use of the proposal head (checked below).
+                proposal.head = bindings.parameter("proposal/head", {rows, out->config.text.hidden_size},
+                                                   out->config.mtp ? "mtp/final_hidden" : "");
+            }
             proposal.token_ids = bindings.direct("proposal/token_ids", {rows}, QType::INT32);
             const auto ids = binder.values(bindings.weights.at(proposal.token_ids.index).reference.binding,
                                            QType::INT32)

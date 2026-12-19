@@ -74,6 +74,21 @@ struct Proposal {
             (void)out;
         }
     }
+
+    // The projection finished in its own launch (ops::dspine2_linear) where its format has that route, else into
+    // `plain` and then `step` (the elementwise Op): the same bits.
+    template <class Step>
+    void linear(const Tensor& x, const Weight* w, std::int32_t n, Tensor& plain, const ops::DSpine2Finish& finish,
+                Tensor& out, Step&& step) {
+        if constexpr (kRuns<A>) {
+            if (ops::dspine2_linear_fused(*w, x.ne[1], finish.kind)) {
+                ops::dspine2_linear(x, *w, finish, out, s);
+                return;
+            }
+        }
+        linear(x, w, n, plain);
+        if constexpr (kRuns<A>) { step(); }
+    }
 };
 
 } // namespace
@@ -152,7 +167,9 @@ void DSpine2::pass_one_listed(const Tensor& hidden, std::int32_t ranks, Tensor& 
                               WorkspaceArena& workspace, cudaStream_t s) {
     // The screened head's listed rows and their exact logits (the head's 2-bit screen ranks every row; the rows it
     // lists near each column's best, at least `ranks` of them, take the exact head's logits). Columns in calls of at
-    // most kScreenedHeadMaxColumns.
+    // most kScreenedHeadMaxColumns. With --lm-head-draft the proposal head's screen ranks its shortlist (half the
+    // vocabulary's rows and bytes), and the rows it lists, as token ids, take the text head's logits.
+    const auto& proposal = parameters_.draft_head;
     const Weight none{};
     const Weight& head   = parameters_.output_head_weight ? parameters_.output_head_weight->weight : none;
     const Tensor bf16    = parameters_.output_head_weight ? Tensor{} : parameters_.output_head;
@@ -161,9 +178,19 @@ void DSpine2::pass_one_listed(const Tensor& hidden, std::int32_t ranks, Tensor& 
         const std::int32_t n = std::min(ops::kScreenedHeadMaxColumns, N - c0);
         Tensor r = rows.slice(1, c0, n), l = logits.slice(1, c0, n);
         Tensor c(static_cast<std::int32_t*>(counts.data) + c0, DType::I32, {n});
+        if (proposal.screen) {
+            Tensor none_listed;
+            ops::screened_head_rows(hidden.slice(1, c0, n), Tensor{}, none, *proposal.screen, head_rows(), ranks,
+                                    kPassOnePolicy, r, none_listed, c, workspace, s);
+            continue;
+        }
         ops::screened_head_rows(hidden.slice(1, c0, n), bf16, head, *parameters_.output_head_screen,
                                 dim(parameters_.model.resources().public_token_count), ranks, kPassOnePolicy, r, l, c,
                                 workspace, s);
+    }
+    if (proposal.screen) {
+        remap_candidates(rows, s);
+        ops::dspine2_row_dots(p_.head_rows, rows, rows.ne[0], rows.ne[0], hidden, logits, rows.ne[0], s);
     }
 }
 
@@ -194,17 +221,16 @@ void DSpine2::build_tree(const DFlash2TreeCall& call) {
                               masks, valid, s);
 }
 
-void DSpine2::remap_candidates(Tensor& candidates) {
-    if (!parameters_.draft_head.rows) { return; }
+void DSpine2::remap_candidates(Tensor& candidates, cudaStream_t s) {
+    if (parameters_.draft_head.token_ids.data == nullptr) { return; }
     Tensor flat = candidates.view({static_cast<std::int32_t>(candidates.numel())});
     ops::proposal_remap_token_ids(flat, static_cast<const std::int32_t*>(parameters_.draft_head.token_ids.data),
-                                  head_rows(), device_.stream);
+                                  head_rows(), s);
 }
 
 std::int32_t DSpine2::head_rows() const {
-    const auto& proposal = parameters_.draft_head.rows;
-    if (!proposal) { return dim(parameters_.model.config().text.vocab_size); }
-    return static_cast<std::int32_t>(parameters_.draft_head.token_ids.numel());
+    const Tensor& ids = parameters_.draft_head.token_ids;
+    return ids.data != nullptr ? static_cast<std::int32_t>(ids.numel()) : dim(parameters_.model.config().text.vocab_size);
 }
 
 namespace {
@@ -278,6 +304,19 @@ static void propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, con
     constexpr bool run = kRuns<A>;
     const std::int32_t N = R * B, S6 = 6 * B;
     const auto L = [&](const Tensor& x, const Weight* w, std::int32_t n, Tensor& out) { P.linear(x, w, n, out); };
+    // The projections an elementwise step follows: `plain` holds the bare projection where the two run apart.
+    using Finish         = ops::DSpine2Finish;
+    const auto L_silu    = [&](const Tensor& x, const Weight* w, std::int32_t n, Tensor& plain, Tensor& out,
+                            std::int32_t groups = 1) {
+        P.linear(x, w, n, plain, {.kind = Finish::Kind::Silu, .groups = groups}, out,
+                 [&] { ops::dspine2_silu_regroup(plain, groups, out, s); });
+    };
+    const auto L_add = [&](const Tensor& x, const Weight* w, std::int32_t n, Tensor& plain, const Tensor& a, Tensor& out) {
+        P.linear(x, w, n, plain, {.kind = Finish::Kind::Add, .a = &a}, out, [&] { ops::dspine2_add(a, plain, out, s); });
+    };
+    const auto L_swiglu = [&](const Tensor& x, const Weight* w, std::int32_t n, Tensor& plain, Tensor& out) {
+        P.linear(x, w, n, plain, {.kind = Finish::Kind::SwiGlu}, out, [&] { ops::dspine2_silu_mul_halves(plain, out, s); });
+    };
 
     // 1. The committed context and the anchor's embedding.
     Tensor taps6    = P.alloc(DType::BF16, {6 * H, B});
@@ -345,11 +384,9 @@ static void propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, con
             }
             ops::dspine2_norm_concat(aux.data(), 5, B, eps, aux_cat, s);
         }
-        L(aux_cat, &p->aux_down, 512, aux_pre);
-        if constexpr (run) { ops::dspine2_silu_regroup(aux_pre, 1, aux_lat, s); }
-        L(aux_lat, &p->aux_up, H, up);
+        L_silu(aux_cat, &p->aux_down, 512, aux_pre, aux_lat);
+        L_add(aux_lat, &p->aux_up, H, up, h_prev, h_fused);
         if constexpr (run) {
-            ops::dspine2_add(h_prev, up, h_fused, s);
             // [e ; h] normed twice, the MTP's and the slots' inputs, in one launch.
             const ops::DSpine2NormSegment g[] = {{e.data, H, p->mtp_enorm.data, H}, {h_fused.data, H, p->mtp_hnorm.data, H},
                                                  {e.data, H, p->slot_enorm.data, H}, {h_fused.data, H, p->slot_hnorm.data, H}};
@@ -359,8 +396,7 @@ static void propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, con
             ops::dspine2_norms(g, o, 4, B, eps, s);
         }
         L(in_m, &p->mtp_eh, H, mtp_delta);
-        L(in_s, &p->slot_down, 6 * 512, si);
-        if constexpr (run) { ops::dspine2_silu_regroup(si, 6, si_lat, s); }
+        L_silu(in_s, &p->slot_down, 6 * 512, si, si_lat, 6);
         for (std::int32_t g = 0; g < 6; ++g) {
             Tensor lat = si_lat.slice(2, g, 1).view({512, B});
             Tensor out = tail_delta.slice(2, g, 1).view({H, B});
@@ -485,10 +521,8 @@ static void propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, con
         Tensor adu = P.alloc(DType::BF16, {H, N});
         Tensor ao2 = P.alloc(DType::BF16, {H, N});
         L(heads, &lp->qsa_output, H, ao);
-        L(ao, &lp->adapt_down, 256, ad);
-        if constexpr (run) { ops::dspine2_silu_regroup(ad, 1, ads, s); }
-        L(ads, &lp->adapt_up, H, adu);
-        if constexpr (run) { ops::dspine2_add(ao, adu, ao2, s); }
+        L_silu(ao, &lp->adapt_down, 256, ad, ads);
+        L_add(ads, &lp->adapt_up, H, adu, ao, ao2);
         if (gdn) {
             Tensor lat = P.alloc(DType::BF16, {128, N});
             Tensor dyn = P.alloc(DType::BF16, {H, N});
@@ -504,8 +538,9 @@ static void propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, con
                 if (gdn_forked) { CUDA_CHECK(cudaStreamWaitEvent(s, side->events[3], 0)); }
                 ops::dspine2_clsm_latent(gproj, h_row, stats, lp->clsm_s_down, lp->clsm_s_bias, lat, s);
             }
-            L(lat, &lp->clsm_gate_up, H, dyn);
-            if constexpr (run) { ops::dspine2_clsm_apply(gp, dyn, lp->clsm_base, ao2, s); }
+            P.linear(lat, &lp->clsm_gate_up, H, dyn,
+                     {.kind = Finish::Kind::Clsm, .a = &gp, .base_scale = &lp->clsm_base}, ao2,
+                     [&] { ops::dspine2_clsm_apply(gp, dyn, lp->clsm_base, ao2, s); });
         }
         if constexpr (run) {
             ops::dspine2_conv_finish(ao2, ak, lp->attn_base, hf, &lp->post_norm, eps, &hnf, s);
@@ -520,8 +555,7 @@ static void propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, con
             Tensor mo  = P.alloc(DType::BF16, {H, N});
             L(hnf, &lp->mlp_kernel, 512, mk);
             if constexpr (run) { ops::dspine2_conv_prepare(hnf, mk, lp->mlp_base, nullptr, hm, nullptr, nullptr, s); }
-            L(hm, &lp->gate_up, 2 * 6144, gu);
-            if constexpr (run) { ops::dspine2_silu_mul_halves(gu, act, s); }
+            L_swiglu(hm, &lp->gate_up, 2 * 6144, gu, act);
             L(act, &lp->down, H, mo);
             if constexpr (run) {
                 ops::dspine2_conv_finish(mo, mk, lp->mlp_base, hf, li == 4 ? &p->norm : nullptr, eps,
@@ -574,10 +608,8 @@ static void propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, con
             L(hn7, &hp->state_proj, 1536, hn_all);
         }
         if constexpr (run) { ops::dspine2_norm_senders(hf, hp->read_norm, eps, hqn, s); }
-        L(hqn, &hp->read_gate_down, 768, gd);
-        if constexpr (run) { ops::dspine2_silu_mul_halves(gd, va, s); }
-        L(va, &hp->read_up, H, ru);
-        if constexpr (run) { ops::dspine2_add(hqn, ru, hq6, s); }
+        L_swiglu(hqn, &hp->read_gate_down, 768, gd, va);
+        L_add(va, &hp->read_up, H, ru, hqn, hq6);
         if constexpr (run) {
             if (dynamic) {
                 const cudaStream_t t = side->stream;
@@ -670,7 +702,7 @@ static void propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, con
         const DeviceSpan sc     = arena.alloc_bytes(std::max<std::size_t>(bytes, 1));
         if constexpr (run) {
             ops::dspine2_topk(logits, valid_rows, K, sc.data, cand, s);
-            self->remap_candidates(cand);
+            self->remap_candidates(cand, s);
         }
     }
 
@@ -718,20 +750,15 @@ static void propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, con
             ops::dspine2_tail_input(tail_rows, current, e_in.view({H, N}), u, step, p->innov_norm, p->spine_norm,
                                     p->tail_embed_norm, p->tail_lm_norm, eps, innov, gu_in, s);
         }
-        L(innov, &p->innov_down, 384, idn);
-        if constexpr (run) { ops::dspine2_silu_regroup(idn, 1, ids_, s); }
+        L_silu(innov, &p->innov_down, 384, idn, ids_);
         L(ids_, &p->innov_up, H, delta);
         if constexpr (run) { ops::dspine2_add_norm(hnf, step, delta, p->tail_h_norm, eps, m, gu_in, 3LL * H, s); }
-        L(gu_in, &p->tail_gate_up, 2 * H, gu);
-        if constexpr (run) { ops::dspine2_silu_mul_halves(gu, act, s); }
+        L_swiglu(gu_in, &p->tail_gate_up, 2 * H, gu, act);
         L(act, &p->tail_down, H, dn);
         if constexpr (run) { ops::dspine2_add_norm(m, -1, dn, p->tail_pfx_norm, eps, m2, mn, H, s); }
         L(mn, &p->tail_qkv, 3 * H, qkv);
         if constexpr (run) { ops::dspine2_tail_attention(qkv, step, cache, tao, s); }
-        L(tao, &p->tail_output, H, pfx);
-        if constexpr (run) {
-            ops::dspine2_add(m2, pfx, x, s);
-        }
+        L_add(tao, &p->tail_output, H, pfx, m2, x);
         if constexpr (run) {
             if (step == 0 && pass_fork) { CUDA_CHECK(cudaStreamWaitEvent(s, side->events[3], 0)); }
         }
@@ -823,10 +850,11 @@ void DSpine2::propose(const DFlash2ProposalCall& call) {
     const std::function<void(const Tensor&, std::int32_t, Tensor&, Tensor&, Tensor&, WorkspaceArena&, cudaStream_t)> listed =
         [&](const Tensor& hidden, std::int32_t ranks, Tensor& rows, Tensor& logits, Tensor& counts, WorkspaceArena& wa,
             cudaStream_t t) { pass_one_listed(hidden, ranks, rows, logits, counts, wa, t); };
-    const bool screened = !parameters_.draft_head.rows && parameters_.output_head_screen.has_value();
+    const bool shortlist = parameters_.draft_head.token_ids.data != nullptr;
+    const bool screened  = shortlist ? parameters_.draft_head.screen.has_value() : parameters_.output_head_screen.has_value();
     // Pass 1 over the proposal head's rows (--lm-head-draft) or the text head's public tokens.
     const std::int32_t rows  = head_rows();
-    const std::int32_t valid = parameters_.draft_head.rows ? rows : dim(parameters_.model.resources().public_token_count);
+    const std::int32_t valid = shortlist ? rows : dim(parameters_.model.resources().public_token_count);
     propose_steps(work_, &p_, this, &io, B, drafts_out, dim(config_.candidates), rows, valid, max_context_, geometry,
                   config_.rms_norm_eps, s,
                   &gather, &embed, &select, &attend, &gdn_read, &head, screened ? &listed : nullptr,

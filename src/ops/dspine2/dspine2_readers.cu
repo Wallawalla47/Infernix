@@ -159,10 +159,11 @@ __device__ __forceinline__ float value_scale_at(const unsigned char* plane, int 
 
 template <KvCacheStorage St>
 __global__ void __launch_bounds__(kAttnThreads) qsa_split_kernel(
-    const void* __restrict__ k_pages, const void* __restrict__ v_pages, const void* __restrict__ k_scales,
-    const void* __restrict__ v_scales, const bf16* __restrict__ q, int kv_heads,
-    const std::int32_t* __restrict__ tables, int table_stride, const std::int32_t* __restrict__ table_rows,
-    const std::int32_t* __restrict__ positions, const std::int32_t* __restrict__ lengths, Partial* __restrict__ partials) {
+    const void* k_pages, const void* v_pages, const void* k_scales,
+    const void* v_scales, const bf16* q, int kv_heads,
+    const std::int32_t* tables, int table_stride, const std::int32_t* table_rows,
+    const std::int32_t* positions, const std::int32_t* lengths, Partial* __restrict__ partials) {
+    pdl::enter();
     using Rows = KvRows<St>;
     constexpr int KS = key_scales_of<Rows>(), VS = value_scales_of<Rows>();
     __shared__ __align__(16) unsigned char ks[kTile * Rows::kKBytes];
@@ -326,10 +327,11 @@ __global__ void __launch_bounds__(kAttnThreads) qsa_split_kernel(
 }
 
 // One CTA of 256 threads (dimension t) per (head, column): the splits, the block's causal keys and the sink.
-__global__ void qsa_combine_kernel(const bf16* __restrict__ q, const bf16* __restrict__ block_k,
-                                   const bf16* __restrict__ key_value, const bf16* __restrict__ query, int query_rows,
-                                   const float* __restrict__ sink, const Partial* __restrict__ partials,
+__global__ void qsa_combine_kernel(const bf16* q, const bf16* block_k,
+                                   const bf16* key_value, const bf16* query, int query_rows,
+                                   const float* __restrict__ sink, const Partial* partials,
                                    bool rotated_values, bf16* __restrict__ ao, float* __restrict__ stats) {
+    pdl::enter();
     __shared__ float shared[8];
     __shared__ float block_scores[S];
     const int h = static_cast<int>(blockIdx.x), column = static_cast<int>(blockIdx.y), t = static_cast<int>(threadIdx.x);
@@ -400,9 +402,10 @@ __global__ void qsa_combine_kernel(const bf16* __restrict__ q, const bf16* __res
 // ---- the GDN reader -----------------------------------------------------------------------------------------------------
 
 // One CTA of 128 threads (channel) per (head, lane).
-__global__ void gdn_conv_kernel(const bf16* __restrict__ proj, int proj_rows, int row, int lanes,
-                                const std::int32_t* __restrict__ valid, const bf16* __restrict__ weight, bool l2,
+__global__ void gdn_conv_kernel(const bf16* proj, int proj_rows, int row, int lanes,
+                                const std::int32_t* valid, const bf16* __restrict__ weight, bool l2,
                                 float* __restrict__ out, int channels) {
+    pdl::enter();
     __shared__ float shared[4];
     const int head = static_cast<int>(blockIdx.x), b = static_cast<int>(blockIdx.y), d = static_cast<int>(threadIdx.x);
     const int c    = head * 128 + d;
@@ -446,10 +449,11 @@ __device__ __forceinline__ float4 state4(const State* row, int k4) {
 
 template <class State>
 __global__ void __launch_bounds__(kGdnThreads) gdn_read_kernel(
-    const float* __restrict__ q, const float* __restrict__ k, const float* __restrict__ v, const bf16* __restrict__ gates,
+    const float* q, const float* k, const float* v, const bf16* gates,
     int gate_rows, int z_row, int a_row, int b_row, const float* __restrict__ a_log, const float* __restrict__ dt_bias,
-    const State* __restrict__ states, std::int64_t slot_stride, const std::int32_t* __restrict__ slots,
+    const State* states, std::int64_t slot_stride, const std::int32_t* slots,
     const bf16* __restrict__ norm, bf16* __restrict__ out) {
+    pdl::enter();
     __shared__ float qs[S][128];
     __shared__ float kf[S][128];
     __shared__ float part[4][2][S][128];
@@ -586,8 +590,9 @@ __device__ void bitonic_descending(unsigned long long* keys) {
 }
 
 template <int K>
-__global__ void topk_stage1_kernel(const float* __restrict__ logits, std::int64_t column_stride, int valid,
+__global__ void topk_stage1_kernel(const float* logits, std::int64_t column_stride, int valid,
                                    unsigned long long* __restrict__ survivors, int groups) {
+    pdl::enter();
     constexpr int G = 32 * K, Block = 1024;
     extern __shared__ __align__(16) unsigned char shared_bytes[];
     auto* keys      = reinterpret_cast<unsigned long long*>(shared_bytes);
@@ -606,8 +611,9 @@ __global__ void topk_stage1_kernel(const float* __restrict__ logits, std::int64_
 // A merge level: CTA (group, column) sorts 32 K of the column's `count` keys and keeps the best K (keys past `count`
 // are 0, below every real key); the last level writes the K rows' ids.
 template <int K, bool Final>
-__global__ void topk_merge_kernel(const unsigned long long* __restrict__ in, int count,
+__global__ void topk_merge_kernel(const unsigned long long* in, int count,
                                   unsigned long long* __restrict__ out, std::int32_t* __restrict__ ids) {
+    pdl::enter();
     constexpr int G = 32 * K, Block = 1024;
     extern __shared__ __align__(16) unsigned char shared_bytes[];
     auto* keys       = reinterpret_cast<unsigned long long*>(shared_bytes);
@@ -634,10 +640,11 @@ void topk_levels(const Tensor& logits, std::int32_t valid, void* scratch, Tensor
 // counts as -inf), the ranks below k written to ids; ranks past the live count repeat rank 0.
 constexpr int kListedThreads = 256;
 
-__global__ void __launch_bounds__(kListedThreads) topk_listed_kernel(const std::int32_t* __restrict__ rows,
-                                                                     const float* __restrict__ logits,
-                                                                     const std::int32_t* __restrict__ counts, int cap,
+__global__ void __launch_bounds__(kListedThreads) topk_listed_kernel(const std::int32_t* rows,
+                                                                     const float* logits,
+                                                                     const std::int32_t* counts, int cap,
                                                                      int k, std::int32_t* __restrict__ ids) {
+    pdl::enter();
     __shared__ unsigned long long keys[kListedThreads];
     const int n = static_cast<int>(blockIdx.x), t = static_cast<int>(threadIdx.x);
     const int count = min(counts[n], cap);
@@ -696,27 +703,25 @@ void dspine2_qsa_attention(const Tensor& q, const Tensor& block_k, const Tensor&
     auto* partials = static_cast<Partial*>(scratch);
     const dim3 grid(kSplits, 16, static_cast<unsigned>(B));
     bool rotated_values = false;
-    const auto launch = [&]<KvCacheStorage Storage>() {
+    const auto split = [&]<KvCacheStorage Storage>() {
         rotated_values = KvRows<Storage>::kRotV;
-        qsa_split_kernel<Storage><<<grid, kAttnThreads, 0, stream>>>(
-            kv.k_pages.data, kv.v_pages.data, kv.k_scale_pages.data, kv.v_scale_pages.data, cbf(q), 2,
-            ci(target.block_tables), target.block_tables.ne[0], ci(target.table_rows), ci(positions), ci(lengths),
-            partials);
+        launch(qsa_split_kernel<Storage>, grid, kAttnThreads, 0, stream, kv.k_pages.data, kv.v_pages.data,
+               kv.k_scale_pages.data, kv.v_scale_pages.data, cbf(q), 2, ci(target.block_tables),
+               target.block_tables.ne[0], ci(target.table_rows), ci(positions), ci(lengths), partials);
     };
     switch (st) {
-    case KvCacheStorage::BFloat16: launch.template operator()<KvCacheStorage::BFloat16>(); break;
-    case KvCacheStorage::Bf16Packed: launch.template operator()<KvCacheStorage::Bf16Packed>(); break;
-    case KvCacheStorage::Int8Group64: launch.template operator()<KvCacheStorage::Int8Group64>(); break;
-    case KvCacheStorage::Fp8E4M3Row256: launch.template operator()<KvCacheStorage::Fp8E4M3Row256>(); break;
-    case KvCacheStorage::Nvfp4Group16: launch.template operator()<KvCacheStorage::Nvfp4Group16>(); break;
-    case KvCacheStorage::Fp8KeyNvfp4Value: launch.template operator()<KvCacheStorage::Fp8KeyNvfp4Value>(); break;
+    case KvCacheStorage::BFloat16: split.template operator()<KvCacheStorage::BFloat16>(); break;
+    case KvCacheStorage::Bf16Packed: split.template operator()<KvCacheStorage::Bf16Packed>(); break;
+    case KvCacheStorage::Int8Group64: split.template operator()<KvCacheStorage::Int8Group64>(); break;
+    case KvCacheStorage::Fp8E4M3Row256: split.template operator()<KvCacheStorage::Fp8E4M3Row256>(); break;
+    case KvCacheStorage::Nvfp4Group16: split.template operator()<KvCacheStorage::Nvfp4Group16>(); break;
+    case KvCacheStorage::Fp8KeyNvfp4Value: split.template operator()<KvCacheStorage::Fp8KeyNvfp4Value>(); break;
     default: fail(op, "the vector-quantized KV storages (vq2, k4v2) are not read by the DSpine2 drafter");
     }
     CUDA_CHECK(cudaGetLastError());
-    qsa_combine_kernel<<<dim3(16, static_cast<unsigned>(R)), 256, 0, stream>>>(
-        cbf(q), cbf(block_k), cbf(key_value), cbf(query), query.ne[0], cf(sink), partials, rotated_values,
-        static_cast<bf16*>(ao.data), static_cast<float*>(stats.data));
-    CUDA_CHECK(cudaGetLastError());
+    launch(qsa_combine_kernel, dim3(16, static_cast<unsigned>(R)), 256, 0, stream, cbf(q), cbf(block_k), cbf(key_value),
+           cbf(query), query.ne[0], cf(sink), partials, rotated_values, static_cast<bf16*>(ao.data),
+           static_cast<float*>(stats.data));
 }
 
 void dspine2_gdn_conv(const Tensor& proj, std::int32_t row, std::int32_t channels, const Tensor& valid,
@@ -727,9 +732,8 @@ void dspine2_gdn_conv(const Tensor& proj, std::int32_t row, std::int32_t channel
              proj.ne[1] == 10 * B && row >= 0 && channels % 128 == 0 && row + channels <= proj.ne[0] &&
              is(weight, DType::BF16, 4LL * channels) && is(out, DType::FP32, static_cast<std::int64_t>(channels) * S * B),
          op, "proj BF16 [P, 10B], channels a multiple of 128, weight [C, 4], out FP32 [C, 7B]");
-    gdn_conv_kernel<<<dim3(static_cast<unsigned>(channels / 128), static_cast<unsigned>(B)), 128, 0, stream>>>(
-        cbf(proj), proj.ne[0], row, B, ci(valid), cbf(weight), l2, static_cast<float*>(out.data), channels);
-    CUDA_CHECK(cudaGetLastError());
+    launch(gdn_conv_kernel, dim3(static_cast<unsigned>(channels / 128), static_cast<unsigned>(B)), 128, 0, stream,
+           cbf(proj), proj.ne[0], row, B, ci(valid), cbf(weight), l2, static_cast<float*>(out.data), channels);
 }
 
 void dspine2_gdn_read(const Tensor& q, const Tensor* k, const Tensor* v, const Tensor& gates, std::int32_t z_row,
@@ -753,15 +757,15 @@ void dspine2_gdn_read(const Tensor& q, const Tensor* k, const Tensor* v, const T
     }
     const dim3 grid(32, static_cast<unsigned>(B));
     if (state.fp16) {
-        gdn_read_kernel<__half><<<grid, kGdnThreads, 0, stream>>>(
-            cf(q), wy ? cf(*k) : nullptr, wy ? cf(*v) : nullptr, cbf(gates), gates.ne[0], z_row, a_row, b_row,
-            wy ? cf(*a_log) : nullptr, wy ? cf(*dt_bias) : nullptr, static_cast<const __half*>(state.base),
-            state.slot_stride, ci(state.slots), cbf(norm), static_cast<bf16*>(out.data));
+        launch(gdn_read_kernel<__half>, grid, kGdnThreads, 0, stream, cf(q), wy ? cf(*k) : nullptr,
+               wy ? cf(*v) : nullptr, cbf(gates), gates.ne[0], z_row, a_row, b_row, wy ? cf(*a_log) : nullptr,
+               wy ? cf(*dt_bias) : nullptr, static_cast<const __half*>(state.base), state.slot_stride, ci(state.slots),
+               cbf(norm), static_cast<bf16*>(out.data));
     } else {
-        gdn_read_kernel<float><<<grid, kGdnThreads, 0, stream>>>(
-            cf(q), wy ? cf(*k) : nullptr, wy ? cf(*v) : nullptr, cbf(gates), gates.ne[0], z_row, a_row, b_row,
-            wy ? cf(*a_log) : nullptr, wy ? cf(*dt_bias) : nullptr, static_cast<const float*>(state.base),
-            state.slot_stride, ci(state.slots), cbf(norm), static_cast<bf16*>(out.data));
+        launch(gdn_read_kernel<float>, grid, kGdnThreads, 0, stream, cf(q), wy ? cf(*k) : nullptr,
+               wy ? cf(*v) : nullptr, cbf(gates), gates.ne[0], z_row, a_row, b_row, wy ? cf(*a_log) : nullptr,
+               wy ? cf(*dt_bias) : nullptr, static_cast<const float*>(state.base), state.slot_stride, ci(state.slots),
+               cbf(norm), static_cast<bf16*>(out.data));
     }
     CUDA_CHECK(cudaGetLastError());
 }
@@ -789,22 +793,19 @@ void topk_levels(const Tensor& logits, std::int32_t valid, void* scratch, Tensor
     std::int32_t groups = (valid + G - 1) / G;
     auto* planes        = static_cast<unsigned long long*>(scratch);
     unsigned long long* plane[2] = {planes, planes + static_cast<std::size_t>(N) * groups * K};
-    topk_stage1_kernel<K><<<dim3(static_cast<unsigned>(groups), static_cast<unsigned>(N)), 1024, shared, stream>>>(
-        static_cast<const float*>(logits.data), logits.ne[0], valid, plane[0], groups);
-    CUDA_CHECK(cudaGetLastError());
+    launch(topk_stage1_kernel<K>, dim3(static_cast<unsigned>(groups), static_cast<unsigned>(N)), 1024, shared, stream,
+           static_cast<const float*>(logits.data), logits.ne[0], valid, plane[0], groups);
     int from = 0;
     while (groups > 1) {
         const std::int32_t count = groups * K, next = (count + G - 1) / G;
         if (next == 1) { break; }
-        topk_merge_kernel<K, false><<<dim3(static_cast<unsigned>(next), static_cast<unsigned>(N)), 1024, shared, stream>>>(
-            plane[from], count, plane[1 - from], nullptr);
-        CUDA_CHECK(cudaGetLastError());
+        launch(topk_merge_kernel<K, false>, dim3(static_cast<unsigned>(next), static_cast<unsigned>(N)), 1024, shared,
+               stream, plane[from], count, plane[1 - from], nullptr);
         from   = 1 - from;
         groups = next;
     }
-    topk_merge_kernel<K, true><<<dim3(1, static_cast<unsigned>(N)), 1024, shared, stream>>>(
-        plane[from], groups * K, nullptr, static_cast<std::int32_t*>(ids.data));
-    CUDA_CHECK(cudaGetLastError());
+    launch(topk_merge_kernel<K, true>, dim3(1, static_cast<unsigned>(N)), 1024, shared, stream, plane[from], groups * K,
+           nullptr, static_cast<std::int32_t*>(ids.data));
 }
 
 } // namespace
@@ -832,9 +833,8 @@ void dspine2_topk_listed(const Tensor& rows, const Tensor& logits, const Tensor&
              is(logits, DType::FP32, static_cast<std::int64_t>(cap) * N) && is(counts, DType::I32, N) &&
              is(ids, DType::I32, static_cast<std::int64_t>(k) * N),
          op, "rows I32 and logits FP32 [cap, N] (cap <= 256), counts I32 [N], ids I32 [k, N] (k <= cap)");
-    topk_listed_kernel<<<static_cast<unsigned>(N), kListedThreads, 0, stream>>>(ci(rows), cf(logits), ci(counts), cap,
+    launch(topk_listed_kernel, static_cast<unsigned>(N), kListedThreads, 0, stream, ci(rows), cf(logits), ci(counts), cap,
                                                                                  k, static_cast<std::int32_t*>(ids.data));
-    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace infernix::ops

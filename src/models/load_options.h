@@ -62,9 +62,10 @@ struct LoadOptions {
     // Every model: the ablation sidecar applied at runtime (EngineOptions::ablate_sidecar_path), empty for none.
     std::filesystem::path ablate;
     // Qwen4: the artifact's 2-bit screens (--screen-heads), each bound when present for its consumer (an
-    // artifact without them loads as before): the MTP drafter's proposal head (Generation with --spec mtp
-    // --lm-head-draft) and the LM head (Generation with fast paths, where screened-lm-head may be selected; the Qwen4
-    // instance clears it with a KV format where the path is qualified in no configuration).
+    // artifact without them loads as before): the MTP or DSpine2 drafter's proposal head (Generation with
+    // --lm-head-draft; a DFlash2 companion leaves it unbound) and the LM head (Generation with fast paths, where
+    // screened-lm-head may be selected; the Qwen4 instance clears it with a KV format where the path is qualified in
+    // no configuration).
     // screened_lm_head (the fast path asked for as a candidate) needs the LM head's screen: an artifact
     // without it is refused.
     bool proposal_head_screen = false;
@@ -189,7 +190,8 @@ struct LoadOptions {
             // The screens are Qwen4's (a Qwen3.5 Program compares these options with its loaded ones).
             .proposal_head_screen     = architecture == Architecture::Qwen4 &&
                                     options.purpose == EnginePurpose::Generation &&
-                                    options.speculative.backend == SpeculativeBackend::Mtp &&
+                                    (options.speculative.backend == SpeculativeBackend::Mtp ||
+                                     !options.speculative.draft_model.empty()) &&
                                     options.speculative.proposal_head == ProposalHead::Optimized && options.head_screens,
             .lm_head_screen           = architecture == Architecture::Qwen4 &&
                                     options.purpose == EnginePurpose::Generation && options.fast_paths &&

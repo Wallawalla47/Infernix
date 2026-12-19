@@ -1183,9 +1183,9 @@ int test_bridge_write(int B) {
 int test_topk(int K, int valid, int N) {
     const int rows = valid + 13;
     std::vector<float> logits = uniform_f32(static_cast<std::size_t>(rows) * N, 201 + K, -10.0F, 10.0F);
-    // Ties across groups and a column of repeated values.
+    // Ties across groups and, with more than one column, a column of repeated values.
     for (int i = 0; i < rows; i += 97) logits[static_cast<std::size_t>(i)] = 9.5F;
-    for (int i = 0; i < rows; ++i) logits[static_cast<std::size_t>(rows) + i] = static_cast<float>(i % 50);
+    for (int i = 0; i < rows && N > 1; ++i) logits[static_cast<std::size_t>(rows) + i] = static_cast<float>(i % 50);
     DeviceBuffer dl = to_device_f32(logits), dsc(ops::dspine2_topk_scratch_bytes(valid, N, K)), dids(4ULL * K * N);
     Tensor ids(dids.p, DType::I32, {K, N});
     ops::dspine2_topk(Tensor(dl.p, DType::FP32, {rows, N}), valid, K, dsc.p, ids, nullptr);

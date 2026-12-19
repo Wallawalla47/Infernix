@@ -865,12 +865,12 @@ void screened_head_rows(const Tensor& x, const Tensor& bf16_head, const Weight& 
     const std::int32_t hidden = x.ne[0];
     validate_screen(screen, hidden);
     const std::int32_t T = x.ne[1], R = screen.n, cap = policy.rescored;
-    const bool rows_bf16 = bf16_head.data != nullptr;
+    const bool rows_bf16 = bf16_head.data != nullptr, list_only = logits.data == nullptr;
     if (rows_bf16) {
         require(head.qdata == nullptr && bf16_head.dtype == DType::BF16 && bf16_head.is_contiguous() &&
                     bf16_head.ne[0] == hidden && bf16_head.ne[1] == R && bf16_head.ne[2] == 1 && aligned16(bf16_head.data),
                 "a BF16 head must be contiguous, aligned rows [R, K] (a BF16 tensor [K, R]) matching the screen");
-    } else {
+    } else if (!list_only) {
         require(head.qtype == QType::Q8_G32_FP16 && head.layout == QuantLayout::RowSplit && head.n == R &&
                     head.k == hidden && head.padded_shape[1] % 32 == 0 && head.padded_shape[1] >= hidden &&
                     head.qhigh == nullptr && head.qdata != nullptr && head.scales != nullptr && aligned16(head.qdata),
@@ -882,8 +882,9 @@ void screened_head_rows(const Tensor& x, const Tensor& bf16_head, const Weight& 
         return t.data != nullptr && t.dtype == dtype && t.is_contiguous() && t.numel() == elements;
     };
     require(shaped(rows, DType::I32, static_cast<std::int64_t>(cap) * T) && rows.ne[0] == cap &&
-                shaped(logits, DType::FP32, static_cast<std::int64_t>(cap) * T) && shaped(counts, DType::I32, T),
-            "rows I32 and logits FP32 [policy.rescored, T], counts I32 [T]");
+                (list_only || shaped(logits, DType::FP32, static_cast<std::int64_t>(cap) * T)) &&
+                shaped(counts, DType::I32, T),
+            "rows I32 and logits FP32 (or empty) [policy.rescored, T], counts I32 [T]");
     auto scope            = workspace.scope();
     const Scratch scratch = allocate_scratch(workspace, T, cap);
     const int grid        = screen_grid(R / kItemRows);
@@ -898,6 +899,7 @@ void screened_head_rows(const Tensor& x, const Tensor& bf16_head, const Weight& 
                           .counts  = static_cast<std::int32_t*>(counts.data),
                           .ranks   = ranks};
     CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kSelectThreads), 0, stream}, screened_list_kernel, list));
+    if (list_only) { return; }
     const RowsRescoreParams rescore{.x        = static_cast<const bf16*>(x.data),
                                     .head     = rows_bf16 ? bf16_head.data : head.qdata,
                                     .scales   = rows_bf16 ? nullptr : static_cast<const __half*>(head.scales),

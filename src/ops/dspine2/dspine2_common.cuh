@@ -3,6 +3,7 @@
 // Shared device helpers of the DSpine2 Ops (include/infernix/ops/dspine2.h).
 
 #include "core/device.h"
+#include "core/pdl.cuh"
 #include "core/tensor.h"
 #include "infernix/ops/dspine2.h"
 #include "ops/common/warp.cuh"
@@ -15,6 +16,7 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <utility>
 
 namespace infernix::ops::dspine2_detail {
 
@@ -114,6 +116,14 @@ inline void need(bool condition, const char* op, const char* message) {
 
 inline bool is(const Tensor& t, DType dtype, std::int64_t elements) {
     return t.data != nullptr && t.dtype == dtype && t.numel() == elements && t.is_contiguous();
+}
+
+// Every DSpine2 Op kernel calls pdl::enter() before anything but its fixed weights, so in a CUDA Graph each is launched
+// as a programmatic dependent of the kernel before it. An input another kernel writes carries no const __restrict__:
+// the compiler may issue such a load before the wait.
+template <class... Params, class... Args>
+void launch(void (*kernel)(Params...), dim3 grid, dim3 block, std::size_t shared, cudaStream_t stream, Args&&... args) {
+    CUDA_CHECK(pdl::launch_consumer({grid, block, shared, stream}, kernel, std::forward<Args>(args)...));
 }
 
 inline std::int32_t lanes_of(const Tensor& frontiers, const char* op) {

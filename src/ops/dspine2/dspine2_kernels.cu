@@ -28,9 +28,10 @@ __device__ __forceinline__ bf16* ring_cell(const DSpine2Ring& r, int lane, int p
     return plane + (static_cast<std::int64_t>(lane) * r.padded_capacity + slot) * half + offset;
 }
 
-__global__ void store_context_kernel(const bf16* __restrict__ features, const std::int32_t* __restrict__ positions,
-                                     const std::int32_t* __restrict__ counts, const std::int32_t* __restrict__ slots,
+__global__ void store_context_kernel(const bf16* features, const std::int32_t* positions,
+                                     const std::int32_t* counts, const std::int32_t* slots,
                                      DSpine2Ring ring, int width) {
+    pdl::enter();
     const int j = static_cast<int>(blockIdx.x), b = static_cast<int>(blockIdx.y);
     if (j >= counts[b]) return;
     const int position = positions[b * width + j];
@@ -47,10 +48,11 @@ __global__ void store_context_kernel(const bf16* __restrict__ features, const st
 }
 
 // Rows of the feature column (dspine2.h): tap t at t H; hidden at 7 H; index query l at 8 H + l 512.
-__global__ void gather_context_kernel(DSpine2Ring ring, const std::int32_t* __restrict__ frontiers,
-                                      const std::int32_t* __restrict__ slots, bf16* __restrict__ taps6,
+__global__ void gather_context_kernel(DSpine2Ring ring, const std::int32_t* frontiers,
+                                      const std::int32_t* slots, bf16* __restrict__ taps6,
                                       bf16* __restrict__ boundary, std::int32_t* __restrict__ valid,
                                       bf16* __restrict__ index_q, std::int32_t* __restrict__ previous, int lanes) {
+    pdl::enter();
     const int t = static_cast<int>(blockIdx.x), b = static_cast<int>(blockIdx.y); // t: a - 3 + t
     const int a = frontiers[b], position = a - 3 + t, lane = slots[b];
     const bool ok = position >= 0;
@@ -94,6 +96,7 @@ struct NormSegments {
 // One CTA per (column, segment): thread t takes rows [8 t, 8 t + 8) (a segment of at most 2048 rows), its weights
 // read beside its values.
 __global__ void norm_concat_kernel(NormSegments segs) {
+    pdl::enter();
     __shared__ float shared[Threads / 32];
     const int column = static_cast<int>(blockIdx.x), i = static_cast<int>(blockIdx.y), c = static_cast<int>(threadIdx.x);
     const DSpine2NormSegment seg = segs.s[i];
@@ -113,8 +116,9 @@ __global__ void norm_concat_kernel(NormSegments segs) {
     st8(static_cast<bf16*>(segs.out[i].out) + static_cast<std::int64_t>(column) * segs.out[i].stride + 8 * c, v);
 }
 
-__global__ void silu_regroup_kernel(const bf16* __restrict__ x, int rows, int columns, int groups,
+__global__ void silu_regroup_kernel(const bf16* x, int rows, int columns, int groups,
                                     bf16* __restrict__ out) {
+    pdl::enter();
     const std::int64_t total = static_cast<std::int64_t>(rows) * groups * columns;
     for (std::int64_t i = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x; i < total;
          i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
@@ -128,9 +132,10 @@ __global__ void silu_regroup_kernel(const bf16* __restrict__ x, int rows, int co
     }
 }
 
-__global__ void context_kernel(const bf16* __restrict__ taps6, const bf16* __restrict__ base,
+__global__ void context_kernel(const bf16* taps6, const bf16* base,
                                const float* __restrict__ fusion, const bf16* __restrict__ norm, float eps,
                                bf16* __restrict__ out, int lanes) {
+    pdl::enter();
     __shared__ float shared[Threads / 32];
     __shared__ float probs[6];
     const int b = static_cast<int>(blockIdx.x), i = static_cast<int>(blockIdx.y);
@@ -162,10 +167,11 @@ __global__ void context_kernel(const bf16* __restrict__ taps6, const bf16* __res
     }
 }
 
-__global__ void init_block_kernel(const bf16* __restrict__ e, const bf16* __restrict__ mtp, const bf16* __restrict__ tail,
-                                  const bf16* __restrict__ slot_embed, const bf16* __restrict__ ctx0,
+__global__ void init_block_kernel(const bf16* e, const bf16* mtp, const bf16* tail,
+                                  const bf16* __restrict__ slot_embed, const bf16* ctx0,
                                   const bf16* __restrict__ norm, float eps, bf16* __restrict__ h,
                                   bf16* __restrict__ hn, int lanes) {
+    pdl::enter();
     __shared__ float shared[Threads / 32];
     const int b = static_cast<int>(blockIdx.x), s = static_cast<int>(blockIdx.y);
     float sq_e = 0.0F;
@@ -211,9 +217,10 @@ __device__ __forceinline__ float conv_value(const bf16* x, const bf16* coef, con
     return y;
 }
 
-__global__ void conv_prepare_kernel(const bf16* __restrict__ x, const bf16* __restrict__ coef,
-                                    const bf16* __restrict__ base, const bf16* __restrict__ steer,
+__global__ void conv_prepare_kernel(const bf16* x, const bf16* coef,
+                                    const bf16* __restrict__ base, const bf16* steer,
                                     bf16* __restrict__ out, bf16* __restrict__ q, bf16* __restrict__ kv) {
+    pdl::enter();
     const int column = static_cast<int>(blockIdx.x), b = column / S, s = column % S;
     for (int k = 0; k < PerThread; ++k) {
         const int d             = static_cast<int>(threadIdx.x) + k * Threads;
@@ -228,9 +235,10 @@ __global__ void conv_prepare_kernel(const bf16* __restrict__ x, const bf16* __re
     }
 }
 
-__global__ void conv_finish_kernel(const bf16* __restrict__ x, const bf16* __restrict__ coef,
+__global__ void conv_finish_kernel(const bf16* x, const bf16* coef,
                                    const bf16* __restrict__ base, bf16* __restrict__ residual,
                                    const bf16* __restrict__ norm, float eps, bf16* __restrict__ out) {
+    pdl::enter();
     __shared__ float shared[Threads / 32];
     const int column = static_cast<int>(blockIdx.x), b = column / S, s = column % S;
     float v[PerThread];
@@ -256,10 +264,11 @@ __global__ void conv_finish_kernel(const bf16* __restrict__ x, const bf16* __res
 // ---- the QSA reader's query/key preparation and selection ---------------------------------------------------------
 
 // One CTA of 256 threads per (column, head): heads 0..15 queries, 16..17 keys.
-__global__ void qsa_prepare_kernel(const bf16* __restrict__ query, int query_rows, const bf16* __restrict__ key_value,
-                                   const std::int32_t* __restrict__ frontiers, const bf16* __restrict__ q_norm,
+__global__ void qsa_prepare_kernel(const bf16* query, int query_rows, const bf16* key_value,
+                                   const std::int32_t* frontiers, const bf16* __restrict__ q_norm,
                                    const bf16* __restrict__ k_norm, const bf16* __restrict__ q_scale, float eps,
                                    bf16* __restrict__ q_out, bf16* __restrict__ k_out) {
+    pdl::enter();
     __shared__ float shared[Threads / 32];
     __shared__ float values[256];
     const int column = static_cast<int>(blockIdx.x), head = static_cast<int>(blockIdx.y), d = static_cast<int>(threadIdx.x);
@@ -277,7 +286,8 @@ __global__ void qsa_prepare_kernel(const bf16* __restrict__ query, int query_row
         const int i          = d % 32;
         const float inv_freq = 1.0F / powf(1.0e7F, static_cast<float>(2 * i) / 64.0F);
         const float angle    = static_cast<float>(frontiers[b] + s) * inv_freq;
-        const float c = cosf(angle), sn = sinf(angle);
+        float c, sn;
+        sincosf(angle, &sn, &c);
         const float x1 = values[i], x2 = values[i + 32];
         r = d < 32 ? bfr(x1 * c - x2 * sn) : bfr(x2 * c + x1 * sn);
     }
@@ -289,9 +299,10 @@ __global__ void qsa_prepare_kernel(const bf16* __restrict__ query, int query_row
     }
 }
 
-__global__ void qsa_positions_kernel(const std::int32_t* __restrict__ selected, const std::int32_t* __restrict__ counts,
-                                     const std::int32_t* __restrict__ frontiers, std::int32_t* __restrict__ positions,
+__global__ void qsa_positions_kernel(const std::int32_t* selected, const std::int32_t* counts,
+                                     const std::int32_t* frontiers, std::int32_t* __restrict__ positions,
                                      std::int32_t* __restrict__ lengths) {
+    pdl::enter();
     __shared__ int scan[Threads];
     const int b = static_cast<int>(blockIdx.x), t = static_cast<int>(threadIdx.x);
     const int a = frontiers[b];
@@ -336,9 +347,10 @@ __global__ void qsa_positions_kernel(const std::int32_t* __restrict__ selected, 
 
 // ---- the CLSM gate ------------------------------------------------------------------------------------------------
 
-__global__ void clsm_latent_kernel(const bf16* __restrict__ gates, int gate_rows, int h_row, const float* __restrict__ stats,
+__global__ void clsm_latent_kernel(const bf16* gates, int gate_rows, int h_row, const float* stats,
                                    const float* __restrict__ s_down, const float* __restrict__ bias,
                                    bf16* __restrict__ lat) {
+    pdl::enter();
     const int column = static_cast<int>(blockIdx.x), j = static_cast<int>(threadIdx.x); // 128 threads
     float s = 0.0F;
     for (int i = 0; i < 32; ++i) s += stats[static_cast<std::int64_t>(column) * 32 + i] * s_down[j * 32 + i];
@@ -347,8 +359,9 @@ __global__ void clsm_latent_kernel(const bf16* __restrict__ gates, int gate_rows
     lat[static_cast<std::int64_t>(column) * 128 + j] = to_bf(silu(hd + s));
 }
 
-__global__ void clsm_apply_kernel(const bf16* __restrict__ go, const bf16* __restrict__ dyn,
+__global__ void clsm_apply_kernel(const bf16* go, const bf16* dyn,
                                   const float* __restrict__ base_scale, bf16* __restrict__ ao, std::int64_t total) {
+    pdl::enter();
     for (std::int64_t i = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x; i < total;
          i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
         const int d   = static_cast<int>(i % H);
@@ -357,7 +370,8 @@ __global__ void clsm_apply_kernel(const bf16* __restrict__ go, const bf16* __res
     }
 }
 
-__global__ void silu_mul_halves_kernel(const bf16* __restrict__ x, int rows, std::int64_t total, bf16* __restrict__ out) {
+__global__ void silu_mul_halves_kernel(const bf16* x, int rows, std::int64_t total, bf16* __restrict__ out) {
+    pdl::enter();
     for (std::int64_t i = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x; i < total;
          i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
         const int d             = static_cast<int>(i % rows);
@@ -367,8 +381,9 @@ __global__ void silu_mul_halves_kernel(const bf16* __restrict__ x, int rows, std
     }
 }
 
-__global__ void elementwise_add_kernel(const bf16* __restrict__ a, const bf16* __restrict__ b, bf16* __restrict__ x,
+__global__ void elementwise_add_kernel(const bf16* a, const bf16* b, bf16* __restrict__ x,
                                        std::int64_t total) {
+    pdl::enter();
     for (std::int64_t i = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x; i < total;
          i += static_cast<std::int64_t>(gridDim.x) * blockDim.x) {
         x[i] = to_bf(ld(a + i) + ld(b + i));
@@ -377,8 +392,9 @@ __global__ void elementwise_add_kernel(const bf16* __restrict__ a, const bf16* _
 
 // ---- the bridge -----------------------------------------------------------------------------------------------------
 
-__global__ void norm_senders_kernel(const bf16* __restrict__ x, const bf16* __restrict__ w, float eps,
+__global__ void norm_senders_kernel(const bf16* x, const bf16* __restrict__ w, float eps,
                                     bf16* __restrict__ out) {
+    pdl::enter();
     __shared__ float shared[Threads / 32];
     const int j = static_cast<int>(blockIdx.x), b = j / 6, s = j % 6;
     const bf16* src = x + (static_cast<std::int64_t>(b) * S + s) * H;
@@ -395,8 +411,9 @@ __global__ void norm_senders_kernel(const bf16* __restrict__ x, const bf16* __re
     }
 }
 
-__global__ void bridge_clusters_kernel(const bf16* __restrict__ logits, const std::int32_t* __restrict__ ids,
+__global__ void bridge_clusters_kernel(const bf16* logits, const std::int32_t* __restrict__ ids,
                                        const std::int32_t* __restrict__ novel, std::int32_t* __restrict__ out) {
+    pdl::enter();
     __shared__ float best_v[Threads / 32][2];
     __shared__ int best_i[Threads / 32][2];
     __shared__ int top[2];
@@ -443,8 +460,9 @@ __global__ void bridge_clusters_kernel(const bf16* __restrict__ logits, const st
 
 // One warp per id, grid (columns, ceil(M / 8)): lane l takes chunks l + 32 j (j < 8) of the row and of x, the row's
 // loads all issued first; FP32 in chunk order, then the warp's butterfly.
-__global__ void row_dots_kernel(DSpine2TableRows rows, const std::int32_t* __restrict__ ids, std::int64_t stride, int m,
-                                const bf16* __restrict__ x, float* __restrict__ out, std::int64_t out_stride) {
+__global__ void row_dots_kernel(DSpine2TableRows rows, const std::int32_t* ids, std::int64_t stride, int m,
+                                const bf16* x, float* __restrict__ out, std::int64_t out_stride) {
+    pdl::enter();
     constexpr int Chunks = H / 8 / 32;
     const int n = static_cast<int>(blockIdx.x);
     const int warp = static_cast<int>(threadIdx.x) / 32, lane = static_cast<int>(threadIdx.x) % 32;
@@ -469,9 +487,10 @@ __global__ void row_dots_kernel(DSpine2TableRows rows, const std::int32_t* __res
     if (lane == 0) out[static_cast<std::int64_t>(n) * out_stride + i] = id >= 0 ? sum : -CUDART_INF_F;
 }
 
-__global__ void bridge_softmax_kernel(const bf16* __restrict__ core, const float* __restrict__ dynamic,
+__global__ void bridge_softmax_kernel(const bf16* core, const float* dynamic,
                                       const float* __restrict__ raw_inv_temp, int hop, bf16* __restrict__ p_core,
                                       bf16* __restrict__ p_dynamic) {
+    pdl::enter();
     constexpr int Block = 1024;
     __shared__ float shared[Block / 32];
     const int n      = static_cast<int>(blockIdx.x), t = static_cast<int>(threadIdx.x);
@@ -498,8 +517,9 @@ __global__ void bridge_softmax_kernel(const bf16* __restrict__ core, const float
 // thread t takes dimensions [8 t, 8 t + 8) of a row (one 8-byte word of Q8 codes, or 16 bytes of BF16).
 constexpr int kEmbedChunks = 32;
 
-__global__ void bridge_embed_partial_kernel(const bf16* __restrict__ p_dynamic, const std::int32_t* __restrict__ ids,
+__global__ void bridge_embed_partial_kernel(const bf16* p_dynamic, const std::int32_t* ids,
                                             DSpine2TableRows embed, float* __restrict__ partial, int senders) {
+    pdl::enter();
     constexpr int Rows = 512 / kEmbedChunks;
     const int n = static_cast<int>(blockIdx.x), chunk = static_cast<int>(blockIdx.y), t = static_cast<int>(threadIdx.x);
     float acc[8] = {};
@@ -518,8 +538,9 @@ __global__ void bridge_embed_partial_kernel(const bf16* __restrict__ p_dynamic, 
 }
 
 // grid (B, 7, H / 256): thread t is dimension blockIdx.z 256 + t of row s.
-__global__ void bridge_embed_finish_kernel(const bf16* __restrict__ embedded, const bf16* __restrict__ core,
-                                           const float* __restrict__ partial, int senders, bf16* __restrict__ e_in) {
+__global__ void bridge_embed_finish_kernel(const bf16* embedded, const bf16* core,
+                                           const float* partial, int senders, bf16* __restrict__ e_in) {
+    pdl::enter();
     const int b = static_cast<int>(blockIdx.x), s = static_cast<int>(blockIdx.y); // s 0..6
     const int d           = static_cast<int>(blockIdx.z) * Threads + static_cast<int>(threadIdx.x);
     const std::int64_t at = (static_cast<std::int64_t>(b) * S + s) * H + d;
@@ -542,9 +563,10 @@ __global__ void bridge_embed_finish_kernel(const bf16* __restrict__ embedded, co
 
 // One CTA of 64 threads per (lane, head): thread e is spine dimension d = 64 h + e. Every input of the CTA is read
 // before the first barrier.
-__global__ void spine_kernel(const bf16* __restrict__ en_all, const bf16* __restrict__ hn_all,
+__global__ void spine_kernel(const bf16* en_all, const bf16* hn_all,
                              const float* __restrict__ gate_biases, const float* __restrict__ rec_biases, int hop,
                              float* __restrict__ u, bf16* __restrict__ u_mod, bf16* __restrict__ steer_in) {
+    pdl::enter();
     __shared__ float qs[S][64];
     __shared__ float ks[S][64];
     __shared__ float vs[S][64];
@@ -606,9 +628,10 @@ __global__ void spine_kernel(const bf16* __restrict__ en_all, const bf16* __rest
     }
 }
 
-__global__ void bridge_write_kernel(const bf16* __restrict__ wproj, const float* __restrict__ write_scales, int hop,
-                                    const bf16* __restrict__ ctx, std::int64_t ctx_stride, const bf16* __restrict__ norm,
+__global__ void bridge_write_kernel(const bf16* wproj, const float* __restrict__ write_scales, int hop,
+                                    const bf16* ctx, std::int64_t ctx_stride, const bf16* __restrict__ norm,
                                     float eps, bf16* __restrict__ h, bf16* __restrict__ hn) {
+    pdl::enter();
     __shared__ float shared[Threads / 32];
     const int column = static_cast<int>(blockIdx.x), b = column / S;
     const std::int64_t base = static_cast<std::int64_t>(column) * H;
@@ -644,7 +667,8 @@ __global__ void bridge_write_kernel(const bf16* __restrict__ wproj, const float*
 // ---- the tail corrector ---------------------------------------------------------------------------------------------
 
 // A CTA per id, thread t its chunk t (H / 8 = 256 chunks).
-__global__ void gather_rows_kernel(DSpine2TableRows rows, const std::int32_t* __restrict__ ids, bf16* __restrict__ out) {
+__global__ void gather_rows_kernel(DSpine2TableRows rows, const std::int32_t* ids, bf16* __restrict__ out) {
+    pdl::enter();
     const int n = static_cast<int>(blockIdx.x), c = static_cast<int>(threadIdx.x);
     const int id = ids[n];
     float v[8]   = {};
@@ -655,11 +679,12 @@ __global__ void gather_rows_kernel(DSpine2TableRows rows, const std::int32_t* __
 // One CTA per (lane, part): part 0 the innovation's diff norm, 1 its spine norm, 2 the embedding norm, 3 the head norm.
 // Thread t takes rows [8 t, 8 t + 8); the token's rows are read in place (rounded to BF16, as a gathered copy holds
 // them), the norm's weights beside them.
-__global__ void tail_input_kernel(DSpine2TailRows rows, const std::int32_t* __restrict__ tokens,
-                                  const bf16* __restrict__ e_in, const float* __restrict__ u, int step,
+__global__ void tail_input_kernel(DSpine2TailRows rows, const std::int32_t* tokens,
+                                  const bf16* e_in, const float* u, int step,
                                   const bf16* __restrict__ innov_norm, const bf16* __restrict__ spine_norm,
                                   const bf16* __restrict__ embed_norm, const bf16* __restrict__ lm_norm, float eps,
                                   bf16* __restrict__ innov, bf16* __restrict__ gu_in) {
+    pdl::enter();
     __shared__ float shared[Threads / 32];
     const int b = static_cast<int>(blockIdx.x), part = static_cast<int>(blockIdx.y), c = static_cast<int>(threadIdx.x);
     const std::int64_t col = static_cast<std::int64_t>(b) * S + step;
@@ -676,9 +701,11 @@ __global__ void tail_input_kernel(DSpine2TailRows rows, const std::int32_t* __re
 #pragma unroll
             for (int k = 0; k < 8; ++k) x[k] = bfr(uv[k]);
         } else {
-            const bool head        = part == 3;
-            const DSpine2TableRows& t = head ? rows.head : rows.embed;
-            const bool by_lane     = head ? rows.head_by_lane : rows.embed_by_lane;
+            const bool head    = part == 3;
+            const bool by_lane = head ? rows.head_by_lane : rows.embed_by_lane;
+            // By value: a reference to either table would put both on the stack.
+            DSpine2TableRows t = rows.embed;
+            if (head) t = rows.head;
             table_chunk(t, by_lane ? b : tokens[b], c, x);
 #pragma unroll
             for (int k = 0; k < 8; ++k) x[k] = bfr(x[k]);
@@ -703,9 +730,10 @@ __global__ void tail_input_kernel(DSpine2TailRows rows, const std::int32_t* __re
     st8(out + 8 * c, x);
 }
 
-__global__ void add_norm_kernel(const bf16* __restrict__ x, int x_step, const bf16* __restrict__ delta,
+__global__ void add_norm_kernel(const bf16* x, int x_step, const bf16* delta,
                                 const bf16* __restrict__ norm, float eps, bf16* __restrict__ m, bf16* __restrict__ out,
                                 std::int64_t out_stride) {
+    pdl::enter();
     __shared__ float shared[Threads / 32];
     const int b = static_cast<int>(blockIdx.x);
     const std::int64_t xcol = x_step >= 0 ? static_cast<std::int64_t>(b) * S + x_step : b;
@@ -725,8 +753,9 @@ __global__ void add_norm_kernel(const bf16* __restrict__ x, int x_step, const bf
 }
 
 // One CTA of 128 threads per (head, lane).
-__global__ void tail_attention_kernel(const bf16* __restrict__ qkv, int step, float* __restrict__ cache,
+__global__ void tail_attention_kernel(const bf16* qkv, int step, float* __restrict__ cache,
                                       bf16* __restrict__ ao, int lanes) {
+    pdl::enter();
     __shared__ float shared[4];
     __shared__ float scores[S];
     const int h = static_cast<int>(blockIdx.x), b = static_cast<int>(blockIdx.y), d = static_cast<int>(threadIdx.x);
@@ -764,12 +793,13 @@ __global__ void tail_attention_kernel(const bf16* __restrict__ qkv, int step, fl
 // lower candidate index; a NaN score counts as -inf) comes from one pass over the others, and ranks 0..15 are the
 // recorded candidates in order.
 template <int PerLane>
-__global__ void pick_kernel(const float* __restrict__ scores, const std::int32_t* __restrict__ candidates,
-                            int step, int drafts_out, const SamplingConfig* __restrict__ configs,
-                            const std::int32_t* __restrict__ frontiers, std::int32_t* __restrict__ drafts,
+__global__ void pick_kernel(const float* scores, const std::int32_t* candidates,
+                            int step, int drafts_out, const SamplingConfig* configs,
+                            const std::int32_t* frontiers, std::int32_t* __restrict__ drafts,
                             std::int32_t* __restrict__ out_candidates, float* __restrict__ q_out,
                             float* __restrict__ confidence, std::int32_t* __restrict__ current,
                             float* __restrict__ lattice) {
+    pdl::enter();
     constexpr int C = kDSpine2Candidates;
     constexpr int K = 32 * PerLane;
     __shared__ float slot_score[C];
@@ -901,8 +931,9 @@ __global__ void transpose_kernel(const bf16* __restrict__ in, int rows, int cols
     }
 }
 
-__global__ void gather_ids_kernel(const std::int32_t* __restrict__ ids, int m, std::int64_t stride, int columns,
+__global__ void gather_ids_kernel(const std::int32_t* ids, int m, std::int64_t stride, int columns,
                                   std::int32_t* __restrict__ gather, std::int32_t* __restrict__ local) {
+    pdl::enter();
     const int total = m * columns;
     for (int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x); i < total; i += static_cast<int>(gridDim.x * blockDim.x)) {
         const int n = i / m, r = i % m;
@@ -970,9 +1001,8 @@ void dspine2_store_context(const Tensor& features, const Tensor& positions, cons
          op, "positions I32 [W, B], counts and slots I32 [B]");
     need(ring.k != nullptr && ring.v != nullptr && ring.capacity >= 3 && ring.padded_capacity >= ring.capacity, op,
          "the ring is invalid");
-    store_context_kernel<<<dim3(static_cast<unsigned>(W), static_cast<unsigned>(B)), Threads, 0, stream>>>(
-        cbf(features), ci(positions), ci(counts), ci(slots), ring, W);
-    CUDA_CHECK(cudaGetLastError());
+    launch(store_context_kernel, dim3(static_cast<unsigned>(W), static_cast<unsigned>(B)), Threads, 0, stream,
+           cbf(features), ci(positions), ci(counts), ci(slots), ring, W);
 }
 
 void dspine2_gather_context(const DSpine2Ring& ring, const Tensor& frontiers, const Tensor& slots, Tensor& taps6,
@@ -984,9 +1014,8 @@ void dspine2_gather_context(const DSpine2Ring& ring, const Tensor& frontiers, co
              is(index_q, DType::BF16, static_cast<std::int64_t>(kDSpine2QsaLayers) * kDSpine2IndexRows * B) &&
              is(previous, DType::I32, B),
          op, "the outputs do not match the lanes");
-    gather_context_kernel<<<dim3(3, static_cast<unsigned>(B)), Threads, 0, stream>>>(
-        ring, ci(frontiers), ci(slots), mbf(taps6), mbf(boundary), mi(valid), mbf(index_q), mi(previous), B);
-    CUDA_CHECK(cudaGetLastError());
+    launch(gather_context_kernel, dim3(3, static_cast<unsigned>(B)), Threads, 0, stream, ring, ci(frontiers), ci(slots),
+           mbf(taps6), mbf(boundary), mi(valid), mbf(index_q), mi(previous), B);
 }
 
 void dspine2_norm_concat(const DSpine2NormSegment* segments, std::int32_t count, std::int32_t columns, float eps,
@@ -1023,8 +1052,7 @@ void dspine2_norms(const DSpine2NormSegment* segments, const DSpine2NormOutput* 
         s.out[i] = outputs[i];
     }
     s.count = count, s.eps = eps;
-    norm_concat_kernel<<<dim3(static_cast<unsigned>(columns), static_cast<unsigned>(count)), Threads, 0, stream>>>(s);
-    CUDA_CHECK(cudaGetLastError());
+    launch(norm_concat_kernel, dim3(static_cast<unsigned>(columns), static_cast<unsigned>(count)), Threads, 0, stream, s);
 }
 
 void dspine2_silu_regroup(const Tensor& x, std::int32_t groups, Tensor& out, cudaStream_t stream) {
@@ -1033,8 +1061,7 @@ void dspine2_silu_regroup(const Tensor& x, std::int32_t groups, Tensor& out, cud
          "x must be BF16 [G D, N]");
     const std::int32_t rows = x.ne[0] / groups, N = x.ne[1];
     need(is(out, DType::BF16, x.numel()), op, "out must be BF16 [D, N, G]");
-    silu_regroup_kernel<<<grid_for(x.numel()), Threads, 0, stream>>>(cbf(x), rows, N, groups, mbf(out));
-    CUDA_CHECK(cudaGetLastError());
+    launch(silu_regroup_kernel, grid_for(x.numel()), Threads, 0, stream, cbf(x), rows, N, groups, mbf(out));
 }
 
 void dspine2_context(const Tensor& taps6, const Tensor& base, const Tensor& fusion, const Tensor& norm, float eps,
@@ -1044,9 +1071,8 @@ void dspine2_context(const Tensor& taps6, const Tensor& base, const Tensor& fusi
     need(is(taps6, DType::BF16, 6LL * H * B) && is(base, DType::BF16, static_cast<std::int64_t>(H) * B) &&
              is(fusion, DType::FP32, 30) && is(norm, DType::BF16, H) && is(out, DType::BF16, 5LL * H * B),
          op, "taps6 [6H, B], base [H, B], fusion FP32 [5, 6], norm [H], out [H, B, 5]");
-    context_kernel<<<dim3(static_cast<unsigned>(B), 5), Threads, 0, stream>>>(cbf(taps6), cbf(base), cf(fusion),
+    launch(context_kernel, dim3(static_cast<unsigned>(B), 5), Threads, 0, stream, cbf(taps6), cbf(base), cf(fusion),
                                                                             cbf(norm), eps, mbf(out), B);
-    CUDA_CHECK(cudaGetLastError());
 }
 
 void dspine2_init_block(const Tensor& embedded, const Tensor& mtp_delta, const Tensor& tail_delta,
@@ -1059,9 +1085,8 @@ void dspine2_init_block(const Tensor& embedded, const Tensor& mtp_delta, const T
              is(slot_embed, DType::BF16, 6LL * H) && ctx0.dtype == DType::BF16 && ctx0.data != nullptr &&
              is(norm, DType::BF16, H) && is(h, DType::BF16, S * col) && is(hn, DType::BF16, S * col),
          op, "the block's inputs and outputs do not match the lanes");
-    init_block_kernel<<<dim3(static_cast<unsigned>(B), S), Threads, 0, stream>>>(
-        cbf(embedded), cbf(mtp_delta), cbf(tail_delta), cbf(slot_embed), cbf(ctx0), cbf(norm), eps, mbf(h), mbf(hn), B);
-    CUDA_CHECK(cudaGetLastError());
+    launch(init_block_kernel, dim3(static_cast<unsigned>(B), S), Threads, 0, stream, cbf(embedded), cbf(mtp_delta),
+           cbf(tail_delta), cbf(slot_embed), cbf(ctx0), cbf(norm), eps, mbf(h), mbf(hn), B);
 }
 
 void dspine2_conv_prepare(const Tensor& x, const Tensor& coef, const Tensor& base, const Tensor* steer, Tensor& out,
@@ -1073,10 +1098,9 @@ void dspine2_conv_prepare(const Tensor& x, const Tensor& coef, const Tensor& bas
              out.data != nullptr && out.numel() >= static_cast<std::int64_t>(H) * R,
          op, "x [H, 7B], coef [512, 7B], base [2, 2, H], out [H, >= 7B]");
     need((steer == nullptr) == (q == nullptr) && (q == nullptr) == (kv == nullptr), op, "steer, q and kv go together");
-    conv_prepare_kernel<<<static_cast<unsigned>(R), Threads, 0, stream>>>(
-        cbf(x), cbf(coef), cbf(base), steer != nullptr ? cbf(*steer) : nullptr, mbf(out),
-        q != nullptr ? mbf(*q) : nullptr, kv != nullptr ? mbf(*kv) : nullptr);
-    CUDA_CHECK(cudaGetLastError());
+    launch(conv_prepare_kernel, static_cast<unsigned>(R), Threads, 0, stream, cbf(x), cbf(coef), cbf(base),
+           steer != nullptr ? cbf(*steer) : nullptr, mbf(out), q != nullptr ? mbf(*q) : nullptr,
+           kv != nullptr ? mbf(*kv) : nullptr);
 }
 
 void dspine2_conv_finish(const Tensor& x, const Tensor& coef, const Tensor& base, Tensor& residual, const Tensor* norm,
@@ -1087,10 +1111,8 @@ void dspine2_conv_finish(const Tensor& x, const Tensor& coef, const Tensor& base
              is(base, DType::BF16, 4LL * H) && is(residual, DType::BF16, static_cast<std::int64_t>(H) * R) &&
              (norm == nullptr) == (out == nullptr),
          op, "x and residual [H, 7B], coef [512, 7B], base [2, 2, H]; norm and out together");
-    conv_finish_kernel<<<static_cast<unsigned>(R), Threads, 0, stream>>>(
-        cbf(x), cbf(coef), cbf(base), mbf(residual), norm != nullptr ? cbf(*norm) : nullptr, eps,
-        out != nullptr ? mbf(*out) : nullptr);
-    CUDA_CHECK(cudaGetLastError());
+    launch(conv_finish_kernel, static_cast<unsigned>(R), Threads, 0, stream, cbf(x), cbf(coef), cbf(base),
+           mbf(residual), norm != nullptr ? cbf(*norm) : nullptr, eps, out != nullptr ? mbf(*out) : nullptr);
 }
 
 void dspine2_qsa_prepare(const Tensor& query, const Tensor& key_value, const Tensor& frontiers, const Tensor& q_norm,
@@ -1102,10 +1124,8 @@ void dspine2_qsa_prepare(const Tensor& query, const Tensor& key_value, const Ten
              is(key_value, DType::BF16, 1024LL * R) && is(q_norm, DType::BF16, 256) && is(k_norm, DType::BF16, 256) &&
              is(q_scale, DType::BF16, 4096) && is(q_out, DType::BF16, 4096LL * R) && is(k_out, DType::BF16, 512LL * R),
          op, "query [>= 8192, 7B], key_value [1024, 7B], q_out [256, 16, 7B], k_out [256, 2, 7B]");
-    qsa_prepare_kernel<<<dim3(static_cast<unsigned>(R), 18), Threads, 0, stream>>>(
-        cbf(query), query.ne[0], cbf(key_value), ci(frontiers), cbf(q_norm), cbf(k_norm), cbf(q_scale), eps, mbf(q_out),
-        mbf(k_out));
-    CUDA_CHECK(cudaGetLastError());
+    launch(qsa_prepare_kernel, dim3(static_cast<unsigned>(R), 18), Threads, 0, stream, cbf(query), query.ne[0],
+           cbf(key_value), ci(frontiers), cbf(q_norm), cbf(k_norm), cbf(q_scale), eps, mbf(q_out), mbf(k_out));
 }
 
 void dspine2_qsa_positions(const Tensor& selected, const Tensor& counts, const Tensor& frontiers, Tensor& positions,
@@ -1115,9 +1135,8 @@ void dspine2_qsa_positions(const Tensor& selected, const Tensor& counts, const T
     need(is(selected, DType::I32, 512LL * B) && is(counts, DType::I32, B) &&
              is(positions, DType::I32, static_cast<std::int64_t>(kDSpine2Selected) * B) && is(lengths, DType::I32, B),
          op, "selected I32 [512, B], counts [B], positions [2048, B], lengths [B]");
-    qsa_positions_kernel<<<static_cast<unsigned>(B), Threads, 0, stream>>>(ci(selected), ci(counts), ci(frontiers),
+    launch(qsa_positions_kernel, static_cast<unsigned>(B), Threads, 0, stream, ci(selected), ci(counts), ci(frontiers),
                                                                            mi(positions), mi(lengths));
-    CUDA_CHECK(cudaGetLastError());
 }
 
 void dspine2_clsm_latent(const Tensor& gates, std::int32_t h_row, const Tensor& stats, const Tensor& s_down,
@@ -1128,9 +1147,8 @@ void dspine2_clsm_latent(const Tensor& gates, std::int32_t h_row, const Tensor& 
              h_row >= 0 && h_row + 128 <= gates.ne[0] && is(s_down, DType::FP32, 128 * 32) && is(bias, DType::FP32, 128) &&
              is(lat, DType::BF16, 128LL * R),
          op, "gates [P, >= 7B], stats FP32 [32, 7B], s_down FP32 [128, 32], bias [128], lat [128, 7B]");
-    clsm_latent_kernel<<<static_cast<unsigned>(R), 128, 0, stream>>>(cbf(gates), gates.ne[0], h_row, cf(stats), cf(s_down),
+    launch(clsm_latent_kernel, static_cast<unsigned>(R), 128, 0, stream, cbf(gates), gates.ne[0], h_row, cf(stats), cf(s_down),
                                                                       cf(bias), mbf(lat));
-    CUDA_CHECK(cudaGetLastError());
 }
 
 void dspine2_clsm_apply(const Tensor& go, const Tensor& dyn, const Tensor& base_scale, Tensor& ao, cudaStream_t stream) {
@@ -1138,8 +1156,7 @@ void dspine2_clsm_apply(const Tensor& go, const Tensor& dyn, const Tensor& base_
     need(ao.ne[0] == H && is(go, DType::BF16, ao.numel()) && is(dyn, DType::BF16, ao.numel()) &&
              is(base_scale, DType::FP32, H) && is(ao, DType::BF16, ao.numel()),
          op, "go, dyn and ao BF16 [H, 7B], base_scale FP32 [H]");
-    clsm_apply_kernel<<<grid_for(ao.numel()), Threads, 0, stream>>>(cbf(go), cbf(dyn), cf(base_scale), mbf(ao), ao.numel());
-    CUDA_CHECK(cudaGetLastError());
+    launch(clsm_apply_kernel, grid_for(ao.numel()), Threads, 0, stream, cbf(go), cbf(dyn), cf(base_scale), mbf(ao), ao.numel());
 }
 
 void dspine2_silu_mul_halves(const Tensor& x, Tensor& out, cudaStream_t stream) {
@@ -1147,15 +1164,13 @@ void dspine2_silu_mul_halves(const Tensor& x, Tensor& out, cudaStream_t stream) 
     need(x.dtype == DType::BF16 && x.is_contiguous() && x.ne[0] % 2 == 0 && x.ne[2] == 1, op, "x must be BF16 [2D, N]");
     const std::int32_t rows = x.ne[0] / 2;
     need(is(out, DType::BF16, static_cast<std::int64_t>(rows) * x.ne[1]), op, "out must be BF16 [D, N]");
-    silu_mul_halves_kernel<<<grid_for(out.numel()), Threads, 0, stream>>>(cbf(x), rows, out.numel(), mbf(out));
-    CUDA_CHECK(cudaGetLastError());
+    launch(silu_mul_halves_kernel, grid_for(out.numel()), Threads, 0, stream, cbf(x), rows, out.numel(), mbf(out));
 }
 
 void dspine2_add(const Tensor& a, const Tensor& b, Tensor& x, cudaStream_t stream) {
     need(is(a, DType::BF16, x.numel()) && is(b, DType::BF16, x.numel()) && is(x, DType::BF16, x.numel()), "dspine2_add",
          "a, b and x must be same-sized BF16");
-    elementwise_add_kernel<<<grid_for(x.numel()), Threads, 0, stream>>>(cbf(a), cbf(b), mbf(x), x.numel());
-    CUDA_CHECK(cudaGetLastError());
+    launch(elementwise_add_kernel, grid_for(x.numel()), Threads, 0, stream, cbf(a), cbf(b), mbf(x), x.numel());
 }
 
 void dspine2_norm_senders(const Tensor& x, const Tensor& weight, float eps, Tensor& out, cudaStream_t stream) {
@@ -1164,8 +1179,7 @@ void dspine2_norm_senders(const Tensor& x, const Tensor& weight, float eps, Tens
     need(R % S == 0 && is(x, DType::BF16, static_cast<std::int64_t>(H) * R) && is(weight, DType::BF16, H) &&
              is(out, DType::BF16, static_cast<std::int64_t>(H) * (R / S) * 6),
          op, "x [H, 7B], out [H, 6B]");
-    norm_senders_kernel<<<static_cast<unsigned>(R / S * 6), Threads, 0, stream>>>(cbf(x), cbf(weight), eps, mbf(out));
-    CUDA_CHECK(cudaGetLastError());
+    launch(norm_senders_kernel, static_cast<unsigned>(R / S * 6), Threads, 0, stream, cbf(x), cbf(weight), eps, mbf(out));
 }
 
 void dspine2_bridge_clusters(const Tensor& router_logits, const Tensor& cluster_ids, const Tensor& cluster_novel,
@@ -1175,9 +1189,8 @@ void dspine2_bridge_clusters(const Tensor& router_logits, const Tensor& cluster_
     need(is(router_logits, DType::BF16, 1024LL * N) && is(cluster_ids, DType::I32, 1024 * 256) &&
              is(cluster_novel, DType::I32, 1024 * 256) && is(dynamic_ids, DType::I32, 512LL * N),
          op, "router logits BF16 [1024, N], cluster tables I32 [1024, 256], out I32 [512, N]");
-    bridge_clusters_kernel<<<static_cast<unsigned>(N), Threads, 0, stream>>>(cbf(router_logits), ci(cluster_ids),
+    launch(bridge_clusters_kernel, static_cast<unsigned>(N), Threads, 0, stream, cbf(router_logits), ci(cluster_ids),
                                                                              ci(cluster_novel), mi(dynamic_ids));
-    CUDA_CHECK(cudaGetLastError());
 }
 
 void dspine2_row_dots(const DSpine2TableRows& rows, const Tensor& ids, std::int32_t m, std::int64_t ids_stride,
@@ -1189,9 +1202,8 @@ void dspine2_row_dots(const DSpine2TableRows& rows, const Tensor& ids, std::int3
              ids.dtype == DType::I32 && ids.data != nullptr && out.dtype == DType::FP32 && out.data != nullptr &&
              ids_stride >= m && out_stride >= m,
          op, "ids I32 [M, N] and out FP32 [M, N] at their column strides, x BF16 [H, N]");
-    row_dots_kernel<<<dim3(static_cast<unsigned>(N), static_cast<unsigned>((m + 7) / 8)), Threads, 0, stream>>>(
-        rows, ci(ids), ids_stride, m, cbf(x), mf(out), out_stride);
-    CUDA_CHECK(cudaGetLastError());
+    launch(row_dots_kernel, dim3(static_cast<unsigned>(N), static_cast<unsigned>((m + 7) / 8)), Threads, 0, stream,
+           rows, ci(ids), ids_stride, m, cbf(x), mf(out), out_stride);
 }
 
 void dspine2_bridge_softmax(const Tensor& core_logits, const Tensor& dynamic_logits, const Tensor& raw_inv_temp,
@@ -1202,9 +1214,8 @@ void dspine2_bridge_softmax(const Tensor& core_logits, const Tensor& dynamic_log
              is(raw_inv_temp, DType::FP32, 4) && is(p_core, DType::BF16, 8192LL * N) &&
              is(p_dynamic, DType::BF16, 512LL * N),
          op, "core BF16 [8192, N], dynamic FP32 [512, N], raw_inv_temp FP32 [4]");
-    bridge_softmax_kernel<<<static_cast<unsigned>(N), 1024, 0, stream>>>(cbf(core_logits), cf(dynamic_logits),
+    launch(bridge_softmax_kernel, static_cast<unsigned>(N), 1024, 0, stream, cbf(core_logits), cf(dynamic_logits),
                                                                         cf(raw_inv_temp), hop, mbf(p_core), mbf(p_dynamic));
-    CUDA_CHECK(cudaGetLastError());
 }
 
 std::size_t dspine2_bridge_embed_scratch_bytes(std::int32_t lanes) {
@@ -1221,13 +1232,11 @@ void dspine2_bridge_embed(const Tensor& embedded, const Tensor& core, const Tens
          op, "embedded [H, B], core [H, 6B], p_dynamic and ids [512, 6B], e_in [H, 7B]");
     auto* partial = static_cast<float*>(scratch);
     need(embed.row_pad % 32 == 0, op, "the embedding's rows must be padded to 32 values");
-    bridge_embed_partial_kernel<<<dim3(static_cast<unsigned>(N), kEmbedChunks), Threads, 0, stream>>>(cbf(p_dynamic),
+    launch(bridge_embed_partial_kernel, dim3(static_cast<unsigned>(N), kEmbedChunks), Threads, 0, stream, cbf(p_dynamic),
                                                                                             ci(dynamic_ids), embed,
                                                                                             partial, N);
-    CUDA_CHECK(cudaGetLastError());
-    bridge_embed_finish_kernel<<<dim3(static_cast<unsigned>(B), S, H / Threads), Threads, 0, stream>>>(
-        cbf(embedded), cbf(core), partial, N, mbf(e_in));
-    CUDA_CHECK(cudaGetLastError());
+    launch(bridge_embed_finish_kernel, dim3(static_cast<unsigned>(B), S, H / Threads), Threads, 0, stream,
+           cbf(embedded), cbf(core), partial, N, mbf(e_in));
 }
 
 void dspine2_spine(const Tensor& en_all, const Tensor& hn_all, const Tensor& gate_biases, const Tensor& rec_biases,
@@ -1238,10 +1247,9 @@ void dspine2_spine(const Tensor& en_all, const Tensor& hn_all, const Tensor& gat
              is(gate_biases, DType::FP32, 4 * 512) && is(rec_biases, DType::FP32, 3 * 512) &&
              is(u, DType::FP32, 512LL * R) && is(u_mod, DType::BF16, 512LL * R) && is(steer_in, DType::BF16, 1024LL * R),
          op, "en_all [2560, 7B], hn_all [1536, 7B], u FP32 [512, 7B], u_mod [512, 7B], steer_in [1024, 7B]");
-    spine_kernel<<<dim3(static_cast<unsigned>(R / S), 8), 64, 0, stream>>>(cbf(en_all), cbf(hn_all), cf(gate_biases),
+    launch(spine_kernel, dim3(static_cast<unsigned>(R / S), 8), 64, 0, stream, cbf(en_all), cbf(hn_all), cf(gate_biases),
                                                                            cf(rec_biases), hop, mf(u), mbf(u_mod),
                                                                            mbf(steer_in));
-    CUDA_CHECK(cudaGetLastError());
 }
 
 void dspine2_bridge_write(const Tensor& wproj, const Tensor& write_scales, std::int32_t hop, const Tensor& ctx,
@@ -1254,9 +1262,8 @@ void dspine2_bridge_write(const Tensor& wproj, const Tensor& write_scales, std::
              is(norm, DType::BF16, H) && is(h, DType::BF16, static_cast<std::int64_t>(H) * R) &&
              is(hn, DType::BF16, static_cast<std::int64_t>(H) * R),
          op, "wproj, h, hn [H, 7B], ctx [H, B] at its stride");
-    bridge_write_kernel<<<static_cast<unsigned>(R), Threads, 0, stream>>>(cbf(wproj), cf(write_scales), hop, cbf(ctx),
+    launch(bridge_write_kernel, static_cast<unsigned>(R), Threads, 0, stream, cbf(wproj), cf(write_scales), hop, cbf(ctx),
                                                                           ctx_stride, cbf(norm), eps, mbf(h), mbf(hn));
-    CUDA_CHECK(cudaGetLastError());
 }
 
 void dspine2_gather_ids(const Tensor& ids, std::int32_t m, std::int64_t ids_stride, std::int32_t columns,
@@ -1265,16 +1272,14 @@ void dspine2_gather_ids(const Tensor& ids, std::int32_t m, std::int64_t ids_stri
     need(m >= 1 && columns >= 1 && ids_stride >= m && ids.dtype == DType::I32 && ids.data != nullptr &&
              is(gather, DType::I32, total) && is(local, DType::I32, total),
          "dspine2_gather_ids", "ids I32 [M, N] at its column stride, gather and local I32 [M N]");
-    gather_ids_kernel<<<grid_for(total), Threads, 0, stream>>>(ci(ids), m, ids_stride, columns, mi(gather), mi(local));
-    CUDA_CHECK(cudaGetLastError());
+    launch(gather_ids_kernel, grid_for(total), Threads, 0, stream, ci(ids), m, ids_stride, columns, mi(gather), mi(local));
 }
 
 void dspine2_gather_rows(const DSpine2TableRows& rows, const Tensor& ids, Tensor& out, cudaStream_t stream) {
     const auto N = static_cast<std::int32_t>(ids.numel());
     need(rows.values != nullptr && ids.dtype == DType::I32 && N >= 1 && is(out, DType::BF16, static_cast<std::int64_t>(H) * N),
          "dspine2_gather_rows", "ids I32 [N], out BF16 [H, N]");
-    gather_rows_kernel<<<static_cast<unsigned>(N), Threads, 0, stream>>>(rows, ci(ids), mbf(out));
-    CUDA_CHECK(cudaGetLastError());
+    launch(gather_rows_kernel, static_cast<unsigned>(N), Threads, 0, stream, rows, ci(ids), mbf(out));
 }
 
 void dspine2_tail_input(const DSpine2TailRows& rows, const Tensor& tokens, const Tensor& e_in, const Tensor& u,
@@ -1294,10 +1299,8 @@ void dspine2_tail_input(const DSpine2TailRows& rows, const Tensor& tokens, const
              is(innov_norm, DType::BF16, H) && is(spine_norm, DType::BF16, 512) && is(embed_norm, DType::BF16, H) &&
              is(lm_norm, DType::BF16, H) && is(innov, DType::BF16, 2560LL * B) && is(gu_in, DType::BF16, 3 * col),
          op, "the step's inputs and outputs do not match the lanes");
-    tail_input_kernel<<<dim3(static_cast<unsigned>(B), 4), Threads, 0, stream>>>(
-        rows, ci(tokens), cbf(e_in), cf(u), step, cbf(innov_norm), cbf(spine_norm), cbf(embed_norm), cbf(lm_norm), eps,
-        mbf(innov), mbf(gu_in));
-    CUDA_CHECK(cudaGetLastError());
+    launch(tail_input_kernel, dim3(static_cast<unsigned>(B), 4), Threads, 0, stream, rows, ci(tokens), cbf(e_in), cf(u),
+           step, cbf(innov_norm), cbf(spine_norm), cbf(embed_norm), cbf(lm_norm), eps, mbf(innov), mbf(gu_in));
 }
 
 void dspine2_add_norm(const Tensor& x, std::int32_t x_step, const Tensor& delta, const Tensor& norm, float eps,
@@ -1309,9 +1312,8 @@ void dspine2_add_norm(const Tensor& x, std::int32_t x_step, const Tensor& delta,
              is(x, DType::BF16, x_step >= 0 ? S * col : col) && x_step < S && out.dtype == DType::BF16 &&
              out_stride >= H && out.numel() >= (B - 1) * out_stride + H,
          op, "x [H, 7B] or [H, B], delta and m [H, B], out [H, B] at its stride");
-    add_norm_kernel<<<static_cast<unsigned>(B), Threads, 0, stream>>>(cbf(x), x_step, cbf(delta), cbf(norm), eps, mbf(m),
+    launch(add_norm_kernel, static_cast<unsigned>(B), Threads, 0, stream, cbf(x), x_step, cbf(delta), cbf(norm), eps, mbf(m),
                                                                       mbf(out), out_stride);
-    CUDA_CHECK(cudaGetLastError());
 }
 
 void dspine2_tail_attention(const Tensor& qkv, std::int32_t step, Tensor& cache, Tensor& ao, cudaStream_t stream) {
@@ -1320,8 +1322,7 @@ void dspine2_tail_attention(const Tensor& qkv, std::int32_t step, Tensor& cache,
     need(step >= 0 && step < S && is(qkv, DType::BF16, 3LL * H * B) && is(cache, DType::FP32, 2LL * H * S * B) &&
              is(ao, DType::BF16, static_cast<std::int64_t>(H) * B),
          op, "qkv [3H, B], cache FP32 [2, H, 7, B], ao [H, B]");
-    tail_attention_kernel<<<dim3(16, static_cast<unsigned>(B)), 128, 0, stream>>>(cbf(qkv), step, mf(cache), mbf(ao), B);
-    CUDA_CHECK(cudaGetLastError());
+    launch(tail_attention_kernel, dim3(16, static_cast<unsigned>(B)), 128, 0, stream, cbf(qkv), step, mf(cache), mbf(ao), B);
 }
 
 void dspine2_pick(const Tensor& scores, const Tensor& candidates, std::int32_t step, std::int32_t drafts_out,
@@ -1339,11 +1340,10 @@ void dspine2_pick(const Tensor& scores, const Tensor& candidates, std::int32_t s
              (lattice == nullptr || is(*lattice, DType::FP32, static_cast<std::int64_t>(C) * drafts_out * B)),
          op, "scores FP32 [K, B], candidates I32 [K, 7B], drafts [K_out, B], 16-candidate planes [16, K_out, B]");
     const auto kernel = K == 64 ? pick_kernel<2> : pick_kernel<4>;
-    kernel<<<static_cast<unsigned>(B), 32, 0, stream>>>(cf(scores), ci(candidates), step, drafts_out, configs,
+    launch(kernel, static_cast<unsigned>(B), 32, 0, stream, cf(scores), ci(candidates), step, drafts_out, configs,
                                                         ci(frontiers), mi(drafts), mi(out_candidates), mf(q),
                                                         confidence != nullptr ? mf(*confidence) : nullptr, mi(current),
                                                         lattice != nullptr ? mf(*lattice) : nullptr);
-    CUDA_CHECK(cudaGetLastError());
 }
 
 void dspine2_transpose(const Tensor& in, Tensor& out, cudaStream_t stream) {

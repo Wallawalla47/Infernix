@@ -300,6 +300,25 @@ void dspine2_pick(const Tensor& scores, const Tensor& candidates, std::int32_t s
                   const SamplingConfig* configs, const Tensor& frontiers, Tensor& drafts, Tensor& out_candidates,
                   Tensor& q, Tensor* confidence, Tensor& current, cudaStream_t stream, Tensor* lattice = nullptr);
 
+/// A projection and the elementwise step after it, in the projection's launch. With y = bf16(W x) (ops::linear under
+/// A16Only), row r of column n:
+///   Silu:   out[d, n, g] = bf16(silu(y[g D + d, n])) over `groups` groups of D rows (dspine2_silu_regroup);
+///   Add:    out = bf16(a + y) (dspine2_add);
+///   Clsm:   out = bf16(out + bf16(a (base_scale + 0.5 tanh(y)))) in place (dspine2_clsm_apply, a its gated values);
+///   SwiGlu: out[d, n] = bf16(silu(y[d, n]) y[D + d, n]) over W's 2 D rows (dspine2_silu_mul_halves).
+/// Bit for bit ops::linear followed by that Op. dspine2_linear_fused says whether a weight, width and finish have a
+/// fused route (the drafter's Q8 and NVFP4 shapes at one to eight lanes; weights' data is not read); dspine2_linear
+/// throws without one. x BF16 [K, N], 16-byte aligned; out must not alias x or a. No workspace.
+struct DSpine2Finish {
+    enum class Kind : std::uint8_t { Silu, Add, Clsm, SwiGlu };
+    Kind kind;
+    const Tensor* a          = nullptr; // Add: the addend; Clsm: the gated values (BF16, the projection's shape)
+    const Tensor* base_scale = nullptr; // Clsm: FP32 [rows]
+    std::int32_t groups      = 1;       // Silu
+};
+[[nodiscard]] bool dspine2_linear_fused(const Weight& w, std::int32_t columns, DSpine2Finish::Kind kind) noexcept;
+void dspine2_linear(const Tensor& x, const Weight& w, const DSpine2Finish& finish, Tensor& out, cudaStream_t stream);
+
 /// x = bf16(a + b) elementwise (same-shaped BF16).
 void dspine2_add(const Tensor& a, const Tensor& b, Tensor& x, cudaStream_t stream);
 
