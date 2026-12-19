@@ -105,7 +105,7 @@ void wide_test(const char* path, const char* corpus, bool draft, Mistral5Weights
     std::vector<std::uint32_t> reference[2];
     std::vector<TokenId> generated;
     for (const auto width : {4096U, 8192U, 16384U}) {
-        opts.prefill_chunk = width;
+        opts.prefill_chunk = width == 16384 ? 0 : width; // the widest is the automatic choice
         opts.vram_headroom_bytes.reset();
         const auto natural = Engine::plan(opts);
         if (!natural.fits || fixed(natural) > fixed(widest)) { throw std::runtime_error("wide fixed bytes"); }

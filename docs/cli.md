@@ -31,14 +31,14 @@ The full embedding and expert banks use about 46.12 GiB of page-locked
 system memory plus staging and the RAM reserve. See [perplexity](perplexity.md)
 for offline scoring.
 
-With served or Q8 weights, INT8 KV, a context of at least 4,096 tokens and
-one lane, plain generation and one-token MTP try a 4,096-token prefill
-chunk. The planner steps down when the workspace would crowd out the
-KV pool and expert cache. Other configurations use up to 128 tokens by
-default. Set `--prefill-chunk` to override the selection, up to 4,096.
-Single-lane generation with served or Q8 weights and INT8 KV can also request
-up to 16,384. Larger chunks increase workspace and may reduce the
-expert cache.
+With served or Q8 weights and a context of at least 4,096 tokens,
+generation uses a 4,096-token prefill chunk with INT8 or BF16 KV, and
+with one lane and INT8 KV up to 16,384 tokens (at most the context).
+The planner steps down when the workspace would crowd out the KV pool
+and expert cache. Other configurations use up to 128 tokens by default.
+Set `--prefill-chunk` to override the selection, up to 4,096, or up to
+16,384 for one lane with INT8 KV. Larger chunks increase workspace and
+may reduce the expert cache.
 
 The startup log reports how many BF16 parameters were converted to Q8 with
 an FP16 scale per 32 values, and how many to MXFP8 with checkpoint scales.

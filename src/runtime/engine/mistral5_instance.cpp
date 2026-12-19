@@ -429,7 +429,11 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         if (o.purpose == EnginePurpose::Generation && !o.lossless && o.max_context >= 4096 &&
             (o.mistral5_weights == Mistral5Weights::Default || o.mistral5_weights == Mistral5Weights::Served) &&
             (o.kv_cache == KvCacheStorage::Int8Group64 || o.kv_cache == KvCacheStorage::BFloat16)) {
-            for (const auto size : {4096U, 2048U, 1024U, 512U}) {
+            // One INT8 lane may take a whole 16K prompt at once. Beside
+            // other lanes that call would hold their decode too long.
+            const bool widest = o.max_concurrency == 1 && o.kv_cache == KvCacheStorage::Int8Group64;
+            for (const auto size : {16384U, 8192U, 4096U, 2048U, 1024U, 512U}) {
+                if (size > o.max_context || (size > 4096 && !widest)) { continue; }
                 o.prefill_chunk = size;
                 const auto wide = m::plan_program(geometry, o, minimum);
                 if (wide.bytes + Cache::table_bytes(shape, wide.columns()) + Cache::kChunkBytes < budget) { break; }

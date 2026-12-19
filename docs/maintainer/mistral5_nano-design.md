@@ -6703,6 +6703,45 @@ the code before it the cases fail (an unregistered profile).
     converter and container tests.
   - Accepted for quality. It is not a speed change.
 
+- **Built (2026-12-19, Claude)** — Automatic prompt chunk up to 16384
+  for one INT8 lane, and 48 MiB of next-layer cache warming.
+  `src/runtime/engine/mistral5_instance.cpp`,
+  `src/models/mistral5/program/experts.cpp`. RTX 5090, K3, INT8 KV,
+  32K context, two processes a side in both orders, three repeats
+  each. Same tokens and accepted drafts in every comparison.
+  - **Chunk.** 16,384 prompt tokens plus 128, MXFP8 weights. Total
+    6.69/6.72 s at 4096, 5.36/5.38 s at 8192, **4.65/4.66 s** at 16384
+    (−30%). TTFT 6.13 → 4.15 s. The wider plan costs 216 MiB, 72 expert
+    frames. On short prompts (Q8 weights) conv −.6% / −1.7% total and
+    struct **+1.9% / +.8%**, with struct's TTFT **+5%**.
+  - Several lanes stay at 4096 so that one prompt call does not hold
+    the other lanes' decode for seconds. Scheduling with a 16K call
+    was not measured. Calls of 4096 and 8192 tokens and the automatic
+    one give the same logits and successors (`prefill` wide test), and
+    the pressure test still steps down.
+  - **Warming.** While an expert merge waits for the CPU, the GPU reads
+    the next layer's router, down projection and first mixer matrix
+    into L2. No arithmetic changes. Total against none, MXFP8 weights,
+    conv 8 MiB −.9% / −2.3%, 24 MiB −3.4% / −2.3%, 48 MiB −3.4% /
+    −1.9%. Struct +.8% / −.7%, +.7% / −1.2%, −.5% / −.9%. Q8 weights,
+    48 MiB, prose −3.1% / −3.4%, zh −1.3% / −.7%. 48 MiB was lower in
+    23 of 24 repeats. Switch `INFERNIX_TMP_MISTRAL5_L2_MIB` removed.
+
+- **Rejected (2026-12-19, Claude)** — §26 trial 3, a cap on the
+  background expert copies a decode round may start over all banks,
+  banks taking turns. Today's rule is one a bank. Total time with 0, 1
+  and 2 copies a round, code +9.7/+8.8%, +8.7/+6.5%, +6.6/+5.5%, struct
+  +10.7/+11.8%, +4.2/+6.0%, +2.0/+2.3%. Decode was slower in 34 of 36
+  repeats. The copies overlap other work and pay back within the
+  answer. Code not kept.
+  - The other direction is rejected too. 2, 4 and 10 copies a bank and
+    round instead of one, total time, conv −4.2/−3.9%, −4.3/−5.7%,
+    −5.5/−6.3%, code +2.0/+3.4%, +.9/+4.2%, +2.5/+4.1%, struct
+    +5.9/+6.7%, +7.1/+9.2%, +8.1/+8.9%. Decode gains in 40 of 54
+    repeats, but struct's next prompt waits 34 to 59% longer for its
+    first token. Probably the extra copies evict experts the prompt
+    uses (not traced).
+
 ## 10. Census (provisional, decode T = 1 unless noted) and per-op targets
 
 Floors are L1's model at the default 8-bit load. Targets are the better of the floor and the nearest kernel's measured
