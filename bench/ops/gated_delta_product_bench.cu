@@ -6,6 +6,7 @@
 // reads gdp_gating's.
 #include "infernix/ops/gated_delta_product.h"
 #include "infernix_bench_common.h"
+#include "ops/linear_attention/gated_delta_net/product.cuh"
 
 #include <cmath>
 #include <cstdio>
@@ -69,6 +70,20 @@ struct Fixture {
         return std::size_t{kKey} * kValue * kHeads * sequences;
     }
 
+    template <int Rows>
+    void tile(cudaStream_t stream) {
+        namespace gd = ops::detail::gated_delta_net;
+        const gd::GdpDirectAccess access{
+            {static_cast<const __nv_bfloat16*>(q.p), static_cast<const __nv_bfloat16*>(k.p),
+             static_cast<const __nv_bfloat16*>(v.p), static_cast<__nv_bfloat16*>(out.p),
+             gd::head_map::of(kHeads, kHeads)},
+            {static_cast<const float*>(g.p), static_cast<const float*>(beta.p)},
+            static_cast<const float*>(state.p), static_cast<float*>(state.p), 1.0F / std::sqrt(128.0F)};
+        const dim3 grid(kHeads, 1, kValue / (gd::kNumWarps * Rows));
+        const dim3 block(32, gd::kNumWarps, 1);
+        CUDA_CHECK(pdl::launch_consumer({grid, block, 0, stream}, gd::gdp_direct_rows_kernel<Rows>, access, columns));
+    }
+
     void direct(cudaStream_t stream) {
         Tensor qt(q.p, DType::BF16, {kKey, kHeads, columns});
         Tensor kt(k.p, DType::BF16, {kSteps * kKey, kHeads, columns});
@@ -112,7 +127,8 @@ struct Fixture {
     }
 };
 
-void run(Form form, int columns, int sequences, const Options& o, DeviceContext& ctx, L2FlushBuffer& flush) {
+void run(Form form, int columns, int sequences, const Options& o, DeviceContext& ctx, L2FlushBuffer& flush,
+         int rows = 4, std::vector<unsigned char>* expected = nullptr) {
     Fixture f(columns, sequences);
     const auto reset = [&](cudaStream_t s) {
         CUDA_CHECK(cudaMemcpyAsync(f.state.p, f.initial.p, f.initial.bytes, cudaMemcpyDeviceToDevice, s));
@@ -120,7 +136,11 @@ void run(Form form, int columns, int sequences, const Options& o, DeviceContext&
     const auto body = [&](cudaStream_t s) {
         switch (form) {
         case Form::BatchUpdate: f.batch_update(s); break;
-        case Form::Direct: f.direct(s); break;
+        case Form::Direct:
+            if (rows == 1) { f.tile<1>(s); }
+            else if (rows == 2) { f.tile<2>(s); }
+            else { f.direct(s); }
+            break;
         case Form::Gating: f.prepare_gates(s); break;
         }
     };
@@ -134,13 +154,18 @@ void run(Form form, int columns, int sequences, const Options& o, DeviceContext&
     std::vector<unsigned char> bytes_out(first.bytes + second.bytes);
     read_back(bytes_out.data(), first.p, first.bytes);
     read_back(bytes_out.data() + first.bytes, second.p, second.bytes);
+    if (expected) {
+        if (rows == 4) { *expected = bytes_out; }
+        else if (*expected != bytes_out) { throw std::runtime_error("changed GDP output or state bits"); }
+    }
     std::uint64_t fnv = 14695981039346656037ULL;
     for (const unsigned char byte : bytes_out) { fnv = (fnv ^ byte) * 1099511628211ULL; }
     TimedGraph graph;
     graph.capture(ctx.stream, body);
     const ColdTiming t = measure_cold_graph_prepared(reset, graph, flush, ctx.stream, o.warmup, o.repeat);
     const double bytes = f.state_bytes(form) + f.input_bytes(form);
-    const char* label  = form == Form::BatchUpdate ? "batch-update" : form == Form::Direct ? "direct" : "gdp-gating";
+    const char* label = form == Form::BatchUpdate ? "batch-update" : form == Form::Gating ? "gdp-gating" :
+                        rows == 1 ? "direct-1" : rows == 2 ? "direct-2" : "direct";
     std::printf("%-12s %5s=%-5d median %8.2f us  min %8.2f  p95 %8.2f  state %6.2f MiB + inputs %6.2f MiB  "
                 "%7.1f GB/s  fnv %016llx\n",
                 label, form == Form::BatchUpdate ? "B" : form == Form::Direct ? "T" : "C", columns, t.median_us,
@@ -175,7 +200,10 @@ int main(int argc, char** argv) {
         std::printf("%s; %d SMs; cold L2, graph a call; GB/s over state + inputs at the median\n", ctx.props.name,
                     ctx.props.multiProcessorCount);
         for (const int b : {1, 2, 4, 8}) { run(Form::BatchUpdate, b, b, o, ctx, flush); }
-        for (const int t : {1, 2, 4, 8, 16, 64, 256, 1024}) { run(Form::Direct, t, 1, o, ctx, flush); }
+        for (const int t : {1, 2, 4, 8, 16, 17, 32, 64, 256, 1024, 4096, 16384}) {
+            std::vector<unsigned char> expected;
+            for (int rows : {4, 2, 1}) { run(Form::Direct, t, 1, o, ctx, flush, rows, &expected); }
+        }
         for (const int c : {1, 8, 128, 1024}) { run(Form::Gating, c, 1, o, ctx, flush); }
         return 0;
     } catch (const std::exception& e) {

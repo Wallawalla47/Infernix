@@ -21,11 +21,11 @@ static_assert(kGdpKeyDim == kStateDim && kGdpValueDim % kBlockDv == 0);
 // One delta step: with Decay, S = alpha S + beta (v - alpha S k) k^T; without, S = S + beta (v - S k) k^T. Every
 // product and sum is an explicit FMA (no contraction left to the compiler), so Decay with alpha = 1 gives the step
 // without it bit for bit.
-template <bool Decay>
-__device__ __forceinline__ void apply_gdp_step(float (&state)[kDvPerWarp][kQkPerLane], const float (&key)[kQkPerLane],
+template <bool Decay, int Rows>
+__device__ __forceinline__ void apply_gdp_step(float (&state)[Rows][kQkPerLane], const float (&key)[kQkPerLane],
                                                float v_local, float alpha, float beta) {
 #pragma unroll
-    for (int r = 0; r < kDvPerWarp; ++r) {
+    for (int r = 0; r < Rows; ++r) {
         float partial = 0.0f;
 #pragma unroll
         for (int c = 0; c < kQkPerLane; ++c) { partial = fmaf(state[r][c], key[c], partial); }
@@ -202,6 +202,58 @@ struct GdpDirectAccess {
         return columns.output_at(token, coord);
     }
 };
+
+// A direct call owns a single stream of tokens. Give each warp fewer
+// value rows so the 24 heads can occupy more than 96 CTAs. Columns
+// remain serial. Every lane still owns four consecutive key elements.
+template <int Rows>
+__global__ void __launch_bounds__(kWarpSize * kNumWarps, 2)
+    gdp_direct_rows_kernel(GdpDirectAccess access, std::int32_t width) {
+    static_assert(Rows == 1 || Rows == 2);
+    auto coord = access.coordinates();
+    coord.dv_base = (blockIdx.z * kNumWarps + threadIdx.y) * Rows;
+    pdl::enter_streaming();
+    __align__(16) float state[Rows][kQkPerLane];
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        load_qk_lane(state[r], access.state_read_base(coord) + (coord.dv_base + r) * kStateDim, coord.dqk_base);
+    }
+    for (int t = 0; t < width; ++t) {
+        float g, beta[kGdpSteps];
+        access.gates(coord, t, g, beta);
+        RawQkLane key[kGdpSteps];
+        float v[kGdpSteps];
+#pragma unroll
+        for (int j = 0; j < kGdpSteps; ++j) {
+            key[j] = load_raw_qk_lane(access.key_ptr(coord, t, j), coord.dqk_base);
+            v[j] = coord.lane < Rows ? __bfloat162float(access.value_ptr(coord, t, j)[coord.dv_base + coord.lane])
+                                    : 0.0f;
+        }
+        auto q = load_raw_qk_lane(access.query_ptr(coord, t), coord.dqk_base);
+#pragma unroll
+        for (int j = 0; j < kGdpSteps; ++j) {
+            normalize_qk_lane<true>(key[j].value, coord.lane);
+            if (j == 0) { apply_gdp_step<true>(state, key[j].value, v[j], expf(g), beta[j]); }
+            else { apply_gdp_step<false>(state, key[j].value, v[j], 1.0f, beta[j]); }
+        }
+        normalize_qk_lane<true>(q.value, coord.lane);
+        // Same XOR tree as the four-row reduce-scatter.
+#pragma unroll
+        for (int r = 0; r < Rows; ++r) {
+            float sum = 0.0f;
+#pragma unroll
+            for (int c = 0; c < kQkPerLane; ++c) { sum += state[r][c] * q.value[c]; }
+            sum = warp_sum<kWarpSize>(sum);
+            if (coord.lane == 0) {
+                access.output_ptr(coord, t)[coord.dv_base + r] = __float2bfloat16(sum * access.scale);
+            }
+        }
+    }
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        store_qk_lane(state[r], access.state_write_base(coord) + (coord.dv_base + r) * kStateDim, coord.dqk_base);
+    }
+}
 
 // The batch-update form: row b is column b, from slot source_state_slots[b] to destination_state_slots[b]; grid
 // (H, B, kGdpStateTiles).
