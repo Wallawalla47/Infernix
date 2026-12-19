@@ -1811,6 +1811,15 @@ form, and `gdn_replay_fold`'s GDP geometry).
 
 ### 9.3 GDP parent projection, conv and output
 
+- **Claimed (2026-12-19, Codex)** — In the Basalt comparison
+  (`786ab2348`), profile the served BF16 GDP and latent
+  projections. Compare cold graph timings for the current
+  column-invariant route and tensor-core schedules, and check
+  4K, 8K and 16K prefill with equal expert-frame budgets.
+  Keep the invariant route as control. Require the Op oracle,
+  paired end-to-end timing, and IQS qualification for changes
+  to the reduction or cast boundaries before enabling by default.
+
 - **Built (2026-12-18, Codex)** — `b551fcde1`, claim
   `87d0c20d3`, benchmark `e66712fb6`. Shared split and contiguous
   BF16-output column-invariant path in
