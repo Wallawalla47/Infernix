@@ -9718,6 +9718,12 @@ Tests taken from bugs other engines found on related Ops:
 
 ### 16.2 Offloaded experts
 
+- **Claimed (2026-12-19, Codex)** — Coordinate RAM pressure
+  across the Nano prefix cache and the SSD expert tier. Release
+  prefix slabs first, refill experts first, preserve the pinned
+  minimum and test against a fixed expert placement with a
+  simulated RAM reading, including with prefix reuse disabled.
+
 | Feature | Applicability | Expected behaviour | Work | Check | Result |
 |---|---|---|---|---|---|
 | VRAM expert cache, frames, calibrated order | yes | as Flash-Next | Reuse runtime; MXFP4 bank kind Build | banks real tests; miss-path oracle | Real frame replacement, landings, CPU assist and calibrated starts passed (§§6.1, 9.8, 11) |
