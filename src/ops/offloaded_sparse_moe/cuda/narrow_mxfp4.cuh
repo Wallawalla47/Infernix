@@ -437,6 +437,7 @@ void launch_prepare_mxfp4(const Tensor& x, int max_jobs, const moe::wide::Expert
 
 // MXFP8 inputs use a separate grouped product on the same record.
 #include "ops/offloaded_sparse_moe/cuda/mxfp4_a8.cuh"
+#include "ops/offloaded_sparse_moe/cuda/mxfp4_a16_mma.cuh"
 
 // One pass: an up CTA per kMxfp4UpGroups row groups and a down CTA per row group of each job.
 void launch_pass_mxfp4(const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,
@@ -451,6 +452,11 @@ void launch_pass_mxfp4(const MoeDispatch& dispatch, const MoeExpertSource& sourc
     }
     Mxfp4Args args{dispatch, source, top_k, job_records, flags, base, layout.x_limbs, layout.x_emax,
                    reinterpret_cast<std::uint16_t*>(layout.h_rows), layout.job_ctas, outputs, phase};
+    static const auto minimum = temporary_switches::integer("INFERNIX_TMP_MISTRAL5_MX_INTEGER", 0, 0, 16384);
+    if (minimum && columns >= minimum && part == PassPart::Both) {
+        nano_integer::launch(args, layout.h_emax, jobs, columns, stream);
+        return;
+    }
     // At 16 columns and up the counter traffic costs more than
     // overlapping the two grids saves (§9.8). A split down pass
     // already follows its up pass through a stream event.
