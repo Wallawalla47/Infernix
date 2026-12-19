@@ -6698,6 +6698,83 @@ Tests taken from bugs other engines found on related Ops:
   batch and singleton top-1 changes, KL and target ΔNLL. Keep
   the converter and comparator separate from product inference.
 
+- **Built (2026-12-19, Codex)** — `b8ff07a2b` (claim
+  `1f93b0426`). `tools/mistral5/reference/{llama_check.py,
+  README.md}` and `tests/models/mistral5/test_r1_captures.py`.
+  O17 extends the exact pilot `ffd726964` to every text
+  block of the pinned llama.cpp `80ca635e`. Check direct
+  and reshaped tensors, discarded scale planes, every
+  routed matrix, vocabulary and exact histories before
+  summarizing logits.
+  - Windows i9-13900K, Python 3.11.15. `python -B -m py_compile`
+    on those two Python files and `python -B -m unittest
+    tests.models.mistral5.test_r1_captures` passed, 11 tests.
+    Includes swapped codes, changed scale, bad mixed pattern,
+    changed history, invalid position, NaN and altered singleton
+    logits. Python `-B -` source-key check using block_positions,
+    tensors and the checkpoint index accounted for all 58504 text
+    tensors, 960 direct, 104 scale planes, no missing or extra
+    keys. Conversion log check found 992 individual names and
+    no individual lines for the 56 grouped expert banks.
+  - WSL R1 Python 3.11, CUDA hidden, OMP 6,
+    `python -B convert_hf_to_gguf.py <checkpoint> --mistral-format
+    --outtype bf16 --outfile ll-full-1/trunk.gguf`, passed,
+    58024733888 B (394 BF16, 598 FP32, 56 MXFP4).
+    Windows RTX 5090 MSVC Release CUDA 13.4
+    `infernix-certify capture <full> --corpus
+    eval/corpora/iqs-1/manifest.json --out ll-full-1/exact
+    --windows 0,8,16,24 --tokens 129 --every 1` passed.
+    BF16 KV lossless, exact weights, FP32 logits, 536870912 B.
+    PowerShell ConvertFrom-Json checked IDs and row counts,
+    Get-ChildItem sizes and Get-Content conversion log. Windows
+    MSVC CPU Release `nano-llama-capture.exe trunk.gguf <id>.ids
+    <id>` passed for en-ref-0, zh-0, code-0, chat-0. Eight
+    threads, flash off, BF16 KV, 129 input tokens in one batch
+    or one at a time. No cache sharing. No speed comparison.
+  - Windows Python 3.11, `PYTHONPATH=<checkout>/gguf-py
+    CUDA_VISIBLE_DEVICES=-1 OMP_NUM_THREADS=4 python -B -m
+    tools.mistral5.reference.llama_check --full <checkpoint>
+    ll-full-1/trunk.gguf ll-full-1`. Passed audit, all 1048
+    GGUF tensors and 28672 expert matrices, exact scales and
+    codes. Confirmed 104 uncarried projection scale planes.
+    All 262144 token byte strings matched in all four captures.
+    Same command without `--full`, with `<M1> m1-llama-bf16.gguf
+    llama-m1-1` passed, reproducing the 2097→49 pilot, all
+    1024 expert matrices and vocabulary, including the same
+    batch top-1 difference at 44 against the fork.
+  - Each row covers all positions 0–127, no IQS exclusion
+    mask or truncation to top logits. Exact is Infernix
+    lossless, batch/single are llama.cpp. For X vs Y report
+    top-1 matches, KL(X∥Y) in nats, target NLL(Y) − NLL(X),
+    and largest absolute logit delta over the full vocabulary.
+
+  | Window | X vs Y | Matches | Mean KL | Peak KL @ position | Mean ΔNLL | Peak abs ΔNLL | Peak abs logit Δ |
+  |---|---|---:|---:|---:|---:|---:|---:|
+  | en-ref-0 | exact vs batch | 127 | 0.0012894 | 0.014549 @ 40 | -0.0090607 | 0.70716 | 0.97877 |
+  | zh-0 | exact vs batch | 123 | 0.0041134 | 0.084931 @ 97 | 0.0060340 | 0.46760 | 5.9340 |
+  | code-0 | exact vs batch | 127 | 0.0027950 | 0.031847 @ 17 | -0.0025327 | 0.46267 | 1.8148 |
+  | chat-0 | exact vs batch | 120 | 0.029503 | 0.67193 @ 60 | 0.0054657 | 2.6228 | 6.4210 |
+  | en-ref-0 | exact vs single | 127 | 0.0014169 | 0.012208 @ 54 | -0.0057503 | 0.49031 | 0.88962 |
+  | zh-0 | exact vs single | 123 | 0.0028243 | 0.028330 @ 31 | 0.0044082 | 0.46513 | 2.8192 |
+  | code-0 | exact vs single | 126 | 0.0021727 | 0.025658 @ 0 | 0.0017033 | 0.44327 | 1.4897 |
+  | chat-0 | exact vs single | 123 | 0.046919 | 1.9425 @ 96 | -0.027866 | 3.0690 | 7.2995 |
+  | en-ref-0 | batch vs single | 126 | 0.00085086 | 0.014355 @ 10 | 0.0033104 | 0.26019 | 0.81958 |
+  | zh-0 | batch vs single | 124 | 0.0031585 | 0.079470 @ 97 | -0.0016258 | 0.33978 | 5.1801 |
+  | code-0 | batch vs single | 127 | 0.0028139 | 0.042003 @ 17 | 0.0042360 | 0.25738 | 1.7067 |
+  | chat-0 | batch vs single | 122 | 0.036401 | 1.5204 @ 96 | -0.033332 | 3.2069 | 6.2472 |
+
+  - Equal-length pooled summaries (512 rows, arithmetic mean
+    of per-window means). Exact vs batch 497 matches, KL
+    .009425, ΔNLL −.000023. Exact vs single 499 matches,
+    KL .013333, ΔNLL −.006876. Batch vs single 499 matches,
+    KL .010806, ΔNLL −.006853. Largest KL and NLL deviations
+    all in chat. Within-llama.cpp differences give context,
+    no threshold change. This is a limited exact-weight
+    cross-engine check. No equivalence claim, served-weight
+    or fast-route qualification, sparse selection at long
+    context, MTP or vision check. Links, tables and
+    `git diff --cached --check` passed.
+
 - **Built (2026-12-18, Codex)** — Full-depth blocked-reference
   pilot for `aafe0c8da` using `apps/perplexity/main.cpp` on
   `08de01cc9` (proposal trial in this binary unused by scoring).
