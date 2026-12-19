@@ -1965,6 +1965,48 @@ form, and `gdn_replay_fold`'s GDP geometry).
   output bytes and the independent oracle, then paired model
   timing without changing the weight or arithmetic profile.
 
+- **Built (2026-12-19, Codex)** — `8d5ac50e0`. Tried
+  10 BF16 grid schedules in `src/ops/linear/bf16/bf16_invariant.cuh`,
+  `bench/ops/bf16_flash_next_sweep.cu`. Keep the lane's eight
+  elements per chunk and the XOR tree, reducing 32 outputs by
+  trading half at each step. Vary rows, tokens, warps and the
+  number of neighbouring column groups visiting the same rows.
+  Final short group uses the original kernel.
+  - Python 3.11 `-B -c` traced every lane and output symbol.
+    First check incorrectly assumed increasing lane order.
+    Recomputed the independent full butterfly at offsets
+    16, 8, 4, 2, 1 and matched all symbols in order. Detected
+    an extra lane bit in the 8-step ownership test. Checked
+    grid bounds at 14 widths. Same Windows RTX 5090 MSVC CUDA
+    13.4 build as `7b513e7ba`.
+    `infernix_bf16_flash_next_sweep.exe --shape S --invariant-only --t-list 17,22,32,39,64,97,128,256,512,1024,2048,4096,8192,16384 --warmup 1 --repeat 5 --csv S-inv-1.csv`
+    on each of six shapes. All 840 comparisons against
+    serial 16-column launches matched every output word.
+    `git diff --cached --check` passed.
+  - Python 3.11 `-B -c` compared CSV medians. Candidate schedule
+    uses four warps per block, strips of eight and eight
+    columns × eight rows except GDP input above 64 (16×4),
+    latent down through 39, gate through 1024 and index
+    through 256 (4×8). Range over 14 points for this selection.
+    The last column gives the largest slowdown vs the fastest
+    measured grid among ten. Times in µs, serial → proposed.
+
+  | Shape | T=4096 | T=16384 | Serial / proposed | Gap |
+  | --- | --- | --- | --- | --- |
+  | m5gdpin | 20493.47 → 12895.39 | 82635.58 → 52936.83 | 1.35–1.61 | 1.54% |
+  | m5gdpout | 2793.63 → 1008.54 | 11067.55 → 3976.32 | 1.11–2.80 | 8.85% |
+  | m5latentdown | 3389.06 → 520.80 | 13548.35 → 1988.77 | 1.36–6.81 | 0.22% |
+  | m5latentup | 1764.51 → 551.55 | 7030.91 → 2133.60 | 1.17–3.30 | 9.92% |
+  | m5gdpgate | 2857.02 → 76.38 | 11411.58 → 287.90 | 1.24–39.64 | 7.40% |
+  | m5index | 2979.81 → 109.70 | 11896.99 → 412.22 | 1.26–28.86 | 0% |
+
+  Some alternatives regressed, e.g. 4×8 on GDP input at
+  16384 took 87444.29 µs. The invariant grid remains much
+  slower on GDP input than the changed-order BF16 candidate
+  at 7956.61 µs in the earlier sweep. No production claim
+  from this experiment. Independent oracle and paired
+  generation timings still due.
+
 - **Built (2026-12-19, Codex)** — `d237f6fde` exposes
   `--fast-path bf16-prompt-mma` for served generation and
   scoring. Files `include/infernix/types.h`,
@@ -4249,6 +4291,27 @@ the code before it the cases fail (an unregistered profile).
     automatic depth. Further ABBA and C8 timing pending.
     No token mutation, alternate target or quality threshold
     change. Links, tables and `git diff --cached --check` passed.
+
+- **Built (2026-12-19, Codex)** — `7b513e7ba`. Shared screen
+  regression test and scope comment in
+  `tests/models/qwen4/test_fast_paths.cpp` and
+  `src/models/qwen4/program/fast_paths.cpp`. Windows
+  RTX 5090, CUDA 13.4.92 MSVC Release.
+  `build_native_target.bat infernix_bench infernix_ops_offloaded_moe_test infernix_bf16_flash_next_sweep infernix_ops_recurrent_test infernix_gated_delta_product_bench infernix_mistral5_prefill_real_test infernix_option_matrix_test infernix_cli_options_test infernix_serve_options_test infernix_qwen3_5_fast_paths_test infernix_qwen4_fast_paths_test`
+  passed. `ctest --test-dir build-windows -C Release --output-on-failure --no-tests=error -R "^infernix_(option_matrix|cli_options|serve_options|qwen3_5_fast_paths|qwen4_fast_paths)_test$"`
+  failed the Qwen4 case only, so the first window stopped
+  before timing. The old negative fixture used width 3072,
+  now supported by the shared screen. Test synthetic 3072
+  as applicable for the screen, still refused for Nano's
+  BF16 candidate, and use 4096 for the unsupported width.
+  No new Qwen4 runtime registration or model support.
+  Repeated build and CTest after that correction, passed
+  all five including the negative Nano-on-Qwen check.
+  `git diff --cached --check` passed. No numerical change.
+  A PowerShell command preparation failed syntax validation
+  on the test-name regex. Fixed quoting and checked with
+  `[Management.Automation.Language.Parser]::ParseInput`
+  before running either command.
 
 - **Claimed (2026-12-19, Codex)** — Trial `screened-lm-head`
   on Nano target logits as an explicit fast-path candidate.
