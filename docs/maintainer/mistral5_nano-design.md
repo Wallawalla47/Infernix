@@ -4834,6 +4834,44 @@ the code before it the cases fail (an unregistered profile).
   check the encoded payload and candidate odds against
   the same controls. No change to target weights.
 
+- **Built (2026-12-19, Codex)** — `d40091cc5`, claim
+  `de1c4423a`. `include/infernix/ops/linear.h`,
+  `src/ops/linear/nvfp4/{sources.cmake,nvfp4_shapes.h,
+  nvfp4_dispatch.cpp,nvfp4_format.cpp,shapes/mtp_3072.cu}`,
+  `src/core/weight_view.{cpp,h}`,
+  `src/models/mistral5/load/{mtp,projection,latent}.cpp`,
+  `tests/artifact/test_reader.cpp`,
+  `tests/ops/linear/test_nvfp4_a16.cpp` and
+  `tests/models/mistral5/{real_matrix.h,test_sparse_real.cpp}`.
+  Keep one K partition across widths (eight warps, four for
+  K=768), with A16 inputs. Preserve the parent coefficient
+  and rebase both planes for aligned 128-row tiles. Extend
+  the real test decoder for NVFP4, Q4 and Q2 trials.
+  - Windows RTX 5090 MSVC CUDA 13.4 Release.
+    `build_native_target.bat infernix_artifact_reader_test
+    infernix_ops_linear_test infernix_mistral5_sparse_real_test
+    infernix_mistral5_chain_real_test infernix-serve
+    infernix_bench infernix-certify` passed.
+    `infernix_artifact_reader_test` passed including
+    mismatched start/end alignment. `infernix_ops_linear_test
+    linear_nvfp4_a16 --mistral5` **failed** on NVFP4 plane
+    geometry. The validator required origins for a complete
+    matrix even for the legal K/V slice. Derive exact parent
+    rows from the payload and check the two offsets together.
+    Same build and linear command passed after the fix,
+    including changed scale base, truncated length and
+    paired offsets shifted by −64 or +128 rows (all refused).
+  - All eight shapes, T=1/2/7/8/9/16/17/32/33/64/65/512/4096,
+    existing A16 sampled FP64 criterion (relative L2 ≤ 1/256
+    and gross guard), input preservation, workspace and
+    graph replays at 7 and 65. Also checked every output
+    word at T=1/7/8/9/16/17/31/32/33/64/65/128 against
+    the suffix of T=129. At N=4608 compare the sliced
+    512 K/V rows with the complete parent's last 512.
+    Real NVFP4 conversion, acceptance and performance
+    still pending. Links, tables and
+    `git diff --cached --check` passed.
+
 - **Built (2026-12-19, Codex)** — `33f137de3`, claims
   `de1c4423a` and `d8871523c`. `tools/convert/{__main__,
   mistral5,verify_mistral5}.py` and
