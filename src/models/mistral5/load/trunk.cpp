@@ -42,7 +42,7 @@ std::size_t TrunkPlan::device_bytes() const {
 
 TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, bool draft, bool lossless,
                      std::optional<Mistral5ReferenceExperts> reference, std::optional<VisionOffload> vision,
-                     bool stream_experts, std::optional<Q8Groups> probe, bool indexed_head) {
+                     bool stream_experts, bool indexed_head) {
     if (set == WeightSet::Automatic) { throw std::invalid_argument("Mistral 5 weight set must be resolved"); }
     if ((lossless && ((!reference && set != WeightSet::Exact) || draft)) || (reference && !lossless)) {
         throw std::invalid_argument("invalid Mistral 5 exact arithmetic configuration");
@@ -63,12 +63,7 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, bool draft, 
     }
     plan.embedding = binder.parameter("text/token_embedding", {cfg.vocab_size, cfg.hidden},
                                        artifact::Residency::HostPinned, QType::BF16);
-    if (probe && (!reference || set != WeightSet::Served)) {
-        throw std::invalid_argument("Q8 attribution needs a served-weight reference");
-    }
-    const bool q8 = set == WeightSet::Default;
-    const auto groups = probe.value_or(Q8Groups{q8, q8, q8, q8});
-    const auto mode = groups.head ? ProjectionForm::Q8 : ProjectionForm::Stored;
+    const auto mode = set == WeightSet::Default ? ProjectionForm::Q8 : ProjectionForm::Stored;
     plan.head = projection(binder, plan.converted, {{"text/output_head", cfg.vocab_size}},
                            cfg.hidden, "text/final_hidden", mode);
     plan.readout = bind_readout(binder);
@@ -77,8 +72,7 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, bool draft, 
         auto& layer = plan.layers.emplace_back();
         layer.wide = bind_wide_block(binder, block, cfg);
         if (block.mixer == Mixer::Gdp) {
-            layer.mixer = bind_gdp(binder, plan.converted, block.index,
-                                   groups.gdp ? WeightSet::Default : set, cfg.norm_eps,
+            layer.mixer = bind_gdp(binder, plan.converted, block.index, set, cfg.norm_eps,
                                    plan.constants.emplace_back());
         } else {
             layer.mixer = bind_sparse_mqa(binder, plan.converted, block.index, set, reference.has_value());
@@ -87,8 +81,7 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, bool draft, 
             layer.ffn = bind_ffn(binder, plan.converted, block, set, cfg.relu2_clamp, reference.has_value());
         }
         if (block.ffn == Ffn::Moe) {
-            layer.latent = bind_latent(binder, plan.converted, block.index,
-                                       groups.down ? WeightSet::Default : set, cfg, groups.up);
+            layer.latent = bind_latent(binder, plan.converted, block.index, set, cfg);
             layer.bank = expert_bank(binder, block, reference == Mistral5ReferenceExperts::Mxfp8, stream_experts);
         }
     }
