@@ -4119,6 +4119,16 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
     mutation or other traffic claims. Links, table widths and
     `git diff --cached --check` passed.
 
+- **Claimed (2026-12-19, Codex)** — Test overlapped staging
+  for **long** Nano prefill including reserved expert frames.
+  The short prompt variant in §11 skipped calls with landings.
+  Compare serial 32-slot passes against two 16-slot halves at the
+  same frame count, then two 32-slot halves if a larger pass can
+  justify the extra memory. Include partial final passes, reserved
+  holes and resident records in the exact oracle. Measure cold
+  and repeated 4096-token prefill time, memory and follow-on
+  generation. Adopt only after measuring the actual workload.
+
 - **Built (2026-12-18, Codex)** — `71821410a`, `26324e699`, claim `728008222`.
   Startup target CUDA Graphs in
   `src/models/mistral5/{sources.cmake,program/{graphs.cpp,program.h,generation.cpp,score.cpp,lanes.cpp}}`,
