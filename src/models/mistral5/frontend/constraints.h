@@ -43,6 +43,7 @@ struct DeclaredTool {
     std::string parameters = "{}";
     bool strict            = false;
     std::size_t declaration_index = 0;
+    std::vector<std::string> parameter_names; // optional, non-strict constrained calls only
 };
 
 // The markers in the grammar's reserved order.

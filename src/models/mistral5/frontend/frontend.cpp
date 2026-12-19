@@ -348,6 +348,14 @@ struct Frontend::Impl {
                 DeclaredTool declared{.name = name, .declaration_index = declaration};
                 if (fn.contains("parameters") && !fn.at("parameters").is_null()) { declared.parameters = fn.at("parameters").dump(); }
                 declared.strict = fn.contains("strict") && fn.at("strict").is_boolean() && fn.at("strict").get<bool>();
+                if (options.declared_parameter_names && !declared.strict && fn.contains("parameters")) {
+                    const auto& params = fn.at("parameters");
+                    if (params.contains("properties") && params.at("properties").is_object()) {
+                        for (const auto& item : params.at("properties").items()) {
+                            declared.parameter_names.push_back(item.key());
+                        }
+                    }
+                }
                 tools->tools.push_back(std::move(declared));
             }
         }

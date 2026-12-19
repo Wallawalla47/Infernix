@@ -168,6 +168,72 @@ const std::string kWeather =
 const std::string kSearchStrict =
     R"({"type":"function","function":{"name":"search","strict":true,"parameters":{"type":"object","properties":{"q":{"type":"string"},"limit":{"type":"integer"}},"required":["q","limit"],"additionalProperties":false}}})";
 
+void declared_names(const Context& c) {
+    const std::string shared =
+        R"({"type":"function","function":{"name":"draw","parameters":{"properties":{"x":{},"xy":{},"a\"b":{}}}}})";
+    const std::string no_names = R"({"type":"function","function":{"name":"free"}})";
+    auto input = question({kWeather, kSearchStrict, shared, no_names});
+    const auto open = c.frontend.prepare(input);
+    input.options.declared_parameter_names = true;
+    const auto limited = c.frontend.prepare(input);
+    check(std::equal(open.token_ids().begin(), open.token_ids().end(),
+                     limited.token_ids().begin(), limited.token_ids().end()), "name policy changed the prompt");
+
+    const auto replay = [&](const auto& prompt, const std::string& tool, std::vector<std::string> args,
+                            bool split, bool partial = false) {
+        auto session = c.frontend.make_output_session(prompt, {}, {}, {}, {}, {.mode = ToolChoiceMode::Required});
+        std::vector<TokenId> path;
+        for (const auto& object : args) {
+            path.push_back(c.t.tool_calls);
+            const auto name = c.tokenizer.encode(tool, {.parse_added_tokens = false});
+            path.insert(path.end(), name.begin(), name.end());
+            path.push_back(c.t.args);
+            if (split) {
+                for (unsigned char b : object) {
+                    const int token = c.tokenizer.byte_token_id(b);
+                    if (token < 0) { throw std::runtime_error("missing raw Tekken byte"); }
+                    path.push_back(token);
+                }
+            } else {
+                const auto bytes = c.tokenizer.encode(object, {.parse_added_tokens = false});
+                path.insert(path.end(), bytes.begin(), bytes.end());
+            }
+        }
+        if (!partial) { path.push_back(c.t.eos); }
+        std::vector<std::uint32_t> mask(c.words);
+        for (TokenId token : path) {
+            const auto dead = session.grammar_masks({}, mask, {}).dead;
+            if (dead) { throw std::runtime_error("reachable declared-key dead end"); }
+            const auto next = [&] { (void)session.preview_model({&token, 1}, 1024, FinishReason::OutputLimit); };
+            if (!allowed(mask, token)) {
+                check(throws(next), "declared-name mask and token acceptance disagree");
+                session.discard_preview();
+                return false;
+            }
+            next();
+            session.discard_preview();
+            next();
+            (void)session.commit_preview();
+        }
+        return partial || session.take_tool_calls().size() == args.size();
+    };
+
+    const std::string nested = R"({"unit":{"city":[{"a":"},\"unit\""}]},"city":17})";
+    const std::string unknown = R"({"other":true})";
+    for (bool split : {false, true}) {
+        check(replay(open, "get_weather", {unknown}, split), "open names rejected unknown parameter");
+        check(!replay(limited, "get_weather", {unknown}, split), "unknown parameter passed declared policy");
+        check(replay(limited, "get_weather", {nested, R"({"city":false})", "{}"}, split),
+              "reversed, nested, optional or parallel parameters rejected");
+        check(!replay(limited, "get_weather", {R"({"city":1,"city":2})"}, split), "repeated key accepted");
+        check(!replay(limited, "get_weather", {R"({"city":1,"unit":2,)"}, split, true), "comma after last key");
+        check(replay(limited, "draw", {R"({"x":1,"xy":3,"a\"b":"ok"})"}, split), "shared key prefix");
+        check(!replay(limited, "draw", {R"({"x":1,"x":2})"}, split), "repeated prefix key accepted");
+        check(replay(limited, "free", {unknown}, split), "undeclared parameter set was closed");
+        check(!replay(limited, "search", {R"({"q":false,"limit":3})"}, split), "strict schema weakened");
+    }
+}
+
 struct Case {
     std::string name;
     infernix::PromptInput input;
@@ -194,6 +260,7 @@ int main() {
         Context c{.frontend = frontend, .tokenizer = *tokenizer, .t = m5::ChatTokens::of(*tokenizer)};
         c.specials = {c.t.think, c.t.think_end, c.t.tool_calls, c.t.args, c.t.eos};
         c.words    = (tokenizer->vocab_size() + 31) / 32;
+        declared_names(c);
         const auto marker_free = [&](const std::vector<std::uint32_t>& mask, std::initializer_list<TokenId> except) {
             for (const TokenId m : {c.t.think, c.t.think_end, c.t.tool_calls, c.t.args, c.t.eos}) {
                 if (allowed(mask, m) != (std::find(except.begin(), except.end(), m) != except.end())) { return false; }

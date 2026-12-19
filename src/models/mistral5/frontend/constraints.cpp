@@ -10,7 +10,9 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 
 namespace infernix::models::mistral5 {
@@ -25,7 +27,139 @@ constexpr char kMarkerSpelling[] = "\xff";
     throw RequestError(RequestErrorKind::InvalidToolConstraint, message, std::move(pointer), RequestErrorSource::Tools);
 }
 
-// A call's arguments: the strict tool's schema (its root an object) or any JSON object.
+// XGrammar restricts the spelling of keys and permits arbitrary JSON
+// values. Its any-order object counts entries but can repeat a key.
+// Exclude a used key as soon as no unused key can complete its prefix.
+// Markers are separate tokens, but a byte token can finish a string,
+// cross several members and start another key.
+class UniqueParameters final : public text::GrammarStateConstraint {
+    using Names = std::vector<std::string>;
+    struct Cursor {
+        bool naming = false, expect_key = false, quoted = false, escape = false;
+        int depth = 0;
+        std::string tool, prefix;
+        const Names* names = nullptr;
+        std::vector<bool> used;
+        std::size_t remaining = 0;
+
+        bool consume(std::string_view bytes) {
+            for (char c : bytes) {
+                if (!prefix.empty() || (expect_key && c == '"')) {
+                    prefix += c;
+                    bool allowed = false;
+                    for (std::size_t i = 0; i < names->size(); ++i) {
+                        const auto& key = (*names)[i];
+                        if (used[i] || !key.starts_with(prefix)) { continue; }
+                        if (key.size() == prefix.size()) {
+                            used[i] = true;
+                            --remaining;
+                            prefix.clear();
+                            expect_key = false;
+                        }
+                        allowed = true;
+                        break;
+                    }
+                    if (!allowed) { return false; }
+                } else if (quoted) {
+                    if (escape) { escape = false; }
+                    else if (c == '\\') { escape = true; }
+                    else if (c == '"') { quoted = false; }
+                } else if (c == '"') {
+                    quoted = true;
+                } else if (c == '{' || c == '[') {
+                    if (++depth == 1) { expect_key = true; }
+                } else if (c == '}' || c == ']') {
+                    if (--depth == 0) {
+                        names = nullptr;
+                        return true;
+                    }
+                } else if (c == ',' && depth == 1) {
+                    if (!remaining) { return false; }
+                    expect_key = true;
+                }
+            }
+            return true;
+        }
+    };
+
+    using Vocabulary = std::vector<std::string>;
+    using Words = std::vector<std::uint32_t>;
+    const TokenId calls_, args_;
+    std::shared_ptr<const Vocabulary> vocabulary_;
+    std::shared_ptr<const Words> commas_;
+    std::unordered_map<std::string, Names> sets_;
+    std::shared_ptr<const Cursor> committed_, current_;
+
+public:
+    UniqueParameters(text::GrammarCompiler& compiler, const OutputMarkers& markers, const ToolPolicy& tools)
+        : calls_(markers.tool_calls), args_(markers.args), vocabulary_(compiler.vocabulary()) {
+        for (const auto& tool : tools.tools) {
+            if (tool.parameter_names.empty()) { continue; }
+            auto& keys = sets_[tool.name];
+            for (const auto& name : tool.parameter_names) {
+                // Match the JSON schema compiler's byte literals. It
+                // also escapes DEL, which nlohmann leaves unescaped.
+                auto key = Json(name).dump();
+                for (auto p = key.find('\x7f'); p != std::string::npos; p = key.find('\x7f', p + 6)) {
+                    key.replace(p, 1, "\\u007f");
+                }
+                keys.push_back(std::move(key));
+            }
+        }
+        commas_ = compiler.derived<Words>("mistral5-commas", [&] {
+            auto words = std::make_shared<Words>((vocabulary_->size() + 31) / 32);
+            for (std::size_t i = 0; i < vocabulary_->size(); ++i) {
+                if ((*vocabulary_)[i].find(',') != std::string::npos) { (*words)[i / 32] |= 1U << (i % 32); }
+            }
+            return words;
+        });
+    }
+
+    void filter(std::span<std::uint32_t> mask) override {
+        if (!current_ || !current_->names) { return; }
+        // Inside a value, only a token containing a comma can
+        // reach the next key. Probe with scratch reused per mask.
+        const bool value = current_->depth > 0 && !current_->expect_key;
+        Cursor probe;
+        for (std::size_t w = 0; w < commas_->size(); ++w) {
+            auto bits = value ? mask[w] & (*commas_)[w] : mask[w];
+            for (; bits; bits &= bits - 1) {
+                const int bit = std::countr_zero(bits);
+                probe = *current_;
+                if (!probe.consume((*vocabulary_)[32 * w + bit])) { mask[w] &= ~(1U << bit); }
+            }
+        }
+    }
+
+    bool accept(TokenId token) override {
+        if (token == calls_) {
+            auto next = std::make_shared<Cursor>();
+            next->naming = true;
+            current_ = std::move(next);
+        } else if (current_) {
+            auto next = std::make_shared<Cursor>(*current_);
+            if (token == args_) {
+                auto it = sets_.find(next->tool);
+                if (it == sets_.end()) { current_.reset(); return true; }
+                next->naming = false;
+                next->names = &it->second;
+                next->remaining = next->names->size();
+                next->used.resize(next->remaining);
+            } else if (next->naming) {
+                next->tool += (*vocabulary_)[token];
+            } else if (!next->consume((*vocabulary_)[token])) {
+                return false;
+            }
+            current_ = next->naming || next->names ? std::move(next) : nullptr;
+        }
+        return true;
+    }
+    void confirm() noexcept override { committed_ = current_; }
+    void discard() noexcept override { current_ = committed_; }
+};
+
+// A strict tool keeps its schema. A non-strict tool optionally
+// limits member names. Values still take the full JSON grammar.
 xgrammar::Grammar call_arguments(const DeclaredTool& tool) {
     const std::string pointer = "/" + std::to_string(tool.declaration_index) + "/parameters";
     try {
@@ -35,10 +169,15 @@ xgrammar::Grammar call_arguments(const DeclaredTool& tool) {
             if (!args.is_object() || args.value("type", Json()) != Json("object")) {
                 refuse_tools("tool '" + tool.name + "': a strict tool's parameters must be an object schema", pointer);
             }
+        } else if (!tool.parameter_names.empty()) {
+            args["properties"] = Json::object();
+            for (const auto& name : tool.parameter_names) { args["properties"][name] = Json::object(); }
+            args["additionalProperties"] = false;
         }
         // Insignificant whitespace in runs of at most 32, as a JSON answer takes it (text/json_schema.cpp).
         return xgrammar::Grammar::FromJSONSchema(args.dump(), /*any_whitespace=*/true, std::nullopt, std::nullopt,
-                                                 /*strict_mode=*/false, /*max_whitespace_cnt=*/32, false, false);
+                                                 /*strict_mode=*/false, /*max_whitespace_cnt=*/32, false,
+                                                 /*any_order=*/!tool.parameter_names.empty());
     } catch (const RequestError& error) {
         if (error.source() == RequestErrorSource::Tools) { throw; }
         throw RequestError(error.kind(), "tool '" + tool.name + "': " + error.what(), pointer + error.pointer(),
@@ -208,8 +347,14 @@ std::unique_ptr<text::GrammarSession> compile_turn_grammar(text::GrammarCompiler
                   {"reasoning_opened", reasoning_opened},
                   {"markers", grammar_markers(markers)}};
     if (content) { identity["content"] = {{"kind", static_cast<int>(content->kind)}, {"source", content->source}}; }
+    bool limited = false;
     for (const DeclaredTool& tool : tools->tools) {
         Json entry{{"name", tool.name}, {"strict", tool.strict}};
+        if (!tool.parameter_names.empty()) {
+            entry["names"] = tool.parameter_names;
+            entry["source_index"] = tool.declaration_index;
+            limited = true;
+        }
         if (tool.strict) {
             entry["parameters"]   = tool.parameters;
             entry["source_index"] = tool.declaration_index; // failed compiles are cached with their error's place
@@ -229,7 +374,9 @@ std::unique_ptr<text::GrammarSession> compile_turn_grammar(text::GrammarCompiler
             refuse_tools(std::string("mistral5 tool grammar: ") + error.what());
         }
     };
-    return compiler.compile_model(identity.dump(), build, text::ReasoningFraming{}, {}, nullptr, mode);
+    std::unique_ptr<text::GrammarStateConstraint> companion;
+    if (limited) { companion = std::make_unique<UniqueParameters>(compiler, markers, *tools); }
+    return compiler.compile_model(identity.dump(), build, text::ReasoningFraming{}, {}, std::move(companion), mode);
 }
 
 } // namespace infernix::models::mistral5
