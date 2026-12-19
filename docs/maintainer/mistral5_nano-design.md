@@ -5132,6 +5132,61 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
   Make the certification tool record which proposal head ran,
   including a full-head control for artifacts without a shortlist.
 
+- **Built (2026-12-19, Codex)** — `658b00df6` (claim
+  `854bce517`). `src/models/mistral5/program/{program.h,
+  lanes.cpp,generation.cpp,chain.cpp}` and
+  `tests/models/mistral5/test_chain_real.cpp`,
+  `apps/certify/main.cpp`, `tools/quality/iqs.py`,
+  `tests/quality/test_iqs.py`, `docs/maintainer/model-quality.md`.
+  Verify singleton observed targets against real drafts. Publish
+  the reached observations in commit order. Use plain decode
+  for general constraints and masks. Preserve the target logits
+  before applying the singleton. IQS records the resolved draft
+  head and screen and refuses to combine different arms. Full
+  head available via `--no-lm-head-draft`.
+  - Windows Python 3.11 `-B -m py_compile tools/quality/iqs.py
+    tests/quality/test_iqs.py` and `-B -m pytest -q -p no:cacheprovider
+    tests/quality/test_iqs.py -k 'test_parts_that_ran_another_execution_path_are_not_one_arm
+    or test_nano_parts_require_matching_weights_and_expert_inputs'
+    --tb=short` passed, 2 tests, 39 deselected. Includes
+    mismatched effective head, screen and weight metadata.
+  - Windows RTX 5090 MSVC CUDA 13.4 Release, build as in
+    §11 staging-chat-1. `INFERNIX_TEST_MISTRAL5_FULL=<full>
+    infernix_mistral5_generation_real_test` passed, including
+    slot reuse, failed rows, grammar, cancellation, concurrent
+    sampling, constrained draws, eight-lane FP8, forcing and
+    readout. `infernix-certify decode <file> --corpus
+    eval/corpora/iqs-1/manifest.json --windows 0 --reference
+    main0.ref --weights served --kv-dtype int8 --prefill-chunk
+    512 --out forced-<arm>-1`. Plain <full>, then `--spec mtp
+    --draft-tokens 1` on <full>, same with `--concurrency 2
+    --no-lm-head-draft`, and C1 auto head on nano-indexed-1.infernix.
+    All passed, 0 nonfinite. 0/0, 73/176, 73/175, 72/177
+    accepted/offered with no screen. Reported seconds including
+    load 23.378/23.774/23.732/23.985. PowerShell Get-FileHash
+    SHA256 on plain and MTP, Get-Content and SequenceEqual on
+    all four positions CSVs identical, 256 rows each. C2 is
+    the lane limit. No paired throughput claim.
+  - `INFERNIX_TEST_MISTRAL5_INDEXED=nano-indexed-1.infernix
+    infernix_mistral5_chain_real_test --indexed` initially
+    failed the combined verification and count assertion on
+    the observed 16-ID continuation with ID 10 incremented.
+    Keep that history. Also increment positions 9 through 12
+    to include a non-bonus position. Require actual rounds and
+    exact observations on both, both matches and corrections
+    on at least one. Rebuilt with `build_native_target.bat infernix-serve
+    infernix-certify infernix_bench infernix_bench_support_test
+    infernix_ops_offloaded_moe_test infernix_mistral5_prefill_real_test
+    infernix_mistral5_chain_real_test infernix_mistral5_logits_real_test`.
+    Rerun passed. The first history actually accepted 7/7
+    (no correction). The second accepted 4/10. Same counts
+    with and without full capture. All 16 rows equal to plain
+    per history for token, mass, log mass, probabilities, top
+    and four observed log probabilities, plus all 262144 logits
+    when requested. K3 confidence and eight-lane K2 tests also
+    passed. No new injected faults or full-corpus qualification.
+    Links, tables and `git diff --cached --check` passed.
+
 - **Claimed (2026-12-18, Codex)** — Implement the explicit
   `--spec-min-p` cut for one-request greedy MTP proposals.
   Stop before the first draft below the threshold and use the actual
