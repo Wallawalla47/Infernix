@@ -2,7 +2,6 @@
 
 #include "core/device.h"
 #include "core/pdl.cuh"
-#include "core/temporary_switches.h"
 #include "ops/linear_attention/gated_delta_net/product.cuh"
 
 #include <cuda_bf16.h>
@@ -28,9 +27,8 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     store_state_tile(state, access.state_write_base(coord), coord);
 }
 
-// A direct call owns a single stream of tokens. Give each warp fewer
-// value rows so the 24 heads can occupy more than 96 CTAs. Columns
-// remain serial. Every lane still owns four consecutive key elements.
+// Give each warp two state rows and fetch eight independent inputs.
+// State updates remain serial. Each lane owns four consecutive keys.
 inline constexpr int kPromptRows = 2, kPromptColumns = 8;
 template <int Warps>
 __global__ void __launch_bounds__(kWarpSize * Warps, 8 / Warps)
@@ -429,14 +427,15 @@ void gated_delta_product(const Tensor& q, const Tensor& k, const Tensor& v, cons
                                       scale};
     const dim3 block(kWarpSize, gdp::kNumWarps, 1);
     if (heads == kGdpHeads && tokens >= gdp::kPromptColumns) {
-        static const bool wide = temporary_switches::integer("INFERNIX_TMP_MISTRAL5_GDP_WIDE_BLOCK", 0, 0, 1);
         const auto prompt = [&]<int Warps>() {
             constexpr int tiles = kGdpValueDim / (Warps * gdp::kPromptRows);
             const dim3 grid(static_cast<unsigned>(heads), 1, tiles);
             CUDA_CHECK(pdl::launch_consumer({grid, dim3(kWarpSize, Warps), 0, stream},
                                            gdp::gdp_recurrent_prompt_kernel<Warps>, access, tokens));
         };
-        if (wide) { prompt.template operator()<8>(); }
+        // At 4K and 16K, 96 blocks leave room for concurrent expert
+        // kernels. Faster overall despite the slower standalone Op.
+        if (tokens >= 4096) { prompt.template operator()<8>(); }
         else { prompt.template operator()<4>(); }
         return;
     }

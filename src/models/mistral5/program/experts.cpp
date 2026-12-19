@@ -1,5 +1,6 @@
 #include "models/mistral5/program/program.h"
 #include "models/mistral5/program/calibrated_order.h"
+#include "core/temporary_switches.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -91,6 +92,40 @@ void Program::start_expert_history(const EngineOptions& o, std::string identity,
         if (load.state) { eo::expert_cache::continue_ranking(*load.state, order); }
     }
     if (cpu_assist_requested(o)) { start_cpu_assist(o, identity); }
+    // Local experiment. Each waiting CPU merge can warm the next
+    // block's route, then its first projection in the remaining budget.
+    if (cpu_ && !tier && plan_.lanes == 1 && o.mistral5_weights == Mistral5Weights::Served) {
+        const auto budget = temporary_switches::integer("INFERNIX_TMP_MISTRAL5_L2_MIB", 0, 0, 96);
+        if (budget) {
+            std::size_t bank = 0;
+            for (std::size_t i = 0; i + 1 < model_.layers.size(); ++i) {
+                if (!model_.layers[i].bank) { continue; }
+                const auto& next = model_.layers[i + 1];
+                auto& warm = sources_.at(bank++).l2_warm;
+                std::size_t left = static_cast<std::size_t>(budget) << 20;
+                int spans = 0;
+                const auto add = [&](const Weight& w) {
+                    if (spans >= ops::MoeL2Warm::kSpans || !w.payload || !left || !w.payload_bytes) { return; }
+                    const auto n = std::min<std::size_t>(left, w.payload_bytes);
+                    warm.ptr[spans] = w.payload;
+                    warm.bytes[spans++] = n;
+                    left -= n;
+                };
+                if (next.latent) {
+                    add(next.latent->router);
+                    add(next.latent->down);
+                }
+                if (const auto* gdp = std::get_if<GdpOperands>(&next.mixer)) { add(gdp->input); }
+                else {
+                    const auto& mqa = std::get<SparseMqaOperands>(next.mixer);
+                    add(mqa.index_query);
+                    add(mqa.index_key);
+                    add(mqa.qkv);
+                }
+            }
+            expert_diagnostic(DiagnosticLevel::Info, "Nano warm cap MiB " + std::to_string(budget));
+        }
+    }
     // Full-bank prompts have the same staging geometry at every
     // draft depth. Decode uses this stream only for one-pass jobs.
     if (cpu_ && !tier && plan_.lanes == 1 && (plan_.drafts <= 1 || plan_.chunk >= 512) &&

@@ -13,8 +13,7 @@
 // columns (top 8), x N(0, 1) with a column of a 40-binade range and (at 40 columns) a column with an Inf. Every call
 // routes, in every column, a resident spread-88 expert (3), a staged spread-88 expert (7), a staged spread-2 expert (4)
 // and the checkpoint experts (the first ones), so every placement meets the int64 and the int128 rows and every call
-// wider than eight columns has jobs past eight columns. Every job takes the narrow kernels (an MXFP4 bank has no wide
-// route).
+// wider than eight columns has jobs past eight columns. Long prompts use top 10 and exercise the wide integer MMA and its tails.
 //
 // Oracle: each routed (column, expert) pair by the scalar exact expert of ops/mxfp4/mxfp4_exact.h on the plain rows
 // (mxfp4_expert_fixtures.h exact_expert; infernix_mxfp4_exact_test qualifies it against a bignum). Every output must be
@@ -489,7 +488,7 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
          std::mt19937& rng) {
     const moe::ExpertShape shape = moe::kMistral5Shape;
     const int H = shape.hidden;
-    const int experts = static_cast<int>(bank.records.size()), top_k = 8;
+    const int experts = static_cast<int>(bank.records.size()), top_k = columns > 300 ? 10 : 8;
     const std::uint64_t record_bytes = moe::mxfp4_record_bytes(shape);
     const std::uint64_t stride = (record_bytes + 4095) / 4096 * 4096;
     const std::uint64_t pitch  = stride + 8192; // the frame pool's pitch exceeds the record stride
@@ -519,7 +518,13 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
 
     std::normal_distribution<float> n(0.0F, 1.0F);
     std::vector<float> logits(static_cast<std::size_t>(experts + 1) * columns);
-    for (auto& v : logits) { v = n(rng); }
+    // For long prompts an odd prime period exercises different tile,
+    // slice and row offsets without paying for duplicate exact dots.
+    const int period = columns > 300 ? 251 : columns;
+    for (int i = 0; i < period * (experts + 1); ++i) { logits[i] = n(rng); }
+    for (int t = period; t < columns; ++t) {
+        std::copy_n(logits.data() + t % period * (experts + 1), experts + 1, logits.data() + t * (experts + 1));
+    }
     std::vector<int> forced(std::begin(kForced), std::end(kForced));
     for (int e = 0; e < bank.fixtures; ++e) { forced.push_back(e); }
     for (int t = 0; t < columns; ++t) {
@@ -540,12 +545,13 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
 
     std::vector<std::uint16_t> x(static_cast<std::size_t>(H) * columns);
     std::uniform_int_distribution<int> binades(-30, 10);
-    for (int t = 0; t < columns; ++t) {
+    for (int t = 0; t < period; ++t) {
         for (int j = 0; j < H; ++j) {
             const float v = t % 3 == 1 ? std::ldexp(n(rng), binades(rng)) : n(rng);
             x[static_cast<std::size_t>(t) * H + j] = canon::f32_to_bf16_rn(v);
         }
     }
+    for (int t = period; t < columns; ++t) { std::copy_n(x.data() + t % period * H, H, x.data() + t * H); }
     if (columns == 40) { x[static_cast<std::size_t>(7) * H + 100] = 0x7F80U; } // a column with an Inf: NaN outputs
     auto* d_x = device_copy(x);
     std::vector<std::int32_t> ids(static_cast<std::size_t>(top_k) * columns);
@@ -564,7 +570,7 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
     {
         std::atomic<int> next{0};
         const auto work = [&] {
-            for (int i = next++; i < columns * top_k; i = next++) {
+            for (int i = next++; i < period * top_k; i = next++) {
                 const int t = i / top_k;
                 const auto e = static_cast<std::size_t>(ids[static_cast<std::size_t>(i)]);
                 const std::vector<std::uint16_t> xc(x.begin() + static_cast<std::ptrdiff_t>(t) * H,
@@ -578,6 +584,12 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
         for (auto& th : threads) { th.join(); }
     }
 
+    for (int t = period; t < columns; ++t) {
+        const int first = t % period * top_k;
+        check(std::equal(ids.data() + first, ids.data() + first + top_k, ids.data() + t * top_k),
+              "repeated prompt row routed differently");
+        std::copy_n(expected.data() + first * H, top_k * H, expected.data() + t * top_k * H);
+    }
     const int max_jobs = std::min(experts, top_k * columns);
     std::uint8_t* d_staging = nullptr;
     cuda_check(cudaMalloc(&d_staging, pitch * 256), "cudaMalloc");
@@ -650,6 +662,8 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
         }
         if (config.cpu && columns > 64) { continue; }                 // the service's max_columns
         if (config.land && columns != 300) { continue; }
+        // Long prompts exercise both serialized and overlapped staging.
+        if (columns > 300 && config.slots != 64 && config.slots != 32) { continue; }
         infernix::ops::moe_dispatch(routing, experts, dispatch, nullptr, nullptr);
         cuda_check(cudaMemset(d_out, 0xFF, expected.size() * sizeof(std::uint16_t)), "cudaMemset");
         infernix::ops::MoeExpertSource source{.frame_base    = d_frames_base,
@@ -1054,7 +1068,9 @@ INFERNIX_OP_TEST(offloaded_moe_mxfp4) {
         std::printf("bank: %d checkpoint experts", bank.fixtures);
         for (int e = 0; e < bank.fixtures; ++e) { std::printf(" %s", bank.names[static_cast<std::size_t>(e)].c_str()); }
         std::printf(", %d random\n", static_cast<int>(bank.records.size()) - bank.fixtures);
-        for (const int columns : {1, 3, 9, 16, 40, 127, 128, 300}) { run(bank, columns, relu2, d_relu2, rng); }
+        for (const int columns : {1, 3, 9, 16, 40, 127, 128, 300, 4096, 8191, 8192, 8193, 16383, 16384}) {
+            run(bank, columns, relu2, d_relu2, rng);
+        }
         cudaFree(d_relu2);
         // The miss service takes MXFP4 banks only as Options::mxfp4 at Mistral 5's geometry, from pinned records.
         std::vector<std::uint8_t> records(moe::mxfp4_record_bytes(moe::kMistral5Shape));

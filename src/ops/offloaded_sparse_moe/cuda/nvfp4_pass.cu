@@ -2,7 +2,6 @@
 // two-term A4 kernels below, then the narrow ring, the tensor-core narrow kernels and the row pairs; and the MXFP4
 // banks' kernels (Mistral 5), which share the row pairs' A16 encoding.
 
-#include "core/temporary_switches.h"
 #include "ops/mxfp4/mxfp4_exact.h"
 #include "ops/offloaded_sparse_moe/cuda/pass_common.cuh"
 #include "ops/common/mma.cuh"

@@ -1070,6 +1070,7 @@ INFERNIX_OP_TEST(gated_delta_product) {
         failures += check_direct(33, pattern, false, seed++);
     }
     failures += check_direct(19, Pattern::Ordinary, true, seed++);
+    failures += check_direct(4097, Pattern::Ordinary, true, seed++);
     for (const int columns : {1, 8, 257}) { failures += check_gating(columns, Pattern::Ordinary, seed++); }
     for (const Pattern pattern : {Pattern::StrongDecay, Pattern::WeakDecay, Pattern::UnitBeta}) {
         failures += check_gating(33, pattern, seed++);
