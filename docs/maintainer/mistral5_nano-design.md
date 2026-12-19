@@ -1863,6 +1863,22 @@ walk, and the chunked prefill. Files: `src/ops/linear_attention/gated_delta_net`
   recurrence. Keep update and readout order, compare digests,
   and decide from full 4K and 16K TTFT with K3.
 
+- **Built (2026-12-19, Codex)** — `52a029173` adds the
+  eight-warp GDP trial in `src/core/temporary_switches.cpp`
+  and `src/ops/linear_attention/gated_delta_net/product.cu`.
+  See §9.9 `7b513e7ba` for the Windows RTX 5090 build.
+  `INFERNIX_TMP_MISTRAL5_GDP_WIDE_BLOCK` 0 then 1.
+  `infernix_ops_recurrent_test.exe gated_delta_product`,
+  `infernix_ops_recurrent_test.exe gated_delta_product_replay`
+  and `infernix_gated_delta_product_bench.exe --warmup 3 --repeat 15`
+  passed, 15/15 direct output and state digests identical.
+  No new fault injection. Median time tied at 8 and rose
+  2.25–13.27% at every tested larger width. 4096 2523.97 →
+  2803.71 µs, 16384 10087.55 → 11188.35. The unchanged
+  shorter route varied −10.23 to +10.91%. Paired model
+  times needed to decide whether the extra overlap pays.
+  `git diff --cached --check` passed.
+
 **Built (2026-12-18, Claude): the replay records, tree walk and fold** (`gated_delta_product_replay_record`, its tree
 form, and `gdn_replay_fold`'s GDP geometry).
 - **Records.** `GdnReplayRecordSpec` gains `steps` (1 for GDN). A column records each step's key and value and the
@@ -3167,6 +3183,51 @@ the code before it the cases fail (an unregistered profile).
   block handling, wide fallback and the per-entry output.
   Compare against `020539117`'s current 16×8 schedule on
   resident top-10 and on the whole model with host staging.
+
+- **Built (2026-12-19, Codex)** — `52a029173` trial in
+  `src/core/temporary_switches.cpp` and
+  `src/ops/offloaded_sparse_moe/cuda/{mxfp4_a16_mma.cuh,nvfp4_pass.cu}`.
+  Share the same decoded A fragment and two row scale
+  offsets across multiple columns. Keep 128-bit fallback
+  for wide exponent ranges. Same Windows 5090, CUDA 13.4,
+  MSVC Release build as §9.9 `7b513e7ba`. Python 3.11
+  `-B -c` checked 399 indexing cases (slice pitch, partial
+  and empty) and 10000 random signed 24-bit reconstructions
+  with shifts through 26, passed.
+  - Set `INFERNIX_MXFP4_EXPERT_FIXTURE` to the usual
+    `E:\Infernix\.local\nemochonk\fixtures\l5e74;E:\Infernix\.local\nemochonk\fixtures\l30e1`.
+    For `INFERNIX_TMP_MISTRAL5_MX_TILES` 0/1/2/4,
+    `infernix_ops_offloaded_moe_test.exe offloaded_moe_mxfp4`
+    passed on two checkpoint and 78 random experts through
+    300 columns, including 128. A16 matched the exact
+    per-entry oracle and repeated at every setting.
+    MXFP8 control max relative L2 .00183239 and error/peak
+    .00383028. MXFP4 input .00183825 and .00376205.
+    No new device fault mutation. `git diff --cached --check`
+    passed. These builds force each tile count above 127
+    columns. Post-selection thresholds need their own test.
+  - Same command with `--bench 2 128 256 512 1024 2048 4096 8192 16384`
+    in order 0/1/2/4/4/2/1/0. Top 10 of 512 resident
+    experts, 16 synthetic routings × 20 graph replays.
+    Per-layer µs forward / reverse. 0 is the original,
+    1 changes the scale multiply with no tile reuse.
+
+  | T | 0 | 1 | 2 | 4 |
+  | --- | --- | --- | --- | --- |
+  | 128 | 1594.68 / 1628.82 | 1592.83 / 1598.44 | 1684.87 / 1688.76 | 2008.14 / 2013.53 |
+  | 256 | 1877.41 / 1887.03 | 1870.44 / 1880.18 | 1947.59 / 1951.94 | 2342.92 / 2349.56 |
+  | 512 | 3163.42 / 3138.89 | 3159.63 / 3142.21 | 2230.48 / 2236.26 | 2599.02 / 2605.15 |
+  | 1024 | 5471.77 / 5459.30 | 5468.46 / 5467.20 | 4106.26 / 4118.41 | 3231.85 / 3237.03 |
+  | 2048 | 9988.80 / 10028.12 | 9998.52 / 10028.78 | 7260.80 / 7290.25 | 6369.47 / 6381.14 |
+  | 4096 | 19723.89 / 19790.16 | 19763.24 / 19806.95 | 13647.77 / 13700.98 | 11195.35 / 11201.55 |
+  | 8192 | 37744.60 / 38449.38 | 37771.69 / 38844.24 | 26876.93 / 26947.96 | 21194.47 / 21176.10 |
+  | 16384 | 79012.43 / 76242.34 | 78023.16 / 74055.74 | 50734.40 / 50953.63 | 41737.66 / 41754.45 |
+
+  One tile varied −2.87 to +1.03%. At 128/256 both wider
+  arms regressed (two tiles +3.44 to +5.66%, four +23.62
+  to +25.93%). At 512 two tiles won (−29.49/−28.76%).
+  Four won from 1024, −36.23 to −47.18% vs the original.
+  No staged-model timing claim here.
 
 - **Built (2026-12-19, Codex)** — `020539117`, claim
   `833855f5f`, `src/core/temporary_switches.cpp` and
