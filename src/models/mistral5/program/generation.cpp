@@ -301,6 +301,38 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     }
 }
 
+namespace {
+void describe_draw(ConstrainedDraw& trace, const TokenConstraint& constraint, std::size_t step,
+                   const std::vector<float>& logits, const LogNormalizer& normalizer) {
+    std::vector<float> values;
+    for (int id : constraint.steps.at(step)) { values.push_back(logits[id]); }
+    const auto selected = log_normalizer(values);
+    for (float v : values) {
+        trace.probabilities.push_back(static_cast<float>(std::exp(selected.logprob(v))));
+    }
+    const double mass = normalizer.logprob(static_cast<float>(selected.maximum)) + selected.log1p_rest;
+    trace.log_mass = static_cast<float>(mass);
+    trace.mass = static_cast<float>(std::exp(mass));
+    if (step < constraint.observe.size() && !constraint.observe[step].empty()) {
+        trace.top_logprob = static_cast<float>(-normalizer.log1p_rest);
+        for (int id : constraint.observe[step]) {
+            trace.observed_logprobs.push_back(static_cast<float>(normalizer.logprob(logits[id])));
+        }
+    }
+    if (constraint.capture_logits) { trace.logits = logits; }
+}
+} // namespace
+
+void Program::trace_draw(ConstrainedDraw& draw, const TokenConstraint& constraint, std::size_t step,
+                         const float* logits) {
+    // The verified round is already synchronized. Do not read
+    // unreachable proposals past the correction or bonus.
+    host_logits_.resize(model_.head.n);
+    CUDA_CHECK(cudaMemcpy(host_logits_.data(), logits, host_logits_.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    draw = {};
+    describe_draw(draw, constraint, step, host_logits_, log_normalizer(host_logits_));
+}
+
 PendingBatch Program::draw(std::span<const SequenceHandle> rows, bool decode, runtime::TokenMaskProvider* provider,
                            PromptReadout* readout) {
     const int n = static_cast<int>(rows.size()), vocab = model_.head.n;
@@ -369,27 +401,9 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, bool decode, ru
                 const auto step = l.tokens.size() - l.prompt;
                 const auto& allowed = constraint.steps.at(step);
                 std::fill(mask.begin(), mask.end(), 0);
-                std::vector<float> values;
-                for (int id : allowed) {
-                    mask[id / 32] |= 1U << (id % 32);
-                    values.push_back(host_logits_[id]);
-                }
+                for (int id : allowed) { mask[id / 32] |= 1U << (id % 32); }
                 constrained = true;
-                const auto selected = log_normalizer(values);
-                auto& trace = draws_[i];
-                for (float v : values) {
-                    trace.probabilities.push_back(static_cast<float>(std::exp(selected.logprob(v))));
-                }
-                const double mass = normalizer.logprob(static_cast<float>(selected.maximum)) + selected.log1p_rest;
-                trace.log_mass = static_cast<float>(mass);
-                trace.mass = static_cast<float>(std::exp(mass));
-                if (step < constraint.observe.size() && !constraint.observe[step].empty()) {
-                    trace.top_logprob = static_cast<float>(-normalizer.log1p_rest);
-                    for (int id : constraint.observe[step]) {
-                        trace.observed_logprobs.push_back(static_cast<float>(normalizer.logprob(host_logits_[id])));
-                    }
-                }
-                if (constraint.capture_logits) { trace.logits = host_logits_; }
+                describe_draw(draws_[i], constraint, step, host_logits_, normalizer);
             }
         }
         if (constrained) {

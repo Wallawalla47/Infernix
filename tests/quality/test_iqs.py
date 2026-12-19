@@ -541,6 +541,8 @@ def test_parts_that_ran_another_execution_path_are_not_one_arm(tmp_path: Path) -
     assert iqs.load_arm([a, same]).window.size == 16 * 50                           # a control of the same mode pools
     for label, change in (("fast paths", {"load": {"fast_paths": ["prompt-pv8", "other-path"]}}),
                           ("chunk", {"prefill_chunk": 2048}),
+                          ("draft head", {"effective_draft_head": "optimized"}),
+                          ("draft screen", {"draft_head_screen": True}),
                           ("speculation", {"effective_spec": "dflash2"})):
         other = write_arm(tmp_path, "other", *synthetic(rng, 8, 50, 2e-4, 0.002), windows=8, first=16)
         edit_meta(other, **{"prefill_chunk": 4096, **change})

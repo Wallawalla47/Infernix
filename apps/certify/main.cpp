@@ -18,6 +18,7 @@
 //   --reference may repeat: a reference written in parts (reference --windows), each window in one part. Every
 //   command scores the windows --windows selects (all by default) and needs those windows in the reference.
 //                    [--concurrency N] [--spec mtp|dflash|dflash2] [--draft-tokens N|auto]
+//                    [--lm-head-draft|--no-lm-head-draft]
 //                    [--ngram-draft-tokens N|auto] [--draft-tree-nodes auto|LIST] [--draft-model FILE]
 //                    [--prefix-reuse [--warm-tokens N]] [--kv-tokens N]
 //   route options: [--reproducible] [--fast-path NAME]... [--kv-dtype K] [--logits-dtype fp32|bf16]
@@ -283,8 +284,12 @@ Options parse(int argc, char** argv) {
             infernix::product::apply_draft_tree_nodes(out.speculative, value());
         } else if (option == "--draft-model") {
             out.speculative.draft_model = std::filesystem::path(std::string(value()));
-        } else if (option == "--lm-head-draft") {
-            out.speculative.proposal_head = infernix::ProposalHead::Optimized;
+        } else if (option == "--lm-head-draft" || option == "--no-lm-head-draft") {
+            if (out.speculative.proposal_head != infernix::ProposalHead::Auto) {
+                throw std::invalid_argument("select one draft head");
+            }
+            out.speculative.proposal_head = option == "--lm-head-draft" ? infernix::ProposalHead::Optimized
+                                                                        : infernix::ProposalHead::Full;
         } else if (option == "--prefix-reuse") {
             out.prefix_reuse = true;
         } else if (option == "--warm-tokens") {
@@ -479,12 +484,32 @@ json load_json(const infernix::Engine& engine) {
     return result;
 }
 
+infernix::SpeculativeOptions decode_speculation(const Options& options) {
+    auto spec = options.speculative;
+    if (spec.backend == infernix::SpeculativeBackend::None || spec.proposal_head != infernix::ProposalHead::Auto) {
+        return spec;
+    }
+    // Nano's automatic head depends on depth, weight profile and
+    // the optional ranking. Leave that decision with its Engine.
+    // Keep the existing optimized-head policy for the other arms.
+    if (spec.backend == infernix::SpeculativeBackend::Mtp) {
+        const infernix::artifact::Reader reader{std::filesystem::path(artifact_path(options.artifact))};
+        if (reader.directory().component("text").config.value("model_type", "") == "mistral_large5") { return spec; }
+    }
+    spec.proposal_head = infernix::ProposalHead::Optimized;
+    return spec;
+}
+
 // What the Engine decoded with, beside the requested --spec and --draft-model (RX-1343): `--spec auto` starts plain,
 // DSpark or DFlash2 by what the artifact bundles and lies beside it, and the Engine's resolved options say which. The
 // round and token counters show the drafter drafted.
 void record_effective_speculation(json& meta, const infernix::Engine& engine, const infernix::RuntimeStats& stats) {
     const infernix::SpeculativeOptions& effective = engine.options().speculative;
     meta["effective_spec"]        = infernix::product::speculative_backend_name(effective.backend);
+    if (effective.backend != infernix::SpeculativeBackend::None) {
+        meta["effective_draft_head"] = effective.proposal_head == infernix::ProposalHead::Optimized ? "optimized" : "full";
+        meta["draft_head_screen"] = engine.load_summary().draft_head_screen;
+    }
     meta["effective_draft_model"] = effective.draft_model.string();
     meta["speculative_rounds"]    = stats.speculative_rounds;
     meta["speculative_draft_tokens"]    = stats.speculative_draft_tokens;
@@ -1263,11 +1288,7 @@ int run_decode(const Options& options) {
         engine_options.context_cache.enabled             = false;
         engine_options.context_cache.host_capacity_bytes = 0;
     }
-    engine_options.speculative = options.speculative;
-    if (options.speculative.backend != infernix::SpeculativeBackend::None) {
-        // The optimized proposal head (--lm-head-draft), as the served configurations run it.
-        engine_options.speculative.proposal_head = infernix::ProposalHead::Optimized;
-    }
+    engine_options.speculative = decode_speculation(options);
     infernix::Engine engine(engine_options);
     const std::vector<certify::Window> windows = certify::load_windows(engine, corpus);
     const std::vector<perplexity::ReferenceWindow> references = read_reference(options, corpus, windows, engine_vocabulary(engine));
@@ -1725,11 +1746,7 @@ int run_llama_decode(const Options& options) {
     // The chunks share no prefix: the context cache would only take memory.
     engine_options.context_cache.enabled             = false;
     engine_options.context_cache.host_capacity_bytes = 0;
-    engine_options.speculative                       = options.speculative;
-    if (options.speculative.backend != infernix::SpeculativeBackend::None) {
-        // The optimized proposal head (--lm-head-draft), as the served configurations run it.
-        engine_options.speculative.proposal_head = infernix::ProposalHead::Optimized;
-    }
+    engine_options.speculative                       = decode_speculation(options);
     infernix::Engine engine(engine_options);
     const std::size_t words = header.row_words();
     struct ChunkResult {

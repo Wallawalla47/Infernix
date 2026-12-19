@@ -267,6 +267,7 @@ PART_IDENTITY = {"artifact": lambda m: m.get("artifact"), "arm": lambda m: m.get
                       "request_invariant": (m.get("load") or {}).get("request_invariant"),
                       "prefill_chunk": m.get("prefill_chunk"), "expert_a4_activations": m.get("expert_a4_activations"),
                       "effective_spec": m.get("effective_spec"), "spec": m.get("spec"),
+                      "effective_draft_head": m.get("effective_draft_head"), "draft_head_screen": m.get("draft_head_screen"),
                       "draft_tokens": m.get("draft_tokens"), "ngram_draft_tokens": m.get("ngram_draft_tokens"),
                       "draft_tree": m.get("draft_tree"), "concurrency": m.get("concurrency"),
                       "prefix_reuse": m.get("prefix_reuse"), "kv_tokens": m.get("kv_tokens")}, sort_keys=True)}

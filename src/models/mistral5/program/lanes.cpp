@@ -291,13 +291,30 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
         // Every participating row must have a legal correction (or
         // bonus) position. Grammar masks still use ordinary decode.
         for (std::size_t i = 0; drafts && i < rows.size(); ++i) {
-            const auto& opts = lane(rows[i]).options;
-            if (budgets[i].generated_tokens_remaining < 2 || !opts.constraint.empty() ||
-                (masks && masks->constrained(i))) {
+            const auto& l = lane(rows[i]);
+            const auto& constraint = l.options.constraint;
+            if (budgets[i].generated_tokens_remaining < 2 || (masks && masks->constrained(i))) {
                 drafts = 0;
                 break;
             }
             drafts = static_cast<int>(std::min<std::uint32_t>(drafts, budgets[i].generated_tokens_remaining - 1));
+            if (!constraint.empty()) {
+                // Teacher-forced scoring observes the original distribution
+                // but has one permitted ID at each step. Any additional
+                // sampling constraint still takes ordinary decode.
+                if ((!constraint.capture_logits && constraint.observe.empty()) ||
+                    (masks && masks->reasoning_ban(i).close >= 0)) {
+                    drafts = 0;
+                    break;
+                }
+                const auto start = l.tokens.size() - l.prompt;
+                for (int j = 0; j <= drafts; ++j) {
+                    if (start + j >= constraint.steps.size() || constraint.steps[start + j].size() != 1) {
+                        drafts = std::max(0, j - 1);
+                        break;
+                    }
+                }
+            }
         }
         if (drafts) { return speculate(rows, drafts, masks); }
         run(rows, 1, true, true);
@@ -413,8 +430,11 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
         // a scratch copy, so only its committed prefix needs counting.
         if (pending.width_ > 1) { count(current_[i].lane, tokens); }
         if (!l.options.constraint.empty()) {
-            draws_[i].token = pending.tokens_[i];
-            l.draws.push_back(std::move(draws_[i]));
+            for (std::size_t j = 0; j < tokens.size(); ++j) {
+                auto& trace = draws_[i * pending.width_ + j];
+                trace.token = tokens[j];
+                l.draws.push_back(std::move(trace));
+            }
         }
         if (d.terminal) { row.disposition = runtime::CommitDisposition::Finishable; }
     }

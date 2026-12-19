@@ -181,6 +181,8 @@ private:
     SparseMqaCall draft_call(std::span<const SequenceHandle> rows, int shift, int width);
     void record_history(SequenceHandle s, int offset, int width, bool first_ready = false, Tensor embedded = {});
     PendingBatch speculate(std::span<const SequenceHandle> rows, int drafts, runtime::TokenMaskProvider* provider);
+    void trace_draw(ConstrainedDraw& draw, const TokenConstraint& constraint, std::size_t step,
+                    const float* logits);
     PendingBatch draw(std::span<const SequenceHandle> rows, bool decode, runtime::TokenMaskProvider* masks,
                       PromptReadout* readout = nullptr);
     void sync();
@@ -192,7 +194,7 @@ private:
     std::uint64_t epoch_ = 0, serial_ = 0, pending_ = 0;
     std::optional<SequenceHandle> binding_, pause_;
     std::array<SequenceHandle, kMaxLanes> current_{};
-    std::array<ConstrainedDraw, kMaxLanes> draws_;
+    std::array<ConstrainedDraw, kMaxVerifyColumns> draws_;
     std::vector<std::uint32_t> masks_;
     std::vector<float> host_logits_;
     std::uint64_t wait_ns_ = 0;

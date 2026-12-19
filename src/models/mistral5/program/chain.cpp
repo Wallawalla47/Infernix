@@ -164,6 +164,12 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts
         params[2 * batch + b] = l.tokens.back();
         const auto& s = l.options.sampling;
         auto& cfg = sampling[b];
+        if (!l.options.constraint.empty()) {
+            // The target is a point mass. The ordinary history
+            // update for the accepted prefix still happens on commit.
+            cfg.nonfinite = static_cast<int*>(faults.data) + b;
+            continue;
+        }
         cfg.temperature = s.temperature;
         cfg.top_k = s.top_k;
         cfg.top_p = s.top_p;
@@ -225,6 +231,16 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts
     WorkspaceArena work(plan_.sample.bind(backing_));
     for (int b = 0; b < batch; ++b) {
         auto& cfg = sampling[b];
+        const auto& l = lane(rows[b]);
+        if (!l.options.constraint.empty()) {
+            std::array<int, kMaxDrafts + 1> forced{};
+            const auto start = l.tokens.size() - l.prompt;
+            for (int j = 0; j < width; ++j) {
+                forced[j] = l.options.constraint.steps[start + j].front();
+            }
+            upload_pinned(winners.slice(0, b * width, width).data, forced.data(), sizeof(int) * width, stream);
+            continue;
+        }
         if (!(cfg.temperature > 0) || cfg.top_k) { continue; }
         // Every reachable column has the preceding proposals as its
         // exact history. Draw with the same keys and sampler as plain.
@@ -263,6 +279,13 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts
         }
         if (bad[b] || runtime::testing::take_nonfinite_fault()) {
             result.failures_[b] = runtime::PendingRowFailure::NonFiniteLogits;
+        } else if (const auto& l = lane(rows[b]); !l.options.constraint.empty()) {
+            const auto start = l.tokens.size() - l.prompt;
+            for (int j = 0; j < result.licensed_[b]; ++j) {
+                const int c = b * width + j;
+                trace_draw(draws_[c], l.options.constraint, start + j,
+                           static_cast<const float*>(logits.data) + c * vocab);
+            }
         }
         current_[b] = rows[b];
     }

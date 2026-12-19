@@ -62,9 +62,9 @@ llama.cpp's FP32 arithmetic loses its normalization (more than 10^-3 nats, possi
 32,768 or more in magnitude), naming the row.
 
 For Mistral 5 Nano, `infernix-certify reference` uses exact weights and BF16 KV on
-the lossless route. With `--design`, it defaults to the default weight set,
-FP8-blocked KV and MXFP8 expert inputs. Use `--design --weights served` to
-measure the checkpoint's served matrices. `--reference-experts bf16` selects the
+the lossless route. With `--design`, it defaults to `served` weights,
+FP8-blocked KV and MXFP8 expert inputs. Use `--design --weights default`
+to measure the experimental Q8 matrices. `--reference-experts bf16` selects the
 expert arithmetic used by the patched upstream run on this machine.
 `--kv-dtype bf16` selects the uncompressed control. The effective weight set
 and reference expert arithmetic are recorded in the reference identity and
@@ -74,8 +74,18 @@ reference. Keep the reference metadata with every arm. When pooling
 separately run Nano arms, `iqs.py` checks their reference identities
 in addition to the evaluated configuration. A prefill or decode arm can choose its own `--weights` and KV
 storage. Exact prefill comparisons use `--lossless`, plus `--design` when
-measuring the design reference. A forced decode trace only measures MTP
-verification when its report shows actual draft and verification work.
+measuring the design reference.
+
+Nano decode arms with `--spec mtp` use the Engine's automatic head
+selection. Specify `--lm-head-draft` for a stored shortlist or
+`--no-lm-head-draft` for the full-head control. Check
+`effective_draft_head`, `draft_head_screen` and the speculative counters.
+An observed singleton constraint verifies real proposals against the
+known next token and records the original distribution for the committed
+prefix. Other masks can still force ordinary decode. A trace with no
+speculative rounds cannot qualify verification. Acceptance on a fixed
+history does not measure the acceptance rate in free generation.
+
 For a KV design disclosure, `fp8-blocked` uses the same 8-bit ceilings
 as `fp8`. Isolate KV changes by keeping the weight set and activation
 arithmetic fixed across the two sides of that comparison.

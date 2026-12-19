@@ -3,6 +3,7 @@
 #include "infernix/engine.h"
 #include "runtime/contract/execution.h"
 
+#include <array>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -154,11 +155,38 @@ void automatic_depth(EngineOptions options, const std::vector<Trial>& cases, boo
     try { (void)Engine::plan(invalid); } catch (const std::invalid_argument&) { refused = true; }
     check(refused, "automatic backend accepted fixed depth");
     std::vector<std::vector<TokenId>> expected;
+    struct History {
+        RequestOptions request;
+        std::vector<ConstrainedDraw> observed;
+    };
+    std::array<History, 2> histories;
     {
         Engine engine(options);
         check(engine.options().speculative.backend == SpeculativeBackend::None, "disabled drafter");
         for (const auto& t : cases) {
             expected.push_back(engine.generate(engine.prepare_tokens(t.input), t.request).generated_token_ids);
+        }
+        // K1 can put step 10 on a bonus, which is never compared
+        // to a proposal. Keep that trajectory and change a run of
+        // consecutive positions too, so it must reach a draft slot.
+        check(expected[1].size() > 15, "short observation history");
+        for (std::size_t h = 0; h < histories.size(); ++h) {
+            auto& [forced, observed] = histories[h];
+            forced.output.raw = true;
+            forced.stop.include_model_defaults = false;
+            forced.execution.sampling.temperature = 0.0F;
+            forced.execution.requested_output_tokens = 16;
+            auto& trajectory = forced.execution.constraint;
+            trajectory.capture_logits = true;
+            for (int i = 0; i < 16; ++i) {
+                const auto id = expected[1][i];
+                const bool change = h == 0 ? i == 10 : i >= 9 && i < 13;
+                trajectory.steps.push_back({change ? (id + 1) % 262144 : id});
+                trajectory.observe.push_back({0, 77, 1223, 262143});
+            }
+            auto run = engine.generate(engine.prepare_tokens(cases[1].input), forced);
+            observed = std::move(run.constrained_draws);
+            check(observed.size() == 16 && !run.speculative.rounds, "plain observation length");
         }
     }
     automatic.use_cuda_graph = true;
@@ -181,6 +209,34 @@ void automatic_depth(EngineOptions options, const std::vector<Trial>& cases, boo
         check(got.generated_token_ids == expected[i], "automatic chain changed greedy or sampled IDs");
     }
     check(engine.runtime_stats().speculative_accepted_tokens > 0, "auto never accepted");
+    auto replay = [&](History& history, bool capture) {
+        auto& [forced, observed] = history;
+        auto& trajectory = forced.execution.constraint;
+        trajectory.capture_logits = capture;
+        auto run = engine.generate(engine.prepare_tokens(cases[1].input), forced);
+        const auto& stats = run.speculative;
+        std::printf("observed history full=%d rows=%zu rounds=%llu accepted %llu/%llu\n", capture,
+                    run.constrained_draws.size(), static_cast<unsigned long long>(stats.rounds),
+                    static_cast<unsigned long long>(stats.accepted_tokens),
+                    static_cast<unsigned long long>(stats.drafted_tokens));
+        check(stats.rounds && stats.drafted_tokens, "missing verification on measured history");
+        check(run.constrained_draws.size() == observed.size(), "lost committed observation");
+        for (std::size_t i = 0; i < observed.size(); ++i) {
+            const auto& a = observed[i];
+            const auto& b = run.constrained_draws[i];
+            check(a.token == trajectory.steps[i][0] && a.token == b.token && a.mass == b.mass &&
+                  a.log_mass == b.log_mass && a.probabilities == b.probabilities &&
+                  a.top_logprob == b.top_logprob && a.observed_logprobs == b.observed_logprobs &&
+                  a.logits.size() == 262144 && (capture ? a.logits == b.logits : b.logits.empty()),
+                  "provisional observation published or target values changed");
+        }
+        return stats.accepted_tokens > 0 && stats.accepted_tokens < stats.drafted_tokens;
+    };
+    for (bool capture : {true, false}) {
+        const auto single = replay(histories[0], capture);
+        const auto span = replay(histories[1], capture);
+        check(single || span, "no history exercised both a matching draft and a correction");
+    }
 }
 
 // The nine-page pool fills with one crossing row and seven one-page
