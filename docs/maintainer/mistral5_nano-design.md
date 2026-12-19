@@ -4451,6 +4451,32 @@ the code before it the cases fail (an unregistered profile).
   experts and both first and last IDs. Keep the Q2 default
   pending the acceptance and deployment comparisons.
 
+- **Built (2026-12-19, Codex)** — `2a81f2bfa` (claim
+  `b74705476`). `tools/convert/{__main__,mistral5,
+  official_recipes,rebuild,verify_mistral5}.py` and
+  `tests/convert/test_mistral5_convert.py`. Added
+  `--mtp-forms experts=mxfp4_e2m1_g32_e8m0`. The original
+  paired up/down codes occupy one `mtp/moe/experts` bank.
+  Treat this as the complete set of numbered up and down
+  parameters when checking a component rebuild. Kept
+  parameters and Uses still undergo the full comparison.
+  Stream verification record by record against the original
+  MTP tensor bytes, including each record in the payload
+  digest. A16Only inputs. Q2 remains the default.
+  - Windows i9-13900K Python 3.11.15, CUDA hidden, OMP,
+    MKL and OpenBLAS one thread, pytest plugin autoload off.
+    `python -B -m py_compile` on these files and `python -B
+    -m pytest -p no:cacheprovider -q tests/convert/test_mistral5_convert.py
+    --tb=short` passed 55/55 in 5.37 s. Tiny direct and
+    rebuilt BF16/MXFP4 records verified identically, round
+    trip to Q8/Q2 restored source and payload digests.
+    Added last-expert down mutations. Repeated syntax
+    check and pytest with `-k mtp_packed_bank` passed
+    1/1, 54 deselected. Both a changed code and changed
+    scale in the source were detected. Full-size rebuild,
+    GPU tests, acceptance and timings pending. Local links,
+    tables and `git diff --cached --check` passed.
+
 - **Pre-upload format trial (Phase 6, before the Hugging Face upload).** The artifact is not finalised for upload until
   this trial has chosen the MTP block's formats.
   - **Candidates.**
