@@ -1,13 +1,19 @@
 // Compare real artifact fetches against the same native operands
 // resident in RAM. The frozen history spans three scoring chunks.
 // A missing stripe variable selects the ordinary unstriped tier.
+// The tier also gives RAM back under a simulated shortage, with no
+// prefix cache beside it, and takes it again, without changing a logit.
 #include "infernix/engine.h"
+#include "runtime/expert_offload/prefix_pressure.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <numeric>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -91,6 +97,12 @@ void test(const char* artifact, const char* stripe) {
     o.expert_ram_bytes = 1024 * mib;
     o.expert_pin_bytes = 768 * mib;
     o.use_cuda_graph = true;
+    o.ram_resize = true;
+    std::atomic<std::uint64_t> available{64ULL << 30};
+    struct ResetReader {
+        ~ResetReader() { runtime::paged_prefix::testing::set_ram_available({}); }
+    } reset;
+    runtime::paged_prefix::testing::set_ram_available([&] { return available.load(); });
     const auto generation = Engine::plan(o);
     require(generation.fits && generation.ram.tier == EnginePlanExpertTier::Ssd, "tier generation plan");
     Engine engine(o);
@@ -102,7 +114,7 @@ void test(const char* artifact, const char* stripe) {
     r.output.raw = true;
     r.stop.include_model_defaults = false;
     for (auto it = ids.begin() + 1; it != ids.end(); ++it) { r.execution.constraint.steps.push_back({*it}); }
-    for (int repeat = 0; repeat < 2; ++repeat) {
+    const auto check_logits = [&] {
         const auto result = engine.generate(engine.prepare_tokens({ids.front()}), r);
         require(result.generated_token_ids.size() + 1 == ids.size() &&
                 std::equal(result.generated_token_ids.begin(), result.generated_token_ids.end(), ids.begin() + 1) &&
@@ -112,11 +124,31 @@ void test(const char* artifact, const char* stripe) {
             require(row.size() == 262144 && std::equal(row.begin(), row.end(), expected.begin() + i * 262144),
                     "tiered generation logits");
         }
-    }
+    };
+    check_logits();
+    check_logits();
+    const auto experts = [&] { return engine.runtime_stats().memory.host.experts; };
+    const auto wait_until = [&](auto ready, const char* what) {
+        const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(40);
+        while (!ready(experts())) {
+            require(std::chrono::steady_clock::now() < end, what);
+            std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        }
+    };
+    const auto initial = experts();
+    available = 1ULL << 30;
+    wait_until([&](auto n) { return n && n < initial; }, "the tier kept its RAM under pressure");
+    const auto reduced = experts();
+    check_logits();
+    available = 64ULL << 30;
+    wait_until([&](auto n) { return n >= initial; }, "the tier did not take its RAM back");
+    check_logits();
+    std::printf("expert RAM %llu -> %llu -> %llu bytes\n", static_cast<unsigned long long>(initial),
+                static_cast<unsigned long long>(reduced), static_cast<unsigned long long>(experts()));
     const auto stats = engine.runtime_stats();
     require(stats.expert_cache && stats.expert_cache->cpu_served && stats.expert_cache->landed &&
             stats.expert_cache->hits && !stats.device_main_kv_occupied_pages, "tier traffic or leaked pages");
-    std::printf("PASS tier, 21 full-vocabulary rows x 4, %llu hits, %llu landed, %llu CPU\n",
+    std::printf("PASS tier, 21 full-vocabulary rows x 6, %llu hits, %llu landed, %llu CPU\n",
                 static_cast<unsigned long long>(stats.expert_cache->hits),
                 static_cast<unsigned long long>(stats.expert_cache->landed),
                 static_cast<unsigned long long>(stats.expert_cache->cpu_served));

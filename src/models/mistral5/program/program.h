@@ -228,7 +228,6 @@ private:
     // Destroy lane permits before the pool, and the pool before its backing.
     std::optional<DeviceKVPagePool> pool_;
     std::unique_ptr<runtime::paged_prefix::PrefixCache> prefix_;
-    std::unique_ptr<runtime::paged_prefix::HostPressure> pressure_;
     std::uint64_t next_capture_ = 0;
     bool waiting_for_ssd_ = false;
     std::filesystem::path prefix_file_;
@@ -245,6 +244,8 @@ private:
     std::unique_ptr<ops::offloaded_moe::FetchChannel> fetch_;
     std::unique_ptr<runtime::expert_offload::HostExpertTier> tier_;
     std::unique_ptr<runtime::expert_offload::ExpertResidency> cache_;
+    // Its worker stops before the tiers it resizes go.
+    std::unique_ptr<runtime::paged_prefix::HostPressure> pressure_;
     std::unique_ptr<PinnedHostBuffer> expert_error_;
     std::unique_ptr<ops::offloaded_moe::CpuMissService> cpu_;
     std::filesystem::path expert_file_;

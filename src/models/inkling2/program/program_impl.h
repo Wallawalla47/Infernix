@@ -1179,7 +1179,7 @@ public:
     void start_ram_resize(std::uint64_t reserve_bytes, bool trim_host_tier) {
         if (!prefix_) { return; }
         ram_ = std::make_unique<runtime::paged_prefix::HostPressure>(
-            *prefix_, device_.device, reserve_bytes, trim_host_tier, o_.diagnostics);
+            prefix_.get(), device_.device, reserve_bytes, trim_host_tier, o_.diagnostics);
         const std::lock_guard<std::mutex> lock(waker_mutex_);
         if (waker_) { ram_->set_waker(waker_); }
     }

@@ -10856,6 +10856,26 @@ Tests taken from bugs other engines found on related Ops:
   minimum and test against a fixed expert placement with a
   simulated RAM reading, including with prefix reuse disabled.
 
+- **Built (2026-12-19, Claude)** — `HostPressure` also resizes an
+  SSD expert tier. Files
+  `src/runtime/expert_offload/prefix_pressure.{h,cpp}`,
+  `src/models/mistral5/program/{prefix.cpp,program.h}`,
+  `src/models/inkling2/program/program_impl.h` (call site only),
+  `tests/models/mistral5/test_tier_real.cpp`. Flash-Next's order:
+  prefix slabs are released first and experts refilled first. The
+  tier keeps its pinned minimum. It resizes only with no round,
+  binding or expert copy open.
+  - Windows RTX 5090, MSVC, CUDA 13.4 Release. The M1 tier test
+    with prefix reuse off and a simulated reading of 1 GiB then
+    64 GiB took the tier from 1,069,547,520 to 802,160,640 bytes
+    and back. All 21 full-vocabulary rows were exact before,
+    during and after. `infernix_mistral5_prefix_cache_real_test`
+    (prefix-only shrink and growth) passed.
+  - Open: both tiers shrinking together, a pinned chunk retired
+    (this tier has one chunk, so only unpinned records left), a
+    resize between rounds of a running request, and the full
+    artifact. Inkling 2 compiled and was not rerun.
+
 | Feature | Applicability | Expected behaviour | Work | Check | Result |
 |---|---|---|---|---|---|
 | VRAM expert cache, frames, calibrated order | yes | as Flash-Next | Reuse runtime; MXFP4 bank kind Build | banks real tests; miss-path oracle | Real frame replacement, landings, CPU assist and calibrated starts passed (§§6.1, 9.8, 11) |

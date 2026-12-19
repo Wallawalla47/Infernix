@@ -68,10 +68,25 @@ void Program::start_prefix(const ContextCacheOptions& o) {
 }
 
 void Program::start_prefix_pressure(const EngineOptions& o, bool automatic) {
-    if (prefix_ && o.ram_resize) {
-        pressure_ = std::make_unique<paged::HostPressure>(*prefix_, device_.device, o.ram_free_bytes,
-                                                         automatic, o.diagnostic_observer);
+    if (!o.ram_resize || (!prefix_ && !tier_)) { return; }
+    paged::ExpertPressure experts;
+    if (tier_) {
+        experts.tier = tier_.get();
+        experts.closed = [this] { return !pending_ && !has_context_transaction() && !tier_->round_open(); };
+        experts.quiet = [this] {
+            if (pending_ || has_context_transaction() || tier_->round_open() || tier_->stream_slots() ||
+                cache_->loads_pending()) {
+                return false;
+            }
+            // Landed promotions release their source slots.
+            cache_->publish_promotions();
+            return true;
+        };
+        experts.synchronize = [this] { device_.synchronize(); };
+        experts.resident = [map = cache_->host_table()](std::uint32_t key) { return map[key] >= 0; };
     }
+    pressure_ = std::make_unique<paged::HostPressure>(prefix_.get(), device_.device, o.ram_free_bytes,
+                                                     automatic, o.diagnostic_observer, std::move(experts));
 }
 
 bool Program::hybrid_poll_storage() {
