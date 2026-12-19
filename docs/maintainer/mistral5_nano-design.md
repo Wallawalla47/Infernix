@@ -3,7 +3,112 @@
 Started 2026-12-17 following the [model bring-up playbook](model-bring-up-playbook.md).
 The owner authorized implementation phase by phase (§17) and adopted O1–O16 (§19).
 
-**Integration status, 2026-12-18**
+## Implementation handover · 2026-12-19, Codex
+
+**Start here.** The public Engine runs Nano. Full reference quality, performance
+qualification and §16 parity are still open. This snapshot supersedes the
+December 18 status below. The dated Built entries give the evidence. A claim
+alone records intent. All outstanding Codex claims are available to the next
+agent. No Nano job or GPU reservation carries over.
+
+**Working copy.** Use `E:\Infernix\.local\wt-mistral5-design` on
+`docs/mistral5-nano-design`. The last code commit at handover is
+`ad02f5b4a`. No push or publication. Read the repo's `AGENTS.md` and
+`E:\Infernix\.local\nemochonk\codex-gpu-protocol.md` before any build
+or GPU use. Coordinate with Dot in
+`E:\Infernix\.local\gpu\handoff-to-dot-20261219-0706.txt`. The last
+Nano window released at 11:11:18 UTC per `gpu\log.txt`. A release grants
+no reservation. Observe all five locks for three continuous minutes,
+process and RAM checks, atomic GPU and build locks, bounded steps, cleanup
+and logging. This tree is shared. Three pre-existing edits at the old
+integration paragraph and the end of the reviews belong to another
+session. Leave those edits intact. Commit only your paths and design
+hunks locally with the Codex trailer and dated records.
+
+**What works.** The converter and native loader, text generation, scoring,
+chain MTP, indexed proposals, screens, GPU and host expert paths, sparse
+attention and indexing, GDP recurrence and replay, vision, prefix reuse,
+tools, LoRA and ablation have implementations and varying levels of tests.
+See §§6, 9, 11–16 for scope. Use the optimized invariant BF16 grids
+(`0c8c65f65`), sparse selection (`4286a5be7`), staged experts
+(`edb9b733b`), K3 verification overlap (`c1a12b284`, small workspace
+test `29dc4b98e`) and new GDP and expert schedules (`5957c4eb7`).
+These are already in the branch. The old review's assumption that no
+proposal head exists applies only to the earlier artifact.
+
+**Weights and quality.** All three modes load the same file (§§6.3–6.4).
+Ordinary generation defaults to `served`, using the checkpoint's scales
+for MXFP8 and retaining BF16 on unscaled matrices. Explicit
+`--weights default` also quantizes the large GDP and latent projections
+and the vocabulary head to Q8 at startup. The routed experts remain
+MXFP4. The extra Q8 conversion failed the matched eight-window check
+(mean KL .087811, upper .245680 vs .00136). Keep it experimental.
+`--weights exact` keeps stored BF16. Do not assume exact arithmetic
+from the weight choice. On blocked FP8 KV the eight-window quality
+probe missed the .171547 upper KL budget with both ordinary arithmetic
+(.194019) and `--fast-path bf16-prompt-mma` (.199650). Keep MMA
+opt-in. The R1 slice comparisons in §14.4 include successful winner
+checks but intermediate stream errors still exceed bounds. No
+full-depth release-quality equivalence has been established.
+
+**Local inputs.** PowerShell from this worktree, inside a protocol
+window for commands that touch the GPU or build. Use fresh output
+names and keep the saved comparisons.
+
+```powershell
+$base = 'E:\Infernix\.local\nemochonk\codex-score-1218'
+$study = "$base\basalt-019"
+$ids = "$study\baseline-k0-1"
+$model = "$base\nano-screens-2.infernix"
+$full = 'E:\Infernix\.local\nemochonk\out\mistral5-nano-full-20261218.infernix'
+$py = 'E:\Infernix\.local\venv311-cuda\Scripts\python.exe'
+$tests = '.\build-windows\tests\Release'
+$bench = '.\build-windows\bench\Release\infernix_bench.exe'
+```
+
+Use `$model` for the screened K3 trials. `$full` is the earlier
+artifact without those screens. The source checkpoint is
+`E:\Infernix-Models\sources\NemoChonk-Nano-95B-A7B-Preview`.
+The reference fork is under `E:\Infernix\.local\nemochonk\fork-src`.
+Use §14.4 for the exact reference variants and judgments, and §16.9
+for Basalt commit `6e8f36f1d369f005c683841d57bb78e7a9bbfe27`,
+its source review, actual runs, Nsight captures and comparison caveats.
+There is no need to download it again. The JSON and SQLite captures
+are in `$study`, including `infernix-k3-pp*-combined-*.json` and
+`trace-infernix-k3-pp16384-combined-mma-1.sqlite`.
+
+**Next work, in order.**
+
+1. Close the last run's verification gap. The build, Op checks, benchmark
+   JSON and trace are confirmed. The session ended before collecting
+   the final graph test's exit status. Rerun the §11 commands below.
+   Check served wide K0/K1 at matched cache capacity as well. Keep the
+   4K regression visible. The combined results and unresolved attribution
+   are in §11.
+2. Continue the Basalt-inspired speed work. Run the real-weight P12
+   sweep (§9.9), then the disabled L2 trial (§16.9). Compare the
+   screened K3 implicit 128 chunk with explicit 4096 (§11), including
+   the smaller-cache cost, short-prompt wall time and pressure fallback.
+   Profile K0 and K1 separately. Compare 32768/65536 vs 131072 proposal
+   rows (§9.12) with identical target verification. Only the trial plan
+   exists for narrower screens. Complete draft format, depth, sampled
+   distribution and acceptance trials (§§9.12, 12). Remove unused
+   temporary switches after the controls, including the draft frame cap.
+3. Resolve the numerical gaps in §14.4 on the original masks, inputs
+   and pinned reference. Finish the 64-window quality and noise-twin
+   runs, independent G1, retrieval and long-context checks. Use fresh
+   outputs. Keep lossless, reference, reproducible and opt-in results
+   separate. Check §13's new KV formats (`87d9de1ba`) with their own
+   rollback and packed-BF16 failure tests.
+4. Finish §16 parity. Per-unit preemption and protected Replay,
+   coordinated RAM pressure, tree drafting, full vision and tool
+   checks, launcher packaging, ablation fitting and the remaining
+   release rows still need work. The pressure and tree plans are
+   not implemented by this handover. Reconcile each Pending row
+   against the nearby dated evidence before repeating work. Keep
+   commits local.
+
+**Historical integration status, 2026-12-18**
 
 - **Phase 0 complete.** Checkpoint revision `9cd610c3` is local. The patched reference ran a two-block slice
   (§14.4). The coupling review chose a new Program on the shared expert runtime (§5.1).
@@ -1708,6 +1813,36 @@ walk, and the chunked prefill. Files: `src/ops/linear_attention/gated_delta_net`
 
 ### 9.2 GDP decode, verify, replay records and trees
 
+- **Built (2026-12-19, Codex)** — `5957c4eb7` in
+  `src/ops/linear_attention/gated_delta_net/product.cu`,
+  `tests/ops/test_gated_delta_product.cpp` and
+  `src/core/temporary_switches.cpp`. Removed the GDP block switch.
+  Use eight warps per block from 4096 tokens for the 24-head direct
+  recurrence to allow more simultaneous expert work. Four warps
+  below that on the prompt route. Added a 4097-token direct case.
+  Windows RTX 5090, MSVC Release, CUDA 13.4.92, Python 3.11.15.
+  The following build passed in 326 s. Shared GPU and build locks
+  were held. The guard reported 83083016 KiB free. A later sandboxed
+  `Get-CimInstance Win32_OperatingSystem` query was denied, so the
+  host memory peak is unknown.
+
+  ```powershell
+  .\build_native_target.bat infernix_bench infernix_ops_offloaded_moe_test infernix_ops_recurrent_test infernix_gated_delta_product_bench infernix_mistral5_prefill_real_test infernix-serve infernix infernix-perplexity infernix-certify infernix_bf16_flash_next_sweep
+  & "$tests\infernix_ops_recurrent_test.exe" gated_delta_product
+  & "$tests\infernix_ops_recurrent_test.exe" gated_delta_product_replay
+  .\build-windows\bench\Release\infernix_gated_delta_product_bench.exe --warmup 3 --repeat 15
+  ```
+
+  Both tests passed. JS compared cold graph medians with the four-warp
+  control in `52a029173`. All 15 direct output/state digests matched.
+  For T=1,2,4,7,8,9,15,16,17,32,64,256,1024 the same schedule
+  measured −10.98%, +3.27%, +28.32%, 0%, +0.34%, −0.28%, +0.22%,
+  +3.88%, +8.35%, 0%, +0.36%, +0.04%, −0.01% in order. Worst at
+  T=4 (6.78 → 8.70 µs), cause unresolved. T=4096 and 16384 both
+  +11.01% (2523.97 → 2801.79 and 10087.55 → 11198.05 µs).
+  Retained for the earlier overlap wins. No new arithmetic fault
+  injected. See §11 for the combined results.
+
 - **Built (2026-12-18, Codex)** — `540ec8e92`, `src/models/mistral5/execution/{gdp,trunk}.{h,cpp}`,
   `tests/models/mistral5/{test_gdp_real.cpp,test_trunk_real.cpp}`. A verification
   chain writes QKV to the replay convolution plane, runs read-only convolution
@@ -1968,6 +2103,14 @@ form, and `gdn_replay_fold`'s GDP geometry).
 - **Qualification.** `test_gdn_replay_fold.cpp`, `test_gated_delta_net_replay_record*.cpp`, bench `gdn_replay_bench.cu`.
 
 ### 9.3 GDP parent projection, conv and output
+
+- **Built (2026-12-19, Codex)** — Production check for
+  `0c8c65f65`, `bench/ops/bf16_flash_next_sweep.cu`, §9.2 build
+  for `5957c4eb7`. `infernix_bf16_flash_next_sweep.exe --shape S --invariant-only --t-list 17,65,4096,16383,16384 --warmup 1 --repeat 1 --csv S-invprod-1.csv`
+  passed for m5index, m5gdpgate, m5gdpin, m5gdpout, m5latentdown,
+  m5latentup. Each BF16 word matched the serial control for production
+  and ten candidate grids including short and nearly full tails.
+  No new fault injection. Single timings exercised the sweep only.
 
 - **Claimed (2026-12-19, Codex)** — In the Basalt comparison
   (`786ab2348`), profile the served BF16 GDP and latent
@@ -3239,6 +3382,36 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.8 MXFP4 routed experts (D6): the largest item
 
+- **Built (2026-12-19, Codex)** — `5957c4eb7`, following the
+  crossover in `fc75011d1`. Consolidated the trials in
+  `src/ops/offloaded_sparse_moe/cuda/{mxfp4_a16_mma.cuh,nvfp4_pass.cu}`
+  and removed the MX tile switch in `src/core/temporary_switches.cpp`.
+  Reuse one weight fragment across two 8-column tiles per warp
+  from 8192 and four from 16384. One tile below 8192. The 128-bit
+  rows keep one product per inner call. Same workspace layout.
+  `tests/ops/test_offloaded_moe_mxfp4.cu` exercises top 10 at
+  4096, 8191, 8192, 8193, 16383 and 16384 with period 251 in both
+  activations and logits. It checks repeated routing and every
+  output word against exact results from the first period.
+  - Python 3.11 `-B -c` checked 756 column allocation cases,
+    10000 signed limb recombinations and extreme shifts. Changing
+    a low exponent bit broke the expected equality. No GPU fault
+    injected. Windows 5090 build in §9.2. Set
+    `INFERNIX_MXFP4_EXPERT_FIXTURE` to the semicolon-separated
+    `l5e74` and `l30e1` folders under `E:\Infernix\.local\nemochonk\fixtures`.
+    `infernix_ops_offloaded_moe_test.exe offloaded_moe_mxfp4`
+    passed in 30 s, 78 random and two checkpoint experts,
+    serialized and overlapped transfers including repeats.
+    A16 bit-equal. MXFP8 relative L2/error over peak
+    .00183239/.00383028, MXFP4 .00183825/.00376205.
+  - Same command with `--bench 2 128 256 512 1024 2048 4096 8192 16384`,
+    resident top 10 of 512. One process, µs per layer in order
+    1583.38, 1856.93, 3073.86, 5284.57, 9737.60, 19131.78,
+    26740.98, 41474.36. JS comparison to both original runs
+    from `52a029173`. Through 4096, times fell 0.71–3.42%.
+    At 8192 they fell 29.15/30.45% and at 16384 47.51/45.60%.
+    Different sessions. Use the paired controls below for selection.
+
 - **Claimed (2026-12-19, Codex)** — Reduce inter-kernel
   synchronization in the exact A16 MXFP4 expert pair. Test one
   release after all up stores of a CTA, and serialized wide passes
@@ -4462,6 +4635,27 @@ the code before it the cases fail (an unregistered profile).
   - Bench: `offloaded_moe_wide_bench.cu`.
 
 ### 9.9 Dense projections, ReLU², head
+
+- **Built (2026-12-19, Codex)** — `ad02f5b4a`, claim
+  `1839608af`. Added `--nano` to `bench/ops/bf16_p12_sweep.cu`.
+  This benchmark checks exact unpacking, compares cold graph medians
+  in both orders, checks projection words and samples FP32 head
+  outputs against FP64. No change to runtime packing. On Windows
+  Python 3.11 `-B -c` checked dimensions, layer pattern and
+  safetensors header offsets for the five matrices. Dropping the
+  gate rows failed the expected row count. No build or GPU run yet.
+  - Next, in a guarded window, extract contiguous BF16 bytes from
+    `output.weight` and `layers.7` of the checkpoint. GDP input is
+    `attention.{wq,wk,wv,wo_gate}.weight` in that order, GDP output
+    is `attention.wo.weight`, latent matrices are
+    `routed_expert_{down,up}_proj.weight`. Use a new directory of
+    `bf16_NxK.bin` files. Build `infernix_bf16_p12_sweep` and
+    `infernix_ops_linear_test`. Run `infernix_ops_linear_test.exe linear_bf16_p12`
+    and `infernix_bf16_p12_sweep.exe --nano --real DIR --shape NxK --t-list 1,2,4,8,16,17,128,512,4096 --warmup 3 --repeat 15`
+    for 18432x3072, 3072x1536, 768x3072 and 3072x768.
+    For 262144x3072 use `--t-list 1,2,3,4,5,6,7,8,9,16,17,32,33,64,65`.
+    Measure load peak, cache capacity, scoring and generation if
+    a packed route wins. Preserve the separate screened head path.
 
 - **Claimed (2026-12-19, Codex)** — Measure the §6.1 lossless
   BF16 packing option on the actual vocabulary head, GDP and
@@ -6283,6 +6477,92 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 ---
 
 ## 11. Decode pipeline and prefill
+
+- **Built (2026-12-19, Codex)** — `819e56127` extends explicit
+  single-lane INT8 KV prefill through 16384 to served weights.
+  `src/runtime/engine/mistral5_instance.cpp`,
+  `tests/models/mistral5/test_prefill_real.cpp`, `docs/cli.md`.
+  Added a served test selector and rejection of exact weights
+  above 4096. This does not change implicit chunk selection.
+  Windows RTX 5090 build in §9.2 for `5957c4eb7` passed.
+  Real served K3 ran at 8192 and 16384. The matched-frame
+  K0/K1 tests, invalid width, exact and multiple-lane rejection
+  cases in that test are still due. No new numerical mutation.
+  - Rerun the graph check below first. Its last invocation was
+    scheduled after the trace. The GPU log records release, but
+    the final test output and exit code were not retained.
+    The previous graph test passed (`29dc4b98e`, §9.3).
+    Use a fresh shell, the handover variables and a bounded
+    protocol window. Split runs across windows if needed.
+
+    ```powershell
+    $env:INFERNIX_TEST_MISTRAL5_FULL = $model
+    $env:INFERNIX_TEST_MISTRAL5_CORPUS = "$ids\pp4096.ids"
+    $env:INFERNIX_TEST_MISTRAL5_GRAPHS = '1'
+    $env:INFERNIX_TEST_MISTRAL5_K3 = '1'
+    $env:INFERNIX_TEST_MISTRAL5_VERIFY_FORK = '1'
+    & "$tests\infernix_mistral5_prefill_real_test.exe"
+    if ($LASTEXITCODE) { throw 'graph verification failed' }
+    $env:INFERNIX_TEST_MISTRAL5_GRAPHS = $null
+    $env:INFERNIX_TEST_MISTRAL5_K3 = $null
+    $env:INFERNIX_TEST_MISTRAL5_VERIFY_FORK = $null
+    $env:INFERNIX_TEST_MISTRAL5_CORPUS = "$ids\pp16384.ids"
+    $env:INFERNIX_TEST_MISTRAL5_WIDE_SERVED = '1'
+    foreach ($k in '0','1') {
+        $env:INFERNIX_TEST_MISTRAL5_WIDE = $k
+        & "$tests\infernix_mistral5_prefill_real_test.exe"
+        if ($LASTEXITCODE) { throw "wide check K$k failed" }
+    }
+    ```
+
+- **Built (2026-12-19, Codex)** — Combined measurements of
+  `5957c4eb7` and `819e56127`. Source and build in §§9.2, 9.8
+  and above. No L2 warming. K3, C1, Windows RTX 5090. One
+  fresh process per measurement with one warmup and three
+  repetitions. Stage uses ordinary invariant BF16. MMA adds
+  `--fast-path bf16-prompt-mma`. Repeat both in reverse mode
+  order. Set N equal to the chunk, using pp16384 IDs for 8192.
+  Choose a new JSON path per process.
+
+  ```powershell
+  & $bench --weights $model --weight-set served --max-ctx 32768 --prefill-chunk $N --kv-dtype int8 --warmup 1 --seed 1 --stop-at-eos --expert-state off -o json --spec mtp --draft-tokens 3 --lm-head-draft --corpus $corpus -p $N -r 3 --output-file $out
+  ```
+
+  Python 3.11 `-B -c` parsed the JSON, checked workload, mode,
+  frames and matching routed and hit counts. Rechecked all ten
+  medians at handover. Forward / reverse. TTFT changes use
+  the previous production grid runs (`igrid-prod`) for Stage,
+  and the eight-warp reference without reuse (`tune-mma-0`)
+  for MMA. Those controls ran earlier, so differences include
+  session variation. No Stage measurement at 8192.
+
+  | T | Mode | Frames | TTFT ms | Prefill tok/s | Median TTFT change | Pair range |
+  | --- | --- | --- | --- | --- | --- | --- |
+  | 4096 | Stage | 6553 | 1744.24 / 1718.43 | 2352.84 / 2389.41 | +0.51% / −0.95% | −0.95% to +1.82% |
+  | 4096 | MMA | 6553 | 1363.58 / 1364.03 | 3011.10 / 3010.37 | +0.44% / +0.82% | −0.16% to +2.17% |
+  | 8192 | MMA | 6163 | 2042.60 / 2033.70 | 4019.44 / 4036.84 | −2.23% / −3.14% | −3.46% to −1.50% |
+  | 16384 | Stage | 5382 | 4807.40 / 4797.86 | 3412.96 / 3418.09 | −7.04% / −9.92% | −9.93% to −6.29% |
+  | 16384 | MMA | 5382 | 3347.49 / 3339.64 | 4901.27 / 4912.63 | −9.54% / −9.34% | −9.94% to −9.09% |
+
+  - At 4096, Stage improved in 2/6 pairs and MMA in 1/6.
+    No reliable gain at that width. At 8192 and 16384 every
+    pair improved vs those controls. Against the selected
+    experimental schedules MMA median TTFT changed −0.23/−0.82%
+    at 8192 and +0.31/−0.17% at 16384. The widest chunk costs
+    1171 frames vs 4096. Recheck a four-warp control at 4096
+    with everything else fixed before attributing the regressions.
+    Basalt K3 recorded 3453.63 and 11229.61 tok/s at 4K and
+    16K. Both Infernix modes still trail it. See §16.9 for
+    differences in precision, history, reuse and timing boundaries.
+  - `nsys profile` with §16.9 flags, 16384 MMA,
+    `-r 1 --profile-measured`. Python 3.11 read-only SQLite
+    query on `CUPTI_ACTIVITY_KIND_KERNEL` and `StringIds`
+    found 18338 kernels spanning 3306.69 ms. Summed durations
+    in ms include expert tiles 1661.91, staging 1304.43,
+    attention 699.38, GDP 399.53, BF16 MMA 296.08, MXFP8 MMA
+    184.11, hidden encoding 176.90, score shards 100.13 and
+    attention merge 51.41. They overlap. No decode inference
+    or quality conclusion from these prefill numbers.
 
 - **Claimed (2026-12-18, Codex)** — Time shared MXFP4 staging
   against the current serial inner passes. Overlap non-landing
@@ -10742,6 +11022,52 @@ Tests taken from bugs other engines found on related Ops:
 | `--loop-adapter` | none published | refused | N/A (input) | refusal | Pending |
 
 ### 16.9 Launcher, docs, comparison
+
+- **Built (2026-12-19, Codex)** — `5bcc10a1c`. Nano PEFT
+  checkpoint matching, steering controls and gate guidance in
+  `src/launcher/artifact_scan.{cpp,h}`,
+  `apps/launcher/web/src/pages/{Ablation.tsx,configure/options.ts}`,
+  `tools/ablate/ablatelib/{auto,gate}.py`,
+  `tests/{test_launcher.cpp,test_ablate_tools.py}` and
+  `docs/{launcher,ablate-fitting}.md`. The weight picker distinguishes
+  all three load modes on the same artifact and excludes draft
+  weights from the footprint estimates.
+  - Windows Python 3.11.15, CUDA hidden.
+    `python.exe -B -m py_compile tools/ablate/ablatelib/auto.py tools/ablate/ablatelib/gate.py tests/test_ablate_tools.py`
+    passed. `python.exe -B -m pytest -q -p no:cacheprovider tests/test_launcher_option_coverage.py --tb=short`
+    initially caught missing default descriptions. Fixed the help.
+    All five passed again at handover. Added wrong base, missing
+    base, repackaged base and wrong sidecar row count cases in C++.
+    Their native run is pending. No new model quality claim.
+  - **Pending packaging.** The checked-in compressed launcher asset
+    still predates these edits. With locks, run
+    `npm.cmd --prefix apps/launcher/web test`,
+    `npm.cmd --prefix apps/launcher/web run build`,
+    `build_native_target.bat infernix-launcher infernix_launcher_test`,
+    `infernix_launcher_test.exe` and, with the dependencies in
+    `tools/ablate/requirements.txt`, `python.exe -B -m pytest -q tests/test_ablate_tools.py tests/test_ablate_fixes.py`.
+    Check the generated asset, run the loopback and fit checks and
+    commit only the resulting owned changes.
+  - Handover checks across `5957c4eb7`, `819e56127`,
+    `5bcc10a1c` and `ad02f5b4a` used `git diff --check` and
+    `git diff --cached --check` by path. Both passed. Python
+    3.11 `-B -c` checked local file links, table widths and
+    the referenced implementation commits in this handover.
+    No new GPU or build window for the handover.
+
+- **Built (2026-12-19, Codex)** — `5957c4eb7` includes a
+  disabled next-layer cache warming trial in
+  `src/models/mistral5/program/experts.cpp` and
+  `src/core/temporary_switches.cpp`. The §9.2 build and
+  §11 comparisons used the default zero budget. No active
+  budget tested or promoted. For the claimed trial set
+  `INFERNIX_TMP_MISTRAL5_L2_MIB` to 0, 8, 24 and 48 in
+  fresh processes. Use the §11 command with chunk 4096,
+  K1 and K3, replacing the corpus and length with
+  `--prompt-ids $ids\CASE.ids -n 127` for conv, struct and
+  prose. Repeat promising results in reverse order. Verify
+  generated IDs on the same histories. No fault injection.
+  Remove the trial switch once decided.
 
 - **Claimed (2026-12-19, Codex)** — Verify the Nano adapter
   controls against the launcher's model scan and bring the
