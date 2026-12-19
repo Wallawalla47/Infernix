@@ -184,11 +184,19 @@ void graph_test(const char* path, const char* corpus) {
     std::vector<std::uint32_t> reference[2];
     std::vector<TokenId> expected;
     unsigned long long gold_drafts = 0, gold_accepted = 0;
-    for (int mode = 0; mode < (deep ? 6 : 4); ++mode) {
+    const bool check_fork = deep && std::getenv("INFERNIX_TEST_MISTRAL5_VERIFY_FORK");
+    // A 512-token prompt still uses the transfer stream, but leaves
+    // less than 40 records in the expert arena for K3 verification.
+    // Only compare different chunks on the invariant arithmetic.
+    const bool check_small = check_fork && !opts.fast_paths && !blocked;
+    const int modes = check_small ? 7 : deep ? 6 : 4;
+    for (int mode = 0; mode < modes; ++mode) {
+        const bool small = mode == 6;
+        if (small) { opts.prefill_chunk = 512; }
         const auto before = ops::testing::moe_forked_calls(4);
         const auto lost = ops::testing::moe_lost_forks(4);
         const bool draft = mode >= 2;
-        opts.use_cuda_graph = (mode & 1) != 0;
+        opts.use_cuda_graph = small || (mode & 1) != 0;
         if (draft) {
             opts.speculative.backend = SpeculativeBackend::Mtp;
             opts.speculative.draft_tokens = mode >= 4 ? 3 : 1;
@@ -243,12 +251,14 @@ void graph_test(const char* path, const char* corpus) {
             throw std::runtime_error("graph changed proposal verification");
         }
         std::printf("sparse continuation accepted %llu/%llu\n", gold_accepted, gold_drafts);
-        if (mode >= 4 && std::getenv("INFERNIX_TEST_MISTRAL5_VERIFY_FORK")) {
+        if (mode >= 4 && check_fork) {
             const auto calls = ops::testing::moe_forked_calls(4) - before;
             const auto missed = ops::testing::moe_lost_forks(4) - lost;
             std::printf("four-column expert calls forked %llu missed %llu\n",
                         static_cast<unsigned long long>(calls), static_cast<unsigned long long>(missed));
-            if (!calls || missed) { throw std::runtime_error("K3 expert staging missed its verification fork"); }
+            if (missed || (small && calls) || (!small && !calls)) {
+                throw std::runtime_error("K3 expert staging used the wrong verification route");
+            }
         }
     }
     std::printf("PASS eager and graph dense/sparse logits, greedy IDs and %s acceptance\n",
