@@ -49,6 +49,7 @@ void launch_prepare_a16_rows(const Tensor& x, const offloaded_moe::ExpertShape& 
                              const offloaded_moe::wide::ExpertsWorkspace& layout, cudaStream_t stream);
 void launch_prepare_a4_nmma(int max_jobs, const offloaded_moe::wide::ExpertsWorkspace& layout, cudaStream_t stream);
 // An MXFP4 bank (Mistral 5; narrow_mxfp4.cuh): x encoded once per call, then every job of a pass at every width.
+void launch_encode_mxfp4(const Tensor& x, std::uint8_t* codes, cudaStream_t stream);
 void launch_prepare_mxfp4(const Tensor& x, int max_jobs, const offloaded_moe::wide::ExpertsWorkspace& layout,
                           cudaStream_t stream);
 void launch_pass_mxfp4(const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,

@@ -435,19 +435,26 @@ void launch_prepare_mxfp4(const Tensor& x, int max_jobs, const moe::wide::Expert
     check_launch("MXFP4 prepare");
 }
 
-// MXFP8 inputs use a separate grouped product on the same record.
-#include "ops/offloaded_sparse_moe/cuda/mxfp4_a8.cuh"
+// MXFP8 and MXFP4 inputs use a separate grouped product on the same record.
+#include "ops/offloaded_sparse_moe/cuda/mxfp4_mx.cuh"
 #include "ops/offloaded_sparse_moe/cuda/mxfp4_a16_mma.cuh"
+
+void launch_encode_mxfp4(const Tensor& x, std::uint8_t* codes, cudaStream_t stream) {
+    nano_mx::prepare4(x, codes, stream);
+}
 
 // One pass: an up CTA per kMxfp4UpGroups row groups and a down CTA per row group of each job.
 void launch_pass_mxfp4(const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,
                        const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
                        const moe::wide::ExpertsWorkspace& layout, bf16* outputs, cudaStream_t stream, PassPhase phase,
                        PassPart part, int columns) {
-    if (source.wide_a16 == moe::WideA16::kA8) {
-        nano_a8::launch({dispatch, source, job_records, layout.x_limbs,
-                         layout.x_limbs + static_cast<std::size_t>(columns) * nano_a8::kX, layout.h_rows,
-                         outputs, base, top_k, phase}, jobs, columns, stream, part);
+    const bool a4 = source.activation == moe::ExpertActivation::kA4;
+    if (a4 || source.wide_a16 == moe::WideA16::kA8) {
+        const auto bytes = static_cast<std::size_t>(columns) * (nano_mx::kX / (a4 ? 2 : 1));
+        const nano_mx::Arguments p{dispatch, source, job_records, layout.x_limbs, layout.x_limbs + bytes,
+                                    layout.h_rows, outputs, base, top_k, phase};
+        if (a4) { nano_mx::launch<true>(p, jobs, columns, stream, part); }
+        else { nano_mx::launch<false>(p, jobs, columns, stream, part); }
         return;
     }
     Mxfp4Args args{dispatch, source, top_k, job_records, flags, base, layout.x_limbs, layout.x_emax,

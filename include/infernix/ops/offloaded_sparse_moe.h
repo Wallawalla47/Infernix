@@ -261,6 +261,10 @@ struct MoeFetchChannel {
 /// mxfp8_activation with FlushToZero. Each matrix accumulates native scaled E4M3
 /// products in FP32 by ascending K32, rounding to BF16. Apply the routed clamped ReLU²
 /// table to the rounded up output before encoding h. No CPU channel on this route.
+/// ExpertActivation::kA4 (wide_a16 left at kExact) selects one MXFP4 activation
+/// per 32 values for x and h. Use the smallest power of two covering max(abs)/6,
+/// flush groups with exponent code zero, round E2M1 ties to even. Same BF16
+/// boundaries and GPU-only execution as MXFP8, with K64 FP32 accumulation.
 struct MoeGgmlBank {
     QType gate_up_format       = QType::NVFP4_MUL;
     QType down_format          = QType::NVFP4_MUL;
@@ -318,7 +322,8 @@ struct MoeExpertSource {
     unsigned long long* wait_ns = nullptr;
     std::uint64_t record_stride      = 0;
     const offloaded_moe::ExpertScales* scales = nullptr;
-    // The layer's expert arithmetic: W4A4 with stored input scales (§16.2), or W4A16 for experts
+    // The layer's expert arithmetic: W4A4 with stored input scales (§16.2) or dynamic
+    // scales on MXFP4 banks (see MoeGgmlBank), or W4A16 for experts
     // stored without activation scales (§16.2.1; scales then hold the multipliers in alpha_*). The
     // CPU channel's service must compute with the same arithmetic.
     offloaded_moe::ExpertActivation activation = offloaded_moe::ExpertActivation::kA4;

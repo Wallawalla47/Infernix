@@ -1947,7 +1947,8 @@ bool cpu_served(const Tensor& x, const MoeExpertSource& source) {
 }
 
 void require_cpu_channel(const Tensor& x, const MoeExpertSource& source) {
-    require(!mxfp4_bank(source) || source.wide_a16 == moe::WideA16::kExact,
+    require(!mxfp4_bank(source) || (source.wide_a16 == moe::WideA16::kExact &&
+                                    source.activation == moe::ExpertActivation::kA16),
             "MXFP4 CPU misses require A16 expert arithmetic");
     require(source.cpu.request != nullptr && source.cpu.x != nullptr && source.cpu.y != nullptr &&
                 source.cpu.done != nullptr && source.cpu.sequence != nullptr &&
@@ -2005,7 +2006,9 @@ void prepare_x(const Tensor& x, const MoeExpertSource& source, std::int32_t max_
     const bool nvfp4_a8_wide = nvfp4_a8_wide_call(source, columns);
     if (layout.x_acts != nullptr && !nvfp4_a8) { launch_ring_prepare(x, layout, static_cast<int>(max_jobs), stream); }
     if (mxfp4_bank(source)) {
-        if (source.wide_a16 == moe::WideA16::kA8) {
+        if (source.activation == moe::ExpertActivation::kA4) {
+            moe_nvfp4::launch_encode_mxfp4(x, layout.x_limbs, stream);
+        } else if (source.wide_a16 == moe::WideA16::kA8) {
             Tensor q(layout.x_limbs, DType::FP8_E4M3FN, {x.ne[0], columns});
             Tensor e(layout.x_limbs + q.bytes(), DType::U8, {x.ne[0] / 32, columns});
             mxfp8_activation(x, q, e, Mxfp8ZeroScale::FlushToZero, stream);
@@ -2142,15 +2145,16 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     const bool ggml  = ggml_bank(source);
     const bool fp8   = source.ggml.gate_up_format == QType::FP8_E4M3FN_B128;
     const bool mxfp4 = mxfp4_bank(source);
-    // The exact A16 and native MXFP8 routes share the activation table.
+    // Exact A16 and native MX routes share the activation table.
     require(!mxfp4 || (moe::wide::mxfp4_call_supported(source.shape, source.activation, source.wide_a16) &&
                        source.ggml.down_format == QType::MXFP4_E2M1_G32_E8M0 &&
                        source.ggml.record_bytes == moe::mxfp4_record_bytes(source.shape) &&
                        (source.wide_a16 == moe::WideA16::kLossless || source.ggml.relu2 != nullptr) &&
                        !source.ggml.a8),
             "experts: MXFP4 needs Nano ungated records and either lossless or a ReLU squared table");
-    require(!mxfp4 || source.wide_a16 != moe::WideA16::kA8 || !source.cpu.request,
-            "MXFP4 with MXFP8 activations cannot use A16 CPU misses");
+    require(!mxfp4 || !source.cpu.request || (source.activation == moe::ExpertActivation::kA16 &&
+                                              source.wide_a16 == moe::WideA16::kExact),
+            "MXFP4 CPU misses require A16 expert arithmetic");
     require(mxfp4 || moe::wide::shape_supported(source.shape, source.activation, source.wide_a16, ggml && !fp8, fp8),
             "experts: this expert geometry is registered for NVFP4 W4A16 banks on the exact, A4 residual, 8-bit and "
             "reference routes (and Qwen4-35B-A3B's for NVFP4 W4A4 banks off the lossless route and block-FP8 banks on the "
@@ -2180,7 +2184,7 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     require(source.narrow_a16 != moe::NarrowA16::kA8 ||
                 (source.activation == moe::ExpertActivation::kA16 && !ggml && source.wide_a16 != moe::WideA16::kLossless),
             "experts: the 8-bit activation route (--a8-activations) takes NVFP4 W4A16 banks off the lossless route");
-    require(!ggml || (source.activation == moe::ExpertActivation::kA16 && source.ggml.record_bytes % 16 == 0 &&
+    require(!ggml || ((mxfp4 || source.activation == moe::ExpertActivation::kA16) && source.ggml.record_bytes % 16 == 0 &&
                       (mxfp4 || (source.ggml.gate_row_bytes > 0 && source.ggml.down_row_bytes > 0))),
             "a ggml bank takes the A16 workspace");
     require(!source.ggml.a8 || (ggml && source.ggml.gate_up_format != QType::FP8_E4M3FN_B128 &&

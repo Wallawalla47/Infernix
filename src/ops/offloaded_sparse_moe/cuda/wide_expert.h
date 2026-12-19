@@ -175,9 +175,11 @@ inline constexpr int kRingCounterSlots = 3; // one per concurrent pass phase (Al
 }
 
 // Whether a call of an MXFP4 bank (Mistral 5; nvfp4_pass.cu's narrow_mxfp4.cuh) exists: its ungated records at
-// kMistral5Shape on the A16, MXFP8 activation or lossless tile routes.
+// kMistral5Shape on the A16, MXFP8 or MXFP4 activation or lossless tile routes.
 [[nodiscard]] inline bool mxfp4_call_supported(const ExpertShape& shape, ExpertActivation activation, WideA16 wide_a16) {
-    return shape == kMistral5Shape && activation == ExpertActivation::kA16 &&
+    if (shape != kMistral5Shape) { return false; }
+    if (activation == ExpertActivation::kA4) { return wide_a16 == WideA16::kExact; }
+    return activation == ExpertActivation::kA16 &&
            (wide_a16 == WideA16::kExact || wide_a16 == WideA16::kA8 || wide_a16 == WideA16::kLossless);
 }
 

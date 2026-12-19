@@ -268,30 +268,32 @@ void lossless_bank() {
     check(!workspace.verify_guards("lossless MXFP4") && !output.verify_guards("lossless MXFP4"), "lossless bounds");
 }
 
-namespace mx8_test {
+namespace mx_test {
 using namespace infernix;
 namespace test = infernix::test;
 
 // Independent scalar oracle. UE8M0 multiplies an exact E2M1 value
-// from the unpacked source, before any RG16 row pairing. Both MXFP8
+// from the unpacked source, before any RG16 row pairing. Both activation
 // roundings and the BF16 boundaries are part of the expert contract.
 double round_bf16(double x) {
     return test::bf16_to_f32(test::f32_to_bf16(static_cast<float>(x)));
 }
 
-void quantize(std::vector<double>& v) {
-    static const auto values = [] {
+void quantize(std::vector<double>& v, bool a4) {
+    static const auto e4m3 = [] {
         std::vector<double> table;
         for (int b = 0; b < 127; ++b) {
             table.push_back(std::ldexp((b < 8 ? 0 : 8) + b % 8, std::max(1, b / 8) - 10));
         }
         return table;
     }();
+    static const std::vector<double> e2m1{0, 0.5, 1, 1.5, 2, 3, 4, 6};
+    const auto& values = a4 ? e2m1 : e4m3;
     for (std::size_t offset = 0; offset < v.size(); offset += 32) {
         double maximum = 0;
         for (int i = 0; i < 32; ++i) { maximum = std::max(maximum, std::abs(v[offset + i])); }
         int exponent = -127;
-        while (std::ldexp(448.0, exponent) < maximum) { ++exponent; }
+        while (std::ldexp(values.back(), exponent) < maximum) { ++exponent; }
         for (int i = 0; i < 32; ++i) {
             auto& f = v[offset + i];
             const double a = exponent == -127 ? 0 : std::ldexp(std::abs(f), -exponent);
@@ -319,20 +321,21 @@ std::vector<double> linear(const Plain& m, const std::vector<double>& x) {
     return y;
 }
 
-std::vector<double> expert(const Plain& up, const Plain& down, const std::uint16_t* input) {
+std::vector<double> expert(const Plain& up, const Plain& down, const std::uint16_t* input, bool a4) {
     std::vector<double> x(up.k);
     for (int i = 0; i < up.k; ++i) { x[i] = test::bf16_to_f32(input[i]); }
-    quantize(x);
+    quantize(x, a4);
     auto h = linear(up, x);
     for (double& v : h) {
         const double clipped = round_bf16(16 * std::tanh(round_bf16(v) / 16));
         v = clipped > 0 ? round_bf16(clipped * clipped) : 0;
     }
-    quantize(h);
+    quantize(h, a4);
     return linear(down, h);
 }
 
-void test_bank(const Bank& bank, const std::uint16_t* table) {
+void test_bank(const Bank& bank, const std::uint16_t* table, bool a4) {
+    const std::string name = a4 ? "MXFP4 x MXFP4" : "MXFP4 x MXFP8";
     constexpr auto shape = moe::kMistral5Shape;
     constexpr int H = 768, K = 10, E = 12, period = 17;
     const auto bytes = moe::mxfp4_record_bytes(shape);
@@ -342,6 +345,16 @@ void test_bank(const Bank& bank, const std::uint16_t* table) {
     for (auto& v : samples) { v = test::f32_to_bf16(normal(rng)); }
     std::fill_n(samples.begin() + H, 32, 1); // tiny, flushed
     for (int j = 0; j < H; j += 32) { samples[2 * H + j] = 0x4200; } // coarse groups
+    if (a4) {
+        // Include ties, the last representable peak and its BF16
+        // successor. Change adjacent groups' scales independently.
+        constexpr float ties[] = {0.25F, 0.75F, 1.25F, 1.75F, 2.5F, 3.5F, 5.0F, 6.0F};
+        for (int i = 0; i < H; ++i) {
+            float value = (i & 8 ? -1 : 1) * ties[i % 8];
+            if (i % 64 == 32) { value = 6.03125F; }
+            samples[3 * H + i] = test::f32_to_bf16(std::ldexp(value, i / 64 % 5 - 2));
+        }
+    }
     std::vector<int> indices(period * K);
     for (int i = 0; i < period * K; ++i) {
         indices[i] = i % K < 8 ? i % K : 8 + (i % K - 8 + i / K) % 4;
@@ -360,7 +373,7 @@ void test_bank(const Bank& bank, const std::uint16_t* table) {
         workers.emplace_back([&] {
             for (int j = next++; j < period * K; j = next++) {
                 const int e = which(indices[j]);
-                auto y = expert(bank.up[e], bank.down[e], samples.data() + (j / K) * H);
+                auto y = expert(bank.up[e], bank.down[e], samples.data() + (j / K) * H, a4);
                 std::copy(y.begin(), y.end(), oracle.begin() + j * H);
             }
         });
@@ -375,14 +388,14 @@ void test_bank(const Bank& bank, const std::uint16_t* table) {
                                 .record_stride = bytes, .scales = static_cast<moe::ExpertScales*>(scales.p),
                                 .staging_base = static_cast<std::uint8_t*>(staging.p), .staging_slots = 3};
     source.shape = shape;
-    source.activation = moe::ExpertActivation::kA16;
-    source.wide_a16 = moe::WideA16::kA8;
+    source.activation = a4 ? moe::ExpertActivation::kA4 : moe::ExpertActivation::kA16;
+    source.wide_a16 = a4 ? moe::WideA16::kExact : moe::WideA16::kA8;
     source.ggml = {.gate_up_format = QType::MXFP4_E2M1_G32_E8M0, .down_format = QType::MXFP4_E2M1_G32_E8M0,
                    .record_bytes = bytes, .relu2 = table};
     cudaStream_t stream;
-    cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "MX8 stream");
+    cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "MX stream");
     std::vector<std::uint16_t> gold;
-    // A8 linear criterion. No NaNs, relative L2 plus gross-error cap
+    // Same reduction limits for both activation formats. No NaNs, relative L2 plus gross-error cap
     // against the peak reference. Check each routed expert separately.
     constexpr test::ReductionCriterion limit{0.04, 1.0 / 256, 0.06};
     double worst = 0, peak = 0;
@@ -414,14 +427,14 @@ void test_bank(const Bank& bank, const std::uint16_t* table) {
         call(source);
         test::cuda_synchronize(stream);
         const auto bits = test::from_device<std::uint16_t>(out.data(), H * entries);
-        const auto label = "MXFP4 x MXFP8 T=" + std::to_string(count);
+        const auto label = name + " T=" + std::to_string(count);
         if (count == 1) {
             auto invalid = source;
             moe::MissRequest dummy{};
             invalid.cpu.request = &dummy;
             bool rejected = false;
             try { call(invalid); } catch (const std::invalid_argument&) { rejected = true; }
-            check(rejected, "MXFP8 permitted A16 CPU channel");
+            check(rejected, name + " permitted A16 CPU channel");
         }
         if (count == 1 || count == 17 || count == 513) {
             DecodeGraphDefinition def;
@@ -466,11 +479,11 @@ void test_bank(const Bank& bank, const std::uint16_t* table) {
             }
         }
     }
-    cuda_check(cudaStreamDestroy(stream), "MX8 stream");
-    check(mutated, "MXFP8 oracle missed swapped row halves");
-    std::printf("MXFP4 x MXFP8, worst per-entry relative L2 %.8g, max error/peak %.8g\n", worst, peak);
+    cuda_check(cudaStreamDestroy(stream), "MX stream");
+    check(mutated, name + " oracle missed swapped row halves");
+    std::printf("%s, worst per-entry relative L2 %.8g, max error/peak %.8g\n", name.c_str(), worst, peak);
 }
-} // namespace mx8_test
+} // namespace mx_test
 
 void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2, const std::uint16_t* d_relu2,
          std::mt19937& rng) {
@@ -860,7 +873,7 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
 // 279); 32 makes a row of every row group wide, so every warp and down CTA sums in int128 (option (1) of design
 // §9.8(a)'s WS3 decision, all rows int128).
 void bench(int spread, const std::vector<int>& widths, const std::uint16_t* d_relu2, std::mt19937& rng,
-           moe::WideA16 route) {
+           moe::WideA16 route, moe::ExpertActivation activation) {
     const moe::ExpertShape shape = moe::kMistral5Shape;
     const int H = shape.hidden;
     constexpr int experts = 512, top_k = 10, distinct = 32, routings = 16, reps = 20;
@@ -913,7 +926,7 @@ void bench(int spread, const std::vector<int>& widths, const std::uint16_t* d_re
         auto* d_x = device_copy(x);
         void* d_workspace = nullptr;
         cuda_check(cudaMalloc(&d_workspace, infernix::ops::moe_experts_workspace_bytes(shape, max_jobs, entries, columns,
-                                                                                      moe::ExpertActivation::kA16,
+                                                                                      activation,
                                                                                       route)),
                    "cudaMalloc");
         std::uint16_t* d_out = nullptr;
@@ -922,7 +935,7 @@ void bench(int spread, const std::vector<int>& widths, const std::uint16_t* d_re
         infernix::ops::MoeExpertSource source{.frame_base = d_frames_base, .frames = d_frames, .host_records = d_frames_base,
                                               .record_stride = stride, .scales = d_scales, .staging_base = nullptr,
                                               .staging_slots = 0};
-        source.activation   = moe::ExpertActivation::kA16;
+        source.activation   = activation;
         source.shape        = shape;
         source.frame_stride = stride;
         source.wide_a16     = route;
@@ -991,19 +1004,22 @@ INFERNIX_OP_TEST(offloaded_moe_mxfp4) {
         moe::mxfp4_relu2_table(kClamp, relu2.data());
         auto* d_relu2 = device_copy(relu2);
         const bool mx8 = argc > 1 && std::strcmp(argv[1], "--bench-a8") == 0;
-        if (mx8 || (argc > 1 && std::strcmp(argv[1], "--bench") == 0)) {
+        const bool mx4 = argc > 1 && std::strcmp(argv[1], "--bench-a4") == 0;
+        if (mx8 || mx4 || (argc > 1 && std::strcmp(argv[1], "--bench") == 0)) {
             const int spread = argc > 2 ? std::atoi(argv[2]) : 2;
             std::vector<int> widths;
             for (int i = 3; i < argc; ++i) { widths.push_back(std::atoi(argv[i])); }
             if (widths.empty()) { widths = {1, 2, 4, 8, 16, 64}; }
-            std::puts(mx8 ? "MXFP4 x MXFP8" : "MXFP4 x A16");
-            bench(spread, widths, d_relu2, rng, mx8 ? moe::WideA16::kA8 : moe::WideA16::kExact);
+            std::puts(mx8 ? "MXFP4 x MXFP8" : mx4 ? "MXFP4 x MXFP4" : "MXFP4 x A16");
+            bench(spread, widths, d_relu2, rng, mx8 ? moe::WideA16::kA8 : moe::WideA16::kExact,
+                  mx4 ? moe::ExpertActivation::kA4 : moe::ExpertActivation::kA16);
             cudaFree(d_relu2);
             return 0;
         }
         lossless_bank();
         const Bank bank = make_bank(80, rng);
-        mx8_test::test_bank(bank, d_relu2);
+        mx_test::test_bank(bank, d_relu2, false);
+        mx_test::test_bank(bank, d_relu2, true);
         std::printf("bank: %d checkpoint experts", bank.fixtures);
         for (int e = 0; e < bank.fixtures; ++e) { std::printf(" %s", bank.names[static_cast<std::size_t>(e)].c_str()); }
         std::printf(", %d random\n", static_cast<int>(bank.records.size()) - bank.fixtures);
@@ -1042,6 +1058,6 @@ INFERNIX_OP_TEST(offloaded_moe_mxfp4) {
         std::fprintf(stderr, "%d MXFP4 expert checks failed\n", g_failures);
         return 1;
     }
-    std::printf("MXFP4 experts: A16 bit-equal to the exact expert, MXFP8 within bounds, repeatable\n");
+    std::printf("MXFP4 experts: A16 bit-equal to the exact expert, MXFP8 and MXFP4 inputs within bounds, repeatable\n");
     return 0;
 }
