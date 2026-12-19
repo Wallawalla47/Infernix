@@ -173,7 +173,7 @@ private:
     bool make_room(std::uint32_t pages);
     void run(std::span<const SequenceHandle> rows, int width, bool decode, bool head, bool verify = false);
     void forward_body(const SparseMqaCall& sparse, std::span<GdpState> recurrent,
-                      bool decode, bool head, int landing_slots, Tensor embedded = {});
+                      bool decode, bool head, int landing_slots, Tensor embedded = {}, DeviceSpan borrowed = {});
     Tensor image_input(SequenceHandle s, const Tensor& ids);
     DecodeGraphExecutable& graph(int batch, int width, int bound);
     SparseMqaCall page_call(std::span<const SequenceHandle> rows, int shift, int width, bool verify = false);
@@ -247,6 +247,7 @@ private:
         cudaStream_t transfer = nullptr;
         cudaEvent_t events[5]{};
         bool overlap_prefill = false;
+        int loan_slots = 0;
         Stage() = default;
         Stage(const Stage&) = delete;
         Stage& operator=(const Stage&) = delete;

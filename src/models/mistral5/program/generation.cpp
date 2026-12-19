@@ -181,7 +181,7 @@ Tensor Program::image_input(SequenceHandle s, const Tensor& ids) {
 }
 
 void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recurrent,
-                           bool decode, bool head, int landing_slots, Tensor embedded) {
+                           bool decode, bool head, int landing_slots, Tensor embedded, DeviceSpan borrowed) {
     const auto stream = device_.stream;
     const auto selectors = sparse.batch.table_rows;
     const int batch = sparse.batch.batch, width = sparse.batch.width;
@@ -196,6 +196,7 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
     }
     TrunkCall call{.recurrent = recurrent, .attention = state_.attention, .residency = sources_};
     if (cache_) {
+        const auto staging = borrowed.data ? borrowed : plan_.staging.bind(backing_);
         for (std::size_t i = 0; i < sources_.size(); ++i) {
             auto& source = sources_[i];
             if (cpu_) { source.cpu = decode ? cpu_->channel(static_cast<int>(i)) : ops::MoeCpuChannel{}; }
@@ -203,7 +204,9 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
             // All ten jobs per column fit in one pass at K0/K1.
             source.fork_stream = decode ? stage_.transfer : nullptr;
             source.overlap_stream = !decode && n >= 512 && stage_.overlap_prefill ? stage_.transfer : nullptr;
-            source.staging_slots = source.overlap_stream ? plan_.staging_slots : std::min(32, plan_.staging_slots);
+            source.staging_base = static_cast<std::uint8_t*>(staging.data);
+            source.staging_slots = borrowed.data ? static_cast<int>(staging.bytes / source.frame_stride)
+                : source.overlap_stream ? plan_.staging_slots : std::min(32, plan_.staging_slots);
         }
         call.route_log = cache_->route_log();
         call.route_stride = cache_->route_stride();
@@ -263,6 +266,21 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     }
     const Tensor embedded = !decode && model_.vision ? image_input(rows.front(), ids) : Tensor{};
     if (cpu_ && decode) { cpu_->wake(); }
+    using Cache = runtime::expert_offload::ExpertResidency;
+    Cache::LeaseHold hold;
+    if (!decode && stage_.loan_slots && n >= 512) {
+        // Only the full pinned bank uses this stream. All of its
+        // frames have the same pitch. After an image window has
+        // returned, lend before reserving any landing destinations.
+        const auto available = cache_->lendable_bytes();
+        const auto pitch = cache_->lend_pitch();
+        for (int slots = stage_.loan_slots; pitch && slots >= 64; slots /= 2) {
+            if (slots * pitch > available) { continue; }
+            const std::array writers{device_.transfer_stream, stage_.transfer};
+            hold = Cache::LeaseHold(*cache_, cache_->lend(slots * pitch, stream, writers), stream);
+            break;
+        }
+    }
     if (cache_) { cache_->before_round(stream, !model_.lossless && decode); }
     if (decode && !graphs_.empty()) {
         if (batch == 1 && !verify) {
@@ -273,8 +291,23 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
         }
         graph(batch, width, sparse.batch.context_bound).launch(stream);
     } else {
-        forward_body(sparse, recurrent, decode, head, cache_ ? static_cast<int>(cache_->reserved_per_layer()) : 0,
-                     embedded);
+        try {
+            forward_body(sparse, recurrent, decode, head, cache_ ? static_cast<int>(cache_->reserved_per_layer()) : 0,
+                         embedded, hold.get().memory);
+        } catch (...) {
+            if (hold.get().valid()) {
+                // A partial launch can fail before the expert merge
+                // joins both streams. The lease destructor may issue
+                // new loads, so retire every writer first.
+                (void)stage_.drain();
+                (void)cudaStreamSynchronize(device_.transfer_stream);
+                (void)cudaStreamSynchronize(stream);
+            }
+            throw;
+        }
+        // All expert branches have joined compute. The route log
+        // and actual landings are separate from staged records.
+        if (hold.get().valid()) { hold.give_back(); }
     }
     if (plan_.drafts && !verify) {
         for (int i = 0; i < batch; ++i) { record_history(rows[i], i * width, width, false, embedded); }
