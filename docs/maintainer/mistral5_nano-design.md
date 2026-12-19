@@ -1820,6 +1820,36 @@ form, and `gdn_replay_fold`'s GDP geometry).
   paired end-to-end timing, and IQS qualification for changes
   to the reduction or cast boundaries before enabling by default.
 
+- **Built (2026-12-19, Codex)** — `36a737996` extends
+  `bench/ops/bf16_flash_next_sweep.cu` with served Nano
+  shapes and a separate invariant baseline. §16.9 lists
+  the Windows RTX 5090 build. Ran
+  `infernix_bf16_flash_next_sweep.exe --shape S --t-list 17,32,64,128,256,512,1024,2048,4096,8192,16384 --warmup 1 --repeat 5 --csv S-1.csv`
+  for each row. All five passed. Python 3.11 `-B -c` read
+  cold-L2 graph medians from each CSV. Time in microseconds,
+  invariant / fastest candidate. Last column covers all 11
+  widths. The schedule generator allows 2% for fewer seams.
+
+  | S | T=17 | T=4096 | T=16384 | Ratio range |
+  | --- | --- | --- | --- | --- |
+  | m5gdpin | 144/66.69 | 20527.94/1966.21 | 83110.75/7956.61 | 2.16–10.81 |
+  | m5gdpout | 19.04/10.82 | 2736.26/189.06 | 10916.03/678.50 | 1.76–16.09 |
+  | m5latentdown | 21.02/8.80 | 3391.62/111.20 | 13567.14/359.62 | 2.39–37.73 |
+  | m5latentup | 13.44/6.75 | 1762.46/98.94 | 7049.18/367.23 | 1.99–19.20 |
+  | m5gdpgate | 21.09/8.80 | 2857.09/27.23 | 11419.46/76.38 | 2.40–149.50 |
+
+  No fault injection. These are tile timings only. Use the
+  existing 96-row selector for gates. It took 99.46 µs at
+  16384, slower than the fastest tile. Check numerical error
+  and end-to-end impact separately.
+
+- **Claimed (2026-12-19, Codex)** — Extend the existing served
+  K0/K1 prompt staging overlap to deeper draft counts. Use
+  K3 as the timing case. Compare against §16.9 with identical
+  frames, and check full logits, greedy successors and draft
+  acceptance across graph and eager execution. Keep the
+  single-pass decode overlap limited to K0/K1.
+
 - **Built (2026-12-18, Codex)** — `b551fcde1`, claim
   `87d0c20d3`, benchmark `e66712fb6`. Shared split and contiguous
   BF16-output column-invariant path in
@@ -10108,6 +10138,61 @@ Tests taken from bugs other engines found on related Ops:
     reports. No need to rerun for the unchanged timers.
     Design links, tables and `git diff --cached --check`
     checked. Infernix comparisons and kernel trials follow.
+
+- **Built (2026-12-19, Codex)** — `5e033bef0` adds first-token
+  and generation wall times in benchmark schema 33. Files
+  `bench/inference/infernix_bench_support.{h,cpp}`,
+  `tests/test_infernix_bench_support.cpp`, `bench/README.md`,
+  `tools/bench/run_infernix_bench_matrix.py` and
+  `tests/test_bench_matrix.py`. Same Windows 5090 as above.
+  `python.exe -B -m pytest -q -p no:cacheprovider tests/test_bench_matrix.py -k schema --tb=short`
+  initially failed 1/5 (reader still at 31 versus writer
+  32), then 7/7 passed including stale schema rejection.
+  Without `-k schema` passed 14/14. Python 3.11
+  `-m py_compile` on both Python files passed.
+  `build_native_target.bat infernix_bench infernix_bench_support_test infernix_bf16_flash_next_sweep`
+  and `infernix_bench_support_test.exe` passed. Included the
+  packed-KV work in `87d9de1ba`, inactive on INT8.
+
+  - `infernix_bench.exe --weights $base/nano-screens-2.infernix --weight-set served --max-ctx 32768 --prefill-chunk 4096 --kv-dtype int8 --warmup 1 --seed 1 --stop-at-eos --expert-state off -o json --spec mtp --draft-tokens 3 --lm-head-draft -r 3 --output-file OUT.json`
+    plus `--prompt-ids CASE.ids -n 127` for short prompts or
+    `--corpus CASE.ids -p N` for prefill. One fresh process per
+    case, 6553 expert frames. Python 3.11 `-B -c` checked saved
+    JSON prompt lengths, hashes and output budgets against
+    Basalt and sorted three samples. Ranges show min/median/max.
+    Phase decode counts 127 successors. The wall column divides
+    those successors by generation wall time.
+
+    | Input | First token ms | Decode tok/s | Wall tok/s | Prefill tok/s |
+    | --- | --- | --- | --- | --- |
+    | conv | 45.04/56.28/83.64 | 166.73/176.92/181.88 | 164.13/173.86/178.85 | 471/706/875 |
+    | struct | 171.13/224.79/268.12 | 197.85/218.81/223.36 | 194.57/214.85/219.74 | 364/434/571 |
+    | prose | 25.18/25.27/25.65 | 174.04/207.21/223.39 | 171.91/204.28/220.83 | 869/906/915 |
+    | pp4096 | 2461.18/2498.53/2500.12 | — | — | 1641.53/1642.94/1668.18 |
+    | pp16384 | 10285.27/10307.36/10310.38 | — | — | 1589.98/1590.48/1593.78 |
+
+  - Same commands with `-r 1 --profile-measured` under
+    `nsys profile --sample=none --trace=cuda,nvtx --cuda-graph-trace=node --capture-range=cudaProfilerApi --capture-range-end=stop --export=sqlite --output OUT`
+    for conv and pp4096 passed. CPU context switches unavailable.
+    Python 3.11 `-B -c` SQLite activity interval union and kernel
+    groups. Conv spans 837.45 ms, 63222 kernels (59934 graph),
+    65/184 drafts accepted in 62 rounds. Skinny BF16 191 ms
+    including 137.66 GDP input, expert up/down 188.89, MXFP8
+    77.96, head 56.25, projection 49.89, sigmoid 33.31 and
+    screening 20.16. CPU wait kernel 139.60, stage 109.58,
+    H2D 2750 MiB in 122.87 ms. Combined transfer and wait
+    exposed 238.4 ms. pp4096 spans 2576.14 ms, GPU union
+    2505.57. 40960 skinny BF16 calls cost 1116.49 ms, 448
+    stage calls 1020.58, exposed transfer and wait 751.07,
+    MXFP4 tiles 478, attention and merge 206, direct GDP
+    recurrence 156. Kernel sums include concurrent work.
+  - Infernix trailed Basalt K3 on all three decode and both
+    long prefill medians. First token was faster on prose only.
+    Different weights, KV scales, expert histories, proposal
+    rows, output histories, process reuse and timing boundaries
+    prevent attributing that gap to individual code changes.
+    No trace mutations or cross-engine quality conclusion.
+    Keep these timings as context for within-engine trials.
 
 - **Built (2026-12-18, Codex)** — `07dc271ef`, claim `99d779b4b`.
   `include/infernix/option_table.h`, `src/runtime/{contract/option_table.cpp,engine/model_instance.cpp}`,
