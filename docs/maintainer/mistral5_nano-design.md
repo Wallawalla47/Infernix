@@ -3381,6 +3381,62 @@ the code before it the cases fail (an unregistered profile).
   process orders, check hits and individual regressions,
   and leave shorter calls unchanged.
 
+- **Built (2026-12-19, Codex)** — Whole-model crossover
+  for `52a029173` with `0c8c65f65`, claim `cc0109e14`.
+  Windows MSVC CUDA 13.4.92 RTX 5090, §9.3 production build.
+  Repeated §16.9 `infernix_bench.exe` K3 command with
+  `--fast-path bf16-prompt-mma` and
+  `INFERNIX_TMP_MISTRAL5_GDP_WIDE_BLOCK=1`. One warmup
+  and three repetitions per fresh process. Used pp4096
+  and pp16384 IDs, taking shorter prefixes from the first
+  for T≤4096 and the second for 8192. Chunk max(4096,T).
+  Mutated `INFERNIX_TMP_MISTRAL5_MX_TILES` as below in
+  ascending and descending order. Python 3.11 `-B -c`
+  verified mode, settings, counts and compared medians.
+  Columns show forward/reverse, ms to first token and
+  prefill tok/s. Same frame counts within a width.
+  Parentheses denote worst and best paired changes in TTFT.
+
+  | T | Frames | Tiles | TTFT ms | Prefill tok/s | Paired TTFT vs 0 |
+  | --- | --- | --- | --- | --- | --- |
+  | 512 | 6553 | 0 | 526.47 / 514.41 | 974.09 / 996.73 | — |
+  | 512 | 6553 | 2 | 538.92 / 528.17 | 952.71 / 971.02 | (+5.99%, +2.37%) |
+  | 1024 | 6553 | 0 | 729.70 / 711.35 | 1406.02 / 1443.65 | — |
+  | 1024 | 6553 | 2 | 724.95 / 736.64 | 1414.62 / 1392.81 | (+3.56%, −0.65%) |
+  | 2048 | 6553 | 0 | 1021.97 / 1020.45 | 2009.83 / 2012.90 | — |
+  | 2048 | 6553 | 2 | 1059.25 / 1051.20 | 1939.17 / 1955.65 | (+4.33%, +2.97%) |
+  | 4096 | 6553 | 0 | 1357.58 / 1352.90 | 3024.72 / 3035.80 | — |
+  | 4096 | 6553 | 2 | 1373.84 / 1378.19 | 2988.51 / 2979.27 | (+2.30%, +1.20%) |
+  | 4096 | 6553 | 4 | 1378.30 / 1373.94 | 2981.02 / 2988.60 | (+2.87%, +1.29%) |
+  | 8192 | 6163 | 0 | 2089.22 / 2099.67 | 3928.23 / 3908.60 | — |
+  | 8192 | 6163 | 2 | 2047.29 / 2050.40 | 4008.96 / 4003.14 | (−1.78%, −2.36%) |
+  | 8192 | 6163 | 4 | 2046.18 / 2075.81 | 4011.13 / 3954.21 | (−0.61%, −2.06%) |
+  | 16384 | 5382 | 0 | 3700.70 / 3683.80 | 4432.81 / 4453.06 | — |
+  | 16384 | 5382 | 4 | 3337.14 / 3345.39 | 4916.41 / 4904.57 | (−8.84%, −10.31%) |
+
+  All hits and routed counts matched at each length. Reject
+  extra tiles at 512, 2048 and 4096 (all pairs slower)
+  and 1024 (one forward pair faster, reverse median
+  3.56% worse). Both candidates won all six pairs vs
+  control at 8192. Two tiles gave up 1.11 ms in the
+  forward medians but saved 25.41 ms in reverse vs four.
+  Select two at 8192, four at 16384 (6/6 faster there).
+  No two-tile measurement at 16384. Other widths between
+  these knots remain interpolations. No source mutation
+  beyond the switches. Production dispatch still due.
+  - Two `nsys profile` runs with §16.9 flags, warmup 1,
+    repeat 1, at 4096 for 0/4. CPU context switches unavailable.
+    Python 3.11 SQLite event interval unions. Span 1380.85 →
+    1389.72 ms. Expert tiles and hidden encoding 810.95 →
+    833.53 ms, non-overlapped portion 134.16 → 161.15.
+    Staging 881.39 → 861.46 ms, overlap with expert work
+    542.67 → 523.87. GDP 98.43 → 99.32 and attention with
+    merge 207.18 → 196.42 ms. Concurrent components do not
+    add. No evidence here of an expert compute saving at 4K
+    under concurrent access. The 4K resident microbenchmark
+    ranks the schedules differently. No individual kernel
+    attribution beyond these intervals.
+
 - **Built (2026-12-19, Codex)** — Whole-model MXFP4
   comparison of `52a029173`. Same Windows RTX 5090 build
   and K3 `infernix_bench.exe` commands as the GDP comparison
