@@ -1974,6 +1974,14 @@ form, and `gdn_replay_fold`'s GDP geometry).
   acceptance across graph and eager execution. Keep the
   single-pass decode overlap limited to K0/K1.
 
+- **Claimed (2026-12-19, Codex)** — Test verification overlap
+  at K3 on served C1 INT8. Four target columns can dispatch
+  40 jobs, exceeding the 32 fixed staging slots. Use otherwise
+  idle prompt workspace when the planned verification scratch
+  still fits. Compare against the same frames and serial passes,
+  check the captured and eager paths and retain serial execution
+  when workspace is tight.
+
 - **Built (2026-12-18, Codex)** — `b551fcde1`, claim
   `87d0c20d3`, benchmark `e66712fb6`. Shared split and contiguous
   BF16-output column-invariant path in
