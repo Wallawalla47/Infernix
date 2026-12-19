@@ -6194,6 +6194,56 @@ Tests taken from bugs other engines found on related Ops:
     full 64-window and activation comparisons still pending here.
     Links, tables, `git diff --cached --check` passed.
 
+- **Built (2026-12-19, Codex)** — Matched activation and KV
+  controls on `64f4468a2`, `1aba53dfa`, `c0a315713` after
+  `ffc6297e7`. Files in §9.0 and §9.8. Windows MSVC CUDA
+  13.4.92 RTX 5090, §11 `4b070d096` build. Measures A8 at
+  every supported width, with both staging switches unset.
+  No speculative work. Same inputs as the targeted controls.
+  - `infernix-certify verify <full> --reference served-a.ref
+    --windows 24` passed IDENTICAL chat-0, 63 s. Then
+    `infernix-certify prefill <full> --weights served --kv-dtype
+    <kv> --corpus eval/corpora/iqs-1/manifest.json --prefill-chunk
+    4096 --windows 0,4,8,12,16,20,24,28 --reference main0.ref
+    --reference served-a.ref --out <arm>-a` with
+    `--a8-activations` only on the last two arms. Same Python
+    3.11 IQS analysis as above. Effective prefill signatures
+    mistral5-a16, mistral5-mxfp8, with -fp8-blocked for the
+    blocked cases. Finite, 28626 scored, 4134 excluded in each.
+    s is reported certify time, including load. Not an isolated
+    throughput measurement. Parentheses give 97.5% upper bounds.
+
+  | Arm | KV | s | Mean KL | Clipped | p99.9 / max KL | Flips | ΔNLL |
+  |---|---|---:|---|---:|---|---|---|
+  | a16-block | fp8-blocked | 49.37 | .068777 (.194019) | .012284 | 8.341 / 17.289 | 1571, 5.488% (10.086%) | −.004124 (−.001887) |
+  | a16-bf16 | bf16 | 49.54 | .071182 (.201860) | .012158 | 8.675 / 18.583 | 1610, 5.624% (10.253%) | −.003503 (−.001028) |
+  | a8-block | fp8-blocked | 36.87 | .080699 (.224085) | .014760 | 8.387 / 16.706 | 1852, 6.470% (11.402%) | +.000708 (+.005080) |
+  | a8-int8 | int8 | 36.93 | .079506 (.222161) | .014645 | 8.661 / 15.453 | 1802, 6.295% (11.362%) | −.000685 (+.002640) |
+
+  - Reference is served with exact products on MXFP8 inputs,
+    FP8-blocked cache and FP32 logits. Mean KL by domain in
+    the same order as the controls above.
+    - A16 blocked .005031, .004630, .006413, .021036, .003972,
+      .010352, .461773, .000872. ΔNLL improved in all eight.
+    - A16 BF16 .004856, .004517, .006299, .020352, .003905,
+      .009959, .481520, .000898. Chat ΔNLL +.002198.
+    - A8 blocked .007164, .006699, .010754, .029647, .005560,
+      .011865, .529586, .001600. English reference, code and
+      chat ΔNLL worse, worst chat +.014009.
+    - A8 INT8 .006898, .006829, .009186, .027689, .005112,
+      .010138, .526909, .001351. Same three ΔNLL regressions,
+      worst chat +.008088. Earlier A16 INT8 mean .068520.
+  - Python NumPy on IQS positions (A16 and A8 blocked, combined
+    Q8) shows chat divergence already before sparse selection.
+    First scored KL above 1 nat at 97/82/38. Peak at
+    2520/2520/2085. All eight consecutive blocks of 512
+    positions have mean chat KL above .38. Switching just KV
+    did not resolve it. Native A8 increased mean KL vs A16
+    in all eight blocked domains. Keep A8 opt-in. No fault
+    injection, scoring change, automatic promotion, noise
+    floor determination or external quality approval. Links,
+    tables and `git diff --cached --check` passed.
+
 - **Built (2026-12-18, Codex)** — `49fdbfb6a` after `98cf252fd`.
   In `tools/quality/iqs.py`, `tests/quality/test_iqs.py` and
   `docs/maintainer/model-quality.md`, require the same identified
