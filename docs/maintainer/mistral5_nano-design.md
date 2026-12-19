@@ -1792,6 +1792,43 @@ walk, and the chunked prefill. Files: `src/ops/linear_attention/gated_delta_net`
   fetching adjacent independent input columns together,
   then test the winner against the direct and replay oracles.
 
+- **Built (2026-12-19, Codex)** — `801e65ced`, same two
+  files, machine and test data as `a5b373bef`. Compared
+  fetching groups of consecutive input columns into registers
+  before the first update. State transitions still run in
+  sequence. Read the final valid input for unused positions
+  and suppress their updates and writes. Ran
+  `build_native_target.bat infernix_gated_delta_product_bench`
+  then `infernix_gated_delta_product_bench.exe --warmup 3 --repeat 15`.
+  All direct outputs and states matched byte for byte.
+  Checked the printed FNVs by width too. Cold graph medians
+  in µs. Column labels give value rows × input columns.
+
+  | T | Control | 2×1 | 1×1 | 1×2 | 1×4 | 2×2 | 2×4 | 2×8 |
+  | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+  | 1 | 5.28 | 4.74 | 4.96 | 5.02 | 4.9 | 5.47 | 4.93 | 5.47 |
+  | 2 | 5.12 | 6.75 | 6.75 | 5.41 | 5.47 | 5.25 | 5.47 | 5.47 |
+  | 4 | 7.52 | 8.8 | 9.38 | 7.3 | 6.88 | 7.33 | 6.78 | 7.52 |
+  | 8 | 12.9 | 12.93 | 13.34 | 10.88 | 10.85 | 11.26 | 9.41 | 8.8 |
+  | 16 | 21.12 | 23.36 | 23.68 | 17.76 | 16.99 | 17.63 | 15.68 | 15.52 |
+  | 17 | 21.86 | 25.38 | 25.41 | 19.1 | 17.18 | 19.23 | 17.54 | 15.71 |
+  | 32 | 38.02 | 44.38 | 43.62 | 32.1 | 28.22 | 33.38 | 28 | 25.41 |
+  | 64 | 72.86 | 84.7 | 82.69 | 60.16 | 52.35 | 60.22 | 52 | 44.42 |
+  | 256 | 279.9 | 327.01 | 316.77 | 224.61 | 191.84 | 230.21 | 195.36 | 162.62 |
+  | 1024 | 1110.62 | 1296.99 | 1254.62 | 879.23 | 748.19 | 905.82 | 763.26 | 634.21 |
+  | 4096 | 4433.25 | 5178.5 | 5002.37 | 3498.14 | 2969.7 | 3606.14 | 3031.17 | 2525.5 |
+  | 16384 | 17736.83 | 20708.32 | 20000.93 | 13974.59 | 11849.79 | 14407.81 | 12124.8 | 10093.12 |
+
+  One-column groups with the added boundary arithmetic
+  regressed from the prior two-row trial, up to 32% slower
+  than control at T=2. No attribution to a particular
+  instruction. 2×8 tied at T=4, lost at T=1,2 and won
+  every measured T from 8 up. At 4096/16384 its p95
+  was 2529.44/10098.24 µs. Keep short calls on the original
+  route. No fault mutation, full product timing or
+  production promotion in this benchmark commit.
+  `git diff --cached --check` passed.
+
 **Built (2026-12-18, Claude): the replay records, tree walk and fold** (`gated_delta_product_replay_record`, its tree
 form, and `gdn_replay_fold`'s GDP geometry).
 - **Records.** `GdnReplayRecordSpec` gains `steps` (1 for GDN). A column records each step's key and value and the
