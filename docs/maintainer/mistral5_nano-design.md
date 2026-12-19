@@ -3116,6 +3116,14 @@ the code before it the cases fail (an unregistered profile).
 
 ### 9.6 Sparse MQA attention (16 heads over one KV head, d 256, NoPE)
 
+- **Claimed (2026-12-19, Claude)** — Tensor-core INT8 sparse MQA at every width, replacing the scalar 16/1 INT8
+  instance. In §11's 16,384-token trace the prompt makes 8,192 scalar calls of 16 columns: 699 ms summed, and 538 ms
+  of the 3,341 ms span with nothing else running. Port `blocked_mqa_kernel`'s schedule (32 fixed splits, one merge) to
+  the INT8 group-64 planes, with the query rotated into the keys' Hadamard domain and carried as two BF16 terms. A
+  column's bits must not depend on its call's width. Check against the FP64 oracle at every tested width, isolated
+  columns against their batch, pooled INT8 unchanged, and prompt and drafted decode against the current build in both
+  orders.
+
 - **Built (2026-12-18, Codex)** — direct FP8-blocked sparse MQA, claim
   `4621b899f`, implementation `2b5ef8bda`. Files `include/infernix/ops/qsa_mqa_fp8_cache.h`,
   `src/ops/qsa/{blocked_mqa.cuh,qsa.cu}`, `tests/ops/test_qsa_mqa_fp8_cache.cpp`,
