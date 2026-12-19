@@ -53,6 +53,27 @@ id's bytes with their u32 lengths, the rule of the perplexity tool's vocabulary 
 manifests were bound with the Qwen3.8-27B tokenizer resources (all 128 top tokens agree; the Qwen3.6-27B directory they were
 measured from is not available, and the Qwen3.8-27B, Qwen4-35B-A3B and q27 resources give the same fingerprint).
 
+### Mistral 5 Nano assistant text counts
+
+For a Tekken proposal trial, count the observed assistant text of an
+existing corpus with the checkpoint's own encoder. This measures corpus
+frequencies. The Engine command above measures teacher-forced predictions.
+Keep both results in separate directories. Use a prepared train and
+held-out split with disjoint first user prompts. Run the count in a
+Python 3.11 environment with NumPy and `mistral-common`, then bind the
+training manifest in the converter environment.
+
+```powershell
+py -3.11 -m tools.freq_corpus.tekken_counts --corpus CORPUS_DIR --tokenizer tekken.json --out OUT
+py -3.11 -m tools.freq_corpus.bind_ranking --manifest OUT/ranking.train.manifest.json --tokenizer tekken.json
+```
+
+Each assistant message is encoded independently without BOS, EOS or chat
+markers. Counts use the same six rows as the Engine tool. Pass only
+`OUT/ranking.train.counts.i64` to the converter with `--proposal --ranking`.
+Use the held-out counts only to measure coverage. The converter reserves
+all special token IDs even if they have zero observations.
+
 ## 3. Build the rank order
 
 ```powershell
