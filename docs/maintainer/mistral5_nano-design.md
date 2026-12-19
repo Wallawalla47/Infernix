@@ -2132,6 +2132,31 @@ form, and `gdn_replay_fold`'s GDP geometry).
     Rebuilding the modified sweep itself still due. No wider
     model or artifact claim.
 
+- **Built (2026-12-19, Codex)** — Reverse short-request
+  check for `0c8c65f65`, same two binaries, Windows RTX
+  5090 and §16.9 `infernix_bench.exe` K3 commands as above,
+  production first. Both temporary switches unset. Python
+  3.11 `-B -c` checked the JSON as above. Control → production
+  medians for first token ms / decode tok/s.
+
+  | Case | TTFT ms | Decode tok/s |
+  | --- | --- | --- |
+  | conv | 63.87 → 56.66 | 182.90 → 183.28 |
+  | struct | 206.66 → 199.28 | 220.24 → 221.72 |
+  | prose | 25.30 → 24.34 | 209.08 → 210.93 |
+
+  Reverse pooled decode +0.46% (198.97 → 199.89), 8/9
+  faster, worst −0.64%, best +1.60%. The earlier −0.40%
+  did not repeat. Both orders pooled, 2286 decode intervals
+  in 11.446 → 11.443 s, +0.03%, 10/18 faster. No reliable
+  decode gain. TTFT 1.750 → 1.676 s (−4.25%), prefill
+  1.733 → 1.659 s (−4.23%), 17/18 shorter for each,
+  worst +11.09%/+11.20%. Wall 13.381 → 13.299 s
+  (−0.62%), 14/18 faster, range −2.40% to +2.20%.
+  Same acceptance, routes and workspace, four fewer hits
+  across both orders. No new numerical mutations. Short
+  requests remain a small sample.
+
 - **Built (2026-12-19, Codex)** — `d237f6fde` exposes
   `--fast-path bf16-prompt-mma` for served generation and
   scoring. Files `include/infernix/types.h`,
