@@ -413,6 +413,9 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
                               {64, false, false, "64 staging slots"},
                               {32, false, false, "overlapping halves", false, false, false, true},
                               {6, false, false, "overlap with partial last pass", false, false, false, true},
+                              {6, false, false, "three-job halves with landings", false, true, false, true},
+                              {32, false, false, "sixteen-job halves with landings", false, true, false, true},
+                              {64, false, false, "thirty-two-job halves with landings", false, true, false, true},
                               {64, true, false, "forked"},
                               {64, true, false, "forked, split staging", true},
                               {64, false, true, "CPU-served misses"},
@@ -445,6 +448,13 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
                                .record_bytes   = record_bytes,
                                .relu2          = d_relu2};
         if (config.land) {
+            // An unreserved miss must use staging, leaving its log
+            // entry untouched even when a later miss can land.
+            for (int j = 0; j < slots; ++j) {
+                reservations[j] = config.overlap && (j % 7 == 0) ? -1 : resident + slots - 1 - j;
+            }
+            cuda_check(cudaMemcpy(d_reservations, reservations.data(), slots * sizeof(int), cudaMemcpyHostToDevice),
+                       "reservation holes");
             cuda_check(cudaMemset(d_log, 0xff, sizeof(int) * (slots + 1)), "landing reset");
             source.landing = d_reservations;
             source.landed = d_log;
@@ -490,10 +500,12 @@ void run(const Bank& bank, int columns, const std::vector<std::uint16_t>& relu2,
             check(count > slots && count <= experts, "exercise partial last landing and overflow passes");
             std::vector<int> wanted(slots + 1, -1);
             std::vector<std::uint8_t> copy(record_bytes);
-            for (int base = 0; base < std::min(count, slots); base += config.slots) {
+            const int pass = config.overlap ? config.slots / 2 : config.slots;
+            for (int base = 0; base < std::min(count, slots); base += pass) {
                 int next = base;
-                for (int j = base; j < std::min(count, base + config.slots) && next < slots; ++j) {
+                for (int j = base; j < std::min(count, base + pass) && next < slots; ++j) {
                     if (frames[jobs[j]] >= 0) { continue; }
+                    if (reservations[next] < 0) { ++next; continue; }
                     const int e = wanted[next] = jobs[j];
                     cuda_check(cudaMemcpy(copy.data(), d_frames_base + pitch * reservations[next++], record_bytes,
                                           cudaMemcpyDeviceToHost), "landed frame");

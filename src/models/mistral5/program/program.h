@@ -243,7 +243,8 @@ private:
     // they captured. No extra staging buffers are needed.
     struct Stage {
         cudaStream_t transfer = nullptr;
-        cudaEvent_t events[2]{};
+        cudaEvent_t events[5]{};
+        bool overlap_prefill = false;
         Stage() = default;
         Stage(const Stage&) = delete;
         Stage& operator=(const Stage&) = delete;

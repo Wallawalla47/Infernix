@@ -1,5 +1,6 @@
 #include "models/mistral5/program/program.h"
 #include "models/mistral5/program/calibrated_order.h"
+#include "core/temporary_switches.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -19,6 +20,7 @@ Program::Stage::~Stage() {
 }
 
 void Program::Stage::start() {
+    overlap_prefill = temporary_switches::flag("INFERNIX_TMP_MISTRAL5_LANDING_OVERLAP");
     int least = 0, greatest = 0;
     CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
     CUDA_CHECK(cudaStreamCreateWithPriority(&transfer, cudaStreamNonBlocking, greatest));
@@ -96,7 +98,10 @@ void Program::start_expert_history(const EngineOptions& o, std::string identity,
     if (cpu_ && !tier && plan_.lanes == 1 && plan_.drafts <= 1 &&
         o.mistral5_weights == Mistral5Weights::Served && o.kv_cache == KvCacheStorage::Int8Group64) {
         stage_.start();
-        for (auto& source : sources_) { std::copy_n(stage_.events, 2, source.fork_events); }
+        for (auto& source : sources_) {
+            std::copy_n(stage_.events, 2, source.fork_events);
+            std::copy_n(stage_.events, 5, source.overlap_events);
+        }
     }
     if (history) {
         expert_file_ = o.expert_state_path;

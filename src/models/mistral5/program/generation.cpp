@@ -201,8 +201,8 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
             if (cpu_) { source.cpu = decode ? cpu_->channel(static_cast<int>(i)) : ops::MoeCpuChannel{}; }
             source.landing_slots = landing_slots;
             // All ten jobs per column fit in one pass at K0/K1.
-            // Prompt passes retain their serial landing order.
             source.fork_stream = decode ? stage_.transfer : nullptr;
+            source.overlap_stream = !decode && n >= 512 && stage_.overlap_prefill ? stage_.transfer : nullptr;
         }
         call.route_log = cache_->route_log();
         call.route_stride = cache_->route_stride();

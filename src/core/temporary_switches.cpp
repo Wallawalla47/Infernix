@@ -24,6 +24,8 @@ struct Registration {
 
 // Every switch, grouped by the change that added it; the reader named beside each parses it.
 constexpr Registration kSwitches[] = {
+    // Nano expert staging during long prompt calls (program/experts.cpp).
+    {"INFERNIX_TMP_MISTRAL5_LANDING_OVERLAP", Scope::Mistral5, Kind::Value, "2026-12-19"},
     // D4(b) attribution, Mistral 5 exact design scoring only. Select
     // which additional Q8 matrices to use relative to served weights.
     {"INFERNIX_TMP_MISTRAL5_Q8_GROUP", Scope::Mistral5, Kind::Value, "2026-12-18"},

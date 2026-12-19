@@ -2186,10 +2186,10 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
                 (!ggml && source.host_table != nullptr && source.host_csf == nullptr && source.staging_slots > 0 &&
                  moe::registered_shape(source.shape) && source.host_csf_pitch >= moe::wide::nvfp4_record_bytes(source.shape)),
             "experts: the SSD tier's CSF slots need an NVFP4 bank's host table and staging");
-    const bool serial_landing = mxfp4 && source.fork_stream == nullptr && source.overlap_stream == nullptr &&
-                                !source.one_pass && source.staging_slots > 0 &&
-                                source.staging_slots <= offloaded_moe::kMaxLandingSlots;
-    require(source.landing_slots >= 0 && (serial_landing || source.landing_slots <= offloaded_moe::kMaxLandingSlots) &&
+    const int pass_capacity = source.overlap_stream ? source.staging_slots / 2 : source.staging_slots;
+    const bool sliced_landing = mxfp4 && !source.fork_stream && !source.one_pass &&
+                                pass_capacity > 0 && pass_capacity <= offloaded_moe::kMaxLandingSlots;
+    require(source.landing_slots >= 0 && (sliced_landing || source.landing_slots <= offloaded_moe::kMaxLandingSlots) &&
                 (source.landing_slots == 0 || (source.landing != nullptr && source.landed != nullptr)),
             "experts landing is incomplete");
     require(source.prefetched == nullptr || source.prefetch_base != nullptr, "experts prefetch table without its base");
@@ -2274,6 +2274,20 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     // wide experts gave run-to-run differences (prefix-cache exactness failures, varying greedy ids;
     // design §19.3.8, "F1 nondeterminism") that serial passes do not; the cause is not identified.
     const bool overlap  = source.overlap_stream != nullptr && half > 0 && max_jobs > half && !use_wide;
+    // Staging storage wraps but reservations never do. Both passes
+    // can be in flight, so offset the log by job, not miss count.
+    const auto stage_slice = [&](int base, int jobs) {
+        MoeExpertSource staging = source;
+        if (mxfp4 && base < source.landing_slots) {
+            staging.landing += base;
+            staging.landed += base;
+            staging.landing_slots = std::min(jobs, source.landing_slots - base);
+        } else {
+            staging.landing = nullptr;
+            staging.landing_slots = 0;
+        }
+        return staging;
+    };
     std::optional<moe::wide::Call> wide;
     if (overlap) {
         // Double-buffered passes: stage pass p+1 on the side stream while pass p computes.
@@ -2289,11 +2303,9 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
         for (int base = 0; base < max_jobs; base += half, ++pass) {
             const int jobs = std::min(half, max_jobs - base);
             const int b    = pass % 2;
-            MoeExpertSource buffer = source;
+            auto buffer = stage_slice(base, jobs);
             buffer.staging_base    = source.staging_base + static_cast<std::uint64_t>(b) * half * frame_pitch(source);
             buffer.staging_slots   = half;
-            buffer.landing         = nullptr; // landing is for forked calls only
-            buffer.landing_slots   = 0;
             if (pass >= 2) { CUDA_CHECK(cudaStreamWaitEvent(source.overlap_stream, events[3 + b], 0)); }
             stage_kernel<<<kStageCtas, kThreads, 0, source.overlap_stream>>>(dispatch, buffer, base, jobs, flags,
                                                                             job_records, fetch, StageBytes{});
@@ -2391,17 +2403,7 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
     for (int base = 0; base < max_jobs; base += pass_jobs) {
         const int jobs = std::min(pass_jobs, max_jobs - base);
         if (!in_place) {
-            // Staging slots are reused, landing frames are not. A
-            // resident job may leave a hole at the end of this slice.
-            MoeExpertSource staging = source;
-            if (mxfp4 && base < source.landing_slots) {
-                staging.landing += base;
-                staging.landed += base;
-                staging.landing_slots = std::min(jobs, source.landing_slots - base);
-            } else {
-                staging.landing = nullptr;
-                staging.landing_slots = 0;
-            }
+            const auto staging = stage_slice(base, jobs);
             CUDA_CHECK(pdl::launch_consumer({dim3(source.staging_slots > 0 ? kStageCtas : 1), dim3(kThreads), 0, stream},
                                             stage_kernel, dispatch, staging, base, jobs, flags, job_records, fetch,
                                             StageBytes{}));
