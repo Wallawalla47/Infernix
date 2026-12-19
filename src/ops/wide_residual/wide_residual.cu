@@ -1,4 +1,5 @@
 #include "infernix/ops/wide_residual.h"
+#include "infernix/ops/direction_cut.h"
 
 #include "core/pdl.cuh"
 
@@ -41,8 +42,8 @@ __device__ __forceinline__ __nv_bfloat162 broadcast(std::uint16_t bits) {
 
 // Fixed tree for one column. Each warp finishes the same 12 partials (twice, once
 // per half warp), so all lanes receive the scale after just one CTA barrier.
-template <int N>
-__device__ __forceinline__ void rms_scales(float (&sums)[N]) {
+template <int N, bool Norm = true>
+__device__ __forceinline__ void reduce_columns(float (&sums)[N]) {
     __shared__ float partial[N][kWarps];
     const int lane = threadIdx.x % 32;
 #pragma unroll
@@ -58,14 +59,14 @@ __device__ __forceinline__ void rms_scales(float (&sums)[N]) {
         float v     = i < kWarps ? partial[r][i] : 0.0F;
 #pragma unroll
         for (int d = 8; d; d >>= 1) { v += __shfl_xor_sync(0xffffffff, v, d, 16); }
-        sums[r] = rsqrtf(v / kWidth + kEps);
+        if constexpr (Norm) { sums[r] = rsqrtf(v / kWidth + kEps); }
+        else { sums[r] = v; }
     }
 }
 
-template <Action A, int N>
-__global__ void __launch_bounds__(kThreads, 2)
-    wide_residual_kernel(Pack* streams, const Pack* input, const Pack* extra,
-                         WideResidualWrite write, Read first, Read second) {
+template <Action A, int N, bool Ablate>
+__device__ __forceinline__ void boundary(Pack* streams, const Pack* input, const Pack* extra,
+                                         WideResidualWrite write, Read first, Read second, DirectionCut cut) {
     const std::size_t col  = blockIdx.x;
     const std::size_t at   = col * kThreads + threadIdx.x;
     const std::size_t base = col * (3 * kThreads) + threadIdx.x;
@@ -78,6 +79,34 @@ __global__ void __launch_bounds__(kThreads, 2)
         Pack v = extra[at];
 #pragma unroll
         for (int i = 0; i < 4; ++i) { u.pair(i) = __hadd2_rn(u.pair(i), v.pair(i)); }
+    }
+
+    float2 corrected[4];
+    if constexpr (Ablate) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { corrected[i] = __bfloat1622float2(u.pair(i)); }
+        if (!cut.lane_on || cut.lane_on[cut.slots[col / cut.width]]) {
+            const auto* direction = reinterpret_cast<const float4*>(cut.direction) + threadIdx.x * 2;
+            float2 d[4];
+            float dot[1]{};
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const float4 v = direction[i];
+                d[2 * i] = {v.x, v.y};
+                d[2 * i + 1] = {v.z, v.w};
+            }
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                dot[0] += d[i].x * corrected[i].x + d[i].y * corrected[i].y;
+            }
+            reduce_columns<1, false>(dot);
+            const float amount = -cut.alpha * dot[0];
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                corrected[i].x = __fmaf_rn(amount, d[i].x, corrected[i].x);
+                corrected[i].y = __fmaf_rn(amount, d[i].y, corrected[i].y);
+            }
+        }
     }
 
     Pack x[3];
@@ -97,7 +126,7 @@ __global__ void __launch_bounds__(kThreads, 2)
                 // Native addcmul sees the already rounded retained stream and adds the exact product in FP32
                 // before its BF16 cast. A BF16 FMA rounds once instead and differs where FP32 lands on a midpoint.
                 const float2 retained = __bfloat1622float2(__hmul2_rn(x[s].pair(i), retention));
-                const float2 update   = __bfloat1622float2(u.pair(i));
+                const float2 update   = Ablate ? corrected[i] : __bfloat1622float2(u.pair(i));
                 x[s].pair(i)          = __floats2bfloat162_rn(__fmaf_rn(update.x, scale, retained.x),
                                                               __fmaf_rn(update.y, scale, retained.y));
             }
@@ -126,7 +155,7 @@ __global__ void __launch_bounds__(kThreads, 2)
             sums[r] += v.x * v.x + v.y * v.y;
         }
     }
-    rms_scales(sums);
+    reduce_columns(sums);
 #pragma unroll
     for (int r = 0; r < N; ++r) {
         Pack weight = reads[r].weight[threadIdx.x];
@@ -139,6 +168,20 @@ __global__ void __launch_bounds__(kThreads, 2)
         }
         reads[r].output[at] = out;
     }
+}
+
+template <Action A, int N>
+__global__ void __launch_bounds__(kThreads, 2)
+    wide_residual_kernel(Pack* streams, const Pack* input, const Pack* extra,
+                         WideResidualWrite write, Read first, Read second) {
+    boundary<A, N, false>(streams, input, extra, write, first, second, {});
+}
+
+template <Action A, int N>
+__global__ void __launch_bounds__(kThreads, 2)
+    cut_boundary_kernel(Pack* streams, const Pack* input, const Pack* extra,
+                        WideResidualWrite write, Read first, Read second, DirectionCut cut) {
+    boundary<A, N, true>(streams, input, extra, write, first, second, cut);
 }
 
 template <int N>
@@ -155,7 +198,7 @@ __global__ void mtp_norm_kernel(const Pack* first, const Pack* weight, const Pac
         const float2 v = __bfloat1622float2(src.pair(i));
         sum[0] += v.x * v.x + v.y * v.y;
     }
-    rms_scales(sum);
+    reduce_columns(sum);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
         const float2 v = __bfloat1622float2(src.pair(i));
@@ -184,10 +227,10 @@ Read prepare(const WideResidualRead& read, int columns) {
     return result;
 }
 
-template <Action A>
+template <Action A, bool Ablate = false>
 void launch(const Tensor& streams, WideResidualWrite write, const Tensor* input,
             const Tensor* extra, const WideResidualRead& first, const WideResidualRead* second,
-            cudaStream_t stream) {
+            cudaStream_t stream, DirectionCut cut = {}) {
     const int columns = streams.ne[1];
     Pack* x           = checked(streams, 3 * kWidth, columns);
     const Pack* u     = input ? checked(*input, kWidth, columns) : nullptr;
@@ -195,8 +238,14 @@ void launch(const Tensor& streams, WideResidualWrite write, const Tensor* input,
     const Read a      = prepare(first, columns);
     const Read b      = second ? prepare(*second, columns) : Read{};
     const pdl::LaunchConfig config{dim3(columns), dim3(kThreads), 0, stream};
-    const auto kernel = second ? wide_residual_kernel<A, 2> : wide_residual_kernel<A, 1>;
-    const auto error  = pdl::launch_consumer(config, kernel, x, u, v, write, a, b);
+    cudaError_t error;
+    if constexpr (Ablate) {
+        const auto kernel = second ? cut_boundary_kernel<A, 2> : cut_boundary_kernel<A, 1>;
+        error = pdl::launch_consumer(config, kernel, x, u, v, write, a, b, cut);
+    } else {
+        const auto kernel = second ? wide_residual_kernel<A, 2> : wide_residual_kernel<A, 1>;
+        error = pdl::launch_consumer(config, kernel, x, u, v, write, a, b);
+    }
     if (error != cudaSuccess) { throw std::runtime_error(cudaGetErrorString(error)); }
 }
 
@@ -234,6 +283,21 @@ void wide_residual_boundary(Tensor& streams, const WideResidualWrite& write, con
         launch<Action::AddUpdate>(streams, write, &update, extra, first, second, stream);
     } else {
         launch<Action::Update>(streams, write, &update, nullptr, first, second, stream);
+    }
+}
+
+void wide_residual_cut_boundary(Tensor& streams, const WideResidualWrite& write, const Tensor& update,
+                                const Tensor* extra, const WideResidualRead& first,
+                                const WideResidualRead* second, const DirectionCut& cut, cudaStream_t stream) {
+    if (!cut.active()) { return wide_residual_boundary(streams, write, update, extra, first, second, stream); }
+    if (!(cut.alpha > 0 && cut.alpha <= 4) || reinterpret_cast<std::uintptr_t>(cut.direction) % 16 ||
+        (cut.lane_on && (!cut.slots || cut.width <= 0 || streams.ne[1] % cut.width))) {
+        throw std::invalid_argument("invalid wide residual direction cut");
+    }
+    if (extra) {
+        launch<Action::AddUpdate, true>(streams, write, &update, extra, first, second, stream, cut);
+    } else {
+        launch<Action::Update, true>(streams, write, &update, nullptr, first, second, stream, cut);
     }
 }
 

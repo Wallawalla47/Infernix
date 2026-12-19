@@ -8,6 +8,8 @@
 
 namespace infernix::ops {
 
+struct DirectionCut;
+
 // Static three-stream mixer. All tensors are contiguous, 16-byte aligned BF16, H = 3072.
 // Streams are [3*H, T], feature d of stream s at s*H+d. Other activations are [H, T].
 // Writable tensors must be disjoint from each other and all other operands. T > 0.
@@ -54,6 +56,17 @@ void lossless_wide_residual_read(const Tensor& streams, const WideResidualRead& 
 void lossless_wide_residual_boundary(Tensor& streams, const WideResidualWrite& write, const Tensor& update,
                                      const Tensor* extra, const WideResidualRead& first,
                                      const WideResidualRead* second, cudaStream_t stream);
+
+// Native boundary with a direction cut (direction_cut.h) on U.
+// Compute c = dot(d,U) and replace U by U - alpha*c*d in FP32
+// before scaling, without another BF16 cast. Retain the same stream
+// and normalization rounding points. Direction d is an aligned FP32
+// unit vector of length 3072, 0 < alpha <= 4. Optional lane switches
+// address slots[column / width], width dividing T. Disabled columns
+// have the plain boundary's exact bits. No additional workspace.
+void wide_residual_cut_boundary(Tensor& streams, const WideResidualWrite& write, const Tensor& update,
+                                const Tensor* extra, const WideResidualRead& first,
+                                const WideResidualRead* second, const DirectionCut& cut, cudaStream_t stream);
 
 // Mistral 5's MTP has no wide residual. Apply the same two BF16
 // rounding points and epsilon to a single [3072,T] row stream. With a

@@ -2,6 +2,7 @@
 // on a fixed column against the PyTorch definitions in wide_residual.py and ir/ops/layernorm.py.
 #include "ops/op_family.h"
 #include "infernix/ops/wide_residual.h"
+#include "infernix/ops/direction_cut.h"
 #include "core/decode_graph.h"
 #include "ops/op_tester.h"
 
@@ -95,8 +96,21 @@ struct Input {
 
 double rounded(double v) { return bf16_to_f32(f32_to_bf16(static_cast<float>(v))); }
 
-Words expected_streams(const Input& in, Mode mode) {
+Words expected_streams(const Input& in, Mode mode, const std::vector<float>& direction = {},
+                       const std::vector<bool>& enabled = {}) {
     Words result = in.x;
+    std::vector<double> coefficients(in.u.size() / H);
+    if (!direction.empty()) {
+        for (std::size_t col = 0; col < coefficients.size(); ++col) {
+            if (!enabled[col]) { continue; }
+            for (int j = 0; j < H; ++j) {
+                const auto i = col * H + j;
+                double value = bf16_to_f32(in.u[i]);
+                if (mode == Mode::AddUpdate) { value = rounded(value + bf16_to_f32(in.extra[i])); }
+                coefficients[col] += .75 * direction[j] * value;
+            }
+        }
+    }
     for (std::size_t i = 0; i < result.size(); ++i) {
         const auto s  = (i / H) % 3;
         const auto at = (i / (3 * H)) * H + i % H;
@@ -104,6 +118,7 @@ Words expected_streams(const Input& in, Mode mode) {
         if (mode == Mode::Update || mode == Mode::AddUpdate) {
             double u = bf16_to_f32(in.u[at]);
             if (mode == Mode::AddUpdate) { u = rounded(u + bf16_to_f32(in.extra[at])); }
+            if (!direction.empty()) { u -= coefficients[at / H] * direction[at % H]; }
             const double x        = bf16_to_f32(in.x[i]);
             const double retained = rounded(x * bf16_to_f32(write_coeff.retention[s]));
             result[i] =
@@ -189,9 +204,20 @@ void check_host() {
         } catch (const std::invalid_argument&) { continue; }
         throw std::runtime_error("invalid second update accepted");
     }
+    alignas(16) float direction[H]{};
+    std::uint8_t flag = 1;
+    int slot = 0;
+    for (const auto& invalid : {ops::DirectionCut{direction, 5.F}, ops::DirectionCut{direction + 1, 1.F},
+                                ops::DirectionCut{direction, 1.F, &flag, nullptr, 1},
+                                ops::DirectionCut{direction, 1.F, &flag, &slot, 2}}) {
+        try {
+            ops::wide_residual_cut_boundary(streams, write_coeff, row, nullptr, read, nullptr, invalid, nullptr);
+        } catch (const std::invalid_argument&) { continue; }
+        throw std::runtime_error("invalid cut accepted");
+    }
 }
 
-void run(int columns, Mode mode, bool dual) {
+void run(int columns, Mode mode, bool dual, bool ablate = false) {
     Input in(columns);
     const bool graph        = columns == 16;
     const std::string label = "T=" + std::to_string(columns) +
@@ -208,7 +234,25 @@ void run(int columns, Mode mode, bool dual) {
             }
         }
     }
-    const auto ref = expected_streams(in, mode);
+    // A unit vector of 1024 signed 1/32 entries. The represented
+    // fixture has exact FP32 projections, so require all stream bits.
+    std::vector<float> direction(H);
+    for (int j = 0; j < H; j += 3) {
+        direction[j] = columns == 1 || (j / 9) % 2 == 0 ? .03125F : -.03125F;
+    }
+    const std::vector<int> slots{5, 2, 6, 7, 1, 0, 4, 3};
+    const std::vector<std::uint8_t> active{0, 1, 0, 1, 0, 1, 1, 0};
+    auto d = t::to_device(direction), ids = t::to_device(slots), flags = t::to_device(active);
+    std::vector<bool> on(columns, true);
+    if (graph) {
+        for (int i = 0; i < columns; ++i) { on[i] = active[slots[i / 2]] != 0; }
+    }
+    const ops::DirectionCut cut{static_cast<const float*>(d.p), .75F,
+                                graph ? static_cast<std::uint8_t*>(flags.p) : nullptr,
+                                graph ? static_cast<int*>(ids.p) : nullptr, graph ? 2 : 1};
+    const auto plain = expected_streams(in, mode);
+    const auto ref = ablate ? expected_streams(in, mode, direction, on) : plain;
+    if (ablate) { require(ref != plain, "direction cut not visible"); }
     auto u = t::to_device(in.u), v = t::to_device(in.extra);
     auto w0 = t::to_device(in.weight[0]), w1 = t::to_device(in.weight[1]);
     t::GuardedDeviceBuffer x(3 * u.bytes), a(u.bytes), b(u.bytes);
@@ -231,6 +275,9 @@ void run(int columns, Mode mode, bool dual) {
             ops::wide_residual_expand(input, state, f, other, stream);
         } else if (mode == Mode::Read) {
             ops::wide_residual_read(state, f, other, stream);
+        } else if (ablate) {
+            ops::wide_residual_cut_boundary(state, write_coeff, input, mode == Mode::AddUpdate ? &add : nullptr,
+                                            f, other, cut, stream);
         } else {
             ops::wide_residual_boundary(state, write_coeff, input,
                                         mode == Mode::AddUpdate ? &add : nullptr, f, other, stream);
@@ -273,6 +320,13 @@ void run(int columns, Mode mode, bool dual) {
                     launch(0, columns, stream);
                 });
                 executable.instantiate(graph_def);
+                if (ablate) {
+                    flags.fill(0);
+                    executable.launch(stream);
+                    t::cuda_synchronize(stream);
+                    require(t::from_device<Word>(x.data(), in.x.size()) == plain, label + " disabled replay");
+                    flags.copy_from_host(active.data(), active.size());
+                }
                 executable.launch(stream);
                 t::cuda_synchronize(stream);
             }
@@ -301,6 +355,9 @@ INFERNIX_OP_TEST(wide_residual) {
     for (const int columns : {1, 16, 226}) {
         for (const auto mode : {Mode::Expand, Mode::Read, Mode::Update, Mode::AddUpdate}) {
             for (const bool dual : {false, true}) { run(columns, mode, dual); }
+            if (mode == Mode::Update || mode == Mode::AddUpdate) {
+                for (const bool dual : {false, true}) { run(columns, mode, dual, true); }
+            }
         }
     }
     std::puts("OK wide_residual CUDA");
