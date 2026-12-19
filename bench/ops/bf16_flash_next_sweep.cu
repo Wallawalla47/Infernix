@@ -175,8 +175,13 @@ constexpr Shape kShapes[] = {
     {"q35shgu", 1024, 2048, 4096},     // shared expert gate and up
     {"q35shdown", 2048, 512, 4096},    // shared expert down
     {"q35ple", 10240, 2048, 4096},     // per-layer embedding key and value
-    // Mistral 5 (H 3,072; prompt chunks of 4,096 columns).
-    {"m5gdpgate", 96, 3072, 4096},     // GDP decay and beta rows (gdp_gating's input)
+    // Mistral 5 served weights. Time the invariant production schedule
+    // separately from the ordinary registered and candidate prompt tiles.
+    {"m5gdpgate", 96, 3072, 16384},
+    {"m5gdpin", 18432, 3072, 16384},
+    {"m5gdpout", 3072, 1536, 16384},
+    {"m5latentdown", 768, 3072, 16384},
+    {"m5latentup", 3072, 768, 16384},
 };
 
 const std::vector<int> kDefaultTs{9,   12,  16,  24,   32,   48,   64,   96,   100,  128, 192,
@@ -583,6 +588,11 @@ void sweep_shape(const Shape& shape, const Options& options, std::FILE* csv,
         const auto registered = time_route(
             [&](cudaStream_t s) { ops::linear(xt, weight.weight, ot, s); }, flush, stream, options);
         record("registered", registered);
+        if (std::strncmp(shape.label, "m5", 2) == 0) {
+            record("invariant", time_route(
+                [&](cudaStream_t s) { bf16_column_invariant_launch()(xt, weight.weight, ot, s); },
+                flush, stream, options));
+        }
         registered_us[i] = registered.median_us;
         for (std::size_t c = 0; c < list.size(); ++c) {
             if (!usable[c]) continue;
