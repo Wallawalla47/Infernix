@@ -32,6 +32,7 @@
 #include "ops/linear/bf16/bf16_launch.cuh"
 #include "ops/linear/bf16/bf16_shapes.h"
 #include "ops/linear/bf16/bf16_skinny.cuh"
+#include "ops/linear/bf16/bf16_invariant.cuh"
 #include "roofline.h"
 
 #include <cuda_bf16.h>
@@ -56,6 +57,12 @@ namespace roofline = infernix::bench::roofline;
 using namespace infernix::ops::detail;
 
 namespace {
+
+__global__ void compare_invariant(const unsigned short* a, const unsigned short* b, int n, int* bad) {
+    for (int i = blockIdx.x * blockDim.x + threadIdx.x; i < n; i += gridDim.x * blockDim.x) {
+        if (a[i] != b[i]) { atomicExch(bad, 1); }
+    }
+}
 
 enum class Kind { Tma, TmaTail, Mma, Sliced };
 
@@ -178,6 +185,7 @@ constexpr Shape kShapes[] = {
     // Mistral 5 served weights. Time the invariant production schedule
     // separately from the ordinary registered and candidate prompt tiles.
     {"m5gdpgate", 96, 3072, 16384},
+    {"m5index", 132, 3072, 16384},
     {"m5gdpin", 18432, 3072, 16384},
     {"m5gdpout", 3072, 1536, 16384},
     {"m5latentdown", 768, 3072, 16384},
@@ -200,6 +208,7 @@ struct Options {
     double tolerance    = 0.02;
     double dram_gbps    = roofline::kDramSpecGBs;
     bool decode_only    = false;
+    bool invariant_only = false;
     std::string csv;
 };
 
@@ -243,6 +252,8 @@ Options parse(int argc, char** argv) {
             options.tolerance = std::atof(next()) / 100.0;
         } else if (arg == "--decode-only") {
             options.decode_only = true;
+        } else if (arg == "--invariant-only") {
+            options.invariant_only = true;
         } else if (arg == "--dram-gbps") {
             options.dram_gbps = std::atof(next());
         } else if (arg == "--csv") {
@@ -529,6 +540,48 @@ void sweep_shape(const Shape& shape, const Options& options, std::FILE* csv,
     }
 
     if (options.decode_only) return;
+
+    if (options.invariant_only) {
+        if (std::strncmp(shape.label, "m5", 2) != 0) { throw std::invalid_argument("expected Nano shape"); }
+        DeviceBuffer reference(out.bytes), error(sizeof(int));
+        for (int t : ts) {
+            Tensor xt(x.p, DType::BF16, {shape.k, t});
+            Tensor yt(out.p, DType::BF16, {shape.n, t});
+            Tensor rt(reference.p, DType::BF16, {shape.n, t});
+            bf16_column_invariant_launch()(xt, weight.weight, rt, stream);
+            const auto check = [&](const char* name, Bf16Launch fn) {
+                CUDA_CHECK(cudaMemsetAsync(out.p, 0xff, yt.bytes(), stream));
+                CUDA_CHECK(cudaMemsetAsync(error.p, 0, sizeof(int), stream));
+                fn(xt, weight.weight, yt, stream);
+                compare_invariant<<<256, 256, 0, stream>>>(static_cast<const unsigned short*>(out.p),
+                    static_cast<const unsigned short*>(reference.p), shape.n * t, static_cast<int*>(error.p));
+                CUDA_CHECK(cudaGetLastError());
+                CUDA_CHECK(cudaStreamSynchronize(stream));
+                int changed = 0;
+                error.copy_to_host(&changed, sizeof(changed));
+                if (changed) { throw std::runtime_error(std::string(name) + " differs at " + std::to_string(t)); }
+                const auto timing = time_route([&](cudaStream_t s) { fn(xt, weight.weight, yt, s); },
+                                               flush, stream, options);
+                std::fprintf(csv, "%s,%d,%d,%d,%s,%.3f,%.3f,%.3f,%.2f\n", shape.label, shape.n, shape.k, t,
+                             name, timing.median_us, timing.min_us, timing.p95_us,
+                             2.0 * shape.n * shape.k * t / timing.median_us * 1e-6);
+            };
+            check("control", bf16_column_invariant_launch());
+            check("grid_t16r2w8s1_plain", launch_bf16_prompt_grid<16, 2, 8, 1, false>);
+            check("grid_t16r2w8s1", launch_bf16_prompt_grid<16, 2, 8, 1, true>);
+            check("grid_t16r2w4s8", launch_bf16_prompt_grid<16, 2, 4, 8, true>);
+            check("grid_t16r4w4s8", launch_bf16_prompt_grid<16, 4, 4, 8, true>);
+            check("grid_t8r4w4s1", launch_bf16_prompt_grid<8, 4, 4, 1, true>);
+            check("grid_t8r4w4s8", launch_bf16_prompt_grid<8, 4, 4, 8, true>);
+            check("grid_t8r4w8s8", launch_bf16_prompt_grid<8, 4, 8, 8, true>);
+            check("grid_t8r8w4s8", launch_bf16_prompt_grid<8, 8, 4, 8, true>);
+            check("grid_t4r8w4s8", launch_bf16_prompt_grid<4, 8, 4, 8, true>);
+            check("grid_t8r4w4s32", launch_bf16_prompt_grid<8, 4, 4, 32, true>);
+            std::fflush(csv);
+        }
+        std::printf("PASS %s invariant grids through %d columns\n", shape.label, max_t);
+        return;
+    }
 
     // Screen every applicable candidate against the fallback.
     std::vector<bool> usable(list.size(), false);
