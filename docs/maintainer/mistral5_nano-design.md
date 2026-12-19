@@ -4973,6 +4973,48 @@ the code before it the cases fail (an unregistered profile).
     Nonzero depths still pending. Links, table widths and
     `git diff --cached --check` passed.
 
+- **Built (2026-12-19, Codex)** — Stage 1 control on
+  `dd2d6cd35` and `28983c488`. Same files and command as
+  above, `--out accept-indexed-ceiling-1-3`, rebuilt
+  `infernix-serve` from the `026d54872` test window in §12.
+  RTX 5090 Windows Release CUDA 13.4. Completed in 465 s.
+  Verified BF16/MXFP4 control `fc81d6c6233f4cbcb1c2ef18b6d0b774`
+  and source, encoder, payload as recorded above. 4096 frames
+  checked on all rounds, C1 served INT8, Q4 indexed without
+  screens. Eight excerpts plus two chat questions, 128-token
+  limit, greedy then seed 9017, K0–7. All 140 drafted responses
+  matched the 20 plain controls including termination.
+  Sampled here means the target, with greedy drafts.
+  - Ratio of totals over ten requests per row. Offered includes
+    later drafts made before an earlier rejection. Each depth
+    cell gives matches/reached (reach % of rounds, conditional
+    acceptance %). Count emitted tokens only from verified
+    columns, including published corrections and bonuses.
+
+  | K | Target | Rounds | Offered | Accepted/round | Emitted/round | By position |
+  |---|---|---|---|---|---|---|
+  | 1 | greedy | 741 | 741 | 0.683 | 1.682 | 506/741 (100.0, 68.3) |
+  | 1 | sampled | 715 | 715 | 0.666 | 1.666 | 476/715 (100.0, 66.6) |
+  | 2 | greedy | 607 | 1203 | 1.056 | 2.056 | 413/607 (100.0, 68.0), 228/403 (66.4, 56.6) |
+  | 2 | sampled | 588 | 1165 | 1.034 | 2.032 | 391/588 (100.0, 66.5), 217/382 (65.0, 56.8) |
+  | 3 | greedy | 563 | 1650 | 1.220 | 2.218 | 368/563 (100.0, 65.4), 213/357 (63.4, 59.7), 106/210 (37.3, 50.5) |
+  | 3 | sampled | 557 | 1644 | 1.142 | 2.140 | 358/557 (100.0, 64.3), 186/353 (63.4, 52.7), 92/183 (32.9, 50.3) |
+  | 4 | greedy | 541 | 2098 | 1.309 | 2.307 | 353/541 (100.0, 65.2), 201/343 (63.4, 58.6), 96/198 (36.6, 48.5), 58/95 (17.6, 61.1) |
+  | 4 | sampled | 537 | 2099 | 1.225 | 2.223 | 340/537 (100.0, 63.3), 183/335 (62.4, 54.6), 86/181 (33.7, 47.5), 49/86 (16.0, 57.0) |
+  | 5 | greedy | 539 | 2586 | 1.317 | 2.315 | 352/539 (100.0, 65.3), 201/342 (63.5, 58.8), 91/198 (36.7, 46.0), 52/90 (16.7, 57.8), 14/52 (9.6, 26.9) |
+  | 5 | sampled | 531 | 2567 | 1.250 | 2.249 | 339/531 (100.0, 63.8), 180/334 (62.9, 53.9), 85/178 (33.5, 47.8), 45/84 (15.8, 53.6), 15/43 (8.1, 34.9) |
+  | 6 | greedy | 538 | 3073 | 1.322 | 2.320 | 350/538 (100.0, 65.1), 200/340 (63.2, 58.8), 91/197 (36.6, 46.2), 50/90 (16.7, 55.6), 14/50 (9.3, 28.0), 6/14 (2.6, 42.9) |
+  | 6 | sampled | 530 | 3047 | 1.255 | 2.253 | 337/530 (100.0, 63.6), 180/332 (62.6, 54.2), 85/178 (33.6, 47.8), 45/84 (15.8, 53.6), 14/43 (8.1, 32.6), 4/14 (2.6, 28.6) |
+  | 7 | greedy | 538 | 3561 | 1.322 | 2.320 | 350/538 (100.0, 65.1), 201/340 (63.2, 59.1), 90/198 (36.8, 45.5), 50/89 (16.5, 56.2), 13/50 (9.3, 26.0), 5/13 (2.4, 38.5), 2/5 (0.9, 40.0) |
+  | 7 | sampled | 528 | 3518 | 1.263 | 2.261 | 337/528 (100.0, 63.8), 179/332 (62.9, 53.9), 85/177 (33.5, 48.0), 45/84 (15.9, 53.6), 14/43 (8.1, 32.6), 4/14 (2.7, 28.6), 3/4 (0.8, 75.0) |
+
+  - Greedy K6 and K7 emitted the same average, sampled K7
+    added .008 over K6. Only five and four rounds respectively
+    reached the last proposal at K7. No new injected mutation,
+    no speed or deployment conclusion. The single-part and
+    joint trials remain open. Links, tables and
+    `git diff --cached --check` passed.
+
 - **Built (2026-12-19, Codex)** — `7865d2071`, claim
   `d8871523c`. `src/core/temporary_switches.cpp`,
   `src/runtime/engine/mistral5_instance.cpp`,
