@@ -3715,6 +3715,52 @@ the code before it the cases fail (an unregistered profile).
   proposal separately. Keep target screening out of ordinary
   execution pending its own quality and performance gates.
 
+- **Built (2026-12-19, Codex)** — `7f45e51aa`,
+  `include/infernix/ops/screened_head.h`,
+  `src/ops/screened_head/{screened_head,screened_head_wide}.cu`,
+  `tests/ops/{test_screened_head,test_screened_head_topk}.cpp`,
+  `tools/convert/screen.py`. At width 3072 and 9–16
+  columns, three stages with separate partials would need
+  102656 B. Synchronize and reuse a retired stage, fitting
+  98560 B. Four stages at 1–8 columns.
+  - Windows RTX 5090 MSVC CUDA 13.4 Release. Build
+    in §14.4 at `b27a85bc0` after the earlier
+    `build_native_target.bat infernix-serve infernix-certify
+    infernix_bench infernix_bench_support_test infernix_ops_offloaded_moe_test
+    infernix_mistral5_prefill_real_test infernix_mistral5_chain_real_test
+    infernix_mistral5_logits_real_test infernix_mistral5_pair_real_test
+    infernix_ops_sampling_test`. `infernix_ops_sampling_test screened_head_topk`
+    passed. Unplanted top-16 recall on eight columns
+    FP8 .992, Q8 .648, NVFP4 1.000 in both scale forms
+    (5120-wide regression). `infernix_ops_sampling_test
+    screened_head` passed. Projection times below in µs
+    from the synthetic Op test. Q4 compares the top form
+    with the full projection alone. BF16 and Q8 compare
+    the logits forms. Full head → screened.
+
+  | K | Q4 T1 | BF16 T1 / T8 | Q8 T1 / T8 |
+  |---|---|---|---|
+  | 3072 | 145.997 → 137.229 | 887.789 → 180.994 / 889.006 → 191.813 | 458.269 → 171.674 / 924.842 → 215.706 |
+  | 2560 | 124.392 → 125.138 | 701.930 → 156.930 / 702.230 → 167.648 | 359.670 → 144.026 / 731.427 → 158.157 |
+  | 2048 | 101.944 → 107.333 | 564.411 → 134.605 / 565.018 → 150.238 | 307.384 → 128.971 / 307.782 → 145.870 |
+
+  - In table order, Q4 draft differences 0/28 structured
+    for each, 1/0/0 of 16 flat. Rank differences
+    11/14/1 of 112 structured and 12/7/4 of 64 flat,
+    all explained by selection. Worst normalizer errors
+    .197626/.186066/.217073 nats. Mutating margin to zero
+    changed 3/0/4 of 8 winners, to 1000 changed none
+    and 2/3/0 ranks. Q4 screening cost more than projection
+    alone at the two smaller widths. BF16/Q8 structured
+    argmax 0/39 differences throughout. Flat argmax
+    differences 0/1/0 and 0/1/1 of 16 respectively.
+    T=1/5/8/9/16, flat 16 and margin 1000 T4 had no
+    rescore-set or FP64 screen score bound violations.
+    Worst fractions of bound .034476/.036914/.043132.
+    No fault injection, inference timing or target-screen
+    approval. Links, table widths and `git diff --cached --check`
+    passed.
+
 - **Built (2026-12-18, Codex)** — `c8fe0ac0f`, claim `f377e4898`.
   `include/infernix/ops/linear.h`, `src/ops/linear/{linear.cpp,mxfp8/mxfp8_dispatch.{h,cpp}}`,
   `tests/ops/linear/test_mxfp8_a16.cpp`. Reuse the registered MXFP8
@@ -6886,6 +6932,59 @@ Tests taken from bugs other engines found on related Ops:
   capture on the same history. Retain all quantizer rules and the
   earlier O3 rejection. This measures sensitivity and grants no gate
   exception.
+
+- **Built (2026-12-19, Codex)** — `b27a85bc0` and
+  `1e519e1be`, claim `f911b727f`. Files
+  `src/ops/lossless/{lossless_gdn,lossless_ops}.cu`,
+  `src/ops/offloaded_sparse_moe/cuda/{latent.cu,
+  lossless_expert.cuh,passes.h}`,
+  `src/ops/qsa/qsa_index_select_fp8.cu`,
+  `src/runtime/engine/mistral5_instance.cpp`,
+  `tests/ops/{test_lossless_ops.cu,test_qsa_index_select_fp8.cpp}`,
+  `apps/certify/main.cpp`, `tools/quality/iqs.py`,
+  `tests/quality/test_iqs.py` and
+  `docs/maintainer/{lossless-route,model-quality}.md`.
+  Use the existing seeded rounding units and exact binary64
+  residuals for the BF16 product and FP32 fused update.
+  Move the routed softcap into the latent unit so the MoE
+  seed reaches it without changing unrelated expert kernels.
+  Require unperturbed reference identity at capture and
+  evaluation. Only full-strength runs set a floor.
+  - Windows Python 3.11.15, CUDA hidden, single threaded
+    OMP/OpenBLAS, pytest plugin autoload off.
+    `python -B -m py_compile tools/quality/iqs.py
+    tests/quality/test_iqs.py` and `python -B -m pytest
+    -p no:cacheprovider -q tests/quality/test_iqs.py --tb=short`
+    passed 42/42 twice, including after persisting the baseline.
+    Rejected wrong artifact stamp, KV, logits, weights, expert
+    arithmetic, signature or arm, missing identity or metadata,
+    zero seed, noisy baseline, thinning and partial groups.
+  - RTX 5090 MSVC CUDA 13.4.92 Release, build at
+    `63dbc9178` (§11) then `build_native_target.bat
+    infernix_ops_lossless_test infernix_ops_attention_test
+    infernix_ops_sampling_test infernix-certify
+    infernix_mistral5_chain_real_test`. Passed.
+    `python -B tests/test_certify_reference_args.py
+    <infernix-certify>` passed. `python -B
+    tests/ops/lossless_ops_oracle.py <infernix_ops_lossless_test>
+    lossless_ops build-windows/tests/oracle-cache` passed
+    all 85 cases, 1877672 outputs exact. For 18432 distinct
+    BF16 retention products, only admissible neighbors,
+    4593 moves vs 4585.50 expected, 1144 vs 1146.38
+    at quarter scale and zero unseeded. Same seed replay,
+    changed seed, isolation, router vs latent norm and
+    reset checks passed.
+  - `infernix_ops_attention_test qsa_index_select_fp8`
+    passed to 1048576 positions with paged rows, graph replay,
+    packed mask and 2228224 B scratch at maximum. Independent
+    JS BigInt evaluation of the documented keyed draws at
+    64 + 2⁻¹⁸ and (1 + 2⁻¹²)², seeds 1–13, supplied
+    directed tie cases. Seeds 2, 4 and 5 changed the two
+    cutoff decisions as predicted, including half strength
+    at seed 2 and no change with attention excluded.
+    No injected kernel fault. Full-model twin and qualification
+    pending. Links, table widths and `git diff --cached --check`
+    passed.
 
 - **Claimed (2026-12-19, Codex)** — IQS-2 planning and
   conformance for LOCAL key `mistral5`. Include lossless
