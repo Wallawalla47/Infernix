@@ -2483,6 +2483,16 @@ the code before it the cases fail (an unregistered profile).
     No performance evidence for streamed weights from this bench.
     Local links, tables, `git diff --cached --check` passed.
 
+- **Claimed (2026-12-19, Codex)** — MXFP4 × MXFP8 experts,
+  including a grouped MMA path, reference activation quantization
+  and the routed expert clamped ReLU² rounding boundary. Exercise
+  narrow and prompt jobs, mixtures of hot and cold records,
+  partial tiles, exact group-scale addressing and graph repeatability.
+  Compare represented inputs against independent FP64 and the design
+  reference on both sides of the nonlinear boundary. Size the actual
+  code planes. Do not feed a quantized GPU job to an A16 CPU miss
+  worker. Measure end-to-end before selecting any automatic route.
+
 - **Built (2026-12-18, Codex)** — `e8e7897aa` in
   `src/runtime/expert_offload/expert_residency.cpp`. Compute the
   contiguous bank pointer only for full RAM banks. The streamed
