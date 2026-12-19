@@ -6406,6 +6406,33 @@ the code before it the cases fail (an unregistered profile).
 
 ---
 
+- **Claimed (2026-12-19, Claude)** — Tensor-core prompt arithmetic
+  for the two largest kernels of §11's fresh default-route traces.
+  `mxfp4-bf16-prompt` runs every routed expert of a prompt call on
+  BF16 tensor cores: exact weights, BF16 inputs (not MXFP8), one
+  FP32 chain over K, BF16 outputs. `bf16-prompt-mma` (§9.3) keeps
+  one such chain at every width, so neither path depends on chunk
+  boundaries. Decode, verification and replayed output tokens stay
+  on the exact route. Criteria, fixed before any result:
+  - Op. The dense A16 limits against FP64 (relative L2 and gross
+    error 1/256, 1/128 of the peak), and identical bits at every
+    width and chunk and under concurrent traffic.
+  - Model, §14.4's eight windows and mask on INT8 KV, paired with
+    the same build without the paths (`int8-mma`, §9.6): flip rate
+    at most +0.15 points, clipped KL at most +2%, mean KL over the
+    seven windows other than 24 at most +3%. Window 24 is reported
+    beside them. It moves by 5% between numerically equal routes
+    (§9.6), so it cannot decide. The gate of §14.4 stays open for
+    every arm, the control included, and this does not close it.
+  - Against llama.cpp, the one major engine with Nano captures here
+    (SGLang has no Nano support in §24.1's survey). Exact weights,
+    BF16 KV, the four 129-token histories of `b8ff07a2b`: mean KL
+    from the lossless logits at most llama.cpp's own (.009425
+    batched, .013333 one token at a time).
+  - Speed. Both process orders at K3 on pp4096, pp16384, conv and
+    struct, better prompts in both orders and no repeatable loss in
+    total time on the short ones.
+
 ## 10. Census (provisional, decode T = 1 unless noted) and per-op targets
 
 Floors are L1's model at the default 8-bit load. Targets are the better of the floor and the nearest kernel's measured
