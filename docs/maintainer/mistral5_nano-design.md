@@ -4811,6 +4811,17 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 
 ## 12. Speculation (D11)
 
+- **Claimed (2026-12-19, Codex)** — Real MTP verification
+  for IQS teacher-forced decode. A single allowed token with
+  requested logit observations is a known draw. Compare these
+  targets to the actual proposals. Record only the reached,
+  committed observations, including the first correction or bonus.
+  Retain ordinary sampling for general masks. Check every logit
+  against plain on the same history and require actual speculative
+  rounds and a nonzero acceptance count on a predictable suffix.
+  Make the certification tool record which proposal head ran,
+  including a full-head control for artifacts without a shortlist.
+
 - **Claimed (2026-12-18, Codex)** — Implement the explicit
   `--spec-min-p` cut for one-request greedy MTP proposals.
   Stop before the first draft below the threshold and use the actual
