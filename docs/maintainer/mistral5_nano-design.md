@@ -4418,6 +4418,17 @@ the code before it the cases fail (an unregistered profile).
     The first drafting tests use these forms. M1 runs without a drafter.
   - **Activations.** Draft calls are decode-class with 16-bit activations.
   - **Output.** The target makes the final decision. Check equality or sampling distribution according to §12.
+- **Claimed (2026-12-19, Codex)** — Native checkpoint
+  MXFP4 MTP expert control for the §9.12 format trial. Bind
+  a single resident expert bank in the existing RG16 record
+  layout. Preserve both code and scale bytes and verify each
+  against the source, including after rebuilding just MTP.
+  Use A16 draft activations and check routed up and down
+  outputs against independently decoded FP64 dots and the
+  BF16-expanded control. Include reordered and repeated
+  experts and both first and last IDs. Keep the Q2 default
+  pending the acceptance and deployment comparisons.
+
 - **Pre-upload format trial (Phase 6, before the Hugging Face upload).** The artifact is not finalised for upload until
   this trial has chosen the MTP block's formats.
   - **Candidates.**
