@@ -1999,10 +1999,12 @@ reference ([lossless route](lossless-route.md)).
 Use `--weights served --fast-path bf16-prompt-mma` for a qualification
 arm against the same served configuration without the candidate.
 GDP input, gates and output and latent down and up use BF16 tensor
-cores above 16 prompt columns in generation and scoring. The weights
-and BF16 output boundaries stay fixed. Accumulation order can change
-with chunking, including after prefix reuse. The prefill signature
-distinguishes the two routes. The candidate is unavailable under
+cores at every prompt width in generation and scoring. The weights
+and BF16 output boundaries stay fixed. Each output is one FP32 chain
+over K whatever the width, so chunking does not change a result.
+Replayed output tokens keep decode's kernels. `mxfp4-bf16-prompt` is
+the same for the routed experts (exact weights, BF16 inputs, one FP32
+chain, BF16 outputs). The prefill signature distinguishes the routes. The candidate is unavailable under
 `--reproducible` and `--lossless` and has no default registration.
 
 **Mistral 5 Nano Q8 GDP parent (2026-12-18, experimental).** The

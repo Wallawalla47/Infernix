@@ -832,6 +832,13 @@ void launch_pass(int columns, const bf16* x, const MoeDispatch& dispatch, const 
     require((phase != PassPhase::InPlace && phase != PassPhase::InPlaceFrameless) ||
                 (!wide && !ggml_bank(source) && source.ggml.gate_up_format == QType::NVFP4_MUL),
             "an in-place pass reached a route whose kernels read staged records");
+    if (mxfp4_bank(source) && source.wide_a16 == moe::WideA16::kBf16) {
+        require(flags == nullptr && phase == PassPhase::All && part == PassPart::Both,
+                "experts: the BF16 prompt route computes whole passes on the GPU");
+        moe_nvfp4::launch_pass_mxfp4_b16(x, dispatch, source, top_k, job_records, base, jobs, layout, outputs, stream,
+                                         columns);
+        return;
+    }
     if (mxfp4_bank(source)) { // every job of the call, whatever its column count (no wide route)
         launch_pass_mxfp4(dispatch, source, top_k, job_records, flags, base, jobs, layout, outputs, stream, phase, part,
                           columns);
@@ -2006,6 +2013,7 @@ void prepare_x(const Tensor& x, const MoeExpertSource& source, std::int32_t max_
     const bool nvfp4_a8_wide = nvfp4_a8_wide_call(source, columns);
     if (layout.x_acts != nullptr && !nvfp4_a8) { launch_ring_prepare(x, layout, static_cast<int>(max_jobs), stream); }
     if (mxfp4_bank(source)) {
+        if (source.wide_a16 == moe::WideA16::kBf16) { return; } // reads x as given
         if (source.activation == moe::ExpertActivation::kA4) {
             moe_nvfp4::launch_encode_mxfp4(x, layout.x_limbs, stream);
         } else if (source.wide_a16 == moe::WideA16::kA8) {
@@ -2248,7 +2256,7 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
         lossless_experts(x, dispatch, source, top_k, max_jobs, layout, fetch, outputs, stream);
         return;
     }
-    if (source.wide_a16 == moe::WideA16::kBf16) {
+    if (source.wide_a16 == moe::WideA16::kBf16 && !mxfp4) {
         // The BF16 prompt route (wide_expert_b16.cu): every job on BF16 tensor cores, whatever its column count, in
         // serial passes over records read from frames or staged (no staging overlap, fork or landing: the same bits).
         // A CPU-served or fetched miss would take another arithmetic.

@@ -6,9 +6,10 @@ namespace infernix::ops::detail {
 
 // Nano GDP input/output and latent down/up. Cold-L2 graph sweep on RTX 5090
 // (bf16_flash_next_sweep, 2026-12-19, T=17..16384, 2% tolerance).
-// A16ColumnInvariant has its own prompt grid in bf16_general.cu.
+// Every width takes an MMA or TMA schedule: one FP32 chain per output over K in ascending 16-element steps, whatever
+// the tile, so a column has the same bits at every T (test_bf16_a16.cpp). The sliced-K schedules and the skinny GEMV
+// reduce in another order and stay out. A16ColumnInvariant keeps decode's order (bf16_general.cu) at every width.
 Bf16Launch select_bf16_n18432_k3072(std::int32_t tokens) {
-    if (tokens <= 16) return select_bf16_general_launch(tokens);
     if (tokens <= 32)
         return launch_bf16_mma<Bf16A16MmaR32T32K128S3>; // mma_r32t32k128s3
     if (tokens <= 64)
@@ -21,7 +22,6 @@ Bf16Launch select_bf16_n18432_k3072(std::int32_t tokens) {
 }
 
 Bf16Launch select_bf16_n3072_k1536(std::int32_t tokens) {
-    if (tokens <= 16) return select_bf16_general_launch(tokens);
     if (tokens <= 128)
         return launch_bf16_tma_mma<Bf16A16TmaMmaSchedule<64, 32, 64, 32, 16, 3>>; // tma_r64t32k64s3
     if (tokens <= 256)
@@ -32,9 +32,6 @@ Bf16Launch select_bf16_n3072_k1536(std::int32_t tokens) {
 }
 
 Bf16Launch select_bf16_n768_k3072(std::int32_t tokens) {
-    if (tokens <= 16) return select_bf16_general_launch(tokens);
-    if (tokens <= 64)
-        return launch_bf16_sliced_k_mma<Bf16A16SlicedR32T16W4>; // sliced_r32t16w4
     if (tokens <= 128)
         return launch_bf16_mma<Bf16A16MmaR32T32K256S3>; // mma_r32t32k256s3
     if (tokens <= 256)
@@ -51,7 +48,6 @@ Bf16Launch select_bf16_n768_k3072(std::int32_t tokens) {
 }
 
 Bf16Launch select_bf16_n3072_k768(std::int32_t tokens) {
-    if (tokens <= 16) return select_bf16_general_launch(tokens);
     if (tokens <= 64)
         return launch_bf16_tma_mma<Bf16A16TmaMmaSchedule<64, 32, 64, 32, 16, 3>>; // tma_r64t32k64s3
     if (tokens <= 128)

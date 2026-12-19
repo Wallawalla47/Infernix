@@ -131,11 +131,16 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     const bool target_screen = candidate(o, FastPath::ScreenedLmHead);
     const bool sampled = candidate(o, FastPath::SampledMtpDrafts);
     const bool prompt_mma = candidate(o, FastPath::Bf16PromptMma);
-    if (o.fast_path_candidates.size() != std::size_t(target_screen) + std::size_t(sampled) + std::size_t(prompt_mma) ||
+    const bool prompt_experts = candidate(o, FastPath::Mxfp4Bf16Prompt);
+    if (o.fast_path_candidates.size() != std::size_t(target_screen) + std::size_t(sampled) + std::size_t(prompt_mma) +
+                                             std::size_t(prompt_experts) ||
         ((target_screen || sampled) && scoring) ||
         (!o.fast_path_candidates.empty() && (!o.fast_paths || o.lossless))) {
         throw std::invalid_argument("Mistral 5 requires distinct native candidates with fast paths enabled. "
-                                    "Only bf16-prompt-mma supports scoring");
+                                    "Only bf16-prompt-mma and mxfp4-bf16-prompt support scoring");
+    }
+    if (prompt_experts && (o.a8_activations || o.expert_a4_activations || o.expert_a16_activations)) {
+        throw std::invalid_argument("Mistral 5 mxfp4-bf16-prompt excludes the activation overrides");
     }
     if (prompt_mma && o.mistral5_weights != Mistral5Weights::Served) {
         throw std::invalid_argument("Mistral 5 bf16-prompt-mma requires served weights");
@@ -271,7 +276,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     }
     if (scoring) { o.enable_vision = false; }
     if (!mtp) { o.speculative = {}; }
-    o.fast_paths = target_screen || sampled || prompt_mma || o.a8_activations ||
+    o.fast_paths = target_screen || sampled || prompt_mma || prompt_experts || o.a8_activations ||
                    o.expert_a4_activations || o.expert_tail_skip != 0;
     o.embedding_host = true;
     if (scoring || o.lossless) { o.use_cuda_graph = false; }
@@ -657,8 +662,14 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     if (!o.lossless && o.mistral5_weights == Mistral5Weights::Served) {
         summary.fast_paths_applicable.emplace_back("bf16-prompt-mma");
     }
+    if (!o.lossless) { summary.fast_paths_applicable.emplace_back("mxfp4-bf16-prompt"); }
+    if (candidate(o, FastPath::Mxfp4Bf16Prompt)) {
+        summary.fast_paths.emplace_back("mxfp4-bf16-prompt");
+        summary.prefill_signature += "-mxfp4-bf16-prompt";
+        publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5 BF16 tensor-core prompt experts");
+    }
     if (candidate(o, FastPath::Bf16PromptMma)) {
-        summary.request_invariant = false;
         summary.fast_paths.emplace_back("bf16-prompt-mma");
         summary.prefill_signature += "-bf16-prompt-mma";
         publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,

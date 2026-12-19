@@ -758,7 +758,7 @@ int run_column_invariance(int n, int k, int widest_columns, std::initializer_lis
     };
     std::vector<std::uint16_t> single(static_cast<std::size_t>(n) * widest_columns);
     for (int column = 0; column < widest_columns; ++column) {
-        const std::vector<std::uint16_t> one = run(column, 1, ops::LinearPolicy::A16Only);
+        const std::vector<std::uint16_t> one = run(column, 1, ops::LinearPolicy::A16ColumnInvariant);
         std::copy(one.begin(), one.end(), single.begin() + static_cast<std::ptrdiff_t>(column) * n);
     }
     int failures = 0;
@@ -781,10 +781,19 @@ int run_column_invariance(int n, int k, int widest_columns, std::initializer_lis
 // Full bit comparisons against one column at a time across the grid
 // and tail boundaries. Check represented inputs against FP64 on the
 // wider calls too, including the last parallel width and its successor.
+int run_width_invariance(int n, int k, int widest_columns, std::initializer_list<int> widths, std::uint32_t seed);
+
 int run_prompt_grids() {
     using namespace infernix::test::linear;
     int failures = 0;
     std::uint32_t seed = 8637;
+    // Nano's tensor-core prompt schedules: both sides of every seam of the five selectors against one 16,384-column call.
+    for (const auto& [n, k] : std::vector<std::pair<int, int>>{{18432, 3072}, {3072, 1536}, {768, 3072}, {3072, 768},
+                                                                {96, 3072}}) {
+        failures += run_width_invariance(n, k, 16384, {1, 2, 15, 16, 17, 32, 33, 64, 65, 128, 129, 256, 257, 512, 513,
+                                                       1024, 1025, 1536, 1537, 2048, 2049, 3072, 3073, 4096, 4097, 8192,
+                                                       8193, 16383}, seed++);
+    }
     for (const auto& [n, k] : std::vector<std::pair<int, int>>{{18432, 3072}, {3072, 1536}, {768, 3072},
                                                                 {3072, 768}, {96, 3072}, {132, 3072}}) {
         failures += run_column_invariance(n, k, 1025, {16, 17, 22, 39, 40, 63, 64, 65, 97, 255, 256, 257,

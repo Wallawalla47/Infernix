@@ -320,21 +320,25 @@ std::vector<double> linear(const Plain& m, const std::vector<double>& x) {
     return y;
 }
 
-std::vector<double> expert(const Plain& up, const Plain& down, const std::uint16_t* input, bool a4) {
+enum class Input { Mxfp8, Mxfp4, Bf16 };
+
+std::vector<double> expert(const Plain& up, const Plain& down, const std::uint16_t* input, Input kind) {
+    const bool a4 = kind == Input::Mxfp4;
     std::vector<double> x(up.k);
     for (int i = 0; i < up.k; ++i) { x[i] = test::bf16_to_f32(input[i]); }
-    quantize(x, a4);
+    if (kind != Input::Bf16) { quantize(x, a4); }
     auto h = linear(up, x);
     for (double& v : h) {
         const double clipped = round_bf16(16 * std::tanh(round_bf16(v) / 16));
         v = clipped > 0 ? round_bf16(clipped * clipped) : 0;
     }
-    quantize(h, a4);
+    if (kind != Input::Bf16) { quantize(h, a4); }
     return linear(down, h);
 }
 
-void test_bank(const Bank& bank, const std::uint16_t* table, bool a4) {
-    const std::string name = a4 ? "MXFP4 x MXFP4" : "MXFP4 x MXFP8";
+void test_bank(const Bank& bank, const std::uint16_t* table, Input kind) {
+    const bool a4 = kind == Input::Mxfp4;
+    const std::string name = a4 ? "MXFP4 x MXFP4" : kind == Input::Bf16 ? "MXFP4 x BF16" : "MXFP4 x MXFP8";
     constexpr auto shape = moe::kMistral5Shape;
     constexpr int H = 768, K = 10, E = 12, period = 17;
     const auto bytes = moe::mxfp4_record_bytes(shape);
@@ -372,7 +376,7 @@ void test_bank(const Bank& bank, const std::uint16_t* table, bool a4) {
         workers.emplace_back([&] {
             for (int j = next++; j < period * K; j = next++) {
                 const int e = which(indices[j]);
-                auto y = expert(bank.up[e], bank.down[e], samples.data() + (j / K) * H, a4);
+                auto y = expert(bank.up[e], bank.down[e], samples.data() + (j / K) * H, kind);
                 std::copy(y.begin(), y.end(), oracle.begin() + j * H);
             }
         });
@@ -388,7 +392,7 @@ void test_bank(const Bank& bank, const std::uint16_t* table, bool a4) {
                                 .staging_base = static_cast<std::uint8_t*>(staging.p), .staging_slots = 3};
     source.shape = shape;
     source.activation = a4 ? moe::ExpertActivation::kA4 : moe::ExpertActivation::kA16;
-    source.wide_a16 = a4 ? moe::WideA16::kExact : moe::WideA16::kA8;
+    source.wide_a16 = a4 ? moe::WideA16::kExact : kind == Input::Bf16 ? moe::WideA16::kBf16 : moe::WideA16::kA8;
     source.ggml = {.gate_up_format = QType::MXFP4_E2M1_G32_E8M0, .down_format = QType::MXFP4_E2M1_G32_E8M0,
                    .record_bytes = bytes, .relu2 = table};
     cudaStream_t stream;
@@ -396,10 +400,12 @@ void test_bank(const Bank& bank, const std::uint16_t* table, bool a4) {
     std::vector<std::uint16_t> gold;
     // Same reduction limits for both activation formats. No NaNs, relative L2 plus gross-error cap
     // against the peak reference. Check each routed expert separately.
-    constexpr test::ReductionCriterion limit{0.04, 1.0 / 256, 0.06};
+    // BF16 inputs lose nothing before the sums: the dense A16 products' limits.
+    const auto limit = kind == Input::Bf16 ? test::ReductionCriterion{1.0 / 256, 1.0 / 256, 1.0 / 128}
+                                           : test::ReductionCriterion{0.04, 1.0 / 256, 0.06};
     double worst = 0, peak = 0;
     bool mutated = false;
-    for (int count : {1, 2, 7, 8, 9, 16, 17, 65, 513}) {
+    for (int count : {1, 2, 7, 8, 9, 16, 17, 65, 256, 257, 513}) {
         const int entries = count * K, jobs = std::min(entries, E);
         std::vector<int> ids(entries);
         std::vector<std::uint16_t> input(count * H);
@@ -1050,21 +1056,24 @@ INFERNIX_OP_TEST(offloaded_moe_mxfp4) {
         auto* d_relu2 = device_copy(relu2);
         const bool mx8 = argc > 1 && std::strcmp(argv[1], "--bench-a8") == 0;
         const bool mx4 = argc > 1 && std::strcmp(argv[1], "--bench-a4") == 0;
-        if (mx8 || mx4 || (argc > 1 && std::strcmp(argv[1], "--bench") == 0)) {
+        const bool b16 = argc > 1 && std::strcmp(argv[1], "--bench-b16") == 0;
+        if (mx8 || mx4 || b16 || (argc > 1 && std::strcmp(argv[1], "--bench") == 0)) {
             const int spread = argc > 2 ? std::atoi(argv[2]) : 2;
             std::vector<int> widths;
             for (int i = 3; i < argc; ++i) { widths.push_back(std::atoi(argv[i])); }
             if (widths.empty()) { widths = {1, 2, 4, 8, 16, 64}; }
-            std::puts(mx8 ? "MXFP4 x MXFP8" : mx4 ? "MXFP4 x MXFP4" : "MXFP4 x A16");
-            bench(spread, widths, d_relu2, rng, mx8 ? moe::WideA16::kA8 : moe::WideA16::kExact,
+            std::puts(mx8 ? "MXFP4 x MXFP8" : mx4 ? "MXFP4 x MXFP4" : b16 ? "MXFP4 x BF16" : "MXFP4 x A16");
+            bench(spread, widths, d_relu2, rng,
+                  mx8 ? moe::WideA16::kA8 : b16 ? moe::WideA16::kBf16 : moe::WideA16::kExact,
                   mx4 ? moe::ExpertActivation::kA4 : moe::ExpertActivation::kA16);
             cudaFree(d_relu2);
             return 0;
         }
         lossless_bank();
         const Bank bank = make_bank(80, rng);
-        mx_test::test_bank(bank, d_relu2, false);
-        mx_test::test_bank(bank, d_relu2, true);
+        for (const auto kind : {mx_test::Input::Mxfp8, mx_test::Input::Mxfp4, mx_test::Input::Bf16}) {
+            mx_test::test_bank(bank, d_relu2, kind);
+        }
         std::printf("bank: %d checkpoint experts", bank.fixtures);
         for (int e = 0; e < bank.fixtures; ++e) { std::printf(" %s", bank.names[static_cast<std::size_t>(e)].c_str()); }
         std::printf(", %d random\n", static_cast<int>(bank.records.size()) - bank.fixtures);

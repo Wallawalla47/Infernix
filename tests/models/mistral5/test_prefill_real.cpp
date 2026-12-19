@@ -50,6 +50,14 @@ std::vector<std::uint32_t> capture(Engine& engine, const std::vector<TokenId>& i
     return words;
 }
 
+// INFERNIX_TEST_MISTRAL5_FAST runs both prompt fast paths. Their
+// results must not depend on chunk boundaries either.
+void select_prompt_paths(EngineOptions& options) {
+    if (!std::getenv("INFERNIX_TEST_MISTRAL5_FAST")) { return; }
+    options.fast_paths = true;
+    options.fast_path_candidates = {FastPath::Bf16PromptMma, FastPath::Mxfp4Bf16Prompt};
+}
+
 void wide_test(const char* path, const char* corpus, bool draft, Mistral5Weights weights) {
     std::ifstream input(corpus);
     std::vector<TokenId> ids(16384);
@@ -213,7 +221,7 @@ void graph_test(const char* path, const char* corpus) {
             throw std::runtime_error("missing native MXFP8 route");
         }
         if (mma && (engine.load_summary().prefill_signature.find("bf16-prompt-mma") == std::string::npos ||
-                    engine.load_summary().request_invariant || engine.load_summary().fast_paths_disabled)) {
+                    !engine.load_summary().request_invariant || engine.load_summary().fast_paths_disabled)) {
             throw std::runtime_error("missing BF16 prompt MMA candidate");
         }
         if (opts.expert_a4_activations && (!engine.options().expert_a4_activations ||
@@ -284,6 +292,7 @@ void test(const char* path, const char* corpus) {
     opts.context_cache.enabled = false;
     opts.use_cuda_graph = false;
     opts.fast_paths = false;
+    select_prompt_paths(opts);
     const auto automatic = Engine::plan(opts);
     auto forced = opts;
     forced.prefill_chunk = 4096;

@@ -6433,6 +6433,68 @@ the code before it the cases fail (an unregistered profile).
     struct, better prompts in both orders and no repeatable loss in
     total time on the short ones.
 
+- **Built (2026-12-19, Claude)** — Both paths, claim `d7a48f3a4`,
+  **opt-in** until the open items below close. Files
+  `src/ops/offloaded_sparse_moe/cuda/{mxfp4_b16.cu,moe_layer.cu,
+  passes.h,wide_expert.h}`, `src/ops/linear/bf16/{bf16_dispatch.
+  {cpp,h},shapes/{mistral5,n96_k3072}.cu}`, `src/models/mistral5/
+  {execution/trunk.{h,cpp},program/{generation,lanes,score}.cpp,
+  program/program.h}`, `include/infernix/types.h`,
+  `src/runtime/engine/mistral5_instance.cpp` and the tests below.
+  The expert kernel shares each 64 × 256 tile's inputs through
+  shared memory, where the integer tiles read them again for every
+  16 rows. The dense path drops the sliced-K and skinny schedules,
+  the only ones with another reduction order.
+  - Windows RTX 5090, MSVC, CUDA 13.4 Release. First attempts
+    failed: two compile errors, then the expert oracle, because
+    weight scales were capped at 2^11 and the random bank exceeds
+    that. The range is now 2^-86 to 2^41.
+  - Op. `offloaded_moe_mxfp4` on 80 random experts at T = 1–513:
+    worst relative L2 .00187 (limit .00391), worst error .0037 of
+    the peak, identical bits at every width, in graphs and under
+    traffic, staged and resident. No checkpoint expert was in that
+    run. `linear_bf16_a16 --prompt-grids`: 28 widths from 1 to
+    16383 identical to a 16384-column call on all five shapes.
+  - Expert Op, 512 resident experts, µs a call, exact A16 → BF16:
+    T=2 61 → 52, 8 200 → 164, 39 755 → 566, 128 1580 → 985, 512
+    3064 → 1227, 4096 19140 → 4114, 16384 41462 → 12566.
+  - Pause and Replay with both paths: every output equal to the
+    same request alone (3, 2 and 3 pauses).
+  - Engine, K3, INT8, served, lent 4096 chunk (16384 for pp16384),
+    equal frames. Change against neither path, per process order:
+
+    | Case | Experts only | Both |
+    | --- | --- | --- |
+    | pp16384 TTFT, from 4.27 s | −14.0% / −13.7% | −48.2% / −48.1% (2.22 s) |
+    | pp4096 TTFT, from 1.69 s | −16.7% / −17.0% | −37.6% / −38.2% (1.05 s) |
+    | conv TTFT | – | −26.2% / −26.1% |
+    | conv total | – | **+7.4% / +6.9%** |
+    | struct TTFT | – | −20.1% / −20.4% |
+    | struct total | – | −9.3% / −8.9% |
+
+    TTFT was better in 24 of 24 pairs. The short totals follow the
+    changed text: conv accepted 59 of 200 drafts against 66 of 183
+    (67 rounds, not 61), struct 75 of 156 against 72 of 165. Time a
+    round did not change. Two prompts cannot show which way
+    acceptance moves on average.
+  - Evaluation windows, against `int8-mma`. Experts: flips 5.631 → 5.544%,
+    clipped KL .01227 → .01220, mean KL without window 24 −2.9%,
+    with it .0720 → .0686. Both: 5.533%, .01227, −1.1%, .0718. Both
+    arms meet the three limits. Every arm still fails §14.4's gate
+    (upper mean KL .194 and .204, budget .1715).
+  - llama.cpp histories, exact weights, mean KL from lossless:
+    experts path .009981, the default A16 route .013040, llama.cpp
+    .009425 batched and .013333 singly. The path is closer than the
+    default and than llama.cpp token by token, and **misses its
+    batched figure by 6%**. Top-1 502 of 512 against 497 and 499.
+    Target NLL is .0195 higher than lossless (.0178 on the default
+    route), llama.cpp's 0 to .007 lower. Chat makes up most of
+    every mean.
+  - Open before a default: the chunk test stopped at its memory
+    plan, whose expectation predates lent scratch (`0dd3cafbd`), so
+    full-model chunk independence is unproven. Draft acceptance and
+    total time need more short prompts.
+
 ## 10. Census (provisional, decode T = 1 unless noted) and per-op targets
 
 Floors are L1's model at the default 8-bit load. Targets are the better of the floor and the nearest kernel's measured

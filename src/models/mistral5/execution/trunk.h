@@ -21,6 +21,10 @@ struct TrunkWorkspace {
 // State views in execution order within each kind. A sequence names one
 // in-place GDP slot per layer. A compact decode names the full pools and
 // supplies both selectors. The caller owns the position and append tables.
+// The routed experts' arithmetic in prompt and scoring calls. Decode and
+// verification always take the exact A16 route.
+enum class PromptExperts : std::uint8_t { A16, Bf16, A4 };
+
 struct TrunkCall {
     std::span<GdpState> recurrent;
     std::span<SparseMqaCache> attention;
@@ -30,7 +34,7 @@ struct TrunkCall {
     SparseMqaCall sparse;
     Tensor embedded; // optional BF16 [3072,T] for mixed text and image prefill
     Tensor source_slots, destination_slots;
-    bool a4_prompt = false; // prompt and scoring calls only, never verification
+    PromptExperts prompt_experts = PromptExperts::A16;
     bool bf16_prompt_mma = false;
     const GdnReplayRecords* records = nullptr; // verification, source slots only
     // Optional BF16 [3072,layers] next-mixer features (last: final
@@ -47,7 +51,8 @@ struct TrunkCall {
 };
 
 [[nodiscard]] TrunkWorkspace trunk_workspace_bytes(const TextTrunk& trunk, int max_columns, int max_context,
-                                                    KvCacheStorage storage, bool a4_prompt = false);
+                                                    KvCacheStorage storage,
+                                                    PromptExperts prompt_experts = PromptExperts::A16);
 
 void vocabulary_logits(const TextTrunk& trunk, const Tensor& hidden, Tensor& logits,
                        WorkspaceArena& work, cudaStream_t stream);

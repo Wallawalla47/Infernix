@@ -29,8 +29,9 @@ void download(void* dest, const void* src, std::size_t words, cudaStream_t strea
 
 } // namespace
 
-TrunkWorkspace prompt_workspace_bytes(const TextTrunk& trunk, int columns, int context, KvCacheStorage storage, bool a4) {
-    auto bytes = trunk_workspace_bytes(trunk, columns, context, storage, a4);
+TrunkWorkspace prompt_workspace_bytes(const TextTrunk& trunk, int columns, int context, KvCacheStorage storage,
+                                      PromptExperts prompt) {
+    auto bytes = trunk_workspace_bytes(trunk, columns, context, storage, prompt);
     if (trunk.draft) { bytes.main = std::max(bytes.main, mtp_history_workspace_bytes(trunk.draft->stem, columns)); }
     return bytes;
 }
@@ -66,19 +67,24 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
                                            trunk.lossless && options.kv_cache == KvCacheStorage::BFloat16});
     LayoutBuilder b;
     (void)b.add(plan.state.bytes, 256, "Mistral 5 state");
-    plan.a4_prompt = options.expert_a4_activations;
-    plan.bf16_prompt_mma = std::find(options.fast_path_candidates.begin(), options.fast_path_candidates.end(),
-                                     FastPath::Bf16PromptMma) != options.fast_path_candidates.end();
+    const auto fast = [&](FastPath path) {
+        const auto& all = options.fast_path_candidates;
+        return std::find(all.begin(), all.end(), path) != all.end();
+    };
+    plan.prompt_experts = options.expert_a4_activations          ? PromptExperts::A4
+                          : fast(FastPath::Mxfp4Bf16Prompt) ? PromptExperts::Bf16
+                                                            : PromptExperts::A16;
+    plan.bf16_prompt_mma = fast(FastPath::Bf16PromptMma);
     const auto record = ops::offloaded_moe::mxfp4_record_bytes(ops::offloaded_moe::kMistral5Shape);
     plan.resident_columns = columns;
     if (loans.prompt) {
         plan.resident_columns = std::min(columns, std::max(kResidentPromptColumns, plan.lanes * (plan.drafts + 1)));
     }
     const int resident = plan.resident_columns;
-    auto scratch = trunk_workspace_bytes(trunk, resident, plan.context, options.kv_cache, plan.a4_prompt);
+    auto scratch = trunk_workspace_bytes(trunk, resident, plan.context, options.kv_cache, plan.prompt_experts);
     if (resident < columns) {
         plan.prompt_required = prompt_loan_bytes(prompt_workspace_bytes(trunk, plan.chunk, plan.context,
-                                                                         options.kv_cache, plan.a4_prompt)) +
+                                                                         options.kv_cache, plan.prompt_experts)) +
                                kPromptStagingSlots * record;
         if (plan.lanes == 1 && plan.drafts == 3) {
             // The verification of a K3 round stages its records beside
@@ -88,11 +94,12 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
                                                             record * 10 * (plan.drafts + 1));
         }
     }
-    if (plan.generation && plan.a4_prompt) {
-        // The A16 workspace for a short prompt can exceed the
-        // packed prompt layout. Include every verification column.
-        const auto decode = trunk_workspace_bytes(trunk, plan.lanes * (plan.drafts + 1),
-                                                  plan.context, options.kv_cache);
+    if (plan.generation && plan.prompt_experts != PromptExperts::A16) {
+        // The A16 workspace of a narrow call can exceed the prompt
+        // layout. Include every verification column and a replay of
+        // generated tokens (Program::advance_replay).
+        const int exact = std::max(plan.lanes * (plan.drafts + 1), std::min(columns, kResidentPromptColumns));
+        const auto decode = trunk_workspace_bytes(trunk, exact, plan.context, options.kv_cache);
         scratch.experts = std::max(scratch.experts, decode.experts);
     }
     auto main = scratch.main;
@@ -365,7 +372,7 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
             const auto pos = positions.slice(0, start, width);
             TrunkCall call{.recurrent = state_.recurrent, .attention = state_.attention, .residency = sources_};
             call.stock = plan_.dynamic_ablation;
-            call.a4_prompt = plan_.a4_prompt;
+            call.prompt_experts = plan_.prompt_experts;
             call.bf16_prompt_mma = plan_.bf16_prompt_mma;
             call.sparse = {.batch = {.block_tables = pages, .table_rows = table_row, .positions = pos,
                                       .batch = 1, .width = width, .context_bound = start + width},

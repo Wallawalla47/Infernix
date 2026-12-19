@@ -395,6 +395,14 @@ void native_histories(const fs::path& file, const fs::path& capture, const fs::p
     opts.expert_state_off = true;
     opts.purpose = EnginePurpose::CausalScoring;
     opts.use_cuda_graph = false;
+    // The prompt fast paths change scoring only, so there is no
+    // generation to compare with. Dense BF16 tiles need served weights.
+    const bool fast = std::getenv("INFERNIX_TEST_MISTRAL5_FAST") != nullptr;
+    if (fast) {
+        opts.fast_paths = true;
+        opts.fast_path_candidates = {FastPath::Mxfp4Bf16Prompt};
+        if (!exact) { opts.fast_path_candidates.push_back(FastPath::Bf16PromptMma); }
+    }
     std::vector<std::vector<float>> scores;
     Json result{{"profile", std::string(mode)}, {"artifact", fs::absolute(file).string()},
                 {"sequences", sequences}, {"verification", Json::array()}};
@@ -405,8 +413,16 @@ void native_histories(const fs::path& file, const fs::path& capture, const fs::p
             auto row = engine.score_tokens(ids, 1, query).logits;
             check(row.size() == chunk * V && std::all_of(row.begin(), row.end(),
                   [](float x) { return std::isfinite(x); }), "invalid native scores");
+            if (fast) { save(out / (std::to_string(scores.size()) + ".f32"), row); }
             scores.push_back(std::move(row));
         }
+    }
+    if (fast) {
+        std::ofstream marker(out / "engine.json");
+        marker.exceptions(std::ios::failbit | std::ios::badbit);
+        marker << result.dump(2);
+        std::puts("PASS fast prompt scores on four histories");
+        return;
     }
     opts.purpose = EnginePurpose::Generation;
     opts.use_cuda_graph = true;

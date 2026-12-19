@@ -80,7 +80,9 @@ Bf16Launch select_bf16_launch(std::int32_t n, std::int32_t k, std::int32_t t, Li
 }
 
 bool bf16_column_invariant_route(std::int32_t n, std::int32_t k) noexcept {
-    return n > 0 && k > 0 && select_bf16_a16_launch(n, k, 1) == select_bf16_general_launch(1);
+    // Nano's prompt schedules replace the skinny GEMV at one column too. The GEMV stays their invariant route.
+    const bool nano = (k == 3072 && (n == 96 || n == 768 || n == 18432)) || (n == 3072 && (k == 768 || k == 1536));
+    return nano || (n > 0 && k > 0 && select_bf16_a16_launch(n, k, 1) == select_bf16_general_launch(1));
 }
 
 void bf16_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPolicy policy,

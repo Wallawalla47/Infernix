@@ -183,7 +183,8 @@ Tensor Program::image_input(SequenceHandle s, const Tensor& ids) {
 }
 
 void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recurrent,
-                           bool decode, bool head, int landing_slots, Tensor embedded, DeviceSpan borrowed, bool probe) {
+                           bool decode, bool head, int landing_slots, Tensor embedded, DeviceSpan borrowed, bool probe,
+                           bool prompt_math) {
     const auto stream = device_.stream;
     const auto selectors = sparse.batch.table_rows;
     const int batch = sparse.batch.batch, width = sparse.batch.width;
@@ -197,8 +198,8 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
         if (cache.layer.kv.window.present()) { cache.layer.kv.window.slots = selectors; }
     }
     TrunkCall call{.recurrent = recurrent, .attention = state_.attention, .residency = sources_};
-    call.a4_prompt = plan_.a4_prompt && !decode;
-    call.bf16_prompt_mma = plan_.bf16_prompt_mma && !decode;
+    if (prompt_math) { call.prompt_experts = plan_.prompt_experts; }
+    call.bf16_prompt_mma = plan_.bf16_prompt_mma && prompt_math;
     auto expert_call = expert_.scope();
     if (cache_) {
         if (verify && stage_.verify_bytes && n * 10 > plan_.staging_slots) {
@@ -352,7 +353,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
         const auto pitch = cache_->lend_pitch();
         TrunkWorkspace need{};
         if (wide) {
-            need = prompt_workspace_bytes(model_, n, plan_.context, plan_.state.spec.storage, plan_.a4_prompt);
+            need = prompt_workspace_bytes(model_, n, plan_.context, plan_.state.spec.storage, plan_.prompt_experts);
         }
         const auto scratch = wide ? prompt_loan_bytes(need) : 0;
         std::size_t staging = 0;
@@ -395,8 +396,11 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
         try {
             const auto& l = lane(rows.front());
             const bool probe = !decode && !l.replay_end && l.gate.limit() == l.processed + width - 1;
+            // Generated tokens were decoded on the exact route. A replay of
+            // them stays on it (advance_replay splits its calls there).
+            const bool prompt_math = !decode && l.processed < l.prompt;
             forward_body(sparse, recurrent, decode, head, cache_ ? static_cast<int>(cache_->reserved_per_layer()) : 0,
-                         embedded, staged, probe);
+                         embedded, staged, probe, prompt_math);
         } catch (...) {
             if (hold.get().valid()) {
                 // A partial launch can fail before the expert merge

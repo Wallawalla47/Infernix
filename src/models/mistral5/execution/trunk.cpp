@@ -21,14 +21,15 @@ constexpr auto kPolicy = ops::LinearPolicy::A16ColumnInvariant;
 template <class Arena>
 void routed_branch(const LayerParameters& layer, const std::uint16_t* table, const ops::MoeExpertSource* residency,
                    int n, const Tensor& shortcut, Tensor& routed, Arena& work, cudaStream_t stream,
-                   bool a4_prompt, bool prompt_mma, std::int32_t* route_log = nullptr) {
+                   PromptExperts prompt, bool prompt_mma, std::int32_t* route_log = nullptr) {
     constexpr bool run = std::is_same_v<Arena, WorkspaceArena>;
     auto p = *layer.latent;
     p.policy = prompt_mma ? ops::LinearPolicy::A16Only : kPolicy;
     const int entries = n * kTop, jobs = std::min(kExperts, entries);
     const auto arithmetic = p.lossless ? moe::WideA16::kLossless :
-                            layer.mxfp8_experts ? moe::WideA16::kA8 : moe::WideA16::kExact;
-    const auto activation = a4_prompt ? moe::ExpertActivation::kA4 : moe::ExpertActivation::kA16;
+                            layer.mxfp8_experts ? moe::WideA16::kA8 :
+                            prompt == PromptExperts::Bf16 ? moe::WideA16::kBf16 : moe::WideA16::kExact;
+    const auto activation = prompt == PromptExperts::A4 ? moe::ExpertActivation::kA4 : moe::ExpertActivation::kA16;
     auto frame = work.scope();
     ops::MoeRouting routing{work.alloc(DType::I32, {kTop, n}), work.alloc(DType::FP32, {kTop, n}),
                             work.alloc(DType::FP32, {n}), {}};
@@ -92,9 +93,10 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
         expand_streams(call.embedded.data ? call.embedded : update, streams, reads(0), stream, trunk.lossless);
     }
     std::size_t recurrent = 0, attention = 0, bank = 0;
-    // Both BF16 schedules use zero workspace. Keep the invariant
-    // schedule for all decode, verification and narrow prompt calls.
-    const bool prompt_mma = call.bf16_prompt_mma && n > 16;
+    // Both BF16 schedules use zero workspace. Prompt calls of every
+    // width share one reduction order. Decode and verification have
+    // their own.
+    const bool prompt_mma = call.bf16_prompt_mma;
     for (std::size_t i = 0; i < trunk.layers.size(); ++i) {
         const auto& layer = trunk.layers[i];
         auto block = work.scope();
@@ -106,12 +108,12 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
                 experts->ready.wait(experts->stream);
                 auto* log = call.route_log ? call.route_log + bank * call.route_stride : nullptr;
                 routed_branch(layer, trunk.expert_activation, &call.residency[bank], n, shortcut, routed,
-                              expert_work, experts->stream, call.a4_prompt, prompt_mma, log);
+                              expert_work, experts->stream, call.prompt_experts, prompt_mma, log);
                 ++bank;
                 experts->done.record(experts->stream);
             } else {
                 routed_branch(layer, trunk.expert_activation, nullptr, n, shortcut, routed, expert_work, nullptr,
-                              call.a4_prompt, prompt_mma);
+                              call.prompt_experts, prompt_mma);
             }
         }
         if (const auto* gdp = std::get_if<GdpOperands>(&layer.mixer)) {
@@ -214,11 +216,11 @@ void vocabulary_logits(const TextTrunk& trunk, const Tensor& hidden, Tensor& log
 }
 
 TrunkWorkspace trunk_workspace_bytes(const TextTrunk& trunk, int max_columns, int max_context, KvCacheStorage storage,
-                                     bool a4_prompt) {
+                                     PromptExperts prompt_experts) {
     WorkspaceLayoutBuilder plan, experts;
     Tensor hidden;
     TrunkCall call;
-    call.a4_prompt = a4_prompt;
+    call.prompt_experts = prompt_experts;
     forward(trunk, max_columns, max_context, storage, {}, call, hidden, plan, experts, {}, nullptr);
     if (trunk.lossless) {
         const int n = std::min(16, max_columns);
@@ -249,8 +251,8 @@ void trunk_forward(const TextTrunk& trunk, const Tensor& ids, TrunkCall& call, T
         call.embedded.ne[0] != 3072 || call.embedded.ne[1] != n || call.embedded.numel() != 3072LL * n)) {
         throw std::invalid_argument("invalid Mistral 5 input embeddings");
     }
-    if (call.a4_prompt && (call.source_slots.data || call.records || batch.batch != 1 || trunk.lossless)) {
-        throw std::invalid_argument("Mistral 5 A4 experts are limited to prompt and scoring calls");
+    if (call.prompt_experts != PromptExperts::A16 && (call.source_slots.data || call.records || batch.batch != 1 || trunk.lossless)) {
+        throw std::invalid_argument("Mistral 5 BF16 and A4 experts are limited to prompt and scoring calls");
     }
     if (trunk.backing.geometry_only() || call.recurrent.size() != cfg.blocks_of(Mixer::Gdp) ||
         call.attention.size() != cfg.blocks_of(Mixer::SparseMqa) || call.residency.size() != cfg.ffns_of(Ffn::Moe) ||

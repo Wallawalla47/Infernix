@@ -60,6 +60,11 @@ void launch_pass_mxfp4(const MoeDispatch& dispatch, const MoeExpertSource& sourc
                        const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
                        const offloaded_moe::wide::ExpertsWorkspace& layout, __nv_bfloat16* outputs, cudaStream_t stream,
                        moe_pass::PassPhase phase, moe_pass::PassPart part, int columns);
+// WideA16::kBf16 on an MXFP4 bank (mxfp4_b16.cu): the pass's every job on BF16 tensor cores, x read as given.
+void launch_pass_mxfp4_b16(const __nv_bfloat16* x, const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,
+                           const std::uint8_t* const* job_records, int base, int jobs,
+                           const offloaded_moe::wide::ExpertsWorkspace& layout, __nv_bfloat16* outputs,
+                           cudaStream_t stream, int columns);
 } // namespace moe_nvfp4
 
 namespace moe_tile {

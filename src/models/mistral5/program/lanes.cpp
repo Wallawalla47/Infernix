@@ -272,7 +272,13 @@ ReplayProgress Program::advance_replay(SequenceHandle s, runtime::ExecutionTimin
     wait_ns_ = 0;
     auto& l = lane(s);
     if (pending_ || l.replay_end <= l.processed) { throw std::logic_error("invalid Mistral 5 replay"); }
-    const auto n = std::min<std::uint32_t>(prompt_limit(), l.replay_end - l.processed);
+    auto n = std::min<std::uint32_t>(prompt_limit(), l.replay_end - l.processed);
+    if (plan_.prompt_experts != PromptExperts::A16 || plan_.bf16_prompt_mma) {
+        // Prompt tokens repeat the prompt route, generated ones the exact
+        // route, in a workspace planned for narrow calls (plan_program).
+        n = l.processed < l.prompt ? std::min<std::uint32_t>(n, l.prompt - l.processed)
+                                   : std::min<std::uint32_t>(n, kResidentPromptColumns);
+    }
     run({&s, 1}, n, false, false);
     l.processed += n;
     const bool complete = l.processed == l.replay_end;

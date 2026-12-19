@@ -12,7 +12,7 @@ Bf16Launch select_bf16_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t
 Bf16Launch select_bf16_launch(std::int32_t n, std::int32_t k, std::int32_t t, LinearPolicy policy);
 
 // Whether the problem has a dedicated column-invariant route: its one-column call is the runtime-shape route's skinny
-// GEMV. A16ColumnInvariant preserves the one-column bits at every width, including parallel prompt tiles.
+// GEMV, or it is one of Nano's (shapes/mistral5.cu, shapes/n96_k3072.cu). A16ColumnInvariant preserves the one-column bits at every width, including parallel prompt tiles.
 // Decode and verification calls of up to 8 columns of such a problem already run that GEMV.
 [[nodiscard]] bool bf16_column_invariant_route(std::int32_t n, std::int32_t k) noexcept;
 

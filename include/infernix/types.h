@@ -328,13 +328,17 @@ enum class FastPath : std::uint8_t {
     // q8-dual-int8's int8 tensor cores as Q8DualInt8 takes the output projections ([2048,4096]); the same arithmetic,
     // its own switch so the two arms measure apart. Prompt calls only; the prefix-cache signature names it.
     Q8DualInt8Input,
-    // Nano served weights. GDP and latent BF16 projections use tensor
-    // cores on wide prompt calls. A different reduction order can change
-    // a resumed prompt's result when chunk boundaries move.
+    // Nano served weights. Prompt and scoring calls of every width run the GDP and latent BF16 projections on tensor
+    // cores, in one reduction order, so chunk boundaries do not change a prompt's result. Decode, verification and
+    // replayed output tokens keep their own order.
     Bf16PromptMma,
+    // Nano. Prompt and scoring calls run the routed MXFP4 experts on BF16 tensor cores: exact weights and BF16 x and h
+    // with one FP32 sum over K, instead of exact integer sums of 16-bit fixed-point inputs. A column's result depends on
+    // neither the call's width nor its other columns. Decode, verification and replayed output tokens stay exact.
+    Mxfp4Bf16Prompt,
 };
 
-inline constexpr std::array<FastPath, 49> kFastPaths{
+inline constexpr std::array<FastPath, 50> kFastPaths{
     FastPath::PromptPv8,           FastPath::DecodeSplit64,
     FastPath::Q8SlicedK,           FastPath::GdnConvFused,
     FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
@@ -361,7 +365,8 @@ inline constexpr std::array<FastPath, 49> kFastPaths{
     FastPath::GdnTreeClosedForm,   FastPath::GumbelSampling,
     FastPath::PrefillGroups,       FastPath::PromptPv16,
     FastPath::PromptInt8Scores,    FastPath::Q8DualInt8,
-    FastPath::Q8DualInt8Input,     FastPath::Bf16PromptMma};
+    FastPath::Q8DualInt8Input,     FastPath::Bf16PromptMma,
+    FastPath::Mxfp4Bf16Prompt};
 
 [[nodiscard]] constexpr const char* fast_path_name(FastPath path) noexcept {
     switch (path) {
@@ -414,6 +419,7 @@ inline constexpr std::array<FastPath, 49> kFastPaths{
     case FastPath::ExpertFp8Pair: return "expert-fp8-pair";
     case FastPath::Q8DualInt8Input: return "q8-dual-int8-input";
     case FastPath::Bf16PromptMma: return "bf16-prompt-mma";
+    case FastPath::Mxfp4Bf16Prompt: return "mxfp4-bf16-prompt";
     }
     return "unknown";
 }

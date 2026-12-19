@@ -81,7 +81,7 @@ struct ProgramLayout {
     int lanes = 1, pages_per_lane = 0;
     bool generation = false;
     int tail_skip_rank = 0;
-    bool a4_prompt = false;
+    PromptExperts prompt_experts = PromptExperts::A16;
     bool bf16_prompt_mma = false;
     std::size_t bytes = 0;
     int chunk = 0, context = 0, staging_slots = 0;
@@ -93,7 +93,7 @@ struct ProgramLayout {
 // holds both arenas. Two staging buffers of half these slots each follow.
 inline constexpr std::size_t kPromptStagingSlots = 128;
 [[nodiscard]] TrunkWorkspace prompt_workspace_bytes(const TextTrunk& trunk, int columns, int context,
-                                                    KvCacheStorage storage, bool a4);
+                                                    KvCacheStorage storage, PromptExperts prompt);
 [[nodiscard]] std::size_t prompt_loan_bytes(const TrunkWorkspace& need) noexcept;
 [[nodiscard]] ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
                                          std::uint32_t physical_pages, WorkspaceLoans loans = {});
@@ -215,7 +215,7 @@ private:
     void decode_head(std::span<const SequenceHandle> rows, int width, runtime::TokenMaskProvider* masks);
     void forward_body(const SparseMqaCall& sparse, std::span<GdpState> recurrent,
                       bool decode, bool head, int landing_slots, Tensor embedded = {}, DeviceSpan borrowed = {},
-                      bool probe = false);
+                      bool probe = false, bool prompt_math = false);
     Tensor image_input(SequenceHandle s, const Tensor& ids);
     DecodeGraphExecutable& graph(int batch, int width, int bound);
     SparseMqaCall page_call(std::span<const SequenceHandle> rows, int shift, int width, bool verify = false);

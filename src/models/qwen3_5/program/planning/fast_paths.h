@@ -110,6 +110,7 @@ struct ConfigurationWeights {
     case FastPath::Q8DualInt8:
     case FastPath::Q8DualInt8Input:
     case FastPath::Bf16PromptMma:
+    case FastPath::Mxfp4Bf16Prompt:
     case FastPath::ExpertFp8Pair:
     case FastPath::GumbelSampling: return false;
     case FastPath::ExpertA4Residual:
