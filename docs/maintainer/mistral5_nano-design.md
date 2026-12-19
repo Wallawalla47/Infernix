@@ -7441,6 +7441,44 @@ Tests taken from bugs other engines found on related Ops:
     conformance, memory and speed remain unverified.
     Links, tables and `git diff --cached --check` passed.
 
+- **Built (2026-12-19, Codex)** — `ed4e0326a`.
+  `tools/quality/{iqs_e2e,certify}.py`,
+  `tests/quality/{test_iqs_e2e,test_certify_plan}.py`,
+  `docs/maintainer/model-quality.md`. The former harness sent
+  thinking off to a frontend that refuses that setting. Nano
+  identity, tasks and specdist use low effort. Count reasoning
+  and answer as separate fields in a single category for short
+  outputs. Preserve the task limits and reserve answer space
+  by capping thinking at 256 for arithmetic and one for choice.
+  Long generation retains the default effort. Bind the profile
+  to the planner reuse key and the effort to the identity digest.
+  - Windows CPU, Python 3.11.15, GPU hidden, one BLAS thread.
+    `python -B -m py_compile` on the four files passed.
+    `python -B -c` with the same planner provenance stub as
+    `df93a10fc` and `pytest.main` equivalent to
+    `pytest -p no:cacheprovider -q tests/quality/test_certify_plan.py
+    tests/quality/test_iqs_e2e.py --tb=short -k "not a_step_finds
+    and not interrupted_step and not waits_for_it and not
+    another_build and not watchdog and not refused"`
+    passed 49, deselected six. Moving one character across
+    the boundary correctly gave two categories despite the same
+    concatenated text. Checked an empty answer and the other
+    model request shape. No source mutation. Live Nano task,
+    identity, long generation and distribution trials pending.
+    Links, table widths and `git diff --cached --check` passed.
+
+- **Built (2026-12-19, Codex)** — Full G1 capture for `b5b9484bb`.
+  Windows Release CUDA 13 RTX 5090. `infernix-certify capture
+  mistral5-nano-full-20261218.infernix --corpus
+  eval/corpora/iqs-1/manifest.json --set main --out
+  quality-01/g1-nano-1 --windows 0,8,16,24 --tokens 512 --every 16`
+  passed in 40 s. `Get-Content -Raw ...json | ConvertFrom-Json`
+  checked lossless and four 512-token sequences, 31 positions
+  each. `Get-ChildItem` measured 130,023,424 bytes of FP32
+  outputs. No mutation. Independent full replay pending.
+  This capture ran after the separate truncated trace trial
+  and completed before that wrapper reported the earlier error.
+
 - **Claimed (2026-12-18, Codex)** — O3/D4(b) weight decision.
   Predeclared criterion before the matched trial. Use the existing
   8-bit mean KL ceiling, 0.00136 nats, on the upper 97.5% bootstrap
