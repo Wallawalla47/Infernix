@@ -5221,6 +5221,33 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
     comparisons at other ranks remain open. Links, tables
     and `git diff --cached --check` passed.
 
+- **Built (2026-12-19, Codex)** — `63dbc9178`,
+  `tests/ops/test_offloaded_moe_mxfp4.cu`. Use the routed IDs,
+  best rank across each job, its multiplicity and original
+  residency to predict every kept and dropped entry.
+  Windows RTX 5090 CUDA 13.4.92 MSVC Release. Shared build
+  for this test, packed drafting, the precision switches and
+  seeded scoring passed. The changed GDP unit took 139 s.
+
+  ```bat
+  build_native_target.bat infernix infernix-serve infernix-certify infernix_bench infernix_bench_support_test infernix_cli_options_test infernix_serve_options_test infernix_option_matrix_test infernix_ops_offloaded_moe_test infernix_mistral5_sparse_real_test infernix_mistral5_prefill_real_test infernix_mistral5_chain_real_test
+  ```
+
+  - `infernix_bench_support_test`, `infernix_cli_options_test`,
+    `infernix_serve_options_test` and `infernix_option_matrix_test`
+    passed including the option golden.
+    `INFERNIX_MXFP4_EXPERT_FIXTURE=<fixtures>/l5e74;<fixtures>/l30e1`
+    with `infernix_ops_offloaded_moe_test offloaded_moe_mxfp4`
+    passed on those checkpoint records and 78 random records.
+    At 1, 3, 9 and 16 columns, mutate no skip to ranks 1, 5, 9
+    with CPU misses. Poison output before each call. The expected
+    change from retaining everything was observed and each
+    output matched bitwise. Full A16 exact, A8/A4 worst per-entry
+    relative L2 .00183239/.00183825, max error/peak
+    .00383028/.00376205. No injected kernel fault or timing
+    claim. Tail-skip model quality and deployment speed remain
+    open. Links, table widths and `git diff --cached --check` passed.
+
 - **Built (2026-12-19, Codex)** — Served prefill timing for
   `c8bffd1bc` and `dc565f913`. Retry after the short input
   above. Windows i9-13900K RTX 5090, MSVC Release CUDA 13.4,
