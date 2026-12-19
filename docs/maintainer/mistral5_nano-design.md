@@ -4717,6 +4717,16 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
   throughput and memory against dedicated staging. Include the
   §9.8 integer MMA candidate in this decision.
 
+- **Claimed (2026-12-19, Codex)** — §16 explicit
+  `--expert-tail-skip` on Nano. Reuse the rank-based
+  offload planner in decode and verification, including
+  CPU-assisted misses. Keep scoring and prefill out of
+  the approximation. Require default-off, refusal with
+  lossless and reproducible execution, accurate reporting of
+  request dependence and a distinct cache identity. Check
+  skipped, mixed and resident jobs against the scalar expert
+  and measure the effect on the served drafting profile.
+
 - **Built (2026-12-19, Codex)** — Served prefill timing for
   `c8bffd1bc` and `dc565f913`. Retry after the short input
   above. Windows i9-13900K RTX 5090, MSVC Release CUDA 13.4,
