@@ -4577,6 +4577,38 @@ the code before it the cases fail (an unregistered profile).
   check the encoded payload and candidate odds against
   the same controls. No change to target weights.
 
+- **Built (2026-12-19, Codex)** — `33f137de3`, claims
+  `de1c4423a` and `d8871523c`. `tools/convert/{__main__,
+  mistral5,verify_mistral5}.py` and
+  `tests/convert/test_mistral5_convert.py`. Together with
+  `2a81f2bfa` this adds the two trial formats missing from
+  the earlier §6.2 conversion work. Use `--mtp-forms
+  projections=nvfp4,experts=mxfp4_e2m1_g32_e8m0` for
+  NVFP4 MSE with original expert codes. Keep router and
+  index weights BF16. Verify whole 128-row tiles, row
+  direction and ranges, decoded E2M1 × E4M3 divided by
+  the parent coefficient against each original matrix
+  (relative Frobenius error limit .25). Hash each part's
+  natural scales, codes and divisor. Reports now include
+  the artifact ID for checking the trial input.
+  - Windows i9-13900K Python 3.11.15 CUDA hidden,
+    OMP, MKL, OpenBLAS one thread, pytest autoload off.
+    `python -B -m py_compile` on the six converter files
+    at `2a81f2bfa` and `python -B -m pytest -p no:cacheprovider
+    -q tests/convert/test_mistral5_convert.py --tb=short
+    -k "mtp_packed_bank or component_rebuild_changes or
+    rebuild_heads_without_reencoding_mtp"` passed 3/3,
+    52 deselected including verified ID. On the four
+    files above syntax passed. Same pytest command with
+    `-k nvfp4_draft` first failed KeyError object. The test
+    read each grouped QKV member like a standalone object.
+    Now require one part per member, same parent and exact
+    Q/K/V extents. Rerun passed, 55 deselected. Flipping
+    the source V sign was detected. Without `-k` all
+    56 passed in 5.53 s. No full NVFP4 conversion,
+    arithmetic or acceptance measurement yet. Links, tables
+    and `git diff --cached --check` passed.
+
 - **Claimed (2026-12-19, Codex)** — Bound Q2/Q4 G64
   conversion time for the §9.12 trial. The current exact
   candidate loop runs in NumPy even on CUDA and the original
