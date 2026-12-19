@@ -9963,6 +9963,18 @@ Tests taken from bugs other engines found on related Ops:
   embedded Ablation page, gate help and fitting guide in line
   with the native user boundary and answer opener.
 
+- **Claimed (2026-12-19, Codex)** — Local Basalt comparison,
+  downloads and profiling authorized by the owner. Pin the
+  [upstream source](https://github.com/jesdga95/basalt/tree/6e8f36f1d369f005c683841d57bb78e7a9bbfe27)
+  and distinguish it from v0.9.0. Use the same consolidated
+  checkpoint and token fixtures on the shared RTX 5090. Collect
+  unprofiled context, first-token and decode timings separately
+  from Nsight Systems attribution. Compare single-lane INT8,
+  plain and drafted, with cache and warmup stated. Report
+  medians, ranges, actual work and gaps in weight, sampling or
+  KV parity. Use the results to choose Infernix experiments.
+  No quality or speed promotion from an unmatched engine pair.
+
 - **Built (2026-12-18, Codex)** — `07dc271ef`, claim `99d779b4b`.
   `include/infernix/option_table.h`, `src/runtime/{contract/option_table.cpp,engine/model_instance.cpp}`,
   `src/serve/serve_options.cpp`, `src/launcher/{artifact_scan.cpp,model_defaults.cpp,option_support.*}`,
