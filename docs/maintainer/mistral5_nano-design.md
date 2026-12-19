@@ -6927,19 +6927,19 @@ Tests taken from bugs other engines found on related Ops:
 |---|---|---|---|---|---|
 | Recipe `mistral5_nano` | one artifact (D3) | converter writes the checkpoint's bytes, UE8M0 scales, MXFP4 records, Uses | Build | conversion + artifact contract tests; real conversion | Text, MTP and vision converted and independently verified (§6.2). Remaining resources tracked below |
 | MXFP4 import and record codec | yes | exact; refuses out-of-range exponents and row spreads | Built 2026-12-17: `mxfp4_e2m1_g32_e8m0` + `mxfp4_expert_rg16_v1` (Python codec, C++ geometry and registry, docs) | `tests/artifact/test_mxfp4_expert.py`, `test_reader.cpp`; the checkpoint census (every expert's scales; layer 5 round trip) | Codec **passed**. Import enforces the live spread limit of 90 (`test_mistral5_experts.py`), all 28 real banks verified (§6.2) |
-| Load-time codec, `--weights default` | yes (default) | canonical versioned codecs (`q8_g32_canonical_v1`, MXFP8 stored-scale), scale and code planes bit-identical to the Python encoders; bounded per-object staging; Info disclosure | Device encoders built (§6.3). Integrate with `q8_weights` | edge fixtures; artifact-wide digest; peak-memory, failure-retry and cancellation gates (§6.3); log line; `--plan` | Both CUDA encoders passed the Op and sampled checkpoint checks (§6.3). Text loads and scoring passed (§5.1). Artifact-wide digest and failure gates remain open |
-| `--rebuild-component mtp=` | for the MTP format trial | cross-format rebuild with regenerated metadata; trunk, embedding and head digests unchanged | Build | cross-format rebuild; same-format `--refresh`; refusal on a changed shared input or Use | Pending |
-| `--weights served` | yes | MXFP8 on scaled tensors, BF16 elsewhere; disclosure | Build | same tests | Full text scoring and CLI generation passed (§5.1, §15). R1 pending |
-| `--weights exact` | yes | stored bytes bound; no conversion | Build | binding test; `--plan` | Full text scoring with zero conversions passed (§5.1). Lossless arithmetic pending |
-| `--lossless` with `--weights default` or `served` | refused | error naming `--weights exact` | Build | refusal test | Pending |
+| Load-time codec, `--weights default` | yes (explicit D4) | canonical versioned codecs (`q8_g32_canonical_v1`, MXFP8 stored-scale), scale and code planes bit-identical to the Python encoders; bounded per-object staging; Info disclosure | Device encoders built (§6.3). Integrate with `q8_weights` | edge fixtures; artifact-wide digest; peak-memory, failure-retry and cancellation gates (§6.3); log line; `--plan` | Both CUDA encoders passed Op and sampled checkpoint checks (§6.3). Explicit Q8 works but failed O3 (§14.4). Artifact-wide digest and failure gates open |
+| `--rebuild-component mtp=` | for the MTP format trial | cross-format rebuild with regenerated metadata; trunk, embedding and head digests unchanged | Build | cross-format rebuild; same-format `--refresh`; refusal on a changed shared input or Use | Tiny cross-format rebuild, retained bindings, digests and refusal tests passed (§6.2). Full trial pending |
+| `--weights served` | yes | MXFP8 on scaled tensors, BF16 elsewhere; disclosure | Build | same tests | Implicit for ordinary and reference runs after O3. Plan, full generation and scoring passed (§6.1). Fork drift remains (§14.4) |
+| `--weights exact` | yes | stored bytes bound; no conversion | Build | binding test; `--plan` | Full scoring with zero conversions and lossless split vs forced generation passed (§6.1). Full qualification pending |
+| `--lossless` with `--weights default` or `served` | refused | error naming `--weights exact` | Build | refusal test | Passed both refusals and accepted exact (§6.1) |
 | `--refresh` splice | Preview re-publication | re-published objects spliced | Reuse | refresh test on a changed object | Pending |
-| `.conversion.json` report | yes | as other families | Reuse | conversion test | Pending |
+| `.conversion.json` report | yes | as other families | Reuse | conversion test | Report and retained method checks passed (§6.2) |
 | MTP block, re-quantized for drafting | yes | starting forms `q8_g32_fp16` projections and `q2_g64_fp16` experts (`grouped_mse` over the exact MXFP4 values), written at conversion; formats as recipe parameters for the trial; source bytes not stored | Build recipe rows on `_flash_next_drafter` | conversion test; independent decode oracles; pre-upload trial (§9.12) | Starting forms verified on the checkpoint (§6.2). Format trial pending |
-| Proposal head and `proposal/token_ids` | yes | Q4 head over 131,072 tekken tokens from a tekken frequency ranking | Instantiate `add_official_proposal`; Build the tekken ranking | proposal test; `head_screen` | Pending |
-| 2-bit head screens | yes | `screen/output_head` and `screen/proposal_head` written at conversion | Instantiate `--screen-heads` at H 3,072 | screen test; `screened-lm-head` qualification | Pending |
-| Vision tower | yes | BF16, bit-exact, vision component | Build mapping | vision golden against R1 | All 276 tensors verified (§6.2). Tower execution against R1 pending |
-| `.cpu-rates` sidecar | yes (CPU miss service) | measured once, reused | Instantiate | real test | Pending |
-| `.expert-state` warm start | yes | warm start restores the cache | Instantiate | warm-start real test | Pending |
+| Proposal head and `proposal/token_ids` | yes | Q4 head over 131,072 tekken tokens from a tekken frequency ranking | Instantiate `add_official_proposal`; Build the tekken ranking | proposal test; `head_screen` | Tekken training counts built (§9.12). Tiny mapped Q4 and corrupted ID checks passed (§6.2). Full run pending |
+| 2-bit head screens | yes | `screen/output_head` and `screen/proposal_head` written at conversion | Instantiate `--screen-heads` at H 3,072 | screen test; `screened-lm-head` qualification | Both stored, verified on a tiny artifact (§6.2). Execution and qualification pending |
+| Vision tower | yes | BF16, bit-exact, vision component | Build mapping | vision golden against R1 | All 276 tensors verified (§6.2). Projector comparison outside target (§9.10), image parity pending |
+| `.cpu-rates` sidecar | yes (CPU miss service) | measured once, reused | Instantiate | real test | CPU team and saved-rate reuse tested (§9.8). Other hosts pending |
+| `.expert-state` warm start | yes | warm start restores the cache | Instantiate | warm-start real test | State restore, cold and calibrated paths tested (§9.8). See seed and startup costs there |
 | Ablation sidecar | yes | as other families | Instantiate | `dynamic_ablation` | Pending |
 | LoRA PEFT folders | yes | read beside the artifact | Instantiate | `lora` | Pending |
 | Loop adapter | none published for this model | refused | N/A (input) | refusal | Pending |
@@ -6951,15 +6951,15 @@ Tests taken from bugs other engines found on related Ops:
 
 | Feature | Applicability | Expected behaviour | Work | Check | Result |
 |---|---|---|---|---|---|
-| VRAM expert cache, frames, calibrated order | yes | as Flash-Next | Reuse runtime; MXFP4 bank kind Build | banks real tests; miss-path oracle | Pending |
-| RAM tier, `--expert-ram-mib`, `--expert-ram-layout`, `--expert-pin-mib` | yes | 47.9 GB page-locked by default | Reuse | RAM-tier real test | Pending |
-| SSD tier, `--expert-stripe` | yes | as Flash-Next | Reuse | SSD-tier real test | Pending |
-| CPU miss service (A16 exact, A8) | yes | AVX2/VNNI kernels; matches GPU bits on exact routes | Build | CPU oracle test; miss real test | Pending |
-| Multiplicity planner, link price | yes | as Flash-Next | Reuse | `wide_plan` style test | Pending |
-| `--route-trace` | yes | trace of 512/top-10 routes | Reuse | trace test | Pending |
+| VRAM expert cache, frames, calibrated order | yes | as Flash-Next | Reuse runtime; MXFP4 bank kind Build | banks real tests; miss-path oracle | Real frame replacement, landings, CPU assist and calibrated starts passed (§§6.1, 9.8, 11) |
+| RAM tier, `--expert-ram-mib`, `--expert-ram-layout`, `--expert-pin-mib` | yes | 47.9 GB page-locked by default | Reuse | RAM-tier real test | Full, exclusive, limited RAM and undersized pin rejection tested (§9.8). Dynamic expert tier resizing open |
+| SSD tier, `--expert-stripe` | yes | as Flash-Next | Reuse | SSD-tier real test | Same-device stripe correctness passed on M1 and full (§9.8). Two-drive timing open |
+| CPU miss service (A16 exact, A8) | yes | AVX2/VNNI kernels; matches GPU bits on exact routes | Build | CPU oracle test; miss real test | A16 GPU and CPU bit checks passed, including forced logits (§9.8). A8 pending |
+| Multiplicity planner, link price | yes | as Flash-Next | Reuse | `wide_plan` style test | A16 CPU/link split used on full model (§9.8). Further calibration open |
+| `--route-trace` | yes | trace of 512/top-10 routes | Reuse | trace test | Real trace and calibrated order (§9.8). Stripe collision rejected |
 | MTP drafter expert pool | not needed while the MTP experts are VRAM-resident in `q2_g64`; used only if the sweep picks MXFP4 MTP experts | slots behind the pool | Reuse if chosen | n-pass identity at slot counts | Pending |
 | `--expert-tail-skip` | yes (approximate) | refused with `--reproducible` and `--lossless` | Instantiate | real test; refusal | Pending |
-| `--expert-csf` | NVFP4 scale compression only | refused | N/A as defined (a UE8M0 analogue is a later candidate) | refusal | Pending |
+| `--expert-csf` | NVFP4 scale compression only | refused | N/A as defined (a UE8M0 analogue is a later candidate) | refusal | Refused for MXFP4 (§9.8) |
 
 ### 16.3 Execution, memory, scheduling
 
@@ -6971,17 +6971,17 @@ Tests taken from bugs other engines found on related Ops:
 | Preemption + Replay | yes (GDP replay records, §9.2) | bit-identical resume | Instantiate | `preemption` | Pending |
 | Free-cache resume | yes | as `qwen4` | Instantiate | `resume_cold` (exact model) | Pending |
 | Prefill groups | yes | as `qwen4` | Instantiate | `prefill_group` | Pending |
-| `--prefill-chunk` | yes, default 16,384 | width-invariant on reproducible | Instantiate | call-split bit test | Pending |
-| CUDA Graphs at startup | yes | every (B, T) captured | Reuse | `startup_capture` | Pending |
-| `--no-cuda-graph` | refused except with `--lossless` (the `qwen4` rule) | refusal | Reuse | refusal | Pending |
-| KV storages ×8 | yes | all eight through `KVTile` | Instantiate (group 16, NoPE, index keys) | `kv-*` | Pending |
+| `--prefill-chunk` | yes, default 16,384 | width-invariant on reproducible | Instantiate | call-split bit test | Full INT8 served C1 passes 128 through 4096 (§6.1). Explicit D4 wide checks in §11. Other profiles and automatic 16K open |
+| CUDA Graphs at startup | yes | every (B, T) captured | Reuse | `startup_capture` | Captured target and combined proposal/verify widths tested (§§11–12). Additional profiles open |
+| `--no-cuda-graph` | refused except with `--lossless` (the `qwen4` rule) | refusal | Reuse | refusal | Current engine allows eager controls. Eager vs graph tests passed (§§11–12). The proposed refusal remains open |
+| KV storages ×8 | yes | all eight through `KVTile` | Instantiate (group 16, NoPE, index keys) | `kv-*` | BF16, INT8, FP8 and blocked FP8 exercised (§13). Remaining codecs pending |
 | `fp8-blocked` KV (the reference row) | yes (SQ3 settled, O14) | exact reference row | Build | KV oracle | Codec oracle and Engine checks passed (§13, `0a6a13825`, `aafe0c8da`). See R1-S8 for the remaining model gap |
-| `--kv-capacity`, elastic KV | yes | as Flash-Next | Instantiate | capacity test | Pending |
+| `--kv-capacity`, elastic KV | yes | as Flash-Next | Instantiate | capacity test | Automatic and explicit shared pools tested (§6.1). Elastic growth pending |
 | `--max-context` to 1,048,576 | yes | native 1M | Instantiate | `long` | Pending |
 | `--plan`, `--vram-headroom-mib`, `--vram-past-budget` | yes | plan matches startup | Instantiate plan inputs (playbook §4.3) | plan vs startup | Scoring plans matched KV and workspace (§5.1). Explicit and automatic generation pools tested (§13). Budget overrides not fully verified |
 | RAM plan, `--ram-free-mib`, `--ram-resize` | yes | as Flash-Next | Instantiate | RAM plan test | Pending |
-| Prefix cache: device/host/SSD tiers, persistence, taps, holds, next-turn | yes | as `qwen4`, keyed by effective execution identity (§13) | Reuse; StateImage geometry and identity key Build | `prefix_cache`, `fork_route`; A→A restore, A→B refusal, refresh/rebuild refusal, boundary resume, cold fallback | Pending |
-| `--host-context-mib`, `--ssd-context-*` | yes | as `qwen4` | Reuse | prefix tests | Pending |
+| Prefix cache: device/host/SSD tiers, persistence, taps, holds, next-turn | yes | as `qwen4`, keyed by effective execution identity (§13) | Reuse; StateImage geometry and identity key Build | `prefix_cache`, `fork_route`; A→A restore, A→B refusal, refresh/rebuild refusal, boundary resume, cold fallback | Host and SSD reuse and persistence exercised (§13). Device snapshots and holds still open |
+| `--host-context-mib`, `--ssd-context-*` | yes | as `qwen4` | Reuse | prefix tests | Host budget and SSD tests in §13. Further pressure tests pending |
 | `--cache-host-state`, `--device-snapshot-slots`, `--cache-tool-hold-secs` | Qwen3.5-only today | refused (the new Program follows Inkling 2's prefix cache, D2) | N/A | refusal | Pending |
 | `--embedding-host` | always on for offloaded experts | – | Reuse | – | Pending |
 | EngineHost model shelf | yes, keyed by weight set | as other families | Instantiate | `engine_host` | Pending |
@@ -6990,8 +6990,8 @@ Tests taken from bugs other engines found on related Ops:
 
 | Feature | Applicability | Expected behaviour | Work | Check | Result |
 |---|---|---|---|---|---|
-| `--vision` images | yes | matches R1's tower outputs | Build tower | vision golden | Pending |
-| `--vision-offload auto/on/off` | yes | encode window lent by the expert cache | Reuse | `vision_lend` | Pending |
+| `--vision` images | yes | matches R1's tower outputs | Build tower | vision golden | Experimental image prefill through public route. R1 projector drift unresolved (§9.10) |
+| `--vision-offload auto/on/off` | yes | encode window lent by the expert cache | Reuse | `vision_lend` | Tower placement and expert-frame loans tested (§9.10). Numerical gate still open |
 | `--vision-max-merged`, media caches | yes | as Flash-Next | Reuse | `media_reask` | Pending |
 | Video input | the model is image-only | refused | N/A (architecture) | refusal | Pending |
 
@@ -6999,17 +6999,17 @@ Tests taken from bugs other engines found on related Ops:
 
 | Feature | Applicability | Expected behaviour | Work | Check | Result |
 |---|---|---|---|---|---|
-| Default route | yes | per D3-D5 | Build | battery §2 | Pending |
-| `--reproducible` | yes, every weight set | deterministic, request-invariant | Build invariant schedules (§9.11) | `invariance`, `reproducible`, verify-equals-decode | Pending |
-| `--lossless` | yes (`exact` only) | correctly rounded; bits fixed | Build exact kernels | `lossless`, `lossless_generation` | Pending |
-| `--reference` | yes, every weight set | lossless plus declared steps | Build | `lossless` | Pending |
-| `--reference-experts mxfp8\|bf16` | with `--reference` | `mxfp8`: the Blackwell expert arithmetic (default); `bf16`: the Hopper arithmetic R1 runs (§14.3) | Build | the R1-SB and R1-S8 rows (`bf16`); the R1-BW oracle (`mxfp8`) | Pending |
+| Default route | yes | per D3-D5 | Build | battery §2 | Served fallback (§6.1). Short paired timing in §12. Substantial KL drift remains (§14.4) |
+| `--reproducible` | yes, every weight set | deterministic, request-invariant | Build invariant schedules (§9.11) | `invariance`, `reproducible`, verify-equals-decode | Split, concurrency and MTP identity cases passed (§§6.1, 11–13). Full matrix open |
+| `--lossless` | yes (`exact` only) | correctly rounded; bits fixed | Build exact kernels | `lossless`, `lossless_generation` | Full text split and forced generation passed (§6.1). Final qualification open |
+| `--reference` | yes, every weight set | lossless plus declared steps | Build | `lossless` | Full design scoring used for O3. Fork comparisons and open quality gates in §14.4 |
+| `--reference-experts mxfp8\|bf16` | with `--reference` | `mxfp8`: the Blackwell expert arithmetic (default); `bf16`: the Hopper arithmetic R1 runs (§14.3) | Build | the R1-SB and R1-S8 rows (`bf16`); the R1-BW oracle (`mxfp8`) | Both arithmetic profiles implemented. See R1 and IQS findings in §14.4 |
 | `--a16-activations` | yes | 16 bits wherever the default quantizes | Build per §9.0 | KLD; real test | Pending |
 | `--a8-activations` | yes (the checkpoint specifies A8) | 8-bit routes | Build per §9.0 | `a8`; KLD | Pending |
 | `--expert-a4-activations` | if the MXFP4 wrapper passes ptxas | W4A4 prompt experts | Build | KLD; real test | Pending |
-| `--q8-weights` (Inkling's opt-in) | superseded by `--weights` | refused with a message naming `--weights` | N/A | refusal | Pending |
+| `--q8-weights` (Inkling's opt-in) | superseded by `--weights` | refused with a message naming `--weights` | N/A | refusal | Refused by option matrix (§14.1) |
 | `--fast-path` / `--no-fast-path` | yes | registry rows at hidden 3,072 | Instantiate | `fast_paths` CPU test | Pending |
-| `--logits-dtype` | yes | as other families | Instantiate | real test | Pending |
+| `--logits-dtype` | yes | as other families | Instantiate | real test | FP32 and BF16 including exact head ties and drafted generation tested (§14.1) |
 | `--no-head-screens` | yes | as other families | Instantiate | `head_screen` | Pending |
 | `--rope-yarn-factor` | NoPE | refused | N/A (architecture) | refusal | Pending |
 
@@ -7017,15 +7017,15 @@ Tests taken from bugs other engines found on related Ops:
 
 | Feature | Applicability | Expected behaviour | Work | Check | Result |
 |---|---|---|---|---|---|
-| MTP chains, calibrated lengths | yes | drafted output equals plain output under Gumbel-max | Instantiate | `mtp` | Pending |
-| `--draft-tokens auto` | yes, 1-7 measured | calibrated | Instantiate | timing | Pending |
-| `--spec-min-p`, sampled drafts | yes | verify the actual proposal law on target ids (§12) | Instantiate | `speculative_sampling`, `specdist` and shortlist edge cases | Pending |
+| MTP chains, calibrated lengths | yes | drafted output equals plain output under Gumbel-max | Instantiate | `mtp` | Plain token and finish equivalence across sampled and greedy cases (§12). Wider qualification pending |
+| `--draft-tokens auto` | yes, 1-7 measured | calibrated | Instantiate | timing | K1 on C1 INT8 served and D4 with bundled Q2. Other profiles and depths remain open (§12) |
+| `--spec-min-p`, sampled drafts | yes | verify the actual proposal law on target ids (§12) | Instantiate | `speculative_sampling`, `specdist` and shortlist edge cases | Single-request confidence cut and sampled targets verified (§12). Sampled proposal law still pending |
 | `mtp-rows` | yes | rows identity | Instantiate | rows identity, timing | Pending |
 | MTP trees | yes (engine has them on Qwen3.5) | greedy identity | Build | tree greedy identity | Pending |
 | N-gram copies, `--ngram-tree-nodes` | yes | as other families | Reuse | `ngram_tree` | Pending |
 | Proposal head, 2-bit screens, `--lm-head-draft` | yes, stored in the artifact | low-bit by default | Instantiate at 3,072 | `head_screen` | Pending |
-| MTP drafting weights (Q8 projections and Q2 experts to start) | yes | the fastest end to end in the pre-upload trial; a smaller form wins within noise | Instantiate the Q8 GEMVs and Q2 expert kernels at the MTP shapes (ReLU², latent 768/4096), and the trial's other candidate kernels (NVFP4 and Q4 linear, Q4 and MXFP4 experts) | Stage 1 acceptance and Stage 2 tok/s (§9.12), equality and distribution checks (§12) | Pending |
-| `--spec auto` | MTP | picks MTP | Instantiate | – | Pending |
+| MTP drafting weights (Q8 projections and Q2 experts to start) | yes | the fastest end to end in the pre-upload trial; a smaller form wins within noise | Instantiate the Q8 GEMVs and Q2 expert kernels at the MTP shapes (ReLU², latent 768/4096), and the trial's other candidate kernels (NVFP4 and Q4 linear, Q4 and MXFP4 experts) | Stage 1 acceptance and Stage 2 tok/s (§9.12), equality and distribution checks (§12) | Q8/Q2 full-model trial passed. Format sweep pending (§9.12) |
+| `--spec auto` | MTP | picks MTP | Instantiate | – | Automatic K1 in the measured INT8 profile, plain elsewhere (§6.1) |
 | DFlash, DFlash2, DSpark, DSpine | no drafter published (searched 2026-12-17) | refused until one is released; then a `--draft-model` companion | N/A now (input; O10) | refusal | Pending |
 | `--draft-model` companion loading | for a drafter released later | the companion path Flash-Next uses | Build when a drafter exists | companion test | – |
 
@@ -7033,7 +7033,7 @@ Tests taken from bugs other engines found on related Ops:
 
 | Feature | Applicability | Expected behaviour | Work | Check | Result |
 |---|---|---|---|---|---|
-| Chat, responses, messages endpoints | yes | schema-conformant | Reuse | schema tests + real requests | Pending |
+| Chat, responses, messages endpoints | yes | schema-conformant | Reuse | schema tests + real requests | Local streamed and non-streamed chat checked (§6.1). Full schema and endpoints pending |
 | `/v1/decide`, `/v1/score`, models, metrics, slots, monitor | yes | as other families; `/v1/decide`'s answer opener is the empty `[THINK][/THINK]` (owner 2026-12-18, §15) | Reuse; Build the opener | schema tests; decide quality row | Opener built 2026-12-18 (frontend test); Engine-level and quality row pending |
 | Tekken tokenizer (`TokenizerPipeline::Tekken`, `token_bytes` authoritative) | yes | identical ids to mistral-common | Built 2026-12-17 | `infernix_mistral5_tokenizer_golden_real_test`: golden 3,554 and sweep 345,556 strings, every token decode, specials, bytes, EOS (§15) | **Passed** (0 differences) |
 | v15 chat encoding | yes | identical to mistral-common | Build | goldens per message shape; the frontend exit gate (§15): tool ids (no mapping: v15 renders none), parallel/reversed results, custom call, stored vs stateless replay, split chunks, decide and schedule sequences | Encoder, tool ids and parallel/reversed results built (goldens); the rest pending |
@@ -7047,8 +7047,8 @@ Tests taken from bugs other engines found on related Ops:
 | `--chat-template` override | the override is Jinja; the native encoder needs an equivalent path | override applied | Build | frontend goldens | Pending |
 | `--claude-code-prompt` | yes | as other families | Instantiate | real test | Pending |
 | `--causal-scoring`, `infernix-perplexity` | yes | teacher-forced scoring | Instantiate | `score` | All three weight sets through Engine, short served CLI sample and KL repeat passed (§5.1). Corpus quality pending |
-| `infernix-certify` | yes | certify config row | Instantiate | certify plan | Pending |
-| Sampling presets | card values | temperature 1, top_p 1, min_p 0.005 | Instantiate | full-support oracle and seeded MTP | Default weights passed (§15, `08de01cc9`). Other weights pending |
+| `infernix-certify` | yes | certify config row | Instantiate | certify plan | Reference and paired prefill/decode arms, Tekken masks and mixed-arm checks in §14.4. Full certification plan pending |
+| Sampling presets | card values | temperature 1, top_p 1, min_p 0.005 | Instantiate | full-support oracle and seeded MTP | Seeded sampled verification on D4 and served (§§12, 15). Exact weights pending |
 
 ### 16.8 Adapters and steering
 
