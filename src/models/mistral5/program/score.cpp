@@ -159,7 +159,8 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
                                ops::vocabulary_filter_workspace_bytes(vocab));
         if (trunk.target_screen) {
             const int screen_limit = std::min(outputs, ops::kScreenedHeadMaxColumns);
-            sample = std::max(sample, ops::screened_head_workspace_bytes(vocab, screen_limit));
+            const int packed = trunk.head.qtype == QType::BF16_P12 ? trunk.head.k : 0;
+            sample = std::max(sample, ops::screened_head_workspace_bytes(vocab, screen_limit, {}, packed));
         }
         if (trunk.draft || trunk.vision) {
             // Image input is written before a prompt's loan is taken.

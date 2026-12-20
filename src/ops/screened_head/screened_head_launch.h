@@ -17,9 +17,11 @@ inline constexpr std::int32_t kMaxGrid    = 256;  // screen CTAs at most (one pe
 // The exact rescore of a BF16 head's listed rows at 1..16 columns: projection_fp32's tensor-core
 // mapping (the BF16 sliced-K MMA tile) over the listed rows. entries [columns][cap] hold each column's
 // rows, counts [columns] how many are live; logits [vocab_rows, columns] receives row entries[c][i] of
-// column c for i < counts[c]. Launched as a programmatic dependent of the selection.
+// column c for i < counts[c]. Launched as a programmatic dependent of the selection. With `gathered`,
+// head_rows holds the listed rows themselves, in the order of entries, and the launch is serialized
+// behind their gather.
 void bf16_rescore(const Tensor& x, const void* head_rows, std::int32_t vocab_rows, std::int32_t columns,
                   const std::int32_t* entries, const std::int32_t* counts, std::int32_t cap, float* logits,
-                  cudaStream_t stream);
+                  bool gathered, cudaStream_t stream);
 
 } // namespace infernix::ops::detail::screened_head

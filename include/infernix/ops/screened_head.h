@@ -41,10 +41,12 @@ inline constexpr std::int32_t kScreenedHeadMaxRanks = 4;
 /**
  * Caller-owned transient capacity of screened_head_top and screened_head_logits for every column
  * count in [1, max_columns] and every head of at most `head_rows` rows, under `policy`. Invalid
- * intervals or policies throw.
+ * intervals or policies throw. `packed_hidden` is the width K of a bf16_p12 head given to
+ * screened_head_logits (its listed rows are unpacked here), 0 for every other head.
  */
 [[nodiscard]] std::size_t screened_head_workspace_bytes(std::int32_t head_rows, std::int32_t max_columns,
-                                                        const ScreenedHeadPolicy& policy = {});
+                                                        const ScreenedHeadPolicy& policy = {},
+                                                        std::int32_t packed_hidden = 0);
 
 /**
  * Op: Screened head top rows
@@ -109,19 +111,19 @@ void screened_head_top(const Tensor& x, const Weight& head, const Weight& screen
  *
  * Supported domain:
  *   head: BF16 rows (`bf16_head`, row-major [R, K]: a BF16 tensor [K, R]) with `head` empty, or a
- *   row-split q8_g32_fp16 `head` with `bf16_head` empty. screen: row-split q2_g64_fp16 of the same
+ *   row-split q8_g32_fp16 or bf16_p12 `head` with `bf16_head` empty. screen: row-split q2_g64_fp16 of the same
  *   rows.
  *
  * Numeric:
  *   For r in P_t, logits[r,t] carries exactly projection_fp32's bits for that row and column (its
- *   route for a T-column call). The argmax over r < valid_rows of bf16(logits[., t]) equals the
+ *   route for a T-column call; for a bf16_p12 head, its unpacked BF16 rows' route). The argmax over r < valid_rows of bf16(logits[., t]) equals the
  *   exact head's whenever its row lies in P_t and no screen score outside P_t exceeds it.
  *
  * Effects:
  *   Writes every element of logits; preserves every input.
  *
  * Workspace:
- *   screened_head_workspace_bytes(R, T, policy).
+ *   screened_head_workspace_bytes(R, T, policy), with packed_hidden = K for a bf16_p12 head.
  *
  * Execution:
  *   A fixed launch sequence for each T: capturable in a CUDA Graph and replayable.

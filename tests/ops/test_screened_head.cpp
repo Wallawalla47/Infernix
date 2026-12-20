@@ -20,6 +20,8 @@
 // Informational: each form's time against the exact head's.
 
 #include "ops/op_family.h"
+#include "core/weight_view.h"
+#include "infernix/ops/bf16_p12.h"
 #include "infernix/ops/projection_fp32.h"
 #include "infernix/ops/screened_head.h"
 #include "ops/linear/linear_test_common.h"
@@ -835,6 +837,55 @@ void top_case(std::uint64_t seed) {
     }
 }
 
+// The BF16 head packed to bf16_p12: every logit carries the BF16 rows' bits, in a workspace of exactly the
+// queried size, eagerly and for each width the Program uses.
+void packed_case(LogitsHead& head, std::uint64_t seed) {
+    const std::int32_t n = head.rows;
+    DeviceArray<std::uint8_t> scratch(infernix::ops::bf16_p12_pack_scratch_bytes(n));
+    DeviceArray<std::uint32_t> count(std::size_t{1});
+    infernix::ops::bf16_p12_count(head.bf16_rows->p, n, K, scratch.p, count.p, nullptr);
+    cuda(cudaDeviceSynchronize(), "bf16_p12_count");
+    const auto escapes  = count.host().front();
+    const auto geometry = infernix::bf16_p12_geometry(n, K, escapes);
+    DeviceArray<std::uint8_t> planes(geometry.bytes + 256);
+    auto* base = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(planes.p) + 255) / 256 * 256);
+    infernix::ops::bf16_p12_pack(head.bf16_rows->p, n, K, escapes, scratch.p, base, nullptr);
+    cuda(cudaDeviceSynchronize(), "bf16_p12_pack");
+    infernix::WeightParent parent;
+    parent.geometry = geometry;
+    parent.data = parent.device = reinterpret_cast<const std::byte*>(base);
+    const auto elements = static_cast<std::uint64_t>(n) * K;
+    const Weight packed = infernix::native_weight(
+        infernix::WeightView{{static_cast<std::uint64_t>(n), static_cast<std::uint64_t>(K)}, {{&parent, 0, elements}}});
+    const infernix::ops::ScreenedHeadPolicy policy{};
+    const auto columns = make_columns(head.values, head.rows, 16, seed, false);
+    DeviceArray<std::uint16_t> dx(columns);
+    WorkspaceArena plain(infernix::ops::screened_head_workspace_bytes(n, 16, policy));
+    for (const std::int32_t T : {1, 2, 4, 5, 9, 16}) {
+        const Tensor x(dx.p, DType::BF16, {K, T});
+        WorkspaceArena work(infernix::ops::screened_head_workspace_bytes(n, T, policy, K));
+        const auto expected = run_logits(head, x, policy, plain);
+        DeviceArray<float> out(static_cast<std::size_t>(n) * T);
+        Tensor logits(out.p, DType::FP32, {n, T});
+        const auto run = [&] {
+            infernix::ops::screened_head_logits(x, {}, packed, head.screen_weight, head.valid, policy, logits, work, nullptr);
+        };
+        run();
+        cuda(cudaDeviceSynchronize(), "packed screened_head_logits");
+        const auto got = out.host();
+        check(got.size() == expected.size() && std::memcmp(got.data(), expected.data(), got.size() * 4) == 0,
+              "packed head T=" + std::to_string(T) + ": the BF16 rows' bits");
+        const double packed_us = time_us(run);
+        const double rows_us   = time_us([&] {
+            infernix::ops::screened_head_logits(x, head.bf16_tensor, {}, head.screen_weight, head.valid, policy, logits, plain,
+                                                nullptr);
+        });
+        const double full_us = time_us([&] { infernix::ops::projection_fp32(x, packed, logits, nullptr); });
+        std::cout << "packed head K=" << K << " T=" << T << ": screened " << packed_us << " us, over BF16 rows " << rows_us
+                  << " us, full packed head " << full_us << " us\n";
+    }
+}
+
 void width_cases(int width, std::uint64_t seed) {
     K      = width;
     Groups = width / 64;
@@ -857,6 +908,7 @@ void width_cases(int width, std::uint64_t seed) {
         head.bf16_rows     = std::make_unique<DeviceArray<std::uint16_t>>(bits);
         head.bf16_tensor   = Tensor(head.bf16_rows->p, DType::BF16, {K, head.rows});
         logits_case(head, seed + 303);
+        packed_case(head, seed + 303);
     }
     {
         // Recipe B / C's 8-bit LM head; the screen fits its represented values.

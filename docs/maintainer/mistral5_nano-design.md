@@ -6806,6 +6806,33 @@ the code before it the cases fail (an unregistered profile).
   of 24 repeats, same tokens. Chunks 1024 to 4096 give equal logits and
   images pass.
 
+- **Rejected (2026-12-20, Claude)** — A 30% PCIe share for the CPU/PCIe
+  split of decode misses, against the automatic 20%. Total time, both
+  process orders, conv −2.7/−2.1%, struct −1.1/−.3%, prose −2.3/−.2%,
+  zh −.1/+.2%, conv K0 +2.2/−.9%, code +1.5/+2.3% and, repeated,
+  +1.0/−.8%. The wider set was faster in 23 of 40 repeats. 12% was
+  slower on conv, 40% like 30%. The automatic share stays.
+
+- **Built (2026-12-20, Claude)** — `screened-lm-head` is on by default for
+  generation with served weights, INT8 KV and A16, where the artifact
+  stores the screen. `--reproducible`, `--no-head-screens` or
+  `--no-fast-path` turn it off.
+  - The screen now rescores a packed head. It gathers the listed rows
+    through `ops::embedding` into the call's workspace, with the BF16
+    rows' bits at T=1 to 16. The trial of `553189cfb` kept the head
+    unpacked beside it, 380 MiB. Now only the 216 MiB plane is extra,
+    7233 → 7165 frames. Head at K3 690 → 203 µs.
+  - Greedy total time, K3, both process orders, conv −5.7/−5.3%, zh
+    −5.5/−5.3%, struct −3.4/−2.8%, code −2.3/−2.5%, faster in 32 of 32
+    repeats with the same tokens. TTFT of struct and code +7 to +9%
+    (7 ms) from the displaced frames.
+  - Gate, `infernix_decode_quality_gen` 16 × (512 + 256). The token files
+    are identical with and without the screen at K3, K0 and K3 with four
+    lanes. Wall −2.7/−3.2%, −6.7% and +.5%.
+  - Sampled requests (temperature .7) use the full head and only pay for
+    the frames. Conv −.4/+1.6%, struct +1.5/+1.0%.
+  - Other KV formats and weight sets stay opt-in.
+
 ## 10. Census (provisional, decode T = 1 unless noted) and per-op targets
 
 Floors are L1's model at the default 8-bit load. Targets are the better of the floor and the nearest kernel's measured

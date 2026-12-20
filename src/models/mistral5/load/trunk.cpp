@@ -136,8 +136,7 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions
         const auto* gdp = std::get_if<GdpBinding>(&layer.mixer);
         if (pack && gdp) { add_packed(gdp->input); }
     }
-    // The screened target reads the stored rows of its candidates.
-    if (pack == 2 && !target_screen) { add_packed(plan.head); }
+    if (pack == 2) { add_packed(plan.head); }
     plan.direct = std::move(binder).finish();
     if (draft) {
         std::vector<bool> selected(plan.direct.object_count);

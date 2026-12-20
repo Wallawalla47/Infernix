@@ -378,8 +378,9 @@ void test(const char* path, const char* corpus) {
     opts.fast_paths = false;
     select_prompt_paths(opts);
     {
-        // Both paths are the default route of this configuration. Each
-        // can be left out, and nothing else can.
+        // Both paths are the default route of this configuration, with
+        // the head screen where the artifact stores one. Each can be
+        // left out, and nothing else can.
         auto chosen = opts;
         chosen.fast_path_candidates.clear();
         const auto selected = [&](std::vector<FastPath> without, std::vector<std::string> expected) {
@@ -387,16 +388,25 @@ void test(const char* path, const char* corpus) {
             chosen.prefill_chunk = 128;
             chosen.fast_path_exclusions = std::move(without);
             Engine engine(chosen);
-            if (engine.load_summary().fast_paths != expected) { throw std::runtime_error("default prompt path selection"); }
+            const auto& load = engine.load_summary();
+            const auto& able = load.fast_paths_applicable;
+            const auto& out = chosen.fast_path_exclusions;
+            if (std::find(able.begin(), able.end(), "screened-lm-head") != able.end() &&
+                std::find(out.begin(), out.end(), FastPath::ScreenedLmHead) == out.end()) {
+                expected.emplace_back("screened-lm-head");
+            }
+            if (load.fast_paths != expected) { throw std::runtime_error("default prompt path selection"); }
         };
         selected({}, {"mxfp4-bf16-prompt", "bf16-prompt-mma"});
         selected({FastPath::Mxfp4Bf16Prompt}, {"bf16-prompt-mma"});
+        selected({FastPath::ScreenedLmHead}, {"mxfp4-bf16-prompt", "bf16-prompt-mma"});
+        selected({FastPath::Mxfp4Bf16Prompt, FastPath::Bf16PromptMma}, {});
         for (int i = 0; i < 4; ++i) {
             auto bad = chosen;
             bad.fast_path_exclusions = {FastPath::Bf16PromptMma};
             if (i == 0) { bad.fast_paths = false; }
             if (i == 1) { bad.kv_cache = KvCacheStorage::BFloat16; }
-            if (i == 2) { bad.fast_path_exclusions = {FastPath::ScreenedLmHead}; }
+            if (i == 2) { bad.fast_path_exclusions = {FastPath::SampledMtpDrafts}; }
             if (i == 3) { bad.fast_path_candidates = {FastPath::Bf16PromptMma}; }
             try { (void)Engine::plan(bad); }
             catch (const std::invalid_argument&) { continue; }
@@ -436,7 +446,7 @@ void test(const char* path, const char* corpus) {
         if (engine.options().prefill_chunk != chunk || engine.load_summary().prefill_chunk != chunk) {
             throw std::runtime_error("resolved chunk differs at load");
         }
-        if (engine.load_summary().fast_paths.size() != opts.fast_path_candidates.size()) {
+        if (engine.load_summary().fast_paths.size() < opts.fast_path_candidates.size()) {
             throw std::runtime_error("a requested prompt path did not engage");
         }
         std::vector<std::uint32_t> got;

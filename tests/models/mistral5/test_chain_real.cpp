@@ -424,22 +424,21 @@ void target_trial(const char* path, Mistral5Weights weights) {
     control.context_cache.enabled = false;
     control.fast_paths = true;
     auto candidate = control;
-    candidate.fast_path_candidates = {FastPath::ScreenedLmHead};
+    if (weights == Mistral5Weights::Served) {
+        // The default route runs the screen here.
+        control.fast_path_exclusions = {FastPath::ScreenedLmHead};
+    } else {
+        candidate.fast_path_candidates = {FastPath::ScreenedLmHead};
+    }
     const auto baseline = Engine::plan(control);
     const auto plan = Engine::plan(candidate);
     const auto plane = 262144ULL * (3072 / 4 + 3072 / 64 * 2);
-    // The screen reads single rows of the BF16 head, so with served
-    // weights it also keeps the head unpacked (load/trunk.cpp).
-    const auto unpacked = weights == Mistral5Weights::Served
-        ? 262144ULL * 3072 * 2 - bf16_p12_geometry(262144, 3072, 262144ULL * 3072 / 1024).bytes : 0ULL;
-    std::printf("target screen charge %llu bytes, plane %llu, unpacked head %llu\n",
-                static_cast<unsigned long long>(plan.vram.weights_bytes - baseline.vram.weights_bytes),
-                static_cast<unsigned long long>(plane), static_cast<unsigned long long>(unpacked));
     check(baseline.fits && plan.fits &&
-          plan.vram.weights_bytes == baseline.vram.weights_bytes + plane + unpacked,
+          plan.vram.weights_bytes == baseline.vram.weights_bytes + plane,
           "wrong target screen weight charge");
     for (int i = 0; i < 4; ++i) {
         auto bad = candidate;
+        bad.fast_path_candidates = {FastPath::ScreenedLmHead};
         if (i == 0) { bad.fast_paths = false; }
         if (i == 1) { bad.head_screens = false; }
         if (i == 2) { bad.purpose = EnginePurpose::CausalScoring; }
@@ -495,27 +494,7 @@ void target_trial(const char* path, Mistral5Weights weights) {
         const auto& report = engine.load_summary();
         check(report.fast_paths == with_prompt_paths(weights, {"screened-lm-head"}) && !report.request_invariant,
               "target screen not selected");
-        auto observed = replay(engine, plain);
-        if (!draft && weights == Mistral5Weights::Served) {
-            // The control's packed head sums in another order than the
-            // unpacked one here. A screen score would be far outside
-            // this bound. The drafted run must then repeat these bits.
-            check(observed.size() == reference.size(), "observed target rows");
-            float worst = 0;
-            for (std::size_t i = 0; i < observed.size(); ++i) {
-                check(observed[i].size() == reference[i].size(), "observed target row width");
-                for (std::size_t j = 0; j < observed[i].size(); ++j) {
-                    const float d = std::abs(observed[i][j] - reference[i][j]);
-                    check(std::isfinite(d), "non-finite observed logit");
-                    worst = std::max(worst, d);
-                }
-            }
-            std::printf("observed logits, largest difference from the packed head %g\n", worst);
-            check(worst <= 1e-4F, "target screen reached an observed logit");
-            reference = std::move(observed);
-        } else {
-            check(observed == reference, "target screen reached an observed logit");
-        }
+        check(replay(engine, plain) == reference, "target screen reached an observed logit");
         for (int i = 0; i < 2; ++i) {
             check(engine.generate(engine.prepare_tokens(input), exact[i]).generated_token_ids == expected[i],
                   "target screen changed a sampled or penalized output");
@@ -602,7 +581,9 @@ void sampled_trial(const char* path) {
         o.max_concurrency = mode == 2 ? 8 : 1;
         Engine engine(o);
         const auto& report = engine.load_summary();
-        check(report.fast_paths == with_prompt_paths(o.mistral5_weights, {"sampled-mtp-drafts"}) &&
+        std::vector<std::string> paths{"sampled-mtp-drafts"};
+        if (o.head_screens) { paths.emplace_back("screened-lm-head"); }
+        check(report.fast_paths == with_prompt_paths(o.mistral5_weights, paths) &&
               report.draft_head_screen == o.head_screens && !report.request_invariant, "sampled path selection");
         std::vector<GenerationHandle> handles;
         for (const auto& t : trials) { handles.push_back(engine.submit(engine.prepare_tokens(t.input), t.request)); }

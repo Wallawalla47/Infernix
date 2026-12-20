@@ -37,14 +37,30 @@ bool prompt_paths_registered(const EngineOptions& o) {
            !o.expert_a16_activations;
 }
 
+// The head screen is qualified for generation in the same one. It
+// also needs the artifact's stored screen (select_target_screen).
+bool target_screen_registered(const EngineOptions& o) {
+    return prompt_paths_registered(o) && o.purpose == EnginePurpose::Generation && o.head_screens;
+}
+
+void select_target_screen(EngineOptions& o, const artifact::Reader& reader) {
+    const auto& out = o.fast_path_exclusions;
+    if (target_screen_registered(o) && !candidate(o, FastPath::ScreenedLmHead) &&
+        std::find(out.begin(), out.end(), FastPath::ScreenedLmHead) == out.end() &&
+        reader.directory().bindings.contains("screen/output_head")) {
+        o.fast_path_candidates.push_back(FastPath::ScreenedLmHead);
+    }
+}
+
 // The default route's selection joins the named candidates, so every
 // later reader sees one list.
 void select_prompt_paths(EngineOptions& o) {
     const bool registered = prompt_paths_registered(o);
     const auto& out = o.fast_path_exclusions;
     for (const auto path : out) {
-        if (!registered || candidate(o, path) ||
-            std::find(std::begin(kPromptPaths), std::end(kPromptPaths), path) == std::end(kPromptPaths)) {
+        const bool prompt = std::find(std::begin(kPromptPaths), std::end(kPromptPaths), path) != std::end(kPromptPaths);
+        const bool screen = path == FastPath::ScreenedLmHead && target_screen_registered(o);
+        if (!registered || candidate(o, path) || !(prompt || screen)) {
             throw std::invalid_argument(std::string("Mistral 5 --no-fast-path ") + fast_path_name(path) +
                                         ": the default route of this configuration does not select it");
         }
@@ -305,7 +321,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     if (scoring) { o.enable_vision = false; }
     if (!mtp) { o.speculative = {}; }
     o.fast_paths = target_screen || sampled || prompt_mma || prompt_experts || o.a8_activations ||
-                   o.expert_a4_activations || o.expert_tail_skip != 0;
+                   o.expert_a4_activations || o.expert_tail_skip != 0 || target_screen_registered(o);
     o.embedding_host = true;
     if (scoring || o.lossless) { o.use_cuda_graph = false; }
     return o;
@@ -320,6 +336,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
                                        const std::shared_ptr<ModelShelf>& shelf) {
     const auto start = std::chrono::steady_clock::now();
     artifact::Reader reader(o.artifact_path);
+    select_target_screen(o, reader);
     StartupPhaseScope planning(o.startup_observer, StartupPhase::TargetPlan);
     artifact::Binder resources(reader);
     const auto token = resources.resource("text", "tekken.json");
@@ -723,7 +740,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         summary.fast_paths.emplace_back("screened-lm-head");
         summary.prefill_signature += "-greedy-screen";
         publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
-                           "Mistral 5 screened-lm-head candidate for eligible greedy decode and verification");
+                           "Mistral 5 screened output head for greedy decode and verification");
     }
     if (o.expert_tail_skip) {
         // Prefix images can include state produced by decoding a

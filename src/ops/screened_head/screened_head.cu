@@ -22,6 +22,7 @@
 //              CTA; the logits form in its own launch: q8 rows by warps, BF16 rows by the tensor-core
 //              tile over the listed rows).
 
+#include "infernix/ops/embedding.h"
 #include "infernix/ops/screened_head.h"
 #include "ops/screened_head/screened_head_launch.h"
 #include "ops/projection_fp32/projection_fp32_q8_mma.h"
@@ -703,13 +704,15 @@ ScreenParams screen_params(const Tensor& x, const Weight& screen, std::int32_t v
 } // namespace
 
 std::size_t screened_head_workspace_bytes(std::int32_t head_rows, std::int32_t max_columns,
-                                          const ScreenedHeadPolicy& policy) {
+                                          const ScreenedHeadPolicy& policy, std::int32_t packed_hidden) {
     validate_policy(policy);
+    require(packed_hidden == 0 || screened_head_width(packed_hidden), "packed head width");
     if (head_rows <= 0 || max_columns < 1 || max_columns > kScreenedHeadMaxColumns) {
         throw std::invalid_argument("screened_head workspace: invalid rows or column interval");
     }
     WorkspaceLayoutBuilder layout;
     (void)allocate_scratch(layout, max_columns, policy.rescored);
+    if (packed_hidden) { (void)layout.alloc(DType::BF16, {packed_hidden, policy.rescored * max_columns}, 256); }
     return layout.peak_bytes();
 }
 
@@ -774,15 +777,19 @@ void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight
     validate_screen(screen, hidden);
     const std::int32_t T = x.ne[1], R = screen.n;
     const bool rows_bf16 = bf16_head.data != nullptr;
+    const bool packed    = !rows_bf16 && head.qtype == QType::BF16_P12;
     if (rows_bf16) {
         require(head.qdata == nullptr && bf16_head.dtype == DType::BF16 && bf16_head.is_contiguous() &&
                     bf16_head.ne[0] == hidden && bf16_head.ne[1] == R && bf16_head.ne[2] == 1 && aligned16(bf16_head.data),
                 "a BF16 head must be contiguous, aligned rows [R, K] (a BF16 tensor [K, R]) matching the screen");
+    } else if (packed) {
+        require(head.layout == QuantLayout::P12Rows && head.n == R && head.k == hidden && head.qdata != nullptr,
+                "a packed BF16 head must be bf16_p12 rows [R, K] matching the screen");
     } else {
         require(head.qtype == QType::Q8_G32_FP16 && head.layout == QuantLayout::RowSplit && head.n == R &&
                     head.k == hidden && head.padded_shape[1] % 32 == 0 && head.padded_shape[1] >= hidden &&
                     head.qhigh == nullptr && head.qdata != nullptr && head.scales != nullptr && aligned16(head.qdata),
-                "the head must be BF16 rows or a row-split q8_g32_fp16 [R, K] matching the screen");
+                "the head must be BF16 rows, bf16_p12 rows or a row-split q8_g32_fp16 [R, K] matching the screen");
     }
     require(valid_rows >= 1 && valid_rows <= R, "valid_rows must be in [1, R]");
     require(logits.data != nullptr && logits.dtype == DType::FP32 && logits.is_contiguous() && logits.ne[0] == R &&
@@ -804,7 +811,15 @@ void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight
     CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kSelectThreads), 0, stream}, screened_list_kernel, list));
     if (rows_bf16) {
         detail::screened_head::bf16_rescore(x, bf16_head.data, R, T, list.entries, list.counts, policy.rescored,
-                                            static_cast<float*>(logits.data), stream);
+                                            static_cast<float*>(logits.data), false, stream);
+    } else if (packed) {
+        // Every entry is a row of the head (screened_list_kernel), so the gather reports no fault.
+        const std::int32_t listed = T * policy.rescored;
+        const Tensor ids(scratch.entries.data, DType::I32, {listed});
+        Tensor rows = workspace.alloc(DType::BF16, {hidden, listed}, 256);
+        embedding(ids, head, rows, stream);
+        detail::screened_head::bf16_rescore(x, rows.data, R, T, list.entries, list.counts, policy.rescored,
+                                            static_cast<float*>(logits.data), true, stream);
     } else if (detail::projection_q8_mma_route_supported(R, hidden, head.padded_shape[1], T)) {
         detail::projection_q8_mma_listed(
             static_cast<const bf16*>(x.data), hidden, head.padded_shape[1], T, R,
