@@ -299,6 +299,7 @@ Program::Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& devi
     if (plan_.generation) {
         pool_.emplace(pages, plan_.state.page_bundle());
         if (kv_) { pool_->set_backed_pages(kv_->base_pages()); }
+        results_ = std::make_unique<PinnedHostBuffer>(2 * (plan_.decode_columns() + plan_.batch_rows()) * sizeof(int));
         if (const auto shadows = static_cast<std::uint32_t>(plan_.shadow_pages())) {
             auto permit = pool_->reserve(shadows);
             if (!permit) { throw std::logic_error("no pages for Mistral 5 side paths"); }

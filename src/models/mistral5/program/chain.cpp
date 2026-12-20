@@ -408,15 +408,22 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
                                               accepted, vocab, configs, work, stream);
     }
     PendingBatch result;
-    CUDA_CHECK(cudaMemcpyAsync(result.tokens_.data(), out.data, out.bytes(), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaMemcpyAsync(result.licensed_.data(), licensed.data, licensed.bytes(), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaMemcpyAsync(bad.data(), faults.data, faults.bytes(), cudaMemcpyDeviceToHost, stream));
+    auto* drawn = static_cast<int*>(results_->data());
+    auto* counts = drawn + columns;
+    auto* failed = counts + batch;
+    CUDA_CHECK(cudaMemcpyAsync(drawn, out.data, out.bytes(), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(counts, licensed.data, licensed.bytes(), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(failed, faults.data, faults.bytes(), cudaMemcpyDeviceToHost, stream));
     std::array<int, kMaxVerifyColumns> unpackable;
     if (flags_) {
-        CUDA_CHECK(cudaMemcpyAsync(unpackable.data(), plan_.packed_failures.bind(backing_).data,
+        CUDA_CHECK(cudaMemcpyAsync(failed + batch, plan_.packed_failures.bind(backing_).data,
                                    columns * sizeof(int), cudaMemcpyDeviceToHost, stream));
     }
     sync();
+    std::copy_n(drawn, columns, result.tokens_.begin());
+    std::copy_n(counts, batch, result.licensed_.begin());
+    std::copy_n(failed, batch, bad.begin());
+    if (flags_) { std::copy_n(failed + batch, columns, unpackable.begin()); }
     if (paths) {
         // All paths draw from one lane's keys and positions, so the path
         // that matched furthest holds the tokens plain decoding gives.

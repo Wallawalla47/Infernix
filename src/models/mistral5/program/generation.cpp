@@ -625,9 +625,12 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, bool decode, ru
     WorkspaceArena workspace(plan_.sample.bind(backing_));
     ops::sample(logits, out, vocab, configs, positions, decode ? ops::kSamplePurposeDecode : ops::kSamplePurposePrefill,
                 workspace, stream, full);
+    auto* drawn = static_cast<int*>(results_->data());
+    CUDA_CHECK(cudaMemcpyAsync(drawn, out.data, n * sizeof(int), cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaMemcpyAsync(drawn + n, faults.data, n * sizeof(int), cudaMemcpyDeviceToHost, stream));
     sync();
-    CUDA_CHECK(cudaMemcpy(result.tokens_.data(), out.data, out.bytes(), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(failed.data(), faults.data, n * sizeof(int), cudaMemcpyDeviceToHost));
+    std::copy_n(drawn, n, result.tokens_.begin());
+    std::copy_n(drawn + n, n, failed.begin());
     for (int i = 0; i < n; ++i) {
         current_[i] = rows[i];
         result.licensed_[i] = 1;

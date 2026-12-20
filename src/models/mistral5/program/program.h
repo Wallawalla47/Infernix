@@ -391,6 +391,9 @@ private:
     std::unique_ptr<runtime::expert_offload::ExpertResidency> cache_;
     // Its worker stops before the tiers it resizes go.
     std::unique_ptr<runtime::paged_prefix::HostPressure> pressure_;
+    // A round's token IDs, counts and faults. Copies to pageable memory
+    // would each wait for the device, so these queue before the one wait.
+    std::unique_ptr<PinnedHostBuffer> results_;
     std::unique_ptr<PinnedHostBuffer> expert_error_;
     std::unique_ptr<ops::offloaded_moe::CpuMissService> cpu_;
     std::filesystem::path expert_file_;
