@@ -15,6 +15,9 @@
 // draft_length.h), a copied token's the lane's own rate for matches of that length. The times come from the calls
 // themselves, measured once at startup and again by every round.
 //
+// Lanes of a round need not verify the same number of drafts: the call may be split into rows of kSplitColumns columns, of which a
+// lane takes as many, one after another, as its drafts are worth (split()).
+//
 // A round of one lane may verify a tree instead of its chain (TreePolicy): the drafter's lattice, or several copies, as paths.
 //
 // The choice changes only the time: a lane's tokens are the target's own draws whatever is verified.
@@ -26,6 +29,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -35,6 +39,8 @@ namespace infernix::models::muse_glimmer {
 
 // The most columns a verification call has over all its lanes: eight lanes of 16, or two of 64.
 inline constexpr std::uint32_t kMaxVerifyColumns = 128;
+// The most columns a lane takes of a split call.
+inline constexpr std::uint32_t kMaxSplitWidth = 16;
 
 // A lane's own record.
 struct DraftHistory {
@@ -78,15 +84,22 @@ public:
     static constexpr std::uint32_t kTrial      = 4; // the proposals a lane makes before its expectation may stop it
     static constexpr double kPlainGain         = 1.05; // what a round without a proposal must promise over a drafted one
 
-    // `widths`: the columns a lane a captured call verifies, ascending from 1.
-    DraftPolicy(std::vector<std::uint32_t> widths, std::uint32_t lanes) : widths_(std::move(widths)), lanes_(lanes) {
-        if (widths_.empty() || widths_.front() != 1 || !std::ranges::is_sorted(widths_) || lanes == 0) {
+    static constexpr std::uint32_t kSplitColumns = 4; // of a split call's row
+
+    // `widths`: the columns a lane a captured call verifies, ascending from 1. `splits`: the rows a split call may have, ascending.
+    DraftPolicy(std::vector<std::uint32_t> widths, std::uint32_t lanes, std::vector<std::uint32_t> splits = {})
+        : widths_(std::move(widths)), splits_(std::move(splits)), lanes_(lanes) {
+        split_width_ = static_cast<std::size_t>(std::ranges::find(widths_, kSplitColumns) - widths_.begin());
+        if (widths_.empty() || widths_.front() != 1 || !std::ranges::is_sorted(widths_) || lanes == 0 || !std::ranges::is_sorted(splits_) ||
+            (!splits_.empty() && split_width_ == widths_.size())) {
             throw std::invalid_argument("Muse Glimmer: invalid verification widths");
         }
         calls_.resize(kContextBuckets * lanes * (widths_.size() + 1));
+        split_calls_.resize(kContextBuckets * splits_.size());
     }
 
     [[nodiscard]] std::span<const std::uint32_t> widths() const noexcept { return widths_; }
+    [[nodiscard]] std::span<const std::uint32_t> splits() const noexcept { return splits_; }
 
     // A startup time of a batch's proposal (`width` kProposal; its batch holds only the rows that draft) or its call of widths()[width]: the estimate until a round's own.
     static constexpr std::size_t kProposal = static_cast<std::size_t>(-1);
@@ -104,6 +117,22 @@ public:
         return width == kProposal ? 2.2 + 1.15 * batch : 10.2 + 0.2 * batch * widths_[width];
     }
 
+    // The same of a split call of splits()[split] rows. One of no more rows than there are lanes is the call of that many lanes.
+    void seed_split(std::size_t split, double ms) noexcept {
+        if (splits_[split] <= lanes_) { return; }
+        for (std::size_t b = 0; b < kContextBuckets; ++b) { split_calls_[b * splits_.size() + split] = {ms, false}; }
+    }
+    void observe_split(std::size_t split, std::uint32_t position, double ms) noexcept {
+        if (splits_[split] <= lanes_) { return observe(splits_[split], split_width_, position, ms); }
+        split_calls_[context_bucket(position) * splits_.size() + split].observe(ms);
+    }
+    [[nodiscard]] double split_milliseconds(std::size_t split, std::uint32_t position) const noexcept {
+        if (splits_[split] <= lanes_) { return milliseconds(splits_[split], split_width_, position); }
+        const double ms = split_calls_[context_bucket(position) * splits_.size() + split].ms;
+        return ms > 0 ? ms : 10.2 + 0.2 * kSplitColumns * splits_[split];
+    }
+    void force_split(bool on) noexcept { forced_ = on; } // tests: every round that can
+
     // What a lane can verify this round.
     struct Row {
         DraftHistory* history = nullptr;       // null: none of the drafter's
@@ -113,6 +142,7 @@ public:
         double copy_rate = 0;                  // the acceptance of each
         bool copied = false;                   // the choice: its copy, not its drafts
         bool proposes = false;                 // plan()'s: the drafter drafts for it
+        std::uint32_t split = 0;               // split()'s: the rows it takes of the call
     };
     // The tokens the row's choice is expected to give in a round of `columns` columns.
     [[nodiscard]] double expected(const Row& row, std::uint32_t columns) const noexcept {
@@ -169,6 +199,52 @@ public:
         const std::size_t width = best(tokens, batch, position, milliseconds(proposals(rows), kProposal, position)).width;
         for (Row& row : rows) { row.copied = row.copies != 0 && copy_tokens(row, widths_[width]) > draft_tokens(row, widths_[width]); }
         return width;
+    }
+
+    // After choose() took `width`: the index in splits() of the split call that promises more tokens a second than that, if any, with
+    // the rows of it each lane takes (Row::split, all at least one) and which lanes take their copy.
+    [[nodiscard]] std::optional<std::size_t> split(std::span<Row> rows, std::uint32_t position, std::size_t width) {
+        if (splits_.empty() || rows.size() < 2) { return std::nullopt; }
+        const std::size_t batch = rows.size(), most = splits_.back();
+        const double before     = milliseconds(proposals(rows), kProposal, position);
+        // [r][n]: the most tokens the first r lanes expect of n rows, and how many of them lane r - 1 takes.
+        constexpr std::uint32_t kMost = kMaxSplitWidth / kSplitColumns;
+        std::vector<std::pair<double, std::uint32_t>> table((batch + 1) * (most + 1), {-1.0, 0});
+        const auto at = [&](std::size_t r, std::size_t n) -> auto& { return table[r * (most + 1) + n]; };
+        at(0, 0)      = {0.0, 0};
+        double whole  = 0;
+        for (std::size_t r = 0; r < batch; ++r) {
+            whole += expected(rows[r], widths_[width]);
+            for (std::uint32_t k = 1; k <= kMost; ++k) {
+                const double tokens = std::max(copy_tokens(rows[r], k * kSplitColumns), draft_tokens(rows[r], k * kSplitColumns));
+                for (std::size_t n = k; n <= most; ++n) {
+                    const double now = at(r, n - k).first + tokens;
+                    if (at(r, n - k).first >= 0 && now > at(r + 1, n).first) { at(r + 1, n) = {now, k}; }
+                }
+            }
+        }
+        double rate = forced_ ? 0 : whole / (before + milliseconds(static_cast<std::uint32_t>(batch), width, position));
+        std::optional<std::size_t> chosen;
+        std::size_t taken = 0;
+        for (std::size_t s = 0; s < splits_.size(); ++s) {
+            if (splits_[s] <= batch) { continue; } // a row a lane is a width of its own
+            std::size_t best = batch;
+            for (std::size_t n = batch; n <= splits_[s]; ++n) {
+                if (at(batch, n).first > at(batch, best).first) { best = n; }
+            }
+            const double now = at(batch, best).first / (before + split_milliseconds(s, position));
+            if (now > rate * (1 + 1e-9)) { rate = now, chosen = s, taken = best; }
+        }
+        if (!chosen) { return std::nullopt; }
+        for (std::size_t r = batch; r != 0; --r) {
+            rows[r - 1].split = at(r, taken).second;
+            taken -= rows[r - 1].split;
+        }
+        for (Row& row : rows) {
+            const std::uint32_t columns = row.split * kSplitColumns;
+            row.copied                  = row.copies != 0 && copy_tokens(row, columns) > draft_tokens(row, columns);
+        }
+        return chosen;
     }
 
     // What became of a row's verified drafts, or of its verified copy of a match of copy_bucket `bucket`.
@@ -256,10 +332,13 @@ private:
         return chosen;
     }
 
-    std::vector<std::uint32_t> widths_;
+    std::vector<std::uint32_t> widths_, splits_;
+    std::size_t split_width_ = 0; // the index in widths_ of kSplitColumns
     std::uint32_t lanes_;
+    bool forced_ = false;
     std::uint32_t plain_rounds_ = 0, probe_ = kFirstProbe;
     std::vector<CallTime> calls_; // [bucket][batch - 1][width, then the proposal]
+    std::vector<CallTime> split_calls_; // [bucket][split]
     std::vector<double> scratch_;
 };
 

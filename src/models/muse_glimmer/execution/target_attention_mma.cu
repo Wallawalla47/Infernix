@@ -50,7 +50,8 @@ constexpr int kScaleGroup   = 64;                    // values of an INT8-G64 sc
 constexpr int kWindowSegmentUnits = 2;
 constexpr int kMaxSegments  = 64;
 constexpr int kSplitRows    = 16;                    // the widest call whose segments may run across CTAs
-constexpr int kMaxLanes     = 8;
+constexpr int kMaxBatch     = 16;
+constexpr int kMaxSplitCall = 128;                   // the most rows over the batch of a call whose segments do
 constexpr int kStatFloats   = 4;                     // maximum, sum, two unused
 constexpr int kRecordFloats = kStatFloats + kD;
 constexpr int kSharedBytes  = (kRows + 2 * kUnit) * kD * 2;
@@ -883,7 +884,7 @@ Cut cut_blocks(int blocks, int round, int rows, int units, int segments) {
 } // namespace
 
 std::size_t target_attention_scratch_bytes(std::uint32_t rows) noexcept {
-    return std::size_t{std::min<std::uint32_t>(rows, kSplitRows * kMaxLanes)} * kHeads * kMaxSegments * kRecordFloats * sizeof(float);
+    return std::size_t{std::min<std::uint32_t>(rows, kMaxSplitCall)} * kHeads * kMaxSegments * kRecordFloats * sizeof(float);
 }
 
 void target_attention(const TargetAttentionCall& call, void* scratch, std::size_t scratch_bytes, cudaStream_t stream) {
@@ -894,7 +895,7 @@ void target_attention(const TargetAttentionCall& call, void* scratch, std::size_
         (call.trial_k == nullptr) != (call.trial_v == nullptr) || (call.trial_k && (!aligned(call.trial_k) || !aligned(call.trial_v))) ||
         call.rows == 0 || call.rows > kTargetMaxContext || call.first > kTargetMaxContext + kUnit - call.rows || // a verification may overhang the context
         !call.position || (call.gate && call.gate_stride < kTargetQueryHeads * kTargetHeadDim) ||
-        call.batch == 0 || call.batch > kMaxLanes || (call.batch > 1 && !call.lanes) ||
+        call.batch == 0 || call.batch > kMaxBatch || (call.batch > 1 && !call.lanes) ||
         (call.tables && (call.ring || (call.first + call.rows + kUnit - 1) / kUnit > call.pages_per_lane)) ||
         call.ring_slots % kUnit != 0 || call.ring_slots < kTargetWindow || (call.batch > 1 && call.lane_rows < call.ring_slots) ||
         (call.ring && (!call.window || (!call.trial_k && call.rows > call.ring_slots - kTargetWindow + 1)))) {
