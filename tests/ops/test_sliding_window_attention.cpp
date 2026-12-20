@@ -25,7 +25,7 @@ using namespace infernix::test;
 namespace {
 constexpr int D = 128, Lanes = 8;
 constexpr float Scale = 0.08838834764831844055f;
-// The head profile under qualification (the registered 32/8 and 16/2): set by qualify_profile.
+// The head profile under qualification (the registered 32/8, 24/8 and 16/2).
 int g_hq = 32, g_hkv = 8;
 ops::AttentionHeadGeometry geometry() { return {D, g_hq, g_hkv}; }
 // BF16 output alone can round by 1/256 relative. Allow that final rounding plus
@@ -484,6 +484,31 @@ int qualify_16x2() {
     } catch (const std::invalid_argument&) {}
     return failures;
 }
+
+// The 24/8 profile (Mistral 5 Nano's DFlash2 drafter: group 3, T 1..16) over its two rings, 4,096 and 16,384 slots:
+// every width, empty, short, direct-route, split, full, wrapped and boundary contexts, inert tails, graph replay.
+int qualify_24x8() {
+    int failures = 0;
+    for (const int window : {4096, 16384}) {
+        Cache cache(window);
+        failures += run_case(cache, 1, 1, 0, 0, Prefix::Full, false);
+        failures += run_case(cache, 16, 1, 1, 1, Prefix::Full, false);
+        failures += run_case(cache, 16, 1, 37, 96, Prefix::Full, true);
+        for (int width = 1; width <= 16; ++width) {
+            failures += run_case(cache, width, 1, 700, 262144, Prefix::Full, width == 16);
+        }
+        for (const int length : {window - 1, window, window + 4103}) {
+            failures += run_case(cache, 16, 1, length, 1048575, Prefix::Full, true);
+        }
+        for (const int batch : {2, 8}) { failures += run_case(cache, 16, batch, window + 9, 1048575, Prefix::Mixed, true); }
+        failures += run_case(cache, 8, 4, 9000, 9000, Prefix::Zero, true);
+        failures += cache.verify();
+        Cache boundary(window, true);
+        failures += run_case(boundary, 16, 1, window, window, Prefix::Full, true);
+        failures += boundary.verify();
+    }
+    return failures;
+}
 } // namespace
 
 INFERNIX_OP_TEST(sliding_window_attention) {
@@ -492,10 +517,17 @@ INFERNIX_OP_TEST(sliding_window_attention) {
         return 77;
     }
     try {
-        g_hq = 32, g_hkv = 8;
-        int failures = qualify();
-        g_hq = 16, g_hkv = 2;
-        failures += qualify_16x2();
+        // --mistral5: Mistral 5 Nano's 24/8 profile alone.
+        const bool nano = argc == 2 && std::string(argv[1]) == "--mistral5";
+        int failures    = 0;
+        if (!nano) {
+            g_hq = 32, g_hkv = 8;
+            failures += qualify();
+            g_hq = 16, g_hkv = 2;
+            failures += qualify_16x2();
+        }
+        g_hq = 24, g_hkv = 8;
+        failures += qualify_24x8();
         std::cout << (failures == 0 ? "PASS" : "FAIL") << " sliding_window_attention\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

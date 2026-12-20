@@ -35,8 +35,8 @@ inline constexpr std::int32_t kScreenedHeadMaxColumns = 16;
 [[nodiscard]] constexpr bool screened_head_width(std::int32_t hidden) noexcept {
     return hidden == 3072 || hidden == 2560 || hidden == 2048;
 }
-// The ranks screened_head_top returns per column (1..4).
-inline constexpr std::int32_t kScreenedHeadMaxRanks = 4;
+// The ranks screened_head_top returns per column (1..32: a DFlash2 selector's candidates).
+inline constexpr std::int32_t kScreenedHeadMaxRanks = 32;
 
 /**
  * Caller-owned transient capacity of screened_head_top and screened_head_logits for every column
@@ -70,7 +70,7 @@ inline constexpr std::int32_t kScreenedHeadMaxRanks = 4;
  *
  * Logical shapes:
  *   x BF16 [K, T] with screened_head_width(K) and T in [1, 16]; head and screen [R, K] with R a positive multiple
- *   of 16; 1 <= valid_rows <= R; rows I32 [n, T], logprobs FP32 [n, T], n = ranks in [1, 4]; row_ids
+ *   of 16; 1 <= valid_rows <= R; rows I32 [n, T], logprobs FP32 [n, T], n = ranks in [1, 32]; row_ids
  *   I32 [R] and tokens I32 [T], both empty or both present.
  *
  * Supported domain:

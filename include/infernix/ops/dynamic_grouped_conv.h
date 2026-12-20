@@ -28,25 +28,23 @@ namespace infernix::ops {
  * Math / indexing:
  *   H=5120 (Qwen3.8-27B's DFlash2), H=2560 (Qwen3.8-Flash-Next's), H=3072 (Qwen3.5-122B-A10B's),
  *   H=2304 (Inkling 2 Mini's) or H=2048 (Qwen4-35B-A3B's), W=2..16, group width 16,
- *   G=H/16, sides=2, taps=2. For h=16*g+j:
+ *   G=H/16, sides=2, taps=2, or H=3072 with taps=4 (Mistral 5 Nano's), in one kernel. For h=16*g+j:
  *
  *     inv[i,b] = rsqrt(sum_h residual[h,i,b]^2 / H + eps)
  *     n[h,i,b] = residual[h,i,b] * inv[i,b] * norm_weight[h]
- *     row(s,t,g) = (s*2+t)*G+g
+ *     row(s,t,g) = (s*taps+t)*G+g
  *     d[s,t,g,i,b] = sum_h kernel_projection_weight[row(s,t,g),h] * n[h,i,b]
  *
- *     prepared[h,i,b] =
- *         (base_kernel[h,0,0] + d[0,0,g,i,b]) * n[h,i,b]
- *       + I(i>0) * (base_kernel[h,1,0] + d[0,1,g,i,b]) * n[h,i-1,b]
+ *     prepared[h,i,b] = sum_{t<taps, t<=i} (base_kernel[h,t,0] + d[0,t,g,i,b]) * n[h,i-t,b]
  *
  *     finish_delta[g,t,i,b] = d[1,t,g,i,b].
  *
  * Logical shapes / supported domain:
  *   residual/prepared are contiguous BF16 [H,W,B], W is in [2,16] and B in [1,8];
- *   norm_weight is contiguous BF16 [H]. base_kernel is the runtime view BF16 [H,2,2] with
- * axes [channel,tap,side]; kernel_projection_weight is contiguous BF16 [4G,H]; and
- *   finish_delta is contiguous BF16 [G,2,W,B]. eps is positive and finite. Position zero has
- *   no previous-tap contribution: the Op never reads another request or an earlier round.
+ *   norm_weight is contiguous BF16 [H]. base_kernel is the runtime view BF16 [H,taps,2] with
+ * axes [channel,tap,side]; kernel_projection_weight is contiguous BF16 [2*taps*G,H]; and
+ *   finish_delta is contiguous BF16 [G,taps,W,B]. eps is positive and finite. A position
+ *   before the block contributes nothing: the Op never reads another request or an earlier round.
  *
  * Numeric:
  *   The oracle evaluates the complete formula naively in FP64 from the represented BF16 inputs.
@@ -73,8 +71,8 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
 
 /**
  * Whether linear_dynamic_grouped_conv_add has a route for a projection_weight in `qtype` at (hidden, input_rows):
- * Q8_G32_FP16 at (5120, 4096|17408), (2560, 4096|7680), (3072, 4096|9216), (2304, 4096|6912) or (2048, 2048|6144);
- * NVFP4 at (2304, 6912) or (2048, 6144). Any other format (BF16, Q4) has none at any shape.
+ * Q8_G32_FP16 at (5120, 4096|17408), (2560, 4096|7680), (3072, 3072|4096|9216|12288), (2304, 4096|6912) or
+ * (2048, 2048|6144); NVFP4 at (3072, 3072|12288), (2304, 6912) or (2048, 6144). Any other format (BF16, Q4) has none at any shape.
  */
 [[nodiscard]] bool linear_dynamic_grouped_conv_add_supported(std::int32_t hidden, std::int32_t input_rows,
                                                              QType qtype) noexcept;
@@ -94,23 +92,23 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
  *
  * Math / indexing:
  *   H=5120 with C in {4096, 17408} (Qwen3.8-27B's DFlash2), H=2560 with C in {4096, 7680}
- *   (Qwen3.8-Flash-Next's), H=3072 with C in {4096, 9216} (Qwen3.5-122B-A10B's), H=2304 with C in
+ *   (Qwen3.8-Flash-Next's), H=3072 with C in {4096, 9216} (Qwen3.5-122B-A10B's) or
+ *   {3072, 12288} (Mistral 5 Nano's), H=2304 with C in
  *   {4096, 6912} (Inkling 2 Mini's) or H=2048 with C in {2048, 6144} (Qwen4-35B-A3B's), W=2..16, group width 16,
- *   G=H/16. For h=16*g+j:
+ *   G=H/16, taps=2, or 4 at H=3072. For h=16*g+j:
  *
  *     z[h,i,b] = sum_c projection_weight[h,c] * x[c,i,b]
  *
- *     residual[h,i,b] +=
- *         (base_kernel[h,0,1] + finish_delta[g,0,i,b]) * z[h,i,b]
- *       + I(i>0) * (base_kernel[h,1,1] + finish_delta[g,1,i,b]) * z[h,i-1,b].
+ *     residual[h,i,b] += sum_{t<taps, t<=i} (base_kernel[h,t,1] + finish_delta[g,t,i,b]) * z[h,i-t,b].
  *
  * Logical shapes / supported domain:
  *   x is contiguous BF16 [C,W,B]; projection_weight is Q8_G32_FP16 RowSplit [H,C] with
- *   unpadded C, or at (H, C) = (2304, 6912) or (2048, 6144) NVFP4 in block_scale_k16_m128x4 (Inkling 2 Mini's and
- *   Qwen4-35B-A3B's drafters' MLP down: the NVFP4 linear's A16 route projects, then the same finish); base_kernel is contiguous BF16 [H,2,2] with axes [channel,tap,side];
- *   finish_delta is contiguous BF16 [G,2,W,B]; and residual is contiguous BF16 [H,W,B].
- *   W is in [2,16] and B in [1,8]. Position zero has no previous-tap contribution: the Op never
- * reads another request or an earlier round.
+ *   unpadded C, or at (H, C) = (2304, 6912), (2048, 6144), (3072, 3072) or (3072, 12288) NVFP4 in
+ *   block_scale_k16_m128x4 (Inkling 2 Mini's and Qwen4-35B-A3B's drafters' MLP down, Mistral 5 Nano's attention
+ *   output and MLP down: the NVFP4 linear's A16 route projects, then the same finish); base_kernel is contiguous
+ *   BF16 [H,taps,2] with axes [channel,tap,side]; finish_delta is contiguous BF16 [G,taps,W,B]; and residual is
+ *   contiguous BF16 [H,W,B]. W is in [2,16] and B in [1,8]. A position before the block contributes nothing: the
+ *   Op never reads another request or an earlier round.
  *
  * Numeric:
  *   The oracle decodes each signed Q8 value with its stored FP16 group scale (an NVFP4 value: its E2M1 code

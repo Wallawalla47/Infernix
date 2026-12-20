@@ -23,6 +23,10 @@ extern const Nvfp4LinearShape kNvfp4N3072K4096;
 extern const Nvfp4LinearShape kNvfp4N4096K3072;
 extern const Nvfp4LinearShape kNvfp4N768K3072;
 extern const Nvfp4LinearShape kNvfp4N3072K768;
+extern const Nvfp4LinearShape kNvfp4N3072K3072;
+extern const Nvfp4LinearShape kNvfp4N24576K3072;
+extern const Nvfp4LinearShape kNvfp4N3072K12288;
+extern const Nvfp4LinearShape kNvfp4N3072K15360;
 
 extern const Nvfp4LinearShape kNvfp4N14336K5120;
 extern const Nvfp4LinearShape kNvfp4N16384K5120;

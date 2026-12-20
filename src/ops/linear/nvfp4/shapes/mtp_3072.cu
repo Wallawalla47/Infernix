@@ -32,5 +32,10 @@ const Nvfp4LinearShape kNvfp4N3072K4096 = projection<3072, 4096>;
 const Nvfp4LinearShape kNvfp4N4096K3072 = projection<4096, 3072>;
 const Nvfp4LinearShape kNvfp4N768K3072  = projection<768, 3072>;
 const Nvfp4LinearShape kNvfp4N3072K768  = projection<3072, 768>;
+// The DFlash2 drafter's: attention output, MLP gate/up and down, feature projection.
+const Nvfp4LinearShape kNvfp4N3072K3072  = projection<3072, 3072>;
+const Nvfp4LinearShape kNvfp4N24576K3072 = projection<24576, 3072>;
+const Nvfp4LinearShape kNvfp4N3072K12288 = projection<3072, 12288>;
+const Nvfp4LinearShape kNvfp4N3072K15360 = projection<3072, 15360>;
 
 } // namespace infernix::ops::detail

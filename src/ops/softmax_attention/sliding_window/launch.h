@@ -13,7 +13,7 @@ enum class SlidingWindowAttentionRoute {
 
 struct SlidingWindowAttentionPlan {
     SlidingWindowAttentionRoute route;
-    // The registered head profiles: 32 query / 8 KV heads (T 1..16) and 16 / 2 (T 1..8).
+    // The registered head profiles: 32 or 24 query / 8 KV heads (T 1..16) and 16 / 2 (T 1..8).
     std::int32_t query_heads;
     std::int32_t kv_heads;
     std::int32_t tokens;

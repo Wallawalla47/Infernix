@@ -422,6 +422,7 @@ struct TopParams {
 // boosts carry residuals the screen attenuates), from at least kTailResidualRows rows, else 0.
 constexpr int kTailResidualRows   = 8;
 constexpr float kTailResidualMax  = 4.0f;
+constexpr int kTailResidualBest   = 4; // the best logits left out of v, whatever ranks a call asks for
 constexpr int kNormalizerTerms    = 5; // tail partials, rescored exact, rescored screen, residual squares, rows
 
 template <class W>
@@ -458,10 +459,10 @@ __global__ void __launch_bounds__(kSelectThreads) screened_top_kernel(TopParams 
     }
     __syncthreads();
     if (warp == 0) {
-        // The ranks among the rescored rows: the larger BF16 logit, on ties the lower row. All four are
-        // taken whatever p.ranks, so the normalizer's residual rows (and with it every log-probability)
-        // do not depend on the ranks a call asks for.
-        for (int j = 0; j < kScreenedHeadMaxRanks; ++j) {
+        // The ranks among the rescored rows: the larger BF16 logit, on ties the lower row. The first four are
+        // taken whatever p.ranks and marked apart from later ones, so the normalizer's residual rows (and with
+        // it every log-probability) do not depend on the ranks a call asks for.
+        for (int j = 0; j < max(p.ranks, kTailResidualBest); ++j) {
             float v = negative_infinity();
             int row = INT_MAX, at = -1;
             for (int e = lane; e < n; e += 32) {
@@ -485,7 +486,7 @@ __global__ void __launch_bounds__(kSelectThreads) screened_top_kernel(TopParams 
             if (lane == 0) {
                 s.picked[j]       = at >= 0 ? row : 0;
                 s.picked_value[j] = v;
-                if (at >= 0) { s.taken[at] = 1; }
+                if (at >= 0) { s.taken[at] = j < kTailResidualBest ? 1 : 2; }
             }
             __syncwarp();
         }
@@ -512,7 +513,7 @@ __global__ void __launch_bounds__(kSelectThreads) screened_top_kernel(TopParams 
     for (int e = tid; e < n; e += kSelectThreads) {
         terms[1] += expf(s.rounded[e] - top);
         terms[2] += expf(s.select.screen[e] - top);
-        if (!s.taken[e]) {
+        if (s.taken[e] != 1) {
             const float residual = s.rounded[e] - s.select.screen[e];
             terms[3] += residual * residual;
             terms[4] += 1.0f;
@@ -733,7 +734,7 @@ void screened_head_top(const Tensor& x, const Weight& head, const Weight& screen
     require(ranks >= 1 && ranks <= kScreenedHeadMaxRanks && rows.data != nullptr && rows.dtype == DType::I32 &&
                 rows.is_contiguous() && rows.ne[1] == T && logprobs.data != nullptr && logprobs.dtype == DType::FP32 &&
                 logprobs.is_contiguous() && logprobs.ne[0] == ranks && logprobs.ne[1] == T,
-            "rows and logprobs must be contiguous I32 / FP32 [ranks, T] with ranks in [1, 4]");
+            "rows and logprobs must be contiguous I32 / FP32 [ranks, T] with ranks in [1, 32]");
     require(ranks <= policy.rescored, "the policy must rescore at least the ranks");
     const bool mapped = row_ids.data != nullptr;
     require(mapped == (tokens.data != nullptr), "row_ids and tokens are both given or both empty");

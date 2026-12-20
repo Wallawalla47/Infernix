@@ -28,8 +28,8 @@ enum class SlidingWindowMask : std::uint8_t {
 /**
  * Sliding-window grouped-query attention of a block of query rows over a cyclic context.
  *
- * The registered profiles are D=128, Hq=32, Hkv=8 (group 4), window/cyclic capacity 2048, 4096
- * or 8192, scale=1/sqrt(128), T=1..16, and B=1..8. q/out are contiguous BF16 [128,32,T,B],
+ * The registered profiles are D=128, Hq=32 or 24, Hkv=8 (or 16 / 2, T=1..8), window/cyclic capacity 2048, 4096,
+ * 8192 or 16384, scale=1/sqrt(128), T=1..16, and B=1..8. q/out are contiguous BF16 [128,32,T,B],
  * query_k/query_v are contiguous BF16 [128,8,T,B], positions is contiguous device I32 [T,B], and
  * valid_columns and lanes are contiguous device I32 [B]. Row b has V=valid_columns[b] live query
  * columns, positions[i,b]=L+i for i<V, and lanes[b] selects its cyclic-cache lane. Columns i>=V
@@ -42,7 +42,7 @@ enum class SlidingWindowMask : std::uint8_t {
  * exactly when abs(p_j-p_i)<window. Thus distance window-1 is included and distance window is
  * excluded. Under SlidingWindowMask::Symmetric every live query also sees every live temporary
  * query row in its batch row; under SlidingWindowMask::Causal live query i sees the temporary rows
- * j<=i only. Query head h reads KV head floor(h/4).
+ * j<=i only. Query head h reads KV head floor(h/(Hq/Hkv)).
  *
  * The independent oracle evaluates the complete formula naively in FP64 from represented BF16
  * query/context K and BF16 query V / FP16 cached V, using a stable Softmax over exactly that

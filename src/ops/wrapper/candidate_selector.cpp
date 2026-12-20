@@ -17,16 +17,16 @@ namespace {
 constexpr std::int32_t kCandidates   = 16;
 constexpr std::int32_t kRank         = 256;
 // The registered vocabularies: Qwen3.8's 248,320 rows, Inkling 2's 200,058.
-bool registered_vocabulary(std::int32_t rows) { return rows == 248320 || rows == 200058; }
+bool registered_vocabulary(std::int32_t rows) { return rows == 248320 || rows == 200058 || rows == 262144; }
 
 bool aligned_to(const void* pointer, std::uintptr_t alignment) {
     return pointer != nullptr && (reinterpret_cast<std::uintptr_t>(pointer) & (alignment - 1)) == 0;
 }
 
 void require_tensor(const Tensor& tensor, DType dtype, std::int32_t d0, std::int32_t d1,
-                    std::int32_t d2, std::int32_t d3, const char* label) {
+                    std::int32_t d2, std::int32_t d3, const char* label, std::uintptr_t alignment = 16) {
     if (tensor.dtype != dtype || tensor.ne[0] != d0 || tensor.ne[1] != d1 || tensor.ne[2] != d2 ||
-        tensor.ne[3] != d3 || !tensor.is_contiguous() || !aligned_to(tensor.data, 16)) {
+        tensor.ne[3] != d3 || !tensor.is_contiguous() || !aligned_to(tensor.data, alignment)) {
         throw std::invalid_argument(std::string("candidate_selector_path: invalid ") + label);
     }
 }
@@ -323,7 +323,8 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
     require_tensor(candidate_ids, DType::I32, kCandidates, kSteps, batch_size, 1, "candidate_ids");
     require_tensor(unary_scores, DType::FP32, kCandidates, kSteps, batch_size, 1, "unary_scores");
     require_tensor(projected_hidden, DType::BF16, kRank, kSteps, batch_size, 1, "projected_hidden");
-    require_tensor(anchors, DType::I32, batch_size, 1, 1, 1, "anchors");
+    // The walk reads and writes a row's words one at a time: they may be packed beside others.
+    require_tensor(anchors, DType::I32, batch_size, 1, 1, 1, "anchors", alignof(std::int32_t));
     if (!registered_vocabulary(predecessor_codebook.ne[1])) {
         throw std::invalid_argument("candidate_selector: the codebooks' vocabulary is not registered");
     }
@@ -331,8 +332,8 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
                    "predecessor_codebook");
     require_tensor(successor_codebook, DType::BF16, kRank, predecessor_codebook.ne[1], 1, 1,
                    "successor_codebook");
-    require_tensor(base_positions, DType::I32, batch_size, 1, 1, 1, "base_positions");
-    require_tensor(drafts, DType::I32, kSteps, batch_size, 1, 1, "drafts");
+    require_tensor(base_positions, DType::I32, batch_size, 1, 1, 1, "base_positions", alignof(std::int32_t));
+    require_tensor(drafts, DType::I32, kSteps, batch_size, 1, 1, "drafts", alignof(std::int32_t));
     require_tensor(proposal_q, DType::FP32, kCandidates, kSteps, batch_size, 1, "proposal_q");
     if (!aligned_to(configs, alignof(SamplingConfig))) {
         throw std::invalid_argument("candidate_selector_path: invalid configs");

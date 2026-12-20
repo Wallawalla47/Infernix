@@ -23,11 +23,11 @@ using namespace infernix::test;
 
 namespace {
 
-// The drafter geometry under test (run_geometry): hidden width H, G = H / 16 groups, 4 G rows.
+// The drafter geometry under test (run_geometry): hidden width H, G = H / 16 groups, 2 x taps x G rows.
 std::int32_t g_hidden = 0;
 constexpr std::int32_t kMaximumWidth    = 16;
 std::int32_t g_groups = 0;
-constexpr std::int32_t kTaps            = 2;
+std::int32_t g_taps = 2;
 constexpr std::int32_t kSides           = 2;
 std::int32_t g_rows = 0;
 constexpr std::int32_t kMaximumBatch    = 8;
@@ -83,16 +83,16 @@ std::vector<std::uint16_t> make_norm_weight() {
 }
 
 std::vector<std::uint16_t> make_base_kernel() {
-    std::vector<std::uint16_t> result(static_cast<std::size_t>(g_hidden) * kTaps * kSides);
+    std::vector<std::uint16_t> result(static_cast<std::size_t>(g_hidden) * g_taps * kSides);
     for (std::int32_t side = 0; side < kSides; ++side) {
-        for (std::int32_t tap = 0; tap < kTaps; ++tap) {
+        for (std::int32_t tap = 0; tap < g_taps; ++tap) {
             for (std::int32_t hidden = 0; hidden < g_hidden; ++hidden) {
                 const float center =
                     side == 0 ? (tap == 0 ? 0.75F : -0.125F) : (tap == 0 ? 0.625F : 0.1875F);
                 const float perturbation =
-                    signed_pattern(static_cast<std::uint32_t>((side * 2 + tap) * g_hidden + hidden),
+                    signed_pattern(static_cast<std::uint32_t>((side * g_taps + tap) * g_hidden + hidden),
                                    211U, 1.0F / 8192.0F);
-                result[static_cast<std::size_t>(side * 2 + tap) * g_hidden + hidden] =
+                result[static_cast<std::size_t>(side * g_taps + tap) * g_hidden + hidden] =
                     f32_to_bf16(center + perturbation);
             }
         }
@@ -175,29 +175,24 @@ Reference compute_reference(const std::vector<std::uint16_t>& residual,
 
     Reference result;
     result.prepared.resize(static_cast<std::size_t>(g_hidden) * kMaximumTokens);
-    result.finish_delta.resize(static_cast<std::size_t>(g_groups) * kTaps * kMaximumTokens);
+    result.finish_delta.resize(static_cast<std::size_t>(g_groups) * g_taps * kMaximumTokens);
     for (std::int32_t token = 0; token < kMaximumTokens; ++token) {
         const std::int32_t position       = token % kMaximumWidth;
         const std::size_t normalized_base = static_cast<std::size_t>(token) * g_hidden;
         for (std::int32_t group = 0; group < g_groups; ++group) {
-            const double input_delta0 =
-                coefficients[static_cast<std::size_t>(token) * g_rows + group];
-            const double input_delta1 =
-                coefficients[static_cast<std::size_t>(token) * g_rows + g_groups + group];
-            for (std::int32_t tap = 0; tap < kTaps; ++tap) {
-                const std::int32_t row = (2 + tap) * g_groups + group;
-                result.finish_delta[(static_cast<std::size_t>(token) * kTaps + tap) * g_groups +
+            for (std::int32_t tap = 0; tap < g_taps; ++tap) {
+                const std::int32_t row = (g_taps + tap) * g_groups + group;
+                result.finish_delta[(static_cast<std::size_t>(token) * g_taps + tap) * g_groups +
                                     group] =
                     coefficients[static_cast<std::size_t>(token) * g_rows + row];
             }
             for (std::int32_t channel = 0; channel < 16; ++channel) {
                 const std::int32_t hidden = group * 16 + channel;
-                const double base0        = bf16_to_f32(base_kernel[hidden]);
-                const double base1        = bf16_to_f32(base_kernel[g_hidden + hidden]);
-                double value = (base0 + input_delta0) * normalized[normalized_base + hidden];
-                if (position > 0) {
-                    value +=
-                        (base1 + input_delta1) * normalized[normalized_base - g_hidden + hidden];
+                double value              = 0.0;
+                for (std::int32_t tap = 0; tap < g_taps && tap <= position; ++tap) {
+                    value += (bf16_to_f32(base_kernel[static_cast<std::size_t>(tap) * g_hidden + hidden]) +
+                              coefficients[static_cast<std::size_t>(token) * g_rows + tap * g_groups + group]) *
+                             normalized[normalized_base - static_cast<std::size_t>(tap) * g_hidden + hidden];
                 }
                 result.prepared[normalized_base + hidden] = value;
             }
@@ -219,22 +214,23 @@ void set_reference_width(Reference& reference, const std::vector<std::uint16_t>&
     for (int token = 0; token < kMaximumTokens; ++token) {
         for (int h = 0; h < g_hidden; ++h) {
             const int group = h / 16;
-            const double d0 = reference.coefficients[token * g_rows + group];
-            const double d1 = reference.coefficients[token * g_rows + g_groups + group];
             const std::size_t offset = static_cast<std::size_t>(token) * g_hidden + h;
-            double value             = (bf16_to_f32(base[h]) + d0) * reference.normalized[offset];
-            if (token % width > 0)
-                value +=
-                    (bf16_to_f32(base[g_hidden + h]) + d1) * reference.normalized[offset - g_hidden];
+            double value             = 0.0;
+            for (int tap = 0; tap < g_taps && tap <= token % width; ++tap) {
+                value += (bf16_to_f32(base[static_cast<std::size_t>(tap) * g_hidden + h]) +
+                          reference.coefficients[token * g_rows + tap * g_groups + group]) *
+                         reference.normalized[offset - static_cast<std::size_t>(tap) * g_hidden];
+            }
             reference.prepared[offset] = value;
         }
     }
 }
 
-int run_geometry(std::int32_t hidden) {
+int run_geometry(std::int32_t hidden, std::int32_t taps = 2) {
+    g_taps   = taps;
     g_hidden = hidden;
     g_groups = hidden / 16;
-    g_rows   = 4 * g_groups;
+    g_rows   = 2 * taps * g_groups;
     const auto residual_host = make_residual(), norm_host = make_norm_weight(),
                base_host = make_base_kernel();
     direct_bf16_weight::DeviceWeight projection_weight(make_projection_weight());
@@ -244,8 +240,10 @@ int run_geometry(std::int32_t hidden) {
                  base_device = to_device(base_host);
     using ops::detail::DynamicConvPrepareChoice;
     // The Op on its plan's route, then the fused and split routes forced at the same shape: either may serve any call.
-    constexpr std::array<DynamicConvPrepareChoice, 3> kChoices{
+    // Four taps have the fused kernel only.
+    constexpr std::array<DynamicConvPrepareChoice, 3> kAll{
         DynamicConvPrepareChoice::Plan, DynamicConvPrepareChoice::Fused, DynamicConvPrepareChoice::Split};
+    const std::span<const DynamicConvPrepareChoice> kChoices = std::span(kAll).first(taps == 2 ? 3 : 2);
     const auto capacity_of = [&](DynamicConvPrepareChoice choice, int min_width, int max_width, int min_batch,
                                  int max_batch) {
         return choice == DynamicConvPrepareChoice::Plan
@@ -261,18 +259,18 @@ int run_geometry(std::int32_t hidden) {
     cudaStream_t stream = nullptr;
     cuda_check(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking), "create stream");
     Tensor norm(norm_device.p, DType::BF16, {g_hidden});
-    Tensor base(base_device.p, DType::BF16, {g_hidden, kTaps, kSides});
+    Tensor base(base_device.p, DType::BF16, {g_hidden, g_taps, kSides});
     const Weight weight = projection_weight.view();
     int failures        = 0;
     for (int width = 2; width <= 16; ++width) {
         set_reference_width(reference, base_host, width);
         for (int batch = 1; batch <= 8; ++batch) {
             const std::size_t pe = static_cast<std::size_t>(g_hidden) * width * batch;
-            const std::size_t fe = static_cast<std::size_t>(g_groups) * 2 * width * batch;
+            const std::size_t fe = static_cast<std::size_t>(g_groups) * g_taps * width * batch;
             GuardedDeviceBuffer pd(pe * sizeof(std::uint16_t)), fd(fe * sizeof(std::uint16_t));
             Tensor residual(residual_device.p, DType::BF16, {g_hidden, width, batch});
             Tensor prepared(pd.data(), DType::BF16, {g_hidden, width, batch});
-            Tensor finish(fd.data(), DType::BF16, {g_groups, kTaps, width, batch});
+            Tensor finish(fd.data(), DType::BF16, {g_groups, g_taps, width, batch});
             const bool graph_case = (width == 3 && batch == 3) || (width == 7 && batch == 7) ||
                                     (width == 14 && batch == 7) || (width == 16 && batch == 8);
             for (const auto choice : kChoices)
@@ -304,6 +302,7 @@ int run_geometry(std::int32_t hidden) {
                     launch();
                 cuda_synchronize();
                 const std::string label = "dynamic conv prepare H=" + std::to_string(g_hidden) +
+                                          " taps=" + std::to_string(g_taps) +
                                           " W=" + std::to_string(width) +
                                           " B=" + std::to_string(batch) +
                                           " route=" + (choice == DynamicConvPrepareChoice::Plan    ? "plan"
@@ -347,8 +346,10 @@ INFERNIX_OP_TEST(dynamic_grouped_conv_prepare) {
             return 77;
         }
         // Qwen3.8-27B's drafter, Qwen3.8-Flash-Next's, Qwen3.5-122B-A10B's, Inkling 2 Mini's and Qwen4-35B-A3B's.
-        const int failures = run_geometry(5120) + run_geometry(2560) + run_geometry(3072) + run_geometry(2304) +
-                             run_geometry(2048);
+        // --mistral5: Mistral 5 Nano's four taps alone.
+        const bool nano    = argc == 2 && std::string(argv[1]) == "--mistral5";
+        const int failures = nano ? run_geometry(3072, 4) : run_geometry(5120) + run_geometry(2560) + run_geometry(3072) + run_geometry(2304) +
+                             run_geometry(2048) + run_geometry(3072, 4); // the last: Mistral 5 Nano's
         std::cout << (failures == 0 ? "OK" : "FAIL") << " rmsnorm_dynamic_grouped_conv_prepare\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

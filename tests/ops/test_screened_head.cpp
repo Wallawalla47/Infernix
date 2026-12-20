@@ -791,6 +791,49 @@ void top_case(std::uint64_t seed) {
     check(narrow.worst_difference <= 4.0 * std::ldexp(1.0, -23), "top form: margin 0 returns exact rank differences");
     check(narrow.unexplained == 0 && capped.unexplained == 0,
           "top form: the radix selections keep every admitted exact top row among the ranks");
+    // A block drafter's candidates: a longer list is ordered by the exact logits, each row at its exact distance from
+    // the best, and no rank is worse than the four-rank call's (which rescores fewer rows where the margin holds fewer
+    // than the ranks). An exact top row left out is one the selection excludes.
+    for (const std::int32_t ranks : {16, 32}) {
+        for (const auto* xbits : {&columns, &flat}) {
+            const int slot = xbits == &columns ? 0 : 16;
+            DeviceArray<std::uint16_t> dx(*xbits);
+            const Tensor x(dx.p, DType::BF16, {K, 16});
+            const auto exact = exact_logits(x, &head, nullptr, R);
+            std::vector<std::int32_t> rows4, rows, unused, one;
+            std::vector<float> lp4, lp, lp1;
+            run(x, 4, false, policy, rows4, lp4, unused);
+            run(x, ranks, false, policy, rows, lp, unused);
+            run(Tensor(dx.p, DType::BF16, {K, 1}), ranks, false, policy, one, lp1, unused);
+            int unexplained = 0, missing = 0, unordered = 0, distances = 0, worse = 0;
+            for (std::int32_t t = 0; t < 16; ++t) {
+                const auto* got = rows.data() + static_cast<std::size_t>(t) * ranks;
+                const auto* gl  = lp.data() + static_cast<std::size_t>(t) * ranks;
+                const auto at = [&](int row) { return static_cast<double>(bf16_round(exact[static_cast<std::size_t>(t) * R + row])); };
+                for (int j = 0; j < 4; ++j) { worse += at(got[j]) < at(rows4[t * 4 + j]); }
+                const double scale = std::max({1.0, std::fabs(at(got[0]) - gl[0]), std::fabs(static_cast<double>(gl[ranks - 1]))});
+                for (int j = 1; j < ranks; ++j) {
+                    const double a = at(got[j - 1]), b = at(got[j]);
+                    unordered += !(a > b || (a == b && got[j - 1] < got[j]));
+                    distances += std::fabs((static_cast<double>(gl[j]) - gl[0]) - (b - at(got[0]))) > 4.0 * std::ldexp(1.0, -23) * scale;
+                }
+                for (const int row : top_rows(exact, R, t, R, ranks)) {
+                    if (std::find(got, got + ranks, row) != got + ranks) { continue; }
+                    ++missing;
+                    unexplained += !selection_excludes(oracle(*xbits, slot, t), row, grid, policy);
+                }
+            }
+            std::cout << "top form, " << ranks << " ranks" << (slot ? ", flat" : "") << ": " << missing << " of " << 16 * ranks
+                      << " exact top rows left out, " << unexplained << " not explained; " << unordered << " out of order, "
+                      << distances << " distances off, " << worse << " worse than four ranks\n";
+            check(unordered == 0, "top form: a longer list is in exact order");
+            check(distances == 0, "top form: a longer list's differences are the exact BF16 differences");
+            check(worse == 0, "top form: a longer list's first ranks are no worse than a short one's");
+            check(unexplained == 0, "top form: the selection explains every exact row left out of a longer list");
+            check(std::equal(one.begin(), one.end(), rows.begin()) && std::memcmp(lp1.data(), lp.data(), ranks * 4) == 0,
+                  "top form: a longer list does not depend on the call's width");
+        }
+    }
     // Column invariance, determinism and graph replay of the 8-column top form.
     {
         DeviceArray<std::uint16_t> dx(std::vector<std::uint16_t>(columns.begin(), columns.begin() + static_cast<std::ptrdiff_t>(K) * 8));
@@ -945,9 +988,15 @@ INFERNIX_OP_TEST(screened_head) {
         return 77;
     }
     try {
-        width_cases(2560, 0);
-        width_cases(2048, 1000);
-        width_cases(3072, 2000);
+        if (argc == 2 && std::string(argv[1]) == "--mistral5") { // the drafter's head at Nano's width alone
+            K      = 3072;
+            Groups = K / 64;
+            top_case(2101);
+        } else {
+            width_cases(2560, 0);
+            width_cases(2048, 1000);
+            width_cases(3072, 2000);
+        }
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";
         return 1;

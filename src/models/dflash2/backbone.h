@@ -1,7 +1,7 @@
 #pragma once
 
 // The DFlash2 drafter's backbone (docs/maintainer/dflash.md), one implementation for every family that binds a DFlash2
-// drafter (Qwen3.5, Qwen4, Inkling 2): its operands, the context materializer (committed target features through the
+// drafter (Qwen3.5, Qwen4, Inkling 2, Mistral 5): its operands, the context materializer (committed target features through the
 // feature projection and norm into every layer's context ring) and the block's layer stack (per layer: the dynamic
 // grouped convolution's prepare, Q/K/V, Q/K norm and RoPE, sliding-window attention over the ring and the block, the
 // output projection with the convolution's finish, then the MLP the same way) to the mask columns' final hidden, with
@@ -27,8 +27,8 @@
 
 namespace infernix::models::dflash2 {
 
-// One layer's operands (Q8_G32_FP16 RowSplit projections, which each family's binder checks, but an MLP may be NVFP4;
-// the convolutions' kernel projections BF16).
+// One layer's operands (Q8_G32_FP16 RowSplit projections, which each family's binder checks, but an MLP and, at Mistral
+// 5's shapes, the attention output may be NVFP4; the convolutions' kernel projections BF16).
 struct LayerOperands {
     Tensor input_norm, post_attention_norm;      // BF16 [H]
     Weight query_key_value;                      // [q + kv + kv, H] (ops::attn_input_proj's parent)
@@ -40,6 +40,7 @@ struct LayerOperands {
     Weight down;                                 // [H, I]
     Tensor attention_base, mlp_base;             // BF16 [H, taps, sides]
     Weight attention_projection, mlp_projection; // BF16 [2 * taps * H / group, H]
+    bool rotate = true; // false: no RoPE on this layer's queries and keys, the context's included
 };
 
 struct Operands {
@@ -60,13 +61,17 @@ enum class Nvfp4GateUp : std::uint8_t { FusedSwiGlu, LinearThenSwiGlu };
 // The drafter's fixed geometry, from its family's configuration.
 struct Geometry {
     std::int32_t hidden = 0, heads = 0, kv_heads = 0, head_dim = 0, intermediate = 0, conv_group = 0;
-    std::uint32_t window = 0;
+    std::uint32_t window = 0; // the widest layer's: a layer's own window is its ring's capacity
+    std::int32_t conv_taps = 2;
     float rms_norm_eps = 0.0F, rope_theta = 0.0F;
     std::int32_t mask_token_id = 0;
     // The block's rows see one another (incoai's drafter) or row i sees rows 0..i (RadixArk's causal drafter); the
     // context is visible to every row either way.
     ops::SlidingWindowMask mask = ops::SlidingWindowMask::Symmetric;
     Nvfp4GateUp nvfp4_gate_up   = Nvfp4GateUp::FusedSwiGlu;
+    bool q8_mlp                 = true; // false: the family's MLP is NVFP4 alone, and the Q8 Ops lack its shapes
+    // The stored forms of the feature and attention output projections, which size their scratch.
+    QType feature_format = QType::Q8_G32_FP16, output_format = QType::Q8_G32_FP16;
 };
 
 // Committed target features into the ring: `features` BF16 [F, width * rows] (row r's columns at r * width) through the
@@ -82,12 +87,13 @@ void materialize(const Operands& operands, const Geometry& geometry, const Tenso
 // updated in place, `positions` I32 [W, B], `valid` I32 [B] each row's live columns, `slots` I32 [B] its ring lane.
 // Returns the final norm of the mask columns (1 .. W - 1 of each row), BF16 [H, (W - 1) * B] allocated from `work`
 // after the layers' scoped scratch (branch_bytes sizes those). `envelope` bounds every position the attention sees
-// (its maximum within block_terms' `max_context`).
+// (its maximum within block_terms' `max_context`). `origin`: I32 [W, B] zeros, the positions an unrotated layer's Q/K
+// norm reads (a rotation by 0); only a drafter that has such a layer passes it.
 [[nodiscard]] Tensor block(const Operands& operands, const Geometry& geometry, Tensor& residual,
                            const Tensor& positions, const Tensor& valid, const Tensor& slots,
                            std::span<const CyclicKVCacheLayerView> ring,
                            ops::SlidingWindowAttentionExecutionEnvelope envelope, WorkspaceArena& work,
-                           cudaStream_t stream);
+                           cudaStream_t stream, const Tensor& origin = {});
 
 // Workspace of materialize over `columns` columns of `rows` rows (features of `feature_width` = taps * H): the projected
 // and normalized context and the projection's and materializer's scratch.

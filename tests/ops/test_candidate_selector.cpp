@@ -692,9 +692,10 @@ int zero_mass_interior() {
             }
         }
         const std::vector<std::uint16_t> hidden(static_cast<std::size_t>(kRank) * steps, 0);
-        const std::vector<std::int32_t> anchors{0}, positions{512};
+        // A row's words packed beside others (extent, position, anchor), and its drafts behind an anchor.
+        const std::vector<std::int32_t> words{-1, 512, 0};
         DeviceBuffer ids_d = to_device(ids), unary_d = to_device(unary), hidden_d = to_device(hidden);
-        DeviceBuffer anchor_d = to_device(anchors), position_d = to_device(positions);
+        DeviceBuffer words_d = to_device(words);
         DeviceBuffer predecessor_d(static_cast<std::size_t>(kRank) * g_codebook_rows * sizeof(std::uint16_t));
         DeviceBuffer successor_d(static_cast<std::size_t>(kRank) * g_codebook_rows * sizeof(std::uint16_t));
         predecessor_d.fill();
@@ -704,7 +705,8 @@ int zero_mass_interior() {
             config[0].temperature = 1.0F;
             config[0].seed        = kSeeds[s];
             DeviceBuffer config_d = to_device(config);
-            GuardedDeviceBuffer drafts_d(static_cast<std::size_t>(steps) * sizeof(std::int32_t));
+            GuardedDeviceBuffer drafts_d(static_cast<std::size_t>(steps + 1) * sizeof(std::int32_t));
+            drafts_d.fill(0xff);
             GuardedDeviceBuffer q_d(static_cast<std::size_t>(steps) * kCandidates * sizeof(float));
             GuardedDeviceBuffer confidence_d(static_cast<std::size_t>(steps) * sizeof(float));
             const auto capacity = ops::candidate_selector_path_workspace_capacity_bytes(steps, steps, 1, 1);
@@ -713,18 +715,23 @@ int zero_mass_interior() {
             Tensor id_t(ids_d.p, DType::I32, {kCandidates, steps, 1});
             Tensor unary_t(unary_d.p, DType::FP32, {kCandidates, steps, 1});
             Tensor hidden_t(hidden_d.p, DType::BF16, {kRank, steps, 1});
-            Tensor anchor_t(anchor_d.p, DType::I32, {1});
-            Tensor position_t(position_d.p, DType::I32, {1});
+            Tensor anchor_t(static_cast<std::int32_t*>(words_d.p) + 2, DType::I32, {1});
+            Tensor position_t(static_cast<std::int32_t*>(words_d.p) + 1, DType::I32, {1});
             Tensor predecessor(predecessor_d.p, DType::BF16, {kRank, g_codebook_rows});
             Tensor successor(successor_d.p, DType::BF16, {kRank, g_codebook_rows});
-            Tensor drafts(drafts_d.data(), DType::I32, {steps, 1});
+            Tensor drafts(static_cast<std::int32_t*>(static_cast<void*>(drafts_d.data())) + 1, DType::I32, {steps, 1});
             Tensor q(q_d.data(), DType::FP32, {kCandidates, steps, 1});
             Tensor confidence(confidence_d.data(), DType::FP32, {steps, 1});
             ops::candidate_selector_path(id_t, unary_t, hidden_t, anchor_t, predecessor, successor, position_t,
                                          static_cast<const ops::SamplingConfig*>(config_d.p), drafts, q, &confidence,
                                          workspace, nullptr, 0.0F);
             cuda_synchronize();
-            const auto drawn = from_device<std::int32_t>(drafts_d.data(), static_cast<std::size_t>(steps));
+            const auto written = from_device<std::int32_t>(drafts_d.data(), static_cast<std::size_t>(steps + 1));
+            const std::vector<std::int32_t> drawn(written.begin() + 1, written.end());
+            if (written[0] != -1) {
+                std::cerr << "zero-mass: the word before the drafts was written\n";
+                ++failures;
+            }
             const auto q_out = from_device<float>(q_d.data(), static_cast<std::size_t>(steps) * kCandidates);
             const std::int32_t first = drawn[0];
             const bool has_mass      = first >= 0 && first < kCandidates && q_out[static_cast<std::size_t>(first)] > 0.0F;
@@ -777,6 +784,9 @@ INFERNIX_OP_TEST(candidate_selector) {
             g_softcap       = 0.0F;
             kSteps          = 7;
             failures += run(); // the vocabulary alone
+            g_codebook_rows = 262144; // Mistral 5 Nano's
+            g_anchor_base   = 220000;
+            failures += run();
             g_codebook_rows = kCodebookRows;
             g_anchor_base   = 220000;
         }

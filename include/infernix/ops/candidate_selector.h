@@ -21,7 +21,7 @@ namespace infernix::ops {
  * For K in [1,15] and B in [1,8], the inputs are contiguous candidate_ids I32 [16,K,B],
  * unary_scores FP32 [16,K,B], projected_hidden BF16 [256,K,B], anchors I32 [B],
  * predecessor_codebook and successor_codebook BF16 [256,V] with V a registered vocabulary (Qwen3.8's
- * 248320, Inkling 2's 200058), base_positions I32 [B], and a device-resident SamplingConfig[B].
+ * 248320, Inkling 2's 200058, Mistral 5 Nano's 262144), base_positions I32 [B], and a device-resident SamplingConfig[B].
  * Candidate rank is the fastest axis. The 16 candidate ids in each row are distinct, and all
  * candidate and anchor token ids lie in [0,V) (Qwen3.8's public domain [0,248077)); the registered
  * vocabulary, artifact binding, and top-16 producer establish that trusted value contract.

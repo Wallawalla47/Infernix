@@ -91,7 +91,9 @@ void bf16_dynamic_grouped_conv_prepare_dispatch(DynamicConvPrepareChoice choice,
                                                 const Tensor& norm, float eps, const Tensor& base,
                                                 const Weight& weight, Tensor& prepared, Tensor& finish,
                                                 WorkspaceArena& workspace, cudaStream_t stream) {
-    execute(route_on(choice, residual.ne[0], residual.ne[1], residual.ne[2]), residual, norm, eps, base, weight,
-            prepared, finish, workspace, stream);
+    // Four taps have the fused kernel only: the split route's reduction knows two.
+    const auto route = base.ne[1] == 4 ? DynamicConvPrepareRoute{0, 0, 0, true}
+                                       : route_on(choice, residual.ne[0], residual.ne[1], residual.ne[2]);
+    execute(route, residual, norm, eps, base, weight, prepared, finish, workspace, stream);
 }
 } // namespace infernix::ops::detail

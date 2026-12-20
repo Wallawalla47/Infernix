@@ -16,7 +16,6 @@ namespace infernix::ops {
 namespace {
 
 constexpr std::int32_t kGroupWidth = 16;
-constexpr std::int32_t kTaps       = 2;
 constexpr std::int32_t kSides      = 2;
 constexpr const char* kPrepareOp   = "dynamic grouped conv prepare";
 constexpr const char* kAddOp       = "linear dynamic grouped conv add";
@@ -28,7 +27,15 @@ bool registered_hidden(std::int32_t hidden) {
     return hidden == 5120 || hidden == 2560 || hidden == 3072 || hidden == 2304 || hidden == 2048;
 }
 std::int32_t groups(std::int32_t hidden) { return hidden / kGroupWidth; }
-std::int32_t coefficient_rows(std::int32_t hidden) { return groups(hidden) * kTaps * kSides; }
+std::int32_t coefficient_rows(std::int32_t hidden, std::int32_t taps) { return groups(hidden) * taps * kSides; }
+
+// The base kernel's taps: two, or four at H 3072 (Mistral 5 Nano's drafter).
+std::int32_t require_taps(const Tensor& base, std::int32_t hidden, const char* op) {
+    if (base.ne[1] != 2 && !(base.ne[1] == 4 && hidden == 3072)) {
+        throw std::invalid_argument(std::string(op) + ": two taps, or four at H 3072");
+    }
+    return base.ne[1];
+}
 
 bool aligned_to(const void* pointer, std::uintptr_t alignment) {
     return pointer != nullptr && (reinterpret_cast<std::uintptr_t>(pointer) & (alignment - 1)) == 0;
@@ -42,8 +49,8 @@ void require_tensor(const Tensor& tensor, DType dtype, std::int32_t d0, std::int
     }
 }
 
-void require_kernel_projection_weight(const Weight& weight, std::int32_t hidden) {
-    const std::int32_t rows = coefficient_rows(hidden);
+void require_kernel_projection_weight(const Weight& weight, std::int32_t hidden, std::int32_t taps) {
+    const std::int32_t rows = coefficient_rows(hidden, taps);
     const std::uint64_t payload_bytes =
         static_cast<std::uint64_t>(rows) * static_cast<std::uint64_t>(hidden) * sizeof(std::uint16_t);
     if (weight.qtype != QType::BF16 || weight.layout != QuantLayout::Contiguous ||
@@ -157,12 +164,13 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
     }
     require_tensor(residual, DType::BF16, hidden, width, batch_size, 1, kPrepareOp, "residual");
     require_tensor(norm_weight, DType::BF16, hidden, 1, 1, 1, kPrepareOp, "norm_weight");
-    require_tensor(base_kernel, DType::BF16, hidden, kTaps, kSides, 1, kPrepareOp, "base_kernel");
+    const std::int32_t taps = require_taps(base_kernel, hidden, kPrepareOp);
+    require_tensor(base_kernel, DType::BF16, hidden, taps, kSides, 1, kPrepareOp, "base_kernel");
     require_tensor(prepared, DType::BF16, hidden, width, batch_size, 1, kPrepareOp, "prepared");
-    require_tensor(finish_delta, DType::BF16, groups(hidden), kTaps, width, batch_size, kPrepareOp,
+    require_tensor(finish_delta, DType::BF16, groups(hidden), taps, width, batch_size, kPrepareOp,
                    "finish_delta");
-    require_kernel_projection_weight(kernel_projection_weight, hidden);
-    const std::size_t weight_bytes = static_cast<std::size_t>(coefficient_rows(hidden)) *
+    require_kernel_projection_weight(kernel_projection_weight, hidden, taps);
+    const std::size_t weight_bytes = static_cast<std::size_t>(coefficient_rows(hidden, taps)) *
                                      static_cast<std::size_t>(hidden) * sizeof(std::uint16_t);
     // A shape whose route takes no scratch has no live workspace, so the caller's arena may hold its tensors.
     const bool scratch = detail::bf16_dynamic_grouped_conv_prepare_workspace_capacity_bytes(
@@ -207,19 +215,21 @@ void linear_dynamic_grouped_conv_add(const Tensor& x, const Weight& projection_w
         throw std::invalid_argument("linear dynamic grouped conv add: W must be in [2,16]");
     if (!(hidden == 5120 && (input_rows == 4096 || input_rows == 17408)) &&
         !(hidden == 2560 && (input_rows == 4096 || input_rows == 7680)) &&
-        !(hidden == 3072 && (input_rows == 4096 || input_rows == 9216)) &&
+        !(hidden == 3072 &&
+          (input_rows == 4096 || input_rows == 9216 || input_rows == 3072 || input_rows == 12288)) &&
         !(hidden == 2304 && (input_rows == 4096 || input_rows == 6912)) &&
         !(hidden == 2048 && (input_rows == 2048 || input_rows == 6144))) {
         throw std::invalid_argument(
-            "linear dynamic grouped conv add: (H, C) must be (5120, 4096|17408), (2560, 4096|7680), (3072, 4096|9216), "
+            "linear dynamic grouped conv add: (H, C) must be (5120, 4096|17408), (2560, 4096|7680), (3072, 3072|4096|9216|12288), "
             "(2304, 4096|6912) or (2048, 2048|6144)");
     }
     if (batch_size < 1 || batch_size > 8) {
         throw std::invalid_argument("linear dynamic grouped conv add: B must be in [1,8]");
     }
     require_tensor(x, DType::BF16, input_rows, width, batch_size, 1, kAddOp, "x");
-    require_tensor(base_kernel, DType::BF16, hidden, kTaps, kSides, 1, kAddOp, "base_kernel");
-    require_tensor(finish_delta, DType::BF16, groups(hidden), kTaps, width, batch_size, kAddOp,
+    const std::int32_t taps = require_taps(base_kernel, hidden, kAddOp);
+    require_tensor(base_kernel, DType::BF16, hidden, taps, kSides, 1, kAddOp, "base_kernel");
+    require_tensor(finish_delta, DType::BF16, groups(hidden), taps, width, batch_size, kAddOp,
                    "finish_delta");
     require_tensor(residual, DType::BF16, hidden, width, batch_size, 1, kAddOp, "residual");
     require_finish_projection_weight(projection_weight, hidden, input_rows);

@@ -58,6 +58,8 @@ template <class Launch>
 void dispatch_heads(std::int32_t query_heads, std::int32_t kv_heads, std::int32_t tokens, Launch&& launch) {
     if (query_heads == ContextQueryHeads32x8::QHeads && kv_heads == ContextQueryHeads32x8::KVHeads) {
         dispatch_tokens<ContextQueryHeads32x8>(tokens, launch);
+    } else if (query_heads == ContextQueryHeads24x8::QHeads && kv_heads == ContextQueryHeads24x8::KVHeads) {
+        dispatch_tokens<ContextQueryHeads24x8>(tokens, launch);
     } else if (query_heads == ContextQueryHeads16x2::QHeads && kv_heads == ContextQueryHeads16x2::KVHeads) {
         dispatch_tokens<ContextQueryHeads16x2>(tokens, launch);
     } else {
@@ -68,7 +70,7 @@ void dispatch_heads(std::int32_t query_heads, std::int32_t kv_heads, std::int32_
 } // namespace
 
 std::int32_t sliding_window_attention_max_tokens(std::int32_t query_heads, std::int32_t kv_heads) {
-    if (query_heads == 32 && kv_heads == 8) { return 16; }
+    if ((query_heads == 32 || query_heads == 24) && kv_heads == 8) { return 16; }
     if (query_heads == 16 && kv_heads == 2) { return 8; }
     return 0;
 }
@@ -77,7 +79,7 @@ SlidingWindowAttentionPlan
 sliding_window_attention_resolve_plan(std::int32_t query_heads, std::int32_t kv_heads, std::uint32_t window,
                                       SlidingWindowMask mask, std::int32_t tokens, std::int32_t batch,
                                       SlidingWindowAttentionExecutionEnvelope envelope) {
-    if (window != 2048 && window != 4096 && window != 8192) {
+    if (window != 2048 && window != 4096 && window != 8192 && window != 16384) {
         throw std::invalid_argument("sliding_window_attention plan: unsupported window");
     }
     const std::int32_t max_tokens = sliding_window_attention_max_tokens(query_heads, kv_heads);
@@ -150,7 +152,7 @@ void sliding_window_attention_launch(const Tensor& q, const Tensor& query_k, con
                                      Tensor& partial_m, Tensor& partial_l, Tensor& out,
                                      cudaStream_t stream) {
     const bool direct = plan.route == SlidingWindowAttentionRoute::Direct;
-    if ((plan.window != 2048 && plan.window != 4096 && plan.window != 8192) ||
+    if ((plan.window != 2048 && plan.window != 4096 && plan.window != 8192 && plan.window != 16384) ||
         context.capacity != static_cast<std::uint32_t>(plan.window) ||
         plan.key_block != 32 || plan.reduce_warps != (plan.window == 2048 ? 4 : 1) ||
         plan.split_capacity < 1 || plan.split_capacity > kSlidingWindowMaxSplits ||
