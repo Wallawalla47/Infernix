@@ -287,6 +287,31 @@ void speculative_sample_sparse_drafts(const Tensor& rows, const Tensor& logprobs
                                       cudaStream_t stream);
 
 /**
+ * Op: speculative_couple_sparse_drafts
+ *
+ * Algorithm:
+ *   speculative_couple_drafts over a draft head's n best rows alone, for a head that yields no logits (a
+ *   screened one). Column t drafts, over its ranks j < n, the first one maximizing
+ *     (logprobs[j,t] - logprobs[0,t]) / configs[t].temperature + g(configs[t].seed, positions[t] + offset, id_j),
+ *   g the full-vocabulary draw's Gumbel noise (sampling.h) and id_j the rank's token id: the noise the target's own
+ *   draw gives that token at produced position positions[t] + offset. A column with temperature<=0 drafts rank 0. No
+ *   other field of configs is read. The caller verifies the drafts by equality with the target's draws, so the
+ *   temperature here only changes how often they agree.
+ *
+ * Logical shapes:
+ *   rows I32 [n,T] and logprobs FP32 [n,T]: column t's n best rows and their log-probabilities in descending order,
+ *   the first finite; n in [1,16], T in [1,8]. token_ids, when non-null, is a device I32 table mapping a row to its
+ *   token id. configs is a device-resident SamplingConfig[T]; positions is I32 [T]. Outputs: drafts I32 [T], token
+ *   ids; confidence FP32 [T] when non-empty, the drafted rank's log-probability. Inputs and outputs do not overlap.
+ *
+ * Workspace:
+ *   None.
+ */
+void speculative_couple_sparse_drafts(const Tensor& rows, const Tensor& logprobs, const std::int32_t* token_ids,
+                                      const SamplingConfig* configs, const Tensor& positions, std::int32_t offset,
+                                      Tensor& drafts, Tensor& confidence, cudaStream_t stream);
+
+/**
  * Op: speculative_couple_drafts
  *
  * Algorithm:

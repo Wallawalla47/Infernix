@@ -238,6 +238,24 @@ void speculative_sample_sparse_drafts(const Tensor& rows, const Tensor& logprobs
                                                     candidate_ids, proposal_q, confidence, stream);
 }
 
+void speculative_couple_sparse_drafts(const Tensor& rows, const Tensor& logprobs, const std::int32_t* token_ids,
+                                      const SamplingConfig* configs, const Tensor& positions, std::int32_t offset,
+                                      Tensor& drafts, Tensor& confidence, cudaStream_t stream) {
+    constexpr const char* op   = "speculative_couple_sparse_drafts";
+    const std::int32_t count   = rows.ne[0];
+    const std::int32_t columns = rows.ne[1];
+    if (count < 1 || count > kSparseCandidates || columns < 1 || columns > kSparseMaxBatch || configs == nullptr) {
+        throw std::invalid_argument("speculative_couple_sparse_drafts: rows must be [1..16, 1..8], configs non-null");
+    }
+    require_matrix(rows, DType::I32, count, columns, op, "rows");
+    require_matrix(logprobs, DType::FP32, count, columns, op, "logprobs");
+    require_vector(positions, DType::I32, columns, op, "positions");
+    require_vector(drafts, DType::I32, columns, op, "drafts");
+    if (confidence.data != nullptr) { require_vector(confidence, DType::FP32, columns, op, "confidence"); }
+    detail::speculative_couple_sparse_drafts_launch(rows, logprobs, token_ids, configs, positions, offset, drafts,
+                                                    confidence, stream);
+}
+
 std::size_t speculative_couple_drafts_workspace_bytes(std::int32_t valid_rows, std::int32_t columns) {
     if (valid_rows <= kSamplerTileItems || columns < 1) {
         throw std::invalid_argument("speculative_couple_drafts: more than 256 valid rows and T >= 1 required");

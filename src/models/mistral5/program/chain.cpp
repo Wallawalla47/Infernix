@@ -153,7 +153,8 @@ int Program::propose(const SparseMqaCall& target, bool runners, int from, int to
     const int vocab = model_.head.n;
     const auto stream = device_.stream;
     const auto data = plan_.acceptance.bind(backing_);
-    const auto extents = data.slice(0, 0, batch), anchors = data.slice(0, 2 * batch, batch);
+    const auto extents = data.slice(0, 0, batch), frontiers = data.slice(0, batch, batch),
+               anchors = data.slice(0, 2 * batch, batch);
     const auto positions = plan_.locations.bind(backing_);
     const auto physical = plan_.append.bind(backing_);
     const bool identity = identity_drafts();
@@ -256,28 +257,29 @@ int Program::propose(const SparseMqaCall& target, bool runners, int from, int to
                                                  cudaMemcpyDeviceToDevice, stream));
                 }
             }
-        } else if (batch == 1 && plan_.auto_drafts) {
-            auto odds = plan_.confidence.bind(backing_).slice(1, i, 1);
-            WorkspaceArena work(plan_.sample.bind(backing_));
-            if (screened) {
-                Tensor best(logits.data, DType::I32, {1, 1}), score(odds.data, DType::FP32, {1, 1});
-                ops::screened_head_top(hidden, indexed->weight, *indexed->screen, rows, {}, best, score,
-                                       indexed->ids, token, work, stream);
-            } else {
-                Tensor probability(odds.data, DType::FP32, {1});
-                ops::argmax_with_probability(proposal, token, probability, rows, work, stream);
-                if (indexed) {
-                    ops::proposal_remap_token_ids(token, static_cast<const std::int32_t*>(indexed->ids.data), rows, stream);
-                }
-            }
         } else if (screened) {
-            // Reuse the unused target logit tile for the two scratch
-            // outputs. Screen probabilities never gate a proposal.
-            Tensor best(logits.data, DType::I32, {1, batch});
-            Tensor score(static_cast<float*>(logits.data) + vocab, DType::FP32, {1, batch});
+            // Four ranks in the unused target logit tile. A sampled
+            // request drafts the one its target's own draw favours, a
+            // greedy one the best.
+            constexpr int ranks = 4;
+            auto* scratch = static_cast<float*>(logits.data);
+            Tensor best(scratch, DType::I32, {ranks, batch}), scores(scratch + ranks * batch, DType::FP32, {ranks, batch});
+            Tensor odds, unused;
+            if (batch == 1 && plan_.auto_drafts) {
+                odds = Tensor(plan_.confidence.bind(backing_).slice(1, i, 1).data, DType::FP32, {1});
+            }
             WorkspaceArena work(plan_.sample.bind(backing_));
-            ops::screened_head_top(hidden, indexed->weight, *indexed->screen, rows, {}, best, score,
-                                   indexed->ids, token, work, stream);
+            ops::screened_head_top(hidden, indexed->weight, *indexed->screen, rows, {}, best, scores, {}, unused, work, stream);
+            ops::speculative_couple_sparse_drafts(best, scores, static_cast<const std::int32_t*>(indexed->ids.data),
+                                                  static_cast<const ops::SamplingConfig*>(plan_.configs.bind(backing_).data),
+                                                  frontiers, i + 1, token, odds, stream);
+        } else if (batch == 1 && plan_.auto_drafts) {
+            WorkspaceArena work(plan_.sample.bind(backing_));
+            Tensor probability(plan_.confidence.bind(backing_).slice(1, i, 1).data, DType::FP32, {1});
+            ops::argmax_with_probability(proposal, token, probability, rows, work, stream);
+            if (indexed) {
+                ops::proposal_remap_token_ids(token, static_cast<const std::int32_t*>(indexed->ids.data), rows, stream);
+            }
         } else if (batch == 1 && plan_.draft_min_p > 0) {
             // The candidate is always the greedy head winner, including
             // with a sampled target. No target draw feeds this cut.
@@ -379,12 +381,17 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
     }
     auto* configs = static_cast<ops::SamplingConfig*>(plan_.configs.bind(backing_).data);
     const auto data = plan_.acceptance.bind(backing_);
-    // The block's drafts take the noise of the draws that verify them.
-    const bool coupled = block_ && copied.empty() && !paths;
+    // The block's drafts take the noise of the draws that verify them, at half the request's temperature: the
+    // drafter's law is flatter than the target's, so its own unlikely tokens won draws the target's did not. Only
+    // acceptance depends on it (replies at temperature 1: 3 drafts 2.047 tokens a round against 1.938, 7 drafts
+    // 2.183 against 2.052; the drafter's likeliest token 2.008 and 2.155).
+    const auto* proposal = model_.draft ? &model_.draft->proposal : nullptr;
+    const bool coupled = (block_ || (proposal && *proposal && (*proposal)->screen && !plan_.sampled_drafts)) &&
+                         copied.empty() && !paths;
     std::array<ops::SamplingConfig, kMaxLanes> draft_draws{};
     for (int b = 0; coupled && b < batch; ++b) {
         auto& draw = draft_draws[b];
-        draw.temperature = std::max(sampling[b].temperature, 0.0F);
+        draw.temperature = std::max(sampling[b].temperature, 0.0F) / 2;
         draw.seed = sampling[b].seed;
         draw.full_vocabulary = draw.temperature > 0 && !sampling[b].top_k;
         draw.gumbel_max = draw.temperature > 0 && sampling[b].top_k;

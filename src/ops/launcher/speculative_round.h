@@ -22,6 +22,11 @@ void speculative_overlay_copy_proposals_launch(const Tensor& copy_rows, const Te
 void speculative_one_hot_proposals_launch(const Tensor& skip_rows, const Tensor& drafts, std::int32_t token_domain,
                                           Tensor& candidates, Tensor& proposal_q, cudaStream_t stream);
 
+void speculative_couple_sparse_drafts_launch(const Tensor& rows, const Tensor& logprobs, const std::int32_t* token_ids,
+                                             const SamplingConfig* configs, const Tensor& positions,
+                                             std::int32_t offset, Tensor& drafts, Tensor& confidence,
+                                             cudaStream_t stream);
+
 void speculative_sample_sparse_drafts_launch(const Tensor& rows, const Tensor& logprobs,
                                              const std::int32_t* token_ids,
                                              const SamplingConfig* configs, const Tensor& positions,

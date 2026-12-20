@@ -612,6 +612,10 @@ rest BF16: 66 objects, 1.07 GiB of device weights.
 
 **Draws.** As on Inkling 2, a sampled row's drafts take the noise of the target's own draws (`couple_draws`) and a draft is
 kept only when it equals the target's draw, so no choice of length changes a token.
+The drafter draws at half the request's temperature: its law is flatter than the target's. On seven replies sampled at
+temperature 1 and replayed offline, three drafts gave 2.047 tokens a round against 1.938 at the request's own temperature,
+seven gave 2.183 against 2.052, and always proposing the likeliest token gave 2.008 and 2.155.
+The MTP drafts the same way among its screened head's four best tokens (`speculative_couple_sparse_drafts`).
 
 **Choice of drafter.** Reference runs on one prompt set, 7 drafts and 16 candidates: TensorFold's drafter commits
 2.269 tokens a round greedy and 2.155 at temperature 1,
@@ -624,6 +628,31 @@ at equal tokens (2026-12-20): 277.9 tok/s against 200.9 plain and 344.9 with the
 (559 against 484). A block costs about 1.1 ms more than plain decoding before any draft is verified, and MTP's chain
 accepts more on the other prompts. `--spec auto` therefore picks MTP. A block of 8 positions drafted no faster end to end
 (277.5 tok/s): it saves time and loses acceptance.
+
+**Why MTP stays ahead** (2026-12-20). The drafter predicts some texts poorly, and the port is not the cause. Given the
+engine's own features, TensorFold's drafter in BF16 hits the same positions on the same prompts: sampled-code prompt
+57 / 36 / 48 / 69 % for drafts 1 to 4 against 55 / 39 / 43 / 75 % in the engine, summary 59 / 49 / 37 / 27 % against
+57 / 47 / 40 / 21 %. Greedy and sampled requests miss alike, and writing the prompt's context in pieces of 512 columns
+changes no count. With costs fitted to the measured rounds, choosing every round's length with perfect foresight would
+give 358 tok/s on the five prompts, and 411 if the block were also free; MTP measured 344.9 and DFlash2 277.9. A
+best-first tree of the selector's candidates adds 3.9 % tokens a round at three verified columns and 6.7 % at four,
+before the cost of its extra rows. Nano's only other trained DFlash2 drafter on Hugging Face on that date is
+DominicVonk's; `lindend/NemoChonk-Nano-95B-A7B-DFlash2-A4g64` is TensorFold's in 4 bits.
+
+**The drafter's card** reports DFlash2 15 % ahead of TensorFold's own MTP on an M5 Ultra: 150.2 against 130.9 tok/s, 98.5
+plain, 2.46 tokens a round. Its acceptance is much like ours. Two other things differ (TensorFold `b25cd2e8`,
+`zig/src/families/nemochonk`):
+
+- The Mac holds every expert in memory, so a longer verification is cheap there: 9.92 ms for one column, 13.55 for five
+  (`dflash2_probs.zig`), 9 % of a pass for each extra column. Here an extra column brings its own experts over the link and
+  costs 14 to 28 % of a plain pass.
+- MTP gains 33 % over plain there and 72 % here.
+
+Saved greedy replies to the five prompts, replayed with TensorFold's 8 x 4 tree and its choice of the best tokens per
+millisecond, give 161.5 tok/s at the Mac's costs, near the card's figure. At our costs the tree gives 301.8 and a chain 299.7.
+If extra columns cost as little here as on the Mac, in proportion, the tree would give 335.5, still below the 344.8 MTP
+measured at today's costs. The card's 343 tok/s on sampled prose comes with 7.00 tokens a round, where its own acceptance
+table gives 1.91 for such prompts; it publishes no prompt or log for that row.
 
 **Round.** A request alone runs its block, reads each draft's confidence and verifies the prefix
 [`draft_depth.h`](../../src/runtime/speculative/draft_depth.h) chooses. The 15 mask rows of a block are one embedding, read
