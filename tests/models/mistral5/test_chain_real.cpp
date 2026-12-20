@@ -511,6 +511,54 @@ void draft_rows(const char* path) {
         check(!engine.runtime_stats().device_main_kv_occupied_pages, "drafted rows leaked pages");
     }
     std::puts("PASS row depths, drafted grammar rows and history copies");
+
+    // Four short prompts end in one call. Every logit of their first three
+    // draws is the one each gets alone, on both prompt routes.
+    for (const bool fast : {false, true}) {
+        EngineOptions grouped;
+        grouped.artifact_path = path;
+        grouped.max_context = 512;
+        grouped.max_concurrency = 4;
+        grouped.expert_state_off = true;
+        grouped.kv_cache = KvCacheStorage::Int8Group64;
+        grouped.kv_capacity = KvCapacityPolicy::automatic();
+        grouped.context_cache.enabled = false;
+        grouped.fast_paths = fast;
+        grouped.speculative.backend = SpeculativeBackend::Mtp;
+        grouped.speculative.draft_tokens = 3;
+        Engine engine(grouped);
+        const auto words = engine.tokenize_text("Paris is the capital of France. The capital of Italy is Rome. ");
+        std::vector<std::vector<TokenId>> prompts;
+        for (const int n : {9, 1, 40, 23}) {
+            std::vector<TokenId> ids;
+            for (int j = 0; j < n; ++j) { ids.push_back(words[(j + 3 * n) % words.size()]); }
+            prompts.push_back(std::move(ids));
+        }
+        auto forced = raw;
+        forced.execution.requested_output_tokens = 3;
+        forced.execution.constraint.steps = {{words[1]}, {words[2]}, {words[3]}};
+        forced.execution.constraint.capture_logits = true;
+        std::vector<GenerationResult> alone;
+        for (const auto& ids : prompts) { alone.push_back(engine.generate(engine.prepare_tokens(ids), forced)); }
+        const auto before = engine.runtime_stats().host_work.prefill_shared_units;
+        for (int pass = 0; pass < 2; ++pass) {
+            std::vector<GenerationHandle> handles;
+            for (const auto& ids : prompts) { handles.push_back(engine.submit(engine.prepare_tokens(ids), forced)); }
+            for (std::size_t i = 0; i < handles.size(); ++i) {
+                const auto got = handles[i].wait();
+                check(got.constrained_draws.size() == 3, "grouped draws");
+                for (int j = 0; j < 3; ++j) {
+                    check(got.constrained_draws[j].logits.size() == 262144 &&
+                          got.constrained_draws[j].logits == alone[i].constrained_draws[j].logits,
+                          "a grouped prompt's logits differ from its own");
+                }
+            }
+        }
+        const auto shared = engine.runtime_stats().host_work.prefill_shared_units - before;
+        std::printf("prompt groups, fast=%d: %llu prompts shared a call\n", fast, static_cast<unsigned long long>(shared));
+        check(shared > 0, "no prompts were grouped");
+    }
+    std::puts("PASS grouped prompts");
 }
 
 // The paths the default route selects beside a trial's candidate.

@@ -163,6 +163,15 @@ struct PrefillProgress {
     std::optional<PromptReadout> readout;
 };
 
+// One prompt call of several requests' last units, in its column order.
+// All of them sample together, as `pending`'s rows.
+struct PrefillGroupProgress {
+    std::vector<PrefillProgress> lanes;
+    std::optional<PendingBatch> pending;
+    std::vector<std::uint32_t> completed;
+    runtime::ExecutionTiming timing;
+};
+
 struct CommitRow {
     runtime::CommitDisposition disposition = runtime::CommitDisposition::Active;
     GenerationTimings timings;

@@ -132,7 +132,13 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
             p.policy = prompt_mma ? ops::LinearPolicy::A16Only : kPolicy;
             if constexpr (run) {
                 auto& state = call.recurrent[recurrent++];
-                if (call.records) {
+                if (!call.segments.empty()) {
+                    for (const auto& part : call.segments) {
+                        auto out = update.slice(1, part.first, part.columns);
+                        auto& own = part.recurrent[recurrent - 1];
+                        gdp_sequence(p, x.slice(1, part.first, part.columns), own, own, out, work, device, {});
+                    }
+                } else if (call.records) {
                     const auto r = call.records->layer(static_cast<int>(recurrent - 1), call.sparse.batch.batch);
                     gdp_verify(p, x, state, call.source_slots, r, update, work, device);
                 } else if (call.source_slots.data) {
@@ -150,7 +156,14 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
             p.prompt = call.prompt;
             p.routes = q8_routes;
             if constexpr (run) {
-                sparse_mqa(p, x, call.attention[attention++], call.sparse, update, work, stream);
+                auto& cache = call.attention[attention++];
+                for (const auto& part : call.segments) {
+                    auto own = cache;
+                    if (own.layer.kv.window.present()) { own.layer.kv.window.slots = part.sparse.batch.table_rows; }
+                    auto out = update.slice(1, part.first, part.columns);
+                    sparse_mqa(p, x.slice(1, part.first, part.columns), own, part.sparse, out, work, stream);
+                }
+                if (call.segments.empty()) { sparse_mqa(p, x, cache, call.sparse, update, work, stream); }
             } else {
                 auto scope = work.scope();
                 (void)work.alloc_bytes(sparse_mqa_workspace_bytes(p, n, context, storage));
@@ -279,6 +292,20 @@ void trunk_forward(const TextTrunk& trunk, const Tensor& ids, TrunkCall& call, T
         batch.batch <= 0 || batch.width <= 0 || std::int64_t(batch.batch) * batch.width != n ||
         batch.batch > 8) {
         throw std::invalid_argument("Mistral 5 trunk state or batch mismatch");
+    }
+    if (!call.segments.empty()) {
+        int next = 0;
+        for (const auto& part : call.segments) {
+            if (part.first != next || part.columns < 1 || part.recurrent.size() != call.recurrent.size() ||
+                part.sparse.batch.batch != 1 || part.sparse.batch.width != part.columns) {
+                throw std::invalid_argument("Mistral 5 prompt group geometry");
+            }
+            next += part.columns;
+        }
+        if (next != n || batch.batch != 1 || !call.prompt || call.records || call.source_slots.data ||
+            call.embedded.data || call.readout.data || call.cut_switch) {
+            throw std::invalid_argument("Mistral 5 prompt group mismatch");
+        }
     }
     if (call.records) {
         const auto& spec = call.records->spec;

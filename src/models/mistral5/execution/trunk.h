@@ -40,6 +40,15 @@ struct TrunkCall {
     bool q8_dual_int8 = false; // with `prompt`
     bool prompt = false; // prompt or scoring, not generated tokens
     const GdnReplayRecords* records = nullptr; // verification, source slots only
+    // Several requests' prompt columns, in column order. Each one's
+    // mixers run on its own columns and state, in place of `recurrent`
+    // and `sparse`. Empty: the call is one sequence or batch.
+    struct Segment {
+        int first = 0, columns = 0;
+        std::span<GdpState> recurrent;
+        SparseMqaCall sparse;
+    };
+    std::span<const Segment> segments;
     // Optional BF16 [3072,layers] next-mixer features (last: final
     // readout) at one input column, for score_tokens hidden readout.
     Tensor readout;

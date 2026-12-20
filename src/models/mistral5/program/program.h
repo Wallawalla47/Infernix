@@ -87,6 +87,7 @@ struct ProgramLayout {
     GdnReplayRecordLayout replay;
     // free-cache-resume: generated state is cached and resumed too.
     bool free_resume = false;
+    bool prefill_groups = false;
     // Drafts of a verification: the MTP chain's in any batch, and a
     // copy's from the history in a batch of one.
     int drafts = 0, copies = 0;
@@ -150,6 +151,11 @@ public:
     std::uint32_t pause_replay_tokens(SequenceHandle s) const noexcept;
     bool start_pause(SequenceHandle, runtime::ExecutionTiming* = nullptr);
     ReplayProgress advance_replay(SequenceHandle, runtime::ExecutionTiming* = nullptr);
+    // Whether `companion`'s remaining prompt may join the units' last
+    // prompt call, and that call (prefill_group.cpp).
+    [[nodiscard]] bool prefill_joins(std::span<const SequenceHandle> units, SequenceHandle companion) const;
+    PrefillGroupProgress advance_prefill_group(std::span<const SequenceHandle> rows, runtime::ExecutionTiming*,
+                                               runtime::TokenMaskProvider* masks);
     PrefillProgress advance_prefill(SequenceHandle, runtime::ExecutionTiming* = nullptr,
                                     runtime::TokenMaskProvider* = nullptr);
     PendingBatch decode(std::span<const SequenceHandle>, std::span<const runtime::RoundBudget>,
@@ -250,10 +256,16 @@ private:
     void decode_head(std::span<const SequenceHandle> rows, int width, runtime::TokenMaskProvider* masks);
     void forward_body(const SparseMqaCall& sparse, std::span<GdpState> recurrent,
                       bool decode, bool head, int landing_slots, Tensor embedded = {}, DeviceSpan borrowed = {},
-                      bool probe = false, bool prompt_math = false, bool copied = false);
+                      bool probe = false, bool prompt_math = false, bool copied = false,
+                      std::span<const TrunkCall::Segment> segments = {});
     Tensor image_input(SequenceHandle s, const Tensor& ids);
     DecodeGraphExecutable& graph(int batch, int width, int bound, bool copied = false);
-    SparseMqaCall page_call(std::span<const SequenceHandle> rows, int shift, int width, bool verify = false);
+    // `row` and `column` place a grouped prompt's maps beside the others'.
+    SparseMqaCall page_call(std::span<const SequenceHandle> rows, int shift, int width, bool verify = false,
+                            int row = 0, int column = 0);
+    // A lane's whole remaining prompt, or 0 when it must run alone.
+    [[nodiscard]] int group_unit(SequenceHandle s) const noexcept;
+    [[nodiscard]] int group_limit() const noexcept;
     int propose(const SparseMqaCall& target);
     SparseMqaCall draft_call(std::span<const SequenceHandle> rows, int shift, int width);
     // The first `n` columns of one of those rows, lent or resident.

@@ -26,17 +26,18 @@ void Program::count(int index, std::span<const TokenId> tokens) {
 
 // Main and draft pages belong to the same lease. Every compact row
 // carries its own table selector, absolute positions and physical slots.
-SparseMqaCall Program::page_call(std::span<const SequenceHandle> rows, int shift, int width, bool verify) {
+SparseMqaCall Program::page_call(std::span<const SequenceHandle> rows, int shift, int width, bool verify,
+                                 int row, int column) {
     const int batch = static_cast<int>(rows.size());
     const int n = batch * width;
-    if (batch < 1 || batch > plan_.lanes || width < 1 || n > plan_.columns() ||
+    if (batch < 1 || row < 0 || row + batch > plan_.lanes || width < 1 || column < 0 || column + n > plan_.columns() ||
         (batch > 1 && n > kMaxVerifyColumns)) {
         throw std::logic_error("Mistral 5 invalid page call");
     }
     const auto stream = device_.stream;
-    auto selectors = plan_.rows.bind(backing_).slice(0, 0, batch);
-    auto positions = plan_.locations.bind(backing_).slice(0, 0, n);
-    auto append = plan_.append.bind(backing_).slice(0, 0, n);
+    auto selectors = plan_.rows.bind(backing_).slice(0, row, batch);
+    auto positions = plan_.locations.bind(backing_).slice(0, column, n);
+    auto append = plan_.append.bind(backing_).slice(0, column, n);
     std::array<int, kMaxLanes> slots{};
     const int drafts = verify ? width - 1 : 0;
     const auto mapped_bytes = (n + batch * drafts) * sizeof(int);
@@ -185,7 +186,7 @@ Tensor Program::image_input(SequenceHandle s, const Tensor& ids) {
 
 void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recurrent,
                            bool decode, bool head, int landing_slots, Tensor embedded, DeviceSpan borrowed, bool probe,
-                           bool prompt_math, bool copied) {
+                           bool prompt_math, bool copied, std::span<const TrunkCall::Segment> segments) {
     const auto stream = device_.stream;
     const auto selectors = sparse.batch.table_rows;
     const int batch = sparse.batch.batch, width = sparse.batch.width;
@@ -228,6 +229,7 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
         call.route_stride = cache_->route_stride();
     }
     call.sparse = sparse;
+    call.segments = segments;
     call.embedded = embedded;
     if (plan_.dynamic_ablation) {
         call.cut_switch = static_cast<const std::uint8_t*>(plan_.cut_switch.bind(backing_).data);

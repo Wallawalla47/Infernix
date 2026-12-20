@@ -574,11 +574,11 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
         for (std::size_t i = 0; i < decisions.size(); ++i) {
             std::fill_n(live.begin() + i * pending.width_, decisions[i].accepted_tokens, std::uint8_t{1});
         }
-        // A final prompt chunk contains many columns for one request.
+        // A final prompt call has many columns for each of its requests.
         if (pending.width_ > 1) {
             settle_experts(std::span(live).first(decisions.size() * pending.width_));
         } else if (route_decode_) { settle_experts(std::span(live).first(decisions.size())); }
-        else if (live[0]) { settle_experts(); }
+        else if (std::any_of(live.begin(), live.end(), [](auto kept) { return kept != 0; })) { settle_experts(); }
         else { close_tier_round(); route_columns_ = 0; }
         // A serving client can retire its process as soon as the
         // response arrives. Publish the last buffered rounds first.
