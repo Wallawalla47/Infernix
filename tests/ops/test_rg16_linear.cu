@@ -407,9 +407,9 @@ INFERNIX_OP_TEST(rg16_linear) {
     }
     {
         // Muse Glimmer 1.5's head: rows past the last whole 128-row block (a half block); the GEMV to 4
-        // columns, the widths of a DFlash2 verification (8, 16) and a second 64-column tile.
+        // columns, the widths of a DFlash2 verification (8, 16), and the columns past a whole 64 in passes of 16 (to 32, 66) or not.
         Matrix head = make_matrix("Muse head [202048, 6656]", 202048, 6656, 7.3e-5F, rng);
-        for (const int columns : {1, 2, 3, 5, 8, 15, 16, 17, 65}) { run(head, columns, false, rng); }
+        for (const int columns : {1, 2, 3, 5, 8, 15, 16, 17, 32, 33, 65, 66, 97}) { run(head, columns, false, rng); }
         for (const int columns : {1, 16}) { run(head, columns, true, rng); }
         run(head, 4, true, rng);
         run(head, 9, true, rng);
