@@ -27,6 +27,11 @@ struct ProposalBinding {
     std::optional<artifact::ParameterReference> screen;
 };
 
+// The --lm-head-draft rows for the drafter whose final hidden `input`
+// names, with their screen when asked for and stored.
+[[nodiscard]] ProposalBinding bind_proposal(artifact::Binder& binder, const TextConfig& cfg, const char* input, bool screen);
+[[nodiscard]] IndexedHead indexed_head(const ProposalBinding& b, const artifact::MaterializedArtifact& backing);
+
 struct DraftBinding {
     MtpBinding stem;
     LatentBinding latent;

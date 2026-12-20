@@ -53,6 +53,39 @@ bool has_q2_draft(const artifact::Reader& reader) {
     return true;
 }
 
+ProposalBinding bind_proposal(artifact::Binder& binder, const TextConfig& cfg, const char* input, bool screen) {
+    const auto& spec = binder.reader().directory().component("text").proposal;
+    if (!spec || !spec->indexed || !spec->rows || spec->rows > cfg.vocab_size) {
+        throw artifact::ArtifactError("Nano --lm-head-draft needs an indexed --proposal head");
+    }
+    auto head = binder.parameter("proposal/head", {spec->rows, cfg.hidden}, artifact::Residency::Device, QType::Q4_G64_FP16);
+    if (!binder.use(head.name, input).activation_policy) {
+        throw artifact::ArtifactError("Nano proposal head has no activation policy for its drafter");
+    }
+    auto ids = binder.parameter("proposal/token_ids", {spec->rows}, artifact::Residency::Device, QType::INT32);
+    const auto map = binder.values(ids.binding, QType::INT32).integers();
+    std::vector<bool> seen(cfg.vocab_size);
+    for (auto id : map) {
+        if (id < 0 || static_cast<std::size_t>(id) >= seen.size() || seen[id]) {
+            throw artifact::ArtifactError("Nano proposal token ids must be distinct vocabulary ids");
+        }
+        seen[id] = true;
+    }
+    ProposalBinding out{std::move(head), std::move(ids), static_cast<int>(spec->rows), std::nullopt};
+    if (screen && spec->rows % 16 == 0 && binder.contains("screen/proposal_head")) {
+        out.screen = binder.parameter("screen/proposal_head", {spec->rows, cfg.hidden}, artifact::Residency::Device,
+                                      QType::Q2_G64_FP16);
+    }
+    return out;
+}
+
+IndexedHead indexed_head(const ProposalBinding& b, const artifact::MaterializedArtifact& backing) {
+    IndexedHead head{native_weight(artifact::bind_view(b.head, backing)),
+                     weight_tensor(artifact::bind_view(b.ids, backing), {b.rows}), std::nullopt};
+    if (b.screen) { head.screen = native_weight(artifact::bind_view(*b.screen, backing)); }
+    return head;
+}
+
 DraftBinding bind_draft(artifact::Binder& binder, LoadMatrixPlan& plan, const TextConfig& cfg, bool indexed,
                         bool screen) {
     const auto bank = [&](bool up) {
@@ -109,31 +142,7 @@ DraftBinding bind_draft(artifact::Binder& binder, LoadMatrixPlan& plan, const Te
     if (b.down && binder.reader().geometry(b.up_or_bank).format != binder.reader().geometry(*b.down).format) {
         throw artifact::ArtifactError("MTP expert banks disagree on format");
     }
-    if (indexed) {
-        const auto& spec = binder.reader().directory().component("text").proposal;
-        if (!spec || !spec->indexed || !spec->rows || spec->rows > cfg.vocab_size) {
-            throw artifact::ArtifactError("Nano --lm-head-draft needs an indexed --proposal head");
-        }
-        auto head = binder.parameter("proposal/head", {spec->rows, cfg.hidden},
-                                     artifact::Residency::Device, QType::Q4_G64_FP16);
-        if (!binder.use(head.name, "mtp/final_hidden").activation_policy) {
-            throw artifact::ArtifactError("Nano proposal head has no MTP activation policy");
-        }
-        auto ids = binder.parameter("proposal/token_ids", {spec->rows}, artifact::Residency::Device, QType::INT32);
-        const auto map = binder.values(ids.binding, QType::INT32).integers();
-        std::vector<bool> seen(cfg.vocab_size);
-        for (auto id : map) {
-            if (id < 0 || static_cast<std::size_t>(id) >= seen.size() || seen[id]) {
-                throw artifact::ArtifactError("Nano proposal token ids must be distinct vocabulary ids");
-            }
-            seen[id] = true;
-        }
-        b.proposal = ProposalBinding{std::move(head), std::move(ids), static_cast<int>(spec->rows)};
-        if (screen && spec->rows % 16 == 0 && binder.contains("screen/proposal_head")) {
-            b.proposal->screen = binder.parameter("screen/proposal_head", {spec->rows, cfg.hidden},
-                                                  artifact::Residency::Device, QType::Q2_G64_FP16);
-        }
-    }
+    if (indexed) { b.proposal = bind_proposal(binder, cfg, "mtp/final_hidden", screen); }
     return b;
 }
 
@@ -152,12 +161,7 @@ DraftBlock draft_operands(const DraftBinding& b, const artifact::MaterializedArt
         draft.experts = expert_bank_planes(backing.device_parent(b.up_or_bank));
     }
     draft.latent.policy = draft.shared.policy = ops::LinearPolicy::A16ColumnInvariant;
-    if (b.proposal) {
-        const auto& p = *b.proposal;
-        draft.proposal = IndexedHead{native_weight(artifact::bind_view(p.head, backing)),
-                                     weight_tensor(artifact::bind_view(p.ids, backing), {p.rows})};
-        if (p.screen) { draft.proposal->screen = native_weight(artifact::bind_view(*p.screen, backing)); }
-    }
+    if (b.proposal) { draft.proposal = indexed_head(*b.proposal, backing); }
     return draft;
 }
 

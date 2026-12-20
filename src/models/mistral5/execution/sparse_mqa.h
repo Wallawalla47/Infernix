@@ -44,6 +44,9 @@ struct SparseMqaCall {
     Tensor index_slots;
     Tensor blocked_slots;
     int max_context = 0;
+    // I32, at least one a column, all -1: the counts of a bound within
+    // 2,048, where every key is visible. Unset, each layer writes its own.
+    Tensor every_key;
     Tensor packed_failures; // BF16 packed verification only, I32 [width,batch] across trunk layers
 };
 

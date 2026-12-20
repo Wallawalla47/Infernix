@@ -248,22 +248,24 @@ void Program::start_expert_history(const EngineOptions& o, std::string identity,
     // Decode forks only in the profile its graphs were measured in.
     const bool profile = plan_.lanes == 1 && o.mistral5_weights == Mistral5Weights::Served &&
                          o.kv_cache == KvCacheStorage::Int8Group64;
-    if (cpu_ && !tier && (plan_.chunk >= 512 || (profile && plan_.drafts <= 1))) {
+    if (cpu_ && !tier && (plan_.chunk >= 512 || profile)) {
         stage_.start();
         if (plan_.chunk >= 512) { start_ahead(); }
         stage_.fork = profile && plan_.drafts <= 1;
-        // All four widths of a K3 graph use the same expert arena.
+        // Every width of the drafter's rounds uses the same expert arena.
         // Extra staging is a scoped slice only on calls exceeding
         // the fixed slots. The wide prompt and verification cannot
         // execute concurrently in a Program.
-        if (profile && plan_.drafts == 3) {
+        if (profile && plan_.drafts > 1) {
             const auto stride = ops::offloaded_moe::mxfp4_record_bytes(ops::offloaded_moe::kMistral5Shape);
-            const auto bytes = stride * 10 * (1 + plan_.drafts);
+            const int records = 10 * (1 + plan_.drafts);
+            const auto bytes = records > plan_.staging_slots ? stride * records : 0;
             const auto decode = trunk_workspace_bytes(model_, 1 + plan_.drafts, plan_.context, o.kv_cache);
             if (bytes <= plan_.experts.bytes && decode.experts <= plan_.experts.bytes - bytes) {
                 stage_.verify_bytes = bytes;
                 stage_.fork = true;
-                expert_diagnostic(DiagnosticLevel::Info, "Nano K3 verification stages 40 records in expert workspace");
+                expert_diagnostic(DiagnosticLevel::Info, "Nano verification overlaps the copies of up to " + std::to_string(records) +
+                                                            " records");
             }
         }
         for (auto& source : sources_) {

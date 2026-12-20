@@ -10,12 +10,12 @@ namespace infernix::models::mistral5 {
 DecodeGraphExecutable& Program::graph(int batch, int width, int bound, bool copied, bool tree) {
     const int variants = plan_.context > 2048 ? 2 : 1;
     if (tree) {
-        const int chains = decode_graph_count(plan_.lanes, plan_.drafts, plan_.copies, plan_.context);
+        const int chains = decode_graph_count(plan_.lanes, plan_.chain_drafts(), plan_.ready_drafts(), plan_.context);
         const int widths = std::min(plan_.tree_drafts(), plan_.context - 2);
         return graphs_.at(chains + ((batch - 2) * widths + width - 2) * variants + (bound > 2048));
     }
     if (copied) {
-        const int chains = decode_graph_count(plan_.lanes, plan_.drafts, 0, plan_.context);
+        const int chains = decode_graph_count(plan_.lanes, plan_.chain_drafts(), 0, plan_.context);
         return graphs_.at(chains + (width - 2) * variants + (bound > 2048));
     }
     return graphs_.at(((width - 1) * plan_.lanes + batch - 1) * variants + (bound > 2048));
@@ -24,24 +24,34 @@ DecodeGraphExecutable& Program::graph(int batch, int width, int bound, bool copi
 void Program::start_graphs(VramBudgetSource& vram, std::uint64_t allowance) {
     if (!plan_.generation || model_.lossless || !graphs_.empty()) { throw std::logic_error("invalid Nano capture"); }
     const auto stream = device_.stream;
-    const auto count = decode_graph_count(plan_.lanes, plan_.drafts, plan_.copies, plan_.context,
-                                          plan_.paths, plan_.tree_drafts());
-    graphs_.resize(count);
+    graphs_.resize(decode_graph_count(plan_.lanes, plan_.chain_drafts(), plan_.ready_drafts(), plan_.context,
+                                      plan_.paths, plan_.tree_drafts()));
     graph_allowance_ = allowance;
     device_.synchronize();
     const auto before = vram.query();
     const auto table = plan_.pages.bind(backing_);
-    auto capture = [&](int batch, int width, int bound, bool copied = false, bool tree = false) {
+    auto capture = [&](int batch, int width, int bound, bool copied = false, bool tree = false, int stage = -1) {
+        const bool proposal = stage >= 0;
         const auto columns = batch * width;
         const auto slots = plan_.append.bind(backing_).slice(0, 0, columns);
         const SparseMqaCall sparse{
             .batch = {.block_tables = table, .table_rows = plan_.rows.bind(backing_).slice(0, 0, batch),
                       .positions = plan_.locations.bind(backing_).slice(0, 0, columns),
                       .batch = batch, .width = width, .context_bound = bound},
-            .index_tables = table, .index_slots = slots, .blocked_slots = slots, .max_context = plan_.context};
+            .index_tables = table, .index_slots = slots, .blocked_slots = slots, .max_context = plan_.context,
+            .every_key = plan_.every_key.bind(backing_)};
         const auto free_before = trace_ ? vram.query().device_free : 0;
         DecodeGraphDefinition definition;
         definition.capture(stream, [&] {
+            if (proposal) {
+                if (block_) {
+                    propose_block(sparse);
+                } else {
+                    (void)propose(sparse, false, stage ? proposal_end(stage - 1, plan_.drafts, true) : 0,
+                                  proposal_end(stage, plan_.drafts, true));
+                }
+                return;
+            }
             // The decode table is initialized to -1, including the
             // unreserved suffix on every subsequent upload. A graph
             // can read all 16 entries even when the pool is full.
@@ -49,23 +59,27 @@ void Program::start_graphs(VramBudgetSource& vram, std::uint64_t allowance) {
                          cache_ ? runtime::expert_offload::ExpertResidency::kLandingSlots : 0, {}, {}, false, false,
                          copied, {}, tree);
         });
-        auto& exec = graph(batch, width, bound, copied, tree);
+        auto& exec = proposal ? proposals_.emplace_back() : graph(batch, width, bound, copied, tree);
         exec.instantiate(definition);
         exec.upload(stream);
-        if (trace_) {
+        if (trace_ && !proposal) {
             CUDA_CHECK(cudaStreamSynchronize(stream));
             using Family = runtime::expert_offload::RouteTraceGraph;
             trace_->graph(width == 1 ? Family::Decode : Family::Verify, batch, width, free_before,
                           vram.query().device_free);
         }
     };
-    for (int w = 1; w <= plan_.drafts + 1 && w < plan_.context; ++w) {
+    for (int w = 1; w <= plan_.chain_drafts() + 1 && w < plan_.context; ++w) {
         for (int b = 1; b <= plan_.lanes; ++b) {
             capture(b, w, std::min(2048, plan_.context));
             if (plan_.context > 2048) { capture(b, w, plan_.context); }
         }
     }
-    for (int w = 2; w <= plan_.copies + 1 && w < plan_.context; ++w) {
+    for (int stage = 0; stage < plan_.stages() && plan_.drafts + 1 < plan_.context; ++stage) {
+        capture(1, plan_.drafts + 1, std::min(2048, plan_.context), false, false, stage);
+        if (plan_.context > 2048) { capture(1, plan_.drafts + 1, plan_.context, false, false, stage); }
+    }
+    for (int w = 2; w <= plan_.ready_drafts() + 1 && w < plan_.context; ++w) {
         capture(1, w, std::min(2048, plan_.context), true);
         if (plan_.context > 2048) { capture(1, w, plan_.context, true); }
     }

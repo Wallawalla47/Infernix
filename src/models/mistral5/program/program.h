@@ -3,6 +3,7 @@
 #include "core/decode_graph.h"
 #include "core/pinned_upload.h"
 
+#include "models/mistral5/execution/dflash2.h"
 #include "models/mistral5/execution/trunk.h"
 #include "models/mistral5/execution/vision.h"
 #include "models/mistral5/program/transactions.h"
@@ -42,10 +43,28 @@ struct ExpertTierPlan {
 
 // Short contexts need no query scoring or selection. Longer models
 // also capture the sparse path with device positions and validity.
-// Every batch at each chain width, then one row at each copy width.
-inline int decode_graph_count(int lanes, int drafts, int copies, int context, int paths = 0, int tree_drafts = 0) {
-    return (lanes * std::min(drafts + 1, context - 1) + std::min(copies, context - 2) +
+// Every batch at each chain width, then one row at each width whose
+// drafts were made before. Those are a copy's, or with `stages` (an
+// automatic length) the drafter's, a graph of its own a stage. Its
+// other rounds draft one token at most.
+inline int decode_graph_count(int lanes, int drafts, int copies, int context, int paths = 0, int tree_drafts = 0,
+                              int stages = 0) {
+    if (stages) {
+        copies = std::max(copies, drafts);
+        drafts = std::min(drafts, 1);
+    }
+    return (lanes * std::min(drafts + 1, context - 1) + std::min(copies, context - 2) + stages +
             std::max(0, paths - 1) * std::min(tree_drafts, context - 2)) * (context > 2048 ? 2 : 1);
+}
+
+// A chain of automatic length drafts up to 2, 4 and then all of its
+// tokens, each stage only if the last one's look worth it. A block
+// makes them all at once. Returns the drafts made after stage i.
+inline int proposal_end(int stage, int drafts, bool chain) {
+    return chain && stage < 2 ? std::min(2 * (stage + 1), drafts) : drafts;
+}
+inline int proposal_stages(int drafts, bool chain) {
+    return !chain || drafts <= 2 ? 1 : drafts <= 4 ? 2 : 3;
 }
 
 inline runtime::expert_offload::ExpertLayout expert_layout(std::uint32_t banks, bool lossless) {
@@ -66,6 +85,13 @@ namespace testing {
 void set_prompt_loans(bool available);
 // Every offered tree runs, whatever it costs.
 void set_always_trees(bool always);
+// Scoring appends every input column's features after each of these
+// blocks (BF16 [3072, blocks] a column). Null: off.
+struct FeatureSink {
+    std::vector<int> blocks;
+    std::vector<std::uint16_t> words;
+};
+void set_feature_sink(FeatureSink* sink);
 }
 
 struct ProgramLayout {
@@ -82,13 +108,13 @@ struct ProgramLayout {
     // with its smaller pair of staging buffers (0: every call fits).
     int resident_columns = 0;
     std::size_t prompt_required = 0;
-    TensorRegion ids, positions, pages, missing, hidden, logits, readout, invalid;
+    TensorRegion ids, positions, every_key, pages, missing, hidden, logits, readout, invalid;
     TensorRegion logprobs, top_ids, top_values, candidates, candidate_values;
     TensorRegion rows, slots, locations, append, configs, sampled, counts, masks, nonfinite;
     TensorRegion packed_failures;
     LayoutRegion sample;
     TensorRegion draft_ids, carry, previous, embeddings, draft_hidden, winners, acceptance, counts_copy;
-    TensorRegion confidence;
+    TensorRegion confidence; // of one row's drafts, a column each
     bool dynamic_ablation = false;
     TensorRegion cut_switch;
     TensorRegion draft_candidates, draft_q;
@@ -96,12 +122,31 @@ struct ProgramLayout {
     float draft_min_p = 0.0F;
     TensorRegion image_cells;
     GdnReplayRecordLayout replay;
+    std::optional<BlockDraftLayout> block;
+    TensorRegion features; // its target readouts, every column
+    int feature_rows = 0;
+    [[nodiscard]] std::size_t feature_bytes(int columns) const noexcept {
+        return feature_rows ? (2ULL * feature_rows * columns + 255) / 256 * 256 : 0;
+    }
     // free-cache-resume: generated state is cached and resumed too.
     bool free_resume = false;
     bool prefill_groups = false;
     // Drafts of a verification: the MTP chain's in any batch, and a
     // copy's from the history in a batch of one.
     int drafts = 0, copies = 0;
+    bool mtp = false; // the chain drafts them, else the DFlash2 block
+    // Each round of one request verifies the prefix of its `drafts`
+    // that their confidence makes worthwhile (--draft-tokens auto).
+    bool auto_drafts = false;
+    // Several requests verify this many (measured, design 16.10).
+    int batch_drafts(int rows) const noexcept {
+        return !auto_drafts || rows < 2 ? drafts : rows <= 4 ? std::min(drafts, 1) : 0;
+    }
+    // The longest round that drafts inside its own graph.
+    int chain_drafts() const noexcept { return auto_drafts ? std::min(drafts, 1) : drafts; }
+    int stages() const noexcept { return auto_drafts ? proposal_stages(drafts, mtp) : 0; }
+    // The longest round of one row whose drafts were made before it.
+    int ready_drafts() const noexcept { return auto_drafts ? std::max(copies, drafts) : copies; }
     std::uint32_t copy_match = 0;
     int window() const noexcept { return std::max(drafts, copies); }
     // Trees: the most paths (0: none), the columns of each kind's tree
@@ -288,7 +333,7 @@ private:
     int prompt_limit() const noexcept;
     void run(std::span<const SequenceHandle> rows, int width, bool decode, bool head, bool verify = false,
              runtime::TokenMaskProvider* masks = nullptr, bool copied = false,
-                 const DraftPaths* paths = nullptr);
+                 const DraftPaths* paths = nullptr, std::span<const PinnedUpload> beside = {});
     void decode_head(std::span<const SequenceHandle> rows, int width, runtime::TokenMaskProvider* masks, int batch);
     void forward_body(const SparseMqaCall& sparse, std::span<GdpState> recurrent,
                       bool decode, bool head, int landing_slots, Tensor embedded = {}, DeviceSpan borrowed = {},
@@ -297,26 +342,36 @@ private:
     Tensor image_input(SequenceHandle s, const Tensor& ids);
     DecodeGraphExecutable& graph(int batch, int width, int bound, bool copied = false, bool tree = false);
     // `row` and `column` place a grouped prompt's maps beside the others'.
+    // `beside`: up to five uploads of the caller's, taken in the same launch.
     SparseMqaCall page_call(std::span<const SequenceHandle> rows, int shift, int width, bool verify = false,
-                            int row = 0, int column = 0, PinnedUpload beside = {});
+                            int row = 0, int column = 0, std::span<const PinnedUpload> beside = {});
     // A lane's whole remaining prompt, or 0 when it must run alone.
     [[nodiscard]] int group_unit(SequenceHandle s) const noexcept;
     [[nodiscard]] int group_limit() const noexcept;
     // With `runners` each step keeps its four best tokens and scores.
-    int propose(const SparseMqaCall& target, bool runners = false);
+    // One row can draft just tokens [from, to) of its chain.
+    int propose(const SparseMqaCall& target, bool runners = false, int from = 0, int to = 0);
     SparseMqaCall draft_call(std::span<const SequenceHandle> rows, int shift, int width);
     // The first `n` columns of one of those rows, lent or resident.
     [[nodiscard]] Tensor prompt_rows(PromptRows which, int n) const;
-    DeviceSpan lent_rows_;
+    DeviceSpan lent_rows_, lent_features_;
+    [[nodiscard]] Tensor feature_rows(int n) const;
     void record_history(SequenceHandle s, int offset, int width, bool first_ready = false, Tensor embedded = {});
+    // The same columns' readouts into the DFlash2 rings.
+    // `counts`: the leading columns each row keeps, all when empty.
+    void record_context(std::span<const SequenceHandle> rows, int offset, int width, std::span<const int> counts = {});
+    void propose_block(const SparseMqaCall& target);
+    // Drafts one row and reads their confidence: the drafts to verify.
+    int propose_ahead(SequenceHandle s, int drafts, std::span<const PinnedUpload> inputs);
     // The drafts a row can verify this round, or nothing when its
     // draw needs the ordinary route.
     std::optional<int> draft_extent(const Lane& l, std::uint32_t remaining, std::size_t row,
                                     const runtime::TokenMaskProvider* masks) const;
-    // `copied` replaces a single row's MTP proposals.
+    // `copied` replaces a single row's MTP proposals. `ahead`: one row
+    // drafts first and verifies what propose_ahead chose.
     PendingBatch speculate(std::span<const SequenceHandle> rows, std::span<const int> extents, int drafts,
                            runtime::TokenMaskProvider* provider, std::span<const TokenId> copied = {},
-                 const DraftPaths* paths = nullptr);
+                           const DraftPaths* paths = nullptr, bool ahead = false);
     void index_copies(std::uint32_t slot, std::size_t end);
     // The continuation of the lane's longest earlier match, or nothing.
     runtime::speculative::NgramMatch find_copy(SequenceHandle s, std::uint32_t remaining);
@@ -356,6 +411,7 @@ private:
     std::optional<VisionEvents> vision_events_;
     std::unique_ptr<PinnedHostBuffer> flags_;
     StateViews state_;
+    std::optional<BlockDrafter> block_;
     GdnReplayRecords records_;
     std::vector<ops::GdnReplayFoldPlan> folds_;
     // Destroy lane permits before the pool, and the pool before its backing.
@@ -381,6 +437,7 @@ private:
     std::vector<Lane> lanes_;
     std::vector<std::unique_ptr<runtime::speculative::NgramProposer>> proposers_; // one a lane
     runtime::speculative::CopyPolicy copy_policy_;
+    runtime::speculative::DraftDepthPolicy depth_policy_;
     std::vector<DeviceKVPageLease> shadow_pages_; // two a side path, kept
     ablate::GateTable gate_table_;
     std::vector<std::uint16_t> gate_rows_;
@@ -432,7 +489,10 @@ private:
     [[nodiscard]] std::size_t ahead_bytes(int columns, std::size_t room) const;
     void copy_ahead(DeviceSpan ring);
     std::uint64_t graph_allowance_ = 0, graph_bytes_ = 0;
-    std::vector<DecodeGraphExecutable> graphs_;
+    std::vector<DecodeGraphExecutable> graphs_, proposals_;
+    std::array<float, kMaxDrafts> odds_{}; // the last proposal's confidence
+    int proposed_ = 0;                     // its drafts, and its time
+    double proposal_ms_ = 0;
 };
 
 } // namespace infernix::models::mistral5

@@ -139,18 +139,19 @@ void automatic_depth(EngineOptions options, const std::vector<Trial>& cases, boo
         return a.fits && b.fits && a.vram.weights_bytes == b.vram.weights_bytes &&
                a.vram.minimum_reservation_bytes == b.vram.minimum_reservation_bytes;
     };
-    check(one.vram.weights_bytes > plain.vram.weights_bytes && same(one, Engine::plan(automatic)), "auto K1 plan");
+    check(one.vram.weights_bytes > plain.vram.weights_bytes, "K1 plan");
     fixed.speculative.draft_tokens = 0;
     check(same(one, Engine::plan(fixed)), "implicit K1 plan");
     fixed.speculative.draft_tokens = 3;
     check(!same(one, Engine::plan(fixed)), "fixed draft depth ignored");
+    fixed.speculative.draft_tokens = 0;
     fixed.speculative.draft_tokens_auto = true;
-    check(same(one, Engine::plan(fixed)), "automatic depth cap");
-    auto lanes = automatic;
-    lanes.max_concurrency = 2;
-    auto off = options;
-    off.max_concurrency = 2;
-    check(same(Engine::plan(lanes), Engine::plan(off)), "multiple lanes should select plain");
+    check(same(Engine::plan(automatic), Engine::plan(fixed)), "automatic drafter and automatic length plan");
+    for (const auto count : {4U, 5U}) {
+        auto lanes = automatic, expected = count == 4 ? fixed : options;
+        lanes.max_concurrency = expected.max_concurrency = count;
+        check(same(Engine::plan(lanes), Engine::plan(expected)), "automatic drafting ends at four lanes");
+    }
     auto scoring = automatic;
     scoring.purpose = EnginePurpose::CausalScoring;
     check(Engine::plan(scoring).vram.weights_bytes == plain.vram.weights_bytes, "scoring loaded a draft");
@@ -209,8 +210,8 @@ void automatic_depth(EngineOptions options, const std::vector<Trial>& cases, boo
         const bool screened = std::getenv("INFERNIX_TEST_MISTRAL5_SCREENED") != nullptr;
         check(engine.load_summary().draft_head_screen == (selected && screened), "wrong automatic screen");
     }
-    check(spec.backend == SpeculativeBackend::Mtp && spec.draft_tokens == 1 &&
-          !spec.backend_auto && !spec.draft_tokens_auto, "automatic backend unresolved");
+    check(spec.backend == SpeculativeBackend::Mtp && spec.draft_tokens == 7 &&
+          !spec.backend_auto && spec.draft_tokens_auto, "automatic backend unresolved");
     check(spec.ngram_draft_tokens == 7 && !spec.ngram_draft_tokens_auto, "automatic copies unresolved");
     for (std::size_t i = 0; i < cases.size(); ++i) {
         const auto& t = cases[i];
@@ -267,7 +268,8 @@ void check_packed_failures() {
     }
 }
 
-void concurrent_chain(EngineOptions options, KvCacheStorage storage, unsigned depth) {
+void concurrent_chain(EngineOptions options, KvCacheStorage storage, unsigned depth,
+                      SpeculativeBackend backend = SpeculativeBackend::Mtp) {
     const auto head = options.speculative.proposal_head;
     options.speculative = {};
     options.kv_cache = storage;
@@ -320,7 +322,7 @@ void concurrent_chain(EngineOptions options, KvCacheStorage storage, unsigned de
     }
     options.max_concurrency = 8;
     options.use_cuda_graph = depth != 3;
-    options.speculative.backend = SpeculativeBackend::Mtp;
+    options.speculative.backend = backend;
     options.speculative.proposal_head = head;
     options.speculative.draft_tokens = depth;
     const auto full = Engine::plan(options);
@@ -357,11 +359,13 @@ void concurrent_chain(EngineOptions options, KvCacheStorage storage, unsigned de
     }
     const auto stats = engine.runtime_stats();
     const auto rounds = stats.execution.decode_by_batch[7].count;
-    std::printf("MTP K%u eight-row batches %llu accepted %llu/%llu frames %u\n", depth,
+    std::printf("%s K%u eight-row batches %llu accepted %llu/%llu frames %u\n",
+                backend == SpeculativeBackend::Mtp ? "MTP" : "DFlash2", depth,
                 static_cast<unsigned long long>(rounds), accepted, drafted, stats.memory.device.expert_frames);
     check(verification > stats.execution.decode_by_batch[0].count, "verified only solo rows");
     check(rounds && accepted && accepted < drafted && !stats.device_main_kv_occupied_pages &&
-          stats.memory.device.mtp_kv, "missing concurrent verification or leaked pages");
+          bool(stats.memory.device.mtp_kv) == (backend == SpeculativeBackend::Mtp),
+          "missing concurrent verification or leaked pages");
     if (storage == KvCacheStorage::Fp8E4M3Row256) {
         check(stats.expert_cache && stats.expert_cache->promotions > stats.expert_cache->frames,
               "missing cache replacement under pressure");
@@ -889,7 +893,7 @@ void sampled_trial(const char* path) {
     }
 }
 
-void test(const char* path, bool indexed_test) {
+void test(const char* path, bool indexed_test, bool block = false) {
     EngineOptions opts;
     opts.artifact_path = path;
     opts.max_context = 128;
@@ -966,9 +970,67 @@ void test(const char* path, bool indexed_test) {
         check(result.finish_reason == FinishReason::StopToken, "plain stop");
         cases.push_back({cases[1].input, stop, std::move(result.generated_token_ids), result.finish_reason});
     }
-    opts.speculative.backend = SpeculativeBackend::Mtp;
+    opts.speculative.backend = block ? SpeculativeBackend::DFlash2 : SpeculativeBackend::Mtp;
     opts.max_concurrency = 1;
-    if (indexed_test) {
+    if (block) {
+        // A prompt past the sliding layers' rings, with the prefix cache
+        // restoring them, then copies from the history between drafts.
+        auto wide = opts;
+        wide.max_context = 6144;
+        wide.prefill_chunk = 2048;
+        wide.kv_cache = KvCacheStorage::Int8Group64;
+        wide.use_cuda_graph = true;
+        wide.speculative.backend = SpeculativeBackend::None;
+        Trial t, story;
+        std::vector<TokenId> next;
+        std::vector<TokenId> again;
+        {
+            Engine plain(wide);
+            const auto words = plain.tokenize_text("def area(width, height):\n    return width * height\n\n# Paris and Rome\n");
+            for (int i = 0; i < 5000; ++i) { t.input.push_back(words[(i * 7 + i / 97) % words.size()]); }
+            t.request.output.raw = true;
+            t.request.stop.include_model_defaults = false;
+            t.request.execution.requested_output_tokens = 64;
+            t.request.execution.sampling.temperature = 0.0F;
+            t.plain = plain.generate(plain.prepare_tokens(t.input), t.request).generated_token_ids;
+            next = t.input;
+            next.insert(next.end(), t.plain.begin(), t.plain.end());
+            again = plain.generate(plain.prepare_tokens(next), t.request).generated_token_ids;
+            story.input = plain.tokenize_text("A short story about a lighthouse keeper and the storm.\n\n");
+            story.request = t.request;
+            story.request.execution.requested_output_tokens = 128;
+            story.request.execution.sampling = {};
+            story.request.execution.sampling.seed = 401;
+            story.plain = plain.generate(plain.prepare_tokens(story.input), story.request).generated_token_ids;
+        }
+        wide.speculative.backend = SpeculativeBackend::DFlash2;
+        wide.speculative.draft_tokens_auto = true;
+        wide.speculative.ngram_draft_tokens = 7;
+        wide.context_cache.enabled = true;
+        wide.context_cache.host_capacity_bytes = 2ULL << 30;
+        Engine engine(wide);
+        const auto first = engine.generate(engine.prepare_tokens(t.input), t.request);
+        const auto resumed = engine.generate(engine.prepare_tokens(next), t.request);
+        std::printf("DFlash2 long prompt: accepted %llu/%llu, resumed %llu/%llu after %u cached tokens\n",
+                    static_cast<unsigned long long>(first.speculative.accepted_tokens),
+                    static_cast<unsigned long long>(first.speculative.drafted_tokens),
+                    static_cast<unsigned long long>(resumed.speculative.accepted_tokens),
+                    static_cast<unsigned long long>(resumed.speculative.drafted_tokens), resumed.reused_prompt_tokens);
+        check(engine.options().speculative.draft_tokens == 7 && engine.options().speculative.draft_tokens_auto,
+              "automatic DFlash2 length");
+        check(first.generated_token_ids == t.plain && resumed.generated_token_ids == again, "DFlash2 past its rings or resumed");
+        check(resumed.reused_prompt_tokens > 4096 && first.speculative.rounds && resumed.speculative.accepted_tokens,
+              "DFlash2 resumed without its context");
+        const auto told = engine.generate(engine.prepare_tokens(story.input), story.request);
+        std::printf("DFlash2 story: accepted %llu/%llu, rounds by length", static_cast<unsigned long long>(told.speculative.accepted_tokens),
+                    static_cast<unsigned long long>(told.speculative.drafted_tokens));
+        for (const auto n : told.speculative.rounds_by_draft_length) { std::printf(" %llu", static_cast<unsigned long long>(n)); }
+        std::puts("");
+        check(told.generated_token_ids == story.plain, "DFlash2 sampled story");
+        const auto& lengths = told.speculative.rounds_by_draft_length;
+        check(std::count_if(lengths.begin(), lengths.end(), [](auto n) { return n != 0; }) > 1, "one length all along");
+    }
+    if (indexed_test && !block) {
         opts.speculative.draft_tokens = 3;
         opts.speculative.proposal_head = ProposalHead::Full;
         const auto full = Engine::plan(opts);
@@ -1014,14 +1076,15 @@ void test(const char* path, bool indexed_test) {
         confidence_cut(opts, cases);
         return;
     }
+    const auto backend = opts.speculative.backend;
     for (const auto depth : {1U, 3U, 7U}) {
         opts.speculative.draft_tokens = depth;
         const auto plan = Engine::plan(opts);
         check(plan.fits && plan.vram.weights_bytes > plain_plan.vram.weights_bytes &&
               plan.vram.minimum_reservation_bytes > plain_plan.vram.minimum_reservation_bytes, "missing draft cost");
         Engine engine(opts);
-        check(engine.options().speculative.backend == SpeculativeBackend::Mtp &&
-              engine.options().speculative.draft_tokens == depth, "MTP not resolved");
+        check(engine.options().speculative.backend == backend &&
+              engine.options().speculative.draft_tokens == depth, "drafter not resolved");
         std::size_t accepted = 0, drafted = 0;
         for (const auto& t : cases) {
             const auto result = engine.generate(engine.prepare_tokens(t.input), t.request);
@@ -1040,7 +1103,7 @@ void test(const char* path, bool indexed_test) {
                 throw std::runtime_error("MTP vs plain");
             }
             check(result.finish_reason == t.reason, "MTP finish reason");
-            check(stats.enabled && stats.backend == SpeculativeBackend::Mtp && stats.draft_window == depth, "stats");
+            check(stats.enabled && stats.backend == backend && stats.draft_window == depth, "stats");
             if (!t.request.execution.constraint.empty()) {
                 check(!stats.rounds && stats.fallback_steps, "constrained step should use plain sampler");
             } else if (t.plain.size() > 2) {
@@ -1070,8 +1133,13 @@ void test(const char* path, bool indexed_test) {
         const auto retry = engine.generate(engine.prepare_tokens(t.input), t.request);
         check(retry.generated_token_ids == t.plain, "stale provisional state on reuse");
         const auto stats = engine.runtime_stats();
-        check(stats.memory.device.mtp_kv && !stats.device_main_kv_occupied_pages &&
+        check(bool(stats.memory.device.mtp_kv) == !block && !stats.device_main_kv_occupied_pages &&
               stats.speculative_accepted_tokens >= accepted, "chain resource and acceptance counters");
+    }
+    if (block) {
+        for (const auto depth : {2U, 7U}) { concurrent_chain(opts, KvCacheStorage::Int8Group64, depth, backend); }
+        std::puts("PASS DFlash2 vs plain, alone, eight at once, past its rings and resumed");
+        return;
     }
     automatic_depth(opts, cases);
     concurrent_chain(opts, KvCacheStorage::BFloat16, 1);
@@ -1085,8 +1153,10 @@ int main(int argc, char** argv) {
     const bool target = argc == 2 && std::string_view(argv[1]) == "--target";
     const bool sampled = argc == 2 && std::string_view(argv[1]) == "--sampled";
     const bool rows = argc == 2 && std::string_view(argv[1]) == "--rows";
+    const bool block = argc == 2 && std::string_view(argv[1]) == "--dflash2";
     const bool indexed = target || sampled || (argc == 2 && std::string_view(argv[1]) == "--indexed");
-    const auto* path = std::getenv(indexed ? "INFERNIX_TEST_MISTRAL5_INDEXED" : "INFERNIX_TEST_MISTRAL5_FULL");
+    const auto* path = std::getenv(block ? "INFERNIX_TEST_MISTRAL5_DFLASH2" : indexed ? "INFERNIX_TEST_MISTRAL5_INDEXED"
+                                                                                   : "INFERNIX_TEST_MISTRAL5_FULL");
     if (!path || !*path) { return 77; }
     try {
         if (argc == 3 && std::string_view(argv[1]) == "--kv") {
@@ -1122,7 +1192,7 @@ int main(int argc, char** argv) {
             target_trial(path, Mistral5Weights::Default);
             return 0;
         }
-        test(path, indexed);
+        test(path, indexed, block);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

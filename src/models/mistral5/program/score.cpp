@@ -33,6 +33,7 @@ TrunkWorkspace prompt_workspace_bytes(const TextTrunk& trunk, int columns, int c
                                       PromptExperts prompt, bool q8_dual_int8) {
     auto bytes = trunk_workspace_bytes(trunk, columns, context, storage, prompt, false, q8_dual_int8);
     if (trunk.draft) { bytes.main = std::max(bytes.main, mtp_history_workspace_bytes(trunk.draft->stem, columns)); }
+    if (trunk.block) { bytes.main = std::max(bytes.main, block_context_bytes(*trunk.block, columns)); }
     return bytes;
 }
 
@@ -61,7 +62,9 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
     plan.prefill_groups = plan.generation && options.prefill_groups && plan.lanes > 1 && !plan.dynamic_ablation &&
                           !trunk.lossless && !options.expert_a4_activations &&
                           std::find(asked.begin(), asked.end(), FastPath::PrefillGroups) != asked.end();
-    if (trunk.draft) {
+    if (trunk.draft || trunk.block) {
+        plan.mtp = trunk.draft.has_value();
+        plan.auto_drafts = options.speculative.draft_tokens_auto;
         plan.drafts = static_cast<int>(options.speculative.draft_tokens);
         if (plan.drafts < 1 || plan.drafts > kMaxDrafts || plan.lanes < 1 || plan.lanes > kMaxLanes || !plan.generation) {
             throw std::invalid_argument("invalid Mistral 5 chain layout");
@@ -83,7 +86,7 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
     }
     const int columns = plan.columns();
     plan.state = plan_state(trunk.config, {plan.lanes, plan.lanes, physical_pages,
-                                           plan.drafts ? physical_pages : 0, options.kv_cache,
+                                           plan.mtp ? physical_pages : 0, options.kv_cache,
                                            trunk.lossless && options.kv_cache == KvCacheStorage::BFloat16,
                                            elastic_pages});
     if (elastic_pages) { plan.kv_base_pages = std::min(physical_pages, static_cast<std::uint32_t>(plan.pages_per_lane + plan.shadow_pages())); }
@@ -105,15 +108,17 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         plan.resident_columns = std::min(columns, std::max(kResidentPromptColumns, plan.decode_columns()));
     }
     const int resident = plan.resident_columns;
+    if (trunk.block) { plan.feature_rows = trunk.block->config.features(); }
     auto scratch = trunk_workspace_bytes(trunk, resident, plan.context, options.kv_cache, plan.prompt_experts,
                                          plan.bf16_prompt_mma, plan.q8_dual_int8);
     if (resident < columns) {
         plan.prompt_required = prompt_loan_bytes(prompt_workspace_bytes(trunk, plan.chunk, plan.context,
                                                                          options.kv_cache, plan.prompt_experts,
                                                                          plan.q8_dual_int8)) +
-                               prompt_rows_bytes(plan.chunk) + kPromptStagingSlots * record;
-        if (plan.lanes == 1 && plan.drafts == 3) {
-            // The verification of a K3 round stages its records beside
+                               prompt_rows_bytes(plan.chunk) + plan.feature_bytes(plan.chunk) +
+                               kPromptStagingSlots * record;
+        if (plan.lanes == 1 && plan.drafts >= 3) {
+            // A verification this wide stages its records beside
             // its own scratch (Program::start_expert_history).
             const auto verify = trunk_workspace_bytes(trunk, plan.drafts + 1, plan.context, options.kv_cache);
             scratch.experts = std::max(scratch.experts, (verify.experts + 255) / 256 * 256 +
@@ -143,6 +148,11 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         main = std::max({main, mtp_history_workspace_bytes(trunk.draft->stem, resident),
                          draft_workspace_bytes(*trunk.draft, plan.lanes, plan.context)});
     }
+    if (trunk.block) {
+        plan.block = plan_block_draft(b, *trunk.block, plan.lanes, plan.context, plan.drafts);
+        plan.features = b.add_tensor(DType::BF16, {plan.feature_rows, resident}, 256, "DFlash2 target readouts");
+        main = std::max({main, block_context_bytes(*trunk.block, resident), block_draft_bytes(*trunk.block, *plan.block)});
+    }
     plan.main = b.add(main, 256, "main workspace");
     plan.experts = b.add(scratch.experts, 256, "expert workspace");
     if (trunk.vision) {
@@ -153,6 +163,7 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
                          plan.staging_slots, 256, "MXFP4 staging");
     plan.ids = b.add_tensor(DType::I32, {std::max(columns, plan.context)}, 256, "tokens");
     plan.positions = b.add_tensor(DType::I32, {plan.context}, 256, "positions");
+    plan.every_key = b.add_tensor(DType::I32, {std::max(2048, plan.decode_columns())}, 256, "every key visible");
     plan.pages = b.add_tensor(DType::I32, {plan.pages_per_lane, plan.lanes + std::max(0, plan.paths - 1)}, 256, "main and index table");
     plan.missing = b.add_tensor(DType::I32, {512}, 256, "nonresident frames");
     plan.hidden = b.add_tensor(DType::BF16, {kWidth, resident}, 256, "hidden");
@@ -188,6 +199,9 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
             const int packed = trunk.head.qtype == QType::BF16_P12 ? trunk.head.k : 0;
             sample = std::max(sample, ops::screened_head_workspace_bytes(vocab, screen_limit, {}, packed));
         }
+        if (plan.auto_drafts) {
+            plan.confidence = b.add_tensor(DType::FP32, {4, plan.drafts}, 256, "one row's draft confidence");
+        }
         if (trunk.draft || trunk.vision) {
             // Image input is written before a prompt's loan is taken.
             plan.embeddings = b.add_tensor(DType::BF16, {kWidth, trunk.vision ? columns : resident}, 256,
@@ -200,6 +214,8 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
             }
             if (plan.draft_min_p > 0) {
                 plan.confidence = b.add_tensor(DType::FP32, {1}, 256, "one-row MTP head confidence");
+            }
+            if (plan.draft_min_p > 0 || plan.auto_drafts) {
                 const int rows = trunk.draft->proposal ? trunk.draft->proposal->weight.n : vocab;
                 sample = std::max(sample, ops::argmax_with_probability_workspace_bytes(DType::FP32, rows, rows, 1));
             }
@@ -272,6 +288,8 @@ Program::Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& devi
     std::vector<int> sequence(std::max(plan_.context, plan_.lanes * plan_.pages_per_lane));
     std::iota(sequence.begin(), sequence.end(), 0);
     arena_.copy_from_host(sequence.data(), plan_.positions.region.bytes, plan_.positions.region.offset);
+    const std::vector<std::byte> ones(plan_.every_key.region.bytes, std::byte{0xff});
+    arena_.copy_from_host(ones.data(), ones.size(), plan_.every_key.region.offset);
     if (!plan_.generation) {
         arena_.copy_from_host(sequence.data(), plan_.pages.region.bytes, plan_.pages.region.offset);
     }
@@ -292,6 +310,7 @@ Program::Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& devi
     }
     const auto pages = kv_ ? kv_->span() : backing_;
     state_ = plan_.state.bind(backing_, zero, flags, pages);
+    if (plan_.block) { block_.emplace(trunk, *plan_.block, backing_, plan_.positions.bind(backing_)); }
     if (plan_.window()) {
         records_ = GdnReplayRecords(backing_, plan_.replay);
         for (int k = 1; k <= plan_.window(); ++k) {
@@ -381,6 +400,11 @@ void Program::reset_memory_peaks() noexcept {
     expert_.reset_peak();
 }
 
+namespace {
+testing::FeatureSink* feature_sink = nullptr;
+}
+void testing::set_feature_sink(FeatureSink* sink) { feature_sink = sink; }
+
 ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, const ScoreOptions& options) {
     if (plan_.generation) { throw std::logic_error("scoring on a generation Program"); }
     const auto tokens = prompt.token_ids();
@@ -448,10 +472,17 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
             call.prompt = true;
             call.sparse = {.batch = {.block_tables = pages, .table_rows = table_row, .positions = pos,
                                       .batch = 1, .width = width, .context_bound = start + width},
-                           .index_tables = pages, .index_slots = pos, .blocked_slots = pos, .max_context = plan_.context};
+                           .index_tables = pages, .index_slots = pos, .blocked_slots = pos, .max_context = plan_.context,
+            .every_key = plan_.every_key.bind(backing_)};
             if (!features.empty() && start <= read_at && read_at < start + width) {
                 call.readout = plan_.readout.bind(backing_);
                 call.readout_column = read_at - start;
+            }
+            DeviceBuffer tapped;
+            if (feature_sink) {
+                const int rows = static_cast<int>(feature_sink->blocks.size()) * kWidth;
+                tapped = DeviceBuffer(std::size_t(rows) * width * 2);
+                call.taps = {feature_sink->blocks, Tensor(tapped.p, DType::BF16, {rows, width})};
             }
             Tensor hidden = plan_.hidden.bind(backing_).slice(1, 0, width);
             if (tier_) {
@@ -467,6 +498,13 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
                 cache_->enqueue_route_download(stream, width);
                 sync();
                 cache_->after_round(stream, width, 0);
+            }
+            if (feature_sink) {
+                auto& words = feature_sink->words;
+                const auto old = words.size();
+                words.resize(old + tapped.bytes / 2);
+                CUDA_CHECK(cudaMemcpyAsync(words.data() + old, tapped.p, tapped.bytes, cudaMemcpyDeviceToHost, stream));
+                sync();
             }
             for (int at = std::max(start, begin); at < start + width; at += kTile) {
                 const int columns = std::min(kTile, start + width - at);

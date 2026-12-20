@@ -53,7 +53,7 @@ RequestBasePlan Program::plan_request(PreparedPrompt&& prompt, const runtime::Re
         throw std::invalid_argument("Mistral 5 needs a nonempty prompt within context and --vision for images");
     }
     const auto n = static_cast<std::uint32_t>(data->token_ids.size());
-    if (prefix_ && data->reusable && options.allow_prefix_reuse && plan_.drafts) {
+    if (prefix_ && data->reusable && options.allow_prefix_reuse && plan_.mtp) {
         data->include_draft_successors();
     }
     const auto capacity = plan_.context - n + 1;
@@ -125,7 +125,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         if (!prefix_ || !source.reused_tokens ||
             (resume ? source.reused_tokens > target : source.reused_tokens >= base.limits.prompt_tokens) ||
             q.path.size() != source.reused_tokens / pc::kBlockTokens ||
-            (plan_.drafts && source.reused_tokens % pc::kBlockTokens == 0)) {
+            (plan_.mtp && source.reused_tokens % pc::kBlockTokens == 0)) {
             return {.source_valid = false};
         }
         auto& index = prefix_->index();
@@ -172,7 +172,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         next.draws.reserve(next.options.constraint.steps.size());
         if (const int window = plan_.window()) {
             auto& stats = next.speculation;
-            if (plan_.drafts) { stats.backend = SpeculativeBackend::Mtp; }
+            if (plan_.drafts) { stats.backend = plan_.mtp ? SpeculativeBackend::Mtp : SpeculativeBackend::DFlash2; }
             stats.enabled = true;
             stats.draft_window = plan_.drafts;
             stats.accepted_per_position.resize(window);
@@ -195,7 +195,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
                                base.prompt->media_exclusions, prefix_->taps()); }
         // A full-page MTP snapshot at F would share an unwritten
         // draft position F-1. Leave that last page private instead.
-        if (plan_.drafts) {
+        if (plan_.mtp) {
             for (auto& tap : p.taps) {
                 if (tap.position % pc::kBlockTokens == 0) { --tap.position; }
             }
@@ -482,6 +482,7 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
     const bool timed = plan_.paths && rows.size() == 1;
     runtime::speculative::NgramMatch copy;
     DraftPaths tree;
+    bool ahead = false; // drafted first, the verified prefix chosen then
     const auto verify_tree = [&] {
         std::array<int, kMaxPaths> extents{};
         for (int p = 0; p < tree.count; ++p) { extents[p] = static_cast<int>(tree.drafts[p].size()); }
@@ -519,6 +520,12 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
             const auto end = std::min(held, static_cast<std::size_t>(plan_.context));
             drafts = std::clamp(static_cast<int>(end) - static_cast<int>(l.processed) - 1, 0, drafts);
         }
+        drafts = std::min(drafts, plan_.batch_drafts(static_cast<int>(rows.size())));
+        // A row short of room verifies all it can, in one graph.
+        ahead = plan_.auto_drafts && rows.size() == 1 && drafts == plan_.drafts &&
+                lane(rows[0]).options.constraint.empty();
+        if (ahead) { return speculate(rows, std::span(extents).first(1), drafts, masks, {}, nullptr, true); }
+        drafts = std::min(drafts, plan_.chain_drafts());
         for (auto& extent : extents) { extent = std::min(extent, drafts); }
         if (drafts && rows.size() == 1 && extents[0] == drafts) {
             tree = draft_tree(rows[0], drafts, masks);
@@ -529,6 +536,12 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
         return draw(rows, true, masks);
     }();
     batch.timing_ = elapsed(start, wait_ns_);
+    if (ahead) {
+        const int verified = static_cast<int>(batch.width_) - 1;
+        depth_policy_.observe(lane(rows[0]).depth, std::span(odds_).first(proposed_), verified,
+                              verified ? batch.licensed_[0] - 1 : 0, batch.timing_.elapsed_ns() * 1e-6, proposal_ms_,
+                              proposal_end(0, plan_.drafts, plan_.mtp));
+    }
     if ((copying || timed) && batch.failures_[0] == runtime::PendingRowFailure::None) {
         auto& l = lane(rows[0]);
         const auto ms = batch.timing_.elapsed_ns() * 1e-6;
@@ -618,6 +631,15 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
         }
         folds_.at(pending.width_ - 2).execute(std::span(folds).first(decisions.size()), device_.stream);
     }
+    if (pending.width_ > 1 && block_) {
+        std::array<int, kMaxLanes> kept{};
+        for (std::size_t i = 0; i < decisions.size(); ++i) {
+            const auto& d = decisions[i];
+            kept[i] = d.cancelled || d.failed ? 0 : static_cast<int>(d.accepted_tokens);
+        }
+        record_context(std::span(current_).first(decisions.size()), static_cast<int>(pending.winner_ * pending.width_),
+                       static_cast<int>(pending.width_), std::span(kept).first(decisions.size()));
+    }
     CommitResult result;
     result.row_count = decisions.size();
     for (std::size_t i = 0; i < decisions.size(); ++i) {
@@ -663,7 +685,7 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
             l = {};
             continue;
         }
-        if (pending.width_ > 1 && plan_.drafts) {
+        if (pending.width_ > 1 && plan_.mtp) {
             // A copy ran no draft step, so its first pair is not stored yet.
             record_history(current_[i], static_cast<int>((i + pending.winner_) * pending.width_), static_cast<int>(d.accepted_tokens),
                            !pending.copied_);

@@ -33,6 +33,11 @@ infernix_add_test(infernix_copy_policy_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_copy_policy.cpp"
   LIBRARIES infernix_runtime_support)
 
+# The same choice before drafting, for a serial drafter or several requests a round.
+infernix_add_test(infernix_draft_depth_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_draft_depth.cpp"
+  LIBRARIES infernix_runtime_support)
+
 infernix_add_test(infernix_draft_length_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_draft_length.cpp"
   LIBRARIES infernix_runtime_support)

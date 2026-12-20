@@ -182,7 +182,8 @@ SparseMqaCall Program::path_call(SequenceHandle s, const DraftPaths& paths) {
     upload_pinned(append.data, physical.data(), n * sizeof(int), stream);
     return {.batch = {.block_tables = table, .table_rows = selectors, .positions = locations,
                       .batch = paths.count, .width = width, .context_bound = start + width},
-            .index_tables = table, .index_slots = append, .blocked_slots = append, .max_context = plan_.context};
+            .index_tables = table, .index_slots = append, .blocked_slots = append, .max_context = plan_.context,
+            .every_key = plan_.every_key.bind(backing_)};
 }
 
 void Program::commit_path(SequenceHandle s, const PendingBatch& batch, int accepted) {

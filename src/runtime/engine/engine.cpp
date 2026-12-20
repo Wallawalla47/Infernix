@@ -125,7 +125,7 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
                            nlohmann::json::array({"MistralLarge5ForCausalLM"});
         }
         if (mistral5 && engine_options.purpose == EnginePurpose::Generation &&
-            (engine_options.speculative.backend_auto || engine_options.speculative.backend == SpeculativeBackend::Mtp)) {
+            (engine_options.speculative.backend_auto || engine_options.speculative.backend != SpeculativeBackend::None)) {
             mistral5_q2_draft = models::mistral5::has_q2_draft(reader);
             const auto& proposal = text->second.proposal;
             mistral5_indexed = proposal && proposal->indexed && proposal->rows == 131072;

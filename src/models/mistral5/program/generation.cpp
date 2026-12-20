@@ -27,7 +27,7 @@ void Program::count(int index, std::span<const TokenId> tokens) {
 // Main and draft pages belong to the same lease. Every compact row
 // carries its own table selector, absolute positions and physical slots.
 SparseMqaCall Program::page_call(std::span<const SequenceHandle> rows, int shift, int width, bool verify,
-                                 int row, int column, PinnedUpload beside) {
+                                 int row, int column, std::span<const PinnedUpload> beside) {
     const int batch = static_cast<int>(rows.size());
     const int n = batch * width;
     if (batch < 1 || row < 0 || row + batch > plan_.lanes || width < 1 || column < 0 || column + n > plan_.columns() ||
@@ -86,14 +86,17 @@ SparseMqaCall Program::page_call(std::span<const SequenceHandle> rows, int shift
             physical[at] = static_cast<int>(page) * kPagedKVPageSize + t % kPagedKVPageSize;
         }
     }
-    const std::array<PinnedUpload, 4> inputs{{{selectors.data, slots.data(), selectors.bytes()},
-                                              {append.data, physical.data(), mapped_bytes},
-                                              {positions.data, absolute.data(), ramp ? 0 : mapped_bytes}, beside}};
+    std::array<PinnedUpload, kMaxGroupedUploads> inputs{{{selectors.data, slots.data(), selectors.bytes()},
+                                                         {append.data, physical.data(), mapped_bytes},
+                                                         {positions.data, absolute.data(), ramp ? 0 : mapped_bytes}}};
+    if (beside.size() > inputs.size() - 3) { throw std::logic_error("too many Mistral 5 inputs beside a page map"); }
+    std::copy(beside.begin(), beside.end(), inputs.begin() + 3);
     upload_pinned_group(inputs, stream);
     if (ramp) { positions = plan_.positions.bind(backing_).slice(0, bound - width, width); }
     return {.batch = {.block_tables = pages, .table_rows = selectors, .positions = positions,
                       .batch = batch, .width = width, .context_bound = bound},
-            .index_tables = pages, .index_slots = append, .blocked_slots = append, .max_context = plan_.context};
+            .index_tables = pages, .index_slots = append, .blocked_slots = append, .max_context = plan_.context,
+            .every_key = plan_.every_key.bind(backing_)};
 }
 
 Tensor Program::image_input(SequenceHandle s, const Tensor& ids) {
@@ -199,7 +202,9 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
     const bool verify = decode && width > 1;
     // With a one-row confidence cut or a copy the proposals are already
     // materialized and the selected graph verifies just their prefix.
-    if (verify && !copied && !(batch == 1 && plan_.draft_min_p > 0)) { propose(sparse); }
+    if (verify && !copied && block_) {
+        propose_block(sparse);
+    } else if (verify && !copied && !(batch == 1 && plan_.draft_min_p > 0)) { propose(sparse); }
     const auto ids = plan_.ids.bind(backing_).slice(0, 0, n);
     for (auto& cache : state_.attention) {
         if (cache.layer.kv.window.present()) { cache.layer.kv.window.slots = selectors; }
@@ -256,6 +261,7 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
         call.records = &records;
     } else if (decode) { call.source_slots = call.destination_slots = selectors; }
     auto hidden = prompt_rows(PromptRows::Hidden, n);
+    if (block_) { call.taps = {block_->taps(), feature_rows(n)}; }
     trunk_forward(model_, ids, call, hidden, nullptr, main_, expert_, device_.execution_view(),
                   {device_.transfer_stream, ready_, done_});
     if (head && !(decode && model_.target_screen)) {
@@ -316,6 +322,11 @@ Tensor Program::prompt_rows(PromptRows which, int n) const {
     return slot.bind(backing_).slice(1, 0, n);
 }
 
+Tensor Program::feature_rows(int n) const {
+    if (lent_features_.data) { return Tensor(lent_features_.data, DType::BF16, {plan_.feature_rows, n}); }
+    return plan_.features.bind(backing_).slice(1, 0, n);
+}
+
 int Program::prompt_limit() const noexcept {
     const bool lent = !plan_.prompt_required ||
                       (prompt_loans && cache_ && cache_->lendable_bytes() >= plan_.prompt_required);
@@ -323,11 +334,12 @@ int Program::prompt_limit() const noexcept {
 }
 
 void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, bool head, bool verify,
-                  runtime::TokenMaskProvider* masks, bool copied, const DraftPaths* paths) {
+                  runtime::TokenMaskProvider* masks, bool copied, const DraftPaths* paths,
+                  std::span<const PinnedUpload> beside) {
     const int batch = paths ? paths->count : static_cast<int>(rows.size());
     const int n = batch * width;
     if (batch < 1 || batch > (paths ? plan_.paths : plan_.lanes) || width < 1 ||
-        (verify ? (!decode || !head || width < 2 || width > (paths ? plan_.tree_drafts() : copied ? plan_.copies : plan_.drafts) + 1)
+        (verify ? (!decode || !head || width < 2 || width > (paths ? plan_.tree_drafts() : copied ? plan_.ready_drafts() : plan_.drafts) + 1)
                 : (width > plan_.chunk || (decode ? width != 1 : batch != 1)))) {
         throw std::logic_error("Mistral 5 generation batch");
     }
@@ -342,9 +354,9 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
         input[i] = l.tokens[l.processed];
     }
     // Verification already has packed anchors and proposals on device.
-    const auto sparse = paths ? path_call(rows.front(), *paths)
-        : page_call(rows, 0, width, verify, 0, 0, decode && !verify ? PinnedUpload{ids.data, input.data(), ids.bytes()}
-                                                                    : PinnedUpload{});
+    const PinnedUpload tokens{ids.data, input.data(), ids.bytes()};
+    if (decode && !verify) { beside = {&tokens, 1}; }
+    const auto sparse = paths ? path_call(rows.front(), *paths) : page_call(rows, 0, width, verify, 0, 0, beside);
     std::array<GdpState, 32> sequence;
     std::span<GdpState> recurrent = state_.recurrent;
     if (!decode) {
@@ -366,21 +378,21 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     // before the loan does, on every path.
     struct Arenas {
         WorkspaceArena &main, &expert;
-        DeviceSpan& rows;
+        DeviceSpan &rows, &features;
         std::optional<WorkspaceArena> saved_main, saved_expert;
         void enter(DeviceSpan m, DeviceSpan e) {
             saved_main.emplace(std::exchange(main, WorkspaceArena(m)));
             saved_expert.emplace(std::exchange(expert, WorkspaceArena(e)));
         }
         void leave() noexcept {
-            rows = {};
+            rows = features = {};
             if (saved_main) { main = std::move(*saved_main); }
             if (saved_expert) { expert = std::move(*saved_expert); }
             saved_main.reset();
             saved_expert.reset();
         }
         ~Arenas() { leave(); }
-    } arenas{main_, expert_, lent_rows_, {}, {}};
+    } arenas{main_, expert_, lent_rows_, lent_features_, {}, {}};
     DeviceSpan staged, ring;
     // Ends the copies before the ring goes back, on every path.
     struct AheadSpan {
@@ -400,7 +412,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
             need = prompt_workspace_bytes(model_, n, plan_.context, plan_.state.spec.storage, plan_.prompt_experts,
                                           plan_.q8_dual_int8);
         }
-        const auto scratch = wide ? prompt_loan_bytes(need) + prompt_rows_bytes(n) : 0;
+        const auto scratch = wide ? prompt_loan_bytes(need) + prompt_rows_bytes(n) + plan_.feature_bytes(n) : 0;
         std::size_t staging = 0;
         if (stage_.transfer && n >= 512) {
             // Only the full pinned bank uses this stream. All of its
@@ -433,6 +445,8 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
                 at = (at + 255) / 256 * 256;
                 lent_rows_ = {reinterpret_cast<void*>(at), prompt_rows_bytes(n)};
                 at += prompt_rows_bytes(n);
+                if (block_) { lent_features_ = {reinterpret_cast<void*>(at), plan_.feature_bytes(n)}; }
+                at += plan_.feature_bytes(n);
                 const auto expert_at = (at + need.main + 255) / 256 * 256;
                 arenas.enter({reinterpret_cast<void*>(at), need.main}, {reinterpret_cast<void*>(expert_at), need.experts});
             }
@@ -467,7 +481,8 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     }
     if (decode && head && model_.target_screen) { decode_head(rows, width, masks, batch); }
     if (plan_.drafts && !verify) {
-        for (int i = 0; i < batch; ++i) { record_history(rows[i], i * width, width, false, embedded); }
+        if (block_) { record_context(rows, 0, width); }
+        for (int i = 0; plan_.mtp && i < batch; ++i) { record_history(rows[i], i * width, width, false, embedded); }
     }
     // All expert branches and the draft history have joined compute. The
     // route log and actual landings are separate from staged records.

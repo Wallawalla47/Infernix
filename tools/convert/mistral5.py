@@ -13,6 +13,7 @@ from __future__ import annotations
 from dataclasses import dataclass, replace
 import json
 from pathlib import Path
+import struct
 from typing import Mapping
 
 import torch
@@ -33,7 +34,7 @@ from .sources.safetensors import SafetensorsSource, tensor_source
 
 ARCHITECTURE = "MistralLarge5ForCausalLM"
 MTP_ARCHITECTURE = "MistralLarge5MTP"
-COMPONENTS = ("text", "mtp", "vision")
+COMPONENTS = ("text", "mtp", "vision", "dflash2")
 PARAMS = "params.json"
 TOKENIZER = "tekken.json"
 MIXERS = {"M": "gdp", "*": "sparse_mqa"}
@@ -492,12 +493,16 @@ def expert_shape(params: Mapping) -> tuple[int, int, int]:
     return moe["num_experts"], moe["expert_latent_dim"], moe["expert_hidden_dim"]
 
 
-def build_model(base: SafetensorsSource, *, components: tuple[str, ...] = ("text",), packed_mtp=False) -> Model:
+def build_model(base: SafetensorsSource, *, components: tuple[str, ...] = ("text",), packed_mtp=False,
+                drafter: SafetensorsSource | None = None) -> Model:
     """The logical model of a consolidated Mistral 5 checkpoint (``params.json``, ``tekken.json``, shards): the text
-    component and, as ``components`` asks, the MTP drafter (``mtp``) and the Pixtral tower (``vision``, §6.1)."""
+    component and, as ``components`` asks, the MTP drafter (``mtp``), the Pixtral tower (``vision``, §6.1) and a
+    DFlash2 drafter trained for it (``dflash2``, from its own checkpoint ``drafter``)."""
 
     if "text" not in components or not set(components) <= set(COMPONENTS) or len(set(components)) != len(components):
         raise ValueError(f"Mistral 5 converts the text component with any of {COMPONENTS[1:]}")
+    if ("dflash2" in components) != (drafter is not None):
+        raise ValueError("the dflash2 component takes its drafter checkpoint (--source dflash2=PATH), and only it")
     root = Path(base.root)
     params = read_params(root)
     config = text_config(params)
@@ -507,9 +512,9 @@ def build_model(base: SafetensorsSource, *, components: tuple[str, ...] = ("text
     records = {"text": {"config": config, "resources": {TOKENIZER: resource}}}
     model = Model(records, resources={resource: tekken}, token_count=vocab, special_token_ids=tuple(range(specials)))
     entries, groups = text_entries(params)
-    if "mtp" in components:  # the drafter's logits come from the trunk's head (as Qwen4's MTP reads it)
-        entries = [replace(e, inputs=e.inputs + ("mtp/final_hidden",)) if e.name == "text/output_head" else e
-                   for e in entries]
+    # A drafter's logits come from the trunk's head (as Qwen4's MTP reads it).
+    readers = tuple(f"{c}/final_hidden" for c in ("mtp", "dflash2") if c in components)
+    entries = [replace(e, inputs=e.inputs + readers) if e.name == "text/output_head" else e for e in entries]
     _add_entries(model, base, entries, "text")
     shape = expert_shape(params)
     for block in validate_params(params):
@@ -529,7 +534,58 @@ def build_model(base: SafetensorsSource, *, components: tuple[str, ...] = ("text
         entries, groups = vision_entries(params)
         _add_entries(model, base, entries, "vision")
         model.packing_groups.extend(groups)
+    if drafter is not None:
+        from .qwen3_5 import _Builder
+
+        target = dflash2_target(params)
+        record = dflash2_config(drafter.config, target)
+        model.components["dflash2"] = {"config": record, "target": "text"}
+        _Builder(model).draft(drafter, record, target, "dflash2")
     return model
+
+
+def dflash2_target(params: Mapping) -> dict:
+    """The fields of the trunk a DFlash2 drafter's config is checked against."""
+    return {"hidden_size": params["dim"], "vocab_size": params["vocab_size"],
+            "num_hidden_layers": len(validate_params(params))}
+
+
+# What src/models/dflash2 and its Ops implement for Mistral 5 (TensorFold's NemoChonk-Nano DFlash2), refused here before
+# anything is written. The last layer attends to the whole context its reference keeps, its newest 16,384 tokens.
+DFLASH2_FULL_WINDOW, DFLASH2_TAPS = 16384, 5
+DFLASH2_GEOMETRY = {"intermediate_size": 12288, "num_attention_heads": 24, "num_key_value_heads": 8, "head_dim": 128,
+                    "num_hidden_layers": 5, "sliding_window": 4096, "max_position_embeddings": 1048576}
+DFLASH2_BLOCK = {"conv_kernel_size": 4, "conv_group_size": 16, "selector_rank": 256, "selector_top_k": 32}
+
+
+def dflash2_config(raw: Mapping, target: Mapping) -> dict:
+    """The normalized config of a DFlash2 drafter of this trunk: ``qwen3_5.draft_config``'s fields, its block size, the
+    layers it leaves unrotated (``no_rope_layers``) and the window of its full-attention ones. A target layer id names
+    the block whose readout it reads: the next mixer's normalized input, or after the last block the final one."""
+    from .qwen3_5 import draft_config
+
+    config = draft_config(raw, target, "dflash2")
+    block = raw.get("dflash_config") or {}
+    if block.get("tap_mode") != "block_readout":
+        raise ValueError(f"dflash2.tap_mode: expected 'block_readout', got {block.get('tap_mode')!r}")
+    if block.get("block_size") != 16:
+        raise ValueError(f"dflash2.block_size: expected 16, got {block.get('block_size')!r}")
+    taps = config["dflash_config"]["target_layer_ids"]
+    if taps != sorted(taps) or len(taps) != DFLASH2_TAPS:
+        raise ValueError(f"dflash2.target_layer_ids: expected {DFLASH2_TAPS} ascending blocks, got {taps}")
+    for scope, wanted in ((config, DFLASH2_GEOMETRY), (config["dflash_config"], DFLASH2_BLOCK)):
+        for key, value in wanted.items():
+            if scope.get(key) != value:
+                raise ValueError(f"dflash2.{key}: expected {value}, got {scope.get(key)!r}")
+    unrotated = raw.get("no_rope_layers", [])
+    full = [i for i, kind in enumerate(config["layer_types"]) if kind == "full_attention"]
+    if unrotated != [4] or full != [4]:
+        raise ValueError(f"dflash2: expected layer 4 alone unrotated and full, got {unrotated} and {full}")
+    if config["rms_norm_eps"] != struct.unpack("<f", struct.pack("<f", 1e-6))[0] or \
+            config["rope_parameters"]["rope_theta"] != 10000.0:
+        raise ValueError("dflash2: expected rms_norm_eps 1e-6 and rope_theta 10000")
+    config.update(block_size=16, no_rope_layers=[4], full_attention_window=DFLASH2_FULL_WINDOW)
+    return config
 
 
 def _add_entries(model: Model, base: SafetensorsSource, entries: list[Entry], residency: str) -> None:
@@ -645,6 +701,28 @@ def assign_banks(model: Model, recipe) -> None:
             recipe.assign(name, format="mxfp4_e2m1_g32_e8m0", layout="mxfp4_expert_rg16_v1",
                           method=import_mxfp4_bank, activation_policy="AllowA4" if name.startswith("text/") else "A16Only")
             recipe.group(name, shape=parameter.shape)
+
+
+# The DFlash2 drafter's projections kept BF16, as every Infernix DFlash2 drafter keeps them.
+_DFLASH2_BF16 = ("_conv/kernel_projection", "/candidate_selector/hidden_projection")
+
+
+def assign_dflash2(model: Model, recipe) -> None:
+    """The bundled DFlash2 drafter's forms: NVFP4 with 16-bit activations (``nvfp4_mse``) for the feature projection,
+    each attention output and each MLP; Q8 for Q/K/V, whose K/V words the context roles share; the convolutions' kernel
+    projections and the selector's stay BF16. Drafts are verified, so these change acceptance and never output."""
+    layers = model.components["dflash2"]["config"]["num_hidden_layers"]
+    for name, parameter in model.parameters.items():
+        if not name.startswith("dflash2/") or not parameter.projection or name.endswith(_DFLASH2_BF16):
+            continue
+        if name.rsplit("/", 1)[1] in ("query", "key", "value", "context_key", "context_value"):
+            recipe.assign(name, format="q8_g32_fp16", method=grouped_absmax)
+        else:
+            recipe.assign(name, format="nvfp4", method=nvfp4_mse, activation_policy="A16Only")
+    for layer in range(layers):
+        prefix = f"dflash2/layers/{layer}/attention/"
+        for role in ("key", "value"):
+            recipe.share(prefix + "context_" + role, prefix + role)
 
 
 # The MTP projections kept BF16 for drafting: the router (as every Infernix drafter keeps it) and the indexer's 4-row

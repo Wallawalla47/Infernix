@@ -101,7 +101,7 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
         if (!call.embedded.data) { ops::embedding(ids, trunk.embedding, update, stream, call.fault); }
         expand_streams(call.embedded.data ? call.embedded : update, streams, reads(0), stream, trunk.lossless);
     }
-    std::size_t recurrent = 0, attention = 0, bank = 0;
+    std::size_t recurrent = 0, attention = 0, bank = 0, tap = 0;
     // Both BF16 schedules use zero workspace. Prompt calls of every
     // width share one reduction order. Decode and verification have
     // their own.
@@ -194,6 +194,12 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
                 auto* dst = static_cast<std::byte*>(call.block_streams.data) + i * streams.bytes();
                 CUDA_CHECK(cudaMemcpyAsync(dst, streams.data, streams.bytes(), cudaMemcpyDeviceToDevice, stream));
             }
+            if (tap < call.taps.blocks.size() && call.taps.blocks[tap] == static_cast<int>(i)) {
+                const auto& from = i + 1 == trunk.layers.size() ? hidden : x;
+                auto* dst = static_cast<std::uint16_t*>(call.taps.features.data) + tap++ * 3072;
+                CUDA_CHECK(cudaMemcpy2DAsync(dst, call.taps.blocks.size() * 3072 * 2, from.data, 3072 * 2, 3072 * 2,
+                                             n, cudaMemcpyDeviceToDevice, stream));
+            }
             if (call.readout.data) {
                 const auto& from = i + 1 == trunk.layers.size() ? hidden : x;
                 CUDA_CHECK(cudaMemcpyAsync(static_cast<std::uint16_t*>(call.readout.data) + i * 3072,
@@ -278,6 +284,15 @@ void trunk_forward(const TextTrunk& trunk, const Tensor& ids, TrunkCall& call, T
         call.readout.dtype != DType::BF16 || !call.readout.is_contiguous() || call.readout.ne[0] != 3072 ||
         call.readout.ne[1] != static_cast<int>(trunk.layers.size()))) {
         throw std::invalid_argument("invalid Mistral 5 readout");
+    }
+    const auto& taps = call.taps;
+    if (!taps.blocks.empty() &&
+        (!std::is_sorted(taps.blocks.begin(), taps.blocks.end()) || taps.blocks.front() < 0 ||
+         std::adjacent_find(taps.blocks.begin(), taps.blocks.end()) != taps.blocks.end() ||
+         taps.blocks.back() >= static_cast<int>(trunk.layers.size()) || taps.features.dtype != DType::BF16 ||
+         !taps.features.is_contiguous() || taps.features.ne[0] != static_cast<int>(taps.blocks.size()) * 3072 ||
+         taps.features.ne[1] < n)) {
+        throw std::invalid_argument("invalid Mistral 5 feature taps");
     }
     if (call.embedded.data && (!trunk.vision || batch.batch != 1 || call.records ||
         call.embedded.dtype != DType::BF16 || !call.embedded.is_contiguous() ||

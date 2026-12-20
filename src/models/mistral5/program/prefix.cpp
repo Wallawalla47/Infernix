@@ -13,7 +13,8 @@ namespace pc = runtime::prefix_cache;
 namespace paged = runtime::paged_prefix;
 
 std::size_t ProgramLayout::prefix_image_bytes() const noexcept {
-    std::size_t bytes = drafts ? carry.region.bytes : 0;
+    std::size_t bytes = mtp ? carry.region.bytes : 0;
+    if (block) { bytes += block->ring_bytes(); }
     for (const auto& p : state.recurrent.conv) { bytes += p.bytes; }
     for (const auto& p : state.recurrent.recurrent) { bytes += p.bytes; }
     for (const auto& w : state.windows) {
@@ -40,7 +41,10 @@ void Program::start_prefix(const ContextCacheOptions& o) {
     for (const auto& w : plan_.state.windows) {
         for (const auto& p : {w.k, w.v, w.ks, w.vs, w.tags}) { part(p.bind(backing_), 3); }
     }
-    if (plan_.drafts) { part(plan_.carry.bind(backing_), 1); }
+    if (plan_.mtp) { part(plan_.carry.bind(backing_), 1); }
+    if (block_) {
+        for (const auto& plane : block_->lane_planes()) { part(plane, 3); }
+    }
     if (images.image_bytes() != plan_.prefix_image_bytes()) { throw std::logic_error("prefix image extent"); }
     paged::PrefixCacheConfig config;
     config.model_name = "Mistral 5";
@@ -116,7 +120,7 @@ pc::MatchResult Program::usable_prefixes(const RequestBasePlan& base, const Resu
     };
     if (plan_.free_resume && resume && !base.gate.cut() && resume->frontier() >= base.limits.prompt_tokens) {
         const std::span<const TokenId> ledger(resume->saved.tokens);
-        const auto extras = prompt.ledger_extras(ledger, plan_.drafts != 0);
+        const auto extras = prompt.ledger_extras(ledger, plan_.mtp);
         return usable(index.match(ledger, pc::block_lookup_hashes(ledger, extras), extras, source_limit(base, resume)));
     }
     return usable(index.match(prompt.token_ids, prompt.block_hashes, prompt.block_extras, base.limits.prompt_tokens));
@@ -306,14 +310,14 @@ bool Program::captures_generated(const Lane& l, std::uint32_t gain) const noexce
     return prefix_ && plan_.free_resume && p.identity && !l.replay_end && l.processed >= l.prompt &&
            l.tokens.size() == l.processed + std::size_t{1} && !l.gate.undecided() && !l.gate.cut() &&
            // A full page still lacks its last draft row (start_binding).
-           !(plan_.drafts && l.processed % pc::kBlockTokens == 0) && l.processed >= std::max(p.base, p.captured) + gain;
+           !(plan_.mtp && l.processed % pc::kBlockTokens == 0) && l.processed >= std::max(p.base, p.captured) + gain;
 }
 
 void Program::capture_generated(Lane& l, std::uint32_t slot, std::uint32_t gain) {
     if (!captures_generated(l, gain)) { return; }
     auto& p = l.prefix;
     const std::span<const TokenId> ledger(l.tokens);
-    p.cut_extras = p.identity->ledger_extras(ledger, plan_.drafts != 0);
+    p.cut_extras = p.identity->ledger_extras(ledger, plan_.mtp);
     p.cut_hashes = pc::block_lookup_hashes(ledger, p.cut_extras);
     capture_state(l, slot, pc::SnapshotKind::Endpoint);
     // The lane's pages go back to the pool next.

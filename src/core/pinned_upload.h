@@ -14,7 +14,7 @@ struct PinnedUpload {
     const void* pinned_src = nullptr;
     std::size_t bytes      = 0;
 };
-inline constexpr std::size_t kMaxGroupedUploads = 4;
+inline constexpr std::size_t kMaxGroupedUploads = 8;
 void upload_pinned_group(std::span<const PinnedUpload> uploads, cudaStream_t stream);
 
 } // namespace infernix

@@ -2,7 +2,7 @@
 docs/maintainer/mistral5_nano-design.md §6), independent of the converter: its own safetensors reader, its own reading
 of ``hybrid_layer_pattern`` and its own inverse of every name.
 
-    python -m tools.convert.verify_mistral5 --model CHECKPOINT --artifact OUT.infernix [--report FILE]
+    python -m tools.convert.verify_mistral5 --model CHECKPOINT --artifact OUT.infernix [--drafter DIR] [--report FILE]
 
 - Every bound BF16 or FP32 parameter equals its checkpoint tensor bit for bit, with its type and shape.
 - Every MoE's ``mxfp4_expert_rg16_v1`` bank decodes to the checkpoint's per-expert ``w1``/``w2`` codes and UE8M0 scale
@@ -19,6 +19,9 @@ of ``hybrid_layer_pattern`` and its own inverse of every name.
   head. A scaled projection's values are its BF16 words: its ``qscale_weight`` is the step MXFP8 would quantize
   them with (2^ceil(log2(amax/448)) of each block's words), which the drafting forms do not use. The report gives
   the largest error per format.
+- The DFlash2 drafter (``dflash2``, checked against ``--drafter``, its own checkpoint): its BF16 tensors bit for bit,
+  its NVFP4 and Q8 matrices by format, shape and decoded values within the format's error, the context's K/V the
+  query block's own words, and its Use on the trunk's head.
 - The Pixtral tower (``vision``): every tensor bit for bit, the patch convolution as its [hidden, 3 x 14 x 14]
   matrix, and a config carrying ``params.json``'s ``vision_encoder``.
 
@@ -112,6 +115,25 @@ _VISION_LAYER = {"attention_norm": "attention_norm.weight", "attention/query": "
                  "ffn/gate": "feed_forward.w1.weight", "ffn/up": "feed_forward.w3.weight",
                  "ffn/down": "feed_forward.w2.weight"}
 _MTP_PROJECTIONS, _MTP_EXPERTS = "q8_g32_fp16", "q2_g64_fp16"
+# The DFlash2 drafter: (its tensor, the stored form).
+_NV, _Q8, _BF = "nvfp4", "q8_g32_fp16", "bf16"
+_DFLASH2_TOP = {"feature_projection": ("fc.weight", _NV), "context_norm": ("hidden_norm.weight", _BF),
+                "final_norm": ("norm.weight", _BF),
+                "candidate_selector/hidden_projection": ("candidate_selector.hidden_projection.weight", _BF),
+                "candidate_selector/predecessor_codebook": ("candidate_selector.predecessor_codebook", _BF),
+                "candidate_selector/successor_codebook": ("candidate_selector.successor_codebook", _BF)}
+_DFLASH2_LAYER = {"input_norm": ("input_layernorm.weight", _BF), "post_attention_norm": ("post_attention_layernorm.weight", _BF),
+                  "attention/query_norm": ("self_attn.q_norm.weight", _BF), "attention/key_norm": ("self_attn.k_norm.weight", _BF),
+                  "attention/query": ("self_attn.q_proj.weight", _Q8), "attention/key": ("self_attn.k_proj.weight", _Q8),
+                  "attention/value": ("self_attn.v_proj.weight", _Q8),
+                  "attention/context_key": ("self_attn.k_proj.weight", _Q8),
+                  "attention/context_value": ("self_attn.v_proj.weight", _Q8),
+                  "attention/output": ("self_attn.o_proj.weight", _NV), "mlp/gate": ("mlp.gate_proj.weight", _NV),
+                  "mlp/up": ("mlp.up_proj.weight", _NV), "mlp/down": ("mlp.down_proj.weight", _NV),
+                  "attention_conv/base_kernel": ("attention_conv.base_kernel", _BF),
+                  "attention_conv/kernel_projection": ("attention_conv.kernel_projection.weight", _BF),
+                  "mlp_conv/base_kernel": ("mlp_conv.base_kernel", _BF),
+                  "mlp_conv/kernel_projection": ("mlp_conv.kernel_projection.weight", _BF)}
 
 
 class _Checkpoint:
@@ -380,16 +402,17 @@ def _verify_heads(artifact: Artifact, ck: _Checkpoint, params: dict, tekken: dic
 
     if spec is not None:
         rows = spec["rows"]
-        if spec["domain"] != "indexed" or not 0 < rows <= vocab or "mtp" not in directory.components:
-            raise AssertionError("invalid proposal domain or missing MTP")
+        if spec["domain"] != "indexed" or not 0 < rows <= vocab or not {"mtp", "dflash2"} & set(directory.components):
+            raise AssertionError("invalid proposal domain or missing drafter")
         raw_ids = tensor("proposal/token_ids", "int32", "contiguous_le_v1", (rows,))
         ids = np.frombuffer(raw_ids, dtype="<i4").astype(np.int64)
         specials = tekken["config"]["default_num_special_tokens"]
         if (ids.min() < 0 or ids.max() >= vocab or np.unique(ids).size != rows or
                 np.count_nonzero(ids < specials) != specials):
             raise AssertionError("proposal token map must be unique, in range and include all specials")
-        if [u["input"] for u in directory.uses if u["parameter"] == "proposal/head"] != ["mtp/final_hidden"]:
-            raise AssertionError("proposal head needs exactly one MTP use")
+        if [u["input"] for u in directory.uses if u["parameter"] == "proposal/head"] != [
+                f"{c}/final_hidden" for c in ("mtp", "dflash2") if c in directory.components]:
+            raise AssertionError("proposal head needs exactly one use a drafter")
         fmt = "q4_g64_fp16"
         g = row_split_geometry(fmt, (rows, k))
         raw = tensor("proposal/head", fmt, "row_split_k128_v1", (rows, k))
@@ -440,14 +463,65 @@ def _verify_heads(artifact: Artifact, ck: _Checkpoint, params: dict, tekken: dic
     return result
 
 
+def _verify_dflash2(artifact: Artifact, root: Path, payloads: _Payloads) -> dict:
+    """The bundled DFlash2 drafter against its own checkpoint."""
+    from safetensors import safe_open
+
+    directory = artifact.directory
+    raw = json.loads((root / "config.json").read_text(encoding="utf-8"))
+    config = directory.components["dflash2"]["config"]
+    block = config["dflash_config"]
+    for key in ("target_layer_ids", "mask_token_id", "conv_kernel_size", "conv_group_size", "selector_rank", "selector_top_k"):
+        if block[key] != raw["dflash_config"][key]:
+            raise AssertionError(f"dflash2 config: {key} differs from the drafter's")
+    if config["block_size"] != raw["dflash_config"]["block_size"] or config["no_rope_layers"] != raw["no_rope_layers"]:
+        raise AssertionError("dflash2 config: block size or unrotated layers differ from the drafter's")
+    if not any(u["parameter"] == "text/output_head" and u["input"] == "dflash2/final_hidden" for u in directory.uses):
+        raise AssertionError("the DFlash2 drafter has no Use on text/output_head")
+    wanted = {f"dflash2/{n}": v for n, v in _DFLASH2_TOP.items()}
+    for i in range(raw["num_hidden_layers"]):
+        wanted |= {f"dflash2/layers/{i}/{n}": (f"layers.{i}.{tensor}", form) for n, (tensor, form) in _DFLASH2_LAYER.items()}
+    held = {n for n in directory.bindings if n.startswith("dflash2/")}
+    if held != set(wanted):
+        raise AssertionError(f"dflash2 parameters differ: {sorted(held ^ set(wanted))[:6]}")
+    worst: dict[str, float] = {}
+    with safe_open(str(root / "model.safetensors"), "pt") as source:
+        tensors = {tensor for tensor, _ in wanted.values()}
+        if set(source.keys()) != tensors:
+            raise AssertionError(f"drafter tensors not in the artifact: {sorted(set(source.keys()) ^ tensors)[:6]}")
+        for name, (tensor, form) in sorted(wanted.items()):
+            binding, stored = directory.bindings[name], source.get_tensor(tensor)
+            parts = binding.get("parts", [binding])
+            if {artifact.object(p["object"]).format for p in parts} != {form}:
+                raise AssertionError(f"{name}: not stored as {form}")
+            if form == _BF:
+                if _bound(artifact, binding) != _bytes(stored):
+                    raise AssertionError(f"{name}: the artifact's words differ from {tensor}")
+                continue
+            decoded = torch.cat([payloads.rows(name, part, stored.shape[1]) for part in parts])
+            if decoded.shape != stored.shape:
+                raise AssertionError(f"{name}: its parts hold {list(decoded.shape)}, the matrix is {list(stored.shape)}")
+            values = stored.to(torch.float32)
+            error = float((decoded - values).norm() / values.norm())
+            if error > _DRAFT_ERROR[form]:
+                raise AssertionError(f"{name}: decoded values differ from {tensor} by {error:.3f}")
+            worst[form] = max(worst.get(form, 0.0), round(error, 4))
+    for i in range(raw["num_hidden_layers"]):
+        for role in ("key", "value"):
+            p = f"dflash2/layers/{i}/attention/"
+            if directory.bindings[p + "context_" + role] != directory.bindings[p + role]:
+                raise AssertionError(f"{p}context_{role}: not the query block's own words")
+    return {"parameters": len(wanted), "largest_error": worst}
+
+
 def _verify_uses(artifact: Artifact, ck: _Checkpoint, layers) -> dict:
-    counts = {"mxfp8_stored": 0, "q8_canonical": 0, "as_stored": 0, "mtp_a16": 0}
+    counts = {"mxfp8_stored": 0, "q8_canonical": 0, "as_stored": 0, "mtp_a16": 0, "dflash2_a16": 0}
     for use in artifact.directory.uses:
         name = use["parameter"]
-        if name.startswith("mtp/") or name == "proposal/head":  # drafter uses 16-bit activations
+        if name.startswith(("mtp/", "dflash2/")) or name == "proposal/head":  # drafter uses 16-bit activations
             if use.get("activation_policy", "A16Only") != "A16Only" or "load_forms" in use or "auxiliaries" in use:
-                raise AssertionError(f"{name}: an MTP Use is A16Only with no load form")
-            counts["mtp_a16"] += 1
+                raise AssertionError(f"{name}: a drafter's Use is A16Only with no load form")
+            counts["dflash2_a16" if name.startswith("dflash2/") else "mtp_a16"] += 1
             continue
         if name.endswith("/moe/experts"):
             if use.get("activation_policy") not in ("AllowA4", "AllowA8") or "load_forms" in use:
@@ -479,7 +553,7 @@ def _verify_uses(artifact: Artifact, ck: _Checkpoint, layers) -> dict:
     return counts
 
 
-def verify(model: Path, artifact_path: Path) -> dict:
+def verify(model: Path, artifact_path: Path, drafter: Path | None = None) -> dict:
     began = time.time()
     ck = _Checkpoint(model)
     params = json.loads((model / "params.json").read_text(encoding="utf-8"))
@@ -515,8 +589,12 @@ def verify(model: Path, artifact_path: Path) -> dict:
             raise AssertionError("tekken.json differs from the checkpoint's")
         if "proposal" in text or any(n.startswith(("proposal/", "screen/")) for n in directory.bindings):
             counts["heads"] = _verify_heads(artifact, ck, params, json.loads((model / "tekken.json").read_bytes()))
+        if ("dflash2" in directory.components) != (drafter is not None):
+            raise AssertionError("a dflash2 component is checked against its own checkpoint (--drafter), and only it")
+        if drafter is not None:
+            counts["dflash2"] = _verify_dflash2(artifact, drafter, _Payloads(artifact))
         for name in sorted(directory.bindings):
-            if name.startswith(("proposal/", "screen/")):
+            if name.startswith(("proposal/", "screen/", "dflash2/")):
                 continue
             binding = directory.bindings[name]
             match = re.fullmatch(r"text/blocks/(\d+)/moe/experts", name)
@@ -576,9 +654,10 @@ def main(argv=None) -> None:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n", 1)[0])
     parser.add_argument("--model", type=Path, required=True)
     parser.add_argument("--artifact", type=Path, required=True)
+    parser.add_argument("--drafter", type=Path, help="the DFlash2 drafter's own checkpoint")
     parser.add_argument("--report", type=Path)
     args = parser.parse_args(argv)
-    result = verify(args.model, args.artifact)
+    result = verify(args.model, args.artifact, args.drafter)
     print(json.dumps(result, indent=1))
     if args.report:
         args.report.write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8")

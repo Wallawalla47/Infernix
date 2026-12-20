@@ -13,6 +13,8 @@
 #include "infernix/ops/top_logprobs.h"
 
 #include <algorithm>
+#include <chrono>
+#include <cmath>
 #include <stdexcept>
 
 namespace infernix::models::mistral5 {
@@ -30,7 +32,8 @@ SparseMqaCall Program::draft_call(std::span<const SequenceHandle> rows, int shif
     const auto positions = absolute.slice(0, start, width);
     return {.batch = {.block_tables = pages, .table_rows = absolute.slice(0, 0, 1), .positions = positions,
                       .batch = 1, .width = width, .context_bound = start + width},
-            .index_tables = pages, .index_slots = positions, .max_context = plan_.context};
+            .index_tables = pages, .index_slots = positions, .max_context = plan_.context,
+            .every_key = plan_.every_key.bind(backing_)};
 }
 
 // Input t supplies the successor embedding of hidden[t-1]. At a
@@ -65,7 +68,86 @@ void Program::record_history(SequenceHandle s, int offset, int width, bool first
                                cudaMemcpyDeviceToDevice, stream));
 }
 
-int Program::propose(const SparseMqaCall& target, bool runners) {
+void Program::record_context(std::span<const SequenceHandle> rows, int offset, int width, std::span<const int> counts) {
+    const int n = static_cast<int>(rows.size());
+    const auto features = feature_rows(offset + n * width);
+    if (n == 1) {
+        const int kept = counts.empty() ? width : counts.front();
+        if (kept) {
+            block_->context(features.slice(1, offset, kept), static_cast<int>(lane(rows.front()).processed),
+                            static_cast<int>(rows.front().lane), main_, device_.stream);
+        }
+        return;
+    }
+    std::array<int, kMaxLanes> starts{}, kept{}, slots{};
+    for (int i = 0; i < n; ++i) {
+        starts[i] = static_cast<int>(lane(rows[i]).processed);
+        kept[i] = counts.empty() ? width : counts[i];
+        slots[i] = static_cast<int>(rows[i].lane);
+    }
+    block_->context(features.slice(1, offset, n * width), width, std::span(starts).first(n), std::span(kept).first(n),
+                    std::span(slots).first(n), main_, device_.stream);
+}
+
+void Program::propose_block(const SparseMqaCall& target) {
+    const int batch = target.batch.batch, width = target.batch.width, drafts = width - 1;
+    const auto stream = device_.stream;
+    const auto data = plan_.acceptance.bind(backing_);
+    const auto extents = data.slice(0, 0, batch), frontiers = data.slice(0, batch, batch), anchors = data.slice(0, 2 * batch, batch);
+    auto ids = plan_.ids.bind(backing_).slice(0, 0, batch * width);
+    auto logits = plan_.logits.bind(backing_).slice(1, 0, batch * drafts);
+    auto offered = batch == 1 ? ids.slice(0, 1, drafts) : plan_.draft_ids.bind(backing_).slice(0, 0, batch * drafts);
+    Tensor odds;
+    if (batch == 1 && plan_.auto_drafts) { odds = Tensor(plan_.confidence.bind(backing_).data, DType::FP32, {drafts, 1}); }
+    block_->draft(anchors, frontiers, target.batch.table_rows,
+                  static_cast<const ops::SamplingConfig*>(plan_.configs.bind(backing_).data), drafts, logits, offered, main_,
+                  stream, odds.data ? &odds : nullptr);
+    if (batch > 1) {
+        auto verify = ids.view({width, batch});
+        ops::speculative_prepare_verify_ids(anchors, offered.view({drafts, batch}), extents, verify, stream);
+    }
+}
+
+int Program::propose_ahead(SequenceHandle s, int drafts, std::span<const PinnedUpload> inputs) {
+    const auto stream = device_.stream;
+    const auto target = page_call({&s, 1}, 0, drafts + 1, true, 0, 0, inputs);
+    const auto& request = lane(s).depth;
+    const auto* confidence = static_cast<const float*>(plan_.confidence.bind(backing_).data);
+    const bool logarithm = !block_ && model_.draft->proposal && model_.draft->proposal->screen;
+    const int variants = plan_.context > 2048 ? 2 : 1, stages = plan_.stages();
+    proposed_ = 0;
+    proposal_ms_ = 0;
+    for (int stage = 0; stage < stages; ++stage) {
+        const int from = proposed_, to = proposal_end(stage, drafts, plan_.mtp);
+        if (stage && !depth_policy_.extend(request, std::span(odds_).first(from), to - from, proposal_ms_)) { break; }
+        const auto start = std::chrono::steady_clock::now();
+        if (!proposals_.empty()) {
+            proposals_.at(stage * variants + (target.batch.context_bound > 2048)).launch(stream);
+        } else if (block_) {
+            propose_block(target);
+        } else {
+            (void)propose(target, false, from, to);
+        }
+        // The block's are packed. The chain writes the head of a column
+        // a step, as a logarithm when its head is screened.
+        const int pitch = block_ ? 1 : 4;
+        std::array<float, 4 * kMaxDrafts> words{};
+        CUDA_CHECK(cudaMemcpyAsync(words.data(), confidence + pitch * from, pitch * (to - from) * sizeof(float),
+                                   cudaMemcpyDeviceToHost, stream));
+        sync();
+        for (int i = from; i < to; ++i) {
+            const float word = words[pitch * (i - from)];
+            odds_[i] = std::clamp(logarithm ? std::exp(word) : word, 0.0F, 1.0F);
+        }
+        const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - start).count();
+        if (stage) { depth_policy_.extended(to - from, ms); }
+        proposal_ms_ += ms;
+        proposed_ = to;
+    }
+    return depth_policy_.choose(request, std::span(odds_).first(proposed_), proposal_ms_);
+}
+
+int Program::propose(const SparseMqaCall& target, bool runners, int from, int to) {
     const int batch = target.batch.batch;
     const int width = target.batch.width, drafts = width - 1, columns = batch * width;
     const int vocab = model_.head.n;
@@ -93,7 +175,15 @@ int Program::propose(const SparseMqaCall& target, bool runners) {
     auto offered = batch == 1 ? ids.slice(0, 1, drafts)
                               : plan_.draft_ids.bind(backing_).slice(0, 0, batch * drafts);
     auto token = anchors;
-    for (int i = 0; i < drafts; ++i) {
+    if (!to) { to = drafts; }
+    if (from < 0 || to > drafts || from >= to || (batch > 1 && (from || to < drafts))) {
+        throw std::invalid_argument("invalid Mistral 5 draft stage");
+    }
+    if (from) { // the last stage's token and hidden state
+        token = offered.slice(0, from - 1, 1);
+        previous = next.slice(1, (from - 1) % 2, 1);
+    }
+    for (int i = from; i < to; ++i) {
         ops::embedding(token, model_.embedding, embedding, stream);
         auto hidden = next.slice(1, i % 2 * batch, batch);
         const auto location = positions.slice(0, columns + i * batch, batch);
@@ -101,7 +191,8 @@ int Program::propose(const SparseMqaCall& target, bool runners) {
         const SparseMqaCall step{
             .batch = {.block_tables = pages, .table_rows = target.batch.table_rows, .positions = location,
                       .batch = batch, .width = 1, .context_bound = target.batch.context_bound},
-            .index_tables = pages, .index_slots = slots, .max_context = plan_.context};
+            .index_tables = pages, .index_slots = slots, .max_context = plan_.context,
+            .every_key = plan_.every_key.bind(backing_)};
         draft_forward(*model_.draft, embedding, previous, *state_.draft, step,
                       model_.expert_activation, hidden, main_, stream);
         const bool screened = indexed && indexed->screen;
@@ -165,6 +256,20 @@ int Program::propose(const SparseMqaCall& target, bool runners) {
                                                  cudaMemcpyDeviceToDevice, stream));
                 }
             }
+        } else if (batch == 1 && plan_.auto_drafts) {
+            auto odds = plan_.confidence.bind(backing_).slice(1, i, 1);
+            WorkspaceArena work(plan_.sample.bind(backing_));
+            if (screened) {
+                Tensor best(logits.data, DType::I32, {1, 1}), score(odds.data, DType::FP32, {1, 1});
+                ops::screened_head_top(hidden, indexed->weight, *indexed->screen, rows, {}, best, score,
+                                       indexed->ids, token, work, stream);
+            } else {
+                Tensor probability(odds.data, DType::FP32, {1});
+                ops::argmax_with_probability(proposal, token, probability, rows, work, stream);
+                if (indexed) {
+                    ops::proposal_remap_token_ids(token, static_cast<const std::int32_t*>(indexed->ids.data), rows, stream);
+                }
+            }
         } else if (screened) {
             // Reuse the unused target logit tile for the two scratch
             // outputs. Screen probabilities never gate a proposal.
@@ -206,7 +311,7 @@ int Program::propose(const SparseMqaCall& target, bool runners) {
 
 PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<const int> extents, int drafts,
                                 runtime::TokenMaskProvider* provider, std::span<const TokenId> copied,
-                                const DraftPaths* paths) {
+                                const DraftPaths* paths, bool ahead) {
     const int batch = paths ? paths->count : static_cast<int>(rows.size());
     // Every path of a tree is a row of its one lane.
     const auto seat = [&](int b) { return paths ? 0 : b; };
@@ -273,18 +378,35 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
         need_argmax |= cfg.temperature <= 0 && !cfg.token_counts && cfg.reasoning_close < 0 && !constrained;
     }
     auto* configs = static_cast<ops::SamplingConfig*>(plan_.configs.bind(backing_).data);
-    CUDA_CHECK(cudaMemsetAsync(faults.data, 0, faults.bytes(), stream));
     const auto data = plan_.acceptance.bind(backing_);
-    // One launch for the round's inputs, whose bytes are taken there.
-    std::array<PinnedUpload, 4> grouped{{{configs, sampling.data(), sampled ? sizeof(sampling[0]) * batch : 0},
+    // The block's drafts take the noise of the draws that verify them.
+    const bool coupled = block_ && copied.empty() && !paths;
+    std::array<ops::SamplingConfig, kMaxLanes> draft_draws{};
+    for (int b = 0; coupled && b < batch; ++b) {
+        auto& draw = draft_draws[b];
+        draw.temperature = std::max(sampling[b].temperature, 0.0F);
+        draw.seed = sampling[b].seed;
+        draw.full_vocabulary = draw.temperature > 0 && !sampling[b].top_k;
+        draw.gumbel_max = draw.temperature > 0 && sampling[b].top_k;
+    }
+    // The round's inputs, taken in one launch with its page maps.
+    std::array<PinnedUpload, 4> grouped{{{configs, coupled ? draft_draws.data() : sampling.data(),
+                                          sampled || coupled ? sizeof(sampling[0]) * batch : 0},
                                          {data.data, params.data(), 3 * batch * sizeof(int)}}};
     std::array<TokenId, std::max(kMaxPaths, 1) * (kMaxDrafts + 1)> inputs{};
     std::array<TokenId, kMaxPaths * kMaxDrafts> proposed{};
+    // A memset would wait in the copy queue behind expert uploads.
+    const std::array<int, kMaxLanes> clear{};
+    if (paths) {
+        CUDA_CHECK(cudaMemsetAsync(faults.data, 0, faults.bytes(), stream));
+    } else {
+        grouped[3] = {faults.data, clear.data(), faults.bytes()};
+    }
     const auto available = data.slice(0, 0, batch);
     auto lengths = data.slice(0, batch, batch), anchors = data.slice(0, 2 * batch, batch);
     auto licensed = data.slice(0, 3 * batch, batch), accepted = data.slice(0, 4 * batch, batch);
     auto ids = plan_.ids.bind(backing_).slice(0, 0, columns);
-    if (plan_.lanes > 1 && copied.empty() && !paths) {
+    if (plan_.mtp && plan_.lanes > 1 && copied.empty() && !paths) {
         auto previous = plan_.previous.bind(backing_).slice(1, 0, batch);
         ops::gather_listed_columns(plan_.carry.bind(backing_), std::span(slots).first(batch), previous, stream);
     }
@@ -305,9 +427,16 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
         std::copy(copied.begin(), copied.end(), inputs.begin() + 1);
         grouped[2] = {ids.data, inputs.data(), (1 + copied.size()) * sizeof(int)};
     }
-    upload_pinned_group(grouped, stream);
-    if (batch == 1 && plan_.draft_min_p > 0 && copied.empty()) {
-        const int kept = propose(page_call(rows, 0, width, true));
+    std::span<const PinnedUpload> beside = grouped;
+    if (paths) {
+        upload_pinned_group(grouped, stream);
+        beside = {};
+    }
+    PinnedUpload shorter;
+    if (ahead || (batch == 1 && plan_.draft_min_p > 0 && copied.empty())) {
+        const int kept = ahead ? propose_ahead(rows[0], drafts, grouped)
+                               : propose(page_call(rows, 0, width, true, 0, 0, grouped));
+        beside = {};
         if (!kept) {
             run(rows, 1, true, true, false, provider);
             return draw(rows, true, provider);
@@ -315,14 +444,15 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
         if (kept < drafts) {
             drafts = params[0] = kept;
             columns = width = kept + 1;
-            upload_pinned(data.data, &drafts, sizeof(int), stream);
+            shorter = {data.data, params.data(), sizeof(int)};
+            beside = {&shorter, 1};
         }
     }
     auto logits = plan_.logits.bind(backing_).slice(1, 0, columns);
     auto winners = plan_.winners.bind(backing_).slice(0, 0, columns);
     auto offered = batch == 1 ? ids.slice(0, 1, drafts)
                               : plan_.draft_ids.bind(backing_).slice(0, 0, batch * drafts);
-    run(rows, width, true, true, true, provider, !copied.empty() || paths, paths);
+    run(rows, width, true, true, true, provider, !copied.empty() || paths || ahead, paths, beside);
     if (need_argmax) { ops::argmax(logits, winners, vocab, stream); }
     std::array<std::uint64_t, kMaxLanes> dead{};
     if (masked) {

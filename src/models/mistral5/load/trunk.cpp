@@ -46,12 +46,13 @@ std::size_t TrunkPlan::device_bytes() const {
 }
 
 TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions options) {
-    const auto& [lossless, reference, a8, a4_prompt, vision, stream_experts, draft, indexed_head, screen,
+    const auto& [lossless, reference, a8, a4_prompt, vision, stream_experts, draft, block_draft, indexed, screen,
                  target_screen, lora_path, ablate_path] = options;
     if (a4_prompt && (lossless || a8)) { throw std::invalid_argument("invalid Mistral 5 A4 combination"); }
     if (a8 && lossless) { throw std::invalid_argument("native A8 and lossless execution are exclusive"); }
     if (set == WeightSet::Automatic) { throw std::invalid_argument("Mistral 5 weight set must be resolved"); }
-    if ((lossless && ((!reference && set != WeightSet::Exact) || draft)) || (reference && !lossless)) {
+    if (draft && block_draft) { throw std::invalid_argument("Mistral 5 loads one drafter"); }
+    if ((lossless && ((!reference && set != WeightSet::Exact) || draft || block_draft)) || (reference && !lossless)) {
         throw std::invalid_argument("invalid Mistral 5 exact arithmetic configuration");
     }
     artifact::Binder binder(reader);
@@ -104,7 +105,13 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions
         if (!reader.directory().components.contains("mtp")) {
             throw artifact::ArtifactError("Mistral 5 --spec mtp requires an artifact with the mtp component");
         }
-        plan.draft = bind_draft(binder, plan.converted, cfg, indexed_head, screen);
+        plan.draft = bind_draft(binder, plan.converted, cfg, indexed, screen);
+    }
+    if (block_draft) {
+        if (!reader.directory().components.contains("dflash2")) {
+            throw artifact::ArtifactError("Mistral 5 --spec dflash2 requires an artifact with the dflash2 component");
+        }
+        plan.block = bind_block_draft(binder, plan.converted, cfg, indexed, screen);
     }
     if (vision) {
         if (lossless) { throw std::invalid_argument("Mistral 5 exact arithmetic takes text only"); }
@@ -138,10 +145,11 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions
     }
     if (pack == 2) { add_packed(plan.head); }
     plan.direct = std::move(binder).finish();
-    if (draft) {
+    if (draft || block_draft) {
+        const char* own = draft ? "mtp/" : "dflash2/";
         std::vector<bool> selected(plan.direct.object_count);
         for (const auto& [name, binding] : reader.directory().bindings) {
-            if (!name.starts_with("mtp/") && !(indexed_head && name.starts_with("proposal/")) &&
+            if (!name.starts_with(own) && !(indexed && name.starts_with("proposal/")) &&
                 name != "screen/proposal_head") { continue; }
             for (const auto& part : binding.parts) { selected.at(part.object.index) = true; }
         }
@@ -218,6 +226,7 @@ TextTrunk load_trunk(const artifact::Reader& reader, TrunkPlan&& plan, DeviceCon
     }
     trunk.readout = wide_read(plan.readout, trunk.backing);
     if (plan.draft) { trunk.draft = draft_operands(*plan.draft, trunk.backing, trunk.converted); }
+    if (plan.block) { trunk.block = block_draft_operands(*plan.block, trunk.backing, trunk.converted); }
     std::size_t i = 0;
     std::vector<artifact::ObjectHandle> banks;
     std::vector<std::uint64_t> strides;

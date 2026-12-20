@@ -235,7 +235,7 @@ def test_scales_at_the_ends_of_the_range_convert(tmp_path, exponent):
 def test_other_options_are_refused_until_built(tmp_path):
     _checkpoint(tmp_path / "source")
     with pytest.raises(ValueError, match="Mistral 5"):
-        main(["--model", str(tmp_path / "source"), "--recipe", "mistral5_nano", "--components", "text,dflash2",
+        main(["--model", str(tmp_path / "source"), "--recipe", "mistral5_nano", "--components", "text,audio",
               "--out", str(tmp_path / "x.infernix"), "--device", "cpu"])
 
 
@@ -378,7 +378,7 @@ def test_the_proposal_head_and_the_screens_convert(tmp_path):
 
 
 @pytest.mark.parametrize(("components", "ranking", "message"), [
-    ("text", "bound", "MTP drafter"),
+    ("text", "bound", "serves a drafter"),
     # The default ranking counts Qwen's vocabulary; another tekken vocabulary differs in one special token's name or
     # in the order of two ordinary tokens.
     ("text,mtp", "default", "another vocabulary"),
@@ -812,3 +812,131 @@ def test_the_independent_verifier_refuses_what_differs(tmp_path, change, message
     _rewrite(tmp_path / "source", change)
     with pytest.raises(AssertionError, match=message):
         verify(tmp_path / "source", out)
+
+
+def _drafter(root: Path, monkeypatch, **changes) -> dict:
+    """A tiny DFlash2 drafter of the ``whole_tiles`` trunk (H 128, three blocks), with the converter's geometry cut to it."""
+    from tools.convert import mistral5
+
+    geometry = {"intermediate_size": 256, "num_attention_heads": 3, "num_key_value_heads": 1, "head_dim": 128,
+                "num_hidden_layers": 5, "sliding_window": 4096, "max_position_embeddings": 1048576}
+    monkeypatch.setattr(mistral5, "DFLASH2_GEOMETRY", geometry)
+    monkeypatch.setattr(mistral5, "DFLASH2_TAPS", 3)
+    h, taps, rank, vocab = 128, 4, 256, 64
+    config = {"architectures": ["DFlash2DraftModel"], "model_type": "qwen3", "hidden_act": "silu", "attention_bias": False,
+              "is_causal": False, "hidden_size": h, "vocab_size": vocab, "num_target_layers": 3, "rms_norm_eps": 1e-6,
+              "rope_parameters": {"rope_theta": 10000.0, "rope_type": "default"}, "no_rope_layers": [4],
+              "layer_types": ["sliding_attention"] * 4 + ["full_attention"], **geometry,
+              "dflash_config": {"block_size": 16, "conv_group_size": 16, "conv_kernel_size": taps, "mask_token_id": 9,
+                                "selector_rank": rank, "selector_top_k": 32, "tap_mode": "block_readout",
+                                "target_layer_ids": [0, 1, 2]}}
+    block = changes.pop("dflash_config", {})
+    config.update(changes)
+    config["dflash_config"].update(block)
+    shapes = {"fc.weight": (h, 3 * h), "hidden_norm.weight": (h,), "norm.weight": (h,),
+              "candidate_selector.hidden_projection.weight": (rank, h),
+              "candidate_selector.predecessor_codebook": (vocab, rank), "candidate_selector.successor_codebook": (vocab, rank)}
+    for i in range(5):
+        s = f"layers.{i}."
+        shapes |= {s + "input_layernorm.weight": (h,), s + "post_attention_layernorm.weight": (h,),
+                   s + "self_attn.q_proj.weight": (384, h), s + "self_attn.k_proj.weight": (128, h),
+                   s + "self_attn.v_proj.weight": (128, h), s + "self_attn.o_proj.weight": (h, 384),
+                   s + "self_attn.q_norm.weight": (128,), s + "self_attn.k_norm.weight": (128,),
+                   s + "mlp.gate_proj.weight": (256, h), s + "mlp.up_proj.weight": (256, h), s + "mlp.down_proj.weight": (h, 256)}
+        for conv in ("attention_conv", "mlp_conv"):
+            shapes |= {s + conv + ".base_kernel": (2, taps, h), s + conv + ".kernel_projection.weight": (2 * taps * h // 16, h)}
+    g = torch.Generator().manual_seed(5)
+    tensors = {name: torch.randn(shape, generator=g).to(torch.bfloat16) for name, shape in shapes.items()}
+    root.mkdir()
+    save_file(tensors, str(root / "model.safetensors"))
+    (root / "config.json").write_text(json.dumps(config), encoding="utf-8")
+    return tensors
+
+
+def _main_dflash2(tmp_path, out, components, *options):
+    main(["--model", str(tmp_path / "source"), "--recipe", "mistral5_nano", "--components", components, "--out", str(out),
+          "--device", "cpu", "--source", f"dflash2={tmp_path / 'drafter'}", *options])
+
+
+def test_a_dflash2_drafter_is_bundled_or_added(tmp_path, monkeypatch):
+    _checkpoint(tmp_path / "source", whole_tiles=True)
+    tensors = _drafter(tmp_path / "drafter", monkeypatch)
+    start, added, direct = (tmp_path / f"{n}.infernix" for n in ("start", "added", "direct"))
+    _main(tmp_path, start)
+    _main_dflash2(tmp_path, added, "text,mtp,vision,dflash2", "--add-component", f"dflash2={start}")
+    _main_dflash2(tmp_path, direct, "text,mtp,vision,dflash2")
+    with Artifact(start) as old, Artifact(added) as new, Artifact(direct) as full:
+        # The addition is the whole conversion, and what the artifact held keeps its bytes.
+        assert new.directory.bindings == full.directory.bindings and new.directory.uses == full.directory.uses
+        assert all(new.read_object(o.id) == full.read_object(o.id) for o in full.objects)
+        for name, binding in old.directory.bindings.items():
+            assert _bound(new, new.directory.bindings[name]) == _bound(old, binding), name
+        config = new.directory.components["dflash2"]["config"]
+        assert (config["block_size"], config["no_rope_layers"], config["full_attention_window"]) == (16, [4], 16384)
+        assert config["dflash_config"]["target_layer_ids"] == [0, 1, 2]
+        uses = {(u["parameter"], u["input"]): u for u in new.directory.uses}
+        assert ("text/output_head", "dflash2/final_hidden") in uses
+
+        def form(name):
+            binding = new.directory.bindings[name]
+            return {new.object(part["object"]).format for part in binding.get("parts", [binding])}.pop()
+
+        layer = "dflash2/layers/4/"
+        for name in ("dflash2/feature_projection", layer + "attention/output", layer + "mlp/gate", layer + "mlp/down"):
+            assert form(name) == "nvfp4", name
+            assert {u["activation_policy"] for (parameter, _), u in uses.items() if parameter == name} == {"A16Only"}
+        assert form(layer + "attention/query") == "q8_g32_fp16"
+        assert new.directory.bindings[layer + "attention/context_key"] == new.directory.bindings[layer + "attention/key"]
+        for name, tensor in (("dflash2/candidate_selector/successor_codebook", "candidate_selector.successor_codebook"),
+                             (layer + "attention_conv/base_kernel", "layers.4.attention_conv.base_kernel"),
+                             (layer + "mlp_conv/kernel_projection", "layers.4.mlp_conv.kernel_projection.weight")):
+            assert form(name) == "bf16"
+            assert _bound(new, new.directory.bindings[name]) == _words(tensors[tensor])
+
+
+def test_the_verifier_checks_the_dflash2_drafter(tmp_path, monkeypatch):
+    from tools.convert.verify_mistral5 import verify
+
+    _checkpoint(tmp_path / "source", whole_tiles=True)
+    tensors = _drafter(tmp_path / "drafter", monkeypatch)
+    out = tmp_path / "out.infernix"
+    _main_dflash2(tmp_path, out, "text,mtp,vision,dflash2")
+    result = verify(tmp_path / "source", out, tmp_path / "drafter")
+    assert result["dflash2"]["parameters"] == 6 + 5 * 17 and set(result["dflash2"]["largest_error"]) == {"nvfp4", "q8_g32_fp16"}
+    with pytest.raises(AssertionError, match="--drafter"):
+        verify(tmp_path / "source", out)
+    # Another layer's matrix of the same shape, and one changed word.
+    first, second = "layers.0.mlp.gate_proj.weight", "layers.0.mlp.up_proj.weight"
+    save_file({**tensors, first: tensors[second], second: tensors[first]}, str(tmp_path / "drafter" / "model.safetensors"))
+    with pytest.raises(AssertionError, match="mlp/gate: decoded values"):
+        verify(tmp_path / "source", out, tmp_path / "drafter")
+    base = tensors["layers.3.mlp_conv.base_kernel"].clone()
+    base[1, 2, 5] += 1
+    save_file({**tensors, "layers.3.mlp_conv.base_kernel": base}, str(tmp_path / "drafter" / "model.safetensors"))
+    with pytest.raises(AssertionError, match="layers/3/mlp_conv/base_kernel"):
+        verify(tmp_path / "source", out, tmp_path / "drafter")
+
+
+@pytest.mark.parametrize(("changes", "message"), [
+    ({"no_rope_layers": []}, "layer 4 alone"),
+    ({"sliding_window": 2048}, "sliding_window"),
+    ({"dflash_config": {"block_size": 8}}, "block_size"),
+    ({"dflash_config": {"tap_mode": "mean"}}, "tap_mode"),
+    ({"dflash_config": {"target_layer_ids": [1, 0, 2]}}, "ascending"),
+    ({"dflash_config": {"conv_kernel_size": 2}}, "conv_kernel_size"),
+])
+def test_another_dflash2_geometry_is_refused(tmp_path, monkeypatch, changes, message):
+    _checkpoint(tmp_path / "source", whole_tiles=True)
+    _drafter(tmp_path / "drafter", monkeypatch, **changes)
+    with pytest.raises(ValueError, match=message):
+        _main_dflash2(tmp_path, tmp_path / "out.infernix", "text,dflash2")
+    assert not (tmp_path / "out.infernix").exists()
+
+
+def test_a_component_the_artifact_holds_is_not_added(tmp_path, monkeypatch):
+    _checkpoint(tmp_path / "source", whole_tiles=True)
+    _drafter(tmp_path / "drafter", monkeypatch)
+    start = tmp_path / "start.infernix"
+    _main_dflash2(tmp_path, start, "text,dflash2")
+    with pytest.raises(ValueError, match="only the model"):
+        _main_dflash2(tmp_path, tmp_path / "again.infernix", "text,dflash2", "--add-component", f"dflash2={start}")

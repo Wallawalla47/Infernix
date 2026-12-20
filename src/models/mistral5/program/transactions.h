@@ -11,6 +11,7 @@
 #include "runtime/prefix_cache/tap_planner.h"
 #include "runtime/prefix_cache/ssd_stats.h"
 #include "runtime/speculative/copy_policy.h"
+#include "runtime/speculative/draft_depth.h"
 #include "runtime/speculative/ngram.h"
 
 #include <algorithm>
@@ -101,6 +102,7 @@ struct Lane {
     // Copies: the tokens its slot's index holds, and their results.
     std::size_t indexed = 0;
     runtime::speculative::CopyPolicy::Request copies;
+    runtime::speculative::DraftDepthPolicy::Request depth;
     ExpertCacheStats cache_at_admission;
     GenerationTimings timings;
     bool active = false;

@@ -75,7 +75,12 @@ void mixer(const SparseMqaOperands& p, int n, int context, KvCacheStorage storag
             project(x, p.index_key, packed, &LoraLayer::index_key);
             append_key(packed);
             if constexpr (run) {
-                CUDA_CHECK(cudaMemsetAsync(counts.data, 0xff, counts.bytes(), stream));
+                if (call.every_key.data) {
+                    if (call.every_key.ne[0] < n) { throw std::invalid_argument("too few Mistral 5 key counts"); }
+                    counts = call.every_key.slice(0, 0, n);
+                } else {
+                    CUDA_CHECK(cudaMemsetAsync(counts.data, 0xff, counts.bytes(), stream));
+                }
             }
         } else {
             auto index = work.scope();
