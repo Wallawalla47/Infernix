@@ -85,8 +85,8 @@ void test_choice() {
     require(compare(0.5, 1.0, 0.9).first > 1.02, "no gain from the drafts' probabilities");
 }
 
-// Tokens a millisecond of a chain that makes `whole` drafts, or (0) stages of 2, 4 and 7 while the policy goes on. Text
-// alternates between `easy` and `hard` stretches of 40 rounds. A draft costs 0.25 ms to make, a further stage 0.05 more.
+// Tokens a millisecond of a chain that makes `whole` drafts, or (0) two and then a third if the policy goes on. Text
+// alternates between `easy` and `hard` stretches of 40 rounds. A draft costs 0.3 ms to make, a further stage 0.05 more.
 double chain(double easy, double hard, int whole) {
     DraftDepthPolicy policy;
     DraftDepthPolicy::Request request;
@@ -105,13 +105,11 @@ double chain(double easy, double hard, int whole) {
             hits += alive;
         }
         int made      = whole ? whole : 2;
-        double making = 0.25 * made;
-        for (const int end : {4, 7}) {
-            if (whole || !policy.extend(request, std::span(reported).first(made), end - made, making)) { break; }
-            const double stage = 0.25 * (end - made) + 0.05;
-            policy.extended(end - made, stage);
-            making += stage;
-            made = end;
+        double making = 0.3 * made;
+        if (!whole && policy.extend(request, std::span(reported).first(made), 1, making)) {
+            policy.extended(1, 0.35);
+            making += 0.35;
+            made = 3;
         }
         const auto seen   = std::span(reported).first(made);
         const int k       = policy.choose(request, seen, making);
@@ -128,10 +126,10 @@ void test_stages() {
     for (const auto& [easy, hard] : {std::pair{0.95, 0.95}, std::pair{0.8, 0.8}, std::pair{0.5, 0.5}, std::pair{0.3, 0.3},
                                      std::pair{0.95, 0.4}, std::pair{0.9, 0.6}}) {
         double best = 0;
-        for (const int whole : {2, 3, 4, 5, 7}) { best = std::max(best, chain(easy, hard, whole)); }
+        for (const int whole : {2, 3}) { best = std::max(best, chain(easy, hard, whole)); }
         const double ratio = chain(easy, hard, 0) / best;
         std::printf("easy %.2f hard %.2f: stages %.3f of the best whole proposal\n", easy, hard, ratio);
-        require(ratio > (easy == hard ? 0.97 : 1.0), "a poor staged proposal");
+        require(ratio > (easy == hard ? 0.985 : 1.0), "a poor staged proposal");
     }
 }
 

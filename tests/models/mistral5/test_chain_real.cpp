@@ -210,7 +210,7 @@ void automatic_depth(EngineOptions options, const std::vector<Trial>& cases, boo
         const bool screened = std::getenv("INFERNIX_TEST_MISTRAL5_SCREENED") != nullptr;
         check(engine.load_summary().draft_head_screen == (selected && screened), "wrong automatic screen");
     }
-    check(spec.backend == SpeculativeBackend::Mtp && spec.draft_tokens == 7 &&
+    check(spec.backend == SpeculativeBackend::Mtp && spec.draft_tokens == 3 &&
           !spec.backend_auto && spec.draft_tokens_auto, "automatic backend unresolved");
     check(spec.ngram_draft_tokens == 7 && !spec.ngram_draft_tokens_auto, "automatic copies unresolved");
     for (std::size_t i = 0; i < cases.size(); ++i) {

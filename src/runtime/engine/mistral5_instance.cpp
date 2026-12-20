@@ -332,7 +332,10 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
             // cut, a tree or four-rank sampling fixes it.
             const bool paced = spec.draft_tokens_auto && !spec.draft_min_p && !nodes && !sampled;
             if (!spec.draft_tokens || spec.draft_tokens_auto) {
-                const auto depth = paced ? static_cast<unsigned>(m::kMaxDrafts) : mtp && single_draft ? 1U : 3U;
+                // MTP's are made one by one, and up to 5 or 7 measured
+                // level with 3. The block makes its drafts at once.
+                const auto depth = paced && block ? static_cast<unsigned>(m::kMaxDrafts)
+                                   : !paced && mtp && single_draft ? 1U : 3U;
                 spec.draft_tokens = std::min(spec.draft_tokens ? std::min(spec.draft_tokens, depth) : depth, o.max_context - 1);
             }
             spec.backend_auto = spec.draft_tree_auto = false;

@@ -13,24 +13,29 @@ ordinary and reference runs. Explicit `--weights default` opts in to
 lossy Q8, which exceeded the quality limit on the IQS sample.
 Nano defaults to FP32 logits. Use `--logits-dtype bf16` for comparison
 with engines that round the vocabulary scores before selection.
-With one lane, INT8 KV, served or Q8 weights and a bundled Q2 drafter,
-automatic speculation selects one MTP draft. Use `--spec off` for
-plain generation. Other configurations default to plain.
+With one to four lanes, INT8 KV, served or Q8 weights and a bundled Q2
+drafter, `--spec auto` drafts with MTP: up to three drafts a round for one
+active request, as far as their confidence makes it worthwhile, and one
+draft each for two to four. With more lanes it stays plain, since the
+drafter's memory would cost more expert hits than its drafts return.
+Use `--spec off` for plain generation. Other configurations default to
+plain.
 With experimental `--a8-activations`, Nano uses MXFP8 inputs on
 checkpoint-scaled projections and routed experts, including decode
 and the misses the CPU serves. Use explicit MTP to draft in this
 mode. Automatic head and depth selection were calibrated at A16.
-With a bundled MTP component, `--spec mtp --draft-tokens 1` enables
-experimental chain verification for one to eight lanes. The target
+With a bundled MTP component, `--spec mtp --draft-tokens auto` drafts
+the same way in any profile, and `--draft-tokens 1-7` drafts a fixed
+number on one to eight lanes. The target
 accepts `bf16`, `bf16p`, `int8`, `fp8`, `nvfp4`, `k8v4`, `vq2`, `k4v2`
 and `fp8-blocked`. The last format uses four power-of-two scales
 per unrotated trunk K/V pair. The drafter
 retains its own BF16 profile. For artifacts with a Q4 proposal head,
 `--spec mtp --lm-head-draft` restricts the greedy draft to the
 artifact's shortlisted token IDs. The target keeps the full vocabulary.
-The single-lane INT8 profile with served weights, FP32 logits, one
-Q2-backed draft and no confidence cut selects a 131072-row proposal
-head automatically when present. Use `--no-lm-head-draft` to disable it.
+Automatic lengths with served weights, FP32 logits and no confidence
+cut select a 131072-row proposal head when present. Use
+`--no-lm-head-draft` to disable it.
 Each row commits its own accepted prefix. The shortest
 remaining output budget bounds draft depth for a batch. If a row
 needs plain sampling the whole batch takes one ordinary step.
@@ -39,8 +44,8 @@ head's probability on single-request rounds. It ends the chain before
 the first probability below P. This introduces a host wait per
 proposal and keeps graph replay for the selected target width.
 The default of zero leaves the combined graph enabled.
-Single-lane INT8 serving with served or Q8 weights and plain or depth-one
-decode can use up to 4,096 prefill tokens per call automatically.
+Single-lane INT8 serving with served or Q8 weights can use up to 16,384
+prefill tokens per call automatically, and several lanes up to 4,096.
 The [CLI guide](cli.md#mistral-5-nano-text-generation) describes
 the memory and context conditions.
 For lossless text checks, use `--lossless --spec off --kv-dtype bf16`

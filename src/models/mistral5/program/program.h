@@ -57,15 +57,13 @@ inline int decode_graph_count(int lanes, int drafts, int copies, int context, in
             std::max(0, paths - 1) * std::min(tree_drafts, context - 2)) * (context > 2048 ? 2 : 1);
 }
 
-// A chain of automatic length drafts up to 2, 4 and then all of its
-// tokens, each stage only if the last one's look worth it. A block
-// makes them all at once. Returns the drafts made after stage i.
+// A chain of automatic length drafts two tokens, and the rest only
+// if those look worth it. A block makes them all at once. Returns
+// the drafts made after stage i.
 inline int proposal_end(int stage, int drafts, bool chain) {
-    return chain && stage < 2 ? std::min(2 * (stage + 1), drafts) : drafts;
+    return chain && !stage ? std::min(2, drafts) : drafts;
 }
-inline int proposal_stages(int drafts, bool chain) {
-    return !chain || drafts <= 2 ? 1 : drafts <= 4 ? 2 : 3;
-}
+inline int proposal_stages(int drafts, bool chain) { return chain && drafts > 2 ? 2 : 1; }
 
 inline runtime::expert_offload::ExpertLayout expert_layout(std::uint32_t banks, bool lossless) {
     return {banks, 512, 10, lossless ? 0U : 512U};

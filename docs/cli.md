@@ -131,23 +131,31 @@ This stores unrotated K and V in E4M3FN with four FP32 power-of-two
 scales per token. Explicit `bf16` keeps both K and V in BF16 for the
 reference. The ordinary `fp8` codec is a separate format.
 
-For the bundled MTP component, try `--spec mtp --draft-tokens 1`.
-All nine Nano KV formats apply to the target. The draft cache stays
-in BF16. The experimental chain supports one to eight
-lanes with one to seven drafts. With an artifact converted with
+`--spec auto` drafts with the bundled MTP component on one to four
+lanes with INT8 KV, served or Q8 weights and a bundled Q2 drafter. It
+stays plain with more lanes and in every other profile.
+`--spec mtp --draft-tokens auto` asks for the same drafting elsewhere.
+
+With `--draft-tokens auto` a round of one request makes two drafts, and
+a third if the drafter was confident enough in those. It verifies the
+leading ones that raise the expected tokens per millisecond. Rounds of
+two to four requests verify one draft each. Larger rounds run plain.
+The choice never changes a token.
+`--draft-tokens N` makes and verifies N drafts every round, one to
+seven, with one to eight lanes. All nine Nano KV formats apply to the
+target. The draft cache stays in BF16. With an artifact converted with
 `--proposal`, add `--lm-head-draft` to use the indexed Q4 proposal
 head. The confidence cut then uses probabilities over just the
 shortlist. Verification, corrections and bonuses still use the full
 vocabulary and original sampling settings. Use `--no-lm-head-draft`
-for the full-head control. Automatic selection
-uses one draft with one lane, INT8 KV, served or Q8 weights and a bundled Q2
-drafter. With served weights, FP32 logits and no confidence cut, this
-one-draft profile automatically uses the 131072-row indexed proposal
-when present. This improved aggregate decode rate on the paired chat sample
-but increased mean prompt latency. Use `--spec off` for plain decoding.
-Other profiles resolve automatic backend selection to plain. Explicit
-MTP in those profiles defaults to three drafts. Automatic depth is fixed
-at startup and respects an explicit upper bound.
+for the full-head control. With served weights, FP32 logits and no
+confidence cut, automatic lengths use the 131072-row indexed proposal
+when the artifact has one. Use `--spec off` for plain decoding.
+
+An artifact with a [DFlash2 drafter](maintainer/dflash.md#mistral-5-nano)
+also takes `--spec dflash2`, with lengths up to seven and `--lm-head-draft`.
+It was slower than MTP except on JSON, so `--spec auto` never picks it.
+
 With explicit MTP, `--spec-min-p P` stops a one-request chain before
 the first greedy proposal with softmax probability below P. A first
 proposal below P gives one ordinary target step. Each probability
@@ -158,9 +166,9 @@ depth. Grammar rows draft too. Forced-token constraints use plain
 steps.
 
 `--spec auto` also copies up to seven tokens a round from the request's
-own text in the one-draft profile above. Decode was 50-88 % faster on
-two prompts that reprint a file and between 1.7 % slower and 2.7 %
-faster on five others. `--ngram-draft-tokens 0` turns copies off, and
+own text, in rounds of one request. Beside one draft a round, copies
+made decoding 50-88 % faster on two prompts that reprint a file and
+between 1.7 % slower and 2.7 % faster on five others. `--ngram-draft-tokens 0` turns copies off, and
 1-7 turns them on elsewhere. The tokens stay plain decoding's.
 `--ngram-tree-nodes` and `--draft-tree-nodes` verify trees of copies
 or MTP drafts. Neither beat the default in the same measurements.

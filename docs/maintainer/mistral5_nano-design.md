@@ -5671,6 +5671,7 @@ the code before it the cases fail (an unregistered profile).
   prefix can omit forced specials. This isolates screen work
   and omits Basalt's context rows. Use the converter for a
   physical size change only if acceptance and timing warrant it.
+  Done on 2026-12-20 with 65,536 rows: 1.6 % slower (§16.11).
 
 - **Built (2026-12-19, Codex)** — `416d985de` (claim
   `30d5715bb`). Indexed Q4 MTP with the full verifier.
@@ -8778,7 +8779,7 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 | N-gram copies and trees | Reuse (path rows, ≤ 3 paths, ≤ 32 nodes) |
 | Proposal head and screens | Stored in the artifact (§6.1): Q4 proposal head over the 131,072 most frequent tekken tokens and 2-bit screens of the output and proposal heads, low-bit by default (owner rule 2026-12-13); `--no-head-screens` / `--no-lm-head-draft` |
 | MTP drafting weights | Stored re-quantized, as small as drafting quality allows. Starting forms: Q8 projections and `q2_g64` experts. The pre-upload trial (projections BF16/Q8/NVFP4/Q4/Q2 × experts MXFP4/Q4/Q2; acceptance first, then end-to-end tok/s) picks the uploaded forms (§9.12) |
-| `--spec auto` | MTP (the only bundled drafter), with history copies on the measured profile (§16.10) |
+| `--spec auto` | MTP with a length for every round and history copies, on up to four lanes of the measured profile (§16.11) |
 | DFlash, DFlash2, DSpark, DSpine | No drafter for this model was found anywhere on 2026-12-17: no Hugging Face repo or release note, no mention in the card or the fork, and NVIDIA's DFlash2 training recipe lists Qwen targets only. Mistral's format reserves a DSpark slot (`params.json` `mtp.dspark`, `null` in this checkpoint); the fork builds DSpark drafters for Mistral Large 4 only. MTP is the drafter for now. If a DFlash2 or DSpark drafter is released, it loads separately as a companion through `--draft-model`, as Flash-Next's DFlash2 companion does, and `--spec auto` picks it where measured faster (O10) |
 | Reproducible route | Verification width-invariant (fixed splits, column-invariant routes), so drafted output equals plain output under Gumbel-max |
 | Envelope (playbook §3.4) | Columns per call ≤ 16 (decode, verify, `mtp-rows`), trees ≤ 8 columns on offloaded experts; lanes 1-8; prompt chunks up to 16,384; prefill groups; n-gram copies 1-15; measure pool slots only for a nonresident draft variant (§16.2) |
@@ -11544,14 +11545,14 @@ Tests taken from bugs other engines found on related Ops:
 | Feature | Applicability | Expected behaviour | Work | Check | Result |
 |---|---|---|---|---|---|
 | MTP chains, calibrated lengths | yes | drafted output equals plain output under Gumbel-max | Instantiate | `mtp` | Plain token and finish equivalence across sampled and greedy cases (§12). Wider qualification pending |
-| `--draft-tokens auto` | yes, 1-7 measured | calibrated | Instantiate | timing | K1 on C1 INT8 served and D4 with bundled Q2. Other profiles and depths remain open (§12) |
+| `--draft-tokens auto` | yes, 1-7 measured | calibrated | Instantiate | timing | Built for MTP and DFlash2, up to three and seven drafts a round (§16.11) |
 | `--spec-min-p`, sampled drafts | yes | verify the actual proposal law on target ids (§12) | Instantiate | `speculative_sampling`, `specdist` and shortlist edge cases | Single-row confidence cut and rejection oracles passed. Full-target K1 specdist passed. Bounded distribution and speed trials open (§12) |
 | `mtp-rows` | yes | rows identity | Instantiate | rows identity, timing | Pending |
 | MTP trees | yes (engine has them on Qwen3.5) | greedy identity | Build | tree greedy identity | Pending |
 | N-gram copies, `--ngram-tree-nodes` | yes | as other families | Reuse | `ngram_tree` | Built. `--spec auto` copies on its measured profile, trees opt-in (§16.10) |
 | Proposal head, 2-bit screens, `--lm-head-draft` | yes, stored in the artifact | low-bit by default | Instantiate at 3,072 | `head_screen` | Indexed Q4 explicit and automatic K1 checked (§9.12). Stored proposal screen checked through C8, sampled C1 timings in §9.9. Target gate open |
 | MTP drafting weights (Q8 projections and Q2 experts to start) | yes | the fastest end to end in the pre-upload trial; a smaller form wins within noise | Instantiate the Q8 GEMVs and Q2 expert kernels at the MTP shapes (ReLU², latent 768/4096), and the trial's other candidate kernels (NVFP4 and Q4 linear, Q4 and MXFP4 experts) | Stage 1 acceptance and Stage 2 tok/s (§9.12), equality and distribution checks (§12) | Matched K1–7, 4096 frames. Q8/Q2 emitted 0.36–2.89% fewer tokens per round than BF16/MXFP4 by depth and sampling mode. Other formats and Stage 2 open (§9.12) |
-| `--spec auto` | MTP | picks MTP | Instantiate | – | Automatic K1 and 7-draft copies in the measured INT8 profile (§16.10), plain elsewhere (§6.1) |
+| `--spec auto` | MTP | picks MTP | Instantiate | – | Automatic lengths and 7-draft copies on up to four lanes of the measured INT8 profile (§16.11), plain elsewhere (§6.1) |
 | DFlash, DFlash2, DSpark, DSpine | no drafter published (searched 2026-12-17) | refused until one is released; then a `--draft-model` companion | N/A now (input; O10) | refusal | Pending |
 | `--draft-model` companion loading | for a drafter released later | the companion path Flash-Next uses | Build when a drafter exists | companion test | – |
 
@@ -12243,8 +12244,8 @@ Tests taken from bugs other engines found on related Ops:
     against plain, served, INT8 KV, 512 + 256 tokens a request. Mean
     request time -3.2 % at two requests, -3.6 % at four and +7.8 % at
     eight. First tokens came 8 to 11 % later, and the last of four
-    requests finished 2 to 3 % later. A per-round choice could gain a
-    few percent at best, so `--spec auto` stays plain with several lanes.
+    requests finished 2 to 3 % later. §16.11 supersedes this: up to
+    four lanes now draft automatically.
   - **Not tried: GDP row slabs.** Wide prompt scratch is now borrowed
     from the expert cache for the prompt alone, so the 108 MiB they
     would shrink costs no frames between prompts.
@@ -12254,6 +12255,83 @@ Tests taken from bugs other engines found on related Ops:
     run at that size.
   - **Open.** An end-to-end ablation fit, a prompt near 1M tokens, and the
     quality gate of `free-cache-resume`.
+
+### 16.11 Drafting and DFlash2, December 20
+
+- **Built (2026-12-20, Claude)** — TensorFold's DFlash2 drafter, a length
+  for every round, and drafting on up to four lanes. Windows RTX 5090,
+  CUDA 13.4.92, MSVC Release, `nano-dflash2-1.infernix`, served weights,
+  INT8 KV. One request, 384 tokens or the model's end, 8K context, five
+  prompts (new code, list to JSON, explanation with thinking, summary,
+  code sampled at 0.7) unless stated. "All prompts" is the harmonic mean
+  of decode tok/s at equal tokens. Drafts are kept only when they equal the
+  target's own draw, so no length or drafter changes a token.
+  - **DFlash2.** `--spec dflash2`, bundled as the `dflash2` component at the
+    owner's request of December 20. That settles O10's packaging for
+    this model. [The drafter](dflash.md#mistral-5-nano) shares its code with
+    the other families (`src/models/dflash2`). Two published drafters were
+    compared, and TensorFold's was the better: 2.269 against 1.569 tokens a
+    round greedy, 2.155 against 1.534 at temperature 1. Its first draft was
+    accepted 68.0 % of the time against its card's 68.2 %, the fifth 24.1 %
+    against 27.6 %, on other prompts than the card's. A line-by-line
+    comparison with TensorFold's code found no mistake.
+  - **A length for every round** (`runtime/speculative/draft_depth.h`,
+    `--draft-tokens auto`). The round reads each draft's confidence and
+    verifies the prefix with the most expected tokens per fitted
+    millisecond. MTP makes two drafts, and a third only if those make it
+    look worthwhile. DFlash2 makes up to seven at once. With copies on and
+    two more prompts (an edit, an essay), chains that could go on to 3, 5
+    and 7 drafts gave 369.9, 366.3 and 368.5 tok/s. The longer two also cost
+    22 and 42 expert frames and were removed. Always making three gave 364.2,
+    with the explanation 4.0 % and the essay 3.3 % slower.
+  - **Results.** All prompts: plain 200.9 tok/s, MTP 344.9 (three drafts made at once, +71.7 %, the
+    worst prompt +27 %), DFlash2 277.9 (+38 %). DFlash2 won only on JSON,
+    559 against 484. A block costs 1.1 ms before any draft is verified, and
+    MTP accepts more elsewhere. `--spec auto` therefore uses MTP. The
+    new default against the old one (one draft a round, both with copies):
+    seven prompts 369.9 against 335.9 tok/s (+10.1 %). By prompt: JSON +45 %,
+    new code +20 %, summary +8 %, sampled code +7 %, explanation and edit
+    +2 %, essay -1.3 %. A second run of five prompts gave +11.0 %, the essay
+    -2.7 %. Total time changed by -27.6 % (JSON) to +1.7 % (essay), first
+    tokens stayed level, and the cache has 40 fewer of 7,265 frames.
+  - **The policy's limit.** Replayed on 1,715 recorded rounds, two stages up to
+    three drafts gave 333 tok/s, the best of 24 stagings 334, and three
+    drafts made at once 327.
+    Always verifying three gave 315, one 283. Knowing the acceptances in
+    advance would give 406, so better confidences could gain more and other
+    stagings cannot.
+  - **Several requests.** 512 + 256 tokens a request, mean request time
+    against plain with one draft a round: -4.8 % at two requests and -1.9 %
+    at four (6 of 8 requests faster, the worst 6.5 % slower). First tokens
+    came 11 to 12 % later. At eight the rounds run plain, and time still
+    rose 12.8 %, because the drafter takes 502 of 7,669 expert frames.
+    `--spec auto` therefore drafts with up to four lanes.
+  - **Smaller gains.** Latents combined with three loads a thread, and a
+    resident row of key counts in place of a memset a layer: 2.2 % together
+    (5 of 5 prompts). CPU workers that spin longer between layers: 2.3 %
+    (5 of 5). The fault words travel with the round's inputs.
+    GDP's prompt projection writes its two outputs itself instead of a
+    576 MiB parent: first tokens 1.4 % sooner at 16K (8 of 8 runs) and
+    0 to 0.9 % at 4K.
+  - **Tried and removed.** The proposal-screen width trial of 2026-12-19: 65,536
+    rows gave 328.8 tok/s against 334.3. Splitting misses between CPU and
+    link by measured cost, as Flash-Next does: 332.4, plain -0.4 %. A
+    DFlash2 block of 8 positions: 277.5 against 277.9, and 17 to 32
+    candidates added no tokens.
+  - **Estimated, not built.** Salvaging expert records that a prompt's loan
+    evicts helps only the first two banks' demand. About 50 of their 1,024
+    records would qualify, 6 ms of a 1,542 ms 16K prompt (0.4 %).
+  - **Cost of copies.** Beside automatic lengths they take 14 frames (7,239 to
+    7,225), since both use the same verification graphs up to four tokens.
+  - **Checks.** On the branch merged with main `8b92fb285`: the MTP chain (indexed
+    head, rows), DFlash2 chain, prefix cache, preemption and VRAM pressure
+    real tests, the latent, projection, screened-head and DSpine2 linear Op
+    tests, Flash-Next's DFlash2 `resume_cold`, 651 converter tests. After
+    the last change to the stages, the indexed MTP chain and the policy test
+    passed again. 138 early PDL loads were reviewed and recorded.
+  - **Open.** DFlash2's context update as a graph, its acceptance past 16K of
+    context, and the offloaded Qwen3.5's real test, whose artifact is on no
+    local drive. The Linux kernel lists lack Nano's kernels.
 
 ## 17. Milestones and schedule
 
