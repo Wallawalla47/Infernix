@@ -436,6 +436,15 @@ void target_trial(const char* path, Mistral5Weights weights) {
     check(baseline.fits && plan.fits &&
           plan.vram.weights_bytes == baseline.vram.weights_bytes + plane,
           "wrong target screen weight charge");
+    if (weights == Mistral5Weights::Served) {
+        // Several lanes keep the full head by default.
+        auto several = candidate;
+        several.max_concurrency = 2;
+        auto named = several;
+        named.fast_path_candidates = {FastPath::ScreenedLmHead};
+        check(Engine::plan(named).vram.weights_bytes == Engine::plan(several).vram.weights_bytes + plane,
+              "screen selected for several lanes");
+    }
     for (int i = 0; i < 4; ++i) {
         auto bad = candidate;
         bad.fast_path_candidates = {FastPath::ScreenedLmHead};
@@ -492,7 +501,7 @@ void target_trial(const char* path, Mistral5Weights weights) {
         }
         Engine engine(candidate);
         const auto& report = engine.load_summary();
-        check(report.fast_paths == with_prompt_paths(weights, {"screened-lm-head"}) && !report.request_invariant,
+        check(report.fast_paths == with_prompt_paths(weights, {"screened-lm-head"}) && report.request_invariant,
               "target screen not selected");
         check(replay(engine, plain) == reference, "target screen reached an observed logit");
         for (int i = 0; i < 2; ++i) {
@@ -582,7 +591,7 @@ void sampled_trial(const char* path) {
         Engine engine(o);
         const auto& report = engine.load_summary();
         std::vector<std::string> paths{"sampled-mtp-drafts"};
-        if (o.head_screens) { paths.emplace_back("screened-lm-head"); }
+        if (o.head_screens && o.max_concurrency == 1) { paths.emplace_back("screened-lm-head"); }
         check(report.fast_paths == with_prompt_paths(o.mistral5_weights, paths) &&
               report.draft_head_screen == o.head_screens && !report.request_invariant, "sampled path selection");
         std::vector<GenerationHandle> handles;

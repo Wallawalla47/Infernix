@@ -6814,9 +6814,10 @@ the code before it the cases fail (an unregistered profile).
   slower on conv, 40% like 30%. The automatic share stays.
 
 - **Built (2026-12-20, Claude)** — `screened-lm-head` is on by default for
-  generation with served weights, INT8 KV and A16, where the artifact
-  stores the screen. `--reproducible`, `--no-head-screens` or
-  `--no-fast-path` turn it off.
+  generation with one lane, served weights, INT8 KV and A16, where the
+  artifact stores the screen. `--reproducible`, `--no-head-screens` or
+  `--no-fast-path` turn it off. `--no-head-screens` also drops the MTP
+  proposal screen.
   - The screen now rescores a packed head. It gathers the listed rows
     through `ops::embedding` into the call's workspace, with the BF16
     rows' bits at T=1 to 16. The trial of `553189cfb` kept the head
@@ -6831,7 +6832,10 @@ the code before it the cases fail (an unregistered profile).
     lanes. Wall −2.7/−3.2%, −6.7% and +.5%.
   - Sampled requests (temperature .7) use the full head and only pay for
     the frames. Conv −.4/+1.6%, struct +1.5/+1.0%.
-  - Other KV formats and weight sets stay opt-in.
+  - Other KV formats and weight sets stay opt-in, and so do several
+    lanes. Four lanes gained nothing (one pair), and one sampled row
+    there sends a greedy row's call to the full head. With one lane
+    the route stays request-invariant.
 
 ## 10. Census (provisional, decode T = 1 unless noted) and per-op targets
 

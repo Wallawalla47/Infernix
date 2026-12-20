@@ -37,10 +37,13 @@ bool prompt_paths_registered(const EngineOptions& o) {
            !o.expert_a16_activations;
 }
 
-// The head screen is qualified for generation in the same one. It
-// also needs the artifact's stored screen (select_target_screen).
+// The head screen is qualified for generation in the same one, with
+// one lane. Several lanes measured no gain, and there one sampled
+// row sends a greedy row's call to the full head. It also needs the
+// artifact's stored screen (select_target_screen).
 bool target_screen_registered(const EngineOptions& o) {
-    return prompt_paths_registered(o) && o.purpose == EnginePurpose::Generation && o.head_screens;
+    return prompt_paths_registered(o) && o.purpose == EnginePurpose::Generation && o.head_screens &&
+           o.max_concurrency == 1;
 }
 
 void select_target_screen(EngineOptions& o, const artifact::Reader& reader) {
@@ -705,7 +708,9 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info, "Mistral 5 LoRA %s, %.2f MiB device factors",
                            summary.lora_adapter.c_str(), plan.lora.bytes / 1048576.0);
     }
-    summary.request_invariant = !o.expert_a4_activations && o.expert_tail_skip == 0 && !plan.target_screen;
+    // With one lane the request's own options alone select the screen.
+    summary.request_invariant = !o.expert_a4_activations && o.expert_tail_skip == 0 &&
+                                (!plan.target_screen || o.max_concurrency == 1);
     if (!o.lossless && o.mistral5_weights == Mistral5Weights::Served) {
         summary.fast_paths_applicable.emplace_back("bf16-prompt-mma");
     }
