@@ -20,7 +20,7 @@ namespace infernix::models::mistral5 {
 SparseMqaCall Program::draft_call(std::span<const SequenceHandle> rows, int shift, int width) {
     // Only an uncached single lane can use identity draft pages.
     // Shared pages follow the trunk table even with one active lane.
-    if (plan_.lanes > 1 || prefix_) { return page_call(rows, shift, width); }
+    if (!identity_drafts()) { return page_call(rows, shift, width); }
     const int start = static_cast<int>(lane(rows.front()).processed) + shift;
     if (start < 0 || width < 1 || start + width > plan_.context) {
         throw std::logic_error("Mistral 5 draft history range");
@@ -65,7 +65,7 @@ void Program::record_history(SequenceHandle s, int offset, int width, bool first
                                cudaMemcpyDeviceToDevice, stream));
 }
 
-int Program::propose(const SparseMqaCall& target) {
+int Program::propose(const SparseMqaCall& target, bool runners) {
     const int batch = target.batch.batch;
     const int width = target.batch.width, drafts = width - 1, columns = batch * width;
     const int vocab = model_.head.n;
@@ -74,7 +74,7 @@ int Program::propose(const SparseMqaCall& target) {
     const auto extents = data.slice(0, 0, batch), anchors = data.slice(0, 2 * batch, batch);
     const auto positions = plan_.locations.bind(backing_);
     const auto physical = plan_.append.bind(backing_);
-    const bool identity = plan_.lanes == 1 && !prefix_;
+    const bool identity = identity_drafts();
     const auto pages = identity ? plan_.positions.bind(backing_).slice(0, 0, plan_.pages_per_lane)
                                                .view({plan_.pages_per_lane, 1})
                                 : target.batch.block_tables;
@@ -115,7 +115,23 @@ int Program::propose(const SparseMqaCall& target) {
         // verifier consumes all proposals of row b contiguously.
         const bool strided = batch > 1 && drafts > 1;
         token = strided ? winners.slice(0, 0, batch) : offered.slice(0, i, batch);
-        if (plan_.sampled_drafts) {
+        if (runners) {
+            auto best = plan_.runner_ids.bind(backing_).slice(1, i, 1);
+            auto scores = plan_.runner_scores.bind(backing_).slice(1, i, 1);
+            if (screened) {
+                Tensor unused;
+                WorkspaceArena work(plan_.sample.bind(backing_));
+                ops::screened_head_top(hidden, indexed->weight, *indexed->screen, rows, {}, best, scores,
+                                       {}, unused, work, stream);
+            } else {
+                ops::top_logprobs(proposal, rows, best, scores, stream);
+            }
+            auto ranked = best.view({4});
+            if (indexed) {
+                ops::proposal_remap_token_ids(ranked, static_cast<const std::int32_t*>(indexed->ids.data), rows, stream);
+            }
+            CUDA_CHECK(cudaMemcpyAsync(token.data, ranked.data, sizeof(int), cudaMemcpyDeviceToDevice, stream));
+        } else if (plan_.sampled_drafts) {
             // The verification tile has at least twice as many columns
             // as this step. Pack both top-four outputs beyond its head.
             constexpr int ranks = 4, support = ops::kSparseSpeculativeCandidates;
@@ -189,29 +205,33 @@ int Program::propose(const SparseMqaCall& target) {
 }
 
 PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<const int> extents, int drafts,
-                                runtime::TokenMaskProvider* provider, std::span<const TokenId> copied) {
-    const int batch = static_cast<int>(rows.size());
+                                runtime::TokenMaskProvider* provider, std::span<const TokenId> copied,
+                                const DraftPaths* paths) {
+    const int batch = paths ? paths->count : static_cast<int>(rows.size());
+    // Every path of a tree is a row of its one lane.
+    const auto seat = [&](int b) { return paths ? 0 : b; };
     // A copy is a deterministic proposal: it takes the target's own draw.
-    const bool sampled = plan_.sampled_drafts && copied.empty();
+    const bool sampled = plan_.sampled_drafts && copied.empty() && !paths;
     if (!copied.empty() && (batch != 1 || copied.size() != static_cast<std::size_t>(drafts))) {
         throw std::logic_error("Mistral 5 copies draft one row");
     }
     int width = drafts + 1, columns = batch * width;
     const auto stream = device_.stream;
     const int vocab = model_.head.n;
+    static_assert(kMaxPaths <= kMaxLanes);
     std::array<int, kMaxLanes> slots{}, bad{};
     std::array<int, 3 * kMaxLanes> params{};
     std::array<ops::SamplingConfig, kMaxLanes> sampling{};
     auto faults = plan_.nonfinite.bind(backing_).slice(0, 0, batch);
     bool need_argmax = false, masked = false;
     for (int b = 0; b < batch; ++b) {
-        auto& l = lane(rows[b]);
+        auto& l = lane(rows[seat(b)]);
         const int start = static_cast<int>(l.processed);
-        if (start < 1 || l.tokens.size() != l.processed + 1 || drafts < 1 || drafts > (copied.empty() ? plan_.drafts : plan_.copies) ||
+        if (start < 1 || l.tokens.size() != l.processed + 1 || drafts < 1 || drafts > (paths ? plan_.tree_drafts() : copied.empty() ? plan_.drafts : plan_.copies) ||
             extents[b] < 0 || extents[b] > drafts || start + width > plan_.context) {
             throw std::logic_error("Mistral 5 invalid chain frontier");
         }
-        slots[b] = static_cast<int>(rows[b].lane);
+        slots[b] = static_cast<int>(rows[seat(b)].lane);
         params[b] = extents[b];
         params[batch + b] = start;
         params[2 * batch + b] = l.tokens.back();
@@ -241,13 +261,14 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
             cfg.token_counts = static_cast<int*>(copy.data);
         }
         if (provider) {
-            const auto ban = provider->reasoning_ban(b);
+            const auto ban = provider->reasoning_ban(seat(b));
             cfg.reasoning_close = ban.close;
             cfg.reasoning_ends[0] = ban.ends[0];
             cfg.reasoning_ends[1] = ban.ends[1];
             cfg.reasoning_withheld = ban.withheld;
         }
-        const bool constrained = provider && provider->constrained(b);
+        const bool constrained = provider && provider->constrained(seat(b));
+        if (constrained && paths) { throw std::logic_error("Mistral 5 trees take no grammar row"); }
         masked |= constrained;
         need_argmax |= cfg.temperature <= 0 && !cfg.token_counts && cfg.reasoning_close < 0 && !constrained;
     }
@@ -262,11 +283,25 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
     auto lengths = data.slice(0, batch, batch), anchors = data.slice(0, 2 * batch, batch);
     auto licensed = data.slice(0, 3 * batch, batch), accepted = data.slice(0, 4 * batch, batch);
     auto ids = plan_.ids.bind(backing_).slice(0, 0, columns);
-    if (plan_.lanes > 1 && copied.empty()) {
+    if (plan_.lanes > 1 && copied.empty() && !paths) {
         auto previous = plan_.previous.bind(backing_).slice(1, 0, batch);
         ops::gather_listed_columns(plan_.carry.bind(backing_), std::span(slots).first(batch), previous, stream);
     }
-    if (batch == 1) {
+    if (paths) {
+        // A path shorter than the round repeats its last token. Those
+        // columns are never read.
+        std::array<TokenId, kMaxPaths * (kMaxDrafts + 1)> inputs{};
+        std::array<TokenId, kMaxPaths * kMaxDrafts> proposed{};
+        for (int b = 0; b < batch; ++b) {
+            inputs[b * width] = params[2 * batch + b];
+            for (int j = 0; j < drafts; ++j) {
+                const auto& path = paths->drafts[b];
+                proposed[b * drafts + j] = inputs[b * width + j + 1] = path[std::min<std::size_t>(j, path.size() - 1)];
+            }
+        }
+        upload_pinned(ids.data, inputs.data(), columns * sizeof(int), stream);
+        upload_pinned(plan_.draft_ids.bind(backing_).data, proposed.data(), batch * drafts * sizeof(int), stream);
+    } else if (batch == 1) {
         std::array<TokenId, kMaxDrafts + 1> inputs{params[2]};
         std::copy(copied.begin(), copied.end(), inputs.begin() + 1);
         upload_pinned(ids.data, inputs.data(), (1 + copied.size()) * sizeof(int), stream);
@@ -287,7 +322,7 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
     auto winners = plan_.winners.bind(backing_).slice(0, 0, columns);
     auto offered = batch == 1 ? ids.slice(0, 1, drafts)
                               : plan_.draft_ids.bind(backing_).slice(0, 0, batch * drafts);
-    run(rows, width, true, true, true, provider, !copied.empty());
+    run(rows, width, true, true, true, provider, !copied.empty() || paths, paths);
     if (need_argmax) { ops::argmax(logits, winners, vocab, stream); }
     std::array<std::uint64_t, kMaxLanes> dead{};
     if (masked) {
@@ -312,7 +347,7 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
     WorkspaceArena work(plan_.sample.bind(backing_));
     for (int b = 0; b < batch; ++b) {
         auto& cfg = sampling[b];
-        const auto& l = lane(rows[b]);
+        const auto& l = lane(rows[seat(b)]);
         const int extent = params[b], reachable = extent + 1;
         if (!l.options.constraint.empty()) {
             std::array<int, kMaxDrafts + 1> forced{};
@@ -382,7 +417,30 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
                                    columns * sizeof(int), cudaMemcpyDeviceToHost, stream));
     }
     sync();
-    for (int b = 0; b < batch; ++b) {
+    if (paths) {
+        // All paths draw from one lane's keys and positions, so the path
+        // that matched furthest holds the tokens plain decoding gives.
+        // The main chain wins a tie.
+        int best = 0;
+        for (int b = 0; b < batch; ++b) {
+            if (result.licensed_[b] < 1 || result.licensed_[b] > params[b] + 1) { throw std::logic_error("bad path acceptance"); }
+            if (result.licensed_[b] > result.licensed_[best]) { best = b; }
+        }
+        result.main_accepted_ = result.licensed_[0] - 1;
+        const int kept = result.licensed_[best];
+        std::copy_n(result.tokens_.begin() + best * width, kept, result.tokens_.begin());
+        result.licensed_[0] = kept;
+        result.extents_[0] = paths->drafted;
+        if (bad[best] || runtime::testing::take_nonfinite_fault()) {
+            result.failures_[0] = runtime::PendingRowFailure::NonFiniteLogits;
+        }
+        result.paths_ = batch;
+        result.winner_ = best;
+        result.side_ = best ? std::max(0, kept - 1 - paths->branch[best]) : 0;
+        result.neural_ = paths->neural;
+        current_[0] = rows[0];
+    }
+    for (int b = 0; b < (paths ? 0 : batch); ++b) {
         result.extents_[b] = params[b];
         if (result.licensed_[b] < 1 || result.licensed_[b] > params[b] + 1) {
             throw std::logic_error("bad MTP acceptance count");
@@ -407,9 +465,9 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
         }
         current_[b] = rows[b];
     }
-    result.rows_ = batch;
+    result.rows_ = paths ? 1 : batch;
     result.width_ = width;
-    result.copied_ = !copied.empty();
+    result.copied_ = !copied.empty() || (paths && !paths->neural);
     result.owner_ = this;
     result.serial_ = pending_ = ++serial_;
     return result;

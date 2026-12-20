@@ -35,6 +35,7 @@ target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/program/lanes.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/prefix.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/prefill_group.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/program/trees.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/sparse_mqa.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/chat_encoding.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/chat_template.cpp"

@@ -2,7 +2,7 @@
 // Compare to the public plain route, including across a page boundary.
 #include "infernix/engine.h"
 #include "core/weight_view.h"
-#include "models/mistral5/program/transactions.h"
+#include "models/mistral5/program/program.h"
 #include "runtime/contract/execution.h"
 
 #include <algorithm>
@@ -511,6 +511,71 @@ void draft_rows(const char* path) {
         check(!engine.runtime_stats().device_main_kv_occupied_pages, "drafted rows leaked pages");
     }
     std::puts("PASS row depths, drafted grammar rows and history copies");
+
+    // Trees, every one offered. The text has two versions of each line,
+    // so a copy has sources that continue differently.
+    options.speculative.ngram_draft_tokens = 7;
+    options.speculative.ngram_tree_nodes = 16;
+    models::mistral5::testing::set_always_trees(true);
+    for (const int lanes : {1, 2}) {
+        options.max_concurrency = lanes;
+        options.use_cuda_graph = lanes == 1;
+        options.speculative.backend = SpeculativeBackend::None;
+        options.speculative.draft_tokens = 0;
+        options.speculative.draft_tree_nodes = {};
+        options.speculative.ngram_draft_tokens = options.speculative.ngram_tree_nodes = 0;
+        std::vector<Trial> forks;
+        {
+            Engine plain(options);
+            const auto first = plain.tokenize_text("total = price * count + shipping\nprint(total)\n");
+            const auto second = plain.tokenize_text("total = price * count - discount\nprint(total)\n");
+            for (int i = 0; i < 3; ++i) {
+                Trial t;
+                for (int j = 0; j < 8; ++j) {
+                    const auto& line = (j + i) % 2 ? first : second;
+                    t.input.insert(t.input.end(), line.begin(), line.end());
+                }
+                t.request = raw;
+                t.request.execution.requested_output_tokens = 100;
+                if (i == 1) { t.request.execution.sampling.presence_penalty = 0.2F; }
+                if (i == 2) {
+                    t.request.execution.sampling.temperature = 0.8F;
+                    t.request.execution.sampling.seed = 11;
+                }
+                auto result = plain.generate(plain.prepare_tokens(t.input), t.request);
+                t.plain = std::move(result.generated_token_ids);
+                t.reason = result.finish_reason;
+                forks.push_back(std::move(t));
+            }
+        }
+        options.speculative.ngram_draft_tokens = 7;
+        options.speculative.ngram_tree_nodes = 16;
+        options.speculative.backend = SpeculativeBackend::Mtp;
+        options.speculative.draft_tokens = 3;
+        options.speculative.draft_tree_nodes.fill(8);
+        Engine engine(options);
+        SpeculativeStats sum;
+        for (const auto& t : forks) {
+            const auto got = engine.generate(engine.prepare_tokens(t.input), t.request);
+            check(equals(t, got), "a tree's reply differs from plain decoding");
+            const auto& s = got.speculative;
+            sum.tree_rounds += s.tree_rounds;
+            sum.tree_side_rounds += s.tree_side_rounds;
+            sum.tree_side_accepted_tokens += s.tree_side_accepted_tokens;
+            sum.ngram_tree_rounds += s.ngram_tree_rounds;
+            sum.ngram_tree_side_rounds += s.ngram_tree_side_rounds;
+            sum.ngram_tree_side_accepted_tokens += s.ngram_tree_side_accepted_tokens;
+        }
+        const auto n = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
+        std::printf("trees, %d lanes: MTP %llu rounds, %llu won by a side path (%llu tokens), copies %llu, %llu (%llu)\n", lanes,
+                    n(sum.tree_rounds), n(sum.tree_side_rounds), n(sum.tree_side_accepted_tokens), n(sum.ngram_tree_rounds),
+                    n(sum.ngram_tree_side_rounds), n(sum.ngram_tree_side_accepted_tokens));
+        check(sum.tree_rounds && sum.ngram_tree_rounds, "no tree was verified");
+        check(sum.tree_side_rounds + sum.ngram_tree_side_rounds, "no side path ever won");
+        check(!engine.runtime_stats().device_main_kv_occupied_pages, "tree rounds leaked pages");
+    }
+    models::mistral5::testing::set_always_trees(false);
+    std::puts("PASS trees of copies and MTP drafts");
 
     // Four short prompts end in one call. Every logit of their first three
     // draws is the one each gets alone, on both prompt routes.

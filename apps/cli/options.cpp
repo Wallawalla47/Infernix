@@ -510,7 +510,7 @@ std::string usage_text(const char* argv0) {
            "  --draft-tree-paths N     most branches per tree (2-8, default 8)\n"
            "  --ngram-tree-nodes N     with --ngram-draft-tokens: where copy sources continue\n"
            "                           differently, verify them as one tree of N tokens\n"
-           "                           (4-32; Flash-Next: one row per path, at most 3)\n"
+           "                           (4-32; Flash-Next and Nano: one row per path, at most 3)\n"
            "                           instead of one copy (same output distribution;\n"
            "                           default 0 = off)\n"
            "  --no-cuda-graph          disable CUDA-graph decode rounds\n"

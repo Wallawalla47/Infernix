@@ -48,11 +48,11 @@ constexpr std::array kRules = {
     OptionRule{"--cache-tap-min-gap", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
     OptionRule{"--host-context-mib", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
     OptionRule{"--ram-resize", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
-    OptionRule{"--draft-tree-nodes", kQwenModels | kInkling, 0, "", nullptr},
-    OptionRule{"--draft-tree-paths", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--draft-tree-nodes", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
+    OptionRule{"--draft-tree-paths", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
     OptionRule{"--ngram-draft-tokens", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
     OptionRule{"--ngram-min-match", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
-    OptionRule{"--ngram-tree-nodes", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--ngram-tree-nodes", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
     // LoRA supports dense Qwen3.5, Qwen4-35B-A3B, Inkling 2 and Nano.
     // The resident Qwen3.5 MoE and Flash-Next refuse it at binding.
     OptionRule{"--lora", kDense | kQwen4Moe | kInkling | kMistral5, 0, "", nullptr},

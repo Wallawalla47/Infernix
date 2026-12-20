@@ -148,7 +148,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     }
     const std::uint32_t needed = pages - borrowed;
     if (!make_room(needed)) {
-        return {.capacity_possible = pages_through(extent) <= pool_->capacity_pages(),
+        return {.capacity_possible = pages_through(extent) <= plan_.kv_pages(),
                 .shortage = {.main_kv_pages = static_cast<std::uint32_t>(needed - pool_->available_pages())}};
     }
     auto permit = pool_->reserve(needed);
@@ -479,13 +479,24 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
         }
     }
     const bool copying = plan_.copies && rows.size() == 1;
+    const bool timed = plan_.paths && rows.size() == 1;
     runtime::speculative::NgramMatch copy;
+    DraftPaths tree;
+    const auto verify_tree = [&] {
+        std::array<int, kMaxPaths> extents{};
+        for (int p = 0; p < tree.count; ++p) { extents[p] = static_cast<int>(tree.drafts[p].size()); }
+        return speculate(rows, std::span(extents).first(tree.count), tree.width - 1, masks, {}, &tree);
+    };
     auto batch = [&]() {
         if (copying) {
             auto& l = lane(rows[0]);
             copy = find_copy(rows[0], budgets[0].generated_tokens_remaining);
             const int n = copy_policy_.choose(l.copies, copy.matched, static_cast<int>(copy.tokens.size()), l.processed);
-            if (n) { return speculate(rows, {&n, 1}, n, masks, std::span(copy.tokens).first(n)); }
+            if (n) {
+                tree = copy_tree(rows[0], copy, n, budgets[0].generated_tokens_remaining, masks);
+                if (tree.count) { return verify_tree(); }
+                return speculate(rows, {&n, 1}, n, masks, std::span(copy.tokens).first(n));
+            }
         }
         // A row verifies up to its own depth. The physical width is the
         // deepest row's, and a shorter row's remaining columns are unread.
@@ -509,16 +520,25 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
             drafts = std::clamp(static_cast<int>(end) - static_cast<int>(l.processed) - 1, 0, drafts);
         }
         for (auto& extent : extents) { extent = std::min(extent, drafts); }
+        if (drafts && rows.size() == 1 && extents[0] == drafts) {
+            tree = draft_tree(rows[0], drafts, masks);
+            if (tree.count) { return verify_tree(); }
+        }
         if (drafts) { return speculate(rows, std::span(extents).first(rows.size()), drafts, masks); }
         run(rows, 1, true, true, false, masks);
         return draw(rows, true, masks);
     }();
     batch.timing_ = elapsed(start, wait_ns_);
-    if (copying && batch.failures_[0] == runtime::PendingRowFailure::None) {
+    if ((copying || timed) && batch.failures_[0] == runtime::PendingRowFailure::None) {
         auto& l = lane(rows[0]);
         const auto ms = batch.timing_.elapsed_ns() * 1e-6;
         const int tokens = batch.licensed_[0];
-        if (batch.copied_) {
+        if (batch.paths_) {
+            using Tree = runtime::speculative::CopyPolicy::Tree;
+            copy_policy_.observe_tree(l.copies, tree.neural ? Tree::Drafter : Tree::Copy, copy.matched,
+                                      static_cast<int>(tree.drafts[0].size()), std::min(batch.main_accepted_, tokens - 1),
+                                      tokens, tree.columns(), l.processed, ms);
+        } else if (batch.copied_) {
             copy_policy_.observe_copy(l.copies, copy.matched, batch.extents_[0], tokens - 1, l.processed, ms);
         } else {
             copy_policy_.observe_ordinary(l.copies, !copy.tokens.empty(), batch.extents_[0], tokens, l.processed, ms);
@@ -573,11 +593,11 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
     if (route_columns_) {
         std::array<std::uint8_t, kMaxVerifyColumns> live{};
         for (std::size_t i = 0; i < decisions.size(); ++i) {
-            std::fill_n(live.begin() + i * pending.width_, decisions[i].accepted_tokens, std::uint8_t{1});
+            std::fill_n(live.begin() + (i + pending.winner_) * pending.width_, decisions[i].accepted_tokens, std::uint8_t{1});
         }
         // A final prompt call has many columns for each of its requests.
         if (pending.width_ > 1) {
-            settle_experts(std::span(live).first(decisions.size() * pending.width_));
+            settle_experts(std::span(live).first(std::max<std::size_t>(decisions.size(), pending.paths_) * pending.width_));
         } else if (route_decode_) { settle_experts(std::span(live).first(decisions.size())); }
         else if (std::any_of(live.begin(), live.end(), [](auto kept) { return kept != 0; })) { settle_experts(); }
         else { close_tier_round(); route_columns_ = 0; }
@@ -587,6 +607,7 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
             trace_->flush();
         }
     }
+    if (pending.paths_) { commit_path(current_[0], pending, static_cast<int>(decisions[0].accepted_tokens)); }
     if (pending.width_ > 1) {
         // Rows of the replay planes are compact, state slots are
         // physical. A cancelled or failed row folds zero columns.
@@ -612,8 +633,16 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
                 if (pending.copied_) {
                     ++stats.ngram_rounds;
                     stats.ngram_drafted_tokens += drafts;
-                } else {
+                } else if (!pending.paths_) {
                     ++stats.rounds_by_draft_length[drafts - 1];
+                }
+                if (pending.paths_) {
+                    auto& rounds = pending.neural_ ? stats.tree_rounds : stats.ngram_tree_rounds;
+                    auto& sides = pending.neural_ ? stats.tree_side_rounds : stats.ngram_tree_side_rounds;
+                    auto& taken = pending.neural_ ? stats.tree_side_accepted_tokens : stats.ngram_tree_side_accepted_tokens;
+                    ++rounds;
+                    sides += pending.side_ > 0;
+                    taken += std::min<std::uint64_t>(pending.side_, d.accepted_tokens);
                 }
             } else {
                 ++stats.fallback_steps;
@@ -636,7 +665,7 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
         }
         if (pending.width_ > 1 && plan_.drafts) {
             // A copy ran no draft step, so its first pair is not stored yet.
-            record_history(current_[i], static_cast<int>(i * pending.width_), static_cast<int>(d.accepted_tokens),
+            record_history(current_[i], static_cast<int>((i + pending.winner_) * pending.width_), static_cast<int>(d.accepted_tokens),
                            !pending.copied_);
         }
         const auto tokens = pending.tokens().subspan(i * pending.width_, d.accepted_tokens);
@@ -732,8 +761,11 @@ bool Program::recover_after_failure() noexcept {
 PhysicalUsage Program::physical_usage() const noexcept {
     PhysicalUsage result;
     result.capacity.state_slots = plan_.lanes;
-    result.capacity.main_kv_pages = plan_.state.spec.main_pages;
-    if (pool_) { result.occupied.main_kv_pages = pool_->allocated_pages() + pool_->reserved_pages(); }
+    result.capacity.main_kv_pages = plan_.kv_pages();
+    if (pool_) {
+        result.occupied.main_kv_pages = pool_->allocated_pages() + pool_->reserved_pages() -
+                                        static_cast<std::uint32_t>(shadow_pages_.size());
+    }
     for (const auto& l : lanes_) { result.occupied.state_slots += l.active; }
     return result;
 }

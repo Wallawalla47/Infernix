@@ -186,7 +186,8 @@ Tensor Program::image_input(SequenceHandle s, const Tensor& ids) {
 
 void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recurrent,
                            bool decode, bool head, int landing_slots, Tensor embedded, DeviceSpan borrowed, bool probe,
-                           bool prompt_math, bool copied, std::span<const TrunkCall::Segment> segments) {
+                           bool prompt_math, bool copied, std::span<const TrunkCall::Segment> segments,
+                           bool tree) {
     const auto stream = device_.stream;
     const auto selectors = sparse.batch.table_rows;
     const int batch = sparse.batch.batch, width = sparse.batch.width;
@@ -245,8 +246,9 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
             failed = plan_.packed_failures.bind(backing_).slice(0, 0, n).view({width, batch});
             CUDA_CHECK(cudaMemsetAsync(failed.data, 0, failed.bytes(), stream));
         }
-        records = records_.narrowed(width, plan_.lanes);
-        call.source_slots = selectors;
+        // A tree's rows all start from their one lane's state.
+        records = records_.narrowed(width, tree ? batch : plan_.lanes);
+        call.source_slots = tree ? plan_.path_slots.bind(backing_).slice(0, 0, batch) : selectors;
         call.records = &records;
     } else if (decode) { call.source_slots = call.destination_slots = selectors; }
     auto hidden = prompt_rows(PromptRows::Hidden, n);
@@ -263,8 +265,9 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
 // Read the actual compact batch at each step, including any new
 // constraints. Never feed estimates into a sampled distribution,
 // a forced-history observation or a masked/penalized argmax.
-void Program::decode_head(std::span<const SequenceHandle> rows, int width, runtime::TokenMaskProvider* masks) {
-    const int n = static_cast<int>(rows.size()) * width;
+void Program::decode_head(std::span<const SequenceHandle> rows, int width, runtime::TokenMaskProvider* masks,
+                          int batch) {
+    const int n = batch * width;
     const auto stream = device_.stream;
     const auto hidden = plan_.hidden.bind(backing_).slice(1, 0, n);
     auto logits = plan_.logits.bind(backing_).slice(1, 0, n);
@@ -316,25 +319,25 @@ int Program::prompt_limit() const noexcept {
 }
 
 void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, bool head, bool verify,
-                  runtime::TokenMaskProvider* masks, bool copied) {
-    const int batch = static_cast<int>(rows.size());
+                  runtime::TokenMaskProvider* masks, bool copied, const DraftPaths* paths) {
+    const int batch = paths ? paths->count : static_cast<int>(rows.size());
     const int n = batch * width;
-    if (batch < 1 || batch > plan_.lanes || width < 1 ||
-        (verify ? (!decode || !head || width < 2 || width > (copied ? plan_.copies : plan_.drafts) + 1)
+    if (batch < 1 || batch > (paths ? plan_.paths : plan_.lanes) || width < 1 ||
+        (verify ? (!decode || !head || width < 2 || width > (paths ? plan_.tree_drafts() : copied ? plan_.copies : plan_.drafts) + 1)
                 : (width > plan_.chunk || (decode ? width != 1 : batch != 1)))) {
         throw std::logic_error("Mistral 5 generation batch");
     }
     const auto stream = device_.stream;
     auto ids = plan_.ids.bind(backing_).slice(0, 0, n);
     std::array<int, kMaxLanes> input{};
-    for (int i = 0; i < batch; ++i) {
+    for (int i = 0; i < static_cast<int>(rows.size()); ++i) {
         const auto& l = lane(rows[i]);
         if (l.processed + (verify ? 1 : width) > l.tokens.size()) {
             throw std::logic_error("Mistral 5 forward beyond sequence");
         }
         input[i] = l.tokens[l.processed];
     }
-    const auto sparse = page_call(rows, 0, width, verify);
+    const auto sparse = paths ? path_call(rows.front(), *paths) : page_call(rows, 0, width, verify);
     std::array<GdpState, 32> sequence;
     std::span<GdpState> recurrent = state_.recurrent;
     // Verification already has packed anchors and proposals on device.
@@ -440,7 +443,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
             CUDA_CHECK(cudaMemcpyAsync(plan_.locations.bind(backing_).data, sparse.batch.positions.data,
                                        sparse.batch.positions.bytes(), cudaMemcpyDeviceToDevice, stream));
         }
-        graph(batch, width, sparse.batch.context_bound, copied).launch(stream);
+        graph(batch, width, sparse.batch.context_bound, copied, paths != nullptr).launch(stream);
     } else {
         try {
             const auto& l = lane(rows.front());
@@ -449,7 +452,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
             // them stays on it (advance_replay splits its calls there).
             const bool prompt_math = !decode && l.processed < l.prompt;
             forward_body(sparse, recurrent, decode, head, cache_ ? static_cast<int>(cache_->reserved_per_layer()) : 0,
-                         embedded, staged, probe, prompt_math, copied);
+                         embedded, staged, probe, prompt_math, copied, {}, paths != nullptr);
         } catch (...) {
             ahead.end();
             if (hold.get().valid()) {
@@ -464,7 +467,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
             throw;
         }
     }
-    if (decode && head && model_.target_screen) { decode_head(rows, width, masks); }
+    if (decode && head && model_.target_screen) { decode_head(rows, width, masks, batch); }
     if (plan_.drafts && !verify) {
         for (int i = 0; i < batch; ++i) { record_history(rows[i], i * width, width, false, embedded); }
     }
@@ -488,7 +491,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
             trace_round_.tokens = width;
             trace_round_.position = decode ? eo::RouteTrace::kUnknownPosition : first.processed;
             trace_round_.frames = cache_->frames();
-            for (int i = 0; i < batch; ++i) { trace_lanes_[i] = static_cast<int>(rows[i].lane); }
+            for (int i = 0; i < batch; ++i) { trace_lanes_[i] = static_cast<int>(rows[paths ? 0 : i].lane); }
         }
         route_columns_ = n;
         route_decode_ = decode;

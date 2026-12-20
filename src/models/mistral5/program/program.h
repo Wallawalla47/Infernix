@@ -42,8 +42,9 @@ struct ExpertTierPlan {
 // Short contexts need no query scoring or selection. Longer models
 // also capture the sparse path with device positions and validity.
 // Every batch at each chain width, then one row at each copy width.
-inline int decode_graph_count(int lanes, int drafts, int copies, int context) {
-    return (lanes * std::min(drafts + 1, context - 1) + std::min(copies, context - 2)) * (context > 2048 ? 2 : 1);
+inline int decode_graph_count(int lanes, int drafts, int copies, int context, int paths = 0, int tree_drafts = 0) {
+    return (lanes * std::min(drafts + 1, context - 1) + std::min(copies, context - 2) +
+            std::max(0, paths - 1) * std::min(tree_drafts, context - 2)) * (context > 2048 ? 2 : 1);
 }
 
 inline runtime::expert_offload::ExpertLayout expert_layout(std::uint32_t banks, bool lossless) {
@@ -62,6 +63,8 @@ namespace testing {
 // False refuses every prompt loan, as a cache pinned by other work
 // would. Prompts then run in calls the resident scratch holds.
 void set_prompt_loans(bool available);
+// Every offered tree runs, whatever it costs.
+void set_always_trees(bool always);
 }
 
 struct ProgramLayout {
@@ -100,7 +103,20 @@ struct ProgramLayout {
     int drafts = 0, copies = 0;
     std::uint32_t copy_match = 0;
     int window() const noexcept { return std::max(drafts, copies); }
-    int decode_columns() const noexcept { return std::max(lanes * (drafts + 1), copies + 1); }
+    // Trees: the most paths (0: none), the columns of each kind's tree
+    // and the drafts of its longest path.
+    int paths = 0, copy_nodes = 0, draft_nodes = 0;
+    int tree_drafts() const noexcept { return std::max(copy_nodes ? copies : 0, draft_nodes ? drafts : 0); }
+    int batch_rows() const noexcept { return std::max(lanes, paths); }
+    // Side paths write pages of their own, two at most for each.
+    int shadow_pages() const noexcept { return 2 * std::max(0, paths - 1); }
+    [[nodiscard]] std::uint32_t kv_pages() const noexcept {
+        return state.spec.main_pages - static_cast<std::uint32_t>(shadow_pages());
+    }
+    TensorRegion path_slots, runner_ids, runner_scores;
+    int decode_columns() const noexcept {
+        return std::max({lanes * (drafts + 1), copies + 1, paths * (tree_drafts() + 1)});
+    }
     int lanes = 1, pages_per_lane = 0;
     bool generation = false;
     int tail_skip_rank = 0;
@@ -270,21 +286,23 @@ private:
     // the expert cache cannot lend a chunk's scratch.
     int prompt_limit() const noexcept;
     void run(std::span<const SequenceHandle> rows, int width, bool decode, bool head, bool verify = false,
-             runtime::TokenMaskProvider* masks = nullptr, bool copied = false);
-    void decode_head(std::span<const SequenceHandle> rows, int width, runtime::TokenMaskProvider* masks);
+             runtime::TokenMaskProvider* masks = nullptr, bool copied = false,
+                 const DraftPaths* paths = nullptr);
+    void decode_head(std::span<const SequenceHandle> rows, int width, runtime::TokenMaskProvider* masks, int batch);
     void forward_body(const SparseMqaCall& sparse, std::span<GdpState> recurrent,
                       bool decode, bool head, int landing_slots, Tensor embedded = {}, DeviceSpan borrowed = {},
                       bool probe = false, bool prompt_math = false, bool copied = false,
-                      std::span<const TrunkCall::Segment> segments = {});
+                      std::span<const TrunkCall::Segment> segments = {}, bool tree = false);
     Tensor image_input(SequenceHandle s, const Tensor& ids);
-    DecodeGraphExecutable& graph(int batch, int width, int bound, bool copied = false);
+    DecodeGraphExecutable& graph(int batch, int width, int bound, bool copied = false, bool tree = false);
     // `row` and `column` place a grouped prompt's maps beside the others'.
     SparseMqaCall page_call(std::span<const SequenceHandle> rows, int shift, int width, bool verify = false,
                             int row = 0, int column = 0);
     // A lane's whole remaining prompt, or 0 when it must run alone.
     [[nodiscard]] int group_unit(SequenceHandle s) const noexcept;
     [[nodiscard]] int group_limit() const noexcept;
-    int propose(const SparseMqaCall& target);
+    // With `runners` each step keeps its four best tokens and scores.
+    int propose(const SparseMqaCall& target, bool runners = false);
     SparseMqaCall draft_call(std::span<const SequenceHandle> rows, int shift, int width);
     // The first `n` columns of one of those rows, lent or resident.
     [[nodiscard]] Tensor prompt_rows(PromptRows which, int n) const;
@@ -296,10 +314,19 @@ private:
                                     const runtime::TokenMaskProvider* masks) const;
     // `copied` replaces a single row's MTP proposals.
     PendingBatch speculate(std::span<const SequenceHandle> rows, std::span<const int> extents, int drafts,
-                           runtime::TokenMaskProvider* provider, std::span<const TokenId> copied = {});
+                           runtime::TokenMaskProvider* provider, std::span<const TokenId> copied = {},
+                 const DraftPaths* paths = nullptr);
     void index_copies(std::uint32_t slot, std::size_t end);
     // The continuation of the lane's longest earlier match, or nothing.
     runtime::speculative::NgramMatch find_copy(SequenceHandle s, std::uint32_t remaining);
+    // Tree rounds (trees.cpp). Each choice returns no paths when the
+    // chain is expected to be faster.
+    [[nodiscard]] bool identity_drafts() const noexcept { return plan_.lanes == 1 && !prefix_ && !plan_.paths; }
+    DraftPaths copy_tree(SequenceHandle s, const runtime::speculative::NgramMatch& copy, int chain,
+                         std::uint32_t remaining, const runtime::TokenMaskProvider* masks);
+    DraftPaths draft_tree(SequenceHandle s, int drafts, const runtime::TokenMaskProvider* masks);
+    SparseMqaCall path_call(SequenceHandle s, const DraftPaths& paths);
+    void commit_path(SequenceHandle s, const PendingBatch& batch, int accepted);
     void trace_draw(ConstrainedDraw& draw, const TokenConstraint& constraint, std::size_t step,
                     const float* logits);
     PendingBatch draw(std::span<const SequenceHandle> rows, bool decode, runtime::TokenMaskProvider* masks,
@@ -353,6 +380,7 @@ private:
     std::vector<Lane> lanes_;
     std::vector<std::unique_ptr<runtime::speculative::NgramProposer>> proposers_; // one a lane
     runtime::speculative::CopyPolicy copy_policy_;
+    std::vector<DeviceKVPageLease> shadow_pages_; // two a side path, kept
     ablate::GateTable gate_table_;
     std::vector<std::uint16_t> gate_rows_;
     std::vector<ops::MoeExpertSource> sources_;

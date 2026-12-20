@@ -290,17 +290,33 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
             throw std::invalid_argument("Mistral 5 --ngram-min-match and --ngram-draft-tokens need a copy window of "
                                         "1-7 drafts");
         }
-        if (o.speculative.ngram_tree_nodes || o.speculative.ngram_batch_draft_tokens ||
-            o.speculative.ngram_archive_bytes) {
-            throw std::invalid_argument("Mistral 5 copies come from the request's own history, without trees or archive");
+        if (o.speculative.ngram_batch_draft_tokens || o.speculative.ngram_archive_bytes) {
+            throw std::invalid_argument("Mistral 5 copies come from the request's own history, without an archive");
+        }
+        const auto& trees = o.speculative;
+        const auto nodes = trees.draft_tree_nodes[0];
+        if (!nodes && std::any_of(trees.draft_tree_nodes.begin(), trees.draft_tree_nodes.end(), [](auto n) { return n != 0; })) {
+            throw std::invalid_argument("Mistral 5 --draft-tree-nodes needs a size for one request, the only rounds with trees");
+        }
+        if (trees.ngram_tree_nodes || nodes) {
+            if (trees.ngram_tree_nodes && (trees.ngram_tree_nodes < 4 || trees.ngram_tree_nodes > 32 || trees.ngram_draft_tokens < 2)) {
+                throw std::invalid_argument("Mistral 5 --ngram-tree-nodes is 4-32 with --ngram-draft-tokens 2-7");
+            }
+            if (nodes && (!mtp || nodes < 4 || nodes > 32)) {
+                throw std::invalid_argument("Mistral 5 --draft-tree-nodes is 4-32 with --spec mtp");
+            }
+            if (o.lossless || o.dynamic_ablation || kv_storage_has_exact_window(o.kv_cache) ||
+                o.kv_cache == KvCacheStorage::Bf16Packed || (nodes && (trees.draft_min_p || candidate(o, FastPath::SampledMtpDrafts)))) {
+                throw std::invalid_argument("Mistral 5 trees take no --lossless, --dynamic-ablation, packed or windowed "
+                                            "KV, and MTP trees no --draft-min-p or sampled-mtp-drafts");
+            }
         }
         if (mtp) {
             auto& spec = o.speculative;
             if (spec.draft_tokens > m::kMaxDrafts ||
                 (spec.proposal_head != ProposalHead::Auto && spec.proposal_head != ProposalHead::Full &&
-                 spec.proposal_head != ProposalHead::Optimized) ||
-                std::any_of(spec.draft_tree_nodes.begin(), spec.draft_tree_nodes.end(), [](auto n) { return n != 0; })) {
-                throw std::invalid_argument("Mistral 5 MTP requires 1-7 drafts, full or indexed head and no tree");
+                 spec.proposal_head != ProposalHead::Optimized)) {
+                throw std::invalid_argument("Mistral 5 MTP requires 1-7 drafts and a full or indexed head");
             }
             if (!spec.draft_tokens || spec.draft_tokens_auto) {
                 const auto depth = single_draft ? 1U : 3U;
@@ -496,7 +512,11 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     const auto graphs = o.use_cuda_graph ? static_cast<unsigned>(m::decode_graph_count(
         static_cast<int>(o.max_concurrency), o.speculative.backend == SpeculativeBackend::Mtp
             ? static_cast<int>(o.speculative.draft_tokens) : 0,
-        static_cast<int>(o.speculative.ngram_draft_tokens), static_cast<int>(o.max_context))) : 0U;
+        static_cast<int>(o.speculative.ngram_draft_tokens), static_cast<int>(o.max_context),
+        o.speculative.ngram_tree_nodes || o.speculative.draft_tree_nodes[0]
+            ? std::clamp(static_cast<int>(o.speculative.draft_tree_paths), 2, m::kMaxPaths) : 0,
+        static_cast<int>(std::max(o.speculative.ngram_tree_nodes ? o.speculative.ngram_draft_tokens : 0U,
+                                  o.speculative.draft_tree_nodes[0] ? o.speculative.draft_tokens : 0U)))) : 0U;
     const auto graph_allowance = graphs * expert_offload::kGraphExecutableBytes;
     const auto fixed_room = after > headroom ? after - headroom : 0;
     const auto budget = fixed_room > graph_allowance ? fixed_room - graph_allowance : 0;
@@ -545,14 +565,14 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         // A 64-token FP16 scale plane occupies 128 B, aligned to 256 B.
         // Price the actual layouts rather than assuming a constant stride.
         auto upper = maximum;
-        while (layout.state.spec.main_pages < upper) {
-            const auto mid = (layout.state.spec.main_pages + upper + 1) / 2;
+        while (layout.kv_pages() < upper) {
+            const auto mid = (layout.kv_pages() + upper + 1) / 2;
             auto candidate = m::plan_program(geometry, o, mid);
             if (candidate.device_bytes() <= budget) { layout = std::move(candidate); }
             else { upper = mid - 1; }
         }
     }
-    const auto pages = layout.state.spec.main_pages;
+    const auto pages = layout.kv_pages();
     const auto payload = layout.state.main.payload_bytes();
     std::uint32_t frames = 0;
     std::uint64_t tables = 0, frame_bytes = 0;

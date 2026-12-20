@@ -9,6 +9,7 @@
 #include <bit>
 #include <cstddef>
 #include <cstdint>
+#include <cstdlib>
 
 namespace infernix::runtime::speculative {
 
@@ -23,7 +24,13 @@ public:
         // Tokens of an ordinary round: where a copy was available too, and in all.
         double copyable_tokens = 0, tokens = 0;
         std::uint64_t copyable_rounds = 0, rounds = 0;
+        // A tree round's tokens over those its main chain alone would have given, by kind.
+        std::array<double, 2> tree_gain{1.1, 1.1};
     };
+
+    // Trees verify one row a path. Their main chain is a copy, or the drafter's own chain.
+    enum class Tree : std::uint8_t { Copy, Drafter };
+    static constexpr int kMaxTreeColumns = 48;
 
     [[nodiscard]] static std::size_t match_bucket(std::uint32_t matched) noexcept {
         return matched < 8 ? 0 : matched < 12 ? 1 : matched < 16 ? 2 : 3;
@@ -81,7 +88,63 @@ public:
         average(cost.ordinary_drafts, drafts, cost.ordinary_n);
     }
 
+    // Expected tokens per ms of a tree whose main chain gives `main_tokens`, verified as `columns` columns in rows of
+    // `width`. 0 before an ordinary round of this context has been timed.
+    [[nodiscard]] double tree_rate(const Request& request, Tree kind, double main_tokens, int width, int columns,
+                                   std::uint32_t context) const noexcept {
+        const Costs& cost = costs_[context_bucket(context)];
+        if (cost.ordinary_n == 0 || columns < 1 || columns > kMaxTreeColumns) { return 0; }
+        return request.tree_gain[index(kind)] * main_tokens / tree_ms(cost, kind, width, columns);
+    }
+    // The same of the chain the tree would replace: a copy of `drafts` drafts, or the ordinary round.
+    [[nodiscard]] double copy_rate(const Request& request, std::uint32_t matched, int drafts, std::uint32_t context) const noexcept {
+        const Costs& cost = costs_[context_bucket(context)];
+        return cost.ordinary_n == 0 ? 0 : expected_tokens(request.accept[match_bucket(matched)], drafts) / copy_ms(cost, drafts);
+    }
+    [[nodiscard]] double ordinary_rate(const Request& request, std::uint32_t context) const noexcept {
+        const Costs& cost = costs_[context_bucket(context)];
+        return cost.ordinary_n == 0 || request.rounds == 0 ? 0 : request.tokens / cost.ordinary_ms;
+    }
+    // Whether an offered tree runs: the faster of the two, and now and then the other, so both stay measured. Each
+    // probe without a change of mind doubles the offers to the next.
+    [[nodiscard]] bool take_tree(Tree kind, double tree, double chain) noexcept {
+        if (tree <= 0 || chain <= 0) { return false; }
+        Probes& p       = probes_[index(kind)];
+        const bool best = tree > chain * (1 + kMargin);
+        ++p.offers;
+        if (best != p.chose) {
+            p.chose = best;
+            p.gap   = kTreeProbe;
+            p.next  = p.offers + kTreeProbe;
+        } else if (p.offers >= p.next) {
+            p.gap  = std::min(2 * p.gap, kTreeProbeLimit);
+            p.next = p.offers + p.gap;
+            return !best;
+        }
+        return best;
+    }
+    // A tree round: `tokens` it gave, and how many of the main chain's `main_drafts` drafts stood (as the round cut
+    // them). `matched`: the copy's match, for a copy's tree.
+    void observe_tree(Request& request, Tree kind, std::uint32_t matched, int main_drafts, int main_accepted, int tokens,
+                      int columns, std::uint32_t context, double ms) noexcept {
+        double& gain = request.tree_gain[index(kind)];
+        gain += kWeight * (static_cast<double>(tokens) / (1 + main_accepted) - gain);
+        if (kind == Tree::Copy) {
+            double& p = request.accept[match_bucket(matched)];
+            for (int j = 0; j < main_drafts && j <= main_accepted; ++j) { p += kWeight * ((j < main_accepted ? 1.0 : 0.0) - p); }
+        }
+        Costs& cost  = costs_[context_bucket(context)];
+        const auto c = static_cast<std::size_t>(std::clamp(columns, 0, kMaxTreeColumns));
+        average(cost.tree_ms[index(kind)][c], ms, ++cost.tree_n[index(kind)][c]);
+    }
+
 private:
+    static constexpr std::uint64_t kTreeProbe = 32, kTreeProbeLimit = 1024;
+    struct Probes {
+        std::uint64_t offers = 0, next = kTreeProbe, gap = kTreeProbe;
+        bool chose = false;
+    };
+    [[nodiscard]] static constexpr std::size_t index(Tree kind) noexcept { return static_cast<std::size_t>(kind); }
     static constexpr double kWeight        = 0.125; // of a new observation, once an average has eight
     static constexpr double kMargin        = 0.05;  // a copy's gain over the ordinary round, at least
     static constexpr double kDraftCost     = 0.12;  // an unmeasured verified draft, in ordinary rounds
@@ -92,7 +155,24 @@ private:
         std::uint64_t ordinary_n = 0;
         std::array<double, kMaxDrafts + 1> copy_ms{}; // by drafts
         std::array<std::uint64_t, kMaxDrafts + 1> copy_n{};
+        std::array<std::array<double, kMaxTreeColumns + 1>, 2> tree_ms{}; // by columns
+        std::array<std::array<std::uint64_t, kMaxTreeColumns + 1>, 2> tree_n{};
     };
+
+    // Measured at these columns, else a step from the nearest measured tree, else from the chain of its width.
+    [[nodiscard]] static double tree_ms(const Costs& cost, Tree kind, int width, int columns) noexcept {
+        const auto& ms = cost.tree_ms[index(kind)];
+        const auto& n  = cost.tree_n[index(kind)];
+        if (n[static_cast<std::size_t>(columns)] != 0) { return ms[static_cast<std::size_t>(columns)]; }
+        const double step = kDraftCost * cost.ordinary_ms;
+        int closest          = 0;
+        for (int c = 1; c <= kMaxTreeColumns; ++c) {
+            if (n[static_cast<std::size_t>(c)] != 0 && (closest == 0 || std::abs(c - columns) < std::abs(closest - columns))) { closest = c; }
+        }
+        if (closest != 0) { return std::max(0.5 * cost.ordinary_ms, ms[static_cast<std::size_t>(closest)] + step * (columns - closest)); }
+        const double chain = kind == Tree::Copy ? copy_ms(cost, std::clamp(width - 1, 1, kMaxDrafts)) : cost.ordinary_ms;
+        return chain + step * (columns - width);
+    }
 
     // Round times grow with the context: one table a doubling from 2,048 tokens on.
     [[nodiscard]] static std::size_t context_bucket(std::uint32_t context) noexcept {
@@ -127,6 +207,7 @@ private:
 
     static constexpr std::size_t kContexts = 11;
     std::array<Costs, kContexts> costs_{};
+    std::array<Probes, 2> probes_{};
     std::uint64_t picks_ = 0;
 };
 

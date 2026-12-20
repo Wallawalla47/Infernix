@@ -26,6 +26,20 @@ class Program;
 constexpr int kMaxLanes = 8;
 constexpr int kMaxDrafts = 7;
 constexpr int kMaxVerifyColumns = kMaxLanes * (kMaxDrafts + 1);
+constexpr int kMaxPaths = 3;
+
+// A one-row round's draft tree as its root-to-leaf paths. Path 0 is the
+// main chain. Each path is verified as a row of the same lane, with its
+// own copy of the KV pages the round writes.
+struct DraftPaths {
+    int count = 0;
+    int width = 0;   // columns a row, the pending input included
+    int drafted = 0; // distinct drafts
+    std::array<std::vector<TokenId>, kMaxPaths> drafts;
+    std::array<int, kMaxPaths> branch{}; // drafts shared with path 0
+    bool neural = false; // the drafter's, not copies
+    [[nodiscard]] int columns() const noexcept { return count * width; }
+};
 
 // The first licensed output consumes the anchor. Each further output
 // consumed one accepted proposal. A rejected suffix will be overwritten.
@@ -128,7 +142,9 @@ public:
     PendingBatch(PendingBatch&& other) noexcept
         : owner_(std::exchange(other.owner_, nullptr)), serial_(other.serial_),
           rows_(std::exchange(other.rows_, 0)), tokens_(other.tokens_), failures_(other.failures_),
-          width_(other.width_), licensed_(other.licensed_), extents_(other.extents_), copied_(other.copied_), timing_(other.timing_) {}
+          width_(other.width_), licensed_(other.licensed_), extents_(other.extents_), copied_(other.copied_),
+          paths_(other.paths_), winner_(other.winner_), main_accepted_(other.main_accepted_), side_(other.side_),
+          neural_(other.neural_), timing_(other.timing_) {}
     [[nodiscard]] std::size_t row_count() const noexcept { return rows_; }
     [[nodiscard]] std::span<const TokenId> tokens() const noexcept { return {tokens_.data(), rows_ * width_}; }
     [[nodiscard]] std::span<const int> row_counts() const noexcept {
@@ -151,6 +167,9 @@ private:
     std::uint32_t width_ = 1;
     std::array<int, kMaxLanes> licensed_{}, extents_{};
     bool copied_ = false; // its drafts come from the history
+    // A tree round: one published row, the winning path of `paths_`.
+    int paths_ = 0, winner_ = 0, main_accepted_ = 0, side_ = 0;
+    bool neural_ = false;
     runtime::ExecutionTiming timing_;
 };
 

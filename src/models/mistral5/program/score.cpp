@@ -72,12 +72,19 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
             throw std::invalid_argument("invalid Mistral 5 copy layout");
         }
     }
+    const auto& spec = options.speculative;
+    plan.copy_nodes = plan.copies ? static_cast<int>(spec.ngram_tree_nodes) : 0;
+    plan.draft_nodes = plan.drafts ? static_cast<int>(spec.draft_tree_nodes[0]) : 0;
+    if (plan.copy_nodes || plan.draft_nodes) {
+        plan.paths = std::clamp(static_cast<int>(spec.draft_tree_paths), 2, kMaxPaths);
+        physical_pages += static_cast<std::uint32_t>(plan.shadow_pages());
+    }
     const int columns = plan.columns();
     plan.state = plan_state(trunk.config, {plan.lanes, plan.lanes, physical_pages,
                                            plan.drafts ? physical_pages : 0, options.kv_cache,
                                            trunk.lossless && options.kv_cache == KvCacheStorage::BFloat16,
                                            elastic_pages});
-    if (elastic_pages) { plan.kv_base_pages = std::min(physical_pages, static_cast<std::uint32_t>(plan.pages_per_lane)); }
+    if (elastic_pages) { plan.kv_base_pages = std::min(physical_pages, static_cast<std::uint32_t>(plan.pages_per_lane + plan.shadow_pages())); }
     LayoutBuilder b;
     (void)b.add(plan.state.bytes, 256, "Mistral 5 state");
     const auto fast = [&](FastPath path) {
@@ -144,25 +151,26 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
                          plan.staging_slots, 256, "MXFP4 staging");
     plan.ids = b.add_tensor(DType::I32, {std::max(columns, plan.context)}, 256, "tokens");
     plan.positions = b.add_tensor(DType::I32, {plan.context}, 256, "positions");
-    plan.pages = b.add_tensor(DType::I32, {plan.pages_per_lane, plan.lanes}, 256, "main and index table");
+    plan.pages = b.add_tensor(DType::I32, {plan.pages_per_lane, plan.lanes + std::max(0, plan.paths - 1)}, 256, "main and index table");
     plan.missing = b.add_tensor(DType::I32, {512}, 256, "nonresident frames");
     plan.hidden = b.add_tensor(DType::BF16, {kWidth, resident}, 256, "hidden");
     if (plan.generation) {
-        const int lanes = plan.lanes, vocab = trunk.head.n;
-        plan.rows = b.add_tensor(DType::I32, {lanes}, 256, "execution rows");
+        const int lanes = plan.lanes, vocab = trunk.head.n, batch = plan.batch_rows();
+        plan.rows = b.add_tensor(DType::I32, {batch}, 256, "execution rows");
+        if (plan.paths) { plan.path_slots = b.add_tensor(DType::I32, {plan.paths}, 256, "paths' state slot"); }
         plan.slots = b.add_tensor(DType::I32, {lanes}, 256, "state slots");
         // A verification call also carries a step-major draft map.
-        const auto mapped = std::max({columns, lanes * (2 * plan.drafts + 1), 2 * plan.copies + 1});
+        const auto mapped = std::max({columns, lanes * (2 * plan.drafts + 1), 2 * plan.copies + 1, plan.decode_columns()});
         plan.locations = b.add_tensor(DType::I32, {mapped}, 256, "positions");
         plan.append = b.add_tensor(DType::I32, {mapped}, 256, "append slots");
         const auto outputs = plan.decode_columns();
         plan.logits = b.add_tensor(DType::FP32, {vocab, outputs}, 256, "logits");
-        const int draws = std::max(lanes, plan.window() + 1);
+        const int draws = std::max(batch, plan.window() + 1);
         plan.configs = b.add_tensor(DType::U8, {static_cast<int>(sizeof(ops::SamplingConfig)), draws}, 256, "draws");
         plan.sampled = b.add_tensor(DType::I32, {outputs}, 256, "sampled tokens");
         plan.counts = b.add_tensor(DType::I32, {vocab, lanes}, 256, "generated token counts");
         plan.masks = b.add_tensor(DType::I32, {(vocab + 31) / 32, outputs}, 256, "legal tokens");
-        plan.nonfinite = b.add_tensor(DType::I32, {lanes}, 256, "non-finite flags");
+        plan.nonfinite = b.add_tensor(DType::I32, {batch}, 256, "non-finite flags");
         if (plan.window() && plan.state.flag_bytes) {
             plan.packed_failures = b.add_tensor(DType::I32, {outputs}, 256, "verification KV failures");
         }
@@ -193,9 +201,10 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
                 const int rows = trunk.draft->proposal ? trunk.draft->proposal->weight.n : vocab;
                 sample = std::max(sample, ops::argmax_with_probability_workspace_bytes(DType::FP32, rows, rows, 1));
             }
-            // Only the active rows and the current depth are packed,
-            // without padding to the configured depth.
-            plan.draft_ids = b.add_tensor(DType::I32, {plan.drafts * lanes}, 256, "proposal IDs");
+            if (plan.draft_nodes) {
+                plan.runner_ids = b.add_tensor(DType::I32, {4, plan.drafts}, 256, "proposals with their runners-up");
+                plan.runner_scores = b.add_tensor(DType::FP32, {4, plan.drafts}, 256, "their scores");
+            }
             const auto& paths = options.fast_path_candidates;
             plan.sampled_drafts = std::find(paths.begin(), paths.end(), FastPath::SampledMtpDrafts) != paths.end();
             if (plan.sampled_drafts) {
@@ -213,13 +222,19 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
             plan.draft_hidden = b.add_tensor(DType::BF16, {kWidth, 2 * lanes}, 256, "proposal features");
         }
         if (const int window = plan.window()) {
+            // Only the active rows and the current depth are packed,
+            // without padding to the configured depth. A lone copy reads
+            // its drafts from the input IDs.
+            if (const int packed = std::max(plan.drafts * lanes, plan.tree_drafts() * plan.paths)) {
+                plan.draft_ids = b.add_tensor(DType::I32, {packed}, 256, "proposal IDs");
+            }
             plan.winners = b.add_tensor(DType::I32, {outputs}, 256, "target tokens");
-            plan.acceptance = b.add_tensor(DType::I32, {5 * lanes}, 256, "extent, length, anchor, licensed, accepted");
-            plan.counts_copy = b.add_tensor(DType::I32, {vocab, lanes}, 256, "provisional token counts");
+            plan.acceptance = b.add_tensor(DType::I32, {5 * batch}, 256, "extent, length, anchor, licensed, accepted");
+            plan.counts_copy = b.add_tensor(DType::I32, {vocab, batch}, 256, "provisional token counts");
             const auto gdp = static_cast<int>(trunk.config.blocks_of(Mixer::Gdp));
-            plan.replay = plan_gdn_replay_records(b, {gdp, lanes, window + 1, 16896, 24, 24, 128, 64, 3});
+            plan.replay = plan_gdn_replay_records(b, {gdp, batch, window + 1, 16896, 24, 24, 128, 64, 3});
             sample = std::max(sample, ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
-                vocab, 1, window, 1, lanes));
+                vocab, 1, window, 1, batch));
         }
         plan.sample = b.add(sample, 256, "sampler");
         plan.bytes = b.finish(256);
@@ -284,6 +299,11 @@ Program::Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& devi
     if (plan_.generation) {
         pool_.emplace(pages, plan_.state.page_bundle());
         if (kv_) { pool_->set_backed_pages(kv_->base_pages()); }
+        if (const auto shadows = static_cast<std::uint32_t>(plan_.shadow_pages())) {
+            auto permit = pool_->reserve(shadows);
+            if (!permit) { throw std::logic_error("no pages for Mistral 5 side paths"); }
+            for (std::uint32_t i = 0; i < shadows; ++i) { shadow_pages_.push_back(pool_->materialize_one(*permit)); }
+        }
         lanes_.resize(plan_.lanes);
         masks_.resize(plan_.masks.region.bytes / 4);
         if (plan_.copies) {
@@ -306,7 +326,7 @@ MemorySummary Program::memory_summary() const {
     MemorySummary m;
     m.device = device_.device;
     m.max_context = plan_.context;
-    m.kv_capacity = plan_.state.spec.main_pages * kPagedKVPageSize;
+    m.kv_capacity = plan_.kv_pages() * kPagedKVPageSize;
     m.kv_cache = plan_.state.spec.storage;
     m.kv_payload_bytes = plan_.state.main.payload_bytes();
     m.cuda_graph_allowance_bytes = graph_allowance_;

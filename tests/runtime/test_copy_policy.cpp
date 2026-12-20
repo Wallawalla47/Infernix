@@ -75,6 +75,35 @@ void test_expensive() {
     require(policy.choose(request, 20, 7, 100) == 0, "a copy slower than the ordinary round was taken");
 }
 
+// A tree runs only where its tokens a ms beat the chain's, and the loser is still tried now and then.
+void test_trees() {
+    using Tree = CopyPolicy::Tree;
+    CopyPolicy policy;
+    CopyPolicy::Request request;
+    require(policy.tree_rate(request, Tree::Copy, 4, 8, 16, 100) == 0 && !policy.take_tree(Tree::Copy, 0, 1),
+            "a tree before any round was timed");
+    policy.observe_ordinary(request, true, 3, 3, 100, 20.0);
+    policy.observe_copy(request, 20, 7, 7, 100, 25.0);
+    const auto chain = [&] { return policy.copy_rate(request, 20, 7, 100); };
+    const auto tree  = [&] {
+        return policy.tree_rate(request, Tree::Copy, CopyPolicy::expected_tokens(request.accept[3], 7), 8, 16, 100);
+    };
+    require(tree() > 0 && !policy.take_tree(Tree::Copy, tree(), chain()), "an unmeasured wide tree was taken");
+    int taken = 0;
+    for (int i = 0; i < 400; ++i) {
+        if (!policy.take_tree(Tree::Copy, tree(), chain())) { continue; }
+        ++taken;
+        policy.observe_tree(request, Tree::Copy, 20, 7, 7, 8, 16, 100, 60.0); // slow, and no side path ever wins
+    }
+    require(taken >= 2 && taken <= 6, "slow trees: " + std::to_string(taken));
+    for (int i = 0; i < 40; ++i) { policy.observe_tree(request, Tree::Copy, 20, 7, 2, 8, 16, 100, 26.0); }
+    require(request.tree_gain[0] > 2 && policy.take_tree(Tree::Copy, tree(), chain()), "a faster tree was not taken");
+    require(request.tree_gain[1] == 1.1, "a copy's tree changed the drafter's");
+    const double ordinary = policy.ordinary_rate(request, 100);
+    for (int i = 0; i < 40; ++i) { policy.observe_tree(request, Tree::Drafter, 0, 3, 1, 4, 8, 100, 22.0); }
+    require(policy.tree_rate(request, Tree::Drafter, request.tokens, 4, 8, 100) > ordinary, "a drafter's tree");
+}
+
 void test_expected_tokens() {
     require(CopyPolicy::expected_tokens(1.0, 7) == 8.0 && CopyPolicy::expected_tokens(0.0, 7) == 1.0 &&
                 std::abs(CopyPolicy::expected_tokens(0.5, 2) - 1.75) < 1e-12,
@@ -89,6 +118,7 @@ int main() {
         test_rejected();
         test_accepted();
         test_expensive();
+        test_trees();
         test_expected_tokens();
         std::puts("PASS copy policy");
         return 0;
