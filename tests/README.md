@@ -446,7 +446,8 @@ request's rounds met the n-gram gate, which a table held in RAM never closes.
 scoring, `--a8-activations`, the packed BF16 KV cache, a chat prompt's pair call, `--reproducible`, every other KV
 storage, a 48K prompt's 32,768-column MoE group, and a walk whose chunks a structural tap cuts below the prefill
 chunk), `infernix_qwen4_wide_plan_dflash2_real_test` (DFlash2, with `INFERNIX_QWEN4_DFLASH2` naming the
-drafter; skipped without it) and
+drafter; skipped without it), `infernix_qwen4_wide_plan_dspine2_real_test` (DSpine2 on Qwen4-35B-A3B's FP8 artifact, the
+one that keeps its experts in RAM, with `INFERNIX_QWEN4_DSPINE2` naming the drafter; skipped without it) and
 `infernix_qwen4_wide_plan_a4_real_test` (the expert-A4 routes, which only FP4-Local's W4A16 banks take)
 record every prefill call that runs in the wide workspace lent from the expert frames
 (`testing::record_wide_scopes`) and print its arena, the forward's plan for it (`Forward::plan_run` and its

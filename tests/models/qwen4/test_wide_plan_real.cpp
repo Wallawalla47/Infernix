@@ -8,7 +8,8 @@
 //
 //   infernix_qwen4_wide_plan_real_test SCENARIO...
 //   SCENARIO: banks (the experts in RAM as banks), tier (the SSD tier: INFERNIX_EXPERT_RAM_MIB, default 30000),
-//             mtp, dflash2 (INFERNIX_QWEN4_DFLASH2 names the drafter companion), two-lanes (two prompts at once),
+//             mtp, dflash2 (INFERNIX_QWEN4_DFLASH2 names the drafter companion), dspine2 (INFERNIX_QWEN4_DSPINE2 names
+//             Qwen4-35B-A3B's DSpine2 drafter; its FP8 artifact), two-lanes (two prompts at once),
 //             scoring (CausalScoring), a8 (--a8-activations), bf16p (the packed BF16 KV cache), chat (a chat prompt of
 //             530-565 tokens with prefix reuse: its opener tap makes the last call a wide pair call, which must run),
 //             reproducible (--reproducible: no fast path), kv-<bf16|fp8|nvfp4|k8v4|vq2|k4v2> (that KV storage),
@@ -21,7 +22,7 @@
 // every start after the first skips the SSD tier's page-locking and record reads; each prints its own verdict and a
 // failed one does not stop the rest. The exit is 1 when any scenario failed, 77 when every one skipped, 0 otherwise.
 // A scenario skips without INFERNIX_QWEN4_ARTIFACT (INFERNIX_QWEN4_NGRAM: its n-gram volume, default
-// <artifact>.ngram), dflash2 without INFERNIX_QWEN4_DFLASH2, a4* on an artifact whose experts do not offer 4-bit
+// <artifact>.ngram), dflash2 without INFERNIX_QWEN4_DFLASH2, dspine2 without INFERNIX_QWEN4_DSPINE2, a4* on an artifact whose experts do not offer 4-bit
 // activations as an option (every one but FP4-Local and Qwen4-35B-A3B), and every scenario whose start keeps the
 // routed experts resident (no expert frames to lend a wide arena from).
 
@@ -184,13 +185,18 @@ constexpr std::string_view kScenarios[] = {"banks",   "tier",    "mtp",     "dfl
                                            "scoring", "a8",      "bf16p",   "chat",    "reproducible",
                                            "kv-bf16", "kv-fp8",  "kv-nvfp4", "kv-k8v4", "kv-vq2",
                                            "kv-k4v2", "a4",      "a4-residual", "a4-residual-3", "long",
-                                           "cut"};
+                                           "cut",     "dspine2"};
 
 // One scenario on `artifact`: 0 when its checks pass, 1 when one fails, 77 when it skips.
 int run_scenario(const std::string& scenario, const char* artifact) {
     const char* drafter = ::infernix::test::test_env("INFERNIX_QWEN4_DFLASH2");
     if (scenario == "dflash2" && (drafter == nullptr || *drafter == '\0')) {
         std::printf("skip dflash2: INFERNIX_QWEN4_DFLASH2 is not set\n");
+        return 77;
+    }
+    const char* dspine2 = ::infernix::test::test_env("INFERNIX_QWEN4_DSPINE2");
+    if (scenario == "dspine2" && (dspine2 == nullptr || *dspine2 == '\0')) {
+        std::printf("skip dspine2: INFERNIX_QWEN4_DSPINE2 is not set\n");
         return 77;
     }
     try {
@@ -219,6 +225,11 @@ int run_scenario(const std::string& scenario, const char* artifact) {
             options.speculative.backend      = infernix::SpeculativeBackend::DFlash2;
             options.speculative.draft_tokens = 3;
             options.speculative.draft_model  = infernix::test::dflash2_draft_model(drafter);
+        }
+        if (scenario == "dspine2") {
+            options.speculative.backend      = infernix::SpeculativeBackend::DSpine;
+            options.speculative.draft_tokens = 3;
+            options.speculative.draft_model  = dspine2;
         }
         if (scenario == "a8") { options.a8_activations = true; }
         if (scenario == "bf16p") { options.kv_cache = infernix::KvCacheStorage::Bf16Packed; }

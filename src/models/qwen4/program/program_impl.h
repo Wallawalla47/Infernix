@@ -2108,10 +2108,12 @@ private:
     // materialize resets the arena); 0 on the lossless route. Recorded beside each scope's peak
     // (testing::WideScope::planned) while the loans keep their sizes.
     [[nodiscard]] std::size_t drafter_bytes() const {
-        return dflash2_ ? execution::DFlash2::workspace_bytes(c_, *plan_.dflash2_config, plan_.lanes, plan_.dflash_k + 1,
-                                                              dim(plan_.dflash2_config->window), options_.max_context,
-                                                              plan_.neural_tree_paths != 0)
-                        : 0;
+        // DSpine2's context call stores the features in its ring without a workspace (its proposal runs between Forward
+        // calls, in the static arena).
+        if (!dflash2_ || plan_.dspine2) { return 0; }
+        return execution::DFlash2::workspace_bytes(c_, *plan_.dflash2_config, plan_.lanes, plan_.dflash_k + 1,
+                                                   dim(plan_.dflash2_config->window), options_.max_context,
+                                                   plan_.neural_tree_paths != 0);
     }
     // A chunk-major call (run()) of `batch` rows of `width` columns: its MTP chunk's cells, the logits of its last
     // column and the copy-ahead's guess where the call is gated (split_call_). A call that trims its last layer
