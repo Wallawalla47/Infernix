@@ -33,7 +33,7 @@ bool candidate(const EngineOptions& options, FastPath path) {
 
 constexpr FastPath kPromptPaths[] = {FastPath::Mxfp4Bf16Prompt, FastPath::Bf16PromptMma, FastPath::Q8DualInt8};
 
-// The configuration the prompt paths are qualified for (design §16.9), in every weight set.
+// The configuration the prompt paths are qualified for (design §16.1), in every weight set.
 bool prompt_paths_registered(const EngineOptions& o) {
     return o.fast_paths && !o.lossless && o.kv_cache == KvCacheStorage::Int8Group64 && !o.a8_activations && !o.expert_a4_activations &&
            !o.expert_a16_activations;
@@ -146,7 +146,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
         o.mistral5_weights = o.reference || o.a8_activations ? Mistral5Weights::Mixed8
                            : o.lossless ? Mistral5Weights::Exact : Mistral5Weights::Dense8;
     }
-    // The profile the bundled Q2 drafter was timed on (design 16.10).
+    // The profile the bundled Q2 drafter was timed on (design §16.3).
     const bool measured = !scoring && !o.lossless && !o.a8_activations && !o.expert_a4_activations && q2_draft &&
                           o.kv_cache == KvCacheStorage::Int8Group64;
     const bool single_draft = measured && o.max_concurrency == 1;
@@ -846,7 +846,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     }
     if (o.context_cache.enabled && !o.lossless) { summary.fast_paths_applicable.emplace_back("free-cache-resume"); }
     // The same bits as alone. Off by default, since four 30-token
-    // prompts waited 23 % longer on average (§16.10).
+    // prompts waited 23 % longer on average (design §16.2).
     if (o.max_concurrency > 1 && !o.lossless && !o.dynamic_ablation && !o.expert_a4_activations &&
         o.purpose == EnginePurpose::Generation) {
         summary.fast_paths_applicable.emplace_back("prefill-groups");

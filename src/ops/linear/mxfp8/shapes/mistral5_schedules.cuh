@@ -9,7 +9,7 @@
 // (mxfp8_a16_tma_mma.cuh), whichever selection a width takes.
 //
 // Only the exact route is registered: the f16-accumulate and fp8-a8-pair-block32 prompt routes quantize their
-// activations with encoders that do not take K 3072, 4096 or 12288 yet (design §10, Phase 1), so those routes stay
+// activations with encoders that do not take K 3072, 4096 or 12288 yet, so those routes stay
 // unset and their flags fall back to the exact route.
 #include "ops/linear/common/output.cuh"
 #include "ops/linear/mxfp8/mxfp8_launch.cuh"

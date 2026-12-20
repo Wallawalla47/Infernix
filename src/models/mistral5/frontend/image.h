@@ -1,7 +1,7 @@
 #pragma once
 
 // Mistral 5's image encoder: mistral-common 2.0.0rc1's ImageEncoder (tokens/tokenizers/image.py; design
-// docs/maintainer/mistral5_nano-design.md §15, SQ9) with the tower's config (patch 14, max side 1540, merge 2).
+// docs/maintainer/mistral5_nano-design.md §15) with the tower's config (patch 14, max side 1540, merge 2).
 //
 // An image takes a grid of (patch * merge)-pixel cells: a side past the max side first scales both by
 // max(height, width) / max side, rounded half to even and at least 1, and each side then takes (side - 1) / cell + 1

@@ -42,7 +42,7 @@ void Program::start_ahead() {
 
 // Records copied ahead for each layer of a prompt call. A narrow call
 // routes too few experts to guess them, and the ring's frames come
-// out of the cache. Measured on one RTX 5090 at x8 (design §16.9).
+// out of the cache. Measured on one RTX 5090 at x8 (design §16.1).
 static std::uint32_t ahead_slots(int columns) {
     if (columns >= 16384) { return 384; }
     if (columns >= 4096) { return 160; }
@@ -217,7 +217,7 @@ void Program::start_expert_history(const EngineOptions& o, std::string identity,
     // Each waiting CPU merge warms the GPU's L2 cache with the next
     // block's route, then its first projection in the remaining budget.
     if (cpu_ && !tier && plan_.lanes == 1) {
-        // 24 and 48 MiB measured alike and ahead of none (§16.9).
+        // 24 and 48 MiB measured alike and ahead of none (design §16.1).
         constexpr std::size_t kWarmBytes = 48ULL << 20;
         std::size_t bank = 0;
         for (std::size_t i = 0; i + 1 < model_.layers.size(); ++i) {

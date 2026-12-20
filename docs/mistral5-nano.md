@@ -107,7 +107,7 @@ against 0.020 and 0.022, again mostly from the chat text. I have not compared th
 - [Every command-line option](cli.md#mistral-5-nano-text-generation), [serving](serving.md), [scoring text](perplexity.md#mistral-5-nano).
 - [LoRA adapters](lora.md#mistral-5-nano) in PEFT format, and [ablation sidecars](ablate.md#mistral-5-nano). No sidecar has been
   published for this model yet.
-- [The design document](maintainer/mistral5_nano-design.md) has every measurement and the rejected alternatives.
+- [The design document](maintainer/mistral5_nano-design.md) says how the implementation is built, what was measured and what was left out.
 
 The model is licensed under the Mistral 5 Ecosystem Open-Weight License, which requires a separate licence from Mistral for
 offering the model as a service and for companies with more than 1 billion US dollars of revenue in any 12 months.

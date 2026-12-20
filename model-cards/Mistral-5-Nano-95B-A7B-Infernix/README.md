@@ -125,8 +125,8 @@ Beside llama.cpp (BF16 dense weights, the same experts) on 512 tokens of four te
 against 0.020 and 0.022, again mostly from the chat text. I have not compared this model with SGLang.
 
 I have not run Mistral's benchmarks on this conversion. The
-[design document](https://github.com/Wallawalla47/Infernix/blob/main/docs/maintainer/mistral5_nano-design.md) has every
-measurement.
+[design document](https://github.com/Wallawalla47/Infernix/blob/main/docs/maintainer/mistral5_nano-design.md) has more
+measurements.
 
 ## What is stored
 
