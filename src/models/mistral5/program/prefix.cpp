@@ -89,7 +89,7 @@ void Program::start_prefix_pressure(const EngineOptions& o, bool automatic) {
         experts.synchronize = [this] { device_.synchronize(); };
         experts.resident = [map = cache_->host_table()](std::uint32_t key) { return map[key] >= 0; };
     }
-    pressure_ = std::make_unique<paged::HostPressure>(prefix_.get(), device_.device, o.ram_free_bytes,
+    pressure_ = std::make_unique<paged::HostPressure>(paged::HostTierOps::of(prefix_.get()), device_.device, o.ram_free_bytes,
                                                      automatic, o.diagnostic_observer, std::move(experts));
 }
 

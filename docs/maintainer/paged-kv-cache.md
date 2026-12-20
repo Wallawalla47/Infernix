@@ -216,11 +216,12 @@ draft config with no full layer does not allocate this pool.
 The pools are physically separate. A free page of one pool cannot become payload of another pool. The
 Program establishes the complete typed capacity vector once at startup and does not grow or
 redistribute the pool geometry at runtime. What may change at runtime is how much of the Main Text
-pool's fixed geometry has memory behind it: with offloaded experts (Qwen3.5-122B-A10B) on a device with
+pool's fixed geometry has memory behind it: with offloaded experts (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B,
+Mistral 5 Nano) on a device with
 CUDA virtual memory management, its planes lie in a reserved virtual region whose pages
 \([0, backed)\) are mapped (`DeviceKVPagePool::backed_pages`), starting at 4,096 tokens; a request that
-needs more takes memory from the expert frames and an idle pool gives it back
-(`program/elastic_kv.cpp`). Page IDs, plane addresses and the capacity \(M\) never move. Without virtual
+needs more takes memory from the expert frames and an idle pool gives it back, by one implementation for every
+family (`src/runtime/expert_offload/elastic_kv.h`, the frames' side in `elastic_frames.h`). Page IDs, plane addresses and the capacity \(M\) never move. Without virtual
 memory management the planes are planned in the persistent arena and backed whole.
 
 ### 3.5 Host capacity

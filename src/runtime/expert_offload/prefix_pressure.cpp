@@ -1,6 +1,5 @@
 #include "runtime/expert_offload/prefix_pressure.h"
 #include "runtime/expert_offload/host_expert_tier.h"
-#include "runtime/prefix_cache/paged_cache.h"
 
 #include <algorithm>
 #include <cstdio>
@@ -22,27 +21,27 @@ void testing::set_ram_available(std::function<std::uint64_t()> reader) {
     ram_reader = std::move(reader);
 }
 
-HostPressure::HostPressure(PrefixCache* cache, int device, std::uint64_t reserve, bool trim,
+HostPressure::HostPressure(HostTierOps cache, int device, std::uint64_t reserve, bool trim,
                            DiagnosticObserver observer, ExpertPressure experts)
-    : cache_(cache), experts_(std::move(experts)), observer_(std::move(observer)), ram_reserve_(reserve),
-      ram_trim_(trim && cache), monitor_(reserve, device, available_reader()) {
+    : cache_(std::move(cache)), experts_(std::move(experts)), observer_(std::move(observer)), ram_reserve_(reserve),
+      ram_trim_(trim && cache_), monitor_(reserve, device, available_reader()) {
     monitor_.set_room(shrinkable(), growable());
     monitor_.set_busy(ram_trim_);
 }
 
 std::uint64_t HostPressure::shrinkable() const {
-    return (cache_ ? cache_->host_tier_shrinkable_bytes() : 0) + (experts_.tier ? experts_.tier->shrinkable_bytes() : 0);
+    return (cache_ ? cache_.shrinkable() : 0) + (experts_.tier ? experts_.tier->shrinkable_bytes() : 0);
 }
 
 std::uint64_t HostPressure::growable() const {
     const auto* tier = experts_.tier;
-    return (cache_ ? cache_->host_tier_growable_bytes() : 0) +
+    return (cache_ ? cache_.growable() : 0) +
            (tier && !tier->growth_pending() ? tier->growable_bytes() : 0);
 }
 
 bool HostPressure::resizing() const {
     auto* tier = experts_.tier;
-    return (cache_ && cache_->host_resizing()) || (tier && (tier->growth_pending() || tier->releasing()));
+    return (cache_ && cache_.resizing()) || (tier && (tier->growth_pending() || tier->releasing()));
 }
 
 void HostPressure::report(const char* text) const noexcept {
@@ -60,7 +59,7 @@ bool HostPressure::trim_host_tier(HostMemoryWorker& worker) {
     ram_trim_                     = false;
     const std::uint64_t available = monitor_.measure();
     if (available >= ram_reserve_) { return false; }
-    if (cache_->begin_host_release(ram_reserve_ - available, worker) == 0) { return false; }
+    if (cache_.release(ram_reserve_ - available, worker) == 0) { return false; }
     ram_resize_ = RamResize{.release = true, .trim = true, .asked_at = available};
     monitor_.set_busy(true);
     return true;
@@ -86,8 +85,8 @@ void HostPressure::maintain(bool idle) {
     using Clock              = std::chrono::steady_clock;
     auto* tier               = experts_.tier;
     HostMemoryWorker& worker = monitor_.worker();
-    if (cache_ && cache_->host_resizing()) {
-        const runtime::prefix_cache::HostSlabStore::Progress step = cache_->step_host_resize(worker);
+    if (cache_ && cache_.resizing()) {
+        const runtime::prefix_cache::HostSlabStore::Progress step = cache_.step(worker);
         if (ram_resize_) { ram_resize_->prefix += step.released + step.grown; }
         // Landed moves wait only for the restores in flight, which this round finishes: the next step before the
         // next round.
@@ -132,7 +131,7 @@ void HostPressure::maintain(bool idle) {
     // The monitor hears back (resized) after every decision, one the tiers could not start included.
     RamResize resize{.release = decision.release != 0, .asked_at = monitor_.available()};
     if (decision.release != 0) {
-        const std::uint64_t aim = cache_ ? cache_->begin_host_release(decision.release, worker) : 0;
+        const std::uint64_t aim = cache_ ? cache_.release(decision.release, worker) : 0;
         if (aim < decision.release && tier && experts_.quiet()) {
             experts_.synchronize();
             resize.experts = tier->shrink(decision.release - aim, worker);
@@ -144,7 +143,7 @@ void HostPressure::maintain(bool idle) {
                                     tier ? tier->largest_chunk_bytes() : std::uint64_t{0}));
         const std::uint64_t experts = tier ? tier->begin_growth(piece, worker) : 0;
         if (!idle && tier && tier->growth_pins_chunks()) { next_chunk_growth_ = Clock::now() + kChunkGrowthSpacing; }
-        if (cache_ && experts < piece) { (void)cache_->begin_host_growth(piece - experts, worker); }
+        if (cache_ && experts < piece) { (void)cache_.grow(piece - experts, worker); }
     }
     ram_resize_ = resize;
     monitor_.set_busy(true);
@@ -165,7 +164,7 @@ void HostPressure::report_ram(bool release, std::uint64_t available, std::uint64
     } else {
         std::snprintf(text, sizeof(text),
                       "RAM freed: the prefix cache took back %.1f GiB (%.1f GiB in RAM now); %.1f GiB available",
-                      static_cast<double>(prefix) / kGiB, static_cast<double>(cache_->pinned_bytes()) / kGiB,
+                      static_cast<double>(prefix) / kGiB, static_cast<double>(cache_.pinned()) / kGiB,
                       static_cast<double>(available) / kGiB);
     }
     report(text);

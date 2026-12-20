@@ -2,11 +2,11 @@
 // free-memory reading offered. Under WDDM at 85 MiB free, with nothing running, the device refused even a 2 MiB KV
 // chunk in the memory the expert cache's sizing counted as spare while the cache held 24 GiB of frames, and the idle
 // Engine answered a request that fit its pool with HTTP 503 ("more than an idle Engine has": the agentic replay,
-// 2026-11-28). A test seam (qwen4::testing::set_phantom_kv_spare) makes the next growth read 1 GiB of spare
+// 2026-11-28). A test seam (expert_offload::testing::set_phantom_spare) makes the next growth read 1 GiB of spare
 // memory the device refuses, so the growth must take its memory from the expert frames instead.
 //   fresh engine (only the pool's base pages backed), one request whose prompt needs the pool to grow
 //     admitted  the request completes
-//     retried   the growth went on from the expert frames once (kv_growth_retries)
+//     retried   the growth went on from the expert frames once (funding_retries)
 //     outputs   its ids equal its run without the refusal (fast paths off)
 // Skips (77) unless INFERNIX_QWEN4_ARTIFACT names a Qwen4 artifact (INFERNIX_QWEN4_NGRAM: its n-gram volume).
 //
@@ -15,7 +15,7 @@
 #include "real_test_env.h"
 #include "real_family.h"
 #include "scope_exit.h"
-#include "models/qwen4/program/prefix/test_taps.h"
+#include "runtime/expert_offload/elastic_frames.h"
 #include "models/engine_host.h"
 #include "resident_experts.h"
 #include "infernix/engine.h"
@@ -29,7 +29,7 @@
 
 namespace {
 
-namespace testing = infernix::models::qwen4::testing;
+namespace testing = infernix::runtime::expert_offload::testing;
 
 constexpr std::uint32_t kOutputs   = 16;
 constexpr std::size_t kTokens      = 32768; // past the base pages: the pool grows for it
@@ -64,7 +64,7 @@ int check(bool ok, const std::string& what) {
 INFERNIX_REAL_TEST(kv_growth_refusal) {
     // The next case of the family runs in this process: no switch of this test outlives it.
     const infernix::test::ScopeExit clear_switches([] {
-        (void)infernix::models::qwen4::testing::take_phantom_kv_spare();
+        (void)testing::take_phantom_spare();
     });
     std::setvbuf(stdout, nullptr, _IONBF, 0);
     const char* artifact = ::infernix::test::test_env("INFERNIX_QWEN4_ARTIFACT");
@@ -90,19 +90,19 @@ INFERNIX_REAL_TEST(kv_growth_refusal) {
         infernix::Engine engine(options, infernix::test::engine_host());
         const std::vector<infernix::TokenId> prompt = synthetic_tokens(kTokens, 31);
 
-        const std::uint64_t retries = testing::kv_growth_retries();
-        testing::set_phantom_kv_spare(kPhantom);
+        const std::uint64_t retries = testing::funding_retries();
+        testing::set_phantom_spare(kPhantom);
         infernix::GenerationResult refused_first;
         std::string failed;
         try {
             refused_first = engine.generate(engine.prepare_tokens(prompt), greedy());
         } catch (const std::exception& error) { failed = error.what(); }
-        testing::set_phantom_kv_spare(0); // unused if the pool never grew
+        testing::set_phantom_spare(0); // unused if the pool never grew
         failures += check(failed.empty(), "the request needing growth completed" +
                                               (failed.empty() ? std::string() : " (it failed: " + failed + ")"));
-        failures += check(testing::kv_growth_retries() == retries + 1,
+        failures += check(testing::funding_retries() == retries + 1,
                           "the growth went on from the expert frames after the refused chunk (" +
-                              std::to_string(testing::kv_growth_retries() - retries) + " retries)");
+                              std::to_string(testing::funding_retries() - retries) + " retries)");
         if (failed.empty()) {
             const infernix::GenerationResult again = engine.generate(engine.prepare_tokens(prompt), greedy());
             failures += check(refused_first.generated_token_ids == again.generated_token_ids,

@@ -272,8 +272,8 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
 }
 
 std::size_t ProgramLayout::device_bytes() const {
-    return bytes + (state.page_bytes ? runtime::expert_offload::ElasticKv::backed_bytes(
-                                           state.page_bundle(), state.page_bytes, kv_base_pages) : 0);
+    namespace eo = runtime::expert_offload;
+    return bytes + (state.page_bytes ? eo::kv_chunk_bytes(eo::kv_chunks(state.page_bundle(), state.page_bytes, kv_base_pages)) : 0);
 }
 
 Program::Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& device)

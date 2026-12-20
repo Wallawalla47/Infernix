@@ -166,14 +166,19 @@ bool Program::frames_quiet() const noexcept {
 }
 
 void Program::follow_vram(bool idle) {
+    namespace eo = runtime::expert_offload;
     if (!frames_quiet() || has_context_transaction()) { return; }
     // Grown pages stay while requests come, so lanes do not pay for the
     // same growth twice. An idle Engine returns them.
     if (idle && kv_ && kv_->idle_due()) {
         kv_->busy();
-        if (prefix_) { prefix_->poll(); }
-        kv_->shrink(*pool_, *elastic_, device_.stream, [this] { device_.synchronize(); },
-                    prefix_ ? &prefix_->index() : nullptr);
+        std::optional<eo::ElasticKv::IdleCache> cache;
+        if (prefix_) {
+            prefix_->poll();
+            cache.emplace(eo::ElasticKv::IdleCache{
+                prefix_->index(), [this](std::uint32_t id) { return pool_->page_number(prefix_->page(id)); }});
+        }
+        kv_->shrink(*pool_, *elastic_, device_.stream, [this] { device_.synchronize(); }, true, cache ? &*cache : nullptr);
     }
     elastic_->apply(device_.stream, idle);
 }

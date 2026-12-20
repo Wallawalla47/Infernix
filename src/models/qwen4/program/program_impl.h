@@ -38,7 +38,9 @@
 #include "models/qwen4/program/calibrated_order.h"
 #include "models/qwen4/program/round_timing.h"
 #include "runtime/expert_offload/drafter_pool.h"
-#include "runtime/expert_offload/ram_monitor.h"
+#include "runtime/expert_offload/elastic_frames.h"
+#include "runtime/expert_offload/elastic_kv.h"
+#include "runtime/expert_offload/prefix_pressure.h"
 #include "models/qwen4/program/ngram_volume.h"
 #include "models/qwen4/program/prefix/call_plan.h"
 #include "models/qwen4/program/prefix/pause_capture.h"
@@ -703,8 +705,7 @@ public:
     // The chunks of the KV backing that pages [0, pages) of every plane and the block tables need.
     static std::vector<std::uint8_t> kv_chunks(const DeviceLayout& d, std::uint32_t pages);
     static std::size_t kv_mapped_bytes(const DeviceLayout& d, std::uint32_t pages) {
-        const auto need = kv_chunks(d, pages);
-        return static_cast<std::size_t>(std::count(need.begin(), need.end(), std::uint8_t{1})) * kKvChunkBytes;
+        return runtime::expert_offload::kv_chunk_bytes(kv_chunks(d, pages));
     }
 
     // 16-bit-activation experts' wide route under these options, which sizes the workspace: --a8-activations'
@@ -1009,7 +1010,7 @@ public:
     // ring and the wide arena; not a layer walk's area or a vision window), so growth needs only
     // their return (hybrid_reclaim).
     [[nodiscard]] bool leases_returnable() const noexcept {
-        if (!kv_vmm_ || !residency_ || walk_.active || wide_active_) { return false; }
+        if (!kv_elastic_ || !residency_ || walk_.active || wide_active_) { return false; }
         const std::uint64_t lent = residency_->stats().lent_frames;
         return lent != 0 && lent == returnable_frames();
     }
@@ -1253,27 +1254,19 @@ public:
 
 private:
     // ---------------------------------------------------------------- VRAM monitor (design §19.3.7)
-    // What a grow of the frames must still leave (memory_plan's growth_room): the elastic controller's bound now,
-    // else the startup sizing's headroom and reserve.
-    GrowthLimit growth_limit() {
-        if (control_) { return control_->growth_limit(vram_->query(), residency_->pool_bytes()); }
-        return GrowthLimit{sizing_.headroom, sizing_.reserve};
+    // The expert frames follow the device's free memory (runtime/expert_offload/elastic_frames.h), and the monitor
+    // also wakes an idle Engine for the KV pool's idle shrink.
+    void start_vram_monitor(const VramDemand& demand) {
+        frames_->set_startup_limit({sizing_.headroom, sizing_.reserve});
+        if (!options_.vram_monitor) { return; }
+        frames_->set_due([this] { return kv_idle_due(); });
+        frames_->start(demand, device_.device, options_.vram_grow_delay_seconds);
     }
-
-    void start_vram_monitor(const VramDemand& demand);
-
-    double vram_seconds() const {
-        return std::chrono::duration<double>(Clock::now() - vram_epoch_).count();
-    }
-
-    // The monitor thread: wakes an idle engine when the cache should resize; without an elastic
-    // pool, warns once per pressure episode that nothing absorbs it.
-    void on_vram_snapshot(const VramSnapshot& snapshot);
 
 public:
     void set_maintenance_waker(std::function<void()> waker) {
-        const std::lock_guard<std::mutex> lock(vram_mutex_);
         if (ram_) { ram_->set_waker(waker); }
+        if (frames_) { frames_->set_waker(waker); }
         if (prefix_ && prefix_->ssd() != nullptr) { prefix_->ssd()->set_waker(waker); }
         waker_ = std::move(waker);
     }
@@ -1282,26 +1275,22 @@ public:
         if (prefix_) { prefix_->service_ssd(); }
     }
 
-    // ---- RAM pressure (Program::start_ram_resize, runtime::expert_offload::RamMonitor) ----
+    // ---- RAM pressure (Program::start_ram_resize, runtime/expert_offload/prefix_pressure.h) ----
     void start_ram_resize(std::uint64_t reserve_bytes, bool trim_host_tier) {
         if (!(prefix_ && prefix_->host_tier()) && !tier_) { return; }
-        ram_ = std::make_unique<runtime::expert_offload::RamMonitor>(reserve_bytes, device_.device);
-        ram_->set_room(ram_shrinkable(), ram_growable());
-        ram_reserve_ = reserve_bytes;
-        ram_trim_    = trim_host_tier && prefix_ && prefix_->host_tier();
-        ram_->set_busy(ram_trim_); // the first maintenance trims
-        const std::lock_guard<std::mutex> lock(vram_mutex_);
+        namespace paged = runtime::paged_prefix;
+        paged::ExpertPressure experts;
+        if (tier_) {
+            experts.tier        = tier_.get();
+            experts.closed      = [this] { return closed_expert_tier() != nullptr; };
+            experts.quiet       = [this] { return quiet_expert_tier() != nullptr; };
+            experts.synchronize = [this] { device_.synchronize(); };
+            experts.resident    = [frames = residency_->host_table()](std::uint32_t key) { return frames[key] >= 0; };
+        }
+        ram_ = std::make_unique<paged::HostPressure>(
+            paged::HostTierOps::of(prefix_ && prefix_->host_tier() ? prefix_.get() : nullptr), device_.device, reserve_bytes,
+            trim_host_tier, options_.diagnostics, std::move(experts));
         if (waker_) { ram_->set_waker(waker_); }
-    }
-
-    // What the RAM tiers (the prefix cache's Host tier, the SSD tier's slots and records) could give back and take
-    // back now.
-    [[nodiscard]] std::uint64_t ram_shrinkable() const {
-        return (prefix_ ? prefix_->host_tier_shrinkable_bytes() : 0U) + (tier_ ? tier_->shrinkable_bytes() : 0U);
-    }
-    [[nodiscard]] std::uint64_t ram_growable() const {
-        return (prefix_ ? prefix_->host_tier_growable_bytes() : 0U) +
-               (tier_ && !tier_->growth_pending() ? tier_->growable_bytes() : 0U);
     }
 
     // The SSD tier when it may resize now: no binding open, the deferred round settled (no round open), no prompt
@@ -1323,37 +1312,10 @@ public:
     }
 
     // The RAM tiers' resize (--ram-resize auto), idle (maintain) and between rounds while requests run (maintain_busy:
-    // the Engine calls it when the monitor or the worker woke it). It advances the resize under way: the prefix
-    // cache's Host tier commits its moves and links or releases its chunks as the worker finishes them
-    // (PrefixCache::step_host_resize), and the SSD tier links a landed growth where it is quiet; rounds then fill the
-    // slots (admissions) and records (record fills, HostExpertTier::begin_round) it took back with the experts they
-    // read, and what is still empty is filled from the artifact once the Engine is idle. With none under way, a resize
-    // the monitor finds due starts: a release from the Host tier first, then, where it is quiet (after a device
-    // synchronization: a kernel may still read a slot), the SSD tier's records and chunks; a growth of one piece (a
-    // step, or the SSD tier's largest chunk), the SSD tier first. The memory work (copies, page-locking, releases)
-    // runs on the monitor's worker, so a round waits for no more than the bookkeeping. A release is logged once it
-    // completed, the growth pieces together once they stop.
-    static constexpr std::uint64_t kRoomFillPieceBytes = 1ULL << 30; // one idle refill piece of the SSD tier's room
-    void maintain_ram(bool idle);
-
-    // Once, at the first maintenance after the start (the Engine is ready): an automatic Host tier was sized from the
-    // start's plan, and the process holds more than the plan counts once it runs (its CUDA context and runtime
-    // buffers: 2.4 GiB beyond the plan's "other" for Qwen3.8-Flash-Next FP4-Local, 2026-11-13), so it gives back what
-    // keeps less than --ram-free-mib available, whole chunks, to leave the reserve free as auto promises. Whether a
-    // release started.
-    bool trim_host_tier(HostMemoryWorker& worker) {
-        ram_trim_                     = false;
-        const std::uint64_t available = ram_->measure();
-        if (available >= ram_reserve_ || !prefix_) { return false; }
-        if (prefix_->begin_host_release(ram_reserve_ - available, worker) == 0) { return false; }
-        ram_resize_ = RamResize{.release = true, .trim = true, .asked_at = available};
-        ram_->set_busy(true);
-        return true;
+    // the Engine calls it when the monitor or the worker woke it).
+    void maintain_ram(bool idle) {
+        if (ram_) { ram_->maintain(idle); }
     }
-    void report_trim(std::uint64_t available, std::uint64_t prefix);
-
-    // A release with the reading that asked for it; a growth with what is available after it.
-    void report_ram(bool release, std::uint64_t available, std::uint64_t prefix, std::uint64_t experts);
 
     // Where the warm start's ranking and counts came from.
     enum class SeedSource { None, Saved, Calibrated };
@@ -2038,7 +2000,7 @@ private:
     // the bytes it maps, and a chunk per pool over so the pools unmap that much); none when either
     // cannot resize.
     [[nodiscard]] std::uint32_t kv_growth_frames() const {
-        if (!kv_vmm_ || !residency_->elastic()) { return 0; }
+        if (!kv_elastic_ || !residency_->elastic()) { return 0; }
         const std::uint64_t added  = kv_mapped_bytes(plan_, pool_->capacity_pages()) - kv_mapped_bytes(plan_, plan_.kv_base_pages);
         const std::uint64_t stride = residency_->frame_bytes();
         return static_cast<std::uint32_t>((added + residency_->pools() * ExpertResidency::kChunkBytes + stride - 1) / stride);
@@ -2719,15 +2681,8 @@ private:
     std::uint64_t block_carved_ = 0;
     std::unique_ptr<VramBudgetSource> vram_;
     VramSizing sizing_;
-    std::mutex vram_mutex_; // the control law, the waker and the cache size the monitor reads
-    std::optional<VramControl> control_;
     std::function<void()> waker_;
-    std::uint32_t frames_now_ = 0, startup_frames_ = 0;
     std::uint64_t bank_host_bytes_ = 0; // every routed expert's record in host memory (memory())
-    std::uint64_t pool_now_   = 0;
-    bool low_frames_warned_   = false;
-    bool pressure_warned_     = false;
-    Clock::time_point vram_epoch_{};
 
     std::int32_t vocab_ = 0, token_domain_ = 0, chunk_ = 0, columns_ = 0;
     std::int32_t loaded_chunk_ = 0; // the chunk fitted at load, the most a runtime re-fit may restore
@@ -3094,21 +3049,12 @@ public:
     [[nodiscard]] double link_bytes_per_second() const noexcept { return link_bytes_per_second_; }
 
 private:
-    // ---- elastic KV (design §19.3.11; growth and shrink in elastic_kv.cpp) ----
-    static constexpr std::size_t kKvChunkBytes   = 2ULL << 20;
+    // ---- elastic KV (design §19.3.11; runtime/expert_offload/elastic_kv.h, over this pool in elastic_kv.cpp) ----
+    static constexpr std::size_t kKvChunkBytes = runtime::expert_offload::kKvChunkBytes;
     // Backed at startup: 4,096 tokens (one growth unit; candidates §22 VM-08, 2026-10-27), not 32,768. The 28K
     // tokens less backed are ~400 MiB of frames on Dense8 while contexts stay short (the VRAM defaults measured
-    // Dense8 MTP decode +8.0 / +3.4 / +2.4 % together); longer prompts grow the pool by kKvGrowPages at a time.
+    // Dense8 MTP decode +8.0 / +3.4 / +2.4 % together); longer prompts grow the pool by ElasticKv::kGrowPages at a time.
     static constexpr std::uint32_t kKvBaseTokens = 4096;
-    static constexpr std::uint32_t kKvGrowPages  = 64;    // growth unit (4,096 tokens)
-    static constexpr std::chrono::seconds kKvIdleShrink{60};
-    // The last admission, release or idle shrink (steady-clock ticks), and whether the pool backs more
-    // than its base: the monitor thread reads both to wake an idle engine for the shrink.
-    std::atomic<std::int64_t> kv_busy_at_{0};
-    std::atomic<bool> kv_grown_{false};
-    // A growth that stopped part way kept chunks mapped past the published capacity (RX-724): the next shrink,
-    // even at the base, unmaps what the published capacity does not need and returns it to the frames.
-    std::atomic<bool> kv_stray_chunks_{false};
     const bool kv_shrink_busy_ = temporary_switches::flag("INFERNIX_TMP_KV_SHRINK_BUSY");
     // Recorded after each non-last prompt call that does not synchronize (resident experts): the next such call waits
     // for it, so at most two prompt calls are in flight (prefill's overlap_next).
@@ -3126,14 +3072,11 @@ private:
     // 2026-12-07: arm means +1.4 %, median +2.5 %, 8 of 12 faster; generated text identical; a --causal-scoring
     // Program has no embed_rows, so it never gathers beside).
     static constexpr std::int32_t kEmbedBesideCtas = 64;
-    void kv_busy() noexcept { kv_busy_at_.store(std::chrono::steady_clock::now().time_since_epoch().count()); }
-    bool kv_idle_due() const noexcept {
-        return (kv_grown_.load() || kv_stray_chunks_.load()) && std::chrono::steady_clock::now().time_since_epoch().count() - kv_busy_at_.load() >=
-                                       std::chrono::duration_cast<std::chrono::steady_clock::duration>(kKvIdleShrink).count();
-    }
-    std::unique_ptr<VmmRange> kv_vmm_;
+    void kv_busy() noexcept { if (kv_elastic_) { kv_elastic_->busy(); } }
+    bool kv_idle_due() const noexcept { return kv_elastic_ && kv_elastic_->idle_due(); }
+    std::unique_ptr<runtime::expert_offload::ElasticKv> kv_elastic_;
     // A topped-up pool's range (DeviceLayout::kv_floor_pages; null otherwise): never grows or shrinks after
-    // top_up_kv, so the elastic pool's paths, which test kv_vmm_, never see it.
+    // top_up_kv, so the elastic pool's paths, which test kv_elastic_, never see it.
     std::unique_ptr<VmmRange> kv_top_up_vmm_;
     bool kv_topped_up_ = false;
     DeviceSpan kv_span_{};
@@ -3156,12 +3099,11 @@ private:
     // and growing in steps reaches the same pool. False when it cannot: a lease holds the frames, the
     // frames do not cover it, or the pool is at its capacity.
     bool grow_kv(std::uint32_t need);
-    bool grow_kv_to(std::uint32_t need, std::uint32_t target);
 
-    // Lowers the pool's backed pages to the free top (not below the base), and returns the memory to the
+    // Lowers the pool's backed pages to the free top (ElasticKv::shrink), and returns the memory to the
     // expert frames. Between rounds: nothing reads free pages. `evict` (every lane free for
-    // kKvIdleShrink): the cache's idle device blocks that have host copies are released first, in
-    // the index's order (nothing is lost: a later match restores them from the Host tier), so a long
+    // ElasticKv::kIdleShrink): the cache's idle device blocks that have host copies are released first
+    // (nothing is lost: a later match restores them from the Host tier), so a long
     // conversation that has ended gives its memory back to the frames. The delay keeps a follow-up
     // turn from paying a restore and an expert reload for memory the idle gap never used.
     void shrink_kv(bool evict = false);
@@ -4244,31 +4186,15 @@ private:
     bool prefix_ssd_wait_ = false;
     // After the prefix cache and the SSD tier, so its threads (the monitor and the worker running the tiers' memory
     // jobs) stop first (start_ram_resize).
-    std::unique_ptr<runtime::expert_offload::RamMonitor> ram_;
-    // The resize under way (maintain_ram): a release or a growth, the reading that asked for it, and what each tier
-    // gave back or took back so far.
-    struct RamResize {
-        bool release           = false;
-        bool trim              = false; // the start's trim (trim_host_tier)
-        std::uint64_t asked_at = 0;
-        std::uint64_t prefix = 0, experts = 0;
-    };
-    std::optional<RamResize> ram_resize_;
-    std::uint64_t ram_reserve_ = 0;
-    bool ram_trim_             = false; // an automatic Host tier trims once after the start
-    // While requests run, the earliest time the next retired expert chunk may be page-locked again (maintain_ram).
-    static constexpr std::chrono::seconds kChunkGrowthSpacing{2};
-    Clock::time_point ram_next_chunk_growth_{};
-    // The growth so far of the pieces the monitor asks for one after another (maintain_ram logs it once they stop).
-    std::uint64_t ram_grown_prefix_ = 0, ram_grown_experts_ = 0;
+    std::unique_ptr<runtime::paged_prefix::HostPressure> ram_;
     std::uint64_t next_capture_ = 0;
     std::array<std::span<const cudaEvent_t>, 2> next_waits_{};
     PinnedHostBuffer flush_host_{1};
     DeviceBuffer flush_device_;
     cudaEvent_t flush_uploaded_ = nullptr;
 
-    // Last: its thread reads the source, the control law and the residency, so it stops first.
-    std::unique_ptr<VramMonitor> monitor_;
+    // Last: its monitor thread reads the VRAM source, the residency and the KV pool's idle time, so it stops first.
+    std::unique_ptr<runtime::expert_offload::ElasticFrames> frames_;
 };
 
 } // namespace detail

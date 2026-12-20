@@ -2,6 +2,7 @@
 
 #include "infernix/types.h"
 #include "runtime/expert_offload/ram_monitor.h"
+#include "runtime/prefix_cache/host_slab_store.h"
 
 #include <chrono>
 #include <cstdint>
@@ -15,7 +16,26 @@ class HostExpertTier;
 
 namespace infernix::runtime::paged_prefix {
 
-class PrefixCache;
+// The Host tier of a Program's prefix cache, whichever class the family's cache is; empty without one.
+struct HostTierOps {
+    std::function<std::uint64_t()> shrinkable, growable, pinned;
+    std::function<bool()> resizing;
+    std::function<prefix_cache::HostSlabStore::Progress(HostMemoryWorker&)> step;
+    std::function<std::uint64_t(std::uint64_t, HostMemoryWorker&)> release, grow;
+    [[nodiscard]] explicit operator bool() const noexcept { return static_cast<bool>(step); }
+
+    template <class Cache>
+    [[nodiscard]] static HostTierOps of(Cache* cache) {
+        if (cache == nullptr) { return {}; }
+        return {.shrinkable = [cache] { return cache->host_tier_shrinkable_bytes(); },
+                .growable   = [cache] { return cache->host_tier_growable_bytes(); },
+                .pinned     = [cache] { return cache->pinned_bytes(); },
+                .resizing   = [cache] { return cache->host_resizing(); },
+                .step       = [cache](HostMemoryWorker& worker) { return cache->step_host_resize(worker); },
+                .release    = [cache](std::uint64_t bytes, HostMemoryWorker& worker) { return cache->begin_host_release(bytes, worker); },
+                .grow       = [cache](std::uint64_t bytes, HostMemoryWorker& worker) { return cache->begin_host_growth(bytes, worker); }};
+    }
+};
 
 // An SSD expert tier that shares the RAM with the prefix cache. The
 // Program says when the tier's preconditions for a resize hold.
@@ -28,13 +48,13 @@ struct ExpertPressure {
 };
 
 // Resizes a Program's pinned RAM tiers under OS memory pressure: its
-// prefix cache (null without one) and its SSD expert tier (if any). The
+// prefix cache (empty without one) and its SSD expert tier (if any). The
 // prefix cache gives memory back first and the experts take it back
 // first. The monitor wakes the Engine. Only the Program worker changes
 // the tiers and retires transfers. Destroy this before both.
 class HostPressure {
 public:
-    HostPressure(PrefixCache* cache, int device, std::uint64_t reserve, bool trim, DiagnosticObserver observer,
+    HostPressure(HostTierOps cache, int device, std::uint64_t reserve, bool trim, DiagnosticObserver observer,
                  ExpertPressure experts = {});
     void set_waker(std::function<void()> wake) { monitor_.set_waker(std::move(wake)); }
     void maintain(bool idle);
@@ -55,7 +75,7 @@ private:
         std::uint64_t prefix    = 0;
         std::uint64_t experts   = 0;
     };
-    PrefixCache* cache_;
+    HostTierOps cache_;
     ExpertPressure experts_;
     DiagnosticObserver observer_;
     std::uint64_t ram_reserve_ = 0;

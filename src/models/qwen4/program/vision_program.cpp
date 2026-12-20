@@ -98,7 +98,7 @@ std::uint64_t ProgramImpl::vision_lend_capacity() const noexcept {
 }
 
 void ProgramImpl::vision_make_room(const VisionAdmission* vision) {
-    if (vision == nullptr || vision->window.items.empty() || !kv_vmm_ ||
+    if (vision == nullptr || vision->window.items.empty() || !kv_elastic_ ||
         vision->window.lease_bytes <= vision_lend_capacity()) {
         return;
     }

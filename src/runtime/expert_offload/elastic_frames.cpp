@@ -1,8 +1,17 @@
 #include "runtime/expert_offload/elastic_frames.h"
 
 #include <algorithm>
+#include <atomic>
 
 namespace infernix::runtime::expert_offload {
+namespace {
+std::atomic<std::uint64_t> phantom_spare{0};
+std::atomic<std::uint64_t> funding_retry_count{0};
+} // namespace
+
+void testing::set_phantom_spare(std::uint64_t bytes) noexcept { phantom_spare.store(bytes); }
+std::uint64_t testing::take_phantom_spare() noexcept { return phantom_spare.exchange(0); }
+std::uint64_t testing::funding_retries() noexcept { return funding_retry_count.load(std::memory_order_relaxed); }
 
 void ElasticFrames::start(const VramDemand& demand, int device, double grow_delay_seconds, std::uint32_t floor_frames) {
     headroom_              = demand.headroom;
@@ -96,44 +105,75 @@ GrowthLimit ElasticFrames::growth_limit() const {
     return startup_limit_;
 }
 
-std::uint32_t ElasticFrames::spare() const {
-    if (!control_) { return 0; }
+bool ElasticFrames::fund(std::uint64_t bytes, const std::function<bool()>& map,
+                         const std::function<std::uint64_t()>& mapped, cudaStream_t compute, const Refused& refused) {
     const std::lock_guard<std::mutex> lock(mutex_);
-    const std::uint32_t frames = residency_.frames();
-    return std::max<std::uint32_t>(control_->target(vram_.query(), pool_now_), frames) - frames;
-}
-
-bool ElasticFrames::take(std::uint64_t bytes, cudaStream_t compute) {
     const std::uint64_t stride = residency_.frame_bytes();
     const std::uint32_t frames = residency_.frames();
-    const std::uint32_t extra  = spare();
-    const std::lock_guard<std::mutex> lock(mutex_);
-    // Memory the sizing would give the frames anyway comes first; the rest is taken from the frames, in bytes the
-    // pools actually unmap (ExpertResidency::shrink_bytes: after a grow that stopped part way the pools are uneven,
-    // and frames at the average frame freed less, or nothing).
-    const std::uint64_t spare_bytes = static_cast<std::uint64_t>(extra) * stride;
-    const std::uint64_t want        = bytes > spare_bytes ? bytes - spare_bytes : 0;
-    if (want > residency_.pool_bytes()) { return false; }
-    if (want != 0) {
-        const auto shrunk = residency_.shrink_bytes(want, compute, vram_);
-        if (shrunk.lent) { return false; } // a lease holds the frames
-        if (shrunk.freed < want) {
-            // They gave all they could: back to their size, as the refusal leaves the KV pool's.
-            (void)residency_.resize(frames, compute, vram_, growth_limit());
-            note_pool();
-            return false;
+    const std::uint32_t spare =
+        control_ ? std::max<std::uint32_t>(control_->target(vram_.query(), pool_now_), frames) - frames : 0;
+    const std::uint64_t phantom     = testing::take_phantom_spare();
+    const std::uint64_t spare_bytes = static_cast<std::uint64_t>(spare) * stride + phantom;
+    const std::uint64_t before      = mapped();
+    std::uint64_t freed             = 0; // what the frames unmapped for this growth, over both passes
+    const auto refuse = [&](const char* why, std::uint64_t want, const std::string& detail, bool retry = false) {
+        const VramSnapshot vram = vram_.query();
+        refused(why,
+                "expert cache " + std::to_string(residency_.frames()) + " frames, " +
+                    std::to_string(residency_.stats().lent_frames) + " lent; VRAM free " +
+                    std::to_string(vram.device_free >> 20) + " MiB; growth maps " + std::to_string(bytes >> 20) + " MiB, " +
+                    std::to_string(spare) + " spare frames, " + std::to_string(want >> 20) +
+                    " MiB to take from the frames, " + std::to_string(freed >> 20) + " MiB given" + detail,
+                retry);
+    };
+    // The frames give bytes their pools actually unmap (ExpertResidency::shrink_bytes): after a grow that stopped part
+    // way the pools are uneven, and frames at the average frame freed less than the growth, or nothing.
+    bool grown = false;
+    for (const std::uint64_t free_bytes : {spare_bytes, std::uint64_t{0}}) {
+        if (free_bytes == 0 && spare_bytes != 0) { funding_retry_count.fetch_add(1, std::memory_order_relaxed); }
+        const std::uint64_t covered = free_bytes + freed;
+        const std::uint64_t want    = bytes > covered ? bytes - covered : 0;
+        if (want > residency_.pool_bytes()) {
+            refuse("the expert cache is smaller than the growth", want, "");
+            break;
         }
+        if (want != 0) {
+            const auto shrunk = residency_.shrink_bytes(want, compute, vram_);
+            freed += shrunk.freed;
+            if (shrunk.lent || shrunk.freed < want) {
+                refuse(shrunk.lent ? "the expert cache did not shrink: a lease holds its frames"
+                                   : "the expert cache could not give the growth",
+                       want, "; it gave " + std::to_string(shrunk.freed >> 20) + " MiB, keeps " +
+                                 std::to_string(shrunk.frames) + " frames");
+                break;
+            }
+        }
+        if (!(phantom != 0 && free_bytes != 0) && map()) {
+            grown = true;
+            break;
+        }
+        refuse(free_bytes != 0 ? "the device refused a KV chunk in the spare memory" : "the device refused a KV chunk", want,
+               "; " + std::to_string((mapped() - before) >> 20) + " MiB mapped before the refusal", free_bytes != 0);
+        if (free_bytes == 0) { break; }
     }
-    if (control_) { control_->account_fixed(static_cast<std::int64_t>(bytes)); }
+    const std::uint64_t added = mapped() - before;
+    if (control_ && added != 0) { control_->account_fixed(static_cast<std::int64_t>(added)); }
+    if (!grown) {
+        // The frames get back what the other pool did not keep, so the two never claim the same memory.
+        const std::uint32_t gave = frames - std::min(frames, residency_.frames());
+        const auto held = static_cast<std::uint32_t>(std::min<std::uint64_t>(gave, (added + stride - 1) / stride));
+        if (gave > held) { (void)residency_.resize(frames - held, compute, vram_, growth_limit()); }
+    }
     note_pool();
-    return true;
+    return grown;
 }
 
-void ElasticFrames::give(std::uint64_t bytes, cudaStream_t compute) {
+void ElasticFrames::reclaim(const std::function<std::uint64_t()>& release, cudaStream_t compute) {
     const std::lock_guard<std::mutex> lock(mutex_);
+    const std::uint64_t bytes  = release();
     const std::uint32_t frames = residency_.frames();
-    // The release first, then the grow into it: growth_limit read before the rebase took the freed bytes for
-    // reserve already given back (RX-1363, as Qwen4's shrink_kv).
+    // Accounted before the frames grow into it: growth_limit's reserve compares this process's usage with the sizing's,
+    // and read before the rebase it took the freed bytes for reserve already given back, leaving no room (RX-1363).
     if (control_) { control_->account_fixed(-static_cast<std::int64_t>(bytes)); }
     (void)residency_.resize(frames + static_cast<std::uint32_t>(bytes / residency_.frame_bytes()), compute, vram_,
                             growth_limit());

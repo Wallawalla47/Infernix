@@ -45,14 +45,20 @@ public:
     void apply(cudaStream_t compute, bool idle);
     // What a grow of the frames must still leave (growth_room): the control law's bound now, else the startup limit.
     [[nodiscard]] GrowthLimit growth_limit() const;
-    // Frames the sizing would give the cache now beyond its current count (memory the other pool may
-    // take first).
-    [[nodiscard]] std::uint32_t spare() const;
-    // Device memory moves between the frames and another elastic pool (a Program's KV): take()
-    // shrinks the frames by `bytes` (false: a lease holds them or the frames do not cover it), give()
-    // grows them by `bytes`; both account the other pool to the control law.
-    [[nodiscard]] bool take(std::uint64_t bytes, cudaStream_t compute);
-    void give(std::uint64_t bytes, cudaStream_t compute);
+    // Device memory moves between the frames and another elastic pool (a Program's KV), under the control law's lock and
+    // counted as that pool's from then on.
+    //
+    // fund: `map` maps `bytes` more of the other pool (`mapped` reads its bytes). Memory the sizing would give the
+    // frames anyway is taken as free first, and the frames give the rest, in bytes their pools unmap. The device may
+    // refuse a chunk in memory it reports free (Windows, at 85 MiB free with nothing running): the frames then give all
+    // of it and `map` runs again. False when a lease holds the frames or they cannot cover it: what `map` had mapped
+    // stays with the other pool and the frames get the rest back. `refused` hears why, with the figures, and whether
+    // the growth goes on.
+    using Refused = std::function<void(const char* why, const std::string& detail, bool retry)>;
+    [[nodiscard]] bool fund(std::uint64_t bytes, const std::function<bool()>& map,
+                            const std::function<std::uint64_t()>& mapped, cudaStream_t compute, const Refused& refused);
+    // reclaim: `release` unmaps memory of the other pool and returns its bytes; the frames grow into them.
+    void reclaim(const std::function<std::uint64_t()>& release, cudaStream_t compute);
 
     void set_waker(std::function<void()> waker);
     // A Program-side condition the monitor thread also wakes the idle engine for; cheap and thread-safe.
@@ -92,5 +98,14 @@ private:
     // Last: its thread calls on_snapshot, so it stops before anything above goes.
     std::unique_ptr<VramMonitor> monitor_;
 };
+
+namespace testing {
+// The next ElasticFrames::fund reads `bytes` more spare memory than there is, and the device refuses the chunk mapped
+// there (2026-11-28: an idle Engine refused a request that fit); 0: off. take_phantom_spare is fund's: it reads and
+// clears the request. funding_retries counts the growths that went on from the frames after a refused chunk.
+void set_phantom_spare(std::uint64_t bytes) noexcept;
+[[nodiscard]] std::uint64_t take_phantom_spare() noexcept;
+[[nodiscard]] std::uint64_t funding_retries() noexcept;
+} // namespace testing
 
 } // namespace infernix::runtime::expert_offload
