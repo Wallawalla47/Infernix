@@ -13,9 +13,6 @@ Uses are new, and everything else must be what the artifact already holds, or no
   whose input the component computes included (the trunk head's Use for the drafter's hidden state), with the bytes
   of the auxiliaries it names;
 - the component's parameters, counting one complete MXFP4 MTP bank as the same experts' up and down pairs.
-``--add-component COMPONENT=ARTIFACT`` adds a component the artifact lacks the same way (Mistral 5's DFlash2 drafter): the
-artifact's other components, parameters and Uses stay, and a kept parameter gains only Uses the new component computes
-(the trunk head's for the drafter's hidden state).
 No object may hold both kept and rebuilt parameters. Once the artifact is written, every kept object is read back from
 it and compared with the artifact's, so the trunk, embedding and head are verified unchanged. A reconversion that keeps
 every format is ``--refresh`` (tools/convert/refresh.py).
@@ -93,13 +90,11 @@ def rebuild_component(
     max_file_bytes: int = DEFAULT_MAX_FILE_BYTES,
     progress: Callable[[int, int, WeightJob], None] | None = None,
     provenance_updates: Mapping | None = None,
-    adding: bool = False,
 ) -> dict:
     """Write ``output``: ``existing`` with ``component`` converted again by ``recipe`` in its formats. ``sources`` is the
     provenance record of the sources the recipe read; ``provenance_updates`` the run's record of the forms it chose
     (Mistral 5's ``mtp_forms``), which replaces the artifact's own entries. With component=None rebuild only
-    proposal and screen objects, checking their source against the exact stored text head. ``adding``: the component is
-    new to the artifact."""
+    proposal and screen objects, checking their source against the exact stored text head."""
     path = Path(output)
     report_path = Path(str(path) + ".conversion.json")
     if path.exists() or report_path.exists():
@@ -131,11 +126,6 @@ def rebuild_component(
             got = source.values(first * k, first * k + count).to(torch.bfloat16).contiguous()
             if got.view(torch.uint8).numpy().tobytes() != want:
                 raise ValueError(f"--rebuild-heads: source differs from retained text head near row {first}")
-    elif adding:
-        if component in old.components or component not in model.components:
-            raise ValueError(f"--add-component {component}: only the model, not the artifact, may have this component")
-        if {k: v for k, v in components.items() if k != component} != old.components:
-            raise ValueError(f"--add-component {component}: the other component records differ from the artifact's")
     elif component not in old.components or component not in model.components:
         raise ValueError(f"--rebuild-component {component}: the artifact and the model must both have this component")
     elif components != old.components:
@@ -177,9 +167,7 @@ def rebuild_component(
         experts = model.config["params"]["moe"]["num_experts"]
         return (parameters - {bank}) | {f"{bank}/{e}/{role}" for e in range(experts) for role in ("up", "down")}
 
-    if adding and old_names:
-        raise ValueError(f"--add-component {component}: the artifact already binds {sorted(old_names)[:4]}")
-    if not heads and not adding and logical(names) != logical(old_names):
+    if not heads and logical(names) != logical(old_names):
         raise ValueError(f"--rebuild-component {component}: its parameters differ from the artifact's (missing "
                          f"{sorted(old_names - names)[:4]}, extra {sorted(names - old_names)[:4]})")
     # Kept bindings: the artifact's, apart from object ids; ids maps each kept new object to the artifact's.
@@ -208,14 +196,9 @@ def rebuild_component(
     auxiliary_ids: dict[str, str] = {}
     old_uses = {(u["parameter"], u["input"]): u for u in old.uses if not inside(u["parameter"])}
     new_uses = {(u["parameter"], u["input"]): u for u in prepared.uses if not inside(u["parameter"])}
-    gained = {key for key in set(new_uses) - set(old_uses) if adding and key[1].startswith(component + "/")}
-    if set(new_uses) - gained != set(old_uses):
+    if set(new_uses) != set(old_uses):
         raise ValueError("the kept parameters' Uses differ from the artifact's")
     for key, use in new_uses.items():
-        if key in gained:
-            if use.get("auxiliaries"):
-                raise ValueError(f"{key[0]}@{key[1]}: a kept parameter would gain an auxiliary")
-            continue
         for role, ref in (use.get("auxiliaries") or {}).items():
             previous = (old_uses[key].get("auxiliaries") or {}).get(role)
             if previous is None:

@@ -184,13 +184,6 @@ def main(argv=None):
         "ARTIFACT byte for byte (tools/convert/refresh.py); give the recipe and options ARTIFACT was converted with",
     )
     parser.add_argument(
-        "--add-component",
-        metavar="COMPONENT=ARTIFACT",
-        help="write ARTIFACT with one component it lacks converted from its source (Mistral 5's dflash2 with --source "
-        "dflash2=PATH), every other object copied byte for byte (tools/convert/rebuild.py); give the recipe and options "
-        "ARTIFACT was converted with, --components also naming the new one",
-    )
-    parser.add_argument(
         "--rebuild-component",
         metavar="COMPONENT=ARTIFACT",
         help="Mistral 5: convert this component again in the formats the recipe and options now give it (--mtp-forms) "
@@ -305,10 +298,6 @@ def main(argv=None):
             raise ValueError("--rebuild-heads requires mistral5_nano without --refresh, --override or --rebuild-component")
         if not (args.proposal or args.screen_heads):
             raise ValueError("--rebuild-heads requires --proposal or --screen-heads")
-    if args.add_component is not None and (args.rebuild_component is not None or args.rebuild_heads is not None):
-        raise ValueError("--add-component takes no --rebuild-component or --rebuild-heads")
-    if args.add_component is not None:
-        args.rebuild_component = args.add_component
     if args.rebuild_component is not None:
         rebuilt, separator, rebuild_path = args.rebuild_component.partition("=")
         if not separator or not rebuilt or not rebuild_path or "," in rebuilt:
@@ -379,17 +368,17 @@ def main(argv=None):
         if is_mistral5 and ("text" not in components or not set(components) <= set(mistral5.COMPONENTS) or
                             graft_paths or args.gguf or args.mmproj or args.ngram_out or args.ngram_reuse or
                             overrides):
-            raise ValueError("a Mistral 5 checkpoint converts --components text[,mtp][,vision][,dflash2] with "
-                             "--proposal, --screen-heads, --mtp-forms, --refresh, --rebuild-component and "
-                             "--add-component and no other options so far")
+            raise ValueError("a Mistral 5 checkpoint converts --components text[,mtp][,vision] with --proposal, "
+                             "--screen-heads, --mtp-forms, --refresh and --rebuild-component and no other options "
+                             "so far")
         if (args.mtp_forms is not None or rebuilt is not None) and not is_mistral5:
             raise ValueError("--mtp-forms and --rebuild-component apply to a Mistral 5 checkpoint")
         if args.mtp_forms is not None and "mtp" not in components:
             raise ValueError("--mtp-forms sets the forms of the mtp component, which --components must name")
-        # Its drafters are the head's only readers. (A ranking must be bound to tekken.json's vocabulary, as every
+        # The MTP drafter is the head's only reader. (A ranking must be bound to tekken.json's vocabulary, as every
         # ranking is bound to its artifact's tokenizer: proposal.py refuses the default, which counts Qwen's.)
-        if is_mistral5 and args.proposal and not {"mtp", "dflash2"} & set(components):
-            raise ValueError("Mistral 5's proposal head serves a drafter: convert --components text,mtp or text,dflash2")
+        if is_mistral5 and args.proposal and "mtp" not in components:
+            raise ValueError("Mistral 5's proposal head serves its MTP drafter: convert --components text,mtp")
         companion = "text" not in components and components not in (("dspine",), ("dspine2",))
         if graft_paths and (is_qwen4 or companion or args.gguf):
             raise ValueError("--graft copies a drafter into a Qwen3.5 artifact converted from its checkpoint")
@@ -460,8 +449,7 @@ def main(argv=None):
             model = dspine2.build_model(base)
         elif is_mistral5:
             model = mistral5.build_model(base, components=components,
-                                         packed_mtp=bool(mtp_forms and mtp_forms["experts"] == mistral5.MTP_MXFP4),
-                                         drafter=sources["dflash2"] if "dflash2" in components else None)
+                                         packed_mtp=bool(mtp_forms and mtp_forms["experts"] == mistral5.MTP_MXFP4))
         elif inkling and companion:
             model = inkling2_loop.build_dflash2_companion(base, sources["dflash2"])
         elif inkling:
@@ -623,9 +611,8 @@ def main(argv=None):
                 max_file_bytes=args.max_file_bytes,
                 progress=progress,
                 provenance_updates=updates,
-                adding=args.add_component is not None,
             )
-            print(f"wrote {args.out}: {rebuilt or 'heads'} {'added to' if args.add_component else 'rebuilt from'} {path} ({len(report['rebuild']['objects'])} "
+            print(f"wrote {args.out}: {rebuilt or 'heads'} rebuilt from {path} ({len(report['rebuild']['objects'])} "
                   f"objects: {report['rebuild']['formats']}), {report['rebuild']['seconds']:.1f}s", flush=True)
             return
         if refreshed:

@@ -80,24 +80,6 @@ an existing proposal or screens, specify all the heads to keep.
 The verifier checks the ID map, Q4 codes and scales, and any
 screens against the vocabulary matrix.
 
-An existing Nano artifact can also take a
-[DFlash2 drafter](maintainer/dflash.md#mistral-5-nano). Every other
-object is copied byte for byte.
-
-```bash
-python3.11 -m tools.convert --model "$source_dir" --recipe mistral5_nano \
-  --components text,mtp,vision,dflash2 \
-  --add-component dflash2=models/nano-indexed.infernix \
-  --source dflash2=/path/to/NemoChonk-Nano-95B-A7B-DFlash2 --device cpu \
-  --out models/nano-dflash2.infernix
-python3.11 -m tools.convert.verify_mistral5 --model "$source_dir" \
-  --drafter /path/to/NemoChonk-Nano-95B-A7B-DFlash2 \
-  --artifact models/nano-dflash2.infernix
-```
-
-TensorFold's drafter is under the Mistral 5 Ecosystem Open-Weight
-licence. Keep its attribution with an artifact that contains it.
-
 For Qwen3.6-27B floating-point source weights:
 
 ```bash

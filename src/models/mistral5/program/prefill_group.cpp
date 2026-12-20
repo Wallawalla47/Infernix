@@ -88,8 +88,7 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
     }
     if (plan_.drafts) {
         for (int i = 0; i < count; ++i) {
-            if (block_) { record_context({&rows[i], 1}, segments[i].first, segments[i].columns); }
-            else { record_history(rows[i], segments[i].first, segments[i].columns); }
+            record_history(rows[i], segments[i].first, segments[i].columns);
         }
     }
     if (cache_) {

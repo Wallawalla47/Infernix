@@ -284,7 +284,7 @@ qwen35-moe-offloaded	--spec dflash2 --draft-tokens 8 --draft-model drafter.infer
 flash-next	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	ok
 qwen4-moe	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	ok
 inkling2	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	refused: Inkling 2: Inkling 2's drafters draft 1-7 tokens a round
-mistral5	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	refused: Mistral 5 drafts with its bundled MTP or DFlash2 drafter (--spec mtp or dflash2)
+mistral5	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	refused: Mistral 5 drafts with its bundled MTP (--spec mtp)
 muse-glimmer	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	ok
 qwen35-dense	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8	ok
 qwen35-moe	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8	ok

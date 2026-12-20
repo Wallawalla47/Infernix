@@ -172,7 +172,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         next.draws.reserve(next.options.constraint.steps.size());
         if (const int window = plan_.window()) {
             auto& stats = next.speculation;
-            if (plan_.drafts) { stats.backend = plan_.mtp ? SpeculativeBackend::Mtp : SpeculativeBackend::DFlash2; }
+            if (plan_.drafts) { stats.backend = SpeculativeBackend::Mtp; }
             stats.enabled = true;
             stats.draft_window = plan_.drafts;
             stats.accepted_per_position.resize(window);
@@ -540,7 +540,7 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
         const int verified = static_cast<int>(batch.width_) - 1;
         depth_policy_.observe(lane(rows[0]).depth, std::span(odds_).first(proposed_), verified,
                               verified ? batch.licensed_[0] - 1 : 0, batch.timing_.elapsed_ns() * 1e-6, proposal_ms_,
-                              proposal_end(0, plan_.drafts, plan_.mtp));
+                              proposal_end(0, plan_.drafts));
     }
     if ((copying || timed) && batch.failures_[0] == runtime::PendingRowFailure::None) {
         auto& l = lane(rows[0]);
@@ -630,15 +630,6 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
             folds[i] = {slot, slot, static_cast<int>(decisions[i].accepted_tokens)};
         }
         folds_.at(pending.width_ - 2).execute(std::span(folds).first(decisions.size()), device_.stream);
-    }
-    if (pending.width_ > 1 && block_) {
-        std::array<int, kMaxLanes> kept{};
-        for (std::size_t i = 0; i < decisions.size(); ++i) {
-            const auto& d = decisions[i];
-            kept[i] = d.cancelled || d.failed ? 0 : static_cast<int>(d.accepted_tokens);
-        }
-        record_context(std::span(current_).first(decisions.size()), static_cast<int>(pending.winner_ * pending.width_),
-                       static_cast<int>(pending.width_), std::span(kept).first(decisions.size()));
     }
     CommitResult result;
     result.row_count = decisions.size();

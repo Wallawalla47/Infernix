@@ -14,7 +14,6 @@ namespace paged = runtime::paged_prefix;
 
 std::size_t ProgramLayout::prefix_image_bytes() const noexcept {
     std::size_t bytes = mtp ? carry.region.bytes : 0;
-    if (block) { bytes += block->ring_bytes(); }
     for (const auto& p : state.recurrent.conv) { bytes += p.bytes; }
     for (const auto& p : state.recurrent.recurrent) { bytes += p.bytes; }
     for (const auto& w : state.windows) {
@@ -42,9 +41,6 @@ void Program::start_prefix(const ContextCacheOptions& o) {
         for (const auto& p : {w.k, w.v, w.ks, w.vs, w.tags}) { part(p.bind(backing_), 3); }
     }
     if (plan_.mtp) { part(plan_.carry.bind(backing_), 1); }
-    if (block_) {
-        for (const auto& plane : block_->lane_planes()) { part(plane, 3); }
-    }
     if (images.image_bytes() != plan_.prefix_image_bytes()) { throw std::logic_error("prefix image extent"); }
     paged::PrefixCacheConfig config;
     config.model_name = "Mistral 5";

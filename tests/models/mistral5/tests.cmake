@@ -156,9 +156,6 @@ foreach(codec bf16p nvfp4 k8v4 vq2 k4v2)
 endforeach()
 add_test(NAME infernix_mistral5_indexed_real_test COMMAND infernix_mistral5_chain_real_test --indexed)
 set_tests_properties(infernix_mistral5_indexed_real_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 520)
-add_test(NAME infernix_mistral5_dflash2_real_test COMMAND infernix_mistral5_chain_real_test --dflash2)
-set_tests_properties(infernix_mistral5_dflash2_real_test PROPERTIES
-  LABELS gpu SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 600)
 add_test(NAME infernix_mistral5_draft_rows_real_test COMMAND infernix_mistral5_chain_real_test --rows)
 set_tests_properties(infernix_mistral5_draft_rows_real_test PROPERTIES
   LABELS gpu SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 400)
@@ -201,9 +198,3 @@ if(TARGET infernix-serve)
   set_tests_properties(infernix_mistral5_serve_real_test PROPERTIES
     SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 245 LABELS "gpu;real")
 endif()
-
-# Nano's own replies and the features a block drafter reads, for tools outside the engine (dump_features.cpp's header).
-# A maintainer tool, not a registered test.
-add_executable(infernix_mistral5_dump_features "${CMAKE_CURRENT_LIST_DIR}/dump_features.cpp")
-infernix_test_includes(infernix_mistral5_dump_features)
-target_link_libraries(infernix_mistral5_dump_features PRIVATE infernix_engine infernix_model_runtime infernix_core)

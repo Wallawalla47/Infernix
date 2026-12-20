@@ -10,7 +10,6 @@ target_sources(infernix_model_loading PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/load/trunk.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/load/lora.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/load/mtp.cpp"
-  "${CMAKE_CURRENT_LIST_DIR}/load/dflash2.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/load/sparse_mqa.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/load/vision.cpp"
 )
@@ -24,7 +23,6 @@ target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/execution/latent.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/trunk.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/mtp.cpp"
-  "${CMAKE_CURRENT_LIST_DIR}/execution/dflash2.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/vision.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/state.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/score.cpp"

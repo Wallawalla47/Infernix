@@ -202,9 +202,7 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
     const bool verify = decode && width > 1;
     // With a one-row confidence cut or a copy the proposals are already
     // materialized and the selected graph verifies just their prefix.
-    if (verify && !copied && block_) {
-        propose_block(sparse);
-    } else if (verify && !copied && !(batch == 1 && plan_.draft_min_p > 0)) { propose(sparse); }
+    if (verify && !copied && !(batch == 1 && plan_.draft_min_p > 0)) { propose(sparse); }
     const auto ids = plan_.ids.bind(backing_).slice(0, 0, n);
     for (auto& cache : state_.attention) {
         if (cache.layer.kv.window.present()) { cache.layer.kv.window.slots = selectors; }
@@ -261,7 +259,6 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
         call.records = &records;
     } else if (decode) { call.source_slots = call.destination_slots = selectors; }
     auto hidden = prompt_rows(PromptRows::Hidden, n);
-    if (block_) { call.taps = {block_->taps(), feature_rows(n)}; }
     trunk_forward(model_, ids, call, hidden, nullptr, main_, expert_, device_.execution_view(),
                   {device_.transfer_stream, ready_, done_});
     if (head && !(decode && model_.target_screen)) {
@@ -322,11 +319,6 @@ Tensor Program::prompt_rows(PromptRows which, int n) const {
     return slot.bind(backing_).slice(1, 0, n);
 }
 
-Tensor Program::feature_rows(int n) const {
-    if (lent_features_.data) { return Tensor(lent_features_.data, DType::BF16, {plan_.feature_rows, n}); }
-    return plan_.features.bind(backing_).slice(1, 0, n);
-}
-
 int Program::prompt_limit() const noexcept {
     const bool lent = !plan_.prompt_required ||
                       (prompt_loans && cache_ && cache_->lendable_bytes() >= plan_.prompt_required);
@@ -378,21 +370,21 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     // before the loan does, on every path.
     struct Arenas {
         WorkspaceArena &main, &expert;
-        DeviceSpan &rows, &features;
+        DeviceSpan& rows;
         std::optional<WorkspaceArena> saved_main, saved_expert;
         void enter(DeviceSpan m, DeviceSpan e) {
             saved_main.emplace(std::exchange(main, WorkspaceArena(m)));
             saved_expert.emplace(std::exchange(expert, WorkspaceArena(e)));
         }
         void leave() noexcept {
-            rows = features = {};
+            rows = {};
             if (saved_main) { main = std::move(*saved_main); }
             if (saved_expert) { expert = std::move(*saved_expert); }
             saved_main.reset();
             saved_expert.reset();
         }
         ~Arenas() { leave(); }
-    } arenas{main_, expert_, lent_rows_, lent_features_, {}, {}};
+    } arenas{main_, expert_, lent_rows_, {}, {}};
     DeviceSpan staged, ring;
     // Ends the copies before the ring goes back, on every path.
     struct AheadSpan {
@@ -412,7 +404,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
             need = prompt_workspace_bytes(model_, n, plan_.context, plan_.state.spec.storage, plan_.prompt_experts,
                                           plan_.q8_dual_int8);
         }
-        const auto scratch = wide ? prompt_loan_bytes(need) + prompt_rows_bytes(n) + plan_.feature_bytes(n) : 0;
+        const auto scratch = wide ? prompt_loan_bytes(need) + prompt_rows_bytes(n) : 0;
         std::size_t staging = 0;
         if (stage_.transfer && n >= 512) {
             // Only the full pinned bank uses this stream. All of its
@@ -445,8 +437,6 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
                 at = (at + 255) / 256 * 256;
                 lent_rows_ = {reinterpret_cast<void*>(at), prompt_rows_bytes(n)};
                 at += prompt_rows_bytes(n);
-                if (block_) { lent_features_ = {reinterpret_cast<void*>(at), plan_.feature_bytes(n)}; }
-                at += plan_.feature_bytes(n);
                 const auto expert_at = (at + need.main + 255) / 256 * 256;
                 arenas.enter({reinterpret_cast<void*>(at), need.main}, {reinterpret_cast<void*>(expert_at), need.experts});
             }
@@ -481,8 +471,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     }
     if (decode && head && model_.target_screen) { decode_head(rows, width, masks, batch); }
     if (plan_.drafts && !verify) {
-        if (block_) { record_context(rows, 0, width); }
-        for (int i = 0; plan_.mtp && i < batch; ++i) { record_history(rows[i], i * width, width, false, embedded); }
+        for (int i = 0; i < batch; ++i) { record_history(rows[i], i * width, width, false, embedded); }
     }
     // All expert branches and the draft history have joined compute. The
     // route log and actual landings are separate from staged records.

@@ -7,8 +7,8 @@ Infernix implements DFlash and DFlash2 as optional components of the
 (`Inkling2LoopForCausalLM`) as a companion artifact loaded beside the main one
 ([Qwen3.8-Flash-Next](#qwen38-flash-next), [Inkling 2 Mini](#inkling-2-mini)). A Qwen4 artifact may instead bundle
 its DFlash2 drafter as its own `dflash2` component (Qwen4-35B-A3B's, whose drafter is causal within its block and
-whose features may be the next layer's mixer inputs: [Qwen4-35B-A3B design](qwen4_35b_a3b-design.md#34-semantic-questions)), and so may a
-Mistral 5 Nano artifact ([Mistral 5 Nano](#mistral-5-nano)). Their
+whose features may be the next layer's mixer inputs: [Qwen4-35B-A3B design](qwen4_35b_a3b-design.md#34-semantic-questions)). A drafter
+for Mistral 5 Nano was built, measured and removed ([Mistral 5 Nano](#mistral-5-nano)). Their
 private config and bindings select the stored weights; startup chooses one backend, draft width
 and proposal head.
 
@@ -601,8 +601,12 @@ request at a time, slower with four at once.
 
 ## Mistral 5 Nano
 
-The drafter is [TensorFold/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2),
-bundled in the artifact as its `dflash2` component and loaded only with `--spec dflash2`. It differs from the others in
+Nano drafts with its MTP alone. A DFlash2 drafter was built and measured on 2026-12-20 and removed the same day,
+because MTP is faster on every prompt tried but one. The last commit with it is `ff7a81f5d`. This section keeps its
+design and results for a later drafter.
+
+The drafter was [TensorFold/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2),
+bundled in a trial artifact as its `dflash2` component and loaded only with `--spec dflash2`. It differs from the others in
 four ways. Its convolution has four taps. Its last layer attends without RoPE over up to 16,384 positions, where the
 checkpoint names no limit. Its features are the normed mixer inputs of the blocks after 0, 10, 19 and 29, and the final
 normed state. Every round runs all 16 block positions and verifies at most 7 drafts.

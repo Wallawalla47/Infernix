@@ -44,12 +44,8 @@ void Program::start_graphs(VramBudgetSource& vram, std::uint64_t allowance) {
         DecodeGraphDefinition definition;
         definition.capture(stream, [&] {
             if (proposal) {
-                if (block_) {
-                    propose_block(sparse);
-                } else {
-                    (void)propose(sparse, false, stage ? proposal_end(stage - 1, plan_.drafts, true) : 0,
-                                  proposal_end(stage, plan_.drafts, true));
-                }
+                (void)propose(sparse, false, stage ? proposal_end(stage - 1, plan_.drafts) : 0,
+                              proposal_end(stage, plan_.drafts));
                 return;
             }
             // The decode table is initialized to -1, including the

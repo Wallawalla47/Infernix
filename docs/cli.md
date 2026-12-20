@@ -152,10 +152,6 @@ for the full-head control. With served weights, FP32 logits and no
 confidence cut, automatic lengths use the 131072-row indexed proposal
 when the artifact has one. Use `--spec off` for plain decoding.
 
-An artifact with a [DFlash2 drafter](maintainer/dflash.md#mistral-5-nano)
-also takes `--spec dflash2`, with lengths up to seven and `--lm-head-draft`.
-It was slower than MTP except on JSON, so `--spec auto` never picks it.
-
 With explicit MTP, `--spec-min-p P` stops a one-request chain before
 the first greedy proposal with softmax probability below P. A first
 proposal below P gives one ordinary target step. Each probability

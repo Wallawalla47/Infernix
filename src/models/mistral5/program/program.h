@@ -3,7 +3,6 @@
 #include "core/decode_graph.h"
 #include "core/pinned_upload.h"
 
-#include "models/mistral5/execution/dflash2.h"
 #include "models/mistral5/execution/trunk.h"
 #include "models/mistral5/execution/vision.h"
 #include "models/mistral5/program/transactions.h"
@@ -58,12 +57,9 @@ inline int decode_graph_count(int lanes, int drafts, int copies, int context, in
 }
 
 // A chain of automatic length drafts two tokens, and the rest only
-// if those look worth it. A block makes them all at once. Returns
-// the drafts made after stage i.
-inline int proposal_end(int stage, int drafts, bool chain) {
-    return chain && !stage ? std::min(2, drafts) : drafts;
-}
-inline int proposal_stages(int drafts, bool chain) { return chain && drafts > 2 ? 2 : 1; }
+// if those look worth it. Returns the drafts made after stage i.
+inline int proposal_end(int stage, int drafts) { return !stage ? std::min(2, drafts) : drafts; }
+inline int proposal_stages(int drafts) { return drafts > 2 ? 2 : 1; }
 
 inline runtime::expert_offload::ExpertLayout expert_layout(std::uint32_t banks, bool lossless) {
     return {banks, 512, 10, lossless ? 0U : 512U};
@@ -83,13 +79,6 @@ namespace testing {
 void set_prompt_loans(bool available);
 // Every offered tree runs, whatever it costs.
 void set_always_trees(bool always);
-// Scoring appends every input column's features after each of these
-// blocks (BF16 [3072, blocks] a column). Null: off.
-struct FeatureSink {
-    std::vector<int> blocks;
-    std::vector<std::uint16_t> words;
-};
-void set_feature_sink(FeatureSink* sink);
 }
 
 struct ProgramLayout {
@@ -120,19 +109,13 @@ struct ProgramLayout {
     float draft_min_p = 0.0F;
     TensorRegion image_cells;
     GdnReplayRecordLayout replay;
-    std::optional<BlockDraftLayout> block;
-    TensorRegion features; // its target readouts, every column
-    int feature_rows = 0;
-    [[nodiscard]] std::size_t feature_bytes(int columns) const noexcept {
-        return feature_rows ? (2ULL * feature_rows * columns + 255) / 256 * 256 : 0;
-    }
     // free-cache-resume: generated state is cached and resumed too.
     bool free_resume = false;
     bool prefill_groups = false;
     // Drafts of a verification: the MTP chain's in any batch, and a
     // copy's from the history in a batch of one.
     int drafts = 0, copies = 0;
-    bool mtp = false; // the chain drafts them, else the DFlash2 block
+    bool mtp = false;
     // Each round of one request verifies the prefix of its `drafts`
     // that their confidence makes worthwhile (--draft-tokens auto).
     bool auto_drafts = false;
@@ -142,7 +125,7 @@ struct ProgramLayout {
     }
     // The longest round that drafts inside its own graph.
     int chain_drafts() const noexcept { return auto_drafts ? std::min(drafts, 1) : drafts; }
-    int stages() const noexcept { return auto_drafts ? proposal_stages(drafts, mtp) : 0; }
+    int stages() const noexcept { return auto_drafts ? proposal_stages(drafts) : 0; }
     // The longest round of one row whose drafts were made before it.
     int ready_drafts() const noexcept { return auto_drafts ? std::max(copies, drafts) : copies; }
     std::uint32_t copy_match = 0;
@@ -352,13 +335,8 @@ private:
     SparseMqaCall draft_call(std::span<const SequenceHandle> rows, int shift, int width);
     // The first `n` columns of one of those rows, lent or resident.
     [[nodiscard]] Tensor prompt_rows(PromptRows which, int n) const;
-    DeviceSpan lent_rows_, lent_features_;
-    [[nodiscard]] Tensor feature_rows(int n) const;
+    DeviceSpan lent_rows_;
     void record_history(SequenceHandle s, int offset, int width, bool first_ready = false, Tensor embedded = {});
-    // The same columns' readouts into the DFlash2 rings.
-    // `counts`: the leading columns each row keeps, all when empty.
-    void record_context(std::span<const SequenceHandle> rows, int offset, int width, std::span<const int> counts = {});
-    void propose_block(const SparseMqaCall& target);
     // Drafts one row and reads their confidence: the drafts to verify.
     int propose_ahead(SequenceHandle s, int drafts, std::span<const PinnedUpload> inputs);
     // The drafts a row can verify this round, or nothing when its
@@ -409,7 +387,6 @@ private:
     std::optional<VisionEvents> vision_events_;
     std::unique_ptr<PinnedHostBuffer> flags_;
     StateViews state_;
-    std::optional<BlockDrafter> block_;
     GdnReplayRecords records_;
     std::vector<ops::GdnReplayFoldPlan> folds_;
     // Destroy lane permits before the pool, and the pool before its backing.

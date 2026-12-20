@@ -26,14 +26,6 @@ struct TrunkWorkspace {
 // verification always take the exact A16 route.
 enum class PromptExperts : std::uint8_t { A16, Bf16, A4 };
 
-// A block drafter's target features: after block blocks[k], the
-// normalized input of the next mixer (after the last block, the
-// final readout), every column, into rows k*3072.. of each column.
-struct BlockTaps {
-    std::span<const int> blocks; // ascending
-    Tensor features;             // BF16 [3072 * blocks, T]
-};
-
 struct TrunkCall {
     std::span<GdpState> recurrent;
     std::span<SparseMqaCache> attention;
@@ -65,7 +57,6 @@ struct TrunkCall {
     // post-write residual streams to BF16 [9216,T,layers].
     Tensor block_streams;
     Tensor first_gdp_trace; // qualification only, layer zero of a GDP-first slice
-    BlockTaps taps;
     bool stock = false; // scoring on a dynamically gated engine
     const std::uint8_t* cut_switch = nullptr;
     DeviceFault fault;

@@ -6,7 +6,6 @@
 #include "models/mistral5/load/lora.h"
 #include "models/ablate/parameters.h"
 #include "models/bf16_packing.h"
-#include "models/mistral5/load/dflash2.h"
 #include "models/mistral5/load/mtp.h"
 #include "models/mistral5/load/sparse_mqa.h"
 #include "models/mistral5/load/vision.h"
@@ -52,12 +51,11 @@ struct TrunkPlan {
     std::optional<artifact::ParameterReference> target_screen;
     WideReadBinding readout;
     std::optional<DraftBinding> draft;
-    std::optional<BlockDraftBinding> block;
     std::optional<VisionBinding> vision;
     std::uint64_t draft_weight_bytes = 0;
 
     [[nodiscard]] const ProposalBinding* proposal() const noexcept {
-        const auto* p = draft ? &draft->proposal : block ? &block->proposal : nullptr;
+        const auto* p = draft ? &draft->proposal : nullptr;
         return p && *p ? &**p : nullptr;
     }
     [[nodiscard]] std::size_t constant_bytes() const;
@@ -99,8 +97,7 @@ struct TextTrunk {
     Weight embedding, head;
     std::optional<Weight> target_screen;
     WideRead readout;
-    std::optional<DraftBlock> draft; // the MTP chain, or
-    std::optional<BlockDraft> block; // the DFlash2 drafter
+    std::optional<DraftBlock> draft;
     std::optional<VisionTower> vision;
     Tensor vision_rope;
     std::uint64_t draft_weight_bytes = 0;
@@ -123,7 +120,7 @@ struct TrunkOptions {
     bool a4_prompt = false;
     std::optional<VisionOffload> vision;
     bool stream_experts = false;
-    bool draft = false, block_draft = false;
+    bool draft = false;
     bool indexed_head = false;
     bool screen = false;
     bool target_screen = false;
