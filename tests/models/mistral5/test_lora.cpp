@@ -149,10 +149,11 @@ EngineOptions options(const char* path) {
     o.expert_state_off = true;
     o.max_context = 128;
     o.prefill_chunk = 8;
-    o.kv_cache = KvCacheStorage::BFloat16;
+    // The prompt fast paths are the default with INT8 KV alone.
+    o.fast_paths = std::getenv("INFERNIX_TEST_MISTRAL5_FAST") != nullptr;
+    o.kv_cache = o.fast_paths ? KvCacheStorage::Int8Group64 : KvCacheStorage::BFloat16;
     o.kv_capacity = KvCapacityPolicy::automatic();
     o.context_cache.enabled = false;
-    o.fast_paths = false;
     return o;
 }
 

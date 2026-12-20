@@ -646,6 +646,7 @@ NVFP4 27B under `--a16-activations` but none of its paths or drafting constants,
 | Qwen3.8-Flash-Next: `prefill-groups` | prompts admitted together prefill their last units in one call where the call's routed-expert jobs take their kernels by their entry counts (W4A4 experts past 8 entries; Flash-Next design §19.3.57): an expert's job then holds every grouped prompt's entries | NVIDIA's NVFP4-QAD Dense8 (MXFP8 dense, 4-bit expert activations; FP4-Local with `--expert-a4-activations` shares it), by the owner's decision (2026-11-29) ahead of its gate, where measured faster by the whole workload's time (`infernix_bench -pg 32,128;200,128`, 2 and 4 requests, plain and DFlash2, two ABBA rounds, RTX 5090): the makespan lower in 16 of 16 cell-rounds on BF16 KV (−2.4 to −8.2 %) and on INT8 KV (−1.8 to −7.6 %); prefill-only bursts finish sooner for their last prompt (−12 to −58 %) while the mean first token rises (+3 to +17 % in five of eight BF16 cells). FP8, NVFP4, K8V4, VQ2 and K4V2 KV by the owner's rule of 2026-11-01. With the path forced on that artifact, eight grouped prompts' readouts, replies and next-turn resumes equalled their alone runs (`infernix_qwen4_prefill_group_real_test`). Not NVIDIA Dense8 (Q8 dense), recipe A or the `expert-a4-residual` configurations (not timed) |
 | Qwen3.8-Flash-Next: `ggml-bf16-prefill` | GGUF dense projections in prefill calls of 32+ columns, GGUF expert calls of 512+ columns (the stage-decode tiles since 2026-10-28; the planes from 14,336 columns before, which the gates measured) | IQ3_S, every format (BF16 KV since 2026-10-20, against the precise reference; below) |
 | `gdn-f16-accumulate` | chunked GDN calls (16+ tokens) of every Qwen3.5-family and Flash-Next artifact | NVFP4 27B, groupwise 27B, FP8, IQ3_S and the NVFP4 27B under `--a16-activations` or `--a8-activations` (2026-11-19, below), every format (FP8 with BF16 KV by its prefill gate against the precise reference, 2026-10-21; IQ3_S with BF16 since 2026-10-20, below); not the 35B-A3B, Dense8 or FP4-Local (no gain beyond spread, below; recipe C and recipe A are timed in the 2026-10-20 queue; FP4-Local re-timed against the compensated arithmetic on 2026-11-09 and kept off by the owner's decision, below) |
+| `mxfp4-bf16-prompt`, `bf16-prompt-mma` | Mistral 5 Nano: prompts and scoring, never decode or verification | Served weights, INT8 KV, 16-bit activations (`runtime/engine/mistral5_instance.cpp`, since 2026-12-20). Qualified against Mistral's 8-bit reference setup. Against the exact model two of the limits are missed ([design](mistral5_nano-design.md) §16.9) |
 
 **`sampled-mtp-drafts`: drafts drawn from the draft head's top four tokens (Flash-Next, qualified
 2026-10-17).** It changes no logit: a sampled request's drafts are drawn from the head's four most
@@ -1995,17 +1996,19 @@ prompts' texts are not compared). The default route's settings were re-timed the
 A change to exact-route bits (6.1) is recorded here with its gate, and so is the acceptance of a
 reference ([lossless route](lossless-route.md)).
 
-**Mistral 5 Nano BF16 prompt projections (2026-12-19, candidate).**
-Use `--weights served --fast-path bf16-prompt-mma` for a qualification
-arm against the same served configuration without the candidate.
+**Mistral 5 Nano BF16 prompt arithmetic (2026-12-19, default since
+2026-12-20).** `--reproducible` or `--no-fast-path` gives the arm
+without it.
 GDP input, gates and output and latent down and up use BF16 tensor
 cores at every prompt width in generation and scoring. The weights
 and BF16 output boundaries stay fixed. Each output is one FP32 chain
 over K whatever the width, so chunking does not change a result.
 Replayed output tokens keep decode's kernels. `mxfp4-bf16-prompt` is
 the same for the routed experts (exact weights, BF16 inputs, one FP32
-chain, BF16 outputs). The prefill signature distinguishes the routes. The candidate is unavailable under
-`--reproducible` and `--lossless` and has no default registration.
+chain, BF16 outputs). The prefill signature distinguishes the routes. Both are unavailable under
+`--reproducible` and `--lossless`. They are registered for served weights with INT8 KV and A16
+activations only. Criteria and results are in the
+[design](mistral5_nano-design.md), §16.9.
 
 **Mistral 5 Nano Q8 GDP parent (2026-12-18, experimental).** The
 BF16-output 18432 × 3072 column-invariant projection, packed or split,

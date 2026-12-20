@@ -81,7 +81,8 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         plan.resident_columns = std::min(columns, std::max(kResidentPromptColumns, plan.lanes * (plan.drafts + 1)));
     }
     const int resident = plan.resident_columns;
-    auto scratch = trunk_workspace_bytes(trunk, resident, plan.context, options.kv_cache, plan.prompt_experts);
+    auto scratch = trunk_workspace_bytes(trunk, resident, plan.context, options.kv_cache, plan.prompt_experts,
+                                         plan.bf16_prompt_mma);
     if (resident < columns) {
         plan.prompt_required = prompt_loan_bytes(prompt_workspace_bytes(trunk, plan.chunk, plan.context,
                                                                          options.kv_cache, plan.prompt_experts)) +

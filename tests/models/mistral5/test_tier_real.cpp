@@ -46,7 +46,7 @@ void test(const char* artifact, const char* stripe) {
     o.kv_cache = KvCacheStorage::Int8Group64;
     o.context_cache.enabled = false;
     o.expert_state_off = true;
-    o.fast_paths = false;
+    o.fast_paths = std::getenv("INFERNIX_TEST_MISTRAL5_FAST") != nullptr;
     o.purpose = EnginePurpose::CausalScoring;
     std::vector<TokenId> ids{1};
     for (int i = 0; i < 21; ++i) { ids.push_back(1234 + 10127 * i); }

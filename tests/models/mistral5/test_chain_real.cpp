@@ -1,6 +1,7 @@
 // A chain is a different physical execution of the same sampled requests.
 // Compare to the public plain route, including across a page boundary.
 #include "infernix/engine.h"
+#include "core/weight_view.h"
 #include "models/mistral5/program/transactions.h"
 #include "runtime/contract/execution.h"
 
@@ -403,6 +404,14 @@ void concurrent_chain(EngineOptions options, KvCacheStorage storage, unsigned de
     }
 }
 
+// The paths the default route selects beside a trial's candidate.
+std::vector<std::string> with_prompt_paths(Mistral5Weights weights, std::vector<std::string> candidates = {}) {
+    if (weights == Mistral5Weights::Served) {
+        candidates.insert(candidates.begin(), {"mxfp4-bf16-prompt", "bf16-prompt-mma"});
+    }
+    return candidates;
+}
+
 void target_trial(const char* path, Mistral5Weights weights) {
     EngineOptions control;
     control.artifact_path = path;
@@ -419,7 +428,15 @@ void target_trial(const char* path, Mistral5Weights weights) {
     const auto baseline = Engine::plan(control);
     const auto plan = Engine::plan(candidate);
     const auto plane = 262144ULL * (3072 / 4 + 3072 / 64 * 2);
-    check(baseline.fits && plan.fits && plan.vram.weights_bytes == baseline.vram.weights_bytes + plane,
+    // The screen reads single rows of the BF16 head, so with served
+    // weights it also keeps the head unpacked (load/trunk.cpp).
+    const auto unpacked = weights == Mistral5Weights::Served
+        ? 262144ULL * 3072 * 2 - bf16_p12_geometry(262144, 3072, 262144ULL * 3072 / 1024).bytes : 0ULL;
+    std::printf("target screen charge %llu bytes, plane %llu, unpacked head %llu\n",
+                static_cast<unsigned long long>(plan.vram.weights_bytes - baseline.vram.weights_bytes),
+                static_cast<unsigned long long>(plane), static_cast<unsigned long long>(unpacked));
+    check(baseline.fits && plan.fits &&
+          plan.vram.weights_bytes == baseline.vram.weights_bytes + plane + unpacked,
           "wrong target screen weight charge");
     for (int i = 0; i < 4; ++i) {
         auto bad = candidate;
@@ -461,7 +478,7 @@ void target_trial(const char* path, Mistral5Weights weights) {
         Engine engine(control);
         input = engine.tokenize_text("Write a Python function that merges two sorted lists.\n\ndef merge(left, right):\n");
         plain = engine.generate(engine.prepare_tokens(input), greedy).generated_token_ids;
-        check(plain.size() == 32 && engine.load_summary().fast_paths.empty(), "unexpected control");
+        check(plain.size() == 32 && engine.load_summary().fast_paths == with_prompt_paths(weights), "unexpected control");
         for (int i = 0; i < 2; ++i) {
             expected[i] = engine.generate(engine.prepare_tokens(input), exact[i]).generated_token_ids;
         }
@@ -476,9 +493,29 @@ void target_trial(const char* path, Mistral5Weights weights) {
         }
         Engine engine(candidate);
         const auto& report = engine.load_summary();
-        check(report.fast_paths == std::vector<std::string>{"screened-lm-head"} && !report.request_invariant,
+        check(report.fast_paths == with_prompt_paths(weights, {"screened-lm-head"}) && !report.request_invariant,
               "target screen not selected");
-        check(replay(engine, plain) == reference, "target screen reached an observed logit");
+        auto observed = replay(engine, plain);
+        if (!draft && weights == Mistral5Weights::Served) {
+            // The control's packed head sums in another order than the
+            // unpacked one here. A screen score would be far outside
+            // this bound. The drafted run must then repeat these bits.
+            check(observed.size() == reference.size(), "observed target rows");
+            float worst = 0;
+            for (std::size_t i = 0; i < observed.size(); ++i) {
+                check(observed[i].size() == reference[i].size(), "observed target row width");
+                for (std::size_t j = 0; j < observed[i].size(); ++j) {
+                    const float d = std::abs(observed[i][j] - reference[i][j]);
+                    check(std::isfinite(d), "non-finite observed logit");
+                    worst = std::max(worst, d);
+                }
+            }
+            std::printf("observed logits, largest difference from the packed head %g\n", worst);
+            check(worst <= 1e-4F, "target screen reached an observed logit");
+            reference = std::move(observed);
+        } else {
+            check(observed == reference, "target screen reached an observed logit");
+        }
         for (int i = 0; i < 2; ++i) {
             check(engine.generate(engine.prepare_tokens(input), exact[i]).generated_token_ids == expected[i],
                   "target screen changed a sampled or penalized output");
@@ -565,7 +602,7 @@ void sampled_trial(const char* path) {
         o.max_concurrency = mode == 2 ? 8 : 1;
         Engine engine(o);
         const auto& report = engine.load_summary();
-        check(report.fast_paths == std::vector<std::string>{"sampled-mtp-drafts"} &&
+        check(report.fast_paths == with_prompt_paths(o.mistral5_weights, {"sampled-mtp-drafts"}) &&
               report.draft_head_screen == o.head_screens && !report.request_invariant, "sampled path selection");
         std::vector<GenerationHandle> handles;
         for (const auto& t : trials) { handles.push_back(engine.submit(engine.prepare_tokens(t.input), t.request)); }

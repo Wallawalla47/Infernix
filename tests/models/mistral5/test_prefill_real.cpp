@@ -167,6 +167,7 @@ void graph_test(const char* path, const char* corpus) {
         opts.fast_paths = true;
         opts.prefill_chunk = 4096;
         opts.fast_path_candidates = {FastPath::Bf16PromptMma};
+        opts.fast_path_exclusions = {FastPath::Mxfp4Bf16Prompt};
         for (int i = 0; i < 4; ++i) {
             auto invalid = opts;
             if (i == 0) { invalid.fast_paths = false; }
@@ -376,6 +377,32 @@ void test(const char* path, const char* corpus) {
     opts.use_cuda_graph = false;
     opts.fast_paths = false;
     select_prompt_paths(opts);
+    {
+        // Both paths are the default route of this configuration. Each
+        // can be left out, and nothing else can.
+        auto chosen = opts;
+        chosen.fast_path_candidates.clear();
+        const auto selected = [&](std::vector<FastPath> without, std::vector<std::string> expected) {
+            chosen.fast_paths = true;
+            chosen.prefill_chunk = 128;
+            chosen.fast_path_exclusions = std::move(without);
+            Engine engine(chosen);
+            if (engine.load_summary().fast_paths != expected) { throw std::runtime_error("default prompt path selection"); }
+        };
+        selected({}, {"mxfp4-bf16-prompt", "bf16-prompt-mma"});
+        selected({FastPath::Mxfp4Bf16Prompt}, {"bf16-prompt-mma"});
+        for (int i = 0; i < 4; ++i) {
+            auto bad = chosen;
+            bad.fast_path_exclusions = {FastPath::Bf16PromptMma};
+            if (i == 0) { bad.fast_paths = false; }
+            if (i == 1) { bad.kv_cache = KvCacheStorage::BFloat16; }
+            if (i == 2) { bad.fast_path_exclusions = {FastPath::ScreenedLmHead}; }
+            if (i == 3) { bad.fast_path_candidates = {FastPath::Bf16PromptMma}; }
+            try { (void)Engine::plan(bad); }
+            catch (const std::invalid_argument&) { continue; }
+            throw std::runtime_error("invalid prompt path exclusion accepted");
+        }
+    }
     const auto automatic = Engine::plan(opts);
     auto forced = opts;
     forced.prefill_chunk = 4096;

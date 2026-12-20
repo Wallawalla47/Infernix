@@ -422,6 +422,11 @@ std::span<const TokenId> PreparedPrompt::token_ids() const noexcept {
     return data_ ? std::span<const TokenId>(data_->token_ids) : std::span<const TokenId>{};
 }
 
+std::shared_ptr<const text::Tokenizer> load_tokenizer(std::string_view tekken_json) {
+    return std::make_shared<const text::Tokenizer>(
+        text::TokenizerResources{.tokenizer_json = tekken_json, .pipeline = text::TokenizerPipeline::Tekken});
+}
+
 Frontend::Frontend(const FrontendResources& resources, FrontendOptions options)
     : impl_(std::make_shared<const Impl>(resources, options)) {}
 

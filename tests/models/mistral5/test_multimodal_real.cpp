@@ -82,7 +82,7 @@ void run(const char* file) {
     o.max_context = 512;
     o.kv_capacity = KvCapacityPolicy::automatic();
     o.kv_cache = KvCacheStorage::Int8Group64;
-    o.fast_paths = false;
+    o.fast_paths = std::getenv("INFERNIX_TEST_MISTRAL5_FAST") != nullptr;
     o.use_cuda_graph = true;
     o.context_cache.enabled = true;
     o.context_cache.host_capacity_bytes = 384ULL << 20;

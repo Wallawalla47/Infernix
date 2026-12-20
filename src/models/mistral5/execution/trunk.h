@@ -53,7 +53,8 @@ struct TrunkCall {
 
 [[nodiscard]] TrunkWorkspace trunk_workspace_bytes(const TextTrunk& trunk, int max_columns, int max_context,
                                                     KvCacheStorage storage,
-                                                    PromptExperts prompt_experts = PromptExperts::A16);
+                                                    PromptExperts prompt_experts = PromptExperts::A16,
+                                                    bool bf16_prompt_mma = false);
 
 void vocabulary_logits(const TextTrunk& trunk, const Tensor& hidden, Tensor& logits,
                        WorkspaceArena& work, cudaStream_t stream);

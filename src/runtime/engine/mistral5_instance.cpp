@@ -11,7 +11,6 @@
 #include "runtime/engine/kv_capacity.h"
 #include "runtime/engine/model_instance.h"
 #include "runtime/expert_offload/memory_plan.h"
-#include "text/tokenizer.h"
 
 #include <algorithm>
 #include <array>
@@ -27,6 +26,35 @@ namespace {
 bool candidate(const EngineOptions& options, FastPath path) {
     const auto& paths = options.fast_path_candidates;
     return std::find(paths.begin(), paths.end(), path) != paths.end();
+}
+
+constexpr FastPath kPromptPaths[] = {FastPath::Mxfp4Bf16Prompt, FastPath::Bf16PromptMma};
+
+// The configuration both prompt paths are qualified for (design §16.9).
+bool prompt_paths_registered(const EngineOptions& o) {
+    return o.fast_paths && !o.lossless && o.mistral5_weights == Mistral5Weights::Served &&
+           o.kv_cache == KvCacheStorage::Int8Group64 && !o.a8_activations && !o.expert_a4_activations &&
+           !o.expert_a16_activations;
+}
+
+// The default route's selection joins the named candidates, so every
+// later reader sees one list.
+void select_prompt_paths(EngineOptions& o) {
+    const bool registered = prompt_paths_registered(o);
+    const auto& out = o.fast_path_exclusions;
+    for (const auto path : out) {
+        if (!registered || candidate(o, path) ||
+            std::find(std::begin(kPromptPaths), std::end(kPromptPaths), path) == std::end(kPromptPaths)) {
+            throw std::invalid_argument(std::string("Mistral 5 --no-fast-path ") + fast_path_name(path) +
+                                        ": the default route of this configuration does not select it");
+        }
+    }
+    if (!registered) { return; }
+    for (const auto path : kPromptPaths) {
+        if (!candidate(o, path) && std::find(out.begin(), out.end(), path) == out.end()) {
+            o.fast_path_candidates.push_back(path);
+        }
+    }
 }
 
 void check_outputs(const EngineOptions& o, const artifact::Reader& reader, const artifact::PeftLoraAdapter* adapter) {
@@ -128,6 +156,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     if (o.expert_a4_activations && (o.lossless || !o.fast_paths || o.expert_a16_activations)) {
         throw std::invalid_argument("Mistral 5 --expert-a4-activations excludes lossless, reproducible and A16");
     }
+    select_prompt_paths(o);
     const bool target_screen = candidate(o, FastPath::ScreenedLmHead);
     const bool sampled = candidate(o, FastPath::SampledMtpDrafts);
     const bool prompt_mma = candidate(o, FastPath::Bf16PromptMma);
@@ -152,7 +181,6 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
         throw std::invalid_argument("Mistral 5 sampled-mtp-drafts requires MTP without --spec-min-p");
     }
     if (o.q8_weights || o.kv_window_cache ||
-        !o.fast_path_exclusions.empty() ||
         o.original_int8_prefill_kernel || o.original_nvfp4_prefill_kernel) {
         throw std::invalid_argument("Mistral 5 does not support the requested precision or kernel override");
     }
@@ -742,9 +770,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     if (!tokenizer) {
         const auto json = resources.host_object(token);
         tokenizer_bytes = json.size();
-        tokenizer = std::make_shared<const text::Tokenizer>(text::TokenizerResources{
-            .tokenizer_json = std::string_view(reinterpret_cast<const char*>(json.data()), json.size()),
-            .pipeline = text::TokenizerPipeline::Tekken});
+        tokenizer = m::load_tokenizer({reinterpret_cast<const char*>(json.data()), json.size()});
     }
     if (tokenizer->vocab_size() != geometry.config.vocab_size) {
         throw artifact::ArtifactError("Mistral 5 Tekken and vocabulary sizes differ");

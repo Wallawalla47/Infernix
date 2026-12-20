@@ -1132,7 +1132,7 @@ const ROUTES: FormSection = {
       flag: "--fast-path",
       label: "Fast paths added",
       help: "Names of fast paths to run as well, qualified for this configuration or not. A path that cannot apply to the model fails the start. None by default.",
-      usage: "Leave empty for normal use. For Nano qualification runs, bf16-prompt-mma accelerates served prompt projections but missed the initial quality threshold. Other Nano candidates are screened-lm-head and sampled-mtp-drafts.",
+      usage: "Leave empty for normal use. Nano already runs mxfp4-bf16-prompt and bf16-prompt-mma with served weights and INT8 KV. Its candidates to add are screened-lm-head and sampled-mtp-drafts.",
       placeholder: "none",
       more: true,
     },

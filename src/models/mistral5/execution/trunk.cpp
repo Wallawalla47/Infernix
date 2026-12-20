@@ -220,10 +220,12 @@ void vocabulary_logits(const TextTrunk& trunk, const Tensor& hidden, Tensor& log
 }
 
 TrunkWorkspace trunk_workspace_bytes(const TextTrunk& trunk, int max_columns, int max_context, KvCacheStorage storage,
-                                     PromptExperts prompt_experts) {
+                                     PromptExperts prompt_experts,
+                                     bool bf16_prompt_mma) {
     WorkspaceLayoutBuilder plan, experts;
     Tensor hidden;
     TrunkCall call;
+    call.bf16_prompt_mma = bf16_prompt_mma;
     call.prompt_experts = prompt_experts;
     forward(trunk, max_columns, max_context, storage, {}, call, hidden, plan, experts, {}, nullptr);
     if (trunk.lossless) {

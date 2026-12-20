@@ -6742,6 +6742,60 @@ the code before it the cases fail (an unregistered profile).
     first token. Probably the extra copies evict experts the prompt
     uses (not traced).
 
+- **Built (2026-12-20, Claude)** — `mxfp4-bf16-prompt` and
+  `bf16-prompt-mma` are the default route with served weights, INT8 KV
+  and A16 activations. `--reproducible` runs neither and
+  `--no-fast-path` leaves one out. `src/runtime/engine/mistral5_instance.cpp`.
+  Judged by claim `d7a48f3a4`'s criteria, fixed before any result, on
+  the Q8 served weights. On the MXFP8 ones the speed criterion failed
+  (conv +5 to +8%, fewer accepted drafts) and they stayed opt-in.
+  - Quality on §14.4's references, 28,626 positions, change from the
+    same build without the paths.
+
+    | Arm | Flips (limit +.15) | Clipped KL (+2%) | KL, 7 windows (+3%) |
+    | --- | --- | --- | --- |
+    | experts | +.10 | +.4% | +1.4% |
+    | projections | +.02 | +.3% | 0% |
+    | both | +.06 | +.3% | +1.6% |
+
+  - **Against the exact model**, which the claim did not name, both
+    paths are outside two of those limits. Flips +.19 points (2.92 →
+    3.10%), clipped KL +.2%, seven-window KL +3.5%. Experts +.16 and
+    +3.4%, projections +.17 and +1.9%. Two equal-precision Q8 tile sets
+    differ by .14 points of flips there. Mean KL over all eight windows
+    is lower with the paths (.0314 → .0311). MXFP8 weights without any
+    path had 4.82% flips.
+  - Speed, K3, 127 or 128 generated tokens, two processes a side in
+    both orders, three repeats each, change in total time. Claimed
+    cases pp16384 **−45.6% / −45.7%** (TTFT 4.21 → 2.03 s), pp4096
+    −24.5% / −24.6% (TTFT 1.52 → .94 s, decode −7 to −10% for ten more
+    rounds), struct −4.8% / −4.6%, conv −2.9% / −.9%. Also chat −25% /
+    −25% (mostly 19 more accepted drafts), en-ref +.2% / −3.3%, prose
+    −1.3% / +.1%, and against MXFP8 without the paths code −4.0% /
+    −6.1%, zh −2.0% / −3.1%. Experts alone gave pp16384 −15%, pp4096
+    −12%, conv −2%, struct −1 to −3%.
+  - Other KV formats and weight sets are not qualified. Several lanes
+    use the same calls and were tested, not timed.
+  - Testing it as a default found a planning fault. The workspace plan
+    did not know of `bf16-prompt-mma`, which unpacks the 108 MiB GDP
+    input matrix at every width, so an explicit prompt chunk of at most
+    48 tokens failed its first prompt. Plans of 128 columns and more
+    had the room already. Fixed in `trunk_workspace_bytes`. SSD tier,
+    images, LoRA (two adapters), ablation, prefix cache, sampled drafts
+    and chunks 128 to 4096 pass with both paths.
+  - The packed head (`2cf2363f4`) had outdated the `--target` trial of
+    `chain_real`, which was not rerun then. `screened-lm-head` keeps
+    the served head unpacked, 380 MiB more than the default route, and
+    its full logits differ from the default's in their last bits.
+
+- **Rejected (2026-12-20, Claude)** — Stopping the L2 warming once the
+  CPU has answered. With the 48 MiB warm no expert wait is shorter than
+  34 µs, where 371 of 1,238 were 5 to 20 µs without it. Warming in 2 MiB
+  steps that poll the answer, total time, both process orders, conv
+  +3.6/+.9%, struct +2.1/+1.9%, zh +.9/+1.4%, prose +1.1/+1.1%, code
+  +.2/−.2%. Slower in 24 of 30 repeats, same tokens. The rest of the
+  warm pays for itself. Code not kept.
+
 ## 10. Census (provisional, decode T = 1 unless noted) and per-op targets
 
 Floors are L1's model at the default 8-bit load. Targets are the better of the floor and the nearest kernel's measured

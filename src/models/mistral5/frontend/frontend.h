@@ -40,6 +40,9 @@ struct FrontendResources {
     std::shared_ptr<const text::Tokenizer> tokenizer; // tekken v15 (TokenizerPipeline::Tekken)
 };
 
+// The tokenizer of an artifact's tekken.json.
+[[nodiscard]] std::shared_ptr<const text::Tokenizer> load_tokenizer(std::string_view tekken_json);
+
 struct FrontendOptions {
     std::uint32_t max_context = 2'048;
     // Thinking text injected before [/THINK] when a request reaches its thinking budget; empty injects [/THINK] alone.

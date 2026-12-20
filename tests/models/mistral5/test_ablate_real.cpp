@@ -77,7 +77,7 @@ void run(const char* path, bool full) {
     o.expert_state_off = true;
     o.max_context = 512;
     o.prefill_chunk = 64;
-    o.fast_paths = false;
+    o.fast_paths = std::getenv("INFERNIX_TEST_MISTRAL5_FAST") != nullptr;
     o.kv_cache = KvCacheStorage::Int8Group64;
     o.kv_capacity = KvCapacityPolicy::automatic();
     o.max_concurrency = 2;
