@@ -51,7 +51,8 @@ struct ScannedModel {
     bool offloaded_experts   = false;
     bool nano_a4_experts     = false; // Every routed text bank permits MXFP4 activations.
     bool needs_ngram_volume  = false;
-    bool accepts_draft_model = false; // --draft-model: a DFlash2 companion (Flash-Next, Inkling 2), DSpine (27B)
+    bool accepts_draft_model = false; // --draft-model: a DFlash2 companion (Flash-Next, Inkling 2), DSpine (27B),
+                                      // DSpine2 or a DFlash2 companion (Qwen4-35B-A3B)
     bool has_draft_companion = false; // a drafter artifact that fits this model lies in the library (drafter_fits)
     std::uint64_t native_context = 0;
     std::uint64_t hidden_size    = 0;

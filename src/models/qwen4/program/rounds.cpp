@@ -102,7 +102,7 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence, runtime::T
         return_wide_work();
     }
     lane.state_tokens += static_cast<std::uint32_t>(width);
-    if (dflash2_) { lane.dflash_frontier = lane.state_tokens; }
+    if (dflash2_) { context_advanced(lane, static_cast<std::uint32_t>(width)); }
     prefix_after_prefill_call(lane, index, last);
     // The probe decides before anything is sampled: a cut request prefills its prompt again with the cut.
     if (probing && ablation_decide(lane, index)) {
@@ -610,7 +610,7 @@ runtime::ExecutionTiming ProgramImpl::append_forced(std::span<const SequenceHand
                                 staged_lane());
         apply_vram_target(false);
         lane.state_tokens += stride;
-        if (dflash2_) { lane.dflash_frontier = lane.state_tokens; }
+        if (dflash2_) { context_advanced(lane, static_cast<std::uint32_t>(stride)); }
     }
     return timing.finish();
 }
@@ -640,7 +640,7 @@ CommitResult ProgramImpl::commit(PendingBatch&& pending, std::span<const runtime
     out.row_count = rows.size();
     // After a plain decode round the drafter writes the round's cell (its pending cell moves
     // one position); after the prefill's first token the pending cell stays the prompt's last.
-    const bool catch_up = (mtp_ || dflash2_) && plain_round_;
+    const bool catch_up = (mtp_ || keeps_context(plan_, static_cast<std::int32_t>(rows.size()))) && plain_round_;
     std::int32_t* commit = catch_up ? spec_host(spec_layout_.commit) : nullptr;
     bool any_cell        = false;
     for (std::size_t row = 0; row < rows.size(); ++row) {

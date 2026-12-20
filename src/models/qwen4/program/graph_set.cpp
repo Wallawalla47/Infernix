@@ -105,7 +105,7 @@ std::uint32_t ProgramImpl::reachable_graphs(const ProgramOptions& o, const Devic
     std::uint32_t n                = 0;
     // Plain rounds: a decode graph per batch size (and the screened head's), and a drafter's one-column catch-up.
     for (std::int32_t batch = 1; batch <= lanes; ++batch) {
-        n += 1U + (screened && batch <= screen_cols ? 1U : 0U) + (d.mtp || d.dflash2 ? 1U : 0U);
+        n += 1U + (screened && batch <= screen_cols ? 1U : 0U) + (d.mtp || keeps_context(d, batch) ? 1U : 0U);
     }
     const std::vector<VerifiedShape> verified = verified_shapes(o, d, lanes);
     // Verification rounds: the forward (and the screened one where it fits), the commit, MTP's catch-up, DFlash2's
@@ -171,7 +171,7 @@ void ProgramImpl::capture_graph_set() {
             }
             if (mtp_) {
                 take(mtp_catch_graph(batch, 1), [&] { mtp_catch_body(batch, 1); });
-            } else if (dflash2_) {
+            } else if (keeps_context(plan_, batch)) {
                 take(dflash_context_graphs_[static_cast<std::size_t>(batch - 1) * max_width_],
                      [&] { drafter_->materialize(dflash2_context_call(batch, 1)); });
             }
@@ -217,8 +217,8 @@ void ProgramImpl::capture_graph_set() {
                     }
                 }
             } else if (dflash2_) {
-                const execution::DFlash2ProposalCall call = dflash2_proposal_call(batch);
-                take(dflash_propose_graphs_[static_cast<std::size_t>(batch - 1)], [&] { drafter_->propose(call); });
+                current = &dflash_propose_graphs_[static_cast<std::size_t>(batch - 1)];
+                run_proposal(batch);
             }
         }
         device_.synchronize(); // the uploads
@@ -430,9 +430,9 @@ void ProgramImpl::forward_call(std::int32_t batch, std::int32_t width, std::int3
     // Decode and verification rounds export their final residuals for the MTP catch-up.
     const std::int32_t cols = batch * width;
     if (mtp_ && chunk == nullptr) { fb.residual_out = Tensor(mtp_residuals_.p, DType::BF16, {width_, cols}); }
-    // DFlash2's target features: every column of a decode or verification round, a prefill call's
-    // or forced tokens' last window (the ring keeps no earlier position).
-    if (dflash2_) {
+    // DFlash2's target features: every column of a decode or verification round (no plain round whose context is not
+    // kept), a prefill call's or forced tokens' last window (the ring keeps no earlier position).
+    if (dflash2_ && (!decode_round || verify != nullptr || keeps_context(plan_, batch))) {
         const auto [column, n] = decode_round ? std::pair<std::int32_t, std::int32_t>{0, cols} : dflash_call_region(cols);
         fb.draft_features      = dflash_feature_columns(column, n);
     }

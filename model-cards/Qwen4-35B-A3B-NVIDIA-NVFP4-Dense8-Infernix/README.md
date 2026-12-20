@@ -129,6 +129,27 @@ infernix-serve.exe Qwen4-35B-A3B-NVIDIA-NVFP4-Dense8-Infernix.infernix --ngram-v
   drafts with the MTP head instead. For a request decoding alone, drafting changes the speed, never the output.
 - Add `--vision` for images and video, and `--max-concurrency N` (1 to 8) for several lanes.
 
+### Optional: the DSpine2 drafter
+
+[Qwen4-35B-A3B-DSpine2-NVFP4-Infernix](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix)
+(389 MB) is Tencent's DSpine2 drafter for this model. It is an alternative to the bundled DFlash2 drafter for long agent
+sessions that mostly send one request at a time. On the [RadixArk Dense8 artifact](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix) (INT8 KV, 2026-12-20) it decoded 9 % faster than
+DFlash2 one request at a time in a sampled agentic replay with prompts of 25K-125K tokens (546 against 501 tok/s),
+and was level over all of the replay's decoding (+0.8 %). On short prompts it was 12-23 % slower at one to four
+requests, and level at eight. It leaves about 3.5 % less KV cache.
+
+It runs only when you name its file; otherwise DFlash2 drafts as before:
+
+```bat
+infernix-serve.exe Qwen4-35B-A3B-NVIDIA-NVFP4-Dense8-Infernix.infernix --ngram-volume <nvme dir>\Qwen4-35B-A3B-NVFP4-Infernix.ngram ^
+  --max-context auto --kv-dtype int8 --spec auto --draft-tokens auto ^
+  --draft-model Qwen4-35B-A3B-DSpine2-NVFP4-Infernix.infernix
+```
+
+Leave out `--lm-head-draft` with it: after long prompts the full head drafts faster. In the launcher, download it on
+**Discover** and choose it on this model's **Configure** page. It needs a build from `main` of 20 December 2026 or later;
+the release windows-2026.12.15 does not have it.
+
 It serves the OpenAI Chat Completions and Responses APIs and the Anthropic Messages API. The
 [Qwen4-35B-A3B guide](https://github.com/Wallawalla47/Infernix/blob/main/docs/qwen4-35b-a3b.md) covers the routes,
 reasoning effort, tools, images and video, and conversion; everything there applies to this artifact.

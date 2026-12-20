@@ -20,7 +20,7 @@ from .pipeline import DEFAULT_MAX_BUFFERED_BYTES, convert
 from .rebuild import rebuild_component
 from .refresh import refresh
 from .proposal import DEFAULT_RANKING, add_official_proposal, add_token_rank
-from . import dspine, inkling2_loop, mistral5, qwen4
+from . import dspine, dspine2, inkling2_loop, mistral5, qwen4
 from .screen import add_screen_heads
 from .qwen3_5 import build_model
 from .recipe import Recipe
@@ -164,7 +164,7 @@ def main(argv=None):
     parser.add_argument(
         "--components",
         default="text",
-        help="comma-separated text,vision,mtp,dflash,dflash2; with text, a Qwen3.5 or Qwen4 artifact bundles "
+        help="comma-separated text,vision,mtp,dflash,dflash2 (or dspine / dspine2 alone: a DSpine drafter checkpoint); with text, a Qwen3.5 or Qwen4 artifact bundles "
         "the selected drafters (--source dflash2=PATH); dflash2 alone writes a Qwen4 or Inkling 2 DFlash2 "
         "companion artifact (--model: the target checkpoint, its config and tokenizer)",
     )
@@ -329,6 +329,12 @@ def main(argv=None):
             if components != ("dspine",) or graft_paths or args.gguf or args.mmproj or args.proposal or \
                     args.screen_heads or args.ngram_out or args.ngram_reuse or overrides:
                 raise ValueError("a DSpineDraftModel checkpoint converts with --components dspine and no other options")
+        if dspine2.is_dspine2(base.config):
+            # Tencent's Qwen4 DSpine2 drafter converts from its own checkpoint too: --components dspine2 only.
+            if components != ("dspine2",) or graft_paths or args.gguf or args.mmproj or args.proposal or \
+                    args.screen_heads or args.ngram_out or args.ngram_reuse or overrides:
+                raise ValueError("a Qwen4DSpine2DraftModel checkpoint converts with --components dspine2 and no other "
+                                 "options")
         inkling = inkling2_loop.is_inkling2_loop(base.config)
         is_qwen4 = qwen4.is_qwen4(base.config)
         # Mistral 5 (a consolidated Mistral checkpoint: params.json, tekken.json) converts its text component with its
@@ -352,7 +358,7 @@ def main(argv=None):
         # ranking is bound to its artifact's tokenizer: proposal.py refuses the default, which counts Qwen's.)
         if is_mistral5 and args.proposal and not {"mtp", "dflash2"} & set(components):
             raise ValueError("Mistral 5's proposal head serves a drafter: convert --components text,mtp or text,dflash2")
-        companion = "text" not in components and components != ("dspine",)
+        companion = "text" not in components and components not in (("dspine",), ("dspine2",))
         if graft_paths and (is_qwen4 or companion or args.gguf):
             raise ValueError("--graft copies a drafter into a Qwen3.5 artifact converted from its checkpoint")
         if set(graft_paths) & (set(components) | set(paths)):
@@ -398,6 +404,10 @@ def main(argv=None):
             if not dspine.is_dspine(base.config):
                 raise ValueError("--components dspine converts a DSpineDraftModel checkpoint (--model)")
             model = dspine.build_model(base)
+        elif components == ("dspine2",):
+            if not dspine2.is_dspine2(base.config):
+                raise ValueError("--components dspine2 converts a Qwen4DSpine2DraftModel checkpoint (--model)")
+            model = dspine2.build_model(base)
         elif is_mistral5:
             model = mistral5.build_model(base, components=components,
                                          packed_mtp=bool(mtp_forms and mtp_forms["experts"] == mistral5.MTP_MXFP4),

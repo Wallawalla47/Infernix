@@ -263,8 +263,9 @@ void plan_device_memory(EnginePlan& plan, const EngineOptions& options,
 // storage's per-row flags do not follow.
 const char* dflash2_tree_obstacle(const EngineOptions& options) {
     if (options.purpose != EnginePurpose::Generation) { return "causal scoring runs no speculation"; }
-    if (options.speculative.backend != SpeculativeBackend::DFlash2) {
-        return "trees verify DFlash2's drafts only (--spec dflash2); MTP's drafts and plain decoding verify chains";
+    if (options.speculative.backend != SpeculativeBackend::DFlash2 && options.speculative.backend != SpeculativeBackend::DSpine) {
+        return "trees verify DFlash2's and DSpine2's drafts only (--spec dflash2, dspine); MTP's drafts and plain "
+               "decoding verify chains";
     }
     if (options.lossless) { return "the lossless route verifies no trees"; }
     if (!options.fast_paths) {
@@ -284,7 +285,16 @@ void validate(const EngineOptions& options, const std::string& label) {
     validate_fixed_kv_pool(options);
     if (options.speculative.backend == SpeculativeBackend::DFlash || options.speculative.ngram_archive_bytes != 0) {
         throw std::invalid_argument("Qwen4 speculates with its MTP drafter, a DFlash2 drafter (--spec dflash2: "
-                                    "the artifact's own, or --draft-model FILE) and n-gram copy proposals");
+                                    "the artifact's own, or --draft-model FILE), a DSpine2 drafter (--spec dspine "
+                                    "--draft-model FILE) and n-gram copy proposals");
+    }
+    if (options.speculative.backend == SpeculativeBackend::DSpine &&
+        (options.speculative.draft_tokens == 0 || options.speculative.draft_tokens > 7)) {
+        throw std::invalid_argument(label + " DSpine2 drafts 1-7 tokens per round (--draft-tokens)");
+    }
+    if (options.speculative.backend == SpeculativeBackend::DSpine &&
+        (options.kv_cache == KvCacheStorage::Vq2 || options.kv_cache == KvCacheStorage::Q4KeyVq2Value)) {
+        throw std::invalid_argument(label + " DSpine2 does not read the vector-quantized KV storages (--kv-dtype vq2, k4v2)");
     }
     // Verification widths up to 8 keep its dense routes column-invariant (design 11.3); its rounds
     // verify chains.
@@ -534,7 +544,9 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // A fixed draft length past that (no --spec-min-p cut shortens a chain) leaves no tree round room for a second
     // path: a table is refused and auto verifies chains.
     const char* const offloaded_obstacle =
-        !resident_experts && options.speculative.backend == SpeculativeBackend::DFlash2 &&
+        !resident_experts &&
+                (options.speculative.backend == SpeculativeBackend::DFlash2 ||
+                 options.speculative.backend == SpeculativeBackend::DSpine) &&
                 !options.speculative.draft_tokens_auto && options.speculative.draft_min_p.value_or(0.0F) <= 0.0F &&
                 options.speculative.draft_tokens > static_cast<std::uint32_t>(models::qwen4::kOffloadedTreeColumns / 2 - 1)
             ? "offloaded experts verify a tree round in at most 8 columns, so a second path fits only beside a chain of "
@@ -553,7 +565,8 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
                    "--draft-tree-nodes auto: " + label + " verifies chains here (" + why + ")");
         }
     }
-    const bool dflash2_trees = options.speculative.backend == SpeculativeBackend::DFlash2 &&
+    const bool dflash2_trees = (options.speculative.backend == SpeculativeBackend::DFlash2 ||
+                                options.speculative.backend == SpeculativeBackend::DSpine) &&
                                (options.speculative.draft_tree_auto || options.speculative.draft_tree_nodes[0] != 0);
     if (dflash2_trees) {
         const std::uint32_t paths = std::min<std::uint32_t>(options.speculative.draft_tree_paths,
@@ -645,7 +658,8 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     if (plan_only) {
         planned->architecture = plan.config().text.architecture_name;
         plan_readings(*planned, device.props.name, vram->query(), host_memory_snapshot(), options);
-        planned->vram.weights_bytes = plan.device_bytes() + plan.parent_q8_bytes() + plan.fitted_head_screen_bytes();
+        planned->vram.weights_bytes =
+            plan.device_bytes() + plan.parent_q8_bytes() + plan.fitted_head_screen_bytes() + plan.dspine2_table_bytes();
         planned->vram.planned_bytes = planned->vram.weights_bytes;
     }
     // --host-context-mib auto (the size unset, the default): the prefix cache's Host tier is sized after the experts
@@ -744,8 +758,10 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // infernix-serve --plan counted (about 445 MiB at 16,384 tokens, 136 at the default 4,096), --a8-activations ~14 KB.
     program_options.fast_paths                   = fast.forward();
     // The 16-bit experts' prompt class on BF16 tensor cores where every expert stays resident (the route computes every
-    // job on the GPU; ForwardFastPaths::expert_b16_prompt), on every route but the lossless one (its own Forward).
-    program_options.fast_paths.expert_b16_prompt = resident_experts && !options.lossless;
+    // job on the GPU; ForwardFastPaths::expert_b16_prompt), on the default route alone. The reproducible route keeps the
+    // exact limbs, the bits of offloaded experts: a start falls back to those when other programs hold the VRAM, which
+    // must not change a request's output. The lossless route runs its own Forward.
+    program_options.fast_paths.expert_b16_prompt = resident_experts && options.fast_paths;
     program_options.free_cache_resume            = fast.selected(FastPath::FreeCacheResume);
     program_options.preemption                   = fast.selected(FastPath::Preemption);
     program_options.prefill_groups               = fast.selected(FastPath::PrefillGroups);
@@ -795,7 +811,9 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     program_options.mtp_draft_tokens   = options.speculative.backend == SpeculativeBackend::Mtp
                                              ? options.speculative.draft_tokens
                                              : 0U;
-    program_options.dflash2_draft_tokens = options.speculative.backend == SpeculativeBackend::DFlash2
+    // DSpine2 runs in the DFlash2 rounds (models/qwen4/config.h dspine2_round_config).
+    program_options.dflash2_draft_tokens = options.speculative.backend == SpeculativeBackend::DFlash2 ||
+                                                   options.speculative.backend == SpeculativeBackend::DSpine
                                                ? options.speculative.draft_tokens
                                                : 0U;
     // DFlash2 trees (validate): the first --draft-tree-nodes entry, one-row rounds' trees; auto the most the option
@@ -877,7 +895,9 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     const std::uint64_t parent_q8 = plan.parent_q8_bytes();
     // The LM head's screen the Parameters fit at load (178.8 MB on Flash-Next Dense8), beside the weights.
     const std::uint64_t fitted_screen = plan.fitted_head_screen_bytes();
-    const std::uint64_t dense         = plan.device_bytes() + parent_q8 + fitted_screen;
+    // The DSpine2 drafter's tables of the head and embedding (591 MB on Qwen4-35B-A3B), beside the weights.
+    const std::uint64_t dspine2_tables = plan.dspine2_table_bytes();
+    const std::uint64_t dense          = plan.device_bytes() + parent_q8 + fitted_screen + dspine2_tables;
     // --ablate: the sidecar's direction; --lora: the adapter's FP32 factors; --loop-adapter: the loop's FP32 operands; all
     // beside the dense weights (the Parameters allocate them before the frames).
     const std::uint64_t adapter = (plan.ablate() != nullptr ? plan.ablate()->device_bytes() : 0) +
@@ -889,6 +909,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     std::vector<std::uint64_t> beside = plan.device_allocations();
     beside.push_back(parent_q8);
     if (fitted_screen != 0) { beside.push_back(fitted_screen); }
+    if (dspine2_tables != 0) { beside.push_back(dspine2_tables); }
     if (plan.ablate() != nullptr) { beside.push_back(plan.ablate()->device_bytes()); }
     if (plan.lora() != nullptr) { beside.push_back(plan.lora()->device_bytes()); }
     if (const auto* loop = plan.loop()) {
@@ -1624,7 +1645,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         if (instance->model->config().text.moe.a16_decode) { signature += ";decode_experts=a16"; }
         // The 16-bit experts' prompt arithmetic (Qwen4-35B-A3B NVFP4: two A4 terms under --a8-activations, Dense8's
         // default, expert-a4-residual-3's three under --a16-activations and by default on the bit-exact artifact, the
-        // BF16 prompt route under --reproducible or without expert-a4-residual-3; its FP8
+        // BF16 prompt route without expert-a4-residual-3, the exact limbs under --reproducible; its FP8
         // import's block-FP8 experts on expert-fp8-pair's two MXFP8 terms by default, one under --a8-activations, the
         // exact limbs under --reproducible; elsewhere --a8-activations' 8-bit tiles; W4A4 under
         // --expert-a4-activations, MoeConfig::a4_prompts): prompt-computed state differs between them.

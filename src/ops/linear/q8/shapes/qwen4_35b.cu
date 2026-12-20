@@ -82,6 +82,26 @@ Q8Launch select_q8_n2048_k2048(std::int32_t tokens) {
     return launch_q8_a16_mma_r32_t128;
 }
 
+// The DSpine2 drafter's bridge (six sender columns a lane, 6 to 48): its core head [8,192, 2,048] and core embedding
+// [2,048, 8,192], 17.8 MB each, which the runtime-shape SIMT pair streamed at ~0.9 TB/s (19-21 us at 6 columns, nsys
+// in the proposal graph, 2026-12-18). To 8 columns the [9,856, 2,048] copy's sliced-K schedule (8 K warps), to 16
+// R16T16W8S2, then the runtime-shape tiles.
+Q8Launch select_q8_n8192_k2048(std::int32_t tokens) {
+    if (tokens <= 8) return launch_q8_a16_sliced<Q8N8192K2048, 8, Q8SlicedKDefault<8, 8>>;
+    if (tokens <= 16) return launch_q8_a16_sliced_r16_t16_w8_s2;
+    if (tokens <= 64) return launch_q8_a16_mma_r32_t64;
+    if (tokens <= 96) return launch_q8_a16_mma_r32_t96;
+    return launch_q8_a16_mma_r32_t128;
+}
+
+Q8Launch select_q8_n2048_k8192(std::int32_t tokens) {
+    if (tokens <= 8) return launch_q8_a16_sliced<Q8N2048K8192, 8, Q8SlicedKDefault<8, 8>>;
+    if (tokens <= 16) return launch_q8_a16_sliced_r16_t16_w8_s2;
+    if (tokens <= 64) return launch_q8_a16_mma_r32_t64;
+    if (tokens <= 96) return launch_q8_a16_mma_r32_t96;
+    return launch_q8_a16_mma_r32_t128;
+}
+
 // The QSA parent's Q8 copy [9,856, 2,048] that Dense8's --a8-activations decode and verification calls read (its
 // prompt calls take linear_qsa_group's int8 route): the GDN input projection's sliced-K schedule (8 K warps) to 8
 // columns, R16T16W8S2 to 16; a column's bits are the same at 1-16 columns. Against the BF16 parent's skinny GEMV

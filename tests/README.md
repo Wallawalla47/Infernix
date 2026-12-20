@@ -446,7 +446,8 @@ request's rounds met the n-gram gate, which a table held in RAM never closes.
 scoring, `--a8-activations`, the packed BF16 KV cache, a chat prompt's pair call, `--reproducible`, every other KV
 storage, a 48K prompt's 32,768-column MoE group, and a walk whose chunks a structural tap cuts below the prefill
 chunk), `infernix_qwen4_wide_plan_dflash2_real_test` (DFlash2, with `INFERNIX_QWEN4_DFLASH2` naming the
-drafter; skipped without it) and
+drafter; skipped without it), `infernix_qwen4_wide_plan_dspine2_real_test` (DSpine2 on Qwen4-35B-A3B's FP8 artifact, the
+one that keeps its experts in RAM, with `INFERNIX_QWEN4_DSPINE2` naming the drafter; skipped without it) and
 `infernix_qwen4_wide_plan_a4_real_test` (the expert-A4 routes, which only FP4-Local's W4A16 banks take)
 record every prefill call that runs in the wide workspace lent from the expert frames
 (`testing::record_wide_scopes`) and print its arena, the forward's plan for it (`Forward::plan_run` and its
@@ -596,6 +597,11 @@ Engine that captures each CUDA graph at its first use and one that captures the 
 reproducible route the ids must be equal; on both routes no graph may be captured after the startup capture. It
 prints each Engine's construction time and free VRAM. It reads `INFERNIX_QWEN4_ARTIFACT`, `INFERNIX_QWEN4_NGRAM`,
 `INFERNIX_QWEN4_DFLASH2` (dflash2 skips without it) and `INFERNIX_QWEN4_KV`.
+
+`infernix_qwen4_expert_placement_real_test` runs the reproducible route on an NVFP4 Qwen4-35B-A3B artifact with its routed
+experts in VRAM and then in RAM (`INFERNIX_EXPERT_RAM_MIB`, default 18,600): 256 log-probabilities after prompts of 40 to
+9,000 tokens must be equal bit for bit, and two chat prompts' greedy ids equal, alone and together. It skips where the
+experts do not stay in VRAM (Flash-Next, FP8, or a card other programs fill) and drafts with `INFERNIX_QWEN4_DFLASH2`.
 
 `infernix_qwen4_fork_route_real_test` (argument `mtp`; `dflash2` in
 `infernix_qwen4_fork_route_dflash2_real_test`) starts an Engine per drafter with seven drafts and

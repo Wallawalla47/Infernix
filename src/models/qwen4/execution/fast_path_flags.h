@@ -6,13 +6,14 @@
 namespace infernix::models::qwen4::execution {
 
 // The fast paths the Forward runs (models/qwen4/program/fast_paths.h selects them): each field
-// is false or Exact on the reproducible route (--reproducible), but expert_b16_prompt, the prompt class's arithmetic.
+// is false or Exact on the reproducible route (--reproducible).
 struct ForwardFastPaths {
-    // Not a fast path, the 16-bit experts' prompt class (qwen4_35b_a3b-design.md §9.4; every route, the reproducible
-    // one included): a Program whose routed experts stay resident (no CPU-served or fetched miss) runs a prefill call's
+    // Not a fast path with a name, the 16-bit experts' prompt class on the default route (qwen4_35b_a3b-design.md §9.4):
+    // a Program whose routed experts stay resident (no CPU-served or fetched miss) runs a prefill call's
     // NVFP4 W4A16 experts at a geometry the BF16 prompt route is built for (ops::offloaded_moe::b16_shape) on that
     // route (ops::offloaded_moe::WideA16::kBf16), every job of the call, unless expert_a4_terms or a8_experts_wide take
-    // the call. Decode and verification keep the exact route. The Engine sets it (resident banks).
+    // the call. Decode and verification keep the exact route. The Engine sets it (resident banks, the default route):
+    // an offloaded bank's prompts take the exact limbs, and the reproducible route must not depend on the placement.
     bool expert_b16_prompt = false;
     // The dense projections' fast-route flags of every call: q8-sliced-k (GDN q/k/v/z, GDN and QSA output),
     // fp8-a8-pair or fp8-a8-pair-block32 (recipe C's FP8 rows) and --a8-activations' GgmlA8 (a GGUF import's

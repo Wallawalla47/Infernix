@@ -1,0 +1,9 @@
+{
+  "_comment": "Infernix does not read this file. It lets the Hugging Face Hub count downloads of this repository, which it does through requests for config.json. Pass the .infernix file to infernix-serve with --draft-model, beside a Qwen4-35B-A3B artifact.",
+  "format": "infernix-v3",
+  "engine": "https://github.com/Wallawalla47/Infernix",
+  "artifact": "Qwen4-35B-A3B-DSpine2-NVFP4-Infernix.infernix",
+  "kind": "companion",
+  "component": "dspine2",
+  "target": "Qwen4MoeForCausalLM (Qwen4-35B-A3B)"
+}

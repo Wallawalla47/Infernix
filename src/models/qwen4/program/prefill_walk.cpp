@@ -952,7 +952,7 @@ PrefillProgress ProgramImpl::pair_step(Lane& lane, std::uint32_t index, Clock::t
     }
     lane.next_call += 2;
     lane.state_tokens = static_cast<std::uint32_t>(begin + T);
-    if (dflash2_) { lane.dflash_frontier = lane.state_tokens; }
+    if (dflash2_) { context_advanced(lane, static_cast<std::uint32_t>(T)); }
     if (!prefilling_besides(index)) {
         return_stream_lease();
         return_wide_work();

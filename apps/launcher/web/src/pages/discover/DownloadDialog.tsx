@@ -22,7 +22,7 @@ import { api, errorMessage } from "@/lib/api";
 import type { CatalogEntry, DownloadRequest, Library, RepoFile, RepoFileRole, RepoListing } from "@/lib/api-types";
 import { NGRAM_FORMAT_LABELS, formatBytes } from "@/lib/format";
 import { useDebounced, useSettings } from "@/lib/hooks";
-import { adapterFolderName, hasDrafterFor, hasNgramVolumeFor } from "@/lib/library";
+import { adapterFolderName, hasDrafterFor, hasNgramVolumeFor, preselectsDrafter } from "@/lib/library";
 import { baseName, cleanPath, cn, dirName, joinPath, pathInside, sum } from "@/lib/utils";
 
 const ROLE_LABEL: Record<RepoFileRole, string> = {
@@ -132,7 +132,7 @@ export function DownloadDialog({
     retry: 0,
   });
 
-  const drafterRepo = entry?.drafter_repo ?? null;
+  const drafterRepo = entry?.drafter?.repo ?? null;
   const drafterListing = useQuery<RepoListing>({
     queryKey: ["repo", (drafterRepo ?? "").toLowerCase()],
     queryFn: () => api.repoFiles(drafterRepo ?? ""),
@@ -150,7 +150,7 @@ export function DownloadDialog({
     setDest(settings?.download_dir ?? "");
     setSubfolder(true);
     if (entry) {
-      setWithDrafter(entry.drafter_repo !== null && !hasDrafterFor(entry, library));
+      setWithDrafter(preselectsDrafter(entry, library));
       const recommended = entry.ngram_options.find((option) => option.recommended) ?? entry.ngram_options[0];
       setNgram(recommended && !hasNgramVolumeFor(entry, library) ? optionKey(recommended.repo, recommended.file) : NONE);
     } else {
@@ -427,7 +427,7 @@ export function DownloadDialog({
             <div>
               <div className="text-sm font-medium">N-gram volume</div>
               <div className="text-xs text-muted-foreground">
-                Flash-Next needs one on a fast drive (NVMe); any table runs any conversion.
+                The model needs one on a fast drive (NVMe); any table listed runs it.
                 {entry && hasNgramVolumeFor(entry, library) ? " You already have one in your folders." : ""}
               </div>
             </div>
@@ -468,14 +468,18 @@ export function DownloadDialog({
           </div>
         ) : null}
 
-        {drafterRepo ? (
+        {entry?.drafter ? (
           <label className="flex cursor-pointer items-center gap-3 rounded-lg border px-3 py-2.5">
             <Checkbox checked={withDrafter} onCheckedChange={(checked) => setWithDrafter(checked === true)} />
             <span className="min-w-0 flex-1">
-              <span className="block text-sm font-medium">Also download the DFlash2 drafter</span>
+              <span className="block text-sm font-medium">Also download the {entry.drafter.name} drafter</span>
               <span className="block truncate text-xs text-muted-foreground">
                 {drafterRepo}
-                {entry && hasDrafterFor(entry, library) ? " · you already have a compatible drafter" : " · 8-11 % faster decode than MTP"}
+                {hasDrafterFor(entry, library) ? " · you already have a compatible drafter" : ""}
+              </span>
+              <span className="block text-xs text-muted-foreground">
+                {entry.drafter.note}
+                {entry.drafter.optional ? ". To use it, choose it on the model's Configure page." : ""}
               </span>
             </span>
             <span className="text-xs tabular-nums">

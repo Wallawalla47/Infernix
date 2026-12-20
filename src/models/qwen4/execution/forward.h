@@ -252,6 +252,10 @@ struct ForwardBatch {
     // for the call's last n columns, the stream mean of each tapped layer's completed residual
     // (tap i at rows [i * H, (i + 1) * H)). n <= T.
     Tensor draft_features;
+    // When set (BF16 [index heads * index head dim, n, layers]): the prepared index queries (normalized and rotated, as
+    // qsa_select reads them) of the call's last n columns, attention layer (compact index) l into slice l. n <= T.
+    // A DSpine2 drafter's (docs/maintainer/dspine2.md) land in its feature rows instead (draft_features, MixerCapture).
+    Tensor index_queries;
     const MtpChunk* mtp_chunk = nullptr;   // when set: the chunk's MTP cells (one sequence)
     // Prefix-cache copies of the call's lane in flight (a restore into it, a copy-out of it): each
     // empty or one event per decoder layer, then one for the MTP block. Layer l waits for entry l
@@ -449,7 +453,9 @@ public:
     // call of more than 128 columns leaves the 8-bit routes (--a8-activations). The exact wide routes (W4A16, GGUF
     // and block-FP8 integer tiles) give the narrow kernels' bits.
     [[nodiscard]] bool trimmed_routes(const MoeParameters& p, std::int32_t columns) const;
-    void finish(const ForwardBatch& batch, Tensor& residual, Tensor* logits);
+    // `capture` (a DSpine2 drafter's features, as a layer walk's chunk captures its mixer inputs): the final mixer
+    // outputs of the logit columns it holds (the chunk's trailing columns) land in its final-hidden rows.
+    void finish(const ForwardBatch& batch, Tensor& residual, Tensor* logits, const MixerCapture* capture = nullptr);
     // A pair call (design §19.3.1, the zero-split tap): two consecutive chunks of one lane, `head` then
     // `tail`, as one call whose prefix tap between them costs no second pass. Per layer the mixers run
     // chunk by chunk, each on its own columns as its chunk-major call runs it (so the layer's KV, GDN, PLE
@@ -706,7 +712,7 @@ private:
     [[nodiscard]] ops::DirectionCut ablate_cut(std::uint32_t layer, AblateParameters::Lane lane,
                                                const ForwardBatch* batch) const;
     template <class A> void finish_impl(A& a, const ForwardBatch* batch, const FinishShape& shape, Tensor& residual,
-                                        Tensor* logits);
+                                        Tensor* logits, const MixerCapture* capture = nullptr);
     template <class A> void ple_impl(A& a, const PleParameters& p, Tensor& residual, const ForwardBatch* batch,
                                      const CallShape& shape);
     template <class A> Tensor ple_embedding_impl(A& a, const PleParameters& p, const ForwardBatch* batch,
@@ -723,8 +729,15 @@ private:
                                               Tensor& inject, Tensor& residual, const ForwardBatch* batch, Tensor* into);
     template <class A> Tensor mix_mixer_input_impl(A& a, const BlockParameters& block, Tensor& residual, Tensor& inject,
                                                    Tensor& x_a8);
+    // `capture`: where the call's columns' features land (a DSpine2 drafter's index queries are its rows).
     template <class A> Tensor mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch, const CallShape& shape,
-                                         const Tensor& xa, const Tensor* xa_a8);
+                                         const Tensor& xa, const Tensor* xa_a8, const MixerCapture* capture = nullptr);
+    // A DSpine2 drafter's rows [row, row + rows) of the feature columns `capture` holds of a chunk of T columns whose
+    // last `tail` columns the source holds (tail = T: every column): the destination view (empty where none) and the
+    // first source column it takes.
+    [[nodiscard]] std::pair<Tensor, std::int32_t> dspine2_rows(const MixerCapture& capture, std::int32_t T,
+                                                               std::int32_t tail, std::int32_t row,
+                                                               std::int32_t rows) const;
     template <class A> Tensor gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uint32_t index,
                                        const ForwardBatch* batch, const CallShape& shape, const Tensor* x_a8);
     struct AttentionCall;
@@ -811,6 +824,10 @@ private:
         const Tensor& table_rows;
         std::int32_t batch = 0, width = 0;
         std::int32_t context_bound = 0; // ForwardBatch::context_bound
+        // BF16 view [index rows, n] at its nb[1] pitch (or empty): the prepared index queries of the call's columns
+        // [index_query_column, index_query_column + n).
+        Tensor index_query_out;
+        std::int32_t index_query_column = 0;
     };
     // moe_impl: `route_columns` >= 0: a layer walk's grouped call, whose route log keeps its last that many
     // columns. With inject and residual, the output is injected into the residual streams (and not
@@ -843,6 +860,12 @@ private:
     ops::PreparedRope rope_; // the text rotation (YaRN-scaled when the factor is above 1)
     std::vector<std::uint32_t> draft_taps_; // the DFlash2 drafter's target layers (empty without it)
     DFlash2Tap draft_tap_ = DFlash2Tap::StreamMean; // what each target layer gives
+    // A DSpine2 drafter (config().dspine2): its features hold the taps, then the final hidden and the index queries
+    // (ops::kDSpine2FeatureRows); feature_rows_ is the feature column's height either way.
+    bool dspine2_                = false;
+    std::int32_t feature_rows_   = 0;
+    std::uint32_t dspine2_index_first_ = 0; // the compact index of the first attention layer it reads (layer 23)
+    void bind_draft_taps(); // the bound drafter's taps (DFlash2 or DSpine2) and feature height
     // INFERNIX_TMP_ACTIVATION_SCAN (activation_scan.h): null when off; the layer mixer() last entered.
     std::unique_ptr<ActivationScan> scan_;
     std::uint32_t scan_layer_ = 0;

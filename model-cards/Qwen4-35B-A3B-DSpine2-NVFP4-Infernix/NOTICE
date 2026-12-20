@@ -1,0 +1,25 @@
+Qwen4-35B-A3B-DSpine2-NVFP4-Infernix
+A conversion of tencent/Qwen4-35B-A3B-DSpine2-b8 for Infernix, by Wallawalla47.
+
+The model is Qwen4-35B-A3B-DSpine2-b8 (https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8,
+revision 52c91fbb36fb9e9e6de6300869b931fd9b18c97e), a DSpine2 draft model by Tencent for
+Qwen/Qwen4-35B-A3B, Copyright (C) 2026 Tencent, licensed under the Apache License, Version 2.0 (see LICENSE).
+
+------------------------------------------------------------------------------
+Changes made in this conversion (Apache License 2.0, Section 4(b)):
+
+  - The checkpoint was converted into the Infernix v3 companion artifact
+    Qwen4-35B-A3B-DSpine2-NVFP4-Infernix.infernix (one file) with the qwen4_35b_a3b_dspine2_nvfp4
+    recipe of Infernix's tools.convert.
+  - The gates and scales Tencent's loader multiplies into the projections at load are multiplied in here (each
+    product formed in FP64 and rounded to BF16 once), and projections that read the same input are joined into one
+    matrix, before quantization. The convolution input projections of the two in-block Gated DeltaNet layers gain
+    64 zero rows.
+  - 46 weight matrices (550.8 million of the 623.4 million stored values) are re-quantized to NVFP4 (4-bit, FP8
+    scales per 16 weights chosen for the least squared error), and 58 smaller ones to q8_g32_fp16 (8-bit integer
+    codes with an FP16 absmax scale per group of 32).
+  - Every other tensor (norms, convolution base kernels, scales and biases) is stored in BF16 or FP32 without
+    quantization, and the token tables keep their integer ids. The cluster centroids, which the model does not
+    read at inference, are left out.
+  - The artifact holds no tokenizer, embedding or output head of its own: it reads the main artifact's.
+  - README.md, config.json (metadata only) and the conversion report added.

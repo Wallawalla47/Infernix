@@ -26,6 +26,8 @@ enum SamplePurpose : std::int32_t {
     kSamplePurposeSpeculativeBlockAccept = 7,
     // A DSpine drafter's sampled proposal (ops::dspine_path), keyed by the drafted position.
     kSamplePurposeDSpineProposal = 8,
+    // A DSpine2 drafter's sampled proposal (ops::dspine2_pick), keyed by the anchor position plus the step.
+    kSamplePurposeDSpine2Proposal = 9,
 };
 
 // Borrowed round operand. Positions are contiguous packed vocabulary masks; null disables it.

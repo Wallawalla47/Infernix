@@ -25,7 +25,7 @@ feature's status (§16).
 | Residual | 4 hyper-connection streams of 2,048 (rank 256); per-layer n-gram embeddings (PLE) |
 | Hidden size, vocabulary | 2,048; 248,320 |
 | Context | 1,048,576 tokens natively (`max_position_embeddings`, plain RoPE: no YaRN factor needed), as far as the KV cache holds them |
-| Drafters | MTP (bundled); RadixArk's DFlash2 (5 causal layers, blocks of 8: up to 7 drafts a round), bundled |
+| Drafters | MTP (bundled); RadixArk's DFlash2 (5 causal layers, blocks of 8: up to 7 drafts a round), bundled; Tencent's DSpine2 from its own artifact (`--draft-model`, [below](#tencents-dspine2-drafter)) |
 | Input | text, images and video |
 | License | Apache 2.0 |
 
@@ -419,6 +419,39 @@ copy-heavy prompts and prose continuations (2026-12-08, one greedy request) no t
 verified 4 trees in about 900 rounds, decode 0.35 % slower on the copies with the chain's text, and 5.2 % slower on
 prose, whose greedy text differed from the chain's in 3 of 8 segments, which accepted fewer drafts.
 
+### Tencent's DSpine2 drafter
+
+[tencent/Qwen4-35B-A3B-DSpine2-b8](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8) drafts blocks of seven
+tokens from the target's own state (its attention K/V at the positions its indexer selects and two Gated DeltaNet
+states) through five layers, a bridge of candidate clusters and a causal tail corrector
+([DSpine2](maintainer/dspine2.md)). It runs from its own artifact, published as
+[Qwen4-35B-A3B-DSpine2-NVFP4-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix)
+(389 MB; the launcher's **Discover** page lists it) and converted with
+`tools.convert --components dspine2 --recipe qwen4_35b_a3b_dspine2_nvfp4`, the smallest of the four recipes and as fast as
+any:
+
+```bash
+infernix-serve Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix --ngram-volume Qwen4-35B-A3B-NVFP4-Infernix.ngram \
+  --max-context auto --kv-dtype int8 --spec dspine --draft-tokens auto \
+  --draft-model Qwen4-35B-A3B-DSpine2-NVFP4-Infernix.infernix
+```
+
+`--spec auto` takes it too when `--draft-model` names it; without `--draft-model` the bundled DFlash2 drafter runs as
+before. Everything DFlash2 runs works with it: the calibrated draft length, rounds of two and three requests (rounds
+of four or more decode plain, measured faster), block verification, `--draft-tree-nodes`, `--lm-head-draft`, n-gram copies, FP16
+GDN states and every KV storage but `vq2` and `k4v2`, which it refuses. It takes about 575 MB of VRAM beside its
+weights for tables derived from the head and embedding.
+
+It is an option for long agent contexts, not the default drafter. On Dense8 with INT8 KV (RTX 5090, short prompts) it decoded about 12 % slower than
+DFlash2 greedy at one request (536 tok/s on 2026-12-20 against DFlash2's 607 the day before) and 12-23 % slower at two to
+four: a whole proposal costs 1.22 ms against 0.45, so with `--draft-tokens auto` it stops early where more drafts would
+not pay. It beats decoding without a drafter at one and two requests, is level at three, and from four on decodes plain.
+After long prompts it decoded 464 and 678 tok/s against DFlash2's 470 and 590 (prompts of 8,233 and 10,640 tokens). On
+the sampled agentic replay (2026-12-20, prompts of 25K-125K tokens at `--max-context 262144`, two lanes) it decoded 9.1 %
+faster one request at a time and 0.8 % faster at the replay's own batching, and it left 3.5 % less KV
+([measurements](maintainer/dspine2.md#speed-against-dflash2)). On the FP8 artifact, whose experts are in RAM, it was 6-14 %
+slower on short prompts at one to four requests, and 7 % and 14 % faster after those two long prompts.
+
 ## Routes and precision
 
 - The default route runs the four request-coupling paths Qwen3.8-Flash-Next runs: two-row drafting rounds with
@@ -497,8 +530,8 @@ prose, whose greedy text differed from the chain's in 3 of 8 segments, which acc
   for every value within 2^8 of its group's largest) and each group's exact integer sum times its weight scale added in
   FP32, instead of BF16 MMA over weights rounded to BF16. More precise than the route it replaces (RMS error against
   FP64 sums 0.58-0.92x) and prompts 2.4-3.6 % faster (two windows, INT8 KV, 2026-12-05); every prompt call of those projections takes it whatever its
-  width, so a prompt's bits do not depend on where its calls start. The 16-bit prompt experts (`--reproducible`, and
-  `--a16-activations` with `--no-fast-path expert-a4-residual-3`; the bit-exact artifact's default from 2026-12-05 until
+  width, so a prompt's bits do not depend on where its calls start. The 16-bit prompt experts (`--a16-activations` with
+  `--no-fast-path expert-a4-residual-3`; `--reproducible` from 2026-12-05 to 2026-12-20; the bit-exact artifact's default from 2026-12-05 until
   the three A4 terms below; the FP8 artifact's
   block-FP8 experts take `expert-fp8-pair`, below) run every expert of a prompt call on BF16 tensor cores with FP32
   sums, one arithmetic at every width, so a prompt token's bits depend on neither the chunk width nor the other tokens
@@ -507,8 +540,8 @@ prose, whose greedy text differed from the chain's in 3 of 8 segments, which acc
   2026-12-12 and with `--a16-activations` since, its default taking `--a8-activations`' routes below; by the owner's
   rule: about the 16-bit route's quality and faster than the fastest 16-bit route): x and h as three NVFP4 terms each,
   each term holding what the ones before it left, on the FP4 tensor cores. Experts with at most 8 of a call's columns
-  keep 16 bits, so an expert's arithmetic follows its column count (a request-coupling path; `--reproducible` keeps the
-  16-bit prompt experts, as `--no-fast-path expert-a4-residual-3` does where the path runs: on Dense8 beside
+  keep 16 bits, so an expert's arithmetic follows its column count (a request-coupling path; `--reproducible` runs the
+  exact 16-bit sums in prompts too, and `--no-fast-path expert-a4-residual-3` the 16-bit prompt experts where the path runs: on Dense8 beside
   `--a16-activations`, since alone it is refused there, where the default runs two terms). Against the bit-exact artifact's lossless route (4,096-token windows, stride 3,072, 112,641
   positions, INT8 KV), on Dense8 it reads KL 0.019360 and top-1 agreement 94.28 % against the 16-bit route's 0.019344
   and 94.31 % (KL 0.0115 from Dense8's 16-bit route), on the bit-exact artifact 0.018876 and 94.45 % against 0.018633
@@ -580,11 +613,14 @@ prose, whose greedy text differed from the chain's in 3 of 8 segments, which acc
   artifacts.
 - `--reproducible` turns these paths off: a request's output then never depends on the other requests (decoding beside
   others included). A conversation then resumes from the prefix cache only at multiples of the 4,096-token prefill
-  chunk.
+  chunk. Its prompt experts run the exact 16-bit sums of decode (since 2026-12-20; BF16 tensor cores from 2026-12-05
+  until then), in VRAM and in RAM alike: a start falls back to experts in RAM when other programs hold the VRAM, and
+  before that change the fallback gave a request other text. Its prompts are 19-20 % slower for it
+  (Dense8, 4,096 and 16,384 tokens; [measurement](maintainer/model-quality.md#68-exact-route-numerics-changes)).
 - `--lossless` computes every operation correctly rounded (text, `--kv-dtype bf16`, no speculation).
 - Quality against the bit-exact artifact's lossless route (the perplexity corpus's quick set, 261,161 scored tokens,
   4,096-token windows; 2026-12-04, before `expert-a4-residual`: the default rows ran 16-bit prompt experts, as
-  `--reproducible` did before its BF16 prompt experts of 2026-12-05; the three A4 terms of 2026-12-06, both NVFP4
+  `--reproducible` did before 2026-12-05 and does again since 2026-12-20; the three A4 terms of 2026-12-06, both NVFP4
   artifacts' defaults then and `--a16-activations` on Dense8 since 2026-12-12, are compared on other windows above):
 
   | Artifact and route | Perplexity | KL divergence | Top-1 agreement |

@@ -15,6 +15,7 @@
 #include "core/dtype.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstring>
 #include <stdexcept>
 
@@ -39,11 +40,27 @@ void ProgramImpl::allocate_dflash2(std::int32_t lanes, std::uint64_t& allocated)
 void ProgramImpl::create_dflash2_drafter() {
     std::vector<CyclicKVCacheLayerView> ring;
     for (std::uint32_t l = 0; l < dflash_ring_->layer_count(); ++l) { ring.push_back(dflash_ring_->layer_view(l)); }
+    drafter_ = std::make_unique<RoundDrafter>();
+    auto* error = static_cast<std::uint32_t*>(device_error_.data());
+    if (plan_.dspine2) {
+        // DSpine2 reads the target's own state at its frontier: its paged K/V and its GDN states, a lane's slot. Its
+        // hops' branches run on the shared expert's stream, idle between Forward calls.
+        execution::DSpine2SideStream side;
+        if (overlap_.shared_stream != nullptr) {
+            for (auto& event : overlap_.dspine2_events) {
+                if (event == nullptr) { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
+            }
+            side = {overlap_.shared_stream, overlap_.dspine2_events};
+        }
+        drafter_->dspine2 = std::make_unique<execution::DSpine2>(parameters_, *parameters_.model.config().dspine2,
+                                                                 device_, *work_, ring.front(), dspine2_kv_, *gdn_,
+                                                                 options_.max_context, error, side);
+        return;
+    }
     // --lm-head-draft binds the proposal head; the drafts then read it instead of the text head.
     const ProposalHead head = parameters_.draft_head.rows ? ProposalHead::Optimized : ProposalHead::Full;
-    drafter_ = std::make_unique<execution::DFlash2>(parameters_, *parameters_.model.config().dflash2, head, device_,
-                                                    *work_, std::move(ring), options_.max_context,
-                                                    static_cast<std::uint32_t*>(device_error_.data()));
+    drafter_->dflash2 = std::make_unique<execution::DFlash2>(parameters_, *parameters_.model.config().dflash2, head,
+                                                             device_, *work_, std::move(ring), options_.max_context, error);
 }
 
 std::int32_t ProgramImpl::proposal_drafts(std::int32_t batch) const noexcept {
@@ -72,8 +89,11 @@ execution::DFlash2ProposalCall ProgramImpl::dflash2_proposal_call(std::int32_t b
     // place of the workspace; the other graphs are unchanged).
     if (batch == 1 && plan_.neural_tree_paths != 0) {
         call.lattice_scores    = Tensor(dflash_device(dflash_io_.lattice_scores), DType::FP32, {C, K, 1});
-        call.lattice_projected = Tensor(dflash_device(dflash_io_.lattice_projected), DType::BF16,
-                                        {dim(plan_.dflash2_config->selector_rank), K, 1});
+        // DSpine2 has no selector projection (its trees rank by the kept scores alone).
+        if (plan_.dflash2_config->selector_rank != 0) {
+            call.lattice_projected = Tensor(dflash_device(dflash_io_.lattice_projected), DType::BF16,
+                                            {dim(plan_.dflash2_config->selector_rank), K, 1});
+        }
     }
     return call;
 }
@@ -103,8 +123,10 @@ runtime::speculative::NgramTree ProgramImpl::dflash2_tree(std::uint32_t index, s
     const execution::DFlash2TreeCall call{
         .candidates        = Tensor(dflash_device(dflash_io_.candidates), DType::I32, {C, D, 1}),
         .scores            = Tensor(dflash_device(dflash_io_.lattice_scores), DType::FP32, {C, D, 1}),
-        .projected         = Tensor(dflash_device(dflash_io_.lattice_projected), DType::BF16,
-                                    {dim(plan_.dflash2_config->selector_rank), D, 1}),
+        .projected         = plan_.dflash2_config->selector_rank != 0
+                                     ? Tensor(dflash_device(dflash_io_.lattice_projected), DType::BF16,
+                                              {dim(plan_.dflash2_config->selector_rank), D, 1})
+                                     : Tensor{},
         .anchors           = Tensor(dflash_device(dflash_io_.anchors), DType::I32, {1}),
         .frontiers         = Tensor(dflash_device(dflash_io_.frontiers), DType::I32, {1}),
         .current_extents   = Tensor(tree_word(io.current), DType::I32, {1}),
@@ -115,7 +137,9 @@ runtime::speculative::NgramTree ProgramImpl::dflash2_tree(std::uint32_t index, s
         .proposal_q        = Tensor(tree_word(io.q), DType::FP32, {C, N - 1, 1}),
         .tree_rows         = Tensor(tree_word(io.row), DType::I32, {ops::kSpeculativeTreeRowWords, 1}),
         .tree_masks        = Tensor(tree_word(io.masks), DType::I32, {N, 1}),
-        .valid_columns     = Tensor(tree_word(io.valid), DType::I32, {1})};
+        .valid_columns     = Tensor(tree_word(io.valid), DType::I32, {1}),
+        .laws              = Tensor(dflash_device(dflash_io_.q), DType::FP32, {C, D, 1}),
+        .chain             = Tensor(dflash_device(dflash_io_.drafts), DType::I32, {D, 1})};
     drafter_->build_tree(call);
     CUDA_CHECK(cudaMemcpyAsync(host_words + io.drafts, tree_word(io.drafts), 4ULL * static_cast<std::size_t>(N - 1),
                                cudaMemcpyDeviceToHost, s));
@@ -140,6 +164,35 @@ runtime::speculative::NgramTree ProgramImpl::dflash2_tree(std::uint32_t index, s
     return tree;
 }
 
+std::span<const std::int32_t> ProgramImpl::tail_gates(std::int32_t batch) const noexcept {
+    if (!plan_.dspine2 || batch != 1 || !options_.auto_draft_length) { return {}; }
+    return kTailGates;
+}
+
+void ProgramImpl::run_proposal(std::int32_t batch) {
+    const execution::DFlash2ProposalCall call = dflash2_proposal_call(batch);
+    DecodeGraph& graph                        = dflash_propose_graphs_[static_cast<std::size_t>(batch - 1)];
+    const std::span<const std::int32_t> gates = tail_gates(batch);
+    if (gates.empty()) {
+        replay(graph, [&] { drafter_->propose(call); });
+        return;
+    }
+    const std::int32_t K = call.width - 1, pieces = static_cast<std::int32_t>(gates.size()) + 1;
+    const auto begin = [&](std::int32_t j) { return j == 0 ? 0 : gates[static_cast<std::size_t>(j - 1)]; };
+    const auto end   = [&](std::int32_t j) { return j + 1 == pieces ? K : gates[static_cast<std::size_t>(j)]; };
+    auto* confidence = reinterpret_cast<float*>(dflash_device(dflash_io_.confidence));
+    const auto* gate = reinterpret_cast<const GraphGateDraftLength*>(dflash_device(dflash_io_.gate));
+    replay_gated(
+        graph, pieces,
+        [&](std::int32_t j) {
+            if (j == 0) { drafter_->dspine2->propose_block(call); }
+            for (std::int32_t step = begin(j); step < end(j); ++step) { drafter_->dspine2->propose_tail(step); }
+        },
+        [&](std::int32_t j, cudaGraphConditionalHandle next) {
+            launch_graph_gate_draft_length(confidence, end(j), K, gate, next, device_.stream);
+        });
+}
+
 void ProgramImpl::dflash2_propose(std::span<const std::uint32_t> lanes, const std::function<void()>& while_drafting) {
     const cudaStream_t s = device_.stream;
     const auto batch     = static_cast<std::int32_t>(lanes.size());
@@ -159,10 +212,21 @@ void ProgramImpl::dflash2_propose(std::span<const std::uint32_t> lanes, const st
         configs[b].mask                      = {};
         configs[b].nonfinite                 = nullptr; // a draft's selection never fails the request
     }
+    const bool gated = !tail_gates(batch).empty();
+    if (gated) {
+        GraphGateDraftLength gate{};
+        const auto& accept = lanes_[lanes[0]].dflash_calibration.accept;
+        for (std::size_t i = 0; i < accept.size(); ++i) { gate.accept[i] = static_cast<float>(accept[i]); }
+        gate.onward = kTailOnwardAcceptance;
+        gate.round  = static_cast<float>(1.0 + dflash_proposal_cost() - kDSpine2TailStepCost * K);
+        gate.step   = static_cast<float>(kDSpine2TailStepCost);
+        gate.column = static_cast<float>(dflash_draft_cost());
+        static_assert(sizeof(gate.accept) / sizeof(float) == runtime::speculative::DraftCalibration::kBins);
+        std::memcpy(dflash_host(dflash_io_.gate), &gate, sizeof(gate));
+    }
     upload_pinned(dflash_device_.p, dflash_host_.data(), 4ULL * dflash_io_.ids, s);
     upload_pinned(configs_.p, configs, sizeof(ops::SamplingConfig) * batch, s);
-    const execution::DFlash2ProposalCall call = dflash2_proposal_call(batch);
-    replay(dflash_propose_graphs_[static_cast<std::size_t>(batch - 1)], [&] { drafter_->propose(call); });
+    run_proposal(batch);
     // The drafts and their probabilities (adjacent regions) in one copy.
     CUDA_CHECK(cudaMemcpyAsync(dflash_host(dflash_io_.drafts), dflash_device(dflash_io_.drafts),
                                4ULL * (dflash_io_.confidence - dflash_io_.drafts + static_cast<std::size_t>(K) * batch),
@@ -174,11 +238,18 @@ void ProgramImpl::dflash2_propose(std::span<const std::uint32_t> lanes, const st
     device_.synchronize();
     const auto* confidence = reinterpret_cast<const float*>(dflash_host(dflash_io_.confidence));
     for (std::int32_t b = 0; b < batch; ++b) {
-        dflash_confident_[b] = K;
-        for (std::int32_t j = 0; j < K; ++j) {
+        // A gated tail left NaN after the drafts it made; the words past it are an earlier round's.
+        std::int32_t made = K;
+        if (gated) {
+            made = 0;
+            while (made < K && !std::isnan(confidence[made])) { ++made; }
+        }
+        if (b == 0) { dflash_made_ = made; }
+        dflash_confident_[b] = made;
+        for (std::int32_t j = 0; j < made; ++j) {
             dflash_drafts_[b][static_cast<std::size_t>(j)] = dflash_host(dflash_io_.drafts)[b * K + j];
             dflash_confidence_[b][static_cast<std::size_t>(j)] = confidence[b * K + j];
-            if (dflash_confident_[b] == K && static_cast<double>(confidence[b * K + j]) < options_.draft_min_p) {
+            if (dflash_confident_[b] == made && static_cast<double>(confidence[b * K + j]) < options_.draft_min_p) {
                 dflash_confident_[b] = j;
             }
         }
@@ -235,7 +306,7 @@ execution::DFlash2ContextCall ProgramImpl::dflash2_context_call(std::int32_t bat
 void ProgramImpl::dflash2_settle_frontiers(std::span<const SequenceHandle> rows, const std::int32_t* commit) {
     for (std::size_t b = 0; b < rows.size(); ++b) {
         Lane& lane = lanes_[ContractAccess::lane(rows[b])];
-        if (commit[b] > 0) { lane.dflash_frontier = lane.state_tokens; }
+        if (commit[b] > 0) { context_advanced(lane, static_cast<std::uint32_t>(commit[b])); }
     }
 }
 
@@ -318,7 +389,7 @@ void ProgramImpl::dflash2_walk_context(Lane& lane, std::uint32_t index) {
         }
     }
     dflash2_context(plan_.dflash_round_columns, n, walk_.begins.front() + T - n, static_cast<std::int32_t>(index));
-    lane.dflash_frontier = lane.state_tokens;
+    context_advanced(lane, static_cast<std::uint32_t>(n));
 }
 
 std::int32_t ProgramImpl::dflash2_pair_width(std::span<const std::uint32_t> lanes, std::span<const std::int32_t> extents) {

@@ -62,7 +62,8 @@ struct ArtifactHeads {
 // a CausalScoring Engine leaves it to normalize_engine_options, which drops speculation.
 void resolve_auto_speculative_backend(EngineOptions& options, models::Architecture architecture,
                                       bool offloaded_experts, const models::qwen3_5::BundledDrafters& drafters,
-                                      const std::vector<std::filesystem::path>& dflash2_companions = {});
+                                      const std::vector<std::filesystem::path>& dflash2_companions = {},
+                                      bool dspine2_draft_model = false);
 
 struct ModelInstance {
     using ModelContract = models::qwen3_5::RuntimeTypes;

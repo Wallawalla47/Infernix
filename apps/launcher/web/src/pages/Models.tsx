@@ -117,7 +117,9 @@ function ComponentBadges({ model, className }: { model: ModelArtifact; className
     badges.push(
       model.family === "qwen3.8-27b"
         ? { label: "DSpine drafter", hint: "Takes a DSpine drafter artifact (--spec dspine --draft-model)" }
-        : { label: "DFlash2 companion", hint: "Takes a DFlash2 drafter artifact (--draft-model)" },
+        : model.family === "qwen4-35b-a3b"
+          ? { label: "DSpine2 drafter", hint: "Takes a DSpine2 drafter artifact (--spec dspine --draft-model)" }
+          : { label: "DFlash2 companion", hint: "Takes a DFlash2 drafter artifact (--draft-model)" },
     );
   if (model.has_proposal) badges.push({ label: "Proposal head", hint: "Optimized proposal head (--lm-head-draft)" });
   if (model.offloaded_experts) badges.push({ label: "Experts in RAM", hint: "Routed experts live in system RAM behind a VRAM expert cache" });

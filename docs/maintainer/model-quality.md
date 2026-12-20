@@ -2218,8 +2218,9 @@ against 303.6 / 490.2 / 1,115.3 (RTX 5090); Dense8, INT8 KV, 16 x (512 + 256): p
 against the stored references and the golden reproducible hashes have not been run for it (owed with the postponed
 quality runs).
 
-**Qwen4-35B-A3B BF16 prompt experts (2026-12-05).** The reproducible route's prompt class (and `--a16-activations`'
-prompts until 2026-12-12, with `--no-fast-path expert-a4-residual-3` since) runs the routed and shared experts of every prefill call on BF16 tensor cores (`WideA16::kBf16`,
+**Qwen4-35B-A3B BF16 prompt experts (2026-12-05; off the reproducible route since 2026-12-20, next paragraph).** The
+reproducible route's prompt class until then (and `--a16-activations`' prompts until 2026-12-12, with
+`--no-fast-path expert-a4-residual-3` since) runs the routed and shared experts of every prefill call on BF16 tensor cores (`WideA16::kBf16`,
 `ops/offloaded_sparse_moe/cuda/wide_expert_b16.cu`; qwen4_35b_a3b-design.md §9.4) in place of the exact integer
 limbs: x and h as stored, each weight exactly c · S in BF16, one FP32 chain per output over K's 16-element blocks in
 order, y = bf16(acc · 2^10 · α). Every job of a prompt call takes it, whatever its column count, so the route stays
@@ -2237,6 +2238,18 @@ experts in frames, 256 experts top 8, indicative): 4,096 columns 2,334-2,346 →
 auto, `--a16-activations`, two runs each, untimed GPU) pp4096 15,935-15,949 → 18,841-18,853 tok/s, pp16384
 15,749-15,763 → 18,364-18,367; `--reproducible` (no drafter) pp4096 18,951 tok/s, the BF16 route's rate. The model-level arms (prefill and decode against the lossless
 reference, the golden reproducible hashes) are owed.
+
+**Qwen4-35B-A3B exact prompt experts under `--reproducible` (2026-12-20, a change of that route's bits on the NVFP4
+artifacts).** Resident experts' prefill calls run the exact integer limbs again, as offloaded ones always did, so a start
+that falls back to experts in RAM gives the same output. Every kernel is one already qualified (the exact W4A16 narrow and
+wide routes, one arithmetic at every width). The default and `--lossless` routes are unchanged.
+`infernix_qwen4_expert_placement_real_test` (NVIDIA Dense8 and bit-exact, INT8 KV, DFlash2, 2026-12-20): 256
+log-probabilities after prompts of 40, 700, 4,096, 4,396 and 9,000 tokens are bit-identical with the experts in VRAM and
+in RAM, each on its default prefill chunk, and two chat prompts' 160 greedy ids equal, alone and together; on the code
+before, every comparison of the two placements differed (the ids from tokens 28 and 27). The price is prompt speed
+(`infernix_bench --reproducible`, Dense8, INT8 KV, no drafter, RTX 5090, old/new/new/old, three repetitions an arm):
+pp4096 22,756-22,757 → 18,527-18,535 tok/s (−18.6 %), pp16384 22,450-22,459 → 17,989-18,025 (−19.8 %). The workspace
+is unchanged. Its distance from the lossless reference was not measured again.
 
 **Qwen4-35B-A3B hyper-connection prefill route (2026-12-05, a speed and precision change of both 35B artifacts'
 default and reproducible bits).** Past 96 columns the mixers keep their private intermediates in FP32 (f, z, u; the

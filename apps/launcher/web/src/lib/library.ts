@@ -29,12 +29,12 @@ export function installedModelsOf(entry: CatalogEntry, library: Library | undefi
 /** Whether the library holds a drafter that serves this entry: the launcher's own compatibility (the drafter's
  * `compatible_models`) with the installed model, or, while the model is not installed, the entry's drafter itself. */
 export function hasDrafterFor(entry: CatalogEntry, library: Library | undefined): boolean {
-  if (!library || !entry.drafter_repo) return false;
+  if (!library || !entry.drafter) return false;
   const installed = installedModelsOf(entry, library);
   if (installed.length > 0) {
     return library.drafters.some((drafter) => installed.some((model) => drafter.compatible_models.includes(model.key)));
   }
-  const name = repoBaseName(entry.drafter_repo);
+  const name = repoBaseName(entry.drafter.repo);
   return library.drafters.some((drafter) => drafter.file_name.toLowerCase().startsWith(name));
 }
 
@@ -48,6 +48,12 @@ export function hasNgramVolumeFor(entry: CatalogEntry, library: Library | undefi
   }
   const files = new Set(entry.ngram_options.map((option) => option.file.toLowerCase()));
   return library.ngram_volumes.some((volume) => files.has(volume.file_name.toLowerCase()));
+}
+
+/** Whether a download of this entry starts with its drafter ticked: one the model is meant to run with, not in the
+ * library yet. An optional drafter is the user's choice. */
+export function preselectsDrafter(entry: CatalogEntry, library: Library | undefined): boolean {
+  return entry.drafter !== null && !entry.drafter.optional && !hasDrafterFor(entry, library);
 }
 
 /** The artifact key of a configuration id. */

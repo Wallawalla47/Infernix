@@ -25,6 +25,7 @@
 #include "runtime/speculative/ngram_proposer.h"
 #include "runtime/speculative/ngram_tree.h"
 #include "models/qwen4/execution/dflash2.h"
+#include "models/qwen4/execution/dspine2.h"
 #include "models/qwen4/execution/forward.h"
 #include "models/qwen4/program/ngram_tree_testing.h"
 #include "models/qwen4/program/mult_miss_plan.h"
@@ -353,9 +354,9 @@ struct MtpIo {
 // With DFlash2 trees, a one-row proposal's kept lattice follows: its FP32 head scores [16, K] and BF16 selector
 // projection [rank, K] (DFlash2ProposalCall::lattice_scores, lattice_projected).
 struct DFlash2Io {
-    std::size_t anchors = 0, frontiers = 0, valid = 0, slots = 0, ids = 0, positions = 0, drafts = 0, confidence = 0,
-                candidates = 0,
-                q = 0, verify_candidates = 0, verify_q = 0, context_positions = 0, context_count = 0, context_slot = 0,
+    std::size_t anchors = 0, frontiers = 0, valid = 0, slots = 0, gate = 0, ids = 0, positions = 0, drafts = 0,
+                confidence = 0, candidates = 0, q = 0, verify_candidates = 0, verify_q = 0, context_positions = 0,
+                context_count = 0, context_slot = 0,
                 lattice_scores = 0, lattice_projected = 0, words = 0;
 };
 
@@ -431,7 +432,9 @@ struct DeviceLayout {
     // (every column of a decode or verification round) then a call region (a prefill call's or layer
     // walk's last window), and their bytes; the context ring of every lane, the drafter's io and its
     // configuration.
-    bool dflash2 = false;
+    // dspine2: the rounds' drafter is DSpine2's (docs/maintainer/dspine2.md), in its round geometry.
+    bool dflash2 = false, dspine2 = false;
+    std::uint32_t dspine2_candidates = 0; // its pass-1 candidates (DSpine2Config::candidates)
     std::int32_t dflash_k = 0, dflash_round_columns = 0, dflash_columns = 0;
     std::size_t dflash_features = 0, dflash_ring = 0;
     CyclicKVCacheLayout dflash_ring_layout;
@@ -643,6 +646,10 @@ public:
         // DFlash2: the context ring holds every position below this one (state_tokens at every
         // settled point, except after a resume from a tap inside a prefill layer walk).
         std::uint32_t dflash_frontier = 0;
+        // DSpine2: the positions up to dflash_frontier the ring holds without a gap (context_advanced, at most the
+        // ring's). Rounds of more rows than any verifies write no context (keeps_context), so a lane drafts again only
+        // once the ring holds what a proposal reads (drafter_live).
+        std::uint32_t dflash_run = 0;
         // Draft-length policy (design 11.3): conditional acceptance of each draft position.
         std::array<double, 8> mtp_accept{};
         std::uint64_t mtp_policy_rounds = 0;
@@ -2102,10 +2109,12 @@ private:
     // materialize resets the arena); 0 on the lossless route. Recorded beside each scope's peak
     // (testing::WideScope::planned) while the loans keep their sizes.
     [[nodiscard]] std::size_t drafter_bytes() const {
-        return dflash2_ ? execution::DFlash2::workspace_bytes(c_, *plan_.dflash2_config, plan_.lanes, plan_.dflash_k + 1,
-                                                              dim(plan_.dflash2_config->window), options_.max_context,
-                                                              plan_.neural_tree_paths != 0)
-                        : 0;
+        // DSpine2's context call stores the features in its ring without a workspace (its proposal runs between Forward
+        // calls, in the static arena).
+        if (!dflash2_ || plan_.dspine2) { return 0; }
+        return execution::DFlash2::workspace_bytes(c_, *plan_.dflash2_config, plan_.lanes, plan_.dflash_k + 1,
+                                                   dim(plan_.dflash2_config->window), options_.max_context,
+                                                   plan_.neural_tree_paths != 0);
     }
     // A chunk-major call (run()) of `batch` rows of `width` columns: its MTP chunk's cells, the logits of its last
     // column and the copy-ahead's guess where the call is gated (split_call_). A call that trims its last layer
@@ -3665,6 +3674,9 @@ private:
             for (auto event : commit_events) {
                 if (event != nullptr) { cudaEventDestroy(event); }
             }
+            for (auto event : dspine2_events) {
+                if (event != nullptr) { cudaEventDestroy(event); }
+            }
             if (stream != nullptr) { cudaStreamDestroy(stream); }
             if (shared_stream != nullptr) { cudaStreamDestroy(shared_stream); }
             if (split_stream != nullptr) { cudaStreamDestroy(split_stream); }
@@ -3680,6 +3692,7 @@ private:
         std::array<cudaEvent_t, 2> split_events{};
         cudaStream_t commit_stream = nullptr;        // a graphed DFlash2 commit's fold, tails and PLE commit
         std::array<cudaEvent_t, 2> commit_events{};  // its fork and join
+        std::array<cudaEvent_t, 4> dspine2_events{}; // the DSpine2 hops' branches on shared_stream (DSpine2SideStream)
     };
     OverlapResources overlap_;
     std::unique_ptr<execution::Forward> forward_;
@@ -3776,7 +3789,17 @@ private:
     [[nodiscard]] double dflash_draft_cost() const noexcept {
         return options_.resident_experts ? kResidentDFlashDraftCost : kDFlashDraftCost;
     }
+    // The DSpine2 drafter's proposal (five layers over the target's state, four bridge hops and a seven-step tail) is
+    // dearer: its graph took 1.28 ms a one-row round on Qwen4-35B-A3B (NVFP4 Dense8, INT8 KV, the NVFP4 drafter,
+    // RTX 5090, nsys, 2026-12-18) against DFlash2's 0.45 ms with its context, so 0.37 plain rounds (0.13 + 0.83 ms of a
+    // ~3.46 ms plain one-row round). Offloaded experts are not measured: their plain round is longer, and 0.28 scales
+    // DFlash2's 0.1 by the same proposal times.
+    static constexpr double kResidentDSpine2ProposalCost = 0.37;
+    static constexpr double kDSpine2ProposalCost         = 0.28;
+    // One step of its tail, in plain one-row rounds: ~50 us of ~3.46 ms.
+    static constexpr double kDSpine2TailStepCost = 0.0145;
     [[nodiscard]] double dflash_proposal_cost() const noexcept {
+        if (plan_.dspine2) { return options_.resident_experts ? kResidentDSpine2ProposalCost : kDSpine2ProposalCost; }
         return options_.resident_experts ? kResidentDFlashProposalCost : kDFlashProposalCost;
     }
     // The online draft cost's ceiling (width_cost; its fit is RoundCostFit's).
@@ -3826,7 +3849,25 @@ private:
 
     // The neural drafter's most drafts per round (MTP's or DFlash2's), and whether a lane drafts.
     [[nodiscard]] std::int32_t neural_k() const noexcept { return mtp_ ? mtp_k_ : dflash_k_; }
-    [[nodiscard]] bool drafter_live(const Lane& lane) const noexcept { return mtp_ ? lane.mtp_live : dflash2_; }
+    [[nodiscard]] bool drafter_live(const Lane& lane) const noexcept {
+        if (mtp_ || !plan_.dspine2) { return mtp_ ? lane.mtp_live : dflash2_; }
+        return lane.dflash_frontier == lane.state_tokens && context_complete(lane);
+    }
+    // Whether the ring holds every position a DSpine2 proposal at the lane's dflash_frontier reads (the last three).
+    [[nodiscard]] static bool context_complete(const Lane& lane) noexcept {
+        return lane.dflash_run >= std::min(3U, lane.dflash_frontier);
+    }
+    // Whether plain rounds of `batch` rows write the drafter's context: DSpine2's do not past the rows any round
+    // verifies (verify_rows), where no proposal follows until rows leave.
+    [[nodiscard]] static bool keeps_context(const DeviceLayout& d, std::int32_t batch) noexcept {
+        return d.dflash2 && (!d.dspine2 || batch <= d.verify_rows);
+    }
+    // After a call wrote the context of the `written` positions up to the lane's state_tokens.
+    void context_advanced(Lane& lane, std::uint32_t written) const noexcept {
+        const bool joined    = lane.dflash_frontier + written == lane.state_tokens;
+        lane.dflash_run      = std::min(written + (joined ? lane.dflash_run : 0U), 64U);
+        lane.dflash_frontier = lane.state_tokens;
+    }
 
     // ---------------------------------------------------------------- DFlash2 drafter (dflash2_program.cpp)
     void allocate_dflash2(std::int32_t lanes, std::uint64_t& allocated);
@@ -3870,6 +3911,18 @@ private:
     // and the drafter's inputs (QSA records re-laid for one row even when row is 0).
     void promote_path_row(std::int32_t row, std::int32_t rows, std::int32_t W);
     void dflash2_propose(std::span<const std::uint32_t> lanes, const std::function<void()>& while_drafting);
+    // The proposal graph of `batch` rows (captured at its first use), run: DSpine2's one-row proposal with
+    // --draft-tokens auto as a chain that stops drafting where the calibrated length cannot grow (tail_gates).
+    void run_proposal(std::int32_t batch);
+    // The tail steps after which a one-row DSpine2 proposal may stop, ascending (empty: it never does), and the
+    // acceptance its gate assumes of a draft not made yet. A gate costs ~14 us of device time and a step ~50. Chosen by
+    // replaying 3,085 recorded rounds of seven drafts (Qwen4-35B-A3B Dense8, INT8 KV, short and 8K-11K prompts, greedy
+    // and sampled, RTX 5090, 2026-12-20; their own accepted counts, the costs of dflash2_auto_length): tokens per time
+    // +1.9 % and 4.6 steps a round; the best of every set of one to three gates and six acceptances +2.1 %, one gate
+    // +1.8 % at most.
+    static constexpr std::array<std::int32_t, 2> kTailGates = {3, 4};
+    static constexpr float kTailOnwardAcceptance            = 0.7F;
+    [[nodiscard]] std::span<const std::int32_t> tail_gates(std::int32_t batch) const noexcept;
     // dflash2_propose's call over `batch` rows of the staged io (the proposal graph's body and the startup capture's).
     [[nodiscard]] execution::DFlash2ProposalCall dflash2_proposal_call(std::int32_t batch);
     // The drafts a round of `batch` rows proposes: a dflash2-rows round's rows_ceiling with a drafter causal within its
@@ -3912,16 +3965,46 @@ private:
     PinnedHostBuffer dflash_host_{1};
     DFlash2Io dflash_io_;
     std::unique_ptr<CyclicKVCache> dflash_ring_;
-    std::unique_ptr<execution::DFlash2> drafter_;
+    // The rounds' drafter: DFlash2's, or DSpine2's in the same rounds (one of them).
+    struct RoundDrafter {
+        std::unique_ptr<execution::DFlash2> dflash2;
+        std::unique_ptr<execution::DSpine2> dspine2;
+        void materialize(const execution::DFlash2ContextCall& call) {
+            if (dspine2) {
+                dspine2->materialize(call);
+            } else {
+                dflash2->materialize(call);
+            }
+        }
+        void propose(const execution::DFlash2ProposalCall& call) {
+            if (dspine2) {
+                dspine2->propose(call);
+            } else {
+                dflash2->propose(call);
+            }
+        }
+        void build_tree(const execution::DFlash2TreeCall& call) {
+            if (dflash2) {
+                dflash2->build_tree(call);
+            } else {
+                dspine2->build_tree(call);
+            }
+        }
+    };
+    std::unique_ptr<RoundDrafter> drafter_;
+    execution::ForwardKV dspine2_kv_; // DSpine2: the target's K/V views (the Forward's own)
     std::array<std::vector<std::int32_t>, kMaximumConcurrency> dflash_drafts_;
     std::array<std::int32_t, kMaximumConcurrency> dflash_confident_{}; // per row: drafts above draft_min_p
+    std::int32_t dflash_made_ = 0; // the drafts row 0's proposal made before its tail stopped (tail_gates)
     std::array<std::array<float, 8>, kMaximumConcurrency> dflash_confidence_{}; // per row: each draft's
     // --draft-tokens auto: the calibrated length of row 0's proposal (draft_length.h), one draft more
     // every kProbeInterval rounds, so the deciles of longer drafts keep being measured.
     std::int32_t dflash2_auto_length(Lane& lane, std::int32_t most) {
+        // A tail that stopped early left its steps' cost out of the proposal's.
+        const double skipped = plan_.dspine2 ? kDSpine2TailStepCost * (dflash_k_ - dflash_made_) : 0.0;
         std::int32_t best = runtime::speculative::calibrated_draft_length(
             lane.dflash_calibration, std::span<const float>(dflash_confidence_[0].data(), static_cast<std::size_t>(most)),
-            most, dflash_draft_cost(), dflash_proposal_cost());
+            most, dflash_draft_cost(), dflash_proposal_cost() - skipped);
         if (++lane.mtp_policy_rounds % kProbeInterval == 0) { best = std::min(best + 1, most); }
         return best;
     }
@@ -3964,11 +4047,18 @@ private:
     // 1.029 at five lanes). A fixed --draft-tokens, and mtp-rows (its rounds past four rows not measured there), keep
     // rows_max_columns() / 2.
     static constexpr std::int32_t kRowsResidentMaxRows = 6;
-    // The most rows a rows round takes: resident experts kRowsResidentMaxRows with DFlash2 and --draft-tokens auto,
-    // else rows_max_columns() / 2; offloaded experts kRowsOffloadedMaxRows, or kRowsRowLimit where a round of that many
-    // rows keeps the fork route.
+    // DSpine2 there: rounds of two and three rows. Rounds of four decoded faster plain (resident experts, NVFP4 Dense8,
+    // INT8 KV, the NVFP4 drafter, RTX 5090, 2 x 256 tokens a worker, 2026-12-18, A B B A: four workers 796.7-824.3
+    // tok/s drafting against 816.8-857.9 plain, three 712.2-739.7 against 678.2-722.8), its proposal taking about
+    // 1.7-1.9 ms at two and three rows (DFlash2's ~0.5). 2026-12-19, its proposal 5 % shorter, an eight-lane server,
+    // greedy: four to six workers 779-1033 drafting against 851-1096 plain, seven and eight level.
+    static constexpr std::int32_t kRowsDSpine2MaxRows = 3;
+    // The most rows a rows round takes: resident experts kRowsResidentMaxRows with DFlash2 and --draft-tokens auto
+    // (kRowsDSpine2MaxRows with DSpine2), else rows_max_columns() / 2; offloaded experts kRowsOffloadedMaxRows, or
+    // kRowsRowLimit where a round of that many rows keeps the fork route.
     static std::int32_t rows_max_rows(const ProgramOptions& o, const DeviceLayout& d) noexcept {
         if (o.resident_experts) {
+            if (d.dspine2 && o.auto_draft_length && !d.mtp) { return kRowsDSpine2MaxRows; }
             // The rows rounds are mtp-rows' wherever MTP is bound (ProgramImpl::mtp_ before dflash2_).
             return o.auto_draft_length && d.dflash2 && !d.mtp ? std::max(rows_max_columns() / 2, kRowsResidentMaxRows)
                                                               : rows_max_columns() / 2;
@@ -4027,12 +4117,22 @@ private:
         if (c.samples[1] >= kTimeSamples && c.samples[w] >= kTimeSamples && c.seconds[1] > 0.0) {
             return c.seconds[w] / c.seconds[1];
         }
-        const double prior = kRowsCostPrior[static_cast<std::size_t>(rows)][w];
-        return prior > 0.0 ? prior : 1.0 + 0.45 * static_cast<double>(width - 1);
+        const double prior = rows_prior(rows) ? kRowsCostPrior[static_cast<std::size_t>(rows)][w] : 0.0;
+        return (prior > 0.0 ? prior : 1.0 + 0.45 * static_cast<double>(width - 1)) + dspine2_rows_surcharge(rows);
     }
     void record_rows_cycle(std::int32_t rows, std::int32_t width, double seconds);
-    // Whether kRowsCostPrior has a round of `rows` rows (two to four rows, the measured table).
-    static bool rows_prior(std::int32_t rows) noexcept { return kRowsCostPrior[static_cast<std::size_t>(rows)][2] > 0.0; }
+    // kRowsCostPrior holds DFlash2's rounds, its proposal included. A DSpine2 round prices its rows on the column guess
+    // plus its proposal's share until its own cycles are measured: its graph took 1.67 ms at two rows (nsys, the
+    // configuration of kResidentDSpine2ProposalCost; 2.31 ms before its hops' and readers' branches and kernel work)
+    // against DFlash2's ~0.45-0.5 ms, over a plain round of 3.85 ms (two workers decoding plain, Dense8, INT8 KV,
+    // greedy, 2026-12-18): 0.31 of a plain round. Three-row rounds take the same share (their proposal estimated at
+    // ~1.9 ms over a 4.16 ms plain round: 0.34); rounds of four or more decode plain (rows_propose).
+    [[nodiscard]] double dspine2_rows_surcharge(std::int32_t) const noexcept { return plan_.dspine2 ? 0.31 : 0.0; }
+    // Whether kRowsCostPrior has a round of `rows` rows (two to four rows, DFlash2's measured table): with DSpine2 none
+    // has, so every row count probes its plain cycle and prices its rounds on its own measured cycles.
+    bool rows_prior(std::int32_t rows) const noexcept {
+        return !plan_.dspine2 && kRowsCostPrior[static_cast<std::size_t>(rows)][2] > 0.0;
+    }
     // Whether a round of `rows` rows proposes: always with a fixed --draft-tokens; with auto unless the row count's
     // drafted rounds expected, in the long run, less than kRowsGainFloor of a plain round's tokens per time, then every
     // kRowsProbe-th round. With resident experts a row count with no prior (five and six rows) leaves every
@@ -4040,8 +4140,8 @@ private:
     // proposed nothing, so without these the gate never saw one and priced rounds of eight rows on the column guess
     // (1.45 for two columns a row where Dense8 measured ~1.7: drafted rounds of seven and eight rows ran at 0.95 of
     // plain, 2026-12-08). A probe whose cycle a row change lost brings the next one earlier, and past
-    // PlainCycleProbe::kAttempts probes the row count keeps its prior (RX-71). Offloaded experts keep the gate they
-    // were measured with (2026-12-05/06).
+    // PlainCycleProbe::kAttempts probes the row count keeps its prior (RX-71). Offloaded experts keep the gate they were
+    // measured with (2026-12-05/06).
     bool rows_propose(std::int32_t rows);
     // A rows round's drafts per row with --draft-tokens auto, after its proposal: the K in [least, most] that maximizes
     // the rows' expected tokens (a drafter row's from its drafts' calibrated probabilities, a copy row's from its
