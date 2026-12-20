@@ -40,7 +40,7 @@ void Program::record_history(SequenceHandle s, int offset, int width, bool first
     const int start = static_cast<int>(lane(s).processed);
     const auto stream = device_.stream;
     auto carry = plan_.carry.bind(backing_).slice(1, static_cast<int>(s.lane), 1);
-    const auto hidden = plan_.hidden.bind(backing_).slice(1, offset, width);
+    const auto hidden = prompt_rows(PromptRows::Hidden, offset + width).slice(1, offset, width);
     // Proposal zero already stored the true predecessor/anchor pair.
     // Every later proposal used a draft hidden, even when its ID matched.
     const int skip = (start == 0 || first_ready) ? 1 : 0;
@@ -48,7 +48,7 @@ void Program::record_history(SequenceHandle s, int offset, int width, bool first
     if (n) {
         auto previous = hidden.slice(1, 0, n);
         if (!skip) {
-            previous = plan_.previous.bind(backing_).slice(1, 0, n);
+            previous = prompt_rows(PromptRows::Previous, n);
             CUDA_CHECK(cudaMemcpyAsync(previous.data, carry.data, carry.bytes(), cudaMemcpyDeviceToDevice, stream));
             if (n > 1) {
                 CUDA_CHECK(cudaMemcpyAsync(previous.slice(1, 1, n - 1).data, hidden.data,
@@ -56,7 +56,7 @@ void Program::record_history(SequenceHandle s, int offset, int width, bool first
             }
         }
         const auto ids = plan_.ids.bind(backing_).slice(0, offset + skip, n);
-        auto embedding = embedded.data ? embedded.slice(1, skip, n) : plan_.embeddings.bind(backing_).slice(1, 0, n);
+        auto embedding = embedded.data ? embedded.slice(1, skip, n) : prompt_rows(PromptRows::Embeddings, n);
         if (!embedded.data) { ops::embedding(ids, model_.embedding, embedding, stream); }
         mtp_history(model_.draft->stem, embedding, previous, *state_.draft, draft_call({&s, 1}, skip - 1, n),
                     main_, stream);

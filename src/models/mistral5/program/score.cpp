@@ -86,7 +86,7 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
     if (resident < columns) {
         plan.prompt_required = prompt_loan_bytes(prompt_workspace_bytes(trunk, plan.chunk, plan.context,
                                                                          options.kv_cache, plan.prompt_experts)) +
-                               kPromptStagingSlots * record;
+                               prompt_rows_bytes(plan.chunk) + kPromptStagingSlots * record;
         if (plan.lanes == 1 && plan.drafts == 3) {
             // The verification of a K3 round stages its records beside
             // its own scratch (Program::start_expert_history).
@@ -130,7 +130,7 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
     plan.positions = b.add_tensor(DType::I32, {plan.context}, 256, "positions");
     plan.pages = b.add_tensor(DType::I32, {plan.pages_per_lane, plan.lanes}, 256, "main and index table");
     plan.missing = b.add_tensor(DType::I32, {512}, 256, "nonresident frames");
-    plan.hidden = b.add_tensor(DType::BF16, {kWidth, columns}, 256, "hidden");
+    plan.hidden = b.add_tensor(DType::BF16, {kWidth, resident}, 256, "hidden");
     if (plan.generation) {
         const int lanes = plan.lanes, vocab = trunk.head.n;
         plan.rows = b.add_tensor(DType::I32, {lanes}, 256, "execution rows");
@@ -162,7 +162,9 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
             sample = std::max(sample, ops::screened_head_workspace_bytes(vocab, screen_limit));
         }
         if (trunk.draft || trunk.vision) {
-            plan.embeddings = b.add_tensor(DType::BF16, {kWidth, columns}, 256, "input embeddings");
+            // Image input is written before a prompt's loan is taken.
+            plan.embeddings = b.add_tensor(DType::BF16, {kWidth, trunk.vision ? columns : resident}, 256,
+                                           "input embeddings");
         }
         if (trunk.draft) {
             plan.draft_min_p = options.speculative.draft_min_p.value_or(0.0F);
@@ -190,7 +192,7 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
                     vocab, {}, 1, plan.drafts, 1, lanes));
             }
             plan.carry = b.add_tensor(DType::BF16, {kWidth, lanes}, 256, "last verified trunk hidden");
-            plan.previous = b.add_tensor(DType::BF16, {kWidth, columns}, 256, "history predecessor rows");
+            plan.previous = b.add_tensor(DType::BF16, {kWidth, resident}, 256, "history predecessor rows");
             plan.draft_hidden = b.add_tensor(DType::BF16, {kWidth, 2 * lanes}, 256, "proposal features");
             plan.winners = b.add_tensor(DType::I32, {outputs}, 256, "target tokens");
             plan.acceptance = b.add_tensor(DType::I32, {5 * lanes}, 256, "extent, length, anchor, licensed, accepted");

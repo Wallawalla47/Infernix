@@ -6796,6 +6796,16 @@ the code before it the cases fail (an unregistered profile).
   +.2/−.2%. Slower in 24 of 30 repeats, same tokens. The rest of the
   warm pays for itself. Code not kept.
 
+- **Built (2026-12-20, Claude)** — A wide prompt call keeps its trunk
+  output, history predecessors and text embeddings in its loan from the
+  expert cache (`Program::prompt_rows`). With vision the embeddings stay
+  resident, because image input is written before the loan. The 16,384
+  chunk then costs 286 MiB less at rest, 7143 → 7233 frames at 32K INT8
+  K3. Total time, both process orders, conv −.2/−1.2%, struct
+  −1.7/−2.0% (TTFT −10%), code −3.4/−2.1%, pp16384 −.4/0%. Faster in 18
+  of 24 repeats, same tokens. Chunks 1024 to 4096 give equal logits and
+  images pass.
+
 ## 10. Census (provisional, decode T = 1 unless noted) and per-op targets
 
 Floors are L1's model at the default 8-bit load. Targets are the better of the floor and the nearest kernel's measured

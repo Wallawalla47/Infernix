@@ -244,7 +244,7 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
         call.source_slots = selectors;
         call.records = &records;
     } else if (decode) { call.source_slots = call.destination_slots = selectors; }
-    auto hidden = plan_.hidden.bind(backing_).slice(1, 0, n);
+    auto hidden = prompt_rows(PromptRows::Hidden, n);
     trunk_forward(model_, ids, call, hidden, nullptr, main_, expert_, device_.execution_view(),
                   {device_.transfer_stream, ready_, done_});
     if (head && !(decode && model_.target_screen)) {
@@ -291,6 +291,18 @@ std::atomic<bool> prompt_loans{true};
 }
 
 void testing::set_prompt_loans(bool available) { prompt_loans = available; }
+
+Tensor Program::prompt_rows(PromptRows which, int n) const {
+    if (lent_rows_.data) {
+        const auto pitch = lent_rows_.bytes / static_cast<std::size_t>(PromptRows::Count);
+        if (3072ULL * 2 * n > pitch) { throw std::logic_error("Mistral 5 prompt rows beyond their loan"); }
+        return Tensor(static_cast<std::byte*>(lent_rows_.data) + static_cast<std::size_t>(which) * pitch,
+                      DType::BF16, {3072, n});
+    }
+    const auto& slot = which == PromptRows::Hidden ? plan_.hidden
+                     : which == PromptRows::Previous ? plan_.previous : plan_.embeddings;
+    return slot.bind(backing_).slice(1, 0, n);
+}
 
 int Program::prompt_limit() const noexcept {
     const bool lent = !plan_.prompt_required ||
@@ -342,19 +354,21 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     // before the loan does, on every path.
     struct Arenas {
         WorkspaceArena &main, &expert;
+        DeviceSpan& rows;
         std::optional<WorkspaceArena> saved_main, saved_expert;
         void enter(DeviceSpan m, DeviceSpan e) {
             saved_main.emplace(std::exchange(main, WorkspaceArena(m)));
             saved_expert.emplace(std::exchange(expert, WorkspaceArena(e)));
         }
         void leave() noexcept {
+            rows = {};
             if (saved_main) { main = std::move(*saved_main); }
             if (saved_expert) { expert = std::move(*saved_expert); }
             saved_main.reset();
             saved_expert.reset();
         }
         ~Arenas() { leave(); }
-    } arenas{main_, expert_, {}, {}};
+    } arenas{main_, expert_, lent_rows_, {}, {}};
     DeviceSpan staged;
     const bool wide = !decode && n > plan_.resident_columns;
     if (!decode && cache_ && (wide || (stage_.transfer && n >= 512))) {
@@ -364,7 +378,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
         if (wide) {
             need = prompt_workspace_bytes(model_, n, plan_.context, plan_.state.spec.storage, plan_.prompt_experts);
         }
-        const auto scratch = wide ? prompt_loan_bytes(need) : 0;
+        const auto scratch = wide ? prompt_loan_bytes(need) + prompt_rows_bytes(n) : 0;
         std::size_t staging = 0;
         if (stage_.transfer && n >= 512) {
             // Only the full pinned bank uses this stream. All of its
@@ -387,6 +401,8 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
             if (wide) {
                 auto at = reinterpret_cast<std::uintptr_t>(base + staging);
                 at = (at + 255) / 256 * 256;
+                lent_rows_ = {reinterpret_cast<void*>(at), prompt_rows_bytes(n)};
+                at += prompt_rows_bytes(n);
                 const auto expert_at = (at + need.main + 255) / 256 * 256;
                 arenas.enter({reinterpret_cast<void*>(at), need.main}, {reinterpret_cast<void*>(expert_at), need.experts});
             }

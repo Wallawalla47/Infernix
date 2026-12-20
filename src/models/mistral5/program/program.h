@@ -98,6 +98,12 @@ struct ProgramLayout {
 // The scratch of one prompt call with its draft history, and a loan that
 // holds both arenas. Two staging buffers of half these slots each follow.
 inline constexpr std::size_t kPromptStagingSlots = 128;
+// The [3072, columns] BF16 rows a wide prompt call keeps in its loan:
+// trunk output, history predecessors, text embeddings.
+enum class PromptRows : int { Hidden, Previous, Embeddings, Count };
+[[nodiscard]] constexpr std::size_t prompt_rows_bytes(int columns) noexcept {
+    return static_cast<std::size_t>(PromptRows::Count) * ((3072ULL * 2 * columns + 255) / 256 * 256);
+}
 [[nodiscard]] TrunkWorkspace prompt_workspace_bytes(const TextTrunk& trunk, int columns, int context,
                                                     KvCacheStorage storage, PromptExperts prompt);
 [[nodiscard]] std::size_t prompt_loan_bytes(const TrunkWorkspace& need) noexcept;
@@ -227,6 +233,9 @@ private:
     SparseMqaCall page_call(std::span<const SequenceHandle> rows, int shift, int width, bool verify = false);
     int propose(const SparseMqaCall& target);
     SparseMqaCall draft_call(std::span<const SequenceHandle> rows, int shift, int width);
+    // The first `n` columns of one of those rows, lent or resident.
+    [[nodiscard]] Tensor prompt_rows(PromptRows which, int n) const;
+    DeviceSpan lent_rows_;
     void record_history(SequenceHandle s, int offset, int width, bool first_ready = false, Tensor embedded = {});
     PendingBatch speculate(std::span<const SequenceHandle> rows, int drafts, runtime::TokenMaskProvider* provider);
     void trace_draw(ConstrainedDraw& draw, const TokenConstraint& constraint, std::size_t step,
