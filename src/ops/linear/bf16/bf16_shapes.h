@@ -22,6 +22,8 @@ namespace infernix::ops::detail {
 // Mistral 5's GDP decay and beta rows (shapes/n96_k3072.cu).
 [[nodiscard]] Bf16Launch select_bf16_n96_k3072(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n18432_k3072(std::int32_t tokens);
+// The same projection with rows [0,16896) written to qkv and [16896,18432) to z (gdn_input_proj).
+void launch_bf16_n18432_k3072_split(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z, cudaStream_t stream);
 [[nodiscard]] Bf16Launch select_bf16_n3072_k1536(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n768_k3072(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n3072_k768(std::int32_t tokens);

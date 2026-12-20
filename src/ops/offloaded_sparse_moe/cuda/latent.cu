@@ -109,31 +109,46 @@ __device__ __forceinline__ float warp_sum(float x) {
     return x;
 }
 
-__global__ void latent_norm_kernel(const __nv_bfloat16* inputs, const float* weights, const __nv_bfloat16* norm,
-                                    MoeColumnMask mask, __nv_bfloat16* out) {
+// 256 threads a column. Thread d owns positions d, d + 256 and d + 512,
+// whose loads overlap. The sums keep 24 groups of 32 positions in order,
+// so the bits do not depend on the mapping.
+__global__ void __launch_bounds__(256) latent_stripes_kernel(const __nv_bfloat16* inputs, const float* weights,
+                                                             const __nv_bfloat16* norm, MoeColumnMask mask,
+                                                             __nv_bfloat16* out) {
     __shared__ float sums[24];
     pdl::enter();
     const int t = blockIdx.x;
     const int d = threadIdx.x;
-    const std::size_t at = static_cast<std::size_t>(t) * 768 + d;
+    __nv_bfloat16* to = out + static_cast<std::size_t>(t) * 768 + d;
     if (mask.valid && t % mask.width >= mask.valid[t / mask.width]) {
-        out[at] = __float2bfloat16_rn(0);
+#pragma unroll
+        for (int s = 0; s < 3; ++s) { to[256 * s] = __float2bfloat16_rn(0); }
         return;
     }
-    float sum = 0;
+    const float* weight = weights + static_cast<std::size_t>(t) * 10;
+    const __nv_bfloat16* from = inputs + static_cast<std::size_t>(t) * 7680 + d;
+    float x[3] = {0, 0, 0};
 #pragma unroll
     for (int j = 0; j < 10; ++j) {
-        const auto slot = static_cast<std::size_t>(t) * 10 + j;
-        sum = __fmaf_rn(weights[slot], __bfloat162float(inputs[slot * 768 + d]), sum);
+        const float w = weight[j];
+        float v[3];
+#pragma unroll
+        for (int s = 0; s < 3; ++s) { v[s] = __bfloat162float(from[768 * j + 256 * s]); }
+#pragma unroll
+        for (int s = 0; s < 3; ++s) { x[s] = __fmaf_rn(w, v[s], x[s]); }
     }
-    const float x = __bfloat162float(__float2bfloat16_rn(sum));
-    const float ss = warp_sum(x * x);
     const int lane = d % 32;
-    if (!lane) { sums[d / 32] = ss; }
+#pragma unroll
+    for (int s = 0; s < 3; ++s) {
+        x[s] = __bfloat162float(__float2bfloat16_rn(x[s]));
+        const float ss = warp_sum(x[s] * x[s]);
+        if (!lane) { sums[d / 32 + 8 * s] = ss; }
+    }
     __syncthreads();
     const float total = warp_sum(lane < 24 ? sums[lane] : 0.0F);
-    const auto z = __float2bfloat16_rn(x * rsqrtf(total / 768.0F + 1e-5F));
-    out[at] = __hmul(z, norm[d]);
+    const float scale = rsqrtf(total / 768.0F + 1e-5F);
+#pragma unroll
+    for (int s = 0; s < 3; ++s) { to[256 * s] = __hmul(__float2bfloat16_rn(x[s] * scale), norm[d + 256 * s]); }
 }
 
 void require(const Tensor& x, DType type, int n, int columns) {
@@ -182,8 +197,8 @@ void latent_combine_norm(const Tensor& experts, const MoeRouting& routing, const
     require(routing.weights, DType::FP32, 10, n);
     require(weight, DType::BF16, 768, 1);
     require(out, DType::BF16, 768, n);
-    const pdl::LaunchConfig config{dim3(n), dim3(768), 0, stream};
-    const auto error = pdl::launch_consumer(config, latent_norm_kernel, static_cast<const __nv_bfloat16*>(experts.data),
+    const pdl::LaunchConfig config{dim3(n), dim3(256), 0, stream};
+    const auto error = pdl::launch_consumer(config, latent_stripes_kernel, static_cast<const __nv_bfloat16*>(experts.data),
         static_cast<const float*>(routing.weights.data), static_cast<const __nv_bfloat16*>(weight.data),
         routing.mask, static_cast<__nv_bfloat16*>(out.data));
     if (error != cudaSuccess) { throw std::runtime_error(cudaGetErrorString(error)); }

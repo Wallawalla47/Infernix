@@ -80,6 +80,7 @@ void gdn_input_proj(const Tensor& x, const Weight& qk_weight, const Weight& valu
  * - Q8_G32_FP16 [16384,2560] (Qwen3.8-Flash-Next), with stored row counts [2048,2048,6144,6144],
  *   on the routes linear selects for that shape, so qkv and z hold exactly the bits of the
  *   corresponding rows of linear's [16384,T] result;
+ * - BF16 [18432,3072] (Mistral 5's, unpacked), under every policy but A16ColumnInvariant;
  * - Q8_G32_FP16 [18432,3072] (Mistral 5's Gated DeltaProduct parent), with stored row counts
  *   [3072,9216,4608,1536] (a head's three keys and three values together, as gated_delta_product
  *   reads them), on linear's route for that shape under the same policy (its column-invariant route

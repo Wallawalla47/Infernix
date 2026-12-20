@@ -13,6 +13,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -323,6 +325,29 @@ int run_q8_flash_next() {
     // The q8-sliced-k fast routes: GEMV, sliced-K to 8, grouped sliced-K, sliced-K to 40, the MMA tiles.
     for (const std::int32_t tokens : {1, 2, 8, 9, 16, 17, 40, 41, 64, 65, 128, 129, 300, 513}) {
         failures += run_parent_case(parent, kFlashNextParent, "Q8", tokens, ops::LinearRoutes::Q8SlicedK);
+    }
+    return failures;
+}
+
+// The same parent unpacked: every schedule of linear's table and the widths either side of its limits.
+int run_bf16_mistral5_gdp() {
+    constexpr std::int32_t kRows = 18432, kHidden = 3072;
+    const auto words = bf16_bits(make_bf16_activation(kHidden, kRows, 531U));
+    quantized_weight::PackedWeight packed;
+    packed.payload.resize(words.size() * sizeof(words[0]));
+    std::memcpy(packed.payload.data(), words.data(), packed.payload.size());
+    packed.code_plane_bytes = packed.payload.size();
+    Weight& w = packed.weight;
+    w.qtype = QType::BF16;
+    w.layout = QuantLayout::Contiguous;
+    w.payload_bytes = packed.payload.size();
+    w.ndim = 2;
+    w.shape[0] = w.padded_shape[0] = w.n = kRows;
+    w.shape[1] = w.padded_shape[1] = w.k = kHidden;
+    DevicePackedWeight parent(std::move(packed));
+    int failures = 0;
+    for (const std::int32_t tokens : {1, 32, 33, 64, 65, 256, 257, 512, 513, 700}) {
+        failures += run_parent_case(parent, kMistral5GdpParent, "BF16", tokens, ops::LinearRoutes::Exact);
     }
     return failures;
 }
@@ -976,6 +1001,7 @@ INFERNIX_OP_TEST(gdn_input_proj) {
     failures += run_q8();
     failures += run_q8_flash_next();
     failures += run_mxfp8_flash_next();
+    failures += run_bf16_mistral5_gdp();
     failures += run_q8_mistral5_gdp();
     failures += run_q8_flash_next_conv_snapshot();
     failures += run_nvfp4();

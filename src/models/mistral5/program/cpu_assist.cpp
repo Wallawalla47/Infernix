@@ -7,6 +7,7 @@
 #include "runtime/expert_offload/engine_activity.h"
 #include "runtime/expert_offload/placement.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdio>
 #include <functional>
@@ -20,6 +21,9 @@ using Service = moe::CpuMissService;
 using Mode = temporary_switches::OffloadSwitches::LinkShare;
 constexpr int kJobs = 16;
 constexpr int kWorkers = 16;
+// Pauses before the team parks, past the head, the sampling and the
+// drafting between two rounds' expert layers (+2.3 % decode).
+constexpr int kSpins = 1 << 19;
 
 using ProbeRecords = std::span<const std::uint8_t* const>;
 
@@ -155,7 +159,7 @@ void Program::start_cpu_assist(const EngineOptions& options, const std::string& 
     const auto share = eo::link_share_256(switches, link, cpu.experts, static_cast<double>(stride));
     cpu_ = std::make_unique<Service>(std::move(layers), Service::Options{
         .workers = static_cast<int>(placement.workers), .max_jobs = kJobs, .max_columns = kMaxVerifyColumns,
-        .pcie_share = share, .cpus = placement.cpus, .activation = moe::ExpertActivation::kA16,
+        .pcie_share = share, .spin_iterations = kSpins, .cpus = placement.cpus, .activation = moe::ExpertActivation::kA16,
         .mxfp4 = true, .mxfp4_clamp = clamp, .shape = moe::kMistral5Shape, .records = tier_.get()});
     cpu_->set_reference_rates(cpu.experts, cpu.columns);
     char msg[320];

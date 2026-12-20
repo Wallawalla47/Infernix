@@ -98,6 +98,15 @@ void mixer(const GdpOperands& p, int n, const Tensor& x, const GdpState& initial
                         if (bytes) { (void)work.alloc_bytes(bytes); }
                     }
                     adapt_projection(p.lora, &LoraLayer::input, x, qkv, n, false, work, stream, &z);
+                } else if (!p.lossless && !column_invariant(p.policy) && decodes_rows(p.input, n, p.policy)) {
+                    // The unpacked matrix writes both parts itself.
+                    auto scratch = work.scope();
+                    auto rows = work.alloc(DType::BF16, {p.input.k, p.input.n});
+                    if constexpr (run) {
+                        ops::bf16_p12_decode(p.input, rows, stream);
+                        ops::gdn_input_proj(x, decoded_weight(p.input, rows), qkv, z, p.policy, work, stream);
+                    }
+                    adapt_projection(p.lora, &LoraLayer::input, x, qkv, n, false, work, stream, &z);
                 } else {
                     Tensor parent = work.alloc(DType::BF16, {18432, n});
                     project(x, p.input, parent, &LoraLayer::input);

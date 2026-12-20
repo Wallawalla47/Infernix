@@ -279,6 +279,7 @@ void CpuMissService::serve() {
         const bool ggml = std::any_of(layers_.begin(), layers_.end(), [](const Layer& l) { return l.ggml.valid(); });
         CpuExpertTeam team({.workers    = options_.workers,
                             .max_jobs   = jobs_,
+                            .spin_iterations = options_.spin_iterations,
                             .activation = options_.activation,
                             .narrow_a16 = options_.narrow_a16,
                             .ggml       = ggml,

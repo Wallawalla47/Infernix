@@ -12,6 +12,7 @@
 #include "ops/gdn_input_proj/q8/q8_gdn_conv_prefill.h"
 #include "ops/gdn_input_proj/q8/q8_gdn_input_kernels.h"
 #include "ops/gdn_input_proj/q8/q8_gdn_input_plan.h"
+#include "ops/linear/bf16/bf16_shapes.h"
 #include "ops/linear/q8/q8_dual_int8_ops.h"
 #include "ops/linear/q8/q8_shapes.h"
 #include "ops/linear/fp8/fp8_geometry.h"
@@ -440,6 +441,19 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& qkv, 
             return;
         }
         detail::launch_q8_n16384_k2560_split(x, weight, qkv, z, routes, stream);
+        return;
+    }
+
+    if (weight.qtype == QType::BF16) {
+        // Mistral 5's GDP parent at prompt widths, on the schedules linear selects for the shape.
+        require_matrix(x, 3072, cols, "x");
+        require_matrix(qkv, 16896, cols, "qkv");
+        require_matrix(z, 1536, cols, "z");
+        require_single_parent_nonoverlap(x, qkv, z);
+        if (weight.n != 18432 || weight.k != 3072 || !aligned_to(weight.qdata, 16) || column_invariant(policy)) {
+            throw std::invalid_argument("bf16 gdn_input_proj: unsupported weight shape or policy");
+        }
+        detail::launch_bf16_n18432_k3072_split(x, weight, qkv, z, stream);
         return;
     }
 
@@ -952,7 +966,7 @@ std::size_t gdn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::int
         // The exact routes and the column-by-column one need none.
         return 0;
     }
-    if (parent_qtype == QType::Q8_G32_FP16 && parent_rows == 18432 && input_rows == 3072) {
+    if ((parent_qtype == QType::Q8_G32_FP16 || parent_qtype == QType::BF16) && parent_rows == 18432 && input_rows == 3072) {
         // Mistral 5's GDP parent: linear's routes need none.
         return 0;
     }
