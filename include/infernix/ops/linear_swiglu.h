@@ -119,6 +119,23 @@ void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, L
 void linear_swiglu(const Tensor& x, const Weight& gate_up_weight, Tensor& out, WorkspaceArena& ws,
                    cudaStream_t stream);
 
+/**
+ * Op: rounded_mlp_fused_nvfp4
+ *
+ *   p = bf16(GU x);  a[i,t] = bf16(bf16(silu(p[i,t])) p[M+i,t]);  out = bf16(D a)
+ *
+ * with GU the calibrated NVFP4 BlockScaleK16M128x4 gate/up [39936,6656] (M = 19968), D the down projection [6656,19968], x
+ * and a encoded as the A4 activations each matrix's input_scale defines (Muse Glimmer 1.5's MLP). Every rounding above is
+ * semantic: out has the bits of linear(AllowA4), the model's SwiGLU and linear(AllowA4) as separate launches, at every T,
+ * so a call may switch between the two. For T >= kRoundedMlpFusedMinTokens (the gate/up projection's tensor-map tile).
+ */
+inline constexpr std::int32_t kRoundedMlpFusedMinTokens = 256;
+[[nodiscard]] bool rounded_mlp_fused_nvfp4_eligible(const Weight& gate_up, const Weight& down, std::int32_t tokens);
+// For every T up to max_tokens; 0 below kRoundedMlpFusedMinTokens.
+[[nodiscard]] std::size_t rounded_mlp_fused_nvfp4_workspace_bytes(std::int32_t max_tokens);
+void rounded_mlp_fused_nvfp4(const Tensor& x, const Weight& gate_up, const Weight& down, Tensor& out, WorkspaceArena& ws,
+                             cudaStream_t stream);
+
 // The column extents of dense_mlp_fused_rmsnorm_nvfp4: AllowA4Residual rounds of [kDenseMlpFusedMinTokens,
 // kDenseMlpFusedMaxTokens] columns, AllowA4 prompt calls of kDenseMlpFusedPromptMinTokens or more (the gate/up
 // projection's TMA tile; narrower prompt calls keep the separate Ops).

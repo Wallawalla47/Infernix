@@ -1,12 +1,14 @@
-// The 5,120-wide screened head (include/infernix/ops/screened_head.h, screened_head_topk and screened_head_fit):
+// The 5,120- and 6,656-wide screened heads (include/infernix/ops/screened_head.h, screened_head_topk and screened_head_fit):
 // the top sixteen rows of a vocabulary head per column, every row scored from a 2-bit copy fitted at load and the
-// rows near each column's best rescored exactly (candidates RV-41: the Qwen3.8-27B DFlash2 drafter's proposal head).
+// rows near each column's best rescored exactly (candidates RV-41: the DFlash2 drafters' proposal heads, Qwen3.8-27B's and
+// Muse Glimmer 1.5's).
 //
 // Cost model (RTX 5090): the screen streams 1,440 bytes per row (2.25 bits a weight) against the FP8 row head's
 // 5,122 or the NVFP4 head's 2,880 (248,320 rows: 357.6 MB against 1.27 GB or 715 MB) at the DRAM roofline; the
 // rescore reads at most `rescored` rows a column.
 //
 // Kernels, in launch order:
+//   (At 5,120; struct Wide gives 6,656's ring and pass.)
 //   screen    one pass per 32 columns (a call of T columns makes ceil(T / 32) passes, each streaming the whole
 //             screen): persistent CTAs (one per SM), eight warps splitting K per 16-row item (warp w takes groups
 //             [10w, 10w + 10)), a three-stage cp.async ring of items (23.3 KB each). Unlike the 2,560-wide screen,
@@ -54,45 +56,54 @@ namespace {
 using namespace detail::screened_head;
 using bf16 = __nv_bfloat16;
 
-constexpr int kK               = kScreenedTopkHidden; // 5,120
-constexpr int kKGroups         = kK / 64;             // 80 weight groups of 64 per row
-constexpr int kWarps           = 8;                   // K split of an item
-constexpr int kWarpGroups      = kKGroups / kWarps;   // 10
-constexpr int kThreads         = kWarps * 32;
-constexpr int kItemRows        = 16;                  // one m16 row tile
-constexpr int kStages          = 3;
-constexpr int kCodeRowBytes    = kK / 4;              // 1,280: four 2-bit codes per byte
-constexpr int kCodePitch       = kCodeRowBytes + 16;  // rows g and g + 8 of a quad's word on distinct banks
-constexpr int kScaleRowBytes   = kKGroups * 2;        // 160
-constexpr int kStageCodeBytes  = kItemRows * kCodePitch;
-constexpr int kStageBytes      = kStageCodeBytes + kItemRows * kScaleRowBytes;
-static_assert(kKGroups % kWarps == 0 && kStageBytes % 16 == 0 && kStageCodeBytes % 16 == 0);
+constexpr int kWarps        = 8;      // K split of an item
+constexpr int kThreads      = kWarps * 32;
+constexpr int kItemRows     = 16;     // one m16 row tile
+constexpr int kSharedBudget = 101376; // a CTA's dynamic shared memory on sm_120 (99 KB)
 
-constexpr int kPassTiles    = 4;              // 8-column tiles a screen pass holds
-constexpr int kPassColumns  = kPassTiles * 8; // 32
-constexpr int kSharedBudget = 101376;         // a CTA's dynamic shared memory on sm_120 (99 KB)
+// A width's item: its K split over the warps, its stage of the ring (16 rows of codes, then their scales), the ring's
+// stages, and the 8-column tiles of a pass: what the registers (Tiles * kWarpGroups * 4 of the columns' int8 copy a
+// thread) and the shared memory hold. 5,120: three stages, 32 columns. 6,656: two stages of 30.2 KB, 24 columns.
+template <int K>
+struct Wide {
+    static constexpr int kGroups         = K / 64; // weight groups of 64 per row
+    static constexpr int kWarpGroups     = kGroups / kWarps;
+    static constexpr int kCodeRowBytes   = K / 4;              // four 2-bit codes per byte
+    static constexpr int kCodePitch      = kCodeRowBytes + 16; // rows g and g + 8 of a quad's word on distinct banks
+    static constexpr int kScaleRowBytes  = kGroups * 2;
+    static constexpr int kStageCodeBytes = kItemRows * kCodePitch;
+    static constexpr int kStageBytes     = kStageCodeBytes + kItemRows * kScaleRowBytes;
+    static constexpr int kStages         = K == kScreenedTopkHidden ? 3 : 2;
+    static constexpr int kPassTiles      = K == kScreenedTopkHidden ? 4 : 3;
+    static_assert(kGroups % kWarps == 0 && kStageBytes % 16 == 0 && kStageCodeBytes % 16 == 0);
+};
 
 // The eight warps' partial sums of an item (then its scores), and whether they take the item's ring stage.
 template <int Tiles>
 constexpr int kPartialBytes = kWarps * kItemRows * Tiles * 8 * 4;
-template <int Tiles>
-constexpr bool kPartialsInStage = kStages * kStageBytes + Tiles * 8 * kKGroups * 8 + kPartialBytes<Tiles> > kSharedBudget;
+template <int K, int Tiles>
+constexpr bool kPartialsInStage =
+    Wide<K>::kStages * Wide<K>::kStageBytes + Tiles * 8 * Wide<K>::kGroups * 8 + kPartialBytes<Tiles> > kSharedBudget;
 
 // Dynamic shared memory of the screen: the item ring, each (column, group)'s FP32 scale and twice its code sum, and
 // (unless they take the item's stage) the partial sums.
-template <int Tiles>
+template <int K, int Tiles>
 constexpr int wide_screen_shared_bytes() {
     constexpr int C = Tiles * 8;
-    return kStages * kStageBytes + C * kKGroups * 8 + (kPartialsInStage<Tiles> ? 0 : kPartialBytes<Tiles>);
+    return Wide<K>::kStages * Wide<K>::kStageBytes + C * Wide<K>::kGroups * 8 + (kPartialsInStage<K, Tiles> ? 0 : kPartialBytes<Tiles>);
 }
-static_assert(!kPartialsInStage<2>, "the one- and two-tile screens keep their partials apart");
-static_assert(wide_screen_shared_bytes<kPassTiles>() <= kSharedBudget && kPartialBytes<kPassTiles> <= kStageBytes,
+template <int K>
+constexpr bool kScreenFits = wide_screen_shared_bytes<K, Wide<K>::kPassTiles>() <= kSharedBudget &&
+                             kPartialBytes<Wide<K>::kPassTiles> <= Wide<K>::kStageBytes;
+static_assert(!kPartialsInStage<kScreenedTopkHidden, 2> && !kPartialsInStage<kScreenedTopkWideHidden, 3>,
+              "only the four-tile screen puts its partials in a stage");
+static_assert(kScreenFits<kScreenedTopkHidden> && kScreenFits<kScreenedTopkWideHidden>,
               "the screen's ring, scales and partials fit one CTA");
 
 struct WideScreenParams {
     const bf16* x;              // [K, T]
-    const std::uint8_t* codes;  // [R, 1,280]
-    const std::uint8_t* scales; // [R, 80] binary16
+    const std::uint8_t* codes;  // [R, K / 4]
+    const std::uint8_t* scales; // [R, K / 64] binary16
     std::int32_t rows;          // R, a multiple of 16
     std::int32_t valid_rows;
     std::int32_t columns;       // T
@@ -103,18 +114,18 @@ struct WideScreenParams {
 // j (group 10 w + j), chunk t of the group's int8 copy in the MMA's K order: byte 4f + b holds the value 4b + f of
 // the chunk (the 2,560-wide screen's quantize_columns layout). The quad's four chunks are the whole group, so its
 // max-abs and code sum reduce over the quad; lane t = 0 publishes the group's (scale, twice the code sum).
-template <int Tiles>
+template <int K, int Tiles>
 __device__ __forceinline__ void quantize_registers(const WideScreenParams& p, int warp, int g, int t,
-                                                   uint4 (&xr)[kWarpGroups][Tiles], float2* xs) {
+                                                   uint4 (&xr)[Wide<K>::kWarpGroups][Tiles], float2* xs) {
 #pragma unroll
     for (int nt = 0; nt < Tiles; ++nt) {
         const int column = nt * 8 + g;
 #pragma unroll
-        for (int j = 0; j < kWarpGroups; ++j) {
-            const int group = warp * kWarpGroups + j;
+        for (int j = 0; j < Wide<K>::kWarpGroups; ++j) {
+            const int group = warp * Wide<K>::kWarpGroups + j;
             float v[16];
             if (column < p.columns) {
-                const auto* source = reinterpret_cast<const uint4*>(p.x + static_cast<std::size_t>(column) * kK +
+                const auto* source = reinterpret_cast<const uint4*>(p.x + static_cast<std::size_t>(column) * K +
                                                                     group * 64 + t * 16);
                 const uint4 a = __ldcg(source), b = __ldcg(source + 1);
                 const bf16* lo = reinterpret_cast<const bf16*>(&a);
@@ -149,50 +160,50 @@ __device__ __forceinline__ void quantize_registers(const WideScreenParams& p, in
                        ((static_cast<std::uint32_t>(q[12 + f]) & 0xFFu) << 24);
             };
             xr[j][nt] = make_uint4(word(0), word(1), word(2), word(3));
-            if (t == 0) { xs[column * kKGroups + group] = make_float2(amax / 127.0f, static_cast<float>(2 * sum)); }
+            if (t == 0) { xs[column * Wide<K>::kGroups + group] = make_float2(amax / 127.0f, static_cast<float>(2 * sum)); }
         }
     }
 }
 
 // One persistent CTA per SM over 16-row items i = blockIdx.x + k * gridDim.x. A column's lists depend on that column
 // alone (its own int8 copy, a fixed grid).
-template <int Tiles>
+template <int K, int Tiles>
 __global__ void __launch_bounds__(kThreads, 1) wide_screen_kernel(WideScreenParams p) {
     extern __shared__ __align__(16) std::uint8_t shared[];
     constexpr int C      = Tiles * 8;
     std::uint8_t* stages  = shared;
-    float2* xs            = reinterpret_cast<float2*>(shared + kStages * kStageBytes);
-    float* partial_buffer = reinterpret_cast<float*>(xs + C * kKGroups);
+    float2* xs            = reinterpret_cast<float2*>(shared + Wide<K>::kStages * Wide<K>::kStageBytes);
+    float* partial_buffer = reinterpret_cast<float*>(xs + C * Wide<K>::kGroups);
     const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
     const int g = lane >> 2, t = lane & 3;
     const int items = p.rows / kItemRows;
     const int first = static_cast<int>(blockIdx.x), stride = static_cast<int>(gridDim.x);
     const int mine  = first < items ? (items - first + stride - 1) / stride : 0;
 
-    // Item k of this CTA into stage k % kStages: 16 contiguous code rows (into padded rows) and their scales.
+    // Item k of this CTA into stage k % Wide<K>::kStages: 16 contiguous code rows (into padded rows) and their scales.
     const auto issue = [&](int k) {
         const std::size_t item = static_cast<std::size_t>(first) + static_cast<std::size_t>(k) * stride;
-        std::uint8_t* stage    = stages + (k % kStages) * kStageBytes;
-        const std::uint8_t* code_source  = p.codes + item * (kItemRows * kCodeRowBytes);
-        const std::uint8_t* scale_source = p.scales + item * (kItemRows * kScaleRowBytes);
-        for (int c = tid; c < kItemRows * kCodeRowBytes / 16; c += kThreads) {
-            const int row = c / (kCodeRowBytes / 16), part = c % (kCodeRowBytes / 16);
-            cp_async<16, Cache::cg>(stage + row * kCodePitch + part * 16, code_source + c * 16);
+        std::uint8_t* stage    = stages + (k % Wide<K>::kStages) * Wide<K>::kStageBytes;
+        const std::uint8_t* code_source  = p.codes + item * (kItemRows * Wide<K>::kCodeRowBytes);
+        const std::uint8_t* scale_source = p.scales + item * (kItemRows * Wide<K>::kScaleRowBytes);
+        for (int c = tid; c < kItemRows * Wide<K>::kCodeRowBytes / 16; c += kThreads) {
+            const int row = c / (Wide<K>::kCodeRowBytes / 16), part = c % (Wide<K>::kCodeRowBytes / 16);
+            cp_async<16, Cache::cg>(stage + row * Wide<K>::kCodePitch + part * 16, code_source + c * 16);
         }
-        for (int c = tid; c < kItemRows * kScaleRowBytes / 16; c += kThreads) {
-            cp_async<16, Cache::cg>(stage + kStageCodeBytes + c * 16, scale_source + c * 16);
+        for (int c = tid; c < kItemRows * Wide<K>::kScaleRowBytes / 16; c += kThreads) {
+            cp_async<16, Cache::cg>(stage + Wide<K>::kStageCodeBytes + c * 16, scale_source + c * 16);
         }
     };
 
     // The codes and scales are immutable: the first items stream in before the wait.
 #pragma unroll
-    for (int k = 0; k < kStages - 1; ++k) {
+    for (int k = 0; k < Wide<K>::kStages - 1; ++k) {
         if (k < mine) { issue(k); }
         cp_commit();
     }
     pdl::enter_streaming();
-    uint4 xr[kWarpGroups][Tiles];
-    quantize_registers<Tiles>(p, warp, g, t, xr, xs);
+    uint4 xr[Wide<K>::kWarpGroups][Tiles];
+    quantize_registers<K, Tiles>(p, warp, g, t, xr, xs);
 
     // Thread c < T keeps column c's best rows (descending).
     float best[kListLength];
@@ -204,26 +215,26 @@ __global__ void __launch_bounds__(kThreads, 1) wide_screen_kernel(WideScreenPara
     }
 
     for (int k = 0; k < mine; ++k) {
-        cp_wait<kStages - 2>();
+        cp_wait<Wide<K>::kStages - 2>();
         __syncthreads(); // item k landed (and, at k = 0, every column scale); item k - 1's stage and scores are done
-        if (k + kStages - 1 < mine) { issue(k + kStages - 1); }
+        if (k + Wide<K>::kStages - 1 < mine) { issue(k + Wide<K>::kStages - 1); }
         cp_commit();
-        const std::uint8_t* stage = stages + (k % kStages) * kStageBytes;
-        const auto* scales        = reinterpret_cast<const __half*>(stage + kStageCodeBytes);
+        const std::uint8_t* stage = stages + (k % Wide<K>::kStages) * Wide<K>::kStageBytes;
+        const auto* scales        = reinterpret_cast<const __half*>(stage + Wide<K>::kStageCodeBytes);
         float acc[Tiles][4];
 #pragma unroll
         for (int nt = 0; nt < Tiles; ++nt) { acc[nt][0] = acc[nt][1] = acc[nt][2] = acc[nt][3] = 0.0f; }
 #pragma unroll
-        for (int j = 0; j < kWarpGroups; ++j) {
-            const int group = warp * kWarpGroups + j;
+        for (int j = 0; j < Wide<K>::kWarpGroups; ++j) {
+            const int group = warp * Wide<K>::kWarpGroups + j;
             // Word t of the group in rows g and g + 8, each 2-bit code moved to its level c + 2 in [0, 3].
             const std::uint32_t w0 =
-                *reinterpret_cast<const std::uint32_t*>(stage + g * kCodePitch + group * 16 + t * 4) ^ 0xAAAAAAAAu;
+                *reinterpret_cast<const std::uint32_t*>(stage + g * Wide<K>::kCodePitch + group * 16 + t * 4) ^ 0xAAAAAAAAu;
             const std::uint32_t w1 =
-                *reinterpret_cast<const std::uint32_t*>(stage + (g + 8) * kCodePitch + group * 16 + t * 4) ^
+                *reinterpret_cast<const std::uint32_t*>(stage + (g + 8) * Wide<K>::kCodePitch + group * 16 + t * 4) ^
                 0xAAAAAAAAu;
-            const float s0 = __half2float(scales[g * kKGroups + group]);
-            const float s1 = __half2float(scales[(g + 8) * kKGroups + group]);
+            const float s0 = __half2float(scales[g * Wide<K>::kGroups + group]);
+            const float s1 = __half2float(scales[(g + 8) * Wide<K>::kGroups + group]);
             constexpr std::uint32_t kLevels = 0x03030303u;
 #pragma unroll
             for (int nt = 0; nt < Tiles; ++nt) {
@@ -234,8 +245,8 @@ __global__ void __launch_bounds__(kThreads, 1) wide_screen_kernel(WideScreenPara
                 mma_s8(c0, c1, c2, c3, (w0 >> 4) & kLevels, (w1 >> 4) & kLevels, (w0 >> 6) & kLevels,
                        (w1 >> 6) & kLevels, b.z, b.w);
                 // sum c x = sum (c + 2) x - 2 sum x, all exact in int32 and float.
-                const float2 x0 = xs[(nt * 8 + 2 * t) * kKGroups + group];
-                const float2 x1 = xs[(nt * 8 + 2 * t + 1) * kKGroups + group];
+                const float2 x0 = xs[(nt * 8 + 2 * t) * Wide<K>::kGroups + group];
+                const float2 x1 = xs[(nt * 8 + 2 * t + 1) * Wide<K>::kGroups + group];
                 acc[nt][0] = fmaf(s0 * x0.x, static_cast<float>(c0) - x0.y, acc[nt][0]);
                 acc[nt][1] = fmaf(s0 * x1.x, static_cast<float>(c1) - x1.y, acc[nt][1]);
                 acc[nt][2] = fmaf(s1 * x0.x, static_cast<float>(c2) - x0.y, acc[nt][2]);
@@ -243,11 +254,11 @@ __global__ void __launch_bounds__(kThreads, 1) wide_screen_kernel(WideScreenPara
             }
         }
         // At four tiles the partials overwrite item k's stage once every warp has read its codes and scales; the next
-        // item into that stage (k + kStages) is issued after the next iteration's first barrier.
+        // item into that stage (k + Wide<K>::kStages) is issued after the next iteration's first barrier.
         float* partial = partial_buffer;
-        if constexpr (kPartialsInStage<Tiles>) {
+        if constexpr (kPartialsInStage<K, Tiles>) {
             __syncthreads();
-            partial = reinterpret_cast<float*>(stages + (k % kStages) * kStageBytes);
+            partial = reinterpret_cast<float*>(stages + (k % Wide<K>::kStages) * Wide<K>::kStageBytes);
         }
         float* own = partial + warp * kItemRows * C;
 #pragma unroll
@@ -284,15 +295,15 @@ __global__ void __launch_bounds__(kThreads, 1) wide_screen_kernel(WideScreenPara
 
 // ---- The head's rows, decoded
 
-enum class HeadRows : std::int32_t { Fp8Bf16, Fp8F32, Q8, Nvfp4 };
+enum class HeadRows : std::int32_t { Fp8Bf16, Fp8F32, Q8, Nvfp4, Rg16 };
 
 struct HeadView {
     const std::uint8_t* codes;
     const void* scales;
     HeadRows kind;
-    std::int32_t pitch; // a row's code bytes (q8: its padded K; NVFP4: K / 2)
-    float alpha = 1.0f; // NVFP4: the matrix coefficient (nvfp4_a16_alpha)
-    std::int32_t k = kK; // the head's width (NVFP4: its block scales' row stride)
+    std::int32_t pitch; // a row's code bytes (q8: its padded K; NVFP4: K / 2); RG16: unused
+    float alpha;        // NVFP4: the matrix coefficient (nvfp4_a16_alpha); RG16: the matrix's multiplier
+    std::int32_t k;     // the head's width (NVFP4: its block scales' row stride; RG16: its units')
 };
 
 __device__ __forceinline__ float fp8_value(std::uint8_t code) {
@@ -306,7 +317,9 @@ __device__ __forceinline__ float row_scale(const HeadView& h, std::int64_t row) 
 
 // Eight consecutive weights of `row` from element k (a multiple of 8): FP8 codes times the row scale, q8 codes
 // times their group scale, or NVFP4 E2M1 codes (low nibble first) times their 16-weight block's E4M3 scale (exact
-// in FP32), then times the matrix coefficient (one rounded product).
+// in FP32), then times the matrix coefficient (one rounded product). An RG16 head's block b of row r is in the 144-byte unit
+// (r / 16, b): element j's code the low (r % 16 < 8) or high nibble of byte 32 (j / 4) + 4 (r % 8) + j % 4, its scale byte
+// 128 + r % 16.
 __device__ __forceinline__ void decode8(const HeadView& h, std::int64_t row, int k, float (&w)[8]) {
     if (h.kind == HeadRows::Nvfp4) {
         const std::uint32_t packed = __ldg(reinterpret_cast<const std::uint32_t*>(h.codes + row * h.pitch + k / 2));
@@ -317,6 +330,25 @@ __device__ __forceinline__ void decode8(const HeadView& h, std::int64_t row, int
             const float2 pair = detail::decode_nvfp4_e2m1x2(static_cast<std::uint8_t>(packed >> (8 * j)));
             w[2 * j]          = __fmul_rn(__fmul_rn(pair.x, scale), h.alpha);
             w[2 * j + 1]      = __fmul_rn(__fmul_rn(pair.y, scale), h.alpha);
+        }
+        return;
+    }
+    if (h.kind == HeadRows::Rg16) {
+        const std::uint8_t* unit = h.codes + (row / 16 * (h.k / 16) + k / 16) * 144;
+        const int in_group = static_cast<int>(row % 16), shift = in_group < 8 ? 0 : 4;
+        const float scale = detail::decode_nvfp4_e4m3(__ldg(unit + 128 + in_group));
+#pragma unroll
+        for (int q = 0; q < 2; ++q) {
+            const std::uint32_t stored =
+                __ldg(reinterpret_cast<const std::uint32_t*>(unit + 32 * (k % 16 / 8 * 2 + q) + 4 * (in_group % 8)));
+            const std::uint32_t word = (stored >> shift) & 0x0F0F0F0Fu;
+#pragma unroll
+            for (int j = 0; j < 2; ++j) {
+                const std::uint32_t codes = word >> (16 * j);
+                const float2 pair = detail::decode_nvfp4_e2m1x2(static_cast<std::uint8_t>((codes & 0xFu) | ((codes >> 4) & 0xF0u)));
+                w[4 * q + 2 * j]     = __fmul_rn(__fmul_rn(pair.x, scale), h.alpha);
+                w[4 * q + 2 * j + 1] = __fmul_rn(__fmul_rn(pair.y, scale), h.alpha);
+            }
         }
         return;
     }
@@ -336,10 +368,11 @@ __device__ __forceinline__ void decode8(const HeadView& h, std::int64_t row, int
 
 // The exact score of `row` for the column in `x` (shared memory): lane l sums chunks l, l + 32, ... of eight weights
 // in order with fmaf, then the xor butterfly.
+template <int K>
 __device__ __forceinline__ float exact_row(const HeadView& h, std::int64_t row, const bf16* x, int lane) {
     float sum = 0.0f;
 #pragma unroll 4
-    for (int i = 0; i < kK / 8 / 32; ++i) {
+    for (int i = 0; i < K / 8 / 32; ++i) {
         const int chunk = lane + 32 * i;
         float w[8];
         decode8(h, row, chunk * 8, w);
@@ -364,27 +397,29 @@ struct TopkParams {
     float* scores;       // [16, T]
 };
 
+template <int K>
 struct TopkShared {
     SelectShared select;
-    __align__(16) bf16 x[kK];
+    __align__(16) bf16 x[K];
     float exact[kMaxRescored];
     int taken[kMaxRescored];
 };
 
+template <int K>
 __global__ void __launch_bounds__(kSelectThreads) wide_topk_kernel(TopkParams p) {
-    __shared__ TopkShared s;
+    __shared__ TopkShared<K> s;
     const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
     const int column = static_cast<int>(blockIdx.x);
     pdl::enter();
-    for (int i = tid; i < kK / 8; i += kSelectThreads) {
+    for (int i = tid; i < K / 8; i += kSelectThreads) {
         reinterpret_cast<uint4*>(s.x)[i] =
-            __ldcg(reinterpret_cast<const uint4*>(p.x + static_cast<std::size_t>(column) * kK) + i);
+            __ldcg(reinterpret_cast<const uint4*>(p.x + static_cast<std::size_t>(column) * K) + i);
     }
     const int n = select_rows(p.lists + static_cast<std::size_t>(column) * p.grid * kListLength, p.grid, p.margin,
                               kScreenedTopkCandidates, p.cap, s.select);
     __syncthreads();
     for (int e = warp; e < n; e += kSelectWarps) {
-        const float v = exact_row(p.head, s.select.rows[e], s.x, lane);
+        const float v = exact_row<K>(p.head, s.select.rows[e], s.x, lane);
         if (lane == 0) {
             s.exact[e] = v;
             s.taken[e] = 0;
@@ -433,7 +468,7 @@ __global__ void __launch_bounds__(kSelectThreads) wide_topk_kernel(TopkParams p)
 struct FitParams {
     HeadView head;
     std::int32_t rows;
-    std::int32_t groups;  // K / 64 (80, 40 or 32)
+    std::int32_t groups;  // K / 64
     std::uint8_t* codes;  // [R, K / 4]
     __half* scales;       // [R, K / 64]
 };
@@ -547,7 +582,7 @@ bool aligned16(const void* p) { return reinterpret_cast<std::uintptr_t>(p) % 16 
 
 std::size_t align256(std::size_t bytes) { return (bytes + 255) / 256 * 256; }
 
-// The head [R, k]: the top sixteen's at 5,120, the fit's at any screened_head_fit_width.
+// The head [R, k]: the top sixteen's at a screened_topk_width, the fit's at any screened_head_fit_width.
 HeadView head_view(const Weight& head, std::int32_t k) {
     const std::string shape = "[R, " + std::to_string(k) + "]";
     if (head.qtype == QType::NVFP4) {
@@ -556,6 +591,12 @@ HeadView head_view(const Weight& head, std::int32_t k) {
         (void)detail::validate_nvfp4_weight(head, "screened_head NVFP4 head");
         return {static_cast<const std::uint8_t*>(head.qdata), head.scales, HeadRows::Nvfp4, k / 2,
                 detail::nvfp4_a16_alpha(head), k};
+    }
+    if (head.qtype == QType::NVFP4_MUL) {
+        require(head.layout == QuantLayout::Rg16 && head.k == k && k % 64 == 0 && head.n % 16 == 0 && head.qdata != nullptr &&
+                    aligned16(head.qdata) && std::isfinite(head.weight_multiplier) && head.weight_multiplier > 0.0F,
+                "an nvfp4_mul head must be nvfp4_rg16_v1 " + shape);
+        return {static_cast<const std::uint8_t*>(head.qdata), nullptr, HeadRows::Rg16, 0, head.weight_multiplier, k};
     }
     if ((head.qtype == QType::FP8_E4M3FN_ROW_BF16 || head.qtype == QType::FP8_E4M3FN_ROW_F32) &&
         head.layout == QuantLayout::RowScale && head.k == k && head.padded_shape[1] == k && head.qdata != nullptr &&
@@ -566,7 +607,7 @@ HeadView head_view(const Weight& head, std::int32_t k) {
     require(head.qtype == QType::Q8_G32_FP16 && head.layout == QuantLayout::RowSplit && head.k == k &&
                 head.padded_shape[1] % 32 == 0 && head.padded_shape[1] >= k && head.qhigh == nullptr &&
                 head.qdata != nullptr && head.scales != nullptr && aligned16(head.qdata),
-            "the head must be an FP8 row-scaled, row-split q8_g32_fp16 or NVFP4 " + shape);
+            "the head must be an FP8 row-scaled, row-split q8_g32_fp16, NVFP4 or nvfp4_rg16_v1 " + shape);
     return {static_cast<const std::uint8_t*>(head.qdata), head.scales, HeadRows::Q8, head.padded_shape[1], 1.0f, k};
 }
 
@@ -595,14 +636,37 @@ int wide_screen_grid(int items) {
     return std::min(grid, items);
 }
 
-template <int Tiles>
+template <int K, int Tiles>
 void launch_wide_screen(const WideScreenParams& p, int grid, cudaStream_t stream) {
-    constexpr auto kernel = wide_screen_kernel<Tiles>;
-    constexpr int bytes   = wide_screen_shared_bytes<Tiles>();
+    constexpr auto kernel = wide_screen_kernel<K, Tiles>;
+    constexpr int bytes   = wide_screen_shared_bytes<K, Tiles>();
     static const cudaError_t configured =
         cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes);
     CUDA_CHECK(configured);
     CUDA_CHECK(pdl::launch_consumer({dim3(grid), dim3(kThreads), static_cast<std::size_t>(bytes), stream}, kernel, p));
+}
+
+// The call's screen in passes of at most Wide<K>::kPassTiles tiles, the last of the rest at the fewest; a column's lists
+// depend on that column alone, whatever pass, tile width or call holds it.
+template <int K>
+void launch_passes(const WideScreenParams& call, int grid, cudaStream_t stream) {
+    constexpr int kTiles = Wide<K>::kPassTiles;
+    for (std::int32_t first = 0; first < call.columns; first += kTiles * 8) {
+        WideScreenParams p = call;
+        p.columns          = std::min<std::int32_t>(kTiles * 8, call.columns - first);
+        p.x += static_cast<std::size_t>(first) * K;
+        p.lists += static_cast<std::size_t>(first) * grid * kListLength;
+        const int tiles = (p.columns + 7) / 8;
+        if (tiles == 1) {
+            launch_wide_screen<K, 1>(p, grid, stream);
+        } else if (tiles == 2) {
+            launch_wide_screen<K, 2>(p, grid, stream);
+        } else if (tiles == 3) {
+            launch_wide_screen<K, 3>(p, grid, stream);
+        } else if constexpr (kTiles >= 4) {
+            launch_wide_screen<K, 4>(p, grid, stream);
+        }
+    }
 }
 
 template <class Allocator>
@@ -621,7 +685,7 @@ void validate_topk_policy(const ScreenedHeadPolicy& policy) {
 std::size_t screened_head_screen_bytes(std::int32_t rows, std::int32_t width) {
     if (rows <= 0 || rows % kItemRows != 0 || !screened_head_fit_width(width)) {
         throw std::invalid_argument("screened_head_screen_bytes: rows a positive multiple of 16 and a screened width "
-                                    "(5,120, 2,560 or 2,048)");
+                                    "(6,656, 5,120, 2,560 or 2,048)");
     }
     return align256(static_cast<std::size_t>(rows) * (width / 4)) +
            align256(static_cast<std::size_t>(rows) * (width / 64) * 2);
@@ -631,7 +695,7 @@ Weight screened_head_screen(void* storage, std::int32_t rows, std::int32_t width
     if (storage == nullptr || !aligned16(storage) || rows <= 0 || rows % kItemRows != 0 ||
         !screened_head_fit_width(width)) {
         throw std::invalid_argument("screened_head_screen: aligned storage, rows a positive multiple of 16 and a "
-                                    "screened width (5,120, 2,560 or 2,048)");
+                                    "screened width (6,656, 5,120, 2,560 or 2,048)");
     }
     const std::size_t code_bytes = align256(static_cast<std::size_t>(rows) * (width / 4));
     Weight w;
@@ -655,7 +719,7 @@ Weight screened_head_screen(void* storage, std::int32_t rows, std::int32_t width
 }
 
 void screened_head_fit(const Weight& head, const Weight& screen, cudaStream_t stream) {
-    require(screened_head_fit_width(head.k), "the head's width must be 5,120, 2,560 or 2,048");
+    require(screened_head_fit_width(head.k), "the head's width must be 6,656, 5,120, 2,560 or 2,048");
     const HeadView view = head_view(head, head.k);
     validate_screen(screen, head.n, head.k);
     const FitParams p{.head   = view,
@@ -680,12 +744,13 @@ void screened_head_topk(const Tensor& x, const Weight& head, const Weight& scree
                         const ScreenedHeadPolicy& policy, Tensor& candidate_ids, Tensor& candidate_scores,
                         WorkspaceArena& workspace, cudaStream_t stream) {
     validate_topk_policy(policy);
-    const HeadView view = head_view(head, kK);
-    const std::int32_t R = head.n;
-    validate_screen(screen, R, kK);
-    require(x.data != nullptr && x.dtype == DType::BF16 && x.is_contiguous() && x.ne[0] == kK && x.ne[2] == 1 &&
+    const std::int32_t K = head.k, R = head.n;
+    require(screened_topk_width(K), "the head's width must be 6,656 or 5,120");
+    const HeadView view = head_view(head, K);
+    validate_screen(screen, R, K);
+    require(x.data != nullptr && x.dtype == DType::BF16 && x.is_contiguous() && x.ne[0] == K && x.ne[2] == 1 &&
                 x.ne[3] == 1 && x.ne[1] >= 1 && aligned16(x.data),
-            "x must be contiguous, aligned BF16 [5120, T] with T >= 1");
+            "x must be contiguous, aligned BF16 [K, T] with T >= 1");
     const std::int32_t T = x.ne[1];
     require(valid_rows >= kScreenedTopkCandidates && valid_rows <= R, "valid_rows must be in [16, R]");
     require(candidate_ids.data != nullptr && candidate_ids.dtype == DType::I32 && candidate_ids.is_contiguous() &&
@@ -698,24 +763,18 @@ void screened_head_topk(const Tensor& x, const Weight& head, const Weight& scree
     auto scope        = workspace.scope();
     const Tensor lists = allocate_lists(workspace, T);
     const int grid     = wide_screen_grid(R / kItemRows);
-    // Passes of 32 columns, the last of the rest at the fewest 8-column tiles; a column's lists depend on that column
-    // alone, whatever pass, tile width or call holds it.
-    for (std::int32_t first = 0; first < T; first += kPassColumns) {
-        const std::int32_t n = std::min<std::int32_t>(kPassColumns, T - first);
-        const WideScreenParams params{
-            .x          = static_cast<const bf16*>(x.data) + static_cast<std::size_t>(first) * kK,
-            .codes      = static_cast<const std::uint8_t*>(screen.qdata),
-            .scales     = static_cast<const std::uint8_t*>(screen.scales),
-            .rows       = R,
-            .valid_rows = valid_rows,
-            .columns    = n,
-            .lists      = static_cast<float2*>(lists.data) + static_cast<std::size_t>(first) * grid * kListLength};
-        switch ((n + 7) / 8) {
-        case 1: launch_wide_screen<1>(params, grid, stream); break;
-        case 2: launch_wide_screen<2>(params, grid, stream); break;
-        case 3: launch_wide_screen<3>(params, grid, stream); break;
-        default: launch_wide_screen<4>(params, grid, stream); break;
-        }
+    const WideScreenParams params{.x          = static_cast<const bf16*>(x.data),
+                                  .codes      = static_cast<const std::uint8_t*>(screen.qdata),
+                                  .scales     = static_cast<const std::uint8_t*>(screen.scales),
+                                  .rows       = R,
+                                  .valid_rows = valid_rows,
+                                  .columns    = T,
+                                  .lists      = static_cast<float2*>(lists.data)};
+    const bool narrow = K == kScreenedTopkHidden;
+    if (narrow) {
+        launch_passes<kScreenedTopkHidden>(params, grid, stream);
+    } else {
+        launch_passes<kScreenedTopkWideHidden>(params, grid, stream);
     }
     const TopkParams top{.x      = static_cast<const bf16*>(x.data),
                          .head   = view,
@@ -725,7 +784,8 @@ void screened_head_topk(const Tensor& x, const Weight& head, const Weight& scree
                          .cap    = policy.rescored,
                          .ids    = static_cast<std::int32_t*>(candidate_ids.data),
                          .scores = static_cast<float*>(candidate_scores.data)};
-    CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kSelectThreads), 0, stream}, wide_topk_kernel, top));
+    const auto rescore = narrow ? wide_topk_kernel<kScreenedTopkHidden> : wide_topk_kernel<kScreenedTopkWideHidden>;
+    CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kSelectThreads), 0, stream}, rescore, top));
 }
 
 } // namespace infernix::ops

@@ -2,7 +2,7 @@
 
 `--ablate FILE` removes one direction from a model's residual writes at runtime (directional ablation, the technique
 behind "abliterated" models), on every architecture Infernix runs: Qwen3.5 and Qwen3.6/3.8 dense (the 27Bs), Qwen3.5-MoE
-(the 35B-A3B, the 122B-A10B), Qwen3.8-Flash-Next and Inkling 2 Mini. The artifact is unchanged: the engine reads a small sidecar at
+(the 35B-A3B, the 122B-A10B), Qwen3.8-Flash-Next, Inkling 2 Mini and Muse Glimmer 1.5. The artifact is unchanged: the engine reads a small sidecar at
 startup, and without the flag nothing loads and nothing is hooked. A sidecar fitted to the refusal direction removes
 the model's refusals while the rest of its behaviour stays close to the original; [examples/ablate](../examples/ablate)
 holds an example for Qwen3.8-Flash-Next NVIDIA NVFP4 QAD Dense8, fitted by a contributor, with its measurements. No
@@ -57,6 +57,9 @@ kernels, and without `--ablate` nothing loads and every kernel is the one that r
   output. Each is cut inside the kernel that writes it, in separate instances of `mlp_entry` and of the next visit's
   entry (`final_mix` for the last), unrounded into the residual's one BF16 rounding; the convolutions' rings keep the
   uncut inputs, because a convolution's history is the model's own. A cut therefore launches no extra kernel.
+- **Muse Glimmer 1.5** norms each lane's output before it adds it to the residual, and the cut acts on that normed output
+  (BF16), inside the kernel that norms and adds it: `x = bf16(x + (y - alpha (d . y) d))`, the cut unrounded. A cut
+  launches no extra kernel.
 - **Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next with a loop adapter** (`--loop-adapter`,
   [Looped Qwen](looped-qwen.md)), with or without a `--lora` adapter beside it on the 27B, follow
   the same rule: the sidecar's layers are the artifact's stored layers, and each pass of a core layer is its own visit,
@@ -87,7 +90,7 @@ A sidecar is one [safetensors](https://huggingface.co/docs/safetensors) file, `N
 |---|---|
 | metadata `format` | `ablate-direction-v3` |
 | metadata `config` | one JSON object, as text: the cut's fields below |
-| tensor `direction` | F32 `[1, hidden]` (one row for every layer) or `[num_hidden_layers, hidden]` (one row a layer). `hidden` is the model's hidden size: 5120 on the 27Bs, 3072 on the 122B-A10B, 2560 on Qwen3.8-Flash-Next, 2304 on Inkling 2 Mini, 2048 on the 35B-A3B |
+| tensor `direction` | F32 `[1, hidden]` (one row for every layer) or `[num_hidden_layers, hidden]` (one row a layer). `hidden` is the model's hidden size: 6656 on Muse Glimmer 1.5, 5120 on the 27Bs, 3072 on the 122B-A10B, 2560 on Qwen3.8-Flash-Next, 2304 on Inkling 2 Mini, 2048 on the 35B-A3B |
 | tensor `gate` | F32 `[gate layers, hidden]`: the gate's rows, one unit row a gate layer, used as stored; present exactly when the config has a `gate` |
 
 The config's fields:
@@ -123,7 +126,7 @@ code, so it needs no package for it.
 
 ## Dynamic ablation
 
-`--dynamic-ablation on` (Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next, with `--ablate` and a sidecar that has a `gate`) applies the cut only to the
+`--dynamic-ablation on` (Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Muse Glimmer 1.5, with `--ablate` and a sidecar that has a `gate`) applies the cut only to the
 requests that need it. Every request starts on the stock model. When its prompt's prefill reaches the end of one of the
 prompt's user messages (its `<|end_message|>`: tool results, an assistant prefill or an answer opener are not the
 user's), the engine reads the gate's score there: over the gate's layers in order, the sum of each layer's weight times
@@ -192,6 +195,17 @@ these differences:
 - `/v1/score` is not gated, as on the Qwen4 models: its scoring Engine scores every window on the stock model, and the
   response has no `ablation_gate`.
 
+**Muse Glimmer 1.5** takes the option as Qwen3.8-27B does, with these differences:
+
+- A user message ends at the `<|eot|>` that closes a `<|start|>user` message. Tool results are the template's own `tool`
+  messages, so they are never read. Gate layer `l` reads row `l` of the 52 rows of 6,656 that `/v1/score` returns at
+  `"hidden_states_position": "last_user_end"`; the default layers are 19-45. No gate has been fitted for this model yet.
+- The model always reasons, so every request is compared with the `on` threshold.
+- A prompt call's size changes none of its bits here, so a call with more than 64 unread ends just stops after the 64th. The
+  call that cuts a request is dropped whole: the resumed request computes the prompt with the cut from the deepest cut state
+  in the cache, else from its start.
+- A prompt with an end still to read joins no prefill group, so a burst of short first messages loses that speed-up.
+
 - The decision is the request's: a pause, a resume or a Replay keeps it. It is a function of the prompt: the highest
   score of its user turns, against the threshold. An agent's tool turns (requests that end in tool results) take the
   decision of the user turns they follow: a tool result is not read. A user turn that reaches the threshold cuts every
@@ -241,7 +255,7 @@ these differences:
   request `ablated` with its gate decision and says `engine.ablation` is `"dynamic"` (`"always"` without the option):
   the [launcher](launcher.md#dashboard)'s **Recent requests** shows them.
 - Refused: without `--ablate`, with a sidecar that has no gate, with `--lossless`, and on the other models.
-- Where the gate comes from: `tools/ablate` writes one into every Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next sidecar it exports unless told not to
+- Where the gate comes from: `tools/ablate` writes one into every Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Muse Glimmer 1.5 sidecar it exports unless told not to
   (`--no-gate`), and its `gate` command adds one to a sidecar the same run made without it. A sidecar from elsewhere
   without a gate runs always on only. The gate is not read without `--dynamic-ablation on`.
 
@@ -288,20 +302,20 @@ states recorded through `/v1/score`, thresholds from 87 bare JailbreakBench harm
 
 ## Where it applies
 
-- Every architecture: Qwen3.5 dense, Qwen3.5-MoE (resident and offloaded experts), Qwen3.8-Flash-Next and Inkling 2 Mini
-  (the default, `--q8-weights`, `--a8-activations`, `--a16-activations` and `--reproducible` routes).
+- Every architecture: Qwen3.5 dense, Qwen3.5-MoE (resident and offloaded experts), Qwen3.8-Flash-Next, Muse Glimmer 1.5 and
+  Inkling 2 Mini (the default, `--q8-weights`, `--a8-activations`, `--a16-activations` and `--reproducible` routes).
 - Every product command takes it: `infernix-serve`, `infernix` (the CLI), `infernix-perplexity` (which scores the cut
   model) and `infernix-bench`, and the launcher's configure page has an **Ablation sidecar** field. What a run applied
   is recorded beside the startup log line: `server_start.artifact.ablate_sidecar` in the request log,
   `execution.ablate_sidecar` in `infernix-perplexity`'s `report.json`, and `config.ablate` and `load.ablate_sidecar`
   in an `infernix-bench` report.
 - Not with `--lossless` (refused).
-- `--dynamic-ablation on` (Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.8-Flash-Next): only the requests the sidecar's
+- `--dynamic-ablation on` (Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.8-Flash-Next, Muse Glimmer 1.5): only the requests the sidecar's
   gate sends to it are cut
   ([Dynamic ablation](#dynamic-ablation)).
 - The drafters (MTP, DFlash, DFlash2, Inkling 2's DSpark, n-gram) are not cut: they propose and the cut model verifies,
   so the output is the cut model's. A cut that moves the model's choices lowers the acceptance rate.
-- With `--lora` (the Qwen3.5 dense models, Qwen4-35B-A3B and Inkling 2) both apply: the adapter's term is part of each lane's write
+- With `--lora` (the Qwen3.5 dense models, Qwen4-35B-A3B, Inkling 2 and Muse Glimmer 1.5) both apply: the adapter's term is part of each lane's write
   the cut acts on.
 - The saved prefix cache (`--prefix-cache-file`) belongs to the artifact and the sidecar: a cache saved without the
   sidecar, or with another (or a changed one), is not reused.

@@ -38,6 +38,13 @@ struct SwiGluProducerThreads<S> {
     static constexpr int value = S::kProducerThreads;
 };
 
+// The staged product of a gate and an up value, before its rounding to BF16, and whether a plane's codes are encoded with the
+// reciprocal quotient (quantize_nvfp4_k16_pairs).
+struct SwiGluProduct {
+    static constexpr bool kReciprocalCodes = false;
+    __device__ __forceinline__ static float value(float gate, float up) { return silu(gate) * up; }
+};
+
 struct SwiGluTokenMajorMmaEpilogue {
     __device__ __forceinline__ float apply_pair(int, int, float gate, float up) const {
         return silu(gate) * up;
@@ -58,9 +65,9 @@ struct SwiGluTokenMajorMmaEpilogue {
             __syncthreads();
     }
 
-    // Writes silu(gate) * up of the tile, rounded to BF16, to `scratch` as [token][row] with a row stride of
+    // Writes silu(gate) * up of the tile (Product), rounded to BF16, to `scratch` as [token][row] with a row stride of
     // kBlockRows / 2 + 8 elements, and synchronizes the consumer threads after it.
-    template <class S>
+    template <class S, class Product = SwiGluProduct>
     __device__ __forceinline__ static void stage(unsigned char* scratch,
                                                  float (&acc)[S::kMmaTokens][S::kMmaRows][4]) {
         static_assert(S::kMmaRows % 2 == 0);
@@ -79,9 +86,9 @@ struct SwiGluTokenMajorMmaEpilogue {
                 const auto& gate = acc[mt][mr];
                 const auto& up   = acc[mt][mr + gate_fragments];
                 *reinterpret_cast<__nv_bfloat162*>(final_tile + token * stride + row) =
-                    __floats2bfloat162_rn(silu(gate[0]) * up[0], silu(gate[1]) * up[1]);
+                    __floats2bfloat162_rn(Product::value(gate[0], up[0]), Product::value(gate[1], up[1]));
                 *reinterpret_cast<__nv_bfloat162*>(final_tile + (token + 8) * stride + row) =
-                    __floats2bfloat162_rn(silu(gate[2]) * up[2], silu(gate[3]) * up[3]);
+                    __floats2bfloat162_rn(Product::value(gate[2], up[2]), Product::value(gate[3], up[3]));
             }
         }
         synchronize<S>();
@@ -113,7 +120,7 @@ struct SwiGluTokenMajorMmaEpilogue {
 // or in the TMA route's tiles (`Layout`, codes K-tile-major as nvfp4_tiled_code_offset). A CTA's product rows are
 // 16-aligned whole groups. A tiled plane is read in whole token tiles, so the tokens of a CTA's tile past the call get
 // zero codes and scales, as the quantizer writes them.
-template <int Terms, Nvfp4ScaleLayout Layout = Nvfp4ScaleLayout::RowMajor>
+template <int Terms, Nvfp4ScaleLayout Layout = Nvfp4ScaleLayout::RowMajor, class Product = SwiGluProduct>
 struct SwiGluA4PlanesEpilogue : SwiGluTokenMajorMmaEpilogue {
     std::uint8_t* codes;
     std::uint8_t* scales;
@@ -162,7 +169,7 @@ struct SwiGluA4PlanesEpilogue : SwiGluTokenMajorMmaEpilogue {
         static_assert(Layout == Nvfp4ScaleLayout::RowMajor || S::kBlockTokens % kNvfp4ScaleTileTokens<Layout> == 0,
                       "a tiled plane's padding is written by the CTA whose token tile holds it");
         const int tid = static_cast<int>(threadIdx.x) - kProducers<S>;
-        stage<S>(scratch, acc);
+        stage<S, Product>(scratch, acc);
         const auto* final_tile = reinterpret_cast<const __nv_bfloat16*>(scratch);
         const int groups_per_row = down_input_rows / 16;
         // Four lanes a group (quantize_nvfp4_terms_k16_quad): lane q encodes the group's elements 4q..4q+3.
@@ -187,7 +194,7 @@ struct SwiGluA4PlanesEpilogue : SwiGluTokenMajorMmaEpilogue {
             }
             std::uint16_t group_codes[Terms];
             std::uint8_t group_scales[Terms];
-            quantize_nvfp4_terms_k16_quad<Terms>(final_tile + token * stride + local + 4 * q, input_scale_divisor, quad,
+            quantize_nvfp4_terms_k16_quad<Terms, Product::kReciprocalCodes>(final_tile + token * stride + local + 4 * q, input_scale_divisor, quad,
                                                  group_codes, group_scales);
             const std::int64_t code_at  = code_offset(column, group) + 2 * q;
             const std::int64_t scale_at = scale_offset(column, group, groups_per_row);

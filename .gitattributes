@@ -21,3 +21,6 @@
 /tools/freq_corpus/fixtures/**/*.i64 binary
 # An ablation sidecar's direction is raw float32: no line-ending conversion, no text diff.
 /examples/ablate/**/*.bin binary
+
+# Frozen Muse full-vocabulary quality benchmark data.
+/tests/models/muse_glimmer/fixtures/muse_quality_holdout_v1.json eol=lf

@@ -1,0 +1,135 @@
+#pragma once
+
+// Muse Glimmer 1.5's target forward: 52 layers over the lane state of program/state.h, at every batch and width.
+//
+// A call is `batch` lanes of `width` consecutive positions, lane by lane. Every host decision reaches the kernels through
+// device words (CallWords), so a captured call runs at any positions, lanes and pages.
+//
+// Column invariance. The two W4A16 attention projections run on their column-invariant route, as fast as any other 16-bit one
+// at every width, and every other Op gives a column the same bits at any width. A lane's logits therefore depend on its own
+// tokens alone: not on the batch, nor on whether a prompt call of any size, a draft round, a plain step or a replay computed
+// them. With prompt-a4-residual a prompt's columns take those two projections' activations as two 4-bit terms, again at
+// every width: the logits then depend on which tokens were the prompt's, and still on nothing else.
+
+#include "artifact/binder.h"
+#include "core/arena.h"
+#include "core/layout.h"
+#include "core/tensor.h"
+#include "core/weight.h"
+#include "models/ablate/parameters.h"
+#include "models/muse_glimmer/execution/lora.h"
+#include "models/muse_glimmer/program/state.h"
+#include "models/muse_glimmer/text_parameters.h"
+
+#include <array>
+#include <functional>
+#include <cstddef>
+#include <cstdint>
+#include <optional>
+#include <span>
+
+namespace infernix::models::muse_glimmer {
+
+// Device I32 words of one call, laid out for `capacity` rows: the host writes [0, upload_words) in one copy.
+struct CallWords {
+    static constexpr std::uint32_t kLaneWords = 8;
+
+    int* base              = nullptr;
+    std::uint32_t capacity = 0;
+
+    [[nodiscard]] static constexpr std::size_t words(std::uint32_t rows) noexcept {
+        return 3 * kLaneWords + 4 * static_cast<std::size_t>(rows);
+    }
+    [[nodiscard]] int* firsts() const noexcept { return base; }              // [batch] the lane's first position
+    [[nodiscard]] int* lanes() const noexcept { return base + kLaneWords; }  // [batch] its state slot
+    [[nodiscard]] int* maps() const noexcept { return base + 2 * kLaneWords; } // [batch] its row of the page tables
+    [[nodiscard]] int* positions() const noexcept { return base + 3 * kLaneWords; } // [rows]
+    [[nodiscard]] int* page_rows() const noexcept { return positions() + capacity; }  // [rows] row of the global planes
+    [[nodiscard]] int* ring_rows() const noexcept { return page_rows() + capacity; }  // [rows] row of the local planes
+    [[nodiscard]] int* ids() const noexcept { return ring_rows() + capacity; }        // [rows] last: a draft round fills it
+};
+
+// Layer outputs at some of a call's columns, for --dynamic-ablation's gate.
+struct TrunkProbe {
+    std::span<const std::uint32_t> layers, columns;
+    void* rows = nullptr; // BF16 [H, layers, columns]
+};
+
+struct TrunkCall {
+    std::uint32_t batch = 1, width = 1;
+    CallWords words;
+    CallWords host;                    // the words as the host wrote them; the lossless route reads them
+    const int* tables       = nullptr; // the execution tables, [pages_per_lane, lanes]
+    std::uint32_t last      = 0;       // the largest first position, or, when `replayed`, the largest of any launch
+    bool replayed           = false;   // captured into a graph
+    bool terms              = false;   // prompt-a4-residual: the attention projections' activations as 4-bit terms
+    bool int8_scores        = false;   // prompt-int8-scores and prompt-pv8: the global layers' attention over an INT8 history on
+    bool pv8                = false;   // integer tensor cores (target_attention_mma.h); another history ignores them
+    // Called once the rows' text embeddings are enqueued, to overlay media rows on them (BF16 [H, rows]).
+    const std::function<void(const Tensor&)>* embedded = nullptr;
+    Tensor logits;                     // FP32 [V, n], the call's last n rows; no data: none
+    const int* logit_rows   = nullptr; // [n], device: those rows instead of the last
+    bool whole              = false;   // an unsplit attention: the workspace is sized for the rounds' rows alone
+    // The batch's lanes are paths of one lane's tree, each reading its own rows after the lane's history: BF16 and FP16
+    // [256, rows, 2, kTargetLocalLayers], where the local layers' K and V stay (kernels::store_path moves a path's into the ring).
+    void* paths             = nullptr;
+    void* taps              = nullptr; // BF16 [5 H, rows]: the outputs of layers 1, 13, 25, 37 and 49 (the drafter's)
+    void* hidden            = nullptr; // BF16 [H, layers]: every layer's output at the call's first row
+    void* columns           = nullptr; // BF16 [H, rows]: the last layer's output, what head() takes
+    const TrunkProbe* probe = nullptr;
+    // --ablate: U8 [lanes] on the device, 0 for a lane it leaves alone; null: every lane is cut.
+    const std::uint8_t* cut_lanes = nullptr;
+    // Layers [begin, end) alone, over the workspace the layers before them left: a call in parts, not a lossless one's.
+    std::uint32_t begin = 0, end = kTargetLayers;
+};
+
+struct TrunkRoute {
+    bool lossless    = false; // --lossless (lossless.cpp)
+    bool reference   = false; // a lossless trunk's design reference: the MLP's 4-bit inputs and V's FP16 storage, each exact
+    bool bf16_logits = false; // --logits-dtype bf16: the head's sums rounded to BF16, before the multiplier and the softcap
+};
+
+class TextTrunk {
+public:
+    TextTrunk(const TextBindings& binding, const artifact::MaterializedArtifact& storage,
+              const LoraBinding* lora = nullptr, const AblateSidecarBinding* ablate = nullptr, TrunkRoute route = {});
+
+    // Workspace of calls of up to `rows` rows over all lanes; `split_rows`: the widest decode or verification call.
+    [[nodiscard]] static std::size_t workspace_bytes(std::uint32_t rows, std::uint32_t split_rows, bool lora);
+
+    // A lossless trunk's, of lanes of up to `context` positions; with an adapter of rank `lora` (0: none) and heads of up to
+    // `bf16_rows` rows of BF16 logits (0: FP32 ones).
+    [[nodiscard]] static std::size_t lossless_workspace_bytes(std::uint32_t rows, std::uint32_t context, std::uint32_t lora,
+                                                              std::uint32_t bf16_rows);
+
+    // Enqueues a call. `state` over `backing`; `workspace` 256-byte aligned. A lossless trunk (--lossless, lossless.cpp)
+    // runs its calls eagerly and stores V as BF16.
+    void enqueue(const TrunkCall& call, const TargetStateLayout& state, DeviceSpan backing, DeviceSpan workspace,
+                 cudaStream_t stream) const;
+
+    // Logits (FP32 [V, n]) of n of a call's columns (TrunkCall::columns), in the workspace of a call of at least n rows.
+    void head(const Tensor& columns, Tensor& logits, DeviceSpan workspace, cudaStream_t stream) const;
+
+private:
+    void head(const Tensor& columns, Tensor& normed, Tensor& logits, WorkspaceArena& scratch, cudaStream_t stream) const;
+
+    void enqueue_lossless(const TrunkCall& call, const TargetStateLayout& state, DeviceSpan backing, DeviceSpan workspace,
+                          cudaStream_t stream) const;
+    void head_lossless(const Tensor& columns, Tensor& normed, Tensor& logits, WorkspaceArena& scratch, cudaStream_t stream) const;
+
+    struct Layer {
+        Tensor input_norm, post_attention_norm, mlp_norm, post_mlp_norm;
+        Weight qkvg, output, gate_up, down;
+    };
+
+    TextConfig config_;
+    Weight embedding_, head_;
+    Tensor final_norm_;
+    std::array<Layer, kTargetLayers> layers_;
+    std::optional<LoraTerms> lora_; // --lora
+    std::optional<LosslessLoraTerms> lossless_lora_; // the same on the lossless route
+    std::optional<AblateParameters> ablate_; // --ablate
+    TrunkRoute route_;
+};
+
+} // namespace infernix::models::muse_glimmer

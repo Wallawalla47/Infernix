@@ -826,6 +826,27 @@ void test_option_support() {
               model_kind(moe_off) == ModelKind::Qwen35MoeOffloaded && model_kind(next) == ModelKind::FlashNext &&
               model_kind(inkling) == ModelKind::Inkling2 && model_kind(kind("other")) == ModelKind::Unknown,
           "the model kinds");
+    ScannedModel muse        = kind("muse_glimmer_text");
+    muse.family              = "muse-glimmer-30b";
+    muse.accepts_draft_model = true;
+    check(model_kind(muse) == ModelKind::MuseGlimmer && supports_context_auto(muse) &&
+              supports_option(serve_table(), muse, "--draft-model") && supports_option(serve_table(), muse, "--no-cuda-graph") &&
+              spec_values(muse) == std::vector<std::string>{"off", "auto", "dflash2"},
+          "Muse Glimmer takes its DFlash2 companion and an automatic context");
+    ScannedModel drafting        = muse; // the artifact that holds the drafter
+    drafting.has_dflash2         = true;
+    drafting.accepts_draft_model = false;
+    check(spec_values(drafting) == std::vector<std::string>{"off", "auto", "dflash2"} &&
+              !supports_option(serve_table(), drafting, "--draft-model") && supports_option(serve_table(), drafting, "--draft-tokens"),
+          "Muse Glimmer with its drafter in the artifact needs no companion");
+    for (const char* flag : {"--kv-dtype", "--lossless", "--lora", "--ablate", "--ngram-draft-tokens", "--dynamic-ablation", "--embedding-host",
+                             "--draft-tree-nodes", "--ngram-tree-nodes", "--ngram-archive-mib", "--logits-dtype", "--reasoning-loop"}) {
+        check(supports_option(serve_table(), muse, flag), (std::string("Muse Glimmer takes ") + flag).c_str());
+    }
+    for (const char* flag : {"--a8-activations", "--a16-activations", "--expert-ram-mib", "--preserve-thinking",
+                             "--tolerant-tool-calls", "--vision"}) {
+        check(!supports_option(serve_table(), muse, flag), (std::string("Muse Glimmer does not take ") + flag).c_str());
+    }
     // One row each of what the Engine accepts and refuses.
     const auto row = [&](const char* flag, bool d, bool m, bool o, bool f, bool i) {
         check(supports_option(serve_table(), dense, flag) == d && supports_option(serve_table(), moe, flag) == m &&

@@ -19,6 +19,7 @@
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/context_cache/hybrid_resource_manager.h"
 #include "runtime/engine/model_instance.h"
+#include "runtime/engine/muse_glimmer_instance.h"
 #include "runtime/engine/inkling2_instance.h"
 #include "runtime/engine/model_shelf.h"
 #include "runtime/engine/stop_request.h"
@@ -112,10 +113,13 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
     std::vector<std::filesystem::path> dflash2_companions;
     bool dspine2_draft_model = false;
     std::exception_ptr unreadable;
+    bool muse = false, muse_drafter = false;
     bool inkling2 = false, inkling2_drafter = false, inkling2_ranking = false;
     std::vector<std::filesystem::path> inkling2_companions;
     try {
         const artifact::Reader reader(engine_options.artifact_path);
+        muse             = runtime::artifact_is_muse_glimmer(reader);
+        muse_drafter     = runtime::artifact_has_muse_glimmer_drafter(reader);
         inkling2         = runtime::artifact_is_inkling2(reader);
         inkling2_drafter = inkling2 && runtime::artifact_has_inkling2_drafter(reader);
         inkling2_ranking = inkling2 && reader.directory().bindings.contains("proposal/token_rank");
@@ -125,6 +129,10 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
             inkling2_companions = runtime::inkling2_dflash2_companions_beside(engine_options.artifact_path, reader.directory());
         }
     } catch (const std::exception&) {}
+    if (muse) {
+        architecture = models::Architecture::MuseGlimmer;
+        return runtime::normalize_muse_glimmer_options(std::move(engine_options), muse_drafter);
+    }
     if (inkling2) { // its own options (runtime/engine/inkling2_instance.h); none of the Qwen families' defaults apply
         architecture = models::Architecture::Inkling2Loop;
         return runtime::normalize_inkling2_options(std::move(engine_options), inkling2_drafter, inkling2_companions,
@@ -167,7 +175,7 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
 }
 
 runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefaults& defaults,
-                                                        SamplingMode mode, RequestOptions options) {
+                                                        SamplingMode mode, RequestOptions options, bool muse_sampling) {
     if (options.execution.thinking.budget && *options.execution.thinking.budget == 0) {
         throw std::invalid_argument("thinking budget must be positive");
     }
@@ -188,7 +196,8 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
     runtime::validate_constraint_shape(constraint, options.execution.thinking, options.execution.requested_output_tokens);
     runtime::ResolvedRequestOptions resolved;
     resolved.execution.sampling =
-        runtime::resolve_sampling(defaults, mode, options.execution.sampling, options.constraint.has_value());
+        runtime::resolve_sampling(defaults, mode, options.execution.sampling, options.constraint.has_value(),
+                                  muse_sampling ? runtime::kMuseGlimmerTopKLimit : runtime::kTopKLimit);
     resolved.execution.requested_output_tokens = options.execution.requested_output_tokens;
     resolved.execution.allow_prefix_reuse      = options.execution.allow_prefix_reuse;
     resolved.execution.thinking                = options.execution.thinking;
@@ -209,7 +218,9 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
 class PreparedPrompt::Impl {
 public:
     // The prompt of the Engine's model family: Qwen3.5's frontend (Qwen3.5 and Qwen3.8-Flash-Next) or Inkling 2's.
-    using Value = std::variant<models::qwen3_5::PreparedPrompt, models::inkling2::PreparedPrompt>;
+    using Value = std::variant<models::qwen3_5::PreparedPrompt, models::inkling2::PreparedPrompt
+                               , models::muse_glimmer::PreparedPrompt
+                               >;
 
     template <class Prepared>
     Impl(PromptSummary prompt_summary, PromptPreparationStats preparation, SamplingMode mode, Prepared prepared)
@@ -451,13 +462,19 @@ public:
     // Inkling 2: the common cores over its own frontend and Program.
     using Inkling2Core        = runtime::EngineCore<runtime::Inkling2Instance>;
     using Inkling2ScoringCore = runtime::CausalScoreCore<runtime::Inkling2Instance>;
+    using MuseGlimmerCore        = runtime::EngineCore<runtime::MuseGlimmerInstance>;
+    using MuseGlimmerScoringCore = runtime::CausalScoreCore<runtime::MuseGlimmerInstance>;
     using Core = std::variant<std::monostate, std::unique_ptr<GenerationCore>, std::unique_ptr<ScoringCore>,
                               std::unique_ptr<Qwen4Core>, std::unique_ptr<Qwen4ScoringCore>,
-                              std::unique_ptr<Inkling2Core>, std::unique_ptr<Inkling2ScoringCore>>;
+                              std::unique_ptr<Inkling2Core>, std::unique_ptr<Inkling2ScoringCore>
+                              , std::unique_ptr<MuseGlimmerCore>, std::unique_ptr<MuseGlimmerScoringCore>
+                              >;
     template <class CoreState>
     static constexpr bool kScoring = std::is_same_v<CoreState, std::unique_ptr<ScoringCore>> ||
                                      std::is_same_v<CoreState, std::unique_ptr<Qwen4ScoringCore>> ||
-                                     std::is_same_v<CoreState, std::unique_ptr<Inkling2ScoringCore>>;
+                                     std::is_same_v<CoreState, std::unique_ptr<Inkling2ScoringCore>>
+                                     || std::is_same_v<CoreState, std::unique_ptr<MuseGlimmerScoringCore>>
+                                     ;
 
     const std::uint64_t identity = g_engine_identities.fetch_add(1, std::memory_order_relaxed) + 1;
 
@@ -485,6 +502,24 @@ public:
         // The host's idle page-locked expert chunks serve a Qwen4 start only: another family's start (whose model the
         // shelf drops from a Qwen4 switch too) would hold them idle beside its own RAM plan (RX-1396).
         if (slot_pool && architecture != models::Architecture::Qwen4) { slot_pool->release_idle(); }
+        if (architecture == models::Architecture::MuseGlimmer) {
+            // Muse is resident but not yet a kept-weight ModelShelf kind.
+            if (shelf) { shelf->release(); }
+            auto constructed  = runtime::construct_muse_glimmer(options, device);
+            options           = std::move(constructed.options);
+            muse              = std::move(constructed.instance);
+            load              = std::move(constructed.load);
+            model_metadata    = std::move(constructed.model_metadata);
+            sampling_defaults = muse->frontend.sampling_defaults();
+            StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
+            if (options.purpose == EnginePurpose::CausalScoring) {
+                core = std::make_unique<MuseGlimmerScoringCore>(*muse, device);
+            } else {
+                core = std::make_unique<MuseGlimmerCore>(*muse, device, options);
+            }
+            finalize_phase.complete();
+            return;
+        }
         if (architecture == models::Architecture::Inkling2Loop) {
             auto constructed    = runtime::construct_inkling2(options, device, nullptr, shelf);
             options             = std::move(constructed.options);
@@ -647,11 +682,13 @@ public:
     // Calls `f` with the model family's frontend (Qwen3.5's for Qwen3.5 and Qwen3.8-Flash-Next, Inkling 2's).
     template <class F>
     decltype(auto) with_frontend(F&& f) const {
+        if (muse != nullptr) { return std::forward<F>(f)(muse->frontend); }
         if (inkling != nullptr) { return std::forward<F>(f)(inkling->frontend); }
         return std::forward<F>(f)(qwen4 != nullptr ? qwen4->frontend : active->frontend);
     }
 
     [[nodiscard]] std::uint32_t capacity() const {
+        if (muse != nullptr) { return muse->capacity; }
         if (inkling != nullptr) { return inkling->capacity; }
         return qwen4 != nullptr ? qwen4->capacity : active->capacity;
     }
@@ -665,6 +702,7 @@ public:
     std::unique_ptr<runtime::ModelInstance> active;
     std::unique_ptr<runtime::Qwen4Instance> qwen4;
     std::unique_ptr<runtime::Inkling2Instance> inkling;
+    std::unique_ptr<runtime::MuseGlimmerInstance> muse;
     LoadSummary load;
     ModelMetadata model_metadata;
     ModelSamplingDefaults sampling_defaults;
@@ -812,6 +850,10 @@ EnginePlan Engine::plan(EngineOptions engine_options) {
     // reads is the free memory a start would read.
     DeviceContext device = initialize_device(options);
     EnginePlan plan;
+    if (architecture == models::Architecture::MuseGlimmer) {
+        (void)runtime::construct_muse_glimmer(options, device, &plan);
+        return plan;
+    }
     if (architecture == models::Architecture::Inkling2Loop) {
         (void)runtime::construct_inkling2(options, device, &plan);
     } else if (architecture == models::Architecture::Qwen4) {
@@ -924,13 +966,15 @@ ScoreResult Engine::score_tokens(std::vector<TokenId> tokens, std::uint32_t firs
     if (options.prompt_hidden_states && impl_->options.lossless) {
         throw std::invalid_argument("score_tokens prompt_hidden_states is not offered on the lossless route");
     }
-    // The last user message's end is found by the Qwen-template Programs (their gate's turn ends,
+    // The last user message's end is found by the Qwen-template and Muse Glimmer Programs (their gate's turn ends,
     // models/ablate/turns.h); Inkling 2 has no such readout.
     if (options.hidden_states_at_last_user_end &&
         !std::holds_alternative<std::unique_ptr<Impl::Qwen4ScoringCore>>(impl_->core) &&
-        !std::holds_alternative<std::unique_ptr<Impl::ScoringCore>>(impl_->core)) {
+        !std::holds_alternative<std::unique_ptr<Impl::ScoringCore>>(impl_->core) &&
+        !std::holds_alternative<std::unique_ptr<Impl::MuseGlimmerScoringCore>>(impl_->core)) {
         throw std::invalid_argument("score_tokens hidden states at the last user message's end are offered on the "
-                                    "Qwen chat-template models (Qwen3.8, Qwen3.8-Flash-Next, Qwen4-35B-A3B) only");
+                                    "Qwen chat-template models (Qwen3.8, Qwen3.8-Flash-Next, Qwen4-35B-A3B) and Muse "
+                                    "Glimmer 1.5 only");
     }
     const bool hidden_states          = options.prompt_hidden_states;
     const bool argmax_only = options.argmax_only;
@@ -1009,7 +1053,8 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     }
 
     runtime::ResolvedRequestOptions resolved_options = resolve_request_options(
-        impl_->sampling_defaults, prompt.impl_->sampling_mode, std::move(options));
+        impl_->sampling_defaults, prompt.impl_->sampling_mode, std::move(options),
+        impl_->architecture == models::Architecture::MuseGlimmer);
     if (prompt.impl_->templated) {
         resolved_options.execution.templated_thinking = prompt.impl_->summary.starts_in_reasoning;
     }

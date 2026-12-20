@@ -1,0 +1,614 @@
+#include "media/decode/decode.h"
+#include "models/muse_glimmer/frontend/frontend.h"
+#include "runtime/prefix_cache/block_hash.h"
+
+#include <algorithm>
+#include <array>
+#include <cstdlib>
+#include <filesystem>
+#include <fstream>
+#include <iostream>
+#include <iterator>
+#include <nlohmann/json.hpp>
+#include <random>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+
+namespace {
+
+namespace muse = infernix::models::muse_glimmer;
+using namespace infernix;
+using Json = nlohmann::ordered_json;
+using Path = std::filesystem::path;
+
+std::string read(const Path& file) {
+    std::ifstream f(file, std::ios::binary);
+    if (!f) { throw std::runtime_error("cannot read " + file.string()); }
+    return {std::istreambuf_iterator<char>(f), {}};
+}
+
+void require(bool good, std::string_view why) {
+    if (!good) { throw std::runtime_error(std::string(why)); }
+}
+
+template<class F>
+void rejects(F action, std::string_view why) {
+    try { action(); } catch (const std::invalid_argument&) { return; }
+    require(false, why);
+}
+
+ChatRole role(std::string_view name) {
+    if (name == "system") { return ChatRole::System; }
+    if (name == "developer") { return ChatRole::Developer; }
+    if (name == "user") { return ChatRole::User; }
+    if (name == "assistant") { return ChatRole::Assistant; }
+    if (name == "tool") { return ChatRole::Tool; }
+    throw std::runtime_error("bad goldens role");
+}
+
+PromptInput prompt(const Json& data) {
+    PromptInput out;
+    out.options.chat_template_kwargs_json = data["kwargs"].dump();
+    if (data.contains("tools")) {
+        for (auto tool : data["tools"]) {
+            if (tool.value("defer_loading", false)) {
+                tool.erase("defer_loading");
+                out.options.deferred_tool_jsons.push_back(tool.dump());
+            } else {
+                out.options.tool_jsons.push_back(tool.dump());
+            }
+        }
+    }
+    for (const auto& item : data["messages"]) {
+        ChatMessage msg;
+        msg.role = role(item["role"].get<std::string>());
+        const auto& content = item["content"];
+        if (content.is_string()) {
+            msg.parts.push_back({.text = content.get<std::string>()});
+        } else {
+            for (const auto& part : content) {
+                const auto type = part["type"].get<std::string>();
+                if (type == "text") {
+                    msg.parts.push_back({.text = part["text"].get<std::string>()});
+                } else {
+                    require(type == "image" || type == "video", "unknown test content part");
+                    msg.parts.push_back({.kind = MessagePartKind::Media,
+                        .media = {.kind = type == "image" ? MediaKind::Image : MediaKind::Video}});
+                }
+            }
+        }
+        msg.reasoning_content = item.value("reasoning_content", std::string{});
+        msg.tool_call_id = item.value("tool_call_id", std::string{});
+        if (item.contains("tool_calls")) {
+            for (const auto& c : item["tool_calls"]) {
+                msg.tool_calls.push_back({c["id"].get<std::string>(), c["function"]["name"].get<std::string>(),
+                                          c["function"]["arguments"].dump()});
+            }
+        }
+        out.messages.push_back(std::move(msg));
+    }
+    return out;
+}
+
+// The tokens of generated text whose <|start|>, <|message|>, <|eom|> and <|eot|> are the model's own.
+std::vector<TokenId> generated(const muse::Frontend& f, std::string_view text) {
+    static constexpr std::array marks{std::pair{"<|start|>", muse::kMessageStart}, std::pair{"<|message|>", muse::kMessageBody},
+                                      std::pair{"<|eom|>", muse::kEndMessage}, std::pair{"<|eot|>", muse::kEndTurn}};
+    std::vector<TokenId> out;
+    while (!text.empty()) {
+        std::size_t at = text.size();
+        const std::pair<const char*, TokenId>* next = nullptr;
+        for (const auto& mark : marks) {
+            if (const auto found = text.find(mark.first); found < at) { at = found, next = &mark; }
+        }
+        for (const TokenId id : f.tokenize_text(text.substr(0, at))) { out.push_back(id); }
+        if (!next) { break; }
+        out.push_back(next->second);
+        text.remove_prefix(at + std::string_view(next->first).size());
+    }
+    return out;
+}
+
+struct Walk {
+    bool legal = true;       // every token was in its position's mask
+    std::size_t refused = 0; // the first that was not
+    bool finished = false;
+    std::string content, reasoning;
+    std::vector<GeneratedToolCall> calls;
+};
+
+// Feeds a turn token by token, each checked against its position's mask. `strays`: tokens no mask may hold.
+Walk walk(const muse::Frontend& f, muse::OutputSession& session, std::string_view turn, std::span<const TokenId> strays = {}) {
+    Walk out;
+    const auto ids = generated(f, turn);
+    std::vector<std::uint32_t> words((202048 + 31) / 32);
+    const auto held = [&](TokenId id) { return (words[static_cast<std::size_t>(id) / 32] >> (id % 32) & 1U) != 0; };
+    for (std::size_t i = 0; i < ids.size(); ++i) {
+        if (session.constrained()) {
+            require((session.grammar_masks({}, words, {}).dead & 1U) == 0, "a legal turn met a dead end");
+            for (const TokenId id : strays) { require(!held(id), "a mask holds a token the turn never admits"); }
+            if (!held(ids[i])) {
+                out.legal = false, out.refused = i;
+                return out;
+            }
+        }
+        const auto step = [&] {
+            try {
+                return session.preview_model(std::span(ids).subspan(i, 1), 4096, FinishReason::OutputLimit);
+            } catch (const std::exception& error) {
+                throw std::runtime_error(std::string(error.what()) + " at token " + std::to_string(i) + " (" +
+                                         std::to_string(ids[i]) + ") of " + std::string(turn));
+            }
+        }();
+        for (const auto& delta : session.commit_preview()) {
+            (delta.channel == OutputChannel::Reasoning ? out.reasoning : out.content) += delta.text;
+        }
+        out.finished = step.finished();
+    }
+    out.calls = session.take_tool_calls();
+    return out;
+}
+
+constexpr std::string_view kThink = " to=self<|message|>Let me see.<|eom|><|start|>assistant";
+
+void constrained_turns(const muse::Frontend& f) {
+    PromptInput input;
+    input.messages.push_back({.role = ChatRole::User, .parts = {{.text = "Weather?"}}});
+    input.options.chat_template_kwargs_json = R"({"current_date":"2026-12-19"})";
+    const auto bare = f.prepare(input);
+    input.options.tool_jsons = {
+        R"({"type":"function","function":{"name":"weather","strict":true,"parameters":{"type":"object","properties":{)"
+        R"("city":{"type":"string"},"days":{"type":"integer"}},"required":["city","days"],"additionalProperties":false}}})",
+        R"({"type":"function","function":{"name":"note","parameters":{"type":"object","properties":{"text":{"type":"string"}}}}})"};
+    const auto tools = f.prepare(input);
+    const auto turn  = [](std::string_view body) { return std::string(kThink) + std::string(body) + "<|eot|>"; };
+    const auto call  = [](std::string_view name, std::string_view lines) {
+        return " to=" + std::string(name) + "<|message|><atem:function_calls>\n<atem:invoke name=\"" + std::string(name) +
+               "\">\n" + std::string(lines) + "</atem:invoke>\n</atem:function_calls>";
+    };
+    const std::string city = "<atem:parameter name=\"city\">Z\xC3\xBCrich <b>&</atem:parameter>\n";
+    const std::string days = "<atem:parameter name=\"days\">3</atem:parameter>\n";
+    const std::array<TokenId, 2> strays{muse::kBos, 200018};
+
+    const OutputConstraint schema{.kind = OutputConstraintKind::JsonSchema,
+        .source = R"({"type":"object","properties":{"ok":{"type":"boolean"}},"required":["ok"],"additionalProperties":false})"};
+    auto json = f.make_output_session(bare, {}, {}, {}, schema);
+    auto got  = walk(f, json, turn(" to=user<|message|>{\"ok\": true}"), strays);
+    require(got.legal && got.finished && got.content == "{\"ok\": true}" && got.reasoning == "Let me see.", "JSON answer");
+    auto loose = f.make_output_session(bare, {}, {}, {}, schema);
+    require(!walk(f, loose, turn(" to=user<|message|>Sure")).legal, "a schema's answer took free text");
+    auto early = f.make_output_session(bare, {}, {}, {}, schema);
+    require(!walk(f, early, " to=self<|message|>Hm<|eot|>").legal, "a constrained turn ended inside its reasoning");
+
+    const auto session = [&](ToolChoice choice) { return f.make_output_session(tools, {}, {}, {}, {}, choice); };
+    auto one = session({.mode = ToolChoiceMode::Required});
+    got      = walk(f, one, turn(call("weather", city + days)), strays);
+    require(got.legal && got.calls.size() == 1 && got.calls[0].name == "weather" &&
+            Json::parse(got.calls[0].arguments_json) == Json({{"city", "Z\xC3\xBCrich <b>&"}, {"days", 3}}), "required strict call");
+    auto two = session({.mode = ToolChoiceMode::Required});
+    got      = walk(f, two, turn(call("weather", city + days) + "<|eom|><|start|>assistant" +
+                                 call("note", "<atem:parameter name=\"any\">[1, 2]</atem:parameter>\n")));
+    require(got.legal && got.calls.size() == 2 && got.calls[1].arguments_json == R"({"any":[1,2]})", "parallel calls");
+    auto single = session({.mode = ToolChoiceMode::Required, .parallel = false});
+    require(!walk(f, single, turn(call("weather", city + days) + "<|eom|><|start|>assistant" + call("note", ""))).legal,
+            "parallel false took two calls");
+    auto missing = session({.mode = ToolChoiceMode::Required});
+    require(!walk(f, missing, turn(call("weather", city))).legal, "a strict call left out a required parameter");
+    auto wrong = session({.mode = ToolChoiceMode::Required});
+    require(!walk(f, wrong, turn(call("weather", city + "<atem:parameter name=\"days\">three</atem:parameter>\n"))).legal,
+            "a strict integer took a word");
+    auto answered = session({.mode = ToolChoiceMode::Required});
+    require(!walk(f, answered, turn(" to=user<|message|>No")).legal, "a required choice answered");
+    auto named = session({.mode = ToolChoiceMode::Required, .allowed_names = std::vector<std::string>{"note"}});
+    require(!walk(f, named, turn(call("weather", city + days))).legal, "a named choice called another tool");
+    auto never = session({.mode = ToolChoiceMode::None});
+    require(!walk(f, never, turn(call("note", ""))).legal, "tool choice none called");
+    auto free = session({.mode = ToolChoiceMode::Auto});
+    got       = walk(f, free, turn(" to=commentary<|message|>Checking.<|eom|><|start|>assistant to=user<|message|>Fine."));
+    require(got.legal && got.content == "Checking.\n\nFine.", "auto choice's commentary and answer");
+    rejects([&] { (void)session({.allowed_names = std::vector<std::string>{"gone"}}); }, "an undeclared choice was accepted");
+}
+
+void thinking_budget(const muse::Frontend& f) {
+    PromptInput input;
+    input.messages.push_back({.role = ChatRole::User, .parts = {{.text = "Why?"}}});
+    const auto prepared = f.prepare(input);
+    auto session        = f.make_output_session(prepared, {}, {}, {.budget = 4});
+    const auto opener   = generated(f, " to=self<|message|>"), thought = generated(f, "one two three four five six");
+    const auto feed     = [&](std::span<const TokenId> ids) {
+        const auto step = session.preview_model(ids, 512, FinishReason::OutputLimit);
+        (void)session.commit_preview();
+        return step;
+    };
+    require(session.model_token_budget_remaining(512) == 5, "the license before the reasoning");
+    for (const TokenId id : opener) { (void)feed({&id, 1}); }
+    require(session.model_token_budget_remaining(512) == 4 && session.reasoning_ban().close == muse::kEndMessage, "open reasoning");
+    const auto step = feed(std::span(thought).first(4));
+    require(step.continuation == runtime::ContinuationAction::ApplyTargetControl && !session.pending_control_tokens().empty() &&
+            session.model_token_budget_remaining(512) == 0, "a used-up budget asks for its control");
+    const std::vector<TokenId> control(session.pending_control_tokens().begin(), session.pending_control_tokens().end());
+    require(control == generated(f, "<|eom|><|start|>assistant"), "the control closes the reasoning");
+    (void)session.preview_control(control, 512);
+    (void)session.commit_preview();
+    for (const TokenId id : generated(f, " to=user<|message|>Because")) { (void)feed({&id, 1}); }
+    require(session.thinking_stats().applied && session.reasoning_tokens() == 4 && session.model_token_budget_remaining(512) == 512,
+            "the answer runs free after the control");
+}
+
+// Reasoning that rewrites one passage: stop ends the turn, conclude closes the reasoning, and reasoning opened again after
+// that gets the answer's opener. Reasoning that repeats nothing, and the default, run on.
+void reasoning_loop(const muse::Frontend& f) {
+    PromptInput input;
+    input.messages.push_back({.role = ChatRole::User, .parts = {{.text = "Why?"}}});
+    const auto prepared = f.prepare(input);
+    std::string looped, varied; // varied: random words, as the guard also compares words with their digits folded
+    std::minstd_rand letters(7);
+    for (int i = 0; i < 400; ++i) {
+        looped += "Wait, let me check the second case again because the bound may be off by one here. ";
+        for (int w = 0; w < 14; ++w) {
+            for (int c = 0; c < 5; ++c) { varied += static_cast<char>('a' + letters() % 26); }
+            varied += ' ';
+        }
+    }
+    const auto run = [&](std::string_view thought, ReasoningLoopAction action) {
+        auto session = f.make_output_session(prepared, {}, {}, {.loop = action});
+        auto ids     = generated(f, " to=self<|message|>");
+        for (const TokenId id : generated(f, thought)) { ids.push_back(id); }
+        runtime::OutputDecision last;
+        for (std::size_t at = 0; at < ids.size(); at += 3) { // rounds of three
+            last = session.preview_model(std::span(ids).subspan(at, std::min<std::size_t>(3, ids.size() - at)), 1 << 20, FinishReason::ContextCapacity);
+            (void)session.commit_preview();
+            if (last.finished() || !session.pending_control_tokens().empty()) { break; }
+        }
+        return std::pair{std::move(session), last};
+    };
+    for (const auto& [text, action] : {std::pair{&looped, ReasoningLoopAction::Off}, std::pair{&varied, ReasoningLoopAction::Stop}}) {
+        const auto [session, last] = run(*text, action);
+        require(!last.finished() && !session.thinking_stats().loop_detected, "the guard fired without a loop, or turned off");
+    }
+    {
+        const auto [session, last] = run(looped, ReasoningLoopAction::Stop);
+        const auto stats           = session.thinking_stats();
+        require(last.finish_reason == FinishReason::OutputLimit && stats.loop_detected && stats.loop_thinking_tokens % 512 < 3 &&
+                    stats.loop_coverage >= 0.25F && !stats.applied, "stop ends a looping turn");
+    }
+    auto [session, last] = run(looped, ReasoningLoopAction::Conclude);
+    const auto conclude  = [&](std::string_view with) {
+        const std::vector<TokenId> control(session.pending_control_tokens().begin(), session.pending_control_tokens().end());
+        require(control == generated(f, with), "the guard's control");
+        (void)session.preview_control(control, 512);
+        (void)session.commit_preview();
+    };
+    require(last.continuation == runtime::ContinuationAction::ApplyTargetControl, "conclude asks for its control");
+    conclude("<|eom|><|start|>assistant");
+    for (const TokenId id : generated(f, " to=self<|message|>")) { // reasoning again: its control is due at once
+        (void)session.preview_model({&id, 1}, 512, FinishReason::OutputLimit);
+        (void)session.commit_preview();
+    }
+    conclude("<|eom|><|start|>assistant to=user<|message|>");
+    require(session.thinking_stats().loop_detected && session.thinking_stats().applied, "the guard's statistics");
+}
+
+void opened_answers(const muse::Frontend& f) {
+    PromptInput input;
+    input.messages.push_back({.role = ChatRole::User, .parts = {{.text = "Is it?"}}});
+    input.options.open_answer = true;
+    const auto open           = f.prepare(input);
+    const auto opener         = generated(f, "<|start|>assistant to=user<|message|>");
+    require(std::ranges::equal(open.token_ids().last(opener.size()), opener) && !open.summary().opens_reasoning, "open answer");
+    auto session = f.make_output_session(open, {});
+    auto got     = walk(f, session, "Yes<|eot|>");
+    require(got.finished && got.content == "Yes", "an opened answer's first token is content");
+
+    // /v1/decide: thinking off is the lowest effort, which an explicit one overrides.
+    const auto tokens = [&] {
+        const auto prompt = f.prepare(input);
+        return std::vector<TokenId>(prompt.token_ids().begin(), prompt.token_ids().end());
+    };
+    const auto usual              = tokens();
+    input.options.enable_thinking = false;
+    const auto off                = tokens();
+    input.options.reasoning_effort = ReasoningEffort::Low;
+    require(off == tokens() && off != usual, "thinking off renders the lowest effort");
+    input.options.reasoning_effort = ReasoningEffort::High;
+    require(off != tokens(), "an explicit effort stays");
+    input.options.reasoning_effort.reset();
+    input.options.enable_thinking.reset();
+
+    input.options.open_answer  = false;
+    input.options.continuation = PromptContinuationMode::ContinueFinalAssistant;
+    rejects([&] { (void)f.prepare(input); }, "continued a user message");
+    input.messages.push_back({.role = ChatRole::Assistant, .parts = {{.text = "It is"}}});
+    const auto continued = f.prepare(input);
+    const auto tail      = generated(f, "<|start|>assistant to=user<|message|>It is");
+    require(std::ranges::equal(continued.token_ids().last(tail.size()), tail), "a continued message stays open");
+}
+
+// Whatever the model writes is a turn: garbled headers, missing ends and stray control tokens are text or nothing.
+void garbled_turns(const muse::Frontend& f, const muse::PreparedPrompt& prompt) {
+    const auto content = [&](std::string_view turn) {
+        auto session   = f.make_output_session(prompt, {}, {}, {}, {}, {.constraints = ToolConstraintMode::Automatic});
+        const auto got = walk(f, session, turn);
+        require(got.finished, "a garbled turn did not end at its stop token");
+        return got.content;
+    };
+    require(content(" for nobody<|message|>Hi<|eot|>") == "Hi", "a garbled header");
+    require(content(" to=user<|message|>A<|start|>assistant to=user<|message|>B<|eot|>") == "A\n\nB", "a message without its end");
+    require(content(" to=self<|eom|><|start|>assistant to=user<|message|>C<|eot|>") == "C", "a message without a body");
+    require(content(" to=user<|message|>D<|eom|>E<|eot|>") == "DE", "text without a header");
+    require(content(" to=nobody_known<|message|>F<|eot|>") == "F", "an undeclared recipient");
+}
+
+void fallbacks(const muse::Frontend& f, const muse::PreparedPrompt& with_tools, std::string_view tool) {
+    const std::string open = " to=" + std::string(tool) + "<|message|><atem:function_calls>\n<atem:invoke";
+    auto broken = f.make_output_session(with_tools, {}, {}, {}, {}, {.constraints = ToolConstraintMode::Automatic});
+    const auto got = walk(f, broken, open + "<|eot|>");
+    require(got.finished && got.calls.empty() && got.content == "<atem:function_calls>\n<atem:invoke" &&
+            broken.tool_call_parse_diagnostics().fallback_reason == ToolCallParseFallbackReason::MalformedStructure,
+            "a malformed call is text");
+    auto cut       = f.make_output_session(with_tools, {}, {}, {}, {}, {.constraints = ToolConstraintMode::Automatic});
+    const auto ids = generated(f, open);
+    const auto end = cut.preview_model(ids, static_cast<std::uint32_t>(ids.size()), FinishReason::OutputLimit);
+    require(end.finish_reason == FinishReason::OutputLimit && !cut.commit_preview().empty() && !cut.has_tool_calls(),
+            "an output limit inside a call ends the turn");
+}
+
+// --chat-template: a replacement renders the prompt. The session's copy archive: each message's body by who wrote it, and a second
+// request of the session sees the first one's, another session's does not.
+void replaced_template_and_archive(const Path& root) {
+    namespace rs = runtime::speculative;
+    const auto with = [&](std::string chat_template, muse::FrontendOptions options) {
+        return muse::Frontend({read(root / "tokenizer.json"), read(root / "tokenizer_config.json"),
+                               read(root / "generation_config.json"), std::move(chat_template)}, std::move(options));
+    };
+    PromptInput input;
+    input.messages.push_back({.role = ChatRole::User, .parts = {{.text = "Name three rivers that flow into the North Sea."}}});
+    const auto plain = with("{{ bos_token }}{% for m in messages %}<|start|>user<|message|>{{ m.content }}<|eot|>{% endfor %}<|start|>assistant",
+                            {.max_context = 4096});
+    const auto text  = plain.render(input).text;
+    require(text.find("<|start|>user<|message|>") != std::string::npos && text.ends_with("<|start|>assistant") &&
+                text.find("system") == std::string::npos, "the replaced template was not used");
+
+    const auto f = with(read(root / "chat_template.jinja"), {.max_context = 4096, .ngram_archive = true});
+    input.messages.push_back({.role = ChatRole::Assistant, .parts = {{.text = "The Rhine, the Elbe and the Thames all flow into it."}}});
+    input.messages.push_back({.role = ChatRole::User, .parts = {{.text = "Which of them is the longest, and by how much?"}}});
+    auto first = f.prepare(input);
+    const auto& data = first.data();
+    const auto holds = [&](rs::NgramSourceKind kind, std::string_view words) {
+        return std::ranges::any_of(data.copy_sources, [&](const auto& source) {
+            const auto body = std::span<const TokenId>(data.token_ids).subspan(source.begin, source.end - source.begin);
+            return source.kind == kind && f.detokenize(body) == words;
+        });
+    };
+    require(holds(rs::NgramSourceKind::Text, "Name three rivers that flow into the North Sea.") &&
+                holds(rs::NgramSourceKind::Generated, "The Rhine, the Elbe and the Thames all flow into it."),
+            "a message's body is missing from the archive's sources");
+    require(plain.prepare(input).data().copy_sources.empty(), "sources were named without an archive");
+
+    rs::NgramArchive archive({.session_bytes = 32ULL << 20, .total_bytes = 64ULL << 20}); // its own bookkeeping takes some MiB
+    auto request = first.bind_ngram(archive, {.key = "a"});
+    require(request != nullptr && archive.publish(std::move(request), std::span<const TokenId>{}, 0), "the session kept nothing");
+    auto same = f.prepare(input), other = f.prepare(input), none = f.prepare(input);
+    const auto again = same.bind_ngram(archive, {.key = "a"}), apart = other.bind_ngram(archive, {.key = "b"});
+    require(same.data().copy_snapshot && same.data().copy_snapshot->source_count() != 0, "a session does not see its earlier request");
+    require(!other.data().copy_snapshot || other.data().copy_snapshot->source_count() == 0, "a session sees another's text");
+    require(none.bind_ngram(archive, {}) == nullptr && !none.data().copy_snapshot, "a request without a session was bound");
+}
+
+// Prompts with images and videos: the official template's tokens, each marker's expansion, and the prefix cache's keys.
+void media_prompts(const Path& root, const Json& golden) {
+    const auto assets = [&](muse::FrontendOptions options) {
+        return muse::Frontend({read(root / "tokenizer.json"), read(root / "tokenizer_config.json"),
+                               read(root / "generation_config.json"), read(root / "chat_template.jinja")}, std::move(options));
+    };
+    const auto file = [](std::string_view name) {
+        const std::string data = read(Path(INFERNIX_SOURCE_DIR) / "tests/models/muse_glimmer/fixtures/codec" / name);
+        return std::vector<std::uint8_t>(data.begin(), data.end());
+    };
+    const muse::Frontend f = assets({.max_context = 4096, .vision = true});
+    const auto& mixed      = golden.at("media");
+    auto visual            = prompt(mixed);
+    auto& parts            = visual.messages.back().parts;
+    parts[1].media.bytes   = file("one.png");
+    parts[3].media.bytes   = file("exact.mkv");
+
+    const auto official = mixed["expected_ids"].get<std::vector<TokenId>>();
+    const auto rendered = f.render(visual);
+    require(rendered.text == mixed["expected_text"].get<std::string>() && rendered.ids == official,
+            "the official template's media prompt differs");
+
+    namespace v = muse::vision;
+    const auto prepared = f.prepare(visual);
+    const auto& data    = prepared.data();
+    const auto image_at = mixed["slots"][0][0].get<std::size_t>(), video_at = mixed["slots"][1][0].get<std::size_t>();
+    const auto ids      = prepared.token_ids();
+    require(data.media && data.media->size() == 2, "the prompt's media");
+    const auto &image = data.media->at(0), &video = data.media->at(1);
+    // A 28 x 28 image is one token between its two sentinels.
+    require(std::equal(official.begin(), official.begin() + static_cast<std::ptrdiff_t>(image_at), ids.begin()) &&
+                ids[image_at] == v::kImageStart && ids[image_at + 1] == v::kImagePatch && ids[image_at + 2] == v::kImageEnd &&
+                image.positions == std::vector{static_cast<std::uint32_t>(image_at + 1)},
+            "the image's expansion");
+    const std::size_t video_start = video_at + 2;
+    const std::size_t video_size  = ids.size() - (official.size() + 2 - 1);
+    require(ids[video_start] == v::kVideoStart && ids[video_start + video_size - 1] == v::kVideoEnd &&
+                std::equal(official.begin() + static_cast<std::ptrdiff_t>(video_at + 1), official.end(),
+                           ids.begin() + static_cast<std::ptrdiff_t>(video_start + video_size)),
+            "the video's expansion");
+    require(video.layout.grid_t == 2 && video.positions.size() == video.layout.projected_tokens() &&
+                std::ranges::is_sorted(video.positions) &&
+                std::ranges::all_of(video.positions, [&](std::uint32_t at) { return ids[at] == v::kVideoPatch; }) &&
+                std::ranges::count(ids, v::kVideoPatch) == static_cast<std::ptrdiff_t>(video.positions.size()),
+            "the video's token positions");
+    require(image.patches->size() == image.layout.patch_rows() * v::kPatchElements &&
+                video.patches->size() == video.layout.patch_rows() * v::kPatchElements,
+            "the patches' size");
+    const auto summary = prepared.summary();
+    require(summary.has_media && summary.media.size() == 2 && summary.media[0] == MediaGeometry{28, 28} &&
+                summary.prompt_tokens == ids.size() && f.count_tokens(visual) == ids.size(),
+            "the summary of a media prompt");
+
+    // No snapshot may end between an item's start and the end of that block: its tokens alone do not tell it from another's.
+    for (const auto& item : *data.media) {
+        const std::uint32_t begin = item.positions.front(), blocks = runtime::prefix_cache::kBlockTokens;
+        const std::uint32_t end   = std::max(item.positions.back() + 1, (begin / blocks + 1) * blocks);
+        for (std::uint32_t at = begin + 1; at < end; ++at) {
+            require(!data.can_restore(at), "a snapshot could be another image's");
+        }
+        require(&item != &data.media->front() || data.can_restore(begin), "the text before the first item can be reused");
+    }
+    // Another image changes the cache keys from the block that holds it, and none before.
+    auto other                        = visual;
+    other.messages.back().parts[1].media.bytes = file("one.jpg");
+    const auto changed                = f.prepare(other);
+    const std::size_t block           = (image_at + 1) / runtime::prefix_cache::kBlockTokens;
+    require(std::ranges::equal(changed.token_ids(), ids) && block < data.block_hashes.size() && block > 0,
+            "the second image's prompt");
+    for (std::size_t i = 0; i < data.block_hashes.size(); ++i) {
+        require((changed.data().block_hashes[i] == data.block_hashes[i]) == (i < block), "a media prompt's cache keys");
+    }
+    require(f.prepare(visual).data().block_hashes == data.block_hashes, "the same media prompt's cache keys");
+
+    rejects([&] { (void)f.tokenize_chat(visual); }, "media entered chat scoring");
+    rejects([&] { (void)assets({.max_context = static_cast<std::uint32_t>(ids.size() - 1), .vision = true}).prepare(visual); },
+            "a media prompt past the context accepted");
+    other.messages.back().role = ChatRole::System;
+    rejects([&] { (void)f.prepare(other); }, "media in a system message accepted");
+    other                                      = visual;
+    other.messages.back().parts[1].media.bytes = {1, 2, 3};
+    try {
+        (void)f.prepare(other);
+        require(false, "a broken image accepted");
+    } catch (const infernix::media::decode::Error& error) {
+        require(error.kind() == infernix::media::decode::ErrorKind::InvalidInput, "a broken image is not the request's fault");
+    }
+    // The long side's cap applies before the processor's own resize, which gives a small image at least one token.
+    other                                                    = visual;
+    other.messages.back().parts[1].media.image_max_long_side = 14;
+    const auto capped                                        = f.prepare(other);
+    require(capped.summary().media[0] == MediaGeometry{28, 28} && capped.data().media->at(0).positions.size() == 1,
+            "a capped image");
+}
+
+} // namespace
+
+int main() {
+    const auto* dir = std::getenv("INFERNIX_TEST_MUSE_RELEASE_METADATA");
+    if (dir == nullptr || *dir == '\0') {
+        std::cout << "Need INFERNIX_TEST_MUSE_RELEASE_METADATA with pinned NVFP4 frontend assets\n";
+        return 77;
+    }
+    try {
+        const Path root(dir);
+        const auto golden = Json::parse(read(Path(INFERNIX_SOURCE_DIR) /
+            "tests/models/muse_glimmer/fixtures/frontend_golden.json"));
+        const muse::Frontend f({read(root / "tokenizer.json"), read(root / "tokenizer_config.json"),
+            read(root / "generation_config.json"), read(root / "chat_template.jinja")}, {.max_context = 4096});
+        for (const auto& item : golden["chat"]) {
+            auto p = prompt(item);
+            // Infernix's tool-result adapter uses ids and canonical call order rather than
+            // trusting caller-supplied tool names or the arrival order of parallel results.
+            if (p.messages.back().role == ChatRole::Tool) {
+                std::iter_swap(p.messages.end() - 1, p.messages.end() - 2);
+            }
+            const auto name = item["name"].get<std::string>();
+            const auto expected = item["expected_ids"].get<std::vector<TokenId>>();
+            const auto rendered = f.render(p);
+            require(rendered.text == item["expected_text"].get_ref<const std::string&>(), name + ": official prompt bytes differ");
+            require(rendered.ids == expected, name + ": official prompt token ids differ");
+            const auto prepared = f.prepare(p);
+            require(std::ranges::equal(prepared.token_ids(), expected), name + ": prepare ids differ");
+            require(f.count_tokens(p) == expected.size(), name + ": count differs");
+            require(prepared.summary().opens_reasoning && !prepared.summary().starts_in_reasoning,
+                    name + ": prompt does not yet open a private reasoning frame");
+        }
+
+        replaced_template_and_archive(root);
+        auto p = prompt(golden["chat"][1]);
+        const auto chat = f.tokenize_chat(p);
+        require(chat.generated_marked && !chat.generated.empty() && chat.generated[0] == 0,
+                "model-origin indexing failed");
+        std::string model_generated;
+        for (std::size_t i = 0; i < chat.ids.size(); ++i) {
+            if (chat.generated[i] != 0) {
+                model_generated += f.detokenize_bytes(std::span(chat.ids).subspan(i, 1));
+            }
+        }
+        require(model_generated.starts_with(" to=self"), "the prompt-owned opener was scored as model output");
+
+        p.options.chat_template_kwargs_json = R"({"current_date":"2026-02-29"})";
+        rejects([&] { (void)f.count_tokens(p); }, "accepted invalid date");
+        p = prompt(golden["chat"][0]);
+        p.messages.back().parts.push_back({.kind = MessagePartKind::Media});
+        rejects([&] { (void)f.count_tokens(p); }, "text-only count accepted image");
+        rejects([&] { (void)f.prepare(p); }, "text-only prepare accepted image");
+
+        const auto& mixed = golden.at("media");
+        auto visual = prompt(mixed);
+        rejects([&] { (void)f.prepare(visual); }, "a text frontend accepted media");
+        rejects([&] { (void)f.render(visual); }, "a text frontend rendered media");
+        media_prompts(root, golden);
+
+        const auto raw = golden["raw"]["text"].get<std::string>();
+        const auto raw_ids = golden["raw"]["ids"].get<std::vector<TokenId>>();
+        require(f.tokenize_text(raw) == raw_ids, "official raw tokenizer ids differ");
+        require(f.detokenize_bytes(raw_ids) == raw, "raw byte round-trip differs");
+        const auto literal = f.tokenize_text("<|begin_of_text|><|eot|>");
+        require(std::find(literal.begin(), literal.end(), muse::kBos) == literal.end() &&
+                std::find(literal.begin(), literal.end(), muse::kEndTurn) == literal.end(),
+                "literal input manufactured a model control token");
+
+        const auto prepared = f.prepare(prompt(golden["chat"][2]));
+        const auto input = golden["output"]["ids"].get<std::vector<TokenId>>();
+        auto out = f.make_output_session(prepared, {}, {}, {}, {}, {.constraints = ToolConstraintMode::Automatic});
+        // Preview a batch and discard it; the partitioned replay below must still behave
+        // exactly like a fresh, never-previewed session and produce its tool call once.
+        const auto speculative = out.preview_model(input, 4096, FinishReason::OutputLimit);
+        require(speculative.finish_reason == FinishReason::StopToken, "EOM ended speculative batch early");
+        out.discard_preview();
+        require(!out.has_tool_calls() && out.reasoning_tokens() == 0, "discard published model state");
+
+        std::string text;
+        std::string reasons;
+        for (std::size_t i = 0; i < input.size(); ++i) {
+            const auto step = out.preview_model(std::span(input).subspan(i, 1), 4096, FinishReason::OutputLimit);
+            require(step.accepted_tokens == 1, "single-token replay rejected token");
+            require(step.finish_reason == (i + 1 == input.size() ? FinishReason::StopToken : FinishReason::None),
+                    "EOM/EOT stop distinction failed");
+            for (const auto& delta : out.commit_preview()) {
+                (delta.channel == OutputChannel::Reasoning ? reasons : text) += delta.text;
+            }
+        }
+        // The fixture's turn holds the commentary "wait.", which Meta's response template drops and this session publishes.
+        require(text == "wait.\n\n" + golden["output"]["content"].get<std::string>() && reasons == golden["output"]["reasoning"].get_ref<const std::string&>(),
+                "stream channel or incremental UTF-8 mismatch");
+        const auto calls = out.take_tool_calls();
+        const auto& call = golden["output"]["call"];
+        require(calls.size() == 1 && calls[0].name == call["name"].get_ref<const std::string&>() &&
+                Json::parse(calls[0].arguments_json) == call["arguments"], "ATEM normalization failed");
+
+        // The default mode protects every call, so its turn cannot be empty; a free one can.
+        auto guarded = f.make_output_session(prepared, {});
+        require(guarded.constrained() && !walk(f, guarded, "<|eot|>").legal, "a protected turn may be empty");
+        auto empty = f.make_output_session(prepared, {}, {}, {}, {}, {.constraints = ToolConstraintMode::Automatic});
+        require(empty.preview_model(std::array{muse::kEos}, 64, FinishReason::OutputLimit).finish_reason ==
+                FinishReason::StopToken && empty.commit_preview().empty(), "empty EOS is not an empty turn");
+        auto limited = f.make_output_session(prepared, {});
+        require(limited.preview_model({}, 0, FinishReason::OutputLimit).finish_reason == FinishReason::OutputLimit &&
+                limited.commit_preview().empty(), "empty length-capped turn is not empty");
+
+        constrained_turns(f);
+        thinking_budget(f);
+        reasoning_loop(f);
+        opened_answers(f);
+        garbled_turns(f, prepared);
+        fallbacks(f, prepared, call["name"].get_ref<const std::string&>());
+
+        std::cout << "Muse prompt, tokenizer, reasoning, ATEM, constraint, thinking-budget and reasoning-loop cases passed\n";
+        return 0;
+    } catch (const std::exception& e) {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

@@ -206,7 +206,10 @@ int run_profile(std::int32_t hidden, std::int32_t input_rows, QType qtype = QTyp
     } else {
         // NVFP4 (block_scale_k16_m128x4): a matrix divisor as the linear tests' NVFP4 fixture has (16-bit
         // activations: no input divisor is read).
-        weight_options.weight_scale_divisor = 0.125F;
+        // H 6656 halves the weights: its 19,968 inputs give projections past 1, where the BF16 roundings of the
+        // projection (times its 0.42 coefficient) and of the result add up to 2.6e-3, over the absolute criterion
+        // that the narrower geometries' projections stay under.
+        weight_options.weight_scale_divisor = hidden == 6656 ? 0.25F : 0.125F;
         weight_options.input_scale_divisor  = 3.5F;
     }
     input_projection::DevicePackedWeight projection_weight(quantized_weight::make_patterned_weight(
@@ -421,6 +424,15 @@ int planning_contract() {
             ++failures;
         }
     }
+    // Muse Glimmer 1.5's drafter has NVFP4 parents only.
+    for (const int c : {4096, 19968}) {
+        if (!ops::linear_dynamic_grouped_conv_add_supported(6656, c, QType::NVFP4) || refused(6656, c, QType::NVFP4) ||
+            ops::linear_dynamic_grouped_conv_add_supported(6656, c, QType::Q8_G32_FP16) ||
+            !refused(6656, c, QType::Q8_G32_FP16)) {
+            std::cerr << "FAIL planning: (6656, " << c << ") must be NVFP4 only\n";
+            ++failures;
+        }
+    }
     // An unregistered shape has no route in any format.
     if (ops::linear_dynamic_grouped_conv_add_supported(4096, 4096, QType::Q8_G32_FP16) ||
         !refused(4096, 4096, QType::Q8_G32_FP16)) {
@@ -446,7 +458,8 @@ INFERNIX_OP_TEST(linear_dynamic_grouped_conv_add) {
                              run_profile(3072, 4096) + run_profile(3072, 9216) +
                              run_profile(2304, 4096) + run_profile(2304, 6912) +
                              run_profile(2304, 6912, QType::NVFP4) + run_profile(2048, 2048) +
-                             run_profile(2048, 6144) + run_profile(2048, 6144, QType::NVFP4);
+                             run_profile(2048, 6144) + run_profile(2048, 6144, QType::NVFP4) +
+                             run_profile(6656, 4096, QType::NVFP4) + run_profile(6656, 19968, QType::NVFP4);
         std::cout << (failures == 0 ? "OK" : "FAIL") << " linear_dynamic_grouped_conv_add\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

@@ -81,9 +81,13 @@ def _resolve(value: str, launch_dir: Path) -> str:
     return str(p if p.is_absolute() else (launch_dir / p).resolve())
 
 
+def _starts_with_serve(tokens: list[str]) -> bool:
+    return bool(tokens) and Path(tokens[0]).name.lower().startswith("infernix-serve")
+
+
 def named_serve_binary(tokens: list[str], launch_dir: Path) -> Path | None:
-    """The infernix-serve a command line starts with, when its first word names one."""
-    if tokens and Path(tokens[0]).name.lower().startswith("infernix-serve"):
+    """The infernix-serve a command line starts with; None when its first word names none, or a bare name PATH does not hold."""
+    if _starts_with_serve(tokens):
         first = tokens[0]
         if os.sep not in first and "/" not in first and "\\" not in first and not first.startswith("."):
             # A bare command name is looked up on PATH (as the shell that wrote the line would), not taken for a
@@ -100,7 +104,7 @@ def parse_tokens(tokens: list[str], arity: dict[str, str], launch_dir: Path, sou
     if not tokens:
         raise ValueError(f"{source}: the production command line is empty")
     serve_binary = named_serve_binary(tokens, launch_dir)
-    if serve_binary is not None:
+    if _starts_with_serve(tokens):
         tokens = tokens[1:]
     artifact: str | None = None
     cli: list[tuple[str, str | None]] = []

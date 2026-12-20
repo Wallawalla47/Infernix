@@ -177,7 +177,9 @@ void run_repetition(infernix::Engine& engine, const infernix::bench::BenchEnviro
         if (measured) {
             measured->reps.push_back({result.timings, std::move(result.speculative), count,
                                       result.constraint,
-                                      result.engine_timing.constraint_draft_wait_exposed_seconds});
+                                      result.engine_timing.constraint_draft_wait_exposed_seconds,
+                                      env.record_qualification_ids ? std::move(result.generated_token_ids)
+                                                                   : std::vector<infernix::TokenId>{}});
         }
     }
     if (measured) { measured->repetition_wall_seconds.push_back(wall_seconds); }
@@ -251,7 +253,7 @@ void write_output(const infernix::bench::BenchOptions& options, const std::strin
 int main(int argc, char** argv) {
     infernix::bench::BenchOptions options;
     try {
-        options = infernix::bench::parse_args(argc, argv);
+        options = infernix::bench::parse_args(argc, argv, &infernix::Engine::artifact_architecture);
     } catch (const std::exception& error) {
         std::cerr << "infernix_bench: " << error.what() << '\n';
         return 2;
@@ -394,6 +396,7 @@ int main(int argc, char** argv) {
         env.use_cuda_graph           = options.use_cuda_graph;
         env.repetitions              = options.repetitions;
         env.warmup                   = options.warmup;
+        env.record_qualification_ids = options.record_qualification_ids;
         env.corpus_path              = options.corpus_path;
         env.corpus_tokens            = corpus.size();
         env.corpus_offset            = options.corpus_offset;

@@ -102,8 +102,10 @@ void launch_nvfp4_a16_sliced_k_mma(const Nvfp4A16Operands& p, Output output, Epi
     // Static: MSVC 2022 rejects the lambda's use of an automatic constexpr local (C2326).
     static constexpr auto kernel = nvfp4_a16_sliced_k_mma_kernel<Schedule, Output, Epilogue, Rows>;
     const int bytes              = prepare_dynamic_shared<Schedule::kSharedBytes, kernel>();
+    int blocks = p.rows / Schedule::kBlockRows;
+    if constexpr (kNvfp4Banked<Rows>) { blocks *= rows.banks; }
     for_each_token_slice(p.tokens, capacity, [&](int offset, int count) {
-        const dim3 grid(p.rows / Schedule::kBlockRows, div_up(count, capacity));
+        const dim3 grid(blocks, div_up(count, capacity));
         kernel<<<grid, Schedule::kThreads, bytes, stream>>>(p, output, epilogue, rows, offset);
         CUDA_CHECK(cudaGetLastError());
     });

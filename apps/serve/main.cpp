@@ -297,7 +297,7 @@ int run_plan(const infernix::serve::ServeOptions& options, const std::shared_ptr
 int main(int argc, char** argv) {
     infernix::serve::ServeOptions options;
     try {
-        options = infernix::serve::parse_serve_options(argc, argv);
+        options = infernix::serve::parse_serve_options(argc, argv, &infernix::Engine::artifact_architecture);
     } catch (const std::invalid_argument& exception) {
         std::cerr << "infernix-serve: " << exception.what() << '\n';
         std::cerr << infernix::serve::serve_usage_text(argv[0]);
@@ -391,7 +391,7 @@ int main(int argc, char** argv) {
         // Refused from the artifact's directory before the model loads, so a bad option is reported as itself rather
         // than after (or hidden by) the load (RX-1144).
         infernix::serve::refuse_unsupported_options(options,
-                                                    infernix::Engine::artifact_architecture(options.artifact_path));
+                                                    options.artifact_architecture);
         infernix::serve::GenerationService service(
             options, startup_log.observer(), infernix::product::engine_diagnostic_observer(logger));
         startup_log.engine_ready(service.load_summary());

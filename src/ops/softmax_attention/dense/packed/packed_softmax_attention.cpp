@@ -15,13 +15,15 @@ namespace {
 
 constexpr std::int32_t kHeads = 16;
 
-// The registered profiles: D72 (Qwen3.5 Vision) and D64 (Inkling 2 Vision), 16 heads, scale 1/sqrt(D).
+// The registered profiles: D72 (Qwen3.5 Vision), D64 (Inkling 2 Vision) and D96 (Muse Glimmer 1.5 Vision), 16 heads,
+// scale 1/sqrt(D).
 float expected_scale(std::int32_t head_dim) {
-    return head_dim == 64 ? 0.125f : 0.11785113019775792073f;
+    return head_dim == 64 ? 0.125f : head_dim == 72 ? 0.11785113019775792073f : 0.10206207261596575409f;
 }
 
 void require_profile(AttentionHeadGeometry geometry, float scale, const char* op) {
-    if (!valid_attention_head_geometry(geometry) || (geometry.head_dim != 72 && geometry.head_dim != 64) ||
+    if (!valid_attention_head_geometry(geometry) ||
+        (geometry.head_dim != 72 && geometry.head_dim != 64 && geometry.head_dim != 96) ||
         geometry.query_heads != kHeads || geometry.kv_heads != kHeads) {
         throw std::invalid_argument(std::string(op) + ": unsupported head geometry");
     }

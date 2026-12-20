@@ -1,0 +1,788 @@
+#include "models/muse_glimmer/frontend/frontend.h"
+#include "models/muse_glimmer/frontend/constraints.h"
+#include "models/muse_glimmer/vision/media_preparation.h"
+#include "models/muse_glimmer/vision/media_tokens.h"
+#include "models/muse_glimmer/vision/video_codec.h"
+
+#include "runtime/prefix_cache/block_hash.h"
+#include "text/jinja.h"
+#include "text/json_input.h"
+#include "text/tokenizer.h"
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cstring>
+#include <functional>
+#include <mutex>
+#include <nlohmann/json.hpp>
+#include <stdexcept>
+#include <unordered_map>
+#include <unordered_set>
+#include <utility>
+
+namespace infernix::models::muse_glimmer {
+namespace {
+
+using Json = nlohmann::ordered_json;
+using Clock = std::chrono::steady_clock;
+
+constexpr SamplingPreset kPreset{.temperature = 1.0F, .top_k = 64, .top_p = 0.95F};
+constexpr ModelSamplingDefaults kSampling{.thinking = kPreset, .non_thinking = kPreset, .full_vocabulary = true};
+
+[[noreturn]] void unsupported(std::string_view what) {
+    throw std::invalid_argument("Muse Glimmer text frontend does not yet support " + std::string(what));
+}
+
+void checkpoint(const PreparationControl& control) {
+    if (control.cancellation.requested()) { throw std::runtime_error("Muse Glimmer prompt preparation cancelled"); }
+    if (control.deadline != Clock::time_point{} && Clock::now() >= control.deadline) {
+        throw std::runtime_error("Muse Glimmer prompt preparation deadline exceeded");
+    }
+}
+
+Json object(std::string_view source, std::string_view context) {
+    if (!text::json_object_text(source)) { throw std::invalid_argument(std::string(context) + " must be a JSON object"); }
+    return text::parse_json_numbers(source).value;
+}
+
+std::string_view role_name(ChatRole role) {
+    switch (role) {
+    case ChatRole::System: return "system";
+    case ChatRole::Developer: return "developer";
+    case ChatRole::User: return "user";
+    case ChatRole::Assistant: return "assistant";
+    case ChatRole::Tool: return "tool";
+    }
+    throw std::invalid_argument("unknown Muse Glimmer chat role");
+}
+
+bool effort_ok(std::string_view effort) {
+    return effort == "low" || effort == "medium" || effort == "high" || effort == "xhigh";
+}
+
+bool valid_date(std::string_view value) {
+    if (value.size() != 10 || value[4] != '-' || value[7] != '-') { return false; }
+    for (std::size_t i = 0; i < value.size(); ++i) {
+        if (i != 4 && i != 7 && (value[i] < '0' || value[i] > '9')) { return false; }
+    }
+    const auto pair = [&](std::size_t i) { return (value[i] - '0') * 10 + value[i + 1] - '0'; };
+    const auto year = (value[0] - '0') * 1000 + (value[1] - '0') * 100 + pair(2);
+    return std::chrono::year_month_day{std::chrono::year(year), std::chrono::month(unsigned(pair(5))),
+                                       std::chrono::day(unsigned(pair(8)))}.ok();
+}
+
+struct Document {
+    Json context;
+    std::shared_ptr<ToolDeclarations> declarations = std::make_shared<ToolDeclarations>();
+};
+
+Json tool_definition(std::string_view raw, bool deferred) {
+    auto tool = object(raw, "Muse Glimmer tool declaration");
+    const std::string type = tool.value("type", std::string("function"));
+    if (type != "function" && type != "namespace") {
+        unsupported("non-function and non-namespace tools");
+    }
+    if (deferred) { tool["defer_loading"] = true; }
+    return tool;
+}
+
+void register_tool(ToolDeclarations& out, const Json& entry, std::size_t index, std::string_view prefix = {}) {
+    const std::string type = entry.value("type", std::string("function"));
+    if (type == "namespace") {
+        const auto ns = entry.value("name", std::string{});
+        if (ns.empty() || !entry.contains("tools") || !entry["tools"].is_array() || !prefix.empty()) {
+            throw std::invalid_argument("invalid Muse Glimmer tool namespace");
+        }
+        for (const auto& fn : entry["tools"]) { register_tool(out, fn, index, ns + "."); }
+        return;
+    }
+    if (type != "function") { unsupported("nested non-function tools"); }
+    const auto& fn = entry.contains("function") ? entry["function"] : entry;
+    const auto short_name = fn.value("name", std::string{});
+    if (short_name.empty() || short_name.find_first_of(" \t\r\n<>&\"") != short_name.npos) {
+        throw std::invalid_argument("invalid Muse Glimmer tool name");
+    }
+    const auto name = std::string(prefix) + short_name;
+    const auto schema = fn.contains("parameters") ? fn["parameters"].dump() : std::string{};
+    if (!out.schemas.emplace(name, schema).second) {
+        throw std::invalid_argument("duplicate Muse Glimmer callable tool " + name);
+    }
+    out.tools.push_back({name, schema, fn.value("strict", false), index});
+}
+
+Json rendered_message(const ChatMessage& message, const PromptOptions& opts,
+                      const std::unordered_map<std::string, std::string>& history,
+                      std::vector<const OwnedMedia*>* media = nullptr) {
+    const bool typed = media && std::any_of(message.parts.begin(), message.parts.end(),
+        [](const MessagePart& part) { return part.kind == MessagePartKind::Media; });
+    std::string content;
+    Json typed_content;
+    if (typed) { typed_content = Json::array(); }
+    for (const auto& part : message.parts) {
+        if (part.kind == MessagePartKind::Media) {
+            if (!typed) {
+                throw RequestError(RequestErrorKind::InvalidMedia, "Muse Glimmer: image and video input needs --vision");
+            }
+            if (message.role != ChatRole::User && message.role != ChatRole::Tool) {
+                throw RequestError(RequestErrorKind::InvalidMedia, "Muse Glimmer takes media in user and tool messages");
+            }
+            std::string_view type;
+            switch (part.media.kind) {
+            case MediaKind::Image: type = "image"; break;
+            case MediaKind::Video: type = "video"; break;
+            default: unsupported("unknown media kind");
+            }
+            media->push_back(&part.media);
+            typed_content.push_back({{"type", type}});
+            continue;
+        }
+        if (part.kind == MessagePartKind::LoadedTools) { unsupported("mid-conversation tool loading"); }
+        if (typed) { typed_content.push_back({{"type", "text"}, {"text", part.text}}); }
+        else { content += part.text; }
+    }
+    Json out{{"role", role_name(message.role)}, {"content", typed ? std::move(typed_content) : Json(std::move(content))}};
+    if (message.role == ChatRole::Assistant && opts.preserve_thinking.value_or(true) &&
+            !message.reasoning_content.empty()) {
+        out["reasoning_content"] = message.reasoning_content;
+    }
+    if (!message.tool_calls.empty()) {
+        if (message.role != ChatRole::Assistant) { throw std::invalid_argument("Muse tool calls require assistant role"); }
+        out["tool_calls"] = Json::array();
+        for (const auto& call : message.tool_calls) {
+            out["tool_calls"].push_back({{"id", call.id},
+                {"function", {{"name", call.name}, {"arguments", object(call.arguments_json, "Muse ATEM arguments")}}}});
+        }
+    }
+    if (message.role == ChatRole::Tool) {
+        const auto it = history.find(message.tool_call_id);
+        if (it == history.end()) { throw std::invalid_argument("Muse tool result has no matching call id"); }
+        out["tool_call_id"] = message.tool_call_id;
+        out["name"] = it->second;
+    }
+    return out;
+}
+
+Document context(const PromptInput& input, bool add_generation, std::vector<const OwnedMedia*>* media = nullptr) {
+    const auto& opts = input.options;
+    const bool continued = opts.continuation == PromptContinuationMode::ContinueFinalAssistant;
+    if (opts.open_answer && opts.continuation != PromptContinuationMode::NewAssistantTurn) {
+        throw std::invalid_argument("an open answer needs a new assistant turn");
+    }
+    if (continued) {
+        const auto* last = input.messages.empty() ? nullptr : &input.messages.back();
+        if (last == nullptr || last->role != ChatRole::Assistant || !last->tool_calls.empty() ||
+                std::none_of(last->parts.begin(), last->parts.end(), [](const MessagePart& p) { return !p.text.empty(); })) {
+            throw std::invalid_argument("a continued assistant message must be the last one and hold answer text alone");
+        }
+    }
+    if (opts.loop_passes || opts.add_vision_id ||
+            opts.declared_parameter_names || !opts.withdrawn_tool_names.empty()) {
+        unsupported("loop/media controls or tool-policy overrides");
+    }
+    Document doc;
+    Json variables = opts.chat_template_kwargs_json.empty() ? Json::object() :
+        object(opts.chat_template_kwargs_json, "Muse chat_template_kwargs");
+    for (const auto& [key, value] : variables.items()) {
+        if (key != "current_date" && key != "reasoning_effort" && key != "deferred_render_mode" &&
+                key != "response_format") { unsupported("template variable " + key); }
+        if (key == "current_date" && (!value.is_string() || !valid_date(value.get_ref<const std::string&>()))) {
+            throw std::invalid_argument("Muse current_date must be a valid YYYY-MM-DD");
+        }
+        if (key == "deferred_render_mode" &&
+                (value != "tool_name_and_description" && value != "tool_name_only")) {
+            throw std::invalid_argument("invalid Muse deferred_render_mode");
+        }
+        if (key == "response_format" && !value.is_object()) {
+            throw std::invalid_argument("Muse response_format must be an object");
+        }
+    }
+    if (opts.reasoning_effort) {
+        const auto name = reasoning_effort_name(*opts.reasoning_effort);
+        if (!effort_ok(name)) { throw std::invalid_argument("Muse supports low, medium, high, xhigh reasoning effort"); }
+        variables["reasoning_effort"] = name;
+    } else if (opts.enable_thinking == false && !variables.contains("reasoning_effort")) {
+        variables["reasoning_effort"] = "low"; // the template has no effort without reasoning
+    }
+    if (variables.contains("reasoning_effort")) {
+        const auto& effort = variables["reasoning_effort"];
+        if (!effort.is_string() || !effort_ok(effort.get_ref<const std::string&>())) {
+            throw std::invalid_argument("Muse supports low, medium, high, xhigh reasoning effort");
+        }
+    }
+    variables["bos_token"] = "<|begin_of_text|>";
+    variables["add_generation_prompt"] = add_generation && opts.continuation == PromptContinuationMode::NewAssistantTurn;
+    variables["tools"] = Json::array();
+    doc.declarations->allow_undeclared = opts.open_tool_names;
+    std::size_t declaration = 0;
+    for (const bool deferred : {false, true}) {
+        const auto& defs = deferred ? opts.deferred_tool_jsons : opts.tool_jsons;
+        for (const auto& raw : defs) {
+            auto tool = tool_definition(raw, deferred);
+            register_tool(*doc.declarations, tool, declaration++);
+            variables["tools"].push_back(std::move(tool));
+        }
+    }
+
+    variables["messages"] = Json::array();
+    std::unordered_map<std::string, std::string> tool_history;
+    for (std::size_t i = 0; i < input.messages.size();) {
+        const auto& msg = input.messages[i++];
+        if (msg.role == ChatRole::Tool) { throw std::invalid_argument("Muse tool result without a preceding call"); }
+        variables["messages"].push_back(rendered_message(msg, opts, tool_history, media));
+        if (msg.tool_calls.empty()) { continue; }
+        for (const auto& call : msg.tool_calls) {
+            if (call.id.empty() || call.name.empty() || !tool_history.emplace(call.id, call.name).second) {
+                throw std::invalid_argument("Muse assistant calls need distinct nonempty ids and names");
+            }
+        }
+        std::unordered_map<std::string_view, const ChatMessage*> replies;
+        while (i < input.messages.size() && input.messages[i].role == ChatRole::Tool) {
+            const auto& tool = input.messages[i++];
+            if (!std::any_of(msg.tool_calls.begin(), msg.tool_calls.end(),
+                    [&](const ToolCall& c) { return c.id == tool.tool_call_id; }) ||
+                    !replies.emplace(tool.tool_call_id, &tool).second) {
+                throw std::invalid_argument("Muse tool result does not identify exactly one call in this turn");
+            }
+        }
+        for (const auto& call : msg.tool_calls) {
+            if (const auto it = replies.find(call.id); it != replies.end()) {
+                variables["messages"].push_back(rendered_message(*it->second, opts, tool_history, media));
+            }
+        }
+    }
+    doc.context = std::move(variables);
+    return doc;
+}
+
+constexpr std::uint64_t mix64(std::uint64_t state, std::uint64_t value) noexcept {
+    state = (state ^ value) * 0x9e3779b97f4a7c15ULL;
+    return state ^ (state >> 32);
+}
+
+// The prefix cache's key of the media through `item`: its place, its size and its patches.
+std::uint64_t media_key(std::uint64_t through, const PromptMedia& item) {
+    std::uint64_t key = mix64(through == 0 ? 0x6d757365676c696dULL : through, item.positions.front());
+    for (const std::uint32_t side : {item.layout.grid_t, item.layout.grid_h, item.layout.grid_w,
+                                     static_cast<std::uint32_t>(item.layout.kind)}) {
+        key = mix64(key, side);
+    }
+    const auto& bytes = *item.patches;
+    std::size_t i     = 0;
+    for (; i + 8 <= bytes.size(); i += 8) {
+        std::uint64_t word;
+        std::memcpy(&word, bytes.data() + i, 8);
+        key = mix64(key, word);
+    }
+    for (; i < bytes.size(); ++i) { key = mix64(key, bytes[i]); }
+    return key;
+}
+
+constexpr std::uint64_t kTokenEdge = vision::kPatchEdge * vision::kMerge;
+
+// A decoded size after the request's long-side cap.
+MediaGeometry capped(MediaGeometry g, std::uint32_t long_side) {
+    const auto longest = static_cast<std::uint32_t>(std::max(g.width, g.height));
+    if (long_side == 0 || longest <= long_side) { return g; }
+    const auto scaled = [&](std::int32_t v) {
+        return static_cast<std::int32_t>(std::max<std::uint64_t>(1, (std::uint64_t(v) * long_side + longest / 2) / longest));
+    };
+    return {scaled(g.width), scaled(g.height)};
+}
+
+vision::Layout image_layout(const OwnedMedia& media, MediaGeometry g) {
+    if (g.width <= 0 || g.height <= 0) { throw RequestError(RequestErrorKind::InvalidMedia, "Muse Glimmer: an empty image"); }
+    if (media.image_resize_policy == ImageResizePolicy::RejectOversized &&
+            std::uint64_t(g.width) * std::uint64_t(g.height) > vision::kMaxImageTokens * kTokenEdge * kTokenEdge) {
+        throw RequestError(RequestErrorKind::MediaBudgetExceeded,
+                           "Muse Glimmer image: " + std::to_string(g.width) + " x " + std::to_string(g.height) +
+                               " pixels take more than 4096 image tokens, and the request refuses downsizing");
+    }
+    return vision::plan(vision::Kind::Image, static_cast<std::uint32_t>(g.height), static_cast<std::uint32_t>(g.width));
+}
+
+// The decoders' and the processor's refusals, as the request's error.
+template <class F>
+auto media_step(F&& step) {
+    try {
+        return step();
+    } catch (const RequestError&) {
+        throw;
+    } catch (const std::length_error& error) {
+        throw RequestError(RequestErrorKind::MediaBudgetExceeded, std::string("Muse Glimmer media: ") + error.what());
+    } catch (const std::invalid_argument& error) {
+        throw RequestError(RequestErrorKind::InvalidMedia, std::string("Muse Glimmer media: ") + error.what());
+    }
+}
+
+struct Processed {
+    vision::PreparedMedia media;
+    MediaGeometry source;
+};
+
+Processed process(const OwnedMedia& item, std::size_t patch_budget, const std::function<void()>& checkpoint) {
+    const media::decode::Policy policy{.checkpoint = checkpoint};
+    const vision::CpuMediaLimits limits{.max_patch_bytes = patch_budget};
+    if (item.kind == MediaKind::Video) { return {vision::prepare_encoded_video(item.bytes, policy, limits), {}}; }
+    auto image = media::decode::decode_image(item.bytes, policy);
+    const MediaGeometry source{image.width, image.height}, size = capped(source, item.image_max_long_side);
+    (void)image_layout(item, size);
+    if (size != source) {
+        image.rgb    = vision::resize_lanczos_rgb24(image.rgb, static_cast<std::uint32_t>(source.height),
+                                                    static_cast<std::uint32_t>(source.width), static_cast<std::uint32_t>(size.height),
+                                                    static_cast<std::uint32_t>(size.width), limits.resize, checkpoint);
+        image.width  = size.width;
+        image.height = size.height;
+    }
+    return {vision::prepare_rgb_image(image, limits, checkpoint), source};
+}
+
+} // namespace
+
+struct Frontend::Impl {
+    std::shared_ptr<const text::Tokenizer> tokenizer;
+    text::JinjaTemplate prompt_template;
+    std::uint32_t max_context;
+    StopPolicy defaults{{kEos, kEndTurn}, {}, true, false};
+    std::shared_ptr<const std::vector<TokenId>> thinking_close, thinking_answer;
+    std::uint32_t thinking_open_tokens = 0;
+    std::size_t grammar_cache_bytes;
+    bool vision;
+    std::size_t media_live_bytes;
+    bool ngram_archive;
+    mutable std::once_flag grammar_once;
+    mutable std::unique_ptr<text::GrammarCompiler> grammar_compiler;
+
+    // Built at its first use (warm_constraints builds it beside the Engine's startup).
+    text::GrammarCompiler& grammars() const {
+        std::call_once(grammar_once, [&] {
+            grammar_compiler = make_grammar_compiler(*tokenizer, defaults.token_ids, grammar_cache_bytes);
+        });
+        return *grammar_compiler;
+    }
+
+    explicit Impl(const FrontendResources& source, FrontendOptions options)
+        : tokenizer(std::make_shared<text::Tokenizer>(text::TokenizerResources{
+              source.tokenizer_json, source.tokenizer_config_json, source.generation_config_json,
+              text::TokenizerPipeline::MuseGlimmer})),
+          prompt_template(source.chat_template, "Muse Glimmer 1.5 chat_template.jinja"),
+          max_context(options.max_context), grammar_cache_bytes(options.grammar_cache_bytes),
+          vision(options.vision), media_live_bytes(options.media_live_bytes),
+          ngram_archive(options.ngram_archive) {
+        if (max_context == 0 || max_context > 1048576 || !tokenizer->has_exact_token_domain(202048)) {
+            throw std::invalid_argument("Muse frontend context/token domain differs from the release");
+        }
+        const auto marker = [&](std::string_view spelling, TokenId expected) {
+            const auto* tok = tokenizer->find_added_token(spelling);
+            if (tok == nullptr || tok->id != expected || !tok->special) {
+                throw std::invalid_argument("Muse control-token map differs from release");
+            }
+        };
+        marker("<|begin_of_text|>", kBos); marker("<|end_of_text|>", kEos);
+        marker("<|eom|>", kEndMessage); marker("<|eot|>", kEndTurn);
+        marker("<|finetune_right_pad|>", 200018);
+        marker("<|start|>", kMessageStart); marker("<|message|>", kMessageBody);
+        if (vision) {
+            marker("<|patch|>", vision::kImagePatch); marker("<|video|>", vision::kVideoPatch);
+            marker("<|image_start|>", vision::kImageStart); marker("<|image_end|>", vision::kImageEnd);
+            marker("<|vid_start|>", vision::kVideoStart); marker("<|vid_end|>", vision::kVideoEnd);
+            marker("<|vid_frame_separator|>", vision::kVideoSeparator);
+        }
+        if (tokenizer->default_stop_token_ids() != defaults.token_ids) {
+            throw std::invalid_argument("Muse generation stop ids differ from the release");
+        }
+        auto settings = object(source.generation_config_json, "Muse generation_config.json");
+        if (settings.value("do_sample", false) != true || settings.value("temperature", 0.0) != 1.0 ||
+                settings.value("top_k", 0) != 64 || settings.value("top_p", 0.0) != 0.95) {
+            throw std::invalid_argument("Muse sampling defaults differ from the release");
+        }
+        const auto plain = [&](std::string_view text) { return tokenizer->encode(text, {.parse_added_tokens = false}); };
+        std::vector<TokenId> next{kEndMessage, kMessageStart};
+        for (const TokenId id : plain("assistant")) { next.push_back(id); }
+        std::vector<TokenId> close, answer = next;
+        if (!options.thinking_budget_message.empty()) { close = plain(options.thinking_budget_message); }
+        close.insert(close.end(), next.begin(), next.end());
+        for (const TokenId id : plain(" to=user")) { answer.push_back(id); }
+        answer.push_back(kMessageBody);
+        thinking_close       = std::make_shared<const std::vector<TokenId>>(std::move(close));
+        thinking_answer      = std::make_shared<const std::vector<TokenId>>(std::move(answer));
+        thinking_open_tokens = static_cast<std::uint32_t>(plain(" to=self").size()) + 1;
+    }
+
+    // The bodies of a prompt's messages, by who wrote them.
+    std::vector<PreparedPromptData::CopySource> copy_sources(std::span<const TokenId> ids) const {
+        using Kind = runtime::speculative::NgramSourceKind;
+        std::vector<PreparedPromptData::CopySource> out;
+        for (std::size_t p = 0; p < ids.size(); ++p) {
+            if (ids[p] != kMessageStart) { continue; }
+            const std::size_t header = p + 1;
+            while (++p < ids.size() && ids[p] != kMessageBody) {}
+            if (p == ids.size()) { break; } // the generation opener
+            const std::string role = tokenizer->decode_bytes(ids.subspan(header, p - header));
+            const std::size_t begin = p + 1;
+            while (p + 1 < ids.size() && ids[p + 1] != kEndMessage && ids[p + 1] != kEndTurn && ids[p + 1] != kMessageStart) { ++p; }
+            if (p + 1 - begin < 4) { continue; } // shorter than any match
+            const Kind kind = role.starts_with("assistant to=self") ? Kind::Reasoning
+                              : role.starts_with("assistant")       ? Kind::Generated
+                              : role.starts_with("user") || role.starts_with("system") || role.starts_with("developer") ? Kind::Text
+                                                                                                                    : Kind::Tool;
+            out.push_back({static_cast<std::uint32_t>(begin), static_cast<std::uint32_t>(p + 1), kind});
+        }
+        return out;
+    }
+
+    // Ends a rendered prompt inside the reply's answer: opened after the generation prompt, or the last message left open.
+    void open_answer(Rendered& out, const PromptOptions& options) const {
+        if (options.open_answer) {
+            for (const int id : tokenizer->encode(" to=user", {.parse_added_tokens = false})) { out.ids.push_back(id); }
+            out.ids.push_back(kMessageBody);
+            out.text += " to=user<|message|>";
+        } else if (options.continuation == PromptContinuationMode::ContinueFinalAssistant) {
+            constexpr std::string_view end = "<|eot|>";
+            if (out.ids.back() != kEndTurn || !out.text.ends_with(end)) {
+                throw std::invalid_argument("Muse chat template does not end the continued message");
+            }
+            out.ids.pop_back();
+            out.text.resize(out.text.size() - end.size());
+        }
+        if (out.ids.size() > max_context) {
+            throw RequestError(ContextLengthDetails{.prompt_tokens = out.ids.size(), .max_context = max_context});
+        }
+    }
+
+    // Where the template wrote each item's one marker.
+    std::vector<std::size_t> media_slots(std::span<const TokenId> ids, std::span<const OwnedMedia* const> media) const {
+        std::vector<std::size_t> slots;
+        for (std::size_t i = 0; i < ids.size(); ++i) {
+            if (ids[i] != vision::kImagePatch && ids[i] != vision::kVideoPatch) { continue; }
+            const auto kind = ids[i] == vision::kImagePatch ? MediaKind::Image : MediaKind::Video;
+            if (slots.size() == media.size() || media[slots.size()]->kind != kind) {
+                throw std::invalid_argument("Muse chat template emits unexpected media markers");
+            }
+            slots.push_back(i);
+        }
+        if (slots.size() != media.size()) { throw std::invalid_argument("Muse chat template is missing media markers"); }
+        return slots;
+    }
+
+    // Processes the prompt's media and expands its markers.
+    void expand(PreparedPromptData& data, std::span<const OwnedMedia* const> media, const PreparationControl& control) const {
+        const auto started = Clock::now();
+        const auto slots   = media_slots(data.token_ids, media);
+        const auto check   = std::function<void()>([&] { checkpoint(control); });
+        // The images' sizes first: an overlong prompt fails before any pixel is resized.
+        std::uint64_t length = data.token_ids.size();
+        for (const OwnedMedia* item : media) {
+            if (item->kind == MediaKind::Image) { length += 1 + image_tokens(*item, check); }
+        }
+        if (length > max_context) {
+            throw RequestError(ContextLengthDetails{.prompt_tokens = length, .max_context = max_context, .exact = false});
+        }
+        std::vector<std::vector<TokenId>> expansions;
+        std::vector<vision::MediaTokenSlot> placed;
+        auto items         = std::make_shared<std::vector<PromptMedia>>();
+        std::size_t room   = media_live_bytes;
+        for (const OwnedMedia* item : media) {
+            checkpoint(control);
+            auto done = media_step([&] { return process(*item, room, check); });
+            room -= done.media.patches.size();
+            expansions.push_back(tokenizer->encode(done.media.expansion, {.parse_added_tokens = true}));
+            data.stats.media_bytes += item->bytes.size();
+            data.stats.raw_patches += done.media.layout.patch_rows();
+            data.stats.vision_tokens += done.media.layout.projected_tokens();
+            data.stats.patch_bytes += done.media.patches.size();
+            if (done.source == MediaGeometry{}) {
+                done.source = {static_cast<std::int32_t>(done.media.layout.target_width),
+                               static_cast<std::int32_t>(done.media.layout.target_height)};
+            }
+            items->push_back({.layout  = done.media.layout,
+                              .patches = std::make_shared<const std::vector<std::uint8_t>>(std::move(done.media.patches)),
+                              .source  = done.source});
+        }
+        for (std::size_t i = 0; i < items->size(); ++i) { placed.push_back({slots[i], (*items)[i].layout, expansions[i]}); }
+        auto joined = vision::associate_media_tokens(data.token_ids, placed, max_context);
+        for (const auto& row : joined.projected) { (*items)[row.input_media].positions.push_back(row.token_position); }
+        data.token_ids = std::move(joined.ids);
+        // Each full block's key holds every item begun before the block's end.
+        data.block_extras.resize(data.token_ids.size() / runtime::prefix_cache::kBlockTokens);
+        std::uint64_t through = 0;
+        for (const PromptMedia& item : *items) {
+            checkpoint(control);
+            data.media_keys.push_back(through = media_key(through, item));
+            data.media_exclusions.push_back(
+                runtime::prefix_cache::media_exclusion(item.positions.front(), item.positions.back() + 1));
+        }
+        std::size_t next = 0;
+        for (std::size_t block = 0; block < data.block_extras.size(); ++block) {
+            while (next < items->size() &&
+                   (*items)[next].positions.front() < (block + 1) * runtime::prefix_cache::kBlockTokens) {
+                ++next;
+            }
+            data.block_extras[block] = next == 0 ? 0 : data.media_keys[next - 1];
+        }
+        data.media                               = std::move(items);
+        data.stats.media_items                   = media.size();
+        data.stats.media_preprocess_seconds      = std::chrono::duration<double>(Clock::now() - started).count();
+        data.stats.media_preprocess_work_seconds = data.stats.media_preprocess_seconds;
+    }
+
+    std::uint64_t image_tokens(const OwnedMedia& item, const std::function<void()>& check) const {
+        return media_step([&] {
+            const auto info = media::decode::inspect_image(item.bytes, {.checkpoint = check});
+            return image_layout(item, capped({info.width, info.height}, item.image_max_long_side)).projected_tokens();
+        });
+    }
+
+    Rendered render(const Document& doc, const PreparationControl& control) const {
+        static const std::array<std::string, 1> controls{"bos_token"};
+        checkpoint(control);
+        text::TemplateRenderOptions render_options{
+            .checkpoint = [&] { checkpoint(control); }, .control_variables = controls};
+        auto out = prompt_template.render(doc.context, render_options);
+        // The template writes the BOS. The generic BPE never invokes tokenizer.json's postprocessor.
+        auto ids = tokenizer->encode_with_boundaries(out.text, {}, {.max_tokens = std::size_t(max_context) + 1},
+                                                      out.literal_spans).input_ids;
+        checkpoint(control);
+        if (ids.size() > max_context) {
+            throw RequestError(ContextLengthDetails{.prompt_tokens = ids.size(), .max_context = max_context, .exact = false});
+        }
+        if (ids.empty() || ids.front() != kBos || std::count(ids.begin(), ids.end(), kBos) != 1) {
+            throw std::invalid_argument("Muse chat template must emit exactly one BOS");
+        }
+        return {std::move(out.text), std::move(ids)};
+    }
+};
+
+PromptSummary PreparedPrompt::summary() const {
+    if (!data_) { return {}; }
+    PromptSummary out{.opens_reasoning = !data_->raw_prompt && !data_->answer_opened,
+                      .prompt_tokens   = static_cast<std::uint32_t>(data_->token_ids.size()),
+                      .has_media       = data_->media != nullptr};
+    if (data_->media) {
+        for (const PromptMedia& item : *data_->media) { out.media.push_back(item.source); }
+    }
+    return out;
+}
+PromptPreparationStats PreparedPrompt::preparation_stats() const noexcept { return data_ ? data_->stats : PromptPreparationStats{}; }
+std::span<const TokenId> PreparedPrompt::token_ids() const noexcept {
+    return data_ ? std::span<const TokenId>(data_->token_ids) : std::span<const TokenId>{};
+}
+
+std::unique_ptr<runtime::speculative::NgramArchive::Request> PreparedPrompt::bind_ngram(runtime::speculative::NgramArchive& archive,
+                                                                                       const NgramSessionHints& hints) {
+    namespace rs = runtime::speculative;
+    if (!data_) { return nullptr; }
+    data_->copy_snapshot.reset();
+    if (hints.key.empty()) { return nullptr; }
+    if (hints.reset) { archive.clear(hints.key); }
+    // Tool results first, then replies, text and reasoning, as many as a request may stage.
+    std::vector<PreparedPromptData::CopySource> order = data_->copy_sources;
+    std::ranges::stable_sort(order, std::ranges::greater{}, [](const auto& source) { return static_cast<int>(source.kind); });
+    order.resize(std::min<std::size_t>(order.size(), rs::kNgramRequestSourceCapacity));
+    std::vector<rs::NgramSourceView> views;
+    for (const auto& source : order) {
+        views.push_back({std::span<const TokenId>(data_->token_ids).subspan(source.begin, source.end - source.begin), source.kind});
+    }
+    auto request          = archive.begin(hints.key, views, {}, hints.parent, hints.parent_generation);
+    data_->copy_snapshot = request ? request->snapshot() : nullptr;
+    return request;
+}
+
+Frontend::Frontend(const FrontendResources& source, FrontendOptions options)
+    : impl_(std::make_shared<Impl>(source, options)) {}
+
+Frontend::Rendered Frontend::render(const PromptInput& input, bool gen, const PreparationControl& control) const {
+    checkpoint(control);
+    std::vector<const OwnedMedia*> media;
+    auto out = impl_->render(context(input, gen, impl_->vision ? &media : nullptr), control);
+    if (!media.empty()) { (void)impl_->media_slots(out.ids, media); }
+    if (gen) { impl_->open_answer(out, input.options); }
+    return out;
+}
+
+PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& control) const {
+    const auto started = Clock::now();
+    checkpoint(control);
+    std::vector<const OwnedMedia*> media;
+    auto doc = context(input, true, impl_->vision ? &media : nullptr);
+    const auto prepared = Clock::now();
+    auto out = impl_->render(doc, control);
+    impl_->open_answer(out, input.options);
+    const auto now = Clock::now();
+    auto data = std::make_unique<PreparedPromptData>();
+    data->answer_opened = input.options.open_answer ||
+                          input.options.continuation == PromptContinuationMode::ContinueFinalAssistant;
+    data->token_ids = std::move(out.ids);
+    if (doc.declarations->allow_undeclared || !doc.declarations->schemas.empty()) {
+        data->tools = std::move(doc.declarations);
+    }
+    if (!media.empty()) { impl_->expand(*data, media, control); }
+    if (impl_->ngram_archive) { data->copy_sources = impl_->copy_sources(data->token_ids); }
+    data->identify();
+    data->stats.seconds = std::chrono::duration<double>(Clock::now() - started).count();
+    data->stats.tokenize_seconds = std::chrono::duration<double>(now - prepared).count();
+    return PreparedPrompt(std::move(data));
+}
+
+std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl& control) const {
+    return prepare(std::move(input), control).summary().prompt_tokens;
+}
+
+void PreparedPromptData::identify() {
+    namespace pc = runtime::prefix_cache;
+    block_hashes = pc::block_lookup_hashes(token_ids, block_extras);
+    tap_hints.clear();
+    for (std::size_t at = 1; at < token_ids.size(); ++at) {
+        if (token_ids[at] != kMessageStart) { continue; }
+        // The template opens with the system message (and its tools), which conversations share.
+        const bool shared = tap_hints.empty() && !raw_prompt;
+        tap_hints.push_back({static_cast<std::uint32_t>(at),
+                             shared ? pc::TapHintKind::Structural : pc::TapHintKind::MessageBoundary});
+    }
+    if (!tap_hints.empty() && !raw_prompt) { tap_hints.back().kind = pc::TapHintKind::GenerationOpener; }
+}
+
+PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> ids, bool allow_prefix_identity) const {
+    if (ids.size() > impl_->max_context) {
+        throw RequestError(ContextLengthDetails{.prompt_tokens = ids.size(), .max_context = impl_->max_context});
+    }
+    if (ids.empty() || !std::all_of(ids.begin(), ids.end(),
+            [&](TokenId id) { return impl_->tokenizer->is_valid_token(id); })) {
+        throw std::invalid_argument("Muse raw prompt must contain at least one valid token");
+    }
+    auto data = std::make_unique<PreparedPromptData>();
+    data->token_ids = std::move(ids);
+    data->raw_prompt = true;
+    data->reusable   = allow_prefix_identity;
+    if (impl_->ngram_archive) {
+        data->copy_sources = {{0, static_cast<std::uint32_t>(data->token_ids.size()), runtime::speculative::NgramSourceKind::Text}};
+    }
+    if (data->reusable) { data->identify(); }
+    return PreparedPrompt(std::move(data));
+}
+
+std::vector<TokenId> Frontend::tokenize_text(std::string_view text) const {
+    // Low-level tokenization deliberately stays unprocessed: a caller that chooses exact
+    // prompt ids owns BOS, and a literal user string cannot manufacture control tokens.
+    return impl_->tokenizer->encode(text, {.parse_added_tokens = false});
+}
+
+std::string Frontend::detokenize(std::span<const TokenId> ids) const { return impl_->tokenizer->decode(ids); }
+std::string Frontend::detokenize_bytes(std::span<const TokenId> ids) const { return impl_->tokenizer->decode_bytes(ids); }
+
+ChatTokens Frontend::tokenize_chat(PromptInput input) const {
+    for (const auto& message : input.messages) {
+        if (std::ranges::any_of(message.parts, [](const auto& part) { return part.kind == MessagePartKind::Media; })) {
+            throw RequestError(RequestErrorKind::InvalidMedia, "Muse Glimmer scores text conversations only");
+        }
+    }
+    auto out = render(input, false);
+    ChatTokens result{.ids = std::move(out.ids)};
+    result.generated.resize(result.ids.size());
+    std::size_t count = 0;
+    bool engine_opener = true;
+    const auto assistant = impl_->tokenizer->encode("assistant", {.parse_added_tokens = false});
+    for (std::size_t p = 0; p < result.ids.size(); ++p) {
+        if (result.ids[p] != kMessageStart) { continue; }
+        auto start = p;
+        while (++p < result.ids.size() && result.ids[p] != kMessageBody) {}
+        if (p == result.ids.size()) { result.generated_marked = false; break; }
+        const auto header = impl_->tokenizer->decode_bytes(std::span(result.ids).subspan(start + 1, p - start - 1));
+        if (!header.starts_with("assistant to=")) { engine_opener = true; continue; }
+        auto first_generated = start;
+        if (engine_opener) {
+            // The Jinja generation suffix already owns <|start|>assistant. A continuation
+            // frame after EOM starts wholly in generation. Never guess across a split token.
+            if (p - start - 1 < assistant.size() ||
+                    !std::equal(assistant.begin(), assistant.end(), result.ids.begin() + start + 1)) {
+                result.generated_marked = false;
+                break;
+            }
+            first_generated += 1 + assistant.size();
+        }
+        while (++p < result.ids.size() && result.ids[p] != kEndMessage && result.ids[p] != kEndTurn) {}
+        if (p == result.ids.size()) { result.generated_marked = false; break; }
+        std::fill(result.generated.begin() + first_generated, result.generated.begin() + p + 1, 1);
+        engine_opener = result.ids[p] == kEndTurn;
+        ++count;
+    }
+    const auto assistants = std::count_if(input.messages.begin(), input.messages.end(),
+        [](const ChatMessage& m) { return m.role == ChatRole::Assistant; });
+    if (count < static_cast<std::size_t>(assistants) || !result.generated_marked) {
+        result.generated_marked = false;
+        std::fill(result.generated.begin(), result.generated.end(), 0);
+    }
+    return result;
+}
+
+OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const StopPolicy& caller,
+        const OutputOptions& output, const ThinkingControlOptions& thinking,
+        const std::optional<OutputConstraint>& constraint, const ToolChoice& tool_choice) const {
+    if (output.tolerant_tool_calls) { unsupported("tolerant tool-call parsing"); }
+    const auto& data = prompt.data();
+    const auto tools = data.raw_prompt ? std::nullopt : select_tool_policy(data.tools.get(), tool_choice);
+    if (data.answer_opened && (constraint || tools)) {
+        // The grammars frame a whole turn; a prompt that opened the answer takes token constraints only.
+        throw std::invalid_argument("a prompt that opens the answer takes no output constraint or tool policy");
+    }
+    std::shared_ptr<text::GrammarSession> matcher;
+    if (constraint || tools) {
+        const auto kind   = tools ? RequestErrorKind::InvalidToolConstraint : text::constraint_error_kind(constraint->kind);
+        const auto source = tools ? RequestErrorSource::Tools : RequestErrorSource::OutputConstraint;
+        // The grammar's end is the model's stop token, and its language the decoded text.
+        if (!caller.token_ids.empty() || !caller.strings.empty() || !caller.include_model_defaults ||
+                caller.publish_stop_token || output.raw || output.preserve_special_tokens) {
+            throw RequestError(kind, "constraints require default EOS, text output, no custom stops, and one output language",
+                               {}, source);
+        }
+        try {
+            // A new grammar's token-mask compile runs beside the prefill. A raw prompt's output has no framing.
+            constexpr auto deferred = text::GrammarCompiler::Compile::Deferred;
+            matcher = data.raw_prompt ? impl_->grammars().compile(*constraint, text::ReasoningFraming{}, {}, deferred)
+                                      : compile_turn_grammar(impl_->grammars(), constraint, tools ? &*tools : nullptr, deferred);
+        } catch (const RequestError&) {
+            throw;
+        } catch (const std::invalid_argument& error) {
+            throw RequestError(kind, error.what(), {}, source);
+        }
+    }
+    if (output.raw && std::any_of(caller.strings.begin(), caller.strings.end(),
+            [](const StopString& s) { return s.channel == OutputChannel::Reasoning; })) {
+        unsupported("reasoning stop strings in raw output");
+    }
+    auto stop = caller;
+    if (stop.include_model_defaults) {
+        for (const auto id : impl_->defaults.token_ids) {
+            if (std::find(stop.token_ids.begin(), stop.token_ids.end(), id) == stop.token_ids.end()) { stop.token_ids.push_back(id); }
+        }
+    }
+    return OutputSession({.tokenizer            = impl_->tokenizer,
+                          .declarations         = tool_choice.mode == ToolChoiceMode::None ? nullptr : data.tools,
+                          .stop                 = std::move(stop),
+                          .output               = output,
+                          .raw_prompt           = data.raw_prompt,
+                          .answer_opened        = data.answer_opened,
+                          .thinking             = thinking,
+                          .thinking_close       = impl_->thinking_close,
+                          .thinking_answer      = impl_->thinking_answer,
+                          .thinking_open_tokens = impl_->thinking_open_tokens,
+                          .grammar              = std::move(matcher)});
+}
+
+std::uint32_t Frontend::thinking_close_tokens() const noexcept {
+    return impl_->thinking_open_tokens + static_cast<std::uint32_t>(impl_->thinking_close->size()) + 1;
+}
+void Frontend::warm_constraints() const { (void)impl_->grammars(); }
+
+VisionImageBudget Frontend::vision_image_budget() const noexcept {
+    if (!impl_->vision) { return {}; }
+    return {.prompt_tokens = impl_->max_context,
+            .token_edge    = static_cast<std::uint32_t>(kTokenEdge),
+            .min_pixels    = kTokenEdge * kTokenEdge,
+            .max_pixels    = vision::kMaxImageTokens * kTokenEdge * kTokenEdge};
+}
+
+const StopPolicy& Frontend::default_stop_policy() const noexcept { return impl_->defaults; }
+const ModelSamplingDefaults& Frontend::sampling_defaults() const noexcept { return kSampling; }
+
+} // namespace infernix::models::muse_glimmer

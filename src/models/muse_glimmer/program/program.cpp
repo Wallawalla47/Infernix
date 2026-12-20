@@ -1,0 +1,823 @@
+#include "models/muse_glimmer/program/program.h"
+#include "runtime/prefix_cache/prefix_holds.h"
+
+#include "infernix/ops/sampling.h"
+#include "infernix/ops/sampling_support.h"
+#include "models/muse_glimmer/execution/dflash2_drafter.h"
+#include "models/muse_glimmer/vision/tower.h"
+#include "runtime/prefix_cache/block_hash.h"
+
+#include <algorithm>
+#include <bit>
+#include <stdexcept>
+#include <utility>
+
+namespace infernix::models::muse_glimmer {
+namespace {
+
+namespace pc = runtime::prefix_cache;
+
+constexpr int kVocab = static_cast<int>(kTargetVocabSize);
+
+[[nodiscard]] bool valid_token(TokenId token) noexcept { return token >= 0 && token < kVocab; }
+
+[[nodiscard]] bool penalized(const ResolvedSamplingParameters& s) noexcept {
+    return s.presence_penalty != 0 || s.frequency_penalty != 0;
+}
+
+} // namespace
+
+std::uint32_t minimum_pages(const ProgramSpec& spec) noexcept { return pages_through(spec.context + spec.overhang()); }
+
+std::vector<std::uint32_t> call_widths(const ProgramSpec& spec) {
+    std::vector<std::uint32_t> widths{1};
+    if (spec.adaptive || spec.copies != 0) {
+        for (const std::uint32_t width : {4U, 6U, 8U, 11U, 16U, 32U}) {
+            if (width <= spec.overhang()) { widths.push_back(width); }
+        }
+    }
+    if (spec.overhang() != 0) { widths.push_back(spec.overhang() + 1); }
+    return widths;
+}
+
+std::vector<TreePolicy::Shape> tree_shapes(const ProgramSpec& spec) {
+    std::vector<TreePolicy::Shape> shapes;
+    std::uint32_t last = 0;
+    for (const std::uint32_t wanted : {8U, kMaxDraftWidth}) {
+        const std::uint32_t width = std::min(wanted, spec.overhang() + 1);
+        if (width == last || spec.tree_paths == 0) { continue; }
+        last = width;
+        for (std::uint32_t paths = 2; paths <= spec.tree_paths; ++paths) { shapes.push_back({paths, width}); }
+    }
+    return shapes;
+}
+
+namespace {
+
+// The batches that take a width.
+[[nodiscard]] std::uint32_t batches(const ProgramSpec& spec, std::uint32_t width) noexcept {
+    return std::min(spec.lanes, kMaxVerifyColumns / width);
+}
+
+} // namespace
+
+std::uint32_t graph_count(const ProgramSpec& spec) {
+    std::uint32_t calls = 0;
+    for (const std::uint32_t width : call_widths(spec)) { calls += batches(spec, width); }
+    const auto trees = static_cast<std::uint32_t>(tree_shapes(spec).size());
+    return (spec.drafts != 0 ? 2 * calls + spec.lanes : calls) + trees; // each call and the drafter's commit of it; its proposals
+}
+
+ProgramLayout plan_program(const ProgramSpec& spec) {
+    if (spec.lanes == 0 || spec.lanes > kMaxLanes || spec.context == 0 || spec.context > kTargetMaxContext ||
+        spec.chunk == 0 || spec.chunk > spec.context || spec.drafts >= kMaxDraftWidth ||
+        ((spec.int8_scores || spec.pv8) && spec.kv != KvCacheStorage::Int8Group64) ||
+        (spec.lossless && (spec.drafts != 0 || spec.copies != 0 || spec.prompt_terms || spec.gated ||
+                           spec.kv != KvCacheStorage::BFloat16)) ||
+        spec.copies > kMaxCopies || (spec.copies != 0 && spec.drafts != 0 && !spec.adaptive) || spec.pages < minimum_pages(spec)) {
+        throw std::invalid_argument("Muse Glimmer: invalid lanes, context, prompt chunk, draft length or page pool");
+    }
+    const bool draft_trees = spec.draft_tree_nodes != 0, copy_trees = spec.copy_tree_nodes != 0;
+    if ((draft_trees || copy_trees) != (spec.tree_paths != 0) || spec.tree_paths == 1 || spec.tree_paths > kMaxTreePaths ||
+        (draft_trees && !spec.adaptive) || (copy_trees && spec.copies == 0) || (spec.tree_paths != 0 && spec.kv == KvCacheStorage::Bf16Packed)) {
+        throw std::invalid_argument("Muse Glimmer: invalid draft trees");
+    }
+    ProgramLayout plan;
+    plan.spec                   = spec;
+    std::uint32_t columns       = 0;
+    for (const std::uint32_t width : call_widths(spec)) { columns = std::max(columns, batches(spec, width) * width); }
+    std::uint32_t path_rows = 0;
+    for (const auto& shape : tree_shapes(spec)) { path_rows = std::max(path_rows, shape.paths * shape.width); }
+    columns = std::max(columns, path_rows);
+    const int sampled           = static_cast<int>(columns);
+    const int mask_words        = ops::sampling_support_words(kVocab);
+    LayoutBuilder layout;
+    plan.state     = plan_target_state(layout, spec.lanes, spec.context + spec.overhang(), spec.pages + spec.tree_pages(), spec.kv,
+                                       spec.side_paths());
+    plan.workspace = layout.add(spec.lossless ? TextTrunk::lossless_workspace_bytes(std::max(spec.chunk, columns), spec.context, spec.lora,
+                                                                                    spec.bf16_logits ? std::max(columns, spec.score_rows) : 0)
+                                              : TextTrunk::workspace_bytes(spec.chunk, columns, spec.lora != 0),
+                                256, "Muse trunk workspace");
+    plan.sample    = layout.add(ops::sampling_workspace_capacity_bytes(kVocab, 1, sampled), 256, "Muse sampling workspace");
+    plan.configs   = layout.add(sizeof(ops::SamplingConfig) * columns, 256, "Muse sampling configs");
+    if (spec.drafts != 0) {
+        plan.taps = layout.add(DFlash2Drafter::kFeatureRowBytes * std::max(spec.chunk, columns), 256, "Muse drafter features");
+    }
+    if (path_rows != 0) {
+        plan.path_rows = layout.add(std::size_t{kTargetLocalLayers} * 2 * path_rows * kKvRowBytes, 256, "Muse tree path rows");
+    }
+    const auto words = [&](std::uint32_t rows) { return static_cast<int>(CallWords::words(rows)); };
+    plan.call_words       = layout.add_tensor(DType::I32, {words(columns)}, 256, "Muse decode call words");
+    plan.prompt_words     = layout.add_tensor(DType::I32, {words(spec.chunk)}, 256, "Muse prompt call words");
+    plan.sample_positions = layout.add_tensor(DType::I32, {sampled}, 256, "Muse sampling positions");
+    plan.sampled          = layout.add_tensor(DType::I32, {sampled}, 256, "Muse sampled tokens");
+    plan.nonfinite        = layout.add_tensor(DType::I32, {sampled}, 256, "Muse sampling status");
+    plan.count_ids        = layout.add_tensor(DType::I32, {static_cast<int>(spec.chunk)}, 256, "Muse counted tokens");
+    plan.readout_ids      = layout.add_tensor(DType::I32, {ops::kReadoutIds + 1}, 256, "Muse readout tokens");
+    plan.readout_work     = layout.add_tensor(DType::FP32, {ops::kReadoutTileWords * ops::readout_tiles(kVocab), 1}, 256, "Muse readout tiles");
+    plan.readout_record   = layout.add_tensor(DType::FP32, {ops::kReadoutRecord, 1}, 256, "Muse readout record");
+    plan.logits  = layout.add_tensor(DType::FP32, {kVocab, std::max(sampled, static_cast<int>(spec.score_rows))}, 256,
+                                     "Muse logits");
+    plan.counts  = layout.add_tensor(DType::I32, {kVocab, static_cast<int>(spec.lanes)}, 256, "Muse token counts");
+    plan.masks   = layout.add_tensor(DType::I32, {mask_words, sampled}, 256, "Muse grammar masks");
+    plan.support = layout.add_tensor(DType::I32, {mask_words, sampled}, 256, "Muse sampling support");
+    if (spec.gated) {
+        plan.cut_lanes = layout.add_tensor(DType::U8, {static_cast<int>(spec.lanes)}, 256, "Muse cut lanes");
+    }
+    plan.bytes = layout.finish(256);
+    return plan;
+}
+
+Program::Program(const TextTrunk& trunk, const ProgramLayout& plan, DeviceContext& device,
+                 std::unique_ptr<DFlash2Drafter> drafter, std::unique_ptr<VisionTower> vision)
+    : trunk_(trunk), plan_(plan), device_(device), arena_(plan.bytes), backing_{arena_.p, arena_.bytes},
+      drafter_(std::move(drafter)), vision_(std::move(vision)), widths_(call_widths(plan.spec)) {
+    if (static_cast<bool>(drafter_) != (plan.spec.drafts != 0)) {
+        throw std::invalid_argument("Muse Glimmer: the plan and the drafter disagree");
+    }
+    if (plan.spec.copies != 0 || (drafter_ && plan.spec.adaptive)) { policy_.emplace(widths_, plan.spec.lanes); }
+    if (plan.spec.copies != 0) {
+        // A lane's whole context; its storage is committed as a history reaches it.
+        const std::size_t tokens = std::bit_ceil(std::size_t{plan.spec.context} + 64);
+        for (std::uint32_t l = 0; l < plan.spec.lanes; ++l) {
+            indexes_.push_back(std::make_unique<runtime::speculative::NgramProposer>(tokens, tokens / 2, true));
+        }
+    }
+    const auto zero = [&](DeviceSpan span) { CUDA_CHECK(cudaMemsetAsync(span.data, 0, span.bytes, device_.stream)); };
+    if (plan.spec.gated) { zero(plan_.cut_lanes.region.bind(backing_)); } // the stock model, as a score's
+    // Page 0 and slot 0 everywhere until a lane maps its own; finite rings.
+    for (const TensorRegion* region : {&plan_.state.tables, &plan_.call_words, &plan_.counts}) {
+        zero(region->region.bind(backing_));
+    }
+    zero(plan_.state.rings.bind(backing_));
+    pool_.emplace(backing_, plan_.state.pool);
+    if (const std::uint32_t pages = plan_.spec.tree_pages(); pages != 0) {
+        trees_.emplace(tree_shapes(plan_.spec));
+        path_permit_ = pool_->reserve(pages);
+        for (std::uint32_t p = 0; p < pages; ++p) { path_pages_.push_back(pool_->materialize_one(path_permit_.value())); }
+    }
+    lanes_.resize(plan_.spec.lanes);
+    words_.resize(CallWords::words(std::max(plan_.spec.chunk, static_cast<std::uint32_t>(plan_.sampled.shape[0]))));
+    masks_.resize(static_cast<std::size_t>(plan_.masks.shape[0]) * static_cast<std::size_t>(plan_.masks.shape[1]));
+    CUDA_CHECK(cudaEventCreateWithFlags(&drafted_, cudaEventDisableTiming));
+    CUDA_CHECK(cudaEventCreateWithFlags(&drawn_, cudaEventDisableTiming));
+    device_.synchronize();
+}
+
+Program::Program(const TextTrunk& trunk, const ProgramLayout& plan, DeviceContext& device)
+    : Program(trunk, plan, device, nullptr, nullptr) {}
+
+Program::~Program() {
+    (void)cudaStreamSynchronize(device_.stream);
+    fail_all_cleanup();
+    if (drafted_ != nullptr) { (void)cudaEventDestroy(drafted_); }
+    if (drawn_ != nullptr) { (void)cudaEventDestroy(drawn_); }
+}
+
+Program::CallGraph* Program::graph(std::uint32_t batch, std::uint32_t width) noexcept {
+    const auto found = std::ranges::find(widths_, width);
+    if (found == widths_.end()) { return nullptr; }
+    const std::size_t at = static_cast<std::size_t>(found - widths_.begin()) * plan_.spec.lanes + batch - 1;
+    return at < graphs_.size() ? graphs_[at].get() : nullptr;
+}
+
+// Every lane, or a tree's paths of lane 0, at position zero over page 0: the startup's calls write rows no lane has mapped yet.
+void Program::stage_startup_call(std::uint32_t batch, std::uint32_t width, bool tree) {
+    const CallWords words{words_.data(), batch * width};
+    std::fill_n(words_.data(), CallWords::words(batch * width), 0);
+    for (std::uint32_t r = 0; r < batch; ++r) {
+        words.lanes()[r] = words.maps()[r] = tree ? 0 : static_cast<int>(r);
+        for (std::uint32_t c = 0; c < width; ++c) {
+            const std::uint32_t at = r * width + c;
+            words.positions()[at]  = static_cast<int>(c);
+            words.page_rows()[at]  = static_cast<int>(c);
+            words.ring_rows()[at]  = static_cast<int>(r * kRingLaneRows + c);
+        }
+    }
+    upload_pinned(plan_.call_words.bind(backing_).data, words_.data(), CallWords::words(batch * width) * sizeof(int),
+                  device_.stream);
+}
+
+void Program::measure_rounds() {
+    const auto time = [&](auto&& launch) {
+        double best = 0;
+        for (int run = 0; run < 2; ++run) { // the first also wakes the clocks
+            device_.synchronize();
+            const auto began = std::chrono::steady_clock::now();
+            launch();
+            device_.synchronize();
+            const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
+            best            = run == 0 ? ms : std::min(best, ms);
+        }
+        return best;
+    };
+    std::array<DFlash2Drafter::Anchor, kMaxLanes> anchors{};
+    for (std::uint32_t l = 0; l < plan_.spec.lanes; ++l) { anchors[l].lane = l; }
+    for (std::uint32_t batch = 1; batch <= plan_.spec.lanes; ++batch) {
+        if (drafter_) {
+            policy_->seed(batch, DraftPolicy::kProposal, time([&] { drafter_->draft(std::span(anchors).first(batch), device_.stream); }));
+        }
+        for (std::size_t w = 0; w < widths_.size() && batch <= batches(plan_.spec, widths_[w]); ++w) {
+            policy_->seed(batch, w, time([&] {
+                stage_startup_call(batch, widths_[w]);
+                graph(batch, widths_[w])->launch(device_.stream);
+            }));
+        }
+    }
+    for (std::size_t t = 0; t < tree_graphs_.size(); ++t) {
+        const auto shape = trees_->shapes()[t];
+        trees_->seed(t, time([&] {
+            stage_startup_call(shape.paths, shape.width, true);
+            tree_graphs_[t]->launch(device_.stream);
+        }));
+    }
+}
+
+void Program::start_graphs(VramBudgetSource& vram, std::uint64_t allowance) {
+    if (!graphs_.empty()) { throw std::logic_error("Muse Glimmer: the call graphs are captured once"); }
+    graph_allowance_ = allowance;
+    device_.synchronize();
+    const auto before = vram.query();
+    std::vector<std::unique_ptr<CallGraph>> graphs;
+    const auto captured = [&](std::uint32_t batch, std::uint32_t width, bool tree) {
+        stage_startup_call(batch, width, tree);
+        // One eager call loads every kernel of the shape; the capture then repeats its launches without running them.
+        enqueue_decode(batch, width, true, tree);
+        device_.synchronize();
+        auto call = std::make_unique<CallGraph>();
+        for (std::size_t part = 0; part < call->parts.size(); ++part) {
+            auto& [definition, executable] = call->parts[part];
+            const std::uint32_t begin = part == 0 ? 0 : CallGraph::kFirstLayers, end = part == 0 ? CallGraph::kFirstLayers : kTargetLayers;
+            definition.capture(device_.stream, [&] { enqueue_decode(batch, width, true, tree, begin, end); });
+            executable.instantiate(definition);
+            executable.upload(device_.stream);
+        }
+        return call;
+    };
+    for (const std::uint32_t width : widths_) {
+        for (std::uint32_t batch = 1; batch <= plan_.spec.lanes; ++batch) {
+            if (batch > batches(plan_.spec, width)) {
+                graphs.push_back(nullptr);
+                continue;
+            }
+            graphs.push_back(captured(batch, width, false));
+        }
+    }
+    graphs_ = std::move(graphs);
+    if (trees_) {
+        for (const auto& shape : trees_->shapes()) { tree_graphs_.push_back(captured(shape.paths, shape.width, true)); }
+    }
+    if (drafter_) { drafter_->capture(taps(), widths_, device_.stream); }
+    device_.synchronize();
+    const auto memory = graph_memory(before, vram.query(), true);
+    if (memory.spilled) { throw GraphMemoryExhausted("Muse Glimmer: the CUDA graphs spilled to system memory"); }
+    graph_bytes_ = memory.bytes;
+    if (policy_) { measure_rounds(); }
+}
+
+// ---- lanes -------------------------------------------------------------------------------------------
+
+bool Program::valid(SequenceHandle s) const noexcept {
+    return s.owner == this && s.lane < lanes_.size() && lanes_[s.lane].active && lanes_[s.lane].epoch == s.epoch;
+}
+
+Lane& Program::lane(SequenceHandle s) {
+    if (!valid(s)) { throw std::logic_error("Muse Glimmer: a stale sequence"); }
+    return lanes_[s.lane];
+}
+
+void Program::require_idle(const char* what) const {
+    if (pending_ != 0) { throw std::logic_error(std::string("Muse Glimmer: ") + what + " over an uncommitted round"); }
+}
+
+void Program::sync() {
+    if (clock_ != nullptr) { clock_->begin_wait(); }
+    device_.synchronize();
+    filling_ = false;
+    if (clock_ != nullptr) { clock_->end_wait(); }
+}
+
+void Program::clear_counts(std::uint32_t slot) {
+    const Tensor counts = plan_.counts.bind(backing_).slice(1, static_cast<int>(slot), 1);
+    CUDA_CHECK(cudaMemsetAsync(counts.data, 0, counts.bytes(), device_.stream));
+}
+
+void Program::count(std::uint32_t slot, std::span<const TokenId> tokens) {
+    if (!penalized(lanes_[slot].options.sampling)) { return; }
+    Tensor counts = plan_.counts.bind(backing_).slice(1, static_cast<int>(slot), 1).view({kVocab});
+    for (std::size_t i = 0; i < tokens.size(); i += plan_.spec.chunk) {
+        const auto unit = tokens.subspan(i, std::min<std::size_t>(plan_.spec.chunk, tokens.size() - i));
+        const auto ids  = plan_.count_ids.bind(backing_).slice(0, 0, static_cast<int>(unit.size()));
+        upload_pinned(ids.data, unit.data(), unit.size_bytes(), device_.stream);
+        ops::increment_token_counts(ids, counts, device_.stream);
+    }
+}
+
+// ---- --dynamic-ablation ------------------------------------------------------------------------------
+
+namespace {
+
+// The prompt with a cut request's cache keys: its state is never a stock request's.
+std::shared_ptr<const PreparedPromptData> cut_prompt(const PreparedPromptData& prompt) {
+    auto out          = std::make_shared<PreparedPromptData>(prompt);
+    out->block_extras = ablate::cut_extras(std::move(out->block_extras), out->token_ids.size());
+    out->block_hashes = pc::block_lookup_hashes(out->token_ids, out->block_extras);
+    return out;
+}
+
+} // namespace
+
+void Program::start_gate(ablate::Gate gate) {
+    if (!plan_.spec.gated || gate_ || prefix_ || turn_tokens_.open < 0 || turn_tokens_.user < 0 || turn_tokens_.end < 0 ||
+        gate.layers.empty() || gate.weights.size() != gate.layers.size() ||
+        gate.direction.size() != gate.layers.size() * std::size_t{kTargetHiddenSize} ||
+        std::ranges::any_of(gate.layers, [](std::uint32_t layer) { return layer >= kTargetLayers; })) {
+        throw std::logic_error("Muse Glimmer: a gate that does not fit the Program");
+    }
+    const std::size_t values = kProbeColumns * gate.layers.size() * std::size_t{kTargetHiddenSize};
+    probe_                   = DeviceBuffer(values * sizeof(std::uint16_t));
+    probe_host_.resize(values);
+    probe_columns_.reserve(kProbeColumns);
+    gate_ = std::move(gate);
+}
+
+std::vector<ablate::GateTurn> Program::user_turns(const PreparedPromptData& prompt) const {
+    std::vector<ablate::TurnMedia> media;
+    for (std::size_t i = 0; i < prompt.media_keys.size(); ++i) {
+        media.push_back({(*prompt.media)[i].positions.front(), prompt.media_keys[i]});
+    }
+    std::vector<ablate::GateTurn> out;
+    for (const ablate::UserTurnEnd& turn : ablate::user_turn_ends(std::span<const TokenId>(prompt.token_ids), turn_tokens_, media,
+                                                                  [](std::uint64_t, std::uint64_t through) { return through; })) {
+        out.push_back({turn.position, turn.key});
+    }
+    return out;
+}
+
+std::span<const std::uint32_t> Program::probe_columns(const Lane& l, std::uint32_t& count) {
+    probe_columns_.clear();
+    if (!gate_ || !l.gate.undecided()) { return {}; }
+    if (*l.gate.limit() < l.processed) { throw std::logic_error("Muse Glimmer: a prompt call past a user message the gate has not read"); }
+    for (std::size_t t = l.gate.first; t < l.gate.turns.size() && l.gate.turns[t].position < l.processed + count; ++t) {
+        if (probe_columns_.size() == kProbeColumns) { // a call's width changes no bit
+            count = probe_columns_.back() + 1;
+            break;
+        }
+        probe_columns_.push_back(l.gate.turns[t].position - l.processed);
+    }
+    return probe_columns_;
+}
+
+bool Program::read_gate(Lane& l, std::size_t columns) {
+    const std::size_t stride = gate_->layers.size() * std::size_t{kTargetHiddenSize};
+    CUDA_CHECK(cudaMemcpyAsync(probe_host_.data(), probe_.p, columns * stride * sizeof(std::uint16_t), cudaMemcpyDeviceToHost,
+                               device_.stream));
+    sync();
+    for (std::size_t c = 0; c < columns && l.gate.undecided(); ++c) {
+        // A non-finite score counts as below the threshold; the request's own check of its logits fails it.
+        (void)ablate::record_gate_score(l.gate, ablate::gate_score(*gate_, probe_host_.data() + c * stride, kTargetHiddenSize), *gate_,
+                                        gate_table_);
+    }
+    if (!l.gate.cut()) { return false; }
+    l.source = cut_prompt(*l.source);
+    return true;
+}
+
+std::vector<std::byte> Program::gate_scores() const {
+    return !gate_ ? std::vector<std::byte>{} : ablate::save_gate_scores(*gate_, gate_table_);
+}
+
+// ---- requests ----------------------------------------------------------------------------------------
+
+RequestBasePlan Program::plan_request(PreparedPrompt&& prompt, const runtime::ResolvedExecutionOptions& options) {
+    std::shared_ptr<const PreparedPromptData> data = std::move(prompt).take();
+    if (!data || data->token_ids.empty() || data->token_ids.size() > plan_.spec.context ||
+        !std::ranges::all_of(data->token_ids, valid_token) || !std::ranges::all_of(options.readout_tokens, valid_token)) {
+        throw std::invalid_argument("Muse Glimmer needs a prompt of valid tokens within the context");
+    }
+    if (data->media && !vision_) { throw std::invalid_argument("Muse Glimmer: image and video input needs --vision"); }
+    const auto count = static_cast<std::uint32_t>(data->token_ids.size());
+    // The last emitted token never enters the model.
+    const std::uint32_t capacity = plan_.spec.context - count + 1;
+    const runtime::RequestPlanSummary limits{
+        .prompt_tokens           = count,
+        .requested_output_tokens = options.requested_output_tokens,
+        .effective_output_tokens = std::min(capacity, options.requested_output_tokens),
+        .effective_limit_reason  = capacity < options.requested_output_tokens ? FinishReason::ContextCapacity
+                                                                              : FinishReason::OutputLimit,
+        .publish_continuation    = false,
+        .publish_endpoint        = false};
+    RequestBasePlan plan{std::move(data), options, limits, {}};
+    // Raw tokens and the Engine's own background prompts run on the stock model.
+    if (gate_ && !options.background && options.templated_thinking) {
+        plan.gate = ablate::plan_request_gate(user_turns(*plan.prompt), *options.templated_thinking, *gate_, gate_table_);
+        if (plan.gate.cut()) { plan.prompt = cut_prompt(*plan.prompt); }
+    }
+    return plan;
+}
+
+BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::LaneId id, const SourceCandidate& source,
+                                          ResumeState* resume, ExecutionUnitKind, std::uint32_t) {
+    if (has_context_transaction() || id.value >= lanes_.size() || lanes_[id.value].active) {
+        throw std::logic_error("Muse Glimmer: overlapping binding");
+    }
+    require_idle("a binding");
+    const std::uint32_t prompt = base.limits.prompt_tokens;
+    // The positions the request can write: the last emitted token never enters, a verification round overhangs.
+    const std::uint32_t extent = prompt + std::max(1U, base.limits.effective_output_tokens) - 1 + plan_.spec.overhang();
+    const std::uint32_t target = resume != nullptr ? resume->frontier() : 0;
+    // A fresh request binds with its first prompt call and reserve_units() covers each later one. A resumed request holds
+    // its whole replay and one round, so it makes new progress before it can be short again.
+    std::uint32_t end = std::min(prompt, source.reused_tokens + plan_.spec.chunk);
+    if (resume != nullptr) {
+        end = std::max(end, target);
+        if (target >= prompt) { end = std::min(extent, target + plan_.width()); }
+    }
+    const std::uint32_t pages = pages_through(end);
+    pc::PathPin pins;
+    pc::SnapshotPin image;
+    std::uint32_t borrowed = 0;
+    if (source.quote) {
+        const PrefixQuote& q = *source.quote;
+        if (!prefix_ || source.reused_tokens == 0 || source.reused_tokens >= prompt ||
+            (resume != nullptr && source.reused_tokens >= target) ||
+            q.path.size() != source.reused_tokens / pc::kBlockTokens) {
+            return {.source_valid = false};
+        }
+        auto& index = prefix_->index();
+        if (!index.valid(q.snapshot)) { return {.source_valid = false}; }
+        const auto view = index.snapshot(q.snapshot);
+        if (view.host != pc::CopyState::Resident || view.frontier != source.reused_tokens ||
+            (q.path.empty() ? view.anchor.valid() : view.anchor != q.path.back())) {
+            return {.source_valid = false};
+        }
+        for (const auto node : q.path) {
+            if (!index.valid(node)) { return {.source_valid = false}; }
+            const auto block = index.node(node);
+            if (block.device == pc::CopyState::Resident) {
+                ++borrowed;
+            } else if (block.device == pc::CopyState::Filling || block.host != pc::CopyState::Resident) {
+                return {.source_valid = false};
+            }
+        }
+        pins  = pc::PathPin(index, q.path);
+        image = pc::SnapshotPin(index, q.snapshot);
+    }
+    const std::uint32_t needed = pages - borrowed;
+    if (!make_room(needed)) {
+        return {.capacity_possible = pages_through(extent) <= plan_.spec.pages,
+                .shortage          = {.main_kv_pages = needed - pool_->available_pages()}};
+    }
+    auto permit = pool_->reserve(needed);
+    if (!permit) { throw std::logic_error("Muse Glimmer: lost the pages of a binding"); }
+    Lane next;
+    if (resume != nullptr) {
+        next            = std::move(resume->saved);
+        next.replay_end = target;
+        next.processed  = 0;
+        next.restart    = false;
+    } else {
+        next.source  = base.prompt;
+        next.gate    = base.gate;
+        next.prompt  = prompt;
+        next.reused  = source.reused_tokens;
+        next.options = base.options;
+        next.media   = base.prompt->media;
+        next.tokens.reserve(static_cast<std::size_t>(prompt) + base.limits.effective_output_tokens);
+        next.tokens.assign(base.prompt->token_ids.begin(), base.prompt->token_ids.end());
+        next.draws.reserve(next.options.constraint.steps.size());
+        if (drafter_ || plan_.spec.copies != 0) {
+            auto& stats        = next.speculation;
+            stats.enabled      = true;
+            stats.backend      = drafter_ ? SpeculativeBackend::DFlash2 : SpeculativeBackend::None;
+            stats.draft_window = plan_.spec.drafts;
+            stats.accepted_per_position.resize(plan_.spec.overhang());
+            stats.rounds_by_draft_length.resize(plan_.spec.drafts);
+        }
+    }
+    next.pages.reserve(pages_through(extent));
+    next.permit = std::move(*permit);
+    if (penalized(next.options.sampling)) { clear_counts(id.value); }
+    clear_unpackable(id.value);
+    if (gate_) {
+        auto* const bytes = static_cast<std::uint8_t*>(plan_.cut_lanes.bind(backing_).data);
+        CUDA_CHECK(cudaMemsetAsync(bytes + id.value, next.gate.cut() ? 1 : 0, 1, device_.stream));
+    }
+    plan_prefix(next, source.reused_tokens, target);
+    if (source.quote) {
+        restore_prefix(next, id.value, source, resume != nullptr);
+        pins.release(); // the lane's path holds them now
+    }
+    if (!indexes_.empty()) {
+        indexes_[id.value]->clear();
+        next.indexed = 0;
+    }
+    next.epoch       = ++epoch_;
+    next.active      = true;
+    lanes_[id.value] = std::move(next);
+    binding_         = SequenceHandle{this, id.value, epoch_};
+    return {.reserved = true};
+}
+
+void Program::clear_unpackable(std::uint32_t slot) {
+    if (std::uint32_t* const flags = plan_.state.unpackable_flags(backing_)) {
+        CUDA_CHECK(cudaMemsetAsync(flags + slot, 0xFF, sizeof(*flags), device_.stream));
+    }
+}
+
+std::optional<std::uint32_t> Program::unpackable_at(std::uint32_t slot) {
+    const std::uint32_t* const flags = plan_.state.unpackable_flags(backing_);
+    if (flags == nullptr) { return std::nullopt; }
+    auto* const at = reinterpret_cast<std::uint32_t*>(readback_.data()) + 2 * kMaxVerifyColumns;
+    CUDA_CHECK(cudaMemcpyAsync(at, flags + slot, sizeof(*at), cudaMemcpyDeviceToHost, device_.stream));
+    sync();
+    return *at == ~std::uint32_t{0} ? std::nullopt : std::optional(*at);
+}
+
+ContextProgress Program::poll_context(runtime::CancellationFlagView cancel) {
+    ContextProgress result{.advanced = true, .complete = true, .published = !cancel.requested()};
+    if (binding_) {
+        const SequenceHandle s = *std::exchange(binding_, std::nullopt);
+        Lane& l                = lane(s);
+        if (result.published) {
+            result.sequence  = s;
+            result.replaying = l.replay_end > l.processed;
+        } else {
+            release_prefix(l);
+            l = {};
+        }
+    } else if (pause_) {
+        result.kind = ContextProgress::Kind::Pause;
+        Lane& l     = lane(*std::exchange(pause_, std::nullopt));
+        release_prefix(l);
+        if (result.published) {
+            l.pages.clear();
+            l.mapped.clear(); // the resumed lane maps its own
+            l.permit.release();
+            result.paused.emplace(ResumeState{std::move(l)});
+        }
+        l = {};
+    } else {
+        return {};
+    }
+    return result;
+}
+
+std::uint32_t Program::pause_replay_tokens(SequenceHandle s) const noexcept {
+    if (!valid(s)) { return 0; }
+    // What the resume is expected to restore: the deepest snapshot below the frontier that this binding used or captured.
+    const Lane& l   = lanes_[s.lane];
+    const auto end  = std::max(l.processed, l.replay_end);
+    const auto kept = std::max(l.prefix.base, l.prefix.captured);
+    return end - (kept < end ? kept : 0);
+}
+
+bool Program::start_pause(SequenceHandle s, runtime::ExecutionTiming*) {
+    if (!valid(s) || pending_ != 0 || has_context_transaction()) { return false; }
+    pause_ = s;
+    return true;
+}
+
+runtime::ResourceReservation Program::reserve_units(std::span<const ExecutionUnit> units, runtime::ReserveMode mode) {
+    require_idle("a reservation");
+    for (const ExecutionUnit& unit : units) {
+        Lane& l           = lane(unit.sequence);
+        std::uint32_t end = 0;
+        switch (unit.kind) {
+        case ExecutionUnitKind::Prefill: end = std::min(l.prompt, l.processed + plan_.spec.chunk); break;
+        case ExecutionUnitKind::Replay: end = l.replay_end; break;
+        // The pending inputs, then a round at its full width whatever the row's budget.
+        case ExecutionUnitKind::Decode: end = static_cast<std::uint32_t>(l.tokens.size()) + plan_.spec.overhang(); break;
+        // Control only extends the host's tokens: the decode after it reserves them with its own round.
+        case ExecutionUnitKind::Control:
+        case ExecutionUnitKind::Normalize: continue;
+        }
+        const std::uint32_t need = pages_through(end);
+        const std::uint32_t have = static_cast<std::uint32_t>(l.pages.size()) + l.permit.pages();
+        if (need <= have) { continue; }
+        const std::uint32_t more = need - have;
+        if (mode == runtime::ReserveMode::Reclaim) { (void)make_room(more); }
+        if (const auto free = pool_->available_pages(); free < more) {
+            return {.shortage = {.main_kv_pages = more - free}};
+        }
+        pool_->resize_reservation(l.permit, l.permit.pages() + more);
+    }
+    return {.reserved = true};
+}
+
+runtime::ExecutionTiming Program::append_forced_tokens(std::span<const SequenceHandle> rows, std::span<const TokenId> tokens,
+                                                       std::uint32_t stride, std::span<const std::optional<std::uint32_t>>,
+                                                       runtime::ExecutionTiming* failed) {
+    runtime::ExecutionTimingRecorder time(runtime::ExecutionTimingPhase::Submit, failed);
+    require_idle("control tokens");
+    if (stride == 0 || tokens.size() != rows.size() * stride || !std::ranges::all_of(tokens, valid_token)) {
+        throw std::logic_error("Muse Glimmer: an invalid control span");
+    }
+    for (const SequenceHandle s : rows) {
+        if (lane(s).tokens.size() + stride > static_cast<std::size_t>(plan_.spec.context) + 1) {
+            throw std::logic_error("Muse Glimmer: control tokens beyond the context");
+        }
+    }
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const auto span = tokens.subspan(i * stride, stride);
+        Lane& l         = lane(rows[i]);
+        l.tokens.insert(l.tokens.end(), span.begin(), span.end());
+        count(rows[i].lane, span);
+    }
+    return time.finish();
+}
+
+CommitResult Program::commit(PendingBatch&& batch, std::span<const runtime::CommitDecision> decisions,
+                             runtime::CommitObservation, runtime::ExecutionTiming* failed) {
+    runtime::ExecutionTimingRecorder time(runtime::ExecutionTimingPhase::Submit, failed);
+    if (pending_ == 0 || batch.owner_ != this || batch.serial_ != pending_ || batch.rows_ != decisions.size()) {
+        throw std::logic_error("Muse Glimmer: a stale round");
+    }
+    // Every decision is checked before any row is published.
+    for (std::size_t i = 0; i < decisions.size(); ++i) {
+        const auto& d         = decisions[i];
+        const auto licensed   = static_cast<std::uint32_t>(batch.licensed_[i]);
+        const bool row_failed = batch.failures_[i] != runtime::PendingRowFailure::None;
+        (void)lane(batch.sequences_[i]);
+        const bool released = d.cancelled || d.failed;
+        if ((d.cancelled && d.failed) || (!d.cancelled && d.failed != row_failed) ||
+            (released ? d.accepted_tokens != 0
+                      : d.accepted_tokens == 0 || d.accepted_tokens > licensed ||
+                            (!d.terminal && d.accepted_tokens != licensed))) {
+            throw std::logic_error("Muse Glimmer: an invalid decision for a round");
+        }
+    }
+    std::array<DFlash2Drafter::Commit, kMaxLanes> columns{};
+    CommitResult result;
+    result.row_count   = decisions.size();
+    bool enters        = false;
+    const bool decoded = !batch.prefill_;
+    for (std::size_t i = 0; i < decisions.size(); ++i) {
+        const auto& d          = decisions[i];
+        const SequenceHandle s = batch.sequences_[i];
+        Lane& l                = lane(s);
+        CommitRow& row         = result.rows[i];
+        auto& stats            = l.speculation;
+        const std::uint32_t matched =
+            std::min(d.accepted_tokens, static_cast<std::uint32_t>(std::max(batch.licensed_[i] - 1, 0)));
+        if (batch.offered_[i] != 0) {
+            ++stats.rounds;
+            stats.drafted_tokens += batch.offered_[i];
+            stats.accepted_tokens += matched;
+            const bool tree = batch.tree_.chain != 0;
+            const auto side = std::min(batch.tree_.side, matched);
+            if (batch.copied_[i]) {
+                ++stats.ngram_rounds;
+                stats.ngram_drafted_tokens += batch.offered_[i];
+                stats.ngram_accepted_tokens += matched;
+                if (copies_[i].archived) {
+                    ++stats.ngram_archive_rounds;
+                    stats.ngram_archive_drafted_tokens += batch.offered_[i];
+                    stats.ngram_archive_accepted_tokens += matched;
+                }
+                stats.ngram_tree_rounds += tree ? 1 : 0;
+                stats.ngram_tree_side_rounds += side != 0 ? 1 : 0;
+                stats.ngram_tree_side_accepted_tokens += side;
+            } else {
+                ++stats.rounds_by_draft_length[(tree ? batch.tree_.chain : batch.offered_[i]) - 1];
+                stats.tree_rounds += tree ? 1 : 0;
+                stats.tree_side_rounds += side != 0 ? 1 : 0;
+                stats.tree_side_accepted_tokens += side;
+            }
+            for (std::uint32_t step = 0; step < matched; ++step) { ++stats.accepted_per_position[step]; }
+        } else if (stats.enabled && decoded) {
+            ++stats.fallback_steps;
+        }
+        row.timings              = l.timings;
+        row.speculative_counters = {stats.rounds, stats.drafted_tokens, stats.accepted_tokens, stats.fallback_steps};
+        columns[i]               = {s.lane, l.processed, 0};
+        if (d.cancelled || d.failed) {
+            row.speculative = std::move(stats);
+            row.disposition = d.cancelled ? runtime::CommitDisposition::CancelledReleased
+                                          : runtime::CommitDisposition::FailedReleased;
+            release_prefix(l);
+            l = {};
+            continue;
+        }
+        const auto tokens = batch.tokens().subspan(i * batch.width_, d.accepted_tokens);
+        l.tokens.insert(l.tokens.end(), tokens.begin(), tokens.end());
+        if (decoded) {
+            // The anchor and the accepted drafts before the last token entered the model.
+            columns[i].count = d.accepted_tokens;
+            l.processed += d.accepted_tokens;
+            enters = true;
+        }
+        if (!l.options.constraint.empty()) {
+            draws_[i].token = tokens.front();
+            l.draws.push_back(std::move(draws_[i]));
+        }
+        if (d.terminal) { row.disposition = runtime::CommitDisposition::Finishable; }
+    }
+    if (drafter_ && enters) {
+        drafter_->commit(std::span(columns).first(decisions.size()),
+                         static_cast<const std::byte*>(taps()) + batch.tree_.column * DFlash2Drafter::kFeatureRowBytes, batch.width_, device_.stream);
+    }
+    pending_      = 0;
+    batch.owner_  = nullptr;
+    batch.rows_   = 0;
+    result.timing = time.finish();
+    return result;
+}
+
+DiscardResult Program::abort_pending(PendingBatch&& batch) noexcept {
+    if (pending_ == 0 || batch.owner_ != this || batch.serial_ != pending_) { return {}; }
+    pending_     = 0;
+    batch.owner_ = nullptr;
+    return {runtime::ConsumeStatus::Consumed, std::exchange(batch.rows_, 0)};
+}
+
+FinishResult Program::finish(SequenceHandle s) noexcept {
+    FinishResult result;
+    if (!valid(s)) { return result; }
+    Lane& l                  = lanes_[s.lane];
+    result.status            = runtime::ConsumeStatus::Consumed;
+    result.timings           = l.timings;
+    result.speculative       = std::move(l.speculation);
+    result.constrained_draws = std::move(l.draws);
+    if (gate_) { result.ablation_gate = ablate::gate_decision(l.gate, *gate_); }
+    release_prefix(l);
+    if (l.cached != 0) { result.cache_created_prompt_tokens = l.cached; }
+    l = {};
+    return result;
+}
+
+void Program::fail_all_cleanup() noexcept {
+    pending_ = 0;
+    clock_   = nullptr;
+    binding_.reset();
+    pause_.reset();
+    for (Lane& l : lanes_) {
+        release_prefix(l);
+        l = {};
+    }
+}
+
+bool Program::recover_after_failure() noexcept {
+    const bool drained = cudaStreamSynchronize(device_.stream) == cudaSuccess &&
+                         cudaStreamSynchronize(device_.transfer_stream) == cudaSuccess;
+    fail_all_cleanup();
+    return drained;
+}
+
+// ---- accounting --------------------------------------------------------------------------------------
+
+PhysicalUsage Program::physical_usage() const noexcept {
+    PhysicalUsage usage;
+    usage.capacity.state_slots   = plan_.spec.lanes;
+    usage.capacity.main_kv_pages = plan_.spec.pages;
+    usage.occupied.main_kv_pages = pool_->allocated_pages() + pool_->reserved_pages() - static_cast<std::uint32_t>(path_pages_.size());
+    for (const Lane& l : lanes_) { usage.occupied.state_slots += l.active ? 1U : 0U; }
+    return usage;
+}
+
+MemoryUsage Program::memory_usage() const noexcept {
+    MemoryUsage usage;
+    usage.device.weights     = weight_bytes_;
+    usage.device.drafter     = draft_weight_bytes_;
+    usage.device.kv          = plan_.state.pool.payload_bytes() + plan_.state.tables.region.bytes;
+    usage.device.kv_used     = static_cast<std::uint64_t>(pool_->allocated_pages()) * page_group_bytes(plan_.spec.kv);
+    usage.device.state       = plan_.state.ring_bytes() + (drafter_ ? drafter_->ring_bytes() : 0);
+    usage.device.workspace   = plan_.bytes - usage.device.kv - plan_.state.ring_bytes() +
+                               (drafter_ ? drafter_->allocated_bytes() - drafter_->ring_bytes() : 0);
+    usage.device.cuda_graphs = graph_bytes_;
+    usage.device.reserved    = graph_allowance_ > graph_bytes_ ? graph_allowance_ - graph_bytes_ : 0;
+    if (prefix_) {
+        const CacheStats stats  = hybrid_stats();
+        const auto cached       = stats.device_evictable_blocks * page_group_bytes(plan_.spec.kv);
+        usage.host.prefix       = prefix_->pinned_bytes();
+        usage.host.prefix_used  = (stats.host_slabs - stats.host_free_slabs) * stats.host_slab_bytes;
+        usage.device.prefix     = cached;
+        usage.device.kv        -= cached;
+        usage.device.kv_used   -= std::min<std::uint64_t>(usage.device.kv_used, cached);
+    }
+    return usage;
+}
+
+MemorySummary Program::memory_summary() const noexcept {
+    MemorySummary m;
+    const std::size_t sequence  = plan_.state.pool.payload_bytes() + plan_.state.tables.region.bytes + plan_.state.ring_bytes();
+    const std::size_t workspace = plan_.bytes - sequence;
+    const std::size_t weights   = weight_bytes_ + draft_weight_bytes_;
+    m.device                      = device_.device;
+    m.max_context                 = plan_.spec.context;
+    m.kv_cache                    = plan_.spec.kv;
+    m.kv_capacity                 = plan_.spec.pages * kPageTokens;
+    m.kv_capacity_page_groups     = plan_.spec.pages;
+    m.kv_capacity_max_page_groups = plan_.spec.pages;
+    m.weights                     = {weights, weights, weights};
+    m.sequence                    = {sequence, sequence, sequence};
+    m.workspace                   = {workspace, workspace, workspace};
+    m.runtime_reservation_bytes   = plan_.bytes + (drafter_ ? drafter_->allocated_bytes() : 0);
+    m.kv_capacity_increment_bytes = page_group_bytes(plan_.spec.kv);
+    m.kv_payload_bytes            = plan_.state.pool.payload_bytes();
+    m.cuda_graph_allowance_bytes  = graph_allowance_;
+    m.cuda_graph_measured_bytes   = graph_bytes_;
+    return m;
+}
+
+} // namespace infernix::models::muse_glimmer

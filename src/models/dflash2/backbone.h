@@ -27,7 +27,8 @@
 
 namespace infernix::models::dflash2 {
 
-// One layer's operands (Q8_G32_FP16 RowSplit projections, which each family's binder checks, but an MLP may be NVFP4;
+// One layer's operands (Q8_G32_FP16 RowSplit projections, which each family's binder checks, but an MLP may be NVFP4,
+// and every projection is under Geometry::projections NVFP4;
 // the convolutions' kernel projections BF16).
 struct LayerOperands {
     Tensor input_norm, post_attention_norm;      // BF16 [H]
@@ -67,6 +68,8 @@ struct Geometry {
     // context is visible to every row either way.
     ops::SlidingWindowMask mask = ops::SlidingWindowMask::Symmetric;
     Nvfp4GateUp nvfp4_gate_up   = Nvfp4GateUp::FusedSwiGlu;
+    // The format of the Q/K/V, output and feature projections: Q8, or NVFP4 with the MLP NVFP4 as well (Muse Glimmer 1.5).
+    QType projections = QType::Q8_G32_FP16;
 };
 
 // Committed target features into the ring: `features` BF16 [F, width * rows] (row r's columns at r * width) through the

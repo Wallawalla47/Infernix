@@ -168,24 +168,30 @@ def nvfp4_mul_matrix_source(store: SafetensorsSource, leaf: str, shape: tuple[in
     return LogicalSource(shape, f"{store.path}:{leaf} ({NVFP4_MUL_FORMAT})", read, encoded)
 
 
-def is_mxfp8_matrix(store: SafetensorsSource, prefix: str, shape: tuple[int, int]) -> bool:
+def is_mxfp8_matrix(
+    store: SafetensorsSource, prefix: str, shape: tuple[int, int], *, scale_suffix: str = ".weight_scale",
+) -> bool:
     """Whether ``prefix`` is a ModelOpt MXFP8 matrix: E4M3FN ``weight`` and one UE8M0 byte of
     ``weight_scale`` per 32 K elements."""
 
     n, k = shape
-    if k % 32 or not store.has(prefix + ".weight") or not store.has(prefix + ".weight_scale"):
+    if k % 32 or not store.has(prefix + ".weight") or not store.has(prefix + scale_suffix):
         return False
-    weight, scale = store.describe(prefix + ".weight"), store.describe(prefix + ".weight_scale")
+    weight, scale = store.describe(prefix + ".weight"), store.describe(prefix + scale_suffix)
     return weight.dtype == "F8_E4M3" and scale.dtype == "U8" and tuple(scale.shape) == (n, k // 32)
 
 
-def mxfp8_matrix_source(store: SafetensorsSource, prefix: str, shape: tuple[int, int]) -> LogicalSource:
+def mxfp8_matrix_source(
+    store: SafetensorsSource, prefix: str, shape: tuple[int, int], *, scale_suffix: str = ".weight_scale",
+) -> LogicalSource:
     """One ModelOpt MXFP8 matrix: its exact values (binary64) and its stored words as
-    ``fp8_e4m3fn_g32_e8m0`` encoded rows (codes ``uint8 [rows, K]``, UE8M0 ``uint8 [rows, K / 32]``)."""
+    ``fp8_e4m3fn_g32_e8m0`` encoded rows (codes ``uint8 [rows, K]``, UE8M0 ``uint8 [rows, K / 32]``).
+    A caller can explicitly identify a differently named scale field, e.g. Muse's
+    ``weight_scale_inv``; an alternate name does not change scale arithmetic."""
 
     n, k = shape
     groups = k // 32
-    if not is_mxfp8_matrix(store, prefix, shape):
+    if not is_mxfp8_matrix(store, prefix, shape, scale_suffix=scale_suffix):
         raise ValueError(f"{prefix}: expected an MXFP8 matrix of shape {shape}")
     # The stored weight is exactly [N, K]: a [2, 64] weight read as [2, 32] rows would start row 1 inside row 0.
     _signature(store, prefix + ".weight", (n, k), "F8_E4M3")
@@ -194,7 +200,7 @@ def mxfp8_matrix_source(store: SafetensorsSource, prefix: str, shape: tuple[int,
         if not 0 <= begin < end <= n:
             raise ValueError(f"{prefix}: invalid encoded rows [{begin},{end})")
         codes = store.read_flat(prefix + ".weight", begin * k, end * k).view(torch.uint8).reshape(end - begin, k)
-        scales = store.read_flat(prefix + ".weight_scale", begin * groups, end * groups).reshape(end - begin, groups)
+        scales = store.read_flat(prefix + scale_suffix, begin * groups, end * groups).reshape(end - begin, groups)
         validate_fp8_group_words(codes, scales)
         return EncodedRows(MXFP8_FORMAT, codes, scales)
 

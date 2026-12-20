@@ -78,6 +78,7 @@ ModelKind model_kind(const ScannedModel& model) {
     }
     if (model.model_type == "qwen4_exp_text" || model.model_type == "qwen4_moe_text") { return ModelKind::FlashNext; }
     if (model.model_type == "inkling2_loop_text") { return ModelKind::Inkling2; }
+    if (model.model_type == "muse_glimmer_text") { return ModelKind::MuseGlimmer; }
     return ModelKind::Unknown;
 }
 
@@ -87,6 +88,7 @@ std::string_view option_model_name(const ScannedModel& model) {
     if (model.model_type == "qwen4_exp_text") { return "flash-next"; }
     if (model.model_type == "qwen4_moe_text") { return "qwen4-moe"; }
     if (model.model_type == "inkling2_loop_text") { return "inkling2"; }
+    if (model.model_type == "muse_glimmer_text") { return "muse-glimmer"; }
     return {};
 }
 

@@ -27,6 +27,9 @@ enum class TokenizerPipeline {
     Qwen4,
     // Inkling 2: no normalizer, then the o200k-style Split pattern with case classes (kInklingSplitPattern).
     Inkling,
+    // Muse Glimmer 1.5 uses the same split and whole-word BPE, but declares a BOS template.
+    // Magic tokens are added by the frontend; this low-level encoder never inserts BOS.
+    MuseGlimmer,
 };
 
 // The Qwen pipeline a Qwen-family tokenizer.json describes: Qwen4 when its BPE model sets ignore_merges (Qwen4's

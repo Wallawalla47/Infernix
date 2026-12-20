@@ -1,0 +1,155 @@
+# Muse Glimmer 1.5 30B NVFP4
+
+This workflow prepares the pinned [Meta NVFP4 release][target] and the matching
+[official DFlash2 assistant][assistant]. It validates downloaded bytes before
+conversion, then reopens and audits the resulting Infernix v3 artifact: one file with
+the text model, its vision tower and its DFlash2 drafter.
+
+[target]: https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4/tree/10be8b0abc62ea899ac715f7d9ad29517b203604
+[assistant]: https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant/tree/29586efd3008f8df8f0c6fd573ec283e3cd85e43
+
+## Set up
+
+Run from the checked-out Infernix repository. Conversion runs on the CPU; it
+does not require a CUDA toolkit or a GPU. Use Python 3.11 or newer with PyTorch
+and NumPy. For example, on Linux:
+
+```sh
+python3 -m venv .muse-venv
+.muse-venv/bin/python -m pip install --index-url https://download.pytorch.org/whl/cpu torch==2.10.0
+.muse-venv/bin/python -m pip install numpy
+```
+
+On PowerShell, create the venv with `py -3.11 -m venv .muse-venv` and use
+`.\.muse-venv\Scripts\python.exe` instead of `.muse-venv/bin/python`.
+The source cache and output must be on filesystems that support hard links
+within each directory. On Windows, use a local NTFS volume, not a FAT/exFAT or
+network share that cannot create hard links.
+
+Allow at least **45 GiB free** to prepare the artifact on one volume.
+The four text shards are about 15.67 GB, the assistant shard is 1.87 GB, and the
+vision shard is 1.73 GB, before space for the Infernix artifacts, temporary
+files, and dependencies. No Hugging Face account or CLI is required for these public snapshots.
+
+## Prepare
+
+One command builds the artifact. Use the Python from your venv:
+
+```sh
+.muse-venv/bin/python -m tools.muse_glimmer.prepare --source-root ./muse-sources --out-dir ./muse-artifacts
+```
+
+`--artifact assistant` writes the drafter alone instead, a companion for a model
+artifact converted without it (`--spec dflash2 --draft-model FILE`). It reads the
+target's pinned config, index and tokenizer assets, not its weights: the drafter
+borrows the exact matching target's embedding and output head at runtime. For a model
+artifact without vision or without the drafter, use the [converter](weight-conversion.md)
+with `--components text`, `text,vision` or `text,dflash2`.
+
+To separate downloads from conversion, or to prepare on a computer with no
+network access:
+
+```sh
+.muse-venv/bin/python -m tools.muse_glimmer.prepare --source-root ./muse-sources --download-only
+.muse-venv/bin/python -m tools.muse_glimmer.prepare --source-root ./muse-sources --out-dir ./muse-artifacts --offline
+```
+
+Repeat the same `--artifact` selection in both commands when selecting one. The cache uses revisioned `target-<revision>` and
+`assistant-<revision>` subdirectories. You can populate those with existing
+original Hugging Face files and use `--offline`; copied Git LFS pointer files
+are not weights. For more CPU parallelism, pass `--workers 3`.
+`--max-buffered-bytes` limits buffered output for parallel conversion, not
+total process memory.
+
+## Resume and receipts
+
+Rerun the same command after interruption. Large downloads resume from
+`*.download.part`; a file is published only after exact length and pinned
+SHA-256 match. Already present source files are verified instead of replaced.
+A wrong file or wrong completed partial is left untouched: move the exact
+named file aside and rerun, or use a fresh cache directory. A server or proxy
+that refuses the exact HTTPS byte range causes the download to stop, not to
+fall back to an unbounded request.
+
+Successful output names are:
+
+- `muse-glimmer-1.5-30b-nvfp4.infernix` (text, vision and the drafter; 19.3 GB)
+- `muse-glimmer-1.5-30b-nvfp4-dflash2.infernix` (with `--artifact assistant`: the drafter alone, 1.9 GB)
+
+Each artifact has a `.conversion.json` source and conversion receipt plus a
+`.verification.json` with complete output file and conversion-receipt hashes,
+and an independent bounded comparison of artifact words with the verified
+checkpoint. An existing artifact and receipt are **reopened and verified**,
+not regenerated. Keep any continuation files together with the entry and
+receipts. A matching output SHA verifies that specific output; UUIDs can differ
+between independent conversions of the same weights.
+
+An entry without its conversion report, a leftover continuation without an
+entry, or an output that differs from its recorded hashes is refused. Nothing
+is silently overwritten. Move the affected output set aside, or select an
+empty output directory. If a process was killed and left a
+`.muse-glimmer-prepare.lock` in the source or output directory, verify that the
+PID recorded there and any child converter have stopped before removing
+**only that lock file** and rerunning.
+
+Reopening and hashing can be disk-intensive. The audit verifies binding
+structure and samples deterministic rows/scales against the original source;
+it does not replace an inference parity test. See
+[weight conversion](weight-conversion.md) for direct converter options.
+
+## Run
+
+Muse Glimmer 1.5 needs an SM120 GPU and is tuned on the RTX 5090. The ordinary build runs it; no build option is needed.
+With the prepared file on Windows:
+
+```powershell
+$model = '.\muse-artifacts\muse-glimmer-1.5-30b-nvfp4.infernix'
+infernix $model --spec dflash2 --draft-tokens auto --prompt 'Explain how a bicycle stays upright.'
+infernix-serve $model --spec dflash2 --draft-tokens auto --vision --max-concurrency 4 --host 127.0.0.1 --port 8080
+```
+
+- **Drafter.** `--spec dflash2` (or `auto`) uses the artifact's DFlash2 drafter; `--draft-model FILE` a companion's. A request's output is the same with and without
+  it, greedy or sampled; only the speed differs. With `--draft-tokens auto` each round chooses how many drafts to
+  verify from the drafter's confidence and the measured round times, and drafts nothing while a plain round is faster.
+  `--draft-tokens N`, 1 to 15, verifies N every round. The drafter ranks its candidates through a 2-bit copy of the output
+  head, made at startup (361 MiB of VRAM); `--no-head-screens` uses the whole head instead.
+- **Copied text.** `--ngram-draft-tokens N`, 1 to 63, or `auto` also proposes text the request already contains, such as code
+  it is editing, where the last `--ngram-min-match` tokens (12) occurred before. It works with the drafter or without it
+  and does not change the output either. `--ngram-archive-mib` also copies from the session's earlier requests.
+- **Draft trees.** With one request running, `--draft-tree-nodes 9` to `32` (or `auto`, 16) verifies up to three continuations
+  of the drafter at once, and `--ngram-tree-nodes 4` to `32` those of copied text. The output stays the same. They are off because they
+  gained nothing with the drafter: 358.8 tok/s instead of 359.6 over 24 texts.
+- **Requests at once.** `--max-concurrency` takes 1 to 8. The requests share one pool of context memory and the prefix cache
+  (`--no-prefix-reuse` turns the cache off).
+- **Context.** Up to 1,048,576 tokens (`--max-context`), as far as the GPU's memory allows; `infernix-serve` with
+  `--plan -` prints what fits without loading the model.
+- **KV cache.** `--kv-dtype int8` is the default. It takes 6,864 bytes a token instead of `bf16`'s 13,312 in the 13 layers
+  that see the whole context, and reads long prompts faster: the first token after 32,768 tokens comes after 2.6 s instead
+  of 2.8, and after 131,072 tokens 15.4 s instead of 18.2; to 4,096 tokens there is no difference. Decoding is at most 0.5 %
+  slower. On 250,718 tokens its perplexity is 0.05 % higher at 4,096 tokens of context and 0.03 % lower at 32,768. The other
+  layers' 2,048-token windows stay BF16, 80 MiB a request. `bf16p`, `fp8`, `nvfp4`, `k8v4`, `k4v2` and `vq2` work too and are for
+  memory alone: they read prompts and decode more slowly than `bf16`, and `k4v2` and `vq2` raise the perplexity by 0.6 % and 3 %
+  ([measurements](maintainer/muse-glimmer-1.5-bring-up.md#5-measurements)).
+- **Less VRAM.** `--vision-offload on` keeps the vision tower in RAM and frees 1.42 GiB; an image of 4,096 tokens then takes
+  795 ms to encode instead of 790. `--embedding-host` keeps the token embedding there (0.71 GiB). Neither changes the output.
+- **Images and video.** `--vision` loads the artifact's vision tower. Without it, requests with media are refused.
+- **Reasoning.** The model always reasons: its efforts are `low`, `medium`, `high` and `xhigh`, and `--no-thinking` means
+  `low` unless the request names an effort. `/v1/decide` reads its answer without reasoning.
+- **Adapters.** `--lora` applies a PEFT adapter to the attention and MLP projections ([LoRA adapters](lora.md#muse-glimmer-15)),
+  and `--ablate` a sidecar that cuts one direction from the layers' outputs ([ablation sidecars](ablate.md)). With
+  `--dynamic-ablation on` only the conversations the sidecar's gate selects are cut. They work together
+  and with the drafter. None has been published for this model yet.
+- **Sampling.** Without other settings a request uses the published temperature 1.0, top-p 0.95 and top-k 64.
+- **Reproducible output.** A request's output does not depend on the requests beside it, the prefill chunk or drafting.
+  By default prompts compute the attention projections with 4-bit activations in two terms, which is faster than the
+  16-bit activations that decoding uses (the `prompt-a4-residual`
+  [fast path](maintainer/model-quality.md#67-fast-path-registry)). So one thing can still change an output: whether the
+  prefix cache held an earlier answer that the prompt now contains, since its tokens were computed by decoding.
+  With INT8 KV the same holds for two more fast paths, `prompt-int8-scores` and `prompt-pv8`, which compute the
+  attention over the 8-bit history in integers. `--reproducible` leaves all of them out, and then the prefix cache
+  changes nothing either. `--lossless` computes every operation exactly and rounds it once
+  ([definition](maintainer/lossless-route.md#2c-muse-glimmer-15-operations)): much slower, for text with `--kv-dtype bf16`,
+  without a drafter. `--lora` works with it.
+
+`--chat-template FILE` replaces the artifact's template; the replacement must write Meta's message markers, which the reply is read by.
+Loop adapters are not supported. The program names any option it refuses.

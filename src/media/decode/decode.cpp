@@ -1062,20 +1062,33 @@ struct VideoPlan {
     double target_fps          = 0.0;
     int min_frames             = 0;
     int max_frames             = 0;
+    const VideoFrameSelection* exact_selection = nullptr;
     std::vector<int> indices;
     // Presentation time in seconds of each retained frame, from the first decoded one; filled by the scan.
     std::vector<double> timestamps;
 };
 
 void plan_indices(VideoPlan& plan) {
-    plan.indices = sample_indices(plan.total_frames, plan.fps, plan.target_fps, plan.min_frames, plan.max_frames);
+    if (plan.exact_selection != nullptr) {
+        plan.indices = (*plan.exact_selection)(plan.total_frames, plan.fps);
+        if (plan.indices.empty() || plan.indices.size() > static_cast<std::size_t>(plan.max_frames) ||
+                plan.indices.front() < 0 || plan.indices.back() >= plan.total_frames ||
+                !std::is_sorted(plan.indices.begin(), plan.indices.end()) ||
+                std::adjacent_find(plan.indices.begin(), plan.indices.end()) != plan.indices.end()) {
+            throw std::invalid_argument("invalid custom video frame selection");
+        }
+    } else {
+        plan.indices = sample_indices(plan.total_frames, plan.fps, plan.target_fps, plan.min_frames, plan.max_frames);
+    }
     // The scan holds the frames it retains to the pixel limit by their own displayed size: a stream whose size changes
     // has no coded-area lower bound to refuse on before decoding (DR-598; candidates RX-422).
-    plan.minimum_frames = std::min(plan.min_frames, plan.total_frames);
+    plan.minimum_frames = plan.exact_selection == nullptr ? std::min(plan.min_frames, plan.total_frames)
+                                                          : static_cast<int>(plan.indices.size());
 }
 
 VideoPlan make_video_plan(std::span<const std::uint8_t> bytes, const Policy& policy,
-                          double target_fps, int min_frames, int max_frames) {
+                          double target_fps, int min_frames, int max_frames,
+                          const VideoFrameSelection* exact_selection = nullptr) {
     Decoder probe(bytes, policy.max_decoded_pixels, &policy.checkpoint);
     VideoPlan plan;
     plan.fps          = fps_of(probe.stream());
@@ -1105,6 +1118,7 @@ VideoPlan make_video_plan(std::span<const std::uint8_t> bytes, const Policy& pol
     plan.target_fps   = target_fps;
     plan.min_frames   = min_frames;
     plan.max_frames   = max_frames;
+    plan.exact_selection = exact_selection;
     plan_indices(plan);
     plan.orientation = orientation_of(probe.stream());
     return plan;
@@ -1425,11 +1439,13 @@ Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy) {
     return result;
 }
 
-Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, double target_fps,
-                   int min_frames, int max_frames) {
+namespace {
+
+Video decode_video_with_plan(std::span<const std::uint8_t> bytes, const Policy& policy, double target_fps,
+                             int min_frames, int max_frames, const VideoFrameSelection* exact_selection) {
     validate_input(bytes, policy);
     if (policy.checkpoint) { policy.checkpoint(); }
-    VideoPlan plan = make_video_plan(bytes, policy, target_fps, min_frames, max_frames);
+    VideoPlan plan = make_video_plan(bytes, policy, target_fps, min_frames, max_frames, exact_selection);
     Video out;
     out.frames.reserve(plan.indices.size());
     const VideoScan scan = scan_video(
@@ -1446,6 +1462,21 @@ Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, do
     out.indices    = std::move(plan.indices);
     out.timestamps = std::move(plan.timestamps);
     return out;
+}
+
+} // namespace
+
+Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, double target_fps,
+                   int min_frames, int max_frames) {
+    return decode_video_with_plan(bytes, policy, target_fps, min_frames, max_frames, nullptr);
+}
+
+Video decode_selected_video(std::span<const std::uint8_t> bytes, const Policy& policy,
+                            const VideoFrameSelection& select, int max_frames) {
+    if (!select || max_frames < 1 || max_frames > policy.max_video_source_frames) {
+        throw std::invalid_argument("invalid custom video frame-selection budget");
+    }
+    return decode_video_with_plan(bytes, policy, 0.0, 1, max_frames, &select);
 }
 
 std::vector<std::uint8_t> encode_raw_rgb(int width, int height, std::span<const std::uint8_t> rgb) {

@@ -2,6 +2,7 @@
 
 #include "ops/launcher/rmsnorm_pack_tail.h"
 
+#include <cmath>
 #include <cstdint>
 #include <stdexcept>
 #include <string>
@@ -26,20 +27,23 @@ bool overlaps(const Tensor& lhs, const Tensor& rhs) {
 } // namespace
 
 void rmsnorm_pack_tail(const Tensor& input, const Tensor& weight, Tensor& output,
-                       cudaStream_t stream) {
+                       cudaStream_t stream, float epsilon) {
     require_bf16_contiguous_aligned(input, "input");
     require_bf16_contiguous_aligned(weight, "weight");
     require_bf16_contiguous_aligned(output, "output");
 
     // The hidden width: 5120 (Qwen3.8-27B's DFlash2), 2560 (Qwen3.8-Flash-Next's), 3072
-    // (Qwen3.5-122B-A10B's), 2304 (Inkling 2 Mini's) or 2048 (Qwen4-35B-A3B's).
+    // (Qwen3.5-122B-A10B's), 2304 (Inkling 2 Mini's), 2048 (Qwen4-35B-A3B's) or 6656 (Muse Glimmer 1.5's).
+    if (!(epsilon > 0.0F) || !std::isfinite(epsilon)) {
+        throw std::invalid_argument("rmsnorm_pack_tail: epsilon must be positive and finite");
+    }
     const std::int32_t rows  = input.ne[0];
     const std::int32_t batch = input.ne[2];
     const std::int32_t width = input.ne[1];
-    if ((rows != 5120 && rows != 2560 && rows != 3072 && rows != 2304 && rows != 2048) || (width < 2 || width > 16) ||
+    if ((rows != 5120 && rows != 2560 && rows != 3072 && rows != 2304 && rows != 2048 && rows != 6656) || (width < 2 || width > 16) ||
         batch < 1 || batch > 8 || input.ne[3] != 1) {
         throw std::invalid_argument(
-            "rmsnorm_pack_tail: input must have shape [H,W,B], H=5120|2560|3072|2304|2048, W=2..16, B=1..8");
+            "rmsnorm_pack_tail: input must have shape [H,W,B], H=5120|2560|3072|2304|2048|6656, W=2..16, B=1..8");
     }
     if (weight.ne[0] != rows || weight.ne[1] != 1 || weight.ne[2] != 1 || weight.ne[3] != 1) {
         throw std::invalid_argument("rmsnorm_pack_tail: weight must have shape [H]");
@@ -52,7 +56,7 @@ void rmsnorm_pack_tail(const Tensor& input, const Tensor& weight, Tensor& output
         throw std::invalid_argument("rmsnorm_pack_tail: tensors must not overlap");
     }
 
-    detail::rmsnorm_pack_tail_launch(input, weight, output, stream);
+    detail::rmsnorm_pack_tail_launch(input, weight, output, epsilon, stream);
 }
 
 } // namespace infernix::ops

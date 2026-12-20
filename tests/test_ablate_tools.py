@@ -199,8 +199,8 @@ def test_every_command_end_to_end_on_the_fake_engine(rig, capsys: pytest.Capture
     capsys.readouterr()
     assert cli("export", run, "c0", "--name", "share") == 0
     # The gate is on by default and left out, saying why, where it does not apply (the fake model is not Inkling 2).
-    assert ("without a refusal gate (--dynamic-ablation is implemented for Inkling 2, Qwen4-35B-A3B and "
-            "Qwen3.8-Flash-Next only)"
+    assert ("without a refusal gate (--dynamic-ablation is implemented for Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, "
+            "Qwen3.8-Flash-Next and Muse Glimmer 1.5 only)"
             in capsys.readouterr().out)
     share = run / "export" / "share.safetensors"
     assert sorted(p.name for p in (run / "export").iterdir()) == ["share.safetensors"]   # one file, nothing beside it
@@ -213,7 +213,7 @@ def test_every_command_end_to_end_on_the_fake_engine(rig, capsys: pytest.Capture
     assert shared["generation"]["fitted_under"]["artifact"] == rig.model.name
     assert shared["generation"]["fitted_under"]["kv_dtype"] == "bf16"
     assert shared["artifact_id"] == ARTIFACT_ID and "lora" not in shared["generation"]["fitted_under"]
-    with pytest.raises(SystemExit, match="Qwen3.8-Flash-Next only"):   # the gate command is strict
+    with pytest.raises(SystemExit, match="Muse Glimmer 1.5 only"):   # the gate command is strict
         cli("gate", run)
     # gate (--dynamic-ablation on, the model taken for Inkling 2): each layer's harmful-minus-harmless mean over the
     # recordings of its contexts, the contexts' offsets projected out, unit FP32; weights 1 / (n gap); each form's
@@ -328,9 +328,10 @@ def gate_checks(run: Path, rig, capsys: pytest.CaptureFixture) -> None:
 
 
 @pytest.mark.parametrize("model_type,gated", [("inkling2_loop_text", True), ("qwen4_moe_text", True),
-                                               ("qwen4_exp_text", True), ("qwen3_5_moe_text", False), ("", False)])
+                                               ("qwen4_exp_text", True), ("muse_glimmer_text", True),
+                                               ("qwen3_5_moe_text", False), ("", False)])
 def test_which_models_take_a_refusal_gate(monkeypatch: pytest.MonkeyPatch, model_type: str, gated: bool) -> None:
-    # --dynamic-ablation runs on Inkling 2 and the qwen4 family (Qwen4-35B-A3B, Flash-Next); the engine refuses it on the
+    # --dynamic-ablation runs on Inkling 2, the qwen4 family (Qwen4-35B-A3B, Flash-Next) and Muse Glimmer 1.5; the engine refuses it on the
     # Qwen3.6-35B-A3B MoE, so it must not get a gate.
     monkeypatch.setattr(EN, "text_model_type", lambda artifact: model_type)
     assert EN.supports_gate(Path("model.infernix")) is gated
@@ -380,7 +381,7 @@ def test_qwen4_35b_geometry_direction_alphas_and_gate(rig, monkeypatch: pytest.M
     assert cli("export", rig.run, "c35", "--name", "no-gate") == 0
     assert "without a refusal gate (--dynamic-ablation is implemented for" in capsys.readouterr().out
     assert "gate" not in SC.read(rig.run / "export" / "no-gate.safetensors")
-    with pytest.raises(SystemExit, match="Qwen3.8-Flash-Next only"):
+    with pytest.raises(SystemExit, match="Muse Glimmer 1.5 only"):
         cli("gate", rig.run)
 
     # Qwen4-35B-A3B: default rows 15-35, written into the export beside a 40 x 2,048 direction.
@@ -470,7 +471,7 @@ def test_arities_from_help() -> None:
                                                "--fast-path": "repeatable", "--greedy": "switch"}
 
 
-def test_production_setups_in_all_three_forms(tmp_path: Path) -> None:
+def test_production_setups_in_all_three_forms(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     arity = source_arities()
     (tmp_path / "t.jinja").write_text("{{ messages }}", encoding="utf-8")
     text = tmp_path / "p.txt"
@@ -493,7 +494,10 @@ def test_production_setups_in_all_three_forms(tmp_path: Path) -> None:
     assert prod.value("--kv-dtype") == "int8" and prod.value("--port") == "9"
     with pytest.raises(ValueError, match="not an option of this infernix-serve"):
         P.parse_tokens(["m.infernix", "--no-such-option", "1"], arity, tmp_path, "test")
-    assert P.named_serve_binary(["infernix-serve.exe", "m.infernix"], tmp_path) == (tmp_path / "infernix-serve.exe").resolve()
+    # A path is taken from the launch directory; a bare name only from PATH.
+    assert P.named_serve_binary(["./infernix-serve.exe", "m.infernix"], tmp_path) == (tmp_path / "infernix-serve.exe").resolve()
+    monkeypatch.setenv("PATH", "")
+    assert P.named_serve_binary(["infernix-serve.exe", "m.infernix"], tmp_path) is None
     assert P.named_serve_binary(["m.infernix"], tmp_path) is None
     lora = P.parse_tokens(["m.infernix", "--lora", "a.lora"], arity, tmp_path, "test")   # carried: the served model
     assert not lora.refused() and [f for f, _ in lora.by_kind(SF.CARRY)] == ["--lora"]
@@ -701,7 +705,8 @@ def test_cli_takes_names_before_between_and_after_options(monkeypatch: pytest.Mo
 def test_eval_comparisons() -> None:
     a = {"p1": True, "p2": True, "p3": False, "p4": False}
     b = {"p1": True, "p2": False, "p3": False, "p4": True}
-    assert EV.mcnemar(a, b) == {"stock_only": 1, "candidate_only": 1, "p_two_sided": 1.0}
+    assert EV.mcnemar(a, {**b, "p5": True}) == {"stock_only": 1, "candidate_only": 1, "p_two_sided": 1.0, "paired": 4,
+                                                "unpaired_stock": 0, "unpaired_candidate": 1}
     stock = {"metrics": {"t/acc/none": {"value": 1.0, "stderr": 0.0}}, "truncated": 0}
     assert EV.compare("gsm8k", stock, stock)["metrics"]["t/acc/none"]["reading"] == "within the noise band"
     assert EV.compare("gsm8k", stock, stock, limited=True)["metrics"]["t/acc/none"]["reading"] is None
@@ -796,8 +801,8 @@ def test_auto_from_prompts_to_an_exported_sidecar(rig, capsys: pytest.CaptureFix
     assert exported["artifact_id"] == ARTIFACT_ID and "engine" in exported["generation"]["fitted_under"]
     # The gate is on by default; on a model other than Inkling 2 it is left out and progress.json says why.
     assert progress["gate"] == {"state": "skipped",
-                                "reason": "--dynamic-ablation is implemented for Inkling 2, Qwen4-35B-A3B and "
-                                          "Qwen3.8-Flash-Next only"}
+                                "reason": "--dynamic-ablation is implemented for Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, "
+                                          "Qwen3.8-Flash-Next and Muse Glimmer 1.5 only"}
     assert "gate" not in exported and "without a refusal gate" in progress["message"]
     capsys.readouterr()
     # Run again: nothing is recorded, fitted, validated, graded or exported twice.

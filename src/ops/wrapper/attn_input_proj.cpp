@@ -373,6 +373,19 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_value_weight, Tens
     const std::int32_t hidden      = x.ne[0];
     const std::int32_t cols        = x.ne[1];
     if (cols <= 0) { throw std::invalid_argument("attn_input_proj: T must be positive"); }
+    if (query_key_value_weight.qtype == QType::NVFP4) {
+        // Muse Glimmer 1.5's DFlash2 drafter: 32 query and 8 K/V heads over H 6656.
+        detail::validate_nvfp4_weight(query_key_value_weight, "nvfp4 attn_input_proj");
+        if (query_key_value_weight.n != 6144 || query_key_value_weight.k != 6656) {
+            throw std::invalid_argument("nvfp4 attn_input_proj: unsupported Q/K/V parent");
+        }
+        require_matrix(x, 6656, cols, "x");
+        require_matrix(q, 4096, cols, "q");
+        require_matrix(k, 1024, cols, "k");
+        require_matrix(v, 1024, cols, "v");
+        detail::nvfp4_dflash2_attn_input_launch(x, query_key_value_weight, q, k, v, stream);
+        return;
+    }
     // The 35B-A3B DFlash drafter (2048) and the DFlash2 drafters: Qwen3.8-Flash-Next's (2560),
     // Qwen3.5-122B-A10B's (3072), Qwen3.8-27B's (5120) and Inkling 2 Mini's (2304), of 32 query and 8 K/V heads; and
     // Qwen4-35B-A3B's DFlash2 drafter (2048), of 16 and 2 (its query rows say which).

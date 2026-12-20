@@ -777,6 +777,10 @@ INFERNIX_OP_TEST(candidate_selector) {
             g_softcap       = 0.0F;
             kSteps          = 7;
             failures += run(); // the vocabulary alone
+            g_codebook_rows = 202048; // Muse Glimmer 1.5's, its block of 16
+            kSteps          = 15;
+            failures += run();
+            failures += run(true);
             g_codebook_rows = kCodebookRows;
             g_anchor_base   = 220000;
         }

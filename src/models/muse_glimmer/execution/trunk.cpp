@@ -1,0 +1,385 @@
+#include "models/muse_glimmer/execution/trunk.h"
+
+#include "artifact/views.h"
+#include "core/arena.h"
+#include "core/device.h"
+#include "infernix/ops/linear.h"
+#include "infernix/ops/linear_swiglu.h"
+#include "infernix/ops/rmsnorm.h"
+#include "models/muse_glimmer/execution/residual_rms_fused.h"
+#include "models/muse_glimmer/execution/text_kernels.h"
+
+#include <algorithm>
+#include <cmath>
+#include <initializer_list>
+#include <stdexcept>
+
+namespace infernix::models::muse_glimmer {
+namespace {
+
+constexpr int H    = kTargetHiddenSize;
+constexpr int I    = kTargetIntermediate;
+constexpr int Q    = kTargetQueryHeads * kTargetHeadDim;
+constexpr int KV   = kTargetKvHeads * kTargetHeadDim;
+constexpr int QKVG = 2 * Q + 2 * KV;
+constexpr int V    = kTargetVocabSize;
+constexpr std::size_t kAlignment = 256;
+constexpr int kTapFirst = 1, kTapStep = 12, kTaps = 5;
+// A wide call's last layer goes on with `read` rows where the others' room holds their gate, up and product.
+constexpr int kBriefShare = std::max((2 * I + QKVG - 1) / QKVG, (I + Q - 1) / Q);
+
+using Policy = ops::LinearPolicy;
+
+Weight checked(Weight weight, QuantLayout layout, const char* what) {
+    if (weight.layout != layout || !std::isfinite(weight.weight_multiplier) || weight.weight_multiplier <= 0.F) {
+        throw artifact::ArtifactError(std::string(what) + ": Muse NVFP4 requires its stored layout and positive multiplier");
+    }
+    return weight;
+}
+
+Weight matrix(const artifact::MaterializedArtifact& storage, const artifact::ParameterReference& ref, QuantLayout layout) {
+    return checked(device_native_weight(artifact::bind_view(ref, storage), 1.F), layout, ref.name.c_str());
+}
+
+// Parents stacked along their output rows: one packed matrix.
+Weight stacked(const artifact::MaterializedArtifact& storage,
+               std::initializer_list<const artifact::ParameterReference*> references) {
+    WeightView joined{{0, H}, {}};
+    for (const auto* ref : references) {
+        auto view = artifact::bind_view(*ref, storage);
+        joined.shape[0] += view.shape[0];
+        joined.parts.insert(joined.parts.end(), view.parts.begin(), view.parts.end());
+    }
+    return checked(native_weight(joined, 1.F), QuantLayout::BlockScaleK16M128x4, "packed parent");
+}
+
+Tensor norm(const artifact::MaterializedArtifact& storage, const artifact::ParameterReference& ref) {
+    return weight_tensor(artifact::bind_view(ref, storage), {H});
+}
+
+// The static 4-bit activation scale: ops::linear encodes with fl32(1 / s) and scales its sums by fl32(s * multiplier).
+void calibrate(Weight& weight, float scale) {
+    const float alpha = scale * weight.weight_multiplier;
+    if (!(scale > 0.F) || !std::isfinite(1.F / scale) || !(alpha > 0.F) || !std::isfinite(alpha)) {
+        throw artifact::ArtifactError("Muse Glimmer: an invalid calibrated activation scale");
+    }
+    weight.input_scale         = scale;
+    weight.input_scale_divisor = 1.F / scale;
+}
+
+struct Scratch {
+    std::size_t attention, attention_bytes, x, norm, branch, pack, query, key, value, context, rope, activated, linear, bytes;
+};
+
+std::size_t linear_bytes(int rows) {
+    const auto bytes = [&](QType type, int n, int k, Policy policy) {
+        return ops::linear_workspace_capacity_bytes(type, n, k, policy, 1, rows);
+    };
+    return std::max({bytes(QType::NVFP4, 2 * I, H, Policy::AllowA4), bytes(QType::NVFP4, H, I, Policy::AllowA4),
+                     bytes(QType::NVFP4, QKVG, H, Policy::AllowA4Residual), bytes(QType::NVFP4, H, Q, Policy::AllowA4Residual),
+                     bytes(QType::NVFP4_MUL, V, H, Policy::A16Only), ops::rounded_mlp_fused_nvfp4_workspace_bytes(rows)});
+}
+
+// Whether a call of `rows` columns runs the MLP's two projections and the SwiGLU between them as separate launches: an
+// adapter's terms need the values between them.
+bool split_mlp(std::uint32_t rows, bool lora) { return lora || rows < static_cast<std::uint32_t>(ops::kRoundedMlpFusedMinTokens); }
+
+Scratch layout(std::uint32_t rows, std::size_t attention_bytes, bool lora) {
+    if (rows == 0 || rows > static_cast<std::uint32_t>(residual_rms::kMaxRows)) {
+        throw std::invalid_argument("Muse Glimmer: a call of an unsupported width");
+    }
+    std::size_t cursor = 0;
+    const auto take    = [&](std::size_t bytes) {
+        const std::size_t at = cursor;
+        cursor               = (at + bytes + kAlignment - 1) / kAlignment * kAlignment;
+        return at;
+    };
+    const auto columns = [&](int values) { return take(sizeof(std::uint16_t) * static_cast<std::size_t>(values) * rows); };
+    Scratch s{};
+    s.attention_bytes = attention_bytes;
+    s.attention       = take(attention_bytes);
+    s.x               = columns(H);
+    s.norm            = columns(H);
+    s.branch          = columns(H);
+    const bool split  = split_mlp(rows, lora);
+    s.pack            = columns(split ? 2 * I : QKVG); // Q/K/V/gate (smaller) and gate/up are never both live
+    s.query           = columns(Q);
+    if (rows > kRingSpareRows) { // a wide prompt call's local keys and values, stored after the attention
+        s.key   = columns(KV);
+        s.value = columns(KV);
+    }
+    s.context   = columns(Q);
+    s.rope      = columns(kTargetHeadDim);
+    s.activated = split ? columns(I) : cursor;
+    s.linear    = take(linear_bytes(static_cast<int>(rows)) + kAlignment);
+    s.bytes     = cursor;
+    return s;
+}
+
+} // namespace
+
+TextTrunk::TextTrunk(const TextBindings& binding, const artifact::MaterializedArtifact& storage,
+                     const LoraBinding* lora, const AblateSidecarBinding* ablate, TrunkRoute route)
+    : config_(binding.config), route_(route) {
+    if ((route.lossless && ablate != nullptr) || (route.reference && !route.lossless)) {
+        throw std::invalid_argument("Muse Glimmer: the lossless trunk takes no cut, and the reference is its own");
+    }
+    if (config_.weight_precision != WeightPrecision::Nvfp4ModelOpt) {
+        throw artifact::ArtifactError("Muse Glimmer runs the NVFP4 release");
+    }
+    const auto& w = binding.parameters;
+    embedding_    = matrix(storage, w.token_embedding, QuantLayout::Rg16);
+    head_         = matrix(storage, w.output_head, QuantLayout::Rg16);
+    final_norm_   = norm(storage, w.final_norm);
+    for (std::size_t i = 0; i < layers_.size(); ++i) {
+        Layer& layer              = layers_[i];
+        const auto& ref           = w.layers[i];
+        layer.input_norm          = norm(storage, ref.attention_norm);
+        layer.post_attention_norm = norm(storage, ref.post_attention_norm);
+        layer.mlp_norm            = norm(storage, ref.mlp_norm);
+        layer.post_mlp_norm       = norm(storage, ref.post_mlp_norm);
+        layer.qkvg                = stacked(storage, {&ref.query, &ref.key, &ref.value, &ref.attention_gate});
+        layer.output              = matrix(storage, ref.attention_output, QuantLayout::BlockScaleK16M128x4);
+        layer.gate_up             = stacked(storage, {&ref.mlp_gate, &ref.mlp_up});
+        layer.down                = matrix(storage, ref.mlp_down, QuantLayout::BlockScaleK16M128x4);
+        calibrate(layer.gate_up, binding.mlp_calibration[i].gate_up);
+        calibrate(layer.down, binding.mlp_calibration[i].down);
+    }
+    if (lora != nullptr && route.lossless) { lossless_lora_.emplace(*lora); }
+    if (lora != nullptr && !route.lossless) { lora_.emplace(*lora); }
+    ablate_ = prepare_ablate(ablate, kTargetLayers, kTargetHiddenSize);
+}
+
+std::size_t TextTrunk::workspace_bytes(std::uint32_t rows, std::uint32_t split_rows, bool lora) {
+    // A prompt's last call may be as narrow as a verification: it splits its attention too.
+    const std::uint32_t narrow = std::max(split_rows, 16U);
+    const std::uint32_t apart  = std::min(rows, static_cast<std::uint32_t>(ops::kRoundedMlpFusedMinTokens) - 1);
+    const std::size_t tail     = target_attention_scratch_bytes(kTargetTailRows);
+    return std::max({layout(rows, tail, lora).bytes, layout(apart, tail, lora).bytes,
+                     layout(narrow, target_attention_scratch_bytes(narrow), lora).bytes});
+}
+
+void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, DeviceSpan backing, DeviceSpan workspace,
+                        cudaStream_t stream) const {
+    if (route_.lossless) { return enqueue_lossless(call, state, backing, workspace, stream); }
+    const std::uint32_t row_count = call.batch * call.width;
+    const bool wide               = call.width > kRingSpareRows; // its local rows do not fit the ring's spare unit
+    if (call.batch == 0 || call.batch > (call.paths != nullptr ? CallWords::kLaneWords : state.lanes) || call.width == 0 || row_count > call.words.capacity ||
+        (wide && (call.batch != 1 || call.replayed || call.paths != nullptr)) || !call.words.base || !call.tables ||
+        (call.logits.data && static_cast<std::uint32_t>(call.logits.ne[1]) > row_count) || call.begin >= call.end || call.end > kTargetLayers) {
+        throw std::invalid_argument("Muse Glimmer: invalid trunk call");
+    }
+    // The attention's scratch takes what the call's own columns leave.
+    std::size_t attention_bytes = target_attention_scratch_bytes(call.width <= 16 && !call.whole ? row_count : 1);
+    if (call.width > 16 && call.batch == 1 && !call.replayed) {
+        const std::size_t own = layout(row_count, 0, lora_.has_value()).bytes;
+        if (workspace.bytes > own) {
+            attention_bytes = std::min(target_attention_scratch_bytes(row_count), (workspace.bytes - own) / kAlignment * kAlignment);
+        }
+    }
+    const Scratch s = layout(row_count, attention_bytes, lora_.has_value());
+    if (!workspace.data || workspace.bytes < s.bytes || reinterpret_cast<std::uintptr_t>(workspace.data) % kAlignment != 0) {
+        throw std::invalid_argument("Muse Glimmer: insufficient trunk workspace");
+    }
+    const int rows       = static_cast<int>(row_count);
+    auto* const p        = static_cast<std::byte*>(workspace.data);
+    const auto temporary = [&](std::size_t at, int values) { return Tensor(p + at, DType::BF16, {values, rows}); };
+    // The last layer's rows of a wide prompt call after its keys and values, which every later position reads: only those the
+    // head takes. A row's bits depend on no other row.
+    const int read   = call.logits.data ? static_cast<int>(call.logits.ne[1]) : 0;
+    const bool brief = wide && call.logit_rows == nullptr && call.hidden == nullptr && call.probe == nullptr && call.columns == nullptr &&
+                       read <= rows / kBriefShare;
+    Tensor x = temporary(s.x, H), normed = temporary(s.norm, H), branch = temporary(s.branch, H);
+    Tensor part = temporary(s.pack, QKVG), gate_up = temporary(s.pack, 2 * I);
+    Tensor query = temporary(s.query, Q), context = temporary(s.context, Q), rope = temporary(s.rope, kTargetHeadDim);
+    Tensor activated = temporary(s.activated, I);
+    const CallWords& w = call.words;
+    const float eps    = static_cast<float>(config_.rms_norm_eps);
+    WorkspaceArena scratch(DeviceSpan{p + s.linear, s.bytes - s.linear});
+    const Policy dense = call.terms ? Policy::AllowA4Residual : Policy::A16ColumnInvariant; // as fast as A16Only at every width
+    // --lora: the adapter's terms of the projection just run.
+    const auto adapt = [&](std::uint32_t layer, LoraSite site, const Tensor& from, Tensor& to) {
+        if (lora_) { lora_->add(layer, site, from, to, stream); }
+    };
+    // --ablate: what the sidecar takes out of a layer's normed branch before it joins x.
+    using Lane         = AblateParameters::Lane;
+    const auto cut_of = [&](std::uint32_t layer, Lane lane) {
+        if (!ablate_) { return ops::DirectionCut{}; }
+        ops::DirectionCut cut = ablate_->cut(layer, lane);
+        if (call.cut_lanes != nullptr) {
+            cut.lane_on = call.cut_lanes;
+            cut.slots   = w.lanes();
+            cut.width   = static_cast<std::int32_t>(call.width);
+        }
+        return cut;
+    };
+    // x <- x + post-norm(branch); normed <- the next block's norm of it.
+    const auto residual = [&](const Tensor& post, const Tensor& next, const ops::DirectionCut& cut) {
+        if (residual_rms::try_fused(branch, post, x, next, normed, 120, stream, cut).route != residual_rms::Route::Fused) {
+            throw std::logic_error("Muse Glimmer: the residual norm refused its registered shape");
+        }
+    };
+
+    if (call.begin == 0) {
+        kernels::embedding(w.ids(), embedding_, normed, stream);
+        kernels::scale_free_rms(normed, x, eps, stream);
+        if (call.embedded != nullptr) { (*call.embedded)(x); }
+        kernels::prepare_rope_at(rope, w.positions(), static_cast<float>(config_.layers[0].rope_theta), stream);
+        ops::rmsnorm(x, layers_[0].input_norm, eps, true, normed, stream);
+    }
+    for (std::uint32_t i = call.begin; i < call.end; ++i) {
+        const Layer& layer   = layers_[i];
+        const bool global    = target_global_layer(i);
+        const bool trial     = (wide || call.paths != nullptr) && !global;
+        const TargetPlanes h = state.planes(backing, i);
+        ops::linear(normed, layer.qkvg, part, dense, scratch, stream);
+        adapt(i, LoraSite::AttentionInput, normed, part);
+        // The call's keys and values go straight to their history rows, but a wide call's local ones would overwrite
+        // history its first rows still read: those wait beside it.
+        // A tree's paths keep theirs apart for the round.
+        const auto own = [&](std::size_t at, std::size_t plane) {
+            if (!trial) { return Tensor{}; }
+            if (call.paths == nullptr) { return temporary(at, KV); }
+            return Tensor(static_cast<std::byte*>(call.paths) + (2 * std::size_t{i - i / 4} + plane) * row_count * kKvRowBytes, DType::BF16,
+                          {KV, rows});
+        };
+        Tensor key = own(s.key, 0), value = own(s.value, 1);
+        const kernels::CacheRows to{trial ? static_cast<std::uint16_t*>(key.data) : h.key,
+                                    trial ? static_cast<std::uint16_t*>(value.data) : h.value,
+                                    trial ? nullptr : global ? w.page_rows() : w.ring_rows(), h.key_scales, h.value_scales};
+        const ops::inkling2::KvCodec codec = global ? target_codec(state.kv) : ops::inkling2::KvCodec::Bf16;
+        if (codec == ops::inkling2::KvCodec::Bf16 || codec == ops::inkling2::KvCodec::Int8G64) {
+            kernels::qkv_rows(part, rope, query, to, eps, static_cast<float>(config_.qk_scale_factor), !global, stream);
+        } else {
+            kernels::coded_rows(codec, part, query, to, eps, static_cast<float>(config_.qk_scale_factor),
+                                {state.unpackable_flags(backing), w.lanes(), w.positions(), static_cast<int>(call.width)}, stream);
+        }
+        int first = 0; // of the rows that go on
+        static_assert(target_global_layer(kTargetLayers - 1)); // its keys and values are in the history already
+        if (brief && i + 1 == kTargetLayers) {
+            if (read == 0) { return; }
+            first   = rows - read;
+            query   = query.slice(1, first, read);
+            context = context.slice(1, first, read);
+            x       = x.slice(1, first, read);
+            normed  = normed.slice(1, first, read);
+            branch  = branch.slice(1, first, read);
+            // Narrower than the MLP's fused kernel takes: gate and up over the packed columns, their product over the attention's output.
+            gate_up   = Tensor(p + s.pack, DType::BF16, {2 * I, read});
+            activated = Tensor(p + s.context, DType::BF16, {I, read});
+        }
+        const auto live = static_cast<std::uint32_t>(rows - first);
+        TargetAttentionCall attention{static_cast<const std::uint16_t*>(query.data),
+                                      static_cast<std::uint16_t*>(context.data),
+                                      static_cast<const std::uint16_t*>(part.data) + static_cast<std::size_t>(first) * QKVG + Q + 2 * KV,
+                                      QKVG,
+                                      h.key,
+                                      h.value,
+                                      static_cast<const std::uint16_t*>(key.data),
+                                      static_cast<const std::uint16_t*>(value.data),
+                                      first == 0 ? w.firsts() : w.positions() + first,
+                                      call.last + static_cast<std::uint32_t>(first),
+                                      call.width - static_cast<std::uint32_t>(first),
+                                      !global,
+                                      !global,
+                                      call.replayed};
+        attention.batch          = call.batch;
+        attention.lanes          = global ? w.maps() : w.lanes();
+        attention.tables         = global ? call.tables : nullptr;
+        attention.pages_per_lane = state.pages_per_lane;
+        attention.ring_slots     = kTargetRingSlots;
+        attention.lane_rows      = kRingLaneRows;
+        attention.whole          = call.whole;
+        attention.codec          = codec;
+        attention.history_ks     = h.key_scales;
+        attention.history_vs     = h.value_scales;
+        attention.int8_scores    = codec == ops::inkling2::KvCodec::Int8G64 && call.int8_scores;
+        attention.pv8            = codec == ops::inkling2::KvCodec::Int8G64 && call.pv8;
+        target_attention(attention, p + s.attention, s.attention_bytes, stream);
+        if (trial && call.paths == nullptr) { // only the ring's last positions can be read again
+            const int kept = std::min(rows, static_cast<int>(kTargetRingSlots)), from = rows - kept;
+            kernels::store_rows(key.slice(1, from, kept), value.slice(1, from, kept), w.ring_rows() + from, h.key, h.value,
+                                stream);
+        }
+        ops::linear(context, layer.output, branch, dense, scratch, stream);
+        adapt(i, LoraSite::AttentionOutput, context, branch);
+        residual(layer.post_attention_norm, layer.mlp_norm, cut_of(i, Lane::Attn));
+        if (!split_mlp(live, lora_.has_value())) {
+            ops::rounded_mlp_fused_nvfp4(normed, layer.gate_up, layer.down, branch, scratch, stream);
+        } else {
+            ops::linear(normed, layer.gate_up, gate_up, Policy::AllowA4, scratch, stream);
+            adapt(i, LoraSite::MlpInput, normed, gate_up);
+            kernels::swiglu(gate_up, activated, stream);
+            ops::linear(activated, layer.down, branch, Policy::AllowA4, scratch, stream);
+            adapt(i, LoraSite::MlpOutput, activated, branch);
+        }
+        const ops::DirectionCut cut = cut_of(i, Lane::Mlp);
+        if (i + 1 < kTargetLayers) {
+            residual(layer.post_mlp_norm, layers_[i + 1].input_norm, cut);
+        } else if (cut.active()) {
+            residual(layer.post_mlp_norm, final_norm_, cut); // only x is read
+        } else {
+            ops::rmsnorm(branch, layer.post_mlp_norm, static_cast<float>(config_.post_norm_eps), true, normed, stream);
+            kernels::add(x, normed, stream);
+        }
+        if (call.hidden != nullptr) {
+            constexpr std::size_t kRow = H * sizeof(std::uint16_t);
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(call.hidden) + i * kRow, x.data, kRow, cudaMemcpyDeviceToDevice, stream));
+        }
+        if (call.probe != nullptr) {
+            constexpr std::size_t kRow = H * sizeof(std::uint16_t);
+            const TrunkProbe& probe    = *call.probe;
+            for (std::size_t g = 0; g < probe.layers.size(); ++g) {
+                if (probe.layers[g] != i) { continue; }
+                for (std::size_t c = 0; c < probe.columns.size(); ++c) {
+                    CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(probe.rows) + (c * probe.layers.size() + g) * kRow,
+                                               static_cast<const std::byte*>(x.data) + probe.columns[c] * kRow, kRow,
+                                               cudaMemcpyDeviceToDevice, stream));
+                }
+            }
+        }
+        if (call.taps != nullptr && i % kTapStep == kTapFirst && i / kTapStep < kTaps) {
+            constexpr std::size_t kRow = H * sizeof(std::uint16_t);
+            CUDA_CHECK(cudaMemcpy2DAsync(static_cast<std::byte*>(call.taps) + (i / kTapStep) * kRow, kTaps * kRow, x.data,
+                                         kRow, kRow, row_count, cudaMemcpyDeviceToDevice, stream));
+        }
+    }
+    if (call.end != kTargetLayers) { return; }
+    if (call.columns != nullptr) {
+        CUDA_CHECK(cudaMemcpyAsync(call.columns, x.data, x.bytes(), cudaMemcpyDeviceToDevice, stream));
+    }
+    if (call.logits.data) {
+        Tensor logits     = call.logits;
+        const int columns = logits.ne[1];
+        Tensor last       = normed.slice(1, 0, columns);
+        Tensor from       = x.slice(1, static_cast<int>(x.ne[1]) - columns, columns);
+        if (call.logit_rows != nullptr) {
+            from = branch.slice(1, 0, columns);
+            kernels::take_rows(x, call.logit_rows, from, stream);
+        }
+        head(from, last, logits, scratch, stream);
+    }
+}
+
+void TextTrunk::head(const Tensor& columns, Tensor& normed, Tensor& logits, WorkspaceArena& scratch, cudaStream_t stream) const {
+    if (route_.lossless) { return head_lossless(columns, normed, logits, scratch, stream); }
+    // The final norm's gain is its stored weight; the blocks' norms use 1 + weight.
+    ops::rmsnorm(columns, final_norm_, static_cast<float>(config_.rms_norm_eps), false, normed, stream);
+    ops::linear(normed, head_, logits, Policy::A16Only, scratch, stream);
+    kernels::softcap_fp32(logits, static_cast<float>(config_.output_multiplier),
+                          static_cast<float>(config_.final_logit_softcap), route_.bf16_logits, stream);
+}
+
+void TextTrunk::head(const Tensor& columns, Tensor& logits, DeviceSpan workspace, cudaStream_t stream) const {
+    const std::size_t normed_bytes = (columns.bytes() + kAlignment - 1) / kAlignment * kAlignment;
+    if (!workspace.data || workspace.bytes < normed_bytes || reinterpret_cast<std::uintptr_t>(workspace.data) % kAlignment != 0 ||
+        columns.ne[0] != H || logits.ne[1] != columns.ne[1]) {
+        throw std::invalid_argument("Muse Glimmer: an invalid head call");
+    }
+    auto* const base = static_cast<std::byte*>(workspace.data);
+    Tensor normed(base, DType::BF16, {H, columns.ne[1]});
+    WorkspaceArena scratch(DeviceSpan{base + normed_bytes, workspace.bytes - normed_bytes}); // throws where it falls short
+    head(columns, normed, logits, scratch, stream);
+}
+
+} // namespace infernix::models::muse_glimmer

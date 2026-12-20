@@ -23,7 +23,7 @@ import lossless_cr_oracle as cr  # noqa: E402
  MOE_COMBINE, MOE_ROUTE, RMSNORM_GROUPED, RMSNORM_GATED_SIGMOID, HC_GATES, HC_MIX, HC_INJECT, PLE_GATE, PLE_CONV,
  QSA_POOL, QSA_SELECT, ATTENTION_SELECT, ROUTER_BF16, MOE_COMBINE_ENTRIES, CONV_SLOTS, DELTA_RULE_SLOTS, ATTENTION_PAGED,
  PLE_CONV_SLOTS, QSA_CACHE, QSA_SELECT_POSITIONS, ATTENTION_PAGED_SELECT, QUANTIZE_NVFP4, QUANTIZE_NVFP4_SCALED,
- QUANTIZE_FP8_TOKEN, ROUND_FP16, QUANTIZE_FP8_STATIC, CODEC_ATTENTION) = range(38)
+ QUANTIZE_FP8_TOKEN, ROUND_FP16, QUANTIZE_FP8_STATIC, CODEC_ATTENTION, ATTENTION_GATHERED) = range(39)
 
 
 def bf16_value(bits: int) -> Fraction:
@@ -1331,11 +1331,57 @@ def codec_cases(rng: random.Random):
            [q, kcodes, kscales, vcodes, vscales, *window, select], expected)
 
 
+# sqrt(2) to 400 bits, rounded down: exact enough for any difference below (its products end at 2^-400 of their size).
+ROOT2 = Fraction(math.isqrt(2 << 800), 1 << 400)
+
+
+def gathered_attention(q, k, v, heads, kv_heads, cols, keys, window):
+    """Heads of 128 padded with zeros to 256: s = (q . k) / sqrt(128), query t at key keys - cols + t, the last `window`
+    keys (0: all)."""
+    group = heads // kv_heads
+    out = [0] * (256 * heads * cols)
+    kf, vf = [bf16_value(x) for x in k], [bf16_value(x) for x in v]
+    for t in range(cols):
+        at = keys - cols + t
+        seen = range(max(0, at - window + 1) if window else 0, at + 1)
+        for h in range(heads):
+            kvh = h // group
+            qr = [bf16_value(q[(t * heads + h) * 256 + d]) for d in range(128)]
+            scores = [sum((a * kf[(j * kv_heads + kvh) * 256 + d] for d, a in enumerate(qr)), Fraction(0)) for j in seen]
+            m = max(scores)
+            ps = [f32_value(cr.evaluate(cr.EXP, float(f32_of((s - m) * ROOT2 / 16)))) for s in scores]
+            den = sum(ps, Fraction(0))
+            for c in range(128):
+                num = sum((p * vf[(j * kv_heads + kvh) * 256 + c] for j, p in zip(seen, ps)), Fraction(0))
+                out[(t * heads + h) * 256 + c] = round_fraction(num / den, 8)
+    return out
+
+
+def gathered_cases(rng: random.Random):
+    # A prompt call and one decode column over 300 keys (the split route), a window that hides some, one key alone; then
+    # products far below the largest, which take the exact fallback.
+    for heads, cols, keys, window, spread in ((4, 20, 20, 0, False), (4, 24, 60, 17, False), (4, 1, 300, 0, False),
+                                              (4, 1, 300, 256, False), (2, 1, 1, 0, False), (4, 12, 40, 30, True)):
+        kv_heads = 2
+
+        def rows(count, scale):
+            return [random_bf16(rng, scale) if i % 256 < 128 else 0 for i in range(256 * count)]
+
+        q, k, v = rows(heads * cols, 2), rows(kv_heads * keys, 2), rows(kv_heads * keys, 3)
+        if spread:
+            for plane, step, start, power in ((q, 37, 0, 20), (q, 41, 5, -80), (k, 29, 3, -70)):
+                for i in range(start, len(plane), step):
+                    if i % 256 < 128:
+                        plane[i] = f32_bits(rng.choice([1.0, -1.0]) * 2.0 ** power) >> 16
+        yield (ATTENTION_GATHERED, [heads, kv_heads, cols, keys, window], [q, k, v],
+               gathered_attention(q, k, v, heads, kv_heads, cols, keys, window))
+
+
 def write_cases(path: Path) -> None:
     rng = random.Random(20261021)
     count = 0
     with path.open("wb") as f:
-        for op, dims, inputs, expected in itertools.chain(cases(rng), quantize_cases(rng), codec_cases(rng)):
+        for op, dims, inputs, expected in itertools.chain(cases(rng), quantize_cases(rng), codec_cases(rng), gathered_cases(rng)):
             write_u32(f, [op, len(dims)] + dims + [len(inputs)] + [len(v) for v in inputs] + [len(expected)])
             for v in inputs:
                 write_u32(f, v)
