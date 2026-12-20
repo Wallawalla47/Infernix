@@ -42,7 +42,7 @@ std::size_t prompt_loan_bytes(const TrunkWorkspace& need) noexcept {
 }
 
 ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options, std::uint32_t physical_pages,
-                           WorkspaceLoans loans) {
+                           WorkspaceLoans loans, bool elastic_pages) {
     ProgramLayout plan;
     plan.context = static_cast<int>(options.max_context);
     plan.chunk = static_cast<int>(options.prefill_chunk);
@@ -75,7 +75,9 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
     const int columns = plan.columns();
     plan.state = plan_state(trunk.config, {plan.lanes, plan.lanes, physical_pages,
                                            plan.drafts ? physical_pages : 0, options.kv_cache,
-                                           trunk.lossless && options.kv_cache == KvCacheStorage::BFloat16});
+                                           trunk.lossless && options.kv_cache == KvCacheStorage::BFloat16,
+                                           elastic_pages});
+    if (elastic_pages) { plan.kv_base_pages = std::min(physical_pages, static_cast<std::uint32_t>(plan.pages_per_lane)); }
     LayoutBuilder b;
     (void)b.add(plan.state.bytes, 256, "Mistral 5 state");
     const auto fast = [&](FastPath path) {
@@ -236,6 +238,11 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
     return plan;
 }
 
+std::size_t ProgramLayout::device_bytes() const {
+    return bytes + (state.page_bytes ? runtime::expert_offload::ElasticKv::backed_bytes(
+                                           state.page_bundle(), state.page_bytes, kv_base_pages) : 0);
+}
+
 Program::Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& device)
     : model_(trunk), plan_(std::move(plan)), device_(device), arena_(plan_.bytes),
       backing_{arena_.p, arena_.bytes}, main_(plan_.main.bind(backing_)), expert_(plan_.experts.bind(backing_)),
@@ -261,7 +268,13 @@ Program::Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& devi
         flags = {static_cast<int*>(ptr), static_cast<std::size_t>(plan_.lanes)};
     }
     const auto zero = plan_.positions.bind(backing_).slice(0, 0, 1);
-    state_ = plan_.state.bind(backing_, zero, flags);
+    if (plan_.state.page_bytes) {
+        kv_ = std::make_unique<runtime::expert_offload::ElasticKv>(
+            device.device, plan_.state.page_bundle(), plan_.state.page_bytes, plan_.kv_base_pages, device.stream,
+            [this](const std::string& text, DiagnosticLevel level) { expert_diagnostic(level, text); });
+    }
+    const auto pages = kv_ ? kv_->span() : backing_;
+    state_ = plan_.state.bind(backing_, zero, flags, pages);
     if (plan_.window()) {
         records_ = GdnReplayRecords(backing_, plan_.replay);
         for (int k = 1; k <= plan_.window(); ++k) {
@@ -269,7 +282,8 @@ Program::Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& devi
         }
     }
     if (plan_.generation) {
-        pool_.emplace(backing_, plan_.state.page_bundle());
+        pool_.emplace(pages, plan_.state.page_bundle());
+        if (kv_) { pool_->set_backed_pages(kv_->base_pages()); }
         lanes_.resize(plan_.lanes);
         masks_.resize(plan_.masks.region.bytes / 4);
         if (plan_.copies) {
@@ -329,6 +343,11 @@ MemorySummary Program::memory_summary() const {
             .staging_bytes = plan_.staging.bytes + cache_->pinned_bytes() +
                              (cpu_ ? sizeof(std::uint32_t) : 0) + (fetch_ ? sizeof(std::uint32_t) : 0),
             .ssd_tier = static_cast<bool>(tier_), .host_ram_bytes = host_expert_bytes()};
+        if (kv_) {
+            m.expert_cache->kv_backed_pages = pool_->backed_pages();
+            m.expert_cache->kv_capacity_pages = pool_->capacity_pages();
+            m.expert_cache->kv_backed_bytes = kv_->mapped_bytes();
+        }
     }
     return m;
 }

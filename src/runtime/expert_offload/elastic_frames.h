@@ -58,6 +58,7 @@ public:
     // A Program-side condition the monitor thread also wakes the idle engine for; cheap and thread-safe.
     void set_due(std::function<bool()> due);
     [[nodiscard]] std::uint32_t startup_frames() const noexcept { return startup_frames_; }
+    [[nodiscard]] std::uint32_t frames() const noexcept { return residency_.frames(); }
 
 private:
     using Clock = std::chrono::steady_clock;

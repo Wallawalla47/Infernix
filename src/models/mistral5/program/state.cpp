@@ -68,8 +68,11 @@ StateLayout plan_state(const TextConfig& config, StateSpec spec) {
     layout.recurrent = plan_linear_attention_state_pool(
         b, {config.blocks_of(Mixer::Gdp), 16896, 3, 24, 64, 128, spec.slots});
     const auto layers = config.blocks_of(Mixer::SparseMqa);
-    layout.main = pool(b, spec.main_pages, layers, spec.storage, spec.lossless);
-    if (spec.draft_pages) { layout.draft = pool(b, spec.draft_pages, 1, KvCacheStorage::BFloat16); }
+    LayoutBuilder own;
+    auto& region = spec.elastic_pages ? own : b;
+    layout.main = pool(region, spec.main_pages, layers, spec.storage, spec.lossless);
+    if (spec.draft_pages) { layout.draft = pool(region, spec.draft_pages, 1, KvCacheStorage::BFloat16); }
+    if (spec.elastic_pages) { layout.page_bytes = own.finish(256); }
     if (kv_storage_has_exact_window(spec.storage)) {
         const auto plane = [&](DType type, int extent) {
             return b.add_tensor(type, {extent, kKVWindowSlots, 1, spec.slots}, 256, "MQA exact window");
@@ -98,8 +101,10 @@ DeviceKVPagePoolLayout StateLayout::page_bundle() const {
     return result;
 }
 
-StateViews StateLayout::bind(DeviceSpan backing, Tensor selectors, std::span<std::int32_t> unpackable) const {
-    if (!backing.data || backing.bytes < bytes || unpackable.size_bytes() < flag_bytes ||
+StateViews StateLayout::bind(DeviceSpan backing, Tensor selectors, std::span<std::int32_t> unpackable,
+                             DeviceSpan pages) const {
+    if (!page_bytes) { pages = backing; }
+    if (!backing.data || !pages.data || pages.bytes < page_bytes || backing.bytes < bytes || unpackable.size_bytes() < flag_bytes ||
         (!windows.empty() && (!selectors.data || selectors.dtype != DType::I32 || !selectors.is_contiguous()))) {
         throw std::invalid_argument("Mistral 5 state backing or codec side storage is missing");
     }
@@ -112,7 +117,7 @@ StateViews StateLayout::bind(DeviceSpan backing, Tensor selectors, std::span<std
     }
     std::size_t cursor = 0;
     while (cursor < main.planes.size()) {
-        auto c = cache(main, cursor, backing, spec.storage);
+        auto c = cache(main, cursor, pages, spec.storage);
         if (flag_bytes) { c.layer.kv.unpackable = unpackable.data(); }
         if (!windows.empty()) {
             const auto& w = windows.at(out.attention.size());
@@ -123,7 +128,7 @@ StateViews StateLayout::bind(DeviceSpan backing, Tensor selectors, std::span<std
     }
     if (draft) {
         cursor = 0;
-        out.draft = cache(*draft, cursor, backing, KvCacheStorage::BFloat16);
+        out.draft = cache(*draft, cursor, pages, KvCacheStorage::BFloat16);
     }
     return out;
 }

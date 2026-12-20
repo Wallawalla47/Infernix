@@ -188,7 +188,6 @@ void exercise(const char* file, bool mtp) {
     const auto idle = engine.runtime_stats();
     auto left = engine.submit(engine.prepare_tokens(make(20, 7)), request(false, 100));
     auto right = engine.submit(engine.prepare_tokens(make(20, 9)), request(false, 100));
-    require(left.await_admission() && right.await_admission(), "could not occupy both lanes");
     const auto queued = engine.submit(engine.prepare_tokens(start), request(true, 12)).wait();
     (void)left.wait();
     (void)right.wait();

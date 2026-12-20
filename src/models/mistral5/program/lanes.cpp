@@ -153,6 +153,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     }
     auto permit = pool_->reserve(needed);
     if (!permit) { throw std::logic_error("lost Mistral 5 binding pages"); }
+    if (kv_) { kv_->busy(); }
     Lane next;
     if (resume) {
         next = std::move(resume->saved);
@@ -745,14 +746,22 @@ MemoryUsage Program::memory_usage() const noexcept {
     usage.device.reserved = graph_allowance_ > graph_bytes_ ? graph_allowance_ - graph_bytes_ : 0;
     usage.device.weights = memory_summary().weights.capacity_bytes - usage.device.drafter;
     usage.device.adapter = model_.adapter_bytes();
-    usage.device.kv = plan_.state.main.payload_bytes() + plan_.pages.region.bytes;
+    usage.device.kv = plan_.state.main.payload_bytes();
     if (plan_.state.draft) { usage.device.mtp_kv = plan_.state.draft->payload_bytes(); }
+    auto fixed = usage.device.kv + usage.device.mtp_kv + plan_.pages.region.bytes;
+    if (kv_) {
+        // What is backed now, split as the planes are.
+        const auto backed = static_cast<double>(kv_->mapped_bytes()) / (usage.device.kv + usage.device.mtp_kv);
+        usage.device.mtp_kv = static_cast<std::uint64_t>(usage.device.mtp_kv * backed);
+        usage.device.kv = kv_->mapped_bytes() - usage.device.mtp_kv;
+        fixed = plan_.pages.region.bytes;
+    }
+    usage.device.kv += plan_.pages.region.bytes;
     usage.device.kv_used = plan_.state.main.payload_bytes() / physical.capacity.main_kv_pages *
                            (pool_ ? pool_->allocated_pages() : 0);
     usage.device.staging = plan_.staging.bytes;
     usage.device.workspace = plan_.main.bytes + plan_.experts.bytes + plan_.sample.bytes;
-    usage.device.state = plan_.bytes - usage.device.kv - usage.device.mtp_kv -
-                         usage.device.staging - usage.device.workspace;
+    usage.device.state = plan_.bytes - fixed - usage.device.staging - usage.device.workspace;
     if (cache_) {
         usage.device.experts = cache_->pool_bytes();
         usage.device.expert_frames = cache_->frames();
@@ -772,7 +781,8 @@ MemoryUsage Program::memory_usage() const noexcept {
         usage.host.prefix_used = (stats.host_slabs - stats.host_free_slabs) * stats.host_slab_bytes;
         const auto cached = stats.device_evictable_blocks * (plan_.state.main.payload_bytes() /
                                                             physical.capacity.main_kv_pages);
-        const auto draft = stats.device_evictable_blocks * (usage.device.mtp_kv / physical.capacity.main_kv_pages);
+        const auto draft = plan_.state.draft ? stats.device_evictable_blocks *
+            (plan_.state.draft->payload_bytes() / physical.capacity.main_kv_pages) : 0;
         usage.device.kv -= cached;
         usage.device.kv_used -= cached;
         usage.device.mtp_kv -= draft;

@@ -8,6 +8,7 @@
 #include "models/mistral5/program/state.h"
 #include "ops/offloaded_sparse_moe/cpu/miss_service.h"
 #include "runtime/expert_offload/elastic_frames.h"
+#include "runtime/expert_offload/elastic_kv.h"
 #include "runtime/expert_offload/expert_residency.h"
 #include "runtime/expert_offload/expert_state.h"
 #include "runtime/expert_offload/host_expert_tier.h"
@@ -65,6 +66,11 @@ void set_prompt_loans(bool available);
 
 struct ProgramLayout {
     StateLayout state;
+    // Pages backed at the start when the KV grows out of the expert
+    // frames: one whole context, so a lone request never waits for it.
+    std::uint32_t kv_base_pages = 0;
+    // Device bytes held at the start, backed pages included.
+    [[nodiscard]] std::size_t device_bytes() const;
     LayoutRegion main, experts, staging;
     LayoutRegion vision_window; // aliases main + expert scratch between rounds
     std::size_t vision_required = 0;
@@ -120,7 +126,8 @@ enum class PromptRows : int { Hidden, Previous, Embeddings, Count };
                                                     KvCacheStorage storage, PromptExperts prompt, bool q8_dual_int8 = false);
 [[nodiscard]] std::size_t prompt_loan_bytes(const TrunkWorkspace& need) noexcept;
 [[nodiscard]] ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
-                                         std::uint32_t physical_pages, WorkspaceLoans loans = {});
+                                         std::uint32_t physical_pages, WorkspaceLoans loans = {},
+                                         bool elastic_pages = false);
 
 // One Program per Engine. Scoring and generation share native forward storage.
 class Program {
@@ -226,6 +233,9 @@ private:
     void close_tier_round() noexcept;
     void start_expert_status();
     void follow_vram(bool idle);
+    // Whether frames may move now: no open commit, route or tier round.
+    [[nodiscard]] bool frames_quiet() const noexcept;
+    [[nodiscard]] bool grow_pages(std::uint32_t pages);
     [[nodiscard]] std::uint64_t host_expert_bytes() const noexcept;
     [[nodiscard]] std::uint64_t channel_staging() const noexcept;
     void start_cpu_assist(const EngineOptions& options, const std::string& identity);
@@ -321,6 +331,7 @@ private:
     GdnReplayRecords records_;
     std::vector<ops::GdnReplayFoldPlan> folds_;
     // Destroy lane permits before the pool, and the pool before its backing.
+    std::unique_ptr<runtime::expert_offload::ElasticKv> kv_; // the pool's memory
     std::optional<DeviceKVPagePool> pool_;
     std::unique_ptr<runtime::paged_prefix::PrefixCache> prefix_;
     std::uint64_t next_capture_ = 0;

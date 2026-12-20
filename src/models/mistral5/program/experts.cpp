@@ -131,7 +131,15 @@ void Program::start_cache(std::uint32_t frames, VramBudgetSource& vram, runtime:
 void Program::start_elastic(std::unique_ptr<VramBudgetSource> vram, std::optional<std::uint64_t> headroom) {
     namespace eo = runtime::expert_offload;
     if (elastic_ || !vram) { throw std::logic_error("invalid Mistral 5 elastic frame start"); }
-    if (!cache_ || !cache_->frames() || !cache_->elastic()) { return; }
+    if (!cache_ || !cache_->frames() || !cache_->elastic()) {
+        // No frames to grow from: back the whole pool now, or keep
+        // the one context it has.
+        if (kv_) {
+            if (kv_->map(pool_->capacity_pages(), device_.stream)) { pool_->set_backed_pages(pool_->capacity_pages()); }
+            else { expert_diagnostic(DiagnosticLevel::Warning, "Mistral 5 KV stays at one context, no VRAM for more"); }
+        }
+        return;
+    }
     std::uint32_t floor = 0;
     if (plan_.vision_required > plan_.vision_window.bytes) {
         // The smallest cache that can still lend the encoder's window.
@@ -148,13 +156,31 @@ void Program::start_elastic(std::unique_ptr<VramBudgetSource> vram, std::optiona
     });
     elastic_->start({.headroom = headroom, .elastic = true, .frame_bytes = cache_->frame_bytes(),
                      .max_frames = cache_->frame_limit()}, device_.device, eo::testing::vram_grow_delay(), floor);
+    if (kv_) { elastic_->set_due([this] { return kv_->idle_due(); }); }
 }
 
 // The Engine calls this between rounds. A commit still open keeps the
 // frames its routes name.
+bool Program::frames_quiet() const noexcept {
+    return elastic_ && !pending_ && !route_columns_ && (!tier_ || !tier_->round_open());
+}
+
 void Program::follow_vram(bool idle) {
-    if (!elastic_ || pending_ || route_columns_ || has_context_transaction() || (tier_ && tier_->round_open())) { return; }
+    if (!frames_quiet() || has_context_transaction()) { return; }
+    // Grown pages stay while requests come, so lanes do not pay for the
+    // same growth twice. An idle Engine returns them.
+    if (idle && kv_ && kv_->idle_due()) {
+        kv_->busy();
+        if (prefix_) { prefix_->poll(); }
+        kv_->shrink(*pool_, *elastic_, device_.stream, [this] { device_.synchronize(); },
+                    prefix_ ? &prefix_->index() : nullptr);
+    }
     elastic_->apply(device_.stream, idle);
+}
+
+bool Program::grow_pages(std::uint32_t pages) {
+    return kv_ && frames_quiet() &&
+           kv_->grow(*pool_, pages, *elastic_, device_.stream, [this] { device_.synchronize(); });
 }
 
 void Program::expert_diagnostic(DiagnosticLevel level, const std::string& message) const noexcept {

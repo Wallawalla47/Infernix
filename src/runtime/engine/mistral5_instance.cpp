@@ -531,13 +531,13 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
                 if (size > o.max_context || (size > 4096 && !widest)) { continue; }
                 o.prefill_chunk = size;
                 const auto wide = m::plan_program(geometry, o, minimum);
-                if (wide.bytes + Cache::table_bytes(shape, wide.columns()) + Cache::kChunkBytes < budget) { break; }
+                if (wide.device_bytes() + Cache::table_bytes(shape, wide.columns()) + Cache::kChunkBytes < budget) { break; }
                 o.prefill_chunk = 128;
             }
         }
     }
     auto layout = m::plan_program(geometry, o, minimum);
-    auto minimum_bytes = layout.bytes;
+    auto minimum_bytes = layout.device_bytes();
     if (o.kv_capacity.mode == KvCapacityMode::Explicit) {
         const auto requested = (o.kv_capacity.explicit_tokens + 63) / 64;
         if (requested != minimum) { layout = m::plan_program(geometry, o, requested); }
@@ -548,7 +548,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         while (layout.state.spec.main_pages < upper) {
             const auto mid = (layout.state.spec.main_pages + upper + 1) / 2;
             auto candidate = m::plan_program(geometry, o, mid);
-            if (candidate.bytes <= budget) { layout = std::move(candidate); }
+            if (candidate.device_bytes() <= budget) { layout = std::move(candidate); }
             else { upper = mid - 1; }
         }
     }
@@ -559,17 +559,17 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     expert_offload::GrowthLimit limit{};
     const auto trial_frames = temporary_switches::integer("INFERNIX_TMP_MISTRAL5_DRAFT_FRAMES", 0, 0, 14336);
     const auto size_cache = [&] {
-        if (!layout.generation || !shape.layers || layout.bytes >= budget) { return; }
+        if (!layout.generation || !shape.layers || layout.device_bytes() >= budget) { return; }
         // Size after the requested KV pool. One uniform-pitch pool with
         // full host mirrors, fixed until shutdown. No dependence on hits.
         const auto bytes = Cache::table_bytes(shape, layout.columns()) +
                            (streamed ? keys * sizeof(const std::uint8_t*) : 0);
         const auto sizing = expert_offload::size_expert_frames(vram, {
             .headroom = frame_headroom, .elastic = elastic, .graphs = graphs,
-            .fixed = required + layout.bytes + bytes + (elastic ? graph_allowance : 0),
+            .fixed = required + layout.device_bytes() + bytes + (elastic ? graph_allowance : 0),
             .frame_bytes = stride, .max_frames = Cache::max_frames(shape)});
         const auto slack = expert_offload::pool_slack_frames(1, Cache::kChunkBytes, stride);
-        const auto room = budget + frame_room - layout.bytes;
+        const auto room = budget + frame_room - layout.device_bytes();
         if (sizing.frames > slack && room > bytes + Cache::kChunkBytes &&
             host.available_commit >= ram + bytes && host.available_physical >= ram + bytes + o.ram_free_bytes) {
             const auto chunks = (room - bytes) / Cache::kChunkBytes;
@@ -587,6 +587,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     // cache retain the fixed scratch already priced in the KV fit. This
     // also covers cacheless slices. An SSD tier keeps its prompt scratch:
     // every lent frame would be read from the artifact again.
+    m::WorkspaceLoans chosen{};
     if (shape.layers) {
         const bool vision = geometry.vision && geometry.vision->offload;
         const bool prompt = layout.generation && !o.lossless && !streamed && layout.chunk > m::kResidentPromptColumns;
@@ -594,12 +595,13 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
                                               m::WorkspaceLoans{vision, false}}) {
             if (!loans.vision && !loans.prompt) { continue; }
             auto alternate = m::plan_program(geometry, o, pages, loans);
-            if (alternate.bytes >= layout.bytes) { continue; }
+            if (alternate.device_bytes() >= layout.device_bytes()) { continue; }
             std::swap(layout, alternate);
             size_cache();
             const std::vector<std::uint64_t> pitches(shape.layers, stride);
             const auto loaned = std::max(loans.vision ? layout.vision_required : std::size_t{0}, layout.prompt_required);
             if (frames && expert_offload::lend_capacity(pitches, 512, frames).lends(loaned)) {
+                chosen = loans;
                 minimum_bytes = m::plan_program(geometry, o, minimum, loans).bytes;
                 break;
             }
@@ -609,6 +611,17 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         }
     }
     if (!frames) { size_cache(); }
+    // Several lanes' KV beyond one context starts out as expert frames and
+    // grows back out of them. The capacity stays what the fixed plan fitted.
+    if (elastic && frames && pages > minimum) {
+        auto grown = m::plan_program(geometry, o, pages, chosen, true);
+        // Every plane rounds to whole 2 MiB chunks, so a small pool has
+        // nothing to lend.
+        if (grown.device_bytes() + (64ULL << 20) <= layout.device_bytes()) {
+            layout = std::move(grown);
+            size_cache();
+        }
+    }
     if (o.expert_tail_skip && !frames && !streamed && reason.empty()) {
         reason = "Mistral 5 --expert-tail-skip needs a decode miss planner";
     }
@@ -621,7 +634,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         // A frameless scorer still needs per-layer addresses and
         // a round boundary for the fetch ring at every chunk.
         if (!frames) { tables = Cache::table_bytes(shape, layout.columns()) + keys * sizeof(const std::uint8_t*); }
-        if (layout.bytes + tables > budget) { reason = "Mistral 5 SSD expert tables exceed available VRAM"; }
+        if (layout.device_bytes() + tables > budget) { reason = "Mistral 5 SSD expert tables exceed available VRAM"; }
         if (reason.empty()) { reason = expert_ram_refusal(o, ledger); }
         if (reason.empty()) {
             const auto memory = plan_expert_ram(o, demand, host, true);
@@ -673,13 +686,13 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         v.workspace_bytes = layout.bytes - layout.state.bytes;
         v.minimum_reservation_bytes = minimum_bytes + graph_allowance;
         v.graph_allowance_bytes = graph_allowance;
-        v.planned_bytes = required + layout.bytes + graph_allowance + tables + frame_bytes;
+        v.planned_bytes = required + layout.device_bytes() + graph_allowance + tables + frame_bytes;
         if (layout.generation) {
             v.expert_frames = frames;
             v.expert_cache_bytes = frame_bytes;
         }
         v.headroom_bytes = frames ? frame_headroom : headroom;
-        const auto occupied = layout.bytes + tables + frame_bytes;
+        const auto occupied = layout.device_bytes() + tables + frame_bytes;
         const auto total = budget + (frames ? frame_room : 0);
         v.left_bytes = total > occupied ? total - occupied : 0;
         planned->ram.pinned_bytes = pinned + tables + context_bytes + channel + tier_pins;
@@ -689,13 +702,13 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         planned->ram.expert_ram_layout = exclusive ? ExpertRamLayout::Exclusive : ExpertRamLayout::Full;
         plan_ram_totals(*planned, ram + tables + context_bytes + tier_pins + tier_pageable);
         if (!reason.empty()) { plan_refuse(*planned, reason); }
-        if (layout.bytes > budget) { plan_refuse(*planned, "Mistral 5 execution exceeds available VRAM"); }
+        if (layout.device_bytes() > budget) { plan_refuse(*planned, "Mistral 5 execution exceeds available VRAM"); }
         planning.complete();
         return {};
     }
     if (!reason.empty()) { throw std::runtime_error(reason); }
-    if (layout.bytes > budget) { throw std::runtime_error("Mistral 5 execution exceeds available VRAM"); }
-    const SequenceCapacityCurve curve{64, pages, pages, layout.bytes + graph_allowance, payload / pages};
+    if (layout.device_bytes() > budget) { throw std::runtime_error("Mistral 5 execution exceeds available VRAM"); }
+    const SequenceCapacityCurve curve{64, pages, pages, layout.device_bytes() + graph_allowance, payload / pages};
     auto resolution = resolve_kv_capacity(o.kv_capacity, curve, fixed_room + (frames ? frame_room : 0), 0);
     resolution.maximum_main_page_groups = maximum;
     resolution.minimum_runtime_reservation_bytes = minimum_bytes + graph_allowance;

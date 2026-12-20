@@ -2066,7 +2066,7 @@ bool ProgramImpl::hybrid_reclaim(runtime::ContextResourceUsage shortage) {
     }
     // An elastic text pool grows by what eviction could not free, from the expert frames, so idle
     // cache blocks never hold memory the experts could use (elastic_kv.cpp).
-    if (text_pool.available_pages() < text_target && kv_vmm && grow_kv(text_target)) { return true; }
+    if (text_pool.available_pages() < text_target && kv_elastic && grow_kv(text_target)) { return true; }
     return released != 0;
 }
 

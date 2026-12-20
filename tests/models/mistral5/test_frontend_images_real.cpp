@@ -116,7 +116,7 @@ void test_image_cache(const std::shared_ptr<const infernix::text::Tokenizer>& to
         return PromptInput{.messages = {user}};
     };
     constexpr std::size_t kMiB = std::size_t{1} << 20;
-    const auto plain  = with(0, 64 * kMiB, 1);
+    const auto plain  = with(0, 128 * kMiB, 1);
     const auto cached = with(64 * kMiB, 128 * kMiB);
     const auto same   = [](const m5::PreparedPrompt& a, const m5::PreparedPrompt& b) {
         const auto& x = a.data();

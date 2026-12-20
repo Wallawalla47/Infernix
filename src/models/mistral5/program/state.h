@@ -19,6 +19,7 @@ struct StateSpec {
     std::uint32_t draft_pages;  // independent, zero disables the drafter
     KvCacheStorage storage;
     bool lossless = false; // BF16 value words in addition to BF16 keys
+    bool elastic_pages = false; // the page planes in a region of their own
 };
 
 struct StateViews {
@@ -39,6 +40,7 @@ struct StateLayout {
     std::optional<DeviceKVPagePoolLayout> draft;
     std::vector<Window> windows;
     std::size_t bytes = 0; // device backing, including alignment gaps
+    std::size_t page_bytes = 0; // the page region (elastic_pages), not in `bytes`
     std::size_t flag_bytes = 0; // separate mapped host allocation for BF16 packed
 
     // One lease addresses matching trunk and draft page numbers.
@@ -47,7 +49,7 @@ struct StateLayout {
     // Caller zeros initial states and tags and owns the VQ selectors
     // (one per execution row in this call) and mapped overflow flags.
     [[nodiscard]] StateViews bind(DeviceSpan backing, Tensor selectors = {},
-                                  std::span<std::int32_t> unpackable = {}) const;
+                                  std::span<std::int32_t> unpackable = {}, DeviceSpan pages = {}) const;
 };
 
 // A pool lease covers every layer's KV and index rows atomically. A draft

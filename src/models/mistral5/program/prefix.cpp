@@ -245,9 +245,9 @@ bool Program::hybrid_reclaim(runtime::ContextResourceUsage shortage) {
 
 bool Program::make_room(std::uint32_t pages) {
     while (pool_->available_pages() < pages) {
-        if (!prefix_) { return false; }
-        if (!hybrid_reclaim({.main_kv_pages = pages - pool_->available_pages()}) &&
-            !prefix_->settle_oldest_transfer()) { return false; }
+        if (prefix_ && (hybrid_reclaim({.main_kv_pages = pages - pool_->available_pages()}) ||
+                        prefix_->settle_oldest_transfer())) { continue; }
+        return grow_pages(pages);
     }
     return true;
 }

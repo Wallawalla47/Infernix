@@ -139,8 +139,8 @@ void ProgramImpl::clear_lane(SequenceState& sequence, RequestControl& request) n
     request       = {};
     invalidate_lane(lane);
     // Elastic text KV: the pool's free top goes back to the expert frames (elastic_kv.cpp).
-    if (kv_vmm) {
-        kv_busy();
+    if (kv_elastic) {
+        kv_elastic->busy();
         try {
             shrink_kv(false);
         } catch (...) {}

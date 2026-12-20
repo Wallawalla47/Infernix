@@ -1,6 +1,8 @@
 // Nano's expert cache follows free VRAM. A fake reading takes 2 GiB
 // (another program) during a generation, then gives it back. The cache
-// must shrink and grow back, and the tokens must not change.
+// must shrink and grow back, and the tokens must not change. Then three
+// prompts that together outgrow the one context of KV backed at the
+// start take the rest from the expert frames.
 //   INFERNIX_TEST_MISTRAL5_FULL  a full artifact with its MTP drafter
 #include "core/vram_budget.h"
 #include "infernix/engine.h"
@@ -114,6 +116,44 @@ void run(const char* path) {
     require(high->frames > low->frames, "regrown cache counts");
     std::printf("frames %u, %u under pressure, %u after it\n", start->frames, low->frames, high->frames);
 }
+
+void grow(const char* path) {
+    EngineOptions o;
+    o.artifact_path = path;
+    o.max_context = 4096;
+    o.max_concurrency = 8;
+    o.kv_cache = KvCacheStorage::Int8Group64;
+    o.kv_capacity = KvCapacityPolicy::automatic();
+    o.expert_state_off = true;
+    o.context_cache.enabled = false;
+    Engine engine(o);
+    const auto start = engine.memory_summary().expert_cache;
+    require(start && start->kv_backed_pages == 64 && start->kv_capacity_pages > 3 * 64, "KV does not start at one context");
+    RequestOptions request;
+    request.output.raw = true;
+    request.stop.include_model_defaults = false;
+    request.execution.requested_output_tokens = 12;
+    request.execution.sampling.temperature = 0.0F;
+    const auto words = engine.tokenize_text("The keeper counts the waves and writes each number in a book. ");
+    std::vector<std::vector<TokenId>> prompts(3);
+    for (std::size_t i = 0; i < prompts.size(); ++i) {
+        while (prompts[i].size() < 1800 + i) { prompts[i].push_back(words[(prompts[i].size() * (i + 1)) % words.size()]); }
+    }
+    std::vector<std::vector<TokenId>> alone;
+    for (const auto& p : prompts) { alone.push_back(engine.generate(engine.prepare_tokens(p), request).generated_token_ids); }
+    require(engine.memory_summary().expert_cache->kv_backed_pages == 64, "one request grew the KV");
+    std::vector<GenerationHandle> handles;
+    for (const auto& p : prompts) { handles.push_back(engine.submit(engine.prepare_tokens(p), request)); }
+    for (std::size_t i = 0; i < handles.size(); ++i) {
+        require(handles[i].wait().generated_token_ids == alone[i], "tokens changed while the KV grew");
+    }
+    const auto after = engine.memory_summary().expert_cache;
+    require(after->kv_backed_pages > 64 && after->kv_backed_bytes > start->kv_backed_bytes, "the KV did not grow");
+    require(engine.generate(engine.prepare_tokens(prompts[0]), request).generated_token_ids == alone[0],
+            "tokens changed after the KV grew");
+    std::printf("KV %u of %u pages, then %u. Frames %u, then %u\n", start->kv_backed_pages, start->kv_capacity_pages,
+                after->kv_backed_pages, start->frames, after->frames);
+}
 } // namespace
 
 int main() {
@@ -124,10 +164,11 @@ int main() {
     }
     try {
         run(path);
+        grow(path);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL %s\n", e.what());
         return 1;
     }
-    std::puts("PASS the expert cache follows free VRAM");
+    std::puts("PASS the expert cache follows free VRAM and lends to the KV");
     return 0;
 }

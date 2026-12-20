@@ -314,14 +314,7 @@ public:
     // At a boundary (nothing in flight): resizes the frames to the control law's target. `idle`: no
     // request is active.
     void apply_vram_target(cudaStream_t compute, bool idle) { elastic_->apply(compute, idle); }
-    // Device memory moves between the frames and another elastic pool (the Program's KV): take()
-    // shrinks the frames by `bytes` (false: a lease holds them or the frames do not cover it), give()
-    // grows them by `bytes`; both account the other pool to the control law.
-    [[nodiscard]] bool take_frames(std::uint64_t bytes, cudaStream_t compute) { return elastic_->take(bytes, compute); }
-    void give_frames(std::uint64_t bytes, cudaStream_t compute) { elastic_->give(bytes, compute); }
-    // Frames the sizing would give the cache now beyond its current count (memory the other pool may
-    // take first).
-    [[nodiscard]] std::uint32_t spare_frames() const { return elastic_->spare(); }
+    [[nodiscard]] ElasticFrames& elastic_frames() noexcept { return *elastic_; }
     void set_maintenance_waker(std::function<void()> waker) { elastic_->set_waker(std::move(waker)); }
     // A Program-side condition the monitor thread also wakes the idle engine for (the elastic KV's idle
     // shrink); it must be cheap and thread-safe.
