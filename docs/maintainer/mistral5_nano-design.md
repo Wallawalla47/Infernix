@@ -8778,7 +8778,7 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 | N-gram copies and trees | Reuse (path rows, ≤ 3 paths, ≤ 32 nodes) |
 | Proposal head and screens | Stored in the artifact (§6.1): Q4 proposal head over the 131,072 most frequent tekken tokens and 2-bit screens of the output and proposal heads, low-bit by default (owner rule 2026-12-13); `--no-head-screens` / `--no-lm-head-draft` |
 | MTP drafting weights | Stored re-quantized, as small as drafting quality allows. Starting forms: Q8 projections and `q2_g64` experts. The pre-upload trial (projections BF16/Q8/NVFP4/Q4/Q2 × experts MXFP4/Q4/Q2; acceptance first, then end-to-end tok/s) picks the uploaded forms (§9.12) |
-| `--spec auto` | MTP (the only bundled drafter) |
+| `--spec auto` | MTP (the only bundled drafter), with history copies on the measured profile (§16.10) |
 | DFlash, DFlash2, DSpark, DSpine | No drafter for this model was found anywhere on 2026-12-17: no Hugging Face repo or release note, no mention in the card or the fork, and NVIDIA's DFlash2 training recipe lists Qwen targets only. Mistral's format reserves a DSpark slot (`params.json` `mtp.dspark`, `null` in this checkpoint); the fork builds DSpark drafters for Mistral Large 4 only. MTP is the drafter for now. If a DFlash2 or DSpark drafter is released, it loads separately as a companion through `--draft-model`, as Flash-Next's DFlash2 companion does, and `--spec auto` picks it where measured faster (O10) |
 | Reproducible route | Verification width-invariant (fixed splits, column-invariant routes), so drafted output equals plain output under Gumbel-max |
 | Envelope (playbook §3.4) | Columns per call ≤ 16 (decode, verify, `mtp-rows`), trees ≤ 8 columns on offloaded experts; lanes 1-8; prompt chunks up to 16,384; prefill groups; n-gram copies 1-15; measure pool slots only for a nonresident draft variant (§16.2) |
@@ -11443,7 +11443,7 @@ Tests taken from bugs other engines found on related Ops:
 | VRAM expert cache, frames, calibrated order | yes | as Flash-Next | Reuse runtime; MXFP4 bank kind Build | banks real tests; miss-path oracle | Real frame replacement, landings, CPU assist and calibrated starts passed (§§6.1, 9.8, 11) |
 | RAM tier, `--expert-ram-mib`, `--expert-ram-layout`, `--expert-pin-mib` | yes | 47.9 GB page-locked by default | Reuse | RAM-tier real test | Full, exclusive, limited RAM and undersized pin rejection tested (§9.8). Dynamic expert tier resizing open |
 | SSD tier, `--expert-stripe` | yes | as Flash-Next | Reuse | SSD-tier real test | Same-device stripe correctness passed on M1 and full (§9.8). Two-drive timing open |
-| CPU miss service (A16 exact, A8) | yes | AVX2/VNNI kernels; matches GPU bits on exact routes | Build | CPU oracle test; miss real test | A16 GPU and CPU bit checks passed, including forced logits (§9.8). A8 pending |
+| CPU miss service (A16 exact, A8) | yes | AVX2/VNNI kernels; matches GPU bits on exact routes | Build | CPU oracle test; miss real test | A16 GPU and CPU bit checks passed, including forced logits (§9.8). MXFP8 inputs built (§16.10) |
 | Multiplicity planner, link price | yes | as Flash-Next | Reuse | `wide_plan` style test | A16 CPU/link split used on full model (§9.8). Further calibration open |
 | `--route-trace` | yes | trace of 512/top-10 routes | Reuse | trace test | Real trace and calibrated order (§9.8). Stripe collision rejected |
 | MTP drafter expert pool | not needed while the MTP experts are VRAM-resident in `q2_g64`; used only if the sweep picks MXFP4 MTP experts | slots behind the pool | Reuse if chosen | n-pass identity at slot counts | Pending |
@@ -11492,17 +11492,17 @@ Tests taken from bugs other engines found on related Ops:
 | Feature | Applicability | Expected behaviour | Work | Check | Result |
 |---|---|---|---|---|---|
 | Lanes 1-8 | yes | as `qwen4` | Build in the new Program on Inkling 2's lanes (D2) | lanes real test | Two and eight lanes tested concurrently, outputs matched solo (§13). Wider workload coverage pending |
-| Decision lanes (`/v1/decide` priority) | yes | as `qwen4` | Reuse | `decide` | Pending |
+| Decision lanes (`/v1/decide` priority) | yes | as `qwen4` | Reuse | `decide` | Answered beside two generations through the server (§16.10) |
 | FIFO with bypass | yes | as `qwen4` | Reuse | scheduler tests | Pending |
 | Preemption + Replay | yes (GDP replay records, §9.2) | bit-identical resume | Instantiate | `preemption` | Passed, plain and drafted, INT8 and BF16 (above). Decisions, images and load open |
 | Free-cache resume | yes | as `qwen4` | Instantiate | `resume_cold` (exact model) | Resume from the cached prompt prefix passed (above). Generated state is replayed. `resume_cold` open |
-| Prefill groups | yes | as `qwen4` | Instantiate | `prefill_group` | Pending |
+| Prefill groups | yes | as `qwen4` | Instantiate | `prefill_group` | Built, every logit equal to the solo prompt's. Opt-in, short prompts waited longer (§16.10) |
 | `--prefill-chunk` | yes, default 16,384 | width-invariant on reproducible | Instantiate | call-split bit test | Full INT8 served C1 passes 128 through 4096 (§6.1). Explicit D4 wide checks in §11. Other profiles and automatic 16K open |
 | CUDA Graphs at startup | yes | every (B, T) captured | Reuse | `startup_capture` | Captured target and combined proposal/verify widths tested (§§11–12). Additional profiles open |
 | `--no-cuda-graph` | refused except with `--lossless` (the `qwen4` rule) | refusal | Reuse | refusal | Current engine allows eager controls. Eager vs graph tests passed (§§11–12). The proposed refusal remains open |
 | KV storages ×8 | yes | all eight through `KVTile` | Instantiate (group 16, NoPE, index keys) | `kv-*` | BF16, INT8, FP8 and blocked FP8 exercised (§13). Remaining codecs pending |
 | `fp8-blocked` KV (the reference row) | yes (SQ3 settled, O14) | exact reference row | Build | KV oracle | Codec oracle and Engine checks passed (§13, `0a6a13825`, `aafe0c8da`). See R1-S8 for the remaining model gap |
-| `--kv-capacity`, elastic KV | yes | as Flash-Next | Instantiate | capacity test | Automatic and explicit shared pools tested (§6.1). Elastic growth pending |
+| `--kv-capacity`, elastic KV | yes | as Flash-Next | Instantiate | capacity test | Automatic and explicit shared pools tested (§6.1). Elastic growth built (§16.10) |
 | `--max-context` to 1,048,576 | yes | native 1M | Instantiate | `long` | Pending |
 | `--plan`, `--vram-headroom-mib`, `--vram-past-budget` | yes | plan matches startup | Instantiate plan inputs (playbook §4.3) | plan vs startup | Scoring plans matched KV and workspace (§5.1). Explicit and automatic generation pools tested (§13). Budget overrides not fully verified |
 | RAM plan, `--ram-free-mib`, `--ram-resize` | yes | as Flash-Next | Instantiate | RAM plan test | Pending |
@@ -11548,10 +11548,10 @@ Tests taken from bugs other engines found on related Ops:
 | `--spec-min-p`, sampled drafts | yes | verify the actual proposal law on target ids (§12) | Instantiate | `speculative_sampling`, `specdist` and shortlist edge cases | Single-row confidence cut and rejection oracles passed. Full-target K1 specdist passed. Bounded distribution and speed trials open (§12) |
 | `mtp-rows` | yes | rows identity | Instantiate | rows identity, timing | Pending |
 | MTP trees | yes (engine has them on Qwen3.5) | greedy identity | Build | tree greedy identity | Pending |
-| N-gram copies, `--ngram-tree-nodes` | yes | as other families | Reuse | `ngram_tree` | Pending |
+| N-gram copies, `--ngram-tree-nodes` | yes | as other families | Reuse | `ngram_tree` | Built. `--spec auto` copies on its measured profile, trees opt-in (§16.10) |
 | Proposal head, 2-bit screens, `--lm-head-draft` | yes, stored in the artifact | low-bit by default | Instantiate at 3,072 | `head_screen` | Indexed Q4 explicit and automatic K1 checked (§9.12). Stored proposal screen checked through C8, sampled C1 timings in §9.9. Target gate open |
 | MTP drafting weights (Q8 projections and Q2 experts to start) | yes | the fastest end to end in the pre-upload trial; a smaller form wins within noise | Instantiate the Q8 GEMVs and Q2 expert kernels at the MTP shapes (ReLU², latent 768/4096), and the trial's other candidate kernels (NVFP4 and Q4 linear, Q4 and MXFP4 experts) | Stage 1 acceptance and Stage 2 tok/s (§9.12), equality and distribution checks (§12) | Matched K1–7, 4096 frames. Q8/Q2 emitted 0.36–2.89% fewer tokens per round than BF16/MXFP4 by depth and sampling mode. Other formats and Stage 2 open (§9.12) |
-| `--spec auto` | MTP | picks MTP | Instantiate | – | Automatic K1 in the measured INT8 profile, plain elsewhere (§6.1) |
+| `--spec auto` | MTP | picks MTP | Instantiate | – | Automatic K1 and 7-draft copies in the measured INT8 profile (§16.10), plain elsewhere (§6.1) |
 | DFlash, DFlash2, DSpark, DSpine | no drafter published (searched 2026-12-17) | refused until one is released; then a `--draft-model` companion | N/A now (input; O10) | refusal | Pending |
 | `--draft-model` companion loading | for a drafter released later | the companion path Flash-Next uses | Build when a drafter exists | companion test | – |
 
@@ -11570,7 +11570,7 @@ Tests taken from bugs other engines found on related Ops:
 | Thinking budgets, `--thinking-budget-message`, answer room, end-in-thinking | yes | as other families | Build mapping | `thinking_budget` | Short budgets applied in Engine and CLI (§5.1, §15). Remaining controls pending |
 | Reasoning-loop guard, restore/preserve thinking, tool-loop guard | yes | as other families | Instantiate | real tests | Pending |
 | Assistant prefill/continuation, role lowering | yes | as other families | Build | frontend goldens | Pending |
-| `--chat-template` override | the override is Jinja; the native encoder needs an equivalent path | override applied | Build | frontend goldens | Pending |
+| `--chat-template` override | the override is Jinja; the native encoder needs an equivalent path | override applied | Build | frontend goldens | Built (§16.10) |
 | `--claude-code-prompt` | yes | as other families | Instantiate | real test | Pending |
 | `--causal-scoring`, `infernix-perplexity` | yes | teacher-forced scoring | Instantiate | `score` | All three weight sets through Engine, short served CLI sample and KL repeat passed (§5.1). Corpus quality pending |
 | `infernix-certify` | yes | certify config row | Instantiate | certify plan | Reference and paired prefill/decode arms, Tekken masks and mixed-arm checks in §14.4. Plan built. Eight-window seeded comparison missed mean KL, all four metrics and unscored rows reported there. Full certificate pending |
@@ -12111,13 +12111,130 @@ Tests taken from bugs other engines found on related Ops:
 | Feature | Applicability | Expected behaviour | Work | Check | Result |
 |---|---|---|---|---|---|
 | Family classification (geometry/residency), catalog | yes | listed and launchable | Instantiate | launcher tests | Pending |
-| Option rules and defaults, weight-set choice, native context | yes | three weight sets offered with VRAM differences | Instantiate | launcher tests | Pending |
+| Option rules and defaults, weight-set choice, native context | yes | three weight sets offered with VRAM differences | Instantiate | launcher tests | Launcher tests and option coverage passed, bundle rebuilt (§16.10) |
 | "Will it fit?", Ablation page, adapter matching, downloads | yes | as other families | Instantiate | launcher tests | Pending |
 | Model guide, CLI/serving rows, README, performance and quality pages, deploy `.bat`, card | yes | disclosure of the load-time conversion | Phase 7 | links, `git diff --check` | Pending |
 | Engine comparison tables | yes since 2026-12-18 (§24.1): NInfer-all on a 5090; llama.cpp and Basalt as they land | matched rows only: same prompts, lengths, cache and quantization class, warm and cold apart (§24.2 item 2) | Phase 6, downloads on approval (O19) | `docs/performance` methodology | Pending |
 | Certify `Config` row, `CONFORMANCE` and `KV_REPRESENTATIVES` membership, `LOCAL.json` key | yes | as other families | Instantiate | certify plan | Plan and split-window tests passed (§14.4). Four-position CPU replay matched. Full G1 and release checks open |
 
 ---
+
+### 16.10 Features built on December 20
+
+- **Built (2026-12-20, Claude)** — the remaining features of §16 and
+  the Phase 6 plan. Windows RTX 5090, MSVC Release, CUDA 13.4.92,
+  `nano-screens-2.infernix`, served weights, INT8 KV unless stated.
+  The GPU tests compare token IDs or logits with the plain route.
+  - **Reasoning-loop guard.** `src/models/reasoning_loop` is shared with
+    the Qwen models. `stop` and `conclude` act on committed thinking.
+    Discarded drafts roll the detector back.
+  - **Images.** `src/models/media_cache` is shared with the Qwen models.
+    `--media-cache-mib`, `--media-live-mib` and
+    `--media-preprocess-threads` now apply. A key is the image's
+    content and grid. The frontend test failed twice on its own
+    set-up (a live limit below its images, and reading the bytes
+    before the worker had let go of them).
+  - **Prefix cache.** Host blocks load into spare pages while a request
+    is queued (3 blocks in `infernix_mistral5_prefix_cache_real_test`).
+    Generated endpoints and the tool-call hold run only under
+    `--fast-path free-cache-resume`, since decode rows and prompt rows
+    round differently. That path has no quality gate yet and is off.
+    `--cache-next-turn-ms` resolves to 0. At 150 a 1,124-token next
+    turn found 1,116 tokens cached and took 28 ms to its first token.
+  - **Copies.** `--ngram-draft-tokens 1-7` copies from the request's own
+    history in rounds of one request. `runtime/speculative/copy_policy.h`
+    picks the length from measured acceptance and round time. The test
+    accepted 112 of 112 drafts beside MTP and 121 of 121 alone. With
+    `--spec auto` greedy and sampled tokens equalled plain decoding's
+    (`infernix_mistral5_chain_real_test --indexed`).
+  - **Trees.** `--ngram-tree-nodes` and `--draft-tree-nodes`, 4-32
+    columns, at most three paths. Each path is a row of the same lane
+    over its recurrent state, with its own copy of the pages it writes.
+    The winner's state record moves to the first row and the round
+    commits as a chain. Sparse MQA needs no tree form this way.
+    On one and two lanes every token equalled plain
+    decoding's with trees forced: 24 MTP rounds, 4 won by a side path,
+    and 17 copy rounds, 4 won by a side path. An MTP tree waits for a
+    timed ordinary round, as its choice needs that round's cost. No MTP
+    tree runs with min-p or `sampled-mtp-drafts`.
+  - **Rows.** Each row of a round has its own draft depth, and grammar
+    rows draft. Their masks follow the proposals.
+  - **Prefill groups.** Short last prompt calls of waiting requests run
+    as one, up to 128 columns, outside dynamic ablation, lossless and A4
+    experts. Every logit of the first three tokens equals the solo
+    prompt's, with 4 and 6 prompts in a call. Four 30-token prompts
+    waited 103 ms for a first token on average against 84 ms one after
+    another, with total time unchanged (-2 and +2.5 %). Opt-in therefore,
+    as `--fast-path prefill-groups`.
+  - **Elastic memory.** `runtime/expert_offload/elastic_frames` and
+    `elastic_kv` hold the control the offloaded Qwen3.5 had, and both
+    models use them. Flash-Next keeps its own copy. Nano's frames keep
+    512 MiB free with a display, 1 GiB before. Under an outside
+    allocation the cache went from 7,296 to 6,706 frames and back to
+    7,308 with the same tokens, and the KV grew from 64 to 128 of 512
+    pages. With several lanes one full context stays backed and the rest
+    comes from the frames. The capacity promised at startup is unchanged.
+    **Not run:** the offloaded Qwen3.5's real test. Its artifact is on
+    no local drive. Inkling 2's prefix-cache and withdrawal tests passed
+    with the shared paged cache, as did the Qwen media-cache and
+    reasoning-loop tests.
+  - **MXFP8 misses on the CPU.** `mxfp8_round` gives the E4M3 codes of
+    `ops::mxfp8_activation`, checked against a search of every code over
+    96,000 values. The sums after it are the exact A16 route's. The
+    GPU's tensor cores round theirs, so a token can depend on where an
+    expert is. `--a8-activations` refuses `--reproducible` already.
+    On a four-block slice CPU-served logits were 0.00001
+    from the GPU's (mean relative L2), and the 16-bit logits 0.00679.
+    Against GPU misses decode gained 0.5-1.1 %. A repeated 512-token
+    prompt took 11 % longer to its first token, since a CPU-served miss
+    leaves no expert in a frame.
+  - **`--chat-template FILE`** renders a local Jinja template in place of
+    the native encoder, with the Hugging Face context.
+  - **Server.** One server passed `tools/smoke/serve_contract.py`, three
+    decisions answered in 0.14 s beside two generations, tool calls over
+    the three APIs and streamed, restored thinking (32 to 47 prompt
+    tokens), the tool-loop guard at its third repeat and a clean stop.
+    It ran MTP, copies, trees, a decision lane and INT8 KV together.
+  - **Tools.** `tests/test_ablate_tools.py`, `test_ablate_fixes.py`,
+    `test_launcher_option_coverage.py` and
+    `tests/convert/test_mistral5_convert.py` (its `--refresh` of a
+    changed component included) gave 70 passed and 1 skipped. Web tests
+    passed and the launcher bundle is rebuilt.
+  - **Timings.** `infernix_bench`, greedy unless stated, 384 tokens or
+    the model's end, 8K context, two or three processes an arm in
+    alternating order, two or three repetitions each. Ranges are
+    process medians against `--spec mtp --draft-tokens 1`.
+    | Copies of 7 drafts | Decode | Total time |
+    |---|---|---|
+    | rename in a file, reprinted | +50.5 to +55.3 % | -22.0 to -23.0 % |
+    | comments added, reprinted, temperature 0.7 | +73.2 to +87.7 % | -28.4 to -31.7 % |
+    | new C++ class | +2.4 to +2.7 % | -1.3 to -1.6 % |
+    | list to JSON | -1.4 to -0.1 % | +0.9 to +1.8 % |
+    | summary of a guide | -1.7 to +1.1 % | -0.3 to +1.5 % |
+    | explanation with thinking | -0.3 to +0.1 % | +0.2 to +0.5 % |
+    | essay | -1.1 to -0.7 % | +1.0 to +1.8 % |
+
+    The worst single repetition took 2.4 % longer. Copies hold 23 fewer
+    frames (7,264 against 7,287), so a short prompt sent again finds
+    fewer of its experts: the essay's 18 tokens took 28 ms to the first
+    token against 21 (worst 56 % longer), the class's 36 tokens 11 %
+    longer (worst 36 %). Prompts over 1,000 tokens: -0.7 to +1.4 %.
+    The total times above include it. `--spec auto` now
+    adds copies on its measured profile (one lane, INT8 KV, bundled Q2
+    drafter) unless `--ngram-draft-tokens` is given. Copy trees of 16
+    columns gave no more than copies alone (decode -2.7 to +0.1 %) and
+    cost 51 frames. MTP trees of 8 columns with 3 drafts gave +13 to
+    +14 % on the rename and -22 % on the essay. Both stay opt-in.
+  - **Results before the wait.** A round's token IDs, counts and faults
+    go to one pinned buffer queued before its only wait. Same work,
+    decode +0.9 to +1.8 % plain and +0.2 to +1.3 % with MTP, 15 of 18
+    paired repetitions faster.
+  - **1M context.** `--max-context 1048576` starts and replies. It holds
+    5,278 frames against 7,287, so decode was about 6 % slower and a
+    repeated 18-token prompt took 127 ms against 21. No long prompt was
+    run at that size.
+  - **Open.** An end-to-end ablation fit, a prompt near 1M tokens, and the
+    quality gate of `free-cache-resume`.
 
 ## 17. Milestones and schedule
 
