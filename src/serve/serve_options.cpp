@@ -731,7 +731,7 @@ std::string serve_usage_text(const char* argv0) {
            "                             150, 0 turns it off (Inkling 2: 0 with --lossless);\n"
            "                             Qwen3.8-Flash-Next and Qwen4-35B-A3B:\n"
            "                             default 0, refused with --reproducible and\n"
-           "                             --lossless\n"
+           "                             --lossless; Mistral 5 Nano: default 0\n"
            "  --cache-host-state fp32|fp24|bf16\n"
            "                             host tier form of snapshot recurrent state: fp24\n"
            "                             and bf16 shrink each 27B snapshot by 36 and 72 MiB\n"

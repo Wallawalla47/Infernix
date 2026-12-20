@@ -364,6 +364,12 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     }
     cache.hybrid.device_snapshot_slots = 0;
     if (!cache.hybrid.tool_call_hold || !cache.enabled) { cache.hybrid.tool_call_hold = std::chrono::milliseconds{0}; }
+    // Off until the idle pass is measured to shorten the next turn.
+    auto& quiet = cache.hybrid.next_turn_prefill_quiet;
+    if (!quiet || !cache.enabled) { quiet = std::chrono::milliseconds{0}; }
+    if (quiet->count() < 0 || *quiet > std::chrono::milliseconds{3'600'000}) {
+        throw std::invalid_argument("Mistral 5 --cache-next-turn-ms must be 0 to 3600000");
+    }
     cache.host_growth_capacity_bytes.reset();
     // A later change of working directory must not redirect shutdown saves.
     for (auto* path : {&cache.hybrid.persistent_file, &cache.ssd_directory, &o.expert_state_path,

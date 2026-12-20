@@ -240,7 +240,7 @@ const PREFIX_CACHE: FormSection = {
       kind: "number",
       flag: "--cache-next-turn-ms",
       label: "Next-turn prefill (ms)",
-      help: "After a reply, once the server has been idle this long, it prefills the conversation's next turn as its next request will render it. Any request that arrives takes over at once, and the output never changes. 0 turns it off. Default 150 (Inkling 2: 1000, 0 with the lossless route; Qwen3.8-Flash-Next and Qwen4-35B-A3B: 0, off).",
+      help: "After a reply, once the server has been idle this long, it prefills the conversation's next turn as its next request will render it. Any request that arrives takes over at once, and the output never changes. 0 turns it off. Default 150 (Inkling 2: 1000, 0 with the lossless route; Qwen3.8-Flash-Next, Qwen4-35B-A3B and Mistral 5 Nano: 0, off).",
       usage: "Leave at the default: it makes the next turn of a chat or agent start from a warm cache. Defaults: 150; Inkling 2 1000 (0 with the lossless route); Qwen3.8-Flash-Next 0, and refused with the reproducible and lossless routes.",
       placeholder: "model default",
       min: 0,
