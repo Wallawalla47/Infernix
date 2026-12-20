@@ -8,12 +8,10 @@ Only Text weights and resources are loaded; Vision and speculative components ar
 ## Mistral 5 Nano
 
 The text scoring Engine reads the Tekken tokenizer and the trunk of a
-`MistralLarge5ForCausalLM` artifact. Ordinary and reference runs use
-`served` when `--weights` is omitted. Explicit `--weights default`
-uses the checkpoint's scales for MXFP8 and converts eligible unscaled
-matrices and the head to Q8. This smaller set exceeded the IQS
-sample's quality limit.
-`--weights served` keeps the unscaled weights and head in BF16. `--weights exact`
+`MistralLarge5ForCausalLM` artifact. Ordinary runs use
+`--weights dense8`, all large dense matrices in 8 bits. `mixed8`, which
+`--reference` selects if you choose none, keeps the recurrent and expert
+in/out projections and the head in BF16. `exact`
 uses the stored BF16 matrices. The full routed MXFP4 banks and BF16
 embedding use 49.53 GB of pinned RAM plus staging and reserve. With
 limited RAM the Engine can fetch records from the artifact. An optional
@@ -31,7 +29,7 @@ K/V pair). Use `--kv-dtype bf16` for the BF16 control. The ordinary
 `fp8` codec uses other scaling and rotation. The reference uses
 MXFP8 activations for checkpoint-scaled matrices
 loaded as MXFP8. Routed expert inputs default to MXFP8. Use
-`--weights served --reference-experts bf16` with `--reference` for
+`--weights mixed8 --reference-experts bf16` with `--reference` for
 the pinned Mistral fork's SM120 arithmetic. The report includes the
 resolved `reference_experts` choice for this route.
 The report's `weights` field records the selection. The offline Engine
@@ -44,7 +42,7 @@ using the normalized readout for the last block.
 ```bash
 ./build/apps/infernix-perplexity models/mistral5-nano.infernix \
   --corpus eval/corpora/perplexity-1m/manifest.json \
-  --quick --weights served --kv-dtype bf16
+  --quick --kv-dtype bf16
 ```
 
 ## Run the fixed corpus

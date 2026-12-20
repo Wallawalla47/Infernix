@@ -54,9 +54,9 @@ this branch occupies about 62.4 GB. The verifier checks the MXFP4
 expert codes and scales and reconstructs the lossy draft payloads
 independently. The [public text route](cli.md#mistral-5-nano-text-generation)
 uses the text component. The additional components are for development.
-The Engine selects served weights unless you specify a set or choose
-lossless. Explicit `--weights default` selects the smaller experimental
-Q8 set, which exceeded the IQS sample's quality limit.
+The artifact keeps the published dense matrices. The Engine converts the
+large ones to 8 bits while loading, and `--weights mixed8` or `exact`
+keeps some or all of them in 16 bits.
 
 To try an indexed draft head on the same model, bind a
 [Tekken training ranking](../tools/freq_corpus/README.md#mistral-5-nano-assistant-text-counts)

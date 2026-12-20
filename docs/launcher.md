@@ -251,14 +251,12 @@ cannot be deleted.
 ## Configure a model
 
 For a local [Mistral 5 Nano artifact](cli.md#mistral-5-nano-text-generation),
-the launcher starts with one lane, 8,192 tokens of context, prompt reuse
+the launcher starts with one lane, 262,144 tokens of context, prompt reuse
 and INT8 KV. With bundled MTP it requests automatic drafting. The model
 can also use **FP8 blocked** for its unrotated reference KV format.
-**Mistral 5 weights** uses served by default, or exact for lossless.
-The experimental Q8 set exceeded the IQS sample's quality limit.
-On the full Nano artifact the GPU weights use about 6.70 GiB for
-served, 7.81 GiB for exact or 4.16 GiB for Q8, before the KV pool,
-workspace, drafter and expert frames. For multiple lanes, select MTP
+**Mistral 5 weights** chooses how many of the dense matrices run in 8
+bits: all large ones (Dense 8-bit, the default), attention and
+feed-forward (Mixed), or none (Exact, which lossless needs). For multiple lanes, select MTP
 explicitly to use it. Artifacts with Pixtral expose experimental image
 input under **Vision**. Automatic vision offload keeps the tower in RAM.
 

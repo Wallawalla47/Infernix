@@ -318,7 +318,7 @@ these rows to BF16 with one rounding before exact attention, one sequence
 at a time. This adds at most one context of BF16 pages to transient
 scratch. `--kv-dtype bf16` skips the codec and retains BF16 K and V.
 Plain `--lossless` always requires BF16 KV.
-Use `--reference --weights served --reference-experts bf16` for the SM120
+Use `--reference --weights mixed8 --reference-experts bf16` for the SM120
 comparison. The default expert input precision on `--reference` is MXFP8.
 For the scaled dense matrices loaded as MXFP8, the activation has 32 values
 per group, E4M3FN codes, and the least power of two that covers the peak at

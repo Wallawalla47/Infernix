@@ -3,7 +3,22 @@
 Started 2026-12-17 following the [model bring-up playbook](model-bring-up-playbook.md).
 The owner authorized implementation phase by phase (§17) and adopted O1–O16 (§19).
 
-## Implementation handover · 2026-12-19, Codex
+## Current implementation queue
+
+**December 20, 2026 · reviewed at `ff7a81f5d`.** Start with the
+[ranked implementation and test plan](#ranked-implementation-and-test-plan)
+and [§16.11](#1611-drafting-and-dflash2-december-20). The owner has deferred
+DFlash2. Leave it out of the release artifact, automatic routing and new
+optimisation trials. Its measurements remain below for reference. This
+decision does not request removal of the existing code.
+
+## Historical implementation handover · 2026-12-19, Codex
+
+**December 20 update.** Start with the [current implementation review](#current-implementation-review-after-ee5dd72fc)
+and §16.9’s dated results. They supersede the task list below wherever
+work has landed or a trial was rejected.
+The [DFlash2 comparison](#dflash2-versus-mtp-at-9ff6b97e4) records the
+earlier dispatch at `9ff6b97e4`. The current queue above takes precedence.
 
 **Start here.** The public Engine runs Nano. Full reference quality, performance
 qualification and §16 parity are still open. This snapshot supersedes the
@@ -92,19 +107,24 @@ are in `$study`, including `infernix-k3-pp*-combined-*.json` and
    exists for narrower screens. Complete draft format, depth, sampled
    distribution and acceptance trials (§§9.12, 12). Remove unused
    temporary switches after the controls, including the draft frame cap.
+   See [December 19 optimization trials](#december-19-optimization-trials)
+   for the transfer, expert, projection and sparse-attention experiments
+   against the current kernels and the updated comparator rows.
+   [December 20 follow-up](#december-20-follow-up) revises priorities after
+   the wide prompt, P12 and greedy screen changes.
+   Use the [implementation guidance](#implementation-guidance-for-the-next-performance-pass)
+   to choose the first experiment and preserve the hot path’s state boundaries.
 3. Resolve the numerical gaps in §14.4 on the original masks, inputs
    and pinned reference. Finish the 64-window quality and noise-twin
    runs, independent G1, retrieval and long-context checks. Use fresh
    outputs. Keep lossless, reference, reproducible and opt-in results
    separate. Check §13's new KV formats (`87d9de1ba`) with their own
    rollback and packed-BF16 failure tests.
-4. Finish §16 parity. Per-unit preemption and protected Replay,
-   coordinated RAM pressure, tree drafting, full vision and tool
-   checks, launcher packaging, ablation fitting and the remaining
-   release rows still need work. The pressure and tree plans are
-   not implemented by this handover. Reconcile each Pending row
-   against the nearby dated evidence before repeating work. Keep
-   commits local.
+4. Follow the [Phase 6 enablement plan](#phase-6-enablement-plan) and
+   §16 evidence. Per-unit preemption, prefix Replay and coordinated
+   RAM pressure now have implementations. Finish their workload checks,
+   tree drafting, vision and tool parity, launcher packaging, ablation
+   fitting and outstanding release rows. Keep commits local.
 
 **Historical integration status, 2026-12-18**
 
@@ -122,7 +142,7 @@ are in `$study`, including `infernix-k3-pp*-combined-*.json` and
 - **Next integration check.** [M1](#17-milestones-and-schedule) compares plain decode and scoring through the public
   Engine with R1-SB on identical inputs and weights. The reference spike alone establishes no Engine result.
   See [§16](#16-feature-parity-table-playbook-24-from-the-whole-engine) for parity and [§19](#19-owner-decisions)
-  for open decisions O17–O19. Reviews and their dispositions are in §§20, 23–25.
+  for open decisions O17–O19. Reviews and their dispositions are in §§20, 23–26.
 
 **Checkpoint and evidence**
 
@@ -8780,7 +8800,7 @@ only the large matrices (their 6.75 µs floor hides the small ones), and a reque
 | Proposal head and screens | Stored in the artifact (§6.1): Q4 proposal head over the 131,072 most frequent tekken tokens and 2-bit screens of the output and proposal heads, low-bit by default (owner rule 2026-12-13); `--no-head-screens` / `--no-lm-head-draft` |
 | MTP drafting weights | Stored re-quantized, as small as drafting quality allows. Starting forms: Q8 projections and `q2_g64` experts. The pre-upload trial (projections BF16/Q8/NVFP4/Q4/Q2 × experts MXFP4/Q4/Q2; acceptance first, then end-to-end tok/s) picks the uploaded forms (§9.12) |
 | `--spec auto` | MTP with a length for every round and history copies, on up to four lanes of the measured profile (§16.11) |
-| DFlash, DFlash2, DSpark, DSpine | No drafter for this model was found anywhere on 2026-12-17: no Hugging Face repo or release note, no mention in the card or the fork, and NVIDIA's DFlash2 training recipe lists Qwen targets only. Mistral's format reserves a DSpark slot (`params.json` `mtp.dspark`, `null` in this checkpoint); the fork builds DSpark drafters for Mistral Large 4 only. MTP is the drafter for now. If a DFlash2 or DSpark drafter is released, it loads separately as a companion through `--draft-model`, as Flash-Next's DFlash2 companion does, and `--spec auto` picks it where measured faster (O10) |
+| DFlash, DFlash2, DSpark, DSpine | DFlash2 deferred by owner (§16.11, O10). Automatic selection retains MTP on its measured profiles. The source checkpoint’s `mtp.dspark` slot is null |
 | Reproducible route | Verification width-invariant (fixed splits, column-invariant routes), so drafted output equals plain output under Gumbel-max |
 | Envelope (playbook §3.4) | Columns per call ≤ 16 (decode, verify, `mtp-rows`), trees ≤ 8 columns on offloaded experts; lanes 1-8; prompt chunks up to 16,384; prefill groups; n-gram copies 1-15; measure pool slots only for a nonresident draft variant (§16.2) |
 
@@ -11380,10 +11400,147 @@ Tests taken from bugs other engines found on related Ops:
   - "Work" is Reuse, Instantiate (this model's shapes and registrations), Build (new), or N/A with its reason.
   - "Check" names the evidence.
   - "Result" is Pending on every row until its check runs.
-- **Weight sets.** Rows apply to all three weight sets (`default`, `served`, `exact`) unless the row names one. The
-  real-test matrix runs each speed-affecting row on `default` and `exact`, and the quality rows on all three.
+- **Weight sets.** Rows apply to all three weight sets (`default`, `served`, `exact`) unless the row names one. Include
+  the ordinary `served` route alongside explicit `default` and `exact` for speed and quality wherever supported.
 - **Source.** The inventory was taken 2026-12-17 from `option_table.cpp`, `docs/cli.md`, `docs/serving.md`, the model
   guides, the launcher and the test registrations.
+
+### Phase 6 enablement plan
+
+**Status update.** This plan predates the §16.9 implementation report.
+Use the [later review](#current-implementation-review-after-ee5dd72fc)
+to distinguish built features, experimental routes and remaining work.
+
+December 20 source review of the active Nano worktree at `1d17d17b1`.
+This is the implementation order for §16. A feature can be present in the
+Engine and still need a launcher control, a model implementation or a real
+request check. Keep these outcomes separate in the Result column. The
+following work does not itself change a default.
+
+For performance-sensitive changes, apply the [decode, workspace and scheduling checks](#implementation-guidance-for-the-next-performance-pass)
+to the affected route. Keep functional enablement independent of optional acceleration.
+
+**1. Expose the controls the Engine already implements (§§16.4–5, 16.9).**
+
+- [Nano route selection](../../src/runtime/engine/mistral5_instance.cpp) accepts
+  `--no-fast-path` for selected defaults. The [option table](../../src/runtime/contract/option_table.cpp)
+  lists only Qwen for that flag. The [launcher](../../src/launcher/option_support.cpp)
+  also returns false for Nano in `takes_a16`. Include Nano in both controls,
+  preserving explicit A16 as a way to disable automatic prompt arithmetic
+  and automatic target screening. Explain that this differs from disabling
+  head screens alone. Keep incompatible activation combinations refused.
+- Check the exported server option list, Configure visibility, saved-argument
+  reload, launched argv and actual load summary together. On served INT8
+  test removing `bf16-prompt-mma` and `mxfp4-bf16-prompt` separately and
+  together. Test `screened-lm-head` with one and four lanes and with the
+  stored screen absent. Reconcile exclusion validation with actual artifact
+  selection. An exclusion must not claim to disable a path that cannot run.
+  Verify automatic, explicit A16, reproducible and no-screen runs. Update
+  CLI, serving and launcher help and generated assets with those changes.
+
+**2. Complete multi-turn reuse and memory scheduling (§§13, 16.3).**
+
+- [Program](../../src/models/mistral5/program/program.h) reports zero queued
+  prefetch room and returns no prefetch. [Admission](../../src/models/mistral5/program/prefix.cpp)
+  already promotes SSD candidates on demand and holds queued snapshots.
+  Implement the [shared scheduler hooks](../../src/runtime/engine/context_cache/hybrid_resource_manager.h)
+  for useful host KV blocks ahead of admission, following
+  [Qwen4’s spare-page policy](../../src/models/qwen4/program/prefix/prefix_program.cpp).
+  Start with backed blocks and spare pages. Never take a protected Replay
+  permit, a demand transfer slot or the last good copy. Publish on transfer
+  completion. Test queue reordering, cancellation, page pressure and an SSD
+  promotion in flight. Record prefetched, consumed and discarded bytes,
+  hit TTFT, competing decode p95 and peak pages against demand-only reuse.
+- Separate prompt taps from generated endpoints. Nano captures taps and
+  boundaries before prompt completion and replays generated state. Its
+  continuation-hold hook is empty. Implement exact committed endpoint
+  capture and short continuation protection where useful. Include GDP,
+  convolution, window state, KV/index tails, draft carry and effective
+  adapter identity. Reject any tentative suffix. Compare direct reuse
+  with [idle next-turn prefill](../../src/runtime/engine/next_turn_prefill.inl)
+  on chat, tool results and decisions. Check the deepest actually reusable
+  frontier, including aligned and partial pages, interrupted idle work,
+  an edited reply and cold Replay. Measure saved tokens and held bytes.
+  Keep the existing queue holds and exact host-state policy.
+- Resolve `--cache-next-turn-ms` explicitly. Nano leaves an unset interval
+  unresolved. Both [serving](../../src/serve/generation_service.cpp) and
+  [EngineCore](../../src/runtime/engine/engine_core.h) treat it as zero.
+  Test off versus 150 ms on eligible text turns, including an immediate
+  request that must interrupt warming. Keep zero explicit in help and
+  effective options until the warmer demonstrably reduces next-turn TTFT
+  without changing output or delaying foreground traffic. Check that the
+  idle pass creates a usable snapshot even when no ladder tap would fire.
+- Automatic KV sizing currently chooses a pool at startup. Per-unit
+  reservations and RAM tier resizing do not grow that pool. For multiple
+  lanes, plan reversible growth into idle expert frames and return unused
+  capacity after pressure falls. Preserve graph addresses, pinned pages,
+  minimum context, explicit capacity and outstanding frame loans. Exercise
+  a burst above one context, admission failure, pause/resume and shrinking
+  after the burst. Compare preemptions, recovered tokens, expert misses
+  and decode latency with the fixed pool. Keep the existing policy if
+  lending cannot preserve those invariants or the workload loses overall.
+
+**3. Finish frontend and serving features (§§15, 16.4, 16.7).**
+
+- [OutputSession](../../src/models/mistral5/frontend/output_session.cpp)
+  rejects reasoning-loop actions other than off. Implement opt-in `stop`
+  and `conclude` on committed thinking tokens. Use Nano’s existing closing
+  tokens and answer-room accounting. Roll back detector state on discarded
+  drafts and preserve it across Replay. Check token budgets, streaming
+  splits, EOS, cancellation and constrained answers with and without MTP.
+  Expose the option through serving and the launcher when both actions work.
+  The server’s tool-loop guard is separate. Exercise repeated tool turns,
+  tolerant recovery and declared parameter names through all three APIs.
+  Preserve Tekken’s rendering of supplied reasoning. Check restored history
+  directly instead of enabling Qwen’s template-specific preserve switch.
+- [Image preparation](../../src/models/mistral5/frontend/frontend.cpp) processes
+  each image in order. The option table excludes Nano from `--media-cache-mib`,
+  `--media-live-mib` and `--media-preprocess-threads`. Add bounded shared
+  preprocessing and cache accounting for Nano’s own pixel and grid semantics.
+  Key by media content and processing configuration. Charge held cache hits
+  to the live budget, release on cancellation and preserve part order under
+  parallel completion. Test repeated and changed images, duplicate parts,
+  disabled cache, a live-budget refusal and concurrent requests. Compare
+  pixels, token spans, prefix keys and output with uncached processing.
+  Report preprocessing time, cache hits and peak host bytes. Expose the
+  three controls together once enforced. Keep acquisition in product/serve.
+
+**4. Extend scheduling and speculation (§§12, 16.3, 16.6).**
+
+- Implement the [grouped final prefill trial](#4-share-the-final-prompt-pass-across-ready-text-lanes).
+  Use the common FIFO, bounded bypass and decision permits. Test reserved
+  decision lanes during long prompts, Replay and prefix transfer. Check
+  admission order and time to first decision under pressure before enabling.
+- [Decode](../../src/models/mistral5/program/lanes.cpp) already verifies
+  chains across lanes. One grammar mask or a row with fewer than two tokens
+  remaining can set the entire batch’s draft count to zero. First support
+  per-row draft extents within one compact target batch, including zero,
+  with equal-width chains as control. Then trial grammar-aware verification
+  with reversible per-position grammar state. Keep the exact target mask,
+  penalties, log probabilities and RNG positions. Test mixed greedy,
+  sampled, tool, one-token and cancelled rows, zero/partial/full acceptance,
+  and solo equivalence. Track fallback reasons and time per emitted token.
+  Keep ordinary decode for unqualified combinations.
+- Add request-local n-gram matching first, then MTP and n-gram tree
+  verification on the same branch-state machinery. The normalizer rejects
+  nonzero MTP tree nodes and n-gram drafts today. Wire tree paths, node
+  budgets, minimum match, planning and launcher options only with executable
+  support. Verify branch-local GDP, convolution, KV, index and draft state,
+  sibling isolation and rollback against serial execution. Compare K0,
+  fixed chains and trees on repetitive code, tool JSON and prose. Calibrate
+  automatic depth by supported profile including no-draft fallback. Keep
+  sampled proposals opt-in until distribution and timing gates pass.
+  Request-local copies do not require a Qwen4 PLE volume.
+
+**Release checks and exclusions.** For each row record the artifact,
+effective settings, plan versus actual allocation, public Engine result
+and remaining exceptions. Use §14 for numerical acceptance and the
+December 19 paired methodology for speed decisions. Preserve lossless
+bits and request invariance on reproducible runs. Verify changed API
+behavior with schema and streaming tests. Leave unsupported companion
+drafters, loop adapters, NVFP4 CSF, YaRN, video and Qwen-specific snapshot
+codecs out of Nano defaults. Keep `--max-context auto` subject to the
+offloaded-model contract. Do not infer a new default from option presence.
 
 ### 16.1 Artifacts, conversion, stored resources
 
@@ -11448,7 +11605,7 @@ Tests taken from bugs other engines found on related Ops:
 | Multiplicity planner, link price | yes | as Flash-Next | Reuse | `wide_plan` style test | A16 CPU/link split used on full model (§9.8). Further calibration open |
 | `--route-trace` | yes | trace of 512/top-10 routes | Reuse | trace test | Real trace and calibrated order (§9.8). Stripe collision rejected |
 | MTP drafter expert pool | not needed while the MTP experts are VRAM-resident in `q2_g64`; used only if the sweep picks MXFP4 MTP experts | slots behind the pool | Reuse if chosen | n-pass identity at slot counts | Pending |
-| `--expert-tail-skip` | yes (approximate) | refused with `--reproducible` and `--lossless` | Instantiate | real test; refusal | Pending |
+| `--expert-tail-skip` | yes (approximate) | refused with `--reproducible` and `--lossless` | Instantiate | real test and refusals | Explicit decode rank wired for CPU-assisted misses. Keep opt-in pending §14 quality and whole-request evidence |
 | `--expert-csf` | NVFP4 scale compression only | refused | N/A as defined (a UE8M0 analogue is a later candidate) | refusal | Refused for MXFP4 (§9.8) |
 
 ### 16.3 Execution, memory, scheduling
@@ -11498,19 +11655,19 @@ Tests taken from bugs other engines found on related Ops:
 | Preemption + Replay | yes (GDP replay records, §9.2) | bit-identical resume | Instantiate | `preemption` | Passed, plain and drafted, INT8 and BF16 (above). Decisions, images and load open |
 | Free-cache resume | yes | as `qwen4` | Instantiate | `resume_cold` (exact model) | Resume from the cached prompt prefix passed (above). Generated state is replayed. `resume_cold` open |
 | Prefill groups | yes | as `qwen4` | Instantiate | `prefill_group` | Built, every logit equal to the solo prompt's. Opt-in, short prompts waited longer (§16.10) |
-| `--prefill-chunk` | yes, default 16,384 | width-invariant on reproducible | Instantiate | call-split bit test | Full INT8 served C1 passes 128 through 4096 (§6.1). Explicit D4 wide checks in §11. Other profiles and automatic 16K open |
+| `--prefill-chunk` | automatic up to 16,384 for eligible single-lane INT8 | width-invariant on reproducible | Instantiate | call-split bit test | Full INT8 served C1 passes 128 through 4096 (§6.1). Wide trials in §§9.12, 11. Verify smaller automatic choices and loan fallback under pressure |
 | CUDA Graphs at startup | yes | every (B, T) captured | Reuse | `startup_capture` | Captured target and combined proposal/verify widths tested (§§11–12). Additional profiles open |
-| `--no-cuda-graph` | refused except with `--lossless` (the `qwen4` rule) | refusal | Reuse | refusal | Current engine allows eager controls. Eager vs graph tests passed (§§11–12). The proposed refusal remains open |
+| `--no-cuda-graph` | yes | retain eager execution | Reuse | compare eager and captured calls | Eager vs graph tests passed (§§11–12). Keep this supported control |
 | KV storages ×8 | yes | all eight through `KVTile` | Instantiate (group 16, NoPE, index keys) | `kv-*` | BF16, INT8, FP8 and blocked FP8 exercised (§13). Remaining codecs pending |
 | `fp8-blocked` KV (the reference row) | yes (SQ3 settled, O14) | exact reference row | Build | KV oracle | Codec oracle and Engine checks passed (§13, `0a6a13825`, `aafe0c8da`). See R1-S8 for the remaining model gap |
 | `--kv-capacity`, elastic KV | yes | as Flash-Next | Instantiate | capacity test | Automatic and explicit shared pools tested (§6.1). Elastic growth built (§16.10) |
 | `--max-context` to 1,048,576 | yes | native 1M | Instantiate | `long` | Starts and replies at 1M, no long prompt run (§16.10) |
 | `--plan`, `--vram-headroom-mib`, `--vram-past-budget` | yes | plan matches startup | Instantiate plan inputs (playbook §4.3) | plan vs startup | Scoring plans matched KV and workspace (§5.1). Explicit and automatic generation pools tested (§13). Budget overrides not fully verified |
-| RAM plan, `--ram-free-mib`, `--ram-resize` | yes | as Flash-Next | Instantiate | RAM plan test | Pending |
-| Prefix cache: device/host/SSD tiers, persistence, taps, holds, next-turn | yes | as `qwen4`, keyed by effective execution identity (§13) | Reuse; StateImage geometry and identity key Build | `prefix_cache`, `fork_route`; A→A restore, A→B refusal, refresh/rebuild refusal, boundary resume, cold fallback | Host and SSD reuse and persistence exercised (§13). Device snapshots and holds still open |
+| RAM plan, `--ram-free-mib`, `--ram-resize` | yes | coordinate prefix and expert tiers | Instantiate | RAM plan test | Pressure maintenance wired for the prefix cache and SSD expert tier. Verify floor, shrink and regrowth under active load |
+| Prefix cache: device/host/SSD tiers, persistence, taps, holds, next-turn | yes | effective execution identity (§13) | Reuse and build | `prefix_cache`, `fork_route`, identity, boundary and cold fallback | Host and SSD reuse and persistence exercised (§13). Queue holds wired. Queued prefetch, generated endpoints and continuation protection open. Check idle warming separately |
 | `--host-context-mib`, `--ssd-context-*` | yes | as `qwen4` | Reuse | prefix tests | Host budget and SSD tests in §13. Further pressure tests pending |
 | `--cache-host-state`, `--device-snapshot-slots`, `--cache-tool-hold-secs` | Qwen3.5-only today | refused (the new Program follows Inkling 2's prefix cache, D2) | N/A | refusal | Snapshot slots refused. Tool hold built under `free-cache-resume` (§16.10) |
-| `--embedding-host` | always on for offloaded experts | – | Reuse | – | Pending |
+| `--embedding-host` | automatic | host placement | Reuse | plan versus load | Nano forces host placement during normalization. No additional toggle needed |
 | EngineHost model shelf | yes, keyed by weight set | as other families | Instantiate | `engine_host` | Full and partial-tier handovers, scoring, generation, precision changes and release passed (§5.1). Concurrent starts and multimodal handovers open |
 
 ### 16.4 Vision
@@ -11519,7 +11676,7 @@ Tests taken from bugs other engines found on related Ops:
 |---|---|---|---|---|---|
 | `--vision` images | yes | matches R1's tower outputs | Build tower | vision golden | Experimental image prefill through public route. R1 projector drift unresolved (§9.10) |
 | `--vision-offload auto/on/off` | yes | encode window lent by the expert cache | Reuse | `vision_lend` | Tower placement and expert-frame loans tested (§9.10). Numerical gate still open |
-| `--vision-max-merged`, media caches | yes | as Flash-Next | Reuse | `media_reask` | Pending |
+| `--vision-max-merged`, media caches | yes | preserve grid and ordering | Build | `media_reask` | Per-image limit implemented up to 3,025 cells. Bounded cache, live bytes and preprocessing controls remain open |
 | Video input | the model is image-only | refused | N/A (architecture) | refusal | Refused in the frontend |
 
 ### 16.5 Numerical routes and precision options
@@ -11535,9 +11692,9 @@ Tests taken from bugs other engines found on related Ops:
 | `--a8-activations` | yes (the checkpoint specifies A8) | 8-bit routes | Build per §9.0 | `a8`; KLD | Opt-in MXFP8 on checkpoint-scaled projections and routed experts, GPU misses. Faster long prefill, slower decode and higher mean KL on the screen (§§9.0, 14.4). No default promotion |
 | `--expert-a4-activations` | if the MXFP4 wrapper passes ptxas | W4A4 prompt experts | Build | KLD; real test | Explicit prompt path built. Op and eager/captured full-model checks passed (§9.8). Approximate, quality and timing trials open |
 | `--q8-weights` (Inkling's opt-in) | superseded by `--weights` | refused with a message naming `--weights` | N/A | refusal | Refused by option matrix (§14.1) |
-| `--fast-path` / `--no-fast-path` | yes | registry rows at hidden 3,072 | Instantiate | `fast_paths` CPU test | Explicit target screen and sampled MTP candidates (§§9.9, 12). Exclusions and automatic qualification still open |
+| `--fast-path` / `--no-fast-path` | yes | configuration-specific selection | Instantiate | `fast_paths` CPU test | Prompt defaults and eligible greedy screen support Engine exclusions. Launcher exposure and artifact checks remain open |
 | `--logits-dtype` | yes | as other families | Instantiate | real test | FP32 and BF16 including exact head ties and drafted generation tested (§14.1) |
-| `--no-head-screens` | yes | as other families | Instantiate | `head_screen` | Disables the proposal copy. Verified planned bytes, confidence-cut bypass and sampled output IDs (§9.9). Target candidate open |
+| `--no-head-screens` | yes | disable target and proposal screens | Instantiate | `head_screen` | Proposal checks in §9.9. Single-lane target default and sampled fallback in §9.12. Verify both allocations and dispatch in the launcher |
 | `--rope-yarn-factor` | NoPE | refused | N/A (architecture) | refusal | Refused at startup |
 
 ### 16.6 Speculation
@@ -11547,14 +11704,14 @@ Tests taken from bugs other engines found on related Ops:
 | MTP chains, calibrated lengths | yes | drafted output equals plain output under Gumbel-max | Instantiate | `mtp` | Plain token and finish equivalence across sampled and greedy cases (§12). Wider qualification pending |
 | `--draft-tokens auto` | yes, 1-7 measured | calibrated | Instantiate | timing | Built for MTP and DFlash2, up to three and seven drafts a round (§16.11) |
 | `--spec-min-p`, sampled drafts | yes | verify the actual proposal law on target ids (§12) | Instantiate | `speculative_sampling`, `specdist` and shortlist edge cases | Single-row confidence cut and rejection oracles passed. Full-target K1 specdist passed. Bounded distribution and speed trials open (§12) |
-| `mtp-rows` | yes | rows identity | Instantiate | rows identity, timing | Pending |
+| Multi-row MTP | yes | rows identity | Instantiate | rows identity, timing | Native batched chains exercised through C8 (§12). Mixed eligibility and per-row lengths remain open. No separate named switch required for existing chains |
 | MTP trees | yes (engine has them on Qwen3.5) | greedy identity | Build | tree greedy identity | Pending |
 | N-gram copies, `--ngram-tree-nodes` | yes | as other families | Reuse | `ngram_tree` | Built. `--spec auto` copies on its measured profile, trees opt-in (§16.10) |
-| Proposal head, 2-bit screens, `--lm-head-draft` | yes, stored in the artifact | low-bit by default | Instantiate at 3,072 | `head_screen` | Indexed Q4 explicit and automatic K1 checked (§9.12). Stored proposal screen checked through C8, sampled C1 timings in §9.9. Target gate open |
+| Proposal head, 2-bit screens, `--lm-head-draft` | yes, stored in the artifact | indexed automatically for the calibrated profile | Instantiate at 3,072 | `head_screen` | Indexed Q4 explicit and automatic K1 checked (§9.12). Stored proposal screen checked through C8, sampled C1 timings in §9.9. Target default limited to §9.12 eligibility |
 | MTP drafting weights (Q8 projections and Q2 experts to start) | yes | the fastest end to end in the pre-upload trial; a smaller form wins within noise | Instantiate the Q8 GEMVs and Q2 expert kernels at the MTP shapes (ReLU², latent 768/4096), and the trial's other candidate kernels (NVFP4 and Q4 linear, Q4 and MXFP4 experts) | Stage 1 acceptance and Stage 2 tok/s (§9.12), equality and distribution checks (§12) | Matched K1–7, 4096 frames. Q8/Q2 emitted 0.36–2.89% fewer tokens per round than BF16/MXFP4 by depth and sampling mode. Other formats and Stage 2 open (§9.12) |
 | `--spec auto` | MTP | picks MTP | Instantiate | – | Automatic lengths and 7-draft copies on up to four lanes of the measured INT8 profile (§16.11), plain elsewhere (§6.1) |
-| DFlash, DFlash2, DSpark, DSpine | no drafter published (searched 2026-12-17) | refused until one is released; then a `--draft-model` companion | N/A now (input; O10) | refusal | Pending |
-| `--draft-model` companion loading | for a drafter released later | the companion path Flash-Next uses | Build when a drafter exists | companion test | – |
+| DFlash2 | TensorFold Nano checkpoint | Deferred | Experimental implementation retained | [Historical review](#dflash2-implementation-review) | Chain and prefix tests reported in §16.11. Exclude from release and active qualification per O10 |
+| `--draft-model` companion loading | External drafter | Refused for Nano | N/A per O10 | refusal | DFlash2 uses the artifact component. DFlash, DSpark and DSpine remain separate unsupported backends here |
 
 ### 16.7 Frontend, serving, tools
 
@@ -11565,11 +11722,11 @@ Tests taken from bugs other engines found on related Ops:
 | Tekken tokenizer (`TokenizerPipeline::Tekken`, `token_bytes` authoritative) | yes | identical ids to mistral-common | Built 2026-12-17 | `infernix_mistral5_tokenizer_golden_real_test`: golden 3,554 and sweep 345,556 strings, every token decode, specials, bytes, EOS (§15) | **Passed** (0 differences) |
 | v15 chat encoding | yes | identical to mistral-common | Build | goldens per message shape; the frontend exit gate (§15): tool ids (no mapping: v15 renders none), parallel/reversed results, custom call, stored vs stateless replay, split chunks, decide and schedule sequences | Encoder, tool ids and parallel/reversed results built (goldens); the rest pending |
 | Tool calls (all `tool_choice` forms, parallel, strict, custom, deferred, `tool_constraints`) | yes | Mistral `[TOOL_CALLS]` format | Build Mistral parser | `tools` | Parser, session and policies built 2026-12-18 (§15); custom tools and the Engine-level `tools` test pending |
-| `--tolerant-tool-calls`, `--tool-parameter-names declared` | yes (Mistral form) | recoveries per the reference parser | Build | parser fixtures | Pending |
+| `--tolerant-tool-calls`, `--tool-parameter-names declared` | yes (Mistral form) | recoveries per the reference parser | Build | parser fixtures | Parser recovery and declared-name constraints implemented. Verify streamed and non-streamed protocol behavior |
 | Constrained decoding (GBNF, JSON, schema, regex, choice) | yes | over the tekken vocabulary | Reuse | `grammar`, `constraint` | Frontend route built 2026-12-18 (mask walks, §15); Engine and loopback choice passed (§5.1, §15). Other Engine grammar forms pending |
 | `reasoning_effort` mapping | yes | low/high/max; none and thinking off refused (SQ8, owner 2026-12-18) | Build | goldens | Built 2026-12-18 (encoder goldens; frontend test: each effort's ids at its mapped setting) |
 | Thinking budgets, `--thinking-budget-message`, answer room, end-in-thinking | yes | as other families | Build mapping | `thinking_budget` | Short budgets applied in Engine and CLI (§5.1, §15). Remaining controls pending |
-| Reasoning-loop guard, restore/preserve thinking, tool-loop guard | yes | as other families | Instantiate | real tests | Pending |
+| Reasoning-loop guard, restored thinking, tool-loop guard | yes | Tekken history semantics | Instantiate | real tests | Reasoning-loop actions currently refused. Verify restored history and the shared serving tool guard separately |
 | Assistant prefill/continuation, role lowering | yes | as other families | Build | frontend goldens | Built, encoding goldens passed |
 | `--chat-template` override | the override is Jinja; the native encoder needs an equivalent path | override applied | Build | frontend goldens | Built (§16.10) |
 | `--claude-code-prompt` | yes | as other families | Instantiate | real test | Shared serving code, no Nano-specific test |
@@ -12368,6 +12525,65 @@ Tests taken from bugs other engines found on related Ops:
   - **Checks.** The Op against an FP64 oracle and plain sampling, the MTP chain
     (indexed head) and DFlash2 chain real tests.
 
+### 16.12 The ranked plan's trials and the weight sets, December 20
+
+- **Names.** The sets are now `dense8` (every large dense matrix Q8 at load, the
+  default), `mixed8` (attention and feed-forward Q8) and `exact`. Earlier
+  records say `default`, `served` and `exact`.
+- **Built (2026-12-20, Claude)** — the [ranked plan](#ranked-implementation-and-test-plan),
+  each part behind a temporary switch first. Windows RTX 5090 on PCIe Gen5
+  x8, CUDA 13.4.92, MSVC Release, `nano-screens-2.infernix`, `mixed8`, INT8 KV, 8K
+  context, `--spec auto`, 384 tokens, four repeats. Decode tok/s on the thinking
+  prompt at temperature 1, each row added to those above it, baseline
+  242.
+
+  | Kept | tok/s | Change |
+  | --- | ---: | ---: |
+  | Proposal screen kernel rewritten for one column | 243.8 | +0.8 % |
+  | Expert loads wait until the next proposal is launched | 243.8 | 0.0 % |
+  | MTP history as graphs | 245.1 | +0.5 % |
+  | Results written to pinned memory by one kernel | 246.0 | +0.4 % |
+  | Sampled draws with min-p take the 2-bit head screen | 266.5 | +8.3 % |
+  | The drafter's experts run beside its dense path | 269.8 | +1.2 % |
+
+  The first and fourth rows have two runs, the others one, and the baseline's two
+  runs differ by 1.0 %: only the sampled screen stands clear of that. Fused
+  residual norms, a late settle of the previous round, shared verification staging
+  (32 more expert frames) and a plain stage stream changed decode by -0.2 to +0.5 %.
+  They were kept although those runs do not show a gain.
+- **Rejected.** Half the background copy budget, a shorter L2 warming and
+  a high-priority expert stream gave -1.1, 0.0 and -2.4 %. Confidence models on 1,715
+  recorded rounds gained 0.0 to 0.4 % in replay and were not built. Verifying every
+  draft lost. Sharing prompt expert weights across more rows was estimated only: its
+  kernel is 13 % of a 16K prompt, and its weights are already read from L2.
+  Copies over PCIe are active for 1.60 of that prompt's 1.90 traced seconds.
+- **All sets, all features.** Drafting, the screened heads, overlapped staging,
+  L2 warming, 16K chunks and the prompt paths now run on the three
+  sets. `exact` packs its large matrices into lossless 12-bit BF16 at load.
+  Before and after on the thinking and code prompts: `mixed8` 241.7 → 274.0 and
+  336.2 → 375.5 tok/s, `exact` 174.6 → 218.5 and 173.9 → 304.7, `dense8` 247.6 →
+  303.0 and 334.6 → 403.1.
+- **`dense8` against `mixed8`.** Greedy thinking +13.0 %, summary +14.2 %, JSON
+  +4.1 %, 4K prompt 4.9 % sooner, 16K 0.3 %. It has 454 more expert frames. The GDP
+  input needed the `q8-dual-int8` kernel: without it 16K prompts were 5.5 % slower.
+  Mean KL against the exact model over 28,626 positions .0354 against .0313 (`exact`
+  .0296), without the chat window .00233, .00206 and .00186, flips 3.48, 3.03 and
+  2.91 %. On the four llama.cpp histories KL .0203 and 498 of 512 top-1,
+  `mixed8` .0222 and 496, llama.cpp .0094 and 497 batched, .0133 and 499 single.
+- **A context of 262,144 tokens** takes 492 expert frames: decode -1.5 % on
+  thinking and -2.5 % on code, two pairs each. The launcher starts Nano with it.
+- **1,039,413 tokens.** All five codes found, with BF16 KV and plain decode (first
+  token after 11 minutes, 128.5 tok/s) and with INT8 KV and drafting (6 min 51 s,
+  193.3 tok/s). One run each.
+- **Defects found and fixed.** The wide prompt's workspace plan left out
+  `q8-dual-int8` on the GDP input, so `dense8` prompts past 4K failed. The prefix cache
+  gave other logits on `dense8`, because two Q8 latent shapes and a GDP shape had kernels
+  whose sums depend on the width. The screened head read uninitialised
+  memory for a column without one finite logit. None was in a release.
+- **Other models on the merged build**, against main `47f03175e`, two pairs each, identical
+  tokens: Flash-Next 249.9 → 250.3 tok/s, Qwen4-35B 1,234 → 1,242, Muse Glimmer 619.8 →
+  620.3.
+
 ## 17. Milestones and schedule
 
 These are working days on a shared GPU, calibrated on Inkling 2 (a new family) and the 35B, not on the playbook §9.5
@@ -12386,7 +12602,7 @@ now settled: the reference spike passed (R1, no R2), and the coupling review cho
 | 3 | Census final, literal grep list, plan inputs (§4.3) | 0.5 day (beside 1-2) |
 | 4 | Ops at target in workstreams. **WS1** GDP (§9.1-9.3). **WS2** indexer + sparse MQA (§9.5-9.6). **WS3** MXFP4 experts (§9.8). **WS4** dense, router, latent, ReLU², head, load codec (§9.7, §9.9, §6.3). **WS5** wide residual (§9.4). **WS6** frontend (§15). **WS7** vision (§9.10). **WS8** converter, reference tooling. WS3 is the critical path | 4-6 days |
 | 5 | The `mistral5` Program (D2 option (c): Inkling 2's structure plus the shared residency engine) and integration through the public Engine: first scored tokens against R1 (milestone M1), then routes, plan, state and recovery, first whole-model profiles | 5-8 days |
-| 6 | Parity rows (§16), speculation shapes, fast-path qualification, whole-model gate (playbook §7.3), and the **pre-upload MTP format trial** (§9.12: about ten `--rebuild-component mtp=` conversions and ~3 GPU hours in one window) | 3.5-4.5 days |
+| 6 | [Enablement plan](#phase-6-enablement-plan) and remaining §16 checks, speculation shapes, fast-path qualification, whole-model gate (playbook §7.3), and the **pre-upload MTP format trial** (§9.12: about ten `--rebuild-component mtp=` conversions and ~3 GPU hours in one window) | Original estimate 3.5-4.5 days, not re-estimated for the December 20 work |
 | 7 | Quality runs, docs, card, deploy `.bat`, publication on approval. The uploaded artifact carries the trial's MTP forms; it is not produced before the trial ends | 1-2 days |
 | **Total** | release-ready with full parity | **~15-23 working days (low confidence)**, then a speed tail as on every family |
 
@@ -12441,7 +12657,7 @@ measurement then picks the value.
 | O7 | Quality headline | `--lossless` (stored BF16 computed exactly) first, with `--reference --weights served` (Mistral's serving numerics) beside it in every table. R1 checks the BF16-expert variants. The Blackwell expert step requires an independent oracle (§14.4) | – |
 | O8 | GPU priority | This work batches its GPU windows and gives way to the Qwen4 work and to peers' timed runs (the standing rule of 2026-12-04) | – |
 | O9 | Preview re-publication | The artifact is refreshed in place (`--refresh`), and the refresh is disclosed | – |
-| O10 | DFlash2 drafter | None exists (searched 2026-12-17). MTP only for now; a drafter released later loads separately through `--draft-model`. Training one is out of scope | – |
+| O10 | DFlash2 drafter | The December 20 experiment used a bundled TensorFold component (§16.11). The owner subsequently deferred DFlash2. Omit it from publication and further optimisation work for now | Deferred |
 | O11 | Embedding in Q8 (−0.8 GB RAM) | Stays BF16 unless the measured KLD is negligible | measurement |
 | O12 | Vision tower precision | BF16, bit-exact, offloaded to pinned RAM | – |
 | O13 | AGENTS.md's loader line | Amended to allow exact, recipe-declared load-time forms. The edit lands with the implementation, together with `tensor-formats.md` §8.3 and `engine-architecture.md` §1.1 | – |
@@ -12574,7 +12790,7 @@ This is a source review, not a new benchmark or certification run. It supersedes
 |---|---|
 | **NInfer-all** | [Exact Nano implementation and published artifact](https://github.com/iamwavecut/ninfer-all/blob/8c6106bb0d9ae8120a1aba95e21dcc16fb6b6b2c/docs/mistral5.md). One-GPU CUDA engine with text, images, host/disk/device experts, prefix checkpoints and MTP. Tools are explicitly unavailable. Its dense BF16 arithmetic and E4M3-rounded cache stored in BF16 differ from Infernix's proposed default. |
 | **llama.cpp** | [Merged Nano and Flash port, PR #35028](https://github.com/ggml-org/llama.cpp/pull/35028), [runtime](https://github.com/ggml-org/llama.cpp/blob/80ca635e13fe0baadbb82861e5937b0400ce7ba2/src/models/nemochonk.cpp) and [GGUF converter](https://github.com/ggml-org/llama.cpp/blob/80ca635e13fe0baadbb82861e5937b0400ce7ba2/conversion/nemochonk.py). PR verification covers Nano on Metal (including tool cases, vision and reported 128K plain / 64K MTP retrieval); its CUDA test column is **Flash**, not Nano. The runtime loads a separate draft GGUF. [Community Nano GGUF files exist](https://huggingface.co/AtomicChat/NemoChonk-Nano-95B-A7B-Preview-GGUF/tree/33135485d074dfb14ae97e65f0c42b35b320fa89); their existence does not establish checkpoint fidelity. |
-| **Basalt** | [Exact-model draft PR #3023](https://github.com/jesdga95/basalt/pull/3023), not present on [checked main](https://github.com/jesdga95/basalt/tree/b41b186fd95e1e08201f1944f14c16c50042b9e3). [Pinned draft guide](https://github.com/jesdga95/basalt/blob/d2028fcb863f09a668ece90dad193a2fd0f1f2c4/docs/models/mistral5.md) and [float reference source](https://github.com/jesdga95/basalt/blob/d2028fcb863f09a668ece90dad193a2fd0f1f2c4/tools/mistral5_reference.py). Author reports 5090 text/tools, MTP and 256K FP8/INT8 KV; vision parity and reference-quality suite were still pending in the PR. Do not use the draft's license summary in place of the official weights license. |
+| **Basalt** | **Released in v0.9.0 (see §26).** Earlier snapshot: [Exact-model draft PR #3023](https://github.com/jesdga95/basalt/pull/3023), not present on [checked main](https://github.com/jesdga95/basalt/tree/b41b186fd95e1e08201f1944f14c16c50042b9e3). [Pinned draft guide](https://github.com/jesdga95/basalt/blob/d2028fcb863f09a668ece90dad193a2fd0f1f2c4/docs/models/mistral5.md) and [float reference source](https://github.com/jesdga95/basalt/blob/d2028fcb863f09a668ece90dad193a2fd0f1f2c4/tools/mistral5_reference.py). Author reports 5090 text/tools, MTP and 256K FP8/INT8 KV; vision parity and reference-quality suite were still pending in the PR. Do not use the draft's license summary in place of the official weights license. |
 | **Strata** | [Upstream scope issue #10114](https://github.com/Niko1221/Strata/issues/10114); no exact port found in the [checked upstream tree](https://github.com/Niko1221/Strata/tree/4f07a6b1821ddb9f367ed113d68341d7761b1ceb). The issue links to a [real, unofficial fork port](https://github.com/RubenTorney/Strata/blob/54342299a8a30ce4f92e44adfce8388af33545b3/docs/NEMOCHONK.md) with safetensors/GGUF loading, GDP, DSA, native MXFP4 and MTP. Author reports runs on one and two 3090s, and partial first-five-block FP32 parity (relative error about 0.37–0.39%); an SM120 fatbin is not a 5090 run. |
 | **Original NInfer** | No exact Nano graph or converter found in the checked [master](https://github.com/Neroued/ninfer/tree/06013e643f84b02ed73b3b01a21ff26dfb3aa224) or [dev](https://github.com/Neroued/ninfer/tree/dc60e8e94c3562386389b3ded024223e7000ffd1) source trees. Dev's [GDN ops](https://github.com/Neroued/ninfer/tree/dc60e8e94c3562386389b3ded024223e7000ffd1/src/ops/linear_attention/gated_delta_net) and [shared offload schedule](https://github.com/Neroued/ninfer/blob/dc60e8e94c3562386389b3ded024223e7000ffd1/src/models/common/moe/offload/schedule.cpp#L74-L142) are adjacent prior art, not evidence for Nano GDP/DSA semantics or performance. |
 
@@ -12646,3 +12862,1322 @@ Reviewed the live design and the Phase 1 worktree through commit 9788dff03. The 
 | 4 Route-attested in-graph benchmark | Adopted for every Phase 4 decision | §10, §9.7 |
 | 5 Shard top-K | Adopted as a candidate against the screen | §9.5 |
 | 6 MTP payload check | Done in `445b67a6d`: each drafting matrix decodes from its own rows against its own source (Q8 within 2 %, Q2 within 75 %; another matrix's values give ~1.4), and a swapped-expert fixture fails. Still open: per-format digests and the recipe/encoder version for each trial build, and streaming the MXFP4 bank check by record | §6.2, §9.12 |
+
+---
+
+## 26. Basalt v0.9.0 review (2026-12-18)
+
+[Tagged source](https://github.com/jesdga95/basalt/tree/e013a79b3a598630784c716f058a0db1185e9f2e) supersedes the draft-only
+availability finding in §24.1. The review ran Basalt's converter, v15 dialect, tool-call and vision-serving
+Python suites (32 tests and 28 subtests passed). It ran no CUDA, real-checkpoint inference or performance
+benchmarks. The trials below extend §§24–25 without changing O1–O16 or the independent R1-SB oracle.
+
+### 26.1 Reference controls
+
+- **Import (§§3, 6, 9.12).** Keep a byte-exact E2M1/UE8M0 control for both routed banks, including MTP,
+  before deriving D11's smaller draft forms. Compare codes and scales by expert and projection against the
+  checkpoint. Exercise the gateless up → clamped ReLU² → down path with saturation inputs and a router
+  fixture where score bias changes the winners. Normalize the unbiased sigmoids of those winners per §3.
+  In the §24.2 precision trial record each tensor's source, scale origin and cast count. Round directly from
+  released BF16 to MXFP8 once and measure against stored weights. Exact expert import alone cannot qualify
+  the dense profile as lossless. [Conversion](https://github.com/jesdga95/basalt/blob/e013a79b3a598630784c716f058a0db1185e9f2e/tools/convert/checkpoint_mistral5.py)
+- **SDSA (§§9.5, 13).** Give the selector a fixed byte budget covering scores, candidates and merge buffers.
+  Tile queries to fit even as the prefill span grows. At 2,047/2,048/2,049 eligible keys, tie scores across
+  shard boundaries and permute mixed-length lanes with disjoint physical pages. Resolve K/V and index keys
+  from each row's owner. Check lower-position tie wins and ascending logical position for reduction against
+  a serial selection, including after suffix rejection. Repeat for FP8 and INT8 independently, reporting
+  retrieval, latency and peak scratch at 100K, 250K and 1M. [Selector](https://github.com/jesdga95/basalt/blob/e013a79b3a598630784c716f058a0db1185e9f2e/src/models/mistral5/kernels/sdsa.cu#L238-L386)
+  · [Batch](https://github.com/jesdga95/basalt/blob/e013a79b3a598630784c716f058a0db1185e9f2e/src/models/mistral5/session_batch.cpp#L70-L90)
+- **DeltaProduct (§§12–13).** Trial promotion of the tentative GDP and convolution end state only when the
+  whole verified window commits. Otherwise fold just the kept records from the committed state, retaining
+  the original at zero. Compare promotion and partial replay with the §25.1 serial oracle for every kept
+  length before and after checkpoint restore. Split a prefill between hidden row i and token i+1 and verify
+  the MTP history pair is written exactly once, only when both are valid. Require exact same-route rollback
+  and use §14 tolerances for different prefill/decode reduction orders. [Settlement](https://github.com/jesdga95/basalt/blob/e013a79b3a598630784c716f058a0db1185e9f2e/src/models/mistral5/session.cpp#L377-L434)
+  · [Chunk boundary](https://github.com/jesdga95/basalt/blob/e013a79b3a598630784c716f058a0db1185e9f2e/src/models/mistral5/session_prompt.cpp#L14-L49)
+
+### 26.2 Windows trials on the 5090
+
+- **Prefill (§§7, 11).** The [tagged dispatch](https://github.com/jesdga95/basalt/blob/e013a79b3a598630784c716f058a0db1185e9f2e/src/models/mistral5/session_prompt.cpp#L55-L85)
+  caps prefill at 16,384 rows and takes the chunked path above 320 rows with off-card experts. The
+  [guide](https://github.com/jesdga95/basalt/blob/e013a79b3a598630784c716f058a0db1185e9f2e/docs/models/mistral5.md) gives 2,048 and 32. Sweep both boundaries on Windows with
+  resident and off-card placement separately. Keep D10's early routed work overlapped with the mixer
+  as the decode control. For wide spans compare grouped expert delivery with two alternating staging
+  buffers and two-layer lookahead. [Overlap](https://github.com/jesdga95/basalt/blob/e013a79b3a598630784c716f058a0db1185e9f2e/src/models/mistral5/session_forward.cpp#L309-L366)
+  · [Cache lending](https://github.com/jesdga95/basalt/blob/e013a79b3a598630784c716f058a0db1185e9f2e/src/models/mistral5/prompt.cpp#L170-L287)
+- **Admission (§§7, 13, 25.1).** Recompute missing expert bytes after each proposed frame loan. Losing
+  residency can enlarge both staging buffers. Use one sizing routine for planning and allocation, bound
+  retries and shrink the span or decline admission if the revised peak exceeds device, Windows commit or
+  pinned-memory limits. Charge that peak in the physical 1M test separately from logical context support.
+  After success, cancellation, pin failure and image processing, drain producers before returning borrowed
+  frames and verify the decode budget and outstanding reservations return to baseline.
+- **Native MTP (§9.12).** Trial a [2-bit proposal head](https://github.com/jesdga95/basalt/blob/e013a79b3a598630784c716f058a0db1185e9f2e/src/models/mistral5/session_mtp.cpp)
+  separately from the existing screens and from [skipping host-only draft experts](https://github.com/jesdga95/basalt/blob/e013a79b3a598630784c716f058a0db1185e9f2e/src/models/mistral5/session_forward.cpp#L269-L289).
+  Keep both approximations out of target verification. At fixed placement compare depths 1–3 with plain
+  decode on chat, tools and prose. Require verified greedy parity, the §14 sampling checks and improved
+  time per emitted token including rejection and replay. Report acceptance and a separate placement run
+  with draft memory released.
+- **Frontend (§15).** Split the [Tekken v15](https://github.com/jesdga95/basalt/blob/e013a79b3a598630784c716f058a0db1185e9f2e/serve/models/mistral5.py) golden streams inside
+  reasoning and tool delimiters. Compare token IDs, streamed events and replay for adjacent same-role
+  turns, retained reasoning and multiple calls. Include one- and two-image turns with exact placeholder
+  and patch-grid order across replay. [Vision](https://github.com/jesdga95/basalt/blob/e013a79b3a598630784c716f058a0db1185e9f2e/src/models/mistral5/session_prompt.cpp#L96-L180)
+
+## December 19 optimization trials
+
+Proposals against the Nano design worktree at `05db0412e` on Windows, CUDA 13, RTX 5090.
+The order below reflects the evidence for spending engineering time. No new Nano speedup
+has been measured. Keep the existing §14 quality failures open and the §19 decisions intact.
+
+### What changed since the December 18 review
+
+The [Basalt v0.10.0 release](https://github.com/jesdga95/basalt/releases/tag/v0.10.0)
+predates the [main snapshot reviewed here](https://github.com/jesdga95/basalt/compare/v0.10.0...897090bc6)
+by 67 commits, including the expert changes below. The §16.9 local timings still belong to
+`6e8f36f1d`. [NInfer dev](https://github.com/Neroued/ninfer/tree/dc60e8e94c3562386389b3ded024223e7000ffd1)
+has Qwen4 work tuned for GB10. Use its data movement ideas and measure the SM120 schedules here.
+
+[NInfer-all’s Nano table](https://github.com/iamwavecut/ninfer-all/blob/ed265aaf2/docs/mistral5.md#measurements)
+updates §24.1 for release 2026-12-19.10. Reported only, one greedy document request,
+128 generated tokens, 65,536 context, MXFP4 with 12-bit dense matrices, RTX 5090 at 575 W.
+
+| Expert tier | Prompt tokens | First token (s) | Prompt tok/s | Plain decode tok/s | Two drafts tok/s |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| RAM | 4,096 | 0.53 | 7,770 | 175.0 | 225.9 |
+| RAM | 64,000 | 5.6 | 11,400 | 169.7 | 214.5 |
+| Disk | 4,096 | 0.96 | 4,280 | 127.2 | unreported |
+| Disk | 64,000 | 5.6 | 11,400 | 131.0 | unreported |
+
+Use these lengths for O19. The RAM and disk prompt rates converge at 64K while decode
+still differs. Measure both phases through the transition back to decode. The table cannot
+isolate the cause or establish a ratio against Infernix’s served weights and K3.
+
+### 1. Stage each missing expert once across a group of prompt tiles
+
+The earlier §16.9 K3 4K trace has 905 ms of H2D without other recorded GPU activity.
+That predates later staging changes. First count repeated misses on the current path.
+[NInfer-all widened offloaded chunks](https://github.com/iamwavecut/ninfer-all/commit/0d64a7ee2)
+to 8K inside spans up to 64K and reports chunk-dependent rounding. Separate the two
+effects in §§11 and 24.2 with three controls on the same 16K prompt.
+
+| Schedule | Question |
+| --- | --- |
+| Four independent 4K chunks | How many record bytes cross the link repeatedly? |
+| One layer at a time, four 4K tiles sharing deliveries | What does reuse buy at fixed arithmetic width? |
+| Same layer span, two 8K tiles, then one 16K tile | How much does changing the compute schedule add or cost? |
+
+After each tile’s router runs, retain its original row and route-slot indices. Group the
+misses by bank and expert across tiles. Stream bounded batches of distinct records through
+the existing staging buffers, finish all consumers before reuse, and merge in original
+slot order. Keep GDP and causal cache writes in sequence order. Compare the sum of each
+tile’s distinct missing bytes with the bytes in their union at frozen residency. Their
+difference bounds avoidable repeat traffic. Skip span expansion if the difference is small.
+Count mapped reads separately from copies. Then restore normal cache maintenance and charge
+residuals, route tables, displaced frames, refill time and the first 128 decode tokens.
+Use the §25.1 cancellation and pressure fences. Extend to 64K only after the 16K trial
+wins including setup, with a 4K control and a competing decode lane.
+
+### 2. Skip empty work in the final expert tile
+
+Basalt changed [tail handling](https://github.com/jesdga95/basalt/commit/2b2ca7c7722e6e42b784c092f7238dd72202953b),
+[task order](https://github.com/jesdga95/basalt/commit/83d8e68adccef74f71554d96ac8703ff04949968)
+and [block size](https://github.com/jesdga95/basalt/commit/f3bd41b2fa0702c9cab088e3d6e87682eed94f94).
+Nano’s [A16 kernel](../../src/ops/offloaded_sparse_moe/cuda/mxfp4_a16_mma.cuh) already
+returns on empty slices and skips dead groups on its wide-exponent path. The other path
+clamps input indices and still multiplies every eight-column group before masking stores.
+Count those dead groups separately for up and down. On the final iteration only, dispatch
+the live group count uniformly within the warp. Preserve the full-tile loop, exponent
+handling, exact accumulators and output order. Test task ordering separately by grouping
+output row blocks for one expert slice versus traversing slices for one row block.
+
+Keep §9.8’s 1/2/4 groups at 4K/8K/16K as controls. Extra groups previously cost
+1.20–2.87% TTFT at 4K in the paired MMA trial. Basalt’s 96-token block uses different
+operands. Check counts 0, 1 and either side of 8, 16, 24 and 32 including exact multiples,
+skewed real routes, both exponent paths and both resident and staged records. Require
+exact oracle results. Check register spills, code size and whole-prompt TTFT before
+retaining extra specializations.
+
+### 3. Bound background copies across banks during decode
+
+[NInfer-all caps cache copies per call](https://github.com/iamwavecut/ninfer-all/commit/0cb05d2968b140f6e8cb0551286c2878a5d0182a).
+Its separate 5090 serving trial (RAM, 256 generated tokens, no drafts) reports 169.6–169.8
+to 173.4 tok/s after 4K and 168.1 to 169.1 after 64K moving from eight records to 4 MiB
+with at least one record. Disk decode stayed within its observed spread.
+Nano’s [settle_experts](../../src/models/mistral5/program/experts.cpp) supplies a decode
+budget of one per bank. Several banks can still issue together. In
+[ExpertResidency](../../src/runtime/expert_offload/expert_residency.cpp), trial a shared
+byte allowance for **new speculative copies** after adopting completed landings. Never
+throttle demand delivery or charge already staged records twice. Debit actual record bytes
+before issuing evictions, rotate the first eligible bank and carry enough credit for a
+whole record. Keep prefill and other models on their current policy.
+
+Replay the same live route masks with current, zero-background and 4/8 MiB per-round
+budgets. Check where the cap binds, per-bank starvation, hits, wasted copies and exposed
+waits. Validate promising settings live on RAM and SSD separately, K0/K1/K3, first turn,
+warm continuation and abrupt topic change. Reject a lower transfer count that increases
+time per emitted token or p95 stalls. Check cancellation, partial acceptance and frame
+return under pressure. A copied record must remain invisible until its event completes.
+
+For **SSD first-token latency**, test delivery granularity independently of promotion.
+[NInfer-all reduced each pinned half from 64 to 8 MiB](https://github.com/iamwavecut/ninfer-all/commit/272dc543a)
+and reports 5090 Nano TTFT of 1.0 s from 1.3–1.8 s at 4K and 6.3 s from 6.7 s at 64K.
+Trace read completion to first usable record here. If a ready record waits for unrelated
+reads, release complete records in smaller batches while holding outstanding read depth
+and total staging capacity fixed. Compare current batching with 8 and 16 MiB targets
+rounded to whole records. Track first usable byte range, SSD throughput, copy count,
+pinned memory and cold/warm TTFT before considering a smaller allocation.
+
+### 4. Specialize the projection work that survives screening
+
+The [35B rejection record](qwen4_35b_a3b-design.md#21-rejected-alternatives) found P12
+faster for the 9,856 × 2,048 parent at 1–4 columns, level at 5–7 and slower at 8 and
+on wider packed tiles. Add 3, 5, 7 and 9 to §9.9’s real-weight sweep around those
+boundaries. Weight each shape’s time by actual call counts separately for plain decode,
+verification and multi-lane traffic. Charge the resident packed size against expert
+frames. Keep one reduction order across cold, resumed and differently batched requests.
+
+[NInfer dev’s Q4 projection](https://github.com/Neroued/ninfer/commit/532b73aa3)
+selects candidates at the end of each block. In [Nano’s chain](../../src/models/mistral5/program/chain.cpp)
+the screened path already selects directly. Only if unscreened indexed drafting matters
+in the profile, fuse its 131,072 × 3,072 projection with a local winner reduction and
+merge winners on device. Hold the vocabulary fixed to isolate this from §9.12’s narrower
+screens. Preserve logit rounding, tie order and token remapping. Exclude confidence and
+multi-candidate calls that need more than the winner. Compare proposal IDs, acceptance,
+temporary bytes and emitted tok/s against both unfused and default screened drafting.
+
+### 5. Measure sparse KV reuse before building a shared loader
+
+[NInfer dev pipelines 64-key tiles across four or eight queries](https://github.com/Neroued/ninfer/commit/2c1db3b31ad1e2ba3babee599ea3c002fdf8758b).
+Nano selects individual top-2,048 keys. At 16K and 64K, record the sum of selected
+rows, distinct physical rows and actual cache lines touched by 2/4/8 adjacent queries
+of one sequence. Include index construction cost and partially occupied tiles. If
+overlap survives at cache-line granularity, trial a shared gather then double buffering
+as separate changes against the current per-query path including `243a4e1ee` for INT8.
+Reuse loads only. Keep each query’s membership, causal boundary, scales and reduction
+order. Verify disjoint, identical and partially overlapping selections across page
+boundaries and Replay. The 35B 512-thread QSA trial spilled registers. Compare against
+a smaller block and record spills, occupancy, DRAM bytes and attention plus gather time.
+Drop the variant if packing and synchronization consume the saved reads.
+
+### Acceptance for these trials
+
+Reuse §16.9’s saved IDs, paired forward/reverse process order, one warmup and three
+measured runs per process. Report both medians and the worst paired change per workload.
+Hold weights, KV, depth, prompt IDs and initial placement fixed within a pair, then repeat
+with actual planner capacity where memory changes. Separate served and opt-in MMA results.
+Keep a dispatch only where the public Engine benefit repeats in both orders and the
+affected latency and memory budgets hold. Check changed Ops against §14’s independent
+oracles, exact transforms and state against their exact references, and reproducible
+output across scheduling, prefix and pressure variations. Any arithmetic change needs
+its own qualification. Preserve lossless bits throughout.
+
+## December 20 follow-up
+
+Source review at `1d17d17b1`, including the working copy’s two-layer prompt
+prefetch experiment. These are proposed trials. Keep the December 19 evidence
+and acceptance rules, but use the current Engine as control. In particular,
+§§9–11 now record P12 GDP inputs and head, tensor-core prompts, up to 16K
+automatic chunks on one lane, borrowed prompt rows, 16 CPU workers and a
+single-lane greedy screen under its eligibility rules. Yesterday’s exact A16
+tail proposal applies only where that kernel actually runs. Record the
+selected kernels and graph bounds before comparing results.
+
+**Source changes.** [Basalt main](https://github.com/jesdga95/basalt/compare/897090bc6...3ee62adcd)
+advanced 24 commits since the previous snapshot. The release remains v0.10.0.
+The two Basalt PRs below were open at review. [NInfer dev](https://github.com/Neroued/ninfer/tree/dc60e8e94c3562386389b3ded024223e7000ffd1)
+had the same tip. Its earlier RTX 5090 indexer work is relevant here.
+[NInfer-all master](https://github.com/iamwavecut/ninfer-all/compare/ed265aaf2...06df21e77)
+advanced 37 commits, including grouped prompts, streamed expert prefetch and
+filtered drafting in other families. No peer timings below are local results.
+
+### 1. Capture the one-shard sparse decode case
+
+[NInfer’s 5090 indexer](https://github.com/Neroued/ninfer/commit/e4671ba37)
+plans by context bucket. Nano’s [graph selection](../../src/models/mistral5/program/graphs.cpp)
+distinguishes only ≤2,048 from the configured maximum for each batch and
+verification width. The [sparse mixer](../../src/models/mistral5/execution/sparse_mqa.cpp)
+uses the captured bound. The [selector](../../src/ops/qsa/qsa_index_select_fp8.cu)
+launches one block per 8,192-key shard per query and merges if there is more
+than one shard. With a 32K cap and 4K visible keys, the captured grid has four
+blocks per query plus a merge. Invisible shards can exit early, so grid size
+alone does not predict latency.
+
+For contexts above 8,192, first add an 8,192 bound for single-lane plain
+decode and the common full verification width. Between 2,049 and 8,192
+visible keys the existing one-shard kernel writes final IDs directly.
+Select by the maximum visible end **including verification columns**.
+Keep full capacity, page tables and the maximum workspace envelope. Use the
+same capture list for graph lookup, startup counts and memory allowance.
+Leave other widths on their current graphs until measured.
+
+Compare current graphs, the extra bound and eager execution at fixed 32K
+and 128K caps. Exercise 2,048 and 8,192 ±1, 4K, 16K, mixed-length lanes,
+partial K3 acceptance and prefix resume across both boundaries. Check ordered
+IDs including ties, cache writes, logits and state. Measure merge launches,
+index time, first-use cost, startup time, graph bytes, frames and emitted
+tok/s. Reject if lost frames erase the gain. Never extrapolate a 4K win to
+long histories or multiply every graph variant by default.
+
+### 2. Choose the CPU and PCIe split from the actual miss widths
+
+The December 20 trial in §9.12 of 30% versus automatic 20% won only 23/40 repeats
+and hurt code in both initial orders. [CPU calibration](../../src/models/mistral5/program/cpu_assist.cpp)
+measures experts/s and columns/s but derives the initial share from experts/s
+and bandwidth. The [device planner](../../src/ops/offloaded_sparse_moe/cuda/moe_layer.cu)
+already ranks misses by width. Its share determines how many remain on the
+link. A record costs the same bytes for one or several routed columns, while
+CPU work depends on both. This is the overlap problem studied in
+[Adaptive Expert Assignment](https://arxiv.org/abs/2610.23006).
+
+Start offline with K0/K1/K3 layer traces. For each feasible cut in the
+existing narrowest-first ordering, estimate time to the merge as the larger
+of CPU service plus publication and exposed transfer plus GPU work. Fit
+fixed costs and per-width service from measured batches at the actual worker
+count, including simultaneous mixer work. Keep SSD-only jobs mandatory on
+CPU, respect job and staging limits and leave explicit shares alone. Compare
+with the current integer rounding at small miss counts. If held-out traces
+show little recoverable wait, stop. Otherwise use the existing device width
+counts and a small startup-calibrated cost table, without a host round trip.
+
+Hold out whole prompts from calibration. Report CPU-late and GPU-late waits,
+planning overhead, p95 inter-token time and wall time on conversation, code,
+structured output, Chinese and prose with cold and warm caches. Verify each
+placement against the A16 oracle and unchanged merge order. Keep the current
+policy where changes in placement could change reproducible results.
+
+### 3. Make prompt prefetch earn its staging space
+
+[NInfer-all’s grouped Flash-Next experiment](https://github.com/iamwavecut/ninfer-all/commit/3604c0add)
+combined grouping and prefetch. On a 4090 with 9,600 MiB held elsewhere,
+4,150-token prefill rose from 2,840 to 4,679 tok/s while decode fell from
+179.6 to 147.7. At 63,180 tokens both improved. These were single runs.
+[Basalt PR 3529](https://github.com/jesdga95/basalt/pull/3529) checks minimum
+staging feasibility before displacing useful resident experts.
+
+Nano’s working `copy_ahead` ranks nonresident records by cache score for
+each bank and reserves two sets of slots. Before increasing lookahead, record
+which prefetched records arrived before demand, arrived late or went unused.
+Separate demand bytes avoided from bytes merely issued earlier. Compare off,
+the fixed slot count and a smaller per-bank list that stops when the expected
+copy time exceeds measured overlap slack. Derive slack and score cutoffs on
+separate traces. At equal scores retain deterministic expert order. Do not
+wait for an unused prediction on the demand path.
+
+Check the full loan including tables, rows and staging before evicting any
+frames. Try fewer slots, then zero, before shrinking a usable prompt chunk.
+Cross prefetch on/off with grouping on/off at the same compute width. Measure
+4K, 16K, 64K and a short final tile under free and constrained VRAM. Report
+TTFT, useful and wasted bytes, displaced frames and the next 128 tokens.
+Inject loan refusal and cancellation with transfers outstanding. Verify no
+stale publication, duplicate demand delivery or early slot reuse.
+
+### 4. Share the final prompt pass across ready text lanes
+
+This is the pending §16 prefill-group row. It targets concurrent short
+requests that cannot benefit from a 16K single-lane chunk. [NInfer-all](https://github.com/iamwavecut/ninfer-all/commit/455693768)
+keeps each request’s draft inputs separate inside a shared pass.
+[Infernix Qwen4](../../src/models/qwen4/program/prefill_group.cpp) already
+groups final prefill units and accounts for their expert rounds separately.
+
+Start with two already admitted text lanes, each with at least two remaining
+prompt rows, fitting the existing static arena. Never wait to form a pair.
+Reuse the Engine’s group scheduling and permits. Preserve each lane’s page
+map, GDP recurrence, predecessor, final logits and draft history. Combine
+only independent projections and expert jobs, carrying lane and local row
+through the scatter. Keep per-lane publication and cache accounting in
+original order. Exclude image, branch and incompatible adapter cases initially.
+
+Compare separate calls with paired 128+128, 128+2,048 and two partial
+prefix hits. Include disjoint and overlapping expert routes. Measure first
+and last TTFT, aggregate rate, staged records and an existing decode lane’s
+p95 gap. Check solo versus grouped state and next-token distributions, a
+cancelled sibling and a paused group. Require exact request invariance on
+reproducible routes. Do not promote on aggregate throughput alone.
+
+### 5. Reduce work after the greedy target screen
+
+[Basalt PR 3508](https://github.com/jesdga95/basalt/pull/3508) uses column
+masks to rescore a row only where selected. Nano already screens the head.
+Its K3 head time in §9.12 fell from 690 to 203 µs, but the extra 216 MiB cost
+68 frames and structured/code TTFT rose 7–9%. Sampled requests use the full
+head. Keep the current greedy eligibility and single-lane default.
+
+In [the packed rescore](../../src/ops/screened_head/screened_head.cu),
+`embedding` expands the full column count times the rescore cap before
+[the BF16 kernel](../../src/ops/screened_head/screened_head_bf16.cu) skips
+unused tiles. First measure live counts, duplicate token IDs across K3
+columns, expansion time and launch gaps. If expansion dominates, gather
+only live P12 rows into the same fixed scratch, sharing duplicates with
+per-column membership masks only when reuse pays for compaction. Preserve
+each column’s untouched proxy logits, exact listed-row reduction, BF16
+rounding and tie order. If launch gaps dominate, separately capture the
+eligible head sequence after the trunk, keyed by actual column count.
+Keep [eligibility checks](../../src/models/mistral5/program/generation.cpp)
+outside replay. Neither change recovers the resident screen’s 216 MiB.
+
+Compare empty padding, partial and full lists, identical and disjoint lists,
+and alternating greedy, sampled and constrained calls. Require identical
+logits to the current screened route, verify listed rows against the dense
+oracle and include graph storage and end-to-end K0/K3 timing.
+
+**Defer another shared-noise drafting trial.** [NInfer-all’s filtered draws](https://github.com/iamwavecut/ninfer-all/commit/bdad3e12d)
+apply request cuts to short candidate lists in other families. Nano already
+rejected untruncated coupling in §12 (`7b691390c`). First replay recorded
+proposal and target scores with identical position and token keys, applying
+the actual top-k, top-p and min-p cuts independently. Count accepted prefixes
+only until first divergence. Reopen only if the estimated saved verification
+time exceeds filtering cost across held-out temperatures. Preserve target
+sampling and keep this distinct from sparse rejection sampling.
+
+## Implementation guidance for the next performance pass
+
+December 20, based on the Nano worktree at `1d17d17b1` with local work in
+progress. The examples below are implementation proposals. Check the live
+dispatch before coding, especially projection routes and prompt prefetch.
+Use one change at a time against the same build settings, then retest the
+winning combination with normal memory planning. Do not make separate
+experimental modes permanent user options.
+
+### Pick the first change from the exposed cost
+
+Start with existing §16.9 inputs and the current served INT8 route. Record
+the resolved depth, screen eligibility, actual chunk, graph bound, CPU
+workers and expert frames. A configured limit alone does not identify what
+ran. Use K0 and the automatically selected chain as the everyday controls,
+then explicit K3 to expose verification costs. Compare greedy and sampled
+requests separately because they can take different heads.
+
+| If the trace shows… | First experiment | Stop or redirect when… |
+| --- | --- | --- |
+| A gap after GPU sampling before the next round | Queue the small result copies before the existing wait | The gap is in publication, constraints or expert settlement instead |
+| Repeated short uploads before graph launch | Combine the fixed decode inputs below | Submission is already hidden behind device work |
+| Index merges at 2,049–8,192 visible keys | [One-shard graph](#1-capture-the-one-shard-sparse-decode-case) tried and removed (§16.9) | Reopen only with evidence of newly exposed merge cost |
+| Prompt time dominated by exposed expert reads | Vary distinct records transferred and overlap separately | More prefetch increases contention or leaves fewer useful decode frames |
+| Large unpack scratch limits the useful prompt span | Try output-row slabs for GDP | Another simultaneous allocation sets the peak or the smaller GEMMs lose more than the memory saves |
+
+On overlapping streams measure the interval from the last common dependency
+to the consuming merge. For example, if CPU results arrive 12 µs after the
+mixer and both start together, shortening only the mixer cannot move that
+merge earlier while CPU time stays fixed. Record **which producer finished
+last** by layer, miss count and verification width. Check whether the change
+also moved the other producer’s finish time through memory contention.
+Avoid per-layer host waits for timing. Use a diagnostic trace for attribution
+and uninstrumented runs for the decision.
+
+### Move small transfers off the serial decode path
+
+1. **Result first.** [Plain sampling](../../src/models/mistral5/program/generation.cpp)
+   currently calls `sync()` then copies token IDs and fault words separately.
+   [Chain verification](../../src/models/mistral5/program/chain.cpp) queues
+   IDs, licensed lengths, faults and optional packed-KV failures before
+   waiting. First try Program-owned pinned destinations and stream-ordered
+   copies before the existing completion check on the plain path. Compare
+   with separate pinned copies on the chain path. Only add a device packing
+   step if transfer submission still costs more than the packing launch.
+   Prefer contiguous output regions written directly by the producers when
+   their lifetimes permit it. Copy just the active extent. Keep full logit
+   observations on the routes that request them.
+2. **Inputs second.** [Qwen4’s commit gate](../../src/models/qwen4/program/commit_gate.cpp)
+   groups inputs for SM reads. Nano’s [Core upload](../../src/core/device.cu)
+   already stages uncaptured inputs and reads the caller’s pinned source on
+   graph replay. Trial one aligned, bounded input region for token IDs,
+   physical lane selectors, append slots, absolute positions and the sampler
+   values known at submission. Bind device views at fixed offsets. Keep
+   masks, newly added page-table entries and late confidence cuts separate.
+   Preserve the existing single-row position shortcut when it wins. Do not
+   send a maximum-context table or all eight lanes for one active request.
+3. **Prove reuse.** A captured source address must outlive the graph. A
+   staging slot is reusable after its last device read, a result slot after
+   the host has consumed it. Use one slot where the existing wait proves
+   both conditions. Add another only for demonstrated overlap. Drain on
+   abort or capture failure before returning storage. Retain expert status
+   checks, route download ordering and the existing pending-batch boundary.
+   Exercise back-to-back rounds with changing lane order, shrinking widths,
+   a cancelled row, a fault in a rejected suffix and immediate lane reuse.
+   Compare launch count, host submit time and first-to-last token wall time.
+
+### Reduce wide GDP scratch without changing the dot product
+
+The [projection helper](../../src/models/mistral5/execution/projection.h)
+decodes an entire P12 matrix for calls above 48 columns or the A16-only
+policy. For the §9.12 GDP input, 18,432 × 3,072 × 2 bytes is **108 MiB**
+per unpacked matrix. The scratch is reused across layers. Do not multiply
+that peak by 32. The earlier direct packed sweep lost at wide widths.
+
+- First inspect the peak live allocations in [Program planning](../../src/models/mistral5/program/score.cpp)
+  and the actual prompt loan. Estimate the frames recovered from the change
+  in the **aligned peak**, including linear scratch and any output staging.
+  Skip this work if neither the selected chunk nor useful residency moves
+  and unpack time is already hidden.
+- Compare the full decode with 4,608-row and 9,216-row slabs (27 and 54 MiB
+  each). Split output rows only. Decode each slab once for all prompt
+  columns, retain the full K reduction and use the original P12 row metadata
+  and escape offsets. Write into the corresponding rows of every output
+  column with the full parent stride. A contiguous tensor view of a middle
+  slab is generally wrong for multiple columns. If the Op needs a scatter,
+  price the traffic and temporary explicitly. Apply bias, adapter updates
+  and casts exactly once at their existing boundaries.
+- Start single-buffered. Two 54 MiB buffers consume the original 108 MiB
+  before padding. Only pipeline unpack of slab *i+1* with GEMM *i* if a
+  trace shows useful overlap and the second buffer survives the capacity
+  check. Assign buffers to the Program and wait for the last consumer before
+  refill. Use the same route and slab geometry for sizing and execution.
+- Test 47/48/49 columns, actual prompt widths and a partial last chunk.
+  Check decoded BF16 words including escapes, the projection against its
+  independent oracle and output bits against the existing order-preserving
+  route. Include a resumed prompt. Report extra launches, peak bytes,
+  frames, TTFT and subsequent decode. Keep narrow packed decode independent.
+
+### Keep mixed-width verification cheap and transactional
+
+For [per-row drafting](#phase-6-enablement-plan), first use a rectangular
+batch with explicit valid lengths as the correctness control. For lane *i*
+let `wᵢ` include its correction or bonus position. The fraction of unused
+columns is `1 − sum(wᵢ) / (B × max(wᵢ))`. Widths 4, 4, 1, 1 waste 6 of
+16 columns. This is a work count, not a predicted speedup. Measure the cost
+of those columns before adding a compact layout. Compare against the
+current whole-batch plain fallback as well as uniform K3.
+
+- Keep one decode batch. If compaction pays, compute row offsets once and
+  carry the inverse map to physical lane, logical position and within-row
+  index. Keep contiguous row order for the verifier. Use a cheap uniform
+  case when all widths match. Avoid a graph per length tuple. Inactive
+  columns must never claim a page, write a live state slot, contribute an
+  expert observation or advance a sampler or grammar.
+- Keep **offered**, **licensed** and **committed** lengths distinct.
+  [Commit](../../src/models/mistral5/program/lanes.cpp) validates every
+  decision before publishing any row. A terminal stop may shorten a licensed
+  prefix. Cancelled and failed rows commit zero. Derive recurrent folds,
+  published history, penalty counts and the expert live mask from the
+  committed prefix, retaining the pending-token convention. Preserve a
+  landed expert needed by a kept column even if a rejected one also used it.
+  [ExpertResidency](../../src/runtime/expert_offload/expert_residency.cpp)
+  already handles this distinction. Do not replace its ordered route log
+  with aggregate counts before commit.
+- Test a page crossing at 63/64, the sparse transition at 2,048/2,049,
+  partial acceptance, a one-token budget, stop inside a verified prefix
+  and one cancelled sibling. After each case continue the request and
+  compare the next logits and state with serial execution. Check that
+  draft attempts and accepted-position counters use actual per-row lengths.
+
+### Decide on useful work, including the cost of memory
+
+For a fixed output workload, divide total measured decode interval by
+total emitted decode tokens, excluding the first token from both. Include
+rejected drafts, replay, stalls and fallback rounds in elapsed time. For
+concurrency use one common wall interval for throughput and report per-lane
+latency separately. Keep early stops and changed output lengths visible.
+For a prefill/decode tradeoff report the break-even response length. If
+TTFT rises by `Δ` ms and decode saves `s` ms per subsequent token, the
+change recovers that cost after `ceil(Δ / s)` subsequent tokens for
+`Δ > 0, s > 0` under that workload. If decode also slows there is no
+break-even. Check the estimate on real short and long responses before
+selecting a default. A fixed-frame win that disappears with the production
+planner stays an experiment.
+
+## Current implementation review after ee5dd72fc
+
+December 20, 2026. Source review of the active Nano tree, including
+uncommitted DFlash2 work. No new GPU measurements. Use the December 20
+Built entry in §16.9 for local results. The experiments below are ranked
+by the strength of the local evidence and how directly they can be tested.
+
+### What to carry forward
+
+- [Basalt main](https://github.com/jesdga95/basalt/compare/3ee62adcd...5da016234)
+  advanced 91 commits since the earlier review. The release remains v0.10.0.
+  [NInfer dev](https://github.com/Neroued/ninfer/tree/dc60e8e94c3562386389b3ded024223e7000ffd1)
+  and [NInfer-all master](https://github.com/iamwavecut/ninfer-all/tree/06df21e774fdab3eb55b1dfa1b8988600a6a0582)
+  were unchanged. [NInfer-all PR 1115](https://github.com/iamwavecut/ninfer-all/pull/1115)
+  is an open per-request directional adapter proposal. Nano already has
+  PEFT and ablation. Use its multi-direction case to exercise sidecar
+  fitting and isolation where representable. A new adapter API is outside
+  this pass. Infernix main remained at `d424e1637`.
+- **Already implemented.** Grouped decode inputs, pinned results before
+  the wait, two-bank prompt prefetch, per-row draft depths and grammar
+  verification, history copies, trees, elastic KV, queued prefix prefetch,
+  image caching and reasoning-loop handling supersede the earlier plans.
+  Verify actual eligibility before treating any of them as missing.
+  Automatic copies are profile-specific. Prompt groups and trees remain
+  opt-in. Generated endpoint reuse still needs the `free-cache-resume`
+  quality gate because prompt and decode rounding differ.
+- **Do not repeat unchanged.** The 8K graph moved total time by −1.2%
+  to +1.5% and was removed. Grouping four 30-token prompts raised mean
+  first-token time from 84 to 103 ms. Multi-request MTP increased mean
+  request time 7.8% at eight lanes despite gains at two and four. The
+  108 MiB GDP unpack buffer comes from a temporary loan. Shrinking it
+  alone cannot recover frames between prompts. Keep the earlier evidence
+  alongside these dispositions.
+
+### 1. Write GDP projection outputs directly to their consumers
+
+[Nano GDP](../../src/models/mistral5/execution/gdp.cpp) already writes
+QKV and the gate separately for Q8. The other path projects into a BF16
+parent, then runs `split_rows`. At 16,384 rows the parent is
+`18,432 × 16,384 × 2 = 576 MiB`. The split logically reads and writes
+1,152 MiB per invocation. These are tensor bytes, not measured DRAM
+traffic or guaranteed reductions in the loan.
+
+1. First change only the ordinary served wide-prompt projection. Let its
+   existing output epilogue store rows 0–16,895 into QKV and the last
+   1,536 into the gate. Preserve the same MMA tiles, accumulation order
+   and casts. Handle a tile crossing the split explicitly. Keep the
+   original parent for required intermediate capture and any adapter
+   path until split adapter application is independently verified.
+   Price the selected path in workspace queries and actual execution.
+2. Separately test consuming packed QKV in the convolution. [Basalt saves
+   tile history before overwriting projections](https://github.com/jesdga95/basalt/commit/b6a1b25ab).
+   Nano currently emits separate Q, K and V arrays totalling 528 MiB at
+   16K. Reuse their input storage only with a proven layout. Save every
+   tile’s incoming raw taps and the final raw history before any writer
+   can destroy them. A block barrier cannot order neighbouring CTAs.
+   If the scan requires contiguous planes, compare direct projection to
+   three planes against strided scan reads. Do not add a hidden transpose.
+   Leave verification’s saved convolution inputs intact for partial Replay.
+3. Test single rows, shorter-than-history tails, tile ±1, uneven prompt
+   chunks, resumed history, LoRA and forced capture. Compare projection
+   rows, convolved outputs, final history and GDP state to their independent
+   oracles and the unchanged route’s bits. Record actual arena peak, loan
+   evictions and prefetch slots. Run 4K/8K/16K at fixed slots first, then
+   with normal sizing. Stop if another arena dominates and the avoided
+   split does not reduce TTFT. Basalt reported 13,499 → 13,636 prompt
+   tok/s on a 400 W 5090 at 14,856 tokens. Its result covers its own layout.
+
+### 2. Recover useful expert records displaced by the prompt loan
+
+[Nano](../../src/models/mistral5/program/generation.cpp) takes the loan
+before [ranking absent experts](../../src/models/mistral5/program/experts.cpp).
+[ExpertResidency](../../src/runtime/expert_offload/expert_residency.cpp)
+can move records, evict victims and republish the table while lending.
+An absent record might have been on the GPU immediately before the loan.
+[Basalt salvages initial records](https://github.com/jesdga95/basalt/commit/2f0711224)
+and [places scratch to protect early sources](https://github.com/jesdga95/basalt/commit/0a13dc718).
+
+- Instrument the lender before changing placement. Intersect evicted keys
+  with actual first-two-bank demand, predicted ring entries and later H2D
+  requests. Exclude relocated records that remain resident. Count eligible
+  bytes separately from the subset still readable before their first write.
+  If that intersection is small, skip the copy machinery.
+- Start with full pinned RAM only. Have the lender identify safe source
+  intervals and copy directly into disjoint initial ring slots before any
+  relocation, clear or workspace write can overwrite them. Skip overlaps
+  and cycles. Never reconstruct addresses from the old host table after
+  `lend` returns. Order both streams on completion, suppress the duplicate
+  host fetch and expire these temporary entries at ring reuse. Exercise
+  cancellation, failed submission, a simultaneous KV growth request and
+  a second prompt with a different victim set. Preserve the normal
+  give-back and failure paths for every other model.
+- [ExpertStream](../../src/runtime/expert_offload/expert_stream.cpp)
+  already enqueues banks 0 and 1 at startup and waits on separate landing
+  events. [Basalt’s combined first transfer](https://github.com/jesdga95/basalt/commit/5da016234)
+  is useful only if submission gaps remain. Trial appending part of bank 1
+  to a short first batch only within measured slack before bank 0 is
+  needed. Keep bank 0’s original deadline. Compare layout alone, salvage
+  alone and combined submission separately against current copy-ahead.
+  Measure D2D time, exposed H2D, first-bank stall, TTFT and the next 128
+  decode tokens. Include 1,024 where prefetch is off, the 1,536 onset,
+  4K, 16K and four successive 16K chunks.
+
+### 3. Try three independent latent accumulators per thread
+
+[The current Op](../../src/ops/offloaded_sparse_moe/cuda/latent.cu)
+already combines ten experts and normalizes in one kernel. It uses
+768 threads per column. [Basalt’s 256-thread mapping](https://github.com/jesdga95/basalt/commit/b73590c11)
+reported 2.430 → 1.633 µs for one row and 2.503 → 1.673 µs for four
+on a 400 W 5090. The local opportunity is more independent loads per
+thread and fewer threads, with a risk of reduced parallelism at T=1.
+
+Assign thread `d` dimensions `d`, `d+256`, `d+512`. Load all three
+before advancing the slot, reuse its weight and keep ten ordered FP32
+FMAs per accumulator. Round each sum to BF16 before squaring. Preserve
+the existing 24 logical warp partials by writing partial `warp + 8*j`
+for stripe `j`, then use the original final reduction and normalization
+casts. Never sum the stripes together before the warp reductions.
+Keep masked rows zero, the existing launch dependency and the separate
+lossless path. Test zero weights, skipped experts, mixed row extents
+and adversarial rounding cases. Check both trunk and MTP callers.
+Compare exact output, independent FP64 error, registers, spills and
+merge wait at T=1/2/4/8/16 and wide prefill. Retain only winning widths
+after measuring the whole round with CPU expert work active.
+
+### 4. Reduce the fixed cost of automatic history copies
+
+The §16.9 edit workloads gained substantially, but copies displaced
+23 frames and repeated short prompts paid up to 56% more TTFT. The
+[current policy](../../src/runtime/speculative/copy_policy.h) already
+chooses copy length from acceptance and timing. Reducing proposed depth
+after startup cannot release storage reserved for every width.
+
+- Attribute the 23 frames first. Compare K1 alone and K1 plus seven
+  copies with the same expert seed and IDs. Separate measured graph
+  bytes from reserved allowance, verification scratch, page reservations
+  and other changes. [Graph capture](../../src/models/mistral5/program/graphs.cpp)
+  creates separate copy widths from 2 through 8 with two bounds above
+  2,048 context. These skip neural proposal work, so a same-width MTP
+  graph is not interchangeable.
+- If graph storage dominates, capture only common copy widths selected
+  from held-out width histograms and run the **same requested width**
+  eagerly for rare tails. Keep explicit user limits and exact token
+  budgets. Use one width map for planning, lookup and startup. Do not
+  capture during service. If scratch dominates, inspect mutually exclusive
+  proposal and copy lifetimes before changing the graph set.
+- Replay the original edit, JSON, essay and new-code cases. Report eager
+  fallback frequency, first-token and total time, accepted tokens per
+  round, startup cost and restored frames. Include short repeated prompts
+  and long matches ending at a page boundary. Compare against current auto
+  as well as plain K1. Reject if memory recovery sacrifices the edit wins.
+
+### Working-copy boundary and remaining checks
+
+The bundled route subsequently landed in `965f11849` (§16.11). Verify that
+committed feature rows match serial context materialization after an
+unequal-length batch, a winning nonzero tree path where supported, an
+interrupted copy streak and prefix restore. Check DFlash2-off allocations
+against the MTP-only build. Keep auto selection on measured profiles.
+
+The §16.9 open items still include end-to-end ablation fitting, a real
+near-million-token prompt and the endpoint reuse gate. Startup at 1M
+does not qualify long-history execution. Use §14 and the existing paired
+measurement rules for all changed routes.
+
+## DFlash2 implementation review
+
+DFlash2 was dropped for Nano on December 20 (the owner's decision). Its code is kept on the local branch
+`archive/mistral5-nano-dflash2`, so the files named in this section are not in the tree.
+
+**Archived under O10.** No implementation tasks in this review or its
+follow-up are active. Use the [current queue](#current-implementation-queue).
+
+**Historical proposal list.** The [measured follow-up](#dflash2-versus-mtp-at-9ff6b97e4)
+and §16.11 supersede these instructions on packaging, the mask embedding,
+candidate count, block length and the automatic policy.
+
+December 20, 2026. Source inspection of the uncommitted Nano changes on
+`ee5dd72fc`, the local TensorFold checkpoint configuration and the
+`nano-dflash2-1.infernix.conversion.json` report. This updates the December 17
+availability finding in §12. The report establishes the inputs to conversion.
+No DFlash2 speed, acceptance or release qualification is claimed here.
+
+### Establish the actual draft computation first
+
+[TensorFold’s Nano drafter](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2)
+uses post-block readouts at 0, 10, 19, 29 and 39. The
+[converter](../../tools/convert/mistral5.py) and loader (`src/models/mistral5/load/dflash2.cpp`)
+bind a 15,360 → 3,072 feature projection, five draft layers with 24 query
+and eight KV heads of dimension 128, and a rank-256 predecessor/successor
+selector. The draft context K and V share the corresponding Q8 projection
+rows. The block uses NVFP4 for the feature projection, attention output
+and MLP matrices. These are distinct from the BF16 source checkpoint.
+Keep the following controls independent.
+
+| Dimension | Source or control | Reviewed working route | What to resolve |
+| --- | --- | --- | --- |
+| Candidate support | Checkpoint and converted metadata specify 32 | BlockDrafter (`src/models/mistral5/execution/dflash2.cpp`) uses 16, loader accepts 16 or 32 | Run the source-width control. Record trained and executed widths separately |
+| History | Four 4,096 windows and a final full-attention layer without RoPE | Final ring capped at 16,384 by conversion | Quantify acceptance beyond 16K against a longer diagnostic history. Preserve the unrotated layer |
+| Draft length | Noncausal block of 16 including the anchor, mask ID 999 | Full 16 positions executed, 1–7 proposals reach verification | Separate block cost from the marginal cost of another verified column |
+| Proposal vocabulary | Full 262,144 rows | Full, indexed Q4 or indexed with a screen, depending on options and artifact | Measure vocabulary omission, screening misses and selector reranking separately |
+| Sampling | Target’s actual filtered distribution | [Chain](../../src/models/mistral5/program/chain.cpp) couples draft draws and verifies against target draws | Test equality with the target’s draws under the actual seed and position mapping. Keep sparse rejection sampling a separate experiment |
+
+The [Engine normalizer](../../src/runtime/engine/mistral5_instance.cpp)
+accepts the bundled block drafter explicitly and refuses a separate draft
+path. O10 now confirms this choice. Validate the target, tap semantics, vocabulary mapping, mask row,
+formats, rotation flags and effective windows at binding. Report these and
+the effective head, candidate count and depth in the plan and load summary.
+Bind only the selected drafter. Verify no ring, feature buffer or selector
+allocation on plain and MTP-only starts, including model shelf reuse.
+
+### 1. Attribute rejected drafts before tuning kernels
+
+Use the feature dump (`tests/models/mistral5/dump_features.cpp`) and
+a small fixed set of real token histories. Independently check that the
+five captured BF16 vectors are the post-block readouts in checkpoint order,
+including block 39’s final path. Reuse the same features and target logits
+for these diagnostic comparisons. Start with full vocabulary and 32
+candidates, then change one of candidate count, indexed vocabulary,
+screen, stored precision and history cap at a time. Keep a full-vocabulary
+16-candidate control even if the screened top-32 route is unfinished.
+
+- For each reachable position record whether the target draw was in the
+  indexed vocabulary, reached the rescore list, survived unary top-K and
+  won after the pair correction. Also record when reranking recovered a
+  token the unary winner missed. Compare only along the common prefix
+  through the first disagreement. Later positions have a different
+  predecessor and cannot be counted as independent lost acceptances.
+- Recompute edges from independently decoded weights in FP64 using
+  `unary[c] + sum_r(P[previous,r] × projected[r] × S[id[c],r])`.
+  Check the anchor, then each **chosen** predecessor, remapped vocabulary
+  IDs, tie rule and edge margins. A common log-normalizer cancels in real
+  arithmetic. Compare the screened log-probability and raw-logit paths at
+  near ties after finite-precision addition. Do not import another model’s
+  logit multiplier or softcap.
+- For 32 candidates update the producer, list capacity, scratch, remap,
+  selector, probability output and graph shapes together. Require unique
+  valid IDs or a defined smaller support before selection. Test fewer
+  than 32 live screened rows, equal scores, repeated anchors and rare
+  tokens. A loader accepting 32 does not demonstrate execution at 32.
+- [NInfer-all’s filtered drafting](https://github.com/iamwavecut/ninfer-all/commit/bdad3e12d)
+  motivates a **proposal-only** trial. The current draft config sets
+  temperature, seed and draw mode. Compare greedy, current coupling and
+  applying top-k, top-p and min-p to the corrected shortlist. Keep the
+  target’s own filters, penalties, grammar and random keys unchanged.
+  A truncated shortlist cannot supply the full target denominator.
+  Compare greedy, temperature 0.7 and the card preset (1.0, min-p 0.005).
+  Include top-k off and on. Check token IDs, finish reason and target
+  log probabilities against plain generation on invariant routes.
+
+### 2. Avoid context work that cannot survive to a draft
+
+[Nano’s trunk](../../src/models/mistral5/execution/trunk.cpp) copies five
+readouts into a token-major buffer. At 16K this is **480 MiB** of BF16
+features in the prompt loan. The [shared backbone](../../src/models/dflash2/backbone.cpp)
+projects and normalizes them, then materializes K and V. Nano already
+tiles single-lane materialization at 2,048 columns. Smaller tiles alone
+do not remove the full feature allocation.
+
+1. Follow [Qwen4’s suffix capture](../../src/models/qwen4/program/dflash2_program.cpp).
+   For each lane identify the next frontier that can actually consume
+   draft state, including a publishable prefix snapshot. For a frontier
+   `F` and ring capacity `W`, retain committed positions in
+   `[max(0,F−W), F)`. Intersect with each incoming chunk. Do not skip
+   across a tap, pause or branch that could require the intermediate state.
+   If a pause can occur earlier, materialize before publishing or guarantee
+   reconstruction through Replay. Never omit target computation.
+2. Share feature projection and RMSNorm for the union of required rows.
+   At a cold 16K frontier with no intervening snapshots, the oldest 12K
+   rows feed only the last layer. The newest 4K feed all five. This lowers
+   logical layer-row writes from 81,920 to 32,768. The saving applies to
+   context K/V work only. Use the final layer’s own weights and no rotation,
+   keeping absolute positions for ring addressing. Test the narrower
+   layer list against the existing all-layer implementation.
+3. For a 64K prompt with 16K chunks, distinguish whole chunks skipped,
+   readout bytes saved and per-layer K/V writes skipped. Compare taps on
+   and off and grouped lanes with unequal frontiers. Where all taps remain
+   necessary, trial writing the existing BF16 block readout directly into
+   its feature slice in the producing epilogue. Preserve the next block’s
+   input, the final readout and the existing ablation order. Keep this only
+   if the five 2D copies are exposed after accounting for extra stores.
+
+### 3. Price the rings and selector against expert residency
+
+At maximum configured windows, BF16 payload is
+`(4 × 4096 + 16384) × 2 × 8 × 128 × 2` = **128 MiB per lane** before
+padding. Each extra 16K positions in the last layer costs 64 MiB per
+lane. [Prefix images](../../src/models/mistral5/program/prefix.cpp)
+also include the ring planes. Compare the current cap with 4K, 8K and
+an extended 32K diagnostic build at matched histories. Compare full
+history only where it fits. Report both live ring allocation and actual
+host/SSD snapshot bytes. Never present capped attention as source parity.
+
+- For short prefixes trial saving only initialized ring spans, recording
+  absolute frontier and wrap, and restoring any unread padding to the
+  finite values required by the attention Op. Check a restore into a
+  nonempty recycled lane. Keep snapshot identity sensitive to drafter
+  weights, feature semantics, ring layout and cap. Include capture cost,
+  restore TTFT and host capacity in the decision.
+- The two BF16 selector codebooks total **256 MiB** at 262,144 × 256
+  each. [NInfer-all’s Muse implementation](https://github.com/iamwavecut/ninfer-all/blob/6582a6871b471a7305f0c2fa2e57efaa7f9cc0fa/docs/muse-glimmer.md)
+  maps its codebooks on the host. First compare device BF16 with a mapped
+  predecessor table and device successor table. The predecessor is serial
+  along the path, but all successor IDs are known after top-K. Separately
+  try gathering just the needed codebook rows in parallel, including the
+  anchor and every candidate that could become the next predecessor.
+  Measure PCIe contention beside expert misses. Compare against the
+  [35B’s Q8 codebooks](qwen4_35b_a3b-design.md) only as a separate
+  proposal-precision trial. Count actual expert frames recovered, selector
+  stall and accepted tokens. Do not assume that freeing VRAM wins.
+
+### 4. Remove redundant block work while preserving the 16-position model
+
+- **First optimize the tail.** The backbone normalizes and packs all 15
+  mask outputs. Nano then copies a shorter prefix per lane for batched
+  rounds. Give the final norm the requested output count and write dense
+  `[3072, K × B]` directly. Keep all 16 positions through the last
+  cross-position operation. Earlier truncation changes bidirectional
+  attention and convolution. For unequal extents first preserve the
+  rectangular maximum, then price compact head rows separately.
+- **Check repeated embeddings.** A block contains one changing anchor and
+  15 copies of the same mask. If host embedding reads are exposed, cache
+  the exact represented mask row once per loaded model and broadcast it
+  during block preparation. Compare with the existing cached loads. Include
+  the anchor, origin positions for the unrotated layer and lane remapping.
+- **Gate/up.** Nano selects `LinearThenSwiGlu`. Compare the shared fused
+  NVFP4 SwiGLU schedule only after qualifying the 3,072 → 2 × 12,288 shape,
+  gate/up order, stored scales and BF16 intermediate semantics. At one
+  16-position block the stacked BF16 output is 768 KiB per layer. Measure
+  the complete five-layer block including the already fused down projection
+  and dynamic convolution. Do not count that existing fusion twice.
+- **Indexed head.** [NInfer dev’s grouped Q4 top-K](https://github.com/Neroued/ninfer/commit/532b73aa3)
+  is relevant only to the unscreened Q4 arm that materializes logits.
+  Trial local top-K and a final merge before vocabulary remapping. Preserve
+  score order and ties. For screened execution measure list generation,
+  exact rescore and selector separately. [Basalt’s Nano route](https://github.com/jesdga95/basalt/blob/5da01623425f8a602d93edf73fd7fd3ab6087c99/README.md)
+  lists MTP. Its [kept-history pass](https://github.com/jesdga95/basalt/commit/c8df285cc)
+  is a useful scheduling comparison. Nano already batches committed ring
+  updates in `record_context`. Profile that pass before adding a second
+  graph or changing launch boundaries.
+
+### 5. Choose draft depth on measured time per committed token
+
+[NInfer dev’s adaptive Qwen4 profile](https://github.com/Neroued/ninfer/blob/dc60e8e94c3562386389b3ded024223e7000ffd1/README.md)
+and NInfer-all’s Muse width sweeps motivate measuring the entire round.
+Nano already has a depth policy. Calibrate it against the block’s fixed
+cost. For a nonterminal homogeneous case, expected progress is
+`1 + sum_j Pr(first j drafts all accepted)`. Use observed committed
+counts for budgets, stop strings and mixed batches. Compare total elapsed
+time divided by total committed tokens, including fallback and copy rounds.
+Track neural and history-copy rounds separately so easy edits cannot
+inflate DFlash2 acceptance.
+
+Run plain, current automatic, explicit MTP K1 and DFlash2 K1/3/5/7 on
+matched IDs, first with copies off and then the winning routes with copies
+on. Use short chat, edit, original code, JSON tools and prose. Include
+4K and >16K histories, C1 then C2 and a mixed C4. Keep paired process
+orders and memory controls from the December 19 trials. Report TTFT,
+draft block, head, selector, target verification, context append, expert
+wait, rounds, accepted prefix by position, emitted tok/s and worst latency.
+Only consider K8–15 if the K7 survival curve and measured verification
+cost justify widening the current limit. Reprice target staging, GDP
+Replay, graphs, per-row masks and pages first. DFlash2 tree verification
+is a separate experiment. The current neural tree check requires MTP.
+
+**Correctness exit.** Extend [the real chain test](../../tests/models/mistral5/test_chain_real.cpp)
+beyond its 5,000-token sliding-window case. Exercise 2,048, 4,096 and
+16,384 ±1, wrap twice, prefix restore, mixed physical slots, zero/partial/full
+acceptance, cancellation, forced control tokens and copies between neural
+rounds. Compare live K/V words and next proposals against cold serial
+materialization of the same committed history. Check the next target
+logits independently. Final token equality alone can hide a broken
+drafter whose proposals are always rejected. Require §14 oracle and
+request-invariance checks for the affected routes before promoting any
+automatic selection.
+
+## DFlash2 versus MTP at 9ff6b97e4
+
+December 20 follow-up. **Keep MTP as the automatic drafter on the measured
+profile.** DFlash2 can win when a long prefix survives verification. The
+largest observed loss comes from needing many more target calls. Faster
+draft kernels alone would leave most of that case unresolved.
+
+### Reproduction from the saved Engine reports
+
+Reanalysed `.local/nemochonk/claude-1219/window64-work/reports/{prompt}-{a3,b7}.json`
+relative to the main checkout, with `window64c.json` identifying the arms.
+These are the §16.11 **three-at-once MTP** and **16-position DFlash2**
+experiments, both with automatic verification length, capped at three
+and seven drafts respectively. They predate the final two-then-one MTP
+schedule and the staged Muse merge. Do not compare the later seven-prompt
+369.9 result directly with DFlash2’s five-prompt number.
+
+Windows RTX 5090, §16.11 build, `nano-dflash2-1.infernix`, served, INT8,
+one lane, 8,192 context, indexed proposal head, expert state off, no
+history-copy rounds. One warmup, two repetitions per arm, 384 requested
+decode tokens or EOS. Greedy except sampled code (temperature 0.7, seed 5).
+Every pair below is **MTP / DFlash2**. Calls are the report’s execution
+decode count including fallback. Sum each repetition’s decode outputs and
+decode seconds, divide each sum by calls. Rates use the report’s mean
+tok/s. Last column compares mean total seconds including prefill.
+
+| Prompt | Decode tokens per run | Calls, both runs | Tokens/call | Decode ms/call | Decode tok/s | DFlash2 total time change |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| New code | 384 | 251 / 262 | 3.060 / 2.931 | 8.043 / 8.720 | 380.5 / 337.5 | +12.4% |
+| List to JSON | 347 | 176 / 115 | 3.943 / 6.035 | 8.142 / 10.790 | 484.4 / 559.3 | −12.9% |
+| Thinking | 384 | 412 / 468 | 1.864 / 1.641 | 7.060 / 6.880 | 264.1 / 238.5 | +10.8% |
+| Summary | 287 | 237 / 314 | 2.422 / 1.828 | 8.024 / 7.585 | 301.9 / 241.0 | +14.3% |
+| Sampled code | 384 | 217 / 439 | 3.539 / 1.749 | 9.570 / 8.578 | 369.9 / 204.0 | +49.2% |
+
+The equal-token harmonic means reproduce 344.9 / 277.9 tok/s, a 19.4%
+decode shortfall. Plain was 200.9. Both repetitions agree on the winner
+for each prompt. This is five inputs and one sampled seed. The reports
+establish matched output lengths, not per-token identity. Use the real
+chain tests and matched token captures for identity.
+
+- **Sampled code.** First proposals matched on 211/217 MTP and 218/365
+  DFlash2 speculative rounds. DFlash2 also had 74 fallback steps against
+  zero. The gap already exists before deep verification. At the observed
+  8.578 ms/call DFlash2 needs about 3.17 tokens/call to match 369.9 tok/s.
+  At unchanged progress it would need about 4.73 ms/call. These are
+  break-even estimates, not independent knobs. Even eliminating 1.1 ms
+  from every call would fall short. Investigate agreement before depth.
+- **JSON.** DFlash2 verified seven drafts in 95/115 rounds and accepted
+  the seventh in 59. Its extra progress covered the higher cost. Protect
+  this case when testing any policy that skips a proposal. Thinking and
+  summary instead had 67 and 27 DFlash2 fallbacks versus 14 and 3.
+- **New code.** Both cost and progress deteriorated. Distinguish exposed
+  proposal time from expert work in the wider target pass. A reduction
+  in either can matter here. Never infer a single cause from mean tok/s.
+
+### Priority 1. Explain the first missed token
+
+The [current Nano reference](dflash.md#mistral-5-nano) reports close
+first-draft agreement with TensorFold’s card on different inputs. That
+is consistent with a working drafter. It does not rule out a sampled-path
+problem on this workload. The 16K final-layer cap cannot explain an 8K
+run. The 8-position trial lost slightly (277.5 vs 277.9) and candidates
+17–32 added no progress. Do not repeat those sweeps unchanged.
+
+1. Replay the sampled-code IDs at seed 5 with the *same target prefixes*
+   for both proposals. For each first miss retain the selected target ID,
+   target top scores and effective filters, full and indexed unary ranks,
+   screened survivors, corrected edges and actual coupled noise keys.
+   Recompute each proposal on the same frontier, including rounds on
+   which the other policy would have advanced past it. Keep these
+   teacher-forced diagnostics separate from live throughput.
+2. [Nano’s chain](../../src/models/mistral5/program/chain.cpp) sets the
+   draft seed, temperature and coupling mode. Check the absolute draw
+   position, remapped vocabulary ID and full-vocabulary versus top-k
+   noise convention against the target sampler. Force identical supported
+   logits in a synthetic test and require identical draws under identical
+   filters. Then classify real misses by vocabulary omission, screen,
+   pair correction, different distributions or a draw mismatch. Check
+   greedy and several held-out seeds before blaming quantization.
+3. If errors remain with the full head, compare the same five tap vectors
+   against the TensorFold reference, then substitute one represented
+   boundary at a time (feature projection, context K/V, draft MLP,
+   selector). Rank by recovered first matches and additional accepted
+   prefix per millisecond. Do not widen the target or alter its draw.
+   If the fallback clusters are concentrated in code spans with repeated
+   text, test both drafters with the same history-copy settings and report
+   neural and copy progress separately.
+
+### Priority 2. Decide before paying for a block
+
+In the single-request automatic path, `propose_ahead` runs the block,
+reads confidence and synchronizes before [choosing a length](../../src/runtime/speculative/draft_depth.h).
+A zero choice still paid for that proposal. Fallback counts also include
+other reasons. Count proposal launches, zero choices after launch, short
+budgets, forced rows and grammar skips separately.
+
+- Try a request-local **pre-proposal** choice between plain and DFlash2
+  while retaining the current post-proposal length choice. Compare recent
+  committed tokens per measured millisecond, including the cost of
+  maintaining the draft rings on plain steps. Use occasional plain samples
+  to keep that estimate current. Continue updating context during skips.
+  [Muse’s policy](muse-glimmer-1.5-bring-up.md) backs off probes. The
+  [Strata fork measured a loss from backing off](https://github.com/RubenTorney/Strata/commit/d8d267f4b)
+  after its [initial adaptive change](https://github.com/RubenTorney/Strata/commit/a318b03d4).
+  Compare always proposing, immediate retry and short bounded skips on
+  transitions from prose to JSON and back. Never disable on a lone miss.
+- Check [confidence calibration](../../src/runtime/speculative/draft_length.h)
+  by first versus later positions and greedy versus sampled draws. The
+  existing per-request bins pool positions. Test separate first-position
+  calibration only if the held-out data show systematic residual error.
+  Fit observed verification costs at the actual widths if the linear fit
+  misses a staging crossover. Charge the synchronous confidence read and
+  deferred work to the correct stage. Compare against fixed K and current
+  auto. Do not keep both MTP and DFlash2 resident just to switch policies.
+
+### Priority 3. Optimise the measured block and overlap the commit
+
+The earlier `window63-work/traces/trace-dflash2.sqlite` covers one
+profiled 25-token thinking prompt plus 96 decode tokens. In
+`CUPTI_ACTIVITY_KIND_KERNEL`, graph 50 (identified by its selector and
+five-layer kernel sequence) has 55 launch correlations, 69 nodes and
+46.97 ms summed kernel time. The NVFP4 A16 sliced-K kernels account for
+23.44 ms, screen plus screened top 7.52 ms, grouped convolution prepare
+4.53 ms and Q8 sliced-K 3.54 ms. The selector lattice and walk sum to
+0.66 ms. Graph IDs are capture-local. These sums are neither elapsed
+round times nor a profile of sampled code.
+
+- Split the 15 NVFP4 calls per block by actual matrix. Compare sliced-K
+  partitions and output tile schedules at T=16, then T=32/64 for active
+  lanes. First check weight traffic, partial reductions and spills. The
+  standalone SiLU multiply summed only 0.36 ms across all 55 launches.
+  Require any fusion to improve the projection plus epilogue together.
+  Do not prioritize selector arithmetic based on model size alone.
+- [Muse](muse-glimmer-1.5-bring-up.md) starts the feature projection
+  while the host reads the target draw and commits only accepted K/V.
+  Split [materialization](../../src/models/dflash2/backbone.cpp) at the
+  normalized projected rows. Compare current committed-only eager append,
+  committed-only graph replay, then speculative projection with committed
+  scatter. Preserve a stable staging region through the final decision.
+  Use the winning path offset and per-lane committed counts. Give failed
+  and cancelled rows zero writes. Fence the next proposal, prefix capture,
+  Replay and slot recycling. Charge rejected projection work and frame
+  displacement. For prompts, overlap the last append with first-token
+  delivery only when neither a snapshot nor the prompt loan needs it.
+  The earlier trace’s context NVFP4 and grouped K/V kernels sum to
+  1.61 and 1.32 ms outside graphs over 61 calls. Check exposed launch
+  gaps before spending graph memory here.
+
+### Wider Engine opportunities from the source refresh
+
+| Source and change | Nano experiment and decision |
+| --- | --- |
+| [Basalt main, 10 new commits](https://github.com/jesdga95/basalt/compare/5da016234...245cb9519), [mixer priority](https://github.com/jesdga95/basalt/commit/0cbe02021) | [Core already honours node priority](../../src/core/decode_graph.cpp). [Nano gives the fork stream high priority](../../src/models/mistral5/program/experts.cpp). Check effective priorities and compare current versus mixer-first on actual forked verification widths. Keep demand copies separate. Measure last producer at merge, CPU wait, PDL dependencies, stalls and whole-request latency. Reject if expert starvation offsets shorter mixer gaps. |
+| [Basalt gated GDP stores](https://github.com/jesdga95/basalt/commit/27b95d674) | The 576 MiB input parent removal already landed. Inspect the **output** boundary in [GDP](../../src/models/mistral5/execution/gdp.cpp). For routes that actually encode the 1,536-wide gated row for the next projection, trial emitting its required scales and codes at the producer. Preserve BF16 rounding and any observer or adapter input. Skip BF16-only consumers. |
+| [Strata upstream SM120 expert reuse](https://github.com/Niko1221/Strata/commit/f5113c3fe) and [resident-first issue](https://github.com/Niko1221/Strata/commit/1503ce9f3) | Upstream now has Nano work. Histogram routed pairs per expert on the current prompt MMA route. Compare 16/32/64 live pairs per decoded weight tile only for sufficiently full jobs. Keep short tails separate. Check occupancy, scale reads, TTFT and the next decode. The issue-order evidence is HIP-specific. Test on CUDA only if a trace shows an initial submission gap. |
+| [NInfer-all, 36 new commits](https://github.com/iamwavecut/ninfer-all/compare/6582a6871...47d3a96b6), [direction removal at the residual write](https://github.com/iamwavecut/ninfer-all/commit/e0dcc63fe) | The earlier open adapter PR merged. For Nano’s existing ablation route check which sites already fuse the cut. Only target a remaining separate pass. Preserve gate decisions, direction order, per-lane state and adapter-specific cache identity. Verify cold and cached results with the existing ablation oracle. |
+| [NInfer dev](https://github.com/Neroued/ninfer/tree/dc60e8e94c3562386389b3ded024223e7000ffd1), [master](https://github.com/Neroued/ninfer/tree/06013e643f84b02ed73b3b01a21ff26dfb3aa224) | Dev was unchanged. Its Q4 top-K work remains relevant to the unscreened arm only. The master companion n-gram table controls concern Qwen’s PLE. Keep Nano’s local history copies independent. |
+
+**Acceptance.** Rerun only the shortlisted changes with the actual
+two-then-one MTP baseline, current explicit DFlash2 and plain, then the
+shipping automatic route including copies. Preserve the five input IDs,
+add held-out sampled seeds and a >16K retrieval case for the unqualified
+window, and separate C1 from mixed C2/C4. Use the paired orders and
+memory controls above. Report per-input progress, latency, harmonic
+decode rate and worst total-time regression. Apply §14 to changed Ops.
+Keep DFlash2 explicit unless a repeatable advantage survives production
+placement on a profile the Engine can identify before loading.
+
+## Ranked implementation and test plan
+
+**Done on December 20.** [§16.12](#1612-the-ranked-plans-trials-and-the-weight-sets-december-20) has every result. The plan below is kept as it was written.
+
+December 20, 2026. This is the active performance queue for the next
+implementer. Rankings reflect measured costs, opportunity across workloads
+and confidence in the implementation. They are not predicted speedups.
+Each row has an early exit. If the identified cost is absent in the
+current build, record that result and move on.
+
+| Rank | Experiment | First decision |
+| ---: | --- | --- |
+| 1 | Improve when MTP proposes and how much it verifies | Can a held-out policy reduce wasted proposals without losing long accepted prefixes? |
+| 2 | Reuse fixed staging for four-column verification | Does the aligned arena peak actually fall and restore expert frames? |
+| 3 | Specialise the one-column proposal screen | Can the existing full 131,072-row screen run faster with identical choices and confidence? |
+| 4 | Overlap the MTP shortcut and fuse its residual norms | Does the proposal critical path shorten after contention and graph costs? |
+| 5 | Reduce counterproductive L2 warming and background copies | Which producer delays the merge on each layer and width? |
+| 6 | Reuse prompt expert weights across more live rows | Does the real routed workload support wider tiles on the selected BF16 path? |
+| 7 | Balance sparse prompt passes and remove redundant activation traffic | Is there an exposed partial wave or a duplicated activation conversion at production lengths? |
+
+### Control and acceptance
+
+Use the current public Engine on the RTX 5090, Windows Release, CUDA 13,
+the same named Nano artifact and served weights, INT8 KV, indexed head,
+automatic MTP with two proposals then an optional third, and automatic
+history copies where eligible. Keep `97411e26b`’s sampled proposal
+coupling at half temperature. Record actual resolved settings. Confirm
+the publication candidate has the intended MTP component and no DFlash2
+component. If using the older study artifact as a control, verify the
+inactive drafter consumes no execution memory and disclose the artifact.
+Keep plain K0 and fixed MTP depths for attribution. Use automatic versus
+automatic for the decision.
+
+Reuse §16.11’s 8K, 384-token-or-EOS cases. Start with the affected
+workload. For decode finalists include new code, JSON, thinking, summary,
+edit and essay, plus temperature 1, min-p 0.005 on the three window86
+prompts and their eight seeds. Keep greedy, sampled and copy-heavy results
+separate. Use the same prompt IDs, seeds, warmup, expert-state reset and
+paired ABBA process order. Report per-input rates, harmonic mean for the
+equal-token comparison, elapsed time per emitted token, first token, total
+time, worst pair, expert frames and failures. Match frames for attribution,
+then let the real planner size them. At C2/C4 report first and last
+completion and per-request latency. Check C8 plain fallback for changes
+that affect placement. Use separate 4K/16K/64K contexts as needed for
+prompt trials. Never count rejected or padding columns as output.
+
+Keep only repeatable improvements on the routes measured. Preserve
+negative pairs and interactions. Rerun the winning combination because
+capacity, calibration and overlap can change together. Apply §§13–14
+and [Op qualification](op-development.md) to changed math. A scheduling
+or data-movement change must preserve the requested target draws, stop
+and tool events, and committed state. Keep reproducible requests
+independent of cache, pressure and neighbours, and lossless bits exact.
+Use the existing GPU coordination procedure. No new public tuning flags.
+
+### 1. Spend the next MTP experiment on confidence
+
+§16.11’s replay estimated 333 tok/s for the selected schedule, 334 for
+the best of 24 schedules and 406 with future acceptances known. The
+last is an oracle bound. Repeating a depth sweep cannot supply that
+information. Half-temperature coupling subsequently saved 0.9% sampled
+decode time, with one adverse pair, and cost 0.2–0.7% on the greedy
+thinking case. A separate greedy graph failed to recover that cost.
+
+**Fresh evidence.** Sum the two four-repetition `new` reports per case
+under `.local/nemochonk/claude-1220/window86-work` in the main checkout
+(seed groups 5 and 105). The table counts Engine decode calls and
+fallback steps. The window includes the half-temperature experiment.
+
+| Case | Emitted decode tokens | Base → new calls | New fallback steps | New copy rounds |
+| --- | ---: | ---: | ---: | ---: |
+| Code, temperature 1 | 3,072 | 1,085 → 1,076 | 7 | 15 |
+| Summary, temperature 1 | 2,799 | 1,141 → 1,141 | 35 | 20 |
+| Thinking, temperature 1 | 3,072 | 1,809 → 1,779 | 183 | 1 |
+| Thinking, greedy | 3,072 | 1,679 → 1,681 | 145 | 0 |
+
+Fallback includes more than zero-length choices. Add reason counts at
+[lane dispatch](../../src/models/mistral5/program/lanes.cpp) and
+[proposal selection](../../src/models/mistral5/program/chain.cpp).
+Separate no eligible draft, end budget, grammar, copy choice, declined
+third draft and zero chosen **after** paying for the first two. Record
+time in the confidence read and its wait separately from proposal kernels.
+Check whether the greedy regression follows the number of target calls,
+the changed four-rank work or a preceding frame transfer.
+
+The [coupled draw](../../src/ops/launcher/speculative_sample_drafts.cu)
+returns the chosen row’s original log probability. The choice uses
+temperature-scaled score differences and token-keyed noise. Exponentiating
+that log probability gives a useful feature but does not measure how close
+the chosen noisy score was to its runner-up. Test that margin, chosen rank
+and first versus later position as predictors of **conditional** acceptance.
+Use the existing four confidence words per step. Keep the same draws and
+no additional readback. First test on saved or diagnostic traces, holding
+out entire prompts and seeds. Score only reached positions. Collect the
+missing counterfactuals with sparse probes, never label an unverified
+suffix rejected. Compare with the current [decile calibration](../../src/runtime/speculative/draft_length.h)
+and [depth cost fit](../../src/runtime/speculative/draft_depth.h).
+
+Keep the first-stage decision distinct from the post-proposal cut. If
+zero-after-proposal is material, test a request-local plain step **before**
+launching the pair, with frequent probes and immediate return on a phase
+change. Preserve MTP history on plain and copy steps. Compare against
+always proposing through thinking → answer and prose → JSON transitions.
+Reject if calibrated accuracy improves but measured time does not.
+
+### 2. Share one contiguous verification staging allocation
+
+[Planning](../../src/models/mistral5/program/score.cpp) allocates up to
+32 fixed MXFP4 records. On the single-lane wide-prompt loan path with
+three drafts it also raises the expert arena floor to verification
+scratch plus **40** records. [Execution](../../src/models/mistral5/program/generation.cpp)
+selects either that borrowed slice or fixed staging for a call.
+[Record size](../../src/ops/offloaded_sparse_moe/cpu/w4a4_expert.h)
+is 3,342,336 bytes. Eliminating a duplicate 32-record allowance has
+a **102 MiB upper bound**, before competing workspace peaks and cache
+allocation granularity. No recovered frames have been measured.
+
+For the eligible profile compare today’s layout with one stable,
+contiguous staging suffix shared by all narrow calls. Compute the maximum
+of simultaneous scratch plus staging requirements over actual call types,
+including fixed 32-slot calls, four-column verification, longer copy
+windows and eager fallback. An implementation can place the staging
+end at a fixed address and vary the start by call width. Preserve a
+single contiguous base for kernels. Never overlap live scratch with
+either copy fork, landing frames or vision. Keep the CPU bandwidth
+calibration span valid. Update plan, arena high-water accounting and
+load summary together. [NInfer-all PR 1130](https://github.com/iamwavecut/ninfer-all/pull/1130)
+is a useful example of sizing by simultaneously active rows. It concerns
+state trails and was open at review. Retain Nano’s existing GDP Replay.
+
+First calculate the net peak from the planner. Stop if another allocation
+dominates. Test K0/K1/K3, seven-token copies, 32/33/40 distinct misses,
+short final prompt, image encode, failed loan and graph replay immediately
+after a wide prompt. Require the same one-pass eligibility, landing
+order and output. Measure repeated short-prompt TTFT and cold decode,
+where recovered frames can matter.
+
+### 3. Keep every vocabulary row and specialise the screen
+
+In the earlier `claude-1219/window63-work/traces/trace-mtp.sqlite`,
+the 25-token thinking prompt plus 96 decode tokens had 48 launches of
+proposal graph 26. Its 144 `screen_kernel` calls summed to 15.736 ms
+and `screened_top_kernel` to 2.049 ms out of 39.850 ms of summed graph
+kernels. This predates staging and coupling changes. Confirm the share
+on the current proposal graphs before tuning. The previous 65,536-row
+trial lost 1.6%. Keep 131,072 rows.
+
+[The kernel](../../src/ops/screened_head/screened_head.cu) uses the
+eight-column MMA tile even for one proposal column. The 3,072-wide
+screen reads 768 code bytes and 96 scale bytes per row, 108 MiB per
+complete pass. Start with a one-live-column partial store and reduction
+that preserves the four-warp sum order. Keep all lanes needed for MMA
+and barriers. Compare a padded shared-memory pitch against the existing
+layout. Independently test aligned code/scale loads and stage count if
+profiling shows load stalls. Hold grid and item assignment fixed because
+changing the CTA shortlist can change candidates. Compare top four IDs,
+log probabilities, tie order and confidence, including near the cutoff.
+Check achieved bandwidth and stage time, then greedy and sampled Engine
+timings. Drop the specialisation if the weight stream dominates.
+
+### 4. Shorten the resident MTP block
+
+[Nano MTP](../../src/models/mistral5/execution/mtp.cpp) produces the
+shortcut from the stem residual before sparse attention, but launches its
+resident routed branch after the shared FFN. The
+[target trunk](../../src/models/mistral5/execution/trunk.cpp) already forks
+and [joins after the FFN](../../src/models/mistral5/execution/block.cpp).
+[Basalt’s sparse overlap](https://github.com/jesdga95/basalt/commit/893bf283b)
+therefore suggests an experiment on the **drafter**.
+
+- First trial [residual addition in the norm](https://github.com/jesdga95/basalt/commit/f4565a870).
+  Fuse the post-attention residual add with FFN normalization and save
+  that rounded residual. At the output, add shared and routed, round,
+  add to the saved residual, round again, then apply the original norm.
+  Preserve every BF16 boundary and reduction order. Compare intermediate
+  words and output to the separate route and independent oracle.
+- Separately fork after the shortcut becomes ready. Keep the shortcut
+  immutable, use disjoint workspace, run routing through latent projection
+  beside attention and the shared FFN, then join before the final additions.
+  Preserve graph dependencies and the handoff from proposal two to three.
+  Test C1 then C2/C4 and mixed rows. Record branch end times, overlap,
+  additional scratch, register spills and displaced frames. Revert the
+  fork if both sides compete for the same bandwidth. Test fusion and
+  overlap together only after isolating the effects.
+
+### 5. Make expert traffic depend on the measured bottleneck
+
+[Basalt lets drafts overlap refills](https://github.com/jesdga95/basalt/commit/456c75365).
+Nano’s resident MTP already runs ahead of target verification on the
+automatic one-row path. [Residency](../../src/runtime/expert_offload/expert_residency.cpp)
+publishes completed landings in `before_round`. Check for an actual
+blocking dependency before moving fences. Trace promotion traffic,
+confidence readback, staging and the last producer at the merge on one
+timeline. If small confidence reads queue behind bulk transfers, compare
+the current stack destination with a Program-owned pinned result queued
+before the same wait, then test a bounded promotion budget. Keep demand
+traffic and SSD-only jobs independent. Never expose incomplete frames.
+
+[Nano warms the next layer](../../src/models/mistral5/program/experts.cpp)
+while waiting for CPU replies. Compare current warming with a smaller
+fixed span only on sparse blocks where the shared FFN is the last
+producer. Keep GDP controls unchanged. Earlier polling in 2 MiB steps
+lost 24/30 repeats and a blanket 30% link share regressed code. Do not
+repeat either. Separate full pinned RAM from the SSD path. Report p95
+stalls, cache hits, useful warmed bytes and per-request total time.
+
+### 6. Target the active BF16 prompt expert kernel
+
+Measure the distribution of **live pairs per expert per staging pass**,
+including skew and tails, before choosing a schedule. At 4,096 tokens
+and top-10 over 512 experts the average is 80 pairs per bank expert,
+but job counts vary. In [the selected kernel](../../src/ops/offloaded_sparse_moe/cuda/mxfp4_b16.cu)
+compare the current plan with one that splits hot jobs across row blocks
+while retaining weight reuse across token tiles. Test scale fetches
+separately from synchronization. [Strata’s SM120 path](https://github.com/Niko1221/Strata/commit/f5113c3fe)
+reuses decoded weights across tiles. Basalt changed [scale selection](https://github.com/jesdga95/basalt/commit/93c5477b3)
+and [stage barriers](https://github.com/jesdga95/basalt/commit/e51704526).
+Map these ideas to Nano’s 272-byte units. Never borrow a preceding byte
+outside a record. Preserve scale range, activation casts and output order.
+Check partial stages, zero jobs, uneven passes, bank edges and all legal
+tails with the Op oracle. Measure plan, up, down and complete prefill
+including H2D. Stop if copies hide the kernel improvement.
+
+### 7. Remove exposed prompt tails and redundant conversions
+
+Use [Basalt’s sparse pass balancing](https://github.com/jesdga95/basalt/commit/b83c230ec)
+only where traces show a short extra wave. At fixed scratch capacity
+redistribute **whole queries** across adjacent passes, preserving each
+query’s key order and absolute positions. Test 8,192-key shard boundaries,
+partial prefix restores and the final short chunk. This is independent
+of the rejected 8K decode graph.
+
+For [GDP](../../src/models/mistral5/execution/gdp.cpp) inspect the exact
+producer/consumer pair selected for each projection. [Basalt’s dual
+input write](https://github.com/jesdga95/basalt/commit/c9c50d7c3)
+applies only where the same represented input feeds two required formats.
+Keep the BF16 observer and adapter values, fuse only a demonstrated
+duplicate conversion and verify stored codes and scales. The 576 MiB
+input parent removal and three-accumulator latent kernel already landed.
+
+### Source coverage and exclusions
+
+Reviewed [Basalt main](https://github.com/jesdga95/basalt/compare/245cb9519...b5ac979c8)
+(15 subsequent commits, latest release v0.10.0),
+[Strata upstream](https://github.com/Niko1221/Strata/tree/1503ce9f3b2b175c7b1feb74c1f2dd5cf58656e2)
+and [the Nano fork](https://github.com/RubenTorney/Strata/tree/b1e0ea5bbb1ef346e73863ea9a4a7cfbbb5c0b50).
+The fork’s [zero-row scanner](https://github.com/RubenTorney/Strata/commit/4c26af225)
+does not justify a new record format. Nano’s §3 sample found small
+nonzero codes even in near-dead rows. Do not prune by exponent. Its
+[adaptive split](https://github.com/RubenTorney/Strata/commit/549b51775)
+concerns prefill. Do not transpose its speedup to Nano’s CPU-assisted
+decode. Salvaging displaced records was estimated at only 0.4% for
+the initial two banks. Reopen only with more measured recoverable bytes.
+
+[NInfer master](https://github.com/Neroued/ninfer/tree/06013e643f84b02ed73b3b01a21ff26dfb3aa224),
+[dev](https://github.com/Neroued/ninfer/tree/dc60e8e94c3562386389b3ded024223e7000ffd1)
+and [NInfer-all master](https://github.com/iamwavecut/ninfer-all/tree/47d3a96b6885c2fd3e97ac75f94f75832d6988cd)
+had unchanged tips. Dev’s grouped Q4 top-K targets unscreened projection,
+while the default MTP path uses the screen. NInfer-all’s new open PR
+is discussed in rank 2. Do not reopen the retrained MTP comparison
+(1,852 versus 1,848 rounds), DFlash2, or previously rejected graph
+variants without new evidence. Record results in §16.11 and update this
+ranking as trials close.

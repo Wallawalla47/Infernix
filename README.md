@@ -5,7 +5,7 @@
   </picture>
 </h1>
 
-<p align="center"><b>Fast local agents on one RTX 5090: leading Qwen models and Inkling 2 Mini, Windows first.</b></p>
+<p align="center"><b>Fast local agents on one RTX 5090: leading Qwen models, Mistral 5 Nano and Inkling 2 Mini, Windows first.</b></p>
 
 Infernix is a C++/CUDA inference engine for running agentic workloads on one NVIDIA RTX 5090. It began as a
 fork of [NInfer](https://github.com/Neroued/ninfer) by [Neroued](https://github.com/Neroued) and reads NInfer's
@@ -19,8 +19,8 @@ fork of [NInfer](https://github.com/Neroued/ninfer) by [Neroued](https://github.
 
 - **Made for one GPU and agentic workloads.** Built and tuned for the RTX 5090 (and the similar RTX PRO 6000
   Blackwell) to run coding and agent workloads on the leading local models: Qwen4-35B-A3B, Qwen3.8-Flash-Next
-  (its experts stream from system RAM), Qwen3.8-27B, Qwen3.6, Ornith-1.5-122B, Thinking Machines' Inkling 2 Mini and
-  Meta's Muse Glimmer 1.5 30B.
+  (its experts stream from system RAM), Qwen3.8-27B, Qwen3.6, Ornith-1.5-122B, Mistral 5 Nano (95B, its experts in
+  system RAM too), Thinking Machines' Inkling 2 Mini and Meta's Muse Glimmer 1.5 30B.
 - **Windows first.** Native Windows builds and a release zip, measured on Windows 11 and designed around
   Windows' GPU memory rules: it can use the VRAM the per-process budget holds back (`--vram-past-budget`),
   pins experts within Windows' page-locking limit and opts out of power throttling. Linux and WSL2 are supported too.
@@ -38,7 +38,9 @@ fork of [NInfer](https://github.com/Neroued/ninfer) by [Neroued](https://github.
   for expert activations, for faster vs more accurate prefill, with the launch parameters `--a16-activations`,
   `--a8-activations` and `--expert-a4-activations`. The one exception is Qwen4-35B-A3B Dense8, whose prompts take
   8-bit activation routes by default (23-28 % faster, still numerically closer to Qwen's FP8 model than SGLang, by
-  about two standard errors); its `--a16-activations` keeps the 16-bit class.
+  about two standard errors); its `--a16-activations` keeps the 16-bit class. Mistral 5 Nano's activations stay at 16
+  bits, but its large 16-bit dense matrices are converted to 8 bits while loading: `--weights exact` keeps them as
+  published ([what it costs](docs/mistral5-nano.md#quality)).
 - **Many KV-cache formats.** Rotated INT8 (recommended), K8V4, FP8, NVFP4, the 2-4-bit VQ2 and K4V2, BF16,
   and **bf16p**: BF16 packed losslessly into about 12 bits a value, so the same memory holds 1.31 times the
   tokens with exactly BF16's output.
@@ -161,6 +163,13 @@ and video):
 infernix-serve.exe Muse-Glimmer-1.5-30B-NVFP4-Infernix.infernix --max-context auto --kv-dtype int8 --spec dflash2 --draft-tokens auto
 ```
 
+**Mistral 5 Nano** (experts in about 46 GiB of RAM; needs a build from `main` or a release after
+`windows-2026.12.15`; add `--vision` for images):
+
+```bat
+infernix-serve.exe Mistral-5-Nano-95B-A7B-Infernix-00001-of-00002.infernix --max-context 262144 --kv-dtype int8 --spec auto
+```
+
 **Ornith-1.5-122B** (experts in about 70 GiB of RAM):
 
 ```bat
@@ -172,20 +181,12 @@ option, `--config FILE` reads them from a TOML file ([example](infernix.example.
 `--prefix-cache-file PATH` keeps the prefix cache across restarts. More:
 [recommended settings per model](docs/cli.md#recommended-settings-per-model), [serving](docs/serving.md),
 and the [Qwen4-35B-A3B](docs/qwen4-35b-a3b.md), [Qwen3.8-Flash-Next](docs/qwen3_8-flash-next.md),
-[Inkling 2 Mini](docs/inkling2-mini.md), [Muse Glimmer 1.5](docs/muse-glimmer.md) and
-[Qwen3.5-122B-A10B](docs/qwen3_5-122b.md) guides.
+[Inkling 2 Mini](docs/inkling2-mini.md), [Muse Glimmer 1.5](docs/muse-glimmer.md),
+[Mistral 5 Nano](docs/mistral5-nano.md) and [Qwen3.5-122B-A10B](docs/qwen3_5-122b.md) guides.
 
 ## Models
 
-**In development on this branch.** Mistral 5 Nano supports
-[plain text generation](docs/cli.md#mistral-5-nano-text-generation) and
-[offline scoring](docs/perplexity.md#mistral-5-nano) from a locally converted
-artifact. It requires about 46.12 GiB of pinned RAM in addition to staging
-and the RAM reserve. It drafts with the bundled MTP and takes images,
-tools, LoRA adapters and ablation sidecars. Release qualification is
-pending.
-
-Every model below runs on the latest release, except Muse Glimmer 1.5, which needs a newer build. Each repository's
+Every model below runs on the latest release, except Muse Glimmer 1.5 and Mistral 5 Nano, which need a newer build. Each repository's
 model card gives its files, requirements, quality and speed. To convert your own checkpoints: `python -m tools.convert`
 ([weight conversion](docs/weight-conversion.md)).
 
@@ -307,6 +308,17 @@ or later, or a release after `windows-2026.12.15`.
 | Repository | From | Notes |
 |---|---|---|
 | **[Muse-Glimmer-1.5-30B-NVFP4-Infernix](https://huggingface.co/wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix)** | [meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | Meta's NVFP4 weights unchanged, with the vision tower and Meta's [DFlash2 drafter](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant); one file of 19.3 GB |
+
+### Mistral 5 Nano
+
+Mistral's 95B mixture of experts (NemoChonk Nano 95B-A7B Preview) with about 7B active, on one 32 GB GPU with its routed
+experts in system RAM ([guide](docs/mistral5-nano.md)): text and images, up to 1,048,576 tokens of context, and the
+model's own MTP layer as the drafter. It needs about 46 GiB of free RAM (64 GB installed) and a build from `main` of
+20 December 2026 or later, or a release after `windows-2026.12.15`.
+
+| Repository | From | Notes |
+|---|---|---|
+| **[Mistral-5-Nano-95B-A7B-Infernix](https://huggingface.co/wallawalla47/Mistral-5-Nano-95B-A7B-Infernix)** | [mistralai/NemoChonk-Nano-95B-A7B-Preview](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview) | Mistral's MXFP4 experts and 16-bit dense weights as published, with the vision encoder and the MTP drafter; two files of 62.9 GB in all. Mistral's licence requires a separate licence for hosted services and for companies with more than 1 billion US dollars of yearly revenue |
 
 ### Adapters and sidecars
 
@@ -690,7 +702,8 @@ Podman takes the same commands, with `--device nvidia.com/gpu=0` in place of `--
 [Launcher](docs/launcher.md), [CLI](docs/cli.md), [serving](docs/serving.md),
 [Qwen4-35B-A3B](docs/qwen4-35b-a3b.md), [Qwen3.8-Flash-Next](docs/qwen3_8-flash-next.md),
 [Qwen3.5-122B-A10B](docs/qwen3_5-122b.md),
-[Inkling 2 Mini](docs/inkling2-mini.md), [Muse Glimmer 1.5](docs/muse-glimmer.md), [LoRA adapters](docs/lora.md),
+[Inkling 2 Mini](docs/inkling2-mini.md), [Muse Glimmer 1.5](docs/muse-glimmer.md),
+[Mistral 5 Nano](docs/mistral5-nano.md), [LoRA adapters](docs/lora.md),
 [loop adapters](docs/looped-qwen.md),
 [ablation sidecars](docs/ablate.md),
 [performance](docs/performance.md), [quality](docs/quality.md) and the [documentation map](docs/README.md).

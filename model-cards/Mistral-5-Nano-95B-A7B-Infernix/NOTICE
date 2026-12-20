@@ -1,0 +1,28 @@
+Mistral-5-Nano-95B-A7B-Infernix
+A conversion of mistralai/NemoChonk-Nano-95B-A7B-Preview for Infernix, by Wallawalla47.
+It is not made, reviewed or endorsed by Mistral.
+
+Attribution notice: 2026 - Mistral
+
+Mistral 5 Nano is published under the Mistral 5 Ecosystem Open-Weight License (see
+LICENSE.md), which also applies to this conversion. Source:
+
+  https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview
+  revision 9cd610c3f4de49ebdaed5ca745acee74757713d6
+
+------------------------------------------------------------------------------
+Changes made in this conversion:
+
+  - The checkpoint was converted into one Infernix v3 artifact in two files, with the
+    components text, mtp and vision (recipe mistral5_nano of Infernix's tools.convert).
+  - The routed experts keep the checkpoint's MXFP4 codes and scales; they are packed in
+    the layout Infernix's kernels read.
+  - The dense matrices, embedding, output head and vision encoder keep the checkpoint's
+    values. Matrices that read the same input are joined into one.
+  - The MTP layer, used only to draft, was quantized: its projections to 8 bits and its
+    experts to 2 bits.
+  - Added, computed from the output head: a 4-bit copy of 131,072 of its rows for
+    drafting, and 2-bit copies that find candidate tokens.
+  - Tokenizer: stored unchanged as an artifact resource.
+  - LICENSE.md is Mistral's file. README.md, NOTICE and config.json were written for
+    this repository.
