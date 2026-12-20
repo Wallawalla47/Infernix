@@ -1,6 +1,13 @@
 # Muse Glimmer 1.5 30B NVFP4
 
-This workflow prepares the pinned [Meta NVFP4 release][target] and the matching
+The converted artifact is published as [Muse-Glimmer-1.5-30B-NVFP4-Infernix](https://huggingface.co/wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix):
+one file of 19.3 GB with the text model, its vision tower and its DFlash2 drafter. Download it and go to [Run](#run):
+
+```text
+hf download wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix Muse-Glimmer-1.5-30B-NVFP4-Infernix.infernix --local-dir <dir>
+```
+
+To make the same artifact yourself, follow the next three sections. This workflow prepares the pinned [Meta NVFP4 release][target] and the matching
 [official DFlash2 assistant][assistant]. It validates downloaded bytes before
 conversion, then reopens and audits the resulting Infernix v3 artifact: one file with
 the text model, its vision tower and its DFlash2 drafter.
@@ -100,10 +107,10 @@ it does not replace an inference parity test. See
 ## Run
 
 Muse Glimmer 1.5 needs an SM120 GPU and is tuned on the RTX 5090. The ordinary build runs it; no build option is needed.
-With the prepared file on Windows:
+On Windows, with the downloaded file (or the one you prepared):
 
 ```powershell
-$model = '.\muse-artifacts\muse-glimmer-1.5-30b-nvfp4.infernix'
+$model = '.\Muse-Glimmer-1.5-30B-NVFP4-Infernix.infernix'
 infernix $model --spec dflash2 --draft-tokens auto --prompt 'Explain how a bicycle stays upright.'
 infernix-serve $model --spec dflash2 --draft-tokens auto --vision --max-concurrency 4 --host 127.0.0.1 --port 8080
 ```

@@ -1,0 +1,32 @@
+Muse-Glimmer-1.5-30B-NVFP4-Infernix
+A conversion of meta-models/Muse-Glimmer-1.5-30B-NVFP4 and of its DFlash2 drafter,
+meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant, for Infernix, by Wallawalla47.
+It is not made, reviewed or endorsed by Meta.
+
+Muse Glimmer 1.5 is by Meta Superintelligence Labs, published under the Apache
+License, Version 2.0 (see LICENSE). Sources of this conversion:
+
+  https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4
+  revision 10be8b0abc62ea899ac715f7d9ad29517b203604 (text model and vision encoder)
+
+  https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant
+  revision 29586efd3008f8df8f0c6fd573ec283e3cd85e43 (DFlash2 drafter)
+
+Meta's Muse Glimmer Usage Policy applies to the model's use. USAGE_POLICY.md is the
+copy in the drafter's repository at the revision above; Meta keeps the latest one at
+https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B/blob/main/USAGE_POLICY.md
+
+------------------------------------------------------------------------------
+Changes made in this conversion (Apache License 2.0, Section 4(b)):
+
+  - The two checkpoints were converted into one Infernix v3 artifact,
+    Muse-Glimmer-1.5-30B-NVFP4-Infernix.infernix, with the components text, vision
+    and dflash2 (recipe muse_glimmer_1_5_nvfp4 of Infernix's tools.convert).
+  - The quantized weights keep the codes and scales of the checkpoints; nothing is
+    quantized again. They are packed in the layouts Infernix's kernels read, and
+    matrices that read the same input are joined into one.
+  - Norms and the other unquantized weights keep their values.
+  - Tokenizer, chat template, generation and processor configs: stored unchanged as
+    artifact resources.
+  - LICENSE and USAGE_POLICY.md are Meta's files. README.md, NOTICE and config.json
+    (metadata only, not Meta's config.json) were written for this repository.

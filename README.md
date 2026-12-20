@@ -154,11 +154,11 @@ using VRAM only while it encodes an image):
 infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtype int8 --spec dspark --draft-tokens auto --lm-head-draft
 ```
 
-**Muse Glimmer 1.5 30B** (the file made from Meta's releases as [its guide](docs/muse-glimmer.md#prepare) says; add
-`--vision` for images and video):
+**Muse Glimmer 1.5 30B** (needs a build from `main` or a release after `windows-2026.12.15`; add `--vision` for images
+and video):
 
 ```bat
-infernix-serve.exe muse-glimmer-1.5-30b-nvfp4.infernix --max-context auto --kv-dtype int8 --spec dflash2 --draft-tokens auto
+infernix-serve.exe Muse-Glimmer-1.5-30B-NVFP4-Infernix.infernix --max-context auto --kv-dtype int8 --spec dflash2 --draft-tokens auto
 ```
 
 **Ornith-1.5-122B** (experts in about 70 GiB of RAM):
@@ -177,9 +177,9 @@ and the [Qwen4-35B-A3B](docs/qwen4-35b-a3b.md), [Qwen3.8-Flash-Next](docs/qwen3_
 
 ## Models
 
-Every model below runs on the latest release. Each repository's model card gives its files, requirements, quality and
-speed. To convert your own
-checkpoints: `python -m tools.convert` ([weight conversion](docs/weight-conversion.md)).
+Every model below runs on the latest release, except Muse Glimmer 1.5, which needs a newer build. Each repository's
+model card gives its files, requirements, quality and speed. To convert your own checkpoints: `python -m tools.convert`
+([weight conversion](docs/weight-conversion.md)).
 
 ### Qwen4-35B-A3B
 
@@ -293,10 +293,12 @@ DSpark on short prompts and slower on long contexts and in agentic use
 
 ### Muse Glimmer 1.5 30B
 
-Meta's dense model, resident in VRAM, with its vision tower and its DFlash2 drafter. There is no converted download: one
-command fetches [Meta's NVFP4 release](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) and the matching
-[assistant](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant) and writes one file with both
-([guide](docs/muse-glimmer.md)).
+Meta's dense model, resident in VRAM ([guide](docs/muse-glimmer.md)). It needs a build from `main` of 20 December 2026
+or later, or a release after `windows-2026.12.15`.
+
+| Repository | From | Notes |
+|---|---|---|
+| **[Muse-Glimmer-1.5-30B-NVFP4-Infernix](https://huggingface.co/wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix)** | [meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | Meta's NVFP4 weights unchanged, with the vision tower and Meta's [DFlash2 drafter](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant); one file of 19.3 GB |
 
 ### Adapters and sidecars
 

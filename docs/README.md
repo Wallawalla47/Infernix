@@ -14,7 +14,7 @@ run the CLI or HTTP server.
 | [Qwen4-35B-A3B](qwen4-35b-a3b.md) | Qwen4's 35B MoE resident on one RTX 5090 (in progress): conversion from RadixArk's NVFP4 with the MTP and DFlash2 drafters and the vision tower bundled, running, drafting, what is not supported yet |
 | [Qwen3.5-122B-A10B](qwen3_5-122b.md) | Ornith-1.5-122B-NVFP4 and its UNCENSORED export with offloaded experts (in progress): requirements, conversion and verification, running, measured speed |
 | [Inkling 2 Mini](inkling2-mini.md) | Thinking Machines' looped model resident on one RTX 5090: requirements, running, what is not supported yet, DSpark, the DFlash2 companion and `--lm-head-draft`, precision routes, KV formats, images, conversion and the token ranking |
-| [Muse Glimmer 1.5](muse-glimmer.md) | Meta's dense 30B with vision resident on one RTX 5090: preparing the artifact from the official NVFP4 release, running, the DFlash2 drafter, KV formats, images and video, adapters, reproducible and lossless output |
+| [Muse Glimmer 1.5](muse-glimmer.md) | Meta's dense 30B with vision resident on one RTX 5090: the published artifact or preparing it from the official NVFP4 release, running, the DFlash2 drafter, KV formats, images and video, adapters, reproducible and lossless output |
 | [Ngram copy proposals](ngram.md) | optional copy acceleration alongside MTP, DFlash or DFlash2 at any concurrency |
 | [Ablation sidecars](ablate.md) | `--ablate`: directional ablation (refusal removal) applied to any model at runtime; the sidecar format, what it cuts, memory and speed |
 | [Fitting an ablation sidecar](ablate-fitting.md) | `tools/ablate`: fitting a refusal-ablation sidecar for your own setup and evaluating it; prompt sets, requirements, time, reading the results |
