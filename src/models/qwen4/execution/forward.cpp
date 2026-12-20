@@ -368,7 +368,7 @@ ops::offloaded_moe::WideA16 Forward::expert_wide_a16(const MoeParameters& p) con
     // is built for runs every job on it, whatever the job's column count, unless a fast path above takes the call.
     // Decode and verification calls keep the exact route (the narrow kernels and, for jobs of more than eight
     // columns, the limb route: the same bits). The route computes every expert on the GPU: only a Program of resident
-    // banks takes it (ForwardFastPaths::expert_b16_prompt), whose calls have no CPU or fetch channel.
+    // banks takes it (ForwardFastPaths::expert_b16_prompt, the default route), whose calls have no CPU or fetch channel.
     const bool b16_prompt = eager_chunk_ && fast_.expert_b16_prompt && nvfp4_a16 &&
                             ops::offloaded_moe::b16_shape(p.bank->shape());
     const bool fp8_prompt = format == QType::FP8_E4M3FN_B128 && eager_chunk_;

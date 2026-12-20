@@ -530,8 +530,8 @@ slower on short prompts at one to four requests, and 7 % and 14 % faster after t
   for every value within 2^8 of its group's largest) and each group's exact integer sum times its weight scale added in
   FP32, instead of BF16 MMA over weights rounded to BF16. More precise than the route it replaces (RMS error against
   FP64 sums 0.58-0.92x) and prompts 2.4-3.6 % faster (two windows, INT8 KV, 2026-12-05); every prompt call of those projections takes it whatever its
-  width, so a prompt's bits do not depend on where its calls start. The 16-bit prompt experts (`--reproducible`, and
-  `--a16-activations` with `--no-fast-path expert-a4-residual-3`; the bit-exact artifact's default from 2026-12-05 until
+  width, so a prompt's bits do not depend on where its calls start. The 16-bit prompt experts (`--a16-activations` with
+  `--no-fast-path expert-a4-residual-3`; `--reproducible` from 2026-12-05 to 2026-12-20; the bit-exact artifact's default from 2026-12-05 until
   the three A4 terms below; the FP8 artifact's
   block-FP8 experts take `expert-fp8-pair`, below) run every expert of a prompt call on BF16 tensor cores with FP32
   sums, one arithmetic at every width, so a prompt token's bits depend on neither the chunk width nor the other tokens
@@ -540,8 +540,8 @@ slower on short prompts at one to four requests, and 7 % and 14 % faster after t
   2026-12-12 and with `--a16-activations` since, its default taking `--a8-activations`' routes below; by the owner's
   rule: about the 16-bit route's quality and faster than the fastest 16-bit route): x and h as three NVFP4 terms each,
   each term holding what the ones before it left, on the FP4 tensor cores. Experts with at most 8 of a call's columns
-  keep 16 bits, so an expert's arithmetic follows its column count (a request-coupling path; `--reproducible` keeps the
-  16-bit prompt experts, as `--no-fast-path expert-a4-residual-3` does where the path runs: on Dense8 beside
+  keep 16 bits, so an expert's arithmetic follows its column count (a request-coupling path; `--reproducible` runs the
+  exact 16-bit sums in prompts too, and `--no-fast-path expert-a4-residual-3` the 16-bit prompt experts where the path runs: on Dense8 beside
   `--a16-activations`, since alone it is refused there, where the default runs two terms). Against the bit-exact artifact's lossless route (4,096-token windows, stride 3,072, 112,641
   positions, INT8 KV), on Dense8 it reads KL 0.019360 and top-1 agreement 94.28 % against the 16-bit route's 0.019344
   and 94.31 % (KL 0.0115 from Dense8's 16-bit route), on the bit-exact artifact 0.018876 and 94.45 % against 0.018633
@@ -613,11 +613,14 @@ slower on short prompts at one to four requests, and 7 % and 14 % faster after t
   artifacts.
 - `--reproducible` turns these paths off: a request's output then never depends on the other requests (decoding beside
   others included). A conversation then resumes from the prefix cache only at multiples of the 4,096-token prefill
-  chunk.
+  chunk. Its prompt experts run the exact 16-bit sums of decode (since 2026-12-20; BF16 tensor cores from 2026-12-05
+  until then), in VRAM and in RAM alike: a start falls back to experts in RAM when other programs hold the VRAM, and
+  before that change the fallback gave a request other text. Its prompts are 19-20 % slower for it
+  (Dense8, 4,096 and 16,384 tokens; [measurement](maintainer/model-quality.md#68-exact-route-numerics-changes)).
 - `--lossless` computes every operation correctly rounded (text, `--kv-dtype bf16`, no speculation).
 - Quality against the bit-exact artifact's lossless route (the perplexity corpus's quick set, 261,161 scored tokens,
   4,096-token windows; 2026-12-04, before `expert-a4-residual`: the default rows ran 16-bit prompt experts, as
-  `--reproducible` did before its BF16 prompt experts of 2026-12-05; the three A4 terms of 2026-12-06, both NVFP4
+  `--reproducible` did before 2026-12-05 and does again since 2026-12-20; the three A4 terms of 2026-12-06, both NVFP4
   artifacts' defaults then and `--a16-activations` on Dense8 since 2026-12-12, are compared on other windows above):
 
   | Artifact and route | Perplexity | KL divergence | Top-1 agreement |

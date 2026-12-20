@@ -36,8 +36,8 @@
 // scored (long texts: the logits of every position would not fit on disk). Several such texts are
 // scored in order with one model load. --expert-b16-prompt, anywhere, runs the dump's prefill calls on the
 // 16-bit experts' prompt class (ForwardFastPaths::expert_b16_prompt), as an Engine whose routed experts stay
-// resident runs them on every route but the lossless one: the reference infernix_qwen4_score_real_test judges such
-// an Engine against (the experts are still read from the pinned bank; where they live changes no arithmetic).
+// resident runs them on the default route without expert-a4-residual-3: the reference
+// infernix_qwen4_score_real_test judges such an Engine against (the experts are still read from the pinned bank; where they live changes no arithmetic).
 // --rope-yarn-factor F, anywhere, loads the model with that text
 // YaRN factor (contexts up to the native positions times F); --expert-a4-activations, anywhere, runs
 // the routed experts of FP4-Local or Qwen4-35B-A3B with 4-bit activations; and

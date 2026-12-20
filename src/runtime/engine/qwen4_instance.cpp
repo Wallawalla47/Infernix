@@ -765,8 +765,10 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // infernix-serve --plan counted (about 445 MiB at 16,384 tokens, 136 at the default 4,096), --a8-activations ~14 KB.
     program_options.fast_paths                   = fast.forward();
     // The 16-bit experts' prompt class on BF16 tensor cores where every expert stays resident (the route computes every
-    // job on the GPU; ForwardFastPaths::expert_b16_prompt), on every route but the lossless one (its own Forward).
-    program_options.fast_paths.expert_b16_prompt = resident_experts && !options.lossless;
+    // job on the GPU; ForwardFastPaths::expert_b16_prompt), on the default route alone. The reproducible route keeps the
+    // exact limbs, the bits of offloaded experts: a start falls back to those when other programs hold the VRAM, which
+    // must not change a request's output. The lossless route runs its own Forward.
+    program_options.fast_paths.expert_b16_prompt = resident_experts && options.fast_paths;
     program_options.free_cache_resume            = fast.selected(FastPath::FreeCacheResume);
     program_options.preemption                   = fast.selected(FastPath::Preemption);
     program_options.prefill_groups               = fast.selected(FastPath::PrefillGroups);
@@ -1650,7 +1652,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         if (instance->model->config().text.moe.a16_decode) { signature += ";decode_experts=a16"; }
         // The 16-bit experts' prompt arithmetic (Qwen4-35B-A3B NVFP4: two A4 terms under --a8-activations, Dense8's
         // default, expert-a4-residual-3's three under --a16-activations and by default on the bit-exact artifact, the
-        // BF16 prompt route under --reproducible or without expert-a4-residual-3; its FP8
+        // BF16 prompt route without expert-a4-residual-3, the exact limbs under --reproducible; its FP8
         // import's block-FP8 experts on expert-fp8-pair's two MXFP8 terms by default, one under --a8-activations, the
         // exact limbs under --reproducible; elsewhere --a8-activations' 8-bit tiles; W4A4 under
         // --expert-a4-activations, MoeConfig::a4_prompts): prompt-computed state differs between them.

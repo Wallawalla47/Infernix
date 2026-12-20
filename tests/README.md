@@ -598,6 +598,11 @@ reproducible route the ids must be equal; on both routes no graph may be capture
 prints each Engine's construction time and free VRAM. It reads `INFERNIX_QWEN4_ARTIFACT`, `INFERNIX_QWEN4_NGRAM`,
 `INFERNIX_QWEN4_DFLASH2` (dflash2 skips without it) and `INFERNIX_QWEN4_KV`.
 
+`infernix_qwen4_expert_placement_real_test` runs the reproducible route on an NVFP4 Qwen4-35B-A3B artifact with its routed
+experts in VRAM and then in RAM (`INFERNIX_EXPERT_RAM_MIB`, default 18,600): 256 log-probabilities after prompts of 40 to
+9,000 tokens must be equal bit for bit, and two chat prompts' greedy ids equal, alone and together. It skips where the
+experts do not stay in VRAM (Flash-Next, FP8, or a card other programs fill) and drafts with `INFERNIX_QWEN4_DFLASH2`.
+
 `infernix_qwen4_fork_route_real_test` (argument `mtp`; `dflash2` in
 `infernix_qwen4_fork_route_dflash2_real_test`) starts an Engine per drafter with seven drafts and
 two lanes on the default expert layout and runs a code prompt alone and two together: at every width every decode or

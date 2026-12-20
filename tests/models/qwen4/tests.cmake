@@ -412,6 +412,14 @@ infernix_add_real_case(infernix_qwen4_wide_plan_dflash2_real_test FAMILY qwen4 M
 # dspine2 needs Qwen4-35B-A3B's FP8 artifact and INFERNIX_QWEN4_DSPINE2.
 infernix_add_real_case(infernix_qwen4_wide_plan_dspine2_real_test FAMILY qwen4 MEMBER wide_plan ARGS dspine2 SOLO)
 
+# The reproducible route with the routed experts resident in VRAM against offloaded to RAM: the same bits. It needs an
+# NVFP4 Qwen4-35B-A3B artifact, whose experts fit the card, and skips on every other.
+infernix_add_real_case(infernix_qwen4_expert_placement_real_test
+  FAMILY qwen4
+  SOLO
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_placement_real.cpp"
+  LIBRARIES infernix_engine)
+
 # MTP drafts (one-hot and sampled-mtp-drafts) and a DFlash2 companion drafter (--draft-model) against
 # one plain-decoding reference: the sampler's output distribution, greedy tokens, concurrency and the
 # drafter's ring through a prefix resume.

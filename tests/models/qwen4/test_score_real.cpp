@@ -20,11 +20,11 @@
 //
 // TOKENS holds ids separated by commas or whitespace; REFERENCE is the dump of the same ids (int32
 // vocabulary, int32 rows, then one FP32 row per position). INFERNIX_EXPERT_RAM_MIB selects the SSD tier.
-// An Engine whose routed experts all stay resident (Qwen4-35B-A3B without INFERNIX_EXPERT_RAM_MIB) runs its prompt
-// calls' NVFP4 W4A16 experts on the 16-bit prompt class on every route but the lossless one (qwen4_35b_a3b-design.md
-// §9.4; --no-fast-paths keeps it): its REFERENCE is a dump taken with --expert-b16-prompt. An offloaded Engine's is
-// one without (2026-12-14, the 35B Dense8, 352 tokens at chunk 256 and INT8 KV, --no-fast-paths: resident against the
-// plain dump mean |dlogp| 0.048, top-1 96.9 %, as if a defect; offloaded 0.00031, 100 %).
+// With --no-fast-paths the REFERENCE is the plain dump wherever the routed experts are (since 2026-12-20; before, a
+// resident Engine ran the BF16 prompt class there). An Engine whose routed experts stay resident (Qwen4-35B-A3B without
+// INFERNIX_EXPERT_RAM_MIB) still runs that class on the default route without expert-a4-residual-3
+// (qwen4_35b_a3b-design.md §9.4): its REFERENCE is a dump taken with --expert-b16-prompt, since against the plain one
+// the arithmetic alone reads as a defect (2026-12-14, Dense8, 352 tokens at chunk 256: mean |dlogp| 0.048, top-1 96.9 %).
 // The dump runs none of the default fast paths: --no-fast-paths runs the Engine on the same kernels. These criteria
 // are the reproducible route's: a fast path that changes the scores is judged by its certification against the
 // stored reference (model-quality.md 6.1), not here. On the default route NVIDIA NVFP4 QAD Dense8's scoring runs
