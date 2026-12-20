@@ -7,6 +7,7 @@
 #include "models/mistral5/program/transactions.h"
 #include "models/mistral5/program/state.h"
 #include "ops/offloaded_sparse_moe/cpu/miss_service.h"
+#include "runtime/expert_offload/elastic_frames.h"
 #include "runtime/expert_offload/expert_residency.h"
 #include "runtime/expert_offload/expert_state.h"
 #include "runtime/expert_offload/host_expert_tier.h"
@@ -129,6 +130,9 @@ public:
     void start_expert_history(const EngineOptions& options, std::string identity,
                               const ExpertTierPlan* tier = nullptr, LoadSummary* load = nullptr);
     void start_graphs(VramBudgetSource& vram, std::uint64_t allowance);
+    // After the graphs: the frames follow free VRAM from here on. Keeps
+    // enough of them to lend the image encoder its workspace.
+    void start_elastic(std::unique_ptr<VramBudgetSource> vram, std::optional<std::uint64_t> headroom);
     void start_prefix(const ContextCacheOptions& options);
     void start_prefix_pressure(const EngineOptions& options, bool automatic);
     runtime::prefix_cache::PersistResult attach_prefix_file(const std::filesystem::path& path,
@@ -198,6 +202,7 @@ public:
     void maintain() {
         hybrid_poll_storage();
         if (pressure_) { pressure_->maintain(true); }
+        follow_vram(true);
         save_expert_state(false);
     }
     void maintain_busy() {
@@ -205,9 +210,11 @@ public:
         // maintenance. Only that call may consume a promotion's
         // completion and request a new admission scan.
         if (pressure_) { pressure_->maintain(false); }
+        follow_vram(false);
     }
     void set_maintenance_waker(std::function<void()> wake) {
         if (pressure_) { pressure_->set_waker(wake); }
+        if (elastic_) { elastic_->set_waker(wake); }
         if (prefix_ && prefix_->ssd()) { prefix_->ssd()->set_waker(std::move(wake)); }
     }
     std::uint64_t engine_thread_cpus() const noexcept { return 0; }
@@ -218,6 +225,7 @@ private:
     void finish_tier(std::span<const std::uint32_t> order, LoadSummary& load);
     void close_tier_round() noexcept;
     void start_expert_status();
+    void follow_vram(bool idle);
     [[nodiscard]] std::uint64_t host_expert_bytes() const noexcept;
     [[nodiscard]] std::uint64_t channel_staging() const noexcept;
     void start_cpu_assist(const EngineOptions& options, const std::string& identity);
@@ -373,6 +381,9 @@ private:
     // Wide prompt calls copy each layer's likely misses two layers
     // early. likely_ marks them for the call.
     std::unique_ptr<runtime::expert_offload::ExpertStream> ahead_;
+    // Its monitor thread stops before the cache goes.
+    std::unique_ptr<VramBudgetSource> vram_;
+    std::unique_ptr<runtime::expert_offload::ElasticFrames> elastic_;
     std::vector<std::uint8_t> likely_;
     void start_ahead();
     [[nodiscard]] std::size_t ahead_bytes(int columns, std::size_t room) const;

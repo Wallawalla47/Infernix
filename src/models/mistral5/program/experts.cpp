@@ -128,6 +128,35 @@ void Program::start_cache(std::uint32_t frames, VramBudgetSource& vram, runtime:
     cache_ = std::move(cache);
 }
 
+void Program::start_elastic(std::unique_ptr<VramBudgetSource> vram, std::optional<std::uint64_t> headroom) {
+    namespace eo = runtime::expert_offload;
+    if (elastic_ || !vram) { throw std::logic_error("invalid Mistral 5 elastic frame start"); }
+    if (!cache_ || !cache_->frames() || !cache_->elastic()) { return; }
+    std::uint32_t floor = 0;
+    if (plan_.vision_required > plan_.vision_window.bytes) {
+        // The smallest cache that can still lend the encoder's window.
+        std::uint32_t low = 1, high = cache_->frames();
+        while (low < high) {
+            const auto mid = low + (high - low) / 2;
+            if (cache_->lend_capacity(mid).lends(plan_.vision_required)) { high = mid; } else { low = mid + 1; }
+        }
+        floor = low;
+    }
+    vram_ = std::move(vram);
+    elastic_ = std::make_unique<eo::ElasticFrames>(*cache_, *vram_, [this](const std::string& text, DiagnosticLevel level) {
+        expert_diagnostic(level, text);
+    });
+    elastic_->start({.headroom = headroom, .elastic = true, .frame_bytes = cache_->frame_bytes(),
+                     .max_frames = cache_->frame_limit()}, device_.device, eo::testing::vram_grow_delay(), floor);
+}
+
+// The Engine calls this between rounds. A commit still open keeps the
+// frames its routes name.
+void Program::follow_vram(bool idle) {
+    if (!elastic_ || pending_ || route_columns_ || has_context_transaction() || (tier_ && tier_->round_open())) { return; }
+    elastic_->apply(device_.stream, idle);
+}
+
 void Program::expert_diagnostic(DiagnosticLevel level, const std::string& message) const noexcept {
     try {
         if (expert_observer_.enabled && !expert_observer_.enabled(level)) { return; }

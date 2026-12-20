@@ -28,6 +28,7 @@
 #include "infernix/types.h"
 #include "ops/offloaded_sparse_moe/cpu/fetch_channel.h"
 #include "ops/offloaded_sparse_moe/cpu/miss_service.h"
+#include "runtime/expert_offload/elastic_frames.h"
 #include "runtime/expert_offload/expert_bank.h"
 #include "runtime/expert_offload/expert_residency.h"
 #include "runtime/expert_offload/expert_state.h"
@@ -37,7 +38,6 @@
 #include "runtime/expert_offload/memory_plan.h"
 #include "runtime/expert_offload/placement.h"
 #include "runtime/expert_offload/route_trace.h"
-#include "runtime/expert_offload/vram_monitor.h"
 
 #include <cuda_runtime.h>
 
@@ -313,19 +313,19 @@ public:
     // ---- frames and memory ----
     // At a boundary (nothing in flight): resizes the frames to the control law's target. `idle`: no
     // request is active.
-    void apply_vram_target(cudaStream_t compute, bool idle);
+    void apply_vram_target(cudaStream_t compute, bool idle) { elastic_->apply(compute, idle); }
     // Device memory moves between the frames and another elastic pool (the Program's KV): take()
     // shrinks the frames by `bytes` (false: a lease holds them or the frames do not cover it), give()
     // grows them by `bytes`; both account the other pool to the control law.
-    [[nodiscard]] bool take_frames(std::uint64_t bytes, cudaStream_t compute);
-    void give_frames(std::uint64_t bytes, cudaStream_t compute);
+    [[nodiscard]] bool take_frames(std::uint64_t bytes, cudaStream_t compute) { return elastic_->take(bytes, compute); }
+    void give_frames(std::uint64_t bytes, cudaStream_t compute) { elastic_->give(bytes, compute); }
     // Frames the sizing would give the cache now beyond its current count (memory the other pool may
     // take first).
-    [[nodiscard]] std::uint32_t spare_frames() const;
-    void set_maintenance_waker(std::function<void()> waker);
+    [[nodiscard]] std::uint32_t spare_frames() const { return elastic_->spare(); }
+    void set_maintenance_waker(std::function<void()> waker) { elastic_->set_waker(std::move(waker)); }
     // A Program-side condition the monitor thread also wakes the idle engine for (the elastic KV's idle
     // shrink); it must be cheap and thread-safe.
-    void set_maintenance_due(std::function<bool()> due);
+    void set_maintenance_due(std::function<bool()> due) { elastic_->set_due(std::move(due)); }
     // Between requests: the VRAM target, and the saved state every ten minutes of rounds.
     void maintain(cudaStream_t compute);
     void save_state() noexcept;
@@ -408,13 +408,8 @@ private:
     void create_stream();
     void create_cpu_service();
     void size_frames(cudaStream_t compute);
-    // What a grow of the frames must still leave (growth_room): the elastic controller's bound now, else the
-    // startup sizing's headroom and reserve.
-    [[nodiscard]] GrowthLimit growth_limit() const;
     void warm_start(cudaStream_t compute);
     [[nodiscard]] VramDemand frame_demand(std::uint64_t frame_bytes) const;
-    void on_vram_snapshot(const VramSnapshot& snapshot);
-    [[nodiscard]] double vram_seconds() const;
     void diagnostic(const std::string& text, DiagnosticLevel level = DiagnosticLevel::Info) const noexcept;
     // A record's host address for the CPU and the rate probe: the pinned bank, or the tier's RAM copy; and its CSF
     // table when the bank's record is compressed (null: expanded).
@@ -484,18 +479,10 @@ private:
     // The stream's counters when the ring was lent (the copy-ahead's report at its return).
     ExpertStream::Stats stream_at_lease_;
 
-    // VRAM monitor (design §19.3.7).
     using Clock = std::chrono::steady_clock;
     VramSizing sizing_;
-    std::optional<VramControl> control_;
-    std::unique_ptr<VramMonitor> monitor_;
-    std::function<void()> waker_;
-    std::function<bool()> maintenance_due_; // guarded by vram_mutex_, as waker_
-    mutable std::mutex vram_mutex_;
-    std::uint32_t frames_now_ = 0, startup_frames_ = 0;
-    std::uint64_t pool_now_   = 0;
-    Clock::time_point vram_epoch_{};
-    bool pressure_warned_ = false, low_frames_warned_ = false;
+    // The frames' size at run time (the VRAM monitor, design §19.3.7). After the residency and the source it uses.
+    std::unique_ptr<ElasticFrames> elastic_;
 
     // Saved state.
     expert_cache::StateSaveSchedule state_schedule_;

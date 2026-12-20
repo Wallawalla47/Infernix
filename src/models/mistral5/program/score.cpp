@@ -323,7 +323,8 @@ MemorySummary Program::memory_summary() const {
     m.workspace = {workspace, fixed, m.workspace_logical_peak_bytes};
     if (cache_) {
         m.expert_cache = ExpertCacheMemorySummary{
-            .frames = cache_->frames(), .startup_frames = cache_->frames(),
+            .frames = cache_->frames(),
+            .startup_frames = elastic_ ? elastic_->startup_frames() : cache_->frames(),
             .routed_experts = sources_.size() * 512, .frame_bytes = cache_->frame_bytes(),
             .staging_bytes = plan_.staging.bytes + cache_->pinned_bytes() +
                              (cpu_ ? sizeof(std::uint32_t) : 0) + (fetch_ ? sizeof(std::uint32_t) : 0),

@@ -10,6 +10,7 @@
 #include "runtime/engine/instance_common.h"
 #include "runtime/engine/kv_capacity.h"
 #include "runtime/engine/model_instance.h"
+#include "core/vmm_arena.h"
 #include "runtime/expert_offload/memory_plan.h"
 
 #include <algorithm>
@@ -508,6 +509,11 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     const auto minimum = (o.max_context + 63) / 64;
     const auto maximum = minimum * o.max_concurrency;
     using Cache = expert_offload::ExpertResidency;
+    // KV and workspace never shrink, so their fit keeps the larger headroom
+    // of a fixed pool. Frames that follow free VRAM leave the smaller one.
+    const bool elastic = o.purpose == EnginePurpose::Generation && VmmArena::supported(device.device);
+    const auto frame_headroom = expert_offload::display_headroom(vram.display, elastic, o.vram_headroom_bytes);
+    const auto frame_room = headroom > frame_headroom && after > headroom ? headroom - frame_headroom : 0;
     const auto shape = m::expert_layout(static_cast<std::uint32_t>(geometry.config.ffns_of(m::Ffn::Moe)), o.lossless);
     if (!o.prefill_chunk) {
         // A wider prompt shares each expert transfer across more
@@ -559,10 +565,11 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         const auto bytes = Cache::table_bytes(shape, layout.columns()) +
                            (streamed ? keys * sizeof(const std::uint8_t*) : 0);
         const auto sizing = expert_offload::size_expert_frames(vram, {
-            .headroom = headroom, .graphs = graphs, .fixed = required + layout.bytes + bytes,
+            .headroom = frame_headroom, .elastic = elastic, .graphs = graphs,
+            .fixed = required + layout.bytes + bytes + (elastic ? graph_allowance : 0),
             .frame_bytes = stride, .max_frames = Cache::max_frames(shape)});
         const auto slack = expert_offload::pool_slack_frames(1, Cache::kChunkBytes, stride);
-        const auto room = budget - layout.bytes;
+        const auto room = budget + frame_room - layout.bytes;
         if (sizing.frames > slack && room > bytes + Cache::kChunkBytes &&
             host.available_commit >= ram + bytes && host.available_physical >= ram + bytes + o.ram_free_bytes) {
             const auto chunks = (room - bytes) / Cache::kChunkBytes;
@@ -571,7 +578,8 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
             if (trial_frames) { frames = std::min(frames, static_cast<std::uint32_t>(trial_frames)); }
             tables = bytes;
             frame_bytes = (frames * stride + Cache::kChunkBytes - 1) / Cache::kChunkBytes * Cache::kChunkBytes;
-            limit = {sizing.headroom, sizing.reserve};
+            // The graphs are captured after the frames are mapped.
+            limit = {sizing.headroom, sizing.reserve + (elastic ? graph_allowance : 0)};
         }
     };
     // Avoid permanently reserving scratch that a call can borrow from the
@@ -670,9 +678,10 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
             v.expert_frames = frames;
             v.expert_cache_bytes = frame_bytes;
         }
-        v.headroom_bytes = headroom;
+        v.headroom_bytes = frames ? frame_headroom : headroom;
         const auto occupied = layout.bytes + tables + frame_bytes;
-        v.left_bytes = budget > occupied ? budget - occupied : 0;
+        const auto total = budget + (frames ? frame_room : 0);
+        v.left_bytes = total > occupied ? total - occupied : 0;
         planned->ram.pinned_bytes = pinned + tables + context_bytes + channel + tier_pins;
         if (cache.enabled) { planned->ram.host_context_bytes = context_bytes; }
         planned->ram.experts_bytes = streamed ? tier_pins + tier_pageable : pinned - geometry.pinned_weights();
@@ -687,10 +696,10 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     if (!reason.empty()) { throw std::runtime_error(reason); }
     if (layout.bytes > budget) { throw std::runtime_error("Mistral 5 execution exceeds available VRAM"); }
     const SequenceCapacityCurve curve{64, pages, pages, layout.bytes + graph_allowance, payload / pages};
-    auto resolution = resolve_kv_capacity(o.kv_capacity, curve, fixed_room, 0);
+    auto resolution = resolve_kv_capacity(o.kv_capacity, curve, fixed_room + (frames ? frame_room : 0), 0);
     resolution.maximum_main_page_groups = maximum;
     resolution.minimum_runtime_reservation_bytes = minimum_bytes + graph_allowance;
-    resolution.automatic_headroom_bytes = headroom;
+    resolution.automatic_headroom_bytes = frames ? frame_headroom : headroom;
     planning.complete();
     ConstructedMistral5 out;
     auto& summary = out.load;
@@ -979,6 +988,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     }
     out.instance->program->start_prefix_pressure(o, automatic_host);
     out.instance->kv_capacity_resolution.available_after_startup_bytes = free_device_bytes(readings->query());
+    if (elastic && frames) { out.instance->program->start_elastic(std::move(readings), o.vram_headroom_bytes); }
     init.complete();
     return out;
 }

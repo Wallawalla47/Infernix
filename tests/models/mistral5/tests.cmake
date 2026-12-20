@@ -104,6 +104,11 @@ infernix_add_test(infernix_mistral5_tier_real_test GPU
   LIBRARIES infernix_engine infernix_core infernix::json)
 set_tests_properties(infernix_mistral5_tier_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 460)
 
+infernix_add_test(infernix_mistral5_vram_pressure_real_test GPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vram_pressure_real.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime)
+set_tests_properties(infernix_mistral5_vram_pressure_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 240)
+
 infernix_add_test(infernix_mistral5_cpu_assist_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_cpu_assist_real.cpp"
   LIBRARIES infernix_engine infernix_core infernix::json)
