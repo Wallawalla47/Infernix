@@ -273,6 +273,38 @@ int main() {
                 ok = false;
             }
         }
+        { // Prompts whose calls alternate: no run is encoded twice, and each prompt's rows are its own.
+            const auto other = std::make_shared<std::vector<PromptMedia>>();
+            other->push_back(item(v::Kind::Image, 112, 224, 1, 2));
+            const std::uint32_t others = other->back().positions.back() + 3;
+            const auto alone           = overlaid(tower, other, others, others, device);
+            const std::uint64_t before = tower.encoded_runs();
+            (void)overlaid(tower, media, tokens, 7, device), (void)overlaid(tower, other, others, 7, device);
+            const std::uint64_t needed = tower.encoded_runs() - before;
+            const auto prompts         = std::array{std::make_shared<std::vector<PromptMedia>>(*media), std::make_shared<std::vector<PromptMedia>>(*other)};
+            const std::array lengths{tokens, others};
+            std::array<DeviceBuffer, 2> rows{DeviceBuffer(whole.size() * 2), DeviceBuffer(alone.size() * 2)};
+            for (std::size_t p = 0; p < 2; ++p) { CUDA_CHECK(cudaMemcpy(rows[p].p, std::vector<std::uint16_t>(rows[p].bytes / 2, kUntouched).data(), rows[p].bytes, cudaMemcpyHostToDevice)); }
+            CUDA_CHECK(cudaDeviceSynchronize());
+            for (std::uint32_t first = 0; first < std::max(tokens, others); first += 5) {
+                for (std::size_t p = 0; p < 2; ++p) {
+                    if (first >= lengths[p]) { continue; }
+                    tower.overlay(prompts[p], first, std::min(5U, lengths[p] - first), static_cast<std::uint16_t*>(rows[p].p) + std::size_t{first} * kTargetHiddenSize, device.stream);
+                }
+            }
+            CUDA_CHECK(cudaStreamSynchronize(device.stream));
+            for (std::size_t p = 0; p < 2; ++p) {
+                std::vector<std::uint16_t> got(rows[p].bytes / 2);
+                CUDA_CHECK(cudaMemcpy(got.data(), rows[p].p, rows[p].bytes, cudaMemcpyDeviceToHost));
+                if (got != (p == 0 ? whole : alone)) {
+                    std::cerr << "FAILED: alternating prompts change a media row\n";
+                    ok = false;
+                }
+            }
+            const std::uint64_t encoded = tower.encoded_runs() - before - needed;
+            std::cout << "alternating prompts: " << encoded << " runs encoded, " << needed << " needed\n";
+            ok = ok && encoded == needed;
+        }
         // Weights streamed from pinned RAM give the same rows.
         artifact::Binder pinned_binder(reader);
         const auto pinned_bindings = v::request_tower_device(pinned_binder, artifact::Residency::HostPinned);

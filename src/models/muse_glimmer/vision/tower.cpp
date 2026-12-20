@@ -237,6 +237,7 @@ void VisionTower::encode(const PromptMedia& item, std::uint32_t first_group, std
     const Layout& layout     = item.layout;
     const std::size_t group  = std::size_t{layout.grid_h} * layout.grid_w, n = group * groups;
     const TowerGrid grid{groups, layout.grid_h, layout.grid_w};
+    ++encoded_;
     const std::uint32_t pool = layout.kind == Kind::Video ? kVideoPoolEdge : 1;
     const TowerPlan plan     = make_tower_plan({&grid, 1});
     const auto embed         = make_cuda_embed_schedule(plan);
@@ -268,6 +269,35 @@ void VisionTower::encode(const PromptMedia& item, std::uint32_t first_group, std
     cuda_tower_encode(weights_, geometry, patches_, residual_, projected_, kActivation, scratch_, codec_, tiles, stream, before);
 }
 
+void VisionTower::park(cudaStream_t stream) {
+    const auto dropped = [](const ParkedRun& p) { return p.run.media.expired(); };
+    if (std::ranges::any_of(parked_, dropped)) {
+        CUDA_CHECK(cudaStreamSynchronize(stream)); // the copies of their rows
+        std::erase_if(parked_, dropped);
+    }
+    if (held_.media.expired() || held_.next >= held_.rows) { return; }
+    const std::size_t bytes = (held_.rows - held_.next) * kTargetHiddenSize * sizeof(*projected_);
+    ParkedRun& to           = parked_.emplace_back(ParkedRun{held_, PinnedHostBuffer(bytes)});
+    CUDA_CHECK(cudaMemcpyAsync(to.rows.data(), projected_ + held_.next * kTargetHiddenSize, bytes, cudaMemcpyDeviceToHost, stream));
+}
+
+bool VisionTower::unpark(const std::shared_ptr<const std::vector<PromptMedia>>& media, std::size_t index, std::uint32_t group,
+                         std::size_t row, cudaStream_t stream) {
+    const auto at = std::ranges::find_if(parked_, [&](const ParkedRun& p) {
+        return p.run.media.lock() == media && p.run.index == index && p.run.group == group;
+    });
+    if (at == parked_.end()) { return false; }
+    const bool holds = row >= at->run.next; // a prompt computed again from further back encodes again
+    if (holds) {
+        const std::size_t bytes = (at->run.rows - at->run.next) * kTargetHiddenSize * sizeof(*projected_);
+        CUDA_CHECK(cudaMemcpyAsync(projected_ + at->run.next * kTargetHiddenSize, at->rows.data(), bytes, cudaMemcpyHostToDevice, stream));
+        held_ = at->run;
+    }
+    CUDA_CHECK(cudaStreamSynchronize(stream)); // the copies of the rows being dropped
+    parked_.erase(at);
+    return holds;
+}
+
 void VisionTower::overlay(const std::shared_ptr<const std::vector<PromptMedia>>& media, std::uint32_t first, std::uint32_t count,
                           std::uint16_t* embeddings, cudaStream_t stream) {
     if (!media) { return; }
@@ -290,17 +320,20 @@ void VisionTower::overlay(const std::shared_ptr<const std::vector<PromptMedia>>&
             const auto run          = static_cast<std::uint32_t>(row / run_tokens) * run_groups;
             const std::size_t base  = std::size_t{run} * layout.tokens_per_group;
             const std::size_t until = std::min(end, base + run_tokens);
-            if (held_.lock() != media || held_index_ != i || held_group_ != run) {
-                held_.reset(); // a failed encode holds nothing
-                encode(item, run, std::min(run_groups, layout.grid_t - run), stream);
-                held_       = media;
-                held_index_ = i;
-                held_group_ = run;
+            if (held_.media.lock() != media || held_.index != i || held_.group != run) {
+                park(stream);
+                held_ = {}; // a failed encode holds nothing
+                const std::uint32_t groups = std::min(run_groups, layout.grid_t - run);
+                if (!unpark(media, i, run, row - base, stream)) {
+                    encode(item, run, groups, stream);
+                    held_ = {media, i, run, 0, std::size_t{groups} * layout.tokens_per_group};
+                }
             }
             const auto rows = static_cast<std::uint32_t>(until - row);
             upload_pinned(positions_, at.data() + row, rows * sizeof(std::uint32_t), stream);
             cuda_scatter_vision_prefill(projected_ + (row - base) * kTargetHiddenSize, positions_, embeddings, rows, first, count,
                                         stream);
+            held_.next = until - base;
             row = until;
         }
     }

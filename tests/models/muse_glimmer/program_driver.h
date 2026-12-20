@@ -71,6 +71,7 @@ public:
             runtime::ResolvedExecutionOptions options;
             options.requested_output_tokens = r.tokens;
             options.sampling                = r.sampling;
+            options.readout_tokens          = r.readout_tokens;
             r.base.emplace(program_.plan_request(frontend_.prepare_tokens(r.ids), options));
             bind(r, static_cast<std::uint32_t>(i), {}, nullptr);
             if (i != 0 && !program_.prefill_joins(sequences, r.sequence)) { throw std::runtime_error("a short prompt may not join"); }
@@ -79,6 +80,7 @@ public:
             sequences.push_back(r.sequence);
         }
         auto progress = program_.advance_prefill_group(sequences);
+        for (std::size_t i = 0; i < rows.size(); ++i) { rows[i]->readout = std::move(progress.lanes[i].readout); }
         commit(std::move(*progress.pending), rows);
     }
 

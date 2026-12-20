@@ -1,12 +1,15 @@
 // Prefill and decode times through the Program the Engine runs, target-only or with the DFlash2 drafter (then also the
 // drafts a round accepts).
 //   muse_route_bench [--draft <companion artifact> [--drafts <n>]] [--copies <n>] [--again] [--group] [--sample <seed>] [--lanes <n>] [--texts <n>] [--repeat <n>] [--ends] [--kv <--kv-dtype's>] [--trees <n>] [--whole-head] [--no-graphs]
+//                    [--penalty <presence>] [--decide] [--edits <n>] [--skew <tokens>]
 //                    <target artifact> <prefill chunk> <UTF-8 text file> <decode tokens> <prompt tokens>...
 // --exact-prompt: 16-bit prompt projections (--reproducible). --kv: the history's format. --trees: --draft-tree-nodes (and --ngram-tree-nodes with --copies).
 // --sample: the model's published sampling (temperature 1, top-k 64, top-p 0.95) instead of greedy.
 // --copies: up to n tokens a round copied from the request's own text. --again: the last third of a prompt repeats its
 // beginning, so the model goes on copying it.
 // --group: the lanes' prompts, of at most 64 tokens, share one call.
+// --penalty: a presence penalty. --decide: every request is one token with a readout of four.
+// --edits: --again for the first n lanes alone. --skew: the prompts of the lanes after the first.
 // --lanes: that many requests decode together, each on its own part of the text; the decode rate is their sum.
 // --texts: each length's rate over n places of the text. --ends: a place's prompts of every length end at the same token, so
 // only the context before it differs.
@@ -69,7 +72,9 @@ int main(int argc, char** argv) {
         std::uint32_t texts = 1, repeat = 3;
         bool screens = true, graphs = true, again = false, group = false, ends = false, exact_prompt = false;
         KvCacheStorage kv = KvCacheStorage::BFloat16;
-        std::uint32_t trees = 0;
+        std::uint32_t trees = 0, edits = 0, skew = 0;
+        bool decide = false;
+        float penalty = 0;
         ResolvedSamplingParameters sampling;
         sampling.temperature = 0;
         int at               = 1;
@@ -91,6 +96,14 @@ int main(int argc, char** argv) {
                 exact_prompt = true;
             } else if (flag == "--ends") {
                 ends = true;
+            } else if (at + 1 < argc && flag == "--penalty") {
+                penalty = std::stof(argv[++at]);
+            } else if (flag == "--decide") {
+                decide = true;
+            } else if (at + 1 < argc && flag == "--edits") {
+                edits = static_cast<std::uint32_t>(std::stoul(argv[++at]));
+            } else if (at + 1 < argc && flag == "--skew") {
+                skew = static_cast<std::uint32_t>(std::stoul(argv[++at]));
             } else if (flag == "--group") {
                 group = true;
             } else if (flag == "--again") {
@@ -115,7 +128,8 @@ int main(int argc, char** argv) {
         if (argc - at < 5) {
             throw std::invalid_argument("usage: muse_route_bench [options] <artifact> <chunk> <text> <decode tokens> <prompt tokens>...");
         }
-        const auto tokens = static_cast<std::uint32_t>(std::stoul(argv[at + 3]));
+        const auto tokens = decide ? 0U : static_cast<std::uint32_t>(std::stoul(argv[at + 3]));
+        sampling.presence_penalty = penalty;
         std::vector<std::uint32_t> lengths;
         for (int i = at + 4; i < argc; ++i) { lengths.push_back(static_cast<std::uint32_t>(std::stoul(argv[i]))); }
         EngineOptions options;
@@ -159,12 +173,13 @@ int main(int argc, char** argv) {
                     r.ids.insert(r.ids.end(), corpus.begin() + static_cast<std::ptrdiff_t>(end - length + 1),
                                  corpus.begin() + static_cast<std::ptrdiff_t>(end));
                 }
-                for (std::size_t i = 0; r.ids.size() < length; ++i) {
-                    const std::size_t from = again ? i % (length - length / 3) : i;
+                for (std::size_t i = 0; r.ids.size() < (l != 0 && skew != 0 ? std::min(skew, length) : length); ++i) {
+                    const std::size_t from = again || l < edits ? i % (length - length / 3) : i;
                     r.ids.push_back(corpus[(from + (l * texts + place) * corpus.size() / (lanes * texts)) % corpus.size()]);
                 }
                 r.tokens   = std::min(tokens, 8U) + 1;
                 r.sampling = sampling;
+                if (decide) { r.readout_tokens = {1000, 2000, 3000, static_cast<TokenId>(4000 + l)}; }
             }
             (void)generate(*load.instance, requests, group);
             for (Request& r : requests) { r.tokens = tokens + 1; }

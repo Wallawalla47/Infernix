@@ -1,8 +1,10 @@
 // Muse Glimmer 1.5's calls and rounds (program.h): the words of a call, prompt chunks, draft-and-verify rounds, and the
 // one draw every sampled column takes.
 
+#include "infernix/ops/sample_top_k.h"
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/sampling_support.h"
+#include "infernix/ops/token_penalties.h"
 #include "models/muse_glimmer/execution/dflash2_drafter.h"
 #include "models/muse_glimmer/program/program.h"
 #include "models/muse_glimmer/vision/tower.h"
@@ -113,8 +115,9 @@ CallWords Program::stage_call(std::span<const SequenceHandle> rows, std::uint32_
 
 std::uint32_t Program::first_context_column(const Lane& l, std::uint32_t count) const noexcept {
     // The drafter's ring is next read at a snapshot, at the prompt's end or at the end of a replay or control span; only
-    // the 2,048 columns before that are ever used.
+    // the 2,048 columns before that are ever used. A request of one token drafts nothing: its ring is read at a snapshot alone.
     const std::uint32_t end  = l.processed + count;
+    if (l.options.requested_output_tokens <= 1 && l.prefix.taps.empty()) { return end; }
     std::uint32_t next       = l.replay_end > l.processed
                                    ? l.replay_end
                                    : std::max(l.prompt, static_cast<std::uint32_t>(l.tokens.size()) - 1);
@@ -331,7 +334,8 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
     if (sample) {
         if (!l.options.readout_tokens.empty()) { result.readout.emplace(); }
         constexpr std::array<std::uint32_t, 1> kNoDrafts{};
-        result.pending.emplace(draw({&s, 1}, 1, kNoDrafts, true, masks, result.readout ? &*result.readout : nullptr, nullptr, {&fill, 1}));
+        PromptReadout* const readout = result.readout ? &*result.readout : nullptr;
+        result.pending.emplace(draw({&s, 1}, 1, kNoDrafts, true, masks, {&readout, 1}, nullptr, {&fill, 1}));
     } else {
         sync();
     }
@@ -344,7 +348,7 @@ std::uint32_t Program::groupable(SequenceHandle s) const noexcept {
     if (!valid(s) || plan_.spec.lossless) { return 0; }
     const Lane& l = lanes_[s.lane];
     if (l.processed >= l.prompt || l.replay_end > l.processed || l.restart || l.gate.undecided() || l.media || l.options.requested_output_tokens == 0 ||
-        !l.options.constraint.empty() || !l.options.readout_tokens.empty()) {
+        !l.options.constraint.empty()) {
         return 0;
     }
     const std::uint32_t count = l.prompt - l.processed;
@@ -402,15 +406,22 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
     call.logits = logits(batch);
     call.logit_rows = static_cast<const int*>(ends.data);
     call.whole      = true;
-    call.taps       = taps();
     call.cut_lanes  = cut_lanes();
+    std::array<std::uint32_t, kMaxLanes> context{}; // each lane's first column the drafter reads
+    for (std::size_t r = 0; r < rows.size() && drafter_; ++r) {
+        const Lane& l = lane(rows[r]);
+        context[r]    = first_context_column(l, counts[r]);
+        if (context[r] < l.processed + counts[r]) { call.taps = taps(); }
+    }
     trunk_.enqueue(call, plan_.state, backing_, plan_.workspace.bind(backing_), device_.stream);
     PrefillGroupProgress result;
     std::array<ContextFill, kMaxLanes> fills{}; // run after the draw, as advance_prefill's
+    std::array<PromptReadout*, kMaxLanes> readouts{};
+    result.lanes.resize(rows.size());
     for (std::size_t r = 0; r < rows.size(); ++r) {
         Lane& l = lane(rows[r]);
-        if (drafter_) {
-            const std::uint32_t column = first_context_column(l, counts[r]);
+        if (call.taps != nullptr) {
+            const std::uint32_t column = context[r];
             fills[r] = {rows[r].lane, column, l.processed + counts[r] - column,
                         static_cast<const std::byte*>(call.taps) + (r * width + column - l.processed) * DFlash2Drafter::kFeatureRowBytes, width};
             if (snapshot_due(l, counts[r])) {
@@ -421,16 +432,17 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
         l.processed += counts[r];
         index_tokens(l, rows[r].lane, 1U << 15U);
         publish_prefix(l, rows[r].lane);
-        PrefillProgress& progress             = result.lanes.emplace_back();
+        PrefillProgress& progress             = result.lanes[r];
         progress.summary.prompt_tokens        = l.prompt;
         progress.summary.reused_prompt_tokens = l.reused;
         if (l.reused != 0) { progress.summary.prefix_reuse_path = PrefixReusePath::HybridSnapshot; }
         progress.processed_prompt_tokens = counts[r];
         progress.complete                = true;
+        if (!l.options.readout_tokens.empty()) { readouts[r] = &progress.readout.emplace(); }
         result.completed.push_back(static_cast<std::uint32_t>(r));
     }
     constexpr std::array<std::uint32_t, kMaxLanes> kNoDrafts{};
-    result.pending.emplace(draw(rows, 1, std::span(kNoDrafts).first(rows.size()), true, masks, nullptr, nullptr,
+    result.pending.emplace(draw(rows, 1, std::span(kNoDrafts).first(rows.size()), true, masks, std::span(readouts).first(rows.size()), nullptr,
                                 std::span(fills).first(rows.size())));
     result.timing = unit.finish();
     for (const SequenceHandle s : rows) { lane(s).timings.prefill_seconds += seconds(result.timing); }
@@ -459,13 +471,12 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
             prompt_call(rows[r], std::min<std::uint32_t>(plan_.spec.chunk,
                                                          static_cast<std::uint32_t>(l.tokens.size()) - 1 - l.processed), 0);
         }
-        // A row under a penalty counts each token before the next is drawn, and a step-constrained one reports every draw:
-        // they verify no draft, whatever the round's other rows do.
+        // A step-constrained row reports every draw: it verifies no draft, whatever the round's other rows do.
         const auto& sampling = l.options.sampling;
         RowCopy& copy        = copies_[r];
         copy.used            = false;
         copy.tokens.clear();
-        if (sampling.presence_penalty == 0 && sampling.frequency_penalty == 0 && l.options.constraint.empty()) {
+        if (l.options.constraint.empty()) {
             const std::uint32_t room = std::min(budgets[r].generated_tokens_remaining - 1, plan_.spec.context - 1 - l.processed);
             extents[r]               = std::min(plan_.spec.drafts, room);
             if (const std::uint32_t most = std::min(plan_.spec.copies, room); most != 0) {
@@ -492,6 +503,7 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
         proposed        = plan.proposes;
         chosen          = plan.width;
     }
+    proposal_.fill(kNotProposed);
     using Clock        = std::chrono::steady_clock;
     const auto elapsed = [](Clock::time_point began) { return std::chrono::duration<double, std::milli>(Clock::now() - began).count(); };
     std::uint32_t width = policy_ ? widths_[chosen] : proposed ? plan_.width() : 1;
@@ -500,9 +512,12 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
     if (proposed) {
         std::array<DFlash2Drafter::Anchor, kMaxLanes> anchors{};
         std::uint32_t proposals = 0;
-        proposal_.fill(kNotProposed);
         for (std::size_t r = 0; r < rows.size(); ++r) {
             if (extents[r] == 0) { continue; }
+            if (policy_ && !sources[r].proposes) { // its copy is enough
+                sources[r].history = nullptr;
+                continue;
+            }
             const Lane& l        = lane(rows[r]);
             proposal_[r]         = proposals;
             anchors[proposals++] = {rows[r].lane, l.processed, l.tokens.back(), l.options.sampling.temperature, l.options.sampling.seed};
@@ -515,7 +530,7 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
             if (clock_ != nullptr) { clock_->end_wait(); }
             if (settled) { policy_->observe(proposals, DraftPolicy::kProposal, position, elapsed(began)); }
             for (std::size_t r = 0; r < rows.size(); ++r) {
-                if (extents[r] != 0) { sources[r].probabilities = drafter_->confidence(proposal_[r]); }
+                if (proposal_[r] != kNotProposed) { sources[r].probabilities = drafter_->confidence(proposal_[r]); }
             }
             chosen = policy_->choose(std::span(sources).first(count), position);
             width  = widths_[chosen];
@@ -526,7 +541,7 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
     bool drafted = false; // some row verifies the drafter's
     for (std::size_t r = 0; r < rows.size(); ++r) {
         copies_[r].used = width != 1 && sources[r].copied;
-        extents[r]      = std::min(copies_[r].used ? sources[r].copies : proposed ? extents[r] : 0U, width - 1);
+        extents[r]      = std::min(copies_[r].used ? sources[r].copies : proposal_[r] != kNotProposed ? extents[r] : 0U, width - 1);
         drafted         = drafted || (extents[r] != 0 && !copies_[r].used);
     }
     std::optional<TreeRound> tree;
@@ -540,10 +555,10 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
             tree_call(rows[0], *tree);
             std::array<SequenceHandle, kMaxTreePaths> paths{};
             paths.fill(rows[0]);
-            return draw(std::span(paths).first(tree->paths), tree->width, std::span(tree->drafts).first(tree->paths), false, masks, nullptr, &*tree);
+            return draw(std::span(paths).first(tree->paths), tree->width, std::span(tree->drafts).first(tree->paths), false, masks, {}, &*tree);
         }
         decode_call(rows, width, drafted);
-        return draw(rows, width, std::span(extents).first(rows.size()), false, masks, nullptr);
+        return draw(rows, width, std::span(extents).first(rows.size()), false, masks, {});
     }();
     if (tree && settled) {
         trees_->observe(tree->shape, position, elapsed(began));
@@ -569,8 +584,50 @@ void Program::read_logits(std::uint32_t column) {
     CUDA_CHECK(cudaMemcpy(host_logits_.data(), row.data, row.bytes(), cudaMemcpyDeviceToHost));
 }
 
+void Program::constrain_column(const Lane& l, std::uint32_t slot, std::uint32_t column) {
+    // A lane's words: its descriptor (set 0), the set's size and tokens, then the tokens observed.
+    constexpr int kChoices = ops::kTokenConstraintChoices, kObserve = ops::kTokenObserveTokens, kRecord = ops::kTokenConstraintRecord;
+    const auto& constraint = l.options.constraint;
+    const std::size_t step = l.tokens.size() - l.prompt;
+    const auto& permitted  = constraint.steps.at(step);
+    std::array<std::int32_t, 2 + kChoices + kObserve> words{};
+    words[1] = static_cast<std::int32_t>(permitted.size());
+    std::ranges::copy(permitted, words.begin() + 2);
+    const bool observes = step < constraint.observe.size() && !constraint.observe[step].empty();
+    std::fill(words.begin() + 2 + kChoices, words.end(), -1);
+    if (observes) { std::ranges::copy(constraint.observe[step], words.begin() + 2 + kChoices); }
+    const Tensor staged = plan_.constraint_words.bind(backing_).slice(1, static_cast<int>(slot), 1);
+    const Tensor record = plan_.constraint_record.bind(backing_).slice(1, static_cast<int>(slot), 1);
+    upload_pinned(staged.data, words.data(), sizeof(words), device_.stream);
+    auto* const at     = static_cast<std::int32_t*>(staged.data);
+    auto* const values = static_cast<float*>(record.data);
+    Tensor row = plan_.logits.bind(backing_).slice(1, static_cast<int>(column), 1);
+    Tensor records(values, DType::FP32, {kRecord, 1}), observed(values + kRecord, DType::FP32, {ops::kTokenObserveRecord, 1});
+    const Tensor observe(at + 2 + kChoices, DType::I32, {kObserve, 1});
+    ops::constrain_logits(row, nullptr, Tensor(at, DType::I32, {1}), Tensor(at + 2, DType::I32, {kChoices, 1}), Tensor(at + 1, DType::I32, {1}),
+                          kVocab, records, observes ? &observe : nullptr, observes ? &observed : nullptr, device_.stream);
+    CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(constraint_.data()) + static_cast<std::size_t>(slot) * kConstraintRecord, values, record.bytes(),
+                               cudaMemcpyDeviceToHost, device_.stream));
+}
+
+ConstrainedDraw Program::constrained_draw(const Lane& l, std::uint32_t slot) const {
+    const auto& constraint = l.options.constraint;
+    const std::size_t step = l.tokens.size() - l.prompt;
+    const float* const record = static_cast<const float*>(constraint_.data()) + static_cast<std::size_t>(slot) * kConstraintRecord;
+    ConstrainedDraw draw;
+    draw.probabilities.assign(record, record + constraint.steps[step].size());
+    draw.mass     = record[ops::kTokenConstraintChoices];
+    draw.log_mass = record[ops::kTokenConstraintChoices + 1];
+    if (step < constraint.observe.size() && !constraint.observe[step].empty()) {
+        const float* const observed = record + ops::kTokenConstraintRecord;
+        draw.observed_logprobs.assign(observed, observed + constraint.observe[step].size());
+        draw.top_logprob = observed[ops::kTokenObserveTokens];
+    }
+    return draw;
+}
+
 PendingBatch Program::draw(std::span<const SequenceHandle> rows, std::uint32_t width, std::span<const std::uint32_t> extents,
-                           bool prefill, runtime::TokenMaskProvider* provider, PromptReadout* readout, const TreeRound* tree,
+                           bool prefill, runtime::TokenMaskProvider* provider, std::span<PromptReadout* const> readouts, const TreeRound* tree,
                            std::span<const ContextFill> fills) {
     const auto stream           = device_.stream;
     const std::uint32_t columns = static_cast<std::uint32_t>(rows.size()) * width;
@@ -590,7 +647,34 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, std::uint32_t w
     std::array<std::int32_t, kMaxVerifyColumns> at{};
     std::array<std::uint64_t, kMaxLanes> dead{};
     bool sampled = false, limited = false, drafts_read = width == 1;
-    bool on_device = false; // the readout
+    bool small = true; // every row draws from a small top-k, or greedily
+    // Readouts stay on the device; the lossless route's, and one beside a step's record, come from the host's copy of the row.
+    const auto readout_of = [&](std::size_t r) { return r < readouts.size() ? readouts[r] : nullptr; };
+    const auto on_device  = [&](std::size_t r) {
+        const auto& options = lane(rows[r]).options;
+        return readout_of(r) != nullptr && options.constraint.empty() && !plan_.spec.lossless &&
+               options.readout_tokens.size() <= static_cast<std::size_t>(ops::kReadoutIds);
+    };
+    bool reads_out = false;
+    for (std::size_t r = 0; r < rows.size(); ++r) { reads_out = reads_out || on_device(r); }
+    if (reads_out) { // a prompt call's: one column a row
+        std::array<std::int32_t, std::size_t{kMaxLanes} * ops::kReadoutIds> ids{};
+        std::array<std::int32_t, kMaxLanes> asked{};
+        for (std::size_t r = 0; r < rows.size(); ++r) {
+            const auto& tokens = lane(rows[r]).options.readout_tokens;
+            asked[r]           = on_device(r) ? static_cast<std::int32_t>(tokens.size()) : -1;
+            if (on_device(r)) { std::ranges::copy(tokens, ids.begin() + static_cast<std::ptrdiff_t>(r * ops::kReadoutIds)); }
+        }
+        const Tensor staged = plan_.readout_ids.bind(backing_).slice(1, 0, n), sizes = plan_.readout_counts.bind(backing_).slice(0, 0, n);
+        Tensor work = plan_.readout_work.bind(backing_).slice(1, 0, n), record = plan_.readout_record.bind(backing_).slice(1, 0, n);
+        upload_pinned(staged.data, ids.data(), staged.bytes(), stream);
+        upload_pinned(sizes.data, asked.data(), sizes.bytes(), stream);
+        ops::readout_logits(logits(columns), staged, sizes, kVocab, work, record, stream);
+        CUDA_CHECK(cudaMemcpyAsync(readout_.data(), record.data, record.bytes(), cudaMemcpyDeviceToHost, stream));
+    }
+    std::array<ops::TokenPenalty, kMaxVerifyColumns> penalties{};
+    bool penalised = false;
+    std::array<bool, kMaxLanes> recorded{}; // the row's step was constrained on the device
     const auto proposal = [&](std::size_t r) { // a row's drafts or its copy, as the host holds them after the round
         return extents[r] == 0    ? std::span<const TokenId>{}
                : tree != nullptr  ? std::span<const TokenId>(tree->tokens[r]).subspan(1, extents[r])
@@ -624,21 +708,10 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, std::uint32_t w
             provider->uploaded(r, words.size_bytes());
         }
         draws_[r] = {};
-        // A readout alone stays on the device; the lossless route's, and one beside a step's record, come from the host's copy.
-        const auto& asked = l.options.readout_tokens;
-        if (readout != nullptr && steps.empty() && !plan_.spec.lossless && asked.size() <= static_cast<std::size_t>(ops::kReadoutIds)) {
-            std::array<std::int32_t, ops::kReadoutIds + 1> ids{};
-            std::ranges::copy(asked, ids.begin());
-            ids.back()          = static_cast<std::int32_t>(asked.size());
-            const Tensor staged = plan_.readout_ids.bind(backing_);
-            Tensor work = plan_.readout_work.bind(backing_), record = plan_.readout_record.bind(backing_);
-            upload_pinned(staged.data, ids.data(), sizeof(ids), stream);
-            ops::readout_logits(plan_.logits.bind(backing_).slice(1, static_cast<int>(base), 1), staged.slice(0, 0, ops::kReadoutIds).view({ops::kReadoutIds, 1}),
-                                staged.slice(0, ops::kReadoutIds, 1), kVocab, work, record, stream);
-            CUDA_CHECK(cudaMemcpyAsync(readout_.data(), record.data, record.bytes(), cudaMemcpyDeviceToHost, stream));
-            on_device = true;
-        }
-        if (!steps.empty() || (readout != nullptr && !on_device)) {
+        PromptReadout* const readout = on_device(r) ? nullptr : readout_of(r);
+        recorded[r] = !steps.empty() && readout == nullptr && !steps.capture_logits && !plan_.spec.lossless;
+        if (recorded[r]) { constrain_column(l, rows[r].lane, static_cast<std::uint32_t>(base)); }
+        if (readout != nullptr || (!steps.empty() && !recorded[r])) {
             read_logits(static_cast<std::uint32_t>(base));
             if (readout != nullptr && std::ranges::all_of(host_logits_, [](float v) { return std::isfinite(v); })) {
                 const LogNormalizer norm = log_normalizer(host_logits_);
@@ -674,10 +747,9 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, std::uint32_t w
             // sample() itself keeps at most twenty candidates: every sampled row draws from the whole vocabulary instead,
             // its limits applied by the support mask, so a row draws the same whatever its batch holds.
             config.full_vocabulary = s.temperature > 0;
-            if (penalized && c == 0) {
-                config.presence_penalty  = s.presence_penalty;
-                config.frequency_penalty = s.frequency_penalty;
-                config.token_counts      = device_counts + static_cast<std::size_t>(rows[r].lane) * kVocab;
+            if (penalized) { // applied to the logits: the column's counts are the lane's and the drafts before it
+                penalties[base + c] = {device_counts + static_cast<std::size_t>(rows[r].lane) * kVocab, s.presence_penalty, s.frequency_penalty};
+                penalised           = true;
             }
             if (masked) { config.mask = ops::SamplingMask{device_masks + (base + c) * mask_words, 0}; }
             config.reasoning_close    = closed ? -1 : ban.close;
@@ -686,18 +758,31 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, std::uint32_t w
             config.reasoning_withheld = ban.withheld;
         }
         sampled = sampled || s.temperature > 0;
+        small   = small && ops::sample_top_k_admits(s.temperature, s.top_k);
         limited = limited || (s.temperature > 0 && (s.top_k > 0 || s.top_p < 1 || s.min_p > 0));
     }
     upload_pinned(configs, host.data(), columns * sizeof(host[0]), stream);
     upload_pinned(positions.data, at.data(), columns * sizeof(at[0]), stream);
     CUDA_CHECK(cudaMemsetAsync(status.data, 0, status.bytes(), stream));
-    if (limited) {
-        Tensor support = plan_.support.bind(backing_).slice(1, 0, n);
-        ops::sampling_support(logits(columns), kVocab, configs, support, stream);
+    if (penalised) {
+        const auto* const own = static_cast<const ops::TokenPenalty*>(plan_.penalties.bind(backing_).data);
+        upload_pinned(plan_.penalties.bind(backing_).data, penalties.data(), columns * sizeof(penalties[0]), stream);
+        Tensor adjusted = logits(columns);
+        ops::apply_token_penalties(adjusted, kVocab, own, prefill ? nullptr : CallWords{static_cast<int*>(plan_.call_words.bind(backing_).data), columns}.ids(),
+                                   static_cast<int>(width), stream);
     }
-    WorkspaceArena scratch(plan_.sample.bind(backing_));
-    ops::sample(logits(columns), output, kVocab, configs, positions,
-                prefill ? ops::kSamplePurposePrefill : ops::kSamplePurposeDecode, scratch, stream, sampled);
+    const std::int32_t purpose = prefill ? ops::kSamplePurposePrefill : ops::kSamplePurposeDecode;
+    if (limited && small) { // the draw of the general route below
+        const DeviceSpan work = plan_.sample_top.bind(backing_);
+        ops::sample_top_k(logits(columns), output, kVocab, configs, positions, purpose, work.data, work.bytes, stream);
+    } else {
+        if (limited) {
+            Tensor support = plan_.support.bind(backing_).slice(1, 0, n);
+            ops::sampling_support(logits(columns), kVocab, configs, support, stream);
+        }
+        WorkspaceArena scratch(plan_.sample.bind(backing_));
+        ops::sample(logits(columns), output, kVocab, configs, positions, purpose, scratch, stream, sampled);
+    }
     auto* const tokens = static_cast<std::int32_t*>(readback_.data());
     auto* const errors = tokens + kMaxVerifyColumns;
     CUDA_CHECK(cudaMemcpyAsync(tokens, output.data, output.bytes(), cudaMemcpyDeviceToHost, stream));
@@ -724,11 +809,14 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, std::uint32_t w
         CUDA_CHECK(cudaEventSynchronize(drawn_));
         if (clock_ != nullptr) { clock_->end_wait(); }
     }
-    if (on_device && errors[0] == 0) {
-        const auto* const record = static_cast<const float*>(readout_.data());
-        readout->top_logprob     = record[0];
-        readout->top_token       = static_cast<TokenId>(record[1]);
-        readout->logprobs.assign(record + 2, record + 2 + lane(rows[0]).options.readout_tokens.size());
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+        if (recorded[r]) { draws_[r] = constrained_draw(lane(rows[r]), rows[r].lane); }
+        if (!on_device(r) || errors[r * width] != 0) { continue; }
+        const auto* const record = static_cast<const float*>(readout_.data()) + r * ops::kReadoutRecord;
+        PromptReadout& readout   = *readout_of(r);
+        readout.top_logprob      = record[0];
+        readout.top_token        = static_cast<TokenId>(record[1]);
+        readout.logprobs.assign(record + 2, record + 2 + lane(rows[r]).options.readout_tokens.size());
     }
     std::array<std::uint32_t, kMaxLanes> reached{}; // the drafts a row accepted
     for (std::size_t r = 0; r < rows.size(); ++r) {

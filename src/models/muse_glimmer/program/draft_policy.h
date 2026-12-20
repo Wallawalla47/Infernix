@@ -7,7 +7,8 @@
 // costs time by its columns, lanes times width, and every lane of a round has the same width. The round takes what promises
 // the most tokens a second:
 //   - before a proposal it compares the copies at hand, or a plain round, with a drafted round at the lanes' recent
-//     expectations. Where drafting loses to a plain round it is tried again after 2 such rounds, then 4, 8 and every 16;
+//     expectations. Where drafting loses to a plain round it is tried again after 2 such rounds, then 4, 8 and every 16.
+//     A lane with a good copy takes no part in the proposal where its drafts promise too little more to pay for it;
 //   - after a proposal it chooses the width from the drafts' own probabilities, and each lane verifies its drafts or its
 //     copy, whichever promises more there.
 // A draft's acceptance is its probability calibrated on what the lane's rounds accepted (runtime/speculative/
@@ -24,6 +25,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <span>
 #include <stdexcept>
 #include <utility>
@@ -110,6 +112,7 @@ public:
         std::uint32_t copies = 0;              // the copied tokens at hand
         double copy_rate = 0;                  // the acceptance of each
         bool copied = false;                   // the choice: its copy, not its drafts
+        bool proposes = false;                 // plan()'s: the drafter drafts for it
     };
     // The tokens the row's choice is expected to give in a round of `columns` columns.
     [[nodiscard]] double expected(const Row& row, std::uint32_t columns) const noexcept {
@@ -127,21 +130,16 @@ public:
         bool drafts = false, trial = false;
         for (Row& row : rows) {
             for (std::size_t w = 0; w < widths_.size(); ++w) { tokens[w] += copy_tokens(row, widths_[w]); }
-            row.copied = row.copies != 0;
-            drafts     = drafts || row.history != nullptr;
-            trial      = trial || (row.history != nullptr && row.history->proposals < kTrial);
+            row.copied   = row.copies != 0;
+            row.proposes = row.history != nullptr;
+            drafts       = drafts || row.history != nullptr;
+            trial        = trial || (row.history != nullptr && row.history->proposals < kTrial);
         }
         const Best without = best(tokens, batch, position, 0.0);
         if (!drafts) { return {false, without.width}; }
+        const double rate = proposers(rows, position);
         if (trial) { return {true, 0}; }
-        tokens.assign(widths_.size(), 0.0);
-        for (const Row& row : rows) {
-            for (std::size_t w = 0; w < widths_.size(); ++w) {
-                tokens[w] += std::max(copy_tokens(row, widths_[w]), row.history != nullptr ? row.history->expected[w] : 1.0);
-            }
-        }
-        const Best drafted = best(tokens, batch, position, milliseconds(proposals(rows), kProposal, position));
-        if (drafted.rate * kPlainGain >= without.rate) {
+        if (rate * kPlainGain >= without.rate) {
             plain_rounds_ = 0;
             probe_        = kFirstProbe;
             return {true, 0};
@@ -192,6 +190,45 @@ private:
 
     [[nodiscard]] static std::uint32_t proposals(std::span<const Row> rows) noexcept {
         return std::max(1U, static_cast<std::uint32_t>(std::ranges::count_if(rows, [](const Row& row) { return row.history != nullptr; })));
+    }
+    // Chooses the rows the drafter drafts for (`proposes`) and returns the tokens a millisecond that promises. A row without a
+    // copy, or with too few proposals to judge, always takes part; of the others those whose drafts promise most over their
+    // copies at a width, as many as pay for themselves there.
+    [[nodiscard]] double proposers(std::span<Row> rows, std::uint32_t position) {
+        const auto batch = static_cast<std::uint32_t>(rows.size());
+        std::uint32_t always = 0;
+        std::vector<std::pair<double, std::size_t>> others; // the gain of a row's drafts over its copy
+        const auto optional = [](const Row& row) { return row.history != nullptr && row.copies != 0 && row.history->proposals >= kTrial; };
+        double rate = 0;
+        std::vector<std::size_t> taken;
+        for (const Row& row : rows) { always += row.history != nullptr && !optional(row) ? 1U : 0U; }
+        for (std::size_t w = 0; w < widths_.size() && (w == 0 || batch * widths_[w] <= kMaxVerifyColumns); ++w) {
+            double tokens = 0;
+            others.clear();
+            for (std::size_t r = 0; r < rows.size(); ++r) {
+                const Row& row     = rows[r];
+                const double copy  = copy_tokens(row, widths_[w]);
+                const bool judged  = row.history != nullptr && row.history->proposals >= kTrial;
+                const double draft = judged ? std::max(copy, row.history->expected[w]) : copy;
+                tokens += optional(row) ? copy : draft;
+                if (optional(row)) { others.emplace_back(draft - copy, r); }
+            }
+            std::ranges::sort(others, std::greater<>{});
+            for (std::size_t k = 0; k <= others.size(); ++k) {
+                if (k != 0) { tokens += others[k - 1].first; }
+                const auto count = always + static_cast<std::uint32_t>(k);
+                if (count == 0) { continue; }
+                const double now = tokens / (milliseconds(count, kProposal, position) + milliseconds(batch, w, position));
+                if (now > rate) {
+                    rate = now;
+                    taken.clear();
+                    for (std::size_t i = 0; i < k; ++i) { taken.push_back(others[i].second); }
+                }
+            }
+        }
+        for (Row& row : rows) { row.proposes = row.history != nullptr && !optional(row); }
+        for (const std::size_t r : taken) { rows[r].proposes = true; }
+        return rate;
     }
     [[nodiscard]] CallTime& call(std::size_t bucket, std::uint32_t batch, std::size_t width) noexcept {
         const std::size_t at = width == kProposal ? widths_.size() : width;
