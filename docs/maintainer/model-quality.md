@@ -2095,8 +2095,11 @@ fast paths found none that carried it (those that kept the tokens left it at 0.1
 the decoded text cannot be compared). Four chunked-GDN precision variants (the prediction's low term FP32-accumulated
 or carried each step, the readout FP16-accumulated, a three-term FP16 ceiling at +40 % / +56 % of the Op) changed
 the decoded text too, so the old statistic could not rank them, and the Op's FP64 oracle saw no difference; none was
-kept. The test now checks what it was written for (a stale state: 3.99): the resumed continuation's mean |error|
-against the exact model is within max(1.5 x, 0.05) of the cold continuation's. It no longer reacts to the chunked
+kept. The test now checks what it was written for (a stale state: 3.99): the resumed continuations' mean |error|
+against the exact model is within max(2 x, 0.05) of the cold continuations', over eight prompts since 2026-12-20 (one
+prompt and 1.5 x before, which failed 3 of 32 healthy probes on Qwen4-35B-A3B Dense8 with the experts in VRAM and 10 of
+32 in RAM). With 64 generated tokens missing from every resumed state it reads 4.3 x and fails; with them missing on one
+prompt of the eight it reads 1.2 x and passes. It no longer reacts to the chunked
 prefill's precision, which the old form caught on 2026-12-08 (above); the n-gram tree limits, which tripped on the
 same regression, and the Op oracle still gate it, and the test prints both distances from the exact model.
 
