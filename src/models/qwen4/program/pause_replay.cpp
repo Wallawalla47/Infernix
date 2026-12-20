@@ -124,6 +124,7 @@ BindingReservation ProgramImpl::bind_replay(const BasePlanImpl& b, std::uint32_t
     lane.mtp_cells      = 0;
     lane.mtp_live       = mtp_;
     lane.dflash_frontier = 0;
+    lane.dflash_run      = 0;
     lane.row            = tables_->acquire(static_cast<std::int32_t>(index));
     // The items past the resume frontier are encoded again.
     std::shared_ptr<const VisionAdmission> vision;

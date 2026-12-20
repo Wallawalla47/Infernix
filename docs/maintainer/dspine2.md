@@ -116,7 +116,23 @@ Program's shared-expert stream, which is idle between Forward calls (`DSpine2Sid
 
 Each branch takes its linears' workspace from a span of the arena held until it joins.
 
-On an RTX 5090 (Dense8, INT8 KV, the NVFP4 artifact, one lane, nsys) it takes 1.22 ms (2026-12-19) against DFlash2's
+**Stopping the tail early.** The tail drafts one token a step, about 50 µs each, and the calibrated length often
+verifies only some of the seven. A one-row proposal with `--draft-tokens auto` is therefore a gated graph chain
+(`run_proposal`, `tail_gates`). After drafts 3 and 4 a gate (`graph_gate_draft_length`) asks whether some longer draft is
+expected to beat every length made so far in tokens per time. It uses the lane's calibrated acceptance for the drafts
+made and assumes 0.7 for each later one. If none is, the remaining steps do not run. The gate marks the stop with a NaN
+confidence, and the host takes the drafts before it and prices the skipped steps out of the round. A gate costs about
+14 µs of device time. A fixed `--draft-tokens`, and rounds of two and three rows, draft the whole block.
+
+**Candidates.** Pass 1 keeps 128 candidates a position for the tail to rescore (`DSpine2Config::candidates`; the
+checkpoint's own is 1,024). It kept 64 until 2026-12-20; 128 takes the same time.
+
+**Context only where a round can draft.** With resident experts and `--draft-tokens auto`, rounds of four or more rows
+decode plain, so they write no drafter context (`keeps_context`) and no verify or proposal graph is made for them. A lane
+drafts again once the ring holds its last three positions without a gap (`drafter_live`, `Lane::dflash_run`). A prefix
+snapshot taken across a gap saves no draft frontier.
+
+On an RTX 5090 (Dense8, INT8 KV, the NVFP4 artifact, one lane, nsys) all seven steps take 1.22 ms (2026-12-19) against DFlash2's
 0.36 ms plus its 0.09 ms context, before a verify graph of ~4.87 ms for both. It took 1.74 ms first and 1.28 ms after
 the work of 2026-12-18 (at two rows and three drafts 2.30 and 1.67 ms; not profiled since).
 
@@ -200,6 +216,25 @@ Against the build before it (one to three requests, A B B A, the same day), the 
 request and 1.8 % and 1.2 % on the long prompts; sampled, and at two and three requests, it was within 0.7 %. (That
 build lacked the tail's SIMT schedule, worth 0.2 % of a round.)
 
+The work of 2026-12-20 (the tail's gates, 128 candidates, no context in rounds of four or more) against the build above,
+on an eight-lane server, the four short prompts, 256 tokens a request, tok/s greedy / sampled. Means of two runs, in the
+order before, gates alone, new and back; a cell's two runs differed by up to 2.8 %:
+
+| Requests | Before | Gates alone (64 candidates) | New | New against before |
+|---|---|---|---|---|
+| 1 | 518 / 522 | 530 / 534 | 536 / 527 | +3.4 % / +1.0 % |
+| 2 | 687 / 686 | | 697 / 696 | +1.4 % / +1.5 % |
+| 3 | 734 / 735 | | 737 / 735 | +0.4 % / −0.1 % |
+| 1, 8,233-token C++ prompt, greedy | 453 | 459 | 464 | +2.4 % |
+| 1, 10,640-token guide, greedy | 657 | 661 | 678 | +3.2 % |
+
+128 candidates so gained 1-3 % over 64 but for sampled short prompts, where they ran 1.3 % slower, inside the spread of
+the runs. Rounds without drafter context (means of two runs, gates after drafts 3 and 5) ran 839 / 849 tok/s at four
+requests against 827 / 837 before, 1104 / 1098 against 1096 / 1080 at six and 1298 / 1277 against 1294 / 1256 at eight;
+without a drafter 858 / 868, 1118 / 1099 and 1303 / 1283 (one run). The eight-lane server's KV capacity rose from 698,432
+to 701,504 tokens. DFlash2 was not run again, so against the table above it stays 13-29 % faster than DSpine2 at one to
+three requests on short prompts.
+
 On the agentic replay (`bench/agentic_ab`, seed 43, scale 1.0; the build of 2026-12-18), DSpine2 decodes faster than DFlash2 one request at a
 time. The replay sends 130 requests of 25K-125K-token prompts, averaging 42-44K and about 90 % served from cache,
 with `--max-context 262144` and two lanes. The arms ran in the order DFlash2, DSpine2, DFlash2, from one build, once
@@ -220,6 +255,23 @@ greedy and once sampled (2026-12-18; DSpine2 against the second DFlash2 arm):
 - **Greedy text:** the greedy arms did not write the same text, because the verify widths change the numerics.
   DSpine2's greedy arm wrote 117,243 tokens against 92,891, so its wall time (+12.6 %) is not comparable.
 - **KV capacity:** its weights and tables cost the KV pool 27,584 tokens: 756,864 against 784,448 (−3.5 %).
+
+The sampled replay again with the build of 2026-12-20 (DSpine2, then DFlash2, one run each, the same seed):
+
+| Metric | DSpine2 against DFlash2 |
+|---|---|
+| Output tok/s, one request decoding | 546 against 501 (+9.1 %) |
+| Decode rounds/s, one request decoding | 165.7 against 211.7 (−21.7 %) |
+| Tokens a round, one request decoding | 3.30 against 2.37 (+39.4 %) |
+| Output tok/s, all decoding at the run's batching | 586 against 581 (+0.8 %) |
+| Average TTFT, all turns / continuing turns | +1.9 % / −0.6 % |
+| Median / 90th-percentile TTFT | −9.6 % / +13.8 % |
+| KV capacity | 756,800 against 784,448 tokens (−3.5 %) |
+
+DSpine2's rounds ran 4.0 % faster than in the sampled replay of 2026-12-18 (165.7 against 159.3 a second), with DFlash2's
+1.0 % slower. By prompt length, the requests decoding alone ran 17 % faster than DFlash2's under 32K tokens, 11 % at
+32-64K and 6 % at 64K and over (6-9 requests a group). The round speed covers the work of both 2026-12-19 and 2026-12-20, which the replay did not separate. The greedy
+replay was not repeated.
 
 Measured choices (same conditions; the first four with the proposal before the speed work):
 
@@ -249,6 +301,10 @@ Measured choices (same conditions; the first four with the proposal before the s
 - The proposal's cost priors after the speed work (0.37 a one-row round, 0.31 of a plain round at two and three rows)
   against the earlier ones (0.51, 0.48): 640.7-670.1 greedy / 658.2-670.8 sampled at one lane against 638.2-683.8 /
   631.0-688.7, level.
+- The tail's gates (2026-12-20, one lane). Replaying 3,085 recorded rounds of seven drafts, gates after drafts 3 and 4
+  with 0.7 for each later draft gave +1.9 % tokens per time, the best single gate +1.8 % and the best of every set tried
+  +2.1 %. On the device one gate after draft 3 (0.8) rarely stopped and cost 11 µs a proposal (1,231 against 1,220 µs);
+  gates after 3 and 5 took 1,172 µs. The chosen pair was timed end to end only (above).
 - KV storages, fixed 7 drafts, pooled tokens a round: INT8 3.07, FP8 3.33, NVFP4 2.95, `k8v4` 3.05, `bf16p` 3.25,
   FP16 GDN states 3.13.
 
@@ -267,6 +323,9 @@ Measured choices (same conditions; the first four with the proposal before the s
   at one: counts, distinct rows and padding, every listed logit against its FP64 dot, and the listed set against
   every row's FP64 screen score (the margin's or the ranks' best, up to the FP32 error of the cut). The form without
   logits (`--lm-head-draft`) lists the same rows.
+- `infernix_decode_graph_gated_test`: chains gated on the draft length stop on the device where the host's
+  `graph_gate_draft_length` does. Assuming every later draft accepted at no cost a step, the rule never stops short of
+  the length `calibrated_draft_length` gives the whole block (20,000 random cases).
 - `infernix_pdl_wait_check`: no DSpine2 kernel loads a producer's output before its wait (Windows SASS; the Linux list
   has not been updated for these kernels).
 - `tests/convert/test_dspine2.py`: the published config converts; another mathematics is refused; the folds.
@@ -274,4 +333,4 @@ Measured choices (same conditions; the first four with the proposal before the s
   prompts) through `reference.py` (K = 64 candidates, NVFP4 fake quantization): 3.98 / 4.55 / 2.12 / 2.39 tokens a
   round (pooled 2.94) against the engine's 3.87 / 5.11 / 1.97 / 2.79 (pooled 3.16) on the same target with BF16 KV
   and fixed 7 drafts. Per prompt they differ by up to 15 % (the texts diverge after the first rejection), pooled the
-  engine is not below the oracle.
+  engine is not below the oracle. The engine drafted from 64 candidates then too; the replay was not repeated at 128.

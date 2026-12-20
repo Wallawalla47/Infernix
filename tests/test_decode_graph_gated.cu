@@ -7,6 +7,7 @@
 #include "core/decode_graph.h"
 #include "core/device.h"
 #include "core/pdl.cuh"
+#include "runtime/speculative/draft_length.h"
 
 #include <cuda_runtime.h>
 
@@ -201,7 +202,115 @@ int main() {
             }
         }
         std::cout << 4 * scripts.size() << " product-gated chains replayed, " << product_failures << " mismatching\n";
-        return failures == 0 && limited_failures == 0 && product_failures == 0 ? 0 : 1;
+
+        // The draft-length gate (Qwen4's DSpine2 tail): gates after two and four of five steps, so a body holds one or
+        // two. The steps run and the NaN left behind the last one, against graph_gate_draft_length on the host.
+        infernix::DeviceArena gate_memory(sizeof(infernix::GraphGateDraftLength));
+        auto* gate_words = static_cast<infernix::GraphGateDraftLength*>(gate_memory.base());
+        infernix::DecodeGraphDefinition lengths;
+        constexpr int kBegin[4] = {0, 2, 4, kSteps};
+        lengths.capture_gated_chain(
+            s, 3,
+            [&](std::int32_t j) {
+                for (int step = kBegin[j]; step < kBegin[j + 1]; ++step) {
+                    enqueue_step(s, trace, script, staged, confidence, step);
+                }
+            },
+            [&](std::int32_t j, cudaGraphConditionalHandle next) {
+                infernix::launch_graph_gate_draft_length(confidence, kBegin[j + 1], kSteps, gate_words, next, s);
+            });
+        infernix::DecodeGraphExecutable length_executable;
+        length_executable.instantiate(lengths);
+        int length_failures = 0, length_chains = 0;
+        std::vector<int> stops(kSteps + 1, 0);
+        std::vector<std::vector<float>> probabilities;
+        std::mt19937 draws(7);
+        std::uniform_real_distribution<float> unit(0.0F, 1.0F);
+        for (int i = 0; i < 64; ++i) {
+            std::vector<float> row(kSteps);
+            for (float& p : row) { p = i % 2 == 0 ? unit(draws) : 1.0F - 0.2F * unit(draws); }
+            if (i == 10) { row[1] = std::numeric_limits<float>::quiet_NaN(); }
+            if (i == 11) { row[0] = 1.0F; } // the last decile's upper edge
+            probabilities.push_back(row);
+        }
+        for (const float onward : {0.5F, 0.8F, 1.0F}) {
+            infernix::GraphGateDraftLength gate{};
+            for (int i = 0; i < infernix::GraphGateDraftLength::kBins; ++i) {
+                gate.accept[i] = (static_cast<float>(i) + 0.5F) / infernix::GraphGateDraftLength::kBins;
+            }
+            gate.onward = onward;
+            gate.round  = 1.27F;
+            gate.step   = 0.0145F;
+            gate.column = 0.09F;
+            for (const std::vector<float>& row : probabilities) {
+                CUDA_CHECK(cudaMemcpyAsync(script, row.data(), sizeof(float) * kSteps, cudaMemcpyHostToDevice, s));
+                CUDA_CHECK(cudaMemcpyAsync(gate_words, &gate, sizeof(gate), cudaMemcpyHostToDevice, s));
+                CUDA_CHECK(cudaMemsetAsync(trace, 0, sizeof(int) * kSteps, s));
+                CUDA_CHECK(cudaMemsetAsync(confidence, 0, sizeof(float) * kSteps, s));
+                length_executable.launch(s);
+                std::vector<int> got(kSteps);
+                std::vector<float> left(kSteps);
+                CUDA_CHECK(cudaMemcpyAsync(got.data(), trace, sizeof(int) * kSteps, cudaMemcpyDeviceToHost, s));
+                CUDA_CHECK(cudaMemcpyAsync(left.data(), confidence, sizeof(float) * kSteps, cudaMemcpyDeviceToHost, s));
+                device.synchronize();
+                int made = kBegin[1];
+                while (made < kSteps && infernix::graph_gate_draft_length(row.data(), made, kSteps, gate)) {
+                    made = made == kBegin[1] ? kBegin[2] : kSteps;
+                }
+                bool ok = made == kSteps || std::isnan(left[made]);
+                for (int step = 0; step < kSteps; ++step) {
+                    ok = ok && got[step] == (step < made ? 1 : 0);
+                    if (step < made && !std::isnan(row[step])) { ok = ok && left[step] == row[step]; }
+                }
+                ++length_chains;
+                ++stops[made];
+                if (!ok) {
+                    std::cerr << "length gate, onward " << onward << ", want " << made << " steps: steps run";
+                    for (int v : got) { std::cerr << ' ' << v; }
+                    std::cerr << '\n';
+                    ++length_failures;
+                }
+            }
+        }
+        std::cout << length_chains << " length-gated chains replayed (" << stops[2] << " stopped after 2 steps, "
+                  << stops[4] << " after 4, " << stops[5] << " ran 5), " << length_failures << " mismatching\n";
+        // The rule against the policy it serves (calibrated_draft_length, in binary64): a tail that may expect every
+        // later draft to be accepted, at no cost a step, stops only where the whole block's length would be no longer.
+        {
+            using infernix::runtime::speculative::calibrated_draft_length;
+            using infernix::runtime::speculative::DraftCalibration;
+            int stopped = 0, went_on = 0;
+            for (int i = 0; i < 20000; ++i) {
+                constexpr int kBlock = 7;
+                DraftCalibration calibration;
+                infernix::GraphGateDraftLength gate{};
+                for (std::size_t b = 0; b < DraftCalibration::kBins; ++b) {
+                    calibration.accept[b] = unit(draws);
+                    gate.accept[b]        = static_cast<float>(calibration.accept[b]);
+                }
+                gate.onward = 1.0F;
+                gate.round  = 1.37F;
+                gate.column = 0.05F + 0.3F * unit(draws);
+                std::vector<float> row(kBlock);
+                for (float& p : row) { p = unit(draws); }
+                const int whole = calibrated_draft_length(calibration, row, kBlock, gate.column, gate.round - 1.0F);
+                for (int done = 1; done < kBlock; ++done) {
+                    const bool go = infernix::graph_gate_draft_length(row.data(), done, kBlock, gate);
+                    (go ? went_on : stopped) += 1;
+                    if (!go && whole > done) {
+                        std::cerr << "the length gate stops after " << done << " of " << whole << " drafts\n";
+                        ++length_failures;
+                    }
+                }
+            }
+            std::cout << "length rule: " << stopped << " stops and " << went_on << " continuations\n";
+            if (stopped < 1000 || went_on < 1000) { ++length_failures; }
+        }
+        if (stops[2] == 0 || stops[4] == 0 || stops[5] == 0) {
+            std::cerr << "the length gate's cases do not reach every stop\n";
+            ++length_failures;
+        }
+        return failures == 0 && limited_failures == 0 && product_failures == 0 && length_failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << "gated decode graph test failed: " << error.what() << '\n';
         return 1;

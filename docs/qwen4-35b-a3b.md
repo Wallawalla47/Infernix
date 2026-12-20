@@ -439,13 +439,13 @@ of four or more decode plain, measured faster), block verification, `--draft-tre
 GDN states and every KV storage but `vq2` and `k4v2`, which it refuses. It takes about 575 MB of VRAM beside its
 weights for tables derived from the head and embedding.
 
-It is not the recommended drafter. On Dense8 with INT8 KV (RTX 5090, 2026-12-19, short prompts) it decoded 14 % slower
-than DFlash2 greedy at one request (524 against 607 tok/s) and 12-25 % slower at two to four: its proposal costs
-1.22 ms a round against 0.45. It beats decoding without a drafter at one and two requests, is level at three, and from
-four on decodes plain. After long prompts it decoded 458 and 646 tok/s against DFlash2's 470 and 590 (prompts of 8,233
-and 10,640 tokens, where it accepted 25-45 % more drafts). On the agentic replay (prompts of 25K-125K tokens at
-`--max-context 262144`, two lanes) it decoded 6.6-7.9 % faster one request at a time. At the replay's own two-lane
-batching it was 3.1 % slower sampled and 9.4 % faster greedy, and it left 3.5 % less KV
+It is not the recommended drafter. On Dense8 with INT8 KV (RTX 5090, short prompts) it decoded about 12 % slower than
+DFlash2 greedy at one request (536 tok/s on 2026-12-20 against DFlash2's 607 the day before) and 12-23 % slower at two to
+four: a whole proposal costs 1.22 ms against 0.45, so with `--draft-tokens auto` it stops early where more drafts would
+not pay. It beats decoding without a drafter at one and two requests, is level at three, and from four on decodes plain.
+After long prompts it decoded 464 and 678 tok/s against DFlash2's 470 and 590 (prompts of 8,233 and 10,640 tokens). On
+the sampled agentic replay (2026-12-20, prompts of 25K-125K tokens at `--max-context 262144`, two lanes) it decoded 9.1 %
+faster one request at a time and 0.8 % faster at the replay's own batching, and it left 3.5 % less KV
 ([measurements](maintainer/dspine2.md#speed-against-dflash2)).
 
 ## Routes and precision

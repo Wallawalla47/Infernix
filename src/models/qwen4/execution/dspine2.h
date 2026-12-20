@@ -25,6 +25,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <functional>
 #include <vector>
 
 namespace infernix::models::qwen4::execution {
@@ -52,6 +53,10 @@ public:
     // One proposal per row (call.width - 1 drafts of the block's 7; the slots are the lanes: ring, state slot and KV
     // table row alike).
     void propose(const DFlash2ProposalCall& call);
+    // The same proposal in pieces, for a graph that may stop early (capture_gated_chain): everything before the tail,
+    // then its steps 0, 1, ... in order, each reading the token drafted by the one before.
+    void propose_block(const DFlash2ProposalCall& call);
+    void propose_tail(std::int32_t step) { tail_(step); }
     // A one-row proposal's tree (DFlash2 trees' rounds): the chain and its side leaves (candidate_chain_tree).
     void build_tree(const DFlash2TreeCall& call);
     // Pass 1's candidates as token ids (the proposal head's rows mapped by its token ids; the text head's unchanged).
@@ -84,6 +89,7 @@ private:
     std::array<ops::DSpine2TargetState, 2> states_; // target layers 34, 38 (slots filled per call)
     std::uint32_t max_context_ = 0;
     std::uint32_t* error_      = nullptr;
+    std::function<void(std::int32_t)> tail_; // the last propose_block's steps (its tensors stay in the workspace)
 };
 
 } // namespace infernix::models::qwen4::execution

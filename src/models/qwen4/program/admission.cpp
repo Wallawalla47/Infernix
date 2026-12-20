@@ -158,6 +158,7 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
     lane.mtp_cells      = 0;
     lane.mtp_live       = mtp_;
     lane.dflash_frontier = 0;
+    lane.dflash_run      = 0;
     lane.row = tables_->acquire(static_cast<std::int32_t>(index));
     const auto shortage_of = [&](std::uint32_t need) {
         BindingReservation out;

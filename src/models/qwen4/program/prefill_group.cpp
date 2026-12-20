@@ -350,7 +350,7 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
         Lane& lane = lanes_[m.index];
         lane.next_call += m.unit.tail > 0 ? 2U : 1U;
         lane.state_tokens = static_cast<std::uint32_t>(m.begin + m.unit.head + m.unit.tail);
-        if (dflash2_) { lane.dflash_frontier = lane.state_tokens; }
+        if (dflash2_) { context_advanced(lane, static_cast<std::uint32_t>(m.unit.head + m.unit.tail)); }
     }
     // The leases go back once no other lane is prefilling (advance_prefill's last call).
     bool others = false;

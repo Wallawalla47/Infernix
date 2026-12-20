@@ -379,6 +379,7 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
         d.dflash_io.frontiers         = take(L);
         d.dflash_io.valid             = take(L);
         d.dflash_io.slots             = take(L);
+        d.dflash_io.gate              = d.dspine2 ? take(sizeof(GraphGateDraftLength) / 4) : take(0);
         d.dflash_io.ids               = take((K + 1) * L);
         d.dflash_io.positions         = take((K + 1) * L);
         d.dflash_io.drafts            = take(K * L);

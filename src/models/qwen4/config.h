@@ -350,8 +350,9 @@ struct DFlash2Config {
 // GDN layers 34 and 38, 4 index heads of 128, budget 2,048 in blocks of 4).
 struct DSpine2Config {
     float rms_norm_eps = 1e-6F;
-    // The pass-1 candidates the tail rescores (ops::dspine2_topk: 64 or 128); the checkpoint's own is 1,024.
-    std::uint32_t candidates = 64;
+    // The pass-1 candidates the tail rescores (ops::dspine2_topk: 64 or 128); the checkpoint's own is 1,024. 128 leave
+    // the one-row proposal's time level (1,221 us against 1,220, 2026-12-20).
+    std::uint32_t candidates = 128;
     // The context ring's positions a lane. A proposal reads the last three committed positions; the ring keeps 64 so
     // that a prefill group or join of up to 64 columns (whose features the call region holds whole) runs as one call.
     static constexpr std::uint32_t kRing = 64;

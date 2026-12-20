@@ -877,6 +877,8 @@ void ProgramImpl::prefix_activate(Lane& lane, std::uint32_t index, const PrefixS
         if (mtp_ && lane.mtp_cells != s.frontier) { ++prefix_->counters().mtp_continuation_mismatches; }
         lane.mtp_live = mtp_;
         lane.dflash_frontier = std::min(meta.draft_frontier, s.frontier);
+        // A snapshot's ring is complete up to its draft frontier (below).
+        lane.dflash_run = std::min(3U, lane.dflash_frontier);
         // Penalty counts restart with the request; the lane's state came from the snapshot.
         CUDA_CHECK(cudaMemsetAsync(static_cast<std::int32_t*>(token_counts_.p) + index * static_cast<std::size_t>(token_domain_),
                                    0, 4ULL * token_domain_, stream));
@@ -1171,7 +1173,7 @@ prefix::PrefixCache::Capture ProgramImpl::prefix_capture_at(Lane& lane, std::uin
                         return hint.kind == pc::TapHintKind::GenerationOpener && hint.position == F;
                     });
     c.meta.mtp_accept = lane.mtp_accept;
-    c.meta.draft_frontier = std::min(lane.dflash_frontier, F);
+    c.meta.draft_frontier = !plan_.dspine2 || context_complete(lane) ? std::min(lane.dflash_frontier, F) : 0U;
     // The request's first capture supersedes the snapshot it resumed from, which then serves only
     // requests diverging before this one. Its own earlier captures stay retained: its ladder taps and
     // its system-block boundary are where edits and side calls over the history diverge (§19.3.1).

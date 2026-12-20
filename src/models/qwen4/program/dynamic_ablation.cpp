@@ -258,6 +258,7 @@ std::uint32_t ProgramImpl::ablation_restart(Lane& lane, std::uint32_t index) {
     lane.mtp_cells       = 0;
     lane.mtp_live        = mtp_;
     lane.dflash_frontier = 0;
+    lane.dflash_run      = 0;
     lane.next_call       = 0;
     clear_prompt_uses(lane);
     if (prefix_) {

@@ -1488,12 +1488,13 @@ INFERNIX_OP_TEST(dspine2) {
         failures += test_spine(2, 0) + test_spine(2, 2);
         failures += test_bridge_write(2);
         failures += test_topk(64, 248077, 7) + test_topk(128, 131072, 3) + test_topk(64, 2000, 2) + test_topk(64, 64, 1);
-        failures += test_topk_listed(64, 128, 7) + test_topk_listed(128, 256, 3) + test_topk_listed(64, 64, 2);
+        failures += test_topk_listed(64, 128, 7) + test_topk_listed(128, 128, 7) + test_topk_listed(128, 256, 3) +
+                    test_topk_listed(64, 64, 2);
         for (const Format f : kFormats) failures += test_tail_input(3, f, false);
         failures += test_tail_input(2, Format::Q8, true);
         failures += test_add_norm(2, true) + test_add_norm(2, false);
         failures += test_tail_attention(2);
-        failures += test_pick(4, false) + test_pick(4, true) + test_pick(2, true, 128);
+        failures += test_pick(4, false) + test_pick(4, true) + test_pick(2, true, 128) + test_pick(3, false, 128);
     } catch (const std::exception& error) {
         std::cerr << "dspine2 threw: " << error.what() << '\n';
         return 1;

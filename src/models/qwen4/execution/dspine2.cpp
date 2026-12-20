@@ -281,24 +281,26 @@ static void head_dots(A& arena, const DSpine2Operands* p, const Tensor& ids, std
     }
 }
 
+// Runs (or plans) everything before the tail and returns the tail's step, to be called for steps 0, 1, ...
 template <class A>
-static void propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, const ProposeIo* io, std::int32_t B,
-                          std::int32_t drafts_out, std::int32_t K, std::int32_t vocab, std::int32_t valid_rows,
-                          std::uint32_t max_context, const ops::QsaGeometry& geometry, float eps, cudaStream_t s,
-                          const std::function<void(Tensor&, Tensor&, Tensor&, Tensor&, Tensor&)>* gather,
-                          const std::function<void(const Tensor&, Tensor&)>* embed,
-                          const std::function<void(std::int32_t, const Tensor&, const Tensor&, void*, std::size_t,
-                                                   Tensor&, Tensor&, Tensor&, Tensor&, cudaStream_t)>* select,
-                          const std::function<void(std::int32_t, const Tensor&, const Tensor&, const Tensor&,
-                                                   const Tensor&, const Tensor&, const Tensor&, void*, Tensor&,
-                                                   Tensor&)>* attend,
-                          const std::function<void(std::int32_t, const Tensor&, const Tensor*, const Tensor*,
-                                                   const Tensor&, std::int32_t, std::int32_t, std::int32_t,
-                                                   const DSpine2LayerOperands&, Tensor&, cudaStream_t)>* gdn_read,
-                          const std::function<void(const Tensor&, Tensor&)>* head_logits,
-                          const std::function<void(const Tensor&, std::int32_t, Tensor&, Tensor&, Tensor&,
-                                                   WorkspaceArena&, cudaStream_t)>* head_listed,
-                          const DSpine2SideStream* side) {
+static std::function<void(std::int32_t)>
+propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, const ProposeIo* io, std::int32_t B,
+              std::int32_t drafts_out, std::int32_t K, std::int32_t vocab, std::int32_t valid_rows,
+              std::uint32_t max_context, const ops::QsaGeometry& geometry, float eps, cudaStream_t s,
+              const std::function<void(Tensor&, Tensor&, Tensor&, Tensor&, Tensor&)>* gather,
+              const std::function<void(const Tensor&, Tensor&)>* embed,
+              const std::function<void(std::int32_t, const Tensor&, const Tensor&, void*, std::size_t,
+                                       Tensor&, Tensor&, Tensor&, Tensor&, cudaStream_t)>* select,
+              const std::function<void(std::int32_t, const Tensor&, const Tensor&, const Tensor&,
+                                       const Tensor&, const Tensor&, const Tensor&, void*, Tensor&,
+                                       Tensor&)>* attend,
+              const std::function<void(std::int32_t, const Tensor&, const Tensor*, const Tensor*,
+                                       const Tensor&, std::int32_t, std::int32_t, std::int32_t,
+                                       const DSpine2LayerOperands&, Tensor&, cudaStream_t)>* gdn_read,
+              const std::function<void(const Tensor&, Tensor&)>* head_logits,
+              const std::function<void(const Tensor&, std::int32_t, Tensor&, Tensor&, Tensor&,
+                                       WorkspaceArena&, cudaStream_t)>* head_listed,
+              const DSpine2SideStream* side) {
     (void)self;
     Proposal<A> P{arena, p, s, eps};
     constexpr bool run = kRuns<A>;
@@ -743,24 +745,32 @@ static void propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, con
         tail_rows.embed         = tail_rows.embed_by_lane ? lane_rows(et) : p->token_rows;
         tail_rows.head          = tail_rows.head_by_lane ? lane_rows(wt) : p->head_rows;
     }
-    for (std::int32_t step = 0; step < drafts_out; ++step) {
+    // The step keeps what it reads by value: the block's tensors stay in the arena, this call's locals do not.
+    const auto embed_row = run ? *embed : std::function<void(const Tensor&, Tensor&)>{};
+    const ProposeIo tail_io        = run ? *io : ProposeIo{};
+    const cudaEvent_t listed_ready = pass_fork ? side->events[3] : nullptr;
+    return [=, &arena](std::int32_t step) mutable {
+        Proposal<A> T{arena, p, s, eps};
         if constexpr (run) {
-            if (tail_rows.embed_by_lane) { (*embed)(current, et); }
+            if (tail_rows.embed_by_lane) { embed_row(current, et); }
             if (tail_rows.head_by_lane) { dspine2_gather_head(*p, current, wt, s); }
             ops::dspine2_tail_input(tail_rows, current, e_in.view({H, N}), u, step, p->innov_norm, p->spine_norm,
                                     p->tail_embed_norm, p->tail_lm_norm, eps, innov, gu_in, s);
         }
-        L_silu(innov, &p->innov_down, 384, idn, ids_);
-        L(ids_, &p->innov_up, H, delta);
+        T.linear(innov, &p->innov_down, 384, idn, {.kind = Finish::Kind::Silu}, ids_,
+                 [&] { ops::dspine2_silu_regroup(idn, 1, ids_, s); });
+        T.linear(ids_, &p->innov_up, H, delta);
         if constexpr (run) { ops::dspine2_add_norm(hnf, step, delta, p->tail_h_norm, eps, m, gu_in, 3LL * H, s); }
-        L_swiglu(gu_in, &p->tail_gate_up, 2 * H, gu, act);
-        L(act, &p->tail_down, H, dn);
+        T.linear(gu_in, &p->tail_gate_up, 2 * H, gu, {.kind = Finish::Kind::SwiGlu}, act,
+                 [&] { ops::dspine2_silu_mul_halves(gu, act, s); });
+        T.linear(act, &p->tail_down, H, dn);
         if constexpr (run) { ops::dspine2_add_norm(m, -1, dn, p->tail_pfx_norm, eps, m2, mn, H, s); }
-        L(mn, &p->tail_qkv, 3 * H, qkv);
+        T.linear(mn, &p->tail_qkv, 3 * H, qkv);
         if constexpr (run) { ops::dspine2_tail_attention(qkv, step, cache, tao, s); }
-        L_add(tao, &p->tail_output, H, pfx, m2, x);
+        T.linear(tao, &p->tail_output, H, pfx, {.kind = Finish::Kind::Add, .a = &m2}, x,
+                 [&] { ops::dspine2_add(m2, pfx, x, s); });
         if constexpr (run) {
-            if (step == 0 && pass_fork) { CUDA_CHECK(cudaStreamWaitEvent(s, side->events[3], 0)); }
+            if (step == 0 && listed_ready != nullptr) { CUDA_CHECK(cudaStreamWaitEvent(s, listed_ready, 0)); }
         }
         {
             const Tensor step_ids = run ? Tensor(static_cast<std::int32_t*>(cand.data) + static_cast<std::size_t>(step) * K,
@@ -769,16 +779,21 @@ static void propose_steps(A& arena, const DSpine2Operands* p, DSpine2* self, con
             head_dots(arena, p, step_ids, K, static_cast<std::int64_t>(R) * K, B, x, scores, K, s);
         }
         if constexpr (run) {
-            Tensor drafts = io->drafts, candidates = io->candidates, q = io->q, confidence = io->confidence;
-            Tensor lattice = io->lattice;
-            ops::dspine2_pick(scores, cand, step, drafts_out, io->configs, io->frontiers, drafts, candidates, q,
+            Tensor drafts = tail_io.drafts, candidates = tail_io.candidates, q = tail_io.q;
+            Tensor confidence = tail_io.confidence, lattice = tail_io.lattice;
+            ops::dspine2_pick(scores, cand, step, drafts_out, tail_io.configs, tail_io.frontiers, drafts, candidates, q,
                               confidence.data != nullptr ? &confidence : nullptr, current, s,
                               lattice.data != nullptr ? &lattice : nullptr);
         }
-    }
+    };
 }
 
 void DSpine2::propose(const DFlash2ProposalCall& call) {
+    propose_block(call);
+    for (std::int32_t step = 0; step < call.width - 1; ++step) { propose_tail(step); }
+}
+
+void DSpine2::propose_block(const DFlash2ProposalCall& call) {
     const cudaStream_t s = device_.stream;
     const std::int32_t B = call.batch, drafts_out = call.width - 1;
     if (B < 1 || B > static_cast<std::int32_t>(kMaximumConcurrency) || drafts_out < 1 || drafts_out > R ||
@@ -802,7 +817,8 @@ void DSpine2::propose(const DFlash2ProposalCall& call) {
         [&](Tensor& taps6, Tensor& boundary, Tensor& valid, Tensor& index_q, Tensor& previous) {
             ops::dspine2_gather_context(ring_, call.frontiers, call.slots, taps6, boundary, valid, index_q, previous, s);
         };
-    const std::function<void(const Tensor&, Tensor&)> embed = [&](const Tensor& ids, Tensor& out) {
+    // Kept by the tail's steps past this call: no reference to its locals.
+    const std::function<void(const Tensor&, Tensor&)> embed = [this, s](const Tensor& ids, Tensor& out) {
         embed_tokens(ids, parameters_.token_embedding, out, s, error_);
     };
     const std::function<void(std::int32_t, const Tensor&, const Tensor&, void*, std::size_t, Tensor&, Tensor&, Tensor&,
@@ -855,10 +871,9 @@ void DSpine2::propose(const DFlash2ProposalCall& call) {
     // Pass 1 over the proposal head's rows (--lm-head-draft) or the text head's public tokens.
     const std::int32_t rows  = head_rows();
     const std::int32_t valid = shortlist ? rows : dim(parameters_.model.resources().public_token_count);
-    propose_steps(work_, &p_, this, &io, B, drafts_out, dim(config_.candidates), rows, valid, max_context_, geometry,
-                  config_.rms_norm_eps, s,
-                  &gather, &embed, &select, &attend, &gdn_read, &head, screened ? &listed : nullptr,
-                  side_.stream != nullptr ? &side_ : nullptr);
+    tail_ = propose_steps(work_, &p_, this, &io, B, drafts_out, dim(config_.candidates), rows, valid, max_context_,
+                          geometry, config_.rms_norm_eps, s, &gather, &embed, &select, &attend, &gdn_read, &head,
+                          screened ? &listed : nullptr, side_.stream != nullptr ? &side_ : nullptr);
 }
 
 std::size_t DSpine2::workspace_bytes(const TextConfig& text, std::int32_t max_batch, std::uint32_t max_context,
@@ -872,9 +887,10 @@ std::size_t DSpine2::workspace_bytes(const TextConfig& text, std::int32_t max_ba
     shapes.head_gather = Weight{}; // a gathered head's row copies (the most a head's reads take)
     for (std::int32_t B = 1; B <= max_batch; ++B) {
         WorkspaceLayoutBuilder builder;
-        propose_steps(builder, &shapes, nullptr, nullptr, B, R, dim(candidates), dim(text.vocab_size),
-                      dim(text.vocab_size), max_context, geometry, 1e-6F, nullptr, nullptr, nullptr, nullptr, nullptr,
-                      nullptr, nullptr, nullptr, nullptr);
+        const auto tail = propose_steps(builder, &shapes, nullptr, nullptr, B, R, dim(candidates), dim(text.vocab_size),
+                                        dim(text.vocab_size), max_context, geometry, 1e-6F, nullptr, nullptr, nullptr,
+                                        nullptr, nullptr, nullptr, nullptr, nullptr, nullptr);
+        for (std::int32_t step = 0; step < R; ++step) { tail(step); }
         most = std::max(most, builder.peak_bytes());
     }
     return most;
