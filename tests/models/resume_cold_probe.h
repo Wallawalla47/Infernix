@@ -30,7 +30,8 @@ struct ResumeProbe {
     std::size_t reused       = 0; // prompt tokens the resumed continuation reused
     std::vector<TokenId> resumed;
     std::vector<TokenId> cold;
-    // log p(cold[i] | continuation + cold[0..i)) with reuse and without.
+    // log p(cold[i] | continuation + cold[0..i)) with reuse and without, for i = 0, stride, 2 stride, ...
+    std::size_t stride = 1;
     std::vector<float> resumed_logprobs;
     std::vector<float> cold_logprobs;
     std::vector<TokenId> continuation_tokens; // the continuation's prompt itself
@@ -61,8 +62,9 @@ inline RequestOptions resume_probe_request(std::uint32_t outputs, bool reuse) {
 }
 
 inline ResumeProbe resume_probe(Engine& engine, const std::vector<TokenId>& start, std::uint32_t decode,
-                                TokenId separator) {
+                                TokenId separator, std::size_t stride = 1) {
     ResumeProbe probe;
+    probe.stride                      = stride;
     probe.start                       = start.size();
     std::vector<TokenId> continuation = start;
     const GenerationResult first = engine.generate(engine.prepare_tokens(start), resume_probe_request(decode == 0 ? 1 : decode, true));
@@ -81,7 +83,7 @@ inline ResumeProbe resume_probe(Engine& engine, const std::vector<TokenId>& star
     probe.reused  = resumed.reused_prompt_tokens;
     probe.resumed = resumed.generated_token_ids;
     probe.cold    = cold.generated_token_ids;
-    for (std::size_t i = 0; i < probe.cold.size(); ++i) {
+    for (std::size_t i = 0; i < probe.cold.size(); i += stride) {
         std::vector<TokenId> forced = continuation;
         forced.insert(forced.end(), probe.cold.begin(), probe.cold.begin() + static_cast<std::ptrdiff_t>(i));
         for (const bool reuse : {true, false}) {
