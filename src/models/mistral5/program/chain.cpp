@@ -273,12 +273,13 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
         need_argmax |= cfg.temperature <= 0 && !cfg.token_counts && cfg.reasoning_close < 0 && !constrained;
     }
     auto* configs = static_cast<ops::SamplingConfig*>(plan_.configs.bind(backing_).data);
-    if (sampled) {
-        upload_pinned(configs, sampling.data(), sizeof(sampling[0]) * batch, stream);
-    }
     CUDA_CHECK(cudaMemsetAsync(faults.data, 0, faults.bytes(), stream));
     const auto data = plan_.acceptance.bind(backing_);
-    upload_pinned(data.data, params.data(), 3 * batch * sizeof(int), stream);
+    // One launch for the round's inputs, whose bytes are taken there.
+    std::array<PinnedUpload, 4> grouped{{{configs, sampling.data(), sampled ? sizeof(sampling[0]) * batch : 0},
+                                         {data.data, params.data(), 3 * batch * sizeof(int)}}};
+    std::array<TokenId, std::max(kMaxPaths, 1) * (kMaxDrafts + 1)> inputs{};
+    std::array<TokenId, kMaxPaths * kMaxDrafts> proposed{};
     const auto available = data.slice(0, 0, batch);
     auto lengths = data.slice(0, batch, batch), anchors = data.slice(0, 2 * batch, batch);
     auto licensed = data.slice(0, 3 * batch, batch), accepted = data.slice(0, 4 * batch, batch);
@@ -290,8 +291,6 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
     if (paths) {
         // A path shorter than the round repeats its last token. Those
         // columns are never read.
-        std::array<TokenId, kMaxPaths * (kMaxDrafts + 1)> inputs{};
-        std::array<TokenId, kMaxPaths * kMaxDrafts> proposed{};
         for (int b = 0; b < batch; ++b) {
             inputs[b * width] = params[2 * batch + b];
             for (int j = 0; j < drafts; ++j) {
@@ -299,13 +298,14 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
                 proposed[b * drafts + j] = inputs[b * width + j + 1] = path[std::min<std::size_t>(j, path.size() - 1)];
             }
         }
-        upload_pinned(ids.data, inputs.data(), columns * sizeof(int), stream);
-        upload_pinned(plan_.draft_ids.bind(backing_).data, proposed.data(), batch * drafts * sizeof(int), stream);
+        grouped[2] = {ids.data, inputs.data(), columns * sizeof(int)};
+        grouped[3] = {plan_.draft_ids.bind(backing_).data, proposed.data(), batch * drafts * sizeof(int)};
     } else if (batch == 1) {
-        std::array<TokenId, kMaxDrafts + 1> inputs{params[2]};
+        inputs[0] = params[2];
         std::copy(copied.begin(), copied.end(), inputs.begin() + 1);
-        upload_pinned(ids.data, inputs.data(), (1 + copied.size()) * sizeof(int), stream);
+        grouped[2] = {ids.data, inputs.data(), (1 + copied.size()) * sizeof(int)};
     }
+    upload_pinned_group(grouped, stream);
     if (batch == 1 && plan_.draft_min_p > 0 && copied.empty()) {
         const int kept = propose(page_call(rows, 0, width, true));
         if (!kept) {

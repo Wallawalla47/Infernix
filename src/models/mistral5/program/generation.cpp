@@ -27,7 +27,7 @@ void Program::count(int index, std::span<const TokenId> tokens) {
 // Main and draft pages belong to the same lease. Every compact row
 // carries its own table selector, absolute positions and physical slots.
 SparseMqaCall Program::page_call(std::span<const SequenceHandle> rows, int shift, int width, bool verify,
-                                 int row, int column) {
+                                 int row, int column, PinnedUpload beside) {
     const int batch = static_cast<int>(rows.size());
     const int n = batch * width;
     if (batch < 1 || row < 0 || row + batch > plan_.lanes || width < 1 || column < 0 || column + n > plan_.columns() ||
@@ -43,6 +43,9 @@ SparseMqaCall Program::page_call(std::span<const SequenceHandle> rows, int shift
     const auto mapped_bytes = (n + batch * drafts) * sizeof(int);
     std::array<int, 2 * kMaxVerifyColumns> absolute{};
     int bound = 0;
+    // The eager single-row view moves along the resident ramp. A graph
+    // always reads a fixed address.
+    const bool ramp = batch == 1 && !verify && (width > 1 || graphs_.empty());
     // Prefill can cross a logical page boundary into a non-adjacent
     // physical group. KV and index writes share this exact slot list.
     std::array<int, kMaxPrefillChunk> physical;
@@ -69,7 +72,7 @@ SparseMqaCall Program::page_call(std::span<const SequenceHandle> rows, int shift
         }
         for (int j = 0; j < width; ++j) {
             const int logical = start + j;
-            if (batch > 1 || verify) { absolute[i * width + j] = logical; }
+            if (!ramp) { absolute[i * width + j] = logical; }
             const auto page = pool_->page_number(l.pages[logical / kPagedKVPageSize].handle());
             physical[i * width + j] = static_cast<int>(page) * kPagedKVPageSize + logical % kPagedKVPageSize;
         }
@@ -83,10 +86,11 @@ SparseMqaCall Program::page_call(std::span<const SequenceHandle> rows, int shift
             physical[at] = static_cast<int>(page) * kPagedKVPageSize + t % kPagedKVPageSize;
         }
     }
-    upload_pinned(selectors.data, slots.data(), selectors.bytes(), stream);
-    upload_pinned(append.data, physical.data(), mapped_bytes, stream);
-    if (batch == 1 && !verify) { positions = plan_.positions.bind(backing_).slice(0, bound - width, width); }
-    else { upload_pinned(positions.data, absolute.data(), mapped_bytes, stream); }
+    const std::array<PinnedUpload, 4> inputs{{{selectors.data, slots.data(), selectors.bytes()},
+                                              {append.data, physical.data(), mapped_bytes},
+                                              {positions.data, absolute.data(), ramp ? 0 : mapped_bytes}, beside}};
+    upload_pinned_group(inputs, stream);
+    if (ramp) { positions = plan_.positions.bind(backing_).slice(0, bound - width, width); }
     return {.batch = {.block_tables = pages, .table_rows = selectors, .positions = positions,
                       .batch = batch, .width = width, .context_bound = bound},
             .index_tables = pages, .index_slots = append, .blocked_slots = append, .max_context = plan_.context};
@@ -337,10 +341,12 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
         }
         input[i] = l.tokens[l.processed];
     }
-    const auto sparse = paths ? path_call(rows.front(), *paths) : page_call(rows, 0, width, verify);
+    // Verification already has packed anchors and proposals on device.
+    const auto sparse = paths ? path_call(rows.front(), *paths)
+        : page_call(rows, 0, width, verify, 0, 0, decode && !verify ? PinnedUpload{ids.data, input.data(), ids.bytes()}
+                                                                    : PinnedUpload{});
     std::array<GdpState, 32> sequence;
     std::span<GdpState> recurrent = state_.recurrent;
-    // Verification already has packed anchors and proposals on device.
     if (!decode) {
         const auto& l = lane(rows.front());
         const int slot = static_cast<int>(rows.front().lane);
@@ -351,8 +357,6 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
                            recurrent[i].recurrent.slice(3, slot, 1)};
         }
         recurrent = std::span(sequence).first(recurrent.size());
-    } else if (!verify) {
-        upload_pinned(ids.data, input.data(), ids.bytes(), stream);
     }
     const Tensor embedded = !decode && model_.vision ? image_input(rows.front(), ids) : Tensor{};
     if (cpu_ && decode) { cpu_->wake(); }
@@ -437,12 +441,6 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     if (cache_) { cache_->before_round(stream, !model_.lossless && decode); }
     if (ring.data) { copy_ahead(ring); }
     if (decode && !graphs_.empty()) {
-        if (batch == 1 && !verify) {
-            // The eager single-row position view moves along the
-            // resident ramp. A graph always reads a fixed address.
-            CUDA_CHECK(cudaMemcpyAsync(plan_.locations.bind(backing_).data, sparse.batch.positions.data,
-                                       sparse.batch.positions.bytes(), cudaMemcpyDeviceToDevice, stream));
-        }
         graph(batch, width, sparse.batch.context_bound, copied, paths != nullptr).launch(stream);
     } else {
         try {
@@ -620,8 +618,8 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, bool decode, ru
             cfg.mask = {};
         }
     }
-    upload_pinned(configs, params.data(), sizeof(params[0]) * n, stream);
-    upload_pinned(positions.data, position.data(), positions.bytes(), stream);
+    upload_pinned_group(std::array<PinnedUpload, 2>{{{configs, params.data(), sizeof(params[0]) * n},
+                                                     {positions.data, position.data(), positions.bytes()}}}, stream);
     WorkspaceArena workspace(plan_.sample.bind(backing_));
     ops::sample(logits, out, vocab, configs, positions, decode ? ops::kSamplePurposeDecode : ops::kSamplePurposePrefill,
                 workspace, stream, full);

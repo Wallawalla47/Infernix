@@ -1,5 +1,8 @@
 #include "core/device.h"
+#include "core/pinned_upload.h"
 
+#include <array>
+#include <algorithm>
 #include <cuda_runtime.h>
 
 #include <atomic>
@@ -147,6 +150,45 @@ int check_upload_snapshot(const infernix::DeviceContext& ctx) {
         if (const std::size_t at = first_mismatch(back, words, 0x3C000000U); at != words) {
             std::cerr << "upload_pinned (24 MiB, the pageable copy) delivered word " << at << " = 0x" << std::hex << back[at]
                       << std::dec << ", not the bytes it was given\n";
+            ++failures;
+        }
+    }
+    CUDA_CHECK(cudaFreeHost(back));
+    CUDA_CHECK(cudaFree(dst));
+    CUDA_CHECK(cudaFreeHost(src));
+    return failures;
+}
+
+// upload_pinned_group: every destination gets its own bytes as they were at the call, behind a held stream, with odd
+// sizes, misaligned destinations and an empty entry, and nothing beside them is written.
+int check_upload_group(const infernix::DeviceContext& ctx) {
+    constexpr std::size_t kBytes = 1 << 16;
+    unsigned char *src = nullptr, *dst = nullptr, *back = nullptr;
+    CUDA_CHECK(cudaMallocHost(&src, kBytes));
+    CUDA_CHECK(cudaMalloc(&dst, kBytes));
+    CUDA_CHECK(cudaMallocHost(&back, kBytes));
+    const auto value = [](std::size_t i) { return static_cast<unsigned char>(i * 131 + (i >> 8) * 17 + 1); };
+    for (std::size_t i = 0; i < kBytes; ++i) { src[i] = value(i); }
+    struct Part { std::size_t to, from, bytes; };
+    const Part parts[] = {{0, 5, 4}, {260, 1024, 24003}, {30000, 7, 0}, {40004, 33333, 77}};
+    std::array<infernix::PinnedUpload, 4> uploads;
+    for (std::size_t g = 0; g < 4; ++g) { uploads[g] = {dst + parts[g].to, src + parts[g].from, parts[g].bytes}; }
+    CUDA_CHECK(cudaMemsetAsync(dst, 0, kBytes, ctx.stream));
+    std::atomic<bool> release{false};
+    CUDA_CHECK(cudaLaunchHostFunc(ctx.stream, hold_stream, &release));
+    infernix::upload_pinned_group(uploads, ctx.stream);
+    std::fill_n(src, kBytes, static_cast<unsigned char>(0xEE));
+    release.store(true);
+    CUDA_CHECK(cudaMemcpyAsync(back, dst, kBytes, cudaMemcpyDeviceToHost, ctx.stream));
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+    std::vector<unsigned char> expected(kBytes, 0);
+    for (const auto& p : parts) {
+        for (std::size_t i = 0; i < p.bytes; ++i) { expected[p.to + i] = value(p.from + i); }
+    }
+    int failures = 0;
+    for (std::size_t i = 0; i < kBytes && !failures; ++i) {
+        if (back[i] != expected[i]) {
+            std::cerr << "upload_pinned_group byte " << i << " = " << int(back[i]) << ", not " << int(expected[i]) << '\n';
             ++failures;
         }
     }
@@ -477,7 +519,7 @@ int main(int argc, char** argv) {
     failures += check_context(ctx, "ctx");
     failures += check_pinned_gate(ctx);
     failures += check_memory_exhausted(ctx);
-    failures += check_upload_snapshot(ctx);
+    failures += check_upload_snapshot(ctx) + check_upload_group(ctx);
     int* device_value = nullptr;
     int* host_value   = nullptr;
     CUDA_CHECK(cudaMalloc(&device_value, sizeof(int)));

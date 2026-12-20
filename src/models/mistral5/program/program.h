@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/decode_graph.h"
+#include "core/pinned_upload.h"
 
 #include "models/mistral5/execution/trunk.h"
 #include "models/mistral5/execution/vision.h"
@@ -297,7 +298,7 @@ private:
     DecodeGraphExecutable& graph(int batch, int width, int bound, bool copied = false, bool tree = false);
     // `row` and `column` place a grouped prompt's maps beside the others'.
     SparseMqaCall page_call(std::span<const SequenceHandle> rows, int shift, int width, bool verify = false,
-                            int row = 0, int column = 0);
+                            int row = 0, int column = 0, PinnedUpload beside = {});
     // A lane's whole remaining prompt, or 0 when it must run alone.
     [[nodiscard]] int group_unit(SequenceHandle s) const noexcept;
     [[nodiscard]] int group_limit() const noexcept;
