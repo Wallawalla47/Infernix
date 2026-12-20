@@ -345,8 +345,8 @@ Measured choices (same conditions; the first four with the proposal before the s
 - `infernix_decode_graph_gated_test`: chains gated on the draft length stop on the device where the host's
   `graph_gate_draft_length` does. Assuming every later draft accepted at no cost a step, the rule never stops short of
   the length `calibrated_draft_length` gives the whole block (20,000 random cases).
-- `infernix_pdl_wait_check`: no DSpine2 kernel loads a producer's output before its wait (Windows SASS; the Linux list
-  has not been updated for these kernels).
+- `infernix_pdl_wait_check`: no DSpine2 kernel loads a producer's output before its wait (Windows and Linux
+  SASS).
 - `infernix_qwen4_wide_plan_dspine2_real_test` (`INFERNIX_QWEN4_DSPINE2`, Qwen4-35B-A3B's FP8 artifact): the engine starts
   with the experts in RAM and every wide prompt call stays within its plan.
 - `tests/convert/test_dspine2.py`: the published config converts; another mathematics is refused; the folds.
