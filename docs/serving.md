@@ -17,8 +17,8 @@ With one lane, INT8 KV, served or Q8 weights and a bundled Q2 drafter,
 automatic speculation selects one MTP draft. Use `--spec off` for
 plain generation. Other configurations default to plain.
 With experimental `--a8-activations`, Nano uses MXFP8 inputs on
-checkpoint-scaled projections and routed experts, including decode.
-Expert misses run on the GPU. Use explicit MTP to draft in this
+checkpoint-scaled projections and routed experts, including decode
+and the misses the CPU serves. Use explicit MTP to draft in this
 mode. Automatic head and depth selection were calibrated at A16.
 With a bundled MTP component, `--spec mtp --draft-tokens 1` enables
 experimental chain verification for one to eight lanes. The target

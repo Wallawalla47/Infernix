@@ -61,7 +61,7 @@ CpuExpertTeam::CpuExpertTeam(Options options)
       shape_(options.shape), activation_(options.activation), ggml_(options.ggml), a16_jobs_(options.a16_jobs),
       mxfp4_(options.mxfp4) {
     if (mxfp4_) {
-        // MXFP4 banks: Mistral 5's geometry on the exact A16 route only (mxfp4_expert.h).
+        // MXFP4 banks: Mistral 5's geometry, exact sums (mxfp4_expert.h). An a8 job only rounds its inputs first.
         if (shape_ != kMistral5Shape || activation_ != ExpertActivation::kA16 || ggml_ || options.ggml_a8 ||
             options.nvfp4_a8 || a16_jobs_ || options.narrow_a16 != NarrowA16::kExact) {
             throw std::invalid_argument("CpuExpertTeam: MXFP4 experts take the exact A16 route at Mistral 5's geometry");
@@ -259,6 +259,16 @@ void CpuExpertTeam::work_mxfp4(int w) {
         const int slice = i % kSlices, packed = round_columns_[static_cast<std::size_t>(i / kSlices)];
         const int j = packed / kMaxColumns, c = packed % kMaxColumns;
         const CpuExpertJob& job = jobs_[static_cast<std::size_t>(j)];
+        if (job.a8) { // one item a column: its exponent is the rounded column's
+            if (slice == 0) {
+                std::uint16_t rounded[kMistral5Shape.hidden];
+                mxfp8_round(job.x[c], hidden, rounded);
+                x_exp_[column(j, c)] =
+                    encode_a16(rounded, hidden, &x16_[xs_index(j, c, x_blocks)], &x16n_[xs_index(j, c, x_blocks)]);
+            }
+            beat(w);
+            continue;
+        }
         const int emax = canon::a16_column_exponent(job.x[c], hidden);
         if (slice == 0) { x_exp_[column(j, c)] = emax; }
         encode_a16_blocks(job.x[c], emax, slice * slice_blocks, (slice + 1) * slice_blocks,
@@ -291,8 +301,10 @@ void CpuExpertTeam::work_mxfp4(int w) {
          i = next_encode_h_.fetch_add(1, std::memory_order_relaxed)) {
         const int packed = round_columns_[static_cast<std::size_t>(i)];
         const int j = packed / kMaxColumns, c = packed % kMaxColumns;
+        auto* h = &hv_[column(j, c) * intermediate];
+        if (jobs_[static_cast<std::size_t>(j)].a8) { mxfp8_round(h, intermediate, h); }
         h_exp_[column(j, c)] =
-            encode_a16(&hv_[column(j, c) * intermediate], intermediate, &h16_[h_index(j, c, h_blocks)],
+            encode_a16(h, intermediate, &h16_[h_index(j, c, h_blocks)],
                        &h16n_[h_index(j, c, h_blocks)]);
         beat(w);
     }
@@ -685,16 +697,16 @@ void CpuExpertTeam::run(std::span<const CpuExpertJob> jobs, CpuExpertHeartbeat h
     const bool a16  = jobs.front().a16;
     for (const auto& job : jobs) {
         // An 8-bit job: a GGUF pair (not block-FP8) of a team with ggml_a8, or an NVFP4 W4A16 expert of a team
-        // with nvfp4_a8 (x8_ is allocated only then).
+        // with nvfp4_a8 (x8_ is allocated only then), or any MXFP4 job.
         if (job.ncols < 1 || job.ncols > kMaxColumns || !job.record || job.ggml.valid() != ggml || job.a8 != a8 ||
             job.a16 != a16 || (a16 && (!a16_jobs_ || ggml || a8)) ||
-            (ggml && job.csf != nullptr) || (mxfp4_ && (ggml || a8 || a16 || job.csf != nullptr)) ||
+            (ggml && job.csf != nullptr) || (mxfp4_ && (ggml || a16 || job.csf != nullptr)) ||
             (ggml && (!ggml_ || !ggml_cpu_supported(job.ggml, shape_))) ||
-            (a8 && (ggml ? xa_.empty() || job.ggml.gate_up == QType::FP8_E4M3FN_B128 : x8_.empty()))) {
+            (a8 && !mxfp4_ && (ggml ? xa_.empty() || job.ggml.gate_up == QType::FP8_E4M3FN_B128 : x8_.empty()))) {
             throw std::invalid_argument("CpuExpertTeam: invalid job");
         }
     }
-    if (a8 && !ggml) { // each h slice's unit count, published by the epoch below
+    if (a8 && !ggml && !mxfp4_) { // each h slice's unit count, published by the epoch below
         const std::size_t counters = jobs.size() * static_cast<std::size_t>(shape_.intermediate / 32);
         for (std::size_t i = 0; i < counters; ++i) { h8_units_[i].store(0, std::memory_order_relaxed); }
     }

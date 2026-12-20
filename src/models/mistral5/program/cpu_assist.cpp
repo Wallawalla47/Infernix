@@ -23,7 +23,7 @@ constexpr int kWorkers = 16;
 
 using ProbeRecords = std::span<const std::uint8_t* const>;
 
-eo::CpuRateReading measure(ProbeRecords records, const eo::CpuPlacement& placement, float clamp) {
+eo::CpuRateReading measure(ProbeRecords records, const eo::CpuPlacement& placement, float clamp, bool a8) {
     // Use the same expert code, team and placement as the live
     // service. Cycle through distinct records at each width.
     using Clock = std::chrono::steady_clock;
@@ -41,6 +41,7 @@ eo::CpuRateReading measure(ProbeRecords records, const eo::CpuPlacement& placeme
             auto& job = jobs[j];
             job.record = records[(iteration * 131 + j * 37) % records.size()];
             job.ncols = width;
+            job.a8 = a8;
             for (int c = 0; c < width; ++c) {
                 job.x[c] = x.data() + hidden * c;
                 job.y[c] = y.data() + hidden * (j * moe::kMaxCpuColumns + c);
@@ -70,7 +71,7 @@ eo::CpuRateReading measure(ProbeRecords records, const eo::CpuPlacement& placeme
 eo::SettledCpuRates rates(const EngineOptions& options, std::string identity,
                           const eo::CpuPlacement& placement, ProbeRecords records, float clamp) {
     const auto path = cpu_rate_path(options);
-    std::string key = eo::cpu_rate_machine_key() + " | " + identity + "|a16-team=" + std::to_string(placement.workers);
+    std::string key = eo::cpu_rate_machine_key() + " | " + identity + (options.a8_activations ? "|a8-team=" : "|a16-team=") + std::to_string(placement.workers);
     for (auto mask : placement.cpus) { key += "," + std::to_string(mask); }
     const auto prior = path.empty() ? std::nullopt : eo::load_cpu_rate_reference(path, key);
     if (prior && options.cpu_rates_saved) {
@@ -83,7 +84,7 @@ eo::SettledCpuRates rates(const EngineOptions& options, std::string identity,
     // retains the full settling interval between probes.
     std::function<void()> pause;
     if (options.cpu_rates_saved) { pause = [] {}; }
-    const auto result = eo::settle_cpu_rates([&] { return measure(records, placement, clamp); },
+    const auto result = eo::settle_cpu_rates([&] { return measure(records, placement, clamp, options.a8_activations); },
                                              pause, prior ? &*prior : nullptr);
     if (!path.empty() && !eo::overlapped_engine(engines)) { eo::save_cpu_rate_reference(path, key, result); }
     return result;
@@ -93,7 +94,7 @@ eo::SettledCpuRates rates(const EngineOptions& options, std::string identity,
 
 bool cpu_assist_requested(const EngineOptions& o) {
     // An all-PCIe control must not spin up a team or touch a sidecar.
-    if (o.lossless || o.reference || o.a8_activations || o.purpose != EnginePurpose::Generation) { return false; }
+    if (o.lossless || o.reference || o.purpose != EnginePurpose::Generation) { return false; }
     const auto& config = temporary_switches::offload();
     return config.link_share == Mode::kDivisor || config.link_share == Mode::kAuto ||
            (config.link_share == Mode::kFixed && config.link_share_fixed < 1.0);

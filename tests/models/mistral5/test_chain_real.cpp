@@ -520,10 +520,8 @@ void draft_rows(const char* path) {
     for (const int lanes : {1, 2}) {
         options.max_concurrency = lanes;
         options.use_cuda_graph = lanes == 1;
+        options.speculative = {};
         options.speculative.backend = SpeculativeBackend::None;
-        options.speculative.draft_tokens = 0;
-        options.speculative.draft_tree_nodes = {};
-        options.speculative.ngram_draft_tokens = options.speculative.ngram_tree_nodes = 0;
         std::vector<Trial> forks;
         {
             Engine plain(options);
@@ -532,7 +530,7 @@ void draft_rows(const char* path) {
             for (int i = 0; i < 3; ++i) {
                 Trial t;
                 for (int j = 0; j < 8; ++j) {
-                    const auto& line = (j + i) % 2 ? first : second;
+                    const auto& line = (0x6996 >> (j + i)) & 1 ? first : second; // no period to copy
                     t.input.insert(t.input.end(), line.begin(), line.end());
                 }
                 t.request = raw;
@@ -550,6 +548,7 @@ void draft_rows(const char* path) {
         }
         options.speculative.ngram_draft_tokens = 7;
         options.speculative.ngram_tree_nodes = 16;
+        options.speculative.ngram_min_match = 4;
         options.speculative.backend = SpeculativeBackend::Mtp;
         options.speculative.draft_tokens = 3;
         options.speculative.draft_tree_nodes.fill(8);

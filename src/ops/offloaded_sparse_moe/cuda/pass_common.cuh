@@ -484,7 +484,8 @@ __host__ __device__ __forceinline__ bool nvfp4_a8_wide_call(const MoeExpertSourc
 // Whether a call takes the 8-bit activation route on either bank kind (MissRequest::a8): its CPU-served misses
 // (at most kMaxCpuColumns columns each, so narrow jobs) then take the CPU route's 8-bit functions.
 __host__ __device__ __forceinline__ bool a8_route_call(const MoeExpertSource& source, int columns) {
-    return a8_call(source, columns) || nvfp4_a8_call(source, columns) || nvfp4_a8_wide_call(source, columns);
+    return a8_call(source, columns) || nvfp4_a8_call(source, columns) || nvfp4_a8_wide_call(source, columns) ||
+           (mxfp4_bank(source) && source.wide_a16 == moe::WideA16::kA8);
 }
 
 } // namespace

@@ -1949,14 +1949,19 @@ FetchCall* fetch_call_of(void* workspace, const Tensor& x, const MoeExpertSource
     return reinterpret_cast<FetchCall*>(static_cast<std::byte*>(layout.cpu_call) + kFetchCallOffset);
 }
 
+// The arithmetic the CPU route has for an MXFP4 bank: the exact A16 sums, on x and h as they are or rounded to MXFP8
+// (MissRequest::a8).
+bool mxfp4_cpu_route(const MoeExpertSource& source) {
+    return source.activation == moe::ExpertActivation::kA16 &&
+           (source.wide_a16 == moe::WideA16::kExact || source.wide_a16 == moe::WideA16::kA8);
+}
+
 bool cpu_served(const Tensor& x, const MoeExpertSource& source) {
     return source.cpu.max_jobs > 0 && x.ne[1] <= source.cpu.max_columns;
 }
 
 void require_cpu_channel(const Tensor& x, const MoeExpertSource& source) {
-    require(!mxfp4_bank(source) || (source.wide_a16 == moe::WideA16::kExact &&
-                                    source.activation == moe::ExpertActivation::kA16),
-            "MXFP4 CPU misses require A16 expert arithmetic");
+    require(!mxfp4_bank(source) || mxfp4_cpu_route(source), "MXFP4 CPU misses take the exact A16 and MXFP8 routes");
     require(source.cpu.request != nullptr && source.cpu.x != nullptr && source.cpu.y != nullptr &&
                 source.cpu.done != nullptr && source.cpu.sequence != nullptr &&
                 source.cpu.max_jobs <= offloaded_moe::kMaxCpuJobs && source.cpu.wide_jobs >= 0 &&
@@ -2160,9 +2165,8 @@ void moe_experts(const Tensor& x, const MoeDispatch& dispatch, const MoeExpertSo
                        (source.wide_a16 == moe::WideA16::kLossless || source.ggml.relu2 != nullptr) &&
                        !source.ggml.a8),
             "experts: MXFP4 needs Nano ungated records and either lossless or a ReLU squared table");
-    require(!mxfp4 || !source.cpu.request || (source.activation == moe::ExpertActivation::kA16 &&
-                                              source.wide_a16 == moe::WideA16::kExact),
-            "MXFP4 CPU misses require A16 expert arithmetic");
+    require(!mxfp4 || !source.cpu.request || mxfp4_cpu_route(source),
+            "MXFP4 CPU misses take the exact A16 and MXFP8 routes");
     require(mxfp4 || moe::wide::shape_supported(source.shape, source.activation, source.wide_a16, ggml && !fp8, fp8),
             "experts: this expert geometry is registered for NVFP4 W4A16 banks on the exact, A4 residual, 8-bit and "
             "reference routes (and Qwen4-35B-A3B's for NVFP4 W4A4 banks off the lossless route and block-FP8 banks on the "

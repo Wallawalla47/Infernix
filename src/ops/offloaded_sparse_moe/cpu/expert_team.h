@@ -91,7 +91,8 @@ public:
         bool a16_jobs = false;
         // Every job is an MXFP4 expert (mxfp4_expert_rg16_v1, mxfp4_expert.h: Mistral 5's banks, shape kMistral5Shape,
         // activation kA16): the exact A16 route through the routed experts' clamped ReLU² of this clamp scale (the
-        // checkpoint's activation_tanh_clamp_scale).
+        // checkpoint's activation_tanh_clamp_scale). A job with CpuExpertJob::a8 rounds x and h to MXFP8 first
+        // (mxfp8_round).
         bool mxfp4 = false;
         float mxfp4_clamp = 16.0F;
         // Every job's expert geometry: Flash-Next's for every bank, or another registered one

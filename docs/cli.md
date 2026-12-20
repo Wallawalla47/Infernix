@@ -51,8 +51,8 @@ For the experimental Blackwell arithmetic comparison, use
 routed experts then use MXFP8 inputs in prefill and decode.
 With `--weights exact` the dense weights stay BF16, so only the
 experts use MXFP8 inputs. The GDP, latent projections, vocabulary
-head and drafter retain their own formats. This option runs expert
-misses on the GPU and disables automatic drafting. Select
+head and drafter retain their own formats. Misses the CPU serves round
+their inputs the same way. This option disables automatic drafting. Select
 `--spec mtp --draft-tokens 1` explicitly to measure the combination.
 It can change generated tokens and is incompatible with `--a16-activations`,
 `--reproducible`, `--lossless` and `--reference`. Quality and

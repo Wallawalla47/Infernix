@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <numeric>
+#include <span>
 #include <stdexcept>
 #include <vector>
 
@@ -118,6 +119,46 @@ void run(const char* file, const fs::path& dir) {
         verify(graphs); // destroy the Engine before observing shutdown sidecars
         // Keep the rate reading, but start the next arm with no resident ranking.
         require(fs::remove(o.expert_state_path), "missing test expert state");
+    }
+
+    // MXFP8 inputs: the CPU's sums are exact, the GPU's round, so the logits agree closely, not in bits. They must be
+    // far nearer each other than the two precisions are.
+    {
+        auto mx = o;
+        mx.expert_state_off = true;
+        mx.expert_state_path.clear();
+        mx.fast_paths = mx.a8_activations = true;
+        Engine engine(mx);
+        const auto distance = [](std::span<const float> a, std::span<const float> b) {
+            double d = 0, s = 0;
+            for (std::size_t i = 0; i < a.size(); ++i) {
+                d += (a[i] - b[i]) * (a[i] - b[i]);
+                s += b[i] * b[i];
+            }
+            return std::sqrt(d / s);
+        };
+        const auto mixed = engine.generate(engine.prepare_tokens({ids.front()}), r);
+        auto last = *engine.runtime_stats().expert_cache;
+        require(last.cpu_served, "no MXFP8 job reached the CPU");
+        for (int replay = 0;; ++replay) {
+            require(replay < 64, "the MXFP8 experts never became resident");
+            const auto gpu = engine.generate(engine.prepare_tokens({ids.front()}), r);
+            const auto now = *engine.runtime_stats().expert_cache;
+            const bool resident = now.cpu_served == last.cpu_served && now.hits - last.hits == now.routed - last.routed;
+            last = now;
+            if (!resident) { continue; }
+            double placement = 0, precision = 0;
+            for (int i = 1; i < n; ++i) {
+                const std::span<const float> want(gpu.constrained_draws[i].logits), got(mixed.constrained_draws[i].logits);
+                require(want.size() == 262144 && got.size() == want.size(), "MXFP8 logits");
+                placement += distance(got, want) / (n - 1);
+                precision += distance(std::span<const float>(expected).subspan(i * 262144ULL, 262144), want) / (n - 1);
+            }
+            std::printf("MXFP8 logits, mean relative L2: CPU against GPU experts %.5f, 16-bit against MXFP8 %.5f\n",
+                        placement, precision);
+            require(placement < 0.25 * precision, "CPU-served MXFP8 experts differ from the GPU's");
+            break;
+        }
     }
 
     auto tail = o;

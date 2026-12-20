@@ -21,8 +21,11 @@
 // The run prints the worst ratio to each bound, the largest share of a bound the A16 term takes, and the outputs'
 // relative L2 error against the FP64 chain (u rounded to BF16, the clamped ReLU², the FP64 down product).
 //
+// MXFP8 inputs. mxfp8_round against a search of every E4M3 value.
+//
 // Team. The worker team's MXFP4 round (CpuExpertTeam::Options::mxfp4) at 1, 3 and 16 workers gives the kernels'
-// bits for six jobs of 1-8 columns over three experts; the team refuses MXFP4 at another geometry and Mistral 5's
+// bits for six jobs of 1-8 columns over three experts, as given and rounded to MXFP8. It refuses MXFP4 at another
+// geometry and Mistral 5's
 // geometry without MXFP4.
 //
 // INFERNIX_MXFP4_EXPERT_FIXTURE (optional; directories separated by ';'): checkpoint experts written by
@@ -258,7 +261,54 @@ void check_expert(const moe::ExpertShape& shape, const Plain& up, const Plain& d
     check_fp64(up, down, xs, h_last, y_last, relu2, label);
 }
 
-void check_team(const std::vector<std::uint16_t>& relu2, std::mt19937& rng) {
+// mxfp8_round against every E4M3 value: per 32 elements the smallest power-of-two scale under which no magnitude exceeds
+// 448, then the nearest value, the even code on a tie.
+void check_mxfp8_round(std::mt19937& rng) {
+    std::vector<double> codes; // every finite magnitude, by code
+    for (int c = 0; c < 127; ++c) {
+        const int e = c >> 3, m = c & 7;
+        codes.push_back(e == 0 ? std::ldexp(m, -9) : std::ldexp(8 + m, e - 10));
+    }
+    const auto nearest = [&](double v) {
+        std::size_t best = 0;
+        for (std::size_t c = 1; c < codes.size(); ++c) {
+            const double d = std::fabs(codes[c] - v), b = std::fabs(codes[best] - v);
+            if (d < b || (d == b && c % 2 == 0)) { best = c; }
+        }
+        return best;
+    };
+    int bad = 0, ties = 0, small = 0;
+    for (int g = 0; g < 3000; ++g) {
+        std::uint16_t v[32], out[32];
+        const int top = 20 + static_cast<int>(rng() % 220), spread = 1 + static_cast<int>(rng() % 20);
+        for (auto& x : v) {
+            x = static_cast<std::uint16_t>((rng() & 0x807FU) | static_cast<unsigned>(top - static_cast<int>(rng() % spread)) << 7);
+            if (g % 3 == 0) { x &= 0xFFF8U; } // ties
+            if (rng() % 16 == 0) { x &= 0x8000U; }
+        }
+        double peak = 0;
+        for (const auto x : v) { peak = std::max(peak, std::fabs(bf16_value(x))); }
+        int e = 1;
+        while (peak / std::ldexp(1.0, e - 127) > 448.0) { ++e; }
+        moe::mxfp8_round(v, 32, out);
+        for (int k = 0; k < 32; ++k) {
+            const double scale = std::ldexp(1.0, e - 127), x = std::fabs(bf16_value(v[k])) / scale;
+            const double want  = codes[nearest(x)] * scale;
+            small += x != 0 && x < 0x1p-6;
+            for (std::size_t c = 1; c < codes.size(); ++c) { ties += x * 2 == codes[c] + codes[c - 1]; }
+            bad += std::fabs(bf16_value(out[k])) != want || (out[k] & 0x8000U) != (v[k] & 0x8000U);
+        }
+    }
+    check(bad == 0 && ties > 100 && small > 100, "MXFP8 rounding: " + std::to_string(bad) + " wrong of 96,000, " +
+                                                     std::to_string(ties) + " ties, " + std::to_string(small) + " subnormal codes");
+    std::uint16_t v[32]{}, out[32];
+    v[3] = 0x7F80U;
+    v[4] = 0x3F81U;
+    moe::mxfp8_round(v, 32, out);
+    check(std::equal(v, v + 32, out), "a group with Inf must pass unchanged");
+}
+
+void check_team(const std::vector<std::uint16_t>& relu2, std::mt19937& rng, bool a8) {
     const moe::ExpertShape shape = moe::kMistral5Shape;
     const moe::CpuIsa isa        = moe::best_cpu_isa();
     std::vector<std::vector<std::uint8_t>> records;
@@ -275,12 +325,15 @@ void check_team(const std::vector<std::uint16_t>& relu2, std::mt19937& rng) {
         const int n           = widths[j];
         const auto& record    = records[static_cast<std::size_t>(j) % records.size()];
         xs[static_cast<std::size_t>(j)] = make_columns(shape.hidden, n, rng);
-        const Encoded x = encode(xs[static_cast<std::size_t>(j)], n);
+        auto inputs = xs[static_cast<std::size_t>(j)];
+        if (a8) { for (auto& v : inputs) { moe::mxfp8_round(v.data(), shape.hidden, v.data()); } }
+        const Encoded x = encode(inputs, n);
         std::vector<std::vector<std::uint16_t>> h(n, std::vector<std::uint16_t>(shape.intermediate));
         std::vector<std::uint16_t*> hp;
         for (auto& v : h) { hp.push_back(v.data()); }
         moe::mxfp4_up(isa, shape, record.data(), x.ptrs.data(), x.narrow_ptrs.data(), x.emax.data(), n, 0,
                       shape.intermediate / 16, relu2.data(), hp.data());
+        if (a8) { for (auto& v : h) { moe::mxfp8_round(v.data(), shape.intermediate, v.data()); } }
         const Encoded he = encode(h, n);
         auto& y = want[static_cast<std::size_t>(j)];
         y.assign(n, std::vector<std::uint16_t>(shape.hidden));
@@ -290,6 +343,7 @@ void check_team(const std::vector<std::uint16_t>& relu2, std::mt19937& rng) {
                         shape.hidden / 16, yp.data());
         jobs[static_cast<std::size_t>(j)].record = record.data();
         jobs[static_cast<std::size_t>(j)].ncols  = n;
+        jobs[static_cast<std::size_t>(j)].a8     = a8;
         for (int c = 0; c < n; ++c) { jobs[static_cast<std::size_t>(j)].x[c] = xs[static_cast<std::size_t>(j)][c].data(); }
     }
     for (const int workers : {1, 3, 16}) {
@@ -316,6 +370,11 @@ void check_team(const std::vector<std::uint16_t>& relu2, std::mt19937& rng) {
         check(bad == 0, "the team's MXFP4 round at " + std::to_string(workers) + " workers differs from the kernels in " +
                             std::to_string(bad) + " columns");
     }
+    std::printf("team: the MXFP4 round at 1, 3 and 16 workers gives the kernels' bits%s\n", a8 ? " on MXFP8 inputs" : "");
+}
+
+void check_team(const std::vector<std::uint16_t>& relu2, std::mt19937& rng) {
+    for (const bool a8 : {false, true}) { check_team(relu2, rng, a8); }
     const auto refused = [](moe::CpuExpertTeam::Options options) {
         try {
             moe::CpuExpertTeam team(options);
@@ -330,7 +389,6 @@ void check_team(const std::vector<std::uint16_t>& relu2, std::mt19937& rng) {
     plain.activation = moe::ExpertActivation::kA16;
     plain.shape      = moe::kMistral5Shape;
     check(refused(plain), "Mistral 5's geometry without MXFP4 must be refused");
-    std::printf("team: the MXFP4 round at 1, 3 and 16 workers gives the kernels' bits\n");
 }
 
 void check_refusals(const std::vector<std::uint16_t>& relu2) {
@@ -384,6 +442,7 @@ INFERNIX_OP_TEST(offloaded_moe_mxfp4_cpu) {
                 check_expert(shape, up, down, "checkpoint expert " + dir, relu2, rng, &stored);
             }
         }
+        check_mxfp8_round(rng);
         check_team(relu2, rng);
         check_refusals(relu2);
     } catch (const std::exception& error) {

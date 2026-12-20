@@ -227,7 +227,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
         o.loop_prompt_split || o.loop_cd_omega != 0 || !o.ngram_volume_path.empty()) {
         throw std::invalid_argument("Mistral 5 does not support loop adapters or n-gram volumes");
     }
-    if (o.expert_tail_skip && (o.expert_tail_skip >= 10 || scoring || !o.fast_paths ||
+    if (o.expert_tail_skip && (o.expert_tail_skip >= 10 || scoring || !o.fast_paths || o.a8_activations ||
                                !m::cpu_assist_requested(o))) {
         throw std::invalid_argument("Mistral 5 --expert-tail-skip needs rank 1..9, generation with CPU-assisted "
                                     "A16 decode, and excludes --reproducible and --lossless");
@@ -879,7 +879,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
                                          : (bf16_experts ? "reference, BF16 expert inputs and KV"
                                                          : "reference, MXFP8 expert inputs and BF16 KV"))
                                    : o.lossless ? "lossless, BF16 K and V"
-                                   : o.a8_activations ? "MXFP8 activations, GPU experts"
+                                   : o.a8_activations ? "MXFP8 activations"
                                    : o.expert_a4_activations ? "MXFP4 prompt experts, A16 decode" : "A16",
                        plan.bf16_logits ? "BF16" : "FP32");
     std::uint64_t upload = 0;

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cstring>
 #include <stdexcept>
 
@@ -308,6 +309,32 @@ void mxfp4_row_sums(CpuIsa isa, const std::uint8_t* matrix, int blocks, int rg_b
             for (int c = 0; c < ncols; ++c) {
                 group[row * ncols + c] = row_sum_scalar(units, blocks, row, plan.e_ref[row], acts[c]);
             }
+        }
+    }
+}
+
+void mxfp8_round(const std::uint16_t* v, int n, std::uint16_t* out) {
+    for (int g = 0; g < n; g += 32) {
+        unsigned peak = 0;
+        for (int k = g; k < g + 32; ++k) { peak = std::max(peak, v[k] & 0x7FFFU); }
+        if (peak >= 0x7F80U) {
+            std::copy_n(v + g, 32, out + g);
+            continue;
+        }
+        // 448 = 1.75 * 2^8: the scale's exponent word. Word zero flushes the group.
+        const int e = static_cast<int>(peak >> 7) - 8 + ((peak & 127U) > 96);
+        for (int k = g; k < g + 32; ++k) {
+            const unsigned sign = v[k] & 0x8000U, a = v[k] & 0x7FFFU;
+            if (e <= 0) {
+                out[k] = static_cast<std::uint16_t>(sign);
+                continue;
+            }
+            // E4M3 keeps 4 significant bits down to 2^-6 of the scale. Adding 1.5 * 2^52 quanta rounds to a quantum.
+            const int field = std::max({static_cast<int>(a >> 7), e - 6, 1});
+            const double step =
+                std::bit_cast<double>(static_cast<std::uint64_t>(field - 127 - 3 + 52 + 1023) << 52 | std::uint64_t{1} << 51);
+            const double r = (static_cast<double>(std::bit_cast<float>(a << 16)) + step) - step;
+            out[k] = static_cast<std::uint16_t>(sign | std::bit_cast<std::uint32_t>(static_cast<float>(r)) >> 16);
         }
     }
 }

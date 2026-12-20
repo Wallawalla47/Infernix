@@ -396,11 +396,11 @@ void CpuMissService::serve() {
                 // The device publishes 1..kMaxCpuColumns columns (cpu_plan_body); any other count
                 // would index past the job's x/y and the kernels' accumulators. An 8-bit request for an
                 // NVFP4 bank this service was not set up for (Options::nvfp4_a8) has no route here.
-                // An MXFP4 service computes the exact route alone (the team refuses other jobs, and a refused job would
-                // stop the service). A kA16 call sets MissRequest::a16 on every request, so only a8 refuses;
-                // job.a16 is false here (activation kA16).
-                if (job.ncols < 1 || job.ncols > kMaxCpuColumns || (job.a8 && !layer.ggml.valid() && !options_.nvfp4_a8) ||
-                    (job.a16 && !options_.a16_requests) || (options_.mxfp4 && job.a8)) {
+                // An MXFP4 service takes both. A kA16 call sets MissRequest::a16 on every request; job.a16 is false
+                // here (activation kA16).
+                if (job.ncols < 1 || job.ncols > kMaxCpuColumns ||
+                    (job.a8 && !layer.ggml.valid() && !options_.nvfp4_a8 && !options_.mxfp4) ||
+                    (job.a16 && !options_.a16_requests)) {
                     job.ncols = 0;
                     status    = EINVAL;
                     continue;
