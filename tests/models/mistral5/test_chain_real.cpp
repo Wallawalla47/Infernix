@@ -133,6 +133,7 @@ void automatic_depth(EngineOptions options, const std::vector<Trial>& cases, boo
     auto fixed = options;
     fixed.speculative.backend = SpeculativeBackend::Mtp;
     fixed.speculative.draft_tokens = 1;
+    fixed.speculative.ngram_draft_tokens = 7; // as --spec auto
     const auto one = Engine::plan(fixed);
     const auto same = [](const EnginePlan& a, const EnginePlan& b) {
         return a.fits && b.fits && a.vram.weights_bytes == b.vram.weights_bytes &&
@@ -167,6 +168,7 @@ void automatic_depth(EngineOptions options, const std::vector<Trial>& cases, boo
     {
         Engine engine(options);
         check(engine.options().speculative.backend == SpeculativeBackend::None, "disabled drafter");
+        check(!engine.options().speculative.ngram_draft_tokens, "copies without a drafter or a window");
         for (const auto& t : cases) {
             expected.push_back(engine.generate(engine.prepare_tokens(t.input), t.request).generated_token_ids);
         }
@@ -209,6 +211,7 @@ void automatic_depth(EngineOptions options, const std::vector<Trial>& cases, boo
     }
     check(spec.backend == SpeculativeBackend::Mtp && spec.draft_tokens == 1 &&
           !spec.backend_auto && !spec.draft_tokens_auto, "automatic backend unresolved");
+    check(spec.ngram_draft_tokens == 7 && !spec.ngram_draft_tokens_auto, "automatic copies unresolved");
     for (std::size_t i = 0; i < cases.size(); ++i) {
         const auto& t = cases[i];
         const auto got = engine.generate(engine.prepare_tokens(t.input), t.request);
@@ -577,8 +580,8 @@ void draft_rows(const char* path) {
     std::puts("PASS trees of copies and MTP drafts");
 
     // Four short prompts end in one call. Every logit of their first three
-    // draws is the one each gets alone, on both prompt routes.
-    for (const bool fast : {false, true}) {
+    // draws is the one each gets alone.
+    {
         EngineOptions grouped;
         grouped.artifact_path = path;
         grouped.max_context = 512;
@@ -587,7 +590,7 @@ void draft_rows(const char* path) {
         grouped.kv_cache = KvCacheStorage::Int8Group64;
         grouped.kv_capacity = KvCapacityPolicy::automatic();
         grouped.context_cache.enabled = false;
-        grouped.fast_paths = fast;
+        grouped.fast_path_candidates = {FastPath::PrefillGroups};
         grouped.speculative.backend = SpeculativeBackend::Mtp;
         grouped.speculative.draft_tokens = 3;
         Engine engine(grouped);
@@ -619,7 +622,7 @@ void draft_rows(const char* path) {
             }
         }
         const auto shared = engine.runtime_stats().host_work.prefill_shared_units - before;
-        std::printf("prompt groups, fast=%d: %llu prompts shared a call\n", fast, static_cast<unsigned long long>(shared));
+        std::printf("prompt groups: %llu prompts shared a call\n", static_cast<unsigned long long>(shared));
         check(shared > 0, "no prompts were grouped");
     }
     std::puts("PASS grouped prompts");

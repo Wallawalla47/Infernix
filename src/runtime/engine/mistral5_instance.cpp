@@ -149,6 +149,8 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
                               (o.mistral5_weights == Mistral5Weights::Default ||
                                o.mistral5_weights == Mistral5Weights::Served) &&
                               o.kv_cache == KvCacheStorage::Int8Group64;
+    const bool auto_copies = !scoring && (o.speculative.ngram_draft_tokens_auto ||
+                                          (o.speculative.backend_auto && !o.speculative.ngram_draft_tokens_set));
     if (!scoring && o.speculative.backend_auto) {
         if (!o.speculative.draft_tokens_auto || o.speculative.draft_min_p ||
             o.speculative.backend != SpeculativeBackend::None) {
@@ -157,6 +159,12 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
         o.speculative.backend = single_draft ? SpeculativeBackend::Mtp : SpeculativeBackend::None;
     }
     const bool mtp = !scoring && o.speculative.backend == SpeculativeBackend::Mtp;
+    if (auto_copies && !o.speculative.ngram_draft_tokens) {
+        // The tokens are plain decoding's either way. Measured with
+        // one draft on this profile only (§16.10).
+        o.speculative.ngram_draft_tokens = single_draft && mtp ? std::min<std::uint32_t>(m::kMaxDrafts, o.max_context - 2) : 0;
+        o.speculative.ngram_draft_tokens_auto = false;
+    }
     if (!scoring && o.speculative.backend == SpeculativeBackend::None && o.speculative.draft_min_p) {
         throw std::invalid_argument("Mistral 5 --spec-min-p requires --spec mtp");
     }
@@ -196,10 +204,11 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     const bool prompt_q8 = candidate(o, FastPath::Q8DualInt8);
     const bool prompt_experts = candidate(o, FastPath::Mxfp4Bf16Prompt);
     const bool free_resume = candidate(o, FastPath::FreeCacheResume);
+    const bool groups = candidate(o, FastPath::PrefillGroups);
     if (o.fast_path_candidates.size() != std::size_t(target_screen) + std::size_t(sampled) + std::size_t(prompt_mma) +
                                              std::size_t(prompt_experts) + std::size_t(prompt_q8) +
-                                             std::size_t(free_resume) ||
-        ((target_screen || sampled || free_resume) && scoring) ||
+                                             std::size_t(free_resume) + std::size_t(groups) ||
+        ((target_screen || sampled || free_resume || groups) && scoring) ||
         (!o.fast_path_candidates.empty() && (!o.fast_paths || o.lossless))) {
         throw std::invalid_argument("Mistral 5 requires distinct native candidates with fast paths enabled. "
                                     "Only bf16-prompt-mma, mxfp4-bf16-prompt and q8-dual-int8 support scoring");
@@ -385,7 +394,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
         }
         o.speculative = std::move(copies);
     }
-    o.fast_paths = target_screen || sampled || free_resume || prompt_mma || prompt_experts || prompt_q8 ||
+    o.fast_paths = target_screen || sampled || free_resume || groups || prompt_mma || prompt_experts || prompt_q8 ||
                    o.a8_activations ||
                    o.expert_a4_activations || o.expert_tail_skip != 0 || target_screen_registered(o);
     o.embedding_host = true;
@@ -829,6 +838,13 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         summary.fast_paths_applicable.emplace_back("sampled-mtp-drafts");
     }
     if (o.context_cache.enabled && !o.lossless) { summary.fast_paths_applicable.emplace_back("free-cache-resume"); }
+    // The same bits as alone. Off by default, since four 30-token
+    // prompts waited 23 % longer on average (§16.10).
+    if (o.max_concurrency > 1 && !o.lossless && !o.dynamic_ablation && !o.expert_a4_activations &&
+        o.purpose == EnginePurpose::Generation) {
+        summary.fast_paths_applicable.emplace_back("prefill-groups");
+        if (candidate(o, FastPath::PrefillGroups)) { summary.fast_paths.emplace_back("prefill-groups"); }
+    }
     if (candidate(o, FastPath::FreeCacheResume)) {
         // A turn resumed from decoded state differs from its own prompt.
         summary.request_invariant = false;

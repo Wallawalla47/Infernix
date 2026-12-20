@@ -57,8 +57,10 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
     plan.pages_per_lane = (plan.context + 63) / 64;
     // A gate probe, the correctly rounded route and A4 experts (whose
     // kernels go by the call's width) keep a request alone.
+    const auto& asked = options.fast_path_candidates;
     plan.prefill_groups = plan.generation && options.prefill_groups && plan.lanes > 1 && !plan.dynamic_ablation &&
-                          !trunk.lossless && !options.expert_a4_activations;
+                          !trunk.lossless && !options.expert_a4_activations &&
+                          std::find(asked.begin(), asked.end(), FastPath::PrefillGroups) != asked.end();
     if (trunk.draft) {
         plan.drafts = static_cast<int>(options.speculative.draft_tokens);
         if (plan.drafts < 1 || plan.drafts > kMaxDrafts || plan.lanes < 1 || plan.lanes > kMaxLanes || !plan.generation) {

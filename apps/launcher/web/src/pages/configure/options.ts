@@ -476,8 +476,8 @@ const SPECULATION: FormSection = {
       kind: "auto",
       flag: "--ngram-draft-tokens",
       label: "N-gram copy drafts",
-      help: "Beside the drafter, proposes copies of earlier text when the output starts repeating it (code, files read, quoted text), and verifies them. 1-63 tokens a round (1-15 on Qwen3.8-Flash-Next, Qwen4-35B-A3B and Inkling 2, 1-7 on Mistral 5 Nano), 0 (the default) off; auto takes the configuration's measured window.",
-      usage: "Helps most on agent and coding work that repeats text. The launcher sets auto on the Qwen3.8-27B (up to 63 tokens beside DFlash2, 31 with several requests); elsewhere auto keeps copies off because none measured faster (Inkling 2 and Mistral 5 Nano refuse auto: name a window).",
+      help: "Beside the drafter, proposes copies of earlier text when the output starts repeating it (code, files read, quoted text), and verifies them. 1-63 tokens a round (1-15 on Qwen3.8-Flash-Next, Qwen4-35B-A3B and Inkling 2, 1-7 on Mistral 5 Nano), 0 (the default, except on Mistral 5 Nano) off; auto takes the configuration's measured window.",
+      usage: "Helps most on agent and coding work that repeats text. The launcher sets auto on the Qwen3.8-27B (up to 63 tokens beside DFlash2, 31 with several requests); elsewhere auto keeps copies off because none measured faster (Inkling 2 refuses auto: name a window). On Mistral 5 Nano with one request and INT8 KV, Speculative decoding Auto takes 7 by itself: give 0 to turn it off.",
       placeholder: "0 (off)",
     },
     {
@@ -784,7 +784,7 @@ const CLIENTS: FormSection = {
       flag: "--prefill-groups",
       label: "Prefill groups",
       help: "on (the default): prompts that arrive together prefill their last parts in one call where the model allows it, so they all finish sooner and the last one starts answering earlier, while the first ones start a little later than alone. off: one prompt per call.",
-      usage: "Leave on. Use off if you want each prompt's first token as early as it would be alone.",
+      usage: "Leave on. Use off if you want each prompt's first token as early as it would be alone. Mistral 5 Nano groups prompts only with prefill-groups in Fast paths added, since short prompts waited longer there.",
       options: [
         { value: "on", label: "on" },
         { value: "off", label: "off" },

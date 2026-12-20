@@ -541,7 +541,10 @@ struct SpeculativeOptions {
     // ngram_draft_tokens); --ngram-draft-tokens auto sets it where a wide copy costs a batch's other
     // rows more than it saves. Qwen3.5 family only.
     std::uint32_t ngram_batch_draft_tokens = 0;
-    // --ngram-draft-tokens auto (Qwen3.8-27B / Qwen3.6-35B-A3B): startup sets ngram_draft_tokens
+    // --ngram-draft-tokens was given, 0 included. Without it --spec auto may choose a window (Mistral 5
+    // Nano: as auto does).
+    bool ngram_draft_tokens_set = false;
+    // --ngram-draft-tokens auto (Qwen3.8-27B / Qwen3.6-35B-A3B, Mistral 5 Nano): startup sets ngram_draft_tokens
     // and ngram_min_match to the configuration's measured copy window and minimum match for its
     // drafter, or 0 (no copies) where none was measured faster, including wherever speculation is
     // fixed (every round would verify the n-gram window). Engine::options() then reports false and

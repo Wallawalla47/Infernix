@@ -1,5 +1,5 @@
 // Prompts admitted together run their last prompt call as one
-// (--prefill-groups). A short call is mostly its routed experts, so the
+// (--fast-path prefill-groups). A short call is mostly its routed experts, so the
 // group stages, copies and computes each layer's experts once. Every
 // request's mixers run on its own columns and state. All other prompt
 // arithmetic is per column and independent of the call's width, so a
