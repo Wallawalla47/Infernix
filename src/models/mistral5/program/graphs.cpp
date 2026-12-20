@@ -6,21 +6,25 @@
 
 namespace infernix::models::mistral5 {
 
-DecodeGraphExecutable& Program::graph(int batch, int width, int bound) {
+DecodeGraphExecutable& Program::graph(int batch, int width, int bound, bool copied) {
     const int variants = plan_.context > 2048 ? 2 : 1;
+    if (copied) {
+        const int chains = decode_graph_count(plan_.lanes, plan_.drafts, 0, plan_.context);
+        return graphs_.at(chains + (width - 2) * variants + (bound > 2048));
+    }
     return graphs_.at(((width - 1) * plan_.lanes + batch - 1) * variants + (bound > 2048));
 }
 
 void Program::start_graphs(VramBudgetSource& vram, std::uint64_t allowance) {
     if (!plan_.generation || model_.lossless || !graphs_.empty()) { throw std::logic_error("invalid Nano capture"); }
     const auto stream = device_.stream;
-    const auto count = decode_graph_count(plan_.lanes, plan_.drafts, plan_.context);
+    const auto count = decode_graph_count(plan_.lanes, plan_.drafts, plan_.copies, plan_.context);
     graphs_.resize(count);
     graph_allowance_ = allowance;
     device_.synchronize();
     const auto before = vram.query();
     const auto table = plan_.pages.bind(backing_);
-    auto capture = [&](int batch, int width, int bound) {
+    auto capture = [&](int batch, int width, int bound, bool copied = false) {
         const auto columns = batch * width;
         const auto slots = plan_.append.bind(backing_).slice(0, 0, columns);
         const SparseMqaCall sparse{
@@ -35,9 +39,10 @@ void Program::start_graphs(VramBudgetSource& vram, std::uint64_t allowance) {
             // unreserved suffix on every subsequent upload. A graph
             // can read all 16 entries even when the pool is full.
             forward_body(sparse, state_.recurrent, true, true,
-                         cache_ ? runtime::expert_offload::ExpertResidency::kLandingSlots : 0);
+                         cache_ ? runtime::expert_offload::ExpertResidency::kLandingSlots : 0, {}, {}, false, false,
+                         copied);
         });
-        auto& exec = graph(batch, width, bound);
+        auto& exec = graph(batch, width, bound, copied);
         exec.instantiate(definition);
         exec.upload(stream);
         if (trace_) {
@@ -52,6 +57,10 @@ void Program::start_graphs(VramBudgetSource& vram, std::uint64_t allowance) {
             capture(b, w, std::min(2048, plan_.context));
             if (plan_.context > 2048) { capture(b, w, plan_.context); }
         }
+    }
+    for (int w = 2; w <= plan_.copies + 1 && w < plan_.context; ++w) {
+        capture(1, w, std::min(2048, plan_.context), true);
+        if (plan_.context > 2048) { capture(1, w, plan_.context, true); }
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const auto memory = graph_memory(before, vram.query(), true);

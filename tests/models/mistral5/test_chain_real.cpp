@@ -404,6 +404,115 @@ void concurrent_chain(EngineOptions options, KvCacheStorage storage, unsigned de
     }
 }
 
+// Rows of one round with different depths, grammar rows that draft, and
+// copies from the history. Every reply is the plain route's.
+void draft_rows(const char* path) {
+    EngineOptions options;
+    options.artifact_path = path;
+    options.max_context = 512;
+    options.max_concurrency = 2;
+    options.expert_state_off = true;
+    options.kv_cache = KvCacheStorage::Int8Group64;
+    options.kv_capacity = KvCapacityPolicy::automatic();
+    options.context_cache.enabled = false;
+    options.fast_paths = false;
+    RequestOptions raw;
+    raw.output.raw = true;
+    raw.stop.include_model_defaults = false;
+    raw.execution.requested_output_tokens = 48;
+    raw.execution.sampling.temperature = 0.0F;
+    const auto question = [] {
+        PromptInput input;
+        input.messages.push_back({.role = ChatRole::User, .parts = {{.text =
+            "Give the capitals of France, Italy and Spain as JSON with the keys france, italy and spain."}}});
+        input.options.reasoning_effort = ReasoningEffort::Low;
+        return input;
+    };
+    RequestOptions json;
+    json.execution.requested_output_tokens = 64;
+    json.execution.thinking.budget = 4;
+    json.execution.sampling.temperature = 0.0F;
+    json.constraint = OutputConstraint::json_schema(
+        R"({"type":"object","properties":{"france":{"type":"string"},"italy":{"type":"string"},"spain":{"type":"string"}},)"
+        R"("required":["france","italy","spain"],"additionalProperties":false})");
+    auto drawn = json; // the same grammar filters a full-vocabulary draw
+    drawn.execution.sampling.temperature = 0.9F;
+    drawn.execution.sampling.top_k = 0;
+    drawn.execution.sampling.seed = 77;
+
+    std::vector<Trial> texts;
+    std::array<std::vector<TokenId>, 2> replies;
+    {
+        Engine plain(options);
+        const auto words = plain.tokenize_text("def area(width, height):\n    return width * height\n\n");
+        for (int i = 0; i < 4; ++i) {
+            Trial t;
+            for (int j = 0; j < 150; ++j) { t.input.push_back(words[j % words.size()]); }
+            t.request = raw;
+            if (i == 1) { t.request.execution.sampling.frequency_penalty = 0.5F; }
+            if (i == 2) {
+                t.request.execution.sampling.temperature = 0.7F;
+                t.request.execution.sampling.top_k = 0;
+                t.request.execution.sampling.seed = 5;
+            }
+            if (i == 3) { t.request.execution.requested_output_tokens = 3; }
+            auto result = plain.generate(plain.prepare_tokens(t.input), t.request);
+            t.plain = std::move(result.generated_token_ids);
+            t.reason = result.finish_reason;
+            texts.push_back(std::move(t));
+        }
+        replies[0] = plain.generate(plain.prepare(question()), json).generated_token_ids;
+        replies[1] = plain.generate(plain.prepare(question()), drawn).generated_token_ids;
+        check(replies[0].size() > 10 && replies[1].size() > 10, "grammar controls");
+    }
+    const auto equals = [](const Trial& t, const GenerationResult& r) {
+        return r.generated_token_ids == t.plain && r.finish_reason == t.reason;
+    };
+    options.speculative.ngram_draft_tokens = 7;
+    options.speculative.ngram_min_match = 8;
+    for (const bool mtp : {true, false}) {
+        if (mtp) {
+            options.speculative.backend = SpeculativeBackend::Mtp;
+            options.speculative.draft_tokens = 3;
+        } else {
+            options.speculative.backend = SpeculativeBackend::None;
+            options.speculative.draft_tokens = 0;
+            options.max_concurrency = 1;
+        }
+        options.use_cuda_graph = mtp;
+        Engine engine(options);
+        std::uint64_t copied = 0, accepted = 0;
+        for (const auto& t : texts) {
+            const auto got = engine.generate(engine.prepare_tokens(t.input), t.request);
+            check(equals(t, got), "a copied reply differs from plain decoding");
+            copied += got.speculative.ngram_drafted_tokens;
+            accepted += got.speculative.ngram_accepted_tokens;
+        }
+        std::printf("copies, MTP=%d: accepted %llu of %llu\n", mtp, static_cast<unsigned long long>(accepted),
+                    static_cast<unsigned long long>(copied));
+        check(copied && accepted, "repeated text was never copied");
+        for (int i = 0; i < 2; ++i) {
+            const auto got = engine.generate(engine.prepare(question()), i ? drawn : json);
+            check(got.generated_token_ids == replies[i], "a drafted grammar reply differs from plain decoding");
+            check(!mtp || got.speculative.rounds, "a grammar row did not draft");
+        }
+        if (!mtp) { continue; }
+        // The three-token row ends first. The grammar row keeps drafting
+        // beside a free one.
+        auto a = engine.submit(engine.prepare_tokens(texts[0].input), texts[0].request);
+        auto b = engine.submit(engine.prepare_tokens(texts[3].input), texts[3].request);
+        check(equals(texts[0], a.wait()) && equals(texts[3], b.wait()), "rows of different depth");
+        auto c = engine.submit(engine.prepare(question()), drawn);
+        auto d = engine.submit(engine.prepare_tokens(texts[2].input), texts[2].request);
+        const auto grammar = c.wait();
+        const auto free_row = d.wait();
+        check(grammar.generated_token_ids == replies[1] && equals(texts[2], free_row), "a grammar row beside a free one");
+        check(grammar.speculative.rounds && free_row.speculative.rounds, "the grammar row stopped its batch drafting");
+        check(!engine.runtime_stats().device_main_kv_occupied_pages, "drafted rows leaked pages");
+    }
+    std::puts("PASS row depths, drafted grammar rows and history copies");
+}
+
 // The paths the default route selects beside a trial's candidate.
 std::vector<std::string> with_prompt_paths(Mistral5Weights weights, std::vector<std::string> candidates = {}) {
     if (weights == Mistral5Weights::Served) {
@@ -860,6 +969,7 @@ void test(const char* path, bool indexed_test) {
 int main(int argc, char** argv) {
     const bool target = argc == 2 && std::string_view(argv[1]) == "--target";
     const bool sampled = argc == 2 && std::string_view(argv[1]) == "--sampled";
+    const bool rows = argc == 2 && std::string_view(argv[1]) == "--rows";
     const bool indexed = target || sampled || (argc == 2 && std::string_view(argv[1]) == "--indexed");
     const auto* path = std::getenv(indexed ? "INFERNIX_TEST_MISTRAL5_INDEXED" : "INFERNIX_TEST_MISTRAL5_FULL");
     if (!path || !*path) { return 77; }
@@ -882,6 +992,10 @@ int main(int argc, char** argv) {
             else if (codec == "k4v2") { concurrent_chain(opts, K::Q4KeyVq2Value, 3); }
             else { return 2; }
             std::printf("PASS chain vs plain %s\n", argv[2]);
+            return 0;
+        }
+        if (rows) {
+            draft_rows(path);
             return 0;
         }
         if (sampled) {

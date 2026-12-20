@@ -57,6 +57,7 @@ struct PrefixCacheCounters {
     std::uint64_t host_image_restores = 0;
     std::uint64_t host_block_restores = 0;
     std::uint64_t host_tail_restores  = 0;
+    std::uint64_t prefetched_blocks   = 0; // of host_block_restores
     std::uint64_t host_write_bytes    = 0;
     std::uint64_t host_restore_bytes  = 0;
 };
@@ -208,6 +209,19 @@ public:
     // A failure with the batch open, possibly part enqueued: waits for the restore stream, then aborts the batch.
     void fail_restore() noexcept;
 
+    // ---- prefetch for a waiting request (hybrid-prefix-cache-spec §6.6) ------------------------
+    // Starts copying the first Host-only blocks of `path` (root first, `limit` at most) into pages no reservation
+    // holds. Where too few are free, Host-backed cached copies give way, least recently used first; with `unheld_only`
+    // never one a queue hold names. Nothing waits and no block loses its last copy. Returns the blocks started. One
+    // batch at a time: not while a restore is open or the last batch is landing.
+    [[nodiscard]] std::uint32_t prefetch(std::span<const runtime::prefix_cache::NodeRef> path, std::uint32_t limit,
+                                         bool unheld_only);
+    [[nodiscard]] bool prefetch_landing() const noexcept;
+    // Waits for the batch in flight and publishes it.
+    void await_prefetch();
+    // The pages a prefetch could fill now.
+    [[nodiscard]] std::uint32_t prefetch_room() const noexcept;
+
     // ---- SSD tier (hybrid-prefix-cache-spec §5.7) ---------------------------------------------
     [[nodiscard]] runtime::prefix_cache::SsdTier* ssd() noexcept { return ssd_.get(); }
     [[nodiscard]] const runtime::prefix_cache::SsdTier* ssd() const noexcept { return ssd_.get(); }
@@ -318,6 +332,7 @@ private:
     std::unordered_map<std::uint64_t, runtime::prefix_cache::PublishResult> published_;
     RestoreBatch restore_;
     std::deque<RestoreBatch> landing_;
+    std::uint64_t prefetch_ticket_ = 0; // 0: none
     std::uint64_t next_ticket_ = 1;
     std::vector<cudaEvent_t> spare_events_;
     PrefixCacheCounters counters_;

@@ -13,6 +13,7 @@
 #include "runtime/expert_offload/prefix_pressure.h"
 #include "runtime/expert_offload/route_trace.h"
 #include "runtime/prefix_cache/paged_cache.h"
+#include "runtime/speculative/ngram_proposer.h"
 #include "infernix/ops/gdn_replay.h"
 
 #include <algorithm>
@@ -38,8 +39,9 @@ struct ExpertTierPlan {
 
 // Short contexts need no query scoring or selection. Longer models
 // also capture the sparse path with device positions and validity.
-inline int decode_graph_count(int lanes, int drafts, int context) {
-    return lanes * std::min(drafts + 1, context - 1) * (context > 2048 ? 2 : 1);
+// Every batch at each chain width, then one row at each copy width.
+inline int decode_graph_count(int lanes, int drafts, int copies, int context) {
+    return (lanes * std::min(drafts + 1, context - 1) + std::min(copies, context - 2)) * (context > 2048 ? 2 : 1);
 }
 
 inline runtime::expert_offload::ExpertLayout expert_layout(std::uint32_t banks, bool lossless) {
@@ -83,7 +85,14 @@ struct ProgramLayout {
     float draft_min_p = 0.0F;
     TensorRegion image_cells;
     GdnReplayRecordLayout replay;
-    int drafts = 0;
+    // free-cache-resume: generated state is cached and resumed too.
+    bool free_resume = false;
+    // Drafts of a verification: the MTP chain's in any batch, and a
+    // copy's from the history in a batch of one.
+    int drafts = 0, copies = 0;
+    std::uint32_t copy_match = 0;
+    int window() const noexcept { return std::max(drafts, copies); }
+    int decode_columns() const noexcept { return std::max(lanes * (drafts + 1), copies + 1); }
     int lanes = 1, pages_per_lane = 0;
     bool generation = false;
     int tail_skip_rank = 0;
@@ -92,7 +101,7 @@ struct ProgramLayout {
     bool q8_dual_int8 = false;
     std::size_t bytes = 0;
     int chunk = 0, context = 0, staging_slots = 0;
-    int columns() const noexcept { return std::max(chunk, lanes * (drafts + 1)); }
+    int columns() const noexcept { return std::max(chunk, decode_columns()); }
     std::size_t prefix_image_bytes() const noexcept;
 };
 
@@ -170,12 +179,16 @@ public:
     std::uint32_t hybrid_resume_grid() const noexcept { return 1; }
     std::optional<ExpertCacheTotals> expert_cache_totals() const noexcept;
     CacheStats hybrid_stats() const noexcept;
-    std::optional<std::uint32_t> hybrid_prefetch(const RequestBasePlan&, bool) const { return {}; }
-    std::uint32_t hybrid_prefetch_room() const noexcept { return 0; }
+    // A waiting request's Host-only blocks go to spare pages while it
+    // waits: the blocks started, or nothing while a batch is landing.
+    std::optional<std::uint32_t> hybrid_prefetch(const RequestBasePlan& base, bool spare_only);
+    std::uint32_t hybrid_prefetch_room() const noexcept { return prefix_ ? prefix_->prefetch_room() : 0; }
     std::uint64_t hybrid_cache_epoch() const noexcept { return prefix_ ? prefix_->index().hold_revision() : 0; }
-    bool hybrid_holds_stale() const noexcept { return false; }
+    bool hybrid_holds_stale() const noexcept;
     void hybrid_hold_queue(std::span<const RequestBasePlan* const>, std::span<const ResumeState* const>);
-    void hybrid_hold_continuation(std::chrono::steady_clock::time_point) {}
+    // Keeps what the turn after the last finished request resumes from,
+    // ranked behind every queued request, until `deadline`.
+    void hybrid_hold_continuation(std::chrono::steady_clock::time_point deadline);
     void maintain() {
         hybrid_poll_storage();
         if (pressure_) { pressure_->maintain(true); }
@@ -209,10 +222,19 @@ private:
     void release_prefix(Lane& lane) noexcept;
     void restore_prefix(Lane& lane, std::uint32_t slot, const SourceCandidate& source, bool resumed);
     // The cached prefixes a binding can start from, undecided or uncached
-    // requests excluded. A resume restores below its paused frontier.
+    // requests excluded. A resume restores up to its paused frontier.
+    // One whose blocks are still landing counts: it needs them anyway.
     [[nodiscard]] runtime::prefix_cache::MatchResult usable_prefixes(const RequestBasePlan& base,
                                                                     const ResumeState* resume);
+    // The first frontier no source of it may reach.
+    [[nodiscard]] std::uint32_t source_limit(const RequestBasePlan& base, const ResumeState* resume) const;
+    // The lane's next prompt tap, if this call reached it.
     void capture_prefix(Lane& lane, std::uint32_t slot);
+    // free-cache-resume: the state after its generated tokens, when that
+    // is at least `gain` tokens past what is cached.
+    [[nodiscard]] bool captures_generated(const Lane& lane, std::uint32_t gain) const noexcept;
+    void capture_generated(Lane& lane, std::uint32_t slot, std::uint32_t gain);
+    void capture_state(Lane& lane, std::uint32_t slot, runtime::prefix_cache::SnapshotKind kind);
     void switch_cut(std::uint32_t slot, bool cut);
     bool probe_gate(SequenceHandle s);
     [[nodiscard]] std::vector<std::byte> gate_scores() const;
@@ -224,13 +246,13 @@ private:
     // the expert cache cannot lend a chunk's scratch.
     int prompt_limit() const noexcept;
     void run(std::span<const SequenceHandle> rows, int width, bool decode, bool head, bool verify = false,
-             runtime::TokenMaskProvider* masks = nullptr);
+             runtime::TokenMaskProvider* masks = nullptr, bool copied = false);
     void decode_head(std::span<const SequenceHandle> rows, int width, runtime::TokenMaskProvider* masks);
     void forward_body(const SparseMqaCall& sparse, std::span<GdpState> recurrent,
                       bool decode, bool head, int landing_slots, Tensor embedded = {}, DeviceSpan borrowed = {},
-                      bool probe = false, bool prompt_math = false);
+                      bool probe = false, bool prompt_math = false, bool copied = false);
     Tensor image_input(SequenceHandle s, const Tensor& ids);
-    DecodeGraphExecutable& graph(int batch, int width, int bound);
+    DecodeGraphExecutable& graph(int batch, int width, int bound, bool copied = false);
     SparseMqaCall page_call(std::span<const SequenceHandle> rows, int shift, int width, bool verify = false);
     int propose(const SparseMqaCall& target);
     SparseMqaCall draft_call(std::span<const SequenceHandle> rows, int shift, int width);
@@ -238,7 +260,16 @@ private:
     [[nodiscard]] Tensor prompt_rows(PromptRows which, int n) const;
     DeviceSpan lent_rows_;
     void record_history(SequenceHandle s, int offset, int width, bool first_ready = false, Tensor embedded = {});
-    PendingBatch speculate(std::span<const SequenceHandle> rows, int drafts, runtime::TokenMaskProvider* provider);
+    // The drafts a row can verify this round, or nothing when its
+    // draw needs the ordinary route.
+    std::optional<int> draft_extent(const Lane& l, std::uint32_t remaining, std::size_t row,
+                                    const runtime::TokenMaskProvider* masks) const;
+    // `copied` replaces a single row's MTP proposals.
+    PendingBatch speculate(std::span<const SequenceHandle> rows, std::span<const int> extents, int drafts,
+                           runtime::TokenMaskProvider* provider, std::span<const TokenId> copied = {});
+    void index_copies(std::uint32_t slot, std::size_t end);
+    // The continuation of the lane's longest earlier match, or nothing.
+    runtime::speculative::NgramMatch find_copy(SequenceHandle s, std::uint32_t remaining);
     void trace_draw(ConstrainedDraw& draw, const TokenConstraint& constraint, std::size_t step,
                     const float* logits);
     PendingBatch draw(std::span<const SequenceHandle> rows, bool decode, runtime::TokenMaskProvider* masks,
@@ -273,6 +304,15 @@ private:
     std::optional<DeviceKVPagePool> pool_;
     std::unique_ptr<runtime::paged_prefix::PrefixCache> prefix_;
     std::uint64_t next_capture_ = 0;
+    // Captures publish as their copies land, so a hold names its capture.
+    struct ToolHold {
+        std::uint64_t capture = 0;
+        std::chrono::steady_clock::time_point deadline;
+        bool applied = false;
+    };
+    std::vector<ToolHold> tool_holds_; // soonest deadline first
+    std::uint64_t finished_capture_ = 0;
+    std::uint64_t tool_call_holds_ = 0;
     bool waiting_for_ssd_ = false;
     std::filesystem::path prefix_file_;
     std::string fingerprint_;
@@ -280,6 +320,8 @@ private:
     PrefixCacheSaveControl save_control_;
     std::optional<runtime::prefix_cache::PersistResult> saved_prefix_;
     std::vector<Lane> lanes_;
+    std::vector<std::unique_ptr<runtime::speculative::NgramProposer>> proposers_; // one a lane
+    runtime::speculative::CopyPolicy copy_policy_;
     ablate::GateTable gate_table_;
     std::vector<std::uint16_t> gate_rows_;
     std::vector<ops::MoeExpertSource> sources_;

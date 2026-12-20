@@ -1,7 +1,7 @@
 // Mistral 5's output session (models/mistral5/frontend/output_session.h) on a synthetic tokenizer (CPU only, no
 // artifact): channels and calls through the Engine's round transactions, stop strings (not matching a call's text), a
 // limit cutting an open call, the thinking budget's control, the reasoning bans, a discarded preview, raw output, the
-// capacity a budget needs, and rounds of several tokens giving the one-token rounds' reply.
+// capacity a budget needs, the reasoning-loop guard, and rounds of several tokens giving the one-token rounds' reply.
 
 #include "models/mistral5/frontend/output_session.h"
 
@@ -64,6 +64,7 @@ struct Options {
     bool raw = false;
     std::optional<std::uint32_t> budget;
     std::vector<std::string> stops;
+    infernix::ReasoningLoopAction loop = infernix::ReasoningLoopAction::Off;
 };
 
 m5::OutputSession make_session(const Options& o) {
@@ -75,6 +76,7 @@ m5::OutputSession make_session(const Options& o) {
     for (const auto& stop : o.stops) { s.policy.strings.push_back({.text = stop}); }
     s.output.raw       = o.raw;
     s.thinking.budget  = o.budget;
+    s.thinking.loop    = o.loop;
     s.thinking_control = std::make_shared<const std::vector<TokenId>>(std::vector<TokenId>{kThinkEnd});
     auto rules         = std::make_shared<m5::ReplyRules>();
     rules->calls       = o.calls && !o.raw;
@@ -118,10 +120,100 @@ Turn run(m5::OutputSession& session, const std::vector<TokenId>& ids, std::size_
     return turn;
 }
 
+// The reasoning-loop guard. `r` over and over is one periodic word: the tail is full after 2,048 characters, and the
+// guard reads it every 512 reasoning tokens.
+void test_loop_guard() {
+    using Action = infernix::ReasoningLoopAction;
+    using infernix::runtime::ContinuationAction;
+    std::vector<TokenId> looping{kThink};
+    looping.insert(looping.end(), 3000, kR);
+    std::vector<TokenId> varied{kThink};
+    unsigned state = 7;
+    for (int i = 0; i < 4000; ++i) {
+        state = state * 1103515245U + 12345U;
+        varied.push_back((state >> 16) % 3 == 0 ? kR : (state >> 16) % 3 == 1 ? kA : kBad);
+    }
+    // Feeds `ids` until the turn ends or asks for the control; returns the last decision and the tokens taken.
+    const auto feed = [](m5::OutputSession& s, const std::vector<TokenId>& ids, std::size_t round, std::uint32_t limit,
+                         bool discard = false) {
+        std::pair<infernix::runtime::OutputDecision, std::uint32_t> last{};
+        for (std::size_t at = 0; at < ids.size();) {
+            const std::size_t n = std::min(round, ids.size() - at);
+            const std::span<const TokenId> tokens(ids.data() + at, n);
+            if (discard) {
+                (void)s.preview_model(tokens, limit - last.second, FinishReason::OutputLimit);
+                s.discard_preview();
+            }
+            last.first = s.preview_model(tokens, limit - last.second, FinishReason::OutputLimit);
+            (void)s.commit_preview();
+            last.second += last.first.accepted_tokens;
+            at += last.first.accepted_tokens;
+            if (last.first.finished() || last.first.continuation == ContinuationAction::ApplyTargetControl) { break; }
+        }
+        return last;
+    };
+    for (const std::size_t round : {1U, 7U, 128U}) {
+        for (const bool raw : {false, true}) {
+            auto session             = make_session({.raw = raw, .loop = Action::Stop});
+            const auto [last, taken] = feed(session, looping, round, 100000);
+            const auto stats         = session.thinking_stats();
+            check(last.finish_reason == FinishReason::OutputLimit && stats.loop_detected && stats.loop_coverage == 1.0F &&
+                      stats.loop_thinking_tokens >= 2048 && stats.loop_thinking_tokens < 2048 + round &&
+                      taken == stats.loop_thinking_tokens + 1 && !stats.applied,
+                  "stop ends a looping reasoning at a check (round " + std::to_string(round) + (raw ? ", raw)" : ")"));
+        }
+    }
+    // Discarded rounds leave the detector where it was.
+    {
+        auto plain = make_session({.loop = Action::Stop}), discarded = make_session({.loop = Action::Stop});
+        check(feed(plain, looping, 7, 100000).second == feed(discarded, looping, 7, 100000, true).second,
+              "a discarded round moved the loop guard");
+    }
+    for (const bool raw : {false, true}) {
+        auto session = make_session({.raw = raw, .loop = Action::Conclude});
+        const auto [last, taken] = feed(session, looping, 5, 100000);
+        check(!last.finished() && last.continuation == ContinuationAction::ApplyTargetControl &&
+                  session.model_token_budget_remaining(1000) == 0 && session.pending_control_tokens().size() == 1,
+              "conclude asks for the closing control");
+        const std::vector<TokenId> control{kThinkEnd};
+        (void)session.preview_control(control, 1000);
+        (void)session.commit_preview();
+        const auto ban = session.reasoning_ban();
+        check(session.thinking_stats().applied && session.thinking_stats().injected_tokens == 1 && ban.ends[0] == kThink,
+              "a concluded loop may not reopen its reasoning");
+        const Turn t = run(session, {kHello, kEos});
+        check(t.content.starts_with("Hello") && t.finish == FinishReason::StopToken, "the answer after a concluded loop");
+    }
+    // No room for the control and one token: the turn ends instead.
+    {
+        auto probe = make_session({.loop = Action::Conclude});
+        const auto fired = feed(probe, looping, 5, 100000).second;
+        auto tight       = make_session({.loop = Action::Conclude});
+        auto fits        = make_session({.loop = Action::Conclude});
+        check(feed(tight, looping, 5, fired + 1).first.finish_reason == FinishReason::OutputLimit &&
+                  !feed(fits, looping, 5, fired + 2).first.finished(),
+              "conclude needs room for the control and one token");
+    }
+    // Off, varied reasoning, and a loop split by a closed block do not fire.
+    {
+        auto off = make_session({}), other = make_session({.loop = Action::Stop}), split = make_session({.loop = Action::Stop});
+        std::vector<TokenId> blocks{kThink};
+        blocks.insert(blocks.end(), 1500, kR);
+        blocks.insert(blocks.end(), {kThinkEnd, kHello, kThink});
+        blocks.insert(blocks.end(), 1100, kR);
+        for (auto* s : {&off, &other, &split}) {
+            const auto& ids = s == &off ? looping : s == &other ? varied : blocks;
+            check(!feed(*s, ids, 9, 100000).first.finished() && !s->thinking_stats().loop_detected,
+                  "the loop guard fired without a loop");
+        }
+    }
+}
+
 } // namespace
 
 int main() {
     try {
+        test_loop_guard();
         // Channels and the end token; rounds of 1, 2 and 5 tokens give one reply.
         for (const std::size_t round : {1U, 2U, 5U}) {
             auto session = make_session({});

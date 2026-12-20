@@ -18,35 +18,35 @@ qwen35-moe-offloaded	--loop-adapter loop.safetensors	refused: loop adapter loop.
 flash-next	--loop-adapter loop.safetensors	ok
 qwen4-moe	--loop-adapter loop.safetensors	ok
 inkling2	--loop-adapter loop.safetensors	refused: Inkling 2: --loop-adapter applies a Looped Qwen adapter (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B); Inkling 2 takes none
-mistral5	--loop-adapter loop.safetensors	refused: Mistral 5 does not support loop adapters, template overrides or n-gram volumes
+mistral5	--loop-adapter loop.safetensors	refused: Mistral 5 does not support loop adapters or n-gram volumes
 qwen35-dense	--loop-adapter loop.safetensors --loop-passes 2	ok
 qwen35-moe	--loop-adapter loop.safetensors --loop-passes 2	ok
 qwen35-moe-offloaded	--loop-adapter loop.safetensors --loop-passes 2	refused: loop adapter loop.safetensors is refused: Infernix applies loop adapters to Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B only
 flash-next	--loop-adapter loop.safetensors --loop-passes 2	ok
 qwen4-moe	--loop-adapter loop.safetensors --loop-passes 2	ok
 inkling2	--loop-adapter loop.safetensors --loop-passes 2	refused: Inkling 2: --loop-adapter applies a Looped Qwen adapter (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B); Inkling 2 takes none
-mistral5	--loop-adapter loop.safetensors --loop-passes 2	refused: Mistral 5 does not support loop adapters, template overrides or n-gram volumes
+mistral5	--loop-adapter loop.safetensors --loop-passes 2	refused: Mistral 5 does not support loop adapters or n-gram volumes
 qwen35-dense	--loop-adapter loop.safetensors --loop-prompt-split	ok
 qwen35-moe	--loop-adapter loop.safetensors --loop-prompt-split	ok
 qwen35-moe-offloaded	--loop-adapter loop.safetensors --loop-prompt-split	refused: loop adapter loop.safetensors is refused: Infernix applies loop adapters to Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B only
 flash-next	--loop-adapter loop.safetensors --loop-prompt-split	ok
 qwen4-moe	--loop-adapter loop.safetensors --loop-prompt-split	ok
 inkling2	--loop-adapter loop.safetensors --loop-prompt-split	refused: Inkling 2: --loop-adapter applies a Looped Qwen adapter (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B); Inkling 2 takes none
-mistral5	--loop-adapter loop.safetensors --loop-prompt-split	refused: Mistral 5 does not support loop adapters, template overrides or n-gram volumes
+mistral5	--loop-adapter loop.safetensors --loop-prompt-split	refused: Mistral 5 does not support loop adapters or n-gram volumes
 qwen35-dense	--loop-adapter loop.safetensors --loop-default-passes 2	ok
 qwen35-moe	--loop-adapter loop.safetensors --loop-default-passes 2	ok
 qwen35-moe-offloaded	--loop-adapter loop.safetensors --loop-default-passes 2	refused: loop adapter loop.safetensors is refused: Infernix applies loop adapters to Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B only
 flash-next	--loop-adapter loop.safetensors --loop-default-passes 2	ok
 qwen4-moe	--loop-adapter loop.safetensors --loop-default-passes 2	ok
 inkling2	--loop-adapter loop.safetensors --loop-default-passes 2	refused: Inkling 2: --loop-adapter applies a Looped Qwen adapter (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B); Inkling 2 takes none
-mistral5	--loop-adapter loop.safetensors --loop-default-passes 2	refused: Mistral 5 does not support loop adapters, template overrides or n-gram volumes
+mistral5	--loop-adapter loop.safetensors --loop-default-passes 2	refused: Mistral 5 does not support loop adapters or n-gram volumes
 qwen35-dense	--loop-adapter loop.safetensors --loop-cd-omega 0.5	ok
 qwen35-moe	--loop-adapter loop.safetensors --loop-cd-omega 0.5	ok
 qwen35-moe-offloaded	--loop-adapter loop.safetensors --loop-cd-omega 0.5	refused: loop adapter loop.safetensors is refused: Infernix applies loop adapters to Qwen3.8-27B, Qwen3.8-Flash-Next and Qwen4-35B-A3B only
 flash-next	--loop-adapter loop.safetensors --loop-cd-omega 0.5	ok
 qwen4-moe	--loop-adapter loop.safetensors --loop-cd-omega 0.5	ok
 inkling2	--loop-adapter loop.safetensors --loop-cd-omega 0.5	refused: Inkling 2: --loop-adapter applies a Looped Qwen adapter (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B); Inkling 2 takes none
-mistral5	--loop-adapter loop.safetensors --loop-cd-omega 0.5	refused: Mistral 5 does not support loop adapters, template overrides or n-gram volumes
+mistral5	--loop-adapter loop.safetensors --loop-cd-omega 0.5	refused: Mistral 5 does not support loop adapters or n-gram volumes
 qwen35-dense	--q8-weights	refused: --q8-weights applies to Inkling 2 artifacts only
 qwen35-moe	--q8-weights	refused: --q8-weights applies to Inkling 2 artifacts only
 qwen35-moe-offloaded	--q8-weights	refused: --q8-weights applies to Inkling 2 artifacts only
@@ -214,21 +214,21 @@ qwen35-moe-offloaded	--cache-host-state bf16	ok
 flash-next	--cache-host-state bf16	refused: Qwen3.8-Flash-Next's prefix cache keeps snapshot state exact on the Host tier
 qwen4-moe	--cache-host-state bf16	refused: Qwen3.8-Flash-Next's prefix cache keeps snapshot state exact on the Host tier
 inkling2	--cache-host-state bf16	refused: Inkling 2: the prefix cache keeps snapshot state exact (--cache-host-state fp32)
-mistral5	--cache-host-state bf16	refused: Mistral 5 prefix reuse requires exact host state without device snapshot slots or tool-call holds
+mistral5	--cache-host-state bf16	refused: Mistral 5 prefix reuse requires exact host state without device snapshot slots
 qwen35-dense	--device-snapshot-slots 2	ok
 qwen35-moe	--device-snapshot-slots 2	ok
 qwen35-moe-offloaded	--device-snapshot-slots 2	ok
 flash-next	--device-snapshot-slots 2	refused: Qwen3.8-Flash-Next's prefix cache has no Device snapshot slots
 qwen4-moe	--device-snapshot-slots 2	refused: Qwen3.8-Flash-Next's prefix cache has no Device snapshot slots
 inkling2	--device-snapshot-slots 2	refused: Inkling 2: the prefix cache has no Device snapshot slots
-mistral5	--device-snapshot-slots 2	refused: Mistral 5 prefix reuse requires exact host state without device snapshot slots or tool-call holds
+mistral5	--device-snapshot-slots 2	refused: Mistral 5 prefix reuse requires exact host state without device snapshot slots
 qwen35-dense	--cache-tool-hold-secs 30	ok
 qwen35-moe	--cache-tool-hold-secs 30	ok
 qwen35-moe-offloaded	--cache-tool-hold-secs 30	ok
 flash-next	--cache-tool-hold-secs 30	refused: Qwen3.8-Flash-Next's prefix cache has no tool-call holds
 qwen4-moe	--cache-tool-hold-secs 30	refused: Qwen3.8-Flash-Next's prefix cache has no tool-call holds
 inkling2	--cache-tool-hold-secs 30	refused: Inkling 2: the prefix cache has no tool-call holds
-mistral5	--cache-tool-hold-secs 30	refused: Mistral 5 prefix reuse requires exact host state without device snapshot slots or tool-call holds
+mistral5	--cache-tool-hold-secs 30	ok
 qwen35-dense	--context-cost-presets presets.json	ok
 qwen35-moe	--context-cost-presets presets.json	ok
 qwen35-moe-offloaded	--context-cost-presets presets.json	ok
@@ -277,35 +277,35 @@ qwen35-moe-offloaded	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
 flash-next	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
 qwen4-moe	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
 inkling2	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
-mistral5	--ngram-draft-tokens 8 --ngram-tree-nodes 8	refused: Mistral 5 requires plain or bundled MTP generation
+mistral5	--ngram-draft-tokens 8 --ngram-tree-nodes 8	refused: Mistral 5 --ngram-draft-tokens copies 1-7 drafts with a minimum match of 4-64 tokens, without --lossless
 qwen35-dense	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	ok
 qwen35-moe	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	ok
 qwen35-moe-offloaded	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	ok
 flash-next	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	ok
 qwen4-moe	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	ok
 inkling2	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	refused: Inkling 2: --ngram-archive-mib sizes the cross-request n-gram archive, which Inkling 2 does not have (its copies come from the request's own history: --ngram-draft-tokens)
-mistral5	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	refused: Mistral 5 requires plain or bundled MTP generation
+mistral5	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	refused: Mistral 5 --ngram-draft-tokens copies 1-7 drafts with a minimum match of 4-64 tokens, without --lossless
 qwen35-dense	--ngram-draft-tokens 8 --ngram-session-mib 8	ok
 qwen35-moe	--ngram-draft-tokens 8 --ngram-session-mib 8	ok
 qwen35-moe-offloaded	--ngram-draft-tokens 8 --ngram-session-mib 8	ok
 flash-next	--ngram-draft-tokens 8 --ngram-session-mib 8	ok
 qwen4-moe	--ngram-draft-tokens 8 --ngram-session-mib 8	ok
 inkling2	--ngram-draft-tokens 8 --ngram-session-mib 8	refused: Inkling 2: --ngram-session-mib sizes the cross-request n-gram archive, which Inkling 2 does not have (its copies come from the request's own history: --ngram-draft-tokens)
-mistral5	--ngram-draft-tokens 8 --ngram-session-mib 8	refused: Mistral 5 requires plain or bundled MTP generation
+mistral5	--ngram-draft-tokens 8 --ngram-session-mib 8	refused: Mistral 5 --ngram-draft-tokens copies 1-7 drafts with a minimum match of 4-64 tokens, without --lossless
 qwen35-dense	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	ok
 qwen35-moe	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	ok
 qwen35-moe-offloaded	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	ok
 flash-next	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	ok
 qwen4-moe	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	ok
 inkling2	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	refused: Inkling 2: --ngram-archive-mib sizes the cross-request n-gram archive, which Inkling 2 does not have (its copies come from the request's own history: --ngram-draft-tokens)
-mistral5	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	refused: Mistral 5 requires plain or bundled MTP generation
+mistral5	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	refused: Mistral 5 --ngram-draft-tokens copies 1-7 drafts with a minimum match of 4-64 tokens, without --lossless
 qwen35-dense	--ngram-volume volume.ngram	ok
 qwen35-moe	--ngram-volume volume.ngram	ok
 qwen35-moe-offloaded	--ngram-volume volume.ngram	ok
 flash-next	--ngram-volume volume.ngram	ok
 qwen4-moe	--ngram-volume volume.ngram	ok
 inkling2	--ngram-volume volume.ngram	refused: Inkling 2: --ngram-volume configures Qwen3.8-Flash-Next's n-gram embedding volume
-mistral5	--ngram-volume volume.ngram	refused: Mistral 5 does not support loop adapters, template overrides or n-gram volumes
+mistral5	--ngram-volume volume.ngram	refused: Mistral 5 does not support loop adapters or n-gram volumes
 qwen35-dense	--ngram-residency ram	ok
 qwen35-moe	--ngram-residency ram	ok
 qwen35-moe-offloaded	--ngram-residency ram	ok
@@ -346,21 +346,21 @@ qwen35-moe	--media-cache-mib 256	ok
 qwen35-moe-offloaded	--media-cache-mib 256	ok
 flash-next	--media-cache-mib 256	ok
 qwen4-moe	--media-cache-mib 256	ok
-inkling2	--media-cache-mib 256	refused: Inkling 2: --media-cache-mib sizes the Qwen models' media pipeline; Inkling 2's frontend decodes each image without it
+inkling2	--media-cache-mib 256	refused: Inkling 2: --media-cache-mib sizes the Qwen and Mistral 5 media pipeline; Inkling 2's frontend decodes each image without it
 mistral5	--media-cache-mib 256	ok
 qwen35-dense	--media-live-mib 256	ok
 qwen35-moe	--media-live-mib 256	ok
 qwen35-moe-offloaded	--media-live-mib 256	ok
 flash-next	--media-live-mib 256	ok
 qwen4-moe	--media-live-mib 256	ok
-inkling2	--media-live-mib 256	refused: Inkling 2: --media-live-mib sizes the Qwen models' media pipeline; Inkling 2's frontend decodes each image without it
+inkling2	--media-live-mib 256	refused: Inkling 2: --media-live-mib sizes the Qwen and Mistral 5 media pipeline; Inkling 2's frontend decodes each image without it
 mistral5	--media-live-mib 256	ok
 qwen35-dense	--media-preprocess-threads 2	ok
 qwen35-moe	--media-preprocess-threads 2	ok
 qwen35-moe-offloaded	--media-preprocess-threads 2	ok
 flash-next	--media-preprocess-threads 2	ok
 qwen4-moe	--media-preprocess-threads 2	ok
-inkling2	--media-preprocess-threads 2	refused: Inkling 2: --media-preprocess-threads sizes the Qwen models' media pipeline; Inkling 2's frontend decodes each image without it
+inkling2	--media-preprocess-threads 2	refused: Inkling 2: --media-preprocess-threads sizes the Qwen and Mistral 5 media pipeline; Inkling 2's frontend decodes each image without it
 mistral5	--media-preprocess-threads 2	ok
 qwen35-dense	--ablate sidecar.safetensors --dynamic-ablation on	ok
 qwen35-moe	--ablate sidecar.safetensors --dynamic-ablation on	ok

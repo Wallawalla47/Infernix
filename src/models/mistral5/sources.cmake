@@ -36,6 +36,7 @@ target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/program/prefix.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/sparse_mqa.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/chat_encoding.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/frontend/chat_template.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/constraints.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/frontend.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/image.cpp"

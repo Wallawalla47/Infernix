@@ -151,6 +151,9 @@ foreach(codec bf16p nvfp4 k8v4 vq2 k4v2)
 endforeach()
 add_test(NAME infernix_mistral5_indexed_real_test COMMAND infernix_mistral5_chain_real_test --indexed)
 set_tests_properties(infernix_mistral5_indexed_real_test PROPERTIES LABELS gpu SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 520)
+add_test(NAME infernix_mistral5_draft_rows_real_test COMMAND infernix_mistral5_chain_real_test --rows)
+set_tests_properties(infernix_mistral5_draft_rows_real_test PROPERTIES
+  LABELS gpu SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 400)
 add_test(NAME infernix_mistral5_gate_real_test COMMAND infernix_mistral5_chain_real_test)
 set_tests_properties(infernix_mistral5_gate_real_test PROPERTIES ENVIRONMENT "INFERNIX_TEST_MISTRAL5_GATE=1"
   LABELS gpu SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 400)
@@ -169,6 +172,10 @@ infernix_add_test(infernix_mistral5_prefix_cache_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefix_cache_real.cpp"
   LIBRARIES infernix_engine infernix_core infernix::json)
 set_tests_properties(infernix_mistral5_prefix_cache_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 600)
+
+add_test(NAME infernix_mistral5_reply_cache_real_test COMMAND infernix_mistral5_prefix_cache_real_test --replies)
+set_tests_properties(infernix_mistral5_reply_cache_real_test PROPERTIES
+  LABELS gpu SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 400)
 
 infernix_add_test(infernix_mistral5_preemption_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_preemption_real.cpp"

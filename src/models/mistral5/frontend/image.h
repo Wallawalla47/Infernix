@@ -88,6 +88,12 @@ struct ProcessedImage {
     MediaGeometry source; // the decoded size
     // [3][grid.height()][grid.width()] float32, normalised.
     std::vector<float> pixels;
+    std::uint64_t pixel_key = 0; // the pixels' hash, set by the frontend (the prefix cache's image keys)
+    // The payload's bytes for `grid`.
+    [[nodiscard]] static std::size_t pixel_bytes(const ImageGrid& grid) noexcept {
+        return std::size_t{3} * sizeof(float) * static_cast<std::size_t>(grid.width()) *
+               static_cast<std::size_t>(grid.height());
+    }
 };
 
 // Processes decoded 8-bit RGB ([height][width][3]) with an optional alpha plane ([height][width], empty when opaque),

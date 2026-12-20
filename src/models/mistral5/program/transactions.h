@@ -10,6 +10,7 @@
 #include "runtime/prefix_cache/prefix_index.h"
 #include "runtime/prefix_cache/tap_planner.h"
 #include "runtime/prefix_cache/ssd_stats.h"
+#include "runtime/speculative/copy_policy.h"
 #include "runtime/speculative/ngram.h"
 
 #include <algorithm>
@@ -64,6 +65,7 @@ struct LanePrefix {
     std::optional<runtime::prefix_cache::SnapshotRef> resume;
     std::vector<runtime::prefix_cache::PlannedTap> taps;
     std::uint32_t base = 0, captured = 0;
+    std::uint64_t latest = 0; // its last capture's id, for a tool-call hold
 };
 
 struct Lane {
@@ -82,6 +84,9 @@ struct Lane {
     runtime::ResolvedExecutionOptions options;
     std::vector<ConstrainedDraw> draws;
     SpeculativeStats speculation;
+    // Copies: the tokens its slot's index holds, and their results.
+    std::size_t indexed = 0;
+    runtime::speculative::CopyPolicy::Request copies;
     ExpertCacheStats cache_at_admission;
     GenerationTimings timings;
     bool active = false;
@@ -123,7 +128,7 @@ public:
     PendingBatch(PendingBatch&& other) noexcept
         : owner_(std::exchange(other.owner_, nullptr)), serial_(other.serial_),
           rows_(std::exchange(other.rows_, 0)), tokens_(other.tokens_), failures_(other.failures_),
-          width_(other.width_), licensed_(other.licensed_), timing_(other.timing_) {}
+          width_(other.width_), licensed_(other.licensed_), extents_(other.extents_), copied_(other.copied_), timing_(other.timing_) {}
     [[nodiscard]] std::size_t row_count() const noexcept { return rows_; }
     [[nodiscard]] std::span<const TokenId> tokens() const noexcept { return {tokens_.data(), rows_ * width_}; }
     [[nodiscard]] std::span<const int> row_counts() const noexcept {
@@ -141,9 +146,11 @@ private:
     std::size_t rows_ = 0;
     std::array<TokenId, kMaxVerifyColumns> tokens_{};
     std::array<runtime::PendingRowFailure, kMaxLanes> failures_{};
-    // Compact row order, a common physical width and independent licensed prefixes.
+    // Compact row order, a common physical width, and each row's own
+    // drafts and licensed prefix.
     std::uint32_t width_ = 1;
-    std::array<int, kMaxLanes> licensed_{};
+    std::array<int, kMaxLanes> licensed_{}, extents_{};
+    bool copied_ = false; // its drafts come from the history
     runtime::ExecutionTiming timing_;
 };
 

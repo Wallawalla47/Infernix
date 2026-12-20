@@ -4,7 +4,8 @@
 // parser (reply_parser.h) decides the channels and the calls; the session adds the Engine's round transactions (a
 // round's preview steps a copy of the committed state, its commit keeps it, its discard drops it), stop strings over
 // the published text, the thinking budget with its control (the configured message, then [/THINK]), the reasoning
-// bans, raw output, and the turn's grammar (constraints read the same tokens in the same transactions).
+// bans, the reasoning-loop guard (models/reasoning_loop.h), raw output, and the turn's grammar (constraints read
+// the same tokens in the same transactions).
 //
 // The model writes its own [THINK] (one token the budget does not count); a prompt that left [THINK] open starts the
 // turn in reasoning (ReplyRules::reasoning_opened). While reasoning is open, the end-of-turn token takes no probability

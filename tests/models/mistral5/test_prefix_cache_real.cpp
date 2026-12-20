@@ -182,6 +182,23 @@ void exercise(const char* file, bool mtp) {
             stats.memory.device.kv_used == 0, "pressure did not restore state and full pages from host");
     require(stats.hybrid_reused_tokens && stats.memory.host.prefix && stats.memory.host.prefix_used,
             "missing prefix use counters");
+    // Both lanes are busy while a third request waits. Its full blocks
+    // are only on the Host and must be copied before it binds.
+    (void)engine.generate(engine.prepare_tokens(make(490, 3)), request(false, 1));
+    const auto idle = engine.runtime_stats();
+    auto left = engine.submit(engine.prepare_tokens(make(20, 7)), request(false, 100));
+    auto right = engine.submit(engine.prepare_tokens(make(20, 9)), request(false, 100));
+    require(left.await_admission() && right.await_admission(), "could not occupy both lanes");
+    const auto queued = engine.submit(engine.prepare_tokens(start), request(true, 12)).wait();
+    (void)left.wait();
+    (void)right.wait();
+    const auto ahead = engine.runtime_stats();
+    std::printf("prefetched %llu blocks while queued\n",
+                static_cast<unsigned long long>(ahead.hybrid_prefetched_blocks - idle.hybrid_prefetched_blocks));
+    require(queued.reused_prompt_tokens == 193 && queued.generated_token_ids == first.generated_token_ids,
+            "prefetched prefix changed the reply");
+    require(ahead.hybrid_prefetched_blocks == idle.hybrid_prefetched_blocks + 3 &&
+            ahead.hybrid_host_block_restores == idle.hybrid_host_block_restores + 3, "blocks were not copied while queued");
     // The next turn repeats the generated tokens as prompt. They were
     // decoded on another route, so a cached prefix must end before them.
     auto turn = start;
@@ -193,6 +210,65 @@ void exercise(const char* file, bool mtp) {
                 static_cast<unsigned long long>(stats.hybrid_reused_tokens),
                 static_cast<unsigned long long>(stats.memory.host.prefix_used));
 }
+// free-cache-resume: a later turn resumes at the end of the reply it
+// repeats, a paused request at its own frontier, and the reproducible
+// route at neither.
+void exercise_replies(const char* file, bool mtp) {
+    EngineOptions o;
+    o.artifact_path = file;
+    o.max_concurrency = 2;
+    o.max_context = 512;
+    o.prefill_chunk = 128;
+    o.kv_capacity = KvCapacityPolicy::explicit_capacity(576);
+    o.kv_cache = KvCacheStorage::Int8Group64;
+    o.context_cache.enabled = true;
+    o.context_cache.host_capacity_bytes = 1536ULL << 20;
+    o.context_cache.hybrid.tool_call_hold = std::chrono::seconds(30);
+    o.fast_paths = true;
+    o.mistral5_weights = Mistral5Weights::Served;
+    o.fast_path_candidates = {FastPath::FreeCacheResume};
+    if (mtp) {
+        o.speculative.backend = SpeculativeBackend::Mtp;
+        o.speculative.draft_tokens = 3;
+    }
+    Engine engine(o);
+    const auto sample = engine.tokenize_text("A river crosses a bridge. The nearest village is on a hill. ");
+    const auto make = [&](int n, int offset) {
+        std::vector<TokenId> ids;
+        for (int i = 0; i < n; ++i) { ids.push_back(sample[(i + offset) % sample.size()]); }
+        return ids;
+    };
+    // 100 tokens end past two page boundaries and not on one.
+    auto turn = make(130, 0);
+    const auto first = engine.generate(engine.prepare_tokens(turn), request(true, 100));
+    turn.insert(turn.end(), first.generated_token_ids.begin(), first.generated_token_ids.end());
+    const auto question = make(30, 5);
+    turn.insert(turn.end(), question.begin(), question.end());
+    const auto next = engine.generate(engine.prepare_tokens(turn), request(true, 8));
+    require(first.generated_token_ids.size() == 100 && next.reused_prompt_tokens == 229, "the reply's end was not reused");
+    const auto again = engine.generate(engine.prepare_tokens(turn), request(true, 8));
+    require(again.generated_token_ids.size() == 8 && again.reused_prompt_tokens >= 229, "second reuse of a reply");
+    // A changed reply reuses only what precedes the change.
+    auto edited = turn;
+    edited[200] = edited[200] == sample[0] ? sample[1] : sample[0];
+    require(engine.generate(engine.prepare_tokens(edited), request(true, 2)).reused_prompt_tokens < 200,
+            "an edited reply was reused");
+    // Two long replies share nine pages, so one pauses. It must go on
+    // from its own state: the same tokens as alone, with none replayed.
+    auto left = make(200, 11), right = make(200, 23);
+    const auto a = engine.generate(engine.prepare_tokens(left, false), request(false, 150)).generated_token_ids;
+    const auto b = engine.generate(engine.prepare_tokens(right, false), request(false, 150)).generated_token_ids;
+    const auto before = engine.runtime_stats();
+    auto x = engine.submit(engine.prepare_tokens(left), request(true, 150));
+    auto y = engine.submit(engine.prepare_tokens(right), request(true, 150));
+    require(x.wait().generated_token_ids == a && y.wait().generated_token_ids == b, "a pause changed a reply");
+    const auto after = engine.runtime_stats();
+    std::printf("replies, MTP=%d: %llu pauses, %llu tokens replayed\n", mtp,
+                static_cast<unsigned long long>(after.preemptions - before.preemptions),
+                static_cast<unsigned long long>(after.replayed_tokens - before.replayed_tokens));
+    require(after.preemptions > before.preemptions, "the pool did not force a pause");
+}
+
 void verify_trace(const std::filesystem::path& path) {
     std::ifstream input(path, std::ios::binary);
     const auto read = [&](auto& buffer) {
@@ -392,10 +468,16 @@ void restart(const char* file) {
 }
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     const auto* file = std::getenv("INFERNIX_TEST_MISTRAL5_FULL");
     if (!file || !*file) { return 77; }
     try {
+        if (argc == 2 && std::string_view(argv[1]) == "--replies") {
+            exercise_replies(file, true);
+            exercise_replies(file, false);
+            std::puts("PASS replies and pauses resumed from generated state");
+            return 0;
+        }
         exercise(file, false);
         exercise(file, true);
         restart(file);

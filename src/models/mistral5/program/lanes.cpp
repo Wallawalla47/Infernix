@@ -113,7 +113,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     if (resume) {
         end = std::max(end, target);
         if (target >= base.limits.prompt_tokens) {
-            end = std::min(extent, target + static_cast<std::uint32_t>(plan_.drafts) + 1);
+            end = std::min(extent, target + static_cast<std::uint32_t>(plan_.window()) + 1);
         }
     }
     const auto pages = pages_through(end);
@@ -122,8 +122,8 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     std::uint32_t borrowed = 0;
     if (source.quote) {
         const auto& q = *source.quote;
-        if (!prefix_ || (resume && source.reused_tokens >= target) || !source.reused_tokens ||
-            source.reused_tokens >= base.limits.prompt_tokens ||
+        if (!prefix_ || !source.reused_tokens ||
+            (resume ? source.reused_tokens > target : source.reused_tokens >= base.limits.prompt_tokens) ||
             q.path.size() != source.reused_tokens / pc::kBlockTokens ||
             (plan_.drafts && source.reused_tokens % pc::kBlockTokens == 0)) {
             return {.source_valid = false};
@@ -169,28 +169,29 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         if (!base.prompt->images.empty()) { next.media = base.prompt; }
         next.tokens.reserve(next.prompt + base.limits.effective_output_tokens);
         next.draws.reserve(next.options.constraint.steps.size());
-        if (plan_.drafts) {
+        if (const int window = plan_.window()) {
             auto& stats = next.speculation;
-            stats.backend = SpeculativeBackend::Mtp;
+            if (plan_.drafts) { stats.backend = SpeculativeBackend::Mtp; }
             stats.enabled = true;
             stats.draft_window = plan_.drafts;
-            stats.accepted_per_position.resize(plan_.drafts);
+            stats.accepted_per_position.resize(window);
             stats.rounds_by_draft_length.resize(plan_.drafts);
         }
     }
+    next.indexed = 0;
     next.pages.reserve(pages_through(extent));
     next.permit = std::move(*permit);
     reset_lane(id.value);
     switch_cut(id.value, next.gate.cut());
     // A resume captures what its prompt still has to compute, under the
     // keys of its first binding. A cut the gate chose later has others.
-    if (prefix_ && base.prompt->reusable && base.options.allow_prefix_reuse && target < next.prompt &&
+    if (prefix_ && base.prompt->reusable && base.options.allow_prefix_reuse && (target < next.prompt || plan_.free_resume) &&
         (!resume || (!next.gate.undecided() && next.gate.cut() == base.gate.cut()))) {
         auto& p = next.prefix;
         p.identity = base.prompt;
         p.path.reserve(next.prompt / pc::kBlockTokens);
-        p.taps = pc::plan_taps(next.prompt, source.reused_tokens, base.prompt->tap_hints, {},
-                               base.prompt->media_exclusions, prefix_->taps());
+        if (target < next.prompt) { p.taps = pc::plan_taps(next.prompt, source.reused_tokens, base.prompt->tap_hints, {},
+                               base.prompt->media_exclusions, prefix_->taps()); }
         // A full-page MTP snapshot at F would share an unwritten
         // draft position F-1. Leave that last page private instead.
         if (plan_.drafts) {
@@ -213,6 +214,11 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     if (source.quote) {
         restore_prefix(next, id.value, source, resume != nullptr);
         pins.release();
+        if (resume && next.processed == target) {
+            // Nothing to replay. The penalties still count its output.
+            next.replay_end = 0;
+            if (target >= next.prompt) { count(id.value, std::span<const TokenId>(next.tokens).subspan(next.prompt)); }
+        }
     }
     next.epoch = ++epoch_;
     next.active = true;
@@ -237,6 +243,7 @@ ContextProgress Program::poll_context(runtime::CancellationFlagView cancel) {
     } else if (pause_) {
         result.kind = ContextProgress::Kind::Pause;
         auto& l = lane(*pause_);
+        if (result.published) { capture_generated(l, pause_->lane, 1); }
         release_prefix(l);
         if (result.published) {
             l.pages.clear();
@@ -256,6 +263,7 @@ std::uint32_t Program::pause_replay_tokens(SequenceHandle s) const noexcept {
     // What the resume is expected to restore: the deepest snapshot below
     // the frontier that this binding used or captured.
     const auto& l = lanes_[s.lane];
+    if (captures_generated(l, 1)) { return 0; }
     const auto end = std::max(l.processed, l.replay_end);
     const auto kept = std::max(l.prefix.base, l.prefix.captured);
     return end - (kept < end ? kept : 0);
@@ -305,7 +313,7 @@ runtime::ResourceReservation Program::reserve_units(std::span<const ExecutionUni
             // The pending inputs, then at most one draft fewer than the
             // remaining outputs (decode keeps a correction position).
             end = static_cast<std::uint32_t>(l.tokens.size()) +
-                  std::min(static_cast<std::uint32_t>(plan_.drafts), std::max(1U, u.tokens) - 1);
+                  std::min(static_cast<std::uint32_t>(plan_.window()), std::max(1U, u.tokens) - 1);
             break;
         // Control only extends the host ledger. The decode after it
         // reserves the forced inputs along with its own round.
@@ -391,6 +399,7 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
     const bool sample = result.complete && l.options.requested_output_tokens != 0;
     run({&s, 1}, n, false, sample);
     l.processed += n;
+    index_copies(s.lane, l.processed); // while the call runs
     if (probe) { l.gate.stock_tokens += n; }
     if (l.gate.cut()) { l.gate.cut_tokens += n; }
     const auto advanced = l.processed;
@@ -408,6 +417,44 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
     result.timing = elapsed(start, wait_ns_);
     l.timings.prefill_seconds += result.timing.elapsed_ns() * 1e-9;
     return result;
+}
+
+std::optional<int> Program::draft_extent(const Lane& l, std::uint32_t remaining, std::size_t row,
+                                         const runtime::TokenMaskProvider* masks) const {
+    int extent = static_cast<int>(std::min<std::uint32_t>(plan_.drafts, std::max(1U, remaining) - 1));
+    const auto& constraint = l.options.constraint;
+    if (constraint.empty()) { return extent; }
+    // Teacher forcing has one permitted ID at each step, so its target is
+    // a point mass. Any other constraint takes the ordinary draw.
+    if (masks && (masks->constrained(row) || masks->reasoning_ban(row).close >= 0)) { return {}; }
+    const auto single = [&, first = l.tokens.size() - l.prompt](int j) {
+        return first + j < constraint.steps.size() && constraint.steps[first + j].size() == 1;
+    };
+    if (!single(0)) { return {}; }
+    // Without an observed distribution there is nothing to verify.
+    if (!constraint.capture_logits && constraint.observe.empty()) { return 0; }
+    int forced = 0;
+    while (forced < extent && single(forced + 1)) { ++forced; }
+    return forced;
+}
+
+void Program::index_copies(std::uint32_t slot, std::size_t end) {
+    if (!plan_.copies) { return; }
+    auto& l = lanes_[slot];
+    auto& proposer = *proposers_[slot];
+    if (!l.indexed) { proposer.clear(); }
+    for (end = std::min(end, l.tokens.size()); l.indexed < end; ++l.indexed) { proposer.append(l.tokens[l.indexed]); }
+}
+
+runtime::speculative::NgramMatch Program::find_copy(SequenceHandle s, std::uint32_t remaining) {
+    const auto& l = lane(s);
+    if (!plan_.copies || !l.options.constraint.empty() || remaining < 2) { return {}; }
+    index_copies(s.lane, l.tokens.size());
+    const auto held = (l.pages.size() + l.permit.pages()) * kPagedKVPageSize;
+    const auto room = std::min(held, static_cast<std::size_t>(plan_.context)) - l.processed - 1;
+    const auto limit = std::min<std::size_t>({static_cast<std::size_t>(plan_.copies), remaining - 1, room});
+    if (!limit) { return {}; }
+    return proposers_[s.lane]->propose(l.tokens, static_cast<std::uint32_t>(limit), plan_.copy_match);
 }
 
 PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<const runtime::RoundBudget> budgets,
@@ -430,41 +477,52 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
             l.processed += static_cast<std::uint32_t>(n);
         }
     }
+    const bool copying = plan_.copies && rows.size() == 1;
+    runtime::speculative::NgramMatch copy;
     auto batch = [&]() {
-        int drafts = plan_.drafts;
-        // Every participating row must have a legal correction (or
-        // bonus) position. Grammar masks still use ordinary decode.
-        for (std::size_t i = 0; drafts && i < rows.size(); ++i) {
-            const auto& l = lane(rows[i]);
-            const auto& constraint = l.options.constraint;
-            if (budgets[i].generated_tokens_remaining < 2 || (masks && masks->constrained(i))) {
+        if (copying) {
+            auto& l = lane(rows[0]);
+            copy = find_copy(rows[0], budgets[0].generated_tokens_remaining);
+            const int n = copy_policy_.choose(l.copies, copy.matched, static_cast<int>(copy.tokens.size()), l.processed);
+            if (n) { return speculate(rows, {&n, 1}, n, masks, std::span(copy.tokens).first(n)); }
+        }
+        // A row verifies up to its own depth. The physical width is the
+        // deepest row's, and a shorter row's remaining columns are unread.
+        std::array<int, kMaxLanes> extents{};
+        int drafts = 0;
+        for (std::size_t i = 0; plan_.drafts && i < rows.size(); ++i) {
+            const auto extent = draft_extent(lane(rows[i]), budgets[i].generated_tokens_remaining, i, masks);
+            if (!extent) {
                 drafts = 0;
                 break;
             }
-            drafts = static_cast<int>(std::min<std::uint32_t>(drafts, budgets[i].generated_tokens_remaining - 1));
-            if (!constraint.empty()) {
-                // Teacher-forced scoring observes the original distribution
-                // but has one permitted ID at each step. Any additional
-                // sampling constraint still takes ordinary decode.
-                if ((!constraint.capture_logits && constraint.observe.empty()) ||
-                    (masks && masks->reasoning_ban(i).close >= 0)) {
-                    drafts = 0;
-                    break;
-                }
-                const auto start = l.tokens.size() - l.prompt;
-                for (int j = 0; j <= drafts; ++j) {
-                    if (start + j >= constraint.steps.size() || constraint.steps[start + j].size() != 1) {
-                        drafts = std::max(0, j - 1);
-                        break;
-                    }
-                }
-            }
+            extents[i] = *extent;
+            drafts = std::max(drafts, *extent);
         }
-        if (drafts) { return speculate(rows, drafts, masks); }
+        // Those columns still write KV. They stay inside the context and
+        // the pages the row holds, whose last one is rarely full.
+        for (std::size_t i = 0; drafts && i < rows.size(); ++i) {
+            const auto& l = lane(rows[i]);
+            const auto held = (l.pages.size() + l.permit.pages()) * kPagedKVPageSize;
+            const auto end = std::min(held, static_cast<std::size_t>(plan_.context));
+            drafts = std::clamp(static_cast<int>(end) - static_cast<int>(l.processed) - 1, 0, drafts);
+        }
+        for (auto& extent : extents) { extent = std::min(extent, drafts); }
+        if (drafts) { return speculate(rows, std::span(extents).first(rows.size()), drafts, masks); }
         run(rows, 1, true, true, false, masks);
         return draw(rows, true, masks);
     }();
     batch.timing_ = elapsed(start, wait_ns_);
+    if (copying && batch.failures_[0] == runtime::PendingRowFailure::None) {
+        auto& l = lane(rows[0]);
+        const auto ms = batch.timing_.elapsed_ns() * 1e-6;
+        const int tokens = batch.licensed_[0];
+        if (batch.copied_) {
+            copy_policy_.observe_copy(l.copies, copy.matched, batch.extents_[0], tokens - 1, l.processed, ms);
+        } else {
+            copy_policy_.observe_ordinary(l.copies, !copy.tokens.empty(), batch.extents_[0], tokens, l.processed, ms);
+        }
+    }
     for (const auto s : rows) {
         auto& l = lane(s);
         l.timings.decode_seconds += batch.timing_.elapsed_ns() * 1e-9;
@@ -547,12 +605,21 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
         row.timings = l.timings;
         auto& stats = l.speculation;
         if (pending.width_ > 1) {
-            const auto drafts = pending.width_ - 1;
-            ++stats.rounds;
-            ++stats.rounds_by_draft_length[drafts - 1];
-            stats.drafted_tokens += drafts;
+            if (const int drafts = pending.extents_[i]) {
+                ++stats.rounds;
+                stats.drafted_tokens += drafts;
+                if (pending.copied_) {
+                    ++stats.ngram_rounds;
+                    stats.ngram_drafted_tokens += drafts;
+                } else {
+                    ++stats.rounds_by_draft_length[drafts - 1];
+                }
+            } else {
+                ++stats.fallback_steps;
+            }
             const auto matched = std::min(d.accepted_tokens, static_cast<unsigned>(pending.licensed_[i] - 1));
             stats.accepted_tokens += matched;
+            if (pending.copied_) { stats.ngram_accepted_tokens += matched; }
             for (unsigned j = 0; j < matched; ++j) { ++stats.accepted_per_position[j]; }
         } else if (stats.enabled && l.tokens.size() > l.prompt) {
             ++stats.fallback_steps;
@@ -566,8 +633,10 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
             l = {};
             continue;
         }
-        if (pending.width_ > 1) {
-            record_history(current_[i], static_cast<int>(i * pending.width_), static_cast<int>(d.accepted_tokens), true);
+        if (pending.width_ > 1 && plan_.drafts) {
+            // A copy ran no draft step, so its first pair is not stored yet.
+            record_history(current_[i], static_cast<int>(i * pending.width_), static_cast<int>(d.accepted_tokens),
+                           !pending.copied_);
         }
         const auto tokens = pending.tokens().subspan(i * pending.width_, d.accepted_tokens);
         l.tokens.insert(l.tokens.end(), tokens.begin(), tokens.end());
@@ -617,6 +686,16 @@ FinishResult Program::finish(SequenceHandle s) noexcept {
                                               cache_stats_.decode_hits - was.decode_hits};
     }
     result.constrained_draws = std::move(l.draws);
+    if (prefix_) {
+        // The next turn repeats this reply, so it resumes at its end. An
+        // image is worth copying for a page of tokens or more.
+        try { capture_generated(l, s.lane, pc::kBlockTokens); }
+        catch (const std::exception& e) {
+            expert_diagnostic(DiagnosticLevel::Warning, std::string("Mistral 5 did not cache a reply: ") + e.what());
+        }
+        if (finished_capture_) { prefix_->forget_capture(finished_capture_); }
+        finished_capture_ = std::exchange(l.prefix.latest, 0);
+    }
     release_prefix(l);
     if (l.cached) { result.cache_created_prompt_tokens = l.cached; }
     l = {};

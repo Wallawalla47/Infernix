@@ -101,7 +101,7 @@ Tensor Program::image_input(SequenceHandle s, const Tensor& ids) {
         const int begin = static_cast<int>(item.first_token);
         if (begin >= end) { break; }
         if (begin + static_cast<int>(item.tokens) <= first) { continue; }
-        const auto& grid = item.image.grid;
+        const auto& grid = item.image->grid;
         const int pitch = grid.cols + 1;
         const int limit = std::min(end - begin, grid.rows * pitch);
         int at = std::max(0, first - begin);
@@ -139,7 +139,7 @@ Tensor Program::image_input(SequenceHandle s, const Tensor& ids) {
             }
             WorkspaceArena scratch(window);
             try {
-                vision_forward(tower, model_.vision_rope, item.image, cells, scratch, *vision_events_, device_);
+                vision_forward(tower, model_.vision_rope, *item.image, cells, scratch, *vision_events_, device_);
                 sync(); // image completion and measured encode duration
             } catch (...) {
                 // A layer upload may not have reached its compute
@@ -163,7 +163,7 @@ Tensor Program::image_input(SequenceHandle s, const Tensor& ids) {
             l.projected = &item;
             std::size_t active = 0;
             for (const auto& row : lanes_) {
-                if (row.active && row.projected) { active += row.projected->image.grid.cells() * result.nb[1]; }
+                if (row.active && row.projected) { active += row.projected->image->grid.cells() * result.nb[1]; }
             }
             image_peak_ = std::max(image_peak_, active);
         }
@@ -185,15 +185,15 @@ Tensor Program::image_input(SequenceHandle s, const Tensor& ids) {
 
 void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recurrent,
                            bool decode, bool head, int landing_slots, Tensor embedded, DeviceSpan borrowed, bool probe,
-                           bool prompt_math) {
+                           bool prompt_math, bool copied) {
     const auto stream = device_.stream;
     const auto selectors = sparse.batch.table_rows;
     const int batch = sparse.batch.batch, width = sparse.batch.width;
     const int n = batch * width;
     const bool verify = decode && width > 1;
-    // With a one-row confidence cut the proposals are already
+    // With a one-row confidence cut or a copy the proposals are already
     // materialized and the selected graph verifies just their prefix.
-    if (verify && !(batch == 1 && plan_.draft_min_p > 0)) { propose(sparse); }
+    if (verify && !copied && !(batch == 1 && plan_.draft_min_p > 0)) { propose(sparse); }
     const auto ids = plan_.ids.bind(backing_).slice(0, 0, n);
     for (auto& cache : state_.attention) {
         if (cache.layer.kv.window.present()) { cache.layer.kv.window.slots = selectors; }
@@ -205,7 +205,8 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
     call.q8_dual_int8 = plan_.q8_dual_int8;
     auto expert_call = expert_.scope();
     if (cache_) {
-        if (verify && stage_.verify_bytes && n * 10 > plan_.staging_slots) {
+        // A wider copy stages through the fixed slots in several passes.
+        if (verify && stage_.verify_bytes && n * 10 > plan_.staging_slots && n <= plan_.drafts + 1) {
             borrowed = expert_.alloc_bytes(stage_.verify_bytes);
         }
         const auto staging = borrowed.data ? borrowed : plan_.staging.bind(backing_);
@@ -313,11 +314,11 @@ int Program::prompt_limit() const noexcept {
 }
 
 void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, bool head, bool verify,
-                  runtime::TokenMaskProvider* masks) {
+                  runtime::TokenMaskProvider* masks, bool copied) {
     const int batch = static_cast<int>(rows.size());
     const int n = batch * width;
     if (batch < 1 || batch > plan_.lanes || width < 1 ||
-        (verify ? (!decode || !head || width < 2 || width > plan_.drafts + 1)
+        (verify ? (!decode || !head || width < 2 || width > (copied ? plan_.copies : plan_.drafts) + 1)
                 : (width > plan_.chunk || (decode ? width != 1 : batch != 1)))) {
         throw std::logic_error("Mistral 5 generation batch");
     }
@@ -437,7 +438,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
             CUDA_CHECK(cudaMemcpyAsync(plan_.locations.bind(backing_).data, sparse.batch.positions.data,
                                        sparse.batch.positions.bytes(), cudaMemcpyDeviceToDevice, stream));
         }
-        graph(batch, width, sparse.batch.context_bound).launch(stream);
+        graph(batch, width, sparse.batch.context_bound, copied).launch(stream);
     } else {
         try {
             const auto& l = lane(rows.front());
@@ -446,7 +447,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
             // them stays on it (advance_replay splits its calls there).
             const bool prompt_math = !decode && l.processed < l.prompt;
             forward_body(sparse, recurrent, decode, head, cache_ ? static_cast<int>(cache_->reserved_per_layer()) : 0,
-                         embedded, staged, probe, prompt_math);
+                         embedded, staged, probe, prompt_math, copied);
         } catch (...) {
             ahead.end();
             if (hold.get().valid()) {

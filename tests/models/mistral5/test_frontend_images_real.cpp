@@ -3,7 +3,8 @@
 // so no codec is involved. The encoding's placement of images is checked against mistral-common by the chat golden test;
 // this one checks what prepare adds: each image's span, grid and pixels in encoded order (a turn's tool results reordered
 // by its calls), the geometry-only paths (encode, count_tokens, tokenize_chat) agreeing with prepare, prefix keys that
-// tell same-grid images apart, the long-side cap, the image budget, next-turn history, and the refusals.
+// tell same-grid images apart, the long-side cap, the image budget, next-turn history, the refusals, and the image
+// cache: shared pixels, its limits, cancellation and concurrent requests.
 
 #include "models/mistral5/frontend/frontend.h"
 
@@ -13,6 +14,8 @@
 #include "text/tokenizer.h"
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <fstream>
 #include <iostream>
@@ -20,6 +23,7 @@
 #include <optional>
 #include <sstream>
 #include <string>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -36,6 +40,18 @@ void check(bool ok, const std::string& what) {
     if (!ok) {
         ++g_failures;
         std::cerr << "FAIL: " << what << '\n';
+    }
+}
+
+// The summary once its live bytes are `held` and no build runs, or after a second: a worker may let go of an image just
+// after its request has it.
+template <class Frontend, class Held>
+auto settled(const Frontend& frontend, Held held) {
+    const auto end = std::chrono::steady_clock::now() + std::chrono::seconds(1);
+    for (;;) {
+        const auto now = frontend.media_cache_summary();
+        if ((now.live_bytes == held(now) && now.inflight == 0) || std::chrono::steady_clock::now() >= end) { return now; }
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
 }
 
@@ -85,6 +101,133 @@ std::optional<infernix::RequestErrorKind> refusal(F&& f) {
 const std::string kWeather =
     R"({"type": "function", "function": {"name": "get_weather", "description": "w", "parameters": {"type": "object"}}})";
 
+// The image cache (models/media_cache.h), against a frontend that keeps nothing.
+void test_image_cache(const std::shared_ptr<const infernix::text::Tokenizer>& tokenizer, const m5::VisionConfig& vision) {
+    const auto with = [&](std::size_t cache, std::size_t live, std::uint32_t threads = 4) {
+        return m5::Frontend({.tokenizer = tokenizer}, {.max_context              = 16384,
+                                                       .vision                   = vision,
+                                                       .media_cache_bytes        = cache,
+                                                       .media_live_bytes         = live,
+                                                       .media_preprocess_threads = threads});
+    };
+    const auto prompt_of = [](std::vector<infernix::MessagePart> images) {
+        ChatMessage user = msg(ChatRole::User, "look");
+        for (auto& image : images) { user.parts.push_back(std::move(image)); }
+        return PromptInput{.messages = {user}};
+    };
+    constexpr std::size_t kMiB = std::size_t{1} << 20;
+    const auto plain  = with(0, 64 * kMiB, 1);
+    const auto cached = with(64 * kMiB, 128 * kMiB);
+    const auto same   = [](const m5::PreparedPrompt& a, const m5::PreparedPrompt& b) {
+        const auto& x = a.data();
+        const auto& y = b.data();
+        if (x.images.size() != y.images.size() || x.token_ids != y.token_ids || x.block_extras != y.block_extras) {
+            return false;
+        }
+        for (std::size_t i = 0; i < x.images.size(); ++i) {
+            if (!(x.images[i].image->grid == y.images[i].image->grid) || x.images[i].image->pixels != y.images[i].image->pixels ||
+                x.images[i].cumulative_key != y.images[i].cumulative_key || x.images[i].first_token != y.images[i].first_token) {
+                return false;
+            }
+        }
+        return true;
+    };
+    // Order under parallel completion (a slow image first), then the same request again from the cache.
+    {
+        const auto input  = prompt_of({image_part(1500, 1100, 1), image_part(40, 40, 2), image_part(400, 300, 3)});
+        const auto want   = plain.prepare(input);
+        const auto first  = cached.prepare(input);
+        const auto second = cached.prepare(input);
+        check(same(want, first) && same(want, second), "cached images equal uncached ones, in prompt order");
+        const auto a = first.preparation_stats(), b = second.preparation_stats();
+        check(a.media_cache_misses == 3 && a.media_cache_hits == 0 && b.media_cache_hits == 3 && b.media_cache_misses == 0 &&
+                  b.reused_patch_bytes == b.patch_bytes && b.built_patch_bytes == 0 && a.built_patch_bytes == a.patch_bytes,
+              "a repeated request takes its images from the cache");
+        check(first.data().images[0].image == second.data().images[0].image, "a hit shares the pixels");
+        // The grid is part of the key; the file's bytes are too.
+        const auto capped = cached.prepare(prompt_of({image_part(1500, 1100, 1, 300)}));
+        const auto other  = cached.prepare(prompt_of({image_part(1500, 1100, 4)}));
+        check(capped.preparation_stats().media_cache_misses == 1 && other.preparation_stats().media_cache_misses == 1 &&
+                  !(capped.data().images[0].image->grid == want.data().images[0].image->grid),
+              "another size or another image is another entry");
+    }
+    // One image twice in a request is built once.
+    {
+        const auto fresh  = with(64 * kMiB, 128 * kMiB);
+        const auto prompt = fresh.prepare(prompt_of({image_part(600, 500, 5), image_part(600, 500, 5)}));
+        const auto stats  = prompt.preparation_stats();
+        check(stats.media_cache_misses == 1 && stats.media_cache_hits + stats.media_singleflight_waits == 1 &&
+                  prompt.data().images[0].image == prompt.data().images[1].image &&
+                  prompt.data().images[0].cumulative_key != prompt.data().images[1].cumulative_key,
+              "a duplicate part shares one build and keeps its own placement");
+    }
+    // Without retention nothing stays; the live bytes follow the prompts.
+    {
+        const auto input = prompt_of({image_part(600, 500, 6)});
+        {
+            const auto a = plain.prepare(input);
+            const auto b = plain.prepare(input);
+            check(b.preparation_stats().media_cache_hits == 0 && a.data().images[0].image != b.data().images[0].image &&
+                      settled(plain, [&](const auto&) { return 2 * a.preparation_stats().patch_bytes; }).live_bytes ==
+                          2 * a.preparation_stats().patch_bytes,
+                  "a disabled cache builds each time and counts both");
+        }
+        const auto idle = settled(plain, [](const auto&) { return std::size_t{0}; });
+        check(idle.live_bytes == 0 && idle.retained_bytes == 0 && idle.entries == 0, "released images return their bytes");
+    }
+    // The live budget: one request over it is refused at once; the repeated image counts once.
+    {
+        const std::size_t one = cached.prepare(prompt_of({image_part(616, 616, 7)})).preparation_stats().patch_bytes;
+        const auto tight      = with(0, one + one / 2);
+        check(refusal([&] { (void)tight.prepare(prompt_of({image_part(616, 616, 7), image_part(616, 616, 8)})); }) ==
+                      infernix::RequestErrorKind::MediaBudgetExceeded &&
+                  !refusal([&] { (void)tight.prepare(prompt_of({image_part(616, 616, 7)})); }),
+              "images over the live budget are refused");
+        check(settled(tight, [](const auto&) { return std::size_t{0}; }).live_bytes == 0, "a refused request holds nothing");
+        // Retained images give way to a request that needs their bytes.
+        const auto turn = with(2 * one, 2 * one);
+        for (int seed = 10; seed < 16; ++seed) { (void)turn.prepare(prompt_of({image_part(616, 616, seed)})); }
+        check(turn.media_cache_summary().evictions >= 4 && turn.media_cache_summary().live_bytes <= 2 * one,
+              "the cache evicts to stay within its bytes");
+    }
+    // A cancelled request stops its builds and leaves nothing in flight; a broken image fails its request alone.
+    {
+        const auto fresh = with(64 * kMiB, 128 * kMiB, 2);
+        std::atomic<int> asked{0};
+        infernix::PreparationControl control;
+        control.cancellation = infernix::CancellationView([&] { return asked.fetch_add(1) > 40; });
+        auto input           = prompt_of({image_part(1500, 1500, 20), image_part(1500, 1500, 21), image_part(1500, 1500, 22)});
+        const auto outcome   = refusal([&] { (void)fresh.prepare(input, control); });
+        check(outcome == infernix::RequestErrorKind::Cancelled && fresh.media_cache_summary().inflight == 0,
+              "a cancelled request leaves no build behind");
+        check(same(plain.prepare(input), fresh.prepare(input)), "the images of a cancelled request prepare again");
+    }
+    // Concurrent requests over shared and own images with room for few of them at once.
+    {
+        const std::size_t one = cached.prepare(prompt_of({image_part(616, 616, 30)})).preparation_stats().patch_bytes;
+        const auto busy       = with(2 * one, 4 * one, 3);
+        std::atomic<int> wrong{0};
+        std::vector<std::thread> threads;
+        for (int t = 0; t < 8; ++t) {
+            threads.emplace_back([&, t] {
+                try {
+                    for (int i = 0; i < 6; ++i) {
+                        const auto input = prompt_of({image_part(616, 616, 30 + i % 2), image_part(616, 616, 40 + t)});
+                        if (!same(plain.prepare(input), busy.prepare(input))) { ++wrong; }
+                    }
+                } catch (const std::exception& error) {
+                    ++wrong;
+                    std::cerr << error.what() << '\n';
+                }
+            });
+        }
+        for (auto& thread : threads) { thread.join(); }
+        const auto end = settled(busy, [](const auto& s) { return s.retained_bytes; });
+        check(wrong == 0 && end.inflight == 0 && end.live_bytes == end.retained_bytes && end.live_bytes <= 4 * one,
+              "concurrent requests get their own images within the live bytes");
+    }
+}
+
 } // namespace
 
 int main() {
@@ -113,7 +256,7 @@ int main() {
         // An image's ids at its span: rows of [IMG] ending [IMG_BREAK], the last [IMG_END].
         const auto image_ids_at = [&](const m5::PreparedPrompt& p, const m5::PromptImage& image) {
             std::vector<TokenId> want;
-            m5::append_image_tokens(image.image.grid, m5::ImageTokens::of(vision), want);
+            m5::append_image_tokens(image.image->grid, m5::ImageTokens::of(vision), want);
             return image.first_token + want.size() <= p.token_ids().size() &&
                    std::equal(want.begin(), want.end(), p.token_ids().begin() + image.first_token);
         };
@@ -131,10 +274,10 @@ int main() {
             if (images.size() == 1 && encoded.images.size() == 1) {
                 const m5::PromptImage& image = images[0];
                 check(image.first_token == encoded.images[0].begin && image.tokens == encoded.images[0].length &&
-                          image.image.grid == m5::image_grid(300, 200, vision) && image.tokens == 8 * 12,
+                          image.image->grid == m5::image_grid(300, 200, vision) && image.tokens == 8 * 12,
                       "an image: its span and its 11 x 8 grid");
                 check(image_ids_at(prompt, image), "an image: its ids");
-                check(image.image.pixels == m5::process_pixels(pattern(300, 200, 1), {}, 300, 200, vision).pixels,
+                check(image.image->pixels == m5::process_pixels(pattern(300, 200, 1), {}, 300, 200, vision).pixels,
                       "an image: its pixels are the image encoder's");
             }
             check(frontend.count_tokens(input) == prompt.token_ids().size(), "count_tokens counts the image's tokens");
@@ -167,10 +310,10 @@ int main() {
             const auto& images = prompt.data().images;
             check(encoded.images.size() == 2 && encoded.images[0].source == 1 && encoded.images[1].source == 0,
                   "reordered results: the encoding puts a's image (the request's second) first");
-            check(images.size() == 2 && images[0].image.grid == m5::image_grid(500, 90, vision) &&
-                      images[1].image.grid == m5::image_grid(100, 60, vision) &&
-                      images[0].image.pixels == m5::process_pixels(pattern(500, 90, 3), {}, 500, 90, vision).pixels &&
-                      images[1].image.pixels == m5::process_pixels(pattern(100, 60, 2), {}, 100, 60, vision).pixels,
+            check(images.size() == 2 && images[0].image->grid == m5::image_grid(500, 90, vision) &&
+                      images[1].image->grid == m5::image_grid(100, 60, vision) &&
+                      images[0].image->pixels == m5::process_pixels(pattern(500, 90, 3), {}, 500, 90, vision).pixels &&
+                      images[1].image->pixels == m5::process_pixels(pattern(100, 60, 2), {}, 100, 60, vision).pixels,
                   "reordered results: each span holds its own image's grid and pixels");
             check(images.size() == 2 && image_ids_at(prompt, images[0]) && image_ids_at(prompt, images[1]) &&
                       images[0].first_token + images[0].tokens <= images[1].first_token,
@@ -220,8 +363,8 @@ int main() {
             user.parts.push_back(image_part(3080, 1009, 4, 512));
             const m5::PreparedPrompt prompt = frontend.prepare(PromptInput{.messages = {user}});
             const auto& images = prompt.data().images;
-            check(images.size() == 1 && images[0].image.grid.cols == 19 && images[0].image.grid.rows == 6 &&
-                      images[0].image.pixels.size() == std::size_t{3} * 532 * 168 && image_ids_at(prompt, images[0]),
+            check(images.size() == 1 && images[0].image->grid.cols == 19 && images[0].image->grid.rows == 6 &&
+                      images[0].image->pixels.size() == std::size_t{3} * 532 * 168 && image_ids_at(prompt, images[0]),
                   "a capped image takes the cap's grid");
         }
 
@@ -233,8 +376,8 @@ int main() {
             user.parts.push_back(image_part(300, 200, 5));
             const m5::PreparedPrompt prompt = budget.prepare(PromptInput{.messages = {user}});
             check(prompt.data().images.size() == 1 &&
-                      prompt.data().images[0].image.grid == m5::fit_image(300, 200, vision, 0, 20).grid &&
-                      prompt.data().images[0].image.grid.cells() <= 20,
+                      prompt.data().images[0].image->grid == m5::fit_image(300, 200, vision, 0, 20).grid &&
+                      prompt.data().images[0].image->grid.cells() <= 20,
                   "an over-budget image is downsized to the budget");
             user.parts.back() = image_part(300, 200, 5, 0, infernix::ImageResizePolicy::RejectOversized);
             check(refusal([&] { (void)budget.prepare(PromptInput{.messages = {user}}); }) ==
@@ -280,6 +423,7 @@ int main() {
                       infernix::RequestErrorKind::InvalidMedia,
                   "a broken image is refused");
         }
+        test_image_cache(tokenizer, vision);
     } catch (const std::exception& error) {
         std::cerr << "FAIL: " << error.what() << '\n';
         return 1;
@@ -289,6 +433,6 @@ int main() {
         return 1;
     }
     std::cout << "Mistral 5 frontend images: spans and pixels in encoded order, geometry-only counts, prefix keys, "
-                 "cap, budget, history, refusals\n";
+                 "cap, budget, history, refusals, the image cache\n";
     return 0;
 }

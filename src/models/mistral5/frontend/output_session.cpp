@@ -1,6 +1,7 @@
 #include "models/mistral5/frontend/output_session.h"
 
 #include "models/output_text.h"
+#include "models/reasoning_loop.h"
 #include "runtime/contract/execution.h"
 #include "text/grammar.h"
 #include "text/tokenizer.h"
@@ -51,6 +52,16 @@ struct State {
     bool spent                          = false; // a reasoning block closed with the budget used up
     bool opened_content                 = false;
     bool opened_call                    = false;
+    // The reasoning-loop guard: the words of the round being previewed (the committed ones are Impl::loop_words),
+    // the reasoning's recent characters, and what fired.
+    std::string loop_partial;
+    std::string loop_tail;
+    std::vector<LoopWord> loop_round;
+    std::uint32_t loop_next_check      = kLoopCheckTokens;
+    bool loop_detected                 = false;
+    std::uint32_t loop_thinking_tokens = 0;
+    float loop_coverage                = 0.0F;
+    std::uint32_t loop_run_on_chars    = 0;
 };
 
 void feed_channel(State& state, OutputChannel channel, std::string_view text, const StopPolicy& policy,
@@ -115,9 +126,6 @@ public:
         }
         if (s.thinking.budget && *s.thinking.budget == 0) {
             throw std::invalid_argument("thinking budget must be positive");
-        }
-        if (s.thinking.loop != ReasoningLoopAction::Off) {
-            throw std::invalid_argument("the reasoning-loop guard is not available for Mistral 5 yet");
         }
         // Raw output is one content channel without reasoning accounting: refused rather than ignored.
         if (s.output.raw) {
@@ -208,6 +216,51 @@ public:
         preview_output.clear();
     }
 
+    [[nodiscard]] bool guards(const State& state) const noexcept {
+        return s.thinking.loop != ReasoningLoopAction::Off && !state.loop_detected && !state.applied;
+    }
+
+    // Whether the open reasoning loops: read once per kLoopCheckTokens reasoning tokens, at the end of a round.
+    // Raw output is guarded too, so the count is the parser's and not the published one.
+    [[nodiscard]] bool loops(State& state) const {
+        if (!guards(state) || state.parser.phase() != Phase::Reasoning ||
+            state.canonical_reasoning_tokens < state.loop_next_check) {
+            return false;
+        }
+        state.loop_next_check = (state.canonical_reasoning_tokens / kLoopCheckTokens + 1) * kLoopCheckTokens;
+        double coverage       = 1.0;
+        if (!periodic_tail(state.loop_tail)) {
+            const std::size_t keep =
+                std::min(loop_words.size(), kLoopHistoryWords - std::min(kLoopHistoryWords, state.loop_round.size()));
+            std::vector<LoopWord> words(loop_words.end() - static_cast<std::ptrdiff_t>(keep), loop_words.end());
+            words.insert(words.end(), state.loop_round.begin(), state.loop_round.end());
+            coverage = loop_passage_coverage(words);
+        }
+        const std::size_t run_on = coverage >= kLoopCoverage ? 0 : longest_hyphen_chain(state.loop_tail);
+        if (coverage < kLoopCoverage && run_on < kLoopRunOnChars) { return false; }
+        state.loop_detected        = true;
+        state.loop_thinking_tokens = state.canonical_reasoning_tokens;
+        state.loop_coverage        = static_cast<float>(coverage);
+        state.loop_run_on_chars    = run_on >= kLoopRunOnChars ? static_cast<std::uint32_t>(run_on) : 0U;
+        return true;
+    }
+
+    // Keeps the committed round's words (bounded). A closed reasoning or a guard that is done drops them.
+    void commit_loop_words() {
+        if (!guards(committed) || committed.parser.phase() != Phase::Reasoning) {
+            loop_words.clear();
+            committed.loop_partial.clear();
+            committed.loop_tail.clear();
+        } else {
+            loop_words.insert(loop_words.end(), committed.loop_round.begin(), committed.loop_round.end());
+            if (loop_words.size() > 2 * kLoopHistoryWords) {
+                loop_words.erase(loop_words.begin(),
+                                 loop_words.end() - static_cast<std::ptrdiff_t>(kLoopHistoryWords));
+            }
+        }
+        committed.loop_round.clear();
+    }
+
     void accept_grammar(std::span<const TokenId> tokens) const {
         if (!s.grammar) { return; }
         try {
@@ -227,6 +280,7 @@ public:
     bool preview_ready                 = false;
     FinishReason preview_finish_reason = FinishReason::None;
     std::vector<GeneratedToolCall> tool_calls; // the terminal turn's calls
+    std::vector<LoopWord> loop_words;          // the open reasoning's committed words (the loop guard)
 };
 
 OutputSession::OutputSession() noexcept = default;
@@ -267,7 +321,14 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         const auto count    = static_cast<std::uint32_t>(index + 1);
         const TokenId token = tokens[index];
         const bool in_reasoning = state.parser.phase() == Phase::Reasoning;
-        if (in_reasoning) { ++state.canonical_reasoning_tokens; }
+        if (in_reasoning) {
+            ++state.canonical_reasoning_tokens;
+            if (m.guards(state)) {
+                const std::string_view bytes = m.s.tokenizer->decoded_token(token).bytes;
+                append_words(bytes, state.loop_partial, state.loop_round);
+                append_tail(bytes, state.loop_tail);
+            }
+        }
         const bool thinking = !m.raw && in_reasoning;
         if (thinking) {
             ++state.reasoning_tokens;
@@ -309,6 +370,16 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         }
         state.control_pending = true;
         return complete(count, FinishReason::None, runtime::ContinuationAction::ApplyTargetControl);
+    }
+    if (m.loops(state)) {
+        // Conclude injects the budget's control when it and one model token still fit; otherwise the turn ends here.
+        if (m.s.thinking.loop == ReasoningLoopAction::Conclude &&
+            total_budget_remaining - count >= m.s.thinking_control->size() + 1U) {
+            state.control_pending = true;
+            return complete(count, FinishReason::None, runtime::ContinuationAction::ApplyTargetControl);
+        }
+        m.terminalize(state, m.preview_output, false);
+        return complete(count, FinishReason::OutputLimit);
     }
     return complete(count, FinishReason::None);
 }
@@ -398,6 +469,7 @@ PublishedOutput OutputSession::commit_preview() {
     }
     Impl& m = *impl_;
     std::swap(m.committed, m.preview);
+    m.commit_loop_words();
     m.preview_ready        = false;
     PublishedOutput output = std::move(m.preview_output);
     m.preview_output.clear();
@@ -414,13 +486,16 @@ void OutputSession::discard_preview() {
 }
 
 runtime::ReasoningBan OutputSession::reasoning_ban() const noexcept {
-    if (impl_ == nullptr || impl_->raw || impl_->committed.terminal) { return {}; }
+    if (impl_ == nullptr || impl_->committed.terminal) { return {}; }
     const State& state     = impl_->committed;
+    const bool concluded   = state.loop_detected && state.applied; // raw output too: the guard closed it
+    if (impl_->raw && !concluded) { return {}; }
     const bool reasoning   = state.parser.phase() == Phase::Reasoning;
     const OutputMarkers& k = impl_->s.markers;
     // A used-up budget holds for the whole turn: [THINK] may not open another, uncapped, reasoning block; nor may it
     // after an opened answer, whose empty block ended the reasoning.
-    if (((impl_->s.thinking.budget && (state.applied || state.spent)) || impl_->s.answer_opened) && !reasoning) {
+    if ((concluded || (impl_->s.thinking.budget && (state.applied || state.spent)) || impl_->s.answer_opened) &&
+        !reasoning) {
         return {.close = k.think, .ends = {k.think, -1}, .withheld = -1};
     }
     if (impl_->s.thinking.end_turn_in_thinking || !reasoning) { return {}; }
@@ -483,7 +558,11 @@ ThinkingBudgetStats OutputSession::thinking_stats() const noexcept {
     return ThinkingBudgetStats{.configured_budget     = impl_->s.thinking.budget,
                                .model_thinking_tokens = impl_->committed.model_thinking_tokens,
                                .injected_tokens       = impl_->committed.injected_tokens,
-                               .applied               = impl_->committed.applied};
+                               .applied               = impl_->committed.applied,
+                               .loop_detected         = impl_->committed.loop_detected,
+                               .loop_thinking_tokens  = impl_->committed.loop_thinking_tokens,
+                               .loop_coverage         = impl_->committed.loop_coverage,
+                               .loop_run_on_chars     = impl_->committed.loop_run_on_chars};
 }
 
 std::optional<std::string> OutputSession::matched_stop_string() const {

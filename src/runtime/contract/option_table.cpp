@@ -23,8 +23,8 @@ constexpr OptionModels kOffload = kMoeOff | kFlash | kQwen4Moe;
 constexpr std::string_view kResidentExperts = "applies to models with offloaded experts; Inkling 2 keeps its experts in VRAM";
 constexpr std::string_view kQwenPromptKernel =
     "selects a Qwen3.5 prompt-attention kernel; Inkling 2 has its own prompt route for every KV format";
-constexpr std::string_view kQwenMedia =
-    "sizes the Qwen models' media pipeline; Inkling 2's frontend decodes each image without it";
+constexpr std::string_view kMediaPipeline =
+    "sizes the Qwen and Mistral 5 media pipeline; Inkling 2's frontend decodes each image without it";
 constexpr std::string_view kNgramVolume = "configures Qwen3.8-Flash-Next's n-gram embedding volume";
 constexpr std::string_view kQwenLoop =
     "applies a Looped Qwen adapter (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B); Inkling 2 takes none";
@@ -50,8 +50,8 @@ constexpr std::array kRules = {
     OptionRule{"--ram-resize", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
     OptionRule{"--draft-tree-nodes", kQwenModels | kInkling, 0, "", nullptr},
     OptionRule{"--draft-tree-paths", kQwenModels | kInkling, 0, "", nullptr},
-    OptionRule{"--ngram-draft-tokens", kQwenModels | kInkling, 0, "", nullptr},
-    OptionRule{"--ngram-min-match", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--ngram-draft-tokens", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
+    OptionRule{"--ngram-min-match", kQwenModels | kInkling | kMistral5, 0, "", nullptr},
     OptionRule{"--ngram-tree-nodes", kQwenModels | kInkling, 0, "", nullptr},
     // LoRA supports dense Qwen3.5, Qwen4-35B-A3B, Inkling 2 and Nano.
     // The resident Qwen3.5 MoE and Flash-Next refuse it at binding.
@@ -115,13 +115,13 @@ constexpr std::array kRules = {
     // normalization refuses these in its own words).
     OptionRule{"--cache-host-state", kQwen35Models, 0, "", nullptr},
     OptionRule{"--device-snapshot-slots", kQwen35Models, 0, "", nullptr},
-    OptionRule{"--cache-tool-hold-secs", kQwen35Models, 0, "", nullptr},
-    // The media pipeline of the Qwen frontends.
-    OptionRule{"--media-cache-mib", kQwenModels, kInkling, kQwenMedia,
+    OptionRule{"--cache-tool-hold-secs", kQwen35Models | kMistral5, 0, "", nullptr},
+    // The media pipeline (models/media_cache.h).
+    OptionRule{"--media-cache-mib", kQwenModels | kMistral5, kInkling, kMediaPipeline,
                [](const EngineOptions& o) { return o.media_cache_bytes != kDefaultMediaCacheBytes; }},
-    OptionRule{"--media-live-mib", kQwenModels, kInkling, kQwenMedia,
+    OptionRule{"--media-live-mib", kQwenModels | kMistral5, kInkling, kMediaPipeline,
                [](const EngineOptions& o) { return o.media_live_bytes != kDefaultMediaLiveBytes; }},
-    OptionRule{"--media-preprocess-threads", kQwenModels, kInkling, kQwenMedia,
+    OptionRule{"--media-preprocess-threads", kQwenModels | kMistral5, kInkling, kMediaPipeline,
                [](const EngineOptions& o) { return o.media_preprocess_threads != 0; }},
     // Qwen4's n-gram embedding volume.
     OptionRule{"--ngram-volume", kQwen4Models, kInkling, kNgramVolume,
@@ -139,7 +139,7 @@ constexpr std::array kRules = {
     OptionRule{"--rope-yarn-factor", kQwenModels, 0, "", nullptr},
     OptionRule{"--no-head-screens", kDense | kQwen4Models | kMistral5, 0, "", nullptr},
     OptionRule{"--fast-path", kQwenModels | kMistral5, 0, "", nullptr},
-    OptionRule{"--no-fast-path", kQwenModels, 0, "", nullptr},
+    OptionRule{"--no-fast-path", kQwenModels | kMistral5, 0, "", nullptr},
     // The Qwen4 family runs its decode rounds as CUDA graphs (validate_engine_options).
     OptionRule{"--no-cuda-graph", kQwen35Models | kInkling | kMistral5, 0, "", nullptr},
     // Speculative decoding: DFlash2 companions (Flash-Next, Qwen4-35B-A3B, Inkling 2) and DSpine (the dense 27B); one
@@ -158,7 +158,7 @@ constexpr std::array kRules = {
                "declared limits the Qwen constrained tool route's parameter names; Inkling 2's constrained route has no "
                "such policy",
                nullptr},
-    OptionRule{"--reasoning-loop", kQwenModels, kInkling,
+    OptionRule{"--reasoning-loop", kQwenModels | kMistral5, kInkling,
                "stop and conclude: Inkling 2 has no reasoning-loop guard (use off)", nullptr},
 };
 

@@ -52,6 +52,7 @@ bool takes_a16(const ScannedModel& model) {
     const std::string formats = recipe_of(model) + " " + lower(model.quantization.value_or(""));
     switch (model_kind(model)) {
     case ModelKind::Inkling2:
+    case ModelKind::Mistral5: // its prompt fast paths and head screen
         return true;
     case ModelKind::Qwen35Dense:
         return contains_text(formats, "nvfp4");

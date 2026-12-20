@@ -188,8 +188,14 @@ int Program::propose(const SparseMqaCall& target) {
     return drafts;
 }
 
-PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts, runtime::TokenMaskProvider* provider) {
+PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<const int> extents, int drafts,
+                                runtime::TokenMaskProvider* provider, std::span<const TokenId> copied) {
     const int batch = static_cast<int>(rows.size());
+    // A copy is a deterministic proposal: it takes the target's own draw.
+    const bool sampled = plan_.sampled_drafts && copied.empty();
+    if (!copied.empty() && (batch != 1 || copied.size() != static_cast<std::size_t>(drafts))) {
+        throw std::logic_error("Mistral 5 copies draft one row");
+    }
     int width = drafts + 1, columns = batch * width;
     const auto stream = device_.stream;
     const int vocab = model_.head.n;
@@ -197,16 +203,16 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts
     std::array<int, 3 * kMaxLanes> params{};
     std::array<ops::SamplingConfig, kMaxLanes> sampling{};
     auto faults = plan_.nonfinite.bind(backing_).slice(0, 0, batch);
-    bool need_argmax = false;
+    bool need_argmax = false, masked = false;
     for (int b = 0; b < batch; ++b) {
         auto& l = lane(rows[b]);
         const int start = static_cast<int>(l.processed);
-        if (start < 1 || l.tokens.size() != l.processed + 1 || drafts < 1 || drafts > plan_.drafts ||
-            start + width > plan_.context) {
+        if (start < 1 || l.tokens.size() != l.processed + 1 || drafts < 1 || drafts > (copied.empty() ? plan_.drafts : plan_.copies) ||
+            extents[b] < 0 || extents[b] > drafts || start + width > plan_.context) {
             throw std::logic_error("Mistral 5 invalid chain frontier");
         }
         slots[b] = static_cast<int>(rows[b].lane);
-        params[b] = drafts;
+        params[b] = extents[b];
         params[batch + b] = start;
         params[2 * batch + b] = l.tokens.back();
         const auto& s = l.options.sampling;
@@ -222,7 +228,7 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts
         cfg.top_p = s.top_p;
         cfg.min_p = s.min_p;
         cfg.seed = s.seed;
-        cfg.gumbel_max = !plan_.sampled_drafts;
+        cfg.gumbel_max = !sampled;
         cfg.frequency_penalty = s.frequency_penalty;
         cfg.presence_penalty = s.presence_penalty;
         cfg.nonfinite = static_cast<int*>(faults.data) + b;
@@ -241,32 +247,38 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts
             cfg.reasoning_ends[1] = ban.ends[1];
             cfg.reasoning_withheld = ban.withheld;
         }
-        need_argmax |= cfg.temperature <= 0 && !cfg.token_counts && cfg.reasoning_close < 0;
+        const bool constrained = provider && provider->constrained(b);
+        masked |= constrained;
+        need_argmax |= cfg.temperature <= 0 && !cfg.token_counts && cfg.reasoning_close < 0 && !constrained;
     }
     auto* configs = static_cast<ops::SamplingConfig*>(plan_.configs.bind(backing_).data);
-    if (plan_.sampled_drafts) {
+    if (sampled) {
         upload_pinned(configs, sampling.data(), sizeof(sampling[0]) * batch, stream);
     }
     CUDA_CHECK(cudaMemsetAsync(faults.data, 0, faults.bytes(), stream));
     const auto data = plan_.acceptance.bind(backing_);
     upload_pinned(data.data, params.data(), 3 * batch * sizeof(int), stream);
-    const auto extents = data.slice(0, 0, batch);
+    const auto available = data.slice(0, 0, batch);
     auto lengths = data.slice(0, batch, batch), anchors = data.slice(0, 2 * batch, batch);
     auto licensed = data.slice(0, 3 * batch, batch), accepted = data.slice(0, 4 * batch, batch);
     auto ids = plan_.ids.bind(backing_).slice(0, 0, columns);
-    if (plan_.lanes > 1) {
+    if (plan_.lanes > 1 && copied.empty()) {
         auto previous = plan_.previous.bind(backing_).slice(1, 0, batch);
         ops::gather_listed_columns(plan_.carry.bind(backing_), std::span(slots).first(batch), previous, stream);
     }
-    if (batch == 1) { upload_pinned(ids.data, &params[2], sizeof(int), stream); }
-    if (batch == 1 && plan_.draft_min_p > 0) {
+    if (batch == 1) {
+        std::array<TokenId, kMaxDrafts + 1> inputs{params[2]};
+        std::copy(copied.begin(), copied.end(), inputs.begin() + 1);
+        upload_pinned(ids.data, inputs.data(), (1 + copied.size()) * sizeof(int), stream);
+    }
+    if (batch == 1 && plan_.draft_min_p > 0 && copied.empty()) {
         const int kept = propose(page_call(rows, 0, width, true));
         if (!kept) {
             run(rows, 1, true, true, false, provider);
             return draw(rows, true, provider);
         }
         if (kept < drafts) {
-            drafts = kept;
+            drafts = params[0] = kept;
             columns = width = kept + 1;
             upload_pinned(data.data, &drafts, sizeof(int), stream);
         }
@@ -275,45 +287,65 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts
     auto winners = plan_.winners.bind(backing_).slice(0, 0, columns);
     auto offered = batch == 1 ? ids.slice(0, 1, drafts)
                               : plan_.draft_ids.bind(backing_).slice(0, 0, batch * drafts);
-    run(rows, width, true, true, true, provider);
+    run(rows, width, true, true, true, provider, !copied.empty());
     if (need_argmax) { ops::argmax(logits, winners, vocab, stream); }
+    std::array<std::uint64_t, kMaxLanes> dead{};
+    if (masked) {
+        // A grammar advances over the host's copy of the proposals. They
+        // are drawn inside the round, so its masks follow the forward.
+        std::array<TokenId, kMaxLanes * kMaxDrafts> proposed{};
+        CUDA_CHECK(cudaMemcpyAsync(proposed.data(), offered.data, offered.bytes(), cudaMemcpyDeviceToHost, stream));
+        sync();
+        const int stride = (vocab + 31) / 32;
+        auto* words = static_cast<std::uint32_t*>(plan_.masks.bind(backing_).data);
+        for (int b = 0; b < batch; ++b) {
+            if (!provider->constrained(b)) { continue; }
+            const int first = b * width * stride;
+            const auto mask = std::span(masks_).subspan(first, (params[b] + 1) * stride);
+            dead[b] = provider->fill(b, std::span(proposed).subspan(b * drafts, params[b]), mask, {}).dead;
+            upload_pinned(words + first, mask.data(), mask.size_bytes(), stream);
+            provider->uploaded(b, mask.size_bytes());
+            sampling[b].mask = {words + first, stride};
+        }
+    }
     auto out = plan_.sampled.bind(backing_).slice(0, 0, columns).view({width, batch});
     WorkspaceArena work(plan_.sample.bind(backing_));
     for (int b = 0; b < batch; ++b) {
         auto& cfg = sampling[b];
         const auto& l = lane(rows[b]);
+        const int extent = params[b], reachable = extent + 1;
         if (!l.options.constraint.empty()) {
             std::array<int, kMaxDrafts + 1> forced{};
             const auto start = l.tokens.size() - l.prompt;
-            for (int j = 0; j < width; ++j) {
+            for (int j = 0; j < reachable; ++j) {
                 forced[j] = l.options.constraint.steps[start + j].front();
             }
-            upload_pinned(winners.slice(0, b * width, width).data, forced.data(), sizeof(int) * width, stream);
+            upload_pinned(winners.slice(0, b * width, reachable).data, forced.data(), sizeof(int) * reachable, stream);
             continue;
         }
         if (!(cfg.temperature > 0) || cfg.top_k) { continue; }
         // Every reachable column has the preceding proposals as its
         // exact history. Apply its penalties and filters just once.
-        auto values = logits.slice(1, b * width, width);
-        const auto prefix = offered.slice(0, b * drafts, drafts);
-        ops::vocabulary_filter(values, cfg, &prefix, work, stream);
-        auto selected = winners.slice(0, b * width, width);
+        auto values = logits.slice(1, b * width, reachable);
+        const auto prefix = offered.slice(0, b * drafts, std::max(1, extent));
+        ops::vocabulary_filter(values, cfg, extent ? &prefix : nullptr, work, stream);
+        auto selected = winners.slice(0, b * width, reachable);
         const int start = params[batch + b];
-        if (plan_.sampled_drafts) {
-            const auto support = plan_.draft_candidates.bind(backing_).slice(1, b * drafts, drafts);
-            const auto q = plan_.draft_q.bind(backing_).slice(1, b * drafts, drafts);
+        if (sampled && extent) {
+            const auto support = plan_.draft_candidates.bind(backing_).slice(1, b * drafts, extent);
+            const auto q = plan_.draft_q.bind(backing_).slice(1, b * drafts, extent);
             ops::vocabulary_rejection(values, prefix, support, q, cfg.temperature, cfg.seed, start + 1,
                                       selected, work, stream);
         } else {
             std::array<ops::SamplingConfig, kMaxDrafts + 1> draws{};
-            for (int i = 0; i < width; ++i) {
+            for (int i = 0; i < reachable; ++i) {
                 draws[i].temperature = cfg.temperature;
                 draws[i].seed = cfg.seed;
                 draws[i].full_vocabulary = true;
                 draws[i].top_k = 0;
             }
-            upload_pinned(configs, draws.data(), sizeof(draws[0]) * width, stream);
-            const auto logical = plan_.positions.bind(backing_).slice(0, start, width);
+            upload_pinned(configs, draws.data(), sizeof(draws[0]) * reachable, stream);
+            const auto logical = plan_.positions.bind(backing_).slice(0, start, reachable);
             ops::sample(values, selected, vocab, configs, logical, ops::kSamplePurposeDecode, work, stream, true);
         }
         // Greedy acceptance compares these sampled IDs and checks
@@ -323,21 +355,21 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts
         cfg.nonfinite = static_cast<int*>(faults.data) + b;
     }
     upload_pinned(configs, sampling.data(), sizeof(sampling[0]) * batch, stream);
-    if (plan_.sampled_drafts) {
+    if (sampled) {
         const auto laws = [&](const TensorRegion& region) {
             return region.bind(backing_).slice(1, 0, batch * drafts)
                 .view({ops::kSparseSpeculativeCandidates, drafts, batch});
         };
         const bool raw = std::all_of(sampling.begin(), sampling.begin() + batch, [](const auto& cfg) {
-            return !(cfg.temperature > 0) && !cfg.token_counts && cfg.reasoning_close < 0;
+            return !(cfg.temperature > 0) && !cfg.token_counts && cfg.reasoning_close < 0 && !cfg.mask.words;
         });
         ops::speculative_accept_sparse_drafts(winners.view({width, batch}), logits.view({vocab, width, batch}),
                                               offered.view({drafts, batch}), laws(plan_.draft_candidates),
-                                              laws(plan_.draft_q), extents, lengths, anchors, out, licensed,
+                                              laws(plan_.draft_q), available, lengths, anchors, out, licensed,
                                               accepted, vocab, configs, {raw}, work, stream);
     } else {
         ops::speculative_accept_greedy_drafts(winners.view({width, batch}), logits.view({vocab, width, batch}),
-                                              offered.view({drafts, batch}), extents, lengths, anchors, out, licensed,
+                                              offered.view({drafts, batch}), available, lengths, anchors, out, licensed,
                                               accepted, vocab, configs, work, stream);
     }
     PendingBatch result;
@@ -351,7 +383,8 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts
     }
     sync();
     for (int b = 0; b < batch; ++b) {
-        if (result.licensed_[b] < 1 || result.licensed_[b] > width) {
+        result.extents_[b] = params[b];
+        if (result.licensed_[b] < 1 || result.licensed_[b] > params[b] + 1) {
             throw std::logic_error("bad MTP acceptance count");
         }
         // Replayed history and forced control tokens use the ordinary
@@ -362,6 +395,8 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts
             result.failures_[b] = runtime::PendingRowFailure::UnpackableKv;
         } else if (bad[b] || runtime::testing::take_nonfinite_fault()) {
             result.failures_[b] = runtime::PendingRowFailure::NonFiniteLogits;
+        } else if (dead[b] & ((std::uint64_t{1} << result.licensed_[b]) - 1)) {
+            result.failures_[b] = runtime::PendingRowFailure::ConstraintDeadEnd;
         } else if (const auto& l = lane(rows[b]); !l.options.constraint.empty()) {
             const auto start = l.tokens.size() - l.prompt;
             for (int j = 0; j < result.licensed_[b]; ++j) {
@@ -374,6 +409,7 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, int drafts
     }
     result.rows_ = batch;
     result.width_ = width;
+    result.copied_ = !copied.empty();
     result.owner_ = this;
     result.serial_ = pending_ = ++serial_;
     return result;

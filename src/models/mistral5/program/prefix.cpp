@@ -104,13 +104,28 @@ pc::MatchResult Program::usable_prefixes(const RequestBasePlan& base, const Resu
         (resume && (resume->saved.gate.undecided() || resume->saved.gate.cut() != base.gate.cut()))) {
         return {};
     }
-    auto match = prefix_->index().match(prompt.token_ids, prompt.block_hashes, prompt.block_extras,
-                                        base.limits.prompt_tokens);
-    std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
-        return c.filling_blocks != 0 || !prompt.can_restore(c.frontier) ||
-               (base.gate.cut() && c.frontier < pc::kBlockTokens) || (resume && c.frontier >= resume->frontier());
-    });
-    return match;
+    auto& index = prefix_->index();
+    const auto usable = [&](pc::MatchResult&& match) {
+        std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
+            // Generated tokens were computed on another route than a prompt's.
+            return (!plan_.free_resume && index.snapshot(c.snapshot).kind == pc::SnapshotKind::Endpoint) ||
+                   !prompt.can_restore(c.frontier) || (base.gate.cut() && c.frontier < pc::kBlockTokens) ||
+                   (resume && c.frontier > resume->frontier());
+        });
+        return std::move(match);
+    };
+    if (plan_.free_resume && resume && !base.gate.cut() && resume->frontier() >= base.limits.prompt_tokens) {
+        const std::span<const TokenId> ledger(resume->saved.tokens);
+        const auto extras = prompt.ledger_extras(ledger, plan_.drafts != 0);
+        return usable(index.match(ledger, pc::block_lookup_hashes(ledger, extras), extras, source_limit(base, resume)));
+    }
+    return usable(index.match(prompt.token_ids, prompt.block_hashes, prompt.block_extras, base.limits.prompt_tokens));
+}
+
+std::uint32_t Program::source_limit(const RequestBasePlan& base, const ResumeState* resume) const {
+    // A resume reaches as far as its ledger, whose last token is pending.
+    return plan_.free_resume && resume && resume->frontier() >= base.limits.prompt_tokens
+               ? static_cast<std::uint32_t>(resume->saved.tokens.size()) : base.limits.prompt_tokens;
 }
 
 std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base, const ResumeState* resume) {
@@ -123,9 +138,17 @@ std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base
     auto& index = prefix_->index();
     auto match = usable_prefixes(base, resume);
     if (prefix_->await_extended_capture(match.path, base.prompt->token_ids)) { match = usable_prefixes(base, resume); }
+    const auto filling = [](const pc::MatchCandidate& c) { return c.filling_blocks != 0; };
+    if (prefix_->prefetch_landing() && std::any_of(match.candidates.begin(), match.candidates.end(), filling)) {
+        // A batch takes milliseconds, and skipping it would pick a
+        // shallower source.
+        prefix_->await_prefetch();
+        match = usable_prefixes(base, resume);
+    }
+    std::erase_if(match.candidates, filling);
     root.cached_block_tokens = static_cast<std::uint32_t>(match.path.size()) * pc::kBlockTokens;
     if (match.candidates.empty()) { return {root}; }
-    const auto chosen = index.choose(match, base.limits.prompt_tokens).candidate;
+    const auto chosen = index.choose(match, source_limit(base, resume)).candidate;
     if (!chosen) { return {root}; }
     const auto& c = match.candidates[*chosen];
     if (c.ssd_bytes) {
@@ -143,6 +166,27 @@ std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base
              .cached_block_tokens = root.cached_block_tokens, .quote = std::move(quote)}, root};
 }
 
+std::optional<std::uint32_t> Program::hybrid_prefetch(const RequestBasePlan& base, bool spare_only) {
+    if (!prefix_ || !base.prompt) { return 0; }
+    if (has_context_transaction() || prefix_->restore_open()) { return {}; }
+    prefix_->poll();
+    if (prefix_->prefetch_landing()) { return {}; }
+    auto match = usable_prefixes(base, nullptr);
+    std::erase_if(match.candidates, [](const pc::MatchCandidate& c) { return c.filling_blocks != 0; });
+    const auto chosen = prefix_->index().choose(match, base.limits.prompt_tokens).candidate;
+    if (!chosen) { return 0; }
+    const auto& c = match.candidates[*chosen];
+    if (c.ssd_bytes) {
+        // Its Device copy follows once the promotion has landed.
+        const auto promotion = prefix_->promote(c.snapshot);
+        if (promotion == pc::SsdTier::Promotion::Pending) { return {}; }
+        if (promotion == pc::SsdTier::Promotion::Unavailable) { return 0; }
+    }
+    if (!c.host_only_blocks) { return 0; }
+    constexpr std::uint32_t kBatchPages = 256; // about 70 MB on INT8 KV
+    return prefix_->prefetch(std::span(match.path).first(c.path_blocks), kBatchPages, spare_only);
+}
+
 void Program::hybrid_hold_queue(std::span<const RequestBasePlan* const> queue,
                                 std::span<const ResumeState* const> resumes) {
     if (!prefix_) { return; }
@@ -154,11 +198,41 @@ void Program::hybrid_hold_queue(std::span<const RequestBasePlan* const> queue,
         const auto* base = queue[i];
         if (!base || !base->prompt) { continue; }
         const auto match = usable_prefixes(*base, resumes[i]);
-        if (const auto chosen = index.choose(match, base->limits.prompt_tokens).candidate) {
+        if (const auto chosen = index.choose(match, source_limit(*base, resumes[i])).candidate) {
             holds[count++] = match.candidates[*chosen].snapshot;
         }
     }
+    const auto now = std::chrono::steady_clock::now();
+    std::erase_if(tool_holds_, [&](const ToolHold& hold) {
+        if (hold.deadline <= now) { prefix_->forget_capture(hold.capture); }
+        return hold.deadline <= now;
+    });
+    for (auto& hold : tool_holds_) {
+        const auto result = prefix_->capture_result(hold.capture);
+        hold.applied = result.has_value();
+        if (result && index.valid(result->snapshot) && count < holds.size()) { holds[count++] = result->snapshot; }
+    }
     index.set_queue_holds(std::span(holds).first(count));
+}
+
+void Program::hybrid_hold_continuation(std::chrono::steady_clock::time_point deadline) {
+    const auto capture = std::exchange(finished_capture_, 0);
+    if (!prefix_ || !capture) { return; }
+    const auto at = std::find_if(tool_holds_.begin(), tool_holds_.end(),
+                                 [&](const ToolHold& hold) { return hold.deadline > deadline; });
+    tool_holds_.insert(at, ToolHold{.capture = capture, .deadline = deadline});
+    if (tool_holds_.size() > pc::kMaxQueueHolds) {
+        prefix_->forget_capture(tool_holds_.back().capture);
+        tool_holds_.pop_back();
+    }
+    ++tool_call_holds_;
+}
+
+bool Program::hybrid_holds_stale() const noexcept {
+    const auto now = std::chrono::steady_clock::now();
+    return std::any_of(tool_holds_.begin(), tool_holds_.end(), [&](const ToolHold& hold) {
+        return hold.deadline <= now || (!hold.applied && prefix_->capture_result(hold.capture));
+    });
 }
 
 bool Program::hybrid_reclaim(runtime::ContextResourceUsage shortage) {
@@ -224,6 +298,30 @@ void Program::capture_prefix(Lane& l, std::uint32_t slot) {
     if (!p.identity || p.taps.empty() || p.taps.front().position != l.processed) { return; }
     const auto tap = p.taps.front();
     p.taps.erase(p.taps.begin());
+    capture_state(l, slot, tap.boundary ? pc::SnapshotKind::Boundary : pc::SnapshotKind::Tap);
+}
+
+bool Program::captures_generated(const Lane& l, std::uint32_t gain) const noexcept {
+    const auto& p = l.prefix;
+    return prefix_ && plan_.free_resume && p.identity && !l.replay_end && l.processed >= l.prompt &&
+           l.tokens.size() == l.processed + std::size_t{1} && !l.gate.undecided() && !l.gate.cut() &&
+           // A full page still lacks its last draft row (start_binding).
+           !(plan_.drafts && l.processed % pc::kBlockTokens == 0) && l.processed >= std::max(p.base, p.captured) + gain;
+}
+
+void Program::capture_generated(Lane& l, std::uint32_t slot, std::uint32_t gain) {
+    if (!captures_generated(l, gain)) { return; }
+    auto& p = l.prefix;
+    const std::span<const TokenId> ledger(l.tokens);
+    p.cut_extras = p.identity->ledger_extras(ledger, plan_.drafts != 0);
+    p.cut_hashes = pc::block_lookup_hashes(ledger, p.cut_extras);
+    capture_state(l, slot, pc::SnapshotKind::Endpoint);
+    // The lane's pages go back to the pool next.
+    prefix_->order_page_reuse(l.pages);
+}
+
+void Program::capture_state(Lane& l, std::uint32_t slot, pc::SnapshotKind kind) {
+    auto& p = l.prefix;
     if (flags_ && static_cast<int*>(flags_->data())[slot]) { return; }
     prefix_->poll();
     auto& index = prefix_->index();
@@ -252,7 +350,7 @@ void Program::capture_prefix(Lane& l, std::uint32_t slot) {
     capture.frontier = l.processed;
     capture.tail.assign(l.tokens.begin() + k * pc::kBlockTokens, l.tokens.begin() + l.processed);
     if (!capture.tail.empty()) { capture.tail_page = l.pages[k].handle(); }
-    capture.kind = tap.boundary ? pc::SnapshotKind::Boundary : pc::SnapshotKind::Tap;
+    capture.kind = kind;
     capture.claim = index.estimate_priority(std::max(p.base, p.captured), l.processed, !capture.tail.empty());
     capture.supersedes = p.resume;
     if (prefix_->capture(slot, std::move(capture), p.path, device_.stream)) {
@@ -263,13 +361,16 @@ void Program::capture_prefix(Lane& l, std::uint32_t slot) {
         for (auto event : prefix_->capture_events(id)) {
             CUDA_CHECK(cudaStreamWaitEvent(device_.stream, event, 0));
         }
-        prefix_->forget_capture(id);
+        if (p.latest) { prefix_->forget_capture(p.latest); }
+        p.latest = id;
     }
 }
 
 void Program::release_prefix(Lane& l) noexcept {
     if (!l.prefix.path.empty()) { prefix_->index().release_path(l.prefix.path); }
-    if (l.prefix.captured > l.prefix.base) { l.cached += l.prefix.captured - l.prefix.base; }
+    if (l.prefix.latest) { prefix_->forget_capture(l.prefix.latest); }
+    const auto captured = std::min(l.prefix.captured, l.prompt); // prompt tokens only
+    if (captured > l.prefix.base) { l.cached += captured - l.prefix.base; }
     l.prefix = {};
 }
 
@@ -292,6 +393,8 @@ CacheStats Program::hybrid_stats() const noexcept {
     out.blocks_duplicate        = c.blocks_duplicate;
     out.taps_created            = c.taps_created;
     out.taps_skipped            = c.taps_skipped;
+    out.prefetched_blocks       = c.prefetched_blocks;
+    out.tool_call_holds         = tool_call_holds_;
     out.host_image_writes       = c.host_image_writes;
     out.host_block_writes       = c.host_block_writes;
     out.host_image_restores     = c.host_image_restores;

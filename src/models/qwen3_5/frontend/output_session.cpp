@@ -2,7 +2,7 @@
 #include "models/output_text.h"
 #include "models/qwen3_5/frontend/chat_template.h"
 #include "models/qwen3_5/frontend/reasoning_framing.h"
-#include "models/qwen3_5/frontend/reasoning_loop.h"
+#include "models/reasoning_loop.h"
 #include "text/tokenizer.h"
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "runtime/contract/execution.h"

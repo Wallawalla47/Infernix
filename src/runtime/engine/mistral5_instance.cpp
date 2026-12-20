@@ -16,6 +16,8 @@
 #include <array>
 #include <chrono>
 #include <cwchar>
+#include <fstream>
+#include <iterator>
 #include <sstream>
 #include <stdexcept>
 
@@ -74,6 +76,17 @@ void select_prompt_paths(EngineOptions& o) {
             o.fast_path_candidates.push_back(path);
         }
     }
+}
+
+// The --chat-template file's text, empty without one.
+std::string read_chat_template(const EngineOptions& o) {
+    if (o.chat_template_path.empty()) { return {}; }
+    std::ifstream file(o.chat_template_path, std::ios::binary);
+    std::string text{std::istreambuf_iterator<char>(file), {}};
+    if (!file || text.empty()) {
+        throw std::invalid_argument("cannot read the chat template " + o.chat_template_path.string());
+    }
+    return text;
 }
 
 void check_outputs(const EngineOptions& o, const artifact::Reader& reader, const artifact::PeftLoraAdapter* adapter) {
@@ -181,9 +194,11 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     const bool prompt_mma = candidate(o, FastPath::Bf16PromptMma);
     const bool prompt_q8 = candidate(o, FastPath::Q8DualInt8);
     const bool prompt_experts = candidate(o, FastPath::Mxfp4Bf16Prompt);
+    const bool free_resume = candidate(o, FastPath::FreeCacheResume);
     if (o.fast_path_candidates.size() != std::size_t(target_screen) + std::size_t(sampled) + std::size_t(prompt_mma) +
-                                             std::size_t(prompt_experts) + std::size_t(prompt_q8) ||
-        ((target_screen || sampled) && scoring) ||
+                                             std::size_t(prompt_experts) + std::size_t(prompt_q8) +
+                                             std::size_t(free_resume) ||
+        ((target_screen || sampled || free_resume) && scoring) ||
         (!o.fast_path_candidates.empty() && (!o.fast_paths || o.lossless))) {
         throw std::invalid_argument("Mistral 5 requires distinct native candidates with fast paths enabled. "
                                     "Only bf16-prompt-mma, mxfp4-bf16-prompt and q8-dual-int8 support scoring");
@@ -207,10 +222,9 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
         o.original_int8_prefill_kernel || o.original_nvfp4_prefill_kernel) {
         throw std::invalid_argument("Mistral 5 does not support the requested precision or kernel override");
     }
-    if (!o.loop_adapter_path.empty() ||
-        !o.chat_template_path.empty() || o.loop_passes || o.loop_default_passes ||
+    if (!o.loop_adapter_path.empty() || o.loop_passes || o.loop_default_passes ||
         o.loop_prompt_split || o.loop_cd_omega != 0 || !o.ngram_volume_path.empty()) {
-        throw std::invalid_argument("Mistral 5 does not support loop adapters, template overrides or n-gram volumes");
+        throw std::invalid_argument("Mistral 5 does not support loop adapters or n-gram volumes");
     }
     if (o.expert_tail_skip && (o.expert_tail_skip >= 10 || scoring || !o.fast_paths ||
                                !m::cpu_assist_requested(o))) {
@@ -261,9 +275,23 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
             const auto limit = o.vision_max_merged_tokens;
             o.vision_max_merged_tokens = limit ? std::min(limit, 3025U) : 3025U;
         }
-        if ((!mtp && o.speculative.backend != SpeculativeBackend::None) || !o.speculative.draft_model.empty() ||
-            o.speculative.ngram_draft_tokens) {
+        if ((!mtp && o.speculative.backend != SpeculativeBackend::None) || !o.speculative.draft_model.empty()) {
             throw std::invalid_argument("Mistral 5 requires plain or bundled MTP generation");
+        }
+        const SpeculativeOptions defaults;
+        if (const auto& copies = o.speculative; copies.ngram_draft_tokens) {
+            if (o.lossless || copies.ngram_draft_tokens_auto || copies.ngram_draft_tokens > m::kMaxDrafts ||
+                copies.ngram_min_match < 4 || copies.ngram_min_match > 64) {
+                throw std::invalid_argument("Mistral 5 --ngram-draft-tokens copies 1-7 drafts with a minimum match "
+                                            "of 4-64 tokens, without --lossless");
+            }
+        } else if (copies.ngram_draft_tokens_auto || copies.ngram_min_match != defaults.ngram_min_match) {
+            throw std::invalid_argument("Mistral 5 --ngram-min-match and --ngram-draft-tokens need a copy window of "
+                                        "1-7 drafts");
+        }
+        if (o.speculative.ngram_tree_nodes || o.speculative.ngram_batch_draft_tokens ||
+            o.speculative.ngram_archive_bytes) {
+            throw std::invalid_argument("Mistral 5 copies come from the request's own history, without trees or archive");
         }
         if (mtp) {
             auto& spec = o.speculative;
@@ -297,7 +325,8 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
         }
         publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
                            "Mistral 5 %s generation, shared KV pool, %s",
-                           mtp ? "chain MTP" : "plain",
+                           mtp && o.speculative.ngram_draft_tokens ? "chain MTP and history copies"
+                           : mtp ? "chain MTP" : o.speculative.ngram_draft_tokens ? "history copies" : "plain",
                            o.use_cuda_graph && !o.lossless ? "captured target decode" : "eager execution");
     }
     auto& cache = o.context_cache;
@@ -313,12 +342,11 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
         cache.host_capacity_bytes = 0;
     } else if (cache.hybrid.device_snapshot_slots.value_or(0) ||
                cache.hybrid.host_state_precision != HybridHostStatePrecision::Fp32 ||
-               cache.hybrid.tool_call_hold.value_or(std::chrono::milliseconds{0}).count() != 0) {
-        throw std::invalid_argument("Mistral 5 prefix reuse requires exact host state without device snapshot slots "
-                                    "or tool-call holds");
+               cache.hybrid.tool_call_hold.value_or(std::chrono::milliseconds{0}).count() < 0) {
+        throw std::invalid_argument("Mistral 5 prefix reuse requires exact host state without device snapshot slots");
     }
     cache.hybrid.device_snapshot_slots = 0;
-    cache.hybrid.tool_call_hold = std::chrono::milliseconds{0};
+    if (!cache.hybrid.tool_call_hold || !cache.enabled) { cache.hybrid.tool_call_hold = std::chrono::milliseconds{0}; }
     cache.host_growth_capacity_bytes.reset();
     // A later change of working directory must not redirect shutdown saves.
     for (auto* path : {&cache.hybrid.persistent_file, &cache.ssd_directory, &o.expert_state_path,
@@ -326,8 +354,16 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
         if (!path->empty()) { *path = std::filesystem::absolute(*path).lexically_normal(); }
     }
     if (scoring) { o.enable_vision = false; }
-    if (!mtp) { o.speculative = {}; }
-    o.fast_paths = target_screen || sampled || prompt_mma || prompt_experts || prompt_q8 || o.a8_activations ||
+    if (!mtp) {
+        SpeculativeOptions copies;
+        if (!scoring) {
+            copies.ngram_draft_tokens = o.speculative.ngram_draft_tokens;
+            copies.ngram_min_match = o.speculative.ngram_min_match;
+        }
+        o.speculative = std::move(copies);
+    }
+    o.fast_paths = target_screen || sampled || free_resume || prompt_mma || prompt_experts || prompt_q8 ||
+                   o.a8_activations ||
                    o.expert_a4_activations || o.expert_tail_skip != 0 || target_screen_registered(o);
     o.embedding_host = true;
     if (scoring || o.lossless) { o.use_cuda_graph = false; }
@@ -458,7 +494,8 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     const auto after = planned_free_after_weights(free, required);
     const auto graphs = o.use_cuda_graph ? static_cast<unsigned>(m::decode_graph_count(
         static_cast<int>(o.max_concurrency), o.speculative.backend == SpeculativeBackend::Mtp
-            ? static_cast<int>(o.speculative.draft_tokens) : 0, static_cast<int>(o.max_context))) : 0U;
+            ? static_cast<int>(o.speculative.draft_tokens) : 0,
+        static_cast<int>(o.speculative.ngram_draft_tokens), static_cast<int>(o.max_context))) : 0U;
     const auto graph_allowance = graphs * expert_offload::kGraphExecutableBytes;
     const auto fixed_room = after > headroom ? after - headroom : 0;
     const auto budget = fixed_room > graph_allowance ? fixed_room - graph_allowance : 0;
@@ -743,6 +780,15 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     if (plan.draft && !o.speculative.draft_min_p) {
         summary.fast_paths_applicable.emplace_back("sampled-mtp-drafts");
     }
+    if (o.context_cache.enabled && !o.lossless) { summary.fast_paths_applicable.emplace_back("free-cache-resume"); }
+    if (candidate(o, FastPath::FreeCacheResume)) {
+        // A turn resumed from decoded state differs from its own prompt.
+        summary.request_invariant = false;
+        summary.fast_paths.emplace_back("free-cache-resume");
+        summary.prefill_signature += "-free-cache-resume";
+        publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5 free-cache-resume candidate: replies and pauses resume from their decoded state");
+    }
     if (candidate(o, FastPath::SampledMtpDrafts)) {
         summary.request_invariant = false;
         summary.fast_paths.emplace_back("sampled-mtp-drafts");
@@ -800,6 +846,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     const bool reused = model != nullptr;
     const ShelfGiveBack<m::TextTrunk> give_back{shelf, shelf_key, model};
     StartupPhaseScope frontend_phase(o.startup_observer, StartupPhase::FrontendInitialize);
+    auto chat_template = read_chat_template(o);
     std::uint64_t tokenizer_bytes = 0;
     auto tokenizer = reused ? model->tokenizer : nullptr;
     if (!tokenizer) {
@@ -812,9 +859,13 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     }
     m::Frontend frontend({tokenizer}, {.max_context = o.max_context,
                                       .thinking_budget_message = o.thinking_budget_message,
+                                      .chat_template = std::move(chat_template),
                                       .grammar_cache_bytes = o.grammar_cache_bytes,
                                       .vision = plan.vision ? std::optional(plan.vision->config) : std::nullopt,
-                                      .vision_max_cells = o.vision_max_merged_tokens});
+                                      .vision_max_cells = o.vision_max_merged_tokens,
+                                      .media_cache_bytes = o.media_cache_bytes,
+                                      .media_live_bytes = o.media_live_bytes,
+                                      .media_preprocess_threads = o.media_preprocess_threads});
     frontend_phase.complete();
     auto& metadata = out.metadata;
     metadata = base_metadata(summary.model_name, tokenizer->vocab_size(), geometry.config.hidden,

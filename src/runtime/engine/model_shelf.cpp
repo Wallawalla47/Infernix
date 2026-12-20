@@ -7,7 +7,7 @@
 
 #include <cuda_runtime.h>
 
-#include "models/qwen3_5/frontend/digest.h"
+#include "models/digest.h"
 
 #include <algorithm>
 #include <filesystem>
@@ -64,7 +64,7 @@ void destroy_on(int device, std::unique_ptr<Model>& model) noexcept {
 } // namespace
 
 std::string text_sha256(std::string_view text) {
-    return models::qwen3_5::frontend::sha256_hex(models::qwen3_5::frontend::sha256(text));
+    return models::sha256_hex(models::sha256(text));
 }
 
 std::string content_sha256(const std::filesystem::path& path) {
@@ -72,7 +72,7 @@ std::string content_sha256(const std::filesystem::path& path) {
     if (!in) { return {}; }
     std::ostringstream text;
     text << in.rdbuf();
-    return models::qwen3_5::frontend::sha256_hex(models::qwen3_5::frontend::sha256(std::string_view(text.str())));
+    return models::sha256_hex(models::sha256(std::string_view(text.str())));
 }
 
 ModelKey model_key(models::Architecture architecture, const EngineOptions& options, const models::LoadOptions& load,

@@ -29,6 +29,10 @@ infernix_add_test(infernix_ssd_tier_test CPU
 
 # The block drafters' draft-length policy (--draft-tokens auto with DFlash or DFlash2): the calibrated
 # length, the expected tokens of a prefix and the calibration's updates.
+infernix_add_test(infernix_copy_policy_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_copy_policy.cpp"
+  LIBRARIES infernix_runtime_support)
+
 infernix_add_test(infernix_draft_length_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_draft_length.cpp"
   LIBRARIES infernix_runtime_support)

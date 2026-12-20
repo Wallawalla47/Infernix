@@ -47,26 +47,34 @@ struct FrontendOptions {
     std::uint32_t max_context = 2'048;
     // Thinking text injected before [/THINK] when a request reaches its thinking budget; empty injects [/THINK] alone.
     std::string thinking_budget_message;
+    // --chat-template: the Jinja source that replaces the native encoding (chat_template.h); empty: none.
+    std::string chat_template;
     // The constraint compiler's cache of compiled grammars (EngineOptions::grammar_cache_bytes).
     std::size_t grammar_cache_bytes = 0;
     // --vision: the tower's config (images accepted) and an image's budget of cells (--vision-max-merged, positive;
     // image.h's fit_image). The reference's own cap holds an image to 55 x 55 cells.
     std::optional<VisionConfig> vision;
     std::uint32_t vision_max_cells = 32768;
+    // The processed images kept for later requests, the bytes all requests and the cache may hold, and the threads
+    // that prepare them, 0 for the host's share (--media-cache-mib, --media-live-mib, --media-preprocess-threads).
+    std::size_t media_cache_bytes          = kDefaultMediaCacheBytes;
+    std::size_t media_live_bytes           = kDefaultMediaLiveBytes;
+    std::uint32_t media_preprocess_threads = 0;
 };
 
-// One image of a prompt: its tokens [first_token, first_token + tokens) and its processed pixels.
+// One image of a prompt: its tokens [first_token, first_token + tokens) and its processed pixels, which the media
+// cache and other requests may share.
 struct PromptImage {
     std::uint32_t first_token = 0;
     std::uint32_t tokens      = 0;
-    ProcessedImage image;
+    std::shared_ptr<const ProcessedImage> image;
     std::uint64_t cumulative_key = 0;
 };
 
 // The model setting of a request's thinking options (owner decision 2026-12-18): reasoning_effort minimal and low ->
 // low, medium and high -> high, xhigh and max -> max; unset -> high, the model's default. The same names are taken
 // from chat_template_kwargs (reasoning_effort, a string; the typed field wins), whose only other key is
-// enable_thinking. "none" and thinking off (enable_thinking false) throw std::invalid_argument: the model has no
+// enable_thinking (with --chat-template too). "none" and thinking off (enable_thinking false) throw std::invalid_argument: the model has no
 // reasoning-off mode, and the message names low, its fastest effort. With an opened answer (open_answer, /v1/decide,
 // whose empty [THINK] block is how its reasoning is off) they take the setting low.
 [[nodiscard]] Effort resolve_effort(const PromptOptions& options);
@@ -98,6 +106,10 @@ struct PreparedPromptData {
     std::vector<runtime::prefix_cache::TapExclusion> media_exclusions;
     [[nodiscard]] bool can_restore(std::uint32_t frontier) const noexcept;
     void include_draft_successors();
+    // The block extras of this prompt followed by generated tokens, as the
+    // prompt of a later turn that repeats them has (with drafts: after
+    // include_draft_successors).
+    [[nodiscard]] std::vector<std::uint64_t> ledger_extras(std::span<const TokenId> tokens, bool drafts) const;
     bool reusable = true; // false: neither reuses nor publishes cached state (prepare_tokens without identity)
     // The prompt ends inside an open [THINK] (a continued final message holding reasoning alone): the turn starts in
     // reasoning.
@@ -154,7 +166,7 @@ public:
     // render as system messages); it refuses one after an assistant turn, as the reference does.
     [[nodiscard]] ChatTemplateRoleSupport chat_template_role_support() const noexcept { return {}; }
     [[nodiscard]] VisionImageBudget vision_image_budget() const noexcept;
-    [[nodiscard]] MediaCacheSummary media_cache_summary() const noexcept { return {}; }
+    [[nodiscard]] MediaCacheSummary media_cache_summary() const;
     // Builds the constraint compiler's vocabulary index (the Engine runs it beside startup).
     void warm_constraints() const;
 

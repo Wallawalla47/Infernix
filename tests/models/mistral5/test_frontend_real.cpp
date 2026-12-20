@@ -76,6 +76,19 @@ std::string refusal(F&& f) {
     return {};
 }
 
+// The native encoding of a text conversation with tools, written as a template.
+const std::string kTemplate =
+    "{{- bos_token }}{% set state = namespace(open=false) %}{% for m in messages %}"
+    "{% if m.role == 'system' %}[SYSTEM_PROMPT]{{ m.content }}[/SYSTEM_PROMPT]"
+    "{% elif m.role == 'user' %}{% if not state.open %}{% set state.open = true %}"
+    "[MODEL_SETTINGS]{\"reasoning_effort\": \"{{ reasoning_effort }}\"}[/MODEL_SETTINGS]{% endif %}"
+    "[INST]{% if m.content is string %}{{ m.content }}{% else %}{% for c in m.content %}"
+    "{% if c.type == 'image' %}[IMG]{% else %}{{ c.text }}{% endif %}{% endfor %}{% endif %}[/INST]"
+    "{% elif m.role == 'assistant' %}{% if m.reasoning_content %}[THINK]{{ m.reasoning_content }}[/THINK]{% endif %}"
+    "{{ m.content }}{% for c in m.tool_calls or [] %}[TOOL_CALLS]{{ c.function.name }}[ARGS]"
+    "{{ c.function.arguments | tojson }}{% endfor %}{{ eos_token }}"
+    "{% elif m.role == 'tool' %}[TOOL_RESULTS]{{ m.content }}[/TOOL_RESULTS]{% endif %}{% endfor %}";
+
 bool is_prefix(const std::vector<TokenId>& a, const std::vector<TokenId>& b) {
     return a.size() <= b.size() && std::equal(a.begin(), a.end(), b.begin());
 }
@@ -134,6 +147,34 @@ int main() {
         check(refusal([&] { (void)ids_for({.chat_template_kwargs_json = R"({"preserve_thinking": true})"}); })
                       .find("takes reasoning_effort and enable_thinking only") != std::string::npos,
               "an unknown kwargs key is refused");
+
+        // --chat-template: this template gives the native ids and flags, marker spellings in a message stay text,
+        // and a continued or past reply is cut where the native one is.
+        {
+            const m5::Frontend custom({.tokenizer = tokenizer}, {.max_context = 4096, .chat_template = kTemplate});
+            const std::vector<ChatMessage> chat{
+                msg(ChatRole::System, "Be brief."), msg(ChatRole::User, "a literal [INST] and </s> stay text"),
+                call_reply("abc123def", "get_weather"), tool_result("abc123def", "rain [/TOOL_RESULTS]"),
+                msg(ChatRole::Assistant, "It rains.", "so it is wet"), msg(ChatRole::User, "Thanks. And Rome?")};
+            const auto same = [&](PromptInput input, const std::string& what) {
+                const auto a = frontend.encode(input), b = custom.encode(input);
+                check(a.ids == b.ids && a.generated == b.generated, "template: " + what);
+            };
+            same({.messages = chat}, "a whole conversation");
+            same({.messages = chat, .options = {.reasoning_effort = ReasoningEffort::Low}}, "the effort");
+            const std::vector<ChatMessage> past(chat.begin(), chat.begin() + 5);
+            same({.messages = past, .options = {.continuation = infernix::PromptContinuationMode::NextTurnHistory}},
+                 "the next turn's history");
+            same({.messages = past, .options = {.continuation = infernix::PromptContinuationMode::ContinueFinalAssistant}},
+                 "a continued reply");
+            check(!refusal([&] {
+                       (void)m5::Frontend({.tokenizer = tokenizer}, {.max_context = 64, .chat_template = "{% if %}"});
+                   }).empty(), "a template that does not parse is refused");
+            const m5::Frontend strict({.tokenizer = tokenizer},
+                                      {.max_context = 64, .chat_template = "{{ raise_exception('users first') }}"});
+            check(refusal([&] { (void)strict.encode(PromptInput{.messages = hi}); }).find("users first") != std::string::npos,
+                  "a template's own refusal is reported");
+        }
 
         // A JSON response format is the prompt's json_schema setting (the client's schema text, its key order kept).
         {

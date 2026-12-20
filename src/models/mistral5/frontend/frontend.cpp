@@ -1,5 +1,9 @@
 #include "models/mistral5/frontend/frontend.h"
 
+#include "models/mistral5/frontend/chat_template.h"
+
+#include "models/digest.h"
+#include "models/media_cache.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "text/grammar.h"
 #include "text/tokenizer.h"
@@ -8,8 +12,10 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <chrono>
+#include <cstring>
 #include <limits>
 #include <mutex>
 #include <stdexcept>
@@ -70,21 +76,51 @@ constexpr std::uint64_t mix64(std::uint64_t state, std::uint64_t value) noexcept
     return state ^ (state >> 31U);
 }
 
-// The prefix key `cumulative` extended by an image: its placement, its grid and the bits of every processed pixel,
-// which are all the model reads of it.
-std::uint64_t image_prefix_key(std::uint64_t cumulative, const PromptImage& image) {
-    std::uint64_t key = mix64(cumulative == 0 ? 0x6d69737472616c35ULL : cumulative, image.first_token);
-    key               = mix64(key, static_cast<std::uint32_t>(image.image.grid.rows));
-    key               = mix64(key, static_cast<std::uint32_t>(image.image.grid.cols));
-    const std::vector<float>& pixels = image.image.pixels;
-    std::size_t i                    = 0;
+// The bits of every processed pixel, which are all the model reads of an image.
+std::uint64_t pixel_key(const std::vector<float>& pixels) {
+    std::uint64_t key = pixels.size();
+    std::size_t i     = 0;
     for (; i + 2 <= pixels.size(); i += 2) {
         key = mix64(key, std::uint64_t{std::bit_cast<std::uint32_t>(pixels[i])} |
                              std::uint64_t{std::bit_cast<std::uint32_t>(pixels[i + 1])} << 32U);
     }
     if (i < pixels.size()) { key = mix64(key, std::bit_cast<std::uint32_t>(pixels[i])); }
-    return mix64(key, pixels.size());
+    return key;
 }
+
+// The prefix key `cumulative` extended by an image: its placement, its grid and its pixels.
+std::uint64_t image_prefix_key(std::uint64_t cumulative, const PromptImage& image) {
+    std::uint64_t key = mix64(cumulative == 0 ? 0x6d69737472616c35ULL : cumulative, image.first_token);
+    key               = mix64(key, static_cast<std::uint32_t>(image.image->grid.rows));
+    key               = mix64(key, static_cast<std::uint32_t>(image.image->grid.cols));
+    return mix64(key, image.image->pixel_key);
+}
+
+// The media cache's images (models/media_cache.h): an image's encoded bytes and the grid it is resized to decide its
+// pixels, whatever cap or budget chose that grid.
+struct ImageCacheTraits {
+    struct Key {
+        Sha256Digest digest{};
+        std::int32_t rows = 0, cols = 0;
+        [[nodiscard]] bool operator==(const Key&) const noexcept = default;
+    };
+    struct KeyHash {
+        [[nodiscard]] std::size_t operator()(const Key& key) const noexcept {
+            std::uint64_t head = 0;
+            std::memcpy(&head, key.digest.data(), sizeof(head));
+            return static_cast<std::size_t>(
+                mix64(head, std::uint64_t{static_cast<std::uint32_t>(key.rows)} << 32U | static_cast<std::uint32_t>(key.cols)));
+        }
+    };
+    using Media = std::shared_ptr<const ProcessedImage>;
+    [[nodiscard]] static std::size_t bytes(const Media& image) {
+        if (!image) { throw std::logic_error("a prepared image has no pixels"); }
+        return ProcessedImage::pixel_bytes(image->grid);
+    }
+    // An image's errors are its own: each request's size limits are judged on the geometry, before any build.
+    [[nodiscard]] static bool producer_error(const std::exception_ptr&) noexcept { return false; }
+};
+using ImageCache = MediaCache<ImageCacheTraits>;
 
 // A cancelled or expired request stops at the next stage boundary (as the other frontends).
 void check_control(const PreparationControl* control, std::string_view stage) {
@@ -141,6 +177,7 @@ Effort resolve_effort(const PromptOptions& options) {
 struct Frontend::Impl {
     std::shared_ptr<const text::Tokenizer> tokenizer;
     mistral5::ChatTokens tokens;
+    std::optional<ChatTemplate> tmpl; // --chat-template
     OutputMarkers markers;
     StopPolicy defaults;
     ModelSamplingDefaults sampling;
@@ -148,6 +185,7 @@ struct Frontend::Impl {
     std::uint32_t max_context = 0;
     std::optional<VisionConfig> vision; // images accepted
     std::uint32_t max_cells = 0;        // an image's budget of cells
+    std::shared_ptr<ImageCache> image_cache; // with vision
 
     // A prompt's images as the request holds them: each image part, in message and part order (ChatRequest::images),
     // and its grid.
@@ -162,12 +200,20 @@ struct Frontend::Impl {
         if (tokenizer == nullptr) { throw std::invalid_argument("mistral5 frontend: no tokenizer"); }
         if (max_context == 0) { throw std::invalid_argument("frontend max_context must be nonzero"); }
         tokens  = mistral5::ChatTokens::of(*tokenizer);
+        if (!options.chat_template.empty()) { tmpl.emplace(*tokenizer, tokens, options.chat_template); }
         if (vision) {
             if (max_cells == 0) { throw std::invalid_argument("mistral5 frontend: the image budget must be positive"); }
             if (vision->image_token != tokens.img || vision->image_break_token != tokens.img_break ||
                 vision->image_end_token != tokens.img_end) {
                 throw std::invalid_argument("mistral5 frontend: the vision config's image ids are not the tokenizer's");
             }
+            // The most one request's images take: a context full of cells. Requests prepare together only while
+            // their images fit the live bytes side by side, so none waits for bytes another preparing one holds.
+            const ImageGrid cell{.cols = 1, .rows = 1, .cell = static_cast<std::int32_t>(vision->patch * vision->merge)};
+            const std::uint64_t request = std::uint64_t{max_context} * ProcessedImage::pixel_bytes(cell);
+            image_cache = std::make_shared<ImageCache>(
+                options.media_cache_bytes, options.media_live_bytes, options.media_preprocess_threads,
+                static_cast<std::size_t>(std::min<std::uint64_t>(request, options.media_live_bytes)));
         }
         markers = {.think      = tokens.think,
                    .think_end  = tokens.think_end,
@@ -186,6 +232,101 @@ struct Frontend::Impl {
         }
         control.push_back(tokens.think_end);
         thinking_control = std::make_shared<const std::vector<TokenId>>(std::move(control));
+    }
+
+    // The prompt's images, built in parallel or taken from the cache, in prompt order.
+    [[nodiscard]] std::vector<PromptImage> prepare_images(const std::vector<ImageSpan>& spans, const Images& media,
+                                                          const PreparationControl& control,
+                                                          PromptPreparationStats& stats) const {
+        const auto start = Clock::now();
+        std::vector<ImageCacheTraits::Key> keys;
+        keys.reserve(spans.size());
+        std::uint64_t needed = 0;
+        for (const ImageSpan& span : spans) {
+            check_control(&control, "image preparation");
+            const ImageGrid& grid = media.grids[span.source];
+            ImageCacheTraits::Key key{.digest = sha256(media.media[span.source]->bytes,
+                                                       [&] { check_control(&control, "image preparation"); }),
+                                      .rows   = grid.rows,
+                                      .cols   = grid.cols};
+            // A repeated image is held once.
+            if (std::find(keys.begin(), keys.end(), key) == keys.end()) { needed += ProcessedImage::pixel_bytes(grid); }
+            keys.push_back(key);
+        }
+        if (needed > image_cache->live_capacity_bytes()) {
+            throw RequestError(RequestErrorKind::MediaBudgetExceeded,
+                               "the request's images take " + std::to_string(needed >> 20U) +
+                                   " MiB once processed, more than the server's limit of " +
+                                   std::to_string(image_cache->live_capacity_bytes() >> 20U) + " MiB (--media-live-mib)");
+        }
+        const MediaPreparationPermit permit = image_cache->acquire_request(control);
+        // The builds read this frame and the request's media: on every exit the ones this request started are stopped
+        // and waited for. Another request's are left alone.
+        std::atomic<bool> stop{false};
+        PreparationControl worker = control;
+        worker.cancellation =
+            CancellationView([&] { return stop.load(std::memory_order_relaxed) || control.cancellation.requested(); });
+        std::vector<ImageCache::Pending> pending;
+        pending.reserve(spans.size());
+        struct Owned {
+            const ImageCache& cache;
+            std::atomic<bool>& stop;
+            const std::vector<ImageCache::Pending>& pending;
+            ~Owned() {
+                stop.store(true, std::memory_order_relaxed);
+                for (const auto& item : pending) { cache.settle(item); }
+            }
+        } const owned{*image_cache, stop, pending};
+        const auto builder = [&](std::size_t index) -> ImageCache::Builder {
+            return [this, &worker, &item = *media.media[spans[index].source], &grid = media.grids[spans[index].source]] {
+                auto image = image_cache->allocate<ProcessedImage>(ProcessedImage::pixel_bytes(grid), worker,
+                                                                   [] { return std::make_unique<ProcessedImage>(); });
+                *image = process_image(item, *vision, max_cells, [&] { check_control(&worker, "image preparation"); });
+                if (!(image->grid == grid)) {
+                    throw std::logic_error("mistral5 frontend: an image's decoded grid differs from its probe's");
+                }
+                image->pixel_key = pixel_key(image->pixels);
+                return std::shared_ptr<const ProcessedImage>(std::move(image));
+            };
+        };
+        for (std::size_t i = 0; i < spans.size(); ++i) {
+            pending.push_back(image_cache->begin_prepare(keys[i], worker, builder(i)));
+        }
+        MediaCacheRequestStats cached;
+        std::vector<PromptImage> out;
+        out.reserve(spans.size());
+        for (std::size_t i = 0; i < spans.size(); ++i) {
+            std::shared_ptr<const ProcessedImage> image;
+            while (!image) {
+                try {
+                    image = image_cache->await(pending[i], control, cached);
+                } catch (const MediaFlightAbandoned&) { // the request it waited on gave up: build it here
+                    pending[i] = image_cache->begin_prepare(keys[i], worker, builder(i));
+                }
+            }
+            const ImageSpan& span = spans[i];
+            if (span.length != image->grid.tokens() ||
+                (!out.empty() && span.begin < out.back().first_token + out.back().tokens)) {
+                throw std::logic_error("mistral5 frontend: an image's span differs from its grid's");
+            }
+            const auto cells = static_cast<std::uint64_t>(image->grid.cells());
+            stats.media_bytes += media.media[span.source]->bytes.size();
+            stats.raw_patches += cells * vision->merge * vision->merge;
+            stats.vision_tokens += cells;
+            stats.patch_bytes += ProcessedImage::pixel_bytes(image->grid);
+            out.push_back({.first_token = static_cast<std::uint32_t>(span.begin),
+                           .tokens      = static_cast<std::uint32_t>(span.length),
+                           .image       = std::move(image)});
+        }
+        stats.media_items                   = out.size();
+        stats.media_cache_hits              = cached.hits;
+        stats.media_cache_misses            = cached.misses;
+        stats.media_singleflight_waits      = cached.singleflight_waits;
+        stats.built_patch_bytes             = cached.built_patch_bytes;
+        stats.reused_patch_bytes            = cached.reused_patch_bytes;
+        stats.media_preprocess_work_seconds = cached.build_seconds;
+        stats.media_preprocess_seconds      = std::chrono::duration<double>(Clock::now() - start).count();
+        return out;
     }
 
     // The request's ids and generated flags. Next-turn history (the Engine's idle prefill of a finished turn): the
@@ -250,7 +391,10 @@ struct Frontend::Impl {
         }
         Encoded out;
         out.effort = request.effort;
-        const std::vector<int> ids = encode_chat(*tokenizer, tokens, request, &out.generated, &out.images);
+        const std::vector<int> ids =
+            tmpl ? tmpl->encode(request, &out.generated, &out.images,
+                                [control] { check_control(control, "chat template"); })
+                 : encode_chat(*tokenizer, tokens, request, &out.generated, &out.images);
         out.ids.assign(ids.begin(), ids.end());
         if (history) {
             // The reply is the last assistant span: its end is the probe's opener.
@@ -410,7 +554,7 @@ PromptSummary PreparedPrompt::summary() const {
                       .opens_reasoning     = !data_->answer_opened,
                       .prompt_tokens       = static_cast<std::uint32_t>(data_->token_ids.size())};
     out.has_media = !data_->images.empty();
-    for (const PromptImage& image : data_->images) { out.media.push_back(image.image.source); }
+    for (const PromptImage& image : data_->images) { out.media.push_back(image.image->source); }
     return out;
 }
 
@@ -442,28 +586,7 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     if (encoded.ids.size() > impl_->max_context) { context_exceeded(encoded.ids.size(), impl_->max_context); }
     auto data = std::make_unique<PreparedPromptData>();
     if (!encoded.images.empty()) {
-        const auto media_start = Clock::now();
-        for (const ImageSpan& span : encoded.images) {
-            check_control(&control, "image preparation");
-            const OwnedMedia& item = *media.media[span.source];
-            PromptImage image{.first_token = static_cast<std::uint32_t>(span.begin),
-                              .tokens      = static_cast<std::uint32_t>(span.length),
-                              .image       = process_image(item, *impl_->vision, impl_->max_cells,
-                                                           [&] { check_control(&control, "image preparation"); })};
-            if (!(image.image.grid == media.grids[span.source]) || span.length != image.image.grid.tokens() ||
-                (!data->images.empty() && span.begin < data->images.back().first_token + data->images.back().tokens)) {
-                throw std::logic_error("mistral5 frontend: an image's decoded grid or span differs from its probe's");
-            }
-            const auto cells = static_cast<std::uint64_t>(image.image.grid.cells());
-            data->stats.media_bytes += item.bytes.size();
-            data->stats.raw_patches += cells * impl_->vision->merge * impl_->vision->merge;
-            data->stats.vision_tokens += cells;
-            data->stats.patch_bytes += image.image.pixels.size() * sizeof(float);
-            data->images.push_back(std::move(image));
-        }
-        data->stats.media_items                   = data->images.size();
-        data->stats.media_preprocess_seconds      = std::chrono::duration<double>(Clock::now() - media_start).count();
-        data->stats.media_preprocess_work_seconds = data->stats.media_preprocess_seconds;
+        data->images = impl_->prepare_images(encoded.images, media, control, data->stats);
     }
     data->tools         = impl_->tool_names(input.options);
     data->answer_opened = input.options.open_answer;
@@ -528,16 +651,24 @@ bool PreparedPromptData::can_restore(std::uint32_t frontier) const noexcept {
 void PreparedPromptData::include_draft_successors() {
     // Draft KV at t consumes the embedding at t+1. At a page
     // boundary this can be the first projected cell of a new image.
-    block_extras.resize(token_ids.size() / runtime::prefix_cache::kBlockTokens);
-    std::size_t image = 0;
-    for (std::size_t block = 0; block < block_extras.size(); ++block) {
-        const auto next = (block + 1) * runtime::prefix_cache::kBlockTokens;
-        if (next == token_ids.size()) { break; }
-        while (image < images.size() && images[image].first_token <= next) { ++image; }
-        const auto successor = static_cast<std::uint64_t>(token_ids[next]) + 1;
-        block_extras[block] = image ? mix64(images[image - 1].cumulative_key, successor) : successor;
-    }
+    block_extras = ledger_extras(token_ids, true);
     block_hashes = runtime::prefix_cache::block_lookup_hashes(token_ids, block_extras);
+}
+
+std::vector<std::uint64_t> PreparedPromptData::ledger_extras(std::span<const TokenId> tokens, bool drafts) const {
+    constexpr std::size_t kBlock = runtime::prefix_cache::kBlockTokens;
+    if (!drafts && images.empty()) { return {}; }
+    std::vector<std::uint64_t> extras(tokens.size() / kBlock);
+    std::size_t image = 0;
+    for (std::size_t block = 0; block < extras.size(); ++block) {
+        const auto next = (block + 1) * kBlock;
+        if (drafts && next == tokens.size()) { break; }
+        while (image < images.size() && images[image].first_token < next + drafts) { ++image; }
+        const std::uint64_t pixels = image ? images[image - 1].cumulative_key : 0;
+        const std::uint64_t successor = drafts ? static_cast<std::uint64_t>(tokens[next]) + 1 : 0;
+        extras[block] = !drafts ? pixels : image ? mix64(pixels, successor) : successor;
+    }
+    return extras;
 }
 
 std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl& control) const {
@@ -652,6 +783,10 @@ VisionImageBudget Frontend::vision_image_budget() const noexcept {
             .token_edge    = static_cast<std::uint32_t>(cell),
             .min_pixels    = cell * cell,
             .max_pixels    = cells * cell * cell};
+}
+
+MediaCacheSummary Frontend::media_cache_summary() const {
+    return impl_->image_cache ? models::media_cache_summary(impl_->image_cache->stats()) : MediaCacheSummary{};
 }
 
 void Frontend::warm_constraints() const { (void)impl_->grammars(); }

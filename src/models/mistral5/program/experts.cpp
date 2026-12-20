@@ -242,7 +242,7 @@ void Program::start_expert_history(const EngineOptions& o, std::string identity,
         const eo::RouteTraceSetup setup{
             .layers = shape.layers, .experts = shape.experts, .top_k = shape.top_k, .frames = cache_->frames(),
             .max_columns = static_cast<unsigned>(plan_.columns()), .lanes = static_cast<unsigned>(plan_.lanes),
-            .max_width = static_cast<unsigned>(1 + plan_.drafts), .mtp_draft_tokens = static_cast<unsigned>(plan_.drafts),
+            .max_width = static_cast<unsigned>(1 + plan_.window()), .mtp_draft_tokens = static_cast<unsigned>(plan_.drafts),
             .prefill_chunk = static_cast<unsigned>(plan_.chunk)};
         trace_ = std::make_unique<eo::RouteTrace>(o.route_trace_path, setup);
     }

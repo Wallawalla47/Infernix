@@ -61,6 +61,13 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
             throw std::invalid_argument("invalid Mistral 5 chain layout");
         }
     }
+    if (plan.generation && options.speculative.ngram_draft_tokens) {
+        plan.copies = static_cast<int>(options.speculative.ngram_draft_tokens);
+        plan.copy_match = options.speculative.ngram_min_match;
+        if (plan.copies > kMaxDrafts || plan.lanes < 1 || plan.lanes > kMaxLanes || trunk.lossless) {
+            throw std::invalid_argument("invalid Mistral 5 copy layout");
+        }
+    }
     const int columns = plan.columns();
     plan.state = plan_state(trunk.config, {plan.lanes, plan.lanes, physical_pages,
                                            plan.drafts ? physical_pages : 0, options.kv_cache,
@@ -75,11 +82,12 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
                           : fast(FastPath::Mxfp4Bf16Prompt) ? PromptExperts::Bf16
                                                             : PromptExperts::A16;
     plan.bf16_prompt_mma = fast(FastPath::Bf16PromptMma);
+    plan.free_resume = fast(FastPath::FreeCacheResume);
     plan.q8_dual_int8 = fast(FastPath::Q8DualInt8);
     const auto record = ops::offloaded_moe::mxfp4_record_bytes(ops::offloaded_moe::kMistral5Shape);
     plan.resident_columns = columns;
     if (loans.prompt) {
-        plan.resident_columns = std::min(columns, std::max(kResidentPromptColumns, plan.lanes * (plan.drafts + 1)));
+        plan.resident_columns = std::min(columns, std::max(kResidentPromptColumns, plan.decode_columns()));
     }
     const int resident = plan.resident_columns;
     auto scratch = trunk_workspace_bytes(trunk, resident, plan.context, options.kv_cache, plan.prompt_experts,
@@ -101,7 +109,7 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         // The A16 workspace of a narrow call can exceed the prompt
         // layout. Include every verification column and a replay of
         // generated tokens (Program::advance_replay).
-        const int exact = std::max(plan.lanes * (plan.drafts + 1), std::min(columns, kResidentPromptColumns));
+        const int exact = std::max(plan.decode_columns(), std::min(columns, kResidentPromptColumns));
         const auto decode = trunk_workspace_bytes(trunk, exact, plan.context, options.kv_cache);
         scratch.experts = std::max(scratch.experts, decode.experts);
     }
@@ -138,18 +146,18 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         plan.rows = b.add_tensor(DType::I32, {lanes}, 256, "execution rows");
         plan.slots = b.add_tensor(DType::I32, {lanes}, 256, "state slots");
         // A verification call also carries a step-major draft map.
-        const auto mapped = std::max(columns, lanes * (2 * plan.drafts + 1));
+        const auto mapped = std::max({columns, lanes * (2 * plan.drafts + 1), 2 * plan.copies + 1});
         plan.locations = b.add_tensor(DType::I32, {mapped}, 256, "positions");
         plan.append = b.add_tensor(DType::I32, {mapped}, 256, "append slots");
-        const auto outputs = lanes * (plan.drafts + 1);
+        const auto outputs = plan.decode_columns();
         plan.logits = b.add_tensor(DType::FP32, {vocab, outputs}, 256, "logits");
-        const int draws = std::max(lanes, plan.drafts + 1);
+        const int draws = std::max(lanes, plan.window() + 1);
         plan.configs = b.add_tensor(DType::U8, {static_cast<int>(sizeof(ops::SamplingConfig)), draws}, 256, "draws");
         plan.sampled = b.add_tensor(DType::I32, {outputs}, 256, "sampled tokens");
         plan.counts = b.add_tensor(DType::I32, {vocab, lanes}, 256, "generated token counts");
-        plan.masks = b.add_tensor(DType::I32, {(vocab + 31) / 32, lanes}, 256, "legal tokens");
+        plan.masks = b.add_tensor(DType::I32, {(vocab + 31) / 32, outputs}, 256, "legal tokens");
         plan.nonfinite = b.add_tensor(DType::I32, {lanes}, 256, "non-finite flags");
-        if (plan.drafts && plan.state.flag_bytes) {
+        if (plan.window() && plan.state.flag_bytes) {
             plan.packed_failures = b.add_tensor(DType::I32, {outputs}, 256, "verification KV failures");
         }
         if (plan.dynamic_ablation) {
@@ -197,13 +205,15 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
             plan.carry = b.add_tensor(DType::BF16, {kWidth, lanes}, 256, "last verified trunk hidden");
             plan.previous = b.add_tensor(DType::BF16, {kWidth, resident}, 256, "history predecessor rows");
             plan.draft_hidden = b.add_tensor(DType::BF16, {kWidth, 2 * lanes}, 256, "proposal features");
+        }
+        if (const int window = plan.window()) {
             plan.winners = b.add_tensor(DType::I32, {outputs}, 256, "target tokens");
             plan.acceptance = b.add_tensor(DType::I32, {5 * lanes}, 256, "extent, length, anchor, licensed, accepted");
             plan.counts_copy = b.add_tensor(DType::I32, {vocab, lanes}, 256, "provisional token counts");
             const auto gdp = static_cast<int>(trunk.config.blocks_of(Mixer::Gdp));
-            plan.replay = plan_gdn_replay_records(b, {gdp, lanes, plan.drafts + 1, 16896, 24, 24, 128, 64, 3});
+            plan.replay = plan_gdn_replay_records(b, {gdp, lanes, window + 1, 16896, 24, 24, 128, 64, 3});
             sample = std::max(sample, ops::speculative_accept_greedy_drafts_workspace_capacity_bytes(
-                vocab, 1, plan.drafts, 1, lanes));
+                vocab, 1, window, 1, lanes));
         }
         plan.sample = b.add(sample, 256, "sampler");
         plan.bytes = b.finish(256);
@@ -248,9 +258,9 @@ Program::Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& devi
     }
     const auto zero = plan_.positions.bind(backing_).slice(0, 0, 1);
     state_ = plan_.state.bind(backing_, zero, flags);
-    if (plan_.drafts) {
+    if (plan_.window()) {
         records_ = GdnReplayRecords(backing_, plan_.replay);
-        for (int k = 1; k <= plan_.drafts; ++k) {
+        for (int k = 1; k <= plan_.window(); ++k) {
             folds_.emplace_back(records_.narrowed(k + 1, plan_.lanes), state_.all_layers);
         }
     }
@@ -258,6 +268,13 @@ Program::Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& devi
         pool_.emplace(backing_, plan_.state.page_bundle());
         lanes_.resize(plan_.lanes);
         masks_.resize(plan_.masks.region.bytes / 4);
+        if (plan_.copies) {
+            // Each index holds a whole context, up to 2^20 tokens.
+            const auto tokens = std::min(std::size_t{1} << 20, std::bit_ceil(static_cast<std::size_t>(plan_.context) + 64));
+            for (int i = 0; i < plan_.lanes; ++i) {
+                proposers_.push_back(std::make_unique<runtime::speculative::NgramProposer>(tokens, tokens / 2));
+            }
+        }
     }
     sources_.resize(trunk.config.ffns_of(Ffn::Moe));
     for (auto& src : sources_) {
@@ -289,7 +306,7 @@ MemorySummary Program::memory_summary() const {
         const auto& handoff = plan_.image_cells.region;
         std::size_t active = 0;
         for (const auto& l : lanes_) {
-            if (l.active && l.projected) { active += l.projected->image.grid.cells() * kWidth * 2; }
+            if (l.active && l.projected) { active += l.projected->image->grid.cells() * kWidth * 2; }
         }
         m.vision_workspace = VisionWorkspaceMemorySummary{
             .aggregate_prompt_tokens = static_cast<std::uint32_t>(plan_.context),
