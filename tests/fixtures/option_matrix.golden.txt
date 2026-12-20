@@ -242,21 +242,21 @@ qwen35-moe-offloaded	--spec dflash2 --draft-tokens 8 --draft-model drafter.infer
 flash-next	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	ok
 qwen4-moe	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	ok
 inkling2	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	refused: Inkling 2: Inkling 2's drafters draft 1-7 tokens a round
-mistral5	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	refused: Mistral 5 requires plain or bundled MTP generation
+mistral5	--spec dflash2 --draft-tokens 8 --draft-model drafter.infernix	refused: Mistral 5 drafts with its bundled MTP or DFlash2 drafter (--spec mtp or dflash2)
 qwen35-dense	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8	ok
 qwen35-moe	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8	ok
 qwen35-moe-offloaded	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8	ok
 flash-next	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8	ok
 qwen4-moe	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8	ok
 inkling2	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8	refused: Inkling 2: --spec dflash2 needs the drafter's companion (--draft-model FILE)
-mistral5	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8	refused: Mistral 5 requires plain or bundled MTP generation
+mistral5	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8	refused: Mistral 5 --draft-tree-nodes is 4-32 with --spec mtp
 qwen35-dense	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	ok
 qwen35-moe	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	ok
 qwen35-moe-offloaded	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	ok
 flash-next	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	ok
 qwen4-moe	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	ok
 inkling2	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	refused: Inkling 2: --spec dflash2 needs the drafter's companion (--draft-model FILE)
-mistral5	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	refused: Mistral 5 requires plain or bundled MTP generation
+mistral5	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	refused: Mistral 5 --draft-tree-nodes is 4-32 with --spec mtp
 qwen35-dense	--spec mtp --draft-tokens 4 --spec-min-p 0.1	ok
 qwen35-moe	--spec mtp --draft-tokens 4 --spec-min-p 0.1	ok
 qwen35-moe-offloaded	--spec mtp --draft-tokens 4 --spec-min-p 0.1	ok
@@ -270,7 +270,7 @@ qwen35-moe-offloaded	--spec dflash2 --draft-tokens 8 --spec-min-p 0.1	refused: -
 flash-next	--spec dflash2 --draft-tokens 8 --spec-min-p 0.1	ok
 qwen4-moe	--spec dflash2 --draft-tokens 8 --spec-min-p 0.1	ok
 inkling2	--spec dflash2 --draft-tokens 8 --spec-min-p 0.1	refused: Inkling 2: --spec-min-p tunes the Qwen families' rounds; Inkling 2's drafters draft --draft-tokens
-mistral5	--spec dflash2 --draft-tokens 8 --spec-min-p 0.1	refused: Mistral 5 requires plain or bundled MTP generation
+mistral5	--spec dflash2 --draft-tokens 8 --spec-min-p 0.1	refused: Mistral 5 --spec-min-p requires --spec mtp
 qwen35-dense	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
 qwen35-moe	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
 qwen35-moe-offloaded	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
