@@ -12332,6 +12332,41 @@ Tests taken from bugs other engines found on related Ops:
   - **Open.** DFlash2's context update as a graph, its acceptance past 16K of
     context, and the offloaded Qwen3.5's real test, whose artifact is on no
     local drive. The Linux kernel lists lack Nano's kernels.
+- **Studied (2026-12-20, Claude)** — whether DFlash2 can pass MTP on this
+  model. It cannot with the published drafters. The owner decided that
+  the published artifact carries DFlash2 only if it is faster than MTP, so
+  it stays out. [The figures](dflash.md#mistral-5-nano) are in the guide.
+  - **The port is sound.** The reference drafter in BF16 hits the same
+    positions on the same prompts as the engine.
+  - **Bounds.** Perfect knowledge of every round's best length gives
+    358 tok/s, and 411 with a free block, against 344.9 for MTP and 277.9
+    measured. Trees add 0.7 % at our costs.
+  - **TensorFold's speedup** comes from cheap extra columns on a machine
+    that holds every expert in memory, and from a slower MTP. Its acceptance
+    is like ours. With its column costs in proportion DFlash2 would still
+    reach only 335.5 tok/s here.
+  - **Other drafters.** Of 3,516 repositories searched on Hugging Face only
+    TensorFold's and DominicVonk's hold a trained DFlash2 for Nano. The
+    others found are 4-bit copies of the first.
+  - **A retrained MTP** (`abliter8-ai`, published as 74.75 % against
+    69.76 % accepted on its own quantized target) gave 1,852 rounds against
+    1,848 over five prompts here. Not adopted.
+- **Built (2026-12-20, Claude)** — sampled requests draft with the noise of
+  the target's draws at half their temperature, with both drafters
+  (`speculative_couple_sparse_drafts`). Windows RTX 5090, served weights, INT8
+  KV, 8K context, `--spec auto`, temperature 1, min_p 0.005, one request, 384
+  tokens or the model's end.
+  - **MTP.** Three prompts and eight seeds each, A B B A against the build
+    before it: decode time -0.9 %. Five of six pairs were faster (+0.2 to
+    +1.9 %), one slower (-0.5 %). All 24 replies are identical.
+  - **Greedy cost.** One prompt, four pairs over two runs: 0.2 to 0.7 % slower
+    each time, cause not found. Captured stages with one candidate for
+    greedy requests did not recover it and cost five expert frames, so they
+    were removed.
+  - **DFlash2.** Half against full temperature, two prompts: 924 rounds
+    against 964 (-4.1 %).
+  - **Checks.** The Op against an FP64 oracle and plain sampling, the MTP chain
+    (indexed head) and DFlash2 chain real tests.
 
 ## 17. Milestones and schedule
 
