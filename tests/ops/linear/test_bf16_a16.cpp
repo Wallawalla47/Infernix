@@ -188,8 +188,9 @@ int run_bf16_linear_case(DeviceWeight& weight, std::int32_t tokens, bool replay 
     return failures;
 }
 
-int run_selector_linear() {
-    constexpr int n = 256, k = 5120, max_t = 2048;
+// The candidate selectors' hidden projections: Qwen3.8-27B's [256, 5120] and Muse Glimmer 1.5's [256, 6656].
+int run_selector_linear(int k) {
+    constexpr int n = 256, max_t = 2048;
     DeviceWeight weight(make_patterned(n, k, 419U));
     const auto bits       = make_activation_bits(k, max_t);
     const auto activation = materialize(bits);
@@ -521,7 +522,7 @@ int run_bf16_linear() {
             failures += run_bf16_linear_case(*weight, tokens, true);
         }
     }
-    failures += run_selector_linear();
+    for (const int k : {5120, 6656}) { failures += run_selector_linear(k); }
     failures += run_vision_bf16_linear();
     failures += run_general_bf16_linear();
     failures += run_dspine_bridge();

@@ -21,6 +21,9 @@ Architecture resolve_architecture(std::string_view architecture, std::string_vie
     if (architecture == "Inkling2LoopForCausalLM" && model_type == "inkling2_loop_text") {
         return Architecture::Inkling2Loop;
     }
+    if (architecture == "MuseGlimmerForConditionalGeneration" && model_type == "muse_glimmer_text") {
+        return Architecture::MuseGlimmer;
+    }
     throw std::invalid_argument("unsupported architecture/config pair " +
                                 std::string(architecture) + "/" + std::string(model_type));
 }
@@ -33,6 +36,8 @@ std::string_view architecture_name(Architecture architecture) noexcept {
         return "Qwen3_5MoeForCausalLM";
     case Architecture::Qwen4:
         return "Qwen4ExpForCausalLM";
+    case Architecture::MuseGlimmer:
+        return "MuseGlimmerForConditionalGeneration";
     case Architecture::Inkling2Loop:
         return "Inkling2LoopForCausalLM";
     }

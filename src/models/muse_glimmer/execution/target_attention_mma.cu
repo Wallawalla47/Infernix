@@ -1,0 +1,964 @@
+// Muse Glimmer 1.5's target attention (target_attention_mma.h).
+//
+// A CTA serves the 64 query rows of an absolute block of four positions and one KV head: warp w the 16 heads of position
+// 4 block + w, the m16 rows of its MMAs. All four warps read the same 64-key K and V tiles, staged by all 128 threads
+// whether or not their own position is in the call, so a one-column call keeps the load width. A narrow call cuts its
+// blocks' segments across CTAs, which publish each segment's partial sums; a second launch folds them in position order
+// (combine_kernel). A wide call's CTAs run every segment of their block and fold them in registers, with
+// the same arithmetic. Two CTAs fit an SM: where a wide call's blocks leave much of their last round empty, as 4 CTAs of the
+// 1,024 of 2,048 rows on 170 SMs or the 32 of a 64-row one do, those blocks run cut like a narrow call's (cut_blocks).
+
+#include "models/muse_glimmer/execution/target_attention_mma.h"
+
+#include "core/device.h"
+#include "core/pdl.cuh"
+#include "models/muse_glimmer/geometry.h"
+#include "ops/common/bytes.cuh"
+#include "ops/common/math.cuh"
+#include "ops/common/memory.cuh"
+#include "ops/common/mma.cuh"
+#include "ops/common/warp.cuh"
+#include "ops/inkling2/kv_codec.cuh"
+
+#include <cuda_bf16.h>
+#include <cuda_fp16.h>
+#include <math_constants.h>
+
+#include <algorithm>
+#include <stdexcept>
+#include <type_traits>
+
+namespace infernix::models::muse_glimmer {
+namespace {
+
+using namespace infernix::ops;
+using ops::inkling2::KvCodec;
+using ops::inkling2::detail::KvForm;
+
+constexpr int kD            = static_cast<int>(kTargetHeadDim);
+constexpr int kHeads        = static_cast<int>(kTargetQueryHeads);
+constexpr int kKvHeads      = static_cast<int>(kTargetKvHeads);
+constexpr int kGroup        = kHeads / kKvHeads;
+constexpr int kWindow       = static_cast<int>(kTargetWindow);
+constexpr int kBlockTokens  = 4;
+constexpr int kRows         = kBlockTokens * kGroup; // query rows of a CTA
+constexpr int kUnit         = 64;                    // keys of a tile
+constexpr int kWarps        = kBlockTokens;
+constexpr int kThreads      = kWarps * 32;
+constexpr int kVecs         = kD / 8;                // 16-byte vectors of a 128-value row
+constexpr int kScaleGroup   = 64;                    // values of an INT8-G64 scale
+constexpr int kWindowSegmentUnits = 2;
+constexpr int kMaxSegments  = 64;
+constexpr int kSplitRows    = 16;                    // the widest call whose segments may run across CTAs
+constexpr int kMaxLanes     = 8;
+constexpr int kStatFloats   = 4;                     // maximum, sum, two unused
+constexpr int kRecordFloats = kStatFloats + kD;
+constexpr int kSharedBytes  = (kRows + 2 * kUnit) * kD * 2;
+constexpr float kScaleLog2  = 0.08838834764831845F * 1.4426950408889634F; // log2(e) / sqrt(128)
+static_assert(kGroup == 16 && kD == 128 && kWindow % kUnit == 0 && kWindow == 2048);
+
+// The units of a row's segments: a power of two, from the count of units the row's position reaches.
+__host__ __device__ constexpr int segment_units(bool window, int position) {
+    int units = kWindowSegmentUnits;
+    if (!window) {
+        while ((position / kUnit + units) / units > 64) { units *= 2; }
+    }
+    return units;
+}
+
+struct Segments {
+    int units; // a segment's
+    int first; // absolute segment index
+    int count;
+};
+
+// The segments read by a block's positions [p_min, p_max]. Both lie in one unit, so they share the segment length.
+__host__ __device__ constexpr Segments block_segments(bool window, int p_min, int p_max) {
+    const int units = segment_units(window, p_max);
+    const int low   = window ? (p_min + 1 > kWindow ? p_min + 1 - kWindow : 0) : 0;
+    const int first = low / kUnit / units;
+    return {units, first, p_max / kUnit / units - first + 1};
+}
+
+struct Args {
+    const __nv_bfloat16* q;
+    __nv_bfloat16* out;
+    const __nv_bfloat16* history_k; // or a codec's codes, with its side records as the scales
+    const __half* history_v;
+    const __half* history_ks;
+    const __half* history_vs;
+    const __nv_bfloat16* trial_k;
+    const __half* trial_v;
+    const __nv_bfloat16* gate;
+    int gate_stride;
+    const int* position; // [batch]
+    const int* lanes;    // [batch], or null
+    const int* tables;   // [lane][pages_per_lane], or null
+    float* partials;     // [batch * rows][kHeads][kMaxSegments][kRecordFloats]
+    int pages_per_lane;
+    int ring_slots;
+    int lane_rows;
+    int blocks;          // a lane's
+    int rows;            // a lane's
+    int splits;
+    int record_row;      // the call's row of the first record of `partials`
+    bool window;
+    bool ring;
+};
+
+// Row-major [.][128] shared tiles with the banks swizzled by row, for conflict-free ldmatrix.
+__device__ __forceinline__ int swizzle(int row, int col) { return (((col >> 3) ^ (row & 7)) << 3) | (col & 7); }
+__device__ __forceinline__ unsigned swizzle_address(unsigned base, unsigned column, unsigned matrix, unsigned row) {
+    return base + ((column | matrix) ^ row);
+}
+
+// The first history row of a lane's 64-key unit.
+__device__ __forceinline__ std::int64_t unit_row(const Args& a, int lane, int unit) {
+    if (a.tables != nullptr) { return static_cast<std::int64_t>(a.tables[lane * a.pages_per_lane + unit]) * kUnit; }
+    return a.ring ? static_cast<std::int64_t>(lane) * a.lane_rows + unit * kUnit % a.ring_slots
+                  : static_cast<std::int64_t>(unit) * kUnit;
+}
+
+// Keys [k0, k0 + 64) of one KV head: committed rows from the history, whose row `history_row` holds key k0, the call's own
+// from the trial, zero outside [low, high], which no row of the CTA reads.
+template <class Element>
+__device__ __forceinline__ void stage_unit(Element* tile, const Element* history, std::int64_t history_row,
+                                           const Element* trial, int call_first, int kv, int k0, int low, int high,
+                                           int tid) {
+#pragma unroll
+    for (int chunk = tid; chunk < kUnit * kVecs; chunk += kThreads) {
+        const int key = chunk / kVecs, d = (chunk % kVecs) * 8;
+        const int position = k0 + key;
+        Element* target    = tile + key * kD + swizzle(key, d);
+        if (position < low || position > high) {
+            store_vec(target, make_int4(0, 0, 0, 0));
+            continue;
+        }
+        const bool own         = trial != nullptr && position >= call_first;
+        const std::int64_t row = own ? position - call_first : history_row + key;
+        const Element* plane   = own ? trial : history;
+        cp_async<16, Cache::cg>(target, plane + row * (kKvHeads * kD) + kv * kD + d);
+    }
+}
+
+// The same from an INT8-G64 history, in two steps. The codes, then the scales, wait in the tile's own memory; expand_unit
+// puts their values in its place, with a barrier before its first store. Afterwards the tile needs another.
+__device__ __forceinline__ void stage_codes(void* tile, const void* history, const __half* scales, std::int64_t history_row, int kv,
+                                            int k0, int low, int high, int tid) {
+    auto* codes = static_cast<std::int8_t*>(tile);
+#pragma unroll
+    for (int chunk = tid; chunk < kUnit * kD / 16; chunk += kThreads) {
+        const int key = chunk / (kD / 16), d = chunk % (kD / 16) * 16;
+        if (k0 + key < low || k0 + key > high) { continue; }
+        cp_async<16, Cache::cg>(codes + key * kD + d,
+                                static_cast<const std::int8_t*>(history) + (history_row + key) * (kKvHeads * kD) + kv * kD + d);
+    }
+    if (tid < kUnit && k0 + tid >= low && k0 + tid <= high) {
+        constexpr int kGroups = kD / kScaleGroup;
+        cp_async<4, Cache::ca>(reinterpret_cast<__half*>(codes + kUnit * kD) + tid * kGroups,
+                               scales + (history_row + tid) * (kKvHeads * kGroups) + kv * kGroups);
+    }
+}
+template <class Element>
+__device__ __forceinline__ void expand_unit(Element* tile, int k0, int low, int high, int tid) {
+    constexpr int kShare = kUnit * kVecs / kThreads, kGroups = kD / kScaleGroup;
+    const auto* codes  = reinterpret_cast<const std::int8_t*>(tile);
+    const auto* scales = reinterpret_cast<const __half*>(codes + kUnit * kD);
+    int2 raw[kShare];
+    float scale[kShare];
+#pragma unroll
+    for (int i = 0; i < kShare; ++i) {
+        const int chunk = tid + i * kThreads, key = chunk / kVecs, d = chunk % kVecs * 8;
+        const bool read = k0 + key >= low && k0 + key <= high;
+        raw[i]          = read ? *reinterpret_cast<const int2*>(codes + key * kD + d) : make_int2(0, 0);
+        scale[i]        = read ? __half2float(scales[key * kGroups + d / kScaleGroup]) : 0.F;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < kShare; ++i) {
+        const int chunk = tid + i * kThreads, key = chunk / kVecs, d = chunk % kVecs * 8;
+        unsigned pair[4];
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const float low_value  = static_cast<float>(signed_byte_of(raw[i], 2 * j)) * scale[i];
+            const float high_value = static_cast<float>(signed_byte_of(raw[i], 2 * j + 1)) * scale[i];
+            if constexpr (std::is_same_v<Element, __half>) {
+                pair[j] = pack_f16x2(low_value, high_value);
+            } else {
+                pair[j] = pack_bf16x2(low_value, high_value);
+            }
+        }
+        store_vec(tile + key * kD + swizzle(key, d), make_int4(static_cast<int>(pair[0]), static_cast<int>(pair[1]),
+                                                               static_cast<int>(pair[2]), static_cast<int>(pair[3])));
+    }
+}
+
+// The same codes as the integer MMAs read them: [.][128] bytes with the 16-byte banks swizzled by row, the scales behind them; zero
+// outside [low, high].
+__device__ __forceinline__ const __half* code_scales(const void* tile) {
+    return reinterpret_cast<const __half*>(static_cast<const std::int8_t*>(tile) + kUnit * kD);
+}
+__device__ __forceinline__ void stage_integers(void* tile, const void* history, const __half* scales, std::int64_t history_row, int kv,
+                                               int k0, int low, int high, int tid) {
+    constexpr int kGroups = kD / kScaleGroup;
+    auto* codes           = static_cast<std::int8_t*>(tile);
+#pragma unroll
+    for (int chunk = tid; chunk < kUnit * kD / 16; chunk += kThreads) {
+        const int key = chunk / (kD / 16), bank = chunk % (kD / 16);
+        std::int8_t* target = codes + key * kD + (bank ^ (key & 7)) * 16;
+        if (k0 + key < low || k0 + key > high) {
+            store_vec(target, make_int4(0, 0, 0, 0));
+        } else {
+            cp_async<16, Cache::cg>(target, static_cast<const std::int8_t*>(history) + (history_row + key) * (kKvHeads * kD) + kv * kD + bank * 16);
+        }
+    }
+    if (tid < kUnit) {
+        __half* target = reinterpret_cast<__half*>(codes + kUnit * kD) + tid * kGroups;
+        if (k0 + tid < low || k0 + tid > high) {
+            *reinterpret_cast<std::uint32_t*>(target) = 0;
+        } else {
+            cp_async<4, Cache::ca>(target, scales + (history_row + tid) * (kKvHeads * kGroups) + kv * kGroups);
+        }
+    }
+}
+
+// The same of any other codec, as stage_codes and expand_unit: a row's codes and side records wait in the tile's own memory, every byte
+// of the unit's records with them (both heads').
+template <KvForm Form>
+__device__ __forceinline__ void stage_coded(void* tile, const void* codes, const void* side, std::int64_t history_row, int kv, int k0, int low,
+                                            int high, int tid) {
+    constexpr int kCode = ops::inkling2::detail::code_bytes(Form), kSide = ops::inkling2::detail::side_bytes(Form);
+    static_assert(kCode % 16 == 0 && kUnit * kKvHeads * kSide % 16 == 0 && kCode + kKvHeads * kSide <= 2 * kD);
+    auto* to = static_cast<std::uint8_t*>(tile);
+#pragma unroll
+    for (int chunk = tid; chunk < kUnit * kCode / 16; chunk += kThreads) {
+        const int key = chunk / (kCode / 16), at = chunk % (kCode / 16) * 16;
+        if (k0 + key < low || k0 + key > high) { continue; }
+        cp_async<16, Cache::cg>(to + key * kCode + at, static_cast<const std::uint8_t*>(codes) + ((history_row + key) * kKvHeads + kv) * kCode + at);
+    }
+#pragma unroll
+    for (int chunk = tid; chunk < kUnit * kKvHeads * kSide / 16; chunk += kThreads) {
+        cp_async<16, Cache::ca>(to + kUnit * kCode + chunk * 16, static_cast<const std::uint8_t*>(side) + history_row * kKvHeads * kSide + chunk * 16);
+    }
+}
+template <KvForm Form, class Element>
+__device__ __forceinline__ void expand_coded(Element* tile, int kv, int k0, int low, int high, int tid) {
+    namespace codec        = ops::inkling2::detail;
+    constexpr int kShare   = kUnit * kVecs / kThreads; // of 8 values
+    constexpr bool kValue  = std::is_same_v<Element, __half>;
+    const auto* const raw  = reinterpret_cast<const std::uint8_t*>(tile);
+    const auto codes_of    = [&](int key) { return raw + key * codec::code_bytes(Form); };
+    const auto side_of     = [&](int key) { return raw + kUnit * codec::code_bytes(Form) + (key * kKvHeads + kv) * codec::side_bytes(Form); };
+    uint4 words[kShare];
+    static_assert(kShare % 2 == 0);
+    const auto place = [&](int i, int& key, int& piece) { // a thread has pairs of pieces: values 16 c and on
+        const int chunk = tid + i / 2 * kThreads;
+        key             = chunk / (kVecs / 2);
+        piece           = chunk % (kVecs / 2) * 2 + (i & 1);
+    };
+#pragma unroll
+    for (int i = 0; i < kShare; i += 2) {
+        int key, piece;
+        place(i, key, piece);
+        words[i] = words[i + 1] = make_uint4(0, 0, 0, 0);
+        if (k0 + key < low || k0 + key > high) { continue; }
+        if constexpr (Form == KvForm::Bf16p) {
+            words[i]     = codec::kv_decode8_bf16p<kValue>(codes_of(key), side_of(key), piece);
+            words[i + 1] = codec::kv_decode8_bf16p<kValue>(codes_of(key), side_of(key), piece + 1);
+        } else {
+            codec::kv_decode16<codec::rotated(Form)>(Form, codes_of(key), side_of(key), piece / 2, kValue, words[i], words[i + 1]);
+        }
+    }
+    __syncthreads();
+#pragma unroll
+    for (int i = 0; i < kShare; ++i) {
+        int key, piece;
+        place(i, key, piece);
+        store_vec(tile + key * kD + swizzle(key, 8 * piece), make_int4(static_cast<int>(words[i].x), static_cast<int>(words[i].y),
+                                                                       static_cast<int>(words[i].z), static_cast<int>(words[i].w)));
+    }
+}
+
+// 2^-4 H128 of a row's reduction over a rotated history, the lane's values 8 n + 2 lid + b of it as v[n][b]: kv_hadamard128's sums in its
+// order, so a row has the same bits here and in combine_kernel.
+__device__ __forceinline__ void unrotate(float (&v)[kD / 8][2], int lid) {
+#pragma unroll
+    for (int n = 0; n < kD / 8; ++n) {
+        const float a = v[n][0], b = v[n][1];
+        v[n][0] = __fadd_rn(a, b), v[n][1] = __fsub_rn(a, b);
+    }
+#pragma unroll
+    for (int stride = 1; stride <= 2; stride *= 2) {
+#pragma unroll
+        for (int n = 0; n < kD / 8; ++n) {
+#pragma unroll
+            for (int b = 0; b < 2; ++b) {
+                const float peer = __shfl_xor_sync(0xFFFFFFFFU, v[n][b], stride);
+                v[n][b]          = (lid & stride) == 0 ? __fadd_rn(v[n][b], peer) : __fsub_rn(peer, v[n][b]);
+            }
+        }
+    }
+#pragma unroll
+    for (int span = 1; span < kD / 8; span *= 2) {
+#pragma unroll
+        for (int n = 0; n < kD / 8; ++n) {
+            if ((n & span) != 0) { continue; }
+#pragma unroll
+            for (int b = 0; b < 2; ++b) {
+                const float low = v[n][b], high = v[n + span][b];
+                v[n][b] = __fadd_rn(low, high), v[n + span][b] = __fsub_rn(low, high);
+            }
+        }
+    }
+#pragma unroll
+    for (int n = 0; n < kD / 8; ++n) { v[n][0] *= 0x1p-4F, v[n][1] *= 0x1p-4F; }
+}
+
+// A row's running state: the maximum in log2 units, the sum of its probabilities against it.
+struct State {
+    float maximum;
+    float sum;
+};
+
+// Folds a later segment (or a row's first) into a row's state and returns the factors of the two sums.
+__device__ __forceinline__ float2 fold_state(State& into, const State& next) {
+    const float maximum = fmaxf(into.maximum, next.maximum);
+    const float2 factor = make_float2(into.sum > 0.F ? exp2_approx(into.maximum - maximum) : 0.F,
+                                      next.sum > 0.F ? exp2_approx(next.maximum - maximum) : 0.F);
+    into.sum     = __fmaf_rn(next.sum, factor.y, into.sum * factor.x);
+    into.maximum = maximum;
+    return factor;
+}
+__device__ __forceinline__ float fold_value(float into, float next, float2 factor) {
+    return __fmaf_rn(next, factor.y, into * factor.x);
+}
+
+__device__ __forceinline__ float* record(const Args& a, int row, int head, int segment) {
+    return a.partials + ((static_cast<std::size_t>(row - a.record_row) * kHeads + head) * kMaxSegments + segment) * kRecordFloats;
+}
+
+__device__ __forceinline__ float bf16_round(float x) { return __bfloat162float(__float2bfloat16_rn(x)); }
+
+// Two adjacent outputs: the attention's BF16 values, then the gate.
+__device__ __forceinline__ std::uint32_t output_pair(const Args& a, int row, int at, float low, float high) {
+    if (a.gate == nullptr) { return pack_bf16x2(low, high); }
+    const auto* gate = a.gate + static_cast<std::size_t>(row) * a.gate_stride + at;
+    const auto open  = [](__nv_bfloat16 g) { return bf16_round(1.F / (1.F + expf(-__bfloat162float(g)))); };
+    return pack_bf16x2(bf16_round(low) * open(gate[0]), bf16_round(high) * open(gate[1]));
+}
+
+// A split call's second launch: every row from its segments' published sums. Grid [kHeads / kCombineHeads][rows from record_row]: a
+// warp has one head, a lane four of its values. A value's time is its loads' latency, so kAhead segments' are issued
+// together. The folds are the ones an unsplit CTA does in registers, in the same order.
+constexpr int kCombineHeads = 4, kAhead = 16;
+template <bool Rotated>
+__global__ void __launch_bounds__(kCombineHeads * 32, 4) combine_kernel(Args a) {
+    static_assert(kD == 4 * 32 && kMaxSegments <= 2 * 32);
+    __shared__ float2 stats[kCombineHeads][kMaxSegments]; // each segment's maximum and sum; sum 0: it lies before the row's window
+    pdl::enter();
+    const int warp = static_cast<int>(threadIdx.x) >> 5, lane = static_cast<int>(threadIdx.x) & 31;
+    const int row = a.record_row + static_cast<int>(blockIdx.y), head = static_cast<int>(blockIdx.x) * kCombineHeads + warp;
+    const int first = a.position[row / a.rows], position = first + row % a.rows;
+    const int block    = position / kBlockTokens;
+    const int p_low    = max(block * kBlockTokens, first);
+    const int p_high   = min(block * kBlockTokens + kBlockTokens - 1, first + a.rows - 1);
+    const int segments = block_segments(a.window, p_low, p_high).count;
+
+    float4 value[kAhead];
+    const auto load = [&](int from) {
+#pragma unroll
+        for (int i = 0; i < kAhead; ++i) {
+            value[i] = from + i < segments
+                           ? __ldcv(reinterpret_cast<const float4*>(record(a, row, head, from + i) + kStatFloats) + lane)
+                           : make_float4(0.F, 0.F, 0.F, 0.F);
+        }
+    };
+    load(0);
+    for (int s = lane; s < segments; s += 32) {
+        stats[warp][s] = __ldcv(reinterpret_cast<const float2*>(record(a, row, head, s)));
+    }
+    __syncwarp();
+    State state{-CUDART_INF_F, 0.F};
+    float4 sum = make_float4(0.F, 0.F, 0.F, 0.F);
+    for (int s0 = 0; s0 < segments; s0 += kAhead) {
+        if (s0 != 0) { load(s0); }
+#pragma unroll
+        for (int i = 0; i < kAhead; ++i) {
+            if (s0 + i >= segments) { break; }
+            const float2 stat = stats[warp][s0 + i];
+            if (!(stat.y > 0.F)) { continue; }
+            const float2 factor = fold_state(state, State{stat.x, stat.y});
+            sum = make_float4(fold_value(sum.x, value[i].x, factor), fold_value(sum.y, value[i].y, factor),
+                              fold_value(sum.z, value[i].z, factor), fold_value(sum.w, value[i].w, factor));
+        }
+    }
+    const float inverse = 1.F / state.sum;
+    const int column    = head * kD + 4 * lane;
+    float y[4]          = {sum.x * inverse, sum.y * inverse, sum.z * inverse, sum.w * inverse};
+    if constexpr (Rotated) { ops::inkling2::detail::kv_hadamard128(y, lane, 0x1p-4F); }
+    auto* target = reinterpret_cast<uint2*>(a.out + (static_cast<std::size_t>(row) * kHeads + head) * kD) + lane;
+    *target = make_uint2(output_pair(a, row, column, y[0], y[1]), output_pair(a, row, column + 2, y[2], y[3]));
+}
+
+// C: the history's codec. Two further modes of INT8-G64: Q8, the scores on integer tensor cores over the key codes, the query as int8
+// codes of 64 values against their own largest (s = m / 127); Pv8, a unit's probabilities times a 64-value group's value scales as
+// uint8 codes against the row's largest, their products with the value codes exact in INT32.
+// Split: the grid is [splits][kKvHeads][batch * blocks] and a CTA runs its share of the block's segments, publishing
+// each; otherwise [1][kKvHeads][batch * blocks], every segment folded in registers.
+template <bool Split, KvCodec C, bool Q8, bool Pv8>
+__global__ void __launch_bounds__(kThreads, 2) attention_kernel(Args a) {
+    constexpr bool Int8 = C == KvCodec::Int8G64, kCoded = !Int8 && C != KvCodec::Bf16, kRotated = ops::inkling2::detail::rotated(C);
+    constexpr KvForm kKeyForm = ops::inkling2::detail::key_form(C), kValueForm = ops::inkling2::detail::value_form(C);
+    static_assert(Int8 || (!Q8 && !Pv8));
+    extern __shared__ __align__(16) unsigned char smem[];
+    auto* q_tile = reinterpret_cast<__nv_bfloat16*>(smem);
+    auto* k_tile = q_tile + kRows * kD;
+    auto* v_tile = reinterpret_cast<__half*>(k_tile + kUnit * kD);
+
+    pdl::enter();
+    const int tid = static_cast<int>(threadIdx.x), warp = tid >> 5, lane = tid & 31;
+    const int batch_row = static_cast<int>(blockIdx.z) / a.blocks;
+    const int first     = a.position[batch_row];
+    const int slot      = a.lanes != nullptr ? a.lanes[batch_row] : 0;
+    const int row_base  = batch_row * a.rows - first; // position p of the lane is row row_base + p of the call
+    const std::ptrdiff_t own_rows = static_cast<std::ptrdiff_t>(batch_row) * a.rows * (kKvHeads * kD);
+    [[maybe_unused]] const auto* own_k = a.trial_k != nullptr ? a.trial_k + own_rows : nullptr;
+    [[maybe_unused]] const auto* own_v = a.trial_v != nullptr ? a.trial_v + own_rows : nullptr;
+    // Longest-first: the last positions' blocks read the most keys.
+    const int block_at = a.blocks - 1 - static_cast<int>(blockIdx.z) % a.blocks;
+    const int block    = first / kBlockTokens + block_at;
+    const int kv     = static_cast<int>(blockIdx.y);
+    const int p_low  = max(block * kBlockTokens, first);
+    const int p_high = min(block * kBlockTokens + kBlockTokens - 1, first + a.rows - 1);
+    if (p_low > p_high) { return; } // a replayed launch's spare block
+    const Segments range = block_segments(a.window, p_low, p_high);
+    int seg_low = 0, seg_high = range.count;
+    if constexpr (Split) {
+        const int split = static_cast<int>(blockIdx.x);
+        seg_low         = split * range.count / a.splits;
+        seg_high        = (split + 1) * range.count / a.splits;
+    }
+    const int key_low = a.window ? max(0, p_low + 1 - kWindow) : 0;
+
+    const int position = block * kBlockTokens + warp;
+    const bool live    = position >= p_low && position <= p_high;
+    const int row_low  = a.window ? max(0, position + 1 - kWindow) : 0;
+
+    const int gid = lane >> 2, lid = lane & 3; // rows gid and gid + 8; columns 8 n + 2 lid, + 1
+    const int a_mat = lane >> 3, rin = lane & 7;
+    const unsigned q_base = smem_addr(q_tile) + static_cast<unsigned>((warp * 16 + rin + ((a_mat & 1) << 3)) * (kD * 2));
+    const unsigned q_as   = static_cast<unsigned>((a_mat >> 1) << 4);
+    const unsigned r_x    = static_cast<unsigned>(rin << 4);
+    // K: an x4 load brings two 8-key tiles, lanes 16-31 the second's rows; bit 3 of the lane the step's second half.
+    const unsigned k_base = smem_addr(k_tile) + static_cast<unsigned>((rin + (lane >> 4) * 8) * (kD * 2));
+    const unsigned k_as   = static_cast<unsigned>(((lane >> 3) & 1) << 4);
+    // V, transposed: an x4 load brings two 8-dim tiles of a 16-key step.
+    const unsigned v_base = smem_addr(v_tile) + static_cast<unsigned>((((lane >> 3) & 1) * 8 + rin) * (kD * 2));
+    const unsigned v_as   = static_cast<unsigned>((lane >> 4) << 4);
+
+    const int first_unit = max((range.first + seg_low) * range.units, key_low / kUnit);
+    const int last_unit  = min((range.first + seg_high) * range.units - 1, p_high / kUnit);
+    const bool work      = seg_low < seg_high;
+    const auto stage_keys = [&](int k0, std::int64_t from) {
+        if constexpr (Q8) {
+            stage_integers(k_tile, a.history_k, a.history_ks, from, kv, k0, key_low, p_high, tid);
+        } else if constexpr (Int8) {
+            stage_codes(k_tile, a.history_k, a.history_ks, from, kv, k0, key_low, p_high, tid);
+        } else if constexpr (kCoded) {
+            stage_coded<kKeyForm>(k_tile, a.history_k, a.history_ks, from, kv, k0, key_low, p_high, tid);
+        } else {
+            stage_unit(k_tile, a.history_k, from, own_k, first, kv, k0, key_low, p_high, tid);
+        }
+        cp_commit();
+    };
+    // The history rows of the unit in hand and of the next, whose table entry is read a unit ahead of its use.
+    std::int64_t history_row = 0, next_row = 0;
+    if (work) {
+        history_row = unit_row(a, slot, first_unit);
+        if (first_unit < last_unit) { next_row = unit_row(a, slot, first_unit + 1); }
+#pragma unroll
+        for (int chunk = tid; chunk < kRows * kVecs; chunk += kThreads) {
+            const int r = chunk / kVecs, d = (chunk % kVecs) * 8;
+            const int p = block * kBlockTokens + r / kGroup;
+            if (p < p_low || p > p_high) { continue; }
+            cp_async<16, Cache::cg>(q_tile + r * kD + swizzle(r, d),
+                         a.q + (static_cast<std::size_t>(row_base + p) * kHeads + kv * kGroup + r % kGroup) * kD + d);
+        }
+        stage_keys(first_unit * kUnit, history_row);
+    }
+    constexpr int kGroups = kD / kScaleGroup;
+    float q_scale[2][kGroups]; // of rows gid and gid + 8
+    if constexpr (Q8) {
+        cp_wait<0>();
+        __syncthreads();
+        if (live) { // the warp's rows in their own place, the codes in its first half
+            const auto* from = q_tile + warp * 16 * kD;
+            auto* to         = reinterpret_cast<std::int8_t*>(q_tile + warp * 16 * kD);
+            float value[16][kD / 32];
+#pragma unroll
+            for (int r = 0; r < 16; ++r) {
+#pragma unroll
+                for (int k = 0; k < kD / 32; ++k) { value[r][k] = __bfloat162float(from[r * kD + swizzle(r, lane + 32 * k)]); }
+            }
+            __syncwarp();
+#pragma unroll
+            for (int r = 0; r < 16; ++r) {
+#pragma unroll
+                for (int g = 0; g < kGroups; ++g) {
+                    const float low = value[r][2 * g], high = value[r][2 * g + 1];
+                    const float top     = warp_max(fmaxf(fabsf(low), fabsf(high)), 0xFFFFFFFFU);
+                    const float inverse = top > 0.F ? 127.F / top : 0.F;
+                    if (gid == (r & 7)) { q_scale[r >> 3][g] = top / 127.F; }
+                    const auto put = [&](int d, float x) {
+                        to[r * kD + ((((d >> 4) ^ (r & 7)) << 4) | (d & 15))] = static_cast<std::int8_t>(__float2int_rn(x * inverse));
+                    };
+                    put(64 * g + lane, low);
+                    put(64 * g + 32 + lane, high);
+                }
+            }
+            __syncwarp();
+        }
+    }
+
+    constexpr int kScoreTiles = kUnit / 8, kValueTiles = kD / 8;
+    State state[2] = {{-CUDART_INF_F, 0.F}, {-CUDART_INF_F, 0.F}}; // the segment's; sum is this lane's share
+    State total[2] = {{-CUDART_INF_F, 0.F}, {-CUDART_INF_F, 0.F}};
+    float acc[kValueTiles][4], all[Split ? 1 : kValueTiles][4];
+    // The lane's n-th pair of adjacent values of row gid + 8 half: their column and where the tiles keep them.
+    const auto pair_column = [&](int n) { return Pv8 ? 16 * (n >> 1) + 4 * lid + 2 * (n & 1) : 8 * n + 2 * lid; };
+    const auto pair_of     = [&](const auto& tiles, int n, int half) {
+        return Pv8 ? make_float2(tiles[n & ~1][2 * half + (n & 1)], tiles[n | 1][2 * half + (n & 1)])
+                   : make_float2(tiles[n][2 * half], tiles[n][2 * half + 1]);
+    };
+#pragma unroll
+    for (int n = 0; n < kValueTiles; ++n) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            acc[n][i] = 0.F;
+            if constexpr (!Split) { all[n][i] = 0.F; }
+        }
+    }
+
+    for (int unit = first_unit; work && unit <= last_unit; ++unit) {
+        const int k0 = unit * kUnit;
+        cp_wait<0>();
+        __syncthreads();
+        if constexpr (Pv8) {
+            stage_integers(v_tile, a.history_v, a.history_vs, history_row, kv, k0, key_low, p_high, tid);
+        } else if constexpr (Int8) {
+            stage_codes(v_tile, a.history_v, a.history_vs, history_row, kv, k0, key_low, p_high, tid);
+        } else if constexpr (kCoded) {
+            stage_coded<kValueForm>(v_tile, a.history_v, a.history_vs, history_row, kv, k0, key_low, p_high, tid);
+        } else {
+            stage_unit(v_tile, a.history_v, history_row, own_v, first, kv, k0, key_low, p_high, tid);
+        }
+        cp_commit();
+        if constexpr (Int8 && !Q8) {
+            expand_unit(k_tile, k0, key_low, p_high, tid);
+            __syncthreads();
+        } else if constexpr (kCoded) {
+            expand_coded<kKeyForm>(k_tile, kv, k0, key_low, p_high, tid);
+            __syncthreads();
+        }
+        history_row = next_row;
+        if (unit + 2 <= last_unit) { next_row = unit_row(a, slot, unit + 2); }
+
+        const bool reads = live && k0 <= position && k0 + kUnit > row_low;
+        float score[kScoreTiles][4];
+        if (reads) {
+#pragma unroll
+            for (int n = 0; n < kScoreTiles; ++n) { score[n][0] = score[n][1] = score[n][2] = score[n][3] = 0.F; }
+            constexpr int kValueBytes = Q8 ? 1 : 2, kSteps = kD * kValueBytes / 32; // a step's rows are 32 bytes
+            unsigned af[2][4], bf[2][kScoreTiles][2];
+            const unsigned a_base = Q8 ? smem_addr(q_tile) + static_cast<unsigned>(warp * 16 * (kD * 2) + (rin + ((a_mat & 1) << 3)) * kD) : q_base;
+            const unsigned b_base = Q8 ? smem_addr(k_tile) + static_cast<unsigned>((rin + (lane >> 4) * 8) * kD) : k_base;
+            const auto load = [&](int slot, int step) {
+                const unsigned c = static_cast<unsigned>(step << 5);
+                ldmatrix_x4(af[slot][0], af[slot][1], af[slot][2], af[slot][3], swizzle_address(a_base, c, q_as, r_x));
+#pragma unroll
+                for (int n = 0; n < kScoreTiles; n += 2) {
+                    ldmatrix_x4(bf[slot][n][0], bf[slot][n][1], bf[slot][n + 1][0], bf[slot][n + 1][1],
+                                swizzle_address(b_base + static_cast<unsigned>(n * (8 * kD * kValueBytes)), c, k_as, r_x));
+                }
+            };
+            load(0, 0);
+            int dots[Q8 ? kScoreTiles : 1][4];
+#pragma unroll
+            for (int step = 0; step < kSteps; ++step) {
+                const int slot = step & 1;
+                if (step + 1 < kSteps) { load(slot ^ 1, step + 1); }
+                constexpr int kGroupSteps = kSteps / kGroups;
+#pragma unroll
+                for (int n = 0; n < kScoreTiles; ++n) {
+                    if constexpr (Q8) {
+                        if (step % kGroupSteps == 0) { dots[n][0] = dots[n][1] = dots[n][2] = dots[n][3] = 0; }
+                        mma_s8(dots[n][0], dots[n][1], dots[n][2], dots[n][3], af[slot][0], af[slot][1], af[slot][2], af[slot][3],
+                               bf[slot][n][0], bf[slot][n][1]);
+                    } else {
+                        mma_bf16(score[n][0], score[n][1], score[n][2], score[n][3], af[slot][0], af[slot][1], af[slot][2],
+                                 af[slot][3], bf[slot][n][0], bf[slot][n][1]);
+                    }
+                }
+                if constexpr (Q8) {
+                    if ((step + 1) % kGroupSteps != 0) { continue; }
+                    const int g          = step / kGroupSteps;
+                    const __half* scales = code_scales(k_tile) + g;
+#pragma unroll
+                    for (int n = 0; n < kScoreTiles; ++n) {
+                        const int key    = 8 * n + 2 * lid;
+                        const float low  = __half2float(scales[key * kGroups]), high = __half2float(scales[(key + 1) * kGroups]);
+                        score[n][0] = __fmaf_rn(q_scale[0][g] * low, static_cast<float>(dots[n][0]), score[n][0]);
+                        score[n][1] = __fmaf_rn(q_scale[0][g] * high, static_cast<float>(dots[n][1]), score[n][1]);
+                        score[n][2] = __fmaf_rn(q_scale[1][g] * low, static_cast<float>(dots[n][2]), score[n][2]);
+                        score[n][3] = __fmaf_rn(q_scale[1][g] * high, static_cast<float>(dots[n][3]), score[n][3]);
+                    }
+                }
+            }
+        }
+        cp_wait<0>();
+        __syncthreads();
+        if (unit < last_unit) { stage_keys(k0 + kUnit, history_row); }
+        if constexpr (Int8 && !Pv8) {
+            expand_unit(v_tile, k0, key_low, p_high, tid);
+            __syncthreads();
+        } else if constexpr (kCoded) {
+            expand_coded<kValueForm>(v_tile, kv, k0, key_low, p_high, tid);
+            __syncthreads();
+        }
+
+        if (reads) {
+            if (k0 < row_low || k0 + kUnit - 1 > position) {
+#pragma unroll
+                for (int n = 0; n < kScoreTiles; ++n) {
+                    const int key = k0 + 8 * n + 2 * lid;
+                    if (key < row_low || key > position) { score[n][0] = score[n][2] = -CUDART_INF_F; }
+                    if (key + 1 < row_low || key + 1 > position) { score[n][1] = score[n][3] = -CUDART_INF_F; }
+                }
+            }
+            float top0 = -CUDART_INF_F, top1 = -CUDART_INF_F;
+#pragma unroll
+            for (int n = 0; n < kScoreTiles; ++n) {
+                top0 = fmaxf(top0, fmaxf(score[n][0], score[n][1]));
+                top1 = fmaxf(top1, fmaxf(score[n][2], score[n][3]));
+            }
+            // A unit a row reads holds at least one of its keys, so both maxima are finite.
+            const float max0 = fmaxf(state[0].maximum, warp_max<4>(top0) * kScaleLog2);
+            const float max1 = fmaxf(state[1].maximum, warp_max<4>(top1) * kScaleLog2);
+            const float keep0 = exp2_approx(state[0].maximum - max0), keep1 = exp2_approx(state[1].maximum - max1);
+            state[0].maximum = max0;
+            state[1].maximum = max1;
+            float sum0 = 0.F, sum1 = 0.F;
+            unsigned pf[kUnit / 16][4];
+#pragma unroll
+            for (int n = 0; n < kScoreTiles; ++n) {
+                const float p00 = exp2_approx(__fmaf_rn(score[n][0], kScaleLog2, -max0));
+                const float p01 = exp2_approx(__fmaf_rn(score[n][1], kScaleLog2, -max0));
+                const float p10 = exp2_approx(__fmaf_rn(score[n][2], kScaleLog2, -max1));
+                const float p11 = exp2_approx(__fmaf_rn(score[n][3], kScaleLog2, -max1));
+                sum0 += p00 + p01;
+                sum1 += p10 + p11;
+                pf[n >> 1][2 * (n & 1)]     = pack_f16x2(p00, p01);
+                pf[n >> 1][2 * (n & 1) + 1] = pack_f16x2(p10, p11);
+            }
+            state[0].sum = __fmaf_rn(state[0].sum, keep0, sum0);
+            state[1].sum = __fmaf_rn(state[1].sum, keep1, sum1);
+#pragma unroll
+            for (int n = 0; n < kValueTiles; ++n) {
+                acc[n][0] *= keep0;
+                acc[n][1] *= keep0;
+                acc[n][2] *= keep1;
+                acc[n][3] *= keep1;
+            }
+            constexpr int kPairs = kValueTiles / 2, kLoads = kUnit / 16 * kPairs;
+            if constexpr (Pv8) {
+                // A lane has the probabilities of keys 16 j + {2 lid, + 1, + 8, + 9} for rows gid (words 0, 2) and gid + 8 (1, 3): the
+                // bytes of a 32-key step's A fragments. The tiles of 16 dimensions 16 b + {0 .. 15} are its even ones, then the odd.
+                const __half* const scales = code_scales(v_tile);
+                const auto halves          = [](const unsigned& w) { return load_vec<__half2>(&w); };
+                const __half2 origin       = __float2half2_rn(1024.F); // FP16 1024 + n has n in its low byte
+#pragma unroll
+                for (int g = 0; g < kGroups; ++g) {
+                    __half2 product[kUnit / 16][4];
+                    __half2 top[2] = {__float2half2_rn(0.F), __float2half2_rn(0.F)};
+#pragma unroll
+                    for (int j = 0; j < kUnit / 16; ++j) {
+                        const int key    = 16 * j + 2 * lid;
+                        const __half2 lo = __halves2half2(scales[key * kGroups + g], scales[(key + 1) * kGroups + g]);
+                        const __half2 hi = __halves2half2(scales[(key + 8) * kGroups + g], scales[(key + 9) * kGroups + g]);
+#pragma unroll
+                        for (int w = 0; w < 4; ++w) {
+                            product[j][w] = __hmul2(halves(pf[j][w]), w < 2 ? lo : hi);
+                            top[w & 1]    = __hmax2(top[w & 1], product[j][w]);
+                        }
+                    }
+                    __half2 inverse[2];
+                    float step[2];
+#pragma unroll
+                    for (int half = 0; half < 2; ++half) {
+                        const float row = warp_max<4>(fmaxf(__low2float(top[half]), __high2float(top[half])));
+                        // Rounded down, so no code passes 255; its exact reciprocal decodes them.
+                        const __half represented = __float2half_rd(row > 0.F ? fminf(255.F / row, 65504.F) : 0.F);
+                        inverse[half]            = __half2half2(represented);
+                        step[half]               = row > 0.F ? 1.F / __half2float(represented) : 0.F;
+                    }
+                    unsigned code[kUnit / 16][4], af[kUnit / 32][4];
+#pragma unroll
+                    for (int j = 0; j < kUnit / 16; ++j) {
+#pragma unroll
+                        for (int w = 0; w < 4; ++w) {
+                            const __half2 biased = __hfma2(product[j][w], inverse[w & 1], origin);
+                            code[j][w]           = load_vec<unsigned>(&biased);
+                        }
+                    }
+#pragma unroll
+                    for (int s = 0; s < kUnit / 32; ++s) {
+                        af[s][0] = __byte_perm(code[2 * s][0], code[2 * s][2], 0x6420);
+                        af[s][1] = __byte_perm(code[2 * s][1], code[2 * s][3], 0x6420);
+                        af[s][2] = __byte_perm(code[2 * s + 1][0], code[2 * s + 1][2], 0x6420);
+                        af[s][3] = __byte_perm(code[2 * s + 1][1], code[2 * s + 1][3], 0x6420);
+                    }
+#pragma unroll
+                    for (int b = 0; b < kScaleGroup / 16; ++b) {
+                        const int n = 2 * (g * (kScaleGroup / 16) + b);
+                        int dots[2][4] = {};
+#pragma unroll
+                        for (int s = 0; s < kUnit / 32; ++s) {
+                            unsigned r[4];
+                            ldmatrix_x4_t(r[0], r[1], r[2], r[3],
+                                          swizzle_address(smem_addr(v_tile) + static_cast<unsigned>((32 * s + lane) * kD),
+                                                          static_cast<unsigned>(n / 2 * 16), 0U, r_x));
+                            mma_u8s8_k32(dots[0][0], dots[0][1], dots[0][2], dots[0][3], af[s][0], af[s][1], af[s][2], af[s][3],
+                                         __byte_perm(r[0], r[1], 0x6420), __byte_perm(r[2], r[3], 0x6420));
+                            mma_u8s8_k32(dots[1][0], dots[1][1], dots[1][2], dots[1][3], af[s][0], af[s][1], af[s][2], af[s][3],
+                                         __byte_perm(r[0], r[1], 0x7531), __byte_perm(r[2], r[3], 0x7531));
+                        }
+#pragma unroll
+                        for (int odd = 0; odd < 2; ++odd) {
+#pragma unroll
+                            for (int i = 0; i < 4; ++i) {
+                                acc[n + odd][i] = __fmaf_rn(step[i >> 1], static_cast<float>(dots[odd][i]), acc[n + odd][i]);
+                            }
+                        }
+                    }
+                }
+            } else {
+                unsigned vf[2][4];
+                const auto load = [&](int slot, int at) {
+                    ldmatrix_x4_t(vf[slot][0], vf[slot][1], vf[slot][2], vf[slot][3],
+                                  swizzle_address(v_base + static_cast<unsigned>(at / kPairs * (16 * kD * 2)),
+                                                  static_cast<unsigned>((at % kPairs) << 5), v_as, r_x));
+                };
+                load(0, 0);
+#pragma unroll
+                for (int at = 0; at < kLoads; ++at) {
+                    const int step = at / kPairs, n = at % kPairs * 2, slot = at & 1;
+                    if (at + 1 < kLoads) { load(slot ^ 1, at + 1); }
+                    mma_f16(acc[n][0], acc[n][1], acc[n][2], acc[n][3], pf[step][0], pf[step][1], pf[step][2], pf[step][3],
+                            vf[slot][0], vf[slot][1]);
+                    mma_f16(acc[n + 1][0], acc[n + 1][1], acc[n + 1][2], acc[n + 1][3], pf[step][0], pf[step][1],
+                            pf[step][2], pf[step][3], vf[slot][2], vf[slot][3]);
+                }
+            }
+        }
+
+        if ((unit + 1) % range.units != 0 && unit != last_unit) { continue; }
+        if (!live) { continue; }
+        // The segment ends.
+        state[0].sum = warp_sum<4>(state[0].sum);
+        state[1].sum = warp_sum<4>(state[1].sum);
+        if constexpr (Split) {
+            const int segment = unit / range.units - range.first;
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                float* to = record(a, row_base + position, kv * kGroup + gid + 8 * half, segment);
+                if (lid == 0) { *reinterpret_cast<float2*>(to) = make_float2(state[half].maximum, state[half].sum); }
+                if (!(state[half].sum > 0.F)) { continue; }
+#pragma unroll
+                for (int n = 0; n < kValueTiles; ++n) {
+                    *reinterpret_cast<float2*>(to + kStatFloats + pair_column(n)) = pair_of(acc, n, half);
+                }
+            }
+        } else {
+#pragma unroll
+            for (int half = 0; half < 2; ++half) {
+                if (!(state[half].sum > 0.F)) { continue; }
+                const float2 factor = fold_state(total[half], state[half]);
+#pragma unroll
+                for (int n = 0; n < kValueTiles; ++n) {
+                    all[n][2 * half]     = fold_value(all[n][2 * half], acc[n][2 * half], factor);
+                    all[n][2 * half + 1] = fold_value(all[n][2 * half + 1], acc[n][2 * half + 1], factor);
+                }
+            }
+        }
+        state[0] = state[1] = State{-CUDART_INF_F, 0.F};
+#pragma unroll
+        for (int n = 0; n < kValueTiles; ++n) { acc[n][0] = acc[n][1] = acc[n][2] = acc[n][3] = 0.F; }
+    }
+
+    if constexpr (!Split) {
+        if (!live) { return; }
+#pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            const float inverse = 1.F / total[half].sum;
+            const int row = row_base + position, head = kv * kGroup + gid + 8 * half;
+            auto* to      = a.out + (static_cast<std::size_t>(row) * kHeads + head) * kD;
+            float y[kValueTiles][2];
+#pragma unroll
+            for (int n = 0; n < kValueTiles; ++n) {
+                const float2 sum = pair_of(all, n, half);
+                y[n][0] = sum.x * inverse, y[n][1] = sum.y * inverse;
+            }
+            if constexpr (kRotated) { unrotate(y, lid); }
+#pragma unroll
+            for (int n = 0; n < kValueTiles; ++n) {
+                *reinterpret_cast<std::uint32_t*>(to + pair_column(n)) = output_pair(a, row, head * kD + pair_column(n), y[n][0], y[n][1]);
+            }
+        }
+    }
+}
+
+using Kernel = void (*)(Args);
+template <KvCodec C>
+Kernel plain_kernel(bool split) { return split ? attention_kernel<true, C, false, false> : attention_kernel<false, C, false, false>; }
+Kernel kernel_for(bool split, const TargetAttentionCall& call) {
+    constexpr KvCodec kI8 = KvCodec::Int8G64;
+    static constexpr Kernel kInt8[2][4] = {
+        {attention_kernel<false, kI8, false, false>, attention_kernel<false, kI8, true, false>,
+         attention_kernel<false, kI8, false, true>, attention_kernel<false, kI8, true, true>},
+        {attention_kernel<true, kI8, false, false>, attention_kernel<true, kI8, true, false>,
+         attention_kernel<true, kI8, false, true>, attention_kernel<true, kI8, true, true>}};
+    switch (call.codec) {
+    case KvCodec::Bf16: return plain_kernel<KvCodec::Bf16>(split);
+    case KvCodec::Int8G64: return kInt8[split ? 1 : 0][(call.int8_scores ? 1 : 0) + (call.pv8 ? 2 : 0)];
+    case KvCodec::Fp8Row: return plain_kernel<KvCodec::Fp8Row>(split);
+    case KvCodec::Nvfp4G16: return plain_kernel<KvCodec::Nvfp4G16>(split);
+    case KvCodec::Fp8KeyNvfp4V: return plain_kernel<KvCodec::Fp8KeyNvfp4V>(split);
+    case KvCodec::Bf16Packed: return plain_kernel<KvCodec::Bf16Packed>(split);
+    case KvCodec::Vq2: return plain_kernel<KvCodec::Vq2>(split);
+    case KvCodec::Q4KeyVq2V: return plain_kernel<KvCodec::Q4KeyVq2V>(split);
+    }
+    throw std::invalid_argument("Muse target attention: KV codec");
+}
+
+int sm_count() {
+    static const int count = [] {
+        int device = 0, sms = 0;
+        CUDA_CHECK(cudaGetDevice(&device));
+        CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
+        for (int codec = 0; codec <= static_cast<int>(KvCodec::Q4KeyVq2V); ++codec) {
+            for (int kind = 0; kind < (codec == static_cast<int>(KvCodec::Int8G64) ? 8 : 2); ++kind) {
+                TargetAttentionCall call{};
+                call.codec       = static_cast<KvCodec>(codec);
+                call.int8_scores = (kind & 2) != 0;
+                call.pv8         = (kind & 4) != 0;
+                CUDA_CHECK(cudaFuncSetAttribute(kernel_for((kind & 1) != 0, call), cudaFuncAttributeMaxDynamicSharedMemorySize, kSharedBytes));
+            }
+        }
+        return sms;
+    }();
+    return count;
+}
+
+// How a wide call's first `blocks` blocks, those beyond whole rounds of `round` blocks, run: in `groups` launches one after another,
+// each of at most `rows` / kBlockTokens of them (the scratch's) with its segments on `splits` CTAs; no groups: as the others do.
+struct Cut {
+    int blocks = 0, groups = 0;
+};
+Cut cut_blocks(int blocks, int round, int rows, int units, int segments) {
+    // Times in rounds of two CTAs an SM; one CTA an SM takes more than half of that. A unit of a round takes 3 to 4 us, a group's
+    // two launches as much as four of them (RTX 5090, 2026-12-20).
+    Cut best{blocks, 0};
+    const double alone = 2 * blocks <= round ? 0.6 : 1.0;
+    double saved       = 0;
+    for (int groups = 1; groups <= 8 && blocks > 0; ++groups) {
+        const int group = (blocks + groups - 1) / groups, splits = std::min(round / group, segments);
+        if (group * kBlockTokens > rows || splits < 2) { continue; }
+        const double time = static_cast<double>(groups) * ((segments + splits - 1) / splits) / segments;
+        const double gain = (alone - time) * units - 4.0 * groups;
+        if (gain > saved) { best.groups = groups, saved = gain; }
+    }
+    return best;
+}
+
+} // namespace
+
+std::size_t target_attention_scratch_bytes(std::uint32_t rows) noexcept {
+    return std::size_t{std::min<std::uint32_t>(rows, kSplitRows * kMaxLanes)} * kHeads * kMaxSegments * kRecordFloats * sizeof(float);
+}
+
+void target_attention(const TargetAttentionCall& call, void* scratch, std::size_t scratch_bytes, cudaStream_t stream) {
+    const auto aligned = [](const void* p) { return p && reinterpret_cast<std::uintptr_t>(p) % 16 == 0; };
+    if (!aligned(call.q) || !aligned(call.out) || !aligned(call.history_k) || !aligned(call.history_v) ||
+        (call.codec == KvCodec::Bf16) != (call.history_ks == nullptr) || (call.history_ks == nullptr) != (call.history_vs == nullptr) ||
+        (call.history_ks && call.trial_k) || (call.codec != KvCodec::Int8G64 && (call.int8_scores || call.pv8)) ||
+        (call.trial_k == nullptr) != (call.trial_v == nullptr) || (call.trial_k && (!aligned(call.trial_k) || !aligned(call.trial_v))) ||
+        call.rows == 0 || call.rows > kTargetMaxContext || call.first > kTargetMaxContext + kUnit - call.rows || // a verification may overhang the context
+        !call.position || (call.gate && call.gate_stride < kTargetQueryHeads * kTargetHeadDim) ||
+        call.batch == 0 || call.batch > kMaxLanes || (call.batch > 1 && !call.lanes) ||
+        (call.tables && (call.ring || (call.first + call.rows + kUnit - 1) / kUnit > call.pages_per_lane)) ||
+        call.ring_slots % kUnit != 0 || call.ring_slots < kTargetWindow || (call.batch > 1 && call.lane_rows < call.ring_slots) ||
+        (call.ring && (!call.window || (!call.trial_k && call.rows > call.ring_slots - kTargetWindow + 1)))) {
+        throw std::invalid_argument("Muse target attention: invalid operands or extent");
+    }
+    const int sms    = sm_count();
+    const int first  = static_cast<int>(call.first), rows = static_cast<int>(call.rows);
+    const int batch  = static_cast<int>(call.batch);
+    // One lane's blocks now; for several lanes or a replayed launch, those of rows at any offset in their first block.
+    const int blocks = call.replayed || batch > 1 ? (rows + kBlockTokens - 2) / kBlockTokens + 1
+                                                  : (first + rows - 1) / kBlockTokens - first / kBlockTokens + 1;
+    int splits      = 1;
+    if (rows <= kSplitRows && !call.whole) {
+        // The last block reads the most segments; two CTAs fit an SM.
+        const int p_high   = first + rows - 1;
+        const int segments = call.replayed ? (call.window ? kWindow / kUnit / kWindowSegmentUnits + 2 : 64)
+            : block_segments(call.window, std::max(p_high / kBlockTokens * kBlockTokens, first), p_high).count;
+        splits             = std::clamp(2 * sms / (batch * blocks * kKvHeads), 1, segments);
+    }
+    const int round = 2 * sms / kKvHeads;
+    Cut tail;
+    if (rows > kSplitRows && batch == 1 && !call.replayed && !call.whole && scratch) {
+        const int units = (call.window ? std::min(first + 1, kWindow) : first + 1) / kUnit;
+        tail = cut_blocks(blocks % round, round, static_cast<int>(scratch_bytes / target_attention_scratch_bytes(1)), units,
+                          block_segments(call.window, first, first).count);
+    }
+    const std::size_t needed = splits > 1 ? target_attention_scratch_bytes(call.batch * call.rows) : 0;
+    if ((needed || tail.groups) && (!scratch || scratch_bytes < needed || reinterpret_cast<std::uintptr_t>(scratch) % 256 != 0)) {
+        throw std::invalid_argument("Muse target attention: insufficient aligned scratch");
+    }
+    const auto bf = [](const std::uint16_t* p) { return reinterpret_cast<const __nv_bfloat16*>(p); };
+    const auto hf = [](const std::uint16_t* p) { return reinterpret_cast<const __half*>(p); };
+    const Args args{bf(call.q), reinterpret_cast<__nv_bfloat16*>(call.out), bf(call.history_k), hf(call.history_v),
+                    hf(call.history_ks), hf(call.history_vs),
+                    bf(call.trial_k), hf(call.trial_v), bf(call.gate), static_cast<int>(call.gate_stride), call.position,
+                    call.lanes, call.tables, splits > 1 ? static_cast<float*>(scratch) : nullptr,
+                    static_cast<int>(call.pages_per_lane), static_cast<int>(call.ring_slots),
+                    static_cast<int>(call.lane_rows), blocks, rows, splits, 0,
+                    call.window, call.ring};
+    // The last `lane_blocks` of `a`'s blocks and, with their segments on a.splits CTAs, the `combined` rows of them from a.record_row.
+    const auto launch = [&](const Args& a, int lane_blocks, int combined) {
+        const dim3 grid(static_cast<unsigned>(a.splits), kKvHeads, static_cast<unsigned>(lane_blocks));
+        CUDA_CHECK(pdl::launch_consumer({grid, dim3(kThreads), kSharedBytes, stream},
+                                        kernel_for(a.splits > 1, call), a));
+        if (a.splits > 1) {
+            const dim3 heads(kHeads / kCombineHeads, static_cast<unsigned>(combined));
+            CUDA_CHECK(pdl::launch_consumer({heads, dim3(kCombineHeads * 32), 0, stream},
+                                            ops::inkling2::detail::rotated(call.codec) ? combine_kernel<true> : combine_kernel<false>, a));
+        }
+    };
+    const int cut = tail.groups != 0 ? tail.blocks : 0;
+    if (batch * blocks > cut) { launch(args, batch * blocks - cut, batch * rows); }
+    for (int group = 0; group < tail.groups; ++group) {
+        const int from = cut * group / tail.groups, to = cut * (group + 1) / tail.groups; // blocks
+        const auto row = [&](int block) { return std::clamp((first / kBlockTokens + block) * kBlockTokens - first, 0, rows); };
+        const int p_high   = first + row(to) - 1;
+        const int segments = block_segments(call.window, std::max(p_high / kBlockTokens * kBlockTokens, first), p_high).count;
+        Args part          = args;
+        part.blocks        = to;
+        part.splits        = std::clamp(round / (to - from), 2, std::max(segments, 2));
+        part.record_row    = row(from);
+        part.partials      = static_cast<float*>(scratch);
+        launch(part, to - from, row(to) - row(from));
+    }
+}
+
+} // namespace infernix::models::muse_glimmer

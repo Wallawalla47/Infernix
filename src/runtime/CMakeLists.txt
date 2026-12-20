@@ -5,6 +5,7 @@ add_library(infernix_runtime_support STATIC
   engine/public_types.cpp
   prefix_cache/block_hash.cpp
   prefix_cache/host_slab_store.cpp
+  prefix_cache/paged_cache.cpp
   prefix_cache/persist_file.cpp
   prefix_cache/prefix_index.cpp
   prefix_cache/prefix_index_host.cpp
@@ -37,6 +38,7 @@ add_library(infernix_engine STATIC
   engine/process_identity.cpp
   engine/qwen4_instance.cpp
   engine/inkling2_instance.cpp
+  engine/muse_glimmer_instance.cpp
   engine/model_shelf.cpp
   contract/sampling.cpp
   engine/engine.cpp

@@ -256,7 +256,7 @@ std::string usage_text(const char* argv0) {
            "                           VRAM)\n"
            "  --rope-yarn-factor F     startup-fixed YaRN, finite [1,4] (default 1);\n"
            "                           extends allowed ceiling only, not --max-context\n"
-           "  --prefill-chunk N        prefill chunk size in tokens, multiple of 128\n"
+           "  --prefill-chunk N        prefill chunk size: Muse 1-2048, other models multiple of 128\n"
            "                           (default 16384 with offloaded experts; 4096 on\n"
            "                           Inkling 2 and on Qwen4-35B-A3B with resident\n"
            "                           experts; 1024 otherwise)\n"
@@ -309,8 +309,9 @@ std::string usage_text(const char* argv0) {
            "                           --kv-capacity auto; offloaded experts, after the\n"
            "                           expert cache (auto: 1024 with a display on the\n"
            "                           GPU, else 256)\n"
-           "  --kv-dtype T             bf16 (default) | bf16p | int8 | fp8 | nvfp4 | k8v4 | vq2 |\n"
-           "                           k4v2; bf16 stores K as BF16 and V as FP16 (exact for\n"
+           "  --kv-dtype T             bf16 (default; Muse Glimmer 1.5: int8) | bf16p | int8 |\n"
+           "                           fp8 | nvfp4 | k8v4 | vq2 | k4v2; bf16 stores K as\n"
+           "                           BF16 and V as FP16 (exact for\n"
            "                           2^-17 <= |v| < 2^16), with --lossless V as BF16; bf16p\n"
            "                           stores bf16's values in 23 % fewer bytes (12 bits a\n"
            "                           value; same output as bf16; a request with a KV row it\n"
@@ -439,7 +440,7 @@ std::string usage_text(const char* argv0) {
            "                                   and verifies as many as the drafts'\n"
            "                                   probabilities favour (Qwen3.5/3.6: where\n"
            "                                   qualified, else the fastest fixed length)\n"
-           "  --draft-model FILE       Qwen3.8-Flash-Next and Inkling 2 dflash2 (or auto): the\n"
+           "  --draft-model FILE       Qwen3.8-Flash-Next, Inkling 2, or Muse dflash2: the\n"
            "                           DFlash2 drafter's companion artifact (auto finds one\n"
            "                           alone beside the model, on Inkling 2 only without\n"
            "                           dspark; Qwen3.5/3.6 artifacts bundle theirs; Inkling 2\n"
@@ -545,7 +546,7 @@ std::string usage_text(const char* argv0) {
            "parts; media sources may be local paths, HTTP(S) URLs, or base64 data URIs.\n";
 }
 
-Options parse_options(int argc, char** argv) {
+Options parse_options(int argc, char** argv, product::ArtifactArchitectureReader reader) {
     Options options;
     if (argc >= 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) {
         options.help_requested = true;
@@ -557,6 +558,8 @@ Options parse_options(int argc, char** argv) {
                                     "the command line or as `model` in the --config file");
     }
     options.artifact_path     = program.model;
+    if (reader) { options.artifact_architecture = reader(options.artifact_path); }
+    const auto limits         = product::launch_model_limits(options.artifact_architecture);
     options.config_path       = std::move(program.config_path);
     options.config_arguments  = program.config_arguments;
     bool spec_explicit        = false; // without --spec: product::apply_default_speculation
@@ -677,7 +680,8 @@ Options parse_options(int argc, char** argv) {
                 options.expert_pin_bytes = mib << 20;
             }
         } else if (arg == "--kv-dtype") {
-            options.kv_cache = parse_kv_cache(value(arg));
+            options.kv_cache      = parse_kv_cache(value(arg));
+            options.kv_cache_auto = false;
         } else if (arg == "--kv-window-dtype") {
             options.kv_window_cache = product::parse_kv_window_dtype(value(arg));
         } else if (arg == "--logits-dtype") {
@@ -809,7 +813,9 @@ Options parse_options(int argc, char** argv) {
             options.sampling.top_p = parse_float(value(arg), "top-p", 0.0F, 1.0F);
         } else if (arg == "--top-k") {
             const std::uint32_t top_k = parse_u32(value(arg), "top-k", true);
-            if (top_k > 20) { throw std::invalid_argument("--top-k must be in [0,20]"); }
+            if (top_k > static_cast<std::uint32_t>(limits.maximum_top_k())) {
+                product::validate_launch_top_k(limits, limits.maximum_top_k() + 1);
+            }
             options.sampling.top_k = static_cast<std::int32_t>(top_k);
         } else if (arg == "--min-p") {
             options.sampling.min_p = parse_float(value(arg), "min-p", 0.0F, 1.0F);
@@ -847,9 +853,7 @@ Options parse_options(int argc, char** argv) {
     if (has_prompt == has_messages) {
         throw std::invalid_argument("pass exactly one of --prompt or --messages");
     }
-    if (options.prefill_chunk % 128 != 0) {
-        throw std::invalid_argument("--prefill-chunk must be a multiple of 128");
-    }
+    product::validate_launch_prefill(limits, options.prefill_chunk);
     if (options.prefill_split_workspace_mib > kMaximumPrefillSplitWorkspaceMiB) {
         throw std::invalid_argument("--prefill-split-workspace-mib must be in [0,16384]");
     }

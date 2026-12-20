@@ -40,7 +40,9 @@ int g_capacity                    = 2048;
 constexpr int kLaneCapacity       = 8;
 int g_padded                      = 2056;
 constexpr std::uint16_t kSentinel = 0xa5a5U;
-constexpr double kEpsilon         = 1.0e-6;
+double g_epsilon                  = 1.0e-6;
+// The K/V weights' format: Q8, or NVFP4 (Muse Glimmer 1.5's drafter), and their planes' bytes a parent row.
+QType g_qtype                     = QType::Q8_G32_FP16;
 double g_theta                    = 0.0;
 
 constexpr ReductionCriterion kKeyCriterion{
@@ -54,6 +56,9 @@ constexpr ReductionCriterion kValueCriterion{
     4.0e-3,
     3.8e-3,
 };
+
+int code_row_bytes() { return g_qtype == QType::NVFP4 ? g_hidden / 2 : g_hidden; }
+int scale_row_bytes() { return g_hidden / 16; } // Q8: an FP16 a group of 32; NVFP4: a byte a group of 16
 
 std::size_t cache_elements() {
     return static_cast<std::size_t>(kHeadDim) * g_padded * kHeads * kLaneCapacity;
@@ -132,25 +137,30 @@ struct Fixture {
     std::array<ops::ContextKVMaterializeLayerView, kMaxLayers> views;
 
     Fixture() {
-        const quantized_weight::PatternedWeightOptions weight_options{
+        quantized_weight::PatternedWeightOptions weight_options{
             quantized_weight::RowSplitScalePattern::Tiny};
+        if (g_qtype == QType::NVFP4) {
+            weight_options = {}; // its pattern has no row splits
+            weight_options.weight_scale_divisor = 0.125F;
+            weight_options.input_scale_divisor  = 1.0F;
+        }
         for (int layer = 0; layer < g_layers; ++layer) {
             LayerStorage& target = storage[static_cast<std::size_t>(layer)];
             target.key_host      = quantized_weight::make_patterned_weight(
-                QType::Q8_G32_FP16, kRows, g_hidden, 0x310U + 2U * layer, weight_options);
+                g_qtype, kRows, g_hidden, 0x310U + 2U * layer, weight_options);
             target.value_host = quantized_weight::make_patterned_weight(
-                QType::Q8_G32_FP16, kRows, g_hidden, 0x311U + 2U * layer, weight_options);
+                g_qtype, kRows, g_hidden, 0x311U + 2U * layer, weight_options);
             target.key_logical                 = logical_weights(target.key_host);
             target.value_logical               = logical_weights(target.value_host);
             const std::size_t parent_rows  = static_cast<std::size_t>(g_query_rows + 2 * kRows);
-            const std::size_t parent_codes = parent_rows * g_hidden;
-            target.parent_host.resize(parent_codes + parent_rows * (g_hidden / 32) * 2, 0x63);
+            const std::size_t parent_codes = parent_rows * code_row_bytes();
+            target.parent_host.resize(parent_codes + parent_rows * scale_row_bytes(), 0x63);
             const auto put = [&](const quantized_weight::PackedWeight& weight, int row) {
                 std::copy_n(weight.payload.data(), weight.code_plane_bytes,
-                            target.parent_host.data() + row * g_hidden);
+                            target.parent_host.data() + static_cast<std::size_t>(row) * code_row_bytes());
                 std::copy_n(weight.payload.data() + weight.scale_plane_offset,
                             weight.scale_plane_bytes,
-                            target.parent_host.data() + parent_codes + row * (g_hidden / 32) * 2);
+                            target.parent_host.data() + parent_codes + static_cast<std::size_t>(row) * scale_row_bytes());
             };
             put(target.key_host, g_query_rows);
             put(target.value_host, g_query_rows + kRows);
@@ -158,9 +168,9 @@ struct Fixture {
             const auto row_view  = [&](const quantized_weight::PackedWeight& weight, int row) {
                 auto result = weight.device_weight(target.parent_device.p);
                 result.qdata =
-                    static_cast<const std::uint8_t*>(target.parent_device.p) + row * g_hidden;
+                    static_cast<const std::uint8_t*>(target.parent_device.p) + static_cast<std::size_t>(row) * code_row_bytes();
                 result.scales = static_cast<const std::uint8_t*>(target.parent_device.p) +
-                                parent_codes + row * (g_hidden / 32) * 2;
+                                parent_codes + static_cast<std::size_t>(row) * scale_row_bytes();
                 result.payload_bytes = target.parent_host.size();
                 return result;
             };
@@ -215,7 +225,7 @@ void append_key_oracle(const LayerStorage& layer, const float* input, int head, 
         raw[static_cast<std::size_t>(dim)] = logical_dot(layer.key_logical, row, input);
         square_sum += raw[static_cast<std::size_t>(dim)] * raw[static_cast<std::size_t>(dim)];
     }
-    const double inverse = 1.0 / std::sqrt(square_sum / kHeadDim + kEpsilon);
+    const double inverse = 1.0 / std::sqrt(square_sum / kHeadDim + g_epsilon);
     for (int pair = 0; pair < kHeadDim / 2; ++pair) {
         const double first = raw[static_cast<std::size_t>(pair)] * inverse *
                              layer.norm_host[static_cast<std::size_t>(pair)];
@@ -418,7 +428,7 @@ int run_case(Fixture& fixture, const std::string& label, int width, int batch,
     DeviceBuffer counts_device    = to_device_i32(counts);
     DeviceBuffer slots_device     = to_device_i32(state_slots);
     const std::size_t workspace_bytes =
-        ops::context_kv_materialize_workspace_capacity_bytes(g_layers, kHeads, batch, width, width);
+        ops::context_kv_materialize_workspace_capacity_bytes(g_layers, kHeads, batch, width, width, g_qtype);
     GuardedDeviceBuffer scratch(std::max<std::size_t>(workspace_bytes, 1));
     WorkspaceArena workspace(DeviceSpan{scratch.data(), scratch.bytes()});
     Tensor context_tensor(context_device.p, DType::BF16, {g_hidden, width, batch});
@@ -433,7 +443,7 @@ int run_case(Fixture& fixture, const std::string& label, int width, int batch,
         ops::context_kv_materialize(context_tensor, positions_tensor, counts_tensor, slots_tensor,
                                     std::span(fixture.views.data(), static_cast<std::size_t>(g_layers)),
                                     static_cast<float>(g_theta), envelope, workspace,
-                                    stream);
+                                    stream, static_cast<float>(g_epsilon));
     };
     launch(nullptr);
     cuda_synchronize();
@@ -518,6 +528,8 @@ int run_geometry(int layers, int hidden, double theta, int kv_heads = 8, int que
     // count pattern below they reach every route's largest scratch for each batch size.
     std::vector<int> batched_widths = widths;
     batched_widths.insert(batched_widths.end(), {17, 24, 32, 48, 64});
+    // The NVFP4 route projects every layer at once up to 64 columns: its largest scratch at three rows.
+    if (g_qtype == QType::NVFP4) { batched_widths.push_back(21); }
     for (int width : batched_widths)
         for (int batch = 1; batch <= 8; ++batch) {
             std::vector<int> counts(batch), slots(batch), positions(width * batch, -12345);
@@ -567,7 +579,7 @@ int run_geometry(int layers, int hidden, double theta, int kv_heads = 8, int que
                          {-1, -1, -1, 2047, -1, -1, 262142, 262143, 262144}, 0, true, true);
     for (int batch = 1; batch <= 8; ++batch) {
         const auto capacity = ops::context_kv_materialize_workspace_capacity_bytes(
-            g_layers, kHeads, batch, 1, batch == 1 ? 2048 : 64);
+            g_layers, kHeads, batch, 1, batch == 1 ? 2048 : 64, g_qtype);
         if (capacity != fixture.observed_peak[batch]) {
             std::cerr << "workspace interval peak mismatch B=" << batch << "\n";
             ++failures;
@@ -583,6 +595,16 @@ int run_geometry(int layers, int hidden, double theta, int kv_heads = 8, int que
             verify_exact("norm readonly", from_device_bf16(layer.norm_device, kHeadDim),
                          std::vector<double>(layer.norm_host.begin(), layer.norm_host.end()));
     }
+    return failures;
+}
+
+// Muse Glimmer 1.5's drafter: NVFP4 rows over H 6656, theta 5e5, epsilon 1e-5.
+int run_nvfp4() {
+    g_qtype            = QType::NVFP4;
+    g_epsilon          = 1.0e-5;
+    const int failures = run_geometry(5, 6656, 5.0e5);
+    g_qtype            = QType::Q8_G32_FP16;
+    g_epsilon          = 1.0e-6;
     return failures;
 }
 
@@ -640,7 +662,7 @@ INFERNIX_OP_TEST(context_kv_materialize) {
         // Qwen4-35B-A3B's (5, H 2048, theta 1e7, 2 K/V heads under 16 query heads).
         const int failures = run_geometry(5, 5120, 1.0e7) + run_geometry(5, 2560, 1.0e4) +
                              run_geometry(6, 3072, 1.0e7) + run_geometry(5, 2304, 1.0e4) +
-                             run_geometry(5, 2048, 1.0e7, 2, 16) + run_dspine_ring();
+                             run_geometry(5, 2048, 1.0e7, 2, 16) + run_dspine_ring() + run_nvfp4();
         if (failures != 0) {
             std::cerr << "context_kv_materialize failures=" << failures << '\n';
             return 1;

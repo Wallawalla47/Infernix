@@ -12,7 +12,7 @@ namespace {
 template <bool Pair, class Coefficients = NativeRopeCoefficients, int QHeads = 32, int KHeads = 8>
 void launch_fixed(const Tensor& positions, const Tensor* q_norm_weight, const Tensor& k_norm_weight,
                   Tensor* q, Tensor& k, std::int32_t tokens, cudaStream_t stream,
-                  const Coefficients& coefficients = {}) {
+                  const Coefficients& coefficients = {}, float epsilon = kRmsnormRopeEpsilon) {
     const dim3 grid(tokens, Pair ? QHeads / 8 + 1 : 1);
     CUDA_CHECK(pdl::launch_consumer(
         {dim3(grid), dim3(256), 0, stream}, rmsnorm_rope_d128_kernel<Pair, Coefficients, QHeads, KHeads>,
@@ -20,19 +20,21 @@ void launch_fixed(const Tensor& positions, const Tensor* q_norm_weight, const Te
         q_norm_weight == nullptr ? nullptr : static_cast<const __nv_bfloat16*>(q_norm_weight->data),
         static_cast<const __nv_bfloat16*>(k_norm_weight.data),
         q == nullptr ? nullptr : static_cast<__nv_bfloat16*>(q->data),
-        static_cast<__nv_bfloat16*>(k.data), coefficients));
+        static_cast<__nv_bfloat16*>(k.data), coefficients, epsilon));
 }
 
 // The pair form's head profiles: the DFlash drafters' 32/8 and Qwen4-35B-A3B's DFlash2 drafter's 16/2 (the wrapper
 // admits only these).
 template <class Coefficients = NativeRopeCoefficients>
 void launch_pair(const Tensor& positions, const Tensor* q_norm_weight, const Tensor& k_norm_weight, Tensor& q,
-                 Tensor& k, std::int32_t tokens, cudaStream_t stream, const Coefficients& coefficients = {}) {
+                 Tensor& k, std::int32_t tokens, cudaStream_t stream, const Coefficients& coefficients = {},
+                 float epsilon = kRmsnormRopeEpsilon) {
     if (q.ne[1] == 16) {
         launch_fixed<true, Coefficients, 16, 2>(positions, q_norm_weight, k_norm_weight, &q, k, tokens, stream,
-                                                coefficients);
+                                                coefficients, epsilon);
     } else {
-        launch_fixed<true, Coefficients>(positions, q_norm_weight, k_norm_weight, &q, k, tokens, stream, coefficients);
+        launch_fixed<true, Coefficients>(positions, q_norm_weight, k_norm_weight, &q, k, tokens, stream, coefficients,
+                                         epsilon);
     }
 }
 
@@ -76,12 +78,12 @@ void rmsnorm_rope_single_launch(const Tensor& positions, const Tensor& norm_weig
 
 void rmsnorm_rope_prepared_launch(const Tensor& positions, const Tensor* q_norm_weight,
                               const Tensor& k_norm_weight, const PreparedRope& prepared,
-                              Tensor* q, Tensor& k, std::int32_t tokens, cudaStream_t stream) {
+                              Tensor* q, Tensor& k, std::int32_t tokens, float epsilon, cudaStream_t stream) {
     const PreparedRopeCoefficients coefficients{prepared};
     if (q != nullptr) {
-        launch_pair(positions, q_norm_weight, k_norm_weight, *q, k, tokens, stream, coefficients);
+        launch_pair(positions, q_norm_weight, k_norm_weight, *q, k, tokens, stream, coefficients, epsilon);
     } else {
-        launch_fixed<false>(positions, nullptr, k_norm_weight, nullptr, k, tokens, stream, coefficients);
+        launch_fixed<false>(positions, nullptr, k_norm_weight, nullptr, k, tokens, stream, coefficients, epsilon);
     }
     CUDA_CHECK(cudaGetLastError());
 }

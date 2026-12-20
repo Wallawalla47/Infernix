@@ -732,7 +732,7 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::GdnConvFused:
     case FastPath::QsaPrepareFused: return false; // Qwen3.8-Flash-Next kernels only
     case FastPath::PromptPv16:
-    case FastPath::PromptInt8Scores: return false; // Inkling 2's prompt attention only
+    case FastPath::PromptInt8Scores: return false; // Inkling 2's and Muse Glimmer 1.5's prompt attention only
     // The resident 16-head MoE with Q8 mixer projections (the Qwen3.6-35B-A3B groupwise recipe): its prompt calls' output
     // projections (q8-dual-int8) and input projections (q8-dual-int8-input) on int8 tensor cores; qualified in kQualified.
     case FastPath::Q8DualInt8:
@@ -764,7 +764,8 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // The narrow form is Flash-Next's geometry only (its CPU engine and narrow A4 kernels); three x terms with two h
     // terms are Qwen4-35B-A3B's opt-in.
     case FastPath::ExpertA4ResidualDecode:
-    case FastPath::ExpertA4Residual3H2: return false;
+    case FastPath::ExpertA4Residual3H2:
+    case FastPath::PromptA4Residual: return false; // Muse Glimmer 1.5's
     // Qwen3.8-Flash-Next's two-row DFlash2 rounds; Qwen3.5's several-row DFlash2 rounds are
     // adaptive-speculation's.
     case FastPath::DFlash2Pairs:

@@ -48,6 +48,8 @@
 // A query whose own q, or a visible key's k or v, holds an Inf or NaN gives NaN in every channel.
 // With a selection (QSA), query t sees key j <= t when j lies in its tail (at or after its last complete
 // block of `ratio` keys) or in a block whose bit is set in its row of the selection.
+// Heads of 128 (Args::root2; their own instances of the kernels, Root2) keep s_j = (q . k_j) 2^-4 to the differences, whose maximum is the same; a
+// difference D is then rounded as D sqrt(2) (round_root2).
 
 namespace infernix::ops {
 namespace {
@@ -129,7 +131,10 @@ struct Args {
     const std::int32_t* tables;     // paged: block tables (rows of table_stride); null: window
     const std::int32_t* table_rows; // paged: each sequence's table row
     int table_stride;
-    const std::int32_t* positions; // [columns]; null: column c at position c (window)
+    const std::int32_t* positions; // [columns]; null: column c at position first + c (window)
+    int first;                     // ... the gathered form's first query key, else 0
+    int window;                    // > 0: a query sees only its last `window` keys
+    bool root2;                    // heads of 128: the score differences times sqrt(2)
     int width;                     // columns per sequence
     int sequences;
     int key_capacity;              // kmax entries per sequence
@@ -172,7 +177,7 @@ struct Args {
     int window_recent;
 };
 
-__device__ __forceinline__ int position(const Args& a, int c) { return a.positions != nullptr ? a.positions[c] : c; }
+__device__ __forceinline__ int position(const Args& a, int c) { return a.positions != nullptr ? a.positions[c] : a.first + c; }
 
 // A codec plane's row of key j and KV head h: the production page order (64-key pages, heads within a page),
 // as lossless_kv_encode stores the rows through an identity block table; a representation holds
@@ -201,7 +206,7 @@ __device__ __forceinline__ std::size_t row_offset(const Args& a, int b, int j, i
 }
 
 __device__ __forceinline__ bool visible(const Args& a, int c, int j) {
-    if (j > position(a, c)) { return false; }
+    if (j > position(a, c) || (a.window > 0 && j <= position(a, c) - a.window)) { return false; }
     if (a.select == nullptr) { return true; }
     const int tail = (position(a, c) + 1) / a.ratio * a.ratio; // the query's last complete block's end
     if (j >= tail) { return true; }
@@ -311,9 +316,67 @@ __device__ inline bool score_greater(const Score& a, const Score& b) {
     return na ? cmp < 0 : cmp > 0;
 }
 
+// Whether D sqrt(2) > odd 2^e for the integer D = mag > 0 (they are never equal): 2 D^2 against odd^2 2^(2 e).
+template <int W>
+__device__ __noinline__ bool root2_above(const std::uint32_t (&mag)[W], unsigned long long odd, int e) {
+    constexpr int N = 2 * W + 4;
+    std::uint32_t lhs[N] = {}, rhs[N] = {};
+    const auto place = [](std::uint32_t (&to)[N], unsigned long long value, int bit) { // to |= value 2^bit
+        const int word = bit / 32, shift = bit % 32;
+        const unsigned long long low = value << shift;
+        if (word < N) { to[word] |= static_cast<std::uint32_t>(low); }
+        if (word + 1 < N) { to[word + 1] |= static_cast<std::uint32_t>(low >> 32); }
+        if (shift != 0 && word + 2 < N) { to[word + 2] |= static_cast<std::uint32_t>(value >> (64 - shift)); }
+    };
+    std::uint32_t square[2 * W] = {};
+    for (int i = 0; i < W; ++i) {
+        unsigned long long carry = 0;
+        for (int j = 0; j < W; ++j) {
+            const unsigned long long v = static_cast<unsigned long long>(mag[i]) * mag[j] + square[i + j] + carry;
+            square[i + j]              = static_cast<std::uint32_t>(v);
+            carry                      = v >> 32;
+        }
+        square[i + W] = static_cast<std::uint32_t>(carry);
+    }
+    const int up = e < 0 ? -e : 0; // both sides times 2^(2 up)
+    for (int i = 0; i < 2 * W; ++i) { place(lhs, square[i], 32 * i + 1 + 2 * up); }
+    place(rhs, odd * odd, 2 * (e + up));
+    for (int i = N - 1; i >= 0; --i) {
+        if (lhs[i] != rhs[i]) { return lhs[i] > rhs[i]; }
+    }
+    return false;
+}
+
+// fp32(D sqrt(2) 2^unit) for the integer D = mag, as cr_exp needs it: below the smallest normal its last bits do not
+// matter (the exponential is 1). D's leading 64 bits times sqrt(2) decide the rounding unless they end within
+// 3 2^-40 of a midpoint; root2_above decides there.
+template <int W>
+__device__ float round_root2(const std::uint32_t (&mag)[W], int unit, bool negative) {
+    int top = -1;
+#pragma unroll
+    for (int i = W - 1; i >= 0; --i) {
+        if (top < 0 && mag[i] != 0) { top = 32 * i + 31 - __clz(mag[i]); }
+    }
+    if (top < 0) { return 0.0F; }
+    const int word = top / 32, left = 31 - top % 32;
+    unsigned long long lead = (static_cast<unsigned long long>(mag[word]) << 32 | (word > 0 ? mag[word - 1] : 0U)) << left;
+    if (left > 0 && word > 1) { lead |= mag[word - 2] >> (32 - left); }
+    // sqrt(2) 2^63 rounded down. D sqrt(2) = P 2^(top - 62) with hi <= P < hi + 3.
+    const unsigned long long hi   = __umul64hi(lead, 0xB504F333F9DE6484ULL);
+    const int shift               = (hi >> 63) != 0 ? 40 : 39;
+    unsigned long long q          = hi >> shift;
+    const unsigned long long rest = hi & ((1ULL << shift) - 1), half = 1ULL << (shift - 1);
+    bool up = rest >= half;
+    if (!up && rest + 3 > half) { up = root2_above(mag, 2 * q + 1, shift - 1 + top - 62); }
+    q += up ? 1 : 0;
+    const float r = ldexpf(static_cast<float>(q), shift + top - 62 + unit);
+    return negative ? -r : r;
+}
+
 // fp32(s - m) for scores whose units differ by at most 96: both placed in a 320-bit fixed point at the
-// smaller unit (16-bit pieces, so each add stays below 2^31), subtracted, rounded once. ok = false when
-// the units are further apart.
+// smaller unit (16-bit pieces, so each add stays below 2^31), subtracted, rounded once (times sqrt(2) with Root2).
+// ok = false when the units are further apart.
+template <bool Root2>
 __device__ inline float score_difference(const Score& s, const Score& m, bool& ok) {
     const int base = min(s.unit, m.unit);
     if (max(s.unit, m.unit) - base > 96) {
@@ -335,7 +398,11 @@ __device__ inline float score_difference(const Score& s, const Score& m, bool& o
     add128(m.value, m.unit - base, -1);
     std::uint32_t mag[10];
     const bool negative = acc.finish(mag);
-    return __uint_as_float(round_magnitude(mag, base, negative, false));
+    if constexpr (Root2) {
+        return round_root2(mag, base, negative);
+    } else {
+        return __uint_as_float(round_magnitude(mag, base, negative, false));
+    }
 }
 
 // ------------------------------------------------------------------------- main kernel
@@ -646,7 +713,7 @@ __device__ __forceinline__ void add_low_limbs(const Shared& sh, int i, int sub, 
 
 // blockIdx: x = sequence b's 16-row tile, y = KV head, z = key range. Row r of the tile is the sequence's
 // (column, head) pair p = 16 tile + r: column b width + p / G, head kvh G + p % G (G = heads / kv_heads).
-template <int M>
+template <int M, bool Root2>
 __global__ __launch_bounds__(kThreads, M == kMaxima ? 2 : 1) void attention_kernel(const Args args) {
     extern __shared__ __align__(16) unsigned char raw[];
     Shared& sh    = *reinterpret_cast<Shared*>(raw);
@@ -918,7 +985,7 @@ __global__ __launch_bounds__(kThreads, M == kMaxima ? 2 : 1) void attention_kern
                         if (want[half]) {
                             bool ok       = true;
                             const Score s = sc[half];
-                            const float d = score_difference(s, best, ok);
+                            const float d = score_difference<Root2>(s, best, ok);
                             if (!ok) { fail = true; }
                             p = lossless::cr_exp(d);
                             const std::uint32_t bits = __float_as_uint(p);
@@ -1199,6 +1266,7 @@ struct FallbackArgs {
     int warps;
 };
 
+template <bool Root2>
 __global__ void attention_fallback_kernel(const FallbackArgs f) {
     const Args& a  = f.a;
     const int lane = static_cast<int>(threadIdx.x) & 31;
@@ -1252,7 +1320,12 @@ __global__ void attention_fallback_kernel(const FallbackArgs f) {
             }
             std::uint32_t m[kScoreWords];
             const bool neg = acc.finish(m);
-            const float d  = __uint_as_float(round_magnitude(m, kScoreBase, neg, false));
+            float d;
+            if constexpr (Root2) {
+                d = round_root2(m, kScoreBase, neg);
+            } else {
+                d = __uint_as_float(round_magnitude(m, kScoreBase, neg, false));
+            }
             const float p  = lossless::cr_exp(d);
             pstore[j]      = p;
             if (p != 0.0F) {
@@ -1878,10 +1951,10 @@ std::size_t call_bytes(int heads, int kv_heads, int width, int sequences, int ke
     return bytes;
 }
 
-template <int M>
+template <int M, bool Root2>
 void configure() {
     static const bool configured = [] {
-        CUDA_CHECK(cudaFuncSetAttribute(attention_kernel<M>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        CUDA_CHECK(cudaFuncSetAttribute(attention_kernel<M, Root2>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         M == kMaxima ? kPassASmem : static_cast<int>(sizeof(Shared))));
         return true;
     }();
@@ -1890,22 +1963,23 @@ void configure() {
 
 // Pass A over every range, then pass B: into partial sums and their combine (the split route), or rounded in
 // place (one range per CTA).
+template <bool Root2>
 void launch_passes(const Args& args, const Geometry& g, cudaStream_t stream) {
     constexpr int kSmem = static_cast<int>(sizeof(Shared));
     const dim3 grid(static_cast<unsigned>(args.sequences * g.tiles), static_cast<unsigned>(args.kv_heads),
                     static_cast<unsigned>(g.splits));
-    configure<kMaxima>();
-    attention_kernel<kMaxima><<<grid, kThreads, kPassASmem, stream>>>(args);
+    configure<kMaxima, Root2>();
+    attention_kernel<kMaxima, Root2><<<grid, kThreads, kPassASmem, stream>>>(args);
     CUDA_CHECK(cudaGetLastError());
     if (g.split) {
-        configure<kSums>();
-        attention_kernel<kSums><<<grid, kThreads, kSmem, stream>>>(args);
+        configure<kSums, Root2>();
+        attention_kernel<kSums, Root2><<<grid, kThreads, kSmem, stream>>>(args);
         CUDA_CHECK(cudaGetLastError());
         combine_kernel<<<dim3(static_cast<unsigned>(args.columns), static_cast<unsigned>(args.heads)), kDim, 0, stream>>>(args);
         CUDA_CHECK(cudaGetLastError());
     } else {
-        configure<kFinal>();
-        attention_kernel<kFinal><<<grid, kThreads, kSmem, stream>>>(args);
+        configure<kFinal, Root2>();
+        attention_kernel<kFinal, Root2><<<grid, kThreads, kSmem, stream>>>(args);
         CUDA_CHECK(cudaGetLastError());
     }
 }
@@ -1972,8 +2046,15 @@ void run(Args args, int max_keys, void* workspace, cudaStream_t stream, bool pac
         args.vpack  = vpack;
         args.vround = vround;
     }
-    launch_passes(args, g, stream);
-    attention_fallback_kernel<<<warps / 8, 256, 0, stream>>>(FallbackArgs{args, pstore, warps});
+    const auto launch = [&]<bool Root2>() {
+        launch_passes<Root2>(args, g, stream);
+        attention_fallback_kernel<Root2><<<warps / 8, 256, 0, stream>>>(FallbackArgs{args, pstore, warps});
+    };
+    if (args.root2) {
+        launch.template operator()<true>();
+    } else {
+        launch.template operator()<false>();
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -2042,7 +2123,7 @@ void run_codec(Args args, void* workspace, cudaStream_t stream) {
     args.kblk    = kblk;
     args.koff    = koff;
     args.vround  = vround;
-    launch_passes(args, g, stream);
+    launch_passes<false>(args, g, stream); // 256-wide heads only
     codec_fallback_kernel<<<kCodecFallbackWarps / 8, 256, 0, stream>>>(args, kCodecFallbackWarps);
     CUDA_CHECK(cudaGetLastError());
 }
@@ -2081,6 +2162,38 @@ void lossless_attention(const Tensor& q, const Tensor& k, const Tensor& v, Tenso
     args.select_words = select_words;
     args.ratio        = ratio;
     run(args, columns, workspace, stream, true);
+}
+
+std::size_t lossless_gathered_attention_workspace_bytes(int query_heads, int kv_heads, int columns, int keys) {
+    return call_bytes(query_heads, kv_heads, columns, 1, keys);
+}
+
+void lossless_gathered_attention(const Tensor& q, const Tensor& k, const Tensor& v, int window, bool half_width, Tensor& out,
+                                 void* workspace, cudaStream_t stream) {
+    require(q.dtype == DType::BF16 && k.dtype == DType::BF16 && v.dtype == DType::BF16 && out.dtype == DType::BF16 &&
+                q.is_contiguous() && k.is_contiguous() && v.is_contiguous() && out.is_contiguous() &&
+                q.ne[0] == kDim && k.ne[0] == kDim && v.ne[0] == kDim && out.ne[0] == kDim,
+            "q, k, v and out must be contiguous BF16 [256, heads, T]");
+    const int heads = q.ne[1], kv_heads = k.ne[1], columns = q.ne[2], keys = k.ne[2];
+    require(keys >= columns && v.ne[1] == kv_heads && v.ne[2] == keys && out.ne[1] == heads && out.ne[2] == columns &&
+                kv_heads <= 8 && heads % kv_heads == 0 && window >= 0,
+            "q, k, v and out shapes disagree");
+    if (columns == 0) { return; }
+    Args args{};
+    args.q            = static_cast<const std::uint16_t*>(q.data);
+    args.out          = static_cast<std::uint16_t*>(out.data);
+    args.k            = static_cast<const std::uint16_t*>(k.data);
+    args.v            = static_cast<const std::uint16_t*>(v.data);
+    args.first        = keys - columns;
+    args.window       = window;
+    args.root2        = half_width;
+    args.width        = columns;
+    args.sequences    = 1;
+    args.key_capacity = keys;
+    args.heads        = heads;
+    args.kv_heads     = kv_heads;
+    args.columns      = columns;
+    run(args, keys, workspace, stream);
 }
 
 std::size_t lossless_paged_attention_workspace_bytes(int query_heads, int kv_heads, int max_width, int sequences,

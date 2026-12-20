@@ -236,7 +236,11 @@ enum class LinearRoutes : std::uint16_t {
  * multipliers (FP8_E4M3FN_ROW_F32, Qwen3.5-122B-A10B's per-row FP8 shared expert down and head)
  * `[3072,1024]` and `[248320,3072]` at every positive T with 16-bit activations under every policy,
  * each with a column-invariant route. The current NVFP4
- * problems register the five non-vocabulary FP8 geometries and accept every positive T. Q8 also
+ * problems register the five non-vocabulary FP8 geometries and accept every positive T, and Muse Glimmer
+ * 1.5's: `[8704,6656]` and `[6656,4096]` with 16-bit activations under every policy, and `[39936,6656]` and
+ * `[6656,19968]`, whose static 4-bit activation quantizer belongs to the represented arithmetic: they run
+ * under a policy that admits A4 (others throw), at every T, a column's bits the same at every T; without a static scale the last
+ * two (the DFlash2 drafter's) and its feature projection `[6656,33280]` run 16-bit activations. Q8 also
  * registers the DFlash2 drafters' feature projections `[5120,25600]` and `[2560,12800]` at every
  * positive T. BF16 registers the text problems `[14336,5120]`,
  * `[5120,6144]` and `[256,5120]` and the Vision tower problems `[1152,1536]`, `[3456,1152]`,

@@ -154,6 +154,13 @@ void lossless_paged_attention(const Tensor& q, const Tensor& positions, int sequ
                               const PagedKVBatchLayerView& cache, int max_keys, int key_capacity, Tensor& out,
                               void* workspace, cudaStream_t stream, const std::uint32_t* select = nullptr,
                               int select_words = 0, int ratio = 0);
+/// One sequence's T query columns over N >= T keys gathered into contiguous BF16 [256, Hkv, N] planes: query t is at key
+/// N - T + t, and sees the keys up to its own, with `window` > 0 only the last `window` of them. `half_width`: the heads
+/// are 128 wide, their rows padded with zeros to 256, and s_j = (q . k_j) 128^-1/2 with the exact (irrational) factor.
+/// The workspace is lossless_gathered_attention_workspace_bytes(Hq, Hkv, T, N).
+[[nodiscard]] std::size_t lossless_gathered_attention_workspace_bytes(int query_heads, int kv_heads, int columns, int keys);
+void lossless_gathered_attention(const Tensor& q, const Tensor& k, const Tensor& v, int window, bool half_width,
+                                 Tensor& out, void* workspace, cudaStream_t stream);
 /// Stores the call's keys and values (contiguous BF16 [256, Hkv, T], `sequences` equal runs) bit for bit
 /// in the lossless profile's pages: column t at position positions[t] through table row table_rows[b] of
 /// its run b.

@@ -27,6 +27,15 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
     const auto* __restrict__ x             = operands.x;
     const auto* __restrict__ weight_codes  = operands.codes;
     const auto* __restrict__ weight_scales = operands.scales;
+    int block_x = static_cast<int>(blockIdx.x);
+    if constexpr (kNvfp4Banked<RowPolicy>) {
+        const int blocks = operands.rows / Schedule::kBlockRows, bank = block_x / blocks;
+        block_x -= bank * blocks;
+        weight_codes   = row_policy.codes[bank];
+        weight_scales  = row_policy.scales[bank];
+        operands.alpha = row_policy.alpha[bank];
+        output.data += static_cast<std::int64_t>(bank) * operands.tokens * output.rows;
+    }
     const int kHidden                      = Schedule::kStaticK ? Schedule::kStaticK : operands.k;
     constexpr int ActiveTokens =
         Schedule::kTokenCapacity ? Schedule::kTokenCapacity : Schedule::kBlockTokens;
@@ -38,6 +47,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
     const int kGroups            = kHidden / kBlockK;
     constexpr int kBlockTokens   = Schedule::kBlockTokens;
     constexpr int kTokenMmas     = kBlockTokens / 8;
+    constexpr int kRowTiles      = Schedule::kRowTiles;
+    static_assert(kRowTiles == 1 || (!RowPolicy::kPaired && !kLoraEpilogue<Epilogue>));
     static_assert(ActiveTokens >= 1 && ActiveTokens <= kBlockTokens);
     static_assert((kWarps & 1) == 0);
 
@@ -48,7 +59,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
             __nv_bfloat16 activations[Schedule::kStages][kWarps][kBlockTokens * kTileK];
         } staging;
 
-        float partial[kWarps * kTokenMmas * 32 * 4];
+        float partial[kWarps * kRowTiles * kTokenMmas * 32 * 4];
     };
 
     static_assert(sizeof(SharedStorage) == Schedule::kSharedBytes);
@@ -63,7 +74,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
     const int lane = tid & 31;
     const int gid  = lane >> 2;
     const int lid  = lane & 3;
-    const int row0 = static_cast<int>(blockIdx.x) * (kBlockRows / (RowPolicy::kPaired ? 2 : 1));
+    const int row0 = block_x * (kBlockRows / (RowPolicy::kPaired ? 2 : 1));
     const int token_begin = token_offset + static_cast<int>(blockIdx.y) * ActiveTokens;
     const int live_columns =
         MaskedColumns ? min(ActiveTokens, operands.tokens - token_begin) : ActiveTokens;
@@ -96,6 +107,23 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
     constexpr int kCodeChunks  = kBlockK / 32;
     constexpr int kCodeSwizzle = kCodeChunks < 8 ? kCodeChunks - 1 : 7;
     const auto stage_codes     = [&](int stage, int group_k0) {
+        if constexpr (kRowTiles > 1) { // a warp's rows and their chunks over all of its lanes
+            const auto row_at = [&](int ri) { return warp * Schedule::kRowsPerLoaderWarp + ri; };
+            for (int item = lane; item < Schedule::kRowsPerLoaderWarp * kCodeChunks; item += 32) {
+                const int row = row_at(item / kCodeChunks), chunk = item % kCodeChunks;
+                cp_async<16, Schedule::kWeightCache>(
+                    &code_shared[stage][row][(chunk ^ (row & kCodeSwizzle)) * 16],
+                    weight_codes + static_cast<std::int64_t>(row_policy.weight_row(row0, row, operands.rows)) * (kHidden / 2) +
+                        group_k0 / 2 + chunk * 16);
+            }
+            for (int item = lane; item < Schedule::kRowsPerLoaderWarp * (kBlockK / 64); item += 32) {
+                const int row = row_at(item / (kBlockK / 64)), tile = item % (kBlockK / 64);
+                cp_async<4>(&scale_shared[stage][row][tile * 4],
+                            weight_scales + nvfp4_scale_byte_offset(row_policy.weight_row(row0, row, operands.rows),
+                                                                    group_k0 / 16 + tile * 4, kHidden));
+            }
+            return;
+        }
 #pragma unroll
         for (int ri = 0; ri < Schedule::kRowsPerLoaderWarp; ++ri) {
             const int row    = warp * Schedule::kRowsPerLoaderWarp + ri;
@@ -117,7 +145,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
     const int b_row                   = lane & 7;
     const int b_k_offset              = ((lane >> 3) & 1) << 3;
     const int warp_k0                 = warp * kTileK;
-    float accumulators[kTokenMmas][4] = {};
+    float tiles[kRowTiles][kTokenMmas][4] = {};
+    auto& accumulators                    = tiles[0];
     if constexpr (kLoraEpilogue<Epilogue>) {
         if (warp == 0) {
             int rows16[16];
@@ -152,14 +181,35 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
                 return nvfp4_scaled_pair_bf16(code_shared[stage][row][offset],
                                               scale_shared[stage][row][(warp_k0 + col) / 16]);
             };
+            unsigned b[kTokenMmas][2];
+            if constexpr (kRowTiles > 1) { // the activations' fragments once for every row tile
+#pragma unroll
+                for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
+                    const int row = token_mma * 8 + b_row;
+                    ldmatrix_x2(b[token_mma][0], b[token_mma][1],
+                                smem_addr(&x_shared[stage][warp][row * kTileK + nvfp4_a16_shared_col_64(row, k_step * 16 + b_k_offset)]));
+                }
+#pragma unroll
+                for (int tile = 0; tile < kRowTiles; ++tile) {
+                    const int at      = tile * 16 + gid;
+                    const unsigned a0 = load_pair(at, code_col), a1 = load_pair(at + 8, code_col);
+                    const unsigned a2 = load_pair(at, code_col + 8), a3 = load_pair(at + 8, code_col + 8);
+#pragma unroll
+                    for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
+                        float* sum = tiles[tile][token_mma];
+                        mma_bf16(sum[0], sum[1], sum[2], sum[3], a0, a1, a2, a3, b[token_mma][0], b[token_mma][1]);
+                    }
+                }
+                continue;
+            }
             const unsigned a0 = load_pair(gid, code_col);
             const unsigned a1 = load_pair(gid + 8, code_col);
             const unsigned a2 = load_pair(gid, code_col + 8);
             const unsigned a3 = load_pair(gid + 8, code_col + 8);
 #pragma unroll
             for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {
-                unsigned b0;
-                unsigned b1;
+                unsigned& b0 = b[token_mma][0];
+                unsigned& b1 = b[token_mma][1];
                 const int row = token_mma * 8 + b_row;
                 ldmatrix_x2(
                     b0, b1,
@@ -183,6 +233,53 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
 
     __syncthreads();
     auto* partial = shared.partial;
+    if constexpr (kRowTiles > 1) {
+        // The one-tile reduction below, for each row tile.
+        const auto slot = [&](int w, int tile, int token_mma) {
+            return partial + (((w * kRowTiles + tile) * kTokenMmas + token_mma) * 32 + lane) * 4;
+        };
+        const auto each = [&](auto&& body) {
+#pragma unroll
+            for (int tile = 0; tile < kRowTiles; ++tile) {
+#pragma unroll
+                for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) { body(tile, token_mma, tiles[tile][token_mma]); }
+            }
+        };
+        const auto keep = [&](int tile, int token_mma, const float* sum) {
+            store_vec(slot(warp, tile, token_mma), make_float4(sum[0], sum[1], sum[2], sum[3]));
+        };
+        const auto take = [&](int w, int tile, int token_mma, float* sum) {
+            const float4 other = load_vec<float4>(slot(w, tile, token_mma));
+            sum[0] += other.x;
+            sum[1] += other.y;
+            sum[2] += other.z;
+            sum[3] += other.w;
+        };
+        if ((warp & 1) != 0) { each(keep); }
+        __syncthreads();
+        if ((warp & 1) == 0) {
+            each([&](int tile, int token_mma, float* sum) {
+                take(warp + 1, tile, token_mma, sum);
+                if (warp != 0) { keep(tile, token_mma, sum); }
+            });
+        }
+        __syncthreads();
+        if (warp != 0) { return; }
+        const auto destination = linear_output_tile<kBlockRows>(output, row0);
+        each([&](int tile, int token_mma, float* sum) {
+#pragma unroll
+            for (int split = 2; split < kWarps; split += 2) { take(split, tile, token_mma, sum); }
+            const int column = token_mma * 8 + 2 * lid;
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                if (column + (e & 1) >= live_columns) { continue; }
+                const int row   = row_policy.weight_row(row0, tile * 16 + gid + (e >> 1) * 8, operands.rows);
+                const int token = token_begin + column + (e & 1);
+                destination.store(row, token, epilogue.apply(row, token, sum[e] * operands.alpha));
+            }
+        });
+        return;
+    }
     if ((warp & 1) != 0) {
 #pragma unroll
         for (int token_mma = 0; token_mma < kTokenMmas; ++token_mma) {

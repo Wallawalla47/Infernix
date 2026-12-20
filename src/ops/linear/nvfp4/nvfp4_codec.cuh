@@ -99,27 +99,21 @@ pack_nvfp4_e2m1x16(const float2 (&values)[8], std::uint32_t& codes_lo, std::uint
                    "f"(values[6].x), "f"(values[6].y), "f"(values[7].x), "f"(values[7].y));
 }
 
-// Reciprocal replaces the sixteen per-value divisions with one reciprocal plus multiplies.
+// Encode already BF16-rounded inputs from registers (for producer fusion) or
+// from the ordinary packed load below. Reciprocal replaces the sixteen
+// per-value divisions with one reciprocal plus multiplies.
 // Measured faster on latency-bound small grids (linear MMA route, T < 1024) and measurably
 // slower on the throughput-bound TMA route, so callers select it explicitly; the default keeps
 // historical behavior. The two formulations are algebraically identical and differ only in
 // floating-point rounding (~1 ulp); the resulting output error stays within the A4 allowance.
-template <bool Reciprocal = false>
-__device__ __forceinline__ Nvfp4QuantizedK16 quantize_nvfp4_k16(const __nv_bfloat16* source,
-                                                                float input_scale_divisor) {
-    const uint4 packed0                = load_vec<uint4>(source);
-    const uint4 packed1                = load_vec<uint4>(source + 8);
-    const std::uint32_t represented[8] = {
-        packed0.x, packed0.y, packed0.z, packed0.w, packed1.x, packed1.y, packed1.z, packed1.w,
-    };
-
-    float2 values[8];
+template <bool Reciprocal>
+__device__ __forceinline__ Nvfp4QuantizedK16 quantize_nvfp4_k16_pairs(float2 (&values)[8],
+                                                                      float input_scale_divisor) {
     float max_abs = 0.0F;
 #pragma unroll
     for (int pair = 0; pair < 8; ++pair) {
-        values[pair] = bf16x2_bits_to_float2(represented[pair]);
-        max_abs      = fmaxf(max_abs, fabsf(values[pair].x));
-        max_abs      = fmaxf(max_abs, fabsf(values[pair].y));
+        max_abs = fmaxf(max_abs, fabsf(values[pair].x));
+        max_abs = fmaxf(max_abs, fabsf(values[pair].y));
     }
 
     Nvfp4QuantizedK16 result{};
@@ -146,6 +140,20 @@ __device__ __forceinline__ Nvfp4QuantizedK16 quantize_nvfp4_k16(const __nv_bfloa
     return result;
 }
 
+template <bool Reciprocal = false>
+__device__ __forceinline__ Nvfp4QuantizedK16 quantize_nvfp4_k16(const __nv_bfloat16* source,
+                                                                float input_scale_divisor) {
+    const uint4 packed0                = load_vec<uint4>(source);
+    const uint4 packed1                = load_vec<uint4>(source + 8);
+    const std::uint32_t represented[8] = {
+        packed0.x, packed0.y, packed0.z, packed0.w, packed1.x, packed1.y, packed1.z, packed1.w,
+    };
+    float2 values[8];
+#pragma unroll
+    for (int pair = 0; pair < 8; ++pair) { values[pair] = bf16x2_bits_to_float2(represented[pair]); }
+    return quantize_nvfp4_k16_pairs<Reciprocal>(values, input_scale_divisor);
+}
+
 // Two adjacent pairs' E2M1 codes as pack_nvfp4_e2m1x16 writes them: a's byte, then b's (the low 16 bits).
 __device__ __forceinline__ std::uint32_t pack_nvfp4_e2m1x4(float2 a, float2 b) {
     std::uint32_t out;
@@ -165,8 +173,8 @@ __device__ __forceinline__ std::uint32_t pack_nvfp4_e2m1x4(float2 a, float2 b) {
 // elements 4q..4q+3 (`source` points at them; 8-byte aligned) and returns their two code bytes per term (bytes 2q and
 // 2q+1 of the group's eight) and every term's scale. The group's max reduces over the quad (a maximum is exact in any
 // order); each lane divides and packs its own four values, a quarter of the one-lane form's latency. `mask` names the
-// quad's lanes, which all take part.
-template <int Terms>
+// quad's lanes, which all take part. Reciprocal: one term, the codes of quantize_nvfp4_k16<true>.
+template <int Terms, bool Reciprocal = false>
 __device__ __forceinline__ void quantize_nvfp4_terms_k16_quad(const __nv_bfloat16* source, float input_scale_divisor,
                                                               unsigned mask, std::uint16_t (&codes)[Terms],
                                                               std::uint8_t (&scales)[Terms]) {
@@ -190,6 +198,14 @@ __device__ __forceinline__ void quantize_nvfp4_terms_k16_quad(const __nv_bfloat1
         // A zero scale encodes zero; the remainder carries on to the next term unchanged.
         if (scales[term] == 0) { continue; }
         const float scale = decode_nvfp4_e4m3(scales[term]);
+        if constexpr (Reciprocal) {
+            static_assert(Terms == 1);
+            const float gain = __fmul_rn(input_scale_divisor, __fdiv_rn(1.0F, scale));
+            codes[0] = static_cast<std::uint16_t>(
+                pack_nvfp4_e2m1x4(make_float2(__fmul_rn(first.x, gain), __fmul_rn(first.y, gain)),
+                                  make_float2(__fmul_rn(second.x, gain), __fmul_rn(second.y, gain))));
+            return;
+        }
         const std::uint32_t pair_codes =
             pack_nvfp4_e2m1x4(make_float2(__fdiv_rn(remainder[0].x, scale), __fdiv_rn(remainder[0].y, scale)),
                               make_float2(__fdiv_rn(remainder[1].x, scale), __fdiv_rn(remainder[1].y, scale)));
@@ -209,16 +225,11 @@ __device__ __forceinline__ void quantize_nvfp4_terms_k16_quad(const __nv_bfloat1
 // E4M3 scale of max/6, E2M1 codes of value/scale), and the next term encodes what that term's
 // decoded code * scale left. Term 0 is therefore bit-identical to quantize_nvfp4_k16, and every term
 // shares its divisor, so the MMA sums the terms' products into one accumulator under the same alpha.
+// `represented`: the group's BF16 values, two a word.
 template <int Terms>
-__device__ __forceinline__ void quantize_nvfp4_terms_k16(const __nv_bfloat16* source,
-                                                         float input_scale_divisor,
-                                                         Nvfp4QuantizedK16 (&terms)[Terms]) {
-    const uint4 packed0                = load_vec<uint4>(source);
-    const uint4 packed1                = load_vec<uint4>(source + 8);
-    const std::uint32_t represented[8] = {
-        packed0.x, packed0.y, packed0.z, packed0.w, packed1.x, packed1.y, packed1.z, packed1.w,
-    };
-
+__device__ __forceinline__ void quantize_nvfp4_terms_words(const std::uint32_t (&represented)[8],
+                                                           float input_scale_divisor,
+                                                           Nvfp4QuantizedK16 (&terms)[Terms]) {
     float2 remainder[8];
 #pragma unroll
     for (int pair = 0; pair < 8; ++pair) {
@@ -262,6 +273,18 @@ __device__ __forceinline__ void quantize_nvfp4_terms_k16(const __nv_bfloat16* so
             remainder[pair].y = __fsub_rn(remainder[pair].y, __fmul_rn(code.y, scale));
         }
     }
+}
+
+template <int Terms>
+__device__ __forceinline__ void quantize_nvfp4_terms_k16(const __nv_bfloat16* source,
+                                                         float input_scale_divisor,
+                                                         Nvfp4QuantizedK16 (&terms)[Terms]) {
+    const uint4 packed0                = load_vec<uint4>(source);
+    const uint4 packed1                = load_vec<uint4>(source + 8);
+    const std::uint32_t represented[8] = {
+        packed0.x, packed0.y, packed0.z, packed0.w, packed1.x, packed1.y, packed1.z, packed1.w,
+    };
+    quantize_nvfp4_terms_words(represented, input_scale_divisor, terms);
 }
 
 } // namespace infernix::ops::detail

@@ -66,7 +66,7 @@ Args default_args(const OptionTable& table, const LibraryScan& scan, const Scann
         // Offloaded experts (Flash-Next's, the FP8 35B's): the KV pool grows into the expert frames as contexts need it.
         add("--max-context", "262144");
     } else if (model.family == "qwen3.8-27b" || model.family == "qwen3.6-27b" || model.family == "qwen4-35b-a3b" ||
-               inkling) {
+               inkling || model_kind(model) == ModelKind::MuseGlimmer) {
         // Every KV page stays on the GPU: infernix-serve sizes the context at startup to the largest the KV
         // cache holds beside the weights and the headroom (2026-11-14, a headless 32 GB RTX 5090 with the 22 GB
         // NVIDIA NVFP4 artifact, INT8 KV, two lanes, DFlash2: 256,896 tokens, the whole KV pool). Inkling 2's lanes

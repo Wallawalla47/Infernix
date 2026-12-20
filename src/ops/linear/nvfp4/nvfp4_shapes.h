@@ -12,6 +12,9 @@ struct Nvfp4LinearShape {
     Nvfp4Launch invariant = nullptr;
     // Writes FP32 as well as BF16 outputs (a vocabulary head's logits).
     bool fp32_output = false;
+    // AllowA4Residual at every width (nvfp4_column_terms.cuh; null: that policy runs A16), and its workspace.
+    void (*residual)(const Tensor&, const Weight&, Tensor&, WorkspaceArena&, cudaStream_t) = nullptr;
+    std::size_t (*residual_bytes)(std::int32_t max_tokens)                                 = nullptr;
 };
 
 extern const Nvfp4LinearShape kNvfp4N14336K5120;
@@ -31,6 +34,16 @@ extern const Nvfp4LinearShape kNvfp4N2304K6912;
 // Qwen4-35B-A3B's DFlash2 drafter's NVFP4 MLP (gate/up, down), A16 only.
 extern const Nvfp4LinearShape kNvfp4N12288K2048;
 extern const Nvfp4LinearShape kNvfp4N2048K6144;
+// Muse Glimmer 1.5 30B: attention input parent and output (A16 only), and the statically calibrated MLP gate/up and
+// down (A4 only, every width).
+extern const Nvfp4LinearShape kNvfp4N8704K6656;
+extern const Nvfp4LinearShape kNvfp4N6656K4096;
+extern const Nvfp4LinearShape kNvfp4N39936K6656;
+extern const Nvfp4LinearShape kNvfp4N6656K19968;
+// Its DFlash2 drafter's feature projection, A16 only.
+extern const Nvfp4LinearShape kNvfp4N6656K33280;
+// Its vision tower's MLP up projection, A16 only.
+extern const Nvfp4LinearShape kNvfp4N8960K1536;
 // Qwen4-35B-A3B's DSpine2 drafter's NVFP4 projections (recipe qwen4_35b_a3b_dspine2_nvfp4), A16 only.
 extern const Nvfp4LinearShape kNvfp4N8192K2048;
 extern const Nvfp4LinearShape kNvfp4N10240K2048;

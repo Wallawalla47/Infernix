@@ -19,6 +19,9 @@
 
 namespace infernix::ops::detail {
 
+template <class Schedule>
+inline constexpr bool kNvfp4KSliced = requires { Schedule::kKSlices; };
+
 // Keep restricted pointers in the device ABI. Putting them in an aggregate loses
 // NVCC alias information and increases register pressure in the K128 mainloop.
 template <class Schedule, bool FullTokens, class Output, class Epilogue, class RowPolicy>
@@ -134,6 +137,16 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
     cp_commit();
 
     const int kTiles = K / BK;
+    // The K tile a step computes.
+    const auto tile_of = [&](int step) {
+        if constexpr (requires { Schedule::kKSlices; }) {
+            const int per_slice = kTiles / Schedule::kKSlices;
+            return step % per_slice * Schedule::kKSlices + step / per_slice;
+        } else {
+            return step;
+        }
+    };
+    float first_of_pair[kNvfp4KSliced<Schedule> ? MT : 1][NT][4], total[kNvfp4KSliced<Schedule> ? MT : 1][NT][4];
 #pragma unroll 1
     for (int k_tile = 0; k_tile < kTiles; ++k_tile) {
         const int stage = k_tile % Schedule::kActivationStages;
@@ -145,8 +158,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
 
         const int next = k_tile + 1;
         if (next < kTiles) {
-            if constexpr (Schedule::kActivationStages == 2) { stage_activation(next & 1, next); }
-            stage_codes(next);
+            if constexpr (Schedule::kActivationStages == 2) { stage_activation(next & 1, tile_of(next)); }
+            stage_codes(tile_of(next));
             cp_commit();
         }
 
@@ -200,9 +213,29 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
         if constexpr (Schedule::kActivationStages == 1) {
             if (next < kTiles) {
                 __syncthreads();
-                stage_activation(0, next);
+                stage_activation(0, tile_of(next));
                 cp_commit();
             }
+        }
+        if constexpr (kNvfp4KSliced<Schedule>) {
+            const int per_slice = kTiles / Schedule::kKSlices;
+            if (next % per_slice != 0) { continue; }
+            const int slice = k_tile / per_slice;
+#pragma unroll
+            for (int mi = 0; mi < MT; ++mi)
+#pragma unroll
+                for (int ni = 0; ni < NT; ++ni)
+#pragma unroll
+                    for (int e = 0; e < 4; ++e) {
+                        float& sum = accumulators[mi][ni][e];
+                        if ((slice & 1) == 0) {
+                            first_of_pair[mi][ni][e] = sum;
+                        } else {
+                            const float pair = first_of_pair[mi][ni][e] + sum;
+                            total[mi][ni][e] = slice == 1 ? pair : total[mi][ni][e] + pair;
+                        }
+                        sum = slice + 1 == Schedule::kKSlices ? total[mi][ni][e] : 0.F;
+                    }
         }
     }
 

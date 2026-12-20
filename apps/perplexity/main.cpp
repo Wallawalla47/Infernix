@@ -111,7 +111,7 @@ std::string usage_text() {
            "        adapter directory or its adapter_model.safetensors with adapter_config.json beside it)\n"
            "       [--ablate FILE] (an ablation sidecar applied at runtime, every model: its\n"
            "        .safetensors file)\n"
-           "       [--lossless] (Qwen3.5/3.6/3.8, Qwen3.8-Flash-Next and Inkling 2: the quality\n"
+           "       [--lossless] (Qwen3.5/3.6/3.8, Qwen3.8-Flash-Next, Inkling 2 and Muse Glimmer 1.5: the quality\n"
            "        reference's route, every operation of the model correctly rounded; no fast path,\n"
            "        one pass per window: give --prefill-chunk the context (Inkling 2 always scores a\n"
            "        window in one pass); logits as --logits-dtype)\n"

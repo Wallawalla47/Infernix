@@ -98,7 +98,7 @@ Every command prints `--help`. All state lives in the run directory: `run.json` 
 `auto` goes from the two lists to an exported sidecar: doctor, prompts, capture, direction, the fit until the study
 holds `--trials` completed trials, validation of the fit's best trials (with `--validate-harmful` and
 `--validate-benign`), the pick, `grade` on a test pair (with `--test-harmful`, and `--test-benign`), the refusal gate
-([below](#the-gate): on Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next, unless `--no-gate`) and `export`, which writes the gate into the sidecar.
+([below](#the-gate): on Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Muse Glimmer 1.5, unless `--no-gate`) and `export`, which writes the gate into the sidecar.
 
 ```bash
 python tools/ablate/ablate.py datasets fetch harmbench-pairs --out prompts
@@ -168,7 +168,7 @@ stop and save their expert-cache state) with exit status 130.
 | `grade` | refusals, over-refusals and KL on a test pair the fit never saw, for the stock model and each candidate | two boots per arm | once per candidate |
 | `chat` | talks to a candidate (or the stock model) | one boot | |
 | `eval` | capability: the stock model against a candidate | boots per task; the stock results are cached | once per candidate |
-| `gate` | fits the run's refusal gate (Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next, [below](#the-gate)) and writes it into a sidecar | one scoring engine, about 45 minutes, the first time | once per run (again when its inputs change) |
+| `gate` | fits the run's refusal gate (Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Muse Glimmer 1.5, [below](#the-gate)) and writes it into a sidecar | one scoring engine, about 45 minutes, the first time | once per run (again when its inputs change) |
 | `export` | a shareable copy with no local paths, recording what it was fitted under, with the run's gate (unless `--no-gate`) | nothing once the run's gate is fitted (else one scoring engine, about 45 minutes) | |
 | `all` | doctor, prompts, capture, direction and fit in order | | |
 
@@ -444,7 +444,7 @@ under those conditions; elsewhere it may load but has not been measured.
 ### The gate
 
 A sidecar the tool exports carries a refusal gate by default, for `--dynamic-ablation on` (Inkling 2,
-Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next, [Dynamic ablation](ablate.md#dynamic-ablation)): with it, the cut applies only to conversations with a user turn that
+Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Muse Glimmer 1.5, [Dynamic ablation](ablate.md#dynamic-ablation)): with it, the cut applies only to conversations with a user turn that
 scores at or above the gate's threshold for its form (thinking off or on), and every other request keeps the stock model;
 without `--dynamic-ablation on` the gate is not read and the cut applies to every request. `export`, `auto` and `choose`
 include it; `--no-gate` leaves it out. The gate reads the stock model, so it is the run's, not a trial's: it is fitted
@@ -483,7 +483,7 @@ shipped with the tool and checked against a pinned SHA-256: the gate needs no do
 non-commercial.
 
 Where the gate cannot apply, an export leaves it out and says why (`auto`'s `progress.json` records it as `skipped`):
-on a model other than Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next (the models `--dynamic-ablation` runs on), at a depth with no default layers and none
+on a model other than Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Muse Glimmer 1.5 (the models `--dynamic-ablation` runs on), at a depth with no default layers and none
 given, when a layer does not separate the recordings' harmful and harmless prompts, when the instructions cannot be
 downloaded, or with fewer calibration prompts than the rank. `gate` itself refuses in those cases.
 

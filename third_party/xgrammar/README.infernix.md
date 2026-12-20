@@ -45,6 +45,10 @@ constrained tool route uses the converter only for a strict tool's parameter val
 framing (including closing lines that more value text follows, and parameter lines a value quotes)
 is read by its own decoder and grammar companion.
 
+`JSONFormat::kAtemXML` (`cpp/converter_ext/atem.cc`) is Infernix's own: Muse Glimmer's `<atem:parameter name="K">V</atem:parameter>`
+lines, through the same canonical route as Qwen's, with the attribute's escaping for keys and a raw string that ends at the
+first `</atem:parameter>`.
+
 The CPU dependency closure includes Lark and all format converters referenced by the shared
 factories. `cpp/testing.cc` also supplies token-formatting diagnostics used by the matcher and
 compiled grammar; it is part of this library, not a test executable.

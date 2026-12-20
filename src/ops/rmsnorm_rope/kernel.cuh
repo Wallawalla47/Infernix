@@ -15,7 +15,7 @@ template <bool Pair, class Coefficients = NativeRopeCoefficients, int QHeads = 3
 __global__ __launch_bounds__(256) void rmsnorm_rope_d128_kernel(
     const std::int32_t* __restrict__ positions, const __nv_bfloat16* __restrict__ q_norm,
     const __nv_bfloat16* __restrict__ k_norm, __nv_bfloat16* __restrict__ q,
-    __nv_bfloat16* __restrict__ k, Coefficients coefficients = {}) {
+    __nv_bfloat16* __restrict__ k, Coefficients coefficients, float epsilon) {
     static_assert(QHeads % 8 == 0 && KHeads >= 1 && KHeads <= 8);
     pdl::enter();
     constexpr int kPairs = 64;
@@ -40,7 +40,7 @@ __global__ __launch_bounds__(256) void rmsnorm_rope_d128_kernel(
     const std::int64_t base = (static_cast<std::int64_t>(token) * (query ? QHeads : KHeads) + head) * kPairs;
     const auto out    = detail::rmsnorm_rope_d128_head(data[base + lane], data[base + lane + 32],
                                                        weight_cache[lane], weight_cache[lane + 32],
-                                                       cos_cache, sin_cache, lane);
+                                                       cos_cache, sin_cache, lane, epsilon);
     data[base + lane] = out.first;
     data[base + lane + 32] = out.second;
 }

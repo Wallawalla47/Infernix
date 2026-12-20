@@ -15,6 +15,7 @@ constexpr OptionModels kMoeOff   = option_models(OptionModel::Qwen35MoeOffloaded
 constexpr OptionModels kFlash    = option_models(OptionModel::FlashNext);
 constexpr OptionModels kQwen4Moe = option_models(OptionModel::Qwen4Moe);
 constexpr OptionModels kInkling  = option_models(OptionModel::Inkling2);
+constexpr OptionModels kMuse     = option_models(OptionModel::MuseGlimmer);
 // Models whose routed experts are, or may be, held off the GPU: the 122B, Flash-Next, Qwen4-35B-A3B (its FP8 artifact,
 // and its NVFP4 ones with an expert option).
 constexpr OptionModels kOffload = kMoeOff | kFlash | kQwen4Moe;
@@ -28,11 +29,13 @@ constexpr std::string_view kNgramVolume = "configures Qwen3.8-Flash-Next's n-gra
 constexpr std::string_view kQwenLoop =
     "applies a Looped Qwen adapter (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B); Inkling 2 takes none";
 
-// The options that do not apply to every model, in the order a start checks them.
+// The options that do not apply to every model, in the order a start checks them. Muse Glimmer's normalization
+// (runtime/engine/muse_glimmer_instance.cpp) and infernix-serve refuse in their own words what it does not take: a row
+// without it is what the launcher withholds.
 constexpr std::array kRules = {
-    // Adapters. LoRA: the dense Qwen3.5 models, Qwen4-35B-A3B and Inkling 2; the 122B refuses it (offloaded experts,
+    // Adapters. LoRA: the dense Qwen3.5 models, Qwen4-35B-A3B, Inkling 2 and Muse Glimmer; the 122B refuses it (offloaded experts,
     // validate_engine_options), the resident Qwen3.5 MoE and Flash-Next at their binding.
-    OptionRule{"--lora", kDense | kQwen4Moe | kInkling, 0, "", nullptr},
+    OptionRule{"--lora", kDense | kQwen4Moe | kInkling | kMuse, 0, "", nullptr},
     // The Looped Qwen adapters (docs/looped-qwen.md): the Qwen3.8-27B's with its pass controls, Flash-Next's and
     // Qwen4-35B-A3B's at a fixed depth (the prompt split only on Qwen4-35B-A3B, whose adapter has no low-rank
     // updates). The 122B refuses them (validate_engine_options), the resident Qwen3.5 MoE at its load.
@@ -97,7 +100,7 @@ constexpr std::array kRules = {
     // The media pipeline of the Qwen frontends.
     OptionRule{"--media-cache-mib", kQwenModels, kInkling, kQwenMedia,
                [](const EngineOptions& o) { return o.media_cache_bytes != kDefaultMediaCacheBytes; }},
-    OptionRule{"--media-live-mib", kQwenModels, kInkling, kQwenMedia,
+    OptionRule{"--media-live-mib", kQwenModels | kMuse, kInkling, kQwenMedia,
                [](const EngineOptions& o) { return o.media_live_bytes != kDefaultMediaLiveBytes; }},
     OptionRule{"--media-preprocess-threads", kQwenModels, kInkling, kQwenMedia,
                [](const EngineOptions& o) { return o.media_preprocess_threads != 0; }},
@@ -107,24 +110,36 @@ constexpr std::array kRules = {
     OptionRule{"--ngram-residency", kQwen4Models, kInkling, kNgramVolume,
                [](const EngineOptions& o) { return o.ngram_residency != NgramResidency::Auto; }},
     // The Qwen3.5 cross-request n-gram archive (the Qwen4 family and Inkling 2 refuse it in their own words).
-    OptionRule{"--ngram-archive-mib", kQwen35Models, 0, "", nullptr},
-    OptionRule{"--ngram-session-mib", kQwen35Models, 0, "", nullptr},
+    OptionRule{"--ngram-archive-mib", kQwen35Models | kMuse, 0, "", nullptr},
+    OptionRule{"--ngram-session-mib", kQwen35Models | kMuse, 0, "", nullptr},
     OptionRule{"--ngram-native-sessions", kQwen35Models, 0, "", nullptr},
     // Memory: Flash-Next pins no embedding (it reads none on the host), and the offloaded Qwen3.5 pins it anyway.
-    OptionRule{"--embedding-host", kDense | kMoe | kInkling, 0, "", nullptr},
+    OptionRule{"--embedding-host", kDense | kMoe | kInkling | kMuse, 0, "", nullptr},
     // Numerics and routes. Inkling 2 has no RoPE (it refuses YaRN) and no head screens; the Qwen3.5 MoE heads have no
     // screen. Inkling 2's fast paths are registered by its configuration, not selected by name in the launcher.
     OptionRule{"--rope-yarn-factor", kQwenModels, 0, "", nullptr},
-    OptionRule{"--no-head-screens", kDense | kQwen4Models, 0, "", nullptr},
-    OptionRule{"--fast-path", kQwenModels, 0, "", nullptr},
-    OptionRule{"--no-fast-path", kQwenModels, 0, "", nullptr},
+    OptionRule{"--no-head-screens", kDense | kQwen4Models | kMuse, 0, "", nullptr},
+    OptionRule{"--fast-path", kQwenModels | kMuse, 0, "", nullptr},
+    OptionRule{"--no-fast-path", kQwenModels | kMuse, 0, "", nullptr},
+    // Muse Glimmer's checkpoint fixes its arithmetic.
+    OptionRule{"--kv-dtype", kQwenModels | kInkling | kMuse, 0, "", nullptr},
+    OptionRule{"--logits-dtype", kQwenModels | kInkling | kMuse, 0, "", nullptr},
+    OptionRule{"--lossless", kQwenModels | kInkling | kMuse, 0, "", nullptr},
+    OptionRule{"--a8-activations", kQwenModels | kInkling, 0, "", nullptr},
+    OptionRule{"--chat-template", kQwenModels | kInkling | kMuse, 0, "", nullptr},
     // The Qwen4 family runs its decode rounds as CUDA graphs (validate_engine_options).
-    OptionRule{"--no-cuda-graph", kQwen35Models | kInkling, 0, "", nullptr},
+    OptionRule{"--no-cuda-graph", kQwen35Models | kInkling | kMuse, 0, "", nullptr},
     // Speculative decoding: DFlash2 companions (Flash-Next, Qwen4-35B-A3B, Inkling 2) and DSpine (the dense 27B); one
-    // drafter's min-p cut on the Qwen families; the refusal gate (Inkling 2, the dense 27B, the Qwen4 family).
-    OptionRule{"--draft-model", kDense | kQwen4Models | kInkling, 0, "", nullptr},
+    // drafter's min-p cut on the Qwen families; the refusal gate (Inkling 2, the dense 27B, the Qwen4 family, Muse Glimmer).
+    OptionRule{"--draft-model", kDense | kQwen4Models | kInkling | kMuse, 0, "", nullptr},
     OptionRule{"--spec-min-p", kQwenModels, 0, "", nullptr},
-    OptionRule{"--dynamic-ablation", kDense | kQwen4Models | kInkling, 0, "", nullptr},
+    OptionRule{"--dynamic-ablation", kDense | kQwen4Models | kInkling | kMuse, 0, "", nullptr},
+    // Muse Glimmer drafts in chains: with its companion, and copies of the request's own text.
+    OptionRule{"--draft-tree-nodes", kQwenModels | kInkling | kMuse, 0, "", nullptr},
+    OptionRule{"--draft-tree-paths", kQwenModels | kInkling | kMuse, 0, "", nullptr},
+    OptionRule{"--ngram-draft-tokens", kQwenModels | kInkling | kMuse, 0, "", nullptr},
+    OptionRule{"--ngram-tree-nodes", kQwenModels | kInkling | kMuse, 0, "", nullptr},
+    OptionRule{"--ablate", kQwenModels | kInkling | kMuse, 0, "", nullptr},
     // infernix-serve's own (thinking and tools): Inkling 2's template has an effort instead of preserve_thinking, its
     // output session has no loop guard or tolerant tool-call parsing, and its constrained tool route has no
     // parameter-name policy. The server checks them (serve::refuse_unsupported_options).
@@ -136,7 +151,7 @@ constexpr std::array kRules = {
                "declared limits the Qwen constrained tool route's parameter names; Inkling 2's constrained route has no "
                "such policy",
                nullptr},
-    OptionRule{"--reasoning-loop", kQwenModels, kInkling,
+    OptionRule{"--reasoning-loop", kQwenModels | kMuse, kInkling,
                "stop and conclude: Inkling 2 has no reasoning-loop guard (use off)", nullptr},
 };
 
@@ -148,7 +163,8 @@ static_assert([] {
 }(), "an option is enforced on a model it applies to");
 
 constexpr std::array<std::string_view, kOptionModels> kNames = {"qwen35-dense", "qwen35-moe", "qwen35-moe-offloaded",
-                                                                "flash-next",   "qwen4-moe",  "inkling2"};
+                                                                "flash-next",   "qwen4-moe",  "inkling2",
+                                                                "muse-glimmer"};
 
 } // namespace
 

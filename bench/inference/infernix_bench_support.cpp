@@ -352,6 +352,7 @@ void append_timings_json(std::ostringstream& out, const GenerationTimings& timin
         << ", " << "\"vision_seconds\": " << number(timings.vision_seconds) << ", "
         << "\"prefill_seconds\": " << number(timings.prefill_seconds) << ", "
         << "\"decode_seconds\": " << number(timings.decode_seconds) << ", "
+        << "\"first_token_seconds\": " << number(timings.first_token_seconds) << ", "
         << "\"total_seconds\": " << number(timings.total_seconds) << '}';
 }
 
@@ -461,6 +462,7 @@ std::string usage_text(std::string_view program) {
     out << "Usage: " << program << " --weights <artifact.ninfer> [options]\n\n"
         << "Product-route throughput benchmark over infernix::Engine. pp measures Engine prefill;\n"
         << "tg measures G generated tokens after an untimed one-token seed prefill.\n\n"
+        << "Qualification telemetry: committed token IDs and measured TTFT (v1).\n\n"
         << "Options:\n"
         << "  --weights <path>            required .ninfer artifact\n"
         << "  --corpus <path>             token-id corpus (default: " << kDefaultCorpusPath << ")\n"
@@ -610,6 +612,7 @@ std::string usage_text(std::string_view program) {
         << "  --no-cuda-graph             use eager decode\n"
         << "  --profile-measured          bracket one measured repetition with CUDA profiler API\n"
         << "  -o, --output <table|json|csv>  output format (default: table)\n"
+        << "  --qualification-token-ids  retain generated IDs in JSON for exact --prompt-ids only\n"
         << "  --output-file <path>        write report to a file\n"
         << "  -h, --help                  show this help\n\n"
         << "With no -p/-n/-pg, the matrix is pp" << kDefaultNPrompt << " and tg" << kDefaultNGen
@@ -617,7 +620,7 @@ std::string usage_text(std::string_view program) {
     return out.str();
 }
 
-BenchOptions parse_args(int argc, char** argv) {
+BenchOptions parse_args(int argc, char** argv, product::ArtifactArchitectureReader reader) {
     BenchOptions options;
     bool saw_artifact = false;
     bool rows_given   = false;
@@ -878,6 +881,8 @@ BenchOptions parse_args(int argc, char** argv) {
             } else {
                 throw std::invalid_argument("--output must be table, json, or csv");
             }
+        } else if (arg == "--qualification-token-ids") {
+            options.record_qualification_ids = true;
         } else if (arg == "--output-file") {
             options.output_file = value("--output-file");
         } else {
@@ -892,12 +897,16 @@ BenchOptions parse_args(int argc, char** argv) {
         throw std::invalid_argument(
             "--mixed-constraints requires an output constraint and concurrency >= 2");
     }
-    if (options.prefill_chunk % kPrefillChunkAlignment != 0) {
-        throw std::invalid_argument("--prefill-chunk must be a multiple of 128");
-    }
+    const auto limits = product::launch_model_limits(reader ? reader(options.artifact_path) : std::string{});
+    product::validate_launch_prefill(limits, options.prefill_chunk);
+    if (options.top_k) { product::validate_launch_top_k(limits, *options.top_k); }
     if (!options.prompt_ids_path.empty() &&
         (!options.n_prompt.empty() || !options.prompt_gen.empty() || options.n_gen.empty() || options.corpus_offset != 0)) {
         throw std::invalid_argument("--prompt-ids takes -n N tests only, without --corpus-offset");
+    }
+    if (options.record_qualification_ids && (options.output != OutputFormat::Json ||
+                                             options.prompt_ids_path.empty())) {
+        throw std::invalid_argument("--qualification-token-ids requires JSON output with an explicit --prompt-ids");
     }
     // One exact prompt: every row takes it.
     if (!options.prompt_ids_path.empty()) {
@@ -1573,6 +1582,14 @@ std::string format_json(const BenchEnvironment& env, const std::vector<std::stri
                 << product::constraint_observation_json(rep.constraint).dump() << ",\n"
                 << "          \"constraint_draft_wait_exposed_seconds\": "
                 << number(rep.constraint_draft_wait_exposed_seconds) << ",\n";
+            if (env.record_qualification_ids) {
+                out << "          \"committed_token_ids\": [";
+                for (std::size_t t = 0; t < rep.committed_token_ids.size(); ++t) {
+                    if (t) { out << ", "; }
+                    out << rep.committed_token_ids[t];
+                }
+                out << "],\n";
+            }
             append_timings_json(out, rep.timings, "          ");
             out << ",\n";
             append_speculative_json(out, rep.speculative, "          ");

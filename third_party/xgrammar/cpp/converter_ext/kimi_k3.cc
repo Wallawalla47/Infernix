@@ -26,10 +26,11 @@ const XMLKeySuffix& GetKimiK3XMLKeySuffix() {
 }  // namespace converter_ext
 
 std::string XMLToolCallingConverter::EscapeAttrValue(const std::string& value) const {
-  if (json_format_ != JSONFormat::kKimiK3XML) {
+  if (json_format_ != JSONFormat::kKimiK3XML && json_format_ != JSONFormat::kAtemXML) {
     return value;
   }
-  // Kimi-K3's renderer escapes attribute values with & -> &amp; and " -> &quot;.
+  // Kimi-K3's renderer escapes attribute values with & -> &amp; and " -> &quot;; Muse Glimmer's, ' < and > too.
+  const bool atem = json_format_ == JSONFormat::kAtemXML;
   std::string escaped;
   escaped.reserve(value.size());
   for (char c : value) {
@@ -37,6 +38,12 @@ std::string XMLToolCallingConverter::EscapeAttrValue(const std::string& value) c
       escaped += "&amp;";
     } else if (c == '"') {
       escaped += "&quot;";
+    } else if (atem && c == '\'') {
+      escaped += "&#39;";
+    } else if (atem && c == '<') {
+      escaped += "&lt;";
+    } else if (atem && c == '>') {
+      escaped += "&gt;";
     } else {
       escaped += c;
     }

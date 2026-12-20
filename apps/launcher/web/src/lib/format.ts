@@ -160,6 +160,7 @@ export const FAMILY_LABELS: Record<ModelFamily, string> = {
   "qwen3.6-27b": "Qwen3.6-27B",
   "qwen3.5": "Qwen3.5 family",
   "inkling2-mini": "Inkling 2 Mini",
+  "muse-glimmer-30b": "Muse Glimmer 1.5 30B",
   unknown: "Other",
 };
 
@@ -172,6 +173,7 @@ export const FAMILY_ORDER: ModelFamily[] = [
   "qwen3.6-27b",
   "qwen3.5",
   "inkling2-mini",
+  "muse-glimmer-30b",
   "unknown",
 ];
 

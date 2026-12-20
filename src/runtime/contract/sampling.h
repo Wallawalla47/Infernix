@@ -4,6 +4,9 @@
 
 namespace infernix::runtime {
 
+// The largest --top-k: Muse Glimmer 1.5's published sampling uses 64.
+inline constexpr std::int32_t kTopKLimit = 20, kMuseGlimmerTopKLimit = 64;
+
 // Resolves one request at the Engine boundary. The registered preset supplies every omitted
 // model-owned field; an omitted seed remains deterministic for direct Engine callers.
 // `constrained_output` (a content constraint is active) drops the preset's presence and frequency
@@ -13,6 +16,6 @@ namespace infernix::runtime {
 [[nodiscard]] ResolvedSamplingParameters resolve_sampling(const ModelSamplingDefaults& defaults,
                                                           SamplingMode mode,
                                                           const SamplingOverrides& overrides,
-                                                          bool constrained_output);
+                                                          bool constrained_output, std::int32_t top_k_limit = kTopKLimit);
 
 } // namespace infernix::runtime

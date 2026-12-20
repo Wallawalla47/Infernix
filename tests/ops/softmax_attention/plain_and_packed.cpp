@@ -21,7 +21,8 @@ namespace {
 
 constexpr int kHeads = 16;
 
-// The registered head widths: Qwen3.5 Vision's D72 and Inkling 2 Vision's D64, each at scale 1/sqrt(D).
+// The registered head widths: Qwen3.5 Vision's D72, Inkling 2 Vision's D64 and Muse Glimmer 1.5 Vision's D96, each at
+// scale 1/sqrt(D).
 struct Profile {
     int dim;
     float scale;
@@ -29,12 +30,23 @@ struct Profile {
 };
 constexpr Profile kD72{72, 0.11785113019775792073F};
 constexpr Profile kD64{64, 0.125F};
+constexpr Profile kD96{96, 0.10206207261596575409F};
 constexpr ops::AttentionHeadGeometry kGeometry{72, kHeads, kHeads};
 
 constexpr ReductionCriterion kPackedAttentionBf16Criterion{
     .relative_l2                     = 2.5e-3,
     .gross_absolute                  = 1e-3,
     .gross_relative_to_max_reference = 2.8e-3,
+};
+
+// A segment of a few keys weighs each V value, at most 2 here, by a probability rounded to BF16 (up to 2^-9 of it), and an
+// output in [1, 2) is stored to within 2^-8: 2^-7 in all. Those two roundings alone, without a kernel, exceed the gross limit
+// above in some four-key segments at D64, D72 and D96 alike. The L2 limit stays.
+constexpr int kFewKeys = 16;
+constexpr ReductionCriterion kFewKeysBf16Criterion{
+    .relative_l2                     = 2.5e-3,
+    .gross_absolute                  = 0x1p-7,
+    .gross_relative_to_max_reference = 0.0,
 };
 
 std::size_t index_of(int dim, int token, int head, int d) {
@@ -241,9 +253,12 @@ int run_case(const std::vector<int>& cu_seqlens, std::uint32_t seed, StorageProf
         input_profile == InputProfile::SegmentIsolation ? label + " segment-isolation"
         : input_profile == InputProfile::FlatScores     ? label + " flat-scores"
                                                         : label;
+    int shortest = tokens;
+    for (std::size_t s = 0; s + 1 < cu_seqlens.size(); ++s) { shortest = std::min(shortest, cu_seqlens[s + 1] - cu_seqlens[s]); }
+    const bool few = kDim == kD96.dim && shortest < kFewKeys; // the D72 and D64 cases keep the limit they have met
     int failures =
         verify_reduction(qualified_label.c_str(), from_device_bf16(d_out.data(), value_count),
-                         reference, kPackedAttentionBf16Criterion);
+                         reference, few ? kFewKeysBf16Criterion : kPackedAttentionBf16Criterion);
     failures += d_out.verify_guards((qualified_label + " output guards").c_str());
     if (storage_profile == StorageProfile::Contiguous) {
         failures += verify_exact((qualified_label + " q unchanged").c_str(),
@@ -319,6 +334,21 @@ int run_softmax_attention_plain_and_packed_tests() {
     // A 32 x 32-cell image (4,097 keys) with every key scoring alike.
     failures += run_case({0, 4097}, 61u, StorageProfile::InterleavedQkv, PublicEntry::UniformSegments,
                          InputProfile::FlatScores, 16, kD64);
+
+    // D96 (Muse Glimmer 1.5 Vision): windows of up to 32 x 32 patches cut short at an image's edges, whole frame groups,
+    // the fused QKV projection's interleaved rows; isolation and equal scores as above.
+    failures += run_case({0, 4}, 67u, StorageProfile::InterleavedQkv, PublicEntry::CuSeqlensArena, InputProfile::Random, 1,
+                         kD96);
+    failures += run_case({0, 4, 11}, 71u, StorageProfile::InterleavedQkv, PublicEntry::CuSeqlensArena,
+                         InputProfile::SegmentIsolation, 1, kD96);
+    failures += run_case({0, 64, 68, 197, 1221}, 73u, StorageProfile::InterleavedQkv, PublicEntry::CuSeqlensArena,
+                         InputProfile::Random, 16, kD96);
+    failures += run_case({0, 2, 34, 68}, 79u, StorageProfile::Contiguous, PublicEntry::CuSeqlensArena, InputProfile::Random,
+                         1, kD96);
+    failures += run_case({0, 68, 136}, 83u, StorageProfile::InterleavedQkv, PublicEntry::UniformSegments, InputProfile::Random,
+                         1, kD96);
+    failures += run_case({0, 4096}, 89u, StorageProfile::InterleavedQkv, PublicEntry::CuSeqlensArena, InputProfile::FlatScores,
+                         16, kD96);
 
     if (failures != 0) {
         std::cerr << "packed_softmax_attention failures=" << failures << '\n';

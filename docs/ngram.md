@@ -32,6 +32,7 @@ This example is not a memory-sizing recommendation.
 | DFlash2 | 1..15 | 1..63 | 1..15 |
 | none (Qwen3.8-Flash-Next, Qwen4-35B-A3B) | — | 1..15 | 1..15 |
 | Inkling 2: DSpark, DFlash2 companion or none | 1..7 | 1..15 | 1..15 (a request's copy at most 7) |
+| Muse Glimmer 1.5: DFlash2 companion or none | 1..15 | 1..63 | 1..63 |
 
 Qwen3.8-Flash-Next verifies copy proposals without a neural drafter. Each verified column routes its
 own experts, so wide rounds pay off only at high acceptance (repeated code or text). A one-request
@@ -46,6 +47,9 @@ rounds do. A copy stands only while it equals the model's own draws, so the outp
 decoding's token for token ([N-gram copies](inkling2-mini.md#n-gram-copies)). Inkling has no
 archive and no `auto` window; its n-gram trees verify each path on a lane of its own
 ([Inkling 2 trees](maintainer/tree-verification.md#inkling-2-trees)).
+
+Muse Glimmer 1.5 also takes a copy where it expects more tokens a second than from the drafter, and the output is plain decoding's
+token for token. It has the [archive](#retain-sources-through-compaction) and n-gram trees.
 
 ## Automatic window
 
@@ -170,6 +174,9 @@ unchanged (greedy requests emit the model's argmax continuation, sampled ones it
   tree beats the copy by expected tokens per measured round time (and on a probe at doubling intervals);
   the round keeps the longest path matching the model's draws, so the output is plain decoding's
   ([Inkling 2 trees](maintainer/tree-verification.md#inkling-2-trees)).
+- Muse Glimmer 1.5: a one-request round verifies at most 3 paths as rows of one call, when the tree beats the copy by expected
+  tokens per measured round time; every KV format but `bf16p`
+  ([Muse Glimmer 1.5 trees](maintainer/tree-verification.md#muse-glimmer-15-trees)).
 - A request whose tree rounds have not gained over its copies alone verifies them as chains (Qwen3.5
   family; a tree every 8th eligible round, so a text whose sources start to differ is still seen).
 - Trees need adaptive speculation: startup refuses them with fixed speculation (`--reproducible`, or

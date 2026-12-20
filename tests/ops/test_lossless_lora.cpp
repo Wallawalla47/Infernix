@@ -313,6 +313,8 @@ INFERNIX_OP_TEST(lossless_lora) {
         failures += check_case(64, 17408, 5, 3U);
         failures += check_case(32, 1024, 600, 4U); // two column chunks
         failures += check_case(256, 5120, 37, 5U, 128); // the largest rank, 128
+        failures += check_case(256, 6656, 37, 6U); // Muse Glimmer 1.5's projections
+        failures += check_case(64, 19968, 5, 7U);
         failures += check_fp32_add(2304, 3, 6U);        // Inkling 2's gate projections
         failures += check_fp32_add(2304, 600, 7U, 128); // two column chunks, the largest rank
     } catch (const std::exception& error) {

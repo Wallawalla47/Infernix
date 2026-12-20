@@ -318,3 +318,16 @@ infernix_add_test(infernix_http_cancelled_answer_test CPU
 infernix_add_test(infernix_http_transport_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_http_transport.cpp"
   LIBRARIES infernix_serve)
+
+infernix_add_test(infernix_muse_product_limits_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_muse_product_limits.cpp")
+
+infernix_add_test(infernix_muse_product_parsers_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_muse_product_parsers.cpp"
+          "${PROJECT_SOURCE_DIR}/apps/cli/options.cpp"
+          "${PROJECT_SOURCE_DIR}/bench/inference/infernix_bench_support.cpp"
+  LIBRARIES infernix_serve infernix_runtime_support infernix_product_config infernix_product_logging infernix::json)
+target_include_directories(infernix_muse_product_parsers_test PRIVATE
+  "${PROJECT_SOURCE_DIR}/apps/cli"
+  "${PROJECT_SOURCE_DIR}/bench/inference"
+  "${PROJECT_SOURCE_DIR}/bench/common")

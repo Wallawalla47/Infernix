@@ -12,7 +12,7 @@ namespace infernix::ops {
  *
  * @details `input` is contiguous BF16 `[H,W,B]`, `weight` is contiguous BF16 `[H]`, and
  * `output` is contiguous BF16 `[H,(W-1)B]`, for H = 5120 (Qwen3.8-27B's DFlash2), 2560
- * (Qwen3.8-Flash-Next's), 3072 (Qwen3.5-122B-A10B's), 2304 (Inkling 2 Mini's) or 2048 (Qwen4-35B-A3B's), `W` in
+ * (Qwen3.8-Flash-Next's), 3072 (Qwen3.5-122B-A10B's), 2304 (Inkling 2 Mini's), 2048 (Qwen4-35B-A3B's) or 6656 (Muse Glimmer 1.5's), `W` in
  * `[2,16]` and
  * `B` in `[1,8]`. Dimension
  * zero is stored fastest. For `b in [0,B)` and `i in [1,W-1]`, the ideal result is
@@ -22,9 +22,10 @@ namespace infernix::ops {
  *   \qquad
  *   output_{d,(W-1)b+i-1} =
  *     \mathrm{FP32}(input_{d,i,b})
- *     \frac{\mathrm{FP32}(weight_d)}{\sqrt{s_{i,b}/H + 10^{-6}}}.
+ *     \frac{\mathrm{FP32}(weight_d)}{\sqrt{s_{i,b}/H + \epsilon}}.
  * @f]
  *
+ * `epsilon` is 1e-6 but for Muse Glimmer 1.5's drafter (1e-5).
  * This is plain multiplicative RMSNorm: the gain is `weight[d]`, not `1+weight[d]`. Anchor rows
  * `input[:,0,b]` are outside the computation and are not read. The oracle evaluates the complete
  * formula in FP64 from the represented BF16 inputs; the production reduction profile and BF16
@@ -35,6 +36,6 @@ namespace infernix::ops {
  * persistent state effect.
  */
 void rmsnorm_pack_tail(const Tensor& input, const Tensor& weight, Tensor& output,
-                       cudaStream_t stream);
+                       cudaStream_t stream, float epsilon = 1.0e-6F);
 
 } // namespace infernix::ops
