@@ -161,8 +161,16 @@ void q8_dual_int8_attn_input(const Tensor& x, const Weight& weight, Tensor& q, T
 
 void q8_dual_int8_gdn_input(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z, int limbs,
                             WorkspaceArena& workspace, cudaStream_t stream, const LoraAddend* lora_rounded) {
+    if (weight.n == 18432 && qkv.ne[0] == 16896 && z.ne[0] == 1536 && lora_rounded == nullptr) {
+        // Mistral 5's GDP parent.
+        run(x, weight, LinearBf16SegmentedOutput<16896, 1536>{{static_cast<__nv_bfloat16*>(qkv.data),
+                                                               static_cast<__nv_bfloat16*>(z.data)}},
+            limbs, workspace, stream);
+        return;
+    }
     if (weight.n != 12288 || qkv.ne[0] != 8192 || z.ne[0] != 4096) {
-        throw std::invalid_argument("q8-dual-int8 GDN projection: the [12288, 2048] parent into qkv [8192] and z [4096]");
+        throw std::invalid_argument("q8-dual-int8 GDN projection: the [12288, 2048] parent into qkv [8192] and z [4096], "
+                                    "or without an adapter [18432, 3072] into [16896] and [1536]");
     }
     using Output = LinearBf16SegmentedOutput<8192, 4096>;
     const Output output{static_cast<__nv_bfloat16*>(qkv.data), static_cast<__nv_bfloat16*>(z.data)};

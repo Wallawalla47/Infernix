@@ -344,6 +344,41 @@ void run(int columns, Mode mode, bool dual, bool ablate = false) {
     }
 }
 
+// mtp_add_normalize: the residual against FP64 sums rounded to BF16 at each addition, and the norm against
+// mtp_normalize of that residual, which has the same reduction. Split columns and a disjoint tail stay the same.
+void run_add_norm(int columns, bool dual) {
+    const std::string label = "mtp_add_normalize T=" + std::to_string(columns) + (dual ? " two" : " one");
+    const Input in(columns);
+    const std::size_t count = static_cast<std::size_t>(H) * columns;
+    const Words start(in.x.begin(), in.x.begin() + count);
+    // FP64 holds the sum of two such BF16 values exactly, and FP32 holds it too.
+    const auto sum = [](Word a, Word b) {
+        return f32_to_bf16(static_cast<float>(static_cast<double>(bf16_to_f32(a)) + bf16_to_f32(b)));
+    };
+    Words want(count);
+    for (std::size_t i = 0; i < count; ++i) {
+        want[i] = sum(start[i], dual ? sum(in.extra[i], in.u[i]) : in.u[i]);
+    }
+    auto u = t::to_device(in.u), v = t::to_device(in.extra), w = t::to_device(in.weight[0]), ref = t::to_device(want);
+    t::GuardedDeviceBuffer x(u.bytes), y(u.bytes), z(u.bytes);
+    x.copy_from_host(start.data(), u.bytes);
+    const Tensor gain(w.p, DType::BF16, {H});
+    const auto at = [&](void* p, int first, int n) { return Tensor(static_cast<Word*>(p) + H * first, DType::BF16, {H, n}); };
+    const int cut = columns > 2 ? columns / 3 : columns;
+    for (const auto& [first, n] : {std::pair{0, cut}, std::pair{cut, columns - cut}}) {
+        if (!n) { continue; }
+        auto residual = at(x.data(), first, n), out = at(y.data(), first, n);
+        const auto extra = at(v.p, first, n);
+        ops::mtp_add_normalize(at(u.p, first, n), dual ? &extra : nullptr, residual, gain, out, nullptr);
+    }
+    auto plain = at(z.data(), 0, columns);
+    ops::mtp_normalize(at(ref.p, 0, columns), gain, nullptr, nullptr, plain, nullptr);
+    t::cuda_synchronize();
+    require(x.verify_guards(label) + y.verify_guards(label) == 0, label + " guard failure");
+    require(t::from_device<Word>(x.data(), count) == want, label + " residual");
+    require(t::from_device<Word>(y.data(), count) == t::from_device<Word>(z.data(), count), label + " norm");
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(wide_residual) {
@@ -359,6 +394,9 @@ INFERNIX_OP_TEST(wide_residual) {
                 for (const bool dual : {false, true}) { run(columns, mode, dual, true); }
             }
         }
+    }
+    for (const int columns : {1, 4, 29}) {
+        for (const bool dual : {false, true}) { run_add_norm(columns, dual); }
     }
     std::puts("OK wide_residual CUDA");
     return 0;

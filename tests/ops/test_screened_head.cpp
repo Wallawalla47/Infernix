@@ -968,6 +968,8 @@ void top_case(std::uint64_t seed) {
     }
 }
 
+void nonfinite_case(const LogitsHead& head, const Weight& packed);
+
 // The BF16 head packed to bf16_p12: every logit carries the BF16 rows' bits, in a workspace of exactly the
 // queried size, eagerly and for each width the Program uses.
 void packed_case(LogitsHead& head, std::uint64_t seed) {
@@ -1006,6 +1008,19 @@ void packed_case(LogitsHead& head, std::uint64_t seed) {
         const auto got = out.host();
         check(got.size() == expected.size() && std::memcmp(got.data(), expected.data(), got.size() * 4) == 0,
               "packed head T=" + std::to_string(T) + ": the BF16 rows' bits");
+        DeviceArray<std::int32_t> sizes(T), packed_sizes(T);
+        Tensor counts(sizes.p, DType::I32, {T}), packed_counts(packed_sizes.p, DType::I32, {T});
+        infernix::ops::screened_head_support(x, head.bf16_tensor, {}, head.screen_weight, head.valid, policy, logits, counts,
+                                             plain, nullptr);
+        cuda(cudaDeviceSynchronize(), "screened_head_support");
+        const auto support = out.host();
+        infernix::ops::screened_head_support(x, {}, packed, head.screen_weight, head.valid, policy, logits, packed_counts,
+                                             work, nullptr);
+        cuda(cudaDeviceSynchronize(), "packed screened_head_support");
+        const auto packed_support = out.host();
+        check(sizes.host() == packed_sizes.host() &&
+                  std::memcmp(packed_support.data(), support.data(), support.size() * 4) == 0,
+              "packed head support T=" + std::to_string(T) + ": the BF16 rows' bits");
         const double packed_us = time_us(run);
         const double rows_us   = time_us([&] {
             infernix::ops::screened_head_logits(x, head.bf16_tensor, {}, head.screen_weight, head.valid, policy, logits, plain,
@@ -1014,6 +1029,72 @@ void packed_case(LogitsHead& head, std::uint64_t seed) {
         const double full_us = time_us([&] { infernix::ops::projection_fp32(x, packed, logits, nullptr); });
         std::cout << "packed head K=" << K << " T=" << T << ": screened " << packed_us << " us, over BF16 rows " << rows_us
                   << " us, full packed head " << full_us << " us\n";
+    }
+    nonfinite_case(head, packed);
+}
+
+// A column of NaN or infinity names only valid rows for the gather (infinity lists none) and leaves no finite logit to draw.
+void nonfinite_case(const LogitsHead& head, const Weight& packed) {
+    const infernix::ops::ScreenedHeadPolicy policy{};
+    for (const std::uint16_t bits : {std::uint16_t{0x7FC0}, std::uint16_t{0x7F80}}) {
+        const std::string label = bits == 0x7F80 ? "an infinite column" : "a NaN column";
+        DeviceArray<std::uint16_t> dx(std::vector<std::uint16_t>(static_cast<std::size_t>(K), bits));
+        const Tensor x(dx.p, DType::BF16, {K, 1});
+        DeviceArray<float> out(static_cast<std::size_t>(head.rows));
+        DeviceArray<std::int32_t> size(std::size_t{1}), listed(static_cast<std::size_t>(policy.rescored));
+        Tensor logits(out.p, DType::FP32, {head.rows, 1}), count(size.p, DType::I32, {1});
+        Tensor rows(listed.p, DType::I32, {policy.rescored, 1}), none;
+        WorkspaceArena work(infernix::ops::screened_head_workspace_bytes(head.rows, 1, policy, K));
+        infernix::ops::screened_head_rows(x, {}, {}, head.screen_weight, head.valid, 1, policy, rows, none, count, work, nullptr);
+        cuda(cudaDeviceSynchronize(), "screened_head_rows");
+        const auto named = listed.host();
+        check(std::all_of(named.begin(), named.end(), [&](int r) { return r >= 0 && r < head.valid; }),
+              label + " names valid rows alone");
+        std::cout << label << " lists " << size.host().front() << " rows\n";
+        infernix::ops::screened_head_support(x, {}, packed, head.screen_weight, head.valid, policy, logits, count, work, nullptr);
+        cuda(cudaDeviceSynchronize(), "screened_head_support");
+        const auto values = out.host();
+        check(std::none_of(values.begin(), values.end(), [](float v) { return std::isfinite(v); }),
+              label + " leaves no finite logit");
+    }
+}
+
+// screened_head_support: exactly the rows screened_head_rows lists under the same policy carry screened_head_logits'
+// rescored values (the dense head's bits) and every other row is -infinity, at each width, with the counts that say
+// whether the support may have been cut. The margins cover min_p 0.005 at temperature 1 and a support past the cap.
+void support_case(const LogitsHead& head, std::uint64_t seed) {
+    const auto columns = make_columns(head.values, head.rows, 8, seed, false);
+    DeviceArray<std::uint16_t> dx(columns);
+    for (const auto& [margin, cap] : {std::pair{8.3F, 256}, std::pair{1000.0F, 64}}) {
+        const infernix::ops::ScreenedHeadPolicy policy{margin, cap};
+        WorkspaceArena work(infernix::ops::screened_head_workspace_bytes(head.rows, 8, policy));
+        for (const std::int32_t T : {1, 3, 8}) {
+            const Tensor x(dx.p, DType::BF16, {K, T});
+            const auto bf16 = head.bf16_rows ? head.bf16_tensor : Tensor{};
+            const auto q8   = head.bf16_rows ? Weight{} : head.q8_weight;
+            DeviceArray<float> out(static_cast<std::size_t>(head.rows) * T);
+            DeviceArray<std::int32_t> sizes(T), listed(static_cast<std::size_t>(cap) * T), counted(T);
+            Tensor logits(out.p, DType::FP32, {head.rows, T}), counts(sizes.p, DType::I32, {T});
+            Tensor rows(listed.p, DType::I32, {cap, T}), values, n(counted.p, DType::I32, {T});
+            infernix::ops::screened_head_support(x, bf16, q8, head.screen_weight, head.valid, policy, logits, counts, work, nullptr);
+            infernix::ops::screened_head_rows(x, bf16, q8, head.screen_weight, head.valid, 1, policy, rows, values, n, work, nullptr);
+            cuda(cudaDeviceSynchronize(), "screened_head_support");
+            const auto rescored = run_logits(head, x, policy, work);
+            std::vector<float> want(static_cast<std::size_t>(head.rows) * T, -std::numeric_limits<float>::infinity());
+            const auto r = listed.host();
+            const auto c = counted.host();
+            for (int t = 0; t < T; ++t) {
+                for (int i = 0; i < c[t]; ++i) {
+                    const auto at = static_cast<std::size_t>(t) * head.rows + r[t * cap + i];
+                    want[at] = rescored[at];
+                }
+            }
+            const auto got = out.host();
+            check(sizes.host() == c && std::memcmp(got.data(), want.data(), got.size() * 4) == 0,
+                  head.label + " support T=" + std::to_string(T) + ": the listed rows alone, exact");
+            check(margin < 100.0F || std::all_of(c.begin(), c.end(), [cap = cap](int kept) { return kept == cap; }),
+                  head.label + " support T=" + std::to_string(T) + ": a cut support says so");
+        }
     }
 }
 
@@ -1040,6 +1121,7 @@ void width_cases(int width, std::uint64_t seed) {
         head.bf16_tensor   = Tensor(head.bf16_rows->p, DType::BF16, {K, head.rows});
         logits_case(head, seed + 303);
         packed_case(head, seed + 303);
+        support_case(head, seed + 303);
     }
     {
         // Recipe B / C's 8-bit LM head; the screen fits its represented values.

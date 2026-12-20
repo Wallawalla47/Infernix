@@ -204,6 +204,7 @@ void ExpertResidency::start_expansions(const ops::offloaded_moe::ExpertShape& sh
 }
 
 void ExpertResidency::sync_copies() {
+    release_loads();
     CUDA_CHECK(cudaStreamSynchronize(copy_stream_));
     if (expand_stream_ != nullptr) { CUDA_CHECK(cudaStreamSynchronize(expand_stream_)); }
 }
@@ -732,6 +733,7 @@ void ExpertResidency::freeze(cudaStream_t compute) {
 void ExpertResidency::before_round(cudaStream_t compute, bool landing, bool walking, std::uint32_t stream_slots) {
     if (resident_) { return; }
     const nvtx::ScopedRange range(nvtx::Name::ResidencyBeforeRound, nvtx::Category::Moe);
+    release_loads();
     decode_round_ = landing;
     if (!frozen_ && freeze_after_ >= 0 && round_ >= static_cast<std::uint64_t>(freeze_after_)) { freeze(compute); }
     // Frozen (INFERNIX_TMP_REPLAY_BENCH): no landing frames, so no staged miss is adopted.
@@ -874,10 +876,12 @@ void ExpertResidency::enqueue_route_download(cudaStream_t compute, std::int32_t 
 }
 
 void ExpertResidency::after_round(cudaStream_t compute, std::int32_t columns, std::size_t per_layer_budget,
-                                  std::span<const std::uint8_t> live, std::span<const std::int32_t> lanes) {
+                                  std::span<const std::uint8_t> live, std::span<const std::int32_t> lanes, bool hold) {
     if (resident_) { return; }
     const RoundPart part{.columns = columns, .budget = per_layer_budget};
+    hold_loads_ = hold && tier_ == nullptr; // the SSD tier counts its queue pins at this boundary
     finish_round(compute, {&part, 1}, live, lanes);
+    hold_loads_ = false;
 }
 
 void ExpertResidency::after_parts(cudaStream_t compute, std::span<const RoundPart> parts) {
@@ -893,6 +897,7 @@ void ExpertResidency::after_parts(cudaStream_t compute, std::span<const RoundPar
 void ExpertResidency::finish_round(cudaStream_t compute, std::span<const RoundPart> parts,
                                    std::span<const std::uint8_t> live, std::span<const std::int32_t> lanes) {
     const nvtx::ScopedRange range(nvtx::Name::ResidencyAfterRound, nvtx::Category::Moe);
+    release_loads();
     auto* table = static_cast<std::int32_t*>(table_host_.data());
     for (auto& pool : pools_) { pool.commands.clear(); }
     if (tier_ != nullptr) { tier_->end_round(); }
@@ -1359,6 +1364,7 @@ ExpertResidency::FrameLease ExpertResidency::split(FrameLease& lease, std::uint6
 
 void ExpertResidency::give_back(FrameLease& lease, cudaStream_t compute) {
     if (!lease.valid()) { return; }
+    release_loads();
     Pool& pool = pools_[lease.pool];
     pool.commands.clear();
     // Decode rounds reserve landing frames for every layer from the scarcest pool (before_round). With
@@ -1393,11 +1399,23 @@ void ExpertResidency::take_loads(std::vector<Command>& commands) {
 }
 
 void ExpertResidency::issue_loads(cudaStream_t compute) {
+    if (load_commands_.empty()) { return; }
+    CUDA_CHECK(cudaEventRecord(table_ready_, compute));
+    if (hold_loads_) {
+        held_ = true;
+        return;
+    }
+    start_loads();
+}
+
+void ExpertResidency::release_loads() {
+    if (std::exchange(held_, false)) { start_loads(); }
+}
+
+void ExpertResidency::start_loads() {
     std::vector<Batch::Load> loads;
     for (const auto& command : load_commands_) { loads.push_back({command.key, command.frame, command.serial}); }
     load_commands_.clear();
-    if (loads.empty()) { return; }
-    CUDA_CHECK(cudaEventRecord(table_ready_, compute));
     CUDA_CHECK(cudaStreamWaitEvent(copy_stream_, table_ready_, 0));
     // A prefill promotes thousands of records (~1.2 s of link at x8): batched copies keep the host
     // free, and an event per group publishes the group's experts as soon as it lands.

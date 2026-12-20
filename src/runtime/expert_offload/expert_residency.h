@@ -368,8 +368,13 @@ public:
     // count as uses nor start promotions (design section 11.3). A layer's landed experts are adopted
     // first and use up its budget: max(0, per_layer_budget - landed) promotions remain. `lanes` (one
     // per row of columns / rows; empty: one row) feed the route predictor of INFERNIX_TMP_ROUTE_PROTECT.
+    // With `hold` the promotions wait for release_loads, or for the next call that needs them issued: the caller
+    // launches its own small work first, which the link would otherwise carry beside them.
     void after_round(cudaStream_t compute, std::int32_t columns, std::size_t per_layer_budget,
-                     std::span<const std::uint8_t> live = {}, std::span<const std::int32_t> lanes = {});
+                     std::span<const std::uint8_t> live = {}, std::span<const std::int32_t> lanes = {},
+                     bool hold = false);
+    // Issues the promotions an after_round held. They wait for nothing launched since on its stream.
+    void release_loads();
     // One prefill call of a round that ran several as one (after_parts): its columns, the promotions one layer's
     // routes may start in it, and its lane (the route predictor's row).
     struct RoundPart {
@@ -434,6 +439,7 @@ private:
     void freeze(cudaStream_t compute);
     // Issues the pending loads (load_commands_) on the copy stream, after the table update on `compute`.
     void issue_loads(cudaStream_t compute);
+    void start_loads();
     // Moves a pool's kCopy commands to load_commands_ (keys are global, so the pool is the key's).
     void take_loads(std::vector<Command>& commands);
     // Tier mode: VRAM evictions among a pool's commands (T3/T5), and Queue pins of the controllers' queues.
@@ -487,6 +493,8 @@ private:
     bool decode_round_               = false; // the round's before_round had `landing`
 
     std::vector<Command> load_commands_; // kCopy commands of every pool, issued together
+    bool hold_loads_ = false;            // this round's promotions wait for release_loads
+    bool held_       = false;            // load_commands_ are such promotions, table_ready_ recorded
     std::vector<std::uint32_t> move_to_, move_from_; // a lend's relocations: destination and source frames
     std::vector<std::uint32_t> group_;
     std::vector<double> amounts_; // seed_prompt's per-key credits of one layer

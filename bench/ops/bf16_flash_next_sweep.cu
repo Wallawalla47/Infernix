@@ -191,7 +191,7 @@ constexpr Shape kShapes[] = {
     {"q35shgu", 1024, 2048, 4096},     // shared expert gate and up
     {"q35shdown", 2048, 512, 4096},    // shared expert down
     {"q35ple", 10240, 2048, 4096},     // per-layer embedding key and value
-    // Mistral 5 served weights. Time the invariant production schedule
+    // Mistral 5's BF16 matrices. Time the invariant production schedule
     // separately from the ordinary registered and candidate prompt tiles.
     {"m5gdpgate", 96, 3072, 16384},
     {"m5index", 132, 3072, 16384},

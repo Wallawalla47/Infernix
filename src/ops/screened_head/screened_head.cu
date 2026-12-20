@@ -94,8 +94,7 @@ template <class W, int Tiles>
 inline constexpr int stage_count = reuse_stage<W, Tiles> ? 3 : 4;
 
 // Dynamic shared memory of the screen kernel: the item ring, the int8 columns, each (column, group)'s
-// FP32 scale and twice its code sum, and the four warps' partial sums (warp 0's slot then holds the
-// item's scores).
+// FP32 scale and twice its code sum, and the four warps' partial sums.
 template <class W, int Tiles>
 constexpr int screen_shared_bytes() {
     constexpr int C = screen_columns<Tiles>();
@@ -210,15 +209,21 @@ __global__ void __launch_bounds__(kScreenThreads, 1) screen_kernel(ScreenParams 
     pdl::enter_streaming();
     quantize_columns<W, Tiles>(p, xq, xs);
 
-    // Thread c < T keeps column c's best rows (descending) and its softmax partial.
-    float best[kListLength];
-    int best_row[kListLength];
+    // Thread `tid` keeps, per tile, the best rows (descending) and the softmax partial of one (row slot, column)
+    // pair: row slot r takes row r of every item. The slots of a column merge once, after the last item.
+    float best[Tiles][kListLength];
+    int best_row[Tiles][kListLength];
+    float slot_max[Tiles], slot_sum[Tiles];
 #pragma unroll
-    for (int j = 0; j < kListLength; ++j) {
-        best[j]     = negative_infinity();
-        best_row[j] = INT_MAX;
+    for (int nt = 0; nt < Tiles; ++nt) {
+#pragma unroll
+        for (int j = 0; j < kListLength; ++j) {
+            best[nt][j]     = negative_infinity();
+            best_row[nt][j] = INT_MAX;
+        }
+        slot_max[nt] = negative_infinity();
+        slot_sum[nt] = 0.0f;
     }
-    float column_max = negative_infinity(), column_sum = 0.0f;
 
     for (int k = 0; k < mine; ++k) {
         cp_wait<kStages - 2>();
@@ -277,65 +282,66 @@ __global__ void __launch_bounds__(kScreenThreads, 1) screen_kernel(ScreenParams 
         }
         __syncthreads();
         const int row0 = (first + k * stride) * kItemRows;
-        for (int e = tid; e < kItemRows * C; e += kScreenThreads) {
+#pragma unroll
+        for (int nt = 0; nt < Tiles; ++nt) {
+            const int e = tid + nt * kScreenThreads, column = e % C, row = row0 + e / C;
             const float v = ((partial[e] + partial[kItemRows * C + e]) + partial[2 * kItemRows * C + e]) +
                             partial[3 * kItemRows * C + e];
-            partial[e] = v;
-            if constexpr (Logits) {
-                const int column = e % C;
-                if (column < p.columns) {
-                    p.logits[static_cast<std::size_t>(column) * p.rows + row0 + e / C] = v;
-                }
-            }
-        }
-        __syncthreads();
-        if (tid < p.columns) {
-            float item_max = negative_infinity();
-#pragma unroll 4
-            for (int r = 0; r < kItemRows; ++r) {
-                const float v = partial[r * C + tid];
-                const int row = row0 + r;
-                if (row >= p.valid_rows) { continue; }
-                item_max = fmaxf(item_max, v);
-                if (!ranks_above(v, row, best[kListLength - 1], best_row[kListLength - 1])) { continue; }
-                // Insert in order with constant indices (registers, no local memory).
-                bool placed = false;
-#pragma unroll
-                for (int i = kListLength - 1; i > 0; --i) {
-                    if (!placed) {
-                        if (ranks_above(v, row, best[i - 1], best_row[i - 1])) {
-                            best[i]     = best[i - 1];
-                            best_row[i] = best_row[i - 1];
-                        } else {
-                            best[i]     = v;
-                            best_row[i] = row;
-                            placed      = true;
-                        }
-                    }
-                }
-                if (!placed) {
-                    best[0]     = v;
-                    best_row[0] = row;
-                }
-            }
+            if (column >= p.columns) { continue; }
+            if constexpr (Logits) { p.logits[static_cast<std::size_t>(column) * p.rows + row] = v; }
+            if (row >= p.valid_rows) { continue; }
+            list_insert(best[nt], best_row[nt], v, row);
             if constexpr (Softmax) {
-                if (item_max > negative_infinity()) {
-                    const float top = fmaxf(column_max, item_max);
-                    float sum       = column_sum * __expf(column_max - top);
-                    for (int r = 0; r < kItemRows && row0 + r < p.valid_rows; ++r) { sum += __expf(partial[r * C + tid] - top); }
-                    column_max = top;
-                    column_sum = sum;
+                if (v != negative_infinity()) {
+                    const float top = fmaxf(slot_max[nt], v);
+                    slot_sum[nt]    = slot_sum[nt] * __expf(slot_max[nt] - top) + __expf(v - top);
+                    slot_max[nt]    = top;
                 }
             }
         }
     }
     pdl::trigger_dependents();
+    __syncthreads(); // every reader of the stages is done: they hold the slots' lists and partials now
+    float2* lists = reinterpret_cast<float2*>(stages); // [C][kItemRows][kListLength]
+    float2* parts = lists + C * kItemRows * kListLength; // [C][kItemRows]
+    static_assert(C * kItemRows * (kListLength + 1) * 8 <= kStages * kStageBytes);
+#pragma unroll
+    for (int nt = 0; nt < Tiles; ++nt) {
+        const int e = tid + nt * kScreenThreads, slot = e % C * kItemRows + e / C;
+#pragma unroll
+        for (int j = 0; j < kListLength; ++j) {
+            lists[slot * kListLength + j] = make_float2(best[nt][j], __int_as_float(best_row[nt][j]));
+        }
+        parts[slot] = make_float2(slot_max[nt], slot_sum[nt]);
+    }
+    __syncthreads();
     if (tid < p.columns) {
+        const float2* own = lists + tid * kItemRows * kListLength;
+#pragma unroll
+        for (int j = 0; j < kListLength; ++j) {
+            best[0][j]     = own[j].x;
+            best_row[0][j] = __float_as_int(own[j].y);
+        }
+        for (int r = 1; r < kItemRows; ++r) {
+            for (int j = 0; j < kListLength; ++j) {
+                const float2 entry = own[r * kListLength + j];
+                const int row      = __float_as_int(entry.y);
+                // A slot's list descends: once one entry ranks below the column's last, so do the rest.
+                if (!ranks_above(entry.x, row, best[0][kListLength - 1], best_row[0][kListLength - 1])) { break; }
+                list_insert(best[0], best_row[0], entry.x, row);
+            }
+        }
         float2* list = p.lists + (static_cast<std::size_t>(tid) * gridDim.x + blockIdx.x) * kListLength;
 #pragma unroll
-        for (int j = 0; j < kListLength; ++j) { list[j] = make_float2(best[j], __int_as_float(best_row[j])); }
+        for (int j = 0; j < kListLength; ++j) { list[j] = make_float2(best[0][j], __int_as_float(best_row[0][j])); }
         if constexpr (Softmax) {
-            p.partials[static_cast<std::size_t>(tid) * gridDim.x + blockIdx.x] = make_float2(column_max, column_sum);
+            float top = negative_infinity(), sum = 0.0f;
+            for (int r = 0; r < kItemRows; ++r) { top = fmaxf(top, parts[tid * kItemRows + r].x); }
+            for (int r = 0; r < kItemRows; ++r) {
+                const float2 part = parts[tid * kItemRows + r];
+                if (part.x != negative_infinity()) { sum += part.y * __expf(part.x - top); }
+            }
+            p.partials[static_cast<std::size_t>(tid) * gridDim.x + blockIdx.x] = make_float2(top, sum);
         }
     }
 }
@@ -567,9 +573,10 @@ __global__ void __launch_bounds__(kSelectThreads) screened_list_kernel(ListParam
     const int n = select_rows(p.lists + static_cast<std::size_t>(column) * p.grid * kListLength, p.grid, p.margin,
                               p.ranks, p.cap, s);
     __syncthreads();
-    // Every slot holds a row (the tail repeats the first), so a gathered tile reads only valid rows.
+    // Every slot holds a row (the tail repeats the first), so a gathered tile reads only valid rows. A column
+    // without a finite score lists none: its slots name row 0.
     for (int i = tid; i < p.cap; i += kSelectThreads) {
-        p.entries[static_cast<std::size_t>(column) * p.cap + i] = s.rows[i < n ? i : 0];
+        p.entries[static_cast<std::size_t>(column) * p.cap + i] = n == 0 ? 0 : s.rows[i < n ? i : 0];
     }
     if (tid == 0) { p.counts[column] = n; }
 }
@@ -651,6 +658,15 @@ __global__ void __launch_bounds__(kSelectThreads) rows_rescore_kernel(RowsRescor
 }
 
 // ---- Host side
+
+// Every element -infinity, sixteen bytes a store.
+__global__ void nothing_kernel(float* logits, std::int64_t packs) {
+    const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+    const float none = negative_infinity();
+    for (std::int64_t i = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x; i < packs; i += stride) {
+        reinterpret_cast<float4*>(logits)[i] = make_float4(none, none, none, none);
+    }
+}
 
 void require(bool condition, const std::string& message) {
     if (!condition) { throw std::invalid_argument("screened_head: " + message); }
@@ -820,9 +836,12 @@ void screened_head_top(const Tensor& x, const Weight& head, const Weight& screen
     });
 }
 
-void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,
-                          std::int32_t valid_rows, const ScreenedHeadPolicy& policy, Tensor& logits,
-                          WorkspaceArena& workspace, cudaStream_t stream) {
+namespace {
+
+// screened_head_logits, or with `support` (its counts) screened_head_support.
+void rescored_logits(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,
+                     std::int32_t valid_rows, const ScreenedHeadPolicy& policy, Tensor& logits, const Tensor* support,
+                     WorkspaceArena& workspace, cudaStream_t stream) {
     validate_policy(policy);
     validate_x(x);
     const std::int32_t hidden = x.ne[0];
@@ -847,19 +866,29 @@ void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight
     require(logits.data != nullptr && logits.dtype == DType::FP32 && logits.is_contiguous() && logits.ne[0] == R &&
                 logits.ne[1] == T && logits.ne[2] == 1 && logits.ne[3] == 1,
             "logits must be contiguous FP32 [R, T]");
+    require(support == nullptr || (support->data != nullptr && support->dtype == DType::I32 && support->is_contiguous() &&
+                                   support->numel() == T && aligned16(logits.data)),
+            "counts must be contiguous I32 [T], logits aligned");
     auto scope            = workspace.scope();
     const Scratch scratch = allocate_scratch(workspace, T, policy.rescored);
     const int grid        = screen_grid(R / kItemRows);
     ScreenParams params   = screen_params(x, screen, valid_rows, scratch);
-    params.logits         = static_cast<float*>(logits.data);
     params.partials       = nullptr;
-    with_width(hidden, [&](auto width) { run_screen<decltype(width), true, false>(params, grid, stream); });
+    if (support != nullptr) {
+        // Before the screen, which waits for it: the rescore's stores come after both.
+        nothing_kernel<<<512, 256, 0, stream>>>(static_cast<float*>(logits.data), logits.numel() / 4);
+        CUDA_CHECK(cudaGetLastError());
+        with_width(hidden, [&](auto width) { run_screen<decltype(width), false, false>(params, grid, stream); });
+    } else {
+        params.logits = static_cast<float*>(logits.data);
+        with_width(hidden, [&](auto width) { run_screen<decltype(width), true, false>(params, grid, stream); });
+    }
     const ListParams list{.lists   = static_cast<const float2*>(scratch.lists.data),
                           .grid    = grid,
                           .margin  = policy.margin,
                           .cap     = policy.rescored,
                           .entries = static_cast<std::int32_t*>(scratch.entries.data),
-                          .counts  = static_cast<std::int32_t*>(scratch.counts.data)};
+                          .counts  = static_cast<std::int32_t*>(support ? support->data : scratch.counts.data)};
     CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kSelectThreads), 0, stream}, screened_list_kernel, list));
     if (rows_bf16) {
         detail::screened_head::bf16_rescore(x, bf16_head.data, R, T, list.entries, list.counts, policy.rescored,
@@ -895,6 +924,20 @@ void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight
                 q8_rescore_kernel<decltype(width)>, q8));
         });
     }
+}
+
+} // namespace
+
+void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,
+                          std::int32_t valid_rows, const ScreenedHeadPolicy& policy, Tensor& logits,
+                          WorkspaceArena& workspace, cudaStream_t stream) {
+    rescored_logits(x, bf16_head, head, screen, valid_rows, policy, logits, nullptr, workspace, stream);
+}
+
+void screened_head_support(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,
+                           std::int32_t valid_rows, const ScreenedHeadPolicy& policy, Tensor& logits, Tensor& counts,
+                           WorkspaceArena& workspace, cudaStream_t stream) {
+    rescored_logits(x, bf16_head, head, screen, valid_rows, policy, logits, &counts, workspace, stream);
 }
 
 void screened_head_rows(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,

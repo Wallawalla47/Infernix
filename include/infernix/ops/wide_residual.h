@@ -75,4 +75,9 @@ void wide_residual_cut_boundary(Tensor& streams, const WideResidualWrite& write,
 void mtp_normalize(const Tensor& first, const Tensor& weight, const Tensor* second,
                    const Tensor* second_weight, Tensor& out, cudaStream_t stream);
 
+// residual += update (or residual += bf16(extra + update)), each sum rounded to BF16 as residual_add
+// rounds it, then the norm above of the new residual into `out`. [3072,T] throughout, disjoint.
+void mtp_add_normalize(const Tensor& update, const Tensor* extra, Tensor& residual, const Tensor& weight,
+                       Tensor& out, cudaStream_t stream);
+
 } // namespace infernix::ops

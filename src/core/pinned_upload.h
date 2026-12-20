@@ -17,4 +17,14 @@ struct PinnedUpload {
 inline constexpr std::size_t kMaxGroupedUploads = 8;
 void upload_pinned_group(std::span<const PinnedUpload> uploads, cudaStream_t stream);
 
+// Several small results written to pinned host memory by one kernel, at most kMaxGroupedUploads, each a whole number
+// of 32-bit words. They wait for no copy engine, whose queue may hold bulk expert copies. The host reads them once
+// the stream has passed the launch. Empty entries are skipped. Capturable: a replay writes the same addresses.
+struct PinnedResult {
+    void* pinned_dst       = nullptr;
+    const void* device_src = nullptr;
+    std::size_t bytes      = 0;
+};
+void store_pinned_group(std::span<const PinnedResult> results, cudaStream_t stream);
+
 } // namespace infernix

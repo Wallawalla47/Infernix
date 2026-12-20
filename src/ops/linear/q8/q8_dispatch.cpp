@@ -17,8 +17,8 @@ struct ShapeEntry {
     ShapeSelector fast = nullptr;
 };
 
-// Mistral 5 Nano's checkpoint-scaled projections: MMA tiles at every width, so a column has the same bits at every T
-// (its column-invariant route, shapes/mistral5.cu, is faster below 64 columns in another reduction order).
+// Mistral 5 Nano's projections in prompt calls: MMA tiles at every width, so a column has the same bits at every T (the
+// column-invariant routes are faster below 64 columns in another reduction order).
 Q8Launch select_q8_mistral5(std::int32_t t) {
     if (t <= 64) return launch_q8_a16_mma_r32_t64;
     if (t <= 96) return launch_q8_a16_mma_r32_t96;
@@ -69,6 +69,8 @@ constexpr std::array kShapes{
     ShapeEntry{4608, 3072, select_q8_mistral5},     ShapeEntry{4096, 3072, select_q8_mistral5},
     ShapeEntry{512, 3072, select_q8_mistral5},      ShapeEntry{12288, 3072, select_q8_mistral5},
     ShapeEntry{3072, 4096, select_q8_mistral5},     ShapeEntry{3072, 12288, select_q8_mistral5},
+    ShapeEntry{3072, 1536, select_q8_mistral5},     ShapeEntry{768, 3072, select_q8_mistral5},
+    ShapeEntry{3072, 768, select_q8_mistral5},
     // NInfer's tunings for its own 2560-wide groupings.
     shape<Q8N6144K2560>(select_q8_n6144_k2560),   shape<Q8N10240K2560>(select_q8_n10240_k2560),
     shape<Q8N12288K2560>(select_q8_n12288_k2560),

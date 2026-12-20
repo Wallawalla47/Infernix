@@ -214,7 +214,8 @@ int q8_mistral5_invariant(infernix::ops::LinearPolicy kPolicy) {
     constexpr int kWide    = 1040;
     int failures = 0;
     for (const auto& shape : {Geometry{4608, 3072, 601U}, Geometry{4096, 3072, 607U}, Geometry{512, 3072, 613U},
-                              Geometry{12288, 3072, 617U}, Geometry{3072, 4096, 619U}, Geometry{3072, 12288, 631U}}) {
+                              Geometry{12288, 3072, 617U}, Geometry{3072, 4096, 619U}, Geometry{3072, 12288, 631U},
+                              Geometry{3072, 1536, 641U}, Geometry{768, 3072, 643U}, Geometry{3072, 768, 647U}}) {
         std::vector<Invocation> calls;
         for (int t : {1, 2, 3, 4, 7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65, 127, 128, 129, 512}) {
             calls.push_back({t, CallForm::Policy, kPolicy});

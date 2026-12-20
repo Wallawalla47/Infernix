@@ -207,6 +207,40 @@ __global__ void mtp_norm_kernel(const Pack* first, const Pack* weight, const Pac
     out[(static_cast<std::size_t>(blockIdx.x) * N + blockIdx.y) * kThreads + threadIdx.x] = src;
 }
 
+// residual_add's rounding: the FP32 sum, then one cast.
+__device__ __forceinline__ __nv_bfloat162 rounded_sum(__nv_bfloat162 a, __nv_bfloat162 b) {
+    const float2 x = __bfloat1622float2(a), y = __bfloat1622float2(b);
+    return __floats2bfloat162_rn(x.x + y.x, x.y + y.y);
+}
+
+template <bool Extra>
+__global__ void mtp_add_norm_kernel(const Pack* update, const Pack* extra, Pack* residual, const Pack* weight,
+                                    Pack* out) {
+    pdl::enter();
+    const auto row = static_cast<std::size_t>(blockIdx.x) * kThreads + threadIdx.x;
+    Pack x = residual[row], u = update[row], gain = weight[threadIdx.x];
+    if constexpr (Extra) {
+        Pack v = extra[row];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) { u.pair(i) = rounded_sum(v.pair(i), u.pair(i)); }
+    }
+    float sum[1] = {};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        x.pair(i) = rounded_sum(x.pair(i), u.pair(i));
+        const float2 v = __bfloat1622float2(x.pair(i));
+        sum[0] += v.x * v.x + v.y * v.y;
+    }
+    residual[row] = x;
+    reduce_columns(sum);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        const float2 v = __bfloat1622float2(x.pair(i));
+        x.pair(i) = __hmul2_rn(__floats2bfloat162_rn(v.x * sum[0], v.y * sum[0]), gain.pair(i));
+    }
+    out[row] = x;
+}
+
 Pack* checked(const Tensor& t, int rows, int columns) {
     if (!t.data || reinterpret_cast<std::uintptr_t>(t.data) % alignof(Pack) ||
         t.dtype != DType::BF16 || t.ne[0] != rows || t.ne[1] != columns || columns <= 0 ||
@@ -263,6 +297,20 @@ void mtp_normalize(const Tensor& first, const Tensor& weight, const Tensor* seco
     const auto kernel = second ? mtp_norm_kernel<2> : mtp_norm_kernel<1>;
     const pdl::LaunchConfig config{dim3(n, count), dim3(kThreads), 0, stream};
     const auto error = pdl::launch_consumer(config, kernel, x, w, y, v, result);
+    if (error != cudaSuccess) { throw std::runtime_error(cudaGetErrorString(error)); }
+}
+
+void mtp_add_normalize(const Tensor& update, const Tensor* extra, Tensor& residual, const Tensor& weight,
+                       Tensor& out, cudaStream_t stream) {
+    const int n = update.ne[1];
+    const auto* u = checked(update, kWidth, n);
+    const auto* e = extra ? checked(*extra, kWidth, n) : nullptr;
+    auto* x = checked(residual, kWidth, n);
+    const auto* w = checked(weight, kWidth, 1);
+    auto* result = checked(out, kWidth, n);
+    const auto kernel = extra ? mtp_add_norm_kernel<true> : mtp_add_norm_kernel<false>;
+    const pdl::LaunchConfig config{dim3(n), dim3(kThreads), 0, stream};
+    const auto error = pdl::launch_consumer(config, kernel, u, e, x, w, result);
     if (error != cudaSuccess) { throw std::runtime_error(cudaGetErrorString(error)); }
 }
 

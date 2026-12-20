@@ -468,6 +468,11 @@ void dispatch_single_parent(const Tensor& x, const Weight& weight, Tensor& qkv, 
         require_matrix(z, kZRows, cols, "z");
         require_single_parent_nonoverlap(x, qkv, z);
         require_q8_parent(weight, kQkvRows + kZRows, kHidden, "gdn_input_proj");
+        if (const int limbs = detail::q8_dual_int8_limbs(routes);
+            limbs == 2 && workspace != nullptr && !column_invariant(policy)) {
+            detail::q8_dual_int8_gdn_input(x, weight, qkv, z, limbs, *workspace, stream);
+            return;
+        }
         detail::launch_q8_n18432_k3072_split(x, weight, qkv, z, column_invariant(policy), stream);
         return;
     }
@@ -967,8 +972,10 @@ std::size_t gdn_input_proj_workspace_capacity_bytes(QType parent_qtype, std::int
         return 0;
     }
     if ((parent_qtype == QType::Q8_G32_FP16 || parent_qtype == QType::BF16) && parent_rows == 18432 && input_rows == 3072) {
-        // Mistral 5's GDP parent: linear's routes need none.
-        return 0;
+        // Mistral 5's GDP parent: linear's routes need none but q8-dual-int8's encoded activations.
+        return parent_qtype == QType::Q8_G32_FP16 && !column_invariant(policy) && detail::q8_dual_int8_limbs(routes) == 2
+                   ? detail::q8_dual_int8_workspace_bytes(parent_rows, input_rows, input_rows, max_tokens, routes)
+                   : 0;
     }
     if (parent_qtype == QType::Q8_G32_FP16 && parent_rows == 12288 && input_rows == 2048) {
         (void)detail::q8_gdn_input_resolve_plan(

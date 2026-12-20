@@ -754,4 +754,42 @@ void upload_pinned_group(std::span<const PinnedUpload> uploads, cudaStream_t str
     }
 }
 
+namespace {
+
+struct ResultGroup {
+    std::uint32_t* dst[kMaxGroupedUploads];
+    const std::uint32_t* src[kMaxGroupedUploads];
+    std::uint32_t words[kMaxGroupedUploads]; // 0: unused
+};
+
+__global__ void store_pinned_group_kernel(ResultGroup group) {
+    for (std::size_t g = 0; g < kMaxGroupedUploads; ++g) {
+        for (std::uint32_t i = threadIdx.x; i < group.words[g]; i += blockDim.x) {
+            group.dst[g][i] = __ldcg(group.src[g] + i);
+        }
+    }
+}
+
+} // namespace
+
+void store_pinned_group(std::span<const PinnedResult> results, cudaStream_t stream) {
+    if (results.size() > kMaxGroupedUploads) { throw std::invalid_argument("too many grouped results"); }
+    ResultGroup group{};
+    std::size_t largest = 0;
+    for (std::size_t g = 0; g < results.size(); ++g) {
+        const auto& r = results[g];
+        if (r.bytes % 4 || r.bytes > 1U << 20 || reinterpret_cast<std::uintptr_t>(r.pinned_dst) % 4 ||
+            reinterpret_cast<std::uintptr_t>(r.device_src) % 4 || (r.bytes && (!r.pinned_dst || !r.device_src))) {
+            throw std::invalid_argument("a grouped result must be whole 32-bit words");
+        }
+        group.dst[g]   = static_cast<std::uint32_t*>(r.pinned_dst);
+        group.src[g]   = static_cast<const std::uint32_t*>(r.device_src);
+        group.words[g] = static_cast<std::uint32_t>(r.bytes / 4);
+        largest        = std::max(largest, r.bytes);
+    }
+    if (largest == 0) { return; }
+    store_pinned_group_kernel<<<1, 128, 0, stream>>>(group);
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace infernix
