@@ -424,8 +424,11 @@ prose, whose greedy text differed from the chain's in 3 of 8 segments, which acc
 [tencent/Qwen4-35B-A3B-DSpine2-b8](https://huggingface.co/tencent/Qwen4-35B-A3B-DSpine2-b8) drafts blocks of seven
 tokens from the target's own state (its attention K/V at the positions its indexer selects and two Gated DeltaNet
 states) through five layers, a bridge of candidate clusters and a causal tail corrector
-([DSpine2](maintainer/dspine2.md)). It runs from its own artifact, converted with
-`tools.convert --components dspine2 --recipe qwen4_35b_a3b_dspine2_nvfp4` (389 MB, the fastest of the four recipes):
+([DSpine2](maintainer/dspine2.md)). It runs from its own artifact, published as
+[Qwen4-35B-A3B-DSpine2-NVFP4-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix)
+(389 MB; the launcher's **Discover** page lists it) and converted with
+`tools.convert --components dspine2 --recipe qwen4_35b_a3b_dspine2_nvfp4`, the smallest of the four recipes and as fast as
+any:
 
 ```bash
 infernix-serve Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix --ngram-volume Qwen4-35B-A3B-NVFP4-Infernix.ngram \
@@ -439,14 +442,15 @@ of four or more decode plain, measured faster), block verification, `--draft-tre
 GDN states and every KV storage but `vq2` and `k4v2`, which it refuses. It takes about 575 MB of VRAM beside its
 weights for tables derived from the head and embedding.
 
-It is not the recommended drafter. On Dense8 with INT8 KV (RTX 5090, short prompts) it decoded about 12 % slower than
+It is an option for long agent contexts, not the default drafter. On Dense8 with INT8 KV (RTX 5090, short prompts) it decoded about 12 % slower than
 DFlash2 greedy at one request (536 tok/s on 2026-12-20 against DFlash2's 607 the day before) and 12-23 % slower at two to
 four: a whole proposal costs 1.22 ms against 0.45, so with `--draft-tokens auto` it stops early where more drafts would
 not pay. It beats decoding without a drafter at one and two requests, is level at three, and from four on decodes plain.
 After long prompts it decoded 464 and 678 tok/s against DFlash2's 470 and 590 (prompts of 8,233 and 10,640 tokens). On
 the sampled agentic replay (2026-12-20, prompts of 25K-125K tokens at `--max-context 262144`, two lanes) it decoded 9.1 %
 faster one request at a time and 0.8 % faster at the replay's own batching, and it left 3.5 % less KV
-([measurements](maintainer/dspine2.md#speed-against-dflash2)).
+([measurements](maintainer/dspine2.md#speed-against-dflash2)). On the FP8 artifact, whose experts are in RAM, it was 6-14 %
+slower on short prompts at one to four requests, and 7 % and 14 % faster after those two long prompts.
 
 ## Routes and precision
 

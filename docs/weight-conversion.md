@@ -241,9 +241,10 @@ python3 -m tools.convert \
 It stores neither the embedding nor the head (the model's bind at load). The converter folds the reference's gates and
 scales into their projections (each product formed in FP64 and rounded to BF16 once), concatenates the projections
 that read one input, and refuses a checkpoint whose config asks for other mathematics than Tencent's reference.
-`qwen4_35b_a3b_dspine2_nvfp4` (recommended, 389 MB) stores the 14 projection shapes the NVFP4 linear registers for it
+`qwen4_35b_a3b_dspine2_nvfp4` (recommended, 389 MB, published as
+[Qwen4-35B-A3B-DSpine2-NVFP4-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix)) stores the 14 projection shapes the NVFP4 linear registers for it
 in NVFP4 (MSE scales, 16-bit activations) and the rest Q8; `_nvfp4_mlp` only the MLP (570 MB), `_q8` every projection
-Q8 (664 MB) and `_bf16` the checkpoint's values (2.27 GB). On an RTX 5090 the three quantized ones decoded within 2 %
+Q8 (664 MB) and `_bf16` the checkpoint's values (1.25 GB). On an RTX 5090 the three quantized ones decoded within 2 %
 of each other greedy, and Q8 11 % slower sampled at one request; NVFP4 leaves the most VRAM for KV cache.
 
 Inkling 2 Mini's DFlash2 drafter ([incoai/Inkling-2-Mini-DFlash2](https://huggingface.co/incoai/Inkling-2-Mini-DFlash2))

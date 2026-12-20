@@ -1107,7 +1107,7 @@ def qwen4_35b_a3b_dspine2_nvfp4(model, recipe, sources):
 
 
 def qwen4_35b_a3b_dspine2_bf16(model, recipe, sources):
-    """The DSpine2 drafter's BF16 checkpoint values, every projection as stored (2.27 GB)."""
+    """The DSpine2 drafter's BF16 checkpoint values, every projection as stored (1.25 GB)."""
     _dspine2(model, recipe, projections="bf16", mlp="bf16")
 
 

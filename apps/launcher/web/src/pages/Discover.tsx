@@ -102,12 +102,12 @@ function EntryCard({
             ))}
           </div>
         ) : null}
-        {entry.drafter_repo || recommendedNgram ? (
+        {entry.drafter || recommendedNgram ? (
           <div className="flex flex-col gap-1 rounded-lg bg-muted/50 px-3 py-2 text-xs text-muted-foreground">
-            {entry.drafter_repo ? (
+            {entry.drafter ? (
               <span className="flex items-center gap-1.5">
                 <Sparkles className="size-3.5 shrink-0" />
-                Pairs with the DFlash2 drafter ({repoName(entry.drafter_repo)})
+                {entry.drafter.optional ? "Optional" : "Pairs with the"} {entry.drafter.name} drafter ({repoName(entry.drafter.repo)})
               </span>
             ) : null}
             {recommendedNgram ? (

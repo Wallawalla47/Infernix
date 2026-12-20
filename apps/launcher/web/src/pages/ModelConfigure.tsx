@@ -498,14 +498,14 @@ function DrafterField({ model, form, library }: { model: ModelArtifact; form: Fo
         dspine
           ? "Tencent's DSpine drafter artifact, verified as DFlash2's drafts. Measured at one request: 12-17 % faster on code, 0-4 % on sampled prose, 5-6 % slower on short chats. Naming it selects --spec dspine (Auto never picks it). None by default."
           : dspine2
-            ? "Tencent's DSpine2 drafter artifact, verified as DFlash2's drafts: it reads the model's own attention and recurrent state, so it accepts more drafts on long contexts, but its proposal costs four times DFlash2's. Measured: 17-27 % slower at one request, level at eight. Naming it selects --spec dspine. None by default."
+            ? "Tencent's DSpine2 drafter artifact, verified as DFlash2's drafts: it reads the model's own attention and recurrent state, so it accepts more drafts on long contexts, but its proposal takes longer. Measured on NVFP4 Dense8 against the bundled DFlash2: 9 % faster one request at a time in an agentic replay (prompts of 25K-125K tokens), 12-23 % slower on short prompts at one to four requests, level at eight. On FP8: 7-14 % faster after long prompts, 6-14 % slower on short ones. Naming it selects --spec dspine. None by default."
             : "Inco AI's DFlash2 drafter, a companion artifact to the model. It is 8-11 % faster than the model's own MTP drafter; with --spec auto, naming it selects it. None by default: Auto then uses a companion it finds alone beside the model, else the model's own drafter."
       }
       usage={
         dspine
           ? "Choose it for long agent and coding sessions; leave None for short chats. It takes no tree verification or proposal head."
           : dspine2
-            ? "Leave None: the bundled DFlash2 drafter decoded faster in every measured case."
+            ? "Choose it for agent sessions with long contexts that mostly send one request at a time. Leave None for short prompts or several requests at once."
             : "Choose it: it is the recommended drafter for this model. With None the model's own MTP drafter runs."
       }
     >
@@ -531,9 +531,11 @@ function DrafterField({ model, form, library }: { model: ModelArtifact; form: Fo
         </div>
       ) : compatible.length === 0 && dspine2 ? (
         <div className="text-xs text-muted-foreground">
-          No DSpine2 drafter in your folders: convert Tencent&apos;s{" "}
-          <code className="font-mono text-[11px]">tencent/Qwen4-35B-A3B-DSpine2-b8</code> with{" "}
-          <code className="font-mono text-[11px]">tools.convert --components dspine2</code> (389 MB).
+          No DSpine2 drafter in your folders.{" "}
+          <Link to="/discover" className="font-medium text-foreground underline-offset-4 hover:underline">
+            Download Qwen4-35B-A3B-DSpine2-NVFP4-Infernix
+          </Link>{" "}
+          (389 MB).
         </div>
       ) : compatible.length === 0 ? (
         <div className="text-xs text-muted-foreground">

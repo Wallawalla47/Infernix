@@ -17,7 +17,12 @@
         "DFlash2"
       ],
       "approx_bytes": 24018723361,
-      "drafter_repo": null,
+      "drafter": {
+        "repo": "wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix",
+        "name": "DSpine2",
+        "note": "optional: faster than the bundled DFlash2 on long agent contexts, slower on short prompts",
+        "optional": true
+      },
       "ngram_options": [
         {
           "repo": "wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix",
@@ -59,7 +64,12 @@
         "DFlash2"
       ],
       "approx_bytes": 40110949646,
-      "drafter_repo": null,
+      "drafter": {
+        "repo": "wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix",
+        "name": "DSpine2",
+        "note": "optional: faster than the bundled DFlash2 on long agent contexts, slower on short prompts",
+        "optional": true
+      },
       "ngram_options": [
         {
           "repo": "wallawalla47/Qwen4-35B-A3B-FP8-Infernix",
@@ -95,7 +105,12 @@
         "DFlash2"
       ],
       "approx_bytes": 25976439940,
-      "drafter_repo": null,
+      "drafter": {
+        "repo": "wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix",
+        "name": "DSpine2",
+        "note": "optional: faster than the bundled DFlash2 on long agent contexts, slower on short prompts",
+        "optional": true
+      },
       "ngram_options": [
         {
           "repo": "wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix",
@@ -137,7 +152,12 @@
         "DFlash2"
       ],
       "approx_bytes": 24018765273,
-      "drafter_repo": null,
+      "drafter": {
+        "repo": "wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix",
+        "name": "DSpine2",
+        "note": "optional: faster than the bundled DFlash2 on long agent contexts, slower on short prompts",
+        "optional": true
+      },
       "ngram_options": [
         {
           "repo": "wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix",
@@ -172,7 +192,12 @@
         "DFlash2"
       ],
       "approx_bytes": 25976481855,
-      "drafter_repo": null,
+      "drafter": {
+        "repo": "wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix",
+        "name": "DSpine2",
+        "note": "optional: faster than the bundled DFlash2 on long agent contexts, slower on short prompts",
+        "optional": true
+      },
       "ngram_options": [
         {
           "repo": "wallawalla47/Qwen4-35B-A3B-NVFP4-Infernix",
@@ -208,7 +233,12 @@
         "DFlash2"
       ],
       "approx_bytes": 40110977681,
-      "drafter_repo": null,
+      "drafter": {
+        "repo": "wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix",
+        "name": "DSpine2",
+        "note": "optional: faster than the bundled DFlash2 on long agent contexts, slower on short prompts",
+        "optional": true
+      },
       "ngram_options": [
         {
           "repo": "wallawalla47/Qwen4-35B-A3B-FP8-Infernix",
@@ -228,6 +258,25 @@
       "notes": "Its repository carries no n-gram volume; Qwen's FP8 volume is the table it stores. Needs a 32 GB GPU and about 50 GB of free RAM."
     },
     {
+      "repo": "wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix",
+      "title": "Qwen4-35B-A3B DSpine2 drafter",
+      "family": "qwen4-35b-a3b",
+      "kind": "drafter",
+      "description": "Tencent's DSpine2 drafter in NVFP4, an optional drafter for the Qwen4-35B-A3B artifacts. On the NVFP4 Dense8 artifact it decoded 9 % faster than the bundled DFlash2 one request at a time in a sampled agentic replay (25K-125K-token prompts), and 12-23 % slower on short prompts at one to four requests. On the FP8 artifact it was 7-14 % faster after long prompts and 6-14 % slower on short ones.",
+      "recommended": false,
+      "source_repo": "tencent/Qwen4-35B-A3B-DSpine2-b8",
+      "tags": [
+        "DSpine2",
+        "drafter",
+        "NVFP4",
+        "389 MB"
+      ],
+      "approx_bytes": 388878852,
+      "drafter": null,
+      "ngram_options": [],
+      "notes": "Never used unless you choose it: open the model's Configure page and pick it under Speculative decoding, DSpine2 drafter. It runs in place of DFlash2 and leaves about 3.5 % less KV cache."
+    },
+    {
       "repo": "wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Dense8-Infernix",
       "title": "Qwen3.8-Flash-Next NVIDIA NVFP4 Dense8",
       "family": "qwen3.8-flash-next",
@@ -243,7 +292,12 @@
         "262K context"
       ],
       "approx_bytes": 76867265280,
-      "drafter_repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
+      "drafter": {
+        "repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
+        "name": "DFlash2",
+        "note": "8-11 % faster decode than MTP",
+        "optional": false
+      },
       "ngram_options": [
         {
           "repo": "wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Dense8-Infernix",
@@ -285,7 +339,12 @@
         "MTP"
       ],
       "approx_bytes": 80370610944,
-      "drafter_repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
+      "drafter": {
+        "repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
+        "name": "DFlash2",
+        "note": "8-11 % faster decode than MTP",
+        "optional": false
+      },
       "ngram_options": [
         {
           "repo": "wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Infernix",
@@ -327,7 +386,12 @@
         "MTP"
       ],
       "approx_bytes": 56755219968,
-      "drafter_repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
+      "drafter": {
+        "repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
+        "name": "DFlash2",
+        "note": "8-11 % faster decode than MTP",
+        "optional": false
+      },
       "ngram_options": [
         {
           "repo": "wallawalla47/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-Infernix",
@@ -368,7 +432,12 @@
         "MTP"
       ],
       "approx_bytes": 132689672704,
-      "drafter_repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
+      "drafter": {
+        "repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
+        "name": "DFlash2",
+        "note": "8-11 % faster decode than MTP",
+        "optional": false
+      },
       "ngram_options": [
         {
           "repo": "wallawalla47/Qwen3.8-Flash-Next-FP8-Infernix",
@@ -402,7 +471,12 @@
         "MoE"
       ],
       "approx_bytes": 77375571200,
-      "drafter_repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
+      "drafter": {
+        "repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
+        "name": "DFlash2",
+        "note": "8-11 % faster decode than MTP",
+        "optional": false
+      },
       "ngram_options": [
         {
           "repo": "wallawalla47/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix",
@@ -436,7 +510,12 @@
         "MoE"
       ],
       "approx_bytes": 76536650752,
-      "drafter_repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
+      "drafter": {
+        "repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
+        "name": "DFlash2",
+        "note": "8-11 % faster decode than MTP",
+        "optional": false
+      },
       "ngram_options": [
         {
           "repo": "wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Infernix",
@@ -484,7 +563,12 @@
         "MoE"
       ],
       "approx_bytes": 77695446016,
-      "drafter_repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
+      "drafter": {
+        "repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
+        "name": "DFlash2",
+        "note": "8-11 % faster decode than MTP",
+        "optional": false
+      },
       "ngram_options": [
         {
           "repo": "wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Infernix",
@@ -531,7 +615,12 @@
         "MoE"
       ],
       "approx_bytes": 76302074624,
-      "drafter_repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
+      "drafter": {
+        "repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
+        "name": "DFlash2",
+        "note": "8-11 % faster decode than MTP",
+        "optional": false
+      },
       "ngram_options": [
         {
           "repo": "wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Infernix",
@@ -572,7 +661,12 @@
         "MoE"
       ],
       "approx_bytes": 77375558912,
-      "drafter_repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
+      "drafter": {
+        "repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
+        "name": "DFlash2",
+        "note": "8-11 % faster decode than MTP",
+        "optional": false
+      },
       "ngram_options": [
         {
           "repo": "wallawalla47/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix",
@@ -619,7 +713,12 @@
         "MoE"
       ],
       "approx_bytes": 76865512192,
-      "drafter_repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
+      "drafter": {
+        "repo": "wallawalla47/Qwen3.8-Flash-Next-DFlash2-Infernix",
+        "name": "DFlash2",
+        "note": "8-11 % faster decode than MTP",
+        "optional": false
+      },
       "ngram_options": [
         {
           "repo": "wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Infernix",
@@ -645,7 +744,7 @@
         "776 MB"
       ],
       "approx_bytes": 776075776,
-      "drafter_repo": null,
+      "drafter": null,
       "ngram_options": [],
       "notes": null
     },
@@ -666,7 +765,7 @@
         "vision"
       ],
       "approx_bytes": 22205738944,
-      "drafter_repo": null,
+      "drafter": null,
       "ngram_options": [],
       "notes": null
     },
@@ -687,7 +786,7 @@
         "vision"
       ],
       "approx_bytes": 20943661216,
-      "drafter_repo": null,
+      "drafter": null,
       "ngram_options": [],
       "notes": null
     },
@@ -706,7 +805,7 @@
         "vision"
       ],
       "approx_bytes": 22783240452,
-      "drafter_repo": null,
+      "drafter": null,
       "ngram_options": [],
       "notes": null
     },
@@ -725,7 +824,7 @@
         "DFlash2"
       ],
       "approx_bytes": 21600126976,
-      "drafter_repo": null,
+      "drafter": null,
       "ngram_options": [],
       "notes": null
     },
@@ -744,7 +843,7 @@
         "DFlash2"
       ],
       "approx_bytes": 23719715844,
-      "drafter_repo": null,
+      "drafter": null,
       "ngram_options": [],
       "notes": null
     },
@@ -763,7 +862,7 @@
         "DFlash2"
       ],
       "approx_bytes": 22783240704,
-      "drafter_repo": null,
+      "drafter": null,
       "ngram_options": [],
       "notes": null
     },
@@ -782,7 +881,7 @@
         "DFlash2"
       ],
       "approx_bytes": 23719715844,
-      "drafter_repo": null,
+      "drafter": null,
       "ngram_options": [],
       "notes": null
     },
@@ -801,7 +900,7 @@
         "DFlash2"
       ],
       "approx_bytes": 20437521664,
-      "drafter_repo": null,
+      "drafter": null,
       "ngram_options": [],
       "notes": null
     },
@@ -820,7 +919,7 @@
         "MTP"
       ],
       "approx_bytes": 17495538688,
-      "drafter_repo": null,
+      "drafter": null,
       "ngram_options": [],
       "notes": null
     },
@@ -839,7 +938,7 @@
         "MTP"
       ],
       "approx_bytes": 18324354820,
-      "drafter_repo": null,
+      "drafter": null,
       "ngram_options": [],
       "notes": null
     },
@@ -858,7 +957,7 @@
         "DFlash"
       ],
       "approx_bytes": 22790484480,
-      "drafter_repo": null,
+      "drafter": null,
       "ngram_options": [],
       "notes": null
     },
@@ -877,7 +976,7 @@
         "vision"
       ],
       "approx_bytes": 75331296516,
-      "drafter_repo": null,
+      "drafter": null,
       "ngram_options": [],
       "notes": "The routed experts need about 70 GiB of system RAM."
     },
@@ -896,7 +995,7 @@
         "preliminary"
       ],
       "approx_bytes": 75864907776,
-      "drafter_repo": null,
+      "drafter": null,
       "ngram_options": [],
       "notes": "The routed experts need about 70 GiB of system RAM."
     }

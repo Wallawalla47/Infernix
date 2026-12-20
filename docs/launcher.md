@@ -199,7 +199,9 @@ folder levels deep, reading file headers only:
 - **Drafters**: artifacts without a text component, matched to the models whose architecture and shape they were
   trained for: DFlash2 companions such as `Qwen3.8-Flash-Next-DFlash2-Infernix.infernix`, and DSpine drafters
   (`Qwen3.8-27B-DSpine-b16-Infernix.infernix`, in the QAD-Exact 27B repository's `drafter` folder) for the
-  Qwen3.8-27B, and DSpine2 drafters (`tools.convert --components dspine2`) for Qwen4-35B-A3B.
+  Qwen3.8-27B, and DSpine2 drafters
+  ([`Qwen4-35B-A3B-DSpine2-NVFP4-Infernix.infernix`](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix))
+  for Qwen4-35B-A3B.
 - **N-gram volumes**: `.ngram` files of Qwen3.8-Flash-Next, matched to the models that can read them:
   a model's own table first, then FP8, NVFP4, IQ4_NL and BF16 (an FP8 table without a recorded scale
   serves only its own artifact). A model is started without `--ngram-volume` only when the file beside
@@ -266,7 +268,8 @@ files found and write `--draft-model` and `--ngram-volume`. On the Qwen3.8-27B t
 drafter**, an opt-in for long agent and coding sessions (never a default): naming one writes `--spec dspine` and
 drops `--lm-head-draft`, which DSpine refuses, and clearing it returns to `--spec auto`; the
 **Speculative decoding** select offers DSpine there too. On Qwen4-35B-A3B it is the **DSpine2 drafter**, which
-the launcher never chooses either (the bundled DFlash2 decoded faster in every measured case): naming one writes
+the launcher never chooses either (it is for long agent contexts at one request; the bundled DFlash2 is faster on
+short prompts): naming one writes
 `--spec dspine` and drops `--lm-head-draft` (the full head drafted faster), and clearing it returns to `--spec auto`. The **LoRA adapter** picker (the dense
 27Bs, Qwen4-35B-A3B and Inkling 2) lists the adapters found, those of the model's base first (another base's is marked, and
 picking it warns), or takes a folder or file elsewhere, and writes `--lora`. That picker, the **Ablation sidecar**
@@ -389,8 +392,8 @@ refuses auto there: the launcher leaves `--max-context auto` out of such a launc
 
 A model whose native context is already the most `infernix-serve` serves (1,048,576 tokens: Qwen4-35B-A3B) has no
 **YaRN factor** field, and a saved `--rope-yarn-factor` is left out of its launches. Qwen4-35B-A3B's artifacts bundle
-their DFlash2 drafter, which `--spec auto` uses, so they have no **DFlash2 drafter** picker either; a Qwen4-35B-A3B
-artifact without a bundled DFlash2 (a bare conversion) takes a drafter artifact there.
+their DFlash2 drafter, which `--spec auto` uses, so their drafter picker offers only the optional DSpine2 drafter; a Qwen4-35B-A3B
+artifact without a bundled DFlash2 (a bare conversion) takes a DFlash2 drafter artifact there too.
 
 The launcher sets `--host`, `--port`, `--model-id` (the model id), `--any-model-name`,
 `--log-stats-panel off` and `--log-colours off` itself; they are removed from saved parameters.
@@ -400,7 +403,8 @@ The launcher sets `--host`, `--port`, `--model-id` (the model id), `--any-model-
 **Discover** lists the published Infernix conversions and NInfer's official artifacts. **Download**
 lists the repository's files with their sizes (the model's parts are selected) and suggests what the
 model also needs, unless a compatible one is already in a model folder: Qwen3.8-Flash-Next's DFlash2
-drafter and an n-gram volume (the recommended table preselected). A model repository's `drafter` folder (the
+drafter and an n-gram volume (the recommended table preselected). Qwen4-35B-A3B's DSpine2 drafter is offered there too, unticked: it is used only
+once you choose it on the model's **Configure** page. A model repository's `drafter` folder (the
 QAD-Exact 27B's DSpine drafter) is listed as a drafter and left unselected. Choose the destination folder with
 the folder browser; by default each repository gets its own subfolder. Any other repository can be
 entered by its `owner/name`.

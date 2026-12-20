@@ -50,9 +50,10 @@ python3 -m tools.convert \
 | `qwen4_35b_a3b_dspine2_nvfp4` (recommended) | every one of the 14 shapes the NVFP4 linear registers for it NVFP4 (MSE scales, 16-bit activations), the rest Q8 | 389 MB |
 | `qwen4_35b_a3b_dspine2_nvfp4_mlp` | the layers' MLP NVFP4, the rest Q8 | 570 MB |
 | `qwen4_35b_a3b_dspine2_q8` | every one `q8_g32_fp16` | 664 MB |
-| `qwen4_35b_a3b_dspine2_bf16` | the checkpoint's BF16 | 2.27 GB |
+| `qwen4_35b_a3b_dspine2_bf16` | the checkpoint's BF16 | 1.25 GB |
 
-The format changes acceptance and speed, never output: the target verifies every draft. Dense8, INT8 KV, eight lanes,
+The recommended artifact is published as [Qwen4-35B-A3B-DSpine2-NVFP4-Infernix](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix).
+The format changes acceptance and speed only: the target verifies every draft. Dense8, INT8 KV, eight lanes,
 `--draft-tokens auto`, 2 x 256 tokens a worker (2026-12-18, RTX 5090), tok/s:
 
 | Recipe | 1 greedy | 2 | 4 | 8 | 1 sampled | 8 sampled |
@@ -273,6 +274,24 @@ DSpine2's rounds ran 4.0 % faster than in the sampled replay of 2026-12-18 (165.
 32-64K and 6 % at 64K and over (6-9 requests a group). The round speed covers the work of both 2026-12-19 and 2026-12-20, which the replay did not separate. The greedy
 replay was not repeated.
 
+With the routed experts in RAM (the FP8 artifact with its own n-gram volume, INT8 KV, four lanes, `--max-context 32768`,
+256 tokens a request, 2026-12-20; DFlash2 as the launcher's `auto` with the proposal head), tok/s greedy / sampled, means of
+two runs. DSpine2's ran about 15 minutes after DFlash2's, not interleaved:
+
+| Requests | DFlash2 | DSpine2 | DSpine2 against DFlash2 |
+|---|---|---|---|
+| 1 | 324 / 320 | 298 / 302 | −8.0 % / −5.7 % |
+| 2 | 463 / 449 | 423 / 407 | −8.6 % / −9.3 % |
+| 4 | 605 / 542 | 523 / 496 | −13.5 % / −8.3 % |
+| 1, after 8,233 tokens of C++, greedy | 258 | 276 | +6.7 % |
+| 1, after a 10,640-token guide, greedy | 306 | 348 | +13.9 % |
+
+Tokens a round were 2.50-2.55 against 2.37-2.48 at one request, 2.31-2.37 against 1.84-1.91 after the C++ and 3.16-3.20
+against 2.33-2.35 after the guide. Its round prices are estimates there (`kDSpine2ProposalCost`) and rounds of up to seven
+requests draft, as DFlash2's do; neither was tuned. Until `drafter_bytes` was fixed that day the FP8 artifact did not start
+with this drafter. On NVIDIA's Dense8 artifact (one run each, one request) it decoded 543 / 525 against 630 / 609, and 486 and
+602 against 500 and 556 after the two long prompts.
+
 Measured choices (same conditions; the first four with the proposal before the speed work):
 
 - `--draft-tokens auto` against a fixed 7: 621.5-658.4 against 557.7-607.7 tok/s at one lane (A B B A), so auto
@@ -328,6 +347,8 @@ Measured choices (same conditions; the first four with the proposal before the s
   the length `calibrated_draft_length` gives the whole block (20,000 random cases).
 - `infernix_pdl_wait_check`: no DSpine2 kernel loads a producer's output before its wait (Windows SASS; the Linux list
   has not been updated for these kernels).
+- `infernix_qwen4_wide_plan_dspine2_real_test` (`INFERNIX_QWEN4_DSPINE2`, Qwen4-35B-A3B's FP8 artifact): the engine starts
+  with the experts in RAM and every wide prompt call stays within its plan.
 - `tests/convert/test_dspine2.py`: the published config converts; another mathematics is refused; the folds.
 - The model level: `tools/dspine2/accept.py` replays the bit-exact target's dumped states (server template, four
   prompts) through `reference.py` (K = 64 candidates, NVFP4 fake quantization): 3.98 / 4.55 / 2.12 / 2.39 tokens a

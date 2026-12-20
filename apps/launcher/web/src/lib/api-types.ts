@@ -978,8 +978,10 @@ export interface CatalogEntry {
   source_repo: string | null;
   tags: string[];
   approx_bytes: number;
-  /** What the model also needs, as catalog repos ("Wallawalla47/...") or repo:file pairs. */
-  drafter_repo: string | null;
+  /** A drafter artifact for the model, in a repository of its own. `optional`: offered but not preselected (the
+   * model drafts without it), and never used until a configuration names it. */
+  drafter: { repo: string; name: string; note: string; optional: boolean } | null;
+  /** The n-gram volumes the model runs with. */
   ngram_options: { repo: string; file: string; format: NgramFormat; bytes: number; recommended: boolean }[];
   notes: string | null;
 }

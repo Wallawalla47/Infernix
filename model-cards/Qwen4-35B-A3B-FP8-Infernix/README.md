@@ -147,6 +147,26 @@ proposal head) gave the plain runs' tokens; on `--reproducible` eight requests a
 alone; images were answered with the tower in VRAM and offloaded alike. These were functional checks, not
 benchmarks.
 
+### Optional: the DSpine2 drafter
+
+[Qwen4-35B-A3B-DSpine2-NVFP4-Infernix](https://huggingface.co/Wallawalla47/Qwen4-35B-A3B-DSpine2-NVFP4-Infernix)
+(389 MB) is Tencent's DSpine2 drafter for this model. It is an alternative to the bundled DFlash2 drafter for long agent
+sessions that mostly send one request at a time. On this artifact (INT8 KV, four lanes, 2026-12-20,
+256 tokens a request) it decoded 14 % faster than DFlash2 after a 10,640-token guide (348 against 306 tok/s) and 7 %
+faster after 8,233 tokens of C++ (276 against 258). On short prompts it was 6-14 % slower at one to four requests.
+
+It runs only when you name its file; otherwise DFlash2 drafts as before:
+
+```bat
+infernix-serve.exe Qwen4-35B-A3B-FP8-Infernix-00001-of-00002.infernix --ngram-volume <nvme dir>\Qwen4-35B-A3B-FP8-Infernix.ngram ^
+  --max-context 262144 --kv-dtype int8 --spec auto --draft-tokens auto ^
+  --draft-model Qwen4-35B-A3B-DSpine2-NVFP4-Infernix.infernix
+```
+
+Leave out `--lm-head-draft` with it: after long prompts the full head drafts faster. In the launcher, download it on
+**Discover** and choose it on this model's **Configure** page. It needs a build from `main` of 20 December 2026 or later;
+the release windows-2026.12.15 does not have it.
+
 It serves the OpenAI Chat Completions and Responses APIs and the Anthropic Messages API. The
 [Qwen4-35B-A3B guide](https://github.com/Wallawalla47/Infernix/blob/main/docs/qwen4-35b-a3b.md) covers the routes,
 reasoning effort, tools, images and video, experts in RAM, and conversion.

@@ -6,7 +6,7 @@ import type { CatalogEntry, Library } from "@/lib/api-types";
 import { envNamesCaseless, envRowProblem, idleMinutes, rebaseDraft, sameEnv } from "@/lib/configs";
 import { formatSeconds } from "@/lib/format";
 import { routeOfHref } from "@/lib/leave-guard";
-import { adapterFolderName, hasDrafterFor, hasNgramVolumeFor } from "@/lib/library";
+import { adapterFolderName, hasDrafterFor, hasNgramVolumeFor, preselectsDrafter } from "@/lib/library";
 import { cleanPath, parseRepo, pathCrumbs, trialSidecarName } from "@/lib/utils";
 
 export function run(): string[] {
@@ -158,7 +158,7 @@ export function run(): string[] {
     const entry = {
       repo: "owner/Qwen4-Flash",
       family: "qwen3.8-flash-next",
-      drafter_repo: "owner/Qwen4-Flash-drafter",
+      drafter: { repo: "owner/Qwen4-Flash-drafter", name: "DFlash2", note: "", optional: false },
       ngram_options: [{ repo: "owner/ngram", file: "flash.ngram", format: "fp8", bytes: 1, recommended: true }],
     } as unknown as CatalogEntry;
     const lib = (drafterFor: string[], volumeFor: string[]) =>
@@ -174,6 +174,11 @@ export function run(): string[] {
     const absent = { models: [], drafters: [{ file_name: "other.infernix", compatible_models: [] }], ngram_volumes: [{ file_name: "flash.ngram", compatible_models: [] }] } as unknown as Library;
     check(hasNgramVolumeFor(entry, absent), "while the model is not installed, the entry's own volume file counts");
     check(!hasDrafterFor(entry, absent), "...and an unrelated drafter does not");
+    // A drafter the model is meant to run with is ticked until the library has one; an optional one never is.
+    const optional = { ...entry, drafter: { ...entry.drafter, optional: true } } as CatalogEntry;
+    check(preselectsDrafter(entry, absent) && !preselectsDrafter(entry, lib(["m1"], [])), "a missing drafter is preselected, one in the library is not");
+    check(!preselectsDrafter(optional, absent), "an optional drafter is offered, not preselected");
+    check(!preselectsDrafter({ ...entry, drafter: null } as CatalogEntry, absent), "an entry without a drafter preselects none");
   }
 
   // RX-913: after a save, a field not touched since it was sent takes the saved copy (another tab's change to it
