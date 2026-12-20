@@ -10,7 +10,7 @@
 // and an exact int64 row sum. The narrow width is eight columns, or four where eight columns'
 // encoded blocks would not fit in shared memory (K 4304 and 4608). Wider calls run the exact wide
 // expert route's grouped integer tensor-core kernel (wide_expert_a16.cuh) on the matrix as one job,
-// its tile columns the call's columns, in passes of at most kWideColumns columns that bound the
+// its tile columns the call's columns (tiled_tail: the Muse head's last ones apart), in passes of at most kWideColumns columns that bound the
 // encoded activations' workspace: 128-row blocks by 64-column tiles, K in 128-element stages. The vision
 // matrices' 4304 rows (fc1) and 4304-element K (fc2) are not whole blocks and stages; the kernel runs
 // partial last ones (its limb rows are zero past K, so a short stage's stale units add exact zeros,
@@ -821,10 +821,27 @@ void wide_pass(const WidePlan& plan, const Weight& weight, const std::uint16_t* 
     wide::launch_a16<DenseMatrix<D>>(call, 0, DenseEpilogue<D, F32>{plan.x_emax, out, weight.weight_multiplier}, stream);
 }
 
+// A pass over 64 columns costs the Muse head 1.56 ms however few of them it has, one over 16 of the tile route 0.57 ms (RTX 5090,
+// 20 December 2026): the columns past the last whole 64 take the tile route in up to this many passes.
+constexpr int kTilePasses = 2;
+template <class D>
+constexpr int tiled_tail(int columns) {
+    const int tail = columns % wide::kTileColumns;
+    return kTiled<D> && columns > kTileColumns16 && tail <= kTilePasses * kTileColumns16 ? tail : 0;
+}
+
 template <class D>
 void run(const Tensor& x, const Weight& weight, Tensor& out, WorkspaceArena& workspace, cudaStream_t stream) {
     require_operands<D>(x, weight, out);
     const int columns = x.ne[1];
+    if (const int tail = tiled_tail<D>(columns); tail != 0) {
+        for (int first = 0, n = 0; first < columns; first += n) {
+            n = first < columns - tail ? columns - tail : std::min(kTileColumns16, columns - first);
+            Tensor part = out.slice(1, first, n);
+            run<D>(x.slice(1, first, n), weight, part, workspace, stream);
+        }
+        return;
+    }
     const bool f32    = out.dtype == DType::FP32;
     auto scope        = workspace.scope();
     if constexpr (kTiled<D>) {
@@ -876,7 +893,12 @@ void run(const Tensor& x, const Weight& weight, Tensor& out, WorkspaceArena& wor
 
 std::size_t rg16_linear_workspace_bytes(std::int32_t rows, std::int32_t input_rows, std::int32_t columns) {
     require(columns > 0, "empty call");
-    return with_dense(rows, input_rows, [&]<class D>() {
+    return with_dense(rows, input_rows, [&]<class D>() -> std::size_t {
+        if (const int tail = tiled_tail<D>(columns); tail != 0) {
+            const auto part = [&](int n) { return rg16_linear_workspace_bytes(rows, input_rows, n); };
+            return std::max({part(std::min(tail, kTileColumns16)), part(tail > kTileColumns16 ? tail - kTileColumns16 : tail),
+                             columns > tail ? part(columns - tail) : 0});
+        }
         WorkspaceLayoutBuilder layout;
         if (kTiled<D> && columns >= kTileMinColumns && columns <= kTileColumns16) {
             (void)carve_tile<D>(layout, columns);

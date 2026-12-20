@@ -12,7 +12,9 @@
 #include "core/device.h"
 #include "core/layout.h"
 #include "core/vram_budget.h"
+#include "infernix/ops/readout_logits.h"
 #include "infernix/ops/speculative_tree.h"
+#include "infernix/ops/token_constraint.h"
 #include "infernix/types.h"
 #include "models/ablate/turns.h"
 #include "models/muse_glimmer/execution/trunk.h"
@@ -24,7 +26,6 @@
 #include "runtime/speculative/ngram_proposer.h"
 
 #include <algorithm>
-#include "infernix/ops/readout_logits.h"
 
 #include <array>
 #include <chrono>
@@ -73,10 +74,12 @@ struct ProgramSpec {
 struct ProgramLayout {
     ProgramSpec spec;
     TargetStateLayout state;
-    LayoutRegion workspace, sample, configs, taps;
+    LayoutRegion workspace, sample, sample_top, configs, taps;
     LayoutRegion path_rows; // TrunkCall::paths
     TensorRegion call_words, prompt_words, sample_positions, sampled, nonfinite, count_ids;
-    TensorRegion readout_ids, readout_work, readout_record; // ops::readout_logits of one column: its ids, then their count
+    TensorRegion readout_ids, readout_counts, readout_work, readout_record; // ops::readout_logits of a column a lane
+    TensorRegion constraint_words, constraint_record; // ops::constrain_logits of a lane's column: ConstraintWords, then its records
+    LayoutRegion penalties; // ops::TokenPenalty a sampled column
     TensorRegion logits, counts, masks, support;
     TensorRegion cut_lanes; // a gated spec's TrunkCall::cut_lanes
     std::size_t bytes = 0;
@@ -292,12 +295,16 @@ private:
     void settle_tree(PendingBatch& batch, const TreeRound& tree, std::span<const std::uint32_t> reached);
 
     // ---- sampling ------------------------------------------------------------------------------------
-    // Samples every column of the last call and licenses each row's prefix; `extents`: the drafts a row verifies; `fills`: run
-    // behind the draw, launched while the host still waits for it and not waited for.
+    // Samples every column of the last call and licenses each row's prefix; `extents`: the drafts a row verifies; `readouts`: of a
+    // prompt call, each row's or null; `fills`: run behind the draw, launched while the host still waits for it and not waited for.
     [[nodiscard]] PendingBatch draw(std::span<const SequenceHandle> rows, std::uint32_t width,
                                     std::span<const std::uint32_t> extents, bool prefill, runtime::TokenMaskProvider* masks,
-                                    PromptReadout* readout, const TreeRound* tree = nullptr, std::span<const ContextFill> fills = {});
+                                    std::span<PromptReadout* const> readouts, const TreeRound* tree = nullptr,
+                                    std::span<const ContextFill> fills = {});
     void read_logits(std::uint32_t column);
+    // A step constraint on the device: the row's permitted tokens keep their logits, and its record is copied to the host.
+    void constrain_column(const Lane& l, std::uint32_t slot, std::uint32_t column);
+    [[nodiscard]] ConstrainedDraw constrained_draw(const Lane& l, std::uint32_t slot) const;
 
     // ---- --dynamic-ablation ---------------------------------------------------------------------------
     // bf16p: marks a lane free of rows with no packed form; and its least position with one since (after a wait), or none.
@@ -371,7 +378,9 @@ private:
     std::vector<std::uint32_t> masks_;
     std::vector<float> host_logits_;
     std::array<ConstrainedDraw, kMaxLanes> draws_;
-    PinnedHostBuffer readout_{ops::kReadoutRecord * sizeof(float)};
+    PinnedHostBuffer readout_{std::size_t{kMaxLanes} * ops::kReadoutRecord * sizeof(float)};
+    static constexpr int kConstraintRecord = ops::kTokenConstraintRecord + ops::kTokenObserveRecord;
+    PinnedHostBuffer constraint_{std::size_t{kMaxLanes} * kConstraintRecord * sizeof(float)};
     PinnedHostBuffer readback_{(2 * kMaxVerifyColumns + kMaxLanes) * sizeof(std::int32_t)}; // draw's tokens and errors, bf16p's flags
     cudaEvent_t drafted_ = nullptr, drawn_ = nullptr;
 

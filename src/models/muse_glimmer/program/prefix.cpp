@@ -2,7 +2,12 @@
 // the global layers, a snapshot the lane's sliding-window rings (the drafter's beside the target's) and its partial page.
 //
 // The target's ring keeps one unit more than the window, so after a call that ended at E an image still serves a snapshot
-// at any of the last reach() positions before E: a prompt call is cut for a snapshot only farther back than that.
+// at any of the last capture_reach() positions before E: a prompt call is cut for a snapshot only farther back than that.
+//
+// The drafter's ring holds its window alone. An image taken at E for a frontier F holds, in the slots of positions
+// [F - 2048, E - 2048), the rows of [F, E). Whatever resumes at F writes those slots first, with its own rows of [F, ...): a
+// later round reads one of them as it stands only when fewer than E - F tokens followed, and then a few of the oldest of 2,048
+// rows the drafter conditions on are others. Its drafts may differ there; no token does.
 
 #include "models/muse_glimmer/execution/dflash2_drafter.h"
 #include "models/muse_glimmer/program/program.h"
@@ -21,8 +26,8 @@ namespace pc    = runtime::prefix_cache;
 namespace paged = runtime::paged_prefix;
 
 std::uint32_t Program::capture_reach() const noexcept {
-    // A position F reads keys from F - 2047 on: the target's ring holds [E - 2112, E), the drafter's [E - 2048, E).
-    return drafter_ ? 1U : kRingSpareRows;
+    // A position F reads keys from F - 2047 on: the target's ring holds [E - 2112, E).
+    return kRingSpareRows;
 }
 
 void Program::start_prefix(const ContextCacheOptions& options) {

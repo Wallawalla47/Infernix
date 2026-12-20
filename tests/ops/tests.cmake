@@ -273,6 +273,12 @@ infernix_add_family_op_test(infernix_vocabulary_rejection_test FAMILY sampling
 infernix_add_family_op_test(infernix_sampling_support_test FAMILY sampling
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sampling_support.cpp"
   LIBRARIES infernix_ops)
+infernix_add_family_op_test(infernix_sample_top_k_test FAMILY sampling
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sample_top_k.cpp"
+  LIBRARIES infernix_ops)
+infernix_add_family_op_test(infernix_token_penalties_test FAMILY sampling
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_token_penalties.cpp"
+  LIBRARIES infernix_ops)
 infernix_add_family_op_test(infernix_linear_topk_test FAMILY sampling
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_linear_topk.cu"
   LIBRARIES infernix_ops)

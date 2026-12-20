@@ -59,7 +59,8 @@ Decoding uses width 1; with the drafter, also one column more than the drafts a 
 starts the first two layers while the host launches the rest (`CallGraph`).
 
 A prompt runs in calls of 2,048 tokens, or of 1,024 while other requests are active, so they wait less for their next token. Short
-prompts, or short ends of cached ones, of up to 64 tokens share one call (`prefill_joins`). Neither choice changes a bit. After the last
+prompts, or short ends of cached ones, of up to 64 tokens share one call (`prefill_joins`), decisions (`/v1/decide`) among them: each
+row has a readout of its own. Neither choice changes a bit. After the last
 layer's keys and values only the rows the output head reads go on; a call that gives no token ends there.
 
 A prompt call's projections run on tensor-map (TMA) tiles of 128 or 256 tokens from 129 to 256 columns on. From 256 columns the MLP
@@ -84,7 +85,9 @@ second over its lanes, from the drafts' probabilities, calibrated on what each l
 at startup and by every round. Where plain rounds are faster it stops proposing, and tries the drafter again after 2, 4, 8 and
 then every 16 rounds.
 
-Only the lanes that can verify drafts are in the drafter's batch, and the policy prices a proposal by their number. While the host reads
+Only the lanes that can verify drafts are in the drafter's batch, and the policy prices a proposal by their number. A lane whose copied
+text promises nearly as much as its drafts would stays out of it (`DraftPolicy::proposers`). A request of one token, such as a decision,
+fills no drafter rows at all, except for a snapshot. While the host reads
 a round's draw, the GPU already projects its columns for the drafter (`DFlash2Drafter::project`); the keys and values enter the drafter's
 rings once the Engine has decided what each lane accepts, so no rejected column ever reaches a ring or a snapshot.
 
@@ -97,6 +100,13 @@ The drafter ranks its candidates through a 2-bit copy of the output head and com
 (`--no-head-screens` turns that off); the drafts are the same. `--ngram-draft-tokens` also proposes text copied from the request
 itself, up to 63 tokens, when the round policy expects it to beat the drafter. With `--ngram-archive-mib` the copies may also come from
 the session's earlier requests, where those match more of the last tokens than the request's own text does.
+
+**The draw.** Every sampled column of a call is drawn on the GPU in one go. Presence and frequency penalties are taken off the logits first
+(`ops::apply_token_penalties`): a column's counts are the lane's, which the commit keeps, and the drafts before it in its row, so a
+penalised request verifies drafts like any other and gets the tokens it would get one at a time. When every row is greedy or has a top-k
+of at most 64, `ops::sample_top_k` finds the candidates in one pass over the logits and draws from them; other rows, and those beside
+them, take the support mask and the general draw. Both give the same tokens. A step-constrained row (`/v1/decide` with steps) has its
+logits constrained and its record written on the GPU as well. It still verifies no drafts, because it reports every draw.
 
 **Draft trees.** With `--draft-tree-nodes` or `--ngram-tree-nodes` a round of one request may verify up to three paths of drafts, or
 of copies, in one call (`program/trees.cpp`). Each path is a row of the call that continues the same lane, so the state is not copied:
@@ -117,6 +127,10 @@ have without the pause.
 **Prefix cache.** The shared paged cache (`runtime::paged_prefix`) with its Host and SSD tiers, and pressure relief when the
 machine runs short of RAM. A continued prompt restores the local rings' rows as well as the global pages. A snapshot before position 2,048
 moves only the rows written so far (`LaneImagePart::position_bytes`): 256 tokens in, 14.8 MiB of a lane's 120.4 with the drafter's.
+
+A prompt call is cut for a snapshot only where the snapshot lies more than 64 tokens before the call's end; a nearer one is taken from the
+rings as the call leaves them. The target's ring keeps 64 positions more than its window for that. The drafter's ring does not: the few oldest
+of the 2,048 rows it conditions on may then be newer ones, which can change a draft and never a token.
 
 A snapshot never ends inside an image or in the rest of the block an image begins in: its key would be the tokens alone, which are
 the same for every image of that size.
@@ -144,7 +158,8 @@ Commentary is published as content; Meta's response template drops it.
 The tower normalizes them on the GPU, encodes an item when a prompt call first needs its rows, and writes the rows over the
 text embeddings before layer 0. Attention is the shared packed kernel (`ops::packed_softmax_attention`) and the first MLP
 matrix the shared W4A16 one; the MXFP8 projections are the tower's own. The tower never attends across frame groups, so a video is
-encoded in runs of groups within the buffers of one image. With `--vision-offload on` its weights lie in pinned RAM, and each of
+encoded in runs of groups within the buffers of one image. Where prompts with media alternate, the rows of a run not read yet wait in host
+memory, so no run is encoded twice. With `--vision-offload on` its weights lie in pinned RAM, and each of
 the 50 blocks is copied into one of two device slots while the block before it runs (a 4,096-token image: 795 ms against 790,
 198 MiB of weights on the device against 1,650). The prefix cache's block keys include each item's place, size and patches.
 
@@ -329,6 +344,40 @@ Three more changes show only through the server (four lanes; the same build with
 | First token of a second turn after about 410 cached tokens, median of 24: only a short snapshot's live rows are copied | 32.5 ms | 29.5 ms |
 | 256 tokens of the one request that can draft beside three with a penalty, 6 runs: only its lane is proposed for | 0.708 s | 0.630 s |
 
+The pass of 20 December over the design's proposals kept these. Each is against the same build with that change switched off; the
+requests' tokens are the same:
+
+| | Before | After |
+|---|---:|---:|
+| One request with a presence penalty of 0.5, which now drafts, greedy, 12 texts | 94.5 tok/s | 289.3 tok/s |
+| The same, sampled, 8 texts | 94.4 tok/s | 184.7 tok/s |
+| One sampled request (temperature 1, top-p 0.95, top-k 64) with the compact draw | 183.3 tok/s | 188.2 tok/s |
+| The draw alone, 16 and 128 columns | 241, 785 us | 29, 74 us |
+| Eight decisions in one prompt call, 16 and 64 tokens each | 100.4, 112.3 ms | 18.1, 36.6 ms |
+| A request of one token, which fills no drafter rows, after 256 / 1,024 / 4,096 tokens | 21.8 / 72.3 / 282.4 ms | 20.4 / 71.4 / 279.0 ms |
+| Two requests verifying 16 columns each, four verifying 8 (4 texts): the output head takes 32 columns in two passes of 16 | 391, 579 tok/s | 397, 589 tok/s |
+| Three requests that copy from their own text beside one that writes prose, `--ngram-draft-tokens 31`, 24 texts, two pairs | 1,445, 1,442 tok/s | 1,479, 1,476 tok/s |
+
+With eight sampled requests the compact draw went from 694 to 713 tok/s, but the rounds chose other draft lengths there. Prompts with images whose
+calls alternate encode each run once (no time measured), and step-constrained decisions make their records on the GPU (no time measured).
+
+Through `infernix-serve` with eight lanes, all of the changes above and one more, two starts without and two with them, medians; the answers were the
+same in all 90 comparisons:
+
+| | Before | After |
+|---|---:|---:|
+| A decision of one question (30) | 50.8, 50.3 ms | 39.0, 38.9 ms |
+| A decision of eight questions over one text (20) | 400, 401 ms | 311, 309 ms |
+| First token of a first turn of about 400 tokens (20) | 61.8, 61.5 ms | 50.6, 50.5 ms |
+| First token of a second turn that adds a long message (20) | 53.2, 53.2 ms | 41.8, 42.0 ms |
+| First token of a second turn that adds a short one (20) | 30.5, 30.6 ms | 30.7, 30.5 ms |
+| 400 tokens with a presence penalty, which soon repeat themselves (7) | 96 tok/s | 806 tok/s |
+| From the start to the first accepted request | 7.8, 7.4 s | 6.5, 6.4 s |
+
+The first-token gains come from the one more change: a snapshot up to 64 tokens before the end of a prompt call no longer needs a call of its
+own when the drafter is loaded. The start is shorter because each call is timed once instead of twice; over 56 calls the one time differed from
+the better of two by 0.2 % on average and 1.9 % at most.
+
 The cut blocks gain nothing where a call fills its rounds or the history is short: 400 tokens after 2,048 and 8,192 took 0.2 and 0.7 %
 longer, and a 32,768-token prompt in calls of 1,024 0.2 %.
 
@@ -344,9 +393,16 @@ Tried and left out:
 - The 128-token tile for the MLP's down projection above 1,152 columns: slower than the 256-token one.
 - 8-bit activations for the drafter's MLP, and a third 4-bit term for the prompts' projections: no gain. 4-bit ones for the drafter's MLP
   could save 1 % of a round at most since its GEMMs take several row tiles, before any draft they lose; not run.
-- Judged from traces, not built: queueing a prompt call behind the one before it (0.15 % of a prompt is idle between calls), attention
-  without the empty segments of a short context (at most 0.3 % of a round), one fused MLP kernel for a round's columns (at most 0.9 %),
-  and fusing a prompt's short last call into the one before (2,048 and 64 tokens take as long as 1,024 and 1,088).
+- Judged from traces, not built: queueing a prompt call behind the one before it (0.15 % of a prompt is idle between calls), one fused MLP
+  kernel for a round's columns (at most 0.9 %), and packing the next attention input in the residual kernel (at most 0.8 % of a prompt).
+- Attention blocks of four positions counted from a call's first position instead of the context's start, with the blocks of a short context
+  bounded: the round after 1,024 / 32,768 / 131,072 tokens took 12.44 / 13.29 / 15.44 ms against 12.35 / 13.17 / 15.38 with seven drafts, and
+  12.85 / 13.77 against 12.91 / 13.79 with fifteen.
+- The last two prompt calls cut evenly where the last one would be short: 142.4 ms against 135.1 for 2,049 tokens, 292.0 against 284.4 for
+  4,160, and 2,674 against 2,623 for 32,832.
+- The drafter's two candidate tables in host memory (197 MiB of VRAM saved): 282.5 tok/s against 292.6, slower on all 8 texts.
+- A round's price by the sum of its lanes' contexts instead of the longest one: eight lanes took 34.4 ms a round after 2,048 tokens and 34.7 after
+  32,768, so there is little to price.
 - INT8 rows without the integer paths, as `--reproducible --kv-dtype int8` still runs them, are no faster than BF16 ones: first token
   1.3 % later after 32,768 tokens and 3.3 % after 131,072 (19 December's kernels).
 

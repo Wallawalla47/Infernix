@@ -161,6 +161,31 @@ int main(int argc, char** argv) {
             }
             std::cout << "steps: " << legal << " of " << steps.tokens << " draws legal, " << equal
                       << " with the same logits after a pause and in other prompt calls, " << coded_equal << " with INT8 keys and values\n";
+            { // The same steps recorded on the device, with tokens observed, against the host's records of the same logits.
+                ProgramSpec spec{.lanes = 2, .context = kContext, .chunk = 640, .prompt_terms = true};
+                spec.pages = minimum_pages(spec) * 2;
+                Program program(load.instance->trunk, plan_program(spec), device);
+                Driver driver(program, frontend);
+                Request host = steps;
+                for (std::uint32_t i = 0; i < steps.tokens; ++i) { host.constraint.observe.push_back({text.at(200 + i), 7, static_cast<TokenId>(kTargetVocabSize) - 1}); }
+                Request on_device                   = host;
+                on_device.constraint.capture_logits = false;
+                double worst                        = 0;
+                for (Request* r : {&host, &on_device}) {
+                    driver.start(*r, 1);
+                    driver.run({&r, 1});
+                }
+                bool agree = host.out == on_device.out && on_device.draws.size() == steps.tokens;
+                for (std::size_t i = 0; agree && i < steps.tokens; ++i) {
+                    const auto &a = host.draws[i], &b = on_device.draws[i];
+                    agree = b.logits.empty() && a.token == b.token && a.probabilities.size() == b.probabilities.size() && a.observed_logprobs.size() == b.observed_logprobs.size();
+                    for (std::size_t k = 0; agree && k < a.probabilities.size(); ++k) { worst = std::max(worst, std::abs(double{a.probabilities[k]} - b.probabilities[k])); }
+                    for (std::size_t k = 0; agree && k < a.observed_logprobs.size(); ++k) { worst = std::max(worst, std::abs(double{a.observed_logprobs[k]} - b.observed_logprobs[k])); }
+                    worst = std::max({worst, std::abs(double{a.log_mass} - b.log_mass), std::abs(double{a.top_logprob} - b.top_logprob)});
+                }
+                std::cout << "steps on the device: largest difference from the host's records " << worst << '\n';
+                if (!agree || !(worst < 1e-4)) { throw std::runtime_error("a step's record on the device differs from the host's"); }
+            }
             { // A readout, on the device, against FP64 log-probabilities of the logits the same prompt call gave above.
                 ProgramSpec spec{.lanes = 2, .context = kContext, .chunk = 640, .prompt_terms = true};
                 spec.pages = minimum_pages(spec) * 2;
@@ -327,7 +352,40 @@ int main(int argc, char** argv) {
             same(plain[i], r, std::string(names[i]) + ", drafted alone");
             accepted[i] = r.accepted;
             if (i < 2 && (r.rounds == 0 || r.accepted == 0)) { throw std::runtime_error("no draft was verified and accepted"); }
-            if (i == 2 && r.rounds != 0) { throw std::runtime_error("a penalized request verified drafts"); }
+            if (i == 2 && (r.rounds == 0 || r.accepted == 0)) { throw std::runtime_error("a penalized request verified no draft"); }
+        }
+        { // Penalties whose counts change within a round: text that repeats itself, with both, with a negative one, drawn and greedy.
+            for (const int kind : {0, 1, 2, 3}) {
+                Request serial = copying[kind & 1];
+                serial.sampling.presence_penalty  = kind < 2 ? 0.6F : -0.2F;
+                serial.sampling.frequency_penalty = kind < 2 ? 0.35F : 0.0F;
+                Request paused = serial, beside = serial, other = requests[0];
+                {
+                    ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = 640};
+                    spec.pages = minimum_pages(spec);
+                    Program eager(load.instance->trunk, plan_program(spec), device);
+                    Driver alone(eager, frontend);
+                    Request* const row = &serial;
+                    alone.start(serial, 0);
+                    alone.run({&row, 1});
+                }
+                drafted.force_trees(kind == 2);
+                Request* const row = &paused;
+                driver.start(paused, 0);
+                for (int n = 0; n < 3; ++n) { driver.round({&row, 1}); }
+                driver.replay(paused, 1);
+                driver.run({&row, 1});
+                drafted.force_trees(false);
+                const std::string what = "penalties, case " + std::to_string(kind);
+                same(serial, paused, what + ", paused and recomputed");
+                std::vector<Request*> rows{&beside, &other};
+                driver.start(beside, 1), driver.start(other, 0);
+                driver.run(rows);
+                same(serial, beside, what + ", beside another");
+                same(plain[0], other, what + ", the other");
+                std::cout << "  " << beside.rounds << " rounds with drafts, " << beside.accepted << " accepted\n";
+                if (beside.rounds == 0) { throw std::runtime_error("a penalized request verified no draft"); }
+            }
         }
         {
             std::vector<Request> together = requests;
@@ -366,6 +424,37 @@ int main(int argc, char** argv) {
             for (std::size_t i = 0; i < brief.size(); ++i) {
                 same(alone[i], grouped[i], "a prompt of " + std::to_string(brief[i].ids.size()) + " tokens, in one call with two others");
                 if (grouped[i].accepted * 2 < alone[i].accepted) { throw std::runtime_error("a group's prompt did not reach the drafter"); }
+            }
+            // Decisions: one token and a readout each, and one request without, in one call; each as in its own.
+            std::vector<Request> asked = brief, apart = brief;
+            rows.clear();
+            for (std::size_t i = 0; i < asked.size(); ++i) {
+                for (auto* const list : {&asked, &apart}) {
+                    Request& r = (*list)[i];
+                    r.tokens   = 1;
+                    if (i != 1) { r.readout_tokens = i == 0 ? std::vector<TokenId>{5, 99} : std::vector<TokenId>{text.at(9), 0, static_cast<TokenId>(kTargetVocabSize) - 1}; }
+                }
+                driver.start(apart[i], 0);
+                Request* const row = &apart[i];
+                driver.run({&row, 1});
+                rows.push_back(&asked[i]);
+            }
+            driver.start_group(rows);
+            driver.run(rows);
+            for (std::size_t i = 0; i < asked.size(); ++i) {
+                const auto &a = apart[i].readout, &b = asked[i].readout;
+                if (apart[i].out != asked[i].out || a.has_value() != b.has_value() || a.has_value() != (i != 1) ||
+                    (a && (a->top_token != b->top_token || a->top_logprob != b->top_logprob || a->logprobs != b->logprobs || a->logprobs.size() != asked[i].readout_tokens.size()))) {
+                    throw std::runtime_error("a grouped decision differs from its own call's");
+                }
+            }
+            { // The lanes that skipped the drafter's fill draft as before for their next requests.
+                Request after = requests[0];
+                Request* const row = &after;
+                driver.start(after, 0);
+                driver.run({&row, 1});
+                same(plain[0], after, "greedy, on a lane a decision used");
+                if (after.accepted * 2 < accepted[0]) { throw std::runtime_error("a decision left its lane's drafter behind"); }
             }
         }
         for (const std::size_t i : {std::size_t{0}, std::size_t{1}}) {

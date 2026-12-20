@@ -3,7 +3,8 @@
 // Muse Glimmer 1.5's vision tower as a Program runs it: the weights, one encoded run and its scratch. The tower never
 // attends across an item's frame groups (an image is one, a video one every two frames), so an item is encoded in runs of
 // as many whole groups as the buffers hold, when a prompt call first needs their rows, and overlaid on the text embeddings.
-// A run stays encoded until another one is: a prompt call that continues it only copies.
+// A run stays encoded until another one is: a prompt call that continues it only copies. Where another lane's prompt needs the
+// buffer before a run was read to its end, the rows left wait in host memory and come back by a copy.
 //
 // The weights lie on the device, or (--vision-offload on) in pinned RAM: an encode then copies each block into one of two
 // device slots while the block before it runs.
@@ -43,10 +44,25 @@ public:
     // [6656, count] text embeddings of those positions.
     void overlay(const std::shared_ptr<const std::vector<PromptMedia>>& media, std::uint32_t first, std::uint32_t count,
                  std::uint16_t* embeddings, cudaStream_t stream);
+    [[nodiscard]] std::uint64_t encoded_runs() const noexcept { return encoded_; }
 
 private:
     class Stream;
     void encode(const PromptMedia& item, std::uint32_t first_group, std::uint32_t groups, cudaStream_t stream);
+    // A run by its media, item and first group, and its projected rows not read yet.
+    struct Run {
+        std::weak_ptr<const std::vector<PromptMedia>> media;
+        std::size_t index   = 0;
+        std::uint32_t group = 0;
+        std::size_t next = 0, rows = 0;
+    };
+    struct ParkedRun {
+        Run run;
+        PinnedHostBuffer rows; // from run.next on
+    };
+    void park(cudaStream_t stream);
+    [[nodiscard]] bool unpark(const std::shared_ptr<const std::vector<PromptMedia>>& media, std::size_t index, std::uint32_t group,
+                              std::size_t row, cudaStream_t stream);
 
     std::unique_ptr<Stream> streamed_; // null: the weights lie on the device
     vision::CudaTowerWeights weights_;
@@ -65,10 +81,9 @@ private:
     vision::CudaPoolTaps* merge_     = nullptr;
     std::span<std::uint16_t> scratch_;
     std::span<std::byte> codec_, tiles_;
-    // The encoded run.
-    std::weak_ptr<const std::vector<PromptMedia>> held_;
-    std::size_t held_index_   = 0;
-    std::uint32_t held_group_ = 0;
+    Run held_; // the encoded run
+    std::vector<ParkedRun> parked_;
+    std::uint64_t encoded_ = 0;
 };
 
 } // namespace infernix::models::muse_glimmer

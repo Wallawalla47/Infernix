@@ -2,7 +2,9 @@
 #include "runtime/prefix_cache/prefix_holds.h"
 
 #include "infernix/ops/sampling.h"
+#include "infernix/ops/sample_top_k.h"
 #include "infernix/ops/sampling_support.h"
+#include "infernix/ops/token_penalties.h"
 #include "models/muse_glimmer/execution/dflash2_drafter.h"
 #include "models/muse_glimmer/vision/tower.h"
 #include "runtime/prefix_cache/block_hash.h"
@@ -99,6 +101,7 @@ ProgramLayout plan_program(const ProgramSpec& spec) {
                                               : TextTrunk::workspace_bytes(spec.chunk, columns, spec.lora != 0),
                                 256, "Muse trunk workspace");
     plan.sample    = layout.add(ops::sampling_workspace_capacity_bytes(kVocab, 1, sampled), 256, "Muse sampling workspace");
+    plan.sample_top = layout.add(ops::sample_top_k_workspace_bytes(kVocab, sampled), 256, "Muse top-k workspace");
     plan.configs   = layout.add(sizeof(ops::SamplingConfig) * columns, 256, "Muse sampling configs");
     if (spec.drafts != 0) {
         plan.taps = layout.add(DFlash2Drafter::kFeatureRowBytes * std::max(spec.chunk, columns), 256, "Muse drafter features");
@@ -113,9 +116,14 @@ ProgramLayout plan_program(const ProgramSpec& spec) {
     plan.sampled          = layout.add_tensor(DType::I32, {sampled}, 256, "Muse sampled tokens");
     plan.nonfinite        = layout.add_tensor(DType::I32, {sampled}, 256, "Muse sampling status");
     plan.count_ids        = layout.add_tensor(DType::I32, {static_cast<int>(spec.chunk)}, 256, "Muse counted tokens");
-    plan.readout_ids      = layout.add_tensor(DType::I32, {ops::kReadoutIds + 1}, 256, "Muse readout tokens");
-    plan.readout_work     = layout.add_tensor(DType::FP32, {ops::kReadoutTileWords * ops::readout_tiles(kVocab), 1}, 256, "Muse readout tiles");
-    plan.readout_record   = layout.add_tensor(DType::FP32, {ops::kReadoutRecord, 1}, 256, "Muse readout record");
+    const int lanes       = static_cast<int>(spec.lanes);
+    plan.readout_ids      = layout.add_tensor(DType::I32, {ops::kReadoutIds, lanes}, 256, "Muse readout tokens");
+    plan.readout_counts   = layout.add_tensor(DType::I32, {lanes}, 256, "Muse readout counts");
+    plan.readout_work     = layout.add_tensor(DType::FP32, {ops::kReadoutTileWords * ops::readout_tiles(kVocab), lanes}, 256, "Muse readout tiles");
+    plan.readout_record   = layout.add_tensor(DType::FP32, {ops::kReadoutRecord, lanes}, 256, "Muse readout records");
+    plan.constraint_words = layout.add_tensor(DType::I32, {2 + ops::kTokenConstraintChoices + ops::kTokenObserveTokens, lanes}, 256, "Muse step constraints");
+    plan.constraint_record = layout.add_tensor(DType::FP32, {ops::kTokenConstraintRecord + ops::kTokenObserveRecord, lanes}, 256, "Muse step records");
+    plan.penalties        = layout.add(sizeof(ops::TokenPenalty) * columns, 256, "Muse token penalties");
     plan.logits  = layout.add_tensor(DType::FP32, {kVocab, std::max(sampled, static_cast<int>(spec.score_rows))}, 256,
                                      "Muse logits");
     plan.counts  = layout.add_tensor(DType::I32, {kVocab, static_cast<int>(spec.lanes)}, 256, "Muse token counts");
@@ -199,9 +207,10 @@ void Program::stage_startup_call(std::uint32_t batch, std::uint32_t width, bool 
 }
 
 void Program::measure_rounds() {
+    bool awake      = false;
     const auto time = [&](auto&& launch) {
         double best = 0;
-        for (int run = 0; run < 2; ++run) { // the first also wakes the clocks
+        for (int run = 0; run < (awake ? 1 : 2); ++run) { // the first of all also wakes the clocks
             device_.synchronize();
             const auto began = std::chrono::steady_clock::now();
             launch();
@@ -209,6 +218,7 @@ void Program::measure_rounds() {
             const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - began).count();
             best            = run == 0 ? ms : std::min(best, ms);
         }
+        awake = true;
         return best;
     };
     std::array<DFlash2Drafter::Anchor, kMaxLanes> anchors{};
@@ -701,6 +711,7 @@ CommitResult Program::commit(PendingBatch&& batch, std::span<const runtime::Comm
         }
         const auto tokens = batch.tokens().subspan(i * batch.width_, d.accepted_tokens);
         l.tokens.insert(l.tokens.end(), tokens.begin(), tokens.end());
+        if (!d.terminal) { count(s.lane, tokens); }
         if (decoded) {
             // The anchor and the accepted drafts before the last token entered the model.
             columns[i].count = d.accepted_tokens;

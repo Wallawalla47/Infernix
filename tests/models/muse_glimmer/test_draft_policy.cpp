@@ -160,6 +160,24 @@ void copies() {
         require(!p.plan({&both, 1}, 0).proposes && both.copied, "a proposal was made beside a sure copy");
     }
     require(proposes(p, drafted(lane)), "the drafter does not resume after a copy");
+    { // Beside lanes that draft, a lane with a sure copy takes no part; one whose copy is poor does.
+        DraftPolicy q(kWidths, 8);
+        for (std::uint32_t b = 1; b <= 8; ++b) {
+            q.seed(b, DraftPolicy::kProposal, 2.2 + 1.15 * b);
+            for (std::size_t w = 0; w < kWidths.size(); ++w) { q.seed(b, w, 10.2 + 0.2 * b * kWidths[w]); }
+        }
+        std::array<DraftHistory, 3> lanes;
+        for (auto& l : lanes) {
+            for (std::uint32_t i = 0; i < DraftPolicy::kTrial; ++i) { (void)choose(q, drafted(l, fair)); }
+        }
+        for (const double rate : {0.99, 0.3}) {
+            std::array<Row, 3> rows{drafted(lanes[0]), drafted(lanes[1]), drafted(lanes[2])};
+            rows[1].copies    = 63;
+            rows[1].copy_rate = rate;
+            require(q.plan(rows, 0).proposes && rows[0].proposes && rows[2].proposes, "a lane without a copy lost its proposal");
+            require(rows[1].proposes == (rate < 0.5), "a lane with a copy drafts where that is not worth it, or not where it is");
+        }
+    }
     // A copy's record: one rejection after a long acceptance costs little, repeated ones end it.
     DraftHistory record;
     const std::size_t bucket = DraftHistory::copy_bucket(20);
