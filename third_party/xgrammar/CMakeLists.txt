@@ -1,6 +1,7 @@
 add_library(infernix_xgrammar STATIC
   cpp/compiled_grammar.cc
   cpp/config.cc
+  cpp/converter_ext/atem.cc
   cpp/converter_ext/cohere.cc
   cpp/converter_ext/deepseek.cc
   cpp/converter_ext/gemma.cc

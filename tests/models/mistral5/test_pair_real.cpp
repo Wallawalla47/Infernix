@@ -274,13 +274,13 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out, 
         other.mistral5_reference_experts.reset();
         if (blocked) {
             other.kv_cache = KvCacheStorage::Fp8E4M3Row256;
-            other.reference_kv_auto = true;
+            other.kv_cache_auto = true;
         }
         std::vector<float> mx;
         for (unsigned width : {128U, 17U}) {
             other.prefill_chunk = width;
             Engine engine(other);
-            check(!engine.options().reference_kv_auto && engine.options().kv_cache == opts.kv_cache &&
+            check(!engine.options().kv_cache_auto && engine.options().kv_cache == opts.kv_cache &&
                   engine.options().mistral5_reference_experts == Mistral5ReferenceExperts::Mxfp8 &&
                   engine.load_summary().prefill_signature == (blocked ? "mistral5-reference-mxfp8-fp8-blocked"
                                                                     : "mistral5-reference-mxfp8"), "expert default");

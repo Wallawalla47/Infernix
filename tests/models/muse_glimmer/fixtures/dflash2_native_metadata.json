@@ -1,0 +1,150 @@
+{
+  "dflash2_config": {
+    "architectures": [
+      "DFlash2DraftModel"
+    ],
+    "causal": false,
+    "dflash_config": {
+      "block_size": 16,
+      "conv_group_size": 16,
+      "conv_kernel_size": 2,
+      "final_logit_softcapping": 0.0,
+      "mask_token_id": 201818,
+      "selector_rank": 256,
+      "selector_softcap_mode": "before_correction",
+      "selector_top_k": 16,
+      "target_layer_ids": [
+        1,
+        13,
+        25,
+        37,
+        49
+      ]
+    },
+    "external_weight_lineage": {
+      "descriptor": {
+        "architectures": [
+          "MuseGlimmerForConditionalGeneration"
+        ],
+        "bindings": {
+          "text/output_head": {
+            "format": "nvfp4_mul",
+            "layout": "nvfp4_rg16_v1",
+            "shape": [
+              202048,
+              6656
+            ],
+            "source": [
+              "lm_head.weight",
+              "lm_head.weight_scale",
+              "lm_head.weight_scale_2"
+            ]
+          },
+          "text/token_embedding": {
+            "format": "nvfp4_mul",
+            "layout": "nvfp4_rg16_v1",
+            "shape": [
+              202048,
+              6656
+            ],
+            "source": [
+              "model.language_model.embed_tokens.weight",
+              "model.language_model.embed_tokens.weight_scale",
+              "model.language_model.embed_tokens.weight_scale_2"
+            ]
+          }
+        },
+        "model_type": "muse_glimmer_text",
+        "repository": "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+        "scheme": "infernix.muse-glimmer.external-weights.v1",
+        "source_revision": "10be8b0abc62ea899ac715f7d9ad29517b203604",
+        "source_shard": {
+          "name": "model-00001-of-00005.safetensors",
+          "sha256": "577b775ce43d7b3d25bc5e4ee0e7d816ec7ad5c0c9228e1381c6c8bb4c426ebc",
+          "size": 4453729620
+        },
+        "weight_precision": "nvfp4_modelopt"
+      },
+      "sha256": "a209c224652fb44850b7c7b30eb77acbcdfdc81eb3c237dbeee17d2966eb9ac8"
+    },
+    "feature_tap": "layer_output",
+    "head_dim": 128,
+    "hidden_size": 6656,
+    "intermediate_size": 19968,
+    "layer_types": [
+      "sliding_attention",
+      "sliding_attention",
+      "sliding_attention",
+      "sliding_attention",
+      "sliding_attention"
+    ],
+    "max_position_embeddings": 1048576,
+    "model_type": "muse_glimmer_dflash2",
+    "num_attention_heads": 32,
+    "num_hidden_layers": 5,
+    "num_key_value_heads": 8,
+    "rms_norm_eps": 1E-05,
+    "rope_parameters": {
+      "rope_theta": 500000.0,
+      "rope_type": "default"
+    },
+    "schema_version": 1,
+    "sliding_window": 2048,
+    "source_revision": "29586efd3008f8df8f0c6fd573ec283e3cd85e43",
+    "target_config": {
+      "architectures": [
+        "MuseGlimmerForConditionalGeneration"
+      ],
+      "hidden_size": 6656,
+      "model_type": "muse_glimmer_text",
+      "num_hidden_layers": 52,
+      "schema_version": 1,
+      "source_revision": "10be8b0abc62ea899ac715f7d9ad29517b203604",
+      "vocab_size": 202048,
+      "weight_precision": "nvfp4_modelopt"
+    },
+    "vocab_size": 202048,
+    "weight_precision": "nvfp4_modelopt"
+  },
+  "target_config": {
+    "architectures": [
+      "MuseGlimmerForConditionalGeneration"
+    ],
+    "hidden_size": 6656,
+    "model_type": "muse_glimmer_text",
+    "num_hidden_layers": 52,
+    "schema_version": 1,
+    "source_revision": "10be8b0abc62ea899ac715f7d9ad29517b203604",
+    "vocab_size": 202048,
+    "weight_precision": "nvfp4_modelopt"
+  },
+  "companion_provenance": {
+    "sources": {
+      "dflash2": {
+        "source_kv_quant_algo": null,
+        "repository": "meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant",
+        "weight_scale_2": "fp32_multiplier",
+        "revision": "29586efd3008f8df8f0c6fd573ec283e3cd85e43"
+      }
+    },
+    "recipe": "muse_glimmer_1_5_nvfp4_assistant",
+    "converter": "infernix-v3"
+  },
+  "target_provenance": {
+    "sources": {
+      "base": {
+        "files": {
+          "model-00001-of-00005.safetensors": {
+            "sha256": "577b775ce43d7b3d25bc5e4ee0e7d816ec7ad5c0c9228e1381c6c8bb4c426ebc",
+            "size": 4453729620
+          }
+        },
+        "source_kv_quant_algo": null,
+        "repository": "meta-models/Muse-Glimmer-1.5-30B-NVFP4",
+        "revision": "10be8b0abc62ea899ac715f7d9ad29517b203604"
+      }
+    },
+    "recipe": "muse_glimmer_1_5_nvfp4",
+    "converter": "infernix-v3"
+  }
+}

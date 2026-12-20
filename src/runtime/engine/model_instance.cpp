@@ -136,6 +136,7 @@ OptionModels option_models_of(models::Architecture architecture, bool offloaded_
     case models::Architecture::Qwen4: return kQwen4Models;
     case models::Architecture::Inkling2Loop: return option_models(OptionModel::Inkling2);
     case models::Architecture::Mistral5: return option_models(OptionModel::Mistral5);
+    case models::Architecture::MuseGlimmer: return 0; // validated by its own instance builder
     }
     return 0;
 }
@@ -179,9 +180,10 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
     // --dynamic-ablation: Inkling 2's, the Qwen4 family's (Qwen4-35B-A3B, Qwen3.8-Flash-Next) and the dense Qwen3.5
     // Program's (Qwen3.8-27B) gate their lanes (Inkling 2's start does not run this validation).
     if (options.dynamic_ablation && architecture != models::Architecture::Inkling2Loop &&
-        architecture != models::Architecture::Qwen4 && architecture != models::Architecture::Qwen3_5) {
-        throw std::invalid_argument("--dynamic-ablation on is implemented for Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B "
-                                    "and Qwen3.8-Flash-Next only (docs/ablate.md)");
+        architecture != models::Architecture::Qwen4 && architecture != models::Architecture::Qwen3_5 &&
+        architecture != models::Architecture::MuseGlimmer) {
+        throw std::invalid_argument("--dynamic-ablation on is implemented for Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, "
+                                    "Qwen3.8-Flash-Next and Muse Glimmer 1.5 only (docs/ablate.md)");
     }
     // A loop adapter's gate would read the looped model's rows, which no sidecar's gate was fitted on.
     if (options.dynamic_ablation && architecture == models::Architecture::Qwen3_5 && !options.loop_adapter_path.empty()) {

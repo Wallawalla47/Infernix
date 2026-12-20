@@ -247,7 +247,31 @@ Scoring's log-probabilities (and the prompt readout's) come from `L` on the host
 near-certain token's `-rest` (below 1.1e-16) to 0; every reported log-probability may change in its last bits, the
 logits themselves do not. `SCORING` in `tools/quality/certify.py` is 3 since this fix.
 
-## 2c. Mistral 5 Nano operations (`MistralLarge5ForCausalLM`; draft, 2026-12-18)
+## 2c. Muse Glimmer 1.5 operations
+
+The text model of `MuseGlimmerForConditionalGeneration`.
+
+The authority is Transformers' `modeling_muse_glimmer.py`, read with §2a's rules. H = 6656, 32 query and 2 KV heads of 128.
+The MLP's calibrated 4-bit inputs are the quantized release's own approximation and not the model's arithmetic: every
+projection takes its BF16 input whole, against the weight's exact value (E2M1 code times E4M3 scale times the FP32 multiplier).
+
+- **Norms.** With x upcast exactly, `y = fp32(x r)`, `r = fp32(rsqrt(fp32(fp32(mean(x^2)) + eps)))`. The blocks' four norms give
+  `bf16(fp32(y fp32(1 + w)))`, the final norm `bf16(fp32(y w))`, the embedding's and the query and key norms `bf16(y)`.
+- **Embedding.** The row's exact value rounded to BF16, then its norm.
+- **Attention.** `q`, `k`, `v` and `g`, each `bf16(x W)`; `q = bf16(norm(q) fp32(qk_scale_factor))`, `k = norm(k)`; on the 39
+  sliding layers §2's RoPE over the whole head, on the 13 global ones none. Attention is one operation as in §2, with
+  `s_j = (q . k_j) 128^-1/2` and the irrational factor exact, over the keys up to the query's own (a sliding layer: the last
+  2,048). Then `o = bf16(o bf16(sigmoid(g)))` and `bf16(o W_o)`. **(decision, as recommended:** the code also offers an eager
+  form that rounds the scores and probabilities to BF16; the fused operation is what the model was trained with on other
+  families, and the checkpoint does not say.**)**
+- **Residuals and MLP.** `x = bf16(x + norm(branch))`; the MLP as in §2.
+- **Head.** `l = fp32(x W_head)`, `l = fp32(l fp32(output_multiplier))`, `L = fp32(fp32(tanh(fp32(l / T))) T)`.
+
+The route covers causal scoring and text generation with `--kv-dtype bf16`, without drafting, adapters or vision. Its attention
+pads the 128-wide heads to the shared kernel's 256 and rounds each score difference D as D times the square root of two
+(`lossless_gathered_attention`).
+
+## 2d. Mistral 5 Nano operations (`MistralLarge5ForCausalLM`; draft, 2026-12-18)
 
 The authority is Mistral's vLLM fork (`vllm/models/mistral/mistral_large5`), read with §2a's rules.
 The experimental text route uses stored BF16 weights and the checkpoint's MXFP4 expert codes and scales.
@@ -517,6 +541,14 @@ tiles of their records (`lossless_linear_tiles`; NVFP4 with `den` as the activat
 as its scale, MXFP8 through the `mxfp8_expert_rg16_v1` bank route). `--reference` with `--kv-dtype bf16` rounds each
 visit's V to FP16, as the bf16 profile stores it (`lossless_round_fp16`); the design reference of the coded KV formats
 is not built for Inkling 2 yet.
+
+On Muse Glimmer 1.5 (`src/models/muse_glimmer/execution/lossless.cpp`) scoring and generation run §2c's operations eagerly, in
+prompt calls of 256 tokens, through the same lanes, prefix cache and recomputation as the other routes. Its kernels are checked
+against the exact oracle (`infernix_lossless_ops_test`), and its whole passes for equal bits in calls of 1 to 2,300 tokens, beside
+other requests, from the prefix cache and after a pause (`infernix_muse_glimmer_lossless_real_test`). The shadow evaluation does not
+cover it, so it has no conformance certificate: against the publisher's code it has been compared in ordinary floating point only.
+A `--lora` term is `u = fp32(A x)`, `d = fp32(B u)`, `y = bf16(fp32(y + fp32(d s)))`, each sum exact and rounded once; a zero `B`
+leaves every bit. `--reference` (scoring) rounds the MLP's inputs to the release's 4-bit format and V to FP16.
 
 Generation (`infernix --lossless`, `infernix-serve --lossless`; text requests, `--kv-dtype bf16`, no speculation)
 runs LosslessForward's cache form (`LosslessLaneState`): each prefill chunk and each decode call of a lane is one eager

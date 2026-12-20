@@ -45,6 +45,9 @@ constexpr int kKeyHeads        = 8;
 // Qwen4-35B-A3B's DFlash2 drafter's 16/2.
 int g_pair_q = kQueryHeads, g_pair_k = kKeyHeads;
 constexpr double kEpsilon      = 1.0e-6;
+// The prepared pair form's epsilon (Muse Glimmer 1.5's drafter: 1e-5) and the pair cases' input half range.
+double g_epsilon               = kEpsilon;
+float g_range                  = 4.0F;
 constexpr double kTheta        = 1.0e7;
 // The prepared (PreparedRope) forms' theta: kTheta, or Qwen3.8-Flash-Next's DFlash2 1e4.
 double g_theta = kTheta;
@@ -114,7 +117,7 @@ OracleResult fused_oracle(const std::vector<float>& input, const std::vector<flo
                 sum_squares += value * value;
             }
             const double inverse =
-                1.0 / std::sqrt(sum_squares / static_cast<double>(kHeadDim) + kEpsilon);
+                1.0 / std::sqrt(sum_squares / static_cast<double>(kHeadDim) + g_epsilon);
             for (int dim = 0; dim < kHeadDim; ++dim) {
                 normalized[static_cast<std::size_t>(dim)] =
                     static_cast<double>(input[dense_index(heads, token, head, dim)]) * inverse *
@@ -233,8 +236,8 @@ int run_pair_case(int width, int batch, int first_position, std::uint32_t seed,
     const int tokens              = width * batch;
     const std::size_t q_count     = static_cast<std::size_t>(kHeadDim) * g_pair_q * tokens;
     const std::size_t k_count     = static_cast<std::size_t>(kHeadDim) * g_pair_k * tokens;
-    const auto q                  = make_bf16_values(q_count, seed, -4.0F, 4.0F);
-    const auto k                  = make_bf16_values(k_count, seed + 1U, -4.0F, 4.0F);
+    const auto q                  = make_bf16_values(q_count, seed, -g_range, g_range);
+    const auto k                  = make_bf16_values(k_count, seed + 1U, -g_range, g_range);
     const auto q_weight           = make_bf16_values(kHeadDim, seed + 2U, 0.25F, 1.75F);
     const auto k_weight           = make_bf16_values(kHeadDim, seed + 3U, 0.25F, 1.75F);
     const auto positions          = make_positions(tokens, first_position);
@@ -262,7 +265,7 @@ int run_pair_case(int width, int batch, int first_position, std::uint32_t seed,
         [&](cudaStream_t stream) {
             if (scaled_api) {
                 ops::rmsnorm_rope(position_tensor, q_weight_tensor, k_weight_tensor, prepared,
-                                  q_tensor, k_tensor, stream);
+                                  q_tensor, k_tensor, stream, static_cast<float>(g_epsilon));
             } else {
                 ops::rmsnorm_rope(position_tensor, q_weight_tensor, k_weight_tensor, q_tensor, k_tensor,
                                   stream);
@@ -285,7 +288,7 @@ int run_pair_case(int width, int batch, int first_position, std::uint32_t seed,
         verify_profile(label + " q", from_device_bf16(q_device.data(), q_count), q_expected);
     failures +=
         verify_profile(label + " k", from_device_bf16(k_device.data(), k_count), k_expected);
-    if (scaled_api && scaling.factor == 1.0F && g_theta == kTheta) {
+    if (scaled_api && scaling.factor == 1.0F && g_theta == kTheta && g_epsilon == kEpsilon) {
         const auto prepared_q = from_device<std::uint16_t>(q_device.data(), q_count);
         const auto prepared_k = from_device<std::uint16_t>(k_device.data(), k_count);
         q_device.copy_from_host(q_bits.data(), q_device.bytes());
@@ -620,6 +623,22 @@ INFERNIX_OP_TEST(rmsnorm_rope) {
         failures += run_single_case(1, position, 0x6004U, false, {}, true);
         failures += run_single_case(2048, position, 0x6005U, true, {}, true);
     }
+    // Muse Glimmer 1.5's drafter: theta 5e5 and epsilon 1e-5, also on inputs whose mean square is near the epsilon;
+    // and 1e-5 at theta 1e7, which must not take the native route's fixed 1e-6.
+    g_epsilon = 1.0e-5;
+    for (const double theta : {5.0e5, kTheta}) {
+        g_theta = theta;
+        for (const float range : {4.0F, 0.004F}) {
+            g_range = range;
+            for (int position : {0, 2047, 1048560}) {
+                failures += run_pair_case(2, 1, position, 0x6011U, false, {}, true);
+                failures += run_pair_case(16, 1, position, 0x6012U, true, {}, true);
+                failures += run_pair_case(16, 8, position, 0x6013U, false, {}, true);
+            }
+        }
+    }
+    g_epsilon = kEpsilon;
+    g_range   = 4.0F;
     g_theta = kTheta;
 
     // Text profile: both registered head geometries, widths from one token to a prefill chunk,

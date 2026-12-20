@@ -1,4 +1,4 @@
-"""Nano G1: execute Mistral's pinned decoder with CPU operators from lossless-route.md §2c.
+"""Nano G1: execute Mistral's pinned decoder with CPU operators from lossless-route.md §2d.
 
 Read only the publisher methods we execute. Importing vLLM itself would initialize its
 CUDA extensions and replace the reference operations with hardware-specific kernels.

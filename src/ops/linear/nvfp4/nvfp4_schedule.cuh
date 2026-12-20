@@ -231,11 +231,20 @@ struct Nvfp4A16MmaSchedule {
     static_assert(kSharedBytes <= 99 * 1024);
 };
 
+// The tile over K in `Slices` interleaved slices of 64: slice s holds the 64-value tiles congruent to s, each summed in
+// order, and the slices' sums are folded as Nvfp4A16SlicedKMmaSchedule<Slices, ...> folds its K warps'. Both are then one
+// column-invariant route: the same MMAs over the same values in the same order, whatever the tile's rows and tokens.
+template <class Tile, int Slices>
+struct Nvfp4A16InterleavedMmaSchedule : Tile {
+    static constexpr int kKSlices = Slices;
+    static_assert(Tile::kBlockK == 64 && Slices >= 2 && Slices % 2 == 0);
+};
+
 enum class Nvfp4ActivationStage : std::uint8_t { ActiveOnly, PaddedZero };
 
 template <int KWarps, int TileTokens, int MinBlocksPerSm, Cache ActivationCache = Cache::ca,
           Cache WeightCache                    = Cache::cg,
-          Nvfp4ActivationStage ActivationStage = Nvfp4ActivationStage::ActiveOnly, int Stages = 1>
+          Nvfp4ActivationStage ActivationStage = Nvfp4ActivationStage::ActiveOnly, int Stages = 1, int RowTiles = 1>
 struct Nvfp4A16SlicedKMmaSchedule {
     static_assert(KWarps == 2 || KWarps == 4 || KWarps == 8 || KWarps == 16);
     static_assert(TileTokens > 0 && TileTokens % 8 == 0);
@@ -254,11 +263,12 @@ struct Nvfp4A16SlicedKMmaSchedule {
     static constexpr int kThreads           = KWarps * 32;
     static constexpr int kTileKPerWarp      = 64;
     static constexpr int kBlockK            = KWarps * kTileKPerWarp;
-    static constexpr int kBlockRows         = 16;
-    static constexpr int kRowsPerLoaderWarp = 16 / KWarps;
+    static constexpr int kRowTiles          = RowTiles; // of 16 rows, over one copy of the activations
+    static constexpr int kBlockRows         = 16 * RowTiles;
+    static constexpr int kRowsPerLoaderWarp = kBlockRows / KWarps;
     static constexpr int kStagingBytes =
-        Stages * (16 * (kBlockK / 2 + kBlockK / 16) + KWarps * TileTokens * 64 * 2);
-    static constexpr int kPartialBytes = KWarps * (TileTokens / 8) * 32 * 4 * 4;
+        Stages * (kBlockRows * (kBlockK / 2 + kBlockK / 16) + KWarps * TileTokens * 64 * 2);
+    static constexpr int kPartialBytes = KWarps * RowTiles * (TileTokens / 8) * 32 * 4 * 4;
     static constexpr int kSharedBytes =
         kStagingBytes > kPartialBytes ? kStagingBytes : kPartialBytes;
     static_assert(kSharedBytes <= 99 * 1024);
@@ -325,4 +335,16 @@ struct Nvfp4IdentityRows {
 
     __device__ __forceinline__ int weight_row(int begin, int row, int) const { return begin + row; }
 };
+
+// Several matrices of one shape over the same activations in one launch: bank b's blocks follow bank b - 1's, and its output lies
+// b * tokens columns on.
+struct Nvfp4BankedRows : Nvfp4IdentityRows {
+    static constexpr int kMaxBanks = 8;
+    const std::uint8_t* codes[kMaxBanks];
+    const std::uint8_t* scales[kMaxBanks];
+    float alpha[kMaxBanks];
+    int banks;
+};
+template <class Rows>
+inline constexpr bool kNvfp4Banked = requires { Rows::kMaxBanks; };
 } // namespace infernix::ops::detail

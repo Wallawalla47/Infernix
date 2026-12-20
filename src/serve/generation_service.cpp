@@ -424,9 +424,11 @@ infernix::EngineOptions make_engine_options(const ServeOptions& options, Startup
     engine_options.ngram_volume_path        = options.ngram_volume_path;
     engine_options.ngram_residency          = options.ngram_residency;
     engine_options.expert_stripe_path       = options.expert_stripe_path;
-    engine_options.expert_state_path        = options.expert_state ? *options.expert_state
-                                                                   : std::filesystem::path(options.artifact_path +
-                                                                                           ".expert-state");
+    if (options.expert_state) {
+        engine_options.expert_state_path = *options.expert_state;
+    } else if (product::launch_model_limits(options.artifact_architecture).allows_implicit_expert_state()) {
+        engine_options.expert_state_path = options.artifact_path + ".expert-state";
+    }
     engine_options.expert_state_off         = options.expert_state && options.expert_state->empty(); // --expert-state off
     engine_options.thinking_budget_message  = options.thinking_budget_message;
     engine_options.route_trace_path        = options.route_trace;
@@ -461,6 +463,7 @@ infernix::EngineOptions make_engine_options(const ServeOptions& options, Startup
     engine_options.fast_path_candidates          = options.fast_path_candidates;
     engine_options.fast_path_exclusions          = options.fast_path_exclusions;
     engine_options.kv_cache                  = options.kv_cache;
+    engine_options.kv_cache_auto             = options.kv_cache_auto;
     engine_options.kv_window_cache           = options.kv_window_cache;
     engine_options.logits_dtype              = options.logits_dtype;
     engine_options.enable_vision             = options.enable_vision;
@@ -491,6 +494,17 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     engine_ = std::make_unique<infernix::Engine>(
         make_engine_options(options_, std::move(startup_observer), std::move(diagnostic_observer)));
     resolve_model_defaults(options_, engine_->load_summary().architecture);
+    if (product::launch_model_limits(options_.artifact_architecture).native_muse_text) {
+        // What the Engine settled: the context, the chunk, the cache tiers and the drafter.
+        const auto& resolved = engine_->options();
+        options_.max_context = resolved.max_context;
+        options_.kv_capacity = resolved.kv_capacity;
+        options_.prefill_chunk = resolved.prefill_chunk;
+        options_.allow_prefix_reuse = resolved.context_cache.enabled;
+        options_.context_cache = resolved.context_cache;
+        options_.use_cuda_graph = resolved.use_cuda_graph;
+        options_.speculative = resolved.speculative;
+    }
     // Always kept: the `req#N done` line names a miss's kind and counts, the request JSONL carries the whole
     // record. The divergence windows are the JSONL's alone, so without it none is decoded (RX-29). The bytes, not
     // the validated text: a window starts and ends on a token, so its first and last character are usually cut, and

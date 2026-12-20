@@ -29,6 +29,7 @@ void launch_bf16_n18432_k3072_split(const Tensor& x, const Weight& weight, Tenso
 [[nodiscard]] Bf16Launch select_bf16_n3072_k768(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n1664_k2560(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n256_k5120(std::int32_t tokens);
+[[nodiscard]] Bf16Launch select_bf16_n256_k6656(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n1152_k1536(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n3456_k1152(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n1152_k1152(std::int32_t tokens);

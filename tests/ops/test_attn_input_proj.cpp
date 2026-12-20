@@ -627,8 +627,11 @@ int run_q8_qkv_case(DevicePackedWeight& parent, std::int32_t hidden, const char*
     const auto physical       = physical_parent(parent.view());
     const auto qw = rows(physical, 0, kQRows), kw = rows(physical, kQRows, kKvRows);
     const auto vw       = rows(physical, kQRows + kKvRows, kKvRows);
-    const auto prepared = ops::prepare_attn_input_proj_weights({qw}, {kw}, {vw});
-    const auto launch   = [&] { ops::attn_input_proj(x, prepared.weight, q, k, v, stream); };
+    // An NVFP4 parent runs as its family binds it: whole.
+    const Weight joined = parent.view().qtype == QType::NVFP4
+                              ? parent.view()
+                              : ops::prepare_attn_input_proj_weights({qw}, {kw}, {vw}).weight;
+    const auto launch   = [&] { ops::attn_input_proj(x, joined, q, k, v, stream); };
     DecodeGraphDefinition definition;
     DecodeGraphExecutable graph;
     cuda_synchronize();
@@ -706,6 +709,18 @@ int run_q8_dflash2() {
             failures += run_q8_qkv_case(parent, 2048, label, tokens, false, 7, 2048, 256);
         for (int tokens : {1, 8, 16, 48, 49, 63, 64, 65, 96, 97, 128, 129})
             failures += run_q8_qkv_case(parent, 2048, label, tokens, true, 31, 2048, 256);
+    }
+    {
+        // Muse Glimmer 1.5's drafter: an NVFP4 parent over H 6656.
+        quantized_weight::PatternedWeightOptions options;
+        options.weight_scale_divisor = 0.125F;
+        options.input_scale_divisor  = 1.0F;
+        DevicePackedWeight parent(
+            quantized_weight::make_patterned_weight(QType::NVFP4, 6144, 6656, 319U, options));
+        const char* label = "DFlash2 NVFP4 H=6656";
+        for (int tokens : {1, 2, 7, 8, 9, 15, 16, 17, 31, 32, 33, 48, 63, 64, 65, 96, 112, 128, 129})
+            failures += run_q8_qkv_case(parent, 6656, label, tokens);
+        for (int tokens : {16, 32, 128}) failures += run_q8_qkv_case(parent, 6656, label, tokens, true, 31);
     }
     for (const int hidden : {5120, 2560, 3072, 2304}) {
         DevicePackedWeight parent(

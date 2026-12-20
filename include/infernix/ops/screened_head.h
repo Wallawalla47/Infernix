@@ -158,13 +158,19 @@ void screened_head_rows(const Tensor& x, const Tensor& bf16_head, const Weight& 
                         std::int32_t valid_rows, std::int32_t ranks, const ScreenedHeadPolicy& policy, Tensor& rows,
                         Tensor& logits, Tensor& counts, WorkspaceArena& workspace, cudaStream_t stream);
 
-// The width of the screened top-sixteen head (Qwen3.8-27B's hidden) and its candidates per column.
+// The widths of the screened top-sixteen heads (Qwen3.8-27B's and Muse Glimmer 1.5's hidden) and their candidates per
+// column.
 inline constexpr std::int32_t kScreenedTopkHidden     = 5120;
+inline constexpr std::int32_t kScreenedTopkWideHidden = 6656;
 inline constexpr std::int32_t kScreenedTopkCandidates = 16;
 
-// The widths screened_head_fit fits: the screened top sixteen's (5,120) and screened_head_top's.
+[[nodiscard]] constexpr bool screened_topk_width(std::int32_t width) noexcept {
+    return width == kScreenedTopkHidden || width == kScreenedTopkWideHidden;
+}
+
+// The widths screened_head_fit fits: the screened top sixteen's (6,656, 5,120) and screened_head_top's (3,072, 2,560, 2,048).
 [[nodiscard]] constexpr bool screened_head_fit_width(std::int32_t width) noexcept {
-    return width == kScreenedTopkHidden || screened_head_width(width);
+    return screened_topk_width(width) || screened_head_width(width);
 }
 
 /**
@@ -198,8 +204,8 @@ inline constexpr std::int32_t kScreenedTopkCandidates = 16;
  *   Writes every code and scale of `screen`; preserves the head. One launch; deterministic.
  */
 void screened_head_fit(const Weight& head, const Weight& screen, cudaStream_t stream);
-// (Domain, at every width: head [R, K] and screen [R, K] with screened_head_fit_width(K);
-// an NVFP4 head's K a multiple of 64. A 3,072-, 2,560- or 2,048-wide screen is the one screened_head_top and
+// (Domain, at every width: head [R, K] and screen [R, K] with K = 6,656, 5,120, 3,072, 2,560 or 2,048 (screened_head_fit_width);
+// an NVFP4 head's K a multiple of 64, or an nvfp4_mul nvfp4_rg16_v1 head, its coefficient the matrix's multiplier. A 3,072-, 2,560- or 2,048-wide screen is the one screened_head_top and
 // screened_head_logits read: a load-time fit of a head the artifact stores no screen/output_head for.)
 
 /**
@@ -210,22 +216,23 @@ void screened_head_fit(const Weight& head, const Weight& screen, cudaStream_t st
                                                             const ScreenedHeadPolicy& policy = {});
 
 /**
- * Op: Screened head top sixteen (5,120 wide)
+ * Op: Screened head top sixteen (5,120 and 6,656 wide)
  *
  * Math / indexing:
- *   x is BF16 [5120, T]; `head` [R, 5120] and `screen` its fit (screened_head_fit). With
+ *   K = 5120 or 6656. x is BF16 [K, T]; `head` [R, K] and `screen` its fit (screened_head_fit). With
  *     e[r,t] = sum_k w[r,k] x[k,t]     (w the head's dequantized rows; FP32 sums in the Op's fixed order),
- *   s[r,t] the screen score (screened_head_top's form at K = 5120) and P_t the rows r < valid_rows the policy selects
+ *   s[r,t] the screen score (screened_head_top's form at this K) and P_t the rows r < valid_rows the policy selects
  *   by s[., t] (ranks = 16; the screen's g CTAs each keep their best 8 rows per column), candidate_ids[0..15, t] are
  *   the 16 rows of P_t with the largest e[r,t], in descending order, equal values in ascending row order, and
  *   candidate_scores[j,t] = e[candidate_ids[j,t], t].
  *
  * Logical shapes:
- *   x BF16 [5120, T] with T >= 1; candidate_ids I32 and candidate_scores FP32, contiguous [16, T] (rank fastest, as
+ *   x BF16 [K, T] with T >= 1; candidate_ids I32 and candidate_scores FP32, contiguous [16, T] (rank fastest, as
  *   ops::linear_topk); 16 <= valid_rows <= R.
  *
  * Supported domain:
- *   head: FP8_E4M3FN_ROW_BF16 / FP8_E4M3FN_ROW_F32, row-split Q8_G32_FP16, or NVFP4 block_scale_k16_m128x4, [R, 5120];
+ *   head: FP8_E4M3FN_ROW_BF16 / FP8_E4M3FN_ROW_F32, row-split Q8_G32_FP16, NVFP4 block_scale_k16_m128x4, or nvfp4_mul
+ *   nvfp4_rg16_v1, [R, K];
  *   screen: its screened_head_screen. Tensors and planes 16-byte aligned. x finite.
  *   The sixteen candidates are distinct rows only when P_t holds at least sixteen rows. Each screen CTA keeps at most
  *   8 rows a column from the 16-row items it streams, so a small valid_rows can give fewer (valid_rows = 16 is one
@@ -246,7 +253,7 @@ void screened_head_fit(const Weight& head, const Weight& screen, cudaStream_t st
  *   screened_head_topk_workspace_bytes(T, policy).
  *
  * Execution:
- *   ceil(T / 32) + 1 launches for each T (the screen in passes of at most 32 columns, each reading the whole screen,
+ *   ceil(T / 32) + 1 launches for each T, ceil(T / 24) + 1 at 6656 (the screen in passes, each reading the whole screen,
  *   then the rescore): capturable in a CUDA Graph and replayable.
  */
 void screened_head_topk(const Tensor& x, const Weight& head, const Weight& screen, std::int32_t valid_rows,

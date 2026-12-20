@@ -7,6 +7,10 @@
 
 namespace infernix::ops::detail {
 namespace {
+// The widths that run the fused kernel at every call: Inkling 2 Mini's, and Muse Glimmer 1.5's, whose block of 16 at
+// one request is one chunk of 104 CTAs.
+constexpr bool fused_only(int hidden) { return hidden == 2304 || hidden == 6656; }
+
 // The RMSNorm, split-K projection and reduction. Complete cold-cache Graph timings favor split-8 R16 through 48
 // columns; R32 halves split scratch and avoids the repeated wide tile above that range.
 DynamicConvPrepareRoute split_route(int hidden, int tokens) {
@@ -28,7 +32,7 @@ DynamicConvPrepareRoute route_on(DynamicConvPrepareChoice choice, int hidden, in
     // every W 2-16 x B 1-8 (infernix_dynamic_grouped_conv_prepare_bench --route, 170 SMs, 2026-12-13; its medians step
     // by about 2 us), the rule picks the faster route at 579 of 600 shapes, the exceptions within a step or two. In
     // the 27B's drafter (one row of 8 columns) the prepare's kernels took 118.7 us a round fused against 137.8 us split.
-    if (hidden == 2304 || bf16_dynamic_grouped_conv_prepare_fused_grid(hidden, width, batch).one_wave) {
+    if (fused_only(hidden) || bf16_dynamic_grouped_conv_prepare_fused_grid(hidden, width, batch).one_wave) {
         return {0, 0, 0, true};
     }
     return split_route(hidden, tokens);
@@ -58,7 +62,7 @@ void execute(DynamicConvPrepareRoute route, const Tensor& residual, const Tensor
 // the plan's capacity covers the split route wherever the plan may take it on some device, so only H 2304 (always
 // fused) needs none.
 std::size_t plan_capacity(int hidden, int min_width, int max_width, int min_batch, int max_batch) {
-    if (hidden == 2304) { return 0; }
+    if (fused_only(hidden)) { return 0; }
     std::size_t maximum = 0;
     for (int w = min_width; w <= max_width; ++w)
         for (int b = min_batch; b <= max_batch; ++b)

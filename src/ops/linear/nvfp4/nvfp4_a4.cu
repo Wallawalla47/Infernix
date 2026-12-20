@@ -31,7 +31,17 @@ void launch_quantize_exact(const Tensor& x, const Weight& weight, Nvfp4A4Workspa
     // error and into a runtime message.
     if constexpr (ActivationGeometry::kGroupsPerRow % kNvfp4ScaleTileGroups == 0) {
         if (layout != Nvfp4ScaleLayout::RowMajor) {
-            if (layout == Nvfp4ScaleLayout::Tiled128) {
+            if (reciprocal && layout == Nvfp4ScaleLayout::Tiled256) {
+                nvfp4_a4_quantize_kernel<ActivationGeometry, kThreads, Nvfp4ScaleLayout::Tiled256, true>
+                    <<<blocks, kThreads, 0, stream>>>(input, workspace.codes, workspace.scales,
+                                                      tokens, written_tokens,
+                                                      weight.input_scale_divisor);
+            } else if (reciprocal) {
+                nvfp4_a4_quantize_kernel<ActivationGeometry, kThreads, Nvfp4ScaleLayout::Tiled128, true>
+                    <<<blocks, kThreads, 0, stream>>>(input, workspace.codes, workspace.scales,
+                                                      tokens, written_tokens,
+                                                      weight.input_scale_divisor);
+            } else if (layout == Nvfp4ScaleLayout::Tiled128) {
                 nvfp4_a4_quantize_kernel<ActivationGeometry, kThreads, Nvfp4ScaleLayout::Tiled128>
                     <<<blocks, kThreads, 0, stream>>>(input, workspace.codes, workspace.scales,
                                                       tokens, written_tokens,
@@ -163,6 +173,14 @@ void launch_nvfp4_a4_quantize(const Tensor& x, const Weight& weight, Nvfp4A4Work
         return;
     case Nvfp4Activation17408Geometry::kInputRows:
         launch_quantize_exact<Nvfp4Activation17408Geometry>(x, weight, workspace, layout, stream,
+                                                            reciprocal_quotient);
+        return;
+    case Nvfp4Activation6656Geometry::kInputRows:
+        launch_quantize_exact<Nvfp4Activation6656Geometry>(x, weight, workspace, layout, stream,
+                                                           reciprocal_quotient);
+        return;
+    case Nvfp4Activation19968Geometry::kInputRows:
+        launch_quantize_exact<Nvfp4Activation19968Geometry>(x, weight, workspace, layout, stream,
                                                             reciprocal_quotient);
         return;
     default:

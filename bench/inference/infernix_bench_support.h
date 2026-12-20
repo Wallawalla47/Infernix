@@ -4,6 +4,7 @@
 // public infernix::Engine API; this file owns its CLI, matrix, statistics, and report schema.
 
 #include "infernix/types.h"
+#include "product/launch_model_limits.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -130,6 +131,7 @@ struct BenchOptions {
     bool profile_measured = false;
     OutputFormat output   = OutputFormat::Table;
     std::string output_file;
+    bool record_qualification_ids = false;
     bool help_requested = false;
 };
 
@@ -140,6 +142,7 @@ struct RepTiming {
     std::optional<ConstraintObservation> constraint;
     double constraint_draft_wait_exposed_seconds = 0.0;
     std::optional<ExpertCacheStats> expert_cache;
+    std::vector<TokenId> committed_token_ids{};
 };
 
 // The concurrent rows' prompts as built (RX-41): how many differ, and the longest prefix two of them share. Equal
@@ -249,6 +252,7 @@ struct BenchEnvironment {
     std::uint32_t decode_graph_prime_observed_tokens = 0;
     int repetitions                                = 0;
     int warmup                                     = 0;
+    bool record_qualification_ids                  = false;
     std::string corpus_path;
     std::size_t corpus_tokens = 0;
     std::size_t corpus_offset = 0;
@@ -274,7 +278,7 @@ struct BenchEnvironment {
     bool mixed_constraints = false;
 };
 
-BenchOptions parse_args(int argc, char** argv);
+BenchOptions parse_args(int argc, char** argv, product::ArtifactArchitectureReader reader = nullptr);
 std::string usage_text(std::string_view program);
 
 std::vector<BenchTest> expand_tests(const BenchOptions& options);

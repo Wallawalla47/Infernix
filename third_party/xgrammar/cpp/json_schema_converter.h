@@ -204,6 +204,7 @@ enum class JSONFormat : int {
   kMiniMaxM3XML = 7,
   kDeepSeekV41XML = 8,
   kGemma = 9,
+  kAtemXML = 10,
 };
 
 /*!

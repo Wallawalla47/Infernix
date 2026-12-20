@@ -602,6 +602,26 @@ where an N is refused: a first entry of 0, MTP (its trees are leaves only, each 
 route (a tree round follows measured times), `vq2`, `k4v2` and `bf16p` KV, and the lossless route. Request statistics
 count `tree_rounds`, `tree_side_rounds` and `tree_side_accepted_tokens`.
 
+## Muse Glimmer 1.5 trees
+
+Muse Glimmer 1.5 (`models/muse_glimmer/program/trees.cpp`) verifies DFlash2 trees (`--draft-tree-nodes N|auto`, N in [9,32], auto 16)
+and n-gram trees (`--ngram-tree-nodes N`, in [4,32]) in rounds of one request, each path a row of the call, as Inkling 2 does below,
+and accepts them the same way: every column samples as the request's plain decoding at its position, and the longest path equal to
+those draws commits. It needs no shadow lanes, as the model has no convolution and its attention takes a row's own keys apart
+from the history:
+
+1. **Local layers.** The paths' K and V stay in a buffer beside the rings (`TrunkCall::paths`). The attention reads the lane's ring up to the
+   round's first position and the path's own rows from there.
+2. **Global layers.** A side path has a row of the page table and two pages of its own. Its row is the lane's up to the round's first
+   page; that page is copied, if it holds earlier positions, and the path writes its own from there.
+3. **Promotion.** `kernels::store_path` writes the winning path's local rows into the lane's ring, the main chain's too. Where a side path
+   wins, its one or two pages are copied over the lane's. The drafter's context takes the path's columns.
+
+So trees work at `--max-concurrency 8` and beside `--dynamic-ablation`, and they cost four pages of the pool and 2.4 to 3.7 MiB of
+buffers. Their calls (two and three paths of 8 and 16 columns) are captured at the start. A tree is taken where its main chain's expected
+tokens, times what trees gained this request so far, promise 5 % more a second than the chain; probes back off as Inkling 2's do.
+Refused: `--lossless`, `--kv-dtype bf16p` (a lane has one flag for rows without a packed form) and a fixed `--draft-tokens`.
+
 ## Inkling 2 trees
 
 Inkling 2 Mini (`models/inkling2/program/tree_program.cpp`, "trees, one row" in `program_impl.h`) verifies n-gram trees (`--ngram-tree-nodes N`

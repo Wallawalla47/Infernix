@@ -34,8 +34,21 @@ constexpr bool context_kv_materialize_uses_scratch(ContextKVMaterializeRoute rou
 void context_kv_materialize_launch(
     const Tensor& context, const Tensor& positions, const Tensor& counts, const Tensor& state_slots,
     std::span<const ContextKVMaterializeLayerView> layers,
-    const std::array<double, 64>& inv_frequency, ContextKVMaterializeExecutionEnvelope envelope,
+    const std::array<double, 64>& inv_frequency, float epsilon, ContextKVMaterializeExecutionEnvelope envelope,
     ContextKVMaterializeRoute route,
     const Tensor& key_scratch, cudaStream_t stream);
+
+// NVFP4 K/V weights (Muse Glimmer 1.5's drafter, H 6656, eight heads): each layer's key and value rows are one run of
+// its Q/K/V parent, so one projection a layer writes both (BF16 [2048, columns]), then one kernel a group of layers
+// norms, rotates and stores them. `columns`: the context's leading columns a call projects; a call of at most
+// kContextKVNvfp4GroupedColumns projects every layer before the one store, a wider one stores layer by layer.
+inline constexpr std::int32_t kContextKVNvfp4GroupedColumns = 64;
+constexpr std::int32_t context_kv_nvfp4_group(std::int32_t columns, std::int32_t layers) {
+    return columns <= kContextKVNvfp4GroupedColumns ? layers : 1;
+}
+void context_kv_materialize_nvfp4_launch(
+    const Tensor& context, const Tensor& positions, const Tensor& counts, const Tensor& state_slots,
+    std::span<const ContextKVMaterializeLayerView> layers, const std::array<double, 64>& inv_frequency,
+    float epsilon, ContextKVMaterializeExecutionEnvelope envelope, const Tensor& projected, cudaStream_t stream);
 
 } // namespace infernix::ops::detail

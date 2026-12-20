@@ -787,6 +787,11 @@ INFERNIX_OP_TEST(candidate_selector) {
             g_codebook_rows = 262144; // Mistral 5 Nano's
             g_anchor_base   = 220000;
             failures += run();
+            g_codebook_rows = 202048; // Muse Glimmer 1.5's, its block of 16
+            g_anchor_base   = 190000;
+            kSteps          = 15;
+            failures += run();
+            failures += run(true);
             g_codebook_rows = kCodebookRows;
             g_anchor_base   = 220000;
         }

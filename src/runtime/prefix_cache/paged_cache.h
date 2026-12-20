@@ -68,6 +68,9 @@ struct LaneImagePart {
     std::byte* device       = nullptr;
     std::size_t lane_stride = 0;
     std::size_t bytes       = 0;
+    // A ring that holds position p at p * position_bytes until it first wraps: a snapshot at frontier F needs F * position_bytes of
+    // it at most. 0: the whole part.
+    std::size_t position_bytes = 0;
 };
 struct LaneImages {
     std::vector<LaneImagePart> parts;
@@ -305,7 +308,8 @@ private:
     [[nodiscard]] cudaEvent_t take_event();
     void recycle(cudaEvent_t event) noexcept;
     // The lane's image between its device bytes and the image slabs, runs of consecutive slabs as one copy.
-    void copy_image(std::uint32_t lane, std::span<const std::uint32_t> slabs, bool to_host, cudaStream_t stream) const;
+    // Returns the bytes it copied: what a snapshot at `frontier` needs of the image, whose other bytes stay unspecified.
+    std::size_t copy_image(std::uint32_t lane, std::span<const std::uint32_t> slabs, std::uint32_t frontier, bool to_host, cudaStream_t stream) const;
     void finish_restore(RestoreBatch& batch) noexcept;
     // Before a capture takes `slabs` Host slabs (its image, its tail and its path's blocks): while the Host tier cannot
     // free them without losing unwritten content, lands the captures and block writes in flight (a snapshot is written

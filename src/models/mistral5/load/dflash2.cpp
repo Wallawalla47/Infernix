@@ -64,8 +64,7 @@ BlockDraftConfig parse_block_draft(const Json& component, const TextConfig& text
                         .window = 16384, .conv_taps = 4,
                         .rms_norm_eps = component.at("rms_norm_eps").get<float>(),
                         .rope_theta = component.at("rope_parameters").at("rope_theta").get<float>(), .mask_token_id = mask,
-                        .nvfp4_gate_up = dflash2::Nvfp4GateUp::LinearThenSwiGlu, .q8_mlp = false,
-                        .feature_format = QType::NVFP4, .output_format = QType::NVFP4};
+                        .nvfp4_gate_up = dflash2::Nvfp4GateUp::LinearThenSwiGlu, .outputs = QType::NVFP4};
         if (out.geometry.rms_norm_eps != 1e-6F || out.geometry.rope_theta != 1e4F) {
             throw ArtifactError("unsupported DFlash2 drafter: epsilon or theta");
         }

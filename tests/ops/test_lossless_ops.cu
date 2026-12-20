@@ -419,6 +419,19 @@ struct OracleCase {
             got = download16(out, static_cast<std::size_t>(256) * heads * cols);
             break;
         }
+        case 45: {
+            const int heads = static_cast<int>(dims[0]), kv_heads = static_cast<int>(dims[1]), cols = static_cast<int>(dims[2]),
+                      keys = static_cast<int>(dims[3]), window = static_cast<int>(dims[4]);
+            DeviceBuffer q = upload16(inputs[0]), k = upload16(inputs[1]), v = upload16(inputs[2]);
+            DeviceBuffer out(static_cast<std::size_t>(256) * heads * cols * 2);
+            DeviceBuffer ws(ops::lossless_gathered_attention_workspace_bytes(heads, kv_heads, cols, keys));
+            Tensor tq(q.p, DType::BF16, {256, heads, cols}), tk(k.p, DType::BF16, {256, kv_heads, keys});
+            Tensor tv(v.p, DType::BF16, {256, kv_heads, keys}), tout(out.p, DType::BF16, {256, heads, cols});
+            ops::lossless_gathered_attention(tq, tk, tv, window, true, tout, ws.p, nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            got = download16(out, static_cast<std::size_t>(256) * heads * cols);
+            break;
+        }
         case 23: {
             const int experts = static_cast<int>(dims[0]), top_k = static_cast<int>(dims[1]), cols = static_cast<int>(dims[2]);
             DeviceBuffer logits = upload16(inputs[0]);

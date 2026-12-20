@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from . import muse_glimmer, muse_glimmer_assistant, muse_glimmer_nvfp4, muse_glimmer_vision
 from .methods import (
     cast_direct,
     cast_exact,
@@ -1180,7 +1181,20 @@ def mistral5_nano(model, recipe, sources):
         assign_dflash2(model, recipe)
 
 
+def muse_glimmer_1_5_nvfp4(model, recipe, sources):
+    """The release's NVFP4 text, and its vision tower and DFlash2 drafter when converted with it."""
+
+    muse_glimmer_nvfp4.configure_recipe(model, recipe, sources)
+    if "vision" in model.components:
+        muse_glimmer_vision.configure_recipe(model, recipe, sources)
+    if "dflash2" in model.components:
+        muse_glimmer_assistant.configure_drafter(model, recipe)
+
+
 RECIPES = {
+    muse_glimmer.RECIPE: muse_glimmer.configure_recipe,
+    muse_glimmer_nvfp4.RECIPE: muse_glimmer_1_5_nvfp4,
+    muse_glimmer_assistant.RECIPE: muse_glimmer_assistant.configure_recipe,
     "inkling2_mini": inkling2_mini,
     "mistral5_nano": mistral5_nano,
     "inkling2_mini_dflash2": inkling2_mini_dflash2,

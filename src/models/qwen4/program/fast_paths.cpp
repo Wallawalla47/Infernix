@@ -1019,7 +1019,7 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // Prefill groups across width-routed expert jobs: several prompts at once.
     case FastPath::PrefillGroups: return options.max_concurrency > 1;
     case FastPath::PromptPv16:
-    case FastPath::PromptInt8Scores: return false; // Inkling 2's prompt attention only
+    case FastPath::PromptInt8Scores: return false; // Inkling 2's and Muse Glimmer 1.5's prompt attention only
     // Qwen4-35B-A3B's wide Q8 dense projections (the problems ops/linear/q8/q8_dual_int8_ops.h admits).
     case FastPath::Q8DualInt8: return configuration.dense == DenseKernels::Q8 && configuration.hidden == kQwen4MoeHidden;
     case FastPath::BatchedDecode:
@@ -1091,6 +1091,7 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // fp8_expert_a8.cuh's tiles are built for, Qwen4-35B-A3B FP8's 2,048 / 512. Flash-Next's official FP8 import
     // (2,560 / 512) has no such tiles.
     case FastPath::ExpertFp8Pair: return configuration.fp8_experts && configuration.hidden == kQwen4MoeHidden;
+    case FastPath::PromptA4Residual: return false; // Muse Glimmer 1.5's
     case FastPath::Q8DualInt8Input: return false; // Qwen3.6-35B-A3B only (the Qwen3.5 family's input projections)
     case FastPath::Bf16PromptMma:
     case FastPath::Mxfp4Bf16Prompt: return false; // Mistral 5 only

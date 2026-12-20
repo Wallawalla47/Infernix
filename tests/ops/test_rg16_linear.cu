@@ -1,6 +1,6 @@
 // rg16_linear (include/infernix/ops/rg16_linear.h): the canonical W4A16 projection of an
 // nvfp4_rg16_v1 matrix at every registered shape, FP32 and BF16 outputs: Qwen3.5-122B-A10B's head
-// [248320, 3072] and Qwen3.8-Flash-Next FP4-Local's vision MLP ([4304, 1152]: rows not whole
+// [248320, 3072], Muse Glimmer 1.5's [202048, 6656] and Qwen3.8-Flash-Next FP4-Local's vision MLP ([4304, 1152]: rows not whole
 // 128-row blocks; [1152, 4304]: K not whole 128-element stages) and merger ([4608, 4608],
 // [2560, 4608]) and Flash-Next NVFP4-QAD's shared expert ([640, 2560], [2560, 640]), on the dp4a GEMV (1-8 columns; 1-4 at K 4304 and 4608) and the integer tensor-core
 // route (beyond, in passes of 4,096 columns).
@@ -403,6 +403,16 @@ INFERNIX_OP_TEST(rg16_linear) {
         run(head, 4, true, rng);
         run(head, 70, true, rng);
         for (const int columns : {1, 16, 100, 130}) { run_topk(head, columns, rng); }
+        cudaFree(head.device);
+    }
+    {
+        // Muse Glimmer 1.5's head: rows past the last whole 128-row block (a half block); the GEMV to 4
+        // columns, the widths of a DFlash2 verification (8, 16) and a second 64-column tile.
+        Matrix head = make_matrix("Muse head [202048, 6656]", 202048, 6656, 7.3e-5F, rng);
+        for (const int columns : {1, 2, 3, 5, 8, 15, 16, 17, 65}) { run(head, columns, false, rng); }
+        for (const int columns : {1, 16}) { run(head, columns, true, rng); }
+        run(head, 4, true, rng);
+        run(head, 9, true, rng);
         cudaFree(head.device);
     }
     // The vision tower's matrices at multipliers of the order of a vision weight_scale_2.

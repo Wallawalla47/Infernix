@@ -14,6 +14,7 @@ export type ModelFamily =
   | "qwen3.5"
   | "inkling2-mini"
   | "mistral5-nano"
+  | "muse-glimmer-30b"
   | "unknown";
 
 // ---------------------------------------------------------------------------------------------

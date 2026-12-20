@@ -27,8 +27,8 @@
 
 namespace infernix::models::dflash2 {
 
-// One layer's operands (Q8_G32_FP16 RowSplit projections, which each family's binder checks, but an MLP and, at Mistral
-// 5's shapes, the attention output may be NVFP4; the convolutions' kernel projections BF16).
+// One layer's operands (Q8_G32_FP16 RowSplit projections, which each family's binder checks, but an MLP may be NVFP4,
+// and Geometry::projections and Geometry::outputs say which others are; the convolutions' kernel projections BF16).
 struct LayerOperands {
     Tensor input_norm, post_attention_norm;      // BF16 [H]
     Weight query_key_value;                      // [q + kv + kv, H] (ops::attn_input_proj's parent)
@@ -69,9 +69,9 @@ struct Geometry {
     // context is visible to every row either way.
     ops::SlidingWindowMask mask = ops::SlidingWindowMask::Symmetric;
     Nvfp4GateUp nvfp4_gate_up   = Nvfp4GateUp::FusedSwiGlu;
-    bool q8_mlp                 = true; // false: the family's MLP is NVFP4 alone, and the Q8 Ops lack its shapes
-    // The stored forms of the feature and attention output projections, which size their scratch.
-    QType feature_format = QType::Q8_G32_FP16, output_format = QType::Q8_G32_FP16;
+    // The format of the Q/K/V rows, which the context writer reads too, and of the feature and attention output
+    // projections. NVFP4 outputs come with an NVFP4 MLP, and the Q8 Ops lack those drafters' shapes.
+    QType projections = QType::Q8_G32_FP16, outputs = QType::Q8_G32_FP16;
 };
 
 // Committed target features into the ring: `features` BF16 [F, width * rows] (row r's columns at r * width) through the

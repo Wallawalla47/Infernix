@@ -32,11 +32,12 @@ enum class ModelKind {
                         // qwen4_moe_text (Qwen4-35B-A3B, resident experts)
     Inkling2,           // inkling2_loop_text
     Mistral5,           // mistral_large5
+    MuseGlimmer,        // muse_glimmer_text
     Unknown,
 };
 
 [[nodiscard]] ModelKind model_kind(const ScannedModel& model);
-// The option table's name of this model's kind ("qwen35-dense", ..., "inkling2"); empty for an unknown type.
+// The option table's name of this model's kind ("qwen35-dense", ..., "muse-glimmer"); empty for an unknown type.
 [[nodiscard]] std::string_view option_model_name(const ScannedModel& model);
 
 // Whether this model takes the option at all (its kind, by `table`, and what the artifact holds: vision, a proposal

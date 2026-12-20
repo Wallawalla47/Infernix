@@ -16,7 +16,9 @@ inline constexpr int kPackedAttentionHeads = 16;
 inline constexpr int kPackedAttentionBr    = 64;
 inline constexpr int kPackedAttentionBc    = 64;
 
-// D72 zero-pads its last MMA step. D64 and D128 fill the shared rows.
+// The registered head widths: Qwen3.5 Vision's D72 (rows padded to 128 features in shared memory, the pad zero-filled),
+// Inkling 2 Vision's D64 and Pixtral's D128 (unpadded) and Muse Glimmer 1.5 Vision's D96 (rows of 128 features for the bank swizzle, the pad
+// never read or written). Each carries its own scale, 1/sqrt(D).
 template <int D>
 struct PackedAttentionDim;
 template <>
@@ -33,6 +35,11 @@ template <>
 struct PackedAttentionDim<64> {
     static constexpr int Padded       = 64;
     static constexpr float ScaleLog2E = 0.125f * 1.4426950408889634074f;
+};
+template <>
+struct PackedAttentionDim<96> {
+    static constexpr int Padded       = 128;
+    static constexpr float ScaleLog2E = 0.10206207261596575409f * 1.4426950408889634074f;
 };
 
 struct alignas(16) PackedAttentionTile {
@@ -92,6 +99,7 @@ packed_attention_stage_q(__nv_bfloat16* dst, const __nv_bfloat16* q, int q0, int
     for (int chunk = tid; chunk < Br * VecsPerRow; chunk += Threads) {
         const int row       = chunk / VecsPerRow;
         const int d         = (chunk % VecsPerRow) * 8;
+        if (D % 16 == 0 && d >= D) { continue; } // no step reads the pad
         const bool in_range = q0 + row < end && d < D;
         __nv_bfloat16* smem = &dst[row * Dp + packed_attention_swz(row, d)];
         const __nv_bfloat16* global = packed_attention_ptr(
@@ -110,6 +118,7 @@ packed_attention_stage_kv(__nv_bfloat16* dst, const __nv_bfloat16* src, int key0
     for (int chunk = tid; chunk < Bc * VecsPerRow; chunk += Threads) {
         const int row       = chunk / VecsPerRow;
         const int d         = (chunk % VecsPerRow) * 8;
+        if (D % 16 == 0 && d >= D) { continue; }
         const bool in_range = key0 + row < end && d < D;
         __nv_bfloat16* smem = &dst[row * Dp + packed_attention_swz(row, d)];
         const __nv_bfloat16* global =
@@ -133,7 +142,7 @@ __launch_bounds__(Br * 2, 128 / Br) __global__ void packed_attention_flash_kerne
     constexpr int Dp            = PackedAttentionDim<D>::Padded;
     constexpr int Threads       = Br * 2;
     constexpr int QKNt          = Bc / 8;
-    constexpr int QKKs          = (D + 15) / 16;
+    constexpr int QKKs          = (D + 15) / 16; // 5 for D72 (its last step reads zero-filled pad), 4 for D64, 6 for D96, 8 for D128
     constexpr int PVNt          = D / 8;
     constexpr int PVKs          = Bc / 16;
     constexpr int RowBytes      = Dp * static_cast<int>(sizeof(__nv_bfloat16));

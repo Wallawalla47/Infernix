@@ -19,7 +19,8 @@ fork of [NInfer](https://github.com/Neroued/ninfer) by [Neroued](https://github.
 
 - **Made for one GPU and agentic workloads.** Built and tuned for the RTX 5090 (and the similar RTX PRO 6000
   Blackwell) to run coding and agent workloads on the leading local models: Qwen4-35B-A3B, Qwen3.8-Flash-Next
-  (its experts stream from system RAM), Qwen3.8-27B, Qwen3.6, Ornith-1.5-122B and Thinking Machines' Inkling 2 Mini.
+  (its experts stream from system RAM), Qwen3.8-27B, Qwen3.6, Ornith-1.5-122B, Thinking Machines' Inkling 2 Mini and
+  Meta's Muse Glimmer 1.5 30B.
 - **Windows first.** Native Windows builds and a release zip, measured on Windows 11 and designed around
   Windows' GPU memory rules: it can use the VRAM the per-process budget holds back (`--vram-past-budget`),
   pins experts within Windows' page-locking limit and opts out of power throttling. Linux and WSL2 are supported too.
@@ -153,6 +154,13 @@ using VRAM only while it encodes an image):
 infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtype int8 --spec dspark --draft-tokens auto --lm-head-draft
 ```
 
+**Muse Glimmer 1.5 30B** (needs a build from `main` or a release after `windows-2026.12.15`; add `--vision` for images
+and video):
+
+```bat
+infernix-serve.exe Muse-Glimmer-1.5-30B-NVFP4-Infernix.infernix --max-context auto --kv-dtype int8 --spec dflash2 --draft-tokens auto
+```
+
 **Ornith-1.5-122B** (experts in about 70 GiB of RAM):
 
 ```bat
@@ -164,7 +172,8 @@ option, `--config FILE` reads them from a TOML file ([example](infernix.example.
 `--prefix-cache-file PATH` keeps the prefix cache across restarts. More:
 [recommended settings per model](docs/cli.md#recommended-settings-per-model), [serving](docs/serving.md),
 and the [Qwen4-35B-A3B](docs/qwen4-35b-a3b.md), [Qwen3.8-Flash-Next](docs/qwen3_8-flash-next.md),
-[Inkling 2 Mini](docs/inkling2-mini.md) and [Qwen3.5-122B-A10B](docs/qwen3_5-122b.md) guides.
+[Inkling 2 Mini](docs/inkling2-mini.md), [Muse Glimmer 1.5](docs/muse-glimmer.md) and
+[Qwen3.5-122B-A10B](docs/qwen3_5-122b.md) guides.
 
 ## Models
 
@@ -176,9 +185,9 @@ and the RAM reserve. It drafts with the bundled MTP and takes images,
 tools, LoRA adapters and ablation sidecars. Release qualification is
 pending.
 
-Every model below runs on the latest release. Each repository's model card gives its files, requirements, quality and
-speed. To convert your own
-checkpoints: `python -m tools.convert` ([weight conversion](docs/weight-conversion.md)).
+Every model below runs on the latest release, except Muse Glimmer 1.5, which needs a newer build. Each repository's
+model card gives its files, requirements, quality and speed. To convert your own checkpoints: `python -m tools.convert`
+([weight conversion](docs/weight-conversion.md)).
 
 ### Qwen4-35B-A3B
 
@@ -289,6 +298,15 @@ Thinking Machines' looped model, resident in VRAM ([guide](docs/inkling2-mini.md
 [`drafter`](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix/tree/main/drafter) folder, faster than
 DSpark on short prompts and slower on long contexts and in agentic use
 ([measured](docs/inkling2-mini.md#speed-and-memory-against-dspark)).
+
+### Muse Glimmer 1.5 30B
+
+Meta's dense model, resident in VRAM ([guide](docs/muse-glimmer.md)). It needs a build from `main` of 20 December 2026
+or later, or a release after `windows-2026.12.15`.
+
+| Repository | From | Notes |
+|---|---|---|
+| **[Muse-Glimmer-1.5-30B-NVFP4-Infernix](https://huggingface.co/wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix)** | [meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | Meta's NVFP4 weights unchanged, with the vision tower and Meta's [DFlash2 drafter](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant); one file of 19.3 GB |
 
 ### Adapters and sidecars
 
@@ -672,7 +690,8 @@ Podman takes the same commands, with `--device nvidia.com/gpu=0` in place of `--
 [Launcher](docs/launcher.md), [CLI](docs/cli.md), [serving](docs/serving.md),
 [Qwen4-35B-A3B](docs/qwen4-35b-a3b.md), [Qwen3.8-Flash-Next](docs/qwen3_8-flash-next.md),
 [Qwen3.5-122B-A10B](docs/qwen3_5-122b.md),
-[Inkling 2 Mini](docs/inkling2-mini.md), [LoRA adapters](docs/lora.md), [loop adapters](docs/looped-qwen.md),
+[Inkling 2 Mini](docs/inkling2-mini.md), [Muse Glimmer 1.5](docs/muse-glimmer.md), [LoRA adapters](docs/lora.md),
+[loop adapters](docs/looped-qwen.md),
 [ablation sidecars](docs/ablate.md),
 [performance](docs/performance.md), [quality](docs/quality.md) and the [documentation map](docs/README.md).
 

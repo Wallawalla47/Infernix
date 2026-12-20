@@ -240,10 +240,9 @@ int run_geometry(std::int32_t hidden, std::int32_t taps = 2) {
                  base_device = to_device(base_host);
     using ops::detail::DynamicConvPrepareChoice;
     // The Op on its plan's route, then the fused and split routes forced at the same shape: either may serve any call.
-    // Four taps have the fused kernel only.
-    constexpr std::array<DynamicConvPrepareChoice, 3> kAll{
+    // Four taps and H 6656 have the fused route only.
+    constexpr std::array<DynamicConvPrepareChoice, 3> kChoices{
         DynamicConvPrepareChoice::Plan, DynamicConvPrepareChoice::Fused, DynamicConvPrepareChoice::Split};
-    const std::span<const DynamicConvPrepareChoice> kChoices = std::span(kAll).first(taps == 2 ? 3 : 2);
     const auto capacity_of = [&](DynamicConvPrepareChoice choice, int min_width, int max_width, int min_batch,
                                  int max_batch) {
         return choice == DynamicConvPrepareChoice::Plan
@@ -253,7 +252,8 @@ int run_geometry(std::int32_t hidden, std::int32_t taps = 2) {
                          choice, g_hidden, min_width, max_width, min_batch, max_batch);
     };
     std::size_t capacity = 0;
-    for (const auto choice : kChoices) { capacity = std::max(capacity, capacity_of(choice, 2, 16, 1, 8)); }
+    const auto choices   = std::span(kChoices).first(g_hidden == 6656 || taps != 2 ? 2 : 3);
+    for (const auto choice : choices) { capacity = std::max(capacity, capacity_of(choice, 2, 16, 1, 8)); }
     // A fused route takes no workspace at any shape (capacity 0): the arena still needs a buffer.
     WorkspaceArena workspace(std::max<std::size_t>(capacity, 256));
     cudaStream_t stream = nullptr;
@@ -273,7 +273,7 @@ int run_geometry(std::int32_t hidden, std::int32_t taps = 2) {
             Tensor finish(fd.data(), DType::BF16, {g_groups, g_taps, width, batch});
             const bool graph_case = (width == 3 && batch == 3) || (width == 7 && batch == 7) ||
                                     (width == 14 && batch == 7) || (width == 16 && batch == 8);
-            for (const auto choice : kChoices)
+            for (const auto choice : choices)
             for (int replay = 0; replay < (graph_case ? 2 : 1); ++replay) {
                 pd.fill(0xff);
                 fd.fill(0xff);
@@ -345,11 +345,12 @@ INFERNIX_OP_TEST(dynamic_grouped_conv_prepare) {
             std::cout << "SKIP: no usable CUDA device\n";
             return 77;
         }
-        // Qwen3.8-27B's drafter, Qwen3.8-Flash-Next's, Qwen3.5-122B-A10B's, Inkling 2 Mini's and Qwen4-35B-A3B's.
+        // Qwen3.8-27B's drafter, Qwen3.8-Flash-Next's, Qwen3.5-122B-A10B's, Inkling 2 Mini's, Qwen4-35B-A3B's and
+        // Muse Glimmer 1.5's.
         // --mistral5: Mistral 5 Nano's four taps alone.
         const bool nano    = argc == 2 && std::string(argv[1]) == "--mistral5";
         const int failures = nano ? run_geometry(3072, 4) : run_geometry(5120) + run_geometry(2560) + run_geometry(3072) + run_geometry(2304) +
-                             run_geometry(2048) + run_geometry(3072, 4); // the last: Mistral 5 Nano's
+                             run_geometry(2048) + run_geometry(6656) + run_geometry(3072, 4); // the last: Mistral 5 Nano's
         std::cout << (failures == 0 ? "OK" : "FAIL") << " rmsnorm_dynamic_grouped_conv_prepare\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

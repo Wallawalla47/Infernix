@@ -68,9 +68,11 @@ void nvfp4_linear_a4_tma(const Weight& weight, Tensor& out, Nvfp4A4Workspace scr
                                static_cast<__nv_bfloat16*>(out.data), stream);
 }
 
-template <Nvfp4GeometryId Geometry, Nvfp4ScaleLayout Layout = Nvfp4ScaleLayout::Tiled256>
+// Reciprocal: the encoder's quotient form, true where a shape's narrower routes use it and its columns must keep
+// their bits at every width (nvfp4_static_a4.h).
+template <Nvfp4GeometryId Geometry, Nvfp4ScaleLayout Layout = Nvfp4ScaleLayout::Tiled256, bool Reciprocal = false>
 constexpr Nvfp4A4Route nvfp4_a4_tma_route() {
-    return {nvfp4_linear_a4_tma<Geometry, Layout>, Layout, false};
+    return {nvfp4_linear_a4_tma<Geometry, Layout>, Layout, Reciprocal};
 }
 
 template <class Geometry, class Schedule>

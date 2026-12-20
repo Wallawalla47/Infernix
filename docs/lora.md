@@ -1,8 +1,8 @@
 # LoRA adapters
 
 `--lora PATH` applies a LoRA adapter at runtime to a Qwen3.5-family dense model (the Qwen3.8-27B artifacts), to
-Qwen4-35B-A3B ([its own section](#qwen4-35b-a3b)), [Inkling 2 Mini](#inkling-2)
-or [Mistral 5 Nano](#mistral-5-nano). The
+Qwen4-35B-A3B ([its own section](#qwen4-35b-a3b)), to Inkling 2 Mini ([its own section](#inkling-2)), to Muse Glimmer
+1.5 ([its own section](#muse-glimmer-15)) or to Mistral 5 Nano ([its own section](#mistral-5-nano)). The
 artifact is unchanged: the engine reads the adapter's own Hugging Face files at load and adds the adapter's term to
 every projection it targets. Every product command takes the option: `infernix-serve`, `infernix` (CLI),
 `infernix-perplexity` and `infernix-bench`. The launcher finds adapters on Hugging Face and downloads them
@@ -53,7 +53,7 @@ For a projection `y = W x` the adapter makes `y = W x + s B (A x)`, with `A` its
 `lora_B` ([out, r]) and `s` its scale: `lora_alpha / r`, or `lora_alpha / sqrt(r)` with `use_rslora`, each module's
 `r` and `lora_alpha` from `rank_pattern` and `alpha_pattern` where a key matches its path (as PEFT matches them).
 The rest of this section and the next two describe the Qwen3.5 dense models; [Qwen4-35B-A3B](#qwen4-35b-a3b) and
-[Inkling 2](#inkling-2) have their own.
+[Inkling 2](#inkling-2) and [Muse Glimmer 1.5](#muse-glimmer-15) have their own.
 
 | Module | Where |
 |---|---|
@@ -357,6 +357,30 @@ With DSpark `auto` and `--lm-head-draft` on the chat, structured and prose fixtu
 -8.8, -0.3 and -2.9 % at rank 32, and -11.9, -4.7 and -5.8 % at rank 128 (two runs each; the chat row at rank 128 spread
 ±5 %). The adapter changes the text, so these runs do not decode the same tokens as the run without it. No real adapter for
 this model has been timed.
+
+## Muse Glimmer 1.5
+
+An adapter may target the eight linear projections of every text layer, under `model.language_model.layers.N.` (or a text-only
+export's `model.layers.N.`). The paths and shapes are the released checkpoint's; no public adapter was available to check
+against (2026-12-19).
+
+| Module | Maps |
+|---|---|
+| `self_attn.q_proj`, `self_attn.gate_proj` | 6656 → 4096 |
+| `self_attn.k_proj`, `self_attn.v_proj` | 6656 → 256 |
+| `self_attn.o_proj` | 4096 → 6656 |
+| `mlp.gate_proj`, `mlp.up_proj` | 6656 → 19968 |
+| `mlp.down_proj` | 19968 → 6656 |
+
+Refused, by name: the embeddings, the output head, the vision tower, the drafter, a layer past the model's 52, another shape, a
+rank above 128, and every PEFT variant the [list above](#what-an-adapter-may-adapt) names.
+
+The term is added after the projection's own rounding, as on Inkling 2: `U = bf16(A x)` (`ops::lora_shrink`), then
+`y = bf16(fl32(y) + fl32(c s))` (`ops::lora_term_add`), the projections that read one input in one launch of each, at the
+largest of their ranks rounded up to 16. The base projections run the kernels they run without an adapter, so a zero `B`
+leaves the model's output unchanged. Both Ops give a column the same bits at every width, so an adapted request's output still
+does not depend on the prefill chunk, drafting, the prefix cache or other requests. With `--lossless` the term's sums are exact
+([lossless route](maintainer/lossless-route.md)).
 
 ## Mistral 5 Nano
 

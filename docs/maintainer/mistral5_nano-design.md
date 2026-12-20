@@ -9506,7 +9506,7 @@ Tests taken from bugs other engines found on related Ops:
   decoder layer and its input reads, dense and latent
   forward methods and Householder expansion. Single rank,
   CPU, separate reads and writes. Supply the fused operations
-  from §2c of the lossless definition, read packed E2M1 and
+  from §2d of the lossless definition, read packed E2M1 and
   UE8M0 directly, and compare every requested vocabulary
   element. The 512-token protocol fits entirely below the
   index budget. Refuse more than 2048 tokens.
@@ -10298,7 +10298,7 @@ Tests taken from bugs other engines found on related Ops:
     rounding difference suffice to reproduce the observed choices.
     This is a diagnostic of the fused Triton implementation. Retain
     the native SQ5 rounding contract (§9.4, §14.1 and lossless-route
-    §2c) for Engine execution. It does not explain all GDP drift or
+    §2d) for Engine execution. It does not explain all GDP drift or
     qualify the complete model. No production arithmetic changed.
 
 - **Built (2026-12-18, Codex)** — Extended the `8f1e73860` check

@@ -9,7 +9,7 @@
 #include <algorithm>
 #include <stdexcept>
 
-// The prepare in one kernel for every drafter geometry (H = 5120, 3072, 2560, 2304 or 2048), any call: its columns
+// The prepare in one kernel for every drafter geometry (H = 6656, 5120, 3072, 2560, 2304 or 2048), any call: its columns
 // in chunks of whole rows, at most 16 columns each, one chunk per grid row (a column's results are the same in any
 // chunk: its projection and sum of squares follow H in a fixed order). The plan chooses it or the split route per
 // shape (bf16_dynamic_grouped_conv_prepare_plan.cpp). The RMS scale factors out of the projection, d = inv * sum_h W[row, h] * (r[h] * w[h]), so every CTA projects
@@ -20,7 +20,7 @@
 namespace infernix::ops::detail {
 namespace {
 constexpr int kBlockK = 64;
-// A CTA's warps split its 64-channel tiles evenly: H 5120's 80, H 3072's 48, H 2560's 40 and H 2048's 32 over eight,
+// A CTA's warps split its 64-channel tiles evenly: H 6656's 104, H 5120's 80, H 3072's 48, H 2560's 40 and H 2048's 32 over eight,
 // H 2304's 36 over six.
 template <int Hidden>
 constexpr int kWarpsFor = Hidden == 2304 ? 6 : 8;
@@ -307,7 +307,7 @@ void launch_chunks(const Tensor& residual, const Tensor& norm, float eps, const 
 } // namespace
 
 bool bf16_dynamic_grouped_conv_prepare_fused_hidden(int hidden) {
-    return hidden == 5120 || hidden == 3072 || hidden == 2560 || hidden == 2304 || hidden == 2048;
+    return hidden == 6656 || hidden == 5120 || hidden == 3072 || hidden == 2560 || hidden == 2304 || hidden == 2048;
 }
 
 // A call's chunks: H 2560 and 2048 calls of at most 16 columns are one chunk (one row of up to 16, or rows of up to
@@ -334,13 +334,14 @@ void bf16_dynamic_grouped_conv_prepare_fused_launch(const Tensor& residual, cons
         return launch_chunks<3072, 4>(residual, norm, eps, base, weight, prepared, finish, stream);
     }
     switch (residual.ne[0]) {
+    case 6656: return launch_chunks<6656>(residual, norm, eps, base, weight, prepared, finish, stream);
     case 5120: return launch_chunks<5120>(residual, norm, eps, base, weight, prepared, finish, stream);
     case 3072: return launch_chunks<3072>(residual, norm, eps, base, weight, prepared, finish, stream);
     case 2560: return launch_chunks<2560>(residual, norm, eps, base, weight, prepared, finish, stream);
     case 2304: return launch_chunks<2304>(residual, norm, eps, base, weight, prepared, finish, stream);
     case 2048: return launch_chunks<2048>(residual, norm, eps, base, weight, prepared, finish, stream);
     default:
-        throw std::logic_error("dynamic grouped conv prepare: the fused route takes H 5120, 3072, 2560, 2304 or 2048");
+        throw std::logic_error("dynamic grouped conv prepare: the fused route takes H 6656, 5120, 3072, 2560, 2304 or 2048");
     }
 }
 } // namespace infernix::ops::detail

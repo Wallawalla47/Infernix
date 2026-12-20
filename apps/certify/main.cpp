@@ -812,7 +812,7 @@ infernix::EngineOptions reference_engine(const Options& options, std::uint32_t w
     engine_options.max_context           = window_tokens;
     engine_options.kv_capacity           = infernix::KvCapacityPolicy::explicit_capacity(window_tokens);
     engine_options.kv_cache              = options.design ? kv_storage(options.kv) : infernix::KvCacheStorage::BFloat16;
-    engine_options.reference_kv_auto     = options.design && !options.kv_explicit;
+    engine_options.kv_cache_auto         = options.design && !options.kv_explicit;
     engine_options.mistral5_weights      = options.weights;
     engine_options.mistral5_reference_experts = options.reference_experts;
     engine_options.logits_dtype          = infernix::product::parse_logits_dtype(options.logits);

@@ -32,6 +32,9 @@ enum class TokenizerPipeline {
     // that is itself a token is emitted whole, otherwise byte-pair merges by the joined bytes' rank, leftmost first.
     // Its special tokens are never recognised in text: control tokens come only from the chat encoder.
     Tekken,
+    // Muse Glimmer 1.5 uses the same split and whole-word BPE, but declares a BOS template.
+    // Magic tokens are added by the frontend; this low-level encoder never inserts BOS.
+    MuseGlimmer,
 };
 
 // The Qwen pipeline a Qwen-family tokenizer.json describes: Qwen4 when its BPE model sets ignore_merges (Qwen4's

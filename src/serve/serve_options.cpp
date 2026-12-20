@@ -355,7 +355,7 @@ std::string serve_usage_text(const char* argv0) {
            "                             the set finishes sooner and the last one's first token\n"
            "                             comes earlier, the first ones' later; off: one per call.\n"
            "                             Mistral 5 Nano: with --fast-path prefill-groups\n"
-           "  --prefill-chunk N          prefill chunk size in tokens, multiple of 128\n"
+           "  --prefill-chunk N          prefill chunk size: Muse 1-2048, other models multiple of 128\n"
            "                             (default 16384 with offloaded experts; 4096 on\n"
            "                             Inkling 2 and on Qwen4-35B-A3B with resident\n"
            "                             experts; 1024 otherwise)\n"
@@ -642,9 +642,9 @@ std::string serve_usage_text(const char* argv0) {
            "                             Nano skips jobs of up to eight entries on the CPU-\n"
            "                             assisted route. Output depends on cache contents.\n"
            "                             Off by default. Excludes --reproducible.\n"
-           "  --kv-dtype T               KV storage: bf16 (default) | bf16p | int8 | fp8 | nvfp4 |\n"
-           "                             k8v4 | vq2 | k4v2 | fp8-blocked (Mistral 5 only)\n"
-           "                             bf16 stores K as BF16 and V as FP16\n"
+           "  --kv-dtype T               KV storage: bf16 (default; Muse Glimmer 1.5: int8) | bf16p |\n"
+           "                             int8 | fp8 | nvfp4 | k8v4 | vq2 | k4v2 | fp8-blocked\n"
+           "                             (Mistral 5 only); bf16 stores K as BF16 and V as FP16\n"
            "                             (exact for 2^-17 <= |v| < 2^16), with --lossless V as\n"
            "                             BF16; bf16p stores bf16's values in 23 % fewer bytes (12\n"
            "                             bits a value; same output as bf16; a request with a KV\n"
@@ -768,7 +768,7 @@ std::string serve_usage_text(const char* argv0) {
            "                                     drafts' probabilities favour (Qwen3.5/3.6:\n"
            "                                     where qualified, else the fastest fixed\n"
            "                                     length)\n"
-           "  --draft-model FILE         Qwen3.8-Flash-Next and Inkling 2 dflash2 (or auto): the\n"
+           "  --draft-model FILE         Qwen3.8-Flash-Next, Inkling 2, or Muse dflash2: the\n"
            "                             DFlash2 drafter's companion artifact (auto finds one\n"
            "                             alone beside the model, on Inkling 2 only without\n"
            "                             dspark; Qwen3.5/3.6 artifacts bundle theirs; Inkling 2\n"
@@ -853,7 +853,7 @@ std::string serve_usage_text(const char* argv0) {
            "and request fields override individual values)\n"
            "  --temperature F            sampling temperature (0-2)\n"
            "  --top-p F                  nucleus probability (0-1)\n"
-           "  --top-k N                  keep the top N tokens (0-20)\n"
+           "  --top-k N                  keep the top N tokens (Muse 0-64, other models 0-20)\n"
            "  --min-p F                  minimum token probability (0-1)\n"
            "  --presence-penalty F       -2 to 2\n"
            "  --frequency-penalty F      -2 to 2\n"
@@ -950,11 +950,24 @@ std::string serve_usage_text(const char* argv0) {
 }
 
 void resolve_model_defaults(ServeOptions& options, std::string_view architecture) {
+    options.artifact_architecture = architecture;
     // Qwen4-35B-A3B reads its tool calls tolerantly for now (owner, 2026-12-04). Every other model is strict unless asked.
     if (!options.tolerant_tool_calls) { options.tolerant_tool_calls = architecture == "Qwen4MoeForCausalLM"; }
 }
 
 void refuse_unsupported_options(const ServeOptions& options, std::string_view architecture) {
+    if (product::launch_model_limits(architecture).native_muse_text) {
+        if (options.cpu_rates_explicit) { throw std::invalid_argument("Muse Glimmer does not use --cpu-rates"); }
+        if (options.expert_state && !options.expert_state->empty()) {
+            throw std::invalid_argument("Muse Glimmer does not load --expert-state FILE");
+        }
+        if (options.preserve_thinking.has_value() || options.tolerant_tool_calls == true ||
+            options.tool_parameter_names == ToolParameterNames::Declared) {
+            throw std::invalid_argument("Muse Glimmer takes no --preserve-thinking, --tolerant-tool-calls on or "
+                                        "--tool-parameter-names declared: they are Qwen template and parser options");
+        }
+        return;
+    }
     // The option table's refusals of the server's own options, and of --expert-state FILE and --cpu-rates, which the
     // Engine's options cannot tell from their defaults (infernix/option_table.h); the Engine refuses the rest.
     using infernix::OptionModel;
@@ -1010,7 +1023,7 @@ bool is_loopback_host(std::string_view host) noexcept {
     return parts == 4;
 }
 
-ServeOptions parse_serve_options(int argc, char** argv) {
+ServeOptions parse_serve_options(int argc, char** argv, product::ArtifactArchitectureReader reader) {
     ServeOptions options;
     options.startup_argv.reserve(static_cast<std::size_t>(argc));
     bool redact_next = false;
@@ -1043,6 +1056,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                                     "as `model` in the --config file");
     }
     options.artifact_path    = std::move(program.model);
+    if (reader) { options.artifact_architecture = reader(options.artifact_path); }
+    const auto limits        = product::launch_model_limits(options.artifact_architecture);
     options.config_path      = std::move(program.config_path);
     options.config_arguments = product::redact_option_values(std::move(program.config_arguments), {"--api-key"});
     const std::vector<std::string>& arguments = program.arguments;
@@ -1462,7 +1477,8 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 options.expert_pin_bytes = mib << 20;
             }
         } else if (arg == "--kv-dtype") {
-            options.kv_cache = parse_kv_dtype(require_value("--kv-dtype"));
+            options.kv_cache      = parse_kv_dtype(require_value("--kv-dtype"));
+            options.kv_cache_auto = false;
         } else if (arg == "--kv-window-dtype") {
             options.kv_window_cache = product::parse_kv_window_dtype(require_value("--kv-window-dtype"));
         } else if (arg == "--logits-dtype") {
@@ -1612,7 +1628,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
                 parse_float_in(require_value("--top-p"), "top-p", 0.0f, 1.0f);
         } else if (arg == "--top-k") {
             const int top_k = parse_nonnegative_int(require_value("--top-k"), "top-k");
-            if (top_k > 20) { throw std::invalid_argument("top-k must be in [0,20]"); }
+            product::validate_launch_top_k(limits, top_k);
             options.sampling_overrides.top_k = top_k;
         } else if (arg == "--min-p") {
             options.sampling_overrides.min_p =
@@ -1766,9 +1782,7 @@ ServeOptions parse_serve_options(int argc, char** argv) {
         throw std::invalid_argument("--max-request-mib must be positive");
     }
     // 0: the model's default (EngineOptions::prefill_chunk).
-    if (options.prefill_chunk % 128 != 0) {
-        throw std::invalid_argument("--prefill-chunk must be a positive multiple of 128");
-    }
+    product::validate_launch_prefill(limits, options.prefill_chunk);
     if (options.prefill_split_workspace_mib > kMaximumPrefillSplitWorkspaceMiB) {
         throw std::invalid_argument("--prefill-split-workspace-mib must be in [0,16384]");
     }

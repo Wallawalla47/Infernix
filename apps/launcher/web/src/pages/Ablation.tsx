@@ -497,7 +497,8 @@ function RunCard({ state, library, preselect }: { state: AblationState; library:
             <div className="text-sm font-medium">Include the refusal gate</div>
             <div className="mt-0.5 text-xs text-muted-foreground">
               With --dynamic-ablation on, the server applies the cut when a user turn reaches the gate threshold.
-              The tool fits a gate for Mistral 5 Nano, Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next.
+              The tool fits a gate for Mistral 5 Nano, Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.8-Flash-Next
+              and Muse Glimmer 1.5.
               Fitting adds a scoring pass after the test. Turn this off to export a sidecar without a gate.
             </div>
           </div>

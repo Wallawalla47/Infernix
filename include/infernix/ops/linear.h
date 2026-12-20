@@ -240,6 +240,11 @@ enum class LinearRoutes : std::uint16_t {
  * problems register the five non-vocabulary FP8 geometries and accept every positive T. The
  * Mistral 5 draft NVFP4 A16 problems also register [3072,6144], [4608,3072], [512,3072],
  * [128,3072], [3072,4096], [4096,3072], [768,3072] and [3072,768], all column-invariant. Q8 also
+ * [128,3072], [3072,4096], [4096,3072], [768,3072] and [3072,768], all column-invariant. Muse Glimmer
+ * 1.5's are `[8704,6656]` and `[6656,4096]` with 16-bit activations under every policy, and `[39936,6656]` and
+ * `[6656,19968]`, whose static 4-bit activation quantizer belongs to the represented arithmetic: they run
+ * under a policy that admits A4 (others throw), at every T, a column's bits the same at every T; without a static scale the last
+ * two (the DFlash2 drafter's) and its feature projection `[6656,33280]` run 16-bit activations. Q8 also
  * registers the DFlash2 drafters' feature projections `[5120,25600]` and `[2560,12800]` at every
  * positive T. BF16 registers the text problems `[14336,5120]`,
  * `[5120,6144]` and `[256,5120]` and the Vision tower problems `[1152,1536]`, `[3456,1152]`,

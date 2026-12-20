@@ -79,7 +79,7 @@ configuration's declared lossy steps applied exactly (the activation quantizatio
 FP4-Local's 4-bit experts with `--expert-a4-activations`, and the `--kv-dtype` codec: `bf16` stores V as
 FP16, every other format its production codes, read exactly); it implies `--lossless`, and `report.json` records it as
 `execution.reference` ([definition](maintainer/lossless-route.md#3b-the-design-reference---reference)).
-`--lossless` (Qwen3.5/3.6/3.8, Qwen3.8-Flash-Next and Inkling 2) runs the lossless route, the quality
+`--lossless` (Qwen3.5/3.6/3.8, Qwen3.8-Flash-Next, Inkling 2 and Muse Glimmer 1.5) runs the lossless route, the quality
 reference's: every operation of the model's Hugging Face forward pass correctly rounded (Inkling 2's routed experts in
 their declared four-over-six NVFP4 and MXFP8 arithmetic), so a score depends on the window's tokens alone; one pass
 per window (give `--prefill-chunk` the context; Inkling 2 always scores a window in one pass), BF16 KV, no fast path,

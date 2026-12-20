@@ -99,7 +99,7 @@ int run_tests() {
     const auto reference = parse({"infernix", "model.infernix", "--prompt", "a", "--reference-experts", "bf16",
                                   "--reference", "--weights", "served"});
     failures += check(reference.reference && reference.lossless &&
-                      reference.kv_cache == infernix::KvCacheStorage::Fp8Blocked &&
+                      reference.kv_cache_auto && // the Engine resolves it to fp8-blocked
                       parse({"infernix", "model.infernix", "--prompt", "a", "--kv-dtype", "bf16", "--reference"})
                           .kv_cache == infernix::KvCacheStorage::BFloat16 &&
                       parse({"infernix", "model.infernix", "--prompt", "a", "--kv-dtype", "fp8-blocked"})

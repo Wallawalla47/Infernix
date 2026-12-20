@@ -623,7 +623,7 @@ void OperationalLog::request_start(const RequestLogContext& context) const {
     if (context.narrowed_top_k && !narrowed_top_k_noted_.exchange(true)) {
         logger_->warn("top_k | req#{}: top_k {} is above the sampler's {} candidates; it samples with top_k {} "
                       "(said once; later requests above it run the same way)",
-                      context.id, *context.narrowed_top_k, kMaximumTopK, kMaximumTopK);
+                      context.id, *context.narrowed_top_k, context.sampling.top_k, context.sampling.top_k);
     }
 }
 

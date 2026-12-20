@@ -41,6 +41,7 @@ const char* pipeline_name(TokenizerPipeline pipeline) {
     case TokenizerPipeline::Qwen4: return "Qwen4";
     case TokenizerPipeline::Inkling: return "Inkling";
     case TokenizerPipeline::Tekken: return "Tekken";
+    case TokenizerPipeline::MuseGlimmer: return "Muse Glimmer";
     }
     return "unknown";
 }
@@ -81,7 +82,12 @@ void validate_pipeline(const Json& root, const Json& model, TokenizerPipeline pi
                 "pre_tokenizer.ByteLevel");
     }
     if (root.contains("decoder")) { require(type(root["decoder"], "ByteLevel"), "decoder"); }
-    if (root.contains("post_processor") && !root["post_processor"].is_null()) {
+    if (pipeline == TokenizerPipeline::MuseGlimmer) {
+        // Validate the exact release postprocessor rather than pretending it is ByteLevel.
+        // The chat template/explicit raw ids own BOS; the common BPE does not apply it.
+        static const Json post = Json::parse(R"muse({"type":"TemplateProcessing","single":[{"SpecialToken":{"id":"<|begin_of_text|>","type_id":0}},{"Sequence":{"id":"A","type_id":0}}],"pair":[{"SpecialToken":{"id":"<|begin_of_text|>","type_id":0}},{"Sequence":{"id":"A","type_id":0}},{"SpecialToken":{"id":"<|begin_of_text|>","type_id":1}},{"Sequence":{"id":"B","type_id":1}}],"special_tokens":{"<|begin_of_text|>":{"id":"<|begin_of_text|>","ids":[200000],"tokens":["<|begin_of_text|>"]}}})muse");
+        require(root.contains("post_processor") && root["post_processor"] == post, "post_processor.TemplateProcessing");
+    } else if (root.contains("post_processor") && !root["post_processor"].is_null()) {
         require(type(root["post_processor"], "ByteLevel"), "post_processor");
     }
     if (model.contains("dropout") && !model["dropout"].is_null()) {
@@ -388,6 +394,28 @@ void merge_added_tokens_decoder(const Json& root, std::string_view label,
     }
     std::sort(tokens.begin(), tokens.end(),
               [](const AddedToken& lhs, const AddedToken& rhs) { return lhs.id < rhs.id; });
+}
+
+void validate_muse_special_tokens(const Json& config, const std::vector<AddedToken>& tokens) {
+    // In Muse all definitions, including ids and decoder flags, live in tokenizer.json.
+    // Its config only lists the special spellings; verify that equivalent set without
+    // broadening the stricter added_tokens_decoder rules for the other families.
+    if (!config.is_object() || config.contains("added_tokens_decoder") ||
+            !config.contains("extra_special_tokens") || !config["extra_special_tokens"].is_array()) {
+        throw std::invalid_argument("Muse tokenizer_config.json must declare extra_special_tokens");
+    }
+    std::unordered_set<std::string_view> remaining;
+    for (const auto& token : tokens) {
+        if (token.special) { remaining.insert(token.content); }
+    }
+    for (const auto& spelling : config["extra_special_tokens"]) {
+        if (!spelling.is_string() || remaining.erase(spelling.get_ref<const std::string&>()) != 1) {
+            throw std::invalid_argument("Muse tokenizer_config.json special-token spellings differ from tokenizer.json");
+        }
+    }
+    if (!remaining.empty()) {
+        throw std::invalid_argument("Muse tokenizer_config.json omits special-token spellings");
+    }
 }
 
 std::vector<int> load_default_stop_token_ids(std::string_view contents) {
@@ -763,7 +791,8 @@ std::size_t tekken_word_end(std::string_view text, std::size_t begin) {
 
 std::size_t word_end(TokenizerPipeline pipeline, std::string_view text, std::size_t begin) {
     switch (pipeline) {
-    case TokenizerPipeline::Inkling: return inkling_word_end(text, begin);
+    case TokenizerPipeline::Inkling:
+    case TokenizerPipeline::MuseGlimmer: return inkling_word_end(text, begin);
     case TokenizerPipeline::Tekken: return tekken_word_end(text, begin);
     case TokenizerPipeline::Qwen:
     case TokenizerPipeline::Qwen4: break;
@@ -1251,8 +1280,12 @@ Tokenizer::Tokenizer(TokenizerResources resources) {
     }
     added_tokens_ = load_added_tokens(root, tokenizer_label, decoded_token_bytes_,
                                       vocab_metadata.occupied_ids, vocab_token_to_id_);
-    merge_added_tokens_decoder(tokenizer_config, tokenizer_config_label, decoded_token_bytes_,
-                               vocab_metadata.occupied_ids, vocab_token_to_id_, added_tokens_);
+    if (pipeline_ == TokenizerPipeline::MuseGlimmer) {
+        validate_muse_special_tokens(tokenizer_config, added_tokens_);
+    } else {
+        merge_added_tokens_decoder(tokenizer_config, tokenizer_config_label, decoded_token_bytes_,
+                                   vocab_metadata.occupied_ids, vocab_token_to_id_, added_tokens_);
+    }
     for (std::size_t index = 0; index < added_tokens_.size(); ++index) {
         const std::string& content = added_tokens_[index].content;
         if (!content.empty()) {

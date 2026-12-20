@@ -19,7 +19,10 @@ using namespace infernix::test::norm;
 
 // The hidden width under test: Qwen3.8-27B's 5120, then Qwen3.8-Flash-Next's 2560, then
 // Qwen3.5-122B-A10B's 3072, then Inkling 2 Mini's 2304, then Qwen4-35B-A3B's 2048.
+// then Muse Glimmer 1.5's 6656, whose epsilon is 1e-5.
 std::int32_t g_rows = 5120;
+float g_epsilon     = 1.0e-6F;
+float g_range       = 2.0F; // the inputs' half range
 constexpr ReductionCriterion kCriterion{/*relative_l2*/ 1.85e-3,
                                         /*gross_absolute*/ 1.0e-5,
                                         /*gross_relative_to_max_reference*/ 3.4e-3};
@@ -38,7 +41,7 @@ std::vector<double> oracle(const std::vector<float>& input, const std::vector<fl
                 const double value = input[input_base + d];
                 sum_squares += value * value;
             }
-            const double inverse = 1.0 / std::sqrt(sum_squares / static_cast<double>(g_rows) + kEps);
+            const double inverse = 1.0 / std::sqrt(sum_squares / static_cast<double>(g_rows) + static_cast<double>(g_epsilon));
             for (std::int32_t d = 0; d < g_rows; ++d) {
                 output[output_base + d] = static_cast<double>(input[input_base + d]) * inverse *
                                           static_cast<double>(weight[d]);
@@ -53,7 +56,7 @@ int run_case(std::int32_t width, std::int32_t batch, std::uint32_t seed, bool gr
     const std::size_t output_count = static_cast<std::size_t>(g_rows) * (width - 1) * batch;
     std::vector<float> input(input_count);
     std::vector<float> weight(g_rows);
-    fill_uniform(input, seed, -2.0F, 2.0F);
+    fill_uniform(input, seed, -g_range, g_range);
     fill_uniform(weight, seed + 1U, 0.25F, 1.75F);
     for (std::int32_t b = 0; b < batch; ++b) {
         const std::size_t anchor_base = static_cast<std::size_t>(b * width) * g_rows;
@@ -82,7 +85,7 @@ int run_case(std::int32_t width, std::int32_t batch, std::uint32_t seed, bool gr
             DecodeGraphDefinition definition;
             DecodeGraphExecutable executable;
             definition.capture(stream, [&] {
-                ops::rmsnorm_pack_tail(input_tensor, weight_tensor, output_tensor, stream);
+                ops::rmsnorm_pack_tail(input_tensor, weight_tensor, output_tensor, stream, g_epsilon);
             });
             executable.instantiate(definition);
             for (int replay = 0; replay < 2; ++replay) {
@@ -92,7 +95,7 @@ int run_case(std::int32_t width, std::int32_t batch, std::uint32_t seed, bool gr
         }
         cuda_check(cudaStreamDestroy(stream), "destroy stream");
     } else {
-        ops::rmsnorm_pack_tail(input_tensor, weight_tensor, output_tensor, nullptr);
+        ops::rmsnorm_pack_tail(input_tensor, weight_tensor, output_tensor, nullptr, g_epsilon);
         cuda_synchronize();
     }
 
@@ -141,6 +144,16 @@ INFERNIX_OP_TEST(rmsnorm_pack_tail) {
             for (int batch = 1; batch <= 8; ++batch)
                 failures += run_case(width, batch, 2500U + width * 8 + batch);
         failures += run_case(8, 8, 2508U, true);
+        g_rows = 6656; // Muse Glimmer 1.5's drafter
+        for (const auto& [epsilon, range] : {std::pair{1.0e-5F, 2.0F}, std::pair{1.0e-5F, 0.004F}, std::pair{1.0e-6F, 0.004F}}) {
+            g_epsilon = epsilon;
+            g_range   = range;
+            for (int width : {2, 3, 8, 15, 16})
+                for (int batch : {1, 3, 8}) failures += run_case(width, batch, 2700U + width * 8 + batch);
+            failures += run_case(16, 1, 2708U, true);
+        }
+        g_epsilon = 1.0e-6F;
+        g_range   = 2.0F;
         std::cout << (failures == 0 ? "OK" : "FAIL") << " rmsnorm_pack_tail\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

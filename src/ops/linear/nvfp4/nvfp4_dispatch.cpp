@@ -10,10 +10,12 @@ namespace {
 const std::array kShapes{&kNvfp4N14336K5120, &kNvfp4N16384K5120, &kNvfp4N34816K5120,
                          &kNvfp4N5120K6144, &kNvfp4N5120K17408, &kNvfp4N248320K5120,
                          &kNvfp4N5120K4096, &kNvfp4N5120K25600, &kNvfp4N13824K2304, &kNvfp4N2304K6912,
-                         &kNvfp4N12288K2048, &kNvfp4N2048K6144,
+                         &kNvfp4N12288K2048, &kNvfp4N2048K6144, &kNvfp4N8704K6656, &kNvfp4N6656K4096,
+                         &kNvfp4N39936K6656, &kNvfp4N6656K19968, &kNvfp4N6656K33280,
                          &kNvfp4N3072K6144, &kNvfp4N4608K3072, &kNvfp4N512K3072, &kNvfp4N128K3072,
                          &kNvfp4N4096K3072, &kNvfp4N768K3072, &kNvfp4N3072K768,
                          &kNvfp4N3072K3072, &kNvfp4N24576K3072, &kNvfp4N3072K12288, &kNvfp4N3072K15360,
+                         &kNvfp4N8960K1536,
                          &kNvfp4N8192K2048,
                          &kNvfp4N10240K2048,
                          &kNvfp4N4224K2048,
@@ -55,6 +57,7 @@ std::size_t nvfp4_linear_workspace_capacity_bytes(std::int32_t n, std::int32_t k
         throw std::invalid_argument("nvfp4 linear workspace: invalid token interval");
     const auto& shape = resolve_shape(n, k, policy);
     if (a8_only(policy)) return nvfp4_a8_workspace_capacity_bytes(k, max_tokens);
+    if (allows_a4_residual(policy) && shape.residual != nullptr) return shape.residual_bytes(max_tokens);
     return allows_a4(policy) && shape.a4 != nullptr && shape.uses_a4(min_tokens, max_tokens)
                ? nvfp4_a4_workspace_capacity_bytes(max_tokens, k)
                : 0;
@@ -71,6 +74,10 @@ void nvfp4_dispatch(const Tensor& x, const Weight& weight, Tensor& out, LinearPo
     if (a8_only(policy)) {
         if (workspace == nullptr) throw std::invalid_argument("nvfp4 A8 linear requires caller workspace");
         return nvfp4_linear_a8_launch(x, weight, out, *workspace, stream);
+    }
+    if (allows_a4_residual(policy) && shape.residual != nullptr) {
+        if (workspace == nullptr) throw std::invalid_argument("nvfp4 A4 residual linear requires caller workspace");
+        return shape.residual(x, weight, out, *workspace, stream);
     }
     if (!allows_a4(policy) || shape.a4 == nullptr || !shape.uses_a4(x.ne[1], x.ne[1]))
         return shape.a16(x, weight, out, stream);

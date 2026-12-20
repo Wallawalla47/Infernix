@@ -17,7 +17,10 @@ namespace {
 constexpr std::int32_t kCandidates   = 16;
 constexpr std::int32_t kRank         = 256;
 // The registered vocabularies: Qwen3.8's 248,320 rows, Inkling 2's 200,058.
-bool registered_vocabulary(std::int32_t rows) { return rows == 248320 || rows == 200058 || rows == 262144; }
+bool registered_vocabulary(std::int32_t rows) {
+    return rows == 248320 || rows == 200058 || rows == 262144 || // Mistral 5 Nano's
+           rows == 202048;                                       // Muse Glimmer 1.5's
+}
 
 bool aligned_to(const void* pointer, std::uintptr_t alignment) {
     return pointer != nullptr && (reinterpret_cast<std::uintptr_t>(pointer) & (alignment - 1)) == 0;

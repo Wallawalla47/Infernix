@@ -4,6 +4,7 @@
 #include "core/layout.h"
 #include "ops/common/dflash_rope_table.h"
 #include "ops/context_kv_materialize/launch.h"
+#include "ops/linear/nvfp4/nvfp4_format.h"
 
 #include <algorithm>
 #include <array>
@@ -18,9 +19,12 @@ namespace infernix::ops {
 namespace {
 
 // The registered context widths: Qwen3.8-27B's DFlash2 (5120), Qwen3.8-Flash-Next's (2560),
-// Qwen3.5-122B-A10B's (3072), Inkling 2 Mini's (2304) and Qwen4-35B-A3B's (2048).
+// Qwen3.5-122B-A10B's (3072), Inkling 2 Mini's (2304) and Qwen4-35B-A3B's (2048), in Q8; Muse Glimmer 1.5's (6656),
+// in NVFP4.
+constexpr std::int32_t kNvfp4Hidden = 6656;
 bool registered_hidden(std::int32_t hidden) {
-    return hidden == 5120 || hidden == 2560 || hidden == 3072 || hidden == 2304 || hidden == 2048;
+    return hidden == 5120 || hidden == 2560 || hidden == 3072 || hidden == 2304 || hidden == 2048 ||
+           hidden == kNvfp4Hidden;
 }
 constexpr std::int32_t kHeadDim    = 128;
 // The registered K/V head counts: 8 (every drafter before Qwen4-35B-A3B's) and 2 (Qwen4-35B-A3B's).
@@ -63,6 +67,36 @@ void require_weight(const Weight& weight, std::int32_t hidden, std::int32_t kv_h
         !aligned_to(weight.scales, 4)) {
         throw std::invalid_argument(std::string(kOp) + ": invalid " + name);
     }
+}
+
+// A layer's key and value rows: one run of its NVFP4 Q/K/V parent, the keys first.
+void require_nvfp4_weights(const ContextKVMaterializeLayerView& layer) {
+    constexpr std::int32_t kRows      = 8 * kHeadDim;
+    constexpr std::size_t kCodeBytes  = static_cast<std::size_t>(kRows) * kNvfp4Hidden / 2;
+    constexpr std::size_t kScaleBytes = static_cast<std::size_t>(kRows) * kNvfp4Hidden / 16;
+    const Weight &k = layer.key_weight, &v = layer.value_weight;
+    for (const Weight* w : {&k, &v}) {
+        if (w->qtype != QType::NVFP4 || w->layout != QuantLayout::BlockScaleK16M128x4 || w->n != kRows ||
+            w->k != kNvfp4Hidden || !detail::valid_nvfp4_coefficient(*w) || !aligned_to(w->qdata, 16) ||
+            !aligned_to(w->scales, 16)) {
+            throw std::invalid_argument("context_kv_materialize: invalid NVFP4 key or value weight");
+        }
+    }
+    if (static_cast<const std::byte*>(v.qdata) != static_cast<const std::byte*>(k.qdata) + kCodeBytes ||
+        static_cast<const std::byte*>(v.scales) != static_cast<const std::byte*>(k.scales) + kScaleBytes ||
+        detail::nvfp4_a16_alpha(v) != detail::nvfp4_a16_alpha(k)) {
+        throw std::invalid_argument("context_kv_materialize: NVFP4 key and value rows must follow one another in one parent");
+    }
+}
+
+// The columns an NVFP4 call projects: one request's committed prefix, or every column of several.
+std::int32_t nvfp4_columns(std::int32_t width, std::int32_t batch, std::int32_t max_count) {
+    return batch == 1 ? max_count : width * batch;
+}
+
+template <class Allocator>
+Tensor allocate_nvfp4_projection(Allocator& allocator, std::int32_t columns, std::int32_t layers) {
+    return allocator.alloc(DType::BF16, {16 * kHeadDim, columns, detail::context_kv_nvfp4_group(columns, layers)});
 }
 
 void require_profile(std::int32_t width, std::int32_t batch) {
@@ -117,7 +151,7 @@ void validate_cache(const CyclicKVCacheLayerView& cache, std::int32_t padded, st
 
 std::size_t context_kv_materialize_workspace_capacity_bytes(std::int32_t layers, std::int32_t kv_heads,
                                                             std::int32_t batch_size, std::int32_t min_width,
-                                                            std::int32_t max_width) {
+                                                            std::int32_t max_width, QType qtype) {
     if (layers < 0 || !context_kv_materialize_layer_count(static_cast<std::size_t>(layers))) {
         throw std::invalid_argument("context_kv_materialize workspace: the drafter has 5 or 6 layers");
     }
@@ -125,6 +159,19 @@ std::size_t context_kv_materialize_workspace_capacity_bytes(std::int32_t layers,
         throw std::invalid_argument("context_kv_materialize workspace: the drafter has 8 or 2 K/V heads");
     }
     require_interval(batch_size, min_width, max_width);
+    if (qtype == QType::NVFP4) {
+        if (kv_heads != 8) { throw std::invalid_argument("context_kv_materialize workspace: NVFP4 has 8 K/V heads"); }
+        std::size_t capacity = 0;
+        for (int count = 1; count <= max_width; ++count) {
+            WorkspaceLayoutBuilder layout;
+            (void)allocate_nvfp4_projection(layout, count * batch_size, layers);
+            capacity = std::max(capacity, layout.peak_bytes(1));
+        }
+        return capacity;
+    }
+    if (qtype != QType::Q8_G32_FP16) {
+        throw std::invalid_argument("context_kv_materialize workspace: the K/V weights are Q8 or NVFP4");
+    }
     std::size_t capacity = 0;
     // Every W admits max_count=0..W. Thus max_width includes the envelopes of all smaller W,
     // including scratch-requiring routes below the fully fused interval.
@@ -141,15 +188,18 @@ void context_kv_materialize(
     const Tensor& context, const Tensor& positions, const Tensor& counts, const Tensor& state_slots,
     std::span<const ContextKVMaterializeLayerView> layers,
     float rope_theta, ContextKVMaterializeExecutionEnvelope envelope, WorkspaceArena& workspace,
-    cudaStream_t stream) {
+    cudaStream_t stream, float epsilon) {
     const std::int32_t hidden = context.ne[0];
     const std::int32_t width  = context.ne[1];
     const std::int32_t batch  = context.ne[2];
     if (!registered_hidden(hidden)) {
-        throw std::invalid_argument("context_kv_materialize: H must be 5120, 2560, 3072, 2304 or 2048");
+        throw std::invalid_argument("context_kv_materialize: H must be 5120, 2560, 3072, 2304, 2048 or 6656");
     }
     if (!(rope_theta > 1.0F) || !std::isfinite(rope_theta)) {
         throw std::invalid_argument("context_kv_materialize: theta must be finite and above 1");
+    }
+    if (!(epsilon > 0.0F) || !std::isfinite(epsilon)) {
+        throw std::invalid_argument("context_kv_materialize: epsilon must be positive and finite");
     }
     if (!context_kv_materialize_layer_count(layers.size())) {
         throw std::invalid_argument("context_kv_materialize: the drafter has 5 or 6 layers");
@@ -172,8 +222,12 @@ void context_kv_materialize(
     }
     for (std::size_t index = 0; index < layers.size(); ++index) {
         const ContextKVMaterializeLayerView& layer = layers[index];
-        require_weight(layer.key_weight, hidden, kv_heads, "key weight");
-        require_weight(layer.value_weight, hidden, kv_heads, "value weight");
+        if (hidden == kNvfp4Hidden) {
+            require_nvfp4_weights(layer);
+        } else {
+            require_weight(layer.key_weight, hidden, kv_heads, "key weight");
+            require_weight(layer.value_weight, hidden, kv_heads, "value weight");
+        }
         require_tensor(layer.key_norm_weight, DType::BF16, kHeadDim, 1, 1, 1, 4, "key norm weight");
         if (layer.cache.padded_capacity > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
             throw std::overflow_error("context_kv_materialize: padded capacity exceeds int32");
@@ -185,13 +239,10 @@ void context_kv_materialize(
         }
     }
 
+    if (hidden == kNvfp4Hidden && kv_heads != 8) {
+        throw std::invalid_argument("context_kv_materialize: the NVFP4 drafter has 8 K/V heads");
+    }
     if (envelope.max_count == 0) return;
-    const int columns = envelope.max_count * batch;
-    const auto route  = detail::context_kv_materialize_route(columns);
-    auto scope        = workspace.scope();
-    Tensor key_scratch;
-    if (detail::context_kv_materialize_uses_scratch(route))
-        key_scratch = allocate_key_scratch(workspace, kv_heads, columns, static_cast<std::int32_t>(layers.size()));
     // theta^(-2j/128): the stored words of the 1e7 table, else prepare_rope's (so these keys rotate
     // exactly as a prepared rmsnorm_rope rotates the query block's).
     static constexpr std::array<double, 64> k1e7{INFERNIX_DFLASH_ROPE_1E7_INV_FREQUENCY};
@@ -202,8 +253,22 @@ void context_kv_materialize(
                 std::pow(static_cast<double>(rope_theta), -2.0 * pair / kHeadDim);
         }
     }
+    auto scope = workspace.scope();
+    if (hidden == kNvfp4Hidden) {
+        const Tensor projected = allocate_nvfp4_projection(
+            workspace, nvfp4_columns(width, batch, static_cast<std::int32_t>(envelope.max_count)),
+            static_cast<std::int32_t>(layers.size()));
+        detail::context_kv_materialize_nvfp4_launch(context, positions, counts, state_slots, layers, inv_frequency,
+                                                    epsilon, envelope, projected, stream);
+        return;
+    }
+    const int columns = envelope.max_count * batch;
+    const auto route  = detail::context_kv_materialize_route(columns);
+    Tensor key_scratch;
+    if (detail::context_kv_materialize_uses_scratch(route))
+        key_scratch = allocate_key_scratch(workspace, kv_heads, columns, static_cast<std::int32_t>(layers.size()));
     detail::context_kv_materialize_launch(context, positions, counts, state_slots, layers,
-                                          inv_frequency, envelope, route, key_scratch, stream);
+                                          inv_frequency, epsilon, envelope, route, key_scratch, stream);
 }
 
 } // namespace infernix::ops

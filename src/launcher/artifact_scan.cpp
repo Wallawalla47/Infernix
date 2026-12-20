@@ -121,6 +121,7 @@ std::string architecture_for(std::string_view model_type) {
     if (model_type == "qwen3_5_text") { return "Qwen3_5ForCausalLM"; }
     if (model_type == "inkling2_loop_text") { return "Inkling2LoopForCausalLM"; }
     if (model_type == "mistral_large5") { return "MistralLarge5ForCausalLM"; }
+    if (model_type == "muse_glimmer_text") { return "MuseGlimmerForConditionalGeneration"; }
     return std::string(model_type);
 }
 
@@ -187,6 +188,12 @@ void classify_family(ScannedModel& model) {
         model.family              = "inkling2-mini";
         model.family_label        = "Inkling 2 Mini";
         model.accepts_draft_model = true; // its DFlash2 companion (--spec dflash2 --draft-model)
+        return;
+    }
+    if (model.model_type == "muse_glimmer_text") {
+        model.family              = "muse-glimmer-30b";
+        model.family_label        = "Muse Glimmer 1.5 30B";
+        model.accepts_draft_model = !model.has_dflash2; // one converted without its DFlash2 drafter takes it as a companion
         return;
     }
     model.family       = "unknown";

@@ -43,7 +43,10 @@ def is_inkling(artifact: Path) -> bool:
 QWEN4_MODEL_TYPES = ("qwen4_moe_text", "qwen4_exp_text")
 # The models whose chat template is Qwen's (<|im_start|>user ... <|im_end|>, then the generation prompt).
 QWEN_TEMPLATE_GATE_TYPES = ("qwen3_5_text",) + QWEN4_MODEL_TYPES
-GATE_MODEL_TYPES = ("inkling2_loop_text", NANO) + QWEN_TEMPLATE_GATE_TYPES
+# Muse Glimmer 1.5: its user messages end with <|eot|>, and its chat prompt with the generation prompt too. Nano's end
+# with [/INST].
+USER_END_GATE_TYPES = QWEN_TEMPLATE_GATE_TYPES + ("muse_glimmer_text", NANO)
+GATE_MODEL_TYPES = ("inkling2_loop_text",) + USER_END_GATE_TYPES
 
 
 def supports_gate(artifact: Path) -> bool:
@@ -52,11 +55,11 @@ def supports_gate(artifact: Path) -> bool:
 
 
 def gate_reads_user_end(artifact: Path) -> bool:
-    """The Qwen-template models (Qwen3.8-27B, the qwen4 family): their chat prompt ends with the generation prompt, so
+    """The Qwen-template models (Qwen3.8-27B, the qwen4 family) and Muse Glimmer 1.5: their chat prompt ends with the generation prompt, so
     /v1/score's default hidden-state position (the prompt's last token) is not where the gate reads (the <|im_end|>
     closing the last user message): the gate's recordings ask for hidden_states_position "last_user_end". Inkling 2's
     prompt ends after a closed message, where the two coincide, so its requests stay as they were."""
-    return text_model_type(artifact) in (*QWEN_TEMPLATE_GATE_TYPES, NANO)
+    return text_model_type(artifact) in USER_END_GATE_TYPES
 
 
 class EngineError(RuntimeError):

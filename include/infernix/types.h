@@ -63,7 +63,7 @@ enum class FastPath : std::uint8_t {
     // fast INT8 kernel rounds each probability times its key's V group scale to a u8 code per
     // 64-key tile; the fast NVFP4 kernel (over more than 768 visible keys) and K8V4's tiled kernel
     // round probabilities and decoded V to E4M3; the VQ2 and K4V2 prompt kernel uses its integer
-    // form over the tile's INT8 V rows. The default route runs FP16 P*V.
+    // form over the tile's INT8 V rows. The default route runs FP16 P*V. Muse Glimmer 1.5's kernel over INT8 KV is as the fast INT8 one.
     PromptPv8,
     // INT8 KV with 24 query heads: single-column decode rows split their keys from 64 rather than
     // 128 (a different softmax merge order).
@@ -306,7 +306,7 @@ enum class FastPath : std::uint8_t {
     // Inkling 2 prompt calls (BF16 and INT8 KV): P x V accumulates each 64-key unit in FP16 before it joins the row's FP32
     // sum, where the default route accumulates in FP32 throughout. Columns stay independent of their call.
     PromptPv16,
-    // Inkling 2 prompt calls over INT8 KV (full-attention visits): the scores' products on int8 tensor cores over the pool's own key
+    // Inkling 2 and Muse Glimmer 1.5 prompt calls over INT8 KV (full-attention visits, global layers): the scores' products on int8 tensor cores over the pool's own key
     // codes, each row's query quantized to int8 per 64 values, where the default route decodes the keys to BF16.
     PromptInt8Scores,
     // Qwen4-35B-A3B and Qwen3.6-35B-A3B (candidate there: its [2048,4096] output projections) with Q8 dense weights: the wide
@@ -337,9 +337,14 @@ enum class FastPath : std::uint8_t {
     // with one FP32 sum over K, instead of exact integer sums of 16-bit fixed-point inputs. A column's result depends on
     // neither the call's width nor its other columns. Decode, verification and replayed output tokens stay exact.
     Mxfp4Bf16Prompt,
+    // Muse Glimmer 1.5: the prompt calls' W4A16 attention projections take each column's activations as two NVFP4 terms
+    // under the column's own power-of-two scale, on the FP4 Tensor Cores (ops::LinearPolicy::AllowA4Residual), at every
+    // width. Decoding, verification and the replay of generated tokens keep 16 bits, so a token's bits depend on whether it
+    // was the prompt's; the prefix-cache signature names the route.
+    PromptA4Residual,
 };
 
-inline constexpr std::array<FastPath, 50> kFastPaths{
+inline constexpr std::array<FastPath, 51> kFastPaths{
     FastPath::PromptPv8,           FastPath::DecodeSplit64,
     FastPath::Q8SlicedK,           FastPath::GdnConvFused,
     FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
@@ -367,7 +372,7 @@ inline constexpr std::array<FastPath, 50> kFastPaths{
     FastPath::PrefillGroups,       FastPath::PromptPv16,
     FastPath::PromptInt8Scores,    FastPath::Q8DualInt8,
     FastPath::Q8DualInt8Input,     FastPath::Bf16PromptMma,
-    FastPath::Mxfp4Bf16Prompt};
+    FastPath::Mxfp4Bf16Prompt,     FastPath::PromptA4Residual};
 
 [[nodiscard]] constexpr const char* fast_path_name(FastPath path) noexcept {
     switch (path) {
@@ -421,6 +426,7 @@ inline constexpr std::array<FastPath, 50> kFastPaths{
     case FastPath::Q8DualInt8Input: return "q8-dual-int8-input";
     case FastPath::Bf16PromptMma: return "bf16-prompt-mma";
     case FastPath::Mxfp4Bf16Prompt: return "mxfp4-bf16-prompt";
+    case FastPath::PromptA4Residual: return "prompt-a4-residual";
     }
     return "unknown";
 }
@@ -1033,7 +1039,7 @@ struct EngineOptions {
     bool embedding_host                = false;
     // The 2-bit head screens (--no-head-screens: false). With them a head ranks or scores the vocabulary from a 2-bit
     // copy and computes only the near-best rows exactly: the Qwen3.8-27B drafter's screened full head (FP8, NVFP4 and
-    // row-split Q8 heads under DFlash2 and DSpine, fitted at load), Qwen4's MTP proposal-head screen and its LM head's
+    // row-split Q8 heads under DFlash2 and DSpine, fitted at load), Muse Glimmer 1.5's likewise under DFlash2, Qwen4's MTP proposal-head screen and its LM head's
     // (the screened-lm-head fast path, artifacts converted with --screen-heads). False: every head is computed whole.
     // A drafter's screen never changes the output (verification decides), only its speed; without the LM head's
     // screen the default route does not select screened-lm-head, and asking for it (--fast-path) is refused.
@@ -1057,10 +1063,10 @@ struct EngineOptions {
     // them.
     std::vector<FastPath> fast_path_exclusions;
     KvCacheStorage kv_cache            = KvCacheStorage::BFloat16;
-    // For a design reference with no KV override, choose the model's
-    // own codec where specified (Nano's blocked FP8). Otherwise retain
-    // the caller's kv_cache. Cleared on resolution.
-    bool reference_kv_auto = false;
+    // No --kv-dtype: the model's own default replaces kv_cache (Muse Glimmer 1.5: Int8Group64, BFloat16 on the lossless
+    // route and the design reference; Mistral 5 Nano's design reference: Fp8Blocked; every other start keeps
+    // kv_cache). Engine::options() then holds the format.
+    bool kv_cache_auto                 = false;
     // Inkling 2's sliding-window rings (--kv-window-dtype): BFloat16, Bf16Packed or Int8Group64. Empty (auto): BFloat16
     // under kv_cache BFloat16, Bf16Packed under Bf16Packed, Int8Group64 under every other format. Other artifacts
     // refuse a value.
@@ -2390,7 +2396,8 @@ struct ScoreResult {
     // ScoreOptions::prompt_hidden_states: [layers][hidden_size], layer-major, the BF16 values widened exactly. Row L
     // is the hidden state layer L hands on at the last prompt token: on Qwen3.5 the residual after layer L; on
     // Qwen3.8-Flash-Next (four hyper-connection streams) layer L + 1's mixer input, and for the last layer its MoE
-    // input; on Inkling 2 the residual after physical layer L on its last visit (a core layer's on the third pass).
+    // input; on Inkling 2 the residual after physical layer L on its last visit (a core layer's on the third pass); on Muse
+    // Glimmer 1.5 the residual after layer L.
     // Empty otherwise.
     std::vector<float> hidden_states;
     std::uint32_t hidden_state_layers = 0; // hidden_states' rows (0 when empty)
@@ -2996,7 +3003,8 @@ struct ModelMetadata {
 
 struct LoadSummary {
     // Whether a drafter ranks its candidates through a 2-bit head screen (EngineOptions::head_screens): the
-    // Qwen3.8-27B drafter's full head or Qwen4's or Mistral 5's proposal head. head_screens asks for one. This
+    // Qwen3.8-27B or Muse Glimmer 1.5 drafter's screened full head, or Qwen4's or Mistral 5's screened proposal head.
+    // head_screens asks for one; this
     // says one was bound (the artifact's head and drafter take it).
     bool draft_head_screen = false;
     std::string architecture;

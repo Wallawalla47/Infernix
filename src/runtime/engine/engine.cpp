@@ -19,6 +19,7 @@
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/context_cache/hybrid_resource_manager.h"
 #include "runtime/engine/model_instance.h"
+#include "runtime/engine/muse_glimmer_instance.h"
 #include "runtime/engine/inkling2_instance.h"
 #include "runtime/engine/mistral5_instance.h"
 #include "runtime/engine/model_shelf.h"
@@ -113,6 +114,7 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
     std::vector<std::filesystem::path> dflash2_companions;
     bool dspine2_draft_model = false;
     std::exception_ptr unreadable;
+    bool muse = false, muse_drafter = false;
     bool inkling2 = false, inkling2_drafter = false, inkling2_ranking = false, mistral5 = false;
     bool mistral5_q2_draft = false, mistral5_indexed = false;
     std::vector<std::filesystem::path> inkling2_companions;
@@ -131,6 +133,8 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
             const auto& proposal = text->second.proposal;
             mistral5_indexed = proposal && proposal->indexed && proposal->rows == 131072;
         }
+        muse             = runtime::artifact_is_muse_glimmer(reader);
+        muse_drafter     = runtime::artifact_has_muse_glimmer_drafter(reader);
         inkling2         = runtime::artifact_is_inkling2(reader);
         inkling2_drafter = inkling2 && runtime::artifact_has_inkling2_drafter(reader);
         inkling2_ranking = inkling2 && reader.directory().bindings.contains("proposal/token_rank");
@@ -140,9 +144,9 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
             inkling2_companions = runtime::inkling2_dflash2_companions_beside(engine_options.artifact_path, reader.directory());
         }
     } catch (const std::exception&) {}
-    if (engine_options.reference_kv_auto) {
+    if (engine_options.kv_cache_auto && !muse) { // Muse Glimmer's normalization picks its own
         if (engine_options.reference && mistral5) { engine_options.kv_cache = KvCacheStorage::Fp8Blocked; }
-        engine_options.reference_kv_auto = false;
+        engine_options.kv_cache_auto = false;
     }
     if (mistral5) {
         architecture = models::Architecture::Mistral5;
@@ -156,6 +160,10 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
     }
     if (engine_options.mistral5_weights != Mistral5Weights::Default) {
         throw std::invalid_argument("--weights served and exact require Mistral 5");
+    }
+    if (muse) {
+        architecture = models::Architecture::MuseGlimmer;
+        return runtime::normalize_muse_glimmer_options(std::move(engine_options), muse_drafter);
     }
     if (inkling2) { // its own options (runtime/engine/inkling2_instance.h); none of the Qwen families' defaults apply
         architecture = models::Architecture::Inkling2Loop;
@@ -199,7 +207,7 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
 }
 
 runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefaults& defaults,
-                                                        SamplingMode mode, RequestOptions options) {
+                                                        SamplingMode mode, RequestOptions options, bool muse_sampling) {
     if (options.execution.thinking.budget && *options.execution.thinking.budget == 0) {
         throw std::invalid_argument("thinking budget must be positive");
     }
@@ -220,7 +228,8 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
     runtime::validate_constraint_shape(constraint, options.execution.thinking, options.execution.requested_output_tokens);
     runtime::ResolvedRequestOptions resolved;
     resolved.execution.sampling =
-        runtime::resolve_sampling(defaults, mode, options.execution.sampling, options.constraint.has_value());
+        runtime::resolve_sampling(defaults, mode, options.execution.sampling, options.constraint.has_value(),
+                                  muse_sampling ? runtime::kMuseGlimmerTopKLimit : runtime::kTopKLimit);
     resolved.execution.requested_output_tokens = options.execution.requested_output_tokens;
     resolved.execution.allow_prefix_reuse      = options.execution.allow_prefix_reuse;
     resolved.execution.thinking                = options.execution.thinking;
@@ -242,7 +251,7 @@ class PreparedPrompt::Impl {
 public:
     // The prompt of the Engine's model family: Qwen3.5's frontend (Qwen3.5 and Qwen3.8-Flash-Next) or Inkling 2's.
     using Value = std::variant<models::qwen3_5::PreparedPrompt, models::inkling2::PreparedPrompt,
-                               models::mistral5::PreparedPrompt>;
+                               models::mistral5::PreparedPrompt, models::muse_glimmer::PreparedPrompt>;
 
     template <class Prepared>
     Impl(PromptSummary prompt_summary, PromptPreparationStats preparation, SamplingMode mode, Prepared prepared)
@@ -488,17 +497,21 @@ public:
     // Inkling 2: the common cores over its own frontend and Program.
     using Inkling2Core        = runtime::EngineCore<runtime::Inkling2Instance>;
     using Inkling2ScoringCore = runtime::CausalScoreCore<runtime::Inkling2Instance>;
-    using Mistral5ScoringCore = runtime::CausalScoreCore<runtime::Mistral5Instance>;
-    using Mistral5Core = runtime::EngineCore<runtime::Mistral5Instance>;
+    using Mistral5ScoringCore    = runtime::CausalScoreCore<runtime::Mistral5Instance>;
+    using Mistral5Core           = runtime::EngineCore<runtime::Mistral5Instance>;
+    using MuseGlimmerCore        = runtime::EngineCore<runtime::MuseGlimmerInstance>;
+    using MuseGlimmerScoringCore = runtime::CausalScoreCore<runtime::MuseGlimmerInstance>;
     using Core = std::variant<std::monostate, std::unique_ptr<GenerationCore>, std::unique_ptr<ScoringCore>,
                               std::unique_ptr<Qwen4Core>, std::unique_ptr<Qwen4ScoringCore>,
                               std::unique_ptr<Inkling2Core>, std::unique_ptr<Inkling2ScoringCore>,
-                              std::unique_ptr<Mistral5ScoringCore>, std::unique_ptr<Mistral5Core>>;
+                              std::unique_ptr<Mistral5ScoringCore>, std::unique_ptr<Mistral5Core>,
+                              std::unique_ptr<MuseGlimmerCore>, std::unique_ptr<MuseGlimmerScoringCore>>;
     template <class CoreState>
     static constexpr bool kScoring = std::is_same_v<CoreState, std::unique_ptr<ScoringCore>> ||
                                      std::is_same_v<CoreState, std::unique_ptr<Qwen4ScoringCore>> ||
                                      std::is_same_v<CoreState, std::unique_ptr<Inkling2ScoringCore>> ||
-                                     std::is_same_v<CoreState, std::unique_ptr<Mistral5ScoringCore>>;
+                                     std::is_same_v<CoreState, std::unique_ptr<Mistral5ScoringCore>> ||
+                                     std::is_same_v<CoreState, std::unique_ptr<MuseGlimmerScoringCore>>;
 
     const std::uint64_t identity = g_engine_identities.fetch_add(1, std::memory_order_relaxed) + 1;
 
@@ -539,6 +552,24 @@ public:
                 core = std::make_unique<Mistral5ScoringCore>(*mistral, device);
             } else {
                 core = std::make_unique<Mistral5Core>(*mistral, device, options);
+            }
+            finalize_phase.complete();
+            return;
+        }
+        if (architecture == models::Architecture::MuseGlimmer) {
+            // Muse is resident but not yet a kept-weight ModelShelf kind.
+            if (shelf) { shelf->release(); }
+            auto constructed  = runtime::construct_muse_glimmer(options, device);
+            options           = std::move(constructed.options);
+            muse              = std::move(constructed.instance);
+            load              = std::move(constructed.load);
+            model_metadata    = std::move(constructed.model_metadata);
+            sampling_defaults = muse->frontend.sampling_defaults();
+            StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
+            if (options.purpose == EnginePurpose::CausalScoring) {
+                core = std::make_unique<MuseGlimmerScoringCore>(*muse, device);
+            } else {
+                core = std::make_unique<MuseGlimmerCore>(*muse, device, options);
             }
             finalize_phase.complete();
             return;
@@ -709,12 +740,14 @@ public:
     template <class F>
     decltype(auto) with_frontend(F&& f) const {
         if (mistral != nullptr) { return std::forward<F>(f)(mistral->frontend); }
+        if (muse != nullptr) { return std::forward<F>(f)(muse->frontend); }
         if (inkling != nullptr) { return std::forward<F>(f)(inkling->frontend); }
         return std::forward<F>(f)(qwen4 != nullptr ? qwen4->frontend : active->frontend);
     }
 
     [[nodiscard]] std::uint32_t capacity() const {
         if (mistral != nullptr) { return options.max_context; }
+        if (muse != nullptr) { return muse->capacity; }
         if (inkling != nullptr) { return inkling->capacity; }
         return qwen4 != nullptr ? qwen4->capacity : active->capacity;
     }
@@ -729,6 +762,7 @@ public:
     std::unique_ptr<runtime::Qwen4Instance> qwen4;
     std::unique_ptr<runtime::Inkling2Instance> inkling;
     std::unique_ptr<runtime::Mistral5Instance> mistral;
+    std::unique_ptr<runtime::MuseGlimmerInstance> muse;
     LoadSummary load;
     ModelMetadata model_metadata;
     ModelSamplingDefaults sampling_defaults;
@@ -876,7 +910,9 @@ EnginePlan Engine::plan(EngineOptions engine_options) {
     // reads is the free memory a start would read.
     DeviceContext device = initialize_device(options);
     EnginePlan plan;
-    if (architecture == models::Architecture::Mistral5) {
+    if (architecture == models::Architecture::MuseGlimmer) {
+        (void)runtime::construct_muse_glimmer(options, device, &plan);
+    } else if (architecture == models::Architecture::Mistral5) {
         (void)runtime::construct_mistral5(options, device, &plan);
     } else if (architecture == models::Architecture::Inkling2Loop) {
         (void)runtime::construct_inkling2(options, device, &plan);
@@ -990,13 +1026,14 @@ ScoreResult Engine::score_tokens(std::vector<TokenId> tokens, std::uint32_t firs
     if (options.prompt_hidden_states && impl_->options.lossless) {
         throw std::invalid_argument("score_tokens prompt_hidden_states is not offered on the lossless route");
     }
-    // The owning Program identifies the user boundary in its own encoding.
+    // The owning Program finds the last user message's end in its own encoding; Inkling 2 has no such readout.
     if (options.hidden_states_at_last_user_end &&
         !std::holds_alternative<std::unique_ptr<Impl::Mistral5ScoringCore>>(impl_->core) &&
         !std::holds_alternative<std::unique_ptr<Impl::Qwen4ScoringCore>>(impl_->core) &&
-        !std::holds_alternative<std::unique_ptr<Impl::ScoringCore>>(impl_->core)) {
+        !std::holds_alternative<std::unique_ptr<Impl::ScoringCore>>(impl_->core) &&
+        !std::holds_alternative<std::unique_ptr<Impl::MuseGlimmerScoringCore>>(impl_->core)) {
         throw std::invalid_argument("score_tokens hidden states at the last user message's end are offered on the "
-                                    "Qwen chat-template models and Mistral 5 Nano");
+                                    "Qwen chat-template models, Mistral 5 Nano and Muse Glimmer 1.5 only");
     }
     const bool hidden_states          = options.prompt_hidden_states;
     const bool argmax_only = options.argmax_only;
@@ -1077,7 +1114,8 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     }
 
     runtime::ResolvedRequestOptions resolved_options = resolve_request_options(
-        impl_->sampling_defaults, prompt.impl_->sampling_mode, std::move(options));
+        impl_->sampling_defaults, prompt.impl_->sampling_mode, std::move(options),
+        impl_->architecture == models::Architecture::MuseGlimmer);
     if (prompt.impl_->templated) {
         resolved_options.execution.templated_thinking = prompt.impl_->summary.starts_in_reasoning;
     }

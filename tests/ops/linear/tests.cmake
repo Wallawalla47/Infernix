@@ -58,6 +58,13 @@ infernix_add_family_op_test(infernix_linear_nvfp4_mul_test FAMILY linear
   LIBRARIES infernix_linear_test_support)
 set_tests_properties(infernix_linear_nvfp4_mul_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# Muse Glimmer 1.5's NVFP4 problems: the attention projections and the statically calibrated W4A4 MLP against FP64
+# oracles over dense weights (the MLP's activations encoded independently), and their column invariance.
+infernix_add_family_op_test(infernix_linear_nvfp4_muse_test FAMILY linear
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nvfp4_muse.cpp"
+  LIBRARIES infernix_linear_test_support)
+set_tests_properties(infernix_linear_nvfp4_muse_test PROPERTIES SKIP_RETURN_CODE 77)
+
 # Back-to-back TMA staging race probe for both the plain Linear and fused LinearSwiGLU routes:
 # distinct weights fired without inter-launch sync, each checked against an isolated reference.
 infernix_add_family_op_test(infernix_nvfp4_tma_staging_race_test FAMILY linear

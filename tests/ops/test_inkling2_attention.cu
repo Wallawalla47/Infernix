@@ -36,7 +36,7 @@
 // bit and within FP64 of the rotation; attention against FP64 in the rotated domain with the output rotated back.
 
 #include "infernix/ops/inkling2_attention.h"
-#include "kv_cache_vq_reference.h"
+#include "kv_row_reference.h"
 #include "ops/common/canonical_math.h"
 #include "ops/ggml/ggml_a8.h"
 #include "ops/inkling2/visit_math.h"
@@ -198,29 +198,9 @@ const char* codec_name(ik::KvCodec c) {
 
 // ---- the rotated forms at 128 (kv_codec.cuh vq2 / q4): a warp's lane l holds dims 4 l .. 4 l + 3.
 
-float rounded_product(float a, float b); // below
+using infernix::test::vq::h128;
+using infernix::test::vq::rounded_product;
 
-// kv_hadamard128 in FP32: H4 over a lane's 4 (pairs (0, 1), (2, 3), then (0, 2), (1, 3)), H32 over the lanes (strides
-// 1 .. 16: the lower lane x + y, the upper x - y), then times `scale` (a power of two).
-void h128(float* v, float scale) {
-    for (int l = 0; l < 32; ++l) {
-        float* w = v + 4 * l;
-        float a = w[0], b = w[1], c = w[2], d = w[3];
-        w[0] = a + b, w[1] = a - b, w[2] = c + d, w[3] = c - d;
-        a = w[0], b = w[1], c = w[2], d = w[3];
-        w[0] = a + c, w[1] = b + d, w[2] = a - c, w[3] = b - d;
-    }
-    for (int s = 1; s <= 16; s <<= 1) {
-        for (int l = 0; l < 32; ++l) {
-            if ((l & s) != 0) { continue; }
-            for (int j = 0; j < 4; ++j) {
-                const float x = v[4 * l + j], y = v[4 * (l | s) + j];
-                v[4 * l + j] = x + y, v[4 * (l | s) + j] = x - y;
-            }
-        }
-    }
-    for (int i = 0; i < D; ++i) { v[i] = v[i] * scale; }
-}
 // The FP64 transform 2^-4 H128 (the inverse of 2^-3 H128 up to rounding): o_i = 2^-4 sum_j (-1)^popc(i & j) x_j, by
 // the fast transform's butterflies.
 void h128_64(const double* x, double* o) {
@@ -248,21 +228,6 @@ std::vector<double> original_row_max(const std::vector<float>& values) {
     }
     return out;
 }
-// kv_row_dot: a lane's fma fold of its 4 products, then the xor tree over the 32 lanes.
-float row_dot(const float* a, const float* b) {
-    float lanes[32];
-    for (int l = 0; l < 32; ++l) {
-        float s = 0.0F;
-        for (int j = 0; j < 4; ++j) { s = std::fma(a[4 * l + j], b[4 * l + j], s); }
-        lanes[l] = s;
-    }
-    for (int o = 16; o >= 1; o >>= 1) {
-        float next[32];
-        for (int l = 0; l < 32; ++l) { next[l] = lanes[l] + lanes[l ^ o]; }
-        std::copy_n(next, 32, lanes);
-    }
-    return lanes[0];
-}
 // A rotated row's signed integer levels c from its codes.
 void rotated_levels(Form form, const std::uint8_t* codes, int* c) {
     for (int e = 0; e < D; ++e) {
@@ -278,69 +243,9 @@ void rotated_levels(Form form, const std::uint8_t* codes, int* c) {
         }
     }
 }
-// The encoder (kv_encode_vq2 / kv_encode_q4) over x, the BF16 storage's values: y = 2^-3 H128 x in FP32, the codes,
-// S = fp16_rn(sum y^2 / sum y c) (2 side bytes); y returned (the distortion check's reference).
+// The encoder's reference (kv_row_reference.h); y returned (the distortion check's reference).
 void rotated_encode(Form form, const float* x, std::uint8_t* codes, std::uint8_t* side, float* y) {
-    std::copy_n(x, D, y);
-    h128(y, 0x1p-3F);
-    const float sum_sq = row_dot(y, y);
-    const float sigma  = std::sqrt(sum_sq * (1.0F / 128.0F));
-    std::fill(codes, codes + code_bytes(form), std::uint8_t{0});
-    float c[D];
-    if (form == Form::Vq2) {
-        const float to_units = sigma > 0.0F ? 16.0F / sigma : 0.0F;
-        for (int w = 0; w < 16; ++w) {
-            float A[8];
-            unsigned negative = 0;
-            for (int j = 0; j < 8; ++j) {
-                A[j] = rounded_product(std::fabs(y[8 * w + j]), to_units);
-                negative |= (y[8 * w + j] < 0.0F ? 1U : 0U) << j;
-            }
-            const bool odd = (std::popcount(negative) & 1) != 0;
-            int best_p     = 0;
-            float best     = std::numeric_limits<float>::infinity();
-            for (const int p : infernix::test::vq::scan_order()) { // ties go to the first in the encoders' order
-                const float d = infernix::test::vq::vq2_distance(A, odd, p);
-                if (d < best) { best = d, best_p = p; }
-            }
-            unsigned code = 0;
-            for (int j = 0; j < 8; ++j) { c[8 * w + j] = 0.0F; }
-            if (sigma > 0.0F) {
-                // The pattern's own negative entries count in the parity and the signs (DR-501).
-                unsigned sign = negative ^ infernix::test::vq::pattern_sign(best_p);
-                if (std::popcount(sign) & 1) {
-                    int flip = 0;
-                    float m  = rounded_product(A[0], infernix::test::vq::codebook(best_p, 0));
-                    for (int j = 1; j < 8; ++j) {
-                        const float t = rounded_product(A[j], infernix::test::vq::codebook(best_p, j));
-                        if (t < m) { m = t, flip = j; }
-                    }
-                    sign ^= 1U << flip;
-                }
-                for (int j = 0; j < 8; ++j) {
-                    const int v  = infernix::ops::kKVCacheVq2Codebook[8 * best_p + j];
-                    c[8 * w + j] = static_cast<float>(((sign >> j) & 1U) != 0 ? -v : v);
-                }
-                code = static_cast<unsigned>(best_p) | ((sign & 0x7FU) << 9);
-            }
-            codes[2 * w]     = static_cast<std::uint8_t>(code & 0xFFU);
-            codes[2 * w + 1] = static_cast<std::uint8_t>(code >> 8);
-        }
-    } else {
-        const float to_units = sigma > 0.0F ? 32.0F / sigma : 0.0F;
-        for (int e = 0; e < D; ++e) {
-            const float A  = rounded_product(std::fabs(y[e]), to_units);
-            const int m    = (A > 8.0F) + (A > 16.5F) + (A > 25.5F) + (A > 35.0F) + (A > 46.0F) + (A > 59.0F) + (A > 76.5F);
-            const bool neg = y[e] < 0.0F;
-            int n          = neg ? 7 - m : 8 + m;
-            c[e]           = static_cast<float>(neg ? -infernix::test::vq::q4_level(m) : infernix::test::vq::q4_level(m));
-            if (sigma == 0.0F) { n = 7, c[e] = -4.0F; }
-            codes[e / 2] |= static_cast<std::uint8_t>(n << (4 * (e % 2)));
-        }
-    }
-    const float dot       = row_dot(y, c);
-    const std::uint16_t s = h16(sigma > 0.0F && dot > 0.0F ? sum_sq / dot : 0.0F);
-    std::memcpy(side, &s, 2);
+    infernix::test::vq::rotated_encode(form == Form::Vq2, x, codes, side, y);
 }
 
 // bf16p at 128 (inkling2_attention.h): the row's BF16 words packed; returns whether it has a packed form.
@@ -392,10 +297,6 @@ void bf16p_decode(const std::uint8_t* codes, const std::uint8_t* side, std::uint
     }
 }
 
-float rounded_product(float a, float b) {
-    volatile float product = a * b; // one rounding, never contracted
-    return product;
-}
 float e4m3_value(std::uint8_t code) {
     const int exponent = (code >> 3) & 0x0F, mantissa = code & 0x07;
     const float magnitude = exponent == 0 ? std::ldexp(static_cast<float>(mantissa), -9)

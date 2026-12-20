@@ -162,15 +162,13 @@ void PrefixCache::recycle(cudaEvent_t event) noexcept {
     if (event != nullptr) { spare_events_.push_back(event); }
 }
 
-void PrefixCache::copy_image(std::uint32_t lane, std::span<const std::uint32_t> slabs, bool to_host,
-                             cudaStream_t stream) const {
-    // The image is its parts back to back over the slabs: each part's bytes go to (or come from) the slabs that hold
-    // its range, a run of consecutive slabs at consecutive addresses (one chunk) in one copy.
-    std::size_t image_at = 0;
-    for (const LaneImagePart& part : lanes_.parts) {
-        std::byte* const device = part.device + static_cast<std::size_t>(lane) * part.lane_stride;
-        std::size_t done        = 0;
-        while (done < part.bytes) {
+std::size_t PrefixCache::copy_image(std::uint32_t lane, std::span<const std::uint32_t> slabs, std::uint32_t frontier, bool to_host,
+                                    cudaStream_t stream) const {
+    // The image is its parts back to back over the slabs: a range's bytes go to (or come from) the slabs that hold
+    // it, a run of consecutive slabs at consecutive addresses (one chunk) in one copy.
+    const auto copy = [&](std::byte* device, std::size_t image_at, std::size_t bytes_of) {
+        std::size_t done = 0;
+        while (done < bytes_of) {
             const std::size_t at     = image_at + done;
             const std::size_t first  = at / host_.slab_bytes;
             const std::size_t within = at % host_.slab_bytes;
@@ -180,7 +178,7 @@ void PrefixCache::copy_image(std::uint32_t lane, std::span<const std::uint32_t> 
                    slab(slabs[first + run]) == slab(slabs[first]) + run * host_.slab_bytes) {
                 ++run;
             }
-            const std::size_t bytes = std::min(run * host_.slab_bytes - within, part.bytes - done);
+            const std::size_t bytes = std::min(run * host_.slab_bytes - within, bytes_of - done);
             std::byte* const host   = slab(slabs[first]) + within;
             if (to_host) {
                 CUDA_CHECK(cudaMemcpyAsync(host, device + done, bytes, cudaMemcpyDeviceToHost, stream));
@@ -189,8 +187,35 @@ void PrefixCache::copy_image(std::uint32_t lane, std::span<const std::uint32_t> 
             }
             done += bytes;
         }
+    };
+    const auto live = [&](const LaneImagePart& part) {
+        return part.position_bytes == 0 ? part.bytes : std::min(part.bytes, std::size_t{frontier} * part.position_bytes);
+    };
+    std::size_t needed = 0;
+    for (const LaneImagePart& part : lanes_.parts) { needed += live(part); }
+    // Each part alone is a copy of its own: whole images go where little would be left out.
+    constexpr std::size_t kWorthParting = 16ULL << 20U;
+    const bool whole                    = host_.image_bytes - std::min<std::size_t>(needed, host_.image_bytes) < kWorthParting;
+    std::size_t image_at = 0, copied = 0;
+    std::byte* device = nullptr; // the run of parts not copied yet, consecutive on the device and in the image
+    std::size_t first = 0, bytes = 0;
+    for (const LaneImagePart& part : lanes_.parts) {
+        std::byte* const at    = part.device + static_cast<std::size_t>(lane) * part.lane_stride;
+        const std::size_t take = whole ? part.bytes : live(part);
+        if (bytes != 0 && (device + bytes != at || first + bytes != image_at)) {
+            copy(device, first, bytes);
+            bytes = 0;
+        }
+        if (bytes == 0) {
+            device = at;
+            first  = image_at;
+        }
+        bytes += take;
+        copied += take;
         image_at += part.bytes;
     }
+    copy(device, first, bytes);
+    return copied;
 }
 
 // ---- blocks --------------------------------------------------------------------------------------
@@ -248,14 +273,15 @@ bool PrefixCache::capture(std::uint32_t lane, Capture&& capture, std::span<const
     pc::NodeRetention anchor;
     if (capture.anchor.valid()) { anchor = pc::NodeRetention(*index_, capture.anchor); }
     PendingCapture pending{std::move(capture), {}, nullptr};
-    cudaEvent_t start = nullptr;
+    cudaEvent_t start   = nullptr;
+    std::size_t written = 0;
     try {
         start = take_event();
         CUDA_CHECK(cudaEventRecord(start, producer));
         CUDA_CHECK(cudaStreamWaitEvent(transfer_, start, 0));
         recycle(std::exchange(start, nullptr));
         const std::span<const std::uint32_t> slabs(image.get().slabs);
-        copy_image(lane, slabs.first(host_.image_slabs), /*to_host=*/true, transfer_);
+        written = copy_image(lane, slabs.first(host_.image_slabs), pending.capture.frontier, /*to_host=*/true, transfer_);
         if (tail) {
             const std::uint32_t t                = slabs.back();
             std::byte* const records[1]          = {slab(t)};
@@ -274,7 +300,7 @@ bool PrefixCache::capture(std::uint32_t lane, Capture&& capture, std::span<const
     }
     captures_.back().image = image.release(); // poll publishes it
     (void)anchor.release();                   // poll unretains it
-    counters_.host_write_bytes += host_.image_bytes + (tail ? host_.page.page_stride : 0U);
+    counters_.host_write_bytes += written + (tail ? host_.page.page_stride : 0U);
     ++counters_.host_image_writes;
     write_blocks(path, producer);
     return true;
@@ -560,14 +586,15 @@ RestoreTicket PrefixCache::submit_restore() {
         }
         (void)pool_->copy_from_host_records(records, groups, pages, host_.page, restore_stream_);
     }
+    std::size_t image_bytes = 0;
     if (restore_.image) {
         const pc::SnapshotView view = index_->snapshot(*restore_.image);
-        copy_image(restore_.image_lane, view.host_slabs.first(host_.image_slabs), /*to_host=*/false, restore_stream_);
+        image_bytes = copy_image(restore_.image_lane, view.host_slabs.first(host_.image_slabs), view.frontier, /*to_host=*/false, restore_stream_);
     }
     restore_.done = take_event();
     CUDA_CHECK(cudaEventRecord(restore_.done, restore_stream_));
     counters_.host_restore_bytes +=
-        restore_.pages.size() * host_.page.page_stride + (restore_.image ? host_.image_bytes : 0U);
+        restore_.pages.size() * host_.page.page_stride + image_bytes;
     restore_.open              = false;
     const RestoreTicket ticket = restore_.ticket;
     landing_.push_back(std::move(restore_));

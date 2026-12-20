@@ -20,7 +20,8 @@ from .pipeline import DEFAULT_MAX_BUFFERED_BYTES, convert
 from .rebuild import rebuild_component
 from .refresh import refresh
 from .proposal import DEFAULT_RANKING, add_official_proposal, add_token_rank
-from . import dspine, dspine2, inkling2_loop, mistral5, qwen4
+from . import (dspine, dspine2, inkling2_loop, mistral5, muse_glimmer, muse_glimmer_assistant, muse_glimmer_nvfp4,
+               muse_glimmer_vision, qwen4)
 from .screen import add_screen_heads
 from .qwen3_5 import build_model
 from .recipe import Recipe
@@ -235,7 +236,7 @@ def main(argv=None):
     )
     parser.add_argument("--name", help="public instance name saved in metadata")
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--device", default="cuda")
+    parser.add_argument("--device", help="conversion compute device (default: CPU for Muse, CUDA otherwise)")
     parser.add_argument(
         "--workers",
         type=int,
@@ -314,8 +315,39 @@ def main(argv=None):
             raise ValueError("--rebuild-component requires COMPONENT=ARTIFACT (one component)")
         if rebuilt not in components or refreshed:
             raise ValueError("--rebuild-component rebuilds a component --components also names, without --refresh")
+    # Do not let the generic source scan arbitrary shard headers when the requested release
+    # requires its pinned index. Classify alternate recipes below from their source config.
+    muse_recipe = {muse_glimmer.RECIPE: muse_glimmer, muse_glimmer_nvfp4.RECIPE: muse_glimmer_nvfp4}.get(args.recipe)
+    muse_assistant = args.recipe == muse_glimmer_assistant.RECIPE
+    if (muse_recipe is not None or muse_assistant) and not (args.model / "model.safetensors.index.json").is_file():
+        raise ValueError("Muse Glimmer: --model must be the checkpoint directory with its pinned index")
     with ExitStack() as stack:
         base = stack.enter_context(SafetensorsSource(args.model))
+        muse = muse_glimmer.is_muse_glimmer(base.config)
+        if muse and muse_assistant:
+            if (components != ("dflash2",) or set(paths) != {"dflash2"}
+                    or not (paths["dflash2"] / "model.safetensors.index.json").is_file()
+                    or any((overrides, graft_paths, refreshed, args.override, args.gguf, args.mmproj, args.proposal,
+                            args.token_rank, args.screen_heads, args.ngram_out, args.ngram_reuse))):
+                raise ValueError("Muse Glimmer assistant: select --components dflash2, --model PINNED_TARGET_DIRECTORY "
+                                 "and --source dflash2=PINNED_ASSISTANT_DIRECTORY; no overrides")
+        elif muse:
+            allowed = {("text",)}
+            if muse_recipe is muse_glimmer_nvfp4:
+                allowed |= {("text", "vision"), ("text", "dflash2"), ("text", "vision", "dflash2")}
+            if muse_recipe is None or components not in allowed or set(paths) != {"dflash2"} & set(components) or any((
+                overrides, graft_paths, refreshed, args.override, args.gguf, args.mmproj, args.proposal,
+                args.token_rank, args.screen_heads, args.ngram_out, args.ngram_reuse,
+            )):
+                raise ValueError("Muse Glimmer converts its pinned BF16 text, or its ModelOpt NVFP4 text with or without "
+                                 "its vision tower and drafter (--components text,vision,dflash2 "
+                                 "--source dflash2=PINNED_ASSISTANT_DIRECTORY), with "
+                                 f"--recipe {muse_glimmer.RECIPE} or {muse_glimmer_nvfp4.RECIPE}; "
+                                 "no other source, no resource, graft, refresh, GGUF, proposal or n-gram overrides")
+            if not args.model.is_dir():
+                raise ValueError("Muse Glimmer: --model must be the complete pinned checkpoint directory")
+        elif muse_recipe is not None or muse_assistant:
+            raise ValueError(f"{args.recipe} requires its pinned Muse Glimmer 1.5 30B release")
         if inkling2_loop.is_inkling2_loop(base.config):
             # Inkling2Loop converts from its own checkpoint only (or writes a DFlash2 companion): no GGUF, graft or
             # n-gram options.
@@ -367,7 +399,7 @@ def main(argv=None):
             Graft.read(stack.enter_context(Artifact(path)), component)
             for component, path in graft_paths.items()
         ]
-        if companion and (
+        if companion and not (muse and muse_assistant) and (
             components != ("dflash2",)
             or not (is_qwen4 or inkling)
             or args.gguf
@@ -400,7 +432,25 @@ def main(argv=None):
         if is_mistral5 and "mtp" in components:
             mtp_forms = (mistral5.parse_mtp_forms(args.mtp_forms) if args.mtp_forms is not None else
                          {"projections": mistral5.MTP_PROJECTIONS, "experts": mistral5.MTP_EXPERTS})
-        if components == ("dspine",):
+        device = args.device or ("cpu" if muse else "cuda")
+        if muse:
+            if device != "cpu":
+                raise ValueError("Muse Glimmer is a byte-preserving CPU conversion; use --device cpu")
+            report_path = Path(str(args.out) + ".conversion.json")
+            if args.out.exists() or report_path.exists():
+                raise FileExistsError(f"conversion output already exists: {args.out} or {report_path}")
+            require_hard_links(args.out.parent)
+            if muse_assistant:
+                model, muse_provenance = muse_glimmer_assistant.build_companion(base, sources["dflash2"])
+            else:
+                muse_recipe.text_config(base.config)
+                model, base_provenance = muse_recipe.build_model(base)
+                if "vision" in components:
+                    muse_glimmer_vision.add_vision(model, base_provenance, base)
+                muse_provenance = {"base": base_provenance}
+                if "dflash2" in components:
+                    muse_provenance["dflash2"] = muse_glimmer_assistant.add_drafter(model, base, sources["dflash2"])
+        elif components == ("dspine",):
             if not dspine.is_dspine(base.config):
                 raise ValueError("--components dspine converts a DSpineDraftModel checkpoint (--model)")
             model = dspine.build_model(base)
@@ -525,6 +575,9 @@ def main(argv=None):
             "recipe": args.recipe,
             "sources": sources.provenance(),
         }
+        if muse:
+            for name, report in muse_provenance.items():
+                provenance["sources"][name] = report  # the pinned release and its files' hashes, not where they lie here
         if overrides:
             # Overridden resources change the artifact's behaviour (a chat template, sampling presets): record which
             # file supplied each role and its content, so two builds that differ only there are distinguishable.
@@ -584,7 +637,7 @@ def main(argv=None):
                 args.out,
                 components=refreshed,
                 sources=sources.provenance(),
-                device=args.device,
+                device=device,
                 rows_per_chunk=args.rows_per_chunk,
                 max_file_bytes=args.max_file_bytes,
                 progress=progress,
@@ -625,7 +678,7 @@ def main(argv=None):
             args.out,
             name=args.name,
             provenance=provenance,
-            device=args.device,
+            device=device,
             rows_per_chunk=args.rows_per_chunk,
             workers=args.workers,
             max_buffered_bytes=args.max_buffered_bytes,

@@ -201,9 +201,15 @@ __device__ __forceinline__ uint2 kv_rotated_words(const float (&c)[4], float sca
 
 // vq2 at 128: word w (coordinates 8 w ..) is lanes 2 w (its values 0-3) and 2 w + 1 (4-7); each lane of the pair scans
 // half the 512 scan positions (kKVCacheVq2EncoderTables' order) for the first nearest (strict <), the lower half
-// winning ties: the first nearest overall in the encoders' scan order.
+// winning ties: the first nearest overall in the encoders' scan order. With Warps > 1 that many warps hold the same row and share
+// each half (`shared`: their finds), to the same result; warp 0 stores it.
+struct Vq2Find {
+    float distance;
+    int position;
+};
+template <int Warps = 1>
 __device__ __forceinline__ uint2 kv_encode_vq2(const float (&x)[4], int lane, std::uint8_t* codes, std::uint8_t* side,
-                                              bool value) {
+                                              bool value, int warp = 0, Vq2Find (*shared)[32] = nullptr) {
     constexpr unsigned kAll = 0xFFFFFFFFU;
     float y[4] = {x[0], x[1], x[2], x[3]};
     kv_hadamard128(y, lane, 0x1p-3F);
@@ -229,10 +235,12 @@ __device__ __forceinline__ uint2 kv_encode_vq2(const float (&x)[4], int lane, st
     const auto* book  = ops::g_kv_cache_vq2_encoder.magnitude;
     const auto* signs = ops::g_kv_cache_vq2_encoder.sign;
     float best       = CUDART_INF_F;
-    int best_p       = half * (kKVCacheVq2Patterns / 2);
+    constexpr int kShare = kKVCacheVq2Patterns / 2 / Warps;
+    const int first_p    = half * (kKVCacheVq2Patterns / 2) + warp * kShare;
+    int best_p           = first_p;
     // A pattern's parity against the word from its scan position (one loop: a nested block loop made a prologue
     // instantiation spill).
-    for (int p = half * (kKVCacheVq2Patterns / 2); p < (half + 1) * (kKVCacheVq2Patterns / 2); ++p) {
+    for (int p = first_p; p < first_p + kShare; ++p) {
         const float4 lo = __ldg(reinterpret_cast<const float4*>(book + 8 * p));
         const float4 hi = __ldg(reinterpret_cast<const float4*>(book + 8 * p) + 1);
         const float pattern[8] = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
@@ -244,7 +252,22 @@ __device__ __forceinline__ uint2 kv_encode_vq2(const float (&x)[4], int lane, st
             best   = d;
             best_p = p;
         }
-    }    const float other_best = __shfl_xor_sync(kAll, best, 1);
+    }
+    if constexpr (Warps > 1) { // the warps' shares ascend, so the first of the nearest is the half's first
+        shared[warp][lane] = {best, best_p};
+        __syncthreads();
+        best   = shared[0][lane].distance;
+        best_p = shared[0][lane].position;
+#pragma unroll
+        for (int w = 1; w < Warps; ++w) {
+            const Vq2Find find = shared[w][lane];
+            if (find.distance < best) {
+                best   = find.distance;
+                best_p = find.position;
+            }
+        }
+    }
+    const float other_best = __shfl_xor_sync(kAll, best, 1);
     const int other_p      = __shfl_xor_sync(kAll, best_p, 1);
     // The pair's first nearest: the lower half's on ties (it holds the lower indices).
     const bool take_other = half == 0 ? other_best < best : !(best < other_best);
@@ -264,8 +287,8 @@ __device__ __forceinline__ uint2 kv_encode_vq2(const float (&x)[4], int lane, st
     // A zero row: code 0 (pattern 0, every sign positive) and S = 0, so its words are +0 as the decoder's.
     const float dot = kv_row_dot(y, c);
     const __half s  = __float2half_rn(sigma > 0.0F && dot > 0.0F ? __fdiv_rn(sum_sq, dot) : 0.0F);
-    if (half == 0) { reinterpret_cast<std::uint16_t*>(codes)[lane >> 1] = static_cast<std::uint16_t>(code); }
-    if (lane == 0) { *reinterpret_cast<std::uint16_t*>(side) = __half_as_ushort(s); }
+    if (half == 0 && warp == 0) { reinterpret_cast<std::uint16_t*>(codes)[lane >> 1] = static_cast<std::uint16_t>(code); }
+    if (lane == 0 && warp == 0) { *reinterpret_cast<std::uint16_t*>(side) = __half_as_ushort(s); }
     return kv_rotated_words(c, __half2float(s), value);
 }
 

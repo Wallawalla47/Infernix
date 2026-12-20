@@ -2,6 +2,7 @@
 
 #include "infernix/types.h"
 #include "product/config/config_file.h"
+#include "product/launch_model_limits.h"
 #include "product/logging/logging.h"
 #include "serve/request.h"
 
@@ -46,6 +47,7 @@ struct RequestLogRotation {
 };
 
 struct ServeOptions {
+    std::string artifact_architecture;
     bool help_requested = false;
     // --option-table (alone): print which model kinds each option applies to as JSON (runtime::option_table_json, what
     // the launcher reads) and exit.
@@ -164,6 +166,7 @@ struct ServeOptions {
     std::size_t response_store_max_bytes   = kDefaultResponseStoreBytes;
     int device                             = 0;
     KvCacheStorage kv_cache                = KvCacheStorage::BFloat16;
+    bool kv_cache_auto                     = true; // no --kv-dtype: the model's default (EngineOptions::kv_cache_auto)
     std::optional<KvCacheStorage> kv_window_cache; // EngineOptions::kv_window_cache (--kv-window-dtype; empty: auto)
     LogitsDtype logits_dtype               = LogitsDtype::FP32;
     SpeculativeOptions speculative;
@@ -258,7 +261,7 @@ struct ServeOptions {
 // the artifact path when the command line has none, from a TOML file keyed by their long names
 // without the dashes (product/config/config_file.h); options on the command line override the
 // file, and the file overrides the defaults.
-ServeOptions parse_serve_options(int argc, char** argv);
+ServeOptions parse_serve_options(int argc, char** argv, product::ArtifactArchitectureReader reader = nullptr);
 // The server's own options that the model `architecture` (LoadSummary::architecture, EnginePlan::architecture) has
 // nothing to apply them to, and those the Engine's options cannot tell from their defaults (--expert-state FILE,
 // --ram-resize, --kv-capacity): throws std::invalid_argument naming the first one given. A start calls it once the

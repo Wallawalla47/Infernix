@@ -14,7 +14,8 @@ namespace infernix::ops {
 /**
  * The canonical W4A16 dense projection of an `nvfp4_mul` matrix in the `nvfp4_rg16_v1` layout
  * (docs/maintainer/qwen3_5-122b-offload-design.md §6.3, §8.6 "Head"; Qwen3.8-Flash-Next design
- * §6.1.2) at its registered [N, K]: Qwen3.5-122B-A10B's output head [248320, 3072], and
+ * §6.1.2) at its registered [N, K]: Qwen3.5-122B-A10B's output head [248320, 3072], Muse Glimmer
+ * 1.5's [202048, 6656], and
  * Qwen3.8-Flash-Next FP4-Local's vision MLP [4304, 1152] (fc1) and [1152, 4304] (fc2) and merger
  * [4608, 4608] (fc1) and [2560, 4608] (fc2), and Qwen3.8-Flash-Next NVFP4-QAD's shared expert on a
  * loop adapter's visits: gate and up [640, 2560], down [2560, 640].
@@ -27,7 +28,7 @@ namespace infernix::ops {
  *
  * with m the matrix's FP32 multiplier (Weight::weight_multiplier). The sum is an exact integer, so
  * every column's outputs are the same bits whatever T, the route (a dp4a GEMV through eight columns,
- * four at K 4304 and 4608; integer tensor-core limb MMAs beyond, in passes of at most 4,096
+ * four at K 4304 and 4608, two at 6656; integer tensor-core limb MMAs beyond, in passes of at most 4,096
  * columns) and the other columns: the projection is column-invariant on every policy. A column
  * holding Inf or NaN gives NaN outputs.
  *

@@ -31,10 +31,15 @@ using Nvfp4N16384K5120 = Nvfp4Geometry<16384, 5120>;
 using Nvfp4N34816K5120 = Nvfp4Geometry<34816, 5120>;
 using Nvfp4N5120K6144  = Nvfp4Geometry<5120, 6144>;
 using Nvfp4N5120K17408 = Nvfp4Geometry<5120, 17408>;
+// Muse Glimmer 1.5's statically calibrated MLP (4-bit activations at every width).
+using Nvfp4N39936K6656 = Nvfp4Geometry<39936, 6656>;
+using Nvfp4N6656K19968 = Nvfp4Geometry<6656, 19968>;
 
 using Nvfp4Activation5120Geometry  = Nvfp4ActivationGeometry<5120>;
 using Nvfp4Activation6144Geometry  = Nvfp4ActivationGeometry<6144>;
 using Nvfp4Activation17408Geometry = Nvfp4ActivationGeometry<17408>;
+using Nvfp4Activation6656Geometry  = Nvfp4ActivationGeometry<6656>;
+using Nvfp4Activation19968Geometry = Nvfp4ActivationGeometry<19968>;
 
 enum class Nvfp4GeometryId : std::uint8_t {
     N14336K5120,
@@ -42,6 +47,8 @@ enum class Nvfp4GeometryId : std::uint8_t {
     N34816K5120,
     N5120K6144,
     N5120K17408,
+    N39936K6656,
+    N6656K19968,
 };
 
 inline Nvfp4GeometryId resolve_nvfp4_geometry(std::int32_t output_rows, std::int32_t input_rows) {
@@ -63,6 +70,12 @@ inline Nvfp4GeometryId resolve_nvfp4_geometry(std::int32_t output_rows, std::int
     if (output_rows == Nvfp4N5120K17408::kOutputRows &&
         input_rows == Nvfp4N5120K17408::kInputRows) {
         return Nvfp4GeometryId::N5120K17408;
+    }
+    if (output_rows == Nvfp4N39936K6656::kOutputRows && input_rows == Nvfp4N39936K6656::kInputRows) {
+        return Nvfp4GeometryId::N39936K6656;
+    }
+    if (output_rows == Nvfp4N6656K19968::kOutputRows && input_rows == Nvfp4N6656K19968::kInputRows) {
+        return Nvfp4GeometryId::N6656K19968;
     }
     throw std::invalid_argument("unsupported NVFP4 problem");
 }

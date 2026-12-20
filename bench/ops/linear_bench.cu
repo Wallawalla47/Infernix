@@ -269,6 +269,8 @@ const char* policy_name(LinearPolicy policy) {
     if (policy == LinearPolicy::AllowA8) { return "A8"; }
     if (policy == LinearPolicy::AllowA4) { return "A4"; }
     if (policy == LinearPolicy::A16ColumnInvariant) { return "A16-invariant"; }
+    if (policy == LinearPolicy::A8Only) { return "A8-only"; }
+    if (policy == LinearPolicy::AllowA4Residual) { return "A4-residual"; }
     throw std::invalid_argument("unsupported Linear benchmark policy");
 }
 
@@ -294,7 +296,8 @@ LinearPolicy parse_policy(std::string_view text) {
     if (value == "a4" || value == "allowa4") { return LinearPolicy::AllowA4; }
     if (value == "invariant") { return LinearPolicy::A16ColumnInvariant; }
     if (value == "a8only") { return LinearPolicy::A8Only; }
-    throw std::invalid_argument("Linear benchmark policy must be a16, a8, a4, a8only or invariant");
+    if (value == "a4r") { return LinearPolicy::AllowA4Residual; }
+    throw std::invalid_argument("Linear benchmark policy must be a16, a8, a4, a4r, a8only or invariant");
 }
 
 std::uint64_t parse_u64(std::string_view text, const char* label) {

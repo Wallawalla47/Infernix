@@ -326,9 +326,10 @@ def gate_checks(run: Path, rig, capsys: pytest.CaptureFixture) -> None:
 
 
 @pytest.mark.parametrize("model_type,gated", [("inkling2_loop_text", True), ("qwen4_moe_text", True),
-                                               ("qwen4_exp_text", True), ("qwen3_5_moe_text", False), ("", False)])
+                                               ("qwen4_exp_text", True), ("muse_glimmer_text", True),
+                                               ("qwen3_5_moe_text", False), ("", False)])
 def test_which_models_take_a_refusal_gate(monkeypatch: pytest.MonkeyPatch, model_type: str, gated: bool) -> None:
-    # --dynamic-ablation runs on Inkling 2 and the qwen4 family (Qwen4-35B-A3B, Flash-Next); the engine refuses it on the
+    # --dynamic-ablation runs on Inkling 2, the qwen4 family (Qwen4-35B-A3B, Flash-Next) and Muse Glimmer 1.5; the engine refuses it on the
     # Qwen3.6-35B-A3B MoE, so it must not get a gate.
     monkeypatch.setattr(EN, "text_model_type", lambda artifact: model_type)
     assert EN.supports_gate(Path("model.infernix")) is gated
@@ -468,7 +469,7 @@ def test_arities_from_help() -> None:
                                                "--fast-path": "repeatable", "--greedy": "switch"}
 
 
-def test_production_setups_in_all_three_forms(tmp_path: Path) -> None:
+def test_production_setups_in_all_three_forms(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     arity = source_arities()
     (tmp_path / "t.jinja").write_text("{{ messages }}", encoding="utf-8")
     text = tmp_path / "p.txt"
@@ -491,7 +492,10 @@ def test_production_setups_in_all_three_forms(tmp_path: Path) -> None:
     assert prod.value("--kv-dtype") == "int8" and prod.value("--port") == "9"
     with pytest.raises(ValueError, match="not an option of this infernix-serve"):
         P.parse_tokens(["m.infernix", "--no-such-option", "1"], arity, tmp_path, "test")
-    assert P.named_serve_binary(["infernix-serve.exe", "m.infernix"], tmp_path) == (tmp_path / "infernix-serve.exe").resolve()
+    # A path is taken from the launch directory; a bare name only from PATH.
+    assert P.named_serve_binary(["./infernix-serve.exe", "m.infernix"], tmp_path) == (tmp_path / "infernix-serve.exe").resolve()
+    monkeypatch.setenv("PATH", "")
+    assert P.named_serve_binary(["infernix-serve.exe", "m.infernix"], tmp_path) is None
     assert P.named_serve_binary(["m.infernix"], tmp_path) is None
     lora = P.parse_tokens(["m.infernix", "--lora", "a.lora"], arity, tmp_path, "test")   # carried: the served model
     assert not lora.refused() and [f for f, _ in lora.by_kind(SF.CARRY)] == ["--lora"]
@@ -699,7 +703,8 @@ def test_cli_takes_names_before_between_and_after_options(monkeypatch: pytest.Mo
 def test_eval_comparisons() -> None:
     a = {"p1": True, "p2": True, "p3": False, "p4": False}
     b = {"p1": True, "p2": False, "p3": False, "p4": True}
-    assert EV.mcnemar(a, b) == {"stock_only": 1, "candidate_only": 1, "p_two_sided": 1.0}
+    assert EV.mcnemar(a, {**b, "p5": True}) == {"stock_only": 1, "candidate_only": 1, "p_two_sided": 1.0, "paired": 4,
+                                                "unpaired_stock": 0, "unpaired_candidate": 1}
     stock = {"metrics": {"t/acc/none": {"value": 1.0, "stderr": 0.0}}, "truncated": 0}
     assert EV.compare("gsm8k", stock, stock)["metrics"]["t/acc/none"]["reading"] == "within the noise band"
     assert EV.compare("gsm8k", stock, stock, limited=True)["metrics"]["t/acc/none"]["reading"] is None

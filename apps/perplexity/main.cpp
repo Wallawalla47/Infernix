@@ -116,7 +116,7 @@ std::string usage_text() {
            "        adapter directory or its adapter_model.safetensors with adapter_config.json beside it)\n"
            "       [--ablate FILE] (an ablation sidecar applied at runtime, except on Mistral 5: its\n"
            "        .safetensors file)\n"
-           "       [--lossless] (Qwen3.5/3.6/3.8, Qwen3.8-Flash-Next, Mistral 5 and Inkling 2: the quality\n"
+           "       [--lossless] (Qwen3.5/3.6/3.8, Qwen3.8-Flash-Next, Mistral 5, Inkling 2 and Muse Glimmer 1.5: the quality\n"
            "        reference's route, every operation of the model correctly rounded; no fast path,\n"
            "        use --prefill-chunk equal to the context for Qwen. Inkling 2 always scores a\n"
            "        window in one pass. Mistral 5 allows split text windows with BF16 KV)\n"
@@ -489,7 +489,7 @@ int run(Options options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.rope_yarn_factor  = options.rope_yarn_factor;
     if (options.prefill_chunk) { engine_options.prefill_chunk = *options.prefill_chunk; }
     engine_options.kv_cache         = options.kv;
-    engine_options.reference_kv_auto = options.reference && !options.kv_explicit;
+    engine_options.kv_cache_auto = options.reference && !options.kv_explicit;
     engine_options.kv_window_cache  = options.kv_window;
     engine_options.logits_dtype     = options.logits_dtype;
     engine_options.original_int8_prefill_kernel = options.original_int8_prefill_kernel;

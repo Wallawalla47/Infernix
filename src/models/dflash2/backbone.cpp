@@ -60,7 +60,7 @@ void materialize(const Operands& operands, const Geometry& geometry, const Tenso
         layers[l]                  = {layer.context_key, layer.context_value, layer.key_norm, ring[l], layer.rotate};
     }
     ops::context_kv_materialize(context, positions, counts, slots, std::span(layers.data(), operands.layers.size()),
-                                geometry.rope_theta, {count_min, count_max}, work, s);
+                                geometry.rope_theta, {count_min, count_max}, work, s, geometry.rms_norm_eps);
 }
 
 Tensor block(const Operands& operands, const Geometry& geometry, Tensor& residual, const Tensor& positions,
@@ -93,7 +93,8 @@ Tensor block(const Operands& operands, const Geometry& geometry, Tensor& residua
                 Tensor qf = q.view({D * Hq, columns}), kf = k.view({D * Hk, columns}), vf = v.view({D * Hk, columns});
                 ops::attn_input_proj(prepared.view({H, columns}), layer.query_key_value, qf, kf, vf, s);
             }
-            ops::rmsnorm_rope(layer.rotate ? positions : origin, layer.query_norm, layer.key_norm, operands.rope, q, k, s);
+            ops::rmsnorm_rope(layer.rotate ? positions : origin, layer.query_norm, layer.key_norm, operands.rope, q, k, s,
+                              geometry.rms_norm_eps);
             Tensor attention = work.alloc(DType::BF16, {D, Hq, W, B});
             ops::sliding_window_attention(q, k, v, positions, valid, slots, {D, Hq, Hk}, ring[l].capacity, geometry.mask,
                                           scale, ring[l], envelope, work, attention, s);
@@ -131,7 +132,7 @@ Tensor block(const Operands& operands, const Geometry& geometry, Tensor& residua
     }
     // The mask columns' final hidden.
     Tensor hidden = work.alloc(DType::BF16, {H, (W - 1) * B});
-    ops::rmsnorm_pack_tail(residual, operands.final_norm, hidden, s);
+    ops::rmsnorm_pack_tail(residual, operands.final_norm, hidden, s, geometry.rms_norm_eps);
     return hidden;
 }
 
@@ -140,9 +141,10 @@ std::size_t materialize_bytes(const Geometry& geometry, std::int32_t layers, std
     const std::size_t H = static_cast<std::size_t>(geometry.hidden);
     const std::size_t cells = static_cast<std::size_t>(columns) * static_cast<std::size_t>(rows);
     return 2 * (H * cells * 2 + kSlack) +
-           ops::linear_workspace_capacity_bytes(geometry.feature_format, geometry.hidden, feature_width, kA16, 1,
+           ops::linear_workspace_capacity_bytes(geometry.outputs, geometry.hidden, feature_width, kA16, 1,
                                                 static_cast<std::int32_t>(cells)) +
-           ops::context_kv_materialize_workspace_capacity_bytes(layers, geometry.kv_heads, rows, 1, columns);
+           ops::context_kv_materialize_workspace_capacity_bytes(layers, geometry.kv_heads, rows, 1, columns,
+                                                                geometry.projections);
 }
 
 BlockTerms block_terms(const Geometry& geometry, std::int32_t w, std::int32_t b, std::uint32_t max_context,
@@ -153,8 +155,7 @@ BlockTerms block_terms(const Geometry& geometry, std::int32_t w, std::int32_t b,
     t.prepare       = ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(H, w, w, b, b);
     t.window        = ops::sliding_window_attention_workspace_capacity_bytes(
         {geometry.head_dim, geometry.heads, geometry.kv_heads}, geometry.window, {0, max_context}, w, w, b);
-    t.add_attention = ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, q, w, w, b, b,
-                                                                                    geometry.output_format);
+    t.add_attention = ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, q, w, w, b, b, geometry.outputs);
     if (bound != nullptr) {
         if (geometry.nvfp4_gate_up != Nvfp4GateUp::FusedSwiGlu) {
             throw std::invalid_argument("DFlash2: bound operands size the fused SwiGLU only");
@@ -187,12 +188,13 @@ BlockTerms block_terms(const Geometry& geometry, std::int32_t w, std::int32_t b,
         return {ops::linear_swiglu_workspace_capacity_bytes(QType::NVFP4, 2 * I, H, kA16, 1, cells),
                 ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, I, w, w, b, b, QType::NVFP4)};
     }();
-    t.add_mlp = nvfp4.add;
-    t.swiglu  = nvfp4.gate_up;
-    if (geometry.q8_mlp) {
-        t.add_mlp = std::max(t.add_mlp, ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, I, w, w, b, b));
-        t.swiglu  = std::max(t.swiglu, ops::linear_swiglu_workspace_capacity_bytes(kQ8, 2 * I, H, kA16, 1, cells));
+    if (geometry.outputs == QType::NVFP4) { // no Q8 form of the drafter
+        t.add_mlp = nvfp4.add;
+        t.swiglu  = nvfp4.gate_up;
+        return t;
     }
+    t.add_mlp = std::max(ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, I, w, w, b, b), nvfp4.add);
+    t.swiglu  = std::max(ops::linear_swiglu_workspace_capacity_bytes(kQ8, 2 * I, H, kA16, 1, cells), nvfp4.gate_up);
     return t;
 }
 

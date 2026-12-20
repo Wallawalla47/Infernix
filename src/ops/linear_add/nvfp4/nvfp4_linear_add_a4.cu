@@ -140,6 +140,8 @@ void nvfp4_linear_add_a4_residual_planes_launch(const Weight& weight, Tensor& re
     case Nvfp4GeometryId::N14336K5120:
     case Nvfp4GeometryId::N16384K5120:
     case Nvfp4GeometryId::N34816K5120:
+    case Nvfp4GeometryId::N39936K6656:
+    case Nvfp4GeometryId::N6656K19968:
         break;
     }
     throw std::invalid_argument("nvfp4 linear_add: unsupported problem");
@@ -167,6 +169,8 @@ void nvfp4_linear_add_a4_planes_launch(const Weight& weight, Tensor& residual, N
     case Nvfp4GeometryId::N14336K5120:
     case Nvfp4GeometryId::N16384K5120:
     case Nvfp4GeometryId::N34816K5120:
+    case Nvfp4GeometryId::N39936K6656:
+    case Nvfp4GeometryId::N6656K19968:
         break;
     }
     throw std::invalid_argument("nvfp4 linear_add: unsupported problem");

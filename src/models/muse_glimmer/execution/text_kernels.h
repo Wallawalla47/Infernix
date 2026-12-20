@@ -1,0 +1,57 @@
+#pragma once
+
+// The target forward's small kernels: everything between the shared linear and normalization Ops and its attention.
+
+#include "core/tensor.h"
+#include "infernix/ops/inkling2_attention.h"
+#include "core/weight.h"
+
+#include <cuda_runtime_api.h>
+
+#include <cstdint>
+
+namespace infernix::models::muse_glimmer::kernels {
+
+// Rows ids[t] of the RG16 table, BF16.
+void embedding(const int* ids, const Weight& w, Tensor& out, cudaStream_t stream);
+void scale_free_rms(const Tensor& x, Tensor& out, float eps, cudaStream_t stream);
+// BF16 [128, T]: row t holds the cosines, then the sines, of position positions[t] (device I32).
+void prepare_rope_at(Tensor& table, const int* positions, float theta, cudaStream_t stream);
+// Where a call's keys (BF16) and values (FP16) go: its row t to row rows[t] (device I32) of the planes, nowhere where that
+// is negative, or without `rows` to row t. With scales (FP16, 4 a row: two heads' two groups of 64 values) the planes hold I8
+// codes (INT8-G64): scale = fp16(largest magnitude / 127), code = rint(value / scale) within [-127, 127].
+struct CacheRows {
+    std::uint16_t* key;
+    std::uint16_t* value;
+    const int* rows             = nullptr;
+    std::uint16_t* key_scales   = nullptr;
+    std::uint16_t* value_scales = nullptr;
+};
+// Splits the packed Q/K/V/gate columns: queries (scaled) and keys normalized, and on a local layer rotated.
+void qkv_rows(const Tensor& packed, const Tensor& rope, Tensor& q, const CacheRows& rows, float eps, float q_scale,
+              bool local, cudaStream_t stream);
+// The same of a global layer whose keys and values are kept as `codec`'s codes (rows.key and rows.value, with the side records in
+// rows.key_scales and rows.value_scales). A vq2 or k4v2 key is kept rotated, so its query is bf16(2^-4 H128 q). `unpackable` (bf16p,
+// U32 [lanes]) takes the least of positions[t] of lane lanes[t / width] whose row has no packed form.
+struct PackedFlags {
+    std::uint32_t* unpackable = nullptr;
+    const int *lanes = nullptr, *positions = nullptr;
+    int width = 1;
+};
+void coded_rows(ops::inkling2::KvCodec codec, const Tensor& packed, Tensor& q, const CacheRows& rows, float eps, float q_scale,
+                const PackedFlags& flags, cudaStream_t stream);
+// Row t of `key` and `value` [256, T] into row rows[t] (device I32) of the planes.
+void store_rows(const Tensor& key, const Tensor& value, const int* rows, std::uint16_t* key_plane,
+                std::uint16_t* value_plane, cudaStream_t stream);
+// Rows [from, from + rows) of the `path_rows` a layer and plane of TrunkCall::paths into lane `lane`'s rings, at positions first ..
+void store_path(const void* paths, int path_rows, int from, int rows, std::uint16_t* rings, int lane, int first, cudaStream_t stream);
+
+// out[:, t] = x[:, rows[t]] (device I32), BF16.
+void take_rows(const Tensor& x, const int* rows, Tensor& out, cudaStream_t stream);
+void swiglu(const Tensor& packed, Tensor& out, cudaStream_t stream);
+void add(Tensor& x, const Tensor& y, cudaStream_t stream);
+// cap tanh(multiplier x / cap) in FP32: at the values the model's best tokens take, a BF16 step is 0.125 to 0.25.
+// bf16 (--logits-dtype bf16): the head's sums are rounded to BF16 first.
+void softcap_fp32(Tensor& logits, float multiplier, float cap, bool bf16, cudaStream_t stream);
+
+} // namespace infernix::models::muse_glimmer::kernels

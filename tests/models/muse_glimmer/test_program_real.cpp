@@ -1,0 +1,423 @@
+// The Program on the real artifacts (INFERNIX_TEST_MUSE_TARGET_ARTIFACT, INFERNIX_TEST_MUSE_DFLASH2_ARTIFACT).
+//
+// On the default route (prompt-a4-residual), a step-constrained request draws only its steps' tokens, and its logits keep
+// their bits after a pause that recomputes its prompt and what it generated, and in other prompt calls; they are not the
+// reproducible route's.
+//
+// On the reproducible route a request's tokens, greedy or sampled, are the same
+//   - drafted and plain, through captured graphs and eager calls;
+//   - alone and beside other requests, a penalized one (which verifies no draft) among them;
+//   - from the root and from a cached prefix, past the sliding window, and from one short of it, whose snapshot moves the rings'
+//     live rows alone, into a lane that held a longer request's;
+//   - after a pause that recomputes its state on another lane;
+//   - when its short prompt shared its call with others;
+//   - while it copies its own text, up to 63 tokens a round: alone, beside requests that do not, paused, and without a drafter;
+//   - while its rounds verify trees of drafts and of copies, side paths winning some, over BF16, INT8-G64 and vq2 histories;
+//   - while it copies from an earlier request of its session.
+
+#include "program_driver.h"
+#include "core/device.h"
+#include "runtime/engine/muse_glimmer_instance.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <array>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <fstream>
+#include <iostream>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace {
+using namespace infernix;
+using namespace infernix::runtime;
+using namespace infernix::models::muse_glimmer;
+using infernix::models::muse_glimmer::testing::Driver;
+using infernix::models::muse_glimmer::testing::Request;
+
+constexpr std::uint32_t kContext = 4096, kLanes = 3;
+
+bool failed = false;
+void same(const Request& want, const Request& got, const std::string& what) {
+    const auto at = static_cast<std::size_t>(std::ranges::mismatch(want.out, got.out).in1 - want.out.begin());
+    if (want.out == got.out) {
+        std::cout << what << ": " << got.out.size() << " tokens equal";
+        if (got.rounds != 0) { std::cout << ", " << got.rounds << " rounds, " << got.accepted << " drafts accepted"; }
+        std::cout << '\n';
+        return;
+    }
+    failed = true;
+    std::cerr << "FAILED: " << what << " differs from token " << at << " of " << want.out.size() << '\n';
+}
+
+} // namespace
+
+int main(int argc, char** argv) {
+    const char* target = std::getenv("INFERNIX_TEST_MUSE_TARGET_ARTIFACT");
+    const char* draft  = std::getenv("INFERNIX_TEST_MUSE_DFLASH2_ARTIFACT");
+    if (!target || !*target || !draft || !*draft) {
+        std::cout << "SKIP: set INFERNIX_TEST_MUSE_TARGET_ARTIFACT and INFERNIX_TEST_MUSE_DFLASH2_ARTIFACT\n";
+        return 77;
+    }
+    try {
+        if (argc != 2) { throw std::invalid_argument("usage: test_program_real <fixtures directory>"); }
+        std::ifstream file(std::string(argv[1]) + "/muse_reference_top16.json");
+        const auto fixture = nlohmann::json::parse(file);
+        std::vector<TokenId> text;
+        for (const auto& c : fixture.at("cases")) {
+            const auto ids = c.at("token_ids").get<std::vector<TokenId>>();
+            text.insert(text.end(), ids.begin(), ids.end());
+        }
+        EngineOptions options;
+        options.artifact_path                     = target;
+        options.max_context                       = kContext;
+        options.max_concurrency                   = kLanes;
+        options.prefill_chunk                     = 2048; // the widest call; the Programs it is compared with take 640
+        options.kv_capacity                       = KvCapacityPolicy::explicit_capacity((kLanes + 1) * kContext);
+        options.fast_paths                        = false;
+        options.speculative.backend               = SpeculativeBackend::DFlash2;
+        options.speculative.draft_model           = draft;
+        options.speculative.ngram_draft_tokens    = kMaxCopies;
+        options.speculative.draft_tree_nodes[0]   = 32;
+        options.speculative.ngram_tree_nodes      = 32;
+        options.speculative.ngram_archive_bytes   = 64ULL << 20;
+        options.speculative.ngram_session_bytes   = 32ULL << 20;
+        options.context_cache.host_capacity_bytes = 2ULL << 30;
+        DeviceContext device(options.device);
+        const auto load  = construct_muse_glimmer(options, device);
+        Program& drafted = *load.instance->program;
+        const auto& frontend = load.instance->frontend;
+
+        // Three prompts: short, past one page, and past the ring's window; greedy, sampled, and sampled with a penalty.
+        const auto request = [&](std::size_t offset, std::size_t length, std::uint32_t tokens, int kind) {
+            Request r;
+            r.ids.push_back(200000); // BOS
+            while (r.ids.size() < length) { r.ids.push_back(text[(offset + r.ids.size()) % text.size()]); }
+            r.tokens = tokens;
+            r.sampling.temperature = kind == 0 ? 0.0F : 1.0F;
+            if (kind != 0) {
+                r.sampling.top_k = 64;
+                r.sampling.top_p = 0.95F;
+                r.sampling.seed  = 20261219 + offset;
+            }
+            if (kind == 2) { r.sampling.presence_penalty = 0.5F; }
+            return r;
+        };
+        const std::vector<Request> requests{request(0, 2600, 96, 0), request(311, 90, 120, 1), request(97, 700, 70, 2)};
+        // A prompt whose end repeats its beginning: the model goes on with the text that followed there.
+        const auto repeating = [&](int kind) {
+            Request r = request(0, 400, 240, kind); // more than three rounds can copy
+            r.ids.insert(r.ids.end(), text.begin() + 1, text.begin() + 161);
+            return r;
+        };
+        std::vector<Request> copying{repeating(0), repeating(1)};
+
+        {
+            Request steps = request(0, 900, 40, 0);
+            for (std::uint32_t i = 0; i < steps.tokens; ++i) { // two tokens a step, distinct
+                const TokenId one = text.at(200 + i), other = text.at(400 + i);
+                steps.constraint.steps.push_back({one, other == one ? one + 1 : other});
+            }
+            steps.constraint.capture_logits = true;
+            const auto generate = [&](bool terms, std::uint32_t chunk, int pause, KvCacheStorage kv = KvCacheStorage::BFloat16, bool integers = false) {
+                ProgramSpec spec{.lanes = 2, .context = kContext, .chunk = chunk, .prompt_terms = terms, .int8_scores = integers, .pv8 = integers, .kv = kv};
+                spec.pages = minimum_pages(spec) * 2;
+                Program program(load.instance->trunk, plan_program(spec), device);
+                if (program.memory_summary().kv_cache != kv) { throw std::runtime_error("the memory summary names another KV format"); }
+                Driver driver(program, frontend);
+                Request r = steps;
+                driver.start(r, 0);
+                Request* const row = &r;
+                for (int n = 0; n < pause; ++n) { driver.round({&row, 1}); }
+                if (pause != 0) { driver.replay(r, 1); }
+                driver.run({&row, 1});
+                return r;
+            };
+            const Request whole = generate(true, 640, 0), paused = generate(true, 640, 25), cut = generate(true, 77, 0),
+                          exact = generate(false, 640, 0);
+            const Request coded = generate(true, 640, 0, KvCacheStorage::Int8Group64), // an INT8-G64 history
+                          coded_paused = generate(true, 77, 25, KvCacheStorage::Int8Group64),
+                          summed = generate(true, 640, 0, KvCacheStorage::Int8Group64, true), // on integer tensor cores
+                          summed_paused = generate(true, 77, 25, KvCacheStorage::Int8Group64, true);
+            for (const Request* r : {&whole, &paused, &cut, &exact, &coded, &coded_paused, &summed, &summed_paused}) {
+                if (r->draws.size() != steps.tokens) { throw std::runtime_error("a constrained request lost its draws"); }
+            }
+            if (exact.draws[0].logits == whole.draws[0].logits) { throw std::runtime_error("prompt-a4-residual did not run"); }
+            if (coded.draws[0].logits == whole.draws[0].logits) { throw std::runtime_error("the INT8 history did not run"); }
+            if (summed.draws[0].logits == coded.draws[0].logits) { throw std::runtime_error("prompt-int8-scores and prompt-pv8 did not run"); }
+            std::size_t legal = 0, equal = 0, coded_equal = 0;
+            for (std::size_t i = 0; i < steps.tokens; ++i) {
+                const auto& allowed = steps.constraint.steps[i];
+                legal += std::ranges::find(allowed, whole.out[i]) != allowed.end() && whole.draws[i].token == whole.out[i] ? 1U : 0U;
+                equal += whole.draws[i].logits.size() == kTargetVocabSize && whole.draws[i].logits == paused.draws[i].logits &&
+                                 whole.draws[i].logits == cut.draws[i].logits ? 1U : 0U;
+                coded_equal += coded.draws[i].logits == coded_paused.draws[i].logits &&
+                                       summed.draws[i].logits == summed_paused.draws[i].logits ? 1U : 0U;
+            }
+            std::cout << "steps: " << legal << " of " << steps.tokens << " draws legal, " << equal
+                      << " with the same logits after a pause and in other prompt calls, " << coded_equal << " with INT8 keys and values\n";
+            { // A readout, on the device, against FP64 log-probabilities of the logits the same prompt call gave above.
+                ProgramSpec spec{.lanes = 2, .context = kContext, .chunk = 640, .prompt_terms = true};
+                spec.pages = minimum_pages(spec) * 2;
+                Program program(load.instance->trunk, plan_program(spec), device);
+                Driver driver(program, frontend);
+                Request asked        = request(0, 900, 1, 0);
+                const auto& logits   = whole.draws[0].logits;
+                const auto top       = std::ranges::max_element(logits);
+                asked.readout_tokens = {steps.constraint.steps[0][0], static_cast<TokenId>(top - logits.begin()), 0, static_cast<TokenId>(kTargetVocabSize) - 1};
+                driver.start(asked, 1);
+                Request* const row = &asked;
+                driver.run({&row, 1});
+                if (!asked.readout || asked.readout->logprobs.size() != asked.readout_tokens.size()) { throw std::runtime_error("no readout"); }
+                double sum = 0, worst = 0;
+                for (const float v : logits) { sum += std::exp(static_cast<double>(v) - *top); }
+                const auto error = [&](float got, float logit) { worst = std::max(worst, std::abs(got - (static_cast<double>(logit) - *top - std::log(sum)))); };
+                error(asked.readout->top_logprob, *top);
+                for (std::size_t i = 0; i < asked.readout_tokens.size(); ++i) { error(asked.readout->logprobs[i], logits[static_cast<std::size_t>(asked.readout_tokens[i])]); }
+                std::cout << "readout: largest error " << worst << '\n';
+                if (!(worst < 1e-4) || asked.readout->top_token != asked.readout_tokens[1]) { throw std::runtime_error("a readout differs from its logits"); }
+            }
+            if (legal != steps.tokens || equal != steps.tokens || coded_equal != steps.tokens) {
+                std::cerr << "FAILED: a constrained request's draws, or its logits after a pause or in other calls\n";
+                failed = true;
+            }
+        }
+        std::vector<Request> plain = requests, uncopied = copying;
+        {
+            ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = 640};
+            spec.pages = minimum_pages(spec);
+            Program eager(load.instance->trunk, plan_program(spec), device);
+            Driver driver(eager, frontend);
+            for (Request& r : plain) {
+                driver.start(r, 0);
+                Request* const row = &r;
+                driver.run({&row, 1});
+            }
+            for (Request& r : uncopied) {
+                driver.start(r, 0);
+                Request* const row = &r;
+                driver.run({&row, 1});
+            }
+        }
+        const char* const copiers[] = {"copying greedily", "copying, sampled"};
+        const auto copied = [&](const Request& want, const Request& got, const std::string& what) {
+            same(want, got, what);
+            std::cout << "  " << got.copies << " rounds verified a copy, " << got.copied << " copied tokens accepted\n";
+        };
+        {
+            ProgramSpec spec{.lanes = 2, .context = kContext, .chunk = 640, .copies = kMaxCopies};
+            spec.pages = minimum_pages(spec) * 2;
+            Program alone(load.instance->trunk, plan_program(spec), device); // copies without a drafter
+            Driver driver(alone, frontend);
+            std::vector<Request> both = copying;
+            std::vector<Request*> rows{&both[0], &both[1]};
+            for (std::uint32_t i = 0; i < 2; ++i) { driver.start(both[i], i); }
+            driver.run(rows);
+            for (std::size_t i = 0; i < 2; ++i) { copied(uncopied[i], both[i], std::string(copiers[i]) + ", without a drafter"); }
+            if (both[0].copied < 40) { throw std::runtime_error("the repeated text was not copied"); }
+        }
+        Driver driver(drafted, frontend);
+        for (std::size_t i = 0; i < copying.size(); ++i) {
+            Request r = copying[i];
+            driver.start(r, 0);
+            Request* const row = &r;
+            for (int n = 0; n < 3; ++n) { driver.round({&row, 1}); }
+            driver.replay(r, 1); // its index starts again
+            driver.run({&row, 1});
+            copied(uncopied[i], r, std::string(copiers[i]) + ", beside the drafter, paused and recomputed");
+            if (i == 0 && r.copies == 0) { throw std::runtime_error("no copy was verified beside the drafter"); }
+        }
+        {
+            std::vector<Request> mixed{copying[0], requests[1], requests[2]};
+            std::vector<Request*> rows;
+            for (std::size_t i = 0; i < mixed.size(); ++i) {
+                driver.start(mixed[i], static_cast<std::uint32_t>(i));
+                rows.push_back(&mixed[i]);
+            }
+            driver.run(rows);
+            copied(uncopied[0], mixed[0], "copying greedily, beside others");
+            same(plain[1], mixed[1], "sampled, beside a copying request");
+            same(plain[2], mixed[2], "penalized, beside a copying request");
+        }
+        { // Trees. Two earlier places went on differently from the prompt's last words.
+            const auto branching = [&](int kind) {
+                Request r       = request(0, 1, 200, kind);
+                const auto part = [&](std::size_t from, std::size_t count) {
+                    for (std::size_t i = 0; i < count; ++i) { r.ids.push_back(text.at(from + i)); }
+                };
+                part(1, 160), part(500, 90), part(101, 60), part(330, 90), part(101, 60);
+                return r;
+            };
+            const std::vector<Request> cases{requests[0], requests[1], copying[0], branching(0), branching(1)};
+            std::uint64_t trees = 0, sides = 0;
+            drafted.force_trees(true);
+            for (std::size_t i = 0; i < cases.size(); ++i) {
+                Request r = cases[i], chain = cases[i];
+                Request* row = &r;
+                driver.start(r, static_cast<std::uint32_t>(i % kLanes));
+                driver.run({&row, 1});
+                if (i < 3) {
+                    chain.out = i < 2 ? plain[i].out : uncopied[0].out;
+                } else {
+                    ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = 640};
+                    spec.pages = minimum_pages(spec);
+                    Program eager(load.instance->trunk, plan_program(spec), device);
+                    Driver alone(eager, frontend);
+                    row = &chain;
+                    alone.start(chain, 0);
+                    alone.run({&row, 1});
+                }
+                same(chain, r, "trees, case " + std::to_string(i));
+                std::cout << "  " << r.trees << " trees of drafts (" << r.sides << " won by a side path), " << r.copy_trees << " of copies ("
+                          << r.copy_sides << ")\n";
+                trees += r.trees, sides += r.sides;
+            }
+            drafted.force_trees(false);
+            if (trees == 0 || sides == 0) { throw std::runtime_error("no tree was verified, or no side path won"); }
+            // Without a drafter every round with a copy may be a tree of copies.
+            for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Vq2}) {
+                Request outputs[2];
+                for (const bool tree : {false, true}) {
+                    ProgramSpec spec{.lanes = 2, .context = kContext, .chunk = 640, .copies = tree ? kMaxCopies : 0U, .kv = kv,
+                                     .copy_tree_nodes = tree ? 32U : 0U, .tree_paths = tree ? 3U : 0U};
+                    spec.pages = minimum_pages(spec) * 2;
+                    Program coded(load.instance->trunk, plan_program(spec), device);
+                    if (tree) { coded.force_trees(true); }
+                    Driver alone(coded, frontend);
+                    Request& r         = outputs[tree ? 1 : 0] = branching(0);
+                    Request* const row = &r;
+                    alone.start(r, 1);
+                    alone.run({&row, 1});
+                }
+                same(outputs[0], outputs[1], "trees of copies");
+                std::cout << "  " << outputs[1].copy_trees << " trees of copies (" << outputs[1].copy_sides << " won by a side path)\n";
+                if (outputs[1].copy_trees == 0) { throw std::runtime_error("no tree of copies was verified"); }
+            }
+        }
+        { // The archive: a question asked again copies the session's first answer. No drafter: it predicts much of it without a copy.
+            ProgramSpec spec{.lanes = 2, .context = kContext, .chunk = 640, .copies = kMaxCopies};
+            spec.pages = minimum_pages(spec) * 2;
+            Program copies(load.instance->trunk, plan_program(spec), device);
+            Driver copier(copies, frontend);
+            runtime::speculative::NgramArchive archive({.session_bytes = 32ULL << 20, .total_bytes = 64ULL << 20});
+            Request first = request(0, 161, 120, 0), second = first;
+            Request* row  = &first;
+            copier.start(first, 0, false, &archive);
+            copier.run({&row, 1});
+            if (!copier.archived || !archive.publish(std::move(copier.archived), first.out, 0)) { throw std::runtime_error("the session kept nothing"); }
+            row = &second;
+            copier.start(second, 1, false, &archive);
+            copier.run({&row, 1});
+            copied(first, second, "copying the session's first answer");
+            std::cout << "  " << second.recalled << " of them from the archive\n";
+            if (second.recalled == 0 || first.recalled != 0) { throw std::runtime_error("the archive's copies"); }
+        }
+        const char* const names[] = {"greedy", "sampled", "penalized"};
+        std::array<std::uint64_t, 3> accepted{}; // alone
+        for (std::size_t i = 0; i < requests.size(); ++i) {
+            Request r = requests[i];
+            driver.start(r, static_cast<std::uint32_t>(i));
+            Request* const row = &r;
+            driver.run({&row, 1});
+            same(plain[i], r, std::string(names[i]) + ", drafted alone");
+            accepted[i] = r.accepted;
+            if (i < 2 && (r.rounds == 0 || r.accepted == 0)) { throw std::runtime_error("no draft was verified and accepted"); }
+            if (i == 2 && r.rounds != 0) { throw std::runtime_error("a penalized request verified drafts"); }
+        }
+        {
+            std::vector<Request> together = requests;
+            std::vector<Request*> rows;
+            for (std::size_t i = 0; i < together.size(); ++i) { // each starts while the ones before it decode
+                driver.start(together[i], static_cast<std::uint32_t>(kLanes - 1 - i));
+                rows.push_back(&together[i]);
+                driver.round(rows);
+            }
+            driver.run(rows);
+            for (std::size_t i = 0; i < together.size(); ++i) { same(plain[i], together[i], std::string(names[i]) + ", together"); }
+        }
+        { // The drafter's batch holds the second and third rows alone: drafts given to another row would not be accepted.
+            std::vector<Request> behind = requests;
+            std::vector<Request*> rows{&behind[2], &behind[0], &behind[1]};
+            for (std::size_t i = 0; i < rows.size(); ++i) { driver.start(*rows[i], static_cast<std::uint32_t>(i)); }
+            driver.run(rows);
+            for (std::size_t i = 0; i < behind.size(); ++i) {
+                same(plain[i], behind[i], std::string(names[i]) + ", behind a row without drafts");
+                if (behind[i].accepted * 2 < accepted[i]) { throw std::runtime_error("a row behind one without drafts lost its own"); }
+            }
+        }
+        {
+            // One token, 40 and the widest a group takes.
+            const std::vector<Request> brief{request(20, 1, 24, 0), request(150, 40, 24, 1), request(333, Program::kGroupColumns, 24, 0)};
+            std::vector<Request> alone = brief, grouped = brief;
+            std::vector<Request*> rows;
+            for (std::size_t i = 0; i < brief.size(); ++i) {
+                driver.start(alone[i], 0);
+                Request* const row = &alone[i];
+                driver.run({&row, 1});
+                rows.push_back(&grouped[i]);
+            }
+            driver.start_group(rows);
+            driver.run(rows);
+            for (std::size_t i = 0; i < brief.size(); ++i) {
+                same(alone[i], grouped[i], "a prompt of " + std::to_string(brief[i].ids.size()) + " tokens, in one call with two others");
+                if (grouped[i].accepted * 2 < alone[i].accepted) { throw std::runtime_error("a group's prompt did not reach the drafter"); }
+            }
+        }
+        for (const std::size_t i : {std::size_t{0}, std::size_t{1}}) {
+            Request r = requests[i];
+            driver.start(r, 0);
+            Request* const row = &r;
+            for (int n = 0; n < 4; ++n) { driver.round({&row, 1}); }
+            driver.replay(r, 2);
+            driver.run({&row, 1});
+            same(plain[i], r, std::string(names[i]) + ", paused and recomputed");
+        }
+        Request under = request(40, 1500, 96, 0), from_root = under;
+        {
+            Request* const row = &from_root;
+            driver.start(from_root, 0);
+            driver.run({&row, 1});
+        }
+        for (const bool brief_prefix : {false, true}) {
+            const Request& prompt = brief_prefix ? under : requests[0];
+            const Request& want   = brief_prefix ? from_root : plain[0];
+            const std::uint32_t least = brief_prefix ? 1024 : 2048; // the tokens it must reuse more than
+            const std::string name    = brief_prefix ? "a prompt inside the window" : "greedy";
+            Request first = prompt;
+            driver.start(first, 1, true);
+            Request* row = &first;
+            driver.run({&row, 1});
+            same(want, first, name + ", publishing its prompt");
+            if (brief_prefix) { // the lane it comes back to
+                Request longer = requests[0];
+                driver.start(longer, 2);
+                row = &longer;
+                driver.run({&row, 1});
+            }
+            Request second;
+            for (int wait = 0; wait < 200; ++wait) { // its snapshots' transfers land
+                drafted.maintain();
+                second = prompt;
+                second.base.emplace(drafted.plan_request(frontend.prepare_tokens(second.ids), {.requested_output_tokens = second.tokens}));
+                if (drafted.hybrid_sources(*second.base, nullptr).front().reused_tokens > least) { break; }
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            driver.start(second, 2, true);
+            row = &second;
+            driver.run({&row, 1});
+            std::cout << "reused " << second.reused << " of " << second.ids.size() << " prompt tokens\n";
+            if (second.reused <= least) { throw std::runtime_error("the cached prefix was not used"); }
+            same(want, second, name + ", from the cached prefix");
+        }
+        std::cout << (failed ? "FAIL" : "OK") << " Muse Program\n";
+        return failed ? 1 : 0;
+    } catch (const std::exception& error) {
+        std::cerr << "FAILED: " << error.what() << '\n';
+        return 1;
+    }
+}

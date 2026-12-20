@@ -17,11 +17,14 @@
 #include <cstddef>
 #include <cstdint>
 #include <filesystem>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <optional>
 #include <set>
 #include <span>
+#include <sstream>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -129,5 +132,14 @@ void report_ablate_sidecar(const EngineOptions& options, const models::AblateSid
 
 // --dynamic-ablation on (docs/ablate.md#dynamic-ablation): the startup log states the rule the gate applies.
 void report_ablation_gate(const EngineOptions& options, const artifact::AblateSidecar::Gate& gate);
+
+// --chat-template's file, whole; std::invalid_argument where it cannot be read.
+[[nodiscard]] inline std::string read_chat_template(const std::filesystem::path& path) {
+    std::ifstream file(path, std::ios::binary);
+    if (!file) { throw std::invalid_argument("cannot read the chat template " + path.string()); }
+    std::ostringstream text;
+    text << file.rdbuf();
+    return text.str();
+}
 
 } // namespace infernix::runtime

@@ -26,6 +26,9 @@ void nvfp4_attn_input_invariant_launch(const Tensor& x, const Weight& weight, Te
 void nvfp4_attn_input_a16_launch(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate,
                                  Tensor& k, Tensor& v, cudaStream_t stream,
     const LoraAddend* lora = nullptr);
+// A DFlash2 drafter's [6144,6656] Q/K/V parent (no gate).
+void nvfp4_dflash2_attn_input_launch(const Tensor& x, const Weight& weight, Tensor& q, Tensor& k, Tensor& v,
+                                     cudaStream_t stream);
 // A8Only: x encoded by ggml_a8.h's codec, then the 8-bit tiles (nvfp4_attn_input_a8.cu).
 void nvfp4_attn_input_a8_launch(const Tensor& x, const Weight& weight, Tensor& q, Tensor& gate, Tensor& k,
                                 Tensor& v, WorkspaceArena& workspace, cudaStream_t stream,
