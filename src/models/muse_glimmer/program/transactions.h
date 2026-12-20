@@ -30,7 +30,7 @@ inline constexpr std::uint32_t kMaxLanes      = 8;
 inline constexpr std::uint32_t kMaxDraftWidth = 16; // columns of a round of the drafter's drafts, whatever its lanes
 inline constexpr std::uint32_t kMaxCopies     = 63; // copied tokens a row verifies
 inline constexpr std::uint32_t kMaxTreePaths  = 3;  // of a tree a round of one lane verifies
-static_assert(kMaxLanes * kMaxDraftWidth <= kMaxVerifyColumns);
+static_assert(kMaxLanes * kMaxDraftWidth <= kMaxVerifyColumns && kMaxSplitWidth <= kMaxDraftWidth);
 
 struct SequenceHandle {
     const Program* owner = nullptr;
@@ -132,7 +132,7 @@ public:
     PendingBatch(PendingBatch&& other) noexcept
         : owner_(std::exchange(other.owner_, nullptr)), serial_(other.serial_), rows_(std::exchange(other.rows_, 0)),
           width_(other.width_), sequences_(other.sequences_), tokens_(other.tokens_), licensed_(other.licensed_),
-          offered_(other.offered_), copied_(other.copied_), failures_(other.failures_), prefill_(other.prefill_), tree_(other.tree_),
+          offered_(other.offered_), copied_(other.copied_), failures_(other.failures_), prefill_(other.prefill_), tree_(other.tree_), split_(other.split_),
           timing_(other.timing_) {}
 
     [[nodiscard]] std::size_t row_count() const noexcept { return rows_; }
@@ -163,6 +163,11 @@ private:
         std::uint32_t column = 0; // the path's first column of the call
         std::uint32_t side   = 0; // the drafts it accepted off the main chain
     } tree_;
+    // A split round (DraftPolicy::split): its call's rows, and each row of the batch's of them, one after another.
+    struct Split {
+        std::uint32_t rows = 0; // 0: no split
+        std::array<std::uint32_t, kMaxLanes> of{};
+    } split_;
     runtime::ExecutionTiming timing_;
 };
 

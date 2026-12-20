@@ -85,6 +85,10 @@ second over its lanes, from the drafts' probabilities, calibrated on what each l
 at startup and by every round. Where plain rounds are faster it stops proposing, and tries the drafter again after 2, 4, 8 and
 then every 16 rounds.
 
+Lanes of one round may verify different numbers of drafts (`DraftPolicy::split`). The call is then cut into rows of four columns, and a
+lane takes as many rows, one after another, as its drafts are worth, up to 16 columns. The calls have 4, 8 or 16 rows, because a call's
+time rises in steps at 16, 32 and 64 columns. A round is split where that promises more tokens a second than one length for all.
+
 Only the lanes that can verify drafts are in the drafter's batch, and the policy prices a proposal by their number. A lane whose copied
 text promises nearly as much as its drafts would stays out of it (`DraftPolicy::proposers`). A request of one token, such as a decision,
 fills no drafter rows at all, except for a snapshot. While the host reads
@@ -377,6 +381,16 @@ same in all 90 comparisons:
 The first-token gains come from the one more change: a snapshot up to 64 tokens before the end of a prompt call no longer needs a call of its
 own when the drafter is loaded. The start is shorter because each call is timed once instead of twice; over 56 calls the one time differed from
 the better of two by 0.2 % on average and 1.9 % at most.
+
+Lanes with draft lengths of their own, against the build before, with 256 new tokens a request and the same tokens in all 44 comparisons:
+
+| | Before | After | Per text |
+|---|---:|---:|---:|
+| Eight requests of 1,024 tokens, 5 texts, two pairs | 937, 938 tok/s | 1,015, 1,015 tok/s | +5.1 to +11.1 % |
+| Four, 6 texts, two pairs | 662, 665 tok/s | 681, 681 tok/s | +0.8 to +7.6 % |
+| Two, 8 texts, two pairs | 417, 416 tok/s | 424, 424 tok/s | -0.2 to +4.4 % |
+| Eight sampled, 5 texts, one pair | 728 tok/s | 736 tok/s | +0.2 to +2.9 % |
+| Eight of 32,768 tokens, one text | 710 tok/s | 730 tok/s | +2.9 % |
 
 The cut blocks gain nothing where a call fills its rounds or the history is short: 400 tokens after 2,048 and 8,192 took 0.2 and 0.7 %
 longer, and a 32,768-token prompt in calls of 1,024 0.2 %.

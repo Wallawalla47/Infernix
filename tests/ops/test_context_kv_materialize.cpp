@@ -137,7 +137,7 @@ struct LayerStorage {
 
 struct Fixture {
     std::array<LayerStorage, kMaxLayers> storage;
-    std::array<std::size_t, 9> observed_peak{};
+    std::array<std::size_t, 17> observed_peak{};
     std::array<ops::ContextKVMaterializeLayerView, kMaxLayers> views;
 
     Fixture() {
@@ -551,6 +551,21 @@ int run_geometry(int layers, int hidden, double theta, int kv_heads = 8, int que
                 run_case(fixture, "W=" + std::to_string(width) + " B=" + std::to_string(batch),
                          width, batch, counts, slots, positions, 0x701U + width);
         }
+    if (g_qtype == QType::NVFP4) { // A split round's commit: 16 rows of four columns, several of which continue one lane.
+        const std::vector<int> committed{16, 6, 4, 1, 0, 9}, rows{4, 3, 2, 1, 2, 3}; // a lane's tokens, its rows of the call
+        std::vector<int> counts, slots, positions;
+        for (std::size_t lane = 0; lane < rows.size(); ++lane) {
+            for (int k = 0; k < rows[lane]; ++k) {
+                const int count = std::clamp(committed[lane] - 4 * k, 0, 4);
+                counts.push_back(count);
+                slots.push_back(count != 0 ? static_cast<int>(7 - lane) : -1);
+                for (int i = 0; i < 4; ++i) { positions.push_back(i < count ? 2043 + static_cast<int>(lane) * 4096 + 4 * k + i : -12345); }
+            }
+        }
+        counts.push_back(0), slots.push_back(-1), positions.insert(positions.end(), 4, -12345); // a row no lane takes
+        fixture.reset_cache();
+        failures += run_case(fixture, "split rows", 4, static_cast<int>(counts.size()), counts, slots, positions, 0x706U, true);
+    }
     for (int width : widths)
         for (int count : {0, 1, std::max(1, width / 2)}) {
             fixture.reset_cache();

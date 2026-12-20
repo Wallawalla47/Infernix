@@ -408,6 +408,43 @@ int main(int argc, char** argv) {
                 if (behind[i].accepted * 2 < accepted[i]) { throw std::runtime_error("a row behind one without drafts lost its own"); }
             }
         }
+        { // Lanes that verify different numbers of drafts in one call: every round of several lanes, whatever it promises.
+            std::vector<Request> split = requests;
+            split.push_back(copying[0]), split.push_back(copying[1]);
+            const std::uint64_t before = drafted.split_rounds();
+            drafted.force_split(true);
+            for (std::size_t from : {std::size_t{0}, std::size_t{2}}) { // requests 0 to 2, then 2 to 4
+                std::vector<Request*> rows;
+                if (from == 2) { split[2] = requests[2]; }
+                for (std::size_t i = from; i < from + kLanes; ++i) {
+                    driver.start(split[i], static_cast<std::uint32_t>((2 * i + 1) % kLanes));
+                    rows.push_back(&split[i]);
+                    driver.round(rows);
+                }
+                driver.replay(*rows[1], static_cast<std::uint32_t>((2 * (from + 1) + 1) % kLanes)); // paused and recomputed between two of them
+                driver.run(rows);
+                for (std::size_t i = from; i < from + kLanes; ++i) {
+                    if (i < 3) {
+                        same(plain[i], split[i], std::string(names[i]) + ", in split rounds");
+                        if (split[i].accepted * 2 < accepted[i]) { throw std::runtime_error("a split round lost a lane's drafts"); }
+                    } else {
+                        Request alone = copying[i - 3];
+                        Request* const row = &alone;
+                        driver.start(alone, 0);
+                        driver.run({&row, 1});
+                        same(alone, split[i], "repeating text, in split rounds");
+                    }
+                }
+            }
+            drafted.force_split(false);
+            std::cout << "  " << drafted.split_rounds() - before << " split rounds\n";
+            if (drafted.split_rounds() - before < 10) { throw std::runtime_error("the rounds were not split"); }
+            Request after = requests[0]; // the drafter's ring holds what the split rounds committed, or a lane's next drafts would miss
+            Request* const row = &after;
+            driver.start(after, 0);
+            driver.run({&row, 1});
+            same(plain[0], after, "greedy, after split rounds");
+        }
         {
             // One token, 40 and the widest a group takes.
             const std::vector<Request> brief{request(20, 1, 24, 0), request(150, 40, 24, 1), request(333, Program::kGroupColumns, 24, 0)};

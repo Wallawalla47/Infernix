@@ -212,6 +212,84 @@ void learning() {
 }
 } // namespace
 
+// split() against every assignment of a call's rows to the lanes, and its times against what the rounds took.
+void splits() {
+    const auto sure = falling(0.97, 1.0), middling = falling(0.8, 0.97), poor = falling(0.15, 0.9);
+    const std::vector<std::uint32_t> shapes{4, 8, 16};
+    std::size_t split_rounds = 0, whole_rounds = 0;
+    for (const double column : {0.02, 0.1, 0.4}) {
+        for (const std::uint32_t batch : {2U, 3U, 5U}) {
+            for (const std::uint32_t copies : {0U, 9U}) {
+                for (const std::uint32_t most : {15U, 2U}) {
+                    DraftPolicy p(kWidths, 4 + batch, shapes);
+                    for (std::uint32_t b = 1; b <= 4 + batch; ++b) {
+                        p.seed(b, DraftPolicy::kProposal, 2.0);
+                        for (std::size_t w = 0; w < kWidths.size(); ++w) { p.seed(b, w, 10 + column * b * kWidths[w]); }
+                    }
+                    for (std::size_t s = 0; s < shapes.size(); ++s) { p.seed_split(s, 10 + column * 4 * shapes[s]); }
+                    std::vector<DraftHistory> lanes(batch);
+                    std::vector<Row> rows;
+                    for (std::uint32_t r = 0; r < batch; ++r) { rows.push_back(drafted(lanes[r], r == 0 ? sure : r % 2 == 1 ? poor : middling)); }
+                    rows.back().most      = most; // a lane near its budget
+                    rows.back().copies    = copies;
+                    rows.back().copy_rate = 0.9;
+                    const std::size_t width = p.choose(rows, 100);
+                    const auto value        = [&](std::uint32_t r, std::uint32_t columns) {
+                        Row copy = rows[r], draft = rows[r];
+                        copy.copied = true, draft.copied = false;
+                        return std::max(copy.copies != 0 ? p.expected(copy, columns) : 1.0, p.expected(draft, columns));
+                    };
+                    double whole = 0;
+                    for (std::uint32_t r = 0; r < batch; ++r) { whole += value(r, kWidths[width]); }
+                    whole /= 2.0 + 10 + column * batch * kWidths[width];
+                    double best = whole;
+                    std::uint32_t best_shape = 0;
+                    for (const std::uint32_t shape : shapes) {
+                        if (shape <= batch) { continue; }
+                        std::vector<std::uint32_t> of(batch, 1);
+                        for (;;) { // every assignment of 1 to 4 rows a lane that fits
+                            std::uint32_t total = 0;
+                            double tokens       = 0;
+                            for (std::uint32_t r = 0; r < batch; ++r) { total += of[r], tokens += value(r, 4 * of[r]); }
+                            const double rate = tokens / (2.0 + 10 + column * 4 * shape);
+                            if (total <= shape && rate > best * (1 + 1e-9)) { best = rate, best_shape = shape; }
+                            std::uint32_t r = 0;
+                            while (r < batch && ++of[r] > 4) { of[r++] = 1; }
+                            if (r == batch) { break; }
+                        }
+                    }
+                    const auto got = p.split(rows, 100, width);
+                    require((best_shape != 0) == got.has_value(), "a round was split, or not, against its rate");
+                    if (!got) {
+                        ++whole_rounds;
+                        continue;
+                    }
+                    ++split_rounds;
+                    double tokens       = 0;
+                    std::uint32_t total = 0;
+                    for (std::uint32_t r = 0; r < batch; ++r) {
+                        require(rows[r].split >= 1 && rows[r].split <= 4, "a lane without a row, or with too many");
+                        total += rows[r].split, tokens += p.expected(rows[r], 4 * rows[r].split);
+                    }
+                    require(total <= shapes[*got] && std::abs(tokens / (2.0 + 10 + column * 4 * shapes[*got]) / best - 1) < 1e-9, "a slower split was chosen");
+                }
+            }
+        }
+    }
+    std::cout << split_rounds << " rounds split, " << whole_rounds << " not\n";
+    require(split_rounds != 0 && whole_rounds != 0, "the cases do not cover both choices");
+
+    DraftPolicy p(kWidths, 4, shapes);
+    for (std::size_t s = 0; s < shapes.size(); ++s) { p.seed_split(s, 99); }
+    p.seed(4, 1, 20);
+    require(p.split_milliseconds(0, 0) == 20, "a split call of as many rows as lanes is that call");
+    p.observe_split(0, 0, 18), p.observe_split(2, 0, 50);
+    require(p.milliseconds(4, 1, 0) == 18 && p.split_milliseconds(2, 0) == 50 && p.split_milliseconds(2, 9000) == 99, "a split call's time");
+    DraftHistory alone;
+    Row one = drafted(alone, sure);
+    require(!p.split({&one, 1}, 0, p.choose({&one, 1}, 0)), "a round of one lane was split");
+}
+
 int main() {
     try {
         choices();
@@ -219,6 +297,7 @@ int main() {
         copies();
         costs();
         learning();
+        splits();
         std::cout << "OK Muse draft policy\n";
         return 0;
     } catch (const std::exception& error) {

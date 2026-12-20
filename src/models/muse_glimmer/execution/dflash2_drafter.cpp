@@ -226,14 +226,17 @@ DFlash2Drafter::DFlash2Drafter(const DraftParameters& ref, const artifact::Mater
     CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
-void DFlash2Drafter::capture(const void* verified, std::span<const std::uint32_t> widths, cudaStream_t stream) {
-    if (std::ranges::any_of(widths, [&](std::uint32_t w) { return w == 0 || w > verify_width_; })) {
+void DFlash2Drafter::capture(const void* verified, std::span<const std::uint32_t> widths, std::span<const std::uint32_t> splits,
+                             std::uint32_t split_width, cudaStream_t stream) {
+    if (std::ranges::any_of(widths, [&](std::uint32_t w) { return w == 0 || w > verify_width_; }) ||
+        std::ranges::any_of(splits, [&](std::uint32_t r) { return r <= lanes_ || r > kMaxCommitRows || r * split_width > lanes_ * verify_width_; })) {
         throw std::invalid_argument("Muse DFlash2: an invalid verification width");
     }
     // One eager call loads every kernel of a shape; the capture then repeats its launches without running them.
     std::array<Anchor, kMaxLanes> anchors{};
-    std::array<Commit, kMaxLanes> commits{};
-    for (std::uint32_t l = 0; l < lanes_; ++l) { anchors[l].lane = commits[l].lane = l; }
+    std::array<Commit, kMaxCommitRows> commits{};
+    for (std::uint32_t l = 0; l < lanes_; ++l) { anchors[l].lane = l; }
+    for (std::uint32_t r = 0; r < kMaxCommitRows; ++r) { commits[r].lane = r % lanes_; }
     const auto captured = [&](auto&& launches) {
         auto graph = std::make_unique<Graph>();
         CUDA_CHECK(cudaStreamSynchronize(stream));
@@ -249,31 +252,31 @@ void DFlash2Drafter::capture(const void* verified, std::span<const std::uint32_t
         auto drafted = captured([&] { run_draft(batch, stream); });
         draft_graphs_.push_back(std::move(drafted)); // only now: draft() above ran this batch without a graph
     }
+    const auto commit_of = [&](std::uint32_t b, std::uint32_t width) {
+        // No committed column: the launches change no ring row.
+        const auto columns = static_cast<std::int32_t>(width);
+        const int batch    = static_cast<int>(b);
+        write_commit(std::span(commits).first(b), width, stream);
+        materialize(verified, columns, batch, 0, width, stream);
+        auto graphs           = std::make_unique<CommitGraphs>();
+        const auto capture_to = [&](Graph& graph, auto&& launches) {
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            graph.definition.capture(stream, launches);
+            graph.executable.instantiate(graph.definition);
+            graph.executable.upload(stream);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+        };
+        capture_to(graphs->project, [&] { project_features(verified, columns, batch, stream); });
+        capture_to(graphs->store, [&] { store_context(columns, batch, 0, width, stream); });
+        return graphs;
+    };
     for (const std::uint32_t width : widths) {
-        for (std::uint32_t b = 1; b <= lanes_; ++b) {
-            if (b * width > kMaxCommitColumns) {
-                commit_graphs_.push_back(nullptr);
-                continue;
-            }
-            // No committed column: the launches change no ring row.
-            const auto columns = static_cast<std::int32_t>(width);
-            const int batch    = static_cast<int>(b);
-            write_commit(std::span(commits).first(b), width, stream);
-            materialize(verified, columns, batch, 0, width, stream);
-            auto graphs           = std::make_unique<CommitGraphs>();
-            const auto capture_to = [&](Graph& graph, auto&& launches) {
-                CUDA_CHECK(cudaStreamSynchronize(stream));
-                graph.definition.capture(stream, launches);
-                graph.executable.instantiate(graph.definition);
-                graph.executable.upload(stream);
-                CUDA_CHECK(cudaStreamSynchronize(stream));
-            };
-            capture_to(graphs->project, [&] { project_features(verified, columns, batch, stream); });
-            capture_to(graphs->store, [&] { store_context(columns, batch, 0, width, stream); });
-            commit_graphs_.push_back(std::move(graphs));
-        }
+        for (std::uint32_t b = 1; b <= lanes_; ++b) { commit_graphs_.push_back(b * width > kMaxCommitColumns ? nullptr : commit_of(b, width)); }
     }
-    verified_ = verified;
+    for (const std::uint32_t rows : splits) { split_graphs_.push_back(commit_of(rows, split_width)); }
+    split_rows_.assign(splits.begin(), splits.end());
+    split_width_ = split_width;
+    verified_    = verified;
     commit_widths_.assign(widths.begin(), widths.end());
 }
 
@@ -417,7 +420,7 @@ void DFlash2Drafter::write_commit(std::span<const Commit> rows, std::uint32_t wi
 }
 
 void DFlash2Drafter::commit(std::span<const Commit> rows, const void* verified, std::uint32_t width, cudaStream_t stream) {
-    if (rows.empty() || rows.size() > lanes_ || width == 0 || width > verify_width_ || rows.size() * width > kMaxCommitColumns) {
+    if (rows.empty() || rows.size() > kMaxCommitRows || width == 0 || width > verify_width_ || rows.size() * width > kMaxCommitColumns) {
         throw std::logic_error("Muse DFlash2: an invalid commit batch");
     }
     write_commit(rows, width, stream);
@@ -431,6 +434,11 @@ void DFlash2Drafter::commit(std::span<const Commit> rows, const void* verified, 
 }
 
 DFlash2Drafter::CommitGraphs* DFlash2Drafter::commit_graphs(std::size_t rows, const void* verified, std::uint32_t width) const noexcept {
+    if (rows > lanes_) {
+        const auto split = std::ranges::find(split_rows_, rows);
+        return verified != verified_ || width != split_width_ || split == split_rows_.end()
+                   ? nullptr : split_graphs_[static_cast<std::size_t>(split - split_rows_.begin())].get();
+    }
     const auto captured = std::ranges::find(commit_widths_, width);
     if (verified != verified_ || captured == commit_widths_.end()) { return nullptr; }
     return commit_graphs_[static_cast<std::size_t>(captured - commit_widths_.begin()) * lanes_ + rows - 1].get();
@@ -445,7 +453,7 @@ void DFlash2Drafter::launch_projection(std::size_t rows, const void* verified, s
 }
 
 void DFlash2Drafter::project(std::size_t rows, const void* verified, std::uint32_t width, cudaStream_t stream) {
-    if (rows == 0 || rows > lanes_ || width == 0 || width > verify_width_ || rows * width > kMaxCommitColumns) {
+    if (rows == 0 || rows > kMaxCommitRows || width == 0 || width > verify_width_ || rows * width > kMaxCommitColumns) {
         throw std::logic_error("Muse DFlash2: an invalid commit batch");
     }
     launch_projection(rows, verified, width, stream);

@@ -96,6 +96,8 @@ struct ProgramLayout {
 [[nodiscard]] std::vector<std::uint32_t> call_widths(const ProgramSpec& spec);
 // The trees a round may verify.
 [[nodiscard]] std::vector<TreePolicy::Shape> tree_shapes(const ProgramSpec& spec);
+// The rows of four columns a split call may have (DraftPolicy::splits).
+[[nodiscard]] std::vector<std::uint32_t> split_rows(const ProgramSpec& spec);
 // Graphs start_graphs() captures (the drafter's included).
 [[nodiscard]] std::uint32_t graph_count(const ProgramSpec& spec);
 
@@ -115,6 +117,8 @@ public:
     void start_gate(ablate::Gate gate);
     void start_graphs(VramBudgetSource& vram, std::uint64_t allowance);
     void force_trees(bool on) { trees_.value().force(on); } // tests: every round that can verifies a tree
+    void force_split(bool on) { policy_.value().force_split(on); } // tests: every round of several lanes is split
+    [[nodiscard]] std::uint64_t split_rounds() const noexcept { return split_rounds_; }
     void start_prefix(const ContextCacheOptions& options);
     // The Host tier gives RAM back under pressure; `trim`: once after the start too, an automatic tier's overshoot.
     void start_pressure(std::uint64_t reserve, bool trim, DiagnosticObserver observer);
@@ -264,6 +268,13 @@ private:
     // One decode (width 1) or verification call of the rows' copies (copies_) and, when `drafted`, the drafter's drafts; its
     // logits are logits(batch * width).
     void decode_call(std::span<const SequenceHandle> rows, std::uint32_t width, bool drafted);
+    // A split round: a lane's columns are rows of DraftPolicy::kSplitColumns columns, one after another from column first[r] on.
+    struct SplitRound {
+        std::size_t shape  = 0; // of policy_->splits()
+        std::uint32_t rows = 0; // the call's; those no lane takes compute a column nobody reads
+        std::array<std::uint32_t, kMaxLanes> of{}, first{};
+    };
+    void split_call(std::span<const SequenceHandle> rows, const SplitRound& split, std::span<const std::uint32_t> extents);
     // Layers [begin, end) of the call.
     void enqueue_decode(std::uint32_t batch, std::uint32_t width, bool replayed, bool tree = false, std::uint32_t begin = 0,
                         std::uint32_t end = kTargetLayers);
@@ -300,7 +311,7 @@ private:
     [[nodiscard]] PendingBatch draw(std::span<const SequenceHandle> rows, std::uint32_t width,
                                     std::span<const std::uint32_t> extents, bool prefill, runtime::TokenMaskProvider* masks,
                                     std::span<PromptReadout* const> readouts, const TreeRound* tree = nullptr,
-                                    std::span<const ContextFill> fills = {});
+                                    std::span<const ContextFill> fills = {}, const SplitRound* split = nullptr);
     void read_logits(std::uint32_t column);
     // A step constraint on the device: the row's permitted tokens keep their logits, and its record is copied to the host.
     void constrain_column(const Lane& l, std::uint32_t slot, std::uint32_t column);
@@ -390,6 +401,8 @@ private:
     std::optional<DraftPolicy> policy_;              // an adaptive spec's, and one with copies
     std::optional<TreePolicy> trees_;                // a spec's with trees
     std::vector<std::unique_ptr<CallGraph>> tree_graphs_; // [trees_->shapes()]
+    std::vector<std::pair<std::uint32_t, std::unique_ptr<CallGraph>>> split_graphs_; // of more rows than lanes, by their number
+    std::uint64_t split_rounds_ = 0;
 
     // Text copies: a lane's index of its own tokens, and what the round's rows found there.
     struct RowCopy {

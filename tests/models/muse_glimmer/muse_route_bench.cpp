@@ -235,6 +235,7 @@ int main(int argc, char** argv) {
             every_round += double(rounds + plain);
           }
           if (texts > 1) {
+              std::printf("%llu split rounds; ", static_cast<unsigned long long>(load.instance->program->split_rounds()));
               std::printf("prompt %u, %u texts: decode %.2f tok/s, %.3f tokens and %.3f ms a round\n", length, texts,
                           every_token / every_second, every_token / every_round, every_second * 1e3 * lanes / every_round);
           }

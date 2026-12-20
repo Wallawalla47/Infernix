@@ -32,7 +32,7 @@ namespace infernix::models::muse_glimmer {
 
 // Device I32 words of one call, laid out for `capacity` rows: the host writes [0, upload_words) in one copy.
 struct CallWords {
-    static constexpr std::uint32_t kLaneWords = 8;
+    static constexpr std::uint32_t kLaneWords = 16; // the most rows a call has: several may continue one lane
 
     int* base              = nullptr;
     std::uint32_t capacity = 0;
@@ -40,7 +40,7 @@ struct CallWords {
     [[nodiscard]] static constexpr std::size_t words(std::uint32_t rows) noexcept {
         return 3 * kLaneWords + 4 * static_cast<std::size_t>(rows);
     }
-    [[nodiscard]] int* firsts() const noexcept { return base; }              // [batch] the lane's first position
+    [[nodiscard]] int* firsts() const noexcept { return base; }              // [batch] the row's first position
     [[nodiscard]] int* lanes() const noexcept { return base + kLaneWords; }  // [batch] its state slot
     [[nodiscard]] int* maps() const noexcept { return base + 2 * kLaneWords; } // [batch] its row of the page tables
     [[nodiscard]] int* positions() const noexcept { return base + 3 * kLaneWords; } // [rows]

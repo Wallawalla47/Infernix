@@ -43,13 +43,14 @@ bool run(int domain, int width, const std::vector<ops::TokenPenalty>& rows, unsi
     std::vector<ops::TokenPenalty> penalties;
     for (int c = 0; c < columns; ++c) {
         ops::TokenPenalty p = rows[static_cast<std::size_t>(c / width)];
+        p.drafts            = c % width;
         if (p.presence != 0 || p.frequency != 0) { p.token_counts = static_cast<const std::int32_t*>(d_counts.p) + static_cast<std::ptrdiff_t>(c / width) * domain; }
         penalties.push_back(p);
     }
     const auto d_logits = device(logits), d_penalties = device(penalties);
     Tensor tensor(d_logits.p, DType::FP32, {physical, columns});
     ops::apply_token_penalties(tensor, domain, static_cast<const ops::TokenPenalty*>(d_penalties.p),
-                               width == 1 ? nullptr : static_cast<const std::int32_t*>(d_inputs.p), width, nullptr);
+                               width == 1 ? nullptr : static_cast<const std::int32_t*>(d_inputs.p), nullptr);
     std::vector<float> got(logits.size());
     std::vector<std::int32_t> after(counts.size());
     CUDA_CHECK(cudaMemcpy(got.data(), d_logits.p, d_logits.bytes, cudaMemcpyDeviceToHost));

@@ -46,7 +46,7 @@ public:
 
     // `prompt_rows`: the widest prompt call whose outputs enter the context. `verify_width`: the most columns a lane that a
     // verification commits from, of kMaxCommitColumns over its lanes.
-    static constexpr std::uint32_t kMaxCommitColumns = 128;
+    static constexpr std::uint32_t kMaxCommitColumns = 128, kMaxCommitRows = 16;
     DFlash2Drafter(const DraftParameters& parameters, const artifact::MaterializedArtifact& companion,
                    const artifact::MaterializedArtifact& target, std::uint32_t context, std::uint32_t lanes,
                    std::uint32_t prompt_rows, std::uint32_t verify_width, bool screened, bool trees, cudaStream_t stream);
@@ -57,8 +57,10 @@ public:
                                                   std::uint32_t verify_width, bool screened, bool trees);
 
     // Captures the draft of every batch and its commit at each of `widths` the batch can take; `verified`: where every call of `width` columns
-    // a lane writes its outputs (tap rows [F, width * lanes], lane by lane).
-    void capture(const void* verified, std::span<const std::uint32_t> widths, cudaStream_t stream);
+    // a lane writes its outputs (tap rows [F, width * lanes], lane by lane). `splits`: the numbers of rows over the lanes' a commit of
+    // `split_width` columns a row may have besides.
+    void capture(const void* verified, std::span<const std::uint32_t> widths, std::span<const std::uint32_t> splits, std::uint32_t split_width,
+                 cudaStream_t stream);
 
     // A lane about to draft from its last committed token.
     struct Anchor {
@@ -93,7 +95,7 @@ public:
         return {reinterpret_cast<const TokenId*>(static_cast<const std::byte*>(pinned_.data()) + kTreeAt + sizeof(ops::SpeculativeTreeRow)), kTreeDrafts};
     }
 
-    // Row r's first `count` of its `width` columns, from position `first`, into its lane's ring.
+    // Row r's first `count` of its `width` columns, from position `first`, into its lane's ring. Several rows may continue one lane.
     struct Commit {
         std::uint32_t lane = 0, first = 0, count = 0;
     };
@@ -115,7 +117,7 @@ public:
     [[nodiscard]] std::vector<LanePlane> lane_planes() const;
     [[nodiscard]] std::size_t ring_bytes() const noexcept { return ring_bytes_; }
     [[nodiscard]] std::size_t allocated_bytes() const noexcept { return memory_.bytes; }
-    [[nodiscard]] std::size_t graph_count() const noexcept { return draft_graphs_.size() + 2 * commit_graphs_.size(); }
+    [[nodiscard]] std::size_t graph_count() const noexcept { return draft_graphs_.size() + 2 * (commit_graphs_.size() + split_graphs_.size()); }
 
 private:
     struct Regions;
@@ -171,6 +173,9 @@ private:
 
     std::vector<std::unique_ptr<Graph>> draft_graphs_;         // [batch - 1]
     std::vector<std::unique_ptr<CommitGraphs>> commit_graphs_; // [width's index][batch - 1], null beyond the columns
+    std::vector<std::unique_ptr<CommitGraphs>> split_graphs_;  // [split_rows_]
+    std::vector<std::uint32_t> split_rows_;
+    std::uint32_t split_width_ = 0;
     const void* verified_ = nullptr;
     std::vector<std::uint32_t> commit_widths_; // the captured commits'
     std::vector<std::int32_t> commit_words_;

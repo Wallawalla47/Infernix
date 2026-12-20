@@ -164,7 +164,7 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
     if (route_.lossless) { return enqueue_lossless(call, state, backing, workspace, stream); }
     const std::uint32_t row_count = call.batch * call.width;
     const bool wide               = call.width > kRingSpareRows; // its local rows do not fit the ring's spare unit
-    if (call.batch == 0 || call.batch > (call.paths != nullptr ? CallWords::kLaneWords : state.lanes) || call.width == 0 || row_count > call.words.capacity ||
+    if (call.batch == 0 || call.batch > CallWords::kLaneWords || call.width == 0 || row_count > call.words.capacity ||
         (wide && (call.batch != 1 || call.replayed || call.paths != nullptr)) || !call.words.base || !call.tables ||
         (call.logits.data && static_cast<std::uint32_t>(call.logits.ne[1]) > row_count) || call.begin >= call.end || call.end > kTargetLayers) {
         throw std::invalid_argument("Muse Glimmer: invalid trunk call");
