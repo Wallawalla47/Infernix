@@ -11395,7 +11395,7 @@ Tests taken from bugs other engines found on related Ops:
 | `--weights served` | yes | MXFP8 on scaled tensors, BF16 elsewhere; disclosure | Build | same tests | Implicit for ordinary and reference runs after O3. Plan, full generation and scoring passed (§6.1). Fork drift remains (§14.4) |
 | `--weights exact` | yes | stored bytes bound; no conversion | Build | binding test; `--plan` | Full scoring with zero conversions and lossless split vs forced generation passed (§6.1). Full qualification pending |
 | `--lossless` with `--weights default` or `served` | refused | error naming `--weights exact` | Build | refusal test | Passed both refusals and accepted exact (§6.1) |
-| `--refresh` splice | Preview re-publication | re-published objects spliced | Reuse | refresh test on a changed object | Pending |
+| `--refresh` splice | Preview re-publication | re-published objects spliced | Reuse | refresh test on a changed object | Splice of a changed component tested (§16.10) |
 | `.conversion.json` report | yes | as other families | Reuse | conversion test | Report and retained method checks passed (§6.2) |
 | MTP block, re-quantized for drafting | yes | starting forms `q8_g32_fp16` projections and `q2_g64_fp16` experts (`grouped_mse` over the exact MXFP4 values), written at conversion; formats as recipe parameters for the trial; source bytes not stored | Build recipe rows on `_flash_next_drafter` | conversion test; independent decode oracles; pre-upload trial (§9.12) | Starting forms verified (§6.2). Q8/Q2 averaged fewer emissions per verification round at all depths vs BF16/MXFP4 (§9.12). Format choice open |
 | Proposal head and `proposal/token_ids` | yes | Q4 head over 131,072 tekken tokens from a tekken frequency ranking | Instantiate `add_official_proposal`; Build the tekken ranking | proposal test; `head_screen` | All 131072 Q4 rows, scales and IDs verified on the full artifact (§6.2), paired drafting passed (§9.12) |
@@ -11405,7 +11405,7 @@ Tests taken from bugs other engines found on related Ops:
 | `.expert-state` warm start | yes | warm start restores the cache | Instantiate | warm-start real test | State restore, cold and calibrated paths tested (§9.8). See seed and startup costs there |
 | Ablation sidecar | yes | as other families | Instantiate | `dynamic_ablation` | Native static and gated tests passed (§16.8). Trained fit open |
 | LoRA PEFT folders | yes | read beside the artifact | Instantiate | `lora` | Synthetic binding, planning, lossless and draft tests passed (§16.8). Trained adapters open |
-| Loop adapter | none published for this model | refused | N/A (input) | refusal | Pending |
+| Loop adapter | none published for this model | refused | N/A (input) | refusal | Refused at startup |
 | PLE n-gram table and volumes | the model has none | – | N/A (architecture) | – | – |
 | GGUF import | feasibility pending (§24.2 item 4): llama.cpp has the architecture and community Nano GGUFs exist, unverified | comparator gate first; no product import planned | O17 | O17's mapping and logit checks | – |
 | Publication (HF, card, deploy `.bat`) | owner approval | – | Phase 7 | – | Pending |
@@ -11493,7 +11493,7 @@ Tests taken from bugs other engines found on related Ops:
 |---|---|---|---|---|---|
 | Lanes 1-8 | yes | as `qwen4` | Build in the new Program on Inkling 2's lanes (D2) | lanes real test | Two and eight lanes tested concurrently, outputs matched solo (§13). Wider workload coverage pending |
 | Decision lanes (`/v1/decide` priority) | yes | as `qwen4` | Reuse | `decide` | Answered beside two generations through the server (§16.10) |
-| FIFO with bypass | yes | as `qwen4` | Reuse | scheduler tests | Pending |
+| FIFO with bypass | yes | as `qwen4` | Reuse | scheduler tests | Shared scheduler, no Nano-specific test |
 | Preemption + Replay | yes (GDP replay records, §9.2) | bit-identical resume | Instantiate | `preemption` | Passed, plain and drafted, INT8 and BF16 (above). Decisions, images and load open |
 | Free-cache resume | yes | as `qwen4` | Instantiate | `resume_cold` (exact model) | Resume from the cached prompt prefix passed (above). Generated state is replayed. `resume_cold` open |
 | Prefill groups | yes | as `qwen4` | Instantiate | `prefill_group` | Built, every logit equal to the solo prompt's. Opt-in, short prompts waited longer (§16.10) |
@@ -11503,12 +11503,12 @@ Tests taken from bugs other engines found on related Ops:
 | KV storages ×8 | yes | all eight through `KVTile` | Instantiate (group 16, NoPE, index keys) | `kv-*` | BF16, INT8, FP8 and blocked FP8 exercised (§13). Remaining codecs pending |
 | `fp8-blocked` KV (the reference row) | yes (SQ3 settled, O14) | exact reference row | Build | KV oracle | Codec oracle and Engine checks passed (§13, `0a6a13825`, `aafe0c8da`). See R1-S8 for the remaining model gap |
 | `--kv-capacity`, elastic KV | yes | as Flash-Next | Instantiate | capacity test | Automatic and explicit shared pools tested (§6.1). Elastic growth built (§16.10) |
-| `--max-context` to 1,048,576 | yes | native 1M | Instantiate | `long` | Pending |
+| `--max-context` to 1,048,576 | yes | native 1M | Instantiate | `long` | Starts and replies at 1M, no long prompt run (§16.10) |
 | `--plan`, `--vram-headroom-mib`, `--vram-past-budget` | yes | plan matches startup | Instantiate plan inputs (playbook §4.3) | plan vs startup | Scoring plans matched KV and workspace (§5.1). Explicit and automatic generation pools tested (§13). Budget overrides not fully verified |
 | RAM plan, `--ram-free-mib`, `--ram-resize` | yes | as Flash-Next | Instantiate | RAM plan test | Pending |
 | Prefix cache: device/host/SSD tiers, persistence, taps, holds, next-turn | yes | as `qwen4`, keyed by effective execution identity (§13) | Reuse; StateImage geometry and identity key Build | `prefix_cache`, `fork_route`; A→A restore, A→B refusal, refresh/rebuild refusal, boundary resume, cold fallback | Host and SSD reuse and persistence exercised (§13). Device snapshots and holds still open |
 | `--host-context-mib`, `--ssd-context-*` | yes | as `qwen4` | Reuse | prefix tests | Host budget and SSD tests in §13. Further pressure tests pending |
-| `--cache-host-state`, `--device-snapshot-slots`, `--cache-tool-hold-secs` | Qwen3.5-only today | refused (the new Program follows Inkling 2's prefix cache, D2) | N/A | refusal | Pending |
+| `--cache-host-state`, `--device-snapshot-slots`, `--cache-tool-hold-secs` | Qwen3.5-only today | refused (the new Program follows Inkling 2's prefix cache, D2) | N/A | refusal | Snapshot slots refused. Tool hold built under `free-cache-resume` (§16.10) |
 | `--embedding-host` | always on for offloaded experts | – | Reuse | – | Pending |
 | EngineHost model shelf | yes, keyed by weight set | as other families | Instantiate | `engine_host` | Full and partial-tier handovers, scoring, generation, precision changes and release passed (§5.1). Concurrent starts and multimodal handovers open |
 
@@ -11519,7 +11519,7 @@ Tests taken from bugs other engines found on related Ops:
 | `--vision` images | yes | matches R1's tower outputs | Build tower | vision golden | Experimental image prefill through public route. R1 projector drift unresolved (§9.10) |
 | `--vision-offload auto/on/off` | yes | encode window lent by the expert cache | Reuse | `vision_lend` | Tower placement and expert-frame loans tested (§9.10). Numerical gate still open |
 | `--vision-max-merged`, media caches | yes | as Flash-Next | Reuse | `media_reask` | Pending |
-| Video input | the model is image-only | refused | N/A (architecture) | refusal | Pending |
+| Video input | the model is image-only | refused | N/A (architecture) | refusal | Refused in the frontend |
 
 ### 16.5 Numerical routes and precision options
 
@@ -11537,7 +11537,7 @@ Tests taken from bugs other engines found on related Ops:
 | `--fast-path` / `--no-fast-path` | yes | registry rows at hidden 3,072 | Instantiate | `fast_paths` CPU test | Explicit target screen and sampled MTP candidates (§§9.9, 12). Exclusions and automatic qualification still open |
 | `--logits-dtype` | yes | as other families | Instantiate | real test | FP32 and BF16 including exact head ties and drafted generation tested (§14.1) |
 | `--no-head-screens` | yes | as other families | Instantiate | `head_screen` | Disables the proposal copy. Verified planned bytes, confidence-cut bypass and sampled output IDs (§9.9). Target candidate open |
-| `--rope-yarn-factor` | NoPE | refused | N/A (architecture) | refusal | Pending |
+| `--rope-yarn-factor` | NoPE | refused | N/A (architecture) | refusal | Refused at startup |
 
 ### 16.6 Speculation
 
@@ -11569,9 +11569,9 @@ Tests taken from bugs other engines found on related Ops:
 | `reasoning_effort` mapping | yes | low/high/max; none and thinking off refused (SQ8, owner 2026-12-18) | Build | goldens | Built 2026-12-18 (encoder goldens; frontend test: each effort's ids at its mapped setting) |
 | Thinking budgets, `--thinking-budget-message`, answer room, end-in-thinking | yes | as other families | Build mapping | `thinking_budget` | Short budgets applied in Engine and CLI (§5.1, §15). Remaining controls pending |
 | Reasoning-loop guard, restore/preserve thinking, tool-loop guard | yes | as other families | Instantiate | real tests | Pending |
-| Assistant prefill/continuation, role lowering | yes | as other families | Build | frontend goldens | Pending |
+| Assistant prefill/continuation, role lowering | yes | as other families | Build | frontend goldens | Built, encoding goldens passed |
 | `--chat-template` override | the override is Jinja; the native encoder needs an equivalent path | override applied | Build | frontend goldens | Built (§16.10) |
-| `--claude-code-prompt` | yes | as other families | Instantiate | real test | Pending |
+| `--claude-code-prompt` | yes | as other families | Instantiate | real test | Shared serving code, no Nano-specific test |
 | `--causal-scoring`, `infernix-perplexity` | yes | teacher-forced scoring | Instantiate | `score` | All three weight sets through Engine, short served CLI sample and KL repeat passed (§5.1). Corpus quality pending |
 | `infernix-certify` | yes | certify config row | Instantiate | certify plan | Reference and paired prefill/decode arms, Tekken masks and mixed-arm checks in §14.4. Plan built. Eight-window seeded comparison missed mean KL, all four metrics and unscored rows reported there. Full certificate pending |
 | Sampling presets | card values | temperature 1, top_p 1, min_p 0.005 | Instantiate | full-support oracle and seeded MTP | Seeded sampled verification on D4 and served (§§12, 15). Exact weights pending |
@@ -11698,7 +11698,7 @@ Tests taken from bugs other engines found on related Ops:
 | `--lora` (PEFT, rank ≤ 128, every route, with drafting) | yes: projection epilogues take LoRA terms from the first version (playbook §5 item 6); not the router or routed experts | as other families | Build hooks | `lora` | Projection oracle, M1 scoring, synthetic K2 accepted and rejected drafts passed. See ae1ff5603 and 437825b26 above |
 | `--ablate` | yes: cut-inject on U before the wide write | as other families | Build | `ablate` | Op oracle (§9.4) and static controls on slice and full passed |
 | `--dynamic-ablation`, `tools/ablate` fitting, sidecar with gate | yes | as other families | Build port | `dynamic_ablation`; launcher Ablation page | Lane selection, gate probe, cached decisions and scoring passed (7a69af1a8). End-to-end fit and launcher checks pending |
-| `--loop-adapter` | none published | refused | N/A (input) | refusal | Pending |
+| `--loop-adapter` | none published | refused | N/A (input) | refusal | Refused at startup |
 
 ### 16.9 Launcher, docs, comparison
 
@@ -12110,7 +12110,7 @@ Tests taken from bugs other engines found on related Ops:
 
 | Feature | Applicability | Expected behaviour | Work | Check | Result |
 |---|---|---|---|---|---|
-| Family classification (geometry/residency), catalog | yes | listed and launchable | Instantiate | launcher tests | Pending |
+| Family classification (geometry/residency), catalog | yes | listed and launchable | Instantiate | launcher tests | Built, launcher tests passed |
 | Option rules and defaults, weight-set choice, native context | yes | three weight sets offered with VRAM differences | Instantiate | launcher tests | Launcher tests and option coverage passed, bundle rebuilt (§16.10) |
 | "Will it fit?", Ablation page, adapter matching, downloads | yes | as other families | Instantiate | launcher tests | Pending |
 | Model guide, CLI/serving rows, README, performance and quality pages, deploy `.bat`, card | yes | disclosure of the load-time conversion | Phase 7 | links, `git diff --check` | Pending |
@@ -12229,6 +12229,25 @@ Tests taken from bugs other engines found on related Ops:
     go to one pinned buffer queued before its only wait. Same work,
     decode +0.9 to +1.8 % plain and +0.2 to +1.3 % with MTP, 15 of 18
     paired repetitions faster.
+  - **One launch for a round's inputs.** `upload_pinned_group` sends up
+    to four small uploads as one kernel. Over 18 + 384 tokens decode
+    time fell by 0.1 to 1.1 % with one MTP draft (9 of 9 paired
+    repetitions faster) and moved by -0.7 to +0.1 % plain (7 of 9). The
+    plain runs' first token came up to 2.9 % later, under 1 ms.
+  - **Rejected: one-shard sparse graphs.** An 8,192-key bound for one
+    lane's plain and verification graphs, at a 32K context. With prompts
+    of 3,000 and 6,000 tokens total time moved by -1.2 to +1.5 %, and
+    the unchanged 14,000-token control by -0.6 to +0.7 %. The invisible
+    shards already end early. Removed.
+  - **Several requests with MTP (`mtp-rows`), not built.** One draft
+    against plain, served, INT8 KV, 512 + 256 tokens a request. Mean
+    request time -3.2 % at two requests, -3.6 % at four and +7.8 % at
+    eight. First tokens came 8 to 11 % later, and the last of four
+    requests finished 2 to 3 % later. A per-round choice could gain a
+    few percent at best, so `--spec auto` stays plain with several lanes.
+  - **Not tried: GDP row slabs.** Wide prompt scratch is now borrowed
+    from the expert cache for the prompt alone, so the 108 MiB they
+    would shrink costs no frames between prompts.
   - **1M context.** `--max-context 1048576` starts and replies. It holds
     5,278 frames against 7,287, so decode was about 6 % slower and a
     repeated 18-token prompt took 127 ms against 21. No long prompt was

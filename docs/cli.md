@@ -101,7 +101,7 @@ arithmetic as the GPU. The engine measures CPU throughput and PCIe
 bandwidth to split the work and can reuse CPU rates saved beside
 the expert state in `<expert state>.cpu-rates`. State off also disables
 rate persistence. Scoring, lossless and reference runs stay on the GPU.
-Adapters remain unavailable.
+[LoRA adapters](lora.md) and [ablation sidecars](ablate.md) apply at runtime.
 
 For experimental image input, include the Pixtral component at conversion
 and start generation with `--vision`. Each image uses 28×28-pixel cells
@@ -153,9 +153,19 @@ the first greedy proposal with softmax probability below P. A first
 proposal below P gives one ordinary target step. Each probability
 check waits for the device, even with target graphs. The default
 of zero keeps proposal and verification together in one graph.
-Multiple active rows use the batch width without this cut.
-Grammar masks and forced-token constraints use plain steps across
-the current batch. The Nano preset samples at temperature 1 over all
+Multiple active rows run without this cut, each with its own draft
+depth. Grammar rows draft too. Forced-token constraints use plain
+steps.
+
+`--spec auto` also copies up to seven tokens a round from the request's
+own text in the one-draft profile above. Decode was 50-88 % faster on
+two prompts that reprint a file and between 1.7 % slower and 2.7 %
+faster on five others. `--ngram-draft-tokens 0` turns copies off, and
+1-7 turns them on elsewhere. The tokens stay plain decoding's.
+`--ngram-tree-nodes` and `--draft-tree-nodes` verify trees of copies
+or MTP drafts. Neither beat the default in the same measurements.
+
+The Nano preset samples at temperature 1 over all
 tokens with min-p 0.005 and top-p 1. With `--top-k 0`, min-p and
 top-p filter the whole vocabulary during ordinary and MTP draws.
 This corrects an earlier top-20 cap and can change seeded outputs.
