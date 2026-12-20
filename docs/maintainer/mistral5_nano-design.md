@@ -6837,6 +6837,50 @@ the code before it the cases fail (an unregistered profile).
     there sends a greedy row's call to the full head. With one lane
     the route stays request-invariant.
 
+- **Built (2026-12-20, Claude)** — A prompt call copies each bank's
+  likeliest missing records two banks ahead, with the copy engine,
+  through Flash-Next's `runtime::expert_offload::ExpertStream`
+  (`Program::copy_ahead`). Nano had staged every miss after its router
+  ran. The omission was not a decision. Full pinned bank only.
+  - Bound, 16K trace. 7,226 misses, 24 GB. Staging ran at 22.6 GB/s on
+    a 27.7 GB/s link, idle 778 of 1848 ms.
+  - The ring is lent for the call. The expert cache's LFRU score picks
+    the records (`ExpertResidency::score`). The rest is staged as
+    before. Results do not depend on the choice. Chunks 1024 to 4096
+    give equal logits, prefix cache and images pass.
+  - Slots a bank by call width, 64 from 1536, 96 from 2048, 160 from
+    4096, 384 from 16384, none below. The ring shrinks to the room left.
+  - Change against no copies, one trial build, K3, 127 generated tokens,
+    two processes a side in both orders, three repeats, same tokens.
+
+    | Prompt | Slots | TTFT | Total |
+    | --- | --- | --- | --- |
+    | 1024 | 96 | +2.7/+2.3% | +.3/+.8% |
+    | 1024 | 160 | +14/+15% | +5.5/+6.3% |
+    | 1536 | 64 | −4.1/−4.3% | −3.6/−3.2% |
+    | 1536 | 96 | −4.7/−4.6% | −2.6/−1.6% |
+    | 2048 | 96 | −9.0/−9.1% | −5.5/−5.6% |
+    | 2048 | 256 | +16/+14% | +11/+10% |
+    | 4096 | 96 | −11/−12% | −6.9/−6.7% |
+    | 4096 | 160 | −17/−18% | −9.1/−8.8% |
+    | 4096 | 256 | −3.5/−3.7% | −.4/−.6% |
+    | 8192 | 160 | −18/−17% | −9.0/−8.8% |
+    | 8192 | 256 | −19/−19% | −8.5/−8.7% |
+    | 16384 | 160 | −9.7/−9.8% | −6.9/−7.4% |
+    | 16384 | 256 | −15/−15% | −11/−12% |
+
+    At 3072, 160 slots were 3.0/3.6% slower in total than 96. At 16384,
+    384 were 2.6/2.6% faster than 256. 64K tokens (the 16K prompt four
+    times, two repeats, 256 slots) 8.92 → 7.63 s TTFT, total −14/−14%.
+  - Final build against the trial build with no copies, two processes a
+    side. 4096, TTFT 932/931 → 775/771 ms, total −8.5/−8.8%, with one
+    repeat in three slower on either pair. 16384, TTFT 2045/2050 →
+    1684/1664 ms, total −13/−14%, every repeat faster.
+  - Cost. The ring displaces cached experts, so decode after the prompt
+    is slower, −1.9/−1.8% at 4096, −3.3/−2.7% at 8192 and −5.5/−4.9% at
+    16384 with the final slots. Single repeats lost up to 8% with 160
+    slots and 13% with 256. The totals include it.
+
 ## 10. Census (provisional, decode T = 1 unless noted) and per-op targets
 
 Floors are L1's model at the default 8-bit load. Targets are the better of the floor and the nearest kernel's measured

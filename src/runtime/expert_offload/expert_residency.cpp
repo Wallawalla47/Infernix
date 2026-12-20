@@ -692,6 +692,11 @@ void ExpertResidency::sync_queue_pins() {
     }
 }
 
+double ExpertResidency::score(std::uint32_t layer, std::uint32_t expert) const {
+    const std::uint32_t key = layer * experts_ + expert;
+    return pool_of(key).controller->policy().score(key);
+}
+
 const std::int32_t* ExpertResidency::table(std::uint32_t layer) const noexcept {
     return static_cast<const std::int32_t*>(table_device_.p) + static_cast<std::size_t>(layer) * experts_;
 }

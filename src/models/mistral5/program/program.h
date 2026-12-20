@@ -315,6 +315,13 @@ private:
         void start();
         bool drain() const noexcept;
     } stage_;
+    // Wide prompt calls copy each layer's likely misses two layers
+    // early. likely_ marks them for the call.
+    std::unique_ptr<runtime::expert_offload::ExpertStream> ahead_;
+    std::vector<std::uint8_t> likely_;
+    void start_ahead();
+    [[nodiscard]] std::size_t ahead_bytes(int columns, std::size_t room) const;
+    void copy_ahead(DeviceSpan ring);
     std::uint64_t graph_allowance_ = 0, graph_bytes_ = 0;
     std::vector<DecodeGraphExecutable> graphs_;
 };

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "models/mistral5/load/trunk.h"
+#include "runtime/expert_offload/expert_stream.h"
 
 #include <span>
 
@@ -49,6 +50,9 @@ struct TrunkCall {
     bool stock = false; // scoring on a dynamically gated engine
     const std::uint8_t* cut_switch = nullptr;
     DeviceFault fault;
+    // A wide prompt call's records copied ahead of their layers. Null
+    // or inactive, every miss is staged.
+    runtime::expert_offload::ExpertStream* ahead = nullptr;
 };
 
 [[nodiscard]] TrunkWorkspace trunk_workspace_bytes(const TextTrunk& trunk, int max_columns, int max_context,

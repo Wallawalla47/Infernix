@@ -312,6 +312,8 @@ public:
                records_host_.size();
     }
     [[nodiscard]] const std::int32_t* table(std::uint32_t layer) const noexcept;
+    // The promotion policy's score of an expert (LfruPolicy::score), comparable within its layer.
+    [[nodiscard]] double score(std::uint32_t layer, std::uint32_t expert) const;
     // The host copy of every layer's table (I32 [layers][experts]), equal to the device tables
     // once before_round has uploaded them.
     [[nodiscard]] const std::int32_t* host_table() const noexcept {

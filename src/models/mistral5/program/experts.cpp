@@ -25,6 +25,71 @@ void Program::Stage::start() {
     for (auto& event : events) { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
 }
 
+void Program::start_ahead() {
+    if (model_.lossless) { return; }
+    const auto shape = expert_layout(static_cast<std::uint32_t>(sources_.size()), false);
+    std::vector<const std::uint8_t*> banks;
+    for (const auto& layer : model_.layers) {
+        if (layer.bank) { banks.push_back(reinterpret_cast<const std::uint8_t*>(layer.bank->records)); }
+    }
+    const auto stride = ops::offloaded_moe::mxfp4_record_bytes(ops::offloaded_moe::kMistral5Shape);
+    likely_.assign(static_cast<std::size_t>(shape.layers) * shape.experts, 0);
+    ahead_ = std::make_unique<runtime::expert_offload::ExpertStream>(
+        shape.layers, shape.experts, stride,
+        [this, banks, stride, experts = shape.experts](std::uint32_t l, std::uint32_t e) {
+            return likely_[static_cast<std::size_t>(l) * experts + e] ? banks[l] + e * stride : nullptr;
+        },
+        true);
+}
+
+// Records copied ahead for each layer of a prompt call. A narrow call
+// routes too few experts to guess them, and the ring's frames come
+// out of the cache. Measured on one RTX 5090 at x8 (design §16.9).
+static std::uint32_t ahead_slots(int columns) {
+    if (columns >= 16384) { return 384; }
+    if (columns >= 4096) { return 160; }
+    if (columns >= 2048) { return 96; }
+    if (columns >= 1536) { return 64; }
+    return 0;
+}
+
+// The ring for a call of `columns`, at most `room` bytes. The last 256
+// align its start inside a lease.
+std::size_t Program::ahead_bytes(int columns, std::size_t room) const {
+    const std::size_t wanted = ahead_ ? ahead_slots(columns) : 0;
+    const std::size_t fixed = (likely_.size() * sizeof(std::int32_t) + 255) / 256 * 256 + 256;
+    if (!wanted || room <= fixed) { return 0; }
+    const auto pair = 2 * ops::offloaded_moe::mxfp4_record_bytes(ops::offloaded_moe::kMistral5Shape);
+    const auto slots = std::min<std::size_t>(wanted, (room - fixed) / pair);
+    return slots >= 32 ? fixed + slots * pair : 0;
+}
+
+// Marks each layer's best-ranked missing experts and starts their
+// copies. The residency table is already the call's.
+void Program::copy_ahead(DeviceSpan ring) {
+    const std::size_t slots = ahead_->slots_in(ring.bytes) / 2;
+    const auto layers = static_cast<std::uint32_t>(sources_.size());
+    const auto experts = static_cast<std::uint32_t>(likely_.size() / layers);
+    const auto* frames = cache_->host_table();
+    std::fill(likely_.begin(), likely_.end(), std::uint8_t{0});
+    std::vector<std::pair<double, std::uint32_t>> missing;
+    for (std::uint32_t l = 0; l < layers; ++l) {
+        missing.clear();
+        for (std::uint32_t e = 0; e < experts; ++e) {
+            if (frames[l * experts + e] < 0) { missing.emplace_back(cache_->score(l, e), e); }
+        }
+        if (missing.size() > slots) {
+            std::nth_element(missing.begin(), missing.begin() + static_cast<std::ptrdiff_t>(slots), missing.end(),
+                             [](const auto& a, const auto& b) {
+                                 return a.first > b.first || (a.first == b.first && a.second < b.second);
+                             });
+            missing.resize(slots);
+        }
+        for (const auto& [score, e] : missing) { likely_[l * experts + e] = 1; }
+    }
+    ahead_->begin(ring, frames, device_.stream);
+}
+
 void Program::start_cache(std::uint32_t frames, VramBudgetSource& vram, runtime::expert_offload::GrowthLimit limit) {
     if ((!model_.expert_store && (!frames || !plan_.generation)) || sources_.empty() || cache_) {
         throw std::logic_error("invalid Mistral 5 frame cache start");
@@ -130,6 +195,7 @@ void Program::start_expert_history(const EngineOptions& o, std::string identity,
                          o.kv_cache == KvCacheStorage::Int8Group64;
     if (cpu_ && !tier && (plan_.chunk >= 512 || (profile && plan_.drafts <= 1))) {
         stage_.start();
+        if (plan_.chunk >= 512) { start_ahead(); }
         stage_.fork = profile && plan_.drafts <= 1;
         // All four widths of a K3 graph use the same expert arena.
         // Extra staging is a scoped slice only on calls exceeding

@@ -21,7 +21,8 @@ constexpr auto kPolicy = ops::LinearPolicy::A16ColumnInvariant;
 template <class Arena>
 void routed_branch(const LayerParameters& layer, const std::uint16_t* table, const ops::MoeExpertSource* residency,
                    int n, const Tensor& shortcut, Tensor& routed, Arena& work, cudaStream_t stream,
-                   PromptExperts prompt, bool prompt_mma, std::int32_t* route_log = nullptr) {
+                   PromptExperts prompt, bool prompt_mma, std::int32_t* route_log = nullptr,
+                   runtime::expert_offload::ExpertStream* ahead = nullptr, std::uint32_t index = 0) {
     constexpr bool run = std::is_same_v<Arena, WorkspaceArena>;
     auto p = *layer.latent;
     p.policy = prompt_mma ? ops::LinearPolicy::A16Only : kPolicy;
@@ -59,7 +60,15 @@ void routed_branch(const LayerParameters& layer, const std::uint16_t* table, con
             if (p.lossless && layer.mxfp8_experts) { source.lossless_design = moe::LosslessExpertDesign::kMxfp8; }
             source.ggml = {.gate_up_format = bank.gate_up_format, .down_format = bank.down_format,
                            .record_bytes = bank.record_bytes, .relu2 = table};
+            const bool copied = ahead && ahead->active();
+            if (copied) {
+                source.prefetched = ahead->slots(index);
+                source.prefetch_base = ahead->base();
+                source.prefetch_stride = ahead->pitch();
+                ahead->before_experts(index, stream);
+            }
             ops::moe_experts(input, batch, source, kTop, jobs, scratch.data, results, stream);
+            if (copied) { ahead->after_experts(index, stream); }
         }
     }
     if constexpr (run) {
@@ -108,7 +117,8 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
                 experts->ready.wait(experts->stream);
                 auto* log = call.route_log ? call.route_log + bank * call.route_stride : nullptr;
                 routed_branch(layer, trunk.expert_activation, &call.residency[bank], n, shortcut, routed,
-                              expert_work, experts->stream, call.prompt_experts, prompt_mma, log);
+                              expert_work, experts->stream, call.prompt_experts, prompt_mma, log, call.ahead,
+                              static_cast<std::uint32_t>(bank));
                 ++bank;
                 experts->done.record(experts->stream);
             } else {

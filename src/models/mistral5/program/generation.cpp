@@ -222,6 +222,7 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
                 : plan_.staging_slots;
         }
         call.route_log = cache_->route_log();
+        call.ahead = decode ? nullptr : ahead_.get();
         call.route_stride = cache_->route_stride();
     }
     call.sparse = sparse;
@@ -369,7 +370,16 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
         }
         ~Arenas() { leave(); }
     } arenas{main_, expert_, lent_rows_, {}, {}};
-    DeviceSpan staged;
+    DeviceSpan staged, ring;
+    // Ends the copies before the ring goes back, on every path.
+    struct AheadSpan {
+        runtime::expert_offload::ExpertStream* stream;
+        cudaStream_t compute;
+        void end() noexcept {
+            if (stream && stream->active()) { stream->end(compute); }
+        }
+        ~AheadSpan() { end(); }
+    } ahead{ahead_.get(), stream};
     const bool wide = !decode && n > plan_.resident_columns;
     if (!decode && cache_ && (wide || (stage_.transfer && n >= 512))) {
         const auto available = cache_->lendable_bytes();
@@ -393,11 +403,19 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
                 break;
             }
         }
-        if (staging + scratch) {
-            const std::array writers{device_.transfer_stream, stage_.transfer ? stage_.transfer : device_.transfer_stream};
-            hold = Cache::LeaseHold(*cache_, cache_->lend(staging + scratch, stream, writers), stream);
+        const auto used = staging + scratch;
+        const auto copied = ahead_bytes(n, available > used ? available - used : 0);
+        if (staging + scratch + copied) {
+            const std::array writers{device_.transfer_stream, stage_.transfer ? stage_.transfer : device_.transfer_stream,
+                                     ahead_ ? ahead_->stream() : device_.transfer_stream};
+            hold = Cache::LeaseHold(*cache_, cache_->lend(staging + scratch + copied, stream, writers), stream);
             auto* base = static_cast<std::byte*>(hold.get().memory.data);
             if (staging) { staged = {base, staging}; }
+            if (copied) {
+                auto at = reinterpret_cast<std::uintptr_t>(base + staging + scratch);
+                const auto aligned = (at + 255) / 256 * 256;
+                ring = {reinterpret_cast<void*>(aligned), copied - (aligned - at)};
+            }
             if (wide) {
                 auto at = reinterpret_cast<std::uintptr_t>(base + staging);
                 at = (at + 255) / 256 * 256;
@@ -409,6 +427,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
         }
     }
     if (cache_) { cache_->before_round(stream, !model_.lossless && decode); }
+    if (ring.data) { copy_ahead(ring); }
     if (decode && !graphs_.empty()) {
         if (batch == 1 && !verify) {
             // The eager single-row position view moves along the
@@ -427,11 +446,13 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
             forward_body(sparse, recurrent, decode, head, cache_ ? static_cast<int>(cache_->reserved_per_layer()) : 0,
                          embedded, staged, probe, prompt_math);
         } catch (...) {
+            ahead.end();
             if (hold.get().valid()) {
                 // A partial launch can fail before the expert merge
                 // joins both streams. The lease destructor may issue
                 // new loads, so retire every writer first.
                 (void)stage_.drain();
+                if (ahead_) { (void)cudaStreamSynchronize(ahead_->stream()); }
                 (void)cudaStreamSynchronize(device_.transfer_stream);
                 (void)cudaStreamSynchronize(stream);
             }
@@ -445,6 +466,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     // All expert branches and the draft history have joined compute. The
     // route log and actual landings are separate from staged records.
     arenas.leave();
+    ahead.end();
     if (hold.get().valid()) { hold.give_back(); }
     if (cache_) {
         // The compute stream has joined the expert stream at every merge.
