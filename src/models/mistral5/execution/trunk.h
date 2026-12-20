@@ -37,6 +37,7 @@ struct TrunkCall {
     Tensor source_slots, destination_slots;
     PromptExperts prompt_experts = PromptExperts::A16;
     bool bf16_prompt_mma = false;
+    bool q8_dual_int8 = false; // with `prompt`
     bool prompt = false; // prompt or scoring, not generated tokens
     const GdnReplayRecords* records = nullptr; // verification, source slots only
     // Optional BF16 [3072,layers] next-mixer features (last: final
@@ -58,7 +59,7 @@ struct TrunkCall {
 [[nodiscard]] TrunkWorkspace trunk_workspace_bytes(const TextTrunk& trunk, int max_columns, int max_context,
                                                     KvCacheStorage storage,
                                                     PromptExperts prompt_experts = PromptExperts::A16,
-                                                    bool bf16_prompt_mma = false);
+                                                    bool bf16_prompt_mma = false, bool q8_dual_int8 = false);
 
 void vocabulary_logits(const TextTrunk& trunk, const Tensor& hidden, Tensor& logits,
                        WorkspaceArena& work, cudaStream_t stream);

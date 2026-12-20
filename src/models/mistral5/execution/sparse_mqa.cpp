@@ -41,7 +41,7 @@ void mixer(const SparseMqaOperands& p, int n, int context, KvCacheStorage storag
     if (separate) { require_matrix(p.index_weights, 4, 3072); }
     const auto project = [&](const Tensor& input, const Weight& w, Tensor& result, LoraGroup LoraLayer::* site) {
         project_columns(input, w, result, n, call_policy(w, p.policy, p.prompt), p.lossless, work, stream,
-                        p.mxfp8_inputs);
+                        p.mxfp8_inputs, p.routes);
         adapt_projection(p.lora, site, input, result, n, p.lossless, work, stream);
     };
     auto frame = work.scope();

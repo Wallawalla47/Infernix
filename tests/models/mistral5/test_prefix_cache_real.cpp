@@ -58,7 +58,7 @@ void select_prompt_paths(EngineOptions& o) {
     if (!std::getenv("INFERNIX_TEST_MISTRAL5_FAST")) { return; }
     o.fast_paths = true;
     o.mistral5_weights = Mistral5Weights::Served;
-    o.fast_path_candidates = {FastPath::Bf16PromptMma, FastPath::Mxfp4Bf16Prompt};
+    o.fast_path_candidates = {FastPath::Bf16PromptMma, FastPath::Mxfp4Bf16Prompt, FastPath::Q8DualInt8};
 }
 
 void exercise(const char* file, bool mtp) {

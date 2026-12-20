@@ -60,7 +60,7 @@ void select_prompt_paths(EngineOptions& options) {
     if (!std::getenv("INFERNIX_TEST_MISTRAL5_FAST")) { return; }
     options.fast_paths = true;
     options.mistral5_weights = Mistral5Weights::Served;
-    options.fast_path_candidates = {FastPath::Bf16PromptMma, FastPath::Mxfp4Bf16Prompt};
+    options.fast_path_candidates = {FastPath::Bf16PromptMma, FastPath::Mxfp4Bf16Prompt, FastPath::Q8DualInt8};
 }
 
 void wide_test(const char* path, const char* corpus, bool draft, Mistral5Weights weights) {
@@ -397,10 +397,10 @@ void test(const char* path, const char* corpus) {
             }
             if (load.fast_paths != expected) { throw std::runtime_error("default prompt path selection"); }
         };
-        selected({}, {"mxfp4-bf16-prompt", "bf16-prompt-mma"});
-        selected({FastPath::Mxfp4Bf16Prompt}, {"bf16-prompt-mma"});
-        selected({FastPath::ScreenedLmHead}, {"mxfp4-bf16-prompt", "bf16-prompt-mma"});
-        selected({FastPath::Mxfp4Bf16Prompt, FastPath::Bf16PromptMma}, {});
+        selected({}, {"mxfp4-bf16-prompt", "bf16-prompt-mma", "q8-dual-int8"});
+        selected({FastPath::Mxfp4Bf16Prompt}, {"bf16-prompt-mma", "q8-dual-int8"});
+        selected({FastPath::ScreenedLmHead, FastPath::Q8DualInt8}, {"mxfp4-bf16-prompt", "bf16-prompt-mma"});
+        selected({FastPath::Mxfp4Bf16Prompt, FastPath::Bf16PromptMma, FastPath::Q8DualInt8}, {});
         for (int i = 0; i < 4; ++i) {
             auto bad = chosen;
             bad.fast_path_exclusions = {FastPath::Bf16PromptMma};

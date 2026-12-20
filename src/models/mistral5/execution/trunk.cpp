@@ -106,6 +106,7 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
     // width share one reduction order. Decode and verification have
     // their own.
     const bool prompt_mma = call.bf16_prompt_mma;
+    const auto q8_routes = call.prompt && call.q8_dual_int8 ? ops::LinearRoutes::Q8DualInt8 : ops::LinearRoutes::Exact;
     for (std::size_t i = 0; i < trunk.layers.size(); ++i) {
         const auto& layer = trunk.layers[i];
         auto block = work.scope();
@@ -147,6 +148,7 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
             auto p = std::get<SparseMqaOperands>(layer.mixer);
             p.policy = kPolicy;
             p.prompt = call.prompt;
+            p.routes = q8_routes;
             if constexpr (run) {
                 sparse_mqa(p, x, call.attention[attention++], call.sparse, update, work, stream);
             } else {
@@ -158,6 +160,7 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
         if (branch) {
             branch->policy = kPolicy;
             branch->prompt = call.prompt;
+            branch->routes = q8_routes;
         }
         const auto* ffn = branch ? &*branch : nullptr;
         if constexpr (run) {
@@ -231,11 +234,12 @@ void vocabulary_logits(const TextTrunk& trunk, const Tensor& hidden, Tensor& log
 
 TrunkWorkspace trunk_workspace_bytes(const TextTrunk& trunk, int max_columns, int max_context, KvCacheStorage storage,
                                      PromptExperts prompt_experts,
-                                     bool bf16_prompt_mma) {
+                                     bool bf16_prompt_mma, bool q8_dual_int8) {
     WorkspaceLayoutBuilder plan, experts;
     Tensor hidden;
     TrunkCall call;
     call.bf16_prompt_mma = bf16_prompt_mma;
+    call.prompt = call.q8_dual_int8 = q8_dual_int8;
     call.prompt_experts = prompt_experts;
     forward(trunk, max_columns, max_context, storage, {}, call, hidden, plan, experts, {}, nullptr);
     if (trunk.lossless) {

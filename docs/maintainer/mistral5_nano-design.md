@@ -6881,6 +6881,39 @@ the code before it the cases fail (an unregistered profile).
     16384 with the final slots. Single repeats lost up to 8% with 160
     slots and 13% with 256. The totals include it.
 
+- **Built (2026-12-20, Claude)** — `q8-dual-int8` joins the default
+  prompt paths. Nano's wide Q8 matrices (QKV, attention output, FFN
+  up and down) run on the TMA-fed int8 kernels Qwen4-35B-A3B uses,
+  in prompts and scoring only. Each activation is two int8 limbs per
+  32 values. No new kernel. Narrower matrices keep their tiles.
+  `TrunkCall::q8_dual_int8`, `ops::LinearRoutes::Q8DualInt8`.
+  - Quality, claim `d7a48f3a4`'s criteria, 28,626 positions, change
+    from no prompt path at all. The other two rows are the paths
+    before this one.
+
+    | Reference, paths | Flips (limit +.15) | Clipped KL (+2%) | KL, 7 windows (+3%) |
+    | --- | --- | --- | --- |
+    | §14.4's, two | +.06 | +.3% | +1.6% |
+    | §14.4's, three | +.08 | −.5% | −.4% |
+    | exact model, two | +.19 | +.2% | +3.5% |
+    | exact model, three | +.12 | −2.6% | −3.8% |
+
+    With the third path all limits hold against both references.
+    Against two paths, p99.9 KL moved 8.52 → 9.04 on §14.4's and
+    5.95 → 5.39 on the exact model, and mean KL over all eight windows
+    rose 2.4% and .7%, all of it in window 24.
+  - Speed, prompt alone with 4 generated tokens, two processes a side
+    in both orders, three repeats, equal expert misses. 16384 tokens
+    1764–1863 → 1708–1804 ms, −3 to −4%, every repeat faster. 4096
+    tokens −1.6 to +.5%, level. 1024 tokens −1.2
+    to −.1% and a 39-token chat −.3 to +.1%, level.
+  - With 127 generated tokens after it the totals moved −20 to +30%
+    because the sampled continuations differ, so they do not rate
+    the kernel.
+  - Chunks 1024, 2048 and 4096 give equal logits. Prefix,
+    chain and LoRA tests passed. The CPU assist test still has to run
+    with the new default.
+
 ## 10. Census (provisional, decode T = 1 unless noted) and per-op targets
 
 Floors are L1's model at the default 8-bit load. Targets are the better of the floor and the nearest kernel's measured

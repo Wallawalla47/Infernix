@@ -407,7 +407,7 @@ void concurrent_chain(EngineOptions options, KvCacheStorage storage, unsigned de
 // The paths the default route selects beside a trial's candidate.
 std::vector<std::string> with_prompt_paths(Mistral5Weights weights, std::vector<std::string> candidates = {}) {
     if (weights == Mistral5Weights::Served) {
-        candidates.insert(candidates.begin(), {"mxfp4-bf16-prompt", "bf16-prompt-mma"});
+        candidates.insert(candidates.begin(), {"mxfp4-bf16-prompt", "bf16-prompt-mma", "q8-dual-int8"});
     }
     return candidates;
 }

@@ -202,6 +202,7 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
     call.prompt = prompt_math;
     if (prompt_math) { call.prompt_experts = plan_.prompt_experts; }
     call.bf16_prompt_mma = plan_.bf16_prompt_mma && prompt_math;
+    call.q8_dual_int8 = plan_.q8_dual_int8;
     auto expert_call = expert_.scope();
     if (cache_) {
         if (verify && stage_.verify_bytes && n * 10 > plan_.staging_slots) {
@@ -386,7 +387,8 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
         const auto pitch = cache_->lend_pitch();
         TrunkWorkspace need{};
         if (wide) {
-            need = prompt_workspace_bytes(model_, n, plan_.context, plan_.state.spec.storage, plan_.prompt_experts);
+            need = prompt_workspace_bytes(model_, n, plan_.context, plan_.state.spec.storage, plan_.prompt_experts,
+                                          plan_.q8_dual_int8);
         }
         const auto scratch = wide ? prompt_loan_bytes(need) + prompt_rows_bytes(n) : 0;
         std::size_t staging = 0;

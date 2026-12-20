@@ -30,8 +30,8 @@ void download(void* dest, const void* src, std::size_t words, cudaStream_t strea
 } // namespace
 
 TrunkWorkspace prompt_workspace_bytes(const TextTrunk& trunk, int columns, int context, KvCacheStorage storage,
-                                      PromptExperts prompt) {
-    auto bytes = trunk_workspace_bytes(trunk, columns, context, storage, prompt);
+                                      PromptExperts prompt, bool q8_dual_int8) {
+    auto bytes = trunk_workspace_bytes(trunk, columns, context, storage, prompt, false, q8_dual_int8);
     if (trunk.draft) { bytes.main = std::max(bytes.main, mtp_history_workspace_bytes(trunk.draft->stem, columns)); }
     return bytes;
 }
@@ -75,6 +75,7 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
                           : fast(FastPath::Mxfp4Bf16Prompt) ? PromptExperts::Bf16
                                                             : PromptExperts::A16;
     plan.bf16_prompt_mma = fast(FastPath::Bf16PromptMma);
+    plan.q8_dual_int8 = fast(FastPath::Q8DualInt8);
     const auto record = ops::offloaded_moe::mxfp4_record_bytes(ops::offloaded_moe::kMistral5Shape);
     plan.resident_columns = columns;
     if (loans.prompt) {
@@ -82,10 +83,11 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
     }
     const int resident = plan.resident_columns;
     auto scratch = trunk_workspace_bytes(trunk, resident, plan.context, options.kv_cache, plan.prompt_experts,
-                                         plan.bf16_prompt_mma);
+                                         plan.bf16_prompt_mma, plan.q8_dual_int8);
     if (resident < columns) {
         plan.prompt_required = prompt_loan_bytes(prompt_workspace_bytes(trunk, plan.chunk, plan.context,
-                                                                         options.kv_cache, plan.prompt_experts)) +
+                                                                         options.kv_cache, plan.prompt_experts,
+                                                                         plan.q8_dual_int8)) +
                                prompt_rows_bytes(plan.chunk) + kPromptStagingSlots * record;
         if (plan.lanes == 1 && plan.drafts == 3) {
             // The verification of a K3 round stages its records beside
@@ -378,6 +380,7 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
             call.stock = plan_.dynamic_ablation;
             call.prompt_experts = plan_.prompt_experts;
             call.bf16_prompt_mma = plan_.bf16_prompt_mma;
+            call.q8_dual_int8 = plan_.q8_dual_int8;
             call.prompt = true;
             call.sparse = {.batch = {.block_tables = pages, .table_rows = table_row, .positions = pos,
                                       .batch = 1, .width = width, .context_bound = start + width},

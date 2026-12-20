@@ -145,7 +145,7 @@ void run(const char* file, const fs::path& dir) {
     gpu_only.a8_activations = true;
     reject(gpu_only);
     // Row 0 is compared with the reproducible route's prompt.
-    tail.fast_path_exclusions = {FastPath::Mxfp4Bf16Prompt, FastPath::Bf16PromptMma};
+    tail.fast_path_exclusions = {FastPath::Mxfp4Bf16Prompt, FastPath::Bf16PromptMma, FastPath::Q8DualInt8};
     for (bool graphs : {false, true}) {
         tail.use_cuda_graph = graphs;
         Engine engine(tail);

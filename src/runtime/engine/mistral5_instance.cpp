@@ -28,9 +28,9 @@ bool candidate(const EngineOptions& options, FastPath path) {
     return std::find(paths.begin(), paths.end(), path) != paths.end();
 }
 
-constexpr FastPath kPromptPaths[] = {FastPath::Mxfp4Bf16Prompt, FastPath::Bf16PromptMma};
+constexpr FastPath kPromptPaths[] = {FastPath::Mxfp4Bf16Prompt, FastPath::Bf16PromptMma, FastPath::Q8DualInt8};
 
-// The configuration both prompt paths are qualified for (design §16.9).
+// The configuration the prompt paths are qualified for (design §16.9).
 bool prompt_paths_registered(const EngineOptions& o) {
     return o.fast_paths && !o.lossless && o.mistral5_weights == Mistral5Weights::Served &&
            o.kv_cache == KvCacheStorage::Int8Group64 && !o.a8_activations && !o.expert_a4_activations &&
@@ -179,16 +179,20 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     const bool target_screen = candidate(o, FastPath::ScreenedLmHead);
     const bool sampled = candidate(o, FastPath::SampledMtpDrafts);
     const bool prompt_mma = candidate(o, FastPath::Bf16PromptMma);
+    const bool prompt_q8 = candidate(o, FastPath::Q8DualInt8);
     const bool prompt_experts = candidate(o, FastPath::Mxfp4Bf16Prompt);
     if (o.fast_path_candidates.size() != std::size_t(target_screen) + std::size_t(sampled) + std::size_t(prompt_mma) +
-                                             std::size_t(prompt_experts) ||
+                                             std::size_t(prompt_experts) + std::size_t(prompt_q8) ||
         ((target_screen || sampled) && scoring) ||
         (!o.fast_path_candidates.empty() && (!o.fast_paths || o.lossless))) {
         throw std::invalid_argument("Mistral 5 requires distinct native candidates with fast paths enabled. "
-                                    "Only bf16-prompt-mma and mxfp4-bf16-prompt support scoring");
+                                    "Only bf16-prompt-mma, mxfp4-bf16-prompt and q8-dual-int8 support scoring");
     }
     if (prompt_experts && (o.a8_activations || o.expert_a4_activations || o.expert_a16_activations)) {
         throw std::invalid_argument("Mistral 5 mxfp4-bf16-prompt excludes the activation overrides");
+    }
+    if (prompt_q8 && (o.mistral5_weights != Mistral5Weights::Served || o.a8_activations)) {
+        throw std::invalid_argument("Mistral 5 q8-dual-int8 requires served weights and 16-bit activations");
     }
     if (prompt_mma && o.mistral5_weights != Mistral5Weights::Served) {
         throw std::invalid_argument("Mistral 5 bf16-prompt-mma requires served weights");
@@ -323,7 +327,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     }
     if (scoring) { o.enable_vision = false; }
     if (!mtp) { o.speculative = {}; }
-    o.fast_paths = target_screen || sampled || prompt_mma || prompt_experts || o.a8_activations ||
+    o.fast_paths = target_screen || sampled || prompt_mma || prompt_experts || prompt_q8 || o.a8_activations ||
                    o.expert_a4_activations || o.expert_tail_skip != 0 || target_screen_registered(o);
     o.embedding_host = true;
     if (scoring || o.lossless) { o.use_cuda_graph = false; }
@@ -726,6 +730,15 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         summary.prefill_signature += "-bf16-prompt-mma";
         publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
                            "Mistral 5 BF16 tensor-core prompt projections (GDP and latent experts)");
+    }
+    if (!o.lossless && o.mistral5_weights == Mistral5Weights::Served && !o.a8_activations) {
+        summary.fast_paths_applicable.emplace_back("q8-dual-int8");
+    }
+    if (candidate(o, FastPath::Q8DualInt8)) {
+        summary.fast_paths.emplace_back("q8-dual-int8");
+        summary.prefill_signature += "-q8-dual-int8";
+        publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
+                           "Mistral 5 Q8 prompt projections on two int8 limbs");
     }
     if (plan.draft && !o.speculative.draft_min_p) {
         summary.fast_paths_applicable.emplace_back("sampled-mtp-drafts");

@@ -12,6 +12,7 @@ struct FfnOperands {
     bool lossless = false;
     bool mxfp8_inputs = false;
     bool prompt = false; // set by the call, not the load
+    ops::LinearRoutes routes = ops::LinearRoutes::Exact; // prompt calls' Q8 route, set by the call
     const LoraLayer* lora = nullptr;
 };
 

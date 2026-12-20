@@ -53,7 +53,7 @@ void pressure(const char* file, const char* label, KvCacheStorage kv, int drafts
     o.expert_state_off = true;
     o.context_cache.enabled = cache;
     if (std::getenv("INFERNIX_TEST_MISTRAL5_FAST")) {
-        o.fast_path_candidates = {FastPath::Bf16PromptMma, FastPath::Mxfp4Bf16Prompt};
+        o.fast_path_candidates = {FastPath::Bf16PromptMma, FastPath::Mxfp4Bf16Prompt, FastPath::Q8DualInt8};
     }
     if (cache) { o.context_cache.host_capacity_bytes = 1ULL << 30; }
     if (drafts) {

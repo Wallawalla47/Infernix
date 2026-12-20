@@ -89,6 +89,7 @@ struct ProgramLayout {
     int tail_skip_rank = 0;
     PromptExperts prompt_experts = PromptExperts::A16;
     bool bf16_prompt_mma = false;
+    bool q8_dual_int8 = false;
     std::size_t bytes = 0;
     int chunk = 0, context = 0, staging_slots = 0;
     int columns() const noexcept { return std::max(chunk, lanes * (drafts + 1)); }
@@ -105,7 +106,7 @@ enum class PromptRows : int { Hidden, Previous, Embeddings, Count };
     return static_cast<std::size_t>(PromptRows::Count) * ((3072ULL * 2 * columns + 255) / 256 * 256);
 }
 [[nodiscard]] TrunkWorkspace prompt_workspace_bytes(const TextTrunk& trunk, int columns, int context,
-                                                    KvCacheStorage storage, PromptExperts prompt);
+                                                    KvCacheStorage storage, PromptExperts prompt, bool q8_dual_int8 = false);
 [[nodiscard]] std::size_t prompt_loan_bytes(const TrunkWorkspace& need) noexcept;
 [[nodiscard]] ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
                                          std::uint32_t physical_pages, WorkspaceLoans loans = {});

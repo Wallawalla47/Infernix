@@ -42,7 +42,8 @@ inline ops::LinearPolicy call_policy(const Weight& weight, ops::LinearPolicy pol
 // Whole dense projections share the same scratch lifetime in the
 // planner and at execution, including a lossless BF16 weight scan.
 inline std::size_t projection_scratch(const Weight& weight, int columns, ops::LinearPolicy policy, bool lossless,
-                                      bool mxfp8_inputs = false) {
+                                      bool mxfp8_inputs = false,
+                                      ops::LinearRoutes routes = ops::LinearRoutes::Exact) {
     if (mxfp8_inputs && weight.qtype == QType::FP8_E4M3FN_G32_E8M0) {
         WorkspaceLayoutBuilder layout;
         (void)layout.alloc(DType::FP8_E4M3FN, {weight.k, columns});
@@ -57,12 +58,14 @@ inline std::size_t projection_scratch(const Weight& weight, int columns, ops::Li
         return layout.peak_bytes();
     }
     return lossless ? ops::lossless_linear_workspace_bytes(weight, weight.n, columns)
-                    : ops::linear_workspace_capacity_bytes(weight.qtype, weight.n, weight.k, policy, 1, columns);
+                    : ops::linear_workspace_capacity_bytes(weight.qtype, weight.n, weight.k, policy, 1, columns,
+                                                           routes);
 }
 
 template <class Arena>
 void project_columns(const Tensor& input, const Weight& weight, Tensor& output, int columns,
-                     ops::LinearPolicy policy, bool lossless, Arena& work, cudaStream_t stream, bool mxfp8_inputs = false) {
+                     ops::LinearPolicy policy, bool lossless, Arena& work, cudaStream_t stream, bool mxfp8_inputs = false,
+                     ops::LinearRoutes routes = ops::LinearRoutes::Exact) {
     auto scope = work.scope();
     if constexpr (std::is_same_v<Arena, WorkspaceArena>) {
         if (mxfp8_inputs && weight.qtype == QType::FP8_E4M3FN_G32_E8M0) {
@@ -78,10 +81,10 @@ void project_columns(const Tensor& input, const Weight& weight, Tensor& output, 
             ops::bf16_p12_decode(weight, rows, stream);
             ops::linear(input, decoded_weight(weight, rows), output, policy, work, stream);
         } else {
-            ops::linear(input, weight, output, policy, work, stream);
+            ops::linear(input, weight, output, policy, work, stream, routes);
         }
     } else {
-        const auto bytes = projection_scratch(weight, columns, policy, lossless, mxfp8_inputs);
+        const auto bytes = projection_scratch(weight, columns, policy, lossless, mxfp8_inputs, routes);
         if (bytes) { (void)work.alloc_bytes(bytes); }
     }
 }

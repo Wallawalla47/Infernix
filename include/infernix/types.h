@@ -315,7 +315,8 @@ enum class FastPath : std::uint8_t {
     // power-of-two scale: exact for every value within 2^8 of its group's largest) and each 32-value group's exact
     // integer sum times its weight scale added to an FP32 chain, instead of BF16 MMA over weights rounded to BF16.
     // Every prefill call of an admitted problem takes it whatever its width (a token's bits do not depend on the
-    // call); decode and verification keep the exact route.
+    // call); decode and verification keep the exact route. Mistral 5 Nano: the Q8 sparse attention and FFN matrices
+    // of 2,048 or more inputs and 1,024 or more outputs, in prompts and scoring.
     Q8DualInt8,
     // Qwen4-35B-A3B FP8 (block-FP8 routed experts): in prompt calls an expert's job of more than eight columns runs on
     // FP8 tensor cores (block-scaled E4M3 x E4M3 MMA, FP32 sums per 128-value weight scale tile) with each activation
