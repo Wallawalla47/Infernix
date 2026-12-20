@@ -34,9 +34,8 @@ constexpr std::string_view kQwenLoop =
 // (runtime/engine/muse_glimmer_instance.cpp) and infernix-serve refuse in their own words what it does not take: a row
 // without it is what the launcher withholds.
 constexpr std::array kRules = {
-    OptionRule{"--weights", kMistral5, kQwenModels | kInkling, "served and exact require Mistral 5",
-               [](const EngineOptions& o) { return o.mistral5_weights == Mistral5Weights::Served ||
-                                                  o.mistral5_weights == Mistral5Weights::Exact; }},
+    OptionRule{"--weights", kMistral5, kQwenModels | kInkling, "requires Mistral 5",
+               [](const EngineOptions& o) { return o.mistral5_weights != Mistral5Weights::Automatic; }},
     OptionRule{"--vision", kQwenModels | kInkling | kMistral5 | kMuse, 0, "", nullptr},
     OptionRule{"--vision-offload", kQwenModels | kInkling | kMistral5 | kMuse, 0, "", nullptr},
     OptionRule{"--vision-max-merged", kQwenModels | kInkling | kMistral5 | kMuse, 0, "", nullptr},

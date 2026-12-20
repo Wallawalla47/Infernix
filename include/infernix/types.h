@@ -448,7 +448,8 @@ enum class EnginePurpose : std::uint8_t {
 // weights and does not select correctly rounded execution. Automatic
 // selects Exact for lossless and Served for ordinary and reference
 // execution. Default names the explicit MXFP8 + Q8 set.
-enum class Mistral5Weights : std::uint8_t { Default, Served, Exact, Automatic };
+// Mistral 5's dense matrices: all large ones in Q8, the ones the checkpoint trained for 8 bits in Q8, or as stored.
+enum class Mistral5Weights : std::uint8_t { Dense8, Mixed8, Exact, Automatic };
 enum class Mistral5ReferenceExperts : std::uint8_t { Mxfp8, Bf16 };
 
 enum class KvCapacityMode : std::uint8_t {

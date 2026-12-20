@@ -38,7 +38,7 @@ GdpBinding bind_gdp(artifact::Binder& binder, LoadMatrixPlan& plan, std::uint32_
     expand("dt_bias", constants.dt_bias);
     std::memcpy(constants.norm, values("output_norm", {1536}).data.data(), sizeof(constants.norm));
 
-    const auto mode = set == WeightSet::Default ? ProjectionForm::Q8 : ProjectionForm::Stored;
+    const auto mode = set == WeightSet::Dense8 ? ProjectionForm::Q8 : ProjectionForm::Stored;
     return {.input = projection(binder, plan, {{a + "query", 3072}, {a + "key", 9216},
                         {a + "value", 4608}, {a + "gate", 1536}}, 3072, x, mode),
             .gates = projection(binder, plan, {{a + "decay", 24}, {a + "beta", 72}}, 3072, x,

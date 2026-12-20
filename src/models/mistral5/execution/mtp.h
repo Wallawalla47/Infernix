@@ -10,6 +10,8 @@
 
 namespace infernix::models::mistral5 {
 
+struct ExpertStream; // execution/trunk.h
+
 struct MtpOperands {
     Tensor embedding_norm, hidden_norm, attention_norm;
     Weight stem, kv, index_key;
@@ -52,8 +54,9 @@ struct DraftBlock {
 
 // Complete draft rows, including both MoE branches. The pre-head BF16
 // features feed the next step and the caller's selected proposal head.
+// With `beside` its routed experts run on that stream, next to the attention and the shared FFN.
 void draft_forward(const DraftBlock& p, const Tensor& embedding, const Tensor& hidden,
                    SparseMqaCache& cache, const SparseMqaCall& call, const std::uint16_t* relu2,
-                   Tensor& output, WorkspaceArena& work, cudaStream_t stream);
+                   Tensor& output, WorkspaceArena& work, cudaStream_t stream, const ExpertStream* beside = nullptr);
 
 } // namespace infernix::models::mistral5

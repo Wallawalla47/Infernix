@@ -208,14 +208,14 @@ void geometry(const artifact::Reader& reader, m::WeightSet set) {
     const auto bytes = plan.device_bytes();
     const auto pinned = plan.direct.pinned_capacity_bytes;
     const auto count = plan.converted.matrices.size();
-    check(count == (set == m::WeightSet::Default ? 209 : set == m::WeightSet::Served ? 88 : 0),
+    check(count == (set == m::WeightSet::Dense8 ? 209 : set == m::WeightSet::Mixed8 ? 88 : 0),
           "conversion coverage");
     const auto encoded = plan.converted.bytes;
     const auto trunk = m::load_trunk(reader, std::move(plan), nullptr);
-    if (set == m::WeightSet::Default) { state_sizes(trunk.config); }
+    if (set == m::WeightSet::Dense8) { state_sizes(trunk.config); }
     check(trunk.layers.size() == 40 && trunk.embedding.n == 262144 && trunk.head.n == 262144, "trunk geometry");
-    check(trunk.head.qtype == (set == m::WeightSet::Default ? QType::Q8_G32_FP16 : QType::BF16), "head type");
-    check(trunk.converted.prefixes.size() == (set == m::WeightSet::Default ? 28 : 0), "mixed parents");
+    check(trunk.head.qtype == (set == m::WeightSet::Dense8 ? QType::Q8_G32_FP16 : QType::BF16), "head type");
+    check(trunk.converted.prefixes.size() == (set == m::WeightSet::Dense8 ? 28 : 0), "mixed parents");
     std::uint64_t records = 0;
     for (const auto& layer : trunk.layers) {
         if (!layer.bank) { continue; }
@@ -239,12 +239,12 @@ int main() {
         const auto* path = std::getenv("INFERNIX_TEST_MISTRAL5_ARTIFACT");
         if (!path || !*path || t::cuda_unavailable()) { return 77; }
         artifact::Reader reader(path);
-        for (const auto set : {m::WeightSet::Exact, m::WeightSet::Served, m::WeightSet::Default}) {
+        for (const auto set : {m::WeightSet::Exact, m::WeightSet::Mixed8, m::WeightSet::Dense8}) {
             geometry(reader, set);
         }
         DeviceContext device;
-        exercise(reader, m::WeightSet::Default, device);
-        exercise(reader, m::WeightSet::Served, device);
+        exercise(reader, m::WeightSet::Dense8, device);
+        exercise(reader, m::WeightSet::Mixed8, device);
         exercise(reader, m::WeightSet::Exact, device);
         return 0;
     } catch (const std::exception& e) {

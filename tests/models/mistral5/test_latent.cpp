@@ -107,7 +107,7 @@ void artifact_case(const artifact::Reader& reader, DeviceContext& device, m::Wei
     const auto converted = models::load_matrices(reader, plan, &device);
     auto p = m::latent_operands(b, direct, converted);
     p.policy = ops::LinearPolicy::A16ColumnInvariant;
-    const bool mixed = !draft && set == m::WeightSet::Default;
+    const bool mixed = !draft && set == m::WeightSet::Dense8;
     check(plan.matrices.size() == (mixed ? 2 : 0), "wrong latent load plan");
     for (const auto& item : plan.matrices) { check_q8(reader, item, converted); }
     constexpr int H = 3072, E = 512, K = 10, D = 768;
@@ -188,9 +188,9 @@ int main() {
         const auto* path = std::getenv("INFERNIX_TEST_MISTRAL5_ARTIFACT");
         if (path && *path) {
             artifact::Reader reader(path);
-            artifact_case(reader, device, m::WeightSet::Default, false);
-            artifact_case(reader, device, m::WeightSet::Served, false);
-            artifact_case(reader, device, m::WeightSet::Default, true);
+            artifact_case(reader, device, m::WeightSet::Dense8, false);
+            artifact_case(reader, device, m::WeightSet::Mixed8, false);
+            artifact_case(reader, device, m::WeightSet::Dense8, true);
         } else {
             std::puts("SKIP real latent path (INFERNIX_TEST_MISTRAL5_ARTIFACT unset)");
         }

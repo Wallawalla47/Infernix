@@ -22,7 +22,7 @@
 //                    [--ngram-draft-tokens N|auto] [--draft-tree-nodes auto|LIST] [--draft-model FILE]
 //                    [--prefix-reuse [--warm-tokens N]] [--kv-tokens N]
 //   route options: [--reproducible] [--fast-path NAME]... [--kv-dtype K] [--logits-dtype fp32|bf16]
-//   Nano: [--weights default|served|exact] [--design --reference-experts mxfp8|bf16]
+//   Nano: [--weights dense8|mixed8|exact] [--design --reference-experts mxfp8|bf16]
 //                  [--prefill-chunk N] [--ngram-volume FILE] [--expert-a4-activations] [--a16-activations]
 //                  [--a8-activations]
 //

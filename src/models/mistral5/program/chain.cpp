@@ -48,6 +48,11 @@ void Program::record_history(SequenceHandle s, int offset, int width, bool first
     // Every later proposal used a draft hidden, even when its ID matched.
     const int skip = (start == 0 || first_ready) ? 1 : 0;
     const int n = width - skip;
+    if (n && skip && start && !offset && !embedded.data && !histories_.empty() &&
+        width - 2 < static_cast<int>(histories_.size())) {
+        histories_[width - 2].launch(stream);
+        return;
+    }
     if (n) {
         auto previous = hidden.slice(1, 0, n);
         if (!skip) {
@@ -68,11 +73,27 @@ void Program::record_history(SequenceHandle s, int offset, int width, bool first
                                cudaMemcpyDeviceToDevice, stream));
 }
 
+void Program::store_pairs(const SparseMqaCall& pairs, int width) {
+    const int n = width - 1;
+    const auto stream = device_.stream;
+    const auto hidden = plan_.hidden.bind(backing_).slice(1, 0, width);
+    auto embedding = plan_.embeddings.bind(backing_).slice(1, 0, n);
+    ops::embedding(plan_.ids.bind(backing_).slice(0, 1, n), model_.embedding, embedding, stream);
+    mtp_history(model_.draft->stem, embedding, hidden.slice(1, 0, n), *state_.draft, pairs, main_, stream);
+    const auto carry = plan_.carry.bind(backing_).slice(1, 0, 1);
+    CUDA_CHECK(cudaMemcpyAsync(carry.data, hidden.slice(1, n, 1).data, carry.bytes(), cudaMemcpyDeviceToDevice, stream));
+}
+
+// A round's small results, at the front of results_. Returns with the device idle.
+void Program::read_results(std::span<const PinnedResult> results) {
+    store_pinned_group(results, device_.stream);
+    sync();
+}
+
 int Program::propose_ahead(SequenceHandle s, int drafts, std::span<const PinnedUpload> inputs) {
     const auto stream = device_.stream;
     const auto target = page_call({&s, 1}, 0, drafts + 1, true, 0, 0, inputs);
     const auto& request = lane(s).depth;
-    const auto* confidence = static_cast<const float*>(plan_.confidence.bind(backing_).data);
     const bool logarithm = model_.draft->proposal && model_.draft->proposal->screen;
     const int variants = plan_.context > 2048 ? 2 : 1, stages = plan_.stages();
     proposed_ = 0;
@@ -86,13 +107,12 @@ int Program::propose_ahead(SequenceHandle s, int drafts, std::span<const PinnedU
         } else {
             (void)propose(target, false, from, to);
         }
+        if (cache_) { cache_->release_loads(); }
         // Each step writes the head of a column, as a logarithm when
-        // its head is screened.
+        // its head is screened. The proposal stored them in results_.
         constexpr int pitch = 4;
-        std::array<float, 4 * kMaxDrafts> words{};
-        CUDA_CHECK(cudaMemcpyAsync(words.data(), confidence + pitch * from, pitch * (to - from) * sizeof(float),
-                                   cudaMemcpyDeviceToHost, stream));
         sync();
+        const auto* words = reinterpret_cast<const float*>(results_->data());
         for (int i = from; i < to; ++i) {
             const float word = words[pitch * (i - from)];
             odds_[i] = std::clamp(logarithm ? std::exp(word) : word, 0.0F, 1.0F);
@@ -142,6 +162,7 @@ int Program::propose(const SparseMqaCall& target, bool runners, int from, int to
         token = offered.slice(0, from - 1, 1);
         previous = next.slice(1, (from - 1) % 2, 1);
     }
+    const auto beside = experts_beside();
     for (int i = from; i < to; ++i) {
         ops::embedding(token, model_.embedding, embedding, stream);
         auto hidden = next.slice(1, i % 2 * batch, batch);
@@ -153,7 +174,7 @@ int Program::propose(const SparseMqaCall& target, bool runners, int from, int to
             .index_tables = pages, .index_slots = slots, .max_context = plan_.context,
             .every_key = plan_.every_key.bind(backing_)};
         draft_forward(*model_.draft, embedding, previous, *state_.draft, step,
-                      model_.expert_activation, hidden, main_, stream);
+                      model_.expert_activation, hidden, main_, stream, &beside);
         const bool screened = indexed && indexed->screen;
         if (indexed && !screened) {
             ops::projection_fp32(hidden, indexed->weight, proposal, stream);
@@ -261,6 +282,11 @@ int Program::propose(const SparseMqaCall& target, bool runners, int from, int to
                                          token.data, sizeof(int), sizeof(int), batch, cudaMemcpyDeviceToDevice, stream));
         }
         previous = hidden;
+    }
+    if (batch == 1 && plan_.auto_drafts && !runners) {
+        const auto words = plan_.confidence.bind(backing_).slice(1, from, to - from);
+        const PinnedResult told{results_->data(), words.data, words.bytes()};
+        store_pinned_group({&told, 1}, stream);
     }
     if (batch > 1) {
         auto verify = ids.view({width, batch});
@@ -417,107 +443,117 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
     auto offered = batch == 1 ? ids.slice(0, 1, drafts)
                               : plan_.draft_ids.bind(backing_).slice(0, 0, batch * drafts);
     run(rows, width, true, true, true, provider, !copied.empty() || paths || ahead, paths, beside);
-    if (need_argmax) { ops::argmax(logits, winners, vocab, stream); }
     std::array<std::uint64_t, kMaxLanes> dead{};
-    if (masked) {
-        // A grammar advances over the host's copy of the proposals. They
-        // are drawn inside the round, so its masks follow the forward.
-        std::array<TokenId, kMaxLanes * kMaxDrafts> proposed{};
-        CUDA_CHECK(cudaMemcpyAsync(proposed.data(), offered.data, offered.bytes(), cudaMemcpyDeviceToHost, stream));
-        sync();
-        const int stride = (vocab + 31) / 32;
-        auto* words = static_cast<std::uint32_t*>(plan_.masks.bind(backing_).data);
-        for (int b = 0; b < batch; ++b) {
-            if (!provider->constrained(b)) { continue; }
-            const int first = b * width * stride;
-            const auto mask = std::span(masks_).subspan(first, (params[b] + 1) * stride);
-            dead[b] = provider->fill(b, std::span(proposed).subspan(b * drafts, params[b]), mask, {}).dead;
-            upload_pinned(words + first, mask.data(), mask.size_bytes(), stream);
-            provider->uploaded(b, mask.size_bytes());
-            sampling[b].mask = {words + first, stride};
-        }
-    }
-    auto out = plan_.sampled.bind(backing_).slice(0, 0, columns).view({width, batch});
-    WorkspaceArena work(plan_.sample.bind(backing_));
-    for (int b = 0; b < batch; ++b) {
-        auto& cfg = sampling[b];
-        const auto& l = lane(rows[seat(b)]);
-        const int extent = params[b], reachable = extent + 1;
-        if (!l.options.constraint.empty()) {
-            std::array<int, kMaxDrafts + 1> forced{};
-            const auto start = l.tokens.size() - l.prompt;
-            for (int j = 0; j < reachable; ++j) {
-                forced[j] = l.options.constraint.steps[start + j].front();
-            }
-            upload_pinned(winners.slice(0, b * width, reachable).data, forced.data(), sizeof(int) * reachable, stream);
-            continue;
-        }
-        if (!(cfg.temperature > 0) || cfg.top_k) { continue; }
-        // Every reachable column has the preceding proposals as its
-        // exact history. Apply its penalties and filters just once.
-        auto values = logits.slice(1, b * width, reachable);
-        const auto prefix = offered.slice(0, b * drafts, std::max(1, extent));
-        ops::vocabulary_filter(values, cfg, extent ? &prefix : nullptr, work, stream);
-        auto selected = winners.slice(0, b * width, reachable);
-        const int start = params[batch + b];
-        if (sampled && extent) {
-            const auto support = plan_.draft_candidates.bind(backing_).slice(1, b * drafts, extent);
-            const auto q = plan_.draft_q.bind(backing_).slice(1, b * drafts, extent);
-            ops::vocabulary_rejection(values, prefix, support, q, cfg.temperature, cfg.seed, start + 1,
-                                      selected, work, stream);
-        } else {
-            std::array<ops::SamplingConfig, kMaxDrafts + 1> draws{};
-            for (int i = 0; i < reachable; ++i) {
-                draws[i].temperature = cfg.temperature;
-                draws[i].seed = cfg.seed;
-                draws[i].full_vocabulary = true;
-                draws[i].top_k = 0;
-            }
-            upload_pinned(configs, draws.data(), sizeof(draws[0]) * reachable, stream);
-            const auto logical = plan_.positions.bind(backing_).slice(0, start, reachable);
-            ops::sample(values, selected, vocab, configs, logical, ops::kSamplePurposeDecode, work, stream, true);
-        }
-        // Greedy acceptance compares these sampled IDs and checks
-        // finiteness only through the reached correction or bonus.
-        // Counts are updated for the published prefix on commit.
-        cfg = {};
-        cfg.nonfinite = static_cast<int*>(faults.data) + b;
-    }
-    upload_pinned(configs, sampling.data(), sizeof(sampling[0]) * batch, stream);
-    if (sampled) {
-        const auto laws = [&](const TensorRegion& region) {
-            return region.bind(backing_).slice(1, 0, batch * drafts)
-                .view({ops::kSparseSpeculativeCandidates, drafts, batch});
-        };
-        const bool raw = std::all_of(sampling.begin(), sampling.begin() + batch, [](const auto& cfg) {
-            return !(cfg.temperature > 0) && !cfg.token_counts && cfg.reasoning_close < 0 && !cfg.mask.words;
-        });
-        ops::speculative_accept_sparse_drafts(winners.view({width, batch}), logits.view({vocab, width, batch}),
-                                              offered.view({drafts, batch}), laws(plan_.draft_candidates),
-                                              laws(plan_.draft_q), available, lengths, anchors, out, licensed,
-                                              accepted, vocab, configs, {raw}, work, stream);
-    } else {
-        ops::speculative_accept_greedy_drafts(winners.view({width, batch}), logits.view({vocab, width, batch}),
-                                              offered.view({drafts, batch}), available, lengths, anchors, out, licensed,
-                                              accepted, vocab, configs, work, stream);
-    }
-    PendingBatch result;
-    auto* drawn = static_cast<int*>(results_->data());
-    auto* counts = drawn + columns;
-    auto* failed = counts + batch;
-    CUDA_CHECK(cudaMemcpyAsync(drawn, out.data, out.bytes(), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaMemcpyAsync(counts, licensed.data, licensed.bytes(), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaMemcpyAsync(failed, faults.data, faults.bytes(), cudaMemcpyDeviceToHost, stream));
     std::array<int, kMaxVerifyColumns> unpackable;
-    if (flags_) {
-        CUDA_CHECK(cudaMemcpyAsync(failed + batch, plan_.packed_failures.bind(backing_).data,
-                                   columns * sizeof(int), cudaMemcpyDeviceToHost, stream));
+    PendingBatch result;
+    const auto asked = sampling;
+    for (bool whole = false;; whole = true) {
+        if (need_argmax) { ops::argmax(logits, winners, vocab, stream); }
+        if (masked) {
+            // A grammar advances over the host's copy of the proposals. They
+            // are drawn inside the round, so its masks follow the forward.
+            std::array<TokenId, kMaxLanes * kMaxDrafts> proposed{};
+            CUDA_CHECK(cudaMemcpyAsync(proposed.data(), offered.data, offered.bytes(), cudaMemcpyDeviceToHost, stream));
+            sync();
+            const int stride = (vocab + 31) / 32;
+            auto* words = static_cast<std::uint32_t*>(plan_.masks.bind(backing_).data);
+            for (int b = 0; b < batch; ++b) {
+                if (!provider->constrained(b)) { continue; }
+                const int first = b * width * stride;
+                const auto mask = std::span(masks_).subspan(first, (params[b] + 1) * stride);
+                dead[b] = provider->fill(b, std::span(proposed).subspan(b * drafts, params[b]), mask, {}).dead;
+                upload_pinned(words + first, mask.data(), mask.size_bytes(), stream);
+                provider->uploaded(b, mask.size_bytes());
+                sampling[b].mask = {words + first, stride};
+            }
+        }
+        auto out = plan_.sampled.bind(backing_).slice(0, 0, columns).view({width, batch});
+        WorkspaceArena work(plan_.sample.bind(backing_));
+        for (int b = 0; b < batch; ++b) {
+            auto& cfg = sampling[b];
+            const auto& l = lane(rows[seat(b)]);
+            const int extent = params[b], reachable = extent + 1;
+            if (!l.options.constraint.empty()) {
+                std::array<int, kMaxDrafts + 1> forced{};
+                const auto start = l.tokens.size() - l.prompt;
+                for (int j = 0; j < reachable; ++j) {
+                    forced[j] = l.options.constraint.steps[start + j].front();
+                }
+                upload_pinned(winners.slice(0, b * width, reachable).data, forced.data(), sizeof(int) * reachable, stream);
+                continue;
+            }
+            if (!(cfg.temperature > 0) || cfg.top_k) { continue; }
+            // Every reachable column has the preceding proposals as its
+            // exact history. Apply its penalties and filters just once.
+            auto values = logits.slice(1, b * width, reachable);
+            const auto prefix = offered.slice(0, b * drafts, std::max(1, extent));
+            ops::vocabulary_filter(values, cfg, extent ? &prefix : nullptr, work, stream);
+            auto selected = winners.slice(0, b * width, reachable);
+            const int start = params[batch + b];
+            if (sampled && extent) {
+                const auto support = plan_.draft_candidates.bind(backing_).slice(1, b * drafts, extent);
+                const auto q = plan_.draft_q.bind(backing_).slice(1, b * drafts, extent);
+                ops::vocabulary_rejection(values, prefix, support, q, cfg.temperature, cfg.seed, start + 1,
+                                          selected, work, stream);
+            } else {
+                std::array<ops::SamplingConfig, kMaxDrafts + 1> draws{};
+                for (int i = 0; i < reachable; ++i) {
+                    draws[i].temperature = cfg.temperature;
+                    draws[i].seed = cfg.seed;
+                    draws[i].full_vocabulary = true;
+                    draws[i].top_k = 0;
+                }
+                upload_pinned(configs, draws.data(), sizeof(draws[0]) * reachable, stream);
+                const auto logical = plan_.positions.bind(backing_).slice(0, start, reachable);
+                ops::sample(values, selected, vocab, configs, logical, ops::kSamplePurposeDecode, work, stream, true);
+            }
+            // Greedy acceptance compares these sampled IDs and checks
+            // finiteness only through the reached correction or bonus.
+            // Counts are updated for the published prefix on commit.
+            cfg = {};
+            cfg.nonfinite = static_cast<int*>(faults.data) + b;
+        }
+        upload_pinned(configs, sampling.data(), sizeof(sampling[0]) * batch, stream);
+        if (sampled) {
+            const auto laws = [&](const TensorRegion& region) {
+                return region.bind(backing_).slice(1, 0, batch * drafts)
+                    .view({ops::kSparseSpeculativeCandidates, drafts, batch});
+            };
+            const bool raw = std::all_of(sampling.begin(), sampling.begin() + batch, [](const auto& cfg) {
+                return !(cfg.temperature > 0) && !cfg.token_counts && cfg.reasoning_close < 0 && !cfg.mask.words;
+            });
+            ops::speculative_accept_sparse_drafts(winners.view({width, batch}), logits.view({vocab, width, batch}),
+                                                  offered.view({drafts, batch}), laws(plan_.draft_candidates),
+                                                  laws(plan_.draft_q), available, lengths, anchors, out, licensed,
+                                                  accepted, vocab, configs, {raw}, work, stream);
+        } else {
+            ops::speculative_accept_greedy_drafts(winners.view({width, batch}), logits.view({vocab, width, batch}),
+                                                  offered.view({drafts, batch}), available, lengths, anchors, out, licensed,
+                                                  accepted, vocab, configs, work, stream);
+        }
+        auto* drawn = static_cast<int*>(results_->data());
+        auto* counts = drawn + columns;
+        auto* failed = counts + batch;
+        auto* kept = failed + batch + columns;
+        const std::array<PinnedResult, 5> told{{
+            {drawn, out.data, out.bytes()}, {counts, licensed.data, licensed.bytes()}, {failed, faults.data, faults.bytes()},
+            {failed + batch, flags_ ? plan_.packed_failures.bind(backing_).data : nullptr, flags_ ? columns * sizeof(int) : 0},
+            {kept, support_ ? plan_.support.bind(backing_).data : nullptr, support_ * sizeof(int)}}};
+        read_results(told);
+        std::copy_n(drawn, columns, result.tokens_.begin());
+        std::copy_n(counts, batch, result.licensed_.begin());
+        std::copy_n(failed, batch, bad.begin());
+        if (flags_) { std::copy_n(failed + batch, columns, unpackable.begin()); }
+        // A column that was reached and whose support may have been cut draws again from the whole head.
+        bool cut = false;
+        for (int b = 0; b < batch && support_; ++b) {
+            for (int j = 0; j < result.licensed_[b]; ++j) { cut |= kept[b * width + j] >= kSupportRows; }
+        }
+        if (whole || !cut) { break; }
+        whole_head(columns);
+        sampling = asked;
+        upload_pinned(data.data, params.data(), 3 * batch * sizeof(int), stream);
     }
-    sync();
-    std::copy_n(drawn, columns, result.tokens_.begin());
-    std::copy_n(counts, batch, result.licensed_.begin());
-    std::copy_n(failed, batch, bad.begin());
-    if (flags_) { std::copy_n(failed + batch, columns, unpackable.begin()); }
     if (paths) {
         // All paths draw from one lane's keys and positions, so the path
         // that matched furthest holds the tokens plain decoding gives.

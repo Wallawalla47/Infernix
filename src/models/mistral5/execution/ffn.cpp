@@ -24,7 +24,7 @@ std::size_t ffn_workspace_bytes(const FfnOperands& p, int max_columns) {
     WorkspaceLayoutBuilder plan;
     (void)plan.alloc(DType::BF16, {p.up.n, max_columns});
     const auto size = [&](const Weight& w) {
-        return projection_scratch(w, max_columns, call_policy(w, p.policy, p.prompt), p.lossless, p.mxfp8_inputs,
+        return projection_scratch(w, max_columns, call_policy(w, p.policy, p.prompt, p.bf16_mma), p.lossless, p.mxfp8_inputs,
                                   p.routes);
     };
     auto bytes = std::max(size(p.up), size(p.down));
@@ -40,12 +40,12 @@ void ffn(const FfnOperands& p, const Tensor& x, Tensor& out, WorkspaceArena& wor
     check(p, x.ne[1]);
     auto frame = work.scope();
     Tensor h = work.alloc(DType::BF16, {p.up.n, x.ne[1]});
-    project_columns(x, p.up, h, x.ne[1], call_policy(p.up, p.policy, p.prompt), p.lossless, work, stream,
+    project_columns(x, p.up, h, x.ne[1], call_policy(p.up, p.policy, p.prompt, p.bf16_mma), p.lossless, work, stream,
                     p.mxfp8_inputs, p.routes);
     adapt_projection(p.lora, &LoraLayer::ffn_up, x, h, x.ne[1], p.lossless, work, stream);
     if (p.lossless) { ops::lossless_clamped_relu2(h, stream); }
     else { ops::clamped_relu2(h, stream); }
-    project_columns(h, p.down, out, x.ne[1], call_policy(p.down, p.policy, p.prompt), p.lossless, work, stream,
+    project_columns(h, p.down, out, x.ne[1], call_policy(p.down, p.policy, p.prompt, p.bf16_mma), p.lossless, work, stream,
                     p.mxfp8_inputs, p.routes);
     adapt_projection(p.lora, &LoraLayer::ffn_down, h, out, x.ne[1], p.lossless, work, stream);
 }

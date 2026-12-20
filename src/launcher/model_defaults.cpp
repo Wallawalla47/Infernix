@@ -60,7 +60,8 @@ Args default_args(const OptionTable& table, const LibraryScan& scan, const Scann
         if (!value.empty()) { args.emplace_back(value); }
     };
     if (model_kind(model) == ModelKind::Mistral5) {
-        add("--max-context", "8192");
+        // 256K of INT8 KV takes 492 of 7,709 expert frames: decode -1.1 % (2026-12-20, thinking prompt, two pairs).
+        add("--max-context", "262144");
         add("--max-concurrency", "1");
         add("--kv-capacity", "auto");
         add("--kv-dtype", "int8");

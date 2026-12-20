@@ -50,6 +50,9 @@ void mixer(const GdpOperands& p, int n, const Tensor& x, const GdpState& initial
         }
         capture(x);
     }
+    // The Q8 input has wide tiles whose bits do not depend on the width on the int8 route alone.
+    const auto input_policy = p.input.qtype == QType::Q8_G32_FP16 && p.routes == ops::LinearRoutes::Exact
+                                  ? ops::LinearPolicy::A16ColumnInvariant : p.policy;
     const auto project = [&](const Tensor& in, const Weight& weight, Tensor& result, LoraGroup LoraLayer::* site) {
         project_columns(in, weight, result, n, p.policy, p.lossless, work, stream);
         adapt_projection(p.lora, site, in, result, n, p.lossless, work, stream);
@@ -90,11 +93,11 @@ void mixer(const GdpOperands& p, int n, const Tensor& x, const GdpState& initial
                 Tensor qkv = records ? records->conv.view({16896, n}) : work.alloc(DType::BF16, {16896, n});
                 if (!p.lossless && p.input.qtype == QType::Q8_G32_FP16) {
                     if constexpr (run) {
-                        ops::gdn_input_proj(x, p.input, qkv, z, p.policy, work, stream);
+                        ops::gdn_input_proj(x, p.input, qkv, z, input_policy, work, stream, p.routes);
                     } else {
                         auto scratch = work.scope();
                         const auto bytes = ops::gdn_input_proj_workspace_capacity_bytes(
-                            p.input.qtype, 18432, 3072, p.policy, 1, n);
+                            p.input.qtype, 18432, 3072, input_policy, 1, n, p.routes);
                         if (bytes) { (void)work.alloc_bytes(bytes); }
                     }
                     adapt_projection(p.lora, &LoraLayer::input, x, qkv, n, false, work, stream, &z);

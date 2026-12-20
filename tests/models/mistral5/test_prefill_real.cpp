@@ -59,7 +59,7 @@ std::vector<std::uint32_t> capture(Engine& engine, const std::vector<TokenId>& i
 void select_prompt_paths(EngineOptions& options) {
     if (!std::getenv("INFERNIX_TEST_MISTRAL5_FAST")) { return; }
     options.fast_paths = true;
-    options.mistral5_weights = Mistral5Weights::Served;
+    options.mistral5_weights = Mistral5Weights::Dense8;
     options.fast_path_candidates = {FastPath::Bf16PromptMma, FastPath::Mxfp4Bf16Prompt, FastPath::Q8DualInt8};
 }
 
@@ -91,9 +91,6 @@ void wide_test(const char* path, const char* corpus, bool draft, Mistral5Weights
     invalid.prefill_chunk = 16385;
     reject(invalid);
     invalid.prefill_chunk = 8192;
-    invalid.mistral5_weights = Mistral5Weights::Exact;
-    reject(invalid);
-    invalid.mistral5_weights = weights;
     invalid.max_concurrency = 2;
     invalid.speculative = {};
     reject(invalid);
@@ -171,7 +168,7 @@ void graph_test(const char* path, const char* corpus) {
         for (int i = 0; i < 4; ++i) {
             auto invalid = opts;
             if (i == 0) { invalid.fast_paths = false; }
-            if (i == 1) { invalid.mistral5_weights = Mistral5Weights::Default; }
+            if (i == 1) { invalid.mistral5_weights = Mistral5Weights::Dense8; }
             if (i == 2) { invalid.mistral5_weights = Mistral5Weights::Exact; }
             if (i == 3) { invalid.fast_path_candidates.push_back(FastPath::Bf16PromptMma); }
             try { (void)Engine::plan(invalid); }
@@ -292,7 +289,7 @@ void lent_test(const char* path, const char* corpus) {
     }
     EngineOptions opts;
     opts.artifact_path = path;
-    opts.mistral5_weights = Mistral5Weights::Served;
+    opts.mistral5_weights = Mistral5Weights::Dense8;
     opts.max_context = 4160;
     opts.max_concurrency = 2;
     opts.kv_capacity = KvCapacityPolicy::automatic();
@@ -474,8 +471,8 @@ int main() {
         } else if (std::getenv("INFERNIX_TEST_MISTRAL5_LENT")) {
             lent_test(path, corpus);
         } else if (const auto* mode = std::getenv("INFERNIX_TEST_MISTRAL5_WIDE")) {
-            const auto weights = std::getenv("INFERNIX_TEST_MISTRAL5_WIDE_SERVED")
-                                     ? Mistral5Weights::Served : Mistral5Weights::Default;
+            const auto weights = std::getenv("INFERNIX_TEST_MISTRAL5_WIDE_MIXED8")
+                                     ? Mistral5Weights::Mixed8 : Mistral5Weights::Dense8;
             wide_test(path, corpus, *mode == '1', weights);
         } else {
             test(path, corpus);

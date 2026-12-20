@@ -30,8 +30,13 @@ void download(void* dest, const void* src, std::size_t words, cudaStream_t strea
 } // namespace
 
 TrunkWorkspace prompt_workspace_bytes(const TextTrunk& trunk, int columns, int context, KvCacheStorage storage,
-                                      PromptExperts prompt, bool q8_dual_int8) {
+                                      PromptExperts prompt, bool bf16_prompt_mma, bool q8_dual_int8) {
+    // Replayed tokens run decode's kernels, the prompt's own its wide ones.
     auto bytes = trunk_workspace_bytes(trunk, columns, context, storage, prompt, false, q8_dual_int8);
+    if (bf16_prompt_mma) {
+        const auto wide = trunk_workspace_bytes(trunk, columns, context, storage, prompt, true, q8_dual_int8);
+        bytes = {std::max(bytes.main, wide.main), std::max(bytes.experts, wide.experts)};
+    }
     if (trunk.draft) { bytes.main = std::max(bytes.main, mtp_history_workspace_bytes(trunk.draft->stem, columns)); }
     return bytes;
 }
@@ -107,14 +112,16 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         plan.resident_columns = std::min(columns, std::max(kResidentPromptColumns, plan.decode_columns()));
     }
     const int resident = plan.resident_columns;
+    std::size_t narrow = 0;
     auto scratch = trunk_workspace_bytes(trunk, resident, plan.context, options.kv_cache, plan.prompt_experts,
                                          plan.bf16_prompt_mma, plan.q8_dual_int8);
     if (resident < columns) {
         plan.prompt_required = prompt_loan_bytes(prompt_workspace_bytes(trunk, plan.chunk, plan.context,
                                                                          options.kv_cache, plan.prompt_experts,
-                                                                         plan.q8_dual_int8)) +
+                                                                         plan.bf16_prompt_mma, plan.q8_dual_int8)) +
                                prompt_rows_bytes(plan.chunk) +
                                kPromptStagingSlots * record;
+        narrow = scratch.experts;
         if (plan.lanes == 1 && plan.drafts >= 3) {
             // A verification this wide stages its records beside
             // its own scratch (Program::start_expert_history).
@@ -130,6 +137,14 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         const int exact = std::max(plan.decode_columns(), std::min(columns, kResidentPromptColumns));
         const auto decode = trunk_workspace_bytes(trunk, exact, plan.context, options.kv_cache);
         scratch.experts = std::max(scratch.experts, decode.experts);
+        narrow = std::max(narrow, decode.experts);
+    }
+    const std::size_t fixed = record * static_cast<std::size_t>(std::min(32, 10 * columns));
+    // A verification that stages beside its scratch leaves room for the
+    // fixed slots of every narrower call, one of which runs at a time.
+    plan.shared_staging = resident < columns && plan.lanes == 1 && plan.drafts >= 3;
+    if (plan.shared_staging) {
+        scratch.experts = std::max(scratch.experts, (narrow + 255) / 256 * 256 + fixed + 256);
     }
     auto main = scratch.main;
     if (trunk.vision) {
@@ -152,8 +167,11 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         plan.vision_window = {plan.main.offset, plan.experts.offset + plan.experts.bytes - plan.main.offset, 256};
     }
     plan.staging_slots = std::min(32, 10 * columns);
-    plan.staging = b.add(ops::offloaded_moe::mxfp4_record_bytes(ops::offloaded_moe::kMistral5Shape) *
-                         plan.staging_slots, 256, "MXFP4 staging");
+    if (plan.shared_staging) {
+        plan.staging = {plan.experts.offset + (plan.experts.bytes - fixed) / 256 * 256, fixed, 256};
+    } else {
+        plan.staging = b.add(fixed, 256, "MXFP4 staging");
+    }
     plan.ids = b.add_tensor(DType::I32, {std::max(columns, plan.context)}, 256, "tokens");
     plan.positions = b.add_tensor(DType::I32, {plan.context}, 256, "positions");
     plan.every_key = b.add_tensor(DType::I32, {std::max(2048, plan.decode_columns())}, 256, "every key visible");
@@ -191,6 +209,12 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
             const int screen_limit = std::min(outputs, ops::kScreenedHeadMaxColumns);
             const int packed = trunk.head.qtype == QType::BF16_P12 ? trunk.head.k : 0;
             sample = std::max(sample, ops::screened_head_workspace_bytes(vocab, screen_limit, {}, packed));
+        }
+        if (trunk.target_screen) {
+            plan.support = b.add_tensor(DType::I32, {kSupportColumns}, 256, "screened support of a draw");
+            const int packed = trunk.head.qtype == QType::BF16_P12 ? trunk.head.k : 0;
+            sample = std::max(sample, ops::screened_head_workspace_bytes(vocab, std::min(outputs, kSupportColumns),
+                                                                         {12.0F, kSupportRows}, packed));
         }
         if (plan.auto_drafts) {
             plan.confidence = b.add_tensor(DType::FP32, {4, plan.drafts}, 256, "one row's draft confidence");
@@ -312,7 +336,8 @@ Program::Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& devi
     if (plan_.generation) {
         pool_.emplace(pages, plan_.state.page_bundle());
         if (kv_) { pool_->set_backed_pages(kv_->base_pages()); }
-        results_ = std::make_unique<PinnedHostBuffer>(2 * (plan_.decode_columns() + plan_.batch_rows()) * sizeof(int));
+        results_ = std::make_unique<PinnedHostBuffer>(
+            (2 * (plan_.decode_columns() + plan_.batch_rows()) + kSupportColumns + 4 * kMaxDrafts) * sizeof(int));
         if (const auto shadows = static_cast<std::uint32_t>(plan_.shadow_pages())) {
             auto permit = pool_->reserve(shadows);
             if (!permit) { throw std::logic_error("no pages for Mistral 5 side paths"); }

@@ -33,11 +33,15 @@ bool candidate(const EngineOptions& options, FastPath path) {
 
 constexpr FastPath kPromptPaths[] = {FastPath::Mxfp4Bf16Prompt, FastPath::Bf16PromptMma, FastPath::Q8DualInt8};
 
-// The configuration the prompt paths are qualified for (design §16.9).
+// The configuration the prompt paths are qualified for (design §16.9), in every weight set.
 bool prompt_paths_registered(const EngineOptions& o) {
-    return o.fast_paths && !o.lossless && o.mistral5_weights == Mistral5Weights::Served &&
-           o.kv_cache == KvCacheStorage::Int8Group64 && !o.a8_activations && !o.expert_a4_activations &&
+    return o.fast_paths && !o.lossless && o.kv_cache == KvCacheStorage::Int8Group64 && !o.a8_activations && !o.expert_a4_activations &&
            !o.expert_a16_activations;
+}
+
+// The exact set holds no Q8 matrix.
+bool prompt_path_applies(const EngineOptions& o, FastPath path) {
+    return path != FastPath::Q8DualInt8 || o.mistral5_weights != Mistral5Weights::Exact;
 }
 
 // The head screen is qualified for generation in the same one, with
@@ -64,7 +68,8 @@ void select_prompt_paths(EngineOptions& o) {
     const bool registered = prompt_paths_registered(o);
     const auto& out = o.fast_path_exclusions;
     for (const auto path : out) {
-        const bool prompt = std::find(std::begin(kPromptPaths), std::end(kPromptPaths), path) != std::end(kPromptPaths);
+        const bool prompt = prompt_path_applies(o, path) &&
+                            std::find(std::begin(kPromptPaths), std::end(kPromptPaths), path) != std::end(kPromptPaths);
         const bool screen = path == FastPath::ScreenedLmHead && target_screen_registered(o);
         if (!registered || candidate(o, path) || !(prompt || screen)) {
             throw std::invalid_argument(std::string("Mistral 5 --no-fast-path ") + fast_path_name(path) +
@@ -73,7 +78,7 @@ void select_prompt_paths(EngineOptions& o) {
     }
     if (!registered) { return; }
     for (const auto path : kPromptPaths) {
-        if (!candidate(o, path) && std::find(out.begin(), out.end(), path) == out.end()) {
+        if (prompt_path_applies(o, path) && !candidate(o, path) && std::find(out.begin(), out.end(), path) == out.end()) {
             o.fast_path_candidates.push_back(path);
         }
     }
@@ -136,15 +141,13 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
         throw std::invalid_argument("Mistral 5 requires a native context in [2,1048576] and no YaRN override");
     }
     if (o.mistral5_weights == Mistral5Weights::Automatic) {
-        // The explicit D4 Q8 set did not meet the matched KL gate.
-        // Keep it selectable, but use the checkpoint's serving weights
-        // when no set is requested, including the design reference.
-        o.mistral5_weights = o.lossless && !o.reference ? Mistral5Weights::Exact : Mistral5Weights::Served;
+        // The design reference and 8-bit activations read the
+        // checkpoint's own scales, which leave its other matrices in BF16.
+        o.mistral5_weights = o.reference || o.a8_activations ? Mistral5Weights::Mixed8
+                           : o.lossless ? Mistral5Weights::Exact : Mistral5Weights::Dense8;
     }
     // The profile the bundled Q2 drafter was timed on (design 16.10).
     const bool measured = !scoring && !o.lossless && !o.a8_activations && !o.expert_a4_activations && q2_draft &&
-                          (o.mistral5_weights == Mistral5Weights::Default ||
-                           o.mistral5_weights == Mistral5Weights::Served) &&
                           o.kv_cache == KvCacheStorage::Int8Group64;
     const bool single_draft = measured && o.max_concurrency == 1;
     // Automatic drafting. Beyond four lanes the drafter's memory
@@ -216,11 +219,8 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     if (prompt_experts && (o.a8_activations || o.expert_a4_activations || o.expert_a16_activations)) {
         throw std::invalid_argument("Mistral 5 mxfp4-bf16-prompt excludes the activation overrides");
     }
-    if (prompt_q8 && (o.mistral5_weights != Mistral5Weights::Served || o.a8_activations)) {
-        throw std::invalid_argument("Mistral 5 q8-dual-int8 requires served weights and 16-bit activations");
-    }
-    if (prompt_mma && o.mistral5_weights != Mistral5Weights::Served) {
-        throw std::invalid_argument("Mistral 5 bf16-prompt-mma requires served weights");
+    if (prompt_q8 && (!prompt_path_applies(o, FastPath::Q8DualInt8) || o.a8_activations)) {
+        throw std::invalid_argument("Mistral 5 q8-dual-int8 requires dense8 or mixed8 weights and 16-bit activations");
     }
     if (target_screen && !o.head_screens) {
         throw std::invalid_argument("Mistral 5 screened-lm-head requires head screens");
@@ -251,15 +251,14 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
         o.expert_ram_layout != ExpertRamLayout::Exclusive) {
         throw std::invalid_argument("invalid Mistral 5 expert RAM layout");
     }
-    if (o.mistral5_weights != Mistral5Weights::Default && o.mistral5_weights != Mistral5Weights::Served &&
+    if (o.mistral5_weights != Mistral5Weights::Dense8 && o.mistral5_weights != Mistral5Weights::Mixed8 &&
         o.mistral5_weights != Mistral5Weights::Exact) {
         throw std::invalid_argument("invalid Mistral 5 weights");
     }
     if (o.prefill_chunk > m::kMaxPrefillChunk) { throw std::invalid_argument("Mistral 5 chunk exceeds 16384"); }
     if (o.prefill_chunk > 4096 && (scoring || o.max_concurrency != 1 || o.lossless ||
-                                  o.kv_cache != KvCacheStorage::Int8Group64 ||
-                                  o.mistral5_weights == Mistral5Weights::Exact)) {
-        throw std::invalid_argument("Mistral 5 chunks above 4096 require single-lane served or default weights and INT8 KV");
+                                  o.kv_cache != KvCacheStorage::Int8Group64)) {
+        throw std::invalid_argument("Mistral 5 chunks above 4096 require a single lane and INT8 KV");
     }
     o.prefill_chunk = std::min(o.max_context, o.prefill_chunk);
     if (scoring && (o.max_concurrency > 1 || o.enable_vision || !o.context_cache.hybrid.persistent_file.empty() ||
@@ -342,7 +341,6 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
                 // Indexed proposals change the distribution used by the confidence cut.
                 // Keep the full denominator unless that combination was requested.
                 const bool calibrated = (paced || (single_draft && spec.draft_tokens == 1)) && indexed && !spec.draft_min_p &&
-                                        o.mistral5_weights == Mistral5Weights::Served &&
                                         o.logits_dtype == LogitsDtype::FP32;
                 spec.proposal_head = calibrated ? ProposalHead::Optimized : ProposalHead::Full;
             }
@@ -445,8 +443,8 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     const auto adapters = plan.lora.bytes + plan.cut_bytes();
     const auto weights = plan.device_bytes() - adapters;
     WeightConversionSummary conversion;
-    conversion.weight_set = o.mistral5_weights == Mistral5Weights::Default ? "default"
-                          : o.mistral5_weights == Mistral5Weights::Served ? "served" : "exact";
+    conversion.weight_set = o.mistral5_weights == Mistral5Weights::Dense8 ? "dense8"
+                          : o.mistral5_weights == Mistral5Weights::Mixed8 ? "mixed8" : "exact";
     conversion.matrices = plan.converted.matrices.size();
     for (const auto& item : plan.converted.matrices) {
         const auto count = item.geometry.elements;
@@ -565,7 +563,6 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         // tables and one cache allocation.
         o.prefill_chunk = std::min(o.max_context, 128U);
         if (o.purpose == EnginePurpose::Generation && !o.lossless && o.max_context >= 4096 &&
-            (o.mistral5_weights == Mistral5Weights::Default || o.mistral5_weights == Mistral5Weights::Served) &&
             (o.kv_cache == KvCacheStorage::Int8Group64 || o.kv_cache == KvCacheStorage::BFloat16)) {
             // One INT8 lane may take a whole 16K prompt at once. Beside
             // other lanes that call would hold their decode too long.
@@ -819,10 +816,10 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     // With one lane the request's own options alone select the screen.
     summary.request_invariant = !o.expert_a4_activations && o.expert_tail_skip == 0 &&
                                 (!plan.target_screen || o.max_concurrency == 1);
-    if (!o.lossless && o.mistral5_weights == Mistral5Weights::Served) {
+    if (!o.lossless) {
         summary.fast_paths_applicable.emplace_back("bf16-prompt-mma");
+        summary.fast_paths_applicable.emplace_back("mxfp4-bf16-prompt");
     }
-    if (!o.lossless) { summary.fast_paths_applicable.emplace_back("mxfp4-bf16-prompt"); }
     if (candidate(o, FastPath::Mxfp4Bf16Prompt)) {
         summary.fast_paths.emplace_back("mxfp4-bf16-prompt");
         summary.prefill_signature += "-mxfp4-bf16-prompt";
@@ -835,7 +832,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
                            "Mistral 5 BF16 tensor-core prompt projections (GDP and latent experts)");
     }
-    if (!o.lossless && o.mistral5_weights == Mistral5Weights::Served && !o.a8_activations) {
+    if (!o.lossless && prompt_path_applies(o, FastPath::Q8DualInt8) && !o.a8_activations) {
         summary.fast_paths_applicable.emplace_back("q8-dual-int8");
     }
     if (candidate(o, FastPath::Q8DualInt8)) {
@@ -891,10 +888,10 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     }
     // Part of the saved prefix identity, so it names the actual forms.
     const bool mxfp8 = conversion.mxfp8_parameters != 0;
-    const char* set = o.mistral5_weights == Mistral5Weights::Default
-                          ? (mxfp8 ? "default (MXFP8 + lossy Q8)" : "default (Q8)")
-                    : o.mistral5_weights == Mistral5Weights::Served
-                          ? (mxfp8 ? "served (MXFP8 + BF16)" : "served (Q8 + BF16)") : "exact (BF16)";
+    const char* set = o.mistral5_weights == Mistral5Weights::Dense8
+                          ? (mxfp8 ? "dense8 (MXFP8 + Q8)" : "dense8 (Q8)")
+                    : o.mistral5_weights == Mistral5Weights::Mixed8
+                          ? (mxfp8 ? "mixed8 (MXFP8 + BF16)" : "mixed8 (Q8 + BF16)") : "exact (BF16)";
     publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
                        "Mistral 5 weights %s, %zu converted matrices, %.2f GiB resident on GPU, "
                        "%.2f GiB pinned, %s, %s logits",
@@ -966,9 +963,9 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     if (!reused && conversion.matrices) {
         publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
                            "Converted BF16 weights at load in %.3f s, %llu parameters to MXFP8 with "
-                           "checkpoint scales, %llu projection and %llu head parameters to lossy Q8 "
+                           "checkpoint scales, %llu projection and %llu head parameters to Q8 "
                            "with one FP16 scale per 32. Payload %.3f to %.3f GiB. "
-                           "Use --weights exact for stored weights or --weights served to omit Q8.",
+                           "Use --weights exact for the stored weights or --weights mixed8 to keep the recurrent layers and head in 16 bits.",
                            model->conversion_seconds, static_cast<unsigned long long>(conversion.mxfp8_parameters),
                            static_cast<unsigned long long>(conversion.q8_projection_parameters),
                            static_cast<unsigned long long>(conversion.q8_head_parameters),

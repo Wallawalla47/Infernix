@@ -26,8 +26,8 @@ ScoreResult run(EngineOptions options) {
     check(plan.fits && plan.architecture == "MistralLarge5ForCausalLM", "Mistral plan");
     Engine engine(options);
     if (!options.lossless && options.mistral5_weights == Mistral5Weights::Automatic) {
-        check(engine.options().mistral5_weights == Mistral5Weights::Served &&
-              engine.load_summary().weights_converted_at_load->weight_set == "served", "automatic Nano weights");
+        check(engine.options().mistral5_weights == Mistral5Weights::Dense8 &&
+              engine.load_summary().weights_converted_at_load->weight_set == "dense8", "automatic Nano weights");
     }
     if (options.lossless) {
         check(engine.options().mistral5_weights == Mistral5Weights::Exact &&
@@ -39,7 +39,10 @@ ScoreResult run(EngineOptions options) {
     const auto mem = engine.memory_summary();
     check(meta.vocab_size == vocab && meta.embedding_size == 3072 && engine.load_summary().request_invariant,
           "Mistral metadata");
-    check(mem.weights.capacity_bytes == plan.vram.weights_bytes, "weight capacity");
+    // Packed BF16 matrices take what their escapes need, at most the plan's estimate.
+    const bool packed = !options.lossless && engine.options().mistral5_weights != Mistral5Weights::Dense8;
+    const auto held = mem.weights.capacity_bytes, planned = plan.vram.weights_bytes;
+    check(packed ? held <= planned && held + (64ULL << 20) >= planned : held == planned, "weight capacity");
     check(mem.kv_payload_bytes == plan.vram.kv_bytes && mem.kv_capacity == 128, "KV capacity");
     check(mem.workspace.capacity_bytes == plan.vram.workspace_bytes, "workspace capacity");
     auto ids = engine.tokenize_text("A short test of causal scoring. Continue here.");
@@ -133,18 +136,18 @@ int main() {
         const auto b = run(options);
         check(a.logits == b.logits && a.hidden_states == b.hidden_states && a.logprobs == b.logprobs,
               "chunk dependence");
-        options.mistral5_weights = Mistral5Weights::Served;
-        const auto served = run(options);
-        check(served.logits == b.logits && served.hidden_states == b.hidden_states &&
-              served.logprobs == b.logprobs, "implicit and served disagree");
+        options.mistral5_weights = Mistral5Weights::Dense8;
+        const auto dense = run(options);
+        check(dense.logits == b.logits && dense.hidden_states == b.hidden_states &&
+              dense.logprobs == b.logprobs, "implicit and dense8 disagree");
         options.mistral5_weights = Mistral5Weights::Exact;
         (void)run(options);
-        auto explicit_q8 = options;
-        explicit_q8.mistral5_weights = Mistral5Weights::Default;
-        check(run(explicit_q8).logits != served.logits, "explicit D4 did not exercise Q8");
+        auto mixed = options;
+        mixed.mistral5_weights = Mistral5Weights::Mixed8;
+        check(run(mixed).logits != dense.logits, "mixed8 and dense8 hold the same weights");
         options.kv_cache = KvCacheStorage::Fp8E4M3Row256;
         options.max_context = 67;
-        options.mistral5_weights = Mistral5Weights::Default;
+        options.mistral5_weights = Mistral5Weights::Dense8;
         options.prefill_chunk = 32;
         (void)run(options);
         options.lossless = true;
@@ -157,9 +160,9 @@ int main() {
         options.mistral5_weights = Mistral5Weights::Automatic;
         reject(options); // FP8 KV
         options.kv_cache = KvCacheStorage::BFloat16;
-        options.mistral5_weights = Mistral5Weights::Default;
+        options.mistral5_weights = Mistral5Weights::Dense8;
         reject(options);
-        options.mistral5_weights = Mistral5Weights::Served;
+        options.mistral5_weights = Mistral5Weights::Mixed8;
         reject(options);
         options.mistral5_weights = Mistral5Weights::Automatic;
         options.prefill_chunk = 5;

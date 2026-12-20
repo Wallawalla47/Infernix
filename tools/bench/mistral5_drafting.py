@@ -238,7 +238,7 @@ def main():
     mode.add_argument("--compare-screens", action="store_true")
     mode.add_argument("--sampled-abba", type=int, choices=range(1, 8), metavar="K")
     mode.add_argument("--seeded", action="store_true")
-    parser.add_argument("--weights", choices=("default", "served", "exact"))
+    parser.add_argument("--weights", choices=("dense8", "mixed8", "exact"))
     parser.add_argument("--spec-min-p", type=float)
     parser.add_argument("--sample", action="store_true", help="use the model's own sampling preset with seed 9017")
     parser.add_argument("--max-depth", type=int, choices=range(1, 8))

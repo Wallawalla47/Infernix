@@ -13,7 +13,7 @@ LatentBinding bind_latent(artifact::Binder& binder, LoadMatrixPlan& plan, std::o
         throw artifact::ArtifactError("unsupported Mistral 5 latent geometry or epsilon");
     }
     const std::string a = block ? "text/blocks/" + std::to_string(*block) + "/moe/" : "mtp/moe/";
-    const bool mixed = block && set == WeightSet::Default;
+    const bool mixed = block && set == WeightSet::Dense8;
     const auto where = mixed ? Residency::Values : Residency::Device;
     LatentBinding b;
     b.router = binder.parameter(a + "router", {512, 3072}, where, QType::BF16);

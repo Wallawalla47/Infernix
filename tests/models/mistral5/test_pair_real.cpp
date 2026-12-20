@@ -171,7 +171,7 @@ void prefix_trace(const fs::path& file, const fs::path& capture, const fs::path&
     opts.purpose = EnginePurpose::CausalScoring;
     opts.max_context = chunk + 1;
     opts.prefill_chunk = chunk;
-    opts.mistral5_weights = exact ? Mistral5Weights::Exact : Mistral5Weights::Served;
+    opts.mistral5_weights = exact ? Mistral5Weights::Exact : Mistral5Weights::Mixed8;
     opts.lossless = exact || served;
     opts.reference = served;
     opts.a8_activations = opts.fast_paths = mode == "a8";
@@ -214,7 +214,7 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out, 
     check(!serving || !exact || blocked, "use lossless for R1-EB");
     check(!blocked || (serving && !lossless && !report.value("probe_sparse", false)),
           "R1-S8 and R1-E8 require reference arithmetic without the BF16-only V probe");
-    const auto weights = exact ? m::WeightSet::Exact : m::WeightSet::Served;
+    const auto weights = exact ? m::WeightSet::Exact : m::WeightSet::Mixed8;
     check((exact || layout == "served") && manifest.at("vocab") == V &&
           (blocked || report.at("kv_cache_dtype") == "bfloat16") && report.at("finite").get<bool>() &&
           report.at("comparison").contains("repeat_vs_prefill"), "need full R1-SB, R1-S8, R1-EB or R1-E8 with repeat");
@@ -231,7 +231,7 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out, 
     opts.max_context = static_cast<unsigned>(tokens.size());
     opts.kv_capacity = KvCapacityPolicy::automatic();
     opts.prefill_chunk = chunk;
-    opts.mistral5_weights = exact ? Mistral5Weights::Exact : Mistral5Weights::Served;
+    opts.mistral5_weights = exact ? Mistral5Weights::Exact : Mistral5Weights::Mixed8;
     opts.lossless = lossless || serving;
     opts.reference = serving;
     if (serving) { opts.mistral5_reference_experts = Mistral5ReferenceExperts::Bf16; }
@@ -242,7 +242,7 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out, 
         plain.kv_cache = KvCacheStorage::Int8Group64;
         plain.lossless = plain.reference = false;
         plain.mistral5_reference_experts.reset();
-        plain.mistral5_weights = Mistral5Weights::Default;
+        plain.mistral5_weights = Mistral5Weights::Dense8;
         auto automatic = plain;
         automatic.speculative.backend_auto = automatic.speculative.draft_tokens_auto = true;
         check(Engine::plan(automatic).vram.weights_bytes == Engine::plan(plain).vram.weights_bytes,
@@ -366,13 +366,13 @@ void pair(const fs::path& file, const fs::path& reference, const fs::path& out, 
 // reached rows, including bonuses, and every draft was a real proposal.
 void native_histories(const fs::path& file, const fs::path& capture, const fs::path& out, std::string_view mode) {
     const auto meta = read_json(capture);
-    // PROFILE[,kv=bf16|,kv=int8][,experts][,dense][,score]. Any
+    // PROFILE[,kv=bf16|,kv=int8][,experts][,dense][,q8][,score]. Any
     // option scores the histories without the generation comparison.
     const auto profile = mode.substr(0, mode.find(','));
     const bool exact = profile == "exact";
-    check(exact || profile == "served", "unknown native history profile");
+    check(exact || profile == "mixed8" || profile == "dense8", "unknown native history profile");
     const bool scoring_only = profile.size() != mode.size();
-    bool bf16_kv = exact, experts = false, dense = false;
+    bool bf16_kv = exact, experts = false, dense = false, int8 = false;
     for (auto rest = mode.substr(profile.size()); !rest.empty();) {
         rest.remove_prefix(1);
         const auto option = rest.substr(0, rest.find(','));
@@ -381,6 +381,7 @@ void native_histories(const fs::path& file, const fs::path& capture, const fs::p
         else if (option == "kv=int8") { bf16_kv = false; }
         else if (option == "experts") { experts = true; }
         else if (option == "dense") { dense = true; }
+        else if (option == "q8") { int8 = true; }
         else { check(option == "score", "unknown native history option"); }
     }
     check(meta.at("route") == "lossless" && meta.at("vocab") == V &&
@@ -402,7 +403,7 @@ void native_histories(const fs::path& file, const fs::path& capture, const fs::p
     check(fs::create_directories(out), "fresh native capture directory required");
     EngineOptions opts;
     opts.artifact_path = file;
-    opts.mistral5_weights = exact ? Mistral5Weights::Exact : Mistral5Weights::Served;
+    opts.mistral5_weights = exact ? Mistral5Weights::Exact : profile == "dense8" ? Mistral5Weights::Dense8 : Mistral5Weights::Mixed8;
     opts.kv_cache = bf16_kv ? KvCacheStorage::BFloat16 : KvCacheStorage::Int8Group64;
     opts.max_context = chunk + 1;
     opts.prefill_chunk = chunk;
@@ -413,7 +414,8 @@ void native_histories(const fs::path& file, const fs::path& capture, const fs::p
     opts.use_cuda_graph = false;
     if (experts) { opts.fast_path_candidates.push_back(FastPath::Mxfp4Bf16Prompt); }
     if (dense) { opts.fast_path_candidates.push_back(FastPath::Bf16PromptMma); }
-    opts.fast_paths = experts || dense;
+    if (int8) { opts.fast_path_candidates.push_back(FastPath::Q8DualInt8); }
+    opts.fast_paths = experts || dense || int8;
     std::vector<std::vector<float>> scores;
     Json result{{"profile", std::string(mode)}, {"artifact", fs::absolute(file).string()},
                 {"sequences", sequences}, {"verification", Json::array()}};
@@ -469,7 +471,7 @@ void native_histories(const fs::path& file, const fs::path& capture, const fs::p
                 const auto& row = draws[j].logits;
                 check(draws[j].token == ids[j + 1] && row.size() == V, "missing target observation");
                 auto* gold = scores[i].data() + j * V;
-                // Served Q8 matrices give generated tokens their own
+                // Q8 matrices give generated tokens their own
                 // summation order. Plain decode is then the reference
                 // of every row after the prompt's.
                 if (!exact && !k && j) { std::copy(row.begin(), row.end(), gold); }

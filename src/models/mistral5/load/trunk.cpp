@@ -57,6 +57,7 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions
     artifact::Binder binder(reader);
     TrunkPlan plan;
     plan.lossless = lossless;
+    plan.exact = set == WeightSet::Exact;
     plan.stream_experts = stream_experts;
     plan.mxfp8_inputs = a8 || reference.has_value();
     plan.mxfp8_experts = a8 || reference == Mistral5ReferenceExperts::Mxfp8;
@@ -71,7 +72,7 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions
     }
     plan.embedding = binder.parameter("text/token_embedding", {cfg.vocab_size, cfg.hidden},
                                        artifact::Residency::HostPinned, QType::BF16);
-    const auto mode = set == WeightSet::Default ? ProjectionForm::Q8 : ProjectionForm::Stored;
+    const auto mode = set == WeightSet::Dense8 ? ProjectionForm::Q8 : ProjectionForm::Stored;
     plan.head = projection(binder, plan.converted, {{"text/output_head", cfg.vocab_size}},
                            cfg.hidden, "text/final_hidden", mode);
     if (target_screen) {
@@ -125,7 +126,7 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions
     // Lossless 12-bit rows for the GDP input matrices and the head.
     // Their readers take both forms. The stored rows leave the device
     // before the KV pages and expert frames are allocated.
-    const auto pack = !lossless && set != WeightSet::Default
+    const auto pack = !lossless && set != WeightSet::Dense8
                           ? temporary_switches::integer("INFERNIX_TMP_MISTRAL5_P12", 2, 0, 2) : 0;
     const auto add_packed = [&](artifact::ObjectHandle object) {
         binder.mark_device_transient(object);
@@ -135,8 +136,19 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions
     for (const auto& layer : plan.layers) {
         const auto* gdp = std::get_if<GdpBinding>(&layer.mixer);
         if (pack && gdp) { add_packed(gdp->input); }
+        // The exact set holds the checkpoint-scaled matrices as BF16
+        // too. Its largest ones are packed alike.
+        if (pack && set == WeightSet::Exact) {
+            if (const auto* mqa = std::get_if<SparseMqaBinding>(&layer.mixer)) { add_packed(mqa->qkv); }
+            if (layer.ffn) {
+                add_packed(layer.ffn->up);
+                add_packed(layer.ffn->down);
+            }
+        }
     }
     if (pack == 2) { add_packed(plan.head); }
+    // One shared expert holds 23 times the escapes the others do.
+    if (pack && set == WeightSet::Exact) { plan.packed_bytes += 32ULL << 20; }
     plan.direct = std::move(binder).finish();
     if (draft) {
         std::vector<bool> selected(plan.direct.object_count);
@@ -158,6 +170,7 @@ TextTrunk load_trunk(const artifact::Reader& reader, TrunkPlan&& plan, DeviceCon
     if (stop.stop_requested()) { throw std::runtime_error("trunk load cancelled"); }
     TextTrunk trunk;
     trunk.lossless = plan.lossless;
+    trunk.exact = plan.exact;
     trunk.bf16_logits = plan.bf16_logits;
     trunk.config = std::move(plan.config);
     trunk.draft_weight_bytes = plan.draft_weight_bytes;

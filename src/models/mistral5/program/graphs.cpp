@@ -85,6 +85,28 @@ void Program::start_graphs(VramBudgetSource& vram, std::uint64_t allowance) {
             if (plan_.context > 2048) { capture(b, w, plan_.context, true, true); }
         }
     }
+    if (plan_.mtp && plan_.lanes == 1) {
+        // The tables and positions of the round just verified still name its columns.
+        for (int w = 2; w <= plan_.drafts + 1 && w < plan_.context; ++w) {
+            DecodeGraphDefinition definition;
+            definition.capture(stream, [&] {
+                const auto at = plan_.locations.bind(backing_).slice(0, 0, w - 1);
+                const bool identity = identity_drafts();
+                const auto slots = identity ? at : plan_.append.bind(backing_).slice(0, 0, w - 1);
+                const auto pages = identity ? plan_.positions.bind(backing_).slice(0, 0, plan_.pages_per_lane)
+                                                  .view({plan_.pages_per_lane, 1}) : table;
+                const SparseMqaCall pairs{
+                    .batch = {.block_tables = pages, .table_rows = plan_.rows.bind(backing_).slice(0, 0, 1),
+                              .positions = at, .batch = 1, .width = w - 1, .context_bound = plan_.context},
+                    .index_tables = pages, .index_slots = slots, .max_context = plan_.context,
+                    .every_key = plan_.every_key.bind(backing_)};
+                store_pairs(pairs, w);
+            });
+            auto& exec = histories_.emplace_back();
+            exec.instantiate(definition);
+            exec.upload(stream);
+        }
+    }
     CUDA_CHECK(cudaStreamSynchronize(stream));
     const auto memory = graph_memory(before, vram.query(), true);
     if (memory.spilled) { throw GraphMemoryExhausted("Mistral 5 CUDA graphs spilled to system memory"); }

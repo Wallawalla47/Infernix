@@ -603,7 +603,8 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
             throw std::logic_error("Mistral 5 invalid generation decision");
         }
     }
-    if (route_columns_) {
+    const auto settle = [&] {
+        if (!route_columns_) { return; }
         std::array<std::uint8_t, kMaxVerifyColumns> live{};
         for (std::size_t i = 0; i < decisions.size(); ++i) {
             std::fill_n(live.begin() + (i + pending.winner_) * pending.width_, decisions[i].accepted_tokens, std::uint8_t{1});
@@ -619,7 +620,7 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
         if (trace_ && std::any_of(decisions.begin(), decisions.end(), [](const auto& d) { return d.terminal; })) {
             trace_->flush();
         }
-    }
+    };
     if (pending.paths_) { commit_path(current_[0], pending, static_cast<int>(decisions[0].accepted_tokens)); }
     if (pending.width_ > 1) {
         // Rows of the replay planes are compact, state slots are
@@ -699,6 +700,8 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
         }
         if (d.terminal) { row.disposition = runtime::CommitDisposition::Finishable; }
     }
+    // The device folds and stores the round's history while the host does this.
+    settle();
     pending_ = 0;
     pending.owner_ = nullptr;
     result.timing = elapsed(start);
@@ -805,7 +808,8 @@ MemoryUsage Program::memory_usage() const noexcept {
     usage.device.kv_used = plan_.state.main.payload_bytes() / physical.capacity.main_kv_pages *
                            (pool_ ? pool_->allocated_pages() : 0);
     usage.device.staging = plan_.staging.bytes;
-    usage.device.workspace = plan_.main.bytes + plan_.experts.bytes + plan_.sample.bytes;
+    usage.device.workspace = plan_.main.bytes + plan_.experts.bytes + plan_.sample.bytes -
+                             (plan_.shared_staging ? plan_.staging.bytes : 0);
     usage.device.state = plan_.bytes - fixed - usage.device.staging - usage.device.workspace;
     if (cache_) {
         usage.device.experts = cache_->pool_bytes();

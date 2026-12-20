@@ -1,23 +1,27 @@
 #include "models/mistral5/execution/mtp.h"
+#include "models/mistral5/execution/trunk.h"
 
 #include "core/layout.h"
 #include "infernix/ops/kv_cache_append.h"
 #include "infernix/ops/resident_moe.h"
-#include "infernix/ops/residual_add.h"
 #include "infernix/ops/rows.h"
 #include "infernix/ops/wide_residual.h"
 
+#include <algorithm>
 #include <stdexcept>
 #include <type_traits>
 
 namespace infernix::models::mistral5 {
 namespace {
 
+// A draft step, or a short history, in decode's order. A prompt's history
+// takes the wide tiles: its bits reach only drafts, which the target checks.
 constexpr auto policy = ops::LinearPolicy::A16ColumnInvariant;
+constexpr int kShortHistory = 48;
 
 void project(const Tensor& x, const Weight& w, Tensor& out, WorkspaceArena& work, cudaStream_t stream) {
     auto scope = work.scope();
-    ops::linear(x, w, out, policy, work, stream);
+    ops::linear(x, w, out, x.ne[1] > kShortHistory ? ops::LinearPolicy::A16Only : policy, work, stream);
 }
 
 } // namespace
@@ -34,8 +38,10 @@ void mtp_stem(const MtpOperands& p, const Tensor& embedding, const Tensor& hidde
 std::size_t mtp_history_workspace_bytes(const MtpOperands& p, int n) {
     WorkspaceLayoutBuilder b;
     const auto scratch = [&](const Weight& w) {
-        const auto bytes = ops::linear_workspace_capacity_bytes(w.qtype, w.n, w.k, policy, 1, n);
-        if (bytes) { (void)b.alloc_bytes(bytes); }
+        const auto narrow = ops::linear_workspace_capacity_bytes(w.qtype, w.n, w.k, policy, 1, std::min(n, kShortHistory));
+        const auto wide = n > kShortHistory ? ops::linear_workspace_capacity_bytes(
+                                                  w.qtype, w.n, w.k, ops::LinearPolicy::A16Only, 1, n) : 0;
+        if (const auto bytes = std::max(narrow, wide)) { (void)b.alloc_bytes(bytes); }
     };
     (void)b.alloc(DType::BF16, {3072, n});
     {
@@ -93,40 +99,12 @@ void mtp_history(const MtpOperands& p, const Tensor& embedding, const Tensor& hi
 
 namespace {
 
+// The routed experts of `shortcut`, in scratch of their own.
 template <class Arena>
-void draft(const DraftBlock& p, int n, int context, const Tensor& embedding, const Tensor& hidden,
-           SparseMqaCache& cache, const SparseMqaCall& call, const std::uint16_t* relu2,
-           Tensor& output, Arena& work, cudaStream_t stream) {
+void routed_experts(const DraftBlock& p, int n, const Tensor& shortcut, const std::uint16_t* relu2, Tensor& routed,
+                    Arena& work, cudaStream_t stream) {
     constexpr bool run = std::is_same_v<Arena, WorkspaceArena>;
-    if (n < 1 || n > (2147483647 - 65535) / 10) { throw std::invalid_argument("MTP draft columns"); }
     auto frame = work.scope();
-    auto residual = work.alloc(DType::BF16, {3072, n});
-    auto shortcut = work.alloc(DType::BF16, {3072, n});
-    auto ffn_input = work.alloc(DType::BF16, {3072, n});
-    auto shared = work.alloc(DType::BF16, {3072, n});
-    auto routed = work.alloc(DType::BF16, {3072, n});
-    if constexpr (run) {
-        mtp_stem(p.stem, embedding, hidden, residual, ffn_input, work, stream);
-        ops::mtp_normalize(residual, p.shortcut_norm, nullptr, nullptr, shortcut, stream);
-        sparse_mqa(p.stem.attention, ffn_input, cache, call, shared, work, stream);
-        ops::residual_add(shared, residual, stream);
-        ops::mtp_normalize(residual, p.ffn_norm, nullptr, nullptr, ffn_input, stream);
-        ffn(p.shared, ffn_input, shared, work, stream);
-    } else {
-        {
-            auto stem = work.scope();
-            (void)work.alloc(DType::BF16, {6144, n});
-            const auto& w = p.stem.stem;
-            const auto bytes = ops::linear_workspace_capacity_bytes(w.qtype, w.n, w.k, policy, 1, n);
-            if (bytes) { (void)work.alloc_bytes(bytes); }
-        }
-        {
-            auto attention = work.scope();
-            (void)work.alloc_bytes(sparse_mqa_workspace_bytes(p.stem.attention, n, context, KvCacheStorage::BFloat16));
-        }
-        auto branch = work.scope();
-        (void)work.alloc_bytes(ffn_workspace_bytes(p.shared, n));
-    }
     ops::MoeRouting routing{work.alloc(DType::I32, {10, n}), work.alloc(DType::FP32, {10, n}),
                             work.alloc(DType::FP32, {n}), {}};
     auto results = work.alloc(DType::BF16, {768, 10 * n});
@@ -149,13 +127,54 @@ void draft(const DraftBlock& p, int n, int context, const Tensor& embedding, con
             }
         }
     }
+    if constexpr (run) { latent_output(p.latent, results, routing, routed, work, stream); }
+    else { (void)work.alloc_bytes(latent_workspace_bytes(p.latent, n)); }
+}
+
+template <class Arena>
+void draft(const DraftBlock& p, int n, int context, const Tensor& embedding, const Tensor& hidden,
+           SparseMqaCache& cache, const SparseMqaCall& call, const std::uint16_t* relu2,
+           Tensor& output, Arena& work, cudaStream_t stream, const ExpertStream* beside) {
+    constexpr bool run = std::is_same_v<Arena, WorkspaceArena>;
+    if (n < 1 || n > (2147483647 - 65535) / 10) { throw std::invalid_argument("MTP draft columns"); }
+    auto frame = work.scope();
+    auto residual = work.alloc(DType::BF16, {3072, n});
+    auto shortcut = work.alloc(DType::BF16, {3072, n});
+    auto ffn_input = work.alloc(DType::BF16, {3072, n});
+    auto shared = work.alloc(DType::BF16, {3072, n});
+    auto routed = work.alloc(DType::BF16, {3072, n});
+    WorkspaceLayoutBuilder branch;
+    routed_experts(p, n, {}, nullptr, routed, branch, nullptr);
+    const auto side = work.alloc_bytes(branch.peak_bytes());
     if constexpr (run) {
-        latent_output(p.latent, results, routing, routed, work, stream);
-        ops::residual_add(shared, routed, stream);
-        ops::residual_add(routed, residual, stream);
-        ops::mtp_normalize(residual, p.final_norm, nullptr, nullptr, output, stream);
+        mtp_stem(p.stem, embedding, hidden, residual, ffn_input, work, stream);
+        ops::mtp_normalize(residual, p.shortcut_norm, nullptr, nullptr, shortcut, stream);
+        if (beside) {
+            beside->ready.record(stream);
+            beside->ready.wait(beside->stream);
+        }
+        WorkspaceArena own(side);
+        routed_experts(p, n, shortcut, relu2, routed, own, beside ? beside->stream : stream);
+        if (beside) { beside->done.record(beside->stream); }
+        sparse_mqa(p.stem.attention, ffn_input, cache, call, shared, work, stream);
+        ops::mtp_add_normalize(shared, nullptr, residual, p.ffn_norm, ffn_input, stream);
+        ffn(p.shared, ffn_input, shared, work, stream);
+        if (beside) { beside->done.wait(stream); }
+        ops::mtp_add_normalize(shared, &routed, residual, p.final_norm, output, stream);
     } else {
-        (void)work.alloc_bytes(latent_workspace_bytes(p.latent, n));
+        {
+            auto stem = work.scope();
+            (void)work.alloc(DType::BF16, {6144, n});
+            const auto& w = p.stem.stem;
+            const auto bytes = ops::linear_workspace_capacity_bytes(w.qtype, w.n, w.k, policy, 1, n);
+            if (bytes) { (void)work.alloc_bytes(bytes); }
+        }
+        {
+            auto attention = work.scope();
+            (void)work.alloc_bytes(sparse_mqa_workspace_bytes(p.stem.attention, n, context, KvCacheStorage::BFloat16));
+        }
+        auto own = work.scope();
+        (void)work.alloc_bytes(ffn_workspace_bytes(p.shared, n));
     }
 }
 
@@ -165,17 +184,17 @@ std::size_t draft_workspace_bytes(const DraftBlock& p, int max_columns, int max_
     WorkspaceLayoutBuilder plan;
     SparseMqaCache cache;
     Tensor out;
-    draft(p, max_columns, max_context, {}, {}, cache, {}, nullptr, out, plan, nullptr);
+    draft(p, max_columns, max_context, {}, {}, cache, {}, nullptr, out, plan, nullptr, nullptr);
     return plan.peak_bytes();
 }
 
 void draft_forward(const DraftBlock& p, const Tensor& embedding, const Tensor& hidden,
                    SparseMqaCache& cache, const SparseMqaCall& call, const std::uint16_t* relu2,
-                   Tensor& output, WorkspaceArena& work, cudaStream_t stream) {
+                   Tensor& output, WorkspaceArena& work, cudaStream_t stream, const ExpertStream* beside) {
     if (!relu2 || cache.blocked.data || cache.layer.kv.storage != KvCacheStorage::BFloat16) {
         throw std::invalid_argument("MTP requires BF16 cache and routed activation table");
     }
-    draft(p, embedding.ne[1], call.max_context, embedding, hidden, cache, call, relu2, output, work, stream);
+    draft(p, embedding.ne[1], call.max_context, embedding, hidden, cache, call, relu2, output, work, stream, beside);
 }
 
 } // namespace infernix::models::mistral5

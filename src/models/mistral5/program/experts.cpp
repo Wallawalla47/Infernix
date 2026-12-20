@@ -19,9 +19,7 @@ Program::Stage::~Stage() {
 }
 
 void Program::Stage::start() {
-    int least = 0, greatest = 0;
-    CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
-    CUDA_CHECK(cudaStreamCreateWithPriority(&transfer, cudaStreamNonBlocking, greatest));
+    CUDA_CHECK(cudaStreamCreateWithFlags(&transfer, cudaStreamNonBlocking));
     for (auto& event : events) { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
 }
 
@@ -218,7 +216,7 @@ void Program::start_expert_history(const EngineOptions& o, std::string identity,
     if (cpu_assist_requested(o)) { start_cpu_assist(o, identity); }
     // Each waiting CPU merge warms the GPU's L2 cache with the next
     // block's route, then its first projection in the remaining budget.
-    if (cpu_ && !tier && plan_.lanes == 1 && o.mistral5_weights == Mistral5Weights::Served) {
+    if (cpu_ && !tier && plan_.lanes == 1) {
         // 24 and 48 MiB measured alike and ahead of none (§16.9).
         constexpr std::size_t kWarmBytes = 48ULL << 20;
         std::size_t bank = 0;
@@ -251,8 +249,7 @@ void Program::start_expert_history(const EngineOptions& o, std::string identity,
     // Full-bank prompts have the same staging geometry at every draft
     // depth, lane count and KV storage: a prompt call holds one lane.
     // Decode forks only in the profile its graphs were measured in.
-    const bool profile = plan_.lanes == 1 && o.mistral5_weights == Mistral5Weights::Served &&
-                         o.kv_cache == KvCacheStorage::Int8Group64;
+    const bool profile = plan_.lanes == 1 && o.kv_cache == KvCacheStorage::Int8Group64;
     if (cpu_ && !tier && (plan_.chunk >= 512 || profile)) {
         stage_.start();
         if (plan_.chunk >= 512) { start_ahead(); }
@@ -286,12 +283,8 @@ void Program::start_expert_history(const EngineOptions& o, std::string identity,
         }
         if (load.state) {
             const bool prior = load.source == eo::expert_cache::WarmStartSource::Calibrated;
-            // Single-lane INT8 K1 saved 97 ms on the first request
-            // at a cost of 0.87 s during startup. Elsewhere leave
-            // free frames to adopt staged records.
-            const bool full_prior = (tier && tier->exclusive) ||
-                (!tier && plan_.lanes == 1 && plan_.drafts == 1 && o.kv_cache == KvCacheStorage::Int8Group64 &&
-                 o.mistral5_weights == Mistral5Weights::Default);
+            // Leave free frames to adopt staged records.
+            const bool full_prior = tier && tier->exclusive;
             const auto slots = prior && !full_prior ? (cache_->frames() + 1) / 2 : cache_->frames();
             const auto loaded = cache_->warm_start(*load.state, 16, slots, device_.stream);
             expert_diagnostic(DiagnosticLevel::Info, "Mistral 5 seeded " + std::to_string(loaded) +
@@ -347,7 +340,9 @@ void Program::settle_experts(std::span<const std::uint8_t> live) {
         }
         trace_->append(r, std::span(trace_lanes_).first(r.rows), live, cache_->route_host(), cache_->route_stride());
     }
-    cache_->after_round(device_.stream, columns, budget, live);
+    // The next round of one request launches its drafts before the promotions take the link.
+    const bool hold = route_decode_ && plan_.auto_drafts && !proposals_.empty();
+    cache_->after_round(device_.stream, columns, budget, live, {}, hold);
     const auto& totals = cache_->stats();
     // Include wider decode rounds that could not reserve landing frames.
     if (route_decode_) {

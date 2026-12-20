@@ -557,7 +557,7 @@ def test_nano_parts_require_matching_weights_and_expert_inputs(tmp_path: Path) -
     rng = np.random.default_rng(32)
     a = write_arm(tmp_path, "first", *synthetic(rng, 8, 50, 2e-4, 0.002), windows=8)
     b = write_arm(tmp_path, "last", *synthetic(rng, 8, 50, 2e-4, 0.002), windows=8, first=8)
-    route = {"weights": "served", "reference_experts": "mxfp8"}
+    route = {"weights": "mixed8", "reference_experts": "mxfp8"}
     for name in ("ref0.bin", "ref8.bin"):
         edit_meta(tmp_path / name, identity={"mistral5": route, "kv_dtype": "fp8-blocked"})
     for part in (a, b):
@@ -578,7 +578,7 @@ def test_nano_parts_require_matching_weights_and_expert_inputs(tmp_path: Path) -
 
 def test_nano_noise_twin_perturbs_the_reference_not_the_candidate(tmp_path: Path) -> None:
     rng = np.random.default_rng(325)
-    route = {"weights": "served", "reference_experts": "mxfp8"}
+    route = {"weights": "mixed8", "reference_experts": "mxfp8"}
     ref = {"artifact": [{"name": "nano", "modified": 23}], "route": "design", "noise_seed": 0,
            "mistral5": route, "kv_dtype": "fp8-blocked", "logits_dtype": "fp32",
            "prefill_signature": "mistral5-reference-mxfp8-fp8-blocked"}
@@ -586,7 +586,7 @@ def test_nano_noise_twin_perturbs_the_reference_not_the_candidate(tmp_path: Path
     t = write_arm(tmp_path / "t", "twin", *synthetic(rng, 8, 50, 2e-4, 0.002), windows=8, route="noise_twin")
     edit_meta(tmp_path / "ref0.bin", identity=ref)
     edit_meta(t.parent / "ref0.bin", identity=ref)
-    edit_meta(a, artifact="nano", reference_identity=ref, kv_dtype="int8", load={"mistral5": {"weights": "default"}})
+    edit_meta(a, artifact="nano", reference_identity=ref, kv_dtype="int8", load={"mistral5": {"weights": "dense8"}})
     load = {"mistral5": route, "prefill_signature": ref["prefill_signature"]}
     settings = dict(artifact="nano", arm="prefill", reference_identity=ref, kv_dtype="fp8-blocked", logits_dtype="fp32", load=load,
                     noise_seed=20261022, noise_scale=1., noise_units=511)

@@ -130,6 +130,7 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
         if (const auto* gdp = std::get_if<GdpOperands>(&layer.mixer)) {
             auto p = *gdp;
             p.policy = prompt_mma ? ops::LinearPolicy::A16Only : kPolicy;
+            p.routes = q8_routes;
             if constexpr (run) {
                 auto& state = call.recurrent[recurrent++];
                 if (!call.segments.empty()) {
@@ -154,6 +155,7 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
             auto p = std::get<SparseMqaOperands>(layer.mixer);
             p.policy = kPolicy;
             p.prompt = call.prompt;
+            p.bf16_mma = prompt_mma && trunk.exact;
             p.routes = q8_routes;
             if constexpr (run) {
                 auto& cache = call.attention[attention++];
@@ -173,6 +175,7 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
         if (branch) {
             branch->policy = kPolicy;
             branch->prompt = call.prompt;
+            branch->bf16_mma = prompt_mma && trunk.exact;
             branch->routes = q8_routes;
         }
         const auto* ffn = branch ? &*branch : nullptr;
@@ -279,7 +282,7 @@ void trunk_forward(const TextTrunk& trunk, const Tensor& ids, TrunkCall& call, T
         call.readout.ne[1] != static_cast<int>(trunk.layers.size()))) {
         throw std::invalid_argument("invalid Mistral 5 readout");
     }
-    if (call.embedded.data && (!trunk.vision || batch.batch != 1 || call.records ||
+    if (call.embedded.data && (batch.batch != 1 || call.records ||
         call.embedded.dtype != DType::BF16 || !call.embedded.is_contiguous() ||
         call.embedded.ne[0] != 3072 || call.embedded.ne[1] != n || call.embedded.numel() != 3072LL * n)) {
         throw std::invalid_argument("invalid Mistral 5 input embeddings");

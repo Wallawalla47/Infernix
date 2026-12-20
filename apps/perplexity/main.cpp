@@ -131,8 +131,8 @@ std::string usage_text() {
            "        Qwen4-35B-A3B's NVFP4 prompt experts, three A4 terms by default)\n"
            "       [--a8-activations] (8-bit activations where infernix-serve's option takes them;\n"
            "        not on the reproducible or lossless route)\n"
-           "       [--weights default|served|exact] (Mistral 5 uses served when omitted, exact for --lossless,\n"
-           "        default explicitly selects the lossy Q8 set)\n"
+           "       [--weights dense8|mixed8|exact] (Mistral 5 uses dense8 when omitted, mixed8 for --reference and\n"
+           "        --a8-activations, exact for --lossless)\n"
            "       [--reference-experts mxfp8|bf16] (Mistral 5 --reference, default mxfp8)\n"
            "       [--q8-weights] (8-bit weights where infernix-serve's option takes them: Inkling 2;\n"
            "        not on the reproducible or lossless route)\n"
@@ -820,7 +820,7 @@ int run(Options options, const std::shared_ptr<spdlog::logger>& logger,
            load.ablate_sidecar.empty() ? nlohmann::json(nullptr) : nlohmann::json(load.ablate_sidecar)},
           {"q8_weights", engine.options().q8_weights}, // resolved: --a8-activations implies it (Inkling 2)
           {"q8_weights_requested", options.q8_weights},
-          {"weights", load.weights_converted_at_load ? load.weights_converted_at_load->weight_set : "default"},
+          {"weights", load.weights_converted_at_load ? load.weights_converted_at_load->weight_set : "exact"},
           {"reference_experts", options.reference && load.weights_converted_at_load
               ? json(options.reference_experts == infernix::Mistral5ReferenceExperts::Bf16 ? "bf16" : "mxfp8")
               : json(nullptr)},

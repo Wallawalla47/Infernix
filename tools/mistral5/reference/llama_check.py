@@ -315,7 +315,7 @@ def compare_native(folder, profile):
     sequences = meta["sequences"]
     if (header["sequences"] != sequences or [s["index"] for s in sequences] != [0, 8, 16, 24] or
             meta["route"] != "lossless" or meta["load"]["mistral5"]["weights"] != "exact" or
-            header["signature"] != "mistral5-a16" or header["profile"] not in {"exact", "served"}):
+            header["signature"] != "mistral5-a16" or header["profile"] not in {"exact", "mixed8", "dense8"}):
         raise ValueError("native and audited profiles are inconsistent")
     exact = np.memmap(folder / "exact.f32", mode="r", dtype="<f4").reshape(-1, VOCAB)
     if len(exact) != sum(len(s["positions"]) for s in sequences):

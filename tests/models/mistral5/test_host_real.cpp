@@ -102,11 +102,11 @@ void test(const char* path) {
     check(reference == score(false), "stale A16 binding");
     o.expert_a16_activations = false;
     o.prefill_chunk = 3;
-    o.mistral5_weights = Mistral5Weights::Default;
-    const auto d4 = score(false);
-    check(reference != d4 && score(true) == d4, "stale Q8 binding");
-    o.mistral5_weights = Mistral5Weights::Served;
-    check(reference == score(false), "served rebind");
+    o.mistral5_weights = Mistral5Weights::Dense8;
+    const auto dense = score(false);
+    check(reference != dense && score(true) == dense, "stale Q8 binding");
+    o.mistral5_weights = Mistral5Weights::Mixed8;
+    check(reference == score(false), "mixed8 rebind");
     o.logits_dtype = LogitsDtype::BF16;
     const auto bf16 = score(false);
     check(bf16 != reference && bf16 == score(true), "stale logits precision");

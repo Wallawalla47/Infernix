@@ -83,14 +83,14 @@ def test_mistral5_preserves_reference_coverage_and_operand_selection(tmp_path: P
         assert windows == list(range(certify.main_windows()))
     assert "--weights" not in commands["ref-mistral5-lossless"]
     assert "--design" not in commands["twin-mistral5-exact"]
-    for key, weights in (("mistral5", "served"), ("mistral5-exact", "exact"), ("mistral5-q8", "default")):
+    for key, weights in (("mistral5", "mixed8"), ("mistral5-exact", "exact"), ("mistral5-q8", "dense8")):
         native = commands[f"arm-{key}-main-bf16-prefill-default"]
         assert value(native, "--weights") == weights
         assert value(commands["twin-" + key], "--weights") == weights
         assert value(native, "--reference") == value(commands["twin-" + key], "--reference")
     codec = commands["ref-mistral5-design-fp8-blocked"]
     assert "design-bf16" in value(codec, "--reference")
-    assert value(codec, "--weights") == "served" and value(codec, "--reference-experts") == "mxfp8"
+    assert value(codec, "--weights") == "mixed8" and value(codec, "--reference-experts") == "mxfp8"
     for arm in ("prefill", "decode-one", "decode-stress"):
         argv = commands["arm-mistral5-main-int8-" + arm]
         assert value(argv, "--kv-dtype") == "int8" and "design-fp8-blocked" in value(argv, "--reference")

@@ -120,11 +120,11 @@ int main() {
                                          [&](const auto& block) { return block.ffn == ffn; });
             check(it != cfg.blocks.end(), "missing block");
             exercise(reader, *it, m::WeightSet::Exact, device);
-            exercise(reader, *it, m::WeightSet::Served, device);
+            exercise(reader, *it, m::WeightSet::Mixed8, device);
             std::puts("Lossless FFN");
             exercise(reader, *it, m::WeightSet::Exact, device, true);
         }
-        exercise(reader, std::nullopt, m::WeightSet::Default, device);
+        exercise(reader, std::nullopt, m::WeightSet::Dense8, device);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

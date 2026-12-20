@@ -631,9 +631,8 @@ void draft_rows(const char* path) {
 
 // The paths the default route selects beside a trial's candidate.
 std::vector<std::string> with_prompt_paths(Mistral5Weights weights, std::vector<std::string> candidates = {}) {
-    if (weights == Mistral5Weights::Served) {
-        candidates.insert(candidates.begin(), {"mxfp4-bf16-prompt", "bf16-prompt-mma", "q8-dual-int8"});
-    }
+    if (weights != Mistral5Weights::Exact) { candidates.insert(candidates.begin(), "q8-dual-int8"); }
+    candidates.insert(candidates.begin(), {"mxfp4-bf16-prompt", "bf16-prompt-mma"});
     return candidates;
 }
 
@@ -649,27 +648,21 @@ void target_trial(const char* path, Mistral5Weights weights) {
     control.context_cache.enabled = false;
     control.fast_paths = true;
     auto candidate = control;
-    if (weights == Mistral5Weights::Served) {
-        // The default route runs the screen here.
-        control.fast_path_exclusions = {FastPath::ScreenedLmHead};
-    } else {
-        candidate.fast_path_candidates = {FastPath::ScreenedLmHead};
-    }
+    // The default route runs the screen.
+    control.fast_path_exclusions = {FastPath::ScreenedLmHead};
     const auto baseline = Engine::plan(control);
     const auto plan = Engine::plan(candidate);
     const auto plane = 262144ULL * (3072 / 4 + 3072 / 64 * 2);
     check(baseline.fits && plan.fits &&
           plan.vram.weights_bytes == baseline.vram.weights_bytes + plane,
           "wrong target screen weight charge");
-    if (weights == Mistral5Weights::Served) {
-        // Several lanes keep the full head by default.
-        auto several = candidate;
-        several.max_concurrency = 2;
-        auto named = several;
-        named.fast_path_candidates = {FastPath::ScreenedLmHead};
-        check(Engine::plan(named).vram.weights_bytes == Engine::plan(several).vram.weights_bytes + plane,
-              "screen selected for several lanes");
-    }
+    // Several lanes keep the full head by default.
+    auto several = candidate;
+    several.max_concurrency = 2;
+    auto named = several;
+    named.fast_path_candidates = {FastPath::ScreenedLmHead};
+    check(Engine::plan(named).vram.weights_bytes == Engine::plan(several).vram.weights_bytes + plane,
+          "screen selected for several lanes");
     for (int i = 0; i < 4; ++i) {
         auto bad = candidate;
         bad.fast_path_candidates = {FastPath::ScreenedLmHead};
@@ -761,7 +754,7 @@ void target_trial(const char* path, Mistral5Weights weights) {
 void sampled_trial(const char* path) {
     EngineOptions o;
     o.artifact_path = path;
-    o.mistral5_weights = Mistral5Weights::Served;
+    o.mistral5_weights = Mistral5Weights::Mixed8;
     o.max_context = 192;
     o.prefill_chunk = 128;
     o.expert_state_off = true;
@@ -1119,8 +1112,9 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (target) {
-            target_trial(path, Mistral5Weights::Served);
-            target_trial(path, Mistral5Weights::Default);
+            target_trial(path, Mistral5Weights::Mixed8);
+            target_trial(path, Mistral5Weights::Dense8);
+            target_trial(path, Mistral5Weights::Exact);
             return 0;
         }
         test(path, indexed);

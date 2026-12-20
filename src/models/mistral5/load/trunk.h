@@ -49,6 +49,7 @@ struct TrunkPlan {
     artifact::ParameterReference embedding;
     artifact::ObjectHandle head;
     std::optional<artifact::ParameterReference> target_screen;
+    bool exact = false;
     WideReadBinding readout;
     std::optional<DraftBinding> draft;
     std::optional<VisionBinding> vision;
@@ -96,6 +97,7 @@ struct TextTrunk {
     std::vector<LayerParameters> layers;
     Weight embedding, head;
     std::optional<Weight> target_screen;
+    bool exact = false; // every dense matrix as the checkpoint stores it
     WideRead readout;
     std::optional<DraftBlock> draft;
     std::optional<VisionTower> vision;

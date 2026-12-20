@@ -15,6 +15,7 @@ struct GdpOperands {
     Tensor norm;                 // BF16 [64,24]
     float eps;
     ops::LinearPolicy policy = ops::LinearPolicy::A16Only;
+    ops::LinearRoutes routes = ops::LinearRoutes::Exact; // prompt calls' Q8 route, set by the call
     bool lossless = false;
     const LoraLayer* lora = nullptr;
 };

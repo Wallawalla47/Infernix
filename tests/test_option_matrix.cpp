@@ -57,7 +57,7 @@ const std::vector<std::vector<std::string>> kRows = {
     {"--loop-adapter", "loop.safetensors", "--loop-default-passes", "2"},
     {"--loop-adapter", "loop.safetensors", "--loop-cd-omega", "0.5"},
     {"--q8-weights"},
-    {"--weights", "served"},
+    {"--weights", "mixed8"},
     {"--weights", "exact"},
     {"--expert-ram-mib", "1024"},
     {"--expert-ram-layout", "exclusive"},

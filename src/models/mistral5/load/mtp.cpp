@@ -18,7 +18,7 @@ MtpBinding bind_mtp_attention(artifact::Binder& binder, LoadMatrixPlan& plan) {
     };
     return {norm("mtp/embedding_norm"), norm("mtp/hidden_norm"), norm("mtp/attention_norm"),
             projection(binder, plan, {{"mtp/stem", 3072}}, 6144, "mtp/stem_input", ProjectionForm::Draft),
-            bind_sparse_mqa(binder, plan, std::nullopt, WeightSet::Default)};
+            bind_sparse_mqa(binder, plan, std::nullopt, WeightSet::Dense8)};
 }
 
 MtpOperands mtp_operands(const MtpBinding& b, const artifact::MaterializedArtifact& backing,
@@ -135,8 +135,8 @@ DraftBinding bind_draft(artifact::Binder& binder, LoadMatrixPlan& plan, const Te
         return part.object;
     };
     DraftBinding b{bind_mtp_attention(binder, plan),
-                   bind_latent(binder, plan, std::nullopt, WeightSet::Default, cfg),
-                   bind_ffn(binder, plan, std::nullopt, WeightSet::Default, cfg.relu2_clamp),
+                   bind_latent(binder, plan, std::nullopt, WeightSet::Dense8, cfg),
+                   bind_ffn(binder, plan, std::nullopt, WeightSet::Dense8, cfg.relu2_clamp),
                    packed ? packed_bank() : bank(true), packed ? std::nullopt : std::optional{bank(false)},
                    norm("mtp/moe/pre_norm"), norm("mtp/ffn_norm"), norm("mtp/final_norm")};
     if (b.down && binder.reader().geometry(b.up_or_bank).format != binder.reader().geometry(*b.down).format) {

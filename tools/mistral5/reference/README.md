@@ -100,7 +100,7 @@ correct rounding.
 For M1 set `INFERNIX_TEST_MISTRAL5_REFERENCE=1` and leave the
 lossless test switch unset. Use R1-SB and R1-SB-native in separate
 fresh directories. The public Engine and tapped calls must resolve
-to served weights, BF16 KV and explicitly selected BF16 expert inputs.
+to `mixed8` weights, BF16 KV and explicitly selected BF16 expert inputs.
 The default MXFP8 expert activation route is a different comparison.
 
 For R1-S8 (served) and R1-E8 (exact), use those respective slice

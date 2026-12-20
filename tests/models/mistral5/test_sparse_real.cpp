@@ -543,12 +543,12 @@ int main() {
         if (!path || !*path) { return 77; }
         artifact::Reader reader(path);
         run(reader, m::WeightSet::Exact, nullptr);
-        run(reader, m::WeightSet::Served, nullptr);
-        run(reader, m::WeightSet::Default, nullptr);
+        run(reader, m::WeightSet::Mixed8, nullptr);
+        run(reader, m::WeightSet::Dense8, nullptr);
         if (t::cuda_unavailable()) { return 77; }
         DeviceContext device;
         run(reader, m::WeightSet::Exact, &device);
-        run(reader, m::WeightSet::Served, &device);
+        run(reader, m::WeightSet::Mixed8, &device);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

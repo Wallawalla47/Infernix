@@ -198,6 +198,43 @@ int check_upload_group(const infernix::DeviceContext& ctx) {
     return failures;
 }
 
+// store_pinned_group: each source's words reach its own pinned destination and nothing beside them is written, with an
+// empty entry and sizes off the block's, and a size that is no whole word is refused.
+int check_store_group(const infernix::DeviceContext& ctx) {
+    constexpr std::size_t kWords = 4096;
+    std::uint32_t *src = nullptr, *dst = nullptr;
+    CUDA_CHECK(cudaMalloc(&src, kWords * 4));
+    CUDA_CHECK(cudaMallocHost(&dst, kWords * 4));
+    std::vector<std::uint32_t> words(kWords), expected(kWords, 0xEEEEEEEEU);
+    for (std::size_t i = 0; i < kWords; ++i) { words[i] = static_cast<std::uint32_t>(i * 2654435761U + 3); }
+    CUDA_CHECK(cudaMemcpy(src, words.data(), kWords * 4, cudaMemcpyHostToDevice));
+    std::copy(expected.begin(), expected.end(), dst);
+    struct Part { std::size_t to, from, count; };
+    const Part parts[] = {{0, 9, 1}, {3, 100, 127}, {140, 0, 0}, {150, 1000, 700}, {900, 2000, 128}};
+    std::array<infernix::PinnedResult, 5> results;
+    for (std::size_t g = 0; g < 5; ++g) {
+        const auto& p = parts[g];
+        results[g]    = {dst + p.to, src + p.from, p.count * 4};
+        for (std::size_t i = 0; i < p.count; ++i) { expected[p.to + i] = words[p.from + i]; }
+    }
+    infernix::store_pinned_group(results, ctx.stream);
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+    int failures = 0;
+    if (!std::equal(expected.begin(), expected.end(), dst)) {
+        std::cerr << "store_pinned_group delivered other words\n";
+        ++failures;
+    }
+    try {
+        const infernix::PinnedResult odd{dst, src, 6};
+        infernix::store_pinned_group({&odd, 1}, ctx.stream);
+        std::cerr << "store_pinned_group accepted a partial word\n";
+        ++failures;
+    } catch (const std::invalid_argument&) {}
+    CUDA_CHECK(cudaFreeHost(dst));
+    CUDA_CHECK(cudaFree(src));
+    return failures;
+}
+
 // upload_pinned_when: the copy waits for the published word, reads the data written after the
 // launch (not the poison before it), counts its waits, and a graph replay with a new expected
 // word rejects the word an earlier round left in place.
@@ -519,7 +556,7 @@ int main(int argc, char** argv) {
     failures += check_context(ctx, "ctx");
     failures += check_pinned_gate(ctx);
     failures += check_memory_exhausted(ctx);
-    failures += check_upload_snapshot(ctx) + check_upload_group(ctx);
+    failures += check_upload_snapshot(ctx) + check_upload_group(ctx) + check_store_group(ctx);
     int* device_value = nullptr;
     int* host_value   = nullptr;
     CUDA_CHECK(cudaMalloc(&device_value, sizeof(int)));

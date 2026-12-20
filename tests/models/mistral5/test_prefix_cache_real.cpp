@@ -57,7 +57,7 @@ void compare(Engine& engine, const std::vector<TokenId>& prompt, unsigned reuse)
 void select_prompt_paths(EngineOptions& o) {
     if (!std::getenv("INFERNIX_TEST_MISTRAL5_FAST")) { return; }
     o.fast_paths = true;
-    o.mistral5_weights = Mistral5Weights::Served;
+    o.mistral5_weights = Mistral5Weights::Dense8;
     o.fast_path_candidates = {FastPath::Bf16PromptMma, FastPath::Mxfp4Bf16Prompt, FastPath::Q8DualInt8};
 }
 
@@ -224,7 +224,7 @@ void exercise_replies(const char* file, bool mtp) {
     o.context_cache.host_capacity_bytes = 1536ULL << 20;
     o.context_cache.hybrid.tool_call_hold = std::chrono::seconds(30);
     o.fast_paths = true;
-    o.mistral5_weights = Mistral5Weights::Served;
+    o.mistral5_weights = Mistral5Weights::Dense8;
     o.fast_path_candidates = {FastPath::FreeCacheResume};
     if (mtp) {
         o.speculative.backend = SpeculativeBackend::Mtp;
@@ -333,7 +333,7 @@ void restart(const char* file) {
     o.kv_capacity = KvCapacityPolicy::automatic();
     o.prefill_chunk = 128;
     o.kv_cache = KvCacheStorage::Int8Group64;
-    o.mistral5_weights = Mistral5Weights::Default;
+    o.mistral5_weights = Mistral5Weights::Dense8;
     o.context_cache.host_capacity_bytes = 128ULL << 20;
     auto& saved = o.context_cache.hybrid;
     saved.persistent_file = dir / "prefix.cache";
@@ -418,7 +418,7 @@ void restart(const char* file) {
     // invalidates both the carried hidden vector and the whole trunk.
     // So does another prompt route on the same weights.
     const auto original = o;
-    if (o.fast_path_candidates.empty()) { o.mistral5_weights = Mistral5Weights::Served; }
+    if (o.fast_path_candidates.empty()) { o.mistral5_weights = Mistral5Weights::Mixed8; }
     else {
         o.fast_path_candidates.clear();
         o.fast_paths = false;

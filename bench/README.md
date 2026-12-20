@@ -95,7 +95,7 @@ primes the decode graphs before warmups and measured repetitions.
 ## CLI
 
 ```text
-infernix_bench --weights <artifact.infernix> [--weight-set default|served|exact]
+infernix_bench --weights <artifact.infernix> [--weight-set dense8|mixed8|exact]
           [--corpus <ids-path>] [--prompt-ids <ids-path>]
           [--temperature <f> [--top-p <f>] [--top-k <n>] [--min-p <f>]] [--seed <n>] [--stop-at-eos]
           [--route-trace <path>]
@@ -152,8 +152,8 @@ time. Prompt times include the first token. This measures drafting on a
 small chat sample and does not qualify model quality.
 
 The drafting check also follows the Engine when `--weights` is
-omitted. Pass `--weights default` to reproduce the Q8
-runs or `--weights exact` for the stored matrices. Use `--seeded` to
+omitted. Pass `--weights mixed8` to keep the recurrent layers in 16 bits
+or `--weights exact` for the stored matrices. Use `--seeded` to
 start each depth with a fresh calibrated expert cache and `--sample`
 to use the model sampling preset with seed 9017. `--spec-min-p P`
 applies the same confidence threshold to all nonzero depths.
@@ -165,7 +165,7 @@ Use `--compare-screens` on a `--proposal --screen-heads` artifact
 to compare the same indexed Q4 proposals with and without the
 2-bit candidate screen. Omit `--spec-min-p` for that experiment.
 
-Use `--sampled-abba 1 --weights served` on that same artifact to time the
+Use `--sampled-abba 1 --weights mixed8` on that same artifact to time the
 sampled MTP candidate at one draft. Replace 1 with another depth up to 7.
 This mode starts four fresh, calibrated servers with the indexed screen.
 Both arms sample targets at seed 9017. In order, they use greedy proposals,

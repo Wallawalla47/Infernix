@@ -231,8 +231,8 @@ int test_cli_contract() {
     failures += expect(!parse_for_test({"infernix_bench", "--weights", "model.ninfer"}).q8_weights &&
                            parse_for_test({"infernix_bench", "--weights", "model.ninfer", "--q8-weights"}).q8_weights,
                        "--q8-weights is an opt-in flag");
-    failures += expect(parse_for_test({"bench", "--weights", "m.infernix", "--weight-set", "served"}).weight_set ==
-                           infernix::Mistral5Weights::Served, "benchmark selects served weights independently of the artifact");
+    failures += expect(parse_for_test({"bench", "--weights", "m.infernix", "--weight-set", "mixed8"}).weight_set ==
+                           infernix::Mistral5Weights::Mixed8, "benchmark selects served weights independently of the artifact");
     failures += expect_throws<std::invalid_argument>(
         [] { (void)parse_for_test({"bench", "--weights", "m.infernix", "--weight-set", "q4"}); },
         "unknown weight set refused");

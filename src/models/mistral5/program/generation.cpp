@@ -260,7 +260,7 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
     } else if (decode) { call.source_slots = call.destination_slots = selectors; }
     auto hidden = prompt_rows(PromptRows::Hidden, n);
     trunk_forward(model_, ids, call, hidden, nullptr, main_, expert_, device_.execution_view(),
-                  {device_.transfer_stream, ready_, done_});
+                  experts_beside());
     if (head && !(decode && model_.target_screen)) {
         const int scores = verify ? n : batch;
         auto logits = plan_.logits.bind(backing_).slice(1, 0, scores);
@@ -278,13 +278,33 @@ void Program::decode_head(std::span<const SequenceHandle> rows, int width, runti
     const auto stream = device_.stream;
     const auto hidden = plan_.hidden.bind(backing_).slice(1, 0, n);
     auto logits = plan_.logits.bind(backing_).slice(1, 0, n);
+    support_ = 0;
     bool eligible = n <= ops::kScreenedHeadMaxColumns;
-    for (std::size_t i = 0; eligible && i < rows.size(); ++i) {
+    bool sampled = plan_.support.region.bytes && n <= kSupportColumns && !plan_.sampled_drafts;
+    float margin = 0;
+    for (std::size_t i = 0; (eligible || sampled) && i < rows.size(); ++i) {
         const auto& request = lane(rows[i]).options;
         const auto& s = request.sampling;
-        eligible = s.temperature == 0 && !s.presence_penalty && !s.frequency_penalty &&
-                   request.constraint.empty() &&
-                   !(masks && (masks->constrained(i) || masks->reasoning_ban(i).close >= 0));
+        const bool plain = !s.presence_penalty && !s.frequency_penalty && request.constraint.empty() &&
+                           !(masks && (masks->constrained(i) || masks->reasoning_ban(i).close >= 0));
+        eligible &= plain && s.temperature == 0;
+        sampled &= plain && s.temperature > 0 && !s.top_k && s.top_p >= 1 && s.min_p > 0;
+        // The rows min_p keeps lie within T log(1 / min_p) of the best logit. The rest is for the screen's error.
+        const float wanted = sampled ? s.temperature * std::log(1 / s.min_p) + 3.0F : 0.0F;
+        sampled &= wanted <= 12.0F && (!i || wanted == margin);
+        margin = wanted;
+    }
+    if (sampled) {
+        const auto& head = model_.head;
+        WorkspaceArena work(plan_.sample.bind(backing_));
+        auto counts = plan_.support.bind(backing_).slice(0, 0, n);
+        const bool rows_bf16 = head.qtype == QType::BF16;
+        const Tensor matrix = rows_bf16 ? Tensor(const_cast<void*>(head.qdata), DType::BF16, {head.k, head.n}) : Tensor{};
+        ops::screened_head_support(hidden, matrix, rows_bf16 ? Weight{} : head, *model_.target_screen, head.n,
+                                   {margin, kSupportRows}, logits, counts, work, stream);
+        if (model_.bf16_logits) { ops::round_bf16_in_place(logits, stream); }
+        support_ = n;
+        return;
     }
     if (!eligible) {
         vocabulary_logits(model_, hidden, logits, main_, stream);
@@ -299,6 +319,12 @@ void Program::decode_head(std::span<const SequenceHandle> rows, int width, runti
         ops::screened_head_logits(hidden, {}, head, *model_.target_screen, head.n, {}, logits, work, stream);
     }
     if (model_.bf16_logits) { ops::round_bf16_in_place(logits, stream); }
+}
+
+void Program::whole_head(int columns) {
+    support_ = 0;
+    auto logits = plan_.logits.bind(backing_).slice(1, 0, columns);
+    vocabulary_logits(model_, plan_.hidden.bind(backing_).slice(1, 0, columns), logits, main_, device_.stream);
 }
 
 namespace {
@@ -362,7 +388,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
         }
         recurrent = std::span(sequence).first(recurrent.size());
     }
-    const Tensor embedded = !decode && model_.vision ? image_input(rows.front(), ids) : Tensor{};
+    Tensor embedded = !decode && model_.vision ? image_input(rows.front(), ids) : Tensor{};
     if (cpu_ && decode) { cpu_->wake(); }
     using Cache = runtime::expert_offload::ExpertResidency;
     Cache::LeaseHold hold;
@@ -402,7 +428,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
         TrunkWorkspace need{};
         if (wide) {
             need = prompt_workspace_bytes(model_, n, plan_.context, plan_.state.spec.storage, plan_.prompt_experts,
-                                          plan_.q8_dual_int8);
+                                          plan_.bf16_prompt_mma, plan_.q8_dual_int8);
         }
         const auto scratch = wide ? prompt_loan_bytes(need) + prompt_rows_bytes(n) : 0;
         std::size_t staging = 0;
@@ -442,6 +468,11 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
             }
         }
     }
+    if (!decode && batch == 1 && plan_.mtp && !embedded.data) {
+        // The trunk and the draft history read the same rows.
+        embedded = prompt_rows(PromptRows::Embeddings, n);
+        ops::embedding(ids, model_.embedding, embedded, stream);
+    }
     if (cache_) { cache_->before_round(stream, !model_.lossless && decode); }
     if (ring.data) { copy_ahead(ring); }
     if (decode && !graphs_.empty()) {
@@ -469,6 +500,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
             throw;
         }
     }
+    support_ = 0;
     if (decode && head && model_.target_screen) { decode_head(rows, width, masks, batch); }
     if (plan_.drafts && !verify) {
         for (int i = 0; i < batch; ++i) { record_history(rows[i], i * width, width, false, embedded); }
@@ -628,9 +660,15 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, bool decode, ru
     ops::sample(logits, out, vocab, configs, positions, decode ? ops::kSamplePurposeDecode : ops::kSamplePurposePrefill,
                 workspace, stream, full);
     auto* drawn = static_cast<int*>(results_->data());
-    CUDA_CHECK(cudaMemcpyAsync(drawn, out.data, n * sizeof(int), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaMemcpyAsync(drawn + n, faults.data, n * sizeof(int), cudaMemcpyDeviceToHost, stream));
-    sync();
+    const std::array<PinnedResult, 3> told{{{drawn, out.data, n * sizeof(int)}, {drawn + n, faults.data, n * sizeof(int)},
+                                            {drawn + 2 * n, support_ ? plan_.support.bind(backing_).data : nullptr,
+                                             support_ * sizeof(int)}}};
+    read_results(told);
+    if (support_ && std::any_of(drawn + 2 * n, drawn + 3 * n, [](int kept) { return kept >= kSupportRows; })) {
+        // A support may have been cut: the round draws again from the whole head.
+        whole_head(n);
+        return draw(rows, decode, provider, readout);
+    }
     std::copy_n(drawn, n, result.tokens_.begin());
     std::copy_n(drawn + n, n, failed.begin());
     for (int i = 0; i < n; ++i) {

@@ -33,10 +33,13 @@ inline Weight decoded_weight(const Weight& packed, const Tensor& rows) {
     return w;
 }
 
-// A prompt call's policy for one matrix. Q8 has wide tiles whose bits
-// do not depend on the width either, but differ from decode's.
-inline ops::LinearPolicy call_policy(const Weight& weight, ops::LinearPolicy policy, bool prompt) {
-    return prompt && weight.qtype == QType::Q8_G32_FP16 ? ops::LinearPolicy::A16Only : policy;
+// A prompt call's policy for one matrix. Q8, and BF16 with `mma`,
+// have wide tiles whose bits do not depend on the width either, but
+// differ from decode's.
+inline ops::LinearPolicy call_policy(const Weight& weight, ops::LinearPolicy policy, bool prompt, bool mma) {
+    const bool wide = weight.qtype == QType::Q8_G32_FP16 ||
+                      (mma && (weight.qtype == QType::BF16 || weight.qtype == QType::BF16_P12));
+    return prompt && wide ? ops::LinearPolicy::A16Only : policy;
 }
 
 // Whole dense projections share the same scratch lifetime in the

@@ -132,9 +132,9 @@ CONFIGS = (
     Config("q4m", "q4m", "qwen4", True,
            ("--spec", "dflash2", "--draft-tokens", "auto", "--lm-head-draft")),
     Config("mistral5", "mistral5", "mistral5", True, NANO_MTP, specdist=True,
-           representative=True, weights="served"),
+           representative=True, weights="mixed8"),
     Config("mistral5-exact", "mistral5", "mistral5", False, NANO_MTP, weights="exact"),
-    Config("mistral5-q8", "mistral5", "mistral5", True, NANO_MTP, weights="default"),
+    Config("mistral5-q8", "mistral5", "mistral5", True, NANO_MTP, weights="dense8"),
 )
 
 

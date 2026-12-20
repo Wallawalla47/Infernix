@@ -28,6 +28,9 @@ constexpr int kMaxLanes = 8;
 constexpr int kMaxDrafts = 7;
 constexpr int kMaxVerifyColumns = kMaxLanes * (kMaxDrafts + 1);
 constexpr int kMaxPaths = 3;
+// A sampled round of up to this many columns draws from its screened head's rows, at most this many a column.
+constexpr int kSupportColumns = 8;
+constexpr int kSupportRows = 256;
 
 // A one-row round's draft tree as its root-to-leaf paths. Path 0 is the
 // main chain. Each path is verified as a row of the same lane, with its

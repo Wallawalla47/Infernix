@@ -120,7 +120,7 @@ def main():
         parser.error("expected a feasible frame count and distinct positive depths")
     artifact, serve = args.artifact.resolve(strict=True), args.serve.resolve(strict=True)
     info = qualify(artifact, args.report)
-    info.update(frames=args.frames, head=args.head, weights="served", kv="int8", sample_seed=9017, levels={})
+    info.update(frames=args.frames, head=args.head, weights="mixed8", kv="int8", sample_seed=9017, levels={})
     other = None
     if args.control:
         other = json.loads(args.control.read_text(encoding="utf-8"))
@@ -134,7 +134,7 @@ def main():
     os.environ["INFERNIX_TMP_MISTRAL5_DRAFT_FRAMES"] = str(args.frames)
     for depth in [0, *args.depths]:
         trace = folder / f"k{depth}.trace"
-        rows = measure(serve, artifact, folder, depth, seeded=True, weights="served", head=args.head, trace=trace)
+        rows = measure(serve, artifact, folder, depth, seeded=True, weights="mixed8", head=args.head, trace=trace)
         requests = list(pair_rounds(read_trace(trace), rows, args.frames, depth))
         targets = [{k: r[k] for k in ("phase", "name", "ids", "finish")} |
                    {"tokens": r["timings"]["prompt_n"]} for r in rows]

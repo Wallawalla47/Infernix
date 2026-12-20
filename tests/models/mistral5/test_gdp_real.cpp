@@ -191,7 +191,7 @@ void exercise(const artifact::Reader& reader, m::WeightSet set, DeviceContext& d
     constants.copy_from_host(host.get(), sizeof(*host));
     const auto backing = artifact::materialize(reader, std::move(binder).finish(), device);
     auto converted = models::load_matrices(reader, plan, &device);
-    check(plan.matrices.size() == (set == m::WeightSet::Default ? 2 : 0), "GDP weight set");
+    check(plan.matrices.size() == (set == m::WeightSet::Dense8 ? 2 : 0), "GDP weight set");
     for (const auto& item : plan.matrices) { check_q8(reader, item, converted); }
     auto p = m::gdp_operands(binding, backing, converted, static_cast<m::GdpConstants*>(constants.p));
     p.policy = ops::LinearPolicy::A16ColumnInvariant;
@@ -278,8 +278,8 @@ int main() {
         if (!path || !*path || t::cuda_unavailable()) { return 77; }
         artifact::Reader reader(path);
         DeviceContext device;
-        exercise(reader, m::WeightSet::Default, device);
-        exercise(reader, m::WeightSet::Served, device);
+        exercise(reader, m::WeightSet::Dense8, device);
+        exercise(reader, m::WeightSet::Mixed8, device);
         std::puts("Lossless GDP projections and recurrence");
         exercise(reader, m::WeightSet::Exact, device, true);
         return 0;

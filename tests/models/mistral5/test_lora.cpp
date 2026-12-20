@@ -183,8 +183,8 @@ void scoring(const char* path) {
         return std::move(result.logits);
     };
     for (int mode = 0; mode < 4; ++mode) {
-        o.mistral5_weights = mode == 0 ? Mistral5Weights::Default :
-                             mode == 1 || mode == 3 ? Mistral5Weights::Served : Mistral5Weights::Exact;
+        o.mistral5_weights = mode == 0 ? Mistral5Weights::Dense8 :
+                             mode == 1 || mode == 3 ? Mistral5Weights::Mixed8 : Mistral5Weights::Exact;
         o.lossless = mode >= 2;
         o.reference = mode == 3;
         o.lora_path.clear();
@@ -225,7 +225,7 @@ void scoring(const char* path) {
 
 void generation(const char* path, bool mild) {
     auto o = options(path);
-    o.mistral5_weights = Mistral5Weights::Served;
+    o.mistral5_weights = Mistral5Weights::Mixed8;
     o.kv_cache = KvCacheStorage::Int8Group64;
     sw::TempDir dir("nano_generation_lora");
     auto modules = factors(5);

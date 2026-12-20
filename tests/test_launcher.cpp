@@ -513,7 +513,7 @@ void test_library() {
                   flag_value(defaults, "--max-concurrency") == "1" && flag_value(defaults, "--kv-dtype") == "int8" &&
                   flag_value(defaults, "--draft-tokens") == "auto" &&
                   !has_flag(defaults, "--no-prefix-reuse") &&
-                  flag_value(defaults, "--max-context") == "8192" && !supports_context_auto(nano) &&
+                  flag_value(defaults, "--max-context") == "262144" && !supports_context_auto(nano) &&
                   supports_option(serve_table(), nano, "--weights"), "Nano automatic draft defaults");
             auto plain = nano;
             plain.has_mtp = false;
@@ -523,15 +523,15 @@ void test_library() {
                          "--expert-state", "off", "--prefix-cache-file", "history"};
             check(option_support_json(serve_table(), nano).at("fp8_blocked").get<bool>() &&
                   strip_unsupported_options(serve_table(), blocked, nano).empty(), "Nano cache options");
-            Args saved = {"--weights", "served", "--vision", "--spec", "mtp", "--q8-weights"};
+            Args saved = {"--weights", "mixed8", "--vision", "--spec", "mtp", "--q8-weights"};
             (void)strip_unsupported_options(serve_table(), saved, nano);
-            check(saved == Args{"--weights", "served", "--vision", "--spec", "mtp"} &&
+            check(saved == Args{"--weights", "mixed8", "--vision", "--spec", "mtp"} &&
                   supports_option(serve_table(), nano, "--vision-offload") &&
                   supports_option(serve_table(), nano, "--vision-max-merged"), "Nano MTP with Pixtral");
             auto no_vision = nano;
             no_vision.has_vision = false;
             (void)strip_unsupported_options(serve_table(), saved, no_vision);
-            check(saved == Args{"--weights", "served", "--spec", "mtp"}, "Nano text-only artifact");
+            check(saved == Args{"--weights", "mixed8", "--spec", "mtp"}, "Nano text-only artifact");
             Args exact = {"--lossless", "--weights", "exact", "--spec", "off", "--kv-dtype", "bf16", "--vision"};
             (void)strip_unsupported_options(serve_table(), exact, no_vision);
             check(exact == Args{"--lossless", "--weights", "exact", "--spec", "off", "--kv-dtype", "bf16"},

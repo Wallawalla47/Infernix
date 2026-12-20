@@ -155,11 +155,8 @@ EngineOptions normalize_options(EngineOptions engine_options, models::Architectu
     if (engine_options.mistral5_reference_experts) {
         throw std::invalid_argument("--reference-experts requires Mistral 5");
     }
-    if (engine_options.mistral5_weights == Mistral5Weights::Automatic) {
-        engine_options.mistral5_weights = Mistral5Weights::Default;
-    }
-    if (engine_options.mistral5_weights != Mistral5Weights::Default) {
-        throw std::invalid_argument("--weights served and exact require Mistral 5");
+    if (engine_options.mistral5_weights != Mistral5Weights::Automatic) {
+        throw std::invalid_argument("--weights requires Mistral 5");
     }
     if (muse) {
         architecture = models::Architecture::MuseGlimmer;

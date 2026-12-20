@@ -89,6 +89,7 @@ struct ProgramLayout {
     // Device bytes held at the start, backed pages included.
     [[nodiscard]] std::size_t device_bytes() const;
     LayoutRegion main, experts, staging;
+    bool shared_staging = false; // the end of `experts`
     LayoutRegion vision_window; // aliases main + expert scratch between rounds
     std::size_t vision_required = 0;
     // The widest call main and experts hold, and the loan of one chunk
@@ -102,6 +103,7 @@ struct ProgramLayout {
     LayoutRegion sample;
     TensorRegion draft_ids, carry, previous, embeddings, draft_hidden, winners, acceptance, counts_copy;
     TensorRegion confidence; // of one row's drafts, a column each
+    TensorRegion support;    // rows the screened head kept for each sampled column
     bool dynamic_ablation = false;
     TensorRegion cut_switch;
     TensorRegion draft_candidates, draft_q;
@@ -166,7 +168,8 @@ enum class PromptRows : int { Hidden, Previous, Embeddings, Count };
     return static_cast<std::size_t>(PromptRows::Count) * ((3072ULL * 2 * columns + 255) / 256 * 256);
 }
 [[nodiscard]] TrunkWorkspace prompt_workspace_bytes(const TextTrunk& trunk, int columns, int context,
-                                                    KvCacheStorage storage, PromptExperts prompt, bool q8_dual_int8 = false);
+                                                    KvCacheStorage storage, PromptExperts prompt, bool bf16_prompt_mma,
+                                                    bool q8_dual_int8);
 [[nodiscard]] std::size_t prompt_loan_bytes(const TrunkWorkspace& need) noexcept;
 [[nodiscard]] ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
                                          std::uint32_t physical_pages, WorkspaceLoans loans = {},
@@ -337,6 +340,8 @@ private:
     [[nodiscard]] Tensor prompt_rows(PromptRows which, int n) const;
     DeviceSpan lent_rows_;
     void record_history(SequenceHandle s, int offset, int width, bool first_ready = false, Tensor embedded = {});
+    // Its graphs' body: the pairs of columns 1 to width - 1 of the only lane's round, and its carry.
+    void store_pairs(const SparseMqaCall& pairs, int width);
     // Drafts one row and reads their confidence: the drafts to verify.
     int propose_ahead(SequenceHandle s, int drafts, std::span<const PinnedUpload> inputs);
     // The drafts a row can verify this round, or nothing when its
@@ -464,8 +469,14 @@ private:
     [[nodiscard]] std::size_t ahead_bytes(int columns, std::size_t room) const;
     void copy_ahead(DeviceSpan ring);
     std::uint64_t graph_allowance_ = 0, graph_bytes_ = 0;
-    std::vector<DecodeGraphExecutable> graphs_, proposals_;
+    std::vector<DecodeGraphExecutable> graphs_, proposals_, histories_;
     std::array<float, kMaxDrafts> odds_{}; // the last proposal's confidence
+    int support_ = 0; // the round's columns drawn from a screened support
+    void read_results(std::span<const PinnedResult> results);
+    void whole_head(int columns);
+    [[nodiscard]] ExpertStream experts_beside() {
+        return {device_.transfer_stream, ready_, done_};
+    }
     int proposed_ = 0;                     // its drafts, and its time
     double proposal_ms_ = 0;
 };

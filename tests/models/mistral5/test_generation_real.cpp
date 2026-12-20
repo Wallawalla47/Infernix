@@ -105,8 +105,8 @@ void test(const char* path) {
         const auto& cache = engine.options().context_cache;
         check(!cache.enabled && cache.host_capacity_bytes == 0 && cache.hybrid.device_snapshot_slots == 0,
               "unresolved prefix capacity in request log or metrics");
-        check(loaded && plan.weights_converted_at_load && loaded->weight_set == "served" &&
-              plan.weights_converted_at_load->weight_set == "served" &&
+        check(loaded && plan.weights_converted_at_load && loaded->weight_set == "dense8" &&
+              plan.weights_converted_at_load->weight_set == "dense8" &&
               !loaded->q8_head_parameters && loaded->q8_projection_parameters == 1233125376 &&
               !loaded->mxfp8_parameters &&
               loaded->matrices == 88 && loaded->seconds.value_or(0.0) > 0 &&
@@ -256,7 +256,7 @@ void test(const char* path) {
     query.top_k = 1;
     query.logits_positions = {0, 1, 2, 3, 4, 5};
     const auto oracle = scoring.score_tokens(ids, static_cast<std::uint32_t>(prompt.size()), query);
-    // Served Q8 matrices sum generated tokens in another order than a
+    // Q8 matrices sum generated tokens in another order than a
     // prompt, so only the prompt's own row has scoring's exact bits.
     check(oracle.logits.size() == cached_logits.size() &&
           std::equal(oracle.logits.begin(), oracle.logits.begin() + 262144, cached_logits.begin()),

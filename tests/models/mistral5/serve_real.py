@@ -74,7 +74,7 @@ def check_conversion(row, mode):
     if mode != "default":
         q8 = head = 0
     expected = {
-        "weight_set": mode, "matrices": {"default": 209, "served": 88, "exact": 0}[mode],
+        "weight_set": mode, "matrices": {"dense8": 209, "mixed8": 88, "exact": 0}[mode],
         "mxfp8_parameters": mx, "q8_projection_parameters": q8, "q8_head_parameters": head,
         "bf16_bytes": 2 * (mx + q8 + head), "encoded_bytes": mx // 32 * 33 + (q8 + head) // 32 * 34,
         "seconds": None,
@@ -85,7 +85,7 @@ def check_conversion(row, mode):
 
 def check_plans(executable, artifact, common):
     with tempfile.TemporaryDirectory() as directory:
-        for mode in ("served", "exact", "default", "implicit"):
+        for mode in ("mixed8", "exact", "dense8", "implicit"):
             path = os.path.join(directory, mode + ".json")
             weights = [] if mode == "implicit" else ["--weights", mode]
             subprocess.run([executable, artifact, *common, *weights, "--plan", path],
@@ -95,7 +95,7 @@ def check_plans(executable, artifact, common):
             if not plan["fits"]:
                 raise AssertionError(plan["error"])
             conversion = plan["weights_converted_at_load"]
-            check_conversion(conversion, "served" if mode == "implicit" else mode)
+            check_conversion(conversion, "dense8" if mode == "implicit" else mode)
             print(mode, "converted BF16 bytes", conversion["bf16_bytes"], "to", conversion["encoded_bytes"])
 
 

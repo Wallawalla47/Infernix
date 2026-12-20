@@ -142,8 +142,8 @@ int main() {
         if (!path || !*path || t::cuda_unavailable()) { return 77; }
         artifact::Reader reader(path);
         DeviceContext device;
-        verify(reader, m::WeightSet::Default, device);
-        verify(reader, m::WeightSet::Served, device);
+        verify(reader, m::WeightSet::Dense8, device);
+        verify(reader, m::WeightSet::Mixed8, device);
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());
