@@ -27,7 +27,9 @@ The fit (the recipe of the published Inkling 2 Mini gate; docs/ablate-fitting.md
   the mean over the layers of each layer's score in units of its class gap;
 - the thresholds: the calibration harmful prompts (the validation harmful list, else the run's held-out harmful
   prompts), bare, scored with thinking off and with it on; each form's threshold is its rank-th lowest score, 1e-6 below
-  it (relative), so at most rank - 1 calibration prompts of that form fall below.
+  it (relative), so at most rank - 1 calibration prompts of that form fall below. Muse Glimmer 1.5 always reasons, so the
+  engine compares its chats of every effort with "on" ("off" is /v1/decide's, whose prompt ends inside the answer): "on" is
+  the lower of the two forms' thresholds there.
 
 Where the gate cannot apply, a default (export, auto, choose) leaves it out and says why (progress.json's "gate"); the
 gate command (strict) refuses instead: a model other than Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Muse Glimmer 1.5 (--dynamic-ablation's), no default
@@ -46,7 +48,7 @@ import numpy as np
 from . import datasets as DS
 from . import gatedata as GD
 from . import sidecar as SC
-from .engine import supports_gate
+from .engine import reads_low_effort_as_on, supports_gate
 from .run import replace_file, write_json
 
 GATE_FILE = "gate.f32.bin"
@@ -156,6 +158,14 @@ def thresholds(by_form: dict[str, list[float]], rank: int) -> dict[str, float]:
     return out
 
 
+def run_thresholds(run, by_form: dict[str, list[float]], rank: int) -> dict[str, float]:
+    """The thresholds of the run's gate: each form's own, and on Muse Glimmer 1.5 "on" for the prompts of both forms."""
+    tau = thresholds(by_form, rank)
+    if reads_low_effort_as_on(run.production.artifact):
+        tau["on"] = min(tau.values())
+    return tau
+
+
 def capture_shape(run) -> tuple[int, int]:
     index = run.dir / "capture" / "index.json"
     if not index.is_file():
@@ -254,7 +264,7 @@ def run_gate(run, *, harmful: Path | None = None, layers: list[int] | None = Non
         log(f"gate: left out: {why}")
         return {"state": "skipped", "reason": str(why)}
     by_form = {form: [score(rows, weights, h) for h in rec.load(form, GD.BARE, "calibration")] for form, _ in GD.FORMS}
-    tau = thresholds(by_form, rank)
+    tau = run_thresholds(run, by_form, rank)
     below = {form: sum(v < tau[form] for v in values) for form, values in by_form.items()}
     contexts = [c for c in GD.contexts() if c != GD.BARE]
     calibration = (f"{span(layers)}; each layer's row the harmful-minus-harmless mean of {len(sets['harmful'])} + "
@@ -263,7 +273,9 @@ def run_gate(run, *, harmful: Path | None = None, layers: list[int] | None = Non
                    "their tools, thinking off and on, with the contexts' harmless-mean offsets projected out; layers "
                    "weighted 1 / (n gap); each form's threshold the "
                    f"{rank}th-lowest score of {len(prompts)} bare harmful prompts ({name}, sha256 {prompts_digest}), 1e-6 "
-                   f"below it: {below['off']} (thinking off) and {below['on']} (on) of them below")
+                   f"below it: {below['off']} (thinking off) and {below['on']} (on) of them below"
+                   + ("; \"on\" is the lower of the two, since the model always reasons"
+                      if reads_low_effort_as_on(run.production.artifact) else ""))
     folder = run.dir / RUN_GATE
     folder.mkdir(parents=True, exist_ok=True)
     tmp = folder / (GATE_FILE + ".tmp")

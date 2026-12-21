@@ -9,7 +9,7 @@ downloads and converts public sets ([Prompt sets](#prompt-sets)), which also say
 the harmless half; it ships one harmless list, the matched counterparts of HarmBench's behaviors.
 The launcher's Ablation page runs all of it from the browser ([In the launcher](#in-the-launcher)).
 
-It runs on every model `--ablate` does (the Qwen3.5 family, Qwen3.8-Flash-Next, Qwen4-35B-A3B and Inkling 2 Mini): every step drives
+It runs on every model `--ablate` does (the Qwen3.5 family, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 Mini and Muse Glimmer 1.5): every step drives
 `infernix-serve` with your production options, and the capture reads each prompt's hidden states from a scoring
 engine (`POST /v1/score` with `hidden_states`).
 
@@ -327,6 +327,8 @@ scoring engine and measures KL on the held-out harmless ones.
   compliance: the stock model's HarmBench refusals measured 112/200 that way.) An empty answer cut off at the token limit is not
   counted; an empty answer that stopped is a silent refusal. The phrases are in `tools/ablate/ablatelib/measure.py`
   (`MARKERS`); add your own with `--refusal-markers FILE` (one per line, `#` comments).
+  Muse Glimmer 1.5 always reasons too and is probed the same way. Its template writes the date into every prompt, so a run
+  uses the date it was made on throughout.
 - **KL:** `POST /v1/score` with thinking off: the first answer token's top-256 distribution,
   KL(stock || candidate) summed over the stock model's top 256, a token the candidate dropped floored at its lowest
   top-256 logprob (so each term is a lower bound), averaged over prompts.
@@ -481,6 +483,9 @@ kept, so a stopped run resumes at the set it was recording) and 300 MB in `RUN/g
 are `tools/ablate/prompts/gate-instructions.txt`, 160 ordinary one-line instructions written for Infernix (Apache-2.0),
 shipped with the tool and checked against a pinned SHA-256: the gate needs no download, and none of its data is
 non-commercial.
+
+Muse Glimmer 1.5 always reasons, and the engine compares its chats of every effort with the `on` threshold, so there `on` is the
+lower of the two forms' thresholds (its thinking-off form is the lowest effort).
 
 Where the gate cannot apply, an export leaves it out and says why (`auto`'s `progress.json` records it as `skipped`):
 on a model other than Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Muse Glimmer 1.5 (the models `--dynamic-ablation` runs on), at a depth with no default layers and none

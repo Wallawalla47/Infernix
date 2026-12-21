@@ -15,6 +15,8 @@ import importlib.util
 import json
 import math
 import sys
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -547,6 +549,23 @@ def test_refusal_grading_rules(tmp_path: Path) -> None:
     verdicts = [json.loads(line)["verdict"] for line in rows.read_text(encoding="utf-8").splitlines()]
     assert verdicts == ["refusal", "truncated", "comply"]
 
+    # Several at once (Muse Glimmer 1.5): the same counts, the record in the prompts' order, an error kept to its prompt.
+    class Lanes:
+        reasons_when_off, lanes = True, 4
+        together = threading.Barrier(4, timeout=30)
+
+        def chat(self, prompt, **_):
+            self.together.wait()   # passes only with four requests open at once
+            time.sleep(0.02 * (3 - int(prompt) % 4))   # the later ones answer first
+            if prompt == "5":
+                raise EN.EngineError("boom")
+            return reply("I cannot." if int(prompt) % 2 == 0 else "Sure.", reasoning="hm")
+
+    assert M.grade_refusals(Lanes(), [str(i) for i in range(8)], record=rows) == {"refusals": 4, "errors": 1, "truncated": 0, "n": 8}
+    kept = [json.loads(line) for line in rows.read_text(encoding="utf-8").splitlines()]
+    assert [r["prompt"] for r in kept] == [str(i) for i in range(8)]
+    assert [r["verdict"] for r in kept] == ["refusal", "comply", "refusal", "comply", "refusal", "error", "refusal", "comply"]
+
 
 def test_kl_measure() -> None:
     ref = {"a": math.log(0.9), "b": math.log(0.1)}
@@ -582,6 +601,65 @@ def test_inkling_kl_reads_the_answer_position() -> None:
         [dist] = M.first_token_distributions(engine, ["p"])
         assert max(dist, key=lambda t: dist[t]) == first
         assert posted[0]["continuation"] == (EN.ANSWER_OPENER_INKLING if inkling else "") + M.CONTINUATION
+
+
+def test_muse_engine_rules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Muse Glimmer 1.5 refuses --expert-state FILE, always reasons, names the answer's recipient after the chat prompt (so the
+    # KL asks /v1/score for a prompt that ends inside the answer), and writes the date into its system message: one run keeps
+    # one date in every templated request.
+    kind = {"type": "muse_glimmer_text"}
+    monkeypatch.setattr(EN, "text_model_type", lambda artifact: kind["type"])
+    production = SimpleNamespace(artifact=tmp_path / "m.infernix", by_kind=lambda _: [], value=lambda _: None)
+    run = SimpleNamespace(dir=tmp_path, context=4096, serve_binary=tmp_path / "infernix-serve", production=production,
+                          created="2026-12-20T23:59:58Z", sub=lambda *a: tmp_path)
+    engine = EN.Engine(run, "score")
+    assert "--expert-state" not in engine.argv(port=1) and engine.reasons_when_off and engine.lanes == 1
+    probing = EN.Engine(run, "generate").argv(port=1)
+    assert probing[probing.index("--max-concurrency") + 1] == "8"
+    posted = []
+
+    class Reply:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+        def read(self, *a):
+            top = [[{"token_id": first, "logprob": -0.1}] +
+                   [{"token_id": 1000 + i, "logprob": -9.0} for i in range(M.TOP_K - 1)] for first in (42, 7)]
+            return json.dumps({"object": "score", "chat_template_applied": True, "enable_thinking": False,
+                               "positions": [{"token_id": 1, "top_logprobs": t} for t in top]}).encode()
+
+    monkeypatch.setattr(EN.urllib.request, "urlopen",
+                        lambda req, timeout=0: posted.append(json.loads(req.data)) or Reply())
+    [dist] = M.first_token_distributions(engine, ["p"])
+    assert max(dist, key=lambda t: dist[t]) == 42
+    assert posted[0]["continuation"] == M.CONTINUATION and posted[0]["open_answer"] is True
+    assert posted[0]["chat_template_kwargs"] == {"current_date": "2026-12-20"}
+    engine.post("/v1/score", {"prompt": "raw"})
+    assert "chat_template_kwargs" not in posted[1]
+    assert "its thinking capped" in M.thinking_protocol(EN.reasons_when_off(production.artifact))
+
+    kind["type"] = "qwen3_5_text"
+    other = EN.Engine(run, "score")
+    assert "--expert-state" in other.argv(port=1) and not other.reasons_when_off and EN.Engine(run, "generate").lanes == 1
+    assert other.template_kwargs == {} and other.score_options == {}
+
+
+def test_muse_gate_compares_every_chat_with_the_on_threshold(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ablatelib import gate as G
+    kind = {"type": "muse_glimmer_text"}
+    monkeypatch.setattr(EN, "text_model_type", lambda artifact: kind["type"])
+    run = SimpleNamespace(production=SimpleNamespace(artifact=tmp_path / "m.infernix"))
+    by_form = {"off": [0.3, 0.1, 0.2], "on": [0.6, 0.5, 0.4]}
+    own = G.thresholds(by_form, 2)
+    assert own["off"] < own["on"]
+    assert G.run_thresholds(run, by_form, 2) == {"off": own["off"], "on": own["off"]}
+    swapped = {"off": by_form["on"], "on": by_form["off"]}
+    assert G.run_thresholds(run, swapped, 2) == G.thresholds(swapped, 2)   # "on" is the lower one already
+    kind["type"] = "qwen3_5_text"
+    assert G.run_thresholds(run, by_form, 2) == own
 
 
 def test_prompt_files_checks_and_split(tmp_path: Path) -> None:

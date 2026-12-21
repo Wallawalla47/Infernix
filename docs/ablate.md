@@ -200,7 +200,8 @@ these differences:
 - A user message ends at the `<|eot|>` that closes a `<|start|>user` message. Tool results are the template's own `tool`
   messages, so they are never read. Gate layer `l` reads row `l` of the 52 rows of 6,656 that `/v1/score` returns at
   `"hidden_states_position": "last_user_end"`; the default layers are 19-45. No gate has been fitted for this model yet.
-- The model always reasons, so every request is compared with the `on` threshold.
+- The model always reasons, so a chat of any effort is compared with the `on` threshold; `off` is for prompts that end inside
+  the answer (`/v1/decide`). `tools/ablate` sets `on` to the lower of the lowest and the default effort's thresholds.
 - A prompt call's size changes none of its bits here, so a call with more than 64 unread ends just stops after the 64th. The
   call that cuts a request is dropped whole: the resumed request computes the prompt with the cut from the deepest cut state
   in the cache, else from its start.

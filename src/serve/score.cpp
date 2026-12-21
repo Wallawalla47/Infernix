@@ -24,9 +24,9 @@ using Json = RequestJson;
 // Template options that only mean something when the template renders the prompt.
 constexpr std::array<std::string_view, 4> kTemplateFields{"enable_thinking", "preserve_thinking",
                                                           "chat_template_kwargs", "reasoning_effort"};
-constexpr std::array<std::string_view, 9> kScoreFields{"model",        "prompt", "messages", "tools",
+constexpr std::array<std::string_view, 10> kScoreFields{"model",        "prompt", "messages", "tools",
                                                        "apply_chat_template", "continuation",
-                                                       "top_k", "hidden_states", "hidden_states_position"};
+                                                       "top_k", "hidden_states", "hidden_states_position", "open_answer"};
 
 bool known_field(std::string_view key) {
     for (const std::string_view field : kScoreFields) {
@@ -140,6 +140,15 @@ ScoreRequest parse_score_request(const Json& body) {
             bad_request("hidden_states must be true or false", "hidden_states", "invalid_hidden_states");
         }
         request.hidden_states = body.at("hidden_states").get<bool>();
+    }
+    if (present(body, "open_answer")) {
+        if (!body.at("open_answer").is_boolean()) {
+            bad_request("open_answer must be true or false", "open_answer", "invalid_open_answer");
+        }
+        request.chat.open_answer = body.at("open_answer").get<bool>();
+        if (request.chat.open_answer && !request.apply_chat_template) {
+            bad_request("open_answer needs apply_chat_template true", "open_answer", "invalid_open_answer");
+        }
     }
     if (present(body, "hidden_states_position")) {
         const Json& position = body.at("hidden_states_position");

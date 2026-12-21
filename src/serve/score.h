@@ -33,7 +33,8 @@ struct ScoreRequest {
     bool apply_chat_template = false;
     std::string prompt;
     // The prompt's turns and template options (enable_thinking, chat_template_kwargs,
-    // reasoning_effort) under apply_chat_template, parsed by the Chat Completions parser.
+    // reasoning_effort) under apply_chat_template, parsed by the Chat Completions parser. Its open_answer is the body's
+    // "open_answer": the prompt ends where the reply's answer starts, as /v1/decide's does.
     GenerationRequest chat;
     // Encoded as raw text after the prompt; every one of its tokens is a scored position.
     std::string continuation;
