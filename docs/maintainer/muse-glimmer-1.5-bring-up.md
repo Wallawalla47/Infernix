@@ -169,7 +169,7 @@ The Engine refuses these options by name:
 
 ## 5. Measurements
 
-Windows 11, RTX 5090 (PCIe Gen5 x8), CUDA 13.4, `sm_120a`, 19 and 20 December 2026, greedy unless stated otherwise.
+Windows 11, RTX 5090 (PCIe Gen5 x8), CUDA 13.4, `sm_120a`, 19 to 21 December 2026, greedy unless stated otherwise.
 
 ### 5.1 Quality
 
@@ -208,7 +208,6 @@ default route's perplexity differs from the 16-bit one's by +0.18 % (English ref
 | `fp8` | 4.8309 | +0.13 % | 4.3029 | +0.05 % |
 | `nvfp4` | 4.8393 | +0.30 % | 4.3067 | +0.14 % |
 | `k4v2` | 4.8545 | +0.61 % | 4.3258 | +0.58 % |
-| `vq2` | 4.9678 | +2.96 % | 4.4204 | +2.78 % |
 
 **Against the BF16 model** the release was quantized from, on 224 positions of 12 held-out prompts: mean KL 0.0876 on the default route
 and 0.0637 with 16-bit activations, median 0.0105 and 0.0112. A few positions set the means, so 224 positions do not separate the two.
@@ -224,15 +223,15 @@ One request. The prompts of a row end at the same tokens.
 
 | Prompt | First token, `bf16` | `int8` (default) | Decode, no drafter, `bf16` | `int8` | Decode, DFlash2, `bf16` | `int8` |
 |---|---:|---:|---:|---:|---:|---:|
-| 256 | 20.5 ms | 20.5 ms | 96.5 tok/s | 96.3 tok/s | 359 tok/s | 386 tok/s |
-| 1,024 | 66.5 ms | 66.4 ms | 96.3 tok/s | 96.0 tok/s | | 369 tok/s |
+| 256 | 20.5 ms | 20.5 ms | 96.5 tok/s | 96.3 tok/s | | 411 tok/s |
+| 1,024 | 66.5 ms | 66.4 ms | 96.3 tok/s | 96.0 tok/s | | 416 tok/s |
 | 2,048 | 121.6 ms | 121.6 ms | 95.8 tok/s | 95.7 tok/s | | |
-| 4,096 | 260 ms | 261 ms | 95.5 tok/s | 95.4 tok/s | 315 tok/s | 331 tok/s |
-| 32,768 | 2,800 ms | 2,642 ms | 91.9 tok/s | 91.3 tok/s | 264 tok/s | |
+| 4,096 | 260 ms | 261 ms | 95.5 tok/s | 95.4 tok/s | | 375 tok/s |
+| 32,768 | 2,800 ms | 2,642 ms | 91.9 tok/s | 91.3 tok/s | | |
 | 131,072 (one run) | 18,218 ms | 15,387 ms | 80.9 tok/s | 80.5 tok/s | | |
 
-Only the last column was measured after the last group of speed changes. Those make the `bf16` drafted rates too low and the first
-tokens 1 to 2 % too long. The drafted rates are means over 24 texts and depend strongly on the text: single passages gave 177 to 791 tok/s.
+Only the last column was measured after the changes of 20 and 21 December, which make the first tokens 1 to 2 % sooner and leave decoding without
+the drafter as it was (−0.1 to −0.2 %). The drafted rates are means over 24 texts and depend strongly on the text.
 The first token comes as soon with the drafter loaded as without it. Without the drafter decoding is near the limit the memory sets:
 reading the weights once a token allows about 120 tok/s.
 
@@ -245,7 +244,8 @@ The other KV formats save memory, not time, because only INT8 has integer attent
 | `fp8` | 264 ms | 2,905 ms | 95.2 tok/s | 90.3 tok/s |
 | `nvfp4` | 262 ms | 2,844 ms | 95.2 tok/s | 90.4 tok/s |
 | `k4v2` | 265 ms | 2,947 ms | 91.9 tok/s | 86.7 tok/s |
-| `vq2` | 266 ms | 2,942 ms | 91.8 tok/s | 86.7 tok/s |
+
+Since the decoder of 21 December a prompt of 32,768 tokens runs 2.6 % faster with `nvfp4` than its row says, and decoding 1.5 %.
 
 A new turn after a cached conversation, the prompt call alone:
 
@@ -254,15 +254,15 @@ A new turn after a cached conversation, the prompt call alone:
 | 64 | 15.7 ms | 17.9 ms | 26.6 ms |
 | 400 | 46.7 ms | 57.7 ms | 104.8 ms |
 
-Several requests with the drafter, 1,024-token prompts and 256 new tokens each, the sum over the requests: 424 tok/s for two, 681 for four
-and 1,015 for eight. Eight sampled requests gave 736 tok/s.
+Several requests with the drafter, 1,024-token prompts and 256 new tokens each, the sum over the requests: 633 tok/s for two, 902 for four
+and 1,199 for eight. Eight sampled requests gave 894 tok/s.
 
 Through `infernix-serve` with eight lanes:
 
 | | Time |
 |---|---:|
 | A decision (`/v1/decide`) of one question | 39 ms |
-| A decision of eight questions over one text | 310 ms |
+| A decision of eight questions over one text | 96 ms |
 | First token of a first turn of about 400 tokens | 51 ms |
 | First token of a second turn that adds a long message | 42 ms |
 | First token of a second turn that adds a short one | 31 ms |
@@ -281,16 +281,39 @@ What the larger changes gave, each against the same build without it or the buil
 | A request with a presence penalty, which now drafts, greedy, 12 texts | 94.5 tok/s | 289.3 tok/s |
 | The last group of kernel changes, drafted decoding after 4,096 tokens, 24 texts | 311 tok/s | 331 tok/s |
 | Draft lengths of their own for eight lanes, 5 texts | 937 tok/s | 1,015 tok/s |
+| Trees for every request in every round, with the changes below, drafted decoding after 256 tokens, 24 texts | 386 tok/s | 411 tok/s |
+| The same after 4,096 tokens | 332 tok/s | 375 tok/s |
+| The same, four requests, 5 texts | 770 tok/s | 902 tok/s |
+| The same, eight requests | 1,012 tok/s | 1,199 tok/s |
+| A sampled request's drafts share the noise of the target's draw, after 4,096 tokens | 199 tok/s | 221 tok/s |
+| The same, eight requests | 781 tok/s | 894 tok/s |
+| The drafter's MLP from two 4-bit terms, eight requests | 1,104 tok/s | 1,197 tok/s |
+| The head finds a greedy winner itself, four requests | 827 tok/s | 866 tok/s |
+| Each row of a round drawn on its own route, eight requests of which one or four use a whole-vocabulary nucleus | 865 and 841 tok/s | 882 and 860 tok/s |
+| Eight unequal decisions of 8 to 64 tokens packed into one call | 36.6 ms | 18.3 ms |
+| Eight decisions with whole prompts of 100, 160 or 250 tokens in one call | 144, 179, 195 ms | 61, 81, 128 ms |
+| A snapshot at the end of the evidence, eight questions over a short text, a 6,000-word text or a picture | 319, 2,538, 1,659 ms | 96, 866, 366 ms |
+| A snapshot at the end of the system turn, first token under a repeated one of about 2,400 tokens | 178 ms | 38 ms |
+| Scoring that goes on from the last window, 64 tokens after 1,024, 4,096 or 32,768 shared ones | 119, 329, 2,660 ms | 54, 54, 56 ms |
 | Vision tower on tensor cores, a 4,096-token image | 24 s | 0.79 s |
 | Scoring in whole prompt calls | 712 tok/s | 9,390 tok/s |
 
-Small costs: the cut attention blocks gain nothing where a call fills its rounds or the history is short (400 tokens after 2,048 and 8,192 took
-0.2 and 0.7 % longer). `--lossless` takes a prompt at about 45 tokens a second.
+Small costs: the first request under a new short system message pays for the cut that keeps its snapshot, 49 ms to the first token instead of
+33; the ones after it take 22. The cut attention blocks gain nothing where a call fills its rounds or the history is short (400 tokens
+after 2,048 and 8,192 took 0.2 and 0.7 % longer). The slice ring from 17 columns on instead of 33 makes four requests 3.9 % and eight 1.6 % faster
+and one 1.5 % slower: its 32-column call takes 13.1 ms instead of 14.4, and the round policy then takes it too often for one request, whose larger
+trees give about 9 % fewer tokens than it expects. `--lossless` takes a prompt at about 45 tokens a second.
 
 Tried and left out:
 
-- Draft trees by default: with 16 nodes the 24 texts gave 358.8 tok/s at 256 tokens and 314.0 at 4,096, against 359.6 and 314.8 without.
-  The trees stay an option.
+- Trees of whole paths, each a row of the call, for a single request (the first form of the trees): no gain, 358.8 tok/s against 359.6.
+- Penalties on the drafter's candidates: 3.4 % slower greedy and 0.7 % sampled, as fewer drafts were accepted. On a tree's own path: 1.6 % slower.
+- Generated tokens' attention projections from two 4-bit terms, as a prompt's: a round of eight requests took 11 % less time and one of four 4 % less,
+  but one of a single request 4 % more. They change the answers, and a limit by columns would make a token depend on the others in its call.
+- A round's call judged by the average rate of the last rounds instead of its own: one request 2.3 % and eight 1.7 % faster, but two 3.0 % and four
+  2.3 % slower. With one record of the drafter's laws for all requests instead of one each: 1.9 and 1.7 % faster, two still 2.3 % slower.
+- An attention block for two requests that share their cached pages: reading the same pages is no faster than reading different ones (0.1 %).
+- A second drafter block behind the first where that one is near certain: in another engine it ran in 1 % of the rounds. Not built.
 - Copies of the request's own text: 48 to 53 % faster where the text repeats, but 2.2 % slower on ordinary text with eight requests,
   so `--ngram-draft-tokens` is off by default.
 - FP16 accumulation of the attention's value products: first token 0.9 % sooner after 32,768 tokens, but one case of its accuracy test
@@ -337,47 +360,4 @@ The requests share that room. Without drafter and vision one request has the who
 ### 5.5 Not measured
 
 - Another engine's quality on this release.
-- Eight requests that copy or draft trees since the last group of changes.
-
-## 6. Built and not measured
-
-On branch `perf/muse-opt-2026-12-21`, 21 December 2026. **None of this has run on the GPU yet**, so §5's figures are those of the code before
-it. The host parts passed their CPU tests. Each row stays only if it is measured faster on its workload without an unexplained loss on the
-others; a loser goes with its code. `INFERNIX_TRIAL` (`src/core/trial.h`, temporary) switches the rows with a name for that.
-
-| | Change | Where it should pay | Switch |
-|---|---|---|---|
-| 1 | A tree a request in every round that drafts, one to eight requests, best nodes first; copies are its branches | drafted decoding | baseline build |
-| 2 | Attention projections of 17 to 128 columns on the slice ring instead of sliced tiles (the same bits) | wide rounds | `K1` |
-| 3 | Head tile kernel at 32 and 64 columns, 13 groups a block (15 spill inside the loop) | wide rounds | `K2`, `K2G` |
-| 4 | The head finds a greedy winner itself and writes no logits | greedy rounds | `K4` |
-| 5 | The drafter's MLP from two 4-bit terms from 33 columns on (changes drafts, never tokens) | proposals of three requests or more | `K3` |
-| 6 | The drafter ranks 3, 7 or 15 positions | hard text, many requests | baseline build |
-| 7 | A sampled request's drafts share the noise of the target's draw, with its top-k, top-p and min-p | sampled decoding | `D5` |
-| 8 | Penalties applied to the drafter's candidates | penalised requests | `D8` |
-| 9 | A request whose drafts are rarely taken stays out of the proposal | easy and hard text together | baseline build |
-| 10 | Each row of a mixed round drawn on its own route | small top-k beside top-p | `S3` |
-| 11 | Snapshots at the end of the shared evidence, and at the client's breakpoints | decision groups, long system prompts | `S1` |
-| 12 | Unequal short prompts packed into one call, and whole prompts of up to 256 tokens | decisions, bursts of short requests | `S9` |
-| 13 | Scoring goes on from the last window's shared beginning | scored continuations | `S2` |
-| 14 | A still image's frame stored and sent once | large photos | baseline build |
-
-What is known without the GPU. Building eight trees and choosing their call takes the host 57 us a round (73 with penalties). Packing takes two thirds
-of the columns, 21.0 against 31.1 million, over random groups that both ways take. The planned VRAM changes by +31 MiB for one request, +71 for two,
-+44 for four and −10 for eight, for the logits of wider calls, and a lane reserves up to one page of 64 tokens more.
-
-What to look for: 1 and 6 can lose where text is so predictable that a chain of 15 is right each time; 5 can lower acceptance; 11 costs the
-first request a call more; 12 can lose where fewer columns leave the prompt projections below their 129-column tiles; 13 costs a copy of
-84 MB at the first repeat.
-
-Judged and not built:
-
-- **One attention block for two requests that share their pages.** It needs the registers and the products of a block of eight positions, which
-  was slower (§5.2). The order of the blocks cannot matter either: a group's all run at once. `muse_route_bench --resume 32768 --group`
-  with and without `--shared` tells whether shared pages read faster at all.
-- **A second drafter block** behind the first where that one is near certain: in another engine it ran in 1 % of the rounds.
-- **Splitting copy-only rounds**: a round of trees already gives each request the rows its copies are worth.
-
-The checks before any of it is kept: the changed Ops against their oracles (`infernix_ops_linear_test`, `_projection_`, `_sampling_`,
-`_recurrent_`), `infernix_muse_glimmer_target_attention_mma_test`, `infernix_muse_glimmer_program_real_test`, `--lossless` bits unchanged,
-and drafted rates over 24 texts, five warmed pairs, paired medians.
+- Drafted decoding with `--kv-dtype bf16` since the trees.
