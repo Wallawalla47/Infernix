@@ -2,7 +2,7 @@
 
 #include "media/decode/decode.h"
 #include "media/decode/resize.h"
-#include "models/qwen3_5/frontend/digest.h"
+#include "models/digest.h"
 #include "models/qwen3_5/frontend/media_cache.h"
 
 #include <algorithm>

@@ -127,7 +127,7 @@ tokens of mixed text, perplexity (lower is better):
 Against Meta's unquantized BF16 model the default route reads a mean KL of 0.088 (median 0.011) over only 224 positions,
 most of which is the quantization itself. I have not run Meta's benchmarks on this conversion. The
 [design document](https://github.com/Wallawalla47/Infernix/blob/main/docs/maintainer/muse-glimmer-1.5-bring-up.md#5-measurements)
-has every measurement.
+has more measurements.
 
 ## Limits
 

@@ -118,6 +118,31 @@ def test_mixed_attention_uses_two_parents_and_distinct_permissions(tmp_path):
         }
 
 
+def test_load_forms_are_written_on_bf16_uses_with_their_scale_plane(tmp_path):
+    # A BF16 parent whose Uses permit load-time forms (Mistral 5 design §6.3): the forms and the weight_scale plane
+    # (one BF16 power of two a 32 weights) reach the artifact's Uses, which the reader's schema accepts.
+    from tools.convert.methods import AuxiliaryValue
+
+    model = _model(("query", "key"))
+    recipe = Recipe(model)
+    recipe.assign(("query", "key"), format="bf16")
+    scales = torch.full((4, 4), 0.5, dtype=torch.bfloat16)
+    recipe.use("query", "input", load_forms=["q8_g32_canonical_v1", "mxfp8_stored_v1"],
+               auxiliaries={"weight_scale": AuxiliaryValue("bf16", (4, 4), scales.view(torch.uint16).numpy().tobytes())})
+    recipe.use("key", "input", load_forms=["q8_g32_canonical_v1"])
+    with pytest.raises(ValueError, match="load forms"):
+        recipe.use("key", "input", load_forms=["q4_g64"])
+    prepared = recipe.prepare(device="cpu")
+    path = tmp_path / "forms.ninfer"
+    _write(path, model, prepared)
+    with Artifact(path) as artifact:
+        uses = {use["parameter"]: use for use in artifact.directory.uses}
+        assert uses["query"]["load_forms"] == ["q8_g32_canonical_v1", "mxfp8_stored_v1"]
+        assert uses["key"]["load_forms"] == ["q8_g32_canonical_v1"] and "auxiliaries" not in uses["key"]
+        scale = artifact.object(uses["query"]["auxiliaries"]["weight_scale"]["object"])
+        assert scale.format == "bf16" and scale.shape == (4, 4)
+
+
 def test_int32_target_refuses_a_fractional_source(tmp_path):
     """An INT32 direct target stores integers: a float source's fraction or NaN fails instead of truncating."""
     whole = torch.tensor([1.0, -2.0, 0.0, 96.0], dtype=torch.float32).repeat(4, 1)

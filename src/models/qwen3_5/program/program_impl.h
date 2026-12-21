@@ -25,6 +25,7 @@
 #include "models/qwen3_5/execution/text.h"
 #include "models/qwen3_5/execution/vision.h"
 #include "models/qwen3_5/program/vision_prefill.h"
+#include "runtime/expert_offload/elastic_kv.h"
 #include "runtime/speculative/ngram_proposer.h"
 #include "runtime/speculative/ngram_tree.h"
 #include "models/qwen3_5/program/offload.h"
@@ -629,30 +630,16 @@ public:
     // reserved region, mapped from kv_base_pages up as requests need pages, with memory taken from the
     // expert frames; null when the planes are in the persistent arena. Declared before `decoder`, which
     // points into it.
-    static constexpr std::size_t kKvChunkBytes   = 2ULL << 20; // mapping unit
-    static constexpr std::uint32_t kKvGrowPages  = 64;         // growth unit (4,096 tokens)
-    static constexpr std::chrono::seconds kKvIdleShrink{60};
-    std::unique_ptr<VmmRange> kv_vmm;
-    DeviceKVPagePoolLayout kv_layout;
-    std::uint32_t kv_base_pages = 0;
-    // The last binding, growth, release or idle shrink (steady-clock ticks), and whether the pool backs
-    // more than its base: the expert cache's monitor thread reads both (kv_idle_due) to wake an idle
-    // engine for the evicting shrink.
-    std::atomic<std::int64_t> kv_busy_ticks{0};
-    std::atomic<bool> kv_grown{false};
-    void kv_busy() noexcept { kv_busy_ticks.store(std::chrono::steady_clock::now().time_since_epoch().count()); }
+    std::unique_ptr<runtime::expert_offload::ElasticKv> kv_elastic;
     // Pages the elastic text pool could still back (0 without one).
     [[nodiscard]] std::uint32_t kv_growable_pages() const noexcept;
-    // Maps (and zeroes) the region's chunks pages [0, pages) need; false when the device has none.
-    [[nodiscard]] bool map_kv(std::uint32_t pages);
     // Raises the text pool's backed pages so `need` pages are free, taking the memory from the expert
     // frames (between a prompt's calls, its stream and wide leases go back first if they hold them).
     [[nodiscard]] bool grow_kv(std::uint32_t need);
     // Between requests: lowers the backed pages to the free top (not below the base) and returns the
-    // memory to the frames; `evict` (idle for kKvIdleShrink) first releases the prefix cache's idle
+    // memory to the frames; `evict` (idle for ElasticKv::kIdleShrink) first releases the prefix cache's idle
     // device blocks that have host copies.
     void shrink_kv(bool evict);
-    [[nodiscard]] bool kv_idle_due() const noexcept;
     std::unique_ptr<qwen3_5::DecoderState> decoder;
     // Before the KV stores: DFlash Full's page pool must outlive the backend stores' leases into it,
     // also when the constructor unwinds (members are destroyed in reverse order).

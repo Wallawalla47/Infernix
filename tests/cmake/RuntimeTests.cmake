@@ -6,6 +6,11 @@ infernix_add_test(infernix_context_cost_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_context_cost.cpp"
   LIBRARIES infernix_runtime_support infernix::json Threads::Threads)
 
+infernix_add_test(infernix_expert_landing_test GPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_expert_landing.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime)
+set_tests_properties(infernix_expert_landing_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE TIMEOUT 60)
+
 infernix_add_test(infernix_prefix_cache_index_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_prefix_cache_index.cpp"
   LIBRARIES infernix_runtime_support)
@@ -24,6 +29,15 @@ infernix_add_test(infernix_ssd_tier_test CPU
 
 # The block drafters' draft-length policy (--draft-tokens auto with DFlash or DFlash2): the calibrated
 # length, the expected tokens of a prefix and the calibration's updates.
+infernix_add_test(infernix_copy_policy_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_copy_policy.cpp"
+  LIBRARIES infernix_runtime_support)
+
+# The same choice before drafting, for a serial drafter or several requests a round.
+infernix_add_test(infernix_draft_depth_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_draft_depth.cpp"
+  LIBRARIES infernix_runtime_support)
+
 infernix_add_test(infernix_draft_length_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_draft_length.cpp"
   LIBRARIES infernix_runtime_support)

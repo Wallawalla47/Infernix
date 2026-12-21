@@ -51,6 +51,7 @@ void packed_attention_launch(const Tensor& q, const Tensor& k, const Tensor& v,
     case 64: launch_flash<64, kPackedAttentionBr, kPackedAttentionBc>(q, k, v, tile_data, 0, max_tiles, out, stream); break;
     case 72: launch_flash<72, kPackedAttentionBr, kPackedAttentionBc>(q, k, v, tile_data, 0, max_tiles, out, stream); break;
     case 96: launch_flash<96, kPackedAttentionBr, kPackedAttentionBc>(q, k, v, tile_data, 0, max_tiles, out, stream); break;
+    case 128: launch_flash<128, kPackedAttentionBr, kPackedAttentionBc>(q, k, v, tile_data, 0, max_tiles, out, stream); break;
     default: throw std::invalid_argument("packed_softmax_attention: unregistered head width");
     }
 }
@@ -103,6 +104,7 @@ void packed_attention_uniform_launch_with_tile(const Tensor& q, const Tensor& k,
     case 64: uniform_launch<64>(q, k, v, segment_length, tile_size, query_tiles, out, stream); break;
     case 72: uniform_launch<72>(q, k, v, segment_length, tile_size, query_tiles, out, stream); break;
     case 96: uniform_launch<96>(q, k, v, segment_length, tile_size, query_tiles, out, stream); break;
+    case 128: uniform_launch<128>(q, k, v, segment_length, tile_size, query_tiles, out, stream); break;
     default: throw std::invalid_argument("packed_softmax_attention: unregistered head width");
     }
 }

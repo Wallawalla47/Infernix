@@ -18,9 +18,11 @@
 //   --reference may repeat: a reference written in parts (reference --windows), each window in one part. Every
 //   command scores the windows --windows selects (all by default) and needs those windows in the reference.
 //                    [--concurrency N] [--spec mtp|dflash|dflash2] [--draft-tokens N|auto]
+//                    [--lm-head-draft|--no-lm-head-draft]
 //                    [--ngram-draft-tokens N|auto] [--draft-tree-nodes auto|LIST] [--draft-model FILE]
 //                    [--prefix-reuse [--warm-tokens N]] [--kv-tokens N]
 //   route options: [--reproducible] [--fast-path NAME]... [--kv-dtype K] [--logits-dtype fp32|bf16]
+//   Nano: [--weights dense8|mixed8|exact] [--design --reference-experts mxfp8|bf16]
 //                  [--prefill-chunk N] [--ngram-volume FILE] [--expert-a4-activations] [--a16-activations]
 //                  [--a8-activations]
 //
@@ -58,6 +60,7 @@
 #include "infernix/engine.h"
 #include "product/logits_options.h"
 #include "product/speculative_options.h"
+#include "product/weights_options.h"
 
 #include <nlohmann/json.hpp>
 
@@ -126,6 +129,9 @@ struct Options {
     bool noise_units_named     = false; // --noise-units given (verify of a reference that lacks the units)
     bool noise_scale_named     = false; // --noise-scale given (verify of a reference that lacks the scale)
     std::string kv             = "bf16";
+    bool kv_explicit           = false;
+    infernix::Mistral5Weights weights = infernix::Mistral5Weights::Automatic;
+    std::optional<infernix::Mistral5ReferenceExperts> reference_experts;
     std::string logits         = "fp32"; // --logits-dtype, every route and reference
     bool reproducible          = false;
     std::vector<infernix::FastPath> candidates;
@@ -249,6 +255,11 @@ Options parse(int argc, char** argv) {
             out.noise_scale_named = true;
         } else if (option == "--kv-dtype") {
             out.kv = value();
+            out.kv_explicit = true;
+        } else if (option == "--weights") {
+            out.weights = infernix::product::parse_mistral5_weights(value());
+        } else if (option == "--reference-experts") {
+            out.reference_experts = infernix::product::parse_mistral5_reference_experts(value());
         } else if (option == "--logits-dtype") {
             out.logits = std::string(value());
             (void)infernix::product::parse_logits_dtype(out.logits);
@@ -273,8 +284,12 @@ Options parse(int argc, char** argv) {
             infernix::product::apply_draft_tree_nodes(out.speculative, value());
         } else if (option == "--draft-model") {
             out.speculative.draft_model = std::filesystem::path(std::string(value()));
-        } else if (option == "--lm-head-draft") {
-            out.speculative.proposal_head = infernix::ProposalHead::Optimized;
+        } else if (option == "--lm-head-draft" || option == "--no-lm-head-draft") {
+            if (out.speculative.proposal_head != infernix::ProposalHead::Auto) {
+                throw std::invalid_argument("select one draft head");
+            }
+            out.speculative.proposal_head = option == "--lm-head-draft" ? infernix::ProposalHead::Optimized
+                                                                        : infernix::ProposalHead::Full;
         } else if (option == "--prefix-reuse") {
             out.prefix_reuse = true;
         } else if (option == "--warm-tokens") {
@@ -337,6 +352,13 @@ Options parse(int argc, char** argv) {
     if (out.concurrency == 0 || out.concurrency > 8) { throw std::invalid_argument("--concurrency must be 1..8"); }
     if (out.softcap > 0.0 && !out.round_logits) { throw std::invalid_argument("--softcap needs --round-logits bf16"); }
     if (out.stride != 1 && out.command != "llama-rows") { throw std::invalid_argument("--stride is llama-rows' option"); }
+    if ((out.weights != infernix::Mistral5Weights::Automatic || out.reference_experts) &&
+        out.command != "reference" && out.command != "prefill" && out.command != "decode") {
+        throw std::invalid_argument("--weights and --reference-experts belong to reference, prefill or decode");
+    }
+    if (out.reference_experts && (!out.design || out.command == "decode")) {
+        throw std::invalid_argument("--reference-experts requires --design on reference or lossless prefill");
+    }
     return out;
 }
 
@@ -344,12 +366,13 @@ infernix::KvCacheStorage kv_storage(std::string_view name) {
     if (name == "bf16") { return infernix::KvCacheStorage::BFloat16; }
     if (name == "int8") { return infernix::KvCacheStorage::Int8Group64; }
     if (name == "fp8") { return infernix::KvCacheStorage::Fp8E4M3Row256; }
+    if (name == "fp8-blocked") { return infernix::KvCacheStorage::Fp8Blocked; }
     if (name == "nvfp4") { return infernix::KvCacheStorage::Nvfp4Group16; }
     if (name == "k8v4") { return infernix::KvCacheStorage::Fp8KeyNvfp4Value; }
     if (name == "vq2") { return infernix::KvCacheStorage::Vq2; }
     if (name == "k4v2") { return infernix::KvCacheStorage::Q4KeyVq2Value; }
     if (name == "bf16p") { return infernix::KvCacheStorage::Bf16Packed; }
-    throw std::invalid_argument("--kv-dtype must be bf16, bf16p, int8, fp8, nvfp4, k8v4, vq2 or k4v2");
+    throw std::invalid_argument("--kv-dtype must be bf16, bf16p, int8, fp8, fp8-blocked, nvfp4, k8v4, vq2 or k4v2");
 }
 
 std::string artifact_path(const std::string& artifact) {
@@ -427,9 +450,29 @@ void refuse_output_collisions(const Options& options, std::initializer_list<cons
     perplexity::refuse_output_collisions(outputs, inputs);
 }
 
+// The same artifact can materialize three different sets of operands.
+// Bind the effective selection, including automatic defaults, to every
+// part and arm. A verifier restores this before loading its Engine.
+json nano_settings(const infernix::Engine& engine, const infernix::LoadSummary& load) {
+    const auto& options = engine.options();
+    const auto& converted = load.weights_converted_at_load;
+    if (!converted) { return nullptr; }
+    json result = {{"weights", converted->weight_set}};
+    if (options.mistral5_reference_experts) {
+        result["reference_experts"] = options.mistral5_reference_experts ==
+            infernix::Mistral5ReferenceExperts::Bf16 ? "bf16" : "mxfp8";
+    }
+    return result;
+}
+
+std::string effective_kv(const Options& options, const infernix::Engine& engine) {
+    if (engine.options().kv_cache == infernix::KvCacheStorage::Fp8Blocked) { return "fp8-blocked"; }
+    return options.kv;
+}
+
 json load_json(const infernix::Engine& engine) {
     const infernix::LoadSummary load = engine.load_summary();
-    return json{{"architecture", load.architecture},
+    json result{{"architecture", load.architecture},
                 {"model_name", load.model_name},
                 {"prefill_signature", load.prefill_signature},
                 {"fast_paths", load.fast_paths},
@@ -437,6 +480,24 @@ json load_json(const infernix::Engine& engine) {
                 {"fast_paths_applicable", load.fast_paths_applicable},
                 {"request_invariant", load.request_invariant},
                 {"load_seconds", load.load_seconds}};
+    if (load.weights_converted_at_load) { result["mistral5"] = nano_settings(engine, load); }
+    return result;
+}
+
+infernix::SpeculativeOptions decode_speculation(const Options& options) {
+    auto spec = options.speculative;
+    if (spec.backend == infernix::SpeculativeBackend::None || spec.proposal_head != infernix::ProposalHead::Auto) {
+        return spec;
+    }
+    // Nano's automatic head depends on depth, weight profile and
+    // the optional ranking. Leave that decision with its Engine.
+    // Keep the existing optimized-head policy for the other arms.
+    if (spec.backend == infernix::SpeculativeBackend::Mtp) {
+        const infernix::artifact::Reader reader{std::filesystem::path(artifact_path(options.artifact))};
+        if (reader.directory().component("text").config.value("model_type", "") == "mistral_large5") { return spec; }
+    }
+    spec.proposal_head = infernix::ProposalHead::Optimized;
+    return spec;
 }
 
 // What the Engine decoded with, beside the requested --spec and --draft-model (RX-1343): `--spec auto` starts plain,
@@ -445,6 +506,10 @@ json load_json(const infernix::Engine& engine) {
 void record_effective_speculation(json& meta, const infernix::Engine& engine, const infernix::RuntimeStats& stats) {
     const infernix::SpeculativeOptions& effective = engine.options().speculative;
     meta["effective_spec"]        = infernix::product::speculative_backend_name(effective.backend);
+    if (effective.backend != infernix::SpeculativeBackend::None) {
+        meta["effective_draft_head"] = effective.proposal_head == infernix::ProposalHead::Optimized ? "optimized" : "full";
+        meta["draft_head_screen"] = engine.load_summary().draft_head_screen;
+    }
     meta["effective_draft_model"] = effective.draft_model.string();
     meta["speculative_rounds"]    = stats.speculative_rounds;
     meta["speculative_draft_tokens"]    = stats.speculative_draft_tokens;
@@ -503,6 +568,7 @@ std::string rounding_label(const Options& options) {
 void apply_route(const Options& options, infernix::EngineOptions& engine_options) {
     engine_options.artifact_path         = options.artifact;
     engine_options.kv_cache              = kv_storage(options.kv);
+    engine_options.mistral5_weights      = options.weights;
     engine_options.logits_dtype          = infernix::product::parse_logits_dtype(options.logits);
     engine_options.fast_paths            = !options.reproducible;
     engine_options.fast_path_candidates  = options.candidates;
@@ -555,9 +621,10 @@ json comparable_identity(json identity) {
 }
 
 json reference_identity(const Options& options, const infernix::Engine& engine) {
+    const auto load = engine.load_summary();
     json files = json::array();
     for (const std::filesystem::path& file : artifact_files(options.artifact)) { files.push_back(file_identity(file)); }
-    return json{{"artifact", files},
+    json identity{{"artifact", files},
                 // The n-gram volume the reference was scored with: --ngram-volume or the artifact's own sidecar
                 // (effective_ngram_volume); null: none.
                 {"ngram_volume", [&] {
@@ -565,13 +632,15 @@ json reference_identity(const Options& options, const infernix::Engine& engine) 
                      return volume.empty() ? json(nullptr) : file_identity(volume);
                  }()},
                 {"route", options.design ? "design" : "lossless"},
-                {"kv_dtype", options.design ? options.kv : std::string("bf16")},
+                {"kv_dtype", options.design ? effective_kv(options, engine) : std::string("bf16")},
                 {"logits_dtype", options.logits},
                 {"noise_seed", options.noise_seed},
                 {"noise_units", options.noise_units},
                 {"noise_scale", options.noise_scale},
                 {"expert_a4_activations", options.expert_a4_activations},
-                {"prefill_signature", engine.load_summary().prefill_signature}};
+                {"prefill_signature", load.prefill_signature}};
+    if (load.weights_converted_at_load) { identity["mistral5"] = nano_settings(engine, load); }
+    return identity;
 }
 
 // The fields every reference's metadata has recorded, also those written before the identity was.
@@ -579,6 +648,7 @@ json recorded_settings(const json& meta) {
     return json{{"artifact", std::filesystem::path(meta.value("artifact", std::string())).filename().string()},
                 {"route", meta.at("route")},
                 {"kv_dtype", meta.at("kv_dtype")},
+                {"mistral5", meta.value("load", json::object()).value("mistral5", json(nullptr))},
                 {"logits_dtype", meta.value("logits_dtype", std::string("fp32"))},
                 {"noise_seed", meta.at("noise_seed")},
                 {"expert_a4_activations", meta.value("expert_a4_activations", false)},
@@ -593,6 +663,16 @@ std::vector<json> reference_metadata(const Options& options) {
     std::vector<json> metas;
     for (const std::filesystem::path& path : options.references) {
         metas.push_back(read_json(std::filesystem::path(path.string() + ".json")));
+        const auto& meta = metas.back();
+        const auto load = meta.value("load", json::object());
+        const auto identity = meta.value("identity", json::object());
+        const auto nano = load.value("mistral5", json(nullptr));
+        if (nano != identity.value("mistral5", json(nullptr)) ||
+            (!nano.is_null() && (identity.at("kv_dtype") != meta.at("kv_dtype") ||
+                                 identity.at("route") != meta.at("route") ||
+                                 nano.contains("reference_experts") != (meta.at("route") == "design")))) {
+            throw std::invalid_argument("Mistral 5 reference settings disagree with the recorded identity");
+        }
     }
     for (std::size_t i = 0; i < metas.size(); ++i) {
         if (recorded_settings(metas[i]) != recorded_settings(metas.front())) {
@@ -641,10 +721,15 @@ std::string engine_vocabulary(const infernix::Engine& engine) {
 
 std::vector<perplexity::ReferenceWindow> read_reference(const Options& options, const certify::Corpus& corpus,
                                                         const std::vector<certify::Window>& windows,
-                                                        const std::string& vocabulary) {
+                                                        const std::string& vocabulary, json* nano_baseline = nullptr) {
     std::vector<perplexity::ReferenceWindow> out(windows.size());
     std::vector<bool> found(windows.size(), false);
-    (void)reference_metadata(options);
+    const auto metas = reference_metadata(options);
+    if (nano_baseline && !metas.empty() && metas.front().contains("identity") &&
+        metas.front().at("identity").contains("mistral5")) {
+        // Preserve the operands this arm saw even if a path is reused later.
+        *nano_baseline = metas.front().at("identity");
+    }
     for (const std::filesystem::path& path : options.references) {
         perplexity::ReferenceReader reader(path);
         const perplexity::ReferenceHeader& header = reader.header();
@@ -727,6 +812,9 @@ infernix::EngineOptions reference_engine(const Options& options, std::uint32_t w
     engine_options.max_context           = window_tokens;
     engine_options.kv_capacity           = infernix::KvCapacityPolicy::explicit_capacity(window_tokens);
     engine_options.kv_cache              = options.design ? kv_storage(options.kv) : infernix::KvCacheStorage::BFloat16;
+    engine_options.kv_cache_auto         = options.design && !options.kv_explicit;
+    engine_options.mistral5_weights      = options.weights;
+    engine_options.mistral5_reference_experts = options.reference_experts;
     engine_options.logits_dtype          = infernix::product::parse_logits_dtype(options.logits);
     engine_options.prefill_chunk         = window_tokens;
     engine_options.lossless              = true;
@@ -874,7 +962,8 @@ int run_reference(const Options& options) {
         json compare         = provenance(options, &corpus);
         compare["arm"]       = "design_error";
         compare["route"]     = "design";
-        compare["kv_dtype"]  = options.kv;
+        compare["kv_dtype"]  = effective_kv(options, engine);
+        compare["load"]      = load_json(engine);
         compare["reference"] = reference_paths(options);
         compare["rows"]      = compare_rows->rows;
         compare["nonfinite"] = compare_rows->nonfinite;
@@ -882,7 +971,7 @@ int run_reference(const Options& options) {
     }
     json meta          = provenance(options, &corpus);
     meta["route"]      = options.design ? "design" : "lossless";
-    meta["kv_dtype"]   = options.design ? options.kv : "bf16";
+    meta["kv_dtype"]   = identity.at("kv_dtype");
     meta["logits_dtype"] = options.logits;
     meta["noise_seed"] = options.noise_seed;
     meta["noise_units"] = options.noise_units;
@@ -907,6 +996,15 @@ int run_verify(Options options) {
     options.set        = meta.at("corpus").at("set").get<std::string>();
     options.design     = meta.at("route") == "design";
     options.kv         = meta.at("kv_dtype").get<std::string>();
+    options.kv_explicit = true;
+    const auto nano = meta.value("load", json::object()).value("mistral5", json(nullptr));
+    if (!nano.is_null()) {
+        options.weights = infernix::product::parse_mistral5_weights(nano.at("weights").get<std::string>());
+        if (options.design) {
+            options.reference_experts = infernix::product::parse_mistral5_reference_experts(
+                nano.at("reference_experts").get<std::string>());
+        }
+    }
     options.logits     = meta.value("logits_dtype", std::string("fp32"));
     options.noise_seed = meta.at("noise_seed").get<std::uint64_t>();
     options.expert_a4_activations = meta.value("expert_a4_activations", false);
@@ -1125,7 +1223,17 @@ int run_prefill(const Options& options) {
     }
     infernix::Engine engine(engine_options);
     const std::vector<certify::Window> windows = certify::load_windows(engine, corpus);
-    const std::vector<perplexity::ReferenceWindow> references = read_reference(options, corpus, windows, engine_vocabulary(engine));
+    json baseline;
+    const auto references = read_reference(options, corpus, windows, engine_vocabulary(engine), &baseline);
+    if (options.noise_seed && engine.load_summary().weights_converted_at_load) {
+        Options clean = options;
+        clean.noise_seed = 0;
+        clean.noise_units = Options{}.noise_units;
+        clean.noise_scale = 1.0F;
+        if (reference_identity(clean, engine) != baseline) {
+            throw std::invalid_argument("Mistral 5 noise twin requires its own unperturbed reference");
+        }
+    }
     RowWriter rows(std::filesystem::path(options.out.string() + ".positions.csv"),
                    std::filesystem::path(options.out.string() + ".json"));
     for (std::size_t w = 0; w < windows.size(); ++w) {
@@ -1154,9 +1262,10 @@ int run_prefill(const Options& options) {
     meta["noise_units"]      = options.noise_units;
     meta["noise_scale"]      = options.noise_scale;
     meta["windows"]          = options.windows;
-    meta["kv_dtype"]         = options.kv;
+    meta["kv_dtype"]         = effective_kv(options, engine);
     meta["logits_dtype"]     = options.logits;
     meta["reference"]        = reference_paths(options);
+    if (!baseline.is_null()) { meta["reference_identity"] = baseline; }
     meta["window_identity"]  = window_identity(options, windows);
     meta["prefill_chunk"]    = engine.options().prefill_chunk;
     meta["load"]             = load_json(engine);
@@ -1195,14 +1304,11 @@ int run_decode(const Options& options) {
         engine_options.context_cache.enabled             = false;
         engine_options.context_cache.host_capacity_bytes = 0;
     }
-    engine_options.speculative = options.speculative;
-    if (options.speculative.backend != infernix::SpeculativeBackend::None) {
-        // The optimized proposal head (--lm-head-draft), as the served configurations run it.
-        engine_options.speculative.proposal_head = infernix::ProposalHead::Optimized;
-    }
+    engine_options.speculative = decode_speculation(options);
     infernix::Engine engine(engine_options);
     const std::vector<certify::Window> windows = certify::load_windows(engine, corpus);
-    const std::vector<perplexity::ReferenceWindow> references = read_reference(options, corpus, windows, engine_vocabulary(engine));
+    json baseline;
+    const auto references = read_reference(options, corpus, windows, engine_vocabulary(engine), &baseline);
 
     // Window-major: a window's segments run together, so in a prefix-reuse run they resume from its warm prefix.
     std::vector<Segment> segments;
@@ -1324,6 +1430,7 @@ int run_decode(const Options& options) {
     meta["kv_dtype"]             = options.kv;
     meta["logits_dtype"]         = options.logits;
     meta["reference"]            = reference_paths(options);
+    if (!baseline.is_null()) { meta["reference_identity"] = baseline; }
     meta["window_identity"]      = window_identity(options, windows);
     meta["windows"]              = options.windows;
     meta["concurrency"]          = options.concurrency;
@@ -1504,7 +1611,7 @@ int run_llama_reference(const Options& options) {
     json meta            = provenance(options, nullptr);
     meta["format"]       = "llama-kld";
     meta["route"]        = options.design ? "design" : "lossless";
-    meta["kv_dtype"]     = options.design ? options.kv : "bf16";
+    meta["kv_dtype"]     = options.design ? effective_kv(options, engine) : "bf16";
     meta["logits_dtype"] = options.logits;
     meta["noise_seed"]   = options.noise_seed;
     meta["source"]       = options.text.empty() ? json{{"tokens_from", std::filesystem::absolute(options.tokens_from).string()}}
@@ -1607,7 +1714,7 @@ int run_llama_prefill(const Options& options) {
     meta["noise_seed"]    = options.noise_seed;
     meta["noise_units"]   = options.noise_units;
     meta["noise_scale"]   = options.noise_scale;
-    meta["kv_dtype"]      = options.kv;
+    meta["kv_dtype"]      = effective_kv(options, engine);
     meta["logits_dtype"]  = options.logits;
     meta["prefill_chunk"] = engine.options().prefill_chunk;
     llama_base_json(meta, options, header);
@@ -1657,11 +1764,7 @@ int run_llama_decode(const Options& options) {
     // The chunks share no prefix: the context cache would only take memory.
     engine_options.context_cache.enabled             = false;
     engine_options.context_cache.host_capacity_bytes = 0;
-    engine_options.speculative                       = options.speculative;
-    if (options.speculative.backend != infernix::SpeculativeBackend::None) {
-        // The optimized proposal head (--lm-head-draft), as the served configurations run it.
-        engine_options.speculative.proposal_head = infernix::ProposalHead::Optimized;
-    }
+    engine_options.speculative                       = decode_speculation(options);
     infernix::Engine engine(engine_options);
     const std::size_t words = header.row_words();
     struct ChunkResult {

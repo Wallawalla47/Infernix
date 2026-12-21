@@ -179,7 +179,9 @@ throw std::invalid_argument("Inkling 2: --vision needs the tower's parameters");
         }
         if (o_.prefix_cache && !o_.causal_scoring) {
             // A snapshot's image: the lane's state image and the drafter's rings (DSpark's sliding ones, DFlash2's).
-            prefix::PrefixCacheConfig config;
+            runtime::paged_prefix::PrefixCacheConfig config;
+            config.model_name = "Inkling 2";
+            config.file_magic = {'N', 'I', 'N', 'F', 'I', 'K', '2', 'C'};
             config.taps     = {.max_new_taps   = o_.prefix_max_new_taps,
                .ladder_tokens  = o_.prefix_ladder_tokens,
                .min_gap_tokens = o_.prefix_min_gap_tokens};
@@ -194,7 +196,7 @@ throw std::invalid_argument("Inkling 2: --vision needs the tower's parameters");
             config.ssd_write_bytes_per_hour          = o_.prefix_ssd_write_bytes_per_hour;
             config.ssd_kept_file                     = o_.prefix_ssd_kept_file;
             config.host_ceiling_bytes                = o_.prefix_host_ceiling_bytes;
-            prefix::LaneImages images;
+            runtime::paged_prefix::LaneImages images;
             const std::size_t lane_bytes = static_cast<std::size_t>(forward_.layout().lane_words) * 2;
             images.parts.push_back({static_cast<std::byte*>(images_.p), lane_bytes, lane_bytes});
             for (const DeviceBuffer* window : {&window_codes_, &window_side_}) { // quantized windows (design §7.6)
@@ -214,7 +216,7 @@ for (const DSparkStatePart& part : dflash2_->snapshot_parts()) {
     images.parts.push_back({reinterpret_cast<std::byte*>(part.base), bytes, bytes});
 }
             }
-            prefix_ = std::make_unique<prefix::PrefixCache>(config, *pool_, images, o_.prefix_host_bytes, device_.stream);
+            prefix_ = std::make_unique<runtime::paged_prefix::PrefixCache>(config, *pool_, images, o_.prefix_host_bytes, device_.stream);
         }
         if (o_.use_cuda_graph && !o_.causal_scoring && !o_.lossless) {
             const std::unique_ptr<VramBudgetSource> graph_vram = open_vram_budget_source(device_.device);

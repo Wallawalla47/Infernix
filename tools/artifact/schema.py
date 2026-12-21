@@ -14,6 +14,12 @@ from .layouts import align_up, encoded_size, get_layout
 U64_MAX = (1 << 64) - 1
 RAW_BYTES_V1 = "raw_bytes_v1"
 ACTIVATION_POLICIES = frozenset(("A16Only", "AllowA8", "AllowA4"))
+# Recipe-declared load-time forms of a BF16 parameter (docs/maintainer/mistral5_nano-design.md §6.3): the loader may
+# convert the stored BF16 words to these, and to nothing else. q8_g32_canonical_v1 is the converter's grouped_absmax
+# Q8 (q8_g32_fp16); mxfp8_stored_v1 is fp8_e4m3fn_g32_e8m0 with the stored power-of-two scales, which the Use binds as
+# its weight_scale auxiliary (BF16 words, one a 32 elements of a row).
+LOAD_FORMS = frozenset(("q8_g32_canonical_v1", "mxfp8_stored_v1"))
+LOAD_FORM_SCALE_ROLE = "weight_scale"
 
 
 class ArtifactError(ValueError):
@@ -260,6 +266,45 @@ def binding_parts(
     return tuple(result)
 
 
+def load_forms(
+    use: Mapping,
+    bindings: Mapping,
+    objects: Mapping[str, ArtifactObject],
+    label: str,
+) -> tuple[str, ...]:
+    """A Use's load-time forms: distinct LOAD_FORMS of a parameter bound here to BF16 words in whole 32-element groups;
+    mxfp8_stored_v1 also binds one BF16 scale word a group as its weight_scale auxiliary."""
+    forms = use["load_forms"]
+    if not isinstance(forms, list) or not forms:
+        raise ArtifactError(f"{label}: load_forms must be a nonempty array")
+    for form in forms:
+        if identifier(form, f"{label} load form") not in LOAD_FORMS:
+            raise ArtifactError(f"{label}: unknown load form {form!r}")
+    if len(set(forms)) != len(forms):
+        raise ArtifactError(f"{label}: duplicate load form")
+    name = use["parameter"]
+    if name not in bindings:
+        raise ArtifactError(f"{label}: load forms need the parameter bound in this artifact")
+
+    def bf16_groups(binding: object, role: str, group: int) -> int:
+        parts = binding_parts(binding, objects, f"{label}/{role}")
+        for object_id, begin, end in parts:
+            if objects[object_id].format != "bf16":
+                raise ArtifactError(f"{label}: load forms convert BF16 words; {object_id} is {objects[object_id].format}")
+            if begin % group or end % group:
+                raise ArtifactError(f"{label}: {role} range [{begin}, {end}) is not whole groups of {group}")
+        return sum(end - begin for _, begin, end in parts)
+
+    elements = bf16_groups(bindings[name], "weight", 32)
+    auxiliaries = use.get("auxiliaries", {})
+    if "mxfp8_stored_v1" in forms:
+        if LOAD_FORM_SCALE_ROLE not in auxiliaries:
+            raise ArtifactError(f"{label}: mxfp8_stored_v1 needs its {LOAD_FORM_SCALE_ROLE} auxiliary")
+        if bf16_groups(auxiliaries[LOAD_FORM_SCALE_ROLE], LOAD_FORM_SCALE_ROLE, 1) * 32 != elements:
+            raise ArtifactError(f"{label}: {LOAD_FORM_SCALE_ROLE} must hold one word a 32 weights")
+    return tuple(forms)
+
+
 def _files(values: object, entry_name: str | None) -> tuple[FileRecord, ...]:
     if not isinstance(values, list) or not values:
         raise ArtifactError("files must be a nonempty array")
@@ -375,9 +420,13 @@ def parse_directory(value: object, *, entry_name: str | None = None) -> Director
     if not isinstance(uses, list):
         raise ArtifactError("uses must be an array")
     seen_uses = set()
+    forms_of: dict[str, tuple[str, ...]] = {}
     for use in uses:
         members(
-            use, {"parameter", "input"}, {"activation_policy", "auxiliaries"}, "Use"
+            use,
+            {"parameter", "input"},
+            {"activation_policy", "auxiliaries", "load_forms"},
+            "Use",
         )
         name = identifier(use["parameter"], "Use parameter")
         source = identifier(use["input"], f"{name} Use input")
@@ -395,6 +444,10 @@ def parse_directory(value: object, *, entry_name: str | None = None) -> Director
         for role, binding in auxiliaries.items():
             identifier(role, f"{name} auxiliary role")
             binding_parts(binding, index, f"{name}@{source}/{role}")
+        # A form converts the parameter's stored words, so every Use of one parameter declares the same forms.
+        forms = load_forms(use, bindings, index, f"{name}@{source}") if "load_forms" in use else ()
+        if forms_of.setdefault(name, forms) != forms:
+            raise ArtifactError(f"{name}: its Uses declare different load forms")
     metadata = root.get("metadata", {})
     provenance = root.get("provenance", {})
     if not isinstance(metadata, dict) or not isinstance(provenance, dict):

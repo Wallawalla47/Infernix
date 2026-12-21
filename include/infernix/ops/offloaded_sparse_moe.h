@@ -253,9 +253,18 @@ struct MoeFetchChannel {
 /// (docs/maintainer/qwen3_8-flash-next-design.md §19.3.25, storage layouts §8: gate rows, up rows in gate_up_format, then
 /// down rows in down_format, every row verbatim ggml blocks) or a block-FP8 bank (fp8_expert_b128_v1,
 /// both formats FP8_E4M3FN_B128: the rows, one byte per weight, then their BF16 tile scales;
-/// storage layouts §9). gate_up_format == NVFP4_MUL selects the NVFP4 record and its
-/// routes. Both banks run exact A16 arithmetic on every column count, so their outputs depend on
-/// neither placement nor batch.
+/// storage layouts §9), or an MXFP4 bank (mxfp4_expert_rg16_v1, both formats MXFP4_E2M1_G32_E8M0: Mistral 5's ungated
+/// experts at kMistral5Shape, the up then the down matrix as 272-byte units; no row bytes; `relu2` its activation table,
+/// docs/maintainer/mistral5_nano-design.md §9.8). gate_up_format == NVFP4_MUL selects the NVFP4 record and its
+/// routes. The exact A16 route is independent of placement and column count.
+/// For MXFP4, WideA16::kA8 selects MXFP8 activations at every width. Groups of 32 use
+/// mxfp8_activation with FlushToZero. Each matrix accumulates native scaled E4M3
+/// products in FP32 by ascending K32, rounding to BF16. Apply the routed clamped ReLU²
+/// table to the rounded up output before encoding h. No CPU channel on this route.
+/// ExpertActivation::kA4 (wide_a16 left at kExact) selects one MXFP4 activation
+/// per 32 values for x and h. Use the smallest power of two covering max(abs)/6,
+/// flush groups with exponent code zero, round E2M1 ties to even. Same BF16
+/// boundaries and GPU-only execution as MXFP8, with K64 FP32 accumulation.
 struct MoeGgmlBank {
     QType gate_up_format       = QType::NVFP4_MUL;
     QType down_format          = QType::NVFP4_MUL;
@@ -267,6 +276,10 @@ struct MoeGgmlBank {
     // wider calls keep the exact and BF16 routes, or with MoeExpertSource::wide_a16 = WideA16::kA8 stay on 8-bit
     // activations (their wide experts on int8 tiles, ops/ggml/ggml_a8_tile.cuh). A GGUF bank only (not block-FP8).
     bool a8 = false;
+    // An MXFP4 bank's clamped ReLU² of every BF16 input (device [65,536] BF16, cpu/mxfp4_expert.h mxfp4_relu2_table).
+    // Optional on kLossless, which keeps full BF16 operands, rounds both linear outputs directly to BF16,
+    // and uses correctly rounded FP32 tanh with a BF16 cast before the routed square.
+    const std::uint16_t* relu2 = nullptr;
 };
 
 struct MoeExpertSource {
@@ -309,7 +322,8 @@ struct MoeExpertSource {
     unsigned long long* wait_ns = nullptr;
     std::uint64_t record_stride      = 0;
     const offloaded_moe::ExpertScales* scales = nullptr;
-    // The layer's expert arithmetic: W4A4 with stored input scales (§16.2), or W4A16 for experts
+    // The layer's expert arithmetic: W4A4 with stored input scales (§16.2) or dynamic
+    // scales on MXFP4 banks (see MoeGgmlBank), or W4A16 for experts
     // stored without activation scales (§16.2.1; scales then hold the multipliers in alpha_*). The
     // CPU channel's service must compute with the same arithmetic.
     offloaded_moe::ExpertActivation activation = offloaded_moe::ExpertActivation::kA4;
@@ -377,11 +391,14 @@ struct MoeExpertSource {
     // stream is otherwise idle.
     cudaStream_t split_stream = nullptr;
     cudaEvent_t split_events[2] = {};
-    // Optional landing for forked calls (design §19.3.5 S4; ignored by every other route): the n-th
+    // Optional landing for forked calls and MXFP4 A16 calls (design §19.3.5 S4). The n-th
     // staged miss in job order (CPU-served misses excluded) is copied into frame landing[n]
     // (frame_base + landing[n] * record_stride) instead of a staging slot when n < landing_slots
     // and landing[n] >= 0, and stage block 0 writes landed[n] = its expert; other entries of
-    // `landed` are left as they are. Device arrays of landing_slots <= kMaxLandingSlots entries.
+    // `landed` are left as they are. Device arrays of landing_slots entries. At most kMaxLandingSlots
+    // per pass except for non-forked, multi-pass MXFP4 with staging for every job in the pass.
+    // Then each pass takes a disjoint slice starting at its first job index
+    // and counts misses from zero inside that slice, even while the preceding pass still runs.
     // The frames must be free (no expert, not read by this call); the caller adopts the landed
     // experts afterwards. Results are unchanged: a landed record is read exactly as a staged one.
     const std::int32_t* landing = nullptr;
@@ -447,8 +464,8 @@ struct MoeExpertSource {
 [[nodiscard]] bool moe_routes_by_width(const MoeExpertSource& source, std::int32_t columns);
 
 /// The widest moe_experts call of a bank of this gate/up plane format under this wide route whose every job takes the
-/// narrow kernels: 16 columns for a block-FP8 bank on its exact route (its narrow kernels give the integer tiles' bits),
-/// 8 (offloaded_moe::kMaxColumns) for every other. Only such a call takes the fork route (a fork stream and staging
+/// narrow kernels: 16 columns for a block-FP8 bank on its exact route (its narrow kernels give the integer tiles' bits)
+/// and for an MXFP4 bank (narrow kernels at every width), 8 (offloaded_moe::kMaxColumns) for every other. Only such a call takes the fork route (a fork stream and staging
 /// slots for every job), so a Program sizes its staging for its widest decode call within this width.
 [[nodiscard]] std::int32_t moe_narrow_call_columns(QType gate_up_format, offloaded_moe::WideA16 wide_a16) noexcept;
 

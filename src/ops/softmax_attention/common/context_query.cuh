@@ -28,6 +28,7 @@ template <int QHeadsV, int KVHeadsV> struct ContextQueryHeads {
     static constexpr int Group   = QHeadsV / KVHeadsV;
 };
 using ContextQueryHeads32x8 = ContextQueryHeads<kContextQueryQHeads, kContextQueryKVHeads>;
+using ContextQueryHeads24x8 = ContextQueryHeads<24, 8>;
 using ContextQueryHeads16x2 = ContextQueryHeads<16, 2>;
 
 __device__ __forceinline__ int context_query_swz(int row, int col) {

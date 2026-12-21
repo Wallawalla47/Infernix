@@ -10,7 +10,7 @@ import struct
 
 import pytest
 
-from tools.artifact.layouts import fp8_expert_geometry
+from tools.artifact.layouts import fp8_expert_geometry, mxfp4_expert_geometry
 from tools.artifact.schema import ArtifactError, TensorSpec
 from tools.artifact.writer import ArtifactWriter
 from tools.flash_next.expert_stripe import read_header, verify, write
@@ -36,6 +36,34 @@ def _artifact(path, layers=2, seed=0):
         identity = writer.artifact_id
     by_layer = [payloads[bindings[f"text/layers/{l}/moe/experts"]["object"]] for l in range(layers)]
     return geometry.record_stride, by_layer, identity
+
+
+@pytest.mark.parametrize("second", [3, 2])
+def test_nano_moe_ordinal(tmp_path, second):
+    fmt, layout = "mxfp4_e2m1_g32_e8m0", "mxfp4_expert_rg16_v1"
+    geometry = mxfp4_expert_geometry(fmt, SHAPE)
+    specs = [TensorSpec(name, SHAPE, fmt, layout) for name in ("later", "earlier")]
+    bindings = {f"text/blocks/{second}/moe/experts": {"object": "later"},
+                "text/blocks/1/moe/experts": {"object": "earlier"}}
+    config = {"model_type": "mistral_large5", "params": {"hybrid_layer_pattern": "M-*EM*E"}}
+    artifact, stripe = tmp_path / "nano.infernix", tmp_path / "nano.stripe"
+    with ArtifactWriter(artifact, specs, components={"text": {"config": config, "resources": {}}},
+                        bindings=bindings) as writer:
+        writer.write_object("later", bytes([2]) * geometry.payload_bytes)
+        writer.write_object("earlier", bytes([1]) * geometry.payload_bytes)
+    if second == 2:
+        with pytest.raises(ArtifactError, match="hybrid layer pattern"):
+            write(artifact, stripe, 0.5)
+        assert not stripe.exists()
+        return
+    write(artifact, stripe, 0.5)
+    assert verify(artifact, stripe)["mismatches"] == 0
+    _, banks = read_header(stripe)
+    data = stripe.read_bytes()
+    assert len(banks) == 2
+    for i, bank in enumerate(banks):
+        size = SHAPE[0] * bank.tail
+        assert data[bank.tail_offset:bank.tail_offset + size] == bytes([i + 1]) * size
 
 
 def _records(stride, by_layer):

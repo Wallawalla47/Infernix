@@ -108,6 +108,77 @@ int run_case(DeviceExecutionView execution, const char* label, const Shape& shap
     return failures;
 }
 
+// gated_rmsnorm_gate_first's criterion: the forms' relative L2, with a gross limit that admits the BF16 output's own
+// rounding wherever the largest output sits. Half a BF16 step is up to 2^-8 (3.9e-3) of a value just above a power of
+// two, and gating first puts the largest outputs there (first run, 2026-12-18: 8.0308 stored as 8, correctly rounded,
+// 3.8e-3 of it, over the forms' 2.8e-3).
+constexpr ReductionCriterion gate_first_criterion() {
+    return {/*relative_l2*/ 1.85e-3, /*gross_absolute*/ 4.5e-5, /*gross_relative_to_max_reference*/ 4.0e-3};
+}
+
+// gated_rmsnorm_gate_first at Mistral 5's GDP shape: rows of 64 over 24 heads and T tokens, each head its own weights.
+// The oracle gates first: u = x * SiLU(z), normalized over the row, times the row's head weights, in FP64.
+int run_gate_first_case(DeviceExecutionView execution, int tokens, std::uint32_t seed, float input_scale = 4.0F) {
+    constexpr int kD = 64, kHeads = 24;
+    const std::string label = "gated_rmsnorm_gate_first [64,24," + std::to_string(tokens) + "]";
+    const std::size_t count = static_cast<std::size_t>(kD) * kHeads * tokens;
+    std::vector<float> input(count), weight(static_cast<std::size_t>(kD) * kHeads), gate(count);
+    fill_uniform(input, seed, -input_scale, input_scale);
+    fill_uniform(weight, seed + 1U, 0.25F, 1.75F);
+    fill_uniform(gate, seed + 2U, -5.0F, 5.0F);
+    round_to_bf16(input);
+    round_to_bf16(weight);
+    round_to_bf16(gate);
+    std::vector<double> reference(count);
+    for (std::size_t row = 0; row < count / kD; ++row) {
+        const std::size_t base = row * kD, head = row % kHeads;
+        std::vector<double> u(kD);
+        double sum_squares = 0.0;
+        for (int d = 0; d < kD; ++d) {
+            const double z = gate[base + d];
+            u[d]           = static_cast<double>(input[base + d]) * (z / (1.0 + std::exp(-z)));
+            sum_squares += u[d] * u[d];
+        }
+        const double inverse = 1.0 / std::sqrt(sum_squares / kD + kEps);
+        for (int d = 0; d < kD; ++d) { reference[base + d] = u[d] * inverse * weight[head * kD + d]; }
+    }
+    DeviceInput device_input  = make_input(input, false);
+    DeviceInput device_weight = make_input(weight, false);
+    DeviceInput device_gate   = make_input(gate, false);
+    GuardedDeviceBuffer output(count * sizeof(std::uint16_t));
+    output.fill(0xff);
+    Tensor x(device_input.data, DType::BF16, {kD, kHeads, tokens});
+    Tensor w(device_weight.data, DType::BF16, {kD, kHeads});
+    Tensor z(device_gate.data, DType::BF16, {kD, kHeads, tokens});
+    Tensor out(output.data(), DType::BF16, {kD, kHeads, tokens});
+    ops::gated_rmsnorm_gate_first(x, w, z, kEps, out, execution);
+    cuda_synchronize();
+    int failures = verify_reduction(label, from_device_bf16(output.data(), count), reference,
+                                    gate_first_criterion());
+    failures += verify_output_storage(label + " output", output, false);
+    failures += verify_preserved(label + " preserves input", device_input);
+    failures += verify_preserved(label + " preserves weight", device_weight);
+    failures += verify_preserved(label + " preserves gate", device_gate);
+
+    // Refusals: 128-element rows, and weight rows that do not divide the row count.
+    const auto refused = [&](const char* what, const Tensor& xt, const Tensor& wt) {
+        try {
+            Tensor o = out;
+            ops::gated_rmsnorm_gate_first(xt, wt, xt, kEps, o, execution);
+        } catch (const std::invalid_argument&) {
+            return 0;
+        }
+        std::cerr << label << ": accepted " << what << '\n';
+        return 1;
+    };
+    if (tokens == 7) {
+        failures += refused("128-element rows", Tensor(device_input.data, DType::BF16, {128, kHeads / 2, tokens}),
+                            Tensor(device_weight.data, DType::BF16, {128, kHeads / 2}));
+        failures += refused("5 weight rows for 168 rows", x, Tensor(device_weight.data, DType::BF16, {kD, 5}));
+    }
+    return failures;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(gated_rmsnorm) {
@@ -131,6 +202,8 @@ INFERNIX_OP_TEST(gated_rmsnorm) {
     failures += run_case(execution, "gated_rmsnorm near-zero [128,32]", {128, 32}, 1404U, 1.0e-5F);
     failures +=
         run_case(execution, "gated_rmsnorm unaligned [128,48]", {128, 48}, 1405U, 4.0F, true);
+    for (const int tokens : {1, 7, 64, 257}) { failures += run_gate_first_case(execution, tokens, 1500U + tokens); }
+    failures += run_gate_first_case(execution, 33, 1600U, 1.0e-5F); // near-zero rows
     std::cout << (failures ? "FAIL" : "OK") << " gated_rmsnorm\n";
     return failures ? 1 : 0;
 }

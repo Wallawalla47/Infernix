@@ -630,6 +630,62 @@ void PrefixCache::fail_restore() noexcept {
     abort_restore();
 }
 
+std::uint32_t PrefixCache::prefetch(std::span<const pc::NodeRef> path, std::uint32_t limit, bool unheld_only) {
+    if (restore_.open || prefetch_landing()) { throw std::logic_error("paged prefix cache: a restore is in progress"); }
+    const auto host_only = [&](pc::NodeRef node) {
+        const pc::NodeView view = index_->node(node);
+        return view.device == pc::CopyState::Absent && view.host == pc::CopyState::Resident;
+    };
+    std::vector<pc::NodeRef> nodes;
+    for (const pc::NodeRef node : path) {
+        if (nodes.size() == limit) { break; }
+        if (host_only(node)) { nodes.push_back(node); }
+    }
+    if (nodes.empty()) { return 0; }
+    const pc::PathPin pinned(*index_, path); // making room must not take the path's own copies
+    const auto wanted = static_cast<std::uint32_t>(nodes.size());
+    while (pool_->available_pages() < wanted &&
+           (unheld_only ? index_->evict_unheld_backed_device_blocks(1) : index_->evict_backed_device_blocks(1)) != 0) {}
+    nodes.resize(std::min(wanted, pool_->available_pages()));
+    if (nodes.empty()) { return 0; }
+    const auto count = static_cast<std::uint32_t>(nodes.size());
+    auto reservation = pool_->reserve(count);
+    if (!reservation) { return 0; }
+    std::vector<DeviceKVPageLease> pages;
+    pages.reserve(count);
+    pool_->materialize(*reservation, count, pages);
+    open_restore(compute_);
+    try {
+        for (std::uint32_t i = 0; i < count; ++i) { restore_block(nodes[i], std::move(pages[i])); }
+        prefetch_ticket_ = submit_restore().id;
+    } catch (...) {
+        fail_restore();
+        throw;
+    }
+    counters_.prefetched_blocks += count;
+    return count;
+}
+
+bool PrefixCache::prefetch_landing() const noexcept {
+    return prefetch_ticket_ != 0 && std::any_of(landing_.begin(), landing_.end(), [&](const RestoreBatch& batch) {
+               return batch.ticket.id == prefetch_ticket_;
+           });
+}
+
+void PrefixCache::await_prefetch() {
+    for (const RestoreBatch& batch : landing_) {
+        if (batch.ticket.id == prefetch_ticket_) {
+            CUDA_CHECK(cudaEventSynchronize(batch.done));
+            break;
+        }
+    }
+    poll();
+}
+
+std::uint32_t PrefixCache::prefetch_room() const noexcept {
+    return pool_->available_pages() + index_->device_backed_evictable_blocks();
+}
+
 void PrefixCache::clear() noexcept {
     fail_restore();
     try {

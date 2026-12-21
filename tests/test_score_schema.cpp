@@ -67,6 +67,12 @@ void test_parse() {
     const ScoreRequest b = parse_score_request(templated());
     check(b.apply_chat_template && b.chat.messages.size() == 1, "messages parsed by the chat parser");
     check(b.chat.enable_thinking == std::optional<bool>(false), "enable_thinking reaches the template");
+    check(!b.chat.open_answer, "score defaults to the normal chat prompt");
+    auto answer = templated();
+    answer.erase("enable_thinking");
+    answer["open_answer"] = true;
+    const auto opened = parse_score_request(answer);
+    check(opened.chat.open_answer && opened.chat.enable_thinking == false, "score opens the answer");
 
     Json c = raw();
     c["apply_chat_template"] = true;
@@ -90,12 +96,18 @@ void test_parse() {
     check(!parse_score_request(e).hidden_states_at_last_user_end, "hidden_states_position prompt_end");
     e["hidden_states_position"] = "last_user_end";
     check(parse_score_request(e).hidden_states_at_last_user_end, "hidden_states_position last_user_end");
-    check(!parse_score_request(e).chat.open_answer, "open_answer defaults to false");
-    e["open_answer"] = true;
-    check(parse_score_request(e).chat.open_answer, "open_answer true");
 }
 
 void test_refusals() {
+    auto answer = raw();
+    answer["open_answer"] = true;
+    check(api_code(answer) == "template_option_without_template", "answer opener needs a template");
+    answer = templated();
+    answer["open_answer"] = 1;
+    check(api_code(answer) == "invalid_open_answer", "answer opener must be boolean");
+    answer["open_answer"] = true;
+    answer["enable_thinking"] = true;
+    check(api_code(answer) == "invalid_open_answer", "answer opener conflicts with thinking");
     check(api_code(Json::array()) == "<no code>", "a non-object body is refused");
     Json body = raw();
     body.erase("apply_chat_template");
@@ -163,9 +175,6 @@ void test_refusals() {
 
     body                           = templated();
     body["hidden_states"]          = true;
-    body["open_answer"] = 1;
-    check(api_code(body) == "invalid_open_answer" && api_param(body) == "open_answer", "open_answer is a boolean");
-    body.erase("open_answer");
     body["hidden_states_position"] = "first";
     check(api_code(body) == "invalid_hidden_states_position" && api_param(body) == "hidden_states_position",
           "hidden_states_position takes prompt_end or last_user_end");
@@ -176,9 +185,6 @@ void test_refusals() {
     body["hidden_states"]          = true;
     body["hidden_states_position"] = "last_user_end";
     check(api_code(body) == "invalid_hidden_states_position", "last_user_end needs a templated prompt");
-    body.erase("hidden_states_position");
-    body["open_answer"] = true;
-    check(api_code(body) == "invalid_open_answer", "open_answer needs a templated prompt");
 
     body             = templated();
     body["messages"] = Json::array({Json{

@@ -1,5 +1,6 @@
 target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/linear.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/load_weight.cu"
   "${CMAKE_CURRENT_LIST_DIR}/common/sliced_k_route.cpp"
 )
 

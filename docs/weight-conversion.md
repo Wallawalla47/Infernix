@@ -36,6 +36,50 @@ input paths below are placeholders for your local checkpoint directories. A Safe
 is read through its `model.safetensors.index.json`; without one, `model.safetensors`, or else every
 `*.safetensors` file in the directory (a tensor stored in two of them is rejected).
 
+For Mistral 5 Nano, use the consolidated NemoChonk-Nano-95B-A7B-Preview
+checkpoint with its original `params.json`, `tekken.json`, shard index and
+four Safetensors shards. The following builds the full development
+artifact and checks the stored tensors against that checkpoint.
+
+```bash
+source_dir=/path/to/NemoChonk-Nano-95B-A7B-Preview
+python3.11 -m tools.convert --model "$source_dir" --recipe mistral5_nano \
+  --components text,mtp,vision --device cpu --out models/mistral5-nano.infernix
+python3.11 -m tools.convert.verify_mistral5 --model "$source_dir" \
+  --artifact models/mistral5-nano.infernix
+```
+
+Keep the entry file and its part together. The full artifact tested on
+this branch occupies about 62.4 GB. The verifier checks the MXFP4
+expert codes and scales and reconstructs the lossy draft payloads
+independently. The [public text route](cli.md#mistral-5-nano-text-generation)
+uses the text component. The additional components are for development.
+The artifact keeps the published dense matrices. The Engine converts the
+large ones to 8 bits while loading, and `--weights mixed8` or `exact`
+keeps some or all of them in 16 bits.
+
+To try an indexed draft head on the same model, bind a
+[Tekken training ranking](../tools/freq_corpus/README.md#mistral-5-nano-assistant-text-counts)
+to that checkpoint. Reuse the original artifact's MTP and trunk.
+
+```bash
+python3.11 -m tools.convert --model "$source_dir" --recipe mistral5_nano \
+  --components text,mtp,vision --device cpu --proposal \
+  --ranking OUT/ranking.train.counts.i64 --proposal-rows 131072 \
+  --rebuild-heads models/mistral5-nano.infernix --out models/nano-indexed.infernix
+python3.11 -m tools.convert.verify_mistral5 --model "$source_dir" \
+  --artifact models/nano-indexed.infernix
+```
+
+`--rebuild-heads` writes a new artifact. It compares the source
+vocabulary matrix with the retained BF16 head, regenerates only
+the requested proposal and screens, and verifies the copied
+objects byte for byte. Keep the same components and MTP formats.
+Use `--screen-heads` to add the two-bit copies. When updating
+an existing proposal or screens, specify all the heads to keep.
+The verifier checks the ID map, Q4 codes and scales, and any
+screens against the vocabulary matrix.
+
 For Qwen3.6-27B floating-point source weights:
 
 ```bash
@@ -60,6 +104,7 @@ The built-in recipes are ordinary Python functions in
 
 | Recipe | Main representation choices | Additional source |
 |---|---|---|
+| `mistral5_nano` | BF16 text matrices, checkpoint MXFP8 scales and native MXFP4 routed experts | None |
 | `qwen3_6_27b` | Q4/Q5 projections, Q6 vocabulary weights | None |
 | `qwen3_8_27b` | Q4/Q5 projections, Q8 vocabulary weights | None |
 | `qwen3_8_27b_q6` | Q4/Q5 projections, Q6 MLP gate/up, Q8 vocabulary weights | None |
@@ -740,7 +785,9 @@ one file. Larger artifacts use an entry such as `models/my_qwen.ninfer` plus
 entry path to Infernix and keep all its recorded parts together. `--max-file-bytes` changes the limit.
 
 Conversion writes `models/my_qwen.ninfer.conversion.json` alongside the artifact, recording sources,
-methods, formats, component configs, files and timing. Existing output files are not overwritten. The
+methods, formats, component configs, files and timing. A method that measures what it converts adds that to
+its `methods` entry as `report` (an MXFP4 expert bank: each expert matrix's scale spread), and a refresh
+keeps the entries of the objects it copies. Existing output files are not overwritten. The
 report is staged under a name of its own before the artifact is published, and a file already beside the
 artifact is never touched; a Qwen4 artifact's n-gram volume is written just before its model is
 published, so a failed conversion leaves neither. `--ngram-out` must not name the model, its report or

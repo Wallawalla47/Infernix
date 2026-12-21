@@ -19,6 +19,14 @@ namespace infernix::ops::detail {
 [[nodiscard]] Bf16Launch select_bf16_n256_k8192(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n8192_k256(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n96_k2560(std::int32_t tokens);
+// Mistral 5's GDP decay and beta rows (shapes/n96_k3072.cu).
+[[nodiscard]] Bf16Launch select_bf16_n96_k3072(std::int32_t tokens);
+[[nodiscard]] Bf16Launch select_bf16_n18432_k3072(std::int32_t tokens);
+// The same projection with rows [0,16896) written to qkv and [16896,18432) to z (gdn_input_proj).
+void launch_bf16_n18432_k3072_split(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z, cudaStream_t stream);
+[[nodiscard]] Bf16Launch select_bf16_n3072_k1536(std::int32_t tokens);
+[[nodiscard]] Bf16Launch select_bf16_n768_k3072(std::int32_t tokens);
+[[nodiscard]] Bf16Launch select_bf16_n3072_k768(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n1664_k2560(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n256_k5120(std::int32_t tokens);
 [[nodiscard]] Bf16Launch select_bf16_n256_k6656(std::int32_t tokens);
@@ -53,8 +61,8 @@ namespace infernix::ops::detail {
 // Runtime-shape GEMM fallback for any (n, k) the table above does not specialise.
 [[nodiscard]] Bf16Launch select_bf16_general_launch(std::int32_t tokens);
 
-// The column-invariant route of a problem whose one-column call is the runtime-shape route's (the skinny GEMV): that
-// GEMV at every width, in launches of up to 16 columns (bf16_general.cu).
+// Match the one-column skinny GEMV at every width. Some prompt shapes
+// run several independent column tiles in one launch (bf16_general.cu).
 [[nodiscard]] Bf16Launch bf16_column_invariant_launch();
 
 } // namespace infernix::ops::detail

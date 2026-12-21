@@ -131,7 +131,8 @@ void normalize_rows(std::vector<float>& values, int width) {
 gdn_ref::Inputs make_inputs(const Case& test_case, std::uint32_t seed,
                             InputPattern pattern = InputPattern::Ordinary) {
     gdn_ref::Inputs in;
-    in.head_dim    = kStateDim;
+    in.key_dim     = kStateDim;
+    in.value_dim   = kStateDim;
     in.qk_heads    = test_case.qk_heads;
     in.value_heads = test_case.value_heads;
     in.tokens      = test_case.tokens;
@@ -385,7 +386,8 @@ gdn_ref::Result reference_prefix(const gdn_ref::Inputs& in, int tokens, float sc
                                  bool normalize_qk) {
     if (tokens == in.tokens) return gdn_ref::evaluate(in, scale, normalize_qk);
     gdn_ref::Inputs prefix;
-    prefix.head_dim    = in.head_dim;
+    prefix.key_dim     = in.key_dim;
+    prefix.value_dim   = in.value_dim;
     prefix.qk_heads    = in.qk_heads;
     prefix.value_heads = in.value_heads;
     prefix.tokens      = tokens;
@@ -661,7 +663,8 @@ int batch_update_case(const Case& test_case, const std::vector<int>& source_slot
         static_cast<std::size_t>(kStateDim * kStateDim * test_case.value_heads);
 
     gdn_ref::Inputs aggregate;
-    aggregate.head_dim    = kStateDim;
+    aggregate.key_dim     = kStateDim;
+    aggregate.value_dim   = kStateDim;
     aggregate.qk_heads    = test_case.qk_heads;
     aggregate.value_heads = test_case.value_heads;
     aggregate.tokens      = static_cast<std::int64_t>(width) * batch;

@@ -105,12 +105,9 @@ template <KVCacheVqWindowMode Mode, bool MultiBatch, typename CacheView, typenam
 void dispatch(const Tensor& k, const Tensor& v, const Tensor& positions, const CacheView& cache,
               Metadata metadata, KVCacheVqWindowTarget window, cudaStream_t stream) {
     const auto run = [&]<KVCacheVqKeyCodec Codec>() {
-        if (k.ne[1] == KVCacheAppendD256Kv4::KVHeads)
-            launch_for<KVCacheAppendD256Kv4, Codec, Mode, MultiBatch>(k, v, positions, cache,
-                                                                      metadata, window, stream);
-        else
-            launch_for<KVCacheAppendD256Kv2, Codec, Mode, MultiBatch>(k, v, positions, cache,
-                                                                      metadata, window, stream);
+        dispatch_kv_append_geometry(k.ne[1], [&]<class Geometry>() {
+            launch_for<Geometry, Codec, Mode, MultiBatch>(k, v, positions, cache, metadata, window, stream);
+        });
     };
     if (cache.storage == KvCacheStorage::Vq2)
         run.template operator()<KVCacheVqKeyCodec::Vq2>();
@@ -226,6 +223,9 @@ void kv_cache_vq_window_commit_launch(const KVCacheVqStaging& staging, const Ten
     const dim3 grid(static_cast<unsigned>((units + 7) / 8));
     if (cache.num_kv_heads == 4)
         kv_cache_vq_window_commit_kernel<4><<<grid, kBlock, 0, stream>>>(
+            staging, pos, valid, window_slots(cache.window), width);
+    else if (cache.num_kv_heads == 1)
+        kv_cache_vq_window_commit_kernel<1><<<grid, kBlock, 0, stream>>>(
             staging, pos, valid, window_slots(cache.window), width);
     else
         kv_cache_vq_window_commit_kernel<2><<<grid, kBlock, 0, stream>>>(

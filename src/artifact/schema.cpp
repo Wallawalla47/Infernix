@@ -341,10 +341,63 @@ void parse_components(Directory& out, const Json& values) {
     }
 }
 
+// The elements of a binding whose parts are BF16 words in whole groups of `group` elements.
+std::uint64_t bf16_group_elements(const Directory& directory, const Binding& binding, std::uint64_t group,
+                                  const std::string& label) {
+    for (const auto& part : binding.parts) {
+        const auto& object = directory.tensor(part.object);
+        if (object.format != "bf16") {
+            throw ArtifactError(label + ": load forms convert BF16 words; " + object.id + " is " + object.format);
+        }
+        if (part.begin % group != 0 || part.end % group != 0) {
+            throw ArtifactError(label + ": a part is not whole groups of " + std::to_string(group) + " elements");
+        }
+    }
+    return binding.elements;
+}
+
+std::vector<LoadForm> parse_load_forms(const Directory& out, const Use& use, const Json& values,
+                                       const std::string& label) {
+    if (!values.is_array() || values.empty()) { throw ArtifactError(label + ": load_forms must be a nonempty array"); }
+    std::vector<LoadForm> forms;
+    for (const auto& value : values) {
+        const auto name = require_id(value, label + " load form");
+        LoadForm form{};
+        if (name == "q8_g32_canonical_v1") {
+            form = LoadForm::Q8G32Canonical;
+        } else if (name == "mxfp8_stored_v1") {
+            form = LoadForm::Mxfp8Stored;
+        } else {
+            throw ArtifactError(label + ": unknown load form " + name);
+        }
+        if (std::find(forms.begin(), forms.end(), form) != forms.end()) {
+            throw ArtifactError(label + ": duplicate load form " + name);
+        }
+        forms.push_back(form);
+    }
+    const auto binding = out.bindings.find(use.parameter);
+    if (binding == out.bindings.end()) {
+        throw ArtifactError(label + ": load forms need the parameter bound in this artifact");
+    }
+    const auto elements = bf16_group_elements(out, binding->second, 32, label + "/weight");
+    if (std::find(forms.begin(), forms.end(), LoadForm::Mxfp8Stored) != forms.end()) {
+        const auto scale = use.auxiliaries.find(kLoadFormScaleRole);
+        if (scale == use.auxiliaries.end()) {
+            throw ArtifactError(label + ": mxfp8_stored_v1 needs its weight_scale auxiliary");
+        }
+        if (bf16_group_elements(out, scale->second, 1, label + "/weight_scale") * 32 != elements) {
+            throw ArtifactError(label + ": weight_scale must hold one word a 32 weights");
+        }
+    }
+    return forms;
+}
+
 void parse_uses(Directory& out, const Json& values) {
     if (!values.is_array()) { throw ArtifactError("uses must be an array"); }
+    // A load form converts the parameter's stored words, so every Use of one parameter declares the same forms.
+    std::map<std::string, std::vector<LoadForm>, std::less<>> forms_of;
     for (const auto& value : values) {
-        require_members(value, {"parameter", "input"}, {"activation_policy", "auxiliaries"}, "Use");
+        require_members(value, {"parameter", "input"}, {"activation_policy", "auxiliaries", "load_forms"}, "Use");
         Use use;
         use.parameter    = require_id(value.at("parameter"), "Use parameter");
         use.input        = require_id(value.at("input"), "Use input");
@@ -374,6 +427,11 @@ void parse_uses(Directory& out, const Json& values) {
                 (void)require_id(Json(role), "auxiliary role");
                 use.auxiliaries.emplace(role, parse_binding(out, binding, label + "/" + role));
             }
+        }
+        if (value.contains("load_forms")) { use.load_forms = parse_load_forms(out, use, value.at("load_forms"), label); }
+        if (const auto [known, added] = forms_of.try_emplace(use.parameter, use.load_forms);
+            !added && known->second != use.load_forms) {
+            throw ArtifactError(use.parameter + ": its Uses declare different load forms");
         }
         const auto key = std::pair{use.parameter, use.input};
         if (!out.uses.emplace(key, std::move(use)).second) {

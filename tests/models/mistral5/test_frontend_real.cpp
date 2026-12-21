@@ -1,0 +1,396 @@
+// Mistral 5's frontend (models/mistral5/frontend/frontend.h) on the checkpoint's tekken.json (CPU only): skips without
+// INFERNIX_TEST_MISTRAL5_TEKKEN. The encoding itself is checked against mistral-common by the chat golden test; this
+// one checks what the frontend adds: the reasoning-effort mapping (owner decision 2026-12-18) and its refusals, the
+// model-written flags, the next turn's history departing where the next request does, a continued reasoning, tap
+// hints, tool names, the refusals of what later slices build, and an output session reading a turn's call.
+
+#include "models/mistral5/frontend/frontend.h"
+
+#include "real_test_env.h"
+#include "text/tokenizer.h"
+
+#include <nlohmann/json.hpp>
+
+#include <algorithm>
+#include <fstream>
+#include <iostream>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace {
+
+namespace m5 = infernix::models::mistral5;
+using infernix::ChatMessage;
+using infernix::ChatRole;
+using infernix::PromptInput;
+using infernix::ReasoningEffort;
+using infernix::TokenId;
+using TapKind = infernix::runtime::prefix_cache::TapHintKind;
+
+int g_failures = 0;
+
+void check(bool ok, const std::string& what) {
+    if (!ok) {
+        ++g_failures;
+        std::cerr << "FAIL: " << what << '\n';
+    }
+}
+
+std::string read_file(const char* path) {
+    std::ifstream in(path, std::ios::binary);
+    std::ostringstream text;
+    text << in.rdbuf();
+    return text.str();
+}
+
+ChatMessage msg(ChatRole role, std::string text, std::string reasoning = {}) {
+    ChatMessage m{.role = role, .reasoning_content = std::move(reasoning)};
+    if (!text.empty()) { m.parts.push_back(infernix::MessagePart{.text = std::move(text)}); }
+    return m;
+}
+
+ChatMessage call_reply(const std::string& id, const std::string& name) {
+    ChatMessage m = msg(ChatRole::Assistant, "", "look it up");
+    m.tool_calls.push_back(infernix::ToolCall{.id = id, .name = name, .arguments_json = R"({"city": "Paris"})"});
+    return m;
+}
+
+ChatMessage tool_result(const std::string& id, std::string text) {
+    ChatMessage m = msg(ChatRole::Tool, std::move(text));
+    m.tool_call_id = id;
+    return m;
+}
+
+const std::string kWeather =
+    R"({"type": "function", "function": {"name": "get_weather", "description": "w", "parameters": {"type": "object"}}})";
+
+template <class F>
+std::string refusal(F&& f) {
+    try {
+        f();
+    } catch (const std::exception& error) {
+        return error.what();
+    }
+    return {};
+}
+
+// The native encoding of a text conversation with tools, written as a template.
+const std::string kTemplate =
+    "{{- bos_token }}{% set state = namespace(open=false) %}{% for m in messages %}"
+    "{% if m.role == 'system' %}[SYSTEM_PROMPT]{{ m.content }}[/SYSTEM_PROMPT]"
+    "{% elif m.role == 'user' %}{% if not state.open %}{% set state.open = true %}"
+    "[MODEL_SETTINGS]{\"reasoning_effort\": \"{{ reasoning_effort }}\"}[/MODEL_SETTINGS]{% endif %}"
+    "[INST]{% if m.content is string %}{{ m.content }}{% else %}{% for c in m.content %}"
+    "{% if c.type == 'image' %}[IMG]{% else %}{{ c.text }}{% endif %}{% endfor %}{% endif %}[/INST]"
+    "{% elif m.role == 'assistant' %}{% if m.reasoning_content %}[THINK]{{ m.reasoning_content }}[/THINK]{% endif %}"
+    "{{ m.content }}{% for c in m.tool_calls or [] %}[TOOL_CALLS]{{ c.function.name }}[ARGS]"
+    "{{ c.function.arguments | tojson }}{% endfor %}{{ eos_token }}"
+    "{% elif m.role == 'tool' %}[TOOL_RESULTS]{{ m.content }}[/TOOL_RESULTS]{% endif %}{% endfor %}";
+
+bool is_prefix(const std::vector<TokenId>& a, const std::vector<TokenId>& b) {
+    return a.size() <= b.size() && std::equal(a.begin(), a.end(), b.begin());
+}
+
+} // namespace
+
+int main() {
+    const char* tekken_path = ::infernix::test::test_env("INFERNIX_TEST_MISTRAL5_TEKKEN");
+    if (tekken_path == nullptr || *tekken_path == '\0') {
+        std::cout << "skip: INFERNIX_TEST_MISTRAL5_TEKKEN is not set\n";
+        return 77;
+    }
+    try {
+        const std::string tekken_json = read_file(tekken_path);
+        const auto tokenizer          = std::make_shared<const infernix::text::Tokenizer>(infernix::text::TokenizerResources{
+            .tokenizer_json = tekken_json, .pipeline = infernix::text::TokenizerPipeline::Tekken});
+        const m5::ChatTokens t        = m5::ChatTokens::of(*tokenizer);
+        const m5::Frontend frontend({.tokenizer = tokenizer}, {.max_context = 4096, .thinking_budget_message = "Done."});
+        const std::vector<ChatMessage> hi{msg(ChatRole::User, "hi")};
+
+        // The effort mapping: each name gives the ids of its model setting; unset is high.
+        const auto ids_at = [&](m5::Effort effort) {
+            const std::vector<int> ids = m5::encode_chat(*tokenizer, t, {.messages = hi, .effort = effort});
+            return std::vector<TokenId>(ids.begin(), ids.end());
+        };
+        const auto ids_for = [&](infernix::PromptOptions options) {
+            return frontend.encode(PromptInput{.messages = hi, .options = std::move(options)}).ids;
+        };
+        const std::pair<ReasoningEffort, m5::Effort> mapping[] = {
+            {ReasoningEffort::Minimal, m5::Effort::Low}, {ReasoningEffort::Low, m5::Effort::Low},
+            {ReasoningEffort::Medium, m5::Effort::High}, {ReasoningEffort::High, m5::Effort::High},
+            {ReasoningEffort::XHigh, m5::Effort::Max},   {ReasoningEffort::Max, m5::Effort::Max}};
+        for (const auto& [name, effort] : mapping) {
+            check(ids_for({.reasoning_effort = name}) == ids_at(effort),
+                  "effort " + std::string(infernix::reasoning_effort_name(name)) + " -> " +
+                      std::string(m5::effort_name(effort)));
+        }
+        check(ids_at(m5::Effort::Low) != ids_at(m5::Effort::High) && ids_at(m5::Effort::High) != ids_at(m5::Effort::Max),
+              "the three settings differ");
+        check(ids_for({}) == ids_at(m5::Effort::High), "unset effort is high");
+        check(ids_for({.chat_template_kwargs_json = R"({"reasoning_effort": "xhigh"})"}) == ids_at(m5::Effort::Max),
+              "kwargs effort");
+        check(ids_for({.reasoning_effort = ReasoningEffort::Low,
+                       .chat_template_kwargs_json = R"({"reasoning_effort": "max"})"}) == ids_at(m5::Effort::Low),
+              "the typed effort wins over kwargs");
+        for (const auto& [what, options] :
+             std::vector<std::pair<std::string, infernix::PromptOptions>>{
+                 {"none", {.reasoning_effort = ReasoningEffort::None}},
+                 {"thinking off", {.enable_thinking = false}},
+                 {"kwargs none", {.chat_template_kwargs_json = R"({"reasoning_effort": "none"})"}},
+                 {"kwargs thinking off", {.chat_template_kwargs_json = R"({"enable_thinking": false})"}}}) {
+            const std::string why = refusal([&] { (void)ids_for(options); });
+            check(why.find("no reasoning-off mode") != std::string::npos && why.find("\"low\"") != std::string::npos,
+                  what + " is refused naming low (" + why + ")");
+        }
+        check(refusal([&] { (void)ids_for({.chat_template_kwargs_json = R"({"preserve_thinking": true})"}); })
+                      .find("takes reasoning_effort and enable_thinking only") != std::string::npos,
+              "an unknown kwargs key is refused");
+
+        // --chat-template: this template gives the native ids and flags, marker spellings in a message stay text,
+        // and a continued or past reply is cut where the native one is.
+        {
+            const m5::Frontend custom({.tokenizer = tokenizer}, {.max_context = 4096, .chat_template = kTemplate});
+            const std::vector<ChatMessage> chat{
+                msg(ChatRole::System, "Be brief."), msg(ChatRole::User, "a literal [INST] and </s> stay text"),
+                call_reply("abc123def", "get_weather"), tool_result("abc123def", "rain [/TOOL_RESULTS]"),
+                msg(ChatRole::Assistant, "It rains.", "so it is wet"), msg(ChatRole::User, "Thanks. And Rome?")};
+            const auto same = [&](PromptInput input, const std::string& what) {
+                const auto a = frontend.encode(input), b = custom.encode(input);
+                check(a.ids == b.ids && a.generated == b.generated, "template: " + what);
+            };
+            same({.messages = chat}, "a whole conversation");
+            same({.messages = chat, .options = {.reasoning_effort = ReasoningEffort::Low}}, "the effort");
+            const std::vector<ChatMessage> past(chat.begin(), chat.begin() + 5);
+            same({.messages = past, .options = {.continuation = infernix::PromptContinuationMode::NextTurnHistory}},
+                 "the next turn's history");
+            same({.messages = past, .options = {.continuation = infernix::PromptContinuationMode::ContinueFinalAssistant}},
+                 "a continued reply");
+            check(!refusal([&] {
+                       (void)m5::Frontend({.tokenizer = tokenizer}, {.max_context = 64, .chat_template = "{% if %}"});
+                   }).empty(), "a template that does not parse is refused");
+            const m5::Frontend strict({.tokenizer = tokenizer},
+                                      {.max_context = 64, .chat_template = "{{ raise_exception('users first') }}"});
+            check(refusal([&] { (void)strict.encode(PromptInput{.messages = hi}); }).find("users first") != std::string::npos,
+                  "a template's own refusal is reported");
+        }
+
+        // A JSON response format is the prompt's json_schema setting (the client's schema text, its key order kept).
+        {
+            const auto with_schema = [&](std::optional<std::string> schema) {
+                const std::vector<int> ids =
+                    m5::encode_chat(*tokenizer, t, {.messages = hi, .json_schema = std::move(schema)});
+                return std::vector<TokenId>(ids.begin(), ids.end());
+            };
+            const std::string schema = R"({"type":"object","properties":{"b":{"type":"integer"},"a":{"type":"string"}}})";
+            check(ids_for({.response_format = infernix::OutputConstraint::json_object()}) ==
+                      with_schema(std::string(m5::kJsonObjectSchema)),
+                  "a JSON object format: any object or array");
+            check(ids_for({.response_format = infernix::OutputConstraint::json_schema(schema)}) == with_schema(schema) &&
+                      with_schema(schema) != with_schema(std::nullopt),
+                  "a JSON schema format: its schema");
+        }
+
+        // What the model writes: each assistant message, its [THINK] through its </s>.
+        const std::vector<ChatMessage> turns{msg(ChatRole::User, "weather?"), call_reply("abc123def", "get_weather"),
+                                             tool_result("abc123def", "sunny"), msg(ChatRole::Assistant, "Sunny.", "ok")};
+        {
+            const infernix::ChatTokens chat =
+                frontend.tokenize_chat(PromptInput{.messages = turns, .options = {.tool_jsons = {kWeather}}});
+            std::vector<std::pair<std::size_t, std::size_t>> spans;
+            for (std::size_t i = 0; i < chat.ids.size(); ++i) {
+                if (chat.generated[i] != 0 && (i == 0 || chat.generated[i - 1] == 0)) { spans.emplace_back(i, i); }
+                if (chat.generated[i] != 0) { spans.back().second = i + 1; }
+            }
+            bool ok = spans.size() == 2;
+            for (const auto& [begin, end] : spans) {
+                ok = ok && chat.ids[begin] == t.think && chat.ids[end - 1] == t.eos &&
+                     (chat.ids[begin - 1] == t.inst_end || chat.ids[begin - 1] == t.tool_results_end);
+            }
+            check(ok, "two assistant spans, each [THINK] through </s>, after [/INST] or [/TOOL_RESULTS]");
+        }
+
+        // The next turn's history ends at the opener the next request continues from.
+        {
+            const std::vector<ChatMessage> answered{msg(ChatRole::User, "q"), msg(ChatRole::Assistant, "A.", "r")};
+            const auto history = frontend.encode(PromptInput{
+                .messages = answered, .options = {.continuation = infernix::PromptContinuationMode::NextTurnHistory}});
+            std::vector<ChatMessage> next = answered;
+            next.push_back(msg(ChatRole::User, "and then?"));
+            const auto request = frontend.encode(PromptInput{.messages = next});
+            check(history.ids.back() == t.inst && is_prefix(history.ids, request.ids) &&
+                      request.ids[history.ids.size()] != t.inst_end,
+                  "history after a reply ends at the next [INST], a prefix of the next request");
+        }
+        {
+            const std::vector<ChatMessage> calling{msg(ChatRole::User, "q"), call_reply("abc123def", "get_weather")};
+            const infernix::PromptOptions tools{.tool_jsons = {kWeather}};
+            infernix::PromptOptions history_options = tools;
+            history_options.continuation           = infernix::PromptContinuationMode::NextTurnHistory;
+            const auto history = frontend.encode(PromptInput{.messages = calling, .options = history_options});
+            std::vector<ChatMessage> next = calling;
+            next.push_back(tool_result("abc123def", "sunny"));
+            const auto request = frontend.encode(PromptInput{.messages = next, .options = tools});
+            check(history.ids.back() == t.tool_results && is_prefix(history.ids, request.ids),
+                  "history after a call ends at [TOOL_RESULTS], a prefix of the next request");
+        }
+
+        // A continued final message holding reasoning alone starts the turn in reasoning; with text it does not.
+        {
+            const auto continued = [&](ChatMessage last) {
+                return frontend.prepare(
+                    PromptInput{.messages = {msg(ChatRole::User, "q"), std::move(last)},
+                                .options  = {.continuation = infernix::PromptContinuationMode::ContinueFinalAssistant}});
+            };
+            const auto open = continued(msg(ChatRole::Assistant, "", "thinking so far"));
+            check(open.summary().starts_in_reasoning && open.data().reasoning_opened, "continued reasoning is open");
+            check(std::any_of(open.data().tap_hints.begin(), open.data().tap_hints.end(),
+                              [](const auto& h) { return h.kind == TapKind::GenerationOpener; }),
+                  "a continued message's start is the generation opener");
+            const auto text = continued(msg(ChatRole::Assistant, "The answer is", "done"));
+            check(!text.summary().starts_in_reasoning && text.summary().opens_reasoning, "continued text is content");
+        }
+
+        // Tap hints: the model settings' start (Structural), the leading system block's end, each message's start.
+        {
+            const auto prompt = frontend.prepare(PromptInput{
+                .messages = {msg(ChatRole::System, "be brief"), msg(ChatRole::User, "q"), msg(ChatRole::Assistant, "A.", "r"),
+                             msg(ChatRole::User, "more")},
+                .options  = {.tool_jsons = {kWeather}}});
+            const auto ids  = prompt.token_ids();
+            const auto has  = [&](TokenId token, TapKind kind) {
+                return std::any_of(prompt.data().tap_hints.begin(), prompt.data().tap_hints.end(), [&](const auto& h) {
+                    return h.kind == kind && ids[h.position] == token;
+                });
+            };
+            check(has(t.settings, TapKind::Structural) && has(t.tools, TapKind::Structural), "structural taps");
+            check(has(t.think, TapKind::MessageBoundary) && has(t.inst, TapKind::MessageBoundary), "message taps");
+            check(prompt.data().block_hashes.size() == ids.size() / 64, "one prefix key a full block");
+        }
+
+        // Tool names: listed minus withdrawn, then deferred; none without tools.
+        {
+            const std::string other =
+                R"({"type": "function", "function": {"name": "other", "parameters": {"type": "object"}}})";
+            const auto prompt = frontend.prepare(PromptInput{
+                .messages = hi,
+                .options  = {.tool_jsons = {kWeather, other}, .deferred_tool_jsons = {R"({"type": "function", "function": {"name": "later"}})"}, .withdrawn_tool_names = {"other"}}});
+            const auto& names = prompt.data().tools->names;
+            check(names.size() == 2 && names.contains("get_weather") && names.contains("later"), "callable names");
+            check(frontend.prepare(PromptInput{.messages = hi}).data().tools == nullptr, "no tools, nothing callable");
+        }
+
+        // Refusals of what later slices build, and the context limit.
+        {
+            // The answer opener (/v1/decide; owner decision 2026-12-18): the empty [THINK][/THINK] ends the prompt;
+            // thinking off is accepted there, at the setting low.
+            const auto opened = frontend.prepare(
+                PromptInput{.messages = hi, .options = {.enable_thinking = false, .open_answer = true}});
+            std::vector<TokenId> expected = ids_at(m5::Effort::Low);
+            expected.insert(expected.end(), {t.think, t.think_end});
+            check(std::vector<TokenId>(opened.token_ids().begin(), opened.token_ids().end()) == expected,
+                  "an opened answer: the low setting, then [THINK][/THINK]");
+            check(!opened.summary().opens_reasoning && !opened.summary().starts_in_reasoning,
+                  "an opened answer's reasoning is over");
+            std::vector<TokenId> at_max = ids_at(m5::Effort::Max);
+            at_max.insert(at_max.end(), {t.think, t.think_end});
+            check(frontend.encode(PromptInput{.messages = hi,
+                                              .options  = {.reasoning_effort = ReasoningEffort::XHigh, .open_answer = true}})
+                          .ids == at_max,
+                  "an opened answer keeps an explicit effort");
+            check(!refusal([&] {
+                       (void)frontend.prepare(PromptInput{
+                           .messages = {msg(ChatRole::User, "q"), msg(ChatRole::Assistant, "A")},
+                           .options  = {.continuation = infernix::PromptContinuationMode::ContinueFinalAssistant,
+                                        .open_answer  = true}});
+                   }).empty(),
+                  "an opened answer of a continued message is refused");
+            check(!refusal([&] {
+                       (void)frontend.make_output_session(opened, {}, {}, {}, infernix::OutputConstraint::json_object(),
+                                                          {.constraints = infernix::ToolConstraintMode::Automatic});
+                   }).empty(),
+                  "an output constraint beside an opened answer is refused");
+            auto session = frontend.make_output_session(opened, {});
+            const auto ban = session.reasoning_ban();
+            check(ban.close == t.think && ban.ends[0] == t.think, "an opened answer bans [THINK]");
+            std::vector<TokenId> answer = frontend.tokenize_text("Yes");
+            answer.push_back(t.eos);
+            const auto decision = session.preview_model(answer, 100, infernix::FinishReason::OutputLimit);
+            std::string content, reasoning;
+            for (const auto& delta : session.commit_preview()) {
+                (delta.channel == infernix::OutputChannel::Content ? content : reasoning) += delta.text;
+            }
+            check(decision.finish_reason == infernix::FinishReason::StopToken && content == "Yes" && reasoning.empty(),
+                  "an opened answer's reply is its answer");
+            ChatMessage image = msg(ChatRole::User, "see");
+            image.parts.push_back(infernix::MessagePart{.kind = infernix::MessagePartKind::Media});
+            check(!refusal([&] { (void)frontend.prepare(PromptInput{.messages = {image}}); }).empty(), "images are refused");
+            const m5::Frontend small({.tokenizer = tokenizer}, {.max_context = 8});
+            check(!refusal([&] { (void)small.prepare(PromptInput{.messages = {msg(ChatRole::User, std::string(200, 'x'))}}); })
+                       .empty(),
+                  "a prompt past the context is refused");
+            const auto prompt = frontend.prepare(PromptInput{.messages = hi, .options = {.tool_jsons = {kWeather}}});
+            check(frontend.make_output_session(prompt, {}).constrained(),
+                  "Basic-protected calls (the default) take the constrained route");
+            check(frontend
+                      .make_output_session(prompt, {}, {}, {}, infernix::OutputConstraint::json_object(),
+                                           {.constraints = infernix::ToolConstraintMode::Automatic})
+                      .constrained(),
+                  "an output constraint takes the constrained route");
+            check(!frontend.make_output_session(prompt, {}, {}, {}, {},
+                                                {.constraints = infernix::ToolConstraintMode::Automatic})
+                       .constrained(),
+                  "Automatic calls of non-strict tools are free");
+        }
+
+        // Defaults: </s> stops; the card's sampling for every effort; the budget's close.
+        check(frontend.default_stop_policy().token_ids == std::vector<TokenId>{t.eos}, "</s> stops");
+        const auto& s = frontend.sampling_defaults().thinking;
+        check(s.temperature == 1.0F && s.top_p == 1.0F && s.min_p == 0.005F && s.top_k == 0 &&
+                  frontend.sampling_defaults().full_vocabulary,
+              "the card's sampling");
+        check(frontend.thinking_close_tokens() == 1 + frontend.tokenize_text("Done.").size() + 1 + 1,
+              "the budget's close: [THINK], the message, [/THINK], one token");
+
+        // An output session over a turn that reasons, then calls a declared tool (Automatic: the free route).
+        {
+            const auto prompt = frontend.prepare(PromptInput{.messages = hi, .options = {.tool_jsons = {kWeather}}});
+            auto session      = frontend.make_output_session(prompt, {}, {}, {}, {},
+                                                             {.constraints = infernix::ToolConstraintMode::Automatic});
+            std::vector<TokenId> turn{t.think};
+            const auto add = [&](const std::string& text) {
+                const auto ids = frontend.tokenize_text(text);
+                turn.insert(turn.end(), ids.begin(), ids.end());
+            };
+            add("check");
+            turn.push_back(t.think_end);
+            turn.push_back(t.tool_calls);
+            add("get_weather");
+            turn.push_back(t.args);
+            add(R"({"city": "Paris"})");
+            turn.push_back(t.eos);
+            const auto decision =
+                session.preview_model(turn, 1000, infernix::FinishReason::OutputLimit);
+            std::string reasoning;
+            for (const auto& delta : session.commit_preview()) {
+                if (delta.channel == infernix::OutputChannel::Reasoning) { reasoning += delta.text; }
+            }
+            const auto calls = session.take_tool_calls();
+            check(decision.finish_reason == infernix::FinishReason::StopToken && reasoning == "check" &&
+                      calls.size() == 1 && calls[0].name == "get_weather" &&
+                      calls[0].arguments_json == R"({"city": "Paris"})",
+                  "the session reads the reasoning and the call");
+        }
+    } catch (const std::exception& error) {
+        std::cerr << "FAIL: " << error.what() << '\n';
+        return 1;
+    }
+    if (g_failures != 0) {
+        std::cerr << g_failures << " Mistral 5 frontend checks failed\n";
+        return 1;
+    }
+    std::cout << "Mistral 5 frontend: efforts, model-written flags, next-turn history, continuation, taps, tools, "
+                 "refusals, defaults, a session's call\n";
+    return 0;
+}

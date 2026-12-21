@@ -129,6 +129,18 @@ void geometry_and_views() {
     require(query.weight_scale_divisor == 2 && query.input_scale_divisor == 3 &&
                 context.input_scale_divisor == 4 && nv_parent.weight_scale_divisor == 2,
             "per-use native parameters changed the parent");
+    std::vector<std::byte> kv_words(3 * 4608 + 4);
+    WeightParent kv_parent{weight_geometry(QType::NVFP4, QuantLayout::BlockScaleK16M128x4,
+                                           std::array<std::uint64_t, 2>{384, 64}), kv_words.data(), 5.0F};
+    const auto kv = native_weight(WeightView{{256, 64}, {{&kv_parent, 128 * 64, 384 * 64}}}, 1.0F);
+    require(kv.qdata == kv_words.data() + 4096 && kv.scales == kv_words.data() + 3 * 4096 + 512 &&
+                kv.weight_scale_divisor == 5.0F && kv.n == 256 && kv.k == 64, "NVFP4 aligned KV slice");
+    rejects<std::invalid_argument>([&] {
+        (void)native_weight(WeightView{{128, 64}, {{&kv_parent, 64 * 64, 192 * 64}}});
+    }, "NVFP4 slice started in a scale tile");
+    rejects<std::invalid_argument>([&] {
+        (void)native_weight(WeightView{{192, 64}, {{&kv_parent, 128 * 64, 320 * 64}}});
+    }, "NVFP4 slice ended in a scale tile");
 
     // Flash-Next expert banks: sizes equal tools/artifact/layouts.py's.
     const auto bank = weight_geometry(QType::NVFP4_MUL, QuantLayout::ExpertRg16,
@@ -213,6 +225,33 @@ void geometry_and_views() {
     rejects<std::invalid_argument>(
         [&] { (void)weight_geometry(QType::FP8_E4M3FN_B128, QuantLayout::Mxfp8ExpertRg16, std::array<std::uint64_t, 3>{2, 256, 128}); },
         "MXFP8 expert bank layout accepted another format");
+
+    // MXFP4 banks (mxfp4_expert_rg16_v1): Mistral 5's ungated latent experts, sizes equal tools/artifact/layouts.py's
+    // mxfp4_expert_geometry (tests/artifact/test_mxfp4_expert.py: 3,342,336-byte records, already 4 KiB multiples),
+    // and a small bank whose record is padded.
+    const auto fp4_bank = weight_geometry(QType::MXFP4_E2M1_G32_E8M0, QuantLayout::Mxfp4ExpertRg16,
+                                          std::array<std::uint64_t, 3>{512, 768, 4096});
+    require(fp4_bank.record_bytes == 3342336 && fp4_bank.record_stride == 3342336 &&
+                fp4_bank.bytes == 512ULL * 3342336 && fp4_bank.alignment == 4096 && fp4_bank.scale_bytes == 0 &&
+                fp4_bank.group_size == 32,
+            "MXFP4 expert bank size differs from the Python layout");
+    const auto small_fp4 = weight_geometry(QType::MXFP4_E2M1_G32_E8M0, QuantLayout::Mxfp4ExpertRg16,
+                                           std::array<std::uint64_t, 3>{3, 64, 96});
+    require(small_fp4.record_bytes == 6528 && small_fp4.record_stride == 8192 && small_fp4.bytes == 3ULL * 8192,
+            "a padded MXFP4 expert record differs from the Python layout");
+    std::vector<std::byte> fp4_bytes(fp4_bank.bytes);
+    const auto fp4_planes = expert_bank_planes(WeightParent{fp4_bank, fp4_bytes.data()});
+    require(fp4_planes.experts == 512 && fp4_planes.hidden == 768 && fp4_planes.intermediate == 4096 &&
+                fp4_planes.gate_up_bytes == 1671168 && fp4_planes.record_stride == 3342336 &&
+                fp4_planes.multipliers == nullptr && fp4_planes.gate_up_format == QType::MXFP4_E2M1_G32_E8M0 &&
+                fp4_planes.down_format == QType::MXFP4_E2M1_G32_E8M0,
+            "MXFP4 expert bank planes lost their geometry");
+    rejects<std::invalid_argument>(
+        [&] { (void)weight_geometry(QType::MXFP4_E2M1_G32_E8M0, QuantLayout::Mxfp4ExpertRg16, std::array<std::uint64_t, 3>{2, 48, 64}); },
+        "MXFP4 expert bank accepted a partial 32-element block");
+    rejects<std::invalid_argument>(
+        [&] { (void)weight_geometry(QType::FP8_E4M3FN_G32_E8M0, QuantLayout::Mxfp4ExpertRg16, std::array<std::uint64_t, 3>{2, 256, 128}); },
+        "MXFP4 expert bank layout accepted another format");
 }
 
 void invalid_directories() {
@@ -288,6 +327,63 @@ void invalid_directories() {
     std::filesystem::resize_file(fixture.entry, std::filesystem::file_size(fixture.entry) - 1);
     rejects([&] { (void)shortened.read_range(499, 1); }, "premature EOF accepted");
 #endif
+}
+
+// Load-time forms (Mistral 5 design §6.3), as tools/artifact/schema.py's load_forms reads them: distinct known
+// forms of a parameter bound here to BF16 words in whole 32-element groups; mxfp8_stored_v1 binds one BF16 scale word
+// a 32 weights as its weight_scale auxiliary.
+void load_forms() {
+    const auto tensor = [](const char* id, Json shape, const char* format, std::uint64_t offset, std::uint64_t bytes) {
+        return Json{{"id", id},         {"kind", "tensor"}, {"shape", std::move(shape)}, {"format", format},
+                    {"layout", "contiguous_le_v1"}, {"offset", offset}, {"bytes", bytes}};
+    };
+    const Json base = {
+        {"components", {{"text", {{"config", Json::object()}}}}},
+        {"objects", Json::array({tensor("w", {2, 64}, "bf16", 0, 256), tensor("w_scale", {2, 2}, "bf16", 256, 8),
+                                 tensor("f", {2, 64}, "fp32", 512, 512)})},
+        {"bindings",
+         {{"weight", {{"object", "w"}}},
+          {"float", {{"object", "f"}}},
+          {"half", {{"parts", Json::array({{{"object", "w"}, {"range", {64, 128}}}})}}}}},
+        {"uses", Json::array({{{"parameter", "weight"},
+                               {"input", "input"},
+                               {"load_forms", {"q8_g32_canonical_v1", "mxfp8_stored_v1"}},
+                               {"auxiliaries", {{"weight_scale", {{"object", "w_scale"}}}}}}})},
+        {"files", Json::array({{{"path", nullptr}, {"payload_bytes", 1024}}})}};
+    const auto directory = parse_directory(base, "model.infernix");
+    const auto& use      = directory.uses.at({"weight", "input"});
+    require(use.load_forms == std::vector{LoadForm::Q8G32Canonical, LoadForm::Mxfp8Stored},
+            "load forms were not read in order");
+    {
+        Json root = base;
+        root["uses"].push_back({{"parameter", "half"}, {"input", "input"}, {"load_forms", {"q8_g32_canonical_v1"}}});
+        require(parse_directory(root, "model.infernix").uses.at({"half", "input"}).load_forms ==
+                    std::vector{LoadForm::Q8G32Canonical},
+                "whole groups inside a BF16 object were refused");
+        // A second Use of the parameter (a head read by two inputs) must declare the same forms.
+        root["uses"].push_back({{"parameter", "half"}, {"input", "mtp"}, {"load_forms", {"q8_g32_canonical_v1"}}});
+        (void)parse_directory(root, "model.infernix");
+        root["uses"].back().erase("load_forms");
+        rejects([&] { (void)parse_directory(root, "model.infernix"); }, "Uses of one parameter with different forms");
+    }
+    const auto bad = [&](const char* what, auto mutate) {
+        Json root = base;
+        mutate(root["uses"][0], root);
+        rejects([&] { (void)parse_directory(root, "model.infernix"); }, what);
+    };
+    bad("an unknown load form", [](Json& u, Json&) { u["load_forms"] = {"q4_g64"}; });
+    bad("empty load forms", [](Json& u, Json&) { u["load_forms"] = Json::array(); });
+    bad("a duplicate load form", [](Json& u, Json&) { u["load_forms"] = {"mxfp8_stored_v1", "mxfp8_stored_v1"}; });
+    bad("mxfp8_stored_v1 without scales", [](Json& u, Json&) { u.erase("auxiliaries"); });
+    bad("a scale plane of the wrong size", [](Json& u, Json&) {
+        u["auxiliaries"]["weight_scale"] = {{"parts", Json::array({{{"object", "w_scale"}, {"range", {0, 3}}}})}};
+    });
+    bad("load forms on FP32 words", [](Json& u, Json&) { u["parameter"] = "float"; });
+    bad("a part that splits a group", [](Json& u, Json& root) {
+        u["parameter"]   = "half";
+        u["load_forms"]  = {"q8_g32_canonical_v1"};
+        root["bindings"]["half"]["parts"][0]["range"] = {48, 112};
+    });
 }
 
 // RX-385: the identity a Reader records for each file comes from the handle it validated, and it is what the streamed
@@ -371,6 +467,7 @@ int main(int argc, char** argv) {
         file_set_and_bindings();
         geometry_and_views();
         invalid_directories();
+        load_forms();
         replaced_continuation_is_detected();
         utf8_continuation_names();
         later_pins_meet_the_reserve();

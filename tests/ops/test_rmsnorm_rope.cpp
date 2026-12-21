@@ -41,7 +41,8 @@ DeviceExecutionView execution_on(cudaStream_t stream) {
 constexpr int kHeadDim         = 128;
 constexpr int kQueryHeads      = 32;
 constexpr int kKeyHeads        = 8;
-// The pair form's head profile under test: the DFlash drafters' 32/8, or Qwen4-35B-A3B's DFlash2 drafter's 16/2.
+// The pair form's head profile under test: the DFlash drafters' 32/8, Mistral 5 Nano's 24/8, or
+// Qwen4-35B-A3B's DFlash2 drafter's 16/2.
 int g_pair_q = kQueryHeads, g_pair_k = kKeyHeads;
 constexpr double kEpsilon      = 1.0e-6;
 // The prepared pair form's epsilon (Muse Glimmer 1.5's drafter: 1e-5) and the pair cases' input half range.
@@ -561,6 +562,21 @@ int run_text_wide_case(int query_heads, int key_heads, int tokens, std::uint32_t
     return failures;
 }
 
+// The pair form's 24/8 profile (Mistral 5 Nano's DFlash2 drafter, prepared coefficients of theta 1e4). Position 0 is
+// also its unrotated layer's call.
+int run_nano_pairs() {
+    int failures = 0;
+    g_theta      = 1.0e4;
+    g_pair_q = 24, g_pair_k = 8;
+    for (int position : {0, 4095, 262143, 1048559}) {
+        for (int width : {2, 8, 15, 16}) { failures += run_pair_case(width, 1, position, 0x8001U + width, width == 16, {}, true); }
+        failures += run_pair_case(16, 8, position, 0x8100U, false, {}, true);
+    }
+    g_pair_q = kQueryHeads, g_pair_k = kKeyHeads;
+    g_theta  = kTheta;
+    return failures;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(rmsnorm_rope) {
@@ -569,7 +585,11 @@ INFERNIX_OP_TEST(rmsnorm_rope) {
         return 77;
     }
 
-    int failures = 0;
+    int failures = run_nano_pairs();
+    if (argc == 2 && std::string(argv[1]) == "--mistral5") {
+        std::cout << "rmsnorm_rope --mistral5: " << (failures == 0 ? "PASS" : "FAIL") << '\n';
+        return failures == 0 ? 0 : 1;
+    }
     for (int width = 2; width <= 16; ++width)
         for (int batch = 1; batch <= 8; ++batch)
             failures += run_pair_case(width, batch, width == 2 && batch == 1 ? 0 : 262000,

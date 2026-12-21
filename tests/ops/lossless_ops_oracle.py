@@ -23,7 +23,8 @@ import lossless_cr_oracle as cr  # noqa: E402
  MOE_COMBINE, MOE_ROUTE, RMSNORM_GROUPED, RMSNORM_GATED_SIGMOID, HC_GATES, HC_MIX, HC_INJECT, PLE_GATE, PLE_CONV,
  QSA_POOL, QSA_SELECT, ATTENTION_SELECT, ROUTER_BF16, MOE_COMBINE_ENTRIES, CONV_SLOTS, DELTA_RULE_SLOTS, ATTENTION_PAGED,
  PLE_CONV_SLOTS, QSA_CACHE, QSA_SELECT_POSITIONS, ATTENTION_PAGED_SELECT, QUANTIZE_NVFP4, QUANTIZE_NVFP4_SCALED,
- QUANTIZE_FP8_TOKEN, ROUND_FP16, QUANTIZE_FP8_STATIC, CODEC_ATTENTION, ATTENTION_GATHERED) = range(39)
+ QUANTIZE_FP8_TOKEN, ROUND_FP16, QUANTIZE_FP8_STATIC, CODEC_ATTENTION, GDP_GATES, GDP_SLOTS,
+ RMSNORM_GATE_FIRST, INDEX_LAYER_NORM, WIDE_RESIDUAL, CLAMPED_RELU2, LATENT_MOE, ATTENTION_GATHERED) = range(46)
 
 
 def bf16_value(bits: int) -> Fraction:
@@ -324,6 +325,7 @@ def cases(rng: random.Random):
     yield from flash_cases(rng)
     yield from state_cases(rng)
     yield from flash_state_cases(rng)
+    yield from mistral5_cases(rng)
 
 
 def bf16_add_bits(a_bits: int, b_bits: int) -> int:
@@ -665,6 +667,289 @@ def delta_rule_slots(q, k, v, g, beta, hk, hv, width, seqs, states, src, dst):
                 for j in range(128):
                     final[dbase + j * 128 + i] = round_scaled(S[i][j], F32_SCALE, 24)
     return out, final
+
+
+def gdp_token(S, qb, kbs, vbs, g_bits, beta_bits) -> list[int]:
+    """One token of Mistral 5's Gated DeltaProduct on a head's state S (S[i][j], f32_int values, 128 keys x 64
+    values), in place: the decay, then per step the gated delta rule's update with key kbs[step], value vbs[step]
+    (BF16 bits) and the FP32 beta bits beta_bits[step], then the readout with q; returns the 64 BF16 output bits."""
+    eps = f32_int(f32_bits(1e-6))
+    scale = f32_int(0x3DB504F3)
+    s2 = 2 * F32_SCALE
+
+    def normalized(bits):
+        x = [f32_int(b << 16) for b in bits]
+        r_in = round_scaled(f32_round(sum(e * e for e in x), s2) + eps, F32_SCALE, 24)
+        r = f32_int(cr.evaluate(cr.RSQRT, float_of(r_in, 24)))
+        return [f32_round(e * r, s2) for e in x]
+
+    qn = [f32_round(x * scale, s2) for x in normalized(qb)]
+    decay = f32_int(cr.evaluate(cr.EXP, float(f32_value(g_bits))))
+    for row in S:
+        for j in range(64):
+            row[j] = f32_round(row[j] * decay, s2)
+    for step in range(3):
+        kn = normalized(kbs[step])
+        bt = f32_int(beta_bits[step])
+        for j in range(64):
+            u = f32_round(sum(f32_round(S[i][j] * kn[i], s2) for i in range(128)), F32_SCALE)
+            delta = f32_round(f32_round(f32_int(vbs[step][j] << 16) - u, F32_SCALE) * bt, s2)
+            for i in range(128):
+                S[i][j] = f32_round(S[i][j] + f32_round(kn[i] * delta, s2), F32_SCALE)
+    return [round_scaled(f32_round(sum(f32_round(S[i][j] * qn[i], s2) for i in range(128)), F32_SCALE), F32_SCALE, 8)
+            for j in range(64)]
+
+
+def gdp_slots(q, k, v, g, beta, heads, width, seqs, states, src, dst):
+    """The Gated DeltaProduct per sequence from its source slot: q [128 H, T], k [384 H, T], v [192 H, T], g [H, T],
+    beta [3, H, T]; states FP32 [128 (k), 64 (v), H, slots]."""
+    out = [0] * (64 * heads * width * seqs)
+    final = list(states)
+    for b in range(seqs):
+        for h in range(heads):
+            base = (src[b] * heads + h) * 128 * 64
+            S = [[f32_int(states[base + j * 128 + i]) for j in range(64)] for i in range(128)]
+            for w_ in range(width):
+                t = b * width + w_
+                kbs = [k[((t * heads + h) * 3 + s) * 128:((t * heads + h) * 3 + s + 1) * 128] for s in range(3)]
+                vbs = [v[((t * heads + h) * 3 + s) * 64:((t * heads + h) * 3 + s + 1) * 64] for s in range(3)]
+                o = (t * heads + h) * 64
+                out[o:o + 64] = gdp_token(S, q[(t * heads + h) * 128:(t * heads + h + 1) * 128], kbs, vbs,
+                                          g[t * heads + h], beta[(t * heads + h) * 3:(t * heads + h + 1) * 3])
+            dbase = (dst[b] * heads + h) * 128 * 64
+            for i in range(128):
+                for j in range(64):
+                    final[dbase + j * 128 + i] = round_scaled(S[i][j], F32_SCALE, 24)
+    return out, final
+
+
+def gdp_gates(rows, a_log, dt, heads, cols):
+    """The GDP gates of the gating rows [4 H, T] (decay rows, then the beta logits h 3 + j): g [H, T], beta [3, H, T]."""
+    gs, betas = [], []
+    for t in range(cols):
+        column = rows[t * 4 * heads:(t + 1) * 4 * heads]
+        for h in range(heads):
+            sp = cr32(cr.SOFTPLUS, f32_of(bf16_value(column[h]) + f32_value(dt[h])))
+            gs.append(round_fraction(-(cr32(cr.EXP, f32_value(a_log[h])) * sp), 24))
+            betas += [cr.evaluate(cr.SIGMOID, float_of(column[heads + h * 3 + j], 8)) for j in range(3)]
+    return gs, betas
+
+
+def rmsnorm_gate_first_rows(xs, zs, ws, eps, period):
+    """Mistral 5's gate-first norm over rows of 64: u = fp32(x fp32(silu(z))), the mean of the binary32 squares
+    rounded once, r = rsqrt(fp32(m + eps)), out = bf16(fp32(fp32(u r) w)), w row (row mod period)."""
+    out = []
+    eps_v = f32_value(f32_bits(eps))
+    for row in range(len(xs) // 64):
+        us = []
+        for i in range(64):
+            x, z = xs[row * 64 + i], zs[row * 64 + i]
+            s_bits = cr.evaluate(cr.SILU, float_of(z, 8))
+            us.append(signed_round(bf16_value(x) * f32_value(s_bits), 24, (sign_bit(x, 8) ^ sign_bit(s_bits, 24)) == 1))
+        m = f32_of(sum((f32_of(f32_value(u) ** 2) for u in us), Fraction(0)) / 64)
+        r = cr32(cr.RSQRT, f32_of(m + eps_v))
+        w0 = (row % period) * 64
+        for i, u in enumerate(us):
+            n_bits = signed_round(f32_value(u) * r, 24, sign_bit(u, 24) == 1)
+            w = ws[w0 + i]
+            y_bits = signed_round(f32_value(n_bits) * bf16_value(w), 24, (sign_bit(n_bits, 24) ^ sign_bit(w, 8)) == 1)
+            out.append(signed_round(f32_value(y_bits), 8, sign_bit(y_bits, 24) == 1))
+    return out
+
+
+def index_layer_norm_rows(xs, ws, bias, pitch):
+    """The two exact means and the individual FP32 operations of §9.11."""
+    width = len(ws)
+    eps = f32_value(f32_bits(1e-6))
+    out = []
+    for start in range(0, len(xs), pitch):
+        row = [bf16_value(b) for b in xs[start:start + width]]
+        mean = f32_of(sum(row) / width)
+        delta = [f32_of(x - mean) for x in row]
+        var = f32_of(sum(f32_of(d * d) for d in delta) / width)
+        inv = cr32(cr.RSQRT, f32_of(var + eps))
+        for d, x, w, b in zip(delta, xs[start:start + width], ws, bias, strict=True):
+            # Fractions lose -0. For equal nonzero x and mean the
+            # subtraction gives +0, and only -0 plus -0 gives -0.
+            negative = d < 0 or (x == 0x8000 and mean == 0)
+            v = f32_of(f32_of(d * inv) * bf16_value(w))
+            negative_product = negative != bool(w >> 15)
+            bits = signed_round(v + bf16_value(b), 24, v == 0 and negative_product and b == 0x8000)
+            out.append(signed_round(f32_value(bits), 8, bool(bits >> 31)))
+    return out
+
+
+def latent_cases():
+    n, k, width, experts = 6, 10, 768, 512
+    scale = f32_value(f32_bits(3.16))
+    bias = [Fraction(1, 2) if i % 32 == 31 and i >= 320 else Fraction(0) for i in range(experts)]
+    rng = random.Random(615)
+    gain = [random_bf16(rng, 2) for _ in range(width)]
+    valid = [3, 1]
+    logits, ids, weights, values, result = [], [], [], [], []
+    for col in range(n):
+        row = [Fraction(rng.randint(-300, 300), 32) if col else Fraction(0) for _ in range(experts)]
+        logits.extend(round_fraction(v, 24) for v in row)
+        sig = [cr32(cr.SIGMOID, v) for v in row]
+        order = sorted(range(experts), key=lambda i: (-f32_of(sig[i] + bias[i]), i))[:k]
+        ids.extend(order)
+        denom = f32_of(sum(sig[i] for i in order))
+        w = [f32_of(f32_of(sig[i] / denom) * scale) for i in order]
+        weights.extend(round_fraction(v, 24) for v in w)
+        # Ten directed terms per feature. A sequential sum loses the
+        # middle term in row zero, whose routing weights are all equal.
+        slots = [[random_bf16(rng, 6) for _ in range(32)] for _ in range(k)]
+        if col == 0:
+            for j, v in enumerate([2**80, 1, -(2**80)] + [0] * 7):
+                slots[j][0] = round_fraction(Fraction(v), 8)
+        for slot in slots:
+            values.extend(slot * (width // 32))
+        if col % 3 >= valid[col // 3]:
+            result.extend([0] * width)
+            continue
+        combined = []
+        for d in range(32):
+            total = sum(f32_of(w[j] * bf16_value(slots[j][d])) for j in range(k))
+            combined.append(round_fraction(f32_of(total), 8))
+        m = f32_of(sum(bf16_value(v)**2 for v in combined) / 32)
+        inv = cr32(cr.RSQRT, f32_of(m + f32_value(f32_bits(1e-5))))
+        for i, g in enumerate(gain):
+            v = combined[i % 32]
+            z = signed_round(f32_of(bf16_value(v) * inv), 8, bool(v >> 15))
+            result.append(signed_round(bf16_value(z) * bf16_value(g), 8, bool((z ^ g) >> 15)))
+    yield (LATENT_MOE, [n, f32_bits(float(scale))],
+           [logits, [round_fraction(v, 24) for v in bias], values, gain, valid],
+           ids + weights + [f32_bits(1.)] * n + result)
+
+
+def clamped_relu2_cases():
+    # All finite BF16 words. Replace nonfinite encodings by zeros.
+    words = [i if (i & 0x7fff) < 0x7f80 else 0 for i in range(65536)]
+    expected = []
+    for word in words:
+        x = bf16_value(word)
+        y = f32_of(16 * cr32(cr.TANH, f32_of(x / 16))) if x > 0 else Fraction(0)
+        expected.append(round_fraction(f32_of(y * y), 8))
+    yield CLAMPED_RELU2, [4096, 16], [words], expected
+    # Sweep both signs through the nonlinear region in the wide FFN.
+    indices = [i | sign for sign in (0, 0x8000) for i in range(0x3000, 0x4800)]
+    yield CLAMPED_RELU2, [12288, 1], [[words[i] for i in indices]], [expected[i] for i in indices]
+
+
+def index_norm_cases():
+    rng = random.Random(517)
+    for width, pitch, count in ((128, 128, 1), (128, 132, 9), (3072, 3072, 3)):
+        weights = [random_bf16(rng, 3) for _ in range(width)]
+        bias = [random_bf16(rng, 2) for _ in range(width)]
+        weights[:2] = [0xbf80, 0x3f80]
+        bias[:2] = [0x8000, 0x8000]
+        weights[2], bias[2] = 0x3f81, 0xbf81
+        xs = []
+        for i in range(count):
+            if i == 1:
+                row = [0xc580] * width  # constant row, test both zero signs after affine
+            elif i == 2:
+                row = [0xc580] * (width - 1) + [0xc581]  # cancellation in E[x²] - E[x]²
+            elif i == 3:
+                row = [0x5900, 0x3f80, 0xd900, 0x3f80] * (width // 4)
+            elif i == 4:
+                row = [0x3f80, 0xbf80] * (width // 2)  # affine FMA changes column 2
+            else:
+                row = [random_bf16(rng, 6) for _ in range(width)]
+            xs.extend(row + [0x7fc0] * (pitch - width))  # poison the four routing rows
+        yield (INDEX_LAYER_NORM, [width, pitch, count], [xs, weights, bias],
+               index_layer_norm_rows(xs, weights, bias, pitch))
+
+
+def wide_residual_cases():
+    # Repeat a small exact pattern across the width, with a distinct
+    # pattern in each row. No dependence on a floating-point reduction.
+    rng = random.Random(901)
+    period = 64
+    copies = 3072 // period
+    bits = lambda x: f32_bits(x) >> 16
+    values = lambda n: [bits(rng.uniform(-4, 4)) for _ in range(n)]
+    coeffs = list(map(bits, [0.875, 0.9375, 0.99609375, 0.75, 1.34375, 1.5,
+                            0.5, 0.5, 0.5, 0.75, 0.25, 0.5]))
+    c = list(map(bf16_value, coeffs))
+    weights = [values(period), values(period)]
+    eps = f32_value(f32_bits(1e-5))
+    for action in range(4):
+        rows = 1 if action == 1 else 5
+        initial, update, extra, stored = [], [], [], []
+        reads = [[], []]
+        for row in range(rows):
+            x = [values(period) for _ in range(3)]
+            u, v = values(period), values(period)
+            # FP32 sequential mixing loses the middle term. The second
+            # feature exercises addcmul's double rounding.
+            x[0][0], x[1][0], x[2][0] = map(bits, [2**50, 1, -(2**50)])
+            x[1][1], u[1], v[1] = map(bits, [2**-40, 0.875, 0])
+            update.extend(u * copies)
+            extra.extend(v * copies)
+            for s in range(3):
+                initial.extend(x[s] * copies)
+                if action == 0:
+                    x[s] = list(u)
+                elif action >= 2:
+                    for i, b in enumerate(x[s]):
+                        branch = bf16_value(u[i])
+                        if action == 3:
+                            branch = bf16_of(branch + bf16_value(v[i]))
+                        retained = bf16_of(c[s] * bf16_value(b))
+                        x[s][i] = round_fraction(f32_of(retained + c[3 + s] * branch), 8)
+                stored.extend(x[s] * copies)
+            for j, gain in enumerate(weights):
+                mixed = [round_fraction(sum(c[6 + 3*j + s] * bf16_value(x[s][i]) for s in range(3)), 8)
+                         for i in range(period)]
+                mean = f32_of(sum(bf16_value(b)**2 for b in mixed) / period)
+                inv = cr32(cr.RSQRT, f32_of(mean + eps))
+                for b, w in zip(mixed, gain, strict=True):
+                    n = signed_round(f32_of(bf16_value(b) * inv), 8, bool(b >> 15))
+                    reads[j].append(signed_round(bf16_value(n) * bf16_value(w), 8, bool((n ^ w) >> 15)))
+                reads[j].extend(reads[j][-period:] * (copies - 1))
+        data = [initial, update, extra, weights[0] * copies, weights[1] * copies, coeffs]
+        for n in (1, 2):
+            yield WIDE_RESIDUAL, [rows, action, n], data, stored + reads[0] + (reads[1] if n == 2 else [])
+
+
+def mistral5_cases(rng: random.Random):
+    """Mistral 5 Gated DeltaProduct and indexer operations (§9.11)."""
+    yield from index_norm_cases()
+    yield from clamped_relu2_cases()
+    yield from latent_cases()
+    yield from wide_residual_cases()
+    # Gates: 24 heads over 9 columns of the [96, T] gating rows (decay rows over a wide range: strong and weak decay).
+    heads, cols = 24, 9
+    rows = []
+    for _ in range(cols):
+        rows += [random_bf16(rng, 4) for _ in range(heads)] + [random_bf16(rng, 3) for _ in range(3 * heads)]
+    a_log = [f32_bits(rng.uniform(-0.5, 0.5)) for _ in range(heads)]
+    dt = [f32_bits(rng.uniform(-1.0, 1.0)) for _ in range(heads)]
+    gs, betas = gdp_gates(rows, a_log, dt, heads, cols)
+    yield GDP_GATES, [heads, cols], [rows, a_log, dt], gs + betas
+    # The recurrence: 2 heads, 2 sequences of 3 tokens (one in place) and of 21 (a 16-token pass and a partial one)
+    # from random FP32 states (4 slots); q, k and v are row ranges of one [704 H, T] block (strided columns).
+    for width, seqs, slots, src, dst in ((3, 2, 4, [1, 3], [1, 0]), (21, 2, 4, [2, 0], [3, 1])):
+        heads = 2
+        cols = width * seqs
+        q = [random_bf16(rng, 2) for _ in range(128 * heads * cols)]
+        k = [random_bf16(rng, 2) for _ in range(384 * heads * cols)]
+        v = [random_bf16(rng, 2) for _ in range(192 * heads * cols)]
+        g = [f32_bits(-rng.uniform(0.0, 3.0)) for _ in range(heads * cols)]
+        beta = [f32_bits(rng.uniform(0.02, 0.98)) for _ in range(3 * heads * cols)]
+        states = [f32_bits(rng.gauss(0.0, 0.05)) for _ in range(128 * 64 * heads * slots)]
+        out, final = gdp_slots(q, k, v, g, beta, heads, width, seqs, states, src, dst)
+        yield GDP_SLOTS, [heads, width, seqs, slots], [q, k, v, g, beta, states, src, dst], out + final
+    # Gate-first norm: 24 heads' rows over 5 columns, period 24 (o_norm [1536] as [64, 24]); one row of tiny values.
+    rows_n, period = 24 * 5, 24
+    xs = [random_bf16(rng) for _ in range(64 * rows_n)]
+    for i in range(64, 128):
+        xs[i] = f32_bits(rng.gauss(0.0, 1.0) * 2.0 ** -70) >> 16
+    zs = [random_bf16(rng, 4) for _ in range(64 * rows_n)]
+    ws = [f32_bits(rng.gauss(1.0, 0.2)) >> 16 for _ in range(64 * period)]
+    yield (RMSNORM_GATE_FIRST, [rows_n, period], [xs, zs, ws],
+           rmsnorm_gate_first_rows(xs, zs, ws, 1e-5, period))
 
 
 def round_sqrt(a: Fraction, prec: int) -> int:

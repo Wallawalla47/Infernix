@@ -34,6 +34,7 @@ constexpr std::array kFormats = {
     std::pair{QType::FP8_E4M3FN_B128, std::string_view{"fp8_e4m3fn_b128"}},
     std::pair{QType::FP8_E4M3FN_G32_E8M0, std::string_view{"fp8_e4m3fn_g32_e8m0"}},
     std::pair{QType::FP8_E4M3FN_ROW_F32, std::string_view{"fp8_e4m3fn_row_f32"}},
+    std::pair{QType::MXFP4_E2M1_G32_E8M0, std::string_view{"mxfp4_e2m1_g32_e8m0"}},
 };
 constexpr std::array kLayouts = {
     std::pair{QuantLayout::Contiguous, std::string_view{"contiguous_le_v1"}},
@@ -50,6 +51,7 @@ constexpr std::array kLayouts = {
     std::pair{QuantLayout::G32ScaleRows16, std::string_view{"g32_scale_rows16_v1"}},
     std::pair{QuantLayout::Rg16, std::string_view{"nvfp4_rg16_v1"}},
     std::pair{QuantLayout::Mxfp8ExpertRg16, std::string_view{"mxfp8_expert_rg16_v1"}},
+    std::pair{QuantLayout::Mxfp4ExpertRg16, std::string_view{"mxfp4_expert_rg16_v1"}},
 };
 
 } // namespace

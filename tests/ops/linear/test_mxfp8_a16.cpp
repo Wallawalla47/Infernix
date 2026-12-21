@@ -1,5 +1,6 @@
 // MXFP8 (fp8_e4m3fn_g32_e8m0, g32_scale_rows16_v1) Linear with 16-bit activations: the Qwen3.8-Flash-Next
-// shapes of NVIDIA FP4-Local against the FP64 oracle of the represented weights at every decode and
+// shapes of NVIDIA FP4-Local and Mistral 5 Nano's checkpoint-scaled projections (sparse-MQA parent and output,
+// indexer query, shared expert, dense FFN) against the FP64 oracle of the represented weights at every decode and
 // verification width and at the prefill tile boundaries; column invariance at every width (a column
 // computed alone equals the same column in calls of every route's widths); acceptance of the
 // column-invariant policy and refusal of malformed weights.
@@ -25,7 +26,9 @@ namespace {
 using namespace infernix;
 using namespace infernix::test::linear;
 
-constexpr std::pair<int, int> kShapes[] = {{16384, 2560}, {13952, 2560}, {2560, 6144}, {1280, 2560}, {2560, 640}};
+constexpr std::pair<int, int> kShapes[] = {{16384, 2560}, {13952, 2560}, {2560, 6144}, {1280, 2560}, {2560, 640},
+                                           {4608, 3072},  {512, 3072},   {4096, 3072},  {12288, 3072}, {3072, 4096},
+                                           {3072, 12288}};
 
 int run_flash_next_mxfp8_a16() {
     int failures       = 0;
@@ -37,24 +40,30 @@ int run_flash_next_mxfp8_a16() {
             calls.push_back({t, CallForm::Policy, ops::LinearPolicy::A16Only});
         for (int t : {3, 9, 17, 33, 97}) calls.push_back({t, CallForm::Policy, ops::LinearPolicy::A16Only, true});
         for (int t : {1, 8, 16, 128}) calls.push_back({t, CallForm::Policy, ops::LinearPolicy::AllowA8});
-        for (int t : {1, 9, 17}) calls.push_back({t, CallForm::Policy, ops::LinearPolicy::A16ColumnInvariant});
+        for (int t : {1, 9, 17, 257, 512, 4096}) {
+            calls.push_back({t, CallForm::Policy, ops::LinearPolicy::A16ColumnInvariant, t == 257});
+        }
         calls.push_back({1, CallForm::A16Convenience});
-        failures += run_shape("MXFP8_A16 Flash-Next", ActivationCompute::A16, make_mxfp8_weight,
+        failures += run_shape("MXFP8_A16", ActivationCompute::A16, make_mxfp8_weight,
                               {n, k, seed++, Comparison::Sampled, true, calls});
     }
     return failures;
 }
 
-// Qwen3.8-Flash-Next's exact route relies on this (prefill calls, taps and resumes on the 16-token
-// grid, any decode batch): a column is bit-identical whether computed alone or in a call of any
-// width. The widths cover every route seam of every shape (the schedule changes at 7, 9, 12, 16, 32,
-// 48, 64, 96, 128, 256, 384, 512, 768, 1,024, 1,536, 2,048, 3,072 and 4,096 columns) and partial token
-// tiles on both sides of each.
+// The exact routes rely on this (prefill calls, taps and resumes on the 16-token grid, any decode
+// batch): a column is bit-identical whether computed alone or in a call of any width. The widths cover
+// every route seam of every shape (the schedule changes at 7, 9, 12, 16, 32, 48, 64, 96, 128, 256, 384,
+// 512, 768, 1,024, 1,536, 2,048, 3,072 and 4,096 columns) and partial token tiles on both sides of each;
+// Mistral 5's wide shapes run [16384, 2560]'s selection (seams to 3,072), its N 3,072 shapes
+// [2560, 6144]'s (seams to 1,536) and its indexer query [1280, 2560]'s (seams to 3,072).
 int mxfp8_a16_column_invariance() {
     int failures = 0;
     for (const auto& [n, k, columns] : {std::tuple{16384, 2560, 4113}, std::tuple{13952, 2560, 1553},
                                         std::tuple{2560, 6144, 1553}, std::tuple{1280, 2560, 3089},
-                                        std::tuple{2560, 640, 2065}}) {
+                                        std::tuple{2560, 640, 2065}, std::tuple{4608, 3072, 3089},
+                                        std::tuple{512, 3072, 3089},
+                                        std::tuple{4096, 3072, 3089}, std::tuple{12288, 3072, 3089},
+                                        std::tuple{3072, 4096, 1553}, std::tuple{3072, 12288, 1553}}) {
         // Every finite E4M3 code (the fixture) and activations over 25 binades, so FP32 sums round and
         // any difference in reduction order changes bits.
         auto host           = make_mxfp8_weight(n, k, 1951U + static_cast<std::uint32_t>(n));
@@ -84,6 +93,7 @@ int mxfp8_a16_column_invariance() {
                                                   static_cast<std::size_t>(n) * 2, cudaMemcpyDeviceToHost),
                                        "read single column");
         }
+        WorkspaceArena scratch(256);
         for (const int t : {2,    5,    6,    7,    8,    9,    10,   12,   13,   15,   16,   17,   24,   31,   32,
                             33,   47,   48,   49,   63,   64,   65,   95,   96,   97,   127,  128,  129,  255,  256,
                             257,  383,  384,  385,  511,  512,  513,  767,  768,  769,  1023, 1024, 1025, 1041, 1535,
@@ -91,7 +101,8 @@ int mxfp8_a16_column_invariance() {
             if (t > columns) { continue; }
             Tensor input(x, DType::BF16, {k, t});
             Tensor output(y, DType::BF16, {n, t});
-            ops::linear(input, w, output, nullptr);
+            ops::linear(input, w, output, ops::LinearPolicy::A16ColumnInvariant, scratch, nullptr,
+                        ops::LinearRoutes::F16Accumulate | ops::LinearRoutes::Fp8A8PairBlock32);
             std::vector<std::uint16_t> together(static_cast<std::size_t>(n) * t);
             infernix::test::cuda_check(cudaMemcpy(together.data(), y, together.size() * 2, cudaMemcpyDeviceToHost),
                                        "read columns");
@@ -345,7 +356,15 @@ int mxfp8_contract() {
         std::cerr << "MXFP8 accepted an unregistered shape\n";
         ++failures;
     } catch (const std::invalid_argument&) {}
-    for (const auto& [n, k] : kShapes) { failures += verify_workspace_envelopes(QType::FP8_E4M3FN_G32_E8M0, n, k); }
+    constexpr auto format = QType::FP8_E4M3FN_G32_E8M0;
+    if (ops::linear_column_invariant_route(format, 1280, 2048)) { ++failures; }
+    for (const auto& [n, k] : kShapes) {
+        if (!ops::linear_column_invariant_route(format, n, k)) {
+            std::cerr << "MXFP8 missing batched invariant route [" << n << "," << k << "]\n";
+            ++failures;
+        }
+        failures += verify_workspace_envelopes(format, n, k);
+    }
     return failures;
 }
 

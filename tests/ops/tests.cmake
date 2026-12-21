@@ -264,6 +264,12 @@ set_property(TEST infernix_lossless_inkling2_test APPEND PROPERTY LABELS gpu)
 infernix_add_family_op_test(infernix_lossless_kv_encode_test FAMILY lossless
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_lossless_kv_encode.cu"
   LIBRARIES infernix_ops)
+infernix_add_family_op_test(infernix_vocabulary_filter_test FAMILY sampling
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vocabulary_filter.cpp"
+  LIBRARIES infernix_ops)
+infernix_add_family_op_test(infernix_vocabulary_rejection_test FAMILY sampling
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vocabulary_rejection.cpp"
+  LIBRARIES infernix_ops)
 infernix_add_family_op_test(infernix_sampling_support_test FAMILY sampling
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_sampling_support.cpp"
   LIBRARIES infernix_ops)
@@ -306,6 +312,16 @@ infernix_add_family_op_test(infernix_candidate_selector_test FAMILY sampling
 infernix_add_family_op_test(infernix_dspine_test FAMILY sampling
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dspine.cpp"
   LIBRARIES infernix_ops)
+
+infernix_add_family_op_test(infernix_vision_rope_test FAMILY attention
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vision_rope.cpp"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_vision_rope_test PROPERTIES SKIP_RETURN_CODE 77)
+
+infernix_add_family_op_test(infernix_pixtral_layout_test FAMILY elementwise
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_pixtral_layout.cpp"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_pixtral_layout_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # The DSpine2 drafter's Ops (Qwen4-35B-A3B's Tencent drafter) against FP64 oracles of their formulas, every KV
 # storage its QSA reader decodes but the packed bf16p one.
@@ -594,6 +610,20 @@ infernix_add_family_op_test(infernix_hyper_connection_stream_mean_test FAMILY el
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_hyper_connection_stream_mean.cpp"
   LIBRARIES infernix_ops)
 set_tests_properties(infernix_hyper_connection_stream_mean_test PROPERTIES SKIP_RETURN_CODE 77)
+infernix_add_family_op_test(infernix_wide_residual_test FAMILY elementwise
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_wide_residual.cpp"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_wide_residual_test PROPERTIES SKIP_RETURN_CODE 77)
+# Mistral 5's Gated DeltaProduct recurrence (direct and batch-update forms) against the FP64 oracle at the model's
+# shape, with call-split and form invariance bit for bit.
+infernix_add_family_op_test(infernix_gated_delta_product_test FAMILY recurrent
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gated_delta_product.cpp"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_gated_delta_product_test PROPERTIES SKIP_RETURN_CODE 77)
+# Its ReplaySSM forms (the verification record, its tree walk and the 32-layer fold) against the direct
+# form bit for bit.
+add_test(NAME infernix_gated_delta_product_replay_test COMMAND infernix_ops_recurrent_test gated_delta_product_replay)
+set_tests_properties(infernix_gated_delta_product_replay_test PROPERTIES SKIP_RETURN_CODE 77 LABELS gpu)
 
 # NVIDIA FP4-Local's PLE: NVFP4 n-gram rows decoded bit-exactly (one rounding of the exact product)
 # and the gate with FP32 norm weights, against FP64.
@@ -621,6 +651,21 @@ infernix_add_family_op_test(infernix_offloaded_moe_a4r_cpu_test FAMILY offloaded
 # The CPU route of GGUF (ggml) expert banks against the exact expert, on every ISA; host-only.
 infernix_add_family_op_test(infernix_offloaded_moe_ggml_cpu_test FAMILY offloaded_moe
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_ggml_cpu.cpp"
+  LIBRARIES infernix_offloaded_moe_cpu)
+# The exact MXFP4 W4A16 arithmetic and the routed experts' clamped ReLU² (Mistral 5) against a bignum oracle; real
+# checkpoint rows with INFERNIX_MXFP4_MATRIX_FIXTURE; host-only.
+infernix_add_family_op_test(infernix_mxfp4_exact_test FAMILY offloaded_moe
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mxfp4_exact.cpp"
+  LIBRARIES infernix_offloaded_moe_cpu)
+# MXFP4 expert banks (Mistral 5) through the layer route at every width and placement, bit-equal to the CPU route;
+# checkpoint experts with INFERNIX_MXFP4_EXPERT_FIXTURE.
+infernix_add_family_op_test(infernix_offloaded_moe_mxfp4_test FAMILY offloaded_moe
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_mxfp4.cu"
+  LIBRARIES infernix_ops)
+# The CPU route of MXFP4 expert banks (Mistral 5) on every ISA and width 1-8, bit-equal to the exact expert and within
+# its bounds of an FP64 oracle; checkpoint experts with INFERNIX_MXFP4_EXPERT_FIXTURE; host-only.
+infernix_add_family_op_test(infernix_offloaded_moe_mxfp4_cpu_test FAMILY offloaded_moe
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_mxfp4_cpu.cpp"
   LIBRARIES infernix_offloaded_moe_cpu)
 # The CPU route's 8-bit activation functions (--a8-activations): every ISA bit-equal to scalar, scalar
 # within its bound of a binary64 oracle; host-only.
@@ -661,11 +706,26 @@ infernix_add_family_op_test(infernix_speculative_state_ops_test FAMILY sampling
 infernix_add_family_op_test(infernix_qsa_test FAMILY attention NO_TEST
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa.cpp"
   LIBRARIES infernix_ops)
-foreach(part index bf16 bf16p int8 fp8 nvfp4 k8v4 vq2 k4v2)
+foreach(part index mqa bf16 bf16p int8 fp8 nvfp4 k8v4 vq2 k4v2)
   add_test(NAME infernix_qsa_${part}_test COMMAND ${infernix_qsa_test_COMMAND} --part ${part})
   set_property(TEST infernix_qsa_${part}_test APPEND PROPERTY LABELS gpu)
   set_tests_properties(infernix_qsa_${part}_test PROPERTIES SKIP_RETURN_CODE 77)
 endforeach()
+
+infernix_add_family_op_test(infernix_qsa_index_fp8_test FAMILY attention
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_index_fp8.cpp"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_qsa_index_fp8_test PROPERTIES SKIP_RETURN_CODE 77)
+
+infernix_add_family_op_test(infernix_qsa_index_select_fp8_test FAMILY attention
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_index_select_fp8.cpp"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_qsa_index_select_fp8_test PROPERTIES SKIP_RETURN_CODE 77)
+
+infernix_add_family_op_test(infernix_qsa_mqa_fp8_cache_test FAMILY attention
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qsa_mqa_fp8_cache.cpp"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_qsa_mqa_fp8_cache_test PROPERTIES SKIP_RETURN_CODE 77)
 
 # QSA block selection against the kernel it replaced (bit for bit), the exact top-k of its own
 # scores and an FP64 oracle, also under CUDA Graph replay.

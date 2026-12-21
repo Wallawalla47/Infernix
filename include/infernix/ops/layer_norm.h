@@ -23,4 +23,14 @@ namespace infernix::ops {
 void layer_norm(const Tensor& x, const Tensor& weight, const Tensor& bias, float eps, Tensor& out,
                 cudaStream_t stream);
 
+// Mistral 5 indexer. BF16 [D,T] input (D=3072 query, or D=128
+// key with pitch 128 or 132), contiguous BF16 gain and bias [D],
+// contiguous BF16 output [D,T]. Buffers are disjoint, inputs and
+// intermediate values finite. Each arithmetic step rounds to FP32:
+// m = mean(x), d = x-m, v = mean(d*d), r = rsqrt(v+1e-6),
+// out = bf16(((d*r)*weight)+bias). Each mean rounds once from the
+// exact sum divided by D. The multiply and add are separate.
+void lossless_index_layer_norm(const Tensor& x, const Tensor& weight, const Tensor& bias,
+                               Tensor& out, cudaStream_t stream);
+
 } // namespace infernix::ops

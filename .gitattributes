@@ -16,6 +16,8 @@
 /tools/chat_templates/** eol=lf
 /tools/ablate/prompts/** eol=lf
 /tests/fixtures/inkling2/dflash2_context_*.txt eol=lf
+# Shell scripts run in WSL from a Windows checkout: a CRLF line ending breaks bash.
+/tools/mistral5/reference/*.sh text eol=lf
 # Binary fixtures under those paths stay untouched.
 /bench/fixtures/**/*.png binary
 /tools/freq_corpus/fixtures/**/*.i64 binary

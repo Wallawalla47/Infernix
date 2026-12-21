@@ -10,7 +10,7 @@ namespace infernix::ops {
 /**
  * Apply plain per-head RMSNorm followed by full-head split-half 1-D RoPE in place.
  *
- * The pair profile is q BF16 [128,32,W,B], k BF16 [128,8,W,B], q_norm_weight and
+ * The pair profile is q BF16 [128,32,W,B] (or 24 heads: Mistral 5 Nano's DFlash2), k BF16 [128,8,W,B], q_norm_weight and
  * k_norm_weight BF16 [128], and positions I32 [W,B], with W=2..16 and B=1..8. For each head and
  * physical token, the complete mathematical operation is
  *

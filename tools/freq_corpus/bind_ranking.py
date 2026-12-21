@@ -5,7 +5,7 @@
 The converter (``--proposal``) refuses a ranking whose manifest records no ``vocabulary_fingerprint``, or one that differs
 from the artifact's final tokenizer (tools/convert/proposal.py vocabulary_fingerprint). A manifest's ``top_tokens`` (id,
 spelling) must already read the same under this tokenizer; otherwise it is another vocabulary and nothing is written.
-``tokenizer_config.json`` is read beside ``tokenizer.json``.
+``tokenizer_config.json`` is read beside ``tokenizer.json``; a Mistral 5 ``tekken.json`` is read alone.
 """
 
 from __future__ import annotations
@@ -17,20 +17,28 @@ import sys
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-from tools.convert.proposal import vocabulary_fingerprint, vocabulary_spellings  # noqa: E402
+from tools.convert.proposal import (  # noqa: E402
+    _fingerprint,
+    is_tekken,
+    tekken_vocabulary_spellings,
+    vocabulary_spellings,
+)
 
 
 def bind(manifest: Path, tokenizer: Path) -> str:
     record = json.loads(manifest.read_text(encoding="utf-8"))
-    config_path = tokenizer.with_name("tokenizer_config.json")
-    config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
     tokenizer_json = json.loads(tokenizer.read_text(encoding="utf-8"))
-    spellings = vocabulary_spellings(tokenizer_json, config)
+    if is_tekken(tokenizer_json):  # Mistral 5's tekken.json carries its whole vocabulary
+        spellings = tekken_vocabulary_spellings(tokenizer_json)
+    else:
+        config_path = tokenizer.with_name("tokenizer_config.json")
+        config = json.loads(config_path.read_text(encoding="utf-8")) if config_path.exists() else {}
+        spellings = vocabulary_spellings(tokenizer_json, config)
     for entry in record.get("top_tokens", []):
         index = entry["id"]
         if index >= len(spellings) or spellings[index].decode("utf-8", errors="replace") != entry["token"]:
             raise ValueError(f"{manifest}: top token {index} ({entry['token']!r}) is not this tokenizer's spelling")
-    fingerprint = vocabulary_fingerprint(tokenizer_json, config)
+    fingerprint = _fingerprint(spellings)
     record["vocabulary_fingerprint"] = fingerprint
     manifest.write_text(json.dumps(record, indent=2, sort_keys=True, ensure_ascii=False) + "\n", encoding="utf-8")
     return fingerprint

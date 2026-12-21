@@ -6,7 +6,7 @@ target_link_libraries(infernix_model_loading PUBLIC infernix_artifact infernix_t
 
 # The DFlash2 drafter backbone (dflash2/backbone.h) is shared by the families that bind a DFlash2 companion.
 add_library(infernix_model_runtime STATIC ablate/parameters.cpp ablate/gate.cpp ablate/request_gate.cpp dflash2/backbone.cpp
-  output_text.cpp reasoning_loop.cpp)
+  digest.cpp media_cache.cpp output_text.cpp reasoning_loop.cpp)
 infernix_internal_includes(infernix_model_runtime)
 target_link_libraries(infernix_model_runtime
   PUBLIC infernix_model_loading infernix_ops infernix_runtime_support
@@ -18,6 +18,7 @@ target_include_directories(infernix_model_runtime SYSTEM PRIVATE
 
 include(${PROJECT_SOURCE_DIR}/src/runtime/expert_offload/sources.cmake)
 include(inkling2/sources.cmake)
+include(mistral5/sources.cmake)
 include(muse_glimmer/sources.cmake)
 include(qwen3_5/loading_sources.cmake)
 include(qwen3_5/frontend_sources.cmake)

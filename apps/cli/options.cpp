@@ -2,6 +2,7 @@
 #include "product/config/config_file.h"
 #include "product/kv_window_options.h"
 #include "product/logits_options.h"
+#include "product/weights_options.h"
 #include "product/loop_options.h"
 #include "product/speculative_options.h"
 
@@ -69,6 +70,7 @@ KvCacheStorage parse_kv_cache(std::string_view text) {
     if (text == "bf16") { return KvCacheStorage::BFloat16; }
     if (text == "int8") { return KvCacheStorage::Int8Group64; }
     if (text == "fp8") { return KvCacheStorage::Fp8E4M3Row256; }
+    if (text == "fp8-blocked") { return KvCacheStorage::Fp8Blocked; }
     if (text == "nvfp4") { return KvCacheStorage::Nvfp4Group16; }
     if (text == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
     if (text == "vq2") { return KvCacheStorage::Vq2; }
@@ -153,12 +155,15 @@ constexpr std::array kCliOptions{
     CliOption{"--use-original-nvfp4-prefill-kernel", false},
     CliOption{"--reproducible", false},
     CliOption{"--lossless", false},
+    CliOption{"--reference", false},
+    CliOption{"--reference-experts", true},
     CliOption{"--fast-path", true, true},
     CliOption{"--no-fast-path", true, true},
     CliOption{"--expert-a4-activations", false},
     CliOption{"--a16-activations", false},
     CliOption{"--a8-activations", false},
     CliOption{"--q8-weights", false},
+    CliOption{"--weights", true},
     CliOption{"--embedding-host", false},
     CliOption{"--stop-token-id", true, true},
     CliOption{"--stop", true, true},
@@ -205,7 +210,7 @@ std::string usage_text(const char* argv0) {
            " <model.infernix> (--prompt <text>|--messages <messages.json>)\n"
            "       [--max-context N] [--kv-capacity N|auto] [--prefill-chunk N] [--max-new N]\n"
            "       [--device N]\n"
-           "       [--kv-dtype bf16|bf16p|int8|fp8|nvfp4|k8v4|vq2|k4v2] [--logits-dtype fp32|bf16]\n"
+           "       [--kv-dtype bf16|bf16p|int8|fp8|fp8-blocked|nvfp4|k8v4|vq2|k4v2] [--logits-dtype fp32|bf16]\n"
            "       [--kv-window-dtype auto|bf16|bf16p|int8]\n"
            "       [--spec auto|off|mtp|dflash|dflash2|dspark|dspine --draft-tokens "
            "N|auto]\n"
@@ -221,6 +226,7 @@ std::string usage_text(const char* argv0) {
            "       [--ngram-residency auto|ram|volume]\n"
            "       [--expert-state FILE|off] [--expert-stripe FILE] [--expert-a4-activations] [--a16-activations]\n"
            "       [--a8-activations] [--q8-weights]\n"
+           "       [--weights dense8|mixed8|exact]\n"
            "       [--embedding-host]\n"
            "       [--no-head-screens]\n"
            "       [--ram-free-mib N] [--expert-ram-mib N|auto] [--expert-ram-layout exclusive|full]\n"
@@ -272,10 +278,9 @@ std::string usage_text(const char* argv0) {
            "                           pins leave); less than all of them need reads the\n"
            "                           rest from the artifact (the SSD tier)\n"
            "  --expert-ram-layout exclusive|full\n"
-           "                           Offloaded experts VRAM cannot hold (Qwen3.8-Flash-Next,\n"
-           "                           Qwen3.5-122B-A10B): exclusive keeps in RAM only the\n"
-           "                           experts VRAM does not hold; full keeps a RAM copy of\n"
-           "                           every expert (more RAM)\n"
+           "                           Offloaded experts. Exclusive reduces duplication\n"
+           "                           between RAM and VRAM. Full keeps a RAM copy of\n"
+           "                           each expert when possible.\n"
            "                           (default " + std::string(kExpertRamLayoutDefaults) + ")\n"
            "  --expert-pin-mib N|auto  Offloaded experts: at most this much of the experts'\n"
            "                           RAM page-locked for the GPU; the rest stays in RAM\n"
@@ -296,13 +301,12 @@ std::string usage_text(const char* argv0) {
            "                           (~0.6 GiB on an RTX 5090) for the expert cache, or\n"
            "                           the KV of --kv-capacity auto (may move to system\n"
            "                           memory if another program needs VRAM)\n"
-           "  --expert-tail-skip R     Offloaded experts (Qwen3.8-Flash-Next, Qwen3.5-122B):\n"
-           "                           trade quality for decode speed by skipping a routed\n"
-           "                           expert missing from VRAM that every token of a decode\n"
-           "                           round routes at top-k rank R or lower (1 to k-1; k is\n"
-           "                           10 on Flash-Next, 8 on the 122B). Changes the output; not\n"
-           "                           with --reproducible. Default off; Strata's\n"
-           "                           default is 7\n"
+           "  --expert-tail-skip R     Skip a cold expert used only at ranks R and below\n"
+           "                           in decode and verification. R is zero-based, 1..9\n"
+           "                           on Flash-Next and Mistral 5 Nano, 1..7 on the 122B.\n"
+           "                           Nano skips jobs of up to eight entries on the CPU-\n"
+           "                           assisted route. Output depends on cache contents.\n"
+           "                           Off by default. Excludes --reproducible.\n"
            "  --vram-headroom-mib N|auto\n"
            "                           VRAM in MiB startup sizing leaves free for the\n"
            "                           display and other programs: Qwen3.5, after\n"
@@ -310,7 +314,8 @@ std::string usage_text(const char* argv0) {
            "                           expert cache (auto: 1024 with a display on the\n"
            "                           GPU, else 256)\n"
            "  --kv-dtype T             bf16 (default; Muse Glimmer 1.5: int8) | bf16p | int8 |\n"
-           "                           fp8 | nvfp4 | k8v4 | vq2 | k4v2; bf16 stores K as\n"
+           "                           fp8 | nvfp4 | k8v4 | vq2 | k4v2 | fp8-blocked\n"
+           "                           (Mistral 5 only); bf16 stores K as\n"
            "                           BF16 and V as FP16 (exact for\n"
            "                           2^-17 <= |v| < 2^16), with --lossless V as BF16; bf16p\n"
            "                           stores bf16's values in 23 % fewer bytes (12 bits a\n"
@@ -367,16 +372,13 @@ std::string usage_text(const char* argv0) {
            "                           (three A4 terms on its NVFP4 layers by default; its\n"
            "                           decode and verification run 16-bit by default).\n"
            "                           Changes the output; the default is recommended\n"
-           "  --expert-a4-activations  nvidia/Qwen3.8-Flash-Next-FP4-Local and Qwen4-35B-A3B\n"
-           "                           (resident experts) only: run the routed experts with\n"
-           "                           4-bit (NVFP4) activations, using the checkpoint's\n"
-           "                           calibrated static activation scales (FP4-Local: every\n"
-           "                           call; Qwen4-35B-A3B: prompts only, with Dense8's\n"
-           "                           dense prompt projections on 8-bit activations as\n"
-           "                           --a8-activations; decode and verification stay\n"
-           "                           16-bit). Lossier; changes the\n"
-           "                           output. No other artifact supports it (default:\n"
-           "                           16-bit activations)\n"
+           "  --expert-a4-activations  On Mistral 5 Nano, quantize prompt expert inputs\n"
+           "                           to MXFP4 in groups of 32 when the artifact allows\n"
+           "                           it. Decode and verification keep 16-bit inputs.\n"
+           "                           NVIDIA FP4-Local uses static NVFP4 scales on every\n"
+           "                           call. Resident Qwen4-35B-A3B uses static NVFP4 on\n"
+           "                           prompts and Dense8 also uses 8-bit dense prompt\n"
+           "                           projections. Can reduce quality. Off by default.\n"
            "  --a8-activations         8-bit activations where they measured faster: decode\n"
            "                           and verification calls of GGUF dense projections and\n"
            "                           routed experts (GGUF and NVFP4 W4A16 banks, CPU-served\n"
@@ -400,6 +402,16 @@ std::string usage_text(const char* argv0) {
            "                           artifacts without such a route refuse it (default: off;\n"
            "                           on for Qwen4-35B-A3B Dense8, whose default takes it;\n"
            "                           --a16-activations keeps its 16-bit-class routes)\n"
+           "                           Nano experiment uses MXFP8 inputs on checkpoint-scaled\n"
+           "                           dense and routed expert products at all widths.\n"
+           "                           Expert misses run on the GPU. Use explicit MTP.\n"
+           "  --weights SET            Mistral 5 dense matrices: dense8 (the default, all large ones in 8 bits),\n"
+           "                           mixed8 (attention and feed-forward in 8 bits) or exact (as stored).\n"
+           "                           --reference and --a8-activations use mixed8 if omitted.\n"
+           "                           (--lossless requires exact and selects it if omitted)\n"
+           "  --reference              Mistral 5 text reference, fp8-blocked KV by default\n"
+           "                           or --kv-dtype bf16, no drafts\n"
+           "  --reference-experts SET  routed inputs for --reference: mxfp8 (default) or bf16\n"
            "  --q8-weights             8-bit weights where they measured faster: Inkling 2's\n"
            "                           attention input and output projections and head become\n"
            "                           int8 with an FP16 scale per 32 values at load\n"
@@ -463,13 +475,13 @@ std::string usage_text(const char* argv0) {
            "  --lora PATH              apply a LoRA adapter at runtime: a Hugging Face PEFT\n"
            "                           adapter directory (or its adapter_model.safetensors,\n"
            "                           adapter_config.json beside it); Qwen3.5 dense models\n"
-           "                           (the 27Bs), Qwen4-35B-A3B and Inkling 2; --lossless\n"
-           "                           computes it as PEFT does (docs/lora.md)\n"
+           "                           (the 27Bs), Qwen4-35B-A3B, Inkling 2 and Mistral 5 Nano.\n"
+           "                           --lossless computes it as PEFT does (docs/lora.md)\n"
            "  --ablate FILE            apply an ablation sidecar at runtime: its .safetensors\n"
            "                           file; every model; refused with --lossless\n"
            "                           (docs/ablate.md)\n"
            "  --dynamic-ablation on|off  on (Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B,\n"
-           "                           Qwen3.8-Flash-Next; gated): the prompt runs\n"
+           "                           Qwen3.8-Flash-Next, Mistral 5 Nano, gated). The prompt runs\n"
            "                           on the stock model unless the gate, read at the end of one\n"
            "                           of its user messages, sends it to the cut; off (default):\n"
            "                           --ablate cuts every request (docs/ablate.md)\n"
@@ -502,7 +514,7 @@ std::string usage_text(const char* argv0) {
            "  --draft-tree-paths N     most branches per tree (2-8, default 8)\n"
            "  --ngram-tree-nodes N     with --ngram-draft-tokens: where copy sources continue\n"
            "                           differently, verify them as one tree of N tokens\n"
-           "                           (4-32; Flash-Next: one row per path, at most 3)\n"
+           "                           (4-32; Flash-Next and Nano: one row per path, at most 3)\n"
            "                           instead of one copy (same output distribution;\n"
            "                           default 0 = off)\n"
            "  --no-cuda-graph          disable CUDA-graph decode rounds\n"
@@ -772,6 +784,10 @@ Options parse_options(int argc, char** argv, product::ArtifactArchitectureReader
             options.fast_paths = false;
         } else if (arg == "--lossless") {
             options.lossless = true;
+        } else if (arg == "--reference") {
+            options.reference = options.lossless = true;
+        } else if (arg == "--reference-experts") {
+            options.reference_experts = product::parse_mistral5_reference_experts(value(arg));
         } else if (arg == "--fast-path") {
             const std::string name(value(arg));
             const std::optional<FastPath> path = parse_fast_path(name);
@@ -790,6 +806,8 @@ Options parse_options(int argc, char** argv, product::ArtifactArchitectureReader
             options.a8_activations = true;
         } else if (arg == "--q8-weights") {
             options.q8_weights = true;
+        } else if (arg == "--weights") {
+            options.weights = product::parse_mistral5_weights(value(arg));
         } else if (arg == "--embedding-host") {
             options.embedding_host = true;
         } else if (arg == "--stop-token-id") {

@@ -6,6 +6,7 @@
 #include "product/logits_options.h"
 #include "product/loop_options.h"
 #include "product/rope_yarn_options.h"
+#include "product/weights_options.h"
 
 #include <nlohmann/json.hpp>
 
@@ -111,12 +112,13 @@ KvCacheStorage parse_kv_cache(std::string_view text) {
     if (text == "bf16") { return KvCacheStorage::BFloat16; }
     if (text == "int8") { return KvCacheStorage::Int8Group64; }
     if (text == "fp8") { return KvCacheStorage::Fp8E4M3Row256; }
+    if (text == "fp8-blocked") { return KvCacheStorage::Fp8Blocked; }
     if (text == "nvfp4") { return KvCacheStorage::Nvfp4Group16; }
     if (text == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
     if (text == "vq2") { return KvCacheStorage::Vq2; }
     if (text == "k4v2") { return KvCacheStorage::Q4KeyVq2Value; }
     if (text == "bf16p") { return KvCacheStorage::Bf16Packed; }
-    throw std::invalid_argument("--kv-dtype must be bf16, bf16p, int8, fp8, nvfp4, k8v4, vq2, or k4v2");
+    throw std::invalid_argument("--kv-dtype must be bf16, bf16p, int8, fp8, fp8-blocked, nvfp4, k8v4, vq2, or k4v2");
 }
 
 std::vector<int> parse_int_list(std::string_view value, const char* label) {
@@ -353,6 +355,8 @@ void append_timings_json(std::ostringstream& out, const GenerationTimings& timin
         << "\"prefill_seconds\": " << number(timings.prefill_seconds) << ", "
         << "\"decode_seconds\": " << number(timings.decode_seconds) << ", "
         << "\"first_token_seconds\": " << number(timings.first_token_seconds) << ", "
+        << "\"prompt_wall_seconds\": " << number(timings.prompt_wall_seconds) << ", "
+        << "\"generation_wall_seconds\": " << number(timings.generation_wall_seconds) << ", "
         << "\"total_seconds\": " << number(timings.total_seconds) << '}';
 }
 
@@ -464,7 +468,8 @@ std::string usage_text(std::string_view program) {
         << "tg measures G generated tokens after an untimed one-token seed prefill.\n\n"
         << "Qualification telemetry: committed token IDs and measured TTFT (v1).\n\n"
         << "Options:\n"
-        << "  --weights <path>            required .ninfer artifact\n"
+        << "  --weights <path>            required .infernix or .ninfer artifact\n"
+        << "  --weight-set <set>          Mistral 5 weights: dense8 (if omitted), mixed8 or exact\n"
         << "  --corpus <path>             token-id corpus (default: " << kDefaultCorpusPath << ")\n"
         << "  --corpus-offset <n>         prompts start n tokens into the corpus, wrapping (default: 0)\n"
         << "  --prompt-ids <path>         one exact prompt (comma- or space-separated token ids, e.g. a\n"
@@ -486,7 +491,7 @@ std::string usage_text(std::string_view program) {
         << "                              file, as infernix-serve does from <weights>.expert-state; off: an empty\n"
         << "                              cache (cold); default: seeded from the model's built-in calibrated\n"
         << "                              order, no file (Qwen3.8-Flash-Next, the Qwen4-35B-A3B FP8\n"
-        << "                              artifact; half the frames on the Qwen3.5-122B-A10B)\n"
+        << "                              artifact, Mistral 5 Nano and Qwen3.5-122B-A10B)\n"
         << "  --expert-stripe <path>      offloaded experts' stripe (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B):\n"
         << "                              the SSD tier reads each record's tail from it (a second drive)\n"
         << "                              beside its head in the artifact\n"
@@ -507,18 +512,23 @@ std::string usage_text(std::string_view program) {
         << "                              display and other programs (default auto: 1024 with a display, else 256)\n"
         << "  --vram-past-budget          Windows: also use the VRAM the OS budget withholds (expert cache, or the\n"
         << "                              KV of --kv-capacity auto)\n"
-        << "  --expert-tail-skip <1..9>   Qwen3.8-Flash-Next: skip a VRAM-missing expert every token of a decode\n"
-        << "                              round routes at top-10 rank R or lower (faster, lower quality; changes\n"
-        << "                              the output; default off, Strata's default 7)\n"
+        << "  --expert-tail-skip <1..9>   Skip a cold expert used only at ranks R and below\n"
+        << "                              in decode and verification. R is zero-based, 1..9\n"
+        << "                              on Flash-Next and Mistral 5 Nano, 1..7 on the 122B.\n"
+        << "                              Nano skips jobs of up to eight entries on the CPU-\n"
+        << "                              assisted route. Output depends on cache contents.\n"
+        << "                              Off by default. Excludes --reproducible.\n"
         << "  --a16-activations           16-bit activations where the checkpoint specifies fewer bits:\n"
         << "                              Flash-Next's W4A4 NVFP4 experts (Dense8, recipe A, NVFP4-QAD) and the\n"
         << "                              NVFP4 and FP8 layers of NVIDIA's NVFP4 Qwen3.8-27B (changes the\n"
         << "                              output; default off)\n"
-        << "  --expert-a4-activations     nvidia/Qwen3.8-Flash-Next-FP4-Local and Qwen4-35B-A3B only: routed\n"
-        << "                              experts with 4-bit (NVFP4) activations, using the checkpoint's\n"
-        << "                              calibrated static activation scales (Qwen4-35B-A3B: prompts only,\n"
-        << "                              Dense8's dense prompt projections 8-bit too; lossier, changes the\n"
-        << "                              output; default: 16-bit)\n"
+        << "  --expert-a4-activations     On Mistral 5 Nano, quantize prompt expert inputs\n"
+        << "                              to MXFP4 in groups of 32 when the artifact allows\n"
+        << "                              it. Decode and verification keep 16-bit inputs.\n"
+        << "                              NVIDIA FP4-Local uses static NVFP4 scales on every\n"
+        << "                              call. Resident Qwen4-35B-A3B uses static NVFP4 on\n"
+        << "                              prompts and Dense8 also uses 8-bit dense prompt\n"
+        << "                              projections. Can reduce quality. Off by default.\n"
         << "  --a8-activations            8-bit activations in the matmuls that have the route: GGUF dense\n"
         << "                              projections' and GGUF or NVFP4 W4A16 routed experts' decode and\n"
         << "                              verification calls (int8, one scale per 32 values), and the prefill\n"
@@ -526,6 +536,8 @@ std::string usage_text(std::string_view program) {
         << "                              MXFP8 dense projections; on the NVFP4 Qwen3.8-27B artifacts every NVFP4\n"
         << "                              and FP8 text projection at every width (approximate; --reproducible\n"
         << "                              refuses it)\n"
+        << "                              Nano experiment uses MXFP8 activations for checkpoint-scaled\n"
+        << "                              projections and routed experts, including decode. GPU misses.\n"
         << "  --q8-weights                8-bit weights where they measured faster: Inkling 2's attention input\n"
         << "                              projections and head as int8 with an FP16 scale per 32 values\n"
         << "                              (approximate; --reproducible and other artifacts refuse it)\n"
@@ -556,7 +568,7 @@ std::string usage_text(std::string_view program) {
         << "  --max-ctx <tokens>          override auto-sized context capacity\n"
         << "  --prefill-chunk <tokens>    multiple of " << kPrefillChunkAlignment
         << " (default: 16384 for Qwen3.8-Flash-Next, 1024 otherwise)\n"
-        << "  --kv-dtype <bf16|bf16p|int8|fp8|nvfp4|k8v4|vq2|k4v2>  KV cache storage (default: bf16)\n"
+        << "  --kv-dtype <bf16|bf16p|int8|fp8|fp8-blocked|nvfp4|k8v4|vq2|k4v2>  KV cache storage (default: bf16)\n"
         << "  --kv-window-dtype <auto|bf16|bf16p|int8>  Inkling 2's sliding windows (default auto:\n"
         << "                              bf16 under --kv-dtype bf16, bf16p under bf16p, else int8)\n"
         << "  --logits-dtype <fp32|bf16>  the head's logits (default: fp32; bf16 rounds each once,\n"
@@ -694,6 +706,8 @@ BenchOptions parse_args(int argc, char** argv, product::ArtifactArchitectureRead
             options.a8_activations = true;
         } else if (arg == "--q8-weights") {
             options.q8_weights = true;
+        } else if (arg == "--weight-set") {
+            options.weight_set = product::parse_mistral5_weights(value("--weight-set"), "--weight-set");
         } else if (arg == "--embedding-host") {
             options.embedding_host = true;
         } else if (arg == "--expert-ram-mib") {
@@ -1254,6 +1268,7 @@ std::string format_table(const BenchEnvironment& env, const std::vector<TestResu
         << " expert_a16_activations=" << (env.expert_a16_activations ? "on" : "off")
         << " a8_activations=" << (env.a8_activations ? "on" : "off")
         << " q8_weights=" << (env.q8_weights ? "on" : "off")
+        << (env.load.weights_converted_at_load ? " weight_set=" + env.load.weights_converted_at_load->weight_set : "")
         << " expert_state=" << env.expert_state
         << " lora=" << (env.lora_path.empty() ? "none" : env.lora_path)
         << " ablate=" << (env.ablate_sidecar_path.empty() ? "none" : env.ablate_sidecar_path)
@@ -1439,6 +1454,8 @@ std::string format_json(const BenchEnvironment& env, const std::vector<std::stri
         << "    \"planned_slack_bytes\": " << env.memory.planned_slack_bytes << ",\n"
         << "    \"cuda_graph_allowance_bytes\": " << env.memory.cuda_graph_allowance_bytes << ",\n"
         << "    \"cuda_graph_measured_bytes\": " << env.memory.cuda_graph_measured_bytes << ",\n"
+        << "    \"expert_frames\": "
+        << (env.memory.expert_cache ? std::to_string(env.memory.expert_cache->frames) : "null") << ",\n"
         << "    \"kv_payload_bytes\": " << env.memory.kv_payload_bytes << "\n"
         << "  },\n"
         << "  \"config\": {\n"
@@ -1465,6 +1482,8 @@ std::string format_json(const BenchEnvironment& env, const std::vector<std::stri
         << "    \"expert_a16_activations\": " << (env.expert_a16_activations ? "true" : "false") << ",\n"
         << "    \"a8_activations\": " << (env.a8_activations ? "true" : "false") << ",\n"
         << "    \"q8_weights\": " << (env.q8_weights ? "true" : "false") << ",\n"
+        << "    \"weight_set\": " << (env.load.weights_converted_at_load
+              ? "\"" + json_escape(env.load.weights_converted_at_load->weight_set) + "\"" : "null") << ",\n"
         << "    \"expert_state\": \"" << json_escape(env.expert_state) << "\",\n"
         << "    \"lora\": \"" << json_escape(env.lora_path) << "\",\n"
         << "    \"ablate\": \"" << json_escape(env.ablate_sidecar_path) << "\",\n"
@@ -1591,6 +1610,11 @@ std::string format_json(const BenchEnvironment& env, const std::vector<std::stri
                 out << "],\n";
             }
             append_timings_json(out, rep.timings, "          ");
+            if (const auto& cache = rep.expert_cache) {
+                out << ",\n          \"expert_cache_interval\": {\"routed\": " << cache->routed
+                    << ", \"hits\": " << cache->hits << ", \"decode_routed\": " << cache->decode_routed
+                    << ", \"decode_hits\": " << cache->decode_hits << '}';
+            }
             out << ",\n";
             append_speculative_json(out, rep.speculative, "          ");
             out << "\n        }" << (r + 1 == result.reps.size() ? "" : ",") << '\n';
@@ -1615,7 +1639,7 @@ std::string csv_field(std::string_view value) {
 
 std::string format_csv(const BenchEnvironment& env, const std::vector<TestResult>& results) {
     std::ostringstream out;
-    out << "label,kind,n_prompt,n_gen,architecture,prefill_signature,model_name,artifact_path,max_"
+    out << "label,kind,n_prompt,n_gen,architecture,prefill_signature,weight_set,model_name,artifact_path,max_"
            "context,prefill_chunk,concurrency,constraint_type,constraint_file,constraint_source,"
            "constraint_choices,mixed_constraints,rope_yarn_factor,"
            "speculative_"
@@ -1645,7 +1669,9 @@ std::string format_csv(const BenchEnvironment& env, const std::vector<TestResult
                                                     static_cast<double>(spec.drafted_tokens));
         out << result.test.label << ',' << kind_string(result.test.kind) << ','
             << result.test.n_prompt << ',' << result.test.n_gen << ',' << env.load.architecture
-            << ',' << env.load.prefill_signature << ',' << csv_field(env.load.model_name) << ','
+            << ',' << env.load.prefill_signature << ','
+            << (env.load.weights_converted_at_load ? env.load.weights_converted_at_load->weight_set : "") << ','
+            << csv_field(env.load.model_name) << ','
             << csv_field(env.artifact_path) << ',' << env.max_context << ',' << env.prefill_chunk
             << ',' << env.concurrency << ',' << constraint_name(env.constraint) << ','
             << csv_field(env.constraint_file) << ','
@@ -1729,6 +1755,8 @@ std::string kv_cache_name(KvCacheStorage storage) {
         return "int8-group64";
     case KvCacheStorage::Fp8E4M3Row256:
         return "fp8-e4m3-row256";
+    case KvCacheStorage::Fp8Blocked:
+        return "fp8-blocked";
     case KvCacheStorage::Nvfp4Group16:
         return "nvfp4";
     case KvCacheStorage::Fp8KeyNvfp4Value:

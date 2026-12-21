@@ -242,6 +242,43 @@ int main() {
                                           .key_dim         = 128,
                                           .value_dim       = 128}),
                             111083520, "30-layer T16 capacity");
+    // Mistral 5's Gated DeltaProduct: three steps a column, so three keys and values and four gates (g and each step's
+    // beta): 61,824 bytes a column and layer.
+    const infernix::GdnReplayRecordSpec gdp{.layers          = 32,
+                                            .record_capacity = 2,
+                                            .width           = 4,
+                                            .conv_channels   = 16896,
+                                            .qk_heads        = 24,
+                                            .value_heads     = 24,
+                                            .key_dim         = 128,
+                                            .value_dim       = 64,
+                                            .steps           = 3};
+    failures += expect_size(record_bytes(gdp), 15826944, "GDP 32-layer T4 capacity");
+    {
+        infernix::LayoutBuilder gdp_builder;
+        const auto gdp_layout       = infernix::plan_gdn_replay_records(gdp_builder, gdp);
+        const std::size_t gdp_bytes = gdp_builder.finish(256);
+        auto gdp_backing            = make_backing(gdp_bytes);
+        const infernix::GdnReplayRecords gdp_records({gdp_backing.get(), gdp_bytes}, gdp_layout);
+        failures += expect_shape(gdp_records.key, 384, 24, 4, 64, "GDP key plane");
+        failures += expect_shape(gdp_records.value, 192, 24, 4, 64, "GDP value plane");
+        failures += expect_shape(gdp_records.gate, 4, 24, 4, 64, "GDP gate plane");
+        const auto narrow = gdp_records.narrowed(2, 4);
+        failures += expect_shape(narrow.key, 384, 24, 2, 128, "GDP narrowed key plane");
+        failures += expect_shape(narrow.value, 192, 24, 2, 128, "GDP narrowed value plane");
+        failures += expect_shape(narrow.gate, 4, 24, 2, 128, "GDP narrowed gate plane");
+        const auto layer = gdp_records.layer(31, 2);
+        failures += expect_shape(layer.key, 384, 24, 4, 2, "GDP layer key slice");
+        failures += expect_shape(layer.gate, 4, 24, 4, 2, "GDP layer gate slice");
+    }
+    failures += expect_throw(
+        [&] {
+            infernix::LayoutBuilder invalid;
+            auto zero  = gdp;
+            zero.steps = 0;
+            (void)infernix::plan_gdn_replay_records(invalid, zero);
+        },
+        "zero steps");
 
     failures += expect_throw(
         [&] {

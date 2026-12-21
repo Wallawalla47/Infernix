@@ -39,6 +39,10 @@ int g_query_rows                  = 4096;
 int g_capacity                    = 2048;
 constexpr int kLaneCapacity       = 8;
 int g_padded                      = 2056;
+// Mistral 5 Nano's drafter: four rotated layers on 4,096 slots and an unrotated last one on the widest ring.
+bool g_nano = false;
+int capacity_of(int layer) { return g_nano && layer < 4 ? 4096 : g_capacity; }
+bool rotated(int layer) { return !g_nano || layer < 4; }
 constexpr std::uint16_t kSentinel = 0xa5a5U;
 double g_epsilon                  = 1.0e-6;
 // The K/V weights' format: Q8, or NVFP4 (Muse Glimmer 1.5's drafter), and their planes' bytes a parent row.
@@ -188,12 +192,13 @@ struct Fixture {
                                               {kHeadDim, g_padded, kHeads, kLaneCapacity}),
                     .v               = Tensor(target.cache_v.data(), DType::FP16,
                                               {kHeadDim, g_padded, kHeads, kLaneCapacity}),
-                    .capacity        = static_cast<std::uint32_t>(g_capacity),
+                    .capacity        = static_cast<std::uint32_t>(capacity_of(layer)),
                     .padded_capacity = static_cast<std::uint32_t>(g_padded),
                     .num_kv_heads    = kHeads,
                     .head_dim        = kHeadDim,
                     .lane_capacity   = kLaneCapacity,
                 },
+                rotated(layer),
             };
         }
     }
@@ -270,19 +275,18 @@ CacheSnapshot read_caches(const Fixture& fixture) {
 int verify_state_effect(const std::string& label, const CacheSnapshot& snapshot,
                         const std::vector<int>& positions, const std::vector<int>& counts,
                         const std::vector<int>& state_slots, int width) {
-    std::vector<std::set<int>> written_slots(kLaneCapacity);
-    for (std::size_t batch = 0; batch < counts.size(); ++batch) {
-        for (int index = 0; index < counts[batch]; ++index) {
-            written_slots[static_cast<std::size_t>(state_slots[batch])].insert(
-                positions[batch * static_cast<std::size_t>(width) + index] & (g_capacity - 1));
-        }
-    }
-
     // A slot row is right when every K and V element left the sentinel (written) or none did. The
     // first wrong row per layer, scanning (lane, head) rings and their slots in order, holds the first
     // wrong element one ascending element scan would report; that row alone is read to name it.
     int failures = 0;
     for (int layer = 0; layer < g_layers; ++layer) {
+        std::vector<std::set<int>> written_slots(kLaneCapacity);
+        for (std::size_t batch = 0; batch < counts.size(); ++batch) {
+            for (int index = 0; index < counts[batch]; ++index) {
+                written_slots[static_cast<std::size_t>(state_slots[batch])].insert(
+                    positions[batch * static_cast<std::size_t>(width) + index] & (capacity_of(layer) - 1));
+            }
+        }
         const auto& flags = snapshot.flags[static_cast<std::size_t>(layer)];
         int first_bad     = -1;
         for (int ring = 0; ring < kLaneCapacity * kHeads && first_bad < 0; ++ring) {
@@ -353,26 +357,27 @@ int verify_numeric_samples(const std::string& label, const Fixture& fixture,
                 const int column          = batch * width + local;
                 append_key_oracle(fixture.storage[layer],
                                   context.data() + static_cast<std::size_t>(column) * g_hidden,
-                                  heads[head_index], positions[static_cast<std::size_t>(column)],
+                                  heads[head_index],
+                                  rotated(static_cast<int>(layer)) ? positions[static_cast<std::size_t>(column)] : 0,
                                   key_oracles[static_cast<std::size_t>(item)]);
             }
         });
 
     // The sampled slot rows: every sampled head's K row, and the V rows holding value_rows.
-    const auto sample_slot_row = [&](std::size_t sample, int head) {
+    const auto sample_slot_row = [&](int layer, std::size_t sample, int head) {
         const auto [batch, local] = samples[sample];
         const int position        = positions[static_cast<std::size_t>(batch * width + local)];
-        return slot_row(state_slots[static_cast<std::size_t>(batch)], head, position & (g_capacity - 1));
+        return slot_row(state_slots[static_cast<std::size_t>(batch)], head, position & (capacity_of(layer) - 1));
     };
-    std::vector<std::int64_t> key_rows, value_slot_rows;
-    for (std::size_t sample = 0; sample < samples.size(); ++sample) {
-        for (const int head : heads) key_rows.push_back(sample_slot_row(sample, head));
-        for (const int row : value_rows) value_slot_rows.push_back(sample_slot_row(sample, row / kHeadDim));
-    }
 
     int failures = 0;
     for (int layer = 0; layer < g_layers; ++layer) {
         const LayerStorage& source = fixture.storage[static_cast<std::size_t>(layer)];
+        std::vector<std::int64_t> key_rows, value_slot_rows;
+        for (std::size_t sample = 0; sample < samples.size(); ++sample) {
+            for (const int head : heads) key_rows.push_back(sample_slot_row(layer, sample, head));
+            for (const int row : value_rows) value_slot_rows.push_back(sample_slot_row(layer, sample, row / kHeadDim));
+        }
         const auto key_bits   = ring_rows(snapshot.k[static_cast<std::size_t>(layer)], kHeadDim, key_rows);
         const auto value_bits = ring_rows(snapshot.v[static_cast<std::size_t>(layer)], kHeadDim, value_slot_rows);
         std::vector<double> key_got;
@@ -664,6 +669,44 @@ int run_dspine_ring() {
     return failures;
 }
 
+// Mistral 5 Nano's DFlash2 drafter (5 layers, H 3072, 24 query heads, theta 1e4): rings of 4,096 and 16,384 slots in
+// one call, the last layer's keys unrotated. Blocks that cross either ring's end, decode appends, a wide prefill.
+int run_nano_rings() {
+    g_layers     = 5;
+    g_hidden     = 3072;
+    kHeads       = 8;
+    kRows        = 1024;
+    g_query_rows = 3072;
+    g_theta      = 1.0e4;
+    g_capacity   = 16384;
+    g_padded     = 16392;
+    g_nano       = true;
+    int failures = 0;
+    {
+        Fixture fixture;
+        const auto at = [&](int width, int batch, int first) {
+            std::vector<int> counts(batch, width), slots(batch), positions(width * batch);
+            for (int b = 0; b < batch; ++b) {
+                slots[b] = (b * 3 + 2) % 8;
+                for (int i = 0; i < width; ++i) { positions[b * width + i] = first + b * 32768 + i; }
+            }
+            fixture.reset_cache();
+            failures += run_case(fixture, "nano rings W=" + std::to_string(width) + " B=" + std::to_string(batch) +
+                                              " at " + std::to_string(first),
+                                 width, batch, counts, slots, positions, 0x721U + width);
+        };
+        at(1, 1, 0);
+        at(8, 1, 4092);
+        at(16, 8, 16380);
+        at(64, 1, 4090);
+        at(2048, 1, 15000);
+    }
+    g_nano     = false;
+    g_capacity = 2048;
+    g_padded   = 2056;
+    return failures;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(context_kv_materialize) {
@@ -675,9 +718,11 @@ INFERNIX_OP_TEST(context_kv_materialize) {
         // Qwen3.8-27B's drafter (5 layers, H 5120, theta 1e7), Qwen3.8-Flash-Next's (5, H 2560,
         // theta 1e4), Qwen3.5-122B-A10B's (6, H 3072, theta 1e7), Inkling 2 Mini's (5, H 2304, theta 1e4) and
         // Qwen4-35B-A3B's (5, H 2048, theta 1e7, 2 K/V heads under 16 query heads).
-        const int failures = run_geometry(5, 5120, 1.0e7) + run_geometry(5, 2560, 1.0e4) +
+        // --mistral5: Mistral 5 Nano's rings alone.
+        const bool nano    = argc == 2 && std::string(argv[1]) == "--mistral5";
+        const int failures = nano ? run_nano_rings() : run_geometry(5, 5120, 1.0e7) + run_geometry(5, 2560, 1.0e4) +
                              run_geometry(6, 3072, 1.0e7) + run_geometry(5, 2304, 1.0e4) +
-                             run_geometry(5, 2048, 1.0e7, 2, 16) + run_dspine_ring() + run_nvfp4();
+                             run_geometry(5, 2048, 1.0e7, 2, 16) + run_dspine_ring() + run_nano_rings() + run_nvfp4();
         if (failures != 0) {
             std::cerr << "context_kv_materialize failures=" << failures << '\n';
             return 1;

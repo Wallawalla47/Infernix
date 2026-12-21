@@ -158,6 +158,8 @@ constexpr auto attention_2560 = make_launchers<2560, 4096>(std::make_index_seque
 constexpr auto mlp_2560       = make_launchers<2560, 7680>(std::make_index_sequence<11>{});
 constexpr auto attention_3072 = make_launchers<3072, 4096>(std::make_index_sequence<11>{});
 constexpr auto mlp_3072       = make_launchers<3072, 9216>(std::make_index_sequence<11>{});
+constexpr auto attention_3072_24 = make_launchers<3072, 3072>(std::make_index_sequence<11>{});
+constexpr auto mlp_3072_12288    = make_launchers<3072, 12288>(std::make_index_sequence<11>{});
 constexpr auto attention_2304 = make_launchers<2304, 4096>(std::make_index_sequence<11>{});
 constexpr auto mlp_2304       = make_launchers<2304, 6912>(std::make_index_sequence<11>{});
 constexpr auto attention_2048 = make_launchers<2048, 2048>(std::make_index_sequence<11>{});
@@ -168,6 +170,25 @@ __device__ __forceinline__ float projected_value(const __nv_bfloat16* p, int i) 
 
 // The Q8 routes' FP32 projection (no rounding before the residual's update), or the NVFP4 parent's BF16 one (the NVFP4
 // linear writes FP32 only for a vocabulary head).
+template <int Rows, int Taps, class Projected>
+__global__ void finish_taps_kernel(const Projected* projected,
+                                   const __nv_bfloat16* base, const __nv_bfloat16* delta, __nv_bfloat16* residual,
+                                   int width) {
+    pdl::enter();
+    constexpr int kGroups = Rows / 16;
+    const int row = blockIdx.x * blockDim.x + threadIdx.x, col = blockIdx.y;
+    if (row >= Rows) return;
+    const int index = col * Rows + row, di = col * Taps * kGroups + row / 16;
+    float value     = __bfloat162float(residual[index]);
+#pragma unroll
+    for (int tap = 0; tap < Taps; ++tap) {
+        if (col % width < tap) { break; }
+        value = fmaf(__bfloat162float(base[(Taps + tap) * Rows + row]) + __bfloat162float(delta[di + tap * kGroups]),
+                     projected_value(projected, index - tap * Rows), value);
+    }
+    residual[index] = __float2bfloat16_rn(value);
+}
+
 template <int Rows, class Projected>
 __global__ void finish_kernel(const Projected* projected, const __nv_bfloat16* base,
                               const __nv_bfloat16* delta, __nv_bfloat16* residual, int width) {
@@ -200,11 +221,23 @@ const std::array<Launch, 11>& tiled_launchers(int rows, int input_rows) {
     if (rows == 2560 && input_rows == 7680) return mlp_2560;
     if (rows == 3072 && input_rows == 4096) return attention_3072;
     if (rows == 3072 && input_rows == 9216) return mlp_3072;
+    if (rows == 3072 && input_rows == 3072) return attention_3072_24;
+    if (rows == 3072 && input_rows == 12288) return mlp_3072_12288;
     if (rows == 2304 && input_rows == 4096) return attention_2304;
     if (rows == 2304 && input_rows == 6912) return mlp_2304;
     if (rows == 2048 && input_rows == 2048) return attention_2048;
     if (rows == 2048 && input_rows == 6144) return mlp_2048;
     throw std::logic_error("linear dynamic grouped conv add: unregistered (H, C)");
+}
+
+template <int Rows, class Projected>
+void finish_four_taps(const Tensor& projected, const Tensor& base, const Tensor& delta, Tensor& residual, int width,
+                      dim3 grid, cudaStream_t stream) {
+    CUDA_CHECK(pdl::launch_consumer({grid, dim3(256), 0, stream}, finish_taps_kernel<Rows, 4, Projected>,
+                                    static_cast<const Projected*>(projected.data),
+                                    static_cast<const __nv_bfloat16*>(base.data),
+                                    static_cast<const __nv_bfloat16*>(delta.data),
+                                    static_cast<__nv_bfloat16*>(residual.data), width));
 }
 
 template <int Rows>
@@ -215,6 +248,12 @@ void finish(const Tensor& projected, const Tensor& base, const Tensor& delta, Te
         throw std::invalid_argument("linear dynamic grouped conv add: more than 65,535 tokens in one call");
     }
     const dim3 grid((Rows + 255) / 256, tokens);
+    if (base.ne[1] == 4) {
+        if (projected.dtype == DType::FP32) {
+            return finish_four_taps<Rows, float>(projected, base, delta, residual, width, grid, stream);
+        }
+        return finish_four_taps<Rows, __nv_bfloat16>(projected, base, delta, residual, width, grid, stream);
+    }
     if (projected.dtype == DType::FP32) {
         CUDA_CHECK(pdl::launch_consumer({grid, dim3(256), 0, stream}, finish_kernel<Rows, float>,
                                         static_cast<const float*>(projected.data),
@@ -260,7 +299,7 @@ void materialized(Q8DynamicConvAddSchedule schedule, const Tensor& x, const Weig
     }
     switch (schedule) {
     case Q8DynamicConvAddSchedule::TiledMma:
-        if (tokens <= 8) { // one column fragment: finished in the projection (candidates RX-104)
+        if (tokens <= 8 && base.ne[1] == 2) { // one column fragment: finished in the projection (candidates RX-104)
             fused_launcher(rows, x.ne[0])(flat, weight, base, delta, residual, x.ne[1], stream);
             return;
         }

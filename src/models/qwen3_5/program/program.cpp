@@ -236,10 +236,10 @@ void Program::shutdown_cleanup() noexcept { impl_->shutdown_cleanup(); }
 
 void Program::maintain() {
     if (impl_->offload) {
-        // An elastic text KV idle for kKvIdleShrink gives back what the prefix cache's idle blocks with
+        // An elastic text KV idle for ElasticKv::kIdleShrink gives back what the prefix cache's idle blocks with
         // host copies hold (one attempt per idle period: blocks without host copies may still hold the top).
-        if (impl_->kv_idle_due()) {
-            impl_->kv_busy();
+        if (impl_->kv_elastic && impl_->kv_elastic->idle_due()) {
+            impl_->kv_elastic->busy();
             impl_->shrink_kv(true);
         }
         impl_->offload->engine().maintain(impl_->device.stream);

@@ -174,6 +174,16 @@ inline constexpr int kRingCounterSlots = 3; // one per concurrent pass phase (Al
            wide_a16 == WideA16::kLossless || wide_a16 == WideA16::kA8;
 }
 
+// Whether a call of an MXFP4 bank (Mistral 5; nvfp4_pass.cu's narrow_mxfp4.cuh) exists: its ungated records at
+// kMistral5Shape on the A16, BF16, MXFP8 or MXFP4 activation or lossless tile routes.
+[[nodiscard]] inline bool mxfp4_call_supported(const ExpertShape& shape, ExpertActivation activation, WideA16 wide_a16) {
+    if (shape != kMistral5Shape) { return false; }
+    if (activation == ExpertActivation::kA4) { return wide_a16 == WideA16::kExact; }
+    return activation == ExpertActivation::kA16 &&
+           (wide_a16 == WideA16::kExact || wide_a16 == WideA16::kBf16 || wide_a16 == WideA16::kA8 ||
+            wide_a16 == WideA16::kLossless);
+}
+
 // A block-FP8 bank's MXFP8 wide routes (tile_pass.cu's fp8_expert_a8.cuh): its wide jobs read every token's x and
 // write every wide entry's h as fp8_a8_terms(route) MXFP8 terms per 32 values, each term K E4M3 codes then K / 32
 // UE8M0 words, padded to 16 bytes: one under WideA16::kA8 (--a8-activations: an E4M3 code per value, the 8-bit
@@ -344,7 +354,8 @@ static_assert(a8_x_row_bytes(kFlashNextShape) <= A16Planes<FlashNextExperts>::kX
 // kLossless's region: per-job counts, the tile plan, records and column maps of every tile, and one
 // column chunk's gate/up and h planes with the projections' workspace, at the bank's geometry.
 inline constexpr int kLosslessChunkColumns = 2048;
-[[nodiscard]] std::size_t lossless_experts_bytes(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t entries);
+[[nodiscard]] std::size_t lossless_experts_bytes(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t entries,
+                                                 std::int32_t columns);
 
 // Bytes of a call's CPU bookkeeping (pass_common.cuh's CpuCall: two words and kMaxCpuJobs job indices).
 inline constexpr std::size_t kCpuCallBytes = 2304; // 2 words + 512 indices, rounded to 256

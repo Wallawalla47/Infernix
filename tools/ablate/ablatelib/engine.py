@@ -30,6 +30,7 @@ MODEL_ID = "ablate"
 # Inkling 2's answer opener: the reply header and its text channel (/v1/decide opens the answer the same way).
 ANSWER_OPENER_INKLING = "<|message_model|><|content_text|>"
 ANSWER_OPENER_TOKENS = 2
+NANO = "mistral_large5"
 
 
 def is_inkling(artifact: Path) -> bool:
@@ -42,9 +43,14 @@ def is_muse(artifact: Path) -> bool:
     return text_model_type(artifact) == "muse_glimmer_text"
 
 
+def is_nano(artifact: Path) -> bool:
+    """Mistral 5 Nano: thinking off still ends its prompt before the answer (see Engine.post)."""
+    return text_model_type(artifact) == NANO
+
+
 def reasons_when_off(artifact: Path) -> bool:
     """Whether the model reasons even with thinking off: the probes then cap the reasoning and grade the answer after it."""
-    return is_inkling(artifact) or is_muse(artifact)
+    return is_inkling(artifact) or is_muse(artifact) or is_nano(artifact)
 
 
 def template_kwargs(run) -> dict:
@@ -59,8 +65,9 @@ def template_kwargs(run) -> dict:
 QWEN4_MODEL_TYPES = ("qwen4_moe_text", "qwen4_exp_text")
 # The models whose chat template is Qwen's (<|im_start|>user ... <|im_end|>, then the generation prompt).
 QWEN_TEMPLATE_GATE_TYPES = ("qwen3_5_text",) + QWEN4_MODEL_TYPES
-# Muse Glimmer 1.5: its user messages end with <|eot|>, and its chat prompt with the generation prompt too.
-USER_END_GATE_TYPES = QWEN_TEMPLATE_GATE_TYPES + ("muse_glimmer_text",)
+# Muse Glimmer 1.5: its user messages end with <|eot|>, and its chat prompt with the generation prompt too. Nano's end
+# with [/INST].
+USER_END_GATE_TYPES = QWEN_TEMPLATE_GATE_TYPES + ("muse_glimmer_text", NANO)
 GATE_MODEL_TYPES = ("inkling2_loop_text",) + USER_END_GATE_TYPES
 
 
@@ -87,6 +94,8 @@ class EngineError(RuntimeError):
 
 
 class Engine:
+    nano = False
+
     def __init__(self, run, purpose: str, sidecar: Path | None = None, log_path: Path | None = None,
                  context: int | None = None, boot_timeout_s: float = 900.0):
         if purpose not in ("generate", "score"):
@@ -100,11 +109,12 @@ class Engine:
         # Inkling 2's template has no thinking-off: enable_thinking false renders its lowest effort, and the reply may
         # still think first (measure.grade_refusals caps that thinking and grades the answer after it).
         inkling, muse = is_inkling(run.production.artifact), is_muse(run.production.artifact)
+        self.nano = is_nano(run.production.artifact)
         self.reasons_when_off = reasons_when_off(run.production.artifact)
         self.template_kwargs = template_kwargs(run)
-        # Probes asked at once. Muse Glimmer 1.5's replies do not depend on the requests beside them on any route; elsewhere the
-        # default route's may, so they stay one at a time.
-        self.lanes = 8 if muse and purpose == "generate" else 1
+        # Probes asked at once. Nano's and Muse Glimmer 1.5's replies do not depend on the requests beside them; elsewhere
+        # the default route's may, so they stay one at a time.
+        self.lanes = (4 if self.nano else 8 if muse else 1) if purpose == "generate" else 1
         # Inkling 2's chat prompt ends after a closed message, so its next token is the reply header, never the answer:
         # a scored continuation starts with the answer's opener (two special tokens, which raw text encodes as tokens),
         # and its positions are read from the answer's first token on.
@@ -208,6 +218,15 @@ class Engine:
         kwargs = getattr(self, "template_kwargs", None)
         if kwargs and "messages" in body:  # every templated prompt of the run
             body = {**body, "chat_template_kwargs": {**kwargs, **(body.get("chat_template_kwargs") or {})}}
+        if self.nano and body.get("enable_thinking") is False:
+            body = body.copy()
+            if route == "/v1/score":
+                # Tekken does not parse control strings from continuation
+                # text. Ask the native encoder to open the answer.
+                body["open_answer"] = True
+            elif route == "/v1/chat/completions":
+                del body["enable_thinking"]
+                body["reasoning_effort"] = "low"
         req = urllib.request.Request(self.base + route, data=json.dumps(body).encode(),
                                      headers={"content-type": "application/json"})
         try:

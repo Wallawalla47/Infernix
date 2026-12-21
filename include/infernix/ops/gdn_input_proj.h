@@ -80,6 +80,12 @@ void gdn_input_proj(const Tensor& x, const Weight& qk_weight, const Weight& valu
  * - Q8_G32_FP16 [16384,2560] (Qwen3.8-Flash-Next), with stored row counts [2048,2048,6144,6144],
  *   on the routes linear selects for that shape, so qkv and z hold exactly the bits of the
  *   corresponding rows of linear's [16384,T] result;
+ * - BF16 [18432,3072] (Mistral 5's, unpacked), under every policy but A16ColumnInvariant;
+ * - Q8_G32_FP16 [18432,3072] (Mistral 5's Gated DeltaProduct parent), with stored row counts
+ *   [3072,9216,4608,1536] (a head's three keys and three values together, as gated_delta_product
+ *   reads them), on linear's route for that shape under the same policy (its column-invariant route
+ *   under A16ColumnInvariant), so qkv and z hold exactly the bits of the corresponding rows of
+ *   linear's [18432,T] result;
  * - FP8_E4M3FN_G32_E8M0 G32ScaleRows16 [16384,2560] (NVIDIA Qwen3.8-Flash-Next-FP4-Local, MXFP8),
  *   with stored row counts [2048,2048,6144,6144], on linear's route for that shape under every
  *   policy (16-bit activations, column-invariant at every T), so qkv and z hold exactly the bits of
@@ -115,7 +121,7 @@ void gdn_input_proj(const Tensor& x, const Weight& qk_weight, const Weight& valu
  * Fp8A8PairBlock32, and LinearRoutes::Q8SlicedK acts as in the routes overload below.
  * The Q8 [12288,2048] parent (Qwen4-35B-A3B) takes LinearRoutes::Q8DualInt8 and Q8Int8 as linear does
  * (any policy but A16ColumnInvariant): its activations encoded in the workspace, whose bytes the query
- * reports under those `routes`.
+ * reports under those `routes`. The Q8 [18432,3072] parent (Mistral 5 Nano) takes Q8DualInt8 alike.
  * The convenience overload selects A16Only and requires no
  * transient workspace.
  */

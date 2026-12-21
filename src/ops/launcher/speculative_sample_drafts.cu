@@ -1,4 +1,5 @@
-// speculative_sample_sparse_drafts (include/infernix/ops/speculative_round.h): one thread per column.
+// speculative_sample_sparse_drafts and speculative_couple_sparse_drafts (include/infernix/ops/speculative_round.h): one
+// thread per column.
 
 #include "ops/launcher/speculative_round.h"
 
@@ -87,7 +88,46 @@ __global__ void speculative_sample_sparse_drafts_kernel(const std::int32_t* rows
     drafts[t] = cand[pick];
 }
 
+__global__ void speculative_couple_sparse_drafts_kernel(const std::int32_t* rows, const float* logprobs,
+                                                        const std::int32_t* token_ids, const SamplingConfig* configs,
+                                                        const std::int32_t* positions, int offset, int columns, int count,
+                                                        std::int32_t* drafts, float* confidence) {
+    const int t = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x);
+    if (t >= columns) { return; }
+    const float temperature        = configs[t].temperature;
+    const unsigned long long seed  = configs[t].seed;
+    const std::int32_t* row        = rows + t * count;
+    const float* lp                = logprobs + t * count;
+    const auto id                  = [&](int j) { return token_ids != nullptr ? token_ids[row[j]] : row[j]; };
+    int pick                       = 0;
+    if (temperature > 0.0F) {
+        const int position = positions[t] + offset;
+        float best         = sampling_full_noise(seed, position, id(0));
+        for (int j = 1; j < count; ++j) {
+            // A tie adds nothing at any positive temperature (0 / T is NaN for no T > 0).
+            const float score = (lp[j] - lp[0]) / temperature + sampling_full_noise(seed, position, id(j));
+            if (score > best) {
+                best = score;
+                pick = j;
+            }
+        }
+    }
+    drafts[t] = id(pick);
+    if (confidence != nullptr) { confidence[t] = lp[pick]; }
+}
+
 } // namespace
+
+void speculative_couple_sparse_drafts_launch(const Tensor& rows, const Tensor& logprobs, const std::int32_t* token_ids,
+                                             const SamplingConfig* configs, const Tensor& positions,
+                                             std::int32_t offset, Tensor& drafts, Tensor& confidence,
+                                             cudaStream_t stream) {
+    speculative_couple_sparse_drafts_kernel<<<1, 32, 0, stream>>>(
+        static_cast<const std::int32_t*>(rows.data), static_cast<const float*>(logprobs.data), token_ids, configs,
+        static_cast<const std::int32_t*>(positions.data), offset, static_cast<int>(rows.ne[1]),
+        static_cast<int>(rows.ne[0]), static_cast<std::int32_t*>(drafts.data), static_cast<float*>(confidence.data));
+    CUDA_CHECK(cudaGetLastError());
+}
 
 void speculative_sample_sparse_drafts_launch(const Tensor& rows, const Tensor& logprobs, const std::int32_t* token_ids,
                                              const SamplingConfig* configs, const Tensor& positions, std::uint32_t draw, Tensor& drafts,

@@ -1,4 +1,5 @@
-// bf16_p12 (lossless 12-bit BF16) route sweep for the Qwen3.8-Flash-Next BF16 linear problems of recipe A.
+// bf16_p12 route sweep. --nano compares production column-invariant
+// routes in both orders, including the 16-column BF16 logits passes.
 //
 // For each problem it packs a BF16 matrix (a real tensor from --real DIR, bf16_<N>x<K>.bin as written by
 // .local/perf1101/dump_bf16.py, else synthetic values), checks that every weight unpacks to its BF16 bits, and
@@ -76,7 +77,14 @@ constexpr Shape kShapes[] = {
 constexpr int kTs[] = {1, 2, 3, 4, 5, 6, 7, 8, 9, 12, 16, 17, 24, 32, 48, 64, 96, 128, 192, 256, 384, 512, 768, 1024,
                        2048, 4096, 8192, 16384};
 
+constexpr Shape kNanoShapes[] = {
+    {262144, 3072, "Nano vocabulary", true},
+    {18432, 3072, "Nano GDP input"}, {3072, 1536, "Nano GDP output"},
+    {768, 3072, "Nano latent down"}, {3072, 768, "Nano latent up"},
+};
+
 struct Options {
+    bool nano = false;
     std::string real;
     std::string shape;
     std::string only; // comma-separated candidate names; empty: all
@@ -324,9 +332,10 @@ std::vector<std::uint16_t> weight_values(const Shape& shape, const Options& opti
         std::ifstream f(options.real + "/bf16_" + std::to_string(shape.n) + "x" + std::to_string(shape.k) + ".bin",
                         std::ios::binary);
         if (f && f.read(reinterpret_cast<char*>(host.data()), static_cast<std::streamsize>(n * 2))) {
-            std::printf("  values: real recipe A tensor\n");
+            std::printf("  values: real BF16 tensor\n");
             return host;
         }
+        if (options.nano) { throw std::runtime_error("missing or truncated Nano tensor"); }
     }
     std::mt19937 rng(0x5eed);
     std::normal_distribution<float> normal(0.0F, 0.02F);
@@ -411,6 +420,73 @@ void sweep(const Shape& shape, const Options& options, bench::L2FlushBuffer& flu
     WorkspaceArena work(64ULL << 20);
     const auto list = candidates(work, decoded.weight);
     const Tensor head_rows(bf16.storage.p, DType::BF16, {shape.k, shape.n});
+    if (options.nano) {
+        // Time the actual target paths. A decoded value match does
+        // not imply that projection_fp32 uses the same sum tree.
+        for (const int t : ts) {
+            Tensor xt(x.p, DType::BF16, {shape.k, t});
+            Tensor yt(out.p, dtype, {shape.n, t});
+            Tensor rt(reference.p, dtype, {shape.n, t});
+            const auto raw = [&](cudaStream_t s) {
+                if (!shape.head) {
+                    return ops::linear(xt, bf16.weight, rt, ops::LinearPolicy::A16ColumnInvariant, work, s);
+                }
+                const Tensor* rows[] = {&head_rows};
+                for (int start = 0; start < t; start += 16) {
+                    const int count = std::min(t - start, 16);
+                    auto part = rt.slice(1, start, count);
+                    ops::projection_fp32(xt.slice(1, start, count), rows, part, s);
+                }
+            };
+            const auto compressed = [&](cudaStream_t s) {
+                if (shape.head) { return ops::projection_fp32(xt, packed, yt, s); }
+                ops::linear(xt, packed, yt, ops::LinearPolicy::A16ColumnInvariant, work, s);
+            };
+            const auto us = [&](auto launch) { return time_route(launch, flush, stream, options).median_us; };
+            const double a = us(raw), b = us(compressed), c = us(compressed), d = us(raw);
+            CUDA_CHECK(cudaStreamSynchronize(stream));
+            const auto count = static_cast<std::size_t>(t) * shape.n;
+            std::size_t changed = 0;
+            double worst = 0.0;
+            if (shape.head) {
+                std::vector<float> lhs(count), rhs(count);
+                CUDA_CHECK(cudaMemcpy(lhs.data(), rt.data, rt.bytes(), cudaMemcpyDeviceToHost));
+                CUDA_CHECK(cudaMemcpy(rhs.data(), yt.data, yt.bytes(), cudaMemcpyDeviceToHost));
+                for (std::size_t i = 0; i < count; ++i) {
+                    if (!std::isfinite(lhs[i]) || !std::isfinite(rhs[i])) { throw std::runtime_error("nonfinite logit"); }
+                    changed += std::memcmp(&lhs[i], &rhs[i], sizeof(float)) != 0;
+                    worst = std::max(worst, std::fabs(double(lhs[i]) - rhs[i]));
+                }
+                // Bound the FP32 dot error against the represented
+                // operands, independently of the other GPU kernel.
+                const auto activations = download(xt.data, static_cast<std::size_t>(t) * shape.k);
+                for (int col : {0, t / 2, t - 1}) {
+                    for (int row : {0, 1, 15, 16, 31, 32, 127, 128, shape.n / 2, shape.n - 1}) {
+                        double sum = 0, magnitude = 0;
+                        for (int k = 0; k < shape.k; ++k) {
+                            const double v = bf16_value(values[static_cast<std::size_t>(row) * shape.k + k]) *
+                                             bf16_value(activations[static_cast<std::size_t>(col) * shape.k + k]);
+                            sum += v;
+                            magnitude += std::fabs(v);
+                        }
+                        const auto elem = static_cast<std::size_t>(col) * shape.n + row;
+                        const double bound = magnitude * shape.k * std::ldexp(1.0, -24);
+                        if (std::fabs(rhs[elem] - sum) > bound || std::fabs(lhs[elem] - sum) > bound) {
+                            throw std::runtime_error("Nano projection failed sampled FP64 check");
+                        }
+                    }
+                }
+            } else {
+                const auto lhs = download(rt.data, count);
+                const auto rhs = download(yt.data, count);
+                for (std::size_t i = 0; i < count; ++i) { changed += lhs[i] != rhs[i]; }
+            }
+            std::printf("nano %dx%d T=%d raw/p12/p12/raw_us %.2f %.2f %.2f %.2f changed %zu/%zu max_abs_logit %.7g\n",
+                        shape.n, shape.k, t, a, b, c, d, changed, count, worst);
+            if (!shape.head && changed) { throw std::runtime_error("packed skinny GEMV changed BF16 outputs"); }
+        }
+        return;
+    }
     const auto bytes_of = [&](const void* p, std::size_t outputs) {
         std::vector<std::uint8_t> host(outputs * esize);
         CUDA_CHECK(cudaMemcpy(host.data(), p, host.size(), cudaMemcpyDeviceToHost));
@@ -506,7 +582,9 @@ int main(int argc, char** argv) {
             if (i + 1 >= argc) { throw std::invalid_argument(arg + " needs a value"); }
             return argv[++i];
         };
-        if (arg == "--real") {
+        if (arg == "--nano") {
+            options.nano = true;
+        } else if (arg == "--real") {
             options.real = value();
         } else if (arg == "--shape") {
             options.shape = value();
@@ -526,7 +604,7 @@ int main(int argc, char** argv) {
             }
         } else {
             std::fprintf(stderr,
-                         "usage: %s [--real DIR] [--shape NxK] [--only NAME,...] [--t-list ...] [--warmup N] [--repeat N]\n",
+                         "usage: %s [--nano] [--real DIR] [--shape NxK] [--only NAME,...] [--t-list ...] [--warmup N] [--repeat N]\n",
                          argv[0]);
             return 2;
         }
@@ -536,6 +614,21 @@ int main(int argc, char** argv) {
         CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
         bench::L2FlushBuffer flush(256ULL << 20);
         std::printf("bf16_p12 sweep: cold-L2 graph medians (us); '!' marks a candidate whose bits differ from its twin\n");
+        if (options.nano) {
+            for (const Shape& shape : kNanoShapes) {
+                if (options.shape != std::to_string(shape.n) + "x" + std::to_string(shape.k)) { continue; }
+                if (options.ts.empty() || options.real.empty() || !options.only.empty() ||
+                    std::any_of(options.ts.begin(), options.ts.end(), [&](int t) {
+                        return t < 1 || t > (shape.head ? 256 : 16384);
+                    })) {
+                    throw std::invalid_argument("--nano needs --real DIR and --t-list within 1..16384 (head 1..256)");
+                }
+                sweep(shape, options, flush, stream);
+                CUDA_CHECK(cudaStreamDestroy(stream));
+                return 0;
+            }
+            throw std::invalid_argument("--nano needs a Nano --shape NxK");
+        }
         for (const Shape& shape : kShapes) {
             const std::string label = std::to_string(shape.n) + "x" + std::to_string(shape.k);
             if (!options.shape.empty() && options.shape != label) { continue; }

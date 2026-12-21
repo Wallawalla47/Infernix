@@ -580,8 +580,8 @@ INFERNIX_OP_TEST(screened_head_topk) {
         // Muse Glimmer 1.5's head: 6,656 wide, in nvfp4_rg16_v1; its screen runs two-stage passes of 24 columns.
         g_width = 6656;
         check_head("rg16 head at 6656", rg16_head(kRows, g_width, 0.0123F), make_x());
-        // A load-time fit at screened_head_top's widths (Flash-Next's 2,560, Qwen4-35B-A3B's 2,048).
-        for (const int k : {2560, 2048}) {
+        // A load-time fit at screened_head_top's widths (Flash-Next's 2,560, Qwen4-35B-A3B's 2,048, Nano's 3,072).
+        for (const int k : {2560, 2048, 3072}) {
             const std::string at = " at " + std::to_string(k);
             check_fit_width("fp8 row head" + at, qw::make_patterned_weight(QType::FP8_E4M3FN_ROW_BF16, 512, k, 0x51U), 512, k);
             check_fit_width("q8 head" + at, qw::make_patterned_weight(QType::Q8_G32_FP16, 512, k, 0x52U, q8), 512, k);

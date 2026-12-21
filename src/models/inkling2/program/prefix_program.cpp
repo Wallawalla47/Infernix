@@ -104,7 +104,7 @@ HybridPrefixCacheStats ProgramImpl::prefix_stats() const noexcept {
     HybridPrefixCacheStats out;
     if (!prefix_) { return out; }
     const runtime::prefix_cache::PrefixIndexStats s = prefix_->index().stats();
-    const prefix::PrefixCacheCounters& c          = prefix_->counters();
+    const runtime::paged_prefix::PrefixCacheCounters& c          = prefix_->counters();
     out.nodes                   = s.nodes;
     out.snapshots               = s.snapshots;
     out.device_resident_blocks  = s.device_resident_blocks;
@@ -220,7 +220,7 @@ void ProgramImpl::capture_tap(std::uint32_t idx, std::uint32_t F, runtime::prefi
     // --dynamic-ablation: a snapshot within the first block is keyed by its tokens alone (no block key carries the
     // cut's tag), so a Cut request takes none: a stock request could bind it.
     if (k == 0 && lane.gate == Lane::Gate::Cut) { return; }
-    prefix::PrefixCache::Capture c;
+    runtime::paged_prefix::PrefixCache::Capture c;
     c.id       = ++capture_ids_;
     c.anchor   = k > 0 ? p.path[k - 1] : pc::NodeRef{};
     c.frontier = F;

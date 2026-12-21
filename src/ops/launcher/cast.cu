@@ -43,4 +43,28 @@ void cast_fp32_to_bf16_launch(const Tensor& source, Tensor& destination, cudaStr
     CUDA_CHECK(cudaGetLastError());
 }
 
+void cast_bf16_to_fp32_launch(const Tensor& source, Tensor& destination, cudaStream_t stream) {
+    const auto* x = static_cast<const std::uint16_t*>(source.data);
+    auto* y = static_cast<std::uint32_t*>(destination.data);
+    const auto n = source.numel();
+    if (n % 4 == 0 && reinterpret_cast<std::uintptr_t>(x) % 8 == 0 &&
+        reinterpret_cast<std::uintptr_t>(y) % 16 == 0) {
+        widen_bf16_kernel<true><<<cast_grid(n / 4), kBlock, 0, stream>>>(x, y, n / 4);
+    } else {
+        widen_bf16_kernel<false><<<cast_grid(n), kBlock, 0, stream>>>(x, y, n);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
+void round_bf16_in_place_launch(Tensor& values, cudaStream_t stream) {
+    auto* x = static_cast<float*>(values.data);
+    const auto n = values.numel();
+    if (n % 4 == 0 && reinterpret_cast<std::uintptr_t>(x) % 16 == 0) {
+        round_bf16_kernel<true><<<cast_grid(n / 4), kBlock, 0, stream>>>(x, n / 4);
+    } else {
+        round_bf16_kernel<false><<<cast_grid(n), kBlock, 0, stream>>>(x, n);
+    }
+    CUDA_CHECK(cudaGetLastError());
+}
+
 } // namespace infernix::ops::detail

@@ -84,10 +84,10 @@ private:
 // Qwen3.8-Flash-Next's SSD expert tier, its page-locked RAM slots and the expert records they hold, and the CPU expert
 // team's settled rates. A later start on the host neither page-locks that memory again nor reads those records from
 // the artifact (in their place it reads only the records the slots do not hold), and a start of the same CPU
-// configuration takes those rates instead of measuring them. Inkling 2, the Qwen3.5 family's resident models and
-// Qwen4: the last Engine's loaded model, its weights in device memory, which the next start of the same artifact whose
+// configuration takes those rates instead of measuring them. Inkling 2, the Qwen3.5 family's resident models,
+// Qwen4 and Nano retain the last Engine's loaded model and its device weights, which a start of the same artifact whose
 // weights would be the same takes instead of reading and uploading them (Inkling 2 and Qwen3.5 bind their own --lora
-// and --ablate; a Qwen4 start plans as if the model were not kept and takes it when the plan places the experts as it
+// and --ablate; Qwen4 and Nano plan as if the model were not kept and take it when the plan places the experts as it
 // did; LoadSummary::weights_reused); a start of other weights frees it first, so the device holds one model. Every other
 // part of a start runs as without the host. Engines on one host may run one after another or side by side: each
 // start takes what is idle, and an Engine gives what it took back when it ends. What the host keeps stays allocated

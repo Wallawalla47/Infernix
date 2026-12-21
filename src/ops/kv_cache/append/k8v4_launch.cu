@@ -43,11 +43,9 @@ void launch_k8v4_for(const Tensor& k, const Tensor& v, const Tensor& positions, 
 template <typename CacheView, typename Metadata>
 void dispatch_k8v4(const Tensor& k, const Tensor& v, const Tensor& positions, CacheView cache,
                    Metadata metadata, cudaStream_t stream) {
-    if (k.ne[1] == KVCacheAppendD256Kv4::KVHeads) {
-        launch_k8v4_for<KVCacheAppendD256Kv4>(k, v, positions, cache, metadata, stream);
-        return;
-    }
-    launch_k8v4_for<KVCacheAppendD256Kv2>(k, v, positions, cache, metadata, stream);
+    dispatch_kv_append_geometry(k.ne[1], [&]<class Geometry>() {
+        launch_k8v4_for<Geometry>(k, v, positions, cache, metadata, stream);
+    });
 }
 
 } // namespace
@@ -82,10 +80,7 @@ void kv_cache_append_k8v4_batch_launch(const Tensor& k, const Tensor& v, const T
                         static_cast<__half*>(cache.k_scale_pages.data),
                         static_cast<std::uint8_t*>(cache.v_scale_pages.data), k.ne[2]);
             };
-            if (k.ne[1] == 4)
-                append.template operator()<KVCacheAppendD256Kv4>();
-            else
-                append.template operator()<KVCacheAppendD256Kv2>();
+            dispatch_kv_append_geometry(k.ne[1], append);
             CUDA_CHECK(cudaGetLastError());
             return;
         }

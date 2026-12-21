@@ -103,9 +103,14 @@ class Client:
         self.base, self.model = base, model
 
     def chat(self, messages: list[dict], max_tokens: int, temperature: float = 0.0, seed: int | None = None,
-             thinking: bool = False) -> dict:
-        body = {"model": self.model, "messages": messages, "max_tokens": max_tokens, "temperature": temperature,
-                "enable_thinking": thinking}
+             thinking: bool = False, reasoning_effort: str | None = None, thinking_budget: int | None = None) -> dict:
+        body = {"model": self.model, "messages": messages, "max_tokens": max_tokens, "temperature": temperature}
+        if reasoning_effort is None:
+            body["enable_thinking"] = thinking
+        else:
+            body["reasoning_effort"] = reasoning_effort
+        if thinking_budget is not None:
+            body["thinking_budget"] = thinking_budget
         if seed is not None:
             body["seed"] = seed
         request = urllib.request.Request(self.base + "/v1/chat/completions", data=json.dumps(body).encode(),
@@ -165,7 +170,7 @@ def mmlu(count: int) -> list[dict]:
     return _rows("mmlu-500.jsonl", count)
 
 
-def identity_requests() -> tuple[list[dict], list[dict]]:
+def identity_requests(mistral5: bool = False) -> tuple[list[dict], list[dict]]:
     """Two request sets: plain prompts, and the same behind one long shared system prompt (prefix-cache hits)."""
     items = gsm8k(8)
     shared = ("You are a careful assistant. " + " ".join(f"Rule {i}: state each step briefly and check the arithmetic."
@@ -176,6 +181,9 @@ def identity_requests() -> tuple[list[dict], list[dict]]:
         for target, messages in ((plain, [user]), (prefixed, [{"role": "system", "content": shared}, user])):
             target.append({"messages": messages, "max_tokens": 96})
             target.append({"messages": messages, "max_tokens": 96, "temperature": 0.8, "seed": 1000 + i})
+    if mistral5:
+        for request in plain + prefixed:
+            request["reasoning_effort"] = "low"
     return plain, prefixed
 
 
@@ -206,7 +214,7 @@ def artifact_digest(artifact: str) -> str:
 
 
 def check_identity(args) -> dict:
-    plain, prefixed = identity_requests()
+    plain, prefixed = identity_requests(args.mistral5)
     differences = []
     hashes = []
     with server(args.serve, args.artifact, args.server_args + ["--reproducible"], args.log) as client:
@@ -418,12 +426,16 @@ def specdist_seed(prompt: int, sample_index: int, arm: int) -> int:
     return 1_000_000 * (prompt + 1) + 2 * sample_index + arm
 
 
-def sample(client: Client, prompts: list[str], samples: int, arm: int) -> list[list[str]]:
+def sample(client: Client, prompts: list[str], samples: int, arm: int, mistral5: bool) -> list[list[str]]:
     out = []
+    settings = {"reasoning_effort": "low"} if mistral5 else {}
     for p, prompt in enumerate(prompts):
         requests = [{"messages": [{"role": "user", "content": prompt}], "max_tokens": 4, "temperature": 1.0,
-                     "seed": specdist_seed(p, s, arm)} for s in range(samples)]
-        out.append([r["content"] for r in client.many(requests, workers=8)])
+                     "seed": specdist_seed(p, s, arm), **settings} for s in range(samples)]
+        # Nano starts in reasoning. Four generated tokens can all be there.
+        # Preserve the channel boundary so different splits cannot collide.
+        out.append([json.dumps([r["reasoning"], r["content"]]) if mistral5 else r["content"]
+                    for r in client.many(requests, workers=8)])
     return out
 
 
@@ -438,10 +450,10 @@ def check_specdist(args) -> dict:
         raise ValueError(f"specdist takes fewer than 500,000 --samples (each prompt's seed block), got {args.samples}")
     # serve speculates by default (--spec auto), so the plain arm says --spec off
     with server(args.serve, args.artifact, args.server_args + args.spec_args, args.log, concurrency=8) as client:
-        with_spec = sample(client, prompts, args.samples, arm=0)
+        with_spec = sample(client, prompts, args.samples, arm=0, mistral5=args.mistral5)
         drafted = client.metric("spec_decode_draft_tokens_total")  # the arm's own count, from the server
     with server(args.serve, args.artifact, args.server_args + ["--spec", "off"], args.log, concurrency=8) as client:
-        without = sample(client, prompts, args.samples, arm=1)
+        without = sample(client, prompts, args.samples, arm=1, mistral5=args.mistral5)
         control = client.metric("spec_decode_draft_tokens_total")
     for arm in (with_spec, without):
         if len(arm) != len(prompts) or any(len(s) != args.samples for s in arm):
@@ -507,10 +519,14 @@ def mmlu_letter(text: str) -> str | None:
     return match.group(1) if match else None
 
 
-def run_tasks(client: Client, gsm_count: int, mmlu_count: int) -> tuple[list[bool], list[bool], dict]:
+def run_tasks(client: Client, gsm_count: int, mmlu_count: int, mistral5: bool) -> tuple[list[bool], list[bool], dict]:
+    # Keep the same output limits and leave space for the requested answer
+    # on the model whose chat protocol requires an initial thinking phase.
+    arithmetic = {"reasoning_effort": "low", "thinking_budget": 256} if mistral5 else {}
+    choice = {"reasoning_effort": "low", "thinking_budget": 1} if mistral5 else {}
     gsm = gsm8k(gsm_count)
     gsm_out = client.many([{"messages": [{"role": "user", "content": it["question"] + "\nEnd with 'Answer: <number>'."}],
-                            "max_tokens": 400} for it in gsm], workers=8)
+                            "max_tokens": 400, **arithmetic} for it in gsm], workers=8)
     gsm_ok = [gsm_equal(gsm_answer(o["content"]), it["answer"]) for o, it in zip(gsm_out, gsm)]
     unparsed = {"gsm8k": sum(1 for o in gsm_out if gsm_answer(o["content"]) is None)}
     questions = mmlu(mmlu_count)
@@ -518,7 +534,7 @@ def run_tasks(client: Client, gsm_count: int, mmlu_count: int) -> tuple[list[boo
     for q in questions:
         options = "\n".join(f"{letter}. {choice}" for letter, choice in zip("ABCD", q["choices"]))
         prompts.append({"messages": [{"role": "user", "content": f"{q['question']}\n{options}\nAnswer with the letter only."}],
-                        "max_tokens": 8})
+                        "max_tokens": 8, **choice})
     mmlu_out = client.many(prompts, workers=8)
     letters = [mmlu_letter(o["content"]) for o in mmlu_out]
     mmlu_ok = [letter == q["answer"] for letter, q in zip(letters, questions)]
@@ -530,9 +546,9 @@ def check_tasks(args) -> dict:
     gsm8k(args.gsm8k)  # the rows exist before any server starts
     mmlu(args.mmlu)
     with server(args.serve, args.artifact, args.server_args + ["--reproducible"], args.log, concurrency=8) as client:
-        base = run_tasks(client, args.gsm8k, args.mmlu)
+        base = run_tasks(client, args.gsm8k, args.mmlu, args.mistral5)
     with server(args.serve, args.artifact, args.server_args, args.log, concurrency=8) as client:
-        fast = run_tasks(client, args.gsm8k, args.mmlu)
+        fast = run_tasks(client, args.gsm8k, args.mmlu, args.mistral5)
     result = {"passed": True, "tasks": {}, "unparsed": {"reproducible": base[2], "default": fast[2]}}
     for name, a, b in (("gsm8k", base[0], fast[0]), ("mmlu", base[1], fast[1])):
         result["tasks"][name] = paired_loss(a, b, TASK_MARGINS[name])
@@ -594,6 +610,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("check", choices=sorted(CHECKS))
     parser.add_argument("--serve")
     parser.add_argument("--artifact", default="")
+    parser.add_argument("--mistral5", action="store_true",
+                        help="use Nano's mandatory reasoning for identity, specdist and tasks")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--results", nargs="*", default=[], help="sensitivity: the identity results to read")
     parser.add_argument("--log", type=Path)
@@ -623,6 +641,8 @@ def main(argv: list[str] | None = None) -> int:
         result = {"passed": False, "detail": f"{type(error).__name__}: {error}"}
     result["check"] = args.check
     result["artifact"] = args.artifact
+    if args.mistral5:
+        result["reasoning_profile"] = "mistral5"
     result["seconds"] = time.time() - started
     args.out.parent.mkdir(parents=True, exist_ok=True)
     args.out.write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8")

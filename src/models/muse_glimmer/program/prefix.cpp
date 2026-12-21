@@ -71,7 +71,8 @@ void Program::start_prefix(const ContextCacheOptions& options) {
 
 void Program::start_pressure(std::uint64_t reserve, bool trim, DiagnosticObserver observer) {
     if (!prefix_) { return; }
-    pressure_ = std::make_unique<paged::HostPressure>(prefix_.get(), device_.device, reserve, trim, std::move(observer));
+    pressure_ = std::make_unique<paged::HostPressure>(paged::HostTierOps::of(prefix_.get()), device_.device, reserve, trim,
+                                                     std::move(observer));
 }
 
 bool Program::hybrid_poll_storage() {

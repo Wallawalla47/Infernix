@@ -16,7 +16,7 @@
 
 namespace infernix::bench {
 
-inline constexpr int kSchemaVersion                   = 31;
+inline constexpr int kSchemaVersion                   = 33;
 inline constexpr std::string_view kArtifactType       = "infernix_bench_report";
 inline constexpr std::string_view kDefaultCorpusPath  = "bench/fixtures/bench_corpus.ids";
 inline constexpr int kDecodeSeedTokens                = 1;
@@ -78,6 +78,7 @@ struct BenchOptions {
     bool expert_a16_activations    = false; // EngineOptions::expert_a16_activations
     bool a8_activations            = false; // EngineOptions::a8_activations
     bool q8_weights                = false; // EngineOptions::q8_weights
+    Mistral5Weights weight_set     = Mistral5Weights::Automatic;
     bool embedding_host            = false; // EngineOptions::embedding_host
     bool head_screens              = true;  // EngineOptions::head_screens (--no-head-screens)
     std::string corpus_path{kDefaultCorpusPath};
@@ -140,6 +141,7 @@ struct RepTiming {
     std::uint32_t generated_output_tokens = 0;
     std::optional<ConstraintObservation> constraint;
     double constraint_draft_wait_exposed_seconds = 0.0;
+    std::optional<ExpertCacheStats> expert_cache;
     std::vector<TokenId> committed_token_ids{};
 };
 

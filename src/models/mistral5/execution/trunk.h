@@ -1,0 +1,82 @@
+#pragma once
+
+#include "models/mistral5/load/trunk.h"
+#include "runtime/expert_offload/expert_stream.h"
+
+#include <span>
+
+namespace infernix::models::mistral5 {
+
+// Program-owned fork/join events. Both streams use independent scratch.
+// The caller drains both on submission failure before recycling buffers.
+struct ExpertStream {
+    cudaStream_t stream;
+    CudaCompletionEvent& ready;
+    CudaCompletionEvent& done;
+};
+
+struct TrunkWorkspace {
+    std::size_t main, experts;
+};
+
+// State views in execution order within each kind. A sequence names one
+// in-place GDP slot per layer. A compact decode names the full pools and
+// supplies both selectors. The caller owns the position and append tables.
+// The routed experts' arithmetic in prompt and scoring calls. Decode and
+// verification always take the exact A16 route.
+enum class PromptExperts : std::uint8_t { A16, Bf16, A4 };
+
+struct TrunkCall {
+    std::span<GdpState> recurrent;
+    std::span<SparseMqaCache> attention;
+    std::span<const ops::MoeExpertSource> residency;
+    std::int32_t* route_log = nullptr;
+    std::size_t route_stride = 0;
+    SparseMqaCall sparse;
+    Tensor embedded; // optional BF16 [3072,T] for mixed text and image prefill
+    Tensor source_slots, destination_slots;
+    PromptExperts prompt_experts = PromptExperts::A16;
+    bool bf16_prompt_mma = false;
+    bool q8_dual_int8 = false; // with `prompt`
+    bool prompt = false; // prompt or scoring, not generated tokens
+    const GdnReplayRecords* records = nullptr; // verification, source slots only
+    // Several requests' prompt columns, in column order. Each one's
+    // mixers run on its own columns and state, in place of `recurrent`
+    // and `sparse`. Empty: the call is one sequence or batch.
+    struct Segment {
+        int first = 0, columns = 0;
+        std::span<GdpState> recurrent;
+        SparseMqaCall sparse;
+    };
+    std::span<const Segment> segments;
+    // Optional BF16 [3072,layers] next-mixer features (last: final
+    // readout) at one input column, for score_tokens hidden readout.
+    Tensor readout;
+    int readout_column = -1;
+    // Qualification only. After each complete block, copy all three
+    // post-write residual streams to BF16 [9216,T,layers].
+    Tensor block_streams;
+    Tensor first_gdp_trace; // qualification only, layer zero of a GDP-first slice
+    bool stock = false; // scoring on a dynamically gated engine
+    const std::uint8_t* cut_switch = nullptr;
+    DeviceFault fault;
+    // A wide prompt call's records copied ahead of their layers. Null
+    // or inactive, every miss is staged.
+    runtime::expert_offload::ExpertStream* ahead = nullptr;
+};
+
+[[nodiscard]] TrunkWorkspace trunk_workspace_bytes(const TextTrunk& trunk, int max_columns, int max_context,
+                                                    KvCacheStorage storage,
+                                                    PromptExperts prompt_experts = PromptExperts::A16,
+                                                    bool bf16_prompt_mma = false, bool q8_dual_int8 = false);
+
+void vocabulary_logits(const TextTrunk& trunk, const Tensor& hidden, Tensor& logits,
+                       WorkspaceArena& work, cudaStream_t stream);
+
+// Unpadded single-sequence or compact decode. States are prospective:
+// commit lengths and publish destination slots only after success.
+// BF16 hidden [3072,T], I32 token ids [T], optional FP32 logits [vocab,T].
+void trunk_forward(const TextTrunk& trunk, const Tensor& ids, TrunkCall& call, Tensor& hidden, Tensor* logits,
+                   WorkspaceArena& work, WorkspaceArena& expert_work, DeviceExecutionView device, ExpertStream experts);
+
+} // namespace infernix::models::mistral5

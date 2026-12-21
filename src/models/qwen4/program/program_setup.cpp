@@ -503,17 +503,7 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
 }
 
 std::vector<std::uint8_t> ProgramImpl::kv_chunks(const DeviceLayout& d, std::uint32_t pages) {
-    std::vector<std::uint8_t> need((d.kv + kKvChunkBytes - 1) / kKvChunkBytes, 0);
-    const auto mark = [&](std::size_t offset, std::size_t bytes) {
-        if (bytes == 0) { return; }
-        for (std::size_t c = offset / kKvChunkBytes; c <= (offset + bytes - 1) / kKvChunkBytes; ++c) { need[c] = 1; }
-    };
-    for (const auto& plane : d.pool.planes) { // page-major: the page is the outermost dimension
-        const auto total = static_cast<std::size_t>(d.pool.spec.page_group_count);
-        mark(plane.storage.region.offset, plane.storage.region.bytes / total * pages);
-    }
-    mark(d.tables.block_tables.region.offset, d.tables.block_tables.region.bytes);
-    return need;
+    return runtime::expert_offload::kv_chunks(d.pool, d.kv, pages, d.tables.block_tables.region);
 }
 
 ops::offloaded_moe::WideA16 ProgramImpl::wide_a16(const ProgramOptions& o) noexcept {
@@ -660,10 +650,11 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
 
     kv_geometry_ = prefix::kv_page_geometry(c_, options_.kv_cache, mtp_);
     if (plan_.kv_elastic) {
-        kv_vmm_  = std::make_unique<VmmRange>(device_.device, plan_.kv, kKvChunkBytes);
-        kv_span_ = DeviceSpan{kv_vmm_->base(), plan_.kv};
-        if (!map_kv(*kv_vmm_, plan_.kv_base_pages)) { throw std::runtime_error("Qwen4: the KV pool's base pages do not fit"); }
-        allocated += kv_vmm_->mapped_bytes();
+        kv_elastic_ = std::make_unique<runtime::expert_offload::ElasticKv>(
+            device_.device, plan_.pool, plan_.kv, plan_.kv_base_pages, device_.stream,
+            [this](const std::string& text, DiagnosticLevel level) { diagnostic(text, level); }, plan_.tables.block_tables.region);
+        kv_span_ = kv_elastic_->span();
+        allocated += kv_elastic_->mapped_bytes();
     } else if (plan_.kv_floor_pages != 0) {
         // A topped-up pool's range (a member of its own: none of the elastic pool's growth and shrinking applies).
         kv_top_up_vmm_ = std::make_unique<VmmRange>(device_.device, plan_.kv, kKvChunkBytes);
@@ -872,6 +863,8 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
                                                        device_.device, host_strides, policy);
         if (!csf_banks.empty()) { residency_->set_csf(csf_banks, parameters_.layers.front().moe.bank->shape()); }
     }
+    frames_ = std::make_unique<runtime::expert_offload::ElasticFrames>(
+        *residency_, *vram_, [this](const std::string& text, DiagnosticLevel level) { diagnostic(text, level); });
     allocated += plan_.bytes.residency;
     if (allocated != plan_.bytes.fixed_bytes() || block_carved_ != plan_.bytes.block) {
         throw std::logic_error("Qwen4: the Program's device allocations differ from its device plan");

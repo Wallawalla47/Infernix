@@ -79,7 +79,20 @@ CpuMissService::CpuMissService(std::vector<Layer> layers, Options options)
         throw std::invalid_argument("CPU miss service options are out of range");
     }
     const ExpertShape& shape = options_.shape;
-    if (!registered_shape(shape) || (shape != kFlashNextShape && options_.activation != ExpertActivation::kA16)) {
+    if (options_.mxfp4) {
+        // Same RG16 records whether addressed directly or supplied
+        // through the RAM table and demand reads. No CSF or side scales.
+        if (shape != kMistral5Shape || options_.activation != ExpertActivation::kA16 ||
+            options_.narrow_a16 != NarrowA16::kExact || options_.ggml_a8 || options_.nvfp4_a8 || options_.a16_requests ||
+            options_.tier_csf_pitch != 0 ||
+            std::any_of(layers_.begin(), layers_.end(), [&](const Layer& l) {
+                return (!l.records && !options_.records) || l.csf != nullptr || l.ggml.valid() || l.scales != nullptr ||
+                       l.decode_scales != nullptr || l.record_stride < mxfp4_record_bytes(shape);
+            })) {
+            throw std::invalid_argument(
+                "CPU miss service: MXFP4 needs exact A16, Mistral 5 geometry and pinned or tiered RG16 records");
+        }
+    } else if (!registered_shape(shape) || (shape != kFlashNextShape && options_.activation != ExpertActivation::kA16)) {
         throw std::invalid_argument("CPU miss service: this expert geometry is registered for A16 banks only");
     }
     if (options_.narrow_a16 == NarrowA16::kA4Residual &&
@@ -96,6 +109,7 @@ CpuMissService::CpuMissService(std::vector<Layer> layers, Options options)
         throw std::invalid_argument("CPU miss service: W4A16 requests on W4A4 banks need every layer's decode scalars");
     }
     for (const auto& layer : layers_) {
+        if (options_.mxfp4) { break; } // checked above
         // Without a bank (the SSD tier) every request is tiered: it carries its records' addresses.
         // A GGUF or block-FP8 bank's records are their own size (ggml_expert.h) and carry no per-expert scalars; a
         // GGUF pair needs Flash-Next's geometry, a block-FP8 bank fp8_shape (ggml_cpu_supported).
@@ -265,12 +279,15 @@ void CpuMissService::serve() {
         const bool ggml = std::any_of(layers_.begin(), layers_.end(), [](const Layer& l) { return l.ggml.valid(); });
         CpuExpertTeam team({.workers    = options_.workers,
                             .max_jobs   = jobs_,
+                            .spin_iterations = options_.spin_iterations,
                             .activation = options_.activation,
                             .narrow_a16 = options_.narrow_a16,
                             .ggml       = ggml,
                             .ggml_a8    = ggml && options_.ggml_a8,
                             .nvfp4_a8   = options_.nvfp4_a8,
                             .a16_jobs   = options_.a16_requests,
+                            .mxfp4      = options_.mxfp4,
+                            .mxfp4_clamp = options_.mxfp4_clamp,
                             .shape      = options_.shape,
                             .cpus       = options_.cpus});
         const std::size_t hidden = static_cast<std::size_t>(options_.shape.hidden);
@@ -358,6 +375,10 @@ void CpuMissService::serve() {
                         status    = EINVAL;
                         continue;
                     }
+                } else if (!layer.records) {
+                    job.ncols = 0;
+                    status = EINVAL;
+                    continue;
                 } else {
                     job.record = layer.records + expert * layer.record_stride;
                     job.csf    = layer.csf != nullptr ? layer.csf + expert * table_words : nullptr;
@@ -369,14 +390,17 @@ void CpuMissService::serve() {
                 // A W4A4 service's 16-bit request (Options::a16_requests): the exact W4A16 route over the decode
                 // scalars; a W4A16 service's requests are all 16-bit (its own scales).
                 job.a16           = r.a16 != 0 && options_.activation == ExpertActivation::kA4;
-                job.scales        = layer.ggml.valid() ? ExpertScales{}
+                job.scales        = layer.ggml.valid() || options_.mxfp4 ? ExpertScales{}
                                     : job.a16          ? (layer.decode_scales != nullptr ? layer.decode_scales[expert] : ExpertScales{})
                                                        : layer.scales[expert];
                 job.ncols         = r.ncols[j];
                 // The device publishes 1..kMaxCpuColumns columns (cpu_plan_body); any other count
                 // would index past the job's x/y and the kernels' accumulators. An 8-bit request for an
                 // NVFP4 bank this service was not set up for (Options::nvfp4_a8) has no route here.
-                if (job.ncols < 1 || job.ncols > kMaxCpuColumns || (job.a8 && !layer.ggml.valid() && !options_.nvfp4_a8) ||
+                // An MXFP4 service takes both. A kA16 call sets MissRequest::a16 on every request; job.a16 is false
+                // here (activation kA16).
+                if (job.ncols < 1 || job.ncols > kMaxCpuColumns ||
+                    (job.a8 && !layer.ggml.valid() && !options_.nvfp4_a8 && !options_.mxfp4) ||
                     (job.a16 && !options_.a16_requests)) {
                     job.ncols = 0;
                     status    = EINVAL;

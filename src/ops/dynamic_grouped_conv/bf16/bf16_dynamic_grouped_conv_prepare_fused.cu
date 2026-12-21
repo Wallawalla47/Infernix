@@ -14,8 +14,8 @@
 // chunk: its projection and sum of squares follow H in a fixed order). The plan chooses it or the split route per
 // shape (bf16_dynamic_grouped_conv_prepare_plan.cpp). The RMS scale factors out of the projection, d = inv * sum_h W[row, h] * (r[h] * w[h]), so every CTA projects
 // the raw residual times the norm weight and accumulates each column's sum of squares on the way,
-// instead of an RMSNorm kernel, a split-K projection and a reduction. A CTA owns four groups: their
-// sixteen coefficient rows (two sides x two taps) over all of H, so it also writes those groups'
+// instead of an RMSNorm kernel, a split-K projection and a reduction. A CTA owns four groups of two taps, or two
+// of four: their sixteen coefficient rows (two sides x the taps) over all of H, so it also writes those groups'
 // prepared channels and finish deltas.
 namespace infernix::ops::detail {
 namespace {
@@ -27,7 +27,9 @@ constexpr int kWarpsFor = Hidden == 2304 ? 6 : 8;
 // Pipeline depth per warp: three stages fit sm_120a's 99 KB of shared memory at 8 columns, two at 16.
 template <int Columns>
 constexpr int kStages = Columns <= 8 ? 3 : 2;
-constexpr int kGroupsPerCta = 4, kCtaRows = 4 * kGroupsPerCta; // 16: one MMA row block
+constexpr int kCtaRows = 16; // one MMA row block
+template <int Taps>
+constexpr int kGroupsFor = kCtaRows / (2 * Taps);
 
 __device__ __forceinline__ int shared_col(int row, int col) { return gemm_swz64(row, col); }
 
@@ -40,32 +42,33 @@ struct Stage {
     __nv_bfloat16 norm[kBlockK];
 };
 
-// The CTA's own 64 channels for the epilogue: the columns' raw residual, the norm weight and the base
-// kernel's side-0 taps, so it reads nothing from global memory.
-template <int Columns>
+// The 64-channel tile holding the CTA's own channels, for the epilogue: the columns' raw residual, the norm weight
+// and the base kernel's side-0 taps, so it reads nothing from global memory.
+template <int Columns, int Taps>
 struct Own {
     __nv_bfloat16 residual[Columns * kBlockK];
     __nv_bfloat16 norm[kBlockK];
-    __nv_bfloat16 base[2 * kBlockK];
+    __nv_bfloat16 base[Taps * kBlockK];
 };
 
-template <int Hidden, int Columns>
+template <int Hidden, int Columns, int Taps>
 constexpr std::size_t shared_bytes() {
     constexpr int warps = kWarpsFor<Hidden>;
-    return sizeof(Stage<Columns>) * kStages<Columns> * warps + sizeof(Own<Columns>) +
+    return sizeof(Stage<Columns>) * kStages<Columns> * warps + sizeof(Own<Columns, Taps>) +
            sizeof(float) * warps * kCtaRows * Columns + sizeof(float) * warps * Columns +
            sizeof(float) * kCtaRows * Columns + sizeof(float) * Columns;
 }
 
 // Columns: the MMA column width (8 or 16) holding a chunk's tokens. Grid row y is the call's columns
 // [y * chunk, y * chunk + chunk) (whole rows of `width`; the last chunk may hold fewer), of `tokens` in all.
-template <int Hidden, int Columns>
+template <int Hidden, int Columns, int Taps>
 __global__ __launch_bounds__(kWarpsFor<Hidden> * 32, 1) void dynamic_grouped_conv_prepare_fused_kernel(
     const __nv_bfloat16* residual, const __nv_bfloat16* __restrict__ norm,
     const __nv_bfloat16* __restrict__ base, const __nv_bfloat16* __restrict__ weight,
     __nv_bfloat16* __restrict__ prepared, __nv_bfloat16* __restrict__ finish, float eps, int tokens, int width,
     int chunk) {
     constexpr int kGroups = Hidden / 16, kTiles = Hidden / kBlockK, kBlocks = Columns / 8;
+    constexpr int kGroupsPerCta = kGroupsFor<Taps>;
     constexpr int kInputVectors = Columns * (kBlockK / 8) / 32; // per lane and tile
     constexpr int kWarps = kWarpsFor<Hidden>, kThreads = kWarps * 32;
     static_assert(kTiles % kWarps == 0 && kInputVectors >= 1);
@@ -74,11 +77,11 @@ __global__ __launch_bounds__(kWarpsFor<Hidden> * 32, 1) void dynamic_grouped_con
         tokens          = min(chunk, tokens - first);
         residual += static_cast<std::int64_t>(first) * Hidden;
         prepared += static_cast<std::int64_t>(first) * Hidden;
-        finish += static_cast<std::int64_t>(first) * 2 * kGroups;
+        finish += static_cast<std::int64_t>(first) * Taps * kGroups;
     }
     extern __shared__ __align__(16) unsigned char smem[];
     auto* stages    = reinterpret_cast<Stage<Columns>*>(smem);
-    auto* mine      = reinterpret_cast<Own<Columns>*>(stages + kStages<Columns> * kWarps);
+    auto* mine      = reinterpret_cast<Own<Columns, Taps>*>(stages + kStages<Columns> * kWarps);
     auto* partial   = reinterpret_cast<float*>(mine + 1);       // [warp][row][column]
     auto* squares   = partial + kWarps * kCtaRows * Columns;    // [warp][column]
     auto* projected = squares + kWarps * Columns;               // [row][column]
@@ -86,11 +89,11 @@ __global__ __launch_bounds__(kWarpsFor<Hidden> * 32, 1) void dynamic_grouped_con
 
     const int tid = threadIdx.x, warp = tid / 32, lane = tid % 32, gid = lane / 4, lid = lane % 4;
     const int group0 = blockIdx.x * kGroupsPerCta;
+    const int tile0 = group0 / (kBlockK / 16), own0 = group0 % (kBlockK / 16) * 16; // its tile and first channel there
     Stage<Columns>* own = stages + warp * kStages<Columns>;
-    // The CTA's own channels are hidden tile blockIdx.x, which warp blockIdx.x % 8 converts at its step
-    // blockIdx.x / 8.
-    const bool owner_warp = warp == static_cast<int>(blockIdx.x) % kWarps;
-    const int owner_step  = static_cast<int>(blockIdx.x) / kWarps;
+    // The warp that converts the CTA's own tile, and its step.
+    const bool owner_warp = warp == tile0 % kWarps;
+    const int owner_step  = tile0 / kWarps;
 
     // The weights (coefficient rows and norm weight): immutable, so staged before the dependency wait.
     auto stage_weights = [&](int slot, int tile) {
@@ -98,7 +101,7 @@ __global__ __launch_bounds__(kWarpsFor<Hidden> * 32, 1) void dynamic_grouped_con
 #pragma unroll
         for (int j = 0; j < kCtaRows * (kBlockK / 8) / 32; ++j) {
             const int item = lane + 32 * j, row = item / 8, kk = item % 8 * 8;
-            // Local row c * 4 + g: coefficient c (side x 2 + tap) of the CTA's group g.
+            // Local row c * kGroupsPerCta + g: coefficient c (side x Taps + tap) of the CTA's group g.
             const int global_row = row / kGroupsPerCta * kGroups + group0 + row % kGroupsPerCta;
             cp_async<16, Cache::cg>(&own[slot].weight[row * kBlockK + shared_col(row, kk)],
                                      weight + static_cast<std::int64_t>(global_row) * Hidden + k0 + kk);
@@ -125,9 +128,9 @@ __global__ __launch_bounds__(kWarpsFor<Hidden> * 32, 1) void dynamic_grouped_con
     for (int s = 0; s < kStages<Columns>; ++s) {
         if (s < kWarpTiles) { stage_weights(s, warp + s * kWarps); }
     }
-    if (tid < 2 * kBlockK / 8) { // the base kernel's tap 0 and tap 1 (side 0) of the CTA's channels
+    if (tid < Taps * kBlockK / 8) { // the base kernel's side-0 taps of the CTA's tile
         const int tap = tid / (kBlockK / 8), kk = tid % (kBlockK / 8) * 8;
-        cp_async<16, Cache::cg>(&mine->base[tap * kBlockK + kk], base + tap * Hidden + group0 * 16 + kk);
+        cp_async<16, Cache::cg>(&mine->base[tap * kBlockK + kk], base + tap * Hidden + tile0 * kBlockK + kk);
     }
     pdl::enter_streaming();
 #pragma unroll
@@ -224,29 +227,31 @@ __global__ __launch_bounds__(kWarpsFor<Hidden> * 32, 1) void dynamic_grouped_con
         projected[i] = sum;
     }
     __syncthreads();
-    // d[c][g][t] = inv[t] * projected[c * 4 + g][t]; coefficients 2 and 3 (side 1) are the finish deltas.
-    for (int i = tid; i < 2 * kGroupsPerCta * Columns; i += kThreads) {
+    // d[c][g][t] = inv[t] * projected[c * kGroupsPerCta + g][t]; side 1's coefficients are the finish deltas.
+    for (int i = tid; i < Taps * kGroupsPerCta * Columns; i += kThreads) {
         const int column = i % Columns, g = i / Columns % kGroupsPerCta, tap = i / Columns / kGroupsPerCta;
         if (column < tokens) {
-            finish[(column * 2 + tap) * kGroups + group0 + g] =
-                __float2bfloat16_rn(inverse[column] * projected[((2 + tap) * kGroupsPerCta + g) * Columns + column]);
+            finish[(column * Taps + tap) * kGroups + group0 + g] =
+                __float2bfloat16_rn(inverse[column] * projected[((Taps + tap) * kGroupsPerCta + g) * Columns + column]);
         }
     }
-    // Prepared channels: 16 per group, the CTA's 64 consecutive ones per column.
+    // Prepared channels: 16 per group, the CTA's consecutive ones per column.
     constexpr int kChannels = kGroupsPerCta * 16;
     for (int item = tid; item < kChannels * Columns; item += kThreads) {
         const int column = item / kChannels, channel = item % kChannels, g = channel / 16;
         if (column >= tokens) { continue; }
-        const int hidden = group0 * 16 + channel;
-        const float w    = __bfloat162float(mine->norm[channel]);
-        const float n    = __bfloat162float(mine->residual[column * kBlockK + channel]) * inverse[column] * w;
-        float value = (__bfloat162float(mine->base[channel]) +
+        const int hidden = group0 * 16 + channel, at = own0 + channel;
+        const float w    = __bfloat162float(mine->norm[at]);
+        const float n    = __bfloat162float(mine->residual[column * kBlockK + at]) * inverse[column] * w;
+        float value = (__bfloat162float(mine->base[at]) +
                        inverse[column] * projected[(0 * kGroupsPerCta + g) * Columns + column]) * n;
-        if (column % width > 0) {
+#pragma unroll
+        for (int tap = 1; tap < Taps; ++tap) {
+            if (column % width < tap) { break; }
             const float previous =
-                __bfloat162float(mine->residual[(column - 1) * kBlockK + channel]) * inverse[column - 1] * w;
-            value = fmaf(__bfloat162float(mine->base[kBlockK + channel]) +
-                             inverse[column] * projected[(1 * kGroupsPerCta + g) * Columns + column],
+                __bfloat162float(mine->residual[(column - tap) * kBlockK + at]) * inverse[column - tap] * w;
+            value = fmaf(__bfloat162float(mine->base[tap * kBlockK + at]) +
+                             inverse[column] * projected[(tap * kGroupsPerCta + g) * Columns + column],
                          previous, value);
         }
         prepared[static_cast<std::int64_t>(column) * Hidden + hidden] = __float2bfloat16_rn(value);
@@ -254,21 +259,21 @@ __global__ __launch_bounds__(kWarpsFor<Hidden> * 32, 1) void dynamic_grouped_con
 }
 
 // `chunk`: the columns a grid row takes (whole rows of the call's width, at most Columns).
-template <int Hidden, int Columns>
+template <int Hidden, int Columns, int Taps>
 void launch(const Tensor& residual, const Tensor& norm, float eps, const Tensor& base, const Weight& weight,
             Tensor& prepared, Tensor& finish, int chunk, cudaStream_t stream) {
-    constexpr std::size_t bytes = shared_bytes<Hidden, Columns>();
+    constexpr std::size_t bytes = shared_bytes<Hidden, Columns, Taps>();
     static const bool configured = [] {
-        CUDA_CHECK(cudaFuncSetAttribute(dynamic_grouped_conv_prepare_fused_kernel<Hidden, Columns>,
+        CUDA_CHECK(cudaFuncSetAttribute(dynamic_grouped_conv_prepare_fused_kernel<Hidden, Columns, Taps>,
                                         cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(bytes)));
         return true;
     }();
     (void)configured;
     const int tokens = residual.ne[1] * residual.ne[2];
     const int chunks = (tokens + chunk - 1) / chunk;
-    CUDA_CHECK(pdl::launch_consumer({dim3(Hidden / 16 / kGroupsPerCta, chunks), dim3(kWarpsFor<Hidden> * 32), bytes,
+    CUDA_CHECK(pdl::launch_consumer({dim3(Hidden / 16 / kGroupsFor<Taps>, chunks), dim3(kWarpsFor<Hidden> * 32), bytes,
                                      stream},
-                                    dynamic_grouped_conv_prepare_fused_kernel<Hidden, Columns>,
+                                    dynamic_grouped_conv_prepare_fused_kernel<Hidden, Columns, Taps>,
                                     static_cast<const __nv_bfloat16*>(residual.data),
                                     static_cast<const __nv_bfloat16*>(norm.data),
                                     static_cast<const __nv_bfloat16*>(base.data),
@@ -289,14 +294,14 @@ int multiprocessors() {
     return sms;
 }
 
-template <int Hidden>
+template <int Hidden, int Taps = 2>
 void launch_chunks(const Tensor& residual, const Tensor& norm, float eps, const Tensor& base, const Weight& weight,
                    Tensor& prepared, Tensor& finish, cudaStream_t stream) {
-    const int chunk = bf16_dynamic_grouped_conv_prepare_fused_grid(Hidden, residual.ne[1], residual.ne[2]).chunk;
+    const int chunk = bf16_dynamic_grouped_conv_prepare_fused_grid(Hidden, residual.ne[1], residual.ne[2], Taps).chunk;
     if (chunk <= 8) {
-        launch<Hidden, 8>(residual, norm, eps, base, weight, prepared, finish, chunk, stream);
+        launch<Hidden, 8, Taps>(residual, norm, eps, base, weight, prepared, finish, chunk, stream);
     } else {
-        launch<Hidden, 16>(residual, norm, eps, base, weight, prepared, finish, chunk, stream);
+        launch<Hidden, 16, Taps>(residual, norm, eps, base, weight, prepared, finish, chunk, stream);
     }
 }
 } // namespace
@@ -310,8 +315,8 @@ bool bf16_dynamic_grouped_conv_prepare_fused_hidden(int hidden) {
 // 8-column MMA block, the most CTAs), unless those chunks' CTAs (one an SM: ~62-80 KB of shared memory) would take a
 // second wave, then as many as 16 columns hold (H 2304 at W 8 and five rows: 10.9 us in two waves against 6.8 us for
 // up to four, 2026-11-27).
-DynamicConvPrepareFusedGrid bf16_dynamic_grouped_conv_prepare_fused_grid(int hidden, int width, int batch) {
-    const int tokens = width * batch, tiles = hidden / 64, sms = multiprocessors();
+DynamicConvPrepareFusedGrid bf16_dynamic_grouped_conv_prepare_fused_grid(int hidden, int width, int batch, int taps) {
+    const int tokens = width * batch, tiles = hidden / 128 * taps, sms = multiprocessors();
     int chunk = tokens;
     if (!((hidden == 2560 || hidden == 2048) && tokens <= 16)) {
         int rows = std::max(1, 8 / width);
@@ -325,6 +330,9 @@ DynamicConvPrepareFusedGrid bf16_dynamic_grouped_conv_prepare_fused_grid(int hid
 void bf16_dynamic_grouped_conv_prepare_fused_launch(const Tensor& residual, const Tensor& norm, float eps,
                                                     const Tensor& base, const Weight& weight, Tensor& prepared,
                                                     Tensor& finish, cudaStream_t stream) {
+    if (base.ne[1] == 4) { // the wrapper admits H 3072 only
+        return launch_chunks<3072, 4>(residual, norm, eps, base, weight, prepared, finish, stream);
+    }
     switch (residual.ne[0]) {
     case 6656: return launch_chunks<6656>(residual, norm, eps, base, weight, prepared, finish, stream);
     case 5120: return launch_chunks<5120>(residual, norm, eps, base, weight, prepared, finish, stream);

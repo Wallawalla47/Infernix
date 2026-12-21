@@ -1,4 +1,5 @@
 #include "ops/linear_attention/gated_delta_net/launch.h"
+#include "infernix/ops/gated_delta_product.h"
 
 #include "core/device.h"
 #include "core/pdl.cuh"
@@ -351,6 +352,9 @@ namespace {
 void launch_replay_fold_any(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
                             const GdnReplayFoldKernelRows& rows, const GdnReplayFoldDeviceRows* device_rows,
                             std::int32_t active_rows, cudaStream_t stream) {
+    if (records.spec.steps == kGdpSteps) {
+        return launch_gdp_replay_fold(records, states, rows, device_rows, active_rows, stream);
+    }
     if (matches_fold_geometry<FoldGeometry48x48>(records)) {
         return launch_replay_fold_geometry<FoldGeometry48x48>(records, states, rows, device_rows, active_rows, stream);
     }

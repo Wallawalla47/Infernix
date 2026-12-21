@@ -22,11 +22,11 @@ namespace {
 using Json = RequestJson;
 
 // Template options that only mean something when the template renders the prompt.
-constexpr std::array<std::string_view, 4> kTemplateFields{"enable_thinking", "preserve_thinking",
-                                                          "chat_template_kwargs", "reasoning_effort"};
-constexpr std::array<std::string_view, 10> kScoreFields{"model",        "prompt", "messages", "tools",
+constexpr std::array<std::string_view, 5> kTemplateFields{"enable_thinking", "preserve_thinking",
+                                                          "chat_template_kwargs", "reasoning_effort", "open_answer"};
+constexpr std::array<std::string_view, 9> kScoreFields{"model",        "prompt", "messages", "tools",
                                                        "apply_chat_template", "continuation",
-                                                       "top_k", "hidden_states", "hidden_states_position", "open_answer"};
+                                                       "top_k", "hidden_states", "hidden_states_position"};
 
 bool known_field(std::string_view key) {
     for (const std::string_view field : kScoreFields) {
@@ -113,10 +113,21 @@ ScoreRequest parse_score_request(const Json& body) {
         }
         for (const std::string_view field : kTemplateFields) {
             const std::string key(field);
-            if (body.contains(key)) { chat[key] = body.at(key); }
+            if (key != "open_answer" && body.contains(key)) { chat[key] = body.at(key); }
+        }
+        if (present(body, "open_answer") && !body.at("open_answer").is_boolean()) {
+            bad_request("open_answer must be a boolean", "open_answer", "invalid_open_answer");
+        }
+        const bool open = present(body, "open_answer") && body.at("open_answer").get<bool>();
+        if (open) {
+            if (present(body, "enable_thinking") && body.at("enable_thinking") != false) {
+                bad_request("open_answer requires thinking off", "open_answer", "invalid_open_answer");
+            }
+            chat["enable_thinking"] = false;
         }
         if (present(body, "tools")) { chat["tools"] = body.at("tools"); } // declared tools render as on chat
         request.chat = parse_chat_completion_request(chat, RequestLimits{}).generation;
+        request.chat.open_answer = open;
         // A PDF document is no text either: scoring resolves no documents, and translation would throw on one.
         const bool has_document = std::any_of(request.chat.messages.begin(), request.chat.messages.end(), [](const ChatTurn& turn) {
             return std::any_of(turn.content.begin(), turn.content.end(),
@@ -140,15 +151,6 @@ ScoreRequest parse_score_request(const Json& body) {
             bad_request("hidden_states must be true or false", "hidden_states", "invalid_hidden_states");
         }
         request.hidden_states = body.at("hidden_states").get<bool>();
-    }
-    if (present(body, "open_answer")) {
-        if (!body.at("open_answer").is_boolean()) {
-            bad_request("open_answer must be true or false", "open_answer", "invalid_open_answer");
-        }
-        request.chat.open_answer = body.at("open_answer").get<bool>();
-        if (request.chat.open_answer && !request.apply_chat_template) {
-            bad_request("open_answer needs apply_chat_template true", "open_answer", "invalid_open_answer");
-        }
     }
     if (present(body, "hidden_states_position")) {
         const Json& position = body.at("hidden_states_position");

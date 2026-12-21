@@ -431,12 +431,13 @@ INFERNIX_OP_TEST(kv_cache_vq) {
     for (const int split : {0, 1, 2, 8}) {
         ops::detail::vq_append_force_split(split);
         for (const auto storage : {KvCacheStorage::Vq2, KvCacheStorage::Q4KeyVq2Value}) {
-            for (const int heads : {4, 2}) {
+            for (const int heads : {4, 2, 1}) {
                 failures += append_case(storage, heads, 3, 61, 0x1234u + heads);  // sink + page edge
                 failures += append_case(storage, heads, 9, 1015, 0x4321u + heads); // ring wrap
             }
             // A wide append writes only its final ring span (and sinks) into the window.
             failures += append_case(storage, 4, 1100, 0, 0x7777u);
+            failures += append_case(storage, 1, 1100, 0, 0x7777u);
             // Mid-width calls: on 170 SMs the split encoder takes 8, 4 and 2 pattern ranges here by rows
             // (Q4KeyVq2Value 8, 8 and 4); the 1,100-token call takes 1 (2).
             failures += append_case(storage, 2, 100, 37, 0x5151u);

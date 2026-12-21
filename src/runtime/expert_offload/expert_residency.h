@@ -69,6 +69,9 @@ struct ExpertLayout {
     std::uint32_t layers  = 0;
     std::uint32_t experts = 0;
     std::uint32_t top_k   = 0;
+    // Serial passes may use additional free frames on prefill.
+    // Zero keeps landing exclusive to decode and verification.
+    std::uint32_t prefill_landing_slots = 0;
 };
 
 class ExpertResidency {
@@ -88,6 +91,7 @@ public:
         std::uint64_t shadows_at_loan = 0;
         std::uint64_t seeded         = 0; // experts loaded by the warm start
         std::uint64_t landed         = 0; // staged misses landed in reserved frames and adopted (S4)
+        std::uint64_t duplicate_landings = 0; // staged again while a promotion was still pending
         std::uint64_t demotions      = 0; // SSD tier: VRAM victims copied to RAM (T4)
         std::uint64_t refill_fallbacks = 0; // SSD tier: demotions whose refill read failed, copied over the link
         std::uint64_t d2h_demotions    = 0; // SSD tier: demotions copied over the link (no refill id, or past the budget)
@@ -98,6 +102,9 @@ public:
     // decode or verification round, the round's forked MoE calls copy their first staged misses
     // into them instead of staging slots, and the round's settle adopts them as resident.
     static constexpr std::uint32_t kLandingSlots = 16;
+    static constexpr std::uint32_t landing_stride(const ExpertLayout& layout) noexcept {
+        return layout.prefill_landing_slots > kLandingSlots ? layout.prefill_landing_slots : kLandingSlots;
+    }
     // LFRU counts halve every this many ticks (layer calls, ~170 plain rounds; design §9.3): on
     // greedy decode traces of 14 mixed requests, 9-12 % fewer misses than never halving. A pool
     // ticks once per call of its layers, so its period is this share of its layers.
@@ -305,6 +312,8 @@ public:
                records_host_.size();
     }
     [[nodiscard]] const std::int32_t* table(std::uint32_t layer) const noexcept;
+    // The promotion policy's score of an expert (LfruPolicy::score), comparable within its layer.
+    [[nodiscard]] double score(std::uint32_t layer, std::uint32_t expert) const;
     // The host copy of every layer's table (I32 [layers][experts]), equal to the device tables
     // once before_round has uploaded them.
     [[nodiscard]] const std::int32_t* host_table() const noexcept {
@@ -343,7 +352,9 @@ public:
     // experts: a step's layers once per chunk of the span. The tier answers the device's fetch
     // requests only while its round is open.
     void tier_step(cudaStream_t compute);
-    // The landing table and landed log, device I32 [layers][kLandingSlots] at fixed addresses.
+    // The landing table and landed log, device I32 [layers][landing_stride(layout)].
+    // Only the first reserved_per_layer() entries per layer may be used this round.
+    [[nodiscard]] std::uint32_t reserved_per_layer() const noexcept { return landing_per_layer_; }
     [[nodiscard]] const std::int32_t* landing_table() const noexcept {
         return static_cast<const std::int32_t*>(landing_device_.p);
     }
@@ -357,8 +368,13 @@ public:
     // count as uses nor start promotions (design section 11.3). A layer's landed experts are adopted
     // first and use up its budget: max(0, per_layer_budget - landed) promotions remain. `lanes` (one
     // per row of columns / rows; empty: one row) feed the route predictor of INFERNIX_TMP_ROUTE_PROTECT.
+    // With `hold` the promotions wait for release_loads, or for the next call that needs them issued: the caller
+    // launches its own small work first, which the link would otherwise carry beside them.
     void after_round(cudaStream_t compute, std::int32_t columns, std::size_t per_layer_budget,
-                     std::span<const std::uint8_t> live = {}, std::span<const std::int32_t> lanes = {});
+                     std::span<const std::uint8_t> live = {}, std::span<const std::int32_t> lanes = {},
+                     bool hold = false);
+    // Issues the promotions an after_round held. They wait for nothing launched since on its stream.
+    void release_loads();
     // One prefill call of a round that ran several as one (after_parts): its columns, the promotions one layer's
     // routes may start in it, and its lane (the route predictor's row).
     struct RoundPart {
@@ -423,6 +439,7 @@ private:
     void freeze(cudaStream_t compute);
     // Issues the pending loads (load_commands_) on the copy stream, after the table update on `compute`.
     void issue_loads(cudaStream_t compute);
+    void start_loads();
     // Moves a pool's kCopy commands to load_commands_ (keys are global, so the pool is the key's).
     void take_loads(std::vector<Command>& commands);
     // Tier mode: VRAM evictions among a pool's commands (T3/T5), and Queue pins of the controllers' queues.
@@ -476,6 +493,8 @@ private:
     bool decode_round_               = false; // the round's before_round had `landing`
 
     std::vector<Command> load_commands_; // kCopy commands of every pool, issued together
+    bool hold_loads_ = false;            // this round's promotions wait for release_loads
+    bool held_       = false;            // load_commands_ are such promotions, table_ready_ recorded
     std::vector<std::uint32_t> move_to_, move_from_; // a lend's relocations: destination and source frames
     std::vector<std::uint32_t> group_;
     std::vector<double> amounts_; // seed_prompt's per-key credits of one layer

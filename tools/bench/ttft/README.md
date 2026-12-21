@@ -92,6 +92,22 @@ run. Use the standalone ordinary case when an isolated whole-run resource compar
 
 ## Run a campaign
 
+For a Mistral 5 Nano artifact, select the dedicated text workloads.
+
+```bash
+python3.11 tools/bench/run_serve_ttft_campaign.py --campaign mistral5 \
+  --artifact models/mistral5-nano.infernix --serve build/apps/infernix-serve --samples 3
+```
+
+`nano-short` and `nano-long` each run the same prompt three times on
+a fresh server, with greedy sampling and low reasoning effort. The default
+profile uses a five-token thinking budget, INT8 KV, one lane, the default
+weight set and drafting off. Prefix reuse stays off. Compare the first
+request separately from the two warm requests, by role. TTFT includes the
+first reasoning delta. The long fixture's name reflects the original
+tokenizer. Use the reported prompt count for Tekken. For a matched arm
+override `nano-text` and the common arguments using `--profile-config`.
+
 The default artifact is `out/qwen3_8_27b_nvfp4.ninfer`, with FP8 KV. GPU campaigns run serially.
 
 ```bash
@@ -141,7 +157,10 @@ port and logs the server actually uses. Host capacity is the prefix cache's slab
 one byte budget for KV blocks and snapshots; when comparing a baseline with separate pools, match its
 actual aggregate backing. `--device-snapshot-slots` is extra state capacity beyond active lanes.
 
-Before loading servers, the controller stages the selected immutable artifact once under
+Nano campaigns and Windows runs load the selected artifact in place to avoid
+a second copy of the weights in RAM. The manifest records `kind: direct`.
+Server startup and file cache warmup are outside the HTTP request timer.
+On other runs, before loading servers, the controller stages the selected immutable artifact once under
 `/dev/shm/infernix-artifacts/<name>-<source identity>/<artifact file name>`. It reuses that copy while
 the source identity is unchanged; insufficient tmpfs space is an explicit error. The artifact keeps its
 file name, and the controller symlinks its `<artifact>.ngram` volume and the `.infernix`/`.ninfer`

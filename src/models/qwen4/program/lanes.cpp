@@ -305,7 +305,7 @@ void ProgramImpl::release(std::uint32_t index) noexcept {
 }
 
 std::uint32_t ProgramImpl::kv_grow_pages() const noexcept {
-    if (!kv_vmm_ || !residency_ || !residency_->elastic() || residency_->frames() == 0 ||
+    if (!kv_elastic_ || !residency_ || !residency_->elastic() || residency_->frames() == 0 ||
         (residency_->stats().lent_frames != 0 && !leases_returnable())) {
         return 0;
     }

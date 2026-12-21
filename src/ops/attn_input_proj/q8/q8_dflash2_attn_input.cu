@@ -20,8 +20,8 @@ namespace infernix::ops::detail {
 namespace {
 
 // The DFlash2 drafters' Q/K/V parents: [6144, H] of 32 query and 8 K/V heads for H = 5120 (Qwen3.8-27B), 2560
-// (Qwen3.8-Flash-Next), 3072 (Qwen3.5-122B-A10B) or 2304 (Inkling 2 Mini), and [2560, 2048] of 16 query and 2 K/V
-// heads (Qwen4-35B-A3B).
+// (Qwen3.8-Flash-Next), 3072 (Qwen3.5-122B-A10B) or 2304 (Inkling 2 Mini), [5120, 3072] of 24 query and 8 K/V heads
+// (Mistral 5 Nano), and [2560, 2048] of 16 query and 2 K/V heads (Qwen4-35B-A3B).
 constexpr std::int32_t kLastSmallTokens = 48;
 template <int Query, int Kv>
 using Output = LinearBf16SegmentedOutput<Query, Kv, Kv>;
@@ -78,7 +78,7 @@ void small_t(const Tensor& x, const Weight& weight, Tensor& q, Tensor& k, Tensor
         SmallLaunchers<Hidden, Query, Kv>::tile[(x.ne[1] - 17) / 8](x, weight, q, k, v, stream);
 }
 
-// The call's Q/K/V split by its query rows: 4096 (32 heads, 8 K/V) or 2048 (16 heads, 2 K/V).
+// The call's Q/K/V split by its query rows: 4096 (32 heads, 8 K/V), 3072 (24, 8) or 2048 (16, 2).
 template <class Schedule>
 void launch_mma(const Tensor& x, const Weight& weight, Tensor& q, Tensor& k, Tensor& v,
                 cudaStream_t stream) {
@@ -90,6 +90,8 @@ void launch_mma(const Tensor& x, const Weight& weight, Tensor& q, Tensor& k, Ten
     };
     if (q.ne[0] == 2048) {
         run.template operator()<2048, 256>();
+    } else if (q.ne[0] == 3072) {
+        run.template operator()<3072, 1024>();
     } else {
         run.template operator()<4096, 1024>();
     }
@@ -108,6 +110,7 @@ void q8_dflash2_attn_input_small_t_launch(const Tensor& x, const Weight& weight,
     case 2560:
         return small_t<2560>(x, weight, q, k, v, stream);
     case 3072:
+        if (q.ne[0] == 3072) { return small_t<3072, 3072, 1024>(x, weight, q, k, v, stream); }
         return small_t<3072>(x, weight, q, k, v, stream);
     case 2304:
         return small_t<2304>(x, weight, q, k, v, stream);

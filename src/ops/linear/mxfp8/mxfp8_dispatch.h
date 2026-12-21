@@ -12,6 +12,8 @@
 
 namespace infernix::ops::detail {
 
+[[nodiscard]] bool mxfp8_column_invariant_route(std::int32_t n, std::int32_t k) noexcept;
+
 // MXFP8 (fp8_e4m3fn_g32_e8m0) projections run on registered shapes only. The exact route (16-bit
 // activations) needs no workspace; the query covers the f16-accumulate-prefill and block32 pair routes'
 // scratch wherever the interval reaches their admissions (the query takes no route flags).

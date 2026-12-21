@@ -7,6 +7,7 @@
 #include "artifact/reader.h"
 #include "product/kv_window_options.h"
 #include "product/logits_options.h"
+#include "product/weights_options.h"
 #include "product/loop_options.h"
 #include "product/rope_yarn_options.h"
 #include "infernix/engine.h"
@@ -70,6 +71,7 @@ struct Options {
     std::optional<std::uint32_t> prefill_chunk;
     int device                          = 0;
     infernix::KvCacheStorage kv           = infernix::KvCacheStorage::Fp8E4M3Row256;
+    bool kv_explicit = false;
     std::optional<infernix::KvCacheStorage> kv_window; // EngineOptions::kv_window_cache (empty: auto)
     infernix::LogitsDtype logits_dtype    = infernix::LogitsDtype::FP32;
     bool quick                          = false;
@@ -81,6 +83,8 @@ struct Options {
     bool expert_a16_activations         = false;
     bool a8_activations                 = false; // EngineOptions::a8_activations
     bool q8_weights                     = false; // EngineOptions::q8_weights
+    infernix::Mistral5Weights weights    = infernix::Mistral5Weights::Automatic;
+    std::optional<infernix::Mistral5ReferenceExperts> reference_experts;
     bool fast_paths                     = true;
     std::vector<infernix::FastPath> fast_path_candidates;
     std::vector<infernix::FastPath> fast_path_exclusions;
@@ -94,9 +98,10 @@ std::string usage_text() {
            "       [--context N] [--stride N] [--device N]\n"
            "       [--prefill-chunk N] (tokens per scoring prefill pass, a multiple of 128; default\n"
            "        the Engine's: 16384 with offloaded experts, 4096 on Inkling 2 and on Qwen4-35B-A3B\n"
-           "        with resident experts, 1024 otherwise)\n"
+           "        with resident experts, up to 128 on Mistral 5 and 1024 otherwise)\n"
            "       [--rope-yarn-factor F] (startup-fixed, finite [1,4], default 1; ceiling only)\n"
-           "       [--kv-dtype bf16|bf16p|int8|fp8|nvfp4|k8v4|vq2|k4v2] (default fp8)\n"
+           "       [--kv-dtype bf16|bf16p|int8|fp8|fp8-blocked|nvfp4|k8v4|vq2|k4v2] (default fp8,\n"
+           "        fp8-blocked for the Mistral 5 design reference)\n"
            "       [--kv-window-dtype auto|bf16|bf16p|int8] (Inkling 2's sliding windows; default auto:\n"
            "        bf16 under --kv-dtype bf16, bf16p under bf16p, int8 under every other)\n"
            "       [--logits-dtype fp32|bf16] (the head's logits scoring reads; default fp32, bf16\n"
@@ -107,14 +112,14 @@ std::string usage_text() {
            "        (Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next: a loop adapter applied at runtime, with\n"
            "        LoopCD-Hidden of weight X on its last pass; D scores at a shallower depth than the N passes\n"
            "        allocated, Qwen3.8-27B only; docs/looped-qwen.md)\n"
-           "       [--lora PATH] (Qwen3.5 dense, Qwen4-35B-A3B, Inkling 2: a LoRA adapter applied at runtime, a Hugging Face PEFT\n"
+           "       [--lora PATH] (Qwen3.5 dense, Qwen4-35B-A3B, Inkling 2, Mistral 5 Nano. A Hugging Face PEFT\n"
            "        adapter directory or its adapter_model.safetensors with adapter_config.json beside it)\n"
-           "       [--ablate FILE] (an ablation sidecar applied at runtime, every model: its\n"
+           "       [--ablate FILE] (an ablation sidecar applied at runtime, except on Mistral 5: its\n"
            "        .safetensors file)\n"
-           "       [--lossless] (Qwen3.5/3.6/3.8, Qwen3.8-Flash-Next, Inkling 2 and Muse Glimmer 1.5: the quality\n"
+           "       [--lossless] (Qwen3.5/3.6/3.8, Qwen3.8-Flash-Next, Mistral 5, Inkling 2 and Muse Glimmer 1.5: the quality\n"
            "        reference's route, every operation of the model correctly rounded; no fast path,\n"
-           "        one pass per window: give --prefill-chunk the context (Inkling 2 always scores a\n"
-           "        window in one pass); logits as --logits-dtype)\n"
+           "        use --prefill-chunk equal to the context for Qwen. Inkling 2 always scores a\n"
+           "        window in one pass. Mistral 5 allows split text windows with BF16 KV)\n"
            "       [--reference] (the design reference: --lossless with the configuration's declared\n"
            "        steps applied exactly, the activation quantization its artifact permits and\n"
            "        the --kv-dtype's codec; implies --lossless)\n"
@@ -126,6 +131,9 @@ std::string usage_text() {
            "        Qwen4-35B-A3B's NVFP4 prompt experts, three A4 terms by default)\n"
            "       [--a8-activations] (8-bit activations where infernix-serve's option takes them;\n"
            "        not on the reproducible or lossless route)\n"
+           "       [--weights dense8|mixed8|exact] (Mistral 5 uses dense8 when omitted, mixed8 for --reference and\n"
+           "        --a8-activations, exact for --lossless)\n"
+           "       [--reference-experts mxfp8|bf16] (Mistral 5 --reference, default mxfp8)\n"
            "       [--q8-weights] (8-bit weights where infernix-serve's option takes them: Inkling 2;\n"
            "        not on the reproducible or lossless route)\n"
            "       [--reproducible] (score the reproducible route; by default the qualified fast\n"
@@ -142,7 +150,7 @@ std::string usage_text() {
            "        evaluator that writes a --kl-reference of the same windows)\n"
            "       [--kl-reference <file>] (KL divergence from a --save-top-tokens run of the\n"
            "        same corpus, context and stride, by context length)\n"
-           "       [--expert-stripe <file>] (offloaded experts, Qwen3.8-Flash-Next and Qwen3.5-122B:\n"
+           "       [--expert-stripe <file>] (offloaded Qwen and Mistral 5 experts:\n"
            "        the expert record tails on a second drive, read beside the artifact by the SSD\n"
            "        expert tier)\n"
            "       [--log-level trace|debug|info|warning|error|critical|off]\n";
@@ -210,6 +218,10 @@ Options parse_options(int argc, char** argv) {
             out.a8_activations = true;
         } else if (option == "--q8-weights") {
             out.q8_weights = true;
+        } else if (option == "--weights") {
+            out.weights = infernix::product::parse_mistral5_weights(value("--weights"));
+        } else if (option == "--reference-experts") {
+            out.reference_experts = infernix::product::parse_mistral5_reference_experts(value("--reference-experts"));
         } else if (option == "--ngram-volume") {
             out.ngram_volume = std::filesystem::path(value("--ngram-volume"));
         } else if (option == "--lora") {
@@ -239,12 +251,15 @@ Options parse_options(int argc, char** argv) {
             out.fast_path_exclusions.push_back(*path);
         } else if (option == "--kv-dtype") {
             const std::string_view dtype = value("--kv-dtype");
+            out.kv_explicit = true;
             if (dtype == "bf16") {
                 out.kv = infernix::KvCacheStorage::BFloat16;
             } else if (dtype == "int8") {
                 out.kv = infernix::KvCacheStorage::Int8Group64;
             } else if (dtype == "fp8") {
                 out.kv = infernix::KvCacheStorage::Fp8E4M3Row256;
+            } else if (dtype == "fp8-blocked") {
+                out.kv = infernix::KvCacheStorage::Fp8Blocked;
             } else if (dtype == "nvfp4") {
                 out.kv = infernix::KvCacheStorage::Nvfp4Group16;
             } else if (dtype == "k8v4") {
@@ -256,7 +271,7 @@ Options parse_options(int argc, char** argv) {
             } else if (dtype == "bf16p") {
                 out.kv = infernix::KvCacheStorage::Bf16Packed;
             } else {
-                usage_error("--kv-dtype must be bf16, bf16p, int8, fp8, nvfp4, k8v4, vq2, or k4v2");
+                usage_error("--kv-dtype must be bf16, bf16p, int8, fp8, fp8-blocked, nvfp4, k8v4, vq2, or k4v2");
             }
         } else if (option == "--kv-window-dtype") {
             try {
@@ -300,6 +315,8 @@ std::string kv_name(infernix::KvCacheStorage value) {
         return "int8-g64";
     case infernix::KvCacheStorage::Fp8E4M3Row256:
         return "fp8-e4m3-r256";
+    case infernix::KvCacheStorage::Fp8Blocked:
+        return "fp8-blocked";
     case infernix::KvCacheStorage::Nvfp4Group16:
         return "nvfp4";
     case infernix::KvCacheStorage::Fp8KeyNvfp4Value:
@@ -419,7 +436,7 @@ struct EvaluationStream {
     std::vector<WindowPlan> windows;
 };
 
-int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
+int run(Options options, const std::shared_ptr<spdlog::logger>& logger,
         infernix::product::StartupLogRenderer& startup_log,
         const std::shared_ptr<infernix::product::TerminalProgress>& progress) {
     const Clock::time_point total_started = Clock::now();
@@ -472,6 +489,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.rope_yarn_factor  = options.rope_yarn_factor;
     if (options.prefill_chunk) { engine_options.prefill_chunk = *options.prefill_chunk; }
     engine_options.kv_cache         = options.kv;
+    engine_options.kv_cache_auto = options.reference && !options.kv_explicit;
     engine_options.kv_window_cache  = options.kv_window;
     engine_options.logits_dtype     = options.logits_dtype;
     engine_options.original_int8_prefill_kernel = options.original_int8_prefill_kernel;
@@ -482,6 +500,8 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.expert_a16_activations        = options.expert_a16_activations;
     engine_options.a8_activations                = options.a8_activations;
     engine_options.q8_weights                    = options.q8_weights;
+    engine_options.mistral5_weights              = options.weights;
+    engine_options.mistral5_reference_experts    = options.reference_experts;
     // The lossless route runs no fast path.
     engine_options.fast_paths           = options.fast_paths && !options.lossless;
     engine_options.fast_path_candidates = options.fast_path_candidates;
@@ -491,6 +511,7 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
     engine_options.startup_observer = startup_log.observer();
     engine_options.diagnostic_observer = infernix::product::engine_diagnostic_observer(logger);
     infernix::Engine engine(std::move(engine_options));
+    options.kv = engine.options().kv_cache;
     const infernix::LoadSummary load = engine.load_summary();
     startup_log.engine_ready(load);
 
@@ -799,6 +820,10 @@ int run(const Options& options, const std::shared_ptr<spdlog::logger>& logger,
            load.ablate_sidecar.empty() ? nlohmann::json(nullptr) : nlohmann::json(load.ablate_sidecar)},
           {"q8_weights", engine.options().q8_weights}, // resolved: --a8-activations implies it (Inkling 2)
           {"q8_weights_requested", options.q8_weights},
+          {"weights", load.weights_converted_at_load ? load.weights_converted_at_load->weight_set : "exact"},
+          {"reference_experts", options.reference && load.weights_converted_at_load
+              ? json(options.reference_experts == infernix::Mistral5ReferenceExperts::Bf16 ? "bf16" : "mxfp8")
+              : json(nullptr)},
           // The loop evaluation settings (they change the score): the Engine's resolved values.
           {"loop_passes", engine.options().loop_passes},
           {"loop_default_passes", engine.options().loop_default_passes},

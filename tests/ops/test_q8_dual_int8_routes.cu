@@ -1,7 +1,7 @@
 // The q8-dual-int8 route on the Qwen3.6-35B-A3B's Q8 mixer projections (RX-693), through the public Ops:
 //   linear_add  [2048, 4096]  (the GDN and attention output projections: residual += W x),
 //   attn_input_proj [9216, 2048]  (q 4096, k 512, gate 4096, v 512),
-//   gdn_input_proj  [12288, 2048] (qkv 8192, z 4096),
+//   gdn_input_proj  [12288, 2048] (qkv 8192, z 4096) and Mistral 5's [18432, 3072] (qkv 16896, z 1536),
 // at widths 1-16 and prompt widths, against an FP64 oracle over independently decoded weights.
 //
 // Criteria, fixed before the first run:
@@ -332,13 +332,13 @@ void case_attention(const Matrix& m, int t, std::uint32_t seed) {
           tag + ": workspace bytes");
 }
 
-// ---- gdn_input_proj [12288, 2048] ---------------------------------------------------------------------------------
-void case_gdn(const Matrix& m, int t, std::uint32_t seed) {
-    const std::string tag = "gdn_input_proj [12288,2048] T=" + std::to_string(t);
+// ---- gdn_input_proj [12288, 2048] and [18432, 3072] ---------------------------------------------------------------
+void case_gdn(const Matrix& m, int kQkv, int t, std::uint32_t seed) {
+    const std::string tag = "gdn_input_proj [" + std::to_string(m.n) + "," + std::to_string(m.k) + "] T=" + std::to_string(t);
     const auto x          = random_bf16(static_cast<std::size_t>(t) * m.k, seed, 1.0f);
     Device dx(x.size() * 2);
     upload(dx, x);
-    constexpr int kQkv = 8192, kZ = 4096;
+    const int kZ = m.n - kQkv;
     Device dqkv(static_cast<std::size_t>(kQkv) * t * 2), dz(static_cast<std::size_t>(kZ) * t * 2);
     struct Out {
         std::vector<__nv_bfloat16> qkv, z;
@@ -362,7 +362,7 @@ void case_gdn(const Matrix& m, int t, std::uint32_t seed) {
                           : __bfloat162float(dual.z[static_cast<std::size_t>(token) * kZ + row - kQkv]);
     };
     for (const int token : sample_tokens(t)) {
-        for (const int row : sample_rows(m.n, {8191, 8192, 8193})) {
+        for (const int row : sample_rows(m.n, {kQkv - 1, kQkv, kQkv + 1})) {
             double value = 0.0, bound = 0.0;
             m.reference(row, x.data() + static_cast<std::size_t>(token) * m.k, value, bound);
             check_output(at(row, token), value, bound, tag + " row " + std::to_string(row) + " token " + std::to_string(token));
@@ -373,11 +373,20 @@ void case_gdn(const Matrix& m, int t, std::uint32_t seed) {
         check(same_bits(sub.qkv, dual.qkv, 37 * static_cast<std::size_t>(kQkv), 0, 5 * static_cast<std::size_t>(kQkv)) &&
                   same_bits(sub.z, dual.z, 37 * static_cast<std::size_t>(kZ), 0, 5 * static_cast<std::size_t>(kZ)),
               tag + ": a 37-column sub-call differs from the same columns of the full call");
+        // A request resumed from the prefix cache computes one prompt column alone.
+        const Out one = run(LinearPolicy::A16Only, LinearRoutes::Q8DualInt8, 1, t - 1);
+        check(same_bits(one.qkv, dual.qkv, kQkv, 0, (t - 1) * static_cast<std::size_t>(kQkv)) &&
+                  same_bits(one.z, dual.z, kZ, 0, (t - 1) * static_cast<std::size_t>(kZ)),
+              tag + ": the last column alone differs from the full call");
     }
     const Out ie = run(LinearPolicy::A16ColumnInvariant, LinearRoutes::Exact, t, 0);
     const Out id = run(LinearPolicy::A16ColumnInvariant, LinearRoutes::Q8DualInt8, t, 0);
     check(same_bits(ie.qkv, id.qkv, ie.qkv.size()) && same_bits(ie.z, id.z, ie.z.size()),
           tag + ": a column-invariant policy took the dual route");
+    check(gdn_input_proj_workspace_capacity_bytes(QType::Q8_G32_FP16, m.n, m.k, LinearPolicy::A16Only, 1, t,
+                                                  LinearRoutes::Q8DualInt8) > 0 &&
+              gdn_input_proj_workspace_capacity_bytes(QType::Q8_G32_FP16, m.n, m.k, LinearPolicy::A16Only, 1, t) == 0,
+          tag + ": workspace bytes");
 }
 
 } // namespace
@@ -386,12 +395,14 @@ INFERNIX_OP_TEST(q8_dual_int8_routes) {
     const Matrix out_proj(2048, 4096, 20261216);
     const Matrix attention(9216, 2048, 20261217);
     const Matrix gdn(12288, 2048, 20261218);
+    const Matrix gdp(18432, 3072, 20261220);
     std::uint32_t seed = 7001;
     // Verification and drafting widths (1-16), a partial token tile, a prompt chunk and a wide call.
     for (const int t : {1, 2, 5, 8, 16, 37, 300, 2048}) {
         case_linear_add(out_proj, t, seed++);
         case_attention(attention, t, seed++);
-        case_gdn(gdn, t, seed++);
+        case_gdn(gdn, 8192, t, seed++);
+        case_gdn(gdp, 16896, t, seed++);
     }
     if (failures == 0) { std::printf("PASS q8-dual-int8 routes (linear_add, attn_input_proj, gdn_input_proj)\n"); }
     return failures == 0 ? 0 : 1;

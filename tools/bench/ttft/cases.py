@@ -123,6 +123,17 @@ def _responses_shape(
     )
 
 
+def _nano_repeats(shape: str) -> CaseFunction:
+    def run(context: CaseContext, corpus: Corpus) -> None:
+        facts = corpus.shape(shape)
+        for role in ("cold", "warm-1", "warm-2"):
+            request = chat_request(context.model, corpus.shape_messages(shape),
+                                   facts["max_output_tokens"], reasoning_effort="low")
+            context.require_success(context.start(role, request))
+
+    return run
+
+
 def _cold_shape(shape: str) -> CaseFunction:
     def run(context: CaseContext, corpus: Corpus) -> None:
         context.require_success(_chat_shape(context, corpus, shape, "request"))
@@ -1795,6 +1806,10 @@ _DEFINITIONS = (
         _shared_state_hot_prefix,
     ),
     _definition("cold-short", "openai_chat", "text-cold-8k", "workload", ("short-32",), "Short cold TTFT baseline.", _cold_shape("short-32")),
+    _definition("nano-short", "openai_chat", "nano-text", "workload", ("short-32",),
+                "Mistral 5 short prompt, first request then two identical warm requests.", _nano_repeats("short-32")),
+    _definition("nano-long", "openai_chat", "nano-text", "workload", ("long-8k-32",),
+                "Mistral 5 long prompt, first request then two identical warm requests.", _nano_repeats("long-8k-32")),
     _definition("cold-long-8k", "openai_chat", "text-cold-8k", "workload", ("long-8k-32",), "8K cold prefill baseline.", _cold_shape("long-8k-32")),
     _definition("cold-long-64k", "openai_chat", "text-cold-64k", "workload", ("long-64k-32",), "64K legal long-context input.", _cold_shape("long-64k-32")),
     _definition("cold-long-256k", "openai_chat", "text-cold-256k", "workload", ("long-256k-32",), "Hardware-resident extreme context under the standard FP8 KV profile.", _cold_shape("long-256k-32")),

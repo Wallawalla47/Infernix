@@ -689,9 +689,17 @@ int run_q8_companion() {
 }
 
 // Qwen3.8-27B's drafter (H 5120), Qwen3.8-Flash-Next's (H 2560), Qwen3.5-122B-A10B's (H 3072) and Inkling 2 Mini's
-// (H 2304), of 32 query and 8 K/V heads; Qwen4-35B-A3B's (H 2048), of 16 and 2.
-int run_q8_dflash2() {
+// (H 2304), of 32 query and 8 K/V heads; Mistral 5 Nano's (H 3072), of 24 and 8; Qwen4-35B-A3B's (H 2048), of 16 and 2.
+int run_q8_nano() {
+    DevicePackedWeight parent(quantized_weight::make_patterned_weight(QType::Q8_G32_FP16, 5120, 3072, 319U));
     int failures = 0;
+    for (int tokens : {1, 2, 4, 5, 8, 12, 15, 16, 17, 32, 48, 49, 63, 64, 96, 97, 128, 129, 193})
+        failures += run_q8_qkv_case(parent, 3072, "DFlash2 H=3072 24/8", tokens, tokens == 16 || tokens == 128, 31, 3072, 1024);
+    return failures;
+}
+
+int run_q8_dflash2() {
+    int failures = run_q8_nano();
     {
         DevicePackedWeight parent(quantized_weight::make_patterned_weight(QType::Q8_G32_FP16, 2560, 2048, 317U));
         const char* label = "DFlash2 H=2048 16/2";
@@ -758,8 +766,9 @@ int run_weight_inputs() {
 INFERNIX_OP_TEST(attn_input_proj) {
     const bool dflash2_only = argc == 2 && std::string(argv[1]) == "--dflash2-only";
     const bool inputs_only  = argc == 2 && std::string(argv[1]) == "--weight-inputs-only";
-    if (argc != 1 && !dflash2_only && !inputs_only) {
-        std::cerr << "usage: infernix_attn_input_proj_test [--dflash2-only|--weight-inputs-only]\n";
+    const bool nano_only     = argc == 2 && std::string(argv[1]) == "--mistral5";
+    if (argc != 1 && !dflash2_only && !inputs_only && !nano_only) {
+        std::cerr << "usage: infernix_attn_input_proj_test [--dflash2-only|--weight-inputs-only|--mistral5]\n";
         return 2;
     }
     if (cuda_unavailable()) {
@@ -769,6 +778,11 @@ INFERNIX_OP_TEST(attn_input_proj) {
 
     int failures = 0;
     if (inputs_only) { return run_weight_inputs() == 0 ? 0 : 1; }
+    if (nano_only) {
+        failures = run_q8_nano();
+        std::cout << "attn_input_proj --mistral5: " << (failures == 0 ? "PASS" : "FAIL") << '\n';
+        return failures == 0 ? 0 : 1;
+    }
     try {
         if (!dflash2_only) {
             failures += run_q4_q5();

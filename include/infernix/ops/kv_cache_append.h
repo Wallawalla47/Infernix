@@ -22,7 +22,7 @@ struct KVCacheAppendPrefixExecutionEnvelope {
 /**
  * Append every K/V row to single-sequence paged growing-cache storage.
  *
- * k/v are contiguous BF16 [256,4|2,T] and positions is contiguous sequential device I32 [T].
+ * k/v are contiguous BF16 [256,4|2|1,T] and positions is contiguous sequential device I32 [T].
  * BF16 cache mode copies K bit-for-bit and stores V as FP16_RNE(BF16 input). INT8-G64 cache rows
  * use one scale for each contiguous 64-value group. For codec input values x, the persistent
  * INT8 group encoding is
@@ -92,15 +92,21 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
 /**
  * Append whole columns of B sequences to full-head (D=256) paged storage.
  *
- * k/v are contiguous BF16 [256,Hkv,T,B] with Hkv 2 or 4, positions is contiguous device I32 [T,B]
+ * k/v are contiguous BF16 [256,Hkv,T,B] with Hkv 1, 2 or 4, positions is contiguous device I32 [T,B]
  * and table_rows contiguous device I32 [B]. Column (t,b) is stored at logical position
  * positions[t,b] through table row table_rows[b] with kv_cache_append's storage conversions, every
  * storage included. With a vector-quantized storage's exact window, each sequence's window slots
  * (row cache.window.slots[b]) are written as kv_cache_append writes them. Every row is chosen on the
  * device, so a captured call serves any assignment of sequences to rows.
+ *
+ * During BF16 packed verification the caller can supply a disjoint contiguous device I32
+ * [T,B] column_failures instead of cache.unpackable. Clear it before the first layer.
+ * Any head at (t,b) with an unpackable K or V sets column_failures[t,b] to 1. Successful
+ * rows leave it unchanged, so the caller can check just the reached columns across layers.
  */
 void kv_cache_append_batch(const Tensor& k, const Tensor& v, const Tensor& positions,
-                           const Tensor& table_rows, PagedKVBatchLayerView cache, cudaStream_t stream);
+                           const Tensor& table_rows, PagedKVBatchLayerView cache, cudaStream_t stream,
+                           const Tensor& column_failures = {});
 
 /**
  * Append device-selected BF16 prefixes to batched paged growing-cache storage.

@@ -852,14 +852,21 @@ int main() {
                               "--expert-a4-activations takes the 8-bit dense and mixer prompt routes on Dense8 alone");
         }
         {
-            // The screen kernels are built at 2,560 and 2,048: a screened-lm-head candidate applies at those widths only.
+            // Check kernel applicability on synthetic widths too. Nano added a 3072-wide
+            // screen to the shared Op. This check does not qualify a new Qwen4 model.
             infernix::EngineOptions screened = int8;
             screened.fast_path_candidates    = {FastPath::ScreenedLmHead};
+            q::Config shared_width           = nvfp4_dense8;
+            shared_width.text.hidden_size    = 3072;
             q::Config other_width            = nvfp4_dense8;
-            other_width.text.hidden_size     = 3072;
+            other_width.text.hidden_size     = 4096;
             failures += check(refusal(qwen4_35b, screened).empty() && refusal(nvfp4_dense8, screened).empty() &&
+                                  refusal(shared_width, screened).empty() &&
                                   refusal(other_width, screened).find("does not apply") != std::string::npos,
                               "screened-lm-head applies at the screen kernels' head widths only");
+            screened.fast_path_candidates = {FastPath::Bf16PromptMma};
+            failures += check(refusal(shared_width, screened).find("does not apply") != std::string::npos,
+                              "a shared screen width cannot enable Nano prompt projections on Qwen4");
         }
         // Its NVFP4 experts have no qualified W4A8 route (Flash-Next's 2,560-wide experts only); --a8-activations takes
         // the Dense8 35B's wide Q8 dense projections in prefill (one int8 limb, ahead of q8-dual-int8's two) and, on

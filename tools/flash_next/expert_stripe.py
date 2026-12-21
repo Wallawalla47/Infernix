@@ -1,4 +1,4 @@
-"""Write or verify a Qwen3.8-Flash-Next expert stripe: the tail of every routed expert record, for
+"""Write or verify an expert stripe for Qwen or Mistral 5, with each routed expert record's tail on
 a second drive.
 
     python -m tools.flash_next.expert_stripe ARTIFACT D:/stripes/MODEL.stripe [--tail-fraction 0.5]
@@ -29,11 +29,13 @@ from tools.artifact.layouts import (
     EXPERT_RECORD_ALIGNMENT,
     FP8_EXPERT_B128_V1,
     GGML_EXPERT_DOWN_FORMATS,
+    MXFP4_EXPERT_RG16_V1,
     NVFP4_EXPERT_RG16_V1,
     align_up,
     expert_bank_geometry,
     fp8_expert_geometry,
     ggml_expert_geometry,
+    mxfp4_expert_geometry,
 )
 from tools.artifact.reader import Artifact
 from tools.artifact.schema import ArtifactError, TensorObject
@@ -61,6 +63,8 @@ class Bank:
 
 
 def record_stride(obj: TensorObject) -> int:
+    if obj.layout == MXFP4_EXPERT_RG16_V1.name:
+        return mxfp4_expert_geometry(obj.format, obj.shape).record_stride
     if obj.layout == NVFP4_EXPERT_RG16_V1.name:
         return expert_bank_geometry(obj.format, obj.shape).record_stride
     if obj.layout == FP8_EXPERT_B128_V1.name:
@@ -76,18 +80,34 @@ def plan(artifact: Artifact, tail_fraction: float) -> list[Bank]:
         raise ArtifactError("the tail fraction must lie strictly between 0 and 1")
     # Each layer's bank is the object its parameter binds (object ids are the writer's own names).
     objects = {obj.id: obj for obj in artifact.directory.objects}
+    config = artifact.directory.components.get("text", {}).get("config", {})
+    nano = config.get("model_type") == "mistral_large5"
+    pattern = BANK_ID
+    if nano:
+        # Only E blocks contribute to the tier. The stripe's layer
+        # index is the MoE ordinal, independent of the mixer index.
+        params = config.get("params")
+        hybrid = params.get("hybrid_layer_pattern") if isinstance(params, dict) else None
+        if not isinstance(hybrid, str) or not re.fullmatch(r"(?:[M*][-E]?)+", hybrid):
+            raise ArtifactError("invalid Mistral 5 hybrid_layer_pattern")
+        expected = [i for i, block in enumerate(re.findall(r"[M*][-E]?", hybrid)) if block.endswith("E")]
+        pattern = re.compile(r"text/blocks/(\d+)/moe/experts")
     found: dict[int, TensorObject] = {}
     for name, binding in artifact.directory.bindings.items():
-        match = BANK_ID.fullmatch(name)
+        match = pattern.fullmatch(name)
         obj = objects.get(binding.get("object")) if match and isinstance(binding, dict) else None
         if isinstance(obj, TensorObject):
             found[int(match.group(1))] = obj
-    if not found or sorted(found) != list(range(len(found))):
+    if nano:
+        if (not found or sorted(found) != expected or
+                any(obj.layout != MXFP4_EXPERT_RG16_V1.name for obj in found.values())):
+            raise ArtifactError("Mistral 5 routed banks do not match the hybrid layer pattern")
+    elif not found or sorted(found) != list(range(len(found))):
         raise ArtifactError("the artifact has no routed expert banks text/layers/0..L-1/moe/experts")
     header = align_up(FIXED.size + LAYER.size * len(found), ALIGN)
     banks: list[Bank] = []
     offset = header
-    for layer in range(len(found)):
+    for layer in sorted(found):
         obj = found[layer]
         stride = record_stride(obj)
         head = (int(stride * (1.0 - tail_fraction)) // ALIGN) * ALIGN

@@ -1093,6 +1093,8 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     case FastPath::ExpertFp8Pair: return configuration.fp8_experts && configuration.hidden == kQwen4MoeHidden;
     case FastPath::PromptA4Residual: return false; // Muse Glimmer 1.5's
     case FastPath::Q8DualInt8Input: return false; // Qwen3.6-35B-A3B only (the Qwen3.5 family's input projections)
+    case FastPath::Bf16PromptMma:
+    case FastPath::Mxfp4Bf16Prompt: return false; // Mistral 5 only
     // Qwen3.5's dense causal attention only (Flash-Next attends through QSA).
     case FastPath::Bf16PromptSplit: return false;
     // Every Flash-Next artifact's BF16 router (512 experts plus the shared expert's score).
@@ -1102,7 +1104,7 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // (--screen-heads) or with a head other than BF16 or row-split q8_g32_fp16 (every non-GGUF recipe
     // stores one of those); qualified, it runs where the loader bound the screen (select_fast_paths).
     case FastPath::ScreenedLmHead:
-        // The head widths the screen kernels are built for (ops::screened_head_width: 2,560 and 2,048).
+        // Applicability follows the shared screen kernels. Qualification is model-specific.
         return options.purpose == EnginePurpose::Generation && configuration.dense != DenseKernels::Ggml &&
                ops::screened_head_width(static_cast<std::int32_t>(configuration.hidden));
     // Every Flash-Next artifact's 36 GDN layers.

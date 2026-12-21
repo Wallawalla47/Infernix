@@ -99,7 +99,8 @@ enum class FastPath : std::uint8_t {
     // (ops::speculative_sample_sparse_drafts), and its rounds verify every draft (no --spec-min-p
     // cut). The output distribution stays the sampler's; a seeded sampled request's text changes,
     // greedy requests are unchanged. Without it the drafts are the head's argmax (one-hot proposals).
-    // Qualified on Flash-Next only; on Qwen3.5 it runs as a --fast-path candidate.
+    // Qualified on Flash-Next only. A candidate on Qwen3.5 and Mistral 5 (without a
+    // draft confidence cut, including full-vocabulary target sampling on Nano).
     SampledMtpDrafts,
     // Chunked Gated DeltaNet calls (prefill and other calls of 16 or more tokens) store the
     // normalized Q/K in FP16 and run the state products with FP16 operands, accumulating each pair
@@ -314,7 +315,8 @@ enum class FastPath : std::uint8_t {
     // power-of-two scale: exact for every value within 2^8 of its group's largest) and each 32-value group's exact
     // integer sum times its weight scale added to an FP32 chain, instead of BF16 MMA over weights rounded to BF16.
     // Every prefill call of an admitted problem takes it whatever its width (a token's bits do not depend on the
-    // call); decode and verification keep the exact route.
+    // call); decode and verification keep the exact route. Mistral 5 Nano: the Q8 sparse attention and FFN matrices
+    // of 2,048 or more inputs and 1,024 or more outputs, in prompts and scoring.
     Q8DualInt8,
     // Qwen4-35B-A3B FP8 (block-FP8 routed experts): in prompt calls an expert's job of more than eight columns runs on
     // FP8 tensor cores (block-scaled E4M3 x E4M3 MMA, FP32 sums per 128-value weight scale tile) with each activation
@@ -327,6 +329,14 @@ enum class FastPath : std::uint8_t {
     // q8-dual-int8's int8 tensor cores as Q8DualInt8 takes the output projections ([2048,4096]); the same arithmetic,
     // its own switch so the two arms measure apart. Prompt calls only; the prefix-cache signature names it.
     Q8DualInt8Input,
+    // Nano served weights. Prompt and scoring calls of every width run the GDP and latent BF16 projections on tensor
+    // cores, in one reduction order, so chunk boundaries do not change a prompt's result. Decode, verification and
+    // replayed output tokens keep their own order.
+    Bf16PromptMma,
+    // Nano. Prompt and scoring calls run the routed MXFP4 experts on BF16 tensor cores: exact weights and BF16 x and h
+    // with one FP32 sum over K, instead of exact integer sums of 16-bit fixed-point inputs. A column's result depends on
+    // neither the call's width nor its other columns. Decode, verification and replayed output tokens stay exact.
+    Mxfp4Bf16Prompt,
     // Muse Glimmer 1.5: the prompt calls' W4A16 attention projections take each column's activations as two NVFP4 terms
     // under the column's own power-of-two scale, on the FP4 Tensor Cores (ops::LinearPolicy::AllowA4Residual), at every
     // width. Decoding, verification and the replay of generated tokens keep 16 bits, so a token's bits depend on whether it
@@ -334,7 +344,7 @@ enum class FastPath : std::uint8_t {
     PromptA4Residual,
 };
 
-inline constexpr std::array<FastPath, 49> kFastPaths{
+inline constexpr std::array<FastPath, 51> kFastPaths{
     FastPath::PromptPv8,           FastPath::DecodeSplit64,
     FastPath::Q8SlicedK,           FastPath::GdnConvFused,
     FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
@@ -361,7 +371,8 @@ inline constexpr std::array<FastPath, 49> kFastPaths{
     FastPath::GdnTreeClosedForm,   FastPath::GumbelSampling,
     FastPath::PrefillGroups,       FastPath::PromptPv16,
     FastPath::PromptInt8Scores,    FastPath::Q8DualInt8,
-    FastPath::Q8DualInt8Input,     FastPath::PromptA4Residual};
+    FastPath::Q8DualInt8Input,     FastPath::Bf16PromptMma,
+    FastPath::Mxfp4Bf16Prompt,     FastPath::PromptA4Residual};
 
 [[nodiscard]] constexpr const char* fast_path_name(FastPath path) noexcept {
     switch (path) {
@@ -413,6 +424,8 @@ inline constexpr std::array<FastPath, 49> kFastPaths{
     case FastPath::Q8DualInt8: return "q8-dual-int8";
     case FastPath::ExpertFp8Pair: return "expert-fp8-pair";
     case FastPath::Q8DualInt8Input: return "q8-dual-int8-input";
+    case FastPath::Bf16PromptMma: return "bf16-prompt-mma";
+    case FastPath::Mxfp4Bf16Prompt: return "mxfp4-bf16-prompt";
     case FastPath::PromptA4Residual: return "prompt-a4-residual";
     }
     return "unknown";
@@ -430,6 +443,14 @@ enum class EnginePurpose : std::uint8_t {
     Generation,
     CausalScoring,
 };
+
+// Mistral 5 trunk weight representation. Exact refers to the stored
+// weights and does not select correctly rounded execution. Automatic
+// selects Exact for lossless and Served for ordinary and reference
+// execution. Default names the explicit MXFP8 + Q8 set.
+// Mistral 5's dense matrices: all large ones in Q8, the ones the checkpoint trained for 8 bits in Q8, or as stored.
+enum class Mistral5Weights : std::uint8_t { Dense8, Mixed8, Exact, Automatic };
+enum class Mistral5ReferenceExperts : std::uint8_t { Mxfp8, Bf16 };
 
 enum class KvCapacityMode : std::uint8_t {
     Explicit,
@@ -527,7 +548,10 @@ struct SpeculativeOptions {
     // ngram_draft_tokens); --ngram-draft-tokens auto sets it where a wide copy costs a batch's other
     // rows more than it saves. Qwen3.5 family only.
     std::uint32_t ngram_batch_draft_tokens = 0;
-    // --ngram-draft-tokens auto (Qwen3.8-27B / Qwen3.6-35B-A3B): startup sets ngram_draft_tokens
+    // --ngram-draft-tokens was given, 0 included. Without it --spec auto may choose a window (Mistral 5
+    // Nano: as auto does).
+    bool ngram_draft_tokens_set = false;
+    // --ngram-draft-tokens auto (Qwen3.8-27B / Qwen3.6-35B-A3B, Mistral 5 Nano): startup sets ngram_draft_tokens
     // and ngram_min_match to the configuration's measured copy window and minimum match for its
     // drafter, or 0 (no copies) where none was measured faster, including wherever speculation is
     // fixed (every round would verify the n-gram window). Engine::options() then reports false and
@@ -807,14 +831,14 @@ inline const char* expert_ram_layout_name(ExpertRamLayout layout) {
 // The layout without --expert-ram-layout, by model: Qwen3.8-Flash-Next exclusive (Full's decode speed with 4-6 GiB
 // less RAM, design §19.3.7, 2026-10-29), the Qwen3.5-122B-A10B full (exclusive's 3.9 GiB less RAM cost 1.0 % of its
 // decode after a 32K prompt and 0.4 % of prefill, 2026-10-30; its design §11.3).
-inline constexpr const char* kExpertRamLayoutDefaults = "exclusive for Qwen3.8-Flash-Next, full for the 122B";
+inline constexpr const char* kExpertRamLayoutDefaults = "exclusive for Qwen3.8-Flash-Next, full for the 122B and Mistral 5";
 
 struct EngineOptions {
     std::filesystem::path artifact_path;
     // A LoRA adapter applied at runtime (--lora): a Hugging Face PEFT adapter's directory, or its
     // adapter_model.safetensors with adapter_config.json beside it. Every projection it targets computes
-    // W x + s B (A x) exactly (include/infernix/ops/lora.h); the artifact is unchanged. Qwen3.5 dense models and
-    // Inkling 2.
+    // W x + s B (A x) under the route's rounding rules (docs/lora.md). Qwen3.5 dense models,
+    // Qwen4-35B-A3B, Inkling 2 and Mistral 5 Nano.
     std::filesystem::path lora_path;
     // A recurrent-depth loop adapter applied at runtime (--loop-adapter, docs/looped-qwen.md): the directory of a
     // Looped Qwen adapter's ckpt_*.safetensors and ckpt_*.json, or that .safetensors. The core layers run loop_passes
@@ -839,7 +863,7 @@ struct EngineOptions {
     // per-layer alpha tables. Empty (no --ablate): nothing loads, nothing hooks, behavior
     // byte-identical to the standard engine.
     std::filesystem::path ablate_sidecar_path;
-    // --dynamic-ablation on (Inkling 2, with a gated sidecar; docs/ablate.md): each request runs on the stock model
+    // --dynamic-ablation on (with a gated sidecar, docs/ablate.md): each request runs on the stock model
     // unless the sidecar's gate, read at the end of each of its prompt's user messages, sends it to the cut
     // (GenerationResult::ablation_gate), which the conversation then keeps. Off: --ablate cuts every request.
     bool dynamic_ablation = false;
@@ -891,7 +915,8 @@ struct EngineOptions {
     // free VRAM count it). That memory may be moved to system memory when another program needs
     // VRAM: an expert cache shrinks then, a KV pool stays (slower until the VRAM frees).
     bool vram_past_budget = false;
-    // Qwen3.8-Flash-Next, approximate (--expert-tail-skip R, 1..9; 0 off): in decode and verification
+    // Qwen3.8-Flash-Next and Mistral 5 Nano, approximate (--expert-tail-skip R, 1..9, 0 off).
+    // Nano needs CPU assistance and limits skips to jobs of at most eight entries. In decode and verification
     // rounds, a routed expert not resident in VRAM that every token of the round routes at top-10
     // rank R or lower (0-based, the smallest router weights) is neither copied nor computed; it adds
     // zero and the other experts keep their weights. Faster decode when experts miss VRAM, at the
@@ -935,7 +960,8 @@ struct EngineOptions {
     // exact sum correctly rounded to it), no fast path.
     // CausalScoring scores each window in one pass (prefill_chunk covering max_context); Generation
     // (Qwen3.5/3.6/3.8 and Qwen3.8-Flash-Next) takes text requests with bf16 KV (V stored as BF16) and
-    // no speculation.
+    // no speculation. Mistral 5 accepts split text windows and plain generation with
+    // exact weights, BF16 K and V and FP32 logits.
     bool lossless                      = false;
     // The design reference (--reference; docs/maintainer/lossless-route.md §3b), the quality gate's second
     // reference: the lossless route (it requires `lossless`) with the configuration's declared lossy steps
@@ -958,8 +984,8 @@ struct EngineOptions {
     // Qwen4-family artifacts whose routed experts offer 4-bit activations as an option
     // (nvidia/Qwen3.8-Flash-Next-FP4-Local, and Qwen4-35B-A3B on resident experts, both with calibrated static input
     // scales): run the routed experts W4A4 with their stored activation scales (--expert-a4-activations) instead of
-    // the default 16-bit activations. Other artifacts refuse it, as does the lossless route without the
-    // design reference (and, with it, Qwen4-35B-A3B).
+    // the default expert route. Mistral 5 Nano uses dynamic MXFP4 in prompt and scoring calls when its banks
+    // permit it. Only FP4-Local offers this option in the design reference. Lossless execution refuses it.
     bool expert_a4_activations         = false;
     // 16-bit activations where the checkpoint specifies fewer bits (--a16-activations): Qwen3.8-Flash-Next routed
     // experts that are W4A4 by their checkpoint (NVIDIA's NVFP4 recipes A and B, Dense8, NVFP4-QAD) run the
@@ -994,6 +1020,8 @@ struct EngineOptions {
     // term; Dense8's BF16 attention parents through 8-bit copies made at load, which its decode and verification calls
     // read too (on 16-bit activations). Every other call keeps its route. An artifact with none of these (the Qwen3.6-35B-A3B and the official
     // Qwen3.8-Flash-Next FP8 import), the reproducible route and the lossless route refuse it.
+    // Nano uses one MXFP8 term per group of 32 on checkpoint-scaled dense and routed
+    // expert products, including decode. The expert misses on this route run on the GPU.
     bool a8_activations                = false;
     // 8-bit weights (--q8-weights; approximate, opt-in, never a default): BF16 projections converted at load to Q8
     // (int8 codes, an FP16 scale per 32 values; include/infernix/ops/q8_g32.h) where that measured faster, and their
@@ -1002,6 +1030,10 @@ struct EngineOptions {
     // Every route stays column- and request-invariant. Other artifacts, the reproducible route and the lossless route
     // refuse it.
     bool q8_weights                    = false;
+    Mistral5Weights mistral5_weights   = Mistral5Weights::Automatic;
+    // Explicit only with reference. The pinned SM120 fork uses BF16
+    // expert inputs. The declared Blackwell arithmetic uses MXFP8.
+    std::optional<Mistral5ReferenceExperts> mistral5_reference_experts;
     // Qwen3.5-family artifacts (--embedding-host): keep the token embedding in pinned host memory and
     // gather its rows zero-copy, as artifacts with offloaded experts already do, so its VRAM (1.18 GiB on
     // the 27B) goes to the KV and prefix caches. Same bits; a prefill chunk reads its rows over the link.
@@ -1012,7 +1044,7 @@ struct EngineOptions {
     // (the screened-lm-head fast path, artifacts converted with --screen-heads). False: every head is computed whole.
     // A drafter's screen never changes the output (verification decides), only its speed; without the LM head's
     // screen the default route does not select screened-lm-head, and asking for it (--fast-path) is refused.
-    // Inkling 2 has no head screens and refuses false.
+    // Mistral 5 can screen indexed proposals without a confidence cut. Inkling 2 has no screens and refuses false.
     bool head_screens                  = true;
     // Run every fast path qualified for this configuration (model geometry, activation precision
     // and KV format): routes whose arithmetic differs from the reproducible route but whose measured cost
@@ -1033,7 +1065,8 @@ struct EngineOptions {
     std::vector<FastPath> fast_path_exclusions;
     KvCacheStorage kv_cache            = KvCacheStorage::BFloat16;
     // No --kv-dtype: the model's own default replaces kv_cache (Muse Glimmer 1.5: Int8Group64, BFloat16 on the lossless
-    // route and the design reference; every other model keeps BFloat16). Engine::options() then holds the format.
+    // route and the design reference; Mistral 5 Nano's design reference: Fp8Blocked; every other start keeps
+    // kv_cache). Engine::options() then holds the format.
     bool kv_cache_auto                 = false;
     // Inkling 2's sliding-window rings (--kv-window-dtype): BFloat16, Bf16Packed or Int8Group64. Empty (auto): BFloat16
     // under kv_cache BFloat16, Bf16Packed under Bf16Packed, Int8Group64 under every other format. Other artifacts
@@ -1115,9 +1148,10 @@ struct SamplingPreset {
 struct ModelSamplingDefaults {
     SamplingPreset thinking;
     SamplingPreset non_thinking;
-    // The family samples the whole vocabulary for top_k 0 (with top_p 1 and min_p 0; candidates JM-40): its draws,
-    // speculative ones included, all go through a sampler that takes the whole domain. Otherwise top_k 0 means the
-    // sampler's 20-candidate cap.
+    // At top_k 0 the model can sample the whole vocabulary. Mistral 5
+    // applies min_p and top_p on that domain, including draft verification.
+    // Inkling 2 takes that route only with top_p 1 and min_p 0. Families
+    // without it resolve top_k 0 to the sampler's 20-candidate cap.
     bool full_vocabulary = false;
 
     [[nodiscard]] constexpr const SamplingPreset& for_mode(SamplingMode mode) const noexcept {
@@ -1575,6 +1609,10 @@ struct PromptOptions {
     // only (both refuse another); Inkling 2 also refuses an output constraint or a tool policy beside it (its output
     // session would have to start inside the answer), where Qwen's answer region takes them as a thinking-off turn does.
     bool open_answer = false;
+    // The request's JSON output format (OutputConstraintKind::JsonObject or JsonSchema, as RequestOptions::constraint
+    // carries it; unset for text and for other constraints), for a model whose prompt states it: Mistral 5 renders it
+    // as its json_schema model setting. The Qwen and Inkling prompts do not change.
+    std::optional<OutputConstraint> response_format;
 };
 
 enum class PromptCacheMarkerKind : std::uint8_t {
@@ -2215,6 +2253,7 @@ struct ExpertCacheTotals {
     std::uint64_t hits       = 0; // of those, served from a frame
     std::uint64_t promotions = 0; // experts copied into frames by the cache policy
     std::uint64_t landed     = 0; // staged misses adopted into frames
+    std::uint64_t duplicate_landings = 0; // live staged copies already loading or resident in another frame
     std::uint64_t cpu_served = 0; // misses computed by the CPU expert team
 };
 
@@ -2326,9 +2365,7 @@ struct ScoreOptions {
     // route.
     bool prompt_hidden_states = false;
     // With prompt_hidden_states on a templated prompt: the hidden states at the end of the prompt's last user message
-    // (its closing <|im_end|>, where --dynamic-ablation's gate reads) instead of its last token. The Qwen chat-template
-    // models only (Qwen3.8, Qwen4-35B-A3B, Qwen3.8-Flash-Next; tools/ablate's gate recordings); a prompt without a user
-    // message is refused.
+    // (the Qwen templates' <|im_end|> or Nano's [/INST]). A prompt without a closed user message is refused.
     bool hidden_states_at_last_user_end = false;
     // Only the most probable token of every scored position (equal logits: the lowest id), found on the device, in
     // ScoreResult::top_ids (one a position, logprobs and top_logprobs empty): a token-frequency measurement over
@@ -2584,6 +2621,20 @@ struct EnginePlanRam {
     std::uint64_t left_bytes    = 0;
 };
 
+// Counts only the BF16 elements actually converted, excluding unchanged
+// prefixes and alignment gaps. Encoded bytes include scales. The Q8
+// head is separate from the Q8 projections. Plans have no elapsed time.
+struct WeightConversionSummary {
+    std::string weight_set;
+    std::uint64_t matrices = 0;
+    std::uint64_t mxfp8_parameters = 0;
+    std::uint64_t q8_projection_parameters = 0;
+    std::uint64_t q8_head_parameters = 0;
+    std::uint64_t bf16_bytes = 0;
+    std::uint64_t encoded_bytes = 0;
+    std::optional<double> seconds;
+};
+
 // Engine::plan: the Engine's startup sizing of a set of options on this machine, made as a start
 // makes it (the same option checks, RAM ledger, VRAM checks and capacity curves) but without reading
 // the weights into device or pinned memory or allocating the Program, its KV cache, workspace,
@@ -2599,6 +2650,7 @@ struct EnginePlan {
     EnginePlanGpu gpu;
     EnginePlanVram vram;
     EnginePlanRam ram;
+    std::optional<WeightConversionSummary> weights_converted_at_load; // Mistral 5, including zero for exact
     // The largest --max-context whose smallest reservation (and for Qwen3.8-Flash-Next, one expert
     // frame) fits beside the weights with the other options as given; empty when not computed.
     std::optional<std::uint32_t> max_context;
@@ -2728,7 +2780,7 @@ struct RuntimeStats {
     std::uint32_t device_main_kv_occupied_pages    = 0;
     std::uint32_t device_backend_kv_occupied_pages = 0;
 
-    // The VRAM expert cache of an offloaded-expert model (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B);
+    // The VRAM expert cache of an offloaded-expert model (including Mistral 5 generation);
     // absent otherwise.
     std::optional<ExpertCacheTotals> expert_cache;
 
@@ -2952,7 +3004,8 @@ struct ModelMetadata {
 
 struct LoadSummary {
     // Whether a drafter ranks its candidates through a 2-bit head screen (EngineOptions::head_screens): the
-    // Qwen3.8-27B or Muse Glimmer 1.5 drafter's screened full head, or Qwen4's screened proposal head. head_screens asks for one; this
+    // Qwen3.8-27B or Muse Glimmer 1.5 drafter's screened full head, or Qwen4's or Mistral 5's screened proposal head.
+    // head_screens asks for one; this
     // says one was bound (the artifact's head and drafter take it).
     bool draft_head_screen = false;
     std::string architecture;
@@ -2970,9 +3023,11 @@ struct LoadSummary {
     bool dynamic_ablation = false;
     std::string cuda_sync_mode;
     std::vector<std::string> weight_formats;
+    std::optional<WeightConversionSummary> weights_converted_at_load;
     std::string prefill_signature;
     // A start on an EngineHost that took the model an earlier Engine on the host kept (Inkling 2, the Qwen3.5 family's
-    // resident models and Qwen4; EngineHost): no artifact bytes read or uploaded, so the counts below are 0.
+    // resident models, Qwen4 and Nano). There is no read or upload for the weights on the shelf.
+    // The new Program's own expert tier can still read records and report those bytes.
     bool weights_reused                = false;
     double load_seconds                = 0.0;
     double upload_seconds              = 0.0;

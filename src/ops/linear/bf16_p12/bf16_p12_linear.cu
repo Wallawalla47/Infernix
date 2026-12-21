@@ -61,6 +61,19 @@ void bf16_p12_unpack(const Weight& w, void* dst, cudaStream_t stream) {
     CUDA_CHECK(cudaGetLastError());
 }
 
+} // namespace infernix::ops::detail
+
+namespace infernix::ops {
+void bf16_p12_decode(const Weight& weight, Tensor& rows, cudaStream_t stream) {
+    if (rows.dtype != DType::BF16 || !rows.is_contiguous() || rows.ne[0] != weight.k || rows.ne[1] != weight.n) {
+        throw std::invalid_argument("bf16_p12 decode needs contiguous BF16 rows of the matrix");
+    }
+    detail::bf16_p12_unpack(weight, rows.data, stream);
+}
+} // namespace infernix::ops
+
+namespace infernix::ops::detail {
+
 void bf16_p12_dispatch(const Tensor& x, const Weight& w, Tensor& out, LinearPolicy policy, cudaStream_t stream) {
     check_weight(w);
     if (!valid_linear_policy(policy)) { throw std::invalid_argument("bf16_p12 linear: unsupported policy"); }

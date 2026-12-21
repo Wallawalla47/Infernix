@@ -35,4 +35,21 @@ enum class RmsGate : std::uint8_t { Silu, Sigmoid };
 void gated_rmsnorm(const Tensor& x, const Tensor& weight, const Tensor& z, RmsGate gate, float eps,
                    Tensor& out, DeviceExecutionView execution);
 
+/**
+ * Gate, then group RMS normalization (RMSNormGated with norm_before_gate false: Mistral 5's GDP output norm, design
+ * §9.3). For each row r of D elements, with p = r mod P selecting the row's weights:
+ *
+ *   u[d,r]     = x[d,r] * SiLU(z[d,r])
+ *   inv_r      = 1 / sqrt((1/D) * sum_d u[d,r]^2 + eps)
+ *   ideal[d,r] = u[d,r] * inv_r * weight[d,p].
+ *
+ * `x`, `z` and `out` are same-shaped contiguous BF16 tensors of D-element rows (R rows in all), `weight` contiguous
+ * BF16 [D,P] with R a multiple of P: the GDP's rows are (head, token) pairs, [64,24,T], and P its 24 heads, each with
+ * its own weights. D = 64 is registered. u is not rounded before the output (the reference's FP32 product, one
+ * rounding at the output). Pointers are four-byte aligned; inputs and output do not overlap. The oracle and the
+ * numerical criterion are those of the forms above.
+ */
+void gated_rmsnorm_gate_first(const Tensor& x, const Tensor& weight, const Tensor& z, float eps, Tensor& out,
+                              DeviceExecutionView execution);
+
 } // namespace infernix::ops

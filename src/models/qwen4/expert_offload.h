@@ -57,7 +57,6 @@ using runtime::expert_offload::RouteTraceSetup;
 using runtime::expert_offload::size_expert_frames;
 using runtime::expert_offload::VramControl;
 using runtime::expert_offload::VramDemand;
-using runtime::expert_offload::VramMonitor;
 using runtime::expert_offload::VramSizing;
 using runtime::expert_offload::with_stripe;
 

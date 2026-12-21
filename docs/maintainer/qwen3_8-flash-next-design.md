@@ -7828,7 +7828,7 @@ measured results are under "Status" at the end of this section.
   each with the spill guard. The capacity API (`LfruPolicy::set_capacity`, `FramePool` unbacked
   frames, `CacheController::resize`/`relocate`) is shared with vision V4, built by whichever lands
   first. Without VMM the pool stays one `cudaMalloc` and the monitor only warns.
-- **Monitor** `program/vram_monitor.{h,cpp}` (§3.5): wakes on the DXGI budget event or 1 s; shrinks
+- **Monitor** `src/runtime/expert_offload/{vram_monitor,elastic_frames}.{h,cpp}` (§3.5): wakes on the DXGI budget event or 1 s; shrinks
   if F < H_d/2, B < 0 or `Demoted` rose; regrows when the target exceeds the pool by ≥ 2 chunks for
   30 s. Targets are applied at the expert-quiescent round boundary, or through a new idle
   `maintain()` hook in the engine worker's idle wait. Display hot-plug changes H_d. Below 25 % of
@@ -8429,7 +8429,7 @@ change at merge time.
   demotes: phase B of §3.4 (waiting for demotion copies) has nothing to wait for, and the shrink
   completes at the boundary that decides it (about 1-3 ms). The two-phase form returns with the
   SSD tier's demotions (R10).
-- **Monitor** (`program/vram_monitor`): one thread, woken by the DXGI budget-change event or every
+- **Monitor** (`src/runtime/expert_offload/vram_monitor`): one thread, woken by the DXGI budget-change event or every
   second, keeps the latest snapshot and passes it to the Program. The law (`VramControl`, pure,
   RT9) shrinks at once when free memory is below half the headroom or usage exceeds the OS budget,
   to one chunk below the sizing function's target; grows once the target has stayed two chunks

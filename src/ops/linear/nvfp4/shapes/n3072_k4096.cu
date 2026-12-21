@@ -1,11 +1,10 @@
 // Qwen4-35B-A3B's DSpine2 drafter's slot-init down projection [3072,4096] in NVFP4 (block_scale_k16_m128x4_v1; tools/convert recipe
 // qwen4_35b_a3b_dspine2_nvfp4), 16-bit activations at every width (the drafter's Uses are A16Only): the DFlash2
 // drafter's [12288,2048] GEMV, SIMT, sliced-K and MMA ladder (4096 = 8 x 512, so its 8-K-warp sliced-K schedules
-// apply). No A4 route and no column-invariant one (a drafter's projections need neither: they change acceptance, never
-// output).
+// apply). No A4 route. The column-invariant one serves Mistral 5 Nano's MTP attention output in NVFP4.
 #include "ops/linear/nvfp4/nvfp4_shapes.h"
 #include "ops/linear/nvfp4/nvfp4_launch.cuh"
-#include "ops/linear/nvfp4/nvfp4_instances.cuh"
+#include "ops/linear/nvfp4/nvfp4_invariant.cuh"
 
 namespace infernix::ops::detail {
 namespace {
@@ -37,5 +36,5 @@ void launch_a16(const Tensor& x, const Weight& w, Tensor& y, cudaStream_t stream
 bool uses_a4(std::int32_t, std::int32_t) { return false; }
 } // namespace
 
-const Nvfp4LinearShape kNvfp4N3072K4096{3072, 4096, launch_a16, nullptr, uses_a4};
+const Nvfp4LinearShape kNvfp4N3072K4096{3072, 4096, launch_a16, nullptr, uses_a4, nvfp4_invariant<3072, 4096>};
 } // namespace infernix::ops::detail

@@ -183,7 +183,7 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
         throw std::invalid_argument("kv_cache_append: positions must be I32");
     }
     const std::int32_t kv_heads = k.ne[1];
-    if (kv_heads != 4 && kv_heads != 2) {
+    if (kv_heads != 4 && kv_heads != 2 && kv_heads != 1) {
         throw std::invalid_argument("kv_cache_append: unsupported KV head geometry");
     }
     const std::int32_t tokens = k.ne[2];
@@ -212,13 +212,14 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
 }
 
 void kv_cache_append_batch(const Tensor& k, const Tensor& v, const Tensor& positions,
-                           const Tensor& table_rows, PagedKVBatchLayerView cache, cudaStream_t stream) {
+                           const Tensor& table_rows, PagedKVBatchLayerView cache, cudaStream_t stream,
+                           const Tensor& column_failures) {
     if (k.dtype != DType::BF16 || v.dtype != DType::BF16 || positions.dtype != DType::I32 ||
         table_rows.dtype != DType::I32) {
         throw std::invalid_argument("kv_cache_append_batch: k/v must be BF16, positions and rows I32");
     }
     const std::int32_t kv_heads = k.ne[1], tokens = k.ne[2], batch = k.ne[3];
-    if ((kv_heads != 4 && kv_heads != 2) || tokens <= 0 || batch <= 0) {
+    if ((kv_heads != 4 && kv_heads != 2 && kv_heads != 1) || tokens <= 0 || batch <= 0) {
         throw std::invalid_argument("kv_cache_append_batch: unsupported geometry");
     }
     require_shape(k, kFullHeadDim, kv_heads, tokens, batch, kAppendOp, "k");
@@ -233,6 +234,16 @@ void kv_cache_append_batch(const Tensor& k, const Tensor& v, const Tensor& posit
         cache.block_tables.data == nullptr) {
         throw std::invalid_argument("kv_cache_append_batch: invalid cache geometry or storage");
     }
+    if (column_failures.data) {
+        if (cache.storage != KvCacheStorage::Bf16Packed || cache.unpackable || column_failures.dtype != DType::I32) {
+            throw std::invalid_argument("kv_cache_append_batch: packed column flags replace the sequence flags");
+        }
+        require_shape(column_failures, tokens, batch, 1, 1, kAppendOp, "packed column flags");
+        require_contiguous_nonnull(column_failures, kAppendOp, "packed column flags");
+        detail::kv_cache_append_bf16p_batch_launch(k, v, positions, Tensor{}, table_rows, cache, stream,
+                                                    static_cast<std::int32_t*>(column_failures.data));
+        return;
+    }
     if (kv_storage_has_exact_window(cache.storage)) {
         if (cache.window.present() &&
             (cache.window.slots.dtype != DType::I32 || cache.window.slots.data == nullptr ||
@@ -242,9 +253,8 @@ void kv_cache_append_batch(const Tensor& k, const Tensor& v, const Tensor& posit
         detail::kv_cache_append_vq_batch_launch(k, v, positions, Tensor{}, table_rows, cache, nullptr, stream);
         return;
     }
-    // INT8-G64, FP8-row and packed BF16 storage have a multi-row kernel; the other storages' batched launch
-    // addresses one table row, so each row gets its own launch (its row still chosen on the device).
-    if (batch == 1 || cache.storage == KvCacheStorage::Int8Group64 ||
+    // All six scalar formats have a multi-row instance for one-head MQA.
+    if (kv_heads == 1 || batch == 1 || cache.storage == KvCacheStorage::Int8Group64 ||
         cache.storage == KvCacheStorage::Fp8E4M3Row256 || cache.storage == KvCacheStorage::Bf16Packed) {
         detail::kv_cache_append_batch_launch(k, v, positions, Tensor{}, table_rows, cache, stream);
         return;

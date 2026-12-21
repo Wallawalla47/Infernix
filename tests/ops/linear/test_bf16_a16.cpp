@@ -396,15 +396,17 @@ int run_vision_case(const DeviceWeight& weight, std::int32_t tokens,
 }
 
 // The BF16 vision tower projections of Qwen3.8-Flash-Next and Qwen3.5 (and Quasar's merger
-// [5120,4608]) and Flash-Next's BF16 text prefill projections are registered problems. Calls up to
-// T = 4100 compare every output with the FP64 oracle; T = 16384 and 65536 compare complete columns
-// at tile seams and both ends. [4304,1152] and [1152,4304] exercise the N and K tails of the
-// tail-capable TMA route, [96,2560] a problem narrower than one tile.
+// [5120,4608]), Flash-Next's BF16 text prefill projections and Mistral 5's GDP gating rows are
+// registered problems. Calls up to T = 4100 compare every output with the FP64 oracle; T = 16384
+// and 65536 compare complete columns at tile seams and both ends. [4304,1152] and [1152,4304]
+// exercise the N and K tails of the tail-capable TMA route, [96,2560] and [96,3072] problems
+// narrower than one tile.
 int run_vision_bf16_linear() {
     constexpr std::int32_t kFullTokens = 4100;
     const std::vector<std::pair<int, int>> shapes = {
         {13952, 2560}, // Flash-Next QSA query, gate, key, value and index projections (one group)
         {96, 2560},    // Flash-Next GDN a/b projections
+        {96, 3072},    // Mistral 5 GDP decay and beta rows
         {1152, 1536}, // patch embedding
         {3456, 1152}, // fused QKV
         {1152, 1152}, // attention output
@@ -434,6 +436,12 @@ int run_vision_bf16_linear() {
         }
         for (const std::int32_t tokens : {1, 9, 65, 1025, 4100}) {
             failures += run_vision_case(weight, tokens, first(tokens), oracle, true, context.stream);
+        }
+        // Mistral 5's [96,3072] seams the list above misses: its selector changes route after 1,536 and 3,072.
+        if (n == 96 && k == 3072) {
+            for (const std::int32_t tokens : {1535, 1536, 1537, 3071, 3072, 3073}) {
+                failures += run_vision_case(weight, tokens, first(tokens), oracle, false, context.stream);
+            }
         }
         for (const std::int32_t tokens : {16384, 65536}) {
             std::vector<std::int32_t> checked{0,    1,          127,          128,
@@ -537,6 +545,11 @@ struct Geometry {
 };
 
 constexpr std::array kNewGeometries{
+    // Nano served GDP parent and output, latent down and up.
+    Geometry{18432, 3072, {8, 16, 32, 64, 256, 512, 4096, 16384}},
+    Geometry{3072, 1536, {8, 16, 128, 256, 1024, 4096, 16384}},
+    Geometry{768, 3072, {8, 16, 64, 128, 256, 512, 1024, 4096, 8192, 16384}},
+    Geometry{3072, 768, {8, 16, 64, 128, 256, 2048, 4096, 16384}},
     Geometry{48, 2560, {1, 8, 12, 16, 128}},
     Geometry{96, 2560, {1, 4, 16, 128, 512}},
     Geometry{1664, 2560, {1, 16, 48, 64, 96, 128, 512}},
@@ -713,7 +726,7 @@ int run_qwen4_35b_widths() {
     return failures;
 }
 
-// The column-invariant route (A16ColumnInvariant: the skinny GEMV in launches of up to 16 columns) of [n, k]: every
+// The column-invariant route (A16ColumnInvariant) of [n, k]: every
 // column of a call of each width equals that column's one-column A16 call bit for bit (the skinny GEMV's bits, which
 // decode rounds of 1-8 columns give it). Columns 0..widest_columns - 1.
 int run_column_invariance(int n, int k, int widest_columns, std::initializer_list<int> widths, std::uint32_t seed) {
@@ -746,7 +759,7 @@ int run_column_invariance(int n, int k, int widest_columns, std::initializer_lis
     };
     std::vector<std::uint16_t> single(static_cast<std::size_t>(n) * widest_columns);
     for (int column = 0; column < widest_columns; ++column) {
-        const std::vector<std::uint16_t> one = run(column, 1, ops::LinearPolicy::A16Only);
+        const std::vector<std::uint16_t> one = run(column, 1, ops::LinearPolicy::A16ColumnInvariant);
         std::copy(one.begin(), one.end(), single.begin() + static_cast<std::ptrdiff_t>(column) * n);
     }
     int failures = 0;
@@ -763,6 +776,36 @@ int run_column_invariance(int n, int k, int widest_columns, std::initializer_lis
     cudaFree(weight);
     cudaFree(x);
     cudaFree(y);
+    return failures;
+}
+
+// Full bit comparisons against one column at a time across the grid
+// and tail boundaries. Check represented inputs against FP64 on the
+// wider calls too, including the last parallel width and its successor.
+int run_width_invariance(int n, int k, int widest_columns, std::initializer_list<int> widths, std::uint32_t seed);
+
+int run_prompt_grids() {
+    using namespace infernix::test::linear;
+    int failures = 0;
+    std::uint32_t seed = 8637;
+    // Nano's tensor-core prompt schedules: both sides of every seam of the five selectors against one 16,384-column call.
+    for (const auto& [n, k] : std::vector<std::pair<int, int>>{{18432, 3072}, {3072, 1536}, {768, 3072}, {3072, 768},
+                                                                {96, 3072}}) {
+        failures += run_width_invariance(n, k, 16384, {1, 2, 15, 16, 17, 32, 33, 64, 65, 128, 129, 256, 257, 512, 513,
+                                                       1024, 1025, 1536, 1537, 2048, 2049, 3072, 3073, 4096, 4097, 8192,
+                                                       8193, 16383}, seed++);
+    }
+    for (const auto& [n, k] : std::vector<std::pair<int, int>>{{18432, 3072}, {3072, 1536}, {768, 3072},
+                                                                {3072, 768}, {96, 3072}, {132, 3072}}) {
+        failures += run_column_invariance(n, k, 1025, {16, 17, 22, 39, 40, 63, 64, 65, 97, 255, 256, 257,
+                                                      1023, 1024, 1025}, seed++);
+        std::vector<Invocation> calls;
+        for (int t : {17, 39, 40, 64, 65, 256, 257, 1024, 1025, 4096, 8192, 16383, 16384, 16385}) {
+            calls.push_back({t, CallForm::Policy, ops::LinearPolicy::A16ColumnInvariant, t == 65 || t == 4096});
+        }
+        failures += run_shape("BF16 invariant prompt", ActivationCompute::A16, make_bf16_weight,
+                              {n, k, seed++, Comparison::Sampled, true, calls});
+    }
     return failures;
 }
 
@@ -845,18 +888,22 @@ INFERNIX_OP_TEST(linear_bf16_a16) {
 
     try {
         int n = 0, k = 0;
+        const bool prompt = argc == 2 && std::string_view(argv[1]) == "--prompt-grids";
         if (argc == 4 && std::string_view(argv[1]) == "--shape") {
             n = std::stoi(argv[2]);
             k = std::stoi(argv[3]);
             if (n <= 0 || k <= 0) throw std::invalid_argument("BF16 test: positive N/K required");
-        } else if (argc != 1) {
-            throw std::invalid_argument("usage: infernix_linear_bf16_a16_test [--shape N K]");
+        } else if (!prompt && argc != 1) {
+            throw std::invalid_argument("usage: infernix_ops_linear_test linear_bf16_a16 [--shape N K | --prompt-grids]");
         }
-        const int failures =
-            (n == 0 ? run_bf16_linear() + run_general_tile_widths() + run_qwen4_35b_widths() +
-                          run_column_invariant_widths()
-                    : 0) +
-            run_new_bf16(n, k);
+        int failures = n == 0 ? run_prompt_grids() : 0;
+        if (!prompt) {
+            if (n == 0) {
+                failures += run_bf16_linear() + run_general_tile_widths() + run_qwen4_35b_widths() +
+                            run_column_invariant_widths();
+            }
+            failures += run_new_bf16(n, k);
+        }
         std::cout << (failures == 0 ? "OK" : "FAIL") << " BF16_A16 Linear\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

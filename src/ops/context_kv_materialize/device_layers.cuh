@@ -28,6 +28,7 @@ struct DeviceLayerView {
     __half* cache_v;
     std::int32_t padded_capacity;
     std::int32_t capacity_mask; // ring capacity - 1 (a power of two)
+    bool rotate;                // false: a layer without RoPE
 };
 
 struct DeviceLayers {
@@ -58,9 +59,11 @@ __device__ __forceinline__ void store_key_pair(float2 low, float2 high, const De
     x1 *= inverse * __bfloat162float(layer.key_norm[j + 1]);
     y0 *= inverse * __bfloat162float(layer.key_norm[j + 64]);
     y1 *= inverse * __bfloat162float(layer.key_norm[j + 65]);
-    float sin0, cos0, sin1, cos1;
-    rope_sincos(layers, positions, column, j, &sin0, &cos0);
-    rope_sincos(layers, positions, column, j + 1, &sin1, &cos1);
+    float sin0 = 0.0f, cos0 = 1.0f, sin1 = 0.0f, cos1 = 1.0f;
+    if (layer.rotate) {
+        rope_sincos(layers, positions, column, j, &sin0, &cos0);
+        rope_sincos(layers, positions, column, j + 1, &sin1, &cos1);
+    }
     const auto dst = 128LL * ((positions[column] & layer.capacity_mask) + (long long)layer.padded_capacity *
                                                                (head + layers.kv_heads * slots[column / width]));
     auto* out      = reinterpret_cast<__nv_bfloat162*>(layer.cache_k + dst);
@@ -98,6 +101,7 @@ DeviceLayers make_device_layers(std::span<const ContextKVMaterializeLayerView> l
             static_cast<__half*>(source.cache.v.data),
             static_cast<std::int32_t>(source.cache.padded_capacity),
             static_cast<std::int32_t>(source.cache.capacity) - 1,
+            source.rotate,
         };
     }
     return result;

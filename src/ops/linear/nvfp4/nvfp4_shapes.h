@@ -17,6 +17,19 @@ struct Nvfp4LinearShape {
     std::size_t (*residual_bytes)(std::int32_t max_tokens)                                 = nullptr;
 };
 
+// Nano MTP including the two history-only projections.
+extern const Nvfp4LinearShape kNvfp4N3072K6144;
+extern const Nvfp4LinearShape kNvfp4N4608K3072;
+extern const Nvfp4LinearShape kNvfp4N512K3072;
+extern const Nvfp4LinearShape kNvfp4N128K3072;
+extern const Nvfp4LinearShape kNvfp4N4096K3072;
+extern const Nvfp4LinearShape kNvfp4N768K3072;
+extern const Nvfp4LinearShape kNvfp4N3072K768;
+extern const Nvfp4LinearShape kNvfp4N3072K3072;
+extern const Nvfp4LinearShape kNvfp4N24576K3072;
+extern const Nvfp4LinearShape kNvfp4N3072K12288;
+extern const Nvfp4LinearShape kNvfp4N3072K15360;
+
 extern const Nvfp4LinearShape kNvfp4N14336K5120;
 extern const Nvfp4LinearShape kNvfp4N16384K5120;
 extern const Nvfp4LinearShape kNvfp4N34816K5120;

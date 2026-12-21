@@ -20,6 +20,7 @@
 #include <cstdint>
 #include <cstring>
 #include <iostream>
+#include <limits>
 #include <random>
 #include <string>
 #include <vector>
@@ -622,6 +623,97 @@ int couple_drafts_case(int batch, int step, bool shortlist, std::mt19937& rng) {
     return failures;
 }
 
+// speculative_couple_sparse_drafts against the FP64 oracle of its formula (oracle_full_noise, the documented key) and
+// against plain full-vocabulary sampling: the target holds `count` finite-mass rows (every other logit -60, never drawn)
+// and the op gets those rows' log-probabilities, so at the target's temperature each draft is plain sampling's token.
+// Row 1 is greedy, row 2 runs at 1e-7 with its two best tied, the others at 1, 0.7 and 0.5.
+int couple_sparse_case(int count, int batch, int step, bool mapped, std::mt19937& rng) {
+    constexpr int kVocab = 262144;
+    std::normal_distribution<float> normal(0.0F, 1.5F);
+    std::uniform_int_distribution<int> pick(0, kVocab - 1);
+    std::vector<float> logits(static_cast<std::size_t>(kVocab) * batch, -60.0F), logprobs;
+    std::vector<std::int32_t> rows, ids(static_cast<std::size_t>(count) * batch), lengths(batch), positions(batch);
+    std::vector<ops::SamplingConfig> configs;
+    for (int b = 0; b < batch; ++b) {
+        ops::SamplingConfig c;
+        c.temperature     = b == 1 ? 0.0F : b == 2 ? 1e-7F : b % 3 == 0 ? 1.0F : b % 3 == 1 ? 0.7F : 0.5F;
+        c.top_k           = 0;
+        c.seed            = 5100 + 17 * b;
+        c.full_vocabulary = true;
+        configs.push_back(c);
+        lengths[b]   = 700 + 41 * b;
+        positions[b] = lengths[b] + step;
+        std::vector<float> values(count);
+        for (float& v : values) { v = bf16_round(normal(rng)); }
+        std::sort(values.rbegin(), values.rend());
+        if (b == 2 && count > 1) { values[1] = values[0]; }
+        double sum = 0.0;
+        for (const float v : values) { sum += std::exp(static_cast<double>(v)); }
+        for (int j = 0; j < count; ++j) {
+            int id = pick(rng);
+            while (std::find(ids.begin() + b * count, ids.begin() + b * count + j, id) != ids.begin() + b * count + j) {
+                id = pick(rng);
+            }
+            ids[b * count + j]                                  = id;
+            logits[static_cast<std::size_t>(b) * kVocab + id] = values[j];
+            logprobs.push_back(static_cast<float>(values[j] - std::log(sum)));
+            rows.push_back(mapped ? b * count + j : id);
+        }
+    }
+    DeviceBuffer d_rows = to_device(rows), d_lp = to_device(logprobs), d_map = to_device(ids), d_cfg = to_device(configs),
+                 d_lengths = to_device(lengths), d_drafts(static_cast<std::size_t>(batch) * 4),
+                 d_confidence(static_cast<std::size_t>(batch) * 4);
+    Tensor tdrafts(d_drafts.p, DType::I32, {batch}), tconfidence(d_confidence.p, DType::FP32, {batch});
+    ops::speculative_couple_sparse_drafts(Tensor(d_rows.p, DType::I32, {count, batch}), Tensor(d_lp.p, DType::FP32, {count, batch}),
+                                          mapped ? static_cast<const std::int32_t*>(d_map.p) : nullptr,
+                                          static_cast<const ops::SamplingConfig*>(d_cfg.p),
+                                          Tensor(d_lengths.p, DType::I32, {batch}), step + 1, tdrafts, tconfidence, nullptr);
+    cuda_synchronize();
+    const auto drafts     = from_device<std::int32_t>(d_drafts, static_cast<std::size_t>(batch));
+    const auto confidence = from_device<float>(d_confidence, static_cast<std::size_t>(batch));
+
+    DeviceBuffer d_logits = to_device(logits), d_positions = to_device(positions), d_out(static_cast<std::size_t>(batch) * 4),
+                 scratch(ops::sampling_workspace_capacity_bytes(kVocab, batch, batch));
+    WorkspaceArena workspace(DeviceSpan{scratch.p, scratch.bytes});
+    Tensor out(d_out.p, DType::I32, {batch});
+    ops::sample(Tensor(d_logits.p, DType::FP32, {kVocab, batch}), out, kVocab, static_cast<const ops::SamplingConfig*>(d_cfg.p),
+                Tensor(d_positions.p, DType::I32, {batch}), ops::kSamplePurposeDecode, workspace, nullptr, true);
+    cuda_synchronize();
+    const auto plain_tokens = from_device<std::int32_t>(d_out, static_cast<std::size_t>(batch));
+
+    int failures = 0, close = 0, off_best = 0;
+    for (int b = 0; b < batch; ++b) {
+        const float* lp = logprobs.data() + b * count;
+        int want        = 0;
+        double best = -std::numeric_limits<double>::infinity(), second = best;
+        for (int j = 0; j < count && configs[b].temperature > 0.0F; ++j) {
+            const double score = (static_cast<double>(lp[j]) - lp[0]) / configs[b].temperature +
+                                 oracle_full_noise(configs[b].seed, lengths[b] + step + 1, ids[b * count + j]);
+            if (score > best) {
+                second = best;
+                best   = score;
+                want   = j;
+            } else {
+                second = std::max(second, score);
+            }
+        }
+        off_best += want != 0;
+        if (configs[b].temperature > 0.0F && best - second < 1e-4) {
+            ++close;
+            continue;
+        }
+        if (drafts[b] != ids[b * count + want] || confidence[b] != lp[want] || plain_tokens[b] != drafts[b]) {
+            ++failures;
+            std::cerr << "FAIL couple_sparse: row " << b << " drafted " << drafts[b] << " (" << confidence[b] << "), oracle "
+                      << ids[b * count + want] << " (" << lp[want] << "), plain sampling " << plain_tokens[b] << "\n";
+        }
+    }
+    std::cout << "coupled sparse drafts n=" << count << " step=" << step << " B=" << batch << (mapped ? " mapped" : "") << ": "
+              << (failures == 0 ? "the oracle's and plain sampling's" : "MISMATCH") << " (" << off_best
+              << " off the best rank, " << close << " too close to judge)\n";
+    return failures;
+}
+
 } // namespace
 
 INFERNIX_OP_TEST(gumbel_speculation) {
@@ -645,6 +737,10 @@ INFERNIX_OP_TEST(gumbel_speculation) {
         failures += coupled_draws_case(7, 5, true, false, rng);
         failures += coupled_draws_case(7, 8, false, true, rng, true);
         failures += coupled_draws_case(7, 5, true, true, rng, true);
+        for (int step = 0; step < 4; ++step) {
+            failures += couple_sparse_case(4, 8, step, true, rng);
+            failures += couple_sparse_case(step == 3 ? 1 : 16, 5, step, false, rng);
+        }
         failures += couple_drafts_case(4, 0, false, rng);
         failures += couple_drafts_case(5, 1, true, rng);
         failures += couple_drafts_case(6, 2, false, rng);

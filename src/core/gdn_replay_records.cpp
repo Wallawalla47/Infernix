@@ -35,6 +35,7 @@ void validate_spec(const GdnReplayRecordSpec& spec) {
     require_positive(spec.value_heads, "value head count");
     require_positive(spec.key_dim, "key dimension");
     require_positive(spec.value_dim, "value dimension");
+    require_positive(spec.steps, "step count");
     if (spec.record_capacity > kMaximumRecordCapacity) {
         throw std::invalid_argument("GDN replay record capacity exceeds eight rows");
     }
@@ -42,6 +43,23 @@ void validate_spec(const GdnReplayRecordSpec& spec) {
         throw std::invalid_argument("GDN replay value heads must be grouped by Q/K heads");
     }
     (void)checked_outer_extent(spec);
+}
+
+// The planes' shapes at `width` columns and `outer` layer rows.
+std::array<std::int32_t, 4> key_shape(const GdnReplayRecordSpec& spec, std::int32_t width, std::int32_t outer) {
+    return {spec.key_dim * spec.steps, spec.qk_heads, width, outer};
+}
+
+std::array<std::int32_t, 4> value_shape(const GdnReplayRecordSpec& spec, std::int32_t width, std::int32_t outer) {
+    return {spec.value_dim * spec.steps, spec.value_heads, width, outer};
+}
+
+std::array<std::int32_t, 4> gate_shape(const GdnReplayRecordSpec& spec, std::int32_t width, std::int32_t outer) {
+    return {1 + spec.steps, spec.value_heads, width, outer};
+}
+
+Tensor plane(void* data, DType dtype, const std::array<std::int32_t, 4>& shape) {
+    return Tensor(data, dtype, {shape[0], shape[1], shape[2], shape[3]});
 }
 
 void require_region(const TensorRegion& region, DType dtype,
@@ -77,13 +95,9 @@ void validate_layout(const GdnReplayRecordLayout& layout) {
     const std::int32_t outer = checked_outer_extent(layout.spec);
     require_region(layout.conv, DType::BF16,
                    {layout.spec.conv_channels, layout.spec.width, outer, 1}, "conv");
-    require_region(layout.key, DType::BF16,
-                   {layout.spec.key_dim, layout.spec.qk_heads, layout.spec.width, outer}, "key");
-    require_region(layout.value, DType::BF16,
-                   {layout.spec.value_dim, layout.spec.value_heads, layout.spec.width, outer},
-                   "value");
-    require_region(layout.gate, DType::FP32, {2, layout.spec.value_heads, layout.spec.width, outer},
-                   "gate");
+    require_region(layout.key, DType::BF16, key_shape(layout.spec, layout.spec.width, outer), "key");
+    require_region(layout.value, DType::BF16, value_shape(layout.spec, layout.spec.width, outer), "value");
+    require_region(layout.gate, DType::FP32, gate_shape(layout.spec, layout.spec.width, outer), "gate");
 
     const TensorRegion* regions[] = {&layout.conv, &layout.key, &layout.value, &layout.gate};
     for (std::size_t i = 0; i < std::size(regions); ++i) {
@@ -102,13 +116,14 @@ GdnReplayRecordLayout plan_gdn_replay_records(LayoutBuilder& builder,
     layout.spec = spec;
     layout.conv = builder.add_tensor(DType::BF16, {spec.conv_channels, spec.width, outer},
                                      kRecordAlignment, "GDN replay conv records");
-    layout.key  = builder.add_tensor(DType::BF16, {spec.key_dim, spec.qk_heads, spec.width, outer},
-                                     kRecordAlignment, "GDN replay key records");
-    layout.value =
-        builder.add_tensor(DType::BF16, {spec.value_dim, spec.value_heads, spec.width, outer},
-                           kRecordAlignment, "GDN replay value records");
-    layout.gate = builder.add_tensor(DType::FP32, {2, spec.value_heads, spec.width, outer},
-                                     kRecordAlignment, "GDN replay gate records");
+    const auto key = key_shape(spec, spec.width, outer), value = value_shape(spec, spec.width, outer),
+               gate = gate_shape(spec, spec.width, outer);
+    layout.key   = builder.add_tensor(DType::BF16, {key[0], key[1], key[2], key[3]}, kRecordAlignment,
+                                      "GDN replay key records");
+    layout.value = builder.add_tensor(DType::BF16, {value[0], value[1], value[2], value[3]}, kRecordAlignment,
+                                      "GDN replay value records");
+    layout.gate  = builder.add_tensor(DType::FP32, {gate[0], gate[1], gate[2], gate[3]}, kRecordAlignment,
+                                      "GDN replay gate records");
     return layout;
 }
 
@@ -142,9 +157,9 @@ GdnReplayRecords GdnReplayRecords::narrowed(std::int32_t width, std::int32_t row
     result.spec.record_capacity = rows;
     const std::int32_t outer    = checked_outer_extent(result.spec);
     result.conv                 = Tensor(conv.data, DType::BF16, {spec.conv_channels, width, outer});
-    result.key   = Tensor(key.data, DType::BF16, {spec.key_dim, spec.qk_heads, width, outer});
-    result.value = Tensor(value.data, DType::BF16, {spec.value_dim, spec.value_heads, width, outer});
-    result.gate  = Tensor(gate.data, DType::FP32, {2, spec.value_heads, width, outer});
+    result.key   = plane(key.data, DType::BF16, key_shape(spec, width, outer));
+    result.value = plane(value.data, DType::BF16, value_shape(spec, width, outer));
+    result.gate  = plane(gate.data, DType::FP32, gate_shape(spec, width, outer));
     return result;
 }
 

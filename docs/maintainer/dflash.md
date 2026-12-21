@@ -7,7 +7,8 @@ Infernix implements DFlash and DFlash2 as optional components of the
 (`Inkling2LoopForCausalLM`) as a companion artifact loaded beside the main one
 ([Qwen3.8-Flash-Next](#qwen38-flash-next), [Inkling 2 Mini](#inkling-2-mini)). A Qwen4 artifact may instead bundle
 its DFlash2 drafter as its own `dflash2` component (Qwen4-35B-A3B's, whose drafter is causal within its block and
-whose features may be the next layer's mixer inputs: [Qwen4-35B-A3B design](qwen4_35b_a3b-design.md#34-semantic-questions)). Their
+whose features may be the next layer's mixer inputs: [Qwen4-35B-A3B design](qwen4_35b_a3b-design.md#34-semantic-questions)). A drafter
+for Mistral 5 Nano was built, measured and removed ([Mistral 5 Nano](#mistral-5-nano)). Their
 private config and bindings select the stored weights; startup chooses one backend, draft width
 and proposal head.
 
@@ -23,19 +24,19 @@ convolution tap/group dimensions and selector rank/top-k. The hidden width and e
 semantics come from the target. Exact fields are parsed in
 [`config.cpp`](../../src/models/qwen3_5/config.cpp).
 
-| Quantity | Official 35B-A3B DFlash | Official 27B DFlash2 | Flash-Next DFlash2 (incoai) | Inkling 2 Mini DFlash2 (incoai) |
-|---|---:|---:|---:|---:|
-| Hidden width H | 2048 | 5120 | 2560 | 2304 |
-| Draft layers | 6 | 5 | 5 | 5 |
-| Intermediate width | 6144 | 17408 | 7680 | 6912 |
-| Q heads / KV heads / head dimension | 32 / 8 / 128 | 32 / 8 / 128 | 32 / 8 / 128 | 32 / 8 / 128 |
-| Target block IDs | `[1,6,11,16,22,27,32,37]` | `[5,19,33,47,61]` | `[5,15,25,35,45]` | visits `[5,23,41]` and the final state |
-| Attention pattern | Five local layers, then one full layer | Five local layers | Five local layers | Five local layers |
-| Sliding-window scalar S | 4096 | 2048 | 2048 | 2048 |
-| Norm epsilon / RoPE theta | `1e-6` / `1e7` | `1e-6` / `1e7` | `1e-6` / `1e4` | `1e-6` / `1e4` |
-| Dynamic convolution | — | Two taps, group width 16 | Two taps, group width 16 | Two taps, group width 16 |
-| Candidate selector | Per-position argmax | Top-16 conditional path, rank 256 | Top-16 conditional path, rank 256 | Top-16 conditional path, rank 256, softcap 30 after the correction |
-| Training block (anchor + masks) | — | — | 8 | 8 |
+| Quantity | Official 35B-A3B DFlash | Official 27B DFlash2 | Flash-Next DFlash2 (incoai) | Inkling 2 Mini DFlash2 (incoai) | Mistral 5 Nano DFlash2 (TensorFold) |
+|---|---:|---:|---:|---:|---:|
+| Hidden width H | 2048 | 5120 | 2560 | 2304 | 3072 |
+| Draft layers | 6 | 5 | 5 | 5 | 5 |
+| Intermediate width | 6144 | 17408 | 7680 | 6912 | 12288 |
+| Q heads / KV heads / head dimension | 32 / 8 / 128 | 32 / 8 / 128 | 32 / 8 / 128 | 32 / 8 / 128 | 24 / 8 / 128 |
+| Target block IDs | `[1,6,11,16,22,27,32,37]` | `[5,19,33,47,61]` | `[5,15,25,35,45]` | visits `[5,23,41]` and the final state | `[0,10,19,29,39]` |
+| Attention pattern | Five local layers, then one full layer | Five local layers | Five local layers | Five local layers | Four local layers, then one full layer without RoPE |
+| Sliding-window scalar S | 4096 | 2048 | 2048 | 2048 | 4096, the full layer 16384 |
+| Norm epsilon / RoPE theta | `1e-6` / `1e7` | `1e-6` / `1e7` | `1e-6` / `1e4` | `1e-6` / `1e4` | `1e-6` / `1e4` |
+| Dynamic convolution | — | Two taps, group width 16 | Two taps, group width 16 | Two taps, group width 16 | Four taps, group width 16 |
+| Candidate selector | Per-position argmax | Top-16 conditional path, rank 256 | Top-16 conditional path, rank 256 | Top-16 conditional path, rank 256, softcap 30 after the correction | Top-16 conditional path, rank 256 (trained with 32) |
+| Training block (anchor + masks) | — | — | 8 | 8 | 16 |
 
 The current Engine accepts startup draft count K in `1..15` and concurrency B in `1..8`. The
 physical block width is `W=K+1`, containing one anchor and K masks. K is a runtime choice, not a
@@ -597,6 +598,69 @@ The short-context fits are a short context's: at 122K a verified draft costs 0.1
 the rounds verified too many drafts on short prompts (35 % accepted against 48 %). The short anchor's fit verified
 more drafts on the eight short prompts (5,090 against 4,952) for no more accepted (2,370 against 2,373): level one
 request at a time, slower with four at once.
+
+## Mistral 5 Nano
+
+Nano drafts with its MTP alone. A DFlash2 drafter was built and measured on 2026-12-20 and removed the same day,
+because MTP is faster on every prompt tried but one. The last commit with it is `ff7a81f5d`. This section keeps its
+design and results for a later drafter.
+
+The drafter was [TensorFold/NemoChonk-Nano-95B-A7B-DFlash2](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2),
+bundled in a trial artifact as its `dflash2` component and loaded only with `--spec dflash2`. It differs from the others in
+four ways. Its convolution has four taps. Its last layer attends without RoPE over up to 16,384 positions, where the
+checkpoint names no limit. Its features are the normed mixer inputs of the blocks after 0, 10, 19 and 29, and the final
+normed state. Every round runs all 16 block positions and verifies at most 7 drafts.
+
+**Stored forms.** The context K and V projections are Q8, the feature projection, attention outputs and MLPs NVFP4, the
+rest BF16: 66 objects, 1.07 GiB of device weights.
+
+**Draws.** As on Inkling 2, a sampled row's drafts take the noise of the target's own draws (`couple_draws`) and a draft is
+kept only when it equals the target's draw, so no choice of length changes a token.
+The drafter draws at half the request's temperature: its law is flatter than the target's. On seven replies sampled at
+temperature 1 and replayed offline, three drafts gave 2.047 tokens a round against 1.938 at the request's own temperature,
+seven gave 2.183 against 2.052, and always proposing the likeliest token gave 2.008 and 2.155.
+The MTP drafts the same way among its screened head's four best tokens (`speculative_couple_sparse_drafts`).
+
+**Choice of drafter.** Reference runs on one prompt set, 7 drafts and 16 candidates: TensorFold's drafter commits
+2.269 tokens a round greedy and 2.155 at temperature 1,
+[DominicVonk's](https://huggingface.co/DominicVonk/NemoChonk-Nano-95B-A7B-DFlash2) 1.569 and 1.534. Candidates 17 to 32 add
+nothing. Acceptance by position was 68.0 / 47.5 / 35.9 / 29.4 / 24.1 % against the 68.2 / 50.2 / 39.8 / 32.8 / 27.6 % its
+card gives for other prompts.
+
+**Speed.** One request, served weights, INT8 KV, `--lm-head-draft`, automatic length, RTX 5090, five prompts of 384 tokens
+at equal tokens (2026-12-20): 277.9 tok/s against 200.9 plain and 344.9 with the bundled MTP. DFlash2 leads only on JSON
+(559 against 484). A block costs about 1.1 ms more than plain decoding before any draft is verified, and MTP's chain
+accepts more on the other prompts. `--spec auto` therefore picks MTP. A block of 8 positions drafted no faster end to end
+(277.5 tok/s): it saves time and loses acceptance.
+
+**Why MTP stays ahead** (2026-12-20). The drafter predicts some texts poorly, and the port is not the cause. Given the
+engine's own features, TensorFold's drafter in BF16 hits the same positions on the same prompts: sampled-code prompt
+57 / 36 / 48 / 69 % for drafts 1 to 4 against 55 / 39 / 43 / 75 % in the engine, summary 59 / 49 / 37 / 27 % against
+57 / 47 / 40 / 21 %. Greedy and sampled requests miss alike, and writing the prompt's context in pieces of 512 columns
+changes no count. With costs fitted to the measured rounds, choosing every round's length with perfect foresight would
+give 358 tok/s on the five prompts, and 411 if the block were also free; MTP measured 344.9 and DFlash2 277.9. A
+best-first tree of the selector's candidates adds 3.9 % tokens a round at three verified columns and 6.7 % at four,
+before the cost of its extra rows. Nano's only other trained DFlash2 drafter on Hugging Face on that date is
+DominicVonk's; `lindend/NemoChonk-Nano-95B-A7B-DFlash2-A4g64` is TensorFold's in 4 bits.
+
+**The drafter's card** reports DFlash2 15 % ahead of TensorFold's own MTP on an M5 Ultra: 150.2 against 130.9 tok/s, 98.5
+plain, 2.46 tokens a round. Its acceptance is much like ours. Two other things differ (TensorFold `b25cd2e8`,
+`zig/src/families/nemochonk`):
+
+- The Mac holds every expert in memory, so a longer verification is cheap there: 9.92 ms for one column, 13.55 for five
+  (`dflash2_probs.zig`), 9 % of a pass for each extra column. Here an extra column brings its own experts over the link and
+  costs 14 to 28 % of a plain pass.
+- MTP gains 33 % over plain there and 72 % here.
+
+Saved greedy replies to the five prompts, replayed with TensorFold's 8 x 4 tree and its choice of the best tokens per
+millisecond, give 161.5 tok/s at the Mac's costs, near the card's figure. At our costs the tree gives 301.8 and a chain 299.7.
+If extra columns cost as little here as on the Mac, in proportion, the tree would give 335.5, still below the 344.8 MTP
+measured at today's costs. The card's 343 tok/s on sampled prose comes with 7.00 tokens a round, where its own acceptance
+table gives 1.91 for such prompts; it publishes no prompt or log for that row.
+
+**Round.** A request alone runs its block, reads each draft's confidence and verifies the prefix
+[`draft_depth.h`](../../src/runtime/speculative/draft_depth.h) chooses. The 15 mask rows of a block are one embedding, read
+from host memory once at startup.
 
 ## Execution flow
 

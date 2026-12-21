@@ -238,7 +238,7 @@ def test_sensitivity_verdict_does_not_depend_on_order_for_equal_basenames(tmp_pa
 
 def test_specdist_refuses_zero_samples_and_disjoint_outputs_are_inconclusive(tmp_path, monkeypatch) -> None:
     from types import SimpleNamespace
-    args = SimpleNamespace(spec_args=["--spec", "x"], samples=0, serve="s", artifact="a", server_args=[],
+    args = SimpleNamespace(spec_args=["--spec", "x"], samples=0, serve="s", artifact="a", server_args=[], mistral5=False,
                            log=tmp_path / "log")
     started = []
     monkeypatch.setattr(iqs_e2e, "server", lambda *a, **k: started.append(1))
@@ -265,14 +265,14 @@ def test_specdist_refuses_zero_samples_and_disjoint_outputs_are_inconclusive(tmp
         yield arm
 
     monkeypatch.setattr(iqs_e2e, "server", fake_server)
-    monkeypatch.setattr(iqs_e2e, "sample", lambda client, prompts, samples, arm: [
+    monkeypatch.setattr(iqs_e2e, "sample", lambda client, prompts, samples, arm, mistral5: [
         [f"{client}{p}-{i}" for i in range(samples)] for p in range(len(prompts))])
     args.samples = 20
     result = iqs_e2e.check_specdist(args)
     assert not result["passed"] and result["inconclusive"] and result["dof"] == [0, 0, 0, 0]
 
     # RX-1413: identical-looking arms pass only when the speculative arm drafted and the plain one did not
-    monkeypatch.setattr(iqs_e2e, "sample", lambda client, prompts, samples, arm: [
+    monkeypatch.setattr(iqs_e2e, "sample", lambda client, prompts, samples, arm, mistral5: [
         ["a" if i % 2 else "b" for i in range(samples)] for _ in prompts])
     assert iqs_e2e.check_specdist(args)["passed"]
     for spec, plain, text in ((0.0, 0.0, "drafted no tokens"), (None, 0.0, "reports no draft counter"),
@@ -317,6 +317,35 @@ def test_a_failed_batch_returns_without_waiting_for_requests_in_flight(monkeypat
         assert time.monotonic() - started < 10
     finally:
         release.set()
+
+
+def test_nano_reasoning_is_part_of_the_short_sample_and_identity(monkeypatch):
+    import io
+    import urllib.request
+
+    bodies = []
+
+    def send(request, **kwargs):
+        body = json.loads(request.data)
+        bodies.append(body)
+        # Same concatenated text, different boundary. The answer can be empty.
+        message = {"reasoning_content": "xy", "content": None}
+        if body.get("seed", 0) % 4:
+            message = {"reasoning_content": "x", "content": "y"}
+        return io.BytesIO(json.dumps({"choices": [{"message": message}]}).encode())
+
+    monkeypatch.setattr(urllib.request, "urlopen", send)
+    client = iqs_e2e.Client("http://test", "nano")
+    samples = iqs_e2e.sample(client, ["short"], 2, arm=0, mistral5=True)
+    assert len(set(samples[0])) == 2
+    assert all(b["reasoning_effort"] == "low" and "enable_thinking" not in b and b["max_tokens"] == 4
+               for b in bodies)
+    for group in iqs_e2e.identity_requests(True):
+        assert all(row["reasoning_effort"] == "low" for row in group)
+    iqs_e2e.run_tasks(client, 1, 1, True)
+    assert [(b["max_tokens"], b["thinking_budget"]) for b in bodies[-2:]] == [(400, 256), (8, 1)]
+    iqs_e2e.sample(client, ["other"], 1, arm=1, mistral5=False)
+    assert bodies[-1]["enable_thinking"] is False and "reasoning_effort" not in bodies[-1]
 
 
 def test_specdist_arms_draw_from_disjoint_seed_streams() -> None:

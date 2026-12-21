@@ -4,6 +4,9 @@ infernix_test_includes(infernix_linear_test_support)
 infernix_op_oracle_options(infernix_linear_test_support)
 target_link_libraries(infernix_linear_test_support PUBLIC infernix_ops)
 
+infernix_add_family_op_test(infernix_load_weight_test FAMILY linear
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_load_weight.cpp")
+
 infernix_add_family_op_test(infernix_linear_q4_a16_test FAMILY linear
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q4_a16.cpp"
   LIBRARIES infernix_linear_test_support)
@@ -82,10 +85,20 @@ infernix_add_family_op_test(infernix_fp8_a8_pair_repeat_test FAMILY linear
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_fp8_a8_pair_repeat.cu"
   LIBRARIES infernix_linear_test_support)
 
-# MXFP8 (fp8_e4m3fn_g32_e8m0) with 16-bit activations: NVIDIA FP4-Local's Flash-Next shapes.
+# MXFP8 (fp8_e4m3fn_g32_e8m0) with 16-bit activations: NVIDIA FP4-Local's Flash-Next shapes and Mistral 5's.
 infernix_add_family_op_test(infernix_linear_mxfp8_a16_test FAMILY linear
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mxfp8_a16.cpp" "${CMAKE_CURRENT_LIST_DIR}/../dirty_shared_memory.cu"
   LIBRARIES infernix_linear_test_support)
+
+infernix_add_family_op_test(infernix_mxfp8_activation_test FAMILY linear
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mxfp8_activation.cpp"
+  LIBRARIES infernix_linear_test_support)
+set_tests_properties(infernix_mxfp8_activation_test PROPERTIES SKIP_RETURN_CODE 77)
+
+infernix_add_family_op_test(infernix_mxfp8_product_test FAMILY linear
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_mxfp8_product.cpp"
+  LIBRARIES infernix_linear_test_support)
+set_tests_properties(infernix_mxfp8_product_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 300)
 
 # f16-accumulate-prefill (FP16 Tensor Cores, FP16 chunk sums, FP32 carry) on the FP8 and MXFP8
 # problems: FP64 oracle beside the exact route's error, encoder exactness, worst-case overflow,
@@ -135,7 +148,8 @@ infernix_add_family_op_test(infernix_tma_staging_test FAMILY linear NO_TEST
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tma_staging.cu")
 if(WIN32)
   foreach(tma_test infernix_linear_fp8_a8_test infernix_linear_fp8_a16_test infernix_fp8_a8_pair_repeat_test
-          infernix_linear_mxfp8_a16_test infernix_linear_f16_accumulate_test infernix_linear_nvfp4_a4_test
+          infernix_linear_mxfp8_a16_test infernix_mxfp8_product_test
+          infernix_linear_f16_accumulate_test infernix_linear_nvfp4_a4_test
           infernix_nvfp4_tma_staging_race_test infernix_tma_moe_overlap_test infernix_linear_bf16_a16_test
           infernix_linear_bf16_p12_test)
     string(REGEX REPLACE "^infernix_(.*)_test$" "\\1" tma_member "${tma_test}")

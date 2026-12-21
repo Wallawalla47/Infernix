@@ -53,6 +53,10 @@ enum class QType : std::uint16_t {
     // GGUF Q5_0 blocks (an FP16 scale, a word of fifth bits, 16 bytes of low nibbles; codes q - 16): the down
     // matrices of the routed experts in Unsloth's Dynamic GGUFs (down only; core/ggml_format.h).
     GGML_Q5_0 = 27,
+    // MXFP4 weights (Mistral 5's routed experts): E2M1 codes, two a byte with the even element in the low nibble,
+    // and one UE8M0 power-of-two scale per 32 K elements of a row, words in [3, 246] (tensor-formats.md;
+    // tools/artifact/codecs/mxfp4_expert.py). Stored only in mxfp4_expert_rg16_v1 banks.
+    MXFP4_E2M1_G32_E8M0 = 28,
 };
 
 // Whether `format` is a row-scaled FP8 format (row_scale_v1: BF16 or FP32 row multipliers).
@@ -108,6 +112,12 @@ enum class QuantLayout : std::uint16_t {
     // 16 i + g's at 2 g, row 16 i + g + 8's at 2 g + 1). The values are row_split_k128_v1's at k = padded k; whole
     // tiles of rows own k code bytes and k / 16 scale bytes a row.
     Q8Tiles16 = 15,
+    // mxfp4_expert_rg16_v1 (MXFP4_E2M1_G32_E8M0 only): [experts, hidden, intermediate] banks of 4 KiB-aligned records
+    // of ungated experts: the up rows [intermediate, hidden], then the down rows [hidden, intermediate], as 16-row
+    // groups of 272-byte units per 32-element K block (256 code bytes as eight 32-byte quads, byte j of quad q holding
+    // row j / 4 in its low nibble and row 8 + j / 4 in its high nibble at k = 32 b + 4 q + j % 4, then the 16 rows'
+    // UE8M0 scales), row-group major, block ascending (tools/artifact/codecs/mxfp4_expert.py).
+    Mxfp4ExpertRg16 = 16,
 };
 
 // Whether `layout` stores a matrix of GGUF blocks (ggml_rows_v1 or ggml_tiles16_v1).
@@ -119,7 +129,8 @@ enum class QuantLayout : std::uint16_t {
 [[nodiscard]] constexpr bool is_expert_bank_layout(QuantLayout layout) noexcept {
     return layout == QuantLayout::ExpertRg16 || layout == QuantLayout::GgmlExpertIq4Nl ||
            layout == QuantLayout::GgmlExpertQ2_0 || layout == QuantLayout::GgmlExpertQ5_0 ||
-           layout == QuantLayout::Fp8ExpertB128 || layout == QuantLayout::Mxfp8ExpertRg16;
+           layout == QuantLayout::Fp8ExpertB128 || layout == QuantLayout::Mxfp8ExpertRg16 ||
+           layout == QuantLayout::Mxfp4ExpertRg16;
 }
 
 struct Weight {

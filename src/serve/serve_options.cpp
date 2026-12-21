@@ -3,6 +3,7 @@
 #include "product/config/config_file.h"
 #include "product/kv_window_options.h"
 #include "product/logits_options.h"
+#include "product/weights_options.h"
 #include "product/loop_options.h"
 #include "product/speculative_options.h"
 
@@ -75,6 +76,7 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--a16-activations", false},
     ServeOptionArity{"--a8-activations", false},
     ServeOptionArity{"--q8-weights", false},
+    ServeOptionArity{"--weights"},
     ServeOptionArity{"--embedding-host", false},
     ServeOptionArity{"--context-cost-presets"},
     ServeOptionArity{"--ablate"},
@@ -284,6 +286,7 @@ KvCacheStorage parse_kv_dtype(const char* text) {
     if (value == "bf16") { return KvCacheStorage::BFloat16; }
     if (value == "int8") { return KvCacheStorage::Int8Group64; }
     if (value == "fp8") { return KvCacheStorage::Fp8E4M3Row256; }
+    if (value == "fp8-blocked") { return KvCacheStorage::Fp8Blocked; }
     if (value == "nvfp4") { return KvCacheStorage::Nvfp4Group16; }
     if (value == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
     if (value == "vq2") { return KvCacheStorage::Vq2; }
@@ -350,7 +353,8 @@ std::string serve_usage_text(const char* argv0) {
            "  --prefill-groups on|off    on (default): prompts admitted together prefill their\n"
            "                             last units in one call where the model admits it, so\n"
            "                             the set finishes sooner and the last one's first token\n"
-           "                             comes earlier, the first ones' later; off: one per call\n"
+           "                             comes earlier, the first ones' later; off: one per call.\n"
+           "                             Mistral 5 Nano: with --fast-path prefill-groups\n"
            "  --prefill-chunk N          prefill chunk size: Muse 1-2048, other models multiple of 128\n"
            "                             (default 16384 with offloaded experts; 4096 on\n"
            "                             Inkling 2 and on Qwen4-35B-A3B with resident\n"
@@ -388,16 +392,13 @@ std::string serve_usage_text(const char* argv0) {
            "                             (qualification and timing runs; repeatable)\n"
            "  --no-fast-path NAME        leave this selected fast path out of the default\n"
            "                             route (leave-one-out timing runs; repeatable)\n"
-           "  --expert-a4-activations    nvidia/Qwen3.8-Flash-Next-FP4-Local and Qwen4-35B-A3B\n"
-           "                             (resident experts) only: run the routed experts with\n"
-           "                             4-bit (NVFP4) activations, using the checkpoint's\n"
-           "                             calibrated static activation scales (FP4-Local: every\n"
-           "                             call; Qwen4-35B-A3B: prompts only, with Dense8's\n"
-           "                             dense prompt projections on 8-bit activations as\n"
-           "                             --a8-activations; decode and verification stay\n"
-           "                             16-bit). Lossier; changes the\n"
-           "                             output. No other artifact supports it (default:\n"
-           "                             16-bit activations)\n"
+           "  --expert-a4-activations    On Mistral 5 Nano, quantize prompt expert inputs\n"
+           "                             to MXFP4 in groups of 32 when the artifact allows\n"
+           "                             it. Decode and verification keep 16-bit inputs.\n"
+           "                             NVIDIA FP4-Local uses static NVFP4 scales on every\n"
+           "                             call. Resident Qwen4-35B-A3B uses static NVFP4 on\n"
+           "                             prompts and Dense8 also uses 8-bit dense prompt\n"
+           "                             projections. Can reduce quality. Off by default.\n"
            "  --a16-activations          16-bit activations where the checkpoint specifies\n"
            "                             fewer bits: Qwen3.8-Flash-Next routed experts that are\n"
            "                             NVIDIA's W4A4 NVFP4 (Dense8, recipe A, NVFP4-QAD and its\n"
@@ -439,6 +440,13 @@ std::string serve_usage_text(const char* argv0) {
            "                             a route refuse it (default: off; on for Qwen4-35B-A3B\n"
            "                             Dense8, whose default route takes it; --a16-activations\n"
            "                             keeps its 16-bit-class routes)\n"
+           "                             Nano experiment uses MXFP8 inputs on checkpoint-scaled\n"
+           "                             dense and routed expert products at all widths.\n"
+           "                             Expert misses run on the GPU. Use explicit MTP.\n"
+           "  --weights SET              Mistral 5 dense matrices: dense8 (the default, all large ones in 8 bits),\n"
+           "                             mixed8 (attention and feed-forward in 8 bits) or exact (as stored)\n"
+           "                             Lossless uses exact. Reference uses mixed8 if omitted.\n"
+           "                             (--lossless requires exact and selects it if omitted)\n"
            "  --q8-weights               8-bit weights where they measured faster: Inkling 2's\n"
            "                             attention input and output projections and head become\n"
            "                             int8 with an FP16 scale per 32 values at load\n"
@@ -526,8 +534,8 @@ std::string serve_usage_text(const char* argv0) {
            "                             dense MLP projection it targets computes W x + s B(A x)\n"
            "                             exactly; the artifact is unchanged. Qwen3.5 dense models\n"
            "                             (the 27Bs), Qwen4-35B-A3B (attention, Gated DeltaNet\n"
-           "                             and shared expert, experts resident or offloaded) and\n"
-           "                             Inkling 2 (attention and message gates); --lossless\n"
+           "                             and shared expert, experts resident or offloaded),\n"
+           "                             Inkling 2 and Mistral 5 Nano. --lossless\n"
            "                             computes it as PEFT does (docs/lora.md)\n"
            "  --claude-code-prompt as-sent|local\n"
            "                             Anthropic Messages from Claude Code: keep its system\n"
@@ -564,7 +572,7 @@ std::string serve_usage_text(const char* argv0) {
            "                             byte-identical to the standard engine. Not combinable\n"
            "                             with --lossless; startup-fixed (graphs bake the hooks)\n"
            "  --dynamic-ablation on|off  on (Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B,\n"
-           "                             Qwen3.8-Flash-Next;\n"
+           "                             Qwen3.8-Flash-Next and Mistral 5 Nano,\n"
            "                             --ablate, gated): each\n"
            "                             request runs on the stock model unless the gate, read\n"
            "                             at the end of one of its user messages, sends it to\n"
@@ -588,21 +596,19 @@ std::string serve_usage_text(const char* argv0) {
            "                             available, until --ram-free-mib is, and take it\n"
            "                             back once --ram-free-mib plus 1 GiB stays free;\n"
            "                             off keeps their startup sizes\n"
-           "  --cpu-rates saved|measure  Qwen3.8-Flash-Next: saved (default) takes the CPU\n"
-           "                             expert team's rates from the saved quiet settle\n"
-           "                             beside the expert state when there is one, with\n"
-           "                             no readings at startup; measure reads them at\n"
-           "                             every start (each reading waits up to 20 s for a\n"
-           "                             quiet CPU)\n"
+           "  --cpu-rates saved|measure  Qwen4 and Mistral 5 CPU expert teams. Saved\n"
+           "                             (default) uses matching rates beside the expert\n"
+           "                             state or measures on first use. Measure probes\n"
+           "                             at every start. Qwen4 can wait up to 20 s per\n"
+           "                             reading for a quiet CPU.\n"
            "  --expert-ram-mib N|auto    Offloaded experts: Host RAM in MiB for the routed\n"
            "                             experts (auto: what --ram-free-mib and the other\n"
            "                             pins leave); less than all of them need reads the\n"
            "                             rest from the artifact (the SSD tier)\n"
            "  --expert-ram-layout exclusive|full\n"
-           "                             Offloaded experts VRAM cannot hold (Qwen3.8-Flash-Next,\n"
-           "                             Qwen3.5-122B-A10B): exclusive keeps in RAM only the\n"
-           "                             experts VRAM does not hold; full keeps a RAM copy of\n"
-           "                             every expert (more RAM)\n"
+           "                             Offloaded experts. Exclusive reduces duplication\n"
+           "                             between RAM and VRAM. Full keeps a RAM copy of\n"
+           "                             each expert when possible.\n"
            "                             (default " + std::string(kExpertRamLayoutDefaults) + ")\n"
            "  --expert-pin-mib N|auto    Offloaded experts: at most this much of the experts'\n"
            "                             RAM page-locked for the GPU; the rest stays in RAM\n"
@@ -631,16 +637,15 @@ std::string serve_usage_text(const char* argv0) {
            "                             (~0.6 GiB on an RTX 5090) for the expert cache,\n"
            "                             or the KV of --kv-capacity auto (may move to\n"
            "                             system memory if another program needs VRAM)\n"
-           "  --expert-tail-skip R       Offloaded experts (Qwen3.8-Flash-Next, Qwen3.5-122B):\n"
-           "                             trade quality for decode speed by skipping a routed\n"
-           "                             expert missing from VRAM that every token of a decode\n"
-           "                             round routes at top-k rank R or lower (1 to k-1; k is\n"
-           "                             10 on Flash-Next, 8 on the 122B). Changes the output; not\n"
-           "                             with --reproducible. Default off; Strata's\n"
-           "                             default is 7\n"
+           "  --expert-tail-skip R       Skip a cold expert used only at ranks R and below\n"
+           "                             in decode and verification. R is zero-based, 1..9\n"
+           "                             on Flash-Next and Mistral 5 Nano, 1..7 on the 122B.\n"
+           "                             Nano skips jobs of up to eight entries on the CPU-\n"
+           "                             assisted route. Output depends on cache contents.\n"
+           "                             Off by default. Excludes --reproducible.\n"
            "  --kv-dtype T               KV storage: bf16 (default; Muse Glimmer 1.5: int8) | bf16p |\n"
-           "                             int8 | fp8 | nvfp4 | k8v4 | vq2 | k4v2; bf16 stores K as\n"
-           "                             BF16 and V as FP16\n"
+           "                             int8 | fp8 | nvfp4 | k8v4 | vq2 | k4v2 | fp8-blocked\n"
+           "                             (Mistral 5 only); bf16 stores K as BF16 and V as FP16\n"
            "                             (exact for 2^-17 <= |v| < 2^16), with --lossless V as\n"
            "                             BF16; bf16p stores bf16's values in 23 % fewer bytes (12\n"
            "                             bits a value; same output as bf16; a request with a KV\n"
@@ -728,7 +733,7 @@ std::string serve_usage_text(const char* argv0) {
            "                             150, 0 turns it off (Inkling 2: 0 with --lossless);\n"
            "                             Qwen3.8-Flash-Next and Qwen4-35B-A3B:\n"
            "                             default 0, refused with --reproducible and\n"
-           "                             --lossless\n"
+           "                             --lossless; Mistral 5 Nano: default 0\n"
            "  --cache-host-state fp32|fp24|bf16\n"
            "                             host tier form of snapshot recurrent state: fp24\n"
            "                             and bf16 shrink each 27B snapshot by 36 and 72 MiB\n"
@@ -807,18 +812,23 @@ std::string serve_usage_text(const char* argv0) {
            "                             (auto: 16), each branch on a lane of its own past\n"
            "                             --max-concurrency (7 or less); tokens identical to\n"
            "                             plain decoding. Measured no faster than chains on\n"
-           "                             Qwen4-35B-A3B and Inkling 2 (off by default)\n"
+           "                             Qwen4-35B-A3B and Inkling 2 (off by default).\n"
+           "                             Mistral 5 Nano: one size, 4-32, for one-request\n"
+           "                             rounds of --spec mtp (no auto)\n"
            "  --draft-tree-paths N       most branches per tree, 2-8 (default 8; Flash-Next,\n"
-           "                             Qwen4-35B-A3B and Inkling 2: at most 3)\n"
+           "                             Qwen4-35B-A3B, Inkling 2 and Nano: at most 3)\n"
            "  --ngram-draft-tokens N     propose N verified ngram copies per round, 1-63 (0 off;\n"
            "                             Qwen3.8-Flash-Next, Qwen4-35B-A3B and Inkling 2: 1-15);\n"
            "                             auto: the configuration's measured window and minimum\n"
-           "                             match (Qwen3.8-27B / Qwen3.6-35B-A3B)\n"
+           "                             match (Qwen3.8-27B / Qwen3.6-35B-A3B). Mistral 5\n"
+           "                             Nano: 1-7, and --spec auto takes 7 unless this\n"
+           "                             option is given\n"
            "  --ngram-min-match N        minimum ngram match length, 4-64\n"
            "  --ngram-tree-nodes N       where ngram copy sources continue differently, verify\n"
            "                             them as one tree of N tokens, 4-32 (Qwen3.8-Flash-Next:\n"
            "                             one row per path, at most 3; Inkling 2: one row per\n"
-           "                             path, each on a lane of its own, at most 3); same\n"
+           "                             path, each on a lane of its own, at most 3; Mistral\n"
+           "                             5 Nano: one row per path, at most 3); same\n"
            "                             output distribution (default 0 = off)\n"
            "  --ngram-archive-mib N      MiB of retained source archive for ngram proposals\n"
            "  --ngram-session-mib N      MiB session-scoped ngram source budget (default 128);\n"
@@ -861,8 +871,9 @@ std::string serve_usage_text(const char* argv0) {
            "                             Qwen4-35B-A3B\n"
            "  --tool-parameter-names M   open (default) | declared: on the constrained tool\n"
            "                             route a non-strict tool that declares parameters\n"
-           "                             names only those, and a value keeps a quoted\n"
-           "                             <parameter=NAME> line its call cannot take\n"
+           "                             names only those, each once in any order. Nano\n"
+           "                             limits top-level JSON keys. Qwen also keeps a\n"
+           "                             quoted <parameter=NAME> line it cannot take\n"
            "  --restore-reasoning        give a Chat Completions assistant message sent\n"
            "                             back without its reasoning the reasoning this\n"
            "                             server generated for it (a tool call by its call\n"
@@ -968,6 +979,7 @@ void refuse_unsupported_options(const ServeOptions& options, std::string_view ar
         : architecture == "Qwen4ExpForCausalLM"   ? infernix::option_models(OptionModel::FlashNext)
         : architecture == "Qwen4MoeForCausalLM"   ? infernix::option_models(OptionModel::Qwen4Moe)
         : architecture == "Inkling2LoopForCausalLM" ? infernix::option_models(OptionModel::Inkling2)
+        : architecture == "MistralLarge5ForCausalLM" ? infernix::option_models(OptionModel::Mistral5)
                                                     : infernix::OptionModels{0};
     if (possible == 0) { return; }
     const std::string_view prefix = possible == infernix::option_models(OptionModel::Inkling2) ? "Inkling 2: " : "";
@@ -1060,6 +1072,10 @@ ServeOptions parse_serve_options(int argc, char** argv, product::ArtifactArchite
         };
         if (find_option(arg) == nullptr) { throw std::invalid_argument("unknown argument: " + arg); }
         // Options parsed outside the chain below: MSVC refuses an if/else-if chain nested more than 128 deep (C1061).
+        if (arg == "--weights") {
+            options.weights = product::parse_mistral5_weights(require_value("--weights"));
+            continue;
+        }
         if (arg == "--cpu-rates") {
             const std::string mode = require_value("--cpu-rates");
             if (mode != "saved" && mode != "measure") { throw std::invalid_argument("--cpu-rates must be saved or measure"); }

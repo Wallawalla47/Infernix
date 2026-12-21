@@ -1,5 +1,8 @@
 #include "core/device.h"
+#include "core/pinned_upload.h"
 
+#include <array>
+#include <algorithm>
 #include <cuda_runtime.h>
 
 #include <atomic>
@@ -153,6 +156,82 @@ int check_upload_snapshot(const infernix::DeviceContext& ctx) {
     CUDA_CHECK(cudaFreeHost(back));
     CUDA_CHECK(cudaFree(dst));
     CUDA_CHECK(cudaFreeHost(src));
+    return failures;
+}
+
+// upload_pinned_group: every destination gets its own bytes as they were at the call, behind a held stream, with odd
+// sizes, misaligned destinations and an empty entry, and nothing beside them is written.
+int check_upload_group(const infernix::DeviceContext& ctx) {
+    constexpr std::size_t kBytes = 1 << 16;
+    unsigned char *src = nullptr, *dst = nullptr, *back = nullptr;
+    CUDA_CHECK(cudaMallocHost(&src, kBytes));
+    CUDA_CHECK(cudaMalloc(&dst, kBytes));
+    CUDA_CHECK(cudaMallocHost(&back, kBytes));
+    const auto value = [](std::size_t i) { return static_cast<unsigned char>(i * 131 + (i >> 8) * 17 + 1); };
+    for (std::size_t i = 0; i < kBytes; ++i) { src[i] = value(i); }
+    struct Part { std::size_t to, from, bytes; };
+    const Part parts[] = {{0, 5, 4}, {260, 1024, 24003}, {30000, 7, 0}, {40004, 33333, 77}};
+    std::array<infernix::PinnedUpload, 4> uploads;
+    for (std::size_t g = 0; g < 4; ++g) { uploads[g] = {dst + parts[g].to, src + parts[g].from, parts[g].bytes}; }
+    CUDA_CHECK(cudaMemsetAsync(dst, 0, kBytes, ctx.stream));
+    std::atomic<bool> release{false};
+    CUDA_CHECK(cudaLaunchHostFunc(ctx.stream, hold_stream, &release));
+    infernix::upload_pinned_group(uploads, ctx.stream);
+    std::fill_n(src, kBytes, static_cast<unsigned char>(0xEE));
+    release.store(true);
+    CUDA_CHECK(cudaMemcpyAsync(back, dst, kBytes, cudaMemcpyDeviceToHost, ctx.stream));
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+    std::vector<unsigned char> expected(kBytes, 0);
+    for (const auto& p : parts) {
+        for (std::size_t i = 0; i < p.bytes; ++i) { expected[p.to + i] = value(p.from + i); }
+    }
+    int failures = 0;
+    for (std::size_t i = 0; i < kBytes && !failures; ++i) {
+        if (back[i] != expected[i]) {
+            std::cerr << "upload_pinned_group byte " << i << " = " << int(back[i]) << ", not " << int(expected[i]) << '\n';
+            ++failures;
+        }
+    }
+    CUDA_CHECK(cudaFreeHost(back));
+    CUDA_CHECK(cudaFree(dst));
+    CUDA_CHECK(cudaFreeHost(src));
+    return failures;
+}
+
+// store_pinned_group: each source's words reach its own pinned destination and nothing beside them is written, with an
+// empty entry and sizes off the block's, and a size that is no whole word is refused.
+int check_store_group(const infernix::DeviceContext& ctx) {
+    constexpr std::size_t kWords = 4096;
+    std::uint32_t *src = nullptr, *dst = nullptr;
+    CUDA_CHECK(cudaMalloc(&src, kWords * 4));
+    CUDA_CHECK(cudaMallocHost(&dst, kWords * 4));
+    std::vector<std::uint32_t> words(kWords), expected(kWords, 0xEEEEEEEEU);
+    for (std::size_t i = 0; i < kWords; ++i) { words[i] = static_cast<std::uint32_t>(i * 2654435761U + 3); }
+    CUDA_CHECK(cudaMemcpy(src, words.data(), kWords * 4, cudaMemcpyHostToDevice));
+    std::copy(expected.begin(), expected.end(), dst);
+    struct Part { std::size_t to, from, count; };
+    const Part parts[] = {{0, 9, 1}, {3, 100, 127}, {140, 0, 0}, {150, 1000, 700}, {900, 2000, 128}};
+    std::array<infernix::PinnedResult, 5> results;
+    for (std::size_t g = 0; g < 5; ++g) {
+        const auto& p = parts[g];
+        results[g]    = {dst + p.to, src + p.from, p.count * 4};
+        for (std::size_t i = 0; i < p.count; ++i) { expected[p.to + i] = words[p.from + i]; }
+    }
+    infernix::store_pinned_group(results, ctx.stream);
+    CUDA_CHECK(cudaStreamSynchronize(ctx.stream));
+    int failures = 0;
+    if (!std::equal(expected.begin(), expected.end(), dst)) {
+        std::cerr << "store_pinned_group delivered other words\n";
+        ++failures;
+    }
+    try {
+        const infernix::PinnedResult odd{dst, src, 6};
+        infernix::store_pinned_group({&odd, 1}, ctx.stream);
+        std::cerr << "store_pinned_group accepted a partial word\n";
+        ++failures;
+    } catch (const std::invalid_argument&) {}
+    CUDA_CHECK(cudaFreeHost(dst));
+    CUDA_CHECK(cudaFree(src));
     return failures;
 }
 
@@ -477,7 +556,7 @@ int main(int argc, char** argv) {
     failures += check_context(ctx, "ctx");
     failures += check_pinned_gate(ctx);
     failures += check_memory_exhausted(ctx);
-    failures += check_upload_snapshot(ctx);
+    failures += check_upload_snapshot(ctx) + check_upload_group(ctx) + check_store_group(ctx);
     int* device_value = nullptr;
     int* host_value   = nullptr;
     CUDA_CHECK(cudaMalloc(&device_value, sizeof(int)));

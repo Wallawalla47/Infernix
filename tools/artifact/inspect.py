@@ -99,9 +99,8 @@ def compare_artifacts(first: Artifact, second: Artifact) -> dict:
     for key in sorted(set(ua) & set(ub)):
         x, y = ua[key], ub[key]
         xa, ya = x.get("auxiliaries", {}), y.get("auxiliaries", {})
-        if x.get("activation_policy") != y.get("activation_policy") or set(xa) != set(ya) or not all(
-            comparison.same_reference(xa[role], ya[role]) for role in xa
-        ):
+        if x.get("activation_policy") != y.get("activation_policy") or x.get("load_forms") != y.get("load_forms") or \
+                set(xa) != set(ya) or not all(comparison.same_reference(xa[role], ya[role]) for role in xa):
             differing_uses.append(key)
     out["differing_uses"] = [f"{parameter}@{name}" for parameter, name in differing_uses]
     resources = sorted(

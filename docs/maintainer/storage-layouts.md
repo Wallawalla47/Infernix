@@ -23,6 +23,7 @@ The storage registry contains exactly these identities:
 | `ggml_expert_iq4_nl_v1`, `ggml_expert_q2_0_v1`, `ggml_expert_q5_0_v1` | tensor layout | `ggml_iq2_xxs`, `ggml_iq2_xs`, `ggml_iq2_s`, `ggml_iq3_xxs`, `ggml_iq3_s`, `ggml_iq4_xs` | rank 3 `[E,H,I]`, whole blocks | 4096 bytes |
 | `fp8_expert_b128_v1` | tensor layout | `fp8_e4m3fn_b128` | rank 3 `[E,H,I]`, `H % 128 == 0`, `I % 128 == 0` | 4096 bytes |
 | `mxfp8_expert_rg16_v1` | tensor layout | `fp8_e4m3fn_g32_e8m0` | rank 3 `[E,H,I]`, `H % 32 == 0`, `I % 32 == 0` | 4096 bytes |
+| `mxfp4_expert_rg16_v1` | tensor layout | `mxfp4_e2m1_g32_e8m0` | rank 3 `[E,H,I]`, `H % 32 == 0`, `I % 32 == 0` | 4096 bytes |
 | `raw_bytes_v1` | resource encoding | not applicable | nonempty byte string | 1 byte |
 
 These format/layout pairs define the current codec support. Native consumer requirements are
@@ -517,6 +518,29 @@ product: bytes `16l .. 16l+15` (`l = 4g + t`, `g < 8`, `t < 4`) are lane l's fou
 `16rg + g + 8` at those k; bytes `512..527` the 16 rows' UE8M0 scale words in row order. There is no global scale and
 no tail plane; zero bytes pad each record to its stride. For Inkling's `[128, 2304, 1152]` a record is 8,211,456
 bytes in an 8,212,480-byte stride. Codes and scales are the checkpoint's words, NaN words refused.
+
+### 9.2 `mxfp4_expert_rg16_v1`
+
+`mxfp4_expert_rg16_v1` stores one MoE layer's routed experts `[E,H,I]` of `mxfp4_e2m1_g32_e8m0` words (Mistral 5's
+latent experts: `H` 768, `I` 4096; [design](mistral5_nano-design.md) §6.2). The experts are ungated (ReLU² between
+the matrices), so a record is the up matrix `[I,H]`, then the down matrix `[H,I]`, each as 16-row groups of 272-byte
+units, one per 32-element K block, row group major and block ascending:
+
+```text
+up_blocks     = H / 32                 down_blocks = I / 32
+up_bytes      = (I / 16) * up_blocks * 272
+record_bytes  = up_bytes + (H / 16) * down_blocks * 272
+record_stride = align_up(record_bytes, 4096)
+payload_bytes = E * record_stride
+```
+
+**Unit.** The 16 rows `16rg .. 16rg+15` of block `32b .. 32b+31` in `nvfp4_expert_rg16_v1`'s quad order (§6) on a
+32-element block: 256 code bytes as eight 32-byte quads, byte `j` of quad `q` holding row `16rg + j / 4` in its low
+nibble and row `16rg + 8 + j / 4` in its high nibble at `k = 32b + 4q + j % 4`; bytes `256..271` the 16 rows' UE8M0
+scale words in row order. There is no global scale and no tail plane; zero bytes pad each record to its stride. For
+Mistral 5's `[512, 768, 4096]` a record is 3,342,336 bytes, already a multiple of 4 KiB. The nibbles are the
+checkpoint's codes re-paired (the source packs two K elements of one row a byte) and the scales its words, refused
+outside `[3, 246]` ([`tools/artifact/codecs/mxfp4_expert.py`](../../tools/artifact/codecs/mxfp4_expert.py)).
 
 ## 10. `raw_bytes_v1`
 

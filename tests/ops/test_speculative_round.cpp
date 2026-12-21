@@ -298,15 +298,18 @@ constexpr int kSparseCandidates   = 16;
 constexpr int kTargetCandidateCap = 20;
 
 struct SparseAcceptSuite {
+    const int kSparseTokenDomain;
+    const int kSparsePhysicalRows;
     const int kSparseDrafts;
     const int kSparseColumns;
     const int kSparseBatch;
     std::size_t observed_workspace = 0;
     std::vector<std::uint32_t> masks;
-    static constexpr int mask_words = (kSparseTokenDomain + 31) / 32;
+    const int mask_words = (kSparseTokenDomain + 31) / 32;
 
-    SparseAcceptSuite(int drafts, int batch)
-        : kSparseDrafts(drafts), kSparseColumns(drafts + 1), kSparseBatch(batch) {}
+    SparseAcceptSuite(int drafts, int batch, int domain = 248077, int physical = 248320)
+        : kSparseTokenDomain(domain), kSparsePhysicalRows(physical), kSparseDrafts(drafts),
+          kSparseColumns(drafts + 1), kSparseBatch(batch) {}
 
     std::size_t sparse_logit_index(int row, int column, int token) {
         return (static_cast<std::size_t>(row) * kSparseColumns + column) * kSparsePhysicalRows +
@@ -1352,6 +1355,29 @@ struct SparseAcceptSuite {
             ops::SpeculativeAcceptExecutionEnvelope{.all_rows_greedy_without_penalties = false});
     }
 };
+
+// The unpadded vocabulary has one more sampler group. Include the two
+// highest IDs under a mask and a correction outside proposal support.
+int unpadded_sparse_cases() {
+    constexpr int domain = 262144;
+    int failures = 0;
+    for (const auto [k, batch] : {std::pair{1, 8}, {2, 5}, {3, 4}, {7, 2}, {7, 1}, {15, 1}, {63, 1}}) {
+        SparseAcceptSuite suite(k, batch, domain, domain);
+        failures += suite.sparse_greedy_direct_case();
+        failures += suite.generated_general_case();
+        failures += suite.generated_general_case(false, false, 5);
+        failures += suite.generated_general_case(false, false, 2, true);
+        if (batch == 8) { failures += suite.sparse_general_mixed_case(); }
+        failures += SparseAcceptSuite(k, batch, domain, domain).grammar_mask_case();
+        failures += SparseAcceptSuite(k, batch, domain, domain).repeated_history_case(false);
+    }
+    try {
+        (void)ops::speculative_accept_sparse_drafts_workspace_capacity_bytes(domain - 1, {}, 1, 1, 1, 1);
+        std::cerr << "sparse query admitted a truncated token domain\n";
+        ++failures;
+    } catch (const std::invalid_argument&) {}
+    return failures;
+}
 
 AcceptExpected accept_state_oracle(const std::vector<std::int32_t>& drafts, std::int32_t accepted,
                                    std::int32_t terminal_token, std::int32_t initial_length) {
@@ -3050,6 +3076,11 @@ INFERNIX_OP_TEST(speculative_round) {
         --argc;
     }
 
+    if (argc == 2 && std::string_view(argv[1]) == "--unpadded") {
+        const int failures = unpadded_sparse_cases() + sample_sparse_drafts_case();
+        std::cout << "unpadded sparse acceptance failures=" << failures << '\n';
+        return failures == 0 ? 0 : 1;
+    }
     // --raw-winners: only the unused-raw-winner cases of the default suite.
     if (argc == 2 && std::string_view(argv[1]) == "--raw-winners") {
         int failures = 0;
@@ -3185,7 +3216,7 @@ INFERNIX_OP_TEST(speculative_round) {
     if (argc > 2 || (argc == 2 && std::string_view(argv[1]) != "--transforms-only")) {
         std::cerr << "usage: infernix_speculative_round_test [--fp32-logits] "
                      "[--transforms-only|--ngram-only|--onehot-distribution|--mtp-onehot|--mtp-"
-                     "distribution|--ngram-negative-penalties|--wide-accept|--wide-distribution]\n";
+                     "distribution|--ngram-negative-penalties|--wide-accept|--wide-distribution|--unpadded]\n";
         return 2;
     }
     int failures = transforms_conformance();
@@ -3239,6 +3270,7 @@ INFERNIX_OP_TEST(speculative_round) {
     failures += deterministic_sampling_case();
     failures += batched_sampling_workspace_stride_case();
     failures += sample_sparse_drafts_case();
+    failures += unpadded_sparse_cases();
     for (const bool sparse_route : {true, false}) {
         for (const auto [k, batch] : {std::pair{1, 1}, std::pair{3, 2}, std::pair{7, 4}, std::pair{7, 8}}) {
             failures += sampled_rows_ignore_raw_winners_case(k, batch, sparse_route, false);

@@ -456,6 +456,88 @@ Json flash_next_directory() {
 void test_library() {
     const std::array<std::uint8_t, 16> id{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16};
     const std::filesystem::path entry = "Z:/models/Next-00001-of-00002.infernix";
+    {
+        auto directory = flash_next_directory();
+        directory["components"]["text"] = {{"config", {
+            {"model_type", "mistral_large5"},
+            {"params", {{"dim", 3072}, {"vocab_size", 262144}, {"max_position_embeddings", 1048576},
+                        {"hybrid_layer_pattern", "M-M*E"}, {"moe", {{"num_experts", 512}}}}}}}};
+        directory["objects"] = Json::array({{{"id", "bank"}, {"kind", "tensor"},
+                                             {"format", "mxfp4_e2m1_g32_e8m0"}, {"bytes", 3342336}}});
+        const auto nano_entry = parse_artifact_directory("Z:/models/nano.infernix", id, directory, 4096);
+        check(nano_entry.model.has_value(), "Nano recognized as text");
+        if (nano_entry.model) {
+            const auto& nano = *nano_entry.model;
+            check(nano.architecture == "MistralLarge5ForCausalLM" && nano.family == "mistral5-nano" &&
+                  nano.offloaded_experts && nano.quantization == "MXFP4" && nano.num_layers == 3 &&
+                  nano.hidden_size == 3072 && nano.num_experts == 512 && nano.vocab_size == 262144 &&
+                  nano.native_context == 1048576, "Nano nested config counts mixers and skips FFN suffixes");
+            const auto defaults = default_args(serve_table(), LibraryScan{}, nano);
+            check(supports_option(serve_table(), nano, "--cpu-rates"), "Nano saved CPU expert rates");
+            check(supports_option(serve_table(), nano, "--spec-min-p"), "Nano explicit MTP confidence gate");
+            check(supports_option(serve_table(), nano, "--logits-dtype"), "Nano BF16 logits");
+            Args routes{"--a16-activations", "--no-fast-path", "bf16-prompt-mma", "--reasoning-loop", "conclude"};
+            check(strip_unsupported_options(serve_table(), routes, nano).empty() && routes.size() == 5,
+                  "Nano route exclusions, 16-bit route and reasoning-loop guard reach its launch");
+            Args cut{"--ablate", "cut.safetensors", "--dynamic-ablation", "on"};
+            check(strip_unsupported_options(serve_table(), cut, nano).empty() && cut.size() == 4 &&
+                  supports_option(serve_table(), nano, "--lora"), "Nano steering controls");
+            ScannedAdapter peft;
+            check(!adapter_matches(nano, peft), "unidentified adapter matched Nano");
+            peft.config.base_model = "mistralai/NemoChonk-Nano-95B-A7B-Preview";
+            check(adapter_matches(nano, peft), "Nano checkpoint adapter");
+            peft.config.base_model = "local/nemochonk-nano-95b-a7b-preview-bnb-4bit";
+            check(adapter_matches(nano, peft), "repackaged Nano checkpoint");
+            peft.config.base_model = "mistralai/NemoChonk-Nano-95B-A7B-Preview2";
+            check(!adapter_matches(nano, peft), "other checkpoint matched Nano");
+            ScannedSidecar sidecar;
+            sidecar.rows = sidecar.layer_bound = 3;
+            sidecar.direction_dim = 3072;
+            check(sidecar_fits(nano, sidecar), "one direction per Nano mixer");
+            sidecar.rows = 5;
+            check(!sidecar_fits(nano, sidecar), "counted FFN suffixes as extra mixers");
+            check(!supports_option(serve_table(), nano, "--expert-a4-activations"), "Nano requires A4 permission");
+            for (const auto* policy : {"AllowA4", "AllowA8"}) {
+                directory["uses"] = Json::array({{{"parameter", "text/blocks/2/moe/experts"},
+                                                  {"input", "text/blocks/2/moe/latent_input"},
+                                                  {"activation_policy", policy}}});
+                const auto parsed = parse_artifact_directory("Z:/models/nano.infernix", id, directory, 4096);
+                check(parsed.model && supports_option(serve_table(), *parsed.model, "--expert-a4-activations") ==
+                                      (std::string_view(policy) == "AllowA4"), "Nano A4 expert activation Use");
+            }
+            for (const char* option : {"--expert-ram-mib", "--expert-ram-layout", "--expert-pin-mib", "--expert-stripe"}) {
+                check(supports_option(serve_table(), nano, option), "Nano expert tier options");
+            }
+            check(!supports_option(serve_table(), nano, "--expert-csf"), "NVFP4-only compression on Nano");
+            check(flag_value(defaults, "--spec") == "auto" && flag_value(defaults, "--kv-capacity") == "auto" &&
+                  flag_value(defaults, "--max-concurrency") == "1" && flag_value(defaults, "--kv-dtype") == "int8" &&
+                  flag_value(defaults, "--draft-tokens") == "auto" &&
+                  !has_flag(defaults, "--no-prefix-reuse") &&
+                  flag_value(defaults, "--max-context") == "262144" && !supports_context_auto(nano) &&
+                  supports_option(serve_table(), nano, "--weights"), "Nano automatic draft defaults");
+            auto plain = nano;
+            plain.has_mtp = false;
+            check(flag_value(default_args(serve_table(), LibraryScan{}, plain), "--spec") == "off",
+                  "Nano without MTP");
+            Args blocked{"--kv-dtype", "fp8-blocked", "--no-cuda-graph", "--host-context-mib", "384",
+                         "--expert-state", "off", "--prefix-cache-file", "history"};
+            check(option_support_json(serve_table(), nano).at("fp8_blocked").get<bool>() &&
+                  strip_unsupported_options(serve_table(), blocked, nano).empty(), "Nano cache options");
+            Args saved = {"--weights", "mixed8", "--vision", "--spec", "mtp", "--q8-weights"};
+            (void)strip_unsupported_options(serve_table(), saved, nano);
+            check(saved == Args{"--weights", "mixed8", "--vision", "--spec", "mtp"} &&
+                  supports_option(serve_table(), nano, "--vision-offload") &&
+                  supports_option(serve_table(), nano, "--vision-max-merged"), "Nano MTP with Pixtral");
+            auto no_vision = nano;
+            no_vision.has_vision = false;
+            (void)strip_unsupported_options(serve_table(), saved, no_vision);
+            check(saved == Args{"--weights", "mixed8", "--spec", "mtp"}, "Nano text-only artifact");
+            Args exact = {"--lossless", "--weights", "exact", "--spec", "off", "--kv-dtype", "bf16", "--vision"};
+            (void)strip_unsupported_options(serve_table(), exact, no_vision);
+            check(exact == Args{"--lossless", "--weights", "exact", "--spec", "off", "--kv-dtype", "bf16"},
+                  "Nano lossless text options retained");
+        }
+    }
     ParsedEntry parsed = parse_artifact_directory(entry, id, flash_next_directory(), 4096);
     check(parsed.model.has_value() && !parsed.drafter.has_value(), "a text component makes a model");
     if (!parsed.model) { return; }
@@ -464,6 +546,10 @@ void test_library() {
     check(model.family == "qwen3.8-flash-next" && model.architecture == "Qwen4ExpForCausalLM", "Flash-Next family");
     check(model.needs_ngram_volume && model.accepts_draft_model && model.offloaded_experts, "Flash-Next needs");
     check(model.has_proposal && model.has_vision && model.has_mtp && !model.has_dflash2, "components");
+    Args nano_only{"--kv-dtype", "fp8-blocked"};
+    (void)strip_unsupported_options(serve_table(), nano_only, model);
+    check(nano_only.empty() && !option_support_json(serve_table(), model).at("fp8_blocked").get<bool>(),
+          "Nano blocked KV on another family");
     // 1,600 NVFP4 parameters in 900 bytes outnumber 1,000 FP8 ones in more bytes; FP32 norms are not named.
     check(model.quantization == "NVFP4 + FP8", "quantization names the formats holding most parameters");
     check(model.recipe == "qwen3_8_flash_next_dense8", "recipe from provenance");
@@ -878,6 +964,7 @@ void test_option_support() {
     check(supports_option(serve_table(), q4, "--dynamic-ablation") && supports_option(serve_table(), q4_fp8, "--dynamic-ablation"),
           "option support: Qwen4-35B-A3B dynamic ablation");
     row("--q8-weights", false, false, false, false, true);
+    row("--weights", false, false, false, false, false);
     row("--kv-window-dtype", false, false, false, false, true);
     row("--expert-state", false, false, true, true, false);
     row("--cpu-rates", false, false, false, true, false);

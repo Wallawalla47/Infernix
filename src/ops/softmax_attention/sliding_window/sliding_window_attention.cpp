@@ -17,11 +17,11 @@ constexpr std::int32_t kHeadDim = 128;
 constexpr float kExpectedScale  = 0.08838834764831844055f;
 
 bool registered_window(std::uint32_t window) {
-    return window == 2048 || window == 4096 || window == 8192;
+    return window == 2048 || window == 4096 || window == 8192 || window == 16384;
 }
 
-// The registered head profiles (head dim 128): 32 query / 8 KV heads, T 1..16 (the Qwen3.8-Flash-Next drafter), and
-// 16 / 2, T 1..8 (Qwen4-35B-A3B's); returns the profile's largest T.
+// The registered head profiles (head dim 128): 32 query / 8 KV heads, T 1..16 (the Qwen3.8-Flash-Next drafter), 24 / 8,
+// T 1..16 (Mistral 5 Nano's) and 16 / 2, T 1..8 (Qwen4-35B-A3B's); returns the profile's largest T.
 std::int32_t require_profile(AttentionHeadGeometry geometry, std::uint32_t window, const char* op) {
     const std::int32_t max_tokens =
         valid_attention_head_geometry(geometry) && geometry.head_dim == kHeadDim
@@ -33,7 +33,7 @@ std::int32_t require_profile(AttentionHeadGeometry geometry, std::uint32_t windo
     }
     if (!registered_window(window)) {
         throw std::invalid_argument(std::string(op) +
-                                    ": supported windows are 2048, 4096 and 8192");
+                                    ": supported windows are 2048, 4096, 8192 and 16384");
     }
     return max_tokens;
 }

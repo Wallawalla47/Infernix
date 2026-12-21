@@ -40,7 +40,8 @@ constexpr models::dflash2::Geometry kGeometry{.hidden        = H,
                                               .mask_token_id = static_cast<int>(kDraftMaskToken),
                                               .mask          = ops::SlidingWindowMask::Symmetric,
                                               .nvfp4_gate_up = models::dflash2::Nvfp4GateUp::LinearThenSwiGlu,
-                                              .projections   = QType::NVFP4};
+                                              .projections   = QType::NVFP4,
+                                              .outputs       = QType::NVFP4};
 
 Weight matrix(const artifact::MaterializedArtifact& storage, const artifact::ParameterReference& ref) {
     return device_native_weight(artifact::bind_view(ref, storage), 1.F);

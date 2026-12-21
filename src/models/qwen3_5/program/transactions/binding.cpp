@@ -171,7 +171,7 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
         requests[lane].lifecycle != Lifecycle::Empty || !base.impl_) {
         throw std::logic_error("binding requires a free lane and context transaction slot");
     }
-    kv_busy(); // an elastic text KV's idle period ends (elastic_kv.cpp)
+    if (kv_elastic) { kv_elastic->busy(); } // its idle period ends
     return start_hybrid_binding(base, lane, candidate, resume, resume_kind, resume_tokens);
 }
 

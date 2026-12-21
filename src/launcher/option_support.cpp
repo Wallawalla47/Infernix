@@ -52,6 +52,7 @@ bool takes_a16(const ScannedModel& model) {
     const std::string formats = recipe_of(model) + " " + lower(model.quantization.value_or(""));
     switch (model_kind(model)) {
     case ModelKind::Inkling2:
+    case ModelKind::Mistral5: // its prompt fast paths and head screen
         return true;
     case ModelKind::Qwen35Dense:
         return contains_text(formats, "nvfp4");
@@ -78,6 +79,7 @@ ModelKind model_kind(const ScannedModel& model) {
     }
     if (model.model_type == "qwen4_exp_text" || model.model_type == "qwen4_moe_text") { return ModelKind::FlashNext; }
     if (model.model_type == "inkling2_loop_text") { return ModelKind::Inkling2; }
+    if (model.model_type == "mistral_large5") { return ModelKind::Mistral5; }
     if (model.model_type == "muse_glimmer_text") { return ModelKind::MuseGlimmer; }
     return ModelKind::Unknown;
 }
@@ -88,6 +90,7 @@ std::string_view option_model_name(const ScannedModel& model) {
     if (model.model_type == "qwen4_exp_text") { return "flash-next"; }
     if (model.model_type == "qwen4_moe_text") { return "qwen4-moe"; }
     if (model.model_type == "inkling2_loop_text") { return "inkling2"; }
+    if (model.model_type == "mistral_large5") { return "mistral5"; }
     if (model.model_type == "muse_glimmer_text") { return "muse-glimmer"; }
     return {};
 }
@@ -99,6 +102,7 @@ bool supports_option(const OptionTable& table, const ScannedModel& model, std::s
     // NVFP4 artifacts (RadixArk's NVFP4 experts and their static input scales; opt-in, lossier than the 16-bit default;
     // not the FP8 artifact's block-FP8 experts).
     if (flag == "--expert-a4-activations") {
+        if (kind == ModelKind::Mistral5) { return model.nano_a4_experts; }
         return kind == ModelKind::FlashNext && (fp4_local(model) || qwen4_35b_nvfp4(model));
     }
     if (flag == "--a16-activations") { return takes_a16(model); }
@@ -125,6 +129,7 @@ bool supports_option(const OptionTable& table, const ScannedModel& model, std::s
 std::vector<std::string> spec_values(const ScannedModel& model) {
     std::vector<std::string> values = {"off", "auto"};
     if (model.has_mtp) { values.emplace_back("mtp"); }
+    if (model_kind(model) == ModelKind::Mistral5) { return values; }
     if (model.has_dflash) { values.emplace_back("dflash"); }
     // A drafter artifact is a DFlash2 companion except on the Qwen3.8-27B, whose is a DSpine drafter, and on
     // Qwen4-35B-A3B, which takes a DSpine2 drafter beside its bundled DFlash2 one (drafter_fits).
@@ -171,6 +176,9 @@ std::vector<std::string> strip_unsupported_options(const OptionTable& table, Arg
             ++i;
         }
     }
+    if (model_kind(model) != ModelKind::Mistral5 && flag_value(args, "--kv-dtype") == "fp8-blocked") {
+        drop("--kv-dtype");
+    }
     if (const std::optional<std::string> spec = flag_value(args, "--spec")) {
         const std::vector<std::string> values = spec_values(model);
         if (std::find(values.begin(), values.end(), *spec) == values.end()) { drop("--spec"); }
@@ -193,7 +201,9 @@ nlohmann::json option_support_json(const OptionTable& table, const ScannedModel&
     for (const std::string_view flag : {"--expert-a4-activations", "--a16-activations", "--lm-head-draft"}) {
         note(flag);
     }
-    return {{"unsupported", unsupported}, {"spec_values", spec_values(model)}, {"context_auto", supports_context_auto(model)}};
+    return {{"unsupported", unsupported}, {"spec_values", spec_values(model)},
+            {"fp8_blocked", model_kind(model) == ModelKind::Mistral5},
+            {"context_auto", supports_context_auto(model)}};
 }
 
 } // namespace infernix::launcher

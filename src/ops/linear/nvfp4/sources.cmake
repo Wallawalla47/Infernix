@@ -2,6 +2,7 @@ target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4_format.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4_a4.cu"
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4_dispatch.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/shapes/mtp_3072.cu"
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4_a8_linear.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n14336_k5120.cu"
   "${CMAKE_CURRENT_LIST_DIR}/shapes/n16384_k5120.cu"

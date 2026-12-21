@@ -217,17 +217,14 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     // Elastic text KV: the page planes over a reserved region, its base backed now (elastic_kv.cpp).
     DeviceSpan text_pages{};
     if (plan.persistent.text_kv_region_bytes != 0) {
-        kv_layout     = plan.persistent.decoder.text_kv.pages;
-        kv_base_pages = plan.persistent.text_kv_base_pages;
-        kv_vmm        = std::make_unique<VmmRange>(device.device, plan.persistent.text_kv_region_bytes, kKvChunkBytes);
-        if (!map_kv(kv_base_pages)) {
-            throw std::runtime_error("the text KV's first " + std::to_string(kv_base_pages) +
-                                     " pages do not fit in device memory");
-        }
-        text_pages = DeviceSpan{kv_vmm->base(), plan.persistent.text_kv_region_bytes};
+        kv_elastic = std::make_unique<runtime::expert_offload::ElasticKv>(
+            device.device, plan.persistent.decoder.text_kv.pages, plan.persistent.text_kv_region_bytes,
+            plan.persistent.text_kv_base_pages, device.stream,
+            [this](const std::string& text, DiagnosticLevel level) { offload->engine().report(text, level); });
+        text_pages = kv_elastic->span();
     }
     decoder      = std::make_unique<qwen3_5::DecoderState>(backing, plan.persistent.decoder, text_pages);
-    if (kv_vmm) { decoder->text_kv.page_pool().set_backed_pages(kv_base_pages); }
+    if (kv_elastic) { decoder->text_kv.page_pool().set_backed_pages(kv_elastic->base_pages()); }
     state_images = std::make_unique<StateImageDevicePool>(backing, plan.persistent.state_images);
     if (plan.persistent.replay_records) {
         replay_records.emplace(backing, *plan.persistent.replay_records);
@@ -410,7 +407,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
     if (spill_guard) {
         // The fixed allocations: the persistent and workspace arenas and the elastic text KV's base pages
         // (the rest of its region is reserved, not backed).
-        const std::uint64_t fixed = plan.persistent.bytes + plan.workspace.capacity + (kv_vmm ? kv_vmm->mapped_bytes() : 0U);
+        const std::uint64_t fixed = plan.persistent.bytes + plan.workspace.capacity + (kv_elastic ? kv_elastic->mapped_bytes() : 0U);
         // What the constructor page-locked since the guard began (the grammar masks' mirror is the only buffer of
         // megabytes; the round frames, flags and table shadows are within the guard's tolerance), which the
         // guard takes off the shared system memory use it reads.
@@ -438,7 +435,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
             runtime::expert_offload::kGraphExecutableBytes);
         geometry.wide_pass_bytes  = std::max(workspace_plan.text_prefill_wide, workspace_plan.mtp_prefill_wide);
         geometry.wide_pass_ladder = workspace_plan.prefill_wide_ladder;
-        geometry.kv_growth_bytes  = kv_vmm ? kv_vmm->reserved_bytes() - kv_vmm->mapped_bytes() : 0U;
+        geometry.kv_growth_bytes  = kv_elastic ? kv_elastic->reserved_bytes() - kv_elastic->mapped_bytes() : 0U;
         geometry.expert_wide      = execution_schedule.expert_wide;
         geometry.expert_narrow    = execution_schedule.a8_experts ? ops::offloaded_moe::NarrowA16::kA8
                                                                   : ops::offloaded_moe::NarrowA16::kExact;
@@ -453,11 +450,11 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters_in, const Seque
         io.offloaded_experts = &offload->experts();
         // The elastic text KV's evicting shrink runs in an idle engine's maintenance, which the cache's
         // monitor requests once the pool has been idle long enough (elastic_kv.cpp).
-        if (kv_vmm) {
-            offload->engine().set_maintenance_due([this] { return kv_idle_due(); });
-            offload->engine().report("elastic text KV: " + std::to_string(kv_base_pages) + " of " +
+        if (kv_elastic) {
+            offload->engine().set_maintenance_due([this] { return kv_elastic->idle_due(); });
+            offload->engine().report("elastic text KV: " + std::to_string(kv_elastic->base_pages()) + " of " +
                                      std::to_string(decoder->text_kv.page_pool().capacity_pages()) +
-                                     " pages backed at startup (" + std::to_string(kv_vmm->mapped_bytes() >> 20) +
+                                     " pages backed at startup (" + std::to_string(kv_elastic->mapped_bytes() >> 20) +
                                          " MiB); the rest grows from the expert frames as requests need it",
                                      DiagnosticLevel::Debug);
         }
@@ -919,11 +916,11 @@ MemorySummary ProgramImpl::memory_summary() const noexcept {
     out.kv_payload_bytes             = kv_payload_bytes;
     if (offload) {
         out.expert_cache = offload->engine().memory_summary();
-        if (kv_vmm) {
+        if (kv_elastic) {
             const DeviceKVPagePool& pool        = decoder->text_kv.page_pool();
             out.expert_cache->kv_backed_pages   = pool.backed_pages();
             out.expert_cache->kv_capacity_pages = pool.capacity_pages();
-            out.expert_cache->kv_backed_bytes   = kv_vmm->mapped_bytes();
+            out.expert_cache->kv_backed_bytes   = kv_elastic->mapped_bytes();
         }
     }
     return out;
@@ -945,7 +942,7 @@ MemoryUsage ProgramImpl::memory_usage() const noexcept {
     out.device.adapter  = parameters.allocated_adapter_bytes();
     // The KV: the decoder's pages and tables (and an elastic pool's mapped pages), less the pages only the prefix
     // cache holds (each page's share of the KV), which are its part.
-    out.device.kv = persistent_kv_bytes + (kv_vmm ? kv_vmm->mapped_bytes() : 0);
+    out.device.kv = persistent_kv_bytes + (kv_elastic ? kv_elastic->mapped_bytes() : 0);
     // The MTP drafter's page pool is planned with the decoder's KV but is no text page: named on its own, so the
     // per-page figure below (a text page's share, which sizes the prefix cache's part and the used pages) and the
     // KV cache's row are the text KV's. The total is unchanged.

@@ -311,6 +311,8 @@ int test_constrained_decoding_extensions() {
     failures +=
         check(options(parse(body).generation).constraint == infernix::OutputConstraint::regex(""),
               "empty regex was dropped in Engine translation");
+    failures += check(!prompt(parse(body).generation).options.response_format,
+                      "a regex constraint became the prompt's response format");
     for (const auto& value : {Json{{"choice", Json::array()}}, Json{{"choice", {"a", 1}}},
                               Json{{"regex", 7}}, Json{{"regex", "a"}, {"choice", {"a"}}}}) {
         body["structured_outputs"] = value;
@@ -355,6 +357,11 @@ int test_constrained_decoding_extensions() {
     failures += check(options(parse(body).generation).constraint->kind ==
                           infernix::OutputConstraintKind::JsonObject,
                       "JSON object mode lost in Engine translation");
+    failures += check(prompt(parse(body).generation).options.response_format ==
+                          infernix::OutputConstraint::json_object(),
+                      "JSON object mode lost in the prompt's response format");
+    failures += check(!prompt(parse(base_request()).generation).options.response_format,
+                      "a text request carries a response format");
     const Json schema = {
         {"type", "object"},
         {"properties", {{"description", {{"type", "string"}}}, {"a", {{"type", "integer"}}}}}};
@@ -366,6 +373,8 @@ int test_constrained_decoding_extensions() {
                           typed.constraint->source == schema.dump() &&
                           typed.constraint_param == "response_format.json_schema.schema",
                       "JSON schema source/order or diagnostic location lost");
+    failures += check(prompt(typed).options.response_format == infernix::OutputConstraint::json_schema(schema.dump()),
+                      "JSON schema source/order lost in the prompt's response format");
     body["tools"] = Json::array(
         {Json{{"type", "function"},
               {"function", {{"name", "lookup"}, {"parameters", {{"type", "object"}}}}}}});

@@ -131,6 +131,45 @@ def _mse_scale_candidates(
     return raw, valid
 
 
+def _g64_cuda_minima(grouped: torch.Tensor, candidates: np.ndarray, valid: np.ndarray,
+                     spec: QuantFormat) -> np.ndarray:
+    """Score candidate binary16 scales in bounded batches, preserving the CPU tie break."""
+    values = grouped.reshape(-1, 64)
+    device = values.device
+    groups, count = candidates.shape
+    # At most 2^23 candidate elements. Float32 codes and float64
+    # errors coexist during widening (32 + 64 MiB before reductions).
+    batch = (1 << 17) // count
+    best = torch.empty(groups, dtype=torch.int64, device=device)
+    for first in range(0, groups, batch):
+        last = min(first + batch, groups)
+        keep = valid[first:last]
+        scale = np.where(keep, candidates[first:last], 0.)
+        reciprocal = np.zeros_like(scale)
+        np.divide(1., scale, out=reciprocal, where=scale != 0.)
+        inv = torch.from_numpy(reciprocal.astype(np.float32)).to(device)
+        weight = values[first:last, None, :]
+        codes = (weight * inv[..., None]).round_().clamp_(spec.qmin, spec.qmax)
+        errors = codes.double()
+        del codes
+        errors.mul_(torch.from_numpy(scale).to(device)[..., None])
+        errors.sub_(weight).square_()
+        # NumPy's contiguous sum of 64 doubles accumulates eight
+        # independent lanes, then combines them in a balanced tree.
+        # Avoid a device-dependent reduction and fused operations.
+        lanes = errors.unflatten(-1, (8, 8))
+        sums = lanes[..., 0, :].clone()
+        for i in range(1, 8):
+            sums.add_(lanes[..., i, :])
+        del lanes, errors
+        pairs = sums[..., ::2] + sums[..., 1::2]
+        halves = pairs[..., ::2] + pairs[..., 1::2]
+        sse = halves[..., 0] + halves[..., 1]
+        sse.masked_fill_(~torch.from_numpy(keep).to(device), torch.inf)
+        best[first:last] = sse.argmin(dim=1)
+    return best.cpu().numpy()
+
+
 def quantize_matrix_mse(
     weight: torch.Tensor,
     format: str | QuantFormat,
@@ -143,9 +182,9 @@ def quantize_matrix_mse(
     Each group's scale is the best binary16 candidate (see
     ``_mse_scale_candidates``) under the exact engine encoding -- codes are
     ``round(w * binary32(1 / scale))`` clamped to the code range -- with the
-    canonical max-abs scale breaking ties.  The search and code evaluation run
-    on the host in ordered arithmetic, so results are bit-identical across
-    devices; the stored codes and scales are exactly what the row-split codec
+    canonical max-abs scale breaking ties. G64 Q2/Q4 CUDA jobs score
+    candidates in the same order as the CPU. Scale and reciprocal
+    rounding stay on the host. The stored codes and scales are what the row-split codec
     and the runtime dequantisation consume.
     """
     spec = get_format(format) if isinstance(format, str) else format
@@ -211,22 +250,25 @@ def quantize_matrix_mse(
     # A valid zero scale encodes every value to code 0 (reciprocal 0), and an
     # invalid word never competes, so no NaN can enter the search.
     values32 = flat_w.astype(np.float32)
-    best_error = np.full(candidates.shape, np.inf)
-    for index in range(candidates.shape[1]):
-        scale_c = candidates[:, index]
-        valid_c = candidate_valid[:, index]
-        nonzero = valid_c & (scale_c != 0.0)
-        reciprocal = np.zeros(candidates.shape[0], dtype=np.float32)
-        reciprocal[nonzero] = (1.0 / scale_c[nonzero]).astype(np.float32)
-        codes_c = np.clip(
-            np.rint(values32 * reciprocal[:, None]), spec.qmin, spec.qmax
-        ).astype(np.float64)
-        # Invalid rows keep a zero scale so the error product stays finite;
-        # their SSE is discarded below.
-        error = flat_w - codes_c * np.where(valid_c, scale_c, 0.0)[:, None]
-        sse = (error**2).sum(axis=1)
-        best_error[:, index] = np.where(valid_c, sse, np.inf)
-    best = best_error.argmin(axis=1)  # first minimum wins ties: index 0 = max-abs
+    if target.type == "cuda" and spec.group_size == 64 and spec.bits in (2, 4):
+        best = _g64_cuda_minima(grouped, candidates, candidate_valid, spec)
+    else:
+        best_error = np.full(candidates.shape, np.inf)
+        for index in range(candidates.shape[1]):
+            scale_c = candidates[:, index]
+            valid_c = candidate_valid[:, index]
+            nonzero = valid_c & (scale_c != 0.0)
+            reciprocal = np.zeros(candidates.shape[0], dtype=np.float32)
+            reciprocal[nonzero] = (1.0 / scale_c[nonzero]).astype(np.float32)
+            codes_c = np.clip(
+                np.rint(values32 * reciprocal[:, None]), spec.qmin, spec.qmax
+            ).astype(np.float64)
+            # Invalid rows keep a zero scale so the error product stays finite;
+            # their SSE is discarded below.
+            error = flat_w - codes_c * np.where(valid_c, scale_c, 0.0)[:, None]
+            sse = (error**2).sum(axis=1)
+            best_error[:, index] = np.where(valid_c, sse, np.inf)
+        best = best_error.argmin(axis=1)  # first minimum wins ties: index 0 = max-abs
     chosen = candidates[np.arange(candidates.shape[0]), best]
 
     # Emit codes through the same formula the runtime dequantisation assumes.

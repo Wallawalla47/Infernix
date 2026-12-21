@@ -41,6 +41,7 @@
 //  - FP8 row (E4M3 times the row's BF16 scale): W = E4M3 value times 2^9 (|W| < 2^18, three planes),
 //    one group per 64-element block without a scale, and the finished sum multiplied by the row scale.
 //  - MXFP8 (g32_scale_rows16_v1): W = E4M3 value times 2^9, scale 2^(e8 - 136) per 32.
+//  - MXFP4 (mxfp4_expert_rg16_v1): W = twice E2M1, scale 2^(e8 - 128) per 32.
 //  - Block FP8 (fp8_expert_b128_v1 records): W = E4M3 value times 2^9, the 128 x 128 tile's BF16 scale
 //    per 64-element group.
 //  - NVFP4 expert records (nvfp4_expert_rg16_v1): as NVFP4 in 144-byte row-group units, the finished
@@ -602,6 +603,45 @@ struct Mxfp8Rg16Format : Mxfp8Format {
         scale(w, row, k / kGroup, m, e);
         W    = e4m3_integer(unit(w, row, k / 32)[offset(row, k % 32)]);
         wexp = e - 136;
+    }
+};
+
+// Mistral 5 ungated expert records. Each unit holds sixteen rows
+// of 32 E2M1 codes and sixteen scale bytes. Rows i and i+8 share
+// a byte, and consecutive groups of four columns sit 32 bytes apart.
+// W is signed and fits one plane. A BF16 product needs no lower
+// binary point or upper carry than the MXFP8 wide accumulator.
+struct Mxfp4Rg16Format : Mxfp8Format {
+    static constexpr int kPlanes = 1;
+    static constexpr int kUnitBias = 155 + 128 + kShiftTop;
+
+    __device__ static const std::uint8_t* unit(const WeightView& w, int row, int group) {
+        return w.codes + (static_cast<std::size_t>(row / 16) * (w.k / 32) + group) * 272;
+    }
+
+    __device__ static void decode16(const WeightView& w, int row, int b, int q, std::int8_t* dst, int, bool) {
+        const auto* u = unit(w, row, 2 * b + q / 2) + 128 * (q % 2) + 4 * (row % 8);
+        const int shift = (row & 8) ? 4 : 0;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned word = *reinterpret_cast<const unsigned*>(u + 32 * i);
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                dst[4 * i + j] = static_cast<std::int8_t>(e2m1_twice((word >> (8 * j + shift)) & 15U));
+            }
+        }
+    }
+
+    __device__ static void scale(const WeightView& w, int row, int group, int& m, int& e) {
+        m = 1;
+        e = unit(w, row, group)[256 + row % 16];
+    }
+
+    __device__ static void element(const WeightView& w, int row, int k, int& W, int& wexp) {
+        const auto* u = unit(w, row, k / 32);
+        const unsigned pair = u[32 * ((k % 32) / 4) + 4 * (row % 8) + k % 4];
+        W = e2m1_twice((pair >> ((row & 8) ? 4 : 0)) & 15U);
+        wexp = u[256 + row % 16] - 128;
     }
 };
 
@@ -1749,7 +1789,8 @@ struct ChunkStage {
 // The formats with a narrow GEMM: BF16 weights (Inkling 2's dense projections, key and value planes) and the expert records.
 template <class F>
 inline constexpr bool kNarrowFormat =
-    std::is_same_v<F, Bf16GridFormat> || std::is_same_v<F, Rg16Format> || std::is_same_v<F, Mxfp8Rg16Format>;
+    std::is_same_v<F, Bf16GridFormat> || std::is_same_v<F, Rg16Format> || std::is_same_v<F, Mxfp8Rg16Format> ||
+    std::is_same_v<F, Mxfp4Rg16Format>;
 
 template <class F>
 void launch_chunk(const Call& c, std::int32_t first, std::int32_t columns, std::uint8_t* base, const Layout& l,
@@ -1885,7 +1926,8 @@ void launch_chunk(const Call& c, std::int32_t first, std::int32_t columns, std::
     }
 }
 
-enum class Route { None, Q2, Q4, Q5, Q6, Q8, Nvfp4, Nvfp4Mul, Fp8Row, Fp8RowF32, Bf16, Mxfp8, Ggml, Rg16, Fp8B128, Mxfp8Rg16 };
+enum class Route { None, Q2, Q4, Q5, Q6, Q8, Nvfp4, Nvfp4Mul, Fp8Row, Fp8RowF32, Bf16, Mxfp8, Ggml, Rg16, Fp8B128,
+                   Mxfp8Rg16, Mxfp4Rg16 };
 
 // The GGUF formats' launches (lossless_linear_ggml_k.cu: the K-quants and IQ4; lossless_linear_ggml_i.cu:
 // IQ2/IQ3 and Q2_0).

@@ -197,9 +197,10 @@ Offsets offsets(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t en
     if (max_jobs <= 0 || entries <= 0 || columns <= 0) {
         throw std::invalid_argument("offloaded_sparse_moe experts workspace: empty call");
     }
-    // The bank kind (GGUF, block FP8 or NVFP4) is checked by moe_experts; each sizes the same A16 planes, so a route
-    // that some bank kind takes at the geometry passes.
-    if (!shape_supported(shape, activation, wide_a16, false, false) && !shape_supported(shape, activation, wide_a16, false, true)) {
+    // The bank kind (GGUF, block FP8, MXFP4 or NVFP4) is checked by moe_experts; each sizes the same A16 planes, so a
+    // route that some bank kind takes at the geometry passes.
+    if (!shape_supported(shape, activation, wide_a16, false, false) && !shape_supported(shape, activation, wide_a16, false, true) &&
+        !mxfp4_call_supported(shape, activation, wide_a16)) {
         throw std::invalid_argument("offloaded_sparse_moe experts workspace: unsupported expert geometry");
     }
     const auto x_row = static_cast<std::size_t>(a16_x_row_bytes(shape));
@@ -222,7 +223,13 @@ Offsets offsets(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t en
     o.pass_tiles  = take((j + 2) * sizeof(std::int32_t));
     const ResidualTerms terms = activation == ExpertActivation::kA16 ? residual_terms(wide_a16) : ResidualTerms{};
     if (wide_a16 == WideA16::kLossless) {
-        o.lossless = take(lossless_experts_bytes(shape, max_jobs, entries));
+        o.lossless = take(lossless_experts_bytes(shape, max_jobs, entries, columns));
+    } else if (shape == kMistral5Shape && (activation == ExpertActivation::kA4 || wide_a16 == WideA16::kA8)) {
+        // One encoded x per token (separate exponent plane) and
+        // one h per routed entry (exponents at the end of the row).
+        const int divisor = activation == ExpertActivation::kA4 ? 2 : 1;
+        o.x_limbs = take(t * (shape.hidden / divisor + shape.hidden / 32));
+        o.h_rows = take(e * (shape.intermediate / divisor + shape.intermediate / 32));
     } else if (b16) {
         // The BF16 prompt route reads x as given; its only plane is every entry's BF16 h. Smaller than kExact's
         // layout (x limbs, limb-sized h rows, exponents) at every call, so a capacity sized for kExact covers it.
@@ -685,6 +692,9 @@ ExpertsWorkspace carve_experts_workspace(void* base, const ExpertShape& shape, s
     w.pass_tiles  = reinterpret_cast<std::int32_t*>(p + o.pass_tiles);
     if (wide_a16 == WideA16::kLossless) {
         w.lossless = reinterpret_cast<std::uint8_t*>(p + o.lossless);
+    } else if (shape == kMistral5Shape && (activation == ExpertActivation::kA4 || wide_a16 == WideA16::kA8)) {
+        w.x_limbs = reinterpret_cast<std::uint8_t*>(p + o.x_limbs);
+        w.h_rows = reinterpret_cast<std::uint8_t*>(p + o.h_rows);
     } else if (wide_a16 == WideA16::kBf16) {
         w.h_rows = reinterpret_cast<std::uint8_t*>(p + o.h_rows);
     } else if (activation == ExpertActivation::kA16 && residual_terms(wide_a16).x != 0) {

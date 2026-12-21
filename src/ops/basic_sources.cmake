@@ -29,6 +29,8 @@ target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/launcher/loop.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/sample_top_k.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/sampling.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/launcher/vocabulary_filter.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/launcher/vocabulary_rejection.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/sampling_support.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/scalar.cu"
   "${CMAKE_CURRENT_LIST_DIR}/launcher/scatter.cu"

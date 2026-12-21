@@ -96,4 +96,10 @@ struct GdnReplayFoldDeviceRows {
 void launch_replay_fold_device(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
                                const GdnReplayFoldDeviceRows& rows, std::int32_t active_rows, cudaStream_t stream);
 
+// The fold of Mistral 5's Gated DeltaProduct records (steps 3; validated by the caller), product.cu: `device_rows`
+// set, the rows are read on the device and `rows` is unused.
+void launch_gdp_replay_fold(const GdnReplayRecords& records, LinearAttentionStateAllLayersView states,
+                            const GdnReplayFoldKernelRows& rows, const GdnReplayFoldDeviceRows* device_rows,
+                            std::int32_t active_rows, cudaStream_t stream);
+
 } // namespace infernix::ops::detail::gated_delta_net

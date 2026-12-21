@@ -27,8 +27,6 @@ target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/program/mtp_program.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/lanes.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/expert_state.cpp"
-  "${CMAKE_CURRENT_LIST_DIR}/program/vram_monitor.cpp"
-  "${CMAKE_CURRENT_LIST_DIR}/program/ram_pressure.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/prefill_streaming.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/wide_workspace.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/fast_paths.cpp"

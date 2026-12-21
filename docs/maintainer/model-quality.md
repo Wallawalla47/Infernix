@@ -61,6 +61,68 @@ finite logit `--round-logits bf16` carried past BF16's largest) and one whose lo
 llama.cpp's FP32 arithmetic loses its normalization (more than 10^-3 nats, possible only where the largest logit is
 32,768 or more in magnitude), naming the row.
 
+For Mistral 5 Nano, `infernix-certify reference` uses exact weights and BF16 KV on
+the lossless route. With `--design`, it defaults to `mixed8` weights,
+FP8-blocked KV and MXFP8 expert inputs. Use `--design --weights dense8`
+to measure the set with every large matrix in Q8. `--reference-experts bf16` selects the
+expert arithmetic used by the patched upstream run on this machine.
+`--kv-dtype bf16` selects the uncompressed control. The effective weight set
+and reference expert arithmetic are recorded in the reference identity and
+load report. `verify` restores these settings from the reference. Different
+weight or arithmetic selections cannot be joined as parts of a single
+reference. Keep the reference metadata with every arm. When pooling
+separately run Nano arms, `iqs.py` checks their reference identities
+in addition to the evaluated configuration. A prefill or decode arm can choose its own `--weights` and KV
+storage. Exact prefill comparisons use `--lossless`, plus `--design` when
+measuring the design reference. A Nano noise floor requires the full
+seeded prefill twin of the arm's unperturbed reference. Keep the same
+reference identity, weights, expert arithmetic, KV, logits and prefill
+signature on the twin. The evaluated route can differ from that reference.
+Thinned and per-unit runs diagnose sources of drift and cannot set budgets.
+
+For the Nano IQS plan use a `mistral5` entry in `LOCAL.json` with
+`path` set to the text and MTP artifact. The `--only` keys
+`mistral5`, `mistral5-exact` and `mistral5-q8` select the mixed8,
+exact and dense8 weights. They share the original lossless
+capture and replay. Mixed8 and dense8 use separate BF16 KV design
+references with MXFP8 expert inputs. The mixed8 configuration also
+measures the blocked codec against that same design on BF16 KV, then
+judges native blocked and INT8 runs against blocked serving arithmetic
+and its full twin. This INT8 comparison includes the change of codec.
+The planner has no exact INT8 Nano reference.
+
+`python -m tools.quality.certify plan --artifacts LOCAL.json --build
+BUILD --store STORE --out RUN --only mistral5 --mode release
+--reference-windows 8` divides each main reference and twin into
+eight-window invocations. Every invocation has its own range in the
+filename. The smaller parts cover the same documents and keep the
+same scored mask. This option does not bound whole candidate arms
+or acquire a GPU reservation. A plan alone cannot qualify the model.
+The independent whole-capture G1 comparison is required.
+
+Nano decode arms with `--spec mtp` use the Engine's automatic head
+selection. Specify `--lm-head-draft` for a stored shortlist or
+`--no-lm-head-draft` for the full-head control. Check
+`effective_draft_head`, `draft_head_screen` and the speculative counters.
+An observed singleton constraint verifies real proposals against the
+known next token and records the original distribution for the committed
+prefix. Other masks can still force ordinary decode. A trace with no
+speculative rounds cannot qualify verification. Acceptance on a fixed
+history does not measure the acceptance rate in free generation.
+
+For a KV design disclosure, `fp8-blocked` uses the same 8-bit ceilings
+as `fp8`. Isolate KV changes by keeping the weight set and activation
+arithmetic fixed across the two sides of that comparison.
+
+Nano renders IQS chat windows with its native encoder. The corpus's
+thinking-off requests use low effort because the checkpoint has no
+off mode. For histories without call IDs, the evaluator assigns
+non-rendered IDs in call and result order. The surplus tool messages
+in IQS-1 `tools-5` have no corresponding calls. For Nano the evaluator
+ends the input at the preceding assistant and requires that this
+prefix already covers all 4,096 requested positions. It never pads
+the window. Pair references by their rendered token fingerprints.
+
 Perplexity scoring runs prefill only; decode kernels, speculative verification and n-gram drafting
 need the decode tools. The generator uses only Engine API that NInfer also has, so the
 same source builds in an NInfer checkout for a like-for-like comparison.
@@ -463,6 +525,16 @@ and residual draws verified by UniVer, arXiv 2605.04543; `gumbel-sampling`: samp
 Gumbel-max, their drafts verified by equality under the same keys) is decided by its distribution test
 (`iqs_e2e.py specdist`); it is registered on every configuration whose drafter it runs on.
 
+For Mistral 5, `certify.py` passes `--mistral5` to `iqs_e2e.py`.
+Chat requires reasoning. Identity and the four-token distribution check use low effort.
+Each category in the latter is the ordered pair of reasoning and answer text, including
+empty channels. Long generation retains the model's thinking default. The task check
+uses low effort with a thinking budget of 256 for GSM8K and one for MMLU, within
+the existing 400 and eight generated tokens respectively. Only answer text is scored.
+Both arms receive identical request settings apart from the independent seeds in
+the distribution check. A default run with greedy proposals cannot qualify sampled
+proposals. Run the candidate on the speculative arm and give both arms the same target sampler.
+
 **A failing path** (owner, 2026-10-20): a certification that fails a registered path removes it from
 that configuration; a candidate that fails is not registered there. Either way the next more precise
 variant of the path that keeps most of its speed (more residual terms, a narrower width range, the
@@ -575,6 +647,8 @@ NVFP4 27B under `--a16-activations` but none of its paths or drafting constants,
 | Qwen3.8-Flash-Next: `prefill-groups` | prompts admitted together prefill their last units in one call where the call's routed-expert jobs take their kernels by their entry counts (W4A4 experts past 8 entries; Flash-Next design §19.3.57): an expert's job then holds every grouped prompt's entries | NVIDIA's NVFP4-QAD Dense8 (MXFP8 dense, 4-bit expert activations; FP4-Local with `--expert-a4-activations` shares it), by the owner's decision (2026-11-29) ahead of its gate, where measured faster by the whole workload's time (`infernix_bench -pg 32,128;200,128`, 2 and 4 requests, plain and DFlash2, two ABBA rounds, RTX 5090): the makespan lower in 16 of 16 cell-rounds on BF16 KV (−2.4 to −8.2 %) and on INT8 KV (−1.8 to −7.6 %); prefill-only bursts finish sooner for their last prompt (−12 to −58 %) while the mean first token rises (+3 to +17 % in five of eight BF16 cells). FP8, NVFP4, K8V4, VQ2 and K4V2 KV by the owner's rule of 2026-11-01. With the path forced on that artifact, eight grouped prompts' readouts, replies and next-turn resumes equalled their alone runs (`infernix_qwen4_prefill_group_real_test`). Not NVIDIA Dense8 (Q8 dense), recipe A or the `expert-a4-residual` configurations (not timed) |
 | Qwen3.8-Flash-Next: `ggml-bf16-prefill` | GGUF dense projections in prefill calls of 32+ columns, GGUF expert calls of 512+ columns (the stage-decode tiles since 2026-10-28; the planes from 14,336 columns before, which the gates measured) | IQ3_S, every format (BF16 KV since 2026-10-20, against the precise reference; below) |
 | `gdn-f16-accumulate` | chunked GDN calls (16+ tokens) of every Qwen3.5-family and Flash-Next artifact | NVFP4 27B, groupwise 27B, FP8, IQ3_S and the NVFP4 27B under `--a16-activations` or `--a8-activations` (2026-11-19, below), every format (FP8 with BF16 KV by its prefill gate against the precise reference, 2026-10-21; IQ3_S with BF16 since 2026-10-20, below); not the 35B-A3B, Dense8 or FP4-Local (no gain beyond spread, below; recipe C and recipe A are timed in the 2026-10-20 queue; FP4-Local re-timed against the compensated arithmetic on 2026-11-09 and kept off by the owner's decision, below) |
+| `mxfp4-bf16-prompt`, `bf16-prompt-mma`, `q8-dual-int8` | Mistral 5 Nano: prompts and scoring, never decode or verification | Every weight set (`exact` has no Q8 matrix for `q8-dual-int8`), INT8 KV, 16-bit activations (`runtime/engine/mistral5_instance.cpp`, since 2026-12-20). Qualified together on `mixed8` against Mistral's 8-bit reference setup and the exact model. Without `q8-dual-int8` two of the limits are missed against the exact model ([design](mistral5_nano-design.md) §16.1). On `dense8`, where the GDP input takes `q8-dual-int8` too, the change from no paths against the exact model is flips +.16 points (limit +.15, missed by .01), clipped KL +1.5 % and seven-window KL -3.3 %. Enabled there because the owner chose the set and its prompts at 4K and 16K are 5 % and 0.3 % faster than `mixed8`'s (§8) |
+| Mistral 5 Nano: `screened-lm-head` | decode and verification rounds of at most 16 columns through the LM head's 2-bit screen at 3,072 (artifacts with `--screen-heads`) | Every weight set, INT8 KV, 16-bit activations, generation with one lane, since 2026-12-20. Greedy ids identical to the full head's over 16 x (512 + 256) tokens with three drafts, plain and with four lanes. Greedy wall time -2.7 to -3.2 %, -6.7 % and +0.5 %. A sampled request whose min-p bounds the tokens it can draw takes the screen too: the kernel scores every row inside that bound with the full head, and computes the whole head for a column with more than 256 such rows. 0 of 32 replies changed on each set, decode +8.3 % ([design](mistral5_nano-design.md) §16.4) |
 
 **`sampled-mtp-drafts`: drafts drawn from the draft head's top four tokens (Flash-Next, qualified
 2026-10-17).** It changes no logit: a sampled request's drafts are drawn from the head's four most
@@ -1923,6 +1997,37 @@ prompts' texts are not compared). The default route's settings were re-timed the
 
 A change to exact-route bits (6.1) is recorded here with its gate, and so is the acceptance of a
 reference ([lossless route](lossless-route.md)).
+
+**Mistral 5 Nano BF16 prompt arithmetic (2026-12-19, default since
+2026-12-20).** `--reproducible` or `--no-fast-path` gives the arm
+without it.
+GDP input, gates and output and latent down and up use BF16 tensor
+cores at every prompt width in generation and scoring. The weights
+and BF16 output boundaries stay fixed. Each output is one FP32 chain
+over K whatever the width, so chunking does not change a result.
+Replayed output tokens keep decode's kernels. `mxfp4-bf16-prompt` is
+the same for the routed experts (exact weights, BF16 inputs, one FP32
+chain, BF16 outputs). `q8-dual-int8` runs the wide Q8 attention and FFN
+matrices on two int8 limbs per activation, as Qwen4-35B-A3B does.
+The prefill signature distinguishes the routes. All three are unavailable under
+`--reproducible` and `--lossless`. They are registered with INT8 KV and A16
+activations only, `q8-dual-int8` where the weight set has Q8 matrices. Criteria and results are in the
+[design](mistral5_nano-design.md), §16.1.
+
+**Mistral 5 Nano Q8 GDP parent (2026-12-18, experimental).** The
+BF16-output 18432 × 3072 column-invariant projection, packed or split,
+now rounds decoded weights to BF16 for tensor cores and sums four fixed
+K partitions in FP32. This changes reproducible bits across builds. The
+lossless route uses a separate projection. The independent projection and
+GDP oracles passed on RTX 5090, as did solitary vs grouped columns, public
+split prefill, replay, plain vs drafted draws and eight-lane pressure.
+At 4096 prompt tokens, throughput rose 14–23% over SIMT. On the repeated
+128-token prompt, median plain decode fell 0.2% and K1 rose 1.0%.
+On 3404 scored targets with BF16 KV, PPL rose 7.72653 to 7.72773.
+Mean top-256 KL against lossless and the serving reference decreased by
+0.000066 and 0.000037, while top-1 agreement fell 0.47 and 0.24 percentage
+points. The [design](mistral5_nano-design.md#93-gdp-parent-projection-conv-and-output)
+describes the projection. This pilot leaves corpus qualification open.
 
 **Qwen3.8-Flash-Next precise reference (accepted 2026-10-20; the gate reference since, by the
 owner's decision).** Its three checks:

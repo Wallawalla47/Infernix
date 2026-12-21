@@ -17,10 +17,15 @@ inline constexpr int kPackedAttentionBr    = 64;
 inline constexpr int kPackedAttentionBc    = 64;
 
 // The registered head widths: Qwen3.5 Vision's D72 (rows padded to 128 features in shared memory, the pad zero-filled),
-// Inkling 2 Vision's D64 (unpadded) and Muse Glimmer 1.5 Vision's D96 (rows of 128 features for the bank swizzle, the pad
+// Inkling 2 Vision's D64 and Pixtral's D128 (unpadded) and Muse Glimmer 1.5 Vision's D96 (rows of 128 features for the bank swizzle, the pad
 // never read or written). Each carries its own scale, 1/sqrt(D).
 template <int D>
 struct PackedAttentionDim;
+template <>
+struct PackedAttentionDim<128> {
+    static constexpr int Padded       = 128;
+    static constexpr float ScaleLog2E = 0x1.6a09e6p-4F * 1.4426950408889634074f;
+};
 template <>
 struct PackedAttentionDim<72> {
     static constexpr int Padded       = 128;
@@ -137,7 +142,7 @@ __launch_bounds__(Br * 2, 128 / Br) __global__ void packed_attention_flash_kerne
     constexpr int Dp            = PackedAttentionDim<D>::Padded;
     constexpr int Threads       = Br * 2;
     constexpr int QKNt          = Bc / 8;
-    constexpr int QKKs          = (D + 15) / 16; // 5 for D72 (its last step reads zero-filled pad), 4 for D64, 6 for D96
+    constexpr int QKKs          = (D + 15) / 16; // 5 for D72 (its last step reads zero-filled pad), 4 for D64, 6 for D96, 8 for D128
     constexpr int PVNt          = D / 8;
     constexpr int PVKs          = Bc / 16;
     constexpr int RowBytes      = Dp * static_cast<int>(sizeof(__nv_bfloat16));
@@ -298,7 +303,12 @@ __launch_bounds__(Br * 2, 128 / Br) __global__ void packed_attention_flash_kerne
 
         float block_sum0 = 0.0f;
         float block_sum1 = 0.0f;
-        unsigned p_frag[PVKs][4];
+        // D128: a single BF16 probability in PV loses enough of the FP32
+        // denominator's mass to miss the packed criterion, even on equal
+        // scores. Keep the rounded residual as a second MMA operand. Both
+        // products use the same V fragment and accumulate into the same FP32 row.
+        constexpr int Parts = D == 128 ? 2 : 1;
+        unsigned p_frag[Parts][PVKs][4];
 #pragma unroll
         for (int nt = 0; nt < QKNt; ++nt) {
             const float p00 = score[nt][0] > -CUDART_INF_F
@@ -316,12 +326,17 @@ __launch_bounds__(Br * 2, 128 / Br) __global__ void packed_attention_flash_kerne
             block_sum0 += p00 + p01;
             block_sum1 += p10 + p11;
             const int pk = nt >> 1;
-            if ((nt & 1) == 0) {
-                p_frag[pk][0] = pack_bf16x2(p00, p01);
-                p_frag[pk][1] = pack_bf16x2(p10, p11);
-            } else {
-                p_frag[pk][2] = pack_bf16x2(p00, p01);
-                p_frag[pk][3] = pack_bf16x2(p10, p11);
+            const int i = 2 * (nt & 1);
+            const unsigned upper = pack_bf16x2(p00, p01);
+            const unsigned lower = pack_bf16x2(p10, p11);
+            p_frag[0][pk][i]     = upper;
+            p_frag[0][pk][i + 1] = lower;
+            if constexpr (Parts == 2) {
+                unsigned a, b, c, d;
+                unpack_bf16x2_to_fp32_bits(upper, a, b);
+                unpack_bf16x2_to_fp32_bits(lower, c, d);
+                p_frag[1][pk][i]     = pack_bf16x2(p00 - __uint_as_float(a), p01 - __uint_as_float(b));
+                p_frag[1][pk][i + 1] = pack_bf16x2(p10 - __uint_as_float(c), p11 - __uint_as_float(d));
             }
         }
 
@@ -364,12 +379,15 @@ __launch_bounds__(Br * 2, 128 / Br) __global__ void packed_attention_flash_kerne
                                   v_lane_base + static_cast<unsigned>(next_pk * 16 * RowBytes),
                                   static_cast<unsigned>(next_n2 << 4), v_as, v_r));
             }
-            mma_bf16(acc[n2][0], acc[n2][1], acc[n2][2], acc[n2][3], p_frag[pk][0], p_frag[pk][1],
-                     p_frag[pk][2], p_frag[pk][3], vf[cur][0], vf[cur][1]);
-            if (n2 + 1 < PVNt) {
-                mma_bf16(acc[n2 + 1][0], acc[n2 + 1][1], acc[n2 + 1][2], acc[n2 + 1][3],
-                         p_frag[pk][0], p_frag[pk][1], p_frag[pk][2], p_frag[pk][3], vf[cur][2],
-                         vf[cur][3]);
+#pragma unroll
+            for (int part = 0; part < Parts; ++part) {
+                const auto& p = p_frag[part][pk];
+                mma_bf16(acc[n2][0], acc[n2][1], acc[n2][2], acc[n2][3],
+                         p[0], p[1], p[2], p[3], vf[cur][0], vf[cur][1]);
+                if (n2 + 1 < PVNt) {
+                    mma_bf16(acc[n2 + 1][0], acc[n2 + 1][1], acc[n2 + 1][2], acc[n2 + 1][3],
+                             p[0], p[1], p[2], p[3], vf[cur][2], vf[cur][3]);
+                }
             }
         }
     }

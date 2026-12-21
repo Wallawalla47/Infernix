@@ -1,0 +1,564 @@
+# Mistral 5 Nano design
+
+Mistral 5 Nano (NemoChonk Nano 95B-A7B Preview, `MistralLarge5ForCausalLM`) on one RTX 5090, as the `mistral5` family. Running
+the model is described in the [user guide](../mistral5-nano.md), the options in the [CLI guide](../cli.md#mistral-5-nano-text-generation)
+and the making of an artifact in [weight conversion](../weight-conversion.md#start-with-an-official-recipe). This document says what
+the model is, how the implementation is built and why, what was measured, and what is still open. Source comments cite its sections
+by number.
+
+## 1. Decisions
+
+| Decision | Reason |
+|---|---|
+| One artifact with the weights as published. The weight set is chosen at load (`--weights`) | Every 8-bit form is an exact function of the stored bytes, so a second 63 GB file would hold nothing new |
+| `dense8` is the default set | It decodes fastest and its quality differs little from `mixed8` (section 14.4) |
+| The routed experts keep the published MXFP4 codes and scales | A transcode to NVFP4 is not exact: some rows have scales near 2⁻⁶⁰, outside its range |
+| Experts in pinned host memory behind a VRAM cache, with the CPU computing some of the misses | 44.6 GiB of expert records do not fit 32 GB |
+| A Program of its own on the shared expert-offload runtime | The Qwen4 Program is written around its own state and forward pass. Sharing it would have put family branches throughout, and copying it would have duplicated some 15,000 lines |
+| 16-bit activations by default | 8-bit activations sped up long prompts, slowed decoding and raised the KL. They stay an option (`--a8-activations`) |
+| The FP8 index keys and queries are part of the model on every route | The checkpoint's configuration declares them, and the top-2,048 selection depends on them |
+| The exact routes follow the published native definition, with one rounding where it rounds | A fused kernel's single rounding is another result. It can only be a fast path |
+| Equal scores go to the lower id, in routing and in key selection | The result has to be deterministic |
+
+## 2. Setup of the measurements
+
+RTX 5090 on PCIe Gen5 x8, Windows 11, CUDA 13.4, MSVC Release, December 2026. Unless stated otherwise: one request, INT8 KV, a
+context of 8,192 tokens, `--spec auto`, replies of up to 384 tokens at temperature 1.0 and min-p 0.005. Compared builds ran in
+alternating order.
+
+## 3. The model
+
+### 3.1 Configuration
+
+| Item | Value |
+|---|---|
+| Size | 95.2 billion parameters, 6.7 billion active a token |
+| Hidden size, vocabulary | 3,072; 262,144 (1,000 special tokens, then 261,144 ranks); embedding and head are separate |
+| Blocks | 40: 32 with a Gated DeltaProduct (GDP) mixer, 8 with sparse multi-query attention. 28 have a mixture of experts (20 GDP and all 8 sparse), 4 GDP blocks a dense feed-forward of 12,288, 8 GDP blocks neither |
+| Names in the checkpoint | `layers.N` counts the 72 symbols of the layer pattern, not the blocks. The experts of a block share their mixer's N, a dense feed-forward has its own |
+| GDP | 24 heads, key 128, value 64, three Householder updates a token, a depthwise convolution of width 4 over q, k and v (16,896 channels), SiLU, a norm per 64 values after the gate |
+| Sparse attention | 16 query heads over one key/value head of 256, no position encoding, at most 2,048 keys a query |
+| Indexer | 4 heads of 128. Query: LayerNorm of the normed input, then `wq_b`. Key: `wk`, then LayerNorm. Score = Σₕ wₕ · ReLU(qₕ · k) / √512 with FP8 q and k, over every position up to the token's own |
+| Wide residual | Three BF16 streams, each starting as the embedding. Read: RMSNorm(Σₛ σ(rₛ) Xₛ). Write: Xₛ ← γₛ Xₛ + 2σ(wₛ) U, with γₛ = 1 − 0.1 σ(−ρₛ) |
+| Routing | 512 experts. The top 10 of σ(l) + bias; weights σ(l) / Σσ(l) × 3.16 |
+| Routed branch | Reads the block's input, not the mixer's output: projection to 768, experts 768 → 4,096 → 768, weighted sum, RMSNorm, projection back to 3,072 |
+| Shared expert | 3,072 → 4,096 → 3,072, reads after the mixer's write and is added to the routed branch |
+| Activation | relu(16 tanh(x / 16))² |
+| MTP | One block, trained for three draft steps, with sparse attention, an indexer and 512 experts of its own. It shares the embedding and head |
+| Vision | Pixtral tower: 30 layers of 2,048, patch 14, images up to 1,540 pixels a side, 2 × 2 patches to a cell |
+| Norm epsilons | 1e-5; 1e-6 for the indexer's LayerNorms and the GDP's q/k norms |
+| Context | 1,048,576 tokens |
+
+### 3.2 Stored formats
+
+- **Experts.** MXFP4: two E2M1 codes a byte and one power-of-two UE8M0 scale per 32 weights. Over every expert the scale words lie
+  in 61 to 126. A row's scales span 0 to 2 binades in 99.7 % of rows, but up to 32 in expert 74 of layer 5, which sets the width of
+  the exact sums (section 9.8).
+- **Dense weights.** BF16. 1.23 billion of the trunk's parameters also carry a power-of-two scale per 32 weights for 8-bit use: the
+  attention, shared expert and dense feed-forward matrices and the index query. The GDP, the latent projections and the head have
+  none.
+
+### 3.3 Semantic points
+
+- The residual streams, and the sum of routed and shared output, are BF16.
+- The routed experts round the clamp to BF16 before squaring it. The shared and dense feed-forwards square in FP32 and round once.
+  The two differ on 448 of the 65,536 BF16 inputs.
+- The checkpoint declares an FP8 KV cache for the trunk and none for the MTP block. `fp8-blocked` reproduces that row (section 13).
+- Every request states its reasoning effort to the model. Unset means `high`.
+
+## 4. What is shared with the other families
+
+| Part | Shared code |
+|---|---|
+| Expert offload: VRAM cache, RAM and SSD tiers, CPU team, miss planning, warm start | `src/runtime/expert_offload`, `src/ops/offloaded_sparse_moe` |
+| GDP | built on the gated delta rule's kernels (`src/ops/linear_attention/gated_delta_net`) |
+| Sparse attention and index selection | `src/ops/qsa` |
+| Paged KV, prefix cache with host and SSD tiers, media cache, reasoning-loop guard | the shared runtime and model components |
+| New | the static wide residual (`src/ops/wide_residual`), MXFP4 experts, the latent combine, the Pixtral tower, and the Tekken tokenizer and chat format |
+
+## 5. Architecture
+
+### 5.1 Family, Program and ownership
+
+- `src/models/mistral5/config` interprets the checkpoint's own parameters and refuses keys whose meaning differs.
+- `load` binds logical parameters to the stored objects and applies the chosen weight set (section 6.3).
+- `execution` holds the mathematics of a block: GDP, sparse attention, latent experts, feed-forward, MTP and vision.
+- `program` owns the mutable state: lanes, KV pages, recurrent slots, graphs, expert frames, prefix cache, drafts and trees.
+- `frontend` holds the chat format, constraints, image processing and reply parser. The tokenizer is the `Tekken` pipeline of the
+  shared tokenizer.
+- `src/runtime/engine/mistral5_instance.cpp` validates options, plans memory and selects fast paths.
+
+The expert cache changes only between rounds, and in decoding on 16-bit activations where an expert is placed changes no bits. A
+verification round reads the live recurrent state and commits only the accepted columns. A cancelled or failed row commits none.
+
+### 5.2 Dataflow of a token
+
+```text
+embedding (host) → three BF16 streams
+each block:
+  read → mixer input            (and, with experts, read → routed input)
+  expert stream:  router, projection to 768 → top 10 → cached / copied / CPU experts ─┐
+  main stream:    GDP or sparse attention → write → read → shared or dense FFN        │
+                  combine the routed sum → norm → projection to 3,072 ◄───────────────┘
+                  write
+final read → head → sampler; the drafter starts from the final hidden row
+```
+
+Because the routed branch reads the block's input, its experts are fetched and computed while the mixer runs.
+
+## 6. Artifact and recipe
+
+### 6.1 One artifact, three weight sets
+
+| `--weights` | In 8 bits | In BF16 | Matrices converted at load |
+|---|---|---|---:|
+| `dense8` (default) | attention, feed-forward, GDP and latent projections, output head | routers, GDP decay and β rows, index keys, norms | 209 |
+| `mixed8` | the matrices the checkpoint has 8-bit scales for | the rest | 88 |
+| `exact` | none | everything, as stored | 0 |
+
+The routed experts are the same in every set. The large matrices that stay in 16 bits are packed without loss to about 12 bits a value
+(`bf16_p12`) where that decodes faster. The trunk takes 4.20 GiB of VRAM with `dense8`, 5.53 with `mixed8` and 6.12 with `exact`.
+
+`--reference` and `--a8-activations` use `mixed8` unless told otherwise, with the checkpoint's own scales. `--lossless` accepts
+`exact` only.
+
+The artifact also stores what drafting and screening need:
+
+| Object | Format |
+|---|---|
+| MTP projections | Q8 |
+| MTP experts | Q2, resident in VRAM |
+| Proposal head | Q4 over the 131,072 tokens most frequent in a Tekken count, and their ids |
+| Screens of the output and proposal heads | 2 bits |
+
+The MTP block as published is not stored. Its forms change which drafts are accepted, never the output.
+
+### 6.2 Converter
+
+`tools/convert/mistral5.py` (recipe `mistral5_nano`) reads the consolidated checkpoint and maps its names to blocks. It keeps the
+stored words of the text weights, the experts and the vision tower. `tools/convert/verify_mistral5.py` checks an artifact against the
+checkpoint with its own reader and its own inverse of every name.
+
+- **Expert records** (`mxfp4_expert_rg16_v1`, [storage layouts](storage-layouts.md#92-mxfp4_expert_rg16_v1)). An expert's two matrices
+  in groups of 16 rows: 256 bytes of codes and 16 scale bytes per 32 columns, 3,342,336 bytes an expert.
+- **Refusals.** A scale that is not a power of two or lies outside [3, 246], and a row whose live scales span more than 90 binades, the
+  limit of the exact sums.
+- **Component rebuild.** `--rebuild-component mtp=` stores the drafter in other formats and leaves every other object's bytes as they
+  were. `--refresh` replaces a component in its existing layout.
+
+### 6.3 The load-time 8-bit codec (contract change)
+
+The loader converts a matrix only where the recipe declares the form in the parameter's Use
+([artifact container](artifact-container.md#8-use-permissions-and-auxiliary-inputs)). The codecs are exact and versioned:
+
+- `q8_g32_canonical_v1` is the converter's own Q8: the largest magnitude of 32 weights divided by 127 in binary64, rounded to an FP16
+  scale of at least 2⁻²⁴, then each weight times the scale's binary32 reciprocal, rounded to nearest even within ±127.
+- `mxfp8_stored_v1` rounds each weight to E4M3 with the checkpoint's stored scale.
+
+Non-finite weights are refused. Matrices are converted one after another through bounded staging, so the 16-bit and 8-bit copies of the
+whole model are never resident together. `--lossless` never uses this path. A later change of codec may change the output of the 8-bit
+sets, but not of the lossless route.
+
+### 6.4 Disclosure
+
+The startup log says how many parameters were converted, to which format, and the sizes before and after. `--plan` reports the same
+as `weights_converted_at_load`.
+
+## 7. Memory
+
+| Item | Size | Where |
+|---|---:|---|
+| Expert records, 28 × 512 | 44.63 GiB | pinned RAM, if it has room |
+| Embedding | 1.5 GiB | pinned RAM |
+| Vision tower with `--vision` | 3.11 GiB | pinned RAM, or VRAM with `--vision-offload off` |
+| Trunk weights; MTP block, proposal head and screens | 4.20 GiB (`dense8`); 1.44 GiB | VRAM |
+| GDP state | 24 MiB of recurrence and 3.1 MiB of convolution history a lane | VRAM |
+| KV and index keys | section 13 | VRAM |
+| Expert cache | what is left: 7,709 of 14,336 experts with `dense8` and 7,255 with `mixed8` at an 8,192-token context | VRAM |
+
+With less RAM, or with `--expert-ram-mib`, the engine reads part of the experts from the artifact, and their tails from a stripe on a
+second drive if there is one. A wide prompt borrows its workspace from the expert cache and returns it. Elastic memory control gives
+frames back when another program needs VRAM, and takes them again later. The KV capacity promised at startup does not change.
+
+## 8. Performance
+
+| Prompt | `dense8` | `mixed8` | `exact` |
+|---|---:|---:|---:|
+| Explanation with thinking, decode | 303.0 tok/s | 274.0 | 218.5 |
+| New code, decode | 403.1 tok/s | 375.5 | 304.7 |
+| Summary, decode | 359.6 tok/s | 314.8 | |
+| Text to JSON, decode | 532.7 tok/s | 511.8 | |
+| Explanation, greedy | 327.9 tok/s | 290.2 | |
+| First token after 4,096 tokens | 1.54 s | 1.62 s | 1.68 s |
+| First token after 16,384 tokens | 1.76 s | 1.76 s | 2.95 s |
+
+- The `exact` column was measured on a slightly earlier build.
+- **Why prompts of 4K and 16K tokens take nearly as long** in the 8-bit sets. Both bring most of the experts over PCIe once. Copies are active for 1.60 of
+  a 16K prompt's 1.90 traced seconds.
+- **A larger context.** With 262,144 tokens reserved the cache has 492 fewer frames. Decode was 1.5 % slower on the thinking prompt and
+  2.5 % on code (two pairs each).
+- **One million tokens.** All five codes hidden in a prompt of 1,039,413 tokens were found, one run each way. With INT8 KV and drafting the
+  first token took 6 min 51 s and the reply ran at 193.3 tok/s. With BF16 KV and no drafts it was about 11 minutes and 128.5 tok/s.
+
+## 9. Operations
+
+Production kernels are checked against an independent FP32, FP64 or exact oracle at the model's shapes
+([op development](op-development.md)).
+
+### 9.1 GDP chunked prefill
+
+A prompt call runs the recurrence directly over its tokens. From 8 tokens on, a warp holds two state rows and takes eight inputs at a time.
+The three updates of a token are applied in order, with the decay on the first and the readout after the last. A prompt cut into calls
+gives the same bits as one call. A blocked triangular-solve form was considered and not built.
+
+### 9.2 GDP decode, verify, replay records and trees
+
+- The batch form updates one column in each of 1 to 8 lanes and computes the gates itself, so decoding needs no gating launch. It takes
+  5.5 µs for one lane and 9.6 µs for eight.
+- Verification writes no state. It records each column's three keys and values, its gates and its convolution input, 61,824 bytes a column
+  and layer.
+- The fold replays the committed columns from those records into the lane's state and writes the convolution history.
+- A tree's paths each run from the same initial state.
+
+All forms share one transition function, and the tests require equal bits between them. [ReplaySSM](replayssm-gdn.md) gives the theory.
+
+### 9.3 GDP parent projection, conv and output
+
+- **Parent.** One projection of 18,432 rows writes q, k, v and the output gate. It is Q8 with `dense8` and packed BF16 otherwise. Decay and β
+  come from a separate BF16 projection of 96 rows.
+- **Prompt route.** Prompts run the BF16 form on tensor cores (`bf16-prompt-mma`) and the Q8 form on two int8 limbs per activation
+  (`q8-dual-int8`). On the reproducible route the Q8 matrix is rounded to BF16 for the tensor cores and summed in four fixed parts.
+- **Convolution.** One depthwise convolution over 16,896 channels in the head-major layout of the recurrence.
+- **Output.** `gated_rmsnorm_gate_first` multiplies by SiLU(z), normalizes each head's 64 values and applies that head's weights. The product
+  stays FP32 until the output is rounded.
+
+### 9.4 Static wide residual
+
+One kernel writes an update into the three streams and computes one or two normed reads. The write forms
+`BF16(FP32(BF16(γ X) + scale · U))`, as the native definition does. Rounding once, straight to BF16, differs where the FP32 sum falls on
+a midpoint. The sum of the routed and shared branches is rounded to BF16 first, and the read rounds its weighted sum to BF16 before the
+norm. The coefficients are folded at load.
+
+### 9.5 Per-token sparse indexer
+
+- **Keys.** Each token's key is 128 E4M3 codes and one power-of-two scale, 132 bytes a token and layer. The query is rounded the same
+  way.
+- **Score.** Each head's complete dot product is reduced before its ReLU and multiplied by its signed weight, and the four heads are
+  summed after that.
+- **Selection.** The visible keys are cut into shards of 8,192. Each shard keeps its best 2,048 by score, then lower id, and the winners
+  are merged. A key its shard drops already has 2,048 better ones, so the result is the exact top 2,048. Wide prompts score several
+  queries in one launch. With at most 2,048 visible keys no scoring is needed.
+
+### 9.6 Sparse MQA attention
+
+One tile holds the 16 query heads and 64 positions on tensor cores. The keys of a column are cut into 32 fixed splits at every width,
+so its bits depend neither on the call nor on its place in it. BF16 and INT8 rows have kernels of their own. INT8 codes widen to BF16
+exactly, and the rotated query enters as two BF16 terms so that the rotation's rounding is not lost. The other formats use the shared
+loaders.
+
+### 9.7 Router and latent projections
+
+The router's logits are FP32. Selection uses σ(l) plus the bias and the weights use σ(l) alone, summed in a fixed order. The ten experts'
+outputs are combined in FP32 and rounded to BF16, normed, and projected back to 3,072.
+
+### 9.8 MXFP4 routed experts
+
+**The exact 16-bit operation** (`src/ops/mxfp4/mxfp4_exact.h`). A column is encoded once as integers with a shared exponent. The sum of a
+32-weight block is exact in INT32. A row adds its blocks shifted by their scales, relative to its smallest live one:
+
+- in INT64 while a row's live scales span at most 26 binades;
+- in INT128 up to 90 binades.
+
+Only 279 rows of the trunk, all in one expert, need INT128. Deciding it by row costs the others nothing measurable, while INT128 for every row
+was 3.0 to 5.2 % slower. The sum is rounded to FP32 and then BF16. The clamped square is a table over the BF16 values.
+
+Every decode and verification call on 16-bit activations and every CPU-computed miss returns these bits, so it does not matter where an
+expert is. The CPU kernels use AVX2, AVX-VNNI or AVX-512 VNNI.
+
+**Prompts.** By default the experts run on BF16 tensor cores over exactly widened weights (`mxfp4-bf16-prompt`). `--a8-activations` uses MXFP8
+inputs, and `--expert-a4-activations` 4-bit ones in prompts. Both are approximate options.
+
+### 9.9 Dense projections, ReLU², head
+
+- The checkpoint-scaled matrices run as Q8, as MXFP8 with the stored scales (`--reference`, `--a8-activations`) or as BF16. The default
+  inputs are BF16.
+- The shared and dense feed-forwards apply the clamped square to the FP32 sum.
+- The head gives FP32 logits. In decode and verification rounds of one lane its 2-bit screen finds the candidates and the full head scores
+  them (`screened-lm-head`). A sampled request with min-p takes the screen too: the kernel scores every row inside the bound of what could
+  be drawn, and the whole head for a column with more than 256 such rows.
+- The proposal head has a screen of its own for drafts.
+
+### 9.10 Vision tower
+
+The tower runs in BF16 with the shared packed attention at head size 128 and a rotary table of its own (rows on even frequencies, columns
+on odd). With offload on, each layer is copied into one of two device slots while the layer before it runs. Larger images can borrow
+scratch from the expert cache. Both placements give equal bits. How far the tower agrees with the publisher's is in section 14.4.
+
+### 9.11 Lossless and reproducible counterparts (every Op)
+
+**Reproducible.** Every kernel has an order of summation that does not depend on the call: fixed attention splits, fixed partitions of the
+wide projections, exact expert sums, and lower ids on ties.
+
+**Lossless.** Each operation is computed exactly and rounded where the [definition](lossless-route.md#2d-mistral-5-nano-operations-mistrallarge5forcausallm-draft-2026-12-18)
+rounds: GDP with its gates and norm, the index score and selection, attention, the wide residual, LayerNorm, the clamped square and all
+projections. The tests compare the output bits with exact arithmetic.
+
+### 9.12 MTP block
+
+- **Input.** The next token's embedding and the previous hidden row, normed and concatenated. A later step reads the draft's own hidden
+  row.
+- **History.** Committed positions need only keys, values and index keys, so they skip the attention readout, the experts and the head.
+- **Execution.** Proposal and verification are captured graphs. The drafter's experts run beside its dense path.
+- **Formats.** Against BF16 projections with MXFP4 experts, the Q8 and Q2 forms emitted 0.6 to 2.9 % fewer tokens a round greedy and 0.4 to
+  1.8 % fewer sampled (ten requests, 1 to 7 drafts). They take 0.99 GB in place of 1.87, and all of it stays in VRAM. A trial of other
+  formats uses a component rebuild (section 6.2).
+
+## 10. Shapes
+
+| Matrix | Shape | Calls a token |
+|---|---|---:|
+| GDP parent q, k, v, gate | 18,432 × 3,072 | 32 |
+| GDP decay and β | 96 × 3,072 | 32 |
+| GDP output | 3,072 × 1,536 | 32 |
+| Attention q, k, v | 4,608 × 3,072 | 8 |
+| Attention output | 3,072 × 4,096 | 8 |
+| Index query; key and head weights | 512 × 3,072; 132 × 3,072 | 8 |
+| Router; projection to 768 | 512 × 3,072; 768 × 3,072 | 28 |
+| Experts, ten a token | 4,096 × 768 and 768 × 4,096 | 28 |
+| Projection to 3,072 | 3,072 × 768 | 28 |
+| Shared expert | 4,096 × 3,072 and 3,072 × 4,096 | 28 |
+| Dense feed-forward | 12,288 × 3,072 and 3,072 × 12,288 | 4 |
+| Head | 262,144 × 3,072 | 1 |
+
+## 11. Decoding and prefill
+
+**Decoding.** The target and verification widths are captured as CUDA graphs at startup. The GPU routes and publishes the missing experts. The host
+splits them between CPU and PCIe by measured rates. While a kernel waits for the CPU it warms the L2 cache with the next weights. The
+sampled tokens, counts and faults of a round reach the host in one pinned buffer.
+
+**Prefill.** With INT8 or BF16 KV and a context of at least 4,096 tokens a chunk is 4,096 tokens, and up to 16,384 with one lane and INT8
+KV. A call of 1,536 tokens or more copies each layer's likeliest missing experts ahead of its router, 64 to 384 a layer by width. That
+changes time only.
+
+## 12. Speculation
+
+- **MTP.** `--spec auto` drafts on one to four lanes with INT8 KV and the bundled drafter. One request gets two drafts a round and a third if
+  the first two look good. It verifies the leading drafts that promise the most tokens for the measured time. Rounds of two to four
+  requests verify one draft each, larger ones run plain.
+- **Copies.** In rounds of one request, up to seven tokens copied from the request's own text.
+- **Trees.** `--ngram-tree-nodes` and `--draft-tree-nodes` verify up to three paths, each as a row over the same lane. Both are options.
+- **Output.** A draft is kept only if it equals the target's own draw, whose noise depends on the seed and the position. So the tokens are
+  plain decoding's, greedy or sampled. `--fast-path sampled-mtp-drafts` uses rejection sampling instead, which keeps the distribution but
+  not the tokens of a seed.
+
+## 13. KV formats, capacity and context
+
+| `--kv-dtype` | Trunk bytes a token | With the drafter | 262,144 tokens | 1,048,576 tokens |
+|---|---:|---:|---:|---:|
+| `bf16` | 9,248 | 10,404 | 2.54 GiB | 10.16 GiB |
+| `bf16p` | 7,328 | 8,484 | 2.07 | 8.29 |
+| `int8` | 5,280 | 6,436 | 1.57 | 6.29 |
+| `fp8` | 5,184 | 6,340 | 1.55 | 6.19 |
+| `fp8-blocked` | 5,280 | 6,436 | 1.57 | 6.29 |
+| `nvfp4` | 3,360 | 4,516 | 1.10 | 4.41 |
+| `k8v4` | 4,272 | 5,428 | 1.33 | 5.30 |
+| `k4v2` | 2,624 | 3,780 | 0.92 | 3.69 |
+| `vq2` | 2,112 | 3,268 | 0.80 | 3.19 |
+
+The figures are calculated. They include the index keys and leave out page rounding. The drafter's rows are always 16-bit.
+
+- **`fp8-blocked`** is the checkpoint's own cache row: unrotated E4M3 keys and values with one power-of-two scale per 128. It is the default of
+  `--reference`. The ordinary `fp8` has one scale per 256 values and rotates the keys.
+- **One commit for all state.** A lane's recurrence, convolution history, KV and index keys advance together at an accepted token. The
+  drafter's rows may trail the trunk, since a row needs the next token.
+- **Prefix cache.** Device, host and SSD tiers hold the recurrent state and the pages. An entry is keyed by what writes state, such as the
+  artifact, weight set, activations, adapters, KV format and fast paths. A saved cache with another key is not used.
+
+## 14. Numerics and quality
+
+### 14.1 Precision boundaries
+
+| Value | Precision |
+|---|---|
+| Residual streams, activations between operations | BF16 |
+| Router logits and sigmoid; GDP gates and state; index scores | FP32 |
+| Head logits | FP32 (`--logits-dtype bf16` rounds them) |
+| Index queries and keys | E4M3 with a power-of-two scale |
+
+### 14.2 Op qualification
+
+Kernels are tested against their oracles at the widths where they change tiles. Packed inputs are decoded independently from their
+stored scales, and codecs are compared bit for bit. Where two routes promise equal bits, the tests require them: split and whole
+prompts, plain and drafted tokens, solo and shared rounds, GPU and CPU experts, and resumed and uninterrupted requests.
+
+### 14.3 Routes
+
+- **Default.** 16-bit activations, the chosen weight set and the registered fast paths.
+- **`--reproducible`.** The same without the fast paths. A request's output does not depend on other requests.
+- **`--lossless`.** The stored weights, 16-bit activations, the FP8 indexer and BF16 KV, every operation correctly rounded. Text only,
+  without drafts.
+- **`--reference`.** Lossless arithmetic plus the checkpoint's declared 8-bit steps, each applied exactly: the weight codes of `mixed8`, MXFP8
+  inputs of the scaled matrices, `fp8-blocked` KV, and MXFP8 expert inputs (`--reference-experts bf16` keeps those in 16 bits).
+
+### 14.4 Model-level quality
+
+**Against the exact model** (`--lossless`), 28,626 positions of eight texts:
+
+| Weights | Mean KL | Without the chat text | Top choice differs | Change in loss, nats a token |
+|---|---:|---:|---:|---:|
+| `dense8` | 0.0354 | 0.00233 | 3.48 % | +0.0016 |
+| `mixed8` | 0.0313 | 0.00206 | 3.03 % | −0.0006 |
+| `exact` | 0.0296 | 0.00186 | 2.91 % | +0.0023 |
+
+Most of the mean KL comes from one chat text, in every set. The [user guide](../mistral5-nano.md#quality) has a comparison with another
+engine on 512 positions, where that engine's mean KL was the lower one.
+
+**Against the publisher's implementation.** R1 is that implementation run on two blocks of the model with the full vocabulary
+([how to run it](../../tools/mistral5/reference/README.md)). Its rows:
+
+| Row | Dense weights | Expert inputs | KV | Infernix route |
+|---|---|---|---|---|
+| R1-S8 | MXFP8 | BF16 | FP8 | `--reference --weights mixed8 --reference-experts bf16 --kv-dtype fp8-blocked` |
+| R1-SB | MXFP8 | BF16 | BF16 | the same with `--kv-dtype bf16` |
+| R1-E8 | BF16 | BF16 | FP8 | `--reference --weights exact --reference-experts bf16 --kv-dtype fp8-blocked` |
+| R1-EB | BF16 | BF16 | BF16 | `--lossless` |
+| R1-BW | MXFP8 | MXFP8 | any | cannot run on this GPU. That step is checked against an exact oracle |
+
+- On R1-EB all greedy tokens agree (eight generated), with a mean KL near 0.00015. The generated tokens of R1-S8 and R1-SB agree too.
+- On R1-E8 the sixth generated token differs. The two candidates are 0.012 apart in the exact logits, and the tokens agree once R1 uses its
+  native residual and norm.
+- The first differences on R1-EB were traced to R1's fused residual kernel and matrix products. There, Infernix's values equal the exact
+  results.
+- **Not settled.** Most residual streams still differ by more than R1 differs from itself between prompt and decode. No comparison at full
+  depth has been made.
+- **Images.** The tower's rows differ from the publisher's by 1.4 to 8.9 % (relative L2) over five image sizes. Single cells of the largest
+  differ by more than their own size. The cause is not known, so image input counts as experimental.
+
+## 15. Frontend, tools and APIs
+
+**Tokenizer.** `tekken.json` is read directly. The bytes of a token are authoritative, not its printed form. Pieces merge by the lowest rank,
+then the leftmost pair. The golden and a sweep of 345,556 strings equal the publisher's tokenizer. A literal `[INST]` in user text stays
+text.
+
+**Chat format.** A native encoder writes the version 15 format: system prompt, tools, model settings, turns, tool results, reasoning and
+images. Its goldens cover text, tool, response-format and image conversations. It refuses the messages the publisher's encoder refuses,
+with two differences: invalid tool parameter and response schemas are rendered rather than refused, and a tool without parameters gets
+`{}`. `--chat-template` renders a Jinja template instead.
+
+**Reasoning.** `minimal` and `low` mean low, `medium` and `high` mean high, `xhigh` and `max` mean max. There is no mode without reasoning,
+so `none` is refused. `/v1/decide` opens the answer with an empty `[THINK][/THINK]`, which the model was not trained for.
+
+**Reply parser.** `[THINK]` opens reasoning, `[TOOL_CALLS]name[ARGS]{json}` is a call, and nothing returns to content after a call. Markers count
+as tokens, not as text. Infernix departs from the publisher's parser in these cases:
+
+| Case | Publisher | Infernix |
+|---|---|---|
+| The prompt left `[THINK]` open | starts in content | starts in reasoning |
+| Arguments that are not one JSON object | published as raw text | the call is text |
+| An empty or undeclared name | published | text, unless the client keeps its own tools |
+| `name{json}` without `[ARGS]`, or text after the JSON | accepted | only with `--tolerant-tool-calls` |
+| A marker inside a name or arguments | its spelling joins the call | the call is text |
+| `[TOOL_CALLS]` without callable tools | parsed as a call | text |
+| Whitespace | streamed and final replies differ | one rule: trailing whitespace is dropped after reasoning and before a call |
+| Call ids | nine characters of its own | the server's ids |
+
+**Constraints.** Grammars, JSON schemas, regular expressions, choices and the tool policies compile over the Tekken vocabulary. Only
+token-level rules can write a marker.
+
+**Images.** Cells of 28 × 28 pixels, at most 55 a side. A side above 1,540 pixels scales both, rounded half to even, and the source image is
+resized straight to the grid by area averaging in FP32. Transparency is composited over white. The goldens are equal bit for bit.
+Three things differ from the publisher's: the decoder applies EXIF orientation, an RGB PNG's transparent colour is honoured, and 16-bit
+and CMYK images follow the decoder's conversion. Video is refused.
+
+## 16. Fast paths and trials
+
+### 16.1 Prompt paths
+
+`mxfp4-bf16-prompt`, `bf16-prompt-mma` and `q8-dual-int8` run prompts and scoring by default with INT8 KV and 16-bit activations, never decoding
+or verification. The limits were set before the first measurement, as the change from the same build without the paths, against the
+8-bit reference. The rows against the exact model were added:
+
+| | Top choice differs (limit +0.15 points) | Clipped KL (+2 %) | KL of seven texts (+3 %) |
+|---|---:|---:|---:|
+| `mixed8`, against the 8-bit reference | +0.08 | −0.5 % | −0.4 % |
+| `mixed8`, against the exact model | +0.12 | −2.6 % | −3.8 % |
+| `dense8`, against the exact model | **+0.16** | +1.5 % | −3.3 % |
+
+`dense8` misses the first limit by 0.01 points. The paths are on there all the same, as the set was chosen for its speed. Without
+`q8-dual-int8`, `mixed8` misses the first and third limits against the exact model (+0.19 points and +3.5 %).
+
+- **Tensor cores.** The first two paths took the first token after 16,384 tokens from 4.21 to 2.03 s, and after 4,096 from 1.52 to 0.94 s.
+  `q8-dual-int8` took another 3 to 4 % off at 16,384 and left 4,096 level. These and the next figures are from builds before section 8's
+  and compare only with each other.
+- **Copies ahead of the routers** took the first token from 2.05 to 1.68 s at 16,384 tokens and from 0.93 to 0.77 s at 4,096. They push out
+  cached experts, so decoding after the prompt was 2 to 5 % slower. The whole request was still 9 to 14 % faster.
+- **L2 warming** during CPU waits measured alike with 24 and 48 MiB, and better than without.
+
+### 16.2 Features with a cost
+
+- **Copies** of the request's text made decoding 50 to 88 % faster on two prompts that reprint a file, and between 1.7 % slower and 2.7 %
+  faster on five others.
+- **Prefill groups** (`--fast-path prefill-groups`) give every logit of the solo prompt. Four 30-token prompts waited 103 ms for a first
+  token in place of 84, and the total time was level, so they are off.
+- **Free-cache resume** (`--fast-path free-cache-resume`) keeps decoded state for the next turn. Decode and prompt rows round differently
+  and no quality gate has run, so it is off.
+- **Trees.** Trees of copies gave no more than copies. MTP trees gave +13 to +14 % on one prompt and −22 % on another.
+- **Eight requests** run plain. Mean request time still rose 12.8 % with the drafter loaded, because its memory costs expert frames.
+  `--spec auto` therefore loads it for up to four lanes.
+
+### 16.3 Drafting
+
+With `mixed8` on an earlier build, the harmonic mean of five prompts was 200.9 tok/s plain and 344.9 with three MTP drafts. Automatic
+lengths gave 10.1 % over one draft a round on seven prompts: +45 % on JSON, +20 % on new code, −1.3 % on an essay. With two requests
+the mean time fell by 4.8 % and with four by 1.9 %, while first tokens came 11 to 12 % later.
+
+A replay of 1,715 recorded rounds put the stages used at 333 tok/s, the best of 24 others at 334, and perfect knowledge of every acceptance
+at 406. Better confidences could gain more. Other stages cannot.
+
+### 16.4 The last speed pass and the weight sets
+
+What was kept, each on top of the rows above it (`mixed8`, the thinking prompt, from 242 tok/s):
+
+| Change | tok/s | Gain |
+|---|---:|---:|
+| Proposal screen kernel for one column | 243.8 | +0.8 % |
+| Expert loads wait until the next proposal is launched | 243.8 | 0.0 % |
+| MTP history as graphs | 245.1 | +0.5 % |
+| Results written to pinned memory by one kernel | 246.0 | +0.4 % |
+| Sampled draws with min-p take the head screen | 266.5 | +8.3 % |
+| The drafter's experts beside its dense path | 269.8 | +1.2 % |
+
+The baseline's two runs differ by 1.0 %, so only the sampled screen stands clear of the spread. Four smaller changes (fused residual
+norms, a late settle of the previous round, shared verification staging, a plain stage stream) changed decode by −0.2 to +0.5 % and
+were kept without a shown gain. Running every feature on every set, before and after on the thinking and code prompts:
+
+| Weights | Thinking | Code |
+|---|---:|---:|
+| `dense8` | 247.6 → 303.0 tok/s | 334.6 → 403.1 tok/s |
+| `mixed8` | 241.7 → 274.0 | 336.2 → 375.5 |
+| `exact` | 174.6 → 218.5 | 173.9 → 304.7 |
+
+The head screen changed none of 32 sampled replies on each set, and greedy tokens were the same over 16 requests of 256 tokens.
+
+## 17. Tried and left out
+
+| Idea | Result |
+|---|---|
+| A DFlash2 drafter in place of MTP | 277.9 tok/s against 344.9, ahead only on JSON. Even perfect round lengths would give 358 |
+| A retrained MTP block | 1,852 rounds against 1,848 |
+| A proposal head of 65,536 rows | 1.6 % slower |
+| MTP chains that may go on to 5 or 7 drafts | 366.3 and 368.5 tok/s against 369.9, and 22 and 42 fewer expert frames |
+| Half the background copy budget; a high-priority expert stream | −1.1 %; −2.4 % |
+| Better confidence models | 0.0 to 0.4 % in replay, not built |
+| A fixed 30 % PCIe share for decode misses | better and worse by prompt; the measured split stays |
+| Stopping the L2 warming when the CPU has answered | slower in 24 of 30 repeats |
+| Attention graphs bounded to one shard of keys | −1.2 to +1.5 %, little more than the unchanged control |
+| Sharing prompt expert weights across more rows | estimated only: the kernel is 13 % of a 16K prompt |
+
+## 18. Open
+
+- The difference from the publisher's tower on images, and the remaining differences of the residual streams (section 14.4).
+- A comparison with the publisher's implementation at full depth.
+- The quality gates of `free-cache-resume`, `--a8-activations` and `--expert-a4-activations`.
+- An ablation sidecar fitted for this model.
+- A run on Linux. It builds there and passes the kernel checks, but the model has run on Windows only.

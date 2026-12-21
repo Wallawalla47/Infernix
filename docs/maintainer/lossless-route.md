@@ -271,6 +271,98 @@ The route covers causal scoring and text generation with `--kv-dtype bf16`, with
 pads the 128-wide heads to the shared kernel's 256 and rounds each score difference D as D times the square root of two
 (`lossless_gathered_attention`).
 
+## 2d. Mistral 5 Nano operations (`MistralLarge5ForCausalLM`; draft, 2026-12-18)
+
+The authority is Mistral's vLLM fork (`vllm/models/mistral/mistral_large5`), read with §2a's rules.
+The experimental text route uses stored BF16 weights and the checkpoint's MXFP4 expert codes and scales.
+Qualification is in progress. See [the operation evidence](mistral5_nano-design.md#911-lossless-and-reproducible-counterparts-every-op)
+and [the R1 comparisons](mistral5_nano-design.md#144-model-level-quality). The full-model quality gate remains open.
+No vision, drafting or activation override on the lossless route.
+The seeded scoring diagnostic in §5 is available for both text references.
+
+For Nano's IQS-2 G1 check use the pinned Mistral vLLM checkout
+(`16916ca8d880553d3fa46e40715654c1b6d2f2c3`) with the capture from
+`tools.quality.certify`. From a Python 3.11 environment run
+
+```bash
+python -m tools.quality.shadow STORE/mistral5/conformance --artifact ART --mistral-fork CHECKOUT --out RUN/checks/shadow-mistral5.json
+```
+
+The CPU shadow verifies the source digests, extracts the publisher's
+trunk, layer, dense and latent forward methods, input reads and
+Householder expansion, and supplies the exact operations below.
+It uses the single-rank branches with separate reads and writes,
+no communication or expert overlap, and reads the stored RG16
+bytes by expert. Capture lengths through 2,048 require no index
+pruning. The check rejects longer sequences. Test the selector
+separately on either side of that boundary. Every captured FP32
+logit must match. A prefix-only run cannot qualify G1.
+
+With equal-length histories the shadow groups independent rows across
+sequences for matrix reads. Convolutions, GDP and attention keep their
+sequence dimension. For a bounded run add `--mistral-checkpoint FILE.npz`
+and repeat the same command after interruption. The fork's pipeline
+boundary passes the three BF16 residual streams. Each complete block
+atomically replaces the previous checkpoint. A restart checks content,
+next layer, token order, artifact parts, fork, Torch and shadow code.
+Only the final comparison writes a result.
+
+The separate text design reference uses the same correctly rounded operations
+with explicit weight and activation choices. Its Nano KV step defaults
+to `fp8-blocked` in the CLI and offline evaluator. Split each 256-element
+BF16 key and value into consecutive 128-element groups. For each group
+use the least normal power of two covering its absolute peak at 448,
+zero for an all-zero group. Encode unrotated E4M3FN with ties to even.
+Store the four FP32 scales after the 512 codes. The reference decodes
+these rows to BF16 with one rounding before exact attention, one sequence
+at a time. This adds at most one context of BF16 pages to transient
+scratch. `--kv-dtype bf16` skips the codec and retains BF16 K and V.
+Plain `--lossless` always requires BF16 KV.
+Use `--reference --weights mixed8 --reference-experts bf16` for the SM120
+comparison. The default expert input precision on `--reference` is MXFP8.
+For the scaled dense matrices loaded as MXFP8, the activation has 32 values
+per group, E4M3FN codes, and the least power of two that covers the peak at
+448. Scale byte zero yields signed zeros in the pinned SM120 quantizer.
+This convention is separate from treating byte zero as the minimum UE8M0
+power. Expert MXFP8 applies to the latent input and the post-activation
+values. Products keep the codes and their group scales through the exact
+sum. The SM100 expert path still requires hardware comparison.
+
+- **Matrices.** Decode weights exactly, sum products exactly and round to BF16. The router returns FP32.
+  The vocabulary head defaults to FP32. With `--logits-dtype bf16` round the exact logit sum directly
+  to BF16 and widen it exactly for scoring or sampling. In an MXFP4 expert unit each signed E2M1 code has the group's
+  power-of-two UE8M0 scale. The lossless path uses all BF16 input bits.
+- **Sparse attention.** Affine query and key LayerNorm use an exact mean rounded to FP32, FP32 centering
+  and squaring, exact mean square rounded to FP32, then FP32 epsilon addition, reciprocal square root,
+  normalization, gain and bias. Round the output to BF16. Keep the per-token E4M3 indexer on every route.
+  Each head's complete FP8 dot rounds to FP32 before ReLU. Multiply by the signed query factor in FP32,
+  round the exact sum of four products to FP32 and multiply by the key scale in FP32. Select up to
+  2,048 visible keys with lower logical position winning ties. Use §2 attention with scale 1/16,
+  BF16 K and V, and only the selected positions.
+- **Feed-forward.** Compute `c = fp32(16 fp32(tanh(fp32(x / 16))))`. Shared and dense layers
+  square the positive part of c in FP32, then cast to BF16. The routed experts cast c to BF16
+  before squaring. Routing uses correctly rounded FP32 sigmoid and adds bias only for selection.
+  Take ten experts, ties to lower ID. Divide each unbiased probability by their exact sum rounded
+  to FP32, then apply the scale, both in FP32.
+- **Latent output.** Round each weighted product to FP32, sum exactly, round to FP32 then BF16.
+  RMS normalization rounds the exact mean square to FP32, adds FP32 epsilon and takes FP32 reciprocal
+  square root. Multiply in FP32, round to BF16, then apply the BF16 gain in BF16.
+- **Wide residual.** Retain three BF16 streams. The routed and shared branches meet in BF16.
+  Round retention in BF16 before the scaled update. Round each exact three-stream read to BF16,
+  then use the same normalization boundary as the latent output.
+
+**Gated DeltaProduct** (24 heads, d_k 128, d_v 64, three Householder steps a token; the reference runs FLA's gated delta
+rule over the expanded steps, q zero but on a token's last step and g zero but on its first):
+- gates from the [96, T] gating rows (decay rows, then the β logits h 3 + j): `g = fp32(-fp32(exp(A_log))
+  fp32(softplus(fp32(decay + dt_bias))))`, as §2's g; `beta_j = fp32(sigmoid(logit_j))`, binary32 (the reference's
+  `beta_logits.float().sigmoid()`), not §2's BF16;
+- per token, §2's gated delta rule over the three steps: `S = fp32(S fp32(exp(g)))` once (the other steps' factor
+  exp(0) = 1 is exact), then for j = 0, 1, 2 the update with `k̂_j`, `v_j` and `beta_j`, each key normalized as §2's;
+  `o = bf16(fp32(sum_i fp32(S_vi q̂_i)))` after step 2 only (the reference discards the zero-q steps' outputs);
+- gate-first norm (`RMSNormGated`, `norm_before_gate=False`, groups of 64, the native `forward_static` in binary32):
+  `u = fp32(o fp32(silu(z)))`, `m = fp32(sum fp32(u^2) / 64)` (the sum exact), `r = fp32(rsqrt(fp32(m + eps)))`,
+  `out = bf16(fp32(fp32(u r) w))`.
+
 ## 3. Kernels
 
 **Linear** (`lossless_linear`, `include/infernix/ops/lossless_linear.h`): each 64-element block of an
@@ -330,6 +422,10 @@ window shared by every attention layer.
 CTAs per SM, so the 27B's 192 CTAs are one wave) run the recurrence token by token, a column's 128 state
 rows on 8 threads (16 each, in registers); each
 binary32 sum is exact in a 320-bit accumulator, the 8 partial sums added exactly, and rounded once.
+
+**Gated DeltaProduct** (`lossless_gated_delta_product`, `lossless_gdp_gates`, `lossless_rmsnorm_gate_first`): the gated
+delta rule's kernel at 64 state columns (two CTAs per head) looping a token's three steps, 16 tokens staged a pass (their
+q, three keys normalized, decay, betas and value slices); q, k and v read as row ranges of the convolution's output.
 
 **Flash-Next operations** (`lossless_flash.cu`): the grouped RMSNorm (`lossless_rmsnorm_grouped`), the
 hyper-connection gates, mix and injection (`lossless_hc_gates`, `lossless_hc_mix`, `lossless_hc_inject`:
@@ -542,7 +638,7 @@ the artifact and the declared steps, so a reference survives rebuilds like `--lo
 - Whole blocks against an FP64 evaluation at the same rounding points, to within those points'
   roundings.
 - Reference conformance: the route's whole FP32 logits at chosen positions
-  (`infernix-certify capture`) equal, bit for bit, the publisher's transformers code evaluated in exact
+  (`infernix-certify capture`) equal, bit for bit, the publisher's model code evaluated in exact
   arithmetic with each operation rounded to its dtype (`tools/quality/shadow`). Only a comparison of every
   captured sequence stands for it: the certificate requires the result's `"complete": true`, so a partial
   `--sequences` run, or a result written before the shadow recorded its coverage, fails G1. A mismatch is localized
@@ -589,3 +685,17 @@ exact-oracle case with a seed: each output within 16 units in the last place of 
 probability within the bound its logits' units give (one BF16 unit of a logit moves its probability by up to
 e^unit, tens of units at the logits' magnitudes), outputs that move in every rounding operation, none in the
 quantizers and copies, none with the noise confined to other groups, and the oracle's bits again without it.
+
+Nano scoring uses the same seeded rounding on its reference and lossless
+paths. `Elementwise` covers the index and latent normalizations (including
+the weighted reduction), wide residual, convolution, gates, gate-first
+norm and dense ReLU². `DeltaRule` covers all three GDP steps and their
+normalization and readout. `Moe` covers the sigmoid router and routed
+ReLU². `Attention` includes the four-head sparse index selection.
+Projections, expert matrices and head use `Linear`. Quantizers, page
+transfers and index masks keep their specified exact transforms.
+The quality tool checks the full prefill twin against its unperturbed
+reference, including the artifact parts, effective weights, expert
+arithmetic, logits and KV format. Use the same arguments as for
+`infernix-certify reference` with `prefill --lossless --noise-seed 20261022`
+and supply the saved reference with `--reference`.

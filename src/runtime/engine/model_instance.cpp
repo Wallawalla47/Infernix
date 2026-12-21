@@ -51,7 +51,7 @@ using Clock = std::chrono::steady_clock;
 
 } // namespace
 
-void validate_common_engine_options(const EngineOptions& options) {
+void validate_common_engine_options(const EngineOptions& options, bool mistral5) {
     if (options.artifact_path.empty()) {
         throw std::invalid_argument("Engine artifact_path must not be empty");
     }
@@ -111,8 +111,12 @@ void validate_common_engine_options(const EngineOptions& options) {
     if (options.dynamic_ablation && options.ablate_sidecar_path.empty()) {
         throw std::invalid_argument("--dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)");
     }
-    // The design reference and the noise twin are the lossless route's causal scoring.
-    if (options.reference && (!options.lossless || options.purpose != EnginePurpose::CausalScoring)) {
+    // Mistral 5 also pairs reference generation against causal scoring.
+    if (!mistral5 && options.kv_cache == KvCacheStorage::Fp8Blocked) {
+        throw std::invalid_argument("--kv-dtype fp8-blocked requires Mistral 5");
+    }
+    if (options.reference && (!options.lossless ||
+                              (!mistral5 && options.purpose != EnginePurpose::CausalScoring))) {
         throw std::invalid_argument("the design reference (--reference) is the lossless route's causal scoring");
     }
     if (options.lossless_noise_seed != 0 && (!options.lossless || options.purpose != EnginePurpose::CausalScoring)) {
@@ -131,6 +135,7 @@ OptionModels option_models_of(models::Architecture architecture, bool offloaded_
                                  : option_models(OptionModel::Qwen35Dense) | option_models(OptionModel::Qwen35Moe);
     case models::Architecture::Qwen4: return kQwen4Models;
     case models::Architecture::Inkling2Loop: return option_models(OptionModel::Inkling2);
+    case models::Architecture::Mistral5: return option_models(OptionModel::Mistral5);
     case models::Architecture::MuseGlimmer: return 0; // validated by its own instance builder
     }
     return 0;
@@ -163,9 +168,7 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
     // The Qwen4 family's loader binds the adapter (Qwen4-35B-A3B's; it refuses Qwen3.8-Flash-Next by name).
     if (!options.lora_path.empty() && offloaded_experts) {
         throw std::invalid_argument("LoRA adapter " + options.lora_path.string() +
-                                    " is refused: this artifact is a mixture-of-experts model (its experts are "
-                                    "offloaded), and Infernix applies LoRA adapters to the dense Qwen3.5-family "
-                                    "models (the 27B), Qwen4-35B-A3B and Inkling 2 only");
+                                    " is refused on Qwen3.5 with offloaded experts");
     }
     // Qwen3.8-Flash-Next's Program reads no use_cuda_graph: its rounds replay CUDA graphs on every route but the lossless
     // one, which runs them eagerly already; a scoring Program runs no rounds. Refused rather than silently ignored.

@@ -335,39 +335,34 @@ void ProgramImpl::apply_vram_target(bool idle) {
         shrink_kv(true);
     } else if (kv_shrink_busy_ && !idle && kv_idle_due()) {
         // TEMPORARY (INFERNIX_TMP_KV_SHRINK_BUSY, candidates §8.3 CF-06): while requests decode, a pool
-        // grown past its base with no admission or release for kKvIdleShrink gives back what other
+        // grown past its base with no admission or release for ElasticKv::kIdleShrink gives back what other
         // conversations' idle blocks hold: their host-backed device copies (unpinned: no lane maps
         // them) are released and the free top returns to the expert frames. Once per idle period.
         kv_busy();
         shrink_kv(true);
     }
-    if (!control_) { return; }
-    const std::lock_guard<std::mutex> lock(vram_mutex_);
-    const VramSnapshot reading = monitor_->latest();
-    const auto d               = control_->decide(reading, pool_now_, frames_now_, vram_seconds(), idle);
-    if (!d.grow && !d.shrink) { return; } // a grow may keep the count: an uneven pool evened at more bytes
-    const std::uint32_t before = frames_now_;
-    const auto resized         = residency_->resize(d.frames, device_.stream, *vram_, growth_limit());
-    if (resized.spilled != 0) { control_->note_spill(reading, pool_now_); }
-    frames_now_                = resized.frames;
-    pool_now_                  = residency_->pool_bytes();
-    const VramSnapshot after   = monitor_->refresh();
-    diagnostic(std::string(d.shrink ? "free VRAM fell to " : "free VRAM rose to ") +
-               std::to_string(after.device_free >> 20) + " MiB: expert cache " + std::to_string(before) +
-               " -> " + std::to_string(frames_now_) + " frames" +
-               (resized.spilled != 0 ? " (a chunk placed in system memory was given back)"
-                : resized.short_of_room ? " (free memory went while it grew)" : ""), DiagnosticLevel::Info);
-    if (resized.spilled != 0) {
-        diagnostic("expert frames: the chunk read as placed in system memory: " + resized.spill_readings,
-                   DiagnosticLevel::Debug);
+    if (frames_) { frames_->apply(device_.stream, idle); }
+}
+
+std::pair<expert_cache::ExpertStateLoad, ProgramImpl::SeedSource> ProgramImpl::startup_expert_state(bool report) {
+    const auto keys = c_.stored_layers() * c_.moe.experts;
+    expert_cache::ExpertStateLoad load;
+    SeedSource source = SeedSource::None;
+    if (options_.expert_cache) {
+        if (!options_.expert_state.empty()) {
+            load = expert_cache::load_expert_state(options_.expert_state, options_.expert_state_identity, keys);
+        }
+        if (load.state) {
+            source = SeedSource::Saved;
+        } else if (options_.expert_seed && calibrated_order() != nullptr) {
+            if (report && !options_.expert_state.empty()) {
+                diagnostic("expert cache: no saved state used: " + load.message, DiagnosticLevel::Debug);
+            }
+            load.state = *calibrated_order();
+            source     = SeedSource::Calibrated;
+        }
     }
-    if (d.shrink && frames_now_ * 4 < startup_frames_ && !low_frames_warned_) {
-        diagnostic("another program holds VRAM: the expert cache is down to " + std::to_string(frames_now_) + " of " +
-                   std::to_string(startup_frames_) +
-                   " frames, so decode is slower until that memory is released", DiagnosticLevel::Warning);
-        low_frames_warned_ = true;
-    }
-    if (frames_now_ * 4 >= startup_frames_) { low_frames_warned_ = false; }
+    return {std::move(load), source};
 }
 
 } // namespace infernix::models::qwen4::detail

@@ -31,9 +31,9 @@ constexpr std::int32_t kHeadDim    = 128;
 bool registered_kv_heads(std::int32_t heads) { return heads == 8 || heads == 2; }
 // The widest single-request prefill block, and the smallest ring (DFlash2's trained window).
 constexpr std::int32_t kCapacity   = 2048;
-// The ring capacities: DFlash2's 2048 and the DSpine drafter's 2048, 4096 or 8192.
+// The ring capacities: DFlash2's 2048 (Mistral 5 Nano's 4096 and 16384) and the DSpine drafter's 2048, 4096 or 8192.
 bool registered_capacity(std::uint32_t capacity) {
-    return capacity == 2048 || capacity == 4096 || capacity == 8192;
+    return capacity == 2048 || capacity == 4096 || capacity == 8192 || capacity == 16384;
 }
 // The widest multi-request append: every row of an ngram copy round of 63 drafts.
 constexpr std::int32_t kBatchedWidth = 64;
@@ -215,11 +215,6 @@ void context_kv_materialize(
         throw std::invalid_argument("context_kv_materialize: invalid execution envelope");
     }
 
-    if (layers.front().cache.padded_capacity >
-        static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
-        throw std::overflow_error("context_kv_materialize: padded capacity exceeds int32");
-    }
-    const std::int32_t padded = static_cast<std::int32_t>(layers.front().cache.padded_capacity);
     const std::int32_t lane_capacity = layers.front().cache.lane_capacity;
     const std::int32_t kv_heads      = layers.front().cache.num_kv_heads;
     if (!registered_kv_heads(kv_heads)) {
@@ -234,9 +229,13 @@ void context_kv_materialize(
             require_weight(layer.value_weight, hidden, kv_heads, "value weight");
         }
         require_tensor(layer.key_norm_weight, DType::BF16, kHeadDim, 1, 1, 1, 4, "key norm weight");
-        validate_cache(layer.cache, padded, kv_heads, lane_capacity);
-        if (layer.cache.capacity != layers.front().cache.capacity) {
-            throw std::invalid_argument("context_kv_materialize: every layer's ring has one capacity");
+        if (layer.cache.padded_capacity > static_cast<std::uint32_t>(std::numeric_limits<std::int32_t>::max())) {
+            throw std::overflow_error("context_kv_materialize: padded capacity exceeds int32");
+        }
+        validate_cache(layer.cache, static_cast<std::int32_t>(layer.cache.padded_capacity), kv_heads, lane_capacity);
+        // A wider call would write one slot twice.
+        if (envelope.max_count > layer.cache.capacity) {
+            throw std::invalid_argument("context_kv_materialize: more columns than a layer's ring holds");
         }
     }
 

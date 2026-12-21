@@ -1,4 +1,5 @@
 #include "ops/linear/bf16/bf16_general.cuh"
+#include "ops/linear/bf16/bf16_invariant.cuh"
 #include "core/device.h"
 #include "ops/linear/bf16/bf16_dispatch.h"
 #include "ops/linear/bf16/bf16_shapes.h"
@@ -105,13 +106,29 @@ void bf16_general_small(const Tensor& x, const Weight& weight, Tensor& out, cuda
     }
 }
 
-// The column-invariant route (LinearPolicy::A16ColumnInvariant) of a problem whose one-column call is the skinny
-// GEMV: that GEMV in launches of up to 16 columns, so a column has its one-column call's bits at every width. Rows the
-// GEMV cannot read in 16-byte chunks take the one-column fallback once per column, as linear() would.
+// At Nano's measured shapes run many column tiles in one grid. Preserve
+// the skinny GEMV's lane ownership, FMA sequence and XOR reduction order.
+// The sweep in bench/ops/bf16_flash_next_sweep.cu --invariant-only
+// compared all output words through 16K on an RTX 5090 (2026-12-19).
+// Other shapes still launch at most 16 columns at once. Rows that cannot
+// use 16-byte loads take the one-column fallback, as linear() would.
 void bf16_column_invariant(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
     const bool vector = weight.k % 8 == 0 && reinterpret_cast<std::uintptr_t>(weight.qdata) % 16 == 0 &&
                         reinterpret_cast<std::uintptr_t>(x.data) % 16 == 0;
     const std::int32_t columns = x.ne[1], step = vector ? kSkinnyInvariantColumns : 1;
+    if (vector && columns > kSkinnyInvariantColumns && columns <= 16384 && out.dtype == DType::BF16) {
+        const int n = weight.n, k = weight.k;
+        if ((k == 3072 && (n == 96 || n == 132 || n == 768 || n == 18432)) ||
+            (n == 3072 && (k == 768 || k == 1536))) {
+            if (n == 18432 && columns > 64) {
+                return launch_bf16_prompt_grid<16, 4, 4, 8, true>(x, weight, out, stream);
+            }
+            if ((n == 768 && columns <= 39) || (n == 96 && columns <= 1024) || (n == 132 && columns <= 256)) {
+                return launch_bf16_prompt_grid<4, 8, 4, 8, true>(x, weight, out, stream);
+            }
+            return launch_bf16_prompt_grid<8, 8, 4, 8, true>(x, weight, out, stream);
+        }
+    }
     for (std::int32_t first = 0; first < columns; first += step) {
         const std::int32_t n = std::min(step, columns - first);
         const Tensor part_x  = x.slice(1, first, n);

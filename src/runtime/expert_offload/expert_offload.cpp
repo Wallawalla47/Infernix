@@ -196,6 +196,8 @@ ExpertOffload::ExpertOffload(OffloadSetup setup, OffloadOptions options, Diagnos
     }
     residency_     = std::make_unique<ExpertResidency>(layout, std::move(banks), record_stride_, setup_.columns,
                                                        setup_.device, host_strides_);
+    elastic_       = std::make_unique<ElasticFrames>(
+        *residency_, *vram_, [this](const std::string& text, DiagnosticLevel level) { this->diagnostic(text, level); });
     // CSF banks (compress_banks): promotions copy their records' compressed bytes and expand them in the frames.
     if (const auto csf = csf_tables(); !csf.empty()) { residency_->set_csf(csf, setup_.banks.front()->shape()); }
     std::memset(error_.data(), 0, 64);
@@ -206,7 +208,7 @@ ExpertOffload::ExpertOffload(OffloadSetup setup, OffloadOptions options, Diagnos
 ExpertOffload::~ExpertOffload() {
     // The monitor's thread first (it calls back into this object), then the CPU service (its workers
     // read the tier's slots), the stream, the residency and the tier.
-    monitor_.reset();
+    elastic_.reset();
     cpu_service_.reset();
     stream_.reset();
     residency_.reset();
@@ -973,6 +975,7 @@ void ExpertOffload::size_frames(cudaStream_t compute) {
     // Each pool maps whole chunks: one chunk of slack per pool.
     const std::uint32_t slack = pool_slack_frames(residency_->pools(), ExpertResidency::kChunkBytes, residency_->frame_bytes());
     sizing_.frames            = sizing_.frames > slack ? sizing_.frames - slack : 0U;
+    elastic_->set_startup_limit({sizing_.headroom, sizing_.reserve});
     diagnostic(sizing_.describe(), DiagnosticLevel::Debug); // its frames are the "of M frames" below
     const auto grown = residency_->resize(sizing_.frames, compute, *vram_, GrowthLimit{sizing_.headroom, sizing_.reserve});
     if (grown.spilled != 0) {
@@ -1019,21 +1022,10 @@ void ExpertOffload::size_frames(cudaStream_t compute) {
                    DiagnosticLevel::Warning);
     }
     if (options_.vram_monitor) {
-        const VramSnapshot now = vram_->query();
-        if (residency_->elastic()) {
-            control_.emplace(demand, ExpertResidency::kChunkBytes, now.local_usage, residency_->pool_bytes(),
-                             options_.vram_grow_delay_seconds);
-            control_->set_frame_sizing([this](std::uint32_t frames) { return residency_->bytes_for_frames(frames); });
-        }
-        frames_now_     = residency_->frames();
-        pool_now_       = residency_->pool_bytes();
-        startup_frames_ = frames_now_;
-        vram_epoch_     = Clock::now();
-        monitor_ = std::make_unique<VramMonitor>(setup_.device, *vram_, [this](const VramSnapshot& s) { on_vram_snapshot(s); });
+        elastic_->start(demand, setup_.device, options_.vram_grow_delay_seconds);
     }
 }
 
-double ExpertOffload::vram_seconds() const { return std::chrono::duration<double>(Clock::now() - vram_epoch_).count(); }
 
 ExpertCacheTotals ExpertOffload::totals() const noexcept {
     const ExpertResidency::Stats& s = residency_->stats();
@@ -1042,13 +1034,14 @@ ExpertCacheTotals ExpertOffload::totals() const noexcept {
                              .hits       = s.hits,
                              .promotions = s.promotions,
                              .landed     = s.landed,
+                             .duplicate_landings = s.duplicate_landings,
                              .cpu_served = cpu_service_ ? cpu_service_->served_experts() : 0};
 }
 
 ExpertCacheMemorySummary ExpertOffload::memory_summary() const noexcept {
     ExpertCacheMemorySummary out;
     out.frames         = residency_->frames();
-    out.startup_frames = startup_frames_;
+    out.startup_frames = elastic_->startup_frames();
     out.routed_experts = static_cast<std::uint64_t>(setup_.layout.layers) * setup_.layout.experts;
     out.frame_bytes    = residency_->frame_bytes();
     out.staging_bytes  = staging_.bytes;
@@ -1086,123 +1079,6 @@ void ExpertOffload::add_memory_usage(MemoryUsage& out) const noexcept {
     }
     out.host.staging += divisor_host_.size() + error_.size();
     out.vram_headroom = sizing_.headroom; // the frames' sizing kept it free
-}
-
-// The monitor thread: wakes an idle engine when the cache should resize; without an elastic pool,
-// warns once per pressure episode that nothing absorbs it.
-void ExpertOffload::on_vram_snapshot(const VramSnapshot& snapshot) {
-    const std::lock_guard<std::mutex> lock(vram_mutex_);
-    if (maintenance_due_ && waker_ && maintenance_due_()) { waker_(); }
-    if (control_) {
-        const auto d = control_->decide(snapshot, pool_now_, frames_now_, vram_seconds(), true);
-        if ((d.shrink || d.grow) && waker_) { waker_(); }
-        return;
-    }
-    const std::uint64_t headroom = display_headroom(snapshot.display, false, options_.vram_headroom);
-    const bool pressure =
-        snapshot.device_free < headroom / 2 || (snapshot.has_budget && snapshot.local_usage > snapshot.local_budget);
-    if (pressure && !pressure_warned_) {
-        const std::uint64_t short_by = headroom > snapshot.device_free ? headroom - snapshot.device_free : 0;
-        diagnostic("free VRAM is " + std::to_string(snapshot.device_free >> 20) + " MiB, below the " +
-                       std::to_string(headroom >> 20) + " MiB headroom by " + std::to_string(short_by >> 20) +
-                       " MiB; the expert cache cannot shrink on this system, so Infernix memory may move to system "
-                       "memory and slow down. Raise --vram-headroom-mib to " +
-                       std::to_string((headroom + short_by + (256ULL << 20)) >> 20),
-                   DiagnosticLevel::Warning);
-    }
-    pressure_warned_ = pressure;
-}
-
-void ExpertOffload::set_maintenance_waker(std::function<void()> waker) {
-    const std::lock_guard<std::mutex> lock(vram_mutex_);
-    waker_ = std::move(waker);
-}
-
-void ExpertOffload::set_maintenance_due(std::function<bool()> due) {
-    const std::lock_guard<std::mutex> lock(vram_mutex_);
-    maintenance_due_ = std::move(due);
-}
-
-void ExpertOffload::apply_vram_target(cudaStream_t compute, bool idle) {
-    if (!control_) { return; }
-    const std::lock_guard<std::mutex> lock(vram_mutex_);
-    const VramSnapshot reading = monitor_->latest();
-    const auto d               = control_->decide(reading, pool_now_, frames_now_, vram_seconds(), idle);
-    if (!d.grow && !d.shrink) { return; } // a grow may keep the count: an uneven pool evened at more bytes
-    const std::uint32_t before = frames_now_;
-    const auto resized         = residency_->resize(d.frames, compute, *vram_, growth_limit());
-    if (resized.spilled != 0) { control_->note_spill(reading, pool_now_); }
-    frames_now_                = resized.frames;
-    pool_now_                  = residency_->pool_bytes();
-    const VramSnapshot after   = monitor_->refresh();
-    diagnostic(std::string(d.shrink ? "free VRAM fell to " : "free VRAM rose to ") + std::to_string(after.device_free >> 20) +
-                   " MiB: expert cache " + std::to_string(before) + " -> " + std::to_string(frames_now_) + " frames" +
-                   (resized.spilled != 0 ? " (a chunk placed in system memory was given back)"
-                    : resized.short_of_room ? " (free memory went while it grew)" : ""),
-               DiagnosticLevel::Info);
-    if (resized.spilled != 0) {
-        diagnostic("expert frames: the chunk read as placed in system memory: " + resized.spill_readings,
-                   DiagnosticLevel::Debug);
-    }
-    if (d.shrink && frames_now_ * 4 < startup_frames_ && !low_frames_warned_) {
-        diagnostic("another program holds VRAM: the expert cache is down to " + std::to_string(frames_now_) + " of " +
-                       std::to_string(startup_frames_) + " frames, so decode is slower until that memory is released",
-                   DiagnosticLevel::Warning);
-        low_frames_warned_ = true;
-    }
-    if (frames_now_ * 4 >= startup_frames_) { low_frames_warned_ = false; }
-}
-
-GrowthLimit ExpertOffload::growth_limit() const {
-    if (control_) { return control_->growth_limit(vram_->query(), residency_->pool_bytes()); }
-    return GrowthLimit{sizing_.headroom, sizing_.reserve};
-}
-
-std::uint32_t ExpertOffload::spare_frames() const {
-    if (!control_) { return 0; }
-    const std::lock_guard<std::mutex> lock(vram_mutex_);
-    const std::uint32_t frames = residency_->frames();
-    return std::max<std::uint32_t>(control_->target(vram_->query(), pool_now_), frames) - frames;
-}
-
-bool ExpertOffload::take_frames(std::uint64_t bytes, cudaStream_t compute) {
-    const std::uint64_t stride = residency_->frame_bytes();
-    const std::uint32_t frames = residency_->frames();
-    const std::uint32_t spare  = spare_frames();
-    const std::lock_guard<std::mutex> lock(vram_mutex_);
-    // Memory the sizing would give the frames anyway comes first; the rest is taken from the frames, in bytes the
-    // pools actually unmap (ExpertResidency::shrink_bytes: after a grow that stopped part way the pools are uneven,
-    // and frames at the average frame freed less, or nothing).
-    const std::uint64_t spare_bytes = static_cast<std::uint64_t>(spare) * stride;
-    const std::uint64_t want        = bytes > spare_bytes ? bytes - spare_bytes : 0;
-    if (want > residency_->pool_bytes()) { return false; }
-    if (want != 0) {
-        const auto shrunk = residency_->shrink_bytes(want, compute, *vram_);
-        if (shrunk.lent) { return false; } // a lease holds the frames
-        if (shrunk.freed < want) {
-            // They gave all they could: back to their size, as the refusal leaves the KV pool's.
-            (void)residency_->resize(frames, compute, *vram_, growth_limit());
-            frames_now_ = residency_->frames();
-            pool_now_   = residency_->pool_bytes();
-            return false;
-        }
-    }
-    if (control_) { control_->account_fixed(static_cast<std::int64_t>(bytes)); }
-    frames_now_ = residency_->frames();
-    pool_now_   = residency_->pool_bytes();
-    return true;
-}
-
-void ExpertOffload::give_frames(std::uint64_t bytes, cudaStream_t compute) {
-    const std::lock_guard<std::mutex> lock(vram_mutex_);
-    const std::uint32_t frames = residency_->frames();
-    // The release first, then the grow into it: growth_limit read before the rebase took the freed bytes for
-    // reserve already given back (RX-1363, as Qwen4's shrink_kv).
-    if (control_) { control_->account_fixed(-static_cast<std::int64_t>(bytes)); }
-    (void)residency_->resize(frames + static_cast<std::uint32_t>(bytes / residency_->frame_bytes()), compute, *vram_,
-                             growth_limit());
-    frames_now_ = residency_->frames();
-    pool_now_   = residency_->pool_bytes();
 }
 
 // ------------------------------------------------------------------------------------- warm start
@@ -1400,7 +1276,7 @@ void ExpertOffload::save_state() noexcept {
 }
 
 void ExpertOffload::maintain(cudaStream_t compute) {
-    apply_vram_target(compute, true);
+    elastic_->apply(compute, true);
     if (options_.expert_state.empty() || !residency_) { return; }
     if (!state_schedule_.due(Clock::now(), residency_->stats().routed, kStateInterval)) { return; }
     save_state();

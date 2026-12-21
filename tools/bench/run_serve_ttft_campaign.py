@@ -25,7 +25,7 @@ if __package__ in {None, ""}:
 from tools.bench.artifact_parts import declared_parts
 from tools.bench.ttft.cases import CASES, CaseDefinition
 from tools.bench.ttft.diagnostics import attach_generation_diagnostics
-from tools.bench.ttft.profiles import COMMON_ARGS, PROFILE_ARGS
+from tools.bench.ttft.profiles import COMMON_ARGS, NANO_COMMON_ARGS, PROFILE_ARGS
 from tools.bench.ttft.render import write_campaign_summary
 from tools.bench.ttft.report import ReportError
 
@@ -63,15 +63,18 @@ CONTRACT_CASES = (
     "vision-envelope-over",
 )
 LONG_CONTEXT_CASES = ("cold-long-256k",)
+NANO_CASES = ("nano-short", "nano-long")
 PREPROCESS_CASES = ("many-image-28", "many-image-28-thread-1")
 # The two-cohort case already runs the complete ordinary 55K rotation as its first phase.
 FULL_EXCLUSIONS = {
+    *NANO_CASES,
     *CONTRACT_CASES,
     *LONG_CONTEXT_CASES,
     "many-image-28-thread-1",
     "session-rotation-55k-host",
 }
 CAMPAIGNS = {
+    "mistral5": NANO_CASES,
     "smoke": ("cold-short",),
     "resource": RESOURCE_CASES,
     "preemption": (
@@ -184,9 +187,8 @@ def _file_identity(status: os.stat_result) -> tuple[int, int, int, int]:
     return status.st_dev, status.st_ino, status.st_size, status.st_mtime_ns
 
 
-def _stage_weights(source: Path) -> tuple[Path, dict[str, Any]]:
-    """Materialize the immutable artifact once in tmpfs for all fresh Serve processes: the entry and every
-    continuation part its directory declares, since the engine cannot load the entry without them."""
+def _stage_weights(source: Path, *, direct: bool = False) -> tuple[Path, dict[str, Any]]:
+    """Validate all declared parts, then use the source directly or stage the artifact in tmpfs."""
 
     source = source.resolve()
     status = source.stat()
@@ -222,6 +224,9 @@ def _stage_weights(source: Path) -> tuple[Path, dict[str, Any]]:
         "total_bytes": total_bytes,
     }
 
+    if direct:
+        record.update(kind="direct", path=str(source))
+        return source, record
     RAM_WEIGHTS_ROOT.mkdir(mode=0o700, parents=True, exist_ok=True)
     RAM_WEIGHTS_ROOT.chmod(0o700)
 
@@ -653,6 +658,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     except CampaignError as error:
         raise SystemExit(str(error)) from error
     selected_profiles = sorted({case.profile for case in definitions})
+    if "nano-text" in selected_profiles and args.profile_config is None:
+        if len(selected_profiles) != 1:
+            raise SystemExit("Nano requires its own thinking settings. Run its cases separately.")
+        common_args = NANO_COMMON_ARGS
     missing_profiles = sorted(set(selected_profiles) - profiles.keys())
     if missing_profiles:
         raise SystemExit(f"cases have no executable Serve profile: {missing_profiles}")
@@ -666,9 +675,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise SystemExit(f"campaign output directory is not empty: {output_dir}")
 
     try:
-        runtime_weights, artifact_cache = _stage_weights(args.artifact)
+        # A second 62 GB copy alongside the pinned expert banks exceeds
+        # the Nano target's RAM. Windows also has no /dev/shm.
+        runtime_weights, artifact_cache = _stage_weights(
+            args.artifact, direct=os.name == "nt" or "nano-text" in selected_profiles)
     except (OSError, CampaignError) as error:
-        raise SystemExit(f"cannot prepare RAM artifact cache: {error}") from error
+        raise SystemExit(f"cannot prepare campaign artifact: {error}") from error
 
     output_dir.mkdir(parents=True, exist_ok=True)
 

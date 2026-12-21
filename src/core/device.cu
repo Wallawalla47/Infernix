@@ -1,4 +1,5 @@
 #include "core/device.h"
+#include "core/pinned_upload.h"
 
 #include "core/cuda_diagnostics.h"
 
@@ -479,6 +480,27 @@ __global__ void upload_pinned_kernel(void* __restrict__ dst, const void* __restr
     }
 }
 
+struct UploadGroup {
+    void* dst[kMaxGroupedUploads];
+    std::size_t offset[kMaxGroupedUploads]; // in the staged span, multiples of 16
+    std::size_t bytes[kMaxGroupedUploads];  // 0: unused
+};
+
+__global__ void upload_pinned_group_kernel(const std::byte* __restrict__ src, UploadGroup group) {
+    const std::size_t thread = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const std::size_t stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+    for (std::size_t g = 0; g < kMaxGroupedUploads; ++g) {
+        auto* dst               = static_cast<unsigned char*>(group.dst[g]);
+        const auto* from        = reinterpret_cast<const unsigned char*>(src) + group.offset[g];
+        const std::size_t bytes = group.bytes[g];
+        const std::size_t head  = reinterpret_cast<std::uintptr_t>(dst) % 16 == 0 ? bytes / 16 : 0;
+        for (std::size_t i = thread; i < head; i += stride) {
+            reinterpret_cast<uint4*>(dst)[i] = __ldcv(reinterpret_cast<const uint4*>(from) + i);
+        }
+        for (std::size_t i = head * 16 + thread; i < bytes; i += stride) { dst[i] = __ldcv(from + i); }
+    }
+}
+
 // upload_pinned's staging (device.h): each eager upload's bytes are copied here at the call and the kernel reads the
 // copy, so a caller may rewrite its buffer as soon as upload_pinned returns, whether or not the stream has reached the
 // upload. A FIFO ring of pinned memory, allocated once by the first DeviceContext (allocating pinned memory waits for
@@ -507,13 +529,22 @@ public:
 
     // Copies `bytes` of `src` into the ring, launches the copy to `dst` on `stream` from there and records its event.
     void upload(void* dst, const void* src, std::size_t bytes, cudaStream_t stream, unsigned int blocks, unsigned int threads) {
-        const std::lock_guard<std::mutex> lock(mutex_);
-        const std::size_t span = (bytes + kAlignment - 1) / kAlignment * kAlignment;
-        if (ring_ == nullptr || span > kRing / 2) {
+        const bool staged = stage(
+            bytes, stream, [&](std::byte* to) { std::memcpy(to, src, bytes); },
+            [&](const std::byte* from) { upload_pinned_kernel<<<blocks, threads, 0, stream>>>(dst, from, bytes); });
+        if (!staged) {
             const std::vector<std::byte> copy(static_cast<const std::byte*>(src), static_cast<const std::byte*>(src) + bytes);
             CUDA_CHECK(cudaMemcpyAsync(dst, copy.data(), bytes, cudaMemcpyHostToDevice, stream));
-            return;
         }
+    }
+
+    // Reserves `bytes` of the ring, lets `fill` write them and `launch` queue the kernel that reads them, and records
+    // its event. False, with nothing done, where the ring cannot hold them.
+    template <class Fill, class Launch>
+    bool stage(std::size_t bytes, cudaStream_t stream, Fill&& fill, Launch&& launch) {
+        const std::lock_guard<std::mutex> lock(mutex_);
+        const std::size_t span = (bytes + kAlignment - 1) / kAlignment * kAlignment;
+        if (ring_ == nullptr || span > kRing / 2) { return false; }
         // Relaxed: the event queries and waits are not stream work, so an upload made while this thread captures a graph
         // on another stream neither lands in it nor invalidates it (as tma_descriptor_staging.cuh).
         cudaStreamCaptureMode mode = cudaStreamCaptureModeRelaxed;
@@ -526,13 +557,14 @@ public:
         }
         CUDA_CHECK(cudaThreadExchangeStreamCaptureMode(&mode));
         std::byte* staged = ring_ + head_;
-        std::memcpy(staged, src, bytes);
-        upload_pinned_kernel<<<blocks, threads, 0, stream>>>(dst, staged, bytes);
+        fill(staged);
+        launch(staged);
         CUDA_CHECK(cudaGetLastError());
         cudaEvent_t done = take_event();
         CUDA_CHECK(cudaEventRecord(done, stream));
         live_.push_back(Span{head_, head_ + span, done});
         head_ += span;
+        return true;
     }
 
 private:
@@ -691,6 +723,73 @@ void upload_pinned(void* device_dst, const void* pinned_src, std::size_t bytes, 
         upload_pinned_kernel<<<static_cast<unsigned int>(blocks), kThreads, 0, stream>>>(device_dst, pinned_src, bytes);
         CUDA_CHECK(cudaGetLastError());
     }
+}
+
+void upload_pinned_group(std::span<const PinnedUpload> uploads, cudaStream_t stream) {
+    if (uploads.size() > kMaxGroupedUploads) { throw std::invalid_argument("too many grouped uploads"); }
+    UploadGroup group{};
+    std::size_t total = 0, largest = 0;
+    for (std::size_t g = 0; g < uploads.size(); ++g) {
+        group.dst[g]    = uploads[g].device_dst;
+        group.offset[g] = total;
+        group.bytes[g]  = uploads[g].bytes;
+        total += (uploads[g].bytes + 15) / 16 * 16;
+        largest = std::max(largest, uploads[g].bytes);
+    }
+    if (total == 0) { return; }
+    cudaStreamCaptureStatus capture = cudaStreamCaptureStatusNone;
+    CUDA_CHECK(cudaStreamIsCapturing(stream, &capture));
+    constexpr int kThreads    = 256;
+    const auto blocks         = static_cast<unsigned int>(std::min<std::size_t>((largest / 16 + kThreads) / kThreads + 1, 64));
+    const bool staged = capture == cudaStreamCaptureStatusNone && upload_staging().stage(
+        total, stream,
+        [&](std::byte* to) {
+            for (std::size_t g = 0; g < uploads.size(); ++g) {
+                if (uploads[g].bytes) { std::memcpy(to + group.offset[g], uploads[g].pinned_src, uploads[g].bytes); }
+            }
+        },
+        [&](const std::byte* from) { upload_pinned_group_kernel<<<blocks, kThreads, 0, stream>>>(from, group); });
+    if (!staged) {
+        for (const auto& u : uploads) { upload_pinned(u.device_dst, u.pinned_src, u.bytes, stream); }
+    }
+}
+
+namespace {
+
+struct ResultGroup {
+    std::uint32_t* dst[kMaxGroupedUploads];
+    const std::uint32_t* src[kMaxGroupedUploads];
+    std::uint32_t words[kMaxGroupedUploads]; // 0: unused
+};
+
+__global__ void store_pinned_group_kernel(ResultGroup group) {
+    for (std::size_t g = 0; g < kMaxGroupedUploads; ++g) {
+        for (std::uint32_t i = threadIdx.x; i < group.words[g]; i += blockDim.x) {
+            group.dst[g][i] = __ldcg(group.src[g] + i);
+        }
+    }
+}
+
+} // namespace
+
+void store_pinned_group(std::span<const PinnedResult> results, cudaStream_t stream) {
+    if (results.size() > kMaxGroupedUploads) { throw std::invalid_argument("too many grouped results"); }
+    ResultGroup group{};
+    std::size_t largest = 0;
+    for (std::size_t g = 0; g < results.size(); ++g) {
+        const auto& r = results[g];
+        if (r.bytes % 4 || r.bytes > 1U << 20 || reinterpret_cast<std::uintptr_t>(r.pinned_dst) % 4 ||
+            reinterpret_cast<std::uintptr_t>(r.device_src) % 4 || (r.bytes && (!r.pinned_dst || !r.device_src))) {
+            throw std::invalid_argument("a grouped result must be whole 32-bit words");
+        }
+        group.dst[g]   = static_cast<std::uint32_t*>(r.pinned_dst);
+        group.src[g]   = static_cast<const std::uint32_t*>(r.device_src);
+        group.words[g] = static_cast<std::uint32_t>(r.bytes / 4);
+        largest        = std::max(largest, r.bytes);
+    }
+    if (largest == 0) { return; }
+    store_pinned_group_kernel<<<1, 128, 0, stream>>>(group);
+    CUDA_CHECK(cudaGetLastError());
 }
 
 } // namespace infernix

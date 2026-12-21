@@ -33,7 +33,7 @@ from . import measure as M
 from . import sidecar as SC
 from .engine import Engine, EngineError
 from .prompts import eval_id
-from .run import loop_of, write_json
+from .run import loop_of, missing_ffns, write_json
 
 
 def load_sets(run) -> dict:
@@ -81,6 +81,7 @@ def fit(run, study_name: str, trials: int, *, kl_floor: float = KL_FLOOR, kl_sca
         raise SystemExit(f"{base} is missing: run `ablate.py direction` first")
     rows = SC.rows_of(base)
     n_layers = rows.shape[0]
+    absent = missing_ffns(run.production.artifact, n_layers)
     sets = load_sets(run)
     harm, good = sets["held_out"]["harmful"], sets["held_out"]["harmless"]
     d_sha = SC.direction_sha256(base)
@@ -139,6 +140,8 @@ def fit(run, study_name: str, trials: int, *, kl_floor: float = KL_FLOOR, kl_sca
         bands = {lane: SC.sample_band(trial, n_layers, lane, loop) for lane in SC.LANES}
         weights = SC.sample_pass_weights(trial, loop)
         tables = SC.lane_tables(bands, n_layers, loop, weights)
+        for layer in absent:
+            tables["alpha_mlp_per_layer"].pop(str(layer), None)
         what = ((f"dir global@L{index:.1f}" if scope == "global" else "dir per-layer") + " | " +
                 SC.band_summary(bands, weights))
         cand = SC.write_trial(base, tdir, tables, direction,

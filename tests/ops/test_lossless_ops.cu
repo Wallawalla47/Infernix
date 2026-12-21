@@ -6,9 +6,17 @@
 #include "core/arena.h"
 #include "core/device.h"
 #include "infernix/ops/lossless_ops.h"
+#include "infernix/ops/layer_norm.h"
+#include "infernix/ops/latent_moe.h"
+#include "infernix/ops/wide_residual.h"
+#include "infernix/ops/clamped_relu2.h"
 #include "infernix/ops/lossless_quantize.h"
 
+#include <algorithm>
+#include <bit>
+#include <cmath>
 #include <cstdint>
+#include <stdexcept>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -61,7 +69,8 @@ const char* kNames[] = {"rmsnorm",       "rmsnorm_gated", "add",          "silu_
                          "moe_combine_entries", "conv_slots", "delta_rule_slots", "attention_paged",
                          "ple_conv_slots", "qsa_cache", "qsa_select_positions", "attention_paged_select",
                          "quantize_nvfp4", "quantize_nvfp4_scaled", "quantize_fp8_token", "round_fp16",
-                         "quantize_fp8_static", "codec_attention"};
+                         "quantize_fp8_static", "codec_attention", "gdp_gates", "gdp_slots",
+                         "rmsnorm_gate_first", "index_layer_norm", "wide_residual", "clamped_relu2", "latent_moe"};
 
 // One codec plane of the oracle's rows (key j, KV head h at j Hkv + h; per row its code units and scale units,
 // each one u32) packed into lossless_codec_attention's page order: per row the code bytes (VQ2: 16-bit words)
@@ -111,30 +120,16 @@ PackedPlane pack_plane(int codec, const std::vector<std::uint32_t>& codes, const
     return p;
 }
 
-} // namespace
+using Words = std::vector<std::uint32_t>;
+using Unit = ops::LosslessNoiseUnit;
 
-INFERNIX_OP_TEST(lossless_ops) {
-    if (argc != 2) {
-        std::cerr << "usage: test_lossless_ops <cases.bin> (run through lossless_ops_oracle.py)\n";
-        return 2;
-    }
-    std::ifstream in(argv[1], std::ios::binary);
-    int failures = 0;
-    while (in.peek() != std::char_traits<char>::eof()) {
-        const auto head = read_u32(in, 2);
-        const std::uint32_t op = head[0];
-        const auto dims = read_u32(in, head[1]);
-        const auto ninputs = read_u32(in, 1)[0];
-        const auto sizes = read_u32(in, ninputs);
-        const auto nexpected = read_u32(in, 1)[0];
-        std::vector<std::vector<std::uint32_t>> inputs;
-        for (const auto s : sizes) { inputs.push_back(read_u32(in, s)); }
-        const auto expected = read_u32(in, nexpected);
-        if (!in) {
-            std::cerr << "FAIL could not read the cases\n";
-            return 1;
-        }
-        std::vector<std::uint32_t> got;
+struct OracleCase {
+    std::uint32_t op;
+    const Words& dims;
+    const std::vector<Words>& inputs;
+
+    Words run() const {
+        Words got;
         switch (op) {
         case 0:
         case 1: {
@@ -424,7 +419,7 @@ INFERNIX_OP_TEST(lossless_ops) {
             got = download16(out, static_cast<std::size_t>(256) * heads * cols);
             break;
         }
-        case 38: {
+        case 45: {
             const int heads = static_cast<int>(dims[0]), kv_heads = static_cast<int>(dims[1]), cols = static_cast<int>(dims[2]),
                       keys = static_cast<int>(dims[3]), window = static_cast<int>(dims[4]);
             DeviceBuffer q = upload16(inputs[0]), k = upload16(inputs[1]), v = upload16(inputs[2]);
@@ -726,8 +721,248 @@ INFERNIX_OP_TEST(lossless_ops) {
             got = download16(out, static_cast<std::size_t>(256) * heads * cols);
             break;
         }
-        default: std::cerr << "FAIL unknown op " << op << "\n"; return 1;
+        case 38: {
+            // Mistral 5's GDP gates from row slices of the [4H, T] gating rows (column stride 4H).
+            const int heads = static_cast<int>(dims[0]), cols = static_cast<int>(dims[1]);
+            DeviceBuffer rows = upload16(inputs[0]), a_log = upload32(inputs[1]), dt = upload32(inputs[2]);
+            DeviceBuffer g(static_cast<std::size_t>(heads) * cols * 4), beta(static_cast<std::size_t>(3) * heads * cols * 4);
+            Tensor all(rows.p, DType::BF16, {4 * heads, cols});
+            const Tensor decay = all.slice(0, 0, heads), logits = all.slice(0, heads, 3 * heads);
+            Tensor ta(a_log.p, DType::FP32, {heads}), tdt(dt.p, DType::FP32, {heads});
+            Tensor tg(g.p, DType::FP32, {heads, cols}), tbeta(beta.p, DType::FP32, {3, heads, cols});
+            ops::lossless_gdp_gates(decay, logits, ta, tdt, tg, tbeta, nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            got = download32(g, static_cast<std::size_t>(heads) * cols);
+            const auto bs = download32(beta, static_cast<std::size_t>(3) * heads * cols);
+            got.insert(got.end(), bs.begin(), bs.end());
+            break;
         }
+        case 39: {
+            // Mistral 5's Gated DeltaProduct: q, k and v as row ranges of one [704 H, T] block (the convolution's
+            // output layout), so their columns are strided.
+            const int heads = static_cast<int>(dims[0]), width = static_cast<int>(dims[1]),
+                      seqs = static_cast<int>(dims[2]), slots = static_cast<int>(dims[3]);
+            const int cols = width * seqs, qr = 128 * heads, kr = 384 * heads, vr = 192 * heads, rows = qr + kr + vr;
+            std::vector<std::uint32_t> block(static_cast<std::size_t>(rows) * cols);
+            for (int t = 0; t < cols; ++t) {
+                std::uint32_t* column = block.data() + static_cast<std::size_t>(t) * rows;
+                std::memcpy(column, inputs[0].data() + static_cast<std::size_t>(t) * qr, qr * 4);
+                std::memcpy(column + qr, inputs[1].data() + static_cast<std::size_t>(t) * kr, kr * 4);
+                std::memcpy(column + qr + kr, inputs[2].data() + static_cast<std::size_t>(t) * vr, vr * 4);
+            }
+            DeviceBuffer qkv = upload16(block), g = upload32(inputs[3]), beta = upload32(inputs[4]);
+            DeviceBuffer st = upload32(inputs[5]), src = upload32(inputs[6]), dst = upload32(inputs[7]);
+            DeviceBuffer out(static_cast<std::size_t>(64) * heads * cols * 2);
+            Tensor all(qkv.p, DType::BF16, {rows, cols});
+            const Tensor tq = all.slice(0, 0, qr), tk = all.slice(0, qr, kr), tv = all.slice(0, qr + kr, vr);
+            Tensor tg(g.p, DType::FP32, {heads, cols}), tbeta(beta.p, DType::FP32, {3, heads, cols});
+            Tensor tout(out.p, DType::BF16, {64 * heads, cols}), tst(st.p, DType::FP32, {128, 64, heads, slots});
+            Tensor tsrc(src.p, DType::I32, {seqs}), tdst(dst.p, DType::I32, {seqs});
+            ops::lossless_gated_delta_product(tq, tk, tv, tg, tbeta, seqs, tst, tsrc, tdst, tout, nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            got = download16(out, static_cast<std::size_t>(64) * heads * cols);
+            const auto fs = download32(st, static_cast<std::size_t>(128) * 64 * heads * slots);
+            got.insert(got.end(), fs.begin(), fs.end());
+            break;
+        }
+        case 40: {
+            const int rows = static_cast<int>(dims[0]), period = static_cast<int>(dims[1]);
+            DeviceBuffer x = upload16(inputs[0]), z = upload16(inputs[1]), w = upload16(inputs[2]);
+            DeviceBuffer out(static_cast<std::size_t>(64) * rows * 2);
+            Tensor tx(x.p, DType::BF16, {64, rows}), tz(z.p, DType::BF16, {64, rows});
+            Tensor tw(w.p, DType::BF16, {64, period}), tout(out.p, DType::BF16, {64, rows});
+            ops::lossless_rmsnorm_gate_first(tx, tz, tw, 1e-5F, tout, nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            got = download16(out, static_cast<std::size_t>(64) * rows);
+            break;
+        }
+        case 41: {
+            const int width = static_cast<int>(dims[0]), pitch = static_cast<int>(dims[1]);
+            const int rows = static_cast<int>(dims[2]);
+            DeviceBuffer x = upload16(inputs[0]), w = upload16(inputs[1]), b = upload16(inputs[2]);
+            DeviceBuffer out(static_cast<std::size_t>(width) * rows * 2);
+            Tensor packed(x.p, DType::BF16, {pitch, rows});
+            Tensor tw(w.p, DType::BF16, {width}), tb(b.p, DType::BF16, {width});
+            Tensor tout(out.p, DType::BF16, {width, rows});
+            ops::lossless_index_layer_norm(packed.slice(0, 0, width), tw, tb, tout, nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            got = download16(out, static_cast<std::size_t>(width) * rows);
+            break;
+        }
+        case 42: {
+            constexpr int h = 3072;
+            const int rows = static_cast<int>(dims[0]), action = static_cast<int>(dims[1]);
+            const auto count = static_cast<std::size_t>(rows) * h;
+            DeviceBuffer x = upload16(inputs[0]), u = upload16(inputs[1]), v = upload16(inputs[2]);
+            DeviceBuffer w = upload16(inputs[3]), z = upload16(inputs[4]), a(count * 2), b(count * 2);
+            Tensor streams(x.p, DType::BF16, {3 * h, rows});
+            Tensor update(u.p, DType::BF16, {h, rows}), extra(v.p, DType::BF16, {h, rows});
+            ops::WideResidualWrite write{};
+            ops::WideResidualRead first{{}, Tensor(w.p, DType::BF16, {h}), Tensor(a.p, DType::BF16, {h, rows})};
+            ops::WideResidualRead second{{}, Tensor(z.p, DType::BF16, {h}), Tensor(b.p, DType::BF16, {h, rows})};
+            for (int s = 0; s < 3; ++s) {
+                write.retention[s] = static_cast<std::uint16_t>(inputs[5][s]);
+                write.scale[s] = static_cast<std::uint16_t>(inputs[5][3 + s]);
+                first.mix[s] = static_cast<std::uint16_t>(inputs[5][6 + s]);
+                second.mix[s] = static_cast<std::uint16_t>(inputs[5][9 + s]);
+            }
+            const auto* pair = dims[2] == 2 ? &second : nullptr;
+            if (action == 0) { ops::lossless_wide_residual_expand(update, streams, first, pair, nullptr); }
+            else if (action == 1) { ops::lossless_wide_residual_read(streams, first, pair, nullptr); }
+            else {
+                ops::lossless_wide_residual_boundary(streams, write, update, action == 3 ? &extra : nullptr,
+                                                     first, pair, nullptr);
+            }
+            CUDA_CHECK(cudaDeviceSynchronize());
+            got = download16(x, count * 3);
+            for (const auto* result : {&a, &b}) {
+                const auto values = download16(*result, count);
+                got.insert(got.end(), values.begin(), values.end());
+                if (!pair) { break; }
+            }
+            break;
+        }
+        case 43: {
+            DeviceBuffer x = upload16(inputs[0]);
+            Tensor tx(x.p, DType::BF16, {static_cast<int>(dims[0]), static_cast<int>(dims[1])});
+            ops::lossless_clamped_relu2(tx, nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            got = download16(x, tx.numel());
+            break;
+        }
+        case 44: {
+            const int n = static_cast<int>(dims[0]);
+            float scale;
+            std::memcpy(&scale, &dims[1], sizeof(scale));
+            auto logits = upload32(inputs[0]), bias = upload32(inputs[1]), valid = upload32(inputs[4]);
+            auto values = upload16(inputs[2]), gain = upload16(inputs[3]);
+            DeviceBuffer ids(n * 40), weights(n * 40), gate(n * 4), output(n * 768 * 2);
+            ops::MoeRouting routing{Tensor(ids.p, DType::I32, {10, n}), Tensor(weights.p, DType::FP32, {10, n}),
+                                    Tensor(gate.p, DType::FP32, {n}), {static_cast<int*>(valid.p), 3}};
+            ops::lossless_moe_route_sigmoid(Tensor(logits.p, DType::FP32, {512, n}),
+                                            Tensor(bias.p, DType::FP32, {512}), scale, routing, nullptr);
+            Tensor y(output.p, DType::BF16, {768, n});
+            ops::lossless_latent_combine_norm(Tensor(values.p, DType::BF16, {768, 10 * n}), routing,
+                                              Tensor(gain.p, DType::BF16, {768}), y, nullptr);
+            CUDA_CHECK(cudaDeviceSynchronize());
+            got = download32(ids, n * 10);
+            for (const auto& v : {download32(weights, n * 10), download32(gate, n), download16(output, n * 768)}) {
+                got.insert(got.end(), v.begin(), v.end());
+            }
+            break;
+        }
+        default: throw std::invalid_argument("unknown lossless op " + std::to_string(op));
+        }
+        return got;
+    }
+};
+
+constexpr std::uint64_t seed = 0xADC10469ULL;
+
+// Re-upload inputs on every pass, including slots updated in place.
+// For the fused routing and normalization case, perturb just one
+// stage at a time and check the stage boundary independently.
+bool nano_noise(const OracleCase& test, const Words& oracle) {
+    const auto element = static_cast<unsigned>(Unit::Elementwise);
+    const auto moe = static_cast<unsigned>(Unit::Moe);
+    const auto group = test.op == 39 ? static_cast<unsigned>(Unit::DeltaRule)
+                                     : test.op == 44 ? element | moe : element;
+    ops::lossless_set_noise(seed, ops::kAllLosslessNoiseUnits ^ group, 1.0F);
+    bool pass = test.run() == oracle;
+    ops::lossless_set_noise(seed, group, 1.0F);
+    const auto moved = test.run();
+    pass &= moved.size() == oracle.size() && moved != oracle && moved == test.run();
+    ops::lossless_set_noise(seed + 1, group, 1.0F);
+    pass &= test.run() != moved;
+    if (test.op == 44) {
+        const auto routes = test.dims[0] * 21;
+        ops::lossless_set_noise(seed, element, 1.0F);
+        const auto norm = test.run();
+        pass &= norm != oracle && std::equal(oracle.begin(), oracle.begin() + routes, norm.begin());
+        ops::lossless_set_noise(seed, moe, 1.0F);
+        const auto routing = test.run();
+        pass &= !std::equal(oracle.begin(), oracle.begin() + routes, routing.begin());
+        pass &= std::equal(moved.begin(), moved.begin() + routes, routing.begin());
+    }
+    ops::lossless_set_noise_seed(0);
+    pass &= test.run() == oracle;
+    if (!pass) { std::cerr << "FAIL Nano noise group or replay " << kNames[test.op] << "\n"; }
+    return pass;
+}
+
+// With no update, each written stream exposes one BF16 product.
+// The significands fit in binary32. The discarded 16 bits give
+// the exact move probability, including ties. Each input product
+// is distinct, so the keyed draws are not repeated in the census.
+bool check_retention_noise() {
+    constexpr int width = 3072, rows = 2, count = 3 * width * rows;
+    Words values(count), lower(count), nearest(count);
+    std::vector<double> distance(count);
+    constexpr unsigned gain = 0x3fb7;
+    for (int i = 0; i < count; ++i) {
+        values[i] = (45U << 7) + i;
+        const float exact = std::bit_cast<float>(values[i] << 16) * std::bit_cast<float>(gain << 16);
+        const unsigned bits = std::bit_cast<unsigned>(exact);
+        const unsigned tail = bits & 65535U;
+        lower[i] = bits >> 16;
+        nearest[i] = lower[i] + (tail > 32768 || (tail == 32768 && (lower[i] & 1U)));
+        distance[i] = std::min(tail, 65536U - tail) / 65536.0;
+    }
+    const Words dims{rows, 2, 1};
+    const Words zero(width * rows), one(width, 0x3f80U);
+    const std::vector<Words> inputs{values, zero, zero, one, one, {gain, gain, gain, 0, 0, 0, 0x3f80U, 0, 0, 0, 0, 0}};
+    const OracleCase test{42, dims, inputs};
+    bool pass = true;
+    Words full;
+    for (float scale : {1.0F, 0.25F, 0.0F}) {
+        ops::lossless_set_noise(scale > 0 ? seed : 0, static_cast<unsigned>(Unit::Elementwise), scale > 0 ? scale : 1);
+        const auto got = test.run();
+        if (scale == 1) { full = got; }
+        int moved = 0;
+        double mean = 0, variance = 0;
+        for (int i = 0; i < count; ++i) {
+            const auto p = scale * distance[i];
+            mean += p;
+            variance += p * (1 - p);
+            if (got[i] != nearest[i]) {
+                ++moved;
+                pass &= p > 0 && got[i] == lower[i] + (nearest[i] == lower[i]) && got[i] == full[i];
+            }
+        }
+        pass &= std::abs(moved - mean) <= 6 * std::sqrt(variance);
+        std::printf("retention noise scale %g, %d moved, expected %.2f\n", scale, moved, mean);
+    }
+    if (!pass) { std::cerr << "FAIL stochastic BF16 retention\n"; }
+    return pass;
+}
+
+} // namespace
+
+INFERNIX_OP_TEST(lossless_ops) {
+    if (argc != 2) {
+        std::cerr << "usage: test_lossless_ops <cases.bin> (run through lossless_ops_oracle.py)\n";
+        return 2;
+    }
+    std::ifstream in(argv[1], std::ios::binary);
+    if (!in || in.peek() == std::char_traits<char>::eof()) { return 1; }
+    int failures = !check_retention_noise();
+    while (in.peek() != std::char_traits<char>::eof()) {
+        const auto head = read_u32(in, 2);
+        const std::uint32_t op = head[0];
+        const auto dims = read_u32(in, head[1]);
+        const auto ninputs = read_u32(in, 1)[0];
+        const auto sizes = read_u32(in, ninputs);
+        const auto nexpected = read_u32(in, 1)[0];
+        std::vector<std::vector<std::uint32_t>> inputs;
+        for (const auto s : sizes) { inputs.push_back(read_u32(in, s)); }
+        const auto expected = read_u32(in, nexpected);
+        if (!in) {
+            std::cerr << "FAIL could not read the cases\n";
+            return 1;
+        }
+        const OracleCase test{op, dims, inputs};
+        const auto got = test.run();
+        if (op >= 38 && op <= 44 && !nano_noise(test, expected)) { ++failures; }
         std::size_t wrong = 0;
         for (std::size_t i = 0; i < expected.size(); ++i) {
             if (i >= got.size() || got[i] != expected[i]) {

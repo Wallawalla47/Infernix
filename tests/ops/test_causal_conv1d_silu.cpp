@@ -696,13 +696,13 @@ int batched_snapshot_case(std::int32_t C, std::int32_t width,
 
 // The split snapshot and from-states entries against their contiguous forms on identical inputs:
 // every output row and every state slot must carry the same bits (the arithmetic is shared; only
-// where an output value is stored differs). C = 4096 + rows2, split (2048, 2048, rows2).
-int split_snapshot_case(std::int32_t rows2, std::int32_t width, const std::vector<std::int32_t>& initial_slots,
+// where an output value is stored differs). Split (rows0, rows1, rows2) over their sum.
+int split_snapshot_case(std::int32_t rows0, std::int32_t rows1, std::int32_t rows2, std::int32_t width,
+                        const std::vector<std::int32_t>& initial_slots,
                         const std::vector<std::int32_t>& snapshot_bases,
                         const std::vector<std::int32_t>& valid_columns, std::int32_t slots,
                         std::uint32_t seed) {
-    constexpr std::int32_t kRows0 = 2048, kRows1 = 2048;
-    const std::int32_t kRows2 = rows2, C = kRows0 + kRows1 + kRows2;
+    const std::int32_t kRows0 = rows0, kRows1 = rows1, kRows2 = rows2, C = kRows0 + kRows1 + kRows2;
     const std::int32_t batch   = static_cast<std::int32_t>(initial_slots.size());
     const std::int32_t columns = width * batch;
     const bool masked          = !valid_columns.empty();
@@ -824,6 +824,9 @@ INFERNIX_OP_TEST(causal_conv1d_silu) {
     constexpr std::int32_t kQwen122Channels = 12288;
     failures += ordinary_case(kQwen122Channels, 257, StateCall::InPlaceEntry, 3258U);
     failures += ordinary_case(kQwen122Channels, 17, StateCall::DistinctEntry, 3259U);
+    // Mistral 5's GDP: q 3072, keys 9216 and values 4608 (24 heads; three keys and values a head).
+    constexpr std::int32_t kMistral5GdpChannels = 16896;
+    failures += ordinary_case(kMistral5GdpChannels, 33, StateCall::DistinctEntry, 3260U);
 
     // Snapshot decode, small-T boundary/interior, sequence route, slot 0 initialization, and
     // continuation from selected slots. A nonzero destination base proves that snapshots are not
@@ -854,6 +857,8 @@ INFERNIX_OP_TEST(causal_conv1d_silu) {
                                7000U + static_cast<std::uint32_t>(T));
         failures += split_case(kQwen122Channels, 2048, 2048, 8192, T, false, false,
                                9000U + static_cast<std::uint32_t>(T));
+        failures += split_case(kMistral5GdpChannels, 3072, 9216, 4608, T, false, false,
+                               9500U + static_cast<std::uint32_t>(T));
     }
 
     // The exact-alias state form, on every geometry, across every route boundary.
@@ -864,6 +869,8 @@ INFERNIX_OP_TEST(causal_conv1d_silu) {
                                7100U + static_cast<std::uint32_t>(T));
         failures += split_case(kQwen122Channels, 2048, 2048, 8192, T, true, false,
                                9100U + static_cast<std::uint32_t>(T));
+        failures += split_case(kMistral5GdpChannels, 3072, 9216, 4608, T, true, false,
+                               9600U + static_cast<std::uint32_t>(T));
     }
 
     // Destinations offset by a pair: four-byte aligned, which the contract admits, but not the
@@ -875,21 +882,30 @@ INFERNIX_OP_TEST(causal_conv1d_silu) {
                                7200U + static_cast<std::uint32_t>(T));
         failures += split_case(kQwen122Channels, 2048, 2048, 8192, T, false, true,
                                9200U + static_cast<std::uint32_t>(T));
+        failures += split_case(kMistral5GdpChannels, 3072, 9216, 4608, T, false, true,
+                               9700U + static_cast<std::uint32_t>(T));
     }
 
     // The split snapshot and from-states entries (Qwen3.8-Flash-Next's GDN decode and verification):
     // the single-step decode kernel, the batched one-column kernel, the batched small-W kernel with
     // and without masking, and the single-sequence small-T and sequence kernels.
-    failures += split_snapshot_case(6144, 1, {3}, {0}, {}, 4, 8001U);
-    failures += split_snapshot_case(6144, 1, {8, 9, 10, 11, 12}, {0, 1, 2, 3, 4}, {}, 13, 8002U);
-    failures += split_snapshot_case(6144, 5, {10, 11}, {0, 5}, {}, 12, 8003U);
-    failures += split_snapshot_case(6144, 5, {10, 11}, {0, 5}, {5, 2}, 12, 8004U);
-    failures += split_snapshot_case(6144, 7, {9}, {1}, {}, 10, 8005U);
-    failures += split_snapshot_case(6144, 40, {41}, {0}, {}, 42, 8006U);
+    failures += split_snapshot_case(2048, 2048, 6144, 1, {3}, {0}, {}, 4, 8001U);
+    failures += split_snapshot_case(2048, 2048, 6144, 1, {8, 9, 10, 11, 12}, {0, 1, 2, 3, 4}, {}, 13, 8002U);
+    failures += split_snapshot_case(2048, 2048, 6144, 5, {10, 11}, {0, 5}, {}, 12, 8003U);
+    failures += split_snapshot_case(2048, 2048, 6144, 5, {10, 11}, {0, 5}, {5, 2}, 12, 8004U);
+    failures += split_snapshot_case(2048, 2048, 6144, 7, {9}, {1}, {}, 10, 8005U);
+    failures += split_snapshot_case(2048, 2048, 6144, 40, {41}, {0}, {}, 42, 8006U);
     // The 122B's value rows: decode, a masked verification batch and the sequence kernel.
-    failures += split_snapshot_case(8192, 1, {8, 9, 10}, {0, 1, 2}, {}, 11, 8101U);
-    failures += split_snapshot_case(8192, 5, {10, 11}, {0, 5}, {5, 2}, 12, 8102U);
-    failures += split_snapshot_case(8192, 40, {41}, {0}, {}, 42, 8103U);
+    failures += split_snapshot_case(2048, 2048, 8192, 1, {8, 9, 10}, {0, 1, 2}, {}, 11, 8101U);
+    failures += split_snapshot_case(2048, 2048, 8192, 5, {10, 11}, {0, 5}, {5, 2}, 12, 8102U);
+    failures += split_snapshot_case(2048, 2048, 8192, 40, {41}, {0}, {}, 42, 8103U);
+    // Mistral 5's GDP rows (q, three keys and three values a head): decode at B = 8, a masked verification batch,
+    // the small-W and the sequence kernels.
+    failures += split_snapshot_case(3072, 9216, 4608, 1, {8, 9, 10, 11, 12, 13, 14, 15}, {0, 1, 2, 3, 4, 5, 6, 7}, {},
+                                    16, 8201U);
+    failures += split_snapshot_case(3072, 9216, 4608, 5, {10, 11}, {0, 5}, {5, 2}, 12, 8202U);
+    failures += split_snapshot_case(3072, 9216, 4608, 7, {9}, {1}, {}, 10, 8203U);
+    failures += split_snapshot_case(3072, 9216, 4608, 40, {41}, {0}, {}, 42, 8204U);
 
     // Argument rejection, on both sides of the route bound.
     failures += split_rejection_case(16);

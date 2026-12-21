@@ -95,7 +95,7 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
     if (!options.causal_scoring) {
         const std::size_t image = static_cast<std::size_t>(layout.lane_words) * 2 +
                                   window_code_bytes(layout, options.window_codec) + window_side_bytes(layout, options.window_codec);
-        const prefix::PrefixHostLayout host = prefix::plan_prefix_host_layout(kv.pool.spec.geometry, image, 0);
+        const runtime::paged_prefix::PrefixHostLayout host = runtime::paged_prefix::plan_prefix_host_layout(kv.pool.spec.geometry, image, 0);
         out.prefix_slab_bytes               = host.slab_bytes;
         out.prefix_image_slabs              = host.image_slabs;
     }

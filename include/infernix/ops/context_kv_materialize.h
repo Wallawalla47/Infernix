@@ -26,6 +26,7 @@ struct ContextKVMaterializeLayerView {
     Weight value_weight;
     Tensor key_norm_weight;
     CyclicKVCacheLayerView cache;
+    bool rotate = true; // false: the keys are stored normalized, angle(j) = 0 (a layer without RoPE)
 };
 
 /**
@@ -50,8 +51,8 @@ struct ContextKVMaterializeExecutionEnvelope {
  * width and the device-selected committed prefix. Each layer view contains
  * independent RowSplit Q8_G32_FP16 key/value weights [128 * KV,H], a BF16 key norm weight [128], and
  * (H=6656, Muse Glimmer 1.5's: NVFP4 BlockScale [1024,H] rows of one parent, the value rows following the key rows)
- * a D128 cyclic cache of KV heads (KV = 8, or 2 for Qwen4-35B-A3B's drafter; every layer the same) of capacity 2048 (DFlash2's), 4096 or 8192 (a DSpine drafter's) with BF16
- * K and FP16 V. All caches share capacity, padded capacity and lane capacity. rope_theta is finite
+ * a D128 cyclic cache of KV heads (KV = 8, or 2 for Qwen4-35B-A3B's drafter; every layer the same) of capacity 2048 (DFlash2's), 4096, 8192 or 16384 (a DSpine drafter's) with BF16
+ * K and FP16 V. All caches share their lane capacity; each layer has its own ring capacity. rope_theta is finite
  * and above 1 (1e7 for Qwen3.8-27B's and
  * Qwen3.5-122B-A10B's drafters, 1e4 for Qwen3.8-Flash-Next's).
  *

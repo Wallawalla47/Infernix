@@ -150,7 +150,7 @@ def test_current_schema_report_is_flattened_for_matrix_summary(tmp_path, ngram_e
     )
 
 
-@pytest.mark.parametrize("version", [21, 26])
+@pytest.mark.parametrize("version", [21, 26, 31, 32])
 def test_matrix_rejects_different_report_schema(tmp_path, version) -> None:
     report_path = tmp_path / "report.json"
     report_path.write_text(json.dumps({"schema_version": version,

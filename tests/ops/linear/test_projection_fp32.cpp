@@ -500,6 +500,7 @@ INFERNIX_OP_TEST(projection_fp32) {
         quantized_case(infernix::QType::Q8_G32_FP16, 40007, 2048, 25, false);
         quantized_case(infernix::QType::Q4_G64_FP16, 1000, 2560, 23, false);
         quantized_case(infernix::QType::Q4_G64_FP16, 131072, 2560, 29, true); // the proposal head, sampled rows
+        quantized_case(infernix::QType::Q4_G64_FP16, 131072, 3072, 31, true); // Nano indexed draft head
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";
         return 1;

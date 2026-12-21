@@ -17,6 +17,14 @@ struct ShapeEntry {
     ShapeSelector fast = nullptr;
 };
 
+// Mistral 5 Nano's projections in prompt calls: MMA tiles at every width, so a column has the same bits at every T (the
+// column-invariant routes are faster below 64 columns in another reduction order).
+Q8Launch select_q8_mistral5(std::int32_t t) {
+    if (t <= 64) return launch_q8_a16_mma_r32_t64;
+    if (t <= 96) return launch_q8_a16_mma_r32_t96;
+    return launch_q8_a16_mma_r32_t128;
+}
+
 template <class Geometry>
 constexpr ShapeEntry shape(ShapeSelector select) {
     return {Geometry::kOutputRows, Geometry::kInputRows, select};
@@ -56,6 +64,13 @@ constexpr std::array kShapes{
     // The DSpine2 drafter's bridge (Qwen4-35B-A3B): its core head and core embedding, six columns a lane.
     shape<Q8N8192K2048>(select_q8_n8192_k2048),     shape<Q8N2048K8192>(select_q8_n2048_k8192),
     shape<Q8N2048K10240>(select_q8_n2048_k10240),
+    // Mistral 5's GDP query/key/value/z parent.
+    ShapeEntry{18432, 3072, select_q8_n18432_k3072},
+    ShapeEntry{4608, 3072, select_q8_mistral5},     ShapeEntry{4096, 3072, select_q8_mistral5},
+    ShapeEntry{512, 3072, select_q8_mistral5},      ShapeEntry{12288, 3072, select_q8_mistral5},
+    ShapeEntry{3072, 4096, select_q8_mistral5},     ShapeEntry{3072, 12288, select_q8_mistral5},
+    ShapeEntry{3072, 1536, select_q8_mistral5},     ShapeEntry{768, 3072, select_q8_mistral5},
+    ShapeEntry{3072, 768, select_q8_mistral5},
     // NInfer's tunings for its own 2560-wide groupings.
     shape<Q8N6144K2560>(select_q8_n6144_k2560),   shape<Q8N10240K2560>(select_q8_n10240_k2560),
     shape<Q8N12288K2560>(select_q8_n12288_k2560),
@@ -83,8 +98,8 @@ Q8Launch select_q8_generic_invariant(std::int32_t t) {
 }
 } // namespace
 
-// Every problem: the vocabulary head [248320, 5120] its own sliced family, the rest the runtime-shape
-// SIMT pair.
+// The vocabulary head and GDP parent have their own sliced families.
+// All other problems can use the runtime-shape SIMT pair.
 bool q8_column_invariant_route(std::int32_t n, std::int32_t k) noexcept { return n > 0 && k > 0; }
 
 Q8Launch select_q8_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t, LinearRoutes routes) {
@@ -106,6 +121,8 @@ Q8Launch select_q8_launch(std::int32_t n, std::int32_t k, std::int32_t t, Linear
         if (n <= 0 || k <= 0) throw std::invalid_argument("q8 linear: unsupported shape");
         if (n == Q8N248320K5120::kOutputRows && k == Q8N248320K5120::kInputRows)
             return select_q8_n248320_k5120_invariant(t);
+        if (n == 18432 && k == 3072) { return launch_q8_n18432_k3072_invariant; }
+        if (const auto launch = select_q8_mistral5_invariant(n, k)) { return launch; }
         return select_q8_generic_invariant(t);
     }
     return select_q8_a16_launch(n, k, t, routes);

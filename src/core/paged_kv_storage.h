@@ -126,6 +126,8 @@ struct PagedKVStorageLayout {
         // (ops/kv_cache/bf16p_codec.cuh).
         if (head_dim == kD256KVCacheHeadDim) { return symmetric({DType::U8, 384, DType::U8, 8}); }
         break;
+    case KvCacheStorage::Fp8Blocked:
+        break; // Mistral's K and V share one physical plane, not two vector layouts.
     }
     throw std::invalid_argument("unsupported paged KV-cache storage geometry");
 }

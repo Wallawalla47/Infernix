@@ -88,6 +88,9 @@ public:
     void graph(RouteTraceGraph family, std::uint32_t batch, std::uint32_t width, std::uint64_t free_before,
                std::uint64_t free_after);
 
+    // Makes complete records available to a reader while the Engine stays open.
+    void flush();
+
     // Flushes and closes the file; throws if the final flush fails (the trace lost records). The destructor does the
     // same and reports a failure on stderr.
     void close();

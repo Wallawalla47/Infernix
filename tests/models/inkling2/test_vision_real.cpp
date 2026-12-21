@@ -21,7 +21,7 @@
 #include "models/inkling2/execution/vision.h"
 #include "models/inkling2/frontend/image.h"
 #include "models/inkling2/load.h"
-#include "models/qwen3_5/frontend/digest.h"
+#include "models/digest.h"
 
 #include <nlohmann/json.hpp>
 
@@ -125,9 +125,9 @@ int main() {
             const auto& digests = c.at("cell_sha256");
             for (std::int32_t cell = 0; cell < image.cells() && cell < static_cast<std::int32_t>(digests.size()); ++cell) {
                 const std::vector<std::uint16_t> words = cell_words(image, config, cell);
-                const auto digest = infernix::models::qwen3_5::frontend::sha256(std::span<const std::uint8_t>(
+                const auto digest = infernix::models::sha256(std::span<const std::uint8_t>(
                     reinterpret_cast<const std::uint8_t*>(words.data()), words.size() * 2));
-                check(infernix::models::qwen3_5::frontend::sha256_hex(digest) == digests[cell].get<std::string>(),
+                check(infernix::models::sha256_hex(digest) == digests[cell].get<std::string>(),
                       name + ": cell " + std::to_string(cell) + "'s pixel words differ from the reference processor's");
             }
             images.push_back(image);

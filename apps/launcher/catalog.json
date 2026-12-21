@@ -962,6 +962,25 @@
       "notes": null
     },
     {
+      "repo": "wallawalla47/Mistral-5-Nano-95B-A7B-Infernix",
+      "title": "Mistral 5 Nano 95B-A7B",
+      "family": "mistral5-nano",
+      "kind": "model",
+      "description": "Mistral's 95B mixture of experts (NemoChonk Nano Preview) on one 32 GB GPU: the published MXFP4 experts unchanged in RAM behind a VRAM expert cache, the dense matrices in 16 bits and converted to 8 bits at load by default, the MTP drafter and the vision encoder. Up to 1,048,576 tokens of context.",
+      "recommended": true,
+      "source_repo": "mistralai/NemoChonk-Nano-95B-A7B-Preview",
+      "tags": [
+        "MXFP4",
+        "MoE",
+        "MTP",
+        "vision"
+      ],
+      "approx_bytes": 62908175616,
+      "drafter": null,
+      "ngram_options": [],
+      "notes": "Needs a 32 GB GPU, about 46 GiB of free RAM for the experts (64 GB installed) and an Infernix build newer than windows-2026.12.15."
+    },
+    {
       "repo": "wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix",
       "title": "Muse Glimmer 1.5 30B NVFP4",
       "family": "muse-glimmer-30b",

@@ -95,7 +95,7 @@ primes the decode graphs before warmups and measured repetitions.
 ## CLI
 
 ```text
-infernix_bench --weights <artifact.ninfer>
+infernix_bench --weights <artifact.infernix> [--weight-set dense8|mixed8|exact]
           [--corpus <ids-path>] [--prompt-ids <ids-path>]
           [--temperature <f> [--top-p <f>] [--top-k <n>] [--min-p <f>]] [--seed <n>] [--stop-at-eos]
           [--route-trace <path>]
@@ -117,6 +117,88 @@ infernix_bench --weights <artifact.ninfer>
 ```
 
 With no `-p`, `-n`, or `-pg`, the matrix is `pp512` and `tg128`.
+
+For Mistral 5 Nano, pass the artifact path to `--weights` and select the
+[load-time weight set](../docs/cli.md#mistral-5-nano-text-generation)
+with `--weight-set`. Omitting it selects served. Explicit `default`
+requests the experimental Q8 set. The benchmark reports the resolved set in the table,
+CSV and JSON (`config.weight_set`, schema 33). Keep it fixed for timing
+comparisons. Measure user-facing TTFT with the HTTP campaign linked above.
+
+For each JSON repetition, `timings.prompt_wall_seconds` starts at the
+successful binding attempt and ends with the first accepted output.
+`timings.generation_wall_seconds` spans the first through last output
+commit. Divide the number of output tokens after the first by that
+interval for the wall-clock decode rate. The phase timers report
+execution work separately. For Basalt's Nano fixtures, see
+`python3.11 -m tools.bench.mistral5_basalt --help`. Its first-token
+measurement also includes the local pipe and request parsing.
+
+For a paired Nano drafting check, run from the repository root with a
+fresh output directory and the full default artifact with MTP.
+
+```bash
+python3.11 -m tools.bench.mistral5_drafting --serve build/apps/infernix-serve --artifact PATH.infernix --out profiles/bench/nano-drafting
+```
+
+Each depth (off, 1, 2, 3) starts a local server on port 18080 with one
+lane, greedy decoding, INT8 KV, a 512-token chunk and prefix reuse off.
+Eight requests use excerpts from the four decode corpus domains, then
+repeat in the same order. Only the first request starts with an empty
+expert cache. The check compares generated token IDs and stop reasons
+to plain decoding. Inspect the per-request JSON and logs as well as the
+summary. Decode rate divides total token intervals by total generation
+time. Prompt times include the first token. This measures drafting on a
+small chat sample and does not qualify model quality.
+
+The drafting check also follows the Engine when `--weights` is
+omitted. Pass `--weights mixed8` to keep the recurrent layers in 16 bits
+or `--weights exact` for the stored matrices. Use `--seeded` to
+start each depth with a fresh calibrated expert cache and `--sample`
+to use the model sampling preset with seed 9017. `--spec-min-p P`
+applies the same confidence threshold to all nonzero depths.
+Use `--compare-heads` with a Nano artifact containing a Q4 proposal
+head to pair full and indexed drafting. Both arms start with a fresh
+calibrated expert cache. This comparison requires matching generated
+IDs and stop reasons. Proposal and acceptance counts can differ.
+Use `--compare-screens` on a `--proposal --screen-heads` artifact
+to compare the same indexed Q4 proposals with and without the
+2-bit candidate screen. Omit `--spec-min-p` for that experiment.
+
+Use `--sampled-abba 1 --weights mixed8` on that same artifact to time the
+sampled MTP candidate at one draft. Replace 1 with another depth up to 7.
+This mode starts four fresh, calibrated servers with the indexed screen.
+Both arms sample targets at seed 9017. In order, they use greedy proposals,
+sampled proposals twice, then greedy proposals. Output IDs and stop reasons
+can change. Inspect `sampled.json` for those counts, each pair and the
+pooled rates, mean TTFT and wall time. Decode cost ratios compare milliseconds
+per token interval. Wall time can fall simply because a response got shorter.
+Use the separate IQS distribution check before enabling a candidate.
+
+For the Nano MTP format trial, use a verified component rebuild. Build
+all variants from the same screened artifact and keep the same head.
+
+```bash
+python3.11 -m tools.bench.mistral5_acceptance --serve build/apps/infernix-serve --artifact VARIANT.infernix --report VERIFIED.json --out profiles/bench/nano-ceiling --frames 4096 --head indexed
+```
+
+The report is from `tools.convert.verify_mistral5` for that exact
+artifact. The first run can be the BF16 projection and MXFP4 expert
+control. Add `--control profiles/bench/nano-ceiling/acceptance.json`
+to compare later variants. Each arm checks K0, then depths 1–7
+or a subset such as `--depths 1 3`. Every request checks output
+IDs and termination against K0. The harness sets the trial frame
+cap for the child processes and verifies actual frames in every
+round. It pairs the route trace with the committed draft counts to
+measure conditional acceptance. Use a fresh output directory.
+The traces and fixed capacity make these acceptance runs unsuitable
+for reporting deployment speed.
+
+For a model with offloaded experts, JSON also reports the number of
+GPU frames in `memory.expert_frames` and, where available, each row's
+`expert_cache_interval`. These are engine-wide lookup and hit deltas
+during the request, including other lanes when they overlap. Do not sum
+overlapping intervals. Decode counts include verification calls.
 
 `--prompt-ids FILE` replaces corpus slices with one exact prompt (comma- or space-separated ids, such
 as a chat-templated fixture); each `-n N` then prefills it and decodes `N` tokens (`-p` and `-pg` are
@@ -192,11 +274,12 @@ hardware thread reading its share of 512 MiB before the model loads). `null` is 
 prints the same as one `machine:` line. Each test also carries `execution`: the measured repetitions'
 Engine execution units by kind (`prefill`, `replay`, `control`, `decode`: count, `mean_ms`, and
 `max_ms`, the maxima restarted after the warm-ups) and `decode_by_batch`, the decode rounds of each
-batch size that ran. Schema v26 adds `expert_state` to `config` (`calibrated`: no `--expert-state`, so
-an offloaded model's expert cache starts from its built-in calibrated order, where it has one (Qwen3.8-Flash-Next,
-the Qwen4-35B-A3B FP8 artifact; the Qwen3.5-122B-A10B's is not generated yet, so it starts empty), and no file is read or
-written; `off`: `--expert-state off`, an empty cache, as cold measurements need; otherwise the state
-file read at startup and written at exit), `ram_free_mib` (`--ram-free-mib`, the RAM the offloaded
+batch size that ran. Schema v26 adds `expert_state` to `config`. Without
+`--expert-state`, the report records `calibrated`. The engine uses the model's
+built-in expert ranking where available and reads or writes no state file.
+For an empty cache use `--expert-state off`, recorded as `off`. Otherwise this
+field names the file read at startup and written at exit.
+Schema v26 also records `ram_free_mib` (`--ram-free-mib`, the RAM the offloaded
 models' RAM plan leaves free) and `a8_activations` (`--a8-activations`, the approximate 8-bit
 activation route; its speeds are not the engine's quoted ones). `config.q8_weights` records `--q8-weights` (Inkling 2's
 approximate 8-bit weights; likewise not the engine's quoted speeds). Schema v27 adds `lora` to `config` (`--lora`,
@@ -210,7 +293,8 @@ adds `dynamic_ablation` and `prefill_groups` to `config` (`--dynamic-ablation`, 
 `prefill_shared_units` to each test (the measured repetitions' prefill units that ran in another lane's prompt
 call: 0 with `--prefill-groups off` or when no group formed). Schema v31 adds `loop_adapter` to `load` (the loop
 adapter the Engine applied with its passes, layers and ranks, as its startup log names it; empty without
-`--loop-adapter`).
+`--loop-adapter`). Schema v32 adds `config.weight_set` (the Nano load set, null for
+other model families).
 
 `--ngram-draft-tokens 1..63 --ngram-min-match 4..64` enables the single-request
 [ngram copy proposer](../docs/ngram.md) alongside the selected neural backend.
@@ -1022,6 +1106,15 @@ cmake --build build --parallel --target infernix_qsa_attention_bench
   --contexts 8192,131072 --widths 1,5,8,256
 ```
 
+For sparse MQA, add `--heads 16 --kv-heads 1`. This times `qsa_mqa_attention` with
+precomputed IDs evenly spaced across each visible prefix, including the query's
+position. The median includes the VQ append where applicable and excludes FP8
+selection. Widths through 16 exercise split decode and wider calls exercise prompt
+attention. The reported workspace capacity also covers narrower calls.
+Use `--storage fp8-blocked` alone with the same head flags to time
+`qsa_mqa_fp8_attention`. This reads interleaved 528-byte rows and uses the same
+32 splits at all widths. The fixture writes the rows before timing.
+
 The bandwidth and FLOP fields are semantic useful-work models. They do not infer private scratch
 traffic, launch decomposition, or selected implementation from kernel names; physical traffic and
 instruction utilization require a profiler capture of the complete public call.
@@ -1433,6 +1526,9 @@ measure Engine inference.
 
 ```bash
 ./build/bench/infernix_sampling_select_bench --matrix
+# Nano, one row, K=1/2/3/7. Compare Gumbel and rejection after filtering
+# the same FP32 target logits to 128 or 262144 active IDs. Draw cost only.
+./build/bench/infernix_sampling_select_bench --vocabulary-rejection
 ./build/bench/infernix_sampling_select_bench --sample --batch 8 --mode stochastic --top-k 20
 ./build/bench/infernix_sampling_select_bench --mtp --mode stochastic --mtp-k 5 --top-k 20
 ./build/bench/infernix_sampling_select_bench \

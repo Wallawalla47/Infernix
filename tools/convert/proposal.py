@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 from pathlib import Path
 
@@ -67,18 +68,53 @@ def vocabulary_spellings(tokenizer: dict, config: dict) -> list[bytes]:
     return [bytes(decoder[c] for c in ids[i]) if i in vocabulary else ids[i].encode("utf-8") for i in range(len(ids))]
 
 
-def vocabulary_fingerprint(tokenizer: dict, config: dict) -> str:
+def tekken_vocabulary_spellings(tekken: dict) -> list[bytes]:
+    """Each public token id's bytes under a tekken.json (mistral-common's Tekkenizer), as the engine spells them
+    (src/text/tokenizer.cpp load_tekken): special tokens take ids 0 .. specials-1 by rank, spelled by their names, a
+    rank the file leaves out as ``<SPECIAL_rank>``; ordinary token r takes specials + r, spelled by its decoded
+    ``token_bytes``."""
+    config = tekken["config"]
+    specials, vocab_size = config["default_num_special_tokens"], config["default_vocab_size"]
+    spellings: list[bytes] = [f"<SPECIAL_{rank}>".encode() for rank in range(specials)]
+    for item in tekken["special_tokens"]:
+        spellings[item["rank"]] = item["token_str"].encode("utf-8")
+    vocab = tekken["vocab"]
+    for rank in range(vocab_size - specials):
+        if vocab[rank]["rank"] != rank:
+            raise ValueError(f"tekken.json vocab entry {rank} is out of rank order")
+        spellings.append(base64.b64decode(vocab[rank]["token_bytes"], validate=True))
+    return spellings
+
+
+def is_tekken(tokenizer: dict) -> bool:
+    return isinstance(tokenizer.get("special_tokens"), list) and "default_vocab_size" in tokenizer.get("config", {})
+
+
+def _fingerprint(spellings: list[bytes]) -> str:
     """FNV-1a 64 over each public token id's bytes, in id order, each preceded by its length (u32 little-endian), as 16
     hex digits: apps/perplexity vocabulary_fingerprint's rule over the token ids of the tokenizer's domain."""
     hash_value = 14695981039346656037
-    for data in vocabulary_spellings(tokenizer, config):
+    for data in spellings:
         for byte in len(data).to_bytes(4, "little") + data:
             hash_value = ((hash_value ^ byte) * 1099511628211) & 0xFFFFFFFFFFFFFFFF
     return f"{hash_value:016x}"
 
 
+def vocabulary_fingerprint(tokenizer: dict, config: dict) -> str:
+    """The vocabulary fingerprint (``_fingerprint``) of a Hugging Face tokenizer.json with its tokenizer_config.json."""
+    return _fingerprint(vocabulary_spellings(tokenizer, config))
+
+
+def tekken_vocabulary_fingerprint(tekken: dict) -> str:
+    """The vocabulary fingerprint (``_fingerprint``) of a tekken.json."""
+    return _fingerprint(tekken_vocabulary_spellings(tekken))
+
+
 def model_vocabulary_fingerprint(model: Model) -> str:
-    """The fingerprint of the final tokenizer resources the artifact will carry."""
+    """The fingerprint of the final tokenizer resources the artifact will carry (Mistral 5's tekken.json, or
+    tokenizer.json with tokenizer_config.json)."""
+    if "resource/text/tekken.json" in model.resources:
+        return tekken_vocabulary_fingerprint(json.loads(model.resources["resource/text/tekken.json"]))
     try:
         tokenizer = json.loads(model.resources["resource/text/tokenizer.json"])
         config = json.loads(model.resources["resource/text/tokenizer_config.json"])
@@ -112,7 +148,9 @@ def add_proposal(
     model = recipe.model
     if "proposal/head" in model.parameters:
         raise ValueError("proposal head already configured")
-    vocab = model.config["vocab_size"]
+    # A ranking row covers the vocabulary the LM head scores: its rows (every family's vocab_size, whatever its
+    # config record calls it).
+    vocab = model.parameters["text/output_head"].shape[0]
     ranking = Path(ranking)
     if ranking.stat().st_size == 0 or ranking.stat().st_size % (vocab * 8):
         raise ValueError("ranking must contain complete int64 vocabulary rows")

@@ -29,6 +29,11 @@ template <class Coefficients = NativeRopeCoefficients>
 void launch_pair(const Tensor& positions, const Tensor* q_norm_weight, const Tensor& k_norm_weight, Tensor& q,
                  Tensor& k, std::int32_t tokens, cudaStream_t stream, const Coefficients& coefficients = {},
                  float epsilon = kRmsnormRopeEpsilon) {
+    if (q.ne[1] == 24) {
+        launch_fixed<true, Coefficients, 24, 8>(positions, q_norm_weight, k_norm_weight, &q, k, tokens, stream,
+                                                coefficients, epsilon);
+        return;
+    }
     if (q.ne[1] == 16) {
         launch_fixed<true, Coefficients, 16, 2>(positions, q_norm_weight, k_norm_weight, &q, k, tokens, stream,
                                                 coefficients, epsilon);

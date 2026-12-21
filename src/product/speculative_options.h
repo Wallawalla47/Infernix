@@ -124,6 +124,7 @@ inline void apply_draft_tokens(SpeculativeOptions& options, std::string_view val
 // Applies a --ngram-draft-tokens value: "auto" lets the Engine choose the copy window and minimum
 // match (ngram_draft_tokens 0 until it resolves them), anything else a fixed window (0: off).
 inline void apply_ngram_draft_tokens(SpeculativeOptions& options, std::string_view value) {
+    options.ngram_draft_tokens_set  = true;
     options.ngram_draft_tokens_auto = value == "auto";
     options.ngram_draft_tokens      = 0;
     if (options.ngram_draft_tokens_auto) { return; }

@@ -1,8 +1,8 @@
 # LoRA adapters
 
 `--lora PATH` applies a LoRA adapter at runtime to a Qwen3.5-family dense model (the Qwen3.8-27B artifacts), to
-Qwen4-35B-A3B ([its own section](#qwen4-35b-a3b)), to Inkling 2 Mini ([its own section](#inkling-2)) or to Muse Glimmer
-1.5 ([its own section](#muse-glimmer-15)). The
+Qwen4-35B-A3B ([its own section](#qwen4-35b-a3b)), to Inkling 2 Mini ([its own section](#inkling-2)), to Muse Glimmer
+1.5 ([its own section](#muse-glimmer-15)) or to Mistral 5 Nano ([its own section](#mistral-5-nano)). The
 artifact is unchanged: the engine reads the adapter's own Hugging Face files at load and adds the adapter's term to
 every projection it targets. Every product command takes the option: `infernix-serve`, `infernix` (CLI),
 `infernix-perplexity` and `infernix-bench`. The launcher finds adapters on Hugging Face and downloads them
@@ -381,6 +381,33 @@ largest of their ranks rounded up to 16. The base projections run the kernels th
 leaves the model's output unchanged. Both Ops give a column the same bits at every width, so an adapted request's output still
 does not depend on the prefill chunk, drafting, the prefix cache or other requests. With `--lossless` the term's sums are exact
 ([lossless route](maintainer/lossless-route.md)).
+
+## Mistral 5 Nano
+
+Use the module names of the original text checkpoint. In a PEFT tensor name,
+`base_model.model.` precedes the module and `.lora_A.weight` or `.lora_B.weight`
+follows it. For example, the first query uses
+`base_model.model.layers.0.attention.wq.lora_A.weight`. Use the checkpoint
+position N in `layers.N.`, including each separate dense feed-forward position.
+The shortcut MoE shares the mixer's position.
+
+| Layer | Supported names after `layers.N.` |
+|---|---|
+| GDP | `attention.wq`, `attention.wk`, `attention.wv`, `attention.wo_gate`, `attention.w_decay`, `attention.w_beta`, `attention.wo` |
+| Sparse MQA | `attention.wq`, `attention.wk`, `attention.wv`, `attention.wo`, `attention.indexer.wq_b`, `attention.indexer.wk`, `attention.indexer.weights_proj` |
+| Dense feed-forward | `ffn.ffn.w1`, `ffn.ffn.w2` |
+| Shortcut MoE | `shared_experts.w1`, `shared_experts.w2`, `routed_expert_down_proj`, `routed_expert_up_proj` |
+
+Ranks 1–128 are supported. The two latent projections surround the expert bank.
+The router, individual routed experts, convolutions, embeddings, output head,
+vision and drafter cannot be adapted. Unsupported modules fail at load.
+The adapter reads the projection's BF16 input, including with quantized base
+weights or activations. Its term is added after the base projection's rounding
+and before the consumer, including convolution, nonlinearities and cache writes.
+Native execution uses BF16 factors and the same fixed shrink and term arithmetic
+as Inkling 2. Lossless and reference execution use exact factor splitting with
+FP32 intermediate and scaling boundaries. The resident factors count toward
+`adapter_bytes` in the plan. The adapter applies to scoring and generation.
 
 ## Speculative decoding and the prefix cache
 

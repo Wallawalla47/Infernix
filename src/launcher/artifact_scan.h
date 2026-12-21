@@ -49,6 +49,7 @@ struct ScannedModel {
     bool has_dspark          = false; // Inkling 2's bundled drafter
     bool has_proposal        = false; // a proposal head (--lm-head-draft); on Inkling 2 its proposal/token_rank parameter
     bool offloaded_experts   = false;
+    bool nano_a4_experts     = false; // Every routed text bank permits MXFP4 activations.
     bool needs_ngram_volume  = false;
     bool accepts_draft_model = false; // --draft-model: a DFlash2 companion (Flash-Next, Inkling 2), DSpine (27B),
                                       // DSpine2 or a DFlash2 companion (Qwen4-35B-A3B)
@@ -115,7 +116,7 @@ struct ScannedAdapter {
     std::filesystem::path path; // the folder
     std::uint64_t bytes = 0;    // adapter_model.safetensors
     AdapterConfigFacts config;
-    std::vector<std::string> compatible_models; // the dense models of the base model it names
+    std::vector<std::string> compatible_models; // artifacts of the base model named by the adapter
     std::int64_t modified = 0;
 };
 

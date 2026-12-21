@@ -13,6 +13,8 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <utility>
+#include <cstring>
 #include <iostream>
 #include <stdexcept>
 #include <string>
@@ -244,15 +246,26 @@ int run_q8() {
     return failures;
 }
 
-// Qwen3.8-Flash-Next's [16384,2560] parent (Q8, or FP4-Local's MXFP8): the oracle criterion, and the
-// exact bits of the rows of linear's packed [16384,T] result, which the model used before it wrote
-// the split itself.
-int run_flash_next_parent_case(DevicePackedWeight& parent, const char* format, std::int32_t tokens,
-                               ops::LinearRoutes routes) {
-    constexpr std::int32_t kHidden  = 2560;
-    constexpr std::int32_t kQkvRows = 10240;
-    constexpr std::int32_t kZRows   = 6144;
-    constexpr std::int32_t kRows    = kQkvRows + kZRows;
+// A single parent on linear's routes: its hidden width and its q/k/v and z row counts.
+struct ParentGeometry {
+    std::int32_t hidden, qkv_rows, z_rows;
+    const char* label;
+};
+
+constexpr ParentGeometry kFlashNextParent{2560, 10240, 6144, "[16384,2560]"};
+// Mistral 5's GDP parent: q 3,072, keys 9,216, values 4,608 (the convolution's channels), z 1,536.
+constexpr ParentGeometry kMistral5GdpParent{3072, 16896, 1536, "[18432,3072]"};
+
+// A parent on linear's routes (Qwen3.8-Flash-Next's [16384,2560] Q8 or FP4-Local's MXFP8, Mistral 5's
+// [18432,3072] Q8): the oracle criterion, and the exact bits of the rows of linear's packed result under
+// the same policy and routes, which the model used before it wrote the split itself.
+int run_parent_case(DevicePackedWeight& parent, const ParentGeometry& geometry, const char* format,
+                    std::int32_t tokens, ops::LinearRoutes routes,
+                    ops::LinearPolicy policy = ops::LinearPolicy::A16Only) {
+    const std::int32_t kHidden  = geometry.hidden;
+    const std::int32_t kQkvRows = geometry.qkv_rows;
+    const std::int32_t kZRows   = geometry.z_rows;
+    const std::int32_t kRows    = kQkvRows + kZRows;
     const std::vector<float> activation = make_bf16_activation(kHidden, tokens, 521U + tokens);
     const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
     DeviceBuffer device_activation                   = to_device(activation_bits);
@@ -263,18 +276,19 @@ int run_flash_next_parent_case(DevicePackedWeight& parent, const char* format, s
     Tensor qkv_output    = qkv.tensor();
     Tensor z_output      = z.tensor();
     Tensor packed_output = packed.tensor();
-    ops::gdn_input_proj(x, parent.view(), qkv_output, z_output, nullptr, routes);
     WorkspaceArena workspace(256);
-    ops::linear(x, parent.view(), packed_output, ops::LinearPolicy::A16Only, workspace, nullptr, routes);
+    ops::gdn_input_proj(x, parent.view(), qkv_output, z_output, policy, workspace, nullptr, routes);
+    ops::linear(x, parent.view(), packed_output, policy, workspace, nullptr, routes);
     cuda_synchronize();
 
-    const std::string suffix = std::string(" ") + format + " [16384,2560] T=" + std::to_string(tokens) +
-                               (routes == ops::LinearRoutes::Q8SlicedK ? " fast" : "");
+    const std::string suffix = std::string(" ") + format + " " + geometry.label + " T=" + std::to_string(tokens) +
+                               (routes == ops::LinearRoutes::Q8SlicedK ? " fast" : "") +
+                               (policy == ops::LinearPolicy::A16ColumnInvariant ? " column-invariant" : "");
     int failures             = qkv.verify_guards("gdn qkv" + suffix);
     failures += z.verify_guards("gdn z" + suffix);
     failures += qkv.verify_fully_written("gdn qkv" + suffix);
     failures += z.verify_fully_written("gdn z" + suffix);
-    // The form is linear's [16384,2560] result, so linear's A16 criterion applies: one BF16 unit
+    // The form is linear's packed result, so linear's A16 criterion applies: one BF16 unit
     // roundoff in relative L2, two in the gross bound.
     constexpr ReductionCriterion kLinearA16{1.0 / 256.0, 1.0 / 256.0, 2.0 / 256.0};
     failures += verify_output_range("gdn qkv" + suffix, qkv, kQkvRows, 0, kQkvRows, parent.host, 0,
@@ -306,11 +320,89 @@ int run_q8_flash_next() {
     // Each route of the shape and its neighbours: register-streamed to 4 and to 8 columns, then the
     // 32x64, 32x96 and 64x128 MMA tiles.
     for (const std::int32_t tokens : {1, 2, 4, 5, 8, 9, 64, 65, 96, 97, 300}) {
-        failures += run_flash_next_parent_case(parent, "Q8", tokens, ops::LinearRoutes::Exact);
+        failures += run_parent_case(parent, kFlashNextParent, "Q8", tokens, ops::LinearRoutes::Exact);
     }
     // The q8-sliced-k fast routes: GEMV, sliced-K to 8, grouped sliced-K, sliced-K to 40, the MMA tiles.
     for (const std::int32_t tokens : {1, 2, 8, 9, 16, 17, 40, 41, 64, 65, 128, 129, 300, 513}) {
-        failures += run_flash_next_parent_case(parent, "Q8", tokens, ops::LinearRoutes::Q8SlicedK);
+        failures += run_parent_case(parent, kFlashNextParent, "Q8", tokens, ops::LinearRoutes::Q8SlicedK);
+    }
+    return failures;
+}
+
+// The same parent unpacked: every schedule of linear's table and the widths either side of its limits.
+int run_bf16_mistral5_gdp() {
+    constexpr std::int32_t kRows = 18432, kHidden = 3072;
+    const auto words = bf16_bits(make_bf16_activation(kHidden, kRows, 531U));
+    quantized_weight::PackedWeight packed;
+    packed.payload.resize(words.size() * sizeof(words[0]));
+    std::memcpy(packed.payload.data(), words.data(), packed.payload.size());
+    packed.code_plane_bytes = packed.payload.size();
+    Weight& w = packed.weight;
+    w.qtype = QType::BF16;
+    w.layout = QuantLayout::Contiguous;
+    w.payload_bytes = packed.payload.size();
+    w.ndim = 2;
+    w.shape[0] = w.padded_shape[0] = w.n = kRows;
+    w.shape[1] = w.padded_shape[1] = w.k = kHidden;
+    DevicePackedWeight parent(std::move(packed));
+    int failures = 0;
+    for (const std::int32_t tokens : {1, 32, 33, 64, 65, 256, 257, 512, 513, 700}) {
+        failures += run_parent_case(parent, kMistral5GdpParent, "BF16", tokens, ops::LinearRoutes::Exact);
+    }
+    return failures;
+}
+
+// Mistral 5's GDP parent [18432,3072]: each route of the shape and its neighbours (the SIMT pair to 4 and to 8
+// columns, then the 32x64, 32x96 and 32x128 MMA tiles), and the column-invariant route's
+// 8, 16 and 32-column tiles. Compare across widths and inside a partial final slice.
+int run_q8_mistral5_gdp() {
+    DevicePackedWeight parent(
+        quantized_weight::make_patterned_weight(QType::Q8_G32_FP16, 18432, 3072, 527U));
+    int failures = 0;
+    for (const std::int32_t tokens : {1, 2, 4, 5, 8, 9, 64, 65, 96, 97, 300}) {
+        failures += run_parent_case(parent, kMistral5GdpParent, "Q8", tokens, ops::LinearRoutes::Exact);
+    }
+    for (const std::int32_t tokens : {1, 2, 4, 8, 9, 16, 17, 32, 33, 65, 512}) {
+        failures += run_parent_case(parent, kMistral5GdpParent, "Q8", tokens, ops::LinearRoutes::Exact,
+                                    ops::LinearPolicy::A16ColumnInvariant);
+    }
+    constexpr std::int32_t kTokens = 71;
+    const std::vector<float> activation = make_bf16_activation(3072, kTokens, 529U);
+    DeviceBuffer device_activation      = to_device(bf16_bits(activation));
+    GuardedBf16Tensor wide_qkv(16896, kTokens), wide_z(1536, kTokens), one_qkv(16896, 1), one_z(1536, 1);
+    Tensor x(device_activation.p, DType::BF16, {3072, kTokens});
+    Tensor wide_qkv_output = wide_qkv.tensor(), wide_z_output = wide_z.tensor();
+    Tensor one_qkv_output = one_qkv.tensor(), one_z_output = one_z.tensor();
+    WorkspaceArena workspace(256);
+    ops::gdn_input_proj(x, parent.view(), wide_qkv_output, wide_z_output, ops::LinearPolicy::A16ColumnInvariant,
+                        workspace, nullptr);
+    cuda_synchronize();
+    const std::vector<std::uint16_t> wide_qkv_bits = wide_qkv.bits(), wide_z_bits = wide_z.bits();
+    auto half_qkv = wide_qkv_output.slice(1, 0, 13);
+    auto half_z = wide_z_output.slice(1, 0, 13);
+    ops::gdn_input_proj(x.slice(1, 29, 13), parent.view(), half_qkv, half_z,
+                        ops::LinearPolicy::A16ColumnInvariant, workspace, nullptr);
+    cuda_synchronize();
+    const auto short_qkv = wide_qkv.bits(), short_z = wide_z.bits();
+    failures += verify_exact("gdn Q8 GDP interior slice qkv",
+                             std::vector<std::uint16_t>(short_qkv.begin(), short_qkv.begin() + 13 * 16896),
+                             std::vector<std::uint16_t>(wide_qkv_bits.begin() + 29 * 16896,
+                                                        wide_qkv_bits.begin() + 42 * 16896));
+    failures += verify_exact("gdn Q8 GDP interior slice z",
+                             std::vector<std::uint16_t>(short_z.begin(), short_z.begin() + 13 * 1536),
+                             std::vector<std::uint16_t>(wide_z_bits.begin() + 29 * 1536,
+                                                        wide_z_bits.begin() + 42 * 1536));
+    for (int col : {0, 7, 8, 15, 16, 31, 32, 63, 70}) {
+        ops::gdn_input_proj(x.slice(1, col, 1), parent.view(), one_qkv_output, one_z_output,
+                            ops::LinearPolicy::A16ColumnInvariant, workspace, nullptr);
+        cuda_synchronize();
+        const auto suffix = " column " + std::to_string(col) + " of 71 vs alone";
+        failures += verify_exact(("gdn Q8 GDP qkv" + suffix).c_str(), one_qkv.bits(),
+                                 std::vector<std::uint16_t>(wide_qkv_bits.begin() + col * 16896,
+                                                            wide_qkv_bits.begin() + (col + 1) * 16896));
+        failures += verify_exact(("gdn Q8 GDP z" + suffix).c_str(), one_z.bits(),
+                                 std::vector<std::uint16_t>(wide_z_bits.begin() + col * 1536,
+                                                            wide_z_bits.begin() + (col + 1) * 1536));
     }
     return failures;
 }
@@ -322,7 +414,7 @@ int run_mxfp8_flash_next() {
     // Each schedule of the shape and its neighbours: the 16-token tiles (128 and 64 rows), then the 32-,
     // 64- and wider tiles.
     for (const std::int32_t tokens : {1, 2, 8, 9, 10, 16, 17, 32, 33, 64, 65, 128, 129, 256, 257, 300, 513}) {
-        failures += run_flash_next_parent_case(parent, "MXFP8", tokens, ops::LinearRoutes::Exact);
+        failures += run_parent_case(parent, kFlashNextParent, "MXFP8", tokens, ops::LinearRoutes::Exact);
     }
     return failures;
 }
@@ -909,6 +1001,8 @@ INFERNIX_OP_TEST(gdn_input_proj) {
     failures += run_q8();
     failures += run_q8_flash_next();
     failures += run_mxfp8_flash_next();
+    failures += run_bf16_mistral5_gdp();
+    failures += run_q8_mistral5_gdp();
     failures += run_q8_flash_next_conv_snapshot();
     failures += run_nvfp4();
     failures += run_fp8();

@@ -43,7 +43,7 @@ std::string render_plan_json(const infernix::EnginePlan& plan) {
     const infernix::EnginePlanGpu& gpu   = plan.gpu;
     const infernix::EnginePlanVram& vram = plan.vram;
     const infernix::EnginePlanRam& ram   = plan.ram;
-    const Json root{
+    Json root{
         {"schema", kPlanSchema},
         {"fits", plan.fits},
         // Free memory is read live and what a start measures only once loaded is estimated.
@@ -94,6 +94,13 @@ std::string render_plan_json(const infernix::EnginePlan& plan) {
               {"left_bytes", ram.left_bytes}}},
         {"max_context", optional_json(plan.max_context)},
     };
+    if (const auto& c = plan.weights_converted_at_load) {
+        root["weights_converted_at_load"] = {
+            {"weight_set", c->weight_set}, {"matrices", c->matrices},
+            {"mxfp8_parameters", c->mxfp8_parameters}, {"q8_projection_parameters", c->q8_projection_parameters},
+            {"q8_head_parameters", c->q8_head_parameters}, {"bf16_bytes", c->bf16_bytes},
+            {"encoded_bytes", c->encoded_bytes}, {"seconds", optional_json(c->seconds)}};
+    }
     return dump(root);
 }
 
