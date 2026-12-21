@@ -276,11 +276,11 @@ __device__ __forceinline__ void stage_coded(void* tile, const void* codes, const
             if (k0 + key < low || k0 + key > high) { continue; }
             cp_async<4, Cache::ca>(to + kUnit * kCode + chunk * 4, static_cast<const std::uint8_t*>(side) + rows(key) * kKvHeads * kSide + at);
         }
-        return;
-    }
+    } else {
 #pragma unroll
-    for (int chunk = tid; chunk < kUnit * kKvHeads * kSide / 16; chunk += kThreads) {
-        cp_async<16, Cache::ca>(to + kUnit * kCode + chunk * 16, static_cast<const std::uint8_t*>(side) + rows.first * kKvHeads * kSide + chunk * 16);
+        for (int chunk = tid; chunk < kUnit * kKvHeads * kSide / 16; chunk += kThreads) {
+            cp_async<16, Cache::ca>(to + kUnit * kCode + chunk * 16, static_cast<const std::uint8_t*>(side) + rows.first * kKvHeads * kSide + chunk * 16);
+        }
     }
 }
 template <KvForm Form, class Element>

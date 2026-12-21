@@ -122,22 +122,22 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
                             weight_scales + nvfp4_scale_byte_offset(row_policy.weight_row(row0, row, operands.rows),
                                                                     group_k0 / 16 + tile * 4, kHidden));
             }
-            return;
-        }
+        } else {
 #pragma unroll
-        for (int ri = 0; ri < Schedule::kRowsPerLoaderWarp; ++ri) {
-            const int row    = warp * Schedule::kRowsPerLoaderWarp + ri;
-            const int parent = row_policy.weight_row(row0, row, operands.rows);
-            for (int chunk = lane; chunk < kCodeChunks; chunk += 32) {
-                cp_async<16, Schedule::kWeightCache>(
-                    &code_shared[stage][row][(chunk ^ (row & kCodeSwizzle)) * 16],
-                    weight_codes + static_cast<std::int64_t>(parent) * (kHidden / 2) +
-                        group_k0 / 2 + chunk * 16);
-            }
-            for (int tile = lane; tile < kBlockK / 64; tile += 32) {
-                cp_async<4>(&scale_shared[stage][row][tile * 4],
-                            weight_scales +
-                                nvfp4_scale_byte_offset(parent, group_k0 / 16 + tile * 4, kHidden));
+            for (int ri = 0; ri < Schedule::kRowsPerLoaderWarp; ++ri) {
+                const int row    = warp * Schedule::kRowsPerLoaderWarp + ri;
+                const int parent = row_policy.weight_row(row0, row, operands.rows);
+                for (int chunk = lane; chunk < kCodeChunks; chunk += 32) {
+                    cp_async<16, Schedule::kWeightCache>(
+                        &code_shared[stage][row][(chunk ^ (row & kCodeSwizzle)) * 16],
+                        weight_codes + static_cast<std::int64_t>(parent) * (kHidden / 2) +
+                            group_k0 / 2 + chunk * 16);
+                }
+                for (int tile = lane; tile < kBlockK / 64; tile += 32) {
+                    cp_async<4>(&scale_shared[stage][row][tile * 4],
+                                weight_scales +
+                                    nvfp4_scale_byte_offset(parent, group_k0 / 16 + tile * 4, kHidden));
+                }
             }
         }
     };
