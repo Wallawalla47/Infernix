@@ -10,6 +10,8 @@
 #    include <windows.h>
 #endif
 
+#include <algorithm>
+#include <array>
 #include <stdexcept>
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -68,6 +70,11 @@ CpuExpertTeam::CpuExpertTeam(Options options)
         }
         relu2_.resize(65536);
         mxfp4_relu2_table(options.mxfp4_clamp, relu2_.data());
+        const auto jobs = static_cast<std::size_t>(std::max(max_jobs_, 0));
+        units_left_     = std::vector<std::atomic<int>>(jobs);
+        h_left_         = std::vector<std::atomic<int>>(jobs);
+        input_of_.resize(jobs * kMaxColumns);
+        inputs_.reserve(jobs * kMaxColumns);
     } else if (!registered_shape(shape_) ||
                (shape_ != kFlashNextShape && (activation_ != ExpertActivation::kA16 || (ggml_ && !fp8_shape(shape_))))) {
         // Another geometry than Flash-Next's: NVFP4 A16 banks, and block-FP8 banks at fp8_shape (the jobs' formats are
@@ -238,91 +245,107 @@ void CpuExpertTeam::work_a16(int w) {
     }
 }
 
-// The MXFP4 round (Options::mxfp4; mxfp4_expert.h): the A16 round's phases on ungated MXFP4 records: x encoded in
-// slices, the up row groups through the clamped ReLU² (h in BF16), each column's h encoded under its exponent, then
-// the down row groups. Exact sums, so the bits are mxfp4_up's and mxfp4_down's whatever the workers.
+namespace {
+
+// A phase's row groups cut into claims: groups of `most`, then of half as many over the last half, a quarter over the
+// last eighth and so on down to one, so that few claims are taken while much is left and a slow core's last one is
+// short. begin[i]..begin[i + 1] is claim i.
+template <int kGroups>
+struct Claims {
+    std::array<std::int16_t, kGroups + 1> begin{};
+    int count = 0;
+
+    constexpr explicit Claims(int most) {
+        int at = 0;
+        while (at < kGroups) {
+            int size = most;
+            for (int left = kGroups / 2; size > 1 && kGroups - at <= left; left /= 4) { size /= 2; }
+            at += std::min(size, kGroups - at);
+            begin[static_cast<std::size_t>(++count)] = static_cast<std::int16_t>(at);
+        }
+    }
+};
+
+constexpr Claims<kMistral5Shape.intermediate / 16> kUpClaims{4};
+constexpr Claims<kMistral5Shape.hidden / 16> kDownClaims{2};
+
+} // namespace
+
+// The MXFP4 round (Options::mxfp4; mxfp4_expert.h): each distinct input column encoded once however many jobs read it
+// (run() lists them), the up row groups through the clamped ReLU² (h in BF16), each column's h encoded under its
+// exponent, then the down row groups. No barriers: an item waits for what it reads alone (the inputs, its job's up
+// rows, its job's encoded h), and every worker reaches a phase only after the one before has no item left to take, so
+// no worker waits on an item not yet taken. Exact sums, so the bits are mxfp4_up's and mxfp4_down's whatever the
+// workers.
 void CpuExpertTeam::work_mxfp4(int w) {
     const int n_jobs = static_cast<int>(jobs_.size());
-    constexpr int kRowsPerItem = 4;
     const auto column = [](int job, int col) { return static_cast<std::size_t>(job) * kMaxColumns + col; };
+    const auto next = [](std::atomic<int>& items) { return items.fetch_add(1, std::memory_order_relaxed); };
+    const auto wait = [](const std::atomic<int>& left) {
+        while (left.load(std::memory_order_acquire) != 0) { cpu_relax(); }
+    };
     const int hidden = shape_.hidden, intermediate = shape_.intermediate;
     const int x_blocks = hidden / 16, h_blocks = intermediate / 16;
-    const int up_items = intermediate / 16, down_items = hidden / 16 / kRowsPerItem;
-    static_assert(kMistral5Shape.hidden / 16 % kRowsPerItem == 0);
+    const bool a8 = jobs_.front().a8; // the round's
 
-    // Phase 0: x encoded in slices of a column's blocks; every slice derives the column exponent itself.
-    constexpr int kSlices = 8;
-    const int slice_blocks = x_blocks / kSlices;
-    const int encode_items = static_cast<int>(round_columns_.size()) * kSlices;
-    for (int i = next_quantize_.fetch_add(1, std::memory_order_relaxed); i < encode_items;
-         i = next_quantize_.fetch_add(1, std::memory_order_relaxed)) {
-        const int slice = i % kSlices, packed = round_columns_[static_cast<std::size_t>(i / kSlices)];
-        const int j = packed / kMaxColumns, c = packed % kMaxColumns;
-        const CpuExpertJob& job = jobs_[static_cast<std::size_t>(j)];
-        if (job.a8) { // one item a column: its exponent is the rounded column's
-            if (slice == 0) {
-                std::uint16_t rounded[kMistral5Shape.hidden];
-                mxfp8_round(job.x[c], hidden, rounded);
-                x_exp_[column(j, c)] =
-                    encode_a16(rounded, hidden, &x16_[xs_index(j, c, x_blocks)], &x16n_[xs_index(j, c, x_blocks)]);
-            }
-            beat(w);
-            continue;
+    const int inputs = static_cast<int>(inputs_.size());
+    for (int i = next(next_quantize_); i < inputs; i = next(next_quantize_)) {
+        const auto k           = static_cast<std::size_t>(i);
+        const std::uint16_t* x = inputs_[k];
+        std::uint16_t rounded[kMistral5Shape.hidden];
+        if (a8) {
+            mxfp8_round(x, hidden, rounded);
+            x = rounded;
         }
-        const int emax = canon::a16_column_exponent(job.x[c], hidden);
-        if (slice == 0) { x_exp_[column(j, c)] = emax; }
-        encode_a16_blocks(job.x[c], emax, slice * slice_blocks, (slice + 1) * slice_blocks,
-                          &x16_[xs_index(j, c, x_blocks)], &x16n_[xs_index(j, c, x_blocks)]);
+        x_exp_[k] = encode_a16(x, hidden, &x16_[k * x_blocks], &x16n_[k * x_blocks]);
+        inputs_left_.fetch_sub(1, std::memory_order_release);
         beat(w);
     }
-    barrier();
-    // Phase A: up row groups through the clamped ReLU², h in BF16.
-    const int unit_items = n_jobs * up_items;
-    for (int i = next_unit_.fetch_add(1, std::memory_order_relaxed); i < unit_items;
-         i = next_unit_.fetch_add(1, std::memory_order_relaxed)) {
-        const int j = i / up_items, rg = i % up_items;
+    const int up_items = n_jobs * kUpClaims.count;
+    for (int i = next(next_unit_); i < up_items; i = next(next_unit_)) {
+        const int j = i / kUpClaims.count, claim = i % kUpClaims.count;
         const CpuExpertJob& job = jobs_[static_cast<std::size_t>(j)];
         const A16CpuBlock* xb[kMaxColumns];
-        const std::uint8_t* xn[kMaxColumns];
+        const std::uint8_t* xf[kMaxColumns];
         std::uint16_t* hv[kMaxColumns];
+        int exps[kMaxColumns];
+        wait(inputs_left_);
         for (int c = 0; c < job.ncols; ++c) {
-            xb[c] = &x16_[xs_index(j, c, x_blocks)];
-            xn[c] = &x16n_[xs_index(j, c, x_blocks)];
-            hv[c] = &hv_[column(j, c) * intermediate];
+            const auto k = static_cast<std::size_t>(input_of_[column(j, c)]);
+            xb[c]   = &x16_[k * x_blocks];
+            xf[c]   = &x16n_[k * x_blocks];
+            exps[c] = x_exp_[k];
+            hv[c]   = &hv_[column(j, c) * intermediate];
         }
-        mxfp4_up(isa_, shape_, job.record, xb, xn, &x_exp_[column(j, 0)], job.ncols, rg, rg + 1, relu2_.data(), hv,
-                 prefetch_bytes_);
+        mxfp4_up(isa_, shape_, job.record, xb, xf, exps, job.ncols, kUpClaims.begin[claim], kUpClaims.begin[claim + 1],
+                 relu2_.data(), hv, prefetch_bytes_);
+        units_left_[static_cast<std::size_t>(j)].fetch_sub(1, std::memory_order_acq_rel);
         beat(w);
     }
-    barrier();
-    // Phase A': each column's h encoded under its exponent.
     const int h_items = static_cast<int>(round_columns_.size());
-    for (int i = next_encode_h_.fetch_add(1, std::memory_order_relaxed); i < h_items;
-         i = next_encode_h_.fetch_add(1, std::memory_order_relaxed)) {
+    for (int i = next(next_encode_h_); i < h_items; i = next(next_encode_h_)) {
         const int packed = round_columns_[static_cast<std::size_t>(i)];
         const int j = packed / kMaxColumns, c = packed % kMaxColumns;
+        wait(units_left_[static_cast<std::size_t>(j)]);
         auto* h = &hv_[column(j, c) * intermediate];
-        if (jobs_[static_cast<std::size_t>(j)].a8) { mxfp8_round(h, intermediate, h); }
-        h_exp_[column(j, c)] =
-            encode_a16(h, intermediate, &h16_[h_index(j, c, h_blocks)],
-                       &h16n_[h_index(j, c, h_blocks)]);
+        if (a8) { mxfp8_round(h, intermediate, h); }
+        h_exp_[column(j, c)] = mxfp4_encode(h, intermediate, &h16_[h_index(j, c, h_blocks)], &h16n_[h_index(j, c, h_blocks)]);
+        h_left_[static_cast<std::size_t>(j)].fetch_sub(1, std::memory_order_acq_rel);
         beat(w);
     }
-    barrier();
-    // Phase B: down row groups.
-    const int row_items = n_jobs * down_items;
-    for (int i = next_rows_.fetch_add(1, std::memory_order_relaxed); i < row_items;
-         i = next_rows_.fetch_add(1, std::memory_order_relaxed)) {
-        const int j = i / down_items, rg = (i % down_items) * kRowsPerItem;
+    const int down_items = n_jobs * kDownClaims.count;
+    for (int i = next(next_rows_); i < down_items; i = next(next_rows_)) {
+        const int j = i / kDownClaims.count, claim = i % kDownClaims.count;
         const CpuExpertJob& job = jobs_[static_cast<std::size_t>(j)];
         const A16CpuBlock* hb[kMaxColumns];
-        const std::uint8_t* hn[kMaxColumns];
+        const std::uint8_t* hf[kMaxColumns];
+        wait(h_left_[static_cast<std::size_t>(j)]);
         for (int c = 0; c < job.ncols; ++c) {
             hb[c] = &h16_[h_index(j, c, h_blocks)];
-            hn[c] = &h16n_[h_index(j, c, h_blocks)];
+            hf[c] = &h16n_[h_index(j, c, h_blocks)];
         }
-        mxfp4_down(isa_, shape_, job.record, hb, hn, &h_exp_[column(j, 0)], job.ncols, rg, rg + kRowsPerItem, job.y,
-                   prefetch_bytes_);
+        mxfp4_down(isa_, shape_, job.record, hb, hf, &h_exp_[column(j, 0)], job.ncols, kDownClaims.begin[claim],
+                   kDownClaims.begin[claim + 1], job.y, prefetch_bytes_);
         beat(w);
     }
 }
@@ -730,6 +753,19 @@ void CpuExpertTeam::run(std::span<const CpuExpertJob> jobs, CpuExpertHeartbeat h
                 if (up) { a4_x_columns_.push_back(2 * packed + 1); }
             }
         }
+    }
+    if (mxfp4_) { // the round's distinct inputs, and what each job's items wait for
+        inputs_.clear();
+        for (std::size_t j = 0; j < jobs.size(); ++j) {
+            for (int c = 0; c < jobs[j].ncols; ++c) {
+                const auto at = std::find(inputs_.begin(), inputs_.end(), jobs[j].x[c]);
+                input_of_[j * kMaxColumns + static_cast<std::size_t>(c)] = static_cast<std::int32_t>(at - inputs_.begin());
+                if (at == inputs_.end()) { inputs_.push_back(jobs[j].x[c]); }
+            }
+            units_left_[j].store(kUpClaims.count, std::memory_order_relaxed);
+            h_left_[j].store(jobs[j].ncols, std::memory_order_relaxed);
+        }
+        inputs_left_.store(static_cast<int>(inputs_.size()), std::memory_order_relaxed);
     }
     finished_.store(0, std::memory_order_relaxed);
     next_quantize_.store(0, std::memory_order_relaxed);

@@ -1,15 +1,12 @@
 // --lora on Muse Glimmer 1.5 (models/muse_glimmer/execution/lora.h), on generated adapters.
 //
-// Binding (host): the eight projections of a layer under both path forms, ranks padded to 16 a site, and every refusal by
-// name: other modules, a layer past the model, a wrong shape, a rank above 128.
-//
 // Terms (device) against an FP64 oracle over the represented BF16 factors, x and y: y' = y + s B (A x) on each projection's
 // own rows of its site's output, the rows named here independently. The criterion (pointwise) follows the Op's two
 // roundings to BF16 and its FP32 sums: |y' - ref| <= 2^-8 |ref| + |s| sum_j |B| (2^-8 |U| + (K + 2) 2^-23 sum_k |A x|) +
 // (rank + 4) 2^-23 (|y| + |s| sum_j |B U|). Rows of projections the adapter leaves alone keep their bits, and a column has
 // the same bits alone as in a call of 70.
 
-#include "artifact/safetensors_writer.h"
+#include "lora_fixture.h"
 #include "artifact/schema.h"
 #include "core/arena.h"
 #include "models/muse_glimmer/execution/lora.h"
@@ -35,86 +32,7 @@ using namespace infernix::models::muse_glimmer;
 namespace sw = infernix::test::safetensors_writer;
 using Json   = nlohmann::json;
 
-constexpr std::uint32_t kRank = 8, kAlpha = 16;
-
-void require(bool condition, const std::string& message) {
-    if (!condition) { throw std::runtime_error(message); }
-}
-
-struct Module {
-    std::string path;
-    std::uint64_t in, out;
-    std::uint32_t rank = kRank;
-};
-
-struct Factors {
-    std::vector<float> a, b;
-};
-
-// Writes the adapter and returns its factors, in module order.
-std::vector<Factors> write_adapter(const std::filesystem::path& dir, const std::vector<Module>& modules) {
-    std::vector<sw::TensorSpec> tensors;
-    std::vector<Factors> factors;
-    Json ranks = Json::object();
-    int seed   = 1;
-    for (const Module& m : modules) {
-        Factors f{sw::pattern(m.rank * m.in, seed), sw::pattern(m.out * m.rank, seed + 1)};
-        seed += 2;
-        tensors.push_back({"base_model.model." + m.path + ".lora_A.weight", "F32", {m.rank, m.in}, f.a});
-        tensors.push_back({"base_model.model." + m.path + ".lora_B.weight", "F32", {m.out, m.rank}, f.b});
-        if (m.rank != kRank) { ranks[m.path] = m.rank; }
-        factors.push_back(std::move(f));
-    }
-    sw::write(dir / "adapter_model.safetensors", tensors);
-    sw::write_json(dir / "adapter_config.json",
-                   {{"peft_type", "LORA"}, {"r", kRank}, {"lora_alpha", kAlpha}, {"rank_pattern", ranks}, {"bias", "none"}});
-    return factors;
-}
-
-const std::string kWhole   = "model.language_model.layers.3."; // every projection
-const std::string kPartial = "model.layers.5.";                // the text-only path, one projection of two sites
-
-std::vector<Module> modules() {
-    return {{kWhole + "self_attn.q_proj", 6656, 4096},   {kWhole + "self_attn.k_proj", 6656, 256, 24},
-            {kWhole + "self_attn.v_proj", 6656, 256},    {kWhole + "self_attn.gate_proj", 6656, 4096},
-            {kWhole + "self_attn.o_proj", 4096, 6656},   {kWhole + "mlp.gate_proj", 6656, 19968},
-            {kWhole + "mlp.up_proj", 6656, 19968, 40},   {kWhole + "mlp.down_proj", 19968, 6656},
-            {kPartial + "self_attn.v_proj", 6656, 256},  {kPartial + "mlp.up_proj", 6656, 19968}};
-}
-
-void binds_and_refuses() {
-    sw::TempDir dir("muse_lora");
-    (void)write_adapter(dir.path, modules());
-    const LoraBinding bound = bind_lora(dir.path);
-    require(bound.rank == 48, "the largest rank (40) pads to 48");
-    require(bound.site_rank(3, LoraSite::AttentionInput) == 32 && bound.site_rank(3, LoraSite::AttentionOutput) == 16 &&
-                bound.site_rank(3, LoraSite::MlpInput) == 48 && bound.site_rank(5, LoraSite::AttentionOutput) == 0 &&
-                bound.site_rank(4, LoraSite::MlpInput) == 0,
-            "a site runs at its own modules' rank");
-    require(bound.describe().find("6 attention and 4 MLP projections in 2 layers, rank 40 (from 8)") != std::string::npos,
-            "the description counts: " + bound.describe());
-
-    const auto refused = [](const Module& m, const std::string& needle) {
-        sw::TempDir other("muse_lora_refusal");
-        (void)write_adapter(other.path, {m});
-        try {
-            (void)bind_lora(other.path);
-        } catch (const artifact::ArtifactError& error) {
-            require(std::string(error.what()).find(needle) != std::string::npos,
-                    m.path + ": refused, but the message lacks '" + needle + "': " + error.what());
-            return;
-        }
-        throw std::runtime_error(m.path + ": accepted");
-    };
-    refused({"lm_head", 6656, 1024}, "Infernix adapts Muse Glimmer 1.5's text projections");
-    refused({"model.language_model.embed_tokens", 1024, 6656}, "not the embeddings");
-    refused({"model.vision_tower.layers.3.attn.q_proj", 1024, 1024}, "the vision tower");
-    refused({kWhole + "mlp.experts", 6656, 6656}, "Infernix adapts");
-    refused({"model.layers.52.mlp.up_proj", 6656, 19968}, "this model has 52 layers");
-    refused({"model.layers.99999999999999999999.mlp.up_proj", 6656, 19968}, "this model has 52 layers");
-    refused({kWhole + "self_attn.k_proj", 6656, 512}, "another base model");
-    refused({kWhole + "self_attn.q_proj", 6656, 4096, 136}, "up to rank 128");
-}
+using namespace infernix::test::muse_lora;
 
 float widened(std::uint16_t value) {
     const std::uint32_t bits = std::uint32_t{value} << 16;
@@ -226,7 +144,6 @@ void matches_the_oracle() {
 
 int main() {
     try {
-        binds_and_refuses();
         matches_the_oracle();
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << "\n";

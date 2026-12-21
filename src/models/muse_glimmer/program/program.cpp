@@ -80,7 +80,7 @@ std::uint32_t graph_count(const ProgramSpec& spec) {
     for (const std::uint32_t width : call_widths(spec)) { calls += batches(spec, width); }
     for (const std::uint32_t rows : split_rows(spec)) { calls += rows > spec.lanes ? 1 : 0; }
     const auto trees = static_cast<std::uint32_t>(tree_shapes(spec).size());
-    return (spec.drafts != 0 ? 2 * calls + spec.lanes : calls) + trees; // each call and the drafter's commit of it; its proposals
+    return (spec.drafts != 0 ? 2 * calls + spec.lanes : calls) + trees + (spec.dynamic_lora ? calls + trees : 0U); // each call and the drafter's commit of it; its proposals
 }
 
 ProgramLayout plan_program(const ProgramSpec& spec) {
@@ -275,19 +275,24 @@ void Program::start_graphs(VramBudgetSource& vram, std::uint64_t allowance) {
     device_.synchronize();
     const auto before = vram.query();
     std::vector<std::unique_ptr<CallGraph>> graphs;
-    const auto captured = [&](std::uint32_t batch, std::uint32_t width, bool tree) {
+    const auto capture_variant = [&](std::uint32_t batch, std::uint32_t width, bool tree, bool stock) {
         stage_startup_call(batch, width, tree);
         // One eager call loads every kernel of the shape; the capture then repeats its launches without running them.
-        enqueue_decode(batch, width, true, tree);
+        enqueue_decode(batch, width, true, tree, 0, kTargetLayers, stock);
         device_.synchronize();
         auto call = std::make_unique<CallGraph>();
         for (std::size_t part = 0; part < call->parts.size(); ++part) {
             auto& [definition, executable] = call->parts[part];
             const std::uint32_t begin = part == 0 ? 0 : CallGraph::kFirstLayers, end = part == 0 ? CallGraph::kFirstLayers : kTargetLayers;
-            definition.capture(device_.stream, [&] { enqueue_decode(batch, width, true, tree, begin, end); });
+            definition.capture(device_.stream, [&] { enqueue_decode(batch, width, true, tree, begin, end, stock); });
             executable.instantiate(definition);
             executable.upload(device_.stream);
         }
+        return call;
+    };
+    const auto captured = [&](std::uint32_t batch, std::uint32_t width, bool tree) {
+        auto call = capture_variant(batch, width, tree, false);
+        if (plan_.spec.dynamic_lora) { call->stock = capture_variant(batch, width, tree, true); }
         return call;
     };
     for (const std::uint32_t width : widths_) {

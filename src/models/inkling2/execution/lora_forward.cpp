@@ -178,7 +178,8 @@ void LoraForward::attention_inputs(std::uint32_t layer, std::int32_t columns, co
 }
 
 void LoraForward::attention_output(std::uint32_t layer, std::int32_t columns, const std::uint16_t* attention,
-                                   std::uint16_t* out, bool prompt, bool folded, cudaStream_t stream) const {
+                                   std::uint16_t* out, bool prompt, bool folded, cudaStream_t stream,
+                                   const std::uint8_t* enabled, const std::int32_t* slots) const {
     const LoraTerm& t = p_.layers[layer].output;
     if (!t.present()) { return; }
     if (!folded) {
@@ -192,6 +193,8 @@ void LoraForward::attention_output(std::uint32_t layer, std::int32_t columns, co
     ops::LoraTermArgs term{};
     term.columns    = columns;
     term.rank       = t.rank;
+    term.enabled    = enabled;
+    term.slots      = slots;
     term.targets[0] = target_of(t, slot(0), t.rank, out, t.rows);
     term.count      = 1;
     ops::lora_term_add(term, stream);

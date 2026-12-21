@@ -809,7 +809,7 @@ tables, registrations, tile plans and tests in the census. All new fast-path reg
 
 | Item | On the 35B | Where |
 |---|---|---|
-| Launcher | family classification by geometry and residency, catalog entries for every artifact and n-gram volume, option rules and defaults matching the recommended configuration, the native context, "Will it fit?" through `--plan`, the Ablation page, adapter matching | Phase 5 |
+| Launcher | family classification by geometry and residency, catalog entries for every artifact and n-gram volume, option rules and defaults matching the recommended configuration, the native context, "Will it fit?" through `--plan`, the Dynamic LoRA page, adapter matching | Phase 5 |
 | Docs | model guide, CLI and serving references, performance and quality pages, README rows, the recommended configuration with an explicit `--spec` | Phase 7 |
 | Comparison | the engines, workloads and quality reference fixed in the register, one build, the standard harness (§9.2); the README speed, precision and agentic-replay tables | Phase 7 (harness planned in Phase 1) |
 | Checks | op oracles and benches at the new shapes; real tests (`prefill_width`, `startup_capture`, preemption, prefix cache, `resume_cold` against the exact model, vision, drafters' engagement, trees, ablation, LoRA, loop); the CUDA stack and PDL pre-wait lists for Windows and Linux | Phases 4-6 |

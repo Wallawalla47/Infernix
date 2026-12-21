@@ -100,7 +100,10 @@ int check_shrink() {
     struct Shape {
         std::int32_t rows, k;
     };
-    for (const Shape shape : {Shape{96, 5120}, Shape{64, 5120}, Shape{32, 6144}, Shape{32, 17408}, Shape{192, 5120},
+    for (const Shape shape : {// Single padded output writers on Qwen, Muse and Nano.
+                              Shape{16, 6144}, Shape{16, 17408}, Shape{16, 4096}, Shape{16, 19968},
+                              Shape{16, 1536}, Shape{16, 12288}, Shape{16, 768},
+                              Shape{96, 5120}, Shape{64, 5120}, Shape{32, 6144}, Shape{32, 17408}, Shape{192, 5120},
                               Shape{128, 17408}, Shape{160, 5120}, Shape{240, 5120}, Shape{256, 5120}, Shape{288, 5120},
                               Shape{384, 5120}, Shape{336, 5120}, Shape{80, 17408}, Shape{112, 6144},
                               Shape{224, 5120}, Shape{512, 5120},
@@ -117,6 +120,56 @@ int check_shrink() {
         a_d.copy_from_host(a.data(), a.size() * 2);
         x_d.copy_from_host(x.data(), x.size() * 2);
         const ops::LoraShrinkWeight weight{a_d.data(), shape.rows, shape.k};
+        // Three compact sequences in nontrivial slot order, including a speculative window.
+        // Check the gated result directly against the same independent oracle below.
+        const std::uint8_t flags[] = {0, 1, 0, 1};
+        const std::int32_t slots[] = {3, 0, 1};
+        test::GuardedDeviceBuffer flags_d(sizeof(flags)), slots_d(sizeof(slots));
+        flags_d.copy_from_host(flags, sizeof(flags));
+        slots_d.copy_from_host(slots, sizeof(slots));
+        for (int width : {1, 4, 7, 16}) {
+            if (shape.rows != 16 && (width == 4 || width == 16)) { continue; }
+            auto gated = weight;
+            gated.lanes = {static_cast<const std::uint8_t*>(flags_d.data()),
+                           static_cast<const std::int32_t*>(slots_d.data()), width};
+            const int columns = 3 * width;
+            Tensor xt(x_d.data(), DType::BF16, {shape.k, columns});
+            Tensor ut(u_d.data(), DType::BF16, {shape.rows, columns});
+            ops::lora_shrink(xt, gated, ut, nullptr);
+            test::cuda_synchronize();
+            std::vector<std::uint16_t> u(static_cast<std::size_t>(columns) * shape.rows);
+            u_d.copy_to_host(u.data(), u.size() * 2);
+            std::vector<double> got, ref;
+            double worst = 0;
+            for (int c = 0; c < columns; ++c) {
+                for (int j = 0; j < shape.rows; ++j) {
+                    const auto value = u[c * shape.rows + j];
+                    if (c / width == 1) {
+                        failures += value != 0;
+                        continue;
+                    }
+                    double sum = 0, mass = 0;
+                    for (int k = 0; k < shape.k; ++k) {
+                        const double p = bf16(a[j * shape.k + k]) * bf16(x[c * shape.k + k]);
+                        sum += p;
+                        mass += std::fabs(p);
+                    }
+                    worst = std::max(worst, mass);
+                    got.push_back(bf16(value));
+                    ref.push_back(sum);
+                }
+            }
+            const auto label = "gated shrink [" + std::to_string(shape.rows) + "," + std::to_string(shape.k) +
+                               "] width " + std::to_string(width);
+            failures += compare(label, got, ref, 1.0 / 256.0, worst * 4.0e-6);
+            // A selected column must also keep the exact shrink bits under the standalone schedule.
+            ops::lora_shrink(xt, weight, ut, nullptr);
+            test::cuda_synchronize();
+            std::vector<std::uint16_t> expected(u.size());
+            u_d.copy_to_host(expected.data(), expected.size() * 2);
+            std::fill_n(expected.begin() + width * shape.rows, width * shape.rows, std::uint16_t{0});
+            failures += compare_bits(label + " mixed lanes", u.data(), expected.data(), u.size());
+        }
         std::vector<std::uint16_t> widest;
         for (const std::int32_t t : widths) {
             Tensor xt(x_d.data(), DType::BF16, {shape.k, t});

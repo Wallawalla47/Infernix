@@ -209,6 +209,10 @@ Chat Completions and Responses APIs and the Anthropic Messages API. See the
 [Qwen3.8-Flash-Next guide](https://github.com/Wallawalla47/Infernix/blob/main/docs/qwen3_8-flash-next.md#nvidia-fp4-local-checkpoint)
 for the options, KV formats and requirements.
 
+## Dynamic LoRA
+
+This checkpoint is already abliterated. Run it as shown above without a gate or an extra uncensoring adapter. For conditional behavior, start with the original instruct model and use [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora) with a gate fitted to that model.
+
 ## Quality
 
 On the 1M-token perplexity corpus (quick: one stream per domain, 4K context, BF16 KV, reproducible

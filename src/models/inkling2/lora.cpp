@@ -40,7 +40,7 @@ LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text)
     binding.layers.resize(text.num_hidden_layers);
     // PEFT's module paths: Inkling2LoopForConditionalGeneration's "model.language_model.layers.N", or
     // Inkling2LoopForCausalLM's "model.layers.N".
-    static const std::regex kModule(R"(^model\.(language_model\.)?layers\.(\d+)\.(.+)$)");
+    static const std::regex kModule(R"(^model\.(language_model\.|llm\.)?layers\.(\d+)\.(.+)$)");
     static const std::regex kGate(R"(^(q|k|v|mlp)_message_gate\.(down_proj|forget_gate_proj|message_gate_proj)$)");
     const std::uint64_t H = text.hidden_size, Q = text.query_width(), KV = text.key_width();
     const std::uint64_t R = text.relative_width(), rank = text.loop.message_rank;
@@ -60,7 +60,13 @@ LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text)
         const std::string layer_digits = match[2].str();
         std::uint64_t layer = std::numeric_limits<std::uint64_t>::max();
         (void)std::from_chars(layer_digits.data(), layer_digits.data() + layer_digits.size(), layer);
-        const std::string leaf    = match[3].str();
+        // Original checkpoint name used by PEFT exports built before the Transformers port.
+        // tools/convert/inkling2_loop.py binds wo_ud to this same 2304 x 3072 output.
+        const bool original = match[1].str() == "llm.";
+        if (original && match[3].str() != "attn.wo_ud") {
+            refuse(*adapter, "unsupported original Inkling module '" + m.module + "'");
+        }
+        const std::string leaf = original ? "self_attn.o_proj.linear" : match[3].str();
         if (layer >= text.num_hidden_layers) {
             refuse(*adapter, "it adapts module '" + m.module + "' in layer " + layer_digits +
                                  ", but this model has " + std::to_string(text.num_hidden_layers) +

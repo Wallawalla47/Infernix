@@ -78,6 +78,7 @@ infernix_add_op_bench(infernix_resident_moe_bench SOURCES "${CMAKE_CURRENT_LIST_
 infernix_add_op_bench(infernix_hyper_connection_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/hyper_connection_bench.cu")
 infernix_add_op_bench(infernix_direction_cut_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/direction_cut_bench.cu")
 infernix_add_op_bench(infernix_cpu_rows_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/cpu_rows_bench.cpp")
+infernix_add_op_bench(infernix_mxfp4_team_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/mxfp4_team_bench.cpp")
 infernix_add_op_bench(infernix_linear_pair_bench SOURCES "${CMAKE_CURRENT_LIST_DIR}/linear_pair_bench.cu")
 infernix_add_op_bench(infernix_context_kv_materialize_bench
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/context_kv_materialize_bench.cu")

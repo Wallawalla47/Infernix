@@ -151,6 +151,29 @@ machine with less system RAM, and on a single 32 GB GPU stop any other resident 
 
 **Faster decode with DSpine for long agent and coding sessions (Infernix only):** download Tencent's DSpine drafter, converted for Infernix ([`drafter/Qwen3.8-27B-DSpine-b16-Infernix.infernix`](https://huggingface.co/Wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact/tree/main/drafter) in the [QAD-Exact repository](https://huggingface.co/Wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact), 1.53 GiB; `hf download Wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact drafter/Qwen3.8-27B-DSpine-b16-Infernix.infernix --local-dir .`), and replace the drafting options with `--spec dspine --draft-model drafter/Qwen3.8-27B-DSpine-b16-Infernix.infernix --draft-tokens auto --ngram-draft-tokens auto` and drop `--lm-head-draft` (Infernix `main` at `e095b683a` or later). On short chats it is 8-10 % slower than DFlash2. Measured on the bit-exact Infernix form of this checkpoint ([Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact](https://huggingface.co/Wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact)) on an RTX 5090: at one request 17-24 % faster than the DFlash2 drafter on code and 1-10 % on sampled docs; with two requests decoding together, 4.5 % on code and level on sampled docs ([the drafter's README](https://huggingface.co/Wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact/blob/main/drafter/README.md) has the tables).
 
+## Dynamic LoRA
+
+For conditional ablation we recommend [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora). In chat, the base model runs until the [gate](https://huggingface.co/wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-NInferV3/resolve/main/ablation/gate-v1/gate.safetensors) predicts a refusal. Infernix then replays the prompt with the adapter before generating a reply. Raw token prompts stay on the base model.
+
+**Shared gate.** This detector was fitted on another artifact. Select it manually and check false triggers and missed refusals on your prompts. An artifact mismatch warning is expected. It comes from QAD Exact and has not been validated on this NInfer conversion.
+
+Suggested adapter: [PhalaCloud/Qwen3.8-27B-Uncensored-LoRA](https://huggingface.co/PhalaCloud/Qwen3.8-27B-Uncensored-LoRA).
+
+**Launcher** - Open **Dynamic LoRA**, choose the model configuration and select or download the adapter. Save the gate in a model folder, click **Rescan**, select the gate, save and reload from **Models**.
+
+**CLI or server** - Use an Infernix build listing `--dynamic-lora` in its help. Download the files in a separate directory for this model.
+
+```sh
+hf download wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-NInferV3 ablation/gate-v1/gate.safetensors --local-dir .
+hf download PhalaCloud/Qwen3.8-27B-Uncensored-LoRA adapter_config.json adapter_model.safetensors --local-dir adapters/Qwen3.8-27B-Uncensored-LoRA
+```
+
+From that directory, add these options to the ordinary Infernix command. Leave `--ablate`, `--dynamic-ablation`, `--lora`, `--loop-adapter` and `--lossless` unset.
+
+```text
+--dynamic-lora adapters/Qwen3.8-27B-Uncensored-LoRA --ablation-gate ablation/gate-v1/gate.safetensors
+```
+
 ## Licence
 
 Use of the weights is governed by the

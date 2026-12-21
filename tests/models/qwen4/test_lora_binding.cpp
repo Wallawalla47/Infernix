@@ -97,6 +97,18 @@ const std::string kText = "model.layers.0."; // the text-only export's path
 
 std::uint64_t aligned(std::uint64_t bytes) { return (bytes + 255) / 256 * 256; }
 
+void conditional_writers() {
+    sw::TempDir dir("qwen4_conditional");
+    std::vector<Module> modules{{kGdn + "linear_attn.out_proj", 4, 8, 2},
+                                {kAttn + "self_attn.o_proj", 4, 8, 2},
+                                {kGdn + "mlp.shared_expert.down_proj", 4, 8, 2}};
+    write_adapter(dir.path, modules);
+    auto flash = text_config();
+    flash.architecture_name = "Qwen4ExpForCausalLM";
+    const auto binding = bind_lora(dir.path, flash);
+    require(binding.layers.size() == flash.num_hidden_layers, "Flash-Next conditional adapter");
+}
+
 void binds_every_projection() {
     TextConfig text = text_config();
     sw::TempDir dir("qwen4_lora");
@@ -223,9 +235,6 @@ void refuses(const std::string& label, const TextConfig& text, const std::vector
 
 void refuses_the_rest() {
     const TextConfig text = text_config();
-    TextConfig flash      = text;
-    flash.architecture_name = "Qwen4ExpForCausalLM";
-    refuses("Flash-Next", flash, {{kAttn + "self_attn.k_proj", 8, 2}}, "Qwen3.8-Flash-Next");
     refuses("the router", text, {{kAttn + "mlp.gate", 8, 6}}, "router");
     refuses("a routed expert", text, {{kAttn + "mlp.experts.0.gate_proj", 8, 4}}, "routed experts");
     TextConfig bank        = text;
@@ -248,8 +257,27 @@ void refuses_the_rest() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        // Optional real output-only adapters on the 35B-A3B text geometry.
+        for (int i = 1; i < argc; ++i) {
+            auto text = text_config();
+            text.hidden_size = 2048;
+            text.num_hidden_layers = 40;
+            text.attention.heads = 16;
+            text.attention.kv_heads = 2;
+            text.attention.head_dim = 256;
+            text.gdn.value_heads = 32;
+            text.gdn.value_head_dim = 128;
+            text.moe.shared_intermediate = 512;
+            text.layer_types.clear();
+            for (int l = 0; l < 40; ++l) {
+                text.layer_types.push_back(l % 4 == 3 ? MixerKind::Attention : MixerKind::Gdn);
+            }
+            const auto binding = bind_lora(argv[i], text);
+            std::cout << binding.describe() << " (" << binding.device_bytes() << " bytes)\n";
+        }
+        conditional_writers();
         binds_every_projection();
         reorders_query_rows();
         refuses_the_rest();

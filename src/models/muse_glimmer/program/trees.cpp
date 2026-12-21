@@ -141,9 +141,9 @@ void Program::tree_call(SequenceHandle s, const TreeRound& tree) {
     (void)pool_->copy_pages(copied, device_.stream);
     upload_pinned(base, host.base, CallWords::words(total) * sizeof(int), device_.stream);
     if (!tree_graphs_.empty()) {
-        tree_graphs_[tree.shape]->launch(device_.stream);
+        tree_graphs_[tree.shape]->launch(device_.stream, plan_.spec.dynamic_lora && !l.gate.cut());
     } else {
-        enqueue_decode(tree.paths, tree.width, true, true);
+        enqueue_decode(tree.paths, tree.width, true, true, 0, kTargetLayers, plan_.spec.dynamic_lora && !l.gate.cut());
     }
 }
 

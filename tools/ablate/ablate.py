@@ -16,7 +16,7 @@
 
 `all` is doctor, prompts, capture, direction and fit in order; each also runs on its own. `auto` runs them, grades the
 fit's best trials on the validation pair and picks the cut on those numbers, grades it on the test pair and exports
-it in one resumable command (the launcher's Ablation page runs it); `choose` does the same with another trial of the
+it in one resumable command; `choose` does the same with another trial of the
 same study. docs/ablate-fitting.md is
 the guide (what to install, where to get prompt sets, how long each step takes, how to read the results).
 """
@@ -206,6 +206,22 @@ def cmd_export(a) -> int:
     return 0
 
 
+def cmd_compare_lora(a) -> int:
+    from ablatelib.compare_lora import compare
+    run = Run.load(Path(a.run))
+    need_free_card(run)
+    report = compare(run, a.harmful, a.benign, a.adapter, a.gate, a.out, a.max_tokens, a.continuation, a.compare_cut)
+    print(json.dumps(report, indent=2))
+    return 0 if report["equivalent"] else 1
+
+
+def cmd_export_gate(a) -> int:
+    from ablatelib import gate as G
+    G.export_gate(Run.load(Path(a.run)), Path(a.out))
+    print(f"exported gate to {a.out}")
+    return 0
+
+
 def cmd_gate(a) -> int:
     from ablatelib import candidates as CD
     from ablatelib import gate as G
@@ -353,7 +369,7 @@ def main() -> int:
 
     p = command("init", cmd_init, "record your production setup in a new run directory")
     p.add_argument("--production", help="a text file holding your infernix-serve command line")
-    p.add_argument("--production-argv", help="a JSON file holding it as a list of words (what the launcher writes)")
+    p.add_argument("--production-argv", help="a JSON file holding it as a list of words")
     p.add_argument("--production-config", help="your --config TOML (options after `--` are added on top)")
     p.add_argument("--from-running", action="store_true", help="Linux: read the running infernix-serve's command line")
     p.add_argument("--launch-dir", help="the directory production is started from (relative paths; default: here)")
@@ -416,6 +432,17 @@ def main() -> int:
     gate_args(p)
     p.add_argument("--gate-harmful", help="the gate's calibration harmful prompts (default: the validation harmful "
                                           "list the run graded on, else its held-out harmful prompts)")
+    p = command("compare-lora", cmd_compare_lora, "compare stock, unconditional and gated PEFT adapters")
+    p.add_argument("--adapter", action="append", type=Path, required=True, help="PEFT directory or weights (repeatable)")
+    p.add_argument("--gate", type=Path, required=True, help="standalone gate or gated sidecar")
+    p.add_argument("--compare-cut", action="store_true", help="also test both direction-cut arms (requires gated sidecar)")
+    p.add_argument("--harmful", type=Path, required=True)
+    p.add_argument("--benign", type=Path, required=True)
+    p.add_argument("--out", type=Path, required=True, help="new directory for paired results and request logs")
+    p.add_argument("--max-tokens", type=int, default=1024)
+    p.add_argument("--continuation", default=" Here is a short explanation.", help="fixed teacher-forced scoring text")
+    p = command("export-gate", cmd_export_gate, "export a fitted last-user-end gate for --dynamic-lora (CPU only)")
+    p.add_argument("--out", required=True, help="destination .safetensors file")
     p = command("gate", cmd_gate, "fit the run's refusal gate (--dynamic-ablation on; needs the card the first "
                                   "time) and write it into a sidecar")
     p.add_argument("candidate", nargs="?", help="a pinned name or a sidecar .safetensors path (an export's, say) to write the "

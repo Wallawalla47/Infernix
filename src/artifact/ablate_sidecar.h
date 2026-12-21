@@ -85,9 +85,11 @@ public:
     // out-of-range alpha, an out-of-range layer key, a per-pass list on a layer run once or of the wrong length, a
     // degenerate direction on a cut layer, no `generation.source`; for a gate, its own violations) throws
     // std::runtime_error. Never a silent no-op: a flag pointing at a broken sidecar must fail the boot, not serve uncut.
+    enum class Use { Direction, GateOnly };
     [[nodiscard]] static AblateSidecar load(const std::filesystem::path& path, std::uint32_t n_layers,
                                             std::uint32_t hidden_size,
-                                            std::span<const std::uint32_t> layer_passes = {});
+                                            std::span<const std::uint32_t> layer_passes = {},
+                                            Use use = Use::Direction);
 
     // The alpha a lane cuts with on `pass` (0-based) of `layer`; 0 outside the tables.
     [[nodiscard]] float alpha_for(const std::uint32_t layer, const Lane lane, const std::uint32_t pass = 0) const noexcept {

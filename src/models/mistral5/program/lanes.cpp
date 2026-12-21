@@ -1,4 +1,5 @@
 #include "models/mistral5/program/program.h"
+#include "models/mistral5/program/prompt_taps.h"
 
 #include "infernix/ops/sampling.h"
 #include "runtime/prefix_cache/block_hash.h"
@@ -147,6 +148,11 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         image = pc::SnapshotPin(index, q.snapshot);
     }
     const std::uint32_t needed = pages - borrowed;
+    if (kv_ && plan_.lanes == 1) {
+        // One growth for the whole prompt and its first outputs: each one ends the device's work and unmaps frames.
+        // What it cannot get, the calls below and reserve_units ask for again as they need it.
+        (void)make_room(pages_through(std::min(extent, std::max(base.limits.prompt_tokens, target) + 1024U)) - borrowed);
+    }
     if (!make_room(needed)) {
         return {.capacity_possible = pages_through(extent) <= plan_.kv_pages(),
                 .shortage = {.main_kv_pages = static_cast<std::uint32_t>(needed - pool_->available_pages())}};
@@ -211,6 +217,13 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
             std::erase_if(p.taps, [](const auto& tap) { return tap.position < pc::kBlockTokens; });
         }
         std::erase_if(p.taps, [&](const auto& tap) { return tap.position <= target; });
+        if (!p.taps.empty()) {
+            auto placed = place_taps(p.taps, std::max(source.reused_tokens, target), next.prompt,
+                                     static_cast<std::uint32_t>(plan_.chunk), plan_.mtp, [&](std::uint32_t at) {
+                                         return p.identity->can_restore(at) && !(next.gate.cut() && at < pc::kBlockTokens);
+                                     });
+            p.taps = std::move(placed.taps);
+        }
     }
     if (source.quote) {
         restore_prefix(next, id.value, source, resume != nullptr);

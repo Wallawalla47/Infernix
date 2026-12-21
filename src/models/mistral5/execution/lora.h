@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/layout.h"
+#include "infernix/ops/lora.h"
 
 #include <cuda_runtime.h>
 
@@ -29,12 +30,13 @@ struct LoraLayer {
     LoraGroup index_query, index_key, index_weights;
     LoraGroup ffn_up, ffn_down;
     LoraGroup latent_down, latent_up;
+    ops::LoraLaneMask lanes{}; // set only in the call-local view for a mixed decode batch
 };
 
 // Term scratch follows the base projection's transient workspace.
 // Separate gate is the Q8 GDP kernel's split Z output.
 [[nodiscard]] std::size_t lora_workspace_bytes(const LoraGroup& group, int columns, bool lossless);
 void add_lora(const LoraGroup& group, const Tensor& x, Tensor& y, bool lossless, WorkspaceArena& work,
-              cudaStream_t stream, Tensor* gate = nullptr);
+              cudaStream_t stream, Tensor* gate = nullptr, ops::LoraLaneMask lanes = {});
 
 } // namespace infernix::models::mistral5

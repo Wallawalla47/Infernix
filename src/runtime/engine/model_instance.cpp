@@ -105,6 +105,9 @@ void validate_common_engine_options(const EngineOptions& options, bool mistral5)
         throw std::invalid_argument("Engine media_preprocess_threads must be in [0,64]");
     }
     // The lossless route computes the model's own forward correctly rounded, and a cut is not part of it.
+    if (options.dynamic_lora && options.lossless) {
+        throw std::invalid_argument("--dynamic-lora does not combine with --lossless");
+    }
     if (!options.ablate_sidecar_path.empty() && options.lossless) {
         throw std::invalid_argument("--ablate does not combine with --lossless (docs/ablate.md)");
     }
@@ -144,6 +147,12 @@ OptionModels option_models_of(models::Architecture architecture, bool offloaded_
 void validate_engine_options(const EngineOptions& options, models::Architecture architecture,
                              bool offloaded_experts) {
     validate_common_engine_options(options);
+    if (options.dynamic_lora &&
+        ((architecture != models::Architecture::Qwen3_5 && architecture != models::Architecture::Qwen4) ||
+         !options.dynamic_ablation || options.lora_path.empty() ||
+         options.ablate_sidecar_path.empty() || !options.loop_adapter_path.empty())) {
+        throw std::invalid_argument("--dynamic-lora requires a supported Qwen model, an adapter and --ablation-gate, without loops or lossless");
+    }
     // Qwen3.8-27B (dense Qwen3.5 family) and the Qwen4 family (Qwen3.8-Flash-Next, Qwen4-35B-A3B), whose loader
     // checks the rest (models/qwen4/loop.h).
     if (!options.loop_adapter_path.empty() &&
@@ -164,11 +173,6 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
     }
     if (options.loop_prompt_split && options.loop_adapter_path.empty()) {
         throw std::invalid_argument("--loop-prompt-split needs a loop adapter (--loop-adapter)");
-    }
-    // The Qwen4 family's loader binds the adapter (Qwen4-35B-A3B's; it refuses Qwen3.8-Flash-Next by name).
-    if (!options.lora_path.empty() && offloaded_experts) {
-        throw std::invalid_argument("LoRA adapter " + options.lora_path.string() +
-                                    " is refused on Qwen3.5 with offloaded experts");
     }
     // Qwen3.8-Flash-Next's Program reads no use_cuda_graph: its rounds replay CUDA graphs on every route but the lossless
     // one, which runs them eagerly already; a scoring Program runs no rounds. Refused rather than silently ignored.
@@ -373,6 +377,7 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
     // --dynamic-ablation: stock requests' state under the plain keys and cut requests' under the cut's, where an
     // always-on cut keeps cut state under the plain keys (the gate's own row and threshold change no cached bits).
     if (options.dynamic_ablation) { out += ";dynamic_ablation"; }
+    if (options.dynamic_lora) { out += ";dynamic_lora=" + content_sha256(options.ablate_sidecar_path); }
     // Tail skip leaves experts out of decode and verification rounds, so the KV and state those rounds wrote
     // (endpoints, continued turns) differ from what a run without it computes, and the reverse.
     if (options.expert_tail_skip != 0) { out += ";tail_skip=" + std::to_string(options.expert_tail_skip); }

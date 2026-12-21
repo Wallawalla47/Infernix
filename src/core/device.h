@@ -88,6 +88,9 @@ struct DeviceContext {
     // Submits queued work without waiting for it. On a batched driver model (WDDM) a launch can
     // otherwise sit in the command buffer until the next blocking call or launch.
     void flush() const;
+    // Replaces `stream` with one of the device's greatest priority, so its kernels are placed before those that run
+    // beside them on other streams. For a model's start: nothing may hold the old handle.
+    void raise_stream_priority();
 };
 
 // Copies `bytes` from pinned host memory to device memory in stream order, read by the SMs

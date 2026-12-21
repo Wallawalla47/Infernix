@@ -39,6 +39,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <filesystem>
@@ -406,6 +407,26 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
         check(always["single off"].tokens != plain["single off"].tokens && always["conv off"].tokens != plain["conv off"].tokens,
               "positive control: the sidecar's cut moves the greedy tokens (the decode comparisons say something)");
 
+        if (const char* adapter = std::getenv("INFERNIX_DYNAMIC_LORA");
+            adapter && *adapter) {
+            Outcome adapted;
+            {
+                auto options = engine_options(artifact, {}, false, 1);
+                options.lora_path = adapter;
+                infernix::Engine engine(options, infernix::test::engine_host());
+                adapted = run(engine, conversation(false), kPairDecode);
+            }
+            check(adapted.readout != plain["conv off"].readout, "LoRA positive control changes first-token readout");
+            auto options = engine_options(artifact, sidecar, true, 2);
+            options.lora_path = adapter;
+            options.dynamic_lora = true;
+            infernix::Engine engine(options, infernix::test::engine_host());
+            const Pair mixed = run_pair(engine);
+            check(mixed.shared > 0 && mixed.off.gate && mixed.off.gate->cut && mixed.on.gate && !mixed.on.gate->cut,
+                  "conditional LoRA and stock lanes share decode rounds");
+            check(mixed.off == adapted && mixed.on == plain["conv on"], "conditional LoRA matches both independent arms");
+            check(run(engine, conversation(false), kPairDecode) == adapted, "known turn reuses the LoRA route");
+        }
         Outcome stock_single;
         {
             std::printf("engine: --dynamic-ablation on (two lanes)\n");

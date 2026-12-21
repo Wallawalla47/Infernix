@@ -23,6 +23,9 @@
 // 2026-10-28 (candidates §27 CX-01; RTX 5090 + i9-13900K, 16 workers): IQ3_S DFlash2 decode after 8K
 // +0.7..+0.85 %, team op 16x1 1035 -> 909 us (with the v2 rows); the NVFP4 rounds keep the phases,
 // where it measured -0.16..-0.50 % (Dense8 MTP-3 decode).
+//
+// MXFP4 rounds (Mistral 5's banks) wait per job too, and encode each distinct input column once: a token's ten experts
+// read the same column. Their claims shrink towards the end of a phase, since most rounds are of one to three jobs.
 
 #include "ops/offloaded_sparse_moe/cpu/a4r_expert.h"
 #include "ops/offloaded_sparse_moe/cpu/ggml_expert.h"
@@ -176,6 +179,12 @@ private:
     CpuExpertHeartbeat heartbeat_;
     // GGUF rounds, per job: x items not yet done, units not yet done, and whether its h is ready (reset by run()).
     std::vector<std::atomic<int>> x_left_, units_left_, h_ready_;
+    // MXFP4 rounds (set by run()): the distinct input columns, each job column's place among them ([job][col]), and per
+    // job its columns whose h is not yet encoded (units_left_: its up claims not yet done). x16_, x16n_ and x_exp_ hold
+    // the distinct columns.
+    std::vector<const std::uint16_t*> inputs_;
+    std::vector<std::int32_t> input_of_;
+    std::vector<std::atomic<int>> h_left_;
     // NVFP4 rounds' per-column phases hand out only the round's real columns (set by run()): every column as
     // job * kMaxColumns + col, and the A4 round's x encodes as (job * kMaxColumns + col) * 2 + up (up only for
     // an expert whose up input scale differs from its gate's). Walking every job's kMaxColumns slots instead
@@ -191,6 +200,7 @@ private:
     alignas(64) std::atomic<int> next_unit_{0};
     alignas(64) std::atomic<int> next_encode_h_{0};
     alignas(64) std::atomic<int> next_rows_{0};
+    alignas(64) std::atomic<int> inputs_left_{0}; // MXFP4 rounds: distinct inputs not yet encoded
     alignas(64) std::atomic<bool> stop_{false};
     // Last: destroyed first, after it has stopped and joined the workers (also when a later worker failed to start).
     ScopedThreads threads_{[this] {

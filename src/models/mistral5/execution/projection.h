@@ -101,7 +101,7 @@ void adapt_projection(const LoraLayer* layer, LoraGroup LoraLayer::* member,
     if (!layer || !(layer->*member).count) { return; }
     const auto& group = layer->*member;
     if constexpr (std::is_same_v<Arena, WorkspaceArena>) {
-        add_lora(group, x, y, lossless, work, stream, gate);
+        add_lora(group, x, y, lossless, work, stream, gate, layer->lanes);
     } else {
         auto scope = work.scope();
         (void)work.alloc_bytes(lora_workspace_bytes(group, columns, lossless));

@@ -135,6 +135,9 @@ void check_outputs(const EngineOptions& o, const artifact::Reader& reader, const
 
 EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool indexed) {
     validate_common_engine_options(o, /*mistral5=*/true);
+    if (o.dynamic_lora && (!o.dynamic_ablation || o.lora_path.empty() || o.ablate_sidecar_path.empty())) {
+        throw std::invalid_argument("--dynamic-lora requires a PEFT adapter and --ablation-gate");
+    }
     const bool scoring = o.purpose == EnginePurpose::CausalScoring;
     if (o.max_context_auto) { throw std::invalid_argument(scoring ? kMaxContextAutoScoring : kMaxContextAutoOffloaded); }
     if (o.max_context < 2 || o.max_context > 1048576 || o.rope_yarn_factor != 1.0F) {
@@ -414,6 +417,9 @@ Mistral5Instance::~Mistral5Instance() {
 ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, EnginePlan* planned,
                                        const std::shared_ptr<ModelShelf>& shelf) {
     const auto start = std::chrono::steady_clock::now();
+    // The mixer's stream runs above the routed experts' beside it, which waits on CPU and link work anyway
+    // (design §16.6).
+    if (!planned) { device.raise_stream_priority(); }
     artifact::Reader reader(o.artifact_path);
     select_target_screen(o, reader);
     StartupPhaseScope planning(o.startup_observer, StartupPhase::TargetPlan);
@@ -429,7 +435,8 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
             .screen = o.head_screens && !o.speculative.draft_min_p,
             .target_screen = candidate(o, FastPath::ScreenedLmHead),
             .lora_path = streamed ? std::filesystem::path{} : o.lora_path,
-            .ablate_path = streamed ? std::filesystem::path{} : o.ablate_sidecar_path});
+            .ablate_path = streamed ? std::filesystem::path{} : o.ablate_sidecar_path,
+            .dynamic_lora = !streamed && o.dynamic_lora});
         p.direct.host_reserve_bytes = o.ram_free_bytes;
         p.bf16_logits = o.logits_dtype == LogitsDtype::BF16;
         if (streamed) { p.expert_stripe = o.expert_stripe_path; }
@@ -466,6 +473,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         models::LoadOptions load;
         load.lm_head_screen = plan.target_screen.has_value();
         load.ablate = o.ablate_sidecar_path;
+        load.dynamic_lora = o.dynamic_lora;
         load.vision = o.enable_vision;
         load.vision_offload = o.enable_vision && o.vision_offload != VisionOffload::Off;
         if (plan.draft) {
@@ -537,7 +545,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         static_cast<int>(std::max(o.speculative.ngram_tree_nodes ? o.speculative.ngram_draft_tokens : 0U,
                                   o.speculative.draft_tree_nodes[0] ? o.speculative.draft_tokens : 0U)),
         o.speculative.draft_tokens_auto && plan.draft
-            ? m::proposal_stages(static_cast<int>(o.speculative.draft_tokens)) : 0)) : 0U;
+            ? m::proposal_stages(static_cast<int>(o.speculative.draft_tokens)) : 0, o.dynamic_lora)) : 0U;
     const auto graph_allowance = graphs * expert_offload::kGraphExecutableBytes;
     const auto fixed_room = after > headroom ? after - headroom : 0;
     const auto budget = fixed_room > graph_allowance ? fixed_room - graph_allowance : 0;
@@ -562,11 +570,13 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         // requested context still fits with room for the expert
         // tables and one cache allocation.
         o.prefill_chunk = std::min(o.max_context, 128U);
-        if (o.purpose == EnginePurpose::Generation && !o.lossless && o.max_context >= 4096 &&
+        if (!o.lossless && o.max_context >= 4096 &&
             (o.kv_cache == KvCacheStorage::Int8Group64 || o.kv_cache == KvCacheStorage::BFloat16)) {
             // One INT8 lane may take a whole 16K prompt at once. Beside
             // other lanes that call would hold their decode too long.
-            const bool widest = o.max_concurrency == 1 && o.kv_cache == KvCacheStorage::Int8Group64;
+            // Scoring's calls end at 4096.
+            const bool widest = o.purpose == EnginePurpose::Generation && o.max_concurrency == 1 &&
+                                o.kv_cache == KvCacheStorage::Int8Group64;
             for (const auto size : {16384U, 8192U, 4096U, 2048U, 1024U, 512U}) {
                 if (size > o.max_context || (size > 4096 && !widest)) { continue; }
                 o.prefill_chunk = size;
@@ -652,8 +662,9 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     }
     if (!frames) { size_cache(); }
     // Several lanes' KV beyond one context starts out as expert frames and
-    // grows back out of them. The capacity stays what the fixed plan fitted.
-    if (elastic && frames && pages > minimum) {
+    // grows back out of them, and a lone lane's beyond 16K tokens.
+    // The capacity stays what the fixed plan fitted.
+    if (elastic && frames && (pages > minimum || o.max_concurrency == 1)) {
         auto grown = m::plan_program(geometry, o, pages, chosen, true);
         // Every plane rounds to whole 2 MiB chunks, so a small pool has
         // nothing to lend.

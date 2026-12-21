@@ -22,9 +22,31 @@ namespace {
 constexpr int kTile = 16;
 constexpr int kWidth = 3072;
 constexpr int kMaximumK = kMaximumScoreTopTokens;
+// The shortest shared beginning that scoring keeps for the next window.
+constexpr int kSharedWindow = 1024;
 
 void download(void* dest, const void* src, std::size_t words, cudaStream_t stream) {
     CUDA_CHECK(cudaMemcpyAsync(dest, src, words * sizeof(float), cudaMemcpyDeviceToHost, stream));
+}
+
+// The last fed position whose hidden states a window returns.
+int readout_position(const PreparedPrompt& prompt, std::uint32_t first, const ScoreOptions& options) {
+    if (!options.hidden_states_at_last_user_end) { return static_cast<int>(first) - 1; }
+    if (!options.prompt_templated || !options.prompt_hidden_states) {
+        throw std::invalid_argument("last_user_end needs a templated prompt and hidden states");
+    }
+    const auto ends = prompt.data().user_ends(first);
+    if (ends.empty()) { throw std::invalid_argument("last_user_end requires a complete user message"); }
+    return static_cast<int>(ends.back());
+}
+
+// How many of `tokens` a window can take from an earlier one that fed `before` (never its last token), in whole pages:
+// every scored and returned position is still computed.
+int shared_limit(std::span<const TokenId> tokens, std::uint32_t first, int read_at, std::span<const TokenId> before) {
+    const auto fed = before.first(before.empty() ? 0 : before.size() - 1);
+    const auto n = std::min(tokens.size(), fed.size());
+    const auto shared = std::mismatch(tokens.begin(), tokens.begin() + static_cast<std::ptrdiff_t>(n), fed.begin()).first - tokens.begin();
+    return std::min({static_cast<int>(shared), static_cast<int>(first) - 1, read_at}) / 64 * 64;
 }
 
 } // namespace
@@ -93,7 +115,11 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
                                            plan.mtp ? physical_pages : 0, options.kv_cache,
                                            trunk.lossless && options.kv_cache == KvCacheStorage::BFloat16,
                                            elastic_pages});
-    if (elastic_pages) { plan.kv_base_pages = std::min(physical_pages, static_cast<std::uint32_t>(plan.pages_per_lane + plan.shadow_pages())); }
+    if (elastic_pages) {
+        // A lone lane backs 16K tokens at first. Its other pages are expert frames until a request needs them.
+        const int first = plan.lanes == 1 ? std::min(plan.pages_per_lane, 256) : plan.pages_per_lane;
+        plan.kv_base_pages = std::min(physical_pages, static_cast<std::uint32_t>(first + plan.shadow_pages()));
+    }
     LayoutBuilder b;
     (void)b.add(plan.state.bytes, 256, "Mistral 5 state");
     const auto fast = [&](FastPath path) {
@@ -275,6 +301,15 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         plan.bytes = b.finish(256);
         return plan;
     }
+    // Not where the KV format has an exact recent-key window: that is a ring, whose slots for the keys before the shared
+    // beginning's end an earlier window's later tokens have taken, so a continued window would read those keys' codes.
+    if (!kv_storage_has_exact_window(options.kv_cache)) {
+        std::size_t kept = 0;
+        for (const auto* planes : {&plan.state.recurrent.conv, &plan.state.recurrent.recurrent}) {
+            for (const auto& p : *planes) { kept += (p.bytes + 255) / 256 * 256; }
+        }
+        plan.kept_state = b.add(kept, 256, "kept scoring state");
+    }
     plan.readout = b.add_tensor(DType::BF16, {kWidth, static_cast<int>(trunk.layers.size())}, 256, "layer features");
     plan.invalid = b.add_tensor(DType::I32, {1}, 256, "invalid logits");
     const int tile = std::min(kTile, plan.chunk);
@@ -417,7 +452,18 @@ void Program::reset_memory_peaks() noexcept {
     expert_.reset_peak();
 }
 
+void Program::expect_score(const PreparedPrompt& window, const PreparedPrompt* next, std::uint32_t next_first,
+                           const ScoreOptions* next_options) {
+    next_shares_.reset();
+    if (!plan_.kept_state.bytes || !next || !next_options || !next_first) { return; }
+    try {
+        next_shares_ = shared_limit(next->token_ids(), next_first, readout_position(*next, next_first, *next_options),
+                                    window.token_ids());
+    } catch (const std::invalid_argument&) {} // the next window is refused in its own turn
+}
+
 ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, const ScoreOptions& options) {
+    const auto next_shares = std::exchange(next_shares_, std::nullopt);
     if (plan_.generation) { throw std::logic_error("scoring on a generation Program"); }
     const auto tokens = prompt.token_ids();
     const int n = static_cast<int>(tokens.size()), vocab = model_.head.n;
@@ -441,17 +487,32 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
     std::vector<ScoreLogitsRun> runs;
     std::vector<std::uint16_t> features;
     if (options.prompt_hidden_states) { features.resize(plan_.readout.region.bytes / 2); }
-    int read_at = static_cast<int>(first) - 1;
-    if (options.hidden_states_at_last_user_end) {
-        if (!options.prompt_templated || !options.prompt_hidden_states) {
-            throw std::invalid_argument("last_user_end needs a templated prompt and hidden states");
-        }
-        const auto ends = prompt.data().user_ends(first);
-        if (ends.empty()) { throw std::invalid_argument("last_user_end requires a complete user message"); }
-        read_at = static_cast<int>(ends.back());
-    }
+    const int read_at = readout_position(prompt, first, options);
+
+    // Windows with the same long beginning (an agent's system prompt and tools) compute it once. The recurrent state at
+    // its end is kept on the device: where the window that already waits parts from this one, or where a later window was
+    // found to share, or at the ends of a first window's calls. The last token of a window was never fed.
+    const bool keep = plan_.kept_state.bytes != 0;
+    const int limit = keep ? shared_limit(tokens, first, read_at, scored_) : 0;
+    scored_.clear(); // a failure leaves nothing to continue from
+    if (saved_at_ > limit) { saved_at_ = 0; }
+    const int resumed = saved_at_;
+    // With the next window in sight its own shared beginning is kept, and nothing if it has none.
+    const int wanted = keep && next_shares ? std::min(*next_shares, (n - 2) / 64 * 64) : limit;
+    const int split = wanted - resumed >= kSharedWindow ? wanted : 0;
+    const bool at_ends = keep && !next_shares && !split && !resumed;
 
     const auto stream = device_.stream;
+    // Every recurrent tensor and its place in the kept copy, on a 256-byte boundary.
+    const auto each_state = [&](auto&& visit) {
+        auto* kept = keep ? static_cast<std::byte*>(plan_.kept_state.bind(backing_).data) : nullptr;
+        for (auto& r : state_.recurrent) {
+            for (Tensor* t : {&r.history, &r.recurrent}) {
+                visit(*t, kept);
+                if (keep) { kept += (t->bytes() + 255) / 256 * 256; }
+            }
+        }
+    };
     auto token_ids = plan_.ids.bind(backing_);
     auto positions = plan_.positions.bind(backing_);
     const auto pages = plan_.pages.bind(backing_);
@@ -462,10 +523,13 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
     try {
         // All valid KV and index rows are overwritten by ascending absolute
         // positions. Recurrent state and VQ hashes must not survive a job.
-        for (auto& r : state_.recurrent) {
-            CUDA_CHECK(cudaMemsetAsync(r.history.data, 0, r.history.bytes(), stream));
-            CUDA_CHECK(cudaMemsetAsync(r.recurrent.data, 0, r.recurrent.bytes(), stream));
-        }
+        each_state([&](Tensor& t, const std::byte* kept) {
+            if (resumed) {
+                CUDA_CHECK(cudaMemcpyAsync(t.data, kept, t.bytes(), cudaMemcpyDeviceToDevice, stream));
+            } else {
+                CUDA_CHECK(cudaMemsetAsync(t.data, 0, t.bytes(), stream));
+            }
+        });
         for (auto& a : state_.attention) {
             auto& tags = a.layer.kv.window.tags;
             if (tags.data) { CUDA_CHECK(cudaMemsetAsync(tags.data, 0, tags.bytes(), stream)); }
@@ -473,8 +537,15 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
         CUDA_CHECK(cudaMemsetAsync(invalid, 0, sizeof(int), stream));
         CUDA_CHECK(cudaMemcpyAsync(token_ids.data, tokens.data(), tokens.size_bytes(), cudaMemcpyHostToDevice, stream));
         const int begin = static_cast<int>(first) - 1;
-        for (int start = 0; start < n - 1; start += plan_.chunk) {
-            const int width = std::min(n - 1 - start, plan_.chunk);
+        for (int start = resumed, width = 0; start < n - 1; start += width) {
+            if (start > resumed && (start == split || (at_ends && start >= kSharedWindow && start <= std::min(begin, read_at)))) {
+                // The copy runs in the window's own stream. A failed window leaves scored_ empty, which voids it.
+                each_state([&](const Tensor& t, std::byte* kept) {
+                    CUDA_CHECK(cudaMemcpyAsync(kept, t.data, t.bytes(), cudaMemcpyDeviceToDevice, stream));
+                });
+                saved_at_ = start;
+            }
+            width = std::min((start < split ? split : n - 1) - start, plan_.chunk);
             const auto pos = positions.slice(0, start, width);
             TrunkCall call{.recurrent = state_.recurrent, .attention = state_.attention, .residency = sources_};
             call.stock = plan_.dynamic_ablation;
@@ -562,6 +633,7 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
     if (flags_ && *static_cast<int*>(flags_->data())) {
         throw std::runtime_error("Mistral 5 key or value is outside packed BF16 range");
     }
+    scored_.assign(tokens.begin(), tokens.end());
     if (!features.empty()) {
         result.hidden_state_layers = static_cast<std::uint32_t>(model_.layers.size());
         result.hidden_states.reserve(features.size());

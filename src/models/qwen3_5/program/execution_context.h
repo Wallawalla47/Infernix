@@ -106,6 +106,7 @@ struct OrdinaryBatchContext {
     const qwen3_5::OrdinaryDecodeIngress& host_ingress;
     qwen3_5::OrdinaryDecodeEgress& host_egress;
     Tensor& continuation_hidden_store;
+    AblateCutCall adapter_call = AblateCutCall::Lanes;
 };
 
 struct MtpBatchContext {

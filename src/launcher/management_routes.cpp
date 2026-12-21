@@ -175,7 +175,6 @@ void Launcher::register_management_routes() {
     register_usage_routes(api);
     register_fs_routes(api);
     register_event_routes(api);
-    register_ablation_routes(api);
 }
 
 void Launcher::register_settings_routes(const std::string& api) {
@@ -515,9 +514,6 @@ void Launcher::register_config_routes(const std::string& api) {
                  }));
     server_.Post(api + config_path + "/plan", admin([this, with_config, parse_args, parse_env](const Request& q, Response& s) {
                      // A plan reads the card's free memory, which the run's engine holds meanwhile.
-                     if (ablation_holds_gpu()) {
-                         throw std::invalid_argument("an ablation run has the GPU: the memory plan is made once it ends");
-                     }
                      const Json body = body_json(q);
                      const std::optional<Args> body_args =
                          body.contains("args") ? std::optional<Args>(parse_args(body["args"])) : std::nullopt;
@@ -534,10 +530,6 @@ void Launcher::register_config_routes(const std::string& api) {
                      send_json(s, fit_plan_json(id, model, args, env));
                  }));
     server_.Post(api + config_path + "/load", admin([this, with_config](const Request& q, Response& s) {
-                     if (ablation_holds_gpu()) {
-                         throw std::invalid_argument("an ablation run has the GPU (the Ablation page): stop it, or let "
-                                                     "it end, to load a model");
-                     }
                      const bool force = json_or<bool>(body_json(q), "force", false);
                      std::string key, alias;
                      with_config(q, [&](const ConfigRef& ref, const LibraryScan& scan) {
@@ -706,9 +698,6 @@ void Launcher::register_update_routes(const std::string& api) {
                      send_json(s, infernix_update_->state());
                  }));
     server_.Post(api + "/infernix/install", admin([this](const Request&, Response& s) {
-                     if (ablation_->busy()) {
-                         throw std::invalid_argument("an ablation run is in progress (the Ablation page): stop it first");
-                     }
                      infernix_update_->install();
                      event("info", "launcher", "installing the Infernix update: the launcher stops and starts again");
                      send_json(s, infernix_update_->state());
@@ -1125,62 +1114,5 @@ void Launcher::register_event_routes(const std::string& api) {
                 }));
 }
 
-void Launcher::register_ablation_routes(const std::string& api) {
-    // The Ablation page: the sidecar fitter (tools/ablate), its Python and packages, prompt sets and one run.
-    server_.Get(api + "/ablation", admin([this](const Request&, Response& s) { send_json(s, ablation_->state()); }));
-    server_.Post(api + "/ablation/python", admin([this](const Request& q, Response& s) {
-                     ablation_->choose_python(json_or<std::string>(body_json(q), "path", ""));
-                     send_json(s, ablation_->state());
-                 }));
-    server_.Post(api + "/ablation/python/detect", admin([this](const Request&, Response& s) {
-                     ablation_->detect_python();
-                     send_json(s, ablation_->state());
-                 }));
-    server_.Post(api + "/ablation/setup", admin([this](const Request&, Response& s) {
-                     ablation_->setup();
-                     event("info", "ablation", "installation of the ablation tool's packages requested from the launcher");
-                     send_json(s, ablation_->state());
-                 }));
-    server_.Post(api + R"(/ablation/prompts/([a-z0-9-]+))", admin([this](const Request& q, Response& s) {
-                     ablation_->fetch(q.matches[1].str());
-                     event("info", "ablation", "download of the prompt set " + q.matches[1].str() + " requested from the launcher");
-                     send_json(s, ablation_->state());
-                 }));
-    const auto refuse_while_attached = [this] {
-        if (const InstanceSnapshot instance = supervisor_->snapshot();
-            instance.attached && (instance.state == InstanceState::Ready || instance.state == InstanceState::Starting)) {
-            throw std::invalid_argument("the launcher is attached to " + instance.alias +
-                                        ", which keeps its GPU memory: detach it (Unload) and stop that "
-                                        "server before an ablation run");
-        }
-    };
-    server_.Post(api + "/ablation/runs", admin([this, refuse_while_attached](const Request& q, Response& s) {
-                     const Json body = body_json(q);
-                     // `resume_run_id`: continue that run exactly as it was saved (its command line, environment, prompt
-                     // set and name), whatever its configuration says now; without it the run is a fresh one.
-                     const std::string resume = json_or<std::string>(body, "resume_run_id", "");
-                     AblationRun run          = resume.empty() ? ablation_run_for(json_or<std::string>(body, "config", "")) : AblationRun{};
-                     run.preset               = json_or<std::string>(body, "preset", "");
-                     run.trials               = json_or<int>(body, "trials", 300);
-                     run.name                 = trim(json_or<std::string>(body, "name", ""));
-                     run.gate                 = json_or<bool>(body, "gate", true);
-                     refuse_while_attached();
-                     ablation_->start(run, resume);
-                     send_json(s, ablation_->state());
-                 }));
-    server_.Post(api + "/ablation/choose", admin([this, refuse_while_attached](const Request& q, Response& s) {
-                     const Json body = body_json(q);
-                     // Regrading starts an engine of its own too: it must not take the GPU from an attached server.
-                     refuse_while_attached();
-                     // `run_id`: the run the page shows (job.run_id); another (newer) run's trial of that number is refused.
-                     ablation_->choose(json_or<int>(body, "trial", -1), trim(json_or<std::string>(body, "name", "")),
-                                       json_or<std::string>(body, "run_id", ""));
-                     send_json(s, ablation_->state());
-                 }));
-    server_.Post(api + "/ablation/stop", admin([this](const Request& q, Response& s) {
-                     ablation_->stop(json_or<bool>(body_json(q), "now", false));
-                     send_json(s, ablation_->state());
-                 }));
-}
 
 } // namespace infernix::launcher

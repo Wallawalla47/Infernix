@@ -4,9 +4,14 @@
 #include "infernix/ops/lora.h"
 #include "models/qwen3_5/execution/parameters.h"
 
+#include <initializer_list>
 #include <optional>
 
 namespace infernix::models::qwen3_5::execution {
+
+// MoE projection parents without a fused term expose a BF16 boundary. Outputs follow
+// the packed B segment order, including any unadapted segments.
+void add_rounded_term(const ops::LoraAddend& term, std::initializer_list<Tensor*> outputs, cudaStream_t stream);
 
 // Bytes of one BF16 [rows, columns] arena allocation (a LoRA U).
 [[nodiscard]] std::size_t lora_u_bytes(std::int32_t rows, std::int32_t columns);

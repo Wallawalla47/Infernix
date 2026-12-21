@@ -22,9 +22,11 @@ template <class Arena>
 void routed_branch(const LayerParameters& layer, const std::uint16_t* table, const ops::MoeExpertSource* residency,
                    int n, const Tensor& shortcut, Tensor& routed, Arena& work, cudaStream_t stream,
                    PromptExperts prompt, bool prompt_mma, std::int32_t* route_log = nullptr,
-                   runtime::expert_offload::ExpertStream* ahead = nullptr, std::uint32_t index = 0) {
+                   runtime::expert_offload::ExpertStream* ahead = nullptr, std::uint32_t index = 0,
+                   const LoraLayer* adapter = nullptr) {
     constexpr bool run = std::is_same_v<Arena, WorkspaceArena>;
     auto p = *layer.latent;
+    if constexpr (run) { p.lora = adapter; }
     p.policy = prompt_mma ? ops::LinearPolicy::A16Only : kPolicy;
     const int entries = n * kTop, jobs = std::min(kExperts, entries);
     const auto arithmetic = p.lossless ? moe::WideA16::kLossless :
@@ -110,6 +112,19 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
     for (std::size_t i = 0; i < trunk.layers.size(); ++i) {
         const auto& layer = trunk.layers[i];
         auto block = work.scope();
+        // The same output-only adapter covers the mixer, shared FFN and routed branch.
+        // Both streams see the lane map after the expert-ready event. Plans size the full adapter.
+        const LoraLayer* adapter = trunk.lora.layers.empty() ? nullptr : &trunk.lora.layers[i];
+        std::optional<LoraLayer> switched;
+        if constexpr (run) {
+            if (trunk.dynamic_lora && call.stock) { adapter = nullptr; }
+            if (trunk.dynamic_lora && adapter && call.cut_switch) {
+                switched.emplace(*adapter);
+                switched->lanes = {call.cut_switch, static_cast<const int*>(call.sparse.batch.table_rows.data),
+                                   call.sparse.batch.width};
+                adapter = &*switched;
+            }
+        }
         Tensor routed;
         if (layer.latent) {
             routed = work.alloc(DType::BF16, {3072, n});
@@ -119,7 +134,7 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
                 auto* log = call.route_log ? call.route_log + bank * call.route_stride : nullptr;
                 routed_branch(layer, trunk.expert_activation, &call.residency[bank], n, shortcut, routed,
                               expert_work, experts->stream, call.prompt_experts, prompt_mma, log, call.ahead,
-                              static_cast<std::uint32_t>(bank));
+                              static_cast<std::uint32_t>(bank), adapter);
                 ++bank;
                 experts->done.record(experts->stream);
             } else {
@@ -129,6 +144,7 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
         }
         if (const auto* gdp = std::get_if<GdpOperands>(&layer.mixer)) {
             auto p = *gdp;
+            if (trunk.dynamic_lora) { p.lora = adapter; }
             p.policy = prompt_mma ? ops::LinearPolicy::A16Only : kPolicy;
             p.routes = q8_routes;
             if constexpr (run) {
@@ -153,6 +169,7 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
             }
         } else {
             auto p = std::get<SparseMqaOperands>(layer.mixer);
+            if (trunk.dynamic_lora) { p.lora = adapter; }
             p.policy = kPolicy;
             p.prompt = call.prompt;
             p.bf16_mma = prompt_mma && trunk.exact;
@@ -173,6 +190,7 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
         }
         auto branch = layer.ffn;
         if (branch) {
+            if (trunk.dynamic_lora) { branch->lora = adapter; }
             branch->policy = kPolicy;
             branch->prompt = call.prompt;
             branch->bf16_mma = prompt_mma && trunk.exact;

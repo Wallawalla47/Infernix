@@ -98,6 +98,10 @@ without `--spec` (`--spec auto` takes MTP on this model).
   two. `--lm-head-draft` gains nothing here.
 - `--reproducible` runs the bit-exact route, `--lossless` the correctly rounded one (about 5 tok/s).
 
+## Dynamic LoRA
+
+Infernix supports [Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora) for this architecture. No gate is published here for this conversion. To enable conditional ablation, [fit a gate](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/ablate-fitting.md#export-a-gate) on this exact artifact and pair it with a compatible PEFT adapter trained for this checkpoint. Use an attention-only adapter without expert weights. Until then, use the ordinary launch command.
+
 ## Speed (RTX 5090, i9-13900K, 96 GB DDR5, PCIe 5.0 x8, one request)
 
 | Measure | Result |

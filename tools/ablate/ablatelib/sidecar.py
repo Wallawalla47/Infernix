@@ -168,10 +168,19 @@ def encode(sc: Sidecar) -> bytes:
     """The safetensors bytes of a sidecar: the direction's data first, then the gate's."""
     if (sc.gate is None) != ("gate" not in sc.config):
         raise ValueError("a gate's rows go with a gate in the config, and only then")
-    metadata = {"format": FORMAT, "config": json.dumps(sc.config, separators=(",", ":"), allow_nan=False)}
     tensors = [("direction", _f32_rows("direction", sc.direction))]
     if sc.gate is not None:
         tensors.append(("gate", _f32_rows("gate", sc.gate)))
+    return _encode(FORMAT, sc.config, tensors)
+
+
+def encode_gate(config: dict, rows: np.ndarray) -> bytes:
+    """A detector with no direction or per-layer cut tables."""
+    return _encode("ablate-gate-v1", config, [("gate", _f32_rows("gate", rows))])
+
+
+def _encode(format_name: str, config: dict, tensors: list[tuple[str, np.ndarray]]) -> bytes:
+    metadata = {"format": format_name, "config": json.dumps(config, separators=(",", ":"), allow_nan=False)}
     header: dict = {"__metadata__": metadata}
     offset = 0
     for name, rows in tensors:

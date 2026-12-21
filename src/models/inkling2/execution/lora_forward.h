@@ -49,7 +49,8 @@ public:
                           cudaStream_t stream) const;
     // W_o's output (BF16 [T][H]) from its input (BF16 [T][Q]).
     void attention_output(std::uint32_t layer, std::int32_t columns, const std::uint16_t* attention, std::uint16_t* out,
-                          bool prompt, bool folded, cudaStream_t stream) const;
+                          bool prompt, bool folded, cudaStream_t stream,
+                          const std::uint8_t* enabled, const std::int32_t* slots) const;
     // The message gates' down projections of `kinds` gates from first_kind (0-2 attention's q, k, v, or 3 the mlp's):
     // gate i of the call reads gate_input + i T 2H and writes z + i T rank (rank = the gates' rank).
     void gate_down(std::uint32_t layer, std::int32_t first_kind, std::int32_t kinds, std::int32_t columns,

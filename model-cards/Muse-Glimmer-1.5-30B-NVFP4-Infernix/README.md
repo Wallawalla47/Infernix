@@ -74,6 +74,27 @@ the command names them to be clear. The Infernix launcher does the same from a w
 The [Muse Glimmer 1.5 guide](https://github.com/Wallawalla47/Infernix/blob/main/docs/muse-glimmer.md) covers the KV
 formats, images and video, LoRA adapters, reproducible output and making this file yourself from Meta's releases.
 
+## Dynamic LoRA
+
+For conditional ablation we recommend [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora). In chat, the base model runs until the [gate](https://huggingface.co/wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) predicts a refusal. Infernix then replays the prompt with the adapter before generating a reply. Raw token prompts stay on the base model.
+
+Suggested adapter: [meepen/Muse-Glimmer-1.5-30B-heretic-v2-lora](https://huggingface.co/meepen/Muse-Glimmer-1.5-30B-heretic-v2-lora).
+
+**Launcher** - Open **Dynamic LoRA**, choose the model configuration and select or download the adapter. Save the gate in a model folder, click **Rescan**, select the gate, save and reload from **Models**.
+
+**CLI or server** - Use an Infernix build listing `--dynamic-lora` in its help. Download the files in a separate directory for this model.
+
+```sh
+hf download wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix ablation/gate-v1/gate.safetensors --local-dir .
+hf download meepen/Muse-Glimmer-1.5-30B-heretic-v2-lora adapter_config.json adapter_model.safetensors --local-dir adapters/Muse-Glimmer-1.5-30B-heretic-v2-lora
+```
+
+From that directory, add these options to the ordinary Infernix command. Leave `--ablate`, `--dynamic-ablation`, `--lora`, `--loop-adapter` and `--lossless` unset.
+
+```text
+--dynamic-lora adapters/Muse-Glimmer-1.5-30B-heretic-v2-lora --ablation-gate ablation/gate-v1/gate.safetensors
+```
+
 ## Requirements
 
 - **GPU:** built and tuned on an NVIDIA RTX 5090 (Blackwell, `sm_120a`, 32 GB). Other cards have not been tested.

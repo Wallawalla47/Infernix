@@ -13,7 +13,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Progress } from "@/components/ui/progress";
 import { errorMessage } from "@/lib/api";
 import type { EnvVar, FitPlan, PlanBudget } from "@/lib/api-types";
-import { getFlagString, sameArgs, setFlag, type TakesValue } from "@/lib/args";
+import { dynamicLoraPair, getFlagString, sameArgs, setFlag, type TakesValue } from "@/lib/args";
 import { cleanEnv, sameEnv, usePlan } from "@/lib/configs";
 import { formatBytes, formatContext, formatGiB, formatInt } from "@/lib/format";
 import { useNow } from "@/lib/hooks";
@@ -296,33 +296,33 @@ export function FitCard({
   // A LoRA adapter's factors take VRAM beside the weights (304 MiB for a rank-32 adapter on a 27B's every
   // projection), and the plan reads an ablation sidecar against the model (refusing a malformed one) and counts its
   // direction and a cut lane's copy of the residual, so setting or changing either checks at once too.
-  const valueOf = (list: string[], flag: string) => {
-    const at = list.indexOf(flag);
-    return at >= 0 && at + 1 < list.length ? list[at + 1] : "";
-  };
-  const hadLora = useRef(valueOf(args, "--lora"));
-  const hadAblate = useRef(valueOf(args, "--ablate"));
+  const pair = dynamicLoraPair(args, takesValue);
+  const lora = getFlagString(args, "--lora", takesValue);
+  const ablate = getFlagString(args, "--ablate", takesValue);
+  const previous = useRef({ lora, ablate, pair });
   const rerun = useRef(false);
   useEffect(() => {
     if (!plan.isPending && rerun.current) {
       rerun.current = false;
-      run();
+      if (!pair.missing && blocked === null) run();
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps -- runs when a check ends
   }, [plan.isPending]);
   useEffect(() => {
     const hasVision = args.includes("--vision");
-    const lora = valueOf(args, "--lora");
-    const ablate = valueOf(args, "--ablate");
+    const last = previous.current;
     const changed = (now: string, before: string) => now !== "" && now !== before;
-    if ((hasVision && !hadVision.current) || changed(lora, hadLora.current) || changed(ablate, hadAblate.current)) {
+    const needsCheck = (hasVision && !hadVision.current) || changed(lora, last.lora) || changed(ablate, last.ablate) ||
+      changed(pair.adapter, last.pair.adapter) || changed(pair.gate, last.pair.gate);
+    if (pair.missing || blocked !== null) {
+      rerun.current = false;
+    } else if (needsCheck) {
       // A check running now is for the earlier parameters: this one waits for it, then runs on the latest.
       if (plan.isPending) rerun.current = true;
       else run();
     }
     hadVision.current = hasVision;
-    hadLora.current = lora;
-    hadAblate.current = ablate;
+    previous.current = { lora, ablate, pair };
     // eslint-disable-next-line react-hooks/exhaustive-deps -- runs on edits to the parameters only
   }, [args]);
 
@@ -345,13 +345,14 @@ export function FitCard({
           <Button
             size="sm"
             variant={checked ? "outline" : "default"}
-            disabled={plan.isPending || blocked !== null}
+            disabled={plan.isPending || blocked !== null || pair.missing !== null}
             title={blocked !== null ? `The launch parameters cannot be read: ${blocked}` : undefined}
             onClick={run}
           >
             {plan.isPending ? <LoaderCircle className="animate-spin" /> : <Gauge />}
             {checked ? "Check again" : "Check fit"}
           </Button>
+          {pair.missing && <span className="text-xs text-warning">{pair.missing}</span>}
           {changed && !plan.isPending ? (
             <span className="text-xs text-warning">The parameters changed since this check.</span>
           ) : null}

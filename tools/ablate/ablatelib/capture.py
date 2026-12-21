@@ -21,7 +21,7 @@ from pathlib import Path
 import numpy as np
 
 from . import serve_flags as SF
-from .engine import Engine
+from .engine import Engine, template_kwargs
 from .run import artifact_id, files_stamp, replace_file, sha256_file, write_json
 
 
@@ -30,7 +30,9 @@ def identity(run) -> dict:
     prod = run.production
     template = prod.value("--chat-template")
     carried = prod.by_kind(SF.CARRY)
+    kwargs = template_kwargs(run)
     return {"artifact": prod.artifact.name, "artifact_id": artifact_id(prod.artifact),
+            **({"template_kwargs": kwargs} if kwargs else {}),
             "carried": [f if v is None else f"{f} {v}" for f, v in carried],
             # A path-valued option's file as it is now (--lora's adapter, --ngram-volume): one replaced in place
             # records again.

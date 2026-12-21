@@ -1,6 +1,8 @@
 #include "models/mistral5/load/lora.h"
 
 #include "infernix/ops/lora.h"
+
+#include <charconv>
 #include "infernix/ops/lossless_lora.h"
 #include "models/mistral5/load/trunk.h"
 
@@ -35,7 +37,26 @@ LoraBinding bind_lora(const TextConfig& cfg, std::span<const LayerBinding> layer
     std::unordered_map<std::string, std::size_t> remaining;
     for (std::size_t i = 0; i < modules.size(); ++i) {
         const auto& m = modules[i];
-        if (!remaining.emplace(m.module, i).second || !m.rank || m.rank > ops::kLoraMaxRank) {
+        // NemoChonk's PEFT export indexes logical blocks. The consolidated weights index
+        // positions in hybrid_layer_pattern, which also counts a block's following FFN.
+        std::string name = m.module;
+        constexpr std::string_view prefix = "model.language_model.layers.";
+        if (name.starts_with(prefix)) {
+            const auto dot = name.find('.', prefix.size());
+            std::size_t index = 0;
+            if (dot == std::string::npos) { throw std::invalid_argument("invalid Nano LoRA path: " + name); }
+            const auto [end, ec] = std::from_chars(name.data() + prefix.size(), name.data() + dot, index);
+            if (ec != std::errc{} || end != name.data() + dot || index >= cfg.blocks.size()) {
+                throw std::invalid_argument("invalid Nano LoRA block: " + name);
+            }
+            const auto& block = cfg.blocks[index];
+            const std::string leaf = name.substr(dot + 1);
+            const auto base = "layers." + std::to_string(block.position) + ".";
+            if (leaf == "mixer.o_proj") { name = base + "attention.wo"; }
+            if (block.ffn == Ffn::Moe && leaf == "ffn.shared_w2") { name = base + "shared_experts.w2"; }
+            if (block.ffn == Ffn::Moe && leaf == "ffn.routed_expert_up_proj") { name = base + "routed_expert_up_proj"; }
+        }
+        if (!remaining.emplace(name, i).second || !m.rank || m.rank > ops::kLoraMaxRank) {
             throw std::invalid_argument("Mistral 5 LoRA requires unique modules of rank 1..128: " + m.module);
         }
     }

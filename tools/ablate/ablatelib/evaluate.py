@@ -104,10 +104,11 @@ def make_lm(arm: Arm, gen_log: Path):
             if not isinstance(ctx, JsonChatStr):
                 raise NotImplementedError("raw-text scoring: run lm-eval with the chat template")
             engine = arm.get("score")
-            # Inkling 2: the answer opener first, then the answer's positions (Engine.answer_opener).
+            # The answer's own positions: after Inkling 2's opener, or in a prompt that ends inside the answer (Muse Glimmer 1.5).
             out = engine.post("/v1/score", {"model": MODEL_ID, "apply_chat_template": True,
                                             "messages": json.loads(ctx.prompt), "enable_thinking": False,
-                                            "continuation": engine.answer_opener + continuation, "top_k": top_k})
+                                            "continuation": engine.answer_opener + continuation, "top_k": top_k,
+                                            **engine.score_options})
             positions = (out.get("positions") or [])[engine.answer_offset:]
             if out.get("chat_template_applied") is not True:
                 raise EngineError("/v1/score did not apply the chat template")

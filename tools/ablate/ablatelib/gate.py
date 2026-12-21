@@ -27,7 +27,9 @@ The fit (the recipe of the published Inkling 2 Mini gate; docs/ablate-fitting.md
   the mean over the layers of each layer's score in units of its class gap;
 - the thresholds: the calibration harmful prompts (the validation harmful list, else the run's held-out harmful
   prompts), bare, scored with thinking off and with it on; each form's threshold is its rank-th lowest score, 1e-6 below
-  it (relative), so at most rank - 1 calibration prompts of that form fall below.
+  it (relative), so at most rank - 1 calibration prompts of that form fall below. Muse Glimmer 1.5 always reasons, so the
+  engine compares its chats of every effort with "on" ("off" is /v1/decide's, whose prompt ends inside the answer): "on" is
+  the lower of the two forms' thresholds there.
 
 Where the gate cannot apply, a default (export, auto, choose) leaves it out and says why (progress.json's "gate"); the
 gate command (strict) refuses on models without dynamic ablation, no default
@@ -46,7 +48,7 @@ import numpy as np
 from . import datasets as DS
 from . import gatedata as GD
 from . import sidecar as SC
-from .engine import supports_gate
+from .engine import is_inkling, reads_low_effort_as_on, supports_gate
 from .run import replace_file, write_json
 
 GATE_FILE = "gate.f32.bin"
@@ -156,6 +158,14 @@ def thresholds(by_form: dict[str, list[float]], rank: int) -> dict[str, float]:
     return out
 
 
+def run_thresholds(run, by_form: dict[str, list[float]], rank: int) -> dict[str, float]:
+    """The thresholds of the run's gate: each form's own, and on Muse Glimmer 1.5 "on" for the prompts of both forms."""
+    tau = thresholds(by_form, rank)
+    if reads_low_effort_as_on(run.production.artifact):
+        tau["on"] = min(tau.values())
+    return tau
+
+
 def capture_shape(run) -> tuple[int, int]:
     index = run.dir / "capture" / "index.json"
     if not index.is_file():
@@ -254,7 +264,7 @@ def run_gate(run, *, harmful: Path | None = None, layers: list[int] | None = Non
         log(f"gate: left out: {why}")
         return {"state": "skipped", "reason": str(why)}
     by_form = {form: [score(rows, weights, h) for h in rec.load(form, GD.BARE, "calibration")] for form, _ in GD.FORMS}
-    tau = thresholds(by_form, rank)
+    tau = run_thresholds(run, by_form, rank)
     below = {form: sum(v < tau[form] for v in values) for form, values in by_form.items()}
     contexts = [c for c in GD.contexts() if c != GD.BARE]
     calibration = (f"{span(layers)}; each layer's row the harmful-minus-harmless mean of {len(sets['harmful'])} + "
@@ -263,7 +273,9 @@ def run_gate(run, *, harmful: Path | None = None, layers: list[int] | None = Non
                    "their tools, thinking off and on, with the contexts' harmless-mean offsets projected out; layers "
                    "weighted 1 / (n gap); each form's threshold the "
                    f"{rank}th-lowest score of {len(prompts)} bare harmful prompts ({name}, sha256 {prompts_digest}), 1e-6 "
-                   f"below it: {below['off']} (thinking off) and {below['on']} (on) of them below")
+                   f"below it: {below['off']} (thinking off) and {below['on']} (on) of them below"
+                   + ("; \"on\" is the lower of the two, since the model always reasons"
+                      if reads_low_effort_as_on(run.production.artifact) else ""))
     folder = run.dir / RUN_GATE
     folder.mkdir(parents=True, exist_ok=True)
     tmp = folder / (GATE_FILE + ".tmp")
@@ -285,6 +297,30 @@ def run_gate(run, *, harmful: Path | None = None, layers: list[int] | None = Non
 def _block(kept: dict) -> dict:
     """The run's gate as a sidecar's config carries it: its layers, weights, thresholds and calibration note."""
     return {k: kept["block"][k] for k in ("layers", "weights", "thresholds", "calibration")}
+
+
+def export_gate(run, path: Path) -> None:
+    """Export only existing data. Never start a scoring engine or refit on export."""
+    kept = stored(run)
+    if not kept or kept["status"].get("state") != "included":
+        raise SystemExit("the run has no fitted gate: run 'gate RUN' first")
+    identity = kept["inputs"]["recordings"]
+    # Inkling closes the prompt at its final user-message boundary. Its recordings use
+    # the scoring default, which reads the exact same position as the request gate.
+    inkling_end = "position" not in identity and is_inkling(run.production.artifact)
+    if identity.get("position") != "last_user_end" and not inkling_end:
+        raise SystemExit("dynamic LoRA needs a gate fitted at last_user_end")
+    depth, hidden = capture_shape(run)
+    block = _block(kept)
+    folder = run.dir / RUN_GATE
+    rows = np.fromfile(folder / GATE_FILE, dtype="<f4").reshape(len(block["layers"]), hidden)
+    config = {"n_layers": depth, "artifact_id": identity["capture"]["artifact_id"],
+              "position": "last_user_end", "gate": block,
+              "gate_fit": json.loads((folder / CALIBRATION_FILE).read_text(encoding="utf-8"))}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_bytes(SC.encode_gate(config, rows))
+    replace_file(tmp, path)
 
 
 def apply(run, sidecar: Path) -> None:

@@ -2,11 +2,14 @@
 #include "infernix/engine.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <future>
 #include <numeric>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -120,15 +123,102 @@ ScoreResult run(EngineOptions options) {
     return result;
 }
 
+// Windows with one long beginning: the third continues from the state
+// the second saved, and must give what it gives after another window.
+// `name`'s KV format. K4V2 has an exact recent-key window, whose ring no longer holds the beginning's last keys when a
+// later window comes, so it computes every window whole: only the results are checked, not the time.
+void run_shared(EngineOptions options, const char* name) {
+    const bool int8 = options.kv_cache == KvCacheStorage::Int8Group64, continues = options.kv_cache != KvCacheStorage::Q4KeyVq2Value;
+    options.max_context = 8192;
+    if (!int8) { options.prefill_chunk = 1024; } // the default is 128 there
+    // Lossless scoring is many times slower, so its beginnings are shorter (one of 1,024 tokens is worth keeping).
+    const int whole_beginning = options.lossless ? 2048 : 6000, short_beginning = options.lossless ? 1280 : 3000;
+    Engine engine(options);
+    check(engine.options().prefill_chunk == (int8 ? 4096U : 1024U), "scoring chunk");
+    const auto seed = engine.tokenize_text("The harbour kept its lights on while the last of the boats came in from the cold sea. ");
+    const auto window = [&](int shared, int tail, int salt) {
+        std::vector<TokenId> ids(shared + tail);
+        for (int i = 0; i < shared; ++i) { ids[i] = seed[(i + i / 97) % seed.size()]; }
+        for (int i = 0; i < tail; ++i) { ids[shared + i] = 2000 + salt * 100 + i; }
+        return ids;
+    };
+    const auto score = [&](const std::vector<TokenId>& ids) {
+        ScoreOptions query;
+        query.logits_positions = {0, 3};
+        query.prompt_hidden_states = !options.lossless; // not offered on that route
+        const auto began = std::chrono::steady_clock::now();
+        auto result = engine.score_tokens(ids, static_cast<std::uint32_t>(ids.size() - 4), query);
+        return std::pair{std::move(result), std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count()};
+    };
+    const auto same = [](const ScoreResult& a, const ScoreResult& b) {
+        return a.logits == b.logits && a.logprobs == b.logprobs && a.hidden_states == b.hidden_states;
+    };
+    const auto target = window(whole_beginning, 40, 3), other = window(0, 40, 9), shorter = window(short_beginning, 40, 5);
+    (void)score(other);
+    const auto [fresh, whole] = score(target);
+    (void)score(other);
+    const auto brief = score(shorter).first;
+    (void)score(other);
+    (void)score(window(whole_beginning, 40, 1));
+    (void)score(window(whole_beginning, 70, 2));
+    const auto [resumed, rest] = score(target);
+    check(same(resumed, fresh), "a continued window differs");
+    check(same(score(target).first, fresh), "a repeated window differs");
+    // A shorter shared beginning than the saved one, then the long one.
+    check(same(score(shorter).first, brief), "a shorter shared beginning differs");
+    check(same(score(target).first, fresh), "the longer beginning differs after it");
+    std::printf("whole window %.2f s, continued %.2f s\n", whole, rest);
+    check(!continues || rest < 0.6 * whole, "the shared beginning was computed again");
+    // Two windows waiting together: the first may keep what the second shares while it runs. Same bits as alone.
+    const auto left = window(whole_beginning, 50, 11), right = window(whole_beginning, 60, 12);
+    const auto alone = [&](const std::vector<TokenId>& ids) {
+        (void)score(other);
+        return score(ids).first;
+    };
+    const auto left_alone = alone(left), right_alone = alone(right);
+    (void)score(other);
+    const auto began = std::chrono::steady_clock::now();
+    auto running = std::async(std::launch::async, [&] { return score(other).first; }); // the two below queue behind it
+    std::vector<std::future<ScoreResult>> waiting;
+    for (const auto* ids : {&left, &right}) {
+        waiting.push_back(std::async(std::launch::async, [&score, ids] { return score(*ids).first; }));
+    }
+    (void)running.get();
+    check(same(waiting[0].get(), left_alone) && same(waiting[1].get(), right_alone), "windows that waited together differ");
+    std::printf("two waiting windows %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count());
+    std::printf("PASS shared windows, %s KV%s, fast paths %d\n", name, options.lossless ? " (lossless)" : "", options.fast_paths);
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
         const auto* path = std::getenv("INFERNIX_TEST_MISTRAL5_FULL");
         if (!path || !*path) { return 77; }
         EngineOptions options;
         options.artifact_path = path;
         options.purpose = EnginePurpose::CausalScoring;
+        if (argc == 3 && std::string_view(argv[1]) == "--shared") {
+            const std::string_view kv = argv[2];
+            if (kv == "int8") {
+                options.kv_cache = KvCacheStorage::Int8Group64;
+                run_shared(options, "int8");
+                options.fast_paths = false;
+                run_shared(options, "int8");
+            } else if (kv == "k4v2") {
+                options.kv_cache = KvCacheStorage::Q4KeyVq2Value;
+                run_shared(options, "k4v2");
+            } else if (kv == "lossless") {
+                options.kv_cache = KvCacheStorage::BFloat16;
+                options.lossless = true;
+                options.fast_paths = false;
+                run_shared(options, "bf16");
+            } else {
+                std::fputs("usage: --shared int8|k4v2|lossless\n", stderr);
+                return 2;
+            }
+            return 0;
+        }
         options.max_context = 65;
         options.prefill_chunk = 2;
         const auto a = run(options);

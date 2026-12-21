@@ -700,6 +700,23 @@ int main() {
                       "--ablate and --context-cost-presets did not each keep their own path");
     failures += check(parse({"infernix-serve", "model.ninfer"}).ablate_sidecar_path.empty(),
                       "--ablate is not off by default");
+    {
+        const auto conditional = parse({"infernix-serve", "model.ninfer", "--ablation-gate", "g.safetensors",
+                                        "--dynamic-lora", "adapter"});
+        failures += check(conditional.dynamic_lora && conditional.dynamic_ablation &&
+                              conditional.lora_path == "adapter" && conditional.ablate_sidecar_path == "g.safetensors",
+                          "a gate selects a conditional adapter in either flag order");
+        for (const auto& conflict : std::vector<std::vector<std::string>>{
+                 {"--lora", "other"}, {"--ablate", "file"}, {"--dynamic-ablation", "off"}, {"--loop-adapter", "loop"}}) {
+            std::vector<std::string> args{"infernix-serve", "model.ninfer", "--dynamic-lora", "adapter",
+                                          "--ablation-gate", "gate"};
+            args.insert(args.end(), conflict.begin(), conflict.end());
+            failures += check(!parse_error(args).empty(), "conflicting dynamic LoRA flags must fail");
+        }
+        failures += check(!parse_error({"infernix-serve", "model.ninfer", "--dynamic-lora", "a"}).empty() &&
+                              !parse_error({"infernix-serve", "model.ninfer", "--ablation-gate", "g"}).empty(),
+                          "a dynamic LoRA needs both files");
+    }
     // --dynamic-ablation: off by default; on and off parse (the Engine refuses on without --ablate), anything else is
     // refused.
     failures += check(!parse({"infernix-serve", "model.ninfer"}).dynamic_ablation &&

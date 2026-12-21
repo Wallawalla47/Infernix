@@ -5,6 +5,7 @@
 #include "product/kv_window_options.h"
 #include "product/logits_options.h"
 #include "product/loop_options.h"
+#include "product/dynamic_lora_options.h"
 #include "product/rope_yarn_options.h"
 #include "product/weights_options.h"
 
@@ -596,6 +597,8 @@ std::string usage_text(std::string_view program) {
         << "                             round's length (0..7; Qwen3.5/3.6 1..5 by adaptive-mtp where\n"
         << "                             qualified, else the model's fastest fixed length)\n"
         << "  --draft-model <path>       Qwen3.8-Flash-Next and Inkling 2 DFlash2: the drafter's companion artifact\n"
+        << "  --dynamic-lora PATH        conditional PEFT adapter (docs/lora.md)\n"
+        << "  --ablation-gate FILE       fitted gate or gated sidecar for --dynamic-lora (docs/lora.md)\n"
         << "  --lora <path>              Qwen3.5 dense, Qwen4-35B-A3B and Inkling 2: a LoRA adapter applied at runtime (PEFT\n"
         << "                             directory)\n"
         << "  --loop-adapter <path>      Qwen3.8-27B and Qwen4-35B-A3B: a Looped Qwen adapter (its directory or\n"
@@ -634,6 +637,7 @@ std::string usage_text(std::string_view program) {
 
 BenchOptions parse_args(int argc, char** argv, product::ArtifactArchitectureReader reader) {
     BenchOptions options;
+    infernix::product::DynamicLoraOptions conditional;
     bool saw_artifact = false;
     bool rows_given   = false;
     for (int i = 1; i < argc; ++i) {
@@ -845,6 +849,10 @@ BenchOptions parse_args(int argc, char** argv, product::ArtifactArchitectureRead
             product::apply_draft_tokens(options.speculative, value("--draft-tokens"));
         } else if (arg == "--draft-model") {
             options.speculative.draft_model = std::filesystem::path(std::string(value("--draft-model")));
+        } else if (arg == "--dynamic-lora" || arg == "--ablation-gate") {
+            auto& path = arg == "--dynamic-lora" ? conditional.adapter : conditional.gate;
+            path = value(arg);
+            if (path.empty()) { throw std::invalid_argument(std::string(arg) + " must not be empty"); }
         } else if (arg == "--lora") {
             options.lora_path = value("--lora");
         } else if (arg == "--loop-adapter") {
@@ -856,6 +864,7 @@ BenchOptions parse_args(int argc, char** argv, product::ArtifactArchitectureRead
         } else if (arg == "--dynamic-ablation") {
             const std::string mode = value("--dynamic-ablation");
             if (mode != "on" && mode != "off") { throw std::invalid_argument("--dynamic-ablation must be on or off"); }
+            conditional.explicit_cut_mode = true;
             options.dynamic_ablation = mode == "on";
         } else if (arg == "--spec-min-p") {
             options.speculative.draft_min_p = product::parse_draft_min_p(value("--spec-min-p"));
@@ -934,6 +943,7 @@ BenchOptions parse_args(int argc, char** argv, product::ArtifactArchitectureRead
     }
     product::settle_spec_auto(options.speculative);
     product::validate_speculative_cli_options(options.speculative);
+    conditional.resolve(options);
     return options;
 }
 
@@ -1272,6 +1282,7 @@ std::string format_table(const BenchEnvironment& env, const std::vector<TestResu
         << " expert_state=" << env.expert_state
         << " lora=" << (env.lora_path.empty() ? "none" : env.lora_path)
         << " ablate=" << (env.ablate_sidecar_path.empty() ? "none" : env.ablate_sidecar_path)
+        << " dynamic_lora=" << (env.dynamic_lora ? "on" : "off")
         << " dynamic_ablation=" << (env.dynamic_ablation ? "on" : "off")
         << " prefill_groups=" << (env.prefill_groups ? "on" : "off")
         << " ngram_volume=" << (env.ngram_volume_path.empty() ? "default" : env.ngram_volume_path)
@@ -1487,6 +1498,7 @@ std::string format_json(const BenchEnvironment& env, const std::vector<std::stri
         << "    \"expert_state\": \"" << json_escape(env.expert_state) << "\",\n"
         << "    \"lora\": \"" << json_escape(env.lora_path) << "\",\n"
         << "    \"ablate\": \"" << json_escape(env.ablate_sidecar_path) << "\",\n"
+        << "    \"dynamic_lora\": " << (env.dynamic_lora ? "true" : "false") << ",\n"
         << "    \"dynamic_ablation\": " << (env.dynamic_ablation ? "true" : "false") << ",\n"
         << "    \"prefill_groups\": " << (env.prefill_groups ? "true" : "false") << ",\n"
         << "    \"ngram_volume\": \"" << json_escape(env.ngram_volume_path) << "\",\n"

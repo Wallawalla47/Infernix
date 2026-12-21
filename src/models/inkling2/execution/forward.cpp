@@ -887,10 +887,15 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
     wo.x[0]    = b_.attention;
     add_segment(wo, a.output, 0, b_.o);
     if (a8) { wo.x8[0] = b_.x8; } // encoded here
-    const bool lora_wo = lora_ && lora_->fold_output(layer, wo);
+    const bool conditional = p_.model.options().dynamic_lora;
+    const bool apply = lora_ && (!conditional || cut_call_);
+    const bool lora_wo = apply && lora_->fold_output(layer, wo);
     project_fused(prompt_, wo, stream);
     mark("w_o");
-    if (lora_) { lora_->attention_output(layer, T, b_.attention, b_.o, prompt_, lora_wo, stream); }
+    if (apply) {
+        lora_->attention_output(layer, T, b_.attention, b_.o, prompt_, lora_wo, stream,
+                                conditional ? gate_mask_ : nullptr, conditional ? b_.lane : nullptr);
+    }
     // The experts' x: a checkpoint-activation prompt call's rows, or the BF16 x alone (A16 in every decode and verify
     // call; A8 and A4R3 prompt calls, whose term rows the experts make from it). A4R3's MXFP8 layers run A16's W8A16.
     const bool nvfp4                       = op.format == moe::ExpertFormat::Nvfp4FourOverSix;

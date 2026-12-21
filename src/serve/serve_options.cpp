@@ -5,6 +5,7 @@
 #include "product/logits_options.h"
 #include "product/weights_options.h"
 #include "product/loop_options.h"
+#include "product/dynamic_lora_options.h"
 #include "product/speculative_options.h"
 
 #include <algorithm>
@@ -44,6 +45,8 @@ constexpr std::array kServeOptionArities{
     ServeOptionArity{"--expert-state"},
     ServeOptionArity{"--chat-template"},
     ServeOptionArity{"--lora"},
+    ServeOptionArity{"--dynamic-lora"},
+    ServeOptionArity{"--ablation-gate"},
     ServeOptionArity{"--loop-adapter"},
     ServeOptionArity{"--loop-passes"},
     ServeOptionArity{"--loop-cd-omega"},
@@ -528,6 +531,8 @@ std::string serve_usage_text(const char* argv0) {
            "                             later passes that state; decode and verification run\n"
            "                             every pass. Faster prompts; changes the output.\n"
            "                             Qwen4-35B-A3B only\n"
+           "  --dynamic-lora PATH        conditional PEFT adapter (docs/lora.md)\n"
+           "  --ablation-gate FILE       fitted gate or gated sidecar for --dynamic-lora (docs/lora.md)\n"
            "  --lora PATH                apply a LoRA adapter at runtime: a Hugging Face PEFT\n"
            "                             adapter directory (or its adapter_model.safetensors,\n"
            "                             adapter_config.json beside it). Every attention and\n"
@@ -1026,6 +1031,7 @@ bool is_loopback_host(std::string_view host) noexcept {
 
 ServeOptions parse_serve_options(int argc, char** argv, product::ArtifactArchitectureReader reader) {
     ServeOptions options;
+    infernix::product::DynamicLoraOptions conditional;
     options.startup_argv.reserve(static_cast<std::size_t>(argc));
     bool redact_next = false;
     for (int i = 0; i < argc; ++i) {
@@ -1072,6 +1078,12 @@ ServeOptions parse_serve_options(int argc, char** argv, product::ArtifactArchite
         };
         if (find_option(arg) == nullptr) { throw std::invalid_argument("unknown argument: " + arg); }
         // Options parsed outside the chain below: MSVC refuses an if/else-if chain nested more than 128 deep (C1061).
+        if (arg == "--dynamic-lora" || arg == "--ablation-gate") {
+            auto& path = arg == "--dynamic-lora" ? conditional.adapter : conditional.gate;
+            path = require_value(arg.c_str());
+            if (path.empty()) { throw std::invalid_argument(arg + " must not be empty"); }
+            continue;
+        }
         if (arg == "--weights") {
             options.weights = product::parse_mistral5_weights(require_value("--weights"));
             continue;
@@ -1248,6 +1260,7 @@ ServeOptions parse_serve_options(int argc, char** argv, product::ArtifactArchite
         } else if (arg == "--dynamic-ablation") {
             const std::string mode = require_value("--dynamic-ablation");
             if (mode != "on" && mode != "off") { throw std::invalid_argument("--dynamic-ablation must be on or off"); }
+            conditional.explicit_cut_mode = true;
             options.dynamic_ablation = mode == "on";
         } else if (arg == "--log-stats-interval-ms") {
             options.log_stats_interval_ms = static_cast<std::uint32_t>(parse_nonnegative_int(
@@ -1893,6 +1906,7 @@ ServeOptions parse_serve_options(int argc, char** argv, product::ArtifactArchite
             }
         }
     }
+    conditional.resolve(options);
     return options;
 }
 

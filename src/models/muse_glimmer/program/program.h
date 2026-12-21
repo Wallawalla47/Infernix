@@ -59,6 +59,7 @@ struct ProgramSpec {
     KvCacheStorage kv        = KvCacheStorage::BFloat16; // the global layers' (--kv-dtype): BF16 or INT8-G64
     std::uint32_t lora       = 0;     // --lora: the adapter's rank, whose terms need more workspace; 0: none
     bool bf16_logits         = false; // --logits-dtype bf16
+    bool dynamic_lora        = false;
     bool gated               = false; // --dynamic-ablation: the trunk's cut applies to the lanes the gate chose
     // Trees in rounds of one lane: the most columns of one of the drafter's lattice and of one of several copies, each with the
     // anchor (0: none), and their most paths.
@@ -217,6 +218,10 @@ private:
             DecodeGraphExecutable executable;
         };
         std::array<Part, 2> parts;
+        std::unique_ptr<CallGraph> stock;
+        void launch(cudaStream_t stream, bool plain) {
+            (plain && stock ? *stock : *this).launch(stream);
+        }
         void launch(cudaStream_t stream) {
             for (Part& part : parts) { part.executable.launch(stream); }
         }
@@ -277,7 +282,8 @@ private:
     void split_call(std::span<const SequenceHandle> rows, const SplitRound& split, std::span<const std::uint32_t> extents);
     // Layers [begin, end) of the call.
     void enqueue_decode(std::uint32_t batch, std::uint32_t width, bool replayed, bool tree = false, std::uint32_t begin = 0,
-                        std::uint32_t end = kTargetLayers);
+                        std::uint32_t end = kTargetLayers, bool stock = false);
+    bool stock_batch(std::span<const SequenceHandle> rows);
     [[nodiscard]] CallGraph* graph(std::uint32_t batch, std::uint32_t width) noexcept;
     void stage_startup_call(std::uint32_t batch, std::uint32_t width, bool tree = false);
     void measure_rounds(); // the policy's first costs

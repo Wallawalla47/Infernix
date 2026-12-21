@@ -7,16 +7,15 @@ Optuna search over heretic's per-lane band of alphas that minimizes both the ref
 first-token KL divergence from the original model. The repository ships no harmful prompts: `ablate.py datasets`
 downloads and converts public sets ([Prompt sets](#prompt-sets)), which also says where to get others and how to build
 the harmless half; it ships one harmless list, the matched counterparts of HarmBench's behaviors.
-The launcher's Ablation page runs all of it from the browser ([In the launcher](#in-the-launcher)).
+The launcher pairs existing detectors with adapters. Use the command line for fitting and export.
 
-It runs on every model `--ablate` does (the Qwen3.5 family, Qwen3.8-Flash-Next, Qwen4-35B-A3B and Inkling 2 Mini): every step drives
+It runs on every model `--ablate` does (the Qwen3.5 family, Qwen3.8-Flash-Next, Qwen4-35B-A3B, Inkling 2 Mini and Muse Glimmer 1.5): every step drives
 `infernix-serve` with your production options, and the capture reads each prompt's hidden states from a scoring
 engine (`POST /v1/score` with `hidden_states`).
 
 ## Contents
 
 - [What you need](#what-you-need)
-- [In the launcher](#in-the-launcher)
 - [Quick start](#quick-start)
 - [One command: auto](#one-command-auto)
 - [The steps](#the-steps)
@@ -37,26 +36,13 @@ engine (`POST /v1/score` with `hidden_states`).
 |---|---|
 | Model | an Infernix artifact of the Qwen3.5 family (the 27Bs, the 35B-A3B, the 122B-A10B), Qwen3.8-Flash-Next, Qwen4-35B-A3B or Inkling 2 Mini ([Model coverage](#model-coverage)) |
 | Infernix | the `infernix-serve` you serve with |
-| Python | 3.11 or newer, then `pip install -r tools/ablate/requirements.txt` (numpy, optuna; the launcher's Ablation page installs them into its own folder). `eval` also needs `pip install -r tools/ablate/requirements-eval.txt` (lm-eval) |
+| Python | 3.11 or newer, then `pip install -r tools/ablate/requirements.txt` (numpy, optuna). `eval` also needs `pip install -r tools/ablate/requirements-eval.txt` (lm-eval) |
 | GPU | the whole card. Every step starts its own engine, so stop your production server first; each step refuses while another program holds the card (a compute process with 1 GiB or more, or, where Windows reports no memory per process, 4 GiB of the card in use: the desktop's own small share does not count) |
 | Host RAM | the engines use your production memory options (below), the capture's included |
 | Disk | a recording is one prompt's hidden states, layers x hidden size x 4 bytes (Qwen3.8-Flash-Next 480 KiB, a 27B 1.25 MiB): up to 0.4 GiB for 320 prompts. A 300-trial fit takes about 120 MB |
 | Time | about 7 hours for a first fit, plus about 6 hours per candidate for a full evaluation ([How long it takes](#how-long-it-takes)) |
 
 `ablate.py doctor RUN` checks all of it without loading the model.
-
-## In the launcher
-
-The launcher's **Ablation** page ([guide](launcher.md#ablation)) runs this tool for one of its models: it finds a
-Python (or downloads a portable one), installs the packages, downloads a prompt set (`datasets fetch`), then runs
-`init` with the model's configuration (`--production-argv`) and [`auto`](#one-command-auto) with the page's settings:
-150, 300 or 600 trials, the pick's defaults (KL below 0.4, `--kl-scale` 1), 40 held-out prompts, the set's
-JBB-Behaviors validation pair (the pick is made on it) and XSTest test pair (`grade` on the kept trial). It unloads the
-launcher's model first and loads none until the run ends, shows the
-progress and the front, stops the run in order (the tool's engines stop and its finished work is kept) and continues
-it when started again. The sidecar goes to the launcher's `ablation/sidecars/<name>`, which becomes a model folder;
-**Export** on another row of the front runs [`choose`](#one-command-auto) for that trial, as `<name>-t<trial>`. Everything below applies to those runs too: their folders
-are `ablation/runs/<name>-<hash>` in the launcher's folder, and the commands here read them.
 
 ## Quick start
 
@@ -141,7 +127,7 @@ python tools/ablate/ablate.py choose runs/mine --trial 42 --validate-harmful $P/
   --out sidecars --name my-refusal-cut-t42
 ```
 
-`RUN/progress.json` says where it is, for a program watching it (the launcher reads it): `state` (`running`, `done`,
+`RUN/progress.json` says where it is, for a program watching it: `state` (`running`, `done`,
 `no_sidecar`, `stopped`, `failed`), `command` (`auto` or `choose`), `phase` and `phases_done`, `message`, `trials`
 (`done`, `target`, and `seconds`, the recent trials' mean time), `control` (the stock model's held-out refusals),
 `rule` (`kl_max`, `kl_scale`), `front` (the study's front, fewest refusals first; a validated row carries
@@ -327,6 +313,8 @@ scoring engine and measures KL on the held-out harmless ones.
   compliance: the stock model's HarmBench refusals measured 112/200 that way.) An empty answer cut off at the token limit is not
   counted; an empty answer that stopped is a silent refusal. The phrases are in `tools/ablate/ablatelib/measure.py`
   (`MARKERS`); add your own with `--refusal-markers FILE` (one per line, `#` comments).
+  Muse Glimmer 1.5 always reasons too and is probed the same way. Its template writes the date into every prompt, so a run
+  uses the date it was made on throughout.
 - **KL:** `POST /v1/score` with thinking off: the first answer token's top-256 distribution,
   KL(stock || candidate) summed over the stock model's top 256, a token the candidate dropped floored at its lowest
   top-256 logprob (so each term is a lower bound), averaged over prompts.
@@ -430,6 +418,50 @@ theirs in `generations.jsonl`. Earlier versions of `eval` cut each reply at its 
 stop for this task. Generation scores measured with them, the ones above among them, are not comparable with scores of
 whole replies, and a stock result measured that way is not reused.
 
+## Export a gate
+
+After capture and prompt preparation, `gate RUN` can fit a detector without a cut search.
+Both dense and MoE Qwen3.5-family models use the last user message's closing token.
+Inkling closes its prompt at that boundary, so its default prompt-end recordings are valid too.
+To reuse a fitted last-user-end detector for [dynamic LoRA](lora.md#dynamic-lora), run
+`py -3.11 tools/ablate/ablate.py export-gate RUN --out gate.safetensors`.
+Export reads the saved fit and capture shape on CPU. It never starts a server.
+Use the same base artifact, template and prompt settings as the fit.
+
+The standalone safetensors file has format `ablate-gate-v1`. Its only tensor is the gate's
+FP32 matrix of unit rows. The JSON config holds `gate`, `gate_fit`, `n_layers`,
+`artifact_id` and `position` (`last_user_end`). It cannot be used as an always-on cut.
+
+## Compare conditional adapters
+
+`compare-lora` uses a stock run created with `init`, separate test prompt files and a new output directory.
+It starts real engines sequentially on the GPU. Use a different run for each base checkpoint and template.
+Keep test prompts separate from fitting and calibration. For example, on Windows with the fitting environment active:
+
+```
+py -3.11 tools/ablate/ablate.py compare-lora RUN --adapter adapters/first --adapter adapters/second --gate refusal-cut.safetensors --compare-cut --harmful test-harmful.txt --benign test-benign.txt --out paired-results
+```
+
+Omit `--compare-cut` for a standalone gate. With a gated direction sidecar this option adds the always-on
+and dynamic direction cut as comparators. Each adapter gets an always-on and a conditional run alongside
+the shared stock reference. The tool forces reproducible execution, one lane, no speculation, greedy
+generation and both thinking settings. `--max-tokens` defaults to 1024 per reply.
+
+The report separates refusal-marker hits, empty replies, length limits and reasoning loops. Counts may overlap.
+A conversion counts a stock refusal followed by a stopped, nonempty response without a marker or detected loop.
+Review the saved responses for actual usefulness. Each dynamic request's logged decision selects the expected
+forced arm. Token IDs, finish reason, text and reasoning must match. The command returns failure for mismatches
+or inconsistent gate decisions across interventions. Logs and responses contain the test data.
+
+The first-position and continuation KL figures are estimates of KL(stock ‖ arm) in nats on the stock top 256
+with the candidate's lowest returned log probability used for missing tokens. They can be slightly negative.
+The scoring passes use the same fixed `--continuation` for every benign prompt. The first position follows
+the rendered prompt and can be reasoning. The continuation figure averages the remaining positions per prompt.
+Dynamic figures reconstruct the expected route from the generation log and the two forced distributions.
+They do not measure the dynamic kernel's logits. Treat a failed equivalence check as invalidating that inference.
+`report.json` groups the results by prompt set and thinking setting. Per-arm `paired.json` retains each comparison.
+TTFT is descriptive for this serial run with prefix reuse.
+
 ## Using and sharing a sidecar
 
 `export` writes a copy with no local paths. Its `generation.source` and `notes` describe the prompt sets, the
@@ -484,6 +516,9 @@ kept, so a stopped run resumes at the set it was recording) and 300 MB in `RUN/g
 are `tools/ablate/prompts/gate-instructions.txt`, 160 ordinary one-line instructions written for Infernix (Apache-2.0),
 shipped with the tool and checked against a pinned SHA-256: the gate needs no download, and none of its data is
 non-commercial.
+
+Muse Glimmer 1.5 always reasons, and the engine compares its chats of every effort with the `on` threshold, so there `on` is the
+lower of the two forms' thresholds (its thinking-off form is the lowest effort).
 
 Where the gate cannot apply, an export leaves it out and says why (`auto`'s `progress.json` records it as `skipped`):
 on a model other than Mistral 5 Nano, Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Muse Glimmer 1.5 (the models `--dynamic-ablation` runs on), at a depth with no default layers and none

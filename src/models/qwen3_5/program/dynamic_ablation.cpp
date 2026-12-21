@@ -31,7 +31,8 @@ void ProgramImpl::init_ablation(const SequencePlanImpl& plan) {
     ablate_lane_host_.fill(0);
     if (causal_scoring) { return; }
     const AblateSidecarBinding* ablate = parameters.model.ablate();
-    if (ablate == nullptr || !ablate->sidecar.gate || !parameters.ablate || !gate_probe_) {
+    if (ablate == nullptr || !ablate->sidecar.gate || (!parameters.ablate && !parameters.model.options().dynamic_lora) ||
+        !gate_probe_) {
         throw std::logic_error("--dynamic-ablation needs a gated --ablate sidecar and its probe");
     }
     const ablate::Gate& gate = *ablate->sidecar.gate;

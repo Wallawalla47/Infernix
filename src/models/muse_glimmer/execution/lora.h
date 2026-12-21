@@ -73,7 +73,8 @@ public:
     LoraTerms& operator=(const LoraTerms&) = delete;
 
     // y [site rows, T] BF16 += the site's terms of x [site input, T] BF16; nothing where the adapter has none there.
-    void add(std::uint32_t layer, LoraSite site, const Tensor& x, Tensor& y, cudaStream_t stream) const;
+    void add(std::uint32_t layer, LoraSite site, const Tensor& x, Tensor& y, cudaStream_t stream,
+             ops::LoraLaneMask lanes = {}) const;
     [[nodiscard]] std::size_t allocated_bytes() const noexcept { return memory_.bytes; }
 
 private:

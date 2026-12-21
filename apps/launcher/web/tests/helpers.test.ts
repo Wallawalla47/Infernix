@@ -1,13 +1,14 @@
 // The UI's pure helpers whose rules the launcher's server shares or whose output users read: elapsed-time
 // formatting (U-3), the wildcard rule of the model routes (U-6, the server's routing.cpp wildcard_match), what
 // counts as a model repository (U-7) and a path box's text (U-8). Run by `npm test` (scripts/test.mjs).
+import { choicesFor, detectorFor, presets } from "@/lib/dynamic-lora";
 import { canonRoutes, findRoute, matchesPattern, sameRoutes } from "@/lib/admin";
 import type { CatalogEntry, Library } from "@/lib/api-types";
 import { envNamesCaseless, envRowProblem, idleMinutes, rebaseDraft, sameEnv } from "@/lib/configs";
 import { formatSeconds } from "@/lib/format";
 import { routeOfHref } from "@/lib/leave-guard";
 import { adapterFolderName, hasDrafterFor, hasNgramVolumeFor, preselectsDrafter } from "@/lib/library";
-import { cleanPath, parseRepo, pathCrumbs, trialSidecarName } from "@/lib/utils";
+import { cleanPath, parseRepo, pathCrumbs } from "@/lib/utils";
 
 export function run(): string[] {
   const failures: string[] = [];
@@ -143,13 +144,14 @@ export function run(): string[] {
   // RX-641: an adapter downloaded from owner/name sits in owner--name.
   check(adapterFolderName("harness-hub/qwen-agent") === "harness-hub--qwen-agent", "adapterFolderName");
 
-  // DR-123/RX-802: the trial names of a run named at the 64-character limit differ.
-  {
-    const long = "a".repeat(64);
-    const names = [1, 2, 12].map((trial) => trialSidecarName(long, trial));
-    check(new Set(names).size === 3 && names.every((name) => name.length <= 64), `trial names of a 64-character run: ${names.join()}`);
-    check(trialSidecarName("my run", 3) === "my-run-t3", "an ordinary run name keeps its form");
-  }
+  // A suggested detector and recommendation belong to a single base, with no cross-family fallback.
+  check(presets["qwen3.8-27b"]?.choices[0].repo.startsWith("PhalaCloud/") === true, "Qwen 27B recommendation");
+  check(detectorFor("b2fd56c1660d4e8d80f8a7f241e2023f")?.url.endsWith("/Mistral-5-Nano-95B-A7B-Infernix/resolve/main/ablation/gate-v1/gate.safetensors"), "Nano has a calibrated gate");
+  check(detectorFor("b26eb376b19248f681f7e7c8fef7d26a")?.shared, "QAD transfer is marked as shared");
+  check(choicesFor("qwen4-35b-a3b", "72a2ef967fdd4b38949b9355a78418b9")[0].rank === 2 &&
+    choicesFor("qwen4-35b-a3b", "another-conversion")[0].rank === 50, "Dense8 preference does not change other conversions");
+  check(!detectorFor("1f92771e2edb417e875750ecf0dfad1f"), "no detector suggested for the uncensored model");
+  check(presets["qwen3.8-flash-next"]?.choices.length === 0, "Flash does not offer a routed expert adapter");
 
   // RX-625 / RX-626: a companion counts as present only when the launcher finds it compatible with the installed
   // model (or, while the model is not installed, when it is the entry's own file).

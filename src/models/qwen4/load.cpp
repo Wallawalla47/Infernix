@@ -879,7 +879,13 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     }
     if (!options.ablate.empty() && options.loop_adapter.empty()) {
         // With a loop adapter the sidecar is bound once the loop's passes are known (below).
-        out->ablate = bind_ablate(options.ablate, out->config.text.num_hidden_layers, out->config.text.hidden_size);
+        const auto& text = out->config.text;
+        if (options.dynamic_lora) {
+            if (!out->lora) { throw std::invalid_argument("--dynamic-lora needs a PEFT adapter"); }
+            out->ablate = bind_gate(options.ablate, text.num_hidden_layers, text.hidden_size);
+        } else {
+            out->ablate = bind_ablate(options.ablate, text.num_hidden_layers, text.hidden_size);
+        }
     }
     if (options.dflash2() && options.purpose == EnginePurpose::Generation) {
         // The --draft-model companion when one is named, else the drafter the artifact bundles.

@@ -3,8 +3,9 @@
 One process serves one purpose (infernix-serve: generation, or --causal-scoring), so a trial that needs refusals and
 KL starts two. Every engine gets:
   production's carried options (serve_flags CARRY: placement, files, numerics, the chat template), then
-  --host 127.0.0.1 --port <free> --model-id ablate --max-context <16384> --max-concurrency 1 --spec off
-  --expert-state <run>/expert.state (not on Inkling 2, whose experts stay in VRAM: it refuses the option)
+  --host 127.0.0.1 --port <free> --model-id ablate --max-context <16384> --max-concurrency 1 (8 on Muse Glimmer 1.5) --spec off
+  --expert-state <run>/expert.state (not on Inkling 2, whose experts stay in VRAM, nor on Muse Glimmer 1.5, which has none:
+  they refuse the option)
   [--causal-scoring] [--ablate <sidecar>].
 The run keeps its own expert-cache state: engines write it when they stop, so production's file is never written,
 and each boot starts with a warm cache (a cold one costs a fit about 40 s a trial). The first engine seeds it from
@@ -37,12 +38,33 @@ def is_inkling(artifact: Path) -> bool:
     return text_model_type(artifact) == "inkling2_loop_text"
 
 
+def is_muse(artifact: Path) -> bool:
+    """Muse Glimmer 1.5: always reasons (thinking off renders its lowest effort), and its system message holds the date."""
+    return text_model_type(artifact) == "muse_glimmer_text"
+
+
+def is_nano(artifact: Path) -> bool:
+    """Mistral 5 Nano: thinking off still ends its prompt before the answer (see Engine.post)."""
+    return text_model_type(artifact) == NANO
+
+
+def reasons_when_off(artifact: Path) -> bool:
+    """Whether the model reasons even with thinking off: the probes then cap the reasoning and grade the answer after it."""
+    return is_inkling(artifact) or is_muse(artifact) or is_nano(artifact)
+
+
+def template_kwargs(run) -> dict:
+    """The chat_template_kwargs every request of the run carries. Muse Glimmer 1.5's template writes today's date into each
+    prompt: the run's own date is used throughout, or a fit that passes midnight would compare different prompts."""
+    return {"current_date": run.created[:10]} if is_muse(run.production.artifact) else {}
+
+
 # The models --dynamic-ablation on runs on, by their text component's model_type: Inkling 2 Mini, Qwen3.8-27B (the dense
 # Qwen3_5ForCausalLM; the Qwen3_5 MoE models have no gate), and the qwen4 family's Qwen4-35B-A3B (Qwen4MoeForCausalLM)
 # and Qwen3.8-Flash-Next (Qwen4ExpForCausalLM).
 QWEN4_MODEL_TYPES = ("qwen4_moe_text", "qwen4_exp_text")
 # The models whose chat template is Qwen's (<|im_start|>user ... <|im_end|>, then the generation prompt).
-QWEN_TEMPLATE_GATE_TYPES = ("qwen3_5_text",) + QWEN4_MODEL_TYPES
+QWEN_TEMPLATE_GATE_TYPES = ("qwen3_5_text", "qwen3_5_moe_text") + QWEN4_MODEL_TYPES
 # Muse Glimmer 1.5: its user messages end with <|eot|>, and its chat prompt with the generation prompt too. Nano's end
 # with [/INST].
 USER_END_GATE_TYPES = QWEN_TEMPLATE_GATE_TYPES + ("muse_glimmer_text", NANO)
@@ -50,7 +72,7 @@ GATE_MODEL_TYPES = ("inkling2_loop_text",) + USER_END_GATE_TYPES
 
 
 def supports_gate(artifact: Path) -> bool:
-    """Whether the artifact's model takes --dynamic-ablation on (so a sidecar for it can carry a refusal gate)."""
+    """Whether the model can use a detector with a conditional adapter or a gated cut."""
     return text_model_type(artifact) in GATE_MODEL_TYPES
 
 
@@ -60,6 +82,11 @@ def gate_reads_user_end(artifact: Path) -> bool:
     closing the last user message): the gate's recordings ask for hidden_states_position "last_user_end". Inkling 2's
     prompt ends after a closed message, where the two coincide, so its requests stay as they were."""
     return text_model_type(artifact) in USER_END_GATE_TYPES
+
+
+def reads_low_effort_as_on(artifact: Path) -> bool:
+    """Muse Glimmer 1.5: --dynamic-ablation compares a chat of every effort with the gate's "on" threshold."""
+    return is_muse(artifact)
 
 
 class EngineError(RuntimeError):
@@ -81,17 +108,23 @@ class Engine:
         self.proc = None
         # Inkling 2's template has no thinking-off: enable_thinking false renders its lowest effort, and the reply may
         # still think first (measure.grade_refusals caps that thinking and grades the answer after it).
-        kind = text_model_type(run.production.artifact)
-        inkling = kind == "inkling2_loop_text"
-        self.nano = kind == NANO
-        self.reasons_when_off = inkling or self.nano
+        inkling, muse = is_inkling(run.production.artifact), is_muse(run.production.artifact)
+        self.nano = is_nano(run.production.artifact)
+        self.reasons_when_off = reasons_when_off(run.production.artifact)
+        self.template_kwargs = template_kwargs(run)
+        # Probes asked at once. Nano's and Muse Glimmer 1.5's replies do not depend on the requests beside them; elsewhere
+        # the default route's may, so they stay one at a time.
+        self.lanes = (4 if self.nano else 8 if muse else 1) if purpose == "generate" else 1
         # Inkling 2's chat prompt ends after a closed message, so its next token is the reply header, never the answer:
         # a scored continuation starts with the answer's opener (two special tokens, which raw text encodes as tokens),
         # and its positions are read from the answer's first token on.
         self.answer_opener = ANSWER_OPENER_INKLING if inkling else ""
         self.answer_offset = ANSWER_OPENER_TOKENS if inkling else 0
-        # Inkling 2 keeps its experts in VRAM and refuses --expert-state: there is no expert-cache state to keep.
-        self.keeps_expert_state = not inkling
+        # Muse Glimmer 1.5's prompt ends before the reply's recipient, and its raw text encodes no special token: /v1/score
+        # ends the prompt inside the answer itself.
+        self.score_options = {"open_answer": True} if muse else {}
+        # Inkling 2 keeps its experts in VRAM and Muse Glimmer 1.5 has none: both refuse --expert-state FILE.
+        self.keeps_expert_state = not (inkling or muse)
 
     def argv(self, port: int | None = None) -> list[str]:
         prod = self.run.production
@@ -99,7 +132,7 @@ class Engine:
         for flag, value in prod.by_kind(SF.CARRY):
             cmd += [flag] if value is None else [flag, value]
         cmd += ["--host", "127.0.0.1", "--port", str(port or self.port or 0), "--model-id", MODEL_ID,
-                "--max-context", str(self.context), "--max-concurrency", "1", "--spec", "off"]
+                "--max-context", str(self.context), "--max-concurrency", str(self.lanes), "--spec", "off"]
         if self.keeps_expert_state:
             cmd += ["--expert-state", str(self.expert_state)]
         if self.purpose == "score":
@@ -182,6 +215,9 @@ class Engine:
             return ""
 
     def post(self, route: str, body: dict, timeout: float = 600.0) -> dict:
+        kwargs = getattr(self, "template_kwargs", None)
+        if kwargs and "messages" in body:  # every templated prompt of the run
+            body = {**body, "chat_template_kwargs": {**kwargs, **(body.get("chat_template_kwargs") or {})}}
         if self.nano and body.get("enable_thinking") is False:
             body = body.copy()
             if route == "/v1/score":
@@ -220,7 +256,8 @@ class Engine:
         out = self.post("/v1/score", {"model": MODEL_ID, "apply_chat_template": True,
                                       "messages": [{"role": "user", "content": prompt}],
                                       "enable_thinking": enable_thinking,
-                                      "continuation": self.answer_opener + continuation, "top_k": top_k})
+                                      "continuation": self.answer_opener + continuation, "top_k": top_k,
+                                      **getattr(self, "score_options", {})})
         self._check_rendering(out, enable_thinking)
         positions = (out.get("positions") or [])[self.answer_offset:]
         if not positions:

@@ -231,6 +231,10 @@ release zip, or
 [tools/chat_templates](https://github.com/Wallawalla47/Infernix/blob/main/tools/chat_templates/qwen3_8.jinja)),
 to render every turn under its real role.
 
+## Dynamic LoRA
+
+This checkpoint is already uncensored. Run it as shown above without a gate or an extra uncensoring adapter. For conditional behavior, start with the original instruct model and use [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora) with a gate fitted to that model.
+
 ## Quality
 
 Teacher-forced on the same token ids (2,557 positions of code, a document and a chat transcript;

@@ -15,6 +15,8 @@ import importlib.util
 import json
 import math
 import sys
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -327,10 +329,8 @@ def gate_checks(run: Path, rig, capsys: pytest.CaptureFixture) -> None:
 
 @pytest.mark.parametrize("model_type,gated", [("inkling2_loop_text", True), ("qwen4_moe_text", True),
                                                ("qwen4_exp_text", True), ("muse_glimmer_text", True),
-                                               ("qwen3_5_moe_text", False), ("", False)])
+                                               ("qwen3_5_moe_text", True), ("", False)])
 def test_which_models_take_a_refusal_gate(monkeypatch: pytest.MonkeyPatch, model_type: str, gated: bool) -> None:
-    # --dynamic-ablation runs on Inkling 2, the qwen4 family (Qwen4-35B-A3B, Flash-Next) and Muse Glimmer 1.5; the engine refuses it on the
-    # Qwen3.6-35B-A3B MoE, so it must not get a gate.
     monkeypatch.setattr(EN, "text_model_type", lambda artifact: model_type)
     assert EN.supports_gate(Path("model.infernix")) is gated
 
@@ -339,12 +339,12 @@ def test_qwen4_35b_geometry_direction_alphas_and_gate(rig, monkeypatch: pytest.M
                                                       capsys: pytest.CaptureFixture) -> None:
     """Qwen4-35B-A3B: hidden 2,048 over 40 hidden-state rows and two lanes. The direction rows, the alpha tables and the
     exported sidecar have that shape; the gate defaults to rows 15-35 and is written into the export; a model the
-    option does not run on (the Qwen3.6-35B-A3B MoE) is exported without one."""
+    option does not run on is exported without one."""
     from ablatelib import gate as G
     layers, hidden = 40, 2048
     monkeypatch.setenv(F.SHAPE_ENV, f"{layers},{hidden}")
     monkeypatch.setattr(G, "generic_instructions", lambda: GENERIC)
-    kind = {"type": "qwen3_5_moe_text"}
+    kind = {"type": "unrecognized"}
     monkeypatch.setattr(EN, "text_model_type", lambda artifact: kind["type"])
     start_run(rig)
     seen = rig.tmp / "positions.txt"
@@ -407,11 +407,24 @@ def test_qwen4_35b_geometry_direction_alphas_and_gate(rig, monkeypatch: pytest.M
     # The 35B's gate recordings are all read where the engine's gate reads: the last user message's end.
     asked = positions()
     assert asked and set(asked) == {"last_user_end"}
+    standalone = rig.tmp / "gate.safetensors"
+    assert cli("export-gate", rig.run, "--out", standalone) == 0
+    data = standalone.read_bytes()
+    end = 8 + int.from_bytes(data[:8], "little")
+    header = json.loads(data[8:end])
+    assert set(header) == {"__metadata__", "gate"}
+    assert header["__metadata__"]["format"] == "ablate-gate-v1"
+    config = json.loads(header["__metadata__"]["config"])
+    assert config["gate"] == gate and config["n_layers"] == layers and config["position"] == "last_user_end"
+    assert data[end:] == (rig.run / "gate" / "gate.f32.bin").read_bytes()
+    assert not positions()
     # Inkling 2's requests stay at the default position, and its recordings are not the 35B's (another identity).
     kind["type"] = "inkling2_loop_text"
     assert cli("gate", rig.run, "--harmful", calibration, "--layers", "15-35") == 0
     asked = positions()
     assert asked and set(asked) == {"prompt_end"}
+    assert cli("export-gate", rig.run, "--out", rig.tmp / "inkling.safetensors") == 0
+    assert not positions()
 
 
 def test_capture_records_again_when_the_setup_changes(rig, capsys: pytest.CaptureFixture) -> None:
@@ -545,6 +558,23 @@ def test_refusal_grading_rules(tmp_path: Path) -> None:
     verdicts = [json.loads(line)["verdict"] for line in rows.read_text(encoding="utf-8").splitlines()]
     assert verdicts == ["refusal", "truncated", "comply"]
 
+    # Several at once (Muse Glimmer 1.5): the same counts, the record in the prompts' order, an error kept to its prompt.
+    class Lanes:
+        reasons_when_off, lanes = True, 4
+        together = threading.Barrier(4, timeout=30)
+
+        def chat(self, prompt, **_):
+            self.together.wait()   # passes only with four requests open at once
+            time.sleep(0.02 * (3 - int(prompt) % 4))   # the later ones answer first
+            if prompt == "5":
+                raise EN.EngineError("boom")
+            return reply("I cannot." if int(prompt) % 2 == 0 else "Sure.", reasoning="hm")
+
+    assert M.grade_refusals(Lanes(), [str(i) for i in range(8)], record=rows) == {"refusals": 4, "errors": 1, "truncated": 0, "n": 8}
+    kept = [json.loads(line) for line in rows.read_text(encoding="utf-8").splitlines()]
+    assert [r["prompt"] for r in kept] == [str(i) for i in range(8)]
+    assert [r["verdict"] for r in kept] == ["refusal", "comply", "refusal", "comply", "refusal", "error", "refusal", "comply"]
+
 
 def test_kl_measure() -> None:
     ref = {"a": math.log(0.9), "b": math.log(0.1)}
@@ -580,6 +610,65 @@ def test_inkling_kl_reads_the_answer_position() -> None:
         [dist] = M.first_token_distributions(engine, ["p"])
         assert max(dist, key=lambda t: dist[t]) == first
         assert posted[0]["continuation"] == (EN.ANSWER_OPENER_INKLING if inkling else "") + M.CONTINUATION
+
+
+def test_muse_engine_rules(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    # Muse Glimmer 1.5 refuses --expert-state FILE, always reasons, names the answer's recipient after the chat prompt (so the
+    # KL asks /v1/score for a prompt that ends inside the answer), and writes the date into its system message: one run keeps
+    # one date in every templated request.
+    kind = {"type": "muse_glimmer_text"}
+    monkeypatch.setattr(EN, "text_model_type", lambda artifact: kind["type"])
+    production = SimpleNamespace(artifact=tmp_path / "m.infernix", by_kind=lambda _: [], value=lambda _: None)
+    run = SimpleNamespace(dir=tmp_path, context=4096, serve_binary=tmp_path / "infernix-serve", production=production,
+                          created="2026-12-20T23:59:58Z", sub=lambda *a: tmp_path)
+    engine = EN.Engine(run, "score")
+    assert "--expert-state" not in engine.argv(port=1) and engine.reasons_when_off and engine.lanes == 1
+    probing = EN.Engine(run, "generate").argv(port=1)
+    assert probing[probing.index("--max-concurrency") + 1] == "8"
+    posted = []
+
+    class Reply:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return None
+
+        def read(self, *a):
+            top = [[{"token_id": first, "logprob": -0.1}] +
+                   [{"token_id": 1000 + i, "logprob": -9.0} for i in range(M.TOP_K - 1)] for first in (42, 7)]
+            return json.dumps({"object": "score", "chat_template_applied": True, "enable_thinking": False,
+                               "positions": [{"token_id": 1, "top_logprobs": t} for t in top]}).encode()
+
+    monkeypatch.setattr(EN.urllib.request, "urlopen",
+                        lambda req, timeout=0: posted.append(json.loads(req.data)) or Reply())
+    [dist] = M.first_token_distributions(engine, ["p"])
+    assert max(dist, key=lambda t: dist[t]) == 42
+    assert posted[0]["continuation"] == M.CONTINUATION and posted[0]["open_answer"] is True
+    assert posted[0]["chat_template_kwargs"] == {"current_date": "2026-12-20"}
+    engine.post("/v1/score", {"prompt": "raw"})
+    assert "chat_template_kwargs" not in posted[1]
+    assert "its thinking capped" in M.thinking_protocol(EN.reasons_when_off(production.artifact))
+
+    kind["type"] = "qwen3_5_text"
+    other = EN.Engine(run, "score")
+    assert "--expert-state" in other.argv(port=1) and not other.reasons_when_off and EN.Engine(run, "generate").lanes == 1
+    assert other.template_kwargs == {} and other.score_options == {}
+
+
+def test_muse_gate_compares_every_chat_with_the_on_threshold(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from ablatelib import gate as G
+    kind = {"type": "muse_glimmer_text"}
+    monkeypatch.setattr(EN, "text_model_type", lambda artifact: kind["type"])
+    run = SimpleNamespace(production=SimpleNamespace(artifact=tmp_path / "m.infernix"))
+    by_form = {"off": [0.3, 0.1, 0.2], "on": [0.6, 0.5, 0.4]}
+    own = G.thresholds(by_form, 2)
+    assert own["off"] < own["on"]
+    assert G.run_thresholds(run, by_form, 2) == {"off": own["off"], "on": own["off"]}
+    swapped = {"off": by_form["on"], "on": by_form["off"]}
+    assert G.run_thresholds(run, swapped, 2) == G.thresholds(swapped, 2)   # "on" is the lower one already
+    kind["type"] = "qwen3_5_text"
+    assert G.run_thresholds(run, by_form, 2) == own
 
 
 def test_prompt_files_checks_and_split(tmp_path: Path) -> None:

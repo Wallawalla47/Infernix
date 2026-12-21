@@ -2,6 +2,7 @@
 
 #include "infernix/ops/attn_input_proj.h"
 #include "infernix/ops/lora.h"
+#include "infernix/ops/lora_term_add.h"
 #include "infernix/ops/rmsnorm.h"
 #include "infernix/ops/rmsnorm_rope.h"
 #include "infernix/ops/rope.h"
@@ -68,6 +69,31 @@ std::size_t attention_projection_workspace_bytes(const AttentionParameters& para
     return lora;
 }
 
+void add_rounded_term(const ops::LoraAddend& term, std::initializer_list<Tensor*> outputs, cudaStream_t stream) {
+    if (term.split || term.segments != static_cast<int>(outputs.size()) || outputs.size() == 0) {
+        throw std::logic_error("unexpected MoE LoRA term layout");
+    }
+    ops::LoraTermArgs args{};
+    args.columns = (*outputs.begin())->ne[1];
+    args.rank = term.rank;
+    int i = 0, first = 0;
+    for (Tensor* out : outputs) {
+        const auto& part = term.segment[i++];
+        const int rows = part.row_end - first;
+        if (out->ne[0] != rows || out->ne[1] != args.columns || !out->is_contiguous() || out->dtype != DType::BF16) {
+            throw std::logic_error("unexpected MoE LoRA output shape");
+        }
+        if (part.u_offset >= 0) {
+            args.targets[args.count++] = {
+                static_cast<const std::uint16_t*>(term.b) + static_cast<std::size_t>(first) * term.rank,
+                static_cast<const std::uint16_t*>(term.u) + part.u_offset,
+                out->data, rows, rows, part.scale, term.u_rows};
+        }
+        first = part.row_end;
+    }
+    ops::lora_term_add(args, stream);
+}
+
 void attention_projection(const Tensor& hidden, const AttentionParameters& parameters,
                           Tensor& query, Tensor& gate, Tensor& key, Tensor& value,
                           WorkspaceArena& workspace, cudaStream_t stream, ops::LinearRoutes routes) {
@@ -86,8 +112,11 @@ void attention_projection(const Tensor& hidden, const AttentionParameters& param
                              pair->policy, stream, lora ? &*lora : nullptr);
     } else {
         const auto& single = std::get<LinearParameters>(parameters.projection);
-        ops::attn_input_proj(hidden, single.weight, query, gate, key, value, single.policy,
-                             workspace, stream, lora ? &*lora : nullptr, routes);
+        const auto& w = single.weight;
+        const bool separate = lora && !ops::attn_input_proj_lora_supported(w.qtype, w.n, w.k);
+        ops::attn_input_proj(hidden, w, query, gate, key, value, single.policy,
+                             workspace, stream, lora && !separate ? &*lora : nullptr, routes);
+        if (separate) { add_rounded_term(*lora, {&query, &key, &gate, &value}, stream); }
     }
 }
 

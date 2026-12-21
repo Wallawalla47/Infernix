@@ -99,6 +99,10 @@ infernix-serve.exe Qwen4-35B-A3B-NVIDIA-NVFP4-Dense8-Infernix.infernix --ngram-v
 It takes about 1 GB of VRAM (its weights, and tables it derives from the model's head and embedding). DFlash2 is not
 loaded beside it, so on the NVFP4 artifacts the KV cache is about 3.5 % smaller than with DFlash2.
 
+## Dynamic LoRA
+
+This is a drafter. Configure [Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora) on the target model using its gate and adapter. The drafter needs neither file.
+
 ## Quantization
 
 Converted from Tencent's checkpoint (revision `52c91fbb36fb9e9e6de6300869b931fd9b18c97e`) with Infernix's recipe

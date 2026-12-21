@@ -24,7 +24,7 @@ std::size_t lora_workspace_bytes(const LoraGroup& g, int columns, bool lossless)
 }
 
 void add_lora(const LoraGroup& g, const Tensor& x, Tensor& y, bool lossless, WorkspaceArena& work,
-              cudaStream_t stream, Tensor* gate) {
+              cudaStream_t stream, Tensor* gate, ops::LoraLaneMask lanes) {
     if (!g.count) { return; }
     const int columns = x.ne[1], rows = g.count * g.rank;
     if (x.ne[0] != g.k || y.ne[1] != columns || (gate && (lossless || gate->ne[1] != columns ||
@@ -42,7 +42,7 @@ void add_lora(const LoraGroup& g, const Tensor& x, Tensor& y, bool lossless, Wor
         }
         return;
     }
-    ops::lora_shrink(x, {g.a, rows, g.k}, u, stream);
+    ops::lora_shrink(x, {g.a, rows, g.k, lanes}, u, stream);
     ops::LoraTermArgs args{};
     args.columns = columns;
     args.rank = g.rank;

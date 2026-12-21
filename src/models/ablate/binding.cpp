@@ -41,7 +41,12 @@ AblateSidecarBinding bind_ablate(const std::filesystem::path& path, std::uint32_
     return AblateSidecarBinding{.path    = path,
                                 .sidecar = artifact::AblateSidecar::load(path, layers, hidden_size, layer_passes)};
 }
+AblateSidecarBinding bind_gate(const std::filesystem::path& path, std::uint32_t layers, std::uint32_t hidden_size) {
+    using Sidecar = artifact::AblateSidecar;
+    return {.path = path, .sidecar = Sidecar::load(path, layers, hidden_size, {}, Sidecar::Use::GateOnly)};
+}
 std::string AblateSidecarBinding::describe() const {
+    if (gate_only()) { return "refusal gate for dynamic LoRA"; }
     using Lane = artifact::AblateSidecar::Lane;
     std::string line;
     if (sidecar.lane_directions()) {
@@ -75,6 +80,10 @@ std::string AblateSidecarBinding::artifact_mismatch(const artifact::ArtifactId& 
         here += kHex[std::to_integer<unsigned>(byte) & 15U];
     }
     if (sidecar.artifact_id.empty() || sidecar.artifact_id == here) { return {}; }
+    if (gate_only()) {
+        return "the LoRA gate was fitted on artifact " + sidecar.artifact_id +
+               " and has not been qualified on this artifact (" + here + ")";
+    }
     return "the ablation sidecar was fitted on artifact " + sidecar.artifact_id + ", not this one (" + here +
            "): it loads, as the geometry matches, but its cut was not measured on this artifact";
 }

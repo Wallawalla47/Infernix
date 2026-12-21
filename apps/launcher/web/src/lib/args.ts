@@ -128,6 +128,25 @@ export function getFlag(args: readonly string[], flag: string, takesValue: Takes
   return found;
 }
 
+/** The two conditional inputs form one setting. A partial edit must not launch a sizing run. */
+export function dynamicLoraPair(args: readonly string[], takesValue: TakesValue) {
+  const adapter = getFlagString(args, "--dynamic-lora", takesValue);
+  const gate = getFlagString(args, "--ablation-gate", takesValue);
+  const missing = adapter && !gate ? "Choose a request gate." : gate && !adapter ? "Choose a conditional LoRA." : null;
+  return { adapter, gate, missing };
+}
+
+/** Auto-fill only an unambiguous detector fitted to this artifact. Preserve explicit paths. */
+export function setConditionalAdapter(
+  args: readonly string[], adapter: string | null, takesValue: TakesValue, model: string,
+  detectors: readonly { path: string; gated: boolean; fitted_models: readonly string[] }[],
+): string[] {
+  const next = setFlag(args, "--dynamic-lora", adapter, takesValue);
+  if (!adapter || hasFlag(next, "--ablation-gate", takesValue) || hasFlag(next, "--chat-template", takesValue)) return next;
+  const matches = detectors.filter((entry) => entry.gated && entry.fitted_models.includes(model));
+  return matches.length === 1 ? setFlag(next, "--ablation-gate", matches[0].path, takesValue) : next;
+}
+
 export function getFlagString(args: readonly string[], flag: string, takesValue: TakesValue): string {
   const value = getFlag(args, flag, takesValue);
   return typeof value === "string" ? value : "";

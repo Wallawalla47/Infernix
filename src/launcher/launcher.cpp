@@ -291,18 +291,6 @@ Launcher::Launcher(LauncherOptions options)
             .save_state = [this](const Json& jobs) { store_.set_downloads(jobs); },
         });
 
-    ablation_ = std::make_unique<Ablation>(
-        options_.data_dir, options_.ablate_tool,
-        Ablation::Hooks{
-            .version     = options_.version,
-            .take_gpu    = [this](const std::function<bool()>& abort) { return take_gpu_for_ablation(abort); },
-            .release_gpu = [this] { release_gpu_from_ablation(); },
-            .changed     = [this](const Json& state) { publish("ablation", state); },
-            .event       = [this](const std::string& level, const std::string& message) { event(level, "ablation", message); },
-            .toast       = [this](const std::string& level, const std::string& message) { toast(level, message); },
-            .exported    = [this](const std::filesystem::path& folder) { download_finished(ablation_->sidecars_dir(), folder); },
-        });
-
     model_updates_ = std::make_unique<ModelUpdates>(ModelUpdates::Hooks{
         .jobs    = [this] { return downloads_->provenance(); }, // finished downloads, listed or removed from the list
         .token   = [this] { return store_.hf_token(); },
@@ -412,8 +400,6 @@ void Launcher::stop() {
     events_.close_all();
     model_events_.close_all();
     server_.stop();
-    // An ablation run first: the tool stops its engines (and keeps its finished work) before the GPU is let go.
-    if (ablation_) { ablation_->shutdown(); }
     // A model still loading is abandoned (and stopped by the router's thread) instead of awaited.
     if (supervisor_) { supervisor_->shutdown(); }
     if (router_) { router_->shutdown(); }
@@ -856,76 +842,6 @@ std::optional<std::filesystem::path> Launcher::prefix_cache_file(const std::stri
     return options_.data_dir / "launcher-prefix-cache" / (name + ".cache");
 }
 
-namespace {
-constexpr const char* kAblationHoldsGpu =
-    "an ablation run has the GPU (the Ablation page): a model loads once it ends or is stopped";
-}
-
-bool Launcher::ablation_holds_gpu() const { return gpu_gate_.load(); }
-
-bool Launcher::take_gpu_for_ablation(const std::function<bool()>& abort) {
-    {
-        std::lock_guard gate(gpu_gate_mutex_); // after a server start in progress
-        gpu_gate_ = true;
-    }
-    event("info", "ablation", "the ablation run takes the GPU: the model is unloaded, and none loads until the run ends");
-    router_->request_unload();
-    // A load the unload cancelled ends in load_model, whose start it passed (or not) under the gate's lock.
-    while (!stopping_ && !abort()) {
-        const InstanceSnapshot instance = supervisor_->snapshot();
-        if (!router_->loading_model() && (instance.state == InstanceState::Idle || instance.state == InstanceState::Failed)) {
-            publish_instance();
-            return true;
-        }
-        std::this_thread::sleep_for(std::chrono::milliseconds(200));
-    }
-    release_gpu_from_ablation();
-    return false;
-}
-
-void Launcher::release_gpu_from_ablation() {
-    gpu_gate_ = false;
-    if (router_) { router_->clear_holds(); }
-    publish_instance();
-}
-
-AblationRun Launcher::ablation_run_for(const std::string& config_id) {
-    LibraryScan scan;
-    std::string id;
-    {
-        std::lock_guard lock(library_mutex_);
-        const std::optional<ConfigRef> ref = find_config_locked(config_id);
-        if (!ref) { throw std::invalid_argument("no configuration " + config_id); }
-        id   = ref->id;
-        scan = library_;
-    }
-    const ScannedModel* model = scan.model(artifact_key_of(id));
-    if (model == nullptr) { throw std::invalid_argument("the model is not in the library"); }
-    if (!model->missing_files.empty()) { throw std::invalid_argument(model->file_name + " has missing or incomplete parts"); }
-    if (model->family == "unknown") {
-        throw std::invalid_argument(model->file_name + " is a " + model->model_type + " model, which Infernix does not run");
-    }
-    const std::filesystem::path executable = serve_executable();
-    std::error_code error;
-    if (!std::filesystem::is_regular_file(executable, error)) {
-        throw std::invalid_argument("infernix-serve was not found at " + path_utf8(executable) + " (Settings, Server)");
-    }
-    const ServeOptions serve = serve_options();
-    const TakesValue takes   = [&serve](std::string_view flag) { return serve.takes_value(flag); };
-    Args args                = effective_args(id, *model, scan);
-    strip_managed_flags(args, takes);
-    remove_flag(args, "--ablate", takes); // a fit measures the plain model
-    remove_flag(args, "--dynamic-ablation", takes); // serve refuses it without --ablate
-    AblationRun run;
-    run.config_id  = id;
-    run.model_name = effective_alias(id, *model, scan);
-    // Absolute, as the tool starts its engines elsewhere; the other relative paths are the data folder's (--launch-dir).
-    run.argv = {path_utf8(executable), path_utf8(std::filesystem::absolute(model->path, error))};
-    run.argv.insert(run.argv.end(), args.begin(), args.end());
-    for (const auto& [name, value] : effective_env(id)) { run.env.emplace_back(name, value); }
-    return run;
-}
-
 std::optional<std::string> Launcher::attached_conflict(const std::string& key) const {
     const InstanceSnapshot instance = supervisor_->snapshot();
     std::string attached;
@@ -949,9 +865,6 @@ std::string Launcher::attach_server(int port, const std::filesystem::path& log_f
     const std::string where = "127.0.0.1:" + std::to_string(port);
     if (port == bound_port_) {
         throw std::invalid_argument(where + " is the launcher's own port: give the port infernix-serve listens on");
-    }
-    if (ablation_holds_gpu()) {
-        throw std::invalid_argument("an ablation run has the GPU (the Ablation page): let it end, then attach");
     }
     const InstanceSnapshot current = supervisor_->snapshot();
     if (current.state == InstanceState::Ready || current.state == InstanceState::Starting ||
@@ -1068,13 +981,6 @@ Router::Loaded Launcher::attach_model(const std::string& key) {
     if (router_ && router_->load_cancelled()) { return cancelled(); }
     const auto started = std::chrono::steady_clock::now();
     try {
-        // Under the gate's lock, as a start is: an ablation run that takes the GPU waits for it.
-        std::lock_guard gate(gpu_gate_mutex_);
-        if (gpu_gate_) {
-            result.error     = kAblationHoldsGpu;
-            result.cancelled = true;
-            return result;
-        }
         supervisor_->attach(spec);
     } catch (const std::exception& failure) {
         result.error = failure.what();
@@ -1109,12 +1015,6 @@ Router::Loaded Launcher::load_model(const std::string& key) {
     if (const InstanceSnapshot now = supervisor_->snapshot();
         now.attached && (now.state == InstanceState::Ready || now.state == InstanceState::Starting)) {
         result.error     = "the launcher is attached to " + now.alias + ": it loads no other model until it detaches";
-        result.cancelled = true;
-        return result;
-    }
-    if (ablation_holds_gpu()) {
-        // Not a failure of the model: it is not held off once the run ends.
-        result.error     = kAblationHoldsGpu;
         result.cancelled = true;
         return result;
     }
@@ -1221,13 +1121,6 @@ Router::Loaded Launcher::load_model(const std::string& key) {
             return result;
         }
         try {
-            // Under the gate's lock: an ablation run that takes the GPU waits for this start, and its unload ends it.
-            std::lock_guard gate(gpu_gate_mutex_);
-            if (gpu_gate_) {
-                result.error     = kAblationHoldsGpu;
-                result.cancelled = true;
-                return result;
-            }
             supervisor_->start(spec);
         } catch (const std::exception& failure) {
             result.error = failure.what();
@@ -1323,8 +1216,7 @@ Json Launcher::instance_json() const {
             {"idle_unload_at", idle_unload_at},
             {"pinned", s.state == InstanceState::Ready && settings.pin_loaded},
             {"memory", memory},
-            {"incident", incident},
-            {"ablation_holds_gpu", ablation_holds_gpu()}};
+            {"incident", incident}};
 }
 
 void Launcher::publish_instance() {

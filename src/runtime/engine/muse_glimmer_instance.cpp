@@ -114,6 +114,8 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled) {
     refuse(!o.loop_adapter_path.empty() || o.loop_passes || o.loop_default_passes ||
                o.loop_prompt_split || o.loop_cd_omega,
            "loop adapters are not supported");
+    refuse(o.dynamic_lora && (!o.dynamic_ablation || o.lora_path.empty() || o.ablate_sidecar_path.empty() || o.lossless),
+           "--dynamic-lora needs an adapter and --ablation-gate without --lossless");
     refuse(o.dynamic_ablation && o.ablate_sidecar_path.empty(), "--dynamic-ablation on needs --ablate with a gated sidecar");
     refuse((o.kv_window_cache && *o.kv_window_cache != KvCacheStorage::BFloat16) || o.original_int8_prefill_kernel ||
                o.original_nvfp4_prefill_kernel,
@@ -281,7 +283,11 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
     const std::size_t lora_bytes = !lora ? 0 : options.lossless ? lora->lossless_device_bytes() : lora->device_bytes();
     std::optional<models::AblateSidecarBinding> ablate;
     if (!options.ablate_sidecar_path.empty()) {
-        ablate.emplace(models::bind_ablate(options.ablate_sidecar_path, kTargetLayers, kTargetHiddenSize));
+        if (options.dynamic_lora) {
+            ablate.emplace(models::bind_gate(options.ablate_sidecar_path, kTargetLayers, kTargetHiddenSize));
+        } else {
+            ablate.emplace(models::bind_ablate(options.ablate_sidecar_path, kTargetLayers, kTargetHiddenSize));
+        }
         refuse(options.dynamic_ablation && !ablate->sidecar.gate,
                "--dynamic-ablation on needs a sidecar with a refusal gate (docs/ablate.md): this one has none");
     }
@@ -335,6 +341,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
                          .kv           = options.kv_cache,
                          .lora         = lora ? lora->rank : 0,
                          .bf16_logits  = options.logits_dtype == LogitsDtype::BF16,
+                         .dynamic_lora = options.dynamic_lora,
                          .gated        = options.dynamic_ablation,
                          .draft_tree_nodes = options.speculative.draft_tree_nodes[0],
                          .copy_tree_nodes  = options.speculative.ngram_tree_nodes};

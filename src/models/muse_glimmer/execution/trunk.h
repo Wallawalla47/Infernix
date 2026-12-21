@@ -79,6 +79,9 @@ struct TrunkCall {
     const TrunkProbe* probe = nullptr;
     // --ablate: U8 [lanes] on the device, 0 for a lane it leaves alone; null: every lane is cut.
     const std::uint8_t* cut_lanes = nullptr;
+    // An eager single prompt (possibly trimmed) knows its decision. Graphs and groups use slots.
+    enum class Selection { Stock, Adapted, ByLane };
+    Selection selection = Selection::Stock;
     // Layers [begin, end) alone, over the workspace the layers before them left: a call in parts, not a lossless one's.
     std::uint32_t begin = 0, end = kTargetLayers;
 };
@@ -130,6 +133,7 @@ private:
     std::optional<LosslessLoraTerms> lossless_lora_; // the same on the lossless route
     std::optional<AblateParameters> ablate_; // --ablate
     TrunkRoute route_;
+    bool dynamic_lora_ = false;
 };
 
 } // namespace infernix::models::muse_glimmer

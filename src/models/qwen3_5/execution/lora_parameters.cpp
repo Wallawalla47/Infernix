@@ -738,7 +738,7 @@ std::uint64_t prepare_lora_blocks(const Model& model, std::span<const LoraTarget
                     // The paired Q4/Q5 projection takes the same term: its parents' rows are the single parent's
                     // query/key and gate/value halves (attn_input_proj's paired form).
                     if (const auto* single = std::get_if<LinearParameters>(&attention->projection)) {
-                        if (!ops::attn_input_proj_lora_supported(single->weight.qtype, single->weight.n,
+                        if (!std::holds_alternative<MoeConfig>(config.ffn) && !ops::attn_input_proj_lora_supported(single->weight.qtype, single->weight.n,
                                                                  single->weight.k)) {
                             refuse(i, "attention input projection", single->weight);
                         }
@@ -756,7 +756,7 @@ std::uint64_t prepare_lora_blocks(const Model& model, std::span<const LoraTarget
                     attention->lora_input = site;
                 }
                 if (layer.output) {
-                    if (!ops::linear_add_lora_supported(attention->output.weight.qtype, attention->output.weight.n,
+                    if (!std::holds_alternative<MoeConfig>(config.ffn) && !ops::linear_add_lora_supported(attention->output.weight.qtype, attention->output.weight.n,
                                                         attention->output.weight.k)) {
                         refuse(i, "attention output projection", attention->output.weight);
                     }
@@ -863,7 +863,7 @@ std::uint64_t prepare_lora_blocks(const Model& model, std::span<const LoraTarget
                     }
                 }
                 if (layer.gdn_output) {
-                    if (!ops::linear_add_lora_supported(gdn->output.weight.qtype, gdn->output.weight.n,
+                    if (!std::holds_alternative<MoeConfig>(config.ffn) && !ops::linear_add_lora_supported(gdn->output.weight.qtype, gdn->output.weight.n,
                                                         gdn->output.weight.k)) {
                         refuse(i, "linear-attention output projection", gdn->output.weight);
                     }

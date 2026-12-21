@@ -33,8 +33,11 @@ loaded as MXFP8. Routed expert inputs default to MXFP8. Use
 the pinned Mistral fork's SM120 arithmetic. The report includes the
 resolved `reference_experts` choice for this route.
 The report's `weights` field records the selection. The offline Engine
-accepts one text window at a time, with a maximum prefill chunk of 4,096
-and a default of 128 or the context length if smaller. It uses the full
+accepts one text window at a time, with a prefill chunk of up to 4,096.
+That is the default with INT8 or BF16 KV when the context is at least
+that long and the workspace fits, else 128 or a shorter context. A window
+whose first 1,024 tokens or more repeat the previous window's keeps their
+state from the second such window on, with the same scores. It uses the full
 vocabulary and does not need a proposal head. Outside lossless mode, with `prompt_hidden_states`
 the C++ scoring API returns each block's next normalized mixer input,
 using the normalized readout for the last block.
@@ -61,7 +64,7 @@ English reference text, English long-form text, Chinese reference text, and Infe
 The default evaluation uses a 4,096-token context and a 2,048-token stride. Use `--context` and
 `--stride` to change that protocol, or score one UTF-8 file with `--text FILE`. Each window is
 prefilled in passes of `--prefill-chunk` tokens (a multiple of 128, default 16384 with offloaded experts,
-4096 on Inkling 2 and on Qwen4-35B-A3B with resident experts, up to 128 on Mistral 5,
+4096 on Inkling 2, Mistral 5 Nano and Qwen4-35B-A3B with resident experts,
 and 1024 otherwise; one window a call with `--lossless` on Qwen4), recorded in
 `report.json` as `prefill_chunk_tokens`. On Qwen, INT8, NVFP4, FP8 and K8V4 KV round it down to whole
 prompt-attention waves (896 tokens on Qwen3.8-27B). The pass size changes only the order of

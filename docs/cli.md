@@ -561,7 +561,9 @@ The table lists executable defaults. The examples above select FP8 KV and MTP3.
 | `--loop-default-passes N` | passes the prompt runs (1 to `--loop-passes`) | `--loop-passes` |
 | `--loop-cd-omega X` | LoopCD-Hidden on the loop's last pass with weight `X` (the release uses 0.15); a prompt with thinking off runs without it | 0 (off) |
 | `--loop-prompt-split` | prompt chunks run the loop's core once and give the later passes that state; decode runs every pass. Faster prompts, changed output. Qwen4-35B-A3B only ([Prompt split](looped-qwen.md#prompt-split---loop-prompt-split)) | off |
-| `--lora PATH` | apply a LoRA adapter at runtime: a Hugging Face PEFT adapter's folder, or its `adapter_model.safetensors` with `adapter_config.json` beside it. Qwen3.5 dense models (the 27Bs), Qwen4-35B-A3B (experts resident or offloaded), Inkling 2, Muse Glimmer 1.5 and Mistral 5 Nano. `--lossless` computes it as PEFT does ([LoRA adapters](lora.md)) | none |
+| `--dynamic-lora PATH` | apply a compatible PEFT adapter to selected conversations, requires `--ablation-gate` ([Dynamic LoRA](lora.md#dynamic-lora)) | none |
+| `--ablation-gate FILE` | standalone detector or gated sidecar for `--dynamic-lora` | none |
+| `--lora PATH` | apply a LoRA adapter at runtime: a Hugging Face PEFT adapter's folder, or its `adapter_model.safetensors` with `adapter_config.json` beside it. Supported projections depend on the model family. `--lossless` computes it as PEFT does ([LoRA adapters](lora.md)) | none |
 | `--ablate FILE` | apply an ablation sidecar at runtime: its `.safetensors` file. Every model; refused with `--lossless` ([Ablation sidecars](ablate.md)) | none |
 | `--dynamic-ablation on\|off` | `on` (Mistral 5 Nano, Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Muse Glimmer 1.5, a sidecar with a `gate`): the prompt runs on the stock model unless the gate, read at the end of each of its user messages, sends it to the cut ([Dynamic ablation](ablate.md#dynamic-ablation)); `off`: `--ablate` cuts every prompt | `off` |
 | `--no-thinking` | disable thinking | template default |

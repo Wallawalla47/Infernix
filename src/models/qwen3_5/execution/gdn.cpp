@@ -115,7 +115,7 @@ std::optional<ops::LoraAddend> gdn_norm_control(const Tensor& residual, const Te
                                                 const GdnParameters& parameters, Tensor& hidden, Tensor& g,
                                                 Tensor& beta, Tensor* u, WorkspaceArena& workspace,
                                                 DeviceExecutionView execution) {
-    if (parameters.lora_input && u == nullptr) {
+    if ((parameters.lora_input && u == nullptr) || (parameters.lora_control.present() && !parameters.lora_input)) {
         throw std::logic_error("GDN control: an adapted input needs its U");
     }
     if (parameters.lora_control.present()) {

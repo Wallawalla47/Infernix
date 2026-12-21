@@ -22,6 +22,13 @@ infernix_add_test(infernix_host_slab_store_test GPU
   LIBRARIES infernix_runtime_support)
 set_tests_properties(infernix_host_slab_store_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# CausalScoreCore's callers over a Program that only records its calls: the order, the window announced as the next
+# one, and a stop (a CUDA device for the core's thread, no kernel; skips without one).
+infernix_add_test(infernix_causal_score_queue_test GPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_causal_score_queue.cpp"
+  LIBRARIES infernix_runtime_support)
+set_tests_properties(infernix_causal_score_queue_test PROPERTIES SKIP_RETURN_CODE 77 TIMEOUT 60)
+
 # The prefix cache's SSD tier driver over a real index and scratch file (CPU and disk only).
 infernix_add_test(infernix_ssd_tier_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_ssd_tier.cpp"

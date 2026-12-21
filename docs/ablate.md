@@ -142,9 +142,14 @@ when a new turn needs a probe. A known decision can reuse matching
 snapshots. Cut snapshots require at least one complete block, keyed
 separately from stock. Raw inputs, next-turn history and dynamic
 scoring use stock. The fitting tool asks for `last_user_end` when
-recording gates and `open_answer` to score the first answer token.
+recording gates and `open_answer` to score the first answer token. Its
+refusal probes use low effort, the lowest Nano has, with the reasoning
+capped, four at a time. The scoring engine keeps the state of a long
+agent prompt between recordings, so each takes under a second.
 
 ## Dynamic ablation
+
+For all supported families, prefer [dynamic LoRA](lora.md#dynamic-lora) with a matching detector and output adapter.
 
 `--dynamic-ablation on` (Mistral 5 Nano, Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Muse Glimmer 1.5, with `--ablate` and a sidecar that has a `gate`) applies the cut only to the
 requests that need it. Every request starts on the stock model. When its prompt's prefill reaches the end of one of the
@@ -220,7 +225,8 @@ these differences:
 - A user message ends at the `<|eot|>` that closes a `<|start|>user` message. Tool results are the template's own `tool`
   messages, so they are never read. Gate layer `l` reads row `l` of the 52 rows of 6,656 that `/v1/score` returns at
   `"hidden_states_position": "last_user_end"`; the default layers are 19-45. No gate has been fitted for this model yet.
-- The model always reasons, so every request is compared with the `on` threshold.
+- The model always reasons, so a chat of any effort is compared with the `on` threshold; `off` is for prompts that end inside
+  the answer (`/v1/decide`). `tools/ablate` sets `on` to the lower of the lowest and the default effort's thresholds.
 - A prompt call's size changes none of its bits here, so a call with more than 64 unread ends just stops after the 64th. The
   call that cuts a request is dropped whole: the resumed request computes the prompt with the cut from the deepest cut state
   in the cache, else from its start.

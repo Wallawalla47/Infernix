@@ -1250,14 +1250,11 @@ void TextContext::add_output_projection(const Tensor& input, const Weight& weigh
                                         std::size_t layer) {
     const cudaStream_t s = ctx_.stream;
     const ops::DirectionCut cut = lane_cut(layer, models::AblateParameters::Lane::Attn, residual.ne[1]);
-    if (!cut.active()) {
-        ops::linear_add(input, weight, residual, policy, work_, s, routes, lora);
-        return;
-    }
-    // A cut lane writes as an uncut one, then loses the direction's component of what it added.
-    const Tensor before = snapshot_residual(residual);
-    ops::linear_add(input, weight, residual, policy, work_, s, routes, lora);
-    ops::residual_delta_cut(before, cut, residual, s);
+    const bool separate = lora && !ops::linear_add_lora_supported(weight.qtype, weight.n, weight.k);
+    const Tensor before = cut.active() ? snapshot_residual(residual) : Tensor{};
+    ops::linear_add(input, weight, residual, policy, work_, s, routes, separate ? nullptr : lora);
+    if (separate) { add_rounded_term(*lora, {&residual}, s); }
+    if (cut.active()) { ops::residual_delta_cut(before, cut, residual, s); }
 }
 
 ops::DirectionCut TextContext::lane_cut(std::size_t layer, models::AblateParameters::Lane lane,
@@ -1603,7 +1600,36 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
     for (std::size_t index = 0; index < steps; ++index) {
         const LoopStep* const step = schedule != nullptr ? &schedule->steps[index] : nullptr;
         const std::size_t layer    = step != nullptr ? step->visit : index;
-        const auto& block          = step != nullptr ? text.block(*step) : text.layers[layer];
+        const auto& base = step != nullptr ? text.block(*step) : text.layers[layer];
+        // Only the small operand descriptors are local to a call. Never change Model data or
+        // bake a request decision into a captured graph. Prompt groups already agree on mode.
+        std::optional<BlockParameters> selected;
+        if (parameters_.model.options().dynamic_lora && ablate_cut_call_ != AblateCutCall::All) {
+            selected.emplace(base);
+            const auto select = [&](std::optional<LoraSiteParameters>& site) {
+                if (!site) { return; }
+                if (ablate_cut_call_ == AblateCutCall::None || prefill) {
+                    site.reset();
+                    return;
+                }
+                const Tensor& slots = active_kv_table_rows_ ? *active_kv_table_rows_ : io_.text_kv_table_row;
+                site->a.lanes = {static_cast<const std::uint8_t*>(io_.ablate_lane_on.data),
+                                 static_cast<const std::int32_t*>(slots.data), row_width(x.ne[1])};
+            };
+            std::visit([&](auto& mixer) {
+                select(mixer.lora_input);
+                select(mixer.lora_output);
+            }, selected->mixer);
+            // The decay and beta terms share U with the GDN input. A stock pass has neither.
+            if (auto* gdn = std::get_if<GdnParameters>(&selected->mixer); gdn && !gdn->lora_input) {
+                gdn->lora_control = {};
+            }
+            if (auto* dense = std::get_if<DenseParameters>(&selected->ffn)) {
+                select(dense->lora_gate_up);
+                select(dense->lora_down);
+            }
+        }
+        const auto& block = selected ? *selected : base;
         const bool full            = config_.layer_types[layer] == MixerKind::FullAttention;
         const auto compact         = dimension(config_.compact_layer_indices[layer]);
         // YC-01 (prefill_impl decides the width): the last layer's mixer output projection and MLP over the last

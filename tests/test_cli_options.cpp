@@ -254,6 +254,10 @@ int run_tests() {
     failures +=
         check(ngram.speculative.ngram_draft_tokens == 15 && ngram.speculative.draft_tokens == 5,
               "CLI ngram widths changed");
+    const auto conditional = parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--dynamic-lora", "adapter",
+                                    "--ablation-gate", "g.safetensors"});
+    failures += check(conditional.dynamic_lora && conditional.dynamic_ablation && conditional.lora_path == "adapter" &&
+                          conditional.ablate_sidecar_path == "g.safetensors", "CLI conditional adapter pair");
     // The loop adapter's options parse as infernix-serve's (the same helpers): passes 1 to 8, LoopCD weight 0 or more.
     const auto looped = parse({"infernix-cli", "model.ninfer", "--prompt", "x", "--loop-adapter", "adapters/looped",
                                "--loop-passes", "3", "--loop-default-passes", "2", "--loop-cd-omega", "0.15"});

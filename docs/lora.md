@@ -1,13 +1,62 @@
 # LoRA adapters
 
-`--lora PATH` applies a LoRA adapter at runtime to a Qwen3.5-family dense model (the Qwen3.8-27B artifacts), to
-Qwen4-35B-A3B ([its own section](#qwen4-35b-a3b)), to Inkling 2 Mini ([its own section](#inkling-2)), to Muse Glimmer
-1.5 ([its own section](#muse-glimmer-15)) or to Mistral 5 Nano ([its own section](#mistral-5-nano)). The
+`--lora PATH` applies a Hugging Face PEFT adapter to every request. All model families support
+runtime adapters for [specific projections](#dynamic-lora). The
 artifact is unchanged: the engine reads the adapter's own Hugging Face files at load and adds the adapter's term to
 every projection it targets. Every product command takes the option: `infernix-serve`, `infernix` (CLI),
 `infernix-perplexity` and `infernix-bench`. The launcher finds adapters on Hugging Face and downloads them
 (**Discover → LoRA adapters**), lists the ones in its model folders, and its model page has a LoRA adapter picker
 ([launcher guide](launcher.md#download-models)).
+
+## Dynamic LoRA
+
+Recommended for dynamic ablation on all supported families when you have a compatible adapter and detector.
+See the [download table and launcher setup](../README.md#dynamic-ablation).
+The CLI, server and generation benchmark accept this pair of options.
+
+```
+infernix-serve model.infernix --dynamic-lora adapters/my-adapter --ablation-gate gate.safetensors
+```
+
+Choose a PEFT adapter for the exact checkpoint. Check all its targets. Unsupported modules
+reject the entire adapter. This includes routed expert banks, embeddings and the vocabulary head.
+
+| Family | Conditional targets |
+|---|---|
+| Dense Qwen3.5 family | The regular attention, linear attention and MLP LoRA targets |
+| Qwen3.5 MoE | Attention and linear attention projections only |
+| Qwen4-35B-A3B and Flash-Next | Attention and linear attention, indexer and supported shared expert projections. Shared down requires a dense shared expert and supported input width |
+| Inkling 2 Mini | `self_attn.o_proj.linear`, including the original `model.llm.layers.N.attn.wo_ud` spelling |
+| Mistral 5 Nano | Regular Nano LoRA targets. NemoChonk PEFT paths `model.language_model.layers.N.{mixer.o_proj,ffn.shared_w2,ffn.routed_expert_up_proj}` use logical block indices |
+| Muse Glimmer 1.5 | All eight text attention and MLP projections listed below |
+
+For Qwen3.5 MoE, a projection without a fused LoRA epilogue can use a separate term.
+The attention inputs take their updates on the stored BF16 query, key, gate and value tensors.
+The two mixer outputs take their updates on the BF16 residual after the base projection's add.
+In both cases the separate operation accumulates the scaled low-rank update in FP32 and rounds
+back to BF16. Projection support depends on the artifact's storage and dimensions.
+
+The factors stay resident for the lifetime of the Engine. Supply a [standalone gate](ablate-fitting.md#export-a-gate)
+or an existing gated ablation sidecar. The latter supplies only its gate. No direction cut runs.
+
+The gate reads stock activations at templated user-turn ends. If a score reaches the threshold,
+the request resumes from the deepest adapted prefix available and finishes prefill with the adapter
+before sampling. A later prompt containing a previously selected turn can start adapted.
+Raw token prompts run stock. Scoring follows each model’s existing gate policy for templated inputs. The [dynamic ablation](ablate.md#dynamic-ablation)
+turn rules, prefix separation, progress counters and request diagnostics apply. In this mode
+`cut` denotes selection of the adapter. Ordinary Qwen3.5-family decode, Muse and Nano can replay a separate stock CUDA graph
+when the batch has no selected rows. This costs extra graph memory and startup capture time.
+Mixed batches still perform adapter work. In shared graphs the engine masks unselected columns
+at the low-rank intermediate or, on Inkling, skips writing their output.
+
+Leave `--lora`, `--ablate`, `--dynamic-ablation`, `--loop-adapter` and `--lossless` unset.
+Combining ordinary `--lora` with dynamic direction cuts continues to apply that adapter to every request.
+
+For maintainers, `INFERNIX_DYNAMIC_LORA` supplies an external adapter directory to
+`infernix_qwen3_5_dynamic_ablation_real_test`, `infernix_qwen4_dynamic_ablation_real_test`,
+`infernix_muse_glimmer_gate_real_test`, `infernix_inkling2_adapters_real_test` and the full
+`infernix_mistral5_ablate_real_test`. Dense Qwen, Inkling and Nano include synthetic adapters
+when the variable is unset. Comparisons use separate stock and always-on engines.
 
 ## The adapter's files
 
@@ -73,7 +122,7 @@ Refused, with a message that names the adapter and says why ("LoRA adapter C:\ad
 - a rank above 128: "its rank is 256 (module '...'), and Infernix currently supports LoRA adapters up to rank 128";
 - vision, MTP, the embeddings and the head, and other linear-attention leaves (Qwen3-Next's fused `in_proj_qkvz` and
   `in_proj_ba` among them);
-- the Qwen mixture-of-experts models (Qwen3.6-35B-A3B, Qwen3.5-122B-A10B, Qwen3.8-Flash-Next);
+- MLP projections on Qwen3.5-family MoE checkpoints, including Qwen3.6-35B-A3B and Qwen3.5-122B-A10B.
 - everything that is not plain LoRA on linear weights: DoRA (`use_dora`), LoRA biases (`lora_bias`, `bias` other than
   `none`), `modules_to_save`, trainable tokens, `layer_replication`, `fan_in_fan_out`, aLoRA, QALoRA,
   `target_parameters`, and every variant's own `*_config` (an initialization method's config — LoftQ, EVA, CorDA,
@@ -147,7 +196,8 @@ offloaded to RAM and the SSD alike (the adapter touches none of them). Paths sta
 | `mlp.shared_expert.down_proj` | 512 → 2048 | its output |
 | `mlp.shared_expert_gate` | 2048 → 1 | the shared expert's score, before its sigmoid |
 
-Refused, by name: Qwen3.8-Flash-Next (`Qwen4ExpForCausalLM`, the same family's other model), the **router**
+Flash-Next uses its own dimensions for the same projection names. Shared projections require a dense
+shared expert and supported input widths. Infernix refuses the **router**
 (`mlp.gate`: its update would move which experts every token reads) and the **routed experts** (`mlp.experts.*`), the
 shared expert's modules on an artifact that stores it in its expert bank (NVIDIA's NVFP4-QAD layout; no Qwen4-35B-A3B
 artifact does), PLE, the hyper-connections, the embeddings and the head, the vision tower, MTP and the drafters, a
@@ -286,11 +336,7 @@ Inkling 2 Mini takes an adapter on its text layers' linear projections. The modu
 implementation's (`modeling_inkling2_loop.py`), checked on 2026-12-01 against public adapters:
 [harness-hub/Inkling-2-Mini-pi-adapted](https://huggingface.co/harness-hub/Inkling-2-Mini-pi-adapted) (rank 32, its
 q/k/v/o projections) was loaded and its effect on every layer compared with a CPU implementation of PEFT's arithmetic
-on the same weights. Of the 36 repositories on Hugging Face that then held a PEFT adapter of the base model with
-`adapter_config.json` and `adapter_model.safetensors` at their root, the module names in the headers of 11 are all in
-this table. The other 25 name modules this loader refuses: most carry the original checkpoint's names (`attn.wq_du`,
-`attn.wo_ud`, ..., written by other training frameworks), which Infernix does not read, and some adapt the routed
-experts, the output head or token embeddings. Some repositories hold a second copy under other names: in the one above,
+on the same weights. The original checkpoint name `model.llm.layers.N.attn.wo_ud` also maps to the attention output. Some repositories hold a second copy under other names: in the one above,
 the folder `vllm/` holds the same factors under vLLM's names (refused); give `--lora` the files at the root. Paths
 start `model.language_model.layers.N.` (or a text-only export's `model.layers.N.`):
 
@@ -390,6 +436,11 @@ follows it. For example, the first query uses
 `base_model.model.layers.0.attention.wq.lora_A.weight`. Use the checkpoint
 position N in `layers.N.`, including each separate dense feed-forward position.
 The shortcut MoE shares the mixer's position.
+
+The NemoChonk adapter format instead numbers logical blocks under `model.language_model.layers.N.`.
+In that format `mixer.o_proj` maps to the mixer's `attention.wo`, and a shortcut MoE's `ffn.shared_w2`
+and `ffn.routed_expert_up_proj` map to `shared_experts.w2` and `routed_expert_up_proj`.
+The adapter's dimensions must still agree with that block.
 
 | Layer | Supported names after `layers.N.` |
 |---|---|

@@ -260,7 +260,7 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
         warnings.push_back(*serve.error);
     }
     for (const char* flag : {"--draft-model", "--ngram-volume", "--chat-template", "--expert-stripe", "--lora",
-                             "--context-cost-presets", "--ablate"}) {
+                             "--context-cost-presets", "--ablate", "--dynamic-lora", "--ablation-gate"}) {
         if (const std::optional<std::string> value = flag_value(args, flag)) {
             std::error_code error;
             // The server starts in the data folder: a relative path means a file there.
@@ -283,6 +283,13 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
     const auto needs = [&](std::string_view flag, std::string_view other, bool other_set) {
         if (set(flag) && !other_set) { warnings.push_back(std::string(flag) + " needs " + std::string(other)); }
     };
+    needs("--dynamic-lora", "--ablation-gate", set("--ablation-gate"));
+    needs("--ablation-gate", "--dynamic-lora", set("--dynamic-lora"));
+    if (set("--dynamic-lora")) {
+        for (const char* flag : {"--lora", "--ablate", "--dynamic-ablation", "--loop-adapter", "--lossless"}) {
+            if (set(flag)) { warnings.push_back(std::string("--dynamic-lora conflicts with ") + flag); }
+        }
+    }
     needs("--ssd-context-gib", "--ssd-context-dir", set("--ssd-context-dir"));
     needs("--ssd-context-dir", "--ssd-context-gib", set("--ssd-context-gib"));
     needs("--ssd-context-gib-per-hour", "--ssd-context-gib and --ssd-context-dir",
@@ -308,7 +315,7 @@ Json Launcher::preview_json(const std::string& config_id, const ScannedModel& mo
                 std::error_code error;
                 if (!known.gated && std::filesystem::equivalent(known.path, wanted, error)) {
                     warnings.push_back("--dynamic-ablation on needs a sidecar with a gate: " + known.name +
-                                       " has none (the Ablation page writes one with Include the refusal gate)");
+                                       " has none");
                 }
             }
         } else {

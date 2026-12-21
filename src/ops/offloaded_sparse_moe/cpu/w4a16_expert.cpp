@@ -583,43 +583,100 @@ void block_x_scalar(const std::uint16_t* v, int emax, std::int32_t* x) {
 // 2^(d-1) exceeds q from d = 22), then the sign. Bit for bit canon::a16_value (the encoding test covers every BF16
 // value at every exponent).
 INFERNIX_TARGET("avx2")
-void block_x_avx2(const std::uint16_t* v, int emax, std::int32_t* x) {
-    const __m256i one = _mm256_set1_epi32(1);
-    for (int h = 0; h < 2; ++h) {
-        const __m256i w     = _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(v + 8 * h)));
-        const __m256i field = _mm256_and_si256(_mm256_srli_epi32(w, 7), _mm256_set1_epi32(0xFF));
-        const __m256i sub   = _mm256_cmpeq_epi32(field, _mm256_setzero_si256());
-        const __m256i m     = _mm256_or_si256(_mm256_and_si256(w, _mm256_set1_epi32(0x7F)),
-                                              _mm256_andnot_si256(sub, _mm256_set1_epi32(0x80)));
-        const __m256i d     = _mm256_sub_epi32(_mm256_set1_epi32(emax), _mm256_max_epi32(field, one));
-        const __m256i q     = _mm256_slli_epi32(m, 13);
-        const __m256i half  = _mm256_sub_epi32(_mm256_srli_epi32(_mm256_sllv_epi32(one, d), 1),
-                                               _mm256_and_si256(_mm256_cmpgt_epi32(d, _mm256_setzero_si256()), one));
-        const __m256i odd   = _mm256_and_si256(_mm256_srlv_epi32(q, d), one);
-        const __m256i mag   = _mm256_srlv_epi32(_mm256_add_epi32(_mm256_add_epi32(q, half), odd), d);
-        const __m256i neg   = _mm256_srai_epi32(_mm256_slli_epi32(w, 16), 31); // all ones where the sign bit is set
-        _mm256_storeu_si256(reinterpret_cast<__m256i*>(x + 8 * h), _mm256_sub_epi32(_mm256_xor_si256(mag, neg), neg));
+inline __m256i eight_x_avx2(const std::uint16_t* v, int emax, __m256i& mag) {
+    const __m256i one   = _mm256_set1_epi32(1);
+    const __m256i w     = _mm256_cvtepu16_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(v)));
+    const __m256i field = _mm256_and_si256(_mm256_srli_epi32(w, 7), _mm256_set1_epi32(0xFF));
+    const __m256i sub   = _mm256_cmpeq_epi32(field, _mm256_setzero_si256());
+    const __m256i m     = _mm256_or_si256(_mm256_and_si256(w, _mm256_set1_epi32(0x7F)),
+                                          _mm256_andnot_si256(sub, _mm256_set1_epi32(0x80)));
+    const __m256i d     = _mm256_sub_epi32(_mm256_set1_epi32(emax), _mm256_max_epi32(field, one));
+    const __m256i q     = _mm256_slli_epi32(m, 13);
+    const __m256i half  = _mm256_sub_epi32(_mm256_srli_epi32(_mm256_sllv_epi32(one, d), 1),
+                                           _mm256_and_si256(_mm256_cmpgt_epi32(d, _mm256_setzero_si256()), one));
+    const __m256i odd   = _mm256_and_si256(_mm256_srlv_epi32(q, d), one);
+    mag                 = _mm256_srlv_epi32(_mm256_add_epi32(_mm256_add_epi32(q, half), odd), d);
+    const __m256i neg   = _mm256_srai_epi32(_mm256_slli_epi32(w, 16), 31); // all ones where the sign bit is set
+    return _mm256_sub_epi32(_mm256_xor_si256(mag, neg), neg);
+}
+
+// Bytes 0, 1 and 2 of 16 int32 values, each as 16 bytes in order.
+struct Limbs {
+    __m128i b0, b1, b2;
+};
+
+INFERNIX_TARGET("avx2")
+inline Limbs limbs_avx2(__m256i x0, __m256i x1) {
+    const __m256i pick = _mm256_setr_epi8(0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, -1, -1, -1, -1,
+                                          0, 4, 8, 12, 1, 5, 9, 13, 2, 6, 10, 14, -1, -1, -1, -1);
+    const __m256i lanes = _mm256_setr_epi32(0, 4, 1, 5, 2, 6, 3, 7);
+    const __m256i p0    = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(x0, pick), lanes);
+    const __m256i p1    = _mm256_permutevar8x32_epi32(_mm256_shuffle_epi8(x1, pick), lanes);
+    const __m128i low0 = _mm256_castsi256_si128(p0), low1 = _mm256_castsi256_si128(p1);
+    return {_mm_unpacklo_epi64(low0, low1), _mm_unpackhi_epi64(low0, low1),
+            _mm_unpacklo_epi64(_mm256_extracti128_si256(p0, 1), _mm256_extracti128_si256(p1, 1))};
+}
+
+// The sum of 16 signed bytes.
+INFERNIX_TARGET("avx2")
+inline std::int32_t signed_sum_avx2(__m128i v) {
+    const __m128i s = _mm_sad_epu8(_mm_xor_si128(v, _mm_set1_epi8(-128)), _mm_setzero_si128());
+    return _mm_cvtsi128_si32(s) + _mm_extract_epi16(s, 4) - 16 * 128;
+}
+
+// encode_block (below) on AVX2, a finite column's: the same bytes. X's magnitudes and their OR have the same top bit,
+// so the OR alone tells whether every X / 2^shift stays below 2^15.
+INFERNIX_TARGET("avx2")
+void encode_blocks_avx2(const std::uint16_t* v, int emax, int block_begin, int block_end, A16CpuBlock* out,
+                        std::uint8_t* narrow) {
+    const auto store = [](void* p, __m128i a) { _mm_store_si128(static_cast<__m128i*>(p), a); };
+    for (int b = block_begin; b < block_end; ++b) {
+        __m256i m0, m1;
+        const __m256i x0 = eight_x_avx2(v + 16 * b, emax, m0), x1 = eight_x_avx2(v + 16 * b + 8, emax, m1);
+        A16CpuBlock& o  = out[b];
+        const Limbs x   = limbs_avx2(x0, x1);
+        store(o.lo, x.b0);
+        store(o.mid, x.b1);
+        store(o.hi, x.b2);
+        o.wide_bias     = kBias * signed_sum_avx2(x.b2);
+        const __m256i m = _mm256_or_si256(m0, m1);
+        __m128i any     = _mm_or_si128(_mm256_castsi256_si128(m), _mm256_extracti128_si256(m, 1));
+        any             = _mm_or_si128(any, _mm_unpackhi_epi64(any, any));
+        const auto bits = static_cast<std::uint32_t>(_mm_cvtsi128_si32(any) | _mm_extract_epi32(any, 1));
+        const int shift = bits == 0 ? 0 : std::countr_zero(bits);
+        narrow[b]       = (bits >> shift) <= 32767U ? 1 : 0;
+        if (narrow[b] == 0) { continue; }
+        const __m128i count = _mm_cvtsi32_si128(shift);
+        const Limbs y       = limbs_avx2(_mm256_sra_epi32(x0, count), _mm256_sra_epi32(x1, count));
+        store(o.nlo, y.b0);
+        store(o.nmid, y.b1);
+        o.narrow_bias = kBias * signed_sum_avx2(y.b1);
+        o.shift       = shift;
     }
 }
-#endif
 
-using BlockX = void (*)(const std::uint16_t*, int, std::int32_t*);
-
-BlockX block_x_function() {
-#if defined(INFERNIX_MOE_X86)
-    if (cpu_isa_supported(CpuIsa::kAvx2)) { return block_x_avx2; }
-#endif
-    return block_x_scalar;
+// canon::a16_column_exponent of a column of whole blocks.
+INFERNIX_TARGET("avx2")
+int column_exponent_avx2(const std::uint16_t* v, int n) {
+    __m256i key = _mm256_setzero_si256();
+    for (int j = 0; j < n; j += 16) {
+        key = _mm256_max_epu16(key, _mm256_and_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(v + j)),
+                                                     _mm256_set1_epi16(0x7FFF)));
+    }
+    alignas(32) std::uint16_t lanes[16];
+    _mm256_store_si256(reinterpret_cast<__m256i*>(lanes), key);
+    return canon::a16_column_exponent(lanes, 16);
 }
+#endif
 
 // One block into `out` and its narrow flag: X, its canonical limbs (line 1), and where every X / 2^shift fits
 // [-32767, 32767] (shift = the trailing zeros its X share) Y = X >> shift in two limbs (line 0, else unwritten).
-void encode_block(const std::uint16_t* v, int emax, A16CpuBlock& out, std::uint8_t& narrow, BlockX block_x) {
-    alignas(32) std::int32_t x[16];
+void encode_block(const std::uint16_t* v, int emax, A16CpuBlock& out, std::uint8_t& narrow) {
+    std::int32_t x[16];
     if (emax == canon::kA16NonFinite) { // a non-finite column encodes as zeros (canon::a16_block)
         std::memset(x, 0, sizeof(x));
     } else {
-        block_x(v, emax, x);
+        block_x_scalar(v, emax, x);
     }
     std::uint32_t bits = 0, peak = 0;
     std::int32_t hi_sum = 0;
@@ -652,21 +709,30 @@ void encode_block(const std::uint16_t* v, int emax, A16CpuBlock& out, std::uint8
 
 A16CpuBlock a16_cpu_block(const std::uint16_t* v_bf16, int emax, std::uint8_t& narrow) {
     A16CpuBlock out{};
-    encode_block(v_bf16, emax, out, narrow, block_x_function());
+    encode_a16_blocks(v_bf16, emax, 0, 1, &out, &narrow);
     return out;
 }
 
 int encode_a16(const std::uint16_t* v, int n, A16CpuBlock* out, std::uint8_t* narrow) {
     if (n <= 0 || n % 16 != 0) { throw std::invalid_argument("offloaded_moe: A16 columns hold whole blocks"); }
+#if defined(INFERNIX_MOE_X86)
+    const int emax = cpu_isa_supported(CpuIsa::kAvx2) ? column_exponent_avx2(v, n) : canon::a16_column_exponent(v, n);
+#else
     const int emax = canon::a16_column_exponent(v, n);
+#endif
     encode_a16_blocks(v, emax, 0, n / 16, out, narrow);
     return emax;
 }
 
 void encode_a16_blocks(const std::uint16_t* v, int emax, int block_begin, int block_end, A16CpuBlock* out,
                        std::uint8_t* narrow) {
-    static const BlockX block_x = block_x_function();
-    for (int b = block_begin; b < block_end; ++b) { encode_block(v + 16 * b, emax, out[b], narrow[b], block_x); }
+#if defined(INFERNIX_MOE_X86)
+    if (emax != canon::kA16NonFinite && cpu_isa_supported(CpuIsa::kAvx2)) {
+        encode_blocks_avx2(v, emax, block_begin, block_end, out, narrow);
+        return;
+    }
+#endif
+    for (int b = block_begin; b < block_end; ++b) { encode_block(v + 16 * b, emax, out[b], narrow[b]); }
 }
 
 // From this many columns the SIMD kernels run as two column groups of at most four (candidates YK-06). AVX2 /

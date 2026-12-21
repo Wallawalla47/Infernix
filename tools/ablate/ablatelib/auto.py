@@ -1,4 +1,4 @@
-"""auto: from two prompt lists to an exported sidecar in one resumable command (what the launcher's Ablation page runs),
+"""auto: from two prompt lists to an exported sidecar in one resumable command,
 and choose: another trial of the same study, graded and exported the same way.
 
 auto runs doctor, prompts, capture, direction, the fit until the study holds --trials trials (fit.py: two objectives,

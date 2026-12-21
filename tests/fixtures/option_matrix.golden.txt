@@ -8,7 +8,7 @@ mistral5	(no options)	ok
 muse-glimmer	(no options)	ok
 qwen35-dense	--lora adapter	ok
 qwen35-moe	--lora adapter	ok
-qwen35-moe-offloaded	--lora adapter	refused: LoRA adapter adapter is refused on Qwen3.5 with offloaded experts
+qwen35-moe-offloaded	--lora adapter	ok
 flash-next	--lora adapter	ok
 qwen4-moe	--lora adapter	ok
 inkling2	--lora adapter	ok
