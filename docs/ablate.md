@@ -91,6 +91,7 @@ A sidecar is one [safetensors](https://huggingface.co/docs/safetensors) file, `N
 | metadata `format` | `ablate-direction-v3` |
 | metadata `config` | one JSON object, as text: the cut's fields below |
 | tensor `direction` | F32 `[1, hidden]` (one row for every layer) or `[num_hidden_layers, hidden]` (one row a layer). `hidden` is the model's hidden size: 6656 on Muse Glimmer 1.5, 5120 on the 27Bs, 3072 on the 122B-A10B, 2560 on Qwen3.8-Flash-Next, 2304 on Inkling 2 Mini, 2048 on the 35B-A3B |
+| tensors `direction_attn`, `direction_mlp` | F32 `[1, hidden]` or `[num_hidden_layers, hidden]` each, one stack per lane instead of the shared `direction`. Both or neither: a lane without its own stack reads the shared `direction`. Each lane's stack is normalized against its own lane's cuts. This is how Muse Glimmer's OpenUncensored fit is stored: attn and mlp vectors fitted separately, per layer (dots 0.92-0.98, distinct enough to keep apart) |
 | tensor `gate` | F32 `[gate layers, hidden]`: the gate's rows, one unit row a gate layer, used as stored; present exactly when the config has a `gate` |
 
 The config's fields:

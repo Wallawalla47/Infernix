@@ -27,8 +27,8 @@ struct AblateParameters {
     using Lane = artifact::AblateSidecar::Lane;
 
     DeviceBuffer direction;                              // FP32 [rows, H]: one shared row, or one per layer
+    std::array<DeviceBuffer, 2> direction_lane;          // per-lane stacks, when the sidecar carries them; unused otherwise
     std::vector<std::array<ops::DirectionCut, 2>> cuts; // [visit][Lane]: inactive where the lane is uncut
-
     // A visit's cut (on a model without a loop, the visit is the layer).
     [[nodiscard]] ops::DirectionCut cut(std::uint32_t visit, Lane lane) const noexcept {
         return visit < cuts.size() ? cuts[visit][static_cast<std::size_t>(lane)] : ops::DirectionCut{};

@@ -53,8 +53,13 @@ public:
     bool per_layer_direction  = false;
     std::string generation;  // provenance, flattened to one line for the startup log
     std::string artifact_id; // the artifact the direction was fitted on; empty when the sidecar names none
-
     std::vector<float> d_host; // shared: [H]; per-layer stack: [n_layers * H]; every row unit length or zero
+    // Per-lane direction stacks (tensors `direction_attn` / `direction_mlp`), when the file carries them instead of
+    // (or beside) `direction`: [lane][row * H], each stack [1, H] shared or [n_layers, H] per layer. A lane reads its
+    // own stack when present, else the shared `direction` row.
+    std::array<std::vector<float>, 2> d_lane_host;
+    std::array<bool, 2>               per_layer_direction_lane{};
+    [[nodiscard]] bool lane_directions() const noexcept { return !d_lane_host[static_cast<std::size_t>(Lane::Attn)].empty(); }
     std::vector<std::uint32_t> passes; // [layer]: how many times one forward runs the layer (1 outside a loop)
     // [lane][layer][pass]; layers absent from a table are 0 on every pass (no cut on that lane).
     std::array<std::vector<std::vector<float>>, 2> alpha;
@@ -103,6 +108,14 @@ public:
     [[nodiscard]] std::uint32_t layers_cut(Lane lane) const noexcept;
     // Direction rows: one shared vector, or one per layer.
     [[nodiscard]] std::uint32_t rows() const noexcept { return per_layer_direction ? n_layers : 1U; }
+    // Row offset into a lane's direction: its own stack when the file carries one, else the shared row.
+    [[nodiscard]] std::size_t d_row_offset(const std::uint32_t layer, const Lane lane) const noexcept {
+        const std::size_t li = static_cast<std::size_t>(lane >= Lane::kLanes ? Lane::Mlp : lane);
+        if (lane_directions()) {
+            return per_layer_direction_lane[li] ? static_cast<std::size_t>(layer) * hidden_size : 0U;
+        }
+        return per_layer_direction ? static_cast<std::size_t>(layer) * hidden_size : 0U;
+    }
     // Row offset into the direction: one row per layer for a stack, always row 0 when shared. One expression serves
     // the host view and a model's device copy, so the two can never walk differently.
     [[nodiscard]] std::size_t d_row_offset(const std::uint32_t layer) const noexcept {

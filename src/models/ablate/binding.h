@@ -27,7 +27,10 @@ struct AblateSidecarBinding {
     [[nodiscard]] std::string artifact_mismatch(const artifact::ArtifactId& loaded) const;
     // The device bytes the direction takes (prepare_ablate's copy): what a plan counts before anything is allocated.
     [[nodiscard]] std::uint64_t device_bytes() const noexcept {
-        return static_cast<std::uint64_t>(sidecar.d_host.size()) * sizeof(float);
+        std::uint64_t bytes = 0;
+        if (!sidecar.lane_directions()) { bytes += static_cast<std::uint64_t>(sidecar.d_host.size()) * sizeof(float); }
+        for (const auto& stack : sidecar.d_lane_host) { bytes += static_cast<std::uint64_t>(stack.size()) * sizeof(float); }
+        return bytes;
     }
 };
 

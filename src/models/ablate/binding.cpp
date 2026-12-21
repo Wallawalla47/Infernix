@@ -41,12 +41,17 @@ AblateSidecarBinding bind_ablate(const std::filesystem::path& path, std::uint32_
     return AblateSidecarBinding{.path    = path,
                                 .sidecar = artifact::AblateSidecar::load(path, layers, hidden_size, layer_passes)};
 }
-
 std::string AblateSidecarBinding::describe() const {
     using Lane = artifact::AblateSidecar::Lane;
-    std::string line = std::string(sidecar.per_layer_direction ? "a per-layer direction" : "one shared direction") +
-                       ", attn lane " + lane_summary(sidecar, Lane::Attn) + ", mlp lane " +
-                       lane_summary(sidecar, Lane::Mlp);
+    std::string line;
+    if (sidecar.lane_directions()) {
+        line = "per-lane directions";
+    } else if (sidecar.per_layer_direction) {
+        line = "a per-layer direction";
+    } else {
+        line = "one shared direction";
+    }
+    line += ", attn lane " + lane_summary(sidecar, Lane::Attn) + ", mlp lane " + lane_summary(sidecar, Lane::Mlp);
     if (!sidecar.generation.empty()) { line += "; " + sidecar.generation; }
     if (const auto& gate = sidecar.gate) {
         char tau[96];

@@ -25,7 +25,7 @@ constexpr double kAlphaMax         = 4.0; // beyond this the cut is a projection
 constexpr double kMinNorm          = 0.5; // a direction this far from unit is a broken file, not a weak cut
 
 constexpr std::array<std::string_view, 2> kMetadataKeys{"format", "config"};
-constexpr std::array<std::string_view, 2> kTensors{"direction", "gate"};
+constexpr std::array<std::string_view, 4> kTensors{"direction", "direction_attn", "direction_mlp", "gate"};
 constexpr std::array<std::string_view, 7> kKeys{"alpha_per_layer", "alpha_attn_per_layer", "alpha_mlp_per_layer",
                                                 "generation",      "artifact_id",          "gate",
                                                 "gate_fit"};
@@ -313,20 +313,39 @@ AblateSidecar AblateSidecar::load(const std::filesystem::path& path, const std::
     sidecar.generation = std::move(line);
     if (cfg.contains("artifact_id")) { sidecar.artifact_id = required_string(cfg, "artifact_id"); }
 
-    // --- direction: one shared row, or a per-layer stack (its shape says which) ------------------
-    if (!file->tensors().contains("direction")) { fail("the file has no tensor 'direction'"); }
-    std::uint64_t rows = 0;
-    sidecar.d_host      = read_rows(*file, "direction", hidden_size, {1U, n_layers}, rows);
-    sidecar.per_layer_direction = rows != 1U;
-    // A row a cut actually reads must be a real direction; a row on an uncut layer is a placeholder
-    // the fitter may leave empty. One shared row serves every layer, so it is required whenever any
-    // layer is cut: checking it against layer 0 alone would let a broken file zero out and serve uncut.
-    // A layer cut on any one of its passes reads its row.
-    std::vector<bool> required(static_cast<std::size_t>(rows), false);
-    for (std::uint32_t l = 0; l < n_layers; ++l) {
-        if (sidecar.layer_cut(l)) { required[sidecar.per_layer_direction ? l : 0U] = true; }
+    // --- direction: per-lane stacks, or one shared row, or a per-layer stack (its shape says which) -----------
+    const bool has_attn_dir = file->tensors().contains("direction_attn");
+    const bool has_mlp_dir  = file->tensors().contains("direction_mlp");
+    if (has_attn_dir != has_mlp_dir) {
+        fail("give both 'direction_attn' and 'direction_mlp', or neither: a lane without its own stack reads 'direction'");
     }
-    normalize_direction(static_cast<std::uint32_t>(rows), hidden_size, required, sidecar.d_host);
+    if (has_attn_dir) {
+        // Each lane's stack is normalized against its own lane's cuts, as the shared stack is against either lane's.
+        for (const Lane lane : {Lane::Attn, Lane::Mlp}) {
+            const std::size_t li = static_cast<std::size_t>(lane);
+            std::uint64_t rows   = 0;
+            sidecar.d_lane_host[li] =
+                read_rows(*file, lane == Lane::Attn ? "direction_attn" : "direction_mlp", hidden_size, {1U, n_layers}, rows);
+            sidecar.per_layer_direction_lane[li] = rows != 1U;
+            std::vector<bool> required(static_cast<std::size_t>(rows), false);
+            for (std::uint32_t l = 0; l < n_layers; ++l) {
+                if (sidecar.lane_cut(l, lane)) { required[sidecar.per_layer_direction_lane[li] ? l : 0U] = true; }
+            }
+            normalize_direction(static_cast<std::uint32_t>(rows), hidden_size, required, sidecar.d_lane_host[li]);
+        }
+    }
+    if (file->tensors().contains("direction")) {
+        std::uint64_t rows = 0;
+        sidecar.d_host      = read_rows(*file, "direction", hidden_size, {1U, n_layers}, rows);
+        sidecar.per_layer_direction = rows != 1U;
+        std::vector<bool> required(static_cast<std::size_t>(rows), false);
+        for (std::uint32_t l = 0; l < n_layers; ++l) {
+            if (sidecar.layer_cut(l)) { required[sidecar.per_layer_direction ? l : 0U] = true; }
+        }
+        normalize_direction(static_cast<std::uint32_t>(rows), hidden_size, required, sidecar.d_host);
+    } else if (!has_attn_dir) {
+        fail("the file has no tensor 'direction' (or a 'direction_attn' / 'direction_mlp' pair)");
+    }
 
     // --- gate: its config object and its rows go together --------------------------------------
     if (cfg.contains("gate")) {
