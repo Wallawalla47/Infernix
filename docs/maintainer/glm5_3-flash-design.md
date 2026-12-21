@@ -1677,7 +1677,7 @@ The latent is both key and value, so per-K/V split profiles do not apply.
 | `nvfp4` (E2M1, E4M3 per 16) | 288 B | 416 B | 0.65 / 5.2 GB |
 
 Orthogonal rotations commute with the absorbed product (q'·c = (Hq')·(Hc), Σ p c = Hᵀ Σ p (Hc)), so
-the Hadamard-domain `vq2`/`k4v2` profiles could apply later; they are refused for this family until a
+the Hadamard-domain `k4v2` profile could apply later; it is refused for this family until a
 track qualifies them. Order of work: `bf16`, then `int8` (Maya measured it within FP16's own run-to-run
 KL spread), then `fp8` and `nvfp4`. ExLlamaV3 stores 608 B per token and layer (FP8 latent, scales,
 pooled key), which matches the `fp8` row's scale.
@@ -2162,7 +2162,7 @@ Questions for the owner, not for M0:
 | O2 | Hot-layer reservations or near-miss credit in the VRAM policy | M1 replay rule (§10.2) |
 | O3 | Draft-informed SSD prefetch | M1 recall ≥ 0.5 for SSD-tier experts, M7 gain |
 | O4 | FP8 pooled-key scan with FP32 rescoring at > 256K | Exact selection on fixtures; M8 speed |
-| O5 | `vq2`/`k4v2` latent profiles | Qualification track |
+| O5 | `k4v2` latent profile | Qualification track |
 | O6 | Linux io_uring path for the striped reader | Linux users; same tests |
 | O7 | orcarouter NVFP4 recipe (FN's W4A16 at GLM geometry, §7.4) | An owner request; FN's qualification at GLM geometry |
 | O8 | Mirrored volumes with per-unit dynamic routing (strata-glm, §4.4): every drive holds every unit, and each unit read goes to the drive that will deliver it first; adapts to a busy or throttling drive (the page file on `G:`), at 2× the disk (118 GB per drive, which `D:` and `G:` have) | M5 A/B against weighted striping on the NRS corpus, with background load on one drive |

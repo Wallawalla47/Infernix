@@ -33,7 +33,6 @@ constexpr std::array kQualified{
     Qualification{FastPath::PromptPv8, {24, ActivationClass::A4, KvCacheStorage::Int8Group64, kNvfp4}},
     Qualification{FastPath::PromptPv8, {24, ActivationClass::A4, KvCacheStorage::Nvfp4Group16, kNvfp4}},
     Qualification{FastPath::PromptPv8, {24, ActivationClass::A4, KvCacheStorage::Fp8KeyNvfp4Value, kNvfp4}},
-    Qualification{FastPath::PromptPv8, {24, ActivationClass::A4, KvCacheStorage::Vq2, kNvfp4}},
     Qualification{FastPath::PromptPv8, {24, ActivationClass::A4, KvCacheStorage::Q4KeyVq2Value, kNvfp4}},
     // The request-coupling paths, qualified jointly per KV format at concurrency 8, DFlash2 with
     // n-gram copies at concurrency 4, and off-grid and endpoint cache resumes (2026-10-14).
@@ -77,28 +76,18 @@ constexpr std::array kQualified{
     Qualification{FastPath::BatchedA8ResidualDecode,
                   {24, ActivationClass::A4, KvCacheStorage::Q4KeyVq2Value, kNvfp4}},
     // Wider prefill steps while no lane waits to decode: the idle width (3,584) against 896- and
-    // 1,792-token chunks, prefill gate, quick corpus (2026-10-15; BF16, FP8 and VQ2 2026-10-16).
+    // 1,792-token chunks, prefill gate, quick corpus (2026-10-15; BF16 and FP8 2026-10-16).
     Qualification{FastPath::IdleWidePrefill, {24, ActivationClass::A4, KvCacheStorage::BFloat16, kNvfp4}},
     Qualification{FastPath::IdleWidePrefill, {24, ActivationClass::A4, KvCacheStorage::Int8Group64, kNvfp4}},
     Qualification{FastPath::IdleWidePrefill, {24, ActivationClass::A4, KvCacheStorage::Fp8E4M3Row256, kNvfp4}},
     Qualification{FastPath::IdleWidePrefill, {24, ActivationClass::A4, KvCacheStorage::Nvfp4Group16, kNvfp4}},
     Qualification{FastPath::IdleWidePrefill, {24, ActivationClass::A4, KvCacheStorage::Fp8KeyNvfp4Value, kNvfp4}},
-    Qualification{FastPath::IdleWidePrefill, {24, ActivationClass::A4, KvCacheStorage::Vq2, kNvfp4}},
     Qualification{FastPath::IdleWidePrefill, {24, ActivationClass::A4, KvCacheStorage::Q4KeyVq2Value, kNvfp4}},
     // Preemption with Replay under a two-lane pool at concurrency 8 (2026-10-14).
     Qualification{FastPath::Preemption, {24, ActivationClass::A4, KvCacheStorage::Int8Group64, kNvfp4}},
     Qualification{FastPath::Preemption, {24, ActivationClass::A4, KvCacheStorage::Nvfp4Group16, kNvfp4}},
     Qualification{FastPath::Preemption, {24, ActivationClass::A4, KvCacheStorage::Fp8KeyNvfp4Value, kNvfp4}},
     Qualification{FastPath::Preemption, {24, ActivationClass::A4, KvCacheStorage::Q4KeyVq2Value, kNvfp4}},
-    // VQ2 KV: every request-coupling path and both residual profiles, jointly in the plain, spec,
-    // cache and preemption arms (2026-10-15).
-    Qualification{FastPath::BatchedDecode, {24, ActivationClass::A4, KvCacheStorage::Vq2, kNvfp4}},
-    Qualification{FastPath::BatchSplitAttention, {24, ActivationClass::A4, KvCacheStorage::Vq2, kNvfp4}},
-    Qualification{FastPath::AdaptiveSpeculation, {24, ActivationClass::A4, KvCacheStorage::Vq2, kNvfp4}},
-    Qualification{FastPath::FreeCacheResume, {24, ActivationClass::A4, KvCacheStorage::Vq2, kNvfp4}},
-    Qualification{FastPath::BatchedA4ResidualDecode, {24, ActivationClass::A4, KvCacheStorage::Vq2, kNvfp4}},
-    Qualification{FastPath::BatchedA8ResidualDecode, {24, ActivationClass::A4, KvCacheStorage::Vq2, kNvfp4}},
-    Qualification{FastPath::Preemption, {24, ActivationClass::A4, KvCacheStorage::Vq2, kNvfp4}},
     // BF16 and FP8 KV: the same paths, jointly in the spec, cache and preemption arms at 512
     // segments (the preemption arm also covers eight requests per round; 2026-10-15).
     Qualification{FastPath::BatchedDecode, {24, ActivationClass::A4, KvCacheStorage::BFloat16, kNvfp4}},
@@ -128,7 +117,6 @@ constexpr std::array kQualified{
     Qualification{FastPath::GdnF16Accumulate, {24, ActivationClass::A4, KvCacheStorage::Fp8E4M3Row256, kNvfp4}},
     Qualification{FastPath::GdnF16Accumulate, {24, ActivationClass::A4, KvCacheStorage::Nvfp4Group16, kNvfp4}},
     Qualification{FastPath::GdnF16Accumulate, {24, ActivationClass::A4, KvCacheStorage::Fp8KeyNvfp4Value, kNvfp4}},
-    Qualification{FastPath::GdnF16Accumulate, {24, ActivationClass::A4, KvCacheStorage::Vq2, kNvfp4}},
     Qualification{FastPath::GdnF16Accumulate, {24, ActivationClass::A4, KvCacheStorage::Q4KeyVq2Value, kNvfp4}},
     // The groupwise Qwen3.8-27B (24 heads, 16-bit activations, groupwise Q4 gate/up) by composition
     // (model-quality.md 6.1, 2026-10-18): prompt-pv8 changes only the prompt attention kernels it
@@ -137,7 +125,6 @@ constexpr std::array kQualified{
     Qualification{FastPath::PromptPv8, {24, ActivationClass::A16, KvCacheStorage::Int8Group64, kQ4}},
     Qualification{FastPath::PromptPv8, {24, ActivationClass::A16, KvCacheStorage::Nvfp4Group16, kQ4}},
     Qualification{FastPath::PromptPv8, {24, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value, kQ4}},
-    Qualification{FastPath::PromptPv8, {24, ActivationClass::A16, KvCacheStorage::Vq2, kQ4}},
     Qualification{FastPath::PromptPv8, {24, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value, kQ4}},
     // The groupwise 27B, its own evidence (2026-10-18). idle-wide-prefill with prompt-pv8 and gdn-f16-accumulate:
     // prefill gate (quick corpus, INT8, 896/1,792 against 3,584) passes; pp16384 +3.31 % and +0.12 %,
@@ -149,14 +136,12 @@ constexpr std::array kQualified{
     Qualification{FastPath::IdleWidePrefill, {24, ActivationClass::A16, KvCacheStorage::Fp8E4M3Row256, kQ4}},
     Qualification{FastPath::IdleWidePrefill, {24, ActivationClass::A16, KvCacheStorage::Nvfp4Group16, kQ4}},
     Qualification{FastPath::IdleWidePrefill, {24, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value, kQ4}},
-    Qualification{FastPath::IdleWidePrefill, {24, ActivationClass::A16, KvCacheStorage::Vq2, kQ4}},
     Qualification{FastPath::IdleWidePrefill, {24, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value, kQ4}},
     Qualification{FastPath::GdnF16Accumulate, {24, ActivationClass::A16, KvCacheStorage::BFloat16, kQ4}},
     Qualification{FastPath::GdnF16Accumulate, {24, ActivationClass::A16, KvCacheStorage::Int8Group64, kQ4}},
     Qualification{FastPath::GdnF16Accumulate, {24, ActivationClass::A16, KvCacheStorage::Fp8E4M3Row256, kQ4}},
     Qualification{FastPath::GdnF16Accumulate, {24, ActivationClass::A16, KvCacheStorage::Nvfp4Group16, kQ4}},
     Qualification{FastPath::GdnF16Accumulate, {24, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value, kQ4}},
-    Qualification{FastPath::GdnF16Accumulate, {24, ActivationClass::A16, KvCacheStorage::Vq2, kQ4}},
     Qualification{FastPath::GdnF16Accumulate, {24, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value, kQ4}},
     // Qwen3.6-35B-A3B (16 heads, 16-bit activations), its own evidence
     // (2026-10-18): the same prefill gate passes; idle-wide-prefill pp16384 +16.9 % (other KV formats
@@ -168,14 +153,12 @@ constexpr std::array kQualified{
     Qualification{FastPath::IdleWidePrefill, {16, ActivationClass::A16, KvCacheStorage::Fp8E4M3Row256}},
     Qualification{FastPath::IdleWidePrefill, {16, ActivationClass::A16, KvCacheStorage::Nvfp4Group16}},
     Qualification{FastPath::IdleWidePrefill, {16, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value}},
-    Qualification{FastPath::IdleWidePrefill, {16, ActivationClass::A16, KvCacheStorage::Vq2}},
     Qualification{FastPath::IdleWidePrefill, {16, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value}},
     Qualification{FastPath::PromptPv8, {16, ActivationClass::A16, KvCacheStorage::Int8Group64}},
     // The 35B's prompt-pv8 on the other formats it serves, each timed (pp16384, 2026-10-18): NVFP4
-    // +1.51 %, K8V4 +1.59 %, VQ2 +0.15 %, K4V2 +0.27 %, every run ahead.
+    // +1.51 %, K8V4 +1.59 %, K4V2 +0.27 %, every run ahead.
     Qualification{FastPath::PromptPv8, {16, ActivationClass::A16, KvCacheStorage::Nvfp4Group16}},
     Qualification{FastPath::PromptPv8, {16, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value}},
-    Qualification{FastPath::PromptPv8, {16, ActivationClass::A16, KvCacheStorage::Vq2}},
     Qualification{FastPath::PromptPv8, {16, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value}},
     // The groupwise 27B's and the 35B-A3B's request-coupling paths, once their reproducible routes became
     // request-invariant (2026-10-22): each timed faster alone (ABBA, serve: free-cache-resume second-turn
@@ -187,21 +170,18 @@ constexpr std::array kQualified{
     Qualification{FastPath::AdaptiveSpeculation, {24, ActivationClass::A16, KvCacheStorage::Fp8E4M3Row256, kQ4}},
     Qualification{FastPath::AdaptiveSpeculation, {24, ActivationClass::A16, KvCacheStorage::Nvfp4Group16, kQ4}},
     Qualification{FastPath::AdaptiveSpeculation, {24, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value, kQ4}},
-    Qualification{FastPath::AdaptiveSpeculation, {24, ActivationClass::A16, KvCacheStorage::Vq2, kQ4}},
     Qualification{FastPath::AdaptiveSpeculation, {24, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value, kQ4}},
     Qualification{FastPath::FreeCacheResume, {24, ActivationClass::A16, KvCacheStorage::BFloat16, kQ4}},
     Qualification{FastPath::FreeCacheResume, {24, ActivationClass::A16, KvCacheStorage::Int8Group64, kQ4}},
     Qualification{FastPath::FreeCacheResume, {24, ActivationClass::A16, KvCacheStorage::Fp8E4M3Row256, kQ4}},
     Qualification{FastPath::FreeCacheResume, {24, ActivationClass::A16, KvCacheStorage::Nvfp4Group16, kQ4}},
     Qualification{FastPath::FreeCacheResume, {24, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value, kQ4}},
-    Qualification{FastPath::FreeCacheResume, {24, ActivationClass::A16, KvCacheStorage::Vq2, kQ4}},
     Qualification{FastPath::FreeCacheResume, {24, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value, kQ4}},
     Qualification{FastPath::Preemption, {24, ActivationClass::A16, KvCacheStorage::BFloat16, kQ4}},
     Qualification{FastPath::Preemption, {24, ActivationClass::A16, KvCacheStorage::Int8Group64, kQ4}},
     Qualification{FastPath::Preemption, {24, ActivationClass::A16, KvCacheStorage::Fp8E4M3Row256, kQ4}},
     Qualification{FastPath::Preemption, {24, ActivationClass::A16, KvCacheStorage::Nvfp4Group16, kQ4}},
     Qualification{FastPath::Preemption, {24, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value, kQ4}},
-    Qualification{FastPath::Preemption, {24, ActivationClass::A16, KvCacheStorage::Vq2, kQ4}},
     Qualification{FastPath::Preemption, {24, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value, kQ4}},
     // The groupwise 27B's one-column rounds on batched-decode's routes (2026-10-22): one request decodes
     // +14.5 % (end to end +13.9 %), four +0.05 % (ABBA, INT8, pp512 + tg512), gated per KV format on plain
@@ -211,28 +191,24 @@ constexpr std::array kQualified{
     Qualification{FastPath::SingleColumnDecode, {24, ActivationClass::A16, KvCacheStorage::Fp8E4M3Row256, kQ4}},
     Qualification{FastPath::SingleColumnDecode, {24, ActivationClass::A16, KvCacheStorage::Nvfp4Group16, kQ4}},
     Qualification{FastPath::SingleColumnDecode, {24, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value, kQ4}},
-    Qualification{FastPath::SingleColumnDecode, {24, ActivationClass::A16, KvCacheStorage::Vq2, kQ4}},
     Qualification{FastPath::SingleColumnDecode, {24, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value, kQ4}},
     Qualification{FastPath::AdaptiveSpeculation, {16, ActivationClass::A16, KvCacheStorage::BFloat16}},
     Qualification{FastPath::AdaptiveSpeculation, {16, ActivationClass::A16, KvCacheStorage::Int8Group64}},
     Qualification{FastPath::AdaptiveSpeculation, {16, ActivationClass::A16, KvCacheStorage::Fp8E4M3Row256}},
     Qualification{FastPath::AdaptiveSpeculation, {16, ActivationClass::A16, KvCacheStorage::Nvfp4Group16}},
     Qualification{FastPath::AdaptiveSpeculation, {16, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value}},
-    Qualification{FastPath::AdaptiveSpeculation, {16, ActivationClass::A16, KvCacheStorage::Vq2}},
     Qualification{FastPath::AdaptiveSpeculation, {16, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value}},
     Qualification{FastPath::FreeCacheResume, {16, ActivationClass::A16, KvCacheStorage::BFloat16}},
     Qualification{FastPath::FreeCacheResume, {16, ActivationClass::A16, KvCacheStorage::Int8Group64}},
     Qualification{FastPath::FreeCacheResume, {16, ActivationClass::A16, KvCacheStorage::Fp8E4M3Row256}},
     Qualification{FastPath::FreeCacheResume, {16, ActivationClass::A16, KvCacheStorage::Nvfp4Group16}},
     Qualification{FastPath::FreeCacheResume, {16, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value}},
-    Qualification{FastPath::FreeCacheResume, {16, ActivationClass::A16, KvCacheStorage::Vq2}},
     Qualification{FastPath::FreeCacheResume, {16, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value}},
     Qualification{FastPath::Preemption, {16, ActivationClass::A16, KvCacheStorage::BFloat16}},
     Qualification{FastPath::Preemption, {16, ActivationClass::A16, KvCacheStorage::Int8Group64}},
     Qualification{FastPath::Preemption, {16, ActivationClass::A16, KvCacheStorage::Fp8E4M3Row256}},
     Qualification{FastPath::Preemption, {16, ActivationClass::A16, KvCacheStorage::Nvfp4Group16}},
     Qualification{FastPath::Preemption, {16, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value}},
-    Qualification{FastPath::Preemption, {16, ActivationClass::A16, KvCacheStorage::Vq2}},
     Qualification{FastPath::Preemption, {16, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value}},
     // --draft-tokens auto's policy with the learned round cost (2026-10-18, INT8 KV). It changes no
     // kernel: each round's verify width is one a fixed --draft-tokens K already runs, through routes
@@ -246,14 +222,12 @@ constexpr std::array kQualified{
     Qualification{FastPath::AdaptiveMtp, {24, ActivationClass::A4, KvCacheStorage::Fp8E4M3Row256, kNvfp4}},
     Qualification{FastPath::AdaptiveMtp, {24, ActivationClass::A4, KvCacheStorage::Nvfp4Group16, kNvfp4}},
     Qualification{FastPath::AdaptiveMtp, {24, ActivationClass::A4, KvCacheStorage::Fp8KeyNvfp4Value, kNvfp4}},
-    Qualification{FastPath::AdaptiveMtp, {24, ActivationClass::A4, KvCacheStorage::Vq2, kNvfp4}},
     Qualification{FastPath::AdaptiveMtp, {24, ActivationClass::A4, KvCacheStorage::Q4KeyVq2Value, kNvfp4}},
     Qualification{FastPath::AdaptiveMtp, {16, ActivationClass::A16, KvCacheStorage::BFloat16}},
     Qualification{FastPath::AdaptiveMtp, {16, ActivationClass::A16, KvCacheStorage::Int8Group64}},
     Qualification{FastPath::AdaptiveMtp, {16, ActivationClass::A16, KvCacheStorage::Fp8E4M3Row256}},
     Qualification{FastPath::AdaptiveMtp, {16, ActivationClass::A16, KvCacheStorage::Nvfp4Group16}},
     Qualification{FastPath::AdaptiveMtp, {16, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value}},
-    Qualification{FastPath::AdaptiveMtp, {16, ActivationClass::A16, KvCacheStorage::Vq2}},
     Qualification{FastPath::AdaptiveMtp, {16, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value}},
     // --draft-tokens auto's policy for the block drafters (2026-10-22, INT8 KV). Like adaptive-mtp it
     // changes no kernel: each round verifies leading drafts of a block a fixed --draft-tokens K
@@ -266,14 +240,12 @@ constexpr std::array kQualified{
     Qualification{FastPath::AdaptiveDFlash, {24, ActivationClass::A4, KvCacheStorage::Fp8E4M3Row256, kNvfp4}},
     Qualification{FastPath::AdaptiveDFlash, {24, ActivationClass::A4, KvCacheStorage::Nvfp4Group16, kNvfp4}},
     Qualification{FastPath::AdaptiveDFlash, {24, ActivationClass::A4, KvCacheStorage::Fp8KeyNvfp4Value, kNvfp4}},
-    Qualification{FastPath::AdaptiveDFlash, {24, ActivationClass::A4, KvCacheStorage::Vq2, kNvfp4}},
     Qualification{FastPath::AdaptiveDFlash, {24, ActivationClass::A4, KvCacheStorage::Q4KeyVq2Value, kNvfp4}},
     Qualification{FastPath::AdaptiveDFlash, {16, ActivationClass::A16, KvCacheStorage::BFloat16}},
     Qualification{FastPath::AdaptiveDFlash, {16, ActivationClass::A16, KvCacheStorage::Int8Group64}},
     Qualification{FastPath::AdaptiveDFlash, {16, ActivationClass::A16, KvCacheStorage::Fp8E4M3Row256}},
     Qualification{FastPath::AdaptiveDFlash, {16, ActivationClass::A16, KvCacheStorage::Nvfp4Group16}},
     Qualification{FastPath::AdaptiveDFlash, {16, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value}},
-    Qualification{FastPath::AdaptiveDFlash, {16, ActivationClass::A16, KvCacheStorage::Vq2}},
     Qualification{FastPath::AdaptiveDFlash, {16, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value}},
     // batched-a8-decode (wide rounds' FP8 projections at the artifact's single-term 8-bit activations,
     // ahead of the two-term residual profile) by the owner's decision (2026-10-24), although it failed its
@@ -283,7 +255,6 @@ constexpr std::array kQualified{
     Qualification{FastPath::BatchedA8Decode, {24, ActivationClass::A4, KvCacheStorage::Fp8E4M3Row256, kNvfp4}},
     Qualification{FastPath::BatchedA8Decode, {24, ActivationClass::A4, KvCacheStorage::Nvfp4Group16, kNvfp4}},
     Qualification{FastPath::BatchedA8Decode, {24, ActivationClass::A4, KvCacheStorage::Fp8KeyNvfp4Value, kNvfp4}},
-    Qualification{FastPath::BatchedA8Decode, {24, ActivationClass::A4, KvCacheStorage::Vq2, kNvfp4}},
     Qualification{FastPath::BatchedA8Decode, {24, ActivationClass::A4, KvCacheStorage::Q4KeyVq2Value, kNvfp4}},
     // On by the owner's decision of 2026-10-25 (a new path measured faster goes on by default before its
     // quality gate; the owner may turn it off once the gating regime is settled), in the configuration
@@ -291,25 +262,22 @@ constexpr std::array kQualified{
     // groupwise 27B, INT8 KV: q5-ksplit-mma decode +4.5 % (3 of 3 blocks, +4.48 to +4.54 %), fp16-gdn-state
     // decode +0.7 % (3 of 3, at least +0.70 %); pp4096 neutral for both. NVFP4 27B, INT8 KV: fp16-gdn-state
     // decode +0.7 % (3 of 3, at least +0.67 %), pp8192 neutral. Not the 35B-A3B (fp16-gdn-state one block
-    // -3 %, q5-ksplit-mma neutral). The KV formats below INT8's precision (FP8, NVFP4, K8V4, VQ2, K4V2) take them
+    // -3 %, q5-ksplit-mma neutral). The KV formats below INT8's precision (FP8, NVFP4, K8V4, K4V2) take them
     // too by the owner's decision of 2026-11-01: neither path's kernels read the KV cache.
     Qualification{FastPath::Q5KSplitMma, {24, ActivationClass::A16, KvCacheStorage::Int8Group64, kQ4}},
     Qualification{FastPath::Q5KSplitMma, {24, ActivationClass::A16, KvCacheStorage::Fp8E4M3Row256, kQ4}},
     Qualification{FastPath::Q5KSplitMma, {24, ActivationClass::A16, KvCacheStorage::Nvfp4Group16, kQ4}},
     Qualification{FastPath::Q5KSplitMma, {24, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value, kQ4}},
-    Qualification{FastPath::Q5KSplitMma, {24, ActivationClass::A16, KvCacheStorage::Vq2, kQ4}},
     Qualification{FastPath::Q5KSplitMma, {24, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value, kQ4}},
     Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A16, KvCacheStorage::Int8Group64, kQ4}},
     Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A16, KvCacheStorage::Fp8E4M3Row256, kQ4}},
     Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A16, KvCacheStorage::Nvfp4Group16, kQ4}},
     Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value, kQ4}},
-    Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A16, KvCacheStorage::Vq2, kQ4}},
     Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value, kQ4}},
     Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A4, KvCacheStorage::Int8Group64, kNvfp4}},
     Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A4, KvCacheStorage::Fp8E4M3Row256, kNvfp4}},
     Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A4, KvCacheStorage::Nvfp4Group16, kNvfp4}},
     Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A4, KvCacheStorage::Fp8KeyNvfp4Value, kNvfp4}},
-    Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A4, KvCacheStorage::Vq2, kNvfp4}},
     Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A4, KvCacheStorage::Q4KeyVq2Value, kNvfp4}},
     // gdn-tree-closed-form by the owner's rule of 2026-10-25 (a path measured faster goes on before its gate), where
     // measured (ABBA, RTX 5090, INT8 KV, greedy pp1280+tg256, fixed trees of 16, 6 blocks): NVFP4 27B DFlash2
@@ -321,14 +289,12 @@ constexpr std::array kQualified{
     Qualification{FastPath::GdnTreeClosedForm, {24, ActivationClass::A4, KvCacheStorage::Fp8E4M3Row256, kNvfp4}},
     Qualification{FastPath::GdnTreeClosedForm, {24, ActivationClass::A4, KvCacheStorage::Nvfp4Group16, kNvfp4}},
     Qualification{FastPath::GdnTreeClosedForm, {24, ActivationClass::A4, KvCacheStorage::Fp8KeyNvfp4Value, kNvfp4}},
-    Qualification{FastPath::GdnTreeClosedForm, {24, ActivationClass::A4, KvCacheStorage::Vq2, kNvfp4}},
     Qualification{FastPath::GdnTreeClosedForm, {24, ActivationClass::A4, KvCacheStorage::Q4KeyVq2Value, kNvfp4}},
     Qualification{FastPath::GdnTreeClosedForm, {16, ActivationClass::A16, KvCacheStorage::BFloat16}},
     Qualification{FastPath::GdnTreeClosedForm, {16, ActivationClass::A16, KvCacheStorage::Int8Group64}},
     Qualification{FastPath::GdnTreeClosedForm, {16, ActivationClass::A16, KvCacheStorage::Fp8E4M3Row256}},
     Qualification{FastPath::GdnTreeClosedForm, {16, ActivationClass::A16, KvCacheStorage::Nvfp4Group16}},
     Qualification{FastPath::GdnTreeClosedForm, {16, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value}},
-    Qualification{FastPath::GdnTreeClosedForm, {16, ActivationClass::A16, KvCacheStorage::Vq2}},
     Qualification{FastPath::GdnTreeClosedForm, {16, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value}},
     // expert-a4-residual on the Qwen3.5-122B-A10B (32 heads, 8-bit FP8 activations, offloaded NVFP4 W4A16 experts)
     // by the owner's rule of 2026-10-25 (a path measured faster goes on before its gate): Ornith-1.5-122B MTP
@@ -339,7 +305,6 @@ constexpr std::array kQualified{
     Qualification{FastPath::ExpertA4Residual, {32, ActivationClass::A8, KvCacheStorage::Fp8E4M3Row256, GateUpFormat::NoDenseMlp, true}},
     Qualification{FastPath::ExpertA4Residual, {32, ActivationClass::A8, KvCacheStorage::Nvfp4Group16, GateUpFormat::NoDenseMlp, true}},
     Qualification{FastPath::ExpertA4Residual, {32, ActivationClass::A8, KvCacheStorage::Fp8KeyNvfp4Value, GateUpFormat::NoDenseMlp, true}},
-    Qualification{FastPath::ExpertA4Residual, {32, ActivationClass::A8, KvCacheStorage::Vq2, GateUpFormat::NoDenseMlp, true}},
     Qualification{FastPath::ExpertA4Residual, {32, ActivationClass::A8, KvCacheStorage::Q4KeyVq2Value, GateUpFormat::NoDenseMlp, true}},
     // free-cache-resume on the Qwen3.5-122B-A10B by the same rule: infernix-serve, Ornith-1.5-122B, INT8 KV, a
     // 15,027-token first turn and a short continuing one (2026-11-03, two servers an arm, ABBA): continuing-turn TTFT
@@ -350,7 +315,6 @@ constexpr std::array kQualified{
     Qualification{FastPath::FreeCacheResume, {32, ActivationClass::A8, KvCacheStorage::Fp8E4M3Row256, GateUpFormat::NoDenseMlp, true}},
     Qualification{FastPath::FreeCacheResume, {32, ActivationClass::A8, KvCacheStorage::Nvfp4Group16, GateUpFormat::NoDenseMlp, true}},
     Qualification{FastPath::FreeCacheResume, {32, ActivationClass::A8, KvCacheStorage::Fp8KeyNvfp4Value, GateUpFormat::NoDenseMlp, true}},
-    Qualification{FastPath::FreeCacheResume, {32, ActivationClass::A8, KvCacheStorage::Vq2, GateUpFormat::NoDenseMlp, true}},
     Qualification{FastPath::FreeCacheResume, {32, ActivationClass::A8, KvCacheStorage::Q4KeyVq2Value, GateUpFormat::NoDenseMlp, true}},
     // preemption by the same rule: infernix-serve, Ornith-1.5-122B, INT8 KV, a 16,640-token pool, four concurrent
     // 3,027-token prompts reserving 4,096 output tokens and answering in 98-152 (2026-11-03, two servers an arm,
@@ -362,16 +326,14 @@ constexpr std::array kQualified{
     Qualification{FastPath::Preemption, {32, ActivationClass::A8, KvCacheStorage::Fp8E4M3Row256, GateUpFormat::NoDenseMlp, true}},
     Qualification{FastPath::Preemption, {32, ActivationClass::A8, KvCacheStorage::Nvfp4Group16, GateUpFormat::NoDenseMlp, true}},
     Qualification{FastPath::Preemption, {32, ActivationClass::A8, KvCacheStorage::Fp8KeyNvfp4Value, GateUpFormat::NoDenseMlp, true}},
-    Qualification{FastPath::Preemption, {32, ActivationClass::A8, KvCacheStorage::Vq2, GateUpFormat::NoDenseMlp, true}},
     Qualification{FastPath::Preemption, {32, ActivationClass::A8, KvCacheStorage::Q4KeyVq2Value, GateUpFormat::NoDenseMlp, true}},
     // prompt-pv8 at the 122B's GQA group of 16, by the same rule: Ornith-1.5-122B, pp65536 from one expert state, two
     // rotated runs a format, every run ahead (2026-11-03): INT8 KV 6,588.0 -> 6,678.0 tok/s (+1.37 %), NVFP4 6,810.4
-    // -> 6,971.6 (+2.37 %), K8V4 6,750.3 -> 6,934.2 (+2.73 %), VQ2 6,406.4 -> 6,448.7 (+0.66 %), K4V2 6,365.7 ->
+    // -> 6,971.6 (+2.37 %), K8V4 6,750.3 -> 6,934.2 (+2.73 %), K4V2 6,365.7 ->
     // 6,421.6 (+0.88 %); runs of one arm within 0.1 %. gdn-f16-accumulate was level there (+0.01 %): not registered.
     Qualification{FastPath::PromptPv8, {32, ActivationClass::A8, KvCacheStorage::Int8Group64, GateUpFormat::NoDenseMlp, true}},
     Qualification{FastPath::PromptPv8, {32, ActivationClass::A8, KvCacheStorage::Nvfp4Group16, GateUpFormat::NoDenseMlp, true}},
     Qualification{FastPath::PromptPv8, {32, ActivationClass::A8, KvCacheStorage::Fp8KeyNvfp4Value, GateUpFormat::NoDenseMlp, true}},
-    Qualification{FastPath::PromptPv8, {32, ActivationClass::A8, KvCacheStorage::Vq2, GateUpFormat::NoDenseMlp, true}},
     Qualification{FastPath::PromptPv8, {32, ActivationClass::A8, KvCacheStorage::Q4KeyVq2Value, GateUpFormat::NoDenseMlp, true}},
     // NVIDIA's NVFP4 Qwen3.8-27B artifacts under --a16-activations (24 heads, 16-bit activations, NVFP4 gate/up: a
     // 16-bit 27B of another gate/up format, such as the Q6 gate/up recipe or a Q8_0 GGUF import, is not this
@@ -394,7 +356,6 @@ constexpr std::array kQualified{
     Qualification{FastPath::BatchedDecode, {24, ActivationClass::A16, KvCacheStorage::Fp8E4M3Row256, kNvfp4}},
     Qualification{FastPath::BatchedDecode, {24, ActivationClass::A16, KvCacheStorage::Nvfp4Group16, kNvfp4}},
     Qualification{FastPath::BatchedDecode, {24, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value, kNvfp4}},
-    Qualification{FastPath::BatchedDecode, {24, ActivationClass::A16, KvCacheStorage::Vq2, kNvfp4}},
     Qualification{FastPath::BatchedDecode, {24, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value, kNvfp4}},
     Qualification{FastPath::DecodeSplit64, {24, ActivationClass::A16, KvCacheStorage::Int8Group64, kNvfp4}},
     Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A16, KvCacheStorage::BFloat16, kNvfp4}},
@@ -402,47 +363,40 @@ constexpr std::array kQualified{
     Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A16, KvCacheStorage::Fp8E4M3Row256, kNvfp4}},
     Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A16, KvCacheStorage::Nvfp4Group16, kNvfp4}},
     Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value, kNvfp4}},
-    Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A16, KvCacheStorage::Vq2, kNvfp4}},
     Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value, kNvfp4}},
     Qualification{FastPath::PromptPv8, {24, ActivationClass::A16, KvCacheStorage::Int8Group64, kNvfp4}},
     Qualification{FastPath::PromptPv8, {24, ActivationClass::A16, KvCacheStorage::Nvfp4Group16, kNvfp4}},
     Qualification{FastPath::PromptPv8, {24, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value, kNvfp4}},
-    Qualification{FastPath::PromptPv8, {24, ActivationClass::A16, KvCacheStorage::Vq2, kNvfp4}},
     Qualification{FastPath::PromptPv8, {24, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value, kNvfp4}},
     Qualification{FastPath::IdleWidePrefill, {24, ActivationClass::A16, KvCacheStorage::BFloat16, kNvfp4}},
     Qualification{FastPath::IdleWidePrefill, {24, ActivationClass::A16, KvCacheStorage::Int8Group64, kNvfp4}},
     Qualification{FastPath::IdleWidePrefill, {24, ActivationClass::A16, KvCacheStorage::Fp8E4M3Row256, kNvfp4}},
     Qualification{FastPath::IdleWidePrefill, {24, ActivationClass::A16, KvCacheStorage::Nvfp4Group16, kNvfp4}},
     Qualification{FastPath::IdleWidePrefill, {24, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value, kNvfp4}},
-    Qualification{FastPath::IdleWidePrefill, {24, ActivationClass::A16, KvCacheStorage::Vq2, kNvfp4}},
     Qualification{FastPath::IdleWidePrefill, {24, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value, kNvfp4}},
     Qualification{FastPath::GdnF16Accumulate, {24, ActivationClass::A16, KvCacheStorage::BFloat16, kNvfp4}},
     Qualification{FastPath::GdnF16Accumulate, {24, ActivationClass::A16, KvCacheStorage::Int8Group64, kNvfp4}},
     Qualification{FastPath::GdnF16Accumulate, {24, ActivationClass::A16, KvCacheStorage::Fp8E4M3Row256, kNvfp4}},
     Qualification{FastPath::GdnF16Accumulate, {24, ActivationClass::A16, KvCacheStorage::Nvfp4Group16, kNvfp4}},
     Qualification{FastPath::GdnF16Accumulate, {24, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value, kNvfp4}},
-    Qualification{FastPath::GdnF16Accumulate, {24, ActivationClass::A16, KvCacheStorage::Vq2, kNvfp4}},
     Qualification{FastPath::GdnF16Accumulate, {24, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value, kNvfp4}},
     Qualification{FastPath::AdaptiveSpeculation, {24, ActivationClass::A16, KvCacheStorage::BFloat16, kNvfp4}},
     Qualification{FastPath::AdaptiveSpeculation, {24, ActivationClass::A16, KvCacheStorage::Int8Group64, kNvfp4}},
     Qualification{FastPath::AdaptiveSpeculation, {24, ActivationClass::A16, KvCacheStorage::Fp8E4M3Row256, kNvfp4}},
     Qualification{FastPath::AdaptiveSpeculation, {24, ActivationClass::A16, KvCacheStorage::Nvfp4Group16, kNvfp4}},
     Qualification{FastPath::AdaptiveSpeculation, {24, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value, kNvfp4}},
-    Qualification{FastPath::AdaptiveSpeculation, {24, ActivationClass::A16, KvCacheStorage::Vq2, kNvfp4}},
     Qualification{FastPath::AdaptiveSpeculation, {24, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value, kNvfp4}},
     Qualification{FastPath::FreeCacheResume, {24, ActivationClass::A16, KvCacheStorage::BFloat16, kNvfp4}},
     Qualification{FastPath::FreeCacheResume, {24, ActivationClass::A16, KvCacheStorage::Int8Group64, kNvfp4}},
     Qualification{FastPath::FreeCacheResume, {24, ActivationClass::A16, KvCacheStorage::Fp8E4M3Row256, kNvfp4}},
     Qualification{FastPath::FreeCacheResume, {24, ActivationClass::A16, KvCacheStorage::Nvfp4Group16, kNvfp4}},
     Qualification{FastPath::FreeCacheResume, {24, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value, kNvfp4}},
-    Qualification{FastPath::FreeCacheResume, {24, ActivationClass::A16, KvCacheStorage::Vq2, kNvfp4}},
     Qualification{FastPath::FreeCacheResume, {24, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value, kNvfp4}},
     Qualification{FastPath::Preemption, {24, ActivationClass::A16, KvCacheStorage::BFloat16, kNvfp4}},
     Qualification{FastPath::Preemption, {24, ActivationClass::A16, KvCacheStorage::Int8Group64, kNvfp4}},
     Qualification{FastPath::Preemption, {24, ActivationClass::A16, KvCacheStorage::Fp8E4M3Row256, kNvfp4}},
     Qualification{FastPath::Preemption, {24, ActivationClass::A16, KvCacheStorage::Nvfp4Group16, kNvfp4}},
     Qualification{FastPath::Preemption, {24, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value, kNvfp4}},
-    Qualification{FastPath::Preemption, {24, ActivationClass::A16, KvCacheStorage::Vq2, kNvfp4}},
     Qualification{FastPath::Preemption, {24, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value, kNvfp4}},
     // BF16 KV, by the same rule where timed faster (2026-11-19, ABBA, pp2048 + tg256): fp16-gdn-state on the NVFP4 27B
     // plain decode +0.81/+0.32 % and MTP +0.64/+0.68 %, on the groupwise 27B +0.42/+0.60 %; q5-ksplit-mma on the
@@ -467,42 +421,36 @@ constexpr std::array kQualified{
     Qualification{FastPath::IdleWidePrefill, {24, ActivationClass::A8, KvCacheStorage::Fp8E4M3Row256, kNvfp4}},
     Qualification{FastPath::IdleWidePrefill, {24, ActivationClass::A8, KvCacheStorage::Nvfp4Group16, kNvfp4}},
     Qualification{FastPath::IdleWidePrefill, {24, ActivationClass::A8, KvCacheStorage::Fp8KeyNvfp4Value, kNvfp4}},
-    Qualification{FastPath::IdleWidePrefill, {24, ActivationClass::A8, KvCacheStorage::Vq2, kNvfp4}},
     Qualification{FastPath::IdleWidePrefill, {24, ActivationClass::A8, KvCacheStorage::Q4KeyVq2Value, kNvfp4}},
     Qualification{FastPath::GdnF16Accumulate, {24, ActivationClass::A8, KvCacheStorage::BFloat16, kNvfp4}},
     Qualification{FastPath::GdnF16Accumulate, {24, ActivationClass::A8, KvCacheStorage::Int8Group64, kNvfp4}},
     Qualification{FastPath::GdnF16Accumulate, {24, ActivationClass::A8, KvCacheStorage::Fp8E4M3Row256, kNvfp4}},
     Qualification{FastPath::GdnF16Accumulate, {24, ActivationClass::A8, KvCacheStorage::Nvfp4Group16, kNvfp4}},
     Qualification{FastPath::GdnF16Accumulate, {24, ActivationClass::A8, KvCacheStorage::Fp8KeyNvfp4Value, kNvfp4}},
-    Qualification{FastPath::GdnF16Accumulate, {24, ActivationClass::A8, KvCacheStorage::Vq2, kNvfp4}},
     Qualification{FastPath::GdnF16Accumulate, {24, ActivationClass::A8, KvCacheStorage::Q4KeyVq2Value, kNvfp4}},
     Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A8, KvCacheStorage::BFloat16, kNvfp4}},
     Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A8, KvCacheStorage::Int8Group64, kNvfp4}},
     Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A8, KvCacheStorage::Fp8E4M3Row256, kNvfp4}},
     Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A8, KvCacheStorage::Nvfp4Group16, kNvfp4}},
     Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A8, KvCacheStorage::Fp8KeyNvfp4Value, kNvfp4}},
-    Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A8, KvCacheStorage::Vq2, kNvfp4}},
     Qualification{FastPath::Fp16GdnState, {24, ActivationClass::A8, KvCacheStorage::Q4KeyVq2Value, kNvfp4}},
     Qualification{FastPath::AdaptiveSpeculation, {24, ActivationClass::A8, KvCacheStorage::BFloat16, kNvfp4}},
     Qualification{FastPath::AdaptiveSpeculation, {24, ActivationClass::A8, KvCacheStorage::Int8Group64, kNvfp4}},
     Qualification{FastPath::AdaptiveSpeculation, {24, ActivationClass::A8, KvCacheStorage::Fp8E4M3Row256, kNvfp4}},
     Qualification{FastPath::AdaptiveSpeculation, {24, ActivationClass::A8, KvCacheStorage::Nvfp4Group16, kNvfp4}},
     Qualification{FastPath::AdaptiveSpeculation, {24, ActivationClass::A8, KvCacheStorage::Fp8KeyNvfp4Value, kNvfp4}},
-    Qualification{FastPath::AdaptiveSpeculation, {24, ActivationClass::A8, KvCacheStorage::Vq2, kNvfp4}},
     Qualification{FastPath::AdaptiveSpeculation, {24, ActivationClass::A8, KvCacheStorage::Q4KeyVq2Value, kNvfp4}},
     Qualification{FastPath::FreeCacheResume, {24, ActivationClass::A8, KvCacheStorage::BFloat16, kNvfp4}},
     Qualification{FastPath::FreeCacheResume, {24, ActivationClass::A8, KvCacheStorage::Int8Group64, kNvfp4}},
     Qualification{FastPath::FreeCacheResume, {24, ActivationClass::A8, KvCacheStorage::Fp8E4M3Row256, kNvfp4}},
     Qualification{FastPath::FreeCacheResume, {24, ActivationClass::A8, KvCacheStorage::Nvfp4Group16, kNvfp4}},
     Qualification{FastPath::FreeCacheResume, {24, ActivationClass::A8, KvCacheStorage::Fp8KeyNvfp4Value, kNvfp4}},
-    Qualification{FastPath::FreeCacheResume, {24, ActivationClass::A8, KvCacheStorage::Vq2, kNvfp4}},
     Qualification{FastPath::FreeCacheResume, {24, ActivationClass::A8, KvCacheStorage::Q4KeyVq2Value, kNvfp4}},
     Qualification{FastPath::Preemption, {24, ActivationClass::A8, KvCacheStorage::BFloat16, kNvfp4}},
     Qualification{FastPath::Preemption, {24, ActivationClass::A8, KvCacheStorage::Int8Group64, kNvfp4}},
     Qualification{FastPath::Preemption, {24, ActivationClass::A8, KvCacheStorage::Fp8E4M3Row256, kNvfp4}},
     Qualification{FastPath::Preemption, {24, ActivationClass::A8, KvCacheStorage::Nvfp4Group16, kNvfp4}},
     Qualification{FastPath::Preemption, {24, ActivationClass::A8, KvCacheStorage::Fp8KeyNvfp4Value, kNvfp4}},
-    Qualification{FastPath::Preemption, {24, ActivationClass::A8, KvCacheStorage::Vq2, kNvfp4}},
     Qualification{FastPath::Preemption, {24, ActivationClass::A8, KvCacheStorage::Q4KeyVq2Value, kNvfp4}},
     Qualification{FastPath::DecodeSplit64, {24, ActivationClass::A8, KvCacheStorage::Int8Group64, kNvfp4}},
     // gumbel-sampling below INT8's precision, by the owner's decision of 2026-11-01 (a path registered on INT8 KV runs
@@ -510,7 +458,6 @@ constexpr std::array kQualified{
     Qualification{FastPath::GumbelSampling, {24, ActivationClass::A4, KvCacheStorage::Fp8E4M3Row256, kNvfp4}},
     Qualification{FastPath::GumbelSampling, {24, ActivationClass::A4, KvCacheStorage::Nvfp4Group16, kNvfp4}},
     Qualification{FastPath::GumbelSampling, {24, ActivationClass::A4, KvCacheStorage::Fp8KeyNvfp4Value, kNvfp4}},
-    Qualification{FastPath::GumbelSampling, {24, ActivationClass::A4, KvCacheStorage::Vq2, kNvfp4}},
     Qualification{FastPath::GumbelSampling, {24, ActivationClass::A4, KvCacheStorage::Q4KeyVq2Value, kNvfp4}},
     // Gumbel-max sampling on the NVFP4 27B's MTP rounds (2026-11-16, the owner's registration where it was timed
     // faster: +8.5 %; model-quality.md 6.7 holds the timing and that its distribution test is still to run).
@@ -530,14 +477,12 @@ constexpr std::array kQualified{
     Qualification{FastPath::Q8DualInt8, {16, ActivationClass::A16, KvCacheStorage::Fp8E4M3Row256}},
     Qualification{FastPath::Q8DualInt8, {16, ActivationClass::A16, KvCacheStorage::Nvfp4Group16}},
     Qualification{FastPath::Q8DualInt8, {16, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value}},
-    Qualification{FastPath::Q8DualInt8, {16, ActivationClass::A16, KvCacheStorage::Vq2}},
     Qualification{FastPath::Q8DualInt8, {16, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value}},
     Qualification{FastPath::Q8DualInt8Input, {16, ActivationClass::A16, KvCacheStorage::BFloat16}},
     Qualification{FastPath::Q8DualInt8Input, {16, ActivationClass::A16, KvCacheStorage::Int8Group64}},
     Qualification{FastPath::Q8DualInt8Input, {16, ActivationClass::A16, KvCacheStorage::Fp8E4M3Row256}},
     Qualification{FastPath::Q8DualInt8Input, {16, ActivationClass::A16, KvCacheStorage::Nvfp4Group16}},
     Qualification{FastPath::Q8DualInt8Input, {16, ActivationClass::A16, KvCacheStorage::Fp8KeyNvfp4Value}},
-    Qualification{FastPath::Q8DualInt8Input, {16, ActivationClass::A16, KvCacheStorage::Vq2}},
     Qualification{FastPath::Q8DualInt8Input, {16, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value}},
 };
 // Every row names the gate/up format it was measured on, or that its model has no dense MLP: a row keyed Other would
@@ -570,7 +515,6 @@ const char* kv_name(KvCacheStorage kv) {
     case KvCacheStorage::Fp8E4M3Row256: return "fp8";
     case KvCacheStorage::Nvfp4Group16: return "nvfp4";
     case KvCacheStorage::Fp8KeyNvfp4Value: return "k8v4";
-    case KvCacheStorage::Vq2: return "vq2";
     case KvCacheStorage::Q4KeyVq2Value: return "k4v2";
     case KvCacheStorage::Bf16Packed: return "bf16p";
     }
@@ -719,7 +663,6 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
         case KvCacheStorage::Int8Group64: return !options.original_int8_prefill_kernel;
         case KvCacheStorage::Nvfp4Group16: return !options.original_nvfp4_prefill_kernel;
         case KvCacheStorage::Fp8KeyNvfp4Value:
-        case KvCacheStorage::Vq2:
         case KvCacheStorage::Q4KeyVq2Value: return true;
         case KvCacheStorage::BFloat16:
         case KvCacheStorage::Bf16Packed:

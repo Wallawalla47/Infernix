@@ -238,7 +238,7 @@ void qsa_prepare(const QsaPrepareInputs& inputs, const QsaPrepareNorms& norms, T
 /// storage holds them (BF16 K, FP16 V), and a block table.
 [[nodiscard]] std::size_t qsa_attention_unpack_bytes(const QsaGeometry& geometry, std::int32_t max_context);
 
-/// The call's keys and values for the vector-quantized storages (vq2, k4v2), which qsa_attention
+/// The call's keys and values for the vector-quantized storage (k4v2), which qsa_attention
 /// appends itself: BF16 K (normalized, after RoPE) and V [head_dim, kv_heads, width, batch].
 struct QsaAppend {
     Tensor k;

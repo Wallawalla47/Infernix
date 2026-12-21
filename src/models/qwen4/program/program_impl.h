@@ -401,7 +401,7 @@ struct DeviceLayout {
     SpecLayout spec;
     MtpIo mtp_io;
     std::size_t gdn_bytes = 0, ple = 0, tails = 0, kv = 0, records_bytes = 0, ple_records = 0, qsa_records = 0;
-    // The vq2/k4v2 exact window of every KV layer and lane (prefix::KvWindowGeometry; zero otherwise).
+    // The k4v2 exact window of every KV layer and lane (prefix::KvWindowGeometry; zero otherwise).
     std::size_t window = 0;
     std::size_t logits32 = 0, logits16 = 0, token_counts = 0, work = 0, staging = 0;
     // A pair call's tail chunk: its staged inputs' own image (the io prefix of kPairTailColumns columns).
@@ -2833,7 +2833,7 @@ private:
     DeviceBuffer state_backing_, ple_backing_, tails_backing_, kv_backing_, staging_;
     DeviceBuffer vision_window_;   // the resident mode Vision encode window (vision_lend), else empty
     bool vision_window_held_ = false; // a lane holds it (its handoff, or handoff and pass)
-    // The vq2/k4v2 exact window (design §19.3.15), every KV layer and lane.
+    // The k4v2 exact window (design §19.3.15), every KV layer and lane.
     DeviceBuffer window_backing_;
     prefix::KvWindowGeometry window_geometry_;
 

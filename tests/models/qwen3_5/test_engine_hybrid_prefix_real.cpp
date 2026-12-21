@@ -1099,7 +1099,7 @@ int exercise_turns(const char* artifact, std::size_t host_bytes) {
 // continuation hidden, the drafter's ring) is the cut's, where the head's kernels take the same routes at the
 // pair's width as at its own (heads of ~200 columns here; a resumed 77-column head paired to 84 changed its next
 // turn's tokens in a served A/B). Two turns: a cold one, then one resumed from its tap that pairs its own opener.
-// Each arm runs on a fresh Engine. A KV window (vq2, q4k-vq2) keeps the cut: both arms cut.
+// Each arm runs on a fresh Engine. A KV window (k4v2) keeps the cut: both arms cut.
 // The pair-window exercises' conversation: a cold turn, a short follow-up, and a long resumed turn with its reply.
 struct PairConversation {
     infernix::ChatMessage system, first_user, reply, second_user, follow_user, follow_reply;
@@ -1140,7 +1140,7 @@ int exercise_pair_window(const char* artifact, infernix::SpeculativeBackend back
                                 &second_user = conv.second_user, &follow_user = conv.follow_user,
                                 &follow_reply = conv.follow_reply;
     const std::string& question = conv.question;
-    const bool kv_window = kv_storage == infernix::KvCacheStorage::Vq2 || kv_storage == infernix::KvCacheStorage::Q4KeyVq2Value;
+    const bool kv_window = kv_storage == infernix::KvCacheStorage::Q4KeyVq2Value;
     struct Arm {
         std::vector<std::uint32_t> bases, follow_bases; // where each text pass of the two turns began
         std::uint32_t first_tokens = 0, follow_tokens = 0, reused = 0, follow_reused = 0, last_reused = 0;

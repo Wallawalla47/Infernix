@@ -24,13 +24,6 @@ inline constexpr int kKVCacheVq2EncodeWarps     = kKVCacheVq2Words;
 inline constexpr int kKVCacheVq2PatternsPerWarp = kKVCacheVq2Patterns / kKVCacheVq2EncodeWarps;
 inline constexpr int kKVCacheVqAppendThreads    = 32 * kKVCacheVq2EncodeWarps;
 
-// Persistent code bytes per row of each key codec.
-enum class KVCacheVqKeyCodec { Vq2, Q4 };
-
-template <KVCacheVqKeyCodec Codec>
-inline constexpr int kKVCacheVqKeyCodeBytes =
-    Codec == KVCacheVqKeyCodec::Vq2 ? kKVCacheVq2CodeBytes : kKVCacheQ4CodeBytes;
-
 // Where the window copies of an append go: nowhere (no window), the row's window slots, or the
 // per-call staging rows [256, width, Hkv] that a wide call reads and commits afterwards.
 enum class KVCacheVqWindowMode { None, Slots, Staging };
@@ -261,7 +254,6 @@ __device__ __forceinline__ void kv_cache_vq_store_row(KVCacheVqRowShared& row, i
 
 // Encodes one row (role K or V) of the block's (token, kv_head) with the whole block: warp 0
 // rotates, every warp scans its pattern range, warp w reduces word w, warp 0 finishes the row.
-template <KVCacheVqKeyCodec KeyCodec>
 __device__ __forceinline__ void kv_cache_vq_append_row_block(const KVCacheVqRowTarget& target,
                                                              const KVCacheVqCodebookShared& book,
                                                              KVCacheVqRowShared& row,
@@ -271,7 +263,7 @@ __device__ __forceinline__ void kv_cache_vq_append_row_block(const KVCacheVqRowT
     if (warp == 0) kv_cache_vq_rotate_row(target.source, row, lane);
     __syncthreads();
     const float sigma = sqrtf(row.sum_square * (1.0f / 256.0f));
-    if (KeyCodec == KVCacheVqKeyCodec::Q4 && !target.value) {
+    if (!target.value) {
         if (warp != 0) return;
         const float dot = kv_cache_q4_encode_warp(row, lane, sigma);
         __syncwarp();
@@ -314,14 +306,14 @@ __device__ __forceinline__ void kv_cache_vq_append_row_block(const KVCacheVqRowT
 // Item x of an append: K (x even) or V (x odd) of unit x / 2 = token * KVHeads + kv_head. Window
 // copies follow `Mode`: Slots writes positions in the row's final kKVWindowRingTokens and the sink;
 // Staging writes every column's staging row.
-template <typename Geometry, typename Metadata, KVCacheVqKeyCodec KeyCodec, KVCacheVqWindowMode Mode>
+template <typename Geometry, typename Metadata, KVCacheVqWindowMode Mode>
 __device__ __forceinline__ KVCacheVqRowTarget kv_cache_append_vq_target(
     int item, int batch, int tokens, const __nv_bfloat16* __restrict__ k,
     const __nv_bfloat16* __restrict__ v, const std::int32_t* __restrict__ positions,
     const Metadata& metadata, std::uint8_t* __restrict__ cache_k, std::uint8_t* __restrict__ cache_v,
     __half* __restrict__ scale_k, __half* __restrict__ scale_v, const KVCacheVqWindowTarget& window,
     std::int32_t width) {
-    constexpr int KeyBytes = kKVCacheVqKeyCodeBytes<KeyCodec>;
+    constexpr int KeyBytes = kKVCacheQ4CodeBytes;
     const int unit     = item >> 1;
     const bool value   = (item & 1) != 0;
     const int kv_head  = unit % Geometry::KVHeads;
@@ -392,7 +384,7 @@ __device__ __forceinline__ void kv_cache_append_vq_select_batch(int batch, Metad
 // items blockIdx.x, blockIdx.x + gridDim.x, ... of its batch row with the whole block (the lowest
 // latency per row: a decode step's few rows). The first row's sync after its rotation publishes the
 // table, so the staging overlaps warp 0's rotation.
-template <typename Geometry, typename Metadata, KVCacheVqKeyCodec KeyCodec, KVCacheVqWindowMode Mode,
+template <typename Geometry, typename Metadata, KVCacheVqWindowMode Mode,
           bool MultiBatch = false>
 __launch_bounds__(kKVCacheVqAppendThreads) __global__ void kv_cache_append_vq_kernel(
     const __nv_bfloat16* __restrict__ k, const __nv_bfloat16* __restrict__ v,
@@ -417,10 +409,10 @@ __launch_bounds__(kKVCacheVqAppendThreads) __global__ void kv_cache_append_vq_ke
     for (int item = static_cast<int>(blockIdx.x); item < items;
          item += static_cast<int>(gridDim.x)) {
         const KVCacheVqRowTarget target =
-            kv_cache_append_vq_target<Geometry, Metadata, KeyCodec, Mode>(
+            kv_cache_append_vq_target<Geometry, Metadata, Mode>(
                 item, batch, tokens, k, v, positions, metadata, cache_k, cache_v, scale_k, scale_v,
                 window, width);
-        kv_cache_vq_append_row_block<KeyCodec>(target, book, row, block);
+        kv_cache_vq_append_row_block(target, book, row, block);
         __syncthreads();
     }
 }
@@ -430,16 +422,16 @@ __launch_bounds__(kKVCacheVqAppendThreads) __global__ void kv_cache_append_vq_ke
 // tags as the block kernel above.
 //
 // A 256-thread CTA encodes one pass of rows at a time:
-//   1. one warp per row rotates it into shared memory; a Q4 key row is finished there, and a VQ2
+//   1. one warp per row rotates it into shared memory; a key row (Q4) is finished there, and a value
 //      row's 32 words join the CTA's even- or odd-parity list;
 //   2. each warp scans one 64-word slice of the lists (two words per lane) over one of `split`
 //      pattern ranges. A slice of even words skips the parity term, so all its lanes share one
 //      path, and a lane's two words share each pattern read;
 //   3. with split > 1, each word's range bests reduce to one (min distance, earlier range on ties);
-//   4. one warp per VQ2 row finishes it: each lane's word from its best pattern, then the row's dot
+//   4. one warp per value row finishes it: each lane's word from its best pattern, then the row's dot
 //      product and store, as the block kernel's warp 0 does.
-// A pass holds 16 / split VQ2 rows (and as many Q4 key rows on Q4KeyVq2Value), so each pass is 8
-// units of work, one per warp.
+// A pass holds 16 / split value rows and as many key rows, so each pass is 8 units of work, one per
+// warp.
 //
 // A scan keeps each word's minimum per chunk of 4 patterns and the first chunk that lowers it
 // (strict <), then takes that chunk's first pattern at the minimum: the first nearest pattern, as
@@ -476,18 +468,16 @@ __device__ __forceinline__ float2 kv_cache_vq2_fma2(float2 a, float2 b, float2 c
 
 inline constexpr int kKVCacheVqSplitWarps   = 8;
 inline constexpr int kKVCacheVqSplitThreads = 32 * kKVCacheVqSplitWarps;
-// Rows a pass holds, VQ2 rows of a pass at one pattern range, patterns per chunk minimum.
+// Rows a pass holds, value rows of a pass at one pattern range, patterns per chunk minimum.
 inline constexpr int kKVCacheVqSplitSlots   = 16;
 inline constexpr int kKVCacheVqSplitVq2Rows = 16;
 inline constexpr int kKVCacheVqSplitChunk   = 4;
 inline constexpr int kKVCacheVqSplitWords   = kKVCacheVqSplitVq2Rows * kKVCacheVq2Words;
 inline constexpr float kKVCacheVqSplitFar   = 3.402823466e38f;
 
-// Rows of one pass at `split` pattern ranges (Q4KeyVq2Value: half of them Q4 key rows, so `split`
-// is at least 2 there).
-template <KVCacheVqKeyCodec KeyCodec>
+// Rows of one pass at `split` pattern ranges: half of them key rows, so `split` is at least 2.
 __host__ __device__ constexpr int kv_cache_vq_split_pass_rows(int split) {
-    return (KeyCodec == KVCacheVqKeyCodec::Q4 ? 2 : 1) * (kKVCacheVqSplitVq2Rows / split);
+    return 2 * (kKVCacheVqSplitVq2Rows / split);
 }
 
 struct KVCacheVqSplitShared {
@@ -705,7 +695,7 @@ __device__ __forceinline__ void kv_cache_vq_split_scan(KVCacheVqSplitShared& s, 
 
 // Grid (blocks, 1, batch) of 256-thread CTAs, two per SM: CTA x encodes passes x, x + gridDim.x, ...
 // of its batch row (the highest throughput: calls of at least one row per SM).
-template <typename Geometry, typename Metadata, KVCacheVqKeyCodec KeyCodec, KVCacheVqWindowMode Mode,
+template <typename Geometry, typename Metadata, KVCacheVqWindowMode Mode,
           bool MultiBatch = false>
 __launch_bounds__(kKVCacheVqSplitThreads, 2) __global__ void kv_cache_append_vq_split_kernel(
     const __nv_bfloat16* __restrict__ k, const __nv_bfloat16* __restrict__ v,
@@ -723,7 +713,7 @@ __launch_bounds__(kKVCacheVqSplitThreads, 2) __global__ void kv_cache_append_vq_
                                                                    positions, width);
     const int tokens    = metadata.valid_tokens(width);
     const int items     = 2 * tokens * Geometry::KVHeads;
-    const int pass_rows = kv_cache_vq_split_pass_rows<KeyCodec>(split);
+    const int pass_rows = kv_cache_vq_split_pass_rows(split);
     const int passes    = (items + pass_rows - 1) / pass_rows;
     if (static_cast<int>(blockIdx.x) >= passes) return;
     const int thread = static_cast<int>(threadIdx.x);
@@ -734,7 +724,7 @@ __launch_bounds__(kKVCacheVqSplitThreads, 2) __global__ void kv_cache_append_vq_
     __syncthreads();
     const int range_patterns = kKVCacheVq2Patterns / split;
     const auto target_of = [&](int item) {
-        return kv_cache_append_vq_target<Geometry, Metadata, KeyCodec, Mode>(
+        return kv_cache_append_vq_target<Geometry, Metadata, Mode>(
             item, batch, tokens, k, v, positions, metadata, cache_k, cache_v, scale_k, scale_v,
             window, width);
     };
@@ -744,14 +734,14 @@ __launch_bounds__(kKVCacheVqSplitThreads, 2) __global__ void kv_cache_append_vq_
         const int base = pass * pass_rows;
         const int rows = min(pass_rows, items - base);
 
-        // 1. Rotate; finish Q4 key rows; list each VQ2 row's words by parity.
+        // 1. Rotate; finish the key rows; list each value row's words by parity.
         for (int slot = warp; slot < rows; slot += kKVCacheVqSplitWarps) {
             const KVCacheVqRowTarget target = target_of(base + slot);
             KVCacheVqRowShared& row         = s.row[slot];
             kv_cache_vq_rotate_row(target.source, row, lane);
             __syncwarp();
             const float sigma = sqrtf(row.sum_square * (1.0f / 256.0f));
-            if (KeyCodec == KVCacheVqKeyCodec::Q4 && !target.value) {
+            if (!target.value) {
                 const float dot = kv_cache_q4_encode_warp(row, lane, sigma);
                 __syncwarp();
                 kv_cache_vq_store_row<kKVCacheQ4CodeBytes / 4>(row, lane, dot, target);
@@ -812,12 +802,12 @@ __launch_bounds__(kKVCacheVqSplitThreads, 2) __global__ void kv_cache_append_vq_
             __syncthreads();
         }
 
-        // 4. Finish the VQ2 rows. Every thread read the list lengths before the sync above, so the
+        // 4. Finish the value rows. Every thread read the list lengths before the sync above, so the
         // next pass's lists may start here.
         if (thread < 2) s.count[thread] = 0;
         for (int slot = warp; slot < rows; slot += kKVCacheVqSplitWarps) {
             const KVCacheVqRowTarget target = target_of(base + slot);
-            if (KeyCodec == KVCacheVqKeyCodec::Q4 && !target.value) continue;
+            if (!target.value) continue;
             KVCacheVqRowShared& row = s.row[slot];
             const float sigma       = sqrtf(row.sum_square * (1.0f / 256.0f));
             float A[8];

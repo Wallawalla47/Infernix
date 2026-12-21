@@ -1,6 +1,6 @@
 #pragma once
 
-// Causal prompt kernel over a vector-quantized cache (Vq2, Q4KeyVq2Value), derived from the fast
+// Causal prompt kernel over a vector-quantized cache (Q4KeyVq2Value), derived from the fast
 // INT8 prompt kernel (int8/fast_tiled_mma.cuh): each warp owns 16 query rows for the whole key
 // sweep, Q is rotated and encoded per G64 group for INT8 QK Tensor Cores, the online softmax
 // keeps scores and probabilities in registers, and PV runs FP16 Tensor Cores over V widened in
@@ -60,7 +60,7 @@ struct VqPromptStaging {
     const __half* v_scales;
 };
 
-template <KVCacheVqKeyCodec KeyCodec, int Warps, int Bc>
+template <int Warps, int Bc>
 struct VqPromptShape {
     static_assert(Warps == 4 || Warps == 8);
     static_assert(Bc == kVqPromptBc || Bc == kVqPromptWideBc);
@@ -69,7 +69,7 @@ struct VqPromptShape {
     static constexpr int Tiles      = SingleTile ? 1 : 2;
     static constexpr int Threads    = Warps * 32;
     static constexpr int Br         = Warps * 16;
-    static constexpr int KeyBytes   = kVqKeyCodeBytes<KeyCodec>;
+    static constexpr int KeyBytes   = kVqKeyCodeBytes;
     static constexpr int QBytes     = Br * kCausalPromptHeadDim;
     static constexpr int TileBytes  = Bc * kCausalPromptHeadDim;
     static constexpr int ScaleBytes = Bc * kVqPromptGroups * 2;
@@ -146,9 +146,8 @@ __device__ __forceinline__ void vq_prompt_inverse_rotate(float (&values)[16][4],
     }
 }
 
-template <typename Geometry, typename Metadata, KVCacheVqKeyCodec KeyCodec, int Warps, bool Split,
-          bool Pv8, int Bc>
-__global__ __launch_bounds__(VqPromptShape<KeyCodec, Warps, Bc>::Threads,
+template <typename Geometry, typename Metadata, int Warps, bool Split, bool Pv8, int Bc>
+__global__ __launch_bounds__(VqPromptShape<Warps, Bc>::Threads,
                              1) void vq_prompt_kernel(const __nv_bfloat16* __restrict__ q,
                                                       VqKvCacheView cache, Metadata metadata,
                                                       VqPromptStaging staging,
@@ -157,7 +156,7 @@ __global__ __launch_bounds__(VqPromptShape<KeyCodec, Warps, Bc>::Threads,
                                                       std::int32_t width,
                                                       float* __restrict__ partial_rows,
                                                       float2* __restrict__ partial_stats) {
-    using Shape                 = VqPromptShape<KeyCodec, Warps, Bc>;
+    using Shape                 = VqPromptShape<Warps, Bc>;
     constexpr int D             = kCausalPromptHeadDim;
     constexpr int DB16          = D / 2;
     constexpr int Threads       = Shape::Threads;
@@ -428,8 +427,7 @@ __global__ __launch_bounds__(VqPromptShape<KeyCodec, Warps, Bc>::Threads,
             for (int i = 0; i < Bc / Warps; ++i) {
                 const int key_l = warp + Warps * i;
                 const int at = key_l * D + (((word >> 1) ^ (key_l & 7)) << 4) + (word & 1) * 8;
-                *reinterpret_cast<uint2*>(&k_s[at]) = vq_decode_key_word<KeyCodec>(
-                    k_codes + key_l * KeyBytes, word, codebook, sign_masks);
+                *reinterpret_cast<uint2*>(&k_s[at]) = vq_decode_key_word(k_codes + key_l * KeyBytes, word);
                 *reinterpret_cast<uint2*>(&v_s[at]) = vq_decode_value_word(
                     v_codes + key_l * kVqValueCodeBytes, word, codebook, sign_masks);
             }
@@ -473,8 +471,7 @@ __global__ __launch_bounds__(VqPromptShape<KeyCodec, Warps, Bc>::Threads,
             const int key_l = warp + Warps * i;
             const int at    = key_l * D + (((word >> 1) ^ (key_l & 7)) << 4) + (word & 1) * 8;
             if (kept[2 * key_l] == 0)
-                *reinterpret_cast<uint2*>(&k_s[at]) = vq_decode_key_word<KeyCodec>(
-                    k_codes + key_l * KeyBytes, word, codebook, sign_masks);
+                *reinterpret_cast<uint2*>(&k_s[at]) = vq_decode_key_word(k_codes + key_l * KeyBytes, word);
             if (kept[2 * key_l + 1] == 0)
                 *reinterpret_cast<uint2*>(&v_s[at]) = vq_decode_value_word(
                     v_codes + key_l * kVqValueCodeBytes, word, codebook, sign_masks);

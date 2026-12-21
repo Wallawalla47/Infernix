@@ -10,7 +10,7 @@
 
 namespace infernix::ops::detail {
 
-// Read view of a vector-quantized cache (Vq2, Q4KeyVq2Value) with its exact recent-key window.
+// Read view of a vector-quantized cache (Q4KeyVq2Value) with its exact recent-key window.
 // Window planes are indexed by sequence state slot (window_slots[b], or 0 for a single view).
 struct VqKvCacheView {
     const std::uint8_t* key_codes;

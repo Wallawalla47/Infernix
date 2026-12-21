@@ -22,9 +22,9 @@ configuration. [DFlash](dflash.md) owns the drafter and the chain round it exten
   ([Qwen4 DFlash2 trees](#qwen4-dflash2-trees)).
   MTP neural trees need `--fast-path sampled-mtp-drafts` with resident experts (see [MTP](#mtp));
   n-gram trees do not.
-- Every KV storage (`bf16`, `int8`, `fp8`, `nvfp4`, `k8v4`, `vq2`, `k4v2`): each format's grouped
+- Every KV storage (`bf16`, `int8`, `fp8`, `nvfp4`, `k8v4`, `k4v2`): each format's grouped
   and parallel verification attention applies per-row ancestor masks, and compaction moves every
-  stored plane. For `vq2` and `k4v2` it also moves each accepted column's exact-window slot in the
+  stored plane. For `k4v2` it also moves each accepted column's exact-window slot in the
   row's StateImage slot, re-tagged for the destination position (cleared when the source slot no
   longer matches its codes).
 - Single FP8, NVFP4 or Q8 GDN input projections (the tree convolution reads ancestors from the
@@ -526,7 +526,7 @@ paths, R x W <= 16 columns: 11, and 11 more for the screened head's rounds), cap
 counted in the plan's graph bound. On the NVFP4 Dense8 (one greedy request, every round a DFlash2 tree of two paths,
 two repetitions, 2026-12-08) a captured tree round took 11.6 ms, an eager one 15.8 ms and a chain round 6.3 ms; the
 captured and eager arms gave the same tokens. KV storages with a per-lane exact window
-(`vq2`, `k4v2`) or per-row packed flags (`bf16p`) are refused, as is the lossless route.
+(`k4v2`) or per-row packed flags (`bf16p`) are refused, as is the lossless route.
 
 **Qwen3.5 family gain gate.** A request learns its tree rounds' tokens over its copies' alone (the
 copy stops where the accepted path left it, or goes on past the tree's main chain at the request's
@@ -599,7 +599,7 @@ with a warning, and the plan reserves nothing for trees.
 **`auto` and refusals.** `--draft-tree-nodes auto` gives each tree the most columns its paths hold (above) where trees
 can run; elsewhere the start verifies chains with a warning (the resolved options report `draft_tree_auto` false),
 where an N is refused: a first entry of 0, MTP (its trees are leaves only, each a whole path row), the reproducible
-route (a tree round follows measured times), `vq2`, `k4v2` and `bf16p` KV, and the lossless route. Request statistics
+route (a tree round follows measured times), `k4v2` and `bf16p` KV, and the lossless route. Request statistics
 count `tree_rounds`, `tree_side_rounds` and `tree_side_accepted_tokens`.
 
 ## Muse Glimmer 1.5 trees
@@ -675,7 +675,7 @@ tree option nothing changes: no shadow lanes, rings, pages or graphs are allocat
 Grammar- and token-constrained rows, rows with penalties and rounds of several requests verify chains.
 `--draft-tree-nodes auto` takes N = 16, the size measured (three full-depth paths of the 7-draft block would hold 22,
 unmeasured). Refused: a first entry of 0, and DFlash2 trees with DSpark, `--max-concurrency 8`, `--lossless`,
-`--dynamic-ablation` (a lane's gate byte is not copied), and `bf16p`, `vq2` and `k4v2` KV and `bf16p` windows (their
+`--dynamic-ablation` (a lane's gate byte is not copied), and `bf16p` and `k4v2` KV and `bf16p` windows (their
 per-row flags and windows are not copied), where `auto` verifies chains with a startup warning instead. Request statistics count `tree_rounds`, `tree_side_rounds`,
 `tree_side_accepted_tokens` and the `ngram_tree_*` equivalents.
 

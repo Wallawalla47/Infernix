@@ -835,7 +835,6 @@ Kernel kernel_for(bool split, const TargetAttentionCall& call) {
     case KvCodec::Nvfp4G16: return plain_kernel<KvCodec::Nvfp4G16>(split);
     case KvCodec::Fp8KeyNvfp4V: return plain_kernel<KvCodec::Fp8KeyNvfp4V>(split);
     case KvCodec::Bf16Packed: return plain_kernel<KvCodec::Bf16Packed>(split);
-    case KvCodec::Vq2: return plain_kernel<KvCodec::Vq2>(split);
     case KvCodec::Q4KeyVq2V: return plain_kernel<KvCodec::Q4KeyVq2V>(split);
     }
     throw std::invalid_argument("Muse target attention: KV codec");

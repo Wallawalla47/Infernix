@@ -32,7 +32,7 @@
 
 namespace infernix::ops::detail {
 
-/// The exact window of a vector-quantized layer (vq2, k4v2) and a wide call's staged rows, as QSA's
+/// The exact window of a vector-quantized layer (k4v2) and a wide call's staged rows, as QSA's
 /// kernels read them; null pointers when absent. Window planes as ops/kv_cache/kv_window.cuh:
 /// [256, kKVWindowSlots, Hkv, rows] codes, [4, ...] FP16 group scales, [2, ...] tags; `slots` the
 /// window row of each sequence. Staging: [256, width, Hkv] codes, [4, width, Hkv] scales.
@@ -86,7 +86,7 @@ void qsa_prompt_shared_force(int variant);
 /// which each warp gathers its next tile's keys right after its scores and the values right after its P x V, and
 /// its first tile before the query rows, instead of the combined gather. Same tiles, arithmetic and merge, so the
 /// same bits. BF16 and FP8 KV take it (4-8 % faster at the op; adopted 2026-10-28); INT8 was mixed and NVFP4
-/// and K8V4 slower, so they keep the combined gather, as vq2/k4v2 do.
+/// and K8V4 slower, so they keep the combined gather, as k4v2 does.
 [[nodiscard]] bool qsa_prompt_split(KvCacheStorage storage);
 /// Tests and the Op bench: -1 the choice by storage (the default), 0 the combined gather, 1 the split stage, for the
 /// calls that follow (a captured graph keeps the kernel it captured).

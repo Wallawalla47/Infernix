@@ -1167,7 +1167,7 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
         const Tensor positions = cache_positions.view({T});
         // The batched append finds a KV window's row through its slots (one row here, the lane's destination):
         // the one-slot view a single sequence's attention takes names none, and every generation prompt's last
-        // layer failed on vq2 and k4v2 from f092da2b (2026-11-12) to 2026-11-17.
+        // layer failed on k4v2 from f092da2b (2026-11-12) to 2026-11-17.
         PagedKVBatchLayerView append_view = text_kv_layer(static_cast<std::uint32_t>(fidx));
         if (append_view.window.present() && active_sequence_batch_ == 0) {
             Tensor slot = work_.alloc(DType::I32, {1});

@@ -1,4 +1,4 @@
-// Causal attention over the vector-quantized KV formats (Vq2, Q4KeyVq2Value) on every route:
+// Causal attention over the vector-quantized KV format (Q4KeyVq2Value) on every route:
 // grouped decode (W <= 8, one and several rows, masked columns), parallel verification widths,
 // verification trees, the wide prompt kernel with and without key splits, and the cached entry.
 //
@@ -6,8 +6,8 @@
 // query position q (softmax_attention.h): a sink key or a key at most kKVWindowRecentTokens before
 // q is read exactly (the call's own keys as the INT8-G64 rows of their rotated inputs, older keys
 // and a cached call's keys from their window slot when its tag matches the stored codes); every
-// other key, including a call's own keys far enough before q, reads its stored codes (codebook or
-// 4-bit level times the row scale). Q is rotated exactly and the output inverse-rotated, in FP64.
+// other key, including a call's own keys far enough before q, reads its stored codes (K's 4-bit level,
+// V's codebook entry, times the row scale). Q is rotated exactly and the output inverse-rotated, in FP64.
 // One case leaves stale window slots behind on purpose. After a wide call, the window committed
 // from staging is checked byte for byte.
 
@@ -77,7 +77,7 @@ struct Snapshot {
 class VqCache {
 public:
     VqCache(KvCacheStorage storage, int kv_heads, int max_context, int rows)
-        : storage_(storage), kv_heads_(kv_heads), key_bytes_(storage == KvCacheStorage::Vq2 ? 64 : 128),
+        : storage_(storage), kv_heads_(kv_heads), key_bytes_(128),
           logical_((max_context + kPage - 1) / kPage), rows_(rows),
           physical_(rows * logical_ + 1), tables_(static_cast<std::size_t>(rows) * logical_),
           k_(plane(key_bytes_)), v_(plane(64)), ks_(plane(2)), vs_(plane(2)),
@@ -154,7 +154,6 @@ public:
     std::array<double, kDim> stored_row(const Snapshot& s, int row, int role, int head,
                                         int position) const {
         const std::size_t r = page_row(row, head, position);
-        const bool q4       = role == 0 && storage_ == KvCacheStorage::Q4KeyVq2Value;
         const int bytes     = role == 0 ? key_bytes_ : 64;
         const auto& codes   = role ? s.v : s.k;
         const double scale  = vq::f16_to_f32((role ? s.vs : s.ks)[r]);
@@ -162,7 +161,7 @@ public:
         for (int w = 0; w < vq::kWords; ++w) {
             for (int j = 0; j < 8; ++j) {
                 int level = 0;
-                if (q4) {
+                if (role == 0) {
                     const int n = (codes[r * bytes + 4 * w + j / 2] >> (4 * (j & 1))) & 0xf;
                     level       = n >= 8 ? vq::q4_level(n - 8) : -vq::q4_level(7 - n);
                 } else {
@@ -494,8 +493,7 @@ int run_call(const Geometry& g, KvCacheStorage storage, const Call& c, const std
             }
         }
     }
-    const std::string label = name + " " + g.name + " " +
-                              (storage == KvCacheStorage::Vq2 ? "vq2" : "k4v2");
+    const std::string label = name + " " + g.name + " k4v2";
     int failures = verify_reduction(label, got, ref, kCriterion);
     failures += dout.verify_guards((label + " output").c_str());
     failures += workspace_buffer.verify_guards((label + " workspace").c_str());
@@ -537,7 +535,8 @@ INFERNIX_OP_TEST(vq_attention) {
     }
     const bool quick = argc > 1 && std::string(argv[1]) == "--quick";
     int failures     = 0;
-    for (const auto storage : {KvCacheStorage::Vq2, KvCacheStorage::Q4KeyVq2Value}) {
+    {
+        constexpr auto storage = KvCacheStorage::Q4KeyVq2Value;
         for (const auto& g : kGeometries) {
             // Grouped decode: sinks only, inside the window, beyond the window, page crossings.
             for (const int w : {1, 2, 4, 5, 8})
@@ -605,8 +604,7 @@ INFERNIX_OP_TEST(vq_attention) {
                         for (std::size_t i = 0; i < alone.size(); ++i) count += alone[i] != other[i];
                         return count;
                     };
-                    const std::string label =
-                        what + " " + g.name + " " + (storage == KvCacheStorage::Vq2 ? "vq2" : "k4v2");
+                    const std::string label = what + " " + g.name + " k4v2";
                     if (const std::size_t n = differing(wide); n != 0) {
                         std::cerr << label << ": " << n << " of " << alone.size()
                                   << " outputs differ under a 17,000-key envelope\n";

@@ -43,8 +43,8 @@ struct CausalAttentionExecutionEnvelope {
     // prompt split workspace below. Other routes and cache formats ignore it.
     bool bf16_prompt_split = false;
     // Workspace the FP32 split partials of one prompt-route launch of the fast INT8 or NVFP4
-    // prompt kernel, FP8 or K8V4's tiled kernel, or a VQ2 or K4V2 prompt launch may take (the
-    // last two plan their splits with the fast INT8 prompt kernel). These kernels split a launch's
+    // prompt kernel, FP8 or K8V4's tiled kernel, or a K4V2 prompt launch may take (the
+    // last plans its splits with the fast INT8 prompt kernel). These kernels split a launch's
     // keys across CTAs when its row blocks alone would leave SMs idle; a launch whose split count
     // would need more runs fewer splits. The split count changes only rounding. It sizes the
     // workspace, so workspace planning and execution must use the same value.

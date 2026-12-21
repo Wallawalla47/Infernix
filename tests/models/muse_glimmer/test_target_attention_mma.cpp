@@ -134,12 +134,11 @@ Form form_of(KvCodec c, bool value) {
     case KvCodec::Nvfp4G16: return Form::Nvfp4;
     case KvCodec::Fp8KeyNvfp4V: return value ? Form::Nvfp4 : Form::Fp8;
     case KvCodec::Bf16Packed: return Form::Bf16p;
-    case KvCodec::Vq2: return Form::Vq2;
     case KvCodec::Q4KeyVq2V: return value ? Form::Vq2 : Form::Q4;
     default: throw std::logic_error("not a coded format");
     }
 }
-bool rotated(KvCodec c) { return c == KvCodec::Vq2 || c == KvCodec::Q4KeyVq2V; }
+bool rotated(KvCodec c) { return c == KvCodec::Q4KeyVq2V; }
 
 // Value d of a head's row from its stored codes and side record, exactly; for a rotated form, of the rotated row.
 double decoded(Form form, const std::uint8_t* codes, const Word* side, int d) {
@@ -718,7 +717,7 @@ int main() {
             }
         }
         unpackable_row();
-        for (const KvCodec codec : {KvCodec::Bf16Packed, KvCodec::Fp8Row, KvCodec::Nvfp4G16, KvCodec::Fp8KeyNvfp4V, KvCodec::Vq2, KvCodec::Q4KeyVq2V}) {
+        for (const KvCodec codec : {KvCodec::Bf16Packed, KvCodec::Fp8Row, KvCodec::Nvfp4G16, KvCodec::Fp8KeyNvfp4V, KvCodec::Q4KeyVq2V}) {
             const World world(9000, false, codec);
             const std::string name = "global codec " + std::to_string(static_cast<int>(codec));
             campaign(world, {{0, 1}, {0, 2048}, {100, 16}, {8190, 4}, {8191, 1}, {8901, 99}, {6900, 2048}}, 8180, 320, name);

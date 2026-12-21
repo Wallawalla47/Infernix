@@ -100,7 +100,7 @@ std::string usage_text() {
            "        the Engine's: 16384 with offloaded experts, 4096 on Inkling 2 and on Qwen4-35B-A3B\n"
            "        with resident experts, up to 128 on Mistral 5 and 1024 otherwise)\n"
            "       [--rope-yarn-factor F] (startup-fixed, finite [1,4], default 1; ceiling only)\n"
-           "       [--kv-dtype bf16|bf16p|int8|fp8|fp8-blocked|nvfp4|k8v4|vq2|k4v2] (default fp8,\n"
+           "       [--kv-dtype bf16|bf16p|int8|fp8|fp8-blocked|nvfp4|k8v4|k4v2] (default fp8,\n"
            "        fp8-blocked for the Mistral 5 design reference)\n"
            "       [--kv-window-dtype auto|bf16|bf16p|int8] (Inkling 2's sliding windows; default auto:\n"
            "        bf16 under --kv-dtype bf16, bf16p under bf16p, int8 under every other)\n"
@@ -264,14 +264,12 @@ Options parse_options(int argc, char** argv) {
                 out.kv = infernix::KvCacheStorage::Nvfp4Group16;
             } else if (dtype == "k8v4") {
                 out.kv = infernix::KvCacheStorage::Fp8KeyNvfp4Value;
-            } else if (dtype == "vq2") {
-                out.kv = infernix::KvCacheStorage::Vq2;
             } else if (dtype == "k4v2") {
                 out.kv = infernix::KvCacheStorage::Q4KeyVq2Value;
             } else if (dtype == "bf16p") {
                 out.kv = infernix::KvCacheStorage::Bf16Packed;
             } else {
-                usage_error("--kv-dtype must be bf16, bf16p, int8, fp8, fp8-blocked, nvfp4, k8v4, vq2, or k4v2");
+                usage_error("--kv-dtype must be bf16, bf16p, int8, fp8, fp8-blocked, nvfp4, k8v4 or k4v2");
             }
         } else if (option == "--kv-window-dtype") {
             try {
@@ -321,8 +319,6 @@ std::string kv_name(infernix::KvCacheStorage value) {
         return "nvfp4";
     case infernix::KvCacheStorage::Fp8KeyNvfp4Value:
         return "k8v4";
-    case infernix::KvCacheStorage::Vq2:
-        return "vq2";
     case infernix::KvCacheStorage::Q4KeyVq2Value:
         return "k4v2";
     case infernix::KvCacheStorage::Bf16Packed:

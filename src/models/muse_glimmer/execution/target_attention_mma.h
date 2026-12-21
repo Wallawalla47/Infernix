@@ -9,7 +9,7 @@
 // model's output gate follows: out = bf16(out * bf16(1 / (1 + exp(-g)))).
 //
 // A history may hold its rows as a codec's codes and side records instead (ops/inkling2/kv_codec.cuh), as INT8-G64's codes c and an
-// FP16 scale s a 64 values of a head. Its represented values are bf16(c s) for a key and fp16(c s) for a value. Those of vq2 and k4v2
+// FP16 scale s a 64 values of a head. Its represented values are bf16(c s) for a key and fp16(c s) for a value. Those of k4v2
 // are of rotated rows, 2^-3 H128 k and 2^-3 H128 v: q is then bf16(2^-4 H128 q), which gives the same scores, and the output
 // 2^-4 H128 of the reduction, in FP32.
 //

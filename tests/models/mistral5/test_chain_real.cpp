@@ -274,7 +274,7 @@ void concurrent_chain(EngineOptions options, KvCacheStorage storage, unsigned de
     options.kv_cache = storage;
     options.max_concurrency = 1;
     options.prefill_chunk = 128;
-    const bool window = storage == KvCacheStorage::Vq2 || storage == KvCacheStorage::Q4KeyVq2Value;
+    const bool window = storage == KvCacheStorage::Q4KeyVq2Value;
     if (window) { options.max_context = 1152; }
     Trial wrap;
     std::vector<ConstrainedDraw> reference;
@@ -1097,7 +1097,6 @@ int main(int argc, char** argv) {
             if (codec == "bf16p") { check_packed_failures(); concurrent_chain(opts, K::Bf16Packed, 4); }
             else if (codec == "nvfp4") { concurrent_chain(opts, K::Nvfp4Group16, 2); }
             else if (codec == "k8v4") { concurrent_chain(opts, K::Fp8KeyNvfp4Value, 3); }
-            else if (codec == "vq2") { concurrent_chain(opts, K::Vq2, 7); }
             else if (codec == "k4v2") { concurrent_chain(opts, K::Q4KeyVq2Value, 3); }
             else { return 2; }
             std::printf("PASS chain vs plain %s\n", argv[2]);

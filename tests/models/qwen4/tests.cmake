@@ -404,7 +404,7 @@ infernix_add_real_case(infernix_qwen4_wide_plan_real_test
   FAMILY qwen4
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_wide_plan_real.cpp"
   LIBRARIES infernix_engine
-  ARGS banks tier mtp two-lanes scoring a8 bf16p chat reproducible kv-bf16 kv-fp8 kv-nvfp4 kv-k8v4 kv-vq2
+  ARGS banks tier mtp two-lanes scoring a8 bf16p chat reproducible kv-bf16 kv-fp8 kv-nvfp4 kv-k8v4
        kv-k4v2 long cut)
 infernix_add_real_case(infernix_qwen4_wide_plan_a4_real_test FAMILY qwen4 MEMBER wide_plan ARGS a4 a4-residual a4-residual-3 SOLO)
 # dflash2 apart: it skips without INFERNIX_QWEN4_DFLASH2, which inside the main entry read as a pass.
@@ -479,7 +479,7 @@ infernix_add_test(infernix_qwen4_fast_paths_test CPU
 # speculative_sampling is a quarter of the pass alone; the others skip by design on the release artifacts).
 infernix_add_real_group(infernix_qwen4_long_group_real_test FAMILY qwen4 CASES
   prefix_cache
-  "wide_plan banks tier mtp two-lanes scoring a8 bf16p chat reproducible kv-bf16 kv-fp8 kv-nvfp4 kv-k8v4 kv-vq2 kv-k4v2 long cut"
+  "wide_plan banks tier mtp two-lanes scoring a8 bf16p chat reproducible kv-bf16 kv-fp8 kv-nvfp4 kv-k8v4 kv-k4v2 long cut"
   ablate
   ngram_tree
   lossless_generation
@@ -522,7 +522,7 @@ infernix_add_real_group(infernix_qwen4_dflash2_group_real_test FAMILY qwen4 CASE
 # numerics or memory forecasts, which a layout can change (12-07: ngram_tree and resume_cold failed on Dense8 alone).
 # Scheduling, lifecycle and test-switch cases, which no weight layout reaches, run on the first artifact only.
 infernix_add_real_group(infernix_qwen4_artifact_pass_real_test FAMILY qwen4 PASS artifact_pass CASES
-  "wide_plan banks tier mtp two-lanes scoring a8 bf16p chat reproducible kv-bf16 kv-fp8 kv-nvfp4 kv-k8v4 kv-vq2 kv-k4v2 long cut"
+  "wide_plan banks tier mtp two-lanes scoring a8 bf16p chat reproducible kv-bf16 kv-fp8 kv-nvfp4 kv-k8v4 kv-k4v2 long cut"
   ngram_tree
   lossless_generation
   prefill_width

@@ -40,7 +40,7 @@ constexpr std::size_t kFlushBytes = std::size_t{256} << 20;
 
 enum class Entry : std::uint8_t { Append, Cached, Both };
 enum class GeometryChoice : std::uint8_t { H24Kv4, H16Kv2, All };
-enum class KvChoice : std::uint8_t { Bf16, Bf16p, Int8, Fp8, Nvfp4, K8V4, Vq2, K4V2, All };
+enum class KvChoice : std::uint8_t { Bf16, Bf16p, Int8, Fp8, Nvfp4, K8V4, K4V2, All };
 enum class Execution : std::uint8_t { Eager, Graph, Both };
 enum class CacheMode : std::uint8_t { Cold, Warm, Both };
 enum class CacheState : std::uint8_t { Cold, Warm };
@@ -126,7 +126,7 @@ struct Result {
                  "usage: infernix_causal_softmax_attention_bench "
                  "[--entry append|cached|both] "
                  "[--geometry d256-h24-kv4|d256-h16-kv2|all] "
-                 "[--kv-dtype bf16|bf16p|int8|fp8|nvfp4|k8v4|vq2|k4v2|all] [--batch B,...] [--tokens W,...] "
+                 "[--kv-dtype bf16|bf16p|int8|fp8|nvfp4|k8v4|k4v2|all] [--batch B,...] [--tokens W,...] "
                  "[--context L,...] [--row-contexts L0,...] [--valid-columns V0,...] "
                  "[--table-rows R0,...] "
                  "[--envelope-max N] "
@@ -208,8 +208,6 @@ Options parse_options(int argc, char** argv) {
                 options.kv = KvChoice::Nvfp4;
             else if (value == "k8v4")
                 options.kv = KvChoice::K8V4;
-            else if (value == "vq2")
-                options.kv = KvChoice::Vq2;
             else if (value == "k4v2")
                 options.kv = KvChoice::K4V2;
             else if (value == "bf16p")
@@ -217,7 +215,7 @@ Options parse_options(int argc, char** argv) {
             else if (value == "all")
                 options.kv = KvChoice::All;
             else
-                usage("--kv-dtype expects bf16, bf16p, int8, fp8, nvfp4, k8v4, vq2, k4v2, or all");
+                usage("--kv-dtype expects bf16, bf16p, int8, fp8, nvfp4, k8v4, k4v2, or all");
         } else if (argument == "--tokens") {
             options.tokens = parse_list(next("--tokens requires a value"), 1, 262144, "--tokens");
         } else if (argument == "--batch") {
@@ -689,8 +687,6 @@ const char* storage_name(KvCacheStorage storage) {
         return "nvfp4";
     case KvCacheStorage::Fp8KeyNvfp4Value:
         return "k8v4";
-    case KvCacheStorage::Vq2:
-        return "vq2";
     case KvCacheStorage::Q4KeyVq2Value:
         return "k4v2";
     case KvCacheStorage::Bf16Packed:
@@ -918,11 +914,9 @@ std::vector<KvCacheStorage> selected_storages(KvChoice choice) {
     if (choice == KvChoice::Fp8) { return {KvCacheStorage::Fp8E4M3Row256}; }
     if (choice == KvChoice::Nvfp4) { return {KvCacheStorage::Nvfp4Group16}; }
     if (choice == KvChoice::K8V4) { return {KvCacheStorage::Fp8KeyNvfp4Value}; }
-    if (choice == KvChoice::Vq2) { return {KvCacheStorage::Vq2}; }
     if (choice == KvChoice::K4V2) { return {KvCacheStorage::Q4KeyVq2Value}; }
     return {KvCacheStorage::BFloat16, KvCacheStorage::Bf16Packed, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-            KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
-            KvCacheStorage::Q4KeyVq2Value};
+            KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Q4KeyVq2Value};
 }
 
 struct RowProfile {

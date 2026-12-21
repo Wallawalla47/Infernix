@@ -12,7 +12,7 @@
 //   - after a pause that recomputes its state on another lane;
 //   - when its short prompt shared its call with others;
 //   - while it copies its own text, up to 63 tokens a round: alone, beside requests that do not, paused, and without a drafter;
-//   - while its rounds verify trees of drafts and of copies, side paths winning some, over BF16, INT8-G64 and vq2 histories;
+//   - while its rounds verify trees of drafts and of copies, side paths winning some, over BF16, INT8-G64 and k4v2 histories;
 //   - while it copies from an earlier request of its session.
 
 #include "program_driver.h"
@@ -305,7 +305,7 @@ int main(int argc, char** argv) {
             drafted.force_trees(false);
             if (trees == 0 || sides == 0) { throw std::runtime_error("no tree was verified, or no side path won"); }
             // Without a drafter every round with a copy may be a tree of copies.
-            for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Vq2}) {
+            for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Q4KeyVq2Value}) {
                 Request outputs[2];
                 for (const bool tree : {false, true}) {
                     ProgramSpec spec{.lanes = 2, .context = kContext, .chunk = 640, .copies = tree ? kMaxCopies : 0U, .kv = kv,

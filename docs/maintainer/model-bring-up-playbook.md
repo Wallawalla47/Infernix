@@ -307,7 +307,7 @@ runtime. Split a row whenever its expected behaviour, implementation or evidence
 
 | Feature and source | Applicable artifact, route and conditions | Expected behaviour | Work and dependency | Check and evidence | Result |
 |---|---|---|---|---|---|
-| Example from Qwen4, fixed DFlash2 tree with VQ2 KV | Explicit tree size | Startup refuses it | Reuse validation | Exercise the refusal and check its reason | Pending |
+| Example from Qwen4, fixed DFlash2 tree with K4V2 KV | Explicit tree size | Startup refuses it | Reuse validation | Exercise the refusal and check its reason | Pending |
 | Same configuration, automatic tree selection | Automatic size | Warn and verify chains | Reuse dispatch | Check warning and actual chain rounds | Pending |
 | Same drafter, supported KV and shape | Eligible tree forced in a test | Verify a tree and commit the accepted branch | Instantiate verifier and state updates | Count tree rounds and check committed state | Pending |
 
@@ -759,7 +759,7 @@ tables, registrations, tile plans and tests in the census. All new fast-path reg
 | Offloaded experts | the FP8 artifact: VRAM expert cache, RAM tier (`--expert-ram-layout exclusive/full`, `--expert-ram-mib`), the SSD tier, CPU miss service with the W4A16 / FP8 CPU kernels, the multiplicity miss planner with its link price, warm start from `.expert-state` and a built-in calibrated expert order, and elastic KV that grows into expert frames | Phase 5 (an artifact whose experts may not fit) |
 | Lanes and scheduling | 1-8 lanes, decision lanes, FIFO ingress with bypass, preemption with exact Replay, free-cache resume, prefill groups, `--prefill-chunk` (4,096 by default, resident) | reuse; Phase 5 tests |
 | CUDA Graphs | every (B, T) and drafted-round shape captured at startup; `--no-cuda-graph` | Phase 5 |
-| KV cache | all eight storages (`bf16`, `bf16p`, `int8`, `fp8`, `nvfp4`, `k8v4`, `vq2`, `k4v2`) with the reference KV semantics; one pool shared by the lanes (`--kv-capacity`); `--max-context auto` to the native context (1,048,576 here) | instantiate per storage |
+| KV cache | all seven storages (`bf16`, `bf16p`, `int8`, `fp8`, `nvfp4`, `k8v4`, `k4v2`) with the reference KV semantics; one pool shared by the lanes (`--kv-capacity`); `--max-context auto` to the native context (1,048,576 here) | instantiate per storage |
 | Memory plan | `--plan` ("Will it fit?"), `--vram-headroom-mib`, `--vram-past-budget`, `--embedding-host`, the RAM plan for offloaded starts; plan inputs set before planning (§4.3) | Phase 5 gate |
 | Prefix cache | the hybrid cache with device, host and SSD tiers, persistence, taps and holds; the model's state (GDN, conv, PLE, QSA rings) in its StateImage; `--cache-host-state` | Phase 5 |
 | Vision serving | `--vision`, `--vision-offload auto/on`, media caches, the encode window (own memory when resident, lent frames when offloaded) | Phase 5 |

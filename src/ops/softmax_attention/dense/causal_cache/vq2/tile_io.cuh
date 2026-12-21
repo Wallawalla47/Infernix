@@ -2,7 +2,7 @@
 
 // Tile helpers of the vector-quantized cache kernels. Every kernel stages one tile's persistent
 // code rows and row scales in shared memory, expands them into the INT8-G64 tile layout of the
-// INT8 kernels (codes widened from the 2-bit codebook or the 4-bit levels, the row scale repeated
+// INT8 kernels (K widened from the 4-bit levels and V from the 2-bit codebook, the row scale repeated
 // as every group scale) and takes keys of the exact window from their INT8 window slots instead
 // when the slot tag matches the staged codes.
 
@@ -17,8 +17,7 @@
 
 namespace infernix::ops::detail {
 
-template <KVCacheVqKeyCodec KeyCodec>
-inline constexpr int kVqKeyCodeBytes = kKVCacheVqKeyCodeBytes<KeyCodec>;
+inline constexpr int kVqKeyCodeBytes = kKVCacheQ4CodeBytes;
 inline constexpr int kVqValueCodeBytes = kKVCacheVq2CodeBytes;
 
 // Copies the 4 KiB INT8 codebook into shared memory (16-byte aligned).
@@ -30,15 +29,8 @@ __device__ __forceinline__ void vq_stage_codebook(std::int8_t* codebook, int thr
 }
 
 // Eight INT8 coordinates [8w, 8w + 8) of one staged key row.
-template <KVCacheVqKeyCodec KeyCodec>
-__device__ __forceinline__ uint2 vq_decode_key_word(const std::uint8_t* row, int word,
-                                                    const std::int8_t* codebook) {
-    if constexpr (KeyCodec == KVCacheVqKeyCodec::Q4) {
-        return kv_cache_q4_decode_word(reinterpret_cast<const std::uint32_t*>(row)[word]);
-    } else {
-        return kv_cache_vq2_decode_word(reinterpret_cast<const std::uint16_t*>(row)[word],
-                                        codebook);
-    }
+__device__ __forceinline__ uint2 vq_decode_key_word(const std::uint8_t* row, int word) {
+    return kv_cache_q4_decode_word(reinterpret_cast<const std::uint32_t*>(row)[word]);
 }
 
 __device__ __forceinline__ uint2 vq_decode_value_word(const std::uint8_t* row, int word,
@@ -46,19 +38,7 @@ __device__ __forceinline__ uint2 vq_decode_value_word(const std::uint8_t* row, i
     return kv_cache_vq2_decode_word(reinterpret_cast<const std::uint16_t*>(row)[word], codebook);
 }
 
-// The same words with the VQ2 sign masks read from a staged table (kv_cache_vq2_stage_sign_masks).
-template <KVCacheVqKeyCodec KeyCodec>
-__device__ __forceinline__ uint2 vq_decode_key_word(const std::uint8_t* row, int word,
-                                                    const std::int8_t* codebook,
-                                                    const uint2* sign_masks) {
-    if constexpr (KeyCodec == KVCacheVqKeyCodec::Q4) {
-        return kv_cache_q4_decode_word(reinterpret_cast<const std::uint32_t*>(row)[word]);
-    } else {
-        return kv_cache_vq2_decode_word_lut(reinterpret_cast<const std::uint16_t*>(row)[word],
-                                            codebook, sign_masks);
-    }
-}
-
+// The same value word with the sign masks read from a staged table (kv_cache_vq2_stage_sign_masks).
 __device__ __forceinline__ uint2 vq_decode_value_word(const std::uint8_t* row, int word,
                                                       const std::int8_t* codebook,
                                                       const uint2* sign_masks) {

@@ -1545,7 +1545,7 @@ INFERNIX_OP_TEST(kv_cache_append) {
     for (const auto storage : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
                                KvCacheStorage::Fp8E4M3Row256, KvCacheStorage::Nvfp4Group16,
                                KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Bf16Packed,
-                               KvCacheStorage::Vq2, KvCacheStorage::Q4KeyVq2Value}) {
+                                KvCacheStorage::Q4KeyVq2Value}) {
         if (storage != KvCacheStorage::Bf16Packed && !kv_storage_has_exact_window(storage)) {
             failures += full_append_case(1, storage, 129);
         }

@@ -271,7 +271,7 @@ const char* dflash2_tree_obstacle(const EngineOptions& options) {
     if (!options.fast_paths) {
         return "a tree round is chosen from measured round times, and the reproducible route verifies chains";
     }
-    if (options.kv_cache == KvCacheStorage::Vq2 || options.kv_cache == KvCacheStorage::Q4KeyVq2Value ||
+    if (options.kv_cache == KvCacheStorage::Q4KeyVq2Value ||
         options.kv_cache == KvCacheStorage::Bf16Packed) {
         return "trees need a KV storage without per-lane windows or packed rows (bf16, int8, fp8, nvfp4 or k8v4)";
     }
@@ -293,8 +293,8 @@ void validate(const EngineOptions& options, const std::string& label) {
         throw std::invalid_argument(label + " DSpine2 drafts 1-7 tokens per round (--draft-tokens)");
     }
     if (options.speculative.backend == SpeculativeBackend::DSpine &&
-        (options.kv_cache == KvCacheStorage::Vq2 || options.kv_cache == KvCacheStorage::Q4KeyVq2Value)) {
-        throw std::invalid_argument(label + " DSpine2 does not read the vector-quantized KV storages (--kv-dtype vq2, k4v2)");
+        options.kv_cache == KvCacheStorage::Q4KeyVq2Value) {
+        throw std::invalid_argument(label + " DSpine2 does not read the vector-quantized KV storage (--kv-dtype k4v2)");
     }
     // Verification widths up to 8 keep its dense routes column-invariant (design 11.3); its rounds
     // verify chains.
@@ -338,7 +338,7 @@ void validate(const EngineOptions& options, const std::string& label) {
         if (options.speculative.ngram_tree_nodes < 4 || options.speculative.ngram_tree_nodes > 32) {
             throw std::invalid_argument("--ngram-tree-nodes must be 0 or in [4,32]");
         }
-        if (options.kv_cache == KvCacheStorage::Vq2 || options.kv_cache == KvCacheStorage::Q4KeyVq2Value ||
+        if (options.kv_cache == KvCacheStorage::Q4KeyVq2Value ||
             options.kv_cache == KvCacheStorage::Bf16Packed) {
             throw std::invalid_argument(label + " n-gram trees need a KV storage without per-lane windows "
                                         "or packed rows (bf16, int8, fp8, nvfp4 or k8v4)");

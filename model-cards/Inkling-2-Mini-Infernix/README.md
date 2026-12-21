@@ -231,7 +231,7 @@ windows as `int8`.
 | `bf16p` | the same values packed losslessly to 12 bits | identical; a request with a row that has no packed form fails |
 | `int8` (recommended) | 8 bits, two scales a row | changes slightly |
 | `fp8`, `nvfp4`, `k8v4` | E4M3 / NVFP4 / both, with INT8 windows | changes slightly |
-| `k4v2`, `vq2` | Hadamard-rotated 2-4 bit codes, with INT8 windows | changes the most |
+| `k4v2` | Hadamard-rotated codes, 4-bit keys and 2-bit values, with INT8 windows | changes the most |
 
 On Infernix's perplexity quick set, `int8` pools read a KL of 0.0094 from `bf16` (with BF16 windows), and its INT8
 windows add 0.0013 of KL against BF16 windows over the same pools (perplexity 4.0317 → 4.0322). Measured quality of

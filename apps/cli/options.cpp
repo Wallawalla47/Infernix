@@ -74,10 +74,9 @@ KvCacheStorage parse_kv_cache(std::string_view text) {
     if (text == "fp8-blocked") { return KvCacheStorage::Fp8Blocked; }
     if (text == "nvfp4") { return KvCacheStorage::Nvfp4Group16; }
     if (text == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
-    if (text == "vq2") { return KvCacheStorage::Vq2; }
     if (text == "k4v2") { return KvCacheStorage::Q4KeyVq2Value; }
     if (text == "bf16p") { return KvCacheStorage::Bf16Packed; }
-    throw std::invalid_argument("invalid kv-dtype: " + std::string(text));
+    throw std::invalid_argument("invalid kv-dtype: " + std::string(text) + " (must be bf16, bf16p, int8, fp8, fp8-blocked, nvfp4, k8v4 or k4v2)");
 }
 
 KvCapacityPolicy parse_kv_capacity(const char* text) {
@@ -213,7 +212,7 @@ std::string usage_text(const char* argv0) {
            " <model.infernix> (--prompt <text>|--messages <messages.json>)\n"
            "       [--max-context N] [--kv-capacity N|auto] [--prefill-chunk N] [--max-new N]\n"
            "       [--device N]\n"
-           "       [--kv-dtype bf16|bf16p|int8|fp8|fp8-blocked|nvfp4|k8v4|vq2|k4v2] [--logits-dtype fp32|bf16]\n"
+           "       [--kv-dtype bf16|bf16p|int8|fp8|fp8-blocked|nvfp4|k8v4|k4v2] [--logits-dtype fp32|bf16]\n"
            "       [--kv-window-dtype auto|bf16|bf16p|int8]\n"
            "       [--spec auto|off|mtp|dflash|dflash2|dspark|dspine --draft-tokens "
            "N|auto]\n"
@@ -317,7 +316,7 @@ std::string usage_text(const char* argv0) {
            "                           expert cache (auto: 1024 with a display on the\n"
            "                           GPU, else 256)\n"
            "  --kv-dtype T             bf16 (default; Muse Glimmer 1.5: int8) | bf16p | int8 |\n"
-           "                           fp8 | nvfp4 | k8v4 | vq2 | k4v2 | fp8-blocked\n"
+           "                           fp8 | nvfp4 | k8v4 | k4v2 | fp8-blocked\n"
            "                           (Mistral 5 only); bf16 stores K as\n"
            "                           BF16 and V as FP16 (exact for\n"
            "                           2^-17 <= |v| < 2^16), with --lossless V as BF16; bf16p\n"

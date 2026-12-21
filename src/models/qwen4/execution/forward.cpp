@@ -2536,7 +2536,7 @@ Tensor Forward::attention_impl(A& ws, const AttentionParameters& p, const Tensor
     if constexpr (kRuns<A>) {
         layer = call->layer;
         if (layer.kv.window.present()) { layer.kv.window.slots = call->slots; }
-        vq        = layer.kv.storage == KvCacheStorage::Vq2 || layer.kv.storage == KvCacheStorage::Q4KeyVq2Value;
+        vq        = layer.kv.storage == KvCacheStorage::Q4KeyVq2Value;
         qsa_batch = ops::QsaBatch{.block_tables     = kv_.block_tables,
                                   .table_rows       = call->table_rows,
                                   .positions        = call->positions,

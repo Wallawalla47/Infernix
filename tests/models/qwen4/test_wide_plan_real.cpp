@@ -12,7 +12,7 @@
 //             Qwen4-35B-A3B's DSpine2 drafter; its FP8 artifact), two-lanes (two prompts at once),
 //             scoring (CausalScoring), a8 (--a8-activations), bf16p (the packed BF16 KV cache), chat (a chat prompt of
 //             530-565 tokens with prefix reuse: its opener tap makes the last call a wide pair call, which must run),
-//             reproducible (--reproducible: no fast path), kv-<bf16|fp8|nvfp4|k8v4|vq2|k4v2> (that KV storage),
+//             reproducible (--reproducible: no fast path), kv-<bf16|fp8|nvfp4|k8v4|k4v2> (that KV storage),
 //             a4 (--expert-a4-activations), a4-residual / a4-residual-3 (the expert-a4-residual candidates),
 //             long (48,000 tokens at max context 65,536: a 32,768-column MoE group, then a second group, which must run),
 //             cut (a system block and a user message of about 10K tokens each with prefix reuse: a walk whose chunks
@@ -183,7 +183,7 @@ bool offers_optional_a4(infernix::EngineOptions options) {
 
 constexpr std::string_view kScenarios[] = {"banks",   "tier",    "mtp",     "dflash2", "two-lanes",
                                            "scoring", "a8",      "bf16p",   "chat",    "reproducible",
-                                           "kv-bf16", "kv-fp8",  "kv-nvfp4", "kv-k8v4", "kv-vq2",
+                                           "kv-bf16", "kv-fp8",  "kv-nvfp4", "kv-k8v4",
                                            "kv-k4v2", "a4",      "a4-residual", "a4-residual-3", "long",
                                            "cut",     "dspine2"};
 

@@ -75,7 +75,7 @@ written by the round's materialize call. A proposal reads, per lane:
 - the target's paged K/V of the five attention layers at the positions its QSA indexer selects, read in place in any
   storage but the vector-quantized ones: BF16, `bf16p`, INT8, FP8, NVFP4 and `k8v4` (`dspine2_qsa_attention`; rotated
   keys and values are read by rotating the query and the merged output instead, as the codecs' normalized Hadamard is
-  its own inverse). `vq2` and `k4v2` are refused at startup;
+  its own inverse). `k4v2` is refused at startup;
 - the GDN states of layers 34 and 38, FP32 or FP16 (`fp16-gdn-state`), read in place;
 - the target's head and its token embedding. Pass 1 takes the head's 2-bit screen where one is bound
   (`screened_head_rows`: the screen lists at least K rows a column, at most 128, and those alone are rescored exactly;

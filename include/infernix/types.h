@@ -62,7 +62,7 @@ enum class FastPath : std::uint8_t {
     // Prompt attention runs P*V in 8 bits where the KV format's prompt kernel has that form: the
     // fast INT8 kernel rounds each probability times its key's V group scale to a u8 code per
     // 64-key tile; the fast NVFP4 kernel (over more than 768 visible keys) and K8V4's tiled kernel
-    // round probabilities and decoded V to E4M3; the VQ2 and K4V2 prompt kernel uses its integer
+    // round probabilities and decoded V to E4M3; the K4V2 prompt kernel uses its integer
     // form over the tile's INT8 V rows. The default route runs FP16 P*V. Muse Glimmer 1.5's kernel over INT8 KV is as the fast INT8 one.
     PromptPv8,
     // INT8 KV with 24 query heads: single-column decode rows split their keys from 64 rather than

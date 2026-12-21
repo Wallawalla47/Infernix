@@ -30,7 +30,7 @@
 // against FP64 over the decoded represented values at the same criterion, and the same decode = verify and fused =
 // prologue bit checks (codes and side records included). The prompt route likewise.
 //
-// The rotated forms (vq2, k4v2): the codes and FP16 scales bit for bit against a host emulation of the encoder
+// The rotated forms (k4v2's q4 keys and vq2 values): the codes and FP16 scales bit for bit against a host emulation of the encoder
 // (y = 2^-3 H128 x in the kernel's butterfly order, the exhaustive first-nearest pattern search, the lane-ordered
 // sums), each row's distortion |S c - y|^2 / |y|^2 within a sanity bound, the stored q' = bf16(2^-4 H128 q) bit for
 // bit and within FP64 of the rotation; attention against FP64 in the rotated domain with the output rotated back.
@@ -154,7 +154,6 @@ Form key_form(ik::KvCodec c) {
     case ik::KvCodec::Fp8KeyNvfp4V: return Form::Fp8;
     case ik::KvCodec::Nvfp4G16: return Form::Nvfp4;
     case ik::KvCodec::Bf16Packed: return Form::Bf16p;
-    case ik::KvCodec::Vq2: return Form::Vq2;
     case ik::KvCodec::Q4KeyVq2V: return Form::Q4;
     default: return Form::Words;
     }
@@ -166,13 +165,12 @@ Form value_form(ik::KvCodec c) {
     case ik::KvCodec::Nvfp4G16:
     case ik::KvCodec::Fp8KeyNvfp4V: return Form::Nvfp4;
     case ik::KvCodec::Bf16Packed: return Form::Bf16p;
-    case ik::KvCodec::Vq2:
     case ik::KvCodec::Q4KeyVq2V: return Form::Vq2;
     default: return Form::Words;
     }
 }
 bool rotated(Form f) { return f == Form::Vq2 || f == Form::Q4; }
-bool rotated(ik::KvCodec c) { return c == ik::KvCodec::Vq2 || c == ik::KvCodec::Q4KeyVq2V; }
+bool rotated(ik::KvCodec c) { return c == ik::KvCodec::Q4KeyVq2V; }
 int code_bytes(Form f) {
     return f == Form::Int8 || f == Form::Fp8 ? 128
            : f == Form::Nvfp4 || f == Form::Q4 ? 64
@@ -190,7 +188,6 @@ const char* codec_name(ik::KvCodec c) {
     case ik::KvCodec::Nvfp4G16: return "nvfp4";
     case ik::KvCodec::Fp8KeyNvfp4V: return "k8v4";
     case ik::KvCodec::Bf16Packed: return "bf16p";
-    case ik::KvCodec::Vq2: return "vq2";
     case ik::KvCodec::Q4KeyVq2V: return "k4v2";
     default: return "bf16";
     }
@@ -1593,8 +1590,7 @@ INFERNIX_OP_TEST(inkling2_attention) {
         prompt_case(false, seed++, codec);
     }
     for (const ik::KvCodec codec : {ik::KvCodec::Int8G64, ik::KvCodec::Fp8Row, ik::KvCodec::Nvfp4G16,
-                                    ik::KvCodec::Fp8KeyNvfp4V, ik::KvCodec::Bf16Packed, ik::KvCodec::Vq2,
-                                    ik::KvCodec::Q4KeyVq2V}) {
+                                    ik::KvCodec::Fp8KeyNvfp4V, ik::KvCodec::Bf16Packed, ik::KvCodec::Q4KeyVq2V}) {
         run_case(true, seed++, codec);
         prompt_case(true, seed++, codec);
     }
@@ -1624,7 +1620,7 @@ INFERNIX_OP_TEST(inkling2_attention) {
     prompt_case(false, seed++, ik::KvCodec::Bf16, 1000, false, true);
     prompt_case(true, seed++, ik::KvCodec::Bf16, 1000, false, true);
     prompt_case(true, seed++, ik::KvCodec::Fp8Row, 1000, false, true);
-    prompt_case(true, seed++, ik::KvCodec::Vq2, 1000, false, true);
+    prompt_case(true, seed++, ik::KvCodec::Q4KeyVq2V, 1000, false, true);
     // The relative table's slice starts at p_first - j0 - 63 (per CTA tile and unit) mod 8: every residue, the sliding BF16 and the
     // full INT8 instance (positions 1,000 + 0 .. 7; an odd start unaligned in 8 both ways).
     for (int offset = 1; offset < 8; ++offset) {
@@ -1634,7 +1630,7 @@ INFERNIX_OP_TEST(inkling2_attention) {
     // The prompt route's fixed segments (KK-02): calls across the first boundary (key 8,192, a tile's rows on both
     // sides) in every full instance, and one row over three boundaries (keys from 8,100 to 24,700: far units too).
     for (const ik::KvCodec codec : {ik::KvCodec::Bf16, ik::KvCodec::Int8G64, ik::KvCodec::Fp8Row, ik::KvCodec::Bf16Packed,
-                                    ik::KvCodec::Vq2}) {
+                                    ik::KvCodec::Q4KeyVq2V}) {
         prompt_case(true, seed++, codec, 8160, false, false, 8150);
     }
     prompt_case(true, seed++, ik::KvCodec::Int8G64, 8160, true, false, 8150);

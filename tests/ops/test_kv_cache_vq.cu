@@ -1,7 +1,7 @@
-// Append contract of the vector-quantized KV formats (Vq2, Q4KeyVq2Value): every persistent code
+// Append contract of the vector-quantized KV format (Q4KeyVq2Value): every persistent code
 // byte and row scale, every window slot and tag, against the exact host encoders of
 // kv_cache_vq_reference.h; untouched cache and window bytes; and, independently of the FP32
-// encoder, that every stored VQ2 word is a nearest codeword in FP64.
+// encoder, that every stored value word is a nearest codeword in FP64.
 
 #include "ops/op_family.h"
 #include "core/paged_kv_cache.h"
@@ -78,10 +78,10 @@ double best_word_distance(const std::array<double, 8>& u) {
     return best;
 }
 
-int append_case(KvCacheStorage storage, int kv_heads, int tokens, int first_position,
+int append_case(int kv_heads, int tokens, int first_position,
                 std::uint32_t seed) {
-    const bool q4             = storage == KvCacheStorage::Q4KeyVq2Value;
-    const int key_bytes       = q4 ? 128 : 64;
+    constexpr auto storage    = KvCacheStorage::Q4KeyVq2Value;
+    constexpr int key_bytes   = 128;
     const int last            = first_position + tokens - 1;
     const int logical_pages   = last / kPage + 1;
     const int physical_pages  = 2 * logical_pages + 1;
@@ -172,7 +172,7 @@ int append_case(KvCacheStorage storage, int kv_heads, int tokens, int first_posi
 
     std::vector<std::uint8_t> touched_k(got_k.size(), 0), touched_v(got_v.size(), 0);
     std::vector<std::uint8_t> touched_slot(static_cast<std::size_t>(kSlots) * kv_heads, 0);
-    const std::string label = std::string(q4 ? "k4v2" : "vq2") + " kv_heads=" +
+    const std::string label = std::string("k4v2 kv_heads=") +
                               std::to_string(kv_heads) + " tokens=" + std::to_string(tokens) +
                               " first=" + std::to_string(first_position);
     int failures       = 0;
@@ -199,7 +199,7 @@ int append_case(KvCacheStorage storage, int kv_heads, int tokens, int first_posi
                 std::array<float, kDim> y{};
                 for (int d = 0; d < kDim; ++d) y[d] = source[input_index(d, head, t, kv_heads)];
                 vq::hadamard(y);
-                const auto encoded = (role == 0 && q4) ? vq::encode_q4(y) : vq::encode_vq2(y);
+                const auto encoded = role == 0 ? vq::encode_q4(y) : vq::encode_vq2(y);
                 const int bytes    = role == 0 ? key_bytes : 64;
                 const auto& got    = role ? got_v : got_k;
                 auto& touched      = role ? touched_v : touched_k;
@@ -215,8 +215,8 @@ int append_case(KvCacheStorage storage, int kv_heads, int tokens, int first_posi
                     fail("scale role " + std::to_string(role) + " token " + std::to_string(t) +
                          " head " + std::to_string(head));
                 }
-                // FP64 optimality of every stored VQ2 word.
-                if (!(role == 0 && q4)) {
+                // FP64 optimality of every stored value word.
+                if (role != 0) {
                     double sq = 0.0;
                     for (float value : y) sq += static_cast<double>(value) * value;
                     const double sigma = std::sqrt(sq / 256.0);
@@ -277,10 +277,10 @@ int append_case(KvCacheStorage storage, int kv_heads, int tokens, int first_posi
         }
     }
     if (worst_ratio > 1e-5) {
-        fail("VQ2 word is not a nearest codeword: relative excess " + std::to_string(worst_ratio));
+        fail("a value word is not a nearest codeword: relative excess " + std::to_string(worst_ratio));
     }
     if (failures == 0) {
-        std::cout << "OK   append " << label << " (VQ2 nearest-codeword excess "
+        std::cout << "OK   append " << label << " (value nearest-codeword excess "
                   << worst_ratio << ")\n";
     }
     return failures;
@@ -290,10 +290,10 @@ int append_case(KvCacheStorage storage, int kv_heads, int tokens, int first_posi
 // destination position; a destination whose source slot no longer matched its codes ends
 // without a valid slot. The window is the second of two state slots, selected through the
 // batch view's slot indices; the other slot stays untouched.
-int compaction_case(KvCacheStorage storage) {
+int compaction_case() {
     constexpr int heads = 4, width = 8, first = 1200;
-    const bool q4       = storage == KvCacheStorage::Q4KeyVq2Value;
-    const int key_bytes = q4 ? 128 : 64;
+    constexpr auto storage  = KvCacheStorage::Q4KeyVq2Value;
+    constexpr int key_bytes = 128;
     const int logical   = (first + width) / kPage + 1;
     const int physical  = logical + 1;
     std::vector<std::int32_t> mapping(logical);
@@ -413,8 +413,7 @@ int compaction_case(KvCacheStorage storage) {
     if (std::any_of(tags.begin(), tags.begin() + slot_base * 2, [](std::uint32_t t) { return t != 0; }) ||
         std::any_of(wk.begin(), wk.begin() + window_codes, [](std::int8_t c) { return c != 0; }))
         ++failures;
-    std::cout << (failures == 0 ? "OK   " : "FAIL ") << "tree compaction window "
-              << (q4 ? "k4v2" : "vq2") << " (" << failures << " mismatches)\n";
+    std::cout << (failures == 0 ? "OK   " : "FAIL ") << "tree compaction window k4v2 (" << failures << " mismatches)\n";
     return failures;
 }
 
@@ -426,25 +425,23 @@ INFERNIX_OP_TEST(kv_cache_vq) {
         return 77;
     }
     int failures = 0;
-    // The route by rows (0), then every call forced to the split encoder at 1, 2 and 8 pattern ranges, which also
+    // The route by rows (0), then every call forced to the split encoder at 2, 4 and 8 pattern ranges, which also
     // runs the short calls as partial passes.
-    for (const int split : {0, 1, 2, 8}) {
+    for (const int split : {0, 2, 4, 8}) {
         ops::detail::vq_append_force_split(split);
-        for (const auto storage : {KvCacheStorage::Vq2, KvCacheStorage::Q4KeyVq2Value}) {
-            for (const int heads : {4, 2, 1}) {
-                failures += append_case(storage, heads, 3, 61, 0x1234u + heads);  // sink + page edge
-                failures += append_case(storage, heads, 9, 1015, 0x4321u + heads); // ring wrap
-            }
-            // A wide append writes only its final ring span (and sinks) into the window.
-            failures += append_case(storage, 4, 1100, 0, 0x7777u);
-            failures += append_case(storage, 1, 1100, 0, 0x7777u);
-            // Mid-width calls: on 170 SMs the split encoder takes 8, 4 and 2 pattern ranges here by rows
-            // (Q4KeyVq2Value 8, 8 and 4); the 1,100-token call takes 1 (2).
-            failures += append_case(storage, 2, 100, 37, 0x5151u);
-            failures += append_case(storage, 4, 200, 0, 0x5252u);
-            failures += append_case(storage, 4, 401, 777, 0x5353u);
-            failures += compaction_case(storage);
+        for (const int heads : {4, 2, 1}) {
+            failures += append_case(heads, 3, 61, 0x1234u + heads);  // sink + page edge
+            failures += append_case(heads, 9, 1015, 0x4321u + heads); // ring wrap
         }
+        // A wide append writes only its final ring span (and sinks) into the window.
+        failures += append_case(4, 1100, 0, 0x7777u);
+        failures += append_case(1, 1100, 0, 0x7777u);
+        // Mid-width calls: on 170 SMs the split encoder takes 8, 8 and 4 pattern ranges here by rows; the
+        // 1,100-token call takes 2.
+        failures += append_case(2, 100, 37, 0x5151u);
+        failures += append_case(4, 200, 0, 0x5252u);
+        failures += append_case(4, 401, 777, 0x5353u);
+        failures += compaction_case();
     }
     ops::detail::vq_append_force_split(0);
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " kv_cache_vq (" << failures

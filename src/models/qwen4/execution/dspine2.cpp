@@ -111,12 +111,11 @@ DSpine2::DSpine2(const Parameters& parameters, const DSpine2Config& config, Devi
     block_tables_ = kv.block_tables;
     for (const std::uint32_t layer : kQsaLayers) {
         const ops::QsaKVLayer& l = kv.layers.at(c.compact_layer_indices.at(layer));
-        // The reader decodes every storage but the vector-quantized ones (ops::dspine2_qsa_attention) at the
+        // The reader decodes every storage but the vector-quantized one (ops::dspine2_qsa_attention) at the
         // target's geometry, from device pages.
-        if (l.kv.storage == KvCacheStorage::Vq2 || l.kv.storage == KvCacheStorage::Q4KeyVq2Value ||
-            l.kv.head_dim != 256 || l.kv.num_kv_heads != 2 || l.spaces.host_pages != 0) {
+        if (l.kv.storage == KvCacheStorage::Q4KeyVq2Value || l.kv.head_dim != 256 || l.kv.num_kv_heads != 2 || l.spaces.host_pages != 0) {
             throw std::invalid_argument("Qwen4 DSpine2: the drafter reads the target's K/V in device pages of a storage "
-                                        "other than vq2 and k4v2");
+                                        "other than k4v2");
         }
         pooled_.push_back(l);
         qsa_.push_back(ops::DSpine2TargetKV{.kv = l.kv, .block_tables = kv.block_tables, .table_rows = {}});

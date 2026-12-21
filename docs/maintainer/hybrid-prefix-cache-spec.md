@@ -15,8 +15,7 @@ were tried and reverted.
 
 Scope: prefix reuse, snapshot retention and cache pressure for
 `Qwen3_5ForCausalLM` / `Qwen3_5MoeForCausalLM` on one RTX 5090 (`sm_120a`), with
-`max_concurrency` 1..8, every KV profile (BF16, INT8-G64, FP8-E4M3FN-row256, NVFP4-G16, K8V4, K4V2,
-VQ2),
+`max_concurrency` 1..8, every KV profile (BF16, INT8-G64, FP8-E4M3FN-row256, NVFP4-G16, K8V4, K4V2),
 and every speculative backend (none, MTP, DFlash, DFlash2). `Qwen4ExpForCausalLM`
 (Qwen3.8-Flash-Next) has its own binding of the same index and frontend keys (§17).
 
@@ -172,12 +171,11 @@ Per token, all full-attention layers, K+V including scales (from paged-kv §4.3)
 | K8V4 | 402 B | 25.1 KiB | 1.57 MiB | 7.9 KiB | 0.49 MiB |
 | NVFP4-G16 | 288 B | 18.0 KiB | 1.13 MiB | 5.6 KiB | 0.35 MiB |
 | K4V2 | 196 B | 12.3 KiB | 0.77 MiB | 3.8 KiB | 0.24 MiB |
-| VQ2 | 132 B | 8.3 KiB | 0.52 MiB | 2.6 KiB | 0.16 MiB |
 
 MTP adds one layer's worth of pages to the bundle (+1/16 for 27B). A DFlash draft with
-full-attention layers adds its own BF16 pool. K4V2 and VQ2 also keep an exact recent-key window
+full-attention layers adds its own BF16 pool. K4V2 also keeps an exact recent-key window
 in every StateImage (paged-kv §9.3): 1088 × KV heads × 536 B per attention layer, about 39.7 MB
-for 27B with MTP (17 layers × 4 heads), so their checkpoint images are that much larger than the
+for 27B with MTP (17 layers × 4 heads), so its checkpoint images are that much larger than the
 other profiles'.
 
 ### 3.2 State image
@@ -1398,7 +1396,7 @@ its last pass used to run as two: the head to the opener, then the tail. Now tha
   cut's checks (`hybrid_publish_reserved`).
 - **Where.** Free cache resume only (the reproducible and lossless routes cut on the chunk grid and
   take no exact opener tap), a prompt's last pass, a tail of 2-8 tokens, a head of two or more, no
-  other exact tap in the tail, no Vision, no KV window (vq2/k4v2 keep the cut).
+  other exact tap in the tail, no Vision, no KV window (k4v2 keeps the cut).
 - **Numerics.** The convolution and recurrence are the cut's calls on the same inputs, but the head's
   projections, attention and FFN run at the pair's width, and the tail's columns take the head's
   routes. Where the head's kernels take the same routes at both widths the tap's state is the cut's:

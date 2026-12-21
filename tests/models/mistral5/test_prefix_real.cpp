@@ -168,7 +168,7 @@ void state_sizes(const m::TextConfig& cfg) {
     struct Case { K type; std::size_t row_bytes; };
     constexpr Case cases[] = {{K::BFloat16, 1024}, {K::Bf16Packed, 784}, {K::Int8Group64, 528},
                               {K::Fp8E4M3Row256, 516}, {K::Fp8Blocked, 528}, {K::Nvfp4Group16, 288},
-                              {K::Fp8KeyNvfp4Value, 402}, {K::Q4KeyVq2Value, 196}, {K::Vq2, 132}};
+                              {K::Fp8KeyNvfp4Value, 402}, {K::Q4KeyVq2Value, 196}};
     for (const auto& c : cases) {
         // Three main pages and a distinct one-page draft pool. Two
         // independent slots. The single-byte scales can leave alignment gaps.
@@ -176,7 +176,7 @@ void state_sizes(const m::TextConfig& cfg) {
         const auto payload = (c.row_bytes + 132) * 8 * 3 * 64;
         check(layout.main.payload_bytes() == payload && layout.draft->payload_bytes() == 1156 * 64,
               "physical capacity");
-        const bool window = c.type == K::Vq2 || c.type == K::Q4KeyVq2Value;
+        const bool window = c.type == K::Q4KeyVq2Value;
         const std::size_t side = window ? 8 * 2 * 1088 * (512 + 16 + 8) : 0;
         const auto minimum = payload + 1156 * 64 + 32 * 2 * (S * 4 + C * 3 * 2) + side;
         check(layout.bytes >= minimum && layout.bytes < minimum + layout.main.planes.size() * 256,

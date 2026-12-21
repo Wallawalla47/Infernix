@@ -10,7 +10,6 @@ std::optional<ops::inkling2::KvCodec> kv_codec(KvCacheStorage storage) {
     case KvCacheStorage::Nvfp4Group16: return ops::inkling2::KvCodec::Nvfp4G16;
     case KvCacheStorage::Fp8KeyNvfp4Value: return ops::inkling2::KvCodec::Fp8KeyNvfp4V;
     case KvCacheStorage::Bf16Packed: return ops::inkling2::KvCodec::Bf16Packed;
-    case KvCacheStorage::Vq2: return ops::inkling2::KvCodec::Vq2;
     case KvCacheStorage::Q4KeyVq2Value: return ops::inkling2::KvCodec::Q4KeyVq2V;
     }
     return std::nullopt;
@@ -41,7 +40,6 @@ KvCacheStorage kv_storage(ops::inkling2::KvCodec codec) {
     case ops::inkling2::KvCodec::Nvfp4G16: return KvCacheStorage::Nvfp4Group16;
     case ops::inkling2::KvCodec::Fp8KeyNvfp4V: return KvCacheStorage::Fp8KeyNvfp4Value;
     case ops::inkling2::KvCodec::Bf16Packed: return KvCacheStorage::Bf16Packed;
-    case ops::inkling2::KvCodec::Vq2: return KvCacheStorage::Vq2;
     case ops::inkling2::KvCodec::Q4KeyVq2V: return KvCacheStorage::Q4KeyVq2Value;
     }
     return KvCacheStorage::BFloat16;

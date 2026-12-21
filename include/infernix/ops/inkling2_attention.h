@@ -129,7 +129,6 @@ enum class KvCodec : std::uint8_t {
     Nvfp4G16,      // nvfp4 K and V
     Fp8KeyNvfp4V,  // fp8 K, nvfp4 V
     Bf16Packed,    // bf16p K and V
-    Vq2,           // vq2 K and V
     Q4KeyVq2V,     // q4 K, vq2 V
 };
 
@@ -168,7 +167,6 @@ struct KvRowBytes {
     case KvCodec::Nvfp4G16: return {64, 8, 64, 8};
     case KvCodec::Fp8KeyNvfp4V: return {128, 2, 64, 8};
     case KvCodec::Bf16Packed: return {192, 16, 192, 16};
-    case KvCodec::Vq2: return {32, 2, 32, 2};
     case KvCodec::Q4KeyVq2V: return {64, 2, 32, 2};
     }
     return {};

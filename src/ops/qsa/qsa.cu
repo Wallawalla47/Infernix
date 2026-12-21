@@ -1,8 +1,8 @@
 // QSA indexer, pooled keys, block selection and block-sparse attention
 // (docs/maintainer/qwen3_8-flash-next-design.md §8.10). KV storages: every scalar storage of
 // paged_kv_storage_layout (bf16; bf16p, decoded in shared memory to bf16's tile; int8, fp8, nvfp4
-// and k8v4, with Hadamard-rotated keys, as written by kv_cache_append) and the vector-quantized vq2
-// and k4v2.
+// and k8v4, with Hadamard-rotated keys, as written by kv_cache_append) and the vector-quantized
+// k4v2.
 
 #include "infernix/ops/qsa.h"
 #include "infernix/ops/qsa_mqa_fp8_cache.h"
@@ -410,22 +410,19 @@ struct KVTile<KvCacheStorage::Fp8KeyNvfp4Value> : StagePlanes<kHeadDim, kHeadDim
     }
 };
 
-// Vector-quantized storages (vq2, k4v2; ops/kv_cache/vq2_codec.cuh, q4_lloyd_codec.cuh): every tile
+// The vector-quantized storage (k4v2; ops/kv_cache/q4_lloyd_codec.cuh, vq2_codec.cuh): every tile
 // token's K and V become INT8-G64 rows of the rotated vectors in the INT8 tile's planes, so scores and
 // values then read exactly like INT8. A row is its exact window row (a window slot whose tag matches
 // the stored codes, or the call's staged row) when the query reads the key exactly
-// (vq_exact_key), and its codes decoded otherwise: codebook entry c (VQ2) or level c (Q4) with the
+// (vq_exact_key), and its codes decoded otherwise: level c (K) or codebook entry c (V) with the
 // row scale S as all four group scales, S * c exactly. Behind the INT8 planes each stage holds the
 // paged code rows, their FP16 row scales, the window tags and one keep flag per row.
-enum class VqKey : unsigned char { Vq2, Q4 };
-
-template <VqKey Key>
-struct VqTile : StagePlanes<kHeadDim, kHeadDim, 8, 8> {
+template <>
+struct KVTile<KvCacheStorage::Q4KeyVq2Value> : StagePlanes<kHeadDim, kHeadDim, 8, 8> {
     using Base                              = StagePlanes<kHeadDim, kHeadDim, 8, 8>;
     static constexpr bool kVq               = true;
     static constexpr bool kRotatedKeys      = true, kRotatedValues = true;
-    static constexpr VqKey kKey             = Key;
-    static constexpr int kKeyCodeBytes      = Key == VqKey::Vq2 ? kKVCacheVq2CodeBytes : kKVCacheQ4CodeBytes;
+    static constexpr int kKeyCodeBytes      = kKVCacheQ4CodeBytes;
     static constexpr int kValueCodeBytes    = kKVCacheVq2CodeBytes;
     static constexpr int kKeyCodes          = Base::kStageBytes;
     static constexpr int kValueCodes        = kKeyCodes + kTokenTile * kKeyCodeBytes;
@@ -442,11 +439,6 @@ struct VqTile : StagePlanes<kHeadDim, kHeadDim, 8, 8> {
                fp16_at(value_scales(stage, j), d / 64);
     }
 };
-
-template <>
-struct KVTile<KvCacheStorage::Vq2> : VqTile<VqKey::Vq2> {};
-template <>
-struct KVTile<KvCacheStorage::Q4KeyVq2Value> : VqTile<VqKey::Q4> {};
 
 // Copies one scale row of `Bytes` (2: a plain load, which cp.async cannot do; 8 or 16: cp.async).
 template <int Bytes>
@@ -757,12 +749,11 @@ __global__ void __launch_bounds__(Threads, MinBlocks)
                 const int j = c / 64, role = (c / 32) % 2, w = c % 32;
                 if (st[Tile::kKeep + 2 * j + role] != 0) { continue; }
                 uint2 codes8;
-                if (role == 0 && Tile::kKey == VqKey::Q4) {
+                if (role == 0) {
                     codes8 = kv_cache_q4_decode_word(
                         reinterpret_cast<const std::uint32_t*>(st + Tile::kKeyCodes + j * Tile::kKeyCodeBytes)[w]);
                 } else {
-                    const unsigned char* codes =
-                        role ? st + Tile::kValueCodes + j * 64 : st + Tile::kKeyCodes + j * Tile::kKeyCodeBytes;
+                    const unsigned char* codes = st + Tile::kValueCodes + j * Tile::kValueCodeBytes;
                     codes8 = kv_cache_vq2_decode_word(reinterpret_cast<const std::uint16_t*>(codes)[w], codebook);
                 }
                 *reinterpret_cast<uint2*>(st + (role ? Tile::kValues : 0) + j * kHeadDim + 8 * w) = codes8;
@@ -1072,7 +1063,7 @@ struct Workspace {
 };
 
 bool vector_quantized(KvCacheStorage storage) {
-    return storage == KvCacheStorage::Vq2 || storage == KvCacheStorage::Q4KeyVq2Value;
+    return storage == KvCacheStorage::Q4KeyVq2Value;
 }
 
 // Whether a call of `columns` columns stages its window rows: vector-quantized storage with a window,
@@ -1402,7 +1393,7 @@ void attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& layer,
         // 5090, 2026-12-12; the timer counts in ~2 us steps): INT8 20.3-34.8 -> 18.4-28.7 us (-8 to -18 %), FP8 -11 to
         // -21 %, NVFP4 -6 to -17 %, FP8/NVFP4 -6 to -25 %; at one or two columns (one wave) it is not used. In a
         // DFlash2 decode of a ~3.2K-token prompt (Dense8, INT8 KV, nsys) the kernel's time a round fell 191.9 -> 153.9
-        // us. VQ2 was mixed (-6 % at 3-4 columns, level past) and K4V2 one step slower at 4-5 columns, so they keep the
+        // us. K4V2 was one step slower at 4-5 columns, so it keeps the
         // 512-thread launch, as do BF16 and packed BF16 KV, whose stages do not fit two CTAs. At 12 heads a KV head the
         // 256-thread instances spill (INT8, FP8, FP8/NVFP4: 12-17 local loads).
         constexpr bool kTwo256 = Storage == KvCacheStorage::Int8Group64 || Storage == KvCacheStorage::Fp8E4M3Row256 ||
@@ -1458,9 +1449,6 @@ void attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& layer,
         break;
     case KvCacheStorage::Fp8KeyNvfp4Value:
         launch_storage.template operator()<KvCacheStorage::Fp8KeyNvfp4Value>();
-        break;
-    case KvCacheStorage::Vq2:
-        launch_storage.template operator()<KvCacheStorage::Vq2>();
         break;
     case KvCacheStorage::Q4KeyVq2Value:
         launch_storage.template operator()<KvCacheStorage::Q4KeyVq2Value>();

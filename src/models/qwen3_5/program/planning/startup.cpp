@@ -1934,7 +1934,7 @@ ExecutionSchedule execution_schedule(const execution::Parameters& parameters,
                                            : std::numeric_limits<std::uint32_t>::max(),
             .logits                  = options.logits_dtype == LogitsDtype::BF16 ? DType::BF16 : DType::FP32};
 }
-// The fast INT8, NVFP4, VQ2 and K4V2 prompt kernels and the MXFP8 tiled kernel of FP8 and K8V4 KV
+// The fast INT8, NVFP4 and K4V2 prompt kernels and the MXFP8 tiled kernel of FP8 and K8V4 KV
 // run one 128-row CTA of one query head per SM; BF16 KV and the original INT8 and NVFP4 kernels use
 // other tiles.
 bool prefill_attention_runs_waves(const EngineOptions& options) {
@@ -1943,7 +1943,6 @@ bool prefill_attention_runs_waves(const EngineOptions& options) {
     case KvCacheStorage::Nvfp4Group16: return !options.original_nvfp4_prefill_kernel;
     case KvCacheStorage::Fp8E4M3Row256:
     case KvCacheStorage::Fp8KeyNvfp4Value:
-    case KvCacheStorage::Vq2:
     case KvCacheStorage::Q4KeyVq2Value: return true;
     case KvCacheStorage::BFloat16:
     case KvCacheStorage::Bf16Packed: return false;

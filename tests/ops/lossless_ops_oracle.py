@@ -1580,12 +1580,12 @@ def random_codec_plane(rng: random.Random, codec: int, rows: int, spread: int) -
 
 
 def codec_cases(rng: random.Random):
-    # Every KV format's K and V codecs (kv_cache/append: K rotated in all, V in NVFP4, K8V4 and the VQ formats),
-    # the VQ formats with their exact window (small bounds so both reads occur), a QSA selection, scales over a
+    # Every KV format's K and V codecs (kv_cache/append: K rotated in all, V in NVFP4, K8V4 and K4V2),
+    # K4V2 with its exact window (small bounds so both reads occur), a QSA selection, scales over a
     # wide range of binades (the exact fallback).
     formats = [("int8", KV_INT8, True, KV_INT8, False, False), ("fp8", KV_FP8, True, KV_FP8, False, False),
                ("nvfp4", KV_NVFP4, True, KV_NVFP4, True, False), ("k8v4", KV_FP8, True, KV_NVFP4, True, False),
-               ("vq2", KV_VQ2, True, KV_VQ2, True, True), ("k4v2", KV_Q4, True, KV_VQ2, True, True)]
+               ("k4v2", KV_Q4, True, KV_VQ2, True, True)]
     heads, kv_heads, cols, sinks, recent = 4, 2, 26, 3, 9
     for name, kc, kr, vc, vr, has_window in formats:
         for spread in (6, 40):
@@ -1601,18 +1601,18 @@ def codec_cases(rng: random.Random):
                                        kv_heads, cols, sinks, recent)
             yield (CODEC_ATTENTION, [kc, int(kr), vc, int(vr), int(has_window), heads, kv_heads, cols, sinks, recent, 0],
                    inputs, expected)
-    # QSA: selected blocks of 4 and the tail, VQ2 with its window.
+    # QSA: selected blocks of 4 and the tail, K4V2 with its window.
     ratio, cols = 4, 26
     q = [random_bf16(rng, 6) for _ in range(256 * heads * cols)]
-    kcodes, kscales = random_codec_plane(rng, KV_VQ2, cols * kv_heads, 6)
+    kcodes, kscales = random_codec_plane(rng, KV_Q4, cols * kv_heads, 6)
     vcodes, vscales = random_codec_plane(rng, KV_VQ2, cols * kv_heads, 6)
     window = (*random_codec_plane(rng, KV_INT8, cols * kv_heads, 6), *random_codec_plane(rng, KV_INT8, cols * kv_heads, 6))
     # Production selects at least one block once one is complete, so no query is left without keys.
     select = [(rng.getrandbits((t + 1) // ratio) | 1 << ((t + 1) // ratio - 1)) if t + 1 >= ratio else 0
               for t in range(cols)]
-    expected = codec_attention(q, (KV_VQ2, True, kcodes, kscales), (KV_VQ2, True, vcodes, vscales), window, heads,
+    expected = codec_attention(q, (KV_Q4, True, kcodes, kscales), (KV_VQ2, True, vcodes, vscales), window, heads,
                                kv_heads, cols, sinks, recent, select, ratio)
-    yield (CODEC_ATTENTION, [KV_VQ2, 1, KV_VQ2, 1, 1, heads, kv_heads, cols, sinks, recent, ratio],
+    yield (CODEC_ATTENTION, [KV_Q4, 1, KV_VQ2, 1, 1, heads, kv_heads, cols, sinks, recent, ratio],
            [q, kcodes, kscales, vcodes, vscales, *window, select], expected)
 
 

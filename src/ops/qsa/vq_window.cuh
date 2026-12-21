@@ -1,6 +1,6 @@
 #pragma once
 
-// The exact-window read rule of QSA's kernels for the vector-quantized KV storages (vq2, k4v2;
+// The exact-window read rule of QSA's kernels for the vector-quantized KV storage (k4v2;
 // core/paged_kv_storage.h, ops/kv_cache/kv_window.cuh), shared by the decode and prompt kernels.
 
 #include "core/paged_kv_storage.h"

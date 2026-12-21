@@ -137,7 +137,6 @@ INFERNIX_OP_TEST(lossless_kv_encode) {
     failures += check(KvCacheStorage::Fp8E4M3Row256, "fp8", 4, 1200);
     failures += check(KvCacheStorage::Nvfp4Group16, "nvfp4", 4, 1200);
     failures += check(KvCacheStorage::Fp8KeyNvfp4Value, "k8v4", 2, 1200);
-    failures += check(KvCacheStorage::Vq2, "vq2", 4, 1200);
     failures += check(KvCacheStorage::Q4KeyVq2Value, "k4v2", 2, 1200);
     if (failures != 0) {
         std::cerr << "FAIL " << failures << " storages differ from the production append\n";

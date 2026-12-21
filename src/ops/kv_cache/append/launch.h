@@ -44,7 +44,7 @@ struct KVCacheVqStaging {
     std::int32_t* tags   = nullptr;
 };
 
-// Vector-quantized formats (Vq2, Q4KeyVq2Value). The single-sequence form and a batched call
+// The vector-quantized format (Q4KeyVq2Value). The single-sequence form and a batched call
 // without staging write the window slots of the call's sinks and final kKVWindowRingTokens
 // columns; with staging, every column's window row goes to staging instead and
 // kv_cache_vq_window_commit_launch moves the slot-bound ones into the window afterwards.

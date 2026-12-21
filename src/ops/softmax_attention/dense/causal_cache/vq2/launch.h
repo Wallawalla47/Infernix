@@ -6,7 +6,7 @@
 
 namespace infernix::ops::detail {
 
-// Vector-quantized caches (Vq2, Q4KeyVq2Value). The append always runs as its own launch before
+// Vector-quantized caches (Q4KeyVq2Value). The append always runs as its own launch before
 // attention; tree_masks is empty for causal rows or I32 [W,B] per-row ancestor masks.
 void vq_kv_append_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                             const Tensor& positions, const Tensor& valid, const Tensor& rows,

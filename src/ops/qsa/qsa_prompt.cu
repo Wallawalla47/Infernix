@@ -109,15 +109,9 @@ struct PromptShape<KvCacheStorage::Nvfp4Group16> {
     static constexpr int Warps = 4;
     static constexpr Code Key = Code::Nvfp4, Value = Code::Nvfp4;
 };
-// Vector-quantized storages: each tile's rows become INT8-G64 rows of the rotated vectors (the window's
+// The vector-quantized storage: each tile's rows become INT8-G64 rows of the rotated vectors (the window's
 // exact rows, or the codes decoded with the row scale as every group's), then the INT8 path. `Vq` is
 // the key code's bytes; three warps keep two stages, the codes and the codebook within one CTA.
-template <>
-struct PromptShape<KvCacheStorage::Vq2> {
-    static constexpr int Vq    = kKVCacheVq2CodeBytes;
-    static constexpr int Warps = 3;
-    static constexpr Code Key = Code::Int8, Value = Code::Int8;
-};
 template <>
 struct PromptShape<KvCacheStorage::Q4KeyVq2Value> {
     static constexpr int Vq    = kKVCacheQ4CodeBytes;
@@ -873,7 +867,7 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
             if (mode == 1) {
                 const std::uint32_t bits = __half_as_ushort(code_scale);
                 const std::uint32_t tag =
-                    role == 0 && Shape::Vq == kKVCacheQ4CodeBytes
+                    role == 0
                         ? kv_window_tag<kKVCacheQ4CodeBytes / 4>(token, reinterpret_cast<const std::uint32_t*>(codes), bits)
                         : kv_window_tag<kKVCacheVq2CodeBytes / 4>(token, reinterpret_cast<const std::uint32_t*>(codes), bits);
                 keep = static_cast<std::uint32_t>(reinterpret_cast<const std::int32_t*>(k_s + S::VqTags)[2 * row + role]) == tag;
@@ -882,7 +876,7 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
                 unsigned char* rows_base = role ? k_s + S::Values : k_s;
 #pragma unroll 4
                 for (int w = 0; w < 32; ++w) {
-                    const uint2 values = role == 0 && Shape::Vq == kKVCacheQ4CodeBytes
+                    const uint2 values = role == 0
                                              ? kv_cache_q4_decode_word(reinterpret_cast<const std::uint32_t*>(codes)[w])
                                              : kv_cache_vq2_decode_word(reinterpret_cast<const std::uint16_t*>(codes)[w], codebook);
                     *reinterpret_cast<uint2*>(rows_base + swizzled(row, kD, w >> 1) + 8 * (w & 1)) = values;
@@ -1113,7 +1107,6 @@ bool qsa_prompt_supported(const QsaKVLayer& layer, const QsaGeometry& geometry) 
     case KvCacheStorage::Fp8E4M3Row256:
     case KvCacheStorage::Nvfp4Group16:
     case KvCacheStorage::Fp8KeyNvfp4Value:
-    case KvCacheStorage::Vq2:
     case KvCacheStorage::Q4KeyVq2Value:
         return geometry.head_dim == kD && geometry.kv_heads > 0 && geometry.heads / geometry.kv_heads <= kRows;
     default:
@@ -1144,9 +1137,6 @@ void qsa_prompt_attention(const Tensor& q, const QsaKVLayer& layer, const QsaBat
         break;
     case KvCacheStorage::Fp8KeyNvfp4Value:
         launch<KvCacheStorage::Fp8KeyNvfp4Value>(q, layer, batch, geometry, scale, selected, counts, out, stream, vq);
-        break;
-    case KvCacheStorage::Vq2:
-        launch<KvCacheStorage::Vq2>(q, layer, batch, geometry, scale, selected, counts, out, stream, vq);
         break;
     case KvCacheStorage::Q4KeyVq2Value:
         launch<KvCacheStorage::Q4KeyVq2Value>(q, layer, batch, geometry, scale, selected, counts, out, stream, vq);

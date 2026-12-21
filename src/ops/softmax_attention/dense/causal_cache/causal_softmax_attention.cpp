@@ -295,7 +295,7 @@ StagedColumns stage_columns(Allocator& allocator, AttentionHeadGeometry geometry
 // column. Each row keeps the key partition and merge order its one-column call plans (for the
 // round's batch), and a row reads only keys at or before its own position, which the append wrote
 // exactly as the fused one-column append writes them; so every column's bits are unchanged. The
-// formats whose appended rows are independent per token take it; the VQ2 and K4V2 exact window
+// formats whose appended rows are independent per token take it; K4V2's exact window
 // keeps the column order. 27B NVFP4 DFlash2 7 drafts, --reproducible: +6.7 % decode (2026-10-28).
 constexpr std::int32_t kRowsPerCall = kMaximumBatchSize;
 

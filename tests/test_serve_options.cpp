@@ -639,9 +639,14 @@ int main() {
     const ServeOptions k8v4 = parse({"infernix-serve", "model.ninfer", "--kv-dtype", "k8v4"});
     failures += check(k8v4.kv_cache == infernix::KvCacheStorage::Fp8KeyNvfp4Value,
                       "--kv-dtype k8v4 did not select asymmetric K8V4 KV");
-    failures += check(parse({"infernix-serve", "model.ninfer", "--kv-dtype", "vq2"}).kv_cache ==
-                          infernix::KvCacheStorage::Vq2,
-                      "--kv-dtype vq2 did not select 2-bit vector KV");
+    {
+        std::string message;
+        try {
+            (void)parse({"infernix-serve", "model.ninfer", "--kv-dtype", "vq2"});
+        } catch (const std::invalid_argument& error) { message = error.what(); }
+        failures += check(message == "invalid kv-dtype: vq2 (must be bf16, bf16p, int8, fp8, fp8-blocked, nvfp4, k8v4 or k4v2)",
+                          "the server did not refuse an unknown --kv-dtype with the formats it takes");
+    }
     failures += check(parse({"infernix-serve", "model.ninfer", "--kv-dtype", "k4v2"}).kv_cache ==
                           infernix::KvCacheStorage::Q4KeyVq2Value,
                       "--kv-dtype k4v2 did not select 4-bit K / 2-bit V KV");
@@ -666,7 +671,6 @@ int main() {
     failures += check(kv_help.find("--kv-window-dtype") != std::string::npos, "serve help omits --kv-window-dtype");
     failures += check(kv_help.find("nvfp4") != std::string::npos &&
                           kv_help.find("k8v4") != std::string::npos &&
-                          kv_help.find("vq2") != std::string::npos &&
                           kv_help.find("k4v2") != std::string::npos &&
                           kv_help.find("bf16p") != std::string::npos,
                       "serve help omits a production KV storage mode");

@@ -757,7 +757,7 @@ arithmetic at a 128-value row:
 | `nvfp4` | 64 + 8 B | E2M1 codes, an E4M3 scale per 16 by the five-target least-error rule (`nvfp4_group16_codec.cuh`'s) | built |
 | `k8v4` | K 128 + 2, V 64 + 8 B | `fp8` keys, `nvfp4` values | built |
 | `vq2` | 32 + 2 B | the rotated row y = 2^-3 H128 x (H4 over a lane's 4 values, then H32 over the lanes), 16 words of 8 as 16-bit codes of `vq2_codec.cuh`'s 512 patterns (σ over 128, the first nearest pattern in the encoders' scan order: each lane of a pair searches 256 positions, ties to the lower), S = fp16_rn(Σy² / Σyc) | built |
-| `k4v2` | K 64 + 2, V 32 + 2 B | `q4_lloyd_codec.cuh`'s 4-bit Lloyd-Max levels of the rotated key row, `vq2` values | built |
+| `k4v2` | K 64 + 2, V 32 + 2 B | `q4_lloyd_codec.cuh`'s 4-bit Lloyd-Max levels of the rotated key row, the values as `vq2` above | built |
 
 The represented values every route reads are K = bf16_rn(code value × scale) and V = fp16_rn(code value × scale), each
 product exact in FP32; every division is IEEE, so the op test's host encoders reproduce the stored bytes. The rotated
@@ -2363,7 +2363,7 @@ component, kept byte for byte after the converter checks it names the processor 
 |---|---|
 | `--spec` | `off`, `dspark`, `auto` (= `dspark` when the artifact carries the drafter) |
 | `--draft-tokens` | `auto` (calibrated), 1-7 |
-| `--kv-dtype` | the full visits' pools ([§7.6](#76-kv-profiles)): `bf16` (default), `bf16p`, `int8` (recommended), `fp8`, `nvfp4`, `k8v4`, `vq2`, `k4v2`; the sliding windows `bf16` under `bf16`, `bf16p` under `bf16p`, `int8` under every other |
+| `--kv-dtype` | the full visits' pools ([§7.6](#76-kv-profiles)): `bf16` (default), `bf16p`, `int8` (recommended), `fp8`, `nvfp4`, `k8v4`, `k4v2`; the sliding windows `bf16` under `bf16`, `bf16p` under `bf16p`, `int8` under every other |
 | `--kv-window-dtype` | the sliding windows ([§7.6](#76-kv-profiles)): `auto` (default: `--kv-dtype`'s mapping above), `bf16`, `bf16p`, `int8`; every pool takes every window codec; the lossless route `bf16` only |
 | `--vision` | images (no video) from an artifact with the vision component; `--vision-max-merged` image tokens an image (default 32,768); `--vision-offload on` streams the tower from pinned host memory |
 | `--prefill-chunk` | default 4,096; a multiple of 128 up to 8,064 ([§14.1](#141-chunk-width-invariance)) |

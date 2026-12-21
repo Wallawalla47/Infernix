@@ -31,7 +31,7 @@ inline constexpr std::int32_t kKVWindowGroups      = kD256KVCacheHeadDim / 64;
 static_assert(kKVWindowInlineWidth >= 64);
 
 [[nodiscard]] constexpr bool kv_storage_has_exact_window(KvCacheStorage storage) noexcept {
-    return storage == KvCacheStorage::Vq2 || storage == KvCacheStorage::Q4KeyVq2Value;
+    return storage == KvCacheStorage::Q4KeyVq2Value;
 }
 
 /** Physical data/scale planes for one K or V vector. */
@@ -109,9 +109,6 @@ struct PagedKVStorageLayout {
                     {DType::FP8_E4M3FN, 256, DType::FP16, 1},
                     {DType::U8, 128, DType::U8, 16}};
         }
-        break;
-    case KvCacheStorage::Vq2:
-        if (head_dim == kD256KVCacheHeadDim) { return symmetric({DType::U8, 64, DType::FP16, 1}); }
         break;
     case KvCacheStorage::Q4KeyVq2Value:
         if (head_dim == kD256KVCacheHeadDim) {

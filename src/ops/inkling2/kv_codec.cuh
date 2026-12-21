@@ -33,7 +33,6 @@ __host__ __device__ constexpr KvForm key_form(KvCodec c) {
            : c == KvCodec::Fp8Row || c == KvCodec::Fp8KeyNvfp4V ? KvForm::Fp8
            : c == KvCodec::Nvfp4G16 ? KvForm::Nvfp4
            : c == KvCodec::Bf16Packed ? KvForm::Bf16p
-           : c == KvCodec::Vq2 ? KvForm::Vq2
            : c == KvCodec::Q4KeyVq2V ? KvForm::Q4
                                      : KvForm::Words;
 }
@@ -42,7 +41,7 @@ __host__ __device__ constexpr KvForm value_form(KvCodec c) {
            : c == KvCodec::Fp8Row ? KvForm::Fp8
            : c == KvCodec::Nvfp4G16 || c == KvCodec::Fp8KeyNvfp4V ? KvForm::Nvfp4
            : c == KvCodec::Bf16Packed ? KvForm::Bf16p
-           : c == KvCodec::Vq2 || c == KvCodec::Q4KeyVq2V ? KvForm::Vq2
+           : c == KvCodec::Q4KeyVq2V ? KvForm::Vq2
                                                            : KvForm::Words;
 }
 __host__ __device__ constexpr bool rotated(KvForm f) { return f == KvForm::Vq2 || f == KvForm::Q4; }

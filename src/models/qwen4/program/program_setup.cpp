@@ -57,8 +57,8 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
     if (round && (o.dflash2_draft_tokens == 0 || o.dflash2_draft_tokens > 7 || config.mtp)) {
         throw std::invalid_argument("Qwen4: DFlash2 and DSpine2 need 1..7 draft tokens and no MTP drafter");
     }
-    if (config.dspine2 && (o.kv_cache == KvCacheStorage::Vq2 || o.kv_cache == KvCacheStorage::Q4KeyVq2Value)) {
-        throw std::invalid_argument("Qwen4: the DSpine2 drafter does not read the vector-quantized KV storages (--kv-dtype vq2, k4v2)");
+    if (config.dspine2 && o.kv_cache == KvCacheStorage::Q4KeyVq2Value) {
+        throw std::invalid_argument("Qwen4: the DSpine2 drafter does not read the vector-quantized KV storage (--kv-dtype k4v2)");
     }
     // Its drafts are verified with their laws (sparse acceptance, which serves one token domain).
     if (round &&

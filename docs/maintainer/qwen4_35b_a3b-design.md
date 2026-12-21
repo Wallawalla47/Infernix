@@ -80,7 +80,7 @@ same build where the published figure is stale (B3-B5), since the comparison nee
 | B3 | recommended configuration, served corpus at C = 1 (code, structured, translation, story) | re-measure on the same build | MTP ~700-750, DFlash2 ~700-780 tok/s on uniform-routing verify costs | undecided (low confidence) |
 | B4 | plain decode at 64K / 128K / 260K prompt | re-measure (est. ~355 / ~311 / ~249 from 414 plus the 09-07 KV slope) | ~310-335 at every length (QSA reads ≤ 2,051 keys a query) | FAIL at 64K, about even at 128K, **PASS** at 260K |
 | B5 | prefill rate and TTFT at 64K-260K | 11.8K → 5.2K tok/s (09-07) | QSA prefill stays near its short-prompt rate | **PASS** by a wide margin |
-| B6 | largest context at C = 1, and C = 2-8 decode saturation | 262,144 native | 1,048,576 with K4V2 or VQ2 KV (4.9 / 3.5 GiB); NVFP4 (6.9 GiB) is marginal against ~7-9 GiB free; INT8 ~600-700K | **PASS** on capacity (above 262K with every 4- to 8-bit storage); throughput undecided |
+| B6 | largest context at C = 1, and C = 2-8 decode saturation | 262,144 native | 1,048,576 with K4V2 KV (4.9 GiB); NVFP4 (6.9 GiB) is marginal against ~7-9 GiB free; INT8 ~600-700K | **PASS** on capacity (above 262K with every 4- to 8-bit storage); throughput undecided |
 
 **The B1 shortfall is structural.** Qwen4 does more work per token than Qwen3.6 at the same precision:
 
@@ -700,7 +700,7 @@ bounds.
     RTX PRO 6000 SGLang fork (G).
   - **Splits.** 128-key splits (17 for 2,051 keys), cp.async 64-key tiles and register accumulators (L15), then an
     LSE merge fused with the sigmoid gate.
-  - **Storages.** Each of the 8 KV storages decodes in registers. VQ2 and K4V2 keep their exact INT8 recent window.
+  - **Storages.** Each of the 7 KV storages decodes in registers. K4V2 keeps its exact INT8 recent window.
   - **As built.** Flash-Next's `attention_kernel` serves decode and verification, not the MMA mapping above: one
     CTA a (split, KV head, column), 64-token splits, 512 threads. Past one wave (three or more columns at a full
     selection), INT8, FP8, NVFP4 and FP8/NVFP4 KV launch two 256-thread CTAs an SM instead (2026-12-12). One thread
@@ -1525,14 +1525,13 @@ and battery.
 | K8V4 | 9.3 KiB | 2.3 GiB | 9.3 GiB |
 | NVFP4-G16 | 6.9 KiB | 1.7 GiB | 6.9 GiB |
 | K4V2 | 4.9 KiB | 1.2 GiB | 4.9 GiB |
-| VQ2 | 3.5 KiB | 0.9 GiB | 3.5 GiB |
 
 - **Other state per sequence.** GDN state is 61 MiB a sequence, FP32 (FP16 is a candidate, as `fp16-gdn-state` on
   Qwen3.5). StateImages also hold the PLE conv state (4 × 2,048 channels × 9 columns) and the QSA pending-group ring.
 - **Weights in VRAM** [E]: RadixArk Dense8 ~21.4 GB, plus 0.43 GB with MTP experts or 0.42 GB with DFlash2. RadixArk
   exact ~22.7 GB plus the same.
 - **What remains on 32 GB** after the OS budget and ~2 GiB of workspaces and graphs: about 7-9 GiB for KV [E].
-  - **1M tokens at C = 1:** fits with K4V2 (4.9 GiB) or VQ2 (3.5 GiB); marginal with NVFP4 (6.9 GiB), decided by
+  - **1M tokens at C = 1:** fits with K4V2 (4.9 GiB); marginal with NVFP4 (6.9 GiB), decided by
     the planner on the real numbers.
   - **Other storages:** ~600-700K with INT8, ~350K with BF16.
 - **Auto sizing.** The resident Program's `SequenceCapacityCurve` and a planner like `plan_qwen3_5_context` resolve
@@ -1878,7 +1877,7 @@ Status: **reuse** (works once the forward does), **build** (new work here), **N/
 
 | # | Feature (27B inventory, report A) | Status for the 35B | Test |
 |---|---|---|---|
-| 1 | All 8 KV dtypes (`bf16`, `bf16p`, `int8`, `fp8`, `nvfp4`, `k8v4`, `vq2`, `k4v2`) | build: QSA 16/2 decode and prompt instances per storage, MTP KV | QSA oracle per storage; perplexity per storage |
+| 1 | All 7 KV dtypes (`bf16`, `bf16p`, `int8`, `fp8`, `nvfp4`, `k8v4`, `k4v2`) | build: QSA 16/2 decode and prompt instances per storage, MTP KV | QSA oracle per storage; perplexity per storage |
 | 2 | `--kv-capacity auto`, `--max-context auto` (to 1M), `--vram-headroom-mib`, `--vram-past-budget`, `--embedding-host`, `--plan` | build (curve, planner); reuse the options. `--max-context auto` written 2026-12-04 (resident experts only: the largest context whose KV pool, shared by the lanes, fits; offloaded experts keep refusing it; not yet run) | planner unit test; startup log; `--plan` report |
 | 3 | Lanes 1-8, decision lanes, FIFO ingress with bypass, preemption + Replay, free-cache resume | reuse (Flash-Next Program pieces). 2026-12-04: `preemption`, `free-cache-resume` and the pair rounds (`dflash2-pairs`, `adaptive-speculation`) are request-coupling fast paths; registered for the 35B ahead of a gate by the owner's decision (2026-12-04). Before that, without `free-cache-resume` a resume landed on the prefill-chunk grid, which made every prompt shorter than Flash-Next's 16,384-token chunk unresumable (`media_reask`, `finish_beside_binding`, `prefix_cache`, `resume_cold` failed); resident Qwen4 now defaults to a 4,096-token chunk (prefill +1.7 % at 4K prompts, -2.4 % at 16K, 4 GB of workspace freed) | `engine_preemption_real`, `invariance_real` on the 35B artifact |
 | 4 | Hybrid prefix cache (device / host / SSD tiers, persistence, taps, holds) | reuse, with the PLE conv state and QSA ring in StateImage | `hybrid_prefix_real`, `resume_cold_real` |

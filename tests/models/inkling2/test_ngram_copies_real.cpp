@@ -383,7 +383,6 @@ int main() {
                 {"--kv-dtype fp8", KvCacheStorage::Fp8E4M3Row256, {}},
                 {"--kv-dtype nvfp4", KvCacheStorage::Nvfp4Group16, {}},
                 {"--kv-dtype k8v4", KvCacheStorage::Fp8KeyNvfp4Value, {}},
-                {"--kv-dtype vq2", KvCacheStorage::Vq2, {}},
                 {"--kv-dtype k4v2", KvCacheStorage::Q4KeyVq2Value, {}},
                 {"--kv-window-dtype int8", KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64},
                 {"--kv-window-dtype bf16p", KvCacheStorage::BFloat16, KvCacheStorage::Bf16Packed},

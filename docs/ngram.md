@@ -167,7 +167,7 @@ unchanged (greedy requests emit the model's argmax continuation, sampled ones it
   row (at most 3, `--draft-tree-paths` capped), the rows together within a one-row round's 16
   columns (two paths of up to 8, three of up to 5), and only when the tree beats the round's copy
   by expected tokens per measured round time, so a tree costs about as many chains as it has
-  paths and is rare on an offloaded artifact; it needs a KV format other than `vq2`, `k4v2` and
+  paths and is rare on an offloaded artifact; it needs a KV format other than `k4v2` and
   `bf16p`.
 - Inkling 2 Mini: a one-request round verifies each path on a lane of its own (at most 3,
   `--draft-tree-paths` capped, and 9 − `--max-concurrency`), each path up to 16 columns, when the

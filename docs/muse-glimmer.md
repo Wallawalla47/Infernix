@@ -134,8 +134,8 @@ infernix-serve $model --spec dflash2 --draft-tokens auto --vision --max-concurre
   that see the whole context, and reads long prompts faster: the first token after 32,768 tokens comes after 2.6 s instead
   of 2.8, and after 131,072 tokens 15.4 s instead of 18.2; to 4,096 tokens there is no difference. Decoding is at most 0.5 %
   slower. On 250,718 tokens its perplexity is 0.05 % higher at 4,096 tokens of context and 0.03 % lower at 32,768. The other
-  layers' 2,048-token windows stay BF16, 80 MiB a request. `bf16p`, `fp8`, `nvfp4`, `k8v4`, `k4v2` and `vq2` work too and are for
-  memory alone: they read prompts and decode more slowly than `bf16`, and `k4v2` and `vq2` raise the perplexity by 0.6 % and 3 %
+  layers' 2,048-token windows stay BF16, 80 MiB a request. `bf16p`, `fp8`, `nvfp4`, `k8v4` and `k4v2` work too and are for
+  memory alone: they read prompts and decode more slowly than `bf16`, and `k4v2` raises the perplexity by 0.6 %
   ([measurements](maintainer/muse-glimmer-1.5-bring-up.md#5-measurements)).
 - **Less VRAM.** `--vision-offload on` keeps the vision tower in RAM and frees 1.42 GiB; an image of 4,096 tokens then takes
   795 ms to encode instead of 790. `--embedding-host` keeps the token embedding there (0.71 GiB). Neither changes the output.

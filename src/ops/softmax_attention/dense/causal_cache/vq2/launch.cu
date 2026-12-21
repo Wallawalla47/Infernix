@@ -29,7 +29,7 @@ inline constexpr std::uint32_t kVqWideTileMaxKeys = 32768;
 
 VqKvCausalPlan make_vq_kv_causal_plan(int heads, int width, int batch,
                                       CausalAttentionExecutionEnvelope envelope) {
-    // VQ2 plans with the INT8 partition but runs none of its fast-path schedules.
+    // Planned with the INT8 partition, but it runs none of its fast-path schedules.
     envelope.decode_split64 = false;
     VqKvCausalPlan out{
         make_int8_kv_causal_plan(heads, width, batch, envelope, fast_prompt_multiprocessors()), 0};
@@ -59,33 +59,36 @@ VqKvCausalPlan make_vq_kv_causal_plan(int heads, int width, int batch,
     return out;
 }
 
-template <KVCacheVqKeyCodec Codec>
 void attention(const CausalAttentionOperands& p, const VqKvCacheView& cache,
                const VqKvCausalPlan& vq, const KVCacheVqStaging* staging,
                WorkspaceArena& workspace, cudaStream_t stream) {
     const Int8KvCausalPlan& plan = vq.plan;
     if (plan.family == Int8KvFamily::Tiled) {
-        vq_prompt_attention<Codec>(p, cache, vq, staging, workspace, stream);
+        vq_prompt_attention(p, cache, vq, staging, workspace, stream);
         return;
     }
     auto scope         = workspace.scope();
     const auto partial =
         allocate_causal_partials(workspace, plan.query_heads, plan.width, vq.splits, plan.batch);
-    vq_grouped_attention<Codec>(p, cache, vq, partial.view(), stream);
+    vq_grouped_attention(p, cache, vq, partial.view(), stream);
 }
 
 void dispatch(KvCacheStorage storage, const CausalAttentionOperands& p, const VqKvCacheView& cache,
               const VqKvCausalPlan& plan, const KVCacheVqStaging* staging,
               WorkspaceArena& workspace, cudaStream_t stream) {
-    if (storage == KvCacheStorage::Vq2)
-        attention<KVCacheVqKeyCodec::Vq2>(p, cache, plan, staging, workspace, stream);
-    else if (storage == KvCacheStorage::Q4KeyVq2Value)
-        attention<KVCacheVqKeyCodec::Q4>(p, cache, plan, staging, workspace, stream);
-    else
+    if (storage != KvCacheStorage::Q4KeyVq2Value)
         throw std::logic_error("VQ attention on another KV storage");
+    attention(p, cache, plan, staging, workspace, stream);
 }
 
 } // namespace
+
+void vq_prompt_attention(const CausalAttentionOperands& p, const VqKvCacheView& cache, const VqKvCausalPlan& vq,
+                         const KVCacheVqStaging* staging, WorkspaceArena& workspace, cudaStream_t stream) {
+    with_causal_geometry(p.query_heads, [&]<class G>() {
+        vq_routes::prompt<G>(p, cache, staging, vq.prompt_split_workspace_bytes, vq.prompt_pv8, workspace, stream);
+    });
+}
 
 void vq_kv_append_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                             const Tensor& positions, const Tensor& valid, const Tensor& rows,

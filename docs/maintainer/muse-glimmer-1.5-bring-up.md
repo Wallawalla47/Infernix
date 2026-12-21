@@ -41,8 +41,8 @@ the scores are integer products of the key codes with the query as int8 codes of
 the value codes with a 64-key unit's probabilities as uint8 codes. A row's codes come from that row alone, so its bits do not
 depend on the call's width.
 
-The other formats (`bf16p`, `fp8`, `nvfp4`, `k8v4`, `vq2`, `k4v2`) use the shared codecs of rows of 128 values
-(`ops/inkling2/kv_codec.cuh`), and the attention expands them in place. `vq2` and `k4v2` hold rows turned by a Hadamard matrix: the query
+The other formats (`bf16p`, `fp8`, `nvfp4`, `k8v4`, `k4v2`) use the shared codecs of rows of 128 values
+(`ops/inkling2/kv_codec.cuh`), and the attention expands them in place. `k4v2` holds rows turned by a Hadamard matrix: the query
 is turned the same way and the output turned back. A `bf16p` row whose exponents do not fit has no packed form; the request that
 wrote it fails, and its cached pages go.
 
@@ -326,7 +326,7 @@ The requests share that room. Without drafter and vision one request has the who
 - Draft trees, with side paths winning rounds: the same tokens as plain decoding, greedy and sampled.
 - Adapters: a zero adapter changes no bit of the logits, by default and with `--lossless`, and another one moves the lossless logits as it
   moves the default route's.
-- The coded KV formats' attention meets its FP64 criterion over the decoded rows. The stored rows of `vq2` and `k4v2` equal the host
+- The coded KV formats' attention meets its FP64 criterion over the decoded rows. The stored rows of `k4v2` equal the host
   encoder's bit for bit.
 - Through `infernix-serve`: text, images, video, a scanned PDF, JSON schemas, tool calls, `/v1/decide`, editing a file, a replaced chat
   template, the session archive, and four requests answering the same alone and together.

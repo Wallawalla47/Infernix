@@ -150,15 +150,15 @@ void test_decoder_layout() {
                k8v4.mtp_kv->payload_bytes() == (k8_vector_bytes + v4_vector_bytes) * mtp_vectors,
            "K8V4 Text/MTP asymmetric physical payload bytes");
 
-    // Vector-quantized formats: compact code planes with one FP16 row scale. Their exact
+    // The vector-quantized format: compact code planes with one FP16 row scale. Its exact
     // recent-key window is sequence state (StateImage), not part of the page pool.
-    for (const auto storage :
-         {infernix::KvCacheStorage::Vq2, infernix::KvCacheStorage::Q4KeyVq2Value}) {
+    {
+        constexpr auto storage = infernix::KvCacheStorage::Q4KeyVq2Value;
         infernix::LayoutBuilder vq_builder;
         const q36::DecoderStateSpec spec = decoder_spec(storage, true);
         const q36::DecoderStateLayout vq = q36::plan_decoder_state(vq_builder, spec);
         (void)vq_builder.finish(256);
-        const int key_bytes = storage == infernix::KvCacheStorage::Vq2 ? 64 : 128;
+        constexpr int key_bytes = 128;
         expect(vq.text_kv.pages.planes.size() == 8 &&
                    vq.text_kv.pages.planes[0].geometry.dtype == infernix::DType::U8 &&
                    vq.text_kv.pages.planes[0].geometry.leading_extent == key_bytes &&

@@ -291,7 +291,7 @@ struct Harness {
                                                  static_cast<std::size_t>(l) * di * (r - 1) * rows * 2,
                                              DType::BF16, {di, r - 1, rows}));
         }
-        // vq2/k4v2: the exact window of every attention layer and row, zeroed (no tag matches).
+        // k4v2: the exact window of every attention layer and row, zeroed (no tag matches).
         window_geometry = q4::prefix::kv_window_geometry(c, storage, false, static_cast<std::uint32_t>(rows));
         if (window_geometry.present()) {
             window_backing = DeviceBuffer(window_geometry.bytes());
@@ -641,7 +641,7 @@ std::vector<float> walk_logits(const q4::execution::Parameters& parameters, Devi
     return to_float(logits, static_cast<std::size_t>(vocab));
 }
 
-// Every state byte a harness holds: its KV pool and tables, QSA tails, GDN state, PLE history and vq2/k4v2 window.
+// Every state byte a harness holds: its KV pool and tables, QSA tails, GDN state, PLE history and k4v2 window.
 std::vector<std::uint8_t> harness_state(const Harness& harness) {
     std::vector<std::uint8_t> bytes;
     for (const DeviceBuffer* buffer : {&harness.kv_backing, &harness.tails_backing, &harness.state_backing,
@@ -905,7 +905,7 @@ bool check_trim_last_layer(const q4::execution::Parameters& parameters, DeviceCo
         }
         // ZC-01: a trimmed walk of two MoE groups whose earlier group's last layer runs K/V-only
         // (Forward::layer_kv_only) against the same walk with that layer whole: the logits and every state byte
-        // (the KV pages, QSA tails, GDN state, PLE history, vq2/k4v2 window) equal.
+        // (the KV pages, QSA tails, GDN state, PLE history, k4v2 window) equal.
         for (const auto [w0, w1] : {std::pair{1024, 1000}, std::pair{4096, 300}, std::pair{3072, 4096}}) {
             if (w0 + w1 > n) { continue; }
             if (c.layer_types.back() == q4::MixerKind::Gdn) { break; }
