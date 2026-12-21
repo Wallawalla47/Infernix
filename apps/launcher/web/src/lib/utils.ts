@@ -113,22 +113,6 @@ export function pathCrumbs(path: string): { name: string; path: string }[] {
   return out;
 }
 
-/** Folder names the launcher takes for a sidecar: letters, digits, '.', '_' and '-', 64 at most. */
-export function sidecarName(text: string): string {
-  return text
-    .replace(/[^A-Za-z0-9._-]+/g, "-")
-    .replace(/^[^A-Za-z0-9]+/, "")
-    .slice(0, 64)
-    .replace(/[.-]+$/, "");
-}
-
-/** The sidecar name of one trial of a run: the run's name (shortened to leave room) and `-t<trial>`, so the names of
- * a long run's trials differ. */
-export function trialSidecarName(runName: string, trial: number): string {
-  const suffix = `-t${trial}`;
-  return sidecarName(sidecarName(runName).slice(0, 64 - suffix.length)) + suffix;
-}
-
 /** The folder part of a file path (either separator). */
 export function dirName(path: string): string {
   const cut = Math.max(path.lastIndexOf("\\"), path.lastIndexOf("/"));

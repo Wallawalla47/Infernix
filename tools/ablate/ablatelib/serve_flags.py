@@ -90,6 +90,8 @@ RULES: dict[str, Rule] = {
     "--expert-stripe": Rule(CARRY, "part of the model's files"),
     "--context-cost-presets": Rule(DROP, _TRAFFIC),
     "--ablate": Rule(OWNED, "a fit measures the plain model; candidates get their own sidecar"),
+    "--dynamic-lora": Rule(DROP, "fit the gate on the stock model without conditional adapters"),
+    "--ablation-gate": Rule(DROP, "the run fits its own gate"),
     "--dynamic-ablation": Rule(DROP, "a fit measures the plain model and each candidate always on (the gate an "
                                      "export carries is calibrated by gate.py)"),
     "--rope-yarn-factor": Rule(CARRY, _NUMERICS, capture="--rope-yarn-factor"),

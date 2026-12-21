@@ -199,6 +199,7 @@ void Program::prompt_call(SequenceHandle s, std::uint32_t count, std::uint32_t l
     call.columns   = columns;
     call.probe     = probe;
     call.cut_lanes = cut_lanes();
+    call.selection = l.gate.cut() ? TrunkCall::Selection::Adapted : TrunkCall::Selection::Stock;
     const std::function<void(const Tensor&)> overlay = [&](const Tensor& rows) {
         vision_->overlay(l.media, first, count, static_cast<std::uint16_t*>(rows.data), device_.stream);
     };
@@ -220,7 +221,11 @@ void Program::prompt_call(SequenceHandle s, std::uint32_t count, std::uint32_t l
     index_tokens(l, s.lane, 1U << 15U); // while the GPU computes the call: a few ms at most, however long a cached prefix is
 }
 
-void Program::enqueue_decode(std::uint32_t batch, std::uint32_t width, bool replayed, bool tree, std::uint32_t begin, std::uint32_t end) {
+bool Program::stock_batch(std::span<const SequenceHandle> rows) {
+    return plan_.spec.dynamic_lora && std::ranges::none_of(rows, [&](auto s) { return lane(s).gate.cut(); });
+}
+
+void Program::enqueue_decode(std::uint32_t batch, std::uint32_t width, bool replayed, bool tree, std::uint32_t begin, std::uint32_t end, bool stock) {
     TrunkCall call;
     call.batch    = batch;
     call.width    = width;
@@ -233,6 +238,7 @@ void Program::enqueue_decode(std::uint32_t batch, std::uint32_t width, bool repl
     call.taps     = taps();
     call.paths    = tree ? plan_.path_rows.bind(backing_).data : nullptr;
     call.cut_lanes = cut_lanes();
+    call.selection = stock ? TrunkCall::Selection::Stock : TrunkCall::Selection::ByLane;
     call.begin     = begin;
     call.end       = end;
     trunk_.enqueue(call, plan_.state, backing_, plan_.workspace.bind(backing_), device_.stream);
@@ -269,9 +275,9 @@ void Program::decode_call(std::span<const SequenceHandle> rows, std::uint32_t wi
         }
     }
     if (CallGraph* const captured = graph(batch, width)) {
-        captured->launch(device_.stream);
+        captured->launch(device_.stream, stock_batch(rows));
     } else {
-        enqueue_decode(batch, width, !plan_.spec.lossless);
+        enqueue_decode(batch, width, !plan_.spec.lossless, false, 0, kTargetLayers, stock_batch(rows));
     }
 }
 
@@ -306,9 +312,9 @@ void Program::split_call(std::span<const SequenceHandle> rows, const SplitRound&
     }
     upload_pinned(base, host.base, CallWords::words(total) * sizeof(int), device_.stream);
     if (CallGraph* const captured = graph(split.rows, kColumns)) {
-        captured->launch(device_.stream);
+        captured->launch(device_.stream, stock_batch(rows));
     } else {
-        enqueue_decode(split.rows, kColumns, true);
+        enqueue_decode(split.rows, kColumns, true, false, 0, kTargetLayers, stock_batch(rows));
     }
     ++split_rounds_;
 }
@@ -445,6 +451,7 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
     call.logit_rows = static_cast<const int*>(ends.data);
     call.whole      = true;
     call.cut_lanes  = cut_lanes();
+    call.selection  = TrunkCall::Selection::ByLane;
     std::array<std::uint32_t, kMaxLanes> context{}; // each lane's first column the drafter reads
     for (std::size_t r = 0; r < rows.size() && drafter_; ++r) {
         const Lane& l = lane(rows[r]);

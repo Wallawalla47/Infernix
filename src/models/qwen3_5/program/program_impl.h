@@ -785,6 +785,7 @@ public:
     // Captured transfers and external events reference the buffers and events declared above.
     // Families are destroyed first, including when startup throws.
     DecodeGraphFamily ordinary_graphs;
+    DecodeGraphFamily stock_graphs; // Ordinary decode with a conditional adapter and no selected rows.
     // Speculative round families in plan order; fixed after construction, so references into it
     // stay valid.
     std::vector<SpeculativeRoundFamily> round_families;

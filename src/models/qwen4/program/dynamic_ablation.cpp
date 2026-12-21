@@ -49,7 +49,8 @@ void ProgramImpl::init_ablation(std::uint64_t& allocated) {
         throw std::logic_error("Qwen4: --dynamic-ablation needs a generation Program off the lossless route and the "
                                "chat template's message tokens");
     }
-    if (!parameters_.ablate || gate_->direction.size() != gate_->layers.size() * c_.hidden_size ||
+    if ((!parameters_.ablate && !parameters_.model.options().dynamic_lora) ||
+        gate_->direction.size() != gate_->layers.size() * c_.hidden_size ||
         gate_->weights.size() != gate_->layers.size() ||
         std::any_of(gate_->layers.begin(), gate_->layers.end(), [&](std::uint32_t l) { return l >= c_.stored_layers(); })) {
         throw std::logic_error("Qwen4: --dynamic-ablation's gate does not match the model");

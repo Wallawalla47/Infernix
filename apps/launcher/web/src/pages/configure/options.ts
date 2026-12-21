@@ -1185,6 +1185,15 @@ const LORA: FormSection = {
   controls: [],
 };
 
+const DYNAMIC_LORA: FormSection = {
+  id: "dynamic-lora",
+  title: "Dynamic LoRA",
+  description: "Use an adapter only for conversations selected by a fitted gate",
+  icon: Puzzle,
+  fields: ["--dynamic-lora", "--ablation-gate"],
+  controls: [],
+};
+
 const LOOP: FormSection = {
   id: "loop",
   title: "Loop adapter",
@@ -1252,7 +1261,7 @@ const ABLATE: FormSection = {
   title: "Ablation sidecar",
   description: "A direction cut out of the model's residual writes at load (refusal removal)",
   icon: Scissors,
-  // The page's own field: the library's sidecars that fit the model (the Ablation page makes them), or a path.
+  // The page's own field: the library's sidecars that fit the model, or a path.
   fields: ["--ablate"],
   controls: [
     {
@@ -1368,6 +1377,7 @@ export const FORM_SECTIONS: readonly FormSection[] = [
   VISION,
   ROUTES,
   LORA,
+  DYNAMIC_LORA,
   LOOP,
   ABLATE,
   LOGGING,

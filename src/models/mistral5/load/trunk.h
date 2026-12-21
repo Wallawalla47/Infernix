@@ -85,6 +85,7 @@ struct TextTrunk {
     LoadedMatrices converted;
     PackedWeights packed;
     LoraParameters lora;
+    bool dynamic_lora = false;
     std::optional<AblateParameters> ablate;
     std::optional<artifact::AblateSidecar::Gate> gate;
 
@@ -128,6 +129,7 @@ struct TrunkOptions {
     bool target_screen = false;
     std::filesystem::path lora_path;
     std::filesystem::path ablate_path;
+    bool dynamic_lora = false;
 };
 
 [[nodiscard]] TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions options = {});

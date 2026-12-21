@@ -307,6 +307,7 @@ int main(int argc, char** argv) {
         engine_options.loop_adapter_path = options.loop_adapter_path;
         engine_options.loop_passes       = options.loop_passes;
         engine_options.ablate_sidecar_path = options.ablate_sidecar_path;
+        engine_options.dynamic_lora        = options.dynamic_lora;
         engine_options.dynamic_ablation    = options.dynamic_ablation;
         engine_options.device          = options.device;
         engine_options.max_context     = max_context;
@@ -381,6 +382,7 @@ int main(int argc, char** argv) {
         env.expert_stripe_path           = options.expert_stripe_path;
         env.lora_path                    = options.lora_path;
         env.ablate_sidecar_path          = options.ablate_sidecar_path;
+        env.dynamic_lora                 = options.dynamic_lora;
         env.dynamic_ablation             = options.dynamic_ablation;
         env.prefill_groups               = options.prefill_groups;
         env.expert_state                 = options.expert_state_off           ? std::string("off")

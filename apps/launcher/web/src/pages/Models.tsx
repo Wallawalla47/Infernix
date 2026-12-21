@@ -857,9 +857,9 @@ function Companions({ library, actions }: { library: Library; actions: Actions }
               Ablation sidecars
             </CardTitle>
             <CardDescription>
-              Directions cut out at load (--ablate, refusal removal);{" "}
+              Gates and direction cuts.{" "}
               <Link to="/ablation" className="font-medium text-foreground underline-offset-4 hover:underline">
-                make one
+                Set up dynamic LoRA
               </Link>
             </CardDescription>
           </CardHeader>
@@ -880,7 +880,7 @@ function Companions({ library, actions }: { library: Library; actions: Actions }
                         </div>
                       </Hint>
                     </div>
-                    <Badge variant="muted">{sidecar.rows === 1 ? "shared" : "per layer"}</Badge>
+                    <Badge variant="muted">{sidecar.gate_only ? "gate only" : sidecar.rows === 1 ? "shared" : "per layer"}</Badge>
                     <Hint
                       label={
                         sidecar.compatible_models.length === 0

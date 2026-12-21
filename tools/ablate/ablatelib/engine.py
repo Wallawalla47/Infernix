@@ -64,7 +64,7 @@ def template_kwargs(run) -> dict:
 # and Qwen3.8-Flash-Next (Qwen4ExpForCausalLM).
 QWEN4_MODEL_TYPES = ("qwen4_moe_text", "qwen4_exp_text")
 # The models whose chat template is Qwen's (<|im_start|>user ... <|im_end|>, then the generation prompt).
-QWEN_TEMPLATE_GATE_TYPES = ("qwen3_5_text",) + QWEN4_MODEL_TYPES
+QWEN_TEMPLATE_GATE_TYPES = ("qwen3_5_text", "qwen3_5_moe_text") + QWEN4_MODEL_TYPES
 # Muse Glimmer 1.5: its user messages end with <|eot|>, and its chat prompt with the generation prompt too. Nano's end
 # with [/INST].
 USER_END_GATE_TYPES = QWEN_TEMPLATE_GATE_TYPES + ("muse_glimmer_text", NANO)
@@ -72,7 +72,7 @@ GATE_MODEL_TYPES = ("inkling2_loop_text",) + USER_END_GATE_TYPES
 
 
 def supports_gate(artifact: Path) -> bool:
-    """Whether the artifact's model takes --dynamic-ablation on (so a sidecar for it can carry a refusal gate)."""
+    """Whether the model can use a detector with a conditional adapter or a gated cut."""
     return text_model_type(artifact) in GATE_MODEL_TYPES
 
 

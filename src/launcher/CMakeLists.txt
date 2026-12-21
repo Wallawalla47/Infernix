@@ -7,7 +7,6 @@ set(INFERNIX_LAUNCHER_ASSETS ${CMAKE_BINARY_DIR}/generated/launcher_assets.cpp)
 infernix_embed_launcher_assets(${INFERNIX_LAUNCHER_ASSETS} ${INFERNIX_LAUNCHER_UI} ${INFERNIX_LAUNCHER_CATALOG})
 
 add_library(infernix_launcher STATIC
-  ablation.cpp
   activity.cpp
   args.cpp
   artifact_scan.cpp

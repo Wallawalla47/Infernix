@@ -14,6 +14,8 @@
 
 #include <nlohmann/json.hpp>
 
+#include <algorithm>
+#include <cmath>
 #include <functional>
 #include <iostream>
 #include <stdexcept>
@@ -87,6 +89,49 @@ void write_adapter(const std::filesystem::path& dir, const std::vector<Module>& 
 
 const std::string kL3 = "model.language_model.layers.3.";
 const std::string kL0 = "model.language_model.layers.0.";
+
+void conditional_targets() {
+    sw::TempDir dir("conditional_writers");
+    const TextConfig text = small_text();
+    std::vector<Module> writers{{kL0 + "linear_attn.out_proj", 1024, 1024, 3},
+                                {kL3 + "self_attn.o_proj", 1024, 1024, 3},
+                                {kL0 + "mlp.down_proj", 2048, 1024, 3}};
+    write_adapter(dir.path, writers);
+    const auto dense = bind_lora(dir.path, text);
+    require(dense.layers[0].down.has_value(), "dense writer");
+    writers.pop_back();
+    write_adapter(dir.path, writers);
+    const auto moe = bind_lora(dir.path, small_text(true));
+    require(moe.layers[0].gdn_output && moe.layers[3].output, "MoE mixer writers");
+}
+
+// Optional adapter directories for the 27B. The ordinary CPU suite needs no external files.
+void check_27b(const char* path) {
+    TextConfig text;
+    text.hidden_size = 5120;
+    text.num_hidden_layers = 64;
+    text.attention = AttentionConfig{24, 4, 256};
+    text.gdn = GdnConfig{16, 128, 48, 128, 4};
+    text.ffn = DenseConfig{17408};
+    for (int l = 0; l < 64; ++l) {
+        text.layer_types.push_back(l % 4 == 3 ? MixerKind::FullAttention : MixerKind::LinearAttention);
+    }
+    const auto adapter = bind_lora(path, text);
+    std::size_t zero = 0;
+    const auto finite = [](float x) { return std::isfinite(x); };
+    const auto nonzero = [](float x) { return x != 0; };
+    for (std::size_t i = 0; i < adapter.modules.size(); ++i) {
+        const auto& m = adapter.module(i);
+        const auto a = adapter.read_a(i);
+        const auto b = adapter.read_b(i);
+        require(a.size() == m.rank * m.in && b.size() == m.rank * m.out, m.module + " factor sizes");
+        require(std::all_of(a.begin(), a.end(), finite) && std::all_of(b.begin(), b.end(), finite),
+                m.module + " non-finite factor");
+        zero += std::none_of(a.begin(), a.end(), nonzero) || std::none_of(b.begin(), b.end(), nonzero);
+    }
+    require(zero < adapter.modules.size(), "all adapter sites have a zero factor");
+    std::cout << path << " (" << zero << " sites with zero factors) " << adapter.describe() << '\n';
+}
 
 void binds_every_projection() {
     const TextConfig text = small_text();
@@ -267,8 +312,10 @@ void merges_with_loop_updates() {
 
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
+        conditional_targets();
+        for (int i = 1; i < argc; ++i) { check_27b(argv[i]); }
         binds_every_projection();
         binds_gdn_projections();
         refuses();

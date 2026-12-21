@@ -46,6 +46,7 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
                          state.execution.prefill_hidden, state.execution.prefill_chunk, 0, {},
                          &state.text_cache);
         card.set_execution_schedule(state.execution.execution_schedule);
+        card.set_ablate_cut_call(state.adapter_call);
 
         Tensor tokens             = ordinary.tokens.slice(0, 0, batch_size);
         Tensor cache_positions    = ordinary.cache_positions.slice(0, 0, batch_size);
@@ -501,10 +502,16 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
                              static_cast<std::uint64_t>(lanes.size()));
         DecodeGraphExecutable* executable = nullptr;
         ops::CausalAttentionExecutionEnvelope envelope{maximum_frontier + 1, maximum_frontier + 1};
+        // Gate decisions are final at decode. Select once per round, without a device read or a batch split.
+        const bool conditional = parameters.model.options().dynamic_lora;
+        const bool stock = conditional && std::none_of(lanes.begin(), lanes.end(), [&](auto lane) {
+            return requests[lane].ablation.cut();
+        });
+        auto& graphs = stock ? stock_graphs : ordinary_graphs;
         if (round_graphs()) {
             DecodeGraphProfile& profile =
-                ordinary_graphs.select(static_cast<std::uint32_t>(lanes.size()), maximum_frontier);
-            executable = &ordinary_graphs.install(profile);
+                graphs.select(static_cast<std::uint32_t>(lanes.size()), maximum_frontier);
+            executable = &graphs.install(profile);
             envelope   = {profile.min_execution_frontier + 1, profile.max_execution_frontier + 1};
         }
 
@@ -536,7 +543,9 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_ordinary_batch(
             *io.ordinary,
             *ordinary_host_ingress,
             *ordinary_host_egress,
-            state_images->continuation_hidden_store()};
+            state_images->continuation_hidden_store(),
+            stock ? execution::AblateCutCall::None :
+            conditional && lanes.size() == 1 ? execution::AblateCutCall::All : execution::AblateCutCall::Lanes};
 
         const std::array<ConstraintRow, kMaximumConcurrency> constraint_rows =
             stage_round_constraints(*this, lanes, 1);

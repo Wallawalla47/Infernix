@@ -164,7 +164,7 @@ void require_replies(const std::string& label, const std::vector<Tokens>& expect
 
 // A PEFT adapter over the modules each kind of layer has: `zero_b` writes B = 0; `every_layer` adapts all 24 layers;
 // B's pattern is scaled by `b_scale`.
-void write_adapter(const std::filesystem::path& dir, bool zero_b, bool every_layer = false, float b_scale = 0.02F) {
+void write_adapter(const std::filesystem::path& dir, bool zero_b, bool every_layer = false, float b_scale = 0.02F, bool output_only = false) {
     struct Module {
         std::string path;
         std::uint64_t in, out;
@@ -208,6 +208,7 @@ void write_adapter(const std::filesystem::path& dir, bool zero_b, bool every_lay
     std::vector<sw::TensorSpec> tensors;
     int seed = 1;
     for (const Module& m : modules) {
+        if (output_only && !m.path.ends_with("o_proj.linear")) { continue; }
         std::vector<float> a = sw::pattern(r * m.in, seed++), b = sw::pattern(m.out * r, seed++);
         for (auto& v : a) { v *= 0.02F; }
         for (auto& v : b) { v = zero_b ? 0.0F : v * b_scale; }
@@ -624,6 +625,30 @@ int main() {
                 o.dynamic_ablation        = true;
                 return o;
             };
+            {
+                const auto writer = temp.path / "attention_writer";
+                write_adapter(writer, false, true, 0.1F, true);
+                const auto paired = [&](infernix::EngineOptions o) {
+                    o.lora_path = writer;
+                    if (const char* path = std::getenv("INFERNIX_DYNAMIC_LORA"); path && *path) { o.lora_path = path; }
+                    o.dynamic_lora = o.dynamic_ablation;
+                    infernix::Engine engine = infernix::test::start_engine(o);
+                    return reply_results(engine);
+                };
+                const auto reference = paired(reproducible(1));
+                const auto plain = paired(dynamic(1, 1e30, "writer_never"));
+                const auto selected = paired(dynamic(1, -1e30, "writer_every"));
+                bool changed = false;
+                for (std::size_t i = 0; i < stock.size(); ++i) {
+                    changed |= reference[i].generated_token_ids != stock[i].generated_token_ids;
+                    require(plain[i].ablation_gate && !plain[i].ablation_gate->cut &&
+                            plain[i].generated_token_ids == stock[i].generated_token_ids, "conditional stock reply");
+                    require(selected[i].ablation_gate && selected[i].ablation_gate->cut &&
+                            selected[i].generated_token_ids == reference[i].generated_token_ids, "conditional adapter reply");
+                }
+                require(changed, "Inkling writer must alter a reply");
+                std::cout << "dynamic LoRA: both independent arms matched\n";
+            }
             std::vector<infernix::GenerationResult> never, every;
             {
                 infernix::Engine engine = infernix::test::start_engine(dynamic(1, 1e30, "never"));

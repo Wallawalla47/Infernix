@@ -1,5 +1,4 @@
 import type {
-  AblationState,
   Activity,
   ApiError,
   ApiKeyScope,
@@ -194,21 +193,8 @@ export const api = {
   downloadInfernixUpdate: () => request<InfernixRelease>("POST", "infernix/update"),
   installInfernixUpdate: () => request<InfernixRelease>("POST", "infernix/install"),
 
-  // The Ablation page.
-  ablation: () => request<AblationState>("GET", "ablation"),
-  ablationPython: (path: string) => request<AblationState>("POST", "ablation/python", { path }),
-  ablationDetectPython: () => request<AblationState>("POST", "ablation/python/detect"),
-  ablationSetup: () => request<AblationState>("POST", "ablation/setup"),
-  ablationFetch: (preset: string) => request<AblationState>("POST", `ablation/prompts/${enc(preset)}`),
-  /** `resume_run_id` continues that saved run exactly as it was saved (the other fields then only repeat it). */
-  ablationStart: (body: { config: string; preset: string; trials: number; name: string; gate: boolean; resume_run_id?: string }) =>
-    request<AblationState>("POST", "ablation/runs", body),
-  /** `runId` is the run the page shows (job.run_id): a trial of another (newer) run is refused. */
-  ablationChoose: (trial: number, name: string, runId: string) =>
-    request<AblationState>("POST", "ablation/choose", { trial, name, run_id: runId }),
   /** What a download would still fetch, and the room (POST downloads/estimate). */
   estimateDownload: (body: DownloadRequest) => request<DownloadEstimate>("POST", "downloads/estimate", body),
-  ablationStop: (now = false) => request<AblationState>("POST", "ablation/stop", { now }),
 };
 
 /** The public model list exactly as a coding tool requests it. */

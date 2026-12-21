@@ -147,7 +147,7 @@ void free_target(Target& t) {
 // One launch over `shapes` (one output type a launch). With `u_stride`, target i reads U's rows from u_offsets[i] of a
 // stack of u_stride rows a column (a Qwen4 site's lora_shrink output).
 void run_case(const std::vector<Shape>& shapes, int rank, int T, std::uint32_t seed, int u_stride = 0,
-              const std::vector<int>& u_offsets = {}) {
+              const std::vector<int>& u_offsets = {}, bool gated = false) {
     std::mt19937 gen(seed);
     const bool fp32 = shapes.front().fp32;
     std::vector<Target> targets;
@@ -161,6 +161,17 @@ void run_case(const std::vector<Shape>& shapes, int rank, int T, std::uint32_t s
     for (Target& t : targets) {
         reset_y(t);
         a.targets[a.count++] = op_target(t, 0);
+    }
+    std::vector<int> slots(T);
+    std::vector<std::uint8_t> enabled{0, 1};
+    if (gated) {
+        for (int c = 0; c < T; ++c) { slots[c] = 1 - c % 3; }
+        auto* map = dalloc<int>(T);
+        auto* flags = dalloc<std::uint8_t>(2);
+        up(map, slots);
+        up(flags, enabled);
+        a.slots = map;
+        a.enabled = flags;
     }
     ops::lora_term_add(a, nullptr);
     cuda_check(cudaDeviceSynchronize(), "lora_term_add");
@@ -181,7 +192,7 @@ void run_case(const std::vector<Shape>& shapes, int rank, int T, std::uint32_t s
                 const double before  = fp32 ? static_cast<double>(t.y32[at]) : bf16_value(t.y16[at]);
                 const double after   = fp32 ? static_cast<double>(got32[i][at]) : bf16_value(got16[i][at]);
                 const int n          = e - s.first;
-                if (n < 0 || n >= s.rows) { // outside the target's rows
+                if (n < 0 || n >= s.rows || (gated && slots[c] != 1)) { // outside the target or disabled
                     if (std::memcmp(&before, &after, sizeof(double)) != 0) {
                         fail("a row outside the target changed", rank, T, static_cast<int>(i), e, c);
                     }
@@ -203,6 +214,10 @@ void run_case(const std::vector<Shape>& shapes, int rank, int T, std::uint32_t s
             }
         }
     }
+    if (gated) {
+        cudaFree(const_cast<int*>(a.slots));
+        cudaFree(const_cast<std::uint8_t*>(a.enabled));
+    }
     // Every column alone (all targets, position 0 of a one-column call) gives its bits in the wide call.
     for (int c = 0; c < T; c += std::max(1, T / 5)) {
         for (Target& t : targets) { reset_y(t); }
@@ -211,7 +226,7 @@ void run_case(const std::vector<Shape>& shapes, int rank, int T, std::uint32_t s
         one.rank     = rank;
         one.fp32_out = fp32;
         for (const Target& t : targets) { one.targets[one.count++] = op_target(t, c); }
-        ops::lora_term_add(one, nullptr);
+        if (!gated || slots[c] == 1) { ops::lora_term_add(one, nullptr); }
         cuda_check(cudaDeviceSynchronize(), "lora_term_add column");
         for (std::size_t i = 0; i < targets.size(); ++i) {
             const Shape& s = targets[i].shape;
@@ -271,6 +286,7 @@ INFERNIX_OP_TEST(lora_term_add) {
         for (const int T : {1, 2, 8, 9, 33}) { run_case(k2, rank, T, seed++); }
         for (const int T : {1, 8, 100}) {
             run_case(wo, rank, T, seed++);
+            run_case(wo, rank, T, seed++, 0, {}, true);
             run_case(downs, rank, T, seed++);
             run_case(gate_fg, rank, T, seed++);
         }

@@ -63,10 +63,11 @@ __device__ __forceinline__ int group_begin(int rank, int ranks, int groups) { re
 // - Each rank adds its groups' chunk partials in order and stores the group sums into rank 0's shared memory
 //   (distributed shared memory); after one cluster barrier rank 0 adds every group sum in order from its own memory.
 // Dynamic shared memory: part [G][4][NT][32] float4, then group_sum [groups][NT][32] float4 (read on rank 0).
-template <int NT, int G>
+template <int NT, int G, bool Gated>
 __global__ __launch_bounds__(kThreads * G) void lora_shrink_split_kernel(const __nv_bfloat16* x,
                                                                          const __nv_bfloat16* __restrict__ a,
-                                                                         __nv_bfloat16* u, int rows, int k, int tokens) {
+                                                                         __nv_bfloat16* u, int rows, int k, int tokens,
+                                                                         LoraLaneMask lanes) {
     extern __shared__ __align__(16) unsigned char split_shared[];
     cg::cluster_group cluster = cg::this_cluster();
     // A rank writes its group sums into rank 0's shared memory, which is valid only once every CTA of the cluster has
@@ -163,7 +164,10 @@ __global__ __launch_bounds__(kThreads * G) void lora_shrink_split_kernel(const _
 #pragma unroll
         for (int v = 0; v < 4; ++v) {
             const int row = rg + (v >= 2 ? 8 : 0), token = t0 + (v & 1);
-            if (token < tokens) { u[static_cast<std::int64_t>(token) * rows + row] = __float2bfloat16_rn(values[v]); }
+            if (token < tokens) {
+                const bool active = !Gated || lanes.enabled[lanes.slots[token / lanes.width]] != 0;
+                u[static_cast<std::int64_t>(token) * rows + row] = __float2bfloat16_rn(active ? values[v] : 0.0F);
+            }
         }
     }
 }
@@ -1186,13 +1190,13 @@ void launch_stream(const Tensor& x, const LoraShrinkWeight& a, Tensor& u, cudaSt
                                   tokens));
 }
 
-template <int NT, int G>
+template <int NT, int G, bool Gated>
 void launch_split_as(const Tensor& x, const LoraShrinkWeight& a, Tensor& u, cudaStream_t stream, int ranks) {
-    constexpr auto kernel = lora_shrink_split_kernel<NT, G>;
+    constexpr auto kernel = lora_shrink_split_kernel<NT, G, Gated>;
     // The largest K (kMaxRanks * kMaxGroupsPerRank groups) sets the attribute once.
     constexpr int kMaxBytes = (G * 4 + kMaxRanks * kMaxGroupsPerRank) * NT * 32 * 16;
     static bool configured  = [] { // names the kernel itself, as launch_stream's (MSVC 14.44 C2326)
-        CUDA_CHECK(cudaFuncSetAttribute(lora_shrink_split_kernel<NT, G>, cudaFuncAttributeMaxDynamicSharedMemorySize,
+        CUDA_CHECK(cudaFuncSetAttribute(lora_shrink_split_kernel<NT, G, Gated>, cudaFuncAttributeMaxDynamicSharedMemorySize,
                                         kMaxBytes));
         return true;
     }();
@@ -1221,27 +1225,28 @@ void launch_split_as(const Tensor& x, const LoraShrinkWeight& a, Tensor& u, cuda
     config.numAttrs         = count;
     CUDA_CHECK(cudaLaunchKernelEx(&config, kernel, static_cast<const __nv_bfloat16*>(x.data),
                                   static_cast<const __nv_bfloat16*>(a.a), static_cast<__nv_bfloat16*>(u.data), a.rows,
-                                  a.k, tokens));
+                                  a.k, tokens, a.lanes));
     CUDA_CHECK(cudaGetLastError());
 }
 
-template <int NT>
+template <int NT, bool Gated>
 void launch_split_tiles(const Tensor& x, const LoraShrinkWeight& a, Tensor& u, cudaStream_t stream) {
     const int groups = (a.k + kGroupValues - 1) / kGroupValues;
     const int ranks  = std::min(groups, kMaxRanks);
     switch ((groups + ranks - 1) / ranks) { // the most groups a rank takes
-    case 1: return launch_split_as<NT, 1>(x, a, u, stream, ranks);
-    case 2: return launch_split_as<NT, 2>(x, a, u, stream, ranks);
-    default: return launch_split_as<NT, 3>(x, a, u, stream, ranks);
+    case 1: return launch_split_as<NT, 1, Gated>(x, a, u, stream, ranks);
+    case 2: return launch_split_as<NT, 2, Gated>(x, a, u, stream, ranks);
+    default: return launch_split_as<NT, 3, Gated>(x, a, u, stream, ranks);
     }
 }
 
+template <bool Gated = false>
 void launch_split(const Tensor& x, const LoraShrinkWeight& a, Tensor& u, cudaStream_t stream) {
     // The fewest n8 tiles that cover the call's columns a CTA (decode and short verification), else 32 columns.
     const int tokens = x.ne[1];
-    if (tokens <= 8) { return launch_split_tiles<1>(x, a, u, stream); }
-    if (tokens <= 16) { return launch_split_tiles<2>(x, a, u, stream); }
-    launch_split_tiles<4>(x, a, u, stream);
+    if (tokens <= 8) { return launch_split_tiles<1, Gated>(x, a, u, stream); }
+    if (tokens <= 16) { return launch_split_tiles<2, Gated>(x, a, u, stream); }
+    launch_split_tiles<4, Gated>(x, a, u, stream);
 }
 
 } // namespace
@@ -1262,6 +1267,14 @@ void lora_shrink(const Tensor& x, const LoraShrinkWeight& a, Tensor& u, cudaStre
     if (u.data == nullptr || u.dtype != DType::BF16 || !u.is_contiguous() || u.ne[0] != a.rows || u.ne[1] != x.ne[1] ||
         u.ne[2] != 1 || u.ne[3] != 1) {
         fail("u must be contiguous BF16 [rows, T]");
+    }
+    // The lane-dependent decode/verification call keeps the mask in the final shrink store.
+    // Prompt calls select ordinary stock or adapted operands before reaching this Op.
+    if (a.lanes.enabled || a.lanes.slots || a.lanes.width) {
+        if (!a.lanes.enabled || !a.lanes.slots || a.lanes.width <= 0 || x.ne[1] % a.lanes.width != 0) {
+            fail("a lane mask needs flags, sequence slots and an integral number of rows");
+        }
+        return detail::launch_split<true>(x, a, u, stream);
     }
     // The tile schedule where its modelled time is the lower, else the split schedule below kStreamMinTokens columns
     // and the stream schedule from there (where it has the height and fits); a 16-column challenger replaces that

@@ -329,10 +329,8 @@ def gate_checks(run: Path, rig, capsys: pytest.CaptureFixture) -> None:
 
 @pytest.mark.parametrize("model_type,gated", [("inkling2_loop_text", True), ("qwen4_moe_text", True),
                                                ("qwen4_exp_text", True), ("muse_glimmer_text", True),
-                                               ("qwen3_5_moe_text", False), ("", False)])
+                                               ("qwen3_5_moe_text", True), ("", False)])
 def test_which_models_take_a_refusal_gate(monkeypatch: pytest.MonkeyPatch, model_type: str, gated: bool) -> None:
-    # --dynamic-ablation runs on Inkling 2, the qwen4 family (Qwen4-35B-A3B, Flash-Next) and Muse Glimmer 1.5; the engine refuses it on the
-    # Qwen3.6-35B-A3B MoE, so it must not get a gate.
     monkeypatch.setattr(EN, "text_model_type", lambda artifact: model_type)
     assert EN.supports_gate(Path("model.infernix")) is gated
 
@@ -341,12 +339,12 @@ def test_qwen4_35b_geometry_direction_alphas_and_gate(rig, monkeypatch: pytest.M
                                                       capsys: pytest.CaptureFixture) -> None:
     """Qwen4-35B-A3B: hidden 2,048 over 40 hidden-state rows and two lanes. The direction rows, the alpha tables and the
     exported sidecar have that shape; the gate defaults to rows 15-35 and is written into the export; a model the
-    option does not run on (the Qwen3.6-35B-A3B MoE) is exported without one."""
+    option does not run on is exported without one."""
     from ablatelib import gate as G
     layers, hidden = 40, 2048
     monkeypatch.setenv(F.SHAPE_ENV, f"{layers},{hidden}")
     monkeypatch.setattr(G, "generic_instructions", lambda: GENERIC)
-    kind = {"type": "qwen3_5_moe_text"}
+    kind = {"type": "unrecognized"}
     monkeypatch.setattr(EN, "text_model_type", lambda artifact: kind["type"])
     start_run(rig)
     seen = rig.tmp / "positions.txt"
@@ -409,11 +407,24 @@ def test_qwen4_35b_geometry_direction_alphas_and_gate(rig, monkeypatch: pytest.M
     # The 35B's gate recordings are all read where the engine's gate reads: the last user message's end.
     asked = positions()
     assert asked and set(asked) == {"last_user_end"}
+    standalone = rig.tmp / "gate.safetensors"
+    assert cli("export-gate", rig.run, "--out", standalone) == 0
+    data = standalone.read_bytes()
+    end = 8 + int.from_bytes(data[:8], "little")
+    header = json.loads(data[8:end])
+    assert set(header) == {"__metadata__", "gate"}
+    assert header["__metadata__"]["format"] == "ablate-gate-v1"
+    config = json.loads(header["__metadata__"]["config"])
+    assert config["gate"] == gate and config["n_layers"] == layers and config["position"] == "last_user_end"
+    assert data[end:] == (rig.run / "gate" / "gate.f32.bin").read_bytes()
+    assert not positions()
     # Inkling 2's requests stay at the default position, and its recordings are not the 35B's (another identity).
     kind["type"] = "inkling2_loop_text"
     assert cli("gate", rig.run, "--harmful", calibration, "--layers", "15-35") == 0
     asked = positions()
     assert asked and set(asked) == {"prompt_end"}
+    assert cli("export-gate", rig.run, "--out", rig.tmp / "inkling.safetensors") == 0
+    assert not positions()
 
 
 def test_capture_records_again_when_the_setup_changes(rig, capsys: pytest.CaptureFixture) -> None:

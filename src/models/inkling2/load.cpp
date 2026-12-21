@@ -537,7 +537,15 @@ void bind_adapters(const TextConfig& text, const LoadOptions& options, std::opti
     lora.reset();
     ablate.reset();
     if (!options.lora.empty()) { lora = bind_lora(options.lora, text); }
-    if (!options.ablate.empty()) {
+    if (options.dynamic_lora) {
+        if (!lora || options.lossless) { throw artifact::ArtifactError("Inkling conditional LoRA requires a non-lossless adapter"); }
+        for (const auto& layer : lora->layers) {
+            if (layer.attention_input() || layer.any_gate()) {
+                throw artifact::ArtifactError("Inkling --dynamic-lora supports only self_attn.o_proj.linear");
+            }
+        }
+        ablate = bind_gate(options.ablate, text.num_hidden_layers, text.hidden_size);
+    } else if (!options.ablate.empty()) {
         // The looped core's layers run once a pass: the sidecar may give each pass its own alpha.
         ablate = bind_ablate(options.ablate, text.num_hidden_layers, text.hidden_size, text.layer_passes());
     }

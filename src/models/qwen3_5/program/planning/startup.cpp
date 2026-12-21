@@ -1744,6 +1744,7 @@ std::unique_ptr<SequencePlanImpl> build_sequence_candidate(const SequencePlannin
             executables = static_cast<std::uint64_t>(
                               graph_topology_classes(ordinary_graph_profiles(impl->capacity))) *
                           impl->max_concurrency;
+            if (impl->features.dynamic_lora) { executables *= 2; } // stock and adapter-capable families
         } else {
             // Each speculative round family's profiles are captured at the family's own width for
             // every batch size, on the one frame viewed at that width, as a Forward/Finish pair.

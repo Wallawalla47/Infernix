@@ -488,6 +488,8 @@ void test_library() {
             check(adapter_matches(nano, peft), "Nano checkpoint adapter");
             peft.config.base_model = "local/nemochonk-nano-95b-a7b-preview-bnb-4bit";
             check(adapter_matches(nano, peft), "repackaged Nano checkpoint");
+            peft.config.base_model = "abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-3.02bpw";
+            check(adapter_matches(nano, peft), "NemoChonk logical adapter");
             peft.config.base_model = "mistralai/NemoChonk-Nano-95B-A7B-Preview2";
             check(!adapter_matches(nano, peft), "other checkpoint matched Nano");
             ScannedSidecar sidecar;
@@ -940,7 +942,13 @@ void test_option_support() {
                   supports_option(serve_table(), inkling, flag) == i,
               (std::string("option support: ") + flag).c_str());
     };
-    row("--lora", true, false, false, false, true);
+    row("--lora", true, true, true, true, true);
+    row("--dynamic-lora", true, true, true, true, true);
+    row("--ablation-gate", true, true, true, true, true);
+    for (const char* flag : {"--dynamic-lora", "--ablation-gate"}) {
+        check(supports_option(serve_table(), kind("qwen4_moe_text"), flag) && supports_option(serve_table(), muse, flag),
+              "Qwen4 MoE and Muse support conditional adapters");
+    }
     // Flash-Next (qwen4_exp_text, the `next` row) takes its Looped adapter at a fixed depth (issue #113), but not the
     // prompt split, which refuses an adapter with low-rank updates.
     row("--loop-adapter", true, false, false, true, false);
@@ -1918,6 +1926,7 @@ void test_library_sidecars() {
         std::filesystem::create_directories(path.parent_path());
         Json header = {{"__metadata__", {{"format", format}, {"config", config.dump()}}},
                        {"direction", {{"dtype", "F32"}, {"shape", {rows, 4}}, {"data_offsets", {0, rows * 16}}}}};
+        if (rows == 0) { header.erase("direction"); }
         if (gate_rows != 0) {
             header["gate"] = {{"dtype", "F32"}, {"shape", {gate_rows, 4}}, {"data_offsets", {rows * 16, (rows + gate_rows) * 16}}};
         }
@@ -1999,6 +2008,24 @@ void test_library_sidecars() {
         ScannedSidecar stack = sidecar;
         stack.rows           = 2;
         check(!sidecar_fits(model, stack), "a per-layer stack needs one row a layer");
+
+        const auto gates = root / "detectors";
+        Json config = {{"artifact_id", id}, {"position", "last_user_end"}, {"n_layers", 4}, {"gate", gated["gate"]}};
+        write(gates / "only.safetensors", config, 0, 1, "ablate-gate-v1");
+        write(gates / "short.safetensors", config, 0, 1, "ablate-gate-v1", 3);
+        config["n_layers"] = 3;
+        write(gates / "bad-layer.safetensors", config, 0, 1, "ablate-gate-v1");
+        const auto detectors = scan_library({gates}, 6);
+        check(detectors.sidecars.size() == 1 && detectors.issues.size() == 2,
+              "list standalone gates and flag truncated data and out-of-range probes");
+        if (detectors.sidecars.size() == 1) {
+            const auto& gate = detectors.sidecars.front();
+            auto deeper = model;
+            deeper.num_layers = 5;
+            check(gate.gated && gate.gate_only && to_json(detectors)["sidecars"][0]["gate_only"] == true &&
+                      sidecar_fits(model, gate) && !sidecar_fits(deeper, gate) && !sidecar_fits(wider, gate),
+                  "a standalone gate needs exact model depth and width even for a single probe row");
+        }
     }
     std::filesystem::remove_all(root, ignored);
 }

@@ -1,8 +1,7 @@
 // infernix-launcher defect-fix checks (2026-12-16 pass, launcher-b): launch-script import, the Hub's listing, downloads
 // and their update, the library scan's caches and checks, default aliases, load advice, the --help cache, old-sidecar
-// conversion and the Ablation page's packages. Complements test_launcher.cpp.
+// conversion. Complements test_launcher.cpp.
 
-#include "launcher/ablation.h"
 #include "launcher/artifact_scan.h"
 #include "launcher/downloads.h"
 #include "launcher/hf_hub.h"
@@ -1036,30 +1035,6 @@ void test_help_cache_identity() {
 }
 
 // ---------------------------------------------------------------------------------------------------------------
-// Ablation page: the packages
-
-void test_ablation_packages() {
-    // DR-403: a Python that cannot run the tool does not replace the one in use.
-    const fs::path dir = fresh_dir("infernix-launcher-b-ablation");
-    Ablation ablation(dir, fs::path(dir / "no-tool"), Ablation::Hooks{});
-    // A program that runs but is not Python (it refuses the probe's arguments). A text file named .exe is not used:
-    // Windows starts a file without a PE header as a 16-bit program and raises a modal error dialog that a test run
-    // without a desktop session waits on.
-#ifdef _WIN32
-    const fs::path not_python = fs::path(std::getenv("SystemRoot") ? std::getenv("SystemRoot") : "C:\\Windows") /
-                                "System32" / "where.exe";
-#else
-    const fs::path not_python = "/bin/false";
-#endif
-    bool refused = false;
-    try {
-        ablation.choose_python(path_utf8(not_python));
-    } catch (const std::invalid_argument&) { refused = true; }
-    check(refused && !fs::exists(dir / "ablation" / "python.json"), "DR-403: a path that is no Python is refused before it is saved");
-    ablation.shutdown();
-    std::error_code ignored;
-    fs::remove_all(dir, ignored);
-}
 
 // DR-002: the update's hand-over copies the release over the install folder, or, when a copy fails part-way (a file
 // the old launcher's folder holds locked), restores every replaced file and removes the added ones.
@@ -1147,7 +1122,6 @@ int main() {
     test_old_sidecars_b();
     test_aliases_and_advice();
     test_help_cache_identity();
-    test_ablation_packages();
     test_update_rollback();
     if (failures != 0) {
         std::cerr << failures << " launcher-b checks failed\n";

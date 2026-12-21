@@ -1,7 +1,7 @@
 // The launch parameters' text form (lib/args.ts): the text view and the argv array must be inverse operations, an open
 // quote is an error and not a silent swallow of the lines after it (RX-569, RX-570), and a flag the server knows to take
 // a value takes the next argument whatever it looks like (DR-386). Run by `npm test` (scripts/test.mjs).
-import { argsToText, getFlagString, makeTakesValue, quoteArg, setFlag, tokenize } from "@/lib/args";
+import { argsToText, dynamicLoraPair, getFlagString, makeTakesValue, quoteArg, setConditionalAdapter, setFlag, tokenize } from "@/lib/args";
 
 export function run(): string[] {
   const failures: string[] = [];
@@ -16,9 +16,29 @@ export function run(): string[] {
   const optionArgs = new Map<string, string | null>([
     ["--chat-template", "FILE"],
     ["--threads", "N"],
+    ["--dynamic-lora", "PATH"],
+    ["--ablation-gate", "FILE"],
     ["--vision", null],
   ]);
   const takesValue = makeTakesValue(optionArgs);
+  {
+    const exact = { path: "exact", gated: true, fitted_models: ["id"] };
+    const other = { path: "other", gated: true, fitted_models: ["other-id"] };
+    const choose = (args: string[], matches: typeof exact[]) =>
+      dynamicLoraPair(setConditionalAdapter(args, "adapter", takesValue, "id", matches), takesValue).gate;
+    check(choose([], [other, exact]) === "exact", "unique fitted gate selected");
+    check(choose([], [other, { ...exact, gated: false }]) === "", "no geometry fallback or ungated file");
+    check(choose([], [exact, { ...exact, path: "second" }]) === "", "ambiguous match needs selection");
+    check(choose(["--ablation-gate", "manual"], [exact]) === "manual", "preserve explicit gate");
+    check(choose(["--chat-template", "custom"], [exact]) === "", "custom template needs explicit gate");
+    const pair = (...args: string[]) => dynamicLoraPair(args, takesValue);
+    check(pair().missing === null, "ordinary configurations can be sized");
+    check(!!pair("--dynamic-lora", "a").missing && !!pair("--ablation-gate", "g").missing,
+      "a partial conditional adapter cannot be sized in either order");
+    const ready = pair("--ablation-gate", "my gate", "--dynamic-lora", "my adapter");
+    check(!ready.missing && ready.adapter === "my adapter" && ready.gate === "my gate", "a complete pair can be sized");
+    check(!pair("--chat-template", "--dynamic-lora").missing, "a flag-like filename is not a conditional adapter");
+  }
 
   // RX-569: a directory with a space that ends in a backslash, followed by another option, round-trips.
   {

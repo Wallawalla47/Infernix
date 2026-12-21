@@ -126,14 +126,14 @@ std::vector<WeightGeometry> LoadPlan::stored_geometries(WeightId id) const {
 
 namespace {
 
-// Infernix applies LoRA adapters to the dense models' text projections only.
-void refuse_moe_lora(const TextConfig& text, const LoadOptions& options) {
-    if (!options.lora.empty() && !std::holds_alternative<DenseConfig>(text.ffn)) {
-        throw artifact::ArtifactError("LoRA adapter " + options.lora.string() +
-                                      " is refused: this artifact's MLPs are mixtures of experts, and Infernix "
-                                      "applies LoRA adapters to the dense Qwen3.5-family models (the 27B), "
-                                      "Qwen4-35B-A3B and Inkling 2 only");
-    }
+// Both initial loading and retained-model adoption must select the same intervention.
+AblateSidecarBinding bind_intervention(const LoadOptions& options, const TextConfig& text,
+                                       const std::optional<LoraBinding>& adapter) {
+    const auto layers = static_cast<std::uint32_t>(text.num_hidden_layers);
+    const auto hidden = static_cast<std::uint32_t>(text.hidden_size);
+    if (!options.dynamic_lora) { return bind_ablate(options.ablate, layers, hidden); }
+    if (!adapter) { throw artifact::ArtifactError("--dynamic-lora requires a PEFT adapter"); }
+    return bind_gate(options.ablate, layers, hidden);
 }
 
 } // namespace
@@ -142,13 +142,11 @@ void adopt_options(Model& model, const LoadOptions& options) {
     if (!options.loop_adapter.empty() || model.loop_) {
         throw std::logic_error("a Model with a loop adapter is not kept between Engines");
     }
-    refuse_moe_lora(model.config_.text, options);
     model.lora_.reset();
     model.ablate_.reset();
     if (!options.lora.empty()) { model.lora_ = bind_lora(options.lora, model.config_.text); }
     if (!options.ablate.empty()) {
-        model.ablate_ = bind_ablate(options.ablate, static_cast<std::uint32_t>(model.config_.text.num_hidden_layers),
-                                    static_cast<std::uint32_t>(model.config_.text.hidden_size));
+        model.ablate_ = bind_intervention(options, model.config_.text, model.lora_);
     }
     model.options_ = options;
 }
@@ -309,8 +307,6 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         out->vision_overlay =
             compute_vision_overlay_layout(out->weights, out->pending, out->materialization);
     }
-    // A LoRA adapter adapts a dense model's text projections, alone or beside a loop adapter.
-    refuse_moe_lora(out->config.text, options);
     if (!options.loop_adapter.empty()) {
         // The loop adapter (docs/looped-qwen.md): the layers above stay bound as stored; from here on the text
         // configuration's layers are the visits, each with its own KV or Gated DeltaNet state, and its low-rank
@@ -365,8 +361,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         out->lora = bind_lora(options.lora, out->config.text);
     }
     if (!options.ablate.empty() && options.loop_adapter.empty()) {
-        out->ablate = bind_ablate(options.ablate, static_cast<std::uint32_t>(out->config.text.num_hidden_layers),
-                                  static_cast<std::uint32_t>(out->config.text.hidden_size));
+        out->ablate = bind_intervention(options, out->config.text, out->lora);
     }
     out->info.name = reader.directory().metadata.value(
         "name", std::string(architecture_name(text.architecture)));

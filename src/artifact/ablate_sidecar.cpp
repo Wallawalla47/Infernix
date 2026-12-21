@@ -215,7 +215,8 @@ AblateSidecar::Gate read_gate(const nlohmann::json& g, const SafetensorsFile& fi
 } // namespace
 
 AblateSidecar AblateSidecar::load(const std::filesystem::path& path, const std::uint32_t n_layers,
-                                  const std::uint32_t hidden_size, const std::span<const std::uint32_t> layer_passes) {
+                                  const std::uint32_t hidden_size, const std::span<const std::uint32_t> layer_passes,
+                                  const Use use) {
     if (!layer_passes.empty() && layer_passes.size() != n_layers) {
         throw std::logic_error("ablate-sidecar: one pass count a layer, or none");
     }
@@ -239,7 +240,9 @@ AblateSidecar AblateSidecar::load(const std::filesystem::path& path, const std::
         }
     }
     const auto format = metadata.find("format");
-    if (format == metadata.end() || format->second != kFormat) {
+    const bool standalone = format != metadata.end() && format->second == "ablate-gate-v1";
+    if (standalone && use != Use::GateOnly) { fail("a standalone gate requires --dynamic-lora"); }
+    if (!standalone && (format == metadata.end() || format->second != kFormat)) {
         fail("unsupported format '" + (format == metadata.end() ? std::string("<missing>") : format->second) +
              "' in " + path.string() + ": expected " + std::string(kFormat) +
              " (a safetensors file whose metadata names it)");
@@ -257,6 +260,13 @@ AblateSidecar AblateSidecar::load(const std::filesystem::path& path, const std::
     }
     if (!cfg.is_object()) { fail("the metadata's config must hold a JSON object"); }
     for (const auto& entry : cfg.items()) {
+        if (standalone) {
+            if (entry.key() != "gate" && entry.key() != "gate_fit" && entry.key() != "artifact_id" &&
+                entry.key() != "n_layers" && entry.key() != "position") {
+                fail("unknown standalone gate key '" + entry.key() + "'");
+            }
+            continue;
+        }
         if (!known(kKeys, entry.key())) { fail("unknown config key '" + entry.key() + "' in " + path.string()); }
     }
 
@@ -267,6 +277,20 @@ AblateSidecar AblateSidecar::load(const std::filesystem::path& path, const std::
     for (std::uint32_t l = 0; l < static_cast<std::uint32_t>(layer_passes.size()); ++l) {
         if (layer_passes[l] == 0) { throw std::logic_error("ablate-sidecar: a layer runs at least once"); }
         sidecar.passes[l] = layer_passes[l];
+    }
+    if (use == Use::GateOnly) {
+        if (standalone) {
+            if (!cfg.contains("n_layers") || !cfg.at("n_layers").is_number_unsigned() ||
+                cfg.at("n_layers") != n_layers || required_string(cfg, "position") != "last_user_end" ||
+                file->tensors().size() != 1) {
+                fail("expected a matching layer count, last_user_end and only the gate tensor");
+            }
+        }
+        if (standalone || cfg.contains("artifact_id")) { sidecar.artifact_id = required_string(cfg, "artifact_id"); }
+        if (cfg.contains("gate_fit") && !cfg.at("gate_fit").is_object()) { fail("gate_fit must be an object"); }
+        if (!cfg.contains("gate")) { fail("--ablation-gate needs a fitted gate"); }
+        sidecar.gate = read_gate(cfg.at("gate"), *file, n_layers, hidden_size);
+        return sidecar;
     }
     for (auto& table : sidecar.alpha) {
         table.resize(n_layers);

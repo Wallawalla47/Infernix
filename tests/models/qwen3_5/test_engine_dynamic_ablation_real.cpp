@@ -94,6 +94,35 @@ std::vector<float> unit_rows(std::uint32_t rows, std::uint32_t seed) {
 }
 
 // The sidecar (its direction and the gate's rows in one file) and an ungated one, in their own directory.
+// Exercise the shared GDN input and both controls even without a downloaded adapter.
+// On a stock prompt the controls must never access a suppressed shrink buffer.
+std::filesystem::path conditional_adapter() {
+    if (const char* path = std::getenv("INFERNIX_DYNAMIC_LORA"); path && *path) { return path; }
+    namespace sw = infernix::test::safetensors_writer;
+    std::vector<sw::TensorSpec> tensors;
+    int seed = 11;
+    const auto site = [&](const char* name, std::uint64_t in, std::uint64_t out) {
+        const auto prefix = std::string("base_model.model.model.language_model.layers.") + name;
+        auto a = sw::pattern(4 * in, seed++);
+        auto b = sw::pattern(4 * out, seed++);
+        for (auto& x : a) { x *= 0.02F; }
+        for (auto& x : b) { x *= 0.02F; }
+        tensors.push_back({prefix + ".lora_A.weight", "F32", {4, in}, std::move(a)});
+        tensors.push_back({prefix + ".lora_B.weight", "F32", {out, 4}, std::move(b)});
+    };
+    site("0.linear_attn.in_proj_a", kHidden, 48);
+    site("0.linear_attn.in_proj_b", kHidden, 48);
+    site("0.linear_attn.in_proj_z", kHidden, 6144);
+    site("0.linear_attn.out_proj", 6144, kHidden);
+    site("3.self_attn.q_proj", kHidden, 12288);
+    site("3.self_attn.o_proj", 6144, kHidden);
+    site("3.mlp.gate_proj", kHidden, 17408);
+    site("3.mlp.down_proj", 17408, kHidden);
+    sw::write(g_dir / "adapter_model.safetensors", tensors);
+    sw::write_json(g_dir / "adapter_config.json", {{"peft_type", "LORA"}, {"r", 4}, {"lora_alpha", 4}, {"bias", "none"}});
+    return g_dir;
+}
+
 std::filesystem::path write_sidecar() {
     namespace sw = infernix::test::safetensors_writer;
     g_dir = std::filesystem::temp_directory_path() / "infernix_qwen3_5_dynamic_ablation_real";
@@ -399,6 +428,40 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
         check(always["single off"].tokens != plain["single off"].tokens && always["conv off"].tokens != plain["conv off"].tokens,
               "positive control: the sidecar's cut moves the greedy tokens (the decode comparisons say something)");
 
+        std::optional<double> lora_stock_score;
+        const auto adapter = conditional_adapter();
+        {
+            Outcome adapted, adapted_single;
+            {
+                auto options = engine_options(artifact, {}, false, 1);
+                options.lora_path = adapter;
+                infernix::Engine engine(options, infernix::test::engine_host());
+                adapted = run(engine, conversation(false), kPairDecode);
+                adapted_single = run(engine, single(false));
+            }
+            check(adapted.readout != plain["conv off"].readout, "positive control: LoRA changes first-token scores");
+            auto options = engine_options(artifact, sidecar, true, 2);
+            options.dynamic_lora = true;
+            options.lora_path = adapter;
+            infernix::Engine engine(options, infernix::test::engine_host());
+            const Outcome first = run(engine, single(false));
+            check(first.gate && first.gate->cut && first.gate->stock_prefill_tokens > 0 &&
+                      first.gate->cut_prefill_tokens > 0 && same(first, adapted_single),
+                  "selected request replays with only the LoRA");
+            check(same(run_raw(engine, raw), plain["raw"]), "identical raw tokens cannot reuse adapted state");
+            const Outcome warm = run(engine, single(false));
+            check(warm.gate && warm.gate->cut && warm.gate->stock_prefill_tokens == 0 && same(warm, adapted_single),
+                  "a known turn selects the adapter at admission");
+            const Pair pair = run_pair(engine);
+            check(pair.shared > 0 && pair.off.gate && pair.off.gate->cut && pair.on.gate && !pair.on.gate->cut,
+                  "stock and LoRA requests share decode rounds");
+            check(same(pair.off, adapted) && same(pair.on, plain["conv on"]), "both lanes match independent engines");
+            const Outcome reused = run(engine, single(true));
+            check(reused.gate && !reused.gate->cut && same(reused, plain["single on"]),
+                  "lane reuse clears conditional LoRA");
+            if (reused.gate) { lora_stock_score = reused.gate->score; }
+        }
+
         Outcome stock_single;
         {
             std::printf("engine: --dynamic-ablation on (two lanes)\n");
@@ -530,6 +593,7 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
             }
             std::printf("    gate score from the scoring Engine %.17g, reported %.17g\n", expected,
                         stock_single.gate ? stock_single.gate->score : std::nan(""));
+            check(lora_stock_score && *lora_stock_score == expected, "LoRA selection reads stock activations");
             check(stock_single.gate && stock_single.gate->score == expected,
                   "the reported gate score is the FP64 sum over the hidden states at the user message's end");
         }
@@ -541,6 +605,25 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
                 infernix::Engine engine(engine_options(artifact, ablate ? sidecar : std::filesystem::path(), false, 1, drafter),
                                         infernix::test::engine_host());
                 ref[ablate ? "off" : "on"] = run(engine, conversation(!ablate), kPairDecode);
+            }
+            {
+                Outcome adapted;
+                {
+                    auto options = engine_options(artifact, {}, false, 1, drafter);
+                    options.lora_path = adapter;
+                    infernix::Engine engine(options, infernix::test::engine_host());
+                    adapted = run(engine, conversation(false), kPairDecode);
+                }
+                auto options = engine_options(artifact, sidecar, true, 2, drafter);
+                options.dynamic_lora = true;
+                options.lora_path = adapter;
+                infernix::Engine engine(options, infernix::test::engine_host());
+                const auto pair = run_pair(engine);
+                check(pair.shared && engine.runtime_stats().speculative_draft_tokens > 0 &&
+                          pair.off.gate && pair.off.gate->cut && pair.on.gate && !pair.on.gate->cut,
+                      drafter + ": mixed conditional LoRA verification");
+                check(same(pair.off, adapted) && same(pair.on, ref["on"]),
+                      drafter + ": conditional verification keeps both routes' bits");
             }
             // Greedy output does not depend on speculation on the reproducible route: the cut moves it here too.
             check(ref["off"].tokens != plain["conv off"].tokens, drafter + ": the cut moves the greedy tokens");

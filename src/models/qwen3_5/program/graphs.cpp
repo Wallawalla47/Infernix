@@ -411,34 +411,39 @@ void ProgramImpl::prepare_graphs() {
                                          nullptr);
         device.synchronize();
 
-        ordinary_graphs.profiles.reserve(ordinary_profiles.size() * ordinary_batch_limit);
-        for (std::uint32_t batch_size = 1; batch_size <= ordinary_batch_limit; ++batch_size) {
-            for (const GraphExecutionProfile planned : ordinary_profiles) {
-                ordinary_graphs.profiles.emplace_back();
-                DecodeGraphProfile& profile    = ordinary_graphs.profiles.back();
-                profile.batch_size             = batch_size;
-                profile.min_execution_frontier = planned.min;
-                profile.max_execution_frontier = planned.max;
-                profile.topology_class =
-                    planned.topology_class * ordinary_batch_limit + (batch_size - 1U);
-                const ops::CausalAttentionExecutionEnvelope envelope{planned.min + 1,
-                                                                     planned.max + 1};
-                execution::capture_ordinary_decode_batch(ordinary_state,
-                                                         static_cast<std::int32_t>(batch_size),
-                                                         envelope, profile.definition);
+        const bool conditional = parameters.model.options().dynamic_lora;
+        const auto capture_family = [&](DecodeGraphFamily& family, bool stock) {
+            family.profiles.reserve(ordinary_profiles.size() * ordinary_batch_limit);
+            for (std::uint32_t batch_size = 1; batch_size <= ordinary_batch_limit; ++batch_size) {
+                for (const GraphExecutionProfile planned : ordinary_profiles) {
+                    family.profiles.emplace_back();
+                    DecodeGraphProfile& profile    = family.profiles.back();
+                    profile.batch_size             = batch_size;
+                    profile.min_execution_frontier = planned.min;
+                    profile.max_execution_frontier = planned.max;
+                    profile.topology_class =
+                        planned.topology_class * ordinary_batch_limit + (batch_size - 1U);
+                    const ops::CausalAttentionExecutionEnvelope envelope{planned.min + 1,
+                                                                         planned.max + 1};
+                    ordinary_state.adapter_call = stock ? execution::AblateCutCall::None :
+                        conditional && batch_size == 1 ? execution::AblateCutCall::All : execution::AblateCutCall::Lanes;
+                    execution::capture_ordinary_decode_batch(ordinary_state,
+                                                             static_cast<std::int32_t>(batch_size),
+                                                             envelope, profile.definition);
+                }
             }
-        }
-    }
 
-    if (!ordinary_graphs.profiles.empty()) {
-        instantiate_graph_family(ordinary_graphs, "ordinary", device);
-        for (auto& topology : ordinary_graphs.topologies) {
-            const auto& profile = ordinary_graphs.profiles[*topology.installed_profile];
-            prepare_ordinary(profile.min_execution_frontier, profile.batch_size);
-            device.synchronize();
-            topology.executable.launch(device.stream);
-            device.synchronize();
-        }
+            instantiate_graph_family(family, stock ? "ordinary stock" : "ordinary", device);
+            for (auto& topology : family.topologies) {
+                const auto& profile = family.profiles[*topology.installed_profile];
+                prepare_ordinary(profile.min_execution_frontier, profile.batch_size);
+                device.synchronize();
+                topology.executable.launch(device.stream);
+                device.synchronize();
+            }
+        };
+        capture_family(ordinary_graphs, false);
+        if (conditional) { capture_family(stock_graphs, true); }
     }
     if (speculative_backend != SpeculativeBackend::None) {
         using execution::SpeculativePhase;

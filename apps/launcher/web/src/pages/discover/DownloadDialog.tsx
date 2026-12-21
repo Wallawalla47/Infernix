@@ -65,8 +65,7 @@ function AdapterFacts({ listing }: { listing: RepoListing }) {
         <span>{listing.adapter_error ?? "Its adapter_config.json could not be read."}</span>
       )}
       <span>
-        It goes in a folder of its own; then pick it on a 27B model's Configure page (LoRA adapter), whose "Will it
-        fit?" check asks the server whether it can apply it.
+        It goes in a folder of its own. Choose it under Dynamic LoRA for gated use or Configure for always-on use.
       </span>
     </div>
   );

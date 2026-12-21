@@ -40,6 +40,7 @@ constexpr std::uint64_t kMaxRunJsonBytes = 1ull << 20; // a tools/ablate run.jso
 // A sidecar's safetensors header is its config and two tensor entries: a few kB (its gate's fit record included). A
 // larger header is some other safetensors file (a checkpoint shard), not read.
 constexpr std::uint64_t kMaxSidecarHeaderBytes = 1ull << 20;
+constexpr const char* kGateFormat     = "ablate-gate-v1";
 constexpr const char* kSidecarFormat  = "ablate-direction-v3";
 // The file name tools/ablate gives the sidecars inside its run folders: such a sidecar takes its folder's name.
 constexpr const char* kRunSidecarFile = "sidecar.safetensors";
@@ -250,7 +251,7 @@ std::optional<ScannedSidecar> read_sidecar(const std::filesystem::path& path, st
     if (header_bytes == 0 || header_bytes > kMaxSidecarHeaderBytes || header_bytes > bytes - 8) { return std::nullopt; }
     std::string text(static_cast<std::size_t>(header_bytes), '\0');
     if (!in.read(text.data(), static_cast<std::streamsize>(text.size()))) { return std::nullopt; }
-    if (text.find(kSidecarFormat) == std::string::npos) { return std::nullopt; } // not a sidecar: skip the parse
+    if (text.find(kSidecarFormat) == std::string::npos && text.find(kGateFormat) == std::string::npos) { return std::nullopt; } // not a sidecar: skip the parse
     Json header;
     try {
         header = Json::parse(text);
@@ -1041,6 +1042,7 @@ Json to_json(const LibraryScan& scan) {
             {"rows", c.rows},
             {"attn_layers", c.attn_layers},
             {"mlp_layers", c.mlp_layers},
+            {"gate_only", c.gate_only},
             {"gated", c.gated},
             {"artifact_id", optional_text(c.artifact_id)},
             {"fitted_artifact", optional_text(c.fitted_artifact)},
@@ -1154,12 +1156,17 @@ bool adapter_matches(const ScannedModel& model, const ScannedAdapter& adapter) {
         return base.find("inkling-2-mini") != std::string::npos || base.find("inkling2-mini") != std::string::npos;
     }
     if (!adapter.config.base_model) { return false; }
+    if (model.family == "muse-glimmer-30b") {
+        return lower(*adapter.config.base_model).find("muse-glimmer-1.5-30b") != std::string::npos;
+    }
     if (model.family == "mistral5-nano") {
         // The PEFT config names the consolidated checkpoint, not the artifact family.
         const std::string base = lower(*adapter.config.base_model);
         constexpr std::string_view checkpoint = "nemochonk-nano-95b-a7b-preview";
         const auto start = base.find_last_of("/\\");
         const auto name = std::string_view(base).substr(start == std::string::npos ? 0 : start + 1);
+        if (name == "nemochonk-nano-95b-a7b-gsq-rco-exl3-3.02bpw" ||
+            name == "nemochonk-nano-95b-a7b-gsq-rco-exl3-2.18bpw") { return true; }
         return name.starts_with(checkpoint) &&
                (name.size() == checkpoint.size() || name[checkpoint.size()] == '-');
     }
@@ -1168,7 +1175,9 @@ bool adapter_matches(const ScannedModel& model, const ScannedAdapter& adapter) {
         return lower(*adapter.config.base_model).find("qwen4-35b-a3b") != std::string::npos;
     }
     if (model.model_type != "qwen3_5_text" || model.num_experts) { return false; }
-    if (model.family != "qwen3.8-27b" && model.family != "qwen3.6-27b") { return false; }
+    if (model.family != "qwen3.8-27b" && model.family != "qwen3.6-27b" &&
+        model.family != "qwen3.8-flash-next" && model.family != "qwen3.6-35b-a3b" &&
+        model.family != "qwen3.5-122b-a10b") { return false; }
     // "Qwen/Qwen3.8-27B", "unsloth/Qwen3.8-27B-bnb-4bit", ...: the family's name in the base model's.
     return lower(*adapter.config.base_model).find(model.family) != std::string::npos;
 }
@@ -1183,8 +1192,10 @@ std::optional<ScannedSidecar> parse_sidecar(const std::filesystem::path& path, c
         const auto it = object.find(key);
         return it != object.end() && it->is_string() ? std::optional<std::string>(it->get<std::string>()) : std::nullopt;
     };
-    if (text(*metadata, "format") != kSidecarFormat) { return std::nullopt; }
+    const auto format = text(*metadata, "format");
+    if (format != kSidecarFormat && format != kGateFormat) { return std::nullopt; }
     ScannedSidecar result;
+    result.gate_only = format == kGateFormat;
     result.path = path;
     result.key  = sha256_hex(path_utf8(path)).substr(0, 32);
     result.name = iequals(path_utf8(path.filename()), kRunSidecarFile) ? path_utf8(path.parent_path().filename())
@@ -1200,10 +1211,10 @@ std::optional<ScannedSidecar> parse_sidecar(const std::filesystem::path& path, c
         issue = "ablation sidecar: its metadata's config is not a JSON object";
         return std::nullopt;
     }
-    // The direction: an F32 [rows, hidden size] tensor inside the file's data.
-    const auto direction = header.find("direction");
+    // A standalone detector has only its gate rows. The fitted depth is independent of their count.
+    const auto direction = header.find(result.gate_only ? "gate" : "direction");
     const bool shaped    = direction != header.end() && direction->is_object() &&
-                        direction->value("dtype", std::string{}) == "F32" && direction->contains("shape") &&
+                        text(*direction, "dtype") == "F32" && direction->contains("shape") &&
                         (*direction)["shape"].is_array() && (*direction)["shape"].size() == 2 &&
                         (*direction)["shape"][0].is_number_unsigned() && (*direction)["shape"][1].is_number_unsigned() &&
                         direction->contains("data_offsets") && (*direction)["data_offsets"].is_array() &&
@@ -1219,7 +1230,7 @@ std::optional<ScannedSidecar> parse_sidecar(const std::filesystem::path& path, c
     if (!shaped || result.rows == 0 || result.direction_dim == 0 || result.rows > (1ull << 20) ||
         result.direction_dim > (1ull << 20) || end < begin || end > data_bytes ||
         end - begin != result.rows * result.direction_dim * 4) {
-        issue = "ablation sidecar: no F32 [rows, hidden size] direction tensor inside the file";
+        issue = result.gate_only ? "invalid standalone gate tensor" : "ablation sidecar: no F32 [rows, hidden size] direction tensor inside the file";
         return std::nullopt;
     }
     result.bytes = file_size_or_zero(path);
@@ -1258,8 +1269,18 @@ std::optional<ScannedSidecar> parse_sidecar(const std::filesystem::path& path, c
     }
     result.attn_layers += shared_cut;
     result.mlp_layers += shared_cut;
-    if (result.attn_layers == 0 && result.mlp_layers == 0) { return std::nullopt; } // a base direction: no cut
+    if (!result.gate_only && result.attn_layers == 0 && result.mlp_layers == 0) { return std::nullopt; } // a base direction: no cut
     result.artifact_id = text(sidecar, "artifact_id");
+    if (result.gate_only) {
+        if (header.size() != 2 || begin != 0 || end != data_bytes || !result.artifact_id || result.artifact_id->empty() ||
+            text(sidecar, "position") != "last_user_end" || !sidecar.contains("n_layers") ||
+            !sidecar["n_layers"].is_number_unsigned() || sidecar.contains("alpha_per_layer") ||
+            sidecar.contains("alpha_attn_per_layer") || sidecar.contains("alpha_mlp_per_layer")) {
+            issue = "invalid standalone gate metadata or tensor layout";
+            return std::nullopt;
+        }
+        result.layer_bound = sidecar["n_layers"].get<std::uint64_t>();
+    }
     const auto gate    = sidecar.find("gate");
     // A gate the engine would load: what infernix-serve checks that does not need the model (src/artifact/
     // ablate_sidecar.cpp read_gate): ascending layers, one finite weight a layer, both thresholds, a calibration note and
@@ -1281,6 +1302,7 @@ std::optional<ScannedSidecar> parse_sidecar(const std::filesystem::path& path, c
         for (std::size_t i = 1; i < layers.size(); ++i) {
             if (layers[i].get<std::int64_t>() <= layers[i - 1].get<std::int64_t>()) { return false; }
         }
+        if (result.gate_only && layers.back().get<std::uint64_t>() >= result.layer_bound) { return false; }
         const Json thresholds = gate->value("thresholds", Json());
         const auto finite     = [&](const char* form) {
             return thresholds.is_object() && thresholds.contains(form) && thresholds[form].is_number() &&
@@ -1290,12 +1312,16 @@ std::optional<ScannedSidecar> parse_sidecar(const std::filesystem::path& path, c
         const Json& tensor     = header["gate"];
         return number_list(gate->value("weights", Json()), layers.size(), false) && thresholds.size() == 2 && finite("off") &&
                finite("on") && calibration.is_string() && !calibration.get<std::string>().empty() && tensor.is_object() &&
-               tensor.value("dtype", std::string{}) == "F32" && tensor.contains("shape") && tensor["shape"].is_array() &&
+               text(tensor, "dtype") == "F32" && tensor.contains("shape") && tensor["shape"].is_array() &&
                tensor["shape"].size() == 2 && tensor["shape"][0].is_number_unsigned() &&
                tensor["shape"][0].get<std::uint64_t>() == layers.size() && tensor["shape"][1].is_number_unsigned() &&
                tensor["shape"][1].get<std::uint64_t>() == result.direction_dim;
     };
     result.gated = gate_ok();
+    if (result.gate_only && !result.gated) {
+        issue = "standalone gate has invalid layers, rows or calibration";
+        return std::nullopt;
+    }
     const auto generation  = sidecar.find("generation");
     if (generation != sidecar.end()) {
         result.source = text(*generation, "source");
@@ -1308,8 +1334,9 @@ std::optional<ScannedSidecar> parse_sidecar(const std::filesystem::path& path, c
 }
 
 bool sidecar_fits(const ScannedModel& model, const ScannedSidecar& sidecar) {
-    return model.hidden_size != 0 && sidecar.direction_dim == model.hidden_size &&
-           (sidecar.rows == 1 || sidecar.rows == model.num_layers) && sidecar.layer_bound <= model.num_layers;
+    if (!model.hidden_size || sidecar.direction_dim != model.hidden_size) { return false; }
+    if (sidecar.gate_only) { return sidecar.layer_bound == model.num_layers; }
+    return (sidecar.rows == 1 || sidecar.rows == model.num_layers) && sidecar.layer_bound <= model.num_layers;
 }
 
 } // namespace infernix::launcher

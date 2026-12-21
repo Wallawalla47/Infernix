@@ -405,6 +405,35 @@ int main() {
     const std::string kGate = R"({"layers":[1,3],"weights":[0.25,0.5],"thresholds":{"off":0.42,"on":0.49},
                                   "calibration":"4th-lowest of 87 harmful prompts a form"})";
     {
+        Scratch t("gate-only");
+        const auto path = t.dir / "sidecar.safetensors";
+        const auto read = [&] { return AblateSidecar::load(path, kLayers, kH, {}, AblateSidecar::Use::GateOnly); };
+        write_sidecar(t.dir, gated(kGate), {direction(1), gate_rows()});
+        const auto from_cut = read();
+        check(from_cut.gate && from_cut.d_host.empty() && !from_cut.layer_cut(1), "gate selection ignores cut");
+        Json config = {{"gate", Json::parse(kGate)}, {"n_layers", kLayers}, {"position", "last_user_end"},
+                       {"artifact_id", "0123456789abcdef0123456789abcdef"}};
+        const auto write = [&] {
+            write_sidecar(t.dir, config.dump(), {gate_rows()}, [](Json& h) {
+                h["__metadata__"]["format"] = "ablate-gate-v1";
+            });
+        };
+        write();
+        const auto only = read();
+        check(only.gate && from_cut.gate && only.gate->direction == from_cut.gate->direction &&
+                  only.gate->threshold(true) == 0.49 && only.d_host.empty(), "standalone gate keeps fitted values");
+        const auto rejected = [](auto run) {
+            try { run(); } catch (const std::runtime_error&) { return true; }
+            return false;
+        };
+        check(rejected([&] { (void)AblateSidecar::load(path, kLayers, kH); }), "a gate cannot act as a cut");
+        config["n_layers"] = kLayers + 1;
+        write();
+        check(rejected(read), "standalone gate checks depth");
+        write_sidecar(t.dir, R"({"generation":{"source":"test"},"alpha_mlp_per_layer":{"1":1.0}})", {direction(1)});
+        check(rejected(read), "an ungated cut cannot select a LoRA");
+    }
+    {
         Scratch t("gate");
         write_sidecar(t.dir, gated(kGate, R"(,"gate_fit":{"scores":{"off":[0.5,0.6]},"rank":4})"),
                       {direction(1), gate_rows()});

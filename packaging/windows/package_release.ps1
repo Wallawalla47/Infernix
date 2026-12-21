@@ -242,7 +242,7 @@ New-Dir "$stage\chat_templates"
 foreach ($template in 'qwen3_6.jinja', 'qwen3_8.jinja', 'LICENSE') {
     Copy-To "$repo\tools\chat_templates\$template" "$stage\chat_templates"
 }
-# The ablation-sidecar fitter the launcher's Ablation page runs (tools/ablate; Python's own caches left out).
+# Standalone command-line fitting and gate export tools.
 New-Dir "$stage\ablate\ablatelib"
 New-Dir "$stage\ablate\prompts"
 foreach ($file in 'ablate.py', 'README.md', 'requirements.txt', 'requirements-eval.txt') {

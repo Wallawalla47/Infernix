@@ -132,6 +132,19 @@ in the Program stores and its index.
 The Model owns the config, bindings, Uses, weight backing and read-only resources. A ModelInstance's
 const Parameters borrow these resources, and planning and execution consume the same parameters.
 
+[Dynamic LoRA](../lora.md#dynamic-lora) reuses each supported Program's gate, prompt replay,
+cache keys and per-KV-row selection bytes. The Model binds only the detector from the gate source.
+Native Parameters own the normal adapter factors. Text execution selects call-local projection
+descriptors for homogeneous prompts. During verification the shrink Op writes zero to each inactive
+column of U using the compact sequence's KV row and window width. The graph retains device pointers,
+never a particular request's decision. Dense Qwen uses KV table rows, Qwen4-35B-A3B uses batch slots
+and Nano uses sparse batch table rows. Inkling projects only the attention output and checks
+the lane of each column before adding its term. A disabled or padding column keeps its original bits.
+Stock-only ordinary Qwen3.5-family rounds and stock-only Muse and Nano rounds can bypass adapter
+kernels in separately planned graphs. Muse uses the lane entries in its call words. A trimmed single Muse prompt uses its own
+decision directly. Grouped Muse calls use the lane map. Each family binds the projections listed in the LoRA guide.
+Unsupported projections reject the entire adapter.
+
 A runtime LoRA adapter (`--lora`, [user guide](../lora.md)) follows the same split. The artifact layer reads its
 Hugging Face files (`artifact/safetensors.h`, `artifact/peft_lora.h`: header validation, the configuration's
 refusals, rank and alpha patterns). The Qwen3.5 Model binds its modules to text layers and projections

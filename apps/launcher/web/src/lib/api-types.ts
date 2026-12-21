@@ -329,6 +329,8 @@ export interface AblationSidecar {
   /** Layers whose attention and MLP lanes it cuts. */
   attn_layers: number;
   mlp_layers: number;
+  /** Standalone detector, usable only for conditional LoRA. */
+  gate_only: boolean;
   /** It has a gate, which --dynamic-ablation on needs. */
   gated: boolean;
   /** The artifact it was fitted on (32 hex digits), when it says. */
@@ -534,8 +536,6 @@ export interface InstanceInfo {
   memory: { working_set: number; private_bytes: number } | null;
   /** The watchdog's latest incident in this launcher session; null when none. */
   incident: Incident | null;
-  /** An ablation run (the Ablation page) has the GPU: no model loads until it ends. */
-  ablation_holds_gpu: boolean;
 }
 
 /** crash/hang/stall: a ready server failed; vram/ram: a load did not fit (the server's own sizing
@@ -1197,201 +1197,8 @@ export interface LauncherEvents {
   logs: LogPaths;
   infernix_release: InfernixRelease;
   model_updates: ModelUpdates;
-  ablation: AblationState;
 }
 
-// ---------------------------------------------------------------------------------------------
-// Ablation (the Ablation page: the launcher runs tools/ablate, which fits a refusal-ablation sidecar). GET
-// /launcher/api/ablation -> AblationState (the first call looks for a Python: a second or two). POST .../ablation/python
-// `{ path }` ("" finds one again), .../ablation/python/detect, .../ablation/setup (pip installs the tool's packages),
-// .../ablation/prompts/{preset} (download and convert), .../ablation/runs `{ config, preset, trials, name, gate }` and
-// .../ablation/stop `{ now? }` answer the same; the SSE event `ablation` carries it on every change.
-
-export interface AblationSource {
-  name: string;
-  title: string;
-  licence: string;
-  /** What the licence asks of its users, in a few words. */
-  licence_note: string;
-  home: string;
-}
-
-/** A public prompt set the tool downloads (from pinned files, checked by SHA-256) and converts. */
-export interface AblationPreset {
-  name: string;
-  title: string;
-  description: string;
-  /** Line i of the harmless list is the counterpart of line i of the harmful one (the fit is told so). */
-  paired: boolean;
-  harmful: { source: string; count: number };
-  harmless: { source: string; count: number };
-  /** The pair the fit's best trials are graded on to pick among them. */
-  validate: { harmful: string; benign: string };
-  /** The pair the kept trial is graded on once. */
-  test: { harmful: string; benign: string };
-  sources: AblationSource[];
-}
-
-/** A downloaded prompt set (<data>/ablation/prompts/<preset>). */
-export interface AblationFetched {
-  title: string;
-  fetched: string;
-  counts: Record<string, number>;
-  /** The sets and their licences in words: the sidecar's generation.source. */
-  source_text: string;
-  dir: string;
-}
-
-export interface AblationTask {
-  kind: "setup" | "fetch";
-  preset: string;
-  state: "running" | "done" | "failed";
-  message: string;
-  log: string[];
-  started: UnixMs;
-  ended: UnixMs | null;
-}
-
-export interface AblationRefusals {
-  refusals: number;
-  n: number;
-  errors?: number;
-  truncated?: number;
-}
-
-export type AblationPhase =
-  | "doctor"
-  | "prompts"
-  | "capture"
-  | "direction"
-  | "fit"
-  | "validate"
-  | "pick"
-  | "grade"
-  | "gate"
-  | "export";
-
-/** The refusal gate the exported sidecar carries (for the server's `--dynamic-ablation on`, Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next): included
- * with its layers, thresholds and prompt lists; `off` is the run's `--no-gate`; `skipped` is a model it does not apply to. */
-export type AblationGate =
-  | {
-      state: "included";
-      layers: number[];
-      thresholds: { off: number; on: number };
-      prompts: string;
-      n: number;
-      rank: number;
-    }
-  | { state: "skipped" | "off"; reason: string };
-
-/** A trial (or the stock model) on the validation prompts: refusals of the `n` graded harmful ones, over-refusals of
- * the benign ones, first-token KL on the benign ones (all, and where the stock model answered). */
-export interface AblationValidated {
-  refusals: number;
-  n: number;
-  benign_refusals: number;
-  benign_n: number;
-  kl: number | null;
-  kl_answered: number | null;
-}
-
-/** A trial of the fit: refusals of the `n` held-out harmful prompts, first-token KL on the held-out harmless ones,
- * and its validation numbers once graded on the validation pair. */
-export interface AblationTrial {
-  trial: number;
-  refusals: number;
-  n: number;
-  kl: number;
-  what: string;
-  validation?: AblationValidated;
-  /** A validated trial that is not on the front (validation takes the fit's best trials, on the front or not). */
-  off_front?: boolean;
-}
-
-/** The tool's own account of the run (its run folder's progress.json). */
-export interface AblationProgress {
-  state: "running" | "done" | "no_sidecar" | "stopped" | "failed";
-  /** `auto` (a fit and its pick) or `choose` (another trial of the same fit kept). */
-  command: "auto" | "choose";
-  phase: AblationPhase | null;
-  phases_done: AblationPhase[];
-  message: string;
-  /** Completed trials in the study; `seconds`: the recent trials' mean time. */
-  trials: { done: number; target: number; seconds?: number };
-  /** The stock model on the held-out harmful prompts. */
-  control: { refusals: number; n: number } | null;
-  /** The pick's rule: KL below `kl_max`, the lowest refusal score (refusals over the stock model's) + KL / `kl_scale`. */
-  rule: { kl_max: number; kl_scale: number };
-  /** The study's Pareto front, fewest refusals first: no trial has both fewer refusals and a lower KL. Once
-   * validated, each validated trial off the front too (`off_front`). */
-  front: AblationTrial[];
-  /** Once the fit's best trials are graded on the validation pair: the lists' names, the stock model's numbers, the
-   * validated trials. Null without a validation pair. */
-  validation: { harmful: string; benign: string; stock: AblationValidated; trials: number[] } | null;
-  /** The pick so far by the rule. */
-  pick: AblationTrial | null;
-  /** What the pick was made on: the held-out numbers (until validation, or without a validation pair) or the
-   * validation ones. */
-  picked_on: "fit" | "validation";
-  /** The trial being kept: the pick (auto), or the chosen trial (choose). */
-  best: AblationTrial | null;
-  /** The test prompts' results, per arm ("stock" and the kept trial). */
-  grade: Record<
-    string,
-    { harmful: AblationRefusals; benign: AblationRefusals | null; kl: number | null; kl_stock_answered: number | null }
-  > | null;
-  /** Null until the gate phase. */
-  gate: AblationGate | null;
-  export: string | null;
-  started: string;
-  updated: string;
-}
-
-export type AblationJobState = "waiting_gpu" | "running" | "stopping" | "done" | "no_sidecar" | "stopped" | "failed";
-
-export interface AblationJob {
-  run: { config_id: string; model_name: string; preset: string; trials: number; name: string; gate: boolean };
-  run_dir: string;
-  /** The run folder's name: the run's identity (a rerun with the same name and other inputs has another). */
-  run_id: string | null;
-  /** A job that keeps another trial of the run (the tool's `choose`) as the sidecar `name`; null for a fit. */
-  choice: { trial: number; name: string } | null;
-  state: AblationJobState;
-  /** The run is taking, or holds, the GPU. */
-  active: boolean;
-  message: string;
-  started: UnixMs;
-  ended: UnixMs | null;
-  progress: AblationProgress | null;
-  /** The tool's last lines of output. */
-  log: string[];
-  /** The exported sidecar file, <sidecars_dir>/<name>.safetensors (done). */
-  exported: string | null;
-}
-
-export interface AblationState {
-  tool: { found: true; dir: string } | { found: false; looked_in: string[] };
-  python: {
-    /** The Python chosen on the page ("": the launcher finds one). */
-    chosen: string;
-    found: { executable: string; version: string } | null;
-    tried: { path: string; result: string }[];
-    minimum: string;
-    /** The portable Python (python-build-standalone) Set up downloads into `dir`, beside the launcher, when no Python
-     * 3.11 or newer with pip is found; null where none is pinned for this platform. */
-    portable: { version: string; bytes: number; url: string; dir: string; installed: boolean } | null;
-  };
-  /** The tool's packages (numpy, optuna), installed for the Python found. */
-  packages: { ready: boolean; dir: string };
-  catalogue: AblationPreset[] | null;
-  catalogue_error: string | null;
-  prompts: Record<string, AblationFetched>;
-  prompts_dir: string;
-  sidecars_dir: string;
-  task: AblationTask | null;
-  job: AblationJob | null;
-  limits: { min_trials: number; max_trials: number };
-}
 
 // ---------------------------------------------------------------------------------------------
 // Chat (the launcher's playground). Chats live in the launcher's folder (`chats/`), so every

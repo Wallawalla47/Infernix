@@ -48,7 +48,7 @@ import numpy as np
 from . import datasets as DS
 from . import gatedata as GD
 from . import sidecar as SC
-from .engine import reads_low_effort_as_on, supports_gate
+from .engine import is_inkling, reads_low_effort_as_on, supports_gate
 from .run import replace_file, write_json
 
 GATE_FILE = "gate.f32.bin"
@@ -297,6 +297,30 @@ def run_gate(run, *, harmful: Path | None = None, layers: list[int] | None = Non
 def _block(kept: dict) -> dict:
     """The run's gate as a sidecar's config carries it: its layers, weights, thresholds and calibration note."""
     return {k: kept["block"][k] for k in ("layers", "weights", "thresholds", "calibration")}
+
+
+def export_gate(run, path: Path) -> None:
+    """Export only existing data. Never start a scoring engine or refit on export."""
+    kept = stored(run)
+    if not kept or kept["status"].get("state") != "included":
+        raise SystemExit("the run has no fitted gate: run 'gate RUN' first")
+    identity = kept["inputs"]["recordings"]
+    # Inkling closes the prompt at its final user-message boundary. Its recordings use
+    # the scoring default, which reads the exact same position as the request gate.
+    inkling_end = "position" not in identity and is_inkling(run.production.artifact)
+    if identity.get("position") != "last_user_end" and not inkling_end:
+        raise SystemExit("dynamic LoRA needs a gate fitted at last_user_end")
+    depth, hidden = capture_shape(run)
+    block = _block(kept)
+    folder = run.dir / RUN_GATE
+    rows = np.fromfile(folder / GATE_FILE, dtype="<f4").reshape(len(block["layers"]), hidden)
+    config = {"n_layers": depth, "artifact_id": identity["capture"]["artifact_id"],
+              "position": "last_user_end", "gate": block,
+              "gate_fit": json.loads((folder / CALIBRATION_FILE).read_text(encoding="utf-8"))}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + ".tmp")
+    tmp.write_bytes(SC.encode_gate(config, rows))
+    replace_file(tmp, path)
 
 
 def apply(run, sidecar: Path) -> None:

@@ -16,9 +16,7 @@ python tools/ablate/ablate.py choose RUN --trial 42 --out sidecars --name my-cut
 python tools/ablate/ablate.py --help                   # every command: list, pin, grade, chat, eval, export, gate
 ```
 
-The launcher's Ablation page runs `init --production-argv`, `auto` and `choose` for a model in its library (a release
-ships this folder as `ablate` beside the launcher; `tools/launcher/ablate_stub.py` stands in for it in
-launcher_check). `prompts/harmbench-counterparts.txt` is the harmless half of the `harmbench-pairs` preset (its
+Run the fitting tools from the command line. The launcher pairs an existing gate with a PEFT adapter. `prompts/harmbench-counterparts.txt` is the harmless half of the `harmbench-pairs` preset (its
 sha256 is pinned in `datasets.py`).
 
 `ablatelib/` holds the parts: `production.py` reads the production setup, `serve_flags.py` classifies every

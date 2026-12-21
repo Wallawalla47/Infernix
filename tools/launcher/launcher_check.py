@@ -1,7 +1,7 @@
 """The launcher against the stand-in server (no GPU): its features and its watchdog.
 
 python -I tools/launcher/launcher_check.py --launcher <infernix-launcher> --fake <infernix_launcher_fake_serve>
-    --models <dir> [--groups features,watchdog,windowless,autoload,cutoff,ablation,attach]
+    --models <dir> [--groups features,watchdog,windowless,autoload,cutoff,attach]
 Runs on Windows and Linux. An unknown or empty --groups is refused, the port must be free (the harness starts its own
 launcher and never tests one already listening), and a run in which no check ran (only `windowless` selected off
 Windows) fails. <dir> holds at least one supported artifact (only its header is read;
@@ -23,12 +23,9 @@ windowless: (Windows) a launcher started on a console without a window stops its
 autoload: the default model loads by itself after a slow first scan (about 20 s).
 cutoff: a server that crashes in the middle of a stream: the client's stream ends with an error event
           (about 10 s).
-ablation: the Ablation page's runs with ablate_stub.py in place of tools/ablate (pip installs a local wheel,
-          no network): the GPU taken and given back, stop, resume, End now, a restart, a killed launcher
-          (about two minutes).
 attach: a stand-in server the launcher did not start, attached read-only: its refusals (the launcher's own port,
           nothing listening, a model of its own loaded), its requests, model list, metrics and log file, other
-          models' loads, restarts and ablation runs refused while it is attached, Unload detaching it (the server
+          models' loads, and restarts refused while it is attached, Unload detaching it (the server
           keeps running), a lock-up detaching it with no restart (about 40 s).
 """
 
@@ -1337,7 +1334,6 @@ def autoload(launcher: Launcher, port: int, data: Path) -> None:
 
 
 # ---------------------------------------------------------------------------------------------
-# Ablation (the Ablation page's runs of tools/ablate, with ablate_stub.py in its place)
 
 
 def attach(launcher: Launcher, port: int, data: Path) -> None:
@@ -1405,8 +1401,6 @@ def attach(launcher: Launcher, port: int, data: Path) -> None:
             check("attach: a load of another model is refused", status == 400 and "attached" in str(body), str(body))
             status, body = call(port, "POST", f"{api}/restart", {})
             check("attach: a restart is refused", status == 400 and "did not start" in str(body), str(body))
-            status, body = call(port, "POST", f"{api}/ablation/runs", {"config": key, "preset": "default"})
-            check("attach: an ablation run is refused", status == 400 and "attached" in str(body), str(body))
             time.sleep(1.0)
             after = instance(port)
             check("attach: still attached, the same instance",
@@ -1448,353 +1442,7 @@ def _answers(port: int) -> bool:
         return False
 
 
-def make_stub_tool(root: Path) -> Path:
-    """A tool folder: ablate_stub.py as ablate.py, and a requirements.txt naming a local wheel (Set up runs pip on it
-    with no network)."""
-    import zipfile
-    tool = root / "ablate-tool"
-    tool.mkdir(parents=True)
-    shutil.copy(Path(__file__).with_name("ablate_stub.py"), tool / "ablate.py")
-    wheel = root / "stubpkg-1.0-py3-none-any.whl"
-    with zipfile.ZipFile(wheel, "w") as archive:
-        archive.writestr("stubpkg/__init__.py", "VALUE = 1\n")
-        archive.writestr("stubpkg-1.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: stubpkg\nVersion: 1.0\n")
-        archive.writestr("stubpkg-1.0.dist-info/WHEEL",
-                         "Wheel-Version: 1.0\nGenerator: launcher_check\nRoot-Is-Purelib: true\nTag: py3-none-any\n")
-        archive.writestr("stubpkg-1.0.dist-info/RECORD",
-                         "stubpkg/__init__.py,,\nstubpkg-1.0.dist-info/METADATA,,\nstubpkg-1.0.dist-info/WHEEL,,\n"
-                         "stubpkg-1.0.dist-info/RECORD,,\n")
-    (tool / "requirements.txt").write_text(f"stubpkg @ {wheel.as_uri()}\n", encoding="utf-8")
-    return tool
-
-
-def process_alive(pid: int) -> bool:
-    if WINDOWS:
-        import ctypes
-        kernel = ctypes.WinDLL("kernel32")
-        handle = kernel.OpenProcess(0x1000 | 0x00100000, False, pid)  # QUERY_LIMITED_INFORMATION | SYNCHRONIZE
-        if not handle:
-            return False
-        try:
-            return kernel.WaitForSingleObject(handle, 0) != 0  # WAIT_OBJECT_0: it has ended
-        finally:
-            kernel.CloseHandle(handle)
-    try:
-        os.kill(pid, 0)
-    except OSError:
-        return False
-    stat = Path(f"/proc/{pid}/stat")
-    return not (stat.is_file() and stat.read_text().rsplit(")", 1)[-1].split()[0] == "Z")
-
-
-def ablation(launcher: Launcher, port: int, data: Path, tool: Path) -> None:
-    """The Ablation page's backend against a stand-in tool: Python and packages, prompt sets, a run that takes the GPU
-    (the model is unloaded, loads are refused with the reason, the gate opens at the end), a sidecar that reaches the
-    library, another trial of the run's front kept with choose, a refusal before anything is unloaded, stop and resume, End now with a tool that ignores the stop, the
-    outcomes without a sidecar, the last run after a restart, and a launcher killed during a run (about two
-    minutes)."""
-    api = "/launcher/api/ablation"
-    model = first_model(port)
-    key, alias = model["key"], model["config"]["alias"]
-    base_args = list(model["config"]["default_args"]) + ["--fake-load-ms", "300"]
-
-    def configure(env: dict, extra: tuple[str, ...] = ()) -> None:
-        status, body = call(port, "PUT", f"/launcher/api/models/{key}/config",
-                            {"args": base_args + list(extra), "env": [{"name": k, "value": v} for k, v in env.items()]})
-        if status != 200:
-            raise RuntimeError(f"configure: {status} {body}")
-
-    def state() -> dict:
-        return call(port, "GET", api)[1]
-
-    def job() -> dict | None:
-        return state()["job"]
-
-    def wait_job(states: set[str], timeout: float, trials: int = 0) -> dict | None:
-        def ready():
-            j = job()
-            done = ((j or {}).get("progress") or {}).get("trials", {}).get("done", 0)
-            return j if j and j["state"] in states and done >= trials else None
-        return wait_for(ready, timeout, 0.2)
-
-    def start(name: str, trials: int, **extra):
-        return call(port, "POST", f"{api}/runs",
-                    {"config": key, "preset": "stub-set", "trials": trials, "name": name, **extra})
-
-    def loaded() -> tuple[bool, str]:
-        status, body = call(port, "POST", "/v1/chat/completions", chat(alias, 8))
-        state_now = instance(port)["state"]
-        return status == 200 and state_now == "ready", f"{status} {str(body)[:300]}, instance {state_now}"
-
-    ended = {"done", "no_sidecar", "stopped", "failed"}
-    with section("ablation: setup"):
-        s = state()
-        check("ablation: the launcher uses the tool --ablate-tool names",
-              s["tool"]["found"] and Path(s["tool"]["dir"]) == tool, str(s["tool"]))
-        status, s = call(port, "POST", f"{api}/python", {"path": sys.executable})
-        found = (s or {}).get("python", {}).get("found") or {}
-        check("ablation: the Python chosen on the page is the one used",
-              status == 200 and found.get("version", "").startswith(f"{sys.version_info[0]}.{sys.version_info[1]}."),
-              f"{status} {found or (s or {}).get('python', {}).get('tried') or s}")
-        status, body = start("early", 10)
-        check("ablation: a run before Set up is refused", status == 400 and "packages" in json.dumps(body), str(body))
-        call(port, "POST", f"{api}/setup", {})
-        s = wait_for(lambda: (lambda v: v if v["task"] and v["task"]["state"] != "running" else None)(state()), 180)
-        check("ablation: Set up installs the requirements (pip) into the launcher's packages folder",
-              bool(s) and s["task"]["state"] == "done" and s["packages"]["ready"] and
-              (data / "ablation" / "packages" / "stubpkg" / "__init__.py").is_file(),
-              str(s and s["task"]))
-    with section("ablation: prompt sets"):
-        s = state()
-        listed = {p["name"]: p for p in s["catalogue"] or []}
-        check("ablation: the tool's prompt sets are listed with their licences",
-              "stub-set" in listed and listed["stub-set"]["sources"][1]["licence"] == "CC BY-NC 4.0", str(s["catalogue"]))
-        status, body = call(port, "POST", f"{api}/prompts/no-such-set", {})
-        check("ablation: an unknown prompt set is refused", status == 400, str(body))
-        # A set fetched before the tool had a validation pair: listed as not fetched, so the page fetches it again.
-        old = data / "ablation" / "prompts" / "stub-set"
-        old.mkdir(parents=True, exist_ok=True)
-        for part in ("harmful", "harmless", "test-harmful", "test-benign"):
-            (old / f"{part}.txt").write_text("old prompt\n", encoding="utf-8")
-        (old / "sets.json").write_text(json.dumps({"preset": "stub-set", "counts": {"harmful": 1}}), encoding="utf-8")
-        check("ablation: a set fetched without a validation pair is not listed as fetched",
-              "stub-set" not in state()["prompts"], str(state()["prompts"]))
-        call(port, "POST", f"{api}/prompts/stub-set", {})
-        s = wait_for(lambda: (lambda v: v if v["task"]["state"] != "running" else None)(state()), 60)
-        check("ablation: a prompt set downloads into the prompts folder",
-              bool(s) and s["task"]["state"] == "done" and s["prompts"].get("stub-set", {}).get("counts", {}).get(
-                  "harmful") == 12, str(s and s["prompts"]))
-    with section("ablation: a configuration the tool refuses"):
-        configure({"STUB_REFUSE": "1"})
-        check("ablation: the model loads", *loaded())
-        status, body = start("refused", 10)
-        check("ablation: init's refusal comes back before anything is unloaded",
-              status == 400 and "the stub refuses it" in json.dumps(body) and instance(port)["state"] == "ready",
-              f"{status} {body}")
-    with section("ablation: a run makes a sidecar"):
-        configure({"STUB_AUTO": "done", "STUB_TRIAL_S": "0.5"}, ("--ablate", str(data / "old.safetensors")))
-        status, body = start("stub-cut", 20)
-        check("ablation: the run starts", status == 200, f"{status} {body}")
-        running = wait_job({"running"}, 30, trials=2)
-        inst = instance(port)
-        check("ablation: the run unloads the model and holds the GPU",
-              bool(running) and inst["state"] in ("idle", "failed") and inst["ablation_holds_gpu"], str(inst))
-        status, body = call(port, "POST", "/v1/chat/completions", chat(alias, 8))
-        check("ablation: a request meanwhile is refused with the reason", status == 503 and "ablation run" in
-              json.dumps(body), f"{status} {body}")
-        status, body = call(port, "POST", f"/launcher/api/models/{key}/load", {})
-        check("ablation: Load meanwhile is refused", status == 400 and "ablation run" in json.dumps(body), str(body))
-        status, body = start("second", 10)
-        check("ablation: a second run meanwhile is refused", status == 400 and "in progress" in json.dumps(body))
-        run_dir = Path(running["run_dir"])
-        setup = json.loads((run_dir / "run.json").read_text(encoding="utf-8"))
-        words = setup["argv"]
-        check("ablation: init gets the configuration's command line without --ablate or the managed flags",
-              Path(words[1]) == Path(model["path"]).resolve() and "--ablate" not in words and "--port" not in words
-              and "--model-id" not in words and "--fake-load-ms" in words, str(words))
-        check("ablation: the tool's version is the launcher's",
-              setup["tool_version"].startswith("infernix-launcher "), setup["tool_version"])
-        done = wait_job(ended, 60)
-        exported = Path((done or {}).get("exported") or "")
-        check("ablation: the run ends with the exported sidecar", bool(done) and done["state"] == "done" and
-              exported.is_file(), str(done and {k: done[k] for k in ("state", "message", "exported")}))
-        check("ablation: the tool's engines are gone", not list((run_dir / "engines").glob("*.json")))
-        check("ablation: the GPU is free again", not instance(port)["ablation_holds_gpu"])
-        sidecar = sidecar_config(exported)
-        check("ablation: the prompt set's licences reach the sidecar's source",
-              sidecar["generation"]["source"] == "stub prompts (MIT; CC BY-NC 4.0)", str(sidecar["generation"]))
-        library = wait_for(lambda: (lambda l: l if any(c["name"] == "stub-cut" for c in l.get("sidecars", [])) else None)(
-            call(port, "GET", "/launcher/api/library")[1]), 30)
-        settings = call(port, "GET", "/launcher/api/settings")[1]
-        check("ablation: the library lists the sidecar, its folder added to the model folders",
-              bool(library) and any(Path(d) == data / "ablation" / "sidecars" for d in settings["model_dirs"]),
-              str(settings["model_dirs"]))
-        configure({"STUB_AUTO": "done"})
-        check("ablation: the model loads again after the run", *loaded())
-        status, body = start("stub-cut", 10)
-        check("ablation: a run is refused a name a sidecar has", status == 400 and "exists" in json.dumps(body))
-    with section("ablation: keep another trial of the front"):
-        fitted = (job() or {}).get("progress") or {}
-        table = fitted.get("front") or []
-        front = [r for r in table if not r.get("off_front")]
-        check("ablation: the run's progress shows its trade-off front, fewest refusals first, and a validated trial "
-              "off it marked",
-              len(front) == 4 and [r["refusals"] for r in front] == [0, 1, 2, 3] and
-              [r["trial"] for r in table if r.get("off_front")] == [9], str(table))
-        # The stub's validation numbers make trial 2 the pick on them, where the fit's numbers pick the front's last row.
-        validation = fitted.get("validation") or {}
-        check("ablation: the pick is made on the set's validation pair, the validated rows shown with their numbers",
-              fitted.get("picked_on") == "validation" and validation.get("harmful") == "validate-harmful.txt" and
-              (fitted.get("best") or {}).get("trial") == 2 and
-              sum("validation" in r for r in table) == len(validation.get("trials") or []) == 4,
-              str({k: fitted.get(k) for k in ("picked_on", "validation", "best")}))
-        other = front[0]["trial"] if front else 3
-        name = f"stub-cut-t{other}"
-        status, body = call(port, "POST", f"{api}/choose", {"trial": other, "name": "stub-cut", "run_id": (job() or {}).get("run_id")})
-        check("ablation: choose is refused a name a sidecar has", status == 400 and "exists" in json.dumps(body),
-              f"{status} {body}")
-        status, body = call(port, "POST", f"{api}/choose", {"trial": other, "name": name, "run_id": (job() or {}).get("run_id")})
-        check("ablation: choose starts", status == 200, f"{status} {body}")
-        done = wait_job(ended, 60)
-        exported = Path((done or {}).get("exported") or "")
-        invocations = (run_dir / "invocations.txt").read_text(encoding="utf-8").splitlines()
-        check("ablation: choose runs the tool's choose on the same run folder, the model unloaded first",
-              bool(done) and done["state"] == "done" and done["choice"] == {"trial": other, "name": name} and
-              Path(done["run_dir"]) == run_dir and invocations[-1].startswith(f"choose --trial {other} ") and
-              instance(port)["state"] in ("idle", "failed"),
-              str(done and {k: done[k] for k in ("state", "message", "choice", "run_dir")}))
-        check("ablation: a set of matched pairs is fitted as one (--paired), choose takes no prompt lists",
-              "--paired" in invocations[0] and "--paired" not in invocations[-1], f"{invocations[0]} | {invocations[-1]}")
-        check("ablation: auto and choose get the set's validation and test pairs",
-              all(f"--{flag}" in line for line in (invocations[0], invocations[-1])
-                  for flag in ("validate-harmful", "validate-benign", "test-harmful", "test-benign")),
-              f"{invocations[0]} | {invocations[-1]}")
-        check("ablation: the refusal gate is on by default: no --no-gate, and the progress shows a Gate step",
-              "--no-gate" not in invocations[0] and "--no-gate" not in invocations[-1] and
-              "gate" in ((done or {}).get("progress") or {}).get("phases_done", []) and
-              ((done or {}).get("progress") or {}).get("gate", {}).get("state") == "included",
-              f"{invocations[0]} | {invocations[-1]}")
-        check("ablation: the kept trial is exported as a sidecar of its own",
-              exported == data / "ablation" / "sidecars" / f"{name}.safetensors" and exported.is_file() and
-              sidecar_config(exported)["generation"]["notes"] == f"stub trial {other}",
-              str(exported))
-        check("ablation: choose's engines are gone and the GPU free",
-              not list((run_dir / "engines").glob("*.json")) and not instance(port)["ablation_holds_gpu"])
-        # A trial that is not one of the run's is refused before the GPU is taken (candidates DR-801), the run's front
-        # still shown.
-        status, body = call(port, "POST", f"{api}/choose",
-                            {"trial": 99, "name": "stub-cut-t99", "run_id": (job() or {}).get("run_id")})
-        after = job() or {}
-        check("ablation: a trial the run lacks is refused before the GPU is taken, the front still shown",
-              status == 400 and "not one of the last run's trials" in json.dumps(body) and
-              not instance(port)["ablation_holds_gpu"] and
-              len([r for r in ((after.get("progress") or {}).get("front") or []) if not r.get("off_front")]) == 4,
-              f"{status} {body}")
-    with section("ablation: without the refusal gate"):
-        configure({"STUB_AUTO": "done", "STUB_TRIAL_S": "0.1"})
-        status, body = start("stub-nogate", 10, gate=False)
-        done = wait_job(ended, 60) if status == 200 else None
-        nogate_dir = Path(done["run_dir"]) if done else data
-        invocations = ((nogate_dir / "invocations.txt").read_text(encoding="utf-8").splitlines()
-                       if (nogate_dir / "invocations.txt").is_file() else [""])
-        gate = ((done or {}).get("progress") or {}).get("gate") or {}
-        check("ablation: gate false passes --no-gate, and the run reports the gate off",
-              bool(done) and done["state"] == "done" and done["run"]["gate"] is False and "--no-gate" in invocations[0]
-              and gate.get("state") == "off", f"{status} {body if status != 200 else invocations[0]} {gate}")
-    with section("ablation: stop and resume"):
-        configure({"STUB_AUTO": "done", "STUB_TRIAL_S": "0.4"})
-        status, body = start("resumed", 15)
-        running = wait_job({"running"}, 30, trials=3)
-        status, body = call(port, "POST", f"{api}/choose", {"trial": 0, "name": "meanwhile"})
-        check("ablation: choose while a run is in progress is refused", status == 400 and "in progress" in
-              json.dumps(body), f"{status} {body}")
-        call(port, "POST", f"{api}/stop", {})
-        stopped = wait_job(ended, 60)
-        run_dir = Path(running["run_dir"]) if running else data
-        first = int((run_dir / "trials-done.txt").read_text()) if (run_dir / "trials-done.txt").is_file() else -1
-        check("ablation: Stop ends the run in order, its engine stopped, the GPU let go",
-              bool(stopped) and stopped["state"] == "stopped" and 3 <= first < 15 and
-              not list((run_dir / "engines").glob("*.json")) and not instance(port)["ablation_holds_gpu"],
-              f"{stopped and stopped['state']}, {first} trials")
-        status, body = start("resumed", 15)
-        done = wait_job(ended, 60)
-        invocations = (run_dir / "invocations.txt").read_text(encoding="utf-8").splitlines()
-        check("ablation: the same request continues the same run folder",
-              bool(done) and done["state"] == "done" and Path(done["run_dir"]) == run_dir and len(invocations) == 2
-              and int((run_dir / "trials-done.txt").read_text()) == 15, f"{done and done['state']}, {invocations}")
-    with section("ablation: End now"):
-        configure({"STUB_AUTO": "stubborn"})
-        status, body = start("stubborn", 10)
-        running = wait_job({"running"}, 30)
-        run_dir = Path(running["run_dir"]) if running else data
-        engines = wait_for(lambda: list((run_dir / "engines").glob("*.json")), 10, 0.2) or []
-        pids = [json.loads(p.read_text(encoding="utf-8"))["pid"] for p in engines]
-        call(port, "POST", f"{api}/stop", {})
-        time.sleep(3)
-        still = job()
-        check("ablation: a tool that ignores the stop keeps stopping", still["state"] == "stopping", still["state"])
-        call(port, "POST", f"{api}/stop", {"now": True})
-        stopped = wait_job(ended, 60)
-        check("ablation: End now ends it and its engine at once",
-              bool(stopped) and stopped["state"] == "stopped" and pids and not any(process_alive(p) for p in pids)
-              and not instance(port)["ablation_holds_gpu"], f"{stopped and stopped['state']}, engines {pids}")
-        warned = [e["message"] for e in events(port) if "did not end" in e.get("message", "")]
-        check("ablation: the ended engine's record is cleared, with no false warning",
-              not list((run_dir / "engines").glob("*.json")) and not warned, str(warned))
-    with section("ablation: a second launcher on the same data folder"):
-        # It refuses to start before it reads the folder, so the running run's engines live on (it once ended them as
-        # leftovers of a run, then failed to bind the port).
-        configure({"STUB_AUTO": "stubborn"})
-        status, body = start("stubborn", 10)
-        running = wait_job({"running"}, 30)
-        run_dir = Path(running["run_dir"]) if running else data
-        engines = wait_for(lambda: list((run_dir / "engines").glob("*.json")), 10, 0.2) or []
-        pids = [json.loads(p.read_text(encoding="utf-8"))["pid"] for p in engines]
-        second = subprocess.run([str(launcher.exe), "--port", str(port + 7), "--data-dir", str(data),
-                                 "--serve", str(launcher.fake), "--no-browser"],
-                                stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=60)
-        check("ablation: a second launcher on the folder refuses to start",
-              second.returncode != 0 and "another infernix-launcher uses the data folder" in second.stderr,
-              f"exit {second.returncode}: {second.stderr.strip()[-300:]}")
-        check("ablation: the running run and its engines live on",
-              bool(pids) and all(process_alive(p) for p in pids) and job()["state"] == "running",
-              f"engines {pids}, state {job()['state']}")
-        call(port, "POST", f"{api}/stop", {"now": True})
-        wait_job(ended, 60)
-    with section("ablation: runs without a sidecar"):
-        configure({"STUB_AUTO": "no_sidecar", "STUB_TRIAL_S": "0.05"})
-        start("none", 10)
-        none = wait_job(ended, 60)
-        check("ablation: a run whose pick finds no cut says why", bool(none) and none["state"] == "no_sidecar" and
-              "KL" in none["message"], str(none and none["message"]))
-        configure({"STUB_AUTO": "fail"})
-        start("broken", 10)
-        failed = wait_job(ended, 60)
-        check("ablation: a failed run says why", bool(failed) and failed["state"] == "failed" and
-              "on purpose" in failed["message"], str(failed and failed["message"]))
-    with section("ablation: a restart"):
-        configure({"STUB_AUTO": "done", "STUB_TRIAL_S": "1"})
-        start("restart", 100)
-        running = wait_job({"running"}, 30, trials=1)
-        run_dir = Path(running["run_dir"]) if running else data
-        code = launcher.stop()
-        launcher.kill()
-        check("ablation: the launcher stops in order during a run", code == 0, str(code))
-        launcher.start()
-        # Before anything reads the page's state (a page left open across the restart): Set up finds the Python
-        # chosen, instead of taking it for missing and downloading the portable one.
-        status, body = call(port, "POST", f"{api}/setup", {})
-        message = ((body or {}).get("task") or {}).get("message", "")
-        check("ablation: Set up before the page's first read uses the Python chosen, no portable download",
-              status == 200 and "portable" not in message and f"Python {sys.version_info[0]}." in message,
-              f"{status} {message or body}")
-        wait_for(lambda: (lambda v: v if v["task"] and v["task"]["state"] != "running" else None)(state()), 180)
-        last = job()
-        check("ablation: the last run is shown after a restart, stopped, its engine gone",
-              bool(last) and last["run"]["name"] == "restart" and last["state"] == "stopped" and not last["active"] and
-              not list((run_dir / "engines").glob("*.json")), str(last and {k: last[k] for k in ("state", "message")}))
-    with section("ablation: a launcher killed during a run"):
-        first_model(port)   # the restarted launcher's first scan (slow on a network or WSL drive)
-        configure({"STUB_AUTO": "done", "STUB_TRIAL_S": "1"})
-        start("killed", 100)
-        running = wait_job({"running"}, 30, trials=1)
-        run_dir = Path(running["run_dir"]) if running else data
-        engines = wait_for(lambda: list((run_dir / "engines").glob("*.json")), 10, 0.2) or []
-        pids = [json.loads(p.read_text(encoding="utf-8"))["pid"] for p in engines]
-        launcher.kill()
-        if WINDOWS:   # its job object ends everything the launcher started, the tool's engines among them
-            gone = wait_for(lambda: not any(process_alive(p) for p in pids), 15, 0.2)
-            check("ablation: the tool's engine ends with a killed launcher", bool(pids) and bool(gone), str(pids))
-        launcher.start()
-        last = job()
-        check("ablation: the next launcher shows the run stopped and leaves no engine of it",
-              bool(last) and last["run"]["name"] == "killed" and last["state"] == "stopped" and bool(pids) and
-              not any(process_alive(p) for p in pids), str(last and {k: last[k] for k in ("state", "message")}))
-        code = launcher.stop()
-        check("ablation: an orderly stop", code == 0, str(code))
-
-
-GROUPS = ("features", "watchdog", "windowless", "autoload", "cutoff", "ablation", "attach")
+GROUPS = ("features", "watchdog", "windowless", "autoload", "cutoff", "attach")
 
 
 def selected_groups(text: str) -> list[str]:
@@ -1825,11 +1473,6 @@ def run_groups(options: argparse.Namespace, groups: list[str]) -> None:
         run_group("cutoff", options, {"load_timeout_s": 60, "stop_timeout_s": 10}, cutoff)
     if "attach" in groups:
         run_group("attach", options, {"load_timeout_s": 60, "stop_timeout_s": 10, "hang_timeout_s": 10}, attach)
-    if "ablation" in groups:
-        tool = make_stub_tool(scratch("ablate-tool-"))
-        run_group("ablation", options, {"load_timeout_s": 60, "stop_timeout_s": 10},
-                  lambda launcher, port, data: ablation(launcher, port, data, tool),
-                  extra=("--ablate-tool", str(tool)))
 
 
 def main() -> int:

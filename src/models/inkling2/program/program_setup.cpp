@@ -16,7 +16,7 @@ ProgramImpl::ProgramImpl(const Parameters& parameters, DeviceContext& device, Pr
             // The gate's one byte a lane (ResidualCut::lane_on), every lane stock until a probe cuts it, and the probe's
             // pinned rows ([lanes][H] BF16) the host scores.
             const auto* ablate = p_.model.ablate();
-            if (o_.lossless || ablate == nullptr || !ablate->sidecar.gate || !p_.ablate || o_.gate_end_token < 0 ||
+            if (o_.lossless || ablate == nullptr || !ablate->sidecar.gate || (!p_.ablate && !ablate->gate_only()) || o_.gate_end_token < 0 ||
 o_.gate_user_token < 0) {
 throw std::invalid_argument("Inkling 2: --dynamic-ablation on needs --ablate with a gated sidecar, off "
                             "the lossless route");

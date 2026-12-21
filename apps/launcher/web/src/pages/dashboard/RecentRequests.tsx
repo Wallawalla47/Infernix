@@ -57,14 +57,14 @@ function CutCell({ row }: { row: MetricsRequestRow }) {
   const gate = row.ablation_gate ?? null;
   if (row.ablated) {
     const hint = gate
-      ? `The gate cut it: ${gateScore(gate.score, gate.threshold)}, ${
-          gate.turn !== null ? `user turn ${gate.turn + 1}` : "the turn that cut it not known"
+      ? `Selected by the gate · ${gateScore(gate.score, gate.threshold)}, ${
+          gate.turn !== null ? `user turn ${gate.turn + 1}` : "turn unavailable"
         }.`
-      : "It ran with the sidecar's cut.";
+      : "Ablation was active.";
     return (
       <Hint label={hint}>
         <Badge variant="accent" className="cursor-default">
-          cut
+          active
         </Badge>
       </Hint>
     );
@@ -89,7 +89,7 @@ function FilledCell({ row }: { row: MetricsRequestRow }) {
       <Hint
         label={`${formatCount(gate.stock_prefill_tokens)} on the stock model up to the gate, then ${formatCount(
           gate.cut_prefill_tokens,
-        )} again with the cut`}
+        )} again with ablation active`}
       >
         <span className="cursor-default underline decoration-dotted underline-offset-2">{formatCount(filled)}</span>
       </Hint>
@@ -111,9 +111,9 @@ function ModeBadge({ mode, rows }: { mode: AblationMode; rows: MetricsRequestRow
   const settled = rows.filter((row) => row.finish !== "failed" && row.finish !== "cancelled");
   const cut = settled.filter((row) => row.ablated).length;
   return (
-    <Hint label="--dynamic-ablation on: the sidecar's cut applies to the requests its gate cuts (of the requests the server keeps).">
+    <Hint label="The gate selects requests for the configured LoRA or direction cut. Counts cover recent requests.">
       <Badge variant="accent" className="cursor-default tabular-nums">
-        Ablation: gated · {cut} of {settled.length} cut
+        Ablation: gated · {cut} of {settled.length} active
       </Badge>
     </Hint>
   );
@@ -158,7 +158,7 @@ export function RecentRequests({ className }: { className?: string }) {
                 <Head>Finish</Head>
                 {gated ? (
                   <Head>
-                    <Hint label="Whether the ablation gate sent the request to the sidecar's cut">
+                    <Hint label="Whether the gate activated the configured LoRA or direction cut">
                       <span className="cursor-default">Ablation</span>
                     </Hint>
                   </Head>
@@ -166,7 +166,7 @@ export function RecentRequests({ className }: { className?: string }) {
                 <Head className="text-right">Prompt</Head>
                 <Head className="text-right">Cached</Head>
                 <Head className="text-right">
-                  <Hint label="Prompt tokens the model computed, not from the prefix cache (a gated cut's two passes together)">
+                  <Hint label="Prompt tokens the model computed, not from the prefix cache (both passes for a gated request)">
                     <span className="cursor-default">Filled</span>
                   </Hint>
                 </Head>

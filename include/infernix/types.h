@@ -867,6 +867,9 @@ struct EngineOptions {
     // unless the sidecar's gate, read at the end of each of its prompt's user messages, sends it to the cut
     // (GenerationResult::ablation_gate), which the conversation then keeps. Off: --ablate cuts every request.
     bool dynamic_ablation = false;
+    // With dynamic_ablation, apply lora_path only to selected requests. ablate_sidecar_path supplies
+    // the detector alone (standalone gate or gated direction sidecar). Output projections on dense Qwen, Qwen4-35B-A3B, Muse and Nano.
+    bool dynamic_lora = false;
     NgramResidency ngram_residency = NgramResidency::Auto;
     // Offloaded experts (Qwen3.8-Flash-Next, Qwen3.5-122B-A10B): the saved expert-cache state, read at
     // startup to fill the VRAM expert cache before the first request (warm start), written at stop and

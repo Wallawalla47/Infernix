@@ -327,7 +327,7 @@ def describe(name: str) -> str:
 
 
 def catalogue() -> list[dict]:
-    """The presets with their sources and licences (the launcher's Ablation page lists this)."""
+    """The presets with their sources and licences."""
     out = []
     for name, preset in PRESETS.items():
         used = [preset.harmful[0], preset.harmless[0], preset.validate_harmful, preset.validate_benign,

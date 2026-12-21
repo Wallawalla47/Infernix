@@ -148,6 +148,8 @@ agent prompt between recordings, so each takes under a second.
 
 ## Dynamic ablation
 
+For all supported families, prefer [dynamic LoRA](lora.md#dynamic-lora) with a matching detector and output adapter.
+
 `--dynamic-ablation on` (Mistral 5 Nano, Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Muse Glimmer 1.5, with `--ablate` and a sidecar that has a `gate`) applies the cut only to the
 requests that need it. Every request starts on the stock model. When its prompt's prefill reaches the end of one of the
 prompt's user messages (its `<|end_message|>`: tool results, an assistant prefill or an answer opener are not the

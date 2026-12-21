@@ -677,7 +677,7 @@ private:
     // the mixer's or MoE's parameters': in the projection's epilogue where it has an adapter instance, so first), then
     // the loop visit's (updates_); either may be null.
     [[nodiscard]] std::array<const LowRankUpdates*, 2> low_ranks(const LowRankUpdates* lora) const noexcept {
-        return {lora, updates_};
+        return {stock_lora_call() ? nullptr : lora, updates_};
     }
     template <class Pred>
     [[nodiscard]] static bool any_low_rank(const std::array<const LowRankUpdates*, 2>& sets, Pred pred) {
@@ -894,6 +894,10 @@ private:
     const std::uint8_t* lane_cut_device_ = nullptr; // set_lane_cut
     const std::uint8_t* lane_cut_host_   = nullptr;
     CutCall cut_call_                    = CutCall::Always;
+    ops::LoraLaneMask lora_lanes_{}; // device mapping for a switched decode or verification batch
+    [[nodiscard]] bool stock_lora_call() const {
+        return cut_call_ == CutCall::None && parameters_.model.options().dynamic_lora;
+    }
     // A gated call's layer routing on the host: the dispatch offsets (pinned I32 [2 (E + 1)]: the
     // layer's, then the copy-ahead's guessed columns of the next layer's experts), the event that lands them, the
     // per-expert columns and CPU marks derived from them, the columns the CPU split prices (those copied ahead

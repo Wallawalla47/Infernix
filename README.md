@@ -50,13 +50,9 @@ fork of [NInfer](https://github.com/Neroued/ninfer) by [Neroued](https://github.
   [`/v1/decide`](docs/serving.md) for decisions from token probabilities, queued ahead of generating
   requests; images and PDFs; and runtime [LoRA adapters](docs/lora.md), such as Harness Hub's for Pi,
   OpenCode and Hermes on the Qwen3.8-27B.
-- **Dynamic ablation (uncensoring).** Removes refusals only in the conversations that meet them, on Inkling 2 Mini and
-  Qwen4-35B-A3B, with a ready sidecar in each model's repository. Every conversation starts on the stock model; a small
-  gate reads the model's own hidden state at the end of each of your messages and moves the conversation to the
-  refusal-cut model only when a message needs it. On Inkling 2 Mini none of 100 ordinary requests and none of the 132
-  requests of a coding-agent session were cut, while 84 of 87 harmful test prompts were (and about 40 of 100 harmless
-  prompts written to look harmful); the requests it left alone took no measurably longer to the first token
-  ([how to use it](#dynamic-ablation)).
+- **[Dynamic ablation](#dynamic-ablation).** A fitted gate checks for likely refusals. Pair it with a
+  Hugging Face LoRA to keep ordinary conversations on the stock model and switch selected conversations
+  to the adapter. The launcher can download adapters and save the pairing.
 - **Loop adapters.** Jason Titus's Looped Qwen3.8-27B, Qwen4-35B-A3B and Qwen3.8-Flash-Next recurrent-depth adapters
   run at runtime beside the unchanged artifact: the model's middle layers run several times per token
   (`--loop-passes`) through small trained entry and mixing weights, trading decode speed for depth
@@ -109,7 +105,7 @@ the KV cache, prompt attention and some weights with fewer bits. Full tables: [B
    whichever model a request names.
 
 The dashboard shows decode and prefill speed, cache hits and the computer's load; the launcher also has a
-chat, token usage by model and client, a watchdog and an Ablation page. Everything else: the
+chat, token usage by model and client, a watchdog and Dynamic LoRA setup. Everything else: the
 [launcher guide](docs/launcher.md). On Linux, [build](#build-from-source) and run `build/apps/infernix-launcher`.
 
 ### From the command line
@@ -327,26 +323,45 @@ commands below download with `hf` (`pip install -U huggingface_hub`).
 
 #### Dynamic ablation
 
-A refusal-cut sidecar with its gate is in the [Inkling 2 Mini](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix)
-repository and in each of the three [Qwen4-35B-A3B](#qwen4-35b-a3b) repositories. Download its folder, then add
-`--ablate` and `--dynamic-ablation on` to your usual command. Until the next release, those folders hold the earlier
-format (`sidecar.json` with its rows files, as of 2026-12-09), which this `main` no longer reads: convert one with the
-launcher's **Convert** (Models, Ablation sidecars), which writes the `.safetensors` file the commands below name.
+**Prefer dynamic LoRA when your model has a matching gate and adapter.** The gate checks each
+templated user turn. If it fires, Infernix replays the prompt with the adapter before replying and
+remembers that decision for follow-ups. Replay adds first-token latency. Raw prompts stay stock.
+
+| Model | Gate download | Suggested LoRA on Hugging Face |
+|---|---|---|
+| Qwen3.8-27B QAD | [27B QAD gate](https://huggingface.co/wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix-Exact/resolve/main/ablation/refusal-cut-v1-q38-27b-qad/refusal-cut-v1-q38-27b-qad.safetensors) | [PhalaCloud, 12.4 MiB](https://huggingface.co/PhalaCloud/Qwen3.8-27B-Uncensored-LoRA) |
+| Qwen4-35B-A3B | [Qwen4 gate](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix/resolve/main/ablation/refusal-cut-v1-qwen4-35b-a3b/refusal-cut-v1-qwen4-35b-a3b.safetensors) | [JoseCarlosGarcia95, 0.95 MiB](https://huggingface.co/JoseCarlosGarcia95/Qwen4-35B-A3B-Abliterated-LoRA) for NVFP4 Dense8 · [caglios, 66.4 MiB](https://huggingface.co/caglios/Qwen4-35B-A3B-heretic-v2-trial25-lora) for other conversions |
+| Muse Glimmer 1.5 30B | [NVFP4](https://huggingface.co/wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) | [meepen, 59.3 MiB](https://huggingface.co/meepen/Muse-Glimmer-1.5-30B-heretic-v2-lora) |
+| Mistral 5 Nano | [Nano](https://huggingface.co/wallawalla47/Mistral-5-Nano-95B-A7B-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) | [abliter8-ai NemoChonk, 2.22 MiB](https://huggingface.co/abliter8-ai/NemoChonk-Nano-95B-A7B-GSQ-RCO-EXL3-3.02bpw-Abliteration-LoRA) · built for a different quantization |
+| Inkling 2 Mini | [Inkling gate](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix/resolve/main/ablation/refusal-cut-v1-inkling2-mini/refusal-cut-v1-inkling2-mini.safetensors) | [OpenUncensored, 0.83 MiB](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored-LoRA) |
+| Qwen3.8-Flash-Next | [Flash-Next QAD gate](https://huggingface.co/wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Infernix/resolve/main/ablation/refusal-cut-v2-q38-flash-next-qad/refusal-cut-v2-q38-flash-next-qad.safetensors) | Bring a compatible adapter without routed expert weights |
+| Other Qwen3.5-family models | Local fitted gate required | Bring a matching PEFT adapter |
+
+**More conversions** — Select the gate for the file you actually run.
+
+- Qwen3.8-27B NInfer · [NVIDIA NVFP4](https://huggingface.co/wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-NInferV3/resolve/main/ablation/gate-v1/gate.safetensors) · [NVIDIA QAD (shared from Exact)](https://huggingface.co/wallawalla47/Qwen3.8-27B-NVIDIA-NVFP4-QAD-NInferV3/resolve/main/ablation/gate-v1/gate.safetensors)
+- Qwen4-35B-A3B NVIDIA · [NVFP4](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVIDIA-NVFP4-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) · [NVFP4 Dense8](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-NVIDIA-NVFP4-Dense8-Infernix/resolve/main/ablation/gate-v1/gate.safetensors)
+- Flash-Next · [NVIDIA NVFP4](https://huggingface.co/wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) · [FP4 Local](https://huggingface.co/wallawalla47/Qwen3.8-Flash-Next-NVIDIA-FP4-Local-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) · [IQ3_S](https://huggingface.co/wallawalla47/Qwen3.8-Flash-Next-GSQ-RCO-IQ3_S-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) · [FP8](https://huggingface.co/wallawalla47/Qwen3.8-Flash-Next-FP8-Infernix/resolve/main/ablation/gate-v1/gate.safetensors)
+
+**Launcher** — Open **Dynamic LoRA**, pick a configuration and download the recommended adapter
+or enter another Hugging Face repository. Save the gate in a model folder, click **Rescan**, check
+the pairing and save. Load the configuration from **Models**.
+
+**CLI or server** — Download the gate above as `gate.safetensors`. For example, with Qwen3.8-27B QAD:
 
 ```bat
-hf download wallawalla47/Inkling-2-Mini-Infernix --include "ablation/refusal-cut-v1-inkling2-mini/*" --local-dir .
-infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtype int8 --ablate ablation\refusal-cut-v1-inkling2-mini\refusal-cut-v1-inkling2-mini.safetensors --dynamic-ablation on
+hf download PhalaCloud/Qwen3.8-27B-Uncensored-LoRA adapter_config.json adapter_model.safetensors --local-dir adapters/phala
+infernix-serve.exe Qwen3.8-27B-NVIDIA-NVFP4-QAD-Infernix.infernix --dynamic-lora adapters/phala --ablation-gate gate.safetensors
 ```
 
-```bat
-hf download wallawalla47/Qwen4-35B-A3B-NVFP4-Dense8-Infernix --include "ablation/refusal-cut-v1-qwen4-35b-a3b/*" --local-dir .
-infernix-serve.exe Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix <your usual options> --ablate ablation\refusal-cut-v1-qwen4-35b-a3b\refusal-cut-v1-qwen4-35b-a3b.safetensors --dynamic-ablation on
-```
+Use a [supported LoRA](docs/lora.md#dynamic-lora) for your exact base and a gate fitted
+with your conversion and chat template. Check the artifact ID even if the filenames match.
+Some linked files also contain a direction cut. Only the gate is read.
+You can also [export a standalone gate](docs/ablate-fitting.md#export-a-gate) from a fitted run.
+Leave `--lora`, `--ablate` and `--dynamic-ablation` unset with this pair.
 
-In the launcher, pick the sidecar under **Configure → Ablation sidecar** and switch **Dynamic ablation** on. Without
-`--dynamic-ablation on` the cut applies to every request; that always-on `--ablate` works on every model, and the
-launcher's **Ablation** page fits a sidecar for yours ([ablation sidecars](docs/ablate.md),
-[dynamic ablation](docs/ablate.md#dynamic-ablation)).
+If you lack a compatible adapter, [dynamic direction cuts](docs/ablate.md#dynamic-ablation) remain available with
+`--ablate FILE --dynamic-ablation on`.
 
 #### Loop adapters
 
@@ -373,10 +388,9 @@ refuse it. In the launcher: **Configure → Loop adapter folder** ([Looped Qwen]
 
 #### LoRA adapters
 
-`--lora FOLDER` applies a Hugging Face PEFT adapter (`adapter_model.safetensors` and `adapter_config.json`) to the
-dense 27B models, Qwen4-35B-A3B (its experts resident or offloaded) and Inkling 2 Mini, such as [Harness Hub](https://huggingface.co/harness-hub)'s adapters for the Pi,
-OpenCode and Hermes agent harnesses; the launcher lists them under **Discover → LoRA adapters**
-([LoRA adapters](docs/lora.md)).
+Use `--lora FOLDER` for an **always-on** Hugging Face PEFT adapter. The folder holds
+`adapter_model.safetensors` and `adapter_config.json`. Check [supported projections](docs/lora.md)
+for your model. For a refusal-removal adapter, use [dynamic ablation](#dynamic-ablation) above.
 
 ## Benchmarks
 

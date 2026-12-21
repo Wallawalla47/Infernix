@@ -19,6 +19,8 @@ struct AblateSidecarBinding {
     std::filesystem::path path; // the sidecar's .safetensors file
     artifact::AblateSidecar sidecar;
 
+    [[nodiscard]] bool gate_only() const noexcept { return sidecar.gate.has_value() && sidecar.d_host.empty(); }
+
     // The startup log's description, after the path: "one shared direction, attn lane 26 layers (22-47), mlp lane
     // 40 layers (8-47); source=..." (a lane whose passes of a layer differ adds "; per pass on 8-17").
     [[nodiscard]] std::string describe() const;
@@ -36,5 +38,9 @@ struct AblateSidecarBinding {
 [[nodiscard]] AblateSidecarBinding bind_ablate(const std::filesystem::path& path, std::uint32_t layers,
                                                std::uint32_t hidden_size,
                                                std::span<const std::uint32_t> layer_passes = {});
+
+// A gated sidecar or standalone detector, without binding any cut.
+[[nodiscard]] AblateSidecarBinding bind_gate(const std::filesystem::path& path, std::uint32_t layers,
+                                             std::uint32_t hidden_size);
 
 } // namespace infernix::models

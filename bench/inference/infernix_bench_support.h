@@ -58,6 +58,7 @@ struct BenchOptions {
     std::string loop_adapter_path;   // --loop-adapter: EngineOptions::loop_adapter_path
     std::uint32_t loop_passes = 0;   // --loop-passes: EngineOptions::loop_passes (0: the adapter's own)
     std::string ablate_sidecar_path; // --ablate: EngineOptions::ablate_sidecar_path
+    bool dynamic_lora = false;
     bool dynamic_ablation = false;   // --dynamic-ablation on: EngineOptions::dynamic_ablation
     std::string ngram_volume_path;
     infernix::NgramResidency ngram_residency = infernix::NgramResidency::Auto;
@@ -233,6 +234,7 @@ struct BenchEnvironment {
     std::string expert_state = "calibrated";
     std::string lora_path; // --lora, empty without an adapter
     std::string ablate_sidecar_path; // --ablate, empty without a sidecar
+    bool dynamic_lora = false;
     bool dynamic_ablation = false;   // --dynamic-ablation on
     bool prefill_groups   = true;    // --prefill-groups on|off
     std::uint64_t ram_free_bytes = infernix::kDefaultRamFreeBytes;

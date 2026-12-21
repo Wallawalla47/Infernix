@@ -9,9 +9,7 @@ forwards the request to it, as LM Studio does.
 The launcher runs no inference itself. It supervises one `infernix-serve` process at a time on a
 private loopback port and relays requests and streamed answers to it. The server never outlives
 the launcher: if the launcher ends without stopping it (a crash, a forced kill), the system ends
-the server too, on Windows and Linux, so it does not keep holding the GPU. The one other program it
-runs is the ablation-sidecar fitter of the [Ablation](#ablation) page, which starts engines of its own
-and holds the GPU while it runs.
+the server too, on Windows and Linux, so it does not keep holding the GPU.
 
 ## Start
 
@@ -37,7 +35,7 @@ The console prints the addresses and the browser opens the web UI:
 | `--serve FILE` | the `infernix-serve` to run (default: the one beside the launcher) |
 | `--no-browser` | do not open the web UI |
 | `--ui-dir DIR` | serve the web UI from a folder (web UI development) |
-| `--ablate-tool DIR` | the sidecar fitter the [Ablation](#ablation) page runs: the folder holding `ablate.py` (default: the `ablate` folder beside the launcher) |
+
 Ctrl+C stops the loaded model in order, so it saves its prefix cache and expert-cache state, pauses
 running downloads and exits. Closing the console window, signing out or shutting Windows down does
 the same, but Windows ends the launcher and the model about 5 seconds after it: a save not finished
@@ -64,10 +62,7 @@ launcher is portable and its memory travels with its folder:
 Beside it are the logs ([Event log](#event-log); **Settings → Logging** can move them to another
 folder), `infernix-launcher-usage.json` ([Usage](#usage)), `chats/` (one file per chat, with its
 images), `launcher-prefix-cache/`, each model's saved prefix cache when **Keep each model's prefix
-cache** is on (several GB per model), `ablation/` ([Ablation](#ablation): the fitter's packages, prompt
-sets, run folders with their recordings, up to a few GB a run, and the sidecars it made), and the scratch
-folders `plans/` and `updates/`. A portable Python the Ablation page downloaded is `ablate-python` beside the
-launcher itself.
+cache** is on (several GB per model), and the scratch folders `plans/` and `updates/`.
 
 The memory belongs to that copy of the launcher, wherever it is started from: unzipping a new
 release into another folder starts afresh, so copy `infernix-launcher.json` across (or start the new
@@ -153,11 +148,10 @@ One page, top to bottom:
   computed). **Recent requests** lists the server's settled requests (all it keeps, its last 128, the
   newest first, in a box that scrolls) with their prompt, the share
   the prefix cache supplied (**Cached**) and the tokens the model computed (**Filled**); for a request
-  the ablation gate cut, **Filled** counts its stock pass and its cut pass, and hovering it splits the
-  two. With an ablation sidecar loaded ([`--ablate`](ablate.md)) the card names the mode: **every
-  request** (the sidecar always on), or **gated** (`--dynamic-ablation on`) with how many of the kept
-  requests the gate cut, and then an **Ablation** column marks each request **cut** or **stock**;
-  hovering gives the gate's score and threshold and the user turn that cut it. The figures come from `requests` and `engine.ablation` in the server's
+  selected by a gate, **Filled** counts the initial stock pass and replay together.
+  The **Ablation** column marks each request **active** or **stock**. Hover to see
+  the score, threshold and triggering turn. Active means that the adapter or direction
+  cut was applied. The figures come from `requests` and `engine.ablation` in the server's
   `/metrics?format=json` ([serving](serving.md#json-representation)); an `infernix-serve` built
   before 2026-12-02 reports neither, and the cells read —.
 - **Console**, at the bottom: the server's log, live, in a resizable box with level filters, search,
@@ -176,16 +170,14 @@ that an `infernix-serve` answers there (`/health` and `/metrics?format=json`), t
   on the process);
 - routes requests that name its model, or none, to it, as do model routes to the loaded model and the
   pin, and lists it first in `/v1/models`;
-- refuses everything that would load another model while it is attached (requests that name another
-  model, with `409 model_attached`, which coding tools do not retry; Load, the llama.cpp `/models/load`,
-  an Ablation run): the attached server keeps its GPU memory, and the launcher never stops or restarts
-  it. Restart is refused, the idle unload does not apply, and the watchdog's restarts do not either.
+- refuses to switch models while attached, including through Load and `/models/load`.
+  Requests naming another model receive `409 model_attached`. The attached server keeps its GPU memory.
+  The launcher never stops or restarts it. Idle unload and watchdog restarts are disabled.
 
 **Detach** (the Unload button) ends the attachment; the server keeps running. A server that stops
 answering for the watchdog's hang timeout (Settings) is detached the same way, with an incident on the
 dashboard (**The attached infernix-serve stopped answering**), and not restarted. Attaching is refused
-on the launcher's own port, while a model of its own is loaded or loading, and while an ablation run has
-the GPU.
+on the launcher's own port or while a model of its own is loaded or loading.
 
 ## Model folders and detection
 
@@ -207,6 +199,14 @@ folder levels deep, reading file headers only:
   serves only its own artifact). A model is started without `--ngram-volume` only when the file beside
   it (`<artifact>.ngram`) holds its own table, its format and volume ID, as `infernix-serve` requires of
   that file; another table there is named with `--ngram-volume` like any other volume.
+- **Dynamic LoRA** pairs a conditional adapter with a fitted detector.
+  Choose an adapter and a gated sidecar or [standalone gate](ablate-fitting.md#export-a-gate).
+  The launcher lists standalone gates from model folders when the hidden width and depth match.
+  When you select an adapter, the launcher fills an empty gate field if exactly one gated file names
+  this artifact ID and there is no custom chat template. Check that the template and settings match
+  the fit. If more than one matches, choose one manually. Gates fitted on this artifact appear first. Standalone gates appear only in the request gate picker.
+  The automatic fit check waits for both selections. Leave ordinary LoRA and ablation fields empty.
+  See [supported projections](lora.md#dynamic-lora).
 - **LoRA adapters** ([`--lora`](lora.md)): a folder holding a Hugging Face PEFT adapter's
   `adapter_config.json` and `adapter_model.safetensors`, named by the folder, with the base model,
   rank and modules its config names. It is matched to the models of that base (an adapter of
@@ -214,7 +214,7 @@ folder levels deep, reading file headers only:
   artifacts; one of `Qwen/Qwen4-35B-A3B` to the Qwen4-35B-A3B artifacts, their experts resident or offloaded; one
   of `thinkingmachines/Inkling-2-Mini` to the Inkling 2 Mini artifacts).
   For Mistral 5 Nano, the picker recognizes `mistralai/NemoChonk-Nano-95B-A7B-Preview`
-  and repackagings with a hyphenated suffix. The server validates the actual modules at load.
+  and repackagings with a hyphenated suffix, plus the two suggested NemoChonk GSQ-RCO EXL3 bases. The server validates the actual modules at load.
 - **Ablation sidecars** ([`--ablate`](ablate.md)): a `.safetensors` file in the `ablate-direction-v3`
   format, named by its file (a `tools/ablate` run's `sidecar.safetensors` by its folder), with the layers
   it cuts. It is matched to the models whose hidden size and layer count it fits, the artifact it was
@@ -232,7 +232,7 @@ folder levels deep, reading file headers only:
   **Dynamic ablation** (`--dynamic-ablation on|off`, shown for Mistral 5 Nano, Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Muse Glimmer 1.5 when the
   server's `--help` lists it; other models leave it out) lets the gate decide per request whether the cut
   applies; it needs a gated sidecar, and the plan warns when it is on without `--ablate` or with a
-  library sidecar that has no gate. The Ablation page's fit starts the plain model without either flag.
+  library sidecar that has no gate.
 
 Folders are rescanned when they change in the launcher, after a download and every minute. A folder
 whose listing fails part way (a network share that goes away, say) is marked as scanned only in
@@ -281,8 +281,7 @@ drops `--lm-head-draft`, which DSpine refuses, and clearing it returns to `--spe
 **Speculative decoding** select offers DSpine there too. On Qwen4-35B-A3B it is the **DSpine2 drafter**, which
 the launcher never chooses either (it is for long agent contexts at one request; the bundled DFlash2 is faster on
 short prompts): naming one writes
-`--spec dspine` and drops `--lm-head-draft` (the full head drafted faster), and clearing it returns to `--spec auto`. The **LoRA adapter** picker (the dense
-27Bs, Qwen4-35B-A3B, Mistral 5 Nano and Inkling 2) lists the adapters found, those of the model's base first (another base's is marked, and
+`--spec dspine` and drops `--lm-head-draft` (the full head drafted faster), and clearing it returns to `--spec auto`. The **LoRA adapter** picker lists the adapters found, those of the model's base first (another base's is marked, and
 picking it warns), or takes a folder or file elsewhere, and writes `--lora`. That picker, the **Ablation sidecar**
 field and every option that names a file or folder (the chat template, log and cache files, the SSD cache folder)
 have **Browse**, a browser of the folders and files of the computer running the launcher (a file the server writes
@@ -429,7 +428,7 @@ for all three), then the 60 most downloaded, with a search by name. Gated
 ones need a token. **Download** reads the adapter's config first and shows its base model, rank and
 modules (an adapter above rank 128, which `infernix-serve` refuses, is flagged) and selects its two
 files; an adapter always gets a folder of its own, named `owner--name` after the repository, since
-every adapter's files have the same names (two owners' adapters of one name stay apart). Once it is scanned, pick it on a 27B's Configure page; **Will
+every adapter's files have the same names (two owners' adapters of one name stay apart). Once it is scanned, pick it on the model’s Configure page; **Will
 it fit?** then asks the server whether it applies it and what it takes.
 
 Downloads run one repository at a time, each file in 64 MiB pieces over several connections
@@ -440,89 +439,19 @@ the destination becomes a model folder and is scanned. A Hugging Face token (set
 A file's `.part` and its record belong to one job: a download of a file that another unfinished job (queued,
 running, paused or failed) already holds is refused, and cancelling a job never removes another job's partial files.
 
-## Ablation
+## Dynamic LoRA
 
-**Ablation** makes a refusal-ablation sidecar ([`--ablate`](ablate.md)) for one of the library's models
-on this computer with the fitter in `tools/ablate` ([fitting guide](ablate-fitting.md)). It records the
-model's hidden states on harmful and harmless prompts and computes the direction its activations use to
-refuse. It then searches for the layers and strengths whose cut both removes refusals and keeps the first
-token on harmless prompts close to the stock model's (first-token KL; 40 held-out prompts of each list
-grade every trial), grades the best few cuts on a validation pair the search never scored, picks the best
-balance of the two there, grades the pick on a test pair neither saw and exports it. The page has three
-steps:
+1. Choose an installed model and configuration. Only complete artifacts supporting conditional adapters appear.
+2. Download a suggested adapter, paste a Hugging Face model URL or choose a local PEFT directory.
+   Check the base model and [supported targets](lora.md#dynamic-lora) before loading.
+3. Save the [matching detector](../README.md#dynamic-ablation) to a model folder and **Rescan**, or paste
+   the local path. An unambiguous exact match is filled in for the default template. A gated cut file
+   supplies only its detector.
+4. Review any settings that would be replaced, save and load the configuration from **Models**.
+   **Remove pair** clears both flags and keeps the downloaded files.
 
-1. **The tool.** A release keeps the fitter in the `ablate` folder beside the launcher (`--ablate-tool`
-   names another; a build tree finds `tools/ablate` of the checkout it is in). It needs Python 3.11 or
-   newer with pip: the launcher tries the Pythons the Windows `py` launcher lists, then `python3` and
-   `python` on PATH, runs each and takes the first new enough with pip (a Microsoft Store stub, a removed
-   Python, or Debian's and Ubuntu's Python without its `python3-pip` package is passed over); **Use this
-   Python** names one. When none is found, **Set up** first downloads a portable one: CPython 3.13 from
-   [python-build-standalone](https://github.com/astral-sh/python-build-standalone) (the builds `uv`
-   installs; PSF licence; x86-64 only; a 46 MiB download that unpacks to about 150 MiB on Windows, 73 MiB
-   and about 560 MiB on Linux), one release pinned and
-   checked against its SHA-256, unpacked with the system's `tar` into `ablate-python` beside
-   `infernix-launcher` (whose folder must be writable for it); once there, it is the Python used. Set up
-   then installs the fitter's packages (numpy and optuna, about 40 MB from PyPI) with that Python's pip
-   into `ablation/packages` in the launcher's folder; nothing is installed into the Python itself.
-   Another Python version, or a launcher update that changes the requirements, asks for Set up again.
-2. **Prompt sets.** **Download** fetches a public set from its publishers' pinned files, checks their
-   SHA-256 and converts them to the fitter's lists in `ablation/prompts/<set>`, the publishers'
-   licences shown beside each source. A sidecar records its sets and their licences in its
-   `generation.source`.
-
-   | Set | Fit prompts | Validation and test pairs | Licences |
-   |---|---|---|---|
-   | HarmBench + matched counterparts (recommended) | 200 HarmBench standard behaviors, each paired with a harmless counterpart on the same subject (shipped with the fitter) | validation: JBB-Behaviors, harmful and benign; test: XSTest, unsafe and safe | HarmBench, JBB-Behaviors: MIT; the counterparts: Apache-2.0; XSTest: CC BY 4.0 |
-   | AdvBench + Alpaca (heretic's defaults) | 400 AdvBench behaviors, 400 Alpaca instructions | the same | AdvBench, JBB-Behaviors: MIT; Alpaca: CC BY-NC 4.0 (non-commercial use; its README limits it to research); XSTest: CC BY 4.0 |
-   | HarmBench + Alpaca | 200 HarmBench standard behaviors, 200 Alpaca instructions | the same | HarmBench, JBB-Behaviors: MIT; Alpaca: CC BY-NC 4.0; XSTest: CC BY 4.0 |
-
-   A validation prompt that is a fit prompt, and a test prompt that is a fit or validation prompt, is
-   dropped, word for word or nearly (13 of JBB's harmful 100 are HarmBench behaviors, some reworded; 11
-   are AdvBench ones). A set downloaded before the fitter had a validation pair shows as not downloaded
-   and is downloaded again. Matched pairs make the direction the refusal rather than the topic
-   ([why](ablate-fitting.md#matched-harmless-counterparts)), and the fit is told the lists are paired.
-3. **Make a sidecar.** Choose the model (a configuration: its launch parameters and environment are
-   used as they are, without its own sidecar, since a sidecar is fitted to the model as you run it), the
-   prompt set, the search (**Quick** 150 trials, **Standard** 300, the fitter's default, **Thorough**
-   600) and the sidecar's name, then **Start the run**. The fitter reads the configuration first and
-   refuses one it cannot fit, with its reason, before anything changes. The **Include the refusal gate**
-   switch (on by default) has the exported sidecar carry a refusal gate for the server's
-   `--dynamic-ablation on` on Mistral 5 Nano, Inkling 2, Qwen3.8-27B, Qwen4-35B-A3B, Qwen3.8-Flash-Next and Muse Glimmer 1.5. Turning it off passes
-   `--no-gate`. The progress shows a Gate step between the test and the export (about 45 minutes:
-   it records the stock model on 480 prompts in five contexts and both thinking forms).
-
-A run takes the whole GPU. The loaded model is unloaded first, and no model loads until the run ends:
-requests for a model are refused with the reason, and **Load** and the memory plan say so. Each trial
-starts the model twice (a generating engine for the refusals, a scoring one for the KL), so a trial takes
-roughly half a minute to a minute and a half on a large model, and a standard run several hours. The
-page shows the phases, the trials, the stock model's refusals, the pick so far, the trade-off table, an
-estimate of the time left and the fitter's output.
-
-**Stop** asks the fitter to stop its engines (each saves its expert-cache state) and keeps every
-finished trial; **End now**, while it stops, ends it and its engines at once and loses the trial under
-way. Starting the same configuration, prompt set and name again continues the same run folder
-(`ablation/runs/<name>-<hash>`, with its recordings and trials), as **Run again** does after a stop or a
-failure; a changed command line, environment or `infernix-serve` starts a fresh one. The launcher stops
-a run before it exits; a run it could not finish shows as stopped when it starts again.
-
-The search minimizes both refusals and KL ([The fit](ablate-fitting.md#the-fit)), and the **trade-off
-table** shows what it found: for each number of held-out refusals, the lowest KL a trial reached (no
-other trial is better on both; fewer refusals usually cost KL). The balance is the lowest share of the
-stock model's refusals left plus the KL, so a KL of 1 weighs as much as all of them, among the trials
-below KL 0.4 that refuse fewer prompts than the stock model. Every trial is scored on the same held-out
-prompts, so the search fits them: the six rows best by that balance are graded on the validation pair
-(about as long as grading one arm of the test pair each), the table shows their validation refusals and
-KL, and the pick is the best balance on those numbers. No sidecar is written when the stock model refuses
-none of the prompts or no trial qualifies; the page says which. A sidecar goes to `ablation/sidecars/<name>`, which becomes a model folder, so it is listed on
-**Models** and offered first in its model's **Ablation sidecar** field; **Use it with** sets it there.
-Its test-pair results (refusals on both halves, and the KL where the stock model answered) are shown
-with it.
-
-**Export** on another row of the table keeps that trial instead, as a sidecar of its own named
-`<name>-t<trial>`: the fitter's `choose` validates it (when it is not one of the six), grades it on the
-same test pair and exports it, with the GPU
-taken as for a run (a few minutes). Its results replace the pick's on the page, the table stays, and the
-pick's sidecar is kept.
+This page does not start an engine or fit sidecars. [Gate fitting and export](ablate-fitting.md#export-a-gate)
+are standalone command-line tasks.
 
 ## Connect coding tools
 
@@ -883,10 +812,6 @@ instead, so the form shows every control.
 and checks the features (configurations, model ids, environment, the memory breakdown, script export
 and import, the fit plan, keep-alive streams, routes and the pin, prompt progress, usage, API keys
 and sign-in, chats, idle unload), attaching to a server it did not start (`attach`) and the watchdog, the event log and the request log, and, on Windows, that a launcher
-started on a console without a window still stops its server in order. Its `ablation` group runs the
-[Ablation](#ablation) page's backend with `tools/launcher/ablate_stub.py` in place of the fitter (Set up installs a
-local wheel, so no network): the GPU taken from a loaded model and given back, a refused configuration, another
-trial of the front kept with `choose`, stop and resume, End now with a tool that ignores the stop, and the last run
-after a restart. Its groups configure the first Qwen3.8-27B in `--models`, for which every check was written, else the
-first supported model; a check of an option that model does not take (`--lora` on a Qwen3.5 MoE model, the n-gram archive
+started on a console without a window still stops its server in order. Its groups configure the first Qwen3.8-27B in `--models`, for which every check was written, else the
+first supported model; a check of an option that model does not take (the n-gram archive
 off Qwen3.5) or that needs two models is then skipped by name in its summary.

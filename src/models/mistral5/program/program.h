@@ -47,13 +47,14 @@ struct ExpertTierPlan {
 // automatic length) the drafter's, a graph of its own a stage. Its
 // other rounds draft one token at most.
 inline int decode_graph_count(int lanes, int drafts, int copies, int context, int paths = 0, int tree_drafts = 0,
-                              int stages = 0) {
+                              int stages = 0, bool dynamic_lora = false) {
     if (stages) {
         copies = std::max(copies, drafts);
         drafts = std::min(drafts, 1);
     }
-    return (lanes * std::min(drafts + 1, context - 1) + std::min(copies, context - 2) + stages +
-            std::max(0, paths - 1) * std::min(tree_drafts, context - 2)) * (context > 2048 ? 2 : 1);
+    const int targets = lanes * std::min(drafts + 1, context - 1) + std::min(copies, context - 2) +
+                        std::max(0, paths - 1) * std::min(tree_drafts, context - 2);
+    return (targets * (dynamic_lora ? 2 : 1) + stages) * (context > 2048 ? 2 : 1);
 }
 
 // A chain of automatic length drafts two tokens, and the rest only
@@ -322,9 +323,9 @@ private:
     void forward_body(const SparseMqaCall& sparse, std::span<GdpState> recurrent,
                       bool decode, bool head, int landing_slots, Tensor embedded = {}, DeviceSpan borrowed = {},
                       bool probe = false, bool prompt_math = false, bool copied = false,
-                      std::span<const TrunkCall::Segment> segments = {}, bool tree = false);
+                      std::span<const TrunkCall::Segment> segments = {}, bool tree = false, bool selected = false, bool stock_decode = false);
     Tensor image_input(SequenceHandle s, const Tensor& ids);
-    DecodeGraphExecutable& graph(int batch, int width, int bound, bool copied = false, bool tree = false);
+    DecodeGraphExecutable& graph(int batch, int width, int bound, bool copied = false, bool tree = false, bool stock = false);
     // `row` and `column` place a grouped prompt's maps beside the others'.
     // `beside`: up to five uploads of the caller's, taken in the same launch.
     SparseMqaCall page_call(std::span<const SequenceHandle> rows, int shift, int width, bool verify = false,
@@ -474,7 +475,7 @@ private:
     [[nodiscard]] std::size_t ahead_bytes(int columns, std::size_t room) const;
     void copy_ahead(DeviceSpan ring);
     std::uint64_t graph_allowance_ = 0, graph_bytes_ = 0;
-    std::vector<DecodeGraphExecutable> graphs_, proposals_, histories_;
+    std::vector<DecodeGraphExecutable> graphs_, stock_graphs_, proposals_, histories_;
     std::array<float, kMaxDrafts> odds_{}; // the last proposal's confidence
     int support_ = 0; // the round's columns drawn from a screened support
     void read_results(std::span<const PinnedResult> results);

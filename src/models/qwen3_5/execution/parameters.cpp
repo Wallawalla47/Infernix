@@ -501,7 +501,7 @@ Parameters::Parameters(const Model& source) : model(source), expert_scales(offlo
     // shallower than the visits), before the copies below take them.
     planned_lora_bytes = prepare_lora(model, text, lora_factors);
     // --ablate: the sidecar's direction and each layer's cuts (a plan-only model allocates nothing and counts them).
-    if (const models::AblateSidecarBinding* binding = model.ablate()) {
+    if (const auto* binding = model.ablate(); binding && !model.options().dynamic_lora) {
         const auto& config = model.config().text;
         if (model.weights_resident() && config.loop && config.loop->looping()) {
             // A loop's visits: the sidecar names the stored layers, each visit takes its layer's alpha for its pass.

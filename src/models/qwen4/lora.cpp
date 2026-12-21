@@ -37,10 +37,6 @@ constexpr const char* kAdapted =
 
 LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text) {
     auto adapter = std::make_shared<const artifact::PeftLoraAdapter>(path);
-    if (text.architecture_name != "Qwen4MoeForCausalLM") {
-        refuse(*adapter, "Infernix applies LoRA adapters to Qwen4-35B-A3B in the Qwen4 family, not to " +
-                             text.architecture_name + " (Qwen3.8-Flash-Next)");
-    }
     if (text.loops()) { throw std::logic_error("Qwen4 LoRA: bind the adapter to the stored layers, before the loop"); }
     LoraBinding binding;
     binding.lossless = text.lossless;

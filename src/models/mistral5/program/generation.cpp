@@ -194,7 +194,7 @@ Tensor Program::image_input(SequenceHandle s, const Tensor& ids) {
 void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recurrent,
                            bool decode, bool head, int landing_slots, Tensor embedded, DeviceSpan borrowed, bool probe,
                            bool prompt_math, bool copied, std::span<const TrunkCall::Segment> segments,
-                           bool tree) {
+                           bool tree, bool selected, bool stock_decode) {
     const auto stream = device_.stream;
     const auto selectors = sparse.batch.table_rows;
     const int batch = sparse.batch.batch, width = sparse.batch.width;
@@ -240,7 +240,12 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
     call.segments = segments;
     call.embedded = embedded;
     if (plan_.dynamic_ablation) {
-        call.cut_switch = static_cast<const std::uint8_t*>(plan_.cut_switch.bind(backing_).data);
+        if (model_.dynamic_lora && (stock_decode || !decode)) {
+            // No grouped prefill under a gate. Replays carry the same decision as the original request.
+            call.stock = stock_decode || !selected;
+        } else {
+            call.cut_switch = static_cast<const std::uint8_t*>(plan_.cut_switch.bind(backing_).data);
+        }
         if (probe) {
             call.readout = plan_.readout.bind(backing_);
             call.readout_column = width - 1;
@@ -475,8 +480,11 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     }
     if (cache_) { cache_->before_round(stream, !model_.lossless && decode); }
     if (ring.data) { copy_ahead(ring); }
+    const bool stock = decode && model_.dynamic_lora && std::ranges::none_of(rows, [&](auto s) {
+        return lane(s).gate.cut();
+    });
     if (decode && !graphs_.empty()) {
-        graph(batch, width, sparse.batch.context_bound, copied, paths != nullptr).launch(stream);
+        graph(batch, width, sparse.batch.context_bound, copied, paths != nullptr, stock).launch(stream);
     } else {
         try {
             const auto& l = lane(rows.front());
@@ -485,7 +493,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
             // them stays on it (advance_replay splits its calls there).
             const bool prompt_math = !decode && l.processed < l.prompt;
             forward_body(sparse, recurrent, decode, head, cache_ ? static_cast<int>(cache_->reserved_per_layer()) : 0,
-                         embedded, staged, probe, prompt_math, copied, {}, paths != nullptr);
+                         embedded, staged, probe, prompt_math, copied, {}, paths != nullptr, l.gate.cut(), stock);
         } catch (...) {
             ahead.end();
             if (hold.get().valid()) {

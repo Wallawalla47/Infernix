@@ -4,6 +4,7 @@
 #include "product/logits_options.h"
 #include "product/weights_options.h"
 #include "product/loop_options.h"
+#include "product/dynamic_lora_options.h"
 #include "product/speculative_options.h"
 
 #include <algorithm>
@@ -94,6 +95,8 @@ constexpr std::array kCliOptions{
     CliOption{"--messages"},
     CliOption{"--chat-template"},
     CliOption{"--lora"},
+    CliOption{"--dynamic-lora"},
+    CliOption{"--ablation-gate"},
     CliOption{"--loop-adapter"},
     CliOption{"--loop-passes"},
     CliOption{"--loop-cd-omega"},
@@ -472,6 +475,8 @@ std::string usage_text(const char* argv0) {
            "  --loop-prompt-split      prompt chunks run the core once and give the later\n"
            "                           passes that state; decode runs every pass. Faster\n"
            "                           prompts, changes the output; Qwen4-35B-A3B only\n"
+           "  --dynamic-lora PATH        conditional PEFT adapter (docs/lora.md)\n"
+           "  --ablation-gate FILE       fitted gate or gated sidecar for --dynamic-lora (docs/lora.md)\n"
            "  --lora PATH              apply a LoRA adapter at runtime: a Hugging Face PEFT\n"
            "                           adapter directory (or its adapter_model.safetensors,\n"
            "                           adapter_config.json beside it); Qwen3.5 dense models\n"
@@ -560,6 +565,7 @@ std::string usage_text(const char* argv0) {
 
 Options parse_options(int argc, char** argv, product::ArtifactArchitectureReader reader) {
     Options options;
+    infernix::product::DynamicLoraOptions conditional;
     if (argc >= 2 && (std::string_view(argv[1]) == "--help" || std::string_view(argv[1]) == "-h")) {
         options.help_requested = true;
         return options;
@@ -590,6 +596,10 @@ Options parse_options(int argc, char** argv, product::ArtifactArchitectureReader
             if (options.prompt.empty()) { throw std::invalid_argument("--prompt is empty"); }
         } else if (arg == "--chat-template") {
             options.chat_template_path = value(arg);
+        } else if (arg == "--dynamic-lora" || arg == "--ablation-gate") {
+            auto& path = arg == "--dynamic-lora" ? conditional.adapter : conditional.gate;
+            path = value(arg);
+            if (path.empty()) { throw std::invalid_argument(std::string(arg) + " must not be empty"); }
         } else if (arg == "--lora") {
             options.lora_path = value(arg);
         } else if (arg == "--loop-adapter") {
@@ -607,6 +617,7 @@ Options parse_options(int argc, char** argv, product::ArtifactArchitectureReader
         } else if (arg == "--dynamic-ablation") {
             const std::string mode = value(arg);
             if (mode != "on" && mode != "off") { throw std::invalid_argument("--dynamic-ablation must be on or off"); }
+            conditional.explicit_cut_mode = true;
             options.dynamic_ablation = mode == "on";
         } else if (arg == "--ngram-volume") {
             options.ngram_volume_path = value(arg);
@@ -889,6 +900,7 @@ Options parse_options(int argc, char** argv, product::ArtifactArchitectureReader
     // --thinking-budget beside --no-thinking is refused once the prompt shows the model cannot think there (main):
     // Inkling 2's lowest effort may still think, and its budget caps that turn.
     if (options.greedy) { options.sampling.temperature = 0.0F; }
+    conditional.resolve(options);
     return options;
 }
 

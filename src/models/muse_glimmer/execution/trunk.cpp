@@ -147,6 +147,8 @@ TextTrunk::TextTrunk(const TextBindings& binding, const artifact::MaterializedAr
     }
     if (lora != nullptr && route.lossless) { lossless_lora_.emplace(*lora); }
     if (lora != nullptr && !route.lossless) { lora_.emplace(*lora); }
+    dynamic_lora_ = ablate && ablate->gate_only();
+    if (dynamic_lora_ && !lora) { throw std::logic_error("Muse Glimmer: a standalone gate needs its LoRA"); }
     ablate_ = prepare_ablate(ablate, kTargetLayers, kTargetHiddenSize);
 }
 
@@ -197,9 +199,15 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
     const float eps    = static_cast<float>(config_.rms_norm_eps);
     WorkspaceArena scratch(DeviceSpan{p + s.linear, s.bytes - s.linear});
     const Policy dense = call.terms ? Policy::AllowA4Residual : Policy::A16ColumnInvariant; // as fast as A16Only at every width
+    const bool apply_lora = lora_ && (!dynamic_lora_ || call.selection != TrunkCall::Selection::Stock);
+    ops::LoraLaneMask lanes{};
+    if (dynamic_lora_ && call.selection == TrunkCall::Selection::ByLane) {
+        if (!call.cut_lanes || brief) { throw std::logic_error("Muse: conditional LoRA needs complete lane rows"); }
+        lanes = {call.cut_lanes, w.lanes(), static_cast<std::int32_t>(call.width)};
+    }
     // --lora: the adapter's terms of the projection just run.
     const auto adapt = [&](std::uint32_t layer, LoraSite site, const Tensor& from, Tensor& to) {
-        if (lora_) { lora_->add(layer, site, from, to, stream); }
+        if (apply_lora) { lora_->add(layer, site, from, to, stream, lanes); }
     };
     // --ablate: what the sidecar takes out of a layer's normed branch before it joins x.
     using Lane         = AblateParameters::Lane;
@@ -304,7 +312,7 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
         ops::linear(context, layer.output, branch, dense, scratch, stream);
         adapt(i, LoraSite::AttentionOutput, context, branch);
         residual(layer.post_attention_norm, layer.mlp_norm, cut_of(i, Lane::Attn));
-        if (!split_mlp(live, lora_.has_value())) {
+        if (!split_mlp(live, apply_lora)) {
             ops::rounded_mlp_fused_nvfp4(normed, layer.gate_up, layer.down, branch, scratch, stream);
         } else {
             ops::linear(normed, layer.gate_up, gate_up, Policy::AllowA4, scratch, stream);

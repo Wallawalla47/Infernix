@@ -27,7 +27,7 @@ std::vector<std::array<float, 2>> ablate_visit_alphas(const artifact::AblateSide
 
 std::optional<AblateParameters> prepare_ablate(const AblateSidecarBinding* binding, std::uint32_t layers,
                                                std::uint32_t hidden_size, const std::span<const AblateVisit> visits) {
-    if (binding == nullptr) { return std::nullopt; }
+    if (!binding || binding->gate_only()) { return std::nullopt; }
     const artifact::AblateSidecar& sidecar = binding->sidecar;
     if (sidecar.n_layers != layers || sidecar.hidden_size != hidden_size ||
         sidecar.d_host.size() != static_cast<std::size_t>(sidecar.rows()) * sidecar.hidden_size) {

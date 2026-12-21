@@ -47,7 +47,7 @@ std::size_t TrunkPlan::device_bytes() const {
 
 TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions options) {
     const auto& [lossless, reference, a8, a4_prompt, vision, stream_experts, draft, indexed, screen,
-                 target_screen, lora_path, ablate_path] = options;
+                 target_screen, lora_path, ablate_path, dynamic_lora] = options;
     if (a4_prompt && (lossless || a8)) { throw std::invalid_argument("invalid Mistral 5 A4 combination"); }
     if (a8 && lossless) { throw std::invalid_argument("native A8 and lossless execution are exclusive"); }
     if (set == WeightSet::Automatic) { throw std::invalid_argument("Mistral 5 weight set must be resolved"); }
@@ -112,7 +112,10 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions
         plan.vision = bind_vision(binder, cfg, *vision != VisionOffload::Off);
     }
     plan.lora = bind_lora(cfg, plan.layers, lora_path, lossless);
-    if (!ablate_path.empty()) {
+    if (dynamic_lora) {
+        if (!plan.lora.adapter || lossless) { throw std::invalid_argument("Nano conditional LoRA requires native execution and an adapter"); }
+        plan.ablate = bind_gate(ablate_path, static_cast<std::uint32_t>(cfg.blocks.size()), cfg.hidden);
+    } else if (!ablate_path.empty()) {
         if (lossless) { throw std::invalid_argument("Mistral 5 ablation requires native execution"); }
         plan.ablate = bind_ablate(ablate_path, static_cast<std::uint32_t>(cfg.blocks.size()), cfg.hidden);
         for (const auto& block : cfg.blocks) {
@@ -235,6 +238,7 @@ TextTrunk load_trunk(const artifact::Reader& reader, TrunkPlan&& plan, DeviceCon
     std::vector<artifact::ObjectHandle> banks;
     std::vector<std::uint64_t> strides;
     trunk.lora = prepare_lora(plan.lora, plan.layers.size(), device != nullptr);
+    trunk.dynamic_lora = plan.ablate && plan.ablate->gate_only();
     if (device && plan.ablate) {
         trunk.ablate = prepare_ablate(&*plan.ablate, static_cast<std::uint32_t>(plan.layers.size()), trunk.config.hidden);
         trunk.gate = std::move(plan.ablate->sidecar.gate);

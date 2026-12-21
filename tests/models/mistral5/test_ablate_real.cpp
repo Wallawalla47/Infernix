@@ -95,6 +95,59 @@ void run(const char* path, bool full) {
         control[0] = rows(stock.generate(std::move(low), observe()));
         control[1] = rows(stock.generate(stock.prepare(user(false)), observe()));
     }
+    if (full) {
+        // Exercise both mixers, the dense and shared FFNs and the latent projection on the expert stream.
+        sw::TempDir adapter("nano_conditional");
+        std::vector<sw::TensorSpec> tensors;
+        int seed = 37;
+        const auto writer = [&](const std::string& path, std::uint64_t k, std::uint64_t out = 3072) {
+            const auto prefix = "base_model.model.layers." + path;
+            auto a = sw::pattern(4 * k, seed++);
+            auto b = sw::pattern(4 * out, seed++);
+            for (auto& x : a) { x *= 0.01F; }
+            for (auto& x : b) { x *= 0.01F; }
+            tensors.push_back({prefix + ".lora_A.weight", "F32", {4, k}, std::move(a)});
+            tensors.push_back({prefix + ".lora_B.weight", "F32", {out, 4}, std::move(b)});
+        };
+        writer("0.attention.wq", 3072);
+        writer("0.attention.w_decay", 3072, 24);
+        writer("1.ffn.ffn.w1", 3072, 12288);
+        writer("5.attention.wk", 3072, 256);
+        writer("5.attention.indexer.wq_b", 3072, 512);
+        writer("5.shared_experts.w1", 3072, 4096);
+        writer("5.routed_expert_down_proj", 3072, 768);
+        writer("0.attention.wo", 1536);
+        writer("1.ffn.ffn.w2", 12288);
+        writer("5.attention.wo", 4096);
+        writer("5.shared_experts.w2", 4096);
+        writer("5.routed_expert_up_proj", 768);
+        sw::write(adapter.path / "adapter_model.safetensors", tensors);
+        sw::write_json(adapter.path / "adapter_config.json",
+                       {{"peft_type", "LORA"}, {"r", 4}, {"lora_alpha", 4}, {"bias", "none"}});
+        auto conditional = o;
+        conditional.lora_path = adapter.path;
+        if (const char* path = std::getenv("INFERNIX_DYNAMIC_LORA"); path && *path) { conditional.lora_path = path; }
+        History adapted;
+        {
+            Engine fixed(conditional);
+            adapted = rows(fixed.generate(fixed.prepare(user(true)), observe()));
+            check(adapted != control[0], "Nano adapter did not change logits");
+        }
+        conditional.dynamic_lora = conditional.dynamic_ablation = true;
+        conditional.ablate_sidecar_path = file;
+        {
+            Engine mixed(conditional);
+            auto a = mixed.submit(mixed.prepare(user(true)), observe());
+            auto b = mixed.submit(mixed.prepare(user(false)), observe());
+            const auto low = a.wait(), high = b.wait();
+            check(low.ablation_gate && low.ablation_gate->cut && low.ablation_gate->cut_prefill_tokens &&
+                  high.ablation_gate && !high.ablation_gate->cut, "Nano conditional LoRA selection");
+            check(rows(low) == adapted, "Nano selected LoRA differs from the independent adapter");
+            check(rows(high) == control[1], "Nano stock lane changed under a conditional LoRA");
+            check(rows(mixed.generate(mixed.prepare_tokens(tokens), observe())) == control[0], "Nano lane reuse");
+            std::puts("PASS Nano conditional PEFT: selected, stock and raw logits");
+        }
+    }
     o.ablate_sidecar_path = bad;
     bool refused = false;
     try { (void)Engine::plan(o); }

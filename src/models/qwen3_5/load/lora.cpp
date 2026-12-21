@@ -126,8 +126,7 @@ LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text)
         } else {
             if (dense == nullptr) {
                 refuse(*adapter, "it adapts MLP module '" + m.module +
-                                     "', but this model's MLPs are mixtures of experts. Infernix applies LoRA adapters "
-                                     "to the dense models (the 27B) and Inkling 2 only");
+                                     "', but this model's MLPs are mixtures of experts. This family supports only attention and linear-attention adapters on MoE models");
             }
             if (leaf == "gate_proj") {
                 expect(text.hidden_size, dense->intermediate_size);

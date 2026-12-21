@@ -7,18 +7,19 @@
 
 namespace infernix::models::mistral5 {
 
-DecodeGraphExecutable& Program::graph(int batch, int width, int bound, bool copied, bool tree) {
+DecodeGraphExecutable& Program::graph(int batch, int width, int bound, bool copied, bool tree, bool stock) {
+    auto& family = stock ? stock_graphs_ : graphs_;
     const int variants = plan_.context > 2048 ? 2 : 1;
     if (tree) {
         const int chains = decode_graph_count(plan_.lanes, plan_.chain_drafts(), plan_.ready_drafts(), plan_.context);
         const int widths = std::min(plan_.tree_drafts(), plan_.context - 2);
-        return graphs_.at(chains + ((batch - 2) * widths + width - 2) * variants + (bound > 2048));
+        return family.at(chains + ((batch - 2) * widths + width - 2) * variants + (bound > 2048));
     }
     if (copied) {
         const int chains = decode_graph_count(plan_.lanes, plan_.chain_drafts(), 0, plan_.context);
-        return graphs_.at(chains + (width - 2) * variants + (bound > 2048));
+        return family.at(chains + (width - 2) * variants + (bound > 2048));
     }
-    return graphs_.at(((width - 1) * plan_.lanes + batch - 1) * variants + (bound > 2048));
+    return family.at(((width - 1) * plan_.lanes + batch - 1) * variants + (bound > 2048));
 }
 
 void Program::start_graphs(VramBudgetSource& vram, std::uint64_t allowance) {
@@ -26,11 +27,12 @@ void Program::start_graphs(VramBudgetSource& vram, std::uint64_t allowance) {
     const auto stream = device_.stream;
     graphs_.resize(decode_graph_count(plan_.lanes, plan_.chain_drafts(), plan_.ready_drafts(), plan_.context,
                                       plan_.paths, plan_.tree_drafts()));
+    if (model_.dynamic_lora) { stock_graphs_.resize(graphs_.size()); }
     graph_allowance_ = allowance;
     device_.synchronize();
     const auto before = vram.query();
     const auto table = plan_.pages.bind(backing_);
-    auto capture = [&](int batch, int width, int bound, bool copied = false, bool tree = false, int stage = -1) {
+    auto capture_variant = [&](int batch, int width, int bound, bool copied, bool tree, int stage, bool stock) {
         const bool proposal = stage >= 0;
         const auto columns = batch * width;
         const auto slots = plan_.append.bind(backing_).slice(0, 0, columns);
@@ -53,9 +55,9 @@ void Program::start_graphs(VramBudgetSource& vram, std::uint64_t allowance) {
             // can read all 16 entries even when the pool is full.
             forward_body(sparse, state_.recurrent, true, true,
                          cache_ ? runtime::expert_offload::ExpertResidency::kLandingSlots : 0, {}, {}, false, false,
-                         copied, {}, tree);
+                         copied, {}, tree, false, stock);
         });
-        auto& exec = proposal ? proposals_.emplace_back() : graph(batch, width, bound, copied, tree);
+        auto& exec = proposal ? proposals_.emplace_back() : graph(batch, width, bound, copied, tree, stock);
         exec.instantiate(definition);
         exec.upload(stream);
         if (trace_ && !proposal) {
@@ -64,6 +66,10 @@ void Program::start_graphs(VramBudgetSource& vram, std::uint64_t allowance) {
             trace_->graph(width == 1 ? Family::Decode : Family::Verify, batch, width, free_before,
                           vram.query().device_free);
         }
+    };
+    auto capture = [&](int batch, int width, int bound, bool copied = false, bool tree = false, int stage = -1) {
+        capture_variant(batch, width, bound, copied, tree, stage, false);
+        if (model_.dynamic_lora && stage < 0) { capture_variant(batch, width, bound, copied, tree, stage, true); }
     };
     for (int w = 1; w <= plan_.chain_drafts() + 1 && w < plan_.context; ++w) {
         for (int b = 1; b <= plan_.lanes; ++b) {

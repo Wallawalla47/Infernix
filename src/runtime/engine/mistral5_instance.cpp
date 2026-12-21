@@ -135,6 +135,9 @@ void check_outputs(const EngineOptions& o, const artifact::Reader& reader, const
 
 EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool indexed) {
     validate_common_engine_options(o, /*mistral5=*/true);
+    if (o.dynamic_lora && (!o.dynamic_ablation || o.lora_path.empty() || o.ablate_sidecar_path.empty())) {
+        throw std::invalid_argument("--dynamic-lora requires a PEFT adapter and --ablation-gate");
+    }
     const bool scoring = o.purpose == EnginePurpose::CausalScoring;
     if (o.max_context_auto) { throw std::invalid_argument(scoring ? kMaxContextAutoScoring : kMaxContextAutoOffloaded); }
     if (o.max_context < 2 || o.max_context > 1048576 || o.rope_yarn_factor != 1.0F) {
@@ -429,7 +432,8 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
             .screen = o.head_screens && !o.speculative.draft_min_p,
             .target_screen = candidate(o, FastPath::ScreenedLmHead),
             .lora_path = streamed ? std::filesystem::path{} : o.lora_path,
-            .ablate_path = streamed ? std::filesystem::path{} : o.ablate_sidecar_path});
+            .ablate_path = streamed ? std::filesystem::path{} : o.ablate_sidecar_path,
+            .dynamic_lora = !streamed && o.dynamic_lora});
         p.direct.host_reserve_bytes = o.ram_free_bytes;
         p.bf16_logits = o.logits_dtype == LogitsDtype::BF16;
         if (streamed) { p.expert_stripe = o.expert_stripe_path; }
@@ -466,6 +470,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         models::LoadOptions load;
         load.lm_head_screen = plan.target_screen.has_value();
         load.ablate = o.ablate_sidecar_path;
+        load.dynamic_lora = o.dynamic_lora;
         load.vision = o.enable_vision;
         load.vision_offload = o.enable_vision && o.vision_offload != VisionOffload::Off;
         if (plan.draft) {
@@ -537,7 +542,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         static_cast<int>(std::max(o.speculative.ngram_tree_nodes ? o.speculative.ngram_draft_tokens : 0U,
                                   o.speculative.draft_tree_nodes[0] ? o.speculative.draft_tokens : 0U)),
         o.speculative.draft_tokens_auto && plan.draft
-            ? m::proposal_stages(static_cast<int>(o.speculative.draft_tokens)) : 0)) : 0U;
+            ? m::proposal_stages(static_cast<int>(o.speculative.draft_tokens)) : 0, o.dynamic_lora)) : 0U;
     const auto graph_allowance = graphs * expert_offload::kGraphExecutableBytes;
     const auto fixed_room = after > headroom ? after - headroom : 0;
     const auto budget = fixed_room > graph_allowance ? fixed_room - graph_allowance : 0;

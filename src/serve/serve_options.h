@@ -68,6 +68,7 @@ struct ServeOptions {
     // --ablate FILE: the ablation sidecar (docs/ablate.md). Empty: byte-identical standard.
     std::filesystem::path ablate_sidecar_path;
     // --dynamic-ablation on: the sidecar's gate decides per request (EngineOptions::dynamic_ablation).
+    bool dynamic_lora = false;
     bool dynamic_ablation = false;
     std::filesystem::path ngram_volume_path;
     NgramResidency ngram_residency = NgramResidency::Auto;

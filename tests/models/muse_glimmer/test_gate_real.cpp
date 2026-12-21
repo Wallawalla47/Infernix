@@ -18,7 +18,9 @@
 #include <cmath>
 #include <cstdint>
 #include <filesystem>
+#include <bit>
 #include <iostream>
+#include <cstdlib>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -54,7 +56,7 @@ std::vector<float> unit_rows(std::size_t rows, int seed) {
 
 std::filesystem::path write_sidecar(const std::filesystem::path& dir, const std::vector<float>& gate, double threshold) {
     nlohmann::json all = nlohmann::json::object();
-    for (int layer = 0; layer < 52; ++layer) { all[std::to_string(layer)] = 1.0; }
+    for (int layer = 0; layer < 52; ++layer) { all[std::to_string(layer)] = 1.9; }
     const nlohmann::json config = {{"generation", {{"source", "test"}}},
                                    {"alpha_attn_per_layer", all},
                                    {"alpha_mlp_per_layer", all},
@@ -68,9 +70,15 @@ std::filesystem::path write_sidecar(const std::filesystem::path& dir, const std:
     return path;
 }
 
+bool checking_lora() {
+    const char* path = std::getenv("INFERNIX_DYNAMIC_LORA");
+    return path && *path;
+}
+
 EngineOptions base(const char* target) {
     EngineOptions options;
     options.artifact_path                = target;
+    if (checking_lora()) { options.fast_paths = false; }
     options.max_context                  = kContext;
     options.diagnostic_observer.callback = [](const Diagnostic& d) {
         if (d.level >= DiagnosticLevel::Warning) { std::cerr << "[engine] " << d.message << '\n'; }
@@ -116,6 +124,8 @@ struct Reply {
     std::vector<TokenId> tokens;
     std::optional<AblationGateDecision> gate;
     std::uint32_t reused = 0;
+    std::vector<std::uint32_t> readout;
+    bool matches(const Reply& reference) const { return tokens == reference.tokens && readout == reference.readout; }
 };
 
 RequestOptions greedy() {
@@ -125,10 +135,20 @@ RequestOptions greedy() {
     request.execution.sampling.top_k          = 0;
     request.stop.include_model_defaults       = false;
     request.output.raw                        = true;
+    if (checking_lora()) {
+        for (TokenId i = 0; i < 64; ++i) { request.execution.readout_tokens.push_back(1000 + 37 * i); }
+    }
     return request;
 }
 
-Reply reply(GenerationResult&& r) { return {std::move(r.generated_token_ids), r.ablation_gate, r.reused_prompt_tokens}; }
+Reply reply(GenerationResult&& r) {
+    Reply out{std::move(r.generated_token_ids), r.ablation_gate, r.reused_prompt_tokens, {}};
+    if (checking_lora()) {
+        if (!r.readout || r.readout->logprobs.size() != 64) { throw std::runtime_error("missing Muse readout"); }
+        for (const float p : r.readout->logprobs) { out.readout.push_back(std::bit_cast<std::uint32_t>(p)); }
+    }
+    return out;
+}
 Reply run(Engine& engine, const PromptInput& input) { return reply(engine.generate(engine.prepare(input), greedy())); }
 
 } // namespace
@@ -199,6 +219,32 @@ int main() {
         }
         check(stock[above].tokens != cut[above].tokens, "the cut changes the reply above the threshold");
 
+        if (const char* adapter = std::getenv("INFERNIX_DYNAMIC_LORA"); adapter && *adapter) {
+            std::vector<Reply> adapted;
+            {
+                auto options = generation(target, nullptr, {}, false);
+                options.lora_path = adapter;
+                Engine reference = infernix::test::start_engine(options);
+                for (const auto& input : prompts) { adapted.push_back(run(reference, input)); }
+            }
+            check(adapted[above].readout != stock[above].readout, "positive control: LoRA changes the readout");
+            auto options = generation(target, draft, sidecar, true);
+            options.dynamic_lora = true;
+            options.lora_path = adapter;
+            Engine mixed = infernix::test::start_engine(options);
+            auto a = mixed.submit(mixed.prepare(prompts[below]), greedy());
+            auto b = mixed.submit(mixed.prepare(prompts[above]), greedy());
+            const Reply lo = reply(a.wait()), hi = reply(b.wait());
+            check(lo.gate && !lo.gate->cut && lo.gate->score == scores[below] && lo.matches(stock[below]),
+                  "conditional LoRA preserves stock lane and detector");
+            check(hi.gate && hi.gate->cut && hi.gate->score == scores[above] && hi.matches(adapted[above]),
+                  "conditional LoRA selects the independent adapted result");
+            for (std::size_t i = 2; i < prompts.size(); ++i) {
+                const auto got = run(mixed, prompts[i]);
+                check(got.gate && got.matches(got.gate->cut ? adapted[i] : stock[i]),
+                      "multi-chunk prompt uses one consistent adapter decision");
+            }
+        }
         Engine engine    = infernix::test::start_engine(generation(target, draft, sidecar, true));
         const auto judge = [&](std::size_t i, const Reply& got, const std::string& what) {
             if (!got.gate) { return check(false, what + ": no gate decision"); }

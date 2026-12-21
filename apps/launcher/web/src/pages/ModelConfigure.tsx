@@ -69,7 +69,7 @@ import type {
   ModelConfigPatch,
   ServeOption,
 } from "@/lib/api-types";
-import { argsToCommandLine, argsToText, getFlagString, hasFlag, sameArgs, setFlag, tokenize } from "@/lib/args";
+import { argsToCommandLine, argsToText, getFlagString, hasFlag, sameArgs, setConditionalAdapter, setFlag, tokenize } from "@/lib/args";
 import {
   cleanEnv,
   configPath,
@@ -607,15 +607,18 @@ function NgramVolumeField({ model, form, library }: { model: ModelArtifact; form
 /** The Select item that shows the path box for an adapter outside the library. */
 const OTHER_ADAPTER = "__other__";
 
-function AdapterField({ model, form, library }: { model: ModelArtifact; form: FormContext; library: Library }) {
-  const current = getFlagString(form.args, "--lora", form.takesValue);
+function AdapterField({ model, form, library, conditional = false }: { model: ModelArtifact; form: FormContext; library: Library; conditional?: boolean }) {
+  const flag = conditional ? "--dynamic-lora" : "--lora";
+  const current = getFlagString(form.args, flag, form.takesValue);
   const fits = library.adapters.filter((adapter) => adapter.compatible_models.includes(model.key));
   const others = library.adapters.filter((adapter) => !adapter.compatible_models.includes(model.key));
   const known = library.adapters.some((adapter) => samePath(adapter.path, current));
   const [typing, setTyping] = useState(false);
   const other = typing || (current.length > 0 && !known);
   const value = other ? OTHER_ADAPTER : current.length > 0 ? (library.adapters.find((adapter) => samePath(adapter.path, current))?.path ?? current) : UNSET;
-  const set = (next: string | null) => form.setArgs(setFlag(form.args, "--lora", next, form.takesValue));
+  const set = (next: string | null) => form.setArgs(conditional
+    ? setConditionalAdapter(form.args, next, form.takesValue, model.key, library.sidecars)
+    : setFlag(form.args, flag, next, form.takesValue));
   const label = (adapter: LoraAdapter) =>
     [
       adapter.name,
@@ -628,10 +631,10 @@ function AdapterField({ model, form, library }: { model: ModelArtifact; form: Fo
   return (
     <FieldShell
       form={form}
-      label="LoRA adapter"
-      flag="--lora"
-      help="A Hugging Face PEFT LoRA adapter (its folder, or its adapter_model.safetensors with adapter_config.json beside it), applied at load on top of the model's weights: plain LoRA on the attention, Gated DeltaNet and MLP projections (on Qwen4-35B-A3B the shared expert's, not the routed experts or the router), up to rank 128. The artifact is unchanged; GGUF adapters are not read. The lossless route computes it as PEFT does. None by default."
-      usage="Use it to add a fine-tune, such as a coding-agent adapter, without converting a new artifact. Pick one made for this base model; another base's gives output it was not trained for. Its factors take VRAM (304 MiB for a rank-32 adapter on every projection of a 27B, 87 MiB for a rank-16 one on every module of Qwen4-35B-A3B): Will it fit? checks as soon as you pick one."
+      label={conditional ? "Conditional LoRA" : "LoRA adapter"}
+      flag={flag}
+      help={conditional ? "Select a PEFT adapter that targets supported projections for this exact model. A unique gate fitted to this artifact is selected automatically." : "A Hugging Face PEFT LoRA adapter (its folder, or its adapter_model.safetensors with adapter_config.json beside it), applied at load on top of the model's weights: plain LoRA on the attention, Gated DeltaNet and MLP projections (on Qwen4-35B-A3B the shared expert's, not the routed experts or the router), up to rank 128. The artifact is unchanged; GGUF adapters are not read. The lossless route computes it as PEFT does. None by default."}
+      usage={conditional ? "Also choose a gate. Clear the always-on LoRA, ablation sidecar, dynamic ablation setting and loop adapter. Lossless mode is unavailable." : "Use it to add a fine-tune, such as a coding-agent adapter, without converting a new artifact. Pick one made for this base model; another base's gives output it was not trained for. Its factors take VRAM (304 MiB for a rank-32 adapter on every projection of a 27B, 87 MiB for a rank-16 one on every module of Qwen4-35B-A3B): Will it fit? checks as soon as you pick one."}
     >
       <div className="flex gap-2">
         <Select
@@ -641,7 +644,7 @@ function AdapterField({ model, form, library }: { model: ModelArtifact; form: Fo
             if (next !== OTHER_ADAPTER) set(next === UNSET ? null : next);
           }}
         >
-          <SelectTrigger aria-label="LoRA adapter">
+          <SelectTrigger aria-label={conditional ? "Conditional LoRA" : "LoRA adapter"}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -677,7 +680,7 @@ function AdapterField({ model, form, library }: { model: ModelArtifact; form: Fo
           placeholder="The adapter's folder, or its adapter_model.safetensors"
           mono
           path
-          ariaLabel="LoRA adapter path"
+          ariaLabel={conditional ? "Conditional LoRA path" : "LoRA adapter path"}
         />
       ) : null}
       {current.length > 0 && known && !fits.some((adapter) => samePath(adapter.path, current)) ? (
@@ -702,31 +705,32 @@ function AdapterField({ model, form, library }: { model: ModelArtifact; form: Fo
 /** The Select item that shows the path box for a sidecar outside the library. */
 const OTHER_SIDECAR = "__other_sidecar__";
 
-function SidecarField({ model, form, library }: { model: ModelArtifact; form: FormContext; library: Library }) {
-  const current = getFlagString(form.args, "--ablate", form.takesValue);
+function SidecarField({ model, form, library, conditional = false }: { model: ModelArtifact; form: FormContext; library: Library; conditional?: boolean }) {
+  const flag = conditional ? "--ablation-gate" : "--ablate";
+  const current = getFlagString(form.args, flag, form.takesValue);
   // Fitted on this artifact first, then those that fit its geometry; the others cannot load on it.
   const fits = library.sidecars
-    .filter((sidecar) => sidecar.compatible_models.includes(model.key))
+    .filter((sidecar) => sidecar.compatible_models.includes(model.key) && (conditional ? sidecar.gated : !sidecar.gate_only))
     .sort((a, b) => Number(b.fitted_models.includes(model.key)) - Number(a.fitted_models.includes(model.key)));
   const listed = fits.find((sidecar) => samePath(sidecar.path, current));
   const [typing, setTyping] = useState(false);
   const other = typing || (current.length > 0 && !listed);
   const value = other ? OTHER_SIDECAR : listed ? listed.path : UNSET;
-  const set = (next: string | null) => form.setArgs(setFlag(form.args, "--ablate", next, form.takesValue));
+  const set = (next: string | null) => form.setArgs(setFlag(form.args, flag, next, form.takesValue));
   const label = (sidecar: AblationSidecar) =>
     [
       sidecar.name,
       sidecar.fitted_models.includes(model.key) ? "fitted on this artifact" : `fitted on ${sidecar.fitted_artifact ?? "another artifact"}`,
-      `cuts ${sidecar.attn_layers} attention + ${sidecar.mlp_layers} MLP layers`,
-      ...(sidecar.gated ? ["gated"] : []),
+      conditional ? (sidecar.gate_only ? "standalone gate" : "sidecar gate") : `cuts ${sidecar.attn_layers} attention + ${sidecar.mlp_layers} MLP layers`,
+      ...(!conditional && sidecar.gated ? ["gated"] : []),
     ].join(" · ");
   return (
     <FieldShell
       form={form}
-      label="Ablation sidecar"
-      flag="--ablate"
-      help="An ablation sidecar's .safetensors file: a direction (such as refusal) removed from the attention and MLP outputs of the layers it lists, at the strength it gives each. The artifact is unchanged. None by default. docs/ablate.md"
-      usage="Make one on the Ablation page. A sidecar is fitted to one artifact's activations: one fitted on another conversion of the same model may load (the geometry matches) but was not measured there, so prefer one fitted on this artifact. The start refuses a malformed sidecar, and the lossless route."
+      label={conditional ? "Request gate" : "Ablation sidecar"}
+      flag={flag}
+      help={conditional ? "Choose a standalone detector or a gated sidecar. Only the detector is used." : "An ablation sidecar's .safetensors file: a direction (such as refusal) removed from the attention and MLP outputs of the layers it lists, at the strength it gives each. The artifact is unchanged. None by default. docs/ablate.md"}
+      usage={conditional ? "Prefer a gate fitted on this artifact. Selected conversations restart prefill with the conditional adapter before any reply is sent." : "A sidecar is fitted to one artifact's activations: one fitted on another conversion of the same model may load (the geometry matches) but was not measured there, so prefer one fitted on this artifact. The start refuses a malformed sidecar, and the lossless route."}
     >
       <div className="flex gap-2">
         <Select
@@ -736,7 +740,7 @@ function SidecarField({ model, form, library }: { model: ModelArtifact; form: Fo
             if (next !== OTHER_SIDECAR) set(next === UNSET ? null : next);
           }}
         >
-          <SelectTrigger aria-label="Ablation sidecar">
+          <SelectTrigger aria-label={conditional ? "Request gate" : "Ablation sidecar"}>
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -746,12 +750,12 @@ function SidecarField({ model, form, library }: { model: ModelArtifact; form: Fo
                 {label(sidecar)}
               </SelectItem>
             ))}
-            <SelectItem value={OTHER_SIDECAR}>A sidecar file elsewhere…</SelectItem>
+            <SelectItem value={OTHER_SIDECAR}>{conditional ? "A gate file elsewhere…" : "A sidecar file elsewhere…"}</SelectItem>
           </SelectContent>
         </Select>
         <BrowseButton
           value={current}
-          title="Ablation sidecar"
+          title={conditional ? "Request gate" : "Ablation sidecar"}
           description="The sidecar's .safetensors file, on the computer running the launcher."
           files={{ extensions: [".safetensors"] }}
           onSelect={(path) => {
@@ -767,25 +771,23 @@ function SidecarField({ model, form, library }: { model: ModelArtifact; form: Fo
           placeholder="The sidecar's .safetensors file"
           mono
           path
-          ariaLabel="Ablation sidecar path"
+          ariaLabel={conditional ? "Request gate path" : "Ablation sidecar path"}
         />
       ) : null}
       {listed && !listed.fitted_models.includes(model.key) ? (
         <div className="flex items-center gap-1.5 text-xs text-warning">
           <TriangleAlert className="size-3.5 shrink-0" />
           <span>
-            This sidecar was fitted on {listed.fitted_artifact ?? "another artifact"}: it fits this model's geometry, but its cut
-            was not measured on this artifact.
+            This sidecar was fitted on {listed.fitted_artifact ?? "another artifact"}: its {conditional ? "gate" : "cut"} has not been measured on this artifact.
           </span>
         </div>
       ) : null}
       {fits.length === 0 ? (
         <div className="text-xs text-muted-foreground">
-          No sidecar for this model in your folders.{" "}
+          {conditional ? "No fitted gate for this model in your folders." : "No sidecar for this model in your folders."}{" "}
           <Link to={`/ablation?model=${encodeURIComponent(model.key)}`} className="font-medium text-foreground underline-offset-4 hover:underline">
-            Make one
-          </Link>{" "}
-          on the Ablation page.
+            Set up dynamic LoRA
+          </Link>
         </div>
       ) : null}
     </FieldShell>
@@ -1388,6 +1390,8 @@ export function ModelConfigurePage() {
                 ) : null}
                 {fields.includes("--ngram-volume") && library ? <NgramVolumeField model={model} form={form} library={library} /> : null}
                 {fields.includes("--lora") && library ? <AdapterField model={model} form={form} library={library} /> : null}
+                {fields.includes("--dynamic-lora") && library ? <AdapterField conditional model={model} form={form} library={library} /> : null}
+                {fields.includes("--ablation-gate") && library ? <SidecarField conditional model={model} form={form} library={library} /> : null}
                 {fields.includes("--ablate") && library ? <SidecarField model={model} form={form} library={library} /> : null}
                 <Controls controls={controls} form={form} />
               </Section>
