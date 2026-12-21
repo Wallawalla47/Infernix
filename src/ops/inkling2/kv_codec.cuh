@@ -9,6 +9,7 @@
 #include "ops/common/canonical_math.h"
 #include "ops/inkling2/kv_bf16p_piece.cuh"
 #include "ops/inkling2/kv_int8_piece.cuh"
+#include "ops/inkling2/kv_nvfp4_piece.cuh"
 #include "ops/kv_cache/bf16p_codec.cuh"
 #include "ops/kv_cache/hadamard_d256.cuh"
 #include "ops/kv_cache/nvfp4_group16_codec.cuh"
@@ -426,13 +427,12 @@ __device__ __forceinline__ void kv_decode16(KvForm form, const std::uint8_t* cod
             out[i]         = kv_word(v0 * scale, value) | (kv_word(v1 * scale, value) << 16);
         }
     } else if (form == KvForm::Nvfp4) {
-        const uint2 raw   = *reinterpret_cast<const uint2*>(codes + 8 * c);
-        const float scale = ops::detail::decode_nvfp4_e4m3(side[c]);
-#pragma unroll
-        for (int i = 0; i < 8; ++i) {
-            const float2 p = ops::detail::decode_nvfp4_e2m1x2(static_cast<std::uint8_t>((i < 4 ? raw.x : raw.y) >> (8 * (i & 3))));
-            out[i]         = kv_word(p.x * scale, value) | (kv_word(p.y * scale, value) << 16);
+        if (value) {
+            kv_decode16_nvfp4<true>(codes + 8 * c, side[c], lo, hi);
+        } else {
+            kv_decode16_nvfp4<false>(codes + 8 * c, side[c], lo, hi);
         }
+        return;
     } else {
         const uint4 raw         = *reinterpret_cast<const uint4*>(codes + 16 * c);
         const std::uint32_t w[4] = {raw.x, raw.y, raw.z, raw.w};
