@@ -27,7 +27,14 @@ __global__ void __launch_bounds__(kThreads)
     config.frequency_penalty = own.frequency;
     config.token_counts      = const_cast<std::int32_t*>(own.token_counts); // read only here
     const int drafts         = inputs != nullptr ? own.drafts : 0;
-    const auto* const before = drafts != 0 ? inputs + (column - drafts) + 1 : nullptr;
+    const auto* before       = drafts != 0 ? inputs + (column - drafts) + 1 : nullptr;
+    __shared__ std::int32_t followed[kTokenPenaltyPath];
+    if (drafts != 0 && own.path != nullptr) {
+        const int i = static_cast<int>(threadIdx.x);
+        if (i < drafts) { followed[i] = inputs[own.first + own.path[i + 1]]; }
+        __syncthreads();
+        before = followed;
+    }
     float* const row         = logits + static_cast<std::size_t>(column) * physical_rows;
     const int begin = static_cast<int>(blockIdx.x) * kTile, end = min(begin + kTile, domain);
     for (int v = begin + static_cast<int>(threadIdx.x); v < end; v += kThreads) {

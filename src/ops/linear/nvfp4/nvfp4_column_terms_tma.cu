@@ -1,4 +1,5 @@
-// The two-term activation planes of nvfp4_column_terms.cuh on the tensor-map GEMM (nvfp4_a4_tma.cuh), for prompt widths.
+// The two-term activation planes of nvfp4_column_terms.cuh on the tensor-map GEMM (nvfp4_a4_tma.cuh), for prompt widths and a
+// drafter's wide blocks.
 #include "ops/linear/nvfp4/nvfp4_a4_tma.cuh"
 #include "ops/linear/nvfp4/nvfp4_column_terms.cuh"
 
@@ -20,6 +21,7 @@ void launch_nvfp4_column_terms_tma(const Weight& w, const Nvfp4ColumnTerms& x, T
     switch (w.k) {
     case 4096: return launch<4096>(operands, x, y, stream);
     case 6656: return launch<6656>(operands, x, y, stream);
+    case 19968: return launch<19968>(operands, x, y, stream);
     case 33280: return launch<33280>(operands, x, y, stream);
     default: throw std::invalid_argument("nvfp4 column terms: no tensor-map instance for this K");
     }

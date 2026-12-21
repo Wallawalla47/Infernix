@@ -33,54 +33,23 @@ std::uint32_t minimum_pages(const ProgramSpec& spec) noexcept { return pages_thr
 
 std::vector<std::uint32_t> call_widths(const ProgramSpec& spec) {
     std::vector<std::uint32_t> widths{1};
-    if (spec.adaptive || spec.copies != 0) {
-        for (const std::uint32_t width : {4U, 6U, 8U, 11U, 16U, 32U}) {
-            if (width <= spec.overhang()) { widths.push_back(width); }
-        }
-    }
-    if (spec.overhang() != 0) { widths.push_back(spec.overhang() + 1); }
+    if (!spec.trees() && spec.drafts != 0) { widths.push_back(spec.drafts + 1); }
     return widths;
 }
 
-std::vector<TreePolicy::Shape> tree_shapes(const ProgramSpec& spec) {
-    std::vector<TreePolicy::Shape> shapes;
-    std::uint32_t last = 0;
-    for (const std::uint32_t wanted : {8U, kMaxDraftWidth}) {
-        const std::uint32_t width = std::min(wanted, spec.overhang() + 1);
-        if (width == last || spec.tree_paths == 0) { continue; }
-        last = width;
-        for (std::uint32_t paths = 2; paths <= spec.tree_paths; ++paths) { shapes.push_back({paths, width}); }
-    }
-    return shapes;
-}
-
-std::vector<std::uint32_t> split_rows(const ProgramSpec& spec) {
-    constexpr std::uint32_t kColumns = DraftPolicy::kSplitColumns;
-    const std::uint32_t widest       = std::min(spec.overhang() + 1, kMaxSplitWidth);
+std::vector<std::uint32_t> tree_call_rows(const ProgramSpec& spec) {
     std::vector<std::uint32_t> rows;
-    // Whole rows reach as far past the context as the widest call does, and no further.
-    if (!spec.adaptive || spec.drafts == 0 || spec.lanes < 2 || widest < 2 * kColumns || widest % kColumns != 0) { return rows; }
-    for (const std::uint32_t n : {4U, 8U, CallWords::kLaneWords}) {
-        if (n * kColumns < spec.lanes * widest) { rows.push_back(n); }
-    }
+    if (!spec.trees()) { return rows; }
+    for (std::uint32_t n = 2; n <= CallWords::kLaneWords && n * kRowColumns <= std::min(spec.lanes * spec.lane_columns, kMaxVerifyColumns); n *= 2) { rows.push_back(n); }
     return rows;
 }
 
-namespace {
-
-// The batches that take a width.
-[[nodiscard]] std::uint32_t batches(const ProgramSpec& spec, std::uint32_t width) noexcept {
-    return std::min(spec.lanes, kMaxVerifyColumns / width);
-}
-
-} // namespace
-
 std::uint32_t graph_count(const ProgramSpec& spec) {
-    std::uint32_t calls = 0;
-    for (const std::uint32_t width : call_widths(spec)) { calls += batches(spec, width); }
-    for (const std::uint32_t rows : split_rows(spec)) { calls += rows > spec.lanes ? 1 : 0; }
-    const auto trees = static_cast<std::uint32_t>(tree_shapes(spec).size());
-    return (spec.drafts != 0 ? 2 * calls + spec.lanes : calls) + trees + (spec.dynamic_lora ? calls + trees : 0U); // each call and the drafter's commit of it; its proposals
+    const auto widths = static_cast<std::uint32_t>(call_widths(spec).size()), trees = static_cast<std::uint32_t>(tree_call_rows(spec).size());
+    const std::uint32_t calls = widths * spec.lanes + trees, stock = spec.dynamic_lora ? calls : 0; // of a call without the adapter's terms
+    if (spec.drafts == 0) { return calls + stock; }
+    // Each call and the drafter's commit of it; its proposals, and the stores of the trees' paths.
+    return 2 * calls + stock + spec.lanes * (trees != 0 ? static_cast<std::uint32_t>(kDraftDepths.size()) + 1 : 1);
 }
 
 ProgramLayout plan_program(const ProgramSpec& spec) {
@@ -89,26 +58,19 @@ ProgramLayout plan_program(const ProgramSpec& spec) {
         ((spec.int8_scores || spec.pv8) && spec.kv != KvCacheStorage::Int8Group64) ||
         (spec.lossless && (spec.drafts != 0 || spec.copies != 0 || spec.prompt_terms || spec.gated ||
                            spec.kv != KvCacheStorage::BFloat16)) ||
-        spec.copies > kMaxCopies || (spec.copies != 0 && spec.drafts != 0 && !spec.adaptive) || spec.pages < minimum_pages(spec)) {
+        spec.copies > kMaxCopies || (spec.copies != 0 && spec.drafts != 0 && !spec.adaptive) || spec.pages < minimum_pages(spec) ||
+        spec.lane_columns < 2 * kRowColumns || spec.lane_columns > kMaxLaneColumns || spec.lane_columns % kRowColumns != 0) {
         throw std::invalid_argument("Muse Glimmer: invalid lanes, context, prompt chunk, draft length or page pool");
     }
-    const bool draft_trees = spec.draft_tree_nodes != 0, copy_trees = spec.copy_tree_nodes != 0;
-    if ((draft_trees || copy_trees) != (spec.tree_paths != 0) || spec.tree_paths == 1 || spec.tree_paths > kMaxTreePaths ||
-        (draft_trees && !spec.adaptive) || (copy_trees && spec.copies == 0) || (spec.tree_paths != 0 && spec.kv == KvCacheStorage::Bf16Packed)) {
-        throw std::invalid_argument("Muse Glimmer: invalid draft trees");
-    }
     ProgramLayout plan;
-    plan.spec                   = spec;
-    std::uint32_t columns       = 0;
-    for (const std::uint32_t width : call_widths(spec)) { columns = std::max(columns, batches(spec, width) * width); }
-    std::uint32_t path_rows = 0;
-    for (const auto& shape : tree_shapes(spec)) { path_rows = std::max(path_rows, shape.paths * shape.width); }
-    columns = std::max(columns, path_rows);
+    plan.spec             = spec;
+    const auto rows       = tree_call_rows(spec);
+    std::uint32_t columns = rows.empty() ? 0 : rows.back() * kRowColumns;
+    for (const std::uint32_t width : call_widths(spec)) { columns = std::max(columns, spec.lanes * width); }
     const int sampled           = static_cast<int>(columns);
     const int mask_words        = ops::sampling_support_words(kVocab);
     LayoutBuilder layout;
-    plan.state     = plan_target_state(layout, spec.lanes, spec.context + spec.overhang(), spec.pages + spec.tree_pages(), spec.kv,
-                                       spec.side_paths());
+    plan.state     = plan_target_state(layout, spec.lanes, spec.context + spec.overhang(), spec.pages, spec.kv, rows.empty() ? 0 : columns);
     plan.workspace = layout.add(spec.lossless ? TextTrunk::lossless_workspace_bytes(std::max(spec.chunk, columns), spec.context, spec.lora,
                                                                                     spec.bf16_logits ? std::max(columns, spec.score_rows) : 0)
                                               : TextTrunk::workspace_bytes(spec.chunk, columns, spec.lora != 0),
@@ -119,12 +81,10 @@ ProgramLayout plan_program(const ProgramSpec& spec) {
     if (spec.drafts != 0) {
         plan.taps = layout.add(DFlash2Drafter::kFeatureRowBytes * std::max(spec.chunk, columns), 256, "Muse drafter features");
     }
-    if (path_rows != 0) {
-        plan.path_rows = layout.add(std::size_t{kTargetLocalLayers} * 2 * path_rows * kKvRowBytes, 256, "Muse tree path rows");
-    }
-    const auto words = [&](std::uint32_t rows) { return static_cast<int>(CallWords::words(rows)); };
-    plan.call_words       = layout.add_tensor(DType::I32, {words(columns)}, 256, "Muse decode call words");
-    plan.prompt_words     = layout.add_tensor(DType::I32, {words(spec.chunk)}, 256, "Muse prompt call words");
+    plan.winners = layout.add(sizeof(ops::HeadWinner) * columns, 256, "Muse head winners");
+    if (!rows.empty()) { plan.moves = layout.add(sizeof(kernels::RowMoves) * kMaxLanes * (kMaxLaneColumns / kernels::kMoveRows), 256, "Muse row moves"); }
+    plan.call_words       = layout.add_tensor(DType::I32, {static_cast<int>(CallWords::node_words(columns))}, 256, "Muse decode call words");
+    plan.prompt_words     = layout.add_tensor(DType::I32, {static_cast<int>(CallWords::words(spec.chunk))}, 256, "Muse prompt call words");
     plan.sample_positions = layout.add_tensor(DType::I32, {sampled}, 256, "Muse sampling positions");
     plan.sampled          = layout.add_tensor(DType::I32, {sampled}, 256, "Muse sampled tokens");
     plan.nonfinite        = layout.add_tensor(DType::I32, {sampled}, 256, "Muse sampling status");
@@ -156,7 +116,21 @@ Program::Program(const TextTrunk& trunk, const ProgramLayout& plan, DeviceContex
     if (static_cast<bool>(drafter_) != (plan.spec.drafts != 0)) {
         throw std::invalid_argument("Muse Glimmer: the plan and the drafter disagree");
     }
-    if (plan.spec.copies != 0 || (drafter_ && plan.spec.adaptive)) { policy_.emplace(widths_, plan.spec.lanes, split_rows(plan.spec)); }
+    if (plan.spec.trees()) {
+        policy_.emplace(tree_call_rows(plan.spec), plan.spec.lanes);
+        drafts_.resize(plan.spec.lanes);
+        for (std::uint32_t layer = 0; layer < kTargetLayers; ++layer) {
+            if (!target_global_layer(layer)) { continue; }
+            const TargetPlanes planes = plan_.state.planes(backing_, layer);
+            const auto bytes          = kv_plane_bytes(plan.spec.kv);
+            page_planes_.push_back({planes.key, bytes.key});
+            page_planes_.push_back({planes.value, bytes.value});
+            if (planes.key_scales != nullptr) {
+                page_planes_.push_back({planes.key_scales, bytes.key_side});
+                page_planes_.push_back({planes.value_scales, bytes.value_side});
+            }
+        }
+    }
     if (plan.spec.copies != 0) {
         // A lane's whole context; its storage is committed as a history reaches it.
         const std::size_t tokens = std::bit_ceil(std::size_t{plan.spec.context} + 64);
@@ -172,13 +146,8 @@ Program::Program(const TextTrunk& trunk, const ProgramLayout& plan, DeviceContex
     }
     zero(plan_.state.rings.bind(backing_));
     pool_.emplace(backing_, plan_.state.pool);
-    if (const std::uint32_t pages = plan_.spec.tree_pages(); pages != 0) {
-        trees_.emplace(tree_shapes(plan_.spec));
-        path_permit_ = pool_->reserve(pages);
-        for (std::uint32_t p = 0; p < pages; ++p) { path_pages_.push_back(pool_->materialize_one(path_permit_.value())); }
-    }
     lanes_.resize(plan_.spec.lanes);
-    words_.resize(CallWords::words(std::max(plan_.spec.chunk, static_cast<std::uint32_t>(plan_.sampled.shape[0]))));
+    words_.resize(std::max(CallWords::words(plan_.spec.chunk), CallWords::node_words(static_cast<std::uint32_t>(plan_.sampled.shape[0]))));
     masks_.resize(static_cast<std::size_t>(plan_.masks.shape[0]) * static_cast<std::size_t>(plan_.masks.shape[1]));
     CUDA_CHECK(cudaEventCreateWithFlags(&drafted_, cudaEventDisableTiming));
     CUDA_CHECK(cudaEventCreateWithFlags(&drawn_, cudaEventDisableTiming));
@@ -196,32 +165,32 @@ Program::~Program() {
 }
 
 Program::CallGraph* Program::graph(std::uint32_t batch, std::uint32_t width) noexcept {
-    if (batch > plan_.spec.lanes) {
-        const auto split = std::ranges::find(split_graphs_, batch, [](const auto& g) { return g.first; });
-        return split == split_graphs_.end() || width != DraftPolicy::kSplitColumns ? nullptr : split->second.get();
-    }
     const auto found = std::ranges::find(widths_, width);
     if (found == widths_.end()) { return nullptr; }
     const std::size_t at = static_cast<std::size_t>(found - widths_.begin()) * plan_.spec.lanes + batch - 1;
     return at < graphs_.size() ? graphs_[at].get() : nullptr;
 }
 
-// Every lane (a split call's rows over the lanes' again from the first), or a tree's paths of lane 0, at position zero over page 0: the startup's calls write rows no lane has mapped yet.
+// Every lane at position zero over page 0: the startup's calls write rows no lane has mapped yet. A tree call's rows go to the lanes in
+// turn, each lane's columns a chain.
 void Program::stage_startup_call(std::uint32_t batch, std::uint32_t width, bool tree) {
-    const CallWords words{words_.data(), batch * width};
-    std::fill_n(words_.data(), CallWords::words(batch * width), 0);
+    const std::uint32_t total = batch * width;
+    const CallWords words{words_.data(), total};
+    std::fill_n(words_.data(), CallWords::node_words(total), 0);
+    std::fill_n(words.head(), total, ops::HeadColumn{});
     for (std::uint32_t r = 0; r < batch; ++r) {
-        const std::uint32_t slot = tree ? r : r % plan_.spec.lanes;
-        words.lanes()[r] = words.maps()[r] = tree ? 0 : static_cast<int>(slot);
+        const std::uint32_t slot = r % plan_.spec.lanes, before = r / plan_.spec.lanes * width;
+        words.lanes()[r] = words.maps()[r] = static_cast<int>(slot);
+        words.lasts()[r] = static_cast<int>((batch - 1 - slot) / plan_.spec.lanes * width + width - 1);
         for (std::uint32_t c = 0; c < width; ++c) {
-            const std::uint32_t at = r * width + c;
-            words.positions()[at]  = static_cast<int>(c);
-            words.page_rows()[at]  = static_cast<int>(c);
-            words.ring_rows()[at]  = static_cast<int>(slot * kRingLaneRows + c);
+            const std::uint32_t at = r * width + c, p = before + c;
+            words.positions()[at]  = static_cast<int>(p);
+            words.page_rows()[at]  = static_cast<int>(p % kPageTokens);
+            words.ring_rows()[at]  = static_cast<int>(slot * kRingLaneRows + p);
+            for (std::uint32_t d = 0; tree && d <= p; ++d) { words.ancestors()[std::size_t{at} * kTargetNodeDepth + d] = static_cast<std::uint8_t>(d); }
         }
     }
-    upload_pinned(plan_.call_words.bind(backing_).data, words_.data(), CallWords::words(batch * width) * sizeof(int),
-                  device_.stream);
+    upload_pinned(plan_.call_words.bind(backing_).data, words_.data(), CallWords::node_words(total) * sizeof(int), device_.stream);
 }
 
 void Program::measure_rounds() {
@@ -242,29 +211,18 @@ void Program::measure_rounds() {
     std::array<DFlash2Drafter::Anchor, kMaxLanes> anchors{};
     for (std::uint32_t l = 0; l < plan_.spec.lanes; ++l) { anchors[l].lane = l; }
     for (std::uint32_t batch = 1; batch <= plan_.spec.lanes; ++batch) {
-        if (drafter_) {
-            policy_->seed(batch, DraftPolicy::kProposal, time([&] { drafter_->draft(std::span(anchors).first(batch), device_.stream); }));
+        for (std::size_t d = 0; drafter_ && d < kDraftDepths.size(); ++d) {
+            policy_->seed(DraftPolicy::proposal(batch, d), time([&] { drafter_->draft(std::span(anchors).first(batch), device_.stream, kDraftDepths[d]); }));
         }
-        for (std::size_t w = 0; w < widths_.size() && batch <= batches(plan_.spec, widths_[w]); ++w) {
-            policy_->seed(batch, w, time([&] {
-                stage_startup_call(batch, widths_[w]);
-                graph(batch, widths_[w])->launch(device_.stream);
-            }));
-        }
-    }
-    for (std::size_t s = 0; s < policy_->splits().size(); ++s) {
-        const std::uint32_t rows = policy_->splits()[s];
-        if (rows <= plan_.spec.lanes) { continue; } // timed above
-        policy_->seed_split(s, time([&] {
-            stage_startup_call(rows, DraftPolicy::kSplitColumns);
-            graph(rows, DraftPolicy::kSplitColumns)->launch(device_.stream);
+        policy_->seed(DraftPolicy::plain(batch), time([&] {
+            stage_startup_call(batch, 1);
+            graph(batch, 1)->launch(device_.stream);
         }));
     }
-    for (std::size_t t = 0; t < tree_graphs_.size(); ++t) {
-        const auto shape = trees_->shapes()[t];
-        trees_->seed(t, time([&] {
-            stage_startup_call(shape.paths, shape.width, true);
-            tree_graphs_[t]->launch(device_.stream);
+    for (std::size_t s = 0; s < tree_graphs_.size(); ++s) {
+        policy_->seed(DraftPolicy::tree(s), time([&] {
+            stage_startup_call(policy_->rows()[s], kRowColumns, true);
+            tree_graphs_[s]->launch(device_.stream);
         }));
     }
 }
@@ -296,25 +254,19 @@ void Program::start_graphs(VramBudgetSource& vram, std::uint64_t allowance) {
         return call;
     };
     for (const std::uint32_t width : widths_) {
-        for (std::uint32_t batch = 1; batch <= plan_.spec.lanes; ++batch) {
-            if (batch > batches(plan_.spec, width)) {
-                graphs.push_back(nullptr);
-                continue;
-            }
-            graphs.push_back(captured(batch, width, false));
-        }
+        for (std::uint32_t batch = 1; batch <= plan_.spec.lanes; ++batch) { graphs.push_back(captured(batch, width, false)); }
     }
     graphs_ = std::move(graphs);
-    if (trees_) {
-        for (const auto& shape : trees_->shapes()) { tree_graphs_.push_back(captured(shape.paths, shape.width, true)); }
+    std::vector<std::uint32_t> tree_columns;
+    for (const std::uint32_t rows : tree_call_rows(plan_.spec)) {
+        tree_graphs_.push_back(captured(rows, kRowColumns, true));
+        tree_columns.push_back(rows * kRowColumns);
     }
-    std::vector<std::uint32_t> splits;
-    for (const std::uint32_t rows : split_rows(plan_.spec)) {
-        if (rows <= plan_.spec.lanes) { continue; }
-        splits.push_back(rows);
-        split_graphs_.emplace_back(rows, captured(rows, DraftPolicy::kSplitColumns, false));
+    constexpr std::array<std::uint32_t, 1> kWhole{DFlash2Drafter::kDrafts};
+    if (drafter_) {
+        drafter_->capture(taps(), widths_, tree_columns, plan_.spec.trees() ? std::span<const std::uint32_t>(kDraftDepths) : std::span<const std::uint32_t>(kWhole),
+                          device_.stream);
     }
-    if (drafter_) { drafter_->capture(taps(), widths_, splits, DraftPolicy::kSplitColumns, device_.stream); }
     device_.synchronize();
     const auto memory = graph_memory(before, vram.query(), true);
     if (memory.spilled) { throw GraphMemoryExhausted("Muse Glimmer: the CUDA graphs spilled to system memory"); }
@@ -539,7 +491,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
             stats.backend      = drafter_ ? SpeculativeBackend::DFlash2 : SpeculativeBackend::None;
             stats.draft_window = plan_.spec.drafts;
             stats.accepted_per_position.resize(plan_.spec.overhang());
-            stats.rounds_by_draft_length.resize(plan_.spec.drafts);
+            stats.rounds_by_draft_length.resize(std::max(plan_.spec.drafts, plan_.spec.copies));
         }
     }
     next.pages.reserve(pages_through(extent));
@@ -575,7 +527,7 @@ void Program::clear_unpackable(std::uint32_t slot) {
 std::optional<std::uint32_t> Program::unpackable_at(std::uint32_t slot) {
     const std::uint32_t* const flags = plan_.state.unpackable_flags(backing_);
     if (flags == nullptr) { return std::nullopt; }
-    auto* const at = reinterpret_cast<std::uint32_t*>(readback_.data()) + 2 * kMaxVerifyColumns;
+    auto* const at = readback().unpackable.data();
     CUDA_CHECK(cudaMemcpyAsync(at, flags + slot, sizeof(*at), cudaMemcpyDeviceToHost, device_.stream));
     sync();
     return *at == ~std::uint32_t{0} ? std::nullopt : std::optional(*at);
@@ -695,6 +647,8 @@ CommitResult Program::commit(PendingBatch&& batch, std::span<const runtime::Comm
         }
     }
     std::array<DFlash2Drafter::Commit, kMaxLanes> columns{};
+    std::array<DFlash2Drafter::Path, kMaxLanes> paths{};
+    const bool trees = batch.paths_.columns != 0;
     CommitResult result;
     result.row_count   = decisions.size();
     bool enters        = false;
@@ -711,23 +665,33 @@ CommitResult Program::commit(PendingBatch&& batch, std::span<const runtime::Comm
             ++stats.rounds;
             stats.drafted_tokens += batch.offered_[i];
             stats.accepted_tokens += matched;
-            const bool tree = batch.tree_.chain != 0;
-            const auto side = std::min(batch.tree_.side, matched);
-            if (batch.copied_[i]) {
+            const auto& drafted = batch.paths_;
+            using Mark          = PendingBatch::Paths::Mark;
+            const auto marked   = [&](std::uint8_t mark) { // the accepted drafts that carry it
+                return static_cast<std::uint64_t>(std::count_if(drafted.marks[i].begin() + 1, drafted.marks[i].begin() + 1 + matched, [&](std::uint8_t m) { return (m & mark) != 0; }));
+            };
+            if (trees && drafted.copied[i] != 0) {
                 ++stats.ngram_rounds;
-                stats.ngram_drafted_tokens += batch.offered_[i];
-                stats.ngram_accepted_tokens += matched;
-                if (copies_[i].archived) {
+                stats.ngram_drafted_tokens += drafted.copied[i];
+                stats.ngram_accepted_tokens += marked(Mark::kCopied);
+                if (drafted.archived[i]) {
                     ++stats.ngram_archive_rounds;
-                    stats.ngram_archive_drafted_tokens += batch.offered_[i];
-                    stats.ngram_archive_accepted_tokens += matched;
+                    stats.ngram_archive_drafted_tokens += drafted.copied[i];
+                    stats.ngram_archive_accepted_tokens += marked(Mark::kArchived);
                 }
-                stats.ngram_tree_rounds += tree ? 1 : 0;
-                stats.ngram_tree_side_rounds += side != 0 ? 1 : 0;
-                stats.ngram_tree_side_accepted_tokens += side;
+                if (drafted.copies[i]) {
+                    const std::uint64_t second = marked(Mark::kSecond);
+                    ++stats.ngram_tree_rounds;
+                    stats.ngram_tree_side_rounds += second != 0 ? 1 : 0;
+                    stats.ngram_tree_side_accepted_tokens += second;
+                }
             } else {
-                ++stats.rounds_by_draft_length[(tree ? batch.tree_.chain : batch.offered_[i]) - 1];
-                stats.tree_rounds += tree ? 1 : 0;
+                const std::uint32_t length = trees ? drafted.chain[i] : batch.offered_[i];
+                ++stats.rounds_by_draft_length[std::min<std::size_t>(length, stats.rounds_by_draft_length.size()) - 1];
+            }
+            if (trees && batch.offered_[i] > drafted.chain[i]) {
+                const std::uint64_t side = marked(Mark::kSide);
+                ++stats.tree_rounds;
                 stats.tree_side_rounds += side != 0 ? 1 : 0;
                 stats.tree_side_accepted_tokens += side;
             }
@@ -761,20 +725,13 @@ CommitResult Program::commit(PendingBatch&& batch, std::span<const runtime::Comm
         }
         if (d.terminal) { row.disposition = runtime::CommitDisposition::Finishable; }
     }
-    if (drafter_ && enters && batch.split_.rows != 0) {
-        constexpr std::uint32_t kColumns = DraftPolicy::kSplitColumns;
-        std::array<DFlash2Drafter::Commit, DFlash2Drafter::kMaxCommitRows> parts{};
-        std::size_t part = 0;
+    if (drafter_ && enters && trees) {
         for (std::size_t i = 0; i < decisions.size(); ++i) {
-            for (std::uint32_t k = 0; k < batch.split_.of[i]; ++k) {
-                const std::uint32_t before = k * kColumns;
-                parts[part++] = {columns[i].lane, columns[i].first + before, std::min(columns[i].count - std::min(columns[i].count, before), kColumns)};
-            }
+            paths[i] = {columns[i].lane, columns[i].first, batch.paths_.first[i], std::span(batch.paths_.of[i]).first(columns[i].count)};
         }
-        drafter_->commit(std::span(parts).first(batch.split_.rows), taps(), kColumns, device_.stream);
+        drafter_->commit_paths(std::span(paths).first(decisions.size()), taps(), batch.paths_.columns, device_.stream);
     } else if (drafter_ && enters) {
-        drafter_->commit(std::span(columns).first(decisions.size()),
-                         static_cast<const std::byte*>(taps()) + batch.tree_.column * DFlash2Drafter::kFeatureRowBytes, batch.width_, device_.stream);
+        drafter_->commit(std::span(columns).first(decisions.size()), taps(), batch.width_, device_.stream);
     }
     pending_      = 0;
     batch.owner_  = nullptr;
@@ -829,7 +786,7 @@ PhysicalUsage Program::physical_usage() const noexcept {
     PhysicalUsage usage;
     usage.capacity.state_slots   = plan_.spec.lanes;
     usage.capacity.main_kv_pages = plan_.spec.pages;
-    usage.occupied.main_kv_pages = pool_->allocated_pages() + pool_->reserved_pages() - static_cast<std::uint32_t>(path_pages_.size());
+    usage.occupied.main_kv_pages = pool_->allocated_pages() + pool_->reserved_pages();
     for (const Lane& l : lanes_) { usage.occupied.state_slots += l.active ? 1U : 0U; }
     return usage;
 }

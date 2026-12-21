@@ -82,35 +82,39 @@ void Program::map_pages(Lane& l, std::uint32_t slot, std::uint32_t end) {
     l.mapped.insert(l.mapped.end(), added.begin(), added.end());
 }
 
-CallWords Program::stage_call(std::span<const SequenceHandle> rows, std::uint32_t width, int* base,
-                              std::span<const TokenId> tokens, std::span<const std::uint32_t> counts) {
+void Program::write_row(const CallWords& host, std::uint32_t r, std::uint32_t slot, std::uint32_t width, std::uint32_t base, std::uint32_t begin,
+                        std::uint32_t end) {
+    const Lane& l    = lanes_[slot];
+    host.firsts()[r] = static_cast<int>(base);
+    host.lanes()[r] = host.maps()[r] = static_cast<int>(slot);
+    for (std::uint32_t c = 0; c < width; ++c) {
+        const std::uint32_t at = r * width + c, p = base + c;
+        host.positions()[at]   = static_cast<int>(p);
+        const bool kept        = p >= begin && p < end;
+        host.page_rows()[at]   = kept ? l.mapped[p / kPageTokens] * static_cast<int>(kPageTokens) + static_cast<int>(p % kPageTokens) : -1;
+        host.ring_rows()[at]   = kept ? static_cast<int>(slot * kRingLaneRows + p % kTargetRingSlots) : -1;
+    }
+}
+
+void Program::write_call(std::span<const SequenceHandle> rows, const CallWords& host, std::uint32_t width, std::span<const TokenId> tokens) {
     const std::uint32_t total = static_cast<std::uint32_t>(rows.size()) * width;
-    const CallWords host{words_.data(), total}, device{base, total};
     if (tokens.size() != total || CallWords::words(total) > words_.size()) {
         throw std::logic_error("Muse Glimmer: a call wider than planned");
     }
     for (std::uint32_t r = 0; r < rows.size(); ++r) {
-        Lane& l                   = lane(rows[r]);
-        const std::uint32_t slot  = rows[r].lane, first = l.processed;
-        const std::uint32_t count = counts.empty() ? width : counts[r];
-        map_pages(l, slot, first + count);
-        host.firsts()[r] = static_cast<int>(first);
-        host.lanes()[r] = host.maps()[r] = static_cast<int>(slot);
-        for (std::uint32_t c = 0; c < width; ++c) {
-            const std::uint32_t at = r * width + c, p = first + c;
-            host.positions()[at]   = static_cast<int>(p);
-            if (c >= count) {
-                host.page_rows()[at] = host.ring_rows()[at] = -1;
-                continue;
-            }
-            host.page_rows()[at]   = l.mapped[p / kPageTokens] * static_cast<int>(kPageTokens) + static_cast<int>(p % kPageTokens);
-            host.ring_rows()[at]   = static_cast<int>(slot * kRingLaneRows + p % kTargetRingSlots);
-        }
+        Lane& l = lane(rows[r]);
+        map_pages(l, rows[r].lane, l.processed + width);
+        write_row(host, r, rows[r].lane, width, l.processed, l.processed, l.processed + width);
     }
     static_assert(sizeof(TokenId) == sizeof(int));
     std::copy(tokens.begin(), tokens.end(), host.ids());
-    upload_pinned(base, host.base, CallWords::words(total) * sizeof(int), device_.stream);
-    return device;
+}
+
+CallWords Program::stage_call(std::span<const SequenceHandle> rows, std::uint32_t width, int* base, std::span<const TokenId> tokens) {
+    const std::uint32_t total = static_cast<std::uint32_t>(rows.size()) * width;
+    write_call(rows, {words_.data(), total}, width, tokens);
+    upload_pinned(base, words_.data(), CallWords::words(total) * sizeof(int), device_.stream);
+    return {base, total};
 }
 
 std::uint32_t Program::first_context_column(const Lane& l, std::uint32_t count) const noexcept {
@@ -167,7 +171,36 @@ void Program::fill_contexts(std::span<const ContextFill> fills) {
     bool rectangle = fills.size() > 1 && fills.front().stride != 0;
     for (std::size_t r = 0; r < fills.size() && rectangle; ++r) { rectangle = fills[r].features == at(r) && fills[r].count <= fills[r].stride; }
     if (!rectangle) {
-        for (const ContextFill& fill : fills) { fill_context(fill); }
+        // A packed call's columns in stretches, each lane's gathered from wherever in one they lie, where that takes fewer projections.
+        constexpr std::uint32_t kStretch = DFlash2Drafter::kMaxCommitColumns;
+        const auto column = [&](const ContextFill& fill) {
+            return static_cast<std::uint32_t>((static_cast<const std::byte*>(fill.features) - static_cast<const std::byte*>(taps())) / DFlash2Drafter::kFeatureRowBytes);
+        };
+        std::uint32_t end = 0, filled = 0;
+        for (const ContextFill& fill : fills) {
+            if (fill.count != 0) { end = std::max(end, column(fill) + fill.count), ++filled; }
+        }
+        if (!plan_.spec.trees() || (end + kStretch - 1) / kStretch >= filled) {
+            for (const ContextFill& fill : fills) { fill_context(fill); }
+            return;
+        }
+        static constexpr auto kColumns = [] {
+            std::array<std::uint8_t, kStretch> out{};
+            for (std::uint32_t c = 0; c < kStretch; ++c) { out[c] = static_cast<std::uint8_t>(c); }
+            return out;
+        }();
+        for (std::uint32_t from = 0; from < end; from += kStretch) {
+            const std::uint32_t to = std::min(from + kStretch, end);
+            std::array<DFlash2Drafter::Path, kMaxLanes> paths{};
+            std::size_t count = 0;
+            for (const ContextFill& fill : fills) {
+                const std::uint32_t at = column(fill), a = std::max(at, from), b = std::min(at + fill.count, to);
+                if (fill.count != 0 && a < b) { paths[count++] = {fill.lane, fill.first + (a - at), a - from, std::span(kColumns).first(b - a)}; }
+            }
+            if (count != 0) {
+                drafter_->commit_paths(std::span(paths).first(count), static_cast<const std::byte*>(taps()) + from * DFlash2Drafter::kFeatureRowBytes, to - from, device_.stream);
+            }
+        }
         return;
     }
     std::array<DFlash2Drafter::Commit, kMaxLanes> rows{};
@@ -235,8 +268,9 @@ void Program::enqueue_decode(std::uint32_t batch, std::uint32_t width, bool repl
     call.last     = plan_.spec.context - 1;
     call.replayed = replayed;
     call.logits   = logits(batch * width);
+    call.winners  = static_cast<ops::HeadWinner*>(plan_.winners.bind(backing_).data);
     call.taps     = taps();
-    call.paths    = tree ? plan_.path_rows.bind(backing_).data : nullptr;
+    call.nodes    = tree;
     call.cut_lanes = cut_lanes();
     call.selection = stock ? TrunkCall::Selection::Stock : TrunkCall::Selection::ByLane;
     call.begin     = begin;
@@ -244,36 +278,7 @@ void Program::enqueue_decode(std::uint32_t batch, std::uint32_t width, bool repl
     trunk_.enqueue(call, plan_.state, backing_, plan_.workspace.bind(backing_), device_.stream);
 }
 
-void Program::decode_call(std::span<const SequenceHandle> rows, std::uint32_t width, bool drafted) {
-    const auto batch = static_cast<std::uint32_t>(rows.size());
-    std::array<TokenId, kMaxVerifyColumns> tokens{};
-    bool copied = false;
-    for (std::size_t r = 0; r < rows.size(); ++r) {
-        tokens[r * width] = lane(rows[r]).tokens.back();
-        if (!copies_[r].used) { continue; }
-        copied            = true;
-        const auto& from  = copies_[r].tokens;
-        std::copy_n(from.begin(), std::min<std::size_t>(from.size(), width - 1), tokens.begin() + static_cast<std::ptrdiff_t>(r * width + 1));
-    }
-    const CallWords words = stage_call(rows, width, static_cast<int*>(plan_.call_words.bind(backing_).data),
-                                       std::span(tokens).first(static_cast<std::size_t>(batch) * width));
-    if (drafted) { // straight from the drafter: the host reads them only where a row's sampling depends on them
-        const Tensor drafts         = drafter_->drafts(1);
-        constexpr std::size_t kRow  = static_cast<std::size_t>(DFlash2Drafter::kDrafts) * sizeof(int);
-        const std::size_t bytes     = std::min<std::size_t>((width - 1) * sizeof(int), kRow);
-        const auto copy             = [&](std::size_t first, std::size_t count) {
-            CUDA_CHECK(cudaMemcpy2DAsync(words.ids() + first * width + 1, width * sizeof(int),
-                                         static_cast<const std::byte*>(drafts.data) + proposal_[first] * kRow, kRow, bytes, count,
-                                         cudaMemcpyDeviceToDevice, device_.stream));
-        };
-        if (!copied && proposal_[batch - 1] == batch - 1) { // every row's, in their order
-            copy(0, batch);
-        } else {
-            for (std::size_t r = 0; r < batch; ++r) {
-                if (!copies_[r].used && proposal_[r] != kNotProposed) { copy(r, 1); }
-            }
-        }
-    }
+void Program::launch_call(std::span<const SequenceHandle> rows, std::uint32_t batch, std::uint32_t width) {
     if (CallGraph* const captured = graph(batch, width)) {
         captured->launch(device_.stream, stock_batch(rows));
     } else {
@@ -281,42 +286,51 @@ void Program::decode_call(std::span<const SequenceHandle> rows, std::uint32_t wi
     }
 }
 
-void Program::split_call(std::span<const SequenceHandle> rows, const SplitRound& split, std::span<const std::uint32_t> extents) {
-    constexpr std::uint32_t kColumns = DraftPolicy::kSplitColumns;
-    const std::uint32_t total        = split.rows * kColumns;
-    auto* const base                 = static_cast<int*>(plan_.call_words.bind(backing_).data);
-    const CallWords host{words_.data(), total};
-    if (CallWords::words(total) > words_.size()) { throw std::logic_error("Muse Glimmer: a call wider than planned"); }
-    std::fill_n(words_.data(), CallWords::words(total), 0);
-    std::fill_n(host.page_rows(), total, -1);
-    std::fill_n(host.ring_rows(), total, -1);
+Program::Drawn Program::plain_call(std::span<const SequenceHandle> rows, runtime::TokenMaskProvider* masks) {
+    constexpr std::array<std::uint32_t, kMaxLanes> kNone{};
+    return chain_call(rows, std::span(kNone).first(rows.size()), masks);
+}
+
+Program::Drawn Program::chain_call(std::span<const SequenceHandle> rows, std::span<const std::uint32_t> drafts, runtime::TokenMaskProvider* masks) {
+    const auto batch          = static_cast<std::uint32_t>(rows.size());
+    const std::uint32_t width = std::ranges::all_of(drafts, [](std::uint32_t n) { return n == 0; }) ? 1 : plan_.width();
+    std::array<TokenId, kMaxVerifyColumns> tokens{};
+    Drawn drawn;
+    drawn.columns = batch * width;
+    drawn.stride  = width;
+    const CallWords host{words_.data(), drawn.columns};
     for (std::size_t r = 0; r < rows.size(); ++r) {
-        Lane& l                  = lane(rows[r]);
-        const std::uint32_t slot = rows[r].lane, first = l.processed, columns = split.of[r] * kColumns;
-        map_pages(l, slot, first + columns);
-        for (std::uint32_t k = 0; k < split.of[r]; ++k) {
-            const std::uint32_t row = split.first[r] / kColumns + k;
-            host.firsts()[row]      = static_cast<int>(first + k * kColumns);
-            host.lanes()[row] = host.maps()[row] = static_cast<int>(slot);
-        }
-        const auto drafts = extents[r] == 0    ? std::span<const TokenId>{}
-                            : copies_[r].used ? std::span<const TokenId>(copies_[r].tokens).first(extents[r])
-                                              : drafter_->host_drafts(proposal_[r]).first(extents[r]); // the policy waited for them
-        for (std::uint32_t c = 0; c < columns; ++c) {
-            const std::uint32_t at = split.first[r] + c, p = first + c;
-            host.positions()[at]   = static_cast<int>(p);
-            host.page_rows()[at]   = l.mapped[p / kPageTokens] * static_cast<int>(kPageTokens) + static_cast<int>(p % kPageTokens);
-            host.ring_rows()[at]   = static_cast<int>(slot * kRingLaneRows + p % kTargetRingSlots);
-            host.ids()[at]         = c == 0 ? l.tokens.back() : c <= drafts.size() ? drafts[c - 1] : 0;
+        const Lane& l     = lane(rows[r]);
+        tokens[r * width] = l.tokens.back();
+        drawn.first[r]    = static_cast<std::uint32_t>(r) * width;
+        drawn.drafts[r]   = drafts[r];
+        const auto ban    = masks != nullptr ? masks->reasoning_ban(r) : runtime::ReasoningBan{};
+        // Past the first column only the drafts, still on the device, tell whether the reasoning is closed.
+        drawn.kinds[r] = draw_kind(l, masks != nullptr && masks->constrained(r));
+        const bool head = !plan_.spec.lossless && drawn.columns >= static_cast<std::uint32_t>(ops::kHeadWinnerMinColumns) && (width == 1 || !ban.active());
+        if (drawn.kinds[r] == DrawKind::Winner && !head) { drawn.kinds[r] = DrawKind::Greedy; }
+        for (std::uint32_t c = 0; c < width; ++c) { stage_head(host, drawn.first[r] + c, drawn.kinds[r] == DrawKind::Winner, ban, false); }
+    }
+    write_call(rows, host, width, std::span(tokens).first(drawn.columns));
+    const CallWords words{static_cast<int*>(plan_.call_words.bind(backing_).data), drawn.columns};
+    upload_pinned(words.base, host.base, CallWords::decode_words(drawn.columns) * sizeof(int), device_.stream);
+    if (width != 1) { // straight from the drafter: the host reads them only where a row's sampling depends on them
+        const Tensor from          = drafter_->drafts(1);
+        constexpr std::size_t kRow = static_cast<std::size_t>(DFlash2Drafter::kDrafts) * sizeof(int);
+        const auto copy            = [&](std::size_t first, std::size_t count) {
+            CUDA_CHECK(cudaMemcpy2DAsync(words.ids() + first * width + 1, width * sizeof(int), static_cast<const std::byte*>(from.data) + proposal_[first] * kRow, kRow,
+                                         (width - 1) * sizeof(int), count, cudaMemcpyDeviceToDevice, device_.stream));
+        };
+        if (proposal_[batch - 1] == batch - 1) { // every row's, in their order
+            copy(0, batch);
+        } else {
+            for (std::size_t r = 0; r < batch; ++r) {
+                if (proposal_[r] != kNotProposed) { copy(r, 1); }
+            }
         }
     }
-    upload_pinned(base, host.base, CallWords::words(total) * sizeof(int), device_.stream);
-    if (CallGraph* const captured = graph(split.rows, kColumns)) {
-        captured->launch(device_.stream, stock_batch(rows));
-    } else {
-        enqueue_decode(split.rows, kColumns, true, false, 0, kTargetLayers, stock_batch(rows));
-    }
-    ++split_rounds_;
+    launch_call(rows, batch, width);
+    return drawn;
 }
 
 // ---- units -------------------------------------------------------------------------------------------
@@ -377,9 +391,8 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
     publish_prefix(l, s.lane);
     if (sample) {
         if (!l.options.readout_tokens.empty()) { result.readout.emplace(); }
-        constexpr std::array<std::uint32_t, 1> kNoDrafts{};
         PromptReadout* const readout = result.readout ? &*result.readout : nullptr;
-        result.pending.emplace(draw({&s, 1}, 1, kNoDrafts, true, masks, {&readout, 1}, nullptr, {&fill, 1}));
+        result.pending.emplace(draw({&s, 1}, prompt_draw({&s, 1}, masks), true, masks, {&readout, 1}, {&fill, 1}));
     } else {
         sync();
     }
@@ -396,60 +409,74 @@ std::uint32_t Program::groupable(SequenceHandle s) const noexcept {
         return 0;
     }
     const std::uint32_t count = l.prompt - l.processed;
-    return count <= kGroupColumns && next_chunk(l) == count ? count : 0;
+    return PromptGroup::takes(l.processed, count) && next_chunk(l) == count ? count : 0;
+}
+
+PromptGroup Program::prompt_group(std::span<const SequenceHandle> units) const {
+    if (units.empty() || units.size() > lanes_.size()) { return {}; }
+    std::array<PromptTail, kMaxLanes> tails{};
+    for (std::size_t r = 0; r < units.size(); ++r) {
+        tails[r].count = groupable(units[r]);
+        if (tails[r].count == 0 || std::ranges::find(units.first(r), units[r]) != units.first(r).end()) { return {}; }
+        tails[r].first = lanes_[units[r].lane].processed;
+    }
+    // A call delays the lanes outside it, which may be decoding: as next_chunk().
+    const auto active        = static_cast<std::size_t>(std::ranges::count_if(lanes_, [](const Lane& l) { return l.active; }));
+    const std::uint32_t most = plan_.spec.shared_chunk != 0 && active > units.size() ? plan_.spec.shared_chunk : plan_.spec.chunk;
+    return PromptGroup::of(std::span(tails).first(units.size()), std::min(most, plan_.spec.chunk), plan_.spec.context);
 }
 
 bool Program::prefill_joins(std::span<const SequenceHandle> units, SequenceHandle companion) const {
-    std::uint32_t width = groupable(companion);
-    if (width == 0 || units.empty() || units.size() >= lanes_.size()) { return false; }
-    std::uint32_t last = lanes_[companion.lane].processed;
-    for (const SequenceHandle s : units) {
-        const std::uint32_t count = groupable(s);
-        if (count == 0 || s == companion) { return false; }
-        width = std::max(width, count);
-        last  = std::max(last, lanes_[s.lane].processed);
-    }
-    // Every lane's columns are the widest's: they stay within the call's buffers and every lane's page table.
-    return (units.size() + 1) * width <= plan_.spec.chunk && last + width <= plan_.spec.context;
+    if (units.empty() || units.size() >= lanes_.size()) { return false; }
+    std::array<SequenceHandle, kMaxLanes> all{};
+    std::ranges::copy(units, all.begin());
+    all[units.size()] = companion;
+    return prompt_group(std::span(all).first(units.size() + 1)).rows != 0;
 }
 
 PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHandle> rows, runtime::ExecutionTiming* failed,
                                                     runtime::TokenMaskProvider* masks) {
     Unit unit(*this, failed);
     require_idle("a prompt call");
-    for (std::size_t i = 0; i < rows.size(); ++i) {
-        if (i == 0 ? groupable(rows[0]) == 0 : !prefill_joins(rows.first(i), rows[i])) {
-            throw std::logic_error("Muse Glimmer: a prompt group that prefill_joins does not admit");
-        }
-    }
-    if (rows.empty()) { throw std::logic_error("Muse Glimmer: an empty prompt group"); }
-    const auto batch = static_cast<std::uint32_t>(rows.size());
+    const PromptGroup group = prompt_group(rows);
+    if (group.rows == 0) { throw std::logic_error("Muse Glimmer: a prompt group that prefill_joins does not admit"); }
+    const auto batch            = static_cast<std::uint32_t>(rows.size());
+    const std::uint32_t columns = group.columns();
+    const CallWords host{words_.data(), columns};
+    if (CallWords::words(columns) > words_.size()) { throw std::logic_error("Muse Glimmer: a call wider than planned"); }
     std::array<std::uint32_t, kMaxLanes> counts{};
-    for (std::size_t r = 0; r < rows.size(); ++r) { counts[r] = groupable(rows[r]); }
-    const std::uint32_t width = *std::ranges::max_element(counts);
-    std::vector<TokenId> tokens(static_cast<std::size_t>(batch) * width, 0);
     std::array<int, kMaxLanes> last{};
     TrunkCall call;
     for (std::size_t r = 0; r < rows.size(); ++r) {
-        const Lane& l = lane(rows[r]);
-        std::copy_n(l.tokens.begin() + static_cast<std::ptrdiff_t>(l.processed), counts[r],
-                    tokens.begin() + static_cast<std::ptrdiff_t>(r * width));
-        last[r]   = static_cast<int>(r * width + counts[r] - 1);
-        call.last = std::max(call.last, l.processed);
+        Lane& l                         = lane(rows[r]);
+        const PromptGroup::LaneRows& at = group.lanes[r];
+        const std::uint32_t begin       = l.processed, end = l.prompt;
+        counts[r]                       = end - begin;
+        map_pages(l, rows[r].lane, end);
+        for (std::uint32_t i = 0; i < at.rows; ++i) {
+            const std::uint32_t base = at.base + i * group.width;
+            write_row(host, at.column / group.width + i, rows[r].lane, group.width, base, begin, end);
+            call.last = std::max(call.last, base);
+        }
+        const auto ids = std::span(host.ids(), columns).subspan(at.column, std::size_t{at.rows} * group.width);
+        std::ranges::fill(ids, 0);
+        std::copy(l.tokens.begin() + static_cast<std::ptrdiff_t>(begin), l.tokens.begin() + static_cast<std::ptrdiff_t>(end), ids.begin() + (begin - at.base));
+        last[r] = static_cast<int>(at.at(end - 1));
     }
     const Tensor ends = plan_.count_ids.bind(backing_).slice(0, 0, static_cast<int>(batch));
     upload_pinned(ends.data, last.data(), batch * sizeof(int), device_.stream);
-    call.batch  = batch;
-    call.width  = width;
-    call.terms  = plan_.spec.prompt_terms;
+    call.batch       = group.rows;
+    call.width       = group.width;
+    call.aligned     = group.aligned;
+    call.terms       = plan_.spec.prompt_terms;
     call.int8_scores = plan_.spec.int8_scores;
     call.pv8         = plan_.spec.pv8;
-    call.words  = stage_call(rows, width, static_cast<int*>(plan_.prompt_words.bind(backing_).data), tokens,
-                             std::span(counts).first(rows.size()));
-    call.tables = static_cast<const int*>(plan_.state.tables.bind(backing_).data);
-    call.logits = logits(batch);
+    call.words       = {static_cast<int*>(plan_.prompt_words.bind(backing_).data), columns};
+    upload_pinned(call.words.base, words_.data(), CallWords::words(columns) * sizeof(int), device_.stream);
+    call.tables     = static_cast<const int*>(plan_.state.tables.bind(backing_).data);
+    call.logits     = logits(batch);
     call.logit_rows = static_cast<const int*>(ends.data);
-    call.whole      = true;
+    call.whole      = !group.aligned || columns > static_cast<std::uint32_t>(plan_.sampled.shape[0]); // the workspace splits the rounds' calls
     call.cut_lanes  = cut_lanes();
     call.selection  = TrunkCall::Selection::ByLane;
     std::array<std::uint32_t, kMaxLanes> context{}; // each lane's first column the drafter reads
@@ -468,7 +495,8 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
         if (call.taps != nullptr) {
             const std::uint32_t column = context[r];
             fills[r] = {rows[r].lane, column, l.processed + counts[r] - column,
-                        static_cast<const std::byte*>(call.taps) + (r * width + column - l.processed) * DFlash2Drafter::kFeatureRowBytes, width};
+                        static_cast<const std::byte*>(call.taps) + group.lanes[r].at(column) * DFlash2Drafter::kFeatureRowBytes,
+                        group.aligned ? 0 : group.width};
             if (snapshot_due(l, counts[r])) {
                 fill_context(fills[r]);
                 fills[r].count = 0;
@@ -486,12 +514,32 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
         if (!l.options.readout_tokens.empty()) { readouts[r] = &progress.readout.emplace(); }
         result.completed.push_back(static_cast<std::uint32_t>(r));
     }
-    constexpr std::array<std::uint32_t, kMaxLanes> kNoDrafts{};
-    result.pending.emplace(draw(rows, 1, std::span(kNoDrafts).first(rows.size()), true, masks, std::span(readouts).first(rows.size()), nullptr,
-                                std::span(fills).first(rows.size())));
+    result.pending.emplace(draw(rows, prompt_draw(rows, masks), true, masks, std::span(readouts).first(rows.size()), std::span(fills).first(rows.size())));
     result.timing = unit.finish();
     for (const SequenceHandle s : rows) { lane(s).timings.prefill_seconds += seconds(result.timing); }
     return result;
+}
+
+PendingBatch Program::chain_round(std::span<const SequenceHandle> rows, std::span<const runtime::RoundBudget> budgets, runtime::TokenMaskProvider* masks) {
+    std::array<std::uint32_t, kMaxLanes> drafts{};
+    std::array<DFlash2Drafter::Anchor, kMaxLanes> anchors{};
+    std::uint32_t proposals = 0;
+    proposal_.fill(kNotProposed);
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+        const Lane& l = lane(rows[r]);
+        // A step-constrained row reports every draw: it verifies no draft, whatever the round's other rows do.
+        if (!l.options.constraint.empty()) { continue; }
+        drafts[r] = std::min({plan_.spec.drafts, budgets[r].generated_tokens_remaining - 1, plan_.spec.context - 1 - l.processed});
+        if (drafts[r] == 0) { continue; }
+        proposal_[r]         = proposals;
+        anchors[proposals++] = {rows[r].lane, l.processed, l.tokens.back(), l.options.sampling.temperature, l.options.sampling.seed};
+    }
+    if (proposals != 0) {
+        drafter_->draft(std::span(anchors).first(proposals), device_.stream);
+        CUDA_CHECK(cudaEventRecord(drafted_, device_.stream));
+    }
+    const Drawn drawn = chain_call(rows, std::span(drafts).first(rows.size()), masks);
+    return draw(rows, drawn, false, masks, {});
 }
 
 PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<const runtime::RoundBudget> budgets,
@@ -501,9 +549,6 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
     if (rows.empty() || rows.size() != budgets.size() || rows.size() > lanes_.size()) {
         throw std::logic_error("Muse Glimmer: an invalid decode batch");
     }
-    const auto count = static_cast<std::uint32_t>(rows.size());
-    std::array<std::uint32_t, kMaxLanes> extents{};
-    std::uint32_t longest = 0, position = 0;
     bool settled = !filling_; // the round's times are its own calls' alone
     for (std::size_t r = 0; r < rows.size(); ++r) {
         Lane& l = lane(rows[r]);
@@ -516,114 +561,8 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
             prompt_call(rows[r], std::min<std::uint32_t>(plan_.spec.chunk,
                                                          static_cast<std::uint32_t>(l.tokens.size()) - 1 - l.processed), 0);
         }
-        // A step-constrained row reports every draw: it verifies no draft, whatever the round's other rows do.
-        const auto& sampling = l.options.sampling;
-        RowCopy& copy        = copies_[r];
-        copy.used            = false;
-        copy.tokens.clear();
-        if (l.options.constraint.empty()) {
-            const std::uint32_t room = std::min(budgets[r].generated_tokens_remaining - 1, plan_.spec.context - 1 - l.processed);
-            extents[r]               = std::min(plan_.spec.drafts, room);
-            if (const std::uint32_t most = std::min(plan_.spec.copies, room); most != 0) {
-                index_tokens(l, rows[r].lane, l.tokens.size());
-                auto match  = propose_copy(l, rows[r].lane, most);
-                copy.tokens = std::move(match.tokens);
-                copy.bucket   = DraftHistory::copy_bucket(match.matched);
-                copy.archived = match.archived;
-            }
-        }
-        longest  = std::max(longest, extents[r]);
-        position = std::max(position, l.processed);
     }
-    bool proposed      = longest != 0;
-    std::size_t chosen = 0; // of the policy's widths
-    std::array<DraftPolicy::Row, kMaxLanes> sources{};
-    if (policy_) {
-        for (std::size_t r = 0; r < rows.size(); ++r) {
-            DraftHistory& history = lane(rows[r]).drafting;
-            sources[r] = {.history = extents[r] != 0 ? &history : nullptr, .most = extents[r],
-                          .copies = static_cast<std::uint32_t>(copies_[r].tokens.size()), .copy_rate = history.copies[copies_[r].bucket]};
-        }
-        const auto plan = policy_->plan(std::span(sources).first(count), position);
-        proposed        = plan.proposes;
-        chosen          = plan.width;
-    }
-    proposal_.fill(kNotProposed);
-    using Clock        = std::chrono::steady_clock;
-    const auto elapsed = [](Clock::time_point began) { return std::chrono::duration<double, std::milli>(Clock::now() - began).count(); };
-    std::uint32_t width = policy_ ? widths_[chosen] : proposed ? plan_.width() : 1;
-    auto began          = Clock::now();
-    double before       = 0; // the proposal's time
-    if (proposed) {
-        std::array<DFlash2Drafter::Anchor, kMaxLanes> anchors{};
-        std::uint32_t proposals = 0;
-        for (std::size_t r = 0; r < rows.size(); ++r) {
-            if (extents[r] == 0) { continue; }
-            if (policy_ && !sources[r].proposes) { // its copy is enough
-                sources[r].history = nullptr;
-                continue;
-            }
-            const Lane& l        = lane(rows[r]);
-            proposal_[r]         = proposals;
-            anchors[proposals++] = {rows[r].lane, l.processed, l.tokens.back(), l.options.sampling.temperature, l.options.sampling.seed};
-        }
-        drafter_->draft(std::span(anchors).first(proposals), device_.stream);
-        CUDA_CHECK(cudaEventRecord(drafted_, device_.stream));
-        if (policy_) {
-            if (clock_ != nullptr) { clock_->begin_wait(); }
-            CUDA_CHECK(cudaEventSynchronize(drafted_));
-            if (clock_ != nullptr) { clock_->end_wait(); }
-            if (settled) { policy_->observe(proposals, DraftPolicy::kProposal, position, elapsed(began)); }
-            for (std::size_t r = 0; r < rows.size(); ++r) {
-                if (proposal_[r] != kNotProposed) { sources[r].probabilities = drafter_->confidence(proposal_[r]); }
-            }
-            chosen = policy_->choose(std::span(sources).first(count), position);
-            width  = widths_[chosen];
-            before = elapsed(began);
-            began  = Clock::now();
-        }
-    }
-    std::optional<SplitRound> split; // the lanes verify different numbers of drafts
-    if (policy_ && proposed) {
-        if (const auto shape = policy_->split(std::span(sources).first(count), position, chosen)) {
-            split.emplace(SplitRound{.shape = *shape, .rows = policy_->splits()[*shape]});
-            for (std::uint32_t r = 0, at = 0; r < count; at += split->of[r++] * DraftPolicy::kSplitColumns) { split->of[r] = sources[r].split, split->first[r] = at; }
-        }
-    }
-    bool drafted = false; // some row verifies the drafter's
-    for (std::size_t r = 0; r < rows.size(); ++r) {
-        const std::uint32_t most = split ? split->of[r] * DraftPolicy::kSplitColumns : width;
-        copies_[r].used = most != 1 && sources[r].copied;
-        extents[r]      = std::min(copies_[r].used ? sources[r].copies : proposal_[r] != kNotProposed ? extents[r] : 0U, most - 1);
-        drafted         = drafted || (extents[r] != 0 && !copies_[r].used);
-    }
-    std::optional<TreeRound> tree;
-    if (trees_ && count == 1 && extents[0] != 0 && (masks == nullptr || !masks->constrained(0))) {
-        const Lane& l            = lane(rows[0]);
-        const std::uint32_t room = std::min(budgets[0].generated_tokens_remaining - 1, plan_.spec.context - 1 - l.processed);
-        tree                     = plan_tree(l, rows[0].lane, sources[0], width, room, before);
-    }
-    PendingBatch batch = [&] {
-        if (tree) {
-            tree_call(rows[0], *tree);
-            std::array<SequenceHandle, kMaxTreePaths> paths{};
-            paths.fill(rows[0]);
-            return draw(std::span(paths).first(tree->paths), tree->width, std::span(tree->drafts).first(tree->paths), false, masks, {}, &*tree);
-        }
-        if (split) {
-            split_call(rows, *split, std::span(extents).first(rows.size()));
-            return draw(rows, kMaxDraftWidth, std::span(extents).first(rows.size()), false, masks, {}, nullptr, {}, &*split);
-        }
-        decode_call(rows, width, drafted);
-        return draw(rows, width, std::span(extents).first(rows.size()), false, masks, {});
-    }();
-    if (tree && settled) {
-        trees_->observe(tree->shape, position, elapsed(began));
-    } else if (split && settled) {
-        policy_->observe_split(split->shape, position, elapsed(began));
-    } else if (policy_ && settled) {
-        policy_->observe(count, chosen, position, elapsed(began));
-    }
+    PendingBatch batch = policy_ ? tree_round(rows, budgets, settled, masks) : chain_round(rows, budgets, masks);
     batch.timing_      = unit.finish();
     const double spent = seconds(batch.timing_);
     for (const SequenceHandle s : rows) {
@@ -685,31 +624,88 @@ ConstrainedDraw Program::constrained_draw(const Lane& l, std::uint32_t slot) con
     return draw;
 }
 
-PendingBatch Program::draw(std::span<const SequenceHandle> rows, std::uint32_t width, std::span<const std::uint32_t> extents,
-                           bool prefill, runtime::TokenMaskProvider* provider, std::span<PromptReadout* const> readouts, const TreeRound* tree,
-                           std::span<const ContextFill> fills, const SplitRound* split) {
-    const auto stream           = device_.stream;
-    // A row's columns lie at first_of(r), `width` of them unless the call is split; its tokens in the batch at r * width.
-    const std::uint32_t columns = split != nullptr ? split->rows * DraftPolicy::kSplitColumns : static_cast<std::uint32_t>(rows.size()) * width;
-    const auto first_of         = [&](std::size_t r) { return split != nullptr ? std::size_t{split->first[r]} : r * width; };
-    const int n                 = static_cast<int>(columns);
-    const auto mask_words       = static_cast<std::size_t>(plan_.masks.shape[0]);
-    Tensor output               = plan_.sampled.bind(backing_).slice(0, 0, n);
-    const Tensor positions      = plan_.sample_positions.bind(backing_).slice(0, 0, n);
-    const Tensor status         = plan_.nonfinite.bind(backing_).slice(0, 0, n);
-    auto* const configs         = static_cast<ops::SamplingConfig*>(plan_.configs.bind(backing_).data);
-    auto* const device_masks    = static_cast<std::uint32_t*>(plan_.masks.bind(backing_).data);
-    auto* const device_counts   = static_cast<std::int32_t*>(plan_.counts.bind(backing_).data);
+Program::Drawn Program::prompt_draw(std::span<const SequenceHandle> rows, runtime::TokenMaskProvider* masks) const {
+    Drawn drawn;
+    drawn.columns = static_cast<std::uint32_t>(rows.size());
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+        drawn.first[r] = static_cast<std::uint32_t>(r);
+        drawn.kinds[r] = draw_kind(lanes_[rows[r].lane], masks != nullptr && masks->constrained(r));
+        if (drawn.kinds[r] == DrawKind::Winner) { drawn.kinds[r] = DrawKind::Greedy; } // the prompt's head leaves none
+    }
+    return drawn;
+}
+
+void Program::draw_columns(const Drawn& drawn, std::span<const SequenceHandle> rows, std::int32_t purpose) {
+    // Each column's route: a column past a row's drafts, or in no row, is drawn for nobody, with its neighbours.
+    std::array<DrawKind, kMaxVerifyColumns> kinds;
+    std::array<bool, kMaxVerifyColumns> limited{};
+    kinds.fill(DrawKind::Winner);
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+        const auto& s = lane(rows[r]).options.sampling;
+        for (std::uint32_t c = drawn.first[r]; c <= drawn.first[r] + drawn.drafts[r]; ++c) {
+            kinds[c]   = drawn.kinds[r];
+            limited[c] = s.temperature > 0 && (s.top_k > 0 || s.top_p < 1 || s.min_p > 0);
+        }
+    }
+    auto* const configs = static_cast<ops::SamplingConfig*>(plan_.configs.bind(backing_).data);
+    for (std::uint32_t first = 0; first < drawn.columns;) {
+        if (kinds[first] == DrawKind::Winner) {
+            ++first;
+            continue;
+        }
+        // As far as one route goes: a greedy column takes any, and a gap between two rows of a route ends with them.
+        DrawKind route   = kinds[first];
+        bool sampled     = route != DrawKind::Greedy, limits = limited[first];
+        std::uint32_t end = first + 1;
+        for (std::uint32_t c = end; c < drawn.columns; ++c) {
+            if (kinds[c] == DrawKind::Winner) {
+                if (!drawn.trees) { continue; } // a chain's spare columns
+                break;
+            }
+            if (kinds[c] != DrawKind::Greedy && route != DrawKind::Greedy && kinds[c] != route) { break; }
+            if (kinds[c] != DrawKind::Greedy) { route = kinds[c], sampled = true; }
+            limits = limits || limited[c];
+            end    = c + 1;
+        }
+        const int at = static_cast<int>(first), n = static_cast<int>(end - first);
+        Tensor columns         = plan_.logits.bind(backing_).slice(1, at, n);
+        Tensor output          = plan_.sampled.bind(backing_).slice(0, at, n);
+        const Tensor positions = plan_.sample_positions.bind(backing_).slice(0, at, n);
+        if (route == DrawKind::Small) { // the draw of the general route below
+            const DeviceSpan work = plan_.sample_top.bind(backing_);
+            ops::sample_top_k(columns, output, kVocab, configs + first, positions, purpose, work.data, work.bytes, device_.stream);
+        } else {
+            if (limits) {
+                Tensor support = plan_.support.bind(backing_).slice(1, at, n);
+                ops::sampling_support(columns, kVocab, configs + first, support, device_.stream);
+            }
+            WorkspaceArena scratch(plan_.sample.bind(backing_));
+            ops::sample(columns, output, kVocab, configs + first, positions, purpose, scratch, device_.stream, sampled);
+        }
+        first = end;
+    }
+}
+
+PendingBatch Program::draw(std::span<const SequenceHandle> rows, const Drawn& drawn, bool prefill, runtime::TokenMaskProvider* provider,
+                           std::span<PromptReadout* const> readouts, std::span<const ContextFill> fills) {
+    const auto stream         = device_.stream;
+    const std::uint32_t total = drawn.columns;
+    const int n               = static_cast<int>(total);
+    const auto mask_words     = static_cast<std::size_t>(plan_.masks.shape[0]);
+    const Tensor output       = plan_.sampled.bind(backing_).slice(0, 0, n);
+    const Tensor positions    = plan_.sample_positions.bind(backing_).slice(0, 0, n);
+    const Tensor status       = plan_.nonfinite.bind(backing_).slice(0, 0, n);
+    auto* const configs       = static_cast<ops::SamplingConfig*>(plan_.configs.bind(backing_).data);
+    auto* const device_masks  = static_cast<std::uint32_t*>(plan_.masks.bind(backing_).data);
+    auto* const device_counts = static_cast<std::int32_t*>(plan_.counts.bind(backing_).data);
+    const CallWords words{static_cast<int*>(plan_.call_words.bind(backing_).data), total}; // of a decode call
     PendingBatch batch;
     batch.rows_    = rows.size();
-    batch.width_   = width;
+    batch.width_   = drawn.stride;
     batch.prefill_ = prefill;
-    if (split != nullptr) { batch.split_ = {split->rows, split->of}; }
     std::array<ops::SamplingConfig, kMaxVerifyColumns> host{};
     std::array<std::int32_t, kMaxVerifyColumns> at{};
     std::array<std::uint64_t, kMaxLanes> dead{};
-    bool sampled = false, limited = false, drafts_read = width == 1;
-    bool small = true; // every row draws from a small top-k, or greedily
     // Readouts stay on the device; the lossless route's, and one beside a step's record, come from the host's copy of the row.
     const auto readout_of = [&](std::size_t r) { return r < readouts.size() ? readouts[r] : nullptr; };
     const auto on_device  = [&](std::size_t r) {
@@ -731,47 +727,50 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, std::uint32_t w
         Tensor work = plan_.readout_work.bind(backing_).slice(1, 0, n), record = plan_.readout_record.bind(backing_).slice(1, 0, n);
         upload_pinned(staged.data, ids.data(), staged.bytes(), stream);
         upload_pinned(sizes.data, asked.data(), sizes.bytes(), stream);
-        ops::readout_logits(logits(columns), staged, sizes, kVocab, work, record, stream);
+        ops::readout_logits(logits(total), staged, sizes, kVocab, work, record, stream);
         CUDA_CHECK(cudaMemcpyAsync(readout_.data(), record.data, record.bytes(), cudaMemcpyDeviceToHost, stream));
     }
     std::array<ops::TokenPenalty, kMaxVerifyColumns> penalties{};
-    bool penalised = false;
+    bool penalised = false, sampled = false, winners = false;
     std::array<bool, kMaxLanes> recorded{}; // the row's step was constrained on the device
-    const auto proposal = [&](std::size_t r) { // a row's drafts or its copy, as the host holds them after the round
-        return extents[r] == 0    ? std::span<const TokenId>{}
-               : tree != nullptr  ? std::span<const TokenId>(tree->tokens[r]).subspan(1, extents[r])
-               : copies_[r].used  ? std::span<const TokenId>(copies_[r].tokens).first(extents[r])
-                                  : drafter_->host_drafts(proposal_[r]).first(extents[r]);
-    };
-    const auto drafts = [&](std::size_t r) { // the same before it: the host waits for the drafter's
-        if (!drafts_read && tree == nullptr && extents[r] != 0 && !copies_[r].used) {
+    bool drafts_read = drawn.trees; // a tree's drafts are the host's already
+    std::array<TokenId, kMaxLaneColumns> line{};
+    const auto drafts = [&](std::size_t r) { // a chain's drafts, for a row whose sampling depends on them: the host waits for the drafter's
+        if (!drafts_read && drawn.drafts[r] != 0) {
             if (clock_ != nullptr) { clock_->begin_wait(); }
             CUDA_CHECK(cudaEventSynchronize(drafted_));
             if (clock_ != nullptr) { clock_->end_wait(); }
             drafts_read = true;
         }
-        return proposal(r);
+        if (!drawn.trees) { return drawn.drafts[r] == 0 ? std::span<const TokenId>{} : drafter_->host_drafts(proposal_[r]).first(drawn.drafts[r]); }
+        for (std::uint32_t c = 1; c <= drawn.drafts[r]; ++c) { line[c - 1] = drafts_[r].tree.node(c).token; }
+        return std::span<const TokenId>(line).first(drawn.drafts[r]);
     };
-    // Past a row's drafts: a greedy draw nobody reads.
-    for (std::uint32_t c = 0; c < columns; ++c) { host[c].nonfinite = static_cast<std::int32_t*>(status.data) + c; }
+    // A column no row has: a greedy draw nobody reads.
+    for (std::uint32_t c = 0; c < total; ++c) { host[c].nonfinite = static_cast<std::int32_t*>(status.data) + c; }
     for (std::size_t r = 0; r < rows.size(); ++r) {
         const Lane& l        = lane(rows[r]);
         const auto& s        = l.options.sampling;
-        const auto ban       = provider != nullptr ? provider->reasoning_ban(tree != nullptr ? 0 : r) : runtime::ReasoningBan{};
+        const auto ban       = provider != nullptr ? provider->reasoning_ban(r) : runtime::ReasoningBan{};
         const auto& steps    = l.options.constraint;
-        const bool grammar   = provider != nullptr && tree == nullptr && provider->constrained(r);
+        const bool grammar   = provider != nullptr && provider->constrained(r); // of a tree round: a tree of one line
         const bool penalized = s.presence_penalty != 0 || s.frequency_penalty != 0;
-        const std::size_t base = first_of(r);
+        const std::size_t base = drawn.first[r];
+        const std::uint32_t last = drawn.drafts[r];
         batch.sequences_[r]    = rows[r];
-        batch.offered_[r]      = extents[r];
-        batch.copied_[r]       = extents[r] != 0 && copies_[r].used;
-        const auto words       = std::span(masks_).subspan(base * mask_words, (extents[r] + 1) * mask_words);
+        batch.offered_[r]      = last;
+        draws_[r]              = {};
+        if (drawn.kinds[r] == DrawKind::Winner) { // the head has drawn it
+            winners = true;
+            continue;
+        }
+        sampled                = true;
+        const auto row_masks   = std::span(masks_).subspan(base * mask_words, (last + 1) * mask_words);
         bool masked            = grammar;
         if (grammar) {
-            dead[r] = provider->fill(r, drafts(r), words, {}).dead;
-            provider->uploaded(r, words.size_bytes());
+            dead[r] = provider->fill(r, drafts(r), row_masks, {}).dead;
+            provider->uploaded(r, row_masks.size_bytes());
         }
-        draws_[r] = {};
         PromptReadout* const readout = on_device(r) ? nullptr : readout_of(r);
         recorded[r] = !steps.empty() && readout == nullptr && !steps.capture_logits && !plan_.spec.lossless;
         if (recorded[r]) { constrain_column(l, rows[r].lane, static_cast<std::uint32_t>(base)); }
@@ -789,17 +788,19 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, std::uint32_t w
             if (!steps.empty()) {
                 const std::size_t step = l.tokens.size() - l.prompt;
                 draws_[r]              = describe(steps, step, host_logits_);
-                std::ranges::fill(words, 0U);
-                for (const TokenId id : steps.steps.at(step)) { words[static_cast<std::size_t>(id) / 32] |= 1U << (id % 32); }
+                std::ranges::fill(row_masks, 0U);
+                for (const TokenId id : steps.steps.at(step)) { row_masks[static_cast<std::size_t>(id) / 32] |= 1U << (id % 32); }
                 masked = true;
             }
         }
-        if (masked) { upload_pinned(device_masks + base * mask_words, words.data(), words.size_bytes(), stream); }
-        bool closed = false; // a draft before the column closed the reasoning
-        for (std::uint32_t c = 0; c <= extents[r]; ++c) {
-            auto& config = host[base + c];
-            at[base + c] = static_cast<std::int32_t>(l.processed + c);
-            closed = closed || (c != 0 && ban.active() && drafts(r)[c - 1] == ban.close);
+        if (masked) { upload_pinned(device_masks + base * mask_words, row_masks.data(), row_masks.size_bytes(), stream); }
+        std::array<bool, kMaxLaneColumns> closed{}; // a draft on the path to the column closed the reasoning
+        for (std::uint32_t c = 0; c <= last; ++c) {
+            const auto* const node    = drawn.trees ? &drafts_[r].tree.node(c) : nullptr;
+            const std::uint32_t depth = node != nullptr ? node->depth : c, parent = node != nullptr ? node->parent : c - 1;
+            auto& config       = host[base + c];
+            at[base + c]       = static_cast<std::int32_t>(l.processed + depth);
+            closed[c]          = c != 0 && ban.active() && (closed[parent] || (node != nullptr ? node->token : drafts(r)[c - 1]) == ban.close);
             config.temperature = s.temperature;
             config.top_k       = s.top_k;
             config.top_p       = s.top_p;
@@ -809,57 +810,47 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, std::uint32_t w
             // sample() itself keeps at most twenty candidates: every sampled row draws from the whole vocabulary instead,
             // its limits applied by the support mask, so a row draws the same whatever its batch holds.
             config.full_vocabulary = s.temperature > 0;
-            if (penalized) { // applied to the logits: the column's counts are the lane's and the drafts before it
+            if (penalized) { // applied to the logits: the column's counts are the lane's and the drafts on its path
                 penalties[base + c] = {device_counts + static_cast<std::size_t>(rows[r].lane) * kVocab, s.presence_penalty, s.frequency_penalty,
-                                       static_cast<std::int32_t>(c)};
+                                       static_cast<std::int32_t>(depth), node != nullptr ? words.ancestors() + (base + c) * kTargetNodeDepth : nullptr,
+                                       static_cast<std::int32_t>(base)};
                 penalised           = true;
             }
             if (masked) { config.mask = ops::SamplingMask{device_masks + (base + c) * mask_words, 0}; }
-            config.reasoning_close    = closed ? -1 : ban.close;
+            config.reasoning_close    = closed[c] ? -1 : ban.close;
             config.reasoning_ends[0]  = ban.ends[0];
             config.reasoning_ends[1]  = ban.ends[1];
             config.reasoning_withheld = ban.withheld;
         }
-        sampled = sampled || s.temperature > 0;
-        small   = small && ops::sample_top_k_admits(s.temperature, s.top_k);
-        limited = limited || (s.temperature > 0 && (s.top_k > 0 || s.top_p < 1 || s.min_p > 0));
     }
-    upload_pinned(configs, host.data(), columns * sizeof(host[0]), stream);
-    upload_pinned(positions.data, at.data(), columns * sizeof(at[0]), stream);
-    CUDA_CHECK(cudaMemsetAsync(status.data, 0, status.bytes(), stream));
-    if (penalised) {
-        const auto* const own = static_cast<const ops::TokenPenalty*>(plan_.penalties.bind(backing_).data);
-        upload_pinned(plan_.penalties.bind(backing_).data, penalties.data(), columns * sizeof(penalties[0]), stream);
-        Tensor adjusted = logits(columns);
-        ops::apply_token_penalties(adjusted, kVocab, own, prefill ? nullptr : CallWords{static_cast<int*>(plan_.call_words.bind(backing_).data), columns}.ids(), stream);
-    }
-    const std::int32_t purpose = prefill ? ops::kSamplePurposePrefill : ops::kSamplePurposeDecode;
-    if (limited && small) { // the draw of the general route below
-        const DeviceSpan work = plan_.sample_top.bind(backing_);
-        ops::sample_top_k(logits(columns), output, kVocab, configs, positions, purpose, work.data, work.bytes, stream);
-    } else {
-        if (limited) {
-            Tensor support = plan_.support.bind(backing_).slice(1, 0, n);
-            ops::sampling_support(logits(columns), kVocab, configs, support, stream);
+    Readback& back = readback();
+    if (sampled) {
+        upload_pinned(configs, host.data(), total * sizeof(host[0]), stream);
+        upload_pinned(positions.data, at.data(), total * sizeof(at[0]), stream);
+        CUDA_CHECK(cudaMemsetAsync(status.data, 0, status.bytes(), stream));
+        if (penalised) {
+            const auto* const own = static_cast<const ops::TokenPenalty*>(plan_.penalties.bind(backing_).data);
+            upload_pinned(plan_.penalties.bind(backing_).data, penalties.data(), total * sizeof(penalties[0]), stream);
+            Tensor adjusted = logits(total);
+            ops::apply_token_penalties(adjusted, kVocab, own, prefill ? nullptr : words.ids(), stream);
         }
-        WorkspaceArena scratch(plan_.sample.bind(backing_));
-        ops::sample(logits(columns), output, kVocab, configs, positions, purpose, scratch, stream, sampled);
+        draw_columns(drawn, rows, prefill ? ops::kSamplePurposePrefill : ops::kSamplePurposeDecode);
+        CUDA_CHECK(cudaMemcpyAsync(back.tokens.data(), output.data, output.bytes(), cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaMemcpyAsync(back.errors.data(), status.data, status.bytes(), cudaMemcpyDeviceToHost, stream));
     }
-    auto* const tokens = static_cast<std::int32_t*>(readback_.data());
-    auto* const errors = tokens + kMaxVerifyColumns;
-    CUDA_CHECK(cudaMemcpyAsync(tokens, output.data, output.bytes(), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaMemcpyAsync(errors, status.data, status.bytes(), cudaMemcpyDeviceToHost, stream));
-    const std::uint32_t* const flags = plan_.state.unpackable_flags(backing_);
-    auto* const unpackable           = reinterpret_cast<std::uint32_t*>(errors + kMaxVerifyColumns);
-    if (flags != nullptr) { CUDA_CHECK(cudaMemcpyAsync(unpackable, flags, lanes_.size() * sizeof(*flags), cudaMemcpyDeviceToHost, stream)); }
-    if (!prefill && drafter_ && tree == nullptr) {
+    if (winners) { CUDA_CHECK(cudaMemcpyAsync(back.winners.data(), plan_.winners.bind(backing_).data, total * sizeof(ops::HeadWinner), cudaMemcpyDeviceToHost, stream)); }
+    if (const std::uint32_t* const flags = plan_.state.unpackable_flags(backing_)) {
+        CUDA_CHECK(cudaMemcpyAsync(back.unpackable.data(), flags, lanes_.size() * sizeof(*flags), cudaMemcpyDeviceToHost, stream));
+        if (drawn.trees) { CUDA_CHECK(cudaMemcpyAsync(back.unpackable_columns.data(), flags + lanes_.size(), total * sizeof(*flags), cudaMemcpyDeviceToHost, stream)); }
+    }
+    if (!prefill && drafter_) {
         // While the host reads the draw and decides, the GPU projects the round's columns for the drafter: commit() then stores the
         // accepted ones' keys and values.
         CUDA_CHECK(cudaEventRecord(drawn_, stream));
-        if (split != nullptr) {
-            drafter_->project(split->rows, taps(), DraftPolicy::kSplitColumns, stream);
+        if (drawn.trees) {
+            drafter_->project_paths(taps(), total, stream);
         } else {
-            drafter_->project(rows.size(), taps(), width, stream);
+            drafter_->project(rows.size(), taps(), drawn.stride, stream);
         }
         if (clock_ != nullptr) { clock_->begin_wait(); }
         CUDA_CHECK(cudaEventSynchronize(drawn_));
@@ -876,60 +867,103 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, std::uint32_t w
         if (clock_ != nullptr) { clock_->end_wait(); }
     }
     for (std::size_t r = 0; r < rows.size(); ++r) {
+        const std::size_t base = drawn.first[r];
+        for (std::uint32_t c = 0; drawn.kinds[r] == DrawKind::Winner && c <= drawn.drafts[r]; ++c) {
+            back.errors[base + c] = back.winners[base + c].token < 0 ? 1 : 0;
+            back.tokens[base + c] = std::max(back.winners[base + c].token, 0);
+        }
         if (recorded[r]) { draws_[r] = constrained_draw(lane(rows[r]), rows[r].lane); }
-        if (!on_device(r) || errors[first_of(r)] != 0) { continue; }
+        if (!on_device(r) || back.errors[base] != 0) { continue; }
         const auto* const record = static_cast<const float*>(readout_.data()) + r * ops::kReadoutRecord;
         PromptReadout& readout   = *readout_of(r);
         readout.top_logprob      = record[0];
         readout.top_token        = static_cast<TokenId>(record[1]);
         readout.logprobs.assign(record + 2, record + 2 + lane(rows[r]).options.readout_tokens.size());
     }
-    std::array<std::uint32_t, kMaxLanes> reached{}; // the drafts a row accepted
+    license(batch, rows, drawn, dead);
+    if (drawn.trees) { settle_paths(rows, batch); }
+    batch.owner_  = this;
+    batch.serial_ = pending_ = ++serial_;
+    return batch;
+}
+
+void Program::license(PendingBatch& batch, std::span<const SequenceHandle> rows, const Drawn& drawn, std::span<const std::uint64_t> dead) {
+    Readback& back     = readback();
+    const bool flagged = plan_.state.unpackable_flags(backing_) != nullptr;
+    if (drawn.trees) { batch.paths_.columns = drawn.columns; }
     for (std::size_t r = 0; r < rows.size(); ++r) {
-        const std::size_t base = first_of(r);
-        if (runtime::testing::take_nonfinite_fault()) { errors[base] = 1; }
-        const auto offered  = proposal(r);
+        Lane& l                  = lane(rows[r]);
+        const std::size_t base   = drawn.first[r];
+        const std::uint32_t last = drawn.drafts[r];
+        const DraftTree* const tree = drawn.trees ? &drafts_[r].tree : nullptr;
+        if (runtime::testing::take_nonfinite_fault()) { back.errors[base] = 1; }
+        const auto offered = tree == nullptr && last != 0 ? drafter_->host_drafts(proposal_[r]).first(last) : std::span<const TokenId>{};
+        auto& path          = batch.paths_.of[r];
         std::uint32_t count = 0;
-        // Each column is the target's own draw after the drafts before it: the first that differs from its draft, or the
-        // one past the last draft, ends the row.
-        for (std::uint32_t c = 0; c <= extents[r]; ++c) {
-            reached[r] = c;
+        // Each column is the target's own draw after the drafts on its path: the first that no draft after it matches ends the row.
+        for (std::uint32_t c = 0;;) {
             if ((dead[r] >> c & 1U) != 0) {
                 batch.failures_[r] = runtime::PendingRowFailure::ConstraintDeadEnd;
-            } else if (errors[base + c] != 0) {
+            } else if (back.errors[base + c] != 0) {
                 batch.failures_[r] = runtime::PendingRowFailure::NonFiniteLogits;
             }
             // A row the round keeps, or one of before; a rejected column's means nothing.
-            if (flags != nullptr && unpackable[rows[r].lane] <= lane(rows[r]).processed + c && batch.failures_[r] == runtime::PendingRowFailure::None) {
+            const std::uint32_t own = ~std::uint32_t{0};
+            if (flagged && batch.failures_[r] == runtime::PendingRowFailure::None &&
+                (back.unpackable[rows[r].lane] <= l.processed + count || (tree != nullptr && back.unpackable_columns[base + c] != own))) {
                 batch.failures_[r] = runtime::PendingRowFailure::UnpackableKv;
             }
             if (batch.failures_[r] != runtime::PendingRowFailure::None) {
                 // Non-finite state may lie in what the request published: its release takes that back.
-                lane(rows[r]).prefix.withdraw = batch.failures_[r] == runtime::PendingRowFailure::NonFiniteLogits;
+                l.prefix.withdraw = batch.failures_[r] == runtime::PendingRowFailure::NonFiniteLogits;
                 break;
             }
-            batch.tokens_[r * width + count++] = static_cast<TokenId>(tokens[base + c]);
-            if (c == extents[r] || tokens[base + c] != offered[c]) { break; }
+            const auto token = static_cast<TokenId>(back.tokens[base + c]);
+            path[count]      = static_cast<std::uint8_t>(c);
+            batch.tokens_[r * drawn.stride + count++] = token;
+            std::uint32_t next = last + 1;
+            if (tree == nullptr) {
+                next = c < last && offered[c] == token ? c + 1 : next;
+            } else {
+                for (std::uint32_t n = c + 1; n <= last; ++n) {
+                    if (tree->node(n).parent == c && tree->node(n).token == token) {
+                        next = n;
+                        break;
+                    }
+                }
+            }
+            if (next > last) { break; }
+            c = next;
         }
         // Only a rejected column can have set the flag of a row that goes on.
-        if (flags != nullptr && unpackable[rows[r].lane] != ~std::uint32_t{0} && batch.failures_[r] == runtime::PendingRowFailure::None) {
+        if (flagged && back.unpackable[rows[r].lane] != ~std::uint32_t{0} && batch.failures_[r] == runtime::PendingRowFailure::None) {
             clear_unpackable(rows[r].lane);
-        }
-        if (policy_ && tree == nullptr && extents[r] != 0 && batch.failures_[r] == runtime::PendingRowFailure::None) {
-            DraftHistory& history = lane(rows[r]).drafting;
-            if (copies_[r].used) {
-                DraftPolicy::learn_copy(history, copies_[r].bucket, extents[r], count - 1);
-            } else {
-                DraftPolicy::learn(history, drafter_->confidence(proposal_[r]), extents[r], count - 1);
-            }
         }
         // A failed row still holds one placeholder: the Engine decides every row of a round.
         batch.licensed_[r] = static_cast<std::int32_t>(std::max(count, 1U));
+        if (tree == nullptr) { continue; }
+        auto& paths     = batch.paths_;
+        paths.first[r]  = static_cast<std::uint32_t>(base);
+        paths.copies[r] = tree->copies().size() > 1;
+        for (std::uint32_t n = 1, main = 0; n <= last; ++n) {
+            const auto& node = tree->node(n);
+            if (node.copy != DraftTree::kNoCopy) {
+                ++paths.copied[r];
+                paths.archived[r] = paths.archived[r] || tree->copies()[node.copy].archived;
+            }
+            if (node.parent == main && !node.side) { main = n, ++paths.chain[r]; }
+        }
+        for (std::uint32_t d = 1; d < count; ++d) {
+            const auto& node = tree->node(path[d]);
+            using Mark       = PendingBatch::Paths::Mark;
+            const bool copied = node.copy != DraftTree::kNoCopy;
+            paths.marks[r][d] = static_cast<std::uint8_t>((copied ? Mark::kCopied : 0) | (copied && tree->copies()[node.copy].archived ? Mark::kArchived : 0) |
+                                                          (copied && node.copy != 0 ? Mark::kSecond : 0) | (node.side ? Mark::kSide : 0));
+        }
+        if (last != 0 && batch.failures_[r] == runtime::PendingRowFailure::None) {
+            l.drafting.learn(*tree, last + 1, std::span(path).first(count), std::span<const TokenId>(batch.tokens_).subspan(r * drawn.stride, count));
+        }
     }
-    if (tree != nullptr) { settle_tree(batch, *tree, std::span(reached).first(rows.size())); }
-    batch.owner_  = this;
-    batch.serial_ = pending_ = ++serial_;
-    return batch;
 }
 
 } // namespace infernix::models::muse_glimmer

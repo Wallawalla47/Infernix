@@ -173,6 +173,15 @@ void Program::plan_prefix(Lane& next, std::uint32_t reused, std::uint32_t target
     p.path.reserve(next.prompt / pc::kBlockTokens);
     p.taps = pc::plan_taps(next.prompt, reused, next.source->tap_hints, {}, next.source->media_exclusions, prefix_->taps());
     std::erase_if(p.taps, [&](const pc::PlannedTap& tap) { return tap.position <= target; });
+    // Cutting the prompt for a snapshot takes a call more: only for one the Host store has room for or values above what it holds.
+    std::uint32_t last = reused;
+    std::erase_if(p.taps, [&](const pc::PlannedTap& tap) {
+        const bool cuts = tap.placement == pc::TapPlacement::Exact && tap.position + capture_reach() < next.prompt;
+        const bool tail = tap.position % pc::kBlockTokens != 0;
+        if (cuts && !prefix_->index().has_host_image_room(tail, prefix_->index().estimate_priority(last, tap.position, tail))) { return true; }
+        last = std::max(last, tap.position);
+        return false;
+    });
 }
 
 void Program::restore_prefix(Lane& l, std::uint32_t slot, const SourceCandidate& source, bool resumed) {

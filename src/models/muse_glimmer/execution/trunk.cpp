@@ -167,7 +167,7 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
     const std::uint32_t row_count = call.batch * call.width;
     const bool wide               = call.width > kRingSpareRows; // its local rows do not fit the ring's spare unit
     if (call.batch == 0 || call.batch > CallWords::kLaneWords || call.width == 0 || row_count > call.words.capacity ||
-        (wide && (call.batch != 1 || call.replayed || call.paths != nullptr)) || !call.words.base || !call.tables ||
+        (wide && (call.batch != 1 || call.replayed)) || (call.nodes && (call.width != kNodeColumns || call.whole)) || !call.words.base || !call.tables ||
         (call.logits.data && static_cast<std::uint32_t>(call.logits.ne[1]) > row_count) || call.begin >= call.end || call.end > kTargetLayers) {
         throw std::invalid_argument("Muse Glimmer: invalid trunk call");
     }
@@ -229,6 +229,9 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
     };
 
     if (call.begin == 0) {
+        if (std::uint32_t* const flags = state.unpackable_flags(backing); flags != nullptr && call.nodes) {
+            CUDA_CHECK(cudaMemsetAsync(flags + state.lanes, 0xFF, row_count * sizeof(*flags), stream));
+        }
         kernels::embedding(w.ids(), embedding_, normed, stream);
         kernels::scale_free_rms(normed, x, eps, stream);
         if (call.embedded != nullptr) { (*call.embedded)(x); }
@@ -238,20 +241,13 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
     for (std::uint32_t i = call.begin; i < call.end; ++i) {
         const Layer& layer   = layers_[i];
         const bool global    = target_global_layer(i);
-        const bool trial     = (wide || call.paths != nullptr) && !global;
+        const bool trial     = wide && !global;
         const TargetPlanes h = state.planes(backing, i);
         ops::linear(normed, layer.qkvg, part, dense, scratch, stream);
         adapt(i, LoraSite::AttentionInput, normed, part);
         // The call's keys and values go straight to their history rows, but a wide call's local ones would overwrite
         // history its first rows still read: those wait beside it.
-        // A tree's paths keep theirs apart for the round.
-        const auto own = [&](std::size_t at, std::size_t plane) {
-            if (!trial) { return Tensor{}; }
-            if (call.paths == nullptr) { return temporary(at, KV); }
-            return Tensor(static_cast<std::byte*>(call.paths) + (2 * std::size_t{i - i / 4} + plane) * row_count * kKvRowBytes, DType::BF16,
-                          {KV, rows});
-        };
-        Tensor key = own(s.key, 0), value = own(s.value, 1);
+        Tensor key = trial ? temporary(s.key, KV) : Tensor{}, value = trial ? temporary(s.value, KV) : Tensor{};
         const kernels::CacheRows to{trial ? static_cast<std::uint16_t*>(key.data) : h.key,
                                     trial ? static_cast<std::uint16_t*>(value.data) : h.value,
                                     trial ? nullptr : global ? w.page_rows() : w.ring_rows(), h.key_scales, h.value_scales};
@@ -259,8 +255,11 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
         if (codec == ops::inkling2::KvCodec::Bf16 || codec == ops::inkling2::KvCodec::Int8G64) {
             kernels::qkv_rows(part, rope, query, to, eps, static_cast<float>(config_.qk_scale_factor), !global, stream);
         } else {
-            kernels::coded_rows(codec, part, query, to, eps, static_cast<float>(config_.qk_scale_factor),
-                                {state.unpackable_flags(backing), w.lanes(), w.positions(), static_cast<int>(call.width)}, stream);
+            // A node's row is its column's: whether it has a packed form counts only on the accepted path.
+            std::uint32_t* const flags = state.unpackable_flags(backing);
+            const kernels::PackedFlags packed = call.nodes ? kernels::PackedFlags{flags != nullptr ? flags + state.lanes : nullptr, nullptr, w.positions(), 1}
+                                                           : kernels::PackedFlags{flags, w.lanes(), w.positions(), static_cast<int>(call.width)};
+            kernels::coded_rows(codec, part, query, to, eps, static_cast<float>(config_.qk_scale_factor), packed, stream);
         }
         int first = 0; // of the rows that go on
         static_assert(target_global_layer(kTargetLayers - 1)); // its keys and values are in the history already
@@ -298,13 +297,15 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
         attention.ring_slots     = kTargetRingSlots;
         attention.lane_rows      = kRingLaneRows;
         attention.whole          = call.whole;
+        attention.aligned        = call.aligned;
         attention.codec          = codec;
         attention.history_ks     = h.key_scales;
         attention.history_vs     = h.value_scales;
         attention.int8_scores    = codec == ops::inkling2::KvCodec::Int8G64 && call.int8_scores;
         attention.pv8            = codec == ops::inkling2::KvCodec::Int8G64 && call.pv8;
+        if (call.nodes) { attention.nodes = w.positions(), attention.lasts = w.lasts(), attention.ancestors = w.ancestors(); }
         target_attention(attention, p + s.attention, s.attention_bytes, stream);
-        if (trial && call.paths == nullptr) { // only the ring's last positions can be read again
+        if (trial) { // only the ring's last positions can be read again
             const int kept = std::min(rows, static_cast<int>(kTargetRingSlots)), from = rows - kept;
             kernels::store_rows(key.slice(1, from, kept), value.slice(1, from, kept), w.ring_rows() + from, h.key, h.value,
                                 stream);
@@ -364,6 +365,12 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
         if (call.logit_rows != nullptr) {
             from = branch.slice(1, 0, columns);
             kernels::take_rows(x, call.logit_rows, from, stream);
+        }
+        if (call.winners != nullptr && call.logit_rows == nullptr && columns == rows && columns >= ops::kHeadWinnerMinColumns) {
+            ops::rmsnorm(from, final_norm_, static_cast<float>(config_.rms_norm_eps), false, last, stream);
+            ops::rg16_head(last, head_, {static_cast<float>(config_.output_multiplier), static_cast<float>(config_.final_logit_softcap), route_.bf16_logits},
+                           w.head(), logits, call.winners, scratch, stream);
+            return;
         }
         head(from, last, logits, scratch, stream);
     }

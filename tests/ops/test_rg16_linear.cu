@@ -21,6 +21,10 @@
 // rounding of elements more than 13 binades below their column's largest (design §16.2.1).
 // Non-finite columns are excluded (the exact check covers them).
 //
+// rg16_head: every logit within four units in the last place of cap tanh(m y / cap) in FP64, y the exact oracle's output; each
+// column's winner the best of its own logits, tokens excluded and NaN ones passed over, whether they are stored or not; a column
+// that stores none leaves them as they were.
+//
 // linear_topk over the head (its NVFP4 profile): every column's sixteen best rows below
 // valid_rows (248077) of the exact oracle, in descending score with ties to the lower row, ids
 // exactly and scores bit for bit, at the widths of a DFlash2 proposal (16 columns per request) and
@@ -327,6 +331,78 @@ void run(const Matrix& m, int columns, bool with_inf, std::mt19937& rng, const s
     cudaFree(d_x);
 }
 
+void run_head(const Matrix& head, int columns, bool bf16, std::mt19937& rng) {
+    constexpr float kMultiplier = 0.25F, kCap = 30.0F;
+    auto x = fixtures::wide_range_activations(rng, columns, head.k);
+    for (std::size_t i = 0; i < x.size(); ++i) { x[i] = static_cast<std::uint16_t>(x[i] & 0x807F) | static_cast<std::uint16_t>((124 + rng() % 5) << 7); } // outputs of a head's size
+    if (columns > 5) { x[static_cast<std::size_t>(5) * head.k + 77] = 0x7F80; }                                                                   // one column without a winner
+    const auto exact = exact_oracle(head, x, columns);
+    std::uint16_t* d_x = nullptr;
+    float* d_logits    = nullptr;
+    void *d_columns = nullptr, *d_winners = nullptr, *d_workspace = nullptr;
+    const std::size_t ws = infernix::ops::rg16_linear_workspace_bytes(head.rows, head.k, columns), T = static_cast<std::size_t>(columns);
+    cuda_check(cudaMalloc(&d_x, x.size() * 2), "cudaMalloc");
+    cuda_check(cudaMemcpy(d_x, x.data(), x.size() * 2, cudaMemcpyHostToDevice), "cudaMemcpy");
+    cuda_check(cudaMalloc(&d_logits, exact.size() * 4), "cudaMalloc");
+    cuda_check(cudaMalloc(&d_columns, T * sizeof(infernix::ops::HeadColumn)), "cudaMalloc");
+    cuda_check(cudaMalloc(&d_winners, T * sizeof(infernix::ops::HeadWinner)), "cudaMalloc");
+    cuda_check(cudaMalloc(&d_workspace, ws), "cudaMalloc");
+    infernix::WorkspaceArena arena(infernix::DeviceSpan{d_workspace, ws});
+    std::vector<float> logits(exact.size()), again(exact.size());
+    std::vector<infernix::ops::HeadWinner> winners(T);
+    std::vector<infernix::ops::HeadColumn> asked(T);
+    const auto call = [&](std::vector<float>& into) {
+        cuda_check(cudaMemset(d_logits, 0xFF, exact.size() * 4), "cudaMemset");
+        cuda_check(cudaMemcpy(d_columns, asked.data(), T * sizeof(asked[0]), cudaMemcpyHostToDevice), "cudaMemcpy");
+        Tensor out(d_logits, DType::FP32, {head.rows, columns});
+        infernix::ops::rg16_head(Tensor(d_x, DType::BF16, {head.k, columns}), weight_of(head), {kMultiplier, kCap, bf16},
+                                 static_cast<const infernix::ops::HeadColumn*>(d_columns), out, static_cast<infernix::ops::HeadWinner*>(d_winners), arena, nullptr);
+        cuda_check(cudaDeviceSynchronize(), "rg16_head");
+        cuda_check(cudaMemcpy(into.data(), d_logits, into.size() * 4, cudaMemcpyDeviceToHost), "cudaMemcpy");
+        cuda_check(cudaMemcpy(winners.data(), d_winners, T * sizeof(winners[0]), cudaMemcpyDeviceToHost), "cudaMemcpy");
+    };
+    call(logits);
+    std::size_t far = 0, wrong = 0, written = 0;
+    for (std::size_t i = 0; i < exact.size(); ++i) {
+        const float y     = bf16 && !std::isnan(exact[i]) ? static_cast<float>(bf16_value(canon::f32_to_bf16_rn(exact[i]))) : exact[i];
+        const double want = static_cast<double>(kCap) * std::tanh(static_cast<double>(kMultiplier) * y / static_cast<double>(kCap));
+        far += std::isnan(y) ? !std::isnan(logits[i]) : !(std::fabs(logits[i] - want) <= std::ldexp(std::fabs(want), -21) + 1e-30);
+    }
+    const auto best = [&](std::size_t c) { // of the logits just stored
+        infernix::ops::HeadWinner out;
+        for (int n = 0; n < head.rows; ++n) {
+            const float v = logits[c * static_cast<std::size_t>(head.rows) + static_cast<std::size_t>(n)];
+            if (std::isnan(v) || std::ranges::find(asked[c].excluded, n) != std::end(asked[c].excluded)) { continue; }
+            if (out.token < 0 || v > out.score) { out = {v, n}; }
+        }
+        return out;
+    };
+    const auto compare = [&] {
+        for (std::size_t c = 0; c < T; ++c) {
+            const auto want = best(c);
+            wrong += winners[c].token != want.token || (want.token >= 0 && f32_bits(winners[c].score) != f32_bits(want.score)) ? 1 : 0;
+        }
+    };
+    compare();
+    for (std::size_t c = 0; c < T; ++c) { // the first winner excluded, every second column not stored
+        asked[c].stored      = static_cast<std::int32_t>(c % 2);
+        asked[c].excluded[0] = winners[c].token;
+        asked[c].excluded[2] = head.rows - 1;
+    }
+    call(again);
+    compare();
+    for (std::size_t i = 0; i < again.size(); ++i) {
+        written += f32_bits(again[i]) != (asked[i / static_cast<std::size_t>(head.rows)].stored != 0 ? f32_bits(logits[i]) : 0xFFFFFFFFU) &&
+                           !(std::isnan(again[i]) && std::isnan(logits[i])) ? 1 : 0;
+    }
+    const std::string where = "rg16_head T " + std::to_string(columns) + (bf16 ? " (BF16)" : "");
+    std::printf("%s: %zu logits off, %zu winners wrong, %zu written or kept wrongly\n", where.c_str(), far, wrong, written);
+    check(far == 0, where + ": the soft-capped logits of the exact outputs");
+    check(wrong == 0, where + ": the greedy winners");
+    check(written == 0, where + ": the columns stored");
+    for (void* p : {static_cast<void*>(d_x), static_cast<void*>(d_logits), d_columns, d_winners, d_workspace}) { cudaFree(p); }
+}
+
 // linear_topk's NVFP4 profile on the head and the same exact outputs.
 void run_topk(const Matrix& head, int columns, std::mt19937& rng) {
     constexpr int kTop = 16, kValid = 248077;
@@ -407,10 +483,11 @@ INFERNIX_OP_TEST(rg16_linear) {
     }
     {
         // Muse Glimmer 1.5's head: rows past the last whole 128-row block (a half block); the GEMV to 4
-        // columns, the widths of a DFlash2 verification (8, 16), and the columns past a whole 64 in passes of 16 (to 32, 66) or not.
+        // columns, the widths of a decode call (tiles of 16, 32 and 64 columns, each part filled and full), and two passes.
         Matrix head = make_matrix("Muse head [202048, 6656]", 202048, 6656, 7.3e-5F, rng);
-        for (const int columns : {1, 2, 3, 5, 8, 15, 16, 17, 32, 33, 65, 66, 97}) { run(head, columns, false, rng); }
-        for (const int columns : {1, 16}) { run(head, columns, true, rng); }
+        for (const int columns : {1, 2, 3, 5, 8, 15, 16, 17, 24, 32, 33, 48, 64, 65, 66, 97, 128}) { run(head, columns, false, rng); }
+        for (const int columns : {1, 16, 32, 64}) { run(head, columns, true, rng); }
+        for (const int columns : {3, 8, 16, 17, 32, 40, 64, 80, 128}) { run_head(head, columns, columns == 40, rng); }
         run(head, 4, true, rng);
         run(head, 9, true, rng);
         cudaFree(head.device);

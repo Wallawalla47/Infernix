@@ -87,6 +87,7 @@ const std::vector<std::vector<std::string>> kRows = {
     {"--spec", "dflash2", "--draft-tokens", "8", "--draft-model", "drafter.infernix"},
     {"--spec", "dflash2", "--draft-tokens", "4", "--draft-tree-nodes", "8"},
     {"--spec", "dflash2", "--draft-tokens", "4", "--draft-tree-nodes", "8", "--draft-tree-paths", "2"},
+    {"--spec", "dflash2", "--draft-tokens", "auto", "--draft-model", "drafter.infernix", "--draft-tree-nodes", "40"}, // Muse Glimmer 1.5's alone
     {"--spec", "mtp", "--draft-tokens", "4", "--spec-min-p", "0.1"},
     {"--spec", "dflash2", "--draft-tokens", "8", "--spec-min-p", "0.1"},
     {"--ngram-draft-tokens", "8", "--ngram-tree-nodes", "8"},

@@ -31,7 +31,6 @@ constexpr std::uint32_t kDefaultChunk = 2048, kSharedChunk = 1024; // a request 
 constexpr std::uint32_t kMaximumChunk = kTargetWindow;
 constexpr std::uint32_t kLosslessChunk = 256; // a call's exact attention over a long context stays well below a second
 constexpr std::uint32_t kScoreRows    = 64;
-constexpr std::uint32_t kAutoTreeNodes = 16; // --draft-tree-nodes auto: a main chain of 7 drafts and 8 columns beside it
 // What the kernels' images take as they load, beyond the pages planned_start_device_bytes counts.
 constexpr std::uint64_t kKernelAllowance = 16ULL << 20, kLosslessKernelAllowance = 64ULL << 20;
 // A captured graph's executable: an estimate until the start measures them (MemorySummary names both).
@@ -174,31 +173,17 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled) {
     refuse(spec.draft_tokens > kDraftBlock - 1, "--draft-tokens must be in [1,15]");
     refuse(!drafter && !spec.backend_auto && (spec.draft_tokens != 0 || spec.draft_tokens_auto),
            "--draft-tokens needs the DFlash2 drafter");
-    // Trees: a round of one request verifies several paths of drafts or of copies.
+    // A round that chooses verifies a tree a request, of the drafter's candidates and of copies together.
     const auto& table = spec.draft_tree_nodes;
-    refuse(std::any_of(table.begin() + 1, table.end(), [](auto n) { return n != 0; }) || (spec.draft_tree_auto && table[0] != 0),
-           "a round of one request verifies draft trees: --draft-tree-nodes takes one number or auto");
-    refuse(table[0] != 0 && (table[0] < 9 || table[0] > 32), "--draft-tree-nodes must be in [9,32]");
-    const std::uint32_t copy_trees = spec.ngram_tree_nodes;
-    refuse(copy_trees != 0 && (copy_trees < 4 || copy_trees > 32), "--ngram-tree-nodes must be 0 or in [4,32]");
-    refuse(copy_trees != 0 && copies == 0, "--ngram-tree-nodes needs --ngram-draft-tokens");
-    std::uint32_t draft_trees  = spec.draft_tree_auto ? kAutoTreeNodes : table[0];
+    refuse(std::ranges::any_of(table, [&](auto n) { return n != table[0]; }) || (spec.draft_tree_auto && table[0] != 0),
+           "--draft-tree-nodes takes one number, the most columns a request takes of a round, or auto");
+    refuse(table[0] != 0 && (table[0] < 2 * kRowColumns || table[0] > kMaxLaneColumns || table[0] % kRowColumns != 0),
+           "--draft-tree-nodes must be a multiple of 4 in [8,64]");
     const bool adaptive_drafts = drafter && (spec.draft_tokens == 0 || spec.draft_tokens_auto);
-    if (const char* why = !drafter             ? "they are the DFlash2 drafter's"
-                          : !adaptive_drafts   ? "they need --draft-tokens auto"
-                          : o.kv_cache == KvCacheStorage::Bf16Packed ? "--kv-dtype bf16p keeps one list of packed rows a lane"
-                                                                     : nullptr;
-        draft_trees != 0 && why != nullptr) {
-        refuse(!spec.draft_tree_auto, (std::string("no draft trees here: ") + why).c_str());
-        publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Warning, "Muse Glimmer 1.5: --draft-tree-nodes auto: rounds verify chains here (%s)", why);
-        draft_trees = 0;
-    }
-    refuse(copy_trees != 0 && o.kv_cache == KvCacheStorage::Bf16Packed, "--ngram-tree-nodes: --kv-dtype bf16p keeps one list of packed rows a lane");
-    const bool trees = draft_trees != 0 || copy_trees != 0;
-    refuse(trees && (spec.draft_tree_paths < 2 || spec.draft_tree_paths > 8), "--draft-tree-paths must be in [2,8]");
-    refuse(!trees && !spec.draft_tree_auto && spec.draft_tree_paths != defaults.draft_tree_paths,
-           "--draft-tree-paths bounds the paths of --draft-tree-nodes' and --ngram-tree-nodes' trees");
-    const std::uint32_t tree_paths = trees ? std::min(spec.draft_tree_paths, kMaxTreePaths) : defaults.draft_tree_paths;
+    refuse(table[0] != 0 && !adaptive_drafts && copies == 0, "--draft-tree-nodes needs --draft-tokens auto or --ngram-draft-tokens");
+    refuse(spec.ngram_tree_nodes != 0, "a round's tree already holds its copies (no --ngram-tree-nodes)");
+    refuse(spec.draft_tree_paths != defaults.draft_tree_paths && spec.draft_tree_paths != 0, "a round's tree has as many paths as pay (no --draft-tree-paths)");
+    const auto limit = table; // zeros: kMaxLaneColumns
     refuse(o.prefill_chunk > kMaximumChunk, "--prefill-chunk must be at most 2048");
     refuse(o.max_pending_requests == 0, "at least one pending request must be allowed");
     if (!scoring) { validate_fixed_kv_pool(o); }
@@ -235,13 +220,11 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled) {
         spec.ngram_draft_tokens      = copies;
         spec.ngram_min_match         = copy_match;
         spec.ngram_draft_tokens_auto = false;
-        spec.draft_tree_nodes        = {};
-        spec.draft_tree_nodes[0]     = draft_trees;
+        spec.draft_tree_nodes        = limit;
         spec.draft_tree_auto         = false;
-        spec.ngram_tree_nodes        = copy_trees;
+        spec.draft_tree_paths        = 0; // no limit
         spec.ngram_archive_bytes     = archive_bytes;
         spec.ngram_session_bytes     = session_bytes;
-        spec.draft_tree_paths        = tree_paths;
     }
     return o;
 }
@@ -342,16 +325,14 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
                          .lora         = lora ? lora->rank : 0,
                          .bf16_logits  = options.logits_dtype == LogitsDtype::BF16,
                          .dynamic_lora = options.dynamic_lora,
-                         .gated        = options.dynamic_ablation,
-                         .draft_tree_nodes = options.speculative.draft_tree_nodes[0],
-                         .copy_tree_nodes  = options.speculative.ngram_tree_nodes};
-        if (spec.draft_tree_nodes != 0 || spec.copy_tree_nodes != 0) { spec.tree_paths = options.speculative.draft_tree_paths; }
+                         .gated        = options.dynamic_ablation};
+        if (const auto columns = options.speculative.draft_tree_nodes[0]; columns != 0) { spec.lane_columns = columns; }
         spec.pages = minimum_pages(spec);
         return spec;
     };
     const std::size_t page_bytes = page_group_bytes(options.kv_cache);
     const auto drafter_bytes = [&](const ProgramSpec& spec) -> std::size_t {
-        return drafted ? DFlash2Drafter::device_bytes(spec.context, spec.lanes, spec.chunk, call_widths(spec).back(), options.head_screens, spec.draft_tree_nodes != 0) : 0;
+        return drafted ? DFlash2Drafter::device_bytes(spec.context, spec.lanes, spec.chunk, call_widths(spec).back(), options.head_screens, spec.trees()) : 0;
     };
     const auto graph_bytes = [&](const ProgramSpec& spec) -> std::uint64_t {
         return graphs ? kGraphAllowance * graph_count(spec) : 0;
@@ -469,7 +450,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
     if (drafted) {
         drafter = std::make_unique<DFlash2Drafter>(*draft_parameters, *instance.draft_backing, instance.backing, spec.context,
                                                    spec.lanes, spec.chunk, call_widths(spec).back(), options.head_screens,
-                                                   spec.draft_tree_nodes != 0, device.stream);
+                                                   spec.trees(), device.stream);
     }
     std::unique_ptr<VisionTower> encoder;
     if (tower) { encoder = std::make_unique<VisionTower>(*tower, instance.backing, kVisionPatchRows, device.transfer_stream); }

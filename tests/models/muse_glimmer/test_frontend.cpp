@@ -1,6 +1,7 @@
 #include "media/decode/decode.h"
 #include "models/muse_glimmer/frontend/frontend.h"
 #include "runtime/prefix_cache/block_hash.h"
+#include "runtime/prefix_cache/tap_planner.h"
 
 #include <algorithm>
 #include <array>
@@ -396,6 +397,142 @@ void replaced_template_and_archive(const Path& root) {
     require(none.bind_ngram(archive, {}) == nullptr && !none.data().copy_snapshot, "a request without a session was bound");
 }
 
+// Prompts with the same beginning: a snapshot is planned where they part, at the end of the system turn, of the evidence a client's
+// breakpoint closes, or of the last media item; never in text only one of them has.
+void shared_beginnings(const Path& root) {
+    namespace pc = runtime::prefix_cache;
+    const auto assets = [&](bool vision) {
+        return muse::Frontend({read(root / "tokenizer.json"), read(root / "tokenizer_config.json"),
+                               read(root / "generation_config.json"), read(root / "chat_template.jinja")}, {.max_context = 65536, .vision = vision});
+    };
+    const auto f = assets(false), seeing = assets(true);
+    const auto part = [](std::string text) { return MessagePart{.text = std::move(text)}; };
+    const auto common = [](const muse::PreparedPrompt& a, const muse::PreparedPrompt& b) {
+        const auto x = a.token_ids(), y = b.token_ids();
+        return static_cast<std::uint32_t>(std::ranges::mismatch(x, y).in1 - x.begin());
+    };
+    const auto taps = [](const muse::PreparedPrompt& p, std::uint32_t base = 0) {
+        return pc::plan_taps(static_cast<std::uint32_t>(p.token_ids().size()), base, p.data().tap_hints, {}, p.data().media_exclusions, {});
+    };
+    const auto planned = [&](const muse::PreparedPrompt& p, std::uint32_t at) { return std::ranges::any_of(taps(p), [&](const auto& tap) { return tap.position == at && tap.boundary; }); };
+    const auto deepest = [&](const muse::PreparedPrompt& p, std::uint32_t shared) { // the last planned position both prompts have
+        std::uint32_t at = 0;
+        for (const auto& tap : taps(p)) { at = tap.position <= shared ? std::max(at, tap.position) : at; }
+        return at;
+    };
+    const auto marker = [](PromptCacheMarkerLocation location, std::uint32_t messages, std::uint32_t parts = 0) {
+        PromptCacheMarker m;
+        m.location                 = location;
+        m.after_message_count      = messages;
+        m.after_message_part_count = parts;
+        return m;
+    };
+    std::string evidence;
+    for (int i = 0; i < 300; ++i) { evidence += "Row " + std::to_string(i * 37) + ": the pump ran for " + std::to_string(i % 24) + " hours.\n"; }
+    const auto ask = [](int question) { return "{\"criterion\":\"Question " + std::to_string(question) + "?\"}"; };
+
+    // Evidence in the system message.
+    const auto stated = [&](int question) {
+        PromptInput in;
+        in.messages.resize(2);
+        in.messages[0].role = ChatRole::System, in.messages[1].role = ChatRole::User;
+        in.messages[0].parts = {part("Answer with one letter.\n\n{\"evidence\":\"" + evidence + "\"}")};
+        in.messages[1].parts = {part(ask(question))};
+        return in;
+    };
+    {
+        const auto a = f.prepare(stated(1)), b = f.prepare(stated(2));
+        const auto ids      = a.token_ids();
+        const auto user     = static_cast<std::uint32_t>(std::find(ids.begin() + 2, ids.end(), muse::kMessageStart) - ids.begin());
+        const auto shared   = common(a, b);
+        require(shared > user && planned(a, user) && shared - deepest(a, shared) < 32, "no snapshot at the end of the shared system turn");
+        // The template's own few lines, which every prompt without a system message begins with.
+        PromptInput plain = stated(1), other = stated(2);
+        plain.messages.erase(plain.messages.begin()), other.messages.erase(other.messages.begin());
+        const auto brief       = f.prepare(plain), beside = f.prepare(other);
+        const auto brief_ids   = brief.token_ids();
+        const auto brief_user  = static_cast<std::uint32_t>(std::find(brief_ids.begin() + 2, brief_ids.end(), muse::kMessageStart) - brief_ids.begin());
+        require(brief_user >= pc::kBlockTokens && brief_user < 256 && common(brief, beside) > brief_user && planned(brief, brief_user) && planned(beside, brief_user),
+                "no snapshot at the end of the template's own system turn");
+    }
+    // In a user message's first parts, a breakpoint behind them. With markup the template rewrites the text, and the place moves with it.
+    for (const std::string& extra : {std::string(), std::string(" <image> <|start|>")}) {
+        const auto parted = [&](int question, bool marked) {
+            PromptInput in;
+            in.messages.resize(2);
+            in.messages[0].role = ChatRole::System, in.messages[1].role = ChatRole::User;
+            in.messages[0].parts = {part("Answer with one letter.")};
+            in.messages[1].parts = {part("Evidence:\n"), part(evidence + extra), part(ask(question))};
+            if (marked) { in.context_cache.markers = {marker(PromptCacheMarkerLocation::MessagePartBoundary, 2, 2)}; }
+            return in;
+        };
+        const auto a = f.prepare(parted(1, true)), b = f.prepare(parted(2, true)), without = f.prepare(parted(1, false));
+        require(std::ranges::equal(a.token_ids(), without.token_ids()), "a breakpoint changed the prompt");
+        const auto shared = common(a, b);
+        std::cout << "evidence of " << shared << " shared tokens: a snapshot at " << deepest(a, shared) << ", without a breakpoint at " << deepest(without, shared) << '\n';
+        // The question's first words are shared too.
+        require(extra.empty() ? shared - deepest(a, shared) < 32 : deepest(a, shared) >= deepest(without, shared), "no snapshot at the end of the shared evidence");
+        for (const auto& hint : a.data().tap_hints) {
+            require(hint.kind != pc::TapHintKind::Explicit || hint.position <= shared, "a breakpoint past what the prompts share");
+        }
+    }
+    { // Breakpoints behind messages and tools.
+        PromptInput in = stated(1);
+        in.messages.push_back({.role = ChatRole::Assistant, .parts = {part("B")}});
+        in.messages.push_back({.role = ChatRole::User, .parts = {part("Why?")}});
+        in.options.tool_jsons = {R"({"type":"function","function":{"name":"look","description":"d","parameters":{"type":"object","properties":{}}}})"};
+        const auto base = f.prepare(in);
+        std::vector<std::uint32_t> frames;
+        for (std::uint32_t at = 0; at < base.token_ids().size(); ++at) {
+            if (base.token_ids()[at] == muse::kMessageStart) { frames.push_back(at); }
+        }
+        require(frames.size() == 5, "the conversation's frames"); // system, user, assistant, user, opener
+        const auto marked = [&](PromptCacheMarker m) {
+            in.context_cache.markers = {m};
+            std::uint32_t at         = 0;
+            const auto prepared = f.prepare(in); // tap_hints is its own
+            for (const auto& hint : prepared.data().tap_hints) { at = hint.kind == pc::TapHintKind::Explicit ? hint.position : at; }
+            return at;
+        };
+        PromptCacheMarker tools = marker(PromptCacheMarkerLocation::ToolBoundary, 0), leading = marker(PromptCacheMarkerLocation::LeadingInstructionBoundary, 0);
+        tools.after_tool_count            = 1;
+        leading.leading_instruction_bytes = 23; // "Answer with one letter."
+        require(marked(marker(PromptCacheMarkerLocation::MessageBoundary, 1)) == frames[1] && marked(marker(PromptCacheMarkerLocation::MessageBoundary, 3)) == frames[3] &&
+                    marked(marker(PromptCacheMarkerLocation::MessageBoundary, 4)) == frames[4], "a breakpoint behind a message");
+        require(marked(marker(PromptCacheMarkerLocation::MessageBoundary, 2)) == 0, "a breakpoint before a reply has a place"); // counted from the end
+        require(marked(tools) == frames[1], "a breakpoint behind the tools");
+        const auto text = f.detokenize_bytes(base.token_ids().first(marked(leading)));
+        require(text.ends_with("Answer with one letter"), "a breakpoint inside the instructions");
+        in.context_cache.markers.assign(5, tools);
+        rejects([&] { (void)f.prepare(in); }, "five breakpoints accepted");
+    }
+    { // The same picture under two questions, with a breakpoint behind it and without.
+        const std::string bytes = read(Path(INFERNIX_SOURCE_DIR) / "tests/models/muse_glimmer/fixtures/codec/one.png");
+        const auto pictured = [&](int question, bool marked) {
+            PromptInput in;
+            in.messages.resize(1);
+            in.messages[0].role = ChatRole::User;
+            MessagePart picture{.kind = MessagePartKind::Media};
+            picture.media.bytes.assign(bytes.begin(), bytes.end());
+            in.messages[0].parts = {part(evidence), picture, part(evidence), picture, part(ask(question))};
+            if (marked) { in.context_cache.markers = {marker(PromptCacheMarkerLocation::MessagePartBoundary, 1, 4)}; }
+            return in;
+        };
+        for (const bool marked : {false, true}) {
+            const auto a = seeing.prepare(pictured(1, marked)), b = seeing.prepare(pictured(2, marked));
+            const auto shared = common(a, b);
+            const auto at     = deepest(a, shared);
+            const auto end    = a.data().media->back().positions.back() + 1;
+            require(a.token_ids()[end] == muse::vision::kImageEnd, "the picture's end");
+            std::uint32_t explicit_at = 0;
+            for (const auto& hint : a.data().tap_hints) { explicit_at = hint.kind == pc::TapHintKind::Explicit ? hint.position : explicit_at; }
+            require(!marked || explicit_at == end + 1, "a breakpoint behind a picture");
+            // The rest of the block a picture begins in can hold no snapshot: before the picture, or at its breakpoint.
+            require(at + 2 * pc::kBlockTokens > shared && a.data().can_restore(at), "no snapshot near the shared picture");
+        }
+    }
+}
+
 // Prompts with images and videos: the official template's tokens, each marker's expansion, and the prefix cache's keys.
 void media_prompts(const Path& root, const Json& golden) {
     const auto assets = [&](muse::FrontendOptions options) {
@@ -441,7 +578,7 @@ void media_prompts(const Path& root, const Json& golden) {
                 std::ranges::all_of(video.positions, [&](std::uint32_t at) { return ids[at] == v::kVideoPatch; }) &&
                 std::ranges::count(ids, v::kVideoPatch) == static_cast<std::ptrdiff_t>(video.positions.size()),
             "the video's token positions");
-    require(image.patches->size() == image.layout.patch_rows() * v::kPatchElements &&
+    require(image.patches->size() == image.layout.patch_rows() * v::kFrameElements &&
                 video.patches->size() == video.layout.patch_rows() * v::kPatchElements,
             "the patches' size");
     const auto summary = prepared.summary();
@@ -525,6 +662,7 @@ int main() {
         }
 
         replaced_template_and_archive(root);
+        shared_beginnings(root);
         auto p = prompt(golden["chat"][1]);
         const auto chat = f.tokenize_chat(p);
         require(chat.generated_marked && !chat.generated.empty() && chat.generated[0] == 0,

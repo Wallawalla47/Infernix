@@ -1,15 +1,15 @@
-// Draft trees (docs/maintainer/tree-verification.md): a round of one lane may verify several paths of drafts, each a row of one
-// call, where its chain would leave off at the first draft the target does not draw.
+// Tree rounds (draft_policy.h, draft_tree.h): every lane verifies a tree of drafts in one call of rows of four columns.
 //
-// The paths read the lane's own history and, after it, their own rows. On the sliding-window layers those stay beside the ring
-// (TrunkCall::paths). On the global ones a path reads the pages its table row names: the lane's, but for the one or two
-// the round writes, of which every side path has its own. The rows of the path that went furthest then move into the lane: a side
-// path's pages, and any path's local rows.
+// A column is a node of its lane's tree. It keeps its key and value where a chain's column would, in the lane's slot of its place in the
+// call, but takes the position of its depth, and reads the lane's history and its own ancestors (execution/target_attention_mma.h): its
+// output has the bits it has in any other call. The draw then walks each tree from its root: the target's own token after a node picks
+// the child to go on with. The rows of the accepted path that did not lie at their positions move there.
 
+#include "infernix/ops/sample_top_k.h"
 #include "models/muse_glimmer/execution/dflash2_drafter.h"
 #include "models/muse_glimmer/execution/text_kernels.h"
 #include "models/muse_glimmer/program/program.h"
-#include "runtime/speculative/ngram_tree.h"
+
 
 #include <algorithm>
 #include <stdexcept>
@@ -17,170 +17,220 @@
 
 namespace infernix::models::muse_glimmer {
 
-Program::TreeRound Program::tree_round(const ops::SpeculativeTreeRow& row, std::span<const TokenId> drafts, TokenId anchor,
-                                       std::uint32_t width, bool copied) const {
-    TreeRound out;
-    out.copied = copied;
-    out.paths  = static_cast<std::uint32_t>(row.paths);
-    out.width  = width;
-    out.nodes  = static_cast<std::uint32_t>(row.nodes) - 1;
-    out.shape  = trees_->find(out.paths, width);
-    for (std::uint32_t r = 0; r < out.paths; ++r) {
-        const auto length = static_cast<std::uint32_t>(row.path_length[r]);
-        if (length < 2 || length > width) { throw std::logic_error("Muse Glimmer: a tree path outside its round"); }
-        auto& tokens  = out.tokens[r];
-        tokens[0]     = anchor;
-        out.drafts[r] = length - 1;
-        out.branch[r] = length;
-        for (std::uint32_t c = 1; c < width; ++c) {
-            if (c >= length) {
-                tokens[c] = tokens[c - 1];
-                continue;
-            }
-            tokens[c] = drafts[static_cast<std::size_t>(row.path_columns[r][c]) - 1];
-            if (out.branch[r] == length && (c >= static_cast<std::uint32_t>(row.path_length[0]) || row.path_columns[r][c] != row.path_columns[0][c])) {
-                out.branch[r] = c;
-            }
-        }
+void Program::find_copies(Lane& l, std::uint32_t slot, RowDrafts& row, std::uint32_t most) {
+    row.matches.clear();
+    row.copies.clear();
+    if (most == 0) { return; }
+    index_tokens(l, slot, l.tokens.size());
+    auto best = propose_copy(l, slot, most);
+    if (best.tokens.empty()) { return; }
+    row.matches.push_back(std::move(best));
+    // Other places the same text goes on from.
+    for (auto& other : indexes_[slot]->propose_candidates(l.tokens, most, plan_.spec.copy_match, 2 * DraftTree::kCopies)) {
+        if (row.matches.size() == DraftTree::kCopies - 1) { break; }
+        const bool known = std::ranges::any_of(row.matches, [&](const auto& m) {
+            return std::equal(other.tokens.begin(), other.tokens.begin() + static_cast<std::ptrdiff_t>(std::min(other.tokens.size(), m.tokens.size())), m.tokens.begin());
+        });
+        if (!known) { row.matches.push_back(std::move(other)); }
     }
-    return out;
+    for (const auto& match : row.matches) { row.copies.push_back(tree_copy(l, match)); }
 }
 
-std::optional<Program::TreeRound> Program::plan_tree(const Lane& l, std::uint32_t slot, const DraftPolicy::Row& chain, std::uint32_t width,
-                                                     std::uint32_t most, double before) {
-    const std::uint32_t position = l.processed, paths = plan_.spec.tree_paths;
-    const auto chosen            = static_cast<std::size_t>(std::ranges::find(widths_, width) - widths_.begin());
-    const double alone           = policy_->expected(chain, width) / (before + policy_->milliseconds(1, chosen, position));
-    const double gain            = chain.copied ? l.drafting.copy_tree_gain : l.drafting.draft_tree_gain;
-    double best                  = 0;
-    std::uint32_t last           = 0;
-    if (!chain.copied) {
-        if (plan_.spec.draft_tree_nodes == 0) { return std::nullopt; }
-        std::uint32_t taken = 0;
-        for (const auto& shape : trees_->shapes()) {
-            // The main chain fills the width, and the tree has room for a column beside it.
-            if (shape.paths != paths || shape.width - 1 > std::min(most, chain.most) || shape.width + 1 > plan_.spec.draft_tree_nodes) { continue; }
-            const double rate = gain * policy_->expected(chain, shape.width) /
-                                (before + trees_->milliseconds(trees_->find(paths, shape.width), position));
-            if (rate > best) { best = rate, taken = shape.width; }
-        }
-        if (taken == 0 || !trees_->take(false, best > alone * TreePolicy::kMargin)) { return std::nullopt; }
-        const std::uint32_t depth = taken - 1;
-        drafter_->build_tree(depth, std::min(plan_.spec.draft_tree_nodes, 1 + paths * depth), paths, device_.stream);
-        sync();
-        const auto& row = drafter_->tree_row();
-        if (row.tree == 0 || row.paths < 2) { return std::nullopt; }
-        return tree_round(row, drafter_->tree_drafts(), l.tokens.back(), taken, false);
-    }
-    const auto& copy = copies_[0];
-    if (plan_.spec.copy_tree_nodes == 0 || copy.tokens.size() < 2) { return std::nullopt; }
-    std::vector<runtime::speculative::NgramMatch> sources{{.tokens = copy.tokens, .matched = 0}};
-    for (auto& other : indexes_[slot]->propose_candidates(l.tokens, std::min(most, kMaxDraftWidth - 1), plan_.spec.copy_match, 2 * paths + 1)) {
-        sources.push_back(std::move(other)); // the first is the copy's own again: the tree drops the repeat
-    }
+TreeCopy Program::tree_copy(const Lane& l, const runtime::speculative::NgramMatch& match) const noexcept {
+    const std::size_t bucket = DraftHistory::copy_bucket(match.matched);
+    return {.tokens = match.tokens, .rate = l.drafting.copies[bucket], .bucket = static_cast<std::uint8_t>(bucket), .archived = match.archived};
+}
+
+TreeCopy Program::extend_copy(const Lane& l, std::uint32_t slot, RowDrafts& row, const DraftTree& tree, std::uint32_t node) {
+    const std::uint32_t depth = tree.node(node).depth;
+    if (indexes_.empty() || depth >= row.source.depth) { return {}; }
+    // The lane's last tokens, then the path's.
+    const std::size_t kept = std::min(runtime::speculative::kNgramMatchHistoryTokens, l.tokens.size());
+    std::array<std::uint8_t, kMaxLaneColumns> path{};
+    tree.path(node, path);
+    row.text.assign(l.tokens.end() - static_cast<std::ptrdiff_t>(kept), l.tokens.end());
+    for (std::uint32_t d = 1; d <= depth; ++d) { row.text.push_back(tree.node(path[d]).token); }
+    const std::uint32_t most = std::min(row.source.depth - depth, plan_.spec.copies);
+    row.extension            = indexes_[slot]->propose(row.text, most, plan_.spec.copy_match);
     if (l.source->copy_snapshot) {
-        const auto history = std::span<const TokenId>(l.tokens).last(std::min(runtime::speculative::kNgramMatchHistoryTokens, l.tokens.size()));
-        auto other         = l.source->copy_snapshot->propose(history, std::min(most, kMaxDraftWidth - 1), plan_.spec.copy_match);
-        if (!other.tokens.empty()) { sources.push_back(std::move(other)); }
+        const auto tail = std::span<const TokenId>(row.text).last(std::min(runtime::speculative::kNgramMatchHistoryTokens, row.text.size()));
+        auto earlier    = l.source->copy_snapshot->propose(tail, most, plan_.spec.copy_match);
+        if (earlier.matched > row.extension.matched) { row.extension = std::move(earlier); }
     }
-    if (sources.size() < 2) { return std::nullopt; }
-    std::optional<TreeRound> out;
-    for (const auto& shape : trees_->shapes()) {
-        if (shape.width == last) { continue; } // a width's shapes differ by the paths the tree turns out to have
-        last                      = shape.width;
-        const std::uint32_t depth = std::min({static_cast<std::uint32_t>(copy.tokens.size()), most, shape.width - 1, plan_.spec.copy_tree_nodes - 2});
-        if (depth < 2) { continue; }
-        const auto tree = runtime::speculative::build_ngram_tree(sources, {.depth = depth, .nodes = std::min(plan_.spec.copy_tree_nodes, 1 + paths * depth), .paths = paths},
-                                                                 static_cast<std::int32_t>(kTargetVocabSize));
-        if (!tree.tree()) { continue; }
-        TreeRound round      = tree_round(tree.row, tree.drafts, l.tokens.back(), shape.width, true);
-        const double rate    = gain * policy_->expected(chain, round.drafts[0] + 1) / trees_->milliseconds(round.shape, position);
-        if (rate <= best) { continue; }
-        best = rate;
-        // What the copy would give past the tree's main chain, had the target drawn all of that.
-        double reach = 1;
-        for (std::uint32_t c = round.drafts[0] + 1; c < width && c <= chain.copies; ++c) { round.rest += reach *= chain.copy_rate; }
-        out = std::move(round);
-    }
-    if (!out || !trees_->take(true, best > alone * TreePolicy::kMargin)) { return std::nullopt; }
-    return out;
+    return tree_copy(l, row.extension);
 }
 
-void Program::tree_call(SequenceHandle s, const TreeRound& tree) {
-    Lane& l                   = lane(s);
-    const std::uint32_t first = l.processed, total = tree.paths * tree.width, end = first + tree.width;
-    const std::uint32_t page = first / kPageTokens, pages = (end - 1) / kPageTokens - page + 1;
-    map_pages(l, s.lane, end);
-    if (pages > 2 || !l.pages[page].valid()) { throw std::logic_error("Muse Glimmer: a tree round outside its lane's own pages"); }
-    auto* const tables       = static_cast<int*>(plan_.state.tables.bind(backing_).data);
-    const std::size_t stride = plan_.state.pages_per_lane;
-    auto* const base         = static_cast<int*>(plan_.call_words.bind(backing_).data);
+PendingBatch Program::tree_round(std::span<const SequenceHandle> rows, std::span<const runtime::RoundBudget> budgets, bool settled,
+                                 runtime::TokenMaskProvider* masks) {
+    const std::size_t count = rows.size();
+    std::array<DraftPolicy::Lane, kMaxLanes> lanes{};
+    std::array<RowTokens, kMaxLanes> promised{};
+    std::uint32_t position = 0;
+    for (std::size_t r = 0; r < count; ++r) {
+        Lane& l        = lane(rows[r]);
+        RowDrafts& row = drafts_[r];
+        // A step-constrained row reports every draw: it verifies no draft. The positions of a round share the length of their
+        // attention's segments.
+        const std::uint32_t most = !l.options.constraint.empty() ? 0
+                                                                 : std::min({budgets[r].generated_tokens_remaining - 1, plan_.spec.context - 1 - l.processed,
+                                                                             target_segment_end(l.processed) - 1 - l.processed, kMaxLaneColumns - 1});
+        find_copies(l, rows[r].lane, row, std::min(most, plan_.spec.copies));
+        row.source = {.anchor = l.tokens.back(), .copies = row.copies, .nodes = plan_.spec.lane_columns, .depth = most,
+                      .chain = masks != nullptr && masks->constrained(r), .second = l.drafting.second};
+        row.tree.build(row.source, l.drafting.laws);
+        promised[r] = tree_rows(row.tree);
+        lanes[r]    = {.history = drafter_ && most != 0 ? &l.drafting : nullptr, .copied = promised[r], .copies = !row.copies.empty()};
+        position    = std::max(position, l.processed);
+    }
+    using Clock        = std::chrono::steady_clock;
+    const auto elapsed = [](Clock::time_point began) { return std::chrono::duration<double, std::milli>(Clock::now() - began).count(); };
+    auto began         = Clock::now();
+    double before      = 0; // the proposal's time
+    const auto plan    = policy_->plan(std::span(lanes).first(count), position);
+    if (plan.proposes) {
+        std::array<DFlash2Drafter::Anchor, kMaxLanes> anchors{};
+        std::size_t proposals = 0;
+        for (std::size_t r = 0; r < count; ++r) {
+            if (!lanes[r].proposes) { continue; }
+            const Lane& l = lane(rows[r]);
+            const auto& s = l.options.sampling;
+            anchors[proposals++] = {rows[r].lane, l.processed, l.tokens.back(), s.temperature, s.seed, s.top_k, s.top_p, s.min_p};
+        }
+        const std::uint32_t depth = std::min(kDraftDepths[plan.depth], static_cast<std::uint32_t>(DFlash2Drafter::kDrafts));
+        drafter_->draft(std::span(anchors).first(proposals), device_.stream, depth);
+        CUDA_CHECK(cudaEventRecord(drafted_, device_.stream));
+        if (clock_ != nullptr) { clock_->begin_wait(); }
+        CUDA_CHECK(cudaEventSynchronize(drafted_));
+        if (clock_ != nullptr) { clock_->end_wait(); }
+        if (settled) { policy_->observe(DraftPolicy::proposal(proposals, plan.depth), position, elapsed(began)); }
+        for (std::size_t r = 0, at = 0; r < count; ++r) {
+            if (!lanes[r].proposes) { continue; }
+            Lane& l            = lane(rows[r]);
+            RowDrafts& row     = drafts_[r];
+            row.source.lattice = {drafter_->candidates(at), drafter_->law(at), std::min(depth, plan_.spec.drafts)};
+            row.tree.build(row.source, l.drafting.laws, [&](const DraftTree& tree, std::uint32_t node) { return extend_copy(l, rows[r].lane, row, tree, node); });
+            l.drafting.promise(row.tree, plan.depth);
+            promised[r] = tree_rows(row.tree);
+            ++at;
+        }
+        before = elapsed(began);
+        began  = Clock::now();
+    }
+    const auto choice = policy_->choose(std::span(promised).first(count), before, position);
+    Drawn drawn       = choice.plain ? plain_call(rows, masks) : tree_call(rows, choice, masks);
+    PendingBatch batch = draw(rows, drawn, false, masks, {});
+    if (settled) { policy_->observe(choice.plain ? DraftPolicy::plain(count) : DraftPolicy::tree(choice.shape), position, elapsed(began)); }
+    tree_rounds_ += choice.plain ? 0 : 1;
+    return batch;
+}
+
+Program::DrawKind Program::draw_kind(const Lane& l, bool masked) const noexcept {
+    const auto& s = l.options.sampling;
+    if (s.temperature > 0) { return ops::sample_top_k_admits(s.temperature, s.top_k) ? DrawKind::Small : DrawKind::General; }
+    const bool plain = !masked && l.options.constraint.empty() && s.presence_penalty == 0 && s.frequency_penalty == 0;
+    return plain ? DrawKind::Winner : DrawKind::Greedy;
+}
+
+void Program::stage_head(const CallWords& host, std::uint32_t column, bool winner, const runtime::ReasoningBan& ban, bool closed) {
+    ops::HeadColumn& asked = host.head()[column];
+    asked                  = {};
+    if (!winner) { return; }
+    asked.stored = 0;
+    if (ban.close >= 0 && !closed) { asked.excluded[0] = ban.ends[0], asked.excluded[1] = ban.ends[1], asked.excluded[2] = ban.withheld; }
+}
+
+Program::Drawn Program::tree_call(std::span<const SequenceHandle> rows, const DraftPolicy::Choice& choice, runtime::TokenMaskProvider* masks) {
+    const std::uint32_t blocks = policy_->rows()[choice.shape], total = blocks * kRowColumns;
     const CallWords host{words_.data(), total};
-    std::vector<std::pair<DeviceKVPageHandle, DeviceKVPageHandle>> copied;
-    for (std::uint32_t r = 0; r < tree.paths; ++r) {
-        std::array<int, 2> own{l.mapped[page], pages > 1 ? l.mapped[page + 1] : 0};
-        const std::uint32_t map = r == 0 ? s.lane : plan_.spec.lanes + r - 1;
-        if (r != 0) {
-            for (std::uint32_t p = 0; p < pages; ++p) { own[p] = static_cast<int>(pool_->page_number(path_pages_[2 * (r - 1) + p].handle())); }
-            int* const row = tables + map * stride;
-            if (page != 0) { CUDA_CHECK(cudaMemcpyAsync(row, tables + s.lane * stride, page * sizeof(int), cudaMemcpyDeviceToDevice, device_.stream)); }
-            upload_pinned(row + page, own.data(), pages * sizeof(int), device_.stream);
-            if (first % kPageTokens != 0) { copied.emplace_back(l.pages[page].handle(), path_pages_[2 * (r - 1)].handle()); }
+    if (CallWords::node_words(total) > words_.size()) { throw std::logic_error("Muse Glimmer: a call wider than planned"); }
+    // Columns no node takes: the lane's last token again, or lane 0's first position, writing nothing.
+    std::fill_n(words_.data(), CallWords::node_words(total), 0);
+    std::fill_n(host.page_rows(), total, -1);
+    std::fill_n(host.ring_rows(), total, -1);
+    std::fill_n(host.head(), total, ops::HeadColumn{.stored = 0});
+    Drawn drawn;
+    drawn.columns = total;
+    drawn.stride  = kMaxLaneColumns;
+    drawn.trees   = true;
+    std::array<std::size_t, kMaxLanes> order{}; // the lanes a sampling route takes together lie together
+    std::array<DrawKind, kMaxLanes> kinds{};
+    for (std::size_t r = 0; r < rows.size(); ++r) { order[r] = r, kinds[r] = draw_kind(lane(rows[r]), masks != nullptr && masks->constrained(r)); }
+    std::stable_sort(order.begin(), order.begin() + rows.size(), [&](std::size_t a, std::size_t b) { return kinds[a] < kinds[b]; });
+    std::uint32_t block = 0;
+    for (std::size_t i = 0; i < rows.size(); ++i) {
+        const std::size_t r       = order[i];
+        Lane& l                   = lane(rows[r]);
+        const DraftTree& tree     = drafts_[r].tree;
+        const std::uint32_t slot  = rows[r].lane, first = l.processed, columns = choice.rows[r] * kRowColumns, base = block * kRowColumns;
+        const std::uint32_t nodes = std::min(tree.size(), columns);
+        const bool winner         = kinds[r] == DrawKind::Winner;
+        const auto ban            = masks != nullptr ? masks->reasoning_ban(r) : runtime::ReasoningBan{};
+        drawn.first[r]  = base;
+        drawn.drafts[r] = nodes - 1;
+        drawn.kinds[r]  = kinds[r];
+        map_pages(l, slot, first + nodes);
+        std::uint32_t deepest = 0;
+        std::array<bool, kMaxLaneColumns> closed{}; // the path to the node, itself included, closed the reasoning
+        for (std::uint32_t c = 0; c < nodes; ++c) {
+            const auto& node = tree.node(c);
+            const std::uint32_t at = base + c, p = first + c;
+            deepest                = std::max<std::uint32_t>(deepest, node.depth);
+            closed[c]              = c != 0 && (closed[node.parent] || (ban.active() && node.token == ban.close));
+            host.positions()[at]   = static_cast<int>(first + node.depth);
+            host.page_rows()[at]   = l.mapped[p / kPageTokens] * static_cast<int>(kPageTokens) + static_cast<int>(p % kPageTokens);
+            host.ring_rows()[at]   = static_cast<int>(slot * kRingLaneRows + p % kTargetRingSlots);
+            host.ids()[at]         = node.token;
+            tree.path(c, std::span(host.ancestors() + std::size_t{at} * kTargetNodeDepth, kTargetNodeDepth));
+            stage_head(host, at, winner, ban, closed[c]);
         }
-        host.firsts()[r] = static_cast<int>(first);
-        host.lanes()[r]  = static_cast<int>(s.lane);
-        host.maps()[r]   = static_cast<int>(map);
-        for (std::uint32_t c = 0; c < tree.width; ++c) {
-            const std::uint32_t at = r * tree.width + c, p = first + c;
-            host.positions()[at]   = static_cast<int>(p);
-            host.page_rows()[at]   = own[p / kPageTokens - page] * static_cast<int>(kPageTokens) + static_cast<int>(p % kPageTokens);
-            host.ring_rows()[at]   = static_cast<int>(s.lane * kRingLaneRows + p % kTargetRingSlots); // not read: the paths' rows stay apart
-            host.ids()[at]         = tree.tokens[r][c];
+        for (std::uint32_t c = nodes; c < columns; ++c) {
+            host.positions()[base + c] = static_cast<int>(first);
+            host.ids()[base + c]       = l.tokens.back();
+        }
+        for (std::uint32_t k = 0; k < choice.rows[r]; ++k, ++block) {
+            host.firsts()[block] = static_cast<int>(first);
+            host.lasts()[block]  = static_cast<int>(first + deepest);
+            host.lanes()[block] = host.maps()[block] = static_cast<int>(slot);
         }
     }
-    (void)pool_->copy_pages(copied, device_.stream);
-    upload_pinned(base, host.base, CallWords::words(total) * sizeof(int), device_.stream);
+    upload_pinned(plan_.call_words.bind(backing_).data, host.base, CallWords::node_words(total) * sizeof(int), device_.stream);
     if (!tree_graphs_.empty()) {
-        tree_graphs_[tree.shape]->launch(device_.stream, plan_.spec.dynamic_lora && !l.gate.cut());
+        tree_graphs_[choice.shape]->launch(device_.stream, stock_batch(rows));
     } else {
-        enqueue_decode(tree.paths, tree.width, true, true, 0, kTargetLayers, plan_.spec.dynamic_lora && !l.gate.cut());
+        enqueue_decode(blocks, kRowColumns, true, true, 0, kTargetLayers, stock_batch(rows));
     }
+    return drawn;
 }
 
-void Program::settle_tree(PendingBatch& batch, const TreeRound& tree, std::span<const std::uint32_t> reached) {
-    const SequenceHandle s = batch.sequences_[0];
-    Lane& l                = lane(s);
-    // At one position every path that got there holds the same tokens before it: the furthest is the target's own text, and the
-    // others' draws are its first ones.
-    const auto best = static_cast<std::uint32_t>(std::ranges::max_element(reached) - reached.begin());
-    const std::uint32_t first = l.processed, rows = reached[best] + 1;
-    kernels::store_path(plan_.path_rows.bind(backing_).data, static_cast<int>(tree.paths * tree.width), static_cast<int>(best * tree.width),
-                        static_cast<int>(rows), static_cast<std::uint16_t*>(plan_.state.rings.bind(backing_).data), static_cast<int>(s.lane),
-                        static_cast<int>(first), device_.stream);
-    if (best != 0) {
-        const std::uint32_t page = first / kPageTokens;
-        std::vector<std::pair<DeviceKVPageHandle, DeviceKVPageHandle>> back;
-        for (std::uint32_t p = page; p <= (first + rows - 1) / kPageTokens; ++p) {
-            back.emplace_back(path_pages_[2 * (best - 1) + p - page].handle(), l.pages[p].handle());
+void Program::settle_paths(std::span<const SequenceHandle> rows, const PendingBatch& batch) {
+    // A path deeper than a launch's rows moves in several, each after the one before: a row's own source lies at its position or later.
+    constexpr std::size_t kUnits = kMaxLaneColumns / kernels::kMoveRows;
+    std::array<std::array<kernels::RowMoves, kMaxLanes>, kUnits> moves{};
+    std::array<std::size_t, kUnits> blocks{};
+    for (std::size_t r = 0; r < rows.size(); ++r) {
+        if (batch.failures_[r] != runtime::PendingRowFailure::None) { continue; }
+        const Lane& l             = lane(rows[r]);
+        const std::uint32_t first = l.processed;
+        std::size_t unit = 0;
+        kernels::RowMoves* open = nullptr;
+        for (std::uint32_t d = 1; d < static_cast<std::uint32_t>(batch.licensed_[r]); ++d) {
+            const std::uint32_t column = batch.paths_.of[r][d];
+            if (column == d) { continue; }
+            if (open != nullptr && open->count == kernels::kMoveRows) { open = nullptr, ++unit; }
+            if (open == nullptr) { open = &moves[unit][blocks[unit]++]; }
+            const std::array<std::uint32_t, 2> ends{first + column, first + d};
+            for (std::size_t end = 0; end < 2; ++end) {
+                const std::uint32_t p      = ends[end];
+                open->page[end][open->count] = l.mapped[p / kPageTokens] * static_cast<int>(kPageTokens) + static_cast<int>(p % kPageTokens);
+                open->ring[end][open->count] = static_cast<int>(rows[r].lane * kRingLaneRows + p % kTargetRingSlots);
+            }
+            ++open->count;
         }
-        (void)pool_->copy_pages(back, device_.stream);
-        std::copy_n(batch.tokens_.begin() + best * tree.width, tree.width, batch.tokens_.begin());
     }
-    batch.rows_        = 1;
-    batch.licensed_[0] = batch.licensed_[best];
-    batch.failures_[0] = batch.failures_[best];
-    batch.offered_[0]  = tree.nodes;
-    batch.copied_[0]   = tree.copied;
-    batch.tree_        = {tree.drafts[0], best * tree.width, best != 0 ? reached[best] - tree.branch[best] + 1 : 0};
-    if (batch.failures_[0] != runtime::PendingRowFailure::None) { return; }
-    double chain = 1.0 + reached[0];
-    if (reached[0] == tree.drafts[0]) { chain += tree.rest; }
-    auto& gain = tree.copied ? l.drafting.copy_tree_gain : l.drafting.draft_tree_gain;
-    gain += 0.1 * ((1.0 + reached[best]) / chain - gain);
-    if (tree.copied) {
-        DraftPolicy::learn_copy(l.drafting, copies_[0].bucket, tree.drafts[0], reached[0]);
-    } else {
-        DraftPolicy::learn(l.drafting, drafter_->confidence(0), tree.drafts[0], reached[0]);
+    auto* const device = static_cast<kernels::RowMoves*>(plan_.moves.bind(backing_).data);
+    for (std::size_t u = 0; u < kUnits && blocks[u] != 0; ++u) {
+        upload_pinned(device + u * kMaxLanes, moves[u].data(), blocks[u] * sizeof(kernels::RowMoves), device_.stream);
+        kernels::move_rows(device + u * kMaxLanes, static_cast<int>(blocks[u]), static_cast<std::uint16_t*>(plan_.state.rings.bind(backing_).data), page_planes_, device_.stream);
     }
 }
 

@@ -14,7 +14,8 @@
 // A position's output is the same bits in every call that computes it: one column, verification widths, prompt chunks,
 // calls whose segments run on one CTA or on many, and repeated calls over scratch another call left. That covers calls of
 // several lanes: each lane at its own position, its keys in its own ring of 2,112 slots (the call's rows written in place,
-// every slot outside the window NaN) or in scattered pages found through its table.
+// every slot outside the window NaN) or in scattered pages found through its table. And it covers node calls: a column of a tree has
+// the bits of a one-row call on the history its path makes.
 //
 // The other KV codecs run on what the rows' encoder (kernels::coded_rows) stores, decoded here from the formats' definitions: bf16p's
 // rows are the BF16 route's words, the others within a distortion of them, the query's bits the plain route's (a rotated codec's
@@ -373,6 +374,9 @@ struct World {
     }
 };
 
+// What the scratch holds before a call: floats of about 3, as another call's sums are, so that one read as this call's shows.
+constexpr int kStale = 0x40;
+
 class Runner {
 public:
     Runner(const World& world, int max_rows)
@@ -380,7 +384,7 @@ public:
           v_(plane(slots_, kKv)), tk_(plane(max_rows, kKv)), tv_(plane(max_rows, kKv)), q_(plane(max_rows, kQ)),
           out_(plane(max_rows, kQ)),
           scratch_(target_attention_scratch_bytes(static_cast<std::uint32_t>(max_rows))) {
-        CUDA_CHECK(cudaMemset(scratch_.p, 0xA5, scratch_.bytes));
+        CUDA_CHECK(cudaMemset(scratch_.p, kStale, scratch_.bytes));
         if (world.coded()) {
             const auto upload = [](const auto& host) {
                 DeviceBuffer out(host.size() * sizeof(host[0]));
@@ -576,7 +580,7 @@ void lanes_campaign(const World& world, const std::vector<int>& firsts, int rows
     const auto dks = world.coded() ? device(ks) : DeviceBuffer(), dvs = world.coded() ? device(vs) : DeviceBuffer();
     DeviceBuffer out(q.size() * sizeof(Word));
     DeviceBuffer scratch(target_attention_scratch_bytes(static_cast<std::uint32_t>(batch * rows)));
-    CUDA_CHECK(cudaMemset(scratch.p, 0xA5, scratch.bytes));
+    CUDA_CHECK(cudaMemset(scratch.p, kStale, scratch.bytes));
     const auto word = [](const DeviceBuffer& b) { return static_cast<const Word*>(b.p); };
     TargetAttentionCall call{word(dq), static_cast<Word*>(out.p), nullptr, 0, word(dk), word(dv), nullptr, nullptr,
                              static_cast<const int*>(dposition.p),
@@ -608,30 +612,59 @@ void lanes_campaign(const World& world, const std::vector<int>& firsts, int rows
     }
 }
 
-// Paths of one lane: every row of the batch continues the same ring with rows of its own, and reads no other path's. Each has the bits
-// of its own call on a history that went on that way.
-void paths_campaign(const World& world, int first, int rows) {
-    constexpr int kPaths = 3, kLane = 2, kRing = static_cast<int>(kTargetRingSlots);
-    std::vector<Word> k(World::at((kLane + 1) * kRing, kKv), 0xFFFF), v(k.size(), 0xFFFF);
-    for (int p = std::max(0, first + 1 - kWindow); p < first; ++p) { // the round's own slots hold NaNs
-        std::copy_n(&world.k[World::at(p, kKv)], kKv * kD, &k[World::at(kLane * kRing + p % kRing, kKv)]);
-        std::copy_n(&world.v[World::at(p, kKv)], kKv * kD, &v[World::at(kLane * kRing + p % kRing, kKv)]);
-    }
-    std::vector<World> worlds;
-    std::vector<Word> own_k, own_v, q;
-    for (int r = 0; r < kPaths; ++r) {
-        World& path = worlds.emplace_back(world);
-        for (int i = 0; i < rows; ++i) { // another place's rows
-            const int from = (first + i + 701 * r) % world.context;
-            std::copy_n(&world.k[World::at(from, kKv)], kKv * kD, &path.k[World::at(first + i, kKv)]);
-            std::copy_n(&world.v[World::at(from, kKv)], kKv * kD, &path.v[World::at(first + i, kKv)]);
-            std::copy_n(&world.q[World::at(from, kQ)], kQ * kD, &path.q[World::at(first + i, kQ)]);
-        }
-        const auto take = [&](const std::vector<Word>& plane, std::vector<Word>& to, int heads) {
-            const auto at = plane.begin() + static_cast<std::ptrdiff_t>(World::at(first, heads));
-            to.insert(to.end(), at, at + static_cast<std::ptrdiff_t>(World::at(rows, heads)));
+// A node call: trees of columns that go on from the lanes' frontiers, their keys and values in the slots right behind them. Every column has
+// the bits of its own one-row call on a history that went on along its path.
+void nodes_campaign(const World& world, const std::vector<std::pair<int, int>>& trees, std::uint32_t seed, const std::string& name) { // (frontier, columns)
+    constexpr int kLanes = 8, kRing = static_cast<int>(kTargetRingSlots), kDepth = static_cast<int>(kTargetNodeDepth), kBlock = 4;
+    const int pages = (world.context + 127) / 64, slots = world.window ? kLanes * kRing : kLanes * pages * 64;
+    struct Node {
+        int parent, depth, from; // `from`: the position of the test's world whose rows it takes
+    };
+    std::vector<Word> k(World::at(slots, kKv), 0xFFFF), v(k.size(), 0xFFFF), q;
+    const auto coded_rows = world.coded() ? static_cast<std::size_t>(slots) : 0;
+    std::vector<std::int8_t> kc(coded_rows * world.kcr, 127), vc(coded_rows * world.vcr, 127);
+    std::vector<Word> ks(coded_rows * world.ksr, 0xFFFF), vs(coded_rows * world.vsr, 0xFFFF);
+    std::vector<int> position, lanes, lasts, nodes, tables(static_cast<std::size_t>(kLanes * pages), 0x7FFFFF00);
+    std::vector<std::uint8_t> ancestors;
+    std::vector<std::vector<Node>> made;
+    const auto copy = [](const auto& plane, auto& to, std::size_t width, int from, int row) {
+        std::copy_n(&plane[static_cast<std::size_t>(from) * width], width, &to[static_cast<std::size_t>(row) * width]);
+    };
+    for (std::size_t t = 0; t < trees.size(); ++t) {
+        const auto [first, columns] = trees[t];
+        const int lane = (3 * static_cast<int>(t) + 1) % kLanes, most = std::min(kDepth - 1, static_cast<int>(target_segment_end(static_cast<std::uint32_t>(first))) - 1 - first);
+        const auto put = [&](int from, int p) {
+            int row = lane * kRing + p % kRing;
+            if (!world.window) {
+                const int physical = (pages - 1 - p / 64) * kLanes + (lane * 5 + p / 64) % kLanes;
+                tables[static_cast<std::size_t>(lane * pages + p / 64)] = physical;
+                row = physical * 64 + p % 64;
+            }
+            copy(world.k, k, kKv * kD, from, row), copy(world.v, v, kKv * kD, from, row);
+            if (world.coded()) { copy(world.kc, kc, world.kcr, from, row), copy(world.vc, vc, world.vcr, from, row), copy(world.ks, ks, world.ksr, from, row), copy(world.vs, vs, world.vsr, from, row); }
         };
-        take(path.k, own_k, kKv), take(path.v, own_v, kKv), take(path.q, q, kQ);
+        for (int p = world.window ? std::max(0, first + 1 - kWindow) : 0; p < first; ++p) { put(p, p); }
+        check(most > 0 || columns == 1, "a tree goes on only where its lane's segment length does");
+        std::vector<Node>& tree = made.emplace_back();
+        int deepest = 0;
+        for (int c = 0; c < columns; ++c) { // mostly one after another, so that some paths are long
+            const std::uint32_t h = mix(static_cast<std::uint32_t>(c), static_cast<std::uint32_t>(t), seed);
+            int parent            = c == 0 ? -1 : h % 4 != 0 ? c - 1 : static_cast<int>(h / 4 % static_cast<std::uint32_t>(c));
+            if (c != 0 && tree[static_cast<std::size_t>(parent)].depth >= most) { parent = 0; }
+            tree.push_back({parent, c == 0 ? 0 : tree[static_cast<std::size_t>(parent)].depth + 1, static_cast<int>(mix(h, 7, seed) % static_cast<std::uint32_t>(world.context))});
+            deepest = std::max(deepest, tree.back().depth);
+        }
+        for (int c = 0; c < (columns + kBlock - 1) / kBlock * kBlock; ++c) {
+            const bool own = c < columns;
+            const Node node = own ? tree[static_cast<std::size_t>(c)] : Node{-1, 0, 0};
+            if (own) { put(node.from, first + c); }
+            nodes.push_back(first + node.depth);
+            q.insert(q.end(), world.q.begin() + static_cast<std::ptrdiff_t>(World::at(node.from, kQ)), world.q.begin() + static_cast<std::ptrdiff_t>(World::at(node.from + 1, kQ)));
+            std::array<std::uint8_t, kTargetNodeDepth> path{};
+            for (int at = c, d = node.depth; own && d >= 0; at = tree[static_cast<std::size_t>(at)].parent, --d) { path[static_cast<std::size_t>(d)] = static_cast<std::uint8_t>(at); }
+            ancestors.insert(ancestors.end(), path.begin(), path.end());
+            if (c % kBlock == 0) { position.push_back(first), lanes.push_back(lane), lasts.push_back(first + deepest); }
+        }
     }
     const auto device = [](const auto& host) {
         DeviceBuffer out(host.size() * sizeof(host[0]));
@@ -639,25 +672,51 @@ void paths_campaign(const World& world, int first, int rows) {
         CUDA_CHECK(cudaDeviceSynchronize()); // the copy returns once staged
         return out;
     };
-    const auto dk = device(k), dv = device(v), dok = device(own_k), dov = device(own_v), dq = device(q),
-               position = device(std::vector<int>(kPaths, first)), lanes = device(std::vector<int>(kPaths, kLane));
-    DeviceBuffer out(q.size() * sizeof(Word)), scratch(target_attention_scratch_bytes(static_cast<std::uint32_t>(kPaths * rows)));
+    const auto dk = world.coded() ? device(kc) : device(k), dv = world.coded() ? device(vc) : device(v), dq = device(q), dposition = device(position), dlanes = device(lanes),
+               dtables = device(tables), dnodes = device(nodes), dlasts = device(lasts), dancestors = device(ancestors);
+    const auto dks = world.coded() ? device(ks) : DeviceBuffer(), dvs = world.coded() ? device(vs) : DeviceBuffer();
+    DeviceBuffer out(q.size() * sizeof(Word)), scratch(target_attention_scratch_bytes(static_cast<std::uint32_t>(nodes.size())));
+    CUDA_CHECK(cudaMemset(scratch.p, kStale, scratch.bytes));
     const auto word = [](const DeviceBuffer& b) { return static_cast<const Word*>(b.p); };
-    TargetAttentionCall call{word(dq), static_cast<Word*>(out.p), nullptr, 0, word(dk), word(dv), word(dok), word(dov),
-                             static_cast<const int*>(position.p), static_cast<std::uint32_t>(world.context - rows), static_cast<std::uint32_t>(rows), true, true, true};
-    call.batch      = kPaths;
-    call.lanes      = static_cast<const int*>(lanes.p);
+    const auto ints = [](const DeviceBuffer& b) { return static_cast<const int*>(b.p); };
+    TargetAttentionCall call{word(dq), static_cast<Word*>(out.p), nullptr, 0, word(dk), word(dv), nullptr, nullptr, ints(dposition),
+                             static_cast<std::uint32_t>(*std::ranges::max_element(position)), kBlock, world.window, world.window, true};
+    call.batch          = static_cast<std::uint32_t>(position.size());
+    call.lanes          = ints(dlanes);
+    call.tables         = world.window ? nullptr : ints(dtables);
+    call.pages_per_lane = static_cast<std::uint32_t>(pages);
     call.ring_slots = call.lane_rows = kTargetRingSlots;
+    call.codec                       = world.codec;
+    call.history_ks = word(dks), call.history_vs = word(dvs);
+    call.nodes = ints(dnodes), call.lasts = ints(dlasts), call.ancestors = static_cast<const std::uint8_t*>(dancestors.p);
     CUDA_CHECK(cudaMemset(out.p, 0xFF, out.bytes));
     target_attention(call, scratch.p, scratch.bytes, nullptr);
     std::vector<Word> got(q.size());
     CUDA_CHECK(cudaMemcpy(got.data(), out.p, out.bytes, cudaMemcpyDeviceToHost));
-    for (int r = 0; r < kPaths; ++r) {
-        Runner runner(worlds[static_cast<std::size_t>(r)], rows);
-        const auto alone = runner.run(first, rows);
-        check(std::equal(alone.begin(), alone.end(), got.begin() + static_cast<std::ptrdiff_t>(World::at(r * rows, kQ))),
-              "path " + std::to_string(r) + " of " + std::to_string(rows) + " rows at " + std::to_string(first) + " differs from its own call");
+
+    World path = world; // follows one node's path at a time
+    const auto lay = [&](int from, int to) {
+        copy(world.k, path.k, kKv * kD, from, to), copy(world.v, path.v, kKv * kD, from, to), copy(world.q, path.q, kQ * kD, from, to);
+        if (world.coded()) { copy(world.kc, path.kc, world.kcr, from, to), copy(world.vc, path.vc, world.vcr, from, to), copy(world.ks, path.ks, world.ksr, from, to), copy(world.vs, path.vs, world.vsr, from, to); }
+    };
+    int column = 0, wrong = 0, deepest = 0;
+    for (std::size_t t = 0; t < trees.size(); ++t) {
+        const auto [first, columns] = trees[t];
+        int reached = 0;
+        for (int c = 0; c < columns; ++c) {
+            const int depth = made[t][static_cast<std::size_t>(c)].depth;
+            for (int at = c, d = depth; d >= 0; at = made[t][static_cast<std::size_t>(at)].parent, --d) { lay(made[t][static_cast<std::size_t>(at)].from, first + d); }
+            Runner runner(path, 1);
+            const auto alone = runner.run(first + depth, 1);
+            wrong += std::equal(alone.begin(), alone.end(), got.begin() + static_cast<std::ptrdiff_t>(World::at(column + c, kQ))) ? 0 : 1;
+            reached = std::max(reached, depth);
+        }
+        for (int d = 0; d <= reached; ++d) { lay(first + d, first + d); } // the next tree's history
+        deepest = std::max(deepest, reached);
+        column += (columns + kBlock - 1) / kBlock * kBlock;
     }
+    std::printf("%s nodes: %d columns, paths of up to %d, %d wrong\n", name.c_str(), column, deepest, wrong);
+    check(wrong == 0, name + ": a node differs from its own call on its path");
 }
 
 // A key row whose exponents bf16p cannot hold names its lane's position, and no other lane's.
@@ -696,7 +755,14 @@ int main() {
             campaign(world, {{0, 1}, {0, 3}, {0, 2048}, {1, 5}, {63, 2}, {2045, 7}, {2047, 1}, {2048, 1}, {2049, 16}, {5000, 1},
                              {5001, 4}, {5003, 16}, {5003, 17}, {5003, 100}, {5003, 1023}, {5003, 2048}},
                      5003, 400, "window");
-            for (const int first : {0, 59, 2047, 2105, 5003}) { paths_campaign(world, first, 8), paths_campaign(world, first, 16); }
+            nodes_campaign(world, {{5003, 64}}, 1, "window");
+            nodes_campaign(world, {{0, 9}, {59, 24}, {2047, 33}, {2105, 8}, {5003, 40}}, 2, "window");
+            nodes_campaign(world, {{2168, 40}, {6265, 20}}, 7, "window"); // whose deep blocks' window begins a segment after the frontier's
+            for (const int first : {2174, 2175, 2176, 3066, 3071, 3140, 4215, 4223, 4224}) { // a lane alone: every segment on a CTA of its own
+                nodes_campaign(world, {{first, 8}}, 9, "window, " + std::to_string(first));
+                nodes_campaign(world, {{first, 20}}, 10, "window, " + std::to_string(first));
+            }
+            nodes_campaign(world, {{2048, 5}, {2111, 5}, {2112, 7}, {4200, 4}, {63, 6}, {64, 1}, {6999, 8}, {1, 3}}, 3, "window");
             lanes_campaign(world, {5003}, 1, "window lanes");
             lanes_campaign(world, {5003}, 64, "window lanes");
             lanes_campaign(world, {0, 7001, 2111, 2112, 63, 4224, 2047, 3000}, 1, "window lanes");
@@ -715,6 +781,9 @@ int main() {
                 lanes_campaign(world, {0, 19999, 8191, 8192, 63, 64, 16383, 12000}, 1, name + " lanes");
                 lanes_campaign(world, {19980, 5, 8185}, 16, name + " lanes");
                 lanes_campaign(world, {120, 0, 8190, 63, 16380, 19984, 2047, 1}, 16, name + " lanes");
+                nodes_campaign(world, {{17001, 64}, {8100, 60}}, 4, name);
+                nodes_campaign(world, {{0, 9}, {8188, 12}, {8192, 24}, {16381, 7}, {63, 30}, {12345, 12}, {19900, 16}, {16383, 1}}, 5, name);
+                nodes_campaign(world, {{8191, 1}, {1, 3}}, 8, name);
             }
         }
         unpackable_row();
@@ -724,6 +793,7 @@ int main() {
             campaign(world, {{0, 1}, {0, 2048}, {100, 16}, {8190, 4}, {8191, 1}, {8901, 99}, {6900, 2048}}, 8180, 320, name);
             lanes_campaign(world, {0, 8999, 8191, 63}, 1, name + " lanes");
             lanes_campaign(world, {8980, 5, 8185}, 16, name + " lanes");
+            nodes_campaign(world, {{8900, 40}, {0, 5}, {8189, 6}, {120, 21}}, 6, name);
         }
         if (failures) {
             std::fprintf(stderr, "%d failure(s)\n", failures);

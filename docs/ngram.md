@@ -174,9 +174,8 @@ unchanged (greedy requests emit the model's argmax continuation, sampled ones it
   tree beats the copy by expected tokens per measured round time (and on a probe at doubling intervals);
   the round keeps the longest path matching the model's draws, so the output is plain decoding's
   ([Inkling 2 trees](maintainer/tree-verification.md#inkling-2-trees)).
-- Muse Glimmer 1.5: a one-request round verifies at most 3 paths as rows of one call, when the tree beats the copy by expected
-  tokens per measured round time; every KV format but `bf16p`
-  ([Muse Glimmer 1.5 trees](maintainer/tree-verification.md#muse-glimmer-15-trees)).
+- Muse Glimmer 1.5: no option. Every round's tree holds the drafter's candidates and the copies together, a copy as a branch of its
+  own or behind a chain of drafts that leads into it ([Muse Glimmer 1.5 trees](maintainer/tree-verification.md#muse-glimmer-15-trees)).
 - A request whose tree rounds have not gained over its copies alone verifies them as chains (Qwen3.5
   family; a tree every 8th eligible round, so a text whose sources start to differ is still seen).
 - Trees need adaptive speculation: startup refuses them with fixed speculation (`--reproducible`, or

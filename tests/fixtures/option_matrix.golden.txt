@@ -302,6 +302,14 @@ qwen4-moe	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-path
 inkling2	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	refused: Inkling 2: --spec dflash2 needs the drafter's companion (--draft-model FILE)
 mistral5	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	refused: Mistral 5 drafts with its bundled MTP (--spec mtp)
 muse-glimmer	--spec dflash2 --draft-tokens 4 --draft-tree-nodes 8 --draft-tree-paths 2	refused: Muse Glimmer 1.5: --spec dflash2 needs an artifact with the drafter, or --draft-model
+qwen35-dense	--spec dflash2 --draft-tokens auto --draft-model drafter.infernix --draft-tree-nodes 40	refused: --draft-tree-nodes takes at most 32 tokens on this model
+qwen35-moe	--spec dflash2 --draft-tokens auto --draft-model drafter.infernix --draft-tree-nodes 40	refused: --draft-tree-nodes takes at most 32 tokens on this model
+qwen35-moe-offloaded	--spec dflash2 --draft-tokens auto --draft-model drafter.infernix --draft-tree-nodes 40	refused: --draft-tree-nodes takes at most 32 tokens on this model
+flash-next	--spec dflash2 --draft-tokens auto --draft-model drafter.infernix --draft-tree-nodes 40	refused: --draft-tree-nodes takes at most 32 tokens on this model
+qwen4-moe	--spec dflash2 --draft-tokens auto --draft-model drafter.infernix --draft-tree-nodes 40	refused: --draft-tree-nodes takes at most 32 tokens on this model
+inkling2	--spec dflash2 --draft-tokens auto --draft-model drafter.infernix --draft-tree-nodes 40	refused: Inkling 2: --draft-tree-nodes must be --draft-tokens + 2 (9) to 32
+mistral5	--spec dflash2 --draft-tokens auto --draft-model drafter.infernix --draft-tree-nodes 40	refused: Mistral 5 drafts with its bundled MTP (--spec mtp)
+muse-glimmer	--spec dflash2 --draft-tokens auto --draft-model drafter.infernix --draft-tree-nodes 40	ok
 qwen35-dense	--spec mtp --draft-tokens 4 --spec-min-p 0.1	ok
 qwen35-moe	--spec mtp --draft-tokens 4 --spec-min-p 0.1	ok
 qwen35-moe-offloaded	--spec mtp --draft-tokens 4 --spec-min-p 0.1	ok
@@ -325,7 +333,7 @@ flash-next	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
 qwen4-moe	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
 inkling2	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
 mistral5	--ngram-draft-tokens 8 --ngram-tree-nodes 8	refused: Mistral 5 --ngram-draft-tokens copies 1-7 drafts with a minimum match of 4-64 tokens, without --lossless
-muse-glimmer	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
+muse-glimmer	--ngram-draft-tokens 8 --ngram-tree-nodes 8	refused: Muse Glimmer 1.5: a round's tree already holds its copies (no --ngram-tree-nodes)
 qwen35-dense	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	ok
 qwen35-moe	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	ok
 qwen35-moe-offloaded	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	ok

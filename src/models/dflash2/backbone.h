@@ -72,6 +72,13 @@ struct Geometry {
     // The format of the Q/K/V rows, which the context writer reads too, and of the feature and attention output
     // projections. NVFP4 outputs come with an NVFP4 MLP, and the Q8 Ops lack those drafters' shapes.
     QType projections = QType::Q8_G32_FP16, outputs = QType::Q8_G32_FP16;
+    // An NVFP4 MLP (Nvfp4GateUp::LinearThenSwiGlu) runs calls of at least this many columns, all rows together, with its
+    // activations in two 4-bit terms (LinearPolicy::AllowA4Residual) instead of 16 bits; 0: never.
+    std::int32_t mlp_terms_from = 0;
+
+    [[nodiscard]] ops::LinearPolicy mlp_policy(std::int32_t columns, ops::LinearPolicy narrow = ops::LinearPolicy::A16Only) const noexcept {
+        return mlp_terms_from != 0 && columns >= mlp_terms_from ? ops::LinearPolicy::AllowA4Residual : narrow;
+    }
 };
 
 // Committed target features into the ring: `features` BF16 [F, width * rows] (row r's columns at r * width) through the

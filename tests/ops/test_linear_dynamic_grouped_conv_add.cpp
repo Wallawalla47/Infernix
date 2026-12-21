@@ -4,6 +4,7 @@
 #include "core/decode_graph.h"
 
 #include "ops/input_projection_test_common.h"
+#include "ops/linear/column_terms_oracle.h"
 #include "ops/op_tester.h"
 #include "ops/quantized_weight.h"
 
@@ -180,7 +181,9 @@ int verify_preserved(std::string_view label, const DeviceBuffer& device,
                         std::vector<std::uint16_t>(expected.begin(), expected.end()));
 }
 
-int run_profile(std::int32_t hidden, std::int32_t input_rows, QType qtype = QType::Q8_G32_FP16, std::int32_t taps = 2) {
+int run_profile(std::int32_t hidden, std::int32_t input_rows, QType qtype = QType::Q8_G32_FP16, std::int32_t taps = 2,
+                ops::LinearPolicy policy = ops::LinearPolicy::A16Only) {
+    const bool terms = policy == ops::LinearPolicy::AllowA4Residual; // the drafter's blocks of 33 columns and more
     g_taps   = taps;
     g_hidden = hidden;
     g_groups = hidden / 16;
@@ -211,14 +214,21 @@ int run_profile(std::int32_t hidden, std::int32_t input_rows, QType qtype = QTyp
     }
     input_projection::DevicePackedWeight projection_weight(quantized_weight::make_patterned_weight(
         qtype, g_hidden, input_rows, 503U + static_cast<std::uint32_t>(input_rows), weight_options));
+    std::vector<float> represented = activation; // what the projection multiplies
+    for (std::int32_t col = 0; terms && col < kMaximumCols; ++col) {
+        const std::size_t at = static_cast<std::size_t>(col) * input_rows;
+        std::vector<float> second(static_cast<std::size_t>(input_rows));
+        linear::represented_terms(&activation[at], input_rows, &represented[at], second.data());
+        for (std::size_t i = 0; i < second.size(); ++i) { represented[at + i] += second[i]; } // exact: both are multiples of one step
+    }
     const std::vector<double> projection =
-        projection_oracle(projection_weight.host, activation, input_rows);
+        projection_oracle(projection_weight.host, represented, input_rows);
 
     DeviceBuffer activation_device = to_device(activation_bits);
     DeviceBuffer base_device       = to_device(base_kernel);
     DeviceBuffer delta_device      = to_device(finish_delta);
     const std::size_t capacity     = ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-        g_hidden, input_rows, 2, 16, 1, kMaximumBatch, qtype);
+        g_hidden, input_rows, 2, 16, 1, kMaximumBatch, qtype, policy);
 
     Tensor base(base_device.p, DType::BF16, {g_hidden, g_taps, kSides});
     const Weight weight = projection_weight.view();
@@ -231,10 +241,11 @@ int run_profile(std::int32_t hidden, std::int32_t input_rows, QType qtype = QTyp
         const bool q8_projection = qtype == QType::Q8_G32_FP16;
         const int compare_batch  = std::min(8, 32 / width);
         for (int batch_size = 1; batch_size <= 8; ++batch_size) {
+            if (terms && width * batch_size < 33) { continue; }
             const std::size_t bytes =
                 static_cast<std::size_t>(g_hidden) * width * batch_size * sizeof(std::uint16_t);
             const auto exact = ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-                g_hidden, input_rows, width, width, batch_size, batch_size, qtype);
+                g_hidden, input_rows, width, width, batch_size, batch_size, qtype, policy);
             if (exact > capacity)
                 throw std::runtime_error("workspace interval does not cover exact shape");
             GuardedDeviceBuffer scratch(exact);
@@ -254,7 +265,7 @@ int run_profile(std::int32_t hidden, std::int32_t input_rows, QType qtype = QTyp
                 workspace.reset_peak();
                 const auto launch = [&](cudaStream_t stream) {
                     ops::linear_dynamic_grouped_conv_add(x, weight, base, delta, residual_view,
-                                                         workspace, stream);
+                                                         workspace, stream, policy);
                 };
                 if (replay) {
                     cudaStream_t stream = nullptr;
@@ -279,7 +290,7 @@ int run_profile(std::int32_t hidden, std::int32_t input_rows, QType qtype = QTyp
                 cuda_synchronize();
                 const std::string label = "dynamic conv add H=" + std::to_string(g_hidden) +
                                           " C=" + std::to_string(input_rows) +
-                                          (qtype == QType::NVFP4 ? " NVFP4" : "") + " taps=" + std::to_string(g_taps) +
+                                          (qtype == QType::NVFP4 ? " NVFP4" : "") + (terms ? " A4 terms" : "") + " taps=" + std::to_string(g_taps) +
                                           " W=" + std::to_string(width) +
                                           " B=" + std::to_string(batch_size) +
                                           " graph=" + std::to_string(replay);
@@ -466,7 +477,8 @@ INFERNIX_OP_TEST(linear_dynamic_grouped_conv_add) {
                              run_profile(2304, 4096) + run_profile(2304, 6912) +
                              run_profile(2304, 6912, QType::NVFP4) + run_profile(2048, 2048) +
                              run_profile(2048, 6144) + run_profile(2048, 6144, QType::NVFP4) +
-                             run_profile(6656, 4096, QType::NVFP4) + run_profile(6656, 19968, QType::NVFP4) + run_nano();
+                             run_profile(6656, 4096, QType::NVFP4) + run_profile(6656, 19968, QType::NVFP4) +
+                             run_profile(6656, 19968, QType::NVFP4, 2, ops::LinearPolicy::AllowA4Residual) + run_nano();
         std::cout << (failures == 0 ? "OK" : "FAIL") << " linear_dynamic_grouped_conv_add\n";
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {

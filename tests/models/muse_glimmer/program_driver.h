@@ -63,8 +63,9 @@ public:
         prefill(r);
     }
 
-    // Binds the requests to lanes 0, 1, ... from the root and computes their first tokens in one prompt call.
-    void start_group(std::span<Request* const> rows) {
+    // Binds the requests to lanes 0, 1, ... from the root (or, with `reuse`, the best cached prefix) and computes their first tokens in one
+    // prompt call.
+    void start_group(std::span<Request* const> rows, bool reuse = false) {
         std::vector<SequenceHandle> sequences;
         for (std::size_t i = 0; i < rows.size(); ++i) {
             Request& r = *rows[i];
@@ -72,8 +73,12 @@ public:
             options.requested_output_tokens = r.tokens;
             options.sampling                = r.sampling;
             options.readout_tokens          = r.readout_tokens;
+            options.allow_prefix_reuse      = reuse;
             r.base.emplace(program_.plan_request(frontend_.prepare_tokens(r.ids), options));
-            bind(r, static_cast<std::uint32_t>(i), {}, nullptr);
+            SourceCandidate source;
+            if (reuse) { source = program_.hybrid_sources(*r.base, nullptr).front(); }
+            r.reused = source.reused_tokens;
+            bind(r, static_cast<std::uint32_t>(i), source, nullptr);
             if (i != 0 && !program_.prefill_joins(sequences, r.sequence)) { throw std::runtime_error("a short prompt may not join"); }
             const std::array<ExecutionUnit, 1> unit{{{r.sequence, ExecutionUnitKind::Prefill, 1}}};
             if (!program_.reserve_units(unit)) { throw std::runtime_error("no pages for a prompt call"); }

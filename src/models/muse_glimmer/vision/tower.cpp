@@ -245,7 +245,7 @@ void VisionTower::encode(const PromptMedia& item, std::uint32_t first_group, std
     const auto local         = make_cuda_attention_schedule(plan, false);
     const auto merge         = make_cuda_merge_schedule(plan, {&grid, 1}, {&pool, 1});
     const auto upload        = [&](auto* to, const auto& from) { upload_pinned(to, from.data(), from.size() * sizeof(from[0]), stream); };
-    upload_pinned(patches_, item.patches->data() + first_group * group * kPatchElements, n * kPatchElements, stream);
+    upload_pinned(patches_, item.patches->data() + first_group * group * layout.patch_bytes(), n * layout.patch_bytes(), stream);
     upload(embed_, embed);
     upload(wide_, wide.bounds);
     upload(local_, local.bounds);
@@ -262,6 +262,7 @@ void VisionTower::encode(const PromptMedia& item, std::uint32_t first_group, std
                                       .sine           = sine_,
                                       .merge_schedule = merge_,
                                       .rows           = static_cast<std::uint32_t>(n),
+                                      .patch_bytes    = layout.patch_bytes(),
                                       .projected      = merge.projected_rows};
     WorkspaceArena tiles(DeviceSpan{tiles_.data(), tiles_.size()});
     std::function<void(std::size_t)> before;
@@ -310,7 +311,7 @@ void VisionTower::overlay(const std::shared_ptr<const std::vector<PromptMedia>>&
         if (begin == end) { continue; }
         const std::size_t group = std::size_t{layout.grid_h} * layout.grid_w;
         if (group == 0 || group > max_rows_ || layout.tokens_per_group == 0 || !item.patches ||
-            item.patches->size() != layout.patch_rows() * kPatchElements || at.size() != layout.projected_tokens()) {
+            item.patches->size() != layout.packed_bytes() || at.size() != layout.projected_tokens()) {
             throw std::invalid_argument("Muse Glimmer: a prompt's media disagree with its tokens");
         }
         // Runs lie on a fixed grid of groups, whatever the calls that read them.

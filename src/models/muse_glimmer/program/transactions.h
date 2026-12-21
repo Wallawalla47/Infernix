@@ -27,10 +27,9 @@ namespace infernix::models::muse_glimmer {
 class Program;
 
 inline constexpr std::uint32_t kMaxLanes      = 8;
-inline constexpr std::uint32_t kMaxDraftWidth = 16; // columns of a round of the drafter's drafts, whatever its lanes
+inline constexpr std::uint32_t kMaxDraftWidth = 16; // columns a lane of a round of a fixed number of drafts
 inline constexpr std::uint32_t kMaxCopies     = 63; // copied tokens a row verifies
-inline constexpr std::uint32_t kMaxTreePaths  = 3;  // of a tree a round of one lane verifies
-static_assert(kMaxLanes * kMaxDraftWidth <= kMaxVerifyColumns && kMaxSplitWidth <= kMaxDraftWidth);
+static_assert(kMaxLanes * kMaxDraftWidth <= kMaxVerifyColumns && kMaxCopies < kMaxLaneColumns && kMaxLanes == DraftPolicy::kLanes);
 
 struct SequenceHandle {
     const Program* owner = nullptr;
@@ -132,8 +131,7 @@ public:
     PendingBatch(PendingBatch&& other) noexcept
         : owner_(std::exchange(other.owner_, nullptr)), serial_(other.serial_), rows_(std::exchange(other.rows_, 0)),
           width_(other.width_), sequences_(other.sequences_), tokens_(other.tokens_), licensed_(other.licensed_),
-          offered_(other.offered_), copied_(other.copied_), failures_(other.failures_), prefill_(other.prefill_), tree_(other.tree_), split_(other.split_),
-          timing_(other.timing_) {}
+          offered_(other.offered_), failures_(other.failures_), prefill_(other.prefill_), paths_(other.paths_), timing_(other.timing_) {}
 
     [[nodiscard]] std::size_t row_count() const noexcept { return rows_; }
     [[nodiscard]] std::span<const TokenId> tokens() const noexcept { return {tokens_.data(), rows_ * width_}; }
@@ -151,23 +149,22 @@ private:
     std::size_t rows_     = 0;
     std::uint32_t width_  = 1;
     std::array<SequenceHandle, kMaxLanes> sequences_{};
-    std::array<TokenId, kMaxVerifyColumns> tokens_{};
+    std::array<TokenId, std::size_t{kMaxLanes} * kMaxLaneColumns> tokens_{};
     std::array<std::int32_t, kMaxLanes> licensed_{};
-    std::array<std::uint32_t, kMaxLanes> offered_{}; // drafts or copied tokens the row verified
-    std::array<bool, kMaxLanes> copied_{};
+    std::array<std::uint32_t, kMaxLanes> offered_{}; // drafts and copied tokens the row verified
     std::array<runtime::PendingRowFailure, kMaxLanes> failures_{};
     bool prefill_ = false; // a prompt's first token: its call's columns are committed already
-    // A tree round's one row, which holds the path that went furthest.
-    struct Tree {
-        std::uint32_t chain  = 0; // the main chain's drafts; 0: no tree
-        std::uint32_t column = 0; // the path's first column of the call
-        std::uint32_t side   = 0; // the drafts it accepted off the main chain
-    } tree_;
-    // A split round (DraftPolicy::split): its call's rows, and each row of the batch's of them, one after another.
-    struct Split {
-        std::uint32_t rows = 0; // 0: no split
-        std::array<std::uint32_t, kMaxLanes> of{};
-    } split_;
+    // A tree round: the columns of each row's accepted path, from its first one on, and what its nodes were.
+    struct Paths {
+        enum Mark : std::uint8_t { kCopied = 1, kArchived = 2, kSecond = 4, kSide = 8 }; // copied, from an earlier request, from another place
+                                                                                        // than the best match; its path left the likeliest child
+        std::uint32_t columns = 0; // the call's; 0: no tree round
+        std::array<std::uint32_t, kMaxLanes> first{};
+        std::array<std::array<std::uint8_t, kMaxLaneColumns>, kMaxLanes> of{}, marks{};
+        std::array<std::uint32_t, kMaxLanes> chain{};  // the drafts of the path of likeliest children
+        std::array<std::uint32_t, kMaxLanes> copied{}; // the verified nodes that were copied
+        std::array<bool, kMaxLanes> archived{}, copies{}; // some of them from an earlier request; copies of several places
+    } paths_;
     runtime::ExecutionTiming timing_;
 };
 

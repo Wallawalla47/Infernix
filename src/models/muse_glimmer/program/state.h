@@ -21,8 +21,6 @@
 
 namespace infernix::models::muse_glimmer {
 
-inline constexpr std::uint32_t kKvRowValues   = kTargetKvHeads * kTargetHeadDim;
-inline constexpr std::size_t kKvRowBytes      = kKvRowValues * sizeof(std::uint16_t);
 inline constexpr std::uint32_t kRingLaneRows  = kTargetLocalLayers * 2 * kTargetRingSlots;
 inline constexpr std::size_t kRingLaneBytes   = std::size_t{kRingLaneRows} * kKvRowBytes;
 inline constexpr std::uint32_t kPageTokens    = static_cast<std::uint32_t>(kPagedKVPageSize);
@@ -52,6 +50,17 @@ inline constexpr std::uint32_t kPageTokens    = static_cast<std::uint32_t>(kPage
     return std::size_t{kTargetGlobalLayers} * kPageTokens * both;
 }
 
+// The bytes of a position's row in each plane of a global layer; without side records those are 0.
+struct KvPlaneBytes {
+    int key = 0, value = 0, key_side = 0, value_side = 0;
+};
+[[nodiscard]] constexpr KvPlaneBytes kv_plane_bytes(KvCacheStorage kv) noexcept {
+    if (kv == KvCacheStorage::BFloat16) { return {static_cast<int>(kKvRowBytes), static_cast<int>(kKvRowBytes), 0, 0}; }
+    const auto row       = ops::inkling2::kv_row_bytes(target_codec(kv));
+    constexpr auto heads = kTargetKvHeads;
+    return {static_cast<int>(heads * row.key_code), static_cast<int>(heads * row.value_code), static_cast<int>(heads * row.key_side), static_cast<int>(heads * row.value_side)};
+}
+
 [[nodiscard]] constexpr std::uint32_t pages_through(std::uint32_t end) noexcept {
     return end / kPageTokens + (end % kPageTokens != 0 ? 1U : 0U);
 }
@@ -66,9 +75,11 @@ struct TargetStateLayout {
     std::uint32_t lanes = 0, pages_per_lane = 0;
     KvCacheStorage kv = KvCacheStorage::BFloat16; // the global layers'
     DeviceKVPagePoolLayout pool;
-    TensorRegion tables; // I32 [pages_per_lane, lanes, then a tree's side paths]
+    TensorRegion tables; // I32 [pages_per_lane, lanes]
     LayoutRegion rings;
-    TensorRegion unpackable; // bf16p: I32 [lanes], a lane's first position with no packed form, or -1 (none)
+    // bf16p: I32 [lanes], a lane's first position with no packed form, or -1 (none); then a tree call's columns, not -1 where a column's
+    // row has none.
+    TensorRegion unpackable;
 
     [[nodiscard]] std::size_t ring_bytes() const noexcept { return rings.bytes; }
     [[nodiscard]] std::uint32_t* unpackable_flags(DeviceSpan backing) const {
@@ -77,10 +88,10 @@ struct TargetStateLayout {
     [[nodiscard]] TargetPlanes planes(DeviceSpan backing, std::uint32_t layer) const;
 };
 
-// `positions`: the last position a lane can write, exclusive (the context and a verification round's overhang). `side_paths`: a tree
-// round's paths past the first.
+// `positions`: the last position a lane can write, exclusive (the context and a verification round's overhang). `tree_columns`: the most
+// of a tree call.
 [[nodiscard]] TargetStateLayout plan_target_state(LayoutBuilder& builder, std::uint32_t lanes, std::uint32_t positions,
                                                   std::uint32_t pages, KvCacheStorage kv = KvCacheStorage::BFloat16,
-                                                  std::uint32_t side_paths = 0);
+                                                  std::uint32_t tree_columns = 0);
 
 } // namespace infernix::models::muse_glimmer

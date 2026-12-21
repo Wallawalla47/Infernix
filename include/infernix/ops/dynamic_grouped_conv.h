@@ -3,6 +3,7 @@
 #include "core/weight.h"
 #include "core/arena.h"
 #include "core/tensor.h"
+#include "infernix/ops/linear.h"
 
 #include <cuda_runtime.h>
 
@@ -81,11 +82,12 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
  * Returns the transient capacity required by linear_dynamic_grouped_conv_add for every width/batch
  * pair in the inclusive intervals, widths in [2,16] and batch sizes in [1,8], for a projection_weight in `qtype`
  * where linear_dynamic_grouped_conv_add_supported says so; anything else throws std::invalid_argument, as the Op
- * would. Capacity follows every shape-selected production route.
+ * would. Capacity follows every shape-selected production route. `policy`: the NVFP4 projection's, as the Op's.
  */
 [[nodiscard]] std::size_t linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
     std::int32_t hidden, std::int32_t input_rows, std::int32_t min_width, std::int32_t max_width,
-    std::int32_t min_batch_size, std::int32_t max_batch_size, QType qtype = QType::Q8_G32_FP16);
+    std::int32_t min_batch_size, std::int32_t max_batch_size, QType qtype = QType::Q8_G32_FP16,
+    LinearPolicy policy = LinearPolicy::A16Only);
 
 /**
  * Op: linear_dynamic_grouped_conv_add
@@ -117,7 +119,8 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
  *   products and sums as the linear computes them) until the residual's update, which rounds once to BF16, so an
  *   exactly representable result comes out exact (candidates RX-103: a BF16 projection lost 257/256 - 1 = 1/256).
  *   An NVFP4 parent's projection is still rounded to BF16 first (the NVFP4 linear writes FP32 only for a vocabulary
- *   head).
+ *   head). `policy` is the NVFP4 linear's: A16Only, or AllowA4Residual, whose represented activations replace x in the
+ *   formula. A Q8 projection takes A16Only alone.
  *
  * Effects:
  *   Updates every element of residual in place and preserves x, projection_weight, base_kernel,
@@ -131,6 +134,6 @@ void rmsnorm_dynamic_grouped_conv_prepare(const Tensor& residual, const Tensor& 
 void linear_dynamic_grouped_conv_add(const Tensor& x, const Weight& projection_weight,
                                      const Tensor& base_kernel, const Tensor& finish_delta,
                                      Tensor& residual, WorkspaceArena& workspace,
-                                     cudaStream_t stream);
+                                     cudaStream_t stream, LinearPolicy policy = LinearPolicy::A16Only);
 
 } // namespace infernix::ops

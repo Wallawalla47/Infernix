@@ -604,23 +604,26 @@ count `tree_rounds`, `tree_side_rounds` and `tree_side_accepted_tokens`.
 
 ## Muse Glimmer 1.5 trees
 
-Muse Glimmer 1.5 (`models/muse_glimmer/program/trees.cpp`) verifies DFlash2 trees (`--draft-tree-nodes N|auto`, N in [9,32], auto 16)
-and n-gram trees (`--ngram-tree-nodes N`, in [4,32]) in rounds of one request, each path a row of the call, as Inkling 2 does below,
-and accepts them the same way: every column samples as the request's plain decoding at its position, and the longest path equal to
-those draws commits. It needs no shadow lanes, as the model has no convolution and its attention takes a row's own keys apart
-from the history:
+With `--draft-tokens auto` or `--ngram-draft-tokens`, every round of Muse Glimmer 1.5 that drafts verifies a tree a request, of one to
+eight requests at once (`models/muse_glimmer/program/trees.cpp`, `draft_tree.h`, `draft_policy.h`). A tree holds each node once.
 
-1. **Local layers.** The paths' K and V stay in a buffer beside the rings (`TrunkCall::paths`). The attention reads the lane's ring up to the
-   round's first position and the path's own rows from there.
-2. **Global layers.** A side path has a row of the page table and two pages of its own. Its row is the lane's up to the round's first
-   page; that page is copied, if it holds earlier positions, and the path writes its own from there.
-3. **Promotion.** `kernels::store_path` writes the winning path's local rows into the lane's ring, the main chain's too. Where a side path
-   wins, its one or two pages are copied over the lane's. The drafter's context takes the path's columns.
+1. **The call.** 2, 4, 8, 16 or 32 rows of four columns; a request takes whole rows, up to `--draft-tree-nodes` columns (64). A column is a
+   node: a position and its ancestors. Node calls are captured at the start, one a size.
+2. **State.** A lane's column i keeps its keys and values in slot F + i of its pages and ring, F the lane's first uncommitted position; the
+   ring's 64 spare rows hold them all. The attention reads the units before F's as in any call, and from there a node's ancestors at their
+   depths (`TargetAttentionCall::nodes`), so a column has the bits of plain decoding at its position. After the draw
+   `kernels::move_rows` moves the accepted path's rows from their columns to their depths. A tree stops where a global row's segments
+   change length.
+3. **Candidates.** The drafter's whole lattice, 16 candidates a position under each of 16 predecessors, comes to the host with the
+   probability that the target's coupled draw takes each: sampled requests share the draw's noise, and top-k, top-p and min-p are
+   applied to the candidates (`ops::candidate_selector_lattice`). Copies are branches, or go on where a chain of drafts
+   leads into them.
+4. **Choice.** Nodes enter by the probability of their path, best first over all requests. The policy takes the call size with the most
+   expected tokens a second from the calls' measured times, the drafter's block at 3, 7 or 15 positions, and leaves a request out of
+   the proposal where its drafts are rarely taken.
 
-So trees work at `--max-concurrency 8` and beside `--dynamic-ablation`, and they cost four pages of the pool and 2.4 to 3.7 MiB of
-buffers. Their calls (two and three paths of 8 and 16 columns) are captured at the start. A tree is taken where its main chain's expected
-tokens, times what trees gained this request so far, promise 5 % more a second than the chain; probes back off as Inkling 2's do.
-Refused: `--lossless`, `--kv-dtype bf16p` (a lane has one flag for rows without a packed form) and a fixed `--draft-tokens`.
+Every column draws as the request's plain decoding would at its position, and the path equal to those draws commits. A constrained
+request takes a chain. Refused: `--lossless`; a fixed `--draft-tokens` verifies chains.
 
 ## Inkling 2 trees
 

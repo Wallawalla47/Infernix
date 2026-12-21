@@ -21,6 +21,7 @@
 #include "runtime/engine/expert_memory.h"
 #include "infernix/ops/kernel_images.h"
 #include "infernix/ops/screened_head.h"
+#include "infernix/ops/speculative_tree.h"
 #include "runtime/expert_offload/drafter_pool.h"
 #include "runtime/expert_offload/expert_residency.h"
 #include "runtime/expert_offload/expert_store.h"
@@ -173,6 +174,10 @@ void validate_engine_options(const EngineOptions& options, models::Architecture 
     }
     if (options.loop_prompt_split && options.loop_adapter_path.empty()) {
         throw std::invalid_argument("--loop-prompt-split needs a loop adapter (--loop-adapter)");
+    }
+    // The parser takes the most columns any model does (Muse Glimmer 1.5's 64).
+    if (std::ranges::any_of(options.speculative.draft_tree_nodes, [](std::uint32_t nodes) { return nodes > ops::kSpeculativeTreeMaxNodes; })) {
+        throw std::invalid_argument("--draft-tree-nodes takes at most " + std::to_string(ops::kSpeculativeTreeMaxNodes) + " tokens on this model");
     }
     // Qwen3.8-Flash-Next's Program reads no use_cuda_graph: its rounds replay CUDA graphs on every route but the lossless
     // one, which runs them eagerly already; a scoring Program runs no rounds. Refused rather than silently ignored.

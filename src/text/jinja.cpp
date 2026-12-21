@@ -172,4 +172,35 @@ TemplateOutput JinjaTemplate::render(const nlohmann::ordered_json& input,
     }
 }
 
+std::optional<ByteSpan> unique_output_region(const TemplateOutput& output,
+                                                   std::uint32_t tag) {
+    std::optional<ByteSpan> result;
+    for (const auto& region : output.regions) {
+        if (region.tag != tag) continue;
+        if (result) return std::nullopt;
+        result = ByteSpan{region.begin, region.end};
+    }
+    return result;
+}
+
+std::optional<std::size_t> source_boundary(const TemplateOutput& output, std::uint32_t tag,
+                                           std::size_t offset) {
+    std::optional<std::size_t> result;
+    for (const auto& region : output.regions) {
+        if (region.tag != tag || !region.source_offset) continue;
+        const auto begin = *region.source_offset;
+        if (offset < begin || offset - begin > region.end - region.begin) continue;
+        const auto mapped = region.begin + offset - begin;
+        if (result && *result != mapped) return std::nullopt;
+        result = mapped;
+    }
+    for (const auto& mapping : output.boundary_mappings) {
+        if (mapping.tag != tag || offset < mapping.source_begin || offset > mapping.source_end)
+            continue;
+        if (result && *result != mapping.offset) return std::nullopt;
+        result = mapping.offset;
+    }
+    return result;
+}
+
 } // namespace infernix::text

@@ -3,6 +3,7 @@
 #include "core/weight.h"
 #include "core/arena.h"
 #include "core/tensor.h"
+#include "infernix/ops/linear.h"
 
 #include <cuda_runtime.h>
 
@@ -21,7 +22,7 @@ namespace infernix::ops::detail {
 
 std::size_t q8_linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
     std::int32_t hidden, std::int32_t input_rows, std::int32_t min_width, std::int32_t max_width,
-    std::int32_t min_batch_size, std::int32_t max_batch_size, QType qtype);
+    std::int32_t min_batch_size, std::int32_t max_batch_size, QType qtype, LinearPolicy policy);
 
 const char* q8_linear_dynamic_grouped_conv_add_route_name(std::int32_t hidden,
                                                           std::int32_t input_rows,
@@ -31,6 +32,6 @@ const char* q8_linear_dynamic_grouped_conv_add_route_name(std::int32_t hidden,
 void q8_linear_dynamic_grouped_conv_add_dispatch(const Tensor& x, const Weight& projection_weight,
                                                  const Tensor& base_kernel,
                                                  const Tensor& finish_delta, Tensor& residual,
-                                                 WorkspaceArena& workspace, cudaStream_t stream);
+                                                 WorkspaceArena& workspace, cudaStream_t stream, LinearPolicy policy);
 
 } // namespace infernix::ops::detail

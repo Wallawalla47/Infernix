@@ -55,7 +55,7 @@ bool dynamic_grouped_conv_add_route(int hidden, int input_rows, QType qtype) noe
 }
 
 std::size_t q8_linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-    int hidden, int input_rows, int min_width, int max_width, int min_batch, int max_batch, QType qtype) {
+    int hidden, int input_rows, int min_width, int max_width, int min_batch, int max_batch, QType qtype, LinearPolicy policy) {
     if (min_width < 2 || max_width > 16 || min_width > max_width || min_batch < 1 ||
         max_batch > 8 || min_batch > max_batch)
         throw std::invalid_argument(
@@ -69,10 +69,10 @@ std::size_t q8_linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
                                           "Q8_G32_FP16 or, at an NVFP4 parent's (H, C), NVFP4");
     }
     // Every route shares one projected FP32 matrix (a multiple of 256 bytes at every registered H); its capacity is
-    // monotonic in W and B. An NVFP4 parent adds the NVFP4 linear's A16 workspace after it.
+    // monotonic in W and B. An NVFP4 parent adds the NVFP4 linear's workspace after it.
     const std::size_t projected = resolve_plan(hidden, input_rows, max_width, max_batch).workspace_bytes;
     if (qtype != QType::NVFP4) { return projected; }
-    return projected + ops::linear_workspace_capacity_bytes(QType::NVFP4, hidden, input_rows, LinearPolicy::A16Only,
+    return projected + ops::linear_workspace_capacity_bytes(QType::NVFP4, hidden, input_rows, policy,
                                                             min_width * min_batch, max_width * max_batch);
 }
 
@@ -90,21 +90,21 @@ const char* q8_linear_dynamic_grouped_conv_add_route_name(int hidden, int input_
 void q8_linear_dynamic_grouped_conv_add_dispatch(const Tensor& x, const Weight& weight,
                                                  const Tensor& base, const Tensor& delta,
                                                  Tensor& residual, WorkspaceArena& workspace,
-                                                 cudaStream_t stream) {
+                                                 cudaStream_t stream, LinearPolicy policy) {
     const int hidden         = residual.ne[0];
     const Plan plan          = resolve_plan(hidden, x.ne[0], x.ne[1], x.ne[2]);
     auto scope               = workspace.scope();
     const DeviceSpan storage = workspace.alloc_bytes(plan.workspace_bytes);
     Tensor projected(storage.data, DType::FP32, {hidden, x.ne[1], x.ne[2]});
     if (weight.qtype == QType::NVFP4) {
-        // The NVFP4 linear's A16 route projects every column, then the finish (the Q8 route's, on its matrix). Its
+        // The NVFP4 linear projects every column under `policy`, then the finish (the Q8 route's, on its matrix). Its
         // projection stays BF16 (in the first half of the FP32 matrix's room): the NVFP4 linear writes FP32 only for a
         // vocabulary head, so this route still rounds the projection before the residual's update (RX-103's Q8 fix).
         projected = Tensor(storage.data, DType::BF16, {hidden, x.ne[1], x.ne[2]});
         const int tokens  = x.ne[1] * x.ne[2];
         const Tensor flat = x.view({x.ne[0], tokens});
         Tensor result     = projected.view({hidden, tokens});
-        ops::linear(flat, weight, result, LinearPolicy::A16Only, workspace, stream);
+        ops::linear(flat, weight, result, policy, workspace, stream);
         dynamic_grouped_conv_add_finish_launch(projected, base, delta, residual, x.ne[1], tokens, stream);
         return;
     }

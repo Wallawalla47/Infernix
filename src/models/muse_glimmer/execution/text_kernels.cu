@@ -4,6 +4,7 @@
 #include "core/pdl.cuh"
 #include "models/muse_glimmer/execution/target_attention_mma.h"
 #include "models/muse_glimmer/geometry.h"
+#include "ops/common/softcap.cuh"
 #include "ops/inkling2/kv_codec.cuh"
 #include "ops/kv_cache/int8_g64_codec.cuh"
 #include "ops/linear/nvfp4/nvfp4_codec.cuh"
@@ -12,6 +13,7 @@
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -111,14 +113,34 @@ __global__ void store_rows_kernel(const Bf* key, const Bf* value, const int* row
     reinterpret_cast<uint2*>(value_plane)[to] = reinterpret_cast<const uint2*>(value)[from];
 }
 
-__global__ void store_path_kernel(const Bf* paths, int path_rows, int from, Bf* rings, int lane, int first) {
-    constexpr int kSlots = static_cast<int>(kTargetRingSlots), kPlanes = 2 * static_cast<int>(kTargetLocalLayers);
+// The planes a move_rows launch covers: the local layers' K and V rings, then the global layers' pages'.
+constexpr int kRingPlanes = 2 * static_cast<int>(kTargetLocalLayers), kPagePlanes = 4 * static_cast<int>(kTargetGlobalLayers);
+struct MovePlanes {
+    RowPlane pages[kPagePlanes];
+};
+
+// Grid [block][plane], a block's rows in registers between its reads and its writes: thread t has words t + 128 i of each.
+__global__ void __launch_bounds__(128) move_rows_kernel(const RowMoves* moves, std::uint32_t* rings, MovePlanes planes) {
     pdl::enter();
-    const int row = static_cast<int>(blockIdx.x), plane = static_cast<int>(blockIdx.y);
-    const auto source = static_cast<std::int64_t>(plane) * path_rows + from + row;
-    const auto target = (static_cast<std::int64_t>(lane) * kPlanes + plane) * kSlots + (first + row) % kSlots;
-    reinterpret_cast<uint2*>(rings)[target * (kvwidth / 4) + threadIdx.x] =
-        reinterpret_cast<const uint2*>(paths)[source * (kvwidth / 4) + threadIdx.x];
+    constexpr int kRowWords = static_cast<int>(kKvRowBytes / 4);
+    static_assert(kRowWords == 128);
+    const RowMoves& move = moves[blockIdx.x];
+    const int plane = static_cast<int>(blockIdx.y), t = static_cast<int>(threadIdx.x);
+    const bool ring  = plane < kRingPlanes;
+    std::uint32_t* const base = ring ? rings + static_cast<std::size_t>(plane) * kTargetRingSlots * kRowWords
+                                     : static_cast<std::uint32_t*>(planes.pages[plane - kRingPlanes].data);
+    const int words  = ring ? kRowWords : planes.pages[plane - kRingPlanes].row_bytes / 4;
+    if (t >= words) { return; }
+    std::uint32_t held[kMoveRows];
+#pragma unroll
+    for (int i = 0; i < kMoveRows; ++i) {
+        if (i < move.count) { held[i] = base[static_cast<std::size_t>(ring ? move.ring[0][i] : move.page[0][i]) * words + t]; }
+    }
+    // A target row is a source of an earlier row at most, and a thread owns one word of every row: it has read all it will overwrite.
+#pragma unroll
+    for (int i = 0; i < kMoveRows; ++i) {
+        if (i < move.count) { base[static_cast<std::size_t>(ring ? move.ring[1][i] : move.page[1][i]) * words + t] = held[i]; }
+    }
 }
 
 // Feature `lane` of one normalized (and, on a local layer, rotated) query or key head.
@@ -255,7 +277,10 @@ __global__ void __launch_bounds__(threads) coded_rows_kernel(const Bf* packed, B
         encode.template operator()<kKeyForm>(k, ks);
     }
     if constexpr (C == ops::inkling2::KvCodec::Bf16Packed) {
-        if (unpackable && lane == 0) { atomicMin(flags.unpackable + flags.lanes[token / flags.width], static_cast<unsigned>(flags.positions[token])); }
+        if (unpackable && lane == 0) {
+            const int at = token / flags.width;
+            atomicMin(flags.unpackable + (flags.lanes != nullptr ? flags.lanes[at] : at), static_cast<unsigned>(flags.positions[token]));
+        }
     }
 }
 
@@ -288,7 +313,7 @@ __global__ void take_rows_kernel(const Bf* x, const int* rows, Bf* result, int w
 __global__ void softcap_fp32_kernel(float* logits, int n, float multiplier, float cap, bool bf16) {
     pdl::enter();
     const int i = blockDim.x * blockIdx.x + threadIdx.x;
-    if (i < n) { logits[i] = cap * tanhf((bf16 ? round_bf(logits[i]) : logits[i]) * multiplier / cap); }
+    if (i < n) { logits[i] = ops::softcapped(logits[i], multiplier, cap, bf16); }
 }
 
 int blocks(int n) { return (n + threads - 1) / threads; }
@@ -325,7 +350,7 @@ void qkv_rows(const Tensor& packed, const Tensor& rope, Tensor& q, const CacheRo
 void coded_rows(ops::inkling2::KvCodec codec, const Tensor& packed, Tensor& q, const CacheRows& rows, float eps, float q_scale,
                 const PackedFlags& flags, cudaStream_t stream) {
     using ops::inkling2::KvCodec;
-    if (!rows.rows || !rows.key_scales || !rows.value_scales || (codec == KvCodec::Bf16Packed && (!flags.unpackable || !flags.lanes || !flags.positions))) {
+    if (!rows.rows || !rows.key_scales || !rows.value_scales || (codec == KvCodec::Bf16Packed && (!flags.unpackable || !flags.positions))) {
         throw std::invalid_argument("Muse Glimmer: coded rows need their slots, side records and, for bf16p, the lanes' flags");
     }
     const auto kernel = [&] {
@@ -352,12 +377,15 @@ void store_rows(const Tensor& key, const Tensor& value, const int* rows, std::ui
                                     reinterpret_cast<Bf*>(key_plane), reinterpret_cast<Bf*>(value_plane)));
 }
 
-void store_path(const void* paths, int path_rows, int from, int rows, std::uint16_t* rings, int lane, int first, cudaStream_t stream) {
-    if (paths == nullptr || rings == nullptr || rows < 1 || from < 0 || from + rows > path_rows || lane < 0 || first < 0) {
-        throw std::invalid_argument("Muse Glimmer: invalid path rows");
+void move_rows(const RowMoves* moves, int blocks, std::uint16_t* rings, std::span<const RowPlane> pages, cudaStream_t stream) {
+    if (moves == nullptr || rings == nullptr || blocks < 1 || pages.size() > static_cast<std::size_t>(kPagePlanes) ||
+        std::ranges::any_of(pages, [](const RowPlane& p) { return !p.data || p.row_bytes < 4 || p.row_bytes % 4 != 0 || p.row_bytes > static_cast<int>(kKvRowBytes); })) {
+        throw std::invalid_argument("Muse Glimmer: invalid rows to move");
     }
-    CUDA_CHECK(pdl::launch_consumer({dim3(static_cast<unsigned>(rows), 2 * kTargetLocalLayers), dim3(kvwidth / 4), 0, stream}, store_path_kernel,
-                                    static_cast<const Bf*>(paths), path_rows, from, reinterpret_cast<Bf*>(rings), lane, first));
+    MovePlanes planes{};
+    std::ranges::copy(pages, planes.pages);
+    CUDA_CHECK(pdl::launch_consumer({dim3(static_cast<unsigned>(blocks), static_cast<unsigned>(kRingPlanes + pages.size())), dim3(128), 0, stream},
+                                    move_rows_kernel, moves, reinterpret_cast<std::uint32_t*>(rings), planes));
 }
 
 void take_rows(const Tensor& x, const int* rows, Tensor& result, cudaStream_t stream) {

@@ -14,7 +14,8 @@ inline constexpr std::uint32_t kPatchEdge = 14;
 inline constexpr std::uint32_t kTemporalPatch = 2;
 inline constexpr std::uint32_t kMerge = 2;
 inline constexpr std::uint32_t kVideoPoolEdge = 2;
-inline constexpr std::uint32_t kPatchElements = kTemporalPatch * 3 * kPatchEdge * kPatchEdge;
+inline constexpr std::uint32_t kFrameElements = 3 * kPatchEdge * kPatchEdge; // of a patch, a frame
+inline constexpr std::uint32_t kPatchElements = kTemporalPatch * kFrameElements;
 inline constexpr std::uint32_t kMaxImageTokens = 4096;
 inline constexpr std::uint32_t kMaxVideoTokensPerGroup = 256;
 inline constexpr std::uint32_t kMaxSampledVideoFrames = 600;
@@ -39,6 +40,9 @@ struct Layout {
     std::uint32_t grid_t, grid_h, grid_w;
     std::uint32_t tokens_per_group;
     [[nodiscard]] std::size_t patch_rows() const noexcept;
+    // The bytes of a packed patch: an image's two frames are the same, and it holds one.
+    [[nodiscard]] std::uint32_t patch_bytes() const noexcept { return kind == Kind::Image ? kFrameElements : kPatchElements; }
+    [[nodiscard]] std::size_t packed_bytes() const noexcept { return patch_rows() * patch_bytes(); }
     [[nodiscard]] std::size_t projected_tokens() const noexcept;
 };
 
@@ -55,7 +59,7 @@ struct Layout {
 // Part of the owned vision preparation path: pack verified *already-resized*, RGB24 frames
 // into caller-sized storage, as the bytes the device normalizes (patch_value). Pixel decode / exact antialiased Lanczos resampling are not
 // done by this function. Patches are raster order (time group, row, column), with rows
-// internally [time=2][RGB=3][y=14][x=14]. For an image the two frames are identical.
+// internally [time=2][RGB=3][y=14][x=14]; an image's have one time, which stands for both (the device writes it twice).
 void pack_resized_rgb24(const Layout& layout, std::span<const std::span<const std::uint8_t>> frames,
                         std::span<std::uint8_t> output, const std::function<void()>& checkpoint = {});
 

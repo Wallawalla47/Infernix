@@ -72,8 +72,17 @@ bool valid_date(std::string_view value) {
                                        std::chrono::day(unsigned(pair(8)))}.ok();
 }
 
+// Where a message's parts go in the template's variables.
+struct MessageSource {
+    std::size_t rendered = 0;       // its index there: tool results follow their calls' order
+    bool typed           = false;   // a list of parts, or one string
+    std::vector<std::size_t> ends;  // of a string: where each part ends
+    std::vector<std::optional<std::size_t>> media; // of a list: the prompt's media item a part is
+};
+
 struct Document {
     Json context;
+    std::vector<MessageSource> sources; // by input message
     std::shared_ptr<ToolDeclarations> declarations = std::make_shared<ToolDeclarations>();
 };
 
@@ -113,11 +122,12 @@ void register_tool(ToolDeclarations& out, const Json& entry, std::size_t index, 
 
 Json rendered_message(const ChatMessage& message, const PromptOptions& opts,
                       const std::unordered_map<std::string, std::string>& history,
-                      std::vector<const OwnedMedia*>* media = nullptr) {
+                      std::vector<const OwnedMedia*>* media, MessageSource& source) {
     const bool typed = media && std::any_of(message.parts.begin(), message.parts.end(),
         [](const MessagePart& part) { return part.kind == MessagePartKind::Media; });
     std::string content;
     Json typed_content;
+    source.typed = typed;
     if (typed) { typed_content = Json::array(); }
     for (const auto& part : message.parts) {
         if (part.kind == MessagePartKind::Media) {
@@ -133,13 +143,19 @@ Json rendered_message(const ChatMessage& message, const PromptOptions& opts,
             case MediaKind::Video: type = "video"; break;
             default: unsupported("unknown media kind");
             }
+            source.media.push_back(media->size());
             media->push_back(&part.media);
             typed_content.push_back({{"type", type}});
             continue;
         }
         if (part.kind == MessagePartKind::LoadedTools) { unsupported("mid-conversation tool loading"); }
-        if (typed) { typed_content.push_back({{"type", "text"}, {"text", part.text}}); }
-        else { content += part.text; }
+        if (typed) {
+            typed_content.push_back({{"type", "text"}, {"text", part.text}});
+            source.media.emplace_back();
+        } else {
+            content += part.text;
+            source.ends.push_back(content.size());
+        }
     }
     Json out{{"role", role_name(message.role)}, {"content", typed ? std::move(typed_content) : Json(std::move(content))}};
     if (message.role == ChatRole::Assistant && opts.preserve_thinking.value_or(true) &&
@@ -225,11 +241,17 @@ Document context(const PromptInput& input, bool add_generation, std::vector<cons
     }
 
     variables["messages"] = Json::array();
+    doc.sources.resize(input.messages.size());
+    const auto add = [&](const ChatMessage& message, const std::unordered_map<std::string, std::string>& history) {
+        MessageSource& source = doc.sources[static_cast<std::size_t>(&message - input.messages.data())];
+        source.rendered       = variables["messages"].size();
+        variables["messages"].push_back(rendered_message(message, opts, history, media, source));
+    };
     std::unordered_map<std::string, std::string> tool_history;
     for (std::size_t i = 0; i < input.messages.size();) {
         const auto& msg = input.messages[i++];
         if (msg.role == ChatRole::Tool) { throw std::invalid_argument("Muse tool result without a preceding call"); }
-        variables["messages"].push_back(rendered_message(msg, opts, tool_history, media));
+        add(msg, tool_history);
         if (msg.tool_calls.empty()) { continue; }
         for (const auto& call : msg.tool_calls) {
             if (call.id.empty() || call.name.empty() || !tool_history.emplace(call.id, call.name).second) {
@@ -247,7 +269,7 @@ Document context(const PromptInput& input, bool add_generation, std::vector<cons
         }
         for (const auto& call : msg.tool_calls) {
             if (const auto it = replies.find(call.id); it != replies.end()) {
-                variables["messages"].push_back(rendered_message(*it->second, opts, tool_history, media));
+                add(*it->second, tool_history);
             }
         }
     }
@@ -345,6 +367,7 @@ struct Frontend::Impl {
     std::uint32_t max_context;
     StopPolicy defaults{{kEos, kEndTurn}, {}, true, false};
     std::shared_ptr<const std::vector<TokenId>> thinking_close, thinking_answer;
+    std::vector<TokenId> system_role, developer_role; // their headers
     std::uint32_t thinking_open_tokens = 0;
     std::size_t grammar_cache_bytes;
     bool vision;
@@ -407,6 +430,8 @@ struct Frontend::Impl {
         thinking_close       = std::make_shared<const std::vector<TokenId>>(std::move(close));
         thinking_answer      = std::make_shared<const std::vector<TokenId>>(std::move(answer));
         thinking_open_tokens = static_cast<std::uint32_t>(plain(" to=self").size()) + 1;
+        system_role          = plain("system");
+        developer_role       = plain("developer");
     }
 
     // The bodies of a prompt's messages, by who wrote them.
@@ -465,8 +490,9 @@ struct Frontend::Impl {
         return slots;
     }
 
-    // Processes the prompt's media and expands its markers.
-    void expand(PreparedPromptData& data, std::span<const OwnedMedia* const> media, const PreparationControl& control) const {
+    // Processes the prompt's media and expands its markers, moving `marks` with them.
+    void expand(PreparedPromptData& data, std::span<const OwnedMedia* const> media, std::span<std::optional<std::size_t>> marks,
+                const PreparationControl& control) const {
         const auto started = Clock::now();
         const auto slots   = media_slots(data.token_ids, media);
         const auto check   = std::function<void()>([&] { checkpoint(control); });
@@ -500,6 +526,11 @@ struct Frontend::Impl {
                               .source  = done.source});
         }
         for (std::size_t i = 0; i < items->size(); ++i) { placed.push_back({slots[i], (*items)[i].layout, expansions[i]}); }
+        for (auto& mark : marks) {
+            for (std::size_t i = slots.size(); mark && i-- > 0;) { // from the last one, whose marker every earlier one's tokens leave in place
+                if (slots[i] < *mark) { *mark += expansions[i].size() - 1; }
+            }
+        }
         auto joined = vision::associate_media_tokens(data.token_ids, placed, max_context);
         for (const auto& row : joined.projected) { (*items)[row.input_media].positions.push_back(row.token_position); }
         data.token_ids = std::move(joined.ids);
@@ -533,15 +564,66 @@ struct Frontend::Impl {
         });
     }
 
-    Rendered render(const Document& doc, const PreparationControl& control) const {
+    // Where in the rendered text each of the client's cache markers lies. A marker after tools or at a message's end is found among the
+    // tokens (prepare); here one inside a message, whose text the template may have changed: then it has no place.
+    struct Mark {
+        std::uint32_t tag = 0;                 // of the message's string or part
+        std::optional<std::size_t> offset;     // in that string; none: its end
+        std::optional<std::size_t> media_item; // instead: behind this item's marker
+    };
+    static std::vector<std::optional<Mark>> place_markers(const Document& doc, std::span<const PromptCacheMarker> markers,
+                                                          std::vector<text::TemplateInputRegion>& regions) {
+        std::vector<std::optional<Mark>> marks(markers.size());
+        for (std::size_t i = 0; i < markers.size(); ++i) {
+            const auto& marker = markers[i];
+            const bool leading = marker.location == PromptCacheMarkerLocation::LeadingInstructionBoundary;
+            if (!leading && marker.location != PromptCacheMarkerLocation::MessagePartBoundary) { continue; }
+            const std::size_t message = leading ? 0 : std::size_t{marker.after_message_count} - 1, part = std::size_t{marker.after_message_part_count} - 1;
+            if (message >= doc.sources.size()) { continue; }
+            const MessageSource& source = doc.sources[message];
+            Mark mark{.tag = static_cast<std::uint32_t>(i) + 1};
+            std::string pointer = "/messages/" + std::to_string(source.rendered) + "/content";
+            if (source.typed) {
+                if (leading || part >= source.media.size()) { continue; }
+                mark.media_item = source.media[part];
+                pointer += "/" + std::to_string(part) + "/text";
+            } else {
+                if (!leading && part >= source.ends.size()) { continue; }
+                mark.offset = leading ? std::size_t{marker.leading_instruction_bytes} : source.ends[part];
+            }
+            if (!mark.media_item) { regions.push_back({std::move(pointer), mark.tag}); }
+            marks[i] = mark;
+        }
+        return marks;
+    }
+
+    Rendered render(const Document& doc, const PreparationControl& control, std::span<const PromptCacheMarker> markers = {}) const {
         static const std::array<std::string, 1> controls{"bos_token"};
         checkpoint(control);
+        std::vector<text::TemplateInputRegion> regions;
+        const auto marks = place_markers(doc, markers, regions);
         text::TemplateRenderOptions render_options{
-            .checkpoint = [&] { checkpoint(control); }, .control_variables = controls};
+            .checkpoint = [&] { checkpoint(control); }, .regions = regions, .control_variables = controls};
         auto out = prompt_template.render(doc.context, render_options);
+        std::vector<std::size_t> bytes, of; // the marks with a place in the text, and which they are
+        for (std::size_t i = 0; i < marks.size(); ++i) {
+            if (!marks[i] || marks[i]->media_item) { continue; }
+            std::optional<std::size_t> at = marks[i]->offset ? text::source_boundary(out, marks[i]->tag, *marks[i]->offset) : std::nullopt;
+            if (const auto region = text::unique_output_region(out, marks[i]->tag); !at && region && !marks[i]->offset) { at = region->end; }
+            if (at) { bytes.push_back(*at), of.push_back(i); }
+        }
         // The template writes the BOS. The generic BPE never invokes tokenizer.json's postprocessor.
-        auto ids = tokenizer->encode_with_boundaries(out.text, {}, {.max_tokens = std::size_t(max_context) + 1},
-                                                      out.literal_spans).input_ids;
+        auto encoded = tokenizer->encode_with_boundaries(out.text, bytes, {.max_tokens = std::size_t(max_context) + 1}, out.literal_spans);
+        auto& ids    = encoded.input_ids;
+        std::vector<std::optional<std::size_t>> placed(marks.size());
+        for (std::size_t i = 0; i < of.size(); ++i) { placed[of[i]] = encoded.boundaries[i].stable_frontier; }
+        for (std::size_t i = 0; i < marks.size(); ++i) {
+            if (!marks[i] || !marks[i]->media_item) { continue; }
+            std::size_t before = 0; // the items' markers up to its own
+            for (std::size_t at = 0; at < ids.size() && !placed[i]; ++at) {
+                if ((ids[at] == vision::kImagePatch || ids[at] == vision::kVideoPatch) && before++ == *marks[i]->media_item) { placed[i] = at + 1; }
+            }
+        }
         checkpoint(control);
         if (ids.size() > max_context) {
             throw RequestError(ContextLengthDetails{.prompt_tokens = ids.size(), .max_context = max_context, .exact = false});
@@ -549,7 +631,61 @@ struct Frontend::Impl {
         if (ids.empty() || ids.front() != kBos || std::count(ids.begin(), ids.end(), kBos) != 1) {
             throw std::invalid_argument("Muse chat template must emit exactly one BOS");
         }
-        return {std::move(out.text), std::move(ids)};
+        return {std::move(out.text), std::move(ids), std::move(placed)};
+    }
+
+    // The ends later prompts are likely to share: the leading system messages' (with the tools), the last media item's, and the client's
+    // breakpoints. `marks`: Rendered's, in the prompt's own tokens.
+    void find_shared_ends(PreparedPromptData& data, const Document& doc, std::span<const PromptCacheMarker> markers,
+                          std::span<const std::optional<std::size_t>> marks) const {
+        namespace pc     = runtime::prefix_cache;
+        const auto& ids  = data.token_ids;
+        const auto next  = [&](std::size_t from) { return static_cast<std::size_t>(std::find(ids.begin() + static_cast<std::ptrdiff_t>(std::min(from, ids.size())), ids.end(), kMessageStart) - ids.begin()); };
+        const auto hint  = [&](std::size_t at, pc::TapHintKind kind) {
+            if (at != 0 && at < ids.size()) { data.shared_ends.push_back({static_cast<std::uint32_t>(at), kind}); }
+        };
+        std::vector<std::size_t> frames; // each message start
+        for (std::size_t at = next(0); at < ids.size(); at = next(at + 1)) { frames.push_back(at); }
+        std::size_t system = 0; // the frames of the leading system and developer messages
+        const auto is = [&](std::size_t frame, std::span<const TokenId> role) {
+            const std::size_t at = frames[frame] + 1;
+            return at + role.size() < ids.size() && std::equal(role.begin(), role.end(), ids.begin() + static_cast<std::ptrdiff_t>(at)) && ids[at + role.size()] == kMessageBody;
+        };
+        while (system < frames.size() && (is(system, system_role) || is(system, developer_role))) { ++system; }
+        const std::size_t instructions = system != 0 && system < frames.size() ? frames[system] : 0;
+        // A cut costs its prompt a call more, about 11 ms, once: the prompts after it resume there, also the many that begin with
+        // the template's own system text of about 150 tokens.
+        constexpr std::size_t kSharedTokens = pc::kBlockTokens;
+        if (instructions >= kSharedTokens) { hint(instructions, pc::TapHintKind::Structural); }
+        if (data.media) { hint(data.media->back().positions.back() + std::size_t{1}, pc::TapHintKind::Structural); }
+        for (std::size_t i = 0; i < markers.size(); ++i) {
+            const auto& marker = markers[i];
+            const auto kind    = has_shared_candidate_evidence(marker.evidence, SharedCandidateEvidence::ExplicitBoundary) ? pc::TapHintKind::Explicit : pc::TapHintKind::Automatic;
+            if (marks[i]) {
+                hint(*marks[i], kind);
+            } else if (marker.location == PromptCacheMarkerLocation::ToolBoundary) {
+                hint(instructions, kind); // the tools end the system turn but for lines that every prompt has
+            } else if (marker.location == PromptCacheMarkerLocation::MessageBoundary) {
+                hint(message_end(doc, marker.after_message_count, frames, system), kind);
+            }
+        }
+    }
+
+    // Where the first `count` messages end: the start of the frame after theirs. Counted from the prompt's end, where every message that
+    // is not a reply has one frame; 0 where a reply, of one frame or several, lies there too.
+    static std::size_t message_end(const Document& doc, std::uint32_t count, std::span<const std::size_t> frames, std::size_t system) {
+        if (count == 0 || count > doc.sources.size() || frames.empty()) { return 0; }
+        const auto& messages    = doc.context["messages"];
+        std::size_t rendered    = 0; // the template's messages up to the last of these
+        for (std::uint32_t m = 0; m < count; ++m) { rendered = std::max(rendered, doc.sources[m].rendered + 1); }
+        const auto leading = [&](const Json& message) { return message["role"] == "system" || message["role"] == "developer"; };
+        if (std::all_of(messages.begin(), messages.begin() + static_cast<std::ptrdiff_t>(rendered), leading)) { return system < frames.size() ? frames[system] : 0; }
+        std::size_t after = doc.context["add_generation_prompt"].get<bool>() ? 1 : 0;
+        for (std::size_t m = rendered; m < messages.size(); ++m) {
+            if (messages[m]["role"] == "assistant") { return 0; }
+            ++after;
+        }
+        return after != 0 && after <= frames.size() ? frames[frames.size() - after] : 0;
     }
 };
 
@@ -606,7 +742,9 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     std::vector<const OwnedMedia*> media;
     auto doc = context(input, true, impl_->vision ? &media : nullptr);
     const auto prepared = Clock::now();
-    auto out = impl_->render(doc, control);
+    const std::vector<PromptCacheMarker> markers = std::move(input.context_cache.markers);
+    if (markers.size() > kMaximumExplicitPromptCacheMarkers) { throw std::invalid_argument("PromptInput supports at most four explicit cache markers"); }
+    auto out = impl_->render(doc, control, markers);
     impl_->open_answer(out, input.options);
     const auto now = Clock::now();
     auto data = std::make_unique<PreparedPromptData>();
@@ -616,7 +754,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     if (doc.declarations->allow_undeclared || !doc.declarations->schemas.empty()) {
         data->tools = std::move(doc.declarations);
     }
-    if (!media.empty()) { impl_->expand(*data, media, control); }
+    if (!media.empty()) { impl_->expand(*data, media, out.marks, control); }
+    impl_->find_shared_ends(*data, doc, markers, out.marks);
     if (impl_->ngram_archive) { data->copy_sources = impl_->copy_sources(data->token_ids); }
     data->identify();
     data->stats.seconds = std::chrono::duration<double>(Clock::now() - started).count();
@@ -631,15 +770,14 @@ std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl
 void PreparedPromptData::identify() {
     namespace pc = runtime::prefix_cache;
     block_hashes = pc::block_lookup_hashes(token_ids, block_extras);
-    tap_hints.clear();
+    tap_hints = shared_ends;
+    std::optional<std::size_t> last;
     for (std::size_t at = 1; at < token_ids.size(); ++at) {
         if (token_ids[at] != kMessageStart) { continue; }
-        // The template opens with the system message (and its tools), which conversations share.
-        const bool shared = tap_hints.empty() && !raw_prompt;
-        tap_hints.push_back({static_cast<std::uint32_t>(at),
-                             shared ? pc::TapHintKind::Structural : pc::TapHintKind::MessageBoundary});
+        last = tap_hints.size();
+        tap_hints.push_back({static_cast<std::uint32_t>(at), pc::TapHintKind::MessageBoundary});
     }
-    if (!tap_hints.empty() && !raw_prompt) { tap_hints.back().kind = pc::TapHintKind::GenerationOpener; }
+    if (last && !raw_prompt) { tap_hints[*last].kind = pc::TapHintKind::GenerationOpener; }
 }
 
 PreparedPrompt Frontend::prepare_tokens(std::vector<TokenId> ids, bool allow_prefix_identity) const {

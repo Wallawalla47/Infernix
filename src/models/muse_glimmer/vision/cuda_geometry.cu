@@ -27,9 +27,13 @@ unsigned grid(std::uint64_t jobs, unsigned block) {
 
 __device__ __forceinline__ float bf(float x) { return canon::bf16_to_f32(canon::f32_to_bf16_rn(x)); }
 
-__global__ void patch_cast(const std::uint8_t* source, std::uint16_t* dest, std::uint64_t items) {
+// A thread a source byte; `stride` elements from one patch to the next, whose `held` bytes fill it.
+__global__ void patch_cast(const std::uint8_t* source, std::uint16_t* dest, std::uint64_t items, std::uint32_t held, std::uint32_t stride) {
     const auto i = std::uint64_t(blockIdx.x) * blockDim.x + threadIdx.x;
-    if (i < items) { dest[i] = canon::f32_to_bf16_rn(__fdiv_rn(__fsub_rn(float(source[i]), 127.5F), 127.5F)); }
+    if (i >= items) { return; }
+    const std::uint16_t value = canon::f32_to_bf16_rn(__fdiv_rn(__fsub_rn(float(source[i]), 127.5F), 127.5F));
+    std::uint16_t* const row  = dest + i / held * stride + i % held;
+    for (std::uint32_t at = 0; at < stride; at += held) { row[at] = value; }
 }
 
 __global__ void embed_positions(const std::uint16_t* pixels, const std::uint16_t* table,
@@ -126,10 +130,10 @@ __global__ void perception_rms(std::uint16_t* rows, unsigned width, float eps) {
 
 } // namespace
 
-void cuda_vision_cast_patches(const std::uint8_t* source, std::uint16_t* patches, std::uint32_t rows, cudaStream_t stream) {
-    if (!source || !patches || !rows) { throw std::invalid_argument("invalid Muse CUDA patch cast"); }
-    const auto count = std::uint64_t(rows) * kPatchElements;
-    patch_cast<<<grid(count, kBlock), kBlock, 0, stream>>>(source, patches, count);
+void cuda_vision_cast_patches(const std::uint8_t* source, std::uint16_t* patches, std::uint32_t rows, std::uint32_t patch_bytes, cudaStream_t stream) {
+    if (!source || !patches || !rows || (patch_bytes != kFrameElements && patch_bytes != kPatchElements)) { throw std::invalid_argument("invalid Muse CUDA patch cast"); }
+    const auto count = std::uint64_t(rows) * patch_bytes;
+    patch_cast<<<grid(count, kBlock), kBlock, 0, stream>>>(source, patches, count, patch_bytes, kPatchElements);
     cuda_ok(cudaGetLastError(), "Muse CUDA raw patch BF16 cast");
 }
 

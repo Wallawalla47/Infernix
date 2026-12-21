@@ -96,6 +96,33 @@ std::size_t candidate_selector_path_workspace_capacity_bytes(int min_steps, int 
     return layout.peak_bytes();
 }
 
+void candidate_selector_lattice(const Tensor& candidate_ids, const Tensor& unary_scores, const Tensor& projected_hidden,
+                                const Tensor& anchors, const Tensor& predecessor_codebook, const Tensor& successor_codebook,
+                                const Tensor& base_positions, const SamplingConfig* configs, Tensor& law, cudaStream_t stream) {
+    const std::int32_t K = candidate_ids.ne[1], B = candidate_ids.ne[2];
+    if (K < 1 || K > 15 || B < 1 || B > 8) { throw std::invalid_argument("candidate_selector_lattice: K must be in [1,15] and B in [1,8]"); }
+    require_tensor(candidate_ids, DType::I32, kCandidates, K, B, 1, "candidate_ids");
+    require_tensor(unary_scores, DType::FP32, kCandidates, K, B, 1, "unary_scores");
+    require_tensor(projected_hidden, DType::BF16, kRank, K, B, 1, "projected_hidden");
+    require_tensor(anchors, DType::I32, B, 1, 1, 1, "anchors");
+    if (!registered_vocabulary(predecessor_codebook.ne[1])) {
+        throw std::invalid_argument("candidate_selector: the codebooks' vocabulary is not registered");
+    }
+    require_tensor(predecessor_codebook, DType::BF16, kRank, predecessor_codebook.ne[1], 1, 1, "predecessor_codebook");
+    require_tensor(successor_codebook, DType::BF16, kRank, predecessor_codebook.ne[1], 1, 1, "successor_codebook");
+    require_tensor(base_positions, DType::I32, B, 1, 1, 1, "base_positions");
+    require_tensor(law, DType::FP32, kCandidates, kCandidates, K, B, "law");
+    if (!aligned_to(configs, alignof(SamplingConfig))) { throw std::invalid_argument("candidate_selector_lattice: invalid configs"); }
+    const Range output{law.data, law.bytes(), "law"};
+    bool overlap = overlaps(output, Range{configs, static_cast<std::size_t>(B) * sizeof(SamplingConfig), "configs"});
+    for (const Tensor* input : {&candidate_ids, &unary_scores, &projected_hidden, &anchors, &predecessor_codebook, &successor_codebook, &base_positions}) {
+        overlap = overlap || overlaps(output, Range{input->data, input->bytes(), "operand"});
+    }
+    if (overlap) { throw std::invalid_argument("candidate_selector_lattice: the law overlaps an operand"); }
+    detail::candidate_selector_lattice_launch(candidate_ids, unary_scores, projected_hidden, anchors, predecessor_codebook,
+                                              successor_codebook, base_positions, configs, law, stream);
+}
+
 std::size_t candidate_selector_tree_workspace_capacity_bytes(std::int32_t main_depth,
                                                              std::int32_t min_batch,
                                                              std::int32_t max_batch) {

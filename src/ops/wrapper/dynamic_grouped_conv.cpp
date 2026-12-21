@@ -198,15 +198,15 @@ bool linear_dynamic_grouped_conv_add_supported(std::int32_t hidden, std::int32_t
 
 std::size_t linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
     std::int32_t hidden, std::int32_t input_rows, std::int32_t min_width, std::int32_t max_width,
-    std::int32_t min_batch_size, std::int32_t max_batch_size, QType qtype) {
+    std::int32_t min_batch_size, std::int32_t max_batch_size, QType qtype, LinearPolicy policy) {
     return detail::q8_linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-        hidden, input_rows, min_width, max_width, min_batch_size, max_batch_size, qtype);
+        hidden, input_rows, min_width, max_width, min_batch_size, max_batch_size, qtype, policy);
 }
 
 void linear_dynamic_grouped_conv_add(const Tensor& x, const Weight& projection_weight,
                                      const Tensor& base_kernel, const Tensor& finish_delta,
                                      Tensor& residual, WorkspaceArena& workspace,
-                                     cudaStream_t stream) {
+                                     cudaStream_t stream, LinearPolicy policy) {
     const std::int32_t hidden     = residual.ne[0];
     const std::int32_t input_rows = x.ne[0];
     const std::int32_t batch_size = x.ne[2];
@@ -229,6 +229,9 @@ void linear_dynamic_grouped_conv_add(const Tensor& x, const Weight& projection_w
                    "finish_delta");
     require_tensor(residual, DType::BF16, hidden, width, batch_size, 1, kAddOp, "residual");
     require_finish_projection_weight(projection_weight, hidden, input_rows);
+    if (policy != LinearPolicy::A16Only && (projection_weight.qtype != QType::NVFP4 || !allows_a4_residual(policy))) {
+        throw std::invalid_argument("linear dynamic grouped conv add: a projection policy its format does not have");
+    }
     // The planes' bytes: Q8 codes and an FP16 scale per 32, or NVFP4 E2M1 codes and an E4M3 scale per 16.
     const bool nvfp4 = projection_weight.qtype == QType::NVFP4;
     const std::size_t values     = static_cast<std::size_t>(hidden) * static_cast<std::size_t>(input_rows);
@@ -247,7 +250,7 @@ void linear_dynamic_grouped_conv_add(const Tensor& x, const Weight& projection_w
                      kAddOp);
 
     detail::q8_linear_dynamic_grouped_conv_add_dispatch(x, projection_weight, base_kernel,
-                                                        finish_delta, residual, workspace, stream);
+                                                        finish_delta, residual, workspace, stream, policy);
 }
 
 } // namespace infernix::ops

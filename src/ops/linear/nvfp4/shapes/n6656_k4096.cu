@@ -4,6 +4,7 @@
 #include "ops/linear/nvfp4/nvfp4_launch.cuh"
 #include "ops/linear/nvfp4/nvfp4_instances.cuh"
 #include "ops/linear/nvfp4/nvfp4_column_terms.cuh"
+#include "ops/linear/nvfp4/nvfp4_invariant_ring.cuh"
 
 namespace infernix::ops::detail {
 namespace {
@@ -35,14 +36,13 @@ void launch_a16(const Tensor& x, const Weight& w, Tensor& y, cudaStream_t stream
 template <int Rows, int Tokens, int WarpRows, int WarpTokens, int Occupancy>
 using Wide = Nvfp4A16InterleavedMmaSchedule<Nvfp4A16MmaSchedule<Rows, Tokens, 64, WarpRows, WarpTokens, 2, Occupancy>, 8>;
 
-// Eight K slices at every width, side by side in a narrow tile's warps and in turn in a wide one: one reduction order,
-// whatever the call's other columns.
+// Eight K slices at every width, side by side in a narrow tile's warps and in turn in the ring and the wide tile: one
+// reduction order, whatever the call's other columns.
 void launch_invariant(const Tensor& x, const Weight& w, Tensor& y, cudaStream_t stream) {
     const int tokens = x.ne[1];
     if (tokens <= 8) return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedInstance<8, 8, 2>>(x, w, y, stream);
     if (tokens <= 16) return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedRowsInstance<16, 8, 2, 4, 1>>(x, w, y, stream);
-    if (tokens <= 32) return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedInstance<32, 8, 2>>(x, w, y, stream);
-    if (tokens <= 64) return nvfp4_linear_a16_mma<Geometry, Wide<32, 64, 16, 16, 2>>(x, w, y, stream);
+    if (tokens <= 128) return nvfp4_linear_invariant_ring<Geometry, 8>(x, w, y, stream);
     nvfp4_linear_a16_mma<Geometry, Wide<64, 64, 32, 16, 2>>(x, w, y, stream);
 }
 

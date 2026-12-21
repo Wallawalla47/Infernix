@@ -22,9 +22,10 @@ struct CudaEmbedRow {
 
 [[nodiscard]] std::vector<CudaEmbedRow> make_cuda_embed_schedule(const TowerPlan& plan);
 
-// BF16 of each patch byte's normalized value (media_preparation.h patch_value).
-void cuda_vision_cast_patches(const std::uint8_t* source, std::uint16_t* patches_bf16,
-                             std::uint32_t rows, cudaStream_t stream);
+// BF16 of each patch byte's normalized value (media_preparation.h patch_value). `patch_bytes` (Layout::patch_bytes): a patch's two
+// frames, or the one that stands for both.
+void cuda_vision_cast_patches(const std::uint8_t* source, std::uint16_t* patches_bf16, std::uint32_t rows, std::uint32_t patch_bytes,
+                              cudaStream_t stream);
 void cuda_vision_embed_positions(const std::uint16_t* raster_projection, const std::uint16_t* table,
     const CudaEmbedRow* layout, std::uint16_t* window_projection, std::uint32_t rows, cudaStream_t stream);
 

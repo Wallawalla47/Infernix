@@ -3,9 +3,10 @@
 // Muse Glimmer 1.5's Program: one to eight lanes over a shared page pool and per-lane rings (state.h), one prompt call or
 // one compact decode batch at a time, DFlash2 rounds, pause with Replay, and the shared paged prefix cache.
 //
-// A round's host work is one upload of device words and one wait: every decode and verification shape is captured (graphs),
-// the drafts go from the drafter to the verification call on the device, and the sampled columns are compared with them on
-// the host. The target writes its keys in place, so a rejected column needs no rollback: its rows are written again.
+// Every decode and verification shape is captured (graphs). A round of a fixed number of drafts is one upload of device words and one
+// wait: the drafts go from the drafter to the verification call on the device, and the sampled columns are compared with them on the
+// host. A round that chooses waits for the drafter's candidates too, and verifies a tree of them a lane (trees.cpp). The target writes
+// its keys in place, so a rejected column needs no rollback: its rows are written again.
 
 #include "core/arena.h"
 #include "core/decode_graph.h"
@@ -13,13 +14,15 @@
 #include "core/layout.h"
 #include "core/vram_budget.h"
 #include "infernix/ops/readout_logits.h"
-#include "infernix/ops/speculative_tree.h"
+#include "infernix/ops/rg16_linear.h"
 #include "infernix/ops/token_constraint.h"
 #include "infernix/types.h"
 #include "models/ablate/turns.h"
+#include "models/muse_glimmer/execution/text_kernels.h"
 #include "models/muse_glimmer/execution/trunk.h"
 #include "models/muse_glimmer/frontend/frontend.h"
 #include "models/muse_glimmer/program/state.h"
+#include "models/muse_glimmer/program/prompt_group.h"
 #include "models/muse_glimmer/program/transactions.h"
 #include "runtime/expert_offload/prefix_pressure.h"
 #include "runtime/prefix_cache/paged_cache.h"
@@ -46,9 +49,9 @@ class VisionTower;
 struct ProgramSpec {
     std::uint32_t lanes = 1, context = 0, chunk = 0;
     std::uint32_t shared_chunk = 0; // a prompt call's columns while other lanes are active; 0: chunk
-    std::uint32_t drafts = 0; // the most verified a round; 0: no drafter
-    bool adaptive        = false; // each round chooses how many (draft_policy.h); false: always `drafts`
-    std::uint32_t copies = 0;     // the most tokens copied from a lane's own history a round verifies instead; 0: none
+    std::uint32_t drafts = 0; // the most positions of the drafter's block a round verifies; 0: no drafter
+    bool adaptive        = false; // each round chooses what it verifies (draft_policy.h); false: always a chain of `drafts`
+    std::uint32_t copies = 0;     // the most tokens copied from a lane's own history a round verifies; 0: none
     std::uint32_t copy_match = 12; // the fewest tokens a copy's source must share with the lane's end
     std::uint32_t pages  = 0; // of the global layers' pool
     std::uint32_t score_rows = 0; // the rows with logits a scoring Program computes at a time; 0: generation only
@@ -61,22 +64,20 @@ struct ProgramSpec {
     bool bf16_logits         = false; // --logits-dtype bf16
     bool dynamic_lora        = false;
     bool gated               = false; // --dynamic-ablation: the trunk's cut applies to the lanes the gate chose
-    // Trees in rounds of one lane: the most columns of one of the drafter's lattice and of one of several copies, each with the
-    // anchor (0: none), and their most paths.
-    std::uint32_t draft_tree_nodes = 0, copy_tree_nodes = 0, tree_paths = 0;
+    std::uint32_t lane_columns = kMaxLaneColumns; // the most a lane takes of a round that chooses: whole rows of kRowColumns
 
+    // Whether rounds choose what they verify: a tree a lane.
+    [[nodiscard]] constexpr bool trees() const noexcept { return (adaptive && drafts != 0) || copies != 0; }
     // The columns a round may write past a lane's last token.
-    [[nodiscard]] constexpr std::uint32_t overhang() const noexcept { return std::max(drafts, copies); }
-    // Pages of the pool beside `pages`: a side path's own copy of the two a round can write.
-    [[nodiscard]] constexpr std::uint32_t side_paths() const noexcept { return tree_paths != 0 ? tree_paths - 1 : 0; }
-    [[nodiscard]] constexpr std::uint32_t tree_pages() const noexcept { return 2 * side_paths(); }
+    [[nodiscard]] constexpr std::uint32_t overhang() const noexcept { return trees() ? lane_columns - 1 : drafts; }
 };
 
 struct ProgramLayout {
     ProgramSpec spec;
     TargetStateLayout state;
     LayoutRegion workspace, sample, sample_top, configs, taps;
-    LayoutRegion path_rows; // TrunkCall::paths
+    LayoutRegion winners; // ops::HeadWinner a column of a decode call
+    LayoutRegion moves;   // kernels::RowMoves of a tree round
     TensorRegion call_words, prompt_words, sample_positions, sampled, nonfinite, count_ids;
     TensorRegion readout_ids, readout_counts, readout_work, readout_record; // ops::readout_logits of a column a lane
     TensorRegion constraint_words, constraint_record; // ops::constrain_logits of a lane's column: ConstraintWords, then its records
@@ -92,13 +93,10 @@ struct ProgramLayout {
 // The fewest pages a pool of the spec needs: one lane at the whole context.
 [[nodiscard]] std::uint32_t minimum_pages(const ProgramSpec& spec) noexcept;
 [[nodiscard]] ProgramLayout plan_program(const ProgramSpec& spec);
-// The widths of the spec's decode and verification calls, ascending from 1. A batch takes those of at most
-// kMaxVerifyColumns columns.
+// The columns a lane of the spec's plain rounds and of its rounds of a fixed number of drafts, ascending from 1.
 [[nodiscard]] std::vector<std::uint32_t> call_widths(const ProgramSpec& spec);
-// The trees a round may verify.
-[[nodiscard]] std::vector<TreePolicy::Shape> tree_shapes(const ProgramSpec& spec);
-// The rows of four columns a split call may have (DraftPolicy::splits).
-[[nodiscard]] std::vector<std::uint32_t> split_rows(const ProgramSpec& spec);
+// The rows of kRowColumns columns a tree call may have (DraftPolicy::rows).
+[[nodiscard]] std::vector<std::uint32_t> tree_call_rows(const ProgramSpec& spec);
 // Graphs start_graphs() captures (the drafter's included).
 [[nodiscard]] std::uint32_t graph_count(const ProgramSpec& spec);
 
@@ -117,9 +115,8 @@ public:
     // reaches the gate's threshold. Before the prefix cache and its file.
     void start_gate(ablate::Gate gate);
     void start_graphs(VramBudgetSource& vram, std::uint64_t allowance);
-    void force_trees(bool on) { trees_.value().force(on); } // tests: every round that can verifies a tree
-    void force_split(bool on) { policy_.value().force_split(on); } // tests: every round of several lanes is split
-    [[nodiscard]] std::uint64_t split_rounds() const noexcept { return split_rounds_; }
+    void force_trees(std::uint32_t rows) { policy_.value().force(rows); } // tests: every round a tree call of at least so many rows; 0: none
+    [[nodiscard]] std::uint64_t tree_rounds() const noexcept { return tree_rounds_; }
     void start_prefix(const ContextCacheOptions& options);
     // The Host tier gives RAM back under pressure; `trim`: once after the start too, an automatic tier's overshoot.
     void start_pressure(std::uint64_t reserve, bool trim, DiagnosticObserver observer);
@@ -144,10 +141,8 @@ public:
     [[nodiscard]] ReplayProgress advance_replay(SequenceHandle, runtime::ExecutionTiming* = nullptr);
     [[nodiscard]] PrefillProgress advance_prefill(SequenceHandle, runtime::ExecutionTiming* = nullptr,
                                                   runtime::TokenMaskProvider* = nullptr);
-    // Short prompts, or the short ends of prompts a cached prefix covers, in one call: `companion` may join `units` when each
-    // has at most kGroupColumns tokens left. Every column takes the kernels a decode round does, so its bits are the ones
-    // it has alone.
-    static constexpr std::uint32_t kGroupColumns = kRingSpareRows;
+    // Short prompts, or the short ends of prompts a cached prefix covers, in one call (prompt_group.h). Every column takes the kernels
+    // a decode round does, so its bits are the ones it has alone.
     [[nodiscard]] bool prefill_joins(std::span<const SequenceHandle> units, SequenceHandle companion) const;
     [[nodiscard]] PrefillGroupProgress advance_prefill_group(std::span<const SequenceHandle>, runtime::ExecutionTiming* = nullptr,
                                                              runtime::TokenMaskProvider* = nullptr);
@@ -237,12 +232,15 @@ private:
     // ---- calls ---------------------------------------------------------------------------------------
     // Maps every page a lane's rows [0, end) touch and uploads the new table entries.
     void map_pages(Lane& l, std::uint32_t slot, std::uint32_t end);
-    // Uploads a call's words; `tokens`: [batch * width] row by row. `counts`: each row's columns that count, the others
-    // writing no state; none: all of them.
-    [[nodiscard]] CallWords stage_call(std::span<const SequenceHandle> rows, std::uint32_t width, int* base,
-                                       std::span<const TokenId> tokens, std::span<const std::uint32_t> counts = {});
+    // Writes row `r` of a call but its tokens: the lane's positions from `base` on. Those outside [begin, end) write no state.
+    void write_row(const CallWords& host, std::uint32_t r, std::uint32_t slot, std::uint32_t width, std::uint32_t base, std::uint32_t begin,
+                   std::uint32_t end);
+    // Writes a call's words; `tokens`: [batch * width] row by row. stage_call also uploads them.
+    void write_call(std::span<const SequenceHandle> rows, const CallWords& host, std::uint32_t width, std::span<const TokenId> tokens);
+    [[nodiscard]] CallWords stage_call(std::span<const SequenceHandle> rows, std::uint32_t width, int* base, std::span<const TokenId> tokens);
     // The tokens of a lane's last prompt call when a group may take it, else 0.
     [[nodiscard]] std::uint32_t groupable(SequenceHandle s) const noexcept;
+    [[nodiscard]] PromptGroup prompt_group(std::span<const SequenceHandle> units) const;
     [[nodiscard]] std::uint32_t logit_rows_limit() const noexcept { return static_cast<std::uint32_t>(plan_.logits.shape[1]); }
     [[nodiscard]] Tensor logits(std::uint32_t rows) const { return plan_.logits.bind(backing_).slice(1, 0, static_cast<int>(rows)); }
     [[nodiscard]] void* taps() const noexcept { return drafter_ ? plan_.taps.bind(backing_).data : nullptr; }
@@ -251,7 +249,7 @@ private:
     struct ContextFill {
         std::uint32_t lane = 0, first = 0, count = 0;
         const void* features = nullptr;
-        std::uint32_t stride = 0; // of a group: the next lane's features lie this many columns on
+        std::uint32_t stride = 0; // of a group of one row a lane: the next lane's features lie this many columns on
     };
     void prompt_call(SequenceHandle s, std::uint32_t count, std::uint32_t logit_rows, void* hidden = nullptr,
                      void* columns = nullptr, const TrunkProbe* probe = nullptr, ContextFill* later = nullptr);
@@ -270,16 +268,23 @@ private:
     // Up to `most` tokens that followed the lane's last ones earlier in its own text or, where it matches more of them, in the
     // session's earlier requests.
     [[nodiscard]] runtime::speculative::NgramMatch propose_copy(Lane& l, std::uint32_t slot, std::uint32_t most) const;
-    // One decode (width 1) or verification call of the rows' copies (copies_) and, when `drafted`, the drafter's drafts; its
-    // logits are logits(batch * width).
-    void decode_call(std::span<const SequenceHandle> rows, std::uint32_t width, bool drafted);
-    // A split round: a lane's columns are rows of DraftPolicy::kSplitColumns columns, one after another from column first[r] on.
-    struct SplitRound {
-        std::size_t shape  = 0; // of policy_->splits()
-        std::uint32_t rows = 0; // the call's; those no lane takes compute a column nobody reads
-        std::array<std::uint32_t, kMaxLanes> of{}, first{};
+    // The route a row's columns are drawn on: the head's own winners, sample()'s greedy choice, ops::sample_top_k, or sample().
+    // Rows of one route that lie together are drawn together.
+    enum class DrawKind : std::uint8_t { Winner, Greedy, Small, General };
+    [[nodiscard]] DrawKind draw_kind(const Lane& l, bool masked) const noexcept;
+    // Where a draw finds its rows: a row's columns from first[r] on, the first of its last token, then one a draft.
+    struct Drawn {
+        std::uint32_t columns = 0, stride = 1; // the call's columns; the batch's tokens a row
+        std::array<std::uint32_t, kMaxLanes> first{}, drafts{};
+        std::array<DrawKind, kMaxLanes> kinds{};
+        bool trees = false; // the drafts are the nodes of drafts_[r].tree
     };
-    void split_call(std::span<const SequenceHandle> rows, const SplitRound& split, std::span<const std::uint32_t> extents);
+    // What the head writes of a column: a winner's logits stay unwritten, and the tokens an open reasoning excludes take no part.
+    void stage_head(const CallWords& host, std::uint32_t column, bool winner, const runtime::ReasoningBan& ban, bool closed);
+    // One decode call of a column a row; or a verification call of the drafter's first width - 1 drafts for each row that has them.
+    [[nodiscard]] Drawn plain_call(std::span<const SequenceHandle> rows, runtime::TokenMaskProvider* masks);
+    [[nodiscard]] Drawn chain_call(std::span<const SequenceHandle> rows, std::span<const std::uint32_t> drafts, runtime::TokenMaskProvider* masks);
+    void launch_call(std::span<const SequenceHandle> rows, std::uint32_t batch, std::uint32_t width);
     // Layers [begin, end) of the call.
     void enqueue_decode(std::uint32_t batch, std::uint32_t width, bool replayed, bool tree = false, std::uint32_t begin = 0,
                         std::uint32_t end = kTargetLayers, bool stock = false);
@@ -290,34 +295,39 @@ private:
     // The first position of `l`'s next `count` prompt columns the drafter's ring can still be read at.
     [[nodiscard]] std::uint32_t first_context_column(const Lane& l, std::uint32_t count) const noexcept;
 
-    // ---- trees (trees.cpp) -----------------------------------------------------------------------------
-    // What a round of one lane verifies: the paths of a tree, each a row of the call. Path 0 is the main chain, the one the
-    // round would verify alone.
-    struct TreeRound {
-        bool copied         = false; // of copies, not of the drafter's lattice
-        std::size_t shape   = 0;     // of trees_->shapes()
-        std::uint32_t paths = 0, width = 0, nodes = 0; // nodes: its drafts over all paths
-        double rest         = 0;     // the tokens the chain alone would expect past the main chain, once that is accepted
-        std::array<std::array<TokenId, kMaxDraftWidth>, kMaxTreePaths> tokens{}; // the anchor, the path's drafts, its last again
-        std::array<std::uint32_t, kMaxTreePaths> drafts{}, branch{}; // a path's drafts; its first column off the main chain
+    // A round of a fixed number of drafts, or of none.
+    [[nodiscard]] PendingBatch chain_round(std::span<const SequenceHandle> rows, std::span<const runtime::RoundBudget> budgets, runtime::TokenMaskProvider* masks);
+
+    // ---- tree rounds (trees.cpp) -----------------------------------------------------------------------
+    // What a row of the round may verify.
+    struct RowDrafts {
+        DraftTree tree;
+        DraftTree::Source source;
+        std::vector<runtime::speculative::NgramMatch> matches; // `copies` are theirs
+        std::vector<TreeCopy> copies;
+        runtime::speculative::NgramMatch extension;
+        std::vector<TokenId> text;
     };
-    // The tree a round of one lane verifies instead of its chain of `width` columns, if one promises more; `most`: the drafts a
-    // path may have, `before`: the time already spent on the proposal.
-    [[nodiscard]] std::optional<TreeRound> plan_tree(const Lane& l, std::uint32_t slot, const DraftPolicy::Row& chain, std::uint32_t width,
-                                                     std::uint32_t most, double before);
-    [[nodiscard]] TreeRound tree_round(const ops::SpeculativeTreeRow& row, std::span<const TokenId> drafts, TokenId anchor, std::uint32_t width,
-                                       bool copied) const;
-    void tree_call(SequenceHandle s, const TreeRound& tree);
-    // Makes the path that went furthest (path r `reached[r]` drafts) the round's one row, and its state the lane's.
-    void settle_tree(PendingBatch& batch, const TreeRound& tree, std::span<const std::uint32_t> reached);
+    void find_copies(Lane& l, std::uint32_t slot, RowDrafts& row, std::uint32_t most);
+    [[nodiscard]] TreeCopy tree_copy(const Lane& l, const runtime::speculative::NgramMatch& match) const noexcept;
+    // A copy that goes on from node `node` of the tree, whose tokens the lane has not drawn yet.
+    [[nodiscard]] TreeCopy extend_copy(const Lane& l, std::uint32_t slot, RowDrafts& row, const DraftTree& tree, std::uint32_t node);
+    [[nodiscard]] PendingBatch tree_round(std::span<const SequenceHandle> rows, std::span<const runtime::RoundBudget> budgets, bool settled,
+                                          runtime::TokenMaskProvider* masks);
+    [[nodiscard]] Drawn tree_call(std::span<const SequenceHandle> rows, const DraftPolicy::Choice& choice, runtime::TokenMaskProvider* masks);
+    // Moves the accepted paths' rows to their positions.
+    void settle_paths(std::span<const SequenceHandle> rows, const PendingBatch& batch);
 
     // ---- sampling ------------------------------------------------------------------------------------
-    // Samples every column of the last call and licenses each row's prefix; `extents`: the drafts a row verifies; `readouts`: of a
-    // prompt call, each row's or null; `fills`: run behind the draw, launched while the host still waits for it and not waited for.
-    [[nodiscard]] PendingBatch draw(std::span<const SequenceHandle> rows, std::uint32_t width,
-                                    std::span<const std::uint32_t> extents, bool prefill, runtime::TokenMaskProvider* masks,
-                                    std::span<PromptReadout* const> readouts, const TreeRound* tree = nullptr,
-                                    std::span<const ContextFill> fills = {}, const SplitRound* split = nullptr);
+    // Samples every column of the last call and licenses each row's prefix; `readouts`: of a prompt call, each row's or null;
+    // `fills`: run behind the draw, launched while the host still waits for it and not waited for.
+    [[nodiscard]] PendingBatch draw(std::span<const SequenceHandle> rows, const Drawn& drawn, bool prefill, runtime::TokenMaskProvider* masks,
+                                    std::span<PromptReadout* const> readouts, std::span<const ContextFill> fills = {});
+    // A prompt call's: one column a row, whose logits are all there.
+    [[nodiscard]] Drawn prompt_draw(std::span<const SequenceHandle> rows, runtime::TokenMaskProvider* masks) const;
+    // Walks each row's drafts by the target's draws.
+    void license(PendingBatch& batch, std::span<const SequenceHandle> rows, const Drawn& drawn, std::span<const std::uint64_t> dead);
+    void draw_columns(const Drawn& drawn, std::span<const SequenceHandle> rows, std::int32_t purpose);
     void read_logits(std::uint32_t column);
     // A step constraint on the device: the row's permitted tokens keep their logits, and its record is copied to the host.
     void constrain_column(const Lane& l, std::uint32_t slot, std::uint32_t column);
@@ -374,10 +384,13 @@ private:
     PrefixCacheSaveControl save_control_;
     std::optional<runtime::prefix_cache::PersistResult> saved_prefix_;
 
-    std::optional<DeviceKVPageReservation> path_permit_;
-    std::vector<DeviceKVPageLease> path_pages_; // [side path][2]
-
     std::vector<Lane> lanes_;
+    // The last window a score computed: its keys and values stay in lane 0's pages and rings, for a window with the same beginning.
+    struct ScoredWindow {
+        Lane lane;
+        std::uint32_t saved = 0; // `rings` holds lane 0's after so many of its tokens; 0: nothing
+        std::optional<PinnedHostBuffer> rings;
+    } scored_;
     std::uint64_t epoch_ = 0, serial_ = 0, pending_ = 0;
     std::optional<SequenceHandle> binding_, pause_;
     runtime::ExecutionTimingRecorder* clock_ = nullptr; // the running unit's
@@ -398,27 +411,26 @@ private:
     PinnedHostBuffer readout_{std::size_t{kMaxLanes} * ops::kReadoutRecord * sizeof(float)};
     static constexpr int kConstraintRecord = ops::kTokenConstraintRecord + ops::kTokenObserveRecord;
     PinnedHostBuffer constraint_{std::size_t{kMaxLanes} * kConstraintRecord * sizeof(float)};
-    PinnedHostBuffer readback_{(2 * kMaxVerifyColumns + kMaxLanes) * sizeof(std::int32_t)}; // draw's tokens and errors, bf16p's flags
+    // draw's: the tokens and errors of its columns, bf16p's flags of the lanes and of a tree call's columns, the head's winners.
+    struct Readback {
+        std::array<std::int32_t, kMaxVerifyColumns> tokens, errors;
+        std::array<std::uint32_t, kMaxLanes> unpackable;
+        std::array<std::uint32_t, kMaxVerifyColumns> unpackable_columns;
+        std::array<ops::HeadWinner, kMaxVerifyColumns> winners;
+    };
+    PinnedHostBuffer readback_{sizeof(Readback)};
+    [[nodiscard]] Readback& readback() const noexcept { return *static_cast<Readback*>(readback_.data()); }
     cudaEvent_t drafted_ = nullptr, drawn_ = nullptr;
 
     std::uint64_t graph_allowance_ = 0, graph_bytes_ = 0;
     std::vector<std::uint32_t> widths_;
-    std::vector<std::unique_ptr<CallGraph>> graphs_; // [width's index][batch - 1]
-    std::optional<DraftPolicy> policy_;              // an adaptive spec's, and one with copies
-    std::optional<TreePolicy> trees_;                // a spec's with trees
-    std::vector<std::unique_ptr<CallGraph>> tree_graphs_; // [trees_->shapes()]
-    std::vector<std::pair<std::uint32_t, std::unique_ptr<CallGraph>>> split_graphs_; // of more rows than lanes, by their number
-    std::uint64_t split_rounds_ = 0;
-
-    // Text copies: a lane's index of its own tokens, and what the round's rows found there.
-    struct RowCopy {
-        std::vector<TokenId> tokens;
-        std::size_t bucket = 0; // DraftHistory::copy_bucket of its match
-        bool archived      = false; // from an earlier request of the session
-        bool used          = false;
-    };
-    std::vector<std::unique_ptr<runtime::speculative::NgramProposer>> indexes_;
-    std::array<RowCopy, kMaxLanes> copies_;
+    std::vector<std::unique_ptr<CallGraph>> graphs_;      // [width's index][batch - 1]
+    std::optional<DraftPolicy> policy_;                   // of a spec with trees
+    std::vector<std::unique_ptr<CallGraph>> tree_graphs_; // [policy_->rows()]
+    std::vector<RowDrafts> drafts_;                       // [lanes], the same
+    std::uint64_t tree_rounds_ = 0;
+    std::vector<kernels::RowPlane> page_planes_; // the global layers', whose rows settle_paths moves
+    std::vector<std::unique_ptr<runtime::speculative::NgramProposer>> indexes_; // a lane's own tokens, for copies
 };
 
 struct RuntimeTypes {

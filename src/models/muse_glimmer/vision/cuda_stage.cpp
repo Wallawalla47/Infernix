@@ -241,7 +241,7 @@ void cuda_tower_encode(const CudaTowerWeights& weights, const CudaVisionGeometry
     }
     auto* patch_or_sorted = scratch.data();
     auto* raster = patch_or_sorted + std::size_t(g.rows) * H;
-    cuda_vision_cast_patches(source_patches, patch_or_sorted, g.rows, stream);
+    cuda_vision_cast_patches(source_patches, patch_or_sorted, g.rows, g.patch_bytes, stream);
     auto projected = matrix(raster, H, g.rows);
     ops::linear(matrix(patch_or_sorted, kPatchElements, g.rows), embed.patch, projected, stream);
     cuda_vision_embed_positions(raster, static_cast<const std::uint16_t*>(embed.position.qdata), g.embed_schedule,

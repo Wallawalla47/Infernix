@@ -118,16 +118,18 @@ Tensor block(const Operands& operands, const Geometry& geometry, Tensor& residua
                     // up rows [I, 2I).
                     auto inner     = work.scope();
                     Tensor gate_up = work.alloc(DType::BF16, {2 * I, columns});
-                    ops::linear(prepared.view({H, columns}), layer.gate_up, gate_up, layer.gate_up_policy, work, s);
+                    ops::linear(prepared.view({H, columns}), layer.gate_up, gate_up, geometry.mlp_policy(columns, layer.gate_up_policy),
+                                work, s);
                     ops::silu_mul(gate_up.slice(0, 0, I), gate_up.slice(0, I, I), flat, s);
                 } else {
                     // The fused SwiGLU of the Q8 or NVFP4 parent (gate rows [0, I), up rows [I, 2I)).
                     ops::linear_swiglu(prepared.view({H, columns}), layer.gate_up, flat, layer.gate_up_policy, work, s);
                 }
             }
+            const ops::LinearPolicy down = geometry.mlp_policy(columns);
             WorkspaceArena scratch(work.alloc_bytes(
-                ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, I, W, W, B, B, layer.down.qtype)));
-            ops::linear_dynamic_grouped_conv_add(product, layer.down, layer.mlp_base, delta, residual, scratch, s);
+                ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, I, W, W, B, B, layer.down.qtype, down)));
+            ops::linear_dynamic_grouped_conv_add(product, layer.down, layer.mlp_base, delta, residual, scratch, s, down);
         }
     }
     // The mask columns' final hidden.
@@ -177,9 +179,10 @@ BlockTerms block_terms(const Geometry& geometry, std::int32_t w, std::int32_t b,
         if (geometry.nvfp4_gate_up == Nvfp4GateUp::LinearThenSwiGlu) {
             // The [2I] product, then the linear's scratch; its Ops register every shape this form is used at, so an
             // unregistered one fails the plan.
+            const ops::LinearPolicy policy = geometry.mlp_policy(cells);
             return {(2 * static_cast<std::size_t>(I) * static_cast<std::size_t>(cells) * 2 + kSlack) +
-                        ops::linear_workspace_capacity_bytes(QType::NVFP4, 2 * I, H, kA16, 1, cells),
-                    ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, I, w, w, b, b, QType::NVFP4)};
+                        ops::linear_workspace_capacity_bytes(QType::NVFP4, 2 * I, H, policy, 1, cells),
+                    ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, I, w, w, b, b, QType::NVFP4, policy)};
         }
         // The fused SwiGLU registers NVFP4 only at the shapes of the drafters that have an NVFP4 MLP (Qwen4-35B-A3B's,
         // where the finish has its NVFP4 route); elsewhere (Flash-Next's drafter, Q8 only) nothing is planned for it.

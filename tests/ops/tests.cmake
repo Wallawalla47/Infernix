@@ -304,6 +304,8 @@ infernix_add_family_op_test(infernix_screened_head_topk_test FAMILY sampling
   LIBRARIES infernix_linear_test_support)
 set_tests_properties(infernix_screened_head_topk_test PROPERTIES TIMEOUT 1800)
 
+infernix_add_family_op_test(infernix_candidate_selector_lattice_test FAMILY sampling
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_candidate_selector_lattice.cpp")
 infernix_add_family_op_test(infernix_candidate_selector_test FAMILY sampling
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_candidate_selector.cpp"
   LIBRARIES infernix_ops)

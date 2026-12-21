@@ -532,6 +532,10 @@ public:
     // evicting like begin_snapshot_host_fill but no retained snapshot valued above `claim` (the
     // new snapshot's estimate_priority). Absent when they cannot be freed.
     [[nodiscard]] std::optional<HostImageReservation> reserve_host_image(bool tail, double claim);
+    // Whether reserve_host_image would have the slabs now. Evicts nothing.
+    [[nodiscard]] bool has_host_image_room(bool tail, double claim) const {
+        return config_.host_slabs != 0 && host_room_possible(config_.image_slabs + (tail ? 1U : 0U), kNoId, claim);
+    }
     // Returns a reservation's slabs to the free list; the reservation is left empty.
     void release_host_image(HostImageReservation&& reservation) noexcept;
     // Publishes a snapshot whose image and tail already landed in `image`'s slabs: Host Resident,

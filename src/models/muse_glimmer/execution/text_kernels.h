@@ -9,6 +9,7 @@
 #include <cuda_runtime_api.h>
 
 #include <cstdint>
+#include <span>
 
 namespace infernix::models::muse_glimmer::kernels {
 
@@ -32,7 +33,7 @@ void qkv_rows(const Tensor& packed, const Tensor& rope, Tensor& q, const CacheRo
               bool local, cudaStream_t stream);
 // The same of a global layer whose keys and values are kept as `codec`'s codes (rows.key and rows.value, with the side records in
 // rows.key_scales and rows.value_scales). A vq2 or k4v2 key is kept rotated, so its query is bf16(2^-4 H128 q). `unpackable` (bf16p,
-// U32 [lanes]) takes the least of positions[t] of lane lanes[t / width] whose row has no packed form.
+// U32 [lanes]) takes the least of positions[t] of lane lanes[t / width], or without `lanes` of t / width, whose row has no packed form.
 struct PackedFlags {
     std::uint32_t* unpackable = nullptr;
     const int *lanes = nullptr, *positions = nullptr;
@@ -43,8 +44,19 @@ void coded_rows(ops::inkling2::KvCodec codec, const Tensor& packed, Tensor& q, c
 // Row t of `key` and `value` [256, T] into row rows[t] (device I32) of the planes.
 void store_rows(const Tensor& key, const Tensor& value, const int* rows, std::uint16_t* key_plane,
                 std::uint16_t* value_plane, cudaStream_t stream);
-// Rows [from, from + rows) of the `path_rows` a layer and plane of TrunkCall::paths into lane `lane`'s rings, at positions first ..
-void store_path(const void* paths, int path_rows, int from, int rows, std::uint16_t* rings, int lane, int first, cudaStream_t stream);
+// A node round's accepted rows to their positions (target_attention_mma.h: a column's slot is not its depth's): in every plane, for
+// each block b of `blocks`, row from[b][i] into to[b][i], i below count[b], all of a block read before any is written. Of the local
+// layers' `rings` rows ring[0..1][b][i], of each of `pages` rows page[0..1][b][i].
+inline constexpr int kMoveRows = 16; // of a block
+struct RowMoves {
+    int count;
+    int page[2][kMoveRows], ring[2][kMoveRows]; // from, to
+};
+struct RowPlane {
+    void* data;
+    int row_bytes; // a multiple of 4, at most kKvRowBytes
+};
+void move_rows(const RowMoves* moves, int blocks, std::uint16_t* rings, std::span<const RowPlane> pages, cudaStream_t stream);
 
 // out[:, t] = x[:, rows[t]] (device I32), BF16.
 void take_rows(const Tensor& x, const int* rows, Tensor& out, cudaStream_t stream);

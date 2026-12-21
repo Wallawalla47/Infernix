@@ -1,14 +1,17 @@
 // Prefill and decode times through the Program the Engine runs, target-only or with the DFlash2 drafter (then also the
 // drafts a round accepts).
-//   muse_route_bench [--draft <companion artifact> [--drafts <n>]] [--copies <n>] [--again] [--group] [--sample <seed>] [--lanes <n>] [--texts <n>] [--repeat <n>] [--ends] [--kv <--kv-dtype's>] [--trees <n>] [--whole-head] [--no-graphs]
-//                    [--penalty <presence>] [--decide] [--edits <n>] [--skew <tokens>]
+//   muse_route_bench [--draft <companion artifact> [--drafts <n>]] [--copies <n>] [--again] [--group] [--sample <seed>] [--lanes <n>] [--texts <n>] [--repeat <n>] [--ends] [--kv <--kv-dtype's>] [--columns <n>] [--whole-head] [--no-graphs]
+//                    [--penalty <presence>] [--decide] [--edits <n>] [--skew <tokens>] [--nucleus <n>] [--resume <tokens> [--shared]] [--score <n>]
 //                    <target artifact> <prefill chunk> <UTF-8 text file> <decode tokens> <prompt tokens>...
-// --exact-prompt: 16-bit prompt projections (--reproducible). --kv: the history's format. --trees: --draft-tree-nodes (and --ngram-tree-nodes with --copies).
+// --exact-prompt: 16-bit prompt projections (--reproducible). --kv: the history's format. --columns: --draft-tree-nodes.
 // --sample: the model's published sampling (temperature 1, top-k 64, top-p 0.95) instead of greedy.
 // --copies: up to n tokens a round copied from the request's own text. --again: the last third of a prompt repeats its
 // beginning, so the model goes on copying it.
-// --group: the lanes' prompts, of at most 64 tokens, share one call.
+// --group: the lanes' prompts, or what a cached beginning leaves of them, share one call: at most 64 tokens each, 256 before position 2,112.
+// --resume: each lane's prompt goes on from that many cached tokens, its own ones or, with --shared, the same for all; the prompt tokens
+// given are those past them. --score: instead, n windows of 64 tokens scored after the same prompt, timed each.
 // --penalty: a presence penalty. --decide: every request is one token with a readout of four.
+// --nucleus: the first n lanes sample from a nucleus of the whole vocabulary (top-p 0.9), whatever the others do.
 // --edits: --again for the first n lanes alone. --skew: the prompts of the lanes after the first.
 // --lanes: that many requests decode together, each on its own part of the text; the decode rate is their sum.
 // --texts: each length's rate over n places of the text. --ends: a place's prompts of every length end at the same token, so
@@ -29,6 +32,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
 #include <vector>
 
 namespace {
@@ -46,22 +50,62 @@ struct Run {
     std::vector<Request> requests;
 };
 
-Run generate(MuseGlimmerInstance& instance, std::vector<Request> requests, bool group) {
+Run generate(MuseGlimmerInstance& instance, std::vector<Request> requests, bool group, bool reuse) {
     Driver driver(*instance.program, instance.frontend);
     Run run;
     std::vector<Request*> rows;
     auto began = Clock::now();
     for (std::size_t i = 0; i < requests.size(); ++i) {
-        if (!group) { driver.start(requests[i], static_cast<std::uint32_t>(i)); }
+        if (!group) { driver.start(requests[i], static_cast<std::uint32_t>(i), reuse); }
         rows.push_back(&requests[i]);
     }
-    if (group) { driver.start_group(rows); }
+    if (group) { driver.start_group(rows, reuse); }
     run.ttft = since(began);
     began    = Clock::now();
     driver.run(rows);
     run.decode   = since(began);
     run.requests = std::move(requests);
     return run;
+}
+
+// Leaves the first `tokens` of every request in the prefix cache.
+void cache_beginnings(MuseGlimmerInstance& instance, const std::vector<Request>& requests, std::uint32_t tokens) {
+    Driver driver(*instance.program, instance.frontend);
+    for (const Request& r : requests) {
+        Request beginning;
+        beginning.ids.assign(r.ids.begin(), r.ids.begin() + tokens);
+        beginning.tokens = 1;
+        const auto cached = [&] {
+            instance.program->maintain();
+            const auto base = instance.program->plan_request(instance.frontend.prepare_tokens(r.ids), {.requested_output_tokens = 1});
+            return instance.program->hybrid_sources(base, nullptr).front().reused_tokens + 64 >= tokens;
+        };
+        if (cached()) { continue; }
+        Request* const row = &beginning;
+        driver.start(beginning, 0, true);
+        driver.run({&row, 1});
+        for (int wait = 0; !cached(); ++wait) {
+            if (wait == 500) { throw std::runtime_error("a prompt's beginning did not enter the prefix cache"); }
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+        }
+    }
+}
+
+// Milliseconds of each of `windows` continuations of 64 tokens after the first `length` tokens of `corpus`.
+void score(MuseGlimmerInstance& instance, const std::vector<TokenId>& corpus, std::uint32_t length, std::uint32_t windows) {
+    std::printf("prompt %u, scored windows of 64, ms:", length);
+    double sum = 0;
+    for (std::uint32_t w = 0; w < windows; ++w) {
+        std::vector<TokenId> ids{200000};
+        for (std::size_t i = 0; ids.size() < length; ++i) { ids.push_back(corpus[i % corpus.size()]); }
+        for (std::size_t i = 0; i < 64; ++i) { ids.push_back(corpus[(length + 64 * std::size_t{w} + i) % corpus.size()]); }
+        auto prompt      = instance.frontend.prepare_tokens(ids);
+        const auto began = Clock::now();
+        const auto got   = instance.program->causal_score(std::move(prompt), length, {});
+        std::printf(" %.1f", since(began) * 1e3);
+        for (const float value : got.logprobs) { sum += value; }
+    }
+    std::printf("; sum of logprobs %.9g\n", sum);
 }
 } // namespace
 
@@ -72,8 +116,8 @@ int main(int argc, char** argv) {
         std::uint32_t texts = 1, repeat = 3;
         bool screens = true, graphs = true, again = false, group = false, ends = false, exact_prompt = false;
         KvCacheStorage kv = KvCacheStorage::BFloat16;
-        std::uint32_t trees = 0, edits = 0, skew = 0;
-        bool decide = false;
+        std::uint32_t columns = 0, edits = 0, skew = 0, resume = 0, windows = 0, nucleus = 0;
+        bool decide = false, shared = false;
         float penalty = 0;
         ResolvedSamplingParameters sampling;
         sampling.temperature = 0;
@@ -90,8 +134,8 @@ int main(int argc, char** argv) {
                 graphs = false;
             } else if (at + 1 < argc && flag == "--kv") {
                 kv = infernix::test::parse_kv_cache_storage(argv[++at]);
-            } else if (at + 1 < argc && flag == "--trees") {
-                trees = static_cast<std::uint32_t>(std::stoul(argv[++at]));
+            } else if (at + 1 < argc && flag == "--columns") {
+                columns = static_cast<std::uint32_t>(std::stoul(argv[++at]));
             } else if (flag == "--exact-prompt") {
                 exact_prompt = true;
             } else if (flag == "--ends") {
@@ -102,8 +146,16 @@ int main(int argc, char** argv) {
                 decide = true;
             } else if (at + 1 < argc && flag == "--edits") {
                 edits = static_cast<std::uint32_t>(std::stoul(argv[++at]));
+            } else if (at + 1 < argc && flag == "--nucleus") {
+                nucleus = static_cast<std::uint32_t>(std::stoul(argv[++at]));
             } else if (at + 1 < argc && flag == "--skew") {
                 skew = static_cast<std::uint32_t>(std::stoul(argv[++at]));
+            } else if (at + 1 < argc && flag == "--resume") {
+                resume = static_cast<std::uint32_t>(std::stoul(argv[++at]));
+            } else if (flag == "--shared") {
+                shared = true;
+            } else if (at + 1 < argc && flag == "--score") {
+                windows = static_cast<std::uint32_t>(std::stoul(argv[++at]));
             } else if (flag == "--group") {
                 group = true;
             } else if (flag == "--again") {
@@ -134,13 +186,13 @@ int main(int argc, char** argv) {
         for (int i = at + 4; i < argc; ++i) { lengths.push_back(static_cast<std::uint32_t>(std::stoul(argv[i]))); }
         EngineOptions options;
         options.artifact_path         = argv[at];
-        options.max_context           = std::max((*std::ranges::max_element(lengths) + tokens + 64) / 64 * 64, group ? 1024U : 64U); // a group is at most a prompt call
+        options.max_context           = std::max((resume + *std::ranges::max_element(lengths) + tokens + (windows != 0 ? 128 : 64)) / 64 * 64, group ? 2048U : 64U); // a group is at most a prompt call
         options.prefill_chunk         = static_cast<std::uint32_t>(std::stoul(argv[at + 1]));
         options.max_concurrency       = lanes;
-        options.kv_capacity           = KvCapacityPolicy::explicit_capacity((options.max_context + 64) * lanes);
-        options.context_cache.enabled = false;
+        options.kv_capacity           = KvCapacityPolicy::explicit_capacity((options.max_context + 64) * lanes * (resume != 0 ? 2 : 1));
+        options.context_cache.enabled = resume != 0;
         options.kv_cache              = kv;
-        options.speculative.draft_tree_nodes[0] = trees;
+        options.speculative.draft_tree_nodes.fill(columns);
         options.fast_paths            = !exact_prompt;
         options.head_screens          = screens;
         options.use_cuda_graph        = graphs;
@@ -161,6 +213,10 @@ int main(int argc, char** argv) {
                     static_cast<double>(memory.cuda_graph_measured_bytes) / 1048576.0);
         const std::size_t longest = *std::ranges::max_element(lengths);
         if (ends && corpus.size() <= longest) { throw std::invalid_argument("--ends needs a text longer than every prompt"); }
+        for (const std::uint32_t length : lengths) {
+            if (windows != 0) { score(*load.instance, corpus, length, windows); }
+        }
+        if (windows != 0) { return 0; }
         for (const auto length : lengths) {
           double every_token = 0, every_second = 0, every_round = 0;
           for (std::uint32_t place = 0; place < texts; ++place) {
@@ -168,28 +224,38 @@ int main(int argc, char** argv) {
             for (std::uint32_t l = 0; l < lanes; ++l) {
                 Request& r = requests[l];
                 r.ids.push_back(200000); // BOS
+                for (std::size_t i = 0; r.ids.size() < resume; ++i) {
+                    r.ids.push_back(corpus[(i + (shared ? 0 : l) * corpus.size() / lanes) % corpus.size()]);
+                }
                 if (ends) {
                     const std::size_t end = longest + (l * texts + place + 1) * (corpus.size() - longest) / (lanes * texts);
                     r.ids.insert(r.ids.end(), corpus.begin() + static_cast<std::ptrdiff_t>(end - length + 1),
                                  corpus.begin() + static_cast<std::ptrdiff_t>(end));
                 }
-                for (std::size_t i = 0; r.ids.size() < (l != 0 && skew != 0 ? std::min(skew, length) : length); ++i) {
+                for (std::size_t i = 0; r.ids.size() < resume + (l != 0 && skew != 0 ? std::min(skew, length) : length); ++i) {
                     const std::size_t from = again || l < edits ? i % (length - length / 3) : i;
                     r.ids.push_back(corpus[(from + (l * texts + place) * corpus.size() / (lanes * texts)) % corpus.size()]);
                 }
                 r.tokens   = std::min(tokens, 8U) + 1;
                 r.sampling = sampling;
+                if (l < nucleus) {
+                    r.sampling.temperature = 1.0F;
+                    r.sampling.top_k       = 0;
+                    r.sampling.top_p       = 0.9F;
+                    r.sampling.seed        = 20261221 + l;
+                }
                 if (decide) { r.readout_tokens = {1000, 2000, 3000, static_cast<TokenId>(4000 + l)}; }
             }
-            (void)generate(*load.instance, requests, group);
+            if (resume != 0) { cache_beginnings(*load.instance, requests, resume); }
+            (void)generate(*load.instance, requests, group, resume != 0);
             for (Request& r : requests) { r.tokens = tokens + 1; }
             std::vector<Run> runs;
-            for (std::uint32_t i = 0; i < repeat; ++i) { runs.push_back(generate(*load.instance, requests, group)); }
+            for (std::uint32_t i = 0; i < repeat; ++i) { runs.push_back(generate(*load.instance, requests, group, resume != 0)); }
             bool same = true;
             for (std::uint32_t l = 0; l < lanes; ++l) {
                 for (const Run& r : runs) { same = same && r.requests[l].out == runs[0].requests[l].out; }
             }
-            std::uint64_t hash = 0xcbf29ce484222325ULL, rounds = 0, drafted = 0, accepted = 0, plain = 0, copied_rounds = 0, copied = 0;
+            std::uint64_t hash = 0xcbf29ce484222325ULL, rounds = 0, drafted = 0, accepted = 0, plain = 0, copied_rounds = 0, copied = 0, sides = 0;
             for (const Request& r : runs[0].requests) {
                 for (const auto id : r.out) { hash = (hash ^ static_cast<std::uint32_t>(id)) * 0x100000001b3ULL; }
                 rounds += r.rounds;
@@ -198,6 +264,7 @@ int main(int argc, char** argv) {
                 plain += r.plain;
                 copied_rounds += r.copies;
                 copied += r.copied;
+                sides += r.sides;
             }
             const auto median = [&](auto member) {
                 std::vector<double> values;
@@ -220,9 +287,9 @@ int main(int argc, char** argv) {
             }
             if (rounds != 0) {
                 const double all = double(rounds + plain);
-                std::printf("  %llu row rounds with drafts (%.2f verified, %.2f accepted), %llu without, %.3f tokens and %.3f ms a round\n",
+                std::printf("  %llu row rounds with drafts (%.2f verified, %.2f accepted, %llu on a side path), %llu without, %.3f tokens and %.3f ms a round\n",
                             static_cast<unsigned long long>(rounds), double(drafted) / double(rounds), double(accepted) / double(rounds),
-                            static_cast<unsigned long long>(plain), total / all, decode * 1e3 * lanes / all);
+                            static_cast<unsigned long long>(sides), static_cast<unsigned long long>(plain), total / all, decode * 1e3 * lanes / all);
                 if (copied_rounds != 0) {
                     std::printf("  of them %llu with a copy (%.2f accepted)\n", static_cast<unsigned long long>(copied_rounds),
                                 double(copied) / double(copied_rounds));
@@ -235,7 +302,7 @@ int main(int argc, char** argv) {
             every_round += double(rounds + plain);
           }
           if (texts > 1) {
-              std::printf("%llu split rounds; ", static_cast<unsigned long long>(load.instance->program->split_rounds()));
+              std::printf("%llu tree calls; ", static_cast<unsigned long long>(load.instance->program->tree_rounds()));
               std::printf("prompt %u, %u texts: decode %.2f tok/s, %.3f tokens and %.3f ms a round\n", length, texts,
                           every_token / every_second, every_token / every_round, every_second * 1e3 * lanes / every_round);
           }

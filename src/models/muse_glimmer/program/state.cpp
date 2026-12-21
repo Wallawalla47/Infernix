@@ -5,7 +5,7 @@
 namespace infernix::models::muse_glimmer {
 
 TargetStateLayout plan_target_state(LayoutBuilder& builder, std::uint32_t lanes, std::uint32_t positions,
-                                    std::uint32_t pages, KvCacheStorage kv, std::uint32_t side_paths) {
+                                    std::uint32_t pages, KvCacheStorage kv, std::uint32_t tree_columns) {
     if (lanes == 0 || lanes > 8 || positions == 0 || pages == 0) {
         throw std::invalid_argument("Muse Glimmer: invalid lane state geometry");
     }
@@ -26,11 +26,11 @@ TargetStateLayout plan_target_state(LayoutBuilder& builder, std::uint32_t lanes,
         }
     }
     out.pool   = plan_device_kv_page_pool(builder, spec);
-    out.tables = builder.add_tensor(DType::I32, {static_cast<int>(out.pages_per_lane), static_cast<int>(lanes + side_paths)}, 256,
+    out.tables = builder.add_tensor(DType::I32, {static_cast<int>(out.pages_per_lane), static_cast<int>(lanes)}, 256,
                                     "Muse page tables");
     out.rings  = builder.add(lanes * kRingLaneBytes, 256, "Muse sliding-window rings");
     if (kv == KvCacheStorage::Bf16Packed) {
-        out.unpackable = builder.add_tensor(DType::I32, {static_cast<int>(lanes)}, 256, "Muse unpackable rows");
+        out.unpackable = builder.add_tensor(DType::I32, {static_cast<int>(lanes + tree_columns)}, 256, "Muse unpackable rows");
     }
     return out;
 }

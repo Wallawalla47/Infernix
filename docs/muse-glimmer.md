@@ -116,16 +116,14 @@ infernix-serve $model --spec dflash2 --draft-tokens auto --vision --max-concurre
 ```
 
 - **Drafter.** `--spec dflash2` (or `auto`) uses the artifact's DFlash2 drafter; `--draft-model FILE` a companion's. A request's output is the same with and without
-  it, greedy or sampled; only the speed differs. With `--draft-tokens auto` each round chooses how many drafts to
-  verify from the drafter's confidence and the measured round times, and drafts nothing while a plain round is faster.
-  `--draft-tokens N`, 1 to 15, verifies N every round. The drafter ranks its candidates through a 2-bit copy of the output
-  head, made at startup (361 MiB of VRAM); `--no-head-screens` uses the whole head instead.
+  it, greedy or sampled; only the speed differs. With `--draft-tokens auto` each round verifies a tree of the drafter's candidates a
+  request, as large as its probabilities and the measured round times make worthwhile, and drafts nothing while a plain round is faster.
+  `--draft-tree-nodes N`, a multiple of 4 from 8 to 64, bounds a request's share of a round. `--draft-tokens N`, 1 to 15, verifies a
+  chain of N every round instead. The drafter ranks its candidates through a 2-bit copy of the output head, made at startup
+  (361 MiB of VRAM); `--no-head-screens` uses the whole head instead.
 - **Copied text.** `--ngram-draft-tokens N`, 1 to 63, or `auto` also proposes text the request already contains, such as code
-  it is editing, where the last `--ngram-min-match` tokens (12) occurred before. It works with the drafter or without it
-  and does not change the output either. `--ngram-archive-mib` also copies from the session's earlier requests.
-- **Draft trees.** With one request running, `--draft-tree-nodes 9` to `32` (or `auto`, 16) verifies up to three continuations
-  of the drafter at once, and `--ngram-tree-nodes 4` to `32` those of copied text. The output stays the same. They are off because they
-  gained nothing with the drafter: 358.8 tok/s instead of 359.6 over 24 texts.
+  it is editing, where the last `--ngram-min-match` tokens (12) occurred before. Copies are branches of the same tree. It works with the
+  drafter or without it and does not change the output either. `--ngram-archive-mib` also copies from the session's earlier requests.
 - **Requests at once.** `--max-concurrency` takes 1 to 8. The requests share one pool of context memory and the prefix cache
   (`--no-prefix-reuse` turns the cache off).
 - **Context.** Up to 1,048,576 tokens (`--max-context`), as far as the GPU's memory allows; `infernix-serve` with

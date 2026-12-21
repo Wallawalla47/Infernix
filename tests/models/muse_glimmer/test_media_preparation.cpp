@@ -66,7 +66,8 @@ int main() {
         require(v::image_expansion(image) == "<|image_start|><|patch|><|image_end|>", "image sentinels/order");
         const auto rgb = frame(image, 0);
         const std::array<std::span<const std::uint8_t>, 1> image_bytes{rgb};
-        std::vector<std::uint8_t> pixels(image.patch_rows() * v::kPatchElements);
+        require(image.packed_bytes() == image.patch_rows() * v::kPatchElements / 2, "a still patch holds one frame");
+        std::vector<std::uint8_t> pixels(image.packed_bytes());
         std::uint32_t rows = 0;
         v::pack_resized_rgb24(image, image_bytes, pixels, [&] { ++rows; });
         require(rows == image.grid_h, "no bounded cancellation checkpoint");
@@ -76,9 +77,27 @@ int main() {
                 "the processor's fused rescale and normalization");
         require(pixels[0] == norm(0) && pixels[1] == norm(5) && pixels[14] == norm(3), "row-major pixels");
         require(pixels[channel] == norm(7) && pixels[2 * channel] == norm(14), "RGB channel packing");
-        require(pixels[temporal] == pixels[0] && pixels[temporal + channel + 14] == pixels[channel + 14],
-                "image time repeat");
-        require(pixels[v::kPatchElements] == norm(70) && pixels[2 * v::kPatchElements] == norm(42), "raster patch order");
+        require(pixels[temporal] == norm(70) && pixels[2 * temporal] == norm(42), "raster patch order");
+        { // The image as the one frame of a video: its pairs hold the image's patches twice.
+            auto still       = image;
+            still.kind       = v::Kind::Video;
+            still.grid_h     = still.grid_w = 4;
+            still.target_height = still.target_width = 56;
+            auto whole       = v::plan(v::Kind::Image, 56, 56);
+            const auto large = frame(whole, 0);
+            const std::array<std::span<const std::uint8_t>, 1> one{large};
+            std::vector<std::uint8_t> once(whole.packed_bytes()), twice(still.packed_bytes());
+            v::pack_resized_rgb24(whole, one, once);
+            v::pack_resized_rgb24(still, one, twice);
+            bool same = twice.size() == 2 * once.size();
+            for (std::size_t p = 0; same && p < whole.patch_rows(); ++p) {
+                for (std::size_t t = 0; t < v::kTemporalPatch; ++t) {
+                    same = same && std::equal(once.begin() + static_cast<std::ptrdiff_t>(p * temporal), once.begin() + static_cast<std::ptrdiff_t>((p + 1) * temporal),
+                                              twice.begin() + static_cast<std::ptrdiff_t>((p * v::kTemporalPatch + t) * temporal));
+                }
+            }
+            require(same, "a still patch is not each frame of its pair");
+        }
         rejects([&] { v::pack_resized_rgb24(image, image_bytes, std::span(pixels).first(1)); },
                 "accepted undersized patch storage");
 
@@ -86,7 +105,7 @@ int main() {
         const std::array samples{0.05, 0.5, 1.25};
         const auto rgb0 = frame(video, 0), rgb1 = frame(video, 1), rgb2 = frame(video, 2);
         const std::array<std::span<const std::uint8_t>, 3> frame_bytes{rgb0, rgb1, rgb2};
-        pixels.resize(video.patch_rows() * v::kPatchElements);
+        pixels.resize(video.packed_bytes());
         v::pack_resized_rgb24(video, frame_bytes, pixels);
         const auto group = std::size_t(video.grid_h) * video.grid_w * v::kPatchElements;
         require(pixels[0] == norm(0) && pixels[temporal] == norm(47) &&

@@ -48,12 +48,15 @@ wrote it fails, and its cached pages go.
 
 **Calls.** A call is `batch` lanes of `width` consecutive positions. Every host decision (positions, lanes, pages, sampling)
 reaches the kernels as device words in one upload, so one captured CUDA graph per (batch, width) runs anywhere in the context.
-Decoding uses width 1; with the drafter, also one column more than the drafts a round verifies. The graph is in two parts, so the GPU
-starts the first two layers while the host launches the rest (`CallGraph`).
+Decoding uses width 1. A round that chooses its drafts uses rows of four columns, 2 to 32 of them, several of which may continue
+one lane; a fixed `--draft-tokens N` uses width N + 1. The graph is in two parts, so the GPU starts the first two layers while the host
+launches the rest (`CallGraph`).
 
 A prompt runs in calls of 2,048 tokens, or of 1,024 while other requests are active, so they wait less for their next token. Short
-prompts, or short ends of cached ones, of up to 64 tokens share one call (`prefill_joins`), decisions (`/v1/decide`) among them: each
-row has a readout of its own. Neither choice changes a bit. After the last layer's keys and values only the rows the output head
+prompts, or short ends of cached ones, share one call (`prefill_joins`), decisions (`/v1/decide`) among them: up to 64 tokens a lane, or 256
+where they end before position 2,112, so that the ring overwrites nothing. A lane's tokens fill as many short rows as they need and only its
+last row is padded (`program/prompt_group.h`): seven tails of 8 tokens beside one of 64 are 120 columns, not 512. Each request has a readout
+of its own. Neither choice changes a bit. After the last layer's keys and values only the rows the output head
 reads go on; a call that gives no token ends there.
 
 **Prompt projections.** They run on tensor-map (TMA) tiles of 128 or 256 tokens from 129 columns on. From 256 columns the MLP is two
@@ -66,30 +69,27 @@ few of them with the same result. A call of up to 16 tokens cuts every block ove
 not fill a round (`cut_blocks`), such as all 32 of a 64-token turn after a long cached conversation. None of this changes a bit, so one
 position gives the same output in a call of any width.
 
-**Drafting.** The drafts go from the drafter to the verification call on the device. The target writes its keys and values in
-place: a rejected column needs no rollback, as its rows are written again before anything reads them. Sampled requests draft
-too: a column is drawn from the target's own distribution and compared with the draft.
+**Drafting.** The target writes its keys and values in place: a rejected column needs no rollback, as its rows are written again before
+anything reads them. Sampled requests draft too: a column is drawn from the target's own distribution and compared with the draft.
 
-The drafter always proposes 15 tokens; by default (`--draft-tokens auto`, `program/draft_policy.h`) each round chooses how many
-to verify. The choices are the captured widths 1, 4, 6, 8, 11 and 16. The round takes the one that promises the most tokens a
-second over its lanes, from the drafts' probabilities, calibrated on what each lane accepted, and the calls' own times, measured
-at startup and by every round. Where plain rounds are faster it stops proposing, and tries the drafter again after 2, 4, 8 and
-then every 16 rounds.
+With `--draft-tokens auto` a round verifies a tree a request ([trees](tree-verification.md#muse-glimmer-15-trees)). The drafter's lattice comes
+to the host, `DraftTree` orders its paths and the request's copies by probability, and `DraftPolicy` takes the call with the most expected
+tokens a second over all lanes, from what each lane accepted and the calls' own times, measured at startup and by every round. The
+drafter ranks 3, 7 or 15 of its block's positions, whichever pays. Where plain rounds are faster it stops proposing, and tries the
+drafter again after 2, 4, 8 and then every 16 rounds; it leaves single lanes out of a proposal in the same way. A fixed `--draft-tokens N`
+verifies chains, whose drafts go from the drafter to the call on the device.
 
-Lanes of one round may verify different numbers of drafts (`DraftPolicy::split`). The call is then cut into rows of four columns, and a
-lane takes as many rows, one after another, as its drafts are worth, up to 16 columns. The calls have 4, 8 or 16 rows, because a call's
-time rises in steps at 16, 32 and 64 columns.
-
-Only the lanes that can verify drafts are in the drafter's batch. A lane whose copied text promises nearly as much as its drafts would
-stays out of it (`DraftPolicy::proposers`). A request of one token, such as a decision, fills no drafter rows at all, except for a
+Only the lanes that can verify drafts are in the drafter's batch. A lane whose copied text or plain step promises
+nearly as much as its drafts would stays out of it. A request of one token, such as a decision, fills no drafter rows at all, except for a
 snapshot. While the host reads a round's draw, the GPU already projects its columns for the drafter (`DFlash2Drafter::project`); the keys
 and values enter the drafter's rings once the Engine has decided what each lane accepts, so no rejected column ever reaches a ring or a
-snapshot.
+snapshot. From 17 columns on the drafter's MLP takes two 4-bit terms, as the prompts' projections do. Up to 16 columns 16 bits run at the
+memory's speed too.
 
 The drafter's own keys and values of a prompt are computed behind the first token's draw, so the drafter does not delay it. Only a
 call that takes a prefix snapshot fills them first, as the snapshot holds them. Above 256 columns their projection from the target's
 outputs uses two 4-bit terms, which can change what is drafted and never what is generated. The rows of short prompts that shared a call
-enter the drafter in one call too (`append_rows`).
+enter the drafter in as few calls as hold them (`fill_contexts`).
 
 The drafter ranks its candidates through a 2-bit copy of the output head and computes exact logits for the survivors
 (`--no-head-screens` turns that off); the drafts are the same. `--ngram-draft-tokens` also proposes text copied from the request
@@ -98,17 +98,12 @@ the session's earlier requests, where those match more of the last tokens than t
 
 **The draw.** Every sampled column of a call is drawn on the GPU in one go. Presence and frequency penalties are taken off the logits first
 (`ops::apply_token_penalties`): a column's counts are the lane's, which the commit keeps, and the drafts before it in its row, so a
-penalised request verifies drafts like any other and gets the tokens it would get one at a time. When every row is greedy or has a top-k
-of at most 64, `ops::sample_top_k` finds the candidates in one pass over the logits and draws from them; other rows, and those beside
-them, take the support mask and the general draw. Both give the same tokens. A step-constrained row (`/v1/decide` with steps) has its
+penalised request verifies drafts like any other and gets the tokens it would get one at a time. The drafter's candidates do not see the
+penalties: with them fewer drafts were accepted. A row whose winner is all that is read takes it from the head's own kernel, which
+soft-caps, compares and writes no logits (`ops::rg16_head`). Rows with a top-k of at most 64 go through `ops::sample_top_k`, which finds the candidates in one
+pass over the logits; other rows take the support mask and the general draw. Each row of a call takes its own route, and all give the same
+tokens. A step-constrained row (`/v1/decide` with steps) has its
 logits constrained and its record written on the GPU as well. It verifies no drafts, because it reports every draw.
-
-**Draft trees.** With `--draft-tree-nodes` or `--ngram-tree-nodes` a round of one request may verify up to three paths of drafts, or
-of copies, in one call (`program/trees.cpp`). Each path is a row of the call that continues the same lane, so the state is not copied:
-on the local layers a path reads the lane's ring and then its own rows, which stay beside the ring for the round, and on the global
-ones it reads through a page-table row of its own, which names the lane's pages except the one or two the round writes. The path
-that matches the target's own tokens furthest moves into the lane. The policy takes a tree where it promises more tokens a second
-than the chain.
 
 **Tokens do not depend on scheduling.** A decode or verification call computes each column with the same bits at any width and
 batch (`A16ColumnInvariant`), so drafting, other lanes and preemption do not change a request's tokens. Prompt calls compute the
@@ -123,9 +118,13 @@ have without the pause.
 machine runs short of RAM. A continued prompt restores the local rings' rows as well as the global pages. A snapshot before position 2,048
 moves only the rows written so far (`LaneImagePart::position_bytes`): 256 tokens in, 14.8 MiB of a lane's 120.4 with the drafter's.
 
-A prompt call is cut for a snapshot only where the snapshot lies more than 64 tokens before the call's end; a nearer one is taken from the
-rings as the call leaves them. The target's ring keeps 64 positions more than its window for that. The drafter's ring does not: the few oldest
+A prompt call is cut for a snapshot only where the snapshot lies more than 64 tokens before the call's end, and only for one the Host store
+has room for or values above what it holds (`has_host_image_room`); a nearer one is taken from the rings as the call leaves them. The target's ring keeps 64 positions more than its window for that. The drafter's ring does not: the few oldest
 of the 2,048 rows it conditions on may then be newer ones, which can change a draft and never a token.
+
+Snapshots are planned where later prompts are likely to leave this one: at the generation opener, at the end of a leading system turn of 64
+tokens or more (with its tools), behind the last image or video, and at the client's cache breakpoints, `/v1/decide`'s behind its evidence
+among them. The template's own system text of about 150 tokens is such a turn, so every request without a system message resumes behind it. A breakpoint inside a message lies before any token its text shares with what follows.
 
 A snapshot never ends inside an image or in the rest of the block an image begins in: its key would be the tokens alone, which are
 the same for every image of that size.
@@ -142,15 +141,16 @@ attention kernel serves both kinds of layer. An adapter's two products are exact
 release's format prescribes, the MLP's 4-bit inputs and V's FP16 storage, each rounded once too (scoring only).
 
 **Scoring.** A scoring call runs the trunk at the full prompt width and the head over 64 columns at a time; log-probabilities and
-ranks are computed on the device.
+ranks are computed on the device. A window that begins like the last one goes on from there: the pages stay in the lane, and the rings come back
+from a host copy (84 MB) that the first repeat of 1,024 tokens or more saves (`ScoredWindow`).
 
 **Constrained turns.** A turn is a chain of messages to a recipient: the model itself (reasoning), commentary, the user, or a
 tool. Schemas, strict tools and forced tool choice compile to one grammar over that chain. Tool calls use the model's own XML
 form (`JSONFormat::kAtemXML` in the vendored xgrammar). Anything the model writes outside the form becomes text.
 Commentary is published as content, which the release's own response template drops.
 
-**Media.** The frontend decodes, resizes (Lanczos) and cuts patches on the CPU, and keeps them as bytes. The tower normalizes them on
-the GPU, encodes an item when a prompt call first needs its rows, and writes the rows over the text embeddings before layer 0. The
+**Media.** The frontend decodes, resizes (Lanczos) and cuts patches on the CPU, and keeps them as bytes, a still image's single frame once. The
+tower normalizes them on the GPU, where a still's patch gets its second frame, encodes an item when a prompt call first needs its rows, and writes the rows over the text embeddings before layer 0. The
 tower never attends across frame groups, so a video is encoded in runs of groups within the buffers of one image. Where prompts with
 media alternate, the rows of a run not read yet wait in host memory, so no run is encoded twice. With `--vision-offload on` its weights
 lie in pinned RAM, and each of the 50 blocks is copied into one of two device slots while the block before it runs (a 4,096-token image:
@@ -164,7 +164,8 @@ The Engine refuses these options by name:
 - **Not applicable to this model:** expert, n-gram table and loop-adapter options, `--vision-max-merged` (the processor fixes an
   image's tokens), and `--rope-yarn-factor` (the context is already 1,048,576 tokens).
 - **Excluded by the route's definition**, as for every family: `--vision`, drafting and `--ablate` beside `--lossless`.
-- **Trees** beside `--lossless`, `--kv-dtype bf16p` or a fixed `--draft-tokens`.
+- **Tree sizes** (`--draft-tree-nodes`) beside `--lossless` or a fixed `--draft-tokens`, which verify none, and `--draft-tree-paths` and
+  `--ngram-tree-nodes`, which its trees do not need.
 
 ## 5. Measurements
 
@@ -337,3 +338,46 @@ The requests share that room. Without drafter and vision one request has the who
 
 - Another engine's quality on this release.
 - Eight requests that copy or draft trees since the last group of changes.
+
+## 6. Built and not measured
+
+On branch `perf/muse-opt-2026-12-21`, 21 December 2026. **None of this has run on the GPU yet**, so §5's figures are those of the code before
+it. The host parts passed their CPU tests. Each row stays only if it is measured faster on its workload without an unexplained loss on the
+others; a loser goes with its code. `INFERNIX_TRIAL` (`src/core/trial.h`, temporary) switches the rows with a name for that.
+
+| | Change | Where it should pay | Switch |
+|---|---|---|---|
+| 1 | A tree a request in every round that drafts, one to eight requests, best nodes first; copies are its branches | drafted decoding | baseline build |
+| 2 | Attention projections of 17 to 128 columns on the slice ring instead of sliced tiles (the same bits) | wide rounds | `K1` |
+| 3 | Head tile kernel at 32 and 64 columns, 13 groups a block (15 spill inside the loop) | wide rounds | `K2`, `K2G` |
+| 4 | The head finds a greedy winner itself and writes no logits | greedy rounds | `K4` |
+| 5 | The drafter's MLP from two 4-bit terms from 33 columns on (changes drafts, never tokens) | proposals of three requests or more | `K3` |
+| 6 | The drafter ranks 3, 7 or 15 positions | hard text, many requests | baseline build |
+| 7 | A sampled request's drafts share the noise of the target's draw, with its top-k, top-p and min-p | sampled decoding | `D5` |
+| 8 | Penalties applied to the drafter's candidates | penalised requests | `D8` |
+| 9 | A request whose drafts are rarely taken stays out of the proposal | easy and hard text together | baseline build |
+| 10 | Each row of a mixed round drawn on its own route | small top-k beside top-p | `S3` |
+| 11 | Snapshots at the end of the shared evidence, and at the client's breakpoints | decision groups, long system prompts | `S1` |
+| 12 | Unequal short prompts packed into one call, and whole prompts of up to 256 tokens | decisions, bursts of short requests | `S9` |
+| 13 | Scoring goes on from the last window's shared beginning | scored continuations | `S2` |
+| 14 | A still image's frame stored and sent once | large photos | baseline build |
+
+What is known without the GPU. Building eight trees and choosing their call takes the host 57 us a round (73 with penalties). Packing takes two thirds
+of the columns, 21.0 against 31.1 million, over random groups that both ways take. The planned VRAM changes by +31 MiB for one request, +71 for two,
++44 for four and −10 for eight, for the logits of wider calls, and a lane reserves up to one page of 64 tokens more.
+
+What to look for: 1 and 6 can lose where text is so predictable that a chain of 15 is right each time; 5 can lower acceptance; 11 costs the
+first request a call more; 12 can lose where fewer columns leave the prompt projections below their 129-column tiles; 13 costs a copy of
+84 MB at the first repeat.
+
+Judged and not built:
+
+- **One attention block for two requests that share their pages.** It needs the registers and the products of a block of eight positions, which
+  was slower (§5.2). The order of the blocks cannot matter either: a group's all run at once. `muse_route_bench --resume 32768 --group`
+  with and without `--shared` tells whether shared pages read faster at all.
+- **A second drafter block** behind the first where that one is near certain: in another engine it ran in 1 % of the rounds.
+- **Splitting copy-only rounds**: a round of trees already gives each request the rows its copies are worth.
+
+The checks before any of it is kept: the changed Ops against their oracles (`infernix_ops_linear_test`, `_projection_`, `_sampling_`,
+`_recurrent_`), `infernix_muse_glimmer_target_attention_mma_test`, `infernix_muse_glimmer_program_real_test`, `--lossless` bits unchanged,
+and drafted rates over 24 texts, five warmed pairs, paired medians.

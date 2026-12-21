@@ -12,8 +12,11 @@
 //   - after a pause that recomputes its state on another lane;
 //   - when its short prompt shared its call with others;
 //   - while it copies its own text, up to 63 tokens a round: alone, beside requests that do not, paused, and without a drafter;
-//   - while its rounds verify trees of drafts and of copies, side paths winning some, over BF16, INT8-G64 and vq2 histories;
+//   - while its rounds verify trees of drafts and of copies, side paths winning some, over histories of every kind;
+//   - beside a request that a grammar's masks, a penalty or another sampling route apart from its own;
 //   - while it copies from an earlier request of its session.
+//
+// A scoring window that goes on from the last one's beginning scores as a fresh one, whatever part of the rings that left.
 
 #include "program_driver.h"
 #include "core/device.h"
@@ -83,13 +86,11 @@ int main(int argc, char** argv) {
         options.speculative.backend               = SpeculativeBackend::DFlash2;
         options.speculative.draft_model           = draft;
         options.speculative.ngram_draft_tokens    = kMaxCopies;
-        options.speculative.draft_tree_nodes[0]   = 32;
-        options.speculative.ngram_tree_nodes      = 32;
         options.speculative.ngram_archive_bytes   = 64ULL << 20;
         options.speculative.ngram_session_bytes   = 32ULL << 20;
         options.context_cache.host_capacity_bytes = 2ULL << 30;
         DeviceContext device(options.device);
-        const auto load  = construct_muse_glimmer(options, device);
+        auto load        = construct_muse_glimmer(options, device);
         Program& drafted = *load.instance->program;
         const auto& frontend = load.instance->frontend;
 
@@ -212,6 +213,68 @@ int main(int argc, char** argv) {
                 failed = true;
             }
         }
+        { // Scoring windows that share a beginning give what each gives after an unrelated window.
+            for (const KvCacheStorage kv : {KvCacheStorage::Int8Group64, KvCacheStorage::BFloat16}) {
+                ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = 640, .score_rows = 64, .prompt_terms = true, .kv = kv};
+                spec.pages = minimum_pages(spec);
+                Program program(load.instance->trunk, plan_program(spec), device);
+                const auto window = [&](std::size_t shared, std::size_t tail, std::size_t salt) {
+                    std::vector<TokenId> ids{200000}; // BOS
+                    while (ids.size() < shared) { ids.push_back(text[ids.size() % text.size()]); }
+                    for (std::size_t i = 0; i < tail; ++i) { ids.push_back(text[(salt * 617 + 13 * i + 1) % text.size()]); }
+                    return ids;
+                };
+                const auto score = [&](const std::vector<TokenId>& ids, std::uint32_t scored) {
+                    ScoreOptions wanted;
+                    wanted.logits_positions     = {0, scored - 1};
+                    wanted.prompt_hidden_states = true;
+                    wanted.top_k                = 4;
+                    const auto began            = std::chrono::steady_clock::now();
+                    auto result                 = program.causal_score(frontend.prepare_tokens(ids), static_cast<std::uint32_t>(ids.size()) - scored, wanted);
+                    return std::pair{std::move(result), std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count()};
+                };
+                const auto equal = [&](const ScoreResult& a, const ScoreResult& b, const std::string& what) {
+                    if (a.logits != b.logits || a.logprobs != b.logprobs || a.hidden_states != b.hidden_states || a.top_ids != b.top_ids || a.top_logprobs != b.top_logprobs) {
+                        throw std::runtime_error("scoring: " + what + " differs from a fresh window");
+                    }
+                };
+                struct Case {
+                    std::vector<TokenId> ids;
+                    std::uint32_t scored;
+                    ScoreResult fresh;
+                    const char* name;
+                };
+                // Past the ring, with ends that leave it whole and ends that do not; inside the window; a target inside the shared part; whole again.
+                std::vector<Case> cases;
+                const auto add = [&](std::vector<TokenId> ids, std::uint32_t scored, const char* name) {
+                    (void)score(window(1, 40, 9 + cases.size()), 4);
+                    auto fresh = score(ids, scored);
+                    std::cout << "scoring " << ids.size() << " tokens: " << fresh.second * 1e3 << " ms\n";
+                    cases.push_back({std::move(ids), scored, std::move(fresh.first), name});
+                };
+                add(window(3500, 20, 1), 8, "the first");
+                add(window(3500, 20, 2), 8, "a short end");
+                add(window(3500, 500, 3), 200, "a long end");
+                add(window(3500, 300, 4), 4, "another long end");
+                add(window(3500, 20, 5), 600, "a target inside the shared part");
+                add(window(1100, 700, 6), 4, "a shorter beginning");
+                add(window(3500, 500, 7), 8, "a long end again");
+                add(window(3500, 500, 7), 8, "the same window");
+                (void)score(window(1, 40, 3), 4);
+                double shared = 0;
+                for (int pass = 0; pass < 2; ++pass) {
+                    for (const Case& c : cases) {
+                        const auto [got, seconds] = score(c.ids, c.scored);
+                        equal(c.fresh, got, c.name);
+                        std::cout << "  " << c.name << ": " << seconds * 1e3 << " ms\n";
+                        shared = seconds; // the last: a repeated window
+                    }
+                }
+                (void)score(window(1, 40, 3), 4);
+                const double whole = score(cases.back().ids, cases.back().scored).second;
+                if (!(shared < 0.6 * whole)) { throw std::runtime_error("scoring computed a shared beginning again"); }
+            }
+        }
         std::vector<Request> plain = requests, uncopied = copying;
         {
             ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = 640};
@@ -280,7 +343,7 @@ int main(int argc, char** argv) {
             };
             const std::vector<Request> cases{requests[0], requests[1], copying[0], branching(0), branching(1)};
             std::uint64_t trees = 0, sides = 0;
-            drafted.force_trees(true);
+            drafted.force_trees(8);
             for (std::size_t i = 0; i < cases.size(); ++i) {
                 Request r = cases[i], chain = cases[i];
                 Request* row = &r;
@@ -302,17 +365,16 @@ int main(int argc, char** argv) {
                           << r.copy_sides << ")\n";
                 trees += r.trees, sides += r.sides;
             }
-            drafted.force_trees(false);
+            drafted.force_trees(0);
             if (trees == 0 || sides == 0) { throw std::runtime_error("no tree was verified, or no side path won"); }
-            // Without a drafter every round with a copy may be a tree of copies.
-            for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Vq2}) {
+            // Trees of copies alone, over each kind of row a settled path moves.
+            for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Vq2, KvCacheStorage::Bf16Packed}) {
                 Request outputs[2];
                 for (const bool tree : {false, true}) {
-                    ProgramSpec spec{.lanes = 2, .context = kContext, .chunk = 640, .copies = tree ? kMaxCopies : 0U, .kv = kv,
-                                     .copy_tree_nodes = tree ? 32U : 0U, .tree_paths = tree ? 3U : 0U};
+                    ProgramSpec spec{.lanes = 2, .context = kContext, .chunk = 640, .copies = tree ? kMaxCopies : 0U, .kv = kv};
                     spec.pages = minimum_pages(spec) * 2;
                     Program coded(load.instance->trunk, plan_program(spec), device);
-                    if (tree) { coded.force_trees(true); }
+                    if (tree) { coded.force_trees(16); }
                     Driver alone(coded, frontend);
                     Request& r         = outputs[tree ? 1 : 0] = branching(0);
                     Request* const row = &r;
@@ -369,13 +431,13 @@ int main(int argc, char** argv) {
                     alone.start(serial, 0);
                     alone.run({&row, 1});
                 }
-                drafted.force_trees(kind == 2);
+                drafted.force_trees(kind == 2 ? 16 : 0);
                 Request* const row = &paused;
                 driver.start(paused, 0);
                 for (int n = 0; n < 3; ++n) { driver.round({&row, 1}); }
                 driver.replay(paused, 1);
                 driver.run({&row, 1});
-                drafted.force_trees(false);
+                drafted.force_trees(0);
                 const std::string what = "penalties, case " + std::to_string(kind);
                 same(serial, paused, what + ", paused and recomputed");
                 std::vector<Request*> rows{&beside, &other};
@@ -408,11 +470,11 @@ int main(int argc, char** argv) {
                 if (behind[i].accepted * 2 < accepted[i]) { throw std::runtime_error("a row behind one without drafts lost its own"); }
             }
         }
-        { // Lanes that verify different numbers of drafts in one call: every round of several lanes, whatever it promises.
+        { // Lanes that take different numbers of rows of one call: every round a wide tree call, whatever it promises.
             std::vector<Request> split = requests;
             split.push_back(copying[0]), split.push_back(copying[1]);
-            const std::uint64_t before = drafted.split_rounds();
-            drafted.force_split(true);
+            const std::uint64_t before = drafted.tree_rounds();
+            drafted.force_trees(32);
             for (std::size_t from : {std::size_t{0}, std::size_t{2}}) { // requests 0 to 2, then 2 to 4
                 std::vector<Request*> rows;
                 if (from == 2) { split[2] = requests[2]; }
@@ -425,29 +487,72 @@ int main(int argc, char** argv) {
                 driver.run(rows);
                 for (std::size_t i = from; i < from + kLanes; ++i) {
                     if (i < 3) {
-                        same(plain[i], split[i], std::string(names[i]) + ", in split rounds");
-                        if (split[i].accepted * 2 < accepted[i]) { throw std::runtime_error("a split round lost a lane's drafts"); }
+                        same(plain[i], split[i], std::string(names[i]) + ", in wide rounds");
+                        if (split[i].accepted * 2 < accepted[i]) { throw std::runtime_error("a wide round lost a lane's drafts"); }
                     } else {
                         Request alone = copying[i - 3];
                         Request* const row = &alone;
                         driver.start(alone, 0);
                         driver.run({&row, 1});
-                        same(alone, split[i], "repeating text, in split rounds");
+                        same(alone, split[i], "repeating text, in wide rounds");
                     }
                 }
             }
-            drafted.force_split(false);
-            std::cout << "  " << drafted.split_rounds() - before << " split rounds\n";
-            if (drafted.split_rounds() - before < 10) { throw std::runtime_error("the rounds were not split"); }
-            Request after = requests[0]; // the drafter's ring holds what the split rounds committed, or a lane's next drafts would miss
+            drafted.force_trees(0);
+            std::cout << "  " << drafted.tree_rounds() - before << " tree calls\n";
+            if (drafted.tree_rounds() - before < 10) { throw std::runtime_error("the rounds verified no trees"); }
+            Request after = requests[0]; // the drafter's ring holds what the tree rounds committed, or a lane's next drafts would miss
             Request* const row = &after;
             driver.start(after, 0);
             driver.run({&row, 1});
-            same(plain[0], after, "greedy, after split rounds");
+            same(plain[0], after, "greedy, after wide rounds");
+        }
+        { // Rows of different sampling routes in one call: the head's winners, a small top-k, and the whole vocabulary.
+            std::vector<Request> mixed{requests[0], requests[1], request(500, 200, 80, 1)};
+            mixed[2].sampling.top_k = 0;
+            mixed[2].sampling.top_p = 0.9F;
+            Request alone = mixed[2];
+            {
+                ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = 640};
+                spec.pages = minimum_pages(spec);
+                Program eager(load.instance->trunk, plan_program(spec), device);
+                Driver one(eager, frontend);
+                Request* const row = &alone;
+                one.start(alone, 0);
+                one.run({&row, 1});
+            }
+            for (const std::uint32_t rows : {0U, 16U}) {
+                drafted.force_trees(rows);
+                std::vector<Request> now = mixed;
+                std::vector<Request*> live;
+                for (std::size_t i = 0; i < now.size(); ++i) { driver.start(now[i], static_cast<std::uint32_t>(kLanes - 1 - i)), live.push_back(&now[i]); }
+                driver.run(live);
+                same(plain[0], now[0], "greedy, beside two sampling routes");
+                same(plain[1], now[1], "a small top-k, beside a nucleus");
+                same(alone, now[2], "a nucleus, beside a small top-k");
+            }
+            drafted.force_trees(0);
         }
         {
-            // One token, 40 and the widest a group takes.
-            const std::vector<Request> brief{request(20, 1, 24, 0), request(150, 40, 24, 1), request(333, Program::kGroupColumns, 24, 0)};
+            // One token, 40 and as many as a ring's spare rows; the decisions below are of the same prompts.
+            const std::vector<Request> brief{request(20, 1, 24, 0), request(150, 40, 24, 1), request(333, kRingSpareRows, 24, 0)};
+            // Whole prompts, one of the most tokens a lane brings.
+            for (const auto& fresh : {std::vector<Request>{request(700, 200, 24, 0), request(900, 7, 24, 1), request(1100, PromptGroup::kFreshColumns, 24, 0)}, brief}) {
+                std::vector<Request> own = fresh, shared = fresh;
+                std::vector<Request*> together;
+                for (std::size_t i = 0; i < fresh.size(); ++i) {
+                    driver.start(own[i], 0);
+                    Request* const row = &own[i];
+                    driver.run({&row, 1});
+                    together.push_back(&shared[i]);
+                }
+                driver.start_group(together);
+                driver.run(together);
+                for (std::size_t i = 0; i < fresh.size(); ++i) {
+                    same(own[i], shared[i], "a whole prompt of " + std::to_string(fresh[i].ids.size()) + " tokens, in one call with two others");
+                    if (shared[i].accepted * 2 < own[i].accepted) { throw std::runtime_error("a packed prompt did not reach the drafter"); }
+                }
+            }
             std::vector<Request> alone = brief, grouped = brief;
             std::vector<Request*> rows;
             for (std::size_t i = 0; i < brief.size(); ++i) {
@@ -498,7 +603,7 @@ int main(int argc, char** argv) {
             Request r = requests[i];
             driver.start(r, 0);
             Request* const row = &r;
-            for (int n = 0; n < 4; ++n) { driver.round({&row, 1}); }
+            while (r.out.size() * 3 < r.tokens) { driver.round({&row, 1}); } // a round adds up to 32 tokens
             driver.replay(r, 2);
             driver.run({&row, 1});
             same(plain[i], r, std::string(names[i]) + ", paused and recomputed");
@@ -539,6 +644,46 @@ int main(int argc, char** argv) {
             std::cout << "reused " << second.reused << " of " << second.ids.size() << " prompt tokens\n";
             if (second.reused <= least) { throw std::runtime_error("the cached prefix was not used"); }
             same(want, second, name + ", from the cached prefix");
+        }
+        { // Three questions over one cached beginning, from wherever its snapshot lies in a page: in one call as from the root, each alone.
+            std::vector<Request> own, shared;
+            for (const std::size_t tail : {std::size_t{5}, std::size_t{61}, std::size_t{130}}) {
+                Request r = under;
+                r.tokens  = 24;
+                for (std::size_t i = 0; i < tail; ++i) { r.ids.push_back(text[(5000 + 37 * tail + i) % text.size()]); }
+                own.push_back(r), shared.push_back(r);
+            }
+            std::vector<Request*> together;
+            for (std::size_t i = 0; i < own.size(); ++i) {
+                driver.start(own[i], 0);
+                Request* const row = &own[i];
+                driver.run({&row, 1});
+                together.push_back(&shared[i]);
+            }
+            driver.start_group(together, true);
+            driver.run(together);
+            for (std::size_t i = 0; i < own.size(); ++i) {
+                std::cout << "a question resumed at " << shared[i].reused << " of " << shared[i].ids.size() << " tokens\n";
+                if (shared[i].reused <= 1024) { throw std::runtime_error("a question did not resume from the cached beginning"); }
+                same(own[i], shared[i], "a question over a cached beginning, in one call with two others");
+            }
+        }
+        { // A fixed number of drafts: rounds of chains. Two targets do not fit: the first goes.
+            load.instance.reset();
+            EngineOptions fixed                   = options;
+            fixed.speculative                     = {};
+            fixed.speculative.backend             = SpeculativeBackend::DFlash2;
+            fixed.speculative.draft_model         = draft;
+            fixed.speculative.draft_tokens        = 7;
+            fixed.context_cache.enabled           = false;
+            const auto chains = construct_muse_glimmer(fixed, device);
+            Driver chained(*chains.instance->program, chains.instance->frontend);
+            std::vector<Request> now = requests;
+            std::vector<Request*> live;
+            for (std::size_t i = 0; i < now.size(); ++i) { chained.start(now[i], static_cast<std::uint32_t>(i)), live.push_back(&now[i]); }
+            chained.run(live);
+            for (std::size_t i = 0; i < now.size(); ++i) { same(plain[i], now[i], std::string(names[i]) + ", in rounds of seven drafts"); }
+            if (now[0].accepted == 0 || chains.instance->program->tree_rounds() != 0) { throw std::runtime_error("the rounds verified no chains"); }
         }
         std::cout << (failed ? "FAIL" : "OK") << " Muse Program\n";
         return failed ? 1 : 0;

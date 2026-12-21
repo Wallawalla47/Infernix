@@ -2,8 +2,10 @@
 
 // Muse Glimmer 1.5's target forward: 52 layers over the lane state of program/state.h, at every batch and width.
 //
-// A call is `batch` lanes of `width` consecutive positions, lane by lane. Every host decision reaches the kernels through
-// device words (CallWords), so a captured call runs at any positions, lanes and pages.
+// A call is `batch` lanes of `width` consecutive positions, lane by lane, or a node call: `batch` blocks of kNodeColumns
+// columns, each a node of its block's lane, which reads the lane's history and its own ancestors (target_attention_mma.h).
+// Every host decision reaches the kernels through device words (CallWords), so a captured call runs at any positions, lanes
+// and pages.
 //
 // Column invariance. The two W4A16 attention projections run on their column-invariant route, as fast as any other 16-bit one
 // at every width, and every other Op gives a column the same bits at any width. A lane's logits therefore depend on its own
@@ -16,6 +18,7 @@
 #include "core/layout.h"
 #include "core/tensor.h"
 #include "core/weight.h"
+#include "infernix/ops/rg16_linear.h"
 #include "models/ablate/parameters.h"
 #include "models/muse_glimmer/execution/lora.h"
 #include "models/muse_glimmer/program/state.h"
@@ -30,24 +33,37 @@
 
 namespace infernix::models::muse_glimmer {
 
-// Device I32 words of one call, laid out for `capacity` rows: the host writes [0, upload_words) in one copy.
+// Device I32 words of one call, laid out for `capacity` rows: the host writes [0, words) in one copy, of a decode call
+// [0, decode_words), of a node call [0, node_words).
 struct CallWords {
-    static constexpr std::uint32_t kLaneWords = 16; // the most rows a call has: several may continue one lane
+    static constexpr std::uint32_t kLaneWords = 64; // the most rows a call has: several may continue one lane
 
     int* base              = nullptr;
     std::uint32_t capacity = 0;
 
     [[nodiscard]] static constexpr std::size_t words(std::uint32_t rows) noexcept {
-        return 3 * kLaneWords + 4 * static_cast<std::size_t>(rows);
+        return 4 * kLaneWords + 4 * static_cast<std::size_t>(rows);
+    }
+    [[nodiscard]] static constexpr std::size_t decode_words(std::uint32_t rows) noexcept {
+        return (words(rows) + static_cast<std::size_t>(rows) * (sizeof(ops::HeadColumn) / sizeof(int)) + 3) / 4 * 4; // the ancestors lie at 16 bytes
+    }
+    [[nodiscard]] static constexpr std::size_t node_words(std::uint32_t rows) noexcept {
+        return decode_words(rows) + static_cast<std::size_t>(rows) * (kTargetNodeDepth / sizeof(int));
     }
     [[nodiscard]] int* firsts() const noexcept { return base; }              // [batch] the row's first position
     [[nodiscard]] int* lanes() const noexcept { return base + kLaneWords; }  // [batch] its state slot
     [[nodiscard]] int* maps() const noexcept { return base + 2 * kLaneWords; } // [batch] its row of the page tables
-    [[nodiscard]] int* positions() const noexcept { return base + 3 * kLaneWords; } // [rows]
+    [[nodiscard]] int* lasts() const noexcept { return base + 3 * kLaneWords; } // [batch] of a node call: its lane's last position
+    [[nodiscard]] int* positions() const noexcept { return base + 4 * kLaneWords; } // [rows]
     [[nodiscard]] int* page_rows() const noexcept { return positions() + capacity; }  // [rows] row of the global planes
     [[nodiscard]] int* ring_rows() const noexcept { return page_rows() + capacity; }  // [rows] row of the local planes
     [[nodiscard]] int* ids() const noexcept { return ring_rows() + capacity; }        // [rows] last: a draft round fills it
+    [[nodiscard]] ops::HeadColumn* head() const noexcept { return reinterpret_cast<ops::HeadColumn*>(ids() + capacity); } // [rows]
+    // [rows][kTargetNodeDepth] of a node call: the lane's columns of a node's ancestors by depth, its own last.
+    [[nodiscard]] std::uint8_t* ancestors() const noexcept { return reinterpret_cast<std::uint8_t*>(base + decode_words(capacity)); }
 };
+
+inline constexpr std::uint32_t kNodeColumns = 4; // of a node call's block
 
 // Layer outputs at some of a call's columns, for --dynamic-ablation's gate.
 struct TrunkProbe {
@@ -70,9 +86,11 @@ struct TrunkCall {
     Tensor logits;                     // FP32 [V, n], the call's last n rows; no data: none
     const int* logit_rows   = nullptr; // [n], device: those rows instead of the last
     bool whole              = false;   // an unsplit attention: the workspace is sized for the rounds' rows alone
-    // The batch's lanes are paths of one lane's tree, each reading its own rows after the lane's history: BF16 and FP16
-    // [256, rows, 2, kTargetLocalLayers], where the local layers' K and V stay (kernels::store_path moves a path's into the ring).
-    void* paths             = nullptr;
+    bool aligned            = false;   // every row's first position is a multiple of four
+    bool nodes              = false;   // a node call: width kNodeColumns, firsts() the lanes' frontiers
+    // Of a decode call with the logits of every column: each column's greedy winner, and only the logits words.head() asks for.
+    // Written from ops::kHeadWinnerMinColumns columns on.
+    ops::HeadWinner* winners = nullptr;
     void* taps              = nullptr; // BF16 [5 H, rows]: the outputs of layers 1, 13, 25, 37 and 49 (the drafter's)
     void* hidden            = nullptr; // BF16 [H, layers]: every layer's output at the call's first row
     void* columns           = nullptr; // BF16 [H, rows]: the last layer's output, what head() takes

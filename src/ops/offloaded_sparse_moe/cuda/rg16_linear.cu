@@ -10,8 +10,9 @@
 // and an exact int64 row sum. The narrow width is eight columns, or four where eight columns'
 // encoded blocks would not fit in shared memory (K 4304 and 4608). Wider calls run the exact wide
 // expert route's grouped integer tensor-core kernel (wide_expert_a16.cuh) on the matrix as one job,
-// its tile columns the call's columns (tiled_tail: the Muse head's last ones apart), in passes of at most kWideColumns columns that bound the
-// encoded activations' workspace: 128-row blocks by 64-column tiles, K in 128-element stages. The vision
+// its tile columns the call's columns, in passes of at most kWideColumns columns that bound the
+// encoded activations' workspace: 128-row blocks by 64-column tiles, K in 128-element stages. The Muse head takes tiles
+// of its own there (tile_kernel), in passes of at most 64 columns. The vision
 // matrices' 4304 rows (fc1) and 4304-element K (fc2) are not whole blocks and stages; the kernel runs
 // partial last ones (its limb rows are zero past K, so a short stage's stale units add exact zeros,
 // and the epilogue skips absent row groups). Both routes form the same exact S, so outputs depend
@@ -32,6 +33,8 @@
 #include "core/layout.h"
 #include "core/pdl.cuh"
 #include "ops/common/canonical_math.h"
+#include "ops/common/softcap.cuh"
+#include "ops/kernel/sampling_device.cuh"
 #include "ops/offloaded_sparse_moe/cuda/wide_expert_a16.cuh"
 
 #include <cuda_bf16.h>
@@ -421,61 +424,93 @@ __global__ void __launch_bounds__(kStreamThreads<D>, 1)
     pdl::trigger_dependents();
 }
 
-// The exact sums of up to 16 columns on integer tensor cores (a draft block's or a verification round's head calls), for
+// The exact sums of up to 64 columns on integer tensor cores (a draft block's or a verification round's head calls), for
 // a matrix whose 16-column calls the DRAM bounds: the wide route's 64-column tiles would issue four times the products.
-// One CTA per SM; each of kTileWarps consumer warps owns one 16-row group at a time and all 16 columns. A producer warp
-// stages 128 elements of the limb rows and of the warps' units with bulk copies, two stages deep, so the CTA holds up to
-// 2 x 25 x 1,152 bytes of the matrix in flight. The products are the wide route's two k32 MMAs a block (wide_expert_a16.cuh)
-// and the sums the same exact int64, so the outputs are every other route's bits.
-constexpr int kTileColumns16  = 16;
-constexpr int kTileWarps      = 25;
-constexpr int kTileThreads    = (kTileWarps + 1) * 32;
+// One CTA per SM, whose consumer warps each own one 16-row group at a time and up to 32 columns; from 33 columns on two warps
+// share a group. A producer warp stages 128 elements of the limb rows and of the groups' units with bulk copies, two stages
+// deep, so the CTA holds up to 2 x 25 x 1,152 bytes of the matrix in flight. The products are the wide route's two k32 MMAs a
+// block (wide_expert_a16.cuh) and the sums the same exact int64, so the outputs are every other route's bits.
+constexpr int kTileColumns    = 64; // of a pass
 constexpr int kTileStages     = 2;
 constexpr int kTileUnits      = wide::ScheduleA16::kUnitsPerKTile; // 8 units, 128 elements
 constexpr int kTileRunBytes   = kTileUnits * static_cast<int>(moe::kUnitBytes);
 constexpr int kTileRowStride  = wide::ScheduleA16::kRowStride;
 
+// A CTA of `Columns` columns: 16, 32 or 64. Its row groups: of the Muse head's 12,628 on 170 SMs, 25 make 2.97 rounds; 13 pairs of
+// warps make 5.71 with 72 registers a thread (15 pairs make 4.95 with 64, and spill between the products).
+template <int Columns>
+struct TileShape {
+    static_assert(Columns == 16 || Columns == 32 || Columns == 64);
+    static constexpr int kColumns     = Columns;
+    static constexpr int kSides       = Columns > 32 ? 2 : 1; // warps of a row group, each 32 columns
+    static constexpr int kMmas        = Columns > 16 ? 2 : 1; // a warp's 16-column products
+    static constexpr int kGroups      = Columns > 32 ? 13 : 25;
+    static constexpr int kConsumers   = kGroups * kSides;
+    static constexpr int kThreads     = (kConsumers + 1) * 32;
+};
+
+template <class Shape>
 struct TileStorage {
-    alignas(128) std::uint8_t limbs[kTileStages][kTileColumns16 * kTileRowStride];
-    alignas(128) std::uint8_t units[kTileStages][kTileWarps * kTileRunBytes];
+    alignas(128) std::uint8_t limbs[kTileStages][Shape::kColumns * kTileRowStride];
+    alignas(128) std::uint8_t units[kTileStages][Shape::kGroups * kTileRunBytes];
     std::int32_t scaled[256]; // e4m3_scaled of every scale byte
     alignas(8) std::uint64_t full[kTileStages];
     alignas(8) std::uint64_t empty[kTileStages];
 };
-static_assert(sizeof(TileStorage) <= kNarrowBytes);
+template <class Shape>
+struct HeadStorage : TileStorage<Shape> {
+    unsigned long long best[Shape::kGroups][Shape::kColumns]; // sampling_sort_key of each row group slot's largest logits
+    HeadColumn columns[Shape::kColumns];
+};
+static_assert(sizeof(HeadStorage<TileShape<16>>) <= kNarrowBytes && sizeof(HeadStorage<TileShape<32>>) <= kNarrowBytes &&
+              sizeof(HeadStorage<TileShape<64>>) <= kNarrowBytes);
 
 // The matrices that take it, from kTileMinColumns columns.
 template <class D>
 constexpr bool kTiled = std::is_same_v<D, MuseHead>;
-constexpr int kTileMinColumns = 3;
+constexpr int kTileMinColumns = kHeadWinnerMinColumns;
 
-template <class D, bool F32>
-__global__ void __launch_bounds__(kTileThreads, 1)
+// What rg16_head adds to a tile's epilogue.
+struct HeadArgs {
+    HeadCap cap;
+    const HeadColumn* columns;  // [n]
+    unsigned long long* best;   // [CTAs][n]
+};
+
+// F32: FP32 outputs. Capped: rg16_head's, FP32 after the softcap.
+template <class D, class Shape, bool F32, bool Capped>
+__global__ void __launch_bounds__(Shape::kThreads, 1)
     tile_kernel(const std::uint8_t* __restrict__ limbs, const std::int32_t* __restrict__ x_emax,
-                const std::uint8_t* __restrict__ matrix, float multiplier, int n, void* __restrict__ out) {
+                const std::uint8_t* __restrict__ matrix, float multiplier, int n, void* __restrict__ out, HeadArgs head) {
     static_assert(D::kBlocks % kTileUnits == 0, "whole stages only");
+    static_assert(F32 || !Capped);
+    using Storage = std::conditional_t<Capped, HeadStorage<Shape>, TileStorage<Shape>>;
     extern __shared__ __align__(128) unsigned char smem_raw[];
-    auto& shared = *reinterpret_cast<TileStorage*>(smem_raw);
+    auto& shared = *reinterpret_cast<Storage*>(smem_raw);
     if (threadIdx.x == 0) {
 #pragma unroll
         for (int stage = 0; stage < kTileStages; ++stage) {
             cta_mbarrier_init(&shared.full[stage], 1);
-            cta_mbarrier_init(&shared.empty[stage], kTileWarps);
+            cta_mbarrier_init(&shared.empty[stage], Shape::kConsumers);
         }
         cta_mbarrier_fence_init();
     }
     if (threadIdx.x < 256) { shared.scaled[threadIdx.x] = canon::e4m3_scaled(threadIdx.x); }
+    if constexpr (Capped) {
+        const int at = static_cast<int>(threadIdx.x);
+        if (at < n) { shared.columns[at] = head.columns[at]; }
+        for (int i = at; i < Shape::kGroups * Shape::kColumns; i += Shape::kThreads) { shared.best[0][i] = 0ULL; }
+    }
     __syncthreads();
 
     const int lane = static_cast<int>(threadIdx.x) & 31, warp = static_cast<int>(threadIdx.x) >> 5;
-    const int stride = static_cast<int>(gridDim.x) * kTileWarps;
+    const int stride = static_cast<int>(gridDim.x) * Shape::kGroups;
     int it = 0;
-    if (warp == kTileWarps) { // the producer
+    if (warp == Shape::kConsumers) { // the producer
 #pragma unroll 1
-        for (int first = static_cast<int>(blockIdx.x) * kTileWarps; first < D::kGroups; first += stride) {
-            const int groups = min(kTileWarps, D::kGroups - first);
+        for (int first = static_cast<int>(blockIdx.x) * Shape::kGroups; first < D::kGroups; first += stride) {
+            const int groups = min(Shape::kGroups, D::kGroups - first);
             const std::uint8_t* units = matrix + static_cast<std::size_t>(first + lane) * D::kBlocks * moe::kUnitBytes;
-            const std::uint8_t* row   = limbs + static_cast<std::size_t>(lane) * D::kRowBytes;
 #pragma unroll 1
             for (int k = 0; k < D::kStages; ++k, ++it) {
                 const int stage = it % kTileStages;
@@ -490,114 +525,193 @@ __global__ void __launch_bounds__(kTileThreads, 1)
                     wide::bulk_load(shared.units[stage] + lane * kTileRunBytes, units + k * kTileRunBytes, kTileRunBytes,
                                     &shared.full[stage]);
                 }
-                if (lane < n) {
-                    wide::bulk_load(shared.limbs[stage] + lane * kTileRowStride, row + k * wide::ScheduleA16::kStageRowBytes,
+#pragma unroll
+                for (int column = lane; column < Shape::kColumns; column += 32) {
+                    if (column >= n) { continue; }
+                    wide::bulk_load(shared.limbs[stage] + column * kTileRowStride,
+                                    limbs + static_cast<std::size_t>(column) * D::kRowBytes + k * wide::ScheduleA16::kStageRowBytes,
                                     wide::ScheduleA16::kStageRowBytes, &shared.full[stage]);
                 }
             }
         }
-        return;
+    } else {
+        // Lane (g, t) holds columns g and g + 8 of each product against rows 2t, 2t + 1 (and + 8) of the warp's row group.
+        const int slot = warp / Shape::kSides, side = 32 * (warp % Shape::kSides);
+        const int g = lane >> 2, t = lane & 3, a_row = lane & 15;
+#pragma unroll 1
+        for (int first = static_cast<int>(blockIdx.x) * Shape::kGroups; first < D::kGroups; first += stride) {
+            long long s[Shape::kMmas][2][4] = {};
+#pragma unroll 1
+            for (int k = 0; k < D::kStages; ++k, ++it) {
+                const int stage = it % kTileStages;
+                cta_mbarrier_wait(&shared.full[stage], (static_cast<unsigned>(it) / kTileStages) & 1U);
+#pragma unroll
+                for (int u = 0; u < kTileUnits; ++u) {
+                    const std::uint8_t* unit = shared.units[stage] + slot * kTileRunBytes + u * static_cast<int>(moe::kUnitBytes);
+                    const std::uint32_t word = *reinterpret_cast<const std::uint32_t*>(unit + 32 * t + 4 * g);
+                    const unsigned c[2]      = {canon::e2m1_x2_quad(word & 0x0F0F0F0FU), canon::e2m1_x2_quad((word >> 4) & 0x0F0F0F0FU)};
+                    const unsigned scales[2] = {*reinterpret_cast<const std::uint16_t*>(unit + 128 + 2 * t),
+                                                *reinterpret_cast<const std::uint16_t*>(unit + 136 + 2 * t)};
+#pragma unroll
+                    for (int m = 0; m < Shape::kMmas; ++m) {
+                        const std::uint8_t* row = shared.limbs[stage] + (side + 16 * m + a_row) * kTileRowStride +
+                                                  (u / 4) * wide::kA16LimbTileBytes + (u % 4) * 16;
+                        unsigned high[4], low[4], small[2];
+                        ldmatrix_x2(high[0], high[1], smem_addr(row));
+                        ldmatrix_x2(low[0], low[1], smem_addr(row + wide::kA16KTile));
+                        ldmatrix_x2(small[0], small[1], smem_addr(row + 2 * wide::kA16KTile));
+#pragma unroll
+                        for (int i = 0; i < 2; ++i) {
+                            high[2 + i] = small[i] & 0x07070707U;
+                            low[2 + i]  = (small[i] >> 4) & 0x07070707U;
+                        }
+                        int p[2][4];
+#pragma unroll
+                        for (int r = 0; r < 2; ++r) {
+                            mma_s8s8_k32_zero(p[r][0], p[r][1], p[r][2], p[r][3], high[0], high[1], high[2], high[3],
+                                              (c[r] << 3) & 0xF8F8F8F8U, c[r]);
+                        }
+#pragma unroll
+                        for (int r = 0; r < 2; ++r) {
+#pragma unroll
+                            for (int v = 0; v < 4; ++v) { p[r][v] *= 2048; }
+                            mma_u8s8_k32(p[r][0], p[r][1], p[r][2], p[r][3], low[0], low[1], low[2], low[3],
+                                         (c[r] << 3) & 0xF8F8F8F8U, c[r]);
+                            const int w0 = shared.scaled[scales[r] & 0xFFU], w1 = shared.scaled[scales[r] >> 8];
+#pragma unroll
+                            for (int v = 0; v < 4; ++v) { wide::fold(s[m][r][v], p[r][v], v % 2 == 0 ? w0 : w1); }
+                        }
+                    }
+                }
+                fence_reads_before_async_refill();
+                __syncwarp();
+                if (lane == 0) { cta_mbarrier_arrive(&shared.empty[stage]); }
+            }
+            if (first + slot >= D::kGroups) { continue; } // an absent row group's stale units
+#pragma unroll
+            for (int part = 0; part < 2 * Shape::kMmas; ++part) {
+                const int column = side + g + 8 * part;
+                if (column >= n) { continue; } // a column's four lanes together
+                const std::size_t row = static_cast<std::size_t>(first + slot) * 16 + 2 * t;
+                const std::size_t at  = static_cast<std::size_t>(column) * D::kRows + row;
+                unsigned long long best = 0ULL;
+#pragma unroll
+                for (int r = 0; r < 2; ++r) {
+                    const long long s0 = s[part / 2][r][2 * (part % 2)], s1 = s[part / 2][r][2 * (part % 2) + 1];
+                    if constexpr (F32) {
+                        float2 y = make_float2(canon::a16_row_output_f32(s0, x_emax[column], multiplier),
+                                               canon::a16_row_output_f32(s1, x_emax[column], multiplier));
+                        if constexpr (Capped) {
+                            const HeadColumn& asked = shared.columns[column];
+                            y = make_float2(softcapped(y.x, head.cap.multiplier, head.cap.cap, head.cap.bf16),
+                                            softcapped(y.y, head.cap.multiplier, head.cap.cap, head.cap.bf16));
+                            const int token = static_cast<int>(row) + 8 * r;
+                            const auto key  = [&](float value, int id) {
+                                const bool out_of_play = id == asked.excluded[0] || id == asked.excluded[1] || id == asked.excluded[2] || id == asked.excluded[3];
+                                return out_of_play ? 0ULL : sampling_greedy_key(sampling_sort_key(value, id));
+                            };
+                            best = max(best, max(key(y.x, token), key(y.y, token + 1)));
+                            if (asked.stored == 0) { continue; }
+                        }
+                        *reinterpret_cast<float2*>(static_cast<float*>(out) + at + 8 * r) = y;
+                    } else {
+                        const std::uint32_t y0 = canon::a16_row_output(s0, x_emax[column], multiplier);
+                        const std::uint32_t y1 = canon::a16_row_output(s1, x_emax[column], multiplier);
+                        *reinterpret_cast<std::uint32_t*>(static_cast<std::uint16_t*>(out) + at + 8 * r) = y0 | (y1 << 16);
+                    }
+                }
+                if constexpr (Capped) {
+                    const unsigned quad = 0xFU << (4 * g); // the lanes of this column
+                    best = max(best, __shfl_xor_sync(quad, best, 1));
+                    best = max(best, __shfl_xor_sync(quad, best, 2));
+                    if (t == 0) { shared.best[slot][column] = max(shared.best[slot][column], best); }
+                }
+            }
+        }
     }
+    if constexpr (Capped) {
+        __syncthreads();
+        const int column = static_cast<int>(threadIdx.x);
+        if (column < n) {
+            unsigned long long best = 0ULL;
+#pragma unroll
+            for (int slot = 0; slot < Shape::kGroups; ++slot) { best = max(best, shared.best[slot][column]); }
+            head.best[static_cast<std::size_t>(blockIdx.x) * n + column] = best;
+        }
+    }
+}
 
-    // Lane (g, t) holds columns g and g + 8 against rows 2t, 2t + 1 (and + 8) of the warp's row group.
-    const int g = lane >> 2, t = lane & 3, a_row = lane & 15;
-#pragma unroll 1
-    for (int first = static_cast<int>(blockIdx.x) * kTileWarps; first < D::kGroups; first += stride) {
-        long long s[2][4] = {};
-#pragma unroll 1
-        for (int k = 0; k < D::kStages; ++k, ++it) {
-            const int stage = it % kTileStages;
-            cta_mbarrier_wait(&shared.full[stage], (static_cast<unsigned>(it) / kTileStages) & 1U);
-#pragma unroll
-            for (int u = 0; u < kTileUnits; ++u) {
-                const std::uint8_t* row =
-                    shared.limbs[stage] + a_row * kTileRowStride + (u / 4) * wide::kA16LimbTileBytes + (u % 4) * 16;
-                unsigned high[4], low[4], small[2];
-                ldmatrix_x2(high[0], high[1], smem_addr(row));
-                ldmatrix_x2(low[0], low[1], smem_addr(row + wide::kA16KTile));
-                ldmatrix_x2(small[0], small[1], smem_addr(row + 2 * wide::kA16KTile));
-#pragma unroll
-                for (int i = 0; i < 2; ++i) {
-                    high[2 + i] = small[i] & 0x07070707U;
-                    low[2 + i]  = (small[i] >> 4) & 0x07070707U;
-                }
-                const std::uint8_t* unit = shared.units[stage] + warp * kTileRunBytes + u * static_cast<int>(moe::kUnitBytes);
-                const std::uint32_t word = *reinterpret_cast<const std::uint32_t*>(unit + 32 * t + 4 * g);
-                const unsigned c[2]      = {canon::e2m1_x2_quad(word & 0x0F0F0F0FU), canon::e2m1_x2_quad((word >> 4) & 0x0F0F0F0FU)};
-                const unsigned scales[2] = {*reinterpret_cast<const std::uint16_t*>(unit + 128 + 2 * t),
-                                            *reinterpret_cast<const std::uint16_t*>(unit + 136 + 2 * t)};
-                int p[2][4];
-#pragma unroll
-                for (int r = 0; r < 2; ++r) {
-                    mma_s8s8_k32_zero(p[r][0], p[r][1], p[r][2], p[r][3], high[0], high[1], high[2], high[3],
-                                      (c[r] << 3) & 0xF8F8F8F8U, c[r]);
-                }
-#pragma unroll
-                for (int r = 0; r < 2; ++r) {
-#pragma unroll
-                    for (int v = 0; v < 4; ++v) { p[r][v] *= 2048; }
-                    mma_u8s8_k32(p[r][0], p[r][1], p[r][2], p[r][3], low[0], low[1], low[2], low[3],
-                                       (c[r] << 3) & 0xF8F8F8F8U, c[r]);
-                    const int w0 = shared.scaled[scales[r] & 0xFFU], w1 = shared.scaled[scales[r] >> 8];
-#pragma unroll
-                    for (int v = 0; v < 4; ++v) { wide::fold(s[r][v], p[r][v], v % 2 == 0 ? w0 : w1); }
-                }
-            }
-            fence_reads_before_async_refill();
-            __syncwarp();
-            if (lane == 0) { cta_mbarrier_arrive(&shared.empty[stage]); }
-        }
-        if (first + warp >= D::kGroups) { continue; } // an absent row group's stale units
-#pragma unroll
-        for (int half = 0; half < 2; ++half) {
-            const int column = g + 8 * half;
-            if (column >= n) { continue; }
-            const std::size_t at = static_cast<std::size_t>(column) * D::kRows + static_cast<std::size_t>(first + warp) * 16 + 2 * t;
-#pragma unroll
-            for (int r = 0; r < 2; ++r) {
-                const long long s0 = s[r][2 * half], s1 = s[r][2 * half + 1];
-                if constexpr (F32) {
-                    *reinterpret_cast<float2*>(static_cast<float*>(out) + at + 8 * r) =
-                        make_float2(canon::a16_row_output_f32(s0, x_emax[column], multiplier),
-                                    canon::a16_row_output_f32(s1, x_emax[column], multiplier));
-                } else {
-                    const std::uint32_t y0 = canon::a16_row_output(s0, x_emax[column], multiplier);
-                    const std::uint32_t y1 = canon::a16_row_output(s1, x_emax[column], multiplier);
-                    *reinterpret_cast<std::uint32_t*>(static_cast<std::uint16_t*>(out) + at + 8 * r) = y0 | (y1 << 16);
-                }
-            }
-        }
-    }
+// Each column's winner over the CTAs' (HeadWinner), a CTA a column.
+constexpr int kWinnerThreads = 256;
+__global__ void __launch_bounds__(kWinnerThreads) winner_kernel(const unsigned long long* best, int ctas, int n, HeadWinner* winners) {
+    __shared__ unsigned long long warps[kWinnerThreads / 32];
+    const int column = static_cast<int>(blockIdx.x);
+    unsigned long long key = 0ULL;
+    for (int cta = static_cast<int>(threadIdx.x); cta < ctas; cta += kWinnerThreads) { key = max(key, best[static_cast<std::size_t>(cta) * n + column]); }
+    key = sampling_block_max_key(key, warps);
+    if (threadIdx.x == 0) { winners[column] = {key == 0ULL ? 0.F : sampling_key_float(key), key == 0ULL ? -1 : sampling_key_index(key)}; }
 }
 
 struct TilePlan {
-    std::uint8_t* limbs;  // [columns][D::kRowBytes]
-    std::int32_t* x_emax; // [columns]
+    std::uint8_t* limbs;      // [columns][D::kRowBytes]
+    std::int32_t* x_emax;     // [columns]
+    unsigned long long* best; // of rg16_head: [CTAs][columns]
 };
 
+constexpr int kMostTileCtas = 256;
+
 template <class D, class Arena>
-TilePlan carve_tile(Arena& arena, std::int32_t columns) {
+TilePlan carve_tile(Arena& arena, std::int32_t columns, bool capped) {
     const auto rounded = [](std::size_t bytes) { return (bytes + 255) / 256 * 256; };
-    return {static_cast<std::uint8_t*>(arena.alloc_bytes(rounded(static_cast<std::size_t>(columns) * D::kRowBytes), 256).data),
-            static_cast<std::int32_t*>(arena.alloc_bytes(rounded(sizeof(std::int32_t) * columns), 256).data)};
+    const int n = std::min(columns, kTileColumns);
+    return {static_cast<std::uint8_t*>(arena.alloc_bytes(rounded(static_cast<std::size_t>(n) * D::kRowBytes), 256).data),
+            static_cast<std::int32_t*>(arena.alloc_bytes(rounded(sizeof(std::int32_t) * n), 256).data),
+            capped ? static_cast<unsigned long long*>(arena.alloc_bytes(rounded(sizeof(unsigned long long) * kMostTileCtas * n), 256).data) : nullptr};
 }
 
-template <class D, bool F32>
-void launch_tile(const TilePlan& plan, const Tensor& x, const Weight& weight, int n, void* out, cudaStream_t stream) {
-    constexpr int bytes = static_cast<int>(sizeof(TileStorage));
+template <class D, class Shape, bool F32, bool Capped>
+void launch_tile(const TilePlan& plan, const std::uint16_t* x, const Weight& weight, int n, void* out, HeadArgs head, HeadWinner* winners,
+                 cudaStream_t stream) {
+    constexpr int bytes = static_cast<int>(sizeof(std::conditional_t<Capped, HeadStorage<Shape>, TileStorage<Shape>>));
     static const int ctas = [] {
-        CUDA_CHECK(cudaFuncSetAttribute(tile_kernel<D, F32>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
+        CUDA_CHECK(cudaFuncSetAttribute(tile_kernel<D, Shape, F32, Capped>, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
         int device = 0, sms = 0;
         CUDA_CHECK(cudaGetDevice(&device));
         CUDA_CHECK(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, device));
-        return std::min((D::kGroups + kTileWarps - 1) / kTileWarps, sms);
+        return std::min({(D::kGroups + Shape::kGroups - 1) / Shape::kGroups, sms, kMostTileCtas});
     }();
-    limbs_kernel<D><<<n, round_up32(D::kPadBlocks), 0, stream>>>(static_cast<const std::uint16_t*>(x.data), plan.limbs, plan.x_emax);
+    limbs_kernel<D><<<n, round_up32(D::kPadBlocks), 0, stream>>>(x, plan.limbs, plan.x_emax);
     check_launch("limbs");
-    tile_kernel<D, F32><<<ctas, kTileThreads, bytes, stream>>>(plan.limbs, plan.x_emax,
-                                                              static_cast<const std::uint8_t*>(weight.qdata),
-                                                              weight.weight_multiplier, n, out);
+    tile_kernel<D, Shape, F32, Capped><<<ctas, Shape::kThreads, bytes, stream>>>(plan.limbs, plan.x_emax,
+                                                                                 static_cast<const std::uint8_t*>(weight.qdata),
+                                                                                 weight.weight_multiplier, n, out, head);
     check_launch("tile");
+    if constexpr (Capped) {
+        winner_kernel<<<n, kWinnerThreads, 0, stream>>>(plan.best, ctas, n, winners);
+        check_launch("winner");
+    }
+}
+
+// Passes of at most 64 columns, the last one's tile the narrowest that holds it. `cap`: rg16_head's epilogue, or none.
+template <class D, bool F32, bool Capped>
+void tile_passes(const Tensor& x, const Weight& weight, void* out, const HeadCap& cap, const HeadColumn* asked, HeadWinner* winners,
+                 WorkspaceArena& workspace, cudaStream_t stream) {
+    const int columns   = x.ne[1];
+    const TilePlan plan = carve_tile<D>(workspace, columns, Capped);
+    for (int first = 0; first < columns; first += kTileColumns) {
+        const int n        = std::min(kTileColumns, columns - first);
+        const auto* source = static_cast<const std::uint16_t*>(x.data) + static_cast<std::size_t>(first) * D::kK;
+        void* target       = static_cast<std::byte*>(out) + static_cast<std::size_t>(first) * D::kRows * (F32 ? 4 : 2);
+        const HeadArgs head{cap, asked != nullptr ? asked + first : nullptr, plan.best};
+        HeadWinner* const to = winners != nullptr ? winners + first : nullptr;
+        if (n <= 16) {
+            launch_tile<D, TileShape<16>, F32, Capped>(plan, source, weight, n, target, head, to, stream);
+        } else if (n <= 32) {
+            launch_tile<D, TileShape<32>, F32, Capped>(plan, source, weight, n, target, head, to, stream);
+        } else {
+            launch_tile<D, TileShape<64>, F32, Capped>(plan, source, weight, n, target, head, to, stream);
+        }
+    }
 }
 
 // The wide route's matrix: the projection as one job's gate/up-like matrix, its rows by token.
@@ -821,34 +935,41 @@ void wide_pass(const WidePlan& plan, const Weight& weight, const std::uint16_t* 
     wide::launch_a16<DenseMatrix<D>>(call, 0, DenseEpilogue<D, F32>{plan.x_emax, out, weight.weight_multiplier}, stream);
 }
 
-// A pass over 64 columns costs the Muse head 1.56 ms however few of them it has, one over 16 of the tile route 0.57 ms (RTX 5090,
-// 20 December 2026): the columns past the last whole 64 take the tile route in up to this many passes.
-constexpr int kTilePasses = 2;
 template <class D>
-constexpr int tiled_tail(int columns) {
-    const int tail = columns % wide::kTileColumns;
-    return kTiled<D> && columns > kTileColumns16 && tail <= kTilePasses * kTileColumns16 ? tail : 0;
+void wide_passes(const Tensor& x, const Weight& weight, Tensor& out, WorkspaceArena& workspace, cudaStream_t stream) {
+    // Passes of at most kWideColumns columns, equal in whole tiles (4,097 columns: 2,112 and 1,985,
+    // not 4,096 and a one-column pass), share one plan and limb buffer, reused in stream order.
+    const int columns   = x.ne[1];
+    const int passes    = (columns + kWideColumns - 1) / kWideColumns;
+    const int per_pass  = (columns + passes - 1) / passes;
+    const int width     = std::min(columns, (per_pass + wide::kTileColumns - 1) / wide::kTileColumns * wide::kTileColumns);
+    const WidePlan plan = carve_wide<D>(workspace, std::min(columns, kWideColumns));
+    const auto* source  = static_cast<const std::uint16_t*>(x.data);
+    auto* target        = static_cast<std::byte*>(out.data);
+    const bool f32      = out.dtype == DType::FP32;
+    const std::size_t element_bytes = f32 ? sizeof(float) : sizeof(std::uint16_t);
+    for (int first = 0; first < columns; first += width) {
+        const int n          = std::min(width, columns - first);
+        const auto* x_pass   = source + static_cast<std::size_t>(first) * D::kK;
+        void* out_pass       = target + static_cast<std::size_t>(first) * D::kRows * element_bytes;
+        if (f32) {
+            wide_pass<D, true>(plan, weight, x_pass, n, out_pass, stream);
+        } else {
+            wide_pass<D, false>(plan, weight, x_pass, n, out_pass, stream);
+        }
+    }
 }
 
 template <class D>
 void run(const Tensor& x, const Weight& weight, Tensor& out, WorkspaceArena& workspace, cudaStream_t stream) {
     require_operands<D>(x, weight, out);
     const int columns = x.ne[1];
-    if (const int tail = tiled_tail<D>(columns); tail != 0) {
-        for (int first = 0, n = 0; first < columns; first += n) {
-            n = first < columns - tail ? columns - tail : std::min(kTileColumns16, columns - first);
-            Tensor part = out.slice(1, first, n);
-            run<D>(x.slice(1, first, n), weight, part, workspace, stream);
-        }
-        return;
-    }
     const bool f32    = out.dtype == DType::FP32;
     auto scope        = workspace.scope();
     if constexpr (kTiled<D>) {
-        if (columns >= kTileMinColumns && columns <= kTileColumns16) {
-            const TilePlan plan = carve_tile<D>(workspace, columns);
-            f32 ? launch_tile<D, true>(plan, x, weight, columns, out.data, stream)
-                : launch_tile<D, false>(plan, x, weight, columns, out.data, stream);
+        if (columns >= kTileMinColumns) {
+            f32 ? tile_passes<D, true, false>(x, weight, out.data, {}, nullptr, nullptr, workspace, stream)
+                : tile_passes<D, false, false>(x, weight, out.data, {}, nullptr, nullptr, workspace, stream);
             return;
         }
     }
@@ -868,25 +989,7 @@ void run(const Tensor& x, const Weight& weight, Tensor& out, WorkspaceArena& wor
         }
         return;
     }
-    // Passes of at most kWideColumns columns, equal in whole tiles (4,097 columns: 2,112 and 1,985,
-    // not 4,096 and a one-column pass), share one plan and limb buffer, reused in stream order.
-    const int passes    = (columns + kWideColumns - 1) / kWideColumns;
-    const int per_pass  = (columns + passes - 1) / passes;
-    const int width     = std::min(columns, (per_pass + wide::kTileColumns - 1) / wide::kTileColumns * wide::kTileColumns);
-    const WidePlan plan = carve_wide<D>(workspace, std::min(columns, kWideColumns));
-    const auto* source  = static_cast<const std::uint16_t*>(x.data);
-    auto* target        = static_cast<std::byte*>(out.data);
-    const std::size_t element_bytes = f32 ? sizeof(float) : sizeof(std::uint16_t);
-    for (int first = 0; first < columns; first += width) {
-        const int n          = std::min(width, columns - first);
-        const auto* x_pass   = source + static_cast<std::size_t>(first) * D::kK;
-        void* out_pass       = target + static_cast<std::size_t>(first) * D::kRows * element_bytes;
-        if (f32) {
-            wide_pass<D, true>(plan, weight, x_pass, n, out_pass, stream);
-        } else {
-            wide_pass<D, false>(plan, weight, x_pass, n, out_pass, stream);
-        }
-    }
+    if constexpr (!kTiled<D>) { wide_passes<D>(x, weight, out, workspace, stream); }
 }
 
 } // namespace
@@ -894,14 +997,9 @@ void run(const Tensor& x, const Weight& weight, Tensor& out, WorkspaceArena& wor
 std::size_t rg16_linear_workspace_bytes(std::int32_t rows, std::int32_t input_rows, std::int32_t columns) {
     require(columns > 0, "empty call");
     return with_dense(rows, input_rows, [&]<class D>() -> std::size_t {
-        if (const int tail = tiled_tail<D>(columns); tail != 0) {
-            const auto part = [&](int n) { return rg16_linear_workspace_bytes(rows, input_rows, n); };
-            return std::max({part(std::min(tail, kTileColumns16)), part(tail > kTileColumns16 ? tail - kTileColumns16 : tail),
-                             columns > tail ? part(columns - tail) : 0});
-        }
         WorkspaceLayoutBuilder layout;
-        if (kTiled<D> && columns >= kTileMinColumns && columns <= kTileColumns16) {
-            (void)carve_tile<D>(layout, columns);
+        if (kTiled<D> && columns >= kTileMinColumns) {
+            (void)carve_tile<D>(layout, columns, true);
         } else if (columns <= D::kNarrow) {
             (void)carve_narrow<D>(layout, columns);
         } else {
@@ -913,6 +1011,16 @@ std::size_t rg16_linear_workspace_bytes(std::int32_t rows, std::int32_t input_ro
 
 void rg16_linear(const Tensor& x, const Weight& weight, Tensor& out, WorkspaceArena& workspace, cudaStream_t stream) {
     with_dense(weight.n, weight.k, [&]<class D>() { run<D>(x, weight, out, workspace, stream); });
+}
+
+void rg16_head(const Tensor& x, const Weight& weight, const HeadCap& cap, const HeadColumn* columns, Tensor& logits, HeadWinner* winners,
+               WorkspaceArena& workspace, cudaStream_t stream) {
+    require_operands<MuseHead>(x, weight, logits);
+    require(logits.dtype == DType::FP32 && x.ne[1] >= kHeadWinnerMinColumns && columns != nullptr && winners != nullptr && std::isfinite(cap.multiplier) &&
+                cap.cap > 0.F && std::isfinite(cap.cap),
+            "the head needs FP32 logits, three columns, their requests, a finite multiplier and a positive cap");
+    auto scope = workspace.scope();
+    tile_passes<MuseHead, true, true>(x, weight, logits.data, cap, columns, winners, workspace, stream);
 }
 
 } // namespace infernix::ops

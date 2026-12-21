@@ -29,7 +29,7 @@ namespace infernix::ops {
  * with m the matrix's FP32 multiplier (Weight::weight_multiplier). The sum is an exact integer, so
  * every column's outputs are the same bits whatever T, the route (a dp4a GEMV through eight columns,
  * four at K 4304 and 4608, two at 6656; integer tensor-core limb MMAs beyond, in passes of at most 4,096
- * columns) and the other columns: the projection is column-invariant on every policy. A column
+ * columns, 64 at 6656) and the other columns: the projection is column-invariant on every policy. A column
  * holding Inf or NaN gives NaN outputs.
  *
  * x: contiguous, 16-byte aligned BF16 [K, T], T >= 1. weight: QType::NVFP4_MUL, QuantLayout::Rg16
@@ -42,5 +42,33 @@ namespace infernix::ops {
 
 void rg16_linear(const Tensor& x, const Weight& weight, Tensor& out, WorkspaceArena& workspace,
                  cudaStream_t stream);
+
+/**
+ * Muse Glimmer 1.5's soft-capped logits of a decode call and their greedy winners, in one pass over the head's weights.
+ *
+ *   logits[n, t] = cap tanh(multiplier y / cap), y = rg16_linear's FP32 output [n, t], rounded to BF16 first with `bf16`,
+ *
+ * in FP32 as softcapped (ops/common/softcap.cuh) computes it. Column t writes its logits when columns[t].stored is not zero.
+ * winners[t] is always written: the largest logit but for columns[t]'s excluded tokens and NaN ones, the lowest id among equals
+ * (sample()'s greedy choice from those logits with these tokens masked out), and its id, or -1 where there is none.
+ *
+ * x: [6656, T], T >= kHeadWinnerMinColumns; columns and winners: device [T]. The workspace is rg16_linear's.
+ */
+struct HeadCap {
+    float multiplier = 1.0F, cap = 1.0F;
+    bool bf16 = false;
+};
+struct HeadColumn {
+    std::int32_t stored      = 1;
+    std::int32_t excluded[4] = {-1, -1, -1, -1}; // token ids, -1: none
+};
+struct HeadWinner {
+    float score        = 0.0F;
+    std::int32_t token = -1;
+};
+inline constexpr std::int32_t kHeadWinnerMinColumns = 3;
+
+void rg16_head(const Tensor& x, const Weight& weight, const HeadCap& cap, const HeadColumn* columns, Tensor& logits, HeadWinner* winners,
+               WorkspaceArena& workspace, cudaStream_t stream);
 
 } // namespace infernix::ops

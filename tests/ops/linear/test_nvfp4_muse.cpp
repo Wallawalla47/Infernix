@@ -9,9 +9,11 @@
 //   - each MLP column's bits are the same at every width, and the attention problems' under A16ColumnInvariant;
 //   - the attention problems under AllowA4Residual (two 4-bit terms of column-scaled activations), against the FP64 product
 //     of the terms this file encodes itself, at the criterion above, which the first term alone and the unquantized
-//     activations must both miss; with every column's bits the same at every width and in any company;
+//     activations must both miss; with every column's bits the same at every width and in any company; the drafter's MLP
+//     problems the same way;
 //   - the calibrated MLP problems refuse a policy that does not admit 4-bit activations, and the DFlash2 drafter's
 //     uncalibrated matrices of those shapes, with its feature projection [6656,33280], run 16-bit ones.
+#include "ops/linear/column_terms_oracle.h"
 #include "ops/linear/linear_test_common.h"
 #include "ops/op_family.h"
 #include "ops/op_tester.h"
@@ -44,36 +46,6 @@ using namespace infernix::test::linear;
 
 constexpr ReductionCriterion kRepresented{1.0 / 256.0, 1.0 / 256.0, 2.0 / 256.0};
 
-// Nearest code of an ascending table, ties to the even code; past the last entry saturates.
-template <std::size_t N>
-int nearest_even(double value, const std::array<double, N>& table) {
-    int best = 0;
-    for (int code = 1; code < static_cast<int>(N); ++code) {
-        const double step = std::abs(table[code] - value), kept = std::abs(table[best] - value);
-        if (step < kept || (step == kept && code % 2 == 0)) { best = code; }
-    }
-    return best;
-}
-
-// The activation ModelOpt's static quantizer represents for one 16-value group.
-void represented_group(const float* x, double s, float* out) {
-    static const std::array<double, 8> kCodes{0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0};
-    static const std::array<double, 127> kScales = [] {
-        std::array<double, 127> t{};
-        for (int c = 0; c < 127; ++c) {
-            t[c] = c < 8 ? std::ldexp(c, -9) : std::ldexp(8.0 + c % 8, c / 8 - 10);
-        }
-        return t;
-    }();
-    double amax = 0.0;
-    for (int j = 0; j < 16; ++j) { amax = std::max(amax, std::abs(static_cast<double>(x[j]))); }
-    const double scale = kScales[nearest_even(amax / (6.0 * s), kScales)] * s;
-    for (int j = 0; j < 16; ++j) {
-        const double v = scale == 0.0 ? 0.0 : kCodes[nearest_even(std::abs(x[j]) / scale, kCodes)] * scale;
-        out[j]         = static_cast<float>(std::copysign(v, x[j]));
-    }
-}
-
 // Normal values whose groups span twelve binades, so group scales, and saturated and flushed groups, all occur.
 std::vector<std::uint16_t> activations(std::int32_t k, std::int32_t columns, std::uint32_t seed) {
     std::mt19937 rng(seed);
@@ -92,8 +64,8 @@ struct Problem {
     DeviceBuffer payload;
     Weight weight;
 
-    Problem(std::int32_t n, std::int32_t k, std::uint32_t seed)
-        : host(make_nvfp4_mul_weight(n, k, seed)), payload(host.payload.size()) {
+    Problem(std::int32_t n, std::int32_t k, std::uint32_t seed, WeightGenerator make = make_nvfp4_mul_weight)
+        : host(make(n, k, seed)), payload(host.payload.size()) {
         payload.copy_from_host(host.payload.data(), payload.bytes);
         weight = host.device_weight(payload.p);
     }
@@ -156,7 +128,7 @@ int run_static_a4(std::int32_t n, std::int32_t k, std::uint32_t seed) {
     const std::string label = "muse static W4A4 [" + std::to_string(n) + "," + std::to_string(k) + "]";
 
     int failures = 0;
-    for (const auto policy : {ops::LinearPolicy::A16Only, ops::LinearPolicy::A16ColumnInvariant}) {
+    for (const auto policy : {ops::LinearPolicy::A16Only, ops::LinearPolicy::A16ColumnInvariant, ops::LinearPolicy::AllowA4Residual}) {
         const Tensor x(input.p, DType::BF16, {k, 1});
         Tensor y(output.p, DType::BF16, {n, 1});
         arena.reset();
@@ -226,10 +198,11 @@ int run_attention(std::int32_t n, std::int32_t k, std::uint32_t seed) {
                                    widest);
 }
 
-int run_terms(std::int32_t n, std::int32_t k, std::uint32_t seed) {
-    constexpr int kWidest = 1040;
-    const auto policy     = ops::LinearPolicy::AllowA4Residual;
-    Problem p(n, k, seed);
+int run_terms(std::int32_t n, std::int32_t k, std::uint32_t seed, WeightGenerator make = make_nvfp4_mul_weight,
+              const std::vector<int>& widths = {1, 2, 5, 8, 9, 15, 16, 17, 24, 32, 33, 48, 64, 65, 96, 128, 129, 192, 193, 256, 257, 512, 1023, 1024, 1025}) {
+    const int kWidest = widths.back() + 15;
+    const auto policy = ops::LinearPolicy::AllowA4Residual;
+    Problem p(n, k, seed, make);
     auto bits = activations(k, kWidest, seed + 1);
     // Columns of very different sizes: their scale is their own. One is zero, one holds a lone large value.
     for (int c = 0; c < kWidest; ++c) {
@@ -243,7 +216,7 @@ int run_terms(std::int32_t n, std::int32_t k, std::uint32_t seed) {
     DeviceBuffer input(bits.size() * sizeof(bits[0])), output(static_cast<std::size_t>(n) * kWidest * 2);
     input.copy_from_host(bits.data(), input.bytes);
     DeviceArena arena(ops::linear_workspace_capacity_bytes(QType::NVFP4, n, k, policy, 1, kWidest));
-    const std::string label = "muse attention A4 terms [" + std::to_string(n) + "," + std::to_string(k) + "]";
+    const std::string label = "muse A4 terms [" + std::to_string(n) + "," + std::to_string(k) + "]";
     const auto widest = run(p.weight, input, output, arena, policy, 0, kWidest);
     const auto rows   = sampled_rows(n);
     const auto weight = quantized_weight::materialize_rows_fp32(p.host, rows);
@@ -256,20 +229,11 @@ int run_terms(std::int32_t n, std::int32_t k, std::uint32_t seed) {
             if ((kind == 0 ? c % 7 != 3 && c % 7 != 5 : c % 7 == kind) && c != 22) { columns.push_back(c); }
         }
         const auto count = static_cast<int>(columns.size());
-        std::vector<float> plain(static_cast<std::size_t>(k) * count), first(plain.size()), left(plain.size()), second(plain.size());
+        std::vector<float> plain(static_cast<std::size_t>(k) * count), first(plain.size()), second(plain.size());
         for (int c = 0; c < count; ++c) {
-            float top = 0;
-            for (int i = 0; i < k; ++i) {
-                plain[static_cast<std::size_t>(c) * k + i] = bf16_to_f32(bits[static_cast<std::size_t>(columns[c]) * k + i]);
-                top = std::max(top, std::abs(plain[static_cast<std::size_t>(c) * k + i]));
-            }
-            const double scale = top == 0 ? 1.0 : std::ldexp(1.0, std::ilogb(top) - 10);
-            for (int g = 0; g < k; g += 16) {
-                const auto at = static_cast<std::size_t>(c) * k + g;
-                represented_group(&plain[at], scale, &first[at]);
-                for (int j = 0; j < 16; ++j) { left[at + j] = plain[at + j] - first[at + j]; }
-                represented_group(&left[at], scale, &second[at]);
-            }
+            const auto at = static_cast<std::size_t>(c) * k;
+            for (int i = 0; i < k; ++i) { plain[at + i] = bf16_to_f32(bits[static_cast<std::size_t>(columns[c]) * k + i]); }
+            represented_terms(&plain[at], k, &first[at], &second[at]);
         }
         std::vector<double> whole(static_cast<std::size_t>(m) * count), one(whole.size()), want(whole.size()), got(whole.size());
         cpu_linear_gemm_fp64(weight.data(), plain.data(), whole.data(), m, k, count);
@@ -293,9 +257,7 @@ int run_terms(std::int32_t n, std::int32_t k, std::uint32_t seed) {
             }
         }
     }
-    return failures + check_widths(label, p.weight, input, output, arena, policy,
-                                   {1, 2, 5, 8, 9, 15, 16, 17, 24, 32, 33, 48, 64, 65, 96, 128, 129, 192, 193, 256, 257, 512,
-                                    1023, 1024, 1025}, widest);
+    return failures + check_widths(label, p.weight, input, output, arena, policy, widths, widest);
 }
 
 // rounded_mlp_fused_nvfp4 against the two projections as separate calls, with the SwiGLU between them computed here. The host's
@@ -382,6 +344,10 @@ INFERNIX_OP_TEST(linear_nvfp4_muse) {
         failures += run_terms(8704, 6656, 1581U);
         failures += run_terms(6656, 4096, 1591U);
         failures += run_terms(6656, 33280, 1611U);
+        // The drafter's MLP in its blocks of several lanes; the target's, whose quantizer is static, takes no such call.
+        const std::vector<int> blocks{16, 33, 48, 64, 65, 112, 128};
+        failures += run_terms(39936, 6656, 1621U, make_uncalibrated, blocks);
+        failures += run_terms(6656, 19968, 1631U, make_uncalibrated, blocks);
         failures += run_static_a4(39936, 6656, 1521U);
         failures += run_static_a4(6656, 19968, 1531U);
         failures += run_drafter(39936, 6656, 1541U, 129);

@@ -1,7 +1,7 @@
 #pragma once
 
 // LinearPolicy::AllowA4Residual on matrices whose release quantizes the weights only (Muse Glimmer 1.5's attention
-// projections): the activations as a sum of NVFP4 terms on the 4-bit tensor cores, at every width.
+// projections, its DFlash2 drafter's MLP): the activations as a sum of NVFP4 terms on the 4-bit tensor cores, at every width.
 //
 // A column x is scaled by the power of two p that puts its largest magnitude in [2^10, 2^11), exactly, and each group of
 // 16 values is encoded as quantize_nvfp4_terms_k16 does: term 0 the NVFP4 encoding, each later term the encoding of what

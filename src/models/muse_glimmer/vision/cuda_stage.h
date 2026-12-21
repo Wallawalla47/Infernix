@@ -45,6 +45,7 @@ struct CudaVisionGeometry {
     const std::uint16_t* sine;
     const CudaPoolTaps* merge_schedule;
     std::uint32_t rows;
+    std::uint32_t patch_bytes = 0; // of the source patches: Layout::patch_bytes
     std::uint32_t projected;
 };
 

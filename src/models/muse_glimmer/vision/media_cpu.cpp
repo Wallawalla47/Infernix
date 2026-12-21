@@ -9,7 +9,7 @@ namespace infernix::models::muse_glimmer::vision {
 namespace {
 
 void check_patch_budget(const Layout& layout, std::size_t budget) {
-    if (layout.patch_rows() > budget / kPatchElements) {
+    if (layout.patch_rows() > budget / kPatchElements) { // both frames: what the device holds
         throw std::length_error("Muse CPU patch tensor exceeds its intermediate budget");
     }
 }
@@ -45,7 +45,7 @@ PreparedMedia prepare_rgb_image(const media::decode::Image& image, CpuMediaLimit
     check_patch_budget(layout, limits.max_patch_bytes);
     const auto pixels = pixels_for(image, layout, limits.resize, checkpoint);
     const std::array frame{pixels.pixels()};
-    PreparedMedia out{layout, std::vector<std::uint8_t>(layout.patch_rows() * kPatchElements), image_expansion(layout)};
+    PreparedMedia out{layout, std::vector<std::uint8_t>(layout.packed_bytes()), image_expansion(layout)};
     pack_resized_rgb24(layout, frame, out.patches, checkpoint);
     return out;
 }

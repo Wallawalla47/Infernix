@@ -21,6 +21,11 @@ infernix_add_test(infernix_muse_glimmer_draft_policy_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_draft_policy.cpp"
   LIBRARIES infernix_model_runtime)
 
+# Which columns of a shared prompt call each lane's tokens take: host arithmetic alone.
+infernix_add_test(infernix_muse_glimmer_prompt_group_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prompt_group.cpp"
+  LIBRARIES infernix_model_runtime)
+
 # Pure host test; no media decoding, CUDA, artifact or checkpoint required.
 infernix_add_test(infernix_muse_glimmer_media_preparation_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_media_preparation.cpp"

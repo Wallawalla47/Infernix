@@ -43,6 +43,7 @@ struct PreparedPromptData {
     std::vector<std::uint64_t> block_hashes, block_extras;
     std::shared_ptr<const std::vector<PromptMedia>> media; // in prompt order; null without any
     std::vector<std::uint64_t> media_keys;                 // the key of the items through each one
+    std::vector<runtime::prefix_cache::TapHint> shared_ends; // where prompts that share a beginning are likely to part
     std::vector<runtime::prefix_cache::TapHint> tap_hints;
     std::vector<runtime::prefix_cache::TapExclusion> media_exclusions;
     // The messages later requests of the session may copy from, and what this one may copy of the earlier ones' (bind_ngram).
@@ -58,8 +59,7 @@ struct PreparedPromptData {
         }
         return true;
     }
-    // Fills the keys and hints from token_ids: every message start is a boundary, the end of the leading system messages a
-    // shared one, and the last start the generation opener.
+    // Fills the keys and hints from token_ids and shared_ends: every message start is a boundary, and the last one the generation opener.
     void identify();
 };
 
@@ -108,6 +108,8 @@ public:
     struct Rendered {
         std::string text;
         std::vector<TokenId> ids;
+        // Each cache marker's place: the tokens before it that no text after it can change, its media items as one token each.
+        std::vector<std::optional<std::size_t>> marks;
     };
     [[nodiscard]] Rendered render(const PromptInput& input, bool add_generation_prompt = true,
                                   const PreparationControl& control = {}) const;

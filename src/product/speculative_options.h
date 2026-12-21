@@ -226,9 +226,9 @@ inline void validate_speculative_cli_options(const SpeculativeOptions& options) 
             throw std::invalid_argument("automatic tree widths take no --draft-tree-nodes table");
         }
         for (const std::uint32_t nodes : options.draft_tree_nodes) {
-            if (nodes != 0 && (nodes < options.draft_tokens + 2U || nodes > 32U)) {
+            if (nodes != 0 && (nodes < options.draft_tokens + 2U || nodes > 64U)) { // a model may take fewer
                 throw std::invalid_argument(
-                    "--draft-tree-nodes entries must be 0 or in [draft tokens + 2, 32]");
+                    "--draft-tree-nodes entries must be 0 or in [draft tokens + 2, 64]");
             }
         }
     }

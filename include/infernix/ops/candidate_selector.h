@@ -79,6 +79,26 @@ void candidate_selector_path(const Tensor& candidate_ids, const Tensor& unary_sc
                              bool couple_draws = false);
 
 /**
+ * Op: candidate_selector_lattice
+ *
+ * The law of every step of candidate_selector_path after every candidate of the step before, for a caller that takes its own tree of
+ * drafts from it. The inputs are candidate_selector_path's (no softcap), K in [1,15] and B in [1,8]. With p the predecessor's rank
+ * among step i-1's candidates (i = 0: the anchor alone, p = 0), edge[c] is candidate_selector_path's after that predecessor, bit
+ * for bit. The configs' penalties are not read. law FP32 [16, 16, K, B] receives at [c, p, i, b]
+ *
+ *   softmax over c of edge[c],                                                         a row of temperature T <= 0;
+ *   softmax over c in S of edge[c] + T g_c,                                            T > 0,
+ *
+ * g_c the noise sample() gives that id in a full_vocabulary draw of the token at base_positions[b] + i + 1 (kSamplePurposeDecode),
+ * and S the support top_k, top_p and min_p leave of softmax(edge / T) over the sixteen. So the law orders the candidates as that
+ * draw does where the edges stand for the target's logits, and is as sure as the edges are. Outside S, and for i = 0 and p > 0, it is
+ * 0. A sampler that drafts from it changes no output: the verification keeps the target's own draw.
+ */
+void candidate_selector_lattice(const Tensor& candidate_ids, const Tensor& unary_scores, const Tensor& projected_hidden,
+                                const Tensor& anchors, const Tensor& predecessor_codebook, const Tensor& successor_codebook,
+                                const Tensor& base_positions, const SamplingConfig* configs, Tensor& law, cudaStream_t stream);
+
+/**
  * Op: candidate_selector_tree
  *
  * Builds each row's verification tree over the K-position lattice of candidate_selector_path

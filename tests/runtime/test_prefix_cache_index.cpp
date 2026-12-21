@@ -1824,6 +1824,9 @@ void test_host_image_claims() {
     require(held.has_value() && second.has_value() && index.stats().host_free_slabs == 0,
             "free slabs need no eviction");
     index.check_invariants();
+    require(!index.has_host_image_room(false, index.estimate_priority(0, 64, false) * 0.5) &&
+                index.has_host_image_room(false, std::numeric_limits<double>::infinity()) && index.valid(snap_a.snapshot),
+            "asking for room answers as a reservation would, and evicts nothing");
     // Every slab is now owned or reserved: a claim below a's value evicts nothing.
     const double value_a = index.estimate_priority(0, 64, false);
     require(!index.reserve_host_image(false, value_a * 0.5).has_value() && index.valid(snap_a.snapshot),
@@ -1835,7 +1838,8 @@ void test_host_image_claims() {
                 index.stats().host_snapshot_evictions == 1,
             "the GDSF minimum yields its slabs to a worthy reservation");
     index.check_invariants();
-    require(!index.reserve_host_image(false, std::numeric_limits<double>::infinity()).has_value(),
+    require(!index.has_host_image_room(false, std::numeric_limits<double>::infinity()) &&
+                !index.reserve_host_image(false, std::numeric_limits<double>::infinity()).has_value(),
             "reserved slabs are never evicted");
     std::vector<std::uint32_t> all;
     for (const auto* r : {&*held, &*second, &*third}) { all.insert(all.end(), r->slabs.begin(), r->slabs.end()); }

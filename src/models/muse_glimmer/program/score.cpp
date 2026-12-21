@@ -1,5 +1,10 @@
 // Muse Glimmer 1.5's causal scoring (program.h): one window at a time on lane 0, over the calls generation's prompts take.
 // The head runs over a call's columns score_rows at a time; each tile's statistics stay on the device until the call's end.
+//
+// Windows often share a long beginning: one context before many continuations. A window's keys and values stay in place after it, so the
+// next one computes only what follows the tokens both have. The global layers' lie there by position. A ring holds the last window's
+// final positions alone: it still serves a cut close behind them. For any other cut the first window that shares its beginning saves the
+// rings there, and those that follow restore them. A column's bits depend on its own tokens, so the scores are a fresh window's.
 
 #include "infernix/ops/argmax.h"
 #include "infernix/ops/logits_validity.h"
@@ -8,15 +13,18 @@
 #include "models/muse_glimmer/program/program.h"
 #include "models/score_logits.h"
 
+
 #include <algorithm>
 #include <bit>
 #include <span>
 #include <stdexcept>
+#include <utility>
 
 namespace infernix::models::muse_glimmer {
 namespace {
 
 constexpr int kVocab = static_cast<int>(kTargetVocabSize);
+constexpr std::uint32_t kSharedWindow = 1024; // the fewest tokens a copy of the rings must save
 
 [[nodiscard]] bool valid_token(TokenId token) noexcept { return token >= 0 && token < kVocab; }
 
@@ -81,11 +89,31 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
 
     // The last token is a target only.
     const auto inputs = static_cast<std::uint32_t>(tokens.size() - 1);
-    auto permit       = make_room(pages_through(inputs)) ? pool_->reserve(pages_through(inputs)) : std::nullopt;
-    if (!permit) { throw runtime::RecoverableExecutionError("Muse Glimmer: no pages for the scoring window"); }
-    Lane& l  = lanes_.front();
-    l        = {};
-    l.permit = std::move(*permit);
+    Lane last         = std::exchange(scored_.lane, {}); // a failure leaves nothing to go on from
+    // The tokens both windows begin with, before the first input whose output is asked for.
+    std::uint32_t shared = 0;
+    if (!data->media && !last.media) {
+        const std::uint32_t most = std::min({last.processed, first - 1, hidden_at});
+        shared = static_cast<std::uint32_t>(std::mismatch(tokens.begin(), tokens.begin() + most, last.tokens.begin()).first - tokens.begin());
+    }
+    if (scored_.saved > shared) { scored_.saved = 0; }
+    const bool in_place         = shared != 0 && last.processed - shared <= kRingSpareRows; // the rings still hold its window
+    const std::uint32_t resumed = in_place ? shared : scored_.saved;
+    // Where this window saves the rings for the next: not where it leaves them good itself.
+    const std::uint32_t split = inputs - shared > kRingSpareRows && shared - scored_.saved >= kSharedWindow ? shared : 0;
+    if (resumed == 0) { last = {}; }
+    const std::size_t held = last.pages.size(), needed = pages_through(inputs);
+    Lane& l = lanes_.front();
+    l       = {};
+    if (needed > held) {
+        const auto more = static_cast<std::uint32_t>(needed - held);
+        auto permit     = make_room(more) ? pool_->reserve(more) : std::nullopt;
+        if (!permit) { throw runtime::RecoverableExecutionError("Muse Glimmer: no pages for the scoring window"); }
+        l.permit = std::move(*permit);
+    }
+    l.pages     = std::move(last.pages);
+    l.mapped    = std::move(last.mapped);
+    l.processed = resumed;
     l.tokens.assign(tokens.begin(), tokens.end() - 1);
     l.prompt = inputs;
     l.media  = data->media;
@@ -96,12 +124,21 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
     constexpr std::size_t kHiddenValues = std::size_t{kTargetLayers} * kTargetHiddenSize;
     DeviceBuffer hidden;
     if (o.prompt_hidden_states) { hidden = DeviceBuffer(kHiddenValues * sizeof(std::uint16_t)); }
+    auto* const rings = static_cast<std::byte*>(plan_.state.rings.bind(backing_).data); // lane 0's
     try {
+        if (resumed != 0 && !in_place) { CUDA_CHECK(cudaMemcpyAsync(rings, scored_.rings->data(), kRingLaneBytes, cudaMemcpyHostToDevice, device_.stream)); }
         const std::uint32_t begin = first - 1; // the input whose logits score the first target
         while (l.processed < inputs) {
             const std::uint32_t at = l.processed;
+            if (split != 0 && at == split && scored_.saved != split) {
+                scored_.saved = 0;
+                if (!scored_.rings) { scored_.rings.emplace(kRingLaneBytes); }
+                CUDA_CHECK(cudaMemcpyAsync(scored_.rings->data(), rings, kRingLaneBytes, cudaMemcpyDeviceToHost, device_.stream));
+                sync();
+                scored_.saved = split;
+            }
             if (at < begin) { // context only: no head
-                const std::uint32_t stop = at < hidden_at ? hidden_at : begin;
+                const std::uint32_t stop = at < split ? split : at < hidden_at ? hidden_at : begin;
                 prompt_call(s, std::min(plan_.spec.chunk, stop - at), 0, at == hidden_at ? hidden.p : nullptr);
                 continue;
             }
@@ -169,10 +206,12 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
         }
     } catch (...) {
         (void)cudaStreamSynchronize(device_.stream);
-        l = {};
+        l       = {};
+        scored_ = {};
         throw;
     }
-    l = {};
+    l.active     = false;
+    scored_.lane = std::exchange(l, {});
     return r;
 }
 

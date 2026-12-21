@@ -556,7 +556,7 @@ int main() {
                       "a later tree table did not replace auto");
     for (const auto& tail : std::vector<std::vector<std::string>>{
              {"--draft-tree-nodes", "8"}, // below draft tokens + 2
-             {"--draft-tree-nodes", "33"},
+             {"--draft-tree-nodes", "65"}, // a model may take fewer: the option matrix
              {"--draft-tree-nodes", "12,,0"},
              {"--draft-tree-nodes", "12,12,12,12,12,12,12,12,12"},
              {"--draft-tree-nodes", "12x"},

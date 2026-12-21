@@ -97,7 +97,7 @@ int main() {
 
         const decoding::Image image{.width = 11, .height = 7, .rgb = rgb};
         const auto prepared = v::prepare_rgb_image(image);
-        require(prepared.layout.patch_rows() == 4 && prepared.patches.size() == 4 * v::kPatchElements &&
+        require(prepared.layout.patch_rows() == 4 && prepared.patches.size() == 4 * v::kFrameElements &&
                 prepared.expansion == "<|image_start|><|patch|><|image_end|>", "RGB-to-image-patch route mismatch");
         rejects<std::length_error>([&] { (void)v::prepare_rgb_image(image, {.max_patch_bytes = 1}); },
                                    "missing image patch budget");

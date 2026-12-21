@@ -65,12 +65,23 @@ PromptMedia item(v::Kind kind, std::uint32_t height, std::uint32_t width, std::u
         }
     }
     const std::vector<std::span<const std::uint8_t>> views(pixels.begin(), pixels.end());
-    std::vector<std::uint8_t> patches(l.patch_rows() * v::kPatchElements);
+    std::vector<std::uint8_t> patches(l.packed_bytes());
     v::pack_resized_rgb24(l, views, patches);
     out.patches = std::make_shared<const std::vector<std::uint8_t>>(std::move(patches));
     // As in a prompt: a frame group's rows are adjacent, with a few text tokens between groups.
     for (std::uint32_t row = 0; row < l.projected_tokens(); ++row) {
         out.positions.push_back(first + row + row / l.tokens_per_group * 5);
+    }
+    return out;
+}
+
+// The patches with both of their frames.
+std::vector<std::uint8_t> paired(const PromptMedia& media) {
+    const std::size_t held = media.layout.patch_bytes();
+    std::vector<std::uint8_t> out;
+    for (std::size_t p = 0; p < media.layout.patch_rows(); ++p) {
+        const auto at = media.patches->begin() + static_cast<std::ptrdiff_t>(p * held);
+        for (std::size_t n = 0; n < v::kPatchElements; n += held) { out.insert(out.end(), at, at + static_cast<std::ptrdiff_t>(held)); }
     }
     return out;
 }
@@ -89,8 +100,9 @@ Reference reference(const v::TowerBindings& tower, const artifact::MaterializedA
     const v::TowerGrid grid{l.grid_t, l.grid_h, l.grid_w};
     const std::uint32_t pool  = l.kind == v::Kind::Video ? v::kVideoPoolEdge : 1;
     Reference out{.plan = v::make_tower_plan({&grid, 1}), .stream = {}, .projected = {}};
-    std::vector<float> patches(media.patches->size());
-    std::ranges::transform(*media.patches, patches.begin(), v::patch_value);
+    const auto bytes = paired(media);
+    std::vector<float> patches(bytes.size());
+    std::ranges::transform(bytes, patches.begin(), v::patch_value);
     auto hidden = v::embed_host(v::bind_host_embed(tower, host), out.plan, patches);
     if (nudge) {
         std::uint32_t coin = 2463534242U;
@@ -182,7 +194,7 @@ void dump(const std::string& directory, const PromptMedia& media, const Referenc
     };
     write(std::array<std::uint32_t, 5>{media.layout.grid_t, media.layout.grid_h, media.layout.grid_w,
                                        video ? v::kVideoPoolEdge : 1U, static_cast<std::uint32_t>(v::kTowerLayers)});
-    write(*media.patches);
+    write(paired(media));
     for (const auto& input : want.stream) { write(input); }
     write(want.projected);
     write(got);

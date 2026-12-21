@@ -118,11 +118,12 @@ void pack_resized_rgb24(const Layout& layout, std::span<const std::span<const st
                         std::span<std::uint8_t> output, const std::function<void()>& checkpoint) {
     validate(layout, layout.kind);
     const std::size_t frame_elements = std::size_t(layout.target_height) * layout.target_width * 3;
-    if (frames.size() != layout.sampled_frames || output.size() != layout.patch_rows() * kPatchElements ||
+    if (frames.size() != layout.sampled_frames || output.size() != layout.packed_bytes() ||
             !std::all_of(frames.begin(), frames.end(), [&](auto frame) { return frame.size() == frame_elements; })) {
         throw std::invalid_argument("Muse RGB storage does not match its media layout");
     }
-    auto* dst = output.data();
+    auto* dst        = output.data();
+    const auto times = layout.patch_bytes() / kFrameElements;
     for (std::uint32_t t = 0; t < layout.grid_t; ++t) {
         std::array<const std::uint8_t*, kTemporalPatch> source{};
         for (std::uint32_t dt = 0; dt < kTemporalPatch; ++dt) {
@@ -131,7 +132,7 @@ void pack_resized_rgb24(const Layout& layout, std::span<const std::span<const st
         for (std::uint32_t row = 0; row < layout.grid_h; ++row) {
             if (checkpoint) { checkpoint(); }
             for (std::uint32_t col = 0; col < layout.grid_w; ++col) {
-                for (const auto* frame : source) {
+                for (const auto* frame : std::span(source).first(times)) {
                     const auto* top = frame + (std::size_t(row * kPatchEdge) * layout.target_width + col * kPatchEdge) * 3;
                     for (std::uint32_t c = 0; c < 3; ++c) {
                         const auto stride = std::size_t(layout.target_width) * 3;

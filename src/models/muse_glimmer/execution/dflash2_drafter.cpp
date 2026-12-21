@@ -41,7 +41,8 @@ constexpr models::dflash2::Geometry kGeometry{.hidden        = H,
                                               .mask          = ops::SlidingWindowMask::Symmetric,
                                               .nvfp4_gate_up = models::dflash2::Nvfp4GateUp::LinearThenSwiGlu,
                                               .projections   = QType::NVFP4,
-                                              .outputs       = QType::NVFP4};
+                                              .outputs       = QType::NVFP4,
+                                              .mlp_terms_from = 17}; // up to 16 columns 16 bits run at memory speed too
 
 Weight matrix(const artifact::MaterializedArtifact& storage, const artifact::ParameterReference& ref) {
     return device_native_weight(artifact::bind_view(ref, storage), 1.F);
@@ -79,9 +80,9 @@ std::size_t workspace_bytes(std::uint32_t context, int lanes, std::uint32_t prom
                            std::max(ops::rg16_linear_workspace_bytes(V, H, columns),
                                     ops::logits_topk_workspace_capacity_bytes(V, 1, columns)) + kSlack;
         const std::size_t selector =
-            std::max(ops::candidate_selector_path_workspace_capacity_bytes(1, K, 1, b),
+            std::max(trees ? 0 : ops::candidate_selector_path_workspace_capacity_bytes(1, K, 1, b),
                      ops::linear_workspace_capacity_bytes(QType::BF16, Rank, H, kA16, 1, columns)) + kSlack;
-        const std::size_t tail = (static_cast<std::size_t>(H) * columns * 2 + kSlack) +
+        const std::size_t tail = (static_cast<std::size_t>(H) * columns * 2 + kSlack) * (trees ? 2 : 1) +
                                  (static_cast<std::size_t>(C) * columns * 4 + kSlack) +
                                  (static_cast<std::size_t>(Rank) * columns * 2 + kSlack) + std::max(head, selector);
         const std::size_t block = static_cast<std::size_t>(H) * W * b * 2 + kSlack + std::max(branches, tail);
@@ -94,7 +95,10 @@ std::size_t workspace_bytes(std::uint32_t context, int lanes, std::uint32_t prom
         bytes = std::max(bytes, static_cast<std::size_t>(H) * fill * 2 + 2 * kSlack +
                                     ops::linear_workspace_capacity_bytes(QType::NVFP4, H, F, ops::LinearPolicy::AllowA4Residual, 1, fill));
     }
-    if (trees) { bytes = std::max(bytes, ops::candidate_selector_tree_workspace_capacity_bytes(K, 1, 1) + kSlack); }
+    if (trees) { // a tree call's columns, and its accepted ones in rows
+        constexpr int kColumns = static_cast<int>(DFlash2Drafter::kMaxCommitColumns);
+        bytes = std::max(bytes, static_cast<std::size_t>(H) * kColumns * 2 + kSlack + models::dflash2::materialize_bytes(kGeometry, kDraftLayers, F, 16, kColumns / 16));
+    }
     return bytes + (1ULL << 20);
 }
 
@@ -102,8 +106,7 @@ std::size_t workspace_bytes(std::uint32_t context, int lanes, std::uint32_t prom
 
 struct DFlash2Drafter::Regions {
     LayoutRegion ring, words, configs, screen, workspace;
-    LayoutRegion tree_scores, tree_projected, tree_extent, tree_drafts, tree_candidates, tree_law, tree_row, tree_masks, tree_valid;
-    std::size_t round = 0, commit = 0, ids = 0, positions = 0, drafts = 0, candidates = 0, law = 0, confidence = 0;
+    std::size_t round = 0, commit = 0, path = 0, ids = 0, positions = 0, drafts = 0, candidates = 0, law = 0;
     std::size_t bytes = 0;
 };
 
@@ -126,30 +129,18 @@ DFlash2Drafter::Regions DFlash2Drafter::regions(std::uint32_t context, std::uint
     };
     const std::size_t columns = static_cast<std::size_t>(kWidth) * lanes, drafts = static_cast<std::size_t>(kDrafts) * lanes;
     out.round      = take(4 * kWordStep);
-    out.commit     = take(2 * kWordStep + std::max(std::min(prompt_rows, kContextColumns), kMaxCommitColumns));
+    out.path       = 2 * kWordStep + std::max(std::min(prompt_rows, kContextColumns), kMaxCommitColumns);
+    out.commit     = take(out.path + kMaxCommitColumns);
     out.ids        = take(columns);
     out.positions  = take(columns);
     out.drafts     = take(drafts);
     out.candidates = take(kCandidates * drafts);
-    out.law        = take(kCandidates * drafts);
-    out.confidence = take(drafts);
+    out.law        = take(kCandidates * drafts * (trees ? kCandidates : 1));
     LayoutBuilder all;
     out.ring      = all.add(cache.finish(256), 256, "Muse DFlash2 context rings");
     out.words     = all.add(words * 4, 256, "Muse DFlash2 words");
     out.configs   = all.add(sizeof(ops::SamplingConfig) * lanes, 256, "Muse DFlash2 selector configs");
     if (screened) { out.screen = all.add(ops::screened_head_screen_bytes(V, H), 256, "Muse DFlash2 head screen"); }
-    if (trees) {
-        constexpr std::size_t C = kCandidates, K = kDrafts, N = kTreeDrafts;
-        out.tree_scores     = all.add(C * K * 4, 256, "Muse DFlash2 tree scores");
-        out.tree_projected  = all.add(static_cast<std::size_t>(Rank) * K * 2, 256, "Muse DFlash2 tree projections");
-        out.tree_extent     = all.add(4, 256, "Muse DFlash2 tree extent");
-        out.tree_drafts     = all.add(N * 4, 256, "Muse DFlash2 tree drafts");
-        out.tree_candidates = all.add(C * N * 4, 256, "Muse DFlash2 tree candidates");
-        out.tree_law        = all.add(C * N * 4, 256, "Muse DFlash2 tree law");
-        out.tree_row        = all.add(sizeof(ops::SpeculativeTreeRow), 256, "Muse DFlash2 tree row");
-        out.tree_masks      = all.add((N + 1) * 4, 256, "Muse DFlash2 tree masks");
-        out.tree_valid      = all.add(4, 256, "Muse DFlash2 tree columns");
-    }
     out.workspace = all.add(workspace_bytes(context, static_cast<int>(lanes), prompt_rows, verify_width, screened, trees), 256, "Muse DFlash2 workspace");
     out.bytes     = all.finish(256);
     return out;
@@ -165,8 +156,7 @@ DFlash2Drafter::DFlash2Drafter(const DraftParameters& ref, const artifact::Mater
                                std::uint32_t prompt_rows, std::uint32_t verify_width, bool screened, bool trees, cudaStream_t stream)
     : context_(context), lanes_(lanes), prompt_rows_(prompt_rows), verify_width_(verify_width), embedding_(matrix(target, ref.target_embedding)),
       head_(matrix(target, ref.target_head)), memory_(device_bytes(context, lanes, prompt_rows, verify_width, screened, trees)),
-      pinned_(kTreeAt + sizeof(ops::SpeculativeTreeRow) + kTreeDrafts * sizeof(TokenId)) {
-    static_assert(kTreeAt == kMaxLanes * kDrafts * (sizeof(TokenId) + sizeof(float)) && kTreeAt % alignof(ops::SpeculativeTreeRow) == 0);
+      pinned_((trees ? kLawAt * (1 + kCandidates) : std::size_t{kMaxLanes} * kDrafts) * 4), trees_(trees) {
     static_assert(sizeof(TokenId) == 4 && sizeof(float) == 4);
     operands_.rope                 = ops::prepare_rope(D, kDraftRopeTheta);
     operands_.feature_projection   = matrix(companion, ref.feature_projection);
@@ -210,80 +200,80 @@ DFlash2Drafter::DFlash2Drafter(const DraftParameters& ref, const artifact::Mater
     drafts_     = words + r.drafts;
     candidates_ = words + r.candidates;
     law_        = reinterpret_cast<float*>(words + r.law);
-    confidence_ = reinterpret_cast<float*>(words + r.confidence);
+    path_words_ = r.path;
     configs_    = static_cast<ops::SamplingConfig*>(r.configs.bind(all).data);
     work_       = std::make_unique<WorkspaceArena>(r.workspace.bind(all));
-    if (trees) {
-        const auto at = [&](const LayoutRegion& region) { return region.bind(all).data; };
-        tree_ = {at(r.tree_scores), at(r.tree_projected), at(r.tree_extent), at(r.tree_drafts), at(r.tree_candidates), at(r.tree_law),
-                 at(r.tree_row), at(r.tree_masks), at(r.tree_valid)};
-    }
     if (screened) {
         screen_ = ops::screened_head_screen(r.screen.bind(all).data, V, H);
         ops::screened_head_fit(head_, *screen_, stream);
     }
-    commit_words_.resize(2 * kWordStep + std::max(std::min(prompt_rows, kContextColumns), kMaxCommitColumns));
+    commit_words_.resize(path_words_ + kMaxCommitColumns);
     CUDA_CHECK(cudaStreamSynchronize(stream));
 }
 
-void DFlash2Drafter::capture(const void* verified, std::span<const std::uint32_t> widths, std::span<const std::uint32_t> splits,
-                             std::uint32_t split_width, cudaStream_t stream) {
-    if (std::ranges::any_of(widths, [&](std::uint32_t w) { return w == 0 || w > verify_width_; }) ||
-        std::ranges::any_of(splits, [&](std::uint32_t r) { return r <= lanes_ || r > kMaxCommitRows || r * split_width > lanes_ * verify_width_; })) {
+void DFlash2Drafter::capture(const void* verified, std::span<const std::uint32_t> widths, std::span<const std::uint32_t> trees,
+                             std::span<const std::uint32_t> depths, cudaStream_t stream) {
+    if (std::ranges::any_of(widths, [&](std::uint32_t w) { return w == 0 || w > verify_width_; }) || trees.empty() == trees_ ||
+        std::ranges::any_of(trees, [](std::uint32_t columns) { return columns == 0 || columns > kMaxCommitColumns; })) {
         throw std::invalid_argument("Muse DFlash2: an invalid verification width");
     }
     // One eager call loads every kernel of a shape; the capture then repeats its launches without running them.
     std::array<Anchor, kMaxLanes> anchors{};
-    std::array<Commit, kMaxCommitRows> commits{};
-    for (std::uint32_t l = 0; l < lanes_; ++l) { anchors[l].lane = l; }
-    for (std::uint32_t r = 0; r < kMaxCommitRows; ++r) { commits[r].lane = r % lanes_; }
-    const auto captured = [&](auto&& launches) {
-        auto graph = std::make_unique<Graph>();
+    std::array<Commit, kMaxLanes> commits{};
+    for (std::uint32_t l = 0; l < lanes_; ++l) { anchors[l].lane = commits[l].lane = l; }
+    const auto capture_to = [&](Graph& graph, auto&& launches) {
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        graph->definition.capture(stream, launches);
-        graph->executable.instantiate(graph->definition);
-        graph->executable.upload(stream);
+        graph.definition.capture(stream, launches);
+        graph.executable.instantiate(graph.definition);
+        graph.executable.upload(stream);
         CUDA_CHECK(cudaStreamSynchronize(stream));
-        return graph;
     };
-    for (std::uint32_t b = 1; b <= lanes_; ++b) {
-        const int batch = static_cast<int>(b);
-        draft(std::span(anchors).first(b), stream);
-        auto drafted = captured([&] { run_draft(batch, stream); });
-        draft_graphs_.push_back(std::move(drafted)); // only now: draft() above ran this batch without a graph
+    std::vector<std::unique_ptr<Graph>> drafts; // used only once all are there: draft() below runs without them
+    for (const std::uint32_t depth : depths) {
+        for (std::uint32_t b = 1; b <= lanes_; ++b) {
+            draft(std::span(anchors).first(b), stream, depth);
+            drafts.push_back(std::make_unique<Graph>());
+            capture_to(*drafts.back(), [&] { run_draft(static_cast<int>(b), static_cast<int>(depth), stream); });
+        }
     }
-    const auto commit_of = [&](std::uint32_t b, std::uint32_t width) {
-        // No committed column: the launches change no ring row.
-        const auto columns = static_cast<std::int32_t>(width);
-        const int batch    = static_cast<int>(b);
-        write_commit(std::span(commits).first(b), width, stream);
-        materialize(verified, columns, batch, 0, width, stream);
-        auto graphs           = std::make_unique<CommitGraphs>();
-        const auto capture_to = [&](Graph& graph, auto&& launches) {
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-            graph.definition.capture(stream, launches);
-            graph.executable.instantiate(graph.definition);
-            graph.executable.upload(stream);
-            CUDA_CHECK(cudaStreamSynchronize(stream));
-        };
-        capture_to(graphs->project, [&] { project_features(verified, columns, batch, stream); });
-        capture_to(graphs->store, [&] { store_context(columns, batch, 0, width, stream); });
-        return graphs;
-    };
+    depths_.assign(depths.begin(), depths.end());
+    draft_graphs_ = std::move(drafts);
     for (const std::uint32_t width : widths) {
-        for (std::uint32_t b = 1; b <= lanes_; ++b) { commit_graphs_.push_back(b * width > kMaxCommitColumns ? nullptr : commit_of(b, width)); }
+        for (std::uint32_t b = 1; b <= lanes_ && b * width <= kMaxCommitColumns; ++b) {
+            // No committed column: the launches change no ring row.
+            const auto columns = static_cast<std::int32_t>(width);
+            const int batch    = static_cast<int>(b);
+            write_commit(std::span(commits).first(b), width, stream);
+            materialize(verified, columns, batch, 0, width, stream);
+            auto graphs   = std::make_unique<CommitGraphs>();
+            graphs->rows  = b;
+            graphs->width = width;
+            capture_to(graphs->project, [&] { project_features(verified, columns, batch, stream); });
+            capture_to(graphs->store, [&] { store_context(columns, batch, 0, width, stream); });
+            commit_graphs_.push_back(std::move(graphs));
+        }
     }
-    for (const std::uint32_t rows : splits) { split_graphs_.push_back(commit_of(rows, split_width)); }
-    split_rows_.assign(splits.begin(), splits.end());
-    split_width_ = split_width;
-    verified_    = verified;
-    commit_widths_.assign(widths.begin(), widths.end());
+    for (const std::uint32_t columns : trees) {
+        project_tree(verified, static_cast<std::int32_t>(columns), stream);
+        auto graphs   = std::make_unique<CommitGraphs>();
+        graphs->width = columns;
+        capture_to(graphs->project, [&] { project_tree(verified, static_cast<std::int32_t>(columns), stream); });
+        commit_graphs_.push_back(std::move(graphs));
+    }
+    for (std::uint32_t b = 1; b <= lanes_ && !trees.empty(); ++b) {
+        write_commit(std::span(commits).first(b), kPathColumns, stream);
+        write_paths(b, stream);
+        store_paths(static_cast<int>(b), stream);
+        path_graphs_.push_back(std::make_unique<Graph>());
+        capture_to(*path_graphs_.back(), [&] { store_paths(static_cast<int>(b), stream); });
+    }
+    verified_ = verified;
 }
 
 // Captured: device state and words only.
-void DFlash2Drafter::run_draft(std::int32_t batch, cudaStream_t s) {
-    constexpr int W = kWidth, K = kDrafts, C = kCandidates;
-    const int columns = K * batch;
+void DFlash2Drafter::run_draft(std::int32_t batch, std::int32_t depth, cudaStream_t s) {
+    constexpr int W = kWidth, C = kCandidates;
+    const int K = depth, columns = K * batch;
     work_->reset();
     const auto words = [&](int slot) { return Tensor(round_ + slot * kWordStep, DType::I32, {batch}); };
     const Tensor anchors = words(0), frontiers = words(1), valid = words(2), slots = words(3);
@@ -292,11 +282,19 @@ void DFlash2Drafter::run_draft(std::int32_t batch, cudaStream_t s) {
     Tensor residual = work_->alloc(DType::BF16, {H, W, batch});
     Tensor embedded = residual.view({H, W * batch});
     kernels::embedding(ids_, embedding_, embedded, s);
-    const Tensor hidden = models::dflash2::block(operands_, kGeometry, residual, positions, valid, slots, layers_,
-                                                 {0, context_}, *work_, s);
+    const Tensor block = models::dflash2::block(operands_, kGeometry, residual, positions, valid, slots, layers_,
+                                                {0, context_}, *work_, s);
+    // The ranked positions of each lane, one after another.
+    Tensor hidden = block;
+    if (K != kDrafts && batch == 1) {
+        hidden = block.slice(1, 0, K);
+    } else if (K != kDrafts) {
+        hidden = work_->alloc(DType::BF16, {H, columns});
+        constexpr std::size_t kRow = static_cast<std::size_t>(H) * 2;
+        CUDA_CHECK(cudaMemcpy2DAsync(hidden.data, K * kRow, block.data, kDrafts * kRow, K * kRow, static_cast<std::size_t>(batch), cudaMemcpyDeviceToDevice, s));
+    }
     Tensor candidates(candidates_, DType::I32, {C, columns});
-    const bool kept = batch == 1 && tree_.scores != nullptr; // for build_tree
-    Tensor scores   = kept ? Tensor(tree_.scores, DType::FP32, {C, columns}) : work_->alloc(DType::FP32, {C, columns});
+    Tensor scores = work_->alloc(DType::FP32, {C, columns});
     // The head's own products: the target's multiplier and softcap are not the drafter's.
     if (screen_) {
         ops::screened_head_topk(hidden, head_, *screen_, V, {}, candidates, scores, *work_, s);
@@ -306,42 +304,21 @@ void DFlash2Drafter::run_draft(std::int32_t batch, cudaStream_t s) {
         ops::rg16_linear(hidden, head_, logits, *work_, s);
         ops::logits_topk(logits, V, candidates, scores, *work_, s);
     }
-    Tensor projected = kept ? Tensor(tree_.projected, DType::BF16, {Rank, columns}) : work_->alloc(DType::BF16, {Rank, columns});
+    Tensor projected = work_->alloc(DType::BF16, {Rank, columns});
     ops::linear(hidden, operands_.selector_hidden, projected, operands_.selector_policy, *work_, s);
+    if (trees_) {
+        Tensor law(law_, DType::FP32, {C, C, K, batch});
+        ops::candidate_selector_lattice(candidates.view({C, K, batch}), scores.view({C, K, batch}), projected.view({Rank, K, batch}), anchors,
+                                        operands_.predecessor_codebook, operands_.successor_codebook, frontiers, configs_, law, s);
+        CUDA_CHECK(cudaMemcpyAsync(pinned_.data(), candidates_, candidates.bytes(), cudaMemcpyDeviceToHost, s));
+        CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(pinned_.data()) + kLawAt, law_, law.bytes(), cudaMemcpyDeviceToHost, s));
+        return;
+    }
     Tensor drafts(drafts_, DType::I32, {K, batch}), law(law_, DType::FP32, {C, K, batch});
-    Tensor confidence(confidence_, DType::FP32, {K, batch});
     ops::candidate_selector_path(candidates.view({C, K, batch}), scores.view({C, K, batch}), projected.view({Rank, K, batch}),
                                  anchors, operands_.predecessor_codebook, operands_.successor_codebook, frontiers, configs_,
-                                 drafts, law, &confidence, *work_, s, 0.0F, true);
-    const std::size_t bytes = static_cast<std::size_t>(columns) * 4;
-    CUDA_CHECK(cudaMemcpyAsync(pinned_.data(), drafts_, bytes, cudaMemcpyDeviceToHost, s));
-    CUDA_CHECK(cudaMemcpyAsync(static_cast<float*>(pinned_.data()) + kMaxLanes * kDrafts, confidence_, bytes,
-                               cudaMemcpyDeviceToHost, s));
-}
-
-void DFlash2Drafter::build_tree(std::uint32_t depth, std::uint32_t nodes, std::uint32_t paths, cudaStream_t s) {
-    if (tree_.scores == nullptr || depth == 0 || depth > static_cast<std::uint32_t>(kDrafts) || nodes < depth + 2 ||
-        nodes > static_cast<std::uint32_t>(ops::kSpeculativeTreeMaxNodes) || paths < 2 || paths > static_cast<std::uint32_t>(ops::kSpeculativeTreeMaxPaths)) {
-        throw std::invalid_argument("Muse DFlash2: an invalid tree");
-    }
-    constexpr int C = kCandidates;
-    const int K = static_cast<int>(depth), N = static_cast<int>(nodes);
-    const std::int32_t extent = N - 1; // a tree row's
-    upload_pinned(tree_.extent, &extent, sizeof(extent), s);
-    work_->reset();
-    // The draft's anchor, frontier and draw, so the main chain is the draft's.
-    const Tensor candidates(candidates_, DType::I32, {C, K, 1}), scores(tree_.scores, DType::FP32, {C, K, 1});
-    const Tensor projected(tree_.projected, DType::BF16, {Rank, K, 1}), extents(tree_.extent, DType::I32, {1});
-    const Tensor anchors(round_, DType::I32, {1}), frontiers(round_ + kWordStep, DType::I32, {1});
-    Tensor drafts(tree_.drafts, DType::I32, {N - 1, 1}), columns(tree_.candidates, DType::I32, {C, N - 1, 1});
-    Tensor law(tree_.law, DType::FP32, {C, N - 1, 1}), row(tree_.row, DType::I32, {ops::kSpeculativeTreeRowWords, 1});
-    Tensor masks(tree_.masks, DType::I32, {N, 1}), valid(tree_.valid, DType::I32, {1});
-    ops::candidate_selector_tree(candidates, scores, projected, anchors, operands_.predecessor_codebook, operands_.successor_codebook,
-                                 frontiers, extents, configs_, {.nodes = N, .main_depth = K, .paths = static_cast<std::int32_t>(paths)},
-                                 drafts, columns, law, row, masks, valid, *work_, s, 0.0F, true);
-    auto* const host = static_cast<std::byte*>(pinned_.data()) + kTreeAt;
-    CUDA_CHECK(cudaMemcpyAsync(host, tree_.row, sizeof(ops::SpeculativeTreeRow), cudaMemcpyDeviceToHost, s));
-    CUDA_CHECK(cudaMemcpyAsync(host + sizeof(ops::SpeculativeTreeRow), tree_.drafts, static_cast<std::size_t>(N - 1) * 4, cudaMemcpyDeviceToHost, s));
+                                 drafts, law, nullptr, *work_, s, 0.0F, true);
+    CUDA_CHECK(cudaMemcpyAsync(pinned_.data(), drafts_, drafts.bytes(), cudaMemcpyDeviceToHost, s));
 }
 
 // models::dflash2::materialize in two calls, with its buffers in its order: the context behind the projection, in both.
@@ -349,17 +326,43 @@ void DFlash2Drafter::project_features(const void* features, std::int32_t width, 
     const int cells = width * batch;
     work_->reset();
     Tensor projected = work_->alloc(DType::BF16, {H, cells});
+    Tensor context; // allocated behind the projection's own workspace
+    project_into(features, projected, context, s);
+}
+
+void DFlash2Drafter::project_tree(const void* features, std::int32_t columns, cudaStream_t s) {
+    work_->reset();
+    // Where store_paths finds it, whatever the call's columns.
+    Tensor context   = work_->alloc(DType::BF16, {H, static_cast<int>(kMaxCommitColumns)}).slice(1, 0, columns);
+    Tensor projected = work_->alloc(DType::BF16, {H, columns});
+    project_into(features, projected, context, s);
+}
+
+void DFlash2Drafter::project_into(const void* features, Tensor& projected, Tensor& context, cudaStream_t s) {
+    const int cells = projected.ne[1];
     const Tensor columns(const_cast<void*>(features), DType::BF16, {F, cells});
     ops::linear(columns, operands_.feature_projection, projected,
                 cells > kTermsFrom ? ops::LinearPolicy::AllowA4Residual : ops::LinearPolicy::A16Only, *work_, s);
-    Tensor context = work_->alloc(DType::BF16, {H, cells});
+    if (context.data == nullptr) { context = work_->alloc(DType::BF16, {H, cells}); }
     ops::rmsnorm(projected, operands_.context_norm, kGeometry.rms_norm_eps, false, context, s);
 }
 
 void DFlash2Drafter::store_context(std::int32_t width, std::int32_t batch, std::uint32_t min_count, std::uint32_t max_count, cudaStream_t s) {
     work_->reset();
     (void)work_->alloc(DType::BF16, {H, width * batch});
-    const Tensor context = work_->alloc(DType::BF16, {H, width, batch});
+    store_rows(work_->alloc(DType::BF16, {H, width, batch}), min_count, max_count, s);
+}
+
+void DFlash2Drafter::store_paths(std::int32_t batch, cudaStream_t s) {
+    work_->reset();
+    const Tensor context = work_->alloc(DType::BF16, {H, static_cast<int>(kMaxCommitColumns)});
+    Tensor rows          = work_->alloc(DType::BF16, {H, static_cast<int>(kPathColumns) * batch});
+    kernels::take_rows(context, path_columns(), rows, s);
+    store_rows(rows.view({H, static_cast<int>(kPathColumns), batch}), 0, kPathColumns, s);
+}
+
+void DFlash2Drafter::store_rows(const Tensor& context, std::uint32_t min_count, std::uint32_t max_count, cudaStream_t s) {
+    const int width = context.ne[1], batch = context.ne[2];
     std::array<ops::ContextKVMaterializeLayerView, kDraftLayers> layers;
     for (std::size_t l = 0; l < layers.size(); ++l) {
         const auto& layer = operands_.layers[l];
@@ -376,8 +379,10 @@ void DFlash2Drafter::materialize(const void* features, std::int32_t width, std::
     store_context(width, batch, min_count, max_count, s);
 }
 
-void DFlash2Drafter::draft(std::span<const Anchor> anchors, cudaStream_t stream) {
-    if (anchors.empty() || anchors.size() > lanes_) { throw std::logic_error("Muse DFlash2: an invalid draft batch"); }
+void DFlash2Drafter::draft(std::span<const Anchor> anchors, cudaStream_t stream, std::uint32_t depth) {
+    if (anchors.empty() || anchors.size() > lanes_ || depth == 0 || depth > static_cast<std::uint32_t>(kDrafts) || (!trees_ && depth != kDrafts)) {
+        throw std::logic_error("Muse DFlash2: an invalid draft batch");
+    }
     std::array<std::int32_t, 4 * kWordStep> words{};
     std::array<ops::SamplingConfig, kMaxLanes> configs{};
     for (std::size_t r = 0; r < anchors.size(); ++r) {
@@ -392,14 +397,18 @@ void DFlash2Drafter::draft(std::span<const Anchor> anchors, cudaStream_t stream)
         configs[r].temperature     = std::max(a.temperature, 0.0F);
         configs[r].seed            = a.seed;
         configs[r].full_vocabulary = a.temperature > 0.0F; // couple_draws reads the seed and the temperature
+        configs[r].top_k           = a.top_k;
+        configs[r].top_p           = a.top_p;
+        configs[r].min_p           = a.min_p;
     }
+    depth_ = depth;
     projected_ = {};
     upload_pinned(round_, words.data(), sizeof(words), stream);
     upload_pinned(configs_, configs.data(), anchors.size() * sizeof(configs[0]), stream);
-    if (anchors.size() <= draft_graphs_.size()) {
-        draft_graphs_[anchors.size() - 1]->executable.launch(stream);
+    if (const auto captured = std::ranges::find(depths_, depth); captured != depths_.end()) {
+        draft_graphs_[static_cast<std::size_t>(captured - depths_.begin()) * lanes_ + anchors.size() - 1]->executable.launch(stream);
     } else {
-        run_draft(static_cast<std::int32_t>(anchors.size()), stream);
+        run_draft(static_cast<std::int32_t>(anchors.size()), static_cast<std::int32_t>(depth), stream);
     }
 }
 
@@ -419,8 +428,12 @@ void DFlash2Drafter::write_commit(std::span<const Commit> rows, std::uint32_t wi
     upload_pinned(commit_, commit_words_.data(), (2 * kWordStep + rows.size() * width) * 4, stream);
 }
 
+void DFlash2Drafter::write_paths(std::size_t rows, cudaStream_t stream) {
+    upload_pinned(path_columns(), commit_words_.data() + path_words_, rows * kPathColumns * 4, stream);
+}
+
 void DFlash2Drafter::commit(std::span<const Commit> rows, const void* verified, std::uint32_t width, cudaStream_t stream) {
-    if (rows.empty() || rows.size() > kMaxCommitRows || width == 0 || width > verify_width_ || rows.size() * width > kMaxCommitColumns) {
+    if (rows.empty() || rows.size() > lanes_ || width == 0 || width > verify_width_ || rows.size() * width > kMaxCommitColumns) {
         throw std::logic_error("Muse DFlash2: an invalid commit batch");
     }
     write_commit(rows, width, stream);
@@ -433,31 +446,66 @@ void DFlash2Drafter::commit(std::span<const Commit> rows, const void* verified, 
     }
 }
 
-DFlash2Drafter::CommitGraphs* DFlash2Drafter::commit_graphs(std::size_t rows, const void* verified, std::uint32_t width) const noexcept {
-    if (rows > lanes_) {
-        const auto split = std::ranges::find(split_rows_, rows);
-        return verified != verified_ || width != split_width_ || split == split_rows_.end()
-                   ? nullptr : split_graphs_[static_cast<std::size_t>(split - split_rows_.begin())].get();
+void DFlash2Drafter::commit_paths(std::span<const Path> paths, const void* verified, std::uint32_t columns, cudaStream_t stream) {
+    if (paths.empty() || !trees_ || columns == 0 || columns > kMaxCommitColumns ||
+        std::ranges::any_of(paths, [&](const Path& p) { return std::ranges::any_of(p.columns, [&](std::uint8_t c) { return p.base + c >= columns; }); })) {
+        throw std::logic_error("Muse DFlash2: accepted columns outside their call");
     }
-    const auto captured = std::ranges::find(commit_widths_, width);
-    if (verified != verified_ || captured == commit_widths_.end()) { return nullptr; }
-    return commit_graphs_[static_cast<std::size_t>(captured - commit_widths_.begin()) * lanes_ + rows - 1].get();
+    const Projected ahead = std::exchange(projected_, {});
+    if (ahead.verified != verified || ahead.rows != 0 || ahead.width != columns) { launch_projection(0, verified, columns, stream); }
+    constexpr std::size_t kRows = kMaxCommitColumns / kPathColumns; // of a store
+    std::array<Commit, kRows> rows{};
+    std::size_t count  = 0;
+    const auto store = [&] {
+        write_commit(std::span(rows).first(count), kPathColumns, stream);
+        write_paths(count, stream);
+        if (count <= path_graphs_.size() && verified == verified_) {
+            path_graphs_[count - 1]->executable.launch(stream);
+        } else {
+            store_paths(static_cast<std::int32_t>(count), stream);
+        }
+        count = 0;
+    };
+    for (const Path& path : paths) {
+        for (std::size_t at = 0; at < path.columns.size(); at += kPathColumns) {
+            const auto part = path.columns.subspan(at, std::min<std::size_t>(kPathColumns, path.columns.size() - at));
+            for (std::size_t i = 0; i < kPathColumns; ++i) { // the columns past the count repeat its last one
+                commit_words_[path_words_ + count * kPathColumns + i] = static_cast<std::int32_t>(path.base + part[std::min(i, part.size() - 1)]);
+            }
+            rows[count++] = {path.lane, path.first + static_cast<std::uint32_t>(at), static_cast<std::uint32_t>(part.size())};
+            if (count == kRows) { store(); }
+        }
+    }
+    if (count != 0) { store(); }
+}
+
+DFlash2Drafter::CommitGraphs* DFlash2Drafter::commit_graphs(std::size_t rows, const void* verified, std::uint32_t width) const noexcept {
+    const auto captured = std::ranges::find_if(commit_graphs_, [&](const auto& g) { return g->rows == rows && g->width == width; });
+    return verified != verified_ || captured == commit_graphs_.end() ? nullptr : captured->get();
 }
 
 void DFlash2Drafter::launch_projection(std::size_t rows, const void* verified, std::uint32_t width, cudaStream_t stream) {
     if (CommitGraphs* const graphs = commit_graphs(rows, verified, width)) {
         graphs->project.executable.launch(stream);
+    } else if (rows == 0) {
+        project_tree(verified, static_cast<std::int32_t>(width), stream);
     } else {
         project_features(verified, static_cast<std::int32_t>(width), static_cast<std::int32_t>(rows), stream);
     }
 }
 
 void DFlash2Drafter::project(std::size_t rows, const void* verified, std::uint32_t width, cudaStream_t stream) {
-    if (rows == 0 || rows > kMaxCommitRows || width == 0 || width > verify_width_ || rows * width > kMaxCommitColumns) {
+    if (rows == 0 || rows > lanes_ || width == 0 || rows * width > kMaxCommitColumns) {
         throw std::logic_error("Muse DFlash2: an invalid commit batch");
     }
     launch_projection(rows, verified, width, stream);
     projected_ = {verified, rows, width};
+}
+
+void DFlash2Drafter::project_paths(const void* verified, std::uint32_t columns, cudaStream_t stream) {
+    if (!trees_ || columns == 0 || columns > kMaxCommitColumns) { throw std::logic_error("Muse DFlash2: an invalid tree call"); }
+    launch_projection(0, verified, columns, stream);
+    projected_ = {verified, 0, columns};
 }
 
 void DFlash2Drafter::append_rows(std::span<const Commit> rows, const void* features, std::uint32_t width, cudaStream_t stream) {

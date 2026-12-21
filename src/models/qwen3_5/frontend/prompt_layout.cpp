@@ -26,37 +26,6 @@ std::size_t find_marker(const text::TemplateOutput& output, std::string_view mar
 
 } // namespace
 
-std::optional<text::ByteSpan> unique_output_region(const text::TemplateOutput& output,
-                                                   std::uint32_t tag) {
-    std::optional<text::ByteSpan> result;
-    for (const auto& region : output.regions) {
-        if (region.tag != tag) continue;
-        if (result) return std::nullopt;
-        result = text::ByteSpan{region.begin, region.end};
-    }
-    return result;
-}
-
-std::optional<std::size_t> source_boundary(const text::TemplateOutput& output, std::uint32_t tag,
-                                           std::size_t offset) {
-    std::optional<std::size_t> result;
-    for (const auto& region : output.regions) {
-        if (region.tag != tag || !region.source_offset) continue;
-        const auto begin = *region.source_offset;
-        if (offset < begin || offset - begin > region.end - region.begin) continue;
-        const auto mapped = region.begin + offset - begin;
-        if (result && *result != mapped) return std::nullopt;
-        result = mapped;
-    }
-    for (const auto& mapping : output.boundary_mappings) {
-        if (mapping.tag != tag || offset < mapping.source_begin || offset > mapping.source_end)
-            continue;
-        if (result && *result != mapping.offset) return std::nullopt;
-        result = mapping.offset;
-    }
-    return result;
-}
-
 PromptLayout inspect_prompt_layout(const text::TemplateOutput& output,
                                    std::span<const Modality> media,
                                    const ReasoningFormat& reasoning) {
