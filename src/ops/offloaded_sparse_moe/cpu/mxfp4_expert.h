@@ -7,10 +7,12 @@
 // The record of geometry `shape` (H = shape.hidden, the latent; I = shape.intermediate) holds the up matrix [I, H],
 // then the down matrix [H, I], each as 16-row groups of K / 32 consecutive 272-byte units, one a 32-element block:
 // byte 32 q + 4 i + kk holds element 4 q + kk of rows i (low nibble) and i + 8 (high nibble), byte 256 + r the scale
-// word of row r (tools/artifact/codecs/mxfp4_expert.py). Columns arrive in the W4A16 CPU encoding (A16CpuBlock and its
-// narrow flags, w4a16_expert.h encode_a16): an MXFP4 block is two of its 16-element blocks.
+// word of row r (tools/artifact/codecs/mxfp4_expert.py). Columns arrive in the W4A16 CPU encoding (A16CpuBlock,
+// w4a16_expert.h encode_a16): an MXFP4 block is two of its 16-element blocks. A block's flag byte holds its narrow flag
+// (bit 0) and, from mxfp4_encode, one bit a zero quad: about half of the four-element groups the clamped ReLU² leaves
+// are zero, and the down rows leave them out. Rows whose live scale words span at most 26 binades sum in int64 on the
+// vector ISAs, wider ones in int128. Every ISA returns the same bits.
 
-#include "ops/common/exact_combine.h"
 #include "ops/offloaded_sparse_moe/cpu/w4a16_expert.h"
 
 #include <cstddef>
@@ -21,14 +23,11 @@ namespace infernix::ops::offloaded_moe {
 // The record geometry (kMistral5Shape, kMxfp4UnitBytes, mxfp4_up_bytes, mxfp4_down_bytes, mxfp4_record_bytes) is in
 // w4a4_expert.h beside the other expert geometries.
 
-// The exact R of rows [16 rg_begin, 16 rg_end) of one MXFP4 matrix (`matrix`: its row group 0; `blocks` = K / 32
-// units a row group) against `ncols` (1..kMaxColumns) columns of 2 `blocks` encoded blocks each (`acts[col]`, narrow
-// flags `narrow[col]`): r[(row - 16 rg_begin) * ncols + col], relative to e_ref[row - 16 rg_begin], an exponent at or
-// below the row's smallest live scale word (mxfp4_exact.h: any such gives the same outputs). Rows whose live words span
-// at most 26 binades sum in int64 on the vector ISAs, wider ones in int128; every ISA returns the same values.
-void mxfp4_row_sums(CpuIsa isa, const std::uint8_t* matrix, int blocks, int rg_begin, int rg_end,
-                    const A16CpuBlock* const* acts, const std::uint8_t* const* narrow, int ncols, exact::I128* r,
-                    int* e_ref, int prefetch_bytes = kDefaultPrefetchBytes);
+// encode_a16 of a BF16 column (its blocks, exponent and narrow flags), with the blocks' zero quads marked.
+int mxfp4_encode(const std::uint16_t* v, int n, A16CpuBlock* out, std::uint8_t* flags);
+
+// Marks the zero quads of `count` encoded blocks: bit 4 + q of flags[b] where elements 4 q..4 q + 3 of block b have X = 0.
+void mxfp4_mark_zeros(const A16CpuBlock* blocks, int count, std::uint8_t* flags);
 
 // The routed experts' clamped ReLU² of every BF16 input (table[u] = mxfp4::expert_relu2_bf16(u, clamp); `clamp` the
 // checkpoint's activation_tanh_clamp_scale), built once by a bank's owner: 65,536 entries.
@@ -42,16 +41,16 @@ void mxfp4_relu2_table(float clamp, std::uint16_t* table);
 void mxfp8_round(const std::uint16_t* v, int n, std::uint16_t* out);
 
 // Up rows [16 rg_begin, 16 rg_end) of a record (rg_end <= I / 16) through the clamped ReLU² (`relu2`, the bank's
-// mxfp4_relu2_table): h[col][row] in BF16. `x[col]`: H / 16 encoded blocks, narrow flags x_narrow[col], A16 exponent
+// mxfp4_relu2_table): h[col][row] in BF16. `x[col]`: H / 16 encoded blocks, flags x_flags[col], A16 exponent
 // x_emax[col].
 void mxfp4_up(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const A16CpuBlock* const* x,
-              const std::uint8_t* const* x_narrow, const int* x_emax, int ncols, int rg_begin, int rg_end,
+              const std::uint8_t* const* x_flags, const int* x_emax, int ncols, int rg_begin, int rg_end,
               const std::uint16_t* relu2, std::uint16_t* const* h, int prefetch_bytes = kDefaultPrefetchBytes);
 
 // Down rows [16 rg_begin, 16 rg_end) of a record (rg_end <= H / 16): y[col][row] in BF16. `h[col]`: I / 16 encoded
-// blocks, narrow flags h_narrow[col], A16 exponent h_emax[col].
+// blocks, flags h_flags[col] (either encoder's: without zero-quad bits every quad is summed), A16 exponent h_emax[col].
 void mxfp4_down(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const A16CpuBlock* const* h,
-                const std::uint8_t* const* h_narrow, const int* h_emax, int ncols, int rg_begin, int rg_end,
+                const std::uint8_t* const* h_flags, const int* h_emax, int ncols, int rg_begin, int rg_end,
                 std::uint16_t* const* y, int prefetch_bytes = kDefaultPrefetchBytes);
 
 } // namespace infernix::ops::offloaded_moe

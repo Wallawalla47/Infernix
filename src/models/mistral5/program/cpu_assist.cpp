@@ -75,7 +75,9 @@ eo::CpuRateReading measure(ProbeRecords records, const eo::CpuPlacement& placeme
 eo::SettledCpuRates rates(const EngineOptions& options, std::string identity,
                           const eo::CpuPlacement& placement, ProbeRecords records, float clamp) {
     const auto path = cpu_rate_path(options);
-    std::string key = eo::cpu_rate_machine_key() + " | " + identity + (options.a8_activations ? "|a8-team=" : "|a16-team=") + std::to_string(placement.workers);
+    // kernels=2: the 2026-12-21 team. A rate saved for an older one no longer describes this one.
+    std::string key = eo::cpu_rate_machine_key() + " | " + identity + "|kernels=2" +
+                      (options.a8_activations ? "|a8-team=" : "|a16-team=") + std::to_string(placement.workers);
     for (auto mask : placement.cpus) { key += "," + std::to_string(mask); }
     const auto prior = path.empty() ? std::nullopt : eo::load_cpu_rate_reference(path, key);
     if (prior && options.cpu_rates_saved) {

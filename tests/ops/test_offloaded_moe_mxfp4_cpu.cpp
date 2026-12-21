@@ -9,8 +9,8 @@
 // the clamped ReLU², h encoded under its own exponent, the down rows. Every ISA this host runs, at every width 1-8, must
 // return its bits for h and y: rows whose live scale words span 0-2, 26, 27-32 and 88 binades (the vector ISAs' int64
 // rows and the int128 ones, 88 near the converter's limit of 90 with sums past int64), dead blocks with scale words 3
-// and 246, all-dead rows, columns whose blocks are narrow and wide, and a
-// non-finite column (NaN outputs).
+// and 246, all-dead rows, columns whose blocks are narrow and wide, columns mostly of zeros (as the clamped ReLU² leaves
+// them), and a non-finite column (NaN outputs). Each with the blocks' zero quads marked (mxfp4_encode) and without.
 //
 // Mathematics. Oracle: the expert in FP64 from independently decoded weights (E2M1 value times 2^(e - 127)) over the
 // BF16 inputs as given. Criteria, fixed before the first run, on every finite output of the route at eight columns:
@@ -24,7 +24,8 @@
 // MXFP8 inputs. mxfp8_round against a search of every E4M3 value.
 //
 // Team. The worker team's MXFP4 round (CpuExpertTeam::Options::mxfp4) at 1, 3 and 16 workers gives the kernels'
-// bits for six jobs of 1-8 columns over three experts, as given and rounded to MXFP8. It refuses MXFP4 at another
+// bits for eight jobs of 1-8 columns over three experts, some reading the same input columns in another order or one of
+// them twice, as given and rounded to MXFP8, two rounds in a row. It refuses MXFP4 at another
 // geometry and Mistral 5's
 // geometry without MXFP4.
 //
@@ -46,6 +47,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <random>
+#include <span>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -67,7 +69,8 @@ void check(bool ok, const std::string& what) {
     }
 }
 
-// Columns: N(0, 1) (mostly narrow blocks), a 40-binade range (wide blocks), and column 4 with a NaN.
+// Columns: N(0, 1) (mostly narrow blocks), a 40-binade range (wide blocks), column 4 with a NaN, and from column 5 on
+// four elements of five zero.
 std::vector<std::vector<std::uint16_t>> make_columns(int k, int n, std::mt19937& rng) {
     std::normal_distribution<float> nd(0.0F, 1.0F);
     std::uniform_int_distribution<int> e(-30, 10);
@@ -77,6 +80,7 @@ std::vector<std::vector<std::uint16_t>> make_columns(int k, int n, std::mt19937&
             cols[c][j] = canon::f32_to_bf16_rn(c % 3 == 1 ? std::ldexp(nd(rng), e(rng)) : nd(rng));
         }
         if (c == 4) { cols[c][k / 2] = 0x7FC1U; }
+        if (c > 4) { for (auto& v : cols[c]) { if (rng() % 5 != 0) { v = 0; } } }
     }
     return cols;
 }
@@ -89,14 +93,15 @@ struct Encoded {
     std::vector<const std::uint8_t*> narrow_ptrs;
 };
 
-Encoded encode(const std::vector<std::vector<std::uint16_t>>& cols, int n) {
+Encoded encode(const std::vector<std::vector<std::uint16_t>>& cols, int n, bool zeros) {
     Encoded e;
     const int k = static_cast<int>(cols[0].size());
     e.blocks.assign(n, std::vector<moe::A16CpuBlock>(k / 16));
     e.narrow.assign(n, std::vector<std::uint8_t>(k / 16));
     e.emax.resize(n);
     for (int c = 0; c < n; ++c) {
-        e.emax[c] = moe::encode_a16(cols[c].data(), k, e.blocks[c].data(), e.narrow[c].data());
+        const auto encoder = zeros ? moe::mxfp4_encode : moe::encode_a16;
+        e.emax[c] = encoder(cols[c].data(), k, e.blocks[c].data(), e.narrow[c].data());
         e.ptrs.push_back(e.blocks[c].data());
         e.narrow_ptrs.push_back(e.narrow[c].data());
     }
@@ -227,14 +232,16 @@ void check_expert(const moe::ExpertShape& shape, const Plain& up, const Plain& d
     for (const moe::CpuIsa isa : {moe::CpuIsa::kScalar, moe::CpuIsa::kAvx2, moe::CpuIsa::kAvxVnni, moe::CpuIsa::kAvx512Vnni}) {
         if (!moe::cpu_isa_supported(isa)) { continue; }
         ++isas;
-        for (int n = 1; n <= moe::kMaxColumns; ++n) {
-            const Encoded x = encode(xs, n);
+        for (int pass = 0; pass < 2 * moe::kMaxColumns; ++pass) {
+            const int n      = pass / 2 + 1;
+            const bool zeros = pass % 2 != 0;
+            const Encoded x  = encode(xs, n, zeros);
             std::vector<std::vector<std::uint16_t>> h(n, std::vector<std::uint16_t>(shape.intermediate));
             std::vector<std::uint16_t*> hp;
             for (auto& v : h) { hp.push_back(v.data()); }
             moe::mxfp4_up(isa, shape, record.data(), x.ptrs.data(), x.narrow_ptrs.data(), x.emax.data(), n, 0,
                           shape.intermediate / 16, relu2.data(), hp.data());
-            const Encoded he = encode(h, n);
+            const Encoded he = encode(h, n, zeros);
             std::vector<std::vector<std::uint16_t>> y(n, std::vector<std::uint16_t>(shape.hidden));
             std::vector<std::uint16_t*> yp;
             for (auto& v : y) { yp.push_back(v.data()); }
@@ -246,8 +253,8 @@ void check_expert(const moe::ExpertShape& shape, const Plain& up, const Plain& d
                 for (int i = 0; i < shape.hidden; ++i) { bad_y += y[c][i] != y_ref[c][i]; }
                 if (bad_h != 0 || bad_y != 0) {
                     char what[192];
-                    std::snprintf(what, sizeof what, "%s, %s, width %d, column %d: %d h and %d y values differ from the exact expert",
-                                  label.c_str(), moe::cpu_isa_name(isa), n, c, bad_h, bad_y);
+                    std::snprintf(what, sizeof what, "%s, %s, width %d, zeros %smarked, column %d: %d h and %d y values differ from the exact expert",
+                                  label.c_str(), moe::cpu_isa_name(isa), n, zeros ? "" : "un", c, bad_h, bad_y);
                     check(false, what);
                 }
             }
@@ -317,24 +324,27 @@ void check_team(const std::vector<std::uint16_t>& relu2, std::mt19937& rng, bool
         pack(random_matrix(shape.intermediate, shape.hidden, wide, rng), records.back().data());
         pack(random_matrix(shape.hidden, shape.intermediate, wide, rng), records.back().data() + moe::mxfp4_up_bytes(shape));
     }
-    const int widths[] = {1, 3, 8, 2, 5, 1};
-    constexpr int kJobs = 6;
+    const int widths[] = {1, 3, 8, 2, 5, 1, 8, 3};
+    constexpr int kJobs = 8;
     std::vector<std::vector<std::vector<std::uint16_t>>> xs(kJobs), want(kJobs);
     std::vector<moe::CpuExpertJob> jobs(kJobs);
     for (int j = 0; j < kJobs; ++j) {
         const int n           = widths[j];
         const auto& record    = records[static_cast<std::size_t>(j) % records.size()];
         xs[static_cast<std::size_t>(j)] = make_columns(shape.hidden, n, rng);
+        // Jobs 6 and 7 read job 2's columns, from the last to the first, job 7 its last twice.
+        const auto source = [&](int c) { return j == 6 ? 7 - c : c == 2 ? 7 : 7 - c; };
+        if (j > 5) { for (int c = 0; c < n; ++c) { xs[static_cast<std::size_t>(j)][c] = xs[2][source(c)]; } }
         auto inputs = xs[static_cast<std::size_t>(j)];
         if (a8) { for (auto& v : inputs) { moe::mxfp8_round(v.data(), shape.hidden, v.data()); } }
-        const Encoded x = encode(inputs, n);
+        const Encoded x = encode(inputs, n, false);
         std::vector<std::vector<std::uint16_t>> h(n, std::vector<std::uint16_t>(shape.intermediate));
         std::vector<std::uint16_t*> hp;
         for (auto& v : h) { hp.push_back(v.data()); }
         moe::mxfp4_up(isa, shape, record.data(), x.ptrs.data(), x.narrow_ptrs.data(), x.emax.data(), n, 0,
                       shape.intermediate / 16, relu2.data(), hp.data());
         if (a8) { for (auto& v : h) { moe::mxfp8_round(v.data(), shape.intermediate, v.data()); } }
-        const Encoded he = encode(h, n);
+        const Encoded he = encode(h, n, false);
         auto& y = want[static_cast<std::size_t>(j)];
         y.assign(n, std::vector<std::uint16_t>(shape.hidden));
         std::vector<std::uint16_t*> yp;
@@ -344,7 +354,9 @@ void check_team(const std::vector<std::uint16_t>& relu2, std::mt19937& rng, bool
         jobs[static_cast<std::size_t>(j)].record = record.data();
         jobs[static_cast<std::size_t>(j)].ncols  = n;
         jobs[static_cast<std::size_t>(j)].a8     = a8;
-        for (int c = 0; c < n; ++c) { jobs[static_cast<std::size_t>(j)].x[c] = xs[static_cast<std::size_t>(j)][c].data(); }
+        for (int c = 0; c < n; ++c) {
+            jobs[static_cast<std::size_t>(j)].x[c] = j > 5 ? xs[2][source(c)].data() : xs[static_cast<std::size_t>(j)][c].data();
+        }
     }
     for (const int workers : {1, 3, 16}) {
         moe::CpuExpertTeam::Options options;
@@ -360,6 +372,8 @@ void check_team(const std::vector<std::uint16_t>& relu2, std::mt19937& rng, bool
         for (int j = 0; j < kJobs; ++j) {
             for (int c = 0; c < widths[j]; ++c) { jobs[static_cast<std::size_t>(j)].y[c] = out[static_cast<std::size_t>(j) * moe::kMaxColumns + c].data(); }
         }
+        team.run(std::span<const moe::CpuExpertJob>(jobs).subspan(5)); // another round first: its state must not stay
+        for (auto& v : out) { std::fill(v.begin(), v.end(), std::uint16_t{0xFFFFU}); }
         team.run(jobs);
         int bad = 0;
         for (int j = 0; j < kJobs; ++j) {
