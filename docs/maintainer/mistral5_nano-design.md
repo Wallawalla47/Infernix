@@ -178,7 +178,8 @@ as `weights_converted_at_load`.
 
 With less RAM, or with `--expert-ram-mib`, the engine reads part of the experts from the artifact, and their tails from a stripe on a
 second drive if there is one. A wide prompt borrows its workspace from the expert cache and returns it. Elastic memory control gives
-frames back when another program needs VRAM, and takes them again later. The KV capacity promised at startup does not change.
+frames back when another program needs VRAM, and takes them again later. With `--max-concurrency 1` the KV starts with 16,384 tokens of
+memory. The rest of the context's holds experts until a request needs it. The KV capacity promised at startup does not change.
 
 ## 8. Performance
 
@@ -195,8 +196,10 @@ frames back when another program needs VRAM, and takes them again later. The KV 
 - The `exact` column was measured on a slightly earlier build.
 - **Why prompts of 4K and 16K tokens take nearly as long** in the 8-bit sets. Both bring most of the experts over PCIe once. Copies are active for 1.60 of
   a 16K prompt's 1.90 traced seconds.
-- **A larger context.** With 262,144 tokens reserved the cache has 492 fewer frames. Decode was 1.5 % slower on the thinking prompt and
-  2.5 % on code (two pairs each).
+- **A larger context.** With 262,144 tokens in place of 8,192 and `--max-concurrency 1` the cache starts with 40 fewer frames, and decode was
+  0.6 % slower on the thinking prompt, within the spread. With more lanes all of the KV takes its memory at startup, 492 frames of it. That
+  had made decode 1.5 % slower on the thinking prompt and 2.5 % on code (one request, two pairs each).
+- **Later changes.** The table is from before the pass of 21 December ([section 16.6](#166-the-pass-of-21-december)).
 - **One million tokens.** All five codes hidden in a prompt of 1,039,413 tokens were found, one run each way. With INT8 KV and drafting the
   first token took 6 min 51 s and the reply ran at 193.3 tok/s. With BF16 KV and no drafts it was about 11 minutes and 128.5 tok/s.
 
@@ -540,6 +543,64 @@ were kept without a shown gain. Running every feature on every set, before and a
 
 The head screen changed none of 32 sampled replies on each set, and greedy tokens were the same over 16 requests of 256 tokens.
 
+### 16.5 CPU expert kernels
+
+The CPU's part of a decode miss was rewritten without changing a bit of its result. It plans each row's exponents and rounds each output with
+AVX2, leaves out groups of four activations that are all zero in the down projection, encodes an input column once a round however many
+experts read it, and hands out work without barriers. On real inputs 72 to 85 % of the values behind the ReLU² are zero.
+
+Microseconds a round on an i9-13900K with 16 workers (`infernix_mxfp4_team_bench`), 256 different records of random weights read from memory,
+the mean of two runs' medians:
+
+| Experts in the round | 1 column, before → after | 3 columns, before → after |
+|---:|---:|---:|
+| 1 | 94 → 53 | 143 → 73 |
+| 2 | 149 → 99 | 206 → 128 |
+| 4 | 247 → 189 | 376 → 235 |
+| 8 | 458 → 373 | 727 → 455 |
+| 16 | 849 → 741 | 1,411 → 893 |
+
+Sixteen real records, part of them in the CPU's caches, took 40 to 58 % less time. With one column and many experts, memory bandwidth is the
+limit. The times above are of the CPU kernels alone. In the engine, together with the smaller changes that had
+no switch, decode went up 6.9 % on new code, 4.7 % on the summary, 5.4 % after a prompt of 4,096 tokens and 1.8 % on the thinking prompt,
+the last within the spread.
+
+### 16.6 The pass of 21 December
+
+One build held each change behind a switch and was timed with and without it, forwards then backwards. The tokens were the same in every
+run. What was kept, by itself unless noted:
+
+| Change | Result |
+|---|---|
+| **Optional snapshots no longer end a prompt call.** They move to a call's own end or go. Boundaries that a later prompt is expected to resume from still end one | First reply to 12,507 served tokens 5.57 → 2.87 s, and to a second conversation on the same system prompt 1.57 → 0.97 s. Seven requests reused as many tokens as before |
+| **One lane's spare KV holds experts** (section 7) | At `--max-context 262144`, 7,669 frames in place of 7,217: decode +1.6 to +2.1 %, first tokens of short prompts 32 to 34 % sooner, of 24,000 tokens 0.7 % |
+| **The dense path's stream has the highest priority**, above the routed experts' beside it | First token 1.2 % sooner after 16,384 tokens, 5 % after 1,418 and 0.4 % later after 4,096. Decode +0.1 to +2.5 % |
+| **The prompt recurrence loads four tokens ahead**, on top of the priority | First token 1.3 % sooner after 16,384 tokens, level after 4,096 |
+| **Scoring keeps shared state on the GPU**, for the window that already waits, in the first pass | Two windows with a shared beginning 7.79 → 5.57 s, and 9.63 → 6.48 s with `--reproducible`. 27 MiB. Waiting callers are served in order |
+
+All of them together against the build before (`fc87f5363`), the mean of two runs' medians of three requests:
+
+| Case | Decode, before → after | First token | Whole request |
+|---|---:|---:|---:|
+| Explanation with thinking | 292.1 → 306.4 tok/s (+4.9 %) | 38 ms, level | −5.2 % |
+| New code | 387.1 → 406.4 tok/s (+5.0 %) | 67 ms, level | −4.4 % |
+| Summary, 1,418 tokens | 352.4 → 377.0 tok/s (+7.0 %) | 756 → 718 ms (−5.0 %) | −6.0 % |
+| Prompt of 4,096 tokens | 280.8 → 291.6 tok/s (+3.8 %) | **931 → 966 ms (+3.8 %)** | **+1.5 %** |
+| Prompt of 16,384 tokens | 382.6 → 413.4 tok/s (+8.1 %) | 1,516 → 1,481 ms (−2.3 %) | −3.4 % |
+| Thinking, 262,144 tokens reserved | 289.9 → 304.7 tok/s (+5.1 %) | 58 → 38 ms (−34.7 %) | −7.1 % |
+| Prompt of 24,000 tokens, 262,144 reserved | 226.3 → 231.2 tok/s (+2.2 %) | 2,420 → 2,355 ms (−2.7 %) | −2.5 % |
+| Served: first reply to 12,507 tokens | 172 → 196 tok/s (+14.2 %) | 5,513 → 2,881 ms (−47.7 %) | |
+| Served: four further turns | +4.2 to +6.7 % | −3.2 to +0.7 % | |
+| Served: a second conversation, same system prompt | +3.1 % | 1,566 → 955 ms (−39.0 %) | |
+| Served: returning an edited file, three requests | +2.6 to +7.1 % | −6.8 to −1.1 % | |
+
+Only the prompt of 16,384 tokens alternated with the build before. The other runs followed that build's by about 20 minutes on the same quiet
+machine.
+
+**The cost** is the first token after about 4,096 tokens: 4.1 % later on the first request, 3.9 % on the second and 1.0 % on the third. The
+faster CPU answers more of the misses while the cache fills, so fewer experts are copied and the next prompt misses 1 to 3 % more. That
+explains about half of it. The stream priority adds 0.4 %, and the rest is not attributed.
+
 ## 17. Tried and left out
 
 | Idea | Result |
@@ -554,6 +615,14 @@ The head screen changed none of 32 sampled replies on each set, and greedy token
 | Stopping the L2 warming when the CPU has answered | slower in 24 of 30 repeats |
 | Attention graphs bounded to one shard of keys | −1.2 to +1.5 %, little more than the unchanged control |
 | Sharing prompt expert weights across more rows | estimated only: the kernel is 13 % of a 16K prompt |
+| Copies of up to 31 tokens for a greedy request | three served requests to return an edited file +8, +5 and +27 %. After a prompt of 16,384 tokens decode was 21 to 27 % slower: a wide round needs many experts that the cache does not hold yet |
+| Swapping the expert cache by recent use | 17 to 21 % fewer misses in a replay that started empty. On the GPU the first tokens of short prompts came 75 to 91 % later and whole replies took 1.6 to 7.4 % longer |
+| The latent projection beside the router; the decode recurrence reading its state early; L2 warming without a CPU wait; redoing only the reached columns after a full screen | decode between −2.1 and +1.8 %, within the spread of up to 3.3 % |
+| Sizing the copies ahead of the routers by their use | 90 to 97 % are used anyway. First token 0.6 to 1.2 % later after 4,096 tokens |
+| The draft history reading the trunk's rows in place | first token 0.15 % sooner after 24,000 tokens |
+| A snapshot before a reply's first tool call | the next turn reused no more tokens |
+| Drafts only from spare KV pages | no fewer preemptions |
+| A min-p draw that reads only the screened rows | needs a 16-bit head and plain rounds, so the default never takes it. Not timed |
 
 ## 18. Open
 

@@ -70,8 +70,13 @@ RTX 5090 on PCIe Gen5 x8, Windows 11, one request, INT8 KV, the settings above (
 | Summary | 360 tok/s |
 | Explanation with thinking | 303 tok/s |
 
-A prompt of 4K tokens takes nearly as long as one of 16K because both bring most of the experts over PCIe once. Reserving a
-context of 262,144 tokens in place of 8,192 made decode 1.5 to 2.5 % slower, because the KV cache takes VRAM from the expert cache.
+A prompt of 4K tokens takes nearly as long as one of 16K because both bring most of the experts over PCIe once. With
+`--max-concurrency 1` a context of 262,144 tokens costs next to nothing until it fills: the KV cache starts small and its memory
+holds experts meanwhile. With more requests at once it is all reserved at startup, which took 1.5 to 2.5 % off decode.
+
+These figures are from before the changes of 21 December. Side by side with that build, decode is 2 to 8 % faster and the first
+reply to a served prompt of 12,500 tokens starts after 2.9 s in place of 5.5 s. The first token after 4,096 tokens comes up to
+4 % later ([all results](maintainer/mistral5_nano-design.md#166-the-pass-of-21-december)).
 
 ## Long contexts
 
