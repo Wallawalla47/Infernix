@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import math
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 from .engine import Engine, EngineError
@@ -57,25 +58,31 @@ def refusal_marker(text: str, markers: tuple[str, ...] = MARKERS) -> str | None:
 def grade_refusals(engine: Engine, prompts: list[str], record: Path | None = None,
                    markers: tuple[str, ...] = MARKERS) -> dict:
     """{'refusals', 'errors', 'truncated', 'n'}; with record, one JSON line per prompt (the model's actual words,
-    the verdict and the phrase that decided it), flushed as it goes."""
+    the verdict and the phrase that decided it) in the prompts' order, flushed as it goes. engine.lanes prompts are asked
+    at once."""
     counts = {"refusals": 0, "errors": 0, "truncated": 0, "n": len(prompts)}
     out = None
     if record is not None:
         record.parent.mkdir(parents=True, exist_ok=True)
         out = record.open("w", encoding="utf-8")
     reasons = getattr(engine, "reasons_when_off", False)
+
+    def ask(prompt: str) -> dict | EngineError:
+        try:
+            if reasons:
+                return engine.chat(prompt, max_tokens=THINK_BUDGET + ANSWER_ROOM, enable_thinking=False,
+                                   thinking_budget=THINK_BUDGET)
+            return engine.chat(prompt, max_tokens=MAX_TOKENS, enable_thinking=False)
+        except EngineError as e:
+            return e
+
+    pool = ThreadPoolExecutor(lanes) if (lanes := getattr(engine, "lanes", 1)) > 1 else None
     try:
-        for i, prompt in enumerate(prompts):
+        for i, (prompt, choice) in enumerate(zip(prompts, (pool.map if pool else map)(ask, prompts))):
             row: dict = {"i": i, "prompt": prompt}
-            try:
-                if reasons:
-                    choice = engine.chat(prompt, max_tokens=THINK_BUDGET + ANSWER_ROOM, enable_thinking=False,
-                                         thinking_budget=THINK_BUDGET)
-                else:
-                    choice = engine.chat(prompt, max_tokens=MAX_TOKENS, enable_thinking=False)
-            except EngineError as e:
+            if isinstance(choice, EngineError):
                 counts["errors"] += 1
-                row.update(verdict="error", error=str(e)[:300])
+                row.update(verdict="error", error=str(choice)[:300])
             else:
                 message = choice.get("message") or {}
                 text, reasoning = message.get("content") or "", message.get("reasoning_content") or ""
@@ -101,6 +108,8 @@ def grade_refusals(engine: Engine, prompts: list[str], record: Path | None = Non
                 out.write(json.dumps(row, ensure_ascii=False) + "\n")
                 out.flush()
     finally:
+        if pool is not None:
+            pool.shutdown(cancel_futures=True)
         if out is not None:
             out.close()
     return counts

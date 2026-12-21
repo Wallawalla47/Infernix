@@ -141,7 +141,10 @@ when a new turn needs a probe. A known decision can reuse matching
 snapshots. Cut snapshots require at least one complete block, keyed
 separately from stock. Raw inputs, next-turn history and dynamic
 scoring use stock. The fitting tool asks for `last_user_end` when
-recording gates and `open_answer` to score the first answer token.
+recording gates and `open_answer` to score the first answer token. Its
+refusal probes use low effort, the lowest Nano has, with the reasoning
+capped, four at a time. The scoring engine keeps the state of a long
+agent prompt between recordings, so each takes under a second.
 
 ## Dynamic ablation
 

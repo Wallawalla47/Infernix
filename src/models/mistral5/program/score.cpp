@@ -22,6 +22,8 @@ namespace {
 constexpr int kTile = 16;
 constexpr int kWidth = 3072;
 constexpr int kMaximumK = kMaximumScoreTopTokens;
+// The shortest shared beginning that scoring keeps for the next window.
+constexpr int kSharedWindow = 1024;
 
 void download(void* dest, const void* src, std::size_t words, cudaStream_t stream) {
     CUDA_CHECK(cudaMemcpyAsync(dest, src, words * sizeof(float), cudaMemcpyDeviceToHost, stream));
@@ -451,7 +453,32 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
         read_at = static_cast<int>(ends.back());
     }
 
+    // Windows with the same long beginning (an agent's system prompt
+    // and tools) compute it twice: the second one saves the recurrent
+    // state at its end and the later ones start there. The last token
+    // of a window was never fed.
+    const int fed = scored_.empty() ? 0 : static_cast<int>(scored_.size()) - 1;
+    const auto shared = std::mismatch(tokens.begin(), tokens.begin() + std::min(fed, n), scored_.begin()).first - tokens.begin();
+    const int limit = state_.attention.front().layer.kv.window.tags.data
+                          ? 0 // the exact window is a ring
+                          : std::min({static_cast<int>(shared), static_cast<int>(first) - 1, read_at}) / 64 * 64;
+    scored_.clear(); // a failure leaves nothing to continue from
+    if (saved_at_ > limit) { saved_at_ = 0; }
+    const int resumed = saved_at_;
+    const int split = limit - resumed >= kSharedWindow ? limit : 0;
+
     const auto stream = device_.stream;
+    // Every recurrent tensor with its place in the saved copy.
+    const auto each_state = [&](auto&& visit) {
+        std::size_t at = 0;
+        for (auto& r : state_.recurrent) {
+            for (Tensor* t : {&r.history, &r.recurrent}) {
+                visit(*t, at);
+                at += t->bytes();
+            }
+        }
+        return at;
+    };
     auto token_ids = plan_.ids.bind(backing_);
     auto positions = plan_.positions.bind(backing_);
     const auto pages = plan_.pages.bind(backing_);
@@ -462,10 +489,13 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
     try {
         // All valid KV and index rows are overwritten by ascending absolute
         // positions. Recurrent state and VQ hashes must not survive a job.
-        for (auto& r : state_.recurrent) {
-            CUDA_CHECK(cudaMemsetAsync(r.history.data, 0, r.history.bytes(), stream));
-            CUDA_CHECK(cudaMemsetAsync(r.recurrent.data, 0, r.recurrent.bytes(), stream));
-        }
+        each_state([&](Tensor& t, std::size_t at) {
+            if (resumed) {
+                CUDA_CHECK(cudaMemcpyAsync(t.data, saved_state_.data() + at, t.bytes(), cudaMemcpyHostToDevice, stream));
+            } else {
+                CUDA_CHECK(cudaMemsetAsync(t.data, 0, t.bytes(), stream));
+            }
+        });
         for (auto& a : state_.attention) {
             auto& tags = a.layer.kv.window.tags;
             if (tags.data) { CUDA_CHECK(cudaMemsetAsync(tags.data, 0, tags.bytes(), stream)); }
@@ -473,8 +503,17 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
         CUDA_CHECK(cudaMemsetAsync(invalid, 0, sizeof(int), stream));
         CUDA_CHECK(cudaMemcpyAsync(token_ids.data, tokens.data(), tokens.size_bytes(), cudaMemcpyHostToDevice, stream));
         const int begin = static_cast<int>(first) - 1;
-        for (int start = 0; start < n - 1; start += plan_.chunk) {
-            const int width = std::min(n - 1 - start, plan_.chunk);
+        for (int start = resumed, width = 0; start < n - 1; start += width) {
+            if (split && start == split) {
+                saved_at_ = 0;
+                saved_state_.resize(each_state([](Tensor&, std::size_t) {}));
+                each_state([&](Tensor& t, std::size_t at) {
+                    CUDA_CHECK(cudaMemcpyAsync(saved_state_.data() + at, t.data, t.bytes(), cudaMemcpyDeviceToHost, stream));
+                });
+                device_.synchronize();
+                saved_at_ = split;
+            }
+            width = std::min((start < split ? split : n - 1) - start, plan_.chunk);
             const auto pos = positions.slice(0, start, width);
             TrunkCall call{.recurrent = state_.recurrent, .attention = state_.attention, .residency = sources_};
             call.stock = plan_.dynamic_ablation;
@@ -562,6 +601,7 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
     if (flags_ && *static_cast<int*>(flags_->data())) {
         throw std::runtime_error("Mistral 5 key or value is outside packed BF16 range");
     }
+    scored_.assign(tokens.begin(), tokens.end());
     if (!features.empty()) {
         result.hidden_state_layers = static_cast<std::uint32_t>(model_.layers.size());
         result.hidden_states.reserve(features.size());

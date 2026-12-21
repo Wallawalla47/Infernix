@@ -2,11 +2,13 @@
 #include "infernix/engine.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <numeric>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -120,15 +122,65 @@ ScoreResult run(EngineOptions options) {
     return result;
 }
 
+// Windows with one long beginning: the third continues from the state
+// the second saved, and must give what it gives after another window.
+void run_shared(EngineOptions options) {
+    options.max_context = 8192;
+    options.kv_cache = KvCacheStorage::Int8Group64;
+    Engine engine(options);
+    check(engine.options().prefill_chunk == 4096, "scoring chunk");
+    const auto seed = engine.tokenize_text("The harbour kept its lights on while the last of the boats came in from the cold sea. ");
+    const auto window = [&](int shared, int tail, int salt) {
+        std::vector<TokenId> ids(shared + tail);
+        for (int i = 0; i < shared; ++i) { ids[i] = seed[(i + i / 97) % seed.size()]; }
+        for (int i = 0; i < tail; ++i) { ids[shared + i] = 2000 + salt * 100 + i; }
+        return ids;
+    };
+    const auto score = [&](const std::vector<TokenId>& ids) {
+        ScoreOptions query;
+        query.logits_positions = {0, 3};
+        query.prompt_hidden_states = true;
+        const auto began = std::chrono::steady_clock::now();
+        auto result = engine.score_tokens(ids, static_cast<std::uint32_t>(ids.size() - 4), query);
+        return std::pair{std::move(result), std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count()};
+    };
+    const auto same = [](const ScoreResult& a, const ScoreResult& b) {
+        return a.logits == b.logits && a.logprobs == b.logprobs && a.hidden_states == b.hidden_states;
+    };
+    const auto target = window(6000, 40, 3), other = window(0, 40, 9), shorter = window(3000, 40, 5);
+    (void)score(other);
+    const auto [fresh, whole] = score(target);
+    (void)score(other);
+    const auto brief = score(shorter).first;
+    (void)score(other);
+    (void)score(window(6000, 40, 1));
+    (void)score(window(6000, 70, 2));
+    const auto [resumed, rest] = score(target);
+    check(same(resumed, fresh), "a continued window differs");
+    check(same(score(target).first, fresh), "a repeated window differs");
+    // A shorter shared beginning than the saved one, then the long one.
+    check(same(score(shorter).first, brief), "a shorter shared beginning differs");
+    check(same(score(target).first, fresh), "the longer beginning differs after it");
+    std::printf("whole window %.2f s, continued %.2f s\n", whole, rest);
+    check(rest < 0.6 * whole, "the shared beginning was computed again");
+    std::printf("PASS shared windows, fast paths %d\n", options.fast_paths);
+}
+
 } // namespace
 
-int main() {
+int main(int argc, char** argv) {
     try {
         const auto* path = std::getenv("INFERNIX_TEST_MISTRAL5_FULL");
         if (!path || !*path) { return 77; }
         EngineOptions options;
         options.artifact_path = path;
         options.purpose = EnginePurpose::CausalScoring;
+        if (argc == 2 && std::string_view(argv[1]) == "--shared") {
+            run_shared(options);
+            options.fast_paths = false;
+            run_shared(options);
+            return 0;
+        }
         options.max_context = 65;
         options.prefill_chunk = 2;
         const auto a = run(options);

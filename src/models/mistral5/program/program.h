@@ -392,6 +392,11 @@ private:
     std::optional<VisionEvents> vision_events_;
     std::unique_ptr<PinnedHostBuffer> flags_;
     StateViews state_;
+    // Scoring: the last window, whose KV is still in place, and the
+    // recurrent state after its first `saved_at_` tokens.
+    std::vector<TokenId> scored_;
+    std::vector<std::byte> saved_state_;
+    int saved_at_ = 0;
     GdnReplayRecords records_;
     std::vector<ops::GdnReplayFoldPlan> folds_;
     // Destroy lane permits before the pool, and the pool before its backing.

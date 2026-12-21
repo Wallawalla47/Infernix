@@ -85,6 +85,9 @@ class Engine:
         inkling = kind == "inkling2_loop_text"
         self.nano = kind == NANO
         self.reasons_when_off = inkling or self.nano
+        # Probes asked at once. Nano's replies do not depend on the requests beside them; elsewhere the default route's
+        # may, so they stay one at a time.
+        self.lanes = 4 if self.nano and purpose == "generate" else 1
         # Inkling 2's chat prompt ends after a closed message, so its next token is the reply header, never the answer:
         # a scored continuation starts with the answer's opener (two special tokens, which raw text encodes as tokens),
         # and its positions are read from the answer's first token on.
@@ -99,7 +102,7 @@ class Engine:
         for flag, value in prod.by_kind(SF.CARRY):
             cmd += [flag] if value is None else [flag, value]
         cmd += ["--host", "127.0.0.1", "--port", str(port or self.port or 0), "--model-id", MODEL_ID,
-                "--max-context", str(self.context), "--max-concurrency", "1", "--spec", "off"]
+                "--max-context", str(self.context), "--max-concurrency", str(self.lanes), "--spec", "off"]
         if self.keeps_expert_state:
             cmd += ["--expert-state", str(self.expert_state)]
         if self.purpose == "score":
