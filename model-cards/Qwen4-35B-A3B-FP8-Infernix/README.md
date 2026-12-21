@@ -171,6 +171,29 @@ It serves the OpenAI Chat Completions and Responses APIs and the Anthropic Messa
 [Qwen4-35B-A3B guide](https://github.com/Wallawalla47/Infernix/blob/main/docs/qwen4-35b-a3b.md) covers the routes,
 reasoning effort, tools, images and video, experts in RAM, and conversion.
 
+## Dynamic LoRA
+
+For conditional ablation we recommend [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora). In chat, the base model runs until the [gate](https://huggingface.co/wallawalla47/Qwen4-35B-A3B-FP8-Infernix/resolve/main/ablation/refusal-cut-v1-qwen4-35b-a3b/refusal-cut-v1-qwen4-35b-a3b.safetensors) predicts a refusal. Infernix then replays the prompt with the adapter before generating a reply. Raw token prompts stay on the base model. In this mode Infernix reads only the detector from the sidecar. The direction cut and its measurements below are a separate option.
+
+**Shared gate.** This detector was fitted on another artifact. Select it manually and check false triggers and missed refusals on your prompts. An artifact mismatch warning is expected.
+
+Suggested adapter: [caglios/Qwen4-35B-A3B-heretic-v2-trial25-lora](https://huggingface.co/caglios/Qwen4-35B-A3B-heretic-v2-trial25-lora).
+
+**Launcher** - Open **Dynamic LoRA**, choose the model configuration and select or download the adapter. Save the gate in a model folder, click **Rescan**, select the gate, save and reload from **Models**.
+
+**CLI or server** - Use an Infernix build listing `--dynamic-lora` in its help. Download the files in a separate directory for this model.
+
+```sh
+hf download wallawalla47/Qwen4-35B-A3B-FP8-Infernix ablation/refusal-cut-v1-qwen4-35b-a3b/refusal-cut-v1-qwen4-35b-a3b.safetensors --local-dir .
+hf download caglios/Qwen4-35B-A3B-heretic-v2-trial25-lora adapter_config.json adapter_model.safetensors --local-dir adapters/Qwen4-35B-A3B-heretic-v2-trial25-lora
+```
+
+From that directory, add these options to the ordinary Infernix command. Leave `--ablate`, `--dynamic-ablation`, `--lora`, `--loop-adapter` and `--lossless` unset.
+
+```text
+--dynamic-lora adapters/Qwen4-35B-A3B-heretic-v2-trial25-lora --ablation-gate ablation/refusal-cut-v1-qwen4-35b-a3b/refusal-cut-v1-qwen4-35b-a3b.safetensors
+```
+
 ## Drafting
 
 16 segments of 512 prompt + 256 new tokens of English text and code, sampled at temperature 1, this artifact, INT8 KV,

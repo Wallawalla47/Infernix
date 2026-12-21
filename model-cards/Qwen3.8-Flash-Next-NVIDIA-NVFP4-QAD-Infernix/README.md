@@ -247,6 +247,28 @@ It serves the OpenAI Chat Completions and Responses APIs and the Anthropic Messa
 [Qwen3.8-Flash-Next guide](https://github.com/Wallawalla47/Infernix/blob/main/docs/qwen3_8-flash-next.md#nvidia-nvfp4-qad-checkpoint)
 for the options, KV formats and the SSD expert tier.
 
+## Dynamic LoRA
+
+For conditional ablation we recommend [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora). In chat, the base model runs until the [gate](https://huggingface.co/wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Infernix/resolve/main/ablation/refusal-cut-v2-q38-flash-next-qad/refusal-cut-v2-q38-flash-next-qad.safetensors) predicts a refusal. Infernix then replays the prompt with the adapter before generating a reply. Raw token prompts stay on the base model. In this mode Infernix reads only the detector from the sidecar. The direction cut and its measurements below are a separate option.
+
+**Shared gate.** This detector was fitted on another artifact. Select it manually and check false triggers and missed refusals on your prompts. An artifact mismatch warning is expected.
+
+Bring a compatible Flash-Next PEFT adapter without routed expert weights. We have no verified public recommendation for this model. Put `adapter_config.json` and `adapter_model.safetensors` in `adapters/my-adapter`.
+
+**Launcher** - Open **Dynamic LoRA**, choose the model configuration and select or download the adapter. Save the gate in a model folder, click **Rescan**, select the gate, save and reload from **Models**.
+
+**CLI or server** - Use an Infernix build listing `--dynamic-lora` in its help. Download the files in a separate directory for this model.
+
+```sh
+hf download wallawalla47/Qwen3.8-Flash-Next-NVIDIA-NVFP4-QAD-Infernix ablation/refusal-cut-v2-q38-flash-next-qad/refusal-cut-v2-q38-flash-next-qad.safetensors --local-dir .
+```
+
+From that directory, add these options to the ordinary Infernix command. Leave `--ablate`, `--dynamic-ablation`, `--lora`, `--loop-adapter` and `--lossless` unset.
+
+```text
+--dynamic-lora adapters/my-adapter --ablation-gate ablation/refusal-cut-v2-q38-flash-next-qad/refusal-cut-v2-q38-flash-next-qad.safetensors
+```
+
 ## Ablation sidecar
 
 `ablation/refusal-cut-v2-q38-flash-next-qad/` holds an optional refusal-cut sidecar (one file, 0.8 MB) for Infernix's

@@ -160,6 +160,27 @@ constraint. DSpark keeps drafting under a constraint, and on one request a text 
 within 0.5 % of the same turn free. `/v1/decide` answers its readout questions (`noul`, `choice`, `score`). See
 [constrained output and tool calls](https://github.com/Wallawalla47/Infernix/blob/main/docs/inkling2-mini.md#constrained-output-and-tool-calls).
 
+## Dynamic LoRA
+
+For conditional ablation we recommend [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora). In chat, the base model runs until the [gate](https://huggingface.co/wallawalla47/Inkling-2-Mini-Infernix/resolve/main/ablation/refusal-cut-v1-inkling2-mini/refusal-cut-v1-inkling2-mini.safetensors) predicts a refusal. Infernix then replays the prompt with the adapter before generating a reply. Raw token prompts stay on the base model. In this mode Infernix reads only the detector from the sidecar. The direction cut and its measurements below are a separate option.
+
+Suggested adapter: [OpenUncensored/Inkling-2-Mini-Uncensored-LoRA](https://huggingface.co/OpenUncensored/Inkling-2-Mini-Uncensored-LoRA).
+
+**Launcher** - Open **Dynamic LoRA**, choose the model configuration and select or download the adapter. Save the gate in a model folder, click **Rescan**, select the gate, save and reload from **Models**.
+
+**CLI or server** - Use an Infernix build listing `--dynamic-lora` in its help. Download the files in a separate directory for this model.
+
+```sh
+hf download wallawalla47/Inkling-2-Mini-Infernix ablation/refusal-cut-v1-inkling2-mini/refusal-cut-v1-inkling2-mini.safetensors --local-dir .
+hf download OpenUncensored/Inkling-2-Mini-Uncensored-LoRA adapter_config.json adapter_model.safetensors --local-dir adapters/Inkling-2-Mini-Uncensored-LoRA
+```
+
+From that directory, add these options to the ordinary Infernix command. Leave `--ablate`, `--dynamic-ablation`, `--lora`, `--loop-adapter` and `--lossless` unset.
+
+```text
+--dynamic-lora adapters/Inkling-2-Mini-Uncensored-LoRA --ablation-gate ablation/refusal-cut-v1-inkling2-mini/refusal-cut-v1-inkling2-mini.safetensors
+```
+
 ## Ablation sidecar
 
 The [`ablation/refusal-cut-v1-inkling2-mini`](ablation/refusal-cut-v1-inkling2-mini) folder holds a sidecar that makes this model refuse far less. Use it with

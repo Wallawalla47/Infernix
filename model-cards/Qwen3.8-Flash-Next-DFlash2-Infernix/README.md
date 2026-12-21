@@ -102,6 +102,10 @@ lane. With `--max-concurrency 2` or more, a request decoding alone speculates as
 requests share one proposal and verify up to two drafts each (the default `dflash2-pairs` fast path),
 and rounds of three or more decode without drafts.
 
+## Dynamic LoRA
+
+This is a drafter. Configure [Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora) on the target model using its gate and adapter. The drafter needs neither file.
+
 ## Quantization
 
 Converted from Inco AI's checkpoint (revision `a22a1744e85c17364dcc54a6a420af7135d4c7f6`) with

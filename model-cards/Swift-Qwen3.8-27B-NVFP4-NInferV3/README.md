@@ -176,6 +176,10 @@ command, with fixed draft lengths in place of `auto` (`--draft-tokens 7 --ngram-
 --ngram-min-match 12`) and the bare `--tolerant-tool-calls`; drop any option that engine's `ninfer-serve --help`
 does not list.
 
+## Dynamic LoRA
+
+Infernix supports [Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora) for this architecture. No gate is published here for this conversion. To enable conditional ablation, [fit a gate](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/ablate-fitting.md#export-a-gate) on this exact artifact and pair it with a compatible PEFT adapter trained for this checkpoint. Until then, use the ordinary launch command.
+
 ## Tested
 
 On 2026-10-11 on an RTX 5090 (Windows), at 32K context with DFlash2 (7 drafts), the proposal head and

@@ -188,6 +188,26 @@ and tuning. This artifact stores the checkpoint's own chat template; `--chat-tem
 (the maintained Qwen3.8 template, in the release zip's `chat_templates`) keeps a System message
 that arrives after the first turn in place.
 
+## Dynamic LoRA
+
+For conditional ablation we recommend [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora). In chat, the base model runs until the [gate](https://huggingface.co/wallawalla47/Qwen3.8-Flash-Next-FP8-Infernix/resolve/main/ablation/gate-v1/gate.safetensors) predicts a refusal. Infernix then replays the prompt with the adapter before generating a reply. Raw token prompts stay on the base model.
+
+Bring a compatible Flash-Next PEFT adapter without routed expert weights. We have no verified public recommendation for this model. Put `adapter_config.json` and `adapter_model.safetensors` in `adapters/my-adapter`.
+
+**Launcher** - Open **Dynamic LoRA**, choose the model configuration and select or download the adapter. Save the gate in a model folder, click **Rescan**, select the gate, save and reload from **Models**.
+
+**CLI or server** - Use an Infernix build listing `--dynamic-lora` in its help. Download the files in a separate directory for this model.
+
+```sh
+hf download wallawalla47/Qwen3.8-Flash-Next-FP8-Infernix ablation/gate-v1/gate.safetensors --local-dir .
+```
+
+From that directory, add these options to the ordinary Infernix command. Leave `--ablate`, `--dynamic-ablation`, `--lora`, `--loop-adapter` and `--lossless` unset.
+
+```text
+--dynamic-lora adapters/my-adapter --ablation-gate ablation/gate-v1/gate.safetensors
+```
+
 ## Quality
 
 On the 1M-token perplexity corpus (261,167 tokens, 4,096-token context with a 2,048 stride, INT8

@@ -109,6 +109,10 @@ without `--spec` (`--spec auto` takes MTP on this model).
   without it, as on the original.
 - `--reproducible` runs the bit-exact route, `--lossless` the correctly rounded one.
 
+## Dynamic LoRA
+
+This checkpoint is already uncensored. Run it as shown above without a gate or an extra uncensoring adapter. For conditional behavior, start with the original instruct model and use [Infernix Dynamic LoRA](https://github.com/Wallawalla47/Infernix/blob/d01979a7e143792b63ed996825db8ad0be472927/docs/lora.md#dynamic-lora) with a gate fitted to that model.
+
 ## Speed (RTX 5090, i9-13900K, 96 GB DDR5, PCIe 5.0 x8, one request)
 
 INT8 KV, fresh engine each run (empty expert cache), three texts; ranges are across the texts.
