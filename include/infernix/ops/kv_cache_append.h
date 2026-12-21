@@ -7,6 +7,7 @@
 #include <cuda_runtime.h>
 
 #include <cstdint>
+#include <span>
 
 namespace infernix::ops {
 
@@ -57,11 +58,11 @@ struct KVCacheAppendPrefixExecutionEnvelope {
  * and V as Vq2. Their exact FP32 encoders (nearest codeword of a fixed 2^16-point codebook, or
  * nearest level, after normalizing the row to unit RMS; S = FP16_RNE(|y|^2 / <y, c>) so the
  * reconstruction is unbiased along y) are specified in ops/kv_cache/vq2_codec.cuh and
- * q4_lloyd_codec.cuh. A view of these formats may carry an exact recent-key window
+ * q4_lloyd_codec.cuh. A view of Q4KeyVq2Value or Nvfp4Group16 may carry an exact recent-key window
  * (PagedKVWindowView): the append also writes, for every position below kKVWindowSinkTokens and
  * every position within the final kKVWindowRingTokens of the call, that position's window slot
- * (the INT8-G64 codes of y and a tag hashing the position and the stored codes); no other slot
- * changes.
+ * (the INT8-G64 codes of y and a tag: a hash of the position and the stored codes, for
+ * Nvfp4Group16 2 * position + 1); no other slot changes.
  *
  * Packed BF16 (Bf16Packed) represents exactly the BF16 cache mode's values - K as BF16, V as
  * FP16_RNE(BF16 input) - in 384 bytes a row and an 8-byte side record (the scale plane): per
@@ -95,7 +96,7 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
  * k/v are contiguous BF16 [256,Hkv,T,B] with Hkv 1, 2 or 4, positions is contiguous device I32 [T,B]
  * and table_rows contiguous device I32 [B]. Column (t,b) is stored at logical position
  * positions[t,b] through table row table_rows[b] with kv_cache_append's storage conversions, every
- * storage included. With a vector-quantized storage's exact window, each sequence's window slots
+ * storage included. With an exact window, each sequence's window slots
  * (row cache.window.slots[b]) are written as kv_cache_append writes them. Every row is chosen on the
  * device, so a captured call serves any assignment of sequences to rows.
  *
@@ -107,6 +108,15 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
 void kv_cache_append_batch(const Tensor& k, const Tensor& v, const Tensor& positions,
                            const Tensor& table_rows, PagedKVBatchLayerView cache, cudaStream_t stream,
                            const Tensor& column_failures = {});
+
+/**
+ * Moves the exact rows of one kept path into its lane's window, over every layer in one launch: columns [0, columns) of
+ * path `path` of held[l] (core/kv_window_rows.h, as qsa_attention or qsa_prepare wrote them) go, with their tags, to the
+ * slots of positions first_position + column in state slot `slot` of windows[l]. No other slot changes.
+ */
+void kv_window_commit_rows(std::span<const PagedKVWindowView> windows, std::span<const PagedKVWindowView> held,
+                           std::int32_t path, std::int32_t slot, std::int32_t first_position, std::int32_t columns,
+                           cudaStream_t stream);
 
 /**
  * Append device-selected BF16 prefixes to batched paged growing-cache storage.

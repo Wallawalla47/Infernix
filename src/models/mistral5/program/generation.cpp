@@ -204,8 +204,12 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
     // materialized and the selected graph verifies just their prefix.
     if (verify && !copied && !(batch == 1 && plan_.draft_min_p > 0)) { propose(sparse); }
     const auto ids = plan_.ids.bind(backing_).slice(0, 0, n);
-    for (auto& cache : state_.attention) {
-        if (cache.layer.kv.window.present()) { cache.layer.kv.window.slots = selectors; }
+    for (std::size_t i = 0; i < state_.attention.size(); ++i) {
+        auto& layer = state_.attention[i].layer;
+        if (!layer.kv.window.present()) { continue; }
+        // A tree's paths read their lane's window and keep their own rows (commit_path).
+        layer.kv.window.slots = tree ? plan_.path_slots.bind(backing_).slice(0, 0, batch) : selectors;
+        layer.held = tree ? held_rows(i, width, batch) : PagedKVWindowView{};
     }
     TrunkCall call{.recurrent = recurrent, .attention = state_.attention, .residency = sources_};
     call.prompt = prompt_math;

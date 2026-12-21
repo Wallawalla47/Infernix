@@ -2,6 +2,8 @@
 
 #include "models/qwen4/program/program_impl.h"
 
+#include "core/kv_window_rows.h"
+
 #include <limits>
 #include <stdexcept>
 
@@ -176,6 +178,8 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
     d.kv_layers = c.attention_layers + (d.mtp ? 1U : 0U);
     d.tails     = d.kv_layers * di * (r - 1) * lanes * 2;
     d.window    = prefix::kv_window_geometry(c, o.kv_cache, d.mtp, static_cast<std::uint32_t>(lanes)).bytes();
+    // A tree round's paths together verify at most max_width columns.
+    d.held_rows = d.window != 0 && d.tree_paths > 1 ? kv_window_rows_bytes(d.max_width, dim(c.attention.kv_heads)) : 0U;
 
     // Paged KV: one page group holds 64 positions of every attention layer.
     // The page group's planes, in the order the prefix cache's records also use.
@@ -472,7 +476,8 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
         (d.mtp ? part(mtp_column * W) + part(mtp_column) + part(mtp_column) + part(2ULL * di * W * lanes) : 0) +
         part(d.dflash_features) + part(d.dflash_ring) + part(d.drafter_pool);
     const std::uint64_t drafter_io = part(d.mtp_ones) + part(4ULL * d.mtp_io.words) + part(4ULL * d.dflash_io.words);
-    b.state   = part(d.gdn_bytes) + part(d.ple) + part(d.tails) + part(d.window) + part(d.records_bytes) +
+    b.state   = part(d.gdn_bytes) + part(d.ple) + part(d.tails) + part(d.window) +
+                part(d.held_rows * c.attention_layers) + part(d.records_bytes) +
                 part(d.ple_records) + part(d.qsa_records) + drafter_state;
     b.drafter = drafter_state + drafter_io;
     b.io = part(d.io.bytes) + part(d.pair_io) + part(d.embed_rows) + part(d.logits32) + part(d.logits16) + part(4ULL * d.tree_io.words) +
@@ -647,6 +652,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
         allocate(window_backing_, plan_.window, allocated);
         window_backing_.fill(0); // zero tags never match a row's (tags are odd)
     }
+    if (plan_.held_rows != 0) { allocate(held_backing_, plan_.held_rows * c_.attention_layers, allocated); }
 
     kv_geometry_ = prefix::kv_page_geometry(c_, options_.kv_cache, mtp_);
     if (plan_.kv_elastic) {

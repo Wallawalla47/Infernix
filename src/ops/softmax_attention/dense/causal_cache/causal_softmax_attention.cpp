@@ -295,8 +295,9 @@ StagedColumns stage_columns(Allocator& allocator, AttentionHeadGeometry geometry
 // column. Each row keeps the key partition and merge order its one-column call plans (for the
 // round's batch), and a row reads only keys at or before its own position, which the append wrote
 // exactly as the fused one-column append writes them; so every column's bits are unchanged. The
-// formats whose appended rows are independent per token take it; K4V2's exact window
-// keeps the column order. 27B NVFP4 DFlash2 7 drafts, --reproducible: +6.7 % decode (2026-10-28).
+// formats whose appended rows are independent per token take it, NVFP4's window slots with them (a
+// round's slots replace only keys a ring before it, which no column reads); K4V2 keeps the column
+// order. 27B NVFP4 DFlash2 7 drafts, --reproducible: +6.7 % decode (2026-10-28).
 constexpr std::int32_t kRowsPerCall = kMaximumBatchSize;
 
 bool verify_rows_attention(KvCacheStorage storage) {
@@ -413,8 +414,8 @@ std::size_t causal_softmax_attention_workspace_capacity_bytes(
         if (cache_storage == KvCacheStorage::Int8Group64)
             return detail::int8_kv_workspace_bytes(q_heads, batch_size, first, last, routed, sms);
         if (cache_storage == KvCacheStorage::Nvfp4Group16)
-            return detail::nvfp4_kv_workspace_bytes(q_heads, batch_size, first, last, routed, sms);
-        if (kv_storage_has_exact_window(cache_storage))
+            return detail::nvfp4_kv_workspace_bytes(q_heads, geometry.kv_heads, batch_size, first, last, routed, sms);
+        if (cache_storage == KvCacheStorage::Q4KeyVq2Value)
             return detail::vq_kv_workspace_bytes(q_heads, geometry.kv_heads, batch_size, first,
                                                  last, routed);
         return detail::k8v4_kv_workspace_bytes(q_heads, batch_size, first, last, routed, sms);
@@ -430,8 +431,9 @@ std::size_t causal_softmax_attention_workspace_capacity_bytes(
     (void)stage_columns(layout, geometry, max_width, batch_size, true);
     std::size_t one = routes(1, 1, column);
     if (verify_rows_attention(cache_storage)) {
-        // The rows variant: the round's table rows beside the widest rows call's partials.
+        // The rows variant: the round's table rows, and its window rows, beside the widest rows call's partials.
         (void)layout.alloc(DType::I32, {max_width * batch_size});
+        if (kv_storage_has_exact_window(cache_storage)) { (void)layout.alloc(DType::I32, {max_width * batch_size}); }
         const std::int32_t rows = std::min(kRowsPerCall, max_width * batch_size);
         one = std::max(one, cached_rows_workspace_bytes(cache_storage, q_heads, batch_size, rows,
                                                         column, execution.multiprocessor_count));
@@ -514,6 +516,11 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
             const std::int32_t rows = width * batch;
             Tensor table_rows       = workspace.alloc(DType::I32, {rows});
             detail::causal_column_table_rows_launch(kv_table_rows, table_rows, width, batch, stream);
+            Tensor window_rows; // the same expansion of a window's slots (none: one sequence's own planes)
+            if (cache.window.slots.data != nullptr) {
+                window_rows = workspace.alloc(DType::I32, {rows});
+                detail::causal_column_table_rows_launch(cache.window.slots, window_rows, width, batch, stream);
+            }
             detail::kv_cache_append_batch_launch(k, v, positions, valid_columns, kv_table_rows,
                                                  cache, stream);
             // Every format shares a launch's splits among a column's lanes (its partition's `proportional` share
@@ -538,8 +545,13 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
                 }
                 Tensor call_out(static_cast<unsigned char*>(staged.out.data) + first * qb,
                                 DType::BF16, {kHeadDim, geometry.query_heads, 1, count});
+                PagedKVBatchLayerView call_cache = cache;
+                if (window_rows.data != nullptr) {
+                    call_cache.window.slots =
+                        Tensor(static_cast<std::int32_t*>(window_rows.data) + first, DType::I32, {count});
+                }
                 cached_rows_attention(cache.storage, call_q, call_positions, call_valid, call_rows,
-                                      scale, cache, column_envelope, batch, workspace, call_out,
+                                      scale, call_cache, column_envelope, batch, workspace, call_out,
                                       execution);
             }
             const detail::CausalColumnPermutation output{staged.out.data, out.data,
@@ -606,7 +618,7 @@ void causal_softmax_attention(const Tensor& q, const Tensor& k, const Tensor& v,
         return;
     }
 
-    if (kv_storage_has_exact_window(cache.storage)) {
+    if (cache.storage == KvCacheStorage::Q4KeyVq2Value) {
         detail::vq_kv_append_attention(q, k, v, positions, valid_columns, kv_table_rows,
                                        tree_masks, scale, cache, envelope, workspace, out,
                                        execution.stream);
@@ -653,7 +665,7 @@ void causal_softmax_attention_cached(const Tensor& q, const Tensor& positions,
         return;
     }
 
-    if (kv_storage_has_exact_window(cache.storage)) {
+    if (cache.storage == KvCacheStorage::Q4KeyVq2Value) {
         detail::vq_kv_cached_attention(q, positions, scale, cache, envelope, workspace, out,
                                        execution.stream);
         return;

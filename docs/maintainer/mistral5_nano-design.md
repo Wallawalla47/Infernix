@@ -349,7 +349,7 @@ changes time only.
   the first two look good. It verifies the leading drafts that promise the most tokens for the measured time. Rounds of two to four
   requests verify one draft each, larger ones run plain.
 - **Copies.** In rounds of one request, up to seven tokens copied from the request's own text.
-- **Trees.** `--ngram-tree-nodes` and `--draft-tree-nodes` verify up to three paths, each as a row over the same lane. Both are options.
+- **Trees.** `--ngram-tree-nodes` and `--draft-tree-nodes` verify up to three paths, each as a row over the same lane. Both are options. With a KV format that has an exact window (`k4v2`, `nvfp4`), the paths read the lane's window and keep the exact rows of their own columns apart; the accepted path's go to the window (`commit_path`). `bf16p` takes no trees.
 - **Output.** A draft is kept only if it equals the target's own draw, whose noise depends on the seed and the position. So the tokens are
   plain decoding's, greedy or sampled. `--fast-path sampled-mtp-drafts` uses rejection sampling instead, which keeps the distribution but
   not the tokens of a seed.

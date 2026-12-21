@@ -1,6 +1,7 @@
 #pragma once
 #include "ops/softmax_attention/dense/causal_cache/nvfp4/tile_io.cuh"
 #include "ops/common/mbarrier.cuh"
+#include "ops/kv_cache/kv_window.cuh"
 #include "ops/softmax_attention/dense/causal_cache/nvfp4/schedule.cuh"
 #include "ops/softmax_attention/common/causal_epilogue.cuh"
 #include "ops/softmax_attention/common/causal_softmax.cuh"
@@ -13,11 +14,21 @@ struct Nvfp4KvBarriers {
     alignas(8) std::uint64_t v_empty;
 };
 
+// One role's stage rows of the CTA's KV head (kv_window.h) and how the tile's pass reads them; null codes: every key
+// reads its codes.
+struct Nvfp4KvStageRows {
+    const std::int8_t* codes;
+    const __half* scales;
+    int first; // the call's first position
+    KVWindowBand band;
+    bool band_codes;
+};
+
 template <typename Geometry, typename Schedule>
 __device__ __forceinline__ void
 nvfp4_kv_decode_tile(__half* destination, const std::uint8_t* cache,
                      const std::uint8_t* cache_scale, const std::int32_t* block_table, int kv_head,
-                     int tile_k0, int max_query_abs, int producer_tid) {
+                     int tile_k0, int max_query_abs, int producer_tid, const Nvfp4KvStageRows& stage) {
     constexpr int D               = 256;
     constexpr int Bc              = Schedule::kKeyRows;
     constexpr int GroupsPerTile   = Bc * kKVCacheNvfp4Groups;
@@ -33,7 +44,16 @@ nvfp4_kv_decode_tile(__half* destination, const std::uint8_t* cache,
         const int key     = tile_k0 + key_l;
         __half* target_lo = destination + key_l * D + causal_swizzle(key_l, d);
         __half* target_hi = destination + key_l * D + causal_swizzle(key_l, d + 8);
-        if (key <= max_query_abs) {
+        if (stage.codes != nullptr && !stage.band_codes &&
+            (key < kKVWindowSinkTokens || key >= stage.band.lo) && key <= max_query_abs) {
+            const int row = kv_window_stage_row(key, stage.first);
+            int4 lo, hi;
+            kv_window_dequant_f16x16(stage.codes + static_cast<std::int64_t>(row) * D + d,
+                                     stage.scales[row * kKVWindowGroups + group / 4], lo, hi);
+            store_vec(target_lo, lo);
+            store_vec(target_hi, hi);
+        } else if (key <= max_query_abs &&
+                   (!stage.band_codes || (key >= stage.band.lo && key < stage.band.hi))) {
             const std::int64_t code_offset = kv_cache_nvfp4_code_index<Geometry>(
                 physical_page, kv_head, d, page_offset0 + key_l);
             const std::int64_t scale_offset = kv_cache_nvfp4_scale_index<Geometry>(
@@ -49,13 +69,15 @@ nvfp4_kv_decode_tile(__half* destination, const std::uint8_t* cache,
     }
 }
 
+// With a stage (a call whose layer has a window) a key within the read rule of kv_window.cuh decodes from its INT8-G64
+// row, and a tile that some of the CTA's rows read exactly and others from codes (the band) takes a second pass.
 template <typename Geometry, typename Schedule, typename Metadata>
 __global__ __launch_bounds__(Schedule::kThreads, 1) void nvfp4_kv_tiled_mma_kernel(
     const __nv_bfloat16* __restrict__ q, const std::uint8_t* __restrict__ cache_k,
     const std::uint8_t* __restrict__ cache_v, const std::uint8_t* __restrict__ cache_k_scale,
     const std::uint8_t* __restrict__ cache_v_scale, Metadata metadata,
     const std::int32_t* __restrict__ positions, float scale, __nv_bfloat16* __restrict__ out,
-    std::int32_t width) {
+    std::int32_t width, KVWindowStage stage) {
     constexpr int D             = 256;
     constexpr int Br            = Schedule::kQueryRows;
     constexpr int Bc            = Schedule::kKeyRows;
@@ -91,6 +113,10 @@ __global__ __launch_bounds__(Schedule::kThreads, 1) void nvfp4_kv_tiled_mma_kern
     const int tile_rows             = min(Br, tokens - q0);
     const int max_query_abs         = base_pos + q0 + tile_rows - 1;
     const int key_blocks            = max_query_abs / Bc + 1;
+    const KVWindowBand band         = kv_window_band(base_pos + q0, max_query_abs, stage.k_codes != nullptr);
+    const int band_first            = band.lo / Bc;
+    const int band_blocks           = band.hi > band.lo ? (band.hi - 1) / Bc + 1 - band_first : 0;
+    const int passes                = key_blocks + band_blocks;
 
     if (tid == 0) {
         cta_mbarrier_init(&barriers->k_full, 1);
@@ -123,18 +149,27 @@ __global__ __launch_bounds__(Schedule::kThreads, 1) void nvfp4_kv_tiled_mma_kern
                      :
                      : "n"(Schedule::kProducerRegisters)
                      : "memory");
-        const int producer_tid = tid;
-        for (int kb = 0; kb < key_blocks; ++kb) {
-            const std::uint32_t empty_phase = 1U ^ static_cast<std::uint32_t>(kb & 1);
+        const int producer_tid     = tid;
+        const std::int64_t head_at = static_cast<std::int64_t>(kv_head) * stage.stride;
+        const auto rows_of         = [&](const std::int8_t* codes, const __half* scales, bool band_codes) {
+            return Nvfp4KvStageRows{codes == nullptr ? nullptr : codes + head_at * D,
+                                    scales + head_at * kKVWindowGroups, base_pos, band, band_codes};
+        };
+        for (int v = 0; v < passes; ++v) {
+            const KVWindowTilePass pass     = kv_window_tile_pass(v, band_first, band_blocks);
+            const int kb                    = pass.block;
+            const std::uint32_t empty_phase = 1U ^ static_cast<std::uint32_t>(v & 1);
             cta_mbarrier_wait(&barriers->k_empty, empty_phase);
             nvfp4_kv_decode_tile<Geometry, Schedule>(k_f16, cache_k, cache_k_scale, block_table,
-                                                     kv_head, kb * Bc, max_query_abs, producer_tid);
+                                                     kv_head, kb * Bc, max_query_abs, producer_tid,
+                                                     rows_of(stage.k_codes, stage.k_scales, pass.band_codes));
             asm volatile("bar.sync 1, %0;" : : "r"(Schedule::kProducerThreads) : "memory");
             if (producer_tid == 0) { cta_mbarrier_arrive(&barriers->k_full); }
 
             cta_mbarrier_wait(&barriers->v_empty, empty_phase);
             nvfp4_kv_decode_tile<Geometry, Schedule>(v_f16, cache_v, cache_v_scale, block_table,
-                                                     kv_head, kb * Bc, max_query_abs, producer_tid);
+                                                     kv_head, kb * Bc, max_query_abs, producer_tid,
+                                                     rows_of(stage.v_codes, stage.v_scales, pass.band_codes));
             asm volatile("bar.sync 1, %0;" : : "r"(Schedule::kProducerThreads) : "memory");
             if (producer_tid == 0) { cta_mbarrier_arrive(&barriers->v_full); }
         }
@@ -183,9 +218,10 @@ __global__ __launch_bounds__(Schedule::kThreads, 1) void nvfp4_kv_tiled_mma_kern
     float l1             = 0.0F;
     const float scale_l2 = scale * Log2E;
 
-    for (int kb = 0; kb < key_blocks; ++kb) {
-        const int k0                   = kb * Bc;
-        const std::uint32_t full_phase = static_cast<std::uint32_t>(kb & 1);
+    for (int v = 0; v < passes; ++v) {
+        const KVWindowTilePass pass    = kv_window_tile_pass(v, band_first, band_blocks);
+        const int k0                   = pass.block * Bc;
+        const std::uint32_t full_phase = static_cast<std::uint32_t>(v & 1);
         cta_mbarrier_wait(&barriers->k_full, full_phase);
 
         float score[QKNt][4];
@@ -235,7 +271,11 @@ __global__ __launch_bounds__(Schedule::kThreads, 1) void nvfp4_kv_tiled_mma_kern
         const int qrow1            = q0 + row1;
         const int qabs0            = qrow0 < tokens ? base_pos + qrow0 : -1;
         const int qabs1            = qrow1 < tokens ? base_pos + qrow1 : -1;
-        const bool full_score_tile = q0 + Br <= tokens && k0 + Bc - 1 <= base_pos + q0;
+        const bool full_score_tile = q0 + Br <= tokens && k0 + Bc - 1 <= base_pos + q0 &&
+                                     (k0 + Bc <= band.lo || k0 >= band.hi);
+        const auto counts          = [&](int key, int query) {
+            return key <= query && kv_window_pass_keeps(key, query, band, pass.band_codes);
+        };
         float bm0                  = -CUDART_INF_F;
         float bm1                  = -CUDART_INF_F;
         if (full_score_tile) {
@@ -249,10 +289,10 @@ __global__ __launch_bounds__(Schedule::kThreads, 1) void nvfp4_kv_tiled_mma_kern
             for (int nt = 0; nt < QKNt; ++nt) {
                 const int key0 = k0 + nt * 8 + 2 * lid;
                 const int key1 = key0 + 1;
-                score[nt][0]   = qrow0 < tokens && key0 <= qabs0 ? score[nt][0] : -CUDART_INF_F;
-                score[nt][1]   = qrow0 < tokens && key1 <= qabs0 ? score[nt][1] : -CUDART_INF_F;
-                score[nt][2]   = qrow1 < tokens && key0 <= qabs1 ? score[nt][2] : -CUDART_INF_F;
-                score[nt][3]   = qrow1 < tokens && key1 <= qabs1 ? score[nt][3] : -CUDART_INF_F;
+                score[nt][0]   = qrow0 < tokens && counts(key0, qabs0) ? score[nt][0] : -CUDART_INF_F;
+                score[nt][1]   = qrow0 < tokens && counts(key1, qabs0) ? score[nt][1] : -CUDART_INF_F;
+                score[nt][2]   = qrow1 < tokens && counts(key0, qabs1) ? score[nt][2] : -CUDART_INF_F;
+                score[nt][3]   = qrow1 < tokens && counts(key1, qabs1) ? score[nt][3] : -CUDART_INF_F;
                 bm0            = fmaxf(bm0, fmaxf(score[nt][0], score[nt][1]));
                 bm1            = fmaxf(bm1, fmaxf(score[nt][2], score[nt][3]));
             }

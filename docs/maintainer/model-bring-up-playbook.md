@@ -307,7 +307,7 @@ runtime. Split a row whenever its expected behaviour, implementation or evidence
 
 | Feature and source | Applicable artifact, route and conditions | Expected behaviour | Work and dependency | Check and evidence | Result |
 |---|---|---|---|---|---|
-| Example from Qwen4, fixed DFlash2 tree with K4V2 KV | Explicit tree size | Startup refuses it | Reuse validation | Exercise the refusal and check its reason | Pending |
+| Example from Qwen4, fixed DFlash2 tree with packed BF16 KV | Explicit tree size | Startup refuses it | Reuse validation | Exercise the refusal and check its reason | Pending |
 | Same configuration, automatic tree selection | Automatic size | Warn and verify chains | Reuse dispatch | Check warning and actual chain rounds | Pending |
 | Same drafter, supported KV and shape | Eligible tree forced in a test | Verify a tree and commit the accepted branch | Instantiate verifier and state updates | Count tree rounds and check committed state | Pending |
 

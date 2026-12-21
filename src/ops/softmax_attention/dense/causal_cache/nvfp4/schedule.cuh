@@ -2,14 +2,14 @@
 #include "ops/softmax_attention/common/causal_geometry.h"
 
 namespace infernix::ops::detail {
-template <int Tokens, int Warps, int Keys, int MinBlocks, bool Compact, bool Dynamic = true>
+template <int Tokens, int Warps, int Keys, int MinBlocks, bool Dynamic = true>
 struct Nvfp4KvGroupedMmaSchedule {
     static_assert(Tokens > 0 && Warps > 0 && Warps <= 16 && MinBlocks > 0);
     static_assert(Keys == 32 || Keys == 64);
     static constexpr int kTokenTile = Tokens, kWarps = Warps, kThreads = Warps * 32;
     static constexpr int kKeyRows = Keys, kMinBlocks = MinBlocks;
-    static constexpr bool kCompactKVStage = Compact, kDynamicArena = Dynamic;
-    static constexpr int kArenaBytes = (Compact ? 3 : 5) * Keys * 256;
+    static constexpr bool kDynamicArena = Dynamic;
+    static constexpr int kArenaBytes = 3 * Keys * 256;
 };
 
 // Four consumer warps each own 16 query rows; producer warps decode K/V concurrently.

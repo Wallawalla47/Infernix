@@ -998,7 +998,7 @@ boundaries ([engine architecture](engine-architecture.md)).
 | Cache policy algorithms (LFRU, shadow replay) | Program, behind a policy interface conformance-tested against `tools/expert_cache_replay` | `src/runtime/expert_offload/expert_cache.{h,cpp}` (shared with Qwen3.5, docs/maintainer/qwen3_5-122b-offload-design.md §7) |
 | Router + top-k + residency classification + prediction; narrow-route expert kernels (GPU and CPU); wide-route grouped GEMM; combine; the MTP drafter's masked routing | **Op family** `offloaded_sparse_moe` (closed contract: output = MoE(x) independent of residency; residency, agents and mailboxes are execution resources). The drafter's routing mask is a semantic input, because it changes the result. | `include/infernix/ops/offloaded_sparse_moe.h`, `src/ops/offloaded_sparse_moe/{route,gpu,cpu,wide}/` |
 | HC mixer and HC inject | Op `hyper_connection` | `include/infernix/ops/hyper_connection.h` |
-| QSA prep, index-key pooling, block select, sparse attention over every KV profile | Ops `qsa_prep`, `qsa_select`; extended `softmax_attention` consumer with the existing K4V2 window read rule | `include/infernix/ops/qsa.h` |
+| QSA prep, index-key pooling, block select, sparse attention over every KV profile | Ops `qsa_prep`, `qsa_select`; extended `softmax_attention` consumer with the existing K4V2 and NVFP4 window read rule | `include/infernix/ops/qsa.h` |
 | PLE gather, projections, gate and dilated conv (stateful) | Op `ple_ngram_injection` | `include/infernix/ops/ple.h` |
 | N-gram row ids | Model frontend `NgramHash::row_ids`, called by the Program on the host (§12.3); exact integer oracle in `infernix_qwen4_ngram_hash_test` | `src/models/qwen4/frontend/ngram_hash.*` |
 | Canonical routed-expert arithmetic: A4 quantizer, E2M1/E4M3 integer decode, int64 block accumulation, `exp_c` (one header compiled for CPU and GPU) | Op common code | `src/ops/common/canonical_math.h` |
@@ -1397,14 +1397,14 @@ of this machine run, and it is optimized first. The other profiles follow in thi
 | `bf16p` (`bf16`'s values, packed losslessly; §19.3.48) | 784 B | 21.2 KB | 0.70 / 2.78 / 5.56 GB |
 | **`int8` (INT8-G64), primary** | 528 B | 14.6 KB | 0.48 / 1.91 / 3.82 GB |
 | `fp8` (E4M3FN-row256) | 516 B | 14.2 KB | 0.47 / 1.87 / 3.74 GB |
-| `nvfp4` (NVFP4-G16) | 288 B | 8.3 KB | 0.27 / 1.09 / 2.18 GB |
+| `nvfp4` (NVFP4-G16) | 288 B | 8.3 KB | 0.27 / 1.09 / 2.18 GB, plus a 15 MB exact window per sequence |
 | `k8v4` (FP8 K, NVFP4 V) | 402 B | 11.3 KB | 0.37 / 1.48 / 2.96 GB |
 | `k4v2` (4-bit Lloyd-Max K, VQ2 V) | 196 B | 5.9 KB | 0.19 / 0.78 / 1.55 GB, plus a 15 MB exact window per sequence |
 
 How each part handles the profiles:
 
 - **Append (K2b)** writes K/V through the existing per-profile append routines, including the
-  K4V2 exact-window slots ([paged KV §9.3](paged-kv-cache.md#93-k4v2-exact-recent-key-window)).
+  K4V2 and NVFP4 exact-window slots ([paged KV §9.3](paged-kv-cache.md#93-the-exact-recent-key-window-of-k4v2-and-nvfp4)).
   Stored codes are therefore identical to the dense-attention models'.
 - **Decode attention (K3b).**
   - It walks the selected 4-token blocks through the block table and loads each block with a
@@ -1415,7 +1415,7 @@ How each part handles the profiles:
   - The loaders reuse the dequantization routines of the existing `softmax_attention` consumers.
     Only the gather and the online softmax are new, and they are shared by every profile.
   - Split-K over the selected blocks merges partials in fixed order.
-- **Exact window.** For K4V2, a selected key at position j is read from the exact INT8-G64
+- **Exact window.** For K4V2 and NVFP4, a selected key at position j is read from the exact INT8-G64
   window when j < 64 or j ≥ q − 768 and its slot tag matches, and from codes otherwise. That is the
   existing position-only rule, so the representation does not depend on how the context was
   chunked.
@@ -1826,7 +1826,7 @@ This design adopts the same idea in Infernix's paged-KV terms, for every KV prof
   - Missed blocks are fetched zero-copy inside the attention kernel. A block is 4 tokens × 2 KV
     heads in the profile's bytes per layer: 4.2 KB with `int8`, 8 KB with `bf16`, 1 KB with
     `vq2`. The fetch is latency-bound, not bandwidth-bound.
-  - The K4V2 exact window is sequence state and stays on the device.
+  - The exact window (K4V2, NVFP4) is sequence state and stays on the device.
 - **Writes** go to both copies at append time.
 - **Enabling.** The tier is configured when `--max-context` exceeds a threshold (64K by default,
   fixed in M8 by measurement), as in the primary configuration. Below it, KV is fully
@@ -10208,7 +10208,7 @@ For comparison, int8 ran 4,773 tok/s (old kernel: 4,914).
   MTP rates differ with each profile's draft acceptance, single run each.
 
 **vq2 and k4v2.** These use the exact INT8-G64 recent-key window
-([paged KV §9.3](paged-kv-cache.md#93-k4v2-exact-recent-key-window)). A selected key j of
+([paged KV §9.3](paged-kv-cache.md#93-the-exact-recent-key-window-of-k4v2-and-nvfp4)). A selected key j of
 query p is read exactly when `vq_exact_key(j, p)` holds (j < 64 or j ≥ p − 768) and its row
 matches the stored codes; otherwise its codes are read. As built, mirroring Qwen3.5:
 - **Program.** One window plane set per KV layer (Main Text and MTP), each plane `[leading, 1,088

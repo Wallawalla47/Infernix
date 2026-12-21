@@ -24,7 +24,7 @@ configuration. [DFlash](dflash.md) owns the drafter and the chain round it exten
   n-gram trees do not.
 - Every KV storage (`bf16`, `int8`, `fp8`, `nvfp4`, `k8v4`, `k4v2`): each format's grouped
   and parallel verification attention applies per-row ancestor masks, and compaction moves every
-  stored plane. For `k4v2` it also moves each accepted column's exact-window slot in the
+  stored plane. For `k4v2` and `nvfp4` it also moves each accepted column's exact-window slot in the
   row's StateImage slot, re-tagged for the destination position (cleared when the source slot no
   longer matches its codes).
 - Single FP8, NVFP4 or Q8 GDN input projections (the tree convolution reads ancestors from the
@@ -500,7 +500,10 @@ pages and table rows.
    leaves them unchanged) and the lane's KV pages. Side row r maps the round's positions (one or two
    64-position pages) to two pages of its own through a table row of its own: the lane's mapping
    copied on the device, with the lane's last pages copied into its own first (copy-on-write, one
-   batched copy of every plane).
+   batched copy of every plane). On a KV storage with an exact recent-key window
+   ([paged KV cache](paged-kv-cache.md), 9.3) the rows share the lane's window, which has one slot a position, so
+   none of them writes it: each keeps the exact rows of its own columns in a held block (`QsaKVLayer::held`,
+   `core/kv_window_rows.h`; 536 B a column, KV head and layer) and reads them there, and older keys from the window.
 2. The forward runs R rows x W columns, as a chain round of R rows, through a view of the GDN
    records of R rows of W columns a layer (within a one-row round's storage): on resident experts as
    its shape's CUDA Graph, on offloaded experts uncaptured (below). Each tree
@@ -511,7 +514,9 @@ pages and table rows.
    one-row round of width W: its GDN records moved into the one-row view (every layer and plane in one launch,
    core::promote_gdn_replay_row; nothing when the layout is already the commit's), its PLE
    and QSA records, MTP residual columns and DFlash2 features copied into place, and for a side row
-   its pages (K/V of every attention layer, MTP cells, pooled keys) copied over the lane's. The
+   its pages (K/V of every attention layer, MTP cells, pooled keys) copied over the lane's. With a window the
+   row's held rows go to the slots of their positions, every layer in one launch
+   (`ops::kv_window_commit_rows`), which leaves the window as a chain round of that path would. The
    commit, the MTP catch-up and the DFlash2 context are a one-row round's, unchanged.
 
 A path row costs its whole path: columns shared by several paths are computed once per path, and
@@ -525,8 +530,11 @@ resident experts (Qwen4-35B-A3B in VRAM) a tree option adds a graph per shape th
 paths, R x W <= 16 columns: 11, and 11 more for the screened head's rounds), captured at startup and
 counted in the plan's graph bound. On the NVFP4 Dense8 (one greedy request, every round a DFlash2 tree of two paths,
 two repetitions, 2026-12-08) a captured tree round took 11.6 ms, an eager one 15.8 ms and a chain round 6.3 ms; the
-captured and eager arms gave the same tokens. KV storages with a per-lane exact window
-(`k4v2`) or per-row packed flags (`bf16p`) are refused, as is the lossless route.
+captured and eager arms gave the same tokens. The KV storage with per-row packed flags (`bf16p`) is refused, as
+is the lossless route. `k4v2` is refused too (owner's call, 2026-12-21): on the NVFP4 Dense8 every tree row, promoted
+record and window row was exact, but one of the real test's two greedy answers had 4 tokens above 1 nat of regret
+against its chain's 1, where the test allows 3, on every run. INT8's counts differ as much either way (0 against 4, 2
+against 0), so that may be chance; two answers cannot tell. `k4v2`'s DFlash2 trees pass every criterion and stay.
 
 **Qwen3.5 family gain gate.** A request learns its tree rounds' tokens over its copies' alone (the
 copy stops where the accepted path left it, or goes on past the tree's main chain at the request's
@@ -599,7 +607,7 @@ with a warning, and the plan reserves nothing for trees.
 **`auto` and refusals.** `--draft-tree-nodes auto` gives each tree the most columns its paths hold (above) where trees
 can run; elsewhere the start verifies chains with a warning (the resolved options report `draft_tree_auto` false),
 where an N is refused: a first entry of 0, MTP (its trees are leaves only, each a whole path row), the reproducible
-route (a tree round follows measured times), `k4v2` and `bf16p` KV, and the lossless route. Request statistics
+route (a tree round follows measured times), `bf16p` KV, and the lossless route. Request statistics
 count `tree_rounds`, `tree_side_rounds` and `tree_side_accepted_tokens`.
 
 ## Muse Glimmer 1.5 trees

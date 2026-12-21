@@ -103,6 +103,8 @@ struct PromptShape<KvCacheStorage::Fp8E4M3Row256> {
     static constexpr int Warps = 4;
     static constexpr Code Key = Code::Fp8, Value = Code::Fp8;
 };
+// With a window (vq_window.cuh) a tile's exact rows take the place of their code rows: a row's K and V codes are as long
+// as one INT8-G64 row, so the K row is gathered with the tile and the V row over it once the tile's scores are taken.
 template <>
 struct PromptShape<KvCacheStorage::Nvfp4Group16> {
     static constexpr int Vq    = 0;
@@ -295,6 +297,8 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
     constexpr float Log2E       = 1.4426950408889634074f;
     constexpr unsigned FullMask = 0xffffffffu;
     static_assert(!Split || (Stages == 1 && Shape::Vq == 0), "the split stage serves one-stage scalar storages");
+    // The split stage gathers a tile's keys while the last tile's values are unread, so it serves calls without a window.
+    constexpr bool WindowRows = Storage == KvCacheStorage::Nvfp4Group16 && !Split;
     extern __shared__ __align__(16) unsigned char smem[];
 
     const int t = static_cast<int>(blockIdx.x), kv_head = static_cast<int>(blockIdx.y);
@@ -312,7 +316,8 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
     const std::int32_t* list  = selected + static_cast<std::size_t>(t) * top_blocks;
     unsigned char* q_s        = smem;
     const int call_first = positions[(t / width) * width];
-    const int window_row = vq.slots != nullptr ? vq.slots[t / width] : 0;
+    const int sequence   = t / width;
+    const int window_row = vq.slots != nullptr ? vq.slots[sequence] : 0;
     unsigned char* stages  = smem + kQRow * kRows + warp * (Stages * S::Bytes + S::Scratch);
     unsigned char* scratch = stages + Stages * S::Bytes;
     const int tiles        = (total + kTile - 1) / kTile;
@@ -326,13 +331,25 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
     struct Located {
         bool valid;
         int token, id;
+        QsaExactRow exact; // NVFP4 with a window: how the query reads the token
     };
     const auto locate = [&](int i) {
         const int index  = i * kTile + (lane & 15);
         const bool valid = index < total;
         const int token  = valid ? attended_token(index, count, list, ratio, p) : 0;
-        return Located{valid, token, table[token >> kPagedKVPageShift]};
+        QsaExactRow exact{0, 0};
+        if constexpr (WindowRows) {
+            if (valid) { exact = nvfp4_exact_row(vq, token, p, call_first, sequence, window_row, kv_head, kv_heads); }
+        }
+        return Located{valid, token, table[token >> kPagedKVPageShift], exact};
     };
+
+    // Of stage s: the rows read exactly (bit r), and lane l's row l % 16 of the window or staged V plane. One variable a
+    // stage: an array indexed by the stage would live in local memory.
+    static_assert(Stages <= 2);
+    unsigned exact_rows_a = 0, exact_rows_b = 0;
+    const std::int8_t *exact_values_a = nullptr, *exact_values_b = nullptr;
+    const auto exact_rows_of = [&](int s) { return Stages == 1 || s == 0 ? exact_rows_a : exact_rows_b; };
 
     // Gathers the located tile's keys, values and scales (`part`: both, or only the keys or the values
     // with their scales) into stage s as one cp.async group; tokens past the column's list are
@@ -383,7 +400,7 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
                       std::integral_constant<int, kKVCacheVq2CodeBytes>{}, std::false_type{});
             const int mode = valid ? vq_read_mode(vq, token, p, call_first) : 0;
             std::int64_t exact = 0;
-            if (mode == 2) { exact = vq_staged_row(vq, kv_head, token - call_first); }
+            if (mode == 2) { exact = vq_staged_row(vq, sequence, kv_head, kv_heads, token - call_first); }
             if (mode == 1) { exact = vq_window_row(window_row, kv_head, kv_heads, kv_window_slot(token)); }
             const std::int8_t* ek = mode == 2 ? vq.staged_k_codes : vq.k_codes;
             const std::int8_t* ev = mode == 2 ? vq.staged_v_codes : vq.v_codes;
@@ -441,6 +458,37 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
             cp_commit();
             return;
         }
+        if constexpr (WindowRows) {
+            const bool staged    = at.exact.mode == 2;
+            const auto* exact_k  = reinterpret_cast<const unsigned char*>((staged ? vq.staged_k_codes : vq.k_codes) +
+                                                                         at.exact.row * kD);
+            const auto* exact_v  = (staged ? vq.staged_v_codes : vq.v_codes) + at.exact.row * kD;
+            const unsigned mask  = __ballot_sync(FullMask, at.exact.mode != 0) & 0xffffu;
+            if (Stages == 1 || s == 0) {
+                exact_rows_a = mask, exact_values_a = exact_v;
+            } else {
+                exact_rows_b = mask, exact_values_b = exact_v;
+            }
+            const bool own_exact = at.exact.mode != 0;
+            rows(k_s, own_exact ? exact_k : k_plane + row_at * K::Bytes, std::integral_constant<int, K::Bytes>{});
+            rows(v_s, own_exact ? exact_k + K::Bytes : v_plane + row_at * V::Bytes,
+                 std::integral_constant<int, V::Bytes>{});
+            const int role     = lane >> 4;
+            unsigned char* dst = k_s + (role ? S::ValueScales : S::KeyScales) + row * 16;
+            if (own_exact) {
+                const __half* groups = staged ? (role ? vq.staged_v_scales : vq.staged_k_scales)
+                                              : (role ? vq.v_scales : vq.k_scales);
+                cp_async<8>(dst, groups + at.exact.row * kKVWindowGroups);
+            } else {
+                int scale_page;
+                const auto* base = static_cast<const unsigned char*>(
+                    role ? qsa_space_plane(spaces, v_scales, spaces.host_v_scale, spaces.lent_v_scale, id, scale_page)
+                         : qsa_space_plane(spaces, k_scales, spaces.host_k_scale, spaces.lent_k_scale, id, scale_page));
+                cp_async_zfill<16>(dst, base + 16 * row_at, valid ? 16 : 0);
+            }
+            cp_commit();
+            return;
+        }
         if constexpr (Ks) { rows(k_s, k_plane + row_at * K::Bytes, std::integral_constant<int, K::Bytes>{}); }
         if constexpr (Vs) { rows(v_s, v_plane + row_at * V::Bytes, std::integral_constant<int, V::Bytes>{}); }
         if constexpr ((Ks && K::ScaleSlot > 0) || (Vs && V::ScaleSlot > 0) || S::Parity) {
@@ -480,6 +528,34 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
             }
         }
         cp_commit();
+    };
+
+    // Stage s's exact V rows, over the K rows its scores are done with. The wait also takes the next tile's gather.
+    [[maybe_unused]] const auto load_exact_values = [&](int s) {
+        __syncwarp();
+        const unsigned mask = exact_rows_of(s);
+        const auto own =
+            reinterpret_cast<unsigned long long>(Stages == 1 || s == 0 ? exact_values_a : exact_values_b);
+#pragma unroll
+        for (int j = 0; j < kTile * (kD / 16) / 32; ++j) {
+            const int chunk = lane + 32 * j;
+            const int r = chunk / (kD / 16), c = chunk % (kD / 16);
+            const auto* src = reinterpret_cast<const unsigned char*>(__shfl_sync(FullMask, own, r));
+            if (((mask >> r) & 1U) == 0) { continue; }
+            unsigned char* half = stages + s * S::Bytes + (c < 8 ? 0 : S::Values);
+            cp_async<16, Cache::cg>(half + swizzled(r, kD / 2, c & 7), src + 16 * c);
+        }
+        cp_commit();
+        cp_wait<0>();
+        __syncwarp();
+    };
+    // Dimensions d .. d + 7 (d a multiple of eight) of stage s's exact row `row`, times their group scale, in FP16.
+    [[maybe_unused]] const auto exact_f16x8 = [&](int s, int row, int d, int scales_at) {
+        const unsigned char* base = stages + s * S::Bytes;
+        const int chunk           = d >> 4;
+        const unsigned char* half = base + (chunk < 8 ? 0 : S::Values);
+        const __half group        = reinterpret_cast<const __half*>(base + scales_at + row * 16)[d >> 6];
+        return kv_window_dequant_f16x8(load_vec<int2>(half + swizzled(row, kD / 2, chunk & 7) + (d & 15)), group);
     };
 
     // The split stage's first tile: gathered while the query rows are staged.
@@ -628,6 +704,12 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
                     const __half2 s2 = __halves2half2(sc, sc);
 #pragma unroll
                     for (int byte = 0; byte < 4; ++byte) { b[nt][byte] = e2m1x2_times((r[nt] >> (8 * byte)) & 0xffu, s2); }
+                    if constexpr (WindowRows) {
+                        if (((exact_rows_of(s) >> key) & 1U) != 0) {
+                            const int4 exact = exact_f16x8(s, key, 32 * c + 8 * lid, S::KeyScales);
+                            b[nt][0] = exact.x, b[nt][1] = exact.y, b[nt][2] = exact.z, b[nt][3] = exact.w;
+                        }
+                    }
                 }
 #pragma unroll
                 for (int half = 0; half < 2; ++half) {
@@ -789,11 +871,21 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
                 // dimensions each) into the [16][128] FP16 tile, then P x V over those dimensions.
                 const int key = lane >> 1, sub = lane & 1;
                 const unsigned char* vs = k_s + S::ValueScales + key * V::ScaleSlot;
+                bool exact              = false;
+                if constexpr (WindowRows) { exact = ((exact_rows_of(s) >> key) & 1U) != 0; }
 #pragma unroll
                 for (int half = 0; half < 2; ++half) {
 #pragma unroll
                     for (int c = 0; c < 2; ++c) {
                         const int chunk = 4 * half + 2 * sub + c; // 16 code bytes: dimensions 32 chunk .. + 31
+                        if (exact) {
+#pragma unroll
+                            for (int w = 0; w < 4; ++w) {
+                                store_vec(scratch + swizzled(key, kD, 4 * (chunk - 4 * half) + w),
+                                          exact_f16x8(s, key, 32 * chunk + 8 * w, S::ValueScales));
+                            }
+                            continue;
+                        }
                         const uint4 codes = load_vec<uint4>(v_s + swizzled(key, V::Bytes, chunk));
                         const unsigned words[4] = {codes.x, codes.y, codes.z, codes.w};
 #pragma unroll
@@ -892,6 +984,9 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
     const auto compute = [&](int i, int s) {
         float score[2][4], pr[2][4];
         qk(s, score);
+        if constexpr (WindowRows) {
+            if (exact_rows_of(s) != 0) { load_exact_values(s); }
+        }
         softmax(i, score, pr);
         values_times(s, pr);
     };
@@ -903,7 +998,7 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
         // may still be in flight.
         for (int i = warp; i < tiles; i += Warps) {
             const bool next         = i + Warps < tiles;
-            const Located next_rows = next ? locate(i + Warps) : Located{false, 0, 0};
+            const Located next_rows = next ? locate(i + Warps) : Located{};
             cp_wait<1>(); // tile i's keys
             __syncwarp();
             float score[2][4], pr[2][4];
@@ -1081,7 +1176,7 @@ void launch(const Tensor& q, const QsaKVLayer& layer, const QsaBatch& batch, con
     constexpr bool two_ctas = 2 * (prompt_smem_bytes<Storage, 1>() + 1024) <= 100 * 1024;
     if (two_ctas && q.ne[2] * g.kv_heads >= sms) {
         if constexpr (two_ctas && PromptShape<Storage>::Vq == 0 && !Stage<Storage>::Packed) {
-            if (qsa_prompt_split(Storage)) {
+            if (qsa_prompt_split(Storage) && vq.tags == nullptr) {
                 run.template operator()<1, true>();
             } else {
                 run.template operator()<1, false>();

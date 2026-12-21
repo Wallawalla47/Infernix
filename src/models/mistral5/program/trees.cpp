@@ -3,9 +3,13 @@
 // lane's recurrent state and over its KV. A side path writes the round's
 // positions into pages of its own, which start as copies of the lane's.
 // When a side path matches furthest, its state record and its pages go
-// to the lane, and the round commits as a chain would.
+// to the lane, and the round commits as a chain would. With a windowed
+// KV format each path also keeps the exact rows of its own columns, and
+// the kept path's go to the lane's window.
 #include "models/mistral5/program/program.h"
 
+#include "core/kv_window_rows.h"
+#include "infernix/ops/kv_cache_append.h"
 #include "infernix/ops/rows.h"
 #include "runtime/speculative/ngram_tree.h"
 
@@ -186,13 +190,27 @@ SparseMqaCall Program::path_call(SequenceHandle s, const DraftPaths& paths) {
             .every_key = plan_.every_key.bind(backing_)};
 }
 
+PagedKVWindowView Program::held_rows(std::size_t layer, int width, int paths) {
+    auto* base = static_cast<std::byte*>(plan_.held.bind(backing_).data);
+    return kv_window_rows_view(base + layer * plan_.held_bytes, width, 1, paths);
+}
+
 void Program::commit_path(SequenceHandle s, const PendingBatch& batch, int accepted) {
     const auto stream = device_.stream;
     const int width = static_cast<int>(batch.width_);
     // The fold reads a one-row round's record.
     promote_gdn_replay_row(records_, width, batch.paths_, batch.winner_, plan_.lanes, stream);
-    if (!batch.winner_ || !accepted) { return; }
     const auto& l = lane(s);
+    if (accepted && plan_.held_bytes) {
+        std::vector<PagedKVWindowView> windows, held;
+        for (std::size_t i = 0; i < state_.attention.size(); ++i) {
+            windows.push_back(state_.attention[i].layer.kv.window);
+            held.push_back(held_rows(i, width, batch.paths_));
+        }
+        ops::kv_window_commit_rows(windows, held, batch.winner_, static_cast<int>(s.lane),
+                                   static_cast<int>(l.processed), accepted, stream);
+    }
+    if (!batch.winner_ || !accepted) { return; }
     const int first = static_cast<int>(l.processed) / kPagedKVPageSize;
     const int last = (static_cast<int>(l.processed) + accepted - 1) / kPagedKVPageSize;
     std::vector<std::pair<DeviceKVPageHandle, DeviceKVPageHandle>> back;

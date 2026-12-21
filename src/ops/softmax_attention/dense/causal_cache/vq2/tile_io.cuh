@@ -57,49 +57,4 @@ __device__ __forceinline__ std::uint32_t vq_row_tag(int position, const std::uin
     return kv_window_tag_finish(hash, static_cast<std::uint32_t>(__half_as_ushort(scale)));
 }
 
-// The read rule: query position `query` reads key `key` from its exact INT8-G64 row (a window slot,
-// or the call's own staged row) when the key is a sink or lies within kKVWindowRecentTokens before
-// the query, and from its stored codes otherwise. It depends on positions only, never on how a
-// sequence was split into calls.
-__device__ __forceinline__ bool vq_exact_key(int key, int query) {
-    return key < kKVWindowSinkTokens || key >= query - kKVWindowRecentTokens;
-}
-
-// For a CTA whose queries span positions [first, last]: keys outside [lo, hi) are read the same way
-// by every query (exactly from kKVWindowRecentTokens before `first`, from codes below that), keys
-// in the band [lo, hi) exactly by some queries and from codes by others. Without a window every
-// key reads its codes and the band is empty.
-struct VqBand {
-    int lo;
-    int hi;
-};
-
-__device__ __forceinline__ VqBand vq_band(int first, int last, bool window) {
-    if (!window) return {0, 0};
-    const int lo = max(kKVWindowSinkTokens, first - kKVWindowRecentTokens);
-    return {lo, max(lo, last - kKVWindowRecentTokens)};
-}
-
-// A tile's first pass reads band keys exactly and keys outside the band as every query does; a
-// tile meeting the band takes a second pass over its band keys' codes. Each (key, query) pair is
-// kept in exactly one pass.
-__device__ __forceinline__ bool vq_pass_keeps(int key, int query, VqBand band, bool band_codes) {
-    if (key < band.lo || key >= band.hi) return !band_codes;
-    return band_codes != vq_exact_key(key, query);
-}
-
-// Pass v of a key-block sweep whose blocks [band_first, band_first + band_blocks) meet the band:
-// every block once, each band block a second time (its codes pass) right after its first pass.
-struct VqTilePass {
-    int block;
-    bool band_codes;
-};
-
-__device__ __forceinline__ VqTilePass vq_tile_pass(int v, int band_first, int band_blocks) {
-    if (v < band_first) return {v, false};
-    const int d = v - band_first;
-    if (d < 2 * band_blocks) return {band_first + (d >> 1), (d & 1) != 0};
-    return {v - band_blocks, false};
-}
-
 } // namespace infernix::ops::detail

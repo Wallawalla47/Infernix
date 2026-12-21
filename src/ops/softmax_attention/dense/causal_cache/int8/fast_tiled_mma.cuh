@@ -30,6 +30,9 @@
 //     The k32 MMA consumes each lane's own QK keys in a fixed permuted key order, matched by the
 //     V fragments, so no probability crosses lanes.
 //   * CTAs are issued longest-first so a causal prompt's heaviest row blocks do not form the tail.
+//   * With CausalWindowStageKeys as Metadata the kernel sweeps only the pairs a windowed call of another format reads
+//     exactly (kv_window_exact_key), from the call's stage rows (kv_window.h) in place of cache pages, and publishes
+//     unnormalized partials for that format's merge (CausalPartialView).
 //   * A split launch (gridDim.z > 1, Split; eight-warp CTAs only) gives each CTA a contiguous run
 //   of
 //     key pages for launches whose row blocks alone would leave SMs idle; each CTA publishes its
@@ -50,6 +53,8 @@
 #include "ops/kernel/paged_kv_address.cuh"
 #include "ops/kv_cache/hadamard_d256.cuh"
 #include "ops/kv_cache/int8_g64_codec.cuh"
+#include "ops/kv_cache/kv_window.cuh"
+#include "ops/softmax_attention/common/causal_epilogue.cuh"
 #include "ops/softmax_attention/common/causal_geometry.h"
 #include "ops/softmax_attention/dense/causal_cache/fast_prompt_common.cuh"
 
@@ -128,6 +133,26 @@ __device__ __forceinline__ void causal_prompt_i8_fast_decode_v_pair(unsigned cod
     odd                   = load_vec<unsigned>(&vo);
 }
 
+struct CausalWindowStageKeys {
+    const std::int32_t* valid_columns; // null: every column
+    int stride;                        // KVWindowStage::stride
+    // Partials beside partial_rows: each row's maximum in natural scaled-score units and its sum. `gain` multiplies
+    // the sums and the rows, to match the splits they merge with.
+    float* maximum;
+    float* sum;
+    float gain;
+
+    __device__ __forceinline__ std::int32_t valid_tokens(std::int32_t width) const {
+        return valid_columns == nullptr ? width : max(0, min(width, valid_columns[0]));
+    }
+    __device__ __forceinline__ const std::int32_t* block_table() const { return nullptr; }
+};
+
+template <class Metadata>
+inline constexpr bool kCausalStageKeys = false;
+template <>
+inline constexpr bool kCausalStageKeys<CausalWindowStageKeys> = true;
+
 template <typename Geometry, typename Metadata, int Warps, bool Pv8, bool Split>
 __global__ __launch_bounds__(
     CausalPromptI8FastShape<Warps>::Threads,
@@ -161,6 +186,8 @@ __global__ __launch_bounds__(
     static_assert(GroupKc == 2);
     static_assert(GroupDBlocks == 4);
     static_assert(!Split || Warps == 8, "only eight-warp CTAs split");
+    constexpr bool Staged = kCausalStageKeys<Metadata>;
+    static_assert(!Staged || (Split && kKVWindowSinkTokens == Bc), "staged rows publish partials; the sinks are a tile");
 
     extern __shared__ __align__(16) unsigned char smem_raw[];
     std::int8_t* q_i8    = reinterpret_cast<std::int8_t*>(smem_raw);
@@ -205,7 +232,12 @@ __global__ __launch_bounds__(
     const std::int32_t* block_table = metadata.block_table();
     const int rows                  = min(Br, tokens - q0);
     const int max_query_abs         = base_pos + q0 + rows - 1;
-    const int key_blocks            = max_query_abs / Bc + 1;
+    // Staged: the sinks' tile, then the tiles from the first key the CTA's first row reads exactly.
+    const int recent_tile = Staged ? max(1, (base_pos + q0 - kKVWindowRecentTokens) / Bc) : 0;
+    const int key_blocks =
+        Staged ? 1 + max(0, max_query_abs / Bc + 1 - recent_tile) : max_query_abs / Bc + 1;
+    // First key of the sweep's tile kb.
+    const auto tile_key = [&](int kb) { return Staged && kb > 0 ? (recent_tile + kb - 1) * Bc : kb * Bc; };
     // Key pages [kb_begin, kb_end) of this split; an empty run publishes neutral statistics.
     const int split           = Split ? static_cast<int>(blockIdx.z) : 0;
     const int pages_per_split = Split ? div_up(key_blocks, static_cast<int>(gridDim.z)) : 0;
@@ -244,6 +276,8 @@ __global__ __launch_bounds__(
         }
     }
 
+    int metadata_stride = 0;
+    if constexpr (Staged) metadata_stride = metadata.stride;
     const auto stage_base = [&](int stage) {
         return smem_raw + Shape::QBytes + stage * kCausalPromptI8FastStageBytes;
     };
@@ -257,17 +291,22 @@ __global__ __launch_bounds__(
         std::int8_t* v_s    = k_s + kCausalPromptI8FastTileBytes;
         __half* ks_s        = reinterpret_cast<__half*>(v_s + kCausalPromptI8FastTileBytes);
         __half* vs_s        = ks_s + Bc * Groups;
-        const int page      = block_table[kb];
-        const int valid     = min(Bc, max_query_abs + 1 - kb * Bc);
+        const int k0        = tile_key(kb);
+        const int page      = Staged ? 0 : block_table[kb];
+        const int valid     = min(Bc, max_query_abs + 1 - k0);
+        // Staged: the tile's rows are consecutive too; those before the stage's first key are not there.
+        const int skip = Staged && k0 > 0 ? max(0, base_pos - kKVWindowRecentTokens - k0) : 0;
+        const std::int64_t row_base =
+            Staged ? static_cast<std::int64_t>(kv_head) * metadata_stride + kv_window_stage_row(k0, base_pos) : 0;
         const std::int64_t code_base =
-            kv_cache_int8_quant_code_index<Geometry>(page, kv_head, 0, 0);
+            Staged ? row_base * D : kv_cache_int8_quant_code_index<Geometry>(page, kv_head, 0, 0);
 #pragma unroll
         for (int i = 0; i < kCausalPromptI8FastTileBytes / 16 / Threads; ++i) {
             const int chunk        = tid + i * Threads;
             const int key          = chunk >> 4;
             const int c            = chunk & 15;
             const int dst          = key * D + ((c ^ (key & 7)) << 4);
-            const int bytes        = key < valid ? 16 : 0;
+            const int bytes        = key < valid && (!Staged || key >= skip) ? 16 : 0;
             const std::int64_t src = code_base + key * D + c * 16;
             cp_async_zfill<16, Cache::cg>(k_s + dst, cache_k + src, bytes);
             cp_async_zfill<16, Cache::cg>(v_s + dst, cache_v + src, bytes);
@@ -275,10 +314,11 @@ __global__ __launch_bounds__(
         if (tid < 2 * Bc) {
             const int key = tid & (Bc - 1);
             const std::int64_t src =
-                kv_cache_int8_quant_scale_index<Geometry>(page, kv_head, 0, key);
+                Staged ? (row_base + key) * Groups
+                       : kv_cache_int8_quant_scale_index<Geometry>(page, kv_head, 0, key);
             const __half* scales = tid < Bc ? cache_k_scale : cache_v_scale;
             __half* dst          = (tid < Bc ? ks_s : vs_s) + key * Groups;
-            cp_async_zfill<8>(dst, scales + src, key < valid ? 8 : 0);
+            cp_async_zfill<8>(dst, scales + src, key < valid && (!Staged || key >= skip) ? 8 : 0);
         }
         cp_commit();
     };
@@ -324,8 +364,10 @@ __global__ __launch_bounds__(
 
     const auto qk_softmax = [&](int kb) {
         tile_live    = false;
-        const int k0 = kb * Bc;
+        const int k0 = tile_key(kb);
         if (!warp_active || k0 > warp_max_qabs) { return; }
+        // No row of the warp reads a key of this tile exactly.
+        if (Staged && k0 > 0 && k0 + Bc <= warp_min_qabs - kKVWindowRecentTokens) { return; }
         const unsigned char* base  = stage_base(kb & 1);
         const __nv_bfloat16* k_b16 = reinterpret_cast<const __nv_bfloat16*>(base);
         const __half* ks_s =
@@ -372,7 +414,11 @@ __global__ __launch_bounds__(
             }
         }
 
-        const bool full_tile = k0 + Bc - 1 <= warp_min_qabs;
+        const bool full_tile = k0 + Bc - 1 <= warp_min_qabs &&
+                               (!Staged || k0 == 0 || k0 >= warp_max_qabs - kKVWindowRecentTokens);
+        const auto reads     = [&](int key, int query) {
+            return key <= query && (!Staged || kv_window_exact_key(key, query));
+        };
         float bm0            = -CUDART_INF_F;
         float bm1            = -CUDART_INF_F;
 #pragma unroll
@@ -380,10 +426,10 @@ __global__ __launch_bounds__(
             if (!full_tile) {
                 const int key0 = k0 + nt * 8 + 2 * lid;
                 const int key1 = key0 + 1;
-                score[nt][0]   = key0 <= qabs0 ? score[nt][0] : -CUDART_INF_F;
-                score[nt][1]   = key1 <= qabs0 ? score[nt][1] : -CUDART_INF_F;
-                score[nt][2]   = key0 <= qabs1 ? score[nt][2] : -CUDART_INF_F;
-                score[nt][3]   = key1 <= qabs1 ? score[nt][3] : -CUDART_INF_F;
+                score[nt][0]   = reads(key0, qabs0) ? score[nt][0] : -CUDART_INF_F;
+                score[nt][1]   = reads(key1, qabs0) ? score[nt][1] : -CUDART_INF_F;
+                score[nt][2]   = reads(key0, qabs1) ? score[nt][2] : -CUDART_INF_F;
+                score[nt][3]   = reads(key1, qabs1) ? score[nt][3] : -CUDART_INF_F;
             }
             bm0 = fmaxf(bm0, fmaxf(score[nt][0], score[nt][1]));
             bm1 = fmaxf(bm1, fmaxf(score[nt][2], score[nt][3]));
@@ -673,7 +719,26 @@ __global__ __launch_bounds__(
     const float inv_l1 = running_l1 > 0.0f ? __frcp_rn(running_l1) : 0.0f;
     // Even n8 tiles hold dimensions 16b + 2n and odd tiles 16b + 2n + 1, so lane (g, t) owns the
     // four contiguous dimensions 16b + 4t .. 16b + 4t + 3 of its two rows.
-    if constexpr (Split) {
+    if constexpr (Staged) {
+        const auto publish = [&](int row, int e, float maximum, float sum) {
+            if (row >= rows) { return; }
+            if (lid == 0) {
+                const auto index        = causal_stat_index<Geometry>(q_head, q0 + row, split, width);
+                metadata.maximum[index] = maximum * scale;
+                metadata.sum[index]     = sum * metadata.gain;
+            }
+            float* target =
+                partial_rows + causal_partial_index<Geometry>(q_head, 4 * lid, q0 + row, split, width);
+#pragma unroll
+            for (int b = 0; b < DBlocks; ++b) {
+                store_vec(target + b * 16,
+                          make_float4(acc[b][0][e] * metadata.gain, acc[b][1][e] * metadata.gain,
+                                      acc[b][0][e + 1] * metadata.gain, acc[b][1][e + 1] * metadata.gain));
+            }
+        };
+        publish(row0, 0, running_m0, running_l0);
+        publish(row1, 2, running_m1, running_l1);
+    } else if constexpr (Split) {
         // Each split row is normalized by its own sum; the merge weights the splits.
         const auto publish = [&](int row, int e, float maximum, float sum, float inv) {
             if (row >= rows) { return; }

@@ -1,6 +1,7 @@
 #include "models/mistral5/execution/sparse_mqa.h"
 
 #include "core/device.h"
+#include "core/kv_window_rows.h"
 #include "core/layout.h"
 #include "core/paged_kv_storage.h"
 #include "infernix/ops/kv_cache_append.h"
@@ -187,10 +188,10 @@ void mixer(const SparseMqaOperands& p, int n, int context, KvCacheStorage storag
                 ops::qsa_mqa_fp8_attention(query, ids, counts, cache.blocked, batch, temp.data, bytes, a, stream);
             } else {
                 const auto& kv = cache.layer.kv;
-                const bool vq = kv_storage_has_exact_window(storage);
+                const bool windowed = kv_storage_has_exact_window(storage);
                 const ops::QsaAppend append{k.view({256, 1, batch.width, batch.batch}),
                                             v.view({256, 1, batch.width, batch.batch})};
-                if (!vq) {
+                if (!windowed) {
                     PagedKVBatchLayerView target{.k_pages = kv.k_pages, .v_pages = kv.v_pages,
                         .k_scale_pages = kv.k_scale_pages, .v_scale_pages = kv.v_scale_pages,
                         .block_tables = batch.block_tables, .head_dim = 256, .num_kv_heads = 1,
@@ -208,7 +209,7 @@ void mixer(const SparseMqaOperands& p, int n, int context, KvCacheStorage storag
                 if (sliced && batch.batch > 1) {
                     // Compact verification must stay on the same
                     // reduction too. Slice only between whole rows.
-                    // VQ appends inside attention. Rejected columns
+                    // A windowed storage appends inside attention. Rejected columns
                     // cannot evict a visible recent key and future
                     // positions are overwritten before the next read.
                     static_assert(tile <= kKVWindowInlineWidth);
@@ -223,13 +224,14 @@ void mixer(const SparseMqaOperands& p, int n, int context, KvCacheStorage storag
                         auto dst = a.slice(2, start, count);
                         auto layer = cache.layer;
                         ops::QsaAppend rows_kv{};
-                        if (vq) {
+                        if (windowed) {
                             layer.kv.window.slots = kv.window.slots.slice(0, i, part.batch);
+                            if (layer.held.present()) { layer.held = kv_window_rows_slice(layer.held, i, part.batch); }
                             rows_kv = {append.k.slice(3, i, part.batch), append.v.slice(3, i, part.batch)};
                         }
                         ops::qsa_mqa_attention(query.slice(2, start, count), ids.slice(1, start, count),
                                                counts.slice(0, start, count), layer, part, temp.data,
-                                               bytes, dst, stream, vq ? &rows_kv : nullptr);
+                                               bytes, dst, stream, windowed ? &rows_kv : nullptr);
                     }
                 } else if (sliced) {
                     for (int first = 0; first < n; first += tile) {
@@ -241,11 +243,11 @@ void mixer(const SparseMqaOperands& p, int n, int context, KvCacheStorage storag
                                                   append.v.slice(2, first, part.width)};
                         ops::qsa_mqa_attention(query.slice(2, first, part.width), ids.slice(1, first, part.width),
                                                counts.slice(0, first, part.width), cache.layer, part,
-                                               temp.data, bytes, dst, stream, vq ? &rows : nullptr);
+                                               temp.data, bytes, dst, stream, windowed ? &rows : nullptr);
                     }
                 } else {
                     ops::qsa_mqa_attention(query, ids, counts, cache.layer, batch, temp.data, bytes, a, stream,
-                                           vq ? &append : nullptr);
+                                           windowed ? &append : nullptr);
                 }
             }
         }

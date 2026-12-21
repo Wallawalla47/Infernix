@@ -53,14 +53,15 @@ struct KvCompactArgs {
     std::int32_t kv_heads;
     std::int32_t plane_count;
     std::int32_t width;
-    // Exact recent-key window of the vector-quantized formats, whose planes 0/1 are the K/V
-    // codes and 2/3 their FP16 row scales: window codes and scales per (layer, role) and tags per
+    // Exact recent-key window (K4V2, NVFP4), whose planes 0/1 are the K/V
+    // codes and 2/3 their scales: window codes and scales per (layer, role) and tags per
     // layer, of every execution row.
     bool window;
     std::int8_t* window_codes[kMaxCompactLayers][2];
     __half* window_scales[kMaxCompactLayers][2];
     std::int32_t* window_tags[kMaxCompactLayers];
     const std::int32_t* window_slots; // per verification row (null: slot 0)
+    bool position_tags;               // NVFP4's slot tags (ops/kv_cache/kv_window.cuh)
 };
 
 template <class Word>
@@ -134,6 +135,7 @@ __device__ void move_window_slot(const KvCompactArgs& args, int layer, int row, 
         const std::uint16_t scale_bits =
             reinterpret_cast<const std::uint16_t*>(args.planes[layer][2 + role])[element];
         const auto tag_of = [&](int position) {
+            if (args.position_tags) return static_cast<std::uint32_t>(kv_window_position_tag(position));
             std::uint32_t hash = kv_window_tag_begin(position);
             for (int w = 0; w < bytes / 4; ++w) hash = kv_window_tag_step(hash, codes[w]);
             return kv_window_tag_finish(hash, scale_bits);
@@ -272,6 +274,7 @@ void speculative_tree_compact_kv(const PagedKVBatchLayerView* layers, std::int32
     args.kv_heads     = first.num_kv_heads;
     args.width        = width;
     args.plane_count  = 0;
+    args.position_tags = first.storage == KvCacheStorage::Nvfp4Group16;
     for (int layer = 0; layer < layer_count; ++layer) {
         const PagedKVBatchLayerView& view = layers[layer];
         if (view.storage != first.storage || view.num_kv_heads != first.num_kv_heads ||

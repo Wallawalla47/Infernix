@@ -473,7 +473,7 @@ infernix-serve <artifact>.infernix --ngram-volume <volume>.ngram --kv-dtype int8
     whose KV holds a row it cannot pack fails with an error (the Engine keeps serving).
   - `fp8`, `nvfp4` and `k8v4` measured within noise of `int8` in teacher-forced quality. `nvfp4`
     holds a context in 55 % of `int8`'s KV memory, which leaves more VRAM to the expert cache.
-  - `k4v2` keeps each sequence's recent and first tokens exact and quantizes older ones
+  - `nvfp4` and `k4v2` keep each sequence's recent and first tokens in INT8; `k4v2` quantizes the older ones
     harder (design §19.3.15).
 - **Context.** The model's native context is 262,144 tokens. Long contexts work the same way, but
   their KV cache takes VRAM from the expert cache.

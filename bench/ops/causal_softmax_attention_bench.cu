@@ -89,6 +89,8 @@ bool envelope_decode_split64              = false;
 // --shared-pages N: every row's first N logical pages map to row 0's physical pages, as the lanes that
 // fork one cached prefix share it (append entry; N pages must lie inside every row's context).
 std::int32_t shared_prefix_pages = 0;
+// --no-window: K4V2 and NVFP4 without their exact recent-key window (every key read from its codes).
+bool exact_window = true;
 std::size_t envelope_split_workspace_bytes = ops::kCausalPromptSplitWorkspaceDefaultBytes;
 
 struct Result {
@@ -134,7 +136,7 @@ struct Result {
                  "[--mapping identity|fragmented] "
                  "[--warmup N] [--repeat N] [--graph-calls N] [--profile] [--fast-prompt] "
                  "[--fast-prompt-pv8] [--split-workspace-mib N] [--decode-split64] "
-                 "[--shared-pages N] [--csv-out PATH]\n",
+                 "[--shared-pages N] [--no-window] [--csv-out PATH]\n",
                  message);
     std::exit(2);
 }
@@ -289,6 +291,8 @@ Options parse_options(int argc, char** argv) {
         } else if (argument == "--shared-pages") {
             shared_prefix_pages = parse_i32(next("--shared-pages requires a value"), 0, 4096,
                                             "--shared-pages");
+        } else if (argument == "--no-window") {
+            exact_window = false;
         } else if (argument == "--help" || argument == "-h") {
             usage("help");
         } else {
@@ -525,7 +529,7 @@ public:
                   ? scale_plane_bytes(geometry, storage_layout_.value, physical_pages_)
                   : std::size_t{1})),
           block_table_(static_cast<std::size_t>(logical_pages_) * batch_ * sizeof(std::int32_t)),
-          window_(kv_storage_has_exact_window(storage) ? batch_ : 0, geometry.kv_heads),
+          window_(exact_window && kv_storage_has_exact_window(storage) ? batch_ : 0, geometry.kv_heads),
           output_(bench::make_zeros(static_cast<std::size_t>(kHeadDim) * geometry.query_heads *
                                     tokens * batch_ * 2)),
           workspace_bytes_(
@@ -591,13 +595,21 @@ public:
                 varied_values(std::size_t(kHeadDim) * geometry.kv_heads * padded_, 311 + row, 1.f);
             Tensor k(initial_k.p, DType::BF16, {kHeadDim, geometry.kv_heads, padded_});
             Tensor v(initial_v.p, DType::BF16, {kHeadDim, geometry.kv_heads, padded_});
-            auto row_cache = cache_view_;
+            auto row_cache   = cache_view_;
+            row_cache.window = {};
             row_cache.block_table =
                 Tensor(static_cast<std::int32_t*>(block_table_.p) + row * logical_pages_,
                        DType::I32, {logical_pages_});
-            row_cache.window = window_.view(row, 1);
             ops::kv_cache_append(k, v, positions, row_cache, nullptr);
             CUDA_CHECK(cudaDeviceSynchronize());
+            // The window as the sequence's earlier calls leave it: the keys before this row's context.
+            const std::int32_t context = contexts[static_cast<std::size_t>(row)];
+            if (window_.view(row, 1).present() && context > 0) {
+                row_cache.window = window_.view(row, 1);
+                ops::kv_cache_append(k.slice(2, 0, context), v.slice(2, 0, context), positions.slice(0, 0, context),
+                                     row_cache, nullptr);
+                CUDA_CHECK(cudaDeviceSynchronize());
+            }
         }
     }
 

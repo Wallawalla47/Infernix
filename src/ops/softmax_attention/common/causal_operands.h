@@ -1,6 +1,7 @@
 #pragma once
 #include "core/arena.h"
 #include "core/paged_kv_cache.h"
+#include "ops/kv_cache/kv_window.h"
 #include "ops/softmax_attention/common/causal_geometry.h"
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -84,6 +85,8 @@ struct QuantizedCausalCacheView {
     // Optional per-row ancestor masks of speculative verification trees, [B][W]: bit a of
     // tree_masks[b*W+j] admits row b's block key at position pos(0,b)+a to its column j.
     const std::uint32_t* tree_masks = nullptr;
+    // The exact recent-key window (kv_window.h) of a format that has one; null tags: every key reads its codes.
+    KVWindowPlanes window{};
 };
 
 template <class View>
@@ -97,7 +100,9 @@ View make_quantized_causal_cache_view(const PagedKVBatchLayerView& cache,
             valid ? static_cast<const std::int32_t*>(valid->data) : nullptr,
             rows ? static_cast<const std::int32_t*>(rows->data) : nullptr,
             cache.block_tables.ne[0],
-            cache.num_kv_heads};
+            cache.num_kv_heads,
+            nullptr,
+            make_kv_window_planes(cache.window)};
 }
 
 template <class G, class View>

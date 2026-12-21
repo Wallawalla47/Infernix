@@ -14,8 +14,8 @@
 //     staging the append wrote, older keys from their window slots when the slot tag matches the
 //     paged codes (both exact), or the key's persistent codes, expanded into the INT8 tile after
 //     the stage lands (row scale repeated as each group scale). Which one a query reads follows the
-//     position-only rule of vq_exact_key: the CTA's first pass over a tile reads exactly every key
-//     some of its rows read exactly, and a tile meeting the band (vq_band) takes a second, masked
+//     position-only rule of kv_window_exact_key: the CTA's first pass over a tile reads exactly every key
+//     some of its rows read exactly, and a tile meeting the band (kv_window_band) takes a second, masked
 //     pass over those keys' codes for the rows that read them from codes.
 //   * V is stored rotated: the normalized rows are inverse-rotated in registers (butterflies over
 //     the lane's dimension bits and its quad) before they are stored or published as split rows.
@@ -222,7 +222,7 @@ __global__ __launch_bounds__(VqPromptShape<Warps, Bc>::Threads,
     const int min_query_abs         = base_pos + q0;
     const int max_query_abs         = base_pos + q0 + rows - 1;
     const int key_blocks            = max_query_abs / Bc + 1;
-    const VqBand band               = vq_band(min_query_abs, max_query_abs, has_window);
+    const KVWindowBand band               = kv_window_band(min_query_abs, max_query_abs, has_window);
     const int band_first            = band.lo / Bc;
     const int band_blocks           = band.hi > band.lo ? (band.hi - 1) / Bc + 1 - band_first : 0;
     const int passes                = key_blocks + band_blocks;
@@ -275,12 +275,12 @@ __global__ __launch_bounds__(VqPromptShape<Warps, Bc>::Threads,
     // row reads exactly needs nothing else.
     const bool staged      = has_window && staging.k_codes != nullptr;
     const int exact_from   = min_query_abs - kKVWindowRecentTokens;
-    const auto staged_tile = [&](VqTilePass pass) {
+    const auto staged_tile = [&](KVWindowTilePass pass) {
         const int k0 = pass.block * Bc;
         return staged && !pass.band_codes && k0 >= base_pos && k0 >= exact_from;
     };
     // A tile every row reads from codes (a band pass, or every key before the window).
-    const auto codes_only_tile = [&](VqTilePass pass) {
+    const auto codes_only_tile = [&](KVWindowTilePass pass) {
         const int k0 = pass.block * Bc;
         return pass.band_codes || !has_window ||
                (k0 >= kKVWindowSinkTokens && k0 + Bc <= exact_from);
@@ -290,7 +290,7 @@ __global__ __launch_bounds__(VqPromptShape<Warps, Bc>::Threads,
     // and tags, every other key's code row and row scale (a band pass stages codes only). Keys past
     // the CTA's last visible key are zero-filled so masked columns stay finite.
     const auto issue_tile = [&](int v) {
-        const VqTilePass pass = vq_tile_pass(v, band_first, band_blocks);
+        const KVWindowTilePass pass = kv_window_tile_pass(v, band_first, band_blocks);
         const int kb         = pass.block;
         unsigned char* base  = stage_base(v & 1);
         std::int8_t* k_s     = reinterpret_cast<std::int8_t*>(base);
@@ -364,7 +364,7 @@ __global__ __launch_bounds__(VqPromptShape<Warps, Bc>::Threads,
             const int key   = k0 + key_l;
             std::uint8_t kind = kVqSourceCodes;
             if (key_l < valid && !pass.band_codes && has_window &&
-                vq_exact_key(key, min_query_abs)) {
+                kv_window_exact_key(key, min_query_abs)) {
                 kind = staged && key >= base_pos ? kVqSourceCall : kVqSourceWindow;
             }
             if (part == 16) source[key_l] = kind;
@@ -403,7 +403,7 @@ __global__ __launch_bounds__(VqPromptShape<Warps, Bc>::Threads,
     // After a staged tile lands: keep call columns and matching window slots, expand every other
     // key's codes into the INT8 tile.
     const auto finish_tile = [&](int v) {
-        const VqTilePass pass = vq_tile_pass(v, band_first, band_blocks);
+        const KVWindowTilePass pass = kv_window_tile_pass(v, band_first, band_blocks);
         if (staged_tile(pass)) { return; }
         const int kb                = pass.block;
         unsigned char* base         = stage_base(v & 1);
@@ -530,7 +530,7 @@ __global__ __launch_bounds__(VqPromptShape<Warps, Bc>::Threads,
 
     const auto qk_softmax = [&](int v) {
         tile_live             = false;
-        const VqTilePass pass = vq_tile_pass(v, band_first, band_blocks);
+        const KVWindowTilePass pass = kv_window_tile_pass(v, band_first, band_blocks);
         const int k0          = pass.block * Bc;
         if (!warp_active || k0 > warp_max_qabs) { return; }
         const unsigned char* base  = stage_base(v & 1);
@@ -581,7 +581,7 @@ __global__ __launch_bounds__(VqPromptShape<Warps, Bc>::Threads,
         const bool full_tile = k0 + Bc - 1 <= warp_min_qabs;
         const bool band_tile = k0 < band.hi && k0 + Bc > band.lo;
         const auto keeps     = [&](int key, int qabs) {
-            return key <= qabs && (!band_tile || vq_pass_keeps(key, qabs, band, pass.band_codes));
+            return key <= qabs && (!band_tile || kv_window_pass_keeps(key, qabs, band, pass.band_codes));
         };
         float bm0 = -CUDART_INF_F;
         float bm1 = -CUDART_INF_F;
@@ -860,7 +860,7 @@ __global__ __launch_bounds__(VqPromptShape<Warps, Bc>::Threads,
     // With one INT8 tile, only codes stream ahead: a tile of exact rows loads at its own turn,
     // once the previous tile's math is done with the INT8 tile.
     const auto prefetched = [&](int v) {
-        return !Shape::SingleTile || codes_only_tile(vq_tile_pass(v, band_first, band_blocks));
+        return !Shape::SingleTile || codes_only_tile(kv_window_tile_pass(v, band_first, band_blocks));
     };
     if (v_begin < v_end && prefetched(v_begin)) { issue_tile(v_begin); }
 #pragma unroll 1

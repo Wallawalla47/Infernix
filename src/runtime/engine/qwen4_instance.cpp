@@ -259,8 +259,7 @@ void plan_device_memory(EnginePlan& plan, const EngineOptions& options,
 
 // Why DFlash2 trees (--draft-tree-nodes) cannot run on this start, or nullptr. A tree round is chosen from measured
 // round times, so the reproducible route, whose output may not depend on them, verifies chains; side rows write
-// their KV into copy-on-write pages, which the vector-quantized storages' per-lane exact window and the packed BF16
-// storage's per-row flags do not follow.
+// their KV into copy-on-write pages, which the packed BF16 storage's per-row flags do not follow.
 const char* dflash2_tree_obstacle(const EngineOptions& options) {
     if (options.purpose != EnginePurpose::Generation) { return "causal scoring runs no speculation"; }
     if (options.speculative.backend != SpeculativeBackend::DFlash2 && options.speculative.backend != SpeculativeBackend::DSpine) {
@@ -271,9 +270,8 @@ const char* dflash2_tree_obstacle(const EngineOptions& options) {
     if (!options.fast_paths) {
         return "a tree round is chosen from measured round times, and the reproducible route verifies chains";
     }
-    if (options.kv_cache == KvCacheStorage::Q4KeyVq2Value ||
-        options.kv_cache == KvCacheStorage::Bf16Packed) {
-        return "trees need a KV storage without per-lane windows or packed rows (bf16, int8, fp8, nvfp4 or k8v4)";
+    if (options.kv_cache == KvCacheStorage::Bf16Packed) {
+        return "trees need a KV storage without packed rows (bf16, int8, fp8, nvfp4, k8v4 or k4v2)";
     }
     return nullptr;
 }
@@ -329,8 +327,8 @@ void validate(const EngineOptions& options, const std::string& label) {
         throw std::invalid_argument("--draft-tree-paths must be 2..8");
     }
     // N-gram trees verify each root-to-leaf path as its own row over the lane's state: side rows write their KV
-    // into copy-on-write pages, which the vector-quantized storages' per-lane exact window and the packed BF16
-    // storage's per-row flags do not follow.
+    // into copy-on-write pages, which the packed BF16 storage's per-row flags do not follow. K4V2 is refused as its
+    // greedy answers with trees passed the real test's regret limit by one token (docs/maintainer/tree-verification.md).
     if (options.speculative.ngram_tree_nodes != 0) {
         if (options.speculative.ngram_draft_tokens == 0) {
             throw std::invalid_argument("--ngram-tree-nodes needs n-gram copies (--ngram-draft-tokens)");
@@ -338,10 +336,8 @@ void validate(const EngineOptions& options, const std::string& label) {
         if (options.speculative.ngram_tree_nodes < 4 || options.speculative.ngram_tree_nodes > 32) {
             throw std::invalid_argument("--ngram-tree-nodes must be 0 or in [4,32]");
         }
-        if (options.kv_cache == KvCacheStorage::Q4KeyVq2Value ||
-            options.kv_cache == KvCacheStorage::Bf16Packed) {
-            throw std::invalid_argument(label + " n-gram trees need a KV storage without per-lane windows "
-                                        "or packed rows (bf16, int8, fp8, nvfp4 or k8v4)");
+        if (options.kv_cache == KvCacheStorage::Bf16Packed || options.kv_cache == KvCacheStorage::Q4KeyVq2Value) {
+            throw std::invalid_argument(label + " n-gram trees take bf16, int8, fp8, nvfp4 or k8v4 KV");
         }
         if (options.lossless) { throw std::invalid_argument("the lossless route verifies no n-gram trees"); }
     }

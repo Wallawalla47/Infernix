@@ -619,13 +619,14 @@ DFlash/DFlash2 cyclic K/V uses its own `CyclicKVCacheLayerView` and modulo/windo
 page ID, block table or growing reservation. The model config determines its layer count, heads and
 window.
 
-### 9.3 K4V2 exact recent-key window
+### 9.3 The exact recent-key window of K4V2 and NVFP4
 
-For K4V2, every attention layer (the Main Text layers followed by the MTP layer) holds an exact
+For K4V2 and NVFP4, every attention layer (the Main Text layers followed by the MTP layer) holds an exact
 window in each StateImage slot: 64 sink slots plus 1024 ring slots (the slot of position \(p\) is
 \(p<64\,?\,p:64+(p\bmod 1024)\)); each slot, KV head and K/V role has one row of rotated INT8-G64 values,
-4 FP16 group scales and a tag. The tag is an FNV-1a hash of (position, the stored code words, the scale
-bits), forced to be odd; a zero tag never matches, so zeroing the tags clears the window.
+4 FP16 group scales and a tag. K4V2's tag is an FNV-1a hash of (position, the stored code words, the scale
+bits), forced to be odd; NVFP4's names the position alone, \(2p+1\), as its readers load a key's slot in place of its
+codes, not beside them. A zero tag never matches, so zeroing the tags clears the window.
 
 The read rule ([`softmax_attention.h`](../../include/infernix/ops/softmax_attention.h)) depends only on
 position: a query at \(q\) reads the exact INT8-G64 row for sinks and for keys with \(j\ge q-768\) (keys
@@ -645,8 +646,10 @@ exactly one CTA, and merge combines all splits. The grouped kernel's key tile is
 16-column CTA would need 103296 B of shared memory (130 B of K code per row), above this target's 101376 B
 per-block limit, and an 8-column CTA would lose its second block per SM (13-44 % slower, measured). Codes CTAs read only keys earlier than any
 query's window, so they run in parallel with the append as its programmatic dependent, while window
-CTAs first wait for the append to complete. The tag is self-validating, so trim, rollback, rejected
-drafts or leftover old content only fall back to codes and never read the wrong row. Calls of width at
+CTAs first wait for the append to complete. K4V2's tag is self-validating, so trim, rollback, rejected
+drafts or leftover old content only fall back to codes and never read the wrong row. NVFP4's relies on the order of
+writes instead: every append of a position writes its slot with the codes, before or in the call that first reads
+them, so a slot tagged \(2p+1\) holds the row last appended at \(p\). Calls of width at
 most 256 write the slots directly during append; wider prompt calls first write the window rows to
 workspace staging and commit the sinks and the last 1024 columns after attention.
 
@@ -671,10 +674,26 @@ destination state slot:
 - tree compaction moves the accepted column's slot to the chain position and recomputes the tag
   (zeroing it when the source slot is already invalid).
 
+NVFP4's kernels read the same rule with one row a key: the grouped decode and verification kernel and the prompt
+tiles take an exact key's K row into the space of its codes and its V row over it once the scores are done, and the
+tiles holding the band take a second pass over the band's codes. A slot of another position is read from the codes; a
+prompt call wider than 192 columns stages every exact row first and there takes the INT8-G64 row of the decoded codes.
+
+Rows of a draft tree's paths over one lane (Qwen4, Mistral 5 Nano) read the lane's window and keep the exact rows
+of their own columns in a held block; the accepted path's go to the window
+([trees](tree-verification.md#n-gram-trees)).
+
 So every window row a query can read after a prefix-cache hit is byte-identical to the row at the same
 frontier on a miss. The window per slot per layer is \(1088\times H_{kv}\times 536\) B (Qwen3.6/3.8-27B: 17 layers,
 \(H_{kv}=4\), about 39.7 MB) in the Device StateImage slot and in fork transfer work, and
 \(833\times H_{kv}\times 536\) B (about 30.4 MB) in the Host snapshot image.
+
+Measured on the 27B (NVFP4, RTX 5090, 2026-12-21). Mean KL divergence from the same artifact with `bf16` KV, 32 texts of
+4K tokens and 2 of 32K, on a trial build of the same read rule and window sizes: `nvfp4` .00800 and .00363 without the
+window, .00184 and .00158 with it; `k4v2` .00367 and .00364. Speed with the window against `nvfp4` without it (two runs an
+arm, the order reversed): prompts -2.3 % at 4K and -1.1 % at 32K, decode -1.3 % and -0.5 %, a resumed turn's first
+token 0.8 to 2.4 ms later (3-6 %); INT8 on the same two builds moved by at most 0.2 %. The trimmed image makes a
+`k4v2` resume 4-6 % faster than the whole window did (31.3 to 29.6 ms at 2.7K tokens, 41.0 to 39.0 at 30K).
 
 ---
 

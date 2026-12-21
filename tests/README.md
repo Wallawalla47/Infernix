@@ -229,10 +229,11 @@ profile (`infernix_gdn_replay_fold_wide_w<width>_l<layers>_test`, from `--width 
 48|30`) plus `infernix_gdn_replay_fold_wide_batched_test` (`--batched`). All seven together peak at
 about 17 GB of device memory on an RTX 5090.
 
-The vector-quantized `k4v2` cache has its own suites. `infernix_kv_cache_vq_test`
-compares every stored code, row scale, exact-window slot and tag with independent host encoders
+The caches with an exact recent-key window (`k4v2`, `nvfp4`) have their own suites. `infernix_kv_cache_vq_test`
+compares every stored `k4v2` code and row scale, and both formats' window slots and tags, with independent host encoders
 (`kv_cache_vq_reference.h`), checks untouched bytes, and moves tree-compacted slots between state
-slots. `infernix_vq_attention_test` checks every geometry against an FP64 oracle
+slots. `infernix_vq_attention_k4v2_test` and `infernix_vq_attention_nvfp4_test` (one program, `--kv`) check every
+geometry against an FP64 oracle
 of the per-query read rule (sinks and keys at most 768 positions before the query as exact INT8-G64
 rows, every other key from its stored codes): grouped decode and verification widths, batched rows with partial valid columns, tree
 masks, prompt chunks with key splits, cached-only calls, stale window slots, and the window a wide

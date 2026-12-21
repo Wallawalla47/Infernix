@@ -31,4 +31,9 @@ void nvfp4_kv_fast_prompt_attention(const CausalAttentionOperands&, Nvfp4KvReadV
                                     CausalAttentionExecutionEnvelope, WorkspaceArena&,
                                     DeviceExecutionView);
 
+// The same call over a layer with an exact window: its exact pairs from `stage`, the others from codes
+// (window_prompt.h).
+void nvfp4_kv_window_prompt_attention(const CausalAttentionOperands&, Nvfp4KvReadView, const KVWindowStage& stage,
+                                      CausalAttentionExecutionEnvelope, WorkspaceArena&, DeviceExecutionView);
+
 } // namespace infernix::ops::detail

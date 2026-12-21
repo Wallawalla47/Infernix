@@ -198,7 +198,7 @@ void kv_cache_append(const Tensor& k, const Tensor& v, const Tensor& positions,
     if (static_cast<std::uint32_t>(tokens) > capacity) {
         throw std::invalid_argument("kv_cache_append: T exceeds cache capacity");
     }
-    if (kv_storage_has_exact_window(cache.storage)) {
+    if (cache.storage == KvCacheStorage::Q4KeyVq2Value) {
         detail::kv_cache_append_vq_launch(k, v, positions, cache, stream);
     } else if (cache.storage == KvCacheStorage::Fp8KeyNvfp4Value) {
         detail::kv_cache_append_k8v4_launch(k, v, positions, cache, stream);
@@ -244,18 +244,19 @@ void kv_cache_append_batch(const Tensor& k, const Tensor& v, const Tensor& posit
                                                     static_cast<std::int32_t*>(column_failures.data));
         return;
     }
-    if (kv_storage_has_exact_window(cache.storage)) {
-        if (cache.window.present() &&
-            (cache.window.slots.dtype != DType::I32 || cache.window.slots.data == nullptr ||
-             cache.window.slots.numel() < batch)) {
-            throw std::invalid_argument("kv_cache_append_batch: the window's slots give each sequence's window row");
-        }
+    if (cache.window.present() &&
+        (cache.window.slots.dtype != DType::I32 || cache.window.slots.data == nullptr ||
+         cache.window.slots.numel() < batch)) {
+        throw std::invalid_argument("kv_cache_append_batch: the window's slots give each sequence's window row");
+    }
+    if (cache.storage == KvCacheStorage::Q4KeyVq2Value) {
         detail::kv_cache_append_vq_batch_launch(k, v, positions, Tensor{}, table_rows, cache, nullptr, stream);
         return;
     }
     // All six scalar formats have a multi-row instance for one-head MQA.
     if (kv_heads == 1 || batch == 1 || cache.storage == KvCacheStorage::Int8Group64 ||
-        cache.storage == KvCacheStorage::Fp8E4M3Row256 || cache.storage == KvCacheStorage::Bf16Packed) {
+        cache.storage == KvCacheStorage::Fp8E4M3Row256 || cache.storage == KvCacheStorage::Bf16Packed ||
+        cache.storage == KvCacheStorage::Nvfp4Group16) {
         detail::kv_cache_append_batch_launch(k, v, positions, Tensor{}, table_rows, cache, stream);
         return;
     }

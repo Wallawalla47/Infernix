@@ -26,7 +26,7 @@ namespace infernix::ops::detail {
 // with FP32 accumulation over V widened in registers. V stays in the rotated basis; the natural
 // merge applies the inverse rotation. The append runs as a separate launch before this kernel.
 //
-// A row's keys split by how its columns read them (vq_exact_key), and each split CTA has one role:
+// A row's keys split by how its columns read them (kv_window_exact_key), and each split CTA has one role:
 //   * Window CTAs (the lowest splits, as many as the row's code tiles leave, at least the plan's
 //     window_splits and at most one per window tile) take the sink and recent tiles. Each tile's
 //     INT8 window slots, tags and paged codes land in one buffer; a slot whose tag does not match
@@ -311,8 +311,8 @@ __launch_bounds__(kVqGroupedWarps<Geometry, TokenTile> * 32, kVqGroupedWarps<Geo
     };
     // Whether this CTA keeps key `key` for a column at position `qabs`.
     const auto role_keeps = [&](int key, int qabs) {
-        if (window_role) return key < live_end && vq_exact_key(key, qabs);
-        return key >= code_lo && key < code_hi && (!has_window || !vq_exact_key(key, qabs));
+        if (window_role) return key < live_end && kv_window_exact_key(key, qabs);
+        return key >= code_lo && key < code_hi && (!has_window || !kv_window_exact_key(key, qabs));
     };
 
     // Code CTAs: stage the compact code rows and row scales of key tile `k0` (live keys only).
@@ -393,7 +393,7 @@ __launch_bounds__(kVqGroupedWarps<Geometry, TokenTile> * 32, kVqGroupedWarps<Geo
             const int key   = k0 + key_l;
             // A rounded tile may include keys outside every query's exact window.
             // Their ring slots can already belong to keys that this call appends.
-            if (key >= live_end || !vq_exact_key(key, query_first)) continue;
+            if (key >= live_end || !kv_window_exact_key(key, query_first)) continue;
             const int slot = kv_window_slot(key);
             if (part < 16) {
                 const std::int64_t src =
@@ -423,7 +423,7 @@ __launch_bounds__(kVqGroupedWarps<Geometry, TokenTile> * 32, kVqGroupedWarps<Geo
             const int role  = item & 1;
             const int key   = k0 + key_l;
             bool keep       = false;
-            if (key < live_end && vq_exact_key(key, query_first)) {
+            if (key < live_end && kv_window_exact_key(key, query_first)) {
                 const std::uint32_t tag =
                     role ? vq_row_tag<kVqValueCodeBytes>(
                                key, codes + Shape::kStageVOffset + key_l * kVqValueCodeBytes,

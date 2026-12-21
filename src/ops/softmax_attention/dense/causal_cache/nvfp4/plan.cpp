@@ -2,6 +2,7 @@
 #include "ops/softmax_attention/common/causal_cache_plan.h"
 #include "ops/softmax_attention/common/mxfp8_tiled_plan.h"
 #include "ops/softmax_attention/dense/causal_cache/nvfp4/fast_prompt_launch.h"
+#include "ops/softmax_attention/dense/causal_cache/nvfp4/window_prompt.h"
 #include <algorithm>
 
 namespace infernix::ops::detail {
@@ -32,19 +33,22 @@ Nvfp4KvCausalPlan make_nvfp4_kv_causal_plan(int heads, int width, int batch, Cau
             plan.partition};
 }
 
-std::size_t nvfp4_kv_workspace_bytes(int heads, int batch, int min_width, int max_width,
+std::size_t nvfp4_kv_workspace_bytes(int heads, int kv_heads, int batch, int min_width, int max_width,
                                     CausalAttentionExecutionEnvelope envelope, int multiprocessor_count) {
-    const std::size_t grouped =
+    std::size_t bytes =
         causal_cache_grouped_workspace_bytes(kNvfp4Traits, heads, batch, min_width, max_width, envelope, multiprocessor_count);
-    // The fast prompt kernel publishes FP32 split partials for the merge.
-    if (envelope.fast_prompt_kernel && batch == 1 && max_width > kNvfp4Traits.grouped_prefill_max_width &&
-        nvfp4_fast_prompt_applies(envelope.max_visible_keys)) {
-        return std::max(grouped, mxfp8_tiled_workspace_bytes(
-                                     heads, std::max(min_width, kNvfp4Traits.grouped_prefill_max_width + 1), max_width,
-                                     envelope.max_visible_keys, multiprocessor_count,
-                                     envelope.prompt_split_workspace_bytes));
+    if (batch != 1 || max_width <= kNvfp4Traits.grouped_prefill_max_width) { return bytes; }
+    // The fast prompt kernels publish FP32 split partials for the merge, and a windowed call holds its stage.
+    const int first = std::max(min_width, kNvfp4Traits.grouped_prefill_max_width + 1);
+    const bool fast = envelope.fast_prompt_kernel && nvfp4_fast_prompt_applies(envelope.max_visible_keys);
+    if (fast) {
+        bytes = std::max(bytes, mxfp8_tiled_workspace_bytes(heads, first, max_width, envelope.max_visible_keys,
+                                                            multiprocessor_count,
+                                                            envelope.prompt_split_workspace_bytes));
     }
-    return grouped;
+    return std::max(bytes, nvfp4_window_prompt_workspace_bytes(heads, kv_heads, first, max_width,
+                                                               envelope.max_visible_keys, multiprocessor_count,
+                                                               envelope.prompt_split_workspace_bytes, fast));
 }
 
 } // namespace infernix::ops::detail

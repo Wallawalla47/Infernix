@@ -401,8 +401,10 @@ struct DeviceLayout {
     SpecLayout spec;
     MtpIo mtp_io;
     std::size_t gdn_bytes = 0, ple = 0, tails = 0, kv = 0, records_bytes = 0, ple_records = 0, qsa_records = 0;
-    // The k4v2 exact window of every KV layer and lane (prefix::KvWindowGeometry; zero otherwise).
-    std::size_t window = 0;
+    // The exact window of every KV layer and lane (prefix::KvWindowGeometry; zero for a storage without one), and
+    // the block a tree round's paths keep their own exact rows in, an attention layer's bytes (core/kv_window_rows.h;
+    // zero without trees or a window).
+    std::size_t window = 0, held_rows = 0;
     std::size_t logits32 = 0, logits16 = 0, token_counts = 0, work = 0, staging = 0;
     // A pair call's tail chunk: its staged inputs' own image (the io prefix of kPairTailColumns columns).
     std::size_t pair_io = 0;
@@ -2210,6 +2212,10 @@ private:
         view.gdn        = records_.narrowed(W, paths);
         view.ple_inputs = Tensor(ple_records_.p, DType::BF16, {width_, W, paths});
         view.qsa_keys   = Tensor(qsa_records_.p, DType::BF16, {di_, W, paths, dim(c_.attention_layers)});
+        if (plan_.held_rows != 0) {
+            view.held_rows   = static_cast<std::byte*>(held_backing_.p);
+            view.held_stride = plan_.held_rows;
+        }
         forward_call(paths, W, paths * W, &view, nullptr, nullptr, &gate, false, /*decode_round=*/true, screened);
     }
     // The tree shapes a round may take (verify_paths): paths 2..tree_paths, each W columns with paths x W within
@@ -2836,6 +2842,7 @@ private:
     // The k4v2 exact window (design §19.3.15), every KV layer and lane.
     DeviceBuffer window_backing_;
     prefix::KvWindowGeometry window_geometry_;
+    DeviceBuffer held_backing_; // DeviceLayout::held_rows of every attention layer
 
     // ---- the host-to-device link (design §19.3.12: bandwidth-dependent choices follow the machine) ----
     // The rate at which the prefill and prefix cost constants were fitted (RTX 5090 at PCIe 5.0 x8).
@@ -3852,6 +3859,9 @@ private:
     // Row `row` of a `rows`-row verification of width W as row 0 of a one-row round: its GDN, PLE and QSA records
     // and the drafter's inputs (QSA records re-laid for one row even when row is 0).
     void promote_path_row(std::int32_t row, std::int32_t rows, std::int32_t W);
+    // The same row's own exact rows (DeviceLayout::held_rows) into lane slot `index`'s window, at positions p .. p + W - 1,
+    // where a chain round writes them itself. Nothing on a storage without a window.
+    void commit_path_window(std::uint32_t index, std::int32_t row, std::int32_t rows, std::int32_t W, std::int32_t p);
     void dflash2_propose(std::span<const std::uint32_t> lanes, const std::function<void()>& while_drafting);
     // The proposal graph of `batch` rows (captured at its first use), run: DSpine2's one-row proposal with
     // --draft-tokens auto as a chain that stops drafting where the calibrated length cannot grow (tail_gates).

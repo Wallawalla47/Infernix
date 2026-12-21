@@ -5,7 +5,8 @@
 // a verification row of its own over the lane's state, with every chain kernel: the rows read the lane's
 // recurrent state, PLE history and QSA tails (verification leaves them in place) and the lane's KV pages, and
 // each side row writes its columns' K/V and pooled keys into copies of the lane's last pages through a table row
-// of its own. The tree's columns' targets are gathered from the rows' logits (a column shared by several paths
+// of its own. On a KV storage with an exact window every row reads the lane's window and keeps its own columns'
+// exact rows apart (DeviceLayout::held_rows) until the accepted row's go to the window (commit_path_window). The tree's columns' targets are gathered from the rows' logits (a column shared by several paths
 // from the first path holding it) and verified by tree acceptance, exactly as a tree row elsewhere. The accepted
 // path's row then becomes row 0 of an ordinary one-row round of the round's width (its records, drafter inputs
 // and, for a side row, its pages copied into place), which commit_verified commits as any other. An n-gram tree's
@@ -16,6 +17,8 @@
 #include "models/qwen4/program/program_impl.h"
 
 #include "core/dtype.h"
+#include "core/kv_window_rows.h"
+#include "infernix/ops/kv_cache_append.h"
 #include "infernix/ops/rows.h"
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/speculative_round.h"
@@ -98,6 +101,8 @@ void add_path_row_check(const PathRowCheck& round, const PathRowRound& entry) {
     c.promoted_mismatches += round.promoted_mismatches;
     c.copied_rounds += round.copied_rounds;
     c.copied_mismatches += round.copied_mismatches;
+    c.window_rounds += round.window_rounds;
+    c.window_mismatches += round.window_mismatches;
     c.greedy_rounds += round.greedy_rounds;
     c.greedy_mismatches += round.greedy_mismatches;
     row_check_rounds.push_back(entry);
@@ -208,6 +213,18 @@ runtime::speculative::NgramTree ProgramImpl::ngram_tree_for(std::uint32_t index,
         }
     }
     return best;
+}
+
+void ProgramImpl::commit_path_window(std::uint32_t index, std::int32_t row, std::int32_t rows, std::int32_t W,
+                                     std::int32_t p) {
+    if (plan_.held_rows == 0) { return; }
+    std::vector<PagedKVWindowView> windows, held;
+    for (std::uint32_t l = 0; l < c_.attention_layers; ++l) {
+        windows.push_back(prefix::kv_window_view(window_geometry_, window_backing_.p, l));
+        held.push_back(kv_window_rows_view(static_cast<std::byte*>(held_backing_.p) + l * plan_.held_rows, W,
+                                           window_geometry_.kv_heads, rows));
+    }
+    ops::kv_window_commit_rows(windows, held, row, static_cast<std::int32_t>(index), p, W, device_.stream);
 }
 
 void ProgramImpl::promote_path_row(std::int32_t row, std::int32_t rows, std::int32_t W) {
@@ -679,6 +696,7 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
     RowReference accepted_row; // testing::set_path_row_check: the accepted row's records as the tree call left them
     if (row_check) { copy_tree_row(accepted_row, taken); }
     promote_path_row(taken, R, W);
+    commit_path_window(index, taken, R, W, p);
     std::vector<std::pair<DeviceKVPageHandle, DeviceKVPageHandle>> back;
     if (taken != 0) {
         const auto own = std::span<const DeviceKVPageLease>(tree_pages_).subspan(2U * static_cast<std::size_t>(taken - 1), pages);
@@ -712,6 +730,43 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
             }
             ++checked.copied_rounds;
             checked.copied_mismatches += copied ? 0U : 1U;
+        }
+        if (plan_.held_rows != 0) {
+            // The lane's exact window at the accepted columns' positions against the accepted row's own exact rows.
+            const auto heads = static_cast<std::size_t>(window_geometry_.kv_heads), width = static_cast<std::size_t>(W);
+            bool committed = true;
+            std::vector<std::byte> in_window, own_rows;
+            for (std::uint32_t l = 0; l < c_.attention_layers; ++l) {
+                const PagedKVWindowView window = prefix::kv_window_view(window_geometry_, window_backing_.p, l);
+                const PagedKVWindowView held   = kv_window_rows_view(static_cast<std::byte*>(held_backing_.p) + l * plan_.held_rows,
+                                                                   W, window_geometry_.kv_heads, R);
+                const std::pair<const Tensor*, const Tensor*> planes[] = {{&window.k_codes, &held.k_codes},
+                                                                          {&window.v_codes, &held.v_codes},
+                                                                          {&window.k_scales, &held.k_scales},
+                                                                          {&window.v_scales, &held.v_scales},
+                                                                          {&window.tags, &held.tags}};
+                for (const auto& [to, from] : planes) {
+                    const std::size_t bytes = from->dtype == DType::I8 ? 256U : 8U; // a row's codes; its scales; its two tags
+                    in_window.resize(bytes * static_cast<std::size_t>(kKVWindowSlots) * heads);
+                    own_rows.resize(bytes * width * heads);
+                    CUDA_CHECK(cudaMemcpy(in_window.data(), static_cast<const std::byte*>(to->data) + index * in_window.size(),
+                                          in_window.size(), cudaMemcpyDeviceToHost));
+                    CUDA_CHECK(cudaMemcpy(own_rows.data(),
+                                          static_cast<const std::byte*>(from->data) + static_cast<std::size_t>(taken) * own_rows.size(),
+                                          own_rows.size(), cudaMemcpyDeviceToHost));
+                    for (std::size_t h = 0; h < heads; ++h) {
+                        for (std::int32_t j = 0; j <= A; ++j) {
+                            const std::int32_t position = p + j;
+                            const std::size_t slot      = static_cast<std::size_t>(position < 64 ? position : 64 + position % 1024);
+                            committed = committed &&
+                                        std::memcmp(in_window.data() + (h * static_cast<std::size_t>(kKVWindowSlots) + slot) * bytes,
+                                                    own_rows.data() + (h * width + static_cast<std::size_t>(j)) * bytes, bytes) == 0;
+                        }
+                    }
+                }
+            }
+            ++checked.window_rounds;
+            checked.window_mismatches += committed ? 0U : 1U;
         }
     }
     if (row_reference) {

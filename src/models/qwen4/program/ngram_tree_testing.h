@@ -68,6 +68,9 @@ struct PathRowCheck {
     std::uint64_t promoted_rounds = 0, promoted_mismatches = 0;
     // Side-branch rounds whose lane pages, after the copy-back, differ (bits) from the accepted row's own pages.
     std::uint64_t copied_rounds = 0, copied_mismatches = 0;
+    // KV formats with an exact recent-key window: rounds whose accepted columns' exact rows and tags in the lane's
+    // window, after the commit, differ (bits) from the accepted row's own.
+    std::uint64_t window_rounds = 0, window_mismatches = 0;
     // Greedy rounds whose emitted tokens or accepted count differ from the greedy walk of the call's logits.
     std::uint64_t greedy_rounds = 0, greedy_mismatches = 0;
 };

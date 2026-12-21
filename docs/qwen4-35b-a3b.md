@@ -406,7 +406,7 @@ each run as their own row over the request's state, 16 columns together with the
 artifacts on a 32 GB card) and 8 with them offloaded (the FP8 artifact; uncaptured, and a second branch fits only beside
 a chain of at most 3 drafts, so a fixed `--draft-tokens` above 3 refuses `N` and `auto` verifies chains there). `auto` gives each tree as many tokens as its branches hold in those columns: 15 for the
 7-draft block in VRAM, the tree an `N` of 16 gives, so its plan and rounds are that option's; where trees cannot run
-(`--reproducible`, `--lossless`, `k4v2` or `bf16p` KV, the MTP drafter) it verifies chains with a startup warning,
+(`--reproducible`, `--lossless`, `bf16p` KV, the MTP drafter) it verifies chains with a startup warning,
 where an `N` is refused. A round takes the tree only when the request's learned tree gain and the measured round times
 make it faster than the chain ([DFlash2 trees](maintainer/tree-verification.md#qwen4-dflash2-trees)); rounds of several
 requests verify chains.

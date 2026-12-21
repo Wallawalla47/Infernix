@@ -175,12 +175,18 @@ infernix_add_real_case(infernix_qwen3_5_resume_cold_real_test
   LIBRARIES infernix_engine
   ARGS mtp dflash2)
 
-# A KV window (k4v2) with no drafter: a generation prompt's trimmed last layer stores its skipped columns through the
-# batched append, which finds the window's row by slot (it failed every such prompt from 2026-11-12 to 11-17), and
-# the pair window keeps the cut there (hybrid spec §7.10).
-infernix_add_real_case(infernix_qwen3_5_hybrid_prefix_k4v2_real_test FAMILY qwen3_5 MEMBER hybrid_prefix SOLO)
-set_tests_properties(infernix_qwen3_5_hybrid_prefix_k4v2_real_test PROPERTIES
-  ENVIRONMENT "INFERNIX_HYBRID_KV_DTYPE=k4v2;INFERNIX_HYBRID_REAL_SCENARIO=pair-window")
+# The KV formats with an exact window (k4v2, nvfp4), no drafter. hybrid_prefix: a generation prompt's trimmed last layer
+# stores its skipped columns through the batched append, which finds the window's row by slot (it failed every such
+# prompt from 2026-11-12 to 11-17), and pair windows (hybrid spec §7.10). hybrid_restore: a snapshot, which holds only
+# the window rows a resume reads, restores exactly.
+foreach(kv k4v2 nvfp4)
+  infernix_add_real_case(infernix_qwen3_5_hybrid_prefix_${kv}_real_test FAMILY qwen3_5 MEMBER hybrid_prefix SOLO)
+  set_tests_properties(infernix_qwen3_5_hybrid_prefix_${kv}_real_test PROPERTIES
+    ENVIRONMENT "INFERNIX_HYBRID_KV_DTYPE=${kv};INFERNIX_HYBRID_REAL_SCENARIO=pair-window")
+  infernix_add_real_case(infernix_qwen3_5_hybrid_restore_${kv}_real_test FAMILY qwen3_5 MEMBER hybrid_prefix SOLO)
+  set_tests_properties(infernix_qwen3_5_hybrid_restore_${kv}_real_test PROPERTIES
+    ENVIRONMENT "INFERNIX_HYBRID_KV_DTYPE=${kv};INFERNIX_HYBRID_REAL_SCENARIO=restore-exact")
+endforeach()
 
 # Recovery from a unit out of device memory (fix sweep FS-01): an injected shortage at a sweep of CUDA_CHECK
 # counts fails the request in flight, the Engine keeps serving with an intact prefix cache, a queued request

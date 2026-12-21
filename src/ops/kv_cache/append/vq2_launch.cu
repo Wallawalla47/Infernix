@@ -13,17 +13,6 @@ namespace {
 
 constexpr int kBlock = 256;
 
-KVCacheVqWindowTarget window_slots(const PagedKVWindowView& window) {
-    return {
-        .k_codes  = static_cast<std::int8_t*>(window.k_codes.data),
-        .v_codes  = static_cast<std::int8_t*>(window.v_codes.data),
-        .k_scales = static_cast<__half*>(window.k_scales.data),
-        .v_scales = static_cast<__half*>(window.v_scales.data),
-        .tags     = static_cast<std::int32_t*>(window.tags.data),
-        .slots    = static_cast<const std::int32_t*>(window.slots.data),
-    };
-}
-
 // The selected device's SM count: the append grids are sized in whole waves of it.
 int vq_append_multiprocessors() {
     static const int count = [] {
@@ -64,7 +53,7 @@ int vq_append_split(int rows, int forced, int multiprocessors) {
 template <typename Geometry, KVCacheVqWindowMode Mode, bool MultiBatch,
           typename CacheView, typename Metadata>
 void launch_for(const Tensor& k, const Tensor& v, const Tensor& positions, const CacheView& cache,
-                Metadata metadata, KVCacheVqWindowTarget window, cudaStream_t stream) {
+                Metadata metadata, KVWindowPlanes window, cudaStream_t stream) {
     const auto width = static_cast<std::int32_t>(k.ne[2]);
     const int rows   = 2 * width * Geometry::KVHeads;
     const auto batch = static_cast<unsigned>(MultiBatch ? k.ne[3] : 1);
@@ -96,7 +85,7 @@ void launch_for(const Tensor& k, const Tensor& v, const Tensor& positions, const
 
 template <KVCacheVqWindowMode Mode, bool MultiBatch, typename CacheView, typename Metadata>
 void dispatch(const Tensor& k, const Tensor& v, const Tensor& positions, const CacheView& cache,
-              Metadata metadata, KVCacheVqWindowTarget window, cudaStream_t stream) {
+              Metadata metadata, KVWindowPlanes window, cudaStream_t stream) {
     if (cache.storage != KvCacheStorage::Q4KeyVq2Value)
         throw std::logic_error("vector-quantized append on another KV storage");
     dispatch_kv_append_geometry(k.ne[1], [&]<class Geometry>() {
@@ -111,12 +100,12 @@ void dispatch_mode(const Tensor& k, const Tensor& v, const Tensor& positions,
     if (staging != nullptr)
         dispatch<KVCacheVqWindowMode::Staging, MultiBatch>(
             k, v, positions, cache, metadata,
-            KVCacheVqWindowTarget{staging->k_codes, staging->v_codes, staging->k_scales,
+            KVWindowPlanes{staging->k_codes, staging->v_codes, staging->k_scales,
                                   staging->v_scales, staging->tags},
             stream);
     else if (cache.window.present())
         dispatch<KVCacheVqWindowMode::Slots, MultiBatch>(k, v, positions, cache, metadata,
-                                                         window_slots(cache.window), stream);
+                                                         make_kv_window_planes(cache.window), stream);
     else
         dispatch<KVCacheVqWindowMode::None, MultiBatch>(k, v, positions, cache, metadata, {},
                                                         stream);
@@ -127,7 +116,7 @@ void dispatch_mode(const Tensor& k, const Tensor& v, const Tensor& positions,
 template <int KVHeads>
 __launch_bounds__(256) __global__ void kv_cache_vq_window_commit_kernel(
     KVCacheVqStaging staging, const std::int32_t* __restrict__ positions,
-    const std::int32_t* __restrict__ valid_columns, KVCacheVqWindowTarget window,
+    const std::int32_t* __restrict__ valid_columns, KVWindowPlanes window,
     std::int32_t width) {
     const int unit  = static_cast<int>(blockIdx.x) * 8 + (static_cast<int>(threadIdx.x) >> 5);
     const int lane  = static_cast<int>(threadIdx.x) & 31;
@@ -185,9 +174,7 @@ void kv_cache_append_vq_batch_launch(const Tensor& k, const Tensor& v, const Ten
             .table_stride = cache.block_tables.ne[0],
         };
         if (k.ne[3] > 1) {
-            if (staging != nullptr)
-                throw std::logic_error("staged window appends are single-sequence");
-            dispatch_mode<true>(k, v, positions, cache, metadata, nullptr, stream);
+            dispatch_mode<true>(k, v, positions, cache, metadata, staging, stream);
         } else {
             dispatch_mode<false>(k, v, positions, cache, metadata, staging, stream);
         }
@@ -210,13 +197,13 @@ void kv_cache_vq_window_commit_launch(const KVCacheVqStaging& staging, const Ten
     const dim3 grid(static_cast<unsigned>((units + 7) / 8));
     if (cache.num_kv_heads == 4)
         kv_cache_vq_window_commit_kernel<4><<<grid, kBlock, 0, stream>>>(
-            staging, pos, valid, window_slots(cache.window), width);
+            staging, pos, valid, make_kv_window_planes(cache.window), width);
     else if (cache.num_kv_heads == 1)
         kv_cache_vq_window_commit_kernel<1><<<grid, kBlock, 0, stream>>>(
-            staging, pos, valid, window_slots(cache.window), width);
+            staging, pos, valid, make_kv_window_planes(cache.window), width);
     else
         kv_cache_vq_window_commit_kernel<2><<<grid, kBlock, 0, stream>>>(
-            staging, pos, valid, window_slots(cache.window), width);
+            staging, pos, valid, make_kv_window_planes(cache.window), width);
     CUDA_CHECK(cudaGetLastError());
 }
 

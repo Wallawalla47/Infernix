@@ -5,9 +5,9 @@
 
 namespace infernix::ops::detail {
 void nvfp4_kv_tiled_attention(const CausalAttentionOperands& p, Nvfp4KvReadView cache,
-                              cudaStream_t stream) {
+                              const KVWindowStage& stage, cudaStream_t stream) {
     with_causal_geometry(p.query_heads, [&]<class G>() {
-        launch_nvfp4_kv_tiled_mma<G, Nvfp4KvTiledInstance>(p, cache, stream);
+        launch_nvfp4_kv_tiled_mma<G, Nvfp4KvTiledInstance>(p, cache, stage, stream);
     });
 }
 } // namespace infernix::ops::detail

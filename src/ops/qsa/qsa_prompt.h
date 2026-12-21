@@ -24,6 +24,7 @@
 // oracle of qsa_attention qualifies it (tests/ops/test_qsa.cpp).
 
 #include "infernix/ops/qsa.h"
+#include "ops/kv_cache/kv_window.h"
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
@@ -32,10 +33,10 @@
 
 namespace infernix::ops::detail {
 
-/// The exact window of a vector-quantized layer (k4v2) and a wide call's staged rows, as QSA's
+/// The exact window of a k4v2 or nvfp4 layer and a wide call's staged rows, as QSA's
 /// kernels read them; null pointers when absent. Window planes as ops/kv_cache/kv_window.cuh:
 /// [256, kKVWindowSlots, Hkv, rows] codes, [4, ...] FP16 group scales, [2, ...] tags; `slots` the
-/// window row of each sequence. Staging: [256, width, Hkv] codes, [4, width, Hkv] scales.
+/// window row of each sequence. Staging: [256, staged_width, Hkv, batch] codes, [4, ...] scales.
 struct QsaVqWindow {
     const std::int8_t* k_codes  = nullptr;
     const std::int8_t* v_codes  = nullptr;
@@ -47,8 +48,14 @@ struct QsaVqWindow {
     const std::int8_t* staged_v_codes = nullptr;
     const __half* staged_k_scales     = nullptr;
     const __half* staged_v_scales     = nullptr;
-    int staged_width                  = 0; // the staged call's width; 0 when nothing is staged
+    int staged_width                  = 0; // the call's width when its rows are staged, else 0
 };
+
+/// Where qsa_prepare puts a windowed nvfp4 call's own window rows when they are not for the window's slots: the held rows
+/// of a call over paths (QsaKVLayer::held), or a part of qsa_attention's workspace when the call is too wide to write its
+/// slots before attention. Empty for every other call.
+[[nodiscard]] KVWindowStage qsa_attention_stage(void* workspace, const QsaKVLayer& layer, const QsaGeometry& geometry,
+                                                std::int32_t columns, std::int32_t max_context);
 
 /// Whether the prompt kernel serves this layer and geometry (qsa_attention takes it for the calls it
 /// would otherwise run unsplit).

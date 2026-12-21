@@ -20,6 +20,7 @@ target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/nvfp4/grouped_h16kv2.cu"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/nvfp4/grouped_h32kv2.cu"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/nvfp4/fast_prompt_launch.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/nvfp4/window_prompt_launch.cu"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/nvfp4/plan.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/k8v4/launch.cu"
   "${CMAKE_CURRENT_LIST_DIR}/dense/causal_cache/k8v4/grouped_h24kv4.cu"

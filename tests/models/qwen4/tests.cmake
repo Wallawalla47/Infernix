@@ -294,6 +294,9 @@ infernix_add_real_case(infernix_qwen4_prefix_cache_real_test
   FAMILY qwen4
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prefix_cache_real.cpp"
   LIBRARIES infernix_engine)
+# The same on NVFP4 KV, whose exact window the lane images carry (the grouped case above runs INT8).
+infernix_add_real_case(infernix_qwen4_prefix_cache_nvfp4_real_test FAMILY qwen4 MEMBER prefix_cache SOLO)
+set_tests_properties(infernix_qwen4_prefix_cache_nvfp4_real_test PROPERTIES ENVIRONMENT "INFERNIX_QWEN4_KV=nvfp4")
 
 # A continuation resumed after speculative decoding against a cold run, MTP and DFlash2 (INFERNIX_QWEN4_DFLASH2),
 # on the reproducible route (bit-identical) and the default route (the resumed continuation no further from the

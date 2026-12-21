@@ -2,6 +2,7 @@
 
 #include "ops/kv_cache/fp8_e4m3_row_codec.cuh"
 #include "ops/kv_cache/hadamard_d256.cuh"
+#include "core/paged_kv_storage.h"
 #include "ops/softmax_attention/common/causal_epilogue.cuh"
 #include "ops/softmax_attention/common/causal_operands.h"
 #include "ops/softmax_attention/common/causal_partition.h"
@@ -17,6 +18,7 @@ struct Fp8TiledKeys {
     using Scale                      = __half;
     static constexpr bool kNvfp4     = false;
     static constexpr int kScaleBytes = 2; // per key
+    static constexpr int kKeyLag     = 0;
 };
 
 // NVFP4-G16 keys: a two-term NVFP4 Q (q_terms.cuh) with an FP32 row factor, block-scaled FP4 QK
@@ -25,7 +27,15 @@ struct Nvfp4TiledKeys {
     using Scale                      = std::uint8_t;
     static constexpr bool kNvfp4     = true;
     static constexpr int kScaleBytes = 16; // per key
+    static constexpr int kKeyLag     = 0;
 };
+
+// The keys a windowed prompt call reads from codes (kv_window_exact_key): past the sinks, the first key tile, and at
+// least kKeyLag before the query. The call's exact pairs are another launch's (nvfp4/fast_prompt_launch.cu).
+struct Nvfp4WindowTiledKeys : Nvfp4TiledKeys {
+    static constexpr int kKeyLag = kKVWindowRecentTokens + 1;
+};
+static_assert(kKVWindowSinkTokens == kPagedKVPageSize);
 
 // Each warp retains 16 query rows through QK (Keys: FP8 or NVFP4), softmax, and FP16 PV.
 // Values selects the stored V representation; split outputs remain FP32 with
@@ -99,14 +109,16 @@ __global__ __maxnreg__(Schedule::kMaxRegisters) void mxfp8_kv_tiled_mma_kernel(
     if (q_head >= Geometry::QHeads || q0 >= width) return;
     if (q0 >= tokens) return;
     const int split   = blockIdx.z;
-    const int visible = positions[width - 1] + 1;
+    // Position arithmetic runs against each query's last admitted key, its position less the lag.
+    constexpr int FirstTile = Keys::kKeyLag > 0 ? 1 : 0;
+    const int visible       = max(0, positions[width - 1] + 1 - Keys::kKeyLag);
     const int active_splits =
         mxfp8_tiled_active_splits(partition, visible, width, Geometry::QHeads);
     if (split >= active_splits) return;
-    const int logical_tiles         = div_up(visible, Bc);
-    const int first_owned_tile      = split * logical_tiles / active_splits;
-    const int end_owned_tile        = (split + 1) * logical_tiles / active_splits;
-    const int base_pos              = positions[0];
+    const int logical_tiles         = max(0, div_up(visible, Bc) - FirstTile);
+    const int first_owned_tile      = FirstTile + split * logical_tiles / active_splits;
+    const int end_owned_tile        = FirstTile + (split + 1) * logical_tiles / active_splits;
+    const int base_pos              = positions[0] - Keys::kKeyLag;
     const std::int32_t* block_table = metadata.block_table();
     const int tile_rows             = min(Br, tokens - q0);
     const int max_query_abs         = base_pos + q0 + tile_rows - 1;

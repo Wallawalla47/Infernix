@@ -1,5 +1,6 @@
 #include "models/qwen4/execution/forward.h"
 
+#include "core/kv_window_rows.h"
 #include "core/layout.h"
 #include "infernix/ops/causal_conv1d_silu.h"
 #include "infernix/ops/direction_cut.h"
@@ -1596,6 +1597,12 @@ Tensor Forward::mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch,
                                                  static_cast<std::int32_t>(compact - dspine2_index_first_) * rows,
                              rows);
         }
+        const ForwardVerify* verify = batch->verify;
+        PagedKVWindowView held;
+        if (verify != nullptr && verify->held_rows != nullptr) {
+            held = kv_window_rows_view(verify->held_rows + compact * verify->held_stride, batch->width,
+                                       dim(config_.attention.kv_heads), batch->batch);
+        }
         // A verification call records the raw index keys for the tail commit.
         const AttentionCall call{.layer       = kv_.layers.at(compact),
                                  .tails       = state_.qsa_tails.at(compact),
@@ -1613,7 +1620,8 @@ Tensor Forward::mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch,
                                  .width            = batch->width,
                                  .context_bound    = batch->context_bound,
                                  .index_query_out    = index_out,
-                                 .index_query_column = index_column};
+                                 .index_query_column = index_column,
+                                 .held               = held};
         return attention_impl(a, std::get<AttentionParameters>(block.mixer), xa, &call, attention_shape(call), xa_a8);
     } else {
         (void)batch, (void)capture;
@@ -2529,15 +2537,16 @@ Tensor Forward::attention_impl(A& ws, const AttentionParameters& p, const Tensor
                                          {&u->index_query, iqf}, {&u->index_key, ik}};
         low_rank(ws, x, targets, s);
     }
-    // The vector-quantized storages' exact window is addressed by the sequences' state slots.
+    // A storage's exact window is addressed by the sequences' state slots.
     ops::QsaKVLayer layer;
     ops::QsaBatch qsa_batch;
-    bool vq = false;
+    bool attention_appends = false; // K4V2, and any storage with a window (ops/qsa.h QsaAppend)
     if constexpr (kRuns<A>) {
         layer = call->layer;
         if (layer.kv.window.present()) { layer.kv.window.slots = call->slots; }
-        vq        = layer.kv.storage == KvCacheStorage::Q4KeyVq2Value;
-        qsa_batch = ops::QsaBatch{.block_tables     = kv_.block_tables,
+        layer.held = call->held;
+        attention_appends = layer.kv.storage == KvCacheStorage::Q4KeyVq2Value || layer.kv.window.present();
+        qsa_batch         = ops::QsaBatch{.block_tables     = kv_.block_tables,
                                   .table_rows       = call->table_rows,
                                   .positions        = call->positions,
                                   .tail_slots       = call->slots,
@@ -2557,6 +2566,13 @@ Tensor Forward::attention_impl(A& ws, const AttentionParameters& p, const Tensor
     // index query are prepared in place.
     Tensor qn = q;
     ops::QsaAppend append{};
+    // The attention's output and workspace, before the append: qsa_prepare leaves a wide call's window rows there.
+    Tensor out;
+    DeviceSpan span{};
+    if (!shape.kv_only) {
+        out  = ws.alloc(DType::BF16, {D, dim(a.heads), T});
+        span = ws.alloc_bytes(ops::qsa_attention_workspace_bytes(geometry, T, max_context_, shape.storage));
+    }
     if (fast_.qsa_prepare_fused && ops::qsa_prepare_supports(shape.storage)) {
         if constexpr (kRuns<A>) {
             const ops::QsaPrepareInputs inputs{.q = q, .k = k, .v = v, .index_q = iq, .index_k = ik};
@@ -2566,7 +2582,8 @@ Tensor Forward::attention_impl(A& ws, const AttentionParameters& p, const Tensor
                                              .index_key   = p.index_key_norm};
             Tensor q_out  = shape.kv_only ? Tensor{} : q;
             Tensor iq_out = shape.kv_only ? Tensor{} : iq;
-            ops::qsa_prepare(inputs, norms, call->tails, layer, qsa_batch, geometry, q_out, iq_out, s);
+            ops::qsa_prepare(inputs, norms, call->tails, layer, qsa_batch, geometry, q_out, iq_out, s, span.data,
+                             max_context_);
         }
         if (shape.kv_only) { return Tensor{}; }
     } else {
@@ -2582,11 +2599,11 @@ Tensor Forward::attention_impl(A& ws, const AttentionParameters& p, const Tensor
             ops::rope(call->rope_positions, rope_, qn, kn, device_.execution_view().on_stream(s));
 
             // Append K/V of every sequence through its device-chosen table row, then the pooled index
-            // keys. qsa_attention appends the vector-quantized storages' K/V itself (a wide call stages
+            // keys. qsa_attention appends K4V2's and a windowed storage's K/V itself (a wide call stages
             // its window rows); a K/V-only call appends here.
             append = ops::QsaAppend{.k = kn.view({D, KVH, call->width, call->batch}),
                                     .v = v.view({D, KVH, call->width, call->batch})};
-            if (!vq || shape.kv_only) {
+            if (!attention_appends || shape.kv_only) {
                 const PagedKVBatchLayerView view{.k_pages       = layer.kv.k_pages,
                                                  .v_pages       = layer.kv.v_pages,
                                                  .k_scale_pages = layer.kv.k_scale_pages,
@@ -2623,19 +2640,16 @@ Tensor Forward::attention_impl(A& ws, const AttentionParameters& p, const Tensor
                                          row_bytes, row_bytes, static_cast<std::size_t>(n), cudaMemcpyDeviceToDevice, s));
         }
     }
-    Tensor out = ws.alloc(DType::BF16, {D, dim(a.heads), T});
-    const std::size_t scratch = ops::qsa_attention_workspace_bytes(geometry, T, max_context_, shape.storage);
-    const DeviceSpan span     = ws.alloc_bytes(scratch);
-    void* unpack              = nullptr;
+    void* unpack = nullptr;
     if (shape.storage == KvCacheStorage::Bf16Packed && T > kQsaUnpackColumns && shape.batch == 1) {
         unpack = ws.alloc_bytes(ops::qsa_attention_unpack_bytes(geometry, max_context_)).data;
     }
     if constexpr (kRuns<A>) {
         ops::qsa_attention(qn, iq, layer, qsa_batch, geometry,
                            static_cast<float>(1.0 / std::sqrt(static_cast<double>(D))), max_context_, span.data,
-                           span.bytes, out, s, vq ? &append : nullptr, unpack);
+                           span.bytes, out, s, attention_appends ? &append : nullptr, unpack);
     } else {
-        (void)span, (void)unpack, (void)vq, (void)call;
+        (void)span, (void)unpack, (void)attention_appends, (void)call;
     }
     // Output gate: out * sigmoid(gate), then o_proj. Applying the gate in qsa_attention's split merge
     // (candidates §7.3 D7) measured flat (removed 2026-10-28).

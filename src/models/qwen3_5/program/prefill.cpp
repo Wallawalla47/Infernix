@@ -410,10 +410,10 @@ public:
 
 private:
     // Whether the pass may run as a pair window at `tap`: a tail of 2-8 tokens past it (the generation opener's), a
-    // head of two or more, no other exact tap in the tail, one text window (no Vision), no KV window to cut.
+    // head of two or more, no other exact tap in the tail, one text window (no Vision).
     [[nodiscard]] bool qualifies(const HybridLaneState& lane, const RequestControl::Prefill& staged, std::uint32_t tap,
                                  std::uint32_t width, bool final_candidate) const {
-        if (!testing::pair_windows() || !final_candidate || staged.vision || program_.state_images->has_kv_window() ||
+        if (!testing::pair_windows() || !final_candidate || staged.vision ||
             width > program_.idle_prefill_width || tap <= staged.cursor + 1U || tap + 2U > staged.prompt_tokens ||
             staged.prompt_tokens - tap > kPairTailTokens) {
             return false;

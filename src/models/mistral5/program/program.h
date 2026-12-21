@@ -145,6 +145,10 @@ struct ProgramLayout {
         return state.spec.main_pages - static_cast<std::uint32_t>(shadow_pages());
     }
     TensorRegion path_slots, runner_ids, runner_scores;
+    // With a windowed KV storage: the exact rows a tree's paths keep to themselves, a sparse layer's
+    // block every held_bytes (core/kv_window_rows.h).
+    LayoutRegion held;
+    std::size_t held_bytes = 0;
     int decode_columns() const noexcept {
         return std::max({lanes * (drafts + 1), copies + 1, paths * (tree_drafts() + 1)});
     }
@@ -369,6 +373,7 @@ private:
                          std::uint32_t remaining, const runtime::TokenMaskProvider* masks);
     DraftPaths draft_tree(SequenceHandle s, int drafts, const runtime::TokenMaskProvider* masks);
     SparseMqaCall path_call(SequenceHandle s, const DraftPaths& paths);
+    PagedKVWindowView held_rows(std::size_t layer, int width, int paths);
     void commit_path(SequenceHandle s, const PendingBatch& batch, int accepted);
     void trace_draw(ConstrainedDraw& draw, const TokenConstraint& constraint, std::size_t step,
                     const float* logits);

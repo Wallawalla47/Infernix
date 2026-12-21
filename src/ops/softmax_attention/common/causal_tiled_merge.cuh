@@ -10,12 +10,15 @@
 namespace infernix::ops::detail {
 
 // Prefill has many output rows and at most eight KV partitions. A warp owns
-// the complete D256 row, including K8V4's inverse rotation in FP32.
+// the complete D256 row, including K8V4's inverse rotation in FP32. A windowed call's
+// partials start with the `exact_splits` of its exact pairs; the partition then covers the keys
+// at least `key_lag` before each query (capacity zero: no such launch).
 template <class G, bool InverseRotation>
 __launch_bounds__(256) __global__
     void causal_tiled_merge_kernel(CausalPartialView partial, const std::int32_t* positions,
                                    const std::int32_t* valid_columns, int width,
-                                   CausalKvPartition partition, __nv_bfloat16* out) {
+                                   CausalKvPartition partition, __nv_bfloat16* out,
+                                   int exact_splits, int key_lag) {
     const int lane  = threadIdx.x & 31;
     const int row   = blockIdx.x * 8 + (threadIdx.x >> 5);
     const int head  = row % G::QHeads;
@@ -27,8 +30,10 @@ __launch_bounds__(256) __global__
             causal_store_output(out + causal_q_index<G>(head, d, token), 0.0F);
         return;
     }
+    const int visible = max(0, positions[width - 1] + 1 - key_lag);
     const int splits =
-        mxfp8_tiled_active_splits(partition, positions[width - 1] + 1, width, G::QHeads);
+        exact_splits +
+        (partition.capacity > 0 ? mxfp8_tiled_active_splits(partition, visible, width, G::QHeads) : 0);
     const auto stat         = causal_stat_index<G>(head, token, lane, width);
     const float m           = lane < splits ? partial.maximum[stat] : -CUDART_INF_F;
     const float l           = lane < splits ? partial.sum[stat] : 0.0F;
@@ -54,10 +59,11 @@ __launch_bounds__(256) __global__
 template <class G, bool InverseRotation>
 void launch_causal_tiled_merge(const CausalAttentionOperands& p, const std::int32_t* valid_columns,
                                CausalKvPartition partition, CausalPartialView partial,
-                               cudaStream_t stream) {
+                               cudaStream_t stream, int exact_splits = 0, int key_lag = 0) {
     causal_tiled_merge_kernel<G, InverseRotation>
         <<<div_up(p.width * G::QHeads, 8), 256, 0, stream>>>(partial, p.positions, valid_columns,
-                                                             p.width, partition, p.out);
+                                                             p.width, partition, p.out, exact_splits,
+                                                             key_lag);
     CUDA_CHECK(cudaGetLastError());
 }
 

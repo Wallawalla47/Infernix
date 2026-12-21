@@ -316,10 +316,9 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
             if (nodes && (!mtp || nodes < 4 || nodes > 32)) {
                 throw std::invalid_argument("Mistral 5 --draft-tree-nodes is 4-32 with --spec mtp");
             }
-            if (o.lossless || o.dynamic_ablation || kv_storage_has_exact_window(o.kv_cache) ||
-                o.kv_cache == KvCacheStorage::Bf16Packed || (nodes && (trees.draft_min_p || candidate(o, FastPath::SampledMtpDrafts)))) {
-                throw std::invalid_argument("Mistral 5 trees take no --lossless, --dynamic-ablation, packed or windowed "
-                                            "KV, and MTP trees no --draft-min-p or sampled-mtp-drafts");
+            if (o.lossless || o.dynamic_ablation || o.kv_cache == KvCacheStorage::Bf16Packed || (nodes && (trees.draft_min_p || candidate(o, FastPath::SampledMtpDrafts)))) {
+                throw std::invalid_argument("Mistral 5 trees take no --lossless, --dynamic-ablation or packed KV, "
+                                            "and MTP trees no --draft-min-p or sampled-mtp-drafts");
             }
         }
         if (mtp) {

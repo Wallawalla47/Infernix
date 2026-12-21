@@ -61,6 +61,8 @@ struct Options {
     // Print each case's output digest (FNV-1a 64 over the BF16 output) after its timing: two runs compare
     // their bits case by case (an A/B of a same-bit change).
     bool digest = false;
+    // K4V2 and NVFP4 with their exact recent-key window, or every key from its codes.
+    bool window = true;
     // Query heads (24: Qwen3.8-Flash-Next; 16: Qwen4-35B-A3B).
     int heads = 24;
     int kv_heads = 2;
@@ -147,6 +149,8 @@ Options parse_options(int argc, char** argv) {
             o.unpack = std::atoi(value().data()) != 0;
         } else if (arg == "--digest") {
             o.digest = std::atoi(value().data()) != 0;
+        } else if (arg == "--window") {
+            o.window = std::atoi(value().data()) != 0;
         } else if (arg == "--heads") {
             o.heads = std::atoi(value().data());
         } else if (arg == "--kv-heads") {
@@ -168,7 +172,7 @@ Options parse_options(int argc, char** argv) {
         } else if (arg == "--help") {
             std::printf("infernix_qsa_attention_bench [--storage bf16,bf16p,int8,fp8,nvfp4,k8v4,k4v2] "
                         "[--contexts 8192,131072] [--widths 1,5] [--warmup N] [--repeat N] [--prompt-v2 0,1,1,0] "
-                        "[--unpack 0|1] [--digest 0|1] [--heads 24|16] [--kv-heads 2|1] [--shared -1,0] [--iq-mix 0..1]\n"
+                        "[--unpack 0|1] [--digest 0|1] [--window 0|1] [--heads 24|16] [--kv-heads 2|1] [--shared -1,0] [--iq-mix 0..1]\n"
                         "  --heads 16 --kv-heads 1 times sparse MQA over precomputed token IDs, excluding selection\n"
                         "  --storage fp8-blocked alone times direct MQA on the 528-byte reference rows\n"
                         "  --mqa-batch: columns whose INT8 MQA partials are held at once, timed in this order (0 the default)\n"
@@ -232,17 +236,18 @@ struct Case {
     int width, context, pages;
     DeviceBuffer k, v, ks, vs, pooled, q, iq, tables, positions, rows, slots, workspace, out;
     DeviceBuffer selected, counts, blocked;
-    DeviceBuffer call_k, call_v, window_k, window_v, window_ks, window_vs, window_tags; // k4v2
+    DeviceBuffer call_k, call_v, window_k, window_v, window_ks, window_vs, window_tags; // k4v2 and nvfp4
     std::size_t workspace_bytes = 0;
     ops::QsaKVLayer layer;
     ops::QsaBatch batch;
     ops::QsaAppend append;
-    bool vq = false;
+    bool appends = false; // the call takes QsaAppend
     DeviceBuffer unpacked; // packed BF16 with --unpack 1: qsa_attention's unpack scratch
 
     int max_context = 0; // the selection's max_context (at least the pages' tokens)
 
-    Case(KvCacheStorage storage, int width_, int context_, bool unpack, int max_context_ = 0, bool bound = false)
+    Case(KvCacheStorage storage, int width_, int context_, bool unpack, bool window, int max_context_ = 0,
+         bool bound = false)
         : width(width_), context(context_) {
         const int kKvHeads = kGeometry.kv_heads;
         if (kKvHeads == 1 && (width <= 0 || width > context || context > (1 << 20))) {
@@ -311,20 +316,40 @@ struct Case {
                                   .width        = width,
                                   // The positions are context - width .. context - 1.
                                   .context_bound = bound ? context : 0};
-        // The vector-quantized storages: the call's K/V, which the Op appends, and an exact window
-        // (zeroed: its tags never match, so exact keys also decode their codes after the tag check).
-        vq = storage == KvCacheStorage::Q4KeyVq2Value;
+        // K4V2: the call's K/V, which the Op appends. NVFP4 with a window: rows qsa_prepare has appended (an
+        // empty QsaAppend), so the timing is the attention's, as without a window.
+        const bool vq = storage == KvCacheStorage::Q4KeyVq2Value;
+        window        = window && kv_storage_has_exact_window(storage);
+        appends       = vq || window;
         if (vq) {
             call_k = bench::make_bf16(static_cast<std::size_t>(kD) * kKvHeads * width, 18);
             call_v = bench::make_bf16(static_cast<std::size_t>(kD) * kKvHeads * width, 19);
             append = {.k = Tensor(call_k.p, DType::BF16, {kD, kKvHeads, width, 1}),
                       .v = Tensor(call_v.p, DType::BF16, {kD, kKvHeads, width, 1})};
+        }
+        if (window) {
             const int slots_n = kKVWindowSlots;
             window_k    = bench::make_zeros(static_cast<std::size_t>(kD) * slots_n * kKvHeads);
             window_v    = bench::make_zeros(static_cast<std::size_t>(kD) * slots_n * kKvHeads);
             window_ks   = bench::make_zeros(sizeof(std::uint16_t) * 4 * slots_n * kKvHeads);
             window_vs   = bench::make_zeros(sizeof(std::uint16_t) * 4 * slots_n * kKvHeads);
             window_tags = bench::make_zeros(sizeof(std::int32_t) * 2 * slots_n * kKvHeads);
+            // K4V2's tags stay zero, so its exact keys also decode their codes after the tag check. NVFP4's slots hold the
+            // sinks and the last keys before the call, and a narrow call's own, as the sequence's appends leave them.
+            if (!vq) {
+                std::vector<std::int32_t> tags(static_cast<std::size_t>(2) * slots_n * kKvHeads, 0);
+                const int last = width > kKVWindowInlineWidth ? context - width : context;
+                for (int key = 0; key < last; ++key) {
+                    const bool sink = key < kKVWindowSinkTokens;
+                    if (!sink && key < last - kKVWindowRingTokens) { continue; }
+                    const int slot = sink ? key : kKVWindowSinkTokens + key % kKVWindowRingTokens;
+                    for (int h = 0; h < kKvHeads; ++h) {
+                        const std::size_t at = 2 * (static_cast<std::size_t>(h) * slots_n + slot);
+                        tags[at] = tags[at + 1] = 2 * key + 1;
+                    }
+                }
+                bench::upload(window_tags.p, tags.data(), window_tags.bytes);
+            }
             layer.kv.window = PagedKVWindowView{.k_codes  = Tensor(window_k.p, DType::I8, {kD, slots_n, kKvHeads, 1}),
                                                 .v_codes  = Tensor(window_v.p, DType::I8, {kD, slots_n, kKvHeads, 1}),
                                                 .k_scales = Tensor(window_ks.p, DType::FP16, {4, slots_n, kKvHeads, 1}),
@@ -384,12 +409,12 @@ struct Case {
             ops::qsa_mqa_attention(Tensor(q.p, DType::BF16, {kD, 16, width}),
                                    Tensor(selected.p, DType::I32, {kBudget, width}),
                                    Tensor(counts.p, DType::I32, {width}), layer, batch, workspace.p,
-                                   workspace_bytes, o, s, vq ? &append : nullptr);
+                                   workspace_bytes, o, s, appends ? &append : nullptr);
             return;
         }
         ops::qsa_attention(Tensor(q.p, DType::BF16, {kD, kGeometry.heads, width}),
                            Tensor(iq.p, DType::BF16, {kDi, kIndexHeads, width}), layer, batch, kGeometry,
-                           1.0F / 16.0F, pages * kPage, workspace.p, workspace_bytes, o, s, vq ? &append : nullptr,
+                           1.0F / 16.0F, pages * kPage, workspace.p, workspace_bytes, o, s, appends ? &append : nullptr,
                            unpacked.p);
     }
 
@@ -458,7 +483,7 @@ int main(int argc, char** argv) {
             for (const auto storage : storages) {
                 for (int context : options.contexts) {
                     for (int width : options.widths) {
-                        Case data(storage, width, context, false);
+                        Case data(storage, width, context, false, options.window);
                         if (options.blocked) { data.prepare_blocked(); }
                         for (const int held : options.mqa_batch) {
                             if (held > 0) {
@@ -487,7 +512,8 @@ int main(int argc, char** argv) {
         for (const auto storage : options.storages) {
             for (const int context : options.contexts) {
                 for (const int width : options.widths) {
-                    Case data(storage, width, context, options.unpack, options.max_context, options.bound);
+                    Case data(storage, width, context, options.unpack, options.window, options.max_context,
+                              options.bound);
                     try {
                         const auto select = time(flush, stream, options.warmup, options.repeat,
                                                  [&](cudaStream_t s) { data.selection(s); });

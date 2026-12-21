@@ -7,9 +7,16 @@
 #include "ops/softmax_attention/common/causal_epilogue.cuh"
 #include "ops/softmax_attention/common/causal_softmax.cuh"
 #include "ops/softmax_attention/common/causal_tree.cuh"
+#include "ops/kv_cache/kv_window.cuh"
 
 namespace infernix::ops::detail {
 // Decode represented G16 cache to FP16. Q remains unquantized; QK/PV accumulate in FP32.
+//
+// With a window (kv_window.cuh) a key that the CTA's columns read exactly expands from its INT8-G64 slot instead of its
+// codes. A key's stage row is 256 bytes: its K and V codes side by side, or its slot's K row and, once K is expanded,
+// its V row, which loads while the producer warps run QK. A tile that holds keys some columns read exactly and others
+// from codes (the band, at most seven keys) takes a second pass over those keys' codes. A slot that holds another
+// position is replaced by the row's codes, read as the tile expands.
 template <class Geometry, class Schedule, bool MultiBatch, bool Masked, class CacheInput,
           bool ParallelQueries = false, bool Tree = false>
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
@@ -22,7 +29,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
         const std::int32_t* block_tables, const std::int32_t* valid_columns,
         const std::int32_t* table_rows, std::int32_t table_stride, std::int32_t full_width,
         std::int32_t logical_capacity, CausalKvPartition partition, float attention_scale,
-        float* partial_acc, float* partial_m, float* partial_l, const std::uint32_t* tree_masks) {
+        float* partial_acc, float* partial_m, float* partial_l, const std::uint32_t* tree_masks,
+        KVWindowPlanes window) {
     // Every input but the scale and the geometry is a kernel's output (q, the appended K/V, the cache and its
     // tables): wait before any of them (a no-op unless the launch is a programmatic dependent, candidates §58).
     pdl::enter_streaming();
@@ -43,7 +51,6 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     constexpr int ProducerWarps        = RowTiles;
     constexpr int VWorkerWarps         = Wc - ProducerWarps;
     constexpr int VWorkerThreads       = VWorkerWarps * 32;
-    constexpr bool CompactKVStage      = Schedule::kCompactKVStage;
     constexpr int ConsumerWarpsPerTile = Wc / RowTiles;
     constexpr int PVNtPerWarp          = D / (ConsumerWarpsPerTile * 8);
     constexpr int PVKs                 = Bc / 16;
@@ -58,16 +65,18 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     static_assert(QKKs == 16);
     __shared__ __align__(16) __half q_s[Br * D];
     __shared__ __align__(16)
-        std::uint8_t static_arena[DynamicArena ? 16 : (CompactKVStage ? 3 : 5) * Bc * D];
+        std::uint8_t static_arena[DynamicArena ? 16 : 3 * Bc * D];
     extern __shared__ __align__(16) std::uint8_t dynamic_arena[];
     std::uint8_t* arena   = DynamicArena ? dynamic_arena : static_arena;
     float* quant_scratch  = reinterpret_cast<float*>(arena);
-    std::uint8_t* k_nvfp4 = arena;
-    std::uint8_t* v_nvfp4 = arena + Bc * CodeRowBytes;
-    __half* k_f16         = reinterpret_cast<__half*>(arena + 2 * Bc * CodeRowBytes);
-    __half* v_f16         = CompactKVStage ? k_f16 : k_f16 + Bc * D;
+    // Key j's stage row, then the FP16 tile that K and, once QK is done, V expand into: the smaller arena admits two
+    // resident CTAs for RowTiles<=2, which is more valuable than overlapping V's expansion with QK.
+    std::uint8_t* kv_rows = arena;
+    __half* k_f16         = reinterpret_cast<__half*>(arena + Bc * D);
+    __half* v_f16         = k_f16;
     __shared__ __align__(16) __half p_s[Br * PStride];
     __shared__ float alpha_s[Br];
+    // Sixteen bytes a key: its codes' group scales, or its slot's four FP16 scales and then its tag.
     __shared__ __align__(16) std::uint8_t k_scale_s[Bc * kKVCacheNvfp4Groups];
     __shared__ __align__(16) std::uint8_t v_scale_s[Bc * kKVCacheNvfp4Groups];
 
@@ -120,16 +129,31 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     if (positions[0] < 0 || last_pos < 0 || last_pos >= logical_capacity) return;
     // Masked tail columns repeat the last live position; no key past it is loaded.
     const int live_end           = last_pos + 1;
-    const int window             = causal_row_window(row_first, full_width, logical_capacity);
+    const int row_window         = causal_row_window(row_first, full_width, logical_capacity);
     const int active_split_count = MultiBatch && partition.proportional != 0 ? slot.count
-                                                                             : partition.active(window);
+                                                                             : partition.active(row_window);
     if (split >= active_split_count) return;
-    const int logical_tiles = div_up(window, Bc);
+    const int logical_tiles = div_up(row_window, Bc);
     const int split_start   = (split * logical_tiles / active_split_count) * Bc;
-    const int split_end     = min(((split + 1) * logical_tiles / active_split_count) * Bc, window);
+    const int split_end     = min(((split + 1) * logical_tiles / active_split_count) * Bc, row_window);
     const int load_end      = min(split_end, live_end);
     const int first_tile    = split_start;
     const int key_blocks    = div_up(split_end - first_tile, Bc);
+    // How this CTA's columns read the split's keys: the band's blocks take a second pass.
+    const bool has_window   = window.tags != nullptr;
+    const int window_row    = window.slots == nullptr ? 0 : window.slots[batch];
+    const KVWindowBand band = kv_window_band(positions[0], positions[valid_tokens - 1], has_window);
+    const int band_begin    = max(band.lo, split_start), band_end = min(band.hi, split_end);
+    const int band_first    = band_begin < band_end ? (band_begin - first_tile) / Bc : 0;
+    const int band_blocks   = band_begin < band_end ? (band_end - 1 - first_tile) / Bc + 1 - band_first : 0;
+    const int passes        = key_blocks + band_blocks;
+    // Whether a pass takes key `key` from its slot, and whether it takes the key at all.
+    const auto exact = [&](int key, bool band_codes) {
+        return has_window && !band_codes && (key < kKVWindowSinkTokens || key >= band.lo);
+    };
+    const auto loads = [&](int key, bool band_codes) {
+        return key >= split_start && key < load_end && (!band_codes || (key >= band.lo && key < band.hi));
+    };
 
     if constexpr (CacheInput::writes_cache) {
         // One warp owns the complete D256 K row and then the complete V row. This is the
@@ -160,6 +184,10 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
                 cache_k_scale[kv_cache_nvfp4_scale_index<Geometry>(
                     physical_page, kv_head, lane, page_offset)] = quantized_k.scale;
             }
+            if (has_window) {
+                kv_window_store_slot<Geometry::KVHeads>(window, window_row, kv_head, position, 0,
+                                                        kv_window_encode_row(values), lane);
+            }
             __syncwarp();
 
 #pragma unroll
@@ -180,6 +208,10 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
                           make_uint2(quantized_v.codes_lo, quantized_v.codes_hi));
                 cache_v_scale[kv_cache_nvfp4_scale_index<Geometry>(
                     physical_page, kv_head, lane, page_offset)] = quantized_v.scale;
+            }
+            if (has_window) {
+                kv_window_store_slot<Geometry::KVHeads>(window, window_row, kv_head, position, 1,
+                                                        kv_window_encode_row(values), lane);
             }
         }
         __syncthreads();
@@ -232,12 +264,22 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
     float l0 = 0.0F;
     float l1 = 0.0F;
 
-    auto issue_kv_tile = [&](int tile_k0, int physical_page) {
+    auto issue_kv_tile = [&](int tile_k0, bool band_codes, int physical_page) {
         for (int key_l = tid; key_l < Bc; key_l += Threads) {
             const int key = tile_k0 + key_l;
             auto* k_dst   = k_scale_s + key_l * kKVCacheNvfp4Groups;
             auto* v_dst   = v_scale_s + key_l * kKVCacheNvfp4Groups;
-            if (key >= split_start && key < load_end) {
+            if (loads(key, band_codes) && exact(key, band_codes)) {
+                const int slot = kv_window_slot(key);
+                const std::int64_t scales =
+                    kv_window_scale_index<Geometry::KVHeads>(window_row, kv_head, slot, 0);
+                const std::int64_t tags =
+                    kv_window_tag_index<Geometry::KVHeads>(window_row, kv_head, slot, 0);
+                cp_async<8>(k_dst, window.k_scales + scales);
+                cp_async<8>(v_dst, window.v_scales + scales);
+                cp_async<4>(k_dst + 8, window.tags + tags);
+                cp_async<4>(v_dst + 8, window.tags + tags + 1);
+            } else if (loads(key, band_codes)) {
                 const std::int64_t scale_offset = kv_cache_nvfp4_scale_index<Geometry>(
                     physical_page, kv_head, 0, key & kPagedKVPageMask);
                 cp_async<16>(k_dst, cache_k_scale + scale_offset);
@@ -248,52 +290,92 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
             }
         }
 #pragma unroll 1
-        for (int chunk = tid; chunk < Bc * (D / 32); chunk += Threads) {
-            const int key_l         = chunk / (D / 32);
-            const int dc            = chunk - key_l * (D / 32);
-            const int d             = dc * 32;
-            const int key           = tile_k0 + key_l;
-            const int physical_byte = nvfp4_kv_code_swizzle(key_l, dc * 16);
-            std::uint8_t* k_dst     = &k_nvfp4[key_l * CodeRowBytes + physical_byte];
-            std::uint8_t* v_dst     = &v_nvfp4[key_l * CodeRowBytes + d / 2];
-            if (key >= split_start && key < load_end) {
-                const std::int64_t code_offset = kv_cache_nvfp4_code_index<Geometry>(
-                    physical_page, kv_head, d, key & kPagedKVPageMask);
-                cp_async<16, Cache::cg>(k_dst, &cache_k[code_offset]);
-                cp_async<16, Cache::cg>(v_dst, &cache_v[code_offset]);
+        for (int chunk = tid; chunk < Bc * (D / 16); chunk += Threads) {
+            const int key_l   = chunk / (D / 16);
+            const int part    = chunk - key_l * (D / 16);
+            const int key     = tile_k0 + key_l;
+            std::uint8_t* dst = &kv_rows[key_l * D + part * 16];
+            if (!loads(key, band_codes)) continue; // its expansion writes zeros
+            if (exact(key, band_codes)) {
+                cp_async<16, Cache::cg>(
+                    dst, window.k_codes + kv_window_code_index<Geometry::KVHeads>(
+                                              window_row, kv_head, kv_window_slot(key), part * 16));
             } else {
-                store_vec(k_dst, make_int4(0, 0, 0, 0));
-                store_vec(v_dst, make_int4(0, 0, 0, 0));
+                const std::int64_t row = kv_cache_nvfp4_code_index<Geometry>(
+                    physical_page, kv_head, 0, key & kPagedKVPageMask);
+                cp_async<16, Cache::cg>(dst, part < 8 ? &cache_k[row + part * 16]
+                                                      : &cache_v[row + (part - 8) * 16]);
             }
         }
         infernix::ops::cp_commit();
     };
-
-    int physical_page = block_table[first_tile >> kPagedKVPageShift];
-    issue_kv_tile(first_tile, physical_page);
-    infernix::ops::cp_wait<0>();
-    __syncthreads();
-
-    for (int kb = 0; kb < key_blocks; ++kb) {
-        const int k0 = first_tile + kb * Bc;
-
+    // The V rows of a pass's exact keys, over their expanded K rows: the warps that do not run QK load them.
+    const auto load_exact_values = [&](int tile_k0, bool band_codes) {
+#pragma unroll 1
+        for (int chunk = tid - ProducerWarps * 32; chunk < Bc * (D / 16); chunk += VWorkerThreads) {
+            const int key_l = chunk / (D / 16);
+            const int part  = chunk - key_l * (D / 16);
+            const int key   = tile_k0 + key_l;
+            if (!loads(key, band_codes) || !exact(key, band_codes)) continue;
+            cp_async<16, Cache::cg>(
+                &kv_rows[key_l * D + part * 16],
+                window.v_codes + kv_window_code_index<Geometry::KVHeads>(window_row, kv_head,
+                                                                         kv_window_slot(key), part * 16));
+        }
+        infernix::ops::cp_commit();
+        infernix::ops::cp_wait<0>();
+    };
+    // Expands K (role 0) or V (role 1) of a pass's staged rows into the FP16 tile.
+    const auto expand_tile = [&](int tile_k0, bool band_codes, int physical_page, int role) {
+        const std::uint8_t* scale_s = role ? v_scale_s : k_scale_s;
 #pragma unroll 1
         for (int chunk = tid; chunk < Bc * (D / 16); chunk += Threads) {
             const int key_l = chunk / (D / 16);
-            const int dc    = chunk - key_l * (D / 16);
-            const int d     = dc * 16;
-            const int key   = k0 + key_l;
-            if (key >= split_start && key < load_end) {
-                const auto represented = kv_cache_nvfp4_dequant_f16x16(
-                    &k_nvfp4[key_l * CodeRowBytes + nvfp4_kv_code_swizzle(key_l, d / 2)],
-                    k_scale_s[key_l * kKVCacheNvfp4Groups + d / kKVCacheNvfp4Group]);
-                store_vec(&k_f16[key_l * D + causal_swizzle(key_l, d)], represented.lo);
-                store_vec(&k_f16[key_l * D + causal_swizzle(key_l, d + 8)], represented.hi);
-            } else {
-                store_vec(&k_f16[key_l * D + causal_swizzle(key_l, d)], make_int4(0, 0, 0, 0));
-                store_vec(&k_f16[key_l * D + causal_swizzle(key_l, d + 8)], make_int4(0, 0, 0, 0));
+            const int group = chunk - key_l * (D / 16);
+            const int d     = group * 16;
+            const int key   = tile_k0 + key_l;
+            int4 lo         = make_int4(0, 0, 0, 0);
+            int4 hi         = lo;
+            if (loads(key, band_codes)) {
+                const std::uint8_t* row    = &kv_rows[key_l * D];
+                const std::uint8_t* scales = &scale_s[key_l * kKVCacheNvfp4Groups];
+                if (!exact(key, band_codes)) {
+                    const auto represented =
+                        kv_cache_nvfp4_dequant_f16x16(row + role * CodeRowBytes + d / 2, scales[group]);
+                    lo = represented.lo;
+                    hi = represented.hi;
+                } else if (load_vec<std::int32_t>(scales + 8) == kv_window_position_tag(key)) {
+                    kv_window_dequant_f16x16(reinterpret_cast<const std::int8_t*>(row) + d,
+                                             reinterpret_cast<const __half*>(scales)[group / 4], lo, hi);
+                } else {
+                    const int page_offset  = key & kPagedKVPageMask;
+                    const auto represented = kv_cache_nvfp4_dequant_f16x16(
+                        (role ? cache_v : cache_k) +
+                            kv_cache_nvfp4_code_index<Geometry>(physical_page, kv_head, d, page_offset),
+                        (role ? cache_v_scale : cache_k_scale)[kv_cache_nvfp4_scale_index<Geometry>(
+                            physical_page, kv_head, group, page_offset)]);
+                    lo = represented.lo;
+                    hi = represented.hi;
+                }
             }
+            store_vec(&k_f16[key_l * D + causal_swizzle(key_l, d)], lo);
+            store_vec(&k_f16[key_l * D + causal_swizzle(key_l, d + 8)], hi);
         }
+    };
+
+    int physical_page = block_table[first_tile >> kPagedKVPageShift];
+    issue_kv_tile(first_tile, false, physical_page); // a block's first pass is never its codes pass
+    infernix::ops::cp_wait<0>();
+    __syncthreads();
+
+    for (int v = 0; v < passes; ++v) {
+        const KVWindowTilePass pass = kv_window_tile_pass(v, band_first, band_blocks);
+        const int k0                = first_tile + pass.block * Bc;
+        // Whether some key of the pass reads its slot, and whether every pair of the pass counts.
+        const bool exact_pass = has_window && !pass.band_codes && (k0 < kKVWindowSinkTokens || k0 + Bc > band.lo);
+        const bool all_pairs  = k0 + Bc <= band.lo || k0 >= band.hi;
+
+        expand_tile(k0, pass.band_codes, physical_page, 0);
         __syncthreads();
 
         if (warp < ProducerWarps) {
@@ -340,6 +422,9 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
                     qabs1 >= 0 ? causal_tree_mask<Tree>(tree_masks, batch, full_width,
                                                         column_begin + token1)
                                : ~0u;
+                const auto keeps = [&](int key, int query) {
+                    return all_pairs || kv_window_pass_keeps(key, query, band, pass.band_codes);
+                };
                 float bm0       = -CUDART_INF_F;
                 float bm1       = -CUDART_INF_F;
 #pragma unroll
@@ -349,25 +434,25 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
                     const int key1 = key0 + 1;
                     score[nt][0]   = row0 < tile_tokens * Geometry::GroupSize &&
                                              key0 >= split_start && key0 < split_end &&
-                                             key0 <= qabs0 &&
+                                             key0 <= qabs0 && keeps(key0, qabs0) &&
                                              (!Tree || causal_tree_visible(key0, row_first, tree0))
                                          ? score[nt][0] * attention_scale
                                          : -CUDART_INF_F;
                     score[nt][1]   = row0 < tile_tokens * Geometry::GroupSize &&
                                              key1 >= split_start && key1 < split_end &&
-                                             key1 <= qabs0 &&
+                                             key1 <= qabs0 && keeps(key1, qabs0) &&
                                              (!Tree || causal_tree_visible(key1, row_first, tree0))
                                          ? score[nt][1] * attention_scale
                                          : -CUDART_INF_F;
                     score[nt][2]   = row1 < tile_tokens * Geometry::GroupSize &&
                                              key0 >= split_start && key0 < split_end &&
-                                             key0 <= qabs1 &&
+                                             key0 <= qabs1 && keeps(key0, qabs1) &&
                                              (!Tree || causal_tree_visible(key0, row_first, tree1))
                                          ? score[nt][2] * attention_scale
                                          : -CUDART_INF_F;
                     score[nt][3]   = row1 < tile_tokens * Geometry::GroupSize &&
                                              key1 >= split_start && key1 < split_end &&
-                                             key1 <= qabs1 &&
+                                             key1 <= qabs1 && keeps(key1, qabs1) &&
                                              (!Tree || causal_tree_visible(key1, row_first, tree1))
                                          ? score[nt][3] * attention_scale
                                          : -CUDART_INF_F;
@@ -418,64 +503,22 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocks) __global__
                     alpha_s[row1] = alpha1;
                 }
             }
-        } else if constexpr (!CompactKVStage) {
-            // The non-QK warps expand V while the producer warps consume K. Keeping K and V in
-            // separate shared tiles makes the FP16 accuracy path overlap its decode work instead
-            // of turning the small-T GQA warps into barrier waiters.
-            const int worker_tid = tid - ProducerWarps * 32;
-#pragma unroll 1
-            for (int chunk = worker_tid; chunk < Bc * (D / 16); chunk += VWorkerThreads) {
-                const int key_l = chunk / (D / 16);
-                const int dc    = chunk - key_l * (D / 16);
-                const int d     = dc * 16;
-                const int key   = k0 + key_l;
-                if (key >= split_start && key < load_end) {
-                    const auto represented = kv_cache_nvfp4_dequant_f16x16(
-                        &v_nvfp4[key_l * CodeRowBytes + d / 2],
-                        v_scale_s[key_l * kKVCacheNvfp4Groups + d / kKVCacheNvfp4Group]);
-                    store_vec(&v_f16[key_l * D + causal_swizzle(key_l, d)], represented.lo);
-                    store_vec(&v_f16[key_l * D + causal_swizzle(key_l, d + 8)], represented.hi);
-                } else {
-                    store_vec(&v_f16[key_l * D + causal_swizzle(key_l, d)], make_int4(0, 0, 0, 0));
-                    store_vec(&v_f16[key_l * D + causal_swizzle(key_l, d + 8)],
-                              make_int4(0, 0, 0, 0));
-                }
-            }
+        } else if (exact_pass) {
+            load_exact_values(k0, pass.band_codes);
         }
         __syncthreads();
 
-        if constexpr (CompactKVStage) {
-            // Once all producer warps finish QK, overwrite the compact FP16 K tile with V. The
-            // smaller arena admits two resident CTAs for RowTiles<=2, which is more valuable than
-            // overlapping V decode with QK in these bandwidth-oriented shapes.
-#pragma unroll 1
-            for (int chunk = tid; chunk < Bc * (D / 16); chunk += Threads) {
-                const int key_l = chunk / (D / 16);
-                const int dc    = chunk - key_l * (D / 16);
-                const int d     = dc * 16;
-                const int key   = k0 + key_l;
-                if (key >= split_start && key < load_end) {
-                    const auto represented = kv_cache_nvfp4_dequant_f16x16(
-                        &v_nvfp4[key_l * CodeRowBytes + d / 2],
-                        v_scale_s[key_l * kKVCacheNvfp4Groups + d / kKVCacheNvfp4Group]);
-                    store_vec(&v_f16[key_l * D + causal_swizzle(key_l, d)], represented.lo);
-                    store_vec(&v_f16[key_l * D + causal_swizzle(key_l, d + 8)], represented.hi);
-                } else {
-                    store_vec(&v_f16[key_l * D + causal_swizzle(key_l, d)], make_int4(0, 0, 0, 0));
-                    store_vec(&v_f16[key_l * D + causal_swizzle(key_l, d + 8)],
-                              make_int4(0, 0, 0, 0));
-                }
-            }
-            __syncthreads();
-        }
+        expand_tile(k0, pass.band_codes, physical_page, 1); // over K, which QK is done with
+        __syncthreads();
 
-        const bool has_next = kb + 1 < key_blocks;
+        const bool has_next = v + 1 < passes;
         if (has_next) {
-            const int next_k0 = k0 + Bc;
-            if ((next_k0 & kPagedKVPageMask) == 0) {
+            const KVWindowTilePass next = kv_window_tile_pass(v + 1, band_first, band_blocks);
+            const int next_k0           = first_tile + next.block * Bc;
+            if ((next_k0 >> kPagedKVPageShift) != (k0 >> kPagedKVPageShift)) {
                 physical_page = block_table[next_k0 >> kPagedKVPageShift];
             }
-            issue_kv_tile(next_k0, physical_page);
+            issue_kv_tile(next_k0, next.band_codes, physical_page);
         }
 
         if (warp % RowTiles < live_row_tiles) {

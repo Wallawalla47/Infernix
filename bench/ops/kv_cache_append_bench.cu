@@ -99,6 +99,10 @@ struct Result {
     bench::ColdTiming timing;
 };
 
+// --no-window: K4V2 and NVFP4 without their exact recent-key window.
+bool exact_window = true;
+bool has_window(KvCacheStorage storage) { return exact_window && kv_storage_has_exact_window(storage); }
+
 [[noreturn]] void usage(const char* message) {
     std::fprintf(stderr,
                  "error: %s\n"
@@ -109,7 +113,7 @@ struct Result {
                  "[--cyclic-capacity 2048|4096] [--batch B] "
                  "[--context L] [--execution eager|graph|both] [--cache cold|warm|both] "
                  "[--warmup N] [--repeat N] [--graph-calls N] [--max-count N] [--profile] "
-                 "[--csv-out PATH]\n",
+                 "[--no-window] [--csv-out PATH]\n",
                  message);
     std::exit(2);
 }
@@ -252,6 +256,8 @@ Options parse_options(int argc, char** argv) {
             options.profile = true;
         } else if (argument == "--csv-out") {
             options.csv_out = next("--csv-out requires a path");
+        } else if (argument == "--no-window") {
+            exact_window = false;
         } else if (argument == "--help" || argument == "-h") {
             usage("help");
         } else {
@@ -303,10 +309,10 @@ std::size_t full_scale_bytes(const FullGeometry& geometry, const PagedKVVectorLa
            dtype_size(layout.scale_dtype);
 }
 
-// One window plane of a vector-quantized format: `slot_bytes` per slot and KV head (1 byte for the
+// One window plane of a format with a window: `slot_bytes` per slot and KV head (1 byte for the
 // other formats, which have none).
 std::size_t window_bytes(KvCacheStorage storage, const FullGeometry& geometry, std::size_t slot_bytes) {
-    return kv_storage_has_exact_window(storage)
+    return has_window(storage)
                ? slot_bytes * static_cast<std::size_t>(kKVWindowSlots) * geometry.kv_heads
                : std::size_t{1};
 }
@@ -374,9 +380,8 @@ public:
           positions_tensor_(positions_.p, DType::I32, {tokens}),
           cache_view_(make_full_view(cache_k_, cache_v_, cache_k_scale_, cache_v_scale_,
                                      block_table_, geometry, storage, padded_)) {
-        // The vector-quantized formats append with their exact window (one sequence's slots), as
-        // the engine runs them.
-        if (kv_storage_has_exact_window(storage)) {
+        // K4V2 and NVFP4 append with their exact window (one sequence's slots), as the engine runs them.
+        if (has_window(storage)) {
             const std::int32_t heads = geometry.kv_heads;
             cache_view_.window       = PagedKVWindowView{
                       .k_codes  = Tensor(window_k_.p, DType::I8, {kFullHeadDim, kKVWindowSlots, heads, 1}),
@@ -604,9 +609,9 @@ double full_useful_bytes(const FullGeometry& geometry, KvCacheStorage storage,
     const double input  = 2.0 * kFullHeadDim * geometry.kv_heads * tokens * 2.0;
     const double output = geometry.kv_heads * tokens *
                           (full_vector_bytes(layout.key) + full_vector_bytes(layout.value));
-    // The vector-quantized formats' timed append also writes each token's slot of the exact window: K and V int8
-    // codes, their FP16 group scales, and the slot's two I32 tags.
-    const double window = kv_storage_has_exact_window(storage)
+    // A timed append with a window also writes each token's slot: K and V int8 codes, their FP16 group
+    // scales, and the slot's two I32 tags.
+    const double window = has_window(storage)
                               ? static_cast<double>(geometry.kv_heads) * tokens *
                                     (2.0 * kFullHeadDim + 2.0 * kKVWindowGroups * 2.0 + 2.0 * 4.0)
                               : 0.0;

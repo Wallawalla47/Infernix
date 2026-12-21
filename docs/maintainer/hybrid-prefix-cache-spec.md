@@ -173,7 +173,7 @@ Per token, all full-attention layers, K+V including scales (from paged-kv §4.3)
 | K4V2 | 196 B | 12.3 KiB | 0.77 MiB | 3.8 KiB | 0.24 MiB |
 
 MTP adds one layer's worth of pages to the bundle (+1/16 for 27B). A DFlash draft with
-full-attention layers adds its own BF16 pool. K4V2 also keeps an exact recent-key window
+full-attention layers adds its own BF16 pool. K4V2 and NVFP4 also keep an exact recent-key window
 in every StateImage (paged-kv §9.3): 1088 × KV heads × 536 B per attention layer on the Device, about
 39.7 MB for 27B with MTP (17 layers × 4 heads), of which a Host image keeps the 833 rows a resume can
 read, about 30.4 MB, so its checkpoint images are that much larger than the other profiles'.
@@ -928,7 +928,7 @@ A restore batch never holds its admission. `submit_restore` enqueues it on the r
 the order a forward pass reads it, recording an event after each part:
 
 1. the **prelude**: the snapshot tail bundle, every restored block's backend page, and the image's
-   continuation hidden, DFlash local state and MTP KV window (K4V2);
+   continuation hidden, DFlash local state and MTP KV window (K4V2, NVFP4);
 2. then, for each model layer in forward order, that layer's state: a full-attention layer's KV
    planes of every restored block and its KV window, or a linear-attention layer's conv and
    recurrent state. Until 2026-12-21 every layer's window (39.7 MB for 27B) landed in the prelude,
@@ -1398,7 +1398,9 @@ its last pass used to run as two: the head to the opener, then the tail. Now tha
   cut's checks (`hybrid_publish_reserved`).
 - **Where.** Free cache resume only (the reproducible and lossless routes cut on the chunk grid and
   take no exact opener tap), a prompt's last pass, a tail of 2-8 tokens, a head of two or more, no
-  other exact tap in the tail, no Vision, no KV window (k4v2 keeps the cut).
+  other exact tap in the tail, no Vision. A KV format with an exact recent-key window copies the window to the tap's
+  image after the pass: the tail is at most 8 tokens, so the 1,024-slot ring still holds the 769 positions before the
+  tap that a resume there can read, and the tail's own slots are rewritten before a query reads them.
 - **Numerics.** The convolution and recurrence are the cut's calls on the same inputs, but the head's
   projections, attention and FFN run at the pair's width, and the tail's columns take the head's
   routes. Where the head's kernels take the same routes at both widths the tap's state is the cut's:

@@ -125,10 +125,11 @@ ScoreResult run(EngineOptions options) {
 
 // Windows with one long beginning: the third continues from the state
 // the second saved, and must give what it gives after another window.
-// `name`'s KV format. K4V2 has an exact recent-key window, whose ring no longer holds the beginning's last keys when a
-// later window comes, so it computes every window whole: only the results are checked, not the time.
+// `name`'s KV format. K4V2 and NVFP4 have an exact recent-key window, whose ring no longer holds the beginning's last keys when a
+// later window comes, so they compute every window whole: only the results are checked, not the time.
 void run_shared(EngineOptions options, const char* name) {
-    const bool int8 = options.kv_cache == KvCacheStorage::Int8Group64, continues = options.kv_cache != KvCacheStorage::Q4KeyVq2Value;
+    const bool int8 = options.kv_cache == KvCacheStorage::Int8Group64;
+    const bool continues = options.kv_cache != KvCacheStorage::Q4KeyVq2Value && options.kv_cache != KvCacheStorage::Nvfp4Group16;
     options.max_context = 8192;
     if (!int8) { options.prefill_chunk = 1024; } // the default is 128 there
     // Lossless scoring is many times slower, so its beginnings are shorter (one of 1,024 tokens is worth keeping).
@@ -208,13 +209,16 @@ int main(int argc, char** argv) {
             } else if (kv == "k4v2") {
                 options.kv_cache = KvCacheStorage::Q4KeyVq2Value;
                 run_shared(options, "k4v2");
+            } else if (kv == "nvfp4") {
+                options.kv_cache = KvCacheStorage::Nvfp4Group16;
+                run_shared(options, "nvfp4");
             } else if (kv == "lossless") {
                 options.kv_cache = KvCacheStorage::BFloat16;
                 options.lossless = true;
                 options.fast_paths = false;
                 run_shared(options, "bf16");
             } else {
-                std::fputs("usage: --shared int8|k4v2|lossless\n", stderr);
+                std::fputs("usage: --shared int8|k4v2|nvfp4|lossless\n", stderr);
                 return 2;
             }
             return 0;

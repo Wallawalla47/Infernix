@@ -1902,6 +1902,12 @@ const char* cache_name(KvCacheStorage storage) {
     return "unknown";
 }
 
+// The call's peak is its query's bytes. NVFP4's query also holds the exact window's stage of a wide call, which these
+// cases, run without a window, leave unused (infernix_vq_attention_nvfp4_test runs it with one).
+bool workspace_matches(KvCacheStorage storage, std::size_t peak, std::size_t query) {
+    return storage == KvCacheStorage::Nvfp4Group16 ? peak <= query : peak == query;
+}
+
 ReductionCriterion storage_attention_criterion(KvCacheStorage storage) {
     if (storage == KvCacheStorage::BFloat16) return kAttentionBf16Criterion;
     if (storage == KvCacheStorage::Int8Group64) return kAttentionInt8Criterion;
@@ -2151,7 +2157,7 @@ int run_a1_case(DeviceExecutionView execution, const Geometry& geometry, KvCache
     failures += verify_positions(label + " table row unchanged", dtable_row, {table_row});
     failures += dout.verify_guards((label + " output").c_str());
     failures += workspace_buffer.verify_guards((label + " workspace").c_str());
-    if (workspace.used() != 0 || workspace.peak_used() != workspace_bytes) {
+    if (workspace.used() != 0 || !workspace_matches(storage, workspace.peak_used(), workspace_bytes)) {
         std::cerr << label << ": workspace query/execution high-water mismatch\n";
         ++failures;
     }
@@ -2230,7 +2236,7 @@ int run_a3_case(DeviceExecutionView execution, const Geometry& geometry, KvCache
     failures += verify_positions(label + " positions unchanged", dp, positions);
     failures += dout.verify_guards((label + " output").c_str());
     failures += workspace_buffer.verify_guards((label + " workspace").c_str());
-    if (workspace.used() != 0 || workspace.peak_used() != workspace_bytes) {
+    if (workspace.used() != 0 || !workspace_matches(storage, workspace.peak_used(), workspace_bytes)) {
         std::cerr << label << ": workspace query/execution high-water mismatch\n";
         ++failures;
     }

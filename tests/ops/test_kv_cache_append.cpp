@@ -818,7 +818,7 @@ int one_head_batch(KvCacheStorage storage, int width, int batch) {
         }
         if (!masked) {
             ops::kv_cache_append_batch(k, v, pos, row, actual, nullptr);
-        } else if (kv_storage_has_exact_window(storage)) {
+        } else if (storage == KvCacheStorage::Q4KeyVq2Value) {
             ops::detail::kv_cache_append_vq_batch_launch(k, v, pos, mask, row, actual, nullptr, nullptr);
         } else {
             ops::detail::kv_cache_append_batch_launch(k, v, pos, mask, row, actual, nullptr);
@@ -1546,7 +1546,7 @@ INFERNIX_OP_TEST(kv_cache_append) {
                                KvCacheStorage::Fp8E4M3Row256, KvCacheStorage::Nvfp4Group16,
                                KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Bf16Packed,
                                 KvCacheStorage::Q4KeyVq2Value}) {
-        if (storage != KvCacheStorage::Bf16Packed && !kv_storage_has_exact_window(storage)) {
+        if (storage != KvCacheStorage::Bf16Packed && storage != KvCacheStorage::Q4KeyVq2Value) {
             failures += full_append_case(1, storage, 129);
         }
         failures += one_head_batch(storage, 1, 1);

@@ -28,16 +28,6 @@ inline constexpr int kKVCacheVqAppendThreads    = 32 * kKVCacheVq2EncodeWarps;
 // per-call staging rows [256, width, Hkv] that a wide call reads and commits afterwards.
 enum class KVCacheVqWindowMode { None, Slots, Staging };
 
-struct KVCacheVqWindowTarget {
-    std::int8_t* k_codes       = nullptr;
-    std::int8_t* v_codes       = nullptr;
-    __half* k_scales           = nullptr;
-    __half* v_scales           = nullptr;
-    std::int32_t* tags         = nullptr;
-    // Window slot of each batch row (null: the planes belong to the one sequence, slot 0).
-    const std::int32_t* slots  = nullptr;
-};
-
 // The encoder's patterns in its scan order (kKVCacheVq2EncoderTables, DR-501), by position q: FP32 magnitudes (a warp
 // reads one pattern per step as two float4 broadcasts) and the exact squared norm. Position q's pattern has an odd count
 // of negative entries iff kv_cache_vq2_position_odd(q): a word's parity against it is its own parity xor that. The
@@ -311,7 +301,7 @@ __device__ __forceinline__ KVCacheVqRowTarget kv_cache_append_vq_target(
     int item, int batch, int tokens, const __nv_bfloat16* __restrict__ k,
     const __nv_bfloat16* __restrict__ v, const std::int32_t* __restrict__ positions,
     const Metadata& metadata, std::uint8_t* __restrict__ cache_k, std::uint8_t* __restrict__ cache_v,
-    __half* __restrict__ scale_k, __half* __restrict__ scale_v, const KVCacheVqWindowTarget& window,
+    __half* __restrict__ scale_k, __half* __restrict__ scale_v, const KVWindowPlanes& window,
     std::int32_t width) {
     constexpr int KeyBytes = kKVCacheQ4CodeBytes;
     const int unit     = item >> 1;
@@ -390,7 +380,7 @@ __launch_bounds__(kKVCacheVqAppendThreads) __global__ void kv_cache_append_vq_ke
     const __nv_bfloat16* __restrict__ k, const __nv_bfloat16* __restrict__ v,
     const std::int32_t* __restrict__ positions, Metadata metadata,
     std::uint8_t* __restrict__ cache_k, std::uint8_t* __restrict__ cache_v,
-    __half* __restrict__ scale_k, __half* __restrict__ scale_v, KVCacheVqWindowTarget window,
+    __half* __restrict__ scale_k, __half* __restrict__ scale_v, KVWindowPlanes window,
     std::int32_t width) {
     __shared__ KVCacheVqCodebookShared book;
     __shared__ KVCacheVqRowShared row;
@@ -701,7 +691,7 @@ __launch_bounds__(kKVCacheVqSplitThreads, 2) __global__ void kv_cache_append_vq_
     const __nv_bfloat16* __restrict__ k, const __nv_bfloat16* __restrict__ v,
     const std::int32_t* __restrict__ positions, Metadata metadata,
     std::uint8_t* __restrict__ cache_k, std::uint8_t* __restrict__ cache_v,
-    __half* __restrict__ scale_k, __half* __restrict__ scale_v, KVCacheVqWindowTarget window,
+    __half* __restrict__ scale_k, __half* __restrict__ scale_v, KVWindowPlanes window,
     std::int32_t width, std::int32_t split) {
     constexpr unsigned Full = 0xffffffffu;
     __shared__ KVCacheVqSplitShared s;

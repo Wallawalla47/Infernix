@@ -17,7 +17,8 @@ struct Nvfp4KvCausalPlan {
 Nvfp4KvCausalPlan make_nvfp4_kv_causal_plan(int heads, int width, int batch,
                                             CausalAttentionExecutionEnvelope envelope,
                                             int multiprocessor_count);
-std::size_t nvfp4_kv_workspace_bytes(int heads, int batch, int min_width, int max_width,
+// For a layer with or without an exact window.
+std::size_t nvfp4_kv_workspace_bytes(int heads, int kv_heads, int batch, int min_width, int max_width,
                                      CausalAttentionExecutionEnvelope envelope,
                                      int multiprocessor_count);
 

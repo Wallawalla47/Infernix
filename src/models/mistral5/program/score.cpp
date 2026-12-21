@@ -1,5 +1,6 @@
 #include "models/mistral5/program/program.h"
 
+#include "core/kv_window_rows.h"
 #include "infernix/ops/argmax.h"
 #include "infernix/ops/screened_head.h"
 #include "infernix/ops/logits_validity.h"
@@ -208,6 +209,10 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         const int lanes = plan.lanes, vocab = trunk.head.n, batch = plan.batch_rows();
         plan.rows = b.add_tensor(DType::I32, {batch}, 256, "execution rows");
         if (plan.paths) { plan.path_slots = b.add_tensor(DType::I32, {plan.paths}, 256, "paths' state slot"); }
+        if (plan.paths && !plan.state.windows.empty()) {
+            plan.held_bytes = kv_window_rows_bytes(plan.paths * (plan.tree_drafts() + 1), 1);
+            plan.held = b.add(plan.held_bytes * plan.state.windows.size(), 256, "paths' exact rows");
+        }
         plan.slots = b.add_tensor(DType::I32, {lanes}, 256, "state slots");
         // A verification call also carries a step-major draft map.
         const auto mapped = std::max({columns, lanes * (2 * plan.drafts + 1), 2 * plan.copies + 1, plan.decode_columns()});
