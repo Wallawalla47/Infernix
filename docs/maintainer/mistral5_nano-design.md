@@ -631,3 +631,8 @@ explains about half of it. The stream priority adds 0.4 %, and the rest is not a
 - The quality gates of `free-cache-resume`, `--a8-activations` and `--expert-a4-activations`.
 - An ablation sidecar fitted for this model.
 - A run on Linux. It builds there and passes the kernel checks, but the model has run on Windows only.
+- The speed of the changes of 21 December (section 16.6) with several requests at once, and with `mixed8` and `exact`. They were timed
+  with one request and `dense8`.
+- Why the first token after about 4,096 tokens comes later since then. About half of the 3.8 % is explained.
+- Drafts and copies with one or two tokens of context left. The test of a full context starts three tokens before its end.
+- Draws from the screened rows alone in drafted rounds or with the 8-bit head. The version that section 17 lists covered neither.
