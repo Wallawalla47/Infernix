@@ -463,7 +463,8 @@ bool HybridPrefixCache::start_snapshot_host_write(SnapshotRef snapshot, cudaStre
         }
         order_after(producer, transfer);
         std::uint32_t copies = state_pool_->copy_to_host_segments(states_->physical_slot(images_[snapshot.index]),
-                                                                  segments, host_layout_.slab_bytes, transfer);
+                                                                  view.frontier, segments, host_layout_.slab_bytes,
+                                                                  transfer);
         std::uint64_t bytes = host_layout_.image_bytes;
         if (view.tail_len != 0) {
             write_scratch_.clear();
@@ -717,8 +718,10 @@ void HybridPrefixCache::submit_restore() {
         throw std::logic_error("hybrid restore is not open");
     }
     std::vector<const std::byte*> segments;
+    std::uint32_t frontier = 0; // the restored image's
     if (restore_.image) {
         const SnapshotView view = index_->snapshot(*restore_.image);
+        frontier                = view.frontier;
         segments.reserve(host_layout_.image_slabs);
         for (std::uint32_t i = 0; i < host_layout_.image_slabs; ++i) {
             segments.push_back(slab(view.host_slabs[i]));
@@ -735,8 +738,7 @@ void HybridPrefixCache::submit_restore() {
         return event;
     };
     // Prelude: what activation reads (the snapshot tail), what a pass reads outside the layer
-    // stack (backend KV, the continuation hidden, DFlash local state) and the StateImage's VQ KV
-    // window (the rest of the image, landed whole before the pass starts).
+    // stack (backend KV, the continuation hidden, DFlash local state and MTP's KV window).
     // One batch at a time measures the link: a timed event before its first copy and one after its last, on the
     // restore stream, so the interval is the copies' own (runtime/engine/context_cache/online_cost.h).
     const std::uint64_t batch_bytes =
@@ -756,9 +758,19 @@ void HybridPrefixCache::submit_restore() {
     }
     if (restore_.image) {
         copies += state_pool_->copy_from_host_segments(
-            segments, host_layout_.slab_bytes, restore_.image_slot,
+            segments, host_layout_.slab_bytes, restore_.image_slot, frontier,
             qwen3_5::StateImagePart{.kind = qwen3_5::StateImagePart::Kind::Rest}, restore_stream_);
     }
+    const auto restore_window = [&](std::uint32_t layer) {
+        copies += state_pool_->copy_from_host_segments(
+            segments, host_layout_.slab_bytes, restore_.image_slot, frontier,
+            qwen3_5::StateImagePart{.kind = qwen3_5::StateImagePart::Kind::KvWindow, .layer = layer},
+            restore_stream_);
+    };
+    const std::uint32_t windows = restore_.image ? state_pool_->kv_window_layer_count() : 0U;
+    const auto text_layers      = static_cast<std::uint32_t>(text_pages_->physical_pool().plane_count() /
+                                                        planes_per_attention_layer_);
+    for (std::uint32_t layer = text_layers; layer < windows; ++layer) { restore_window(layer); }
     restore_.prelude = record();
     // Then each layer's own state, in forward order, so a pass can start on the first layers
     // while later ones are still arriving.
@@ -772,9 +784,10 @@ void HybridPrefixCache::submit_restore() {
                     restore_.copies.text_pages, host_layout_.text, begin,
                     begin + planes_per_attention_layer_, restore_stream_);
             }
+            if (layer.index < windows) { restore_window(layer.index); }
         } else if (restore_.image) {
             copies += state_pool_->copy_from_host_segments(
-                segments, host_layout_.slab_bytes, restore_.image_slot,
+                segments, host_layout_.slab_bytes, restore_.image_slot, frontier,
                 qwen3_5::StateImagePart{.kind  = qwen3_5::StateImagePart::Kind::LinearLayer,
                                         .layer = layer.index},
                 restore_stream_);

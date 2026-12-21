@@ -76,12 +76,11 @@ bool same_window_spec(const std::optional<KVWindowStateSpec>& left,
     return !left || (left->layers == right->layers && left->kv_heads == right->kv_heads);
 }
 
-// One slot's window bytes of one layer, in plane order.
-std::array<std::size_t, 5> kv_window_plane_bytes(std::int32_t kv_heads) {
-    const std::size_t rows = static_cast<std::size_t>(kKVWindowSlots) * kv_heads;
-    return {rows * kD256KVCacheHeadDim, rows * kD256KVCacheHeadDim,
-            rows * kKVWindowGroups * sizeof(std::uint16_t),
-            rows * kKVWindowGroups * sizeof(std::uint16_t), rows * 2 * sizeof(std::int32_t)};
+// One slot's window bytes of every layer on the Device.
+std::size_t kv_window_device_bytes(const KVWindowStateSpec& spec) {
+    return checked_mul(static_cast<std::size_t>(kKVWindowSlots) *
+                           static_cast<std::size_t>(spec.kv_heads) * kKVWindowRowBytes,
+                       spec.layers, "StateImage KV window bytes overflow");
 }
 
 bool same_region(const LayoutRegion& left, const LayoutRegion& right) noexcept {
@@ -172,13 +171,10 @@ StateImageHostLayout plan_host_state_image(const StateImageSpec& spec) {
         if (spec.kv_window->layers == 0 || spec.kv_window->kv_heads <= 0) {
             throw std::invalid_argument("StateImage KV window geometry is invalid");
         }
-        std::size_t layer_bytes = 0;
-        for (const std::size_t bytes : kv_window_plane_bytes(spec.kv_window->kv_heads)) {
-            layer_bytes = checked_add(layer_bytes, bytes, "StateImage KV window bytes overflow");
-        }
-        host.kv_window_layer_bytes = layer_bytes;
+        host.kv_window_layer_bytes = kv_window_image_bytes(spec.kv_window->kv_heads);
         host.kv_window             = builder.add(
-            checked_mul(layer_bytes, spec.kv_window->layers, "StateImage KV window bytes overflow"),
+            checked_mul(host.kv_window_layer_bytes, spec.kv_window->layers,
+                        "StateImage KV window bytes overflow"),
             kStateImageAlignment, "StateImage host KV window");
     }
     host.image_bytes = builder.finish(kStateImageAlignment, "StateImage host image");
@@ -269,7 +265,7 @@ TransferWork state_image_transfer_work(const StateImageHostLayout& layout) {
     const std::uint64_t operations =
         2ULL * layout.spec.linear.layers + 1ULL +
         (layout.spec.dflash_local ? 2ULL * layout.spec.dflash_local->layers : 0ULL) +
-        (layout.spec.kv_window ? 5ULL * layout.spec.kv_window->layers : 0ULL);
+        (layout.spec.kv_window ? layout.spec.kv_window->layers : 0ULL);
     if (operations > std::numeric_limits<std::uint32_t>::max()) {
         throw std::overflow_error("StateImage transfer operation count exceeds uint32");
     }
@@ -297,7 +293,8 @@ TransferWork fork_local_transfer_work(const StateImageHostLayout& layout) {
         if (!layout.kv_window) {
             throw std::invalid_argument("StateImage KV window layout is incomplete");
         }
-        payload = checked_add(payload, layout.kv_window->bytes,
+        // A fork copies the slot's planes whole on the Device.
+        payload = checked_add(payload, kv_window_device_bytes(*layout.spec.kv_window),
                               "StateImage fork transfer payload overflow");
         operations += 5ULL * layout.spec.kv_window->layers;
     }
@@ -402,14 +399,7 @@ PagedKVWindowView StateImageDevicePool::kv_window_view(std::uint32_t layer) cons
 PagedKVWindowView StateImageDevicePool::kv_window_slot_view(std::uint32_t layer,
                                                             std::int32_t slot) const {
     validate_slot(slot, slot_count(), "StateImage KV window slot is out of range");
-    const PagedKVWindowView all = kv_window_view(layer);
-    return PagedKVWindowView{
-        .k_codes  = all.k_codes.slice(3, slot, 1),
-        .v_codes  = all.v_codes.slice(3, slot, 1),
-        .k_scales = all.k_scales.slice(3, slot, 1),
-        .v_scales = all.v_scales.slice(3, slot, 1),
-        .tags     = all.tags.slice(3, slot, 1),
-    };
+    return kv_window_row(kv_window_view(layer), slot);
 }
 
 void StateImageDevicePool::zero_slot(std::int32_t slot, cudaStream_t stream) {
@@ -549,15 +539,22 @@ void StateImageDevicePool::for_each_host_component(std::int32_t slot, StateImage
                   v.bytes(), false);
         }
     }
-    for (std::uint32_t layer = 0; kv_window_ && layer < kv_window_layers_; ++layer) {
-        const PagedKVWindowView window = kv_window_slot_view(layer, slot);
-        std::size_t offset =
-            host_layout_.kv_window->offset + layer * host_layout_.kv_window_layer_bytes;
-        for (const Tensor& plane :
-             {window.k_codes, window.v_codes, window.k_scales, window.v_scales, window.tags}) {
-            visit(plane.data, offset, plane.bytes(), false);
-            offset += plane.bytes();
-        }
+}
+
+std::vector<KVWindowHostImage> StateImageDevicePool::kv_window_images(std::int32_t slot, std::uint32_t first,
+                                                                      std::uint32_t count) const {
+    std::vector<KVWindowHostImage> out;
+    out.reserve(count);
+    for (std::uint32_t layer = first; layer < first + count; ++layer) {
+        out.push_back({.row    = kv_window_slot_view(layer, slot),
+                       .offset = host_layout_.kv_window->offset + layer * host_layout_.kv_window_layer_bytes});
+    }
+    return out;
+}
+
+void StateImageDevicePool::require_device_form() const {
+    if (packed_format(host_layout_.spec.recurrent_host) || kv_window_) {
+        throw std::logic_error("a StateImage with a packed recurrent Host form or a KV window is copied in segments");
     }
 }
 
@@ -565,9 +562,7 @@ void StateImageDevicePool::copy_to_host(std::int32_t source, HostStateImageView 
                                         cudaStream_t stream) const {
     validate_slot(source, slot_count(), "StateImage copy-to-host source is out of range");
     validate_host_layout(destination.layout, destination.data);
-    if (packed_format(host_layout_.spec.recurrent_host)) {
-        throw std::logic_error("a packed recurrent StateImage Host form is copied in segments");
-    }
+    require_device_form();
     for_each_host_component(source,
                             [&](void* device, std::size_t offset, std::size_t bytes, bool) {
                                 CUDA_CHECK(cudaMemcpyAsync(byte_offset(destination.data, offset),
@@ -581,9 +576,7 @@ void StateImageDevicePool::copy_from_host(HostStateImageConstView source, std::i
     validate_slot(destination, slot_count(),
                   "StateImage copy-from-host destination is out of range");
     validate_host_layout(source.layout, source.data);
-    if (packed_format(host_layout_.spec.recurrent_host)) {
-        throw std::logic_error("a packed recurrent StateImage Host form is copied in segments");
-    }
+    require_device_form();
     for_each_host_component(destination,
                             [&](void* device, std::size_t offset, std::size_t bytes, bool) {
                                 CUDA_CHECK(cudaMemcpyAsync(device, byte_offset(source.data, offset),
@@ -620,6 +613,7 @@ void validate_segments(std::size_t segment_count, std::size_t segment_bytes,
 } // namespace
 
 std::uint32_t StateImageDevicePool::copy_to_host_segments(std::int32_t source,
+                                                          std::uint32_t frontier,
                                                           std::span<std::byte* const> segments,
                                                           std::size_t segment_bytes,
                                                           cudaStream_t stream) const {
@@ -648,29 +642,43 @@ std::uint32_t StateImageDevicePool::copy_to_host_segments(std::int32_t source,
                     ++copies;
                 });
         });
+    if (kv_window_) {
+        copies += copy_kv_windows_to_host(kv_window_images(source, 0, kv_window_layers_), frontier,
+                                          segments, segment_bytes, stream);
+    }
     return copies;
 }
 
 std::uint32_t StateImageDevicePool::copy_from_host_segments(std::span<const std::byte* const> segments,
                                                             std::size_t segment_bytes,
-                                                            std::int32_t destination, cudaStream_t stream) {
+                                                            std::int32_t destination,
+                                                            std::uint32_t frontier, cudaStream_t stream) {
     std::uint32_t copies = 0;
     for (std::uint32_t layer = 0; layer < linear_.layer_count(); ++layer) {
         copies += copy_from_host_segments(
-            segments, segment_bytes, destination,
+            segments, segment_bytes, destination, frontier,
             StateImagePart{.kind = StateImagePart::Kind::LinearLayer, .layer = layer}, stream);
     }
-    return copies + copy_from_host_segments(segments, segment_bytes, destination,
+    if (kv_window_) {
+        copies += copy_kv_windows_from_host(kv_window_images(destination, 0, kv_window_layers_), frontier,
+                                            segments, segment_bytes, stream);
+    }
+    return copies + copy_from_host_segments(segments, segment_bytes, destination, frontier,
                                             StateImagePart{.kind = StateImagePart::Kind::Rest}, stream);
 }
 
 std::uint32_t StateImageDevicePool::copy_from_host_segments(std::span<const std::byte* const> segments,
                                                             std::size_t segment_bytes,
-                                                            std::int32_t destination, StateImagePart part,
+                                                            std::int32_t destination,
+                                                            std::uint32_t frontier, StateImagePart part,
                                                             cudaStream_t stream) {
     validate_slot(destination, slot_count(),
                   "StateImage segmented H2D destination is out of range");
     validate_segments(segments.size(), segment_bytes, host_layout_.image_bytes);
+    if (part.kind == StateImagePart::Kind::KvWindow) {
+        return copy_kv_windows_from_host(kv_window_images(destination, part.layer, 1), frontier, segments,
+                                         segment_bytes, stream);
+    }
     const std::optional<ops::PackedStateFormat> packed =
         packed_format(host_layout_.spec.recurrent_host);
     std::uint32_t copies = 0;

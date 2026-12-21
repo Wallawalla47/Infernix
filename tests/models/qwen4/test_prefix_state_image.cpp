@@ -90,11 +90,12 @@ void fill_random(void* device, std::size_t bytes, std::uint32_t seed) {
     CUDA_CHECK(cudaMemcpy(device, host.data(), bytes, cudaMemcpyHostToDevice));
 }
 
-// Every non-header part of a lane, concatenated.
+// Every part of a lane but the header and the exact windows, concatenated.
 std::vector<std::byte> lane_bytes(const LaneStateImage& image, std::uint32_t lane) {
     std::vector<std::byte> out;
     for (std::size_t p = 1; p < image.layout().parts.size(); ++p) {
         const StateImagePart& part = image.layout().parts[p];
+        if (part.kind == StateImagePart::Kind::QsaWindow) { continue; }
         const std::size_t at       = out.size();
         out.resize(at + part.bytes);
         CUDA_CHECK(cudaMemcpy(out.data() + at, image.device_part(part, lane), part.bytes, cudaMemcpyDeviceToHost));
@@ -178,9 +179,10 @@ void test_layout(const TextConfig& c) {
                    "a recurrent dtype the state pool never has");
 }
 
-void test_round_trips(const TextConfig& c) {
-    constexpr std::uint32_t kLanes = 3;
-    const StateImageLayout layout  = plan_state_image(state_image_spec(c, true, KvCacheStorage::Int8Group64));
+// `storage` k4v2: with the exact windows of its KV layers.
+void test_round_trips(const TextConfig& c, KvCacheStorage storage) {
+    constexpr std::uint32_t kLanes = 3, kFrontier = 4242;
+    const StateImageLayout layout  = plan_state_image(state_image_spec(c, true, storage));
     const StateImageSpec& spec     = layout.spec;
 
     LayoutBuilder builder;
@@ -204,11 +206,37 @@ void test_round_trips(const TextConfig& c) {
         fill_random(saved.p, saved.bytes, seed + 3);
     };
     randomize(100);
+    const KvWindowGeometry geometry = kv_window_geometry(c, storage, true, kLanes);
+    DeviceBuffer window(std::max<std::size_t>(geometry.bytes(), 256));
+    fill_random(window.p, window.bytes, 55);
     const LaneStateImage image(layout, LaneStateBuffers{.gdn       = &gdn,
                                                         .lanes     = kLanes,
                                                         .ple       = static_cast<std::byte*>(ple.p),
                                                         .tails     = static_cast<std::byte*>(tails.p),
-                                                        .mtp_saved = static_cast<std::byte*>(saved.p)});
+                                                        .mtp_saved = static_cast<std::byte*>(saved.p),
+                                                        .window    = static_cast<std::byte*>(window.p),
+                                                        .window_geometry = geometry});
+    // Lane `to` holds lane 0's window rows a resume at the frontier can read, and its own (`before`) elsewhere.
+    const auto window_bytes = [&] {
+        std::vector<std::byte> out(geometry.bytes());
+        if (!out.empty()) { CUDA_CHECK(cudaMemcpy(out.data(), window.p, out.size(), cudaMemcpyDeviceToHost)); }
+        return out;
+    };
+    const auto window_restored = [&](const std::vector<std::byte>& before, const std::vector<std::byte>& after, std::uint32_t to) {
+        for (std::uint32_t layer = 0; geometry.present() && layer < geometry.kv_layers; ++layer) {
+            for (int p = 0; p < KvWindowGeometry::kPlanes; ++p) {
+                const std::size_t lane = geometry.lane_bytes(p), rows = 1088U * c.attention.kv_heads, row = lane / rows;
+                for (std::size_t r = 0; r < rows * kLanes; ++r) {
+                    const std::size_t l = r / rows, slot = r % 1088U, at = geometry.plane_offset(layer, p) + r * row;
+                    const std::size_t back = (kFrontier - 1U - (slot - 64U)) % 1024U; // positions before F - 1 (ring slots)
+                    const bool kept        = l == to && (slot < 64U || back < 769U);
+                    const std::size_t from = kept ? at - to * lane : at;
+                    if (!std::equal(after.begin() + at, after.begin() + at + row, before.begin() + from)) { return false; }
+                }
+            }
+        }
+        return true;
+    };
     cudaStream_t stream = nullptr;
     CUDA_CHECK(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking));
 
@@ -217,20 +245,23 @@ void test_round_trips(const TextConfig& c) {
     const std::size_t used      = (layout.image_bytes + kSlab - 1) / kSlab;
     const auto want             = lane_bytes(image, 0);
     const auto lane2            = lane_bytes(image, 2);
+    auto window_before          = window_bytes();
     HostSlabs a(used + 9, kSlab, used, 7);
-    image.copy_lane_to_host(0, a.image(), stream);
+    image.copy_lane_to_host(0, kFrontier, a.image(), stream);
     StateImageHeader header;
-    header.frontier     = 4242;
+    header.frontier     = kFrontier;
     header.mtp_written  = true;
     header.mtp_next     = 151643;
     header.lineage_echo = true;
     header.opener       = true;
     header.mtp_accept   = {0.9, 0.8, 0.7, 0.6, 0.5, 0.4, 0.3, 0.2};
     write_state_image_header(layout, header, a.segments[0]);
-    for (std::uint32_t g = layout.groups(); g-- > 0;) { image.copy_group_from_host(g, a.const_image(), 1, stream); }
+    for (std::uint32_t g = layout.groups(); g-- > 0;) { image.copy_group_from_host(g, a.const_image(), 1, kFrontier, stream); }
     CUDA_CHECK(cudaStreamSynchronize(stream));
     require(lane_bytes(image, 1) == want, "a Host image restores the lane byte for byte");
     require(lane_bytes(image, 2) == lane2, "a restore touches no other lane");
+    require(window_restored(window_before, window_bytes(), 1), "a Host image restores the window rows a resume can read");
+    window_before = window_bytes();
     const auto read = read_state_image_header(layout, a.segments[0]);
     require(read && read->frontier == header.frontier && read->mtp_written && read->mtp_next == header.mtp_next &&
                 read->lineage_echo && read->opener && read->mtp_accept == header.mtp_accept,
@@ -239,24 +270,27 @@ void test_round_trips(const TextConfig& c) {
     // Lane 0 to a packed Device slot, written through to a second Host image, restored into lane 2.
     DeviceBuffer packed(layout.image_bytes);
     packed.fill(0);
-    image.copy_lane_to_packed(0, static_cast<std::byte*>(packed.p), stream);
+    image.copy_lane_to_packed(0, kFrontier, static_cast<std::byte*>(packed.p), stream);
     HostSlabs b(used + 3, kSlab, used, 11);
     image.copy_packed_to_host(static_cast<const std::byte*>(packed.p), b.image(), stream);
     CUDA_CHECK(cudaStreamSynchronize(stream));
     require(!read_state_image_header(layout, b.segments[0]), "a packed slot carries no header");
-    for (std::uint32_t g = 0; g < layout.groups(); ++g) { image.copy_group_from_host(g, b.const_image(), 2, stream); }
+    for (std::uint32_t g = 0; g < layout.groups(); ++g) { image.copy_group_from_host(g, b.const_image(), 2, kFrontier, stream); }
     CUDA_CHECK(cudaStreamSynchronize(stream));
     require(lane_bytes(image, 2) == want, "slot write-through restores byte for byte");
+    require(window_restored(window_before, window_bytes(), 2), "slot write-through restores the window rows");
 
     // A packed slot straight into a lane whose state changed meanwhile.
     fill_random(ple.p, ple.bytes, 999);
     fill_random(saved.p, saved.bytes, 998);
     const auto lane0_now = lane_bytes(image, 0);
+    window_before        = window_bytes();
     for (std::uint32_t g = 0; g < layout.groups(); ++g) {
-        image.copy_group_from_packed(g, static_cast<const std::byte*>(packed.p), 1, stream);
+        image.copy_group_from_packed(g, static_cast<const std::byte*>(packed.p), 1, kFrontier, stream);
     }
     CUDA_CHECK(cudaStreamSynchronize(stream));
     require(lane_bytes(image, 1) == want, "a packed slot restores byte for byte");
+    require(window_restored(window_before, window_bytes(), 1), "a packed slot restores the window rows");
     require(lane_bytes(image, 0) == lane0_now, "the source lane is untouched");
 
     // Header validation and argument checks.
@@ -264,12 +298,12 @@ void test_round_trips(const TextConfig& c) {
     require(read_state_image_header(layout, b.segments[0]).has_value(), "a written header is read back");
     b.segments[0][8] ^= std::byte{1};
     require(!read_state_image_header(layout, b.segments[0]), "a damaged header is rejected");
-    require(!read_state_image_header(plan_state_image(state_image_spec(c, false, KvCacheStorage::Int8Group64)), a.segments[0]),
+    require(!read_state_image_header(plan_state_image(state_image_spec(c, false, storage)), a.segments[0]),
             "a header of another layout is rejected");
     const HostSlabs short_image(used - 1, kSlab, used - 1, 3);
-    require_throws([&] { image.copy_lane_to_host(0, short_image.image(), stream); }, "too few segments");
+    require_throws([&] { image.copy_lane_to_host(0, kFrontier, short_image.image(), stream); }, "too few segments");
     require_throws([&] { (void)image.device_part(layout.parts[1], kLanes); }, "lane out of range");
-    require_throws([&] { image.copy_group_from_host(layout.groups(), a.const_image(), 0, stream); }, "group out of range");
+    require_throws([&] { image.copy_group_from_host(layout.groups(), a.const_image(), 0, kFrontier, stream); }, "group out of range");
     CUDA_CHECK(cudaStreamDestroy(stream));
     std::printf("state image: %zu bytes in %zu parts, %u groups, %zu slabs; Host, packed and write-through "
                 "round trips byte-exact\n",
@@ -366,12 +400,12 @@ void test_draft_ring_round_trip(const TextConfig& c) {
     const auto want             = lane_bytes(image, 0);
     const auto lane2            = lane_bytes(image, 2);
     HostSlabs host(used + 5, kSlab, used, 13);
-    image.copy_lane_to_host(0, host.image(), stream);
+    image.copy_lane_to_host(0, 9000, host.image(), stream);
     StateImageHeader header;
     header.frontier       = 9000;
     header.draft_frontier = 8192;
     write_state_image_header(layout, header, host.segments[0]);
-    for (std::uint32_t g = 0; g < layout.groups(); ++g) { image.copy_group_from_host(g, host.const_image(), 1, stream); }
+    for (std::uint32_t g = 0; g < layout.groups(); ++g) { image.copy_group_from_host(g, host.const_image(), 1, 9000, stream); }
     CUDA_CHECK(cudaStreamSynchronize(stream));
     require(lane_bytes(image, 1) == want, "the ring and the lane state restore byte for byte");
     require(lane_bytes(image, 2) == lane2, "a ring restore touches no other lane");
@@ -605,7 +639,8 @@ int main() {
             std::printf("SKIP: no usable CUDA device\n");
             return 77;
         }
-        test_round_trips(c);
+        test_round_trips(c, KvCacheStorage::Int8Group64);
+        test_round_trips(c, KvCacheStorage::Q4KeyVq2Value);
         test_draft_ring_round_trip(c);
         // 13 KV layers x 64 positions: INT8 K/V with FP16 group scales, pooled BF16 index keys.
         test_page_records(c, KvCacheStorage::Int8Group64, 931'840);

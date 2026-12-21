@@ -193,6 +193,7 @@ std::size_t PrefixCache::copy_image(std::uint32_t lane, std::span<const std::uin
     };
     std::size_t needed = 0;
     for (const LaneImagePart& part : lanes_.parts) { needed += live(part); }
+    for (const PagedKVWindowView& window : lanes_.windows) { needed += kv_window_image_bytes(window.tags.ne[2]); }
     // Each part alone is a copy of its own: whole images go where little would be left out.
     constexpr std::size_t kWorthParting = 16ULL << 20U;
     const bool whole                    = host_.image_bytes - std::min<std::size_t>(needed, host_.image_bytes) < kWorthParting;
@@ -215,6 +216,24 @@ std::size_t PrefixCache::copy_image(std::uint32_t lane, std::span<const std::uin
         image_at += part.bytes;
     }
     copy(device, first, bytes);
+    if (!lanes_.windows.empty()) {
+        std::vector<KVWindowHostImage> windows;
+        windows.reserve(lanes_.windows.size());
+        for (const PagedKVWindowView& window : lanes_.windows) {
+            windows.push_back({.row = kv_window_row(window, static_cast<std::int32_t>(lane)), .offset = image_at});
+            const std::size_t window_bytes = kv_window_image_bytes(window.tags.ne[2]);
+            image_at += window_bytes;
+            copied += window_bytes;
+        }
+        std::vector<std::byte*> segments;
+        segments.reserve(slabs.size());
+        for (const std::uint32_t id : slabs) { segments.push_back(slab(id)); }
+        if (to_host) {
+            copy_kv_windows_to_host(windows, frontier, segments, host_.slab_bytes, stream);
+        } else {
+            copy_kv_windows_from_host(windows, frontier, segments, host_.slab_bytes, stream);
+        }
+    }
     return copied;
 }
 
@@ -745,6 +764,9 @@ pc::PersistBinding PrefixCache::persist_binding() {
     append(binding.geometry, static_cast<std::uint32_t>(host_.image_slabs));
     append(binding.geometry, static_cast<std::uint32_t>(lanes_.parts.size()));
     for (const LaneImagePart& part : lanes_.parts) { append(binding.geometry, static_cast<std::uint64_t>(part.bytes)); }
+    for (const PagedKVWindowView& window : lanes_.windows) {
+        append(binding.geometry, static_cast<std::uint64_t>(kv_window_image_bytes(window.tags.ne[2])));
+    }
     binding.slab_bytes  = host_.slab_bytes;
     binding.image_slabs = host_.image_slabs;
     binding.host_slabs  = index_->host_slab_limit();

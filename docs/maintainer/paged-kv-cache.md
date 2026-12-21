@@ -655,16 +655,26 @@ destination state slot:
 
 - a batched view's `window` covers all slots, and `window.slots[b]` is the destination slot of compact
   row \(b\); a single-sequence view binds only that sequence's one slot;
-- `zero_slot` zeroes the tags, and `copy_slot` and Host snapshot/restore carry all window bytes;
+- `zero_slot` zeroes the tags, and `copy_slot` carries all window bytes;
+- a Host snapshot at frontier \(F\) carries only the rows a resume there can read: the 64 sinks and the 769
+  positions before \(F\) (the first query is at \(F\), or \(F-1\) in an MTP layer, whose KV trails the text's by one
+  position). `core/kv_window_image.h` names those rows as runs of bytes, at most two a plane and KV head, and copies
+  them straight between the window and the image's slabs as one batched copy (`CopyBatch`), for the Qwen3.5
+  StateImage, Qwen4's lane image and the paged cache's lane images (Mistral 5 Nano). A restore leaves the slot's
+  other rows as they were: the read rule never reaches them, and a slot is written with its own row and tag before
+  any query reads it. Gathering a layer at a time on the GPU into a staging buffer and copying that was built first
+  and removed (2026-12-21): a 27B resume's first token came 1.72 ms later at 2.7K tokens, 1.33 at 10K and 0.25 at
+  30K than with the whole window copied, as 17 small kernels and copies in turn cost more than the 6 % fewer bytes
+  saved;
 - a StateImage Fork copies the source window to the destination with `copy_fork_local` before the first
   write;
 - tree compaction moves the accepted column's slot to the chain position and recomputes the tag
   (zeroing it when the source slot is already invalid).
 
-So the window restored by a prefix-cache hit is byte-identical to the window at the same frontier on a
-miss. The window per slot per layer is \(1088\times H_{kv}\times 536\) B (Qwen3.6/3.8-27B: 17 layers,
-\(H_{kv}=4\), about 39.7 MB); it occupies the Device StateImage slot and is also counted in the Host
-snapshot image and in fork transfer work.
+So every window row a query can read after a prefix-cache hit is byte-identical to the row at the same
+frontier on a miss. The window per slot per layer is \(1088\times H_{kv}\times 536\) B (Qwen3.6/3.8-27B: 17 layers,
+\(H_{kv}=4\), about 39.7 MB) in the Device StateImage slot and in fork transfer work, and
+\(833\times H_{kv}\times 536\) B (about 30.4 MB) in the Host snapshot image.
 
 ---
 

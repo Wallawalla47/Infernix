@@ -87,6 +87,8 @@ std::size_t KvWindowGeometry::plane_offset(std::uint32_t kv_layer, int plane) co
     return offset;
 }
 
+std::size_t KvWindowGeometry::image_bytes() const { return present() ? kv_window_image_bytes(kv_heads) : 0U; }
+
 PagedKVWindowView kv_window_view(const KvWindowGeometry& g, void* base, std::uint32_t kv_layer) {
     if (!g.present()) { return {}; }
     if (kv_layer >= g.kv_layers) { throw std::out_of_range("Qwen4 window: KV layer out of range"); }
@@ -121,10 +123,7 @@ StateImageSpec state_image_spec(const TextConfig& c, bool mtp, KvCacheStorage st
         spec.mtp_saved_bytes = static_cast<std::size_t>(c.residual_width()) * 2U;
         spec.mtp_tail_bytes  = spec.qsa_tail_bytes;
     }
-    const KvWindowGeometry window = kv_window_geometry(c, storage, mtp, 1);
-    if (window.present()) {
-        for (int p = 0; p < KvWindowGeometry::kPlanes; ++p) { spec.window_bytes[p] = window.lane_bytes(p); }
-    }
+    spec.window_bytes = kv_window_geometry(c, storage, mtp, 1).image_bytes();
     return spec;
 }
 
@@ -140,12 +139,9 @@ StateImageLayout plan_state_image(const StateImageSpec& spec) {
         layout.parts.push_back(StateImagePart{kind, index, offset, bytes});
         offset = align_up(offset + bytes);
     };
-    // A KV layer's exact-window planes (vector-quantized storages) join its group.
+    // A KV layer's exact window (vector-quantized storages) joins its group.
     const auto add_window = [&](std::uint32_t kv_layer) {
-        if (spec.window_bytes[0] == 0) { return; }
-        for (std::uint32_t p = 0; p < KvWindowGeometry::kPlanes; ++p) {
-            add_part(StateImagePart::Kind::QsaWindow, kv_layer * KvWindowGeometry::kPlanes + p, spec.window_bytes[p]);
-        }
+        if (spec.window_bytes != 0) { add_part(StateImagePart::Kind::QsaWindow, kv_layer, spec.window_bytes); }
     };
     add_part(StateImagePart::Kind::Header, 0, kStateImageHeaderBytes);
     std::uint32_t gdn = 0, attention = 0;
@@ -230,12 +226,12 @@ LaneStateImage::LaneStateImage(const StateImageLayout& layout, const LaneStateBu
         (spec.mtp && buffers.mtp_saved == nullptr)) {
         throw std::invalid_argument("Qwen4 state image: lane buffers are missing");
     }
-    if (spec.window_bytes[0] != 0) {
+    if (spec.window_bytes != 0) {
         const KvWindowGeometry& w = buffers.window_geometry;
-        bool same = buffers.window != nullptr && w.lanes >= buffers.lanes &&
-                    w.kv_layers == attention_layers + (spec.mtp ? 1U : 0U);
-        for (int p = 0; same && p < KvWindowGeometry::kPlanes; ++p) { same = w.lane_bytes(p) == spec.window_bytes[p]; }
-        if (!same) { throw std::invalid_argument("Qwen4 state image: the exact window does not match the layout"); }
+        if (buffers.window == nullptr || w.lanes < buffers.lanes ||
+            w.kv_layers != attention_layers + (spec.mtp ? 1U : 0U) || w.image_bytes() != spec.window_bytes) {
+            throw std::invalid_argument("Qwen4 state image: the exact window does not match the layout");
+        }
     }
     if (buffers.ring_k.size() != spec.draft_ring.layers || buffers.ring_v.size() != spec.draft_ring.layers ||
         std::any_of(buffers.ring_k.begin(), buffers.ring_k.end(), [](const std::byte* p) { return p == nullptr; }) ||
@@ -270,18 +266,18 @@ std::byte* LaneStateImage::device_part(const StateImagePart& part, std::uint32_t
         return buffers_.mtp_saved + static_cast<std::size_t>(lane) * spec.mtp_saved_bytes;
     case StateImagePart::Kind::MtpTail:
         return buffers_.tails + (static_cast<std::size_t>(attention_layers) * buffers_.lanes + lane) * spec.qsa_tail_bytes;
-    case StateImagePart::Kind::QsaWindow: {
-        const KvWindowGeometry& w = buffers_.window_geometry;
-        const int plane           = static_cast<int>(part.index % KvWindowGeometry::kPlanes);
-        return buffers_.window + w.plane_offset(part.index / KvWindowGeometry::kPlanes, plane) +
-               static_cast<std::size_t>(lane) * w.lane_bytes(plane);
-    }
+    case StateImagePart::Kind::QsaWindow: break;
     case StateImagePart::Kind::DraftRingK:
         return buffers_.ring_k.at(part.index) + static_cast<std::size_t>(lane) * spec.draft_ring.k_bytes;
     case StateImagePart::Kind::DraftRingV:
         return buffers_.ring_v.at(part.index) + static_cast<std::size_t>(lane) * spec.draft_ring.v_bytes;
     }
-    throw std::logic_error("Qwen4 state image: the header has no Device bytes");
+    throw std::logic_error("Qwen4 state image: the header and a window have no Device bytes of their own");
+}
+
+PagedKVWindowView LaneStateImage::lane_window(std::uint32_t kv_layer, std::uint32_t lane) const {
+    check_lane(lane);
+    return kv_window_row(kv_window_view(buffers_.window_geometry, buffers_.window, kv_layer), static_cast<std::int32_t>(lane));
 }
 
 void LaneStateImage::check_lane(std::uint32_t lane) const {
@@ -294,26 +290,23 @@ void LaneStateImage::check_image(std::size_t segments, std::size_t segment_bytes
     }
 }
 
-void LaneStateImage::copy_lane_to_host(std::uint32_t lane, const HostImage& image, cudaStream_t stream) const {
-    check_image(image.segments.size(), image.segment_bytes);
-    for (std::size_t p = 1; p < layout_->parts.size(); ++p) {
-        const StateImagePart& part = layout_->parts[p];
-        const std::byte* source    = device_part(part, lane);
-        for_each_segment_run(part.offset, part.bytes, image.segment_bytes,
-                             [&](std::size_t segment, std::size_t within, std::size_t done, std::size_t run) {
-                                 CUDA_CHECK(cudaMemcpyAsync(image.segments[segment] + within, source + done, run,
-                                                            cudaMemcpyDeviceToHost, stream));
-                             });
-    }
+void LaneStateImage::copy_lane_to_host(std::uint32_t lane, std::uint32_t frontier, const HostImage& image,
+                                       cudaStream_t stream) const {
+    for (std::uint32_t g = 0; g < layout_->groups(); ++g) { copy_group_to_host(g, lane, frontier, image, stream); }
 }
 
-void LaneStateImage::copy_group_to_host(std::uint32_t group, std::uint32_t lane, const HostImage& image,
-                                        cudaStream_t stream) const {
+void LaneStateImage::copy_group_to_host(std::uint32_t group, std::uint32_t lane, std::uint32_t frontier,
+                                        const HostImage& image, cudaStream_t stream) const {
     check_image(image.segments.size(), image.segment_bytes);
     if (group >= layout_->groups()) { throw std::out_of_range("Qwen4 state image: group out of range"); }
     for (std::uint32_t p = layout_->group_begin[group]; p < layout_->group_begin[group + 1U]; ++p) {
         const StateImagePart& part = layout_->parts[p];
-        const std::byte* source    = device_part(part, lane);
+        if (part.kind == StateImagePart::Kind::QsaWindow) {
+            copy_kv_windows_to_host(std::array{KVWindowHostImage{lane_window(part.index, lane), part.offset}}, frontier,
+                                    image.segments, image.segment_bytes, stream);
+            continue;
+        }
+        const std::byte* source = device_part(part, lane);
         for_each_segment_run(part.offset, part.bytes, image.segment_bytes,
                              [&](std::size_t segment, std::size_t within, std::size_t done, std::size_t run) {
                                  CUDA_CHECK(cudaMemcpyAsync(image.segments[segment] + within, source + done, run,
@@ -322,9 +315,17 @@ void LaneStateImage::copy_group_to_host(std::uint32_t group, std::uint32_t lane,
     }
 }
 
-void LaneStateImage::copy_lane_to_packed(std::uint32_t lane, std::byte* packed, cudaStream_t stream) const {
+void LaneStateImage::copy_lane_to_packed(std::uint32_t lane, std::uint32_t frontier, std::byte* packed,
+                                         cudaStream_t stream) const {
     for (std::size_t p = 1; p < layout_->parts.size(); ++p) {
         const StateImagePart& part = layout_->parts[p];
+        if (part.kind == StateImagePart::Kind::QsaWindow) {
+            for (const KVWindowImageRun& run : kv_window_image_runs(lane_window(part.index, lane), frontier)) {
+                CUDA_CHECK(cudaMemcpyAsync(packed + part.offset + run.offset, run.window, run.bytes,
+                                           cudaMemcpyDeviceToDevice, stream));
+            }
+            continue;
+        }
         CUDA_CHECK(cudaMemcpyAsync(packed + part.offset, device_part(part, lane), part.bytes,
                                    cudaMemcpyDeviceToDevice, stream));
     }
@@ -340,12 +341,17 @@ void LaneStateImage::copy_packed_to_host(const std::byte* packed, const HostImag
 }
 
 void LaneStateImage::copy_group_from_host(std::uint32_t group, const HostImageConst& image, std::uint32_t lane,
-                                          cudaStream_t stream) const {
+                                          std::uint32_t frontier, cudaStream_t stream) const {
     check_image(image.segments.size(), image.segment_bytes);
     if (group >= layout_->groups()) { throw std::out_of_range("Qwen4 state image: group out of range"); }
     for (std::uint32_t p = layout_->group_begin[group]; p < layout_->group_begin[group + 1U]; ++p) {
         const StateImagePart& part = layout_->parts[p];
-        std::byte* destination     = device_part(part, lane);
+        if (part.kind == StateImagePart::Kind::QsaWindow) {
+            copy_kv_windows_from_host(std::array{KVWindowHostImage{lane_window(part.index, lane), part.offset}}, frontier,
+                                      image.segments, image.segment_bytes, stream);
+            continue;
+        }
+        std::byte* destination = device_part(part, lane);
         for_each_segment_run(part.offset, part.bytes, image.segment_bytes,
                              [&](std::size_t segment, std::size_t within, std::size_t done, std::size_t run) {
                                  CUDA_CHECK(cudaMemcpyAsync(destination + done, image.segments[segment] + within, run,
@@ -355,10 +361,17 @@ void LaneStateImage::copy_group_from_host(std::uint32_t group, const HostImageCo
 }
 
 void LaneStateImage::copy_group_from_packed(std::uint32_t group, const std::byte* packed, std::uint32_t lane,
-                                            cudaStream_t stream) const {
+                                            std::uint32_t frontier, cudaStream_t stream) const {
     if (group >= layout_->groups()) { throw std::out_of_range("Qwen4 state image: group out of range"); }
     for (std::uint32_t p = layout_->group_begin[group]; p < layout_->group_begin[group + 1U]; ++p) {
         const StateImagePart& part = layout_->parts[p];
+        if (part.kind == StateImagePart::Kind::QsaWindow) {
+            for (const KVWindowImageRun& run : kv_window_image_runs(lane_window(part.index, lane), frontier)) {
+                CUDA_CHECK(cudaMemcpyAsync(run.window, packed + part.offset + run.offset, run.bytes,
+                                           cudaMemcpyDeviceToDevice, stream));
+            }
+            continue;
+        }
         CUDA_CHECK(cudaMemcpyAsync(device_part(part, lane), packed + part.offset, part.bytes,
                                    cudaMemcpyDeviceToDevice, stream));
     }

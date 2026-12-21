@@ -6,14 +6,16 @@
 // a restore lands each decoder layer's state as one group the forward pass can wait for on its own:
 //
 //   header | layer 0 .. L-1: GDN (recurrent, conv) or attention (QSA tail, and with a vector-quantized
-//          KV storage its exact window's five planes); the PLE history joins the group of the layer
-//          it precedes | drafter group: MTP's saved residual, tail (and window), or DFlash2's context
+//          KV storage its exact window's rows a resume at the frontier can read, core/kv_window_image.h);
+//          the PLE history joins the group of the layer it precedes | drafter group: MTP's saved residual,
+//          tail (and window), or DFlash2's context
 //          ring (K and V of each drafter layer)
 //
 // Every part starts on a 256-byte boundary. All copies are byte copies; nothing is requantized. On
 // the Host the packed byte o lives at segments[o / segment_bytes] + o % segment_bytes (the slabs of
 // the prefix cache's pinned pool, not contiguous); a packed Device slot holds the same layout.
 
+#include "core/kv_window_image.h"
 #include "core/linear_attention_state.h"
 #include "core/paged_kv_cache.h"
 #include "core/paged_kv_storage.h"
@@ -50,6 +52,8 @@ struct KvWindowGeometry {
     [[nodiscard]] std::size_t bytes() const { return layer_bytes() * kv_layers; }
     // Offset of plane p of a KV layer from the window's base.
     [[nodiscard]] std::size_t plane_offset(std::uint32_t kv_layer, int plane) const;
+    // One lane's Host image of a KV layer (core/kv_window_image.h); 0 without a window.
+    [[nodiscard]] std::size_t image_bytes() const;
 };
 
 [[nodiscard]] KvWindowGeometry kv_window_geometry(const TextConfig& config, KvCacheStorage storage, bool mtp,
@@ -77,8 +81,8 @@ struct StateImageSpec {
     std::size_t mtp_saved_bytes      = 0;
     std::size_t mtp_tail_bytes       = 0;
     DraftRingGeometry draft_ring; // DFlash2 (layers 0: none)
-    // One lane's bytes of each exact-window plane per KV layer (zero without a window).
-    std::array<std::size_t, KvWindowGeometry::kPlanes> window_bytes{};
+    // One lane's packed exact window per KV layer (KvWindowGeometry::image_bytes; 0 without a window).
+    std::size_t window_bytes = 0;
 };
 
 // `gdn_state` is the GDN state pool's recurrent dtype (FP32, or FP16 under fp16-gdn-state).
@@ -91,8 +95,8 @@ struct StateImagePart {
     };
 
     Kind kind           = Kind::Header;
-    // The layer's index among GDN or attention layers; for a window plane, KV layer x 5 + plane; for
-    // a ring plane, the drafter layer; 0 otherwise.
+    // The layer's index among GDN or attention layers; for a window, the KV layer; for a ring plane,
+    // the drafter layer; 0 otherwise.
     std::uint32_t index = 0;
     std::size_t offset  = 0; // in the packed image
     std::size_t bytes   = 0;
@@ -165,29 +169,33 @@ struct HostImageConst {
 };
 
 // Copies between a lane's state, packed Device slots and Host images. Every copy is enqueued on the
-// caller's stream; the caller orders it against the compute stream and records any events.
+// caller's stream; the caller orders it against the compute stream and records any events. `frontier` is the
+// position the state continues at: it names the window rows an image holds, so a restore passes the capture's.
 class LaneStateImage {
 public:
     // Checks the buffers against the layout's sizes.
     LaneStateImage(const StateImageLayout& layout, const LaneStateBuffers& buffers);
 
     [[nodiscard]] const StateImageLayout& layout() const noexcept { return *layout_; }
-    // The lane's Device bytes of a part (none for the header).
+    // The lane's Device bytes of a part (none for the header or a window, whose image is packed).
     [[nodiscard]] std::byte* device_part(const StateImagePart& part, std::uint32_t lane) const;
 
     // Capture: every part but the header, or one group's parts.
-    void copy_lane_to_host(std::uint32_t lane, const HostImage& image, cudaStream_t stream) const;
-    void copy_group_to_host(std::uint32_t group, std::uint32_t lane, const HostImage& image, cudaStream_t stream) const;
-    void copy_lane_to_packed(std::uint32_t lane, std::byte* packed, cudaStream_t stream) const;
+    void copy_lane_to_host(std::uint32_t lane, std::uint32_t frontier, const HostImage& image, cudaStream_t stream) const;
+    void copy_group_to_host(std::uint32_t group, std::uint32_t lane, std::uint32_t frontier, const HostImage& image,
+                            cudaStream_t stream) const;
+    void copy_lane_to_packed(std::uint32_t lane, std::uint32_t frontier, std::byte* packed, cudaStream_t stream) const;
     // Write-through of a packed Device slot (header included, as the slot holds it).
     void copy_packed_to_host(const std::byte* packed, const HostImage& image, cudaStream_t stream) const;
     // Restore of one group's parts.
     void copy_group_from_host(std::uint32_t group, const HostImageConst& image, std::uint32_t lane,
-                              cudaStream_t stream) const;
+                              std::uint32_t frontier, cudaStream_t stream) const;
     void copy_group_from_packed(std::uint32_t group, const std::byte* packed, std::uint32_t lane,
-                                cudaStream_t stream) const;
+                                std::uint32_t frontier, cudaStream_t stream) const;
 
 private:
+    // One lane's window planes of a KV layer.
+    [[nodiscard]] PagedKVWindowView lane_window(std::uint32_t kv_layer, std::uint32_t lane) const;
     void check_lane(std::uint32_t lane) const;
     void check_image(std::size_t segments, std::size_t segment_bytes) const;
 
