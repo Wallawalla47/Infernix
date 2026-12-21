@@ -3,6 +3,7 @@
 #include "models/mistral5/execution/trunk.h"
 #include "models/mistral5/program/state.h"
 #include "core/decode_graph.h"
+#include "infernix/ops/bf16_p12.h"
 #include "infernix/ops/gdn_replay.h"
 #include "real_matrix.h"
 
@@ -92,9 +93,13 @@ void same(const std::vector<T0>& a, const std::vector<T0>& b, const char* name) 
 void verify(const artifact::Reader& reader, m::WeightSet set, DeviceContext& device) {
     auto plan = m::plan_trunk(reader, set);
     const auto expected = plan.device_bytes();
+    // Packed BF16 matrices (the sets other than dense8) take what their escapes need, at most the plan's estimate.
+    const bool packed = !plan.packed_objects.empty();
     auto trunk = m::load_trunk(reader, std::move(plan), &device);
     const auto& stats = trunk.backing.stats();
-    check(expected == stats.device_capacity_bytes + trunk.converted.storage.bytes + trunk.constants.bytes,
+    const auto held = stats.device_capacity_bytes + trunk.converted.storage.bytes + trunk.packed.storage.bytes +
+                      trunk.constants.bytes;
+    check(packed ? held <= expected && held + (64ULL << 20) >= expected : held == expected,
           "device budget differs from plan");
     std::printf("loaded set %d pinned %llu device %llu\n", static_cast<int>(set),
                 static_cast<unsigned long long>(stats.pinned_bytes), static_cast<unsigned long long>(expected));
@@ -109,8 +114,19 @@ void verify(const artifact::Reader& reader, m::WeightSet set, DeviceContext& dev
     same(prefill.logits, replay.logits, "verification graph logits differ");
     for (float value : prefill.logits) { check(std::isfinite(value), "non-finite logits"); }
     // Project a spread of vocabulary rows from the represented hidden
-    // state. Read each physical BF16 or Q8 row without the projection Op.
-    const auto& head = trunk.head;
+    // state. Read each physical BF16 or Q8 row without the projection Op;
+    // a 12-bit packed head (the sets other than dense8) decodes to its BF16 rows first, bit for bit.
+    Weight head = trunk.head;
+    DeviceBuffer decoded;
+    if (head.qtype == QType::BF16_P12) {
+        decoded = DeviceBuffer(2ULL * head.n * H);
+        Tensor rows(decoded.p, DType::BF16, {H, head.n});
+        ops::bf16_p12_decode(trunk.head, rows, device.stream);
+        device.synchronize();
+        head.qtype = QType::BF16;
+        head.qdata = decoded.p;
+        head.scales = nullptr;
+    }
     double worst = 0;
     for (int r : {0, 1, 127, 16384, 65535, 131071, 262143}) {
         Weight row = head;

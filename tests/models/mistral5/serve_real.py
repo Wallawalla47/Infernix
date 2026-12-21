@@ -66,17 +66,16 @@ def check(port, key, server):
 def check_conversion(row, mode):
     # Full Nano dimensions, independently of the artifact's physical
     # groupings. The 512 router rows beside each latent down stay BF16.
-    mx = 3072 * (8 * (4096 + 256 + 256 + 4096 + 512) + 2 * (4 * 12288 + 28 * 4096))
-    q8 = 3072 * (32 * (3072 + 9216 + 4608 + 1536 + 1536) + 28 * 2 * 768)
-    head = 3072 * 262144
-    if mode == "exact":
-        mx = 0
-    if mode != "default":
-        q8 = head = 0
+    # Every converted matrix is Q8 (32 values and an FP16 scale): mixed8 the checkpoint-scaled ones, dense8 every
+    # large dense matrix and the head, exact none.
+    scaled = 3072 * (8 * (4096 + 256 + 256 + 4096 + 512) + 2 * (4 * 12288 + 28 * 4096))
+    rest = 3072 * (32 * (3072 + 9216 + 4608 + 1536 + 1536) + 28 * 2 * 768)
+    q8 = {"dense8": scaled + rest, "mixed8": scaled, "exact": 0}[mode]
+    head = 3072 * 262144 if mode == "dense8" else 0
     expected = {
         "weight_set": mode, "matrices": {"dense8": 209, "mixed8": 88, "exact": 0}[mode],
-        "mxfp8_parameters": mx, "q8_projection_parameters": q8, "q8_head_parameters": head,
-        "bf16_bytes": 2 * (mx + q8 + head), "encoded_bytes": mx // 32 * 33 + (q8 + head) // 32 * 34,
+        "mxfp8_parameters": 0, "q8_projection_parameters": q8, "q8_head_parameters": head,
+        "bf16_bytes": 2 * (q8 + head), "encoded_bytes": (q8 + head) // 32 * 34,
         "seconds": None,
     }
     if row != expected:

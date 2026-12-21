@@ -437,9 +437,12 @@ void test_bank(const Bank& bank, const std::uint16_t* table, Input kind) {
             auto invalid = source;
             moe::MissRequest dummy{};
             invalid.cpu.request = &dummy;
+            // The MXFP8 route takes CPU misses, but not over a channel without its buffers; the others take none.
+            const bool served = kind == Input::Mxfp8;
+            if (served) { invalid.cpu.max_jobs = invalid.cpu.max_columns = 1; }
             bool rejected = false;
             try { call(invalid); } catch (const std::invalid_argument&) { rejected = true; }
-            check(rejected, name + " permitted A16 CPU channel");
+            check(rejected, name + (served ? " permitted an incomplete CPU channel" : " permitted a CPU channel"));
         }
         if (count == 1 || count == 17 || count == 513) {
             DecodeGraphDefinition def;

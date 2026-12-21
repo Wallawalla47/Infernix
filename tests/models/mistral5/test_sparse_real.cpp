@@ -503,31 +503,47 @@ void run(const artifact::Reader& reader, m::WeightSet set, DeviceContext* device
         check(rejected, "ignored cancellation");
 
         // Keep all lengths legal but point the final scale plane at BF16
-        // weights. Queued earlier conversions must drain on failure.
-        auto broken = plan;
-        auto& last = broken.matrices.back();
-        last.scales.front().object = last.object;
-        rejected = false;
-        try { (void)models::load_matrices(reader, broken, device); }
-        catch (const artifact::ArtifactError& e) {
-            rejected = std::string_view(e.what()).find("invalid weights or scales") != std::string_view::npos;
+        // weights. Queued earlier conversions must drain on failure. Only
+        // MXFP8 conversions (--a8-activations) read stored scales: Q8 ones
+        // quantize the stored BF16 rows themselves.
+        if (!plan.matrices.back().scales.empty()) {
+            auto broken = plan;
+            auto& last = broken.matrices.back();
+            last.scales.front().object = last.object;
+            rejected = false;
+            try { (void)models::load_matrices(reader, broken, device); }
+            catch (const artifact::ArtifactError& e) {
+                rejected = std::string_view(e.what()).find("invalid weights or scales") != std::string_view::npos;
+            }
+            check(rejected, "accepted corrupted stored scales");
+            std::puts("PASS cancellation and wrong final scale source");
+        } else {
+            std::puts("PASS cancellation (Q8 conversions read no stored scales)");
         }
-        check(rejected, "accepted corrupted stored scales");
-        std::puts("PASS cancellation and wrong final scale source");
     }
     auto converted = models::load_matrices(reader, plan, device);
     for (const auto& b : bound) {
         const auto p = m::sparse_mqa_operands(b, backing, converted);
-        check(p.qkv.qtype == (exact ? QType::BF16 : QType::FP8_E4M3FN_G32_E8M0) &&
+        // The checkpoint-scaled matrices convert to Q8 at load (MXFP8 only for --a8-activations).
+        check(p.qkv.qtype == (exact ? QType::BF16 : QType::Q8_G32_FP16) &&
               p.index_key.n == 132, "wrong sparse weight projection");
         (void)m::sparse_mqa_workspace_bytes(p, 16, 8192, KvCacheStorage::BFloat16);
     }
     const auto d = m::draft_operands(draft, backing, converted);
     if (device) {
-        for (const auto& item : plan.matrices) { inspect_planes(reader, item, converted); }
+        std::puts("checking the converted planes");
+        for (const auto& item : plan.matrices) {
+            if (item.geometry.format == QType::Q8_G32_FP16) {
+                check_q8(reader, item, converted);
+            } else {
+                inspect_planes(reader, item, converted);
+            }
+        }
         first_token(m::sparse_mqa_operands(bound.front(), backing, converted), *device, exact ? "BF16" : "served");
         if (!exact) {
+            std::puts("draft first token");
             first_token(d.stem.attention, *device, "draft");
+            std::puts("draft history");
             history(d, *device);
         }
     }
@@ -538,6 +554,7 @@ void run(const artifact::Reader& reader, m::WeightSet set, DeviceContext* device
 } // namespace
 
 int main() {
+    std::setvbuf(stdout, nullptr, _IONBF, 0); // the steps' lines survive a crash
     try {
         const auto* path = std::getenv("INFERNIX_TEST_MISTRAL5_ARTIFACT");
         if (!path || !*path) { return 77; }

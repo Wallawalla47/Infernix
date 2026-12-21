@@ -44,7 +44,7 @@ def test_campaign_records_and_runs_explicit_baseline_commands(
     staged: list[Path] = []
     started: list[list[str]] = []
 
-    def stage(source: Path) -> tuple[Path, dict[str, str]]:
+    def stage(source: Path, *, direct: bool = False) -> tuple[Path, dict[str, str]]:
         staged.append(source)
         return runtime_artifact, {"source": str(source), "path": str(runtime_artifact)}
 
@@ -109,7 +109,7 @@ def test_missing_baseline_profile_fails_before_staging(
     artifact.touch()
     config.write_text(json.dumps({"profiles": {"other-profile": []}}))
 
-    def stage(_source: Path) -> None:
+    def stage(_source: Path, *, direct: bool = False) -> None:
         pytest.fail("incomplete baseline config must fail before staging the artifact")
 
     monkeypatch.setattr(campaign, "_stage_weights", stage)

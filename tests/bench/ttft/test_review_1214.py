@@ -82,7 +82,7 @@ def _run_main(
     (tmp_path / "serve").touch()
     (tmp_path / "custom.ninfer").touch()
     monkeypatch.setattr(campaign, "_stage_weights",
-                        lambda source: (tmp_path / "staged.ninfer", {"source": str(source)}))
+                        lambda source, *, direct=False: (tmp_path / "staged.ninfer", {"source": str(source)}))
     monkeypatch.setattr(campaign, "RunningServe", lambda *_a: nullcontext())
 
     def run_client(command: list[str], _progress: Path, _deadline: float | None = None) -> int:

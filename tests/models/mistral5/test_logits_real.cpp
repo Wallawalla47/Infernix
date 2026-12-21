@@ -84,6 +84,9 @@ void check_engine(const char* file) {
     o.expert_state_off = true;
     o.use_cuda_graph = true;
     o.fast_paths = false;
+    // Scoring and decoding give the same bits only where a matrix sums every width in one order: Q8 matrices (dense8,
+    // mixed8) take other tiles for a prompt call than for a generated token, so this compares the exact set.
+    o.mistral5_weights = Mistral5Weights::Exact;
     std::vector<TokenId> ids{1};
     for (int i = 0; i < 17; ++i) { ids.push_back(2999 + 7321 * i); }
     auto original = score(o, ids);
@@ -110,6 +113,9 @@ void check_engine(const char* file) {
         check(result.constrained_draws.size() + 1 == ids.size(), "missing decode rows");
         for (std::size_t i = 0; i < result.constrained_draws.size(); ++i) {
             const auto& got = result.constrained_draws[i].logits;
+            if (got.size() != vocab || !std::equal(got.begin(), got.end(), expected.begin() + i * vocab)) {
+                std::fprintf(stderr, "BF16 scoring vs decode: row %zu of %zu differs\n", i, result.constrained_draws.size());
+            }
             check(got.size() == vocab && std::equal(got.begin(), got.end(), expected.begin() + i * vocab),
                   "BF16 scoring vs decode");
         }

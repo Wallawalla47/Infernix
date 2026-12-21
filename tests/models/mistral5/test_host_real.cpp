@@ -21,6 +21,8 @@ void test(const char* path) {
     EngineOptions o;
     o.artifact_path = path;
     o.expert_state_off = true;
+    // The reference is mixed8, the set --a8-activations takes; automatic resolves to dense8 without it.
+    o.mistral5_weights = Mistral5Weights::Mixed8;
     o.max_context = 128;
     o.kv_cache = KvCacheStorage::Int8Group64;
     o.kv_capacity = KvCapacityPolicy::automatic();

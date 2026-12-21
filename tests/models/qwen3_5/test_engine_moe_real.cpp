@@ -5,6 +5,7 @@
 #include "models/engine_host.h"
 #include "graph_prepare_probe.h"
 #include "real_test_artifact.h"
+#include "runtime/expert_offload/elastic_kv.h"
 
 #include <cstdint>
 #include <cstdlib>
@@ -310,14 +311,16 @@ int exercise_maximum_configuration(const char* artifact) {
         const std::vector<infernix::TokenId> short_before = short_run();
         const std::vector<infernix::TokenId> grown        = run();
         const auto between                                = engine.memory_summary().expert_cache;
-        // After the release shrank the pool back to its base, the KV table row the long request used
+        // A release's shrink keeps one growth unit above the pages in use (ElasticKv::shrink), here none past the base.
+        constexpr std::uint32_t kReleasedPages = kBasePages + infernix::runtime::expert_offload::ElasticKv::kGrowPages;
+        // After the release shrank the pool, the KV table row the long request used
         // still names its pages past a short request's own, the top ones now unmapped (candidates
         // OR-14). A short request on that row must neither fault (a read of an unmapped page past its
         // length) nor change its bits (a read of a stale mapped one) against the same request before
         // the pool grew.
-        if (between->kv_backed_pages != kBasePages) {
-            std::cerr << "122B elastic KV: the long request's release left " << between->kv_backed_pages
-                      << " pages backed, not the base " << kBasePages << ", so the post-shrink table check did not run\n";
+        if (between->kv_backed_pages != kReleasedPages) {
+            std::cerr << "122B elastic KV: the long request's release left " << between->kv_backed_pages << " pages backed, not "
+                      << kReleasedPages << " (the base and one growth unit), so the post-shrink table check did not run\n";
             return 1;
         }
         const std::vector<infernix::TokenId> short_after = short_run();

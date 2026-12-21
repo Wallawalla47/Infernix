@@ -105,11 +105,13 @@ void test(const char* path) {
         const auto& cache = engine.options().context_cache;
         check(!cache.enabled && cache.host_capacity_bytes == 0 && cache.hybrid.device_snapshot_slots == 0,
               "unresolved prefix capacity in request log or metrics");
+        // dense8 converts every large dense matrix and the head to Q8 (serve_real.py's check_conversion has the
+        // same counts by weight set).
         check(loaded && plan.weights_converted_at_load && loaded->weight_set == "dense8" &&
               plan.weights_converted_at_load->weight_set == "dense8" &&
-              !loaded->q8_head_parameters && loaded->q8_projection_parameters == 1233125376 &&
+              loaded->q8_head_parameters == 3072ULL * 262144 && loaded->q8_projection_parameters == 3328180224ULL &&
               !loaded->mxfp8_parameters &&
-              loaded->matrices == 88 && loaded->seconds.value_or(0.0) > 0 &&
+              loaded->matrices == 209 && loaded->seconds.value_or(0.0) > 0 &&
               loaded->bf16_bytes == plan.weights_converted_at_load->bf16_bytes &&
               loaded->encoded_bytes == plan.weights_converted_at_load->encoded_bytes,
               "plan and load conversion disclosure");
