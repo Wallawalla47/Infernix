@@ -301,7 +301,9 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         plan.bytes = b.finish(256);
         return plan;
     }
-    if (!(trunk.lossless && options.kv_cache == KvCacheStorage::BFloat16)) { // the exact route's KV window is a ring
+    // Not where the KV format has an exact recent-key window: that is a ring, whose slots for the keys before the shared
+    // beginning's end an earlier window's later tokens have taken, so a continued window would read those keys' codes.
+    if (!kv_storage_has_exact_window(options.kv_cache)) {
         std::size_t kept = 0;
         for (const auto* planes : {&plan.state.recurrent.conv, &plan.state.recurrent.recurrent}) {
             for (const auto& p : *planes) { kept += (p.bytes + 255) / 256 * 256; }
