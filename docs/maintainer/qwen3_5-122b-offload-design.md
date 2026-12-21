@@ -209,7 +209,7 @@ its ±1.1 spread and the other branch run equals main.
 - routed experts in pinned host RAM, a VRAM expert cache sharing device memory with the KV cache,
   misses served by the CPU in place and by SM-staged PCIe copies, and the SSD expert tier when RAM
   is short (all inherited from Flash-Next, §7);
-- every KV profile (`bf16`, `int8`, `fp8`, `nvfp4`, `k8v4`, `vq2`, `k4v2`);
+- every KV profile (`bf16`, `int8`, `fp8`, `nvfp4`, `k8v4`, `k4v2`);
 - concurrency 1-8, the hybrid prefix cache, preemption with Replay, constrained decoding, tool calls
   and reasoning channels, as for the other Qwen3.5 artifacts.
 
@@ -332,7 +332,7 @@ The report gives:
 | Dense bytes per decoded token (FP8 + NVFP4 head 429 MB + shared experts 255 MB + router 76 MB + GDN a/b 28 MB) | **4.90 GB** |
 | Embedding (BF16) | 1.53 GB; one 6 KB row per token |
 | GDN state per sequence | 151 MB (FP32), read and written every decode token |
-| KV per context token and KV head: `bf16` 1024 B, `int8` 528, `fp8` 516, `k8v4` 402, `nvfp4` 288, `k4v2` 196, `vq2` 132 | Read per decoded token at context L: 24 × per-head bytes × L (`int8`: 1.66 GB at 128K) |
+| KV per context token and KV head: `bf16` 1024 B, `int8` 528, `fp8` 516, `k8v4` 402, `nvfp4` 288, `k4v2` 196 | Read per decoded token at context L: 24 × per-head bytes × L (`int8`: 1.66 GB at 128K) |
 | MTP layer | 5.05 GB in BF16; 1.40 GB as the q8/q4 drafter |
 
 Prefill compute per token:

@@ -47,7 +47,7 @@
 // block forms no tree: run it with INFERNIX_QWEN4_TREE_DRAFTS=3 (two paths of 4).
 // Skips unless INFERNIX_QWEN4_ARTIFACT names a Qwen4 artifact; INFERNIX_QWEN4_NGRAM names its n-gram volume
 // (default <artifact>.ngram), INFERNIX_QWEN4_KV the KV storage (default int8). INFERNIX_QWEN4_TREE_NEURAL_ONLY runs
-// the DFlash2 tree sections alone (another KV format's qualification of them); INFERNIX_QWEN4_TREE_COSTS times
+// the DFlash2 tree sections alone (another KV format's qualification of them), as k4v2 does, which refuses n-gram trees; INFERNIX_QWEN4_TREE_COSTS times
 // DFlash2 tree rounds with their graphs and eagerly beside the chain's (costs; resident experts, a quiet GPU).
 
 #include "real_test_env.h"
@@ -56,6 +56,7 @@
 #include "models/qwen4/program/ngram_tree_testing.h"
 #include "dflash2_drafter.h"
 #include "models/engine_host.h"
+#include "core/paged_kv_storage.h"
 #include "models/qwen4/resident_experts.h"
 #include "infernix/engine.h"
 
@@ -480,6 +481,13 @@ int exact(const std::string& label, const Arm& tree) {
                       label + ": each round promotes its accepted row's records");
     failures += check(c.copied_rounds == tree.side_rounds && c.copied_mismatches == 0,
                       label + ": each side branch's pages are copied over the lane's");
+    const char* kv = ::infernix::test::test_env("INFERNIX_QWEN4_KV");
+    if (kv != nullptr && infernix::kv_storage_has_exact_window(infernix::test::parse_kv_cache_storage(kv))) {
+        std::printf("    the lane's exact window against the accepted row's exact rows: %llu of %llu rounds differ\n",
+                    u(c.window_mismatches), u(c.window_rounds));
+        failures += check(c.window_rounds == c.rounds && c.window_mismatches == 0,
+                          label + ": each round's accepted row gives the lane's window its exact rows");
+    }
     if (referenced) {
         failures += check(c.padded_columns == c.reference_columns && c.padded_tree_mismatches == 0,
                           label + ": each tree row is its path's one-row call at the tree's columns, bit for bit");
@@ -721,9 +729,26 @@ INFERNIX_REAL_TEST(ngram_tree) {
     const char* dflash2 = ::infernix::test::test_env("INFERNIX_QWEN4_DFLASH2");
     try {
         const bool with_dflash2 = dflash2 != nullptr && *dflash2 != '\0';
-        const bool neural_only  = ::infernix::test::test_env("INFERNIX_QWEN4_TREE_NEURAL_ONLY") != nullptr;
+        const char* kv          = ::infernix::test::test_env("INFERNIX_QWEN4_KV");
+        const bool refuses      = kv != nullptr && infernix::test::parse_kv_cache_storage(kv) == infernix::KvCacheStorage::Q4KeyVq2Value;
+        const bool neural_only  = refuses || ::infernix::test::test_env("INFERNIX_QWEN4_TREE_NEURAL_ONLY") != nullptr;
+        if (refuses) {
+            infernix::EngineOptions options;
+            options.artifact_path = artifact;
+            if (ngram != nullptr) { options.ngram_volume_path = ngram; }
+            options.kv_cache                       = infernix::KvCacheStorage::Q4KeyVq2Value;
+            options.speculative.ngram_draft_tokens = 15;
+            options.speculative.ngram_tree_nodes   = 16;
+            bool refused = false;
+            try {
+                (void)infernix::Engine::plan(options);
+            } catch (const std::invalid_argument& error) {
+                refused = std::string(error.what()).find("n-gram trees") != std::string::npos;
+            }
+            if (check(refused, "K4V2 KV refuses n-gram trees") != 0) { return 1; }
+        }
         if (neural_only && !with_dflash2) {
-            std::printf("skip: INFERNIX_QWEN4_TREE_NEURAL_ONLY needs INFERNIX_QWEN4_DFLASH2\n");
+            std::printf("skip: DFlash2 trees alone need INFERNIX_QWEN4_DFLASH2\n");
             return 77;
         }
         if (::infernix::test::test_env("INFERNIX_QWEN4_TREE_COSTS") != nullptr) {

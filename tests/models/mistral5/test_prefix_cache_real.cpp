@@ -209,6 +209,43 @@ void exercise(const char* file, bool mtp) {
                 static_cast<unsigned long long>(stats.hybrid_reused_tokens),
                 static_cast<unsigned long long>(stats.memory.host.prefix_used));
 }
+// A KV format with an exact recent-key window: the image holds only
+// the window rows a resume can read. The prompt is long enough for the
+// window's ring to have wrapped. Restored on the GPU, then from Host.
+void exercise_window(const char* file, KvCacheStorage kv, const char* name, bool mtp) {
+    EngineOptions o;
+    o.artifact_path = file;
+    o.max_concurrency = 1;
+    o.max_context = 3072;
+    o.prefill_chunk = 512;
+    o.kv_capacity = KvCapacityPolicy::explicit_capacity(3072);
+    o.kv_cache = kv;
+    o.context_cache.enabled = true;
+    o.context_cache.host_capacity_bytes = 768ULL << 20;
+    o.fast_paths = o.use_cuda_graph = false;
+    if (mtp) {
+        o.speculative.backend = SpeculativeBackend::Mtp;
+        o.speculative.draft_tokens = 3;
+    }
+    Engine engine(o);
+    const auto sample = engine.tokenize_text("A river crosses a bridge. The nearest village is on a hill. ");
+    const auto make = [&](int n, int offset) {
+        std::vector<TokenId> ids;
+        for (int i = 0; i < n; ++i) { ids.push_back(sample[(i + i / 97 + offset) % sample.size()]); }
+        return ids;
+    };
+    const auto prompt = make(2402, 0);
+    compare(engine, prompt, 0);
+    compare(engine, prompt, 2401);
+    // A longer prompt takes the whole pool, so the path moves to Host.
+    (void)engine.generate(engine.prepare_tokens(make(3000, 3)), request(false, 1));
+    const auto before = engine.runtime_stats();
+    compare(engine, prompt, 2401);
+    const auto after = engine.runtime_stats();
+    require(after.hybrid_host_image_restores > before.hybrid_host_image_restores, "the image did not come from Host");
+    std::printf("PASS window prefix %s, MTP=%d\n", name, mtp);
+}
+
 // free-cache-resume: a later turn resumes at the end of the reply it
 // repeats, a paused request at its own frontier, and the reproducible
 // route at neither.
@@ -475,6 +512,13 @@ int main(int argc, char** argv) {
             exercise_replies(file, true);
             exercise_replies(file, false);
             std::puts("PASS replies and pauses resumed from generated state");
+            return 0;
+        }
+        if (argc == 2 && std::string_view(argv[1]) == "--window") {
+            for (const bool mtp : {false, true}) {
+                exercise_window(file, KvCacheStorage::Q4KeyVq2Value, "k4v2", mtp);
+                exercise_window(file, KvCacheStorage::Nvfp4Group16, "nvfp4", mtp);
+            }
             return 0;
         }
         exercise(file, false);

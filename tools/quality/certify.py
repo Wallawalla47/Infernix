@@ -54,7 +54,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 CORPUS = ROOT / "eval" / "corpora" / "iqs-1" / "manifest.json"
 
-KV_FORMATS = ("int8", "fp8", "nvfp4", "k8v4", "vq2", "k4v2")
+KV_FORMATS = ("int8", "fp8", "nvfp4", "k8v4", "k4v2")
 KV_REPRESENTATIVES = ("q27gw", "rc", "mistral5")
 LONG_REPRESENTATIVES = ("q27gw", "q35", "rc")  # dense Qwen3.5, MoE Qwen3.5, Flash-Next
 CONFORMANCE = ("q27gw", "q35", "fp8", "q4m", "mistral5")

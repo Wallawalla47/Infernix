@@ -2,6 +2,7 @@
 
 #include "core/arena.h"
 #include "core/cyclic_kv_cache.h"
+#include "core/kv_window_image.h"
 #include "core/layout.h"
 #include "core/linear_attention_state.h"
 #include "core/paged_kv_cache.h"
@@ -56,7 +57,7 @@ struct StateImageHostLayout {
     std::optional<LayoutRegion> dflash_local_k;
     std::optional<LayoutRegion> dflash_local_v;
     std::size_t dflash_local_layer_bytes = 0;
-    // One layer's window: K codes, V codes, K scales, V scales, then tags.
+    // One layer's window image: the rows a resume at the snapshot's frontier can read (core/kv_window_image.h).
     std::optional<LayoutRegion> kv_window;
     std::size_t kv_window_layer_bytes = 0;
     std::size_t image_bytes           = 0;
@@ -106,15 +107,16 @@ struct StateImageDeviceSlotView {
 };
 
 // One independently transferable part of a StateImage's Host form: one linear-attention layer's
-// conv and recurrent state, or everything else (continuation hidden, DFlash local KV, KV window).
+// conv and recurrent state, one layer's KV window, or everything else (continuation hidden, DFlash local KV).
 struct StateImagePart {
     enum class Kind : std::uint8_t {
         LinearLayer,
+        KvWindow,
         Rest,
     };
 
     Kind kind           = Kind::Rest;
-    std::uint32_t layer = 0;
+    std::uint32_t layer = 0; // among the linear-attention layers, or the KV window's
 };
 
 /**
@@ -151,6 +153,8 @@ public:
     [[nodiscard]] const CyclicKVCache* dflash_local() const noexcept;
 
     [[nodiscard]] bool has_kv_window() const noexcept { return kv_window_.has_value(); }
+    // The Main Text attention layers, then MTP's; 0 without a window.
+    [[nodiscard]] std::uint32_t kv_window_layer_count() const noexcept { return kv_window_layers_; }
     // The window planes of one attention layer for every slot (extent slot_count), or for one
     // slot (extent one).
     [[nodiscard]] PagedKVWindowView kv_window_view(std::uint32_t layer) const;
@@ -179,17 +183,21 @@ public:
     // segments[o / segment_bytes] + o % segment_bytes (fixed-size slabs of a shared pinned pool).
     // A packed recurrent Host form is packed and unpacked through the Device staging buffers:
     // every copy to the Host runs on one stream and every copy from it on another. The unsegmented
-    // copies above support only the exact form. Each returns the copy calls it issued.
-    std::uint32_t copy_to_host_segments(std::int32_t source, std::span<std::byte* const> segments,
+    // copies above support neither it nor a KV window. `frontier` is the position the state
+    // continues at: it names the window rows the image holds (core/kv_window_image.h), so a
+    // restore passes the capture's. Each returns the copy calls it issued.
+    std::uint32_t copy_to_host_segments(std::int32_t source, std::uint32_t frontier,
+                                        std::span<std::byte* const> segments,
                                         std::size_t segment_bytes, cudaStream_t stream) const;
     std::uint32_t copy_from_host_segments(std::span<const std::byte* const> segments,
                                           std::size_t segment_bytes, std::int32_t destination,
-                                          cudaStream_t stream);
+                                          std::uint32_t frontier, cudaStream_t stream);
     // One part of the image, so a restore can land the state a forward pass reads first ahead of
     // the rest.
     std::uint32_t copy_from_host_segments(std::span<const std::byte* const> segments,
                                           std::size_t segment_bytes, std::int32_t destination,
-                                          StateImagePart part, cudaStream_t stream);
+                                          std::uint32_t frontier, StateImagePart part,
+                                          cudaStream_t stream);
 
 private:
     void validate_host_layout(const StateImageHostLayout* layout, const std::byte* data) const;
@@ -204,8 +212,13 @@ private:
     StateImageHostLayout host_layout_;
 
     void copy_kv_window(std::int32_t source, std::int32_t destination, cudaStream_t stream);
-    // Visits every Device component of `slot` (or of one part) with its Host image offset and
-    // whether it is a recurrent state (Host bytes per its RecurrentHostFormat).
+    // `slot`'s windows of `count` layers from `first`, with their places in the Host image.
+    [[nodiscard]] std::vector<KVWindowHostImage> kv_window_images(std::int32_t slot, std::uint32_t first,
+                                                                  std::uint32_t count) const;
+    // Refuses the unsegmented copies of an image whose Host form is not the Device's bytes.
+    void require_device_form() const;
+    // Visits every Device component of `slot` (or of one part) but the KV window, with its Host
+    // image offset and whether it is a recurrent state (Host bytes per its RecurrentHostFormat).
     template <class Visit>
     void for_each_host_component(std::int32_t slot, Visit&& visit) const;
     template <class Visit>

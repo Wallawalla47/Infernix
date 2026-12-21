@@ -84,25 +84,29 @@ Main growing pool, and its draft context uses cyclic storage.
 | Draft Full | the selected draft's full-context K/V | draft context frontier |
 
 Main Text and MTP use the KV profile the Engine selects: BF16, packed BF16, INT8-G64, FP8-E4M3FN-row256,
-NVFP4-G16, K8V4, VQ2 or K4V2; Draft Full uses its own BF16 profile. The physical layout under the `BFloat16` name is
+NVFP4-G16, K8V4 or K4V2; Draft Full uses its own BF16 profile. The physical layout under the `BFloat16` name is
 BF16 K and FP16 V, and the writer converts BF16 V to FP16 once; on the lossless route
 (`paged_kv_lossless_storage_layout`, [lossless route](lossless-route.md)) V is BF16 too, written bit for bit
 by `lossless_kv_append` and read only by the lossless attention. K8V4 is a closed asymmetric profile, not
 a runtime bit-width combination: K is fixed to FP8-E4M3FN-row256 and V to NVFP4-G16.
 
-VQ2 and K4V2 are vector-quantized profiles: a row is first rotated by a fixed normalized Hadamard H256;
-VQ2 stores one 16-bit code word per 8 dimensions (512 trained INT8 patterns × 7 sign bits, with the 8th
+K4V2 is the vector-quantized profile: a row is first rotated by a fixed normalized Hadamard H256;
+K is stored as 4-bit Lloyd-Max scalar codes and V as VQ2 codes, one 16-bit code word per 8 dimensions (512 trained
+INT8 patterns × 7 sign bits, with the 8th
 sign given by even parity; 226 patterns hold one negative entry, which the encoder counts in the parity and
-the signs, so a code reproduces the pattern's values), and K4V2 stores K as 4-bit Lloyd-Max scalar codes and V as the same
-VQ2 codes; each row has one unbiased FP16 scale
+the signs, so a code reproduces the pattern's values); each row has one unbiased FP16 scale
 \(S=\lVert y\rVert^2/\langle y,c\rangle\). The distance used to choose a code word is computed in the
 fixed FMA order specified by [`vq2_codec.cuh`](../../src/ops/kv_cache/vq2_codec.cuh), and ties take the
 first pattern in the encoders' scan order (`vq2_codec.cuh`: 64-pattern blocks, each with the same mix of
-patterns with and without a negative entry; 2026-12-17, DR-501: the encoder had read the negative entries as magnitudes, and VQ2/K4V2 codes, so
-reproducible outputs on those KV formats, changed with the fix); whether append goes through the block kernel or the warp-per-row kernel for wide
+patterns with and without a negative entry; 2026-12-17, DR-501: the encoder had read the negative entries as magnitudes, and K4V2 codes, so
+reproducible outputs on that KV format, changed with the fix); whether append goes through the block kernel or the warp-per-row kernel for wide
 calls, the same row gets bit-identical codes, so chunk splitting and prefix-cache reuse do not change
-the stored KV. Both carry an exact recent-key window (9.3), which belongs to sequence state
+the stored KV. It carries an exact recent-key window (9.3), which belongs to sequence state
 (StateImage) and is not in the page pool.
+
+A VQ2 profile (VQ2 codes for K too, 132 B a token and KV head) was removed on 2026-12-21: with the same window, on the
+NVFP4 27B its KL from BF16 KV was level with NVFP4's at 4K tokens (the ratio of means 0.81, 95 % 0.61-1.31) and 2.7
+times it at 32K (2.35-3.03), where K4V2 stayed level with NVFP4. Dated measurements in these documents still name it.
 
 `PagedKVStorageLayout` resolves the selected closed profile into the K/V data/scale plane schema; the
 target planner expands that schema per layer and determines plane ordinals. The common pool
@@ -330,7 +334,6 @@ The physical payload per token/head of the D256 Main/MTP profiles is:
 | NVFP4-G16 | 128 B + 16 B | 128 B + 16 B | 288 B |
 | K8V4 | 256 B + 2 B | 128 B + 16 B | 402 B |
 | K4V2 | 128 B + 2 B | 64 B + 2 B | 196 B |
-| VQ2 | 64 B + 2 B | 64 B + 2 B | 132 B |
 
 The K/V code and scale planes have their own dtype, leading extent and group size; they still share
 page-group identity, frontier and lifetime. The capacity curve, the prefix cache's Host copies and
@@ -616,13 +619,14 @@ DFlash/DFlash2 cyclic K/V uses its own `CyclicKVCacheLayerView` and modulo/windo
 page ID, block table or growing reservation. The model config determines its layer count, heads and
 window.
 
-### 9.3 VQ2/K4V2 exact recent-key window
+### 9.3 The exact recent-key window of K4V2 and NVFP4
 
-For VQ2 and K4V2, every attention layer (the Main Text layers followed by the MTP layer) holds an exact
+For K4V2 and NVFP4, every attention layer (the Main Text layers followed by the MTP layer) holds an exact
 window in each StateImage slot: 64 sink slots plus 1024 ring slots (the slot of position \(p\) is
 \(p<64\,?\,p:64+(p\bmod 1024)\)); each slot, KV head and K/V role has one row of rotated INT8-G64 values,
-4 FP16 group scales and a tag. The tag is an FNV-1a hash of (position, the stored code words, the scale
-bits), forced to be odd; a zero tag never matches, so zeroing the tags clears the window.
+4 FP16 group scales and a tag. K4V2's tag is an FNV-1a hash of (position, the stored code words, the scale
+bits), forced to be odd; NVFP4's names the position alone, \(2p+1\), as its readers load a key's slot in place of its
+codes, not beside them. A zero tag never matches, so zeroing the tags clears the window.
 
 The read rule ([`softmax_attention.h`](../../include/infernix/ops/softmax_attention.h)) depends only on
 position: a query at \(q\) reads the exact INT8-G64 row for sinks and for keys with \(j\ge q-768\) (keys
@@ -638,15 +642,14 @@ tiles read synchronously): measured 6-9 % faster at 32-128K visible keys, while 
 tiles are exact rows and 64-key is 3-12 % slower, hence this threshold. The decode/verify kernel instead
 lets a row's first few split CTAs process only the sink and recent tiles (the exactly read pairs), and
 the remaining split CTAs process only the pairs read from codes; each (key, query) pair is counted in
-exactly one CTA, and merge combines all splits. The grouped kernel's key tile is 32 or 64 keys: 64 is
-used only for 16-column CTAs and requires one block's shared memory to fit (vq2's 16 columns fit; k4v2
-has 130 B of K code per row, and 16 columns need 103296 B, above this target's 101376 B per-block limit,
-so it is always 32). Measured, the 64-key tile is 7-11 % faster on vq2 16-column calls with ≤8K keys
-(W=16 relative to INT8 drops from 1.89x to 1.71x, B=1, 2K), but 13-44 % slower on 8-column CTAs because
-each SM fits one fewer block, so it is not used for 8 columns. Codes CTAs read only keys earlier than any
+exactly one CTA, and merge combines all splits. The grouped kernel's key tile is 32 keys: with 64, a
+16-column CTA would need 103296 B of shared memory (130 B of K code per row), above this target's 101376 B
+per-block limit, and an 8-column CTA would lose its second block per SM (13-44 % slower, measured). Codes CTAs read only keys earlier than any
 query's window, so they run in parallel with the append as its programmatic dependent, while window
-CTAs first wait for the append to complete. The tag is self-validating, so trim, rollback, rejected
-drafts or leftover old content only fall back to codes and never read the wrong row. Calls of width at
+CTAs first wait for the append to complete. K4V2's tag is self-validating, so trim, rollback, rejected
+drafts or leftover old content only fall back to codes and never read the wrong row. NVFP4's relies on the order of
+writes instead: every append of a position writes its slot with the codes, before or in the call that first reads
+them, so a slot tagged \(2p+1\) holds the row last appended at \(p\). Calls of width at
 most 256 write the slots directly during append; wider prompt calls first write the window rows to
 workspace staging and commit the sinks and the last 1024 columns after attention.
 
@@ -655,16 +658,42 @@ destination state slot:
 
 - a batched view's `window` covers all slots, and `window.slots[b]` is the destination slot of compact
   row \(b\); a single-sequence view binds only that sequence's one slot;
-- `zero_slot` zeroes the tags, and `copy_slot` and Host snapshot/restore carry all window bytes;
+- `zero_slot` zeroes the tags, and `copy_slot` carries all window bytes;
+- a Host snapshot at frontier \(F\) carries only the rows a resume there can read: the 64 sinks and the 769
+  positions before \(F\) (the first query is at \(F\), or \(F-1\) in an MTP layer, whose KV trails the text's by one
+  position). `core/kv_window_image.h` names those rows as runs of bytes, at most two a plane and KV head, and copies
+  them straight between the window and the image's slabs as one batched copy (`CopyBatch`), for the Qwen3.5
+  StateImage, Qwen4's lane image and the paged cache's lane images (Mistral 5 Nano). A restore leaves the slot's
+  other rows as they were: the read rule never reaches them, and a slot is written with its own row and tag before
+  any query reads it. Gathering a layer at a time on the GPU into a staging buffer and copying that was built first
+  and removed (2026-12-21): a 27B resume's first token came 1.72 ms later at 2.7K tokens, 1.33 at 10K and 0.25 at
+  30K than with the whole window copied, as 17 small kernels and copies in turn cost more than the 6 % fewer bytes
+  saved;
 - a StateImage Fork copies the source window to the destination with `copy_fork_local` before the first
   write;
 - tree compaction moves the accepted column's slot to the chain position and recomputes the tag
   (zeroing it when the source slot is already invalid).
 
-So the window restored by a prefix-cache hit is byte-identical to the window at the same frontier on a
-miss. The window per slot per layer is \(1088\times H_{kv}\times 536\) B (Qwen3.6/3.8-27B: 17 layers,
-\(H_{kv}=4\), about 39.7 MB); it occupies the Device StateImage slot and is also counted in the Host
-snapshot image and in fork transfer work.
+NVFP4's kernels read the same rule with one row a key: the grouped decode and verification kernel and the prompt
+tiles take an exact key's K row into the space of its codes and its V row over it once the scores are done, and the
+tiles holding the band take a second pass over the band's codes. A slot of another position is read from the codes; a
+prompt call wider than 192 columns stages every exact row first and there takes the INT8-G64 row of the decoded codes.
+
+Rows of a draft tree's paths over one lane (Qwen4, Mistral 5 Nano) read the lane's window and keep the exact rows
+of their own columns in a held block; the accepted path's go to the window
+([trees](tree-verification.md#n-gram-trees)).
+
+So every window row a query can read after a prefix-cache hit is byte-identical to the row at the same
+frontier on a miss. The window per slot per layer is \(1088\times H_{kv}\times 536\) B (Qwen3.6/3.8-27B: 17 layers,
+\(H_{kv}=4\), about 39.7 MB) in the Device StateImage slot and in fork transfer work, and
+\(833\times H_{kv}\times 536\) B (about 30.4 MB) in the Host snapshot image.
+
+Measured on the 27B (NVFP4, RTX 5090, 2026-12-21). Mean KL divergence from the same artifact with `bf16` KV, 32 texts of
+4K tokens and 2 of 32K, on a trial build of the same read rule and window sizes: `nvfp4` .00800 and .00363 without the
+window, .00184 and .00158 with it; `k4v2` .00367 and .00364. Speed with the window against `nvfp4` without it (two runs an
+arm, the order reversed): prompts -2.3 % at 4K and -1.1 % at 32K, decode -1.3 % and -0.5 %, a resumed turn's first
+token 0.8 to 2.4 ms later (3-6 %); INT8 on the same two builds moved by at most 0.2 %. The trimmed image makes a
+`k4v2` resume 4-6 % faster than the whole window did (31.3 to 29.6 ms at 2.7K tokens, 41.0 to 39.0 at 30K).
 
 ---
 
@@ -682,7 +711,7 @@ PagedKVLayerView
 ├── head_dim
 ├── num_kv_heads
 ├── storage
-└── window               VQ2/K4V2 exact window of this sequence's slot (9.3); empty otherwise
+└── window               K4V2 exact window of this sequence's slot (9.3); empty otherwise
 ```
 
 The view contains only one layer's plane tensors and one block-table row. It contains no allocator
@@ -698,7 +727,7 @@ PagedKVBatchLayerView
 ├── block_tables         I32 [Nlogical, C]
 ├── head_dim / num_kv_heads
 ├── storage
-├── window               VQ2/K4V2 window planes of every StateImage slot, window.slots I32 [B]
+├── window               K4V2 window planes of every StateImage slot, window.slots I32 [B]
 └── table_rows[B]        separate Op input
 ```
 

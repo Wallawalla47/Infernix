@@ -40,7 +40,7 @@ constexpr std::size_t kFlushBytes = std::size_t{256} << 20;
 
 enum class Entry : std::uint8_t { Append, Cached, Both };
 enum class GeometryChoice : std::uint8_t { H24Kv4, H16Kv2, All };
-enum class KvChoice : std::uint8_t { Bf16, Bf16p, Int8, Fp8, Nvfp4, K8V4, Vq2, K4V2, All };
+enum class KvChoice : std::uint8_t { Bf16, Bf16p, Int8, Fp8, Nvfp4, K8V4, K4V2, All };
 enum class Execution : std::uint8_t { Eager, Graph, Both };
 enum class CacheMode : std::uint8_t { Cold, Warm, Both };
 enum class CacheState : std::uint8_t { Cold, Warm };
@@ -89,6 +89,8 @@ bool envelope_decode_split64              = false;
 // --shared-pages N: every row's first N logical pages map to row 0's physical pages, as the lanes that
 // fork one cached prefix share it (append entry; N pages must lie inside every row's context).
 std::int32_t shared_prefix_pages = 0;
+// --no-window: K4V2 and NVFP4 without their exact recent-key window (every key read from its codes).
+bool exact_window = true;
 std::size_t envelope_split_workspace_bytes = ops::kCausalPromptSplitWorkspaceDefaultBytes;
 
 struct Result {
@@ -126,7 +128,7 @@ struct Result {
                  "usage: infernix_causal_softmax_attention_bench "
                  "[--entry append|cached|both] "
                  "[--geometry d256-h24-kv4|d256-h16-kv2|all] "
-                 "[--kv-dtype bf16|bf16p|int8|fp8|nvfp4|k8v4|vq2|k4v2|all] [--batch B,...] [--tokens W,...] "
+                 "[--kv-dtype bf16|bf16p|int8|fp8|nvfp4|k8v4|k4v2|all] [--batch B,...] [--tokens W,...] "
                  "[--context L,...] [--row-contexts L0,...] [--valid-columns V0,...] "
                  "[--table-rows R0,...] "
                  "[--envelope-max N] "
@@ -134,7 +136,7 @@ struct Result {
                  "[--mapping identity|fragmented] "
                  "[--warmup N] [--repeat N] [--graph-calls N] [--profile] [--fast-prompt] "
                  "[--fast-prompt-pv8] [--split-workspace-mib N] [--decode-split64] "
-                 "[--shared-pages N] [--csv-out PATH]\n",
+                 "[--shared-pages N] [--no-window] [--csv-out PATH]\n",
                  message);
     std::exit(2);
 }
@@ -208,8 +210,6 @@ Options parse_options(int argc, char** argv) {
                 options.kv = KvChoice::Nvfp4;
             else if (value == "k8v4")
                 options.kv = KvChoice::K8V4;
-            else if (value == "vq2")
-                options.kv = KvChoice::Vq2;
             else if (value == "k4v2")
                 options.kv = KvChoice::K4V2;
             else if (value == "bf16p")
@@ -217,7 +217,7 @@ Options parse_options(int argc, char** argv) {
             else if (value == "all")
                 options.kv = KvChoice::All;
             else
-                usage("--kv-dtype expects bf16, bf16p, int8, fp8, nvfp4, k8v4, vq2, k4v2, or all");
+                usage("--kv-dtype expects bf16, bf16p, int8, fp8, nvfp4, k8v4, k4v2, or all");
         } else if (argument == "--tokens") {
             options.tokens = parse_list(next("--tokens requires a value"), 1, 262144, "--tokens");
         } else if (argument == "--batch") {
@@ -291,6 +291,8 @@ Options parse_options(int argc, char** argv) {
         } else if (argument == "--shared-pages") {
             shared_prefix_pages = parse_i32(next("--shared-pages requires a value"), 0, 4096,
                                             "--shared-pages");
+        } else if (argument == "--no-window") {
+            exact_window = false;
         } else if (argument == "--help" || argument == "-h") {
             usage("help");
         } else {
@@ -527,7 +529,7 @@ public:
                   ? scale_plane_bytes(geometry, storage_layout_.value, physical_pages_)
                   : std::size_t{1})),
           block_table_(static_cast<std::size_t>(logical_pages_) * batch_ * sizeof(std::int32_t)),
-          window_(kv_storage_has_exact_window(storage) ? batch_ : 0, geometry.kv_heads),
+          window_(exact_window && kv_storage_has_exact_window(storage) ? batch_ : 0, geometry.kv_heads),
           output_(bench::make_zeros(static_cast<std::size_t>(kHeadDim) * geometry.query_heads *
                                     tokens * batch_ * 2)),
           workspace_bytes_(
@@ -593,13 +595,21 @@ public:
                 varied_values(std::size_t(kHeadDim) * geometry.kv_heads * padded_, 311 + row, 1.f);
             Tensor k(initial_k.p, DType::BF16, {kHeadDim, geometry.kv_heads, padded_});
             Tensor v(initial_v.p, DType::BF16, {kHeadDim, geometry.kv_heads, padded_});
-            auto row_cache = cache_view_;
+            auto row_cache   = cache_view_;
+            row_cache.window = {};
             row_cache.block_table =
                 Tensor(static_cast<std::int32_t*>(block_table_.p) + row * logical_pages_,
                        DType::I32, {logical_pages_});
-            row_cache.window = window_.view(row, 1);
             ops::kv_cache_append(k, v, positions, row_cache, nullptr);
             CUDA_CHECK(cudaDeviceSynchronize());
+            // The window as the sequence's earlier calls leave it: the keys before this row's context.
+            const std::int32_t context = contexts[static_cast<std::size_t>(row)];
+            if (window_.view(row, 1).present() && context > 0) {
+                row_cache.window = window_.view(row, 1);
+                ops::kv_cache_append(k.slice(2, 0, context), v.slice(2, 0, context), positions.slice(0, 0, context),
+                                     row_cache, nullptr);
+                CUDA_CHECK(cudaDeviceSynchronize());
+            }
         }
     }
 
@@ -689,8 +699,6 @@ const char* storage_name(KvCacheStorage storage) {
         return "nvfp4";
     case KvCacheStorage::Fp8KeyNvfp4Value:
         return "k8v4";
-    case KvCacheStorage::Vq2:
-        return "vq2";
     case KvCacheStorage::Q4KeyVq2Value:
         return "k4v2";
     case KvCacheStorage::Bf16Packed:
@@ -918,11 +926,9 @@ std::vector<KvCacheStorage> selected_storages(KvChoice choice) {
     if (choice == KvChoice::Fp8) { return {KvCacheStorage::Fp8E4M3Row256}; }
     if (choice == KvChoice::Nvfp4) { return {KvCacheStorage::Nvfp4Group16}; }
     if (choice == KvChoice::K8V4) { return {KvCacheStorage::Fp8KeyNvfp4Value}; }
-    if (choice == KvChoice::Vq2) { return {KvCacheStorage::Vq2}; }
     if (choice == KvChoice::K4V2) { return {KvCacheStorage::Q4KeyVq2Value}; }
     return {KvCacheStorage::BFloat16, KvCacheStorage::Bf16Packed, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-            KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
-            KvCacheStorage::Q4KeyVq2Value};
+            KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Q4KeyVq2Value};
 }
 
 struct RowProfile {

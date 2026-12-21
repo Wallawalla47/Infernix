@@ -86,7 +86,6 @@ KV_CLASSES = {
     "k8v4": ("mixed", 5.45e-3, 0.0397),
     "nvfp4": ("4-bit and VQ", 1.5e-2, 0.04),
     "k4v2": ("4-bit and VQ", 1.5e-2, 0.04),
-    "vq2": ("4-bit and VQ", 1.5e-2, 0.04),
 }
 
 

@@ -94,7 +94,7 @@ infernix-serve.exe Qwen4-35B-A3B-NVIDIA-NVFP4-Dense8-Infernix.infernix --ngram-v
   prompts but 1-8 % slower after long ones, which are what this drafter is for.
 - `--max-concurrency N` works from 1 to 8. With `--draft-tokens auto` on the NVFP4 artifacts (experts in VRAM), rounds of one to three
   requests draft, and rounds of four or more decode without drafts, which was faster.
-- The `vq2` and `k4v2` KV formats are refused; every other KV format works.
+- The `k4v2` KV format is refused; every other KV format works.
 
 It takes about 1 GB of VRAM (its weights, and tables it derives from the model's head and embedding). DFlash2 is not
 loaded beside it, so on the NVFP4 artifacts the KV cache is about 3.5 % smaller than with DFlash2.

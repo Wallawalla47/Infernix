@@ -6,6 +6,15 @@
 
 namespace infernix {
 
+std::byte* host_device_address(const std::byte* host) noexcept {
+    cudaPointerAttributes attributes{};
+    if (cudaPointerGetAttributes(&attributes, host) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return nullptr;
+    }
+    return attributes.type == cudaMemoryTypeHost ? static_cast<std::byte*>(attributes.devicePointer) : nullptr;
+}
+
 bool CopyBatch::pending(const void* destination, std::size_t bytes) const {
     if (bytes == 0) { return false; }
     const auto begin = reinterpret_cast<std::uintptr_t>(destination), end = begin + bytes;

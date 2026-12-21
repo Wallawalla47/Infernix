@@ -349,7 +349,7 @@ changes time only.
   the first two look good. It verifies the leading drafts that promise the most tokens for the measured time. Rounds of two to four
   requests verify one draft each, larger ones run plain.
 - **Copies.** In rounds of one request, up to seven tokens copied from the request's own text.
-- **Trees.** `--ngram-tree-nodes` and `--draft-tree-nodes` verify up to three paths, each as a row over the same lane. Both are options.
+- **Trees.** `--ngram-tree-nodes` and `--draft-tree-nodes` verify up to three paths, each as a row over the same lane. Both are options. With a KV format that has an exact window (`k4v2`, `nvfp4`), the paths read the lane's window and keep the exact rows of their own columns apart; the accepted path's go to the window (`commit_path`). `bf16p` takes no trees.
 - **Output.** A draft is kept only if it equals the target's own draw, whose noise depends on the seed and the position. So the tokens are
   plain decoding's, greedy or sampled. `--fast-path sampled-mtp-drafts` uses rejection sampling instead, which keeps the distribution but
   not the tokens of a seed.
@@ -631,3 +631,8 @@ explains about half of it. The stream priority adds 0.4 %, and the rest is not a
 - The quality gates of `free-cache-resume`, `--a8-activations` and `--expert-a4-activations`.
 - An ablation sidecar fitted for this model.
 - A run on Linux. It builds there and passes the kernel checks, but the model has run on Windows only.
+- The speed of the changes of 21 December (section 16.6) with several requests at once, and with `mixed8` and `exact`. They were timed
+  with one request and `dense8`.
+- Why the first token after about 4,096 tokens comes later since then. About half of the 3.8 % is explained.
+- Drafts and copies with one or two tokens of context left. The test of a full context starts three tokens before its end.
+- Draws from the screened rows alone in drafted rounds or with the 8-bit head. The version that section 17 lists covered neither.

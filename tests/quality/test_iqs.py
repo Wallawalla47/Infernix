@@ -166,8 +166,8 @@ def test_policy_overrides_decide_again_without_measuring(tmp_path: Path) -> None
 def test_kv_disclosure_uses_its_class(tmp_path: Path) -> None:
     rng = np.random.default_rng(8)
     data = synthetic(rng, 16, 200, 6e-3, 0.02)
-    arm = iqs.load_arm(write_arm(tmp_path, "vq2", *data, windows=16, route="design", kv="vq2"))
-    assert iqs.disclose(arm, "vq2", FAST)["passed"]
+    arm = iqs.load_arm(write_arm(tmp_path, "k4v2", *data, windows=16, route="design", kv="k4v2"))
+    assert iqs.disclose(arm, "k4v2", FAST)["passed"]
     int8 = iqs.load_arm(write_arm(tmp_path, "int8", *data, windows=16, route="design", kv="int8"))
     assert not iqs.disclose(int8, "int8", FAST)["passed"]
     blocked = iqs.load_arm(write_arm(tmp_path, "blocked", *data, windows=16, route="design", kv="fp8-blocked"))

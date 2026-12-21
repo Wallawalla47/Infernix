@@ -360,7 +360,7 @@ infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtyp
   chain, and with `--draft-tree-nodes 16` decode ran within 1 % of the chains (its probes' few trees) with the same text.
 - Rounds of several requests, requests under a grammar or token constraint, and requests with penalties verify chains.
 - Refused: a first `--draft-tree-nodes` entry of 0, and trees with DSpark, `--max-concurrency 8`, `--lossless`,
-  `--dynamic-ablation`, and `bf16p`, `vq2` and `k4v2` KV or `bf16p` windows, where `--draft-tree-nodes auto` instead
+  `--dynamic-ablation`, and `bf16p` and `k4v2` KV or `bf16p` windows, where `--draft-tree-nodes auto` instead
   verifies chains with a startup warning (so the launcher's `--spec auto`, which keeps the bundled DSpark drafter, runs
   chains with it) ([design](maintainer/tree-verification.md#inkling-2-trees)).
 
@@ -449,7 +449,7 @@ prefill up to 0.5 % slower. `--lossless` keeps its windows `bf16`.
 | `fp8` | E4M3, one scale a row | changes |
 | `nvfp4` | NVFP4 | changes |
 | `k8v4` | `fp8` keys, `nvfp4` values | changes |
-| `k4v2`, `vq2` | Hadamard-rotated 2-4 bit codes, no exact recent-key window | changes the most |
+| `k4v2` | Hadamard-rotated codes, 4-bit keys and 2-bit values, no exact recent-key window | changes the most |
 
 Measured quality per format: [design §7.6](maintainer/inkling2_mini-design.md#76-kv-profiles).
 

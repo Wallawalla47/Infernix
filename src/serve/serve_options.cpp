@@ -292,10 +292,9 @@ KvCacheStorage parse_kv_dtype(const char* text) {
     if (value == "fp8-blocked") { return KvCacheStorage::Fp8Blocked; }
     if (value == "nvfp4") { return KvCacheStorage::Nvfp4Group16; }
     if (value == "k8v4") { return KvCacheStorage::Fp8KeyNvfp4Value; }
-    if (value == "vq2") { return KvCacheStorage::Vq2; }
     if (value == "k4v2") { return KvCacheStorage::Q4KeyVq2Value; }
     if (value == "bf16p") { return KvCacheStorage::Bf16Packed; }
-    throw std::invalid_argument("invalid kv-dtype: " + value);
+    throw std::invalid_argument("invalid kv-dtype: " + value + " (must be bf16, bf16p, int8, fp8, fp8-blocked, nvfp4, k8v4 or k4v2)");
 }
 
 KvCapacityPolicy parse_kv_capacity(const char* text) {
@@ -649,7 +648,7 @@ std::string serve_usage_text(const char* argv0) {
            "                             assisted route. Output depends on cache contents.\n"
            "                             Off by default. Excludes --reproducible.\n"
            "  --kv-dtype T               KV storage: bf16 (default; Muse Glimmer 1.5: int8) | bf16p |\n"
-           "                             int8 | fp8 | nvfp4 | k8v4 | vq2 | k4v2 | fp8-blocked\n"
+           "                             int8 | fp8 | nvfp4 | k8v4 | k4v2 | fp8-blocked\n"
            "                             (Mistral 5 only); bf16 stores K as BF16 and V as FP16\n"
            "                             (exact for 2^-17 <= |v| < 2^16), with --lossless V as\n"
            "                             BF16; bf16p stores bf16's values in 23 % fewer bytes (12\n"

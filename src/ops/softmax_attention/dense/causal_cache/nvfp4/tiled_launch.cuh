@@ -6,7 +6,7 @@
 namespace infernix::ops::detail {
 template <class G, class S>
 void launch_nvfp4_kv_tiled_mma(const CausalAttentionOperands& p, Nvfp4KvReadView cache,
-                               cudaStream_t stream) {
+                               const KVWindowStage& stage, cudaStream_t stream) {
     validate_quantized_causal_operands<G>(p, cache);
     if (p.batch != 1)
         throw std::invalid_argument("NVFP4 tiled attention requires a complete single query row");
@@ -18,7 +18,7 @@ void launch_nvfp4_kv_tiled_mma(const CausalAttentionOperands& p, Nvfp4KvReadView
         const dim3 grid(div_up(p.width, S::kQueryRows), G::QHeads);
         kernel<<<grid, S::kThreads, S::kSharedBytes, stream>>>(
             p.q, cache.keys, cache.values, cache.key_scales, cache.value_scales, metadata,
-            p.positions, p.scale, p.out, p.width);
+            p.positions, p.scale, p.out, p.width, stage);
         CUDA_CHECK(cudaGetLastError());
     };
     if (!cache.table_rows)

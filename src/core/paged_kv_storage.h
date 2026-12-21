@@ -11,13 +11,13 @@ namespace infernix {
 
 inline constexpr std::int32_t kD256KVCacheHeadDim = 256;
 
-// Exact recent-key window of the vector-quantized formats (Vq2, Q4KeyVq2Value). Every execution
+// Exact recent-key window of the K4V2 (Q4KeyVq2Value) and NVFP4 formats. Every execution
 // row of a layer owns kKVWindowSlots INT8-G64 copies of rotated K and V rows: slots
 // [0, kKVWindowSinkTokens) hold positions below kKVWindowSinkTokens and the remaining
 // kKVWindowRingTokens slots hold position p >= kKVWindowSinkTokens at
-// kKVWindowSinkTokens + p % kKVWindowRingTokens. Each slot carries a tag that hashes the
-// position and the persistent codes it copies, so a reader uses a slot only while the paged
-// row still holds those codes.
+// kKVWindowSinkTokens + p % kKVWindowRingTokens. Each slot carries a tag of the position it holds
+// (and, for K4V2, of the persistent codes it copies: ops/kv_cache/kv_window.cuh), and a reader
+// falls back to the row's codes when it does not match.
 inline constexpr std::int32_t kKVWindowSinkTokens = 64;
 inline constexpr std::int32_t kKVWindowRingTokens = 1024;
 inline constexpr std::int32_t kKVWindowSlots      = kKVWindowSinkTokens + kKVWindowRingTokens;
@@ -31,7 +31,7 @@ inline constexpr std::int32_t kKVWindowGroups      = kD256KVCacheHeadDim / 64;
 static_assert(kKVWindowInlineWidth >= 64);
 
 [[nodiscard]] constexpr bool kv_storage_has_exact_window(KvCacheStorage storage) noexcept {
-    return storage == KvCacheStorage::Vq2 || storage == KvCacheStorage::Q4KeyVq2Value;
+    return storage == KvCacheStorage::Q4KeyVq2Value || storage == KvCacheStorage::Nvfp4Group16;
 }
 
 /** Physical data/scale planes for one K or V vector. */
@@ -109,9 +109,6 @@ struct PagedKVStorageLayout {
                     {DType::FP8_E4M3FN, 256, DType::FP16, 1},
                     {DType::U8, 128, DType::U8, 16}};
         }
-        break;
-    case KvCacheStorage::Vq2:
-        if (head_dim == kD256KVCacheHeadDim) { return symmetric({DType::U8, 64, DType::FP16, 1}); }
         break;
     case KvCacheStorage::Q4KeyVq2Value:
         if (head_dim == kD256KVCacheHeadDim) {

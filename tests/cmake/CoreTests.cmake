@@ -121,6 +121,10 @@ infernix_add_test(infernix_kv_cache_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_kv_cache.cpp"
   LIBRARIES infernix_core)
 
+infernix_add_test(infernix_kv_window_image_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_kv_window_image.cpp"
+  LIBRARIES infernix_core)
+
 infernix_add_test(infernix_copy_batch_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_copy_batch.cpp"
   LIBRARIES infernix_core)

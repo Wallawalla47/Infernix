@@ -1,6 +1,6 @@
 #pragma once
 
-// Causal prompt kernel over a vector-quantized cache (Vq2, Q4KeyVq2Value), derived from the fast
+// Causal prompt kernel over a vector-quantized cache (Q4KeyVq2Value), derived from the fast
 // INT8 prompt kernel (int8/fast_tiled_mma.cuh): each warp owns 16 query rows for the whole key
 // sweep, Q is rotated and encoded per G64 group for INT8 QK Tensor Cores, the online softmax
 // keeps scores and probabilities in registers, and PV runs FP16 Tensor Cores over V widened in
@@ -14,8 +14,8 @@
 //     staging the append wrote, older keys from their window slots when the slot tag matches the
 //     paged codes (both exact), or the key's persistent codes, expanded into the INT8 tile after
 //     the stage lands (row scale repeated as each group scale). Which one a query reads follows the
-//     position-only rule of vq_exact_key: the CTA's first pass over a tile reads exactly every key
-//     some of its rows read exactly, and a tile meeting the band (vq_band) takes a second, masked
+//     position-only rule of kv_window_exact_key: the CTA's first pass over a tile reads exactly every key
+//     some of its rows read exactly, and a tile meeting the band (kv_window_band) takes a second, masked
 //     pass over those keys' codes for the rows that read them from codes.
 //   * V is stored rotated: the normalized rows are inverse-rotated in registers (butterflies over
 //     the lane's dimension bits and its quad) before they are stored or published as split rows.
@@ -60,7 +60,7 @@ struct VqPromptStaging {
     const __half* v_scales;
 };
 
-template <KVCacheVqKeyCodec KeyCodec, int Warps, int Bc>
+template <int Warps, int Bc>
 struct VqPromptShape {
     static_assert(Warps == 4 || Warps == 8);
     static_assert(Bc == kVqPromptBc || Bc == kVqPromptWideBc);
@@ -69,7 +69,7 @@ struct VqPromptShape {
     static constexpr int Tiles      = SingleTile ? 1 : 2;
     static constexpr int Threads    = Warps * 32;
     static constexpr int Br         = Warps * 16;
-    static constexpr int KeyBytes   = kVqKeyCodeBytes<KeyCodec>;
+    static constexpr int KeyBytes   = kVqKeyCodeBytes;
     static constexpr int QBytes     = Br * kCausalPromptHeadDim;
     static constexpr int TileBytes  = Bc * kCausalPromptHeadDim;
     static constexpr int ScaleBytes = Bc * kVqPromptGroups * 2;
@@ -146,9 +146,8 @@ __device__ __forceinline__ void vq_prompt_inverse_rotate(float (&values)[16][4],
     }
 }
 
-template <typename Geometry, typename Metadata, KVCacheVqKeyCodec KeyCodec, int Warps, bool Split,
-          bool Pv8, int Bc>
-__global__ __launch_bounds__(VqPromptShape<KeyCodec, Warps, Bc>::Threads,
+template <typename Geometry, typename Metadata, int Warps, bool Split, bool Pv8, int Bc>
+__global__ __launch_bounds__(VqPromptShape<Warps, Bc>::Threads,
                              1) void vq_prompt_kernel(const __nv_bfloat16* __restrict__ q,
                                                       VqKvCacheView cache, Metadata metadata,
                                                       VqPromptStaging staging,
@@ -157,7 +156,7 @@ __global__ __launch_bounds__(VqPromptShape<KeyCodec, Warps, Bc>::Threads,
                                                       std::int32_t width,
                                                       float* __restrict__ partial_rows,
                                                       float2* __restrict__ partial_stats) {
-    using Shape                 = VqPromptShape<KeyCodec, Warps, Bc>;
+    using Shape                 = VqPromptShape<Warps, Bc>;
     constexpr int D             = kCausalPromptHeadDim;
     constexpr int DB16          = D / 2;
     constexpr int Threads       = Shape::Threads;
@@ -223,7 +222,7 @@ __global__ __launch_bounds__(VqPromptShape<KeyCodec, Warps, Bc>::Threads,
     const int min_query_abs         = base_pos + q0;
     const int max_query_abs         = base_pos + q0 + rows - 1;
     const int key_blocks            = max_query_abs / Bc + 1;
-    const VqBand band               = vq_band(min_query_abs, max_query_abs, has_window);
+    const KVWindowBand band               = kv_window_band(min_query_abs, max_query_abs, has_window);
     const int band_first            = band.lo / Bc;
     const int band_blocks           = band.hi > band.lo ? (band.hi - 1) / Bc + 1 - band_first : 0;
     const int passes                = key_blocks + band_blocks;
@@ -276,12 +275,12 @@ __global__ __launch_bounds__(VqPromptShape<KeyCodec, Warps, Bc>::Threads,
     // row reads exactly needs nothing else.
     const bool staged      = has_window && staging.k_codes != nullptr;
     const int exact_from   = min_query_abs - kKVWindowRecentTokens;
-    const auto staged_tile = [&](VqTilePass pass) {
+    const auto staged_tile = [&](KVWindowTilePass pass) {
         const int k0 = pass.block * Bc;
         return staged && !pass.band_codes && k0 >= base_pos && k0 >= exact_from;
     };
     // A tile every row reads from codes (a band pass, or every key before the window).
-    const auto codes_only_tile = [&](VqTilePass pass) {
+    const auto codes_only_tile = [&](KVWindowTilePass pass) {
         const int k0 = pass.block * Bc;
         return pass.band_codes || !has_window ||
                (k0 >= kKVWindowSinkTokens && k0 + Bc <= exact_from);
@@ -291,7 +290,7 @@ __global__ __launch_bounds__(VqPromptShape<KeyCodec, Warps, Bc>::Threads,
     // and tags, every other key's code row and row scale (a band pass stages codes only). Keys past
     // the CTA's last visible key are zero-filled so masked columns stay finite.
     const auto issue_tile = [&](int v) {
-        const VqTilePass pass = vq_tile_pass(v, band_first, band_blocks);
+        const KVWindowTilePass pass = kv_window_tile_pass(v, band_first, band_blocks);
         const int kb         = pass.block;
         unsigned char* base  = stage_base(v & 1);
         std::int8_t* k_s     = reinterpret_cast<std::int8_t*>(base);
@@ -365,7 +364,7 @@ __global__ __launch_bounds__(VqPromptShape<KeyCodec, Warps, Bc>::Threads,
             const int key   = k0 + key_l;
             std::uint8_t kind = kVqSourceCodes;
             if (key_l < valid && !pass.band_codes && has_window &&
-                vq_exact_key(key, min_query_abs)) {
+                kv_window_exact_key(key, min_query_abs)) {
                 kind = staged && key >= base_pos ? kVqSourceCall : kVqSourceWindow;
             }
             if (part == 16) source[key_l] = kind;
@@ -404,7 +403,7 @@ __global__ __launch_bounds__(VqPromptShape<KeyCodec, Warps, Bc>::Threads,
     // After a staged tile lands: keep call columns and matching window slots, expand every other
     // key's codes into the INT8 tile.
     const auto finish_tile = [&](int v) {
-        const VqTilePass pass = vq_tile_pass(v, band_first, band_blocks);
+        const KVWindowTilePass pass = kv_window_tile_pass(v, band_first, band_blocks);
         if (staged_tile(pass)) { return; }
         const int kb                = pass.block;
         unsigned char* base         = stage_base(v & 1);
@@ -428,8 +427,7 @@ __global__ __launch_bounds__(VqPromptShape<KeyCodec, Warps, Bc>::Threads,
             for (int i = 0; i < Bc / Warps; ++i) {
                 const int key_l = warp + Warps * i;
                 const int at = key_l * D + (((word >> 1) ^ (key_l & 7)) << 4) + (word & 1) * 8;
-                *reinterpret_cast<uint2*>(&k_s[at]) = vq_decode_key_word<KeyCodec>(
-                    k_codes + key_l * KeyBytes, word, codebook, sign_masks);
+                *reinterpret_cast<uint2*>(&k_s[at]) = vq_decode_key_word(k_codes + key_l * KeyBytes, word);
                 *reinterpret_cast<uint2*>(&v_s[at]) = vq_decode_value_word(
                     v_codes + key_l * kVqValueCodeBytes, word, codebook, sign_masks);
             }
@@ -473,8 +471,7 @@ __global__ __launch_bounds__(VqPromptShape<KeyCodec, Warps, Bc>::Threads,
             const int key_l = warp + Warps * i;
             const int at    = key_l * D + (((word >> 1) ^ (key_l & 7)) << 4) + (word & 1) * 8;
             if (kept[2 * key_l] == 0)
-                *reinterpret_cast<uint2*>(&k_s[at]) = vq_decode_key_word<KeyCodec>(
-                    k_codes + key_l * KeyBytes, word, codebook, sign_masks);
+                *reinterpret_cast<uint2*>(&k_s[at]) = vq_decode_key_word(k_codes + key_l * KeyBytes, word);
             if (kept[2 * key_l + 1] == 0)
                 *reinterpret_cast<uint2*>(&v_s[at]) = vq_decode_value_word(
                     v_codes + key_l * kVqValueCodeBytes, word, codebook, sign_masks);
@@ -533,7 +530,7 @@ __global__ __launch_bounds__(VqPromptShape<KeyCodec, Warps, Bc>::Threads,
 
     const auto qk_softmax = [&](int v) {
         tile_live             = false;
-        const VqTilePass pass = vq_tile_pass(v, band_first, band_blocks);
+        const KVWindowTilePass pass = kv_window_tile_pass(v, band_first, band_blocks);
         const int k0          = pass.block * Bc;
         if (!warp_active || k0 > warp_max_qabs) { return; }
         const unsigned char* base  = stage_base(v & 1);
@@ -584,7 +581,7 @@ __global__ __launch_bounds__(VqPromptShape<KeyCodec, Warps, Bc>::Threads,
         const bool full_tile = k0 + Bc - 1 <= warp_min_qabs;
         const bool band_tile = k0 < band.hi && k0 + Bc > band.lo;
         const auto keeps     = [&](int key, int qabs) {
-            return key <= qabs && (!band_tile || vq_pass_keeps(key, qabs, band, pass.band_codes));
+            return key <= qabs && (!band_tile || kv_window_pass_keeps(key, qabs, band, pass.band_codes));
         };
         float bm0 = -CUDART_INF_F;
         float bm1 = -CUDART_INF_F;
@@ -863,7 +860,7 @@ __global__ __launch_bounds__(VqPromptShape<KeyCodec, Warps, Bc>::Threads,
     // With one INT8 tile, only codes stream ahead: a tile of exact rows loads at its own turn,
     // once the previous tile's math is done with the INT8 tile.
     const auto prefetched = [&](int v) {
-        return !Shape::SingleTile || codes_only_tile(vq_tile_pass(v, band_first, band_blocks));
+        return !Shape::SingleTile || codes_only_tile(kv_window_tile_pass(v, band_first, band_blocks));
     };
     if (v_begin < v_end && prefetched(v_begin)) { issue_tile(v_begin); }
 #pragma unroll 1

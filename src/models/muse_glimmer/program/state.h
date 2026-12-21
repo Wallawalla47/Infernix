@@ -35,7 +35,6 @@ inline constexpr std::uint32_t kPageTokens    = static_cast<std::uint32_t>(kPage
     case KvCacheStorage::Fp8E4M3Row256: return KvCodec::Fp8Row;
     case KvCacheStorage::Nvfp4Group16: return KvCodec::Nvfp4G16;
     case KvCacheStorage::Fp8KeyNvfp4Value: return KvCodec::Fp8KeyNvfp4V;
-    case KvCacheStorage::Vq2: return KvCodec::Vq2;
     case KvCacheStorage::Q4KeyVq2Value: return KvCodec::Q4KeyVq2V;
     }
     return KvCodec::Bf16;

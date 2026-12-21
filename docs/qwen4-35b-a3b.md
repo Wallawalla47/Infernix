@@ -406,7 +406,7 @@ each run as their own row over the request's state, 16 columns together with the
 artifacts on a 32 GB card) and 8 with them offloaded (the FP8 artifact; uncaptured, and a second branch fits only beside
 a chain of at most 3 drafts, so a fixed `--draft-tokens` above 3 refuses `N` and `auto` verifies chains there). `auto` gives each tree as many tokens as its branches hold in those columns: 15 for the
 7-draft block in VRAM, the tree an `N` of 16 gives, so its plan and rounds are that option's; where trees cannot run
-(`--reproducible`, `--lossless`, `vq2`, `k4v2` or `bf16p` KV, the MTP drafter) it verifies chains with a startup warning,
+(`--reproducible`, `--lossless`, `bf16p` KV, the MTP drafter) it verifies chains with a startup warning,
 where an `N` is refused. A round takes the tree only when the request's learned tree gain and the measured round times
 make it faster than the chain ([DFlash2 trees](maintainer/tree-verification.md#qwen4-dflash2-trees)); rounds of several
 requests verify chains.
@@ -439,7 +439,7 @@ infernix-serve Qwen4-35B-A3B-NVFP4-Dense8-Infernix.infernix --ngram-volume Qwen4
 `--spec auto` takes it too when `--draft-model` names it; without `--draft-model` the bundled DFlash2 drafter runs as
 before. Everything DFlash2 runs works with it: the calibrated draft length, rounds of two and three requests (rounds
 of four or more decode plain, measured faster), block verification, `--draft-tree-nodes`, `--lm-head-draft`, n-gram copies, FP16
-GDN states and every KV storage but `vq2` and `k4v2`, which it refuses. It takes about 575 MB of VRAM beside its
+GDN states and every KV storage but `k4v2`, which it refuses. It takes about 575 MB of VRAM beside its
 weights for tables derived from the head and embedding.
 
 It is an option for long agent contexts, not the default drafter. On Dense8 with INT8 KV (RTX 5090, short prompts) it decoded about 12 % slower than

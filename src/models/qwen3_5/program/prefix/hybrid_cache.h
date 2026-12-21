@@ -210,8 +210,9 @@ public:
     void restore_tail(runtime::prefix_cache::SnapshotRef snapshot, HybridBlockPages destination);
     void restore_image(runtime::prefix_cache::SnapshotRef snapshot, std::int32_t device_slot);
     // Enqueues the batch in the order a forward pass reads it: a prelude (the snapshot tail, every
-    // backend page, and the image's continuation hidden and DFlash state), then each model layer's
-    // KV planes or recurrent state, recording an event after the prelude and after every layer.
+    // backend page, and the image's continuation hidden, DFlash state and MTP KV window), then each
+    // model layer's KV planes and window or recurrent state, recording an event after the prelude and
+    // after every layer.
     void submit_restore();
 
     [[nodiscard]] bool restore_open() const noexcept { return restore_.open; }

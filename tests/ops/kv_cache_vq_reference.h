@@ -1,6 +1,6 @@
 #pragma once
 
-// Host reference of the vector-quantized KV formats (Vq2, Q4KeyVq2Value): the exact FP32 encoders
+// Host reference of the vector-quantized KV format (Q4KeyVq2Value: Q4 keys, VQ2 values): the exact FP32 encoders
 // of ops/kv_cache/vq2_codec.cuh and q4_lloyd_codec.cuh (same operations in the same order, so codes
 // and scales compare bit for bit), their decoders, the INT8-G64 window rows and the window tags.
 

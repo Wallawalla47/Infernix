@@ -755,7 +755,8 @@ are small.
 
 ## Vector-quantized KV: the 8-bit PV form, and what its FP16 path's spills are worth
 
-The VQ2 and K4V2 caches (the Vq2 and Q4KeyVq2Value storages) run a prompt kernel derived from the
+The VQ2 cache (removed 2026-12-21, [paged KV cache](docs/maintainer/paged-kv-cache.md)) and the K4V2 cache (the
+Q4KeyVq2Value storage) run a prompt kernel derived from the
 fast INT8 one, and their V rows already sit in the INT8-G64 tile layout the INT8 8-bit PV form
 consumes, so that form ports directly: each group's probabilities, scaled by that key's row scale,
 become u8 codes against their row maximum over the tile, and `mma.m16n8k32.s32.u8.s8.s32` multiplies

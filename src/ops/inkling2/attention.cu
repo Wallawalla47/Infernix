@@ -167,7 +167,7 @@ __device__ __forceinline__ uint2 encode_window_row(const KvView& kv, int which, 
 // bits).
 // Quantized: the kernel instance for a quantized pool or window ring (KvCodec other than Bf16); the BF16 instance
 // carries no codec code. Encode: the BF16 prologue instance of a view with KvView::encode (a staging ring), the window
-// codec's detail::KvForm (0: none). Rotated: the quantized instance of a vq2 / k4v2 pool (the others carry no code for them).
+// codec's detail::KvForm (0: none). Rotated: the quantized instance of a k4v2 pool (the others carry no code for them).
 // Form: a lean quantized instance's detail::KvForm (Int8 or Bf16p: both planes of that form, one encoder and decoder;
 // 0: the planes' forms read from the view).
 template <bool Quantized, int Encode = 0, bool Rotated = true, int Form = 0>

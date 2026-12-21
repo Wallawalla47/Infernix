@@ -474,7 +474,7 @@ int main() {
         // 1. Every KV format.
         for (const KvCacheStorage kv :
              {KvCacheStorage::BFloat16, KvCacheStorage::Bf16Packed, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-              KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+              KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
               KvCacheStorage::Q4KeyVq2Value}) {
             infernix::Engine engine = infernix::test::start_engine(cache_options(artifact, kv, 4096, pool));
             const Tokens prompt         = long_prompt(engine, 2300);

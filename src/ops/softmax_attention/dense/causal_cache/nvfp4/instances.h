@@ -8,7 +8,7 @@ struct Nvfp4KvGroupedInstance {
     static constexpr int kRowTiles = (Tokens * G::GroupSize + 15) / 16;
     using Schedule =
         Nvfp4KvGroupedMmaSchedule<Tokens, kRowTiles <= 2 ? 8 : 4 * kRowTiles,
-                                  kRowTiles <= 2 ? 32 : 64, kRowTiles <= 2 ? 2 : 1, true>;
+                                  kRowTiles <= 2 ? 32 : 64, kRowTiles <= 2 ? 2 : 1>;
     using Merge = Nvfp4KvMergeSchedule;
 };
 

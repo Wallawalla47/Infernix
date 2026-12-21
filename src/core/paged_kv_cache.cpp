@@ -765,21 +765,6 @@ TransferWork DeviceKVPagePool::copy_pages(std::span<const std::pair<DeviceKVPage
     return device_copy_work(static_cast<std::uint32_t>(pairs.size()));
 }
 
-namespace {
-
-// Where the device reaches registered, mapped host memory at `host` (null for memory the driver does not
-// map): a batched copy names a host operand by that address (core/copy_batch.h).
-std::byte* mapped_device_address(std::byte* host) noexcept {
-    cudaPointerAttributes attributes{};
-    if (cudaPointerGetAttributes(&attributes, host) != cudaSuccess) {
-        (void)cudaGetLastError();
-        return nullptr;
-    }
-    return attributes.type == cudaMemoryTypeHost ? static_cast<std::byte*>(attributes.devicePointer) : nullptr;
-}
-
-} // namespace
-
 std::uint32_t DeviceKVPagePool::copy_host_run(cudaMemcpyKind kind, std::size_t plane_begin,
                                               std::size_t plane_end, std::int32_t first, std::size_t count,
                                               std::byte* host_base, std::size_t host_pitch,
@@ -789,7 +774,7 @@ std::uint32_t DeviceKVPagePool::copy_host_run(cudaMemcpyKind kind, std::size_t p
     // A run lies in one pinned allocation (host_record_run_end), which the device maps contiguously: one lookup
     // gives every copy's host operand. Without a batch (the legacy default stream, which a batch refuses), and for
     // memory the driver does not map, each strided transfer is one cudaMemcpy2DAsync.
-    std::byte* const host_device = batch != nullptr ? mapped_device_address(host_base) : nullptr;
+    std::byte* const host_device = batch != nullptr ? host_device_address(host_base) : nullptr;
     std::uint32_t calls = 0;
     for (std::size_t plane_index = plane_begin; plane_index < plane_end; ++plane_index) {
         const Tensor& plane                 = planes_[plane_index];

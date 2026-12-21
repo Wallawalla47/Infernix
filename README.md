@@ -41,7 +41,7 @@ fork of [NInfer](https://github.com/Neroued/ninfer) by [Neroued](https://github.
   about two standard errors); its `--a16-activations` keeps the 16-bit class. Mistral 5 Nano's activations stay at 16
   bits, but its large 16-bit dense matrices are converted to 8 bits while loading: `--weights exact` keeps them as
   published ([what it costs](docs/mistral5-nano.md#quality)).
-- **Many KV-cache formats.** Rotated INT8 (recommended), K8V4, FP8, NVFP4, the 2-4-bit VQ2 and K4V2, BF16,
+- **Many KV-cache formats.** Rotated INT8 (recommended), K8V4, FP8, NVFP4, K4V2 (4-bit keys, 2-bit values), BF16,
   and **bf16p**: BF16 packed losslessly into about 12 bits a value, so the same memory holds 1.31 times the
   tokens with exactly BF16's output.
 - **The APIs agents use.** OpenAI Chat Completions and Responses and Anthropic Messages, streaming, with the

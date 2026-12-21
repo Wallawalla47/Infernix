@@ -369,10 +369,9 @@ infernix::KvCacheStorage kv_storage(std::string_view name) {
     if (name == "fp8-blocked") { return infernix::KvCacheStorage::Fp8Blocked; }
     if (name == "nvfp4") { return infernix::KvCacheStorage::Nvfp4Group16; }
     if (name == "k8v4") { return infernix::KvCacheStorage::Fp8KeyNvfp4Value; }
-    if (name == "vq2") { return infernix::KvCacheStorage::Vq2; }
     if (name == "k4v2") { return infernix::KvCacheStorage::Q4KeyVq2Value; }
     if (name == "bf16p") { return infernix::KvCacheStorage::Bf16Packed; }
-    throw std::invalid_argument("--kv-dtype must be bf16, bf16p, int8, fp8, fp8-blocked, nvfp4, k8v4, vq2 or k4v2");
+    throw std::invalid_argument("--kv-dtype must be bf16, bf16p, int8, fp8, fp8-blocked, nvfp4, k8v4 or k4v2");
 }
 
 std::string artifact_path(const std::string& artifact) {

@@ -1,8 +1,8 @@
 // QSA indexer, pooled keys, block selection and block-sparse attention
 // (docs/maintainer/qwen3_8-flash-next-design.md §8.10). KV storages: every scalar storage of
 // paged_kv_storage_layout (bf16; bf16p, decoded in shared memory to bf16's tile; int8, fp8, nvfp4
-// and k8v4, with Hadamard-rotated keys, as written by kv_cache_append) and the vector-quantized vq2
-// and k4v2.
+// and k8v4, with Hadamard-rotated keys, as written by kv_cache_append) and the vector-quantized
+// k4v2.
 
 #include "infernix/ops/qsa.h"
 #include "infernix/ops/qsa_mqa_fp8_cache.h"
@@ -294,6 +294,7 @@ struct StagePlanes {
     static constexpr int kKeyScaleBytes   = KeyScaleBytes;
     static constexpr int kValueScaleBytes = ValueScaleBytes;
     static constexpr bool kVq             = false;
+    static constexpr bool kWindowRows     = false;
     static constexpr bool kPacked         = KeyRowBytes != KeyBytes;
     static constexpr int kValues          = kTokenTile * KeyBytes;
     static constexpr int kKeyScales       = kValues + kTokenTile * ValueBytes;
@@ -386,15 +387,29 @@ struct KVTile<KvCacheStorage::Fp8E4M3Row256> : StagePlanes<kHeadDim, kHeadDim, 2
     }
 };
 
-// NVFP4 keys and values, both rotated.
+// NVFP4 keys and values, both rotated. A row holds its codes with their sixteen group scales behind them, or, for a key
+// the query reads exactly (kv_window_exact_key), its INT8-G64 row, whose four scales lie in the scale planes; a flag per
+// token says which.
 template <>
-struct KVTile<KvCacheStorage::Nvfp4Group16> : StagePlanes<kHeadDim / 2, kHeadDim / 2, 16, 16> {
+struct KVTile<KvCacheStorage::Nvfp4Group16> : StagePlanes<kHeadDim, kHeadDim, 8, 8> {
+    using Base                         = StagePlanes<kHeadDim, kHeadDim, 8, 8>;
+    static constexpr bool kWindowRows  = true;
     static constexpr bool kRotatedKeys = true, kRotatedValues = true;
+    static constexpr int kCodeBytes    = kHeadDim / 2;
+    static constexpr int kExact        = Base::kStageBytes;
+    static constexpr int kStageBytes   = kExact + kTokenTile;
+    __device__ static float cell(const unsigned char* stage, const unsigned char* row, const unsigned char* scales,
+                                 int j, int d) {
+        if (stage[kExact + j] != 0) {
+            return static_cast<float>(reinterpret_cast<const std::int8_t*>(row)[d]) * fp16_at(scales, d / 64);
+        }
+        return nvfp4_cell(row, row + kCodeBytes, d);
+    }
     __device__ static float key(const unsigned char* stage, int j, int d) {
-        return nvfp4_cell(key_row(stage, j), key_scales(stage, j), d);
+        return cell(stage, key_row(stage, j), key_scales(stage, j), j, d);
     }
     __device__ static float value(const unsigned char* stage, int j, int d) {
-        return nvfp4_cell(value_row(stage, j), value_scales(stage, j), d);
+        return cell(stage, value_row(stage, j), value_scales(stage, j), j, d);
     }
 };
 
@@ -410,22 +425,19 @@ struct KVTile<KvCacheStorage::Fp8KeyNvfp4Value> : StagePlanes<kHeadDim, kHeadDim
     }
 };
 
-// Vector-quantized storages (vq2, k4v2; ops/kv_cache/vq2_codec.cuh, q4_lloyd_codec.cuh): every tile
+// The vector-quantized storage (k4v2; ops/kv_cache/q4_lloyd_codec.cuh, vq2_codec.cuh): every tile
 // token's K and V become INT8-G64 rows of the rotated vectors in the INT8 tile's planes, so scores and
 // values then read exactly like INT8. A row is its exact window row (a window slot whose tag matches
 // the stored codes, or the call's staged row) when the query reads the key exactly
-// (vq_exact_key), and its codes decoded otherwise: codebook entry c (VQ2) or level c (Q4) with the
+// (kv_window_exact_key), and its codes decoded otherwise: level c (K) or codebook entry c (V) with the
 // row scale S as all four group scales, S * c exactly. Behind the INT8 planes each stage holds the
 // paged code rows, their FP16 row scales, the window tags and one keep flag per row.
-enum class VqKey : unsigned char { Vq2, Q4 };
-
-template <VqKey Key>
-struct VqTile : StagePlanes<kHeadDim, kHeadDim, 8, 8> {
+template <>
+struct KVTile<KvCacheStorage::Q4KeyVq2Value> : StagePlanes<kHeadDim, kHeadDim, 8, 8> {
     using Base                              = StagePlanes<kHeadDim, kHeadDim, 8, 8>;
     static constexpr bool kVq               = true;
     static constexpr bool kRotatedKeys      = true, kRotatedValues = true;
-    static constexpr VqKey kKey             = Key;
-    static constexpr int kKeyCodeBytes      = Key == VqKey::Vq2 ? kKVCacheVq2CodeBytes : kKVCacheQ4CodeBytes;
+    static constexpr int kKeyCodeBytes      = kKVCacheQ4CodeBytes;
     static constexpr int kValueCodeBytes    = kKVCacheVq2CodeBytes;
     static constexpr int kKeyCodes          = Base::kStageBytes;
     static constexpr int kValueCodes        = kKeyCodes + kTokenTile * kKeyCodeBytes;
@@ -442,11 +454,6 @@ struct VqTile : StagePlanes<kHeadDim, kHeadDim, 8, 8> {
                fp16_at(value_scales(stage, j), d / 64);
     }
 };
-
-template <>
-struct KVTile<KvCacheStorage::Vq2> : VqTile<VqKey::Vq2> {};
-template <>
-struct KVTile<KvCacheStorage::Q4KeyVq2Value> : VqTile<VqKey::Q4> {};
 
 // Copies one scale row of `Bytes` (2: a plain load, which cp.async cannot do; 8 or 16: cp.async).
 template <int Bytes>
@@ -537,20 +544,26 @@ __global__ void __launch_bounds__(Threads, MinBlocks)
     // Query element (h, lane + 32 r) in the lane-contiguous layout.
     const auto q_at = [](int h, int lane_, int r) { return (h * 64 + (r >> 2) * 32 + lane_) * 4 + (r & 3); };
 
-    // Tile i's tokens and their block-table page ids into slot `buf`.
+    const int call_first = positions[(t / width) * width];
+    const int sequence   = t / width;
+    const int window_row = vq.slots != nullptr ? vq.slots[sequence] : 0;
+    // Tile i's tokens and their block-table page ids into slot `buf`, and for NVFP4 which of them the query reads
+    // exactly into stage `buf` (the stage the tile's rows go to).
     const auto prepare = [&](int i, int buf) {
         const int first = begin + i * kTokenTile;
         if (threadIdx.x < min(kTokenTile, end - first)) {
             const int token = attended_token(first + threadIdx.x, count, list, per_token ? 1 : ratio, p);
             tokens[buf][threadIdx.x] = token;
             ids[buf][threadIdx.x]    = table[token >> kPagedKVPageShift];
+            if constexpr (Tile::kWindowRows) {
+                smem[buf * Shared::kStage + Tile::kExact + threadIdx.x] = static_cast<unsigned char>(
+                    detail::nvfp4_exact_row(vq, token, p, call_first, sequence, window_row, kv_head, kv_heads).mode);
+            }
         }
     };
     // Vector-quantized storages: the paged code rows and their scales, and for every key the query
     // reads exactly its exact row (window slot with its tags, or the call's staged row).
-    const int call_first = positions[(t / width) * width];
-    const int window_row = vq.slots != nullptr ? vq.slots[t / width] : 0;
-    const auto vq_issue  = [&](unsigned char* stage, int buf, int n) {
+    const auto vq_issue = [&](unsigned char* stage, int buf, int n) {
         if constexpr (Tile::kVq) {
             constexpr int KC = Tile::kKeyCodeBytes / 16, VC = Tile::kValueCodeBytes / 16;
             const auto row_at = [&](int j, int page) {
@@ -577,7 +590,7 @@ __global__ void __launch_bounds__(Threads, MinBlocks)
                 if (mode == 0) { continue; }
                 const std::int8_t* src =
                     mode == 2 ? (role ? vq.staged_v_codes : vq.staged_k_codes) +
-                                    (static_cast<std::int64_t>(kv_head) * vq.staged_width + (key - call_first)) * kHeadDim
+                                    detail::vq_staged_row(vq, sequence, kv_head, kv_heads, key - call_first) * kHeadDim
                               : (role ? vq.v_codes : vq.k_codes) +
                                     detail::vq_window_row(window_row, kv_head, kv_heads, kv_window_slot(key)) * kHeadDim;
                 cp_async<16, Cache::cg>(stage + (role ? Tile::kValues : 0) + j * kHeadDim + 16 * chunk, src + 16 * chunk);
@@ -595,13 +608,60 @@ __global__ void __launch_bounds__(Threads, MinBlocks)
                 const int mode           = detail::vq_read_mode(vq, key, p, call_first);
                 unsigned char* group_dst = stage + (role ? Tile::kValueScales : Tile::kKeyScales) + j * 8;
                 if (mode == 2) {
-                    const std::int64_t staged = static_cast<std::int64_t>(kv_head) * vq.staged_width + (key - call_first);
+                    const std::int64_t staged = detail::vq_staged_row(vq, sequence, kv_head, kv_heads, key - call_first);
                     cp_async<8>(group_dst, (role ? vq.staged_v_scales : vq.staged_k_scales) + staged * kKVWindowGroups);
                 } else if (mode == 1) {
                     const std::int64_t at = detail::vq_window_row(window_row, kv_head, kv_heads, kv_window_slot(key));
                     cp_async<8>(group_dst, (role ? vq.v_scales : vq.k_scales) + at * kKVWindowGroups);
                     cp_async<4>(stage + Tile::kTags + (2 * j + role) * 4, vq.tags + at * 2 + role);
                 }
+            }
+        }
+    };
+    // NVFP4: every token's code rows and group scales, or its exact rows and theirs.
+    const auto window_issue = [&](unsigned char* stage, int buf, int n) {
+        if constexpr (Tile::kWindowRows) {
+            constexpr int CodeUnits = Tile::kCodeBytes / 16; // then one unit of scales
+            const auto exact_at     = [&](int j) {
+                const int key = tokens[buf][j];
+                return stage[Tile::kExact + j] == 2
+                               ? detail::vq_staged_row(vq, sequence, kv_head, kv_heads, key - call_first)
+                               : detail::vq_window_row(window_row, kv_head, kv_heads, kv_window_slot(key));
+            };
+            for (int c = threadIdx.x; c < n * 32; c += kThreads) {
+                const int j = c / 32, role = (c / 16) % 2, unit = c % 16;
+                const int mode     = stage[Tile::kExact + j];
+                unsigned char* dst = stage + (role ? Tile::kValues : 0) + j * kHeadDim + 16 * unit;
+                if (mode != 0) {
+                    const std::int8_t* rows = mode == 2 ? (role ? vq.staged_v_codes : vq.staged_k_codes)
+                                                        : (role ? vq.v_codes : vq.k_codes);
+                    cp_async<16, Cache::cg>(dst, rows + exact_at(j) * kHeadDim + 16 * unit);
+                    continue;
+                }
+                if (unit > CodeUnits) { continue; }
+                const bool scales = unit == CodeUnits;
+                int page;
+                const void* base =
+                    scales ? (role ? detail::qsa_space_plane(spaces, kv.v_scale_pages.data, spaces.host_v_scale,
+                                                             spaces.lent_v_scale, ids[buf][j], page)
+                                   : detail::qsa_space_plane(spaces, kv.k_scale_pages.data, spaces.host_k_scale,
+                                                             spaces.lent_k_scale, ids[buf][j], page))
+                           : (role ? detail::qsa_space_plane(spaces, kv.v_pages.data, spaces.host_v, spaces.lent_v,
+                                                             ids[buf][j], page)
+                                   : detail::qsa_space_plane(spaces, kv.k_pages.data, spaces.host_k, spaces.lent_k,
+                                                             ids[buf][j], page));
+                const std::size_t row = static_cast<std::size_t>(kv_head + kv_heads * page) * kPagedKVPageSize +
+                                        (tokens[buf][j] & kPagedKVPageMask);
+                cp_async<16, Cache::cg>(dst, static_cast<const unsigned char*>(base) +
+                                                 (scales ? row * 16 : row * Tile::kCodeBytes + 16 * unit));
+            }
+            for (int c = threadIdx.x; c < n * 2; c += kThreads) {
+                const int j = c / 2, role = c % 2, mode = stage[Tile::kExact + j];
+                if (mode == 0) { continue; }
+                const __half* scales = mode == 2 ? (role ? vq.staged_v_scales : vq.staged_k_scales)
+                                                 : (role ? vq.v_scales : vq.k_scales);
+                cp_async<8>(stage + (role ? Tile::kValueScales : Tile::kKeyScales) + j * 8,
+                            scales + exact_at(j) * kKVWindowGroups);
             }
         }
     };
@@ -618,6 +678,11 @@ __global__ void __launch_bounds__(Threads, MinBlocks)
         const int n          = min(kTokenTile, end - (begin + i * kTokenTile));
         if constexpr (Tile::kVq) {
             vq_issue(stage, buf, n);
+            cp_commit();
+            return;
+        }
+        if constexpr (Tile::kWindowRows) {
+            window_issue(stage, buf, n);
             cp_commit();
             return;
         }
@@ -757,12 +822,11 @@ __global__ void __launch_bounds__(Threads, MinBlocks)
                 const int j = c / 64, role = (c / 32) % 2, w = c % 32;
                 if (st[Tile::kKeep + 2 * j + role] != 0) { continue; }
                 uint2 codes8;
-                if (role == 0 && Tile::kKey == VqKey::Q4) {
+                if (role == 0) {
                     codes8 = kv_cache_q4_decode_word(
                         reinterpret_cast<const std::uint32_t*>(st + Tile::kKeyCodes + j * Tile::kKeyCodeBytes)[w]);
                 } else {
-                    const unsigned char* codes =
-                        role ? st + Tile::kValueCodes + j * 64 : st + Tile::kKeyCodes + j * Tile::kKeyCodeBytes;
+                    const unsigned char* codes = st + Tile::kValueCodes + j * Tile::kValueCodeBytes;
                     codes8 = kv_cache_vq2_decode_word(reinterpret_cast<const std::uint16_t*>(codes)[w], codebook);
                 }
                 *reinterpret_cast<uint2*>(st + (role ? Tile::kValues : 0) + j * kHeadDim + 8 * w) = codes8;
@@ -1068,21 +1132,34 @@ struct Workspace {
     void* select;             // qsa_select scratch
     std::size_t select_bytes;
     float* partial;
-    detail::KVCacheVqStaging staging; // a wide vector-quantized call's window rows
+    detail::KVCacheVqStaging staging; // a wide windowed call's own window rows (NVFP4's without tags)
 };
 
-bool vector_quantized(KvCacheStorage storage) {
-    return storage == KvCacheStorage::Vq2 || storage == KvCacheStorage::Q4KeyVq2Value;
+// The same rows as NVFP4's append and commit take them: `width` rows a KV head, no lead rows.
+KVWindowStage nvfp4_stage(const detail::KVCacheVqStaging& s, int width) {
+    return {.k_codes = s.k_codes, .v_codes = s.v_codes, .k_scales = s.k_scales, .v_scales = s.v_scales,
+            .stride = width, .lead = 0, .tags = s.tags};
 }
 
-// Whether a call of `columns` columns stages its window rows: vector-quantized storage with a window,
+// The rows of a call over paths (QsaKVLayer::held).
+detail::KVCacheVqStaging held_rows(const PagedKVWindowView& held) {
+    return {static_cast<std::int8_t*>(held.k_codes.data), static_cast<std::int8_t*>(held.v_codes.data),
+            static_cast<__half*>(held.k_scales.data), static_cast<__half*>(held.v_scales.data),
+            static_cast<std::int32_t*>(held.tags.data)};
+}
+
+bool vector_quantized(KvCacheStorage storage) {
+    return storage == KvCacheStorage::Q4KeyVq2Value;
+}
+
+// Whether a call of `columns` columns stages its window rows: a storage with a window,
 // wider than the calls whose append may write their slots before attention.
 bool staged_call(KvCacheStorage storage, bool window, int columns) {
-    return vector_quantized(storage) && window && columns > kKVWindowInlineWidth;
+    return kv_storage_has_exact_window(storage) && window && columns > kKVWindowInlineWidth;
 }
 
 Workspace carve(void* base, const QsaGeometry& g, int columns, int max_context, bool staging,
-                std::size_t& bytes) {
+                KvCacheStorage storage, std::size_t& bytes) {
     auto align = [](std::size_t v) { return (v + 255) / 256 * 256; };
     const int top_blocks = g.budget / g.ratio;
     const bool pooled = g.ratio != 1;
@@ -1093,11 +1170,12 @@ Workspace carve(void* base, const QsaGeometry& g, int columns, int max_context, 
     const std::size_t partial  = splits > 1 ? align(sizeof(float) * static_cast<std::size_t>(columns) * splits *
                                                     g.heads * (kHeadDim + 2))
                                             : 0;
-    // Staging rows [256, columns, Hkv] per role, [4, ...] FP16 scales per role, [2, ...] tags.
+    // Staging rows [256, columns, Hkv] per role, [4, ...] FP16 scales per role, [2, ...] tags (K4V2's alone).
+    const bool tagged        = vector_quantized(storage);
     const std::size_t rows   = static_cast<std::size_t>(columns) * g.kv_heads;
     const std::size_t codes  = staging ? align(kHeadDim * rows) : 0;
     const std::size_t scales = staging ? align(sizeof(__half) * kKVWindowGroups * rows) : 0;
-    const std::size_t tags   = staging ? align(sizeof(std::int32_t) * 2 * rows) : 0;
+    const std::size_t tags   = staging && tagged ? align(sizeof(std::int32_t) * 2 * rows) : 0;
     bytes = selected + counts + select + partial + 2 * codes + 2 * scales + tags;
     auto* p = static_cast<unsigned char*>(base);
     Workspace out{};
@@ -1113,7 +1191,7 @@ Workspace carve(void* base, const QsaGeometry& g, int columns, int max_context, 
             out.staging.v_codes  = reinterpret_cast<std::int8_t*>(at + codes);
             out.staging.k_scales = reinterpret_cast<__half*>(at + 2 * codes);
             out.staging.v_scales = reinterpret_cast<__half*>(at + 2 * codes + scales);
-            out.staging.tags     = reinterpret_cast<std::int32_t*>(at + 2 * codes + 2 * scales);
+            out.staging.tags     = tagged ? reinterpret_cast<std::int32_t*>(at + 2 * codes + 2 * scales) : nullptr;
         }
     }
     return out;
@@ -1228,10 +1306,20 @@ std::size_t qsa_attention_workspace_bytes(const QsaGeometry& geometry, std::int3
     // too: a call of kSmallCallColumns columns keeps more split partials than wider calls up to ~21
     // columns, and every other term grows with the width.
     std::size_t bytes = 0, small = 0;
-    (void)carve(nullptr, geometry, columns, max_context, staged_call(storage, true, columns), bytes);
+    (void)carve(nullptr, geometry, columns, max_context, staged_call(storage, true, columns), storage, bytes);
     const int narrow = std::min<int>(columns, kSmallCallColumns);
-    (void)carve(nullptr, geometry, narrow, max_context, staged_call(storage, true, narrow), small);
+    (void)carve(nullptr, geometry, narrow, max_context, staged_call(storage, true, narrow), storage, small);
     return std::max(bytes, small);
+}
+
+KVWindowStage detail::qsa_attention_stage(void* workspace, const QsaKVLayer& layer, const QsaGeometry& geometry,
+                                          std::int32_t columns, std::int32_t max_context) {
+    if (layer.kv.storage != KvCacheStorage::Nvfp4Group16 || !layer.kv.window.present()) { return {}; }
+    if (layer.held.present()) { return nvfp4_stage(held_rows(layer.held), layer.held.tags.ne[1]); }
+    if (!staged_call(layer.kv.storage, true, columns)) { return {}; }
+    require(workspace != nullptr, "a staged call needs the attention's workspace");
+    std::size_t bytes = 0;
+    return nvfp4_stage(carve(workspace, geometry, columns, max_context, true, layer.kv.storage, bytes).staging, columns);
 }
 
 std::size_t qsa_attention_unpack_bytes(const QsaGeometry& geometry, std::int32_t max_context) {
@@ -1255,15 +1343,26 @@ void attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& layer,
             "attention shapes disagree");
     require(layer.kv.num_kv_heads == geometry.kv_heads && layer.kv.head_dim == kHeadDim, "KV geometry differs");
     const bool vq     = vector_quantized(layer.kv.storage);
-    const bool window = vq && layer.kv.window.present();
-    const bool staged = staged_call(layer.kv.storage, window, columns);
-    require(vq == (append != nullptr), "the vector-quantized storages, and only they, take the call's K and V");
-    require(!staged || batch.batch == 1, "a call wider than the inline window width takes one sequence");
+    const bool window = kv_storage_has_exact_window(layer.kv.storage) && layer.kv.window.present();
+    const bool held   = layer.held.present();
+    const bool wide   = !held && staged_call(layer.kv.storage, window, columns);
+    const bool staged = held || wide;
+    require(vq || window ? append != nullptr : append == nullptr,
+            "k4v2 and every storage with a window, and only they, take the call's K and V");
+    // qsa_prepare wrote an NVFP4 call's rows, a wide call's window rows into this workspace or the held ones.
+    const bool prepared = append != nullptr && append->k.data == nullptr;
+    require(!prepared || (window && !vq), "only a windowed nvfp4 call's K and V may be appended already");
+    require(!wide || batch.batch == 1, "a call wider than the inline window width takes one sequence");
+    require(!held || (window && layer.held.tags.ne[1] == batch.width && layer.held.tags.ne[2] == geometry.kv_heads &&
+                      layer.held.tags.ne[3] == batch.batch),
+            "held window rows are [.., width, kv_heads, batch] of a storage with a window");
     std::size_t need = 0;
-    Workspace ws     = carve(workspace, geometry, columns, max_context, staged, need);
+    Workspace ws     = carve(workspace, geometry, columns, max_context, wide, layer.kv.storage, need);
     require(workspace != nullptr && workspace_bytes >= need, "workspace is too small");
-    // The vector-quantized append: paged codes, and the window slots of a narrow call or the staged
-    // rows of a wide one (committed after attention).
+    if (held) { ws.staging = held_rows(layer.held); }
+    const KVWindowStage stage = nvfp4_stage(ws.staging, batch.width);
+    // The append of a storage with a window: paged codes, and the window slots of a narrow call, the
+    // staged rows of a wide one (committed after attention) or the held rows of a call over paths.
     PagedKVBatchLayerView cache{.k_pages       = layer.kv.k_pages,
                                 .v_pages       = layer.kv.v_pages,
                                 .k_scale_pages = layer.kv.k_scale_pages,
@@ -1274,17 +1373,24 @@ void attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& layer,
                                 .storage       = layer.kv.storage,
                                 .window        = layer.kv.window};
     const Tensor positions2 = batch.positions.view({batch.width, batch.batch});
-    if (vq) {
+    if (window) {
+        require(layer.kv.window.slots.data != nullptr && layer.kv.window.slots.dtype == DType::I32 &&
+                    layer.kv.window.slots.numel() >= batch.batch,
+                "the window's slots give each sequence's window row");
+    }
+    if (append != nullptr && !prepared) {
         require(contiguous(append->k, DType::BF16) && contiguous(append->v, DType::BF16) &&
                     append->k.ne[0] == kHeadDim && append->k.ne[1] == geometry.kv_heads &&
                     append->k.ne[2] == batch.width && append->k.ne[3] == batch.batch &&
                     std::equal(append->v.ne, append->v.ne + 4, append->k.ne),
                 "append K/V are BF16 [head_dim, kv_heads, width, batch]");
-        require(!window || (layer.kv.window.slots.data != nullptr && layer.kv.window.slots.dtype == DType::I32 &&
-                            layer.kv.window.slots.numel() >= batch.batch),
-                "the window's slots give each sequence's window row");
-        detail::kv_cache_append_vq_batch_launch(append->k, append->v, positions2, Tensor{}, batch.table_rows, cache,
-                                                staged ? &ws.staging : nullptr, stream);
+        if (vq) {
+            detail::kv_cache_append_vq_batch_launch(append->k, append->v, positions2, Tensor{}, batch.table_rows,
+                                                    cache, staged ? &ws.staging : nullptr, stream);
+        } else {
+            detail::kv_cache_append_nvfp4_batch_launch(append->k, append->v, positions2, Tensor{}, batch.table_rows,
+                                                       cache, stream, staged ? &stage : nullptr);
+        }
     }
     detail::QsaVqWindow vq_args;
     if (window) {
@@ -1299,12 +1405,14 @@ void attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& layer,
             vq_args.staged_v_codes  = ws.staging.v_codes;
             vq_args.staged_k_scales = ws.staging.k_scales;
             vq_args.staged_v_scales = ws.staging.v_scales;
-            vq_args.staged_width    = columns;
+            vq_args.staged_width    = batch.width;
         }
     }
     const auto commit = [&] {
-        if (staged) {
+        if (wide && vq) {
             detail::kv_cache_vq_window_commit_launch(ws.staging, positions2, Tensor{}, cache, columns, stream);
+        } else if (wide) {
+            detail::kv_window_commit_nvfp4_launch(positions2, Tensor{}, batch.table_rows, cache, stage, columns, stream);
         }
     };
     const int top_blocks = geometry.budget / geometry.ratio;
@@ -1402,7 +1510,7 @@ void attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& layer,
         // 5090, 2026-12-12; the timer counts in ~2 us steps): INT8 20.3-34.8 -> 18.4-28.7 us (-8 to -18 %), FP8 -11 to
         // -21 %, NVFP4 -6 to -17 %, FP8/NVFP4 -6 to -25 %; at one or two columns (one wave) it is not used. In a
         // DFlash2 decode of a ~3.2K-token prompt (Dense8, INT8 KV, nsys) the kernel's time a round fell 191.9 -> 153.9
-        // us. VQ2 was mixed (-6 % at 3-4 columns, level past) and K4V2 one step slower at 4-5 columns, so they keep the
+        // us. K4V2 was one step slower at 4-5 columns, so it keeps the
         // 512-thread launch, as do BF16 and packed BF16 KV, whose stages do not fit two CTAs. At 12 heads a KV head the
         // 256-thread instances spill (INT8, FP8, FP8/NVFP4: 12-17 local loads).
         constexpr bool kTwo256 = Storage == KvCacheStorage::Int8Group64 || Storage == KvCacheStorage::Fp8E4M3Row256 ||
@@ -1459,9 +1567,6 @@ void attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& layer,
     case KvCacheStorage::Fp8KeyNvfp4Value:
         launch_storage.template operator()<KvCacheStorage::Fp8KeyNvfp4Value>();
         break;
-    case KvCacheStorage::Vq2:
-        launch_storage.template operator()<KvCacheStorage::Vq2>();
-        break;
     case KvCacheStorage::Q4KeyVq2Value:
         launch_storage.template operator()<KvCacheStorage::Q4KeyVq2Value>();
         break;
@@ -1504,11 +1609,11 @@ constexpr int kInt8MqaColumns = 64;
 std::size_t qsa_mqa_workspace_bytes(std::int32_t max_columns, KvCacheStorage storage) {
     require(max_columns > 0, "MQA requires positive columns");
     if (storage == KvCacheStorage::Int8Group64) { return kMqaPartialBytes * std::min(max_columns, kInt8MqaColumns); }
-    // Only decode needs partials and only wide VQ prompts need staging.
+    // Only decode needs partials and only a windowed storage's wide prompts need staging.
     std::size_t narrow = 0, wide = 0;
-    (void)carve(nullptr, kMqa, std::min(max_columns, kMqaDecodeColumns), 0, false, narrow);
+    (void)carve(nullptr, kMqa, std::min(max_columns, kMqaDecodeColumns), 0, false, storage, narrow);
     if (staged_call(storage, true, max_columns)) {
-        (void)carve(nullptr, kMqa, max_columns, 0, true, wide);
+        (void)carve(nullptr, kMqa, max_columns, 0, true, storage, wide);
     }
     return std::max(narrow, wide);
 }

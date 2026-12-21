@@ -295,9 +295,10 @@ void rotated_rows(std::mt19937& random) {
     Tensor query(q.data(), DType::BF16, {Q, T});
     tk::qkv_rows(in, Tensor(trig.data(), DType::BF16, {D, T}), query, {k.data(), v.data(), d_plain.data()}, 1e-5F, 5.0990195F, false, nullptr);
     const auto keys = k.read(), values = v.read();
-    for (const KvCodec codec : {KvCodec::Vq2, KvCodec::Q4KeyVq2V}) {
+    {
+        constexpr KvCodec codec     = KvCodec::Q4KeyVq2V;
         constexpr int kHeads        = static_cast<int>(kTargetKvHeads);
-        const std::size_t key_bytes = codec == KvCodec::Vq2 ? 32 : 64, value_bytes = 32;
+        const std::size_t key_bytes = 64, value_bytes = 32;
         Device<std::uint8_t> kc(std::vector<std::uint8_t>(key_bytes * kHeads * kRows, 0x5A)), vc(std::vector<std::uint8_t>(value_bytes * kHeads * kRows, 0x5A));
         Device<std::uint16_t> ks(std::vector<std::uint16_t>(kHeads * kRows, kGuard)), vs(std::vector<std::uint16_t>(kHeads * kRows, kGuard));
         tk::coded_rows(codec, in, query, {reinterpret_cast<std::uint16_t*>(kc.data()), reinterpret_cast<std::uint16_t*>(vc.data()), d_rows.data(), ks.data(), vs.data()},
@@ -310,7 +311,7 @@ void rotated_rows(std::mt19937& random) {
                 const std::size_t from = (static_cast<std::size_t>(t) * kHeads + h) * D, to = static_cast<std::size_t>(rows[static_cast<std::size_t>(t)]) * kHeads + h;
                 float x[D], y[D];
                 for (int i = 0; i < D; ++i) { x[i] = from_bf16(keys[from + static_cast<std::size_t>(i)]); }
-                test::vq::rotated_encode(codec == KvCodec::Vq2, x, &want_k[to * key_bytes], reinterpret_cast<std::uint8_t*>(&want_ks[to]), y);
+                test::vq::rotated_encode(false, x, &want_k[to * key_bytes], reinterpret_cast<std::uint8_t*>(&want_ks[to]), y);
                 for (int i = 0; i < D; ++i) { x[i] = static_cast<float>(from_fp16(values[from + static_cast<std::size_t>(i)])); }
                 test::vq::rotated_encode(true, x, &want_v[to * value_bytes], reinterpret_cast<std::uint8_t*>(&want_vs[to]), y);
             }

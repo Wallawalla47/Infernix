@@ -1099,7 +1099,7 @@ int exercise_turns(const char* artifact, std::size_t host_bytes) {
 // continuation hidden, the drafter's ring) is the cut's, where the head's kernels take the same routes at the
 // pair's width as at its own (heads of ~200 columns here; a resumed 77-column head paired to 84 changed its next
 // turn's tokens in a served A/B). Two turns: a cold one, then one resumed from its tap that pairs its own opener.
-// Each arm runs on a fresh Engine. A KV window (vq2, q4k-vq2) keeps the cut: both arms cut.
+// Each arm runs on a fresh Engine.
 // The pair-window exercises' conversation: a cold turn, a short follow-up, and a long resumed turn with its reply.
 struct PairConversation {
     infernix::ChatMessage system, first_user, reply, second_user, follow_user, follow_reply;
@@ -1140,7 +1140,6 @@ int exercise_pair_window(const char* artifact, infernix::SpeculativeBackend back
                                 &second_user = conv.second_user, &follow_user = conv.follow_user,
                                 &follow_reply = conv.follow_reply;
     const std::string& question = conv.question;
-    const bool kv_window = kv_storage == infernix::KvCacheStorage::Vq2 || kv_storage == infernix::KvCacheStorage::Q4KeyVq2Value;
     struct Arm {
         std::vector<std::uint32_t> bases, follow_bases; // where each text pass of the two turns began
         std::uint32_t first_tokens = 0, follow_tokens = 0, reused = 0, follow_reused = 0, last_reused = 0;
@@ -1205,13 +1204,13 @@ int exercise_pair_window(const char* artifact, infernix::SpeculativeBackend back
         return 1;
     }
     const std::uint32_t opener = cut.bases.back();
-    // The pair arm's passes: the cut's without the one from the opener (with a KV window, the cut's).
+    // The pair arm's passes: the cut's without the one from the opener.
     const auto paired = [&](const std::vector<std::uint32_t>& bases) {
-        return kv_window ? bases : std::vector<std::uint32_t>(bases.begin(), bases.end() - 1);
+        return std::vector<std::uint32_t>(bases.begin(), bases.end() - 1);
     };
     if (pair.bases != paired(cut.bases)) {
         std::cerr << name << ": the pair's first turn ran " << pair.bases.size() << " passes, the cut's "
-                  << cut.bases.size() << (kv_window ? " (a KV window keeps the cut)" : "") << '\n';
+                  << cut.bases.size() << '\n';
         ++failures;
     }
     if (cut.reused != opener || pair.reused != opener) {
@@ -1249,7 +1248,7 @@ int exercise_pair_window(const char* artifact, infernix::SpeculativeBackend back
               << pair.follow_bases.size() << (follow_cut_for_room ? " (cut: no slot)" : " paired") << " (opener at "
               << follow_opener << "); the turn after it resumed at "
               << pair.last_reused << ", tokens " << (pair.last == cut.last ? "equal" : "different") << '\n';
-    if (backend != infernix::SpeculativeBackend::None || kv_window) { return failures; }
+    if (backend != infernix::SpeculativeBackend::None) { return failures; }
 
     // A device failure anywhere in a pair turn's work, its pass among them, gives back the room the pass's tap took
     // (its Device snapshot slot and state image). On an Engine with two Device snapshot slots each swept turn (a new

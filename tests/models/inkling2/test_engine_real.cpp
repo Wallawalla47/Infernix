@@ -38,7 +38,7 @@
 //    8a. The prefill units at long context: a 25,400-token prompt at the default chunk (units cut by the prompt attention's
 //    waves, Program::wave_unit) continues as in chunks of 1,000.
 //    8b. --kv-window-dtype apart from the pools' format: bf16p windows over bf16 pools and bf16 windows over bf16p pools
-//    give bf16's tokens, bf16p and bf16 windows over int8 and vq2 pools each other's (the golden continuation, C = 4,
+//    give bf16's tokens, bf16p and bf16 windows over int8 and k4v2 pools each other's (the golden continuation, C = 4,
 //    a 160-token reply plain and under DSpark, the 10,000-token prompt in chunks of 4,096); int8 windows over bf16
 //    pools run 6's checks (as a format) and the 10,000-token prompt in chunks of 1,000 too.
 // 9. A stalled MoE call (INFERNIX_INKLING2_STALL_ONLY runs it alone): the request fails with the stall, the next one
@@ -859,7 +859,7 @@ int main() {
             for (const infernix::KvCacheStorage storage :
                  {infernix::KvCacheStorage::Int8Group64, infernix::KvCacheStorage::Fp8E4M3Row256,
                   infernix::KvCacheStorage::Nvfp4Group16, infernix::KvCacheStorage::Fp8KeyNvfp4Value,
-                  infernix::KvCacheStorage::Vq2, infernix::KvCacheStorage::Q4KeyVq2Value,
+                  infernix::KvCacheStorage::Q4KeyVq2Value,
                   infernix::KvCacheStorage::Bf16Packed}) {
                 const std::string name = std::string("kv ") + infernix::kv_cache_cli_name(storage);
                 const bool lossless    = storage == infernix::KvCacheStorage::Bf16Packed; // bf16's bits
@@ -975,7 +975,7 @@ int main() {
             // plain and under DSpark (auto, graphs: the same), and the 10,000-token prompt's greedy continuation in
             // chunks of 4,096 (and of 1,000, the same, for int8 windows over bf16 pools; every pool format runs that
             // pair in 8). bf16 and bf16p windows hold the same values, so the two over one
-            // pool give the same tokens: bf16's over bf16 and bf16p pools, each other's over int8 and vq2 pools. int8
+            // pool give the same tokens: bf16's over bf16 and bf16p pools, each other's over int8 and k4v2 pools. int8
             // windows over bf16 pools (other bits) run the variant's checks (6) and a run of their own.
             struct WindowRun {
                 Tokens golden;
@@ -1051,8 +1051,9 @@ int main() {
             same_run("kv int8: bf16p windows = bf16 windows",
                      window_run(KvCacheStorage::Int8Group64, KvCacheStorage::Bf16Packed, false),
                      window_run(KvCacheStorage::Int8Group64, KvCacheStorage::BFloat16, false));
-            same_run("kv vq2: bf16p windows = bf16 windows", window_run(KvCacheStorage::Vq2, KvCacheStorage::Bf16Packed, false),
-                     window_run(KvCacheStorage::Vq2, KvCacheStorage::BFloat16, false));
+            same_run("kv k4v2: bf16p windows = bf16 windows",
+                     window_run(KvCacheStorage::Q4KeyVq2Value, KvCacheStorage::Bf16Packed, false),
+                     window_run(KvCacheStorage::Q4KeyVq2Value, KvCacheStorage::BFloat16, false));
             variant(
                 "kv bf16 with int8 windows", "--kv-window-dtype", true,
                 [](infernix::EngineOptions& o) { o.kv_window_cache = infernix::KvCacheStorage::Int8Group64; }, false);

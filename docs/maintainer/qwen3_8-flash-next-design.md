@@ -70,7 +70,7 @@ offline CausalScoring. It includes:
 
 - the Text model;
 - the MTP layer;
-- QSA with **every Infernix KV profile** (`bf16`, `bf16p`, `int8`, `fp8`, `nvfp4`, `k8v4`, `vq2`, `k4v2`;
+- QSA with **every Infernix KV profile** (`bf16`, `bf16p`, `int8`, `fp8`, `nvfp4`, `k8v4`, `k4v2`;
   §8.10);
 - Vision, which can be selected at startup.
 
@@ -998,7 +998,7 @@ boundaries ([engine architecture](engine-architecture.md)).
 | Cache policy algorithms (LFRU, shadow replay) | Program, behind a policy interface conformance-tested against `tools/expert_cache_replay` | `src/runtime/expert_offload/expert_cache.{h,cpp}` (shared with Qwen3.5, docs/maintainer/qwen3_5-122b-offload-design.md §7) |
 | Router + top-k + residency classification + prediction; narrow-route expert kernels (GPU and CPU); wide-route grouped GEMM; combine; the MTP drafter's masked routing | **Op family** `offloaded_sparse_moe` (closed contract: output = MoE(x) independent of residency; residency, agents and mailboxes are execution resources). The drafter's routing mask is a semantic input, because it changes the result. | `include/infernix/ops/offloaded_sparse_moe.h`, `src/ops/offloaded_sparse_moe/{route,gpu,cpu,wide}/` |
 | HC mixer and HC inject | Op `hyper_connection` | `include/infernix/ops/hyper_connection.h` |
-| QSA prep, index-key pooling, block select, sparse attention over every KV profile | Ops `qsa_prep`, `qsa_select`; extended `softmax_attention` consumer with the existing VQ2/K4V2 window read rule | `include/infernix/ops/qsa.h` |
+| QSA prep, index-key pooling, block select, sparse attention over every KV profile | Ops `qsa_prep`, `qsa_select`; extended `softmax_attention` consumer with the existing K4V2 and NVFP4 window read rule | `include/infernix/ops/qsa.h` |
 | PLE gather, projections, gate and dilated conv (stateful) | Op `ple_ngram_injection` | `include/infernix/ops/ple.h` |
 | N-gram row ids | Model frontend `NgramHash::row_ids`, called by the Program on the host (§12.3); exact integer oracle in `infernix_qwen4_ngram_hash_test` | `src/models/qwen4/frontend/ngram_hash.*` |
 | Canonical routed-expert arithmetic: A4 quantizer, E2M1/E4M3 integer decode, int64 block accumulation, `exp_c` (one header compiled for CPU and GPU) | Op common code | `src/ops/common/canonical_math.h` |
@@ -1389,7 +1389,7 @@ QSA reads its cache in two separate ways:
 Every Infernix profile (`--kv-dtype`) is supported, and the Main Text and MTP layers use the same
 profile. **`int8` at a 262,144-token context is the primary configuration** (§18): it is what users
 of this machine run, and it is optimized first. The other profiles follow in this order: `fp8` and
-`k8v4`, then `bf16`, then `nvfp4`, then `vq2` and `k4v2`.
+`k8v4`, then `bf16`, then `nvfp4`, then `k4v2`.
 
 | Profile | K+V per token and KV head | Per context token (13 layers + index keys) | 32K / 128K / 256K context |
 |---|---:|---:|---|
@@ -1397,26 +1397,25 @@ of this machine run, and it is optimized first. The other profiles follow in thi
 | `bf16p` (`bf16`'s values, packed losslessly; §19.3.48) | 784 B | 21.2 KB | 0.70 / 2.78 / 5.56 GB |
 | **`int8` (INT8-G64), primary** | 528 B | 14.6 KB | 0.48 / 1.91 / 3.82 GB |
 | `fp8` (E4M3FN-row256) | 516 B | 14.2 KB | 0.47 / 1.87 / 3.74 GB |
-| `nvfp4` (NVFP4-G16) | 288 B | 8.3 KB | 0.27 / 1.09 / 2.18 GB |
+| `nvfp4` (NVFP4-G16) | 288 B | 8.3 KB | 0.27 / 1.09 / 2.18 GB, plus a 15 MB exact window per sequence |
 | `k8v4` (FP8 K, NVFP4 V) | 402 B | 11.3 KB | 0.37 / 1.48 / 2.96 GB |
 | `k4v2` (4-bit Lloyd-Max K, VQ2 V) | 196 B | 5.9 KB | 0.19 / 0.78 / 1.55 GB, plus a 15 MB exact window per sequence |
-| `vq2` | 132 B | 4.3 KB | 0.14 / 0.56 / 1.12 GB, plus a 15 MB exact window per sequence |
 
 How each part handles the profiles:
 
 - **Append (K2b)** writes K/V through the existing per-profile append routines, including the
-  VQ2/K4V2 exact-window slots ([paged KV §9.3](paged-kv-cache.md#93-vq2k4v2-exact-recent-key-window)).
+  K4V2 and NVFP4 exact-window slots ([paged KV §9.3](paged-kv-cache.md#93-the-exact-recent-key-window-of-k4v2-and-nvfp4)).
   Stored codes are therefore identical to the dense-attention models'.
 - **Decode attention (K3b).**
   - It walks the selected 4-token blocks through the block table and loads each block with a
     **per-profile tile loader**: BF16/FP16 direct; packed BF16 rows rewritten in shared memory as the
     BF16/FP16 tile (so the arithmetic and bits are `bf16`'s); INT8-G64 and FP8-row codes times their scales;
-    E2M1 times E4M3; K8V4's mixed pair; or VQ2/K4V2 codes in the Hadamard-rotated domain, with q
+    E2M1 times E4M3; K8V4's mixed pair; or K4V2 codes in the Hadamard-rotated domain, with q
     rotated once and the output rotated back.
   - The loaders reuse the dequantization routines of the existing `softmax_attention` consumers.
     Only the gather and the online softmax are new, and they are shared by every profile.
   - Split-K over the selected blocks merges partials in fixed order.
-- **Exact window.** For VQ2/K4V2, a selected key at position j is read from the exact INT8-G64
+- **Exact window.** For K4V2 and NVFP4, a selected key at position j is read from the exact INT8-G64
   window when j < 64 or j ≥ q − 768 and its slot tag matches, and from codes otherwise. That is the
   existing position-only rule, so the representation does not depend on how the context was
   chunked.
@@ -1827,7 +1826,7 @@ This design adopts the same idea in Infernix's paged-KV terms, for every KV prof
   - Missed blocks are fetched zero-copy inside the attention kernel. A block is 4 tokens × 2 KV
     heads in the profile's bytes per layer: 4.2 KB with `int8`, 8 KB with `bf16`, 1 KB with
     `vq2`. The fetch is latency-bound, not bandwidth-bound.
-  - The VQ2/K4V2 exact window is sequence state and stays on the device.
+  - The exact window (K4V2, NVFP4) is sequence state and stays on the device.
 - **Writes** go to both copies at append time.
 - **Enabling.** The tier is configured when `--max-context` exceeds a threshold (64K by default,
   fixed in M8 by measurement), as in the primary configuration. Below it, KV is fully
@@ -2807,7 +2806,7 @@ Every new Op is qualified against a naive FP32/FP64 oracle at the real shapes, u
 | MTP experts (`q4_g64_fp16`, re-quantized from the checkpoint's block-scaled FP8) | FP64 with exactly decoded weights; activations per the declared scheme | Drafter shapes, T = 1-4 |
 | `hyper_connection` | FP64 | BF16 or 8-bit weights decoded exactly; grouped norm per stream; split-K partial order fixed |
 | `qsa_prep`, `qsa_select` | FP64 block scores | Near-tie allowance as in the existing selector contracts; dense equivalence while n ≤ 2051; pooled key completion at block boundaries; identical selection under every KV profile |
-| QSA attention | FP64 attention over each profile's decoded K/V | Every `--kv-dtype`, with that profile's existing decode criterion; VQ2/K4V2 exact-window positions |
+| QSA attention | FP64 attention over each profile's decoded K/V | Every `--kv-dtype`, with that profile's existing decode criterion; K4V2 exact-window positions |
 | `ple_ngram_injection` | FP64 | FP8 rows decoded with the scalar scale; conv state transition; EOS restarts |
 | `ngram_row_ids` | **Exact integer** | Signed 64-bit products, primes 20,000,003-20,000,171, offsets; EOS and sequence start |
 
@@ -3364,7 +3363,7 @@ guide, is `--kv-dtype int8 --max-context 262144` at C=1, with the recipe-B artif
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--kv-dtype bf16\|bf16p\|int8\|fp8\|nvfp4\|k8v4\|vq2\|k4v2` | existing (`bf16`) | **Changes output** (except `bf16p`, which gives `bf16`'s). Every profile is supported (§8.10); `int8` is the primary configuration. |
+| `--kv-dtype bf16\|bf16p\|int8\|fp8\|nvfp4\|k8v4\|k4v2` | existing (`bf16`) | **Changes output** (except `bf16p`, which gives `bf16`'s). Every profile is supported (§8.10); `int8` is the primary configuration. |
 | `--max-context N` | existing | Up to 262,144. Loans keep the unused reservation serving experts (§9.2). |
 | `--expert-frames auto\|N` | `auto` | Frame pool size; `auto` takes all device memory left after the plan of §15.1 |
 | `--mtp-expert-slots auto\|N` | `auto` (128) | MTP expert pool (§9.1); affects acceptance only |
@@ -10130,7 +10129,8 @@ Until now QSA served only `bf16` and `int8`. Its kernels now take the other five
 - `fp8` (E4M3-row256, K rotated);
 - `nvfp4` (NVFP4-G16, K and V rotated);
 - `k8v4` (FP8 K, NVFP4 V, both rotated);
-- `vq2` and `k4v2` (vector-quantized, both rotated, with the exact recent-key window; below).
+- `vq2` (removed 2026-12-21, [paged KV](paged-kv-cache.md)) and `k4v2` (vector-quantized, both rotated, with the exact
+  recent-key window; below).
 
 The paged planes were already generic (`paged_kv_storage_layout`), and so was the append, except for
 the window.
@@ -10208,7 +10208,7 @@ For comparison, int8 ran 4,773 tok/s (old kernel: 4,914).
   MTP rates differ with each profile's draft acceptance, single run each.
 
 **vq2 and k4v2.** These use the exact INT8-G64 recent-key window
-([paged KV §9.3](paged-kv-cache.md#93-vq2k4v2-exact-recent-key-window)). A selected key j of
+([paged KV §9.3](paged-kv-cache.md#93-the-exact-recent-key-window-of-k4v2-and-nvfp4)). A selected key j of
 query p is read exactly when `vq_exact_key(j, p)` holds (j < 64 or j ≥ p − 768) and its row
 matches the stored codes; otherwise its codes are read. As built, mirroring Qwen3.5:
 - **Program.** One window plane set per KV layer (Main Text and MTP), each plane `[leading, 1,088
@@ -10358,7 +10358,7 @@ faster, INT8 mixed, NVFP4 and K8V4 slower, so those keep the combined gather; en
 - **Bits.** The tiles, their order per warp, every arithmetic step and the warp merge are the
   combined kernel's. `test_qsa` compares the two variants bit for bit on every prompt case (with page
   spaces) and on a 4,096-column chunk at 4K and at 32K for `bf16`, `int8`, `fp8`, `nvfp4` and `k8v4`.
-  `vq2` and `k4v2` keep the combined gather (their tiles expand keys and values together).
+  `k4v2` keeps the combined gather (its tiles expand keys and values together).
 - **Decide with** the op bench (`--prompt-v2 0,1,1,0`) at 4,096 columns over 4K-128K, then
   pp4096 / pp32768 ABBA; adopt (and remove the switch) on a consistent gain.
 
@@ -11346,7 +11346,7 @@ bit-identical greedy output, plain decode 397.4 → 398.6 tok/s (every four-bloc
   end in the same last call, at chunks 1,024 / 3,072 / 6,144 (and 2,048 / 12,288 on IQ3_S), read
   out 256 next-token log-probabilities and the top token bit-identical in all 296 comparisons: IQ3_S,
   Dense8, recipe A, recipe C, FP4-Local and the FP8 import with INT8 KV, and IQ3_S with BF16, FP8,
-  NVFP4, K8V4, VQ2 and K4V2 KV. The layer walk grouped those calls differently and changed nothing.
+  NVFP4, K8V4 and K4V2 KV. The layer walk grouped those calls differently and changed nothing.
   So the reproducible route could merge whole calls of its grid into wider ones as the cache lends
   them, keeping each request's last call (not built).
 - The cache can shrink after startup (elastic KV growth, the VRAM monitor, a vision loan) until it no
@@ -12123,7 +12123,7 @@ encoding rounds x to 21 bits). `infernix_offloaded_moe_ggml_test` checks the exp
 the exact one (every column within 2⁻⁶ normwise; 99.77-99.86 % of outputs equal, the worst column
 3.5e-3) and a binary64 chain on 48 sampled (token, slot) pairs, at 14,373 columns over passes,
 resident and staged experts. The model-level gates (model-quality.md 6.7, `ggml-bf16-prefill`): the
-prefill gate passes on INT8, FP8, NVFP4, K8V4, VQ2 and K4V2 KV (KL excess bounds 3.7e-4 to 7.8e-4 of
+prefill gate passes on INT8, FP8, NVFP4, K8V4 and K4V2 KV (KL excess bounds 3.7e-4 to 7.8e-4 of
 1.5e-3) and fails on BF16 KV, where the IQ3_S exact route is the reference (floor 0) and any change
 of its arithmetic moves it by about KL 5.6e-3 (this path alone 5.5e-3, `gdn-f16-accumulate` alone
 5.9e-3, both 5.6-5.7e-3; INT8 KV's own floor is 5.3e-3), probably through near-tied expert routing;
@@ -14513,7 +14513,7 @@ severity, and each points to the section that now resolves it.
 | # | Requirement | What changed |
 |---|---|---|
 | R1 | NVIDIA's quantized tensors stay bit-exact, and activations use NVIDIA's formats | The previous recipe moved BF16 dense tensors to NVFP4 and FP8 and requantized the MTP experts to NVFP4; it is withdrawn. Recipe A imports everything exactly (§6.1), with two new formats, `nvfp4_mul` and `fp8_e4m3fn_block128_f32`. Routed experts now compute NVIDIA's W4A4 with each expert's own activation scale, exactly (§16.2), replacing the A16 arithmetic. The A8 CPU route and the reduced-precision miss copies (old H10) are removed. MTP experts keep FP8 in their own pool (§9.1). |
-| R2 | QSA supports every Infernix KV profile | §8.10: per-profile tile loaders, profile-independent BF16 index keys, the VQ2/K4V2 window rule, and the host tier for every profile (§9.6) |
+| R2 | QSA supports every Infernix KV profile | §8.10: per-profile tile loaders, profile-independent BF16 index keys, the K4V2 window rule, and the host tier for every profile (§9.6) |
 | R3 | BF16 tensors may move to 8 bits only where that helps significantly; 8-bit-or-lower tensors stay as NVIDIA stores them | Recipe B (§6.1): W8A16 for the large BF16 matrices, FP8-row then Q8 per class, under a quality gate fixed before measurement (§16.3). It is projected at 1.35-1.6× recipe A for plain decode. |
 | R4 | Optimize first for a 262K context with INT8 KV, then the other profiles | The primary configuration (§18) anchors the targets (§1.3), the memory plan (§15.1), the replay and projections (§4.2) and the QSA development order (§8.10) |
 

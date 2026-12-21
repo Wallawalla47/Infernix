@@ -116,7 +116,6 @@ LosslessKvPlane plane_of(KvCacheStorage storage, bool key) {
     case KvCacheStorage::Nvfp4Group16: return {LosslessKvCodec::Nvfp4G16, true};
     case KvCacheStorage::Fp8KeyNvfp4Value:
         return key ? LosslessKvPlane{LosslessKvCodec::Fp8Row, true} : LosslessKvPlane{LosslessKvCodec::Nvfp4G16, true};
-    case KvCacheStorage::Vq2: return {LosslessKvCodec::Vq2, true};
     case KvCacheStorage::Q4KeyVq2Value:
         return key ? LosslessKvPlane{LosslessKvCodec::Q4Lloyd, true} : LosslessKvPlane{LosslessKvCodec::Vq2, true};
     case KvCacheStorage::BFloat16:

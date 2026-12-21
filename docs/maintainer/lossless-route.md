@@ -610,15 +610,17 @@ quantized separately; the down projection quantizes its input h with its own sca
 BF16 K and V, and attention reads the stored codes exactly: each row's decoded values (code times scale,
 exact) are taken back from the codec's rotated basis exactly (`k = R^T y`, `R = H_256 / 16`), and the
 scores, the softmax and the value sums are the lossless route's (`bf16` stores V as FP16, as the format
-defines). The VQ formats keep their exact-window rule (a query reads a key's exact INT8 row inside the
-window and its VQ value outside it, by position alone). Flash-Next's QSA selection reads its BF16 pooled
+defines). `k4v2` and `nvfp4` keep their exact-window rule (a query reads a key's exact INT8 row inside the
+window and its stored codes outside it, by position alone). **`nvfp4`'s window, the owner's
+call of 2026-12-21:** `nvfp4` has the window since then, which changed the outputs of that KV format on this route and
+the reproducible one; the other formats, `bf16` (the route's default) included, keep their bits. Flash-Next's QSA selection reads its BF16 pooled
 keys, which no KV format changes.
 
 **Scope.** Every artifact and KV format of the reproducible route, in CausalScoring and in the forced
 certification tool's references (`infernix-certify reference --design`, one scoring pass per window);
 generation is not a use of the route. `bf16` KV rounds V to FP16 (`lossless_round_fp16`); every
 other format stores the window's K and V through the production `kv_cache_append` (`lossless_kv_encode`: an
-identity block table, so the planes hold production's bytes; the VQ formats' window rows for every key by the
+identity block table, so the planes hold production's bytes; `k4v2`'s and `nvfp4`'s window rows for every key by the
 append's own window-copy steps) and `lossless_codec_attention` reads them: a pack kernel decodes each row
 exactly (codes times scales; for a rotated plane the exact H_256 / 16 in 128-bit integers) onto
 `lossless_attention`'s grid integers (int32, one exponent per row), and the attention's scores, exponentials,

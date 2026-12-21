@@ -307,7 +307,7 @@ inline void check_tree_options(const ProgramOptions& o) {
         throw std::invalid_argument("Inkling 2: a tree's paths take shadow lanes: --max-concurrency + paths - 1 must be "
                                     "at most 8");
     }
-    if (o.kv_codec == KvCodec::Bf16Packed || o.kv_codec == KvCodec::Vq2 || o.kv_codec == KvCodec::Q4KeyVq2V ||
+    if (o.kv_codec == KvCodec::Bf16Packed || o.kv_codec == KvCodec::Q4KeyVq2V ||
         o.window_codec == KvCodec::Bf16Packed) {
         throw std::invalid_argument("Inkling 2: trees need a KV storage without packed rows or vector codes (bf16, "
                                     "int8, fp8, nvfp4 or k8v4; windows bf16 or int8)");

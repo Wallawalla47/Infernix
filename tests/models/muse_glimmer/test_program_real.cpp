@@ -368,7 +368,7 @@ int main(int argc, char** argv) {
             drafted.force_trees(0);
             if (trees == 0 || sides == 0) { throw std::runtime_error("no tree was verified, or no side path won"); }
             // Trees of copies alone, over each kind of row a settled path moves.
-            for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Vq2, KvCacheStorage::Bf16Packed}) {
+            for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Q4KeyVq2Value, KvCacheStorage::Bf16Packed}) {
                 Request outputs[2];
                 for (const bool tree : {false, true}) {
                     ProgramSpec spec{.lanes = 2, .context = kContext, .chunk = 640, .copies = tree ? kMaxCopies : 0U, .kv = kv};

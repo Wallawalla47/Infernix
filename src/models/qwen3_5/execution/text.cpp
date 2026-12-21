@@ -1167,7 +1167,7 @@ void TextContext::attn_mix(const BlockParameters& w, Tensor& x, int fidx, Phase 
         const Tensor positions = cache_positions.view({T});
         // The batched append finds a KV window's row through its slots (one row here, the lane's destination):
         // the one-slot view a single sequence's attention takes names none, and every generation prompt's last
-        // layer failed on vq2 and k4v2 from f092da2b (2026-11-12) to 2026-11-17.
+        // layer failed on k4v2 from f092da2b (2026-11-12) to 2026-11-17.
         PagedKVBatchLayerView append_view = text_kv_layer(static_cast<std::uint32_t>(fidx));
         if (append_view.window.present() && active_sequence_batch_ == 0) {
             Tensor slot = work_.alloc(DType::I32, {1});
@@ -1972,9 +1972,9 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
                              ? static_cast<int>(pair_abs - base64)
                              : 0;
     if (pair_abs >= 0 && (pair_rel == 0 || prefill_pair_slot_ < 0 || has_split || T > chunk ||
-                          multimodal != nullptr || execution_schedule_.lossless || state_images_.has_kv_window())) {
-        throw std::logic_error("a pair window needs one text window holding its tap, a tap slot, no split, no "
-                               "lossless route and no KV window");
+                          multimodal != nullptr || execution_schedule_.lossless)) {
+        throw std::logic_error("a pair window needs one text window holding its tap, a tap slot, no split and no "
+                               "lossless route");
     }
     const bool prepare_mtp_prompt = mtp_enabled() && io_.mtp.has_value();
     if (prepare_mtp_prompt &&
@@ -2315,13 +2315,20 @@ TextContext::prefill_impl(std::span<const int> ids, const TextPrefill* text_pref
             }
         }
 
+        if constexpr (!requires { tap.consume_prefill_columns(0, len); }) {
+            // The exact KV window as the whole pass leaves it: its last kKVWindowRingTokens positions hold every row a
+            // resume at the tap, a few tokens back, can read. With a drafter the copy below takes it.
+            if (pair_rel > 0 && !probe_cut && state_images_.has_kv_window()) {
+                state_images_.copy_fork_local(linear_state_destination_slot_, prefill_pair_slot_, s);
+            }
+        }
         if constexpr (requires { tap.consume_prefill_columns(0, len); }) {
             work_.reset();
             if (probe_cut) {
                 // The cut request appends nothing: its drafter context restarts with it.
             } else if (pair_rel > 0) {
                 // The drafter's local ring as the columns before the tap leave it goes to the tap's image before
-                // the rest overwrite its oldest positions.
+                // the rest overwrite its oldest positions, and with it the KV window.
                 tap.consume_prefill_columns(0, pair_rel);
                 state_images_.copy_fork_local(linear_state_destination_slot_, prefill_pair_slot_, s);
                 tap.consume_prefill_columns(pair_rel, len - pair_rel);

@@ -20,6 +20,10 @@
 
 namespace infernix {
 
+// The address the device reaches Host memory at `host` by, the operand a batch names it with; null for memory the
+// driver does not map.
+[[nodiscard]] std::byte* host_device_address(const std::byte* host) noexcept;
+
 class CopyBatch {
 public:
     // Distinct: the caller guarantees that no two copies of the batch write the same bytes (the paged KV pool's

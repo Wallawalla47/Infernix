@@ -16,6 +16,7 @@
 //   such a copy is pending orders the compute stream, where its next writer runs, after the copy (order_page_reuse).
 
 #include "core/host_kv_arena.h"
+#include "core/kv_window_image.h"
 #include "core/paged_kv_cache.h"
 #include "core/startup.h"
 #include "infernix/types.h"
@@ -74,9 +75,13 @@ struct LaneImagePart {
 };
 struct LaneImages {
     std::vector<LaneImagePart> parts;
+    // Exact recent-key windows of a row a lane. In the image each follows the parts as its lane's rows a resume at the
+    // snapshot's frontier can read (core/kv_window_image.h).
+    std::vector<PagedKVWindowView> windows;
     [[nodiscard]] std::size_t image_bytes() const noexcept {
         std::size_t out = 0;
         for (const LaneImagePart& p : parts) { out += p.bytes; }
+        for (const PagedKVWindowView& w : windows) { out += kv_window_image_bytes(w.tags.ne[2]); }
         return out;
     }
 };

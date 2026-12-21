@@ -49,14 +49,14 @@ int main() {
                                             {16, ActivationClass::A4, KvCacheStorage::Int8Group64}, options),
                       "decode-split64 must not apply to 16 heads");
     for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Fp8E4M3Row256, KvCacheStorage::Nvfp4Group16,
-                          KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2, KvCacheStorage::Q4KeyVq2Value}) {
+                          KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Q4KeyVq2Value}) {
         failures += check(!q::fast_path_applies(FastPath::DecodeSplit64, {24, ActivationClass::A4, kv, GateUpFormat::Nvfp4}, options),
                           "decode-split64 must apply to INT8 KV only");
     }
 
     // prompt-pv8: the KV formats whose prompt kernel has an 8-bit P*V form.
     for (const auto kv : {KvCacheStorage::Int8Group64, KvCacheStorage::Nvfp4Group16,
-                          KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2, KvCacheStorage::Q4KeyVq2Value}) {
+                          KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Q4KeyVq2Value}) {
         failures += check(q::fast_path_applies(FastPath::PromptPv8, {24, ActivationClass::A4, kv, GateUpFormat::Nvfp4}, options),
                           "prompt-pv8 must apply where an 8-bit P*V form exists");
     }
@@ -136,8 +136,7 @@ int main() {
     // registered anyway).
     for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
                           KvCacheStorage::Fp8E4M3Row256, KvCacheStorage::Nvfp4Group16,
-                          KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Q4KeyVq2Value,
-                          KvCacheStorage::Vq2}) {
+                          KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Q4KeyVq2Value}) {
         for (const FastPath path :
              {FastPath::BatchedDecode, FastPath::BatchedA4ResidualDecode,
               FastPath::BatchedA8ResidualDecode, FastPath::BatchSplitAttention,
@@ -160,8 +159,7 @@ int main() {
     // (2026-10-22); batched-decode and batch-split-attention, mixed or slower in their timing, are not listed.
     for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
                           KvCacheStorage::Fp8E4M3Row256, KvCacheStorage::Nvfp4Group16,
-                          KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Q4KeyVq2Value,
-                          KvCacheStorage::Vq2}) {
+                          KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Q4KeyVq2Value}) {
         for (const q::FastPathConfiguration config :
              {q::FastPathConfiguration{24, ActivationClass::A16, kv, GateUpFormat::GroupwiseQ4}, q::FastPathConfiguration{16, ActivationClass::A16, kv}}) {
             for (const FastPath path : {FastPath::AdaptiveSpeculation, FastPath::FreeCacheResume, FastPath::Preemption}) {
@@ -196,7 +194,7 @@ int main() {
     failures += check(!q::fast_path_qualified(FastPath::DecodeSplit64, {16, ActivationClass::A16, KvCacheStorage::Int8Group64}),
                       "decode-split64 is not qualified on 16 heads");
     for (const auto kv : {KvCacheStorage::Int8Group64, KvCacheStorage::Nvfp4Group16,
-                          KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2, KvCacheStorage::Q4KeyVq2Value}) {
+                          KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Q4KeyVq2Value}) {
         failures += check(q::fast_path_qualified(FastPath::PromptPv8, {24, ActivationClass::A4, kv, GateUpFormat::Nvfp4}),
                           "prompt-pv8 is qualified for 24 heads and 4-bit activations on these KV formats");
         failures += check(q::fast_path_qualified(FastPath::PromptPv8, {24, ActivationClass::A16, kv, GateUpFormat::Nvfp4}) &&
@@ -210,7 +208,7 @@ int main() {
                       "idle-wide-prefill applies on every artifact");
     for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
                                     KvCacheStorage::Fp8E4M3Row256, KvCacheStorage::Nvfp4Group16,
-                                    KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                                    KvCacheStorage::Fp8KeyNvfp4Value,
                                     KvCacheStorage::Q4KeyVq2Value}) {
         failures += check(q::fast_path_qualified(FastPath::IdleWidePrefill, {24, ActivationClass::A4, kv, GateUpFormat::Nvfp4}),
                           "idle-wide-prefill is qualified where it passed its gate");
@@ -230,7 +228,7 @@ int main() {
     // The NVFP4 27B under --a8-activations (24 heads, 8-bit activations at every width), where measured faster.
     for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
                                     KvCacheStorage::Fp8E4M3Row256, KvCacheStorage::Nvfp4Group16,
-                                    KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                                    KvCacheStorage::Fp8KeyNvfp4Value,
                                     KvCacheStorage::Q4KeyVq2Value}) {
         const q::FastPathConfiguration a8_27b{24, ActivationClass::A8, kv, GateUpFormat::Nvfp4};
         for (const FastPath path : {FastPath::IdleWidePrefill, FastPath::GdnF16Accumulate, FastPath::Fp16GdnState,
@@ -255,7 +253,7 @@ int main() {
     {
         for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
                                         KvCacheStorage::Fp8E4M3Row256, KvCacheStorage::Nvfp4Group16,
-                                        KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                                        KvCacheStorage::Fp8KeyNvfp4Value,
                                         KvCacheStorage::Q4KeyVq2Value}) {
             const q::FastPathConfiguration a16_27b{24, ActivationClass::A16, kv, GateUpFormat::Nvfp4};
             for (const FastPath path : {FastPath::BatchedDecode, FastPath::Fp16GdnState, FastPath::IdleWidePrefill,
@@ -287,7 +285,7 @@ int main() {
     // format (measured faster, 2026-10-28); three terms stay a candidate.
     for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64,
                                     KvCacheStorage::Fp8E4M3Row256, KvCacheStorage::Nvfp4Group16,
-                                    KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                                    KvCacheStorage::Fp8KeyNvfp4Value,
                                     KvCacheStorage::Q4KeyVq2Value}) {
         const q::FastPathConfiguration offloaded{32, ActivationClass::A8, kv, GateUpFormat::NoDenseMlp, true};
         for (const FastPath path : {FastPath::ExpertA4Residual, FastPath::ExpertA4Residual3}) {
@@ -305,7 +303,7 @@ int main() {
                           "free-cache-resume and preemption are registered on the 122B, gdn-f16-accumulate is not");
     }
     for (const KvCacheStorage kv : {KvCacheStorage::Int8Group64, KvCacheStorage::Nvfp4Group16,
-                                    KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2, KvCacheStorage::Q4KeyVq2Value}) {
+                                    KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Q4KeyVq2Value}) {
         failures += check(q::fast_path_qualified(FastPath::PromptPv8, {32, ActivationClass::A8, kv, GateUpFormat::NoDenseMlp, true}),
                           "prompt-pv8 is registered on the 122B on every format its kernel serves (measured faster)");
     }
@@ -326,7 +324,7 @@ int main() {
     // Where adaptive-mtp does not run, auto drafts the configuration's fastest fixed length.
     using infernix::SpeculativeBackend;
     failures += check(q::auto_fixed_draft_tokens(int8_24, SpeculativeBackend::Mtp) == 5 &&
-                          q::auto_fixed_draft_tokens({24, ActivationClass::A4, KvCacheStorage::Vq2, GateUpFormat::Nvfp4},
+                          q::auto_fixed_draft_tokens({24, ActivationClass::A4, KvCacheStorage::Q4KeyVq2Value, GateUpFormat::Nvfp4},
                                                      SpeculativeBackend::Mtp) == 5,
                       "auto drafts five on the NVFP4 27B");
     failures += check(q::auto_fixed_draft_tokens({24, ActivationClass::A16, KvCacheStorage::Int8Group64, GateUpFormat::GroupwiseQ4},
@@ -413,7 +411,7 @@ int main() {
     // The groupwise 27B takes prompt-pv8 by composition (model-quality.md 6.1): the NVFP4 27B's
     // kernels, shapes and clear gain, on the same KV formats.
     for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
                           KvCacheStorage::Q4KeyVq2Value}) {
         failures += check(q::fast_path_qualified(FastPath::PromptPv8, {24, ActivationClass::A16, kv, GateUpFormat::GroupwiseQ4}) ==
                               q::fast_path_qualified(FastPath::PromptPv8, {24, ActivationClass::A4, kv, GateUpFormat::Nvfp4}),
@@ -425,7 +423,7 @@ int main() {
     // timed on and no gdn-f16-accumulate (its gain was within spread). adaptive-mtp: the NVFP4 27B and
     // the 35B on every format.
     for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
                           KvCacheStorage::Q4KeyVq2Value}) {
         failures += check(q::fast_path_qualified(FastPath::IdleWidePrefill, {24, ActivationClass::A16, kv, GateUpFormat::GroupwiseQ4}) &&
                               q::fast_path_qualified(FastPath::GdnF16Accumulate, {24, ActivationClass::A16, kv, GateUpFormat::GroupwiseQ4}) &&
@@ -595,14 +593,14 @@ int main() {
     failures += check(q::fast_path_qualified(FastPath::Fp16GdnState, groupwise),
                       "fp16-gdn-state is qualified on the groupwise 27B with INT8 KV");
     for (const KvCacheStorage kv : {KvCacheStorage::Fp8E4M3Row256, KvCacheStorage::Nvfp4Group16,
-                                    KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                                    KvCacheStorage::Fp8KeyNvfp4Value,
                                     KvCacheStorage::Q4KeyVq2Value}) {
         failures += check(q::fast_path_qualified(FastPath::Q5KSplitMma, {24, ActivationClass::A16, kv, GateUpFormat::GroupwiseQ4}) &&
                               q::fast_path_qualified(FastPath::Fp16GdnState, {24, ActivationClass::A16, kv, GateUpFormat::GroupwiseQ4}) &&
                               q::fast_path_qualified(FastPath::Fp16GdnState, {24, ActivationClass::A4, kv, GateUpFormat::Nvfp4}),
                           "q5-ksplit-mma and fp16-gdn-state are qualified on the KV formats below INT8's precision");
     }
-    failures += check(!q::fast_path_qualified(FastPath::Fp16GdnState, {16, ActivationClass::A16, KvCacheStorage::Vq2}),
+    failures += check(!q::fast_path_qualified(FastPath::Fp16GdnState, {16, ActivationClass::A16, KvCacheStorage::Q4KeyVq2Value}),
                       "fp16-gdn-state stays off the 35B-A3B");
     failures += check(!q::couples_requests(FastPath::Q5KSplitMma),
                       "q5-ksplit-mma must not couple requests");
@@ -858,7 +856,7 @@ int main() {
             // Qualified on every KV format of the 35B-A3B class (the owner's decision of 2026-12-17: the projections do not read the
             // KV cache, and their activations are 16-bit); not on a model of another geometry, and they couple nothing.
             for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                                            KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                                            KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
                                             KvCacheStorage::Q4KeyVq2Value}) {
                 FastPathConfiguration with_kv = moe_35b_q8;
                 with_kv.kv                    = kv;

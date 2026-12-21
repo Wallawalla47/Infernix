@@ -155,7 +155,7 @@ dispatch remain in C++; CMake only selects translation units.
 `infernix_cuda_archive` in `cmake/InfernixTargets.cmake`), since 2026-12-11. Each translation unit's kernels are a
 complete image of their own: no device link runs, and the objects carry no relocatable copy of their code. A
 `__device__` or `__constant__` variable or a non-inline `__device__` function is visible only in its own unit; a
-table several units read is defined `static` in its header (the VQ2 codebook, `vq2_codec.cuh`), and one a host
+table several units read is defined `static` in its header (K4V2's value codebook, `vq2_codec.cuh`), and one a host
 setter writes is set by a setter in each unit that reads it (the lossless noise seed, `noise.cuh`).
 
 Do not bring RDC back:
@@ -194,7 +194,7 @@ or justify combining shape translation units or enabling unity builds.
 A clean build is bounded by its slowest translation units, so a unit that instantiates a large finite
 set may be split into units that instantiate disjoint parts of it, each part in exactly one unit:
 the causal-attention families' grouped routes compile a head geometry per unit
-(`grouped_<geometry>.cu`), VQ2's prompt route a key codec and head geometry per unit, and FP8 A8
+(`grouped_<geometry>.cu`), K4V2's prompt route a head geometry per unit, and FP8 A8
 LinearAdd a K and row-word type per unit. The offloaded MoE layer's pass kernels compile in three units
 (`offloaded_sparse_moe/cuda/passes.h`): `moe_layer.cu` keeps routing, dispatch, staging, the CPU and fetch
 channels, the lossless passes and the combine, `nvfp4_pass.cu` the NVFP4 narrow kernels and `tile_pass.cu` the

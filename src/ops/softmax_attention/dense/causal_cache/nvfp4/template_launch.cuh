@@ -47,7 +47,7 @@ void launch_nvfp4_kv_grouped_mma(const CausalAttentionOperands& p, Nvfp4KvCacheV
             p.q, input, p.positions, cache.keys, cache.values, cache.key_scales, cache.value_scales,
             cache.tables, cache.valid_columns, cache.table_rows, cache.table_stride, p.width,
             p.visible_capacity, partition, p.scale, partial.acc, partial.maximum, partial.sum,
-            cache.tree_masks));
+            cache.tree_masks, cache.window));
     };
     if constexpr (TreeCapable) {
         if (cache.tree_masks) {

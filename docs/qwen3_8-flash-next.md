@@ -323,7 +323,7 @@ NVIDIA's quantization-aware distillation of the model, bit-exactly
   after every other object; every other tensor is unchanged. Only the screened heads read them: the
   MTP drafter's draft head with `--lm-head-draft` (decode +1.6 % at MTP 3), and the `screened-lm-head`
   fast path for greedy rounds, on by default for this artifact (16- and 4-bit expert activations) with INT8 KV
-  and every format below it (FP8, NVFP4, K8V4, VQ2, K4V2; decode +7.5 % plain, +3.7 % at MTP 3 on INT8; with
+  and every format below it (FP8, NVFP4, K8V4, K4V2; decode +7.5 % plain, +3.7 % at MTP 3 on INT8; with
   `--expert-a4-activations` +6.6 % plain; not yet quality-gated) and otherwise `--fast-path screened-lm-head`
   ([design §19.3.30](maintainer/qwen3_8-flash-next-design.md#19330-screened-heads-a-2-bit-screen-of-the-draft-and-lm-heads-2026-10-23-measured-2026-10-25)).
   NVIDIA's NVFP4 Dense8, converted without the screens, gets the LM head's screen fitted at load from its 8-bit head
@@ -468,12 +468,12 @@ infernix-serve <artifact>.infernix --ngram-volume <volume>.ngram --kv-dtype int8
 ```
 
 - `--kv-dtype` accepts every Infernix KV format: `int8` (recommended), `bf16`, `bf16p`, `fp8`, `nvfp4`,
-  `k8v4`, `vq2` and `k4v2`.
+  `k8v4` and `k4v2`.
   - `bf16p` holds `bf16`'s values exactly in 23 % less KV memory, with `bf16`'s output; a request
     whose KV holds a row it cannot pack fails with an error (the Engine keeps serving).
   - `fp8`, `nvfp4` and `k8v4` measured within noise of `int8` in teacher-forced quality. `nvfp4`
     holds a context in 55 % of `int8`'s KV memory, which leaves more VRAM to the expert cache.
-  - `vq2` and `k4v2` keep each sequence's recent and first tokens exact and quantize older ones
+  - `nvfp4` and `k4v2` keep each sequence's recent and first tokens in INT8; `k4v2` quantizes the older ones
     harder (design §19.3.15).
 - **Context.** The model's native context is 262,144 tokens. Long contexts work the same way, but
   their KV cache takes VRAM from the expert cache.
@@ -482,8 +482,7 @@ infernix-serve <artifact>.infernix --ngram-volume <volume>.ngram --kv-dtype int8
     - prefill ran at 8.2K tok/s (30 s);
     - decode ran at 73.7 tok/s plain and 87.9 tok/s with MTP, against ~102 and ~132 at 8K;
     - the KV took 3.2 GB, which cut the expert cache from 9,541 to 8,469 frames.
-  - At that length `nvfp4` KV decoded 74.2 tok/s and `vq2` 76.9, because their smaller KV leaves
-    more frames.
+  - At that length `nvfp4` KV decoded 74.2 tok/s, because its smaller KV leaves more frames.
 - **Beyond 262,144 tokens: `--rope-yarn-factor F`** (1-4). It enables YaRN on every rotation of
   the model and raises the context ceiling to 262,144 × F (1,048,576 at 4). It does not raise
   `--max-context` itself: set both. Without a factor, a `--max-context` above 262,144 is refused.

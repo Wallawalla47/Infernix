@@ -166,6 +166,11 @@ struct ForwardVerify {
     GdnReplayRecords gdn; // narrowed to the call's width; physical record row b = sequence b
     Tensor ple_inputs;    // BF16 [S*H, W, B]: the PLE convolution inputs
     Tensor qsa_keys;      // BF16 [Di, W, B, attention layers]: the raw index keys
+    // A call whose sequences are paths over one lane, on a KV storage with an exact window: where the paths' own exact
+    // rows go (ops::QsaKVLayer::held), attention layer l's block at held_rows + l * held_stride
+    // (core/kv_window_rows.h). Null: the call writes its sequences' windows.
+    std::byte* held_rows    = nullptr;
+    std::size_t held_stride = 0;
 };
 
 // Visual embeddings of a call's image columns (design §19.3.2): they replace those columns' token
@@ -828,6 +833,7 @@ private:
         // [index_query_column, index_query_column + n).
         Tensor index_query_out;
         std::int32_t index_query_column = 0;
+        PagedKVWindowView held; // ops::QsaKVLayer::held
     };
     // moe_impl: `route_columns` >= 0: a layer walk's grouped call, whose route log keeps its last that many
     // columns. With inject and residual, the output is injected into the residual streams (and not

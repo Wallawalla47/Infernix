@@ -26,7 +26,7 @@ namespace infernix::ops::detail {
 // with FP32 accumulation over V widened in registers. V stays in the rotated basis; the natural
 // merge applies the inverse rotation. The append runs as a separate launch before this kernel.
 //
-// A row's keys split by how its columns read them (vq_exact_key), and each split CTA has one role:
+// A row's keys split by how its columns read them (kv_window_exact_key), and each split CTA has one role:
 //   * Window CTAs (the lowest splits, as many as the row's code tiles leave, at least the plan's
 //     window_splits and at most one per window tile) take the sink and recent tiles. Each tile's
 //     INT8 window slots, tags and paged codes land in one buffer; a slot whose tag does not match
@@ -38,11 +38,11 @@ namespace infernix::ops::detail {
 // one the neutral state) so the merge reads every split of the grid. QK spreads the
 // tile's 8-key column blocks, times the row tiles, over up to all the warps, which exchange row
 // maxima through shared memory; PV splits the dimensions over all the warps.
-template <KVCacheVqKeyCodec KeyCodec, int KeyRows>
 struct VqKvGroupedShape {
-    static_assert(KeyRows == 32 || KeyRows == 64);
-    static constexpr int kKeyRows  = KeyRows;
-    static constexpr int kKeyBytes = kVqKeyCodeBytes<KeyCodec>;
+    // 32 keys a tile: a 64-key tile of these 130-byte K rows does not fit the sixteen-warp CTA, and
+    // would cost an eight-warp CTA its second residency per SM.
+    static constexpr int kKeyRows  = 32;
+    static constexpr int kKeyBytes = kVqKeyCodeBytes;
     // One INT8 tile: K rows, V rows, then K and V G64 scales (as the INT8 kernels).
     static constexpr int kTileBytes = 2 * kKeyRows * 256 + 2 * kKeyRows * kKVCacheInt8Groups * 2;
     // A code stage: K code rows, V code rows, then K and V row scales.
@@ -54,11 +54,8 @@ struct VqKvGroupedShape {
     static constexpr int kTagOffset      = kStagesOffset + kStageBytes;
     static constexpr int kKeptOffset     = kTagOffset + 2 * kKeyRows * 4;
     static constexpr int kCodebookOffset = kStagesOffset + 2 * kStageBytes;
-    // VQ2 keys also stage the sign-mask table (K4V2's 8-column CTA has no room left for two per SM;
-    // its keys need no table).
-    static constexpr bool kSignTable = KeyCodec == KVCacheVqKeyCodec::Vq2;
-    static constexpr int kSignOffset = kCodebookOffset + kKVCacheVq2Patterns * 8;
-    static constexpr int kArenaBytes = kSignOffset + (kSignTable ? 128 * 8 : 0);
+    // No sign-mask table: the 8-column CTA has no room left for it at two per SM.
+    static constexpr int kArenaBytes = kCodebookOffset + kKVCacheVq2Patterns * 8;
     static_assert(kStageBytes % 16 == 0 && kTileBytes % 16 == 0);
     static_assert(kKeptOffset + 2 * kKeyRows <= kCodebookOffset);
     // Q's scales pass through the second stage after the tags and kept flags, which a window CTA's
@@ -71,17 +68,12 @@ struct VqKvGroupedShape {
 inline constexpr std::uint32_t kVqGroupedSmemLimit = 101376;
 
 // Shared memory one grouped CTA of TokenTile columns needs: the arena plus the static query,
-// probability, scale and exchange arrays. The launcher picks the key tile with it, since a 64-key
-// tile does not fit every geometry:
-//   * H24/KV4, 16 columns, k4v2: 62976 B of arena and 40320 B of static arrays (103296 B) exceed
-//     the limit, while vq2's 64-byte K rows need 96128 B;
-//   * H16/KV2 has twice the rows per column tile, so only 32-key tiles fit there.
-template <KVCacheVqKeyCodec KeyCodec, int KeyRows, int TokenTile, int GroupSize>
+// probability, scale and exchange arrays.
+template <int TokenTile, int GroupSize>
 inline constexpr std::uint32_t vq_kv_grouped_smem_bytes() {
-    constexpr int Br    = (TokenTile * GroupSize + 15) / 16 * 16;
-    constexpr int QKNt  = KeyRows / 8;
-    return VqKvGroupedShape<KeyCodec, KeyRows>::kArenaBytes + Br * 256 + Br * KeyRows * 2 + Br * 4 +
-           Br * QKNt * 4;
+    constexpr int Br      = (TokenTile * GroupSize + 15) / 16 * 16;
+    constexpr int KeyRows = VqKvGroupedShape::kKeyRows;
+    return VqKvGroupedShape::kArenaBytes + Br * 256 + Br * KeyRows * 2 + Br * 4 + Br * (KeyRows / 8) * 4;
 }
 
 // Columns of one wide ParallelQueries CTA (128 query rows: sixteen columns, eight at GQA group 16;
@@ -118,8 +110,7 @@ inline CausalKvPartition vq_merge_partition(int splits) {
     return partition;
 }
 
-template <class Geometry, int TokenTile, bool MultiBatch, bool Masked, KVCacheVqKeyCodec KeyCodec,
-          int KeyRows, bool ParallelQueries, bool Tree>
+template <class Geometry, int TokenTile, bool MultiBatch, bool Masked, bool ParallelQueries, bool Tree>
 __launch_bounds__(kVqGroupedWarps<Geometry, TokenTile> * 32, kVqGroupedWarps<Geometry, TokenTile> == 16 ? 1 : 2)
     __global__
     void vq_kv_grouped_kernel(const __nv_bfloat16* q, const std::int32_t* pos, VqKvCacheView cache,
@@ -127,7 +118,7 @@ __launch_bounds__(kVqGroupedWarps<Geometry, TokenTile> * 32, kVqGroupedWarps<Geo
                               CausalKvPartition partition, std::int32_t window_splits,
                               std::int32_t row_splits, float scale, float* partial_acc,
                               float* partial_m, float* partial_l) {
-    using Shape                 = VqKvGroupedShape<KeyCodec, KeyRows>;
+    using Shape                 = VqKvGroupedShape;
     constexpr int Wc            = kVqGroupedWarps<Geometry, TokenTile>;
     constexpr int RowCount      = TokenTile * Geometry::GroupSize;
     constexpr int RowTiles      = (RowCount + 15) / 16;
@@ -179,7 +170,6 @@ __launch_bounds__(kVqGroupedWarps<Geometry, TokenTile> * 32, kVqGroupedWarps<Geo
     std::int32_t* tags    = reinterpret_cast<std::int32_t*>(arena + Shape::kTagOffset);
     std::uint8_t* kept    = reinterpret_cast<std::uint8_t*>(arena + Shape::kKeptOffset);
     std::int8_t* codebook = arena + Shape::kCodebookOffset;
-    uint2* sign_masks     = reinterpret_cast<uint2*>(arena + Shape::kSignOffset);
     float* q_scale_tmp    = reinterpret_cast<float*>(arena + Shape::kQScaleOffset);
     static_assert(Shape::kQScaleOffset + RowCount * kKVCacheInt8Groups * 4 <=
                   Shape::kCodebookOffset);
@@ -321,8 +311,8 @@ __launch_bounds__(kVqGroupedWarps<Geometry, TokenTile> * 32, kVqGroupedWarps<Geo
     };
     // Whether this CTA keeps key `key` for a column at position `qabs`.
     const auto role_keeps = [&](int key, int qabs) {
-        if (window_role) return key < live_end && vq_exact_key(key, qabs);
-        return key >= code_lo && key < code_hi && (!has_window || !vq_exact_key(key, qabs));
+        if (window_role) return key < live_end && kv_window_exact_key(key, qabs);
+        return key >= code_lo && key < code_hi && (!has_window || !kv_window_exact_key(key, qabs));
     };
 
     // Code CTAs: stage the compact code rows and row scales of key tile `k0` (live keys only).
@@ -367,16 +357,12 @@ __launch_bounds__(kVqGroupedWarps<Geometry, TokenTile> * 32, kVqGroupedWarps<Geo
             const std::uint8_t* v_row = codes + Shape::kStageVOffset + key_l * kVqValueCodeBytes;
             if (!use_kept || kept[2 * key_l] == 0) {
                 *reinterpret_cast<uint2*>(&tile_k[key_l * D + causal_swizzle(key_l, (word >> 1) * 8) * 2 +
-                                                  (word & 1) * 8]) =
-                    Shape::kSignTable
-                        ? vq_decode_key_word<KeyCodec>(k_row, word, codebook, sign_masks)
-                        : vq_decode_key_word<KeyCodec>(k_row, word, codebook);
+                                                  (word & 1) * 8]) = vq_decode_key_word(k_row, word);
             }
             if (!use_kept || kept[2 * key_l + 1] == 0) {
                 *reinterpret_cast<uint2*>(
                     &tile_v[key_l * D + (((word >> 1) ^ (key_l & 7)) << 4) + (word & 1) * 8]) =
-                    Shape::kSignTable ? vq_decode_value_word(v_row, word, codebook, sign_masks)
-                                      : vq_decode_value_word(v_row, word, codebook);
+                    vq_decode_value_word(v_row, word, codebook);
             }
         }
         if (tid < 2 * Bc) {
@@ -407,7 +393,7 @@ __launch_bounds__(kVqGroupedWarps<Geometry, TokenTile> * 32, kVqGroupedWarps<Geo
             const int key   = k0 + key_l;
             // A rounded tile may include keys outside every query's exact window.
             // Their ring slots can already belong to keys that this call appends.
-            if (key >= live_end || !vq_exact_key(key, query_first)) continue;
+            if (key >= live_end || !kv_window_exact_key(key, query_first)) continue;
             const int slot = kv_window_slot(key);
             if (part < 16) {
                 const std::int64_t src =
@@ -437,7 +423,7 @@ __launch_bounds__(kVqGroupedWarps<Geometry, TokenTile> * 32, kVqGroupedWarps<Geo
             const int role  = item & 1;
             const int key   = k0 + key_l;
             bool keep       = false;
-            if (key < live_end && vq_exact_key(key, query_first)) {
+            if (key < live_end && kv_window_exact_key(key, query_first)) {
                 const std::uint32_t tag =
                     role ? vq_row_tag<kVqValueCodeBytes>(
                                key, codes + Shape::kStageVOffset + key_l * kVqValueCodeBytes,
@@ -457,7 +443,6 @@ __launch_bounds__(kVqGroupedWarps<Geometry, TokenTile> * 32, kVqGroupedWarps<Geo
     // is in flight instead of after a blocking copy.
     for (int i = tid; i < kKVCacheVq2Patterns * 8 / 16; i += Threads)
         cp_async<16>(codebook + 16 * i, g_kv_cache_vq2_codebook + 16 * i);
-    if constexpr (Shape::kSignTable) kv_cache_vq2_stage_sign_masks(sign_masks, tid, Threads);
     // The first tile's loads are in flight while Q is encoded: a code CTA's first stage, and a
     // window CTA's first tile unless the append still writes some of its keys.
     bool window_prefetched = false;

@@ -68,13 +68,15 @@ int main() {
            "full DFlash StateImage work is not common plus local state");
 
     // The exact KV window of the vector-quantized formats: per layer and slot, 1088 INT8 K and V
-    // rows (256 bytes), their 4 FP16 group scales and 2 I32 tags per (slot, KV head).
+    // rows (256 bytes), their 4 FP16 group scales and 2 I32 tags per (slot, KV head). The Host keeps
+    // the 64 sinks and the 769 positions a resume can read.
     const q36::StateImageDeviceLayout window = plan(false, true);
-    const std::uint64_t window_rows          = 1088ULL * 4;
-    const std::uint64_t window_layer_bytes   = window_rows * (2 * 256 + 2 * 4 * 2 + 2 * 4);
-    expect(window.host.kv_window && window.host.kv_window_layer_bytes == window_layer_bytes &&
-               window.host.kv_window->bytes == 3 * window_layer_bytes,
-           "KV window Host bytes are its five planes for every layer");
+    constexpr std::uint64_t kRowBytes        = 2 * 256 + 2 * 4 * 2 + 2 * 4;
+    const std::uint64_t window_layer_bytes   = 1088ULL * 4 * kRowBytes;
+    const std::uint64_t image_layer_bytes    = (64ULL + 769) * 4 * kRowBytes;
+    expect(window.host.kv_window && window.host.kv_window_layer_bytes == image_layer_bytes &&
+               window.host.kv_window->bytes == 3 * image_layer_bytes,
+           "KV window Host bytes are its readable rows for every layer");
     expect(window.kv_window && window.kv_window->k_codes.shape[3] == 3 * 2 &&
                window.kv_window->tags.shape[0] == 2,
            "KV window Device planes span every (layer, slot)");
@@ -83,10 +85,9 @@ int main() {
     expect(window_fork.payload_bytes == 3 * window_layer_bytes &&
                window_fork.copy_operations == 5 * 3,
            "KV window fork work is its planes");
-    expect(window_work.payload_bytes == common_work.payload_bytes + window_fork.payload_bytes &&
-               window_work.copy_operations ==
-                   common_work.copy_operations + window_fork.copy_operations,
-           "full KV-window StateImage work is common plus window state");
+    expect(window_work.payload_bytes == common_work.payload_bytes + 3 * image_layer_bytes &&
+               window_work.copy_operations == common_work.copy_operations + 3,
+           "full KV-window StateImage work is common plus a window a layer");
     bool common_rejected = false;
     try {
         (void)q36::fork_local_transfer_work(common.host);

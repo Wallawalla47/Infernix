@@ -134,8 +134,6 @@ const char* kv_cache_json_name(infernix::KvCacheStorage storage) {
         return "nvfp4";
     case infernix::KvCacheStorage::Fp8KeyNvfp4Value:
         return "k8v4";
-    case infernix::KvCacheStorage::Vq2:
-        return "vq2";
     case infernix::KvCacheStorage::Q4KeyVq2Value:
         return "k4v2";
     case infernix::KvCacheStorage::Bf16Packed:

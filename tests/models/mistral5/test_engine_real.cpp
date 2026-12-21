@@ -125,11 +125,17 @@ ScoreResult run(EngineOptions options) {
 
 // Windows with one long beginning: the third continues from the state
 // the second saved, and must give what it gives after another window.
-void run_shared(EngineOptions options) {
+// `name`'s KV format. K4V2 and NVFP4 have an exact recent-key window, whose ring no longer holds the beginning's last keys when a
+// later window comes, so they compute every window whole: only the results are checked, not the time.
+void run_shared(EngineOptions options, const char* name) {
+    const bool int8 = options.kv_cache == KvCacheStorage::Int8Group64;
+    const bool continues = options.kv_cache != KvCacheStorage::Q4KeyVq2Value && options.kv_cache != KvCacheStorage::Nvfp4Group16;
     options.max_context = 8192;
-    options.kv_cache = KvCacheStorage::Int8Group64;
+    if (!int8) { options.prefill_chunk = 1024; } // the default is 128 there
+    // Lossless scoring is many times slower, so its beginnings are shorter (one of 1,024 tokens is worth keeping).
+    const int whole_beginning = options.lossless ? 2048 : 6000, short_beginning = options.lossless ? 1280 : 3000;
     Engine engine(options);
-    check(engine.options().prefill_chunk == 4096, "scoring chunk");
+    check(engine.options().prefill_chunk == (int8 ? 4096U : 1024U), "scoring chunk");
     const auto seed = engine.tokenize_text("The harbour kept its lights on while the last of the boats came in from the cold sea. ");
     const auto window = [&](int shared, int tail, int salt) {
         std::vector<TokenId> ids(shared + tail);
@@ -140,7 +146,7 @@ void run_shared(EngineOptions options) {
     const auto score = [&](const std::vector<TokenId>& ids) {
         ScoreOptions query;
         query.logits_positions = {0, 3};
-        query.prompt_hidden_states = true;
+        query.prompt_hidden_states = !options.lossless; // not offered on that route
         const auto began = std::chrono::steady_clock::now();
         auto result = engine.score_tokens(ids, static_cast<std::uint32_t>(ids.size() - 4), query);
         return std::pair{std::move(result), std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count()};
@@ -148,14 +154,14 @@ void run_shared(EngineOptions options) {
     const auto same = [](const ScoreResult& a, const ScoreResult& b) {
         return a.logits == b.logits && a.logprobs == b.logprobs && a.hidden_states == b.hidden_states;
     };
-    const auto target = window(6000, 40, 3), other = window(0, 40, 9), shorter = window(3000, 40, 5);
+    const auto target = window(whole_beginning, 40, 3), other = window(0, 40, 9), shorter = window(short_beginning, 40, 5);
     (void)score(other);
     const auto [fresh, whole] = score(target);
     (void)score(other);
     const auto brief = score(shorter).first;
     (void)score(other);
-    (void)score(window(6000, 40, 1));
-    (void)score(window(6000, 70, 2));
+    (void)score(window(whole_beginning, 40, 1));
+    (void)score(window(whole_beginning, 70, 2));
     const auto [resumed, rest] = score(target);
     check(same(resumed, fresh), "a continued window differs");
     check(same(score(target).first, fresh), "a repeated window differs");
@@ -163,9 +169,9 @@ void run_shared(EngineOptions options) {
     check(same(score(shorter).first, brief), "a shorter shared beginning differs");
     check(same(score(target).first, fresh), "the longer beginning differs after it");
     std::printf("whole window %.2f s, continued %.2f s\n", whole, rest);
-    check(rest < 0.6 * whole, "the shared beginning was computed again");
+    check(!continues || rest < 0.6 * whole, "the shared beginning was computed again");
     // Two windows waiting together: the first may keep what the second shares while it runs. Same bits as alone.
-    const auto left = window(6000, 50, 11), right = window(6000, 60, 12);
+    const auto left = window(whole_beginning, 50, 11), right = window(whole_beginning, 60, 12);
     const auto alone = [&](const std::vector<TokenId>& ids) {
         (void)score(other);
         return score(ids).first;
@@ -181,7 +187,7 @@ void run_shared(EngineOptions options) {
     (void)running.get();
     check(same(waiting[0].get(), left_alone) && same(waiting[1].get(), right_alone), "windows that waited together differ");
     std::printf("two waiting windows %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count());
-    std::printf("PASS shared windows, fast paths %d\n", options.fast_paths);
+    std::printf("PASS shared windows, %s KV%s, fast paths %d\n", name, options.lossless ? " (lossless)" : "", options.fast_paths);
 }
 
 } // namespace
@@ -193,10 +199,28 @@ int main(int argc, char** argv) {
         EngineOptions options;
         options.artifact_path = path;
         options.purpose = EnginePurpose::CausalScoring;
-        if (argc == 2 && std::string_view(argv[1]) == "--shared") {
-            run_shared(options);
-            options.fast_paths = false;
-            run_shared(options);
+        if (argc == 3 && std::string_view(argv[1]) == "--shared") {
+            const std::string_view kv = argv[2];
+            if (kv == "int8") {
+                options.kv_cache = KvCacheStorage::Int8Group64;
+                run_shared(options, "int8");
+                options.fast_paths = false;
+                run_shared(options, "int8");
+            } else if (kv == "k4v2") {
+                options.kv_cache = KvCacheStorage::Q4KeyVq2Value;
+                run_shared(options, "k4v2");
+            } else if (kv == "nvfp4") {
+                options.kv_cache = KvCacheStorage::Nvfp4Group16;
+                run_shared(options, "nvfp4");
+            } else if (kv == "lossless") {
+                options.kv_cache = KvCacheStorage::BFloat16;
+                options.lossless = true;
+                options.fast_paths = false;
+                run_shared(options, "bf16");
+            } else {
+                std::fputs("usage: --shared int8|k4v2|nvfp4|lossless\n", stderr);
+                return 2;
+            }
             return 0;
         }
         options.max_context = 65;

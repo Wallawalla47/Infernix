@@ -134,7 +134,7 @@ void test_refused_options() {
     refused({"--draft-tree-nodes", "16"}, "--draft-tree-nodes"); // the bundled DSpark drafter's chains
     refused({"--draft-tree-nodes", "0,16"}, "--draft-tree-nodes");
     refused({"--ngram-draft-tokens", "8", "--ngram-tree-nodes", "16", "--max-concurrency", "8"}, "--max-concurrency");
-    for (const char* kv : {"bf16p", "vq2", "k4v2"}) {
+    for (const char* kv : {"bf16p", "k4v2"}) {
         refused({"--ngram-draft-tokens", "8", "--ngram-tree-nodes", "16", "--kv-dtype", kv}, "--kv-dtype");
     }
     refused({"--ngram-draft-tokens", "8", "--ngram-tree-nodes", "16", "--kv-window-dtype", "bf16p"}, "--kv-window-dtype");
@@ -227,7 +227,7 @@ void test_accepted_starts() {
     accepted(ablate);
     ablate.emplace_back("--causal-scoring");
     accepted(ablate);
-    for (const char* kv : {"bf16", "bf16p", "int8", "fp8", "nvfp4", "k8v4", "vq2", "k4v2"}) {
+    for (const char* kv : {"bf16", "bf16p", "int8", "fp8", "nvfp4", "k8v4", "k4v2"}) {
         accepted({"--kv-dtype", kv});
         // Every pool takes every window format.
         for (const char* window : {"auto", "bf16", "bf16p", "int8"}) {
@@ -337,7 +337,7 @@ void test_accepted_starts() {
          {std::vector<std::string>{"--draft-tree-nodes", "auto"}, // --spec auto keeps the bundled DSpark drafter
           std::vector<std::string>{"--draft-tree-nodes", "auto", "--draft-tree-paths", "2"},
           std::vector<std::string>{"--spec", "dflash2", "--draft-tokens", "7", "--draft-model", "companion.infernix",
-                                   "--draft-tree-nodes", "auto", "--kv-dtype", "vq2"}}) {
+                                   "--draft-tree-nodes", "auto", "--kv-dtype", "k4v2"}}) {
         const Start result = start(chains);
         check(result.error.empty() && !result.speculative.draft_tree_auto &&
                   result.speculative.draft_tree_paths == 8U && warned_chains(result),

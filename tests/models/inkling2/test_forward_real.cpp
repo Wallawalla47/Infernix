@@ -1232,9 +1232,9 @@ bool prompt_lanes(const m::Parameters& p, bool a8) {
     using K = ik::KvCodec;
     const std::vector<std::pair<K, K>> formats = {
         {K::Bf16, K::Bf16},          {K::Int8G64, K::Bf16},    {K::Fp8Row, K::Bf16},     {K::Nvfp4G16, K::Bf16},
-        {K::Fp8KeyNvfp4V, K::Bf16},  {K::Bf16Packed, K::Bf16}, {K::Vq2, K::Bf16},        {K::Q4KeyVq2V, K::Bf16},
+        {K::Fp8KeyNvfp4V, K::Bf16},  {K::Bf16Packed, K::Bf16}, {K::Q4KeyVq2V, K::Bf16},
         {K::Int8G64, K::Int8G64},    {K::Int8G64, K::Bf16Packed}};
-    const char* names[] = {"bf16", "int8", "fp8", "nvfp4", "k8v4", "bf16p", "vq2", "k4v2"};
+    const char* names[] = {"bf16", "int8", "fp8", "nvfp4", "k8v4", "bf16p", "k4v2"};
     const auto name = [&](K k) { return names[static_cast<int>(k)]; };
     const std::array<std::array<int, kLanes>, 3> widths = {{{200, 37, 1}, {56, 30, 1}, {kWidest, 1200, 900}}};
     bool ok = true;

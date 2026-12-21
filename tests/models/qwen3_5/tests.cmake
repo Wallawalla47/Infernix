@@ -175,12 +175,18 @@ infernix_add_real_case(infernix_qwen3_5_resume_cold_real_test
   LIBRARIES infernix_engine
   ARGS mtp dflash2)
 
-# A KV window (vq2) with no drafter: a generation prompt's trimmed last layer stores its skipped columns through the
-# batched append, which finds the window's row by slot (it failed every such prompt from 2026-11-12 to 11-17), and
-# the pair window keeps the cut there (hybrid spec §7.10).
-infernix_add_real_case(infernix_qwen3_5_hybrid_prefix_vq2_real_test FAMILY qwen3_5 MEMBER hybrid_prefix SOLO)
-set_tests_properties(infernix_qwen3_5_hybrid_prefix_vq2_real_test PROPERTIES
-  ENVIRONMENT "INFERNIX_HYBRID_KV_DTYPE=vq2;INFERNIX_HYBRID_REAL_SCENARIO=pair-window")
+# The KV formats with an exact window (k4v2, nvfp4), no drafter. hybrid_prefix: a generation prompt's trimmed last layer
+# stores its skipped columns through the batched append, which finds the window's row by slot (it failed every such
+# prompt from 2026-11-12 to 11-17), and pair windows (hybrid spec §7.10). hybrid_restore: a snapshot, which holds only
+# the window rows a resume reads, restores exactly.
+foreach(kv k4v2 nvfp4)
+  infernix_add_real_case(infernix_qwen3_5_hybrid_prefix_${kv}_real_test FAMILY qwen3_5 MEMBER hybrid_prefix SOLO)
+  set_tests_properties(infernix_qwen3_5_hybrid_prefix_${kv}_real_test PROPERTIES
+    ENVIRONMENT "INFERNIX_HYBRID_KV_DTYPE=${kv};INFERNIX_HYBRID_REAL_SCENARIO=pair-window")
+  infernix_add_real_case(infernix_qwen3_5_hybrid_restore_${kv}_real_test FAMILY qwen3_5 MEMBER hybrid_prefix SOLO)
+  set_tests_properties(infernix_qwen3_5_hybrid_restore_${kv}_real_test PROPERTIES
+    ENVIRONMENT "INFERNIX_HYBRID_KV_DTYPE=${kv};INFERNIX_HYBRID_REAL_SCENARIO=restore-exact")
+endforeach()
 
 # Recovery from a unit out of device memory (fix sweep FS-01): an injected shortage at a sweep of CUDA_CHECK
 # counts fails the request in flight, the Engine keeps serving with an intact prefix cache, a queued request
@@ -271,9 +277,9 @@ infernix_add_real_case(infernix_qwen3_5_dflash2_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_dflash2_real.cpp"
   LIBRARIES infernix_engine)
 
-# DFlash2 tree verification at K=7 over every batch-size route, on the INT8, K8V4, NVFP4, VQ2 and
+# DFlash2 tree verification at K=7 over every batch-size route, on the INT8, K8V4, NVFP4 and
 # K4V2 caches.
-foreach(kv IN ITEMS int8 k8v4 nvfp4 vq2 k4v2)
+foreach(kv IN ITEMS int8 k8v4 nvfp4 k4v2)
   infernix_add_real_case(infernix_qwen3_5_dflash2_tree_${kv}_real_test FAMILY qwen3_5 MEMBER dflash2
     ARGS 7 1 1 4 ${kv} 0 3 16,12,12,10)
 endforeach()
@@ -285,7 +291,7 @@ infernix_add_real_case(infernix_qwen3_5_dflash2_tree_greedy_real_test
   FAMILY qwen3_5
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_dflash2_tree_greedy_real.cpp"
   LIBRARIES infernix_engine)
-foreach(kv IN ITEMS k8v4 nvfp4 vq2 k4v2)
+foreach(kv IN ITEMS k8v4 nvfp4 k4v2)
   infernix_add_real_case(infernix_qwen3_5_dflash2_tree_greedy_${kv}_real_test FAMILY qwen3_5
     MEMBER dflash2_tree_greedy ARGS ${kv})
 endforeach()
@@ -421,13 +427,11 @@ infernix_add_real_group(infernix_qwen3_5_trees_group_real_test FAMILY qwen3_5 CA
   "dflash2 7 1 1 4 int8 0 3 16,12,12,10"
   "dflash2 7 1 1 4 k8v4 0 3 16,12,12,10"
   "dflash2 7 1 1 4 nvfp4 0 3 16,12,12,10"
-  "dflash2 7 1 1 4 vq2 0 3 16,12,12,10"
   "dflash2 7 1 1 4 k4v2 0 3 16,12,12,10"
   "dflash2 7 1 1 4 int8 0 3 auto"
   dflash2_tree_greedy
   "dflash2_tree_greedy k8v4"
   "dflash2_tree_greedy nvfp4"
-  "dflash2_tree_greedy vq2"
   "dflash2_tree_greedy k4v2"
   "dflash2_tree_greedy int8 block 160 0 dflash2"
   "dflash2_tree_greedy int8 block 160 0 dflash2 15"

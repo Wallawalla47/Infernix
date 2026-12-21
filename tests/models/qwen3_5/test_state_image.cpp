@@ -11,6 +11,7 @@
 #include <cstring>
 #include <exception>
 #include <iostream>
+#include <random>
 #include <span>
 #include <stdexcept>
 #include <string_view>
@@ -162,9 +163,8 @@ void expect_zero_slot(q36::StateImageDevicePool& pool, std::int32_t slot, std::s
     }
 }
 
-void test_host_roundtrip(bool dflash, infernix::DeviceContext& device, bool dflash2 = false,
-                         bool window = false) {
-    PlannedPool planned = plan_pool(dflash, 2, dflash2, window);
+void test_host_roundtrip(bool dflash, infernix::DeviceContext& device, bool dflash2 = false) {
+    PlannedPool planned = plan_pool(dflash, 2, dflash2);
     if (dflash2) {
         expect(q36::fork_local_transfer_work(planned.layout.host).payload_bytes ==
                    40ULL * 1024 * 1024,
@@ -213,7 +213,7 @@ void test_kv_window(infernix::DeviceContext& device) {
 
     const infernix::TransferWork fork = q36::fork_local_transfer_work(planned.layout.host);
     expect(fork.payload_bytes == 2ULL * planned.layout.host.dflash_local_layer_bytes * 2 +
-                                     planned.layout.host.kv_window->bytes &&
+                                     1088ULL * 2 * 536 * 3 &&
                fork.copy_operations == 2 * 2 + 5 * 3,
            "fork-local work covers DFlash local state and the KV window");
 
@@ -241,6 +241,84 @@ void test_kv_window(infernix::DeviceContext& device) {
     expect_zero_slot(pool, 0, "StateImage zero clears the KV window tags");
 }
 
+// A snapshot with a KV window at `frontier`: the Host keeps the sinks and the positions a resume can read, a restore
+// into a slot of another history gives each layer those rows back and leaves its other rows alone, and every other
+// component round-trips whole.
+void test_window_segments(std::uint32_t frontier, infernix::DeviceContext& device) {
+    PlannedPool planned = plan_pool(true, 2, false, true);
+    infernix::DeviceArena arena(planned.bytes);
+    q36::StateImageDevicePool pool({arena.base(), arena.capacity()}, planned.layout);
+    fill_slot(pool, 0, 0x23);
+    fill_slot(pool, 1, 0x71);
+    const auto planes = [&](std::uint32_t layer, std::int32_t slot) {
+        const infernix::PagedKVWindowView w = pool.kv_window_slot_view(layer, slot);
+        return std::array{w.k_codes, w.v_codes, w.k_scales, w.v_scales, w.tags};
+    };
+    // Distinct bytes everywhere, so a row copied to the wrong place shows.
+    std::mt19937 rng(frontier + 1U);
+    std::vector<std::vector<unsigned char>> before[2];
+    for (std::int32_t slot = 0; slot < 2; ++slot) {
+        for (std::uint32_t layer = 0; layer < 3; ++layer) {
+            for (const infernix::Tensor& plane : planes(layer, slot)) {
+                std::vector<unsigned char> bytes(plane.bytes());
+                for (auto& b : bytes) { b = static_cast<unsigned char>(rng()); }
+                CUDA_CHECK(cudaMemcpy(plane.data, bytes.data(), bytes.size(), cudaMemcpyHostToDevice));
+                before[slot].push_back(std::move(bytes));
+            }
+        }
+    }
+    CUDA_CHECK(cudaDeviceSynchronize());
+
+    const std::size_t segment_bytes = 777;
+    const std::size_t segments      = (planned.layout.host.image_bytes + segment_bytes - 1) / segment_bytes;
+    infernix::PinnedHostBuffer backing(segments * segment_bytes);
+    std::vector<std::byte*> scattered;
+    for (std::size_t s = 0; s < segments; ++s) {
+        scattered.push_back(static_cast<std::byte*>(backing.data()) + (segments - 1U - s) * segment_bytes);
+    }
+    pool.copy_to_host_segments(0, frontier, scattered, segment_bytes, device.stream);
+    device.synchronize();
+    const std::vector<const std::byte*> sources(scattered.begin(), scattered.end());
+    pool.copy_from_host_segments(sources, segment_bytes, 1, frontier, device.stream);
+    device.synchronize();
+
+    std::vector<bool> kept(1088, false);
+    for (int s = 0; s < 64; ++s) { kept[s] = true; }
+    for (int back = 1; back <= 769; ++back) {
+        kept[64 + ((static_cast<int>(frontier) - back) % 1024 + 1024) % 1024] = true;
+    }
+    std::size_t index = 0;
+    bool rows         = true;
+    for (std::uint32_t layer = 0; layer < 3; ++layer) {
+        for (const infernix::Tensor& plane : planes(layer, 1)) {
+            std::vector<unsigned char> got(plane.bytes());
+            CUDA_CHECK(cudaMemcpy(got.data(), plane.data, got.size(), cudaMemcpyDeviceToHost));
+            const std::size_t row_bytes = plane.bytes() / (1088U * 2U);
+            for (std::size_t row = 0; row < 1088U * 2U; ++row) {
+                const auto& want = before[kept[row % 1088U] ? 0 : 1][index];
+                rows = rows && std::equal(got.begin() + row * row_bytes, got.begin() + (row + 1) * row_bytes,
+                                          want.begin() + row * row_bytes);
+            }
+            ++index;
+        }
+    }
+    expect(rows, "a window snapshot restores exactly the rows a resume can read");
+    for (std::uint32_t layer = 0; layer < pool.linear().layer_count(); ++layer) {
+        expect_bytes(pool.linear().recurrent_slot(layer, 1), static_cast<unsigned char>(0x23 + 0x10 + layer),
+                     "a window snapshot's recurrent state");
+        expect_bytes(pool.dflash_local()->layer_view(layer).v.slice(3, 1, 1),
+                     static_cast<unsigned char>(0x23 + 0x40 + layer), "a window snapshot's DFlash local state");
+    }
+
+    infernix::HostContextArena contiguous(planned.layout.host.image_bytes, planned.layout.host.image_bytes);
+    auto image = contiguous.allocate(planned.layout.host.image_bytes);
+    bool refused = false;
+    try {
+        pool.copy_to_host(0, {.data = image->data(), .layout = &planned.layout.host}, device.stream);
+    } catch (const std::logic_error&) { refused = true; }
+    expect(refused, "an unsegmented copy of a windowed StateImage was accepted");
+}
+
 // Segmented Host images (hybrid prefix cache slabs): the packed image split into fixed-size
 // segments at scattered addresses must hold exactly the contiguous packed bytes, and restore them.
 // An odd segment size splits components mid-way.
@@ -266,7 +344,7 @@ void test_segmented_roundtrip(bool dflash, infernix::DeviceContext& device, bool
     for (std::size_t segment = 0; segment < segments; ++segment) {
         scattered.push_back(base + (segments - 1U - segment) * segment_bytes);
     }
-    pool.copy_to_host_segments(0, scattered, segment_bytes, device.stream);
+    pool.copy_to_host_segments(0, 100, scattered, segment_bytes, device.stream);
     device.synchronize();
 
     const std::byte* packed = contiguous->data();
@@ -278,19 +356,19 @@ void test_segmented_roundtrip(bool dflash, infernix::DeviceContext& device, bool
     expect(equal, "segmented StateImage bytes differ from the packed image");
 
     const std::vector<const std::byte*> sources(scattered.begin(), scattered.end());
-    pool.copy_from_host_segments(sources, segment_bytes, 1, device.stream);
+    pool.copy_from_host_segments(sources, segment_bytes, 1, 100, device.stream);
     device.synchronize();
     expect_slot(pool, 1, dflash ? 0x31 : 0x47, "segmented Host roundtrip");
 
     // Part by part (the order a hybrid restore lands them: the rest, then each linear layer)
     // rebuilds the same slot.
     pool.zero_slot(1, device.stream);
-    pool.copy_from_host_segments(sources, segment_bytes, 1,
+    pool.copy_from_host_segments(sources, segment_bytes, 1, 100,
                                  q36::StateImagePart{.kind = q36::StateImagePart::Kind::Rest},
                                  device.stream);
     for (std::uint32_t layer = 0; layer < pool.linear().layer_count(); ++layer) {
         pool.copy_from_host_segments(
-            sources, segment_bytes, 1,
+            sources, segment_bytes, 1, 100,
             q36::StateImagePart{.kind = q36::StateImagePart::Kind::LinearLayer, .layer = layer},
             device.stream);
     }
@@ -299,7 +377,7 @@ void test_segmented_roundtrip(bool dflash, infernix::DeviceContext& device, bool
     bool layer_rejected = false;
     try {
         pool.copy_from_host_segments(
-            sources, segment_bytes, 1,
+            sources, segment_bytes, 1, 100,
             q36::StateImagePart{.kind  = q36::StateImagePart::Kind::LinearLayer,
                                 .layer = pool.linear().layer_count()},
             device.stream);
@@ -308,7 +386,7 @@ void test_segmented_roundtrip(bool dflash, infernix::DeviceContext& device, bool
 
     bool short_rejected = false;
     try {
-        pool.copy_to_host_segments(0, std::span<std::byte* const>(scattered.data(), 1),
+        pool.copy_to_host_segments(0, 100, std::span<std::byte* const>(scattered.data(), 1),
                                    segment_bytes, device.stream);
     } catch (const std::invalid_argument&) { short_rejected = true; }
     expect(short_rejected || segments == 1, "segments that do not cover the image were accepted");
@@ -367,16 +445,16 @@ void test_packed_recurrent(q36::RecurrentHostFormat format, infernix::DeviceCont
     for (std::size_t segment = 0; segment < segments; ++segment) {
         scattered.push_back(base + (segments - 1U - segment) * segment_bytes);
     }
-    pool.copy_to_host_segments(0, scattered, segment_bytes, device.stream);
+    pool.copy_to_host_segments(0, 100, scattered, segment_bytes, device.stream);
     device.synchronize();
     const std::vector<const std::byte*> sources(scattered.begin(), scattered.end());
     // Part by part, as a hybrid restore lands them.
-    pool.copy_from_host_segments(sources, segment_bytes, 1,
+    pool.copy_from_host_segments(sources, segment_bytes, 1, 100,
                                  q36::StateImagePart{.kind = q36::StateImagePart::Kind::Rest},
                                  device.stream);
     for (std::uint32_t layer = 0; layer < pool.linear().layer_count(); ++layer) {
         pool.copy_from_host_segments(
-            sources, segment_bytes, 1,
+            sources, segment_bytes, 1, 100,
             q36::StateImagePart{.kind = q36::StateImagePart::Kind::LinearLayer, .layer = layer},
             device.stream);
     }
@@ -492,8 +570,8 @@ int main() {
     test_host_roundtrip(false, device);
     test_host_roundtrip(true, device);
     test_host_roundtrip(true, device, true);
-    test_host_roundtrip(false, device, false, true);
     test_kv_window(device);
+    for (const std::uint32_t frontier : {0U, 700U, 5500U}) { test_window_segments(frontier, device); }
     test_segmented_roundtrip(false, device);
     test_segmented_roundtrip(true, device);
     test_segmented_roundtrip(true, device, true);

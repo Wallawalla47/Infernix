@@ -86,6 +86,11 @@ struct QsaKVLayer {
     PagedKVLayerView kv;
     Tensor pooled_pages;  // BF16 [Di/R, 64, 1, pages]
     QsaPageSpaces spaces; // pages outside the pool (none by default)
+    // A call whose sequences are paths over one lane (a tree round), with a window: where each path's own exact rows go,
+    // [.., width, Hkv, batch] (core/kv_window_rows.h). The call reads them there, every older key's from the window
+    // (kv.window.slots names the lane for each path), and leaves the window as it was: the caller commits the kept
+    // path's rows (kv_window_commit_rows). Empty: the call writes the window itself.
+    PagedKVWindowView held;
 };
 
 /// The call's columns: `batch` sequences of `width` consecutive positions each.
@@ -225,10 +230,11 @@ struct QsaPrepareNorms {
 
 void qsa_prepare(const QsaPrepareInputs& inputs, const QsaPrepareNorms& norms, Tensor& tails,
                  const QsaKVLayer& layer, const QsaBatch& batch, const QsaGeometry& geometry,
-                 Tensor& q_out, Tensor& index_q_out, cudaStream_t stream);
+                 Tensor& q_out, Tensor& index_q_out, cudaStream_t stream, void* attention_workspace = nullptr,
+                 std::int32_t max_context = 0);
 
-/// Workspace of qsa_attention for `columns` columns of the given KV storage (the vector-quantized
-/// storages add the staging of a wide call's exact window rows).
+/// Workspace of qsa_attention for `columns` columns of the given KV storage (k4v2 and nvfp4
+/// add the staging of a wide call's exact window rows).
 [[nodiscard]] std::size_t qsa_attention_workspace_bytes(const QsaGeometry& geometry,
                                                         std::int32_t columns,
                                                         std::int32_t max_context,
@@ -238,8 +244,9 @@ void qsa_prepare(const QsaPrepareInputs& inputs, const QsaPrepareNorms& norms, T
 /// storage holds them (BF16 K, FP16 V), and a block table.
 [[nodiscard]] std::size_t qsa_attention_unpack_bytes(const QsaGeometry& geometry, std::int32_t max_context);
 
-/// The call's keys and values for the vector-quantized storages (vq2, k4v2), which qsa_attention
-/// appends itself: BF16 K (normalized, after RoPE) and V [head_dim, kv_heads, width, batch].
+/// The call's keys and values for k4v2, and for nvfp4 with an exact window, which qsa_attention
+/// appends itself: BF16 K (normalized, after RoPE) and V [head_dim, kv_heads, width, batch]. Both
+/// empty for an nvfp4 call whose rows qsa_prepare already appended.
 struct QsaAppend {
     Tensor k;
     Tensor v;
@@ -248,11 +255,12 @@ struct QsaAppend {
 /// q: BF16 [head_dim, heads, T] (normalized, rotated); index_q: BF16 [Di, index_heads, T] from
 /// qsa_index_query. out: BF16 [head_dim, heads, T]. The call's pooled keys are already in their
 /// plane. Keys and values:
-///   - every storage but vq2/k4v2: already in the planes (kv_cache_append_batch), `append` null;
-///   - vq2/k4v2: `append` holds them and the Op appends them (kv_cache_append_batch's encoding).
+///   - every storage but k4v2, and nvfp4 with an exact window: already in the planes
+///     (kv_cache_append_batch), `append` null;
+///   - those two: `append` holds them and the Op appends them (kv_cache_append_batch's encoding).
 ///     With an exact window (layer.kv.window present; its `slots` gives each sequence's window row)
 ///     a key j of query p is read from its exact INT8-G64 row when j < kKVWindowSinkTokens or
-///     j >= p - kKVWindowRecentTokens and the row matches the stored codes (core/paged_kv_storage.h):
+///     j >= p - kKVWindowRecentTokens and the row's tag matches (core/paged_kv_storage.h):
 ///     a window slot for keys before the call, the call's own row for its columns (staged in the
 ///     workspace for calls wider than kKVWindowInlineWidth, which take one sequence, and committed
 ///     to the window afterwards); from its codes otherwise.

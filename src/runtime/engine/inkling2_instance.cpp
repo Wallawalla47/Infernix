@@ -333,7 +333,7 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
                         "weights (approximate: the output differs from the artifact's BF16 weights)");
     }
     refuse(!models::inkling2::kv_codec(options.kv_cache).has_value(),
-           "--kv-dtype: bf16 (BF16 keys, FP16 values), bf16p, int8, fp8, nvfp4, k8v4, vq2 or k4v2");
+           "--kv-dtype: bf16 (BF16 keys, FP16 values), bf16p, int8, fp8, nvfp4, k8v4 or k4v2");
     refuse(!models::inkling2::window_codec(ops::inkling2::KvCodec::Bf16, options.kv_window_cache).has_value(),
            "--kv-window-dtype: auto (the --kv-dtype's default), bf16 (BF16 keys, FP16 values), bf16p or int8");
     {
@@ -346,7 +346,7 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
             const bool packed = pool == KvCodec::Bf16Packed || window == KvCodec::Bf16Packed;
             const char* full  = pool == KvCodec::Bf16         ? "as BF16 keys and FP16 values"
                                 : pool == KvCodec::Bf16Packed ? "packed losslessly to 12 bits"
-                                : pool == KvCodec::Vq2 || pool == KvCodec::Q4KeyVq2V
+                                : pool == KvCodec::Q4KeyVq2V
                                     ? "as Hadamard-rotated vector codes (2-4 bits a value, no exact recent window)"
                                     : "quantized";
             report(options, std::string("Inkling 2: --kv-dtype ") + kv_cache_cli_name(options.kv_cache) +
@@ -582,7 +582,7 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
     // and windows do not follow. Whichever path a round keeps, its tokens are plain decoding's.
     using ops::inkling2::KvCodec;
     const KvCodec pool = models::inkling2::kv_codec(options.kv_cache).value_or(KvCodec::Bf16);
-    const bool tree_storage = !(pool == KvCodec::Bf16Packed || pool == KvCodec::Vq2 || pool == KvCodec::Q4KeyVq2V ||
+    const bool tree_storage = !(pool == KvCodec::Bf16Packed || pool == KvCodec::Q4KeyVq2V ||
                                 window_codec(options) == KvCodec::Bf16Packed);
     // --draft-tree-nodes auto (SpeculativeOptions::draft_tree_auto): DFlash2 trees of kAutoTreeNodes columns where a
     // start can verify them; elsewhere its rounds verify chains (a warning says why), and the resolved options carry

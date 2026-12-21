@@ -19,10 +19,10 @@ k8v4 heads=24 sms=84 plans=208640:7649273858daf5d3 workspaces=6912:c8ea2fcc48b18
 k8v4 heads=32 sms=170 plans=208640:e2759789f6ef4863 workspaces=6912:0b3b0addad04fbd3
 k8v4 heads=32 sms=84 plans=208640:06c66176fcc2dbe3 workspaces=6912:aad9a2bcbe270443
 k8v4 refuses: K8V4 attention: invalid plan inputs | K8V4 attention: invalid plan inputs | K8V4 attention: invalid plan inputs | K8V4 attention: invalid plan inputs | K8V4 attention: invalid plan inputs | K8V4 attention: invalid plan inputs | K8V4 attention: invalid plan inputs
-nvfp4 heads=16 sms=170 plans=208640:815812963ff008a3 workspaces=6912:f836321c81570723
-nvfp4 heads=16 sms=84 plans=208640:d4d74feecc09d803 workspaces=6912:7e8ead4a8955a7cb
-nvfp4 heads=24 sms=170 plans=208640:e60bfbec2f0627c3 workspaces=6912:614087410f2d6683
-nvfp4 heads=24 sms=84 plans=208640:96bc6831918e7d03 workspaces=6912:d664750ede768d4b
-nvfp4 heads=32 sms=170 plans=208640:41104e81ab47c643 workspaces=6912:5fdaf29a89cb6043
-nvfp4 heads=32 sms=84 plans=208640:12827f3811684923 workspaces=6912:eb83f5d15801abfb
+nvfp4 heads=16 sms=170 plans=208640:815812963ff008a3 workspaces=6912:c71e65d8bbe91b23
+nvfp4 heads=16 sms=84 plans=208640:d4d74feecc09d803 workspaces=6912:84a3088b55398f73
+nvfp4 heads=24 sms=170 plans=208640:e60bfbec2f0627c3 workspaces=6912:4f141e72e7acdf73
+nvfp4 heads=24 sms=84 plans=208640:96bc6831918e7d03 workspaces=6912:9077fd75a27f138b
+nvfp4 heads=32 sms=170 plans=208640:41104e81ab47c643 workspaces=6912:674d48b425fe305b
+nvfp4 heads=32 sms=84 plans=208640:12827f3811684923 workspaces=6912:03bcf0bfcb6d658b
 nvfp4 refuses: NVFP4 attention: invalid plan inputs | NVFP4 attention: invalid plan inputs | NVFP4 attention: invalid plan inputs | NVFP4 attention: invalid plan inputs | NVFP4 attention: invalid plan inputs | NVFP4 attention: invalid plan inputs | NVFP4 attention: invalid plan inputs

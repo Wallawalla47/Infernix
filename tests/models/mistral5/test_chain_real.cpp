@@ -274,7 +274,7 @@ void concurrent_chain(EngineOptions options, KvCacheStorage storage, unsigned de
     options.kv_cache = storage;
     options.max_concurrency = 1;
     options.prefill_chunk = 128;
-    const bool window = storage == KvCacheStorage::Vq2 || storage == KvCacheStorage::Q4KeyVq2Value;
+    const bool window = storage == KvCacheStorage::Q4KeyVq2Value;
     if (window) { options.max_context = 1152; }
     Trial wrap;
     std::vector<ConstrainedDraw> reference;
@@ -521,7 +521,14 @@ void draft_rows(const char* path) {
     options.speculative.ngram_draft_tokens = 7;
     options.speculative.ngram_tree_nodes = 16;
     models::mistral5::testing::set_always_trees(true);
-    for (const int lanes : {1, 2}) {
+    // K4V2 and NVFP4 have an exact window, whose rows each path keeps to itself until one is accepted.
+    constexpr std::array<std::pair<KvCacheStorage, int>, 5> kTrees{{{KvCacheStorage::Int8Group64, 1},
+                                                                    {KvCacheStorage::Int8Group64, 2},
+                                                                    {KvCacheStorage::Q4KeyVq2Value, 2},
+                                                                    {KvCacheStorage::Nvfp4Group16, 1},
+                                                                    {KvCacheStorage::Nvfp4Group16, 2}}};
+    for (const auto& [kv, lanes] : kTrees) {
+        options.kv_cache = kv;
         options.max_concurrency = lanes;
         options.use_cuda_graph = lanes == 1;
         options.speculative = {};
@@ -570,7 +577,7 @@ void draft_rows(const char* path) {
             sum.ngram_tree_side_accepted_tokens += s.ngram_tree_side_accepted_tokens;
         }
         const auto n = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
-        std::printf("trees, %d lanes: MTP %llu rounds, %llu won by a side path (%llu tokens), copies %llu, %llu (%llu)\n", lanes,
+        std::printf("trees, KV %d, %d lanes: MTP %llu rounds, %llu won by a side path (%llu tokens), copies %llu, %llu (%llu)\n", static_cast<int>(kv), lanes,
                     n(sum.tree_rounds), n(sum.tree_side_rounds), n(sum.tree_side_accepted_tokens), n(sum.ngram_tree_rounds),
                     n(sum.ngram_tree_side_rounds), n(sum.ngram_tree_side_accepted_tokens));
         check(sum.tree_rounds && sum.ngram_tree_rounds, "no tree was verified");
@@ -1097,7 +1104,6 @@ int main(int argc, char** argv) {
             if (codec == "bf16p") { check_packed_failures(); concurrent_chain(opts, K::Bf16Packed, 4); }
             else if (codec == "nvfp4") { concurrent_chain(opts, K::Nvfp4Group16, 2); }
             else if (codec == "k8v4") { concurrent_chain(opts, K::Fp8KeyNvfp4Value, 3); }
-            else if (codec == "vq2") { concurrent_chain(opts, K::Vq2, 7); }
             else if (codec == "k4v2") { concurrent_chain(opts, K::Q4KeyVq2Value, 3); }
             else { return 2; }
             std::printf("PASS chain vs plain %s\n", argv[2]);

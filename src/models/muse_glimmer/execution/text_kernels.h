@@ -32,7 +32,7 @@ struct CacheRows {
 void qkv_rows(const Tensor& packed, const Tensor& rope, Tensor& q, const CacheRows& rows, float eps, float q_scale,
               bool local, cudaStream_t stream);
 // The same of a global layer whose keys and values are kept as `codec`'s codes (rows.key and rows.value, with the side records in
-// rows.key_scales and rows.value_scales). A vq2 or k4v2 key is kept rotated, so its query is bf16(2^-4 H128 q). `unpackable` (bf16p,
+// rows.key_scales and rows.value_scales). A k4v2 key is kept rotated, so its query is bf16(2^-4 H128 q). `unpackable` (bf16p,
 // U32 [lanes]) takes the least of positions[t] of lane lanes[t / width], or without `lanes` of t / width, whose row has no packed form.
 struct PackedFlags {
     std::uint32_t* unpackable = nullptr;

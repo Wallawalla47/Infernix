@@ -1,4 +1,4 @@
-// Inkling 2's piece decoders (the int8 and bf16p attention instances' decode of pool and window-ring rows) and its bf16p
+// Inkling 2's piece decoders (the int8, NVFP4 and bf16p decode of pool and window-ring rows) and its bf16p
 // row encoder against exact oracles, bit for bit.
 //
 // int8 G64 (kv_int8_piece.cuh kv_decode8_int8), exhaustively: every code byte (256) under every FP16 scale bit pattern
@@ -7,6 +7,10 @@
 // significant bits) and rounded to nearest even once to the word's format (BF16 for keys, FP16 for values), by bit
 // arithmetic on the FP64 value. A NaN product's key word is 0x7FC0 (canon::f32_to_bf16_rn's), a value's the device
 // conversion's NaN (any NaN is accepted there).
+//
+// NVFP4 (kv_nvfp4_piece.cuh kv_decode16_nvfp4), exhaustively: every code byte (two E2M1 values) under every E4M3 scale
+// byte, for keys and values. Oracle (host): the two values and the scale from their bits, the product in FP64 (exact)
+// rounded as above, zeros with their signs. Under the two NaN scales, which the encoder never writes, any NaN.
 //
 // bf16p at 128 (kv_bf16p_piece.cuh kv_decode8_bf16p), a thread a piece of every row: (a) exhaustively over the rows a
 // base gives alone: every base 0..240 under every exponent nibble 0..13 and every code byte; (b) rows with zeros
@@ -26,6 +30,7 @@
 
 #include "ops/inkling2/kv_bf16p_piece.cuh"
 #include "ops/inkling2/kv_int8_piece.cuh"
+#include "ops/inkling2/kv_nvfp4_piece.cuh"
 #include "ops/op_family.h"
 #include "ops/op_tester.h"
 
@@ -436,9 +441,52 @@ int encode_part() {
 
 } // namespace
 
+// Thread i: scale i / 32, code bytes 8 p .. 8 p + 7 for p = i % 32, as keys and as values into out[plane][scale][512].
+__global__ void nvfp4_kernel(std::uint16_t* out) {
+    const int i = static_cast<int>(blockIdx.x * blockDim.x + threadIdx.x), scale = i / 32, piece = i % 32;
+    if (scale >= 256) { return; }
+    alignas(8) std::uint8_t codes[8];
+    for (int j = 0; j < 8; ++j) { codes[j] = static_cast<std::uint8_t>(8 * piece + j); }
+    uint4 words[2][2];
+    detail::kv_decode16_nvfp4<false>(codes, static_cast<std::uint8_t>(scale), words[0][0], words[0][1]);
+    detail::kv_decode16_nvfp4<true>(codes, static_cast<std::uint8_t>(scale), words[1][0], words[1][1]);
+    for (int plane = 0; plane < 2; ++plane) {
+        std::memcpy(out + (static_cast<std::size_t>(plane) * 256 + scale) * 512 + 16 * piece, words[plane], 32);
+    }
+}
+
+int nvfp4_part() {
+    constexpr std::size_t kWords = 2 * 256 * 512;
+    std::uint16_t* device        = nullptr;
+    cuda_check(cudaMalloc(&device, kWords * 2), "nvfp4 output");
+    nvfp4_kernel<<<32, 256>>>(device);
+    std::vector<std::uint16_t> got(kWords);
+    cuda_check(cudaMemcpy(got.data(), device, kWords * 2, cudaMemcpyDeviceToHost), "nvfp4 read");
+    cuda_check(cudaFree(device), "nvfp4 free");
+    constexpr double kMagnitudes[8] = {0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0};
+    int wrong = 0;
+    for (int scale = 0; scale < 256; ++scale) {
+        const int e = (scale >> 3) & 15, m = scale & 7;
+        const bool nan = (scale & 0x7F) == 0x7F;
+        const double s = (scale & 0x80 ? -1.0 : 1.0) * (e == 0 ? std::ldexp(m, -9) : std::ldexp(8 + m, e - 10));
+        for (int i = 0; i < 512; ++i) {
+            const int code = ((i / 2) >> (4 * (i % 2))) & 15; // code byte i / 2, its low nibble first
+            const double x = (code & 8 ? -kMagnitudes[code & 7] : kMagnitudes[code & 7]) * s;
+            const std::uint16_t key = got[static_cast<std::size_t>(scale) * 512 + i], value = got[(256ULL + scale) * 512 + i];
+            const bool ok = nan ? std::isnan(bf16_value(key)) && std::isnan(half_value(value))
+                                : key == round_to(x, 7, 8, 127) && value == round_to(x, 10, 5, 15);
+            if (!ok && ++wrong <= 5) {
+                std::printf("nvfp4 scale %02x code %x: key %04x value %04x, x %g\n", scale, code, key, value, x);
+            }
+        }
+    }
+    std::printf("nvfp4: 256 scales x 256 code bytes, %d of %zu words wrong\n", wrong, kWords / 2);
+    return wrong != 0 ? 1 : 0;
+}
+
 INFERNIX_OP_TEST(inkling2_kv_decode) {
     (void)argc, (void)argv;
-    const int failed = int8_part() + bf16p_part() + encode_part();
+    const int failed = int8_part() + nvfp4_part() + bf16p_part() + encode_part();
     std::printf(failed == 0 ? "PASS\n" : "FAILED\n");
     return failed == 0 ? 0 : 1;
 }

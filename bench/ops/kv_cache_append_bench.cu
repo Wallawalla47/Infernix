@@ -42,7 +42,7 @@ constexpr std::size_t kFlushBytes           = std::size_t{256} << 20;
 
 enum class Mode : std::uint8_t { Full, Prefix, All };
 enum class FullGeometryChoice : std::uint8_t { Kv4, Kv2, All };
-enum class KvChoice : std::uint8_t { Bf16, Bf16p, Int8, Fp8, Nvfp4, K8V4, Vq2, K4V2, All };
+enum class KvChoice : std::uint8_t { Bf16, Bf16p, Int8, Fp8, Nvfp4, K8V4, K4V2, All };
 enum class LayoutChoice : std::uint8_t { Paged, Cyclic, All };
 enum class Execution : std::uint8_t { Eager, Graph, Both };
 enum class CacheMode : std::uint8_t { Cold, Warm, Both };
@@ -99,17 +99,21 @@ struct Result {
     bench::ColdTiming timing;
 };
 
+// --no-window: K4V2 and NVFP4 without their exact recent-key window.
+bool exact_window = true;
+bool has_window(KvCacheStorage storage) { return exact_window && kv_storage_has_exact_window(storage); }
+
 [[noreturn]] void usage(const char* message) {
     std::fprintf(stderr,
                  "error: %s\n"
                  "usage: infernix_kv_cache_append_bench [--mode full|prefix|all] "
                  "[--full-geometry d256-kv4|d256-kv2|all] "
-                 "[--kv-dtype bf16|bf16p|int8|fp8|nvfp4|k8v4|vq2|k4v2|all] "
+                 "[--kv-dtype bf16|bf16p|int8|fp8|nvfp4|k8v4|k4v2|all] "
                  "[--layout paged|cyclic|all] [--tokens T,...] [--counts C,...] "
                  "[--cyclic-capacity 2048|4096] [--batch B] "
                  "[--context L] [--execution eager|graph|both] [--cache cold|warm|both] "
                  "[--warmup N] [--repeat N] [--graph-calls N] [--max-count N] [--profile] "
-                 "[--csv-out PATH]\n",
+                 "[--no-window] [--csv-out PATH]\n",
                  message);
     std::exit(2);
 }
@@ -184,8 +188,6 @@ Options parse_options(int argc, char** argv) {
                 options.kv = KvChoice::Nvfp4;
             else if (value == "k8v4")
                 options.kv = KvChoice::K8V4;
-            else if (value == "vq2")
-                options.kv = KvChoice::Vq2;
             else if (value == "k4v2")
                 options.kv = KvChoice::K4V2;
             else if (value == "bf16p")
@@ -193,7 +195,7 @@ Options parse_options(int argc, char** argv) {
             else if (value == "all")
                 options.kv = KvChoice::All;
             else
-                usage("--kv-dtype expects bf16, bf16p, int8, fp8, nvfp4, k8v4, vq2, k4v2, or all");
+                usage("--kv-dtype expects bf16, bf16p, int8, fp8, nvfp4, k8v4, k4v2, or all");
         } else if (argument == "--layout") {
             const std::string_view value(next("--layout requires a value"));
             if (value == "paged")
@@ -254,6 +256,8 @@ Options parse_options(int argc, char** argv) {
             options.profile = true;
         } else if (argument == "--csv-out") {
             options.csv_out = next("--csv-out requires a path");
+        } else if (argument == "--no-window") {
+            exact_window = false;
         } else if (argument == "--help" || argument == "-h") {
             usage("help");
         } else {
@@ -305,10 +309,10 @@ std::size_t full_scale_bytes(const FullGeometry& geometry, const PagedKVVectorLa
            dtype_size(layout.scale_dtype);
 }
 
-// One window plane of a vector-quantized format: `slot_bytes` per slot and KV head (1 byte for the
+// One window plane of a format with a window: `slot_bytes` per slot and KV head (1 byte for the
 // other formats, which have none).
 std::size_t window_bytes(KvCacheStorage storage, const FullGeometry& geometry, std::size_t slot_bytes) {
-    return kv_storage_has_exact_window(storage)
+    return has_window(storage)
                ? slot_bytes * static_cast<std::size_t>(kKVWindowSlots) * geometry.kv_heads
                : std::size_t{1};
 }
@@ -376,9 +380,8 @@ public:
           positions_tensor_(positions_.p, DType::I32, {tokens}),
           cache_view_(make_full_view(cache_k_, cache_v_, cache_k_scale_, cache_v_scale_,
                                      block_table_, geometry, storage, padded_)) {
-        // The vector-quantized formats append with their exact window (one sequence's slots), as
-        // the engine runs them.
-        if (kv_storage_has_exact_window(storage)) {
+        // K4V2 and NVFP4 append with their exact window (one sequence's slots), as the engine runs them.
+        if (has_window(storage)) {
             const std::int32_t heads = geometry.kv_heads;
             cache_view_.window       = PagedKVWindowView{
                       .k_codes  = Tensor(window_k_.p, DType::I8, {kFullHeadDim, kKVWindowSlots, heads, 1}),
@@ -570,8 +573,6 @@ const char* storage_name(KvCacheStorage storage) {
         return "nvfp4";
     case KvCacheStorage::Fp8KeyNvfp4Value:
         return "k8v4";
-    case KvCacheStorage::Vq2:
-        return "vq2";
     case KvCacheStorage::Q4KeyVq2Value:
         return "k4v2";
     case KvCacheStorage::Bf16Packed:
@@ -608,9 +609,9 @@ double full_useful_bytes(const FullGeometry& geometry, KvCacheStorage storage,
     const double input  = 2.0 * kFullHeadDim * geometry.kv_heads * tokens * 2.0;
     const double output = geometry.kv_heads * tokens *
                           (full_vector_bytes(layout.key) + full_vector_bytes(layout.value));
-    // The vector-quantized formats' timed append also writes each token's slot of the exact window: K and V int8
-    // codes, their FP16 group scales, and the slot's two I32 tags.
-    const double window = kv_storage_has_exact_window(storage)
+    // A timed append with a window also writes each token's slot: K and V int8 codes, their FP16 group
+    // scales, and the slot's two I32 tags.
+    const double window = has_window(storage)
                               ? static_cast<double>(geometry.kv_heads) * tokens *
                                     (2.0 * kFullHeadDim + 2.0 * kKVWindowGroups * 2.0 + 2.0 * 4.0)
                               : 0.0;
@@ -724,12 +725,10 @@ std::vector<KvCacheStorage> selected_storages(KvChoice choice) {
     if (choice == KvChoice::Fp8) return {KvCacheStorage::Fp8E4M3Row256};
     if (choice == KvChoice::Nvfp4) return {KvCacheStorage::Nvfp4Group16};
     if (choice == KvChoice::K8V4) return {KvCacheStorage::Fp8KeyNvfp4Value};
-    if (choice == KvChoice::Vq2) return {KvCacheStorage::Vq2};
     if (choice == KvChoice::K4V2) return {KvCacheStorage::Q4KeyVq2Value};
     return {KvCacheStorage::BFloat16,     KvCacheStorage::Bf16Packed,    KvCacheStorage::Int8Group64,
             KvCacheStorage::Fp8E4M3Row256, KvCacheStorage::Nvfp4Group16,
-            KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
-            KvCacheStorage::Q4KeyVq2Value};
+            KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Q4KeyVq2Value};
 }
 
 template <class Case>

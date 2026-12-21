@@ -1,11 +1,9 @@
 #pragma once
 
 // VQ2 attention's route templates (the grouped decode/verification route and the prompt route), shared by
-// launch.cu and the translation units that instantiate them: the grouped route of a key codec each (grouped_vq2.cu,
-// grouped_q4.cu) and the prompt route of a key codec and head geometry each (prompt_<codec>_<geometry>.cu). One
-// launch.cu compiled about 550 kernels (2 codecs x 3 head geometries x every width, batch, mask, tree and prompt
-// shape) in one 619 s job, the build's longest (Ninja, 2026-10-28); a prompt route per codec still took 405 s, the
-// longest jobs of a clean build (2026-12-07). Split, they compile in parallel. The same kernels either way.
+// launch.cu and the translation units that instantiate them: the grouped route (grouped.cu) and the prompt route of
+// a head geometry each (prompt_<geometry>.cu), which compile in parallel: in one unit with launch.cu they were the
+// build's longest job (2026-10-28, 2026-12-07).
 
 #include "core/device.h"
 #include "core/pdl.cuh"
@@ -42,10 +40,8 @@ struct VqKvCausalPlan {
 };
 
 // The grouped route over the planned partials, and the prompt route (a wide call's tiles).
-template <KVCacheVqKeyCodec Codec>
 void vq_grouped_attention(const CausalAttentionOperands& p, const VqKvCacheView& cache, const VqKvCausalPlan& vq,
                           CausalPartialView partial, cudaStream_t stream);
-template <KVCacheVqKeyCodec Codec>
 void vq_prompt_attention(const CausalAttentionOperands& p, const VqKvCacheView& cache, const VqKvCausalPlan& vq,
                          const KVCacheVqStaging* staging, WorkspaceArena& workspace, cudaStream_t stream);
 
@@ -54,26 +50,12 @@ namespace vq_routes {
 // The natural merge of the grouped kernels applies the inverse rotation over whole rows.
 using VqMergeSchedule = Int8KvMergeSchedule<256>;
 
-// Keys per tile of the grouped kernel. A 64-key tile halves the number of tiles and their barriers,
-// which is worth 7-11 % on vq2 where a block already has the SM to itself (the sixteen-column CTA,
-// measured at 2-8K keys: W=16 takes 1.71x INT8 against 1.89x at 32 keys, B=1). It is not worth it
-// anywhere else: an eight-column block loses its second CTA per SM to the extra shared memory and
-// slows by 13-44 %, and single-token decode would lose it too. So 64 keys need the sixteen-warp CTA
-// (above 64 query rows), and must fit one block: k4v2's 130-byte K rows never do at that width, so
-// it keeps 32 everywhere.
-template <class Geometry, int Tokens, KVCacheVqKeyCodec Codec>
-inline constexpr int kVqGroupedKeyRows =
-    kVqGroupedWarps<Geometry, Tokens> == 16 &&
-            vq_kv_grouped_smem_bytes<Codec, 64, Tokens, Geometry::GroupSize>() <=
-                      kVqGroupedSmemLimit
-        ? 64
-        : 32;
-
-template <class G, KVCacheVqKeyCodec Codec, int Tokens, bool MultiBatch, bool Masked, bool Parallel>
+template <class G, int Tokens, bool MultiBatch, bool Masked, bool Parallel>
 void grouped(const CausalAttentionOperands& p, const VqKvCacheView& cache,
              CausalKvPartition partition, int window_splits, int row_splits, int splits,
              CausalPartialView partial, cudaStream_t stream) {
-    using Shape            = VqKvGroupedShape<Codec, kVqGroupedKeyRows<G, Tokens, Codec>>;
+    using Shape            = VqKvGroupedShape;
+    static_assert(vq_kv_grouped_smem_bytes<Tokens, G::GroupSize>() <= kVqGroupedSmemLimit);
     constexpr int kThreads = kVqGroupedWarps<G, Tokens> * 32;
     validate_vq_causal_operands<G>(p, cache);
     if ((!Parallel && p.width != Tokens) || MultiBatch != (p.batch > 1) ||
@@ -94,8 +76,7 @@ void grouped(const CausalAttentionOperands& p, const VqKvCacheView& cache,
         throw std::invalid_argument("VQ grouped attention: this route has no tree");
     const auto launch = [&]<bool Tree>() {
         constexpr auto kernel =
-            vq_kv_grouped_kernel<G, Tokens, MultiBatch, Masked, Codec,
-                                 kVqGroupedKeyRows<G, Tokens, Codec>, Parallel, Tree>;
+            vq_kv_grouped_kernel<G, Tokens, MultiBatch, Masked, Parallel, Tree>;
         static const auto status = cudaFuncSetAttribute(
             kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Shape::kArenaBytes);
         CUDA_CHECK(status);
@@ -122,14 +103,14 @@ void grouped(const CausalAttentionOperands& p, const VqKvCacheView& cache,
         p, cache.valid_columns, vq_merge_partition(splits), partial, stream);
 }
 
-template <class G, KVCacheVqKeyCodec Codec>
+template <class G>
 void grouped_routes(const CausalAttentionOperands& p, const VqKvCacheView& cache,
                     const VqKvCausalPlan& vq, CausalPartialView partial, cudaStream_t stream) {
     const CausalKvPartition partition = vq.plan.partition;
     const auto batch = [&]<int Tokens, bool Parallel>() {
         const bool masked = cache.valid_columns != nullptr;
         const auto run    = [&]<bool MultiBatch, bool Masked>() {
-            grouped<G, Codec, Tokens, MultiBatch, Masked, Parallel>(
+            grouped<G, Tokens, MultiBatch, Masked, Parallel>(
                 p, cache, partition, vq.window_splits, vq.row_splits, vq.splits, partial, stream);
         };
         if (p.batch == 1) {
@@ -171,7 +152,7 @@ void grouped_routes(const CausalAttentionOperands& p, const VqKvCacheView& cache
     throw std::logic_error("VQ grouped plan exceeds the selected token tile");
 }
 
-template <class G, KVCacheVqKeyCodec Codec>
+template <class G>
 void prompt(const CausalAttentionOperands& p, const VqKvCacheView& cache,
             const KVCacheVqStaging* staging, std::size_t split_budget, bool pv8,
             WorkspaceArena& workspace, cudaStream_t stream) {
@@ -190,8 +171,8 @@ void prompt(const CausalAttentionOperands& p, const VqKvCacheView& cache,
                 : VqPromptStaging{nullptr, nullptr, nullptr, nullptr};
     const auto launch_prompt = [&]<int Warps, bool Split, bool Pv8, int Bc, class Metadata>(
                                    Metadata metadata) {
-        using Shape           = VqPromptShape<Codec, Warps, Bc>;
-        constexpr auto kernel = vq_prompt_kernel<G, Metadata, Codec, Warps, Split, Pv8, Bc>;
+        using Shape           = VqPromptShape<Warps, Bc>;
+        constexpr auto kernel = vq_prompt_kernel<G, Metadata, Warps, Split, Pv8, Bc>;
         static const auto status = cudaFuncSetAttribute(
             kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, Shape::SmemBytes);
         CUDA_CHECK(status);
@@ -253,37 +234,15 @@ void prompt(const CausalAttentionOperands& p, const VqKvCacheView& cache,
 
 } // namespace vq_routes
 
-template <KVCacheVqKeyCodec Codec>
-void vq_grouped_attention(const CausalAttentionOperands& p, const VqKvCacheView& cache, const VqKvCausalPlan& vq,
-                          CausalPartialView partial, cudaStream_t stream) {
-    with_causal_geometry(p.query_heads, [&]<class G>() { vq_routes::grouped_routes<G, Codec>(p, cache, vq, partial, stream); });
-}
-
-template <KVCacheVqKeyCodec Codec>
-void vq_prompt_attention(const CausalAttentionOperands& p, const VqKvCacheView& cache, const VqKvCausalPlan& vq,
-                         const KVCacheVqStaging* staging, WorkspaceArena& workspace, cudaStream_t stream) {
-    with_causal_geometry(p.query_heads, [&]<class G>() {
-        vq_routes::prompt<G, Codec>(p, cache, staging, vq.prompt_split_workspace_bytes, vq.prompt_pv8, workspace, stream);
-    });
-}
-
-// Instantiated in grouped_vq2.cu and grouped_q4.cu.
-extern template void vq_grouped_attention<KVCacheVqKeyCodec::Vq2>(const CausalAttentionOperands&, const VqKvCacheView&,
-                                                                  const VqKvCausalPlan&, CausalPartialView, cudaStream_t);
-extern template void vq_grouped_attention<KVCacheVqKeyCodec::Q4>(const CausalAttentionOperands&, const VqKvCacheView&,
-                                                                 const VqKvCausalPlan&, CausalPartialView, cudaStream_t);
-
-// Instantiated in prompt_<codec>_<geometry>.cu; vq_prompt_attention, their dispatch, is launch.cu's.
-#define INFERNIX_VQ_PROMPT_EXTERN(G, CODEC)                                                                            \
-    extern template void vq_routes::prompt<G, KVCacheVqKeyCodec::CODEC>(                                               \
+// Instantiated in prompt_<geometry>.cu; vq_prompt_attention, their dispatch, is launch.cu's, and
+// vq_grouped_attention is grouped.cu's.
+#define INFERNIX_VQ_PROMPT_EXTERN(G)                                                                                   \
+    extern template void vq_routes::prompt<G>(                                                                         \
         const CausalAttentionOperands&, const VqKvCacheView&, const KVCacheVqStaging*, std::size_t, bool,              \
         WorkspaceArena&, cudaStream_t)
-INFERNIX_VQ_PROMPT_EXTERN(CausalD256H24Kv4, Vq2);
-INFERNIX_VQ_PROMPT_EXTERN(CausalD256H16Kv2, Vq2);
-INFERNIX_VQ_PROMPT_EXTERN(CausalD256H32Kv2, Vq2);
-INFERNIX_VQ_PROMPT_EXTERN(CausalD256H24Kv4, Q4);
-INFERNIX_VQ_PROMPT_EXTERN(CausalD256H16Kv2, Q4);
-INFERNIX_VQ_PROMPT_EXTERN(CausalD256H32Kv2, Q4);
+INFERNIX_VQ_PROMPT_EXTERN(CausalD256H24Kv4);
+INFERNIX_VQ_PROMPT_EXTERN(CausalD256H16Kv2);
+INFERNIX_VQ_PROMPT_EXTERN(CausalD256H32Kv2);
 #undef INFERNIX_VQ_PROMPT_EXTERN
 
 } // namespace infernix::ops::detail

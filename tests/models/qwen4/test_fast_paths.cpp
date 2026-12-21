@@ -65,13 +65,13 @@ int main() {
     failures += check(!q::fast_path_applies(FastPath::GdnConvFused, {DenseKernels::Bf16, true, KvCacheStorage::Int8Group64}, options),
                       "gdn-conv-fused has no kernels for BF16 dense weights");
     failures += check(q::fast_path_applies(FastPath::QsaPrepareFused, dense8, options), "qsa-prepare-fused runs on INT8 KV");
-    failures += check(!q::fast_path_applies(FastPath::QsaPrepareFused, {DenseKernels::Q8, true, KvCacheStorage::Vq2}, options),
-                      "qsa-prepare-fused has no VQ2 kernel");
+    failures += check(!q::fast_path_applies(FastPath::QsaPrepareFused, {DenseKernels::Q8, true, KvCacheStorage::Q4KeyVq2Value}, options),
+                      "qsa-prepare-fused has no K4V2 kernel");
 
     // The kernel paths are qualified with Q8 dense weights and 4-bit experts on every KV format their
-    // kernels serve: qsa-prepare-fused has none for VQ2 or K4V2.
+    // kernels serve: qsa-prepare-fused has none for K4V2.
     for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                                    KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                                    KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
                                     KvCacheStorage::Q4KeyVq2Value}) {
         const FastPathConfiguration config{DenseKernels::Q8, true, kv};
         failures += check(q::fast_path_qualified(FastPath::Q8SlicedK, config) &&
@@ -84,7 +84,7 @@ int main() {
     // Dense8 at 16-bit expert activations (--a16-activations, --a8-activations) keeps Dense8's paths: they change
     // no expert kernel.
     for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                                    KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                                    KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
                                     KvCacheStorage::Q4KeyVq2Value}) {
         for (const FastPath path : {FastPath::Q8SlicedK, FastPath::GdnConvFused, FastPath::QsaPrepareFused,
                                     FastPath::AdaptiveSpeculation, FastPath::DFlash2Pairs, FastPath::FreeCacheResume,
@@ -100,7 +100,7 @@ int main() {
     // fp8-a8-pair runs on recipe C (FP8 dense, 16-bit expert activations) where its own decode gate
     // passed; INT8, which fails its tail, by the owner's decision (2026-10-24).
     for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                                    KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                                    KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
                                     KvCacheStorage::Q4KeyVq2Value})
         failures += check(q::fast_path_qualified(FastPath::Fp8A8Pair, {DenseKernels::Fp8Row, false, kv}),
                           "fp8-a8-pair is registered on recipe C with every KV format");
@@ -110,7 +110,7 @@ int main() {
     // The request-coupling paths are qualified with Q8 dense weights and 4-bit experts on every KV
     // format: speculation and cache resume by their joint arm, preemption by its increment arm.
     for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                                    KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                                    KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
                                     KvCacheStorage::Q4KeyVq2Value}) {
         const FastPathConfiguration config{DenseKernels::Q8, true, kv};
         for (const FastPath path : {FastPath::AdaptiveSpeculation, FastPath::FreeCacheResume, FastPath::Preemption}) {
@@ -196,7 +196,7 @@ int main() {
                           !q::fast_path_applies(FastPath::Fp8A8Pair, mxfp8, options),
                       "fp8-a8-pair-block32 does not serve MXFP8 dense weights");
     for (const KvCacheStorage kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                                    KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                                    KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
                                     KvCacheStorage::Q4KeyVq2Value}) {
         for (const DenseKernels dense : {DenseKernels::Fp8Row, DenseKernels::Mxfp8}) {
             failures += check(q::fast_path_qualified(FastPath::Fp8A8PairBlock32, {dense, false, kv}) ==
@@ -215,7 +215,7 @@ int main() {
     selection.paths = {FastPath::ExpertA4Residual};
     // Every KV format, BF16 by its precise-reference gates on FP4-Local (the same expert kernels as recipe C).
     for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
                           KvCacheStorage::Q4KeyVq2Value}) {
         failures += check(q::fast_path_qualified(FastPath::ExpertA4Residual, {DenseKernels::Fp8Row, false, kv}),
                           "expert-a4-residual is qualified on recipe C with every KV format");
@@ -233,7 +233,7 @@ int main() {
     // is registered on both with every KV format (the owner's rule, 2026-12-06: Dense8, then the bit-exact artifact once
     // timed); the narrow decode form (Flash-Next's geometry only) does not apply.
     for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
                           KvCacheStorage::Q4KeyVq2Value}) {
         for (const DenseKernels dense : {DenseKernels::Q8, DenseKernels::Bf16}) {
             const FastPathConfiguration moe35b{dense, false, kv, q::kQwen4MoeHidden};
@@ -283,7 +283,7 @@ int main() {
     failures += check(selection.forward().expert_a4_narrow && selection.forward().expert_a4_terms == 2,
                       "expert-a4-residual-decode combines with expert-a4-residual");
     for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
                           KvCacheStorage::Q4KeyVq2Value}) {
         for (const DenseKernels dense : {DenseKernels::Fp8Row, DenseKernels::Mxfp8}) {
             failures += check(!q::fast_path_qualified(FastPath::ExpertA4ResidualDecode, {dense, false, kv}),
@@ -299,7 +299,7 @@ int main() {
                           !q::fast_path_applies(FastPath::SampledMtpDrafts, dense8, options),
                       "sampled-mtp-drafts applies with the MTP drafter only");
     for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
                           KvCacheStorage::Q4KeyVq2Value}) {
         failures += check(q::fast_path_qualified(FastPath::SampledMtpDrafts, {DenseKernels::Q8, true, kv}),
                           "sampled-mtp-drafts is qualified on Dense8 with every KV format");
@@ -309,7 +309,7 @@ int main() {
     const DenseKernels kGgml = DenseKernels::Ggml;
     const DenseKernels kBf16 = DenseKernels::Bf16;
     for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
                           KvCacheStorage::Q4KeyVq2Value}) {
         const FastPathConfiguration iq3s{kGgml, false, kv};
         const FastPathConfiguration fp8{kBf16, false, kv};
@@ -364,7 +364,7 @@ int main() {
                       "ggml-bf16-prefill sets its route flag for prefill calls only");
     failures += check(!selection.request_invariant(), "ggml-bf16-prefill couples a prompt to its call boundaries");
     for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
                           KvCacheStorage::Q4KeyVq2Value}) {
         failures += check(q::fast_path_qualified(FastPath::GgmlBf16Prefill, {kGgml, false, kv}),
                           "ggml-bf16-prefill is qualified on GGUF imports with every KV format");
@@ -382,7 +382,7 @@ int main() {
     failures += check(!q::fast_path_applies(FastPath::AdaptiveSpeculation, dense8, dflash2),
                       "adaptive-speculation (MTP pairs) does not apply with the DFlash2 drafter");
     for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
                           KvCacheStorage::Q4KeyVq2Value}) {
         for (const DenseKernels dense : {DenseKernels::Q8, DenseKernels::Bf16, DenseKernels::Fp8Row, DenseKernels::Ggml,
                                          DenseKernels::Mxfp8}) {
@@ -429,7 +429,7 @@ int main() {
                           !q::fast_path_applies(FastPath::PrefillGroups, dense8, one),
                       "prefill-groups applies with two or more lanes only");
     for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                          KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
                           KvCacheStorage::Q4KeyVq2Value}) {
         // Registered where it was timed: QAD Dense8's configuration (MXFP8 dense, 4-bit experts), every format.
         failures += check(q::fast_path_qualified(FastPath::PrefillGroups, {DenseKernels::Mxfp8, true, kv}) &&
@@ -466,7 +466,7 @@ int main() {
     for (const DenseKernels dense : {DenseKernels::Fp8Row, DenseKernels::Mxfp8}) {
         for (const bool a4 : {false, true}) {
             for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                                  KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                                  KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
                                   KvCacheStorage::Q4KeyVq2Value}) {
                 const bool measured = dense == DenseKernels::Mxfp8 && kv != KvCacheStorage::BFloat16;
                 failures += check(q::fast_path_qualified(FastPath::F16AccumulatePrefill, {dense, a4, kv}) == measured,
@@ -495,7 +495,7 @@ int main() {
     for (const DenseKernels dense : {DenseKernels::Q8, DenseKernels::Bf16, DenseKernels::Fp8Row, DenseKernels::Mxfp8}) {
         for (const bool a4 : {false, true}) {
             for (const auto kv : {KvCacheStorage::BFloat16, KvCacheStorage::Int8Group64, KvCacheStorage::Fp8E4M3Row256,
-                                  KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value, KvCacheStorage::Vq2,
+                                  KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value,
                                   KvCacheStorage::Q4KeyVq2Value}) {
                 // NVIDIA NVFP4 Dense8 (Q8 dense, 4-bit expert activations, its screen fitted at load) since 2026-12-14.
                 const bool measured = (dense == DenseKernels::Mxfp8 || (dense == DenseKernels::Q8 && a4)) &&

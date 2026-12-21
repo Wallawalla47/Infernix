@@ -52,7 +52,7 @@ __device__ __forceinline__ std::size_t kv_row(const KvView& kv, int lane, int he
 // words): the BF16 instances carry no codec code.
 inline bool quantized_pool(const AttentionArgs& a) { return a.kv.codec != KvCodec::Bf16; }
 
-// Whether a visit's pool holds rotated codes (vq2, k4v2): its scores and P x V run in the rotated domain (the rows'
+// Whether a visit's pool holds rotated codes (k4v2): its scores and P x V run in the rotated domain (the rows'
 // q' = kv_rotate_query(q), the cached S c), and its output is o = 2^-4 H128 o'.
 __host__ __device__ __forceinline__ bool rotated_pool(const AttentionArgs& a) {
     return a.layer.full && rotated(a.kv.codec);

@@ -1,5 +1,6 @@
 #include "models/mistral5/program/program.h"
 
+#include "core/kv_window_image.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/prefix_cache/periodic_save.h"
 #include "runtime/prefix_cache/prefix_holds.h"
@@ -16,10 +17,7 @@ std::size_t ProgramLayout::prefix_image_bytes() const noexcept {
     std::size_t bytes = mtp ? carry.region.bytes : 0;
     for (const auto& p : state.recurrent.conv) { bytes += p.bytes; }
     for (const auto& p : state.recurrent.recurrent) { bytes += p.bytes; }
-    for (const auto& w : state.windows) {
-        bytes += w.k.region.bytes + w.v.region.bytes + w.ks.region.bytes + w.vs.region.bytes + w.tags.region.bytes;
-    }
-    return bytes / lanes;
+    return bytes / lanes + state.windows.size() * kv_window_image_bytes(1);
 }
 
 void Program::start_prefix(const ContextCacheOptions& o) {
@@ -37,10 +35,11 @@ void Program::start_prefix(const ContextCacheOptions& o) {
         part(state.history, 2);
         part(state.recurrent, 3);
     }
-    for (const auto& w : plan_.state.windows) {
-        for (const auto& p : {w.k, w.v, w.ks, w.vs, w.tags}) { part(p.bind(backing_), 3); }
-    }
     if (plan_.mtp) { part(plan_.carry.bind(backing_), 1); }
+    for (const auto& w : plan_.state.windows) {
+        images.windows.push_back({w.k.bind(backing_), w.v.bind(backing_), w.ks.bind(backing_), w.vs.bind(backing_),
+                                  w.tags.bind(backing_), {}});
+    }
     if (images.image_bytes() != plan_.prefix_image_bytes()) { throw std::logic_error("prefix image extent"); }
     paged::PrefixCacheConfig config;
     config.model_name = "Mistral 5";

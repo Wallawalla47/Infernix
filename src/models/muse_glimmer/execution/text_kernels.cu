@@ -359,7 +359,6 @@ void coded_rows(ops::inkling2::KvCodec codec, const Tensor& packed, Tensor& q, c
         case KvCodec::Nvfp4G16: return coded_rows_kernel<KvCodec::Nvfp4G16>;
         case KvCodec::Fp8KeyNvfp4V: return coded_rows_kernel<KvCodec::Fp8KeyNvfp4V>;
         case KvCodec::Bf16Packed: return coded_rows_kernel<KvCodec::Bf16Packed>;
-        case KvCodec::Vq2: return coded_rows_kernel<KvCodec::Vq2>;
         case KvCodec::Q4KeyVq2V: return coded_rows_kernel<KvCodec::Q4KeyVq2V>;
         default: throw std::invalid_argument("Muse Glimmer: not a coded KV format");
         }

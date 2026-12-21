@@ -716,7 +716,7 @@ void dspine2_qsa_attention(const Tensor& q, const Tensor& block_k, const Tensor&
     case KvCacheStorage::Fp8E4M3Row256: split.template operator()<KvCacheStorage::Fp8E4M3Row256>(); break;
     case KvCacheStorage::Nvfp4Group16: split.template operator()<KvCacheStorage::Nvfp4Group16>(); break;
     case KvCacheStorage::Fp8KeyNvfp4Value: split.template operator()<KvCacheStorage::Fp8KeyNvfp4Value>(); break;
-    default: fail(op, "the vector-quantized KV storages (vq2, k4v2) are not read by the DSpine2 drafter");
+    default: fail(op, "the vector-quantized KV storage (k4v2) is not read by the DSpine2 drafter");
     }
     CUDA_CHECK(cudaGetLastError());
     launch(qsa_combine_kernel, dim3(16, static_cast<unsigned>(R)), 256, 0, stream, cbf(q), cbf(block_k), cbf(key_value),

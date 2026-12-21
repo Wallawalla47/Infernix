@@ -147,7 +147,10 @@ int main() {
     now += format_lines("fp8", make_fp8_kv_causal_plan, fp8_kv_workspace_bytes);
     now += format_lines("int8", make_int8_kv_causal_plan, int8_kv_workspace_bytes);
     now += format_lines("k8v4", make_k8v4_kv_causal_plan, k8v4_kv_workspace_bytes);
-    now += format_lines("nvfp4", make_nvfp4_kv_causal_plan, nvfp4_kv_workspace_bytes);
+    now += format_lines("nvfp4", make_nvfp4_kv_causal_plan,
+                        [](int heads, int batch, int low, int high, CausalAttentionExecutionEnvelope envelope, int sms) {
+                            return nvfp4_kv_workspace_bytes(heads, heads == 24 ? 4 : 2, batch, low, high, envelope, sms);
+                        });
     const std::filesystem::path golden =
         std::filesystem::path(INFERNIX_SOURCE_DIR) / "tests" / "fixtures" / "causal_cache_plans.golden.txt";
     if (const char* update = std::getenv("INFERNIX_UPDATE_GOLDEN"); update != nullptr && *update == '1') {

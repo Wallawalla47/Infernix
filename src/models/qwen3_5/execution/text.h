@@ -277,8 +277,9 @@ public:
     // QK-02, the pair window: an exact prefix-cache tap at `position` inside this call's one window, taken without
     // splitting it. The GDN layers run their convolution and recurrence over the columns before the tap from the
     // source slot into `slot` (the tap's state image), then over the rest from `slot` into the destination; the tap
-    // image also takes the continuation hidden at position - 1 and, with a drafter, its local ring as the columns
-    // before the tap leave it. Every projection, attention and FFN runs once over the whole window. -1: none.
+    // image also takes the continuation hidden at position - 1, the KV window and, with a drafter, its local ring as
+    // the columns before the tap leave it. Every projection, attention and FFN runs once over the whole window. -1:
+    // none.
     void set_prefill_pair_tap(std::int64_t position, std::int32_t slot) noexcept {
         prefill_pair_frontier_ = position;
         prefill_pair_slot_     = slot;

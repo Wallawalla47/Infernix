@@ -275,7 +275,7 @@ bool PrefixCache::capture(std::uint32_t lane, Capture&& capture, cudaStream_t pr
         const std::uint32_t tail_group = tail ? slab_group(image.get().slabs.back()) : 0U;
         pending.events.reserve(lanes_->layout().groups());
         for (std::uint32_t g = 0; g < lanes_->layout().groups(); ++g) {
-            copy_capture_group(g, lane, destination, tail_record, tail_group, tail_page);
+            copy_capture_group(g, lane, pending.capture.frontier, destination, tail_record, tail_group, tail_page);
             cudaEvent_t event = take_event();
             pending.events.push_back(event); // reserved
             CUDA_CHECK(cudaEventRecord(event, transfer_));
@@ -303,8 +303,8 @@ std::vector<std::byte*> PrefixCache::image_segments(const pc::HostImageReservati
     return segments;
 }
 
-void PrefixCache::copy_capture_group(std::uint32_t group, std::uint32_t lane, const HostImage& destination,
-                                     std::byte* tail_record, std::uint32_t tail_group,
+void PrefixCache::copy_capture_group(std::uint32_t group, std::uint32_t lane, std::uint32_t frontier,
+                                     const HostImage& destination, std::byte* tail_record, std::uint32_t tail_group,
                                      std::optional<DeviceKVPageHandle> tail_page) {
     const StateImageLayout& layout = lanes_->layout();
     // KV layer of the group: attention layers in order, then MTP's (when the model keeps one).
@@ -325,7 +325,7 @@ void PrefixCache::copy_capture_group(std::uint32_t group, std::uint32_t lane, co
         const DeviceKVPageHandle pages[1]  = {*tail_page};
         pool_->copy_to_host_records(pages, records, groups, host_.page, planes.begin, planes.end, transfer_);
     }
-    lanes_->copy_group_to_host(group, lane, destination, transfer_);
+    lanes_->copy_group_to_host(group, lane, frontier, destination, transfer_);
 }
 
 std::optional<pc::SnapshotRef> PrefixCache::published_opener(std::uint64_t id) const {
@@ -380,7 +380,7 @@ std::optional<std::uint64_t> PrefixCache::open_staged_capture(bool tail, double 
     // Held until the staged capture is listed: an event that cannot be created, or the map's node, would otherwise
     // lose the reservation (and the events taken) until clear().
     pc::HostImageHold image(*index_, std::move(*reserved));
-    StagedCapture staged{{}, tail, {}, 0, superseded};
+    StagedCapture staged{.tail = tail, .superseded = superseded};
     try {
         staged.events.reserve(lanes_->layout().groups());
         for (std::uint32_t g = 0; g < lanes_->layout().groups(); ++g) { staged.events.push_back(take_event()); }
@@ -395,19 +395,20 @@ std::optional<std::uint64_t> PrefixCache::open_staged_capture(bool tail, double 
     }
 }
 
-void PrefixCache::capture_group(std::uint64_t staged, std::uint32_t group, std::uint32_t lane,
+void PrefixCache::capture_group(std::uint64_t staged, std::uint32_t group, std::uint32_t lane, std::uint32_t frontier,
                                 std::optional<DeviceKVPageHandle> tail_page, cudaStream_t producer) {
     StagedCapture& s = staged_.at(staged);
-    if (group != s.copied || tail_page.has_value() != s.tail) {
+    if (group != s.copied || tail_page.has_value() != s.tail || (group != 0 && frontier != s.frontier)) {
         throw std::logic_error("Qwen4 prefix cache: a staged capture's groups are copied out of order");
     }
+    s.frontier = frontier;
     cudaEvent_t start = take_event();
     CUDA_CHECK(cudaEventRecord(start, producer));
     CUDA_CHECK(cudaStreamWaitEvent(transfer_, start, 0));
     recycle(start);
     const std::vector<std::byte*> segments = image_segments(s.image);
-    copy_capture_group(group, lane, HostImage{segments, host_.slab_bytes}, s.tail ? slab(s.image.slabs.back()) : nullptr,
-                       s.tail ? slab_group(s.image.slabs.back()) : 0U, tail_page);
+    copy_capture_group(group, lane, frontier, HostImage{segments, host_.slab_bytes},
+                       s.tail ? slab(s.image.slabs.back()) : nullptr, s.tail ? slab_group(s.image.slabs.back()) : 0U, tail_page);
     CUDA_CHECK(cudaEventRecord(s.events[group], transfer_));
     ++s.copied;
 }
@@ -419,8 +420,9 @@ std::span<const cudaEvent_t> PrefixCache::staged_events(std::uint64_t staged) co
 void PrefixCache::commit_staged_capture(std::uint64_t staged, Capture&& capture) {
     const auto found = staged_.find(staged);
     if (found == staged_.end() || found->second.copied != lanes_->layout().groups() ||
-        found->second.tail != !capture.tail.empty() || capture.tail.size() >= pc::kBlockTokens) {
-        throw std::logic_error("Qwen4 prefix cache: a staged capture is committed incomplete or with another tail");
+        found->second.tail != !capture.tail.empty() || capture.tail.size() >= pc::kBlockTokens ||
+        found->second.frontier != capture.frontier) {
+        throw std::logic_error("Qwen4 prefix cache: a staged capture is committed incomplete, or with another tail or frontier");
     }
     StagedCapture s = std::move(found->second);
     staged_.erase(found);
@@ -806,8 +808,10 @@ RestoreTicket PrefixCache::submit_restore() {
     if (!restore_.open) { throw std::logic_error("Qwen4 prefix cache: no restore is open"); }
     const StateImageLayout& layout = lanes_->layout();
     std::vector<const std::byte*> segments;
+    std::uint32_t frontier = 0; // the restored image's
     if (restore_.image) {
         const pc::SnapshotView view = index_->snapshot(*restore_.image);
+        frontier                    = view.frontier;
         for (std::uint32_t i = 0; i < host_.image_slabs; ++i) { segments.push_back(slab(view.host_slabs[i])); }
     }
     const HostImageConst image{segments, host_.slab_bytes};
@@ -822,7 +826,7 @@ RestoreTicket PrefixCache::submit_restore() {
             const PlaneRange planes = kv_layer_planes(geometry_, attention++);
             copy_pages_from_host(restore_.pages, planes.begin, planes.end, restore_stream_);
         }
-        if (restore_.image) { lanes_->copy_group_from_host(g, image, restore_.image_lane, restore_stream_); }
+        if (restore_.image) { lanes_->copy_group_from_host(g, image, restore_.image_lane, frontier, restore_stream_); }
         cudaEvent_t event = take_event();
         CUDA_CHECK(cudaEventRecord(event, restore_stream_));
         restore_.events.push_back(event);
