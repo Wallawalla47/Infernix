@@ -4,8 +4,10 @@
 #include "infernix/types.h"
 #include "runtime/engine/kv_capacity.h"
 
+#include <algorithm>
 #include <condition_variable>
 #include <cstdint>
+#include <deque>
 #include <exception>
 #include <future>
 #include <memory>
@@ -74,8 +76,12 @@ public:
         job->options                    = std::move(options);
         std::future<ScoreResult> result = job->promise.get_future();
         {
+            // Waiting callers take the slot in the order they came. Until then their windows stay readable in
+            // waiting_, so the running one can keep the beginning it shares with the next (expect_score).
             std::unique_lock queue_lock(queue_mutex_);
-            queue_cv_.wait(queue_lock, [&] { return stopping_ || !active_; });
+            waiting_.push_back(job.get());
+            queue_cv_.wait(queue_lock, [&] { return stopping_ || (!active_ && waiting_.front() == job.get()); });
+            waiting_.erase(std::find(waiting_.begin(), waiting_.end(), job.get()));
             if (stopping_) { throw EngineStopping("causal scoring engine is stopping"); }
             active_ = true;
             job_    = std::move(job);
@@ -137,6 +143,14 @@ private:
                 ScoreResult result;
                 {
                     std::scoped_lock lock(execution_mutex_);
+                    if constexpr (requires(ScoreOptions o) {
+                                      instance_.program->expect_score(job->prompt, &job->prompt, 1U, &o);
+                                  }) {
+                        std::lock_guard waiting(queue_mutex_);
+                        const Job* next = waiting_.empty() ? nullptr : waiting_.front();
+                        instance_.program->expect_score(job->prompt, next ? &next->prompt : nullptr,
+                                                        next ? next->first_target : 0, next ? &next->options : nullptr);
+                    }
                     result = instance_.program->causal_score(std::move(job->prompt),
                                                              job->first_target, job->options);
                 }
@@ -157,6 +171,7 @@ private:
     mutable std::mutex queue_mutex_;
     std::condition_variable queue_cv_; // the worker's job and the callers' slot
     std::unique_ptr<Job> job_;
+    std::deque<const Job*> waiting_; // callers without the slot, first come first (queue_mutex_)
     bool active_ = false; // a call owns the slot, from its job's acceptance to its result (queue_mutex_)
     bool stopping_ = false;
     std::thread worker_;

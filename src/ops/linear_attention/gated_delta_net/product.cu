@@ -30,10 +30,13 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
 // Give each warp two state rows and fetch eight independent inputs.
 // State updates remain serial. Each lane owns four consecutive keys.
 inline constexpr int kPromptRows = 2, kPromptColumns = 8;
+// Packets of four tokens: the next one's loads are issued before the current one is computed, so the serial updates
+// cover their latency (240 registers, as many blocks an SM as one packet of eight at 172).
+inline constexpr int kPromptPacket = 4;
 template <int Warps>
 __global__ void __launch_bounds__(kWarpSize * Warps, 8 / Warps)
     gdp_recurrent_prompt_kernel(GdpDirectAccess access, std::int32_t width) {
-    constexpr int Rows = kPromptRows, Columns = kPromptColumns;
+    constexpr int Rows = kPromptRows, Columns = kPromptPacket;
     auto coord = access.coordinates();
     coord.dv_base = (blockIdx.z * Warps + threadIdx.y) * Rows;
     pdl::enter_streaming();
@@ -42,17 +45,14 @@ __global__ void __launch_bounds__(kWarpSize * Warps, 8 / Warps)
     for (int r = 0; r < Rows; ++r) {
         load_qk_lane(state[r], access.state_read_base(coord) + (coord.dv_base + r) * kStateDim, coord.dqk_base);
     }
-    // Fetch independent columns together. Only the final group can
-    // be short. Clamp its unused fetches to the last valid column.
-    for (int start = 0; start < width;) {
-        struct Packet {
-            RawQkLane key[kGdpSteps], q;
-            float v[kGdpSteps], beta[kGdpSteps], g;
-        } input[Columns];
-        const int count = min(width - start, Columns);
+    struct Packet {
+        RawQkLane key[kGdpSteps], q;
+        float v[kGdpSteps], beta[kGdpSteps], g;
+    };
+    const auto fetch = [&](Packet (&input)[Columns], int start) {
 #pragma unroll
         for (int col = 0; col < Columns; ++col) {
-            const int t = start + min(col, count - 1);
+            const int t = min(start + col, width - 1);
             auto& in = input[col];
             access.gates(coord, t, in.g, in.beta);
 #pragma unroll
@@ -63,10 +63,12 @@ __global__ void __launch_bounds__(kWarpSize * Warps, 8 / Warps)
             }
             in.q = load_raw_qk_lane(access.query_ptr(coord, t), coord.dqk_base);
         }
+    };
+    const auto compute = [&](Packet (&input)[Columns], int start) {
 #pragma unroll
         for (int col = 0; col < Columns; ++col) {
-            if (col >= count) { continue; }
             const int t = start + col;
+            if (t >= width) { continue; }
             auto& in = input[col];
 #pragma unroll
             for (int j = 0; j < kGdpSteps; ++j) {
@@ -75,7 +77,6 @@ __global__ void __launch_bounds__(kWarpSize * Warps, 8 / Warps)
                 else { apply_gdp_step<false>(state, in.key[j].value, in.v[j], 1.0f, in.beta[j]); }
             }
             normalize_qk_lane<true>(in.q.value, coord.lane);
-            // Same XOR tree as the four-row reduce-scatter.
 #pragma unroll
             for (int r = 0; r < Rows; ++r) {
                 float sum = 0.0f;
@@ -87,7 +88,14 @@ __global__ void __launch_bounds__(kWarpSize * Warps, 8 / Warps)
                 }
             }
         }
-        start += count;
+    };
+    Packet packets[2][Columns];
+    fetch(packets[0], 0);
+    for (int start = 0; start < width; start += 2 * Columns) {
+        if (start + Columns < width) { fetch(packets[1], start + Columns); }
+        compute(packets[0], start);
+        if (start + 2 * Columns < width) { fetch(packets[0], start + 2 * Columns); }
+        if (start + Columns < width) { compute(packets[1], start + Columns); }
     }
 #pragma unroll
     for (int r = 0; r < Rows; ++r) {

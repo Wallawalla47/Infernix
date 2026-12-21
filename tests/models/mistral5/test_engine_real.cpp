@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
+#include <future>
 #include <numeric>
 #include <stdexcept>
 #include <string_view>
@@ -163,6 +164,23 @@ void run_shared(EngineOptions options) {
     check(same(score(target).first, fresh), "the longer beginning differs after it");
     std::printf("whole window %.2f s, continued %.2f s\n", whole, rest);
     check(rest < 0.6 * whole, "the shared beginning was computed again");
+    // Two windows waiting together: the first may keep what the second shares while it runs. Same bits as alone.
+    const auto left = window(6000, 50, 11), right = window(6000, 60, 12);
+    const auto alone = [&](const std::vector<TokenId>& ids) {
+        (void)score(other);
+        return score(ids).first;
+    };
+    const auto left_alone = alone(left), right_alone = alone(right);
+    (void)score(other);
+    const auto began = std::chrono::steady_clock::now();
+    auto running = std::async(std::launch::async, [&] { return score(other).first; }); // the two below queue behind it
+    std::vector<std::future<ScoreResult>> waiting;
+    for (const auto* ids : {&left, &right}) {
+        waiting.push_back(std::async(std::launch::async, [&score, ids] { return score(*ids).first; }));
+    }
+    (void)running.get();
+    check(same(waiting[0].get(), left_alone) && same(waiting[1].get(), right_alone), "windows that waited together differ");
+    std::printf("two waiting windows %.2f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count());
     std::printf("PASS shared windows, fast paths %d\n", options.fast_paths);
 }
 

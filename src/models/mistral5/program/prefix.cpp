@@ -244,6 +244,17 @@ bool Program::hybrid_reclaim(runtime::ContextResourceUsage shortage) {
 }
 
 bool Program::make_room(std::uint32_t pages) {
+    // A lone lane's pool grows out of the expert frames before a cached page without a host copy goes. Pages that a
+    // later hit can restore from the host make way first.
+    if (kv_ && plan_.lanes == 1) {
+        while (prefix_ && pool_->available_pages() < pages) {
+            const auto before = pool_->available_pages();
+            prefix_->poll();
+            prefix_->index().evict_backed_device_blocks(pages - before);
+            if (pool_->available_pages() <= before && !prefix_->settle_oldest_transfer()) { break; }
+        }
+        if (grow_pages(pages)) { return true; }
+    }
     while (pool_->available_pages() < pages) {
         if (prefix_ && (hybrid_reclaim({.main_kv_pages = pages - pool_->available_pages()}) ||
                         prefix_->settle_oldest_transfer())) { continue; }

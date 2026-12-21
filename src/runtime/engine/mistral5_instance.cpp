@@ -417,6 +417,9 @@ Mistral5Instance::~Mistral5Instance() {
 ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, EnginePlan* planned,
                                        const std::shared_ptr<ModelShelf>& shelf) {
     const auto start = std::chrono::steady_clock::now();
+    // The mixer's stream runs above the routed experts' beside it, which waits on CPU and link work anyway
+    // (design §16.6).
+    if (!planned) { device.raise_stream_priority(); }
     artifact::Reader reader(o.artifact_path);
     select_target_screen(o, reader);
     StartupPhaseScope planning(o.startup_observer, StartupPhase::TargetPlan);
@@ -659,8 +662,9 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     }
     if (!frames) { size_cache(); }
     // Several lanes' KV beyond one context starts out as expert frames and
-    // grows back out of them. The capacity stays what the fixed plan fitted.
-    if (elastic && frames && pages > minimum) {
+    // grows back out of them, and a lone lane's beyond 16K tokens.
+    // The capacity stays what the fixed plan fitted.
+    if (elastic && frames && (pages > minimum || o.max_concurrency == 1)) {
         auto grown = m::plan_program(geometry, o, pages, chosen, true);
         // Every plane rounds to whole 2 MiB chunks, so a small pool has
         // nothing to lend.

@@ -281,6 +281,16 @@ DeviceContext& DeviceContext::operator=(DeviceContext&& other) noexcept {
     return *this;
 }
 
+void DeviceContext::raise_stream_priority() {
+    int least = 0, greatest = 0;
+    CUDA_CHECK(cudaDeviceGetStreamPriorityRange(&least, &greatest));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    cudaStream_t raised = nullptr;
+    CUDA_CHECK(cudaStreamCreateWithPriority(&raised, cudaStreamNonBlocking, greatest));
+    destroy_stream(stream);
+    stream = raised;
+}
+
 void DeviceContext::bind_to_current_thread() const {
     const cudaError_t err = cudaSetDevice(device);
     if (err != cudaSuccess) {
