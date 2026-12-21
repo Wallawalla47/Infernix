@@ -1,9 +1,13 @@
 """Convert OpenUncensored's abliteration_edit.safetensors into an Infernix
-ablate-direction-v3 sidecar with per-lane direction stacks.
+ablate-direction-v3 sidecar with one shared post-norm direction.
 
 Source: OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored, recipe rmean28_s1.0:
-per layer, V.layers.<L>.attn.V / .mlp.V (unit, [6656, 1]) and .s = 1.0.
-The engine cuts the normed lane output: y -= alpha * (d.y) * d, so alpha = s.
+`direction` is the shared refusal direction in residual-stream space, extracted
+from layer 28. The per-layer V.layers.<L>.<lane>.V values are that direction
+pre-warped by each post-norm's channel gain (1 + w). Infernix cuts the already
+normed lane output, so the shared `direction` (r) is the right vector: applying
+y -= alpha * (r.y) * r post-norm zeroes r with minimum distortion. Using the
+pre-warped V there would double-tilt it. The engine normalizes the row at load.
 """
 import json
 import struct
@@ -27,15 +31,9 @@ def read_source(path):
             f.seek(base + start)
             return struct.unpack("<%df" % ((end - start) // 4), f.read(end - start))
 
-        attn, mlp = [], []
-        for layer in range(NLAYERS):
-            for name, stack in (("attn", attn), ("mlp", mlp)):
-                vec = get(f"V.layers.{layer}.{name}.V")
-                strength = get(f"V.layers.{layer}.{name}.s")[0]
-                assert strength == 1.0, (layer, name, strength)
-                assert len(vec) == HIDDEN
-                stack.append(vec)
-        return attn, mlp
+        vec = get("direction")
+        assert len(vec) == HIDDEN
+        return vec
 
 
 def write_safetensors(path, tensors, metadata):
@@ -55,21 +53,19 @@ def write_safetensors(path, tensors, metadata):
 
 
 def main():
-    attn, mlp = read_source(SRC)
+    direction = read_source(SRC)
     config = {
-        "alpha_attn_per_layer": {str(i): 1.0 for i in range(NLAYERS)},
-        "alpha_mlp_per_layer": {str(i): 1.0 for i in range(NLAYERS)},
+        "alpha_per_layer": {str(i): 1.0 for i in range(NLAYERS)},
         "generation": {
             "source": "OpenUncensored/Muse-Glimmer-1.5-30B-Uncensored abliteration_edit.safetensors (recipe rmean28_s1.0)",
-            "notes": "per-layer attn/mlp unit vectors, s=1.0; cut applied to the normed lane output",
+            "notes": "shared post-norm direction (layer 28, residual-stream space); cut applied to the normed lane output, not the pre-warped per-layer V",
         },
         "artifact_id": ARTIFACT_ID,
     }
     write_safetensors(
         OUT,
         [
-            ("direction_attn", [NLAYERS, HIDDEN], struct.pack(f"<{NLAYERS * HIDDEN}f", *(v for row in attn for v in row))),
-            ("direction_mlp", [NLAYERS, HIDDEN], struct.pack(f"<{NLAYERS * HIDDEN}f", *(v for row in mlp for v in row))),
+            ("direction", [1, HIDDEN], struct.pack(f"<{HIDDEN}f", *direction)),
         ],
         {"format": "ablate-direction-v3", "config": json.dumps(config, separators=(",", ":"))},
     )
