@@ -55,7 +55,10 @@ struct Program {
 };
 
 struct Instance {
-    struct ModelContract { using PreparedPrompt = Window; };
+    struct ModelContract {
+        using PreparedPrompt = Window;
+        static constexpr rt::ProgramFeatures kFeatures{.score_lookahead = rt::kBuilt};
+    };
     Program* program = nullptr;
     rt::KvCapacityResolution kv_capacity_resolution;
 };

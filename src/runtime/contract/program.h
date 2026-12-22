@@ -7,6 +7,7 @@
 #include <exception>
 #include <functional>
 #include <optional>
+#include <span>
 #include <utility>
 
 namespace infernix::runtime {
@@ -16,11 +17,15 @@ namespace infernix::runtime {
 // prefix cache's SSD tier and periodic save, and what a finished or refused request reports. Every
 // family's RuntimeTypes must satisfy it (EngineCore static_asserts it), so a Program that lacks a
 // member fails to compile instead of silently losing the feature. A family without the feature
-// implements the member as a no-op (an unpinned round thread, no SSD tier, no Program refusal).
+// implements the member as a no-op (an unpinned round thread, no SSD tier, no Program refusal), or, where
+// the Engine takes another path without it, declares it absent (program_features.h).
 template <class Types>
 concept EngineProgramContract = requires(typename Types::Program& program, const typename Types::Program& view,
-                                         typename Types::FinishResult& finished,
-                                         typename Types::BindingReservation& reservation) {
+                                         typename Types::FinishResult& finished, typename Types::AbortResult& aborted,
+                                         typename Types::PrefillProgress& progress,
+                                         typename Types::BindingReservation& reservation,
+                                         std::span<const typename Types::SequenceHandle> sequences,
+                                         const typename Types::SequenceHandle& sequence) {
     // Recovery from a RecoverableExecutionError (or a stall, YJ-02): the Program discards the failed
     // requests' state and keeps serving; false when it could not.
     { program.recover_after_failure() } -> std::same_as<bool>;
@@ -49,6 +54,15 @@ concept EngineProgramContract = requires(typename Types::Program& program, const
     // A finished request's expert cache counters and the prompt tokens its snapshots made reusable.
     { finished.expert_cache } -> std::convertible_to<std::optional<ExpertCacheStats>>;
     { finished.cache_created_prompt_tokens } -> std::convertible_to<std::optional<std::uint32_t>>;
+    // Prompt calls that take several lanes' prefill units (engine-architecture "Prefill groups").
+    { program.prefill_joins(sequences, sequence) } -> std::same_as<bool>;
+    program.advance_prefill_group(sequences, nullptr, nullptr);
+    // --dynamic-ablation: the request's gate, once decided; the prompt positions a cut takes back from what the Engine
+    // counted, and those a cut pass computes again below that.
+    { finished.ablation_gate } -> std::convertible_to<std::optional<AblationGateDecision>>;
+    { aborted.ablation_gate } -> std::convertible_to<std::optional<AblationGateDecision>>;
+    { progress.rewound_prompt_tokens } -> std::convertible_to<std::uint32_t>;
+    { progress.recut_prompt_tokens } -> std::convertible_to<std::uint32_t>;
     // A request no state of the Engine admits fails at once with the Program's own error.
     { reservation.refusal } -> std::convertible_to<std::exception_ptr>;
 };

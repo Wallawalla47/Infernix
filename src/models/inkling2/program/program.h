@@ -18,6 +18,7 @@
 #include "models/inkling2/frontend/frontend.h"
 #include "models/inkling2/ngram.h"
 #include "runtime/contract/execution.h"
+#include "runtime/contract/program_features.h"
 #include "runtime/contract/request.h"
 #include "runtime/contract/resources.h"
 #include "runtime/contract/timing.h"
@@ -600,6 +601,15 @@ private:
 
 // The common EngineCore is instantiated once for this model.
 struct RuntimeTypes {
+    static constexpr runtime::ProgramFeatures kFeatures{
+        .round_groups         = runtime::absent("every lane runs the model's own passes"),
+        .held_finish          = runtime::absent("a context transaction ends at its first poll"),
+        .binding_cancellation = runtime::absent("not built: a cancelled request is released at the binding's poll"),
+        .ablation_rebind      = runtime::absent("a cut rewinds the prompt in place"),
+        .score_lookahead      = runtime::absent("not built"),
+        .tap_retries          = runtime::absent("not built: a tap refused for room is skipped"),
+        .device_snapshots     = runtime::absent("snapshots are taken straight to the Host"),
+    };
     using Frontend           = inkling2::Frontend;
     using PreparedPrompt     = inkling2::PreparedPrompt;
     using NgramArchive       = inkling2::NgramArchive;

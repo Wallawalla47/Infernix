@@ -19,6 +19,8 @@ struct StubModel {
     using RequestBasePlan = int;
     using SourceCandidate = int;
     using ResumeState     = int;
+    // Flash-Next's cache: retried taps, and no Device snapshot slots.
+    static constexpr infernix::runtime::ProgramFeatures kFeatures{.tap_retries = infernix::runtime::kBuilt};
 };
 
 // A program that records the prefetch calls it is given and copies nothing (room stays 4).

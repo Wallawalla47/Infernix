@@ -24,6 +24,7 @@
 #include "models/muse_glimmer/program/state.h"
 #include "models/muse_glimmer/program/prompt_group.h"
 #include "models/muse_glimmer/program/transactions.h"
+#include "runtime/contract/program_features.h"
 #include "runtime/expert_offload/prefix_pressure.h"
 #include "runtime/prefix_cache/paged_cache.h"
 #include "runtime/speculative/ngram_proposer.h"
@@ -437,6 +438,15 @@ private:
 };
 
 struct RuntimeTypes {
+    static constexpr runtime::ProgramFeatures kFeatures{
+        .round_groups         = runtime::absent("every lane runs the model's own passes"),
+        .held_finish          = runtime::absent("a context transaction ends at its first poll"),
+        .binding_cancellation = runtime::absent("not built: a cancelled request is released at the binding's poll"),
+        .ablation_rebind      = runtime::kBuilt,
+        .score_lookahead      = runtime::absent("not built"),
+        .tap_retries          = runtime::absent("not built: a tap refused for room is skipped"),
+        .device_snapshots     = runtime::absent("snapshots are taken straight to the Host"),
+    };
     using Frontend               = muse_glimmer::Frontend;
     using PreparedPrompt         = muse_glimmer::PreparedPrompt;
     using OutputSession          = muse_glimmer::OutputSession;

@@ -20,6 +20,7 @@
 #include "models/qwen4/execution/fast_path_flags.h"
 #include "infernix/types.h"
 #include "runtime/contract/execution.h"
+#include "runtime/contract/program_features.h"
 #include "runtime/contract/request.h"
 #include "runtime/contract/resources.h"
 #include "runtime/contract/timing.h"
@@ -885,6 +886,15 @@ private:
 
 // The common EngineCore is instantiated once for this model.
 struct RuntimeTypes {
+    static constexpr runtime::ProgramFeatures kFeatures{
+        .round_groups         = runtime::absent("a loop adapter runs at one fixed depth"),
+        .held_finish          = runtime::kBuilt,
+        .binding_cancellation = runtime::absent("a media binding encodes over several polls, which see the cancellation"),
+        .ablation_rebind      = runtime::absent("a cut rewinds the prompt in place"),
+        .score_lookahead      = runtime::absent("not built"),
+        .tap_retries          = runtime::kBuilt,
+        .device_snapshots     = runtime::absent("its prefix cache has no Device snapshot slots"),
+    };
     using Frontend          = qwen4::Frontend;
     using PreparedPrompt    = qwen4::PreparedPrompt;
     using NgramArchive      = qwen4::NgramArchive;

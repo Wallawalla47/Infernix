@@ -1,9 +1,19 @@
 #pragma once
 #include "models/qwen3_5/frontend/frontend.h"
 #include "models/qwen3_5/program/program.h"
+#include "runtime/contract/program_features.h"
 
 namespace infernix::models::qwen3_5 {
 struct RuntimeTypes {
+    static constexpr runtime::ProgramFeatures kFeatures{
+        .round_groups         = runtime::kBuilt,
+        .held_finish          = runtime::absent("a context transaction ends at its first poll"),
+        .binding_cancellation = runtime::kBuilt,
+        .ablation_rebind      = runtime::kBuilt,
+        .score_lookahead      = runtime::absent("not built"),
+        .tap_retries          = runtime::kBuilt,
+        .device_snapshots     = runtime::kBuilt,
+    };
     using Frontend          = qwen3_5::Frontend;
     using PreparedPrompt    = qwen3_5::PreparedPrompt;
     using NgramArchive      = runtime::speculative::NgramArchive;

@@ -10,6 +10,7 @@
 #include "infernix/types.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/program.h"
+#include "runtime/contract/program_features.h"
 #include "runtime/contract/resources.h"
 #include "runtime/engine/request_record.h"
 #include "runtime/engine/context_cache/hybrid_resource_manager.h"
@@ -61,6 +62,8 @@ public:
     using ModelContract      = typename Instance::ModelContract;
     static_assert(EngineProgramContract<ModelContract>,
                   "the model family's Program must satisfy runtime::EngineProgramContract");
+    static_assert(ProgramFeatureCheck<ModelContract>::value);
+    static constexpr const ProgramFeatures& kFeatures = ModelContract::kFeatures;
     using ExecutionUnit      = typename ModelContract::ExecutionUnit;
     using UnitKind           = typename ModelContract::ExecutionUnitKind;
     using SequenceHandle     = typename ModelContract::SequenceHandle;
@@ -1223,7 +1226,7 @@ private:
                 note_device_error_after_release(aborted.device_error);
                 request->generation_timings = aborted.timings;
                 request->speculative_stats  = std::move(aborted.speculative);
-                if constexpr (requires { aborted.ablation_gate; }) { request->ablation_gate = aborted.ablation_gate; }
+                request->ablation_gate = aborted.ablation_gate;
             }
             complete_error(request, failure);
             remove_completed_slot(lane);
@@ -1249,11 +1252,7 @@ private:
     // now and keeps the lane, and the Engine releases it here once the transaction has ended (QN-04). A sequence
     // the transaction holds back (can_finish_held false) waits, and so do the requests after it.
     bool settle_terminal_requests(HostPhaseMeasurement& boundary) {
-        constexpr bool kFinishHeld = requires(typename ModelContract::Program& program, const SequenceHandle& s) {
-            { program.can_finish_held(s) } -> std::same_as<bool>;
-            program.finish_held(s);
-            program.release_finished(s);
-        };
+        constexpr bool kFinishHeld = kFeatures.held_finish.built;
         const bool transaction = instance_.program->has_context_transaction();
         if (transaction && !kFinishHeld) { return false; }
 
@@ -1312,7 +1311,7 @@ private:
             request->generation_timings = finished.timings;
             request->speculative_stats  = std::move(finished.speculative);
             request->constrained_draws  = std::move(finished.constrained_draws);
-            if constexpr (requires { finished.ablation_gate; }) { request->ablation_gate = finished.ablation_gate; }
+            request->ablation_gate = finished.ablation_gate;
             request->expert_cache                = finished.expert_cache;
             request->cache_created_prompt_tokens = finished.cache_created_prompt_tokens;
             request->terminal_reason.reset();
@@ -1367,7 +1366,7 @@ private:
             note_device_error_after_release(aborted.device_error);
             request->generation_timings = aborted.timings;
             request->speculative_stats  = std::move(aborted.speculative);
-            if constexpr (requires { aborted.ablation_gate; }) { request->ablation_gate = aborted.ablation_gate; }
+            request->ablation_gate = aborted.ablation_gate;
             finish_engine_phase(boundary, EngineHostPhase::Boundary);
             if (refused) {
                 std::string what = "unknown error";
@@ -1757,10 +1756,8 @@ private:
         request->prefill_work_tokens += progress.processed_prompt_tokens;
         // --dynamic-ablation (Inkling 2, Qwen3.8-27B): a cut pass's positions below those the request had counted,
         // computed again: the server's prefill work, not the request's computed prompt.
-        if constexpr (requires { progress.recut_prompt_tokens; }) {
-            cumulative_stats_.computed_prefill_tokens += progress.recut_prompt_tokens;
-            request->prefill_work_tokens += progress.recut_prompt_tokens;
-        }
+        cumulative_stats_.computed_prefill_tokens += progress.recut_prompt_tokens;
+        request->prefill_work_tokens += progress.recut_prompt_tokens;
         if (request->background) { next_turn_counters_.tokens += progress.processed_prompt_tokens; }
         if (!request->admitted_begin) {
             throw std::logic_error("prefill progress has no committed admission summary");
@@ -1779,15 +1776,11 @@ private:
         // prefilled again with the cut) takes those positions back, so the monitor's progress, the scheduler's remaining
         // work and the final computed count follow the pass that completes it (the stream's prompt_progress holds its
         // frontier instead: publish_prompt_progress).
-        bool rewound = false;
-        if constexpr (requires { progress.rewound_prompt_tokens; }) {
-            if (progress.rewound_prompt_tokens > request->computed_prompt_tokens ||
-                (progress.complete && progress.rewound_prompt_tokens != 0)) {
-                throw std::logic_error("prefill unit rewound more than the request computed, or completed");
-            }
-            request->computed_prompt_tokens -= progress.rewound_prompt_tokens;
-            rewound = progress.rewound_prompt_tokens != 0;
+        const bool rewound = progress.rewound_prompt_tokens != 0;
+        if (progress.rewound_prompt_tokens > request->computed_prompt_tokens || (progress.complete && rewound)) {
+            throw std::logic_error("prefill unit rewound more than the request computed, or completed");
         }
+        request->computed_prompt_tokens -= progress.rewound_prompt_tokens;
         if (progress.complete && request->computed_prompt_tokens != suffix_tokens) {
             throw std::logic_error("completed prefill did not reach the admitted prompt frontier");
         }
@@ -1805,7 +1798,7 @@ private:
         // so one whose sibling passed the target without publishing (a tap skipped for lack of room)
         // stops waiting there too.
         if (progress.capacity_released || progress.snapshot_published || sibling_wait_) { request_admission_check(); }
-        if constexpr (requires { progress.ablation_restart; }) {
+        if constexpr (kFeatures.ablation_rebind.built) {
             if (progress.ablation_restart) {
                 if (progress.complete || grouped) {
                     throw std::logic_error("a prompt the gate cut completed, or ran in a prefill group");
@@ -1861,13 +1854,6 @@ private:
         publish_runtime_stats();
         return complete;
     }
-
-    // A Program whose prompt calls take several lanes' prefill units (engine-architecture "Prefill order").
-    static constexpr bool kPrefillGroups =
-        requires(typename ModelContract::Program& program, std::span<const SequenceHandle> s, const SequenceHandle& h) {
-            { program.prefill_joins(s, h) } -> std::same_as<bool>;
-            program.advance_prefill_group(s, nullptr, nullptr);
-        };
 
     // Whether the lane's request may be in a prefill group: prefilling its own prompt (not a Replay), a client's (not
     // the idle next-turn pass), live and runnable (not cancelled, pausing, held by a context transaction or waiting
@@ -2521,14 +2507,14 @@ private:
                 }
                 // A fresh request's image encode (a Program that stages it whole inside start_binding) watches its
                 // cancellation between items; a resumed one is settled by its own checks (RX-1077).
-                if constexpr (requires { instance_.program->observe_binding_cancellation(CancellationFlagView{}); }) {
+                if constexpr (kFeatures.binding_cancellation.built) {
                     instance_.program->observe_binding_cancellation(restoring ? CancellationFlagView{}
                                                                               : CancellationFlagView{&request->cancelled});
                 }
                 struct ObservationEnds {
                     typename ModelContract::Program& program;
                     ~ObservationEnds() {
-                        if constexpr (requires { program.observe_binding_cancellation(CancellationFlagView{}); }) {
+                        if constexpr (kFeatures.binding_cancellation.built) {
                             program.observe_binding_cancellation(CancellationFlagView{});
                         }
                     }
@@ -2927,33 +2913,31 @@ private:
         // lane whose whole remaining prompt the Program lets join its prompt call (Program::prefill_joins), on a
         // reservation of its own. A companion never reclaims, pauses or waits for capacity, and none joins during a
         // service turn or a hand-over.
-        if constexpr (kPrefillGroups) {
-            if (prefill_groups_ && prefill && !owner && !handed_over && runnable_units_[*prefill] &&
-                prefill_groupable(*prefill)) {
-                std::vector<SequenceHandle> group{*slots_[*prefill]->sequence};
-                for (std::uint32_t offset = 1; offset < max_concurrency_; ++offset) {
-                    const std::uint32_t lane = (*prefill + offset) % max_concurrency_;
-                    if (!prefill_view[lane] || !prefill_groupable(lane) ||
-                        !instance_.program->prefill_joins(group, *slots_[lane]->sequence)) {
-                        continue;
-                    }
-                    const ExecutionUnit unit{*slots_[lane]->sequence, UnitKind::Prefill, 0U};
-                    // The pages free now or no join: a companion's reservation evicts nothing, grows nothing, waits for
-                    // nothing (ReserveMode::FreeOnly, RX-1218).
-                    if (!instance_.program->reserve_units({&unit, 1}, ReserveMode::FreeOnly)) { continue; }
-                    runnable_units_[lane] = true;
-                    group.push_back(*slots_[lane]->sequence);
-                    prefill_companions_.push_back(lane);
+        if (prefill_groups_ && prefill && !owner && !handed_over && runnable_units_[*prefill] &&
+            prefill_groupable(*prefill)) {
+            std::vector<SequenceHandle> group{*slots_[*prefill]->sequence};
+            for (std::uint32_t offset = 1; offset < max_concurrency_; ++offset) {
+                const std::uint32_t lane = (*prefill + offset) % max_concurrency_;
+                if (!prefill_view[lane] || !prefill_groupable(lane) ||
+                    !instance_.program->prefill_joins(group, *slots_[lane]->sequence)) {
+                    continue;
                 }
-                if (!prefill_companions_.empty()) { prefill_primary_ = *prefill; }
+                const ExecutionUnit unit{*slots_[lane]->sequence, UnitKind::Prefill, 0U};
+                // The pages free now or no join: a companion's reservation evicts nothing, grows nothing, waits for
+                // nothing (ReserveMode::FreeOnly, RX-1218).
+                if (!instance_.program->reserve_units({&unit, 1}, ReserveMode::FreeOnly)) { continue; }
+                runnable_units_[lane] = true;
+                group.push_back(*slots_[lane]->sequence);
+                prefill_companions_.push_back(lane);
             }
+            if (!prefill_companions_.empty()) { prefill_primary_ = *prefill; }
         }
     }
 
     // The round group of a sequence (Program::round_group: a loop adapter's depth on Qwen3.5); 0 for a Program without
     // groups. Rows of different groups never share a decode or control round.
     [[nodiscard]] std::uint32_t round_group_of(SequenceHandle sequence) const {
-        if constexpr (requires { instance_.program->round_group(sequence); }) {
+        if constexpr (kFeatures.round_groups.built) {
             return instance_.program->round_group(sequence);
         } else {
             return 0;
@@ -3756,19 +3740,17 @@ private:
                 // The permit's lane leads its companions' prompt call (reserve_resident_units), each companion still
                 // runnable and still admitted by the Program.
                 std::vector<std::uint32_t> group;
-                if constexpr (kPrefillGroups) {
-                    if (prefill_primary_ && prefill_slots[*prefill_primary_] && prefill_groupable(*prefill_primary_)) {
-                        lane = prefill_primary_;
-                        group.push_back(*lane);
-                        std::vector<SequenceHandle> sequences{*slots_[*lane]->sequence};
-                        for (const std::uint32_t companion : prefill_companions_) {
-                            if (!prefill_slots[companion] || !prefill_groupable(companion) ||
-                                !instance_.program->prefill_joins(sequences, *slots_[companion]->sequence)) {
-                                continue;
-                            }
-                            group.push_back(companion);
-                            sequences.push_back(*slots_[companion]->sequence);
+                if (prefill_primary_ && prefill_slots[*prefill_primary_] && prefill_groupable(*prefill_primary_)) {
+                    lane = prefill_primary_;
+                    group.push_back(*lane);
+                    std::vector<SequenceHandle> sequences{*slots_[*lane]->sequence};
+                    for (const std::uint32_t companion : prefill_companions_) {
+                        if (!prefill_slots[companion] || !prefill_groupable(companion) ||
+                            !instance_.program->prefill_joins(sequences, *slots_[companion]->sequence)) {
+                            continue;
                         }
+                        group.push_back(companion);
+                        sequences.push_back(*slots_[companion]->sequence);
                     }
                 }
                 if (lane) {
@@ -3818,12 +3800,8 @@ private:
                     } else {
                         const auto prefill_started = Clock::now();
                         const ServiceMark mark     = service_mark();
-                        if constexpr (kPrefillGroups) {
-                            if (group.size() > 1) {
-                                run_prefill_group(group, snapshot_cancellations());
-                            } else {
-                                (void)run_prefill_step(*lane, snapshot_cancellations());
-                            }
+                        if (group.size() > 1) {
+                            run_prefill_group(group, snapshot_cancellations());
                         } else {
                             (void)run_prefill_step(*lane, snapshot_cancellations());
                         }
@@ -3910,7 +3888,7 @@ private:
     const std::uint32_t max_concurrency_;
     // The last decision_lanes_ lanes take only decisions (EngineOptions::decision_lanes).
     const std::uint32_t decision_lanes_;
-    // EngineOptions::prefill_groups: companions join the permit's prompt call (kPrefillGroups Programs).
+    // EngineOptions::prefill_groups: companions join the permit's prompt call.
     const bool prefill_groups_;
     const std::size_t max_outstanding_;
     const std::chrono::milliseconds pending_timeout_;

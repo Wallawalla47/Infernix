@@ -4,8 +4,10 @@
 #include "models/ablate/request_gate.h"
 #include "models/mistral5/frontend/frontend.h"
 #include "runtime/contract/execution.h"
+#include "runtime/contract/program_features.h"
 #include "runtime/contract/resources.h"
 #include "runtime/contract/timing.h"
+#include "runtime/prefix_cache/cache_ledger.h"
 #include "runtime/prefix_cache/persist_result.h"
 #include "runtime/prefix_cache/prefix_index.h"
 #include "runtime/prefix_cache/tap_planner.h"
@@ -263,6 +265,15 @@ struct CacheStats {
 };
 
 struct RuntimeTypes {
+    static constexpr runtime::ProgramFeatures kFeatures{
+        .round_groups         = runtime::absent("every lane runs the model's own passes"),
+        .held_finish          = runtime::absent("a context transaction ends at its first poll"),
+        .binding_cancellation = runtime::absent("not built: a cancelled request is released at the binding's poll"),
+        .ablation_rebind      = runtime::absent("a cut rewinds the prompt in place"),
+        .score_lookahead      = runtime::kBuilt,
+        .tap_retries          = runtime::absent("not built: a tap refused for room is skipped"),
+        .device_snapshots     = runtime::absent("snapshots are taken straight to the Host"),
+    };
     using NgramArchive = runtime::speculative::NgramArchive;
     using HybridPrefixCacheStats = CacheStats;
     using Frontend = mistral5::Frontend;

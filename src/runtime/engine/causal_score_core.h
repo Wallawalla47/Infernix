@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "infernix/types.h"
+#include "runtime/contract/program_features.h"
 #include "runtime/engine/kv_capacity.h"
 
 #include <algorithm>
@@ -143,9 +144,7 @@ private:
                 ScoreResult result;
                 {
                     std::scoped_lock lock(execution_mutex_);
-                    if constexpr (requires(ScoreOptions o) {
-                                      instance_.program->expect_score(job->prompt, &job->prompt, 1U, &o);
-                                  }) {
+                    if constexpr (ModelContract::kFeatures.score_lookahead.built) {
                         std::lock_guard waiting(queue_mutex_);
                         const Job* next = waiting_.empty() ? nullptr : waiting_.front();
                         instance_.program->expect_score(job->prompt, next ? &next->prompt : nullptr,
