@@ -585,6 +585,24 @@ void draft_rows(const char* path) {
         check(sum.tree_rounds && sum.ngram_tree_rounds, "no tree was verified");
         check(sum.tree_side_rounds + sum.ngram_tree_side_rounds, "no side path ever won");
         check(!engine.runtime_stats().device_main_kv_occupied_pages, "tree rounds leaked pages");
+        if (kv != KvCacheStorage::Int8Group64) { continue; }
+        // The same copies without MTP, whose options kept neither the tree's size nor its paths (RX-1450).
+        engine.stop();
+        options.speculative = {};
+        options.speculative.backend = SpeculativeBackend::None;
+        options.speculative.ngram_draft_tokens = 7;
+        options.speculative.ngram_tree_nodes = 16;
+        options.speculative.ngram_min_match = 4;
+        Engine undrafted(options);
+        std::uint64_t rounds = 0, won = 0;
+        for (const auto& t : forks) {
+            const auto got = undrafted.generate(undrafted.prepare_tokens(t.input), t.request);
+            check(equals(t, got), "a copy tree's reply without MTP differs from plain decoding");
+            rounds += got.speculative.ngram_tree_rounds;
+            won += got.speculative.ngram_tree_side_rounds;
+        }
+        std::printf("trees without MTP, %d lanes: %llu rounds, %llu won by a side path\n", lanes, n(rounds), n(won));
+        check(rounds, "no copy tree was verified without MTP");
     }
     models::mistral5::testing::set_always_trees(false);
     std::puts("PASS trees of copies and MTP drafts");

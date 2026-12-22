@@ -234,6 +234,47 @@ void declared_names(const Context& c) {
     }
 }
 
+// Tools the client keeps undeclared (open_tool_names) can be called by any name; a declared strict one keeps its schema, and a
+// choice that names tools, or none, admits no other. A JSON answer beside tools leaves the calls open in either constraint mode.
+void open_names(const Context& c) {
+    auto input        = question({kWeather, kSearchStrict});
+    const auto closed = c.frontend.prepare(input);
+    input.options.open_tool_names = true;
+    const auto open               = c.frontend.prepare(input);
+    const auto takes = [&](const auto& prompt, const ToolChoice& choice, const std::string& tool, const std::string& args,
+                           const std::optional<OutputConstraint>& answer = {}) {
+        auto session = c.frontend.make_output_session(prompt, {}, {}, {}, answer, choice);
+        std::vector<TokenId> path{c.t.tool_calls};
+        for (const TokenId id : c.tokenizer.encode(tool, {.parse_added_tokens = false})) { path.push_back(id); }
+        path.push_back(c.t.args);
+        for (const TokenId id : c.tokenizer.encode(args, {.parse_added_tokens = false})) { path.push_back(id); }
+        path.push_back(c.t.eos);
+        std::vector<std::uint32_t> mask(c.words);
+        for (const TokenId token : path) {
+            check(session.grammar_masks({}, mask, {}).dead == 0, "open names: a reachable dead end");
+            if (!allowed(mask, token)) { return false; }
+            (void)session.preview_model({&token, 1}, 1024, FinishReason::OutputLimit);
+            (void)session.commit_preview();
+        }
+        const auto calls = session.take_tool_calls();
+        return calls.size() == 1 && calls[0].name == tool;
+    };
+    const std::string any = R"({"anything":[1,{"b":null}]})", good = R"({"q":"x","limit":3})";
+    for (const char* name : {"mcp__server__find", "searches", "sea", "get_weathe", "Bash"}) {
+        check(takes(open, {}, name, any), std::string("an undeclared tool cannot be called: ") + name);
+        check(!takes(closed, {}, name, any), std::string("a closed set admits another name: ") + name);
+    }
+    check(takes(open, {}, "get_weather", any) && takes(open, {}, "search", good), "a declared tool beside open names");
+    check(!takes(open, {}, "search", any), "a strict tool lost its schema to an open name");
+    check(takes(open, {.mode = ToolChoiceMode::Required}, "Bash", any), "a required call to an undeclared tool");
+    check(!takes(open, {.allowed_names = std::vector<std::string>{"search"}}, "Bash", any), "a named choice called another tool");
+    check(!takes(open, {.mode = ToolChoiceMode::None}, "Bash", any), "tool choice none called");
+    const auto json = OutputConstraint::json_object();
+    const ToolChoice automatic{.constraints = ToolConstraintMode::Automatic};
+    check(takes(closed, automatic, "get_weather", any, json) && takes(open, automatic, "Bash", any, json),
+          "a JSON answer took the calls away");
+}
+
 struct Case {
     std::string name;
     infernix::PromptInput input;
@@ -261,6 +302,7 @@ int main() {
         c.specials = {c.t.think, c.t.think_end, c.t.tool_calls, c.t.args, c.t.eos};
         c.words    = (tokenizer->vocab_size() + 31) / 32;
         declared_names(c);
+        open_names(c);
         const auto marker_free = [&](const std::vector<std::uint32_t>& mask, std::initializer_list<TokenId> except) {
             for (const TokenId m : {c.t.think, c.t.think_end, c.t.tool_calls, c.t.args, c.t.eos}) {
                 if (allowed(mask, m) != (std::find(except.begin(), except.end(), m) != except.end())) { return false; }

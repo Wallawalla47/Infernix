@@ -6,6 +6,7 @@
 #include "infernix/ops/vocabulary_filter.h"
 #include "infernix/ops/embedding.h"
 #include "models/score_logits.h"
+#include "runtime/contract/execution.h"
 
 #include <algorithm>
 #include <atomic>
@@ -39,7 +40,8 @@ SparseMqaCall Program::page_call(std::span<const SequenceHandle> rows, int shift
     auto positions = plan_.locations.bind(backing_).slice(0, column, n);
     auto append = plan_.append.bind(backing_).slice(0, column, n);
     std::array<int, kMaxLanes> slots{};
-    const int drafts = verify ? width - 1 : 0;
+    // The MTP drafter's rows. Without it nothing reads them, and a resumed lane may hold no page of its own there.
+    const int drafts = verify && plan_.mtp ? width - 1 : 0;
     const auto mapped_bytes = (n + batch * drafts) * sizeof(int);
     std::array<int, 2 * kMaxVerifyColumns> absolute{};
     int bound = 0;
@@ -137,6 +139,11 @@ Tensor Program::image_input(SequenceHandle s, const Tensor& ids) {
             auto window = plan_.vision_window.bind(backing_);
             if (need > window.bytes) {
                 if (!cache_) { throw std::logic_error("missing Pixtral window"); }
+                // The frames never fall below what the largest image needs (start_elastic's floor). Should they all the
+                // same, the running requests fail and the Engine goes on.
+                if (cache_->lendable_bytes() < need) {
+                    throw runtime::RecoverableExecutionError("the expert cache cannot lend the image encoder its workspace");
+                }
                 const auto evicted = cache_->stats().lend_evictions;
                 const std::array writers{device_.transfer_stream};
                 hold = Cache::LeaseHold(*cache_, cache_->lend(need, stream, writers), stream);

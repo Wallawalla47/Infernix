@@ -14,6 +14,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -35,14 +36,15 @@ void check(bool ok, const std::string& what) {
 
 // Ordinary tokens 0..9, then the reply's control tokens.
 enum : TokenId {
-    kHello = 0, kStop = 1, kR = 2, kA = 3, kBad = 4, kEmpty = 5, kX1 = 6, kX = 7, kArgsOpen = 8, kArgsClose = 9,
+    kHello = 0, kStop = 1, kR = 2, kA = 3, kBad = 4, kEmpty = 5, kX1 = 6, kX = 7, kArgsOpen = 8, kArgsClose = 9, kBreak = 10,
     kThink = 20, kThinkEnd = 21, kCalls = 22, kArgs = 23, kEos = 24,
 };
 
 std::shared_ptr<const infernix::text::Tokenizer> make_tokenizer() {
     Json vocab = Json::object();
-    const char* words[] = {"Hello", "STOP", "r", "a", "bad", "{}", "{\"x\":1}", "x", "{\"x\"", ":1}"};
-    for (int id = 0; id < 10; ++id) { vocab[words[id]] = id; }
+    // The last one is a line break in the byte-level alphabet.
+    const char* words[] = {"Hello", "STOP", "r", "a", "bad", "{}", "{\"x\":1}", "x", "{\"x\"", ":1}", "\xC4\x8A"};
+    for (int id = 0; id < 11; ++id) { vocab[words[id]] = id; }
     Json added = Json::array();
     const char* controls[] = {"[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]", "</s>"};
     for (int i = 0; i < 5; ++i) {
@@ -163,6 +165,22 @@ void test_loop_guard() {
                   "stop ends a looping reasoning at a check (round " + std::to_string(round) + (raw ? ", raw)" : ")"));
         }
     }
+    // Rounds as the Engine licenses them end at the check, so the guard acts at one token whatever their width.
+    for (const bool raw : {false, true}) {
+        const auto fires = [&](std::size_t width) {
+            auto s = make_session({.raw = raw, .loop = Action::Stop});
+            for (std::size_t at = 0; at < looping.size();) {
+                const std::size_t n = std::min({width, looping.size() - at, static_cast<std::size_t>(s.model_token_budget_remaining(100000))});
+                const auto step     = s.preview_model(std::span(looping).subspan(at, n), 100000, FinishReason::OutputLimit);
+                (void)s.commit_preview();
+                at += step.accepted_tokens;
+                if (step.finished()) { return at; }
+            }
+            return std::size_t{0};
+        };
+        const std::size_t alone = fires(1);
+        check(alone != 0 && fires(3) == alone && fires(7) == alone && fires(100) == alone, "a round's width moved the loop guard");
+    }
     // Discarded rounds leave the detector where it was.
     {
         auto plain = make_session({.loop = Action::Stop}), discarded = make_session({.loop = Action::Stop});
@@ -242,6 +260,26 @@ int main() {
             check(t.content == "[TOOL_CALLS]bad[ARGS]STOP" && t.finish == FinishReason::StopToken &&
                       t.calls.size() == 1 && t.calls[0].name == "a",
                   "a stop string does not match a call's text");
+        }
+        // A stop string that ends in white space, which the parser holds back until more text or the end: found at the end
+        // token and at the limit as in the middle, and a longer one across its two parts.
+        for (const auto& [stop, ids, content] :
+             {std::tuple{std::string("\n"), std::vector<TokenId>{kHello, kBreak, kEos}, std::string("Hello")},
+              std::tuple{std::string("\n\n"), std::vector<TokenId>{kHello, kBreak, kBreak, kEos}, std::string("Hello")},
+              std::tuple{std::string("STOP\n"), std::vector<TokenId>{kHello, kStop, kBreak, kEos}, std::string("Hello")}}) {
+            for (const bool limited : {false, true}) {
+                auto session = make_session({.stops = {stop}});
+                auto given   = ids;
+                if (limited) { given.pop_back(); }
+                const Turn t = run(session, given, 1, limited ? static_cast<std::uint32_t>(given.size()) : 1000);
+                check(t.content == content && t.finish == FinishReason::StopString && t.matched == stop,
+                      std::string("a stop string in the last white space, at ") + (limited ? "the limit" : "the end token"));
+            }
+        }
+        {
+            auto session = make_session({.stops = {"\n\n"}});
+            const Turn t = run(session, {kHello, kBreak, kEos});
+            check(t.content == "Hello\n" && t.finish == FinishReason::StopToken && !t.matched, "white space short of a stop string");
         }
         // A limit cuts an open call: it is text, even with whole arguments.
         {

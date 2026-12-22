@@ -91,6 +91,8 @@ const std::vector<std::vector<std::string>> kRows = {
     {"--spec", "mtp", "--draft-tokens", "4", "--spec-min-p", "0.1"},
     {"--spec", "dflash2", "--draft-tokens", "8", "--spec-min-p", "0.1"},
     {"--ngram-draft-tokens", "8", "--ngram-tree-nodes", "8"},
+    {"--spec", "mtp", "--draft-tokens", "3", "--draft-tree-nodes", "auto"},
+    {"--no-thinking"},
     {"--ngram-draft-tokens", "8", "--ngram-archive-mib", "64", "--ngram-session-mib", "8"},
     {"--ngram-draft-tokens", "8", "--ngram-session-mib", "8"},
     {"--ngram-draft-tokens", "8", "--ngram-archive-mib", "64", "--ngram-session-mib", "8", "--ngram-native-sessions"},
@@ -276,6 +278,42 @@ int table_consistency() {
 
 int main() {
     if (table_consistency() != 0) { return 1; }
+    {
+        // A saved prefix cache is another start's when the split workspace, which decides how a prompt's attention rounds,
+        // is another; a file of the default's keeps its name.
+        EngineOptions one;
+        one.artifact_path = "model.infernix";
+        EngineOptions other = one;
+        other.prefill_split_workspace_mib = 0;
+        const cudaDeviceProp device{};
+        if (runtime::hybrid_cache_fingerprint(one, "s", device) == runtime::hybrid_cache_fingerprint(other, "s", device) ||
+            runtime::hybrid_cache_fingerprint(one, "s", device).find("split_mib") != std::string::npos) {
+            std::cerr << "FAIL: the prefix cache's fingerprint leaves out --prefill-split-workspace-mib, or names its default\n";
+            return 1;
+        }
+    }
+    {
+        // Mistral 5's copy trees need no drafter: a start without MTP keeps their size and paths (RX-1450).
+        EngineOptions copies;
+        copies.artifact_path                 = "model.infernix";
+        copies.max_context                   = 4096;
+        copies.kv_capacity                   = KvCapacityPolicy::explicit_capacity(4096);
+        copies.speculative.backend_auto      = false;
+        copies.speculative.ngram_draft_tokens = 4;
+        copies.speculative.ngram_tree_nodes  = 16;
+        copies.speculative.draft_tree_paths  = 3;
+        copies.diagnostic_observer.callback  = [](const Diagnostic&) {};
+        try {
+            const EngineOptions kept = runtime::normalize_mistral5_options(std::move(copies));
+            if (kept.speculative.ngram_tree_nodes != 16 || kept.speculative.draft_tree_paths != 3) {
+                std::cerr << "FAIL: Mistral 5 dropped --ngram-tree-nodes or --draft-tree-paths without MTP\n";
+                return 1;
+            }
+        } catch (const std::exception& error) {
+            std::cerr << "FAIL: Mistral 5 refuses copy trees without MTP: " << error.what() << '\n';
+            return 1;
+        }
+    }
     const std::filesystem::path golden =
         std::filesystem::path(INFERNIX_SOURCE_DIR) / "tests" / "fixtures" / "option_matrix.golden.txt";
     const std::string now = matrix();

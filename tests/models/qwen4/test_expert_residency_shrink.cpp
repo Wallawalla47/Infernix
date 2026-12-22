@@ -5,9 +5,11 @@
 // their frames at the average frame, the KV pool's growth took frames from such a cache at the average frame, the even
 // split grew the under-share pools into the memory just freed, and the growth found no memory (an idle Engine answered
 // 503). Now the pools rise through even levels together: a stopped grow leaves every pool at one level's share, and the
-// last pool grows too. shrink_bytes must still unmap at least the bytes asked for and never grow a pool.
+// last pool grows too. shrink_bytes must still unmap at least the bytes asked for and never grow a pool. ElasticFrames::fund
+// leaves the frames another use must be able to borrow (Mistral 5's image encoder): a growth that needs more is refused.
 
 #include "core/vram_budget.h"
+#include "runtime/expert_offload/elastic_frames.h"
 #include "runtime/expert_offload/expert_residency.h"
 #include "runtime/expert_offload/memory_plan.h"
 
@@ -118,6 +120,28 @@ int main() {
             // Asking for nothing moves nothing.
             const auto none = r.shrink_bytes(0, stream, *vram);
             require(none.freed == 0 && none.frames == r.frames(), "a zero-byte shrink moved frames");
+        }
+        // A KV growth paid from the frames stops at their floor, whole chunks counted, and a refused one gives back what it took.
+        {
+            namespace eo = infernix::runtime::expert_offload;
+            Cache c            = stopped_grow(stream, *vram, 6);
+            ExpertResidency& r = *c.residency;
+            const std::uint32_t before = r.frames(), floor = before - before / 4;
+            eo::ElasticFrames frames(r, *vram, {});
+            // No more frames than there are: nothing counts as spare, and the growth must come from the frames.
+            frames.start({.elastic = true, .frame_bytes = r.frame_bytes(), .max_frames = before}, 0, 1e9, floor);
+            const std::uint64_t above = r.pool_bytes() - r.bytes_for_frames(floor);
+            std::uint64_t mapped      = 0;
+            std::string why;
+            const auto fund = [&](std::uint64_t bytes) {
+                return frames.fund(bytes, [&] { mapped += bytes; return true; }, [&] { return mapped; }, stream,
+                                   [&](const char* reason, const std::string&, bool) { why = reason; });
+            };
+            require(!fund(above + 256 * kMiB) && mapped == 0, "a growth took frames below the floor");
+            require(why.find("must keep") != std::string::npos, "the refusal does not name the floor: " + why);
+            require(r.frames() >= floor, "a refused growth left fewer frames than the floor");
+            require(fund(ExpertResidency::kChunkBytes) && mapped == ExpertResidency::kChunkBytes && r.frames() >= floor && r.frames() < before,
+                    "a growth above the floor was refused");
         }
         cudaStreamDestroy(stream);
     } catch (const std::exception& error) {

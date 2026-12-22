@@ -71,6 +71,9 @@ enum class Effort : std::uint8_t { Low, High, Max };
 // object or array.
 inline constexpr std::string_view kJsonObjectSchema = R"({"anyOf": [{"type": "object"}, {"type": "array"}]})";
 
+// The JSON [AVAILABLE_TOOLS] holds for these declarations (the reference's dump).
+[[nodiscard]] std::string available_tools_json(std::span<const std::string> tool_jsons);
+
 struct ChatRequest {
     std::span<const ChatMessage> messages;
     std::span<const std::string> tool_jsons;
