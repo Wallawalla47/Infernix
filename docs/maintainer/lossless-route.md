@@ -611,10 +611,10 @@ BF16 K and V, and attention reads the stored codes exactly: each row's decoded v
 exact) are taken back from the codec's rotated basis exactly (`k = R^T y`, `R = H_256 / 16`), and the
 scores, the softmax and the value sums are the lossless route's (`bf16` stores V as FP16, as the format
 defines). `k4v2`, `nvfp4` and `k8v4` keep their exact-window rule (a query reads a key's exact INT8 row inside the
-window and its stored codes outside it, by position alone). **`nvfp4`'s window, the owner's
-call of 2026-12-21:** `nvfp4` has the window since then, which changed the outputs of that KV format on this route and
-the reproducible one; the other formats, `bf16` (the route's default) included, keep their bits. Flash-Next's QSA selection reads its BF16 pooled
-keys, which no KV format changes.
+window and its stored codes outside it, by position alone). **`nvfp4`'s and `k8v4`'s windows, the owner's calls of
+2026-12-21 and 2026-12-22:** each has the window since then, which changed the outputs of that KV format on this route
+and the reproducible one; the other formats, `bf16` (the route's default) included, keep their bits. Flash-Next's QSA
+selection reads its BF16 pooled keys, which no KV format changes.
 
 **Scope.** Every artifact and KV format of the reproducible route, in CausalScoring and in the forced
 certification tool's references (`infernix-certify reference --design`, one scoring pass per window);
