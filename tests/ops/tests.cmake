@@ -163,6 +163,10 @@ infernix_add_family_op_test(infernix_fp8_row_f32_test FAMILY projection
 # head; Qwen3.8-Flash-Next FP4-Local's vision MLP and merger) on the GEMV and integer tensor-core routes,
 # FP32 and BF16 outputs, against the CPU engine's exact row sums bit for bit, and the vision shapes'
 # BF16 outputs against an FP64 oracle over independently decoded weights.
+infernix_add_test(infernix_linear_route_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/linear/test_linear_route.cpp"
+  LIBRARIES infernix_ops)
+
 infernix_add_family_op_test(infernix_rg16_linear_test FAMILY projection
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_rg16_linear.cu"
   LIBRARIES infernix_ops)

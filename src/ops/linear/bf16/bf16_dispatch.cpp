@@ -1,5 +1,6 @@
 #include "ops/linear/bf16/bf16_dispatch.h"
 #include "ops/linear/bf16/bf16_shapes.h"
+#include <algorithm>
 #include <array>
 #include <stdexcept>
 
@@ -63,6 +64,10 @@ constexpr std::array kShapes{
     ShapeEntry{8192, 256, select_bf16_n8192_k256},
 };
 } // namespace
+
+bool bf16_shape_registered(std::int32_t n, std::int32_t k) noexcept {
+    return std::ranges::any_of(kShapes, [&](const ShapeEntry& entry) { return entry.n == n && entry.k == k; });
+}
 
 Bf16Launch select_bf16_a16_launch(std::int32_t n, std::int32_t k, std::int32_t t) {
     if (t <= 0) throw std::invalid_argument("bf16 linear: T must be positive");

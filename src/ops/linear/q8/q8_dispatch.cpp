@@ -2,6 +2,7 @@
 #include "ops/linear/q8/q8_launch.h"
 #include "ops/linear/q8/q8_shapes.h"
 
+#include <algorithm>
 #include <array>
 #include <stdexcept>
 
@@ -97,6 +98,10 @@ Q8Launch select_q8_generic_invariant(std::int32_t t) {
     return t <= 4 ? launch_q8_a16_simt_r8_t4 : launch_q8_a16_simt_r8_t8;
 }
 } // namespace
+
+bool q8_shape_registered(std::int32_t n, std::int32_t k) noexcept {
+    return std::ranges::any_of(kShapes, [&](const ShapeEntry& entry) { return entry.n == n && entry.k == k; });
+}
 
 // The vocabulary head and GDP parent have their own sliced families.
 // All other problems can use the runtime-shape SIMT pair.
