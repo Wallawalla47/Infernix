@@ -8,7 +8,8 @@
 //                  logits. The other request's entries still serve its own prompt.
 //   paused_prompt  inside its prompt, which a Program may resume another way (runtime::testing::prompt_pause_tokens: pressure
 //                  gets there only by timing). First without a failure: its reply is its cache-off run's and its entries serve
-//                  its prompt again.
+//                  its prompt again. The pause comes after the prompt's first snapshot, which the ladder puts 4,096 tokens before
+//                  its end: a family that takes none at a pause (Muse Glimmer) has nothing in the cache to find before it.
 
 #include "models/conformance/family_record.h"
 #include "models/conformance/withdrawal.h"
@@ -25,11 +26,11 @@
 
 namespace infernix::test::conformance {
 
-inline Engine paused_engine(const FamilyRecord& family, const char* artifact) {
-    constexpr std::uint32_t kPool = 4096;
-    EngineOptions options         = start_options(family, artifact, 2);
-    options.max_context           = kPool;
-    options.kv_capacity           = KvCapacityPolicy::explicit_capacity(kPool);
+// Two lanes on a KV pool of one context.
+inline Engine paused_engine(const FamilyRecord& family, const char* artifact, std::uint32_t context) {
+    EngineOptions options = start_options(family, artifact, 2);
+    options.max_context   = context;
+    options.kv_capacity   = KvCapacityPolicy::explicit_capacity(context);
     if (family.pause_is_fast_path) { options.fast_path_candidates.push_back(FastPath::Preemption); }
     return start_engine(std::move(options));
 }
@@ -43,7 +44,7 @@ inline int left_nothing(Engine& engine, const Tokens& lost) {
 }
 
 inline int paused(const FamilyRecord& family, const char* artifact) {
-    Engine engine = paused_engine(family, artifact);
+    Engine engine = paused_engine(family, artifact, 4096);
     struct Side {
         Tokens prompt;
         std::atomic<bool> restored{false}, completed{false}, failed{false};
@@ -97,10 +98,10 @@ inline int paused(const FamilyRecord& family, const char* artifact) {
 }
 
 inline int paused_prompt(const FamilyRecord& family, const char* artifact) {
-    Engine engine = paused_engine(family, artifact);
+    Engine engine = paused_engine(family, artifact, 8192);
     int failures  = 0;
     for (const bool fails : {false, true}) {
-        const Tokens p = prompt(engine, 2500, fails ? 3100 : 3000);
+        const Tokens p = prompt(engine, 6144, fails ? 3100 : 3000); // the ladder's snapshot at 2,048
         bool in_prompt = false, restored = false, failed = false;
         GenerationObservationOptions observation;
         observation.scheduling = [&](const GenerationSchedulingObservation& at) {
@@ -110,7 +111,7 @@ inline int paused_prompt(const FamilyRecord& family, const char* artifact) {
             if (fails) { runtime::testing::set_nonfinite_fault(1); }
         };
         Tokens tokens;
-        runtime::testing::prompt_pause_tokens() = 1000;
+        runtime::testing::prompt_pause_tokens() = 4000;
         try {
             tokens = engine.submit(engine.prepare_tokens(p), greedy(16, true), OutputConsumerMode::Aggregate, observation).wait().generated_token_ids;
         } catch (const std::exception& error) { failed = failed_nonfinite(error); }
