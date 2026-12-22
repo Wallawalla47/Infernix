@@ -14,6 +14,7 @@
 
 #include "infernix/types.h"
 #include "models/mistral5/frontend/reply_parser.h"
+#include "models/published_output.h"
 #include "runtime/contract/request.h"
 
 #include <cstdint>
@@ -40,29 +41,7 @@ struct OutputMarkers {
     TokenId eos        = -1; // </s>: the default end of turn
 };
 
-class PublishedOutput {
-public:
-    using iterator       = std::vector<OutputDelta>::iterator;
-    using const_iterator = std::vector<OutputDelta>::const_iterator;
-    [[nodiscard]] bool empty() const noexcept { return values_.empty(); }
-    [[nodiscard]] std::size_t size() const noexcept { return values_.size(); }
-    [[nodiscard]] iterator begin() noexcept { return values_.begin(); }
-    [[nodiscard]] const_iterator begin() const noexcept { return values_.begin(); }
-    [[nodiscard]] iterator end() noexcept { return values_.end(); }
-    [[nodiscard]] const_iterator end() const noexcept { return values_.end(); }
-    // Constrained calls' steps; Mistral 5's calls arrive whole (OutputSession::take_tool_calls), so this stays empty.
-    [[nodiscard]] std::vector<ToolCallDelta>& tool_calls() noexcept { return tool_calls_; }
-    [[nodiscard]] const std::vector<ToolCallDelta>& tool_calls() const noexcept { return tool_calls_; }
-    void clear() noexcept {
-        values_.clear();
-        tool_calls_.clear();
-    }
-    void append(OutputChannel channel, std::string_view text);
-
-private:
-    std::vector<OutputDelta> values_;
-    std::vector<ToolCallDelta> tool_calls_;
-};
+using models::PublishedOutput;
 
 // The output positions a thinking budget needs past itself with a control of `control_tokens`: the model's [THINK]
 // (not counted by the budget), the control (ending with [/THINK]) and one model token after it.

@@ -260,4 +260,39 @@ std::size_t longest_hyphen_chain(std::string_view text) {
     return best;
 }
 
+bool LoopHistory::loops(LoopGuard& guard, std::uint32_t reasoning_tokens) const {
+    if (guard.detected || reasoning_tokens < guard.next_check) { return false; }
+    guard.next_check = (reasoning_tokens / kLoopCheckTokens + 1) * kLoopCheckTokens;
+    // A periodic tail reads as full coverage before the word measure (Strata's #1753).
+    double coverage = 1.0;
+    if (!periodic_tail(guard.tail)) {
+        const std::size_t keep = std::min(words_.size(), kLoopHistoryWords - std::min(kLoopHistoryWords, guard.round.size()));
+        std::vector<LoopWord> words(words_.end() - static_cast<std::ptrdiff_t>(keep), words_.end());
+        words.insert(words.end(), guard.round.begin(), guard.round.end());
+        coverage = loop_passage_coverage(words);
+    }
+    // Reasoning that repeats nothing can still be one hyphen-joined run-on.
+    const std::size_t run_on = coverage >= kLoopCoverage ? 0 : longest_hyphen_chain(guard.tail);
+    if (coverage < kLoopCoverage && run_on < kLoopRunOnChars) { return false; }
+    guard.detected     = true;
+    guard.tokens       = reasoning_tokens;
+    guard.coverage     = static_cast<float>(coverage);
+    guard.run_on_chars = run_on >= kLoopRunOnChars ? static_cast<std::uint32_t>(run_on) : 0U;
+    return true;
+}
+
+void LoopHistory::commit(LoopGuard& guard, bool open) {
+    if (!open) {
+        words_ = {};
+        guard.partial.clear();
+        guard.tail.clear();
+    } else {
+        words_.insert(words_.end(), guard.round.begin(), guard.round.end());
+        if (words_.size() > 2 * kLoopHistoryWords) {
+            words_.erase(words_.begin(), words_.end() - static_cast<std::ptrdiff_t>(kLoopHistoryWords));
+        }
+    }
+    guard.round.clear();
+}
+
 } // namespace infernix::models

@@ -90,4 +90,33 @@ void append_tail(std::string_view bytes, std::string& tail);
 // tail (append_tail: at least 4 x kLoopTailChars bytes, every byte since the previous check).
 [[nodiscard]] std::size_t longest_hyphen_chain(std::string_view text);
 
+// The guard of one turn's reasoning. A session feeds it the open reasoning's bytes; its round state is part of what a
+// preview copies, and the committed words live in the LoopHistory beside it.
+struct LoopGuard {
+    std::string partial, tail;   // a word the last token cut; the recent characters
+    std::vector<LoopWord> round; // the words of the round being previewed
+    std::uint32_t next_check = kLoopCheckTokens;
+    bool detected            = false;
+    std::uint32_t tokens     = 0; // the reasoning's when it fired
+    float coverage           = 0.0F;
+    std::uint32_t run_on_chars = 0;
+
+    void read(std::string_view bytes) {
+        append_words(bytes, partial, round);
+        append_tail(bytes, tail);
+    }
+};
+
+class LoopHistory {
+public:
+    // Whether the reasoning loops after `reasoning_tokens` of them: looked at once per kLoopCheckTokens, at the end of a
+    // round, and noted in `guard` with what fired.
+    [[nodiscard]] bool loops(LoopGuard& guard, std::uint32_t reasoning_tokens) const;
+    // Takes a committed round's words. `open` false (the reasoning closed, or the guard is done): drops every word.
+    void commit(LoopGuard& guard, bool open);
+
+private:
+    std::vector<LoopWord> words_; // the last 2 * kLoopHistoryWords at most
+};
+
 } // namespace infernix::models

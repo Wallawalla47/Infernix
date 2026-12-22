@@ -2,8 +2,7 @@
 
 #include "models/output_text.h"
 #include "models/reasoning_loop.h"
-#include "runtime/contract/execution.h"
-#include "text/grammar.h"
+#include "models/turn_grammar.h"
 #include "text/tokenizer.h"
 
 #include <algorithm>
@@ -16,31 +15,12 @@ namespace {
 
 using Phase = ReplyParser::Phase;
 
-std::size_t channel_index(OutputChannel channel) noexcept { return channel == OutputChannel::Reasoning ? 0 : 1; }
-
-struct StopMatch {
-    bool found                      = false;
-    std::uint32_t committed_tokens  = 0;
-    std::uint64_t byte_cut          = 0;
-    std::uint32_t declaration_order = 0;
-    PublishedOutput output;
-};
-
-// The earliest match wins: by token, then by byte, then by declaration (as the other families' sessions order them).
-bool precedes(std::uint32_t committed_tokens, std::uint64_t byte_cut, std::uint32_t order, const StopMatch& current) {
-    if (!current.found) { return true; }
-    if (committed_tokens != current.committed_tokens) { return committed_tokens < current.committed_tokens; }
-    if (byte_cut != current.byte_cut) { return byte_cut < current.byte_cut; }
-    return order < current.declaration_order;
-}
-
 // Everything one round's preview copies.
 struct State {
     explicit State(std::shared_ptr<const ReplyRules> rules) : parser(std::move(rules)) {}
     ReplyParser parser;
-    std::array<std::string, 2> stop_pending; // per channel: bytes that may start a stop string
-    std::uint64_t decoded_bytes = 0;         // bytes fed to the channels (stop-match order)
-    std::string raw_utf8;                    // raw output's incomplete code point
+    StopChannels channels;
+    std::string raw_utf8; // raw output's incomplete code point
     bool terminal                            = false;
     std::uint32_t reasoning_tokens           = 0;
     std::uint32_t canonical_reasoning_tokens = 0;
@@ -52,67 +32,10 @@ struct State {
     bool spent                          = false; // a reasoning block closed with the budget used up
     bool opened_content                 = false;
     bool opened_call                    = false;
-    // The reasoning-loop guard: the words of the round being previewed (the committed ones are Impl::loop_words),
-    // the reasoning's recent characters, and what fired.
-    std::string loop_partial;
-    std::string loop_tail;
-    std::vector<LoopWord> loop_round;
-    std::uint32_t loop_next_check      = kLoopCheckTokens;
-    bool loop_detected                 = false;
-    std::uint32_t loop_thinking_tokens = 0;
-    float loop_coverage                = 0.0F;
-    std::uint32_t loop_run_on_chars    = 0;
+    LoopGuard loop;
 };
 
-void feed_channel(State& state, OutputChannel channel, std::string_view text, const StopPolicy& policy,
-                  PublishedOutput& emitted, std::uint32_t committed_tokens, StopMatch* best) {
-    if (text.empty()) { return; }
-    std::string& pending          = state.stop_pending[channel_index(channel)];
-    std::string combined          = pending;
-    const std::size_t old_pending = combined.size();
-    combined.append(text);
-    const std::uint64_t combined_start = state.decoded_bytes - old_pending;
-    if (best != nullptr) {
-        for (std::size_t declaration = 0; declaration < policy.strings.size(); ++declaration) {
-            const StopString& stop = policy.strings[declaration];
-            if (stop.channel != channel || stop.text.empty()) { continue; }
-            const std::size_t found = combined.find(stop.text);
-            if (found == std::string::npos) { continue; }
-            const auto order = static_cast<std::uint32_t>(declaration);
-            if (!precedes(committed_tokens, combined_start + found, order, *best)) { continue; }
-            PublishedOutput candidate = emitted;
-            candidate.append(channel, std::string_view(combined).substr(0, found));
-            if (stop.include_in_output) { candidate.append(channel, stop.text); }
-            *best = StopMatch{.found             = true,
-                              .committed_tokens  = committed_tokens,
-                              .byte_cut          = combined_start + found,
-                              .declaration_order = order,
-                              .output            = std::move(candidate)};
-        }
-    }
-    const std::size_t hold = stop_hold_size(combined, channel, policy);
-    emitted.append(channel, std::string_view(combined).substr(0, combined.size() - hold));
-    pending = combined.substr(combined.size() - hold);
-    state.decoded_bytes += text.size();
-}
-
-// Publishes what a channel held for a stop string's possible start.
-void flush_channel(State& state, OutputChannel channel, PublishedOutput& emitted) {
-    std::string& pending = state.stop_pending[channel_index(channel)];
-    emitted.append(channel, pending);
-    pending.clear();
-}
-
 } // namespace
-
-void PublishedOutput::append(OutputChannel channel, std::string_view text) {
-    if (text.empty()) { return; }
-    if (!values_.empty() && values_.back().channel == channel) {
-        values_.back().text.append(text);
-    } else {
-        values_.push_back(OutputDelta{.channel = channel, .text = std::string(text)});
-    }
-}
 
 class OutputSession::Impl {
 public:
@@ -169,7 +92,7 @@ public:
         state.parser.step(kind(token, decoded.special), decoded.bytes, out);
         if (raw) { // every byte as written; the parser only follows the phases (for the reasoning count)
             state.raw_utf8.append(decoded.bytes);
-            feed_channel(state, OutputChannel::Content, consume_generated_utf8(state.raw_utf8), s.policy, emitted,
+            state.channels.feed(OutputChannel::Content, consume_generated_utf8(state.raw_utf8), s.policy, emitted,
                          committed_tokens, best);
             return;
         }
@@ -179,14 +102,14 @@ public:
         const bool call_text = before == Phase::Name || before == Phase::Args;
         for (const OutputDelta& delta : out.deltas) {
             if (delta.channel == OutputChannel::Content) { state.opened_content = true; }
-            feed_channel(state, delta.channel, delta.text, call_text ? kNoStops : s.policy, emitted, committed_tokens,
+            state.channels.feed(delta.channel, delta.text, call_text ? kNoStops : s.policy, emitted, committed_tokens,
                          call_text ? nullptr : best);
         }
         if (before == Phase::Reasoning && after != Phase::Reasoning) {
-            flush_channel(state, OutputChannel::Reasoning, emitted);
+            state.channels.flush(OutputChannel::Reasoning, emitted);
         }
         if ((before == Phase::Content || before == Phase::Text) && (after == Phase::Reasoning || after == Phase::Name)) {
-            flush_channel(state, OutputChannel::Content, emitted); // reasoning or a call ends the adjacent text
+            state.channels.flush(OutputChannel::Content, emitted); // reasoning or a call ends the adjacent text
         }
         if (after == Phase::Name && before != Phase::Name) { state.opened_call = true; }
     }
@@ -198,15 +121,15 @@ public:
         if (raw) {
             if (!state.raw_utf8.empty()) {
                 state.raw_utf8.clear();
-                feed_channel(state, OutputChannel::Content, kUtf8Replacement, s.policy, emitted, 0, nullptr);
+                state.channels.feed(OutputChannel::Content, kUtf8Replacement, s.policy, emitted, 0, nullptr);
             }
         } else {
             for (const OutputDelta& delta : out.deltas) {
-                feed_channel(state, delta.channel, delta.text, s.policy, emitted, 0, nullptr);
+                state.channels.feed(delta.channel, delta.text, s.policy, emitted, 0, nullptr);
             }
         }
-        flush_channel(state, OutputChannel::Reasoning, emitted);
-        flush_channel(state, OutputChannel::Content, emitted);
+        state.channels.flush(OutputChannel::Reasoning, emitted);
+        state.channels.flush(OutputChannel::Content, emitted);
         state.terminal = true;
     }
 
@@ -217,58 +140,12 @@ public:
     }
 
     [[nodiscard]] bool guards(const State& state) const noexcept {
-        return s.thinking.loop != ReasoningLoopAction::Off && !state.loop_detected && !state.applied;
+        return s.thinking.loop != ReasoningLoopAction::Off && !state.loop.detected && !state.applied;
     }
 
-    // Whether the open reasoning loops: read once per kLoopCheckTokens reasoning tokens, at the end of a round.
     // Raw output is guarded too, so the count is the parser's and not the published one.
     [[nodiscard]] bool loops(State& state) const {
-        if (!guards(state) || state.parser.phase() != Phase::Reasoning ||
-            state.canonical_reasoning_tokens < state.loop_next_check) {
-            return false;
-        }
-        state.loop_next_check = (state.canonical_reasoning_tokens / kLoopCheckTokens + 1) * kLoopCheckTokens;
-        double coverage       = 1.0;
-        if (!periodic_tail(state.loop_tail)) {
-            const std::size_t keep =
-                std::min(loop_words.size(), kLoopHistoryWords - std::min(kLoopHistoryWords, state.loop_round.size()));
-            std::vector<LoopWord> words(loop_words.end() - static_cast<std::ptrdiff_t>(keep), loop_words.end());
-            words.insert(words.end(), state.loop_round.begin(), state.loop_round.end());
-            coverage = loop_passage_coverage(words);
-        }
-        const std::size_t run_on = coverage >= kLoopCoverage ? 0 : longest_hyphen_chain(state.loop_tail);
-        if (coverage < kLoopCoverage && run_on < kLoopRunOnChars) { return false; }
-        state.loop_detected        = true;
-        state.loop_thinking_tokens = state.canonical_reasoning_tokens;
-        state.loop_coverage        = static_cast<float>(coverage);
-        state.loop_run_on_chars    = run_on >= kLoopRunOnChars ? static_cast<std::uint32_t>(run_on) : 0U;
-        return true;
-    }
-
-    // Keeps the committed round's words (bounded). A closed reasoning or a guard that is done drops them.
-    void commit_loop_words() {
-        if (!guards(committed) || committed.parser.phase() != Phase::Reasoning) {
-            loop_words.clear();
-            committed.loop_partial.clear();
-            committed.loop_tail.clear();
-        } else {
-            loop_words.insert(loop_words.end(), committed.loop_round.begin(), committed.loop_round.end());
-            if (loop_words.size() > 2 * kLoopHistoryWords) {
-                loop_words.erase(loop_words.begin(),
-                                 loop_words.end() - static_cast<std::ptrdiff_t>(kLoopHistoryWords));
-            }
-        }
-        committed.loop_round.clear();
-    }
-
-    void accept_grammar(std::span<const TokenId> tokens) const {
-        if (!s.grammar) { return; }
-        try {
-            s.grammar->accept(tokens);
-        } catch (const std::exception& error) {
-            s.grammar->discard();
-            throw runtime::RequestOutputError(std::string("constrained output: ") + error.what());
-        }
+        return guards(state) && state.parser.phase() == Phase::Reasoning && loop_history.loops(state.loop, state.canonical_reasoning_tokens);
     }
 
     Settings s;
@@ -280,7 +157,8 @@ public:
     bool preview_ready                 = false;
     FinishReason preview_finish_reason = FinishReason::None;
     std::vector<GeneratedToolCall> tool_calls; // the terminal turn's calls
-    std::vector<LoopWord> loop_words;          // the open reasoning's committed words (the loop guard)
+    LoopHistory loop_history;
+    TurnGrammar grammar{s.grammar};
 };
 
 OutputSession::OutputSession() noexcept = default;
@@ -311,7 +189,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
 
     const auto complete = [&](std::uint32_t count, FinishReason reason,
                               runtime::ContinuationAction continuation = runtime::ContinuationAction::Decode) {
-        m.accept_grammar(tokens.first(count));
+        m.grammar.accept(tokens.first(count));
         m.preview_finish_reason = reason;
         m.preview_ready         = true;
         return runtime::OutputDecision{.accepted_tokens = count, .finish_reason = reason, .continuation = continuation};
@@ -323,11 +201,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         const bool in_reasoning = state.parser.phase() == Phase::Reasoning;
         if (in_reasoning) {
             ++state.canonical_reasoning_tokens;
-            if (m.guards(state)) {
-                const std::string_view bytes = m.s.tokenizer->decoded_token(token).bytes;
-                append_words(bytes, state.loop_partial, state.loop_round);
-                append_tail(bytes, state.loop_tail);
-            }
+            if (m.guards(state)) { state.loop.read(m.s.tokenizer->decoded_token(token).bytes); }
         }
         const bool thinking = !m.raw && in_reasoning;
         if (thinking) {
@@ -349,7 +223,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         }
         if (match.found) {
             state.matched_stop_order = match.declaration_order;
-            state.stop_pending       = {};
+            state.channels.drop();
             state.terminal           = true; // calls closed before the match stay; an open one is cut
             m.preview_output         = std::move(match.output);
             return complete(match.committed_tokens, FinishReason::StopString);
@@ -426,7 +300,7 @@ runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> 
     if (state.parser.phase() == Phase::Reasoning) {
         throw std::logic_error("the thinking control did not close the reasoning");
     }
-    m.accept_grammar(tokens);
+    m.grammar.accept(tokens);
     state.control_pending   = false;
     state.applied           = true;
     state.injected_tokens   = static_cast<std::uint32_t>(tokens.size());
@@ -469,18 +343,18 @@ PublishedOutput OutputSession::commit_preview() {
     }
     Impl& m = *impl_;
     std::swap(m.committed, m.preview);
-    m.commit_loop_words();
+    m.loop_history.commit(m.committed.loop, m.guards(m.committed) && m.committed.parser.phase() == Phase::Reasoning);
     m.preview_ready        = false;
     PublishedOutput output = std::move(m.preview_output);
     m.preview_output.clear();
-    if (m.s.grammar) { m.s.grammar->confirm(); }
+    m.grammar.confirm();
     if (m.committed.terminal) { m.tool_calls = m.committed.parser.take_calls(); }
     return output;
 }
 
 void OutputSession::discard_preview() {
     if (impl_ == nullptr) { return; }
-    if (impl_->s.grammar) { impl_->s.grammar->discard(); }
+    impl_->grammar.discard();
     impl_->preview_ready = false;
     impl_->preview_output.clear();
 }
@@ -488,7 +362,7 @@ void OutputSession::discard_preview() {
 runtime::ReasoningBan OutputSession::reasoning_ban() const noexcept {
     if (impl_ == nullptr || impl_->committed.terminal) { return {}; }
     const State& state     = impl_->committed;
-    const bool concluded   = state.loop_detected && state.applied; // raw output too: the guard closed it
+    const bool concluded   = state.loop.detected && state.applied; // raw output too: the guard closed it
     if (impl_->raw && !concluded) { return {}; }
     const bool reasoning   = state.parser.phase() == Phase::Reasoning;
     const OutputMarkers& k = impl_->s.markers;
@@ -502,19 +376,19 @@ runtime::ReasoningBan OutputSession::reasoning_ban() const noexcept {
     return {.close = k.think_end, .ends = {k.eos, -1}, .withheld = -1};
 }
 
-bool OutputSession::constrained() const noexcept { return impl_ != nullptr && impl_->s.grammar != nullptr; }
+bool OutputSession::constrained() const noexcept { return impl_ != nullptr && impl_->grammar; }
 
 void OutputSession::observe_constraint(bool timings, double prepare_seconds) noexcept {
-    if (constrained()) { impl_->s.grammar->observe(timings, prepare_seconds); }
+    if (impl_ != nullptr) { impl_->grammar.observe(timings, prepare_seconds); }
 }
 
 void OutputSession::constraint_uploaded(std::size_t bytes) noexcept {
-    if (constrained()) { impl_->s.grammar->uploaded(bytes); }
+    if (impl_ != nullptr) { impl_->grammar.uploaded(bytes); }
 }
 
 std::optional<ConstraintObservation> OutputSession::constraint_observation() const {
     if (!constrained()) { return std::nullopt; }
-    ConstraintObservation result = impl_->s.grammar->observation();
+    ConstraintObservation result = impl_->grammar.observation();
     const State& state           = impl_->committed;
     result.branch                = state.opened_call || !impl_->tool_calls.empty() ? ConstraintOutputBranch::Tools
                                    : state.opened_content                          ? ConstraintOutputBranch::Content
@@ -525,14 +399,13 @@ std::optional<ConstraintObservation> OutputSession::constraint_observation() con
 runtime::MaskFill OutputSession::grammar_masks(std::span<const TokenId> drafts, std::span<std::uint32_t> words,
                                                std::span<const std::uint32_t*> held) {
     if (!constrained()) { throw std::logic_error("mask requested for unconstrained output"); }
-    const text::GrammarSession::Masks masks = impl_->s.grammar->masks(drafts, words, held);
-    return {.dead = masks.dead, .written = masks.written};
+    return impl_->grammar.masks(drafts, words, held);
 }
 
-bool OutputSession::constraint_pending() const noexcept { return constrained() && impl_->s.grammar->pending(); }
+bool OutputSession::constraint_pending() const noexcept { return impl_ != nullptr && impl_->grammar.pending(); }
 
 std::exception_ptr OutputSession::constraint_failure() const noexcept {
-    return constrained() ? impl_->s.grammar->failure() : std::exception_ptr{};
+    return impl_ != nullptr ? impl_->grammar.failure() : std::exception_ptr{};
 }
 
 std::vector<GeneratedToolCall> OutputSession::take_tool_calls() noexcept {
@@ -559,10 +432,10 @@ ThinkingBudgetStats OutputSession::thinking_stats() const noexcept {
                                .model_thinking_tokens = impl_->committed.model_thinking_tokens,
                                .injected_tokens       = impl_->committed.injected_tokens,
                                .applied               = impl_->committed.applied,
-                               .loop_detected         = impl_->committed.loop_detected,
-                               .loop_thinking_tokens  = impl_->committed.loop_thinking_tokens,
-                               .loop_coverage         = impl_->committed.loop_coverage,
-                               .loop_run_on_chars     = impl_->committed.loop_run_on_chars};
+                               .loop_detected         = impl_->committed.loop.detected,
+                               .loop_thinking_tokens  = impl_->committed.loop.tokens,
+                               .loop_coverage         = impl_->committed.loop.coverage,
+                               .loop_run_on_chars     = impl_->committed.loop.run_on_chars};
 }
 
 std::optional<std::string> OutputSession::matched_stop_string() const {

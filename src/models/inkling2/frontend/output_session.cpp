@@ -1,6 +1,7 @@
 #include "models/inkling2/frontend/output_session.h"
 
 #include "models/output_text.h"
+#include "models/turn_grammar.h"
 #include "runtime/contract/execution.h"
 #include "text/grammar.h"
 #include "text/json_input.h"
@@ -21,31 +22,12 @@ namespace {
 // thinking, content or tool-call block until its <|end_message|>.
 enum class Phase : std::uint8_t { Between, Reasoning, Content, Call };
 
-std::size_t channel_index(OutputChannel channel) noexcept { return channel == OutputChannel::Reasoning ? 0 : 1; }
-
-struct StopMatch {
-    bool found                      = false;
-    std::uint32_t committed_tokens  = 0;
-    std::uint64_t byte_cut          = 0;
-    std::uint32_t declaration_order = 0;
-    PublishedOutput output;
-};
-
-// The earliest match wins: by token, then by byte, then by declaration (as Qwen's sessions order them).
-bool precedes(std::uint32_t committed_tokens, std::uint64_t byte_cut, std::uint32_t order, const StopMatch& current) {
-    if (!current.found) { return true; }
-    if (committed_tokens != current.committed_tokens) { return committed_tokens < current.committed_tokens; }
-    if (byte_cut != current.byte_cut) { return byte_cut < current.byte_cut; }
-    return order < current.declaration_order;
-}
-
 // Everything one round's preview copies: the decoder's position, the thinking budget's accounting and the calls the
 // turn has completed.
 struct State {
     Phase phase = Phase::Between;
     std::string utf8_pending;                // an incomplete code point of the open block
-    std::array<std::string, 2> stop_pending; // per channel: bytes that may start a stop string
-    std::uint64_t decoded_bytes = 0;         // bytes fed to the channels (stop-match order)
+    StopChannels channels;
     std::string call_body;                   // the open call's bytes
     bool terminal                  = false;
     std::uint32_t reasoning_tokens = 0;
@@ -176,46 +158,6 @@ bool parse_notation(std::string_view s, std::vector<NotationInvoke>& calls) {
     if (function_calls && !take("</function_calls>")) { return false; }
     if (tool_call && !take("</tool_call>")) { return false; }
     return at == s.size();
-}
-
-void feed_channel(State& state, OutputChannel channel, std::string_view text, const StopPolicy& policy,
-                  PublishedOutput& emitted, std::uint32_t committed_tokens, StopMatch* best) {
-    if (text.empty()) { return; }
-    std::string& pending          = state.stop_pending[channel_index(channel)];
-    std::string combined          = pending;
-    const std::size_t old_pending = combined.size();
-    combined.append(text);
-    const std::uint64_t combined_start = state.decoded_bytes - old_pending;
-    if (best != nullptr) {
-        for (std::size_t declaration = 0; declaration < policy.strings.size(); ++declaration) {
-            const StopString& stop = policy.strings[declaration];
-            if (stop.channel != channel || stop.text.empty()) { continue; }
-            const std::size_t found = combined.find(stop.text);
-            if (found == std::string::npos) { continue; }
-            const auto order = static_cast<std::uint32_t>(declaration);
-            if (!precedes(committed_tokens, combined_start + found, order, *best)) { continue; }
-            PublishedOutput candidate = emitted;
-            candidate.append(channel, std::string_view(combined).substr(0, found));
-            if (stop.include_in_output) { candidate.append(channel, stop.text); }
-            *best = StopMatch{.found             = true,
-                              .committed_tokens  = committed_tokens,
-                              .byte_cut          = combined_start + found,
-                              .declaration_order = order,
-                              .output            = std::move(candidate)};
-        }
-    }
-    const std::size_t hold = stop_hold_size(combined, channel, policy);
-    emitted.append(channel, std::string_view(combined).substr(0, combined.size() - hold));
-    pending = combined.substr(combined.size() - hold);
-    state.decoded_bytes += text.size();
-}
-
-// Publishes what a channel held for a stop string's possible start: a block's close ends the text a stop string can
-// span.
-void flush_channel(State& state, OutputChannel channel, PublishedOutput& emitted) {
-    std::string& pending = state.stop_pending[channel_index(channel)];
-    emitted.append(channel, pending);
-    pending.clear();
 }
 
 // A call's JSON read for its syntax alone: each value's text is kept as written, so a number keeps its digits whatever
@@ -471,15 +413,6 @@ bool notation_arguments(const NotationInvoke& call, const DeclaredTool& tool, st
 
 } // namespace
 
-void PublishedOutput::append(OutputChannel channel, std::string_view text) {
-    if (text.empty()) { return; }
-    if (!values_.empty() && values_.back().channel == channel) {
-        values_.back().text.append(text);
-    } else {
-        values_.push_back(OutputDelta{.channel = channel, .text = std::string(text)});
-    }
-}
-
 class OutputSession::Impl {
 public:
     explicit Impl(Settings settings) : s(std::move(settings)) {
@@ -533,7 +466,7 @@ public:
                    std::uint32_t committed, StopMatch* best) const {
         state.utf8_pending.append(bytes);
         const std::string text = consume_generated_utf8(state.utf8_pending);
-        feed_channel(state, channel, text, s.policy, emitted, committed, best);
+        state.channels.feed(channel, text, s.policy, emitted, committed, best);
     }
 
     // `flush`: publish what the channel held for a stop string's start. An answer block's close keeps it: the blocks
@@ -543,9 +476,9 @@ public:
                     StopMatch* best, bool flush = true) const {
         if (!state.utf8_pending.empty()) { // the close cuts a code point
             state.utf8_pending.clear();
-            feed_channel(state, channel, kUtf8Replacement, s.policy, emitted, committed, best);
+            state.channels.feed(channel, kUtf8Replacement, s.policy, emitted, committed, best);
         }
-        if (flush) { flush_channel(state, channel, emitted); }
+        if (flush) { state.channels.flush(channel, emitted); }
     }
 
     // A call that is not one becomes the turn's text, unmatched (a call's bytes are the tool's data).
@@ -556,8 +489,8 @@ public:
         static const StopPolicy kNoStops{};
         std::string text = consume_generated_utf8(body);
         if (!body.empty()) { text.append(kUtf8Replacement); }
-        flush_channel(state, OutputChannel::Content, emitted);
-        feed_channel(state, OutputChannel::Content, text, kNoStops, emitted, 0, nullptr);
+        state.channels.flush(OutputChannel::Content, emitted);
+        state.channels.feed(OutputChannel::Content, text, kNoStops, emitted, 0, nullptr);
     }
 
     // The response_template's tool_calls field: {"name": NAME, "args": {...}} becomes the call NAME(args), its arguments
@@ -616,7 +549,7 @@ public:
             state.utf8_pending.append(bytes);
             const std::string text = consume_generated_utf8(state.utf8_pending);
             state.notation_text += text;
-            feed_channel(state, OutputChannel::Content, text, s.policy, state.notation_output, committed, match);
+            state.channels.feed(OutputChannel::Content, text, s.policy, state.notation_output, committed, match);
         }
         if (match != nullptr && local.found &&
             precedes(local.committed_tokens, local.byte_cut, local.declaration_order, *best)) {
@@ -713,19 +646,19 @@ public:
         switch (state.phase) {
         case Phase::Between:
             if (token == s.markers.thinking) {
-                flush_channel(state, OutputChannel::Content, emitted); // reasoning ends the adjacent answer text
+                state.channels.flush(OutputChannel::Content, emitted); // reasoning ends the adjacent answer text
                 state.phase = Phase::Reasoning;
             } else if (content_opener(token)) {
                 state.phase          = Phase::Content;
                 state.opened_content = true;
                 if (notation && token == s.markers.content[0]) { // a <|content_text|> block
-                    flush_channel(state, OutputChannel::Content, emitted); // its text is held apart
+                    state.channels.flush(OutputChannel::Content, emitted); // its text is held apart
                     state.notation = State::Notation::Open;
                     state.notation_text.clear();
                     state.notation_output.clear();
                 }
             } else if (token == s.markers.tool_call) {
-                flush_channel(state, OutputChannel::Content, emitted); // a call ends the adjacent answer text
+                state.channels.flush(OutputChannel::Content, emitted); // a call ends the adjacent answer text
                 state.phase                   = Phase::Call;
                 state.opened_call             = true;
                 state.diagnostics.marker_seen = true;
@@ -791,8 +724,8 @@ public:
             state.call_body.clear();
             fall_back(state, std::move(body), ToolCallParseFallbackReason::MalformedStructure, emitted);
         }
-        flush_channel(state, OutputChannel::Reasoning, emitted);
-        flush_channel(state, OutputChannel::Content, emitted);
+        state.channels.flush(OutputChannel::Reasoning, emitted);
+        state.channels.flush(OutputChannel::Content, emitted);
         state.utf8_pending.clear();
         state.phase    = Phase::Between;
         state.terminal = true;
@@ -802,18 +735,6 @@ public:
         preview       = committed;
         preview_ready = false;
         preview_output.clear();
-    }
-
-    // The matcher takes a round's accepted tokens (tentatively, until the commit). A refusal fails this request only
-    // (runtime::RequestOutputError): its sampler drew only legal tokens, so one is a defect, never the model's choice.
-    void accept_grammar(std::span<const TokenId> tokens) const {
-        if (!s.grammar) { return; }
-        try {
-            s.grammar->accept(tokens);
-        } catch (const std::exception& error) {
-            s.grammar->discard();
-            throw runtime::RequestOutputError(std::string("constrained output: ") + error.what());
-        }
     }
 
     Settings s;
@@ -827,6 +748,7 @@ public:
     bool preview_ready                 = false;
     FinishReason preview_finish_reason = FinishReason::None;
     std::vector<GeneratedToolCall> tool_calls; // the terminal turn's calls
+    TurnGrammar grammar{s.grammar};
 };
 
 OutputSession::OutputSession() noexcept = default;
@@ -857,7 +779,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
 
     const auto complete = [&](std::uint32_t count, FinishReason reason,
                               runtime::ContinuationAction continuation = runtime::ContinuationAction::Decode) {
-        m.accept_grammar(tokens.first(count));
+        m.grammar.accept(tokens.first(count));
         m.preview_finish_reason = reason;
         m.preview_ready         = true;
         return runtime::OutputDecision{.accepted_tokens = count, .finish_reason = reason, .continuation = continuation};
@@ -888,7 +810,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         if (match.found) {
             state.matched_stop_order = match.declaration_order;
             state.utf8_pending.clear();
-            state.stop_pending = {};
+            state.channels.drop();
             state.call_body.clear();
             state.phase    = Phase::Between;
             state.terminal = true;
@@ -957,7 +879,7 @@ runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> 
     if (state.phase != Phase::Between) {
         throw std::logic_error("the thinking control did not close the thinking block");
     }
-    m.accept_grammar(tokens);
+    m.grammar.accept(tokens);
     state.control_pending   = false;
     state.applied           = true;
     state.injected_tokens   = static_cast<std::uint32_t>(tokens.size());
@@ -1008,14 +930,14 @@ PublishedOutput OutputSession::commit_preview() {
     m.preview_ready       = false;
     PublishedOutput output = std::move(m.preview_output);
     m.preview_output.clear();
-    if (m.s.grammar) { m.s.grammar->confirm(); }
+    m.grammar.confirm();
     if (m.committed.terminal) { m.tool_calls = std::move(m.committed.calls); }
     return output;
 }
 
 void OutputSession::discard_preview() {
     if (impl_ == nullptr) { return; }
-    if (impl_->s.grammar) { impl_->s.grammar->discard(); }
+    impl_->grammar.discard();
     impl_->preview_ready = false;
     impl_->preview_output.clear();
 }
@@ -1036,19 +958,19 @@ runtime::ReasoningBan OutputSession::reasoning_ban() const noexcept {
             .withheld = impl_->parse_calls ? impl_->s.markers.tool_call : TokenId{-1}};
 }
 
-bool OutputSession::constrained() const noexcept { return impl_ != nullptr && impl_->s.grammar != nullptr; }
+bool OutputSession::constrained() const noexcept { return impl_ != nullptr && impl_->grammar; }
 
 void OutputSession::observe_constraint(bool timings, double prepare_seconds) noexcept {
-    if (constrained()) { impl_->s.grammar->observe(timings, prepare_seconds); }
+    if (impl_ != nullptr) { impl_->grammar.observe(timings, prepare_seconds); }
 }
 
 void OutputSession::constraint_uploaded(std::size_t bytes) noexcept {
-    if (constrained()) { impl_->s.grammar->uploaded(bytes); }
+    if (impl_ != nullptr) { impl_->grammar.uploaded(bytes); }
 }
 
 std::optional<ConstraintObservation> OutputSession::constraint_observation() const {
     if (!constrained()) { return std::nullopt; }
-    ConstraintObservation result = impl_->s.grammar->observation();
+    ConstraintObservation result = impl_->grammar.observation();
     const State& state           = impl_->committed;
     result.branch                = state.opened_call || !impl_->tool_calls.empty() ? ConstraintOutputBranch::Tools
                                    : state.opened_content                          ? ConstraintOutputBranch::Content
@@ -1059,14 +981,13 @@ std::optional<ConstraintObservation> OutputSession::constraint_observation() con
 runtime::MaskFill OutputSession::grammar_masks(std::span<const TokenId> drafts, std::span<std::uint32_t> words,
                                                std::span<const std::uint32_t*> held) {
     if (!constrained()) { throw std::logic_error("mask requested for unconstrained output"); }
-    const text::GrammarSession::Masks masks = impl_->s.grammar->masks(drafts, words, held);
-    return {.dead = masks.dead, .written = masks.written};
+    return impl_->grammar.masks(drafts, words, held);
 }
 
-bool OutputSession::constraint_pending() const noexcept { return constrained() && impl_->s.grammar->pending(); }
+bool OutputSession::constraint_pending() const noexcept { return impl_ != nullptr && impl_->grammar.pending(); }
 
 std::exception_ptr OutputSession::constraint_failure() const noexcept {
-    return constrained() ? impl_->s.grammar->failure() : std::exception_ptr{};
+    return impl_ != nullptr ? impl_->grammar.failure() : std::exception_ptr{};
 }
 
 std::vector<GeneratedToolCall> OutputSession::take_tool_calls() noexcept {

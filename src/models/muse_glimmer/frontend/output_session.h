@@ -1,6 +1,7 @@
 #pragma once
 
 #include "infernix/types.h"
+#include "models/published_output.h"
 #include "runtime/contract/request.h"
 
 #include <exception>
@@ -39,25 +40,7 @@ struct ToolDeclarations {
     bool allow_undeclared = false;
 };
 
-class PublishedOutput {
-public:
-    [[nodiscard]] bool empty() const noexcept { return deltas_.empty(); }
-    [[nodiscard]] std::size_t size() const noexcept { return deltas_.size(); }
-    [[nodiscard]] auto begin() noexcept { return deltas_.begin(); }
-    [[nodiscard]] auto end() noexcept { return deltas_.end(); }
-    [[nodiscard]] auto begin() const noexcept { return deltas_.begin(); }
-    [[nodiscard]] auto end() const noexcept { return deltas_.end(); }
-    [[nodiscard]] auto& back() noexcept { return deltas_.back(); }
-    [[nodiscard]] const auto& back() const noexcept { return deltas_.back(); }
-    [[nodiscard]] auto& tool_calls() noexcept { return tool_deltas_; }
-    [[nodiscard]] const auto& tool_calls() const noexcept { return tool_deltas_; }
-    void clear() noexcept { deltas_.clear(); tool_deltas_.clear(); }
-    void append(OutputChannel channel, std::string_view text);
-
-private:
-    std::vector<OutputDelta> deltas_;
-    std::vector<ToolCallDelta> tool_deltas_;
-};
+using models::PublishedOutput;
 
 class OutputSession {
 public:

@@ -14,6 +14,7 @@
 // preview advances it, its commit confirms it and its discard rolls it back.
 
 #include "infernix/types.h"
+#include "models/published_output.h"
 #include "runtime/contract/request.h"
 
 #include <array>
@@ -64,34 +65,7 @@ struct ToolNames {
     std::vector<DeclaredTool> tools; // in declaration order, the withdrawn ones left out
 };
 
-class PublishedOutput {
-public:
-    using iterator       = std::vector<OutputDelta>::iterator;
-    using const_iterator = std::vector<OutputDelta>::const_iterator;
-
-    [[nodiscard]] bool empty() const noexcept { return values_.empty(); }
-    [[nodiscard]] std::size_t size() const noexcept { return values_.size(); }
-    [[nodiscard]] iterator begin() noexcept { return values_.begin(); }
-    [[nodiscard]] const_iterator begin() const noexcept { return values_.begin(); }
-    [[nodiscard]] iterator end() noexcept { return values_.end(); }
-    [[nodiscard]] const_iterator end() const noexcept { return values_.end(); }
-    [[nodiscard]] OutputDelta& back() noexcept { return values_.back(); }
-    [[nodiscard]] const OutputDelta& back() const noexcept { return values_.back(); }
-    // Constrained calls' steps; Inkling's calls arrive whole (OutputSession::take_tool_calls), so this stays empty.
-    [[nodiscard]] std::vector<ToolCallDelta>& tool_calls() noexcept { return tool_calls_; }
-    [[nodiscard]] const std::vector<ToolCallDelta>& tool_calls() const noexcept { return tool_calls_; }
-
-    void clear() noexcept {
-        values_.clear();
-        tool_calls_.clear();
-    }
-    // Appends `text` to the channel's last delta when it is the last one, else as a new delta.
-    void append(OutputChannel channel, std::string_view text);
-
-private:
-    std::vector<OutputDelta> values_;
-    std::vector<ToolCallDelta> tool_calls_;
-};
+using models::PublishedOutput;
 
 // The output positions a thinking budget needs past itself with a control of `control_tokens` (PromptSummary::
 // thinking_close_tokens): the thinking block's two-token header (<|message_model|><|content_thinking|>), which the

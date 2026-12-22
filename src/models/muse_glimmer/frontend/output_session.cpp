@@ -2,8 +2,7 @@
 
 #include "models/output_text.h"
 #include "models/reasoning_loop.h"
-#include "runtime/contract/execution.h"
-#include "text/grammar.h"
+#include "models/turn_grammar.h"
 #include "text/json_input.h"
 #include "text/tokenizer.h"
 
@@ -129,7 +128,7 @@ struct State {
     std::string recipient;
     std::string tool_body;
     std::string utf8;
-    std::string stop_tail;
+    StopChannels channels;
     std::optional<std::string> matched_stop;
     std::uint32_t reasoning = 0;
     ToolCallParseDiagnostics diagnostics;
@@ -137,12 +136,7 @@ struct State {
     bool control_pending = false;  // the thinking budget is used up, or the loop guard fired, and the model still reasons
     std::uint32_t controls = 0;    // applied
     std::uint32_t injected = 0;    // tokens of those
-    // The reasoning-loop guard (models/reasoning_loop.h), over every reasoning message of the turn.
-    std::string loop_partial, loop_tail;
-    std::uint32_t loop_next_check = kLoopCheckTokens;
-    std::uint32_t loop_tokens     = 0; // reasoning tokens when it fired; 0: it has not
-    std::uint32_t loop_run_on     = 0;
-    float loop_coverage           = 0.0F;
+    LoopGuard loop; // over every reasoning message of the turn
     bool wrote_content = false;    // a commentary or answer message has text: the next one starts a paragraph
     bool initial_opener() const noexcept { return phase == Phase::Header && header == "assistant"; }
 };
@@ -151,34 +145,18 @@ struct Preview {
     State next;
     PublishedOutput output;
     std::vector<GeneratedToolCall> calls;
-    std::vector<LoopWord> loop_words; // the round's
 };
 
 bool feed(Preview& preview, std::string_view bytes, const StopPolicy& policy) {
     auto& s = preview.next;
-    auto c = channel(s.phase);
     s.utf8.append(bytes);
-    const auto text = consume_generated_utf8(s.utf8);
-    s.stop_tail += text;
-    std::size_t at = std::string::npos;
-    const StopString* winner = nullptr;
-    for (const auto& stop : policy.strings) {
-        if (stop.channel != c || stop.text.empty()) { continue; }
-        const auto found = s.stop_tail.find(stop.text);
-        if (found < at) { at = found; winner = &stop; }
-    }
-    if (winner != nullptr) {
-        preview.output.append(c, std::string_view(s.stop_tail).substr(0, at));
-        if (winner->include_in_output) { preview.output.append(c, winner->text); }
-        s.matched_stop = winner->text;
-        s.stop_tail.clear();
-        return true;
-    }
-    const auto hold = stop_hold_size(s.stop_tail, c, policy);
-    const auto published = s.stop_tail.size() - hold;
-    preview.output.append(c, std::string_view(s.stop_tail).substr(0, published));
-    s.stop_tail.erase(0, published);
-    return false;
+    StopMatch match;
+    s.channels.feed(channel(s.phase), consume_generated_utf8(s.utf8), policy, preview.output, 0, &match);
+    if (!match.found) { return false; }
+    preview.output = std::move(match.output);
+    s.matched_stop = policy.strings[match.declaration_order].text;
+    s.channels.drop();
+    return true;
 }
 
 bool flush(Preview& p, const StopPolicy& stop) {
@@ -187,28 +165,19 @@ bool flush(Preview& p, const StopPolicy& stop) {
         s.utf8.clear();
         if (feed(p, kUtf8Replacement, stop)) { return true; }
     }
-    p.output.append(channel(s.phase), s.stop_tail);
-    s.stop_tail.clear();
+    s.channels.flush(channel(s.phase), p.output);
     return false;
 }
 
 } // namespace
-
-void PublishedOutput::append(OutputChannel channel_value, std::string_view text) {
-    if (text.empty()) { return; }
-    if (!deltas_.empty() && deltas_.back().channel == channel_value) {
-        deltas_.back().text.append(text);
-    } else {
-        deltas_.push_back({channel_value, std::string(text)});
-    }
-}
 
 struct OutputSession::Impl {
     Settings settings;
     State state;
     std::optional<Preview> pending;
     std::vector<GeneratedToolCall> calls;
-    std::vector<LoopWord> loop_words; // the committed reasoning's
+    LoopHistory loop_history;
+    TurnGrammar grammar{settings.grammar};
 
     explicit Impl(Settings s) : settings(std::move(s)) {
         if (!settings.tokenizer) { throw std::invalid_argument("Muse Glimmer output has no tokenizer"); }
@@ -328,10 +297,7 @@ struct OutputSession::Impl {
         // commentary, so a client that returns the content returns the same tokens. (Meta's response template drops it.)
         if (s.phase == Phase::Reasoning) {
             ++s.reasoning;
-            if (guarded(s)) {
-                append_words(bytes, s.loop_partial, p.loop_words);
-                append_tail(bytes, s.loop_tail);
-            }
+            if (guarded(s)) { s.loop.read(bytes); }
         }
         else { s.wrote_content = true; }
         return feed(p, bytes, settings.stop) ? FinishReason::StopString : FinishReason::None;
@@ -348,45 +314,18 @@ struct OutputSession::Impl {
     }
 
     bool guarded(const State& s) const noexcept {
-        return !plain() && settings.thinking.loop != ReasoningLoopAction::Off && s.loop_tokens == 0;
+        return !plain() && settings.thinking.loop != ReasoningLoopAction::Off && !s.loop.detected;
     }
-    // Whether the open reasoning must end: it loops (looked at once per kLoopCheckTokens tokens, at the end of a round), or it
-    // reasons again after the guard concluded it.
+    // Whether the open reasoning must end: it loops, or it reasons again after the guard concluded it.
     bool looping(Preview& p) const {
         State& s = p.next;
-        if (s.loop_tokens != 0) { return true; }
-        if (!guarded(s) || s.reasoning < s.loop_next_check) { return false; }
-        s.loop_next_check = (s.reasoning / kLoopCheckTokens + 1) * kLoopCheckTokens;
-        double coverage   = 1.0;
-        if (!periodic_tail(s.loop_tail)) {
-            const std::size_t keep = kLoopHistoryWords - std::min(kLoopHistoryWords, p.loop_words.size());
-            std::vector<LoopWord> words(loop_words.end() - static_cast<std::ptrdiff_t>(std::min(keep, loop_words.size())), loop_words.end());
-            words.insert(words.end(), p.loop_words.begin(), p.loop_words.end());
-            coverage = loop_passage_coverage(words);
-        }
-        const std::size_t run_on = coverage >= kLoopCoverage ? 0 : longest_hyphen_chain(s.loop_tail);
-        if (coverage < kLoopCoverage && run_on < kLoopRunOnChars) { return false; }
-        s.loop_tokens   = s.reasoning;
-        s.loop_coverage = static_cast<float>(coverage);
-        s.loop_run_on   = run_on >= kLoopRunOnChars ? static_cast<std::uint32_t>(run_on) : 0U;
-        return true;
+        return s.loop.detected || (guarded(s) && loop_history.loops(s.loop, s.reasoning));
     }
     std::optional<std::uint32_t> thinking_budget() const noexcept {
         return plain() ? std::nullopt : settings.thinking.budget;
     }
     const std::vector<TokenId>& control(const State& s) const noexcept {
         return s.controls == 0 || settings.grammar ? *settings.thinking_close : *settings.thinking_answer;
-    }
-    // The matcher takes a round's accepted tokens tentatively, until the commit. Its sampler drew only legal tokens, so a
-    // refusal is a defect: it fails this request alone.
-    void accept_grammar(std::span<const TokenId> tokens) const {
-        if (!settings.grammar) { return; }
-        try {
-            settings.grammar->accept(tokens);
-        } catch (const std::exception& error) {
-            settings.grammar->discard();
-            throw runtime::RequestOutputError(std::string("constrained output: ") + error.what());
-        }
     }
 };
 
@@ -430,7 +369,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         }
     }
     if (decision.finished()) { p.next.finished = true; }
-    i.accept_grammar(tokens.first(decision.accepted_tokens));
+    i.grammar.accept(tokens.first(decision.accepted_tokens));
     i.pending = std::move(p);
     return decision;
 }
@@ -465,7 +404,7 @@ void OutputSession::validate_generation_capacity(std::uint32_t effective_output_
     }
 }
 
-bool OutputSession::constrained() const noexcept { return impl_ && impl_->settings.grammar; }
+bool OutputSession::constrained() const noexcept { return impl_ && impl_->grammar; }
 runtime::ReasoningBan OutputSession::reasoning_ban() const noexcept {
     if (!impl_ || impl_->state.finished || impl_->state.phase != Phase::Reasoning || impl_->settings.thinking.end_turn_in_thinking) {
         return {};
@@ -473,14 +412,14 @@ runtime::ReasoningBan OutputSession::reasoning_ban() const noexcept {
     return {.close = kEndMessage, .ends = {kEos, kEndTurn}};
 }
 void OutputSession::observe_constraint(bool timings, double prepare_seconds) noexcept {
-    if (constrained()) { impl_->settings.grammar->observe(timings, prepare_seconds); }
+    if (impl_) { impl_->grammar.observe(timings, prepare_seconds); }
 }
 void OutputSession::constraint_uploaded(std::size_t bytes) noexcept {
-    if (constrained()) { impl_->settings.grammar->uploaded(bytes); }
+    if (impl_) { impl_->grammar.uploaded(bytes); }
 }
 std::optional<ConstraintObservation> OutputSession::constraint_observation() const {
     if (!constrained()) { return std::nullopt; }
-    ConstraintObservation result = impl_->settings.grammar->observation();
+    ConstraintObservation result = impl_->grammar.observation();
     const State& s               = impl_->state;
     result.branch = s.phase == Phase::Tool || s.diagnostics.structured_call_count != 0 ? ConstraintOutputBranch::Tools
                     : s.phase == Phase::User                                          ? ConstraintOutputBranch::Content
@@ -490,14 +429,11 @@ std::optional<ConstraintObservation> OutputSession::constraint_observation() con
 runtime::MaskFill OutputSession::grammar_masks(std::span<const TokenId> drafts, std::span<std::uint32_t> words,
                                                std::span<const std::uint32_t*> held) {
     if (!constrained()) { throw std::logic_error("mask requested for unconstrained output"); }
-    const text::GrammarSession::Masks masks = held.empty()
-        ? text::GrammarSession::Masks{.dead = impl_->settings.grammar->masks(drafts, words)}
-        : impl_->settings.grammar->masks(drafts, words, held);
-    return {.dead = masks.dead, .written = masks.written};
+    return impl_->grammar.masks(drafts, words, held);
 }
-bool OutputSession::constraint_pending() const noexcept { return constrained() && impl_->settings.grammar->pending(); }
+bool OutputSession::constraint_pending() const noexcept { return impl_ && impl_->grammar.pending(); }
 std::exception_ptr OutputSession::constraint_failure() const noexcept {
-    return constrained() ? impl_->settings.grammar->failure() : std::exception_ptr{};
+    return impl_ ? impl_->grammar.failure() : std::exception_ptr{};
 }
 
 runtime::OutputDecision OutputSession::preview_terminal(FinishReason reason) {
@@ -521,7 +457,7 @@ runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> 
     }
     Preview p{.next = i.state};
     for (const TokenId id : tokens) { (void)i.token(p, id); }
-    i.accept_grammar(tokens);
+    i.grammar.accept(tokens);
     p.next.control_pending = false;
     ++p.next.controls;
     p.next.injected += static_cast<std::uint32_t>(tokens.size());
@@ -536,21 +472,14 @@ PublishedOutput OutputSession::commit_preview() {
     i.pending.reset();
     i.state = std::move(p.next);
     for (auto& call : p.calls) { i.calls.push_back(std::move(call)); }
-    if (!i.guarded(i.state) || i.state.finished) {
-        i.loop_words = {};
-    } else {
-        i.loop_words.insert(i.loop_words.end(), p.loop_words.begin(), p.loop_words.end());
-        if (i.loop_words.size() > 2 * kLoopHistoryWords) {
-            i.loop_words.erase(i.loop_words.begin(), i.loop_words.end() - static_cast<std::ptrdiff_t>(kLoopHistoryWords));
-        }
-    }
-    if (i.settings.grammar) { i.settings.grammar->confirm(); }
+    i.loop_history.commit(i.state.loop, i.guarded(i.state) && !i.state.finished);
+    i.grammar.confirm();
     return std::move(p.output);
 }
 
 void OutputSession::discard_preview() {
     if (!impl_) { return; }
-    if (impl_->settings.grammar) { impl_->settings.grammar->discard(); }
+    impl_->grammar.discard();
     impl_->pending.reset();
 }
 std::vector<GeneratedToolCall> OutputSession::take_tool_calls() noexcept {
@@ -569,10 +498,10 @@ ThinkingBudgetStats OutputSession::thinking_stats() const noexcept {
             .model_thinking_tokens = s.reasoning,
             .injected_tokens       = s.injected,
             .applied               = s.controls != 0,
-            .loop_detected         = s.loop_tokens != 0,
-            .loop_thinking_tokens  = s.loop_tokens,
-            .loop_coverage         = s.loop_coverage,
-            .loop_run_on_chars     = s.loop_run_on};
+            .loop_detected         = s.loop.detected,
+            .loop_thinking_tokens  = s.loop.tokens,
+            .loop_coverage         = s.loop.coverage,
+            .loop_run_on_chars     = s.loop.run_on_chars};
 }
 std::optional<std::string> OutputSession::matched_stop_string() const {
     return impl_ ? impl_->state.matched_stop : std::nullopt;

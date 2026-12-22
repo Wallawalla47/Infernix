@@ -7,6 +7,7 @@
 #include "models/qwen3_5/frontend/tool_call_parser.h"
 #include "runtime/contract/execution.h"
 #include "text/unicode.h"
+#include "models/turn_grammar.h"
 #include "text/grammar.h"
 #include <algorithm>
 #include <array>
@@ -175,18 +176,8 @@ struct SemanticThinkingState {
     std::uint32_t injected_tokens       = 0;
     bool control_pending                = false;
     bool applied                        = false;
-    // Reasoning-loop guard: the words of the round being previewed (the committed history lives in
-    // OutputSession::Impl, outside the per-round copy), a word cut by the last token, the recent
-    // reasoning the periodic-tail check reads, the next check and what fired.
     ReasoningLoopAction loop = ReasoningLoopAction::Off;
-    std::string loop_partial;
-    std::string loop_tail;
-    std::vector<LoopWord> loop_round;
-    std::uint32_t loop_next_check      = kLoopCheckTokens;
-    bool loop_detected                 = false;
-    std::uint32_t loop_thinking_tokens = 0;
-    float loop_coverage                = 0.0F;
-    std::uint32_t loop_run_on_chars    = 0;
+    LoopGuard guard;
 };
 
 struct StopMatch {
@@ -411,7 +402,7 @@ public:
             throw std::invalid_argument("a reasoning stop string needs split output; raw output has one channel");
         }
         state.in_reasoning            = split_reasoning;
-        state.exact_reasoning_framing = grammar != nullptr && split_reasoning;
+        state.exact_reasoning_framing = grammar && split_reasoning;
         state.reasoning_line_break    = reasoning_format.line_break();
         if (!policy.strings.empty()) { state.calls = tool_call_output.call_markers(); }
         semantic.budget      = thinking.budget;
@@ -434,16 +425,6 @@ public:
                 read_continuation_calls(state, continuation);
             }
         }
-    }
-
-    // The repeated-passage coverage of the committed thinking plus the previewed round's words (the
-    // digit-folded one where that alone fires the guard).
-    [[nodiscard]] double loop_coverage(const std::vector<LoopWord>& round) const {
-        const std::size_t keep = kLoopHistoryWords > round.size() ? kLoopHistoryWords - round.size() : 0;
-        std::vector<LoopWord> words(loop_words.end() - static_cast<std::ptrdiff_t>(std::min(keep, loop_words.size())),
-                                    loop_words.end());
-        words.insert(words.end(), round.begin(), round.end());
-        return loop_passage_coverage(words);
     }
 
     // Notes where a previewed `<tool_call>` token's bytes start in its channel's stream. The token
@@ -476,23 +457,6 @@ public:
         for (auto& tokens : preview_tool_call_tokens) { tokens.clear(); }
     }
 
-    // Moves the committed round's words into the history (bounded); drops it once thinking ends.
-    void commit_loop_words() {
-        if (!framing.reasoning() || semantic.loop == ReasoningLoopAction::Off || semantic.loop_detected) {
-            loop_words.clear();
-            loop_words.shrink_to_fit();
-            semantic.loop_round.clear();
-            semantic.loop_tail.clear();
-            return;
-        }
-        loop_words.insert(loop_words.end(), semantic.loop_round.begin(), semantic.loop_round.end());
-        semantic.loop_round.clear();
-        if (loop_words.size() > 2 * kLoopHistoryWords) {
-            loop_words.erase(loop_words.begin(),
-                             loop_words.end() - static_cast<std::ptrdiff_t>(kLoopHistoryWords));
-        }
-    }
-
     std::shared_ptr<const text::Tokenizer> tokenizer;
     fi::OutputMarkerTokens markers;
     StopPolicy policy;
@@ -518,7 +482,7 @@ public:
     DecoderState preview_state;
     SemanticThinkingState semantic;
     SemanticThinkingState preview_semantic;
-    std::vector<LoopWord> loop_words; // committed thinking words (reasoning-loop guard)
+    LoopHistory loop_history;
     // The turn's reasoning framing: where the reasoning ends (the channels, the thinking count and controls) and
     // the token after which a re-rendered prompt leaves the output (its canonical end).
     fi::ReasoningCursor framing;
@@ -530,24 +494,10 @@ public:
     ToolCallParseDiagnostics tool_call_parse;
     bool preview_ready                 = false;
     FinishReason preview_finish_reason = FinishReason::None;
-    std::unique_ptr<text::GrammarSession> grammar;
+    TurnGrammar grammar;
     bool combined                 = false;
     bool saw_content              = false;
     ConstraintOutputBranch branch = ConstraintOutputBranch::Undecided;
-
-    // A refusal fails this request only (runtime::RequestOutputError), never the Engine.
-    void accept_grammar(std::span<const TokenId> tokens) {
-        if (!grammar) { return; }
-        try {
-            grammar->accept(tokens);
-        } catch (const std::exception& error) {
-            grammar->discard();
-            throw runtime::RequestOutputError(std::string("constrained output: ") + error.what());
-        } catch (...) {
-            grammar->discard();
-            throw runtime::RequestOutputError("constrained output: the grammar refused a token");
-        }
-    }
 };
 
 PublishedOutput::PublishedOutput(PublishedOutput&& other) noexcept
@@ -594,7 +544,7 @@ OutputSession::OutputSession(
                                    std::move(thinking_control_tokens), std::move(tool_call_output),
                                    std::move(grammar), continuation, combined)) {}
 
-bool OutputSession::constrained() const noexcept { return impl_ && impl_->grammar != nullptr; }
+bool OutputSession::constrained() const noexcept { return impl_ && impl_->grammar; }
 
 runtime::ReasoningBan OutputSession::reasoning_ban() const noexcept {
     if (!impl_ || impl_->end_turn_in_thinking || !impl_->framing.reasoning() || impl_->markers.reasoning_close < 0 ||
@@ -607,16 +557,16 @@ runtime::ReasoningBan OutputSession::reasoning_ban() const noexcept {
 }
 
 void OutputSession::observe_constraint(bool timings, double prepare_seconds) noexcept {
-    if (constrained()) impl_->grammar->observe(timings, prepare_seconds);
+    if (impl_) { impl_->grammar.observe(timings, prepare_seconds); }
 }
 
 void OutputSession::constraint_uploaded(std::size_t bytes) noexcept {
-    if (constrained()) impl_->grammar->uploaded(bytes);
+    if (impl_) { impl_->grammar.uploaded(bytes); }
 }
 
 std::optional<ConstraintObservation> OutputSession::constraint_observation() const {
     if (!constrained()) return {};
-    auto result = impl_->grammar->observation();
+    auto result = impl_->grammar.observation();
     if (impl_->combined)
         result.branch = impl_->branch;
     else if (impl_->tool_call_output.in_tool_region() || !impl_->tool_calls.empty())
@@ -629,20 +579,19 @@ std::optional<ConstraintObservation> OutputSession::constraint_observation() con
 runtime::MaskFill OutputSession::grammar_masks(std::span<const TokenId> drafts, std::span<std::uint32_t> words,
                                                std::span<const std::uint32_t*> held) {
     if (!constrained()) { throw std::logic_error("mask requested for unconstrained output"); }
-    const text::GrammarSession::Masks masks = impl_->grammar->masks(drafts, words, held);
-    return {.dead = masks.dead, .written = masks.written};
+    return impl_->grammar.masks(drafts, words, held);
 }
 
 bool OutputSession::constraint_pending() const noexcept {
-    return constrained() && impl_->grammar->pending();
+    return impl_ && impl_->grammar.pending();
 }
 
 std::exception_ptr OutputSession::constraint_failure() const noexcept {
-    return constrained() ? impl_->grammar->failure() : std::exception_ptr{};
+    return impl_ ? impl_->grammar.failure() : std::exception_ptr{};
 }
 
 void OutputSession::discard_preview() {
-    if (impl_->grammar) { impl_->grammar->discard(); }
+    impl_->grammar.discard();
     impl_->preview_ready = false;
     impl_->preview_output.clear();
     impl_->clear_preview_tool_calls();
@@ -682,7 +631,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         if (impl_->preview_execution_split_after && *impl_->preview_execution_split_after > count) {
             throw std::logic_error("prefix execution split exceeds the accepted token prefix");
         }
-        impl_->accept_grammar(tokens.first(count));
+        impl_->grammar.accept(tokens.first(count));
         impl_->preview_finish_reason = reason;
         impl_->preview_ready         = true;
         return runtime::OutputDecision{
@@ -711,10 +660,8 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
                 throw std::logic_error("model output exceeded the licensed thinking budget");
             }
             if (impl_->preview_semantic.loop != ReasoningLoopAction::Off &&
-                !impl_->preview_semantic.loop_detected) {
-                append_words(decoded.bytes, impl_->preview_semantic.loop_partial,
-                             impl_->preview_semantic.loop_round);
-                append_tail(decoded.bytes, impl_->preview_semantic.loop_tail);
+                !impl_->preview_semantic.guard.detected) {
+                impl_->preview_semantic.guard.read(decoded.bytes);
             }
             if (framing.closed) { impl_->preview_semantic.control_pending = false; }
         }
@@ -764,31 +711,17 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         impl_->preview_semantic.control_pending = true;
         return complete(count, FinishReason::None, runtime::ContinuationAction::ApplyTargetControl);
     }
-    // Reasoning-loop guard: once per kLoopCheckTokens thinking tokens, at the end of a round.
     SemanticThinkingState& semantic = impl_->preview_semantic;
     if (semantic.loop != ReasoningLoopAction::Off && impl_->preview_framing.reasoning() && !semantic.applied &&
-        !semantic.loop_detected && semantic.model_thinking_tokens >= semantic.loop_next_check) {
-        semantic.loop_next_check = (semantic.model_thinking_tokens / kLoopCheckTokens + 1) * kLoopCheckTokens;
-        // Strata reads a periodic tail as full coverage before its word measure; thinking that repeats
-        // nothing can still be a hyphen-joined run-on (Strata #5218).
-        const double coverage =
-            periodic_tail(semantic.loop_tail) ? 1.0 : impl_->loop_coverage(semantic.loop_round);
-        const std::size_t run_on = coverage >= kLoopCoverage ? 0 : longest_hyphen_chain(semantic.loop_tail);
-        if (coverage >= kLoopCoverage || run_on >= kLoopRunOnChars) {
-            semantic.loop_detected        = true;
-            semantic.loop_thinking_tokens = semantic.model_thinking_tokens;
-            semantic.loop_coverage        = static_cast<float>(coverage);
-            semantic.loop_run_on_chars    = run_on >= kLoopRunOnChars ? static_cast<std::uint32_t>(run_on) : 0U;
-            const std::uint64_t control =
-                impl_->thinking_control_tokens ? impl_->thinking_control_tokens->size() : 0U;
-            const std::uint64_t remaining = total_budget_remaining - count;
-            if (semantic.loop == ReasoningLoopAction::Conclude && control > 0 && remaining >= control + 1U) {
-                semantic.control_pending = true;
-                return complete(count, FinishReason::None, runtime::ContinuationAction::ApplyTargetControl);
-            }
-            terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count);
-            return complete(count, FinishReason::OutputLimit);
+        impl_->loop_history.loops(semantic.guard, semantic.model_thinking_tokens)) {
+        const std::uint64_t control   = impl_->thinking_control_tokens ? impl_->thinking_control_tokens->size() : 0U;
+        const std::uint64_t remaining = total_budget_remaining - count;
+        if (semantic.loop == ReasoningLoopAction::Conclude && control > 0 && remaining >= control + 1U) {
+            semantic.control_pending = true;
+            return complete(count, FinishReason::None, runtime::ContinuationAction::ApplyTargetControl);
         }
+        terminalize(impl_->preview_state, impl_->policy, impl_->preview_output, count);
+        return complete(count, FinishReason::OutputLimit);
     }
     return complete(count, FinishReason::None);
 }
@@ -859,7 +792,7 @@ runtime::OutputDecision OutputSession::preview_control(std::span<const TokenId> 
     impl_->preview_semantic.control_pending = false;
     impl_->preview_semantic.applied         = true;
     impl_->preview_semantic.injected_tokens = static_cast<std::uint32_t>(tokens.size());
-    impl_->accept_grammar(tokens);
+    impl_->grammar.accept(tokens);
     impl_->preview_finish_reason = FinishReason::None;
     impl_->preview_ready         = true;
     return runtime::OutputDecision{
@@ -915,12 +848,13 @@ PublishedOutput OutputSession::commit_preview() {
     swap(impl_->state, impl_->preview_state);
     swap(impl_->semantic, impl_->preview_semantic);
     swap(impl_->framing, impl_->preview_framing);
-    impl_->commit_loop_words();
+    impl_->loop_history.commit(impl_->semantic.guard, impl_->framing.reasoning() && impl_->semantic.loop != ReasoningLoopAction::Off &&
+                                                          !impl_->semantic.guard.detected);
     PublishedOutput output = std::move(impl_->preview_output);
     impl_->preview_output.clear();
     impl_->preview_ready = false;
 
-    if (impl_->grammar) impl_->grammar->confirm();
+    impl_->grammar.confirm();
 
     for (std::size_t channel = 0; channel < impl_->tool_call_tokens.size(); ++channel) {
         auto& previewed = impl_->preview_tool_call_tokens[channel];
@@ -1016,10 +950,10 @@ ThinkingBudgetStats OutputSession::thinking_stats() const noexcept {
         .model_thinking_tokens = impl_->semantic.model_thinking_tokens,
         .injected_tokens       = impl_->semantic.injected_tokens,
         .applied               = impl_->semantic.applied,
-        .loop_detected         = impl_->semantic.loop_detected,
-        .loop_thinking_tokens  = impl_->semantic.loop_thinking_tokens,
-        .loop_coverage         = impl_->semantic.loop_coverage,
-        .loop_run_on_chars     = impl_->semantic.loop_run_on_chars,
+        .loop_detected         = impl_->semantic.guard.detected,
+        .loop_thinking_tokens  = impl_->semantic.guard.tokens,
+        .loop_coverage         = impl_->semantic.guard.coverage,
+        .loop_run_on_chars     = impl_->semantic.guard.run_on_chars,
     };
 }
 
