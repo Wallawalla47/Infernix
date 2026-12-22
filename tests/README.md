@@ -835,6 +835,13 @@ prefix cache (its retry resumes from nothing and equals a cache-off run, which a
 `cache_created_prompt_tokens`); with two lanes, a request prefilling beside the failure is unaffected and keeps its own
 entries (a prompt publishes at its prefill's end, so this case does not reach the withdrawal's pinned remainder); with
 `--prefix-cache-file`, a restarted Engine resumes the clean prompt and not the failed one.
+`infernix_conformance_real_test FAMILY [SCENARIO...]` (GPU; one CTest entry a family, each with its artifact variable) is
+the Engine conformance suite: the same scenarios on every model family through the public Engine, on the reproducible
+route. `withdrawal` fails a request in its prefill, in its decode and beside another lane, and requires the prefix cache
+and its file to hold what they held before; `requests` checks concurrent requests, a cancellation inside the decode rounds
+and a thinking budget's forced tokens under penalties; `paused` fails a request after a pause and a resume; `memory` sweeps device memory shortages over a request's work
+(Inkling 2, Nano and Muse Glimmer; the Qwen families' own tests run the same steps). A family is a record in
+`tests/models/conformance/family_record.h`; a scenario it does not support is named there with the reason.
 `infernix_inkling2_lossless_real_test` (GPU, `INFERNIX_INKLING2_ARTIFACT`) checks the `--lossless` route's cache form
 (generation) against its window form (scoring), the exact oracle: a 1,226-token sequence's logits byte for byte over
 calls of mixed widths (one wider than a sliding visit's ring, single-column decode calls, calls across the ring's wrap

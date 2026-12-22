@@ -1,0 +1,127 @@
+#pragma once
+
+// What the Engine conformance suite (test_conformance_real.cpp) needs to know of a model family: its artifact, how it
+// starts, and which scenarios do not apply to it, each with its reason. A new family adds a record here and nothing
+// else; a scenario it cannot pass is a defect or a stated absence, never a scenario left out.
+
+#include "infernix/engine.h"
+#include "memory_exhausted_recovery.h"
+#include "models/engine_host.h"
+#include "real_test_env.h"
+
+#include <cstddef>
+#include <cstdint>
+#include <cstdio>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace infernix::test::conformance {
+
+using Tokens = std::vector<TokenId>;
+
+struct Absence {
+    std::string_view scenario;
+    std::string_view reason;
+};
+
+struct FamilyRecord {
+    std::string_view name;
+    const char* artifact_variable;
+    const char* ngram_variable = nullptr; // an n-gram volume the artifact needs beside it
+    std::optional<KvCacheStorage> kv;     // empty: the family's default on the reproducible route
+    // Publishes blocks of a request's output on the reproducible route too, so a decode failure has some to withdraw.
+    bool free_resume = false;
+    memory_exhausted::Coverage memory_coverage = {}; // what the memory scenario's sweep must reach
+    std::span<const Absence> absent            = {};
+};
+
+// An open defect: these Programs forget at a pause what the request had published, so a later failure withdraws only what
+// it published after its resume.
+inline constexpr Absence kPausedOpen     = {"paused", "open defect: a pause forgets what the request had published"};
+inline constexpr Absence kQwen35Absent[] = {kPausedOpen, {"memory", "infernix_qwen3_5_memory_exhausted_real_test runs its steps"}};
+inline constexpr Absence kQwen4Absent[]  = {kPausedOpen, {"memory", "infernix_qwen4_memory_exhausted_real_test runs its steps"}};
+inline constexpr Absence kPagedAbsent[]  = {kPausedOpen};
+
+inline constexpr FamilyRecord kFamilies[] = {
+    {.name = "qwen3_5", .artifact_variable = "INFERNIX_TEST_ARTIFACT", .absent = kQwen35Absent},
+    {.name              = "qwen4",
+     .artifact_variable = "INFERNIX_QWEN4_ARTIFACT",
+     .ngram_variable    = "INFERNIX_QWEN4_NGRAM",
+     .kv                = KvCacheStorage::Int8Group64,
+     .free_resume       = true,
+     .absent            = kQwen4Absent},
+    {.name = "inkling2", .artifact_variable = "INFERNIX_INKLING2_ARTIFACT", .kv = KvCacheStorage::BFloat16},
+    {.name = "mistral5", .artifact_variable = "INFERNIX_TEST_MISTRAL5_FULL", .kv = KvCacheStorage::BFloat16, .absent = kPagedAbsent},
+    {.name = "muse_glimmer", .artifact_variable = "INFERNIX_TEST_MUSE_TARGET_ARTIFACT", .absent = kPagedAbsent},
+};
+
+inline constexpr std::uint32_t kContext = 8192;
+
+// The start every scenario begins from: the reproducible route without a drafter, so a request's tokens may depend on
+// nothing but the request.
+inline EngineOptions start_options(const FamilyRecord& family, const char* artifact, std::uint32_t lanes) {
+    EngineOptions options;
+    options.artifact_path = artifact;
+    if (family.ngram_variable != nullptr) {
+        if (const char* volume = test_env(family.ngram_variable)) { options.ngram_volume_path = volume; }
+    }
+    if (family.kv) { options.kv_cache = *family.kv; }
+    options.max_context                       = kContext;
+    options.kv_capacity                       = KvCapacityPolicy::explicit_capacity(lanes * kContext);
+    options.max_concurrency                   = lanes;
+    options.max_pending_requests              = 4;
+    options.prefill_chunk                     = 512;
+    options.fast_paths                        = false;
+    if (family.free_resume) { options.fast_path_candidates = {FastPath::FreeCacheResume}; }
+    options.context_cache.enabled             = true;
+    options.context_cache.host_capacity_bytes = std::size_t{4} << 30U;
+    options.speculative.backend               = SpeculativeBackend::None;
+    options.diagnostic_observer.callback      = [](const Diagnostic& d) {
+        if (d.level >= DiagnosticLevel::Warning) { std::printf("        [engine] %s\n", d.message.c_str()); }
+    };
+    return options;
+}
+
+inline int check(bool ok, const std::string& what) {
+    std::printf("%s %s\n", ok ? "  ok  " : "  FAIL", what.c_str());
+    return ok ? 0 : 1;
+}
+
+// Numbered sentences' ids, the first `count`: text every tokenizer encodes. `salt` makes another prompt from its first
+// block on.
+inline Tokens prompt(const Engine& engine, std::size_t count, int salt) {
+    std::string text;
+    for (int i = 0; text.size() < count * 12; ++i) {
+        text += "Entry " + std::to_string(i + salt) + " records the " + std::to_string(i * 37 % 101) + "th reading of gauge " +
+                std::to_string((i + salt) % 17) + " at " + std::to_string(i % 24) + ":00.\n";
+    }
+    Tokens ids = engine.tokenize_text(text);
+    if (ids.size() < count) { throw std::runtime_error("the prompt's text encodes to too few ids"); }
+    ids.resize(count);
+    return ids;
+}
+
+inline RequestOptions greedy(std::uint32_t outputs, bool reuse) {
+    RequestOptions options;
+    options.execution.requested_output_tokens = outputs;
+    options.execution.sampling.temperature    = 0.0F;
+    options.execution.allow_prefix_reuse      = reuse;
+    options.stop.include_model_defaults       = false;
+    return options;
+}
+
+struct Run {
+    Tokens tokens;
+    std::uint32_t reused = 0;
+};
+
+inline Run generate(Engine& engine, const Tokens& ids, std::uint32_t outputs, bool reuse) {
+    const GenerationResult result = engine.generate(engine.prepare_tokens(ids), greedy(outputs, reuse));
+    return {result.generated_token_ids, result.reused_prompt_tokens};
+}
+
+} // namespace infernix::test::conformance
