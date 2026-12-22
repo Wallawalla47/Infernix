@@ -84,17 +84,6 @@ ModelKind model_kind(const ScannedModel& model) {
     return ModelKind::Unknown;
 }
 
-std::string_view option_model_name(const ScannedModel& model) {
-    if (model.model_type == "qwen3_5_text") { return "qwen35-dense"; }
-    if (model.model_type == "qwen3_5_moe_text") { return model.offloaded_experts ? "qwen35-moe-offloaded" : "qwen35-moe"; }
-    if (model.model_type == "qwen4_exp_text") { return "flash-next"; }
-    if (model.model_type == "qwen4_moe_text") { return "qwen4-moe"; }
-    if (model.model_type == "inkling2_loop_text") { return "inkling2"; }
-    if (model.model_type == "mistral_large5") { return "mistral5"; }
-    if (model.model_type == "muse_glimmer_text") { return "muse-glimmer"; }
-    return {};
-}
-
 bool supports_option(const OptionTable& table, const ScannedModel& model, std::string_view flag) {
     const ModelKind kind = model_kind(model);
     if (kind == ModelKind::Unknown) { return true; }
@@ -123,7 +112,8 @@ bool supports_option(const OptionTable& table, const ScannedModel& model, std::s
     }
     // The model kind's: infernix-serve's option table.
     const OptionTable::Row* row = table.row(flag);
-    return row == nullptr || std::find(row->applies.begin(), row->applies.end(), option_model_name(model)) != row->applies.end();
+    return row == nullptr || std::find(row->applies.begin(), row->applies.end(),
+                                       table.kind_name(model.model_type, model.offloaded_experts)) != row->applies.end();
 }
 
 std::vector<std::string> spec_values(const ScannedModel& model) {

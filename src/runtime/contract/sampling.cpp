@@ -17,8 +17,8 @@ void validate(const ResolvedSamplingParameters& sampling, bool full_vocabulary, 
         throw std::invalid_argument("temperature must be in [0,2]");
     }
     if (sampling.top_k < (full_vocabulary ? 0 : 1) || sampling.top_k > top_k_limit) {
-        throw std::invalid_argument(full_vocabulary ? "resolved top_k must be in [0,20]"
-                                                    : "resolved top_k must be in [1,20]");
+        throw std::invalid_argument("resolved top_k must be in [" + std::string(full_vocabulary ? "0" : "1") + "," +
+                                    std::to_string(top_k_limit) + "]");
     }
     if (sampling.top_p < 0.0F || sampling.top_p > 1.0F) {
         throw std::invalid_argument("top_p must be in [0,1]");

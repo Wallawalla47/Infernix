@@ -495,7 +495,7 @@ GenerationService::GenerationService(ServeOptions options, StartupObserver start
     engine_ = std::make_unique<infernix::Engine>(
         make_engine_options(options_, std::move(startup_observer), std::move(diagnostic_observer)));
     resolve_model_defaults(options_, engine_->load_summary().architecture);
-    if (product::launch_model_limits(options_.artifact_architecture).native_muse_text) {
+    if (product::launch_model_limits(options_.artifact_architecture).server_reports_settled_options()) {
         // What the Engine settled: the context, the chunk, the cache tiers and the drafter.
         const auto& resolved = engine_->options();
         options_.max_context = resolved.max_context;

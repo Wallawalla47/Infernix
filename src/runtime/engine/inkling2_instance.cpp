@@ -43,9 +43,6 @@ void refuse_option(bool given, const char* flag, const char* why) {
     if (given) { throw std::invalid_argument(std::string("Inkling 2: ") + flag + " " + why); }
 }
 
-constexpr const char* kNoNgramArchive =
-    "sizes the cross-request n-gram archive, which Inkling 2 does not have (its copies come from the request's own "
-    "history: --ngram-draft-tokens)";
 // The idle next-turn prefill's default quiet period (--cache-next-turn-ms; see normalize's note).
 constexpr std::chrono::milliseconds kInkling2NextTurnPrefillQuiet{150};
 
@@ -265,7 +262,7 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
     // The other families' options, which nothing on Inkling 2's path reads (docs/inkling2-mini.md, "Not supported"),
     // as the option table states them (infernix/option_table.h; the rest below, in this family's words).
     // Options that take a default are refused when they differ from it: a default given explicitly asks for nothing.
-    refuse_inapplicable_options(options, option_models(OptionModel::Inkling2), "Inkling 2: ");
+    refuse_inapplicable_options(options, option_models(OptionModel::Inkling2), model_kind(OptionModel::Inkling2).refusal_prefix);
     for (const FastPath path : options.fast_path_candidates) {
         refuse_option(path != FastPath::PromptPv16 && path != FastPath::PromptInt8Scores && path != FastPath::ExpertA4Residual3,
                       "--fast-path",
@@ -356,10 +353,6 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
                                 (packed ? "; a request with a row that has no packed form fails" : ""));
         }
     }
-    refuse(!options.head_screens, "--no-head-screens does not apply: Inkling 2 has no head screens (its DSpark and "
-                                  "DFlash2 shortlist is --lm-head-draft)");
-    refuse(options.rope_yarn_factor != 1.0F, "--rope-yarn does not apply: the model has no RoPE (its relative attention "
-                                             "and log-scaled scores reach 1,048,576 positions natively)");
     if (options.embedding_host) {
         report(options, "Inkling 2: --embedding-host: the token embedding (0.86 GiB) stays in pinned host memory, its "
                         "rows read over the link");
@@ -396,14 +389,8 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
            "--ngram-tree-nodes must be 0 or in [4,32]");
     refuse_option(asked.ngram_batch_draft_tokens != 0, "ngram_batch_draft_tokens",
                   "is --ngram-draft-tokens auto's batch window, which Inkling 2 does not have");
-    refuse_option(asked.ngram_archive_bytes != 0, "--ngram-archive-mib", kNoNgramArchive);
-    // The resolved options carry 0 (below), and a start from them is the same start.
-    refuse_option(asked.ngram_session_bytes != defaults.ngram_session_bytes && asked.ngram_session_bytes != 0,
-                  "--ngram-session-mib", kNoNgramArchive);
     refuse_option(!asked.draft_model.empty() && asked.backend != SpeculativeBackend::DFlash2 && !asked.backend_auto,
                   "--draft-model", "names the DFlash2 drafter's companion artifact (--spec dflash2 or --spec auto)");
-    refuse_option(asked.draft_min_p.has_value(), "--spec-min-p",
-                  "tunes the Qwen families' rounds; Inkling 2's drafters draft --draft-tokens");
     // DFlash2 trees (--draft-tree-nodes, ProgramOptions::draft_tree_nodes): a one-row DFlash2 round may verify its
     // lattice's tree; the first entry sizes it (rounds of several rows verify chains), and auto takes kAutoTreeNodes
     // where trees run. Checked with the drafter below.
@@ -427,16 +414,7 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
     refuse(options.prefill_chunk > static_cast<std::uint32_t>(models::inkling2::kMaxPrefillChunk),
            "prefill chunks are at most 8191 columns");
     // The prefix cache (runtime/prefix_cache/paged_cache.h): generation only, its snapshots born in the Host tier.
-    // What it does not have is refused on every purpose.
     ContextCacheOptions& cache = options.context_cache;
-    {
-        const HybridPrefixCacheOptions& hybrid = cache.hybrid;
-        refuse(hybrid.device_snapshot_slots.value_or(0U) != 0, "the prefix cache has no Device snapshot slots");
-        refuse(hybrid.host_state_precision != HybridHostStatePrecision::Fp32,
-               "the prefix cache keeps snapshot state exact (--cache-host-state fp32)");
-        refuse(hybrid.tool_call_hold.value_or(std::chrono::milliseconds{0}).count() != 0,
-               "the prefix cache has no tool-call holds");
-    }
     if (options.purpose == EnginePurpose::Generation) {
         // The VRAM and RAM figures size --max-context auto, --kv-capacity auto (the KV pool the lanes share) and the
         // automatic Host tier (--host-context-mib auto); a start that sizes none of them would leave them unread.

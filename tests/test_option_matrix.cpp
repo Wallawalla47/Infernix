@@ -104,6 +104,20 @@ const std::vector<std::vector<std::string>> kRows = {
     {"--media-live-mib", "256"},
     {"--media-preprocess-threads", "2"},
     {"--ablate", "sidecar.safetensors", "--dynamic-ablation", "on"},
+    {"--dynamic-lora", "adapter", "--ablation-gate", "gate.safetensors"},
+    {"--a8-activations"},
+    {"--chat-template", "template.jinja"},
+    {"--host-context-mib", "1024"},
+    {"--prefix-cache-file", "prefix.cache"},
+    {"--prefix-cache-file", "prefix.cache", "--prefix-cache-save-mins", "5"},
+    {"--cache-next-turn-ms", "100"},
+    {"--cache-taps-per-request", "4"},
+    {"--cache-tap-ladder", "8192"},
+    {"--cache-tap-min-gap", "2048"},
+    {"--ngram-draft-tokens", "4", "--ngram-min-match", "8"},
+    {"--vision"},
+    {"--vision", "--vision-offload", "on"},
+    {"--vision", "--vision-max-merged", "1024"},
     // Family-neutral checks.
     {"--max-context", "0"},
     {"--max-concurrency", "0"},
@@ -127,18 +141,16 @@ std::string outcome(const Kind& kind, std::vector<std::string> arguments) {
     std::vector<char*> argv;
     for (std::string& argument : arguments) { argv.push_back(argument.data()); }
     try {
-        // Muse Glimmer's own limits and defaults follow the artifact's architecture, as infernix-serve reads it.
-        const bool muse = kind.architecture == models::Architecture::MuseGlimmer;
-        const serve::ServeOptions options =
-            muse ? serve::parse_serve_options(static_cast<int>(argv.size()), argv.data(),
-                                              [](const std::filesystem::path&) {
-                                                  return std::string(product::kMuseGlimmerArchitecture);
-                                              })
-                 : serve::parse_serve_options(static_cast<int>(argv.size()), argv.data());
+        // Limits and defaults follow the artifact's architecture, as infernix-serve reads it.
+        static std::string architecture;
+        architecture = kind.hf_architecture;
+        const serve::ServeOptions options = serve::parse_serve_options(
+            static_cast<int>(argv.size()), argv.data(), [](const std::filesystem::path&) { return architecture; });
         EngineOptions engine              = serve::make_engine_options(options, {}, {});
         engine.diagnostic_observer.callback = [](const Diagnostic&) {};
+        // Settled options start again: Engine::options() may be given to another Engine.
         if (kind.architecture == models::Architecture::Mistral5) {
-            (void)runtime::normalize_mistral5_options(std::move(engine));
+            (void)runtime::normalize_mistral5_options(runtime::normalize_mistral5_options(std::move(engine)));
         } else if (kind.architecture == models::Architecture::Inkling2Loop) {
             const EngineOptions resolved = runtime::normalize_inkling2_options(std::move(engine), true, {});
             (void)runtime::normalize_inkling2_options(resolved, true);
@@ -209,7 +221,7 @@ std::string engine_outcome(const Kind& kind, const EngineRow& row) {
     row.apply(engine);
     try {
         if (kind.architecture == models::Architecture::Mistral5) {
-            (void)runtime::normalize_mistral5_options(std::move(engine));
+            (void)runtime::normalize_mistral5_options(runtime::normalize_mistral5_options(std::move(engine)));
         } else if (kind.architecture == models::Architecture::Inkling2Loop) {
             const EngineOptions resolved = runtime::normalize_inkling2_options(std::move(engine), true, {});
             (void)runtime::normalize_inkling2_options(resolved, true);
@@ -236,15 +248,38 @@ std::string matrix() {
     return out.str();
 }
 
+// Rows without a probe, and why: each family's fast paths have names of their own (test_inkling2_options, each family's
+// selection test).
+constexpr std::string_view kUnprobed[] = {"--fast-path", "--no-fast-path"};
+
 // The table (infernix/option_table.h) against what the starts do: no start refuses an option, by its flag, on a
-// model the table says it applies to, and every model a row's `enforced` names refuses it when given alone.
+// model the table says it applies to; every model a row's `enforced` names refuses it when given alone; and a start that
+// takes an option the table says does not apply is one the row's `passes` names, so no start ignores an option in silence.
 int table_consistency() {
     int failures = 0;
+    // The Qwen families' starts pass many options they do not use. A new model's start enforces them, but for what it
+    // does whether asked or not: Nano keeps its embedding in host memory and its conversations' thinking.
+    for (const OptionRule& rule : option_rules()) {
+        const OptionModels others = rule.passes & ~kQwenModels;
+        const bool stated = ((rule.flag == "--preserve-thinking" || rule.flag == "--embedding-host") &&
+                             others == option_models(OptionModel::Mistral5)) ||
+                            (std::ranges::find(kUnprobed, rule.flag) != std::end(kUnprobed) && others == option_models(OptionModel::Inkling2));
+        if (others != 0 && !stated) {
+            std::cerr << "FAIL: " << rule.flag << " is taken and unused by a model beyond the Qwen families\n";
+            ++failures;
+        }
+    }
     for (const OptionRule& rule : option_rules()) {
         const auto probe = std::find_if(kRows.begin(), kRows.end(), [&](const std::vector<std::string>& row) {
             return std::find(row.begin(), row.end(), std::string(rule.flag)) != row.end();
         });
-        if (probe == kRows.end()) { continue; }
+        if (probe == kRows.end()) {
+            if (std::ranges::find(kUnprobed, rule.flag) == std::end(kUnprobed)) {
+                std::cerr << "FAIL: " << rule.flag << " has a table row and no probe in kRows\n";
+                ++failures;
+            }
+            continue;
+        }
         for (std::size_t m = 0; m < std::size(kKinds); ++m) {
             const OptionModels model = OptionModels{1} << m;
             const std::string result = outcome(kKinds[m], *probe);
@@ -253,9 +288,9 @@ int table_consistency() {
             const std::string flag(rule.flag);
             const bool refused = result.starts_with("refused: ");
             const std::string message = refused ? result.substr(9) : std::string();
-            const bool refused_by_flag =
-                message.starts_with(flag + " ") || message.starts_with(flag + ":") ||
-                message.starts_with("Inkling 2: " + flag + " ") || message.starts_with("Inkling 2: " + flag + ":");
+            const std::string prefix(kModelKinds[m].refusal_prefix);
+            const bool refused_by_flag = message.starts_with(flag + " ") || message.starts_with(flag + ":") ||
+                                         message.starts_with(prefix + flag + " ") || message.starts_with(prefix + flag + ":");
             if (refused_by_flag && (rule.applies & model) != 0) {
                 std::cerr << "FAIL: " << kKinds[m].name << " refuses " << rule.flag << ", which the table says applies: "
                           << result << '\n';
@@ -265,6 +300,12 @@ int table_consistency() {
             if ((rule.enforced & model) != 0 && !refused) {
                 std::cerr << "FAIL: " << kKinds[m].name << " does not refuse " << rule.flag << ", which the table enforces there: "
                           << result << '\n';
+                ++failures;
+            }
+            const bool passes = !refused && (rule.applies & model) == 0;
+            if (passes != ((rule.passes & model) != 0)) {
+                std::cerr << "FAIL: " << kKinds[m].name << (passes ? " takes " : " refuses ") << rule.flag
+                          << ", which does not apply there, and the table says otherwise: " << result << '\n';
                 ++failures;
             }
         }

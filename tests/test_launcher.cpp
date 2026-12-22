@@ -265,7 +265,9 @@ void test_help_cache() {
     const std::string help = "  --max-context N            max context tokens per request\n";
     // The server's option table, read with its help (a server without one is checked below).
     const auto table = [](const std::filesystem::path&) -> std::optional<std::string> {
-        return R"({"models": ["inkling2"], "options": [{"flag": "--q8-weights", "applies": ["inkling2"], "why": ""}]})";
+        return R"({"models": ["inkling2"],
+            "kinds": [{"name": "inkling2", "model_type": "inkling2_loop_text", "architecture": "A", "offloaded_experts": false}],
+            "options": [{"flag": "--q8-weights", "applies": ["inkling2"], "why": ""}]})";
     };
 
     std::atomic<int> runs{0};
@@ -287,6 +289,7 @@ void test_help_cache() {
     // The option table comes with the help that lists options; a server that gives none (a build before the table)
     // leaves it empty, and a malformed one is not a table.
     const std::string table_json = R"({"models": ["qwen35-dense", "inkling2"],
+        "kinds": [{"name": "inkling2", "model_type": "inkling2_loop_text", "architecture": "A", "offloaded_experts": false}],
         "options": [{"flag": "--q8-weights", "applies": ["inkling2"], "why": "applies to Inkling 2 artifacts only"}]})";
     std::atomic<int> table_runs{0};
     ServeHelpCache with_table([&](const std::filesystem::path&) -> std::optional<std::string> { return help; },
@@ -311,8 +314,20 @@ void test_help_cache() {
     (void)no_table.get(serve);
     check(no_table_runs == 2, "a capture without the table is not kept: the next call runs it again");
     check(!parse_option_table("--help: unknown option") && !parse_option_table(R"({"options": []})") &&
-              !parse_option_table(R"({"options": [{"flag": "--x"}]})"),
+              !parse_option_table(R"({"options": [{"flag": "--x"}]})") &&
+              !parse_option_table(R"({"options": [{"flag": "--x", "applies": []}]})"),
           "a malformed option table is none");
+    // The launcher has rules for every kind of the Engine's table: a model added there and not here is found now, not by a
+    // user whose Configure page restricts nothing.
+    for (const OptionTable::Kind& known : serve_table().kinds) {
+        ScannedModel model;
+        model.model_type        = known.model_type;
+        model.offloaded_experts = known.offloaded_experts;
+        check(model_kind(model) != ModelKind::Unknown, ("the launcher has no rules for the Engine's " + known.name).c_str());
+        check(serve_table().kind_name(known.model_type, known.offloaded_experts) == known.name, "a kind is found by its type");
+    }
+    check(serve_table().kind_name("qwen4_moe_text", true) == "qwen4-moe" && serve_table().kind_name("other", false).empty(),
+          "one type of one kind, whatever its experts; an unknown type has none");
 
     // A capture that takes long (infernix-serve's is up to 20 s): a caller asking for the same
     // executable meanwhile shares it, and the cache's lock is not held, so another executable's help
@@ -428,7 +443,8 @@ Json flash_next_directory() {
     return {{"components",
              {{"text",
                {{"config",
-                 {{"model_type", "qwen4_exp_text"},
+                 {{"architectures", Json::array({"Qwen4ExpForCausalLM"})},
+                  {"model_type", "qwen4_exp_text"},
                   {"hidden_size", 2560},
                   {"num_hidden_layers", 48},
                   {"vocab_size", 248320},
@@ -459,6 +475,7 @@ void test_library() {
     {
         auto directory = flash_next_directory();
         directory["components"]["text"] = {{"config", {
+            {"architectures", Json::array({"MistralLarge5ForCausalLM"})},
             {"model_type", "mistral_large5"},
             {"params", {{"dim", 3072}, {"vocab_size", 262144}, {"max_position_embeddings", 1048576},
                         {"hybrid_layer_pattern", "M-M*E"}, {"moe", {{"num_experts", 512}}}}}}}};
@@ -647,6 +664,7 @@ void test_library() {
         Json q35_directory  = flash_next_directory();
         Json& text          = q35_directory["components"]["text"]["config"];
         text["model_type"]  = "qwen4_moe_text";
+        text["architectures"] = Json::array({"Qwen4MoeForCausalLM"});
         text["hidden_size"] = 2048;
         text["num_hidden_layers"]               = 40;
         text["num_experts"]                     = 256;
@@ -928,11 +946,12 @@ void test_option_support() {
               !supports_option(serve_table(), drafting, "--draft-model") && supports_option(serve_table(), drafting, "--draft-tokens"),
           "Muse Glimmer with its drafter in the artifact needs no companion");
     for (const char* flag : {"--kv-dtype", "--lossless", "--lora", "--ablate", "--ngram-draft-tokens", "--dynamic-ablation", "--embedding-host",
-                             "--draft-tree-nodes", "--ngram-tree-nodes", "--ngram-archive-mib", "--logits-dtype", "--reasoning-loop"}) {
+                             "--draft-tree-nodes", "--ngram-archive-mib", "--logits-dtype", "--reasoning-loop"}) {
         check(supports_option(serve_table(), muse, flag), (std::string("Muse Glimmer takes ") + flag).c_str());
     }
+    // Its start refuses the two tree options: a round's tree already holds its copies, and as many paths as pay.
     for (const char* flag : {"--a8-activations", "--a16-activations", "--expert-ram-mib", "--preserve-thinking",
-                             "--tolerant-tool-calls", "--vision"}) {
+                             "--tolerant-tool-calls", "--vision", "--ngram-tree-nodes", "--draft-tree-paths"}) {
         check(!supports_option(serve_table(), muse, flag), (std::string("Muse Glimmer does not take ") + flag).c_str());
     }
     // One row each of what the Engine accepts and refuses.
@@ -1038,11 +1057,10 @@ void test_option_support() {
             std::find(kNeedsVisionFlags.begin(), kNeedsVisionFlags.end(), option.flag) != kNeedsVisionFlags.end()) {
             continue; // these also ask the artifact (above)
         }
-        for (const ScannedModel* model : std::array<const ScannedModel*, 5>{&dense, &moe, &moe_off, &next, &inkling}) {
-            const bool listed = std::find(option.applies.begin(), option.applies.end(), option_model_name(*model)) !=
-                                option.applies.end();
-            check(supports_option(serve_table(), *model, option.flag) == listed,
-                  ("the table's row: " + option.flag + " on " + std::string(option_model_name(*model))).c_str());
+        for (const ScannedModel* model : std::array<const ScannedModel*, 6>{&dense, &moe, &moe_off, &next, &inkling, &muse}) {
+            const std::string name(serve_table().kind_name(model->model_type, model->offloaded_experts));
+            const bool listed = std::find(option.applies.begin(), option.applies.end(), name) != option.applies.end();
+            check(supports_option(serve_table(), *model, option.flag) == listed, ("the table's row: " + option.flag + " on " + name).c_str());
         }
     }
     Args auto_context = {"--max-context", "auto", "--spec", "dflash2"};

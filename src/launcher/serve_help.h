@@ -33,7 +33,17 @@ struct OptionTable {
         std::string flag;
         std::vector<std::string> applies;
     };
+    // The Engine's model kinds (include/infernix/model_kinds.h): an artifact's by its text component's model_type and
+    // whether its routed experts are offloaded.
+    struct Kind {
+        std::string name, model_type;
+        bool offloaded_experts = false;
+    };
     std::vector<Row> rows; // in the table's order; none: the server gave none (ServeOptions::error says so)
+    std::vector<Kind> kinds;
+    // The name of the kind of an artifact of `model_type`; empty for a type the server does not run. Where one type has
+    // one kind, its experts' placement does not matter.
+    [[nodiscard]] std::string_view kind_name(std::string_view model_type, bool offloaded_experts) const;
     // The row naming `flag`, or null (the option applies to every model).
     [[nodiscard]] const Row* row(std::string_view flag) const;
 };

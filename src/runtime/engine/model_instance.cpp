@@ -116,6 +116,9 @@ void validate_common_engine_options(const EngineOptions& options, bool mistral5)
         throw std::invalid_argument("--dynamic-ablation on needs --ablate with a gated sidecar (docs/ablate.md)");
     }
     // Mistral 5 also pairs reference generation against causal scoring.
+    if (!mistral5 && options.mistral5_reference_experts) {
+        throw std::invalid_argument("--reference-experts requires Mistral 5");
+    }
     if (!mistral5 && options.kv_cache == KvCacheStorage::Fp8Blocked) {
         throw std::invalid_argument("--kv-dtype fp8-blocked requires Mistral 5");
     }
@@ -140,7 +143,7 @@ OptionModels option_models_of(models::Architecture architecture, bool offloaded_
     case models::Architecture::Qwen4: return kQwen4Models;
     case models::Architecture::Inkling2Loop: return option_models(OptionModel::Inkling2);
     case models::Architecture::Mistral5: return option_models(OptionModel::Mistral5);
-    case models::Architecture::MuseGlimmer: return 0; // validated by its own instance builder
+    case models::Architecture::MuseGlimmer: return option_models(OptionModel::MuseGlimmer);
     }
     return 0;
 }

@@ -36,9 +36,9 @@ enum class ModelKind {
     Unknown,
 };
 
+// The launcher's own rules by kind (what an artifact's formats, drafters and experts let it take). A kind the server's
+// table names and this does not is a failed launcher check, not a model without rules.
 [[nodiscard]] ModelKind model_kind(const ScannedModel& model);
-// The option table's name of this model's kind ("qwen35-dense", ..., "muse-glimmer"); empty for an unknown type.
-[[nodiscard]] std::string_view option_model_name(const ScannedModel& model);
 
 // Whether this model takes the option at all (its kind, by `table`, and what the artifact holds: vision, a proposal
 // head, ...).

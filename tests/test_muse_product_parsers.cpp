@@ -15,7 +15,7 @@ namespace {
 
 std::string muse(const std::filesystem::path& path) {
     if (path.filename() != "target.infernix") { throw std::runtime_error("wrong artifact"); }
-    return std::string(infernix::product::kMuseGlimmerArchitecture);
+    return std::string(infernix::model_kind(infernix::OptionModel::MuseGlimmer).architecture);
 }
 std::string other(const std::filesystem::path&) { return "Qwen3_5ForCausalLM"; }
 

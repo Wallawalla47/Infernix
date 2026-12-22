@@ -103,34 +103,25 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled) {
     const bool scoring = o.purpose == EnginePurpose::CausalScoring;
     if (o.kv_cache_auto) { o.kv_cache = o.lossless || o.reference ? KvCacheStorage::BFloat16 : KvCacheStorage::Int8Group64; }
     o.kv_cache_auto = false;
-    refuse(o.artifact_path.empty(), "an artifact is required");
-    refuse(o.max_concurrency == 0 || o.max_concurrency > kMaxLanes, "--max-concurrency must be in [1,8]");
-    refuse(o.decision_lanes >= o.max_concurrency && o.decision_lanes != 0, "--decision-lanes must leave a lane for other requests");
+    // Every model's checks, then the other families' options, as the option table states them.
+    validate_common_engine_options(o);
+    refuse_inapplicable_options(o, option_models(OptionModel::MuseGlimmer), model_kind(OptionModel::MuseGlimmer).refusal_prefix);
+    static_assert(kMaxLanes == kMaximumConcurrency, "Muse Glimmer's lane bound is every model's (validate_common_engine_options)");
     refuse(o.vision_offload == VisionOffload::On && !o.enable_vision, "--vision-offload on needs --vision");
-    refuse(o.vision_max_merged_tokens != 32768 && o.vision_max_merged_tokens != 0,
-           "its processor fixes an image's tokens at 4096 (no --vision-max-merged)");
-    refuse(o.enable_vision && o.media_live_bytes == 0, "--vision needs a positive --media-live-mib");
-    refuse(!o.loop_adapter_path.empty() || o.loop_passes || o.loop_default_passes ||
-               o.loop_prompt_split || o.loop_cd_omega,
-           "loop adapters are not supported");
-    refuse(o.dynamic_lora && (!o.dynamic_ablation || o.lora_path.empty() || o.ablate_sidecar_path.empty() || o.lossless),
-           "--dynamic-lora needs an adapter and --ablation-gate without --lossless");
-    refuse(o.dynamic_ablation && o.ablate_sidecar_path.empty(), "--dynamic-ablation on needs --ablate with a gated sidecar");
-    refuse((o.kv_window_cache && *o.kv_window_cache != KvCacheStorage::BFloat16) || o.original_int8_prefill_kernel ||
-               o.original_nvfp4_prefill_kernel,
+    refuse(o.dynamic_lora && (!o.dynamic_ablation || o.lora_path.empty() || o.ablate_sidecar_path.empty()),
+           "--dynamic-lora needs an adapter and --ablation-gate");
+    refuse(o.kv_window_cache && *o.kv_window_cache != KvCacheStorage::BFloat16,
            "--kv-dtype stores the global layers; the sliding windows stay bf16");
-    refuse(o.rope_yarn_factor != 1.0F || o.max_context == 0 || o.max_context > kTargetMaxContext,
-           "--max-context must be in [1,1048576], without a RoPE override");
+    refuse(o.max_context > kTargetMaxContext, "--max-context must be in [1,1048576]");
     if (o.lossless) {
         refuse(o.enable_vision, "--lossless takes text (no --vision)");
         refuse(o.kv_cache != KvCacheStorage::BFloat16, "--lossless keeps K and V exactly (--kv-dtype bf16; V stored as BF16 on this route)");
-        refuse(!o.ablate_sidecar_path.empty(), "--lossless computes the model's own forward (no --ablate)");
         refuse(!o.fast_path_candidates.empty(), "--lossless runs no fast path (no --fast-path)");
         refuse(!o.speculative.draft_model.empty() || (o.speculative.backend == SpeculativeBackend::DFlash2 && !o.speculative.backend_auto) ||
                    o.speculative.ngram_draft_tokens != 0 || o.speculative.ngram_draft_tokens_auto,
                "--lossless has no speculation (no --draft-model or --ngram-draft-tokens)");
     }
-    refuse(o.expert_a4_activations || o.expert_a16_activations || o.a8_activations || o.q8_weights,
+    refuse(o.expert_a4_activations || o.expert_a16_activations,
            "the checkpoint fixes its arithmetic: 4-bit activations in the MLP, 16-bit ones in the attention and the head");
     for (const auto* paths : {&o.fast_path_candidates, &o.fast_path_exclusions}) {
         for (const FastPath path : *paths) {
@@ -142,17 +133,13 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled) {
     refuse(!o.fast_path_exclusions.empty() && !o.fast_paths, "--no-fast-path leaves a path out of the default route");
     refuse(std::ranges::any_of(o.fast_path_exclusions, [&](FastPath path) { return listed(o.fast_path_candidates, path); }),
            "--fast-path and --no-fast-path name the same path");
-    refuse(!o.context_cost.preset_path.empty(), "context cost presets are not supported");
-    refuse(!o.ngram_volume_path.empty() || o.ngram_residency != NgramResidency::Auto || !o.expert_state_path.empty() ||
-               !o.expert_stripe_path.empty() || !o.route_trace_path.empty() || o.expert_ram_bytes || o.expert_ram_layout ||
-               o.expert_pin_bytes || o.expert_tail_skip || o.expert_csf,
-           "expert and n-gram table options belong to other models");
+    refuse(!o.expert_state_path.empty(), "it has no offloaded experts (no --expert-state)");
     auto& spec            = o.speculative;
     const bool companion  = !spec.draft_model.empty();
     // --draft-model's, else the artifact's own, which --spec auto takes too.
     const bool drafter = companion || (bundled && !o.lossless && (spec.backend_auto || spec.backend == SpeculativeBackend::DFlash2));
     refuse((spec.backend != SpeculativeBackend::None && spec.backend != SpeculativeBackend::DFlash2) ||
-               spec.proposal_head == ProposalHead::Optimized || spec.draft_min_p,
+               spec.proposal_head == ProposalHead::Optimized,
            "the drafter is DFlash2 (--spec dflash2)");
     const SpeculativeOptions defaults;
     refuse(spec.ngram_batch_draft_tokens != 0, "a round of several requests copies as one of one does (no --ngram-batch-draft-tokens)");
@@ -181,11 +168,8 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled) {
            "--draft-tree-nodes must be a multiple of 4 in [8,64]");
     const bool adaptive_drafts = drafter && (spec.draft_tokens == 0 || spec.draft_tokens_auto);
     refuse(table[0] != 0 && !adaptive_drafts && copies == 0, "--draft-tree-nodes needs --draft-tokens auto or --ngram-draft-tokens");
-    refuse(spec.ngram_tree_nodes != 0, "a round's tree already holds its copies (no --ngram-tree-nodes)");
-    refuse(spec.draft_tree_paths != defaults.draft_tree_paths && spec.draft_tree_paths != 0, "a round's tree has as many paths as pay (no --draft-tree-paths)");
     const auto limit = table; // zeros: kMaxLaneColumns
     refuse(o.prefill_chunk > kMaximumChunk, "--prefill-chunk must be at most 2048");
-    refuse(o.max_pending_requests == 0, "at least one pending request must be allowed");
     if (!scoring) { validate_fixed_kv_pool(o); }
 
     o.kv_window_cache = KvCacheStorage::BFloat16;
@@ -200,7 +184,6 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled) {
         cache.enabled             = false;
         cache.host_capacity_bytes = 0;
     }
-    refuse(cache.hybrid.device_snapshot_slots.value_or(0U) != 0, "the prefix cache has no Device snapshot slots");
     cache.hybrid.device_snapshot_slots = 0U; // resolved: the metrics and the request log read it
     if (scoring) {
         o.max_concurrency = 1;

@@ -115,15 +115,10 @@ std::uint32_t row_bytes_for(std::string_view format, std::uint32_t width) {
     return 0;
 }
 
-std::string architecture_for(std::string_view model_type) {
-    if (model_type == "qwen4_exp_text") { return "Qwen4ExpForCausalLM"; }
-    if (model_type == "qwen4_moe_text") { return "Qwen4MoeForCausalLM"; }
-    if (model_type == "qwen3_5_moe_text") { return "Qwen3_5MoeForCausalLM"; }
-    if (model_type == "qwen3_5_text") { return "Qwen3_5ForCausalLM"; }
-    if (model_type == "inkling2_loop_text") { return "Inkling2LoopForCausalLM"; }
-    if (model_type == "mistral_large5") { return "MistralLarge5ForCausalLM"; }
-    if (model_type == "muse_glimmer_text") { return "MuseGlimmerForConditionalGeneration"; }
-    return std::string(model_type);
+// The architecture the text component's configuration names (its model type, without one).
+std::string architecture_of(const Json& text, const std::string& model_type) {
+    const Json names = text.value("architectures", Json::array());
+    return names.is_array() && names.size() == 1 && names[0].is_string() ? names[0].get<std::string>() : model_type;
 }
 
 void classify_family(ScannedModel& model) {
@@ -560,7 +555,7 @@ ParsedEntry parse_artifact_directory(const std::filesystem::path& path,
     model.locations    = {path};
     model.format       = has_extension(path, ".ninfer") ? "ninfer" : "infernix";
     model.model_type   = json_or<std::string>(text, "model_type", "");
-    model.architecture = architecture_for(model.model_type);
+    model.architecture = architecture_of(text, model.model_type);
     model.recipe       = recipe_of(directory.value("provenance", Json::object()));
     model.quantization = quantization_label(directory.value("objects", Json::array()));
     model.bytes        = bytes;

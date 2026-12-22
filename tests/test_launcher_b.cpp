@@ -1014,7 +1014,9 @@ void test_help_cache_identity() {
     write_text(serve, "build one");
     std::atomic<int> runs{0};
     const auto table = [](const fs::path&) -> std::optional<std::string> {
-        return R"({"models": ["inkling2"], "options": [{"flag": "--q8-weights", "applies": ["inkling2"], "why": ""}]})";
+        return R"({"models": ["inkling2"],
+            "kinds": [{"name": "inkling2", "model_type": "inkling2_loop_text", "architecture": "A", "offloaded_experts": false}],
+            "options": [{"flag": "--q8-weights", "applies": ["inkling2"], "why": ""}]})";
     };
     ServeHelpCache cache(
         [&](const fs::path&) -> std::optional<std::string> {

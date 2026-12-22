@@ -135,6 +135,7 @@ void check_outputs(const EngineOptions& o, const artifact::Reader& reader, const
 
 EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool indexed) {
     validate_common_engine_options(o, /*mistral5=*/true);
+    refuse_inapplicable_options(o, option_models(OptionModel::Mistral5), model_kind(OptionModel::Mistral5).refusal_prefix);
     if (o.dynamic_lora && (!o.dynamic_ablation || o.lora_path.empty() || o.ablate_sidecar_path.empty())) {
         throw std::invalid_argument("--dynamic-lora requires a PEFT adapter and --ablation-gate");
     }
@@ -231,14 +232,6 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     if (sampled && (!mtp || o.speculative.draft_min_p)) {
         throw std::invalid_argument("Mistral 5 sampled-mtp-drafts requires MTP without --spec-min-p");
     }
-    if (o.q8_weights || o.kv_window_cache ||
-        o.original_int8_prefill_kernel || o.original_nvfp4_prefill_kernel) {
-        throw std::invalid_argument("Mistral 5 does not support the requested precision or kernel override");
-    }
-    if (!o.loop_adapter_path.empty() || o.loop_passes || o.loop_default_passes ||
-        o.loop_prompt_split || o.loop_cd_omega != 0 || !o.ngram_volume_path.empty()) {
-        throw std::invalid_argument("Mistral 5 does not support loop adapters or n-gram volumes");
-    }
     if (o.expert_tail_skip && (o.expert_tail_skip >= 10 || scoring || !o.fast_paths || o.a8_activations ||
                                !m::cpu_assist_requested(o))) {
         throw std::invalid_argument("Mistral 5 --expert-tail-skip needs rank 1..9, generation with CPU-assisted "
@@ -249,7 +242,6 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
         throw std::invalid_argument("Mistral 5 route tracing requires generation");
     }
     if (!scoring && o.route_trace_path.empty()) { o.route_trace_path = expert_offload::testing::route_trace(); }
-    if (o.expert_csf) { throw std::invalid_argument("Mistral 5 MXFP4 records do not use NVFP4 CSF"); }
     if (o.expert_ram_layout && o.expert_ram_layout != ExpertRamLayout::Full &&
         o.expert_ram_layout != ExpertRamLayout::Exclusive) {
         throw std::invalid_argument("invalid Mistral 5 expert RAM layout");
@@ -301,8 +293,8 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
             throw std::invalid_argument("Mistral 5 --ngram-min-match and --ngram-draft-tokens need a copy window of "
                                         "1-7 drafts");
         }
-        if (o.speculative.ngram_batch_draft_tokens || o.speculative.ngram_archive_bytes) {
-            throw std::invalid_argument("Mistral 5 copies come from the request's own history, without an archive");
+        if (o.speculative.ngram_batch_draft_tokens) {
+            throw std::invalid_argument("Mistral 5 copies with one window at every lane count (no --ngram-batch-draft-tokens)");
         }
         const auto& trees = o.speculative;
         const auto nodes = trees.draft_tree_nodes[0];
@@ -362,9 +354,6 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
                            o.use_cuda_graph && !o.lossless ? "captured target decode" : "eager execution");
     }
     auto& cache = o.context_cache;
-    if (!o.context_cost.preset_path.empty()) {
-        throw std::invalid_argument("Mistral 5 uses its own prefix costs without context-cost presets");
-    }
     if (!scoring && (!cache.enabled || cache.host_capacity_bytes == 0) &&
         (!cache.hybrid.persistent_file.empty() || cache.ssd_capacity_bytes)) {
         throw std::invalid_argument("Mistral 5 prefix storage requires a host cache");
@@ -372,10 +361,8 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     if (scoring || !cache.enabled || cache.host_capacity_bytes == 0) {
         cache = ContextCacheOptions{.enabled = false};
         cache.host_capacity_bytes = 0;
-    } else if (cache.hybrid.device_snapshot_slots.value_or(0) ||
-               cache.hybrid.host_state_precision != HybridHostStatePrecision::Fp32 ||
-               cache.hybrid.tool_call_hold.value_or(std::chrono::milliseconds{0}).count() < 0) {
-        throw std::invalid_argument("Mistral 5 prefix reuse requires exact host state without device snapshot slots");
+    } else if (cache.hybrid.tool_call_hold.value_or(std::chrono::milliseconds{0}).count() < 0) {
+        throw std::invalid_argument("Mistral 5 --cache-tool-hold-secs must not be negative");
     }
     cache.hybrid.device_snapshot_slots = 0;
     if (!cache.hybrid.tool_call_hold || !cache.enabled) { cache.hybrid.tool_call_hold = std::chrono::milliseconds{0}; }

@@ -113,6 +113,15 @@ bool ServeOptions::lists_value(std::string_view flag, std::string_view value) co
     return false;
 }
 
+std::string_view OptionTable::kind_name(std::string_view model_type, bool offloaded_experts) const {
+    const Kind* found = nullptr;
+    for (const Kind& kind : kinds) {
+        if (kind.model_type != model_type) { continue; }
+        if (found == nullptr || kind.offloaded_experts == offloaded_experts) { found = &kind; }
+    }
+    return found != nullptr ? std::string_view(found->name) : std::string_view{};
+}
+
 const OptionTable::Row* OptionTable::row(std::string_view flag) const {
     const auto it = std::find_if(rows.begin(), rows.end(), [&](const Row& row) { return row.flag == flag; });
     return it == rows.end() ? nullptr : &*it;
@@ -127,7 +136,12 @@ std::optional<OptionTable> parse_option_table(std::string_view json) {
             for (const Json& model : option.at("applies")) { row.applies.push_back(model.get<std::string>()); }
             table.rows.push_back(std::move(row));
         }
-        if (table.rows.empty()) { return std::nullopt; }
+        for (const Json& kind : parsed.at("kinds")) {
+            table.kinds.push_back({.name              = kind.at("name").get<std::string>(),
+                                   .model_type        = kind.at("model_type").get<std::string>(),
+                                   .offloaded_experts = kind.at("offloaded_experts").get<bool>()});
+        }
+        if (table.rows.empty() || table.kinds.empty()) { return std::nullopt; }
         return table;
     } catch (const std::exception&) {
         return std::nullopt;

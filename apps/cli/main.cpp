@@ -440,15 +440,15 @@ int main(int argc, char** argv) {
 
         // Read from the artifact's directory before the Engine allocates anything, so a bad option is refused as
         // itself rather than after (or hidden by) a model load (RX-1144).
-        if (cli.artifact_architecture == "Inkling2LoopForCausalLM") {
+        if (const infernix::ModelKind* const kind = infernix::model_kind_of_architecture(cli.artifact_architecture)) {
             // What the Engine's options cannot tell from their defaults, or the CLI's own, as the option table
             // states them (the Engine refuses the rest before the load).
             const infernix::GivenOption given[] = {
                 {"--reasoning-loop", cli.reasoning_loop != infernix::ReasoningLoopAction::Off},
                 {"--expert-state", cli.expert_state.has_value()},
             };
-            infernix::refuse_given_options(given, infernix::option_models(infernix::OptionModel::Inkling2), "Inkling 2: ");
-            if (cli.kv_capacity_explicit) {
+            infernix::refuse_given_options(given, infernix::option_models_of_architecture(cli.artifact_architecture), kind->refusal_prefix);
+            if (kind->model == infernix::OptionModel::Inkling2 && cli.kv_capacity_explicit) {
                 throw std::invalid_argument("Inkling 2: --kv-capacity sizes the KV pool infernix-serve's lanes share; "
                                             "the CLI serves one request, whose pool is its context (--max-context)");
             }
