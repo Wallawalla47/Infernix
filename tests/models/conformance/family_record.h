@@ -28,6 +28,13 @@ struct Absence {
     std::string_view reason;
 };
 
+// What a family adds to a penalised lane's token counts from the host, as runtime::testing::penalty_counted reports it.
+enum class HostCounts : std::uint8_t {
+    Unreported, // its Program does not report them: its own penalty tests cover the rule
+    Rebuilds,   // drafted rounds and resumes only: the sampler counts a plain round's token on the device
+    EveryDraw,  // each committed token but a request's last
+};
+
 struct FamilyRecord {
     std::string_view name;
     const char* artifact_variable;
@@ -35,6 +42,7 @@ struct FamilyRecord {
     std::optional<KvCacheStorage> kv;     // empty: the family's default on the reproducible route
     // Publishes blocks of a request's output on the reproducible route too, so a decode failure has some to withdraw.
     bool free_resume = false;
+    HostCounts host_counts = HostCounts::Unreported;
     memory_exhausted::Coverage memory_coverage = {}; // what the memory scenario's sweep must reach
     std::span<const Absence> absent            = {};
 };
@@ -55,8 +63,15 @@ inline constexpr FamilyRecord kFamilies[] = {
      .free_resume       = true,
      .absent            = kQwen4Absent},
     {.name = "inkling2", .artifact_variable = "INFERNIX_INKLING2_ARTIFACT", .kv = KvCacheStorage::BFloat16},
-    {.name = "mistral5", .artifact_variable = "INFERNIX_TEST_MISTRAL5_FULL", .kv = KvCacheStorage::BFloat16, .absent = kPagedAbsent},
-    {.name = "muse_glimmer", .artifact_variable = "INFERNIX_TEST_MUSE_TARGET_ARTIFACT", .absent = kPagedAbsent},
+    {.name              = "mistral5",
+     .artifact_variable = "INFERNIX_TEST_MISTRAL5_FULL",
+     .kv                = KvCacheStorage::BFloat16,
+     .host_counts       = HostCounts::Rebuilds,
+     .absent            = kPagedAbsent},
+    {.name              = "muse_glimmer",
+     .artifact_variable = "INFERNIX_TEST_MUSE_TARGET_ARTIFACT",
+     .host_counts       = HostCounts::EveryDraw,
+     .absent            = kPagedAbsent},
 };
 
 inline constexpr std::uint32_t kContext = 8192;

@@ -3,7 +3,8 @@
 // How a request ends and what it leaves to the next, on one Engine of two lanes:
 //
 //   forced      a thinking budget's control is forced into the reply: with penalties set, the tokens counted are the
-//               model's own, never the forced ones (runtime::testing::penalty_counted), and a repeat gives the same reply.
+//               model's own, never the forced ones (where the family reports them, HostCounts), and a repeat gives the
+//               same reply.
 //   cancelled   a request cancelled while it decodes ends as cancelled; the lane it held serves a request that equals its
 //               run alone, and what it cached serves the same prompt again.
 //   concurrent  two requests at once equal their runs alone.
@@ -77,9 +78,14 @@ inline int requests(const FamilyRecord& family, const char* artifact) {
         const GenerationResult first  = ask();
         const std::uint64_t counted   = runtime::testing::penalty_counted().load() - before;
         failures += check(first.thinking.applied && first.thinking.injected_tokens != 0, "the budget forced the end of thinking");
-        // Without drafts or a pause nothing else is counted from the host: the sampler counts the model's own draws.
-        failures += check(counted == 0, "no forced token was counted (" + std::to_string(counted) + " counted from the host, " +
-                                            std::to_string(first.thinking.injected_tokens) + " forced)");
+        // Without drafts or a pause: nothing, or every token the model drew but the last, which ends the request.
+        const std::size_t drawn    = first.generated_token_ids.size() - first.thinking.injected_tokens;
+        const std::size_t expected = family.host_counts == HostCounts::EveryDraw ? drawn - 1 : 0;
+        if (family.host_counts != HostCounts::Unreported) {
+            failures += check(counted == expected, "no forced token was counted (" + std::to_string(counted) + " counted from the host, " +
+                                                       std::to_string(expected) + " expected, " +
+                                                       std::to_string(first.thinking.injected_tokens) + " forced)");
+        }
         failures += check(ask().generated_token_ids == first.generated_token_ids, "a repeat gives the same reply");
     }
     return failures;
