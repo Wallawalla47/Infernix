@@ -1,5 +1,5 @@
 {
-  "families": ["qwen3_5", "qwen4", "inkling2"],
+  "families": ["qwen3_5", "qwen4", "inkling2", "mistral5", "muse_glimmer"],
   "reasons": {
     "frontend": "Qwen4 (Qwen3.8-Flash-Next, Qwen4-35B-A3B) runs the Qwen3.5 chat frontend: its template, prompt preparation, tool calls and output session, and the prefix block keys over its prepared prompts.",
     "vision": "Qwen4 runs the Qwen3.5 vision tower, its config, parameters, weight stream and control, unchanged.",

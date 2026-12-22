@@ -150,6 +150,9 @@ def check(root: pathlib.Path, allowlist_path: pathlib.Path) -> list[str]:
     areas = {p.name for p in (root / "src").iterdir() if p.is_dir()}
     missing_layers = sorted(areas - LAYERS.keys())
     errors = [f"src/{a}: an area LAYERS does not describe" for a in missing_layers]
+    # A model family is a directory with a Program: one the list lacks would be checked as shared model code or not at all.
+    programs = {p.parent.name for p in (root / "src" / "models").glob("*/program") if p.is_dir()}
+    errors += [f"src/models/{f}: a model family source_rules_allowlist.json does not list" for f in sorted(programs - families)]
     errors += [f"source_rules_allowlist.json: {e['file']} -> {e['include']} gives no reason from \"reasons\""
                for e in allow["cross_family"] if e.get("reason") not in allow.get("reasons", {})]
     registered = {name for name, _ in registrations(root)}

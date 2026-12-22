@@ -53,6 +53,8 @@ expect("runtime elsewhere may not", tree({"src/runtime/prefix_cache/p.cpp": '#in
 expect("unknown area", tree({"src/newarea/x.cpp": ""}), "an area LAYERS does not describe")
 expect("own family and shared model code", tree({"src/models/alpha/a.cpp": '#include "models/alpha/b.h"\n'
                                                  '#include "models/shared.h"\n#include "models/ablate/g.h"\n'}), None)
+expect("unlisted model family", tree({"src/models/gamma/program/program.h": ""}), "src/models/gamma: a model family")
+expect("listed model family", tree({"src/models/alpha/program/program.h": ""}), None)
 expect("unlisted cross-family include", tree({"src/models/alpha/a.cpp": '#include "models/beta/b.h"\n'}),
        "another model family")
 listed = [{"file": "src/models/alpha/a.cpp", "include": "models/beta/b.h", "reason": "shared"}]
