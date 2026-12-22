@@ -10,7 +10,6 @@
 #include "core/vram_budget.h"
 #include "infernix/ops/kernel_images.h"
 #include "infernix/ops/lossless_ops.h"
-#include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "runtime/contract/sampling.h"
 #include "runtime/contract/request.h"
 #include "runtime/engine/causal_score_core.h"
@@ -18,13 +17,9 @@
 #include "runtime/engine/engine_core.h"
 #include "runtime/engine/diagnostics.h"
 #include "runtime/engine/context_cache/hybrid_resource_manager.h"
-#include "runtime/engine/model_instance.h"
-#include "runtime/engine/muse_glimmer_instance.h"
-#include "runtime/engine/inkling2_instance.h"
-#include "runtime/engine/mistral5_instance.h"
+#include "runtime/engine/model_families.h"
 #include "runtime/engine/model_shelf.h"
 #include "runtime/engine/stop_request.h"
-#include "runtime/engine/qwen4_instance.h"
 #include "runtime/expert_offload/engine_activity.h"
 #include "runtime/expert_offload/host_slot_pool.h"
 #include "runtime/expert_offload/route_trace.h"
@@ -34,10 +29,8 @@
 #include <algorithm>
 #include <atomic>
 #include <cstdio>
-#include <cstring>
 #include <exception>
 #include <filesystem>
-#include <functional>
 #include <limits>
 #include <map>
 #include <memory>
@@ -103,108 +96,8 @@ DeviceContext initialize_device(const EngineOptions& options) {
     return device;
 }
 
-// Options are checked before the artifact is opened; defaults that depend on the model (the hybrid
-// prefix cache's, --spec auto's drafter) need the artifact's architecture and drafters, read once
-// here. An unreadable artifact is reported by the (Qwen3.5) model construction, after option
-// validation, or here when --spec auto (the CLI's and server's default) needs its drafters.
-EngineOptions normalize_options(EngineOptions engine_options, models::Architecture& architecture) {
-    bool offloaded_experts = false;
-    std::optional<models::qwen3_5::BundledDrafters> drafters;
-    runtime::ArtifactHeads heads;
-    std::vector<std::filesystem::path> dflash2_companions;
-    bool dspine2_draft_model = false;
-    std::exception_ptr unreadable;
-    bool muse = false, muse_drafter = false;
-    bool inkling2 = false, inkling2_drafter = false, inkling2_ranking = false, mistral5 = false;
-    bool mistral5_q2_draft = false, mistral5_indexed = false;
-    std::vector<std::filesystem::path> inkling2_companions;
-    try {
-        const artifact::Reader reader(engine_options.artifact_path);
-        const auto text = reader.directory().components.find("text");
-        if (text != reader.directory().components.end()) {
-            const auto& config = text->second.config;
-            mistral5 = config.value("model_type", "") == "mistral_large5" &&
-                       config.value("architectures", nlohmann::json{}) ==
-                           nlohmann::json::array({"MistralLarge5ForCausalLM"});
-        }
-        if (mistral5 && engine_options.purpose == EnginePurpose::Generation &&
-            (engine_options.speculative.backend_auto || engine_options.speculative.backend != SpeculativeBackend::None)) {
-            mistral5_q2_draft = models::mistral5::has_q2_draft(reader);
-            const auto& proposal = text->second.proposal;
-            mistral5_indexed = proposal && proposal->indexed && proposal->rows == 131072;
-        }
-        muse             = runtime::artifact_is_muse_glimmer(reader);
-        muse_drafter     = runtime::artifact_has_muse_glimmer_drafter(reader);
-        inkling2         = runtime::artifact_is_inkling2(reader);
-        inkling2_drafter = inkling2 && runtime::artifact_has_inkling2_drafter(reader);
-        inkling2_ranking = inkling2 && reader.directory().bindings.contains("proposal/token_rank");
-        const SpeculativeOptions& speculative = engine_options.speculative;
-        if (inkling2 && speculative.backend_auto && speculative.draft_model.empty() && !engine_options.lossless &&
-            engine_options.purpose == EnginePurpose::Generation) {
-            inkling2_companions = runtime::inkling2_dflash2_companions_beside(engine_options.artifact_path, reader.directory());
-        }
-    } catch (const std::exception&) {}
-    if (engine_options.kv_cache_auto && !muse) { // Muse Glimmer's normalization picks its own
-        if (engine_options.reference && mistral5) { engine_options.kv_cache = KvCacheStorage::Fp8Blocked; }
-        engine_options.kv_cache_auto = false;
-    }
-    if (mistral5) {
-        architecture = models::Architecture::Mistral5;
-        return runtime::normalize_mistral5_options(std::move(engine_options), mistral5_q2_draft, mistral5_indexed);
-    }
-    if (engine_options.mistral5_reference_experts) {
-        throw std::invalid_argument("--reference-experts requires Mistral 5");
-    }
-    if (engine_options.mistral5_weights != Mistral5Weights::Automatic) {
-        throw std::invalid_argument("--weights requires Mistral 5");
-    }
-    if (muse) {
-        architecture = models::Architecture::MuseGlimmer;
-        return runtime::normalize_muse_glimmer_options(std::move(engine_options), muse_drafter);
-    }
-    if (inkling2) { // its own options (runtime/engine/inkling2_instance.h); none of the Qwen families' defaults apply
-        architecture = models::Architecture::Inkling2Loop;
-        return runtime::normalize_inkling2_options(std::move(engine_options), inkling2_drafter, inkling2_companions,
-                                                   inkling2_ranking);
-    }
-    try {
-        const artifact::Reader reader(engine_options.artifact_path);
-        if (runtime::artifact_is_qwen4(reader)) {
-            architecture = models::Architecture::Qwen4;
-            const SpeculativeOptions& speculative = engine_options.speculative;
-            if (speculative.backend_auto && speculative.draft_model.empty() && !engine_options.lossless &&
-                engine_options.purpose == EnginePurpose::Generation) {
-                dflash2_companions = runtime::dflash2_companions_beside(engine_options.artifact_path,
-                                                                        reader.directory());
-            }
-            // --spec auto with --draft-model: a DSpine2 drafter artifact (one dspine2 component) or a DFlash2 one.
-            if (speculative.backend_auto && !speculative.draft_model.empty()) {
-                try {
-                    dspine2_draft_model =
-                        artifact::Reader(speculative.draft_model).directory().components.contains("dspine2");
-                } catch (const std::exception&) {} // the load reports an unreadable drafter
-            }
-        } else {
-            offloaded_experts = runtime::artifact_offloads_experts(reader);
-        }
-        drafters = runtime::artifact_drafters(reader);
-        heads    = runtime::artifact_heads(reader);
-    } catch (const std::exception&) {
-        unreadable = std::current_exception();
-    }
-    runtime::validate_engine_options(engine_options, architecture, offloaded_experts);
-    if (drafters) {
-        runtime::resolve_auto_speculative_backend(engine_options, architecture, offloaded_experts, *drafters,
-                                                  dflash2_companions, dspine2_draft_model);
-    } else if (engine_options.speculative.backend_auto &&
-               engine_options.purpose == EnginePurpose::Generation && unreadable) {
-        std::rethrow_exception(unreadable);
-    }
-    return runtime::normalize_engine_options(std::move(engine_options), architecture, offloaded_experts, heads);
-}
-
 runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefaults& defaults,
-                                                        SamplingMode mode, RequestOptions options, bool muse_sampling) {
+                                                        SamplingMode mode, RequestOptions options, std::int32_t top_k_limit) {
     if (options.execution.thinking.budget && *options.execution.thinking.budget == 0) {
         throw std::invalid_argument("thinking budget must be positive");
     }
@@ -225,8 +118,7 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
     runtime::validate_constraint_shape(constraint, options.execution.thinking, options.execution.requested_output_tokens);
     runtime::ResolvedRequestOptions resolved;
     resolved.execution.sampling =
-        runtime::resolve_sampling(defaults, mode, options.execution.sampling, options.constraint.has_value(),
-                                  muse_sampling ? runtime::kMuseGlimmerTopKLimit : runtime::kTopKLimit);
+        runtime::resolve_sampling(defaults, mode, options.execution.sampling, options.constraint.has_value(), top_k_limit);
     resolved.execution.requested_output_tokens = options.execution.requested_output_tokens;
     resolved.execution.allow_prefix_reuse      = options.execution.allow_prefix_reuse;
     resolved.execution.thinking                = options.execution.thinking;
@@ -242,13 +134,28 @@ runtime::ResolvedRequestOptions resolve_request_options(const ModelSamplingDefau
     return resolved;
 }
 
+// std::variant over the types of `Ts`, each once.
+template <class Variant, class... Ts>
+struct Distinct {
+    using type = Variant;
+};
+template <class... Held, class T, class... Ts>
+struct Distinct<std::variant<Held...>, T, Ts...>
+    : Distinct<std::conditional_t<(std::is_same_v<Held, T> || ...), std::variant<Held...>, std::variant<Held..., T>>, Ts...> {};
+
+template <class List>
+struct PromptOf;
+template <class First, class... Families>
+struct PromptOf<runtime::FamilyList<First, Families...>>
+    : Distinct<std::variant<typename First::Instance::ModelContract::PreparedPrompt>,
+               typename Families::Instance::ModelContract::PreparedPrompt...> {};
+
 } // namespace
 
 class PreparedPrompt::Impl {
 public:
-    // The prompt of the Engine's model family: Qwen3.5's frontend (Qwen3.5 and Qwen3.8-Flash-Next) or Inkling 2's.
-    using Value = std::variant<models::qwen3_5::PreparedPrompt, models::inkling2::PreparedPrompt,
-                               models::mistral5::PreparedPrompt, models::muse_glimmer::PreparedPrompt>;
+    // The prompt of the Engine's model family (the Qwen families share one frontend, so one prompt type).
+    using Value = typename PromptOf<runtime::ModelFamilies>::type;
 
     template <class Prepared>
     Impl(PromptSummary prompt_summary, PromptPreparationStats preparation, SamplingMode mode, Prepared prepared)
@@ -290,30 +197,8 @@ std::span<const TokenId> PreparedPrompt::token_ids() const noexcept {
 }
 
 std::vector<PromptMediaItem> PreparedPrompt::media_items() const {
-    std::vector<PromptMediaItem> items;
-    if (impl_ == nullptr) { return items; }
-    if (const auto* qwen = std::get_if<models::qwen3_5::PreparedPrompt>(&impl_->value); qwen != nullptr && *qwen) {
-        // An item's identity: the leading bytes of its encoded bytes' SHA-256.
-        for (const models::qwen3_5::VisionItem& item : models::qwen3_5::PreparedPromptAccess::view(*qwen).vision_items) {
-            if (item.token_spans.empty()) { continue; }
-            std::uint64_t content = 0;
-            std::memcpy(&content, item.content_digest.data(), sizeof(content));
-            items.push_back({.first_token = static_cast<std::uint32_t>(item.token_spans.front().begin), .content = content});
-        }
-    } else if (const auto* inkling = std::get_if<models::inkling2::PreparedPrompt>(&impl_->value);
-               inkling != nullptr && *inkling) {
-        // An image's identity: the prefix-cache key of the images from the first through it.
-        const models::inkling2::PreparedPromptData& data = inkling->data();
-        for (std::size_t i = 0; i < data.images.size(); ++i) {
-            items.push_back({.first_token = data.images[i].first_token,
-                             .content     = i < data.image_prefix_keys.size() ? data.image_prefix_keys[i] : 0});
-        }
-    } else if (const auto* nano = std::get_if<models::mistral5::PreparedPrompt>(&impl_->value); nano && *nano) {
-        for (const auto& item : nano->data().images) {
-            items.push_back({.first_token = item.first_token, .content = item.cumulative_key});
-        }
-    }
-    return items;
+    if (impl_ == nullptr) { return {}; }
+    return std::visit([](const auto& prompt) { return runtime::media_items_of(prompt); }, impl_->value);
 }
 
 PreparedPrompt::operator bool() const noexcept { return impl_ != nullptr; }
@@ -482,34 +367,23 @@ private:
     std::optional<int> device_;
 };
 
+// One family's started Engine: its instance and the core its purpose runs, which goes first.
+template <class F>
+struct StartedFamily {
+    using Family     = F;
+    using Instance   = typename F::Instance;
+    using Generation = runtime::EngineCore<Instance>;
+    using Scoring    = runtime::CausalScoreCore<Instance>;
+
+    std::unique_ptr<Instance> instance;
+    std::unique_ptr<Generation> generation; // exactly one of the two until the Engine ends
+    std::unique_ptr<Scoring> scoring;
+};
+
 } // namespace
 
 class Engine::Impl {
 public:
-    using GenerationCore = runtime::EngineCore<runtime::ModelInstance>;
-    using ScoringCore    = runtime::CausalScoreCore<runtime::ModelInstance>;
-    // Qwen3.8-Flash-Next: the common cores over its own Program.
-    using Qwen4Core        = runtime::EngineCore<runtime::Qwen4Instance>;
-    using Qwen4ScoringCore = runtime::CausalScoreCore<runtime::Qwen4Instance>;
-    // Inkling 2: the common cores over its own frontend and Program.
-    using Inkling2Core        = runtime::EngineCore<runtime::Inkling2Instance>;
-    using Inkling2ScoringCore = runtime::CausalScoreCore<runtime::Inkling2Instance>;
-    using Mistral5ScoringCore    = runtime::CausalScoreCore<runtime::Mistral5Instance>;
-    using Mistral5Core           = runtime::EngineCore<runtime::Mistral5Instance>;
-    using MuseGlimmerCore        = runtime::EngineCore<runtime::MuseGlimmerInstance>;
-    using MuseGlimmerScoringCore = runtime::CausalScoreCore<runtime::MuseGlimmerInstance>;
-    using Core = std::variant<std::monostate, std::unique_ptr<GenerationCore>, std::unique_ptr<ScoringCore>,
-                              std::unique_ptr<Qwen4Core>, std::unique_ptr<Qwen4ScoringCore>,
-                              std::unique_ptr<Inkling2Core>, std::unique_ptr<Inkling2ScoringCore>,
-                              std::unique_ptr<Mistral5ScoringCore>, std::unique_ptr<Mistral5Core>,
-                              std::unique_ptr<MuseGlimmerCore>, std::unique_ptr<MuseGlimmerScoringCore>>;
-    template <class CoreState>
-    static constexpr bool kScoring = std::is_same_v<CoreState, std::unique_ptr<ScoringCore>> ||
-                                     std::is_same_v<CoreState, std::unique_ptr<Qwen4ScoringCore>> ||
-                                     std::is_same_v<CoreState, std::unique_ptr<Inkling2ScoringCore>> ||
-                                     std::is_same_v<CoreState, std::unique_ptr<Mistral5ScoringCore>> ||
-                                     std::is_same_v<CoreState, std::unique_ptr<MuseGlimmerScoringCore>>;
-
     const std::uint64_t identity = g_engine_identities.fetch_add(1, std::memory_order_relaxed) + 1;
 
     // A prompt this Engine prepared; another Engine's, even of the same family, is refused before it is used.
@@ -518,9 +392,9 @@ public:
     }
 
     // The core's prepared prompt, taken from the facade's variant.
-    template <class CoreState>
+    template <class CoreType>
     static auto take_prompt(PreparedPrompt::Impl::Value& value) {
-        using Prompt = typename CoreState::element_type::PreparedPrompt;
+        using Prompt = typename CoreType::PreparedPrompt;
         if (!std::holds_alternative<Prompt>(value)) {
             throw std::logic_error("PreparedPrompt of another model family passed its origin check");
         }
@@ -529,128 +403,37 @@ public:
 
     explicit Impl(EngineOptions engine_options,
                   std::shared_ptr<runtime::expert_offload::HostSlotPool> slot_pool = nullptr,
-                  const std::shared_ptr<runtime::ModelShelf>& shelf                = nullptr)
-        : options(normalize(std::move(engine_options))),
-          device(initialize_device(options)), noise_claim(options) {
+                  std::shared_ptr<runtime::ModelShelf> shelf                       = nullptr)
+        : Impl(runtime::choose_family(std::move(engine_options)),
+               runtime::StartContext{.slot_pool = std::move(slot_pool), .shelf = std::move(shelf)}) {}
+
+    Impl(runtime::ChosenFamily chosen, const runtime::StartContext& start)
+        : options(std::move(chosen.options)), device(initialize_device(options)), noise_claim(options) {
         nvtx::ScopedRange load_range(nvtx::Name::EngineLoad, nvtx::Category::Runtime);
-        // The host's idle page-locked expert chunks serve a Qwen4 start only: another family's start (whose model the
-        // shelf drops from a Qwen4 switch too) would hold them idle beside its own RAM plan (RX-1396).
-        if (slot_pool && architecture != models::Architecture::Qwen4) { slot_pool->release_idle(); }
-        if (architecture == models::Architecture::Mistral5) {
-            auto constructed = runtime::construct_mistral5(options, device, nullptr, shelf);
-            mistral = std::move(constructed.instance);
-            load = std::move(constructed.load);
-            load.temporary_switches = temporary_switches::describe(temporary_switches::Scope::Mistral5);
-            model_metadata = std::move(constructed.metadata);
-            load.cuda_sync_mode = device.sync_mode();
-            sampling_defaults = mistral->frontend.sampling_defaults();
-            StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
-            if (options.purpose == EnginePurpose::CausalScoring) {
-                core = std::make_unique<Mistral5ScoringCore>(*mistral, device);
-            } else {
-                core = std::make_unique<Mistral5Core>(*mistral, device, options);
-            }
-            finalize_phase.complete();
-            return;
-        }
-        if (architecture == models::Architecture::MuseGlimmer) {
-            // Muse is resident but not yet a kept-weight ModelShelf kind.
-            if (shelf) { shelf->release(); }
-            auto constructed  = runtime::construct_muse_glimmer(options, device);
-            options           = std::move(constructed.options);
-            muse              = std::move(constructed.instance);
-            load              = std::move(constructed.load);
-            model_metadata    = std::move(constructed.model_metadata);
-            sampling_defaults = muse->frontend.sampling_defaults();
-            StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
-            if (options.purpose == EnginePurpose::CausalScoring) {
-                core = std::make_unique<MuseGlimmerScoringCore>(*muse, device);
-            } else {
-                core = std::make_unique<MuseGlimmerCore>(*muse, device, options);
-            }
-            finalize_phase.complete();
-            return;
-        }
-        if (architecture == models::Architecture::Inkling2Loop) {
-            auto constructed    = runtime::construct_inkling2(options, device, nullptr, shelf);
-            options             = std::move(constructed.options);
-            inkling             = std::move(constructed.instance);
-            load                = std::move(constructed.load);
-            model_metadata      = std::move(constructed.model_metadata);
-            load.cuda_sync_mode = device.sync_mode();
-            load.temporary_switches = temporary_switches::describe(temporary_switches::Scope::Inkling2);
-            sampling_defaults   = inkling->frontend.sampling_defaults();
-            StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
-            if (options.purpose == EnginePurpose::CausalScoring) {
-                core = std::make_unique<Inkling2ScoringCore>(*inkling, device);
-            } else {
-                core = std::make_unique<Inkling2Core>(*inkling, device, options);
-            }
-            finalize_phase.complete();
-            return;
-        }
-        if (architecture == models::Architecture::Qwen4) {
-            auto constructed = [&] {
-                try {
-                    return runtime::construct_qwen4(options, device, nullptr, slot_pool, shelf);
-                } catch (const runtime::ResidentExpertsRefused& resident) {
-                    // The card's size chose resident experts, but what other programs hold now leaves too little
-                    // room: the offloaded route, which needs less VRAM, is tried before refusing (RX-1076).
-                    runtime::publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
-                                                "the routed experts do not fit in VRAM beside what other programs "
-                                                "hold now (%s): starting with them offloaded",
-                                                resident.what());
-                    try {
-                        return runtime::construct_qwen4(options, device, nullptr, slot_pool, shelf, false);
-                    } catch (const std::exception& offloaded) {
-                        throw std::runtime_error(std::string(resident.what()) + "; with the experts offloaded: " +
-                                                 offloaded.what());
-                    }
-                }
-            }();
-            options           = std::move(constructed.options);
-            qwen4             = std::move(constructed.instance);
-            load              = std::move(constructed.load);
-            model_metadata    = std::move(constructed.model_metadata);
-            load.cuda_sync_mode = device.sync_mode();
-            load.temporary_switches = temporary_switches::describe(temporary_switches::Scope::Qwen4);
-            sampling_defaults = qwen4->frontend.sampling_defaults();
-            StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
-            if (options.purpose == EnginePurpose::CausalScoring) {
-                core = std::make_unique<Qwen4ScoringCore>(*qwen4, device);
-            } else {
-                core = std::make_unique<Qwen4Core>(*qwen4, device, options);
-            }
-            finalize_phase.complete();
-            return;
-        }
-        const bool tree_auto_requested = options.speculative.draft_tree_auto;
-        auto constructed               = runtime::construct_model(options, device, nullptr, shelf);
-        active                         = std::move(constructed.instance);
-        load                           = std::move(constructed.load);
-        model_metadata                 = std::move(constructed.model_metadata);
-        load.cuda_sync_mode            = device.sync_mode();
-        load.temporary_switches        = temporary_switches::describe(temporary_switches::Scope::Qwen3_5);
-        if (tree_auto_requested && !options.speculative.draft_tree_auto) {
-            runtime::publish_diagnostic(
-                options.diagnostic_observer, DiagnosticLevel::Warning,
-                "automatic tree verification does not run here (an artifact whose GDN input "
-                "projections are not single FP8, NVFP4 or Q8 parents, fixed speculation, MTP without "
-                "sampled-mtp-drafts or beside adaptive-mtp's draft lengths, or --draft-tokens "
-                "auto's adaptive-dflash widths, which verify chains faster); rounds verify chains");
-        }
-        sampling_defaults = active->frontend.sampling_defaults();
-        StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
-        if (options.purpose == EnginePurpose::CausalScoring) {
-            core = std::make_unique<ScoringCore>(*active, device);
-        } else {
-            core = std::make_unique<GenerationCore>(*active, device, options);
-        }
-        finalize_phase.complete();
+        std::visit([&]<class F>(std::type_identity<F>) { start_family<F>(start); }, chosen.family);
     }
 
-    EngineOptions normalize(EngineOptions engine_options) {
-        return normalize_options(std::move(engine_options), architecture);
+    template <class F>
+    void start_family(const runtime::StartContext& start) {
+        // The host's idle page-locked expert chunks serve a Qwen4 start only: another family's start (whose model the
+        // shelf drops from a Qwen4 switch too) would hold them idle beside its own RAM plan (RX-1396).
+        if (start.slot_pool && !F::kTakesHostSlots) { start.slot_pool->release_idle(); }
+        auto constructed        = F::construct(options, device, start);
+        auto& started           = model.template emplace<StartedFamily<F>>();
+        started.instance        = std::move(constructed.instance);
+        load                    = std::move(constructed.load);
+        model_metadata          = std::move(constructed.model_metadata);
+        load.cuda_sync_mode     = device.sync_mode();
+        load.temporary_switches = temporary_switches::describe(F::kSwitches);
+        sampling_defaults       = started.instance->frontend.sampling_defaults();
+        top_k_limit             = F::kTopKLimit;
+        StartupPhaseScope finalize_phase(options.startup_observer, StartupPhase::EngineFinalize);
+        if (options.purpose == EnginePurpose::CausalScoring) {
+            started.scoring = std::make_unique<typename StartedFamily<F>::Scoring>(*started.instance, device);
+        } else {
+            started.generation = std::make_unique<typename StartedFamily<F>::Generation>(*started.instance, device, options);
+        }
+        finalize_phase.complete();
     }
 
     ~Impl() noexcept {
@@ -661,7 +444,14 @@ public:
         const bool persists = persists_prefix_cache();
         stop(); // the worker announces the prefix cache save as it begins
         // Joins the generation core's orderly stop, which saves the Host tier before dropping it.
-        core.emplace<std::monostate>();
+        std::visit(
+            []<class S>(S& started) {
+                if constexpr (!std::is_same_v<S, std::monostate>) {
+                    started.generation.reset();
+                    started.scoring.reset();
+                }
+            },
+            model);
         try {
             device.synchronize();
         } catch (...) {}
@@ -672,49 +462,70 @@ public:
         running.end(); // a stopping Engine no longer shares the machine with a calibration (RX-1292)
         (void)runtime::begin_stop(stop_requested, [this] {
             std::visit(
-                [](auto& state) {
-                    using CoreState = std::remove_cvref_t<decltype(state)>;
-                    if constexpr (!std::is_same_v<CoreState, std::monostate>) { state->stop(); }
+                []<class S>(S& started) {
+                    if constexpr (!std::is_same_v<S, std::monostate>) {
+                        if (started.generation) { started.generation->stop(); }
+                        if (started.scoring) { started.scoring->stop(); }
+                    }
                 },
-                core);
+                model);
         });
     }
 
+    // `f(started)` for the family that started.
+    template <class F>
+    decltype(auto) with_model(F&& f) const {
+        return visit_model(model, std::forward<F>(f));
+    }
+    template <class F>
+    decltype(auto) with_model(F&& f) {
+        return visit_model(model, std::forward<F>(f));
+    }
+
+    // `f(core)` for the core that runs, of either purpose.
+    template <class F>
+    decltype(auto) with_core(F&& f) const {
+        return with_model([&](const auto& started) -> decltype(auto) {
+            if (started.generation) { return f(std::as_const(*started.generation)); }
+            if (started.scoring) { return f(std::as_const(*started.scoring)); }
+            throw std::logic_error("Engine core is unavailable");
+        });
+    }
+
+    // Calls `f` with the model family's frontend.
+    template <class F>
+    decltype(auto) with_frontend(F&& f) const {
+        return with_model([&](const auto& started) -> decltype(auto) { return f(std::as_const(started.instance->frontend)); });
+    }
+
+    [[nodiscard]] std::uint32_t capacity() const {
+        return with_model([&]<class S>(const S& started) { return S::Family::capacity(*started.instance, options); });
+    }
+
     [[nodiscard]] bool persists_prefix_cache() const noexcept {
-        return (std::holds_alternative<std::unique_ptr<GenerationCore>>(core) ||
-                std::holds_alternative<std::unique_ptr<Qwen4Core>>(core) ||
-                std::holds_alternative<std::unique_ptr<Mistral5Core>>(core) ||
-                std::holds_alternative<std::unique_ptr<Inkling2Core>>(core)) &&
-               options.context_cache.enabled &&
-               !options.context_cache.hybrid.persistent_file.empty();
+        return options.purpose == EnginePurpose::Generation && !std::holds_alternative<std::monostate>(model) &&
+               options.context_cache.enabled && !options.context_cache.hybrid.persistent_file.empty();
     }
 
     void report_prefix_cache_save() const noexcept {
         try {
-            if (mistral) {
-                report_prefix_cache_save(mistral->program->prefix_shutdown_save());
-            } else if (inkling) {
-                report_prefix_cache_save(inkling->program->prefix_shutdown_save());
-            } else if (qwen4) {
-                report_prefix_cache_save(qwen4->program->prefix_shutdown_save());
-            } else {
-                report_prefix_cache_save(active->program->hybrid_shutdown_save());
-            }
+            report_prefix_cache_save(
+                with_model([]<class S>(const S& started) -> std::optional<runtime::prefix_cache::PersistResult> {
+                    return S::Family::shutdown_save(*started.instance);
+                }));
         } catch (const std::exception& error) {
             runtime::publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
                                         "prefix cache not saved: %s", error.what());
         } catch (...) {}
     }
 
-    // Either model's shutdown-save result (the same fields).
-    template <class Result>
-    void report_prefix_cache_save(const std::optional<Result>& result) const {
+    void report_prefix_cache_save(const std::optional<runtime::prefix_cache::PersistResult>& result) const {
         if (!result) {
             runtime::publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Warning,
                                         "prefix cache not saved: the Engine did not stop cleanly");
             return;
         }
-        const Result& saved = *result;
+        const runtime::prefix_cache::PersistResult& saved = *result;
         if (saved.ok) {
             runtime::publish_diagnostic(options.diagnostic_observer, DiagnosticLevel::Info,
                                         "prefix cache saved: %llu blocks, %llu snapshots, "
@@ -733,37 +544,16 @@ public:
         }
     }
 
-    // Calls `f` with the model family's frontend (Qwen3.5's for Qwen3.5 and Qwen3.8-Flash-Next, Inkling 2's).
-    template <class F>
-    decltype(auto) with_frontend(F&& f) const {
-        if (mistral != nullptr) { return std::forward<F>(f)(mistral->frontend); }
-        if (muse != nullptr) { return std::forward<F>(f)(muse->frontend); }
-        if (inkling != nullptr) { return std::forward<F>(f)(inkling->frontend); }
-        return std::forward<F>(f)(qwen4 != nullptr ? qwen4->frontend : active->frontend);
-    }
-
-    [[nodiscard]] std::uint32_t capacity() const {
-        if (mistral != nullptr) { return options.max_context; }
-        if (muse != nullptr) { return muse->capacity; }
-        if (inkling != nullptr) { return inkling->capacity; }
-        return qwen4 != nullptr ? qwen4->capacity : active->capacity;
-    }
-
     CallerDevice restore_caller; // first: destroyed after everything else (~Impl)
-    models::Architecture architecture = models::Architecture::Qwen3_5; // set by normalize
     EngineOptions options;
     DeviceContext device;
     // Before the instances and the core, so it is released after their last kernel.
     LosslessNoiseClaim noise_claim;
-    std::unique_ptr<runtime::ModelInstance> active;
-    std::unique_ptr<runtime::Qwen4Instance> qwen4;
-    std::unique_ptr<runtime::Inkling2Instance> inkling;
-    std::unique_ptr<runtime::Mistral5Instance> mistral;
-    std::unique_ptr<runtime::MuseGlimmerInstance> muse;
     LoadSummary load;
     ModelMetadata model_metadata;
     ModelSamplingDefaults sampling_defaults;
-    Core core;
+    std::int32_t top_k_limit = runtime::kTopKLimit;
+    runtime::ModelFamilies::Started<StartedFamily> model;
     std::atomic<bool> stop_requested{false};
     // Counted once the start has completed (Engine's constructors), until stop(): a CPU-rate calibration of another
     // Engine in this process that overlaps it does not publish its readings as a quiet reference.
@@ -771,6 +561,24 @@ public:
     // device_memory(): its own source, opened at the first reading.
     std::mutex vram_mutex;
     std::unique_ptr<VramBudgetSource> vram_source;
+
+private:
+    // Every family's `f` returns one type; an Engine with no model (a start that threw) has none to ask.
+    template <class Model, class F>
+    static decltype(auto) visit_model(Model& model, F&& f) {
+        using First = std::variant_alternative_t<1, std::remove_const_t<Model>>;
+        using Asked = std::conditional_t<std::is_const_v<Model>, const First, First>;
+        using Result = std::invoke_result_t<F&, Asked&>;
+        return std::visit(
+            [&]<class S>(S& started) -> Result {
+                if constexpr (std::is_same_v<std::remove_const_t<S>, std::monostate>) {
+                    throw std::logic_error("Engine core is unavailable");
+                } else {
+                    return f(started);
+                }
+            },
+            model);
+    }
 };
 
 class EngineHost::Impl {
@@ -899,25 +707,15 @@ EnginePlan Engine::plan(EngineOptions engine_options) {
     // Destroyed last, after the plan's device context: the caller's device is its own again, whether the plan
     // succeeds or throws.
     const CallerDevice caller;
-    models::Architecture architecture = models::Architecture::Qwen3_5;
-    EngineOptions options             = normalize_options(std::move(engine_options), architecture);
+    runtime::ChosenFamily chosen = runtime::choose_family(std::move(engine_options));
+    EngineOptions& options       = chosen.options;
     // A start beside a held lossless noise setting of another kind is refused: so is its plan (RX-1098).
     LosslessNoiseClaim::check(options);
     // The start's CUDA context and stack reserve come first there too, so the free memory the plan
     // reads is the free memory a start would read.
     DeviceContext device = initialize_device(options);
     EnginePlan plan;
-    if (architecture == models::Architecture::MuseGlimmer) {
-        (void)runtime::construct_muse_glimmer(options, device, &plan);
-    } else if (architecture == models::Architecture::Mistral5) {
-        (void)runtime::construct_mistral5(options, device, &plan);
-    } else if (architecture == models::Architecture::Inkling2Loop) {
-        (void)runtime::construct_inkling2(options, device, &plan);
-    } else if (architecture == models::Architecture::Qwen4) {
-        (void)runtime::construct_qwen4(options, device, &plan);
-    } else {
-        (void)runtime::construct_model(options, device, &plan);
-    }
+    std::visit([&]<class F>(std::type_identity<F>) { (void)F::construct(options, device, {.plan = &plan}); }, chosen.family);
     return plan;
 }
 
@@ -1025,10 +823,7 @@ ScoreResult Engine::score_tokens(std::vector<TokenId> tokens, std::uint32_t firs
     }
     // The owning Program finds the last user message's end in its own encoding; Inkling 2 has no such readout.
     if (options.hidden_states_at_last_user_end &&
-        !std::holds_alternative<std::unique_ptr<Impl::Mistral5ScoringCore>>(impl_->core) &&
-        !std::holds_alternative<std::unique_ptr<Impl::Qwen4ScoringCore>>(impl_->core) &&
-        !std::holds_alternative<std::unique_ptr<Impl::ScoringCore>>(impl_->core) &&
-        !std::holds_alternative<std::unique_ptr<Impl::MuseGlimmerScoringCore>>(impl_->core)) {
+        !impl_->with_model([]<class S>(const S&) { return S::Family::kLastUserStates; })) {
         throw std::invalid_argument("score_tokens hidden states at the last user message's end are offered on the "
                                     "Qwen chat-template models, Mistral 5 Nano and Muse Glimmer 1.5 only");
     }
@@ -1041,10 +836,8 @@ ScoreResult Engine::score_tokens(std::vector<TokenId> tokens, std::uint32_t firs
             throw std::invalid_argument("score_tokens argmax_only excludes top_k, candidates, logits_positions and "
                                         "prompt_hidden_states");
         }
-        // Inkling 2 and Nano select winners directly. Qwen's
-        // scoring computes the first rank and discards its scores.
-        if (!std::holds_alternative<std::unique_ptr<Impl::Inkling2ScoringCore>>(impl_->core) &&
-            !std::holds_alternative<std::unique_ptr<Impl::Mistral5ScoringCore>>(impl_->core)) {
+        // A family whose scoring does not select winners directly computes the first rank, whose scores are discarded.
+        if (!impl_->with_model([]<class S>(const S&) { return S::Family::kSelectsWinners; })) {
             options.argmax_only = false;
             options.top_k       = 1;
             argmax_by_top_k     = true;
@@ -1054,17 +847,11 @@ ScoreResult Engine::score_tokens(std::vector<TokenId> tokens, std::uint32_t firs
     const std::size_t top_values       = positions * options.top_k;
     const std::size_t candidate_values = options.candidates.size();
     PreparedPrompt prompt              = prepare_tokens(std::move(tokens), false);
-    ScoreResult result                 = std::visit(
-        [&](auto& core) -> ScoreResult {
-            using CoreState = std::remove_cvref_t<decltype(core)>;
-            if constexpr (Impl::kScoring<CoreState>) {
-                return core->score(Impl::take_prompt<CoreState>(prompt.impl_->value), first_target,
-                                   std::move(options));
-            } else {
-                throw std::logic_error("Engine scoring core is unavailable");
-            }
-        },
-        impl_->core);
+    ScoreResult result                 = impl_->with_model([&]<class S>(S& started) -> ScoreResult {
+        if (!started.scoring) { throw std::logic_error("Engine scoring core is unavailable"); }
+        return started.scoring->score(Impl::take_prompt<typename S::Scoring>(prompt.impl_->value), first_target,
+                                      std::move(options));
+    });
     if (result.logprobs.size() != (argmax_only && !argmax_by_top_k ? 0 : positions) ||
         result.top_ids.size() != (argmax_only ? positions : top_values) || result.top_logprobs.size() != top_values ||
         result.candidate_logprobs.size() != candidate_values ||
@@ -1111,8 +898,7 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
     }
 
     runtime::ResolvedRequestOptions resolved_options = resolve_request_options(
-        impl_->sampling_defaults, prompt.impl_->sampling_mode, std::move(options),
-        impl_->architecture == models::Architecture::MuseGlimmer);
+        impl_->sampling_defaults, prompt.impl_->sampling_mode, std::move(options), impl_->top_k_limit);
     if (prompt.impl_->templated) {
         resolved_options.execution.templated_thinking = prompt.impl_->summary.starts_in_reasoning;
     }
@@ -1179,35 +965,20 @@ GenerationHandle Engine::submit(PreparedPrompt prompt, RequestOptions options,
             impl_, std::move(immediate), resolved_sampling));
     }
 
-    return std::visit(
-        [&](auto& core) -> GenerationHandle {
-            using CoreState = std::remove_cvref_t<decltype(core)>;
-            if constexpr (std::is_same_v<CoreState, std::monostate>) {
-                throw std::logic_error("Engine core is unavailable");
-            } else if constexpr (Impl::kScoring<CoreState>) {
-                throw std::logic_error("Engine generation core is unavailable");
-            } else {
-                auto submission =
-                    core->submit(Impl::take_prompt<CoreState>(prompt.impl_->value), prompt_summary, prepare_seconds,
-                                 std::move(resolved_options), consumer_mode, std::move(observation),
-                                 pending_deadline);
-                return GenerationHandle(std::make_unique<GenerationHandle::Impl>(
-                    impl_, std::move(submission), resolved_sampling));
-            }
-        },
-        impl_->core);
+    return impl_->with_model([&]<class S>(S& started) -> GenerationHandle {
+        if (!started.generation) { throw std::logic_error("Engine generation core is unavailable"); }
+        auto submission = started.generation->submit(
+            Impl::take_prompt<typename S::Generation>(prompt.impl_->value), prompt_summary, prepare_seconds,
+            std::move(resolved_options), consumer_mode, std::move(observation), pending_deadline);
+        return GenerationHandle(std::make_unique<GenerationHandle::Impl>(impl_, std::move(submission), resolved_sampling));
+    });
 }
 
 void Engine::prefill_next_turn(PromptInput conversation) noexcept {
     if (impl_ == nullptr) { return; }
-    std::visit(
-        [&](auto& core) {
-            using CoreState = std::remove_cvref_t<decltype(core)>;
-            if constexpr (!std::is_same_v<CoreState, std::monostate> && !Impl::kScoring<CoreState>) {
-                if (core != nullptr) { core->prefill_next_turn(std::move(conversation)); }
-            }
-        },
-        impl_->core);
+    impl_->with_model([&](auto& started) {
+        if (started.generation) { started.generation->prefill_next_turn(std::move(conversation)); }
+    });
 }
 
 GenerationResult Engine::generate(PreparedPrompt prompt, RequestOptions options, OutputSink* sink,
@@ -1235,16 +1006,7 @@ ModelMetadata Engine::model_metadata() const {
 
 MemorySummary Engine::memory_summary() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return std::visit(
-        [](const auto& core) -> MemorySummary {
-            using CoreState = std::remove_cvref_t<decltype(core)>;
-            if constexpr (std::is_same_v<CoreState, std::monostate>) {
-                throw std::logic_error("Engine core is unavailable");
-            } else {
-                return core->memory_summary();
-            }
-        },
-        impl_->core);
+    return impl_->with_core([](const auto& core) { return core.memory_summary(); });
 }
 
 DeviceMemoryReading Engine::device_memory() const {
@@ -1284,85 +1046,42 @@ VisionImageBudget Engine::vision_image_budget() const {
 
 RuntimeStats Engine::runtime_stats() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return std::visit(
-        [](const auto& core) -> RuntimeStats {
-            using CoreState = std::remove_cvref_t<decltype(core)>;
-            if constexpr (std::is_same_v<CoreState, std::monostate>) {
-                throw std::logic_error("Engine core is unavailable");
-            } else {
-                return core->runtime_stats();
-            }
-        },
-        impl_->core);
+    return impl_->with_core([](const auto& core) { return core.runtime_stats(); });
 }
 
 RequestMonitor Engine::request_monitor() const {
     if (impl_ == nullptr) { throw std::logic_error("Engine is moved from"); }
-    return std::visit(
-        [](const auto& core) -> RequestMonitor {
-            using CoreState = std::remove_cvref_t<decltype(core)>;
-            if constexpr (std::is_same_v<CoreState, std::monostate>) {
-                throw std::logic_error("Engine core is unavailable");
-            } else if constexpr (requires { core->request_monitor(); }) {
-                return core->request_monitor();
-            } else {
-                return {}; // a scoring Engine holds no generation requests
-            }
-        },
-        impl_->core);
+    return impl_->with_model([](const auto& started) {
+        // A scoring Engine holds no generation requests.
+        return started.generation ? started.generation->request_monitor() : RequestMonitor{};
+    });
 }
 
 bool Engine::is_available() const {
     if (impl_ == nullptr) { return false; }
-    return std::visit(
-        [](const auto& core) {
-            using CoreState = std::remove_cvref_t<decltype(core)>;
-            if constexpr (std::is_same_v<CoreState, std::monostate>) {
-                return false;
-            } else {
-                return core != nullptr && core->is_available();
-            }
-        },
-        impl_->core);
+    return impl_->with_core([](const auto& core) { return core.is_available(); });
 }
 
 bool Engine::has_failed() const {
     if (impl_ == nullptr) { return false; }
-    return std::visit(
-        [](const auto& core) {
-            using CoreState = std::remove_cvref_t<decltype(core)>;
-            if constexpr (std::is_same_v<CoreState, std::monostate>) {
-                return false;
-            } else if constexpr (requires { core->has_failed(); }) {
-                return core != nullptr && core->has_failed();
-            } else {
-                return false; // a causal scoring core fails its call instead
-            }
-        },
-        impl_->core);
+    return impl_->with_model([](const auto& started) {
+        return started.generation && started.generation->has_failed(); // a causal scoring core fails its call instead
+    });
 }
 
 void Engine::reset_memory_peaks() noexcept {
     if (impl_ == nullptr) { return; }
-    std::visit(
-        [](auto& core) {
-            using CoreState = std::remove_cvref_t<decltype(core)>;
-            if constexpr (!std::is_same_v<CoreState, std::monostate>) {
-                core->reset_memory_peaks();
-            }
-        },
-        impl_->core);
+    impl_->with_model([](auto& started) {
+        if (started.generation) { started.generation->reset_memory_peaks(); }
+        if (started.scoring) { started.scoring->reset_memory_peaks(); }
+    });
 }
 
 void Engine::reset_execution_maxima() noexcept {
     if (impl_ == nullptr) { return; }
-    std::visit(
-        [](auto& core) {
-            if constexpr (requires { core->reset_execution_maxima(); }) {
-                core->reset_execution_maxima();
-            }
-        },
-        impl_->core);
+    impl_->with_model([](auto& started) {
+        if (started.generation) { started.generation->reset_execution_maxima(); }
+    });
 }
 
 // The trace's phase marks are process-wide (route_trace.h): a benchmark runs one Engine at a time.

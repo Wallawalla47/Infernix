@@ -26,7 +26,8 @@ enum class Scope : std::uint8_t {
     All      = 3, // both Qwen families (the shared expert offload stack and what only they run)
     Inkling2 = 4, // Inkling2LoopForCausalLM
     Mistral5 = 8,
-    Every    = 15, // every family (core code each Program runs, such as the decode graphs' builder)
+    MuseGlimmer = 16,
+    Every    = 31, // every family (core code each Program runs, such as the decode graphs' builder)
 };
 
 // The raw value, or nullopt when unset or empty.
