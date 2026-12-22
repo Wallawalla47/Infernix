@@ -261,7 +261,8 @@ are never stored: `A16ColumnInvariant` (one A16 schedule at every width, the exa
 `AllowA4Residual` (A16, or NVFP4 activations as a sum of residual NVFP4 terms, which a projection
 permitted A4 may take under the `batched-a4-residual-decode` fast path) and `AllowA8Residual` (A16,
 or FP8 activations as two E4M3 terms, which an FP8 input projection or gate/up permitted A8 may
-take under `batched-a8-residual-decode`; output and down projections stay A16). Under
+take under `batched-a8-residual-decode`; output and down projections stay A16). Under `AllowA4Residual` an
+NVFP4 head and Muse Glimmer 1.5's weight-only projections, whose Use is A16Only, take terms under a power-of-two scale. Under
 `batched-a8-subset-decode` a chosen subset of the projections permitted A8 keeps one-term `AllowA8`
 in wide rounds.
 

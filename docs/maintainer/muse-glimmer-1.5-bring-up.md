@@ -59,10 +59,18 @@ last row is padded (`program/prompt_group.h`): seven tails of 8 tokens beside on
 of its own. Neither choice changes a bit. After the last layer's keys and values only the rows the output head
 reads go on; a call that gives no token ends there.
 
-**Prompt projections.** They run on tensor-map (TMA) tiles of 128 or 256 tokens from 129 columns on. From 256 columns the MLP is two
-launches: the gate and up projection's tile applies the SwiGLU, with the model's own BF16 roundings, and writes the product as the down
-projection's 4-bit activations (`ops::rounded_mlp_fused_nvfp4`). With an adapter its three steps stay apart. A tile size is chosen for
-how full the last round of blocks over the SMs is.
+**Projections.** The two attention projections take their activations as two 4-bit terms, the second holding what the first left, on the
+4-bit tensor cores (fast path `attention-a4-residual`, `ops/linear/nvfp4/nvfp4_column_terms.h`), and the output head as three
+(`head-a4-residual-3`, `ops::rg16_head_terms`). One read of the matrix then serves up to 128 columns, where 16-bit activations need
+more time for the arithmetic than for the read from about 24 columns on. A column's scale is a power of two: the input projection's and
+the head's its own, the output projection's one of its layer's, from a bound of the values it can hold (`projection_bound`; an adapter
+lowers it only where its own bound asks for that).
+
+The kernel before a projection writes its input's codes, which saves a launch: the residual norm those of the attention's and of a narrow
+MLP's input, the attention's last kernel those of the output projection. The MLP is two launches at every width: the gate and up
+projection's tile applies the SwiGLU, with the model's own BF16 roundings, and writes the product as the down projection's 4-bit
+activations (`ops::rounded_mlp_fused_nvfp4`). With an adapter its three steps stay apart. Calls of more than 128 columns run on tensor-map
+(TMA) tiles of 128 or 256 tokens. A tile size is chosen for how full the last round of blocks over the SMs is.
 
 **Attention.** A row's keys are folded in segments, always in the same order, so a thread block can do all of a row's segments or a
 few of them with the same result. A call of up to 16 tokens cuts every block over the SMs. A wider one does so with the blocks that do
@@ -83,8 +91,8 @@ Only the lanes that can verify drafts are in the drafter's batch. A lane whose c
 nearly as much as its drafts would stays out of it. A request of one token, such as a decision, fills no drafter rows at all, except for a
 snapshot. While the host reads a round's draw, the GPU already projects its columns for the drafter (`DFlash2Drafter::project`); the keys
 and values enter the drafter's rings once the Engine has decided what each lane accepts, so no rejected column ever reaches a ring or a
-snapshot. From 17 columns on the drafter's MLP takes two 4-bit terms, as the prompts' projections do. Up to 16 columns 16 bits run at the
-memory's speed too.
+snapshot. From 16 or 17 columns on the drafter's MLP and attention projections take two 4-bit terms, as the target's do. In narrower
+calls 16 bits run at the memory's speed too.
 
 The drafter's own keys and values of a prompt are computed behind the first token's draw, so the drafter does not delay it. Only a
 call that takes a prefix snapshot fills them first, as the snapshot holds them. Above 256 columns their projection from the target's
@@ -100,19 +108,18 @@ the session's earlier requests, where those match more of the last tokens than t
 (`ops::apply_token_penalties`): a column's counts are the lane's, which the commit keeps, and the drafts before it in its row, so a
 penalised request verifies drafts like any other and gets the tokens it would get one at a time. The drafter's candidates do not see the
 penalties: with them fewer drafts were accepted. A row whose winner is all that is read takes it from the head's own kernel, which
-soft-caps, compares and writes no logits (`ops::rg16_head`). Rows with a top-k of at most 64 go through `ops::sample_top_k`, which finds the candidates in one
+soft-caps, compares and writes no logits. Rows with a top-k of at most 64 go through `ops::sample_top_k`, which finds the candidates in one
 pass over the logits; other rows take the support mask and the general draw. Each row of a call takes its own route, and all give the same
 tokens. A step-constrained row (`/v1/decide` with steps) has its
 logits constrained and its record written on the GPU as well. It verifies no drafts, because it reports every draw.
 
-**Tokens do not depend on scheduling.** A decode or verification call computes each column with the same bits at any width and
-batch (`A16ColumnInvariant`), so drafting, other lanes and preemption do not change a request's tokens. Prompt calls compute the
-two attention projections from 4-bit activations in two terms (`AllowA4Residual`, `ops/linear/nvfp4/nvfp4_column_terms.cuh`,
-the fast path `prompt-a4-residual`). A column's scale and terms come from that column alone, so its bits do not depend on how a
-prompt was cut or grouped either. The prefix cache is the exception: an earlier answer it holds was computed by decoding, and
-the same tokens in a prompt are not. `--reproducible` runs prompts with the decode route's 16-bit activations.
-When a paused request is recomputed, the positions after its prompt use the decode kernels again, so it continues as it would
-have without the pause.
+**Tokens do not depend on scheduling.** Every call computes a column with the same bits at any width and batch, in prompts and
+decoding alike: the terms' tiles add up a column in one order, and its scale comes from that column or its layer. So drafting, other lanes,
+preemption and how a prompt was cut or grouped do not change a request's tokens, nor does what the prefix cache holds with
+`--kv-dtype bf16`. With INT8 KV a prompt's attention adds in integers and decoding's does not, so a cached answer's tokens can differ
+from the same tokens in a prompt. `--reproducible` computes the attention projections and the head with 16-bit activations and leaves the
+integer attention out. When a paused request is recomputed, the positions after its prompt use the decode kernels again, so it continues
+as it would have without the pause.
 
 **Prefix cache.** The shared paged cache (`runtime::paged_prefix`) with its Host and SSD tiers, and pressure relief when the
 machine runs short of RAM. A continued prompt restores the local rings' rows as well as the global pages. A snapshot before position 2,048
@@ -178,7 +185,7 @@ Windows 11, RTX 5090 (PCIe Gen5 x8), CUDA 13.4, `sm_120a`, 19 to 21 December 202
 | Route | Perplexity | Mean KL from `--lossless` (nats) | Same top token |
 |---|---:|---:|---:|
 | `--lossless` | 7.5076 | | |
-| default: prompts' attention projections from 4-bit activations in two terms | 7.6104 | 0.0174 | 0.935 |
+| the default until 22 December: prompts' attention projections from two 4-bit terms | 7.6104 | 0.0174 | 0.935 |
 | `--reproducible`: 16-bit activations | 7.6460 | 0.0176 | 0.940 |
 
 **Between the paths.** INT8 KV unless the row says otherwise; each fast path alone on top of the 16-bit prompts of `--reproducible`, then
@@ -188,16 +195,32 @@ arithmetic, 4-bit MLP inputs included, over 8,184 tokens:
 | Prompt path | Perplexity, 4,096 | 32,768 | KL from 16-bit, 4,096 | 32,768 | KL from exact arithmetic |
 |---|---:|---:|---:|---:|---:|
 | 16-bit | 4.8260 | 4.2996 | | | 0.0366 |
-| `prompt-a4-residual` | 4.8288 | 4.2958 | 0.0313 | 0.0263 | 0.0385 |
+| two 4-bit terms in the attention projections | 4.8288 | 4.2958 | 0.0313 | 0.0263 | 0.0385 |
 | `prompt-int8-scores` | 4.8252 | 4.3014 | 0.0308 | 0.0258 | 0.0377 |
 | `prompt-pv8` | 4.8276 | 4.2983 | 0.0306 | 0.0256 | 0.0382 |
-| all three (default) | 4.8273 | 4.2997 | 0.0312 | 0.0261 | 0.0381 |
+| all three | 4.8273 | 4.2997 | 0.0312 | 0.0261 | 0.0381 |
 | 16-bit, `--kv-dtype bf16` | 4.8226 | 4.3004 | 0.0305 | 0.0256 | 0.0380 |
 
 No row's perplexity is more than 0.09 % from the 16-bit one's. Every change moves the output by the same KL, a finer KV format
 included, so the figure is not a path's own error: the MLP's 4-bit inputs turn any small difference into other codes. By domain the
-default route's perplexity differs from the 16-bit one's by +0.18 % (English reference), +0.06 % (long-form English), −0.24 %
+perplexity of these three together differs from the 16-bit one's by +0.18 % (English reference), +0.06 % (long-form English), −0.24 %
 (Chinese) and +0.21 % (code).
+
+**Generated tokens** (22 December), eight lanes, INT8 KV, against exact arithmetic over eight windows of 2,048 tokens. The rule written before the run: mean KL
+within 10 % of 16 bits' and the same best token within 0.5 points as often.
+
+| Route | Mean KL | Same top token |
+|---|---:|---:|
+| `--reproducible`: 16-bit activations and exact head sums in every call | 0.0355 | 93.5 % |
+| the same with the projections from two 4-bit terms | 0.0363 | 93.3 % |
+| the same with the head from three 4-bit terms | 0.0355 | 93.5 % |
+| the default until 22 December: terms in the prompts' projections only | 0.0365 | 93.0 % |
+| the default: terms in both, in every call | 0.0355 | 93.2 % |
+
+One standard error is 0.001 of KL and 0.28 points of agreement, so these runs do not separate the routes.
+
+Perplexity over the 63 windows of 4,096 tokens: 4.8260 with `--reproducible`, 4.8308 by default (+0.10 %): Chinese 0.00 %, long-form English
++0.09 %, English reference +0.09 %, code +0.23 %. Mean KL between the two 0.0311, the same top token 0.935, as between any two paths above.
 
 **The other KV formats**, perplexity against `bf16`:
 
@@ -209,7 +232,7 @@ default route's perplexity differs from the 16-bit one's by +0.18 % (English ref
 | `nvfp4` | 4.8393 | +0.30 % | 4.3067 | +0.14 % |
 | `k4v2` | 4.8545 | +0.61 % | 4.3258 | +0.58 % |
 
-**Against the BF16 model** the release was quantized from, on 224 positions of 12 held-out prompts: mean KL 0.0876 on the default route
+**Against the BF16 model** the release was quantized from, on 224 positions of 12 held-out prompts: mean KL 0.0876 on the default route of 19 December
 and 0.0637 with 16-bit activations, median 0.0105 and 0.0112. A few positions set the means, so 224 positions do not separate the two.
 
 **The vision tower.** The CPU reference the tests use is within 0.003 (relative L2) of the release's own code for the embedded patches and
@@ -223,15 +246,16 @@ One request. The prompts of a row end at the same tokens.
 
 | Prompt | First token, `bf16` | `int8` (default) | Decode, no drafter, `bf16` | `int8` | Decode, DFlash2, `bf16` | `int8` |
 |---|---:|---:|---:|---:|---:|---:|
-| 256 | 20.5 ms | 20.5 ms | 96.5 tok/s | 96.3 tok/s | | 411 tok/s |
-| 1,024 | 66.5 ms | 66.4 ms | 96.3 tok/s | 96.0 tok/s | | 416 tok/s |
+| 256 | 20.5 ms | 20.5 ms | 96.5 tok/s | 99.0 tok/s | | 495 tok/s |
+| 1,024 | 66.5 ms | 66.4 ms | 96.3 tok/s | 96.0 tok/s | | 459 tok/s |
 | 2,048 | 121.6 ms | 121.6 ms | 95.8 tok/s | 95.7 tok/s | | |
-| 4,096 | 260 ms | 261 ms | 95.5 tok/s | 95.4 tok/s | | 375 tok/s |
+| 4,096 | 260 ms | 261 ms | 95.5 tok/s | 98.0 tok/s | | 421 tok/s |
 | 32,768 | 2,800 ms | 2,642 ms | 91.9 tok/s | 91.3 tok/s | | |
 | 131,072 (one run) | 18,218 ms | 15,387 ms | 80.9 tok/s | 80.5 tok/s | | |
 
-Only the last column was measured after the changes of 20 and 21 December, which make the first tokens 1 to 2 % sooner and leave decoding without
-the drafter as it was (−0.1 to −0.2 %). The drafted rates are means over 24 texts and depend strongly on the text.
+The last column and `int8` without the drafter after 256 and 4,096 tokens were measured on 22 December, the rest on 19 December. Since then the
+first tokens come 1 to 2 % sooner, those of prompts of 64 to 200 tokens 9 to 15 %, and decoding without the drafter is about 2 % faster. The drafted
+rates are means over 24 texts and depend strongly on the text.
 The first token comes as soon with the drafter loaded as without it. Without the drafter decoding is near the limit the memory sets:
 reading the weights once a token allows about 120 tok/s.
 
@@ -254,8 +278,8 @@ A new turn after a cached conversation, the prompt call alone:
 | 64 | 15.7 ms | 17.9 ms | 26.6 ms |
 | 400 | 46.7 ms | 57.7 ms | 104.8 ms |
 
-Several requests with the drafter, 1,024-token prompts and 256 new tokens each, the sum over the requests: 633 tok/s for two, 902 for four
-and 1,199 for eight. Eight sampled requests gave 894 tok/s.
+Several requests with the drafter, 1,024-token prompts and 256 new tokens each, the sum over the requests: 667 tok/s for two, 1,159 for four
+and 1,622 for eight. Eight sampled requests gave 1,079 tok/s.
 
 Through `infernix-serve` with eight lanes:
 
@@ -296,6 +320,17 @@ What the larger changes gave, each against the same build without it or the buil
 | A snapshot at the end of the system turn, first token under a repeated one of about 2,400 tokens | 178 ms | 38 ms |
 | Scoring that goes on from the last window, 64 tokens after 1,024, 4,096 or 32,768 shared ones | 119, 329, 2,660 ms | 54, 54, 56 ms |
 | Vision tower on tensor cores, a 4,096-token image | 24 s | 0.79 s |
+| The attention's terms, the head's and the narrow MLP's two launches in every call, drafted decoding after 256 tokens, 24 texts | 420 tok/s | 495 tok/s |
+| The same after 1,024 tokens | 418 tok/s | 459 tok/s |
+| The same after 4,096 tokens | 374 tok/s | 421 tok/s |
+| The same, two requests, 12 texts | 560 tok/s | 667 tok/s |
+| The same, four requests, 8 texts | 820 tok/s | 1,159 tok/s |
+| The same, eight requests | 1,198 tok/s | 1,622 tok/s |
+| The same, eight sampled requests | 894 tok/s | 1,079 tok/s |
+| The same without the drafter, one request, after 256 and 4,096 tokens | 97.1, 96.0 tok/s | 99.0, 98.0 tok/s |
+| The same, first token after 64, 128 or 200 tokens (after 1,024 0.9 % sooner, after 32,768 0.1 % later) | 13.7, 18.2, 23.4 ms | 12.5, 15.4, 19.9 ms |
+| The same, a later scoring window of 64 tokens after 1,024 or 4,096 shared ones | 54.2, 53.7 ms | 47.9, 47.8 ms |
+| The vision tower's first MLP matrix from three 4-bit terms, a 4,096-token image | 790 ms | 752 ms |
 | Scoring in whole prompt calls | 712 tok/s | 9,390 tok/s |
 
 Small costs: the first request under a new short system message pays for the cut that keeps its snapshot, 49 ms to the first token instead of
@@ -308,8 +343,6 @@ Tried and left out:
 
 - Trees of whole paths, each a row of the call, for a single request (the first form of the trees): no gain, 358.8 tok/s against 359.6.
 - Penalties on the drafter's candidates: 3.4 % slower greedy and 0.7 % sampled, as fewer drafts were accepted. On a tree's own path: 1.6 % slower.
-- Generated tokens' attention projections from two 4-bit terms, as a prompt's: a round of eight requests took 11 % less time and one of four 4 % less,
-  but one of a single request 4 % more. They change the answers, and a limit by columns would make a token depend on the others in its call.
 - A round's call judged by the average rate of the last rounds instead of its own: one request 2.3 % and eight 1.7 % faster, but two 3.0 % and four
   2.3 % slower. With one record of the drafter's laws for all requests instead of one each: 1.9 and 1.7 % faster, two still 2.3 % slower.
 - An attention block for two requests that share their cached pages: reading the same pages is no faster than reading different ones (0.1 %).
@@ -326,8 +359,8 @@ Tried and left out:
 - The drafter's two candidate tables in host memory (197 MiB of VRAM saved): 282.5 tok/s against 292.6.
 - A round's price by the sum of its lanes' contexts instead of the longest one: a round of eight takes 34.4 ms after 2,048 tokens and 34.7 after
   32,768, so there is little to price.
-- Judged from traces, not built: queueing a prompt call behind the one before it (0.15 % of a prompt), one fused MLP kernel for a round's
-  columns (at most 0.9 %), and packing the next attention input in the residual kernel (at most 0.8 % of a prompt).
+- A tile of 128 columns and 256 rows for the MLP's gate and up projection in rounds of 65 to 128 columns: 125 µs a layer against 94.
+- Judged from traces, not built: queueing a prompt call behind the one before it (0.15 % of a prompt).
 
 ### 5.3 Memory
 
@@ -345,6 +378,9 @@ The requests share that room. Without drafter and vision one request has the who
 
 - Greedy and sampled requests give the same tokens plain and drafted, alone and with others, paused and recomputed, and
   continued from the prefix cache; so do constrained requests' logits, with BF16 and with INT8 rows.
+- On the default route: the same logits, bit for bit, at every width of a call, and three requests drafted side by side as each alone without a
+  drafter. Tokens a request generated give the same logits after them where they come back in a prompt, unless `prompt-int8-scores` and
+  `prompt-pv8` run.
 - `--lossless`: the same bits in calls of 1 to 2,300 tokens, beside other requests, from the prefix cache and after a pause. Its
   kernels are checked against exact arithmetic (73 cases).
 - Draft trees, with side paths winning rounds: the same tokens as plain decoding, greedy and sampled.

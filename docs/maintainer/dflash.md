@@ -521,7 +521,13 @@ a round from 3.49 to 3.33 there, likely because a rank is shared only up to the 
 `--lm-head-draft`, two runs each), the coupled whole-vocabulary drafts decoded at 341.3 tok/s against the greedy
 drafts' 324.3 (+5.3 %; the two arms' top-20 and greedy phases, identical in what they draft, differed by 0.1-0.3 %).
 
-The recommended companion's MLP is NVFP4 (recipe `inkling2_mini_dflash2_nvfp4_mlp`, 16-bit activations; the all-Q8
+The DFlash2 drafters with an NVFP4 MLP that propose for several rows at once (Inkling 2's, the 27B's NVFP4 form, Muse Glimmer 1.5's) take two
+4-bit activation terms in blocks where that is faster (`Geometry::terms_from`, `ops::linear_swiglu_terms`; since 2026-12-22): the gate/up from
+8 or 16 columns, the down from 17 or 33, all rows together. Qwen4-35B-A3B's keeps 16 bits: it proposes for few rows at a time, and with terms
+it decoded no faster (-0.0 and -0.1 % at four and eight requests). Below, 16-bit activations keep up with the matrix's bytes. It changes what is
+drafted and never what is generated. The 27B's DSpine drafter's gate/up does the same from 8 columns.
+
+The recommended companion's MLP is NVFP4 (recipe `inkling2_mini_dflash2_nvfp4_mlp`, 16-bit activations in narrow blocks; the all-Q8
 `inkling2_mini_dflash2` is the other recipe): the gate/up runs as
 the NVFP4 linear ([13824, 2304]) then `silu_mul` over its two halves, and the down through
 `linear_dynamic_grouped_conv_add`'s NVFP4 route, the NVFP4 linear ([2304, 6912]) into the projected matrix then the Q8

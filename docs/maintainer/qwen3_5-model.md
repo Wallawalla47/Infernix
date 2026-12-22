@@ -272,6 +272,10 @@ activations: the official artifact's `/v1/decide` readouts then differed from Ca
 second forced NVFP4's 4-bit route at one column; linear_add's A4 tiles gave wrong sums below eight
 columns (its op test). A third, at eight columns, left the FP8 layer out and never engaged there.
 
+In batched decode and verification rounds of 9 columns and more the NVFP4 GDN input (`nvfp4_gdn_input_a4.cu`) and mixer output projections
+take the two-term A4 residual profile as the MLP does, and from 17 columns an NVFP4 head three column-scaled NVFP4 terms
+(`n248320_k5120.cu`). An NVFP4 attention input projection, which only the all-NVFP4 recipe has, stays at 16 bits.
+
 Where the NVFP4 MLP runs the two-term A4 residual profile (`AllowA4Residual`: verification and batched decode
 rounds of 5-96 columns, `batched-a4-residual-decode`), its input norm and both projections are one Op,
 `ops::dense_mlp_fused_rmsnorm_nvfp4` (since 2026-11-08, candidates SI-02+): the norm kernel encodes the gate/up

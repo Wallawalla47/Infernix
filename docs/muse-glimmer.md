@@ -146,12 +146,11 @@ infernix-serve $model --spec dflash2 --draft-tokens auto --vision --max-concurre
   and with the drafter. None has been published for this model yet.
 - **Sampling.** Without other settings a request uses the published temperature 1.0, top-p 0.95 and top-k 64.
 - **Reproducible output.** A request's output does not depend on the requests beside it, the prefill chunk or drafting.
-  By default prompts compute the attention projections with 4-bit activations in two terms, which is faster than the
-  16-bit activations that decoding uses (the `prompt-a4-residual`
-  [fast path](maintainer/model-quality.md#67-fast-path-registry)). So one thing can still change an output: whether the
-  prefix cache held an earlier answer that the prompt now contains, since its tokens were computed by decoding.
-  With INT8 KV the same holds for two more fast paths, `prompt-int8-scores` and `prompt-pv8`, which compute the
-  attention over the 8-bit history in integers. `--reproducible` leaves all of them out, and then the prefix cache
+  By default the attention projections take 4-bit activations in two terms and the output head in three
+  ([fast paths](maintainer/model-quality.md#67-fast-path-registry) `attention-a4-residual` and `head-a4-residual-3`), in prompts
+  and decoding alike. With INT8 KV, the default, one thing can still change an output: whether the prefix cache held an earlier
+  answer that the prompt now contains. Two more fast paths, `prompt-int8-scores` and `prompt-pv8`, compute a prompt's attention
+  over the 8-bit history in integers, and decoding does not. `--reproducible` leaves all four out, and then the prefix cache
   changes nothing either. `--lossless` computes every operation exactly and rounds it once
   ([definition](maintainer/lossless-route.md#2c-muse-glimmer-15-operations)): much slower, for text with `--kv-dtype bf16`,
   without a drafter. `--lora` works with it.
