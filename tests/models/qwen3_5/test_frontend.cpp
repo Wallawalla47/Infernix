@@ -3420,6 +3420,44 @@ int test_stray_reasoning_close_is_dropped(const Frontend& frontend) {
     return failures;
 }
 
+// FD-34: inside a tool call the close token is text the call quotes (an edit of a chat template), on the constrained route
+// and the free one, whatever the decode rounds; after the call it is stray framing again.
+int test_reasoning_close_inside_a_call(const Frontend& frontend) {
+    infernix::ChatMessage message;
+    message.role = infernix::ChatRole::User;
+    message.parts.push_back(infernix::MessagePart{.kind = infernix::MessagePartKind::Text, .text = "x", .media = {}});
+    infernix::PromptInput input;
+    input.messages.push_back(std::move(message));
+    input.options.enable_thinking = true;
+    input.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"lookup","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}})");
+    const auto prompt = frontend.prepare(std::move(input));
+    std::vector<infernix::TokenId> tokens = fixture_tokens("thought");
+    tokens.push_back(kFixtureThinkCloseToken);
+    const auto add = [&](std::string_view text) {
+        for (const infernix::TokenId token : fixture_tokens(text)) { tokens.push_back(token); }
+    };
+    add("\n\n");
+    tokens.push_back(kFixtureToolCallToken);
+    add("\n<function=lookup>\n<parameter=q>\nend ");
+    tokens.push_back(kFixtureThinkCloseToken);
+    add(" here\n</parameter>\n</function>\n</tool_call>");
+    int failures = 0;
+    for (const auto mode : {infernix::ToolConstraintMode::Basic, infernix::ToolConstraintMode::Automatic}) {
+        const auto make_session = [&] {
+            infernix::ToolChoice choice;
+            choice.constraints = mode;
+            return frontend.make_output_session(prompt, {}, {}, {}, {}, choice);
+        };
+        for (const std::size_t round : {0U, 1U, 3U}) {
+            const Published published = publish_rounds(make_session, tokens, round);
+            failures += check(published.calls == std::vector<std::string>{R"(lookup {"q":"end </think> here"})"},
+                              "a close token inside a call's value was dropped");
+        }
+    }
+    return failures;
+}
+
 // A reply in open thinking reports its end-of-turn exclusion (the close token and the model's default stop tokens)
 // until it commits the close; a reply that starts outside thinking, or allows the end there, reports none.
 int test_reasoning_ban(const Frontend& frontend) {
@@ -3677,6 +3715,26 @@ int test_reasoning_loop_guard(const Frontend& frontend) {
                               stats.loop_coverage >= 0.25F && stats.loop_thinking_tokens >= 512 &&
                               !stats.applied && stats.loop_run_on_chars == 0,
                           "Stop did not end a looping reasoning at a check");
+    }
+    {
+        // Rounds as the Engine licenses them end at the check, so the guard acts at one token whatever their width.
+        const auto fires = [&](std::size_t width) {
+            auto session = frontend.make_output_session(thinking_prompt(frontend), {}, {},
+                                                        infernix::ThinkingControlOptions{.loop = infernix::ReasoningLoopAction::Stop});
+            for (std::size_t at = 0; at < loop_tokens.size();) {
+                const std::size_t n = std::min({width, loop_tokens.size() - at,
+                                                static_cast<std::size_t>(session.model_token_budget_remaining(1'000'000))});
+                const auto step = session.preview_model(std::span<const infernix::TokenId>(loop_tokens.data() + at, n), 1'000'000,
+                                                        infernix::FinishReason::OutputLimit);
+                (void)session.commit_preview();
+                at += step.accepted_tokens;
+                if (step.finished()) { return at; }
+            }
+            return std::size_t{0};
+        };
+        const std::size_t alone = fires(1);
+        failures += check(alone != 0 && fires(3) == alone && fires(8) == alone && fires(100) == alone,
+                          "a round's width moved the reasoning-loop guard");
     }
     {
         // A counting loop: one short line with only its number changing, which no exact 12-word
@@ -5665,6 +5723,7 @@ int main() try {
     failures += test_reasoning_split(frontend);
     failures += test_reasoning_close_by_token_identity(frontend);
     failures += test_stray_reasoning_close_is_dropped(frontend);
+    failures += test_reasoning_close_inside_a_call(frontend);
     failures += test_reasoning_close_resolves_at_terminal(frontend);
     failures += test_thinking_tokens_without_budget(frontend);
     failures += test_reasoning_ban(frontend);

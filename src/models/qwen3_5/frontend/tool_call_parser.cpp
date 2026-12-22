@@ -237,10 +237,7 @@ bool matches_bare_marker(std::string_view text) {
 }
 
 bool valid_function_name(std::string_view name, std::size_t max_name_length) {
-    if (name.empty() || name.size() > max_name_length) { return false; }
-    return std::all_of(name.begin(), name.end(), [](char byte) {
-        return is_ascii_alphanumeric(byte) || byte == '_' || byte == '-';
-    });
+    return !name.empty() && name.size() <= max_name_length && std::all_of(name.begin(), name.end(), function_name_byte);
 }
 
 constexpr std::uint8_t type_bit(SchemaType type) { return static_cast<std::uint8_t>(type); }
@@ -1633,10 +1630,12 @@ private:
     [[nodiscard]] static bool spelled_opener() noexcept { return true; }
 
     bool function(std::string& name) {
-        tool_ = find_tool_contract(contract_, name);
-        if (tool_ == nullptr) { return false; }
+        const Contract::Tool* declared = find_tool_contract(contract_, name);
+        if (declared == nullptr && (!contract_.open_names || !valid_function_name(name, name.size()))) { return false; }
+        static const Contract::Tool undeclared; // no schema: every value as an undeclared parameter's
+        tool_ = declared != nullptr ? declared : &undeclared;
         name_ = std::move(name);
-        start_call();
+        start_call(declared);
         return true;
     }
 
@@ -1695,12 +1694,12 @@ private:
 
     void call_end() { complete_call(); }
 
-    void start_call() {
+    void start_call(const Contract::Tool* declared) {
         call_      = GeneratedToolCall{.name = name_, .arguments_json = {}};
         declared_  = contract_.declared_names(*tool_);
         names_.clear();
         previous_  = -1;
-        arguments_ = CallArguments(tool_);
+        arguments_ = CallArguments(declared);
         deltas_.push_back(ToolCallDelta{.index = static_cast<std::uint32_t>(calls_.size()), .name = name_});
         emit("{");
     }
@@ -1795,7 +1794,7 @@ private:
     CallFraming framing_;
     bool declared_ = false; // the call names only its declared parameters (Contract::declared_names)
     std::string name_;      // the function, then the open parameter's name
-    const Contract::Tool* tool_           = nullptr;
+    const Contract::Tool* tool_           = nullptr; // an undeclared name's: one without parameters
     const Contract::Parameter* parameter_ = nullptr;
     std::ptrdiff_t previous_              = -1; // a strict call's last parameter index
     std::vector<std::string> names_;            // the current call's parameter names

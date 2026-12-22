@@ -30,6 +30,10 @@
 namespace infernix::models {
 
 inline constexpr std::uint32_t kLoopCheckTokens   = 512;   // reasoning tokens between two checks
+// The reasoning tokens a round may still hold before the guard's next check, at least one.
+[[nodiscard]] constexpr std::uint32_t tokens_to_loop_check(std::uint32_t next, std::uint32_t tokens) noexcept {
+    return next > tokens ? next - tokens : 1U;
+}
 inline constexpr std::size_t kLoopPassageWords    = 12;    // words in one passage
 inline constexpr std::uint32_t kLoopRepeats       = 3;     // occurrences that make a passage repeated
 inline constexpr std::size_t kLoopWindowWords     = 2000;  // the recent words whose coverage is measured

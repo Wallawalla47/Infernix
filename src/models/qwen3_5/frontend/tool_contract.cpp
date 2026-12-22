@@ -549,7 +549,9 @@ select_tool_call_contract(const std::shared_ptr<const ToolCallOutputContract>& d
     auto selected        = std::make_shared<Contract>();
     selected->required   = choice.mode == ToolChoiceMode::Required;
     selected->parallel   = choice.parallel;
-    selected->open_names = declarations && declarations->open_names;
+    // A choice that names its tools, or allows none, leaves no other to call.
+    selected->open_names = declarations && declarations->open_names && !choice.allowed_names &&
+                           choice.mode != ToolChoiceMode::None;
     selected->declared_parameter_names = declarations && declarations->declared_parameter_names;
     selected->joined_calls             = declarations && declarations->joined_calls;
     if (declarations && choice.mode != ToolChoiceMode::None) {

@@ -1,6 +1,7 @@
 #include "models/inkling2/frontend/constraints.h"
 
 #include "text/json_schema.h"
+#include "text/open_tool_name.h"
 #include "text/tokenizer.h"
 
 #include <xgrammar/xgrammar.h>
@@ -126,7 +127,21 @@ private:
                                               token(m_.end_message)}));
     }
 
-    // One call block of any callable tool; then, when parallel, more.
+    // The JSON of a call to a name none of `declared` has, spelled as call_json's: {"name": NAME, "args": OBJECT}.
+    std::int32_t open_call_json(std::vector<std::string> declared) {
+        const std::int32_t space = b_.AddRepeatFromExpr("open_space", b_.AddCharacterClass({{' ', ' '}, {'\t', '\n'}, {'\r', '\r'}}),
+                                                        0, 32);
+        const std::int32_t args  = xgrammar::SubGrammarAdder::Apply(
+            &b_, xgrammar::Grammar::FromJSONSchema(R"({"type":"object"})", /*any_whitespace=*/true, std::nullopt, std::nullopt,
+                                                    /*strict_mode=*/false, /*max_whitespace_cnt=*/32, false, false));
+        const auto lit = [&](const char* bytes) { return b_.AddByteString(bytes); };
+        return rule("open_call_json",
+                    b_.AddSequence({lit("{"), space, lit("\"name\""), space, lit(":"), space, lit("\""),
+                                    ref(text::open_tool_name(b_, std::move(declared))), lit("\""), space, lit(","), space,
+                                    lit("\"args\""), space, lit(":"), space, ref(args), space, lit("}")}));
+    }
+
+    // One call block of any callable tool, or with open names of any other; then, when parallel, more.
     std::int32_t calls_rule(const ToolPolicy& policy) {
         std::vector<std::int32_t> alternatives;
         for (const DeclaredTool& tool : policy.tools) {
@@ -135,6 +150,14 @@ private:
                 rule("call_name", b_.AddChoices({b_.AddSequence({b_.AddByteString(tool.name)}), b_.AddEmptyStr()}));
             alternatives.push_back(b_.AddSequence(
                 {token(m_.message_model), ref(name), token(m_.tool_call), ref(json), token(m_.end_message)}));
+        }
+        if (policy.open) {
+            std::vector<std::string> declared;
+            for (const DeclaredTool& tool : policy.tools) { declared.push_back(tool.name); }
+            const std::int32_t name = rule("open_call_name", b_.AddChoices({b_.AddSequence({ref(text::open_tool_name(b_, declared))}),
+                                                                            b_.AddEmptyStr()}));
+            alternatives.push_back(b_.AddSequence({token(m_.message_model), ref(name), token(m_.tool_call),
+                                                   ref(open_call_json(std::move(declared))), token(m_.end_message)}));
         }
         const std::int32_t call = rule("call", b_.AddChoices(alternatives));
         const std::int32_t more = policy.parallel ? star("more_calls", ref(call)) : b_.AddEmptyStr();
@@ -176,7 +199,7 @@ std::unique_ptr<text::GrammarCompiler> make_grammar_compiler(const text::Tokeniz
                                                    std::move(reserved));
 }
 
-std::optional<ToolPolicy> select_tool_policy(const ToolNames* declared, const ToolChoice& choice) {
+std::optional<ToolPolicy> select_tool_policy(const ToolNames* declared, const ToolChoice& choice, bool answer) {
     const std::vector<DeclaredTool> none;
     const std::vector<DeclaredTool>& tools = declared != nullptr ? declared->tools : none;
     if (choice.allowed_names) {
@@ -188,12 +211,13 @@ std::optional<ToolPolicy> select_tool_policy(const ToolNames* declared, const To
     }
     const bool strict = std::any_of(tools.begin(), tools.end(), [](const DeclaredTool& t) { return t.strict; });
     if (choice.mode == ToolChoiceMode::Auto && choice.parallel && !choice.allowed_names &&
-        choice.constraints == ToolConstraintMode::Automatic && !strict) {
+        choice.constraints == ToolConstraintMode::Automatic && !strict && !answer) {
         return std::nullopt;
     }
     ToolPolicy policy;
     policy.required = choice.mode == ToolChoiceMode::Required;
     policy.parallel = choice.parallel;
+    policy.open     = declared != nullptr && declared->open && !choice.allowed_names && choice.mode != ToolChoiceMode::None;
     if (choice.mode != ToolChoiceMode::None) {
         for (const DeclaredTool& tool : tools) {
             if (!choice.allowed_names || std::find(choice.allowed_names->begin(), choice.allowed_names->end(),
@@ -231,6 +255,7 @@ std::unique_ptr<text::GrammarSession> compile_turn_grammar(text::GrammarCompiler
     Json identity{{"inkling2_tools", Json::array()},
                   {"required", tools->required},
                   {"parallel", tools->parallel},
+                  {"open", tools->open},
                   {"markers", grammar_markers(markers)}};
     if (content) { identity["content"] = {{"kind", static_cast<int>(content->kind)}, {"source", content->source}}; }
     for (const DeclaredTool& tool : tools->tools) {
