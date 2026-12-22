@@ -120,18 +120,25 @@ def artifact_id(artifact: Path) -> str:
     return ENTRY_HEADER.unpack(raw)[2].hex()
 
 
-def text_config(artifact: Path) -> dict:
-    """The artifact's text component config (its directory JSON, after the entry header), or {} when it cannot be
-    read."""
+def artifact_directory(artifact: Path) -> dict:
+    """The artifact's directory JSON (after the entry header), or {} when it cannot be read."""
     try:
         with Path(artifact).open("rb") as fh:
             magic, length, _ = ENTRY_HEADER.unpack(fh.read(ENTRY_HEADER.size))
             if magic != ENTRY_MAGIC or length > (1 << 30):
                 return {}
             directory = json.loads(fh.read(length).decode("utf-8"))
-        config = directory["components"]["text"]["config"]
+        return directory if isinstance(directory, dict) else {}
+    except (OSError, ValueError, struct.error):
+        return {}
+
+
+def text_config(artifact: Path) -> dict:
+    """The artifact's text component config, or {} when it cannot be read."""
+    try:
+        config = artifact_directory(artifact)["components"]["text"]["config"]
         return config if isinstance(config, dict) else {}
-    except (OSError, ValueError, KeyError, TypeError, struct.error):
+    except (KeyError, TypeError):
         return {}
 
 

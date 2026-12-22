@@ -59,6 +59,38 @@ def test_nano_fit_uses_native_answer_opener_and_checkpoint_positions(monkeypatch
     assert sent[-1]["enable_thinking"] is True and "reasoning_effort" not in sent[-1]
 
 
+def test_nano_probes_run_production_s_lm_head(monkeypatch, tmp_path):
+    # RX-1451: four probe lanes leave the screened LM head out, which a one-lane INT8 server runs by itself.
+    from ablatelib.production import Production
+
+    def artifact(name, bindings):
+        directory = json.dumps({"components": {"text": {"config": {"model_type": "mistral_large5"}}}, "bindings": bindings}).encode()
+        path = tmp_path / name
+        path.write_bytes(run_module.ENTRY_HEADER.pack(run_module.ENTRY_MAGIC, len(directory), bytes(16)) + directory)
+        return path
+
+    stored, bare = artifact("stored.infernix", {"screen/output_head": {}}), artifact("bare.infernix", {"text/output_head": {}})
+
+    def head(path, *options):
+        production = SimpleNamespace(artifact=path, options=list(options))
+        production.value = Production.value.__get__(production)
+        production.has = Production.has.__get__(production)
+        production.by_kind = lambda kind: [o for o in options if o[0] == "--no-fast-path"] if kind == "carry" else []
+        run = SimpleNamespace(dir=tmp_path, context=256, production=production, serve_binary=tmp_path / "serve", created="2026-12-22T00:00:00Z")
+        generate = engine_module.Engine(run, "generate", log_path=tmp_path / "log").argv(port=1)
+        assert generate[generate.index("--max-concurrency") + 1] == "4"
+        assert "--fast-path" not in engine_module.Engine(run, "score", log_path=tmp_path / "log").argv(port=1)
+        assert "--no-fast-path" not in generate  # four lanes refuse it: their route does not select the screen
+        return "--fast-path" in generate and generate[generate.index("--fast-path") + 1] == "screened-lm-head"
+
+    int8 = ("--kv-dtype", "int8")
+    assert head(stored, int8) and head(stored, int8, ("--max-concurrency", "1"))
+    assert not head(bare, int8) and not head(stored) and not head(stored, ("--kv-dtype", "bf16"))
+    for option in (("--max-concurrency", "4"), ("--reproducible", None), ("--no-head-screens", None), ("--a16-activations", None),
+                   ("--no-fast-path", "screened-lm-head")):
+        assert not head(stored, int8, option), option
+
+
 def _score_reply(positions):
     return {"object": "score", "chat_template_applied": True, "enable_thinking": False, "positions": positions}
 

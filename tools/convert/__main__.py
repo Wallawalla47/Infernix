@@ -606,7 +606,7 @@ def main(argv=None):
                 args.out,
                 component=rebuilt,
                 sources=sources.provenance(),
-                device=args.device,
+                device=device,
                 rows_per_chunk=args.rows_per_chunk,
                 max_file_bytes=args.max_file_bytes,
                 progress=progress,

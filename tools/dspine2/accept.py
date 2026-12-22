@@ -99,6 +99,14 @@ def positions(a: int, record, rule: str) -> np.ndarray:
     return np.concatenate([old, np.arange(tail_start, a)])
 
 
+def require_same_target(ref, embed: torch.Tensor, head: torch.Tensor, dump) -> None:
+    """The reference embeds the anchor and scores with one target's tables: a dump of another target would be replayed with
+    the first one's, and its acceptance would mean nothing."""
+    for name, held, given in (("embedding", ref.embed, embed), ("output head", ref.head, head)):
+        if held.shape != given.shape or not torch.equal(held.cpu(), given.cpu()):
+            raise ValueError(f"{dump}: its {name} is not the first dump's; replay each target's dumps in a run of their own")
+
+
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--checkpoint", required=True)
@@ -117,6 +125,8 @@ def main() -> None:
             from tools.dspine2.quantize import fake_quantizer
             ref = DSpine2Reference(args.checkpoint, embed, head, args.device, args.candidates,
                                    fake_quantizer(args.quant))
+        else:
+            require_same_target(ref, embed, head, dump)
         order = sorted(anchors)
         accepted = []
 

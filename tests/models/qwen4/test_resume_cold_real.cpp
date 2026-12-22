@@ -170,14 +170,13 @@ int compare_with_exact(const Setup& setup, std::string_view drafter, const std::
             throw std::runtime_error("the exact model scored " + std::to_string(exact.logprobs.size()) + " of " +
                                      std::to_string(probe.cold.size()) + " tokens");
         }
-        double resumed = 0.0, cold = 0.0;
-        for (std::size_t i = 0; i < probe.cold_logprobs.size(); ++i) {
-            const double reference = exact.logprobs[i * probe.stride];
-            resumed += std::abs(static_cast<double>(probe.resumed_logprobs[i]) - reference);
-            cold += std::abs(static_cast<double>(probe.cold_logprobs[i]) - reference);
+        if (probe.resumed_logprobs.size() != probe.cold_logprobs.size()) {
+            throw std::runtime_error(std::string(kThemes[p]) + ": the resumed and the cold run measured different positions");
         }
-        resumed /= static_cast<double>(probe.cold_logprobs.size());
-        cold /= static_cast<double>(probe.cold_logprobs.size());
+        const double resumed = infernix::test::mean_abs_error(probe.resumed_logprobs, exact.logprobs, probe.stride,
+                                                            std::string(kThemes[p]) + ", resumed");
+        const double cold    = infernix::test::mean_abs_error(probe.cold_logprobs, exact.logprobs, probe.stride,
+                                                            std::string(kThemes[p]) + ", cold");
         std::printf("%s default, %s, against the exact model: resumed mean |error| %.6f, cold %.6f\n",
                     std::string(drafter).c_str(), kThemes[p], resumed, cold);
         resumed_error += resumed / static_cast<double>(probes.size());
