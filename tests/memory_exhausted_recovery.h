@@ -337,14 +337,17 @@ inline int run_all(Engine& engine, std::uint32_t prompt_tokens, std::uint32_t ou
         }
 
         // A device failure inside the Program's abort, the release of a request cancelled while it decodes: it ends
-        // cancelled, the Engine recovers the device and a fresh request returns its reference.
+        // cancelled, the Engine recovers the device and a fresh request returns its reference. The cancellation goes by the
+        // committed tokens: a family's session need not publish text for a synthetic prompt's reply (Inkling 2 publishes
+        // only inside a message block), and a cancellation that waits for text would never be asked for.
         class Count final : public OutputSink {
         public:
-            std::atomic<std::uint32_t> deltas{0};
+            std::atomic<std::uint32_t> tokens{0};
+            std::uint32_t deltas = 0;
             void start(GenerationStart) override {}
             void progress(PromptProgress) override {}
-            void timing(GenerationTimingObservation) override {}
-            void publish(OutputDelta) override { deltas.fetch_add(1); }
+            void timing(GenerationTimingObservation at) override { tokens.store(at.generated_tokens); }
+            void publish(OutputDelta) override { ++deltas; }
             void tool_call(ToolCallDelta) override {}
         };
         std::uint32_t fired_aborts = 0;
@@ -357,15 +360,17 @@ inline int run_all(Engine& engine, std::uint32_t prompt_tokens, std::uint32_t ou
             GenerationResult result;
             try {
                 GenerationHandle handle = engine.submit(engine.prepare_tokens(swept[3].prompt), greedy(outputs * 8U, false),
-                                                        OutputConsumerMode::Streaming);
-                result = handle.wait(&sink, CancellationView([&sink] { return sink.deltas.load() >= 2; }));
+                                                        OutputConsumerMode::Streaming, {.live_timings = true});
+                result = handle.wait(&sink, CancellationView([&sink] { return sink.tokens.load() >= 2; }));
             } catch (const std::exception& e) { error = e.what(); }
             testing::request_abort_fault(0);
             const bool fired = infernix::testing::memory_exhausted_injections() > injected;
             fired_aborts += fired ? 1U : 0U;
             const std::string label = "abort fault at check " + std::to_string(count) + (fired ? " (fired)" : " (not reached)");
             failures += check(error.empty() && result.finish_reason == FinishReason::Cancelled,
-                              label + ": the cancelled request ended cancelled" +
+                              label + ": the cancelled request ended cancelled (" +
+                                  std::to_string(result.generated_token_ids.size()) + " of " + std::to_string(outputs * 8U) +
+                                  " tokens, " + std::to_string(sink.deltas) + " pieces of text)" +
                                   (error.empty() ? std::string() : " (error '" + error + "')"));
             const Outcome after = run(engine, fresh, outputs, false);
             failures += check(after.error.empty() && after.tokens == fresh_reference.tokens,
