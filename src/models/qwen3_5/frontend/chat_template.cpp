@@ -57,7 +57,7 @@ Json history_arguments(const ToolCall& call) {
     } catch (const Json::exception&) {
         // The SAX parse reports its error as the base exception, without the byte: the ordinary parse names it.
         try {
-            (void)Json::parse(call.arguments_json);
+            [[maybe_unused]] const auto unused = Json::parse(call.arguments_json); // GCC ignores a (void) cast here
         } catch (const Json::parse_error& error) {
             throw std::invalid_argument(subject + " are not valid JSON (byte " + std::to_string(error.byte) + ")");
         }
