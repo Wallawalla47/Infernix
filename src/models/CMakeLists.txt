@@ -1,12 +1,13 @@
 # Immutable loading and mutable execution have separate compile owners.
 # --ablate (docs/ablate.md): the sidecar's binding is Model data for every architecture, its device cuts Parameters.
-add_library(infernix_model_loading STATIC registry.cpp ablate/binding.cpp bf16_packing.cpp q8_weights.cpp)
+add_library(infernix_model_loading STATIC registry.cpp ablate/binding.cpp ablate/parameters.cpp bf16_packing.cpp
+  q8_weights.cpp)
 infernix_internal_includes(infernix_model_loading)
 target_link_libraries(infernix_model_loading PUBLIC infernix_artifact infernix_text infernix_ops)
 
 # The DFlash2 drafter backbone (dflash2/backbone.h) is shared by the families that bind a DFlash2 companion.
-add_library(infernix_model_runtime STATIC ablate/parameters.cpp ablate/gate.cpp ablate/request_gate.cpp dflash2/backbone.cpp
-  digest.cpp media_cache.cpp output_text.cpp reasoning_loop.cpp)
+add_library(infernix_model_runtime STATIC ablate/gate.cpp ablate/request_gate.cpp dflash2/backbone.cpp digest.cpp
+  media_cache.cpp output_text.cpp reasoning_loop.cpp)
 infernix_internal_includes(infernix_model_runtime)
 target_link_libraries(infernix_model_runtime
   PUBLIC infernix_model_loading infernix_ops infernix_runtime_support
