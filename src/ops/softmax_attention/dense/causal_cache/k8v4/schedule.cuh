@@ -5,7 +5,9 @@
 
 namespace infernix::ops::detail {
 
-template <int TokenTile, int Warps, int KeyTile, int MinBlocks = 1, bool DynamicArena = true>
+// `StagedSlots`: the arena holds a tile's INT8-G64 V rows (256 bytes a key) in the place of its V codes (128), so they are
+// gathered ahead of the tile; 64 query rows leave no room for them, and the loader warps read the slots themselves.
+template <int TokenTile, int Warps, int KeyTile, int MinBlocks = 1, bool StagedSlots = true, bool DynamicArena = true>
 struct K8V4KvGroupedMmaSchedule {
     static_assert(TokenTile > 0 && Warps > 0 && Warps <= 16 && MinBlocks > 0);
     static_assert(KeyTile == 32 || KeyTile == 64);
@@ -14,8 +16,9 @@ struct K8V4KvGroupedMmaSchedule {
     static constexpr int kThreads       = Warps * 32;
     static constexpr int kKeyRows       = KeyTile;
     static constexpr int kMinBlocks     = MinBlocks;
+    static constexpr bool kStagedSlots  = StagedSlots;
     static constexpr bool kDynamicArena = DynamicArena;
-    static constexpr int kArenaBytes    = 7 * KeyTile * 256 / 2;
+    static constexpr int kArenaBytes    = (StagedSlots ? 8 : 7) * KeyTile * 256 / 2; // K, V rows, V in FP16
 };
 
 // Each warp owns 16 query rows through QK, online softmax, and PV.

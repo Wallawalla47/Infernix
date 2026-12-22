@@ -53,7 +53,7 @@ struct KvCompactArgs {
     std::int32_t kv_heads;
     std::int32_t plane_count;
     std::int32_t width;
-    // Exact recent-key window (K4V2, NVFP4), whose planes 0/1 are the K/V
+    // Exact recent-key window (K4V2, NVFP4, K8V4), whose planes 0/1 are the K/V
     // codes and 2/3 their scales: window codes and scales per (layer, role) and tags per
     // layer, of every execution row.
     bool window;
@@ -61,7 +61,7 @@ struct KvCompactArgs {
     __half* window_scales[kMaxCompactLayers][2];
     std::int32_t* window_tags[kMaxCompactLayers];
     const std::int32_t* window_slots; // per verification row (null: slot 0)
-    bool position_tags;               // NVFP4's slot tags (ops/kv_cache/kv_window.cuh)
+    bool position_tags;               // NVFP4's and K8V4's slot tags (ops/kv_cache/kv_window.cuh)
 };
 
 template <class Word>
@@ -274,7 +274,7 @@ void speculative_tree_compact_kv(const PagedKVBatchLayerView* layers, std::int32
     args.kv_heads     = first.num_kv_heads;
     args.width        = width;
     args.plane_count  = 0;
-    args.position_tags = first.storage == KvCacheStorage::Nvfp4Group16;
+    args.position_tags = first.storage != KvCacheStorage::Q4KeyVq2Value;
     for (int layer = 0; layer < layer_count; ++layer) {
         const PagedKVBatchLayerView& view = layers[layer];
         if (view.storage != first.storage || view.num_kv_heads != first.num_kv_heads ||

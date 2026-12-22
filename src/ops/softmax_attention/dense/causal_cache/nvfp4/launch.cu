@@ -78,9 +78,9 @@ void nvfp4_kv_append_attention(const Tensor& q, const Tensor& k, const Tensor& v
         auto scope       = workspace.scope();
         const auto stage = allocate_kv_window_stage(workspace, q.ne[2], cache.num_kv_heads);
         kv_cache_append_nvfp4_batch_launch(k, v, positions, valid, rows, cache, stream, &stage);
-        kv_window_stage_nvfp4_launch(positions, valid, rows, cache, stage, q.ne[2], false, stream);
+        kv_window_stage_launch(positions, valid, rows, cache, stage, q.ne[2], false, stream);
         execute_prompt(p, view, stage, envelope, workspace, execution);
-        kv_window_commit_nvfp4_launch(positions, valid, rows, cache, stage, q.ne[2], stream);
+        kv_window_commit_launch(positions, valid, rows, cache, stage, q.ne[2], stream);
     } else if (plan.family == Nvfp4KvFamily::ParallelGrouped) {
         kv_cache_append_batch_launch(k, v, positions, valid, rows, cache, stream);
         const auto p = make_causal_operands(q, positions, out, scale, envelope.max_visible_keys);
@@ -108,7 +108,7 @@ void nvfp4_kv_cached_attention(const Tensor& q, const Tensor& positions, float s
         KVWindowStage stage{};
         if (view.window.present()) {
             stage = allocate_kv_window_stage(workspace, q.ne[2], view.num_kv_heads);
-            kv_window_stage_nvfp4_launch(positions, Tensor{}, Tensor{}, view, stage, q.ne[2], true, stream);
+            kv_window_stage_launch(positions, Tensor{}, Tensor{}, view, stage, q.ne[2], true, stream);
         }
         execute_prompt(make_causal_operands(q, positions, out, scale, envelope.max_visible_keys),
                        make_quantized_causal_cache_view<Nvfp4KvCacheView<false>>(view), stage, envelope, workspace,

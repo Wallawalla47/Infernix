@@ -101,13 +101,14 @@ struct ContextAttentionExecutionEnvelope {
  * kernel's private arithmetic. Newly appended rows cross their specified persistent codec
  * boundary before attention observes them.
  *
- * Q4KeyVq2Value and Nvfp4Group16 store R*K and R*V and may keep an exact
+ * Q4KeyVq2Value, Nvfp4Group16 and Fp8KeyNvfp4Value store R*K and R*V and may keep an exact
  * recent-key window. A query at position q reads key j:
  *   - when j < kKVWindowSinkTokens or j >= q - kKVWindowRecentTokens: its exact INT8-G64 row,
  *     which for a key appended by this call is the INT8-G64 codes of its rotated input row, and
  *     for an older key (or a cached-only call's own key) its window slot when the slot tag matches
  *     position j (and, Q4KeyVq2Value, the stored codes of j), and its stored codes otherwise (in
- *     an NVFP4 call of more than 192 columns, the INT8-G64 row of the decoded codes);
+ *     an NVFP4 call of more than 192 columns or a K8V4 one of more than 80, and for a K8V4 K row at
+ *     every width, the INT8-G64 row of the decoded codes);
  *   - otherwise: its stored codes times their scale.
  * The rule depends on positions only, so a context reads the same keys however it was split into
  * calls. Without a window every key reads its stored codes. The oracle decodes exactly these

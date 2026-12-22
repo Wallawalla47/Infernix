@@ -700,7 +700,7 @@ bounds.
     RTX PRO 6000 SGLang fork (G).
   - **Splits.** 128-key splits (17 for 2,051 keys), cp.async 64-key tiles and register accumulators (L15), then an
     LSE merge fused with the sigmoid gate.
-  - **Storages.** Each of the 7 KV storages decodes in registers. K4V2 and NVFP4 read their exact INT8 recent window.
+  - **Storages.** Each of the 7 KV storages decodes in registers. K4V2, NVFP4 and K8V4 read their exact INT8 recent window.
   - **As built.** Flash-Next's `attention_kernel` serves decode and verification, not the MMA mapping above: one
     CTA a (split, KV head, column), 64-token splits, 512 threads. Past one wave (three or more columns at a full
     selection), INT8, FP8, NVFP4 and FP8/NVFP4 KV launch two 256-thread CTAs an SM instead (2026-12-12). One thread

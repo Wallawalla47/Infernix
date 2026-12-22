@@ -30,7 +30,7 @@ inline constexpr std::int32_t kPagedKVPageSize = 64;
  *   k_codes/v_codes   I8   [256, kKVWindowSlots, Hkv, slots]  rotated INT8-G64 codes
  *   k_scales/v_scales FP16 [4, kKVWindowSlots, Hkv, slots]    their group scales
  *   tags              I32  [2, kKVWindowSlots, Hkv, slots]    K and V tags: K4V2 a hash of the position and codes,
- *                                                            NVFP4 2 * position + 1; zero matches nothing
+ *                                                            NVFP4 and K8V4 2 * position + 1; zero matches nothing
  */
 struct PagedKVWindowView {
     Tensor k_codes;

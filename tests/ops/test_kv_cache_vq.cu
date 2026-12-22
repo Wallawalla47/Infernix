@@ -1,9 +1,9 @@
 // Append contract of the KV formats with an exact recent-key window. Q4KeyVq2Value: every persistent code
 // byte and row scale, every window slot and tag, against the exact host encoders of
 // kv_cache_vq_reference.h; untouched cache and window bytes; and, independently of the FP32
-// encoder, that every stored value word is a nearest codeword in FP64. Nvfp4Group16: the same of its
-// window slots, tags and untouched bytes (infernix_kv_cache_append_test checks its codes). Both: tree
-// compaction's moves of codes and slots.
+// encoder, that every stored value word is a nearest codeword in FP64. Nvfp4Group16 and Fp8KeyNvfp4Value: the
+// same of their window slots, tags and untouched bytes (infernix_kv_cache_append_test checks their codes). All:
+// tree compaction's moves of codes and slots.
 
 #include "ops/op_family.h"
 #include "core/paged_kv_cache.h"
@@ -82,11 +82,14 @@ double best_word_distance(const std::array<double, 8>& u) {
 
 int append_case(KvCacheStorage storage, int kv_heads, int tokens, int first_position,
                 std::uint32_t seed) {
-    // NVFP4's code and scale bytes are infernix_kv_cache_append_test's; here its window rows, tags and untouched bytes.
-    const bool nvfp4          = storage == KvCacheStorage::Nvfp4Group16;
-    constexpr int key_bytes   = 128;
+    // NVFP4's and K8V4's code and scale bytes are infernix_kv_cache_append_test's; here their window rows, tags and
+    // untouched bytes.
+    const bool k8v4           = storage == KvCacheStorage::Fp8KeyNvfp4Value;
+    const bool nvfp4          = storage == KvCacheStorage::Nvfp4Group16 || k8v4; // position tags
+    const int key_bytes       = k8v4 ? 256 : 128;
     const int value_bytes     = nvfp4 ? 128 : 64;
-    const int scale_words     = nvfp4 ? 8 : 1; // FP16 words of a row's scales
+    const int scale_words     = nvfp4 ? 8 : 1; // FP16 words of a V row's scales
+    const int key_scale_words = nvfp4 && !k8v4 ? 8 : 1;
     const int last            = first_position + tokens - 1;
     const int logical_pages   = last / kPage + 1;
     const int physical_pages  = 2 * logical_pages + 1;
@@ -121,7 +124,7 @@ int append_case(KvCacheStorage storage, int kv_heads, int tokens, int first_posi
     };
     GuardedDeviceBuffer cache_k(plane(key_bytes));
     GuardedDeviceBuffer cache_v(plane(value_bytes));
-    GuardedDeviceBuffer scale_k(plane(scale_words) * 2);
+    GuardedDeviceBuffer scale_k(plane(key_scale_words) * 2);
     GuardedDeviceBuffer scale_v(plane(scale_words) * 2);
     const std::size_t window_codes = static_cast<std::size_t>(kDim) * kSlots * kv_heads;
     const std::size_t window_scale = static_cast<std::size_t>(4) * kSlots * kv_heads;
@@ -142,9 +145,11 @@ int append_case(KvCacheStorage storage, int kv_heads, int tokens, int first_posi
     fill_pattern(win_tags, 0, 0xa5);
 
     PagedKVLayerView cache{
-        .k_pages       = Tensor(cache_k.data(), DType::U8, {key_bytes, kPage, kv_heads, physical_pages}),
+        .k_pages       = Tensor(cache_k.data(), k8v4 ? DType::FP8_E4M3FN : DType::U8,
+                                {key_bytes, kPage, kv_heads, physical_pages}),
         .v_pages       = Tensor(cache_v.data(), DType::U8, {value_bytes, kPage, kv_heads, physical_pages}),
-        .k_scale_pages = Tensor(scale_k.data(), nvfp4 ? DType::U8 : DType::FP16, {nvfp4 ? 16 : 1, kPage, kv_heads, physical_pages}),
+        .k_scale_pages = Tensor(scale_k.data(), key_scale_words == 8 ? DType::U8 : DType::FP16,
+                                {key_scale_words == 8 ? 16 : 1, kPage, kv_heads, physical_pages}),
         .v_scale_pages = Tensor(scale_v.data(), nvfp4 ? DType::U8 : DType::FP16, {nvfp4 ? 16 : 1, kPage, kv_heads, physical_pages}),
         .block_table   = Tensor(d_map.p, DType::I32, {logical_pages}),
         .head_dim      = kDim,
@@ -167,7 +172,7 @@ int append_case(KvCacheStorage storage, int kv_heads, int tokens, int first_posi
 
     const auto got_k      = read<std::uint8_t>(cache_k, plane(key_bytes));
     const auto got_v      = read<std::uint8_t>(cache_v, plane(value_bytes));
-    const auto got_ks     = read<std::uint16_t>(scale_k, plane(scale_words));
+    const auto got_ks     = read<std::uint16_t>(scale_k, plane(key_scale_words));
     const auto got_vs     = read<std::uint16_t>(scale_v, plane(scale_words));
     const auto got_win_k  = read<std::int8_t>(win_k, window_codes);
     const auto got_win_v  = read<std::int8_t>(win_v, window_codes);
@@ -177,7 +182,7 @@ int append_case(KvCacheStorage storage, int kv_heads, int tokens, int first_posi
 
     std::vector<std::uint8_t> touched_k(got_k.size(), 0), touched_v(got_v.size(), 0);
     std::vector<std::uint8_t> touched_slot(static_cast<std::size_t>(kSlots) * kv_heads, 0);
-    const std::string label = std::string(nvfp4 ? "nvfp4" : "k4v2") + " kv_heads=" +
+    const std::string label = std::string(kv_cache_cli_name(storage)) + " kv_heads=" +
                               std::to_string(kv_heads) + " tokens=" + std::to_string(tokens) +
                               " first=" + std::to_string(first_position);
     int failures       = 0;
@@ -298,10 +303,12 @@ int append_case(KvCacheStorage storage, int kv_heads, int tokens, int first_posi
 // batch view's slot indices; the other slot stays untouched.
 int compaction_case(KvCacheStorage storage) {
     constexpr int heads = 4, width = 8, first = 1200;
-    const bool nvfp4        = storage == KvCacheStorage::Nvfp4Group16;
-    constexpr int key_bytes = 128;
-    const int value_bytes   = nvfp4 ? 128 : 64;
-    const int scale_words   = nvfp4 ? 8 : 1; // FP16 words of a row's scales
+    const bool k8v4           = storage == KvCacheStorage::Fp8KeyNvfp4Value;
+    const bool nvfp4          = storage == KvCacheStorage::Nvfp4Group16 || k8v4; // position tags
+    const int key_bytes       = k8v4 ? 256 : 128;
+    const int value_bytes     = nvfp4 ? 128 : 64;
+    const int scale_words     = nvfp4 ? 8 : 1; // FP16 words of a V row's scales
+    const int key_scale_words = nvfp4 && !k8v4 ? 8 : 1;
     const int logical   = (first + width) / kPage + 1;
     const int physical  = logical + 1;
     std::vector<std::int32_t> mapping(logical);
@@ -310,7 +317,7 @@ int compaction_case(KvCacheStorage storage) {
         return static_cast<std::size_t>(extent) * kPage * heads * physical;
     };
     GuardedDeviceBuffer cache_k(plane(key_bytes)), cache_v(plane(value_bytes)),
-        scale_k(plane(2 * scale_words)), scale_v(plane(2 * scale_words));
+        scale_k(plane(2 * key_scale_words)), scale_v(plane(2 * scale_words));
     const std::size_t window_codes = static_cast<std::size_t>(kDim) * kSlots * heads;
     GuardedDeviceBuffer win_k(2 * window_codes), win_v(2 * window_codes),
         win_ks(2 * window_codes / 32), win_vs(2 * window_codes / 32), win_tags(2 * window_codes / 32);
@@ -331,9 +338,10 @@ int compaction_case(KvCacheStorage storage) {
         b->fill(0);
     DeviceBuffer d_map = to_device(mapping);
     PagedKVLayerView cache{
-        .k_pages       = Tensor(cache_k.data(), DType::U8, {key_bytes, kPage, heads, physical}),
+        .k_pages       = Tensor(cache_k.data(), k8v4 ? DType::FP8_E4M3FN : DType::U8, {key_bytes, kPage, heads, physical}),
         .v_pages       = Tensor(cache_v.data(), DType::U8, {value_bytes, kPage, heads, physical}),
-        .k_scale_pages = Tensor(scale_k.data(), nvfp4 ? DType::U8 : DType::FP16, {nvfp4 ? 16 : 1, kPage, heads, physical}),
+        .k_scale_pages = Tensor(scale_k.data(), key_scale_words == 8 ? DType::U8 : DType::FP16,
+                                {key_scale_words == 8 ? 16 : 1, kPage, heads, physical}),
         .v_scale_pages = Tensor(scale_v.data(), nvfp4 ? DType::U8 : DType::FP16, {nvfp4 ? 16 : 1, kPage, heads, physical}),
         .block_table   = Tensor(d_map.p, DType::I32, {logical}),
         .head_dim      = kDim,
@@ -378,7 +386,7 @@ int compaction_case(KvCacheStorage storage) {
 
     const auto codes_k = read<std::uint8_t>(cache_k, plane(key_bytes));
     const auto codes_v = read<std::uint8_t>(cache_v, plane(value_bytes));
-    const auto ks      = read<std::uint16_t>(scale_k, plane(scale_words));
+    const auto ks      = read<std::uint16_t>(scale_k, plane(key_scale_words));
     const auto vs      = read<std::uint16_t>(scale_v, plane(scale_words));
     const auto tags    = read<std::uint32_t>(win_tags, 2 * window_codes / 128);
     const auto wk      = read<std::int8_t>(win_k, 2 * window_codes);
@@ -400,8 +408,9 @@ int compaction_case(KvCacheStorage storage) {
                                                          codes.begin() + (s_row + 1) * bytes);
                 if (moved != original) ++failures;
                 const auto& scales = role ? vs : ks;
-                if (!std::equal(scales.begin() + d_row * scale_words, scales.begin() + (d_row + 1) * scale_words,
-                                scales.begin() + s_row * scale_words))
+                const int words    = role ? scale_words : key_scale_words;
+                if (!std::equal(scales.begin() + d_row * words, scales.begin() + (d_row + 1) * words,
+                                scales.begin() + s_row * words))
                     ++failures;
                 const std::uint32_t tag =
                     nvfp4 ? 2U * static_cast<std::uint32_t>(first + destination) + 1U
@@ -427,7 +436,8 @@ int compaction_case(KvCacheStorage storage) {
     if (std::any_of(tags.begin(), tags.begin() + slot_base * 2, [](std::uint32_t t) { return t != 0; }) ||
         std::any_of(wk.begin(), wk.begin() + window_codes, [](std::int8_t c) { return c != 0; }))
         ++failures;
-    std::cout << (failures == 0 ? "OK   " : "FAIL ") << "tree compaction window " << (nvfp4 ? "nvfp4" : "k4v2") << " (" << failures << " mismatches)\n";
+    std::cout << (failures == 0 ? "OK   " : "FAIL ") << "tree compaction window " << kv_cache_cli_name(storage)
+              << " (" << failures << " mismatches)\n";
     return failures;
 }
 
@@ -458,14 +468,16 @@ INFERNIX_OP_TEST(kv_cache_vq) {
         failures += compaction_case(KvCacheStorage::Q4KeyVq2Value);
     }
     ops::detail::vq_append_force_split(0);
-    // NVFP4's window: one row a warp whatever the width, so one pass over the same shapes.
-    for (const int heads : {4, 2, 1}) {
-        failures += append_case(KvCacheStorage::Nvfp4Group16, heads, 3, 61, 0x1234u + heads);
-        failures += append_case(KvCacheStorage::Nvfp4Group16, heads, 9, 1015, 0x4321u + heads);
-        failures += append_case(KvCacheStorage::Nvfp4Group16, heads, 1100, 0, 0x7777u);
-        failures += append_case(KvCacheStorage::Nvfp4Group16, heads, 401, 777, 0x5353u);
+    // NVFP4's and K8V4's windows: one row a warp whatever the width, so one pass over the same shapes.
+    for (const auto storage : {KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value}) {
+        for (const int heads : {4, 2, 1}) {
+            failures += append_case(storage, heads, 3, 61, 0x1234u + heads);
+            failures += append_case(storage, heads, 9, 1015, 0x4321u + heads);
+            failures += append_case(storage, heads, 1100, 0, 0x7777u);
+            failures += append_case(storage, heads, 401, 777, 0x5353u);
+        }
+        failures += compaction_case(storage);
     }
-    failures += compaction_case(KvCacheStorage::Nvfp4Group16);
     std::cout << (failures == 0 ? "PASS" : "FAIL") << " kv_cache_vq (" << failures
               << " failures)\n";
     return failures == 0 ? 0 : 1;

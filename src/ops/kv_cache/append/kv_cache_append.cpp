@@ -253,10 +253,11 @@ void kv_cache_append_batch(const Tensor& k, const Tensor& v, const Tensor& posit
         detail::kv_cache_append_vq_batch_launch(k, v, positions, Tensor{}, table_rows, cache, nullptr, stream);
         return;
     }
-    // All six scalar formats have a multi-row instance for one-head MQA.
+    // All six scalar formats have a multi-row instance for one-head MQA, these for every geometry. The loop below names
+    // no window row, so a format with a window must not reach it.
     if (kv_heads == 1 || batch == 1 || cache.storage == KvCacheStorage::Int8Group64 ||
         cache.storage == KvCacheStorage::Fp8E4M3Row256 || cache.storage == KvCacheStorage::Bf16Packed ||
-        cache.storage == KvCacheStorage::Nvfp4Group16) {
+        cache.storage == KvCacheStorage::Nvfp4Group16 || cache.storage == KvCacheStorage::Fp8KeyNvfp4Value) {
         detail::kv_cache_append_batch_launch(k, v, positions, Tensor{}, table_rows, cache, stream);
         return;
     }

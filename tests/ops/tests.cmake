@@ -373,7 +373,7 @@ infernix_add_family_op_test(infernix_kv_cache_vq_test FAMILY attention
 infernix_add_family_op_test(infernix_vq_attention_test FAMILY attention NO_TEST
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_vq_attention.cu"
   LIBRARIES infernix_ops)
-foreach(kv k4v2 nvfp4)
+foreach(kv k4v2 nvfp4 k8v4)
   add_test(NAME infernix_vq_attention_${kv}_test COMMAND ${infernix_vq_attention_test_COMMAND} --kv ${kv})
   set_property(TEST infernix_vq_attention_${kv}_test APPEND PROPERTY LABELS gpu)
   set_tests_properties(infernix_vq_attention_${kv}_test PROPERTIES SKIP_RETURN_CODE 77)

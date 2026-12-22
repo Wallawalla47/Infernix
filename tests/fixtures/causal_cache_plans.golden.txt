@@ -12,12 +12,12 @@ int8 heads=24 sms=84 plans=208640:dd2428fae958c9d3 workspaces=6912:d32c27ce9f3dd
 int8 heads=32 sms=170 plans=208640:102242d3259a4cf3 workspaces=6912:8ecdfd2ddff29733
 int8 heads=32 sms=84 plans=208640:d6f8d34f7b3b5b23 workspaces=6912:30f8888b49264393
 int8 refuses: INT8 attention: invalid plan inputs | INT8 attention: invalid plan inputs | INT8 attention: invalid plan inputs | INT8 attention: invalid plan inputs | INT8 attention: invalid plan inputs | INT8 attention: invalid plan inputs | INT8 attention: invalid plan inputs
-k8v4 heads=16 sms=170 plans=208640:5acdbb1b4fa34363 workspaces=6912:f9801ba998d29ed3
-k8v4 heads=16 sms=84 plans=208640:49a6766fd116f503 workspaces=6912:48fa8ec2cb571303
-k8v4 heads=24 sms=170 plans=208640:dac2de03a1259eb3 workspaces=6912:3b77b1da55ce9973
-k8v4 heads=24 sms=84 plans=208640:7649273858daf5d3 workspaces=6912:c8ea2fcc48b18fa3
-k8v4 heads=32 sms=170 plans=208640:e2759789f6ef4863 workspaces=6912:0b3b0addad04fbd3
-k8v4 heads=32 sms=84 plans=208640:06c66176fcc2dbe3 workspaces=6912:aad9a2bcbe270443
+k8v4 heads=16 sms=170 plans=208640:5acdbb1b4fa34363 workspaces=6912:bdbde22fcde69a43
+k8v4 heads=16 sms=84 plans=208640:49a6766fd116f503 workspaces=6912:31fe2fb1631974b3
+k8v4 heads=24 sms=170 plans=208640:dac2de03a1259eb3 workspaces=6912:d4029a9b59149023
+k8v4 heads=24 sms=84 plans=208640:7649273858daf5d3 workspaces=6912:18ec581eaa0ba843
+k8v4 heads=32 sms=170 plans=208640:e2759789f6ef4863 workspaces=6912:e16d25da853e0b53
+k8v4 heads=32 sms=84 plans=208640:06c66176fcc2dbe3 workspaces=6912:ebbd4a0413c7eba3
 k8v4 refuses: K8V4 attention: invalid plan inputs | K8V4 attention: invalid plan inputs | K8V4 attention: invalid plan inputs | K8V4 attention: invalid plan inputs | K8V4 attention: invalid plan inputs | K8V4 attention: invalid plan inputs | K8V4 attention: invalid plan inputs
 nvfp4 heads=16 sms=170 plans=208640:815812963ff008a3 workspaces=6912:c71e65d8bbe91b23
 nvfp4 heads=16 sms=84 plans=208640:d4d74feecc09d803 workspaces=6912:84a3088b55398f73

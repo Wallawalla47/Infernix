@@ -120,7 +120,9 @@ struct PromptShape<KvCacheStorage::Q4KeyVq2Value> {
     static constexpr int Warps = 3;
     static constexpr Code Key = Code::Int8, Value = Code::Int8;
 };
-// Three warps: one stage and the NVFP4 value tile then fit two CTAs per SM.
+// Three warps: one stage and the NVFP4 value tile then fit two CTAs per SM. With a window a tile's exact K rows take the
+// place of their code rows, as long as they are, and the exact V rows are gathered over them once the tile's scores are
+// taken.
 template <>
 struct PromptShape<KvCacheStorage::Fp8KeyNvfp4Value> {
     static constexpr int Vq    = 0;
@@ -141,8 +143,11 @@ struct Stage {
     static constexpr int KeyScales  = Values + kTile * V::Bytes;
     static constexpr int ValueScales = KeyScales + kTile * K::ScaleSlot;
     static constexpr int ParityWord = ValueScales + kTile * V::ScaleSlot;
+    // K8V4: the group scales of the K rows read exactly, [row][4] FP16.
+    static constexpr bool ExactFp8    = Storage == KvCacheStorage::Fp8KeyNvfp4Value;
     // Packed BF16: the rows' side records, [K, V][row].
-    static constexpr int Sides        = ParityWord + (Parity ? 16 : 0);
+    static constexpr int ExactKeyScales = ParityWord + (Parity ? 16 : 0);
+    static constexpr int Sides        = ExactKeyScales + (ExactFp8 ? kTile * 8 : 0);
     // Vector-quantized: the paged code rows, each row's FP16 code scale (K, V) as its aligned word,
     // the window tags (K, V) and each row's token and read mode.
     static constexpr int VqKeyCodes   = Sides + (Packed ? 2 * kTile * kBf16pSideBytes : 0);
@@ -299,6 +304,7 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
     static_assert(!Split || (Stages == 1 && Shape::Vq == 0), "the split stage serves one-stage scalar storages");
     // The split stage gathers a tile's keys while the last tile's values are unread, so it serves calls without a window.
     constexpr bool WindowRows = Storage == KvCacheStorage::Nvfp4Group16 && !Split;
+    constexpr bool WindowFp8  = Storage == KvCacheStorage::Fp8KeyNvfp4Value && !Split;
     extern __shared__ __align__(16) unsigned char smem[];
 
     const int t = static_cast<int>(blockIdx.x), kv_head = static_cast<int>(blockIdx.y);
@@ -331,14 +337,14 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
     struct Located {
         bool valid;
         int token, id;
-        QsaExactRow exact; // NVFP4 with a window: how the query reads the token
+        QsaExactRow exact; // NVFP4 and K8V4 with a window: how the query reads the token
     };
     const auto locate = [&](int i) {
         const int index  = i * kTile + (lane & 15);
         const bool valid = index < total;
         const int token  = valid ? attended_token(index, count, list, ratio, p) : 0;
         QsaExactRow exact{0, 0};
-        if constexpr (WindowRows) {
+        if constexpr (WindowRows || WindowFp8) {
             if (valid) { exact = nvfp4_exact_row(vq, token, p, call_first, sequence, window_row, kv_head, kv_heads); }
         }
         return Located{valid, token, table[token >> kPagedKVPageShift], exact};
@@ -350,6 +356,17 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
     unsigned exact_rows_a = 0, exact_rows_b = 0;
     const std::int8_t *exact_values_a = nullptr, *exact_values_b = nullptr;
     const auto exact_rows_of = [&](int s) { return Stages == 1 || s == 0 ? exact_rows_a : exact_rows_b; };
+    // Notes, for stage s, the rows read exactly and lane l's V row; true for an exact row of its own.
+    [[maybe_unused]] const auto note_exact = [&](const Located& at, int s) {
+        const auto* exact_v = (at.exact.mode == 2 ? vq.staged_v_codes : vq.v_codes) + at.exact.row * kD;
+        const unsigned mask = __ballot_sync(FullMask, at.exact.mode != 0) & 0xffffu;
+        if (Stages == 1 || s == 0) {
+            exact_rows_a = mask, exact_values_a = exact_v;
+        } else {
+            exact_rows_b = mask, exact_values_b = exact_v;
+        }
+        return at.exact.mode != 0;
+    };
 
     // Gathers the located tile's keys, values and scales (`part`: both, or only the keys or the values
     // with their scales) into stage s as one cp.async group; tokens past the column's list are
@@ -462,14 +479,7 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
             const bool staged    = at.exact.mode == 2;
             const auto* exact_k  = reinterpret_cast<const unsigned char*>((staged ? vq.staged_k_codes : vq.k_codes) +
                                                                          at.exact.row * kD);
-            const auto* exact_v  = (staged ? vq.staged_v_codes : vq.v_codes) + at.exact.row * kD;
-            const unsigned mask  = __ballot_sync(FullMask, at.exact.mode != 0) & 0xffffu;
-            if (Stages == 1 || s == 0) {
-                exact_rows_a = mask, exact_values_a = exact_v;
-            } else {
-                exact_rows_b = mask, exact_values_b = exact_v;
-            }
-            const bool own_exact = at.exact.mode != 0;
+            const bool own_exact = note_exact(at, s);
             rows(k_s, own_exact ? exact_k : k_plane + row_at * K::Bytes, std::integral_constant<int, K::Bytes>{});
             rows(v_s, own_exact ? exact_k + K::Bytes : v_plane + row_at * V::Bytes,
                  std::integral_constant<int, V::Bytes>{});
@@ -489,8 +499,23 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
             cp_commit();
             return;
         }
-        if constexpr (Ks) { rows(k_s, k_plane + row_at * K::Bytes, std::integral_constant<int, K::Bytes>{}); }
-        if constexpr (Vs) { rows(v_s, v_plane + row_at * V::Bytes, std::integral_constant<int, V::Bytes>{}); }
+        bool own_exact = false; // K8V4: the row is read exactly, its value gathered after the scores
+        if constexpr (WindowFp8) {
+            static_assert(P == Part::Both && K::Bytes == kD, "an exact K row takes the place of its codes");
+            own_exact = note_exact(at, s);
+        }
+        if constexpr (Ks) {
+            const unsigned char* own_key = k_plane + row_at * K::Bytes;
+            if (WindowFp8 && own_exact) {
+                own_key = reinterpret_cast<const unsigned char*>((at.exact.mode == 2 ? vq.staged_k_codes : vq.k_codes) +
+                                                                 at.exact.row * kD);
+            }
+            rows(k_s, own_key, std::integral_constant<int, K::Bytes>{});
+        }
+        if constexpr (Vs) {
+            copy_rows(v_s, v_plane + row_at * V::Bytes, valid && !own_exact, std::integral_constant<int, V::Bytes>{},
+                      std::true_type{});
+        }
         if constexpr ((Ks && K::ScaleSlot > 0) || (Vs && V::ScaleSlot > 0) || S::Parity) {
             // Lanes 0-15 gather their row's key scales, lanes 16-31 its value scales.
             const bool key    = lane < 16;
@@ -508,13 +533,25 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
             };
             if (key) {
                 if constexpr (Ks && K::ScaleSlot > 0) {
-                    scales(k_scales, spaces.host_k_scale, spaces.lent_k_scale, K::ScaleSlot,
-                           k_s + S::KeyScales + row * K::ScaleSlot);
+                    if (WindowFp8 && own_exact) {
+                        cp_async<8>(k_s + S::ExactKeyScales + row * 8,
+                                    (at.exact.mode == 2 ? vq.staged_k_scales : vq.k_scales) +
+                                        at.exact.row * kKVWindowGroups);
+                    } else {
+                        scales(k_scales, spaces.host_k_scale, spaces.lent_k_scale, K::ScaleSlot,
+                               k_s + S::KeyScales + row * K::ScaleSlot);
+                    }
                 }
             } else {
                 if constexpr (Vs && V::ScaleSlot > 0) {
-                    scales(v_scales, spaces.host_v_scale, spaces.lent_v_scale, V::ScaleSlot,
-                           k_s + S::ValueScales + row * V::ScaleSlot);
+                    if (WindowFp8 && own_exact) {
+                        cp_async<8>(k_s + S::ValueScales + row * V::ScaleSlot,
+                                    (at.exact.mode == 2 ? vq.staged_v_scales : vq.v_scales) +
+                                        at.exact.row * kKVWindowGroups);
+                    } else {
+                        scales(v_scales, spaces.host_v_scale, spaces.lent_v_scale, V::ScaleSlot,
+                               k_s + S::ValueScales + row * V::ScaleSlot);
+                    }
                 }
             }
             if constexpr (S::Parity) {
@@ -530,6 +567,12 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
         cp_commit();
     };
 
+    // Chunk c (16 bytes) of stage s's exact row r: NVFP4's in the row's K and V codes, K8V4's in its K codes.
+    const auto exact_chunk = [&](int s, int r, int c) {
+        unsigned char* base = stages + s * S::Bytes;
+        if constexpr (WindowFp8) { return base + swizzled(r, kD, c); }
+        return base + (c < 8 ? 0 : S::Values) + swizzled(r, kD / 2, c & 7);
+    };
     // Stage s's exact V rows, over the K rows its scores are done with. The wait also takes the next tile's gather.
     [[maybe_unused]] const auto load_exact_values = [&](int s) {
         __syncwarp();
@@ -542,8 +585,7 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
             const int r = chunk / (kD / 16), c = chunk % (kD / 16);
             const auto* src = reinterpret_cast<const unsigned char*>(__shfl_sync(FullMask, own, r));
             if (((mask >> r) & 1U) == 0) { continue; }
-            unsigned char* half = stages + s * S::Bytes + (c < 8 ? 0 : S::Values);
-            cp_async<16, Cache::cg>(half + swizzled(r, kD / 2, c & 7), src + 16 * c);
+            cp_async<16, Cache::cg>(exact_chunk(s, r, c), src + 16 * c);
         }
         cp_commit();
         cp_wait<0>();
@@ -551,11 +593,8 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
     };
     // Dimensions d .. d + 7 (d a multiple of eight) of stage s's exact row `row`, times their group scale, in FP16.
     [[maybe_unused]] const auto exact_f16x8 = [&](int s, int row, int d, int scales_at) {
-        const unsigned char* base = stages + s * S::Bytes;
-        const int chunk           = d >> 4;
-        const unsigned char* half = base + (chunk < 8 ? 0 : S::Values);
-        const __half group        = reinterpret_cast<const __half*>(base + scales_at + row * 16)[d >> 6];
-        return kv_window_dequant_f16x8(load_vec<int2>(half + swizzled(row, kD / 2, chunk & 7) + (d & 15)), group);
+        const __half group = reinterpret_cast<const __half*>(stages + s * S::Bytes + scales_at + row * 16)[d >> 6];
+        return kv_window_dequant_f16x8(load_vec<int2>(exact_chunk(s, row, d >> 4) + (d & 15)), group);
     };
 
     // The split stage's first tile: gathered while the query rows are staged.
@@ -642,6 +681,32 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
         }
         if constexpr (Shape::Key == Code::Int8 || Shape::Key == Code::Fp8) {
             constexpr int Groups = K::Groups, Steps = 16 / Groups;
+            // Four codes (dimensions 16 kb + 4 lid ..) of tile key 8 nt + gid as two FP16 pairs: FP8 without its row
+            // scale, which multiplies the finished sums; an exact K8V4 row's INT8 codes times their group scale.
+            const auto exact_key = [&](int key) {
+                return WindowFp8 && ((exact_rows_of(s) >> key) & 1U) != 0;
+            };
+            const auto widen = [&](unsigned codes, int nt, int kb, unsigned& lo, unsigned& hi) {
+                if constexpr (Shape::Key == Code::Int8) {
+                    widen_codes(codes, lo, hi);
+                } else {
+                    if constexpr (WindowFp8) {
+                        const int key = nt * 8 + gid;
+                        if (exact_key(key)) {
+                            const __half group =
+                                reinterpret_cast<const __half*>(k_s + S::ExactKeyScales)[key * kKVWindowGroups + (kb >> 2)];
+                            const __half2 scales = __halves2half2(group, group);
+                            widen_codes(codes, lo, hi);
+                            const __half2 l = __hmul2(load_vec<__half2>(&lo), scales);
+                            const __half2 h = __hmul2(load_vec<__half2>(&hi), scales);
+                            lo              = load_vec<unsigned>(&l);
+                            hi              = load_vec<unsigned>(&h);
+                            return;
+                        }
+                    }
+                    widen_e4m3(codes, lo, hi);
+                }
+            };
 #pragma unroll
             for (int g = 0; g < Groups; ++g) {
                 float acc[2][4];
@@ -658,17 +723,9 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
                     unsigned r0, r1;
                     ldmatrix_x2(r0, r1, smem_addr(k_s + swizzled(lane & 15, K::Bytes, kb)));
                     unsigned lo, hi;
-                    if constexpr (Shape::Key == Code::Int8) {
-                        widen_codes(r0, lo, hi);
-                    } else {
-                        widen_e4m3(r0, lo, hi);
-                    }
+                    widen(r0, 0, kb, lo, hi);
                     mma_f16(acc[0][0], acc[0][1], acc[0][2], acc[0][3], a[0], a[1], a[2], a[3], lo, hi);
-                    if constexpr (Shape::Key == Code::Int8) {
-                        widen_codes(r1, lo, hi);
-                    } else {
-                        widen_e4m3(r1, lo, hi);
-                    }
+                    widen(r1, 1, kb, lo, hi);
                     mma_f16(acc[1][0], acc[1][1], acc[1][2], acc[1][3], a[0], a[1], a[2], a[3], lo, hi);
                 }
 #pragma unroll
@@ -680,8 +737,8 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
                         ks0              = __half2float(ks[key * Groups + g]);
                         ks1              = __half2float(ks[(key + 1) * Groups + g]);
                     } else {
-                        ks0 = __half2float(row_scale(S::KeyScales, key));
-                        ks1 = __half2float(row_scale(S::KeyScales, key + 1));
+                        ks0 = exact_key(key) ? 1.0f : __half2float(row_scale(S::KeyScales, key));
+                        ks1 = exact_key(key + 1) ? 1.0f : __half2float(row_scale(S::KeyScales, key + 1));
                     }
                     score[nt][0] = __fmaf_rn(ks0, acc[nt][0], score[nt][0]);
                     score[nt][1] = __fmaf_rn(ks1, acc[nt][1], score[nt][1]);
@@ -872,7 +929,7 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
                 const int key = lane >> 1, sub = lane & 1;
                 const unsigned char* vs = k_s + S::ValueScales + key * V::ScaleSlot;
                 bool exact              = false;
-                if constexpr (WindowRows) { exact = ((exact_rows_of(s) >> key) & 1U) != 0; }
+                if constexpr (WindowRows || WindowFp8) { exact = ((exact_rows_of(s) >> key) & 1U) != 0; }
 #pragma unroll
                 for (int half = 0; half < 2; ++half) {
 #pragma unroll
@@ -984,7 +1041,7 @@ __global__ void __launch_bounds__(PromptShape<Storage>::Warps * 32, Stages == 1 
     const auto compute = [&](int i, int s) {
         float score[2][4], pr[2][4];
         qk(s, score);
-        if constexpr (WindowRows) {
+        if constexpr (WindowRows || WindowFp8) {
             if (exact_rows_of(s) != 0) { load_exact_values(s); }
         }
         softmax(i, score, pr);

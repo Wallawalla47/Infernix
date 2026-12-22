@@ -233,7 +233,7 @@ void qsa_prepare(const QsaPrepareInputs& inputs, const QsaPrepareNorms& norms, T
                  Tensor& q_out, Tensor& index_q_out, cudaStream_t stream, void* attention_workspace = nullptr,
                  std::int32_t max_context = 0);
 
-/// Workspace of qsa_attention for `columns` columns of the given KV storage (k4v2 and nvfp4
+/// Workspace of qsa_attention for `columns` columns of the given KV storage (k4v2, nvfp4 and k8v4
 /// add the staging of a wide call's exact window rows).
 [[nodiscard]] std::size_t qsa_attention_workspace_bytes(const QsaGeometry& geometry,
                                                         std::int32_t columns,
@@ -244,9 +244,9 @@ void qsa_prepare(const QsaPrepareInputs& inputs, const QsaPrepareNorms& norms, T
 /// storage holds them (BF16 K, FP16 V), and a block table.
 [[nodiscard]] std::size_t qsa_attention_unpack_bytes(const QsaGeometry& geometry, std::int32_t max_context);
 
-/// The call's keys and values for k4v2, and for nvfp4 with an exact window, which qsa_attention
+/// The call's keys and values for k4v2, and for nvfp4 and k8v4 with an exact window, which qsa_attention
 /// appends itself: BF16 K (normalized, after RoPE) and V [head_dim, kv_heads, width, batch]. Both
-/// empty for an nvfp4 call whose rows qsa_prepare already appended.
+/// empty for an nvfp4 or k8v4 call whose rows qsa_prepare already appended.
 struct QsaAppend {
     Tensor k;
     Tensor v;
@@ -255,9 +255,9 @@ struct QsaAppend {
 /// q: BF16 [head_dim, heads, T] (normalized, rotated); index_q: BF16 [Di, index_heads, T] from
 /// qsa_index_query. out: BF16 [head_dim, heads, T]. The call's pooled keys are already in their
 /// plane. Keys and values:
-///   - every storage but k4v2, and nvfp4 with an exact window: already in the planes
+///   - every storage but k4v2, and nvfp4 and k8v4 with an exact window: already in the planes
 ///     (kv_cache_append_batch), `append` null;
-///   - those two: `append` holds them and the Op appends them (kv_cache_append_batch's encoding).
+///   - those three: `append` holds them and the Op appends them (kv_cache_append_batch's encoding).
 ///     With an exact window (layer.kv.window present; its `slots` gives each sequence's window row)
 ///     a key j of query p is read from its exact INT8-G64 row when j < kKVWindowSinkTokens or
 ///     j >= p - kKVWindowRecentTokens and the row's tag matches (core/paged_kv_storage.h):

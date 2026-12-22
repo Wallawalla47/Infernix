@@ -1,6 +1,7 @@
 #include "ops/softmax_attention/dense/causal_cache/k8v4/plan.h"
 #include "ops/softmax_attention/common/causal_cache_plan.h"
 #include "ops/softmax_attention/common/mxfp8_tiled_plan.h"
+#include "ops/softmax_attention/dense/causal_cache/nvfp4/window_prompt.h"
 #include <algorithm>
 
 namespace infernix::ops::detail {
@@ -31,13 +32,19 @@ K8V4KvCausalPlan make_k8v4_kv_causal_plan(int heads, int width, int batch, Causa
             plan.partition};
 }
 
-std::size_t k8v4_kv_workspace_bytes(int heads, int batch, int min_width, int max_width,
+std::size_t k8v4_kv_workspace_bytes(int heads, int kv_heads, int batch, int min_width, int max_width,
                                     CausalAttentionExecutionEnvelope envelope, int multiprocessor_count) {
     const std::size_t grouped =
         causal_cache_grouped_workspace_bytes(kK8V4Traits, heads, batch, min_width, max_width, envelope, multiprocessor_count);
-    return std::max(grouped, mxfp8_tiled_workspace_bytes(heads, std::max(min_width, kK8V4Traits.grouped_prefill_max_width + 1),
-                                                         max_width, envelope.max_visible_keys, multiprocessor_count,
-                                                         envelope.prompt_split_workspace_bytes));
+    const int first = std::max(min_width, kK8V4Traits.grouped_prefill_max_width + 1);
+    if (batch != 1 || max_width < first) { return grouped; }
+    // A tiled call's split partials, beside its stage of exact rows with a window.
+    return std::max({grouped,
+                     mxfp8_tiled_workspace_bytes(heads, first, max_width, envelope.max_visible_keys, multiprocessor_count,
+                                                 envelope.prompt_split_workspace_bytes),
+                     nvfp4_window_prompt_workspace_bytes(heads, kv_heads, first, max_width, envelope.max_visible_keys,
+                                                         multiprocessor_count, envelope.prompt_split_workspace_bytes,
+                                                         true)});
 }
 
 } // namespace infernix::ops::detail

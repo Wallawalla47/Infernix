@@ -35,6 +35,10 @@ struct Nvfp4TiledKeys {
 struct Nvfp4WindowTiledKeys : Nvfp4TiledKeys {
     static constexpr int kKeyLag = kKVWindowRecentTokens + 1;
 };
+// The same for E4M3 keys (K8V4).
+struct Fp8WindowTiledKeys : Fp8TiledKeys {
+    static constexpr int kKeyLag = kKVWindowRecentTokens + 1;
+};
 static_assert(kKVWindowSinkTokens == kPagedKVPageSize);
 
 // Each warp retains 16 query rows through QK (Keys: FP8 or NVFP4), softmax, and FP16 PV.

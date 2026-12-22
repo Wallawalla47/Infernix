@@ -11,7 +11,7 @@ namespace infernix {
 
 inline constexpr std::int32_t kD256KVCacheHeadDim = 256;
 
-// Exact recent-key window of the K4V2 (Q4KeyVq2Value) and NVFP4 formats. Every execution
+// Exact recent-key window of the K4V2 (Q4KeyVq2Value), NVFP4 and K8V4 (Fp8KeyNvfp4Value) formats. Every execution
 // row of a layer owns kKVWindowSlots INT8-G64 copies of rotated K and V rows: slots
 // [0, kKVWindowSinkTokens) hold positions below kKVWindowSinkTokens and the remaining
 // kKVWindowRingTokens slots hold position p >= kKVWindowSinkTokens at
@@ -31,7 +31,8 @@ inline constexpr std::int32_t kKVWindowGroups      = kD256KVCacheHeadDim / 64;
 static_assert(kKVWindowInlineWidth >= 64);
 
 [[nodiscard]] constexpr bool kv_storage_has_exact_window(KvCacheStorage storage) noexcept {
-    return storage == KvCacheStorage::Q4KeyVq2Value || storage == KvCacheStorage::Nvfp4Group16;
+    return storage == KvCacheStorage::Q4KeyVq2Value || storage == KvCacheStorage::Nvfp4Group16 ||
+           storage == KvCacheStorage::Fp8KeyNvfp4Value;
 }
 
 /** Physical data/scale planes for one K or V vector. */

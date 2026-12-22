@@ -619,14 +619,14 @@ DFlash/DFlash2 cyclic K/V uses its own `CyclicKVCacheLayerView` and modulo/windo
 page ID, block table or growing reservation. The model config determines its layer count, heads and
 window.
 
-### 9.3 The exact recent-key window of K4V2 and NVFP4
+### 9.3 The exact recent-key window of K4V2, NVFP4 and K8V4
 
-For K4V2 and NVFP4, every attention layer (the Main Text layers followed by the MTP layer) holds an exact
+For K4V2, NVFP4 and K8V4, every attention layer (the Main Text layers followed by the MTP layer) holds an exact
 window in each StateImage slot: 64 sink slots plus 1024 ring slots (the slot of position \(p\) is
 \(p<64\,?\,p:64+(p\bmod 1024)\)); each slot, KV head and K/V role has one row of rotated INT8-G64 values,
 4 FP16 group scales and a tag. K4V2's tag is an FNV-1a hash of (position, the stored code words, the scale
-bits), forced to be odd; NVFP4's names the position alone, \(2p+1\), as its readers load a key's slot in place of its
-codes, not beside them. A zero tag never matches, so zeroing the tags clears the window.
+bits), forced to be odd; NVFP4's and K8V4's name the position alone, \(2p+1\), as their readers load a key's slot in
+place of its codes, not beside them. A zero tag never matches, so zeroing the tags clears the window.
 
 The read rule ([`softmax_attention.h`](../../include/infernix/ops/softmax_attention.h)) depends only on
 position: a query at \(q\) reads the exact INT8-G64 row for sinks and for keys with \(j\ge q-768\) (keys
@@ -647,7 +647,7 @@ exactly one CTA, and merge combines all splits. The grouped kernel's key tile is
 per-block limit, and an 8-column CTA would lose its second block per SM (13-44 % slower, measured). Codes CTAs read only keys earlier than any
 query's window, so they run in parallel with the append as its programmatic dependent, while window
 CTAs first wait for the append to complete. K4V2's tag is self-validating, so trim, rollback, rejected
-drafts or leftover old content only fall back to codes and never read the wrong row. NVFP4's relies on the order of
+drafts or leftover old content only fall back to codes and never read the wrong row. NVFP4's and K8V4's rely on the order of
 writes instead: every append of a position writes its slot with the codes, before or in the call that first reads
 them, so a slot tagged \(2p+1\) holds the row last appended at \(p\). Calls of width at
 most 256 write the slots directly during append; wider prompt calls first write the window rows to
@@ -679,6 +679,14 @@ tiles take an exact key's K row into the space of its codes and its V row over i
 tiles holding the band take a second pass over the band's codes. A slot of another position is read from the codes; a
 prompt call wider than 192 columns stages every exact row first and there takes the INT8-G64 row of the decoded codes.
 
+K8V4's kernels do the same with 8-bit keys. The grouped kernel scores an exact key's INT8-G64 K row on INT8 tensor cores,
+with the query's INT8-G64 form beside its E4M3 one; so a pass reads either slots or codes, and a tile that holds both
+kinds takes one pass of each. The slots' K and V rows are gathered ahead of the tile, except in the 64-row kernel, whose
+shared memory has no room for the V rows: its warps read them from the slots as they expand values. A prompt call
+wider than 80 columns runs its exact pairs on the INT8 prompt kernel over the stage, as NVFP4's does, and the pairs read
+from codes on the MXFP8 tiled kernel. A K row whose slot holds another position scores as the INT8-G64 row of its decoded
+codes at every width.
+
 Rows of a draft tree's paths over one lane (Qwen4, Mistral 5 Nano) read the lane's window and keep the exact rows
 of their own columns in a held block; the accepted path's go to the window
 ([trees](tree-verification.md#n-gram-trees)).
@@ -694,6 +702,21 @@ window, .00184 and .00158 with it; `k4v2` .00367 and .00364. Speed with the wind
 arm, the order reversed): prompts -2.3 % at 4K and -1.1 % at 32K, decode -1.3 % and -0.5 %, a resumed turn's first
 token 0.8 to 2.4 ms later (3-6 %); INT8 on the same two builds moved by at most 0.2 %. The trimmed image makes a
 `k4v2` resume 4-6 % faster than the whole window did (31.3 to 29.6 ms at 2.7K tokens, 41.0 to 39.0 at 30K).
+
+K8V4 on the 27B (NVFP4, RTX 5090, 2026-12-22), the shipped kernels against a reference of `bf16` KV and exact
+arithmetic, mean KL divergence of prompts of 4K tokens (32 texts) and 32K (2 texts): `k8v4` .00613 and .00256 without
+the window, .00225 and .00104 with it, .00348 and .00141 with exact V rows alone; `nvfp4` .00228 and .00145, `fp8`
+.00374 and .00102, `int8` .00181 and .00099, `bf16` itself .00138 and .00031. On the decode path (64 forced tokens at
+four depths of the 32 texts) `k8v4` goes from .00349 to .00110, beside `nvfp4` .00136, `int8` .00102 and `bf16` .00078.
+Speed with the window against `k8v4` without it (two runs an arm, the order reversed): prompts -1.6 % at 4K and -1.2 %
+at 32K, decode -0.7 % and -0.8 %, a resumed turn's first token 1.4 to 1.8 ms later (5-7 %); the attention step of one
+column takes 10-30 % longer and that of eight 31-49 %, 13-20 % less than `nvfp4`'s at 32K and 128K keys. A first version
+that read the slots' V rows while it expanded them lost 2.6-2.8 % of decode at 32K; exact V rows alone, measured in that
+form only, lost 1.6 %. A DFlash2 round of seven drafts takes 1.3 % longer at 4K and 3.4 % at 32K (`nvfp4` with its
+window 0.9 % and 4.2 % longer than the same baseline). On Qwen4-35B-A3B Dense8, whose 8-bit activations set its KL (16
+texts of 4K), the window moves `k8v4` from .0902 to .0839 on prompts and from .0763 to .0789 on the decode path, beside
+`int8` .0862 and .0831. With a window the opt-in `prefill-groups` fast path of Qwen3.5 forms no groups on `k8v4`, as on
+the other windowed formats.
 
 ---
 
@@ -711,7 +734,7 @@ PagedKVLayerView
 ├── head_dim
 ├── num_kv_heads
 ├── storage
-└── window               K4V2 exact window of this sequence's slot (9.3); empty otherwise
+└── window               K4V2, NVFP4 or K8V4 exact window of this sequence's slot (9.3); empty otherwise
 ```
 
 The view contains only one layer's plane tensors and one block-table row. It contains no allocator

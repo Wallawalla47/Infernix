@@ -518,6 +518,7 @@ int main(int argc, char** argv) {
             for (const bool mtp : {false, true}) {
                 exercise_window(file, KvCacheStorage::Q4KeyVq2Value, "k4v2", mtp);
                 exercise_window(file, KvCacheStorage::Nvfp4Group16, "nvfp4", mtp);
+                exercise_window(file, KvCacheStorage::Fp8KeyNvfp4Value, "k8v4", mtp);
             }
             return 0;
         }

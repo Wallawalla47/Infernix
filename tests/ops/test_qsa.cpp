@@ -1206,16 +1206,18 @@ struct VqCase {
     bool paths = false; // the rows are paths over one lane: its pages up to the call, its window, their own held rows
 };
 
-// K4V2, and NVFP4 with its window: the Op appends the call's K/V itself. Before the call, every row's earlier
+// K4V2, and NVFP4 and K8V4 with their windows: the Op appends the call's K/V itself. Before the call, every row's earlier
 // positions hold random code rows; with a window, each slot of a position the queries may read exactly holds an
-// INT8 row whose tag matches (K4V2's the stored codes, NVFP4's the position) for three of four positions and is
+// INT8 row whose tag matches (K4V2's the stored codes, NVFP4's and K8V4's the position) for three of four positions and is
 // stale for the fourth (those keys must read their codes). After the call the paged rows and window are read back:
 // a query reads an earlier key exactly from the pre-call slot when its tag matched, and a call key from the call's
 // own exact row (its committed slot: every case's call fits the final kKVWindowRingTokens). Paths leave the window
 // as it was and their own rows in the held block; committing the last one then writes its slots and no other.
 void test_vq_attention(KvCacheStorage storage, const VqCase& c, std::uint32_t seed) {
     std::mt19937 rng(seed);
-    const bool nvfp4 = storage == KvCacheStorage::Nvfp4Group16;
+    const bool position_tags = storage != KvCacheStorage::Q4KeyVq2Value; // and NVFP4 value rows
+    const bool nvfp4_keys    = storage == KvCacheStorage::Nvfp4Group16;
+    const bool fp8_keys      = storage == KvCacheStorage::Fp8KeyNvfp4Value;
     const auto layout = infernix::paged_kv_storage_layout(storage, kD);
     const int kb = layout.key.data_leading_extent, vb = layout.value.data_leading_extent; // code bytes
     const int rows = static_cast<int>(c.starts.size()), width = c.width, columns = rows * width;
@@ -1238,20 +1240,23 @@ void test_vq_attention(KvCacheStorage storage, const VqCase& c, std::uint32_t se
 
     // Paged code rows and scales (random codes everywhere; the call's rows are rewritten): an FP16 a row, or NVFP4's
     // sixteen E4M3 as eight 16-bit words.
-    const int scale_words = nvfp4 ? 8 : 1;
+    const int key_words = nvfp4_keys ? 8 : 1, value_words = position_tags ? 8 : 1;
     const std::size_t paged_rows = static_cast<std::size_t>(kPage) * kKvHeads * pages;
     std::uniform_int_distribution<int> byte(0, 255);
     std::uniform_real_distribution<float> scale(0.004F, 0.012F);
     std::vector<std::uint8_t> kc(paged_rows * kb), vc(paged_rows * vb);
-    std::vector<std::uint16_t> ks(paged_rows * scale_words), vs(ks.size());
+    std::vector<std::uint16_t> ks(paged_rows * key_words), vs(paged_rows * value_words);
     for (auto& x : kc) { x = static_cast<std::uint8_t>(byte(rng)); }
+    if (fp8_keys) { // E4M3 keys: no NaN code
+        for (auto& x : kc) { x = (x & 0x7FU) == 0x7FU ? static_cast<std::uint8_t>(x - 1U) : x; }
+    }
     for (auto& x : vc) { x = static_cast<std::uint8_t>(byte(rng)); }
     std::uniform_int_distribution<int> group_code(0x18, 0x24); // 2^-4 .. 0.1875
-    const auto random_scale = [&] {
-        return nvfp4 ? static_cast<std::uint16_t>(group_code(rng) | (group_code(rng) << 8)) : to_fp16(scale(rng));
+    const auto random_scale = [&](int words) {
+        return words == 8 ? static_cast<std::uint16_t>(group_code(rng) | (group_code(rng) << 8)) : to_fp16(scale(rng));
     };
-    for (auto& x : ks) { x = random_scale(); }
-    for (auto& x : vs) { x = random_scale(); }
+    for (auto& x : ks) { x = random_scale(key_words); }
+    for (auto& x : vs) { x = random_scale(value_words); }
     if (c.paths) {
         // A path's first page of its own is a copy of the lane's.
         const auto copy_page = [&](auto& plane, std::size_t row_items, int to, int from) {
@@ -1262,12 +1267,16 @@ void test_vq_attention(KvCacheStorage storage, const VqCase& c, std::uint32_t se
         for (int r = 1; r < rows; ++r) {
             const int to = tables[r * pages_per_row + shared], from = tables[shared];
             copy_page(kc, kb, to, from), copy_page(vc, vb, to, from);
-            copy_page(ks, scale_words, to, from), copy_page(vs, scale_words, to, from);
+            copy_page(ks, key_words, to, from), copy_page(vs, value_words, to, from);
         }
     }
     const auto stored = [&](const std::vector<std::uint8_t>& codes, const std::vector<std::uint16_t>& scales, int bytes,
                             bool key, std::size_t row, int d) {
-        if (nvfp4) {
+        if (key && fp8_keys) {
+            const std::uint8_t code = codes[row * bytes + d];
+            return ((code & 0x80U) != 0 ? -1.0 : 1.0) * from_e4m3(code & 0x7FU) * from_fp16(scales[row]);
+        }
+        if (position_tags) {
             const auto* groups = reinterpret_cast<const std::uint8_t*>(scales.data()) + 16 * row;
             return from_e2m1((codes[row * bytes + d / 2] >> (4 * (d % 2))) & 0xFU) * from_e4m3(groups[d / 16]);
         }
@@ -1275,7 +1284,8 @@ void test_vq_attention(KvCacheStorage storage, const VqCase& c, std::uint32_t se
     };
     const auto tag_of = [&](int key, const std::vector<std::uint8_t>& codes, const std::vector<std::uint16_t>& scales,
                             int bytes, std::size_t row) {
-        return nvfp4 ? 2U * static_cast<std::uint32_t>(key) + 1U : window_tag(key, &codes[row * bytes], bytes, scales[row]);
+        return position_tags ? 2U * static_cast<std::uint32_t>(key) + 1U
+                             : window_tag(key, &codes[row * bytes], bytes, scales[row]);
     };
 
     // The window before the call: [256, slots, Hkv, rows] codes, [4, ...] scales, [2, ...] tags.
@@ -1335,7 +1345,7 @@ void test_vq_attention(KvCacheStorage storage, const VqCase& c, std::uint32_t se
     layer.kv.storage      = storage;
     layer.kv.head_dim     = kD;
     layer.kv.num_kv_heads = kKvHeads;
-    layer.kv.k_pages       = Tensor(dk.p, DType::U8, {kb, kPage, kKvHeads, pages});
+    layer.kv.k_pages       = Tensor(dk.p, layout.key.data_dtype, {kb, kPage, kKvHeads, pages});
     layer.kv.v_pages       = Tensor(dv.p, DType::U8, {vb, kPage, kKvHeads, pages});
     layer.kv.k_scale_pages = Tensor(dks.p, layout.key.scale_dtype, {layout.key.scale_leading_extent, kPage, kKvHeads, pages});
     layer.kv.v_scale_pages =
@@ -1397,8 +1407,8 @@ void test_vq_attention(KvCacheStorage storage, const VqCase& c, std::uint32_t se
         g_failures += held.verify_guards(tag + " held rows");
         const std::size_t n = static_cast<std::size_t>(columns) * kKvHeads;
         hk    = t::from_device<std::int8_t>(layer.held.k_codes.data, n * kD);
-        hv    = t::from_device<std::int8_t>(layer.held.v_codes.data, n * kD);
         hks   = t::from_device<std::uint16_t>(layer.held.k_scales.data, n * 4);
+        hv    = t::from_device<std::int8_t>(layer.held.v_codes.data, n * kD);
         hvs   = t::from_device<std::uint16_t>(layer.held.v_scales.data, n * 4);
         htags = t::from_device<std::int32_t>(layer.held.tags.data, n * 2);
     }
@@ -2173,7 +2183,7 @@ public:
             dflags_  = upload(std::vector<std::int32_t>(rows_, 0));
             drflags_ = upload(std::vector<std::int32_t>(rows_, 0));
         }
-        if (storage_ == KvCacheStorage::Nvfp4Group16) {
+        if (infernix::kv_storage_has_exact_window(storage_)) {
             // Every sequence's window in one block: slot rows as kv_window_rows_view lays them out.
             const auto bytes = infernix::kv_window_rows_bytes(infernix::kKVWindowSlots * rows_, kKvHeads);
             for (DeviceBuffer* b : {&dwindow_, &rwindow_}) {
@@ -2303,7 +2313,7 @@ public:
                                                          .storage       = storage_,
                                                          .window        = kv_layer.kv.window};
             const auto stage = ops::detail::qsa_attention_stage(workspace.p, kv_layer, g_index_geometry, columns, context);
-            ops::detail::kv_window_commit_nvfp4_launch(positions2, Tensor{}, table, target, stage, columns, nullptr);
+            ops::detail::kv_window_commit_launch(positions2, Tensor{}, table, target, stage, columns, nullptr);
         }
         synchronize("prepare");
         if (mode != Launch::KvOnly) {
@@ -2659,7 +2669,7 @@ private:
     std::vector<std::size_t> host_bytes_;
     DeviceBuffer lent_k_, lent_v_, lent_ks_, lent_vs_, spaces_pooled_;
     DeviceBuffer dflags_, drflags_;           // packed BF16: the calls' and the reference appends' flags
-    DeviceBuffer dwindow_, rwindow_;          // NVFP4: the calls' and the reference appends' windows
+    DeviceBuffer dwindow_, rwindow_;          // NVFP4, K8V4: the calls' and the reference appends' windows
     std::set<std::pair<int, int>> planted_;   // (sequence, position): an unpackable value row
     std::vector<int> tail_last_;
     std::set<std::pair<int, int>> written_;                               // (sequence, position)
@@ -2881,7 +2891,7 @@ void run_storage_part(KvCacheStorage storage, std::uint32_t prepare_seed) {
 // exact window (the prompt route from 86 columns of one row or 43 of two; a staged call wider
 // than kKVWindowInlineWidth), and decode and a prompt call without one.
 void run_vq_part(KvCacheStorage storage) {
-    const bool nvfp4        = storage == KvCacheStorage::Nvfp4Group16;
+    const bool codes_part   = storage != KvCacheStorage::Q4KeyVq2Value; // run_storage_part runs it without a window
     const VqCase vq_cases[] = {{"decode W=1 B=2 window", 1, {2050, 3001}, true},
                                {"verify W=5 B=1 window", 5, {4093}, true},
                                {"prefill W=40 B=1 window", 40, {2500}, true},
@@ -2896,8 +2906,8 @@ void run_vq_part(KvCacheStorage storage) {
                                {"decode W=1 B=1 codes only", 1, {3000}, false}};
     std::uint32_t seed = 71;
     for (const auto& c : vq_cases) {
-        // NVFP4 without a window takes no append (run_storage_part).
-        if (!nvfp4 || c.window) { test_vq_attention(storage, c, seed); }
+        // NVFP4 and K8V4 without a window take no append (run_storage_part).
+        if (!codes_part || c.window) { test_vq_attention(storage, c, seed); }
         ++seed;
     }
 }
@@ -3048,8 +3058,9 @@ void run_mqa_part() {
         test_attention(storage, {"MQA wave boundary", 170, {61}}, seed++);
         test_attention(storage, {"MQA full wave", 171, {2601}}, seed++);
     }
-    for (const auto storage : {KvCacheStorage::Q4KeyVq2Value, KvCacheStorage::Nvfp4Group16}) {
-        const bool codes = storage == KvCacheStorage::Q4KeyVq2Value; // the loop above runs NVFP4 without a window
+    for (const auto storage :
+         {KvCacheStorage::Q4KeyVq2Value, KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value}) {
+        const bool codes = storage == KvCacheStorage::Q4KeyVq2Value; // the loop above runs the others without a window
         test_vq_attention(storage, {"MQA decode", 1, {4051}, !codes}, seed++);
         test_vq_attention(storage, {"MQA verify window", 8, {2045, 2300}, true}, seed++);
         test_vq_attention(storage, {"MQA paths", 4, {2046, 2046, 2046}, true, true}, seed++);

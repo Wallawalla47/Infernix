@@ -58,11 +58,11 @@ struct KVCacheAppendPrefixExecutionEnvelope {
  * and V as Vq2. Their exact FP32 encoders (nearest codeword of a fixed 2^16-point codebook, or
  * nearest level, after normalizing the row to unit RMS; S = FP16_RNE(|y|^2 / <y, c>) so the
  * reconstruction is unbiased along y) are specified in ops/kv_cache/vq2_codec.cuh and
- * q4_lloyd_codec.cuh. A view of Q4KeyVq2Value or Nvfp4Group16 may carry an exact recent-key window
+ * q4_lloyd_codec.cuh. A view of Q4KeyVq2Value, Nvfp4Group16 or Fp8KeyNvfp4Value may carry an exact recent-key window
  * (PagedKVWindowView): the append also writes, for every position below kKVWindowSinkTokens and
  * every position within the final kKVWindowRingTokens of the call, that position's window slot
  * (the INT8-G64 codes of y and a tag: a hash of the position and the stored codes, for
- * Nvfp4Group16 2 * position + 1); no other slot changes.
+ * Nvfp4Group16 and Fp8KeyNvfp4Value 2 * position + 1); no other slot changes.
  *
  * Packed BF16 (Bf16Packed) represents exactly the BF16 cache mode's values - K as BF16, V as
  * FP16_RNE(BF16 input) - in 384 bytes a row and an 8-byte side record (the scale plane): per

@@ -177,7 +177,7 @@ void state_sizes(const m::TextConfig& cfg) {
         const auto payload = (c.row_bytes + 132) * 8 * 3 * 64;
         check(layout.main.payload_bytes() == payload && layout.draft->payload_bytes() == 1156 * 64,
               "physical capacity");
-        const bool window = kv_storage_has_exact_window(c.type); // k4v2 and nvfp4
+        const bool window = kv_storage_has_exact_window(c.type); // k4v2, nvfp4 and k8v4
         const std::size_t side = window ? 8 * 2 * 1088 * (512 + 16 + 8) : 0;
         const auto minimum = payload + 1156 * 64 + 32 * 2 * (S * 4 + C * 3 * 2) + side;
         check(layout.bytes >= minimum && layout.bytes < minimum + layout.main.planes.size() * 256,

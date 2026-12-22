@@ -1,6 +1,6 @@
 #pragma once
 
-// The exact-window read rule of QSA's kernels for the storages that have a window (k4v2 and nvfp4;
+// The exact-window read rule of QSA's kernels for the storages that have a window (k4v2, nvfp4 and k8v4;
 // core/paged_kv_storage.h, ops/kv_cache/kv_window.cuh), shared by the decode and prompt kernels.
 
 #include "core/paged_kv_storage.h"
@@ -31,8 +31,8 @@ __device__ __forceinline__ std::int64_t vq_staged_row(const QsaVqWindow& w, int 
     return (static_cast<std::int64_t>(sequence) * kv_heads + kv_head) * w.staged_width + column;
 }
 
-// Where an NVFP4 query reads key `key`: its codes (mode 0), or row `row` of the window planes (mode 1; the slot holds the
-// key, or the codes stand in for it) or of the call's staged rows (mode 2).
+// Where an NVFP4 or K8V4 query reads key `key`: its codes (mode 0), or row `row` of the window planes (mode 1; the slot
+// holds the key, or the codes stand in for it) or of the call's staged rows (mode 2).
 struct QsaExactRow {
     int mode;
     std::int64_t row;

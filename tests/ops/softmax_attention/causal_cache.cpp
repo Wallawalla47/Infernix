@@ -1902,10 +1902,11 @@ const char* cache_name(KvCacheStorage storage) {
     return "unknown";
 }
 
-// The call's peak is its query's bytes. NVFP4's query also holds the exact window's stage of a wide call, which these
-// cases, run without a window, leave unused (infernix_vq_attention_nvfp4_test runs it with one).
+// The call's peak is its query's bytes. NVFP4's and K8V4's queries also hold the exact window's stage of a wide call,
+// which these cases, run without a window, leave unused (infernix_vq_attention_{nvfp4,k8v4}_test run it with one).
 bool workspace_matches(KvCacheStorage storage, std::size_t peak, std::size_t query) {
-    return storage == KvCacheStorage::Nvfp4Group16 ? peak <= query : peak == query;
+    return storage == KvCacheStorage::Nvfp4Group16 || storage == KvCacheStorage::Fp8KeyNvfp4Value ? peak <= query
+                                                                                                  : peak == query;
 }
 
 ReductionCriterion storage_attention_criterion(KvCacheStorage storage) {

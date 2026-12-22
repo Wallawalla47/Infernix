@@ -24,7 +24,7 @@ configuration. [DFlash](dflash.md) owns the drafter and the chain round it exten
   n-gram trees do not.
 - Every KV storage (`bf16`, `int8`, `fp8`, `nvfp4`, `k8v4`, `k4v2`): each format's grouped
   and parallel verification attention applies per-row ancestor masks, and compaction moves every
-  stored plane. For `k4v2` and `nvfp4` it also moves each accepted column's exact-window slot in the
+  stored plane. For `k4v2`, `nvfp4` and `k8v4` it also moves each accepted column's exact-window slot in the
   row's StateImage slot, re-tagged for the destination position (cleared when the source slot no
   longer matches its codes).
 - Single FP8, NVFP4 or Q8 GDN input projections (the tree convolution reads ancestors from the

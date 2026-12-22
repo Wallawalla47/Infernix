@@ -295,7 +295,7 @@ StagedColumns stage_columns(Allocator& allocator, AttentionHeadGeometry geometry
 // column. Each row keeps the key partition and merge order its one-column call plans (for the
 // round's batch), and a row reads only keys at or before its own position, which the append wrote
 // exactly as the fused one-column append writes them; so every column's bits are unchanged. The
-// formats whose appended rows are independent per token take it, NVFP4's window slots with them (a
+// formats whose appended rows are independent per token take it, NVFP4's and K8V4's window slots with them (a
 // round's slots replace only keys a ring before it, which no column reads); K4V2 keeps the column
 // order. 27B NVFP4 DFlash2 7 drafts, --reproducible: +6.7 % decode (2026-10-28).
 constexpr std::int32_t kRowsPerCall = kMaximumBatchSize;
@@ -418,7 +418,7 @@ std::size_t causal_softmax_attention_workspace_capacity_bytes(
         if (cache_storage == KvCacheStorage::Q4KeyVq2Value)
             return detail::vq_kv_workspace_bytes(q_heads, geometry.kv_heads, batch_size, first,
                                                  last, routed);
-        return detail::k8v4_kv_workspace_bytes(q_heads, batch_size, first, last, routed, sms);
+        return detail::k8v4_kv_workspace_bytes(q_heads, geometry.kv_heads, batch_size, first, last, routed, sms);
     };
     if (!envelope.column_invariant || max_width == 1) {
         return routes(min_width, max_width, envelope);

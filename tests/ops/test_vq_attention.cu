@@ -1,16 +1,17 @@
-// Causal attention over the KV formats with an exact recent-key window (Q4KeyVq2Value, Nvfp4Group16) on every route:
-// grouped decode (W <= 8, one and several rows, masked columns), parallel verification widths,
-// verification trees, the wide prompt kernel with and without key splits, and the cached entry.
+// Causal attention over the KV formats with an exact recent-key window (Q4KeyVq2Value, Nvfp4Group16,
+// Fp8KeyNvfp4Value) on every route: grouped decode (W <= 8, one and several rows, masked columns), parallel
+// verification widths, verification trees, the wide prompt kernel with and without key splits, and the cached entry.
 //
 // The FP64 oracle reads the cache as the device stored it and applies the format's read rule per
 // query position q (softmax_attention.h): a sink key or a key at most kKVWindowRecentTokens before
 // q is read exactly (the call's own keys as the INT8-G64 rows of their rotated inputs, older keys
 // and a cached call's keys from their window slot when its tag matches: K4V2's the stored codes, NVFP4's
-// the position); every other key, including a call's own keys far enough before q, reads its stored codes
-// (K4V2: K's 4-bit level, V's codebook entry, times the row scale; NVFP4: E2M1 codes times E4M3 group
-// scales). Q is rotated exactly and the output inverse-rotated, in FP64. Some cases leave window slots
-// behind on purpose that do not match. After every call, the window it wrote or committed from staging is
-// checked: tags, and codes and scales bit for bit. --kv k4v2|nvfp4 runs one format, --quick fewer cases.
+// and K8V4's the position); every other key, including a call's own keys far enough before q, reads its
+// stored codes (K4V2: K's 4-bit level, V's codebook entry, times the row scale; NVFP4: E2M1 codes times
+// E4M3 group scales; K8V4: K's E4M3 codes times the row scale, V as NVFP4's). Q is rotated exactly and the
+// output inverse-rotated, in FP64. Some cases leave window slots behind on purpose that do not match. After
+// every call, the window it wrote or committed from staging is checked: tags, and codes and scales bit for
+// bit. --kv k4v2|nvfp4|k8v4 runs one format, --quick fewer cases.
 
 #include "ops/op_family.h"
 #include "core/arena.h"
@@ -57,7 +58,8 @@ constexpr int kSlots = kKVWindowSlots;
 // Native INT8 Q encoding dominates the kernels' error, as for the INT8-G64 cache.
 constexpr ReductionCriterion kCriterion{2.0e-2, 1.1e-3, 4.0e-2};
 // NVFP4 reads INT8-G64 rows and NVFP4 codes in one call: the looser term of each format's own criterion, and with the
-// 8-bit PV form that form's (tests/ops/softmax_attention/causal_cache.cpp).
+// 8-bit PV form that form's (tests/ops/softmax_attention/causal_cache.cpp). K8V4 is held to the same: its own 0.08 would
+// pass part of the cases of a kernel that ignored the window (0.046-0.092; the kernels stay under 0.010).
 constexpr ReductionCriterion kNvfp4Criterion{2.0e-2, 5.0e-3, 4.0e-2};
 constexpr ReductionCriterion kNvfp4Pv8Criterion{5.0e-2, 5.0e-3, 1.3e-1};
 
@@ -71,6 +73,9 @@ double e4m3(std::uint8_t code) {
     const int exponent = (code >> 3) & 0xf, mantissa = code & 7;
     return exponent == 0 ? std::ldexp(mantissa, -9) : std::ldexp(8 + mantissa, exponent - 10);
 }
+
+// A finite signed E4M3 code.
+double e4m3_signed(std::uint8_t code) { return (code & 0x80U) != 0 ? -e4m3(code & 0x7fU) : e4m3(code); }
 
 // The represented values of the INT8-G64 row of `y`.
 std::array<double, kDim> int8_row(const std::array<float, kDim>& y) {
@@ -103,11 +108,13 @@ struct Snapshot {
 class VqCache {
 public:
     VqCache(KvCacheStorage storage, int kv_heads, int max_context, int rows)
-        : storage_(storage), nvfp4_(storage == KvCacheStorage::Nvfp4Group16), kv_heads_(kv_heads), key_bytes_(128),
-          value_bytes_(nvfp4_ ? 128 : 64), scale_bytes_(nvfp4_ ? 16 : 2),
+        : storage_(storage), position_tags_(storage != KvCacheStorage::Q4KeyVq2Value), kv_heads_(kv_heads),
+          key_bytes_(storage == KvCacheStorage::Fp8KeyNvfp4Value ? 256 : 128),
+          value_bytes_(position_tags_ ? 128 : 64),
+          key_scale_bytes_(storage == KvCacheStorage::Nvfp4Group16 ? 16 : 2), scale_bytes_(position_tags_ ? 16 : 2),
           logical_((max_context + kPage - 1) / kPage), rows_(rows),
           physical_(rows * logical_ + 1), tables_(static_cast<std::size_t>(rows) * logical_),
-          k_(plane(key_bytes_)), v_(plane(value_bytes_)), ks_(plane(scale_bytes_)), vs_(plane(scale_bytes_)),
+          k_(plane(key_bytes_)), v_(plane(value_bytes_)), ks_(plane(key_scale_bytes_)), vs_(plane(scale_bytes_)),
           wk_(window(kDim)), wv_(window(kDim)), wks_(window(8)), wvs_(window(8)), wtags_(window(8)) {
         // Row r's logical page p lives on physical page 1 + r * logical + (logical - 1 - p).
         for (int r = 0; r < rows; ++r)
@@ -126,10 +133,11 @@ public:
 
     PagedKVBatchLayerView batch() {
         return {
-            .k_pages       = Tensor(k_.data(), DType::U8, {key_bytes_, kPage, kv_heads_, physical_}),
+            .k_pages       = Tensor(k_.data(), key_bytes_ == 256 ? DType::FP8_E4M3FN : DType::U8,
+                                    {key_bytes_, kPage, kv_heads_, physical_}),
             .v_pages       = Tensor(v_.data(), DType::U8, {value_bytes_, kPage, kv_heads_, physical_}),
-            .k_scale_pages = scales(ks_),
-            .v_scale_pages = scales(vs_),
+            .k_scale_pages = scales(ks_, key_scale_bytes_),
+            .v_scale_pages = scales(vs_, scale_bytes_),
             .block_tables  = Tensor(d_tables_.p, DType::I32, {logical_, rows_}),
             .head_dim      = kDim,
             .num_kv_heads  = kv_heads_,
@@ -167,7 +175,7 @@ public:
         Snapshot s;
         s.k    = read<std::uint8_t>(k_, plane(key_bytes_));
         s.v    = read<std::uint8_t>(v_, plane(value_bytes_));
-        s.ks   = read<std::uint16_t>(ks_, plane(scale_bytes_) / 2);
+        s.ks   = read<std::uint16_t>(ks_, plane(key_scale_bytes_) / 2);
         s.vs   = read<std::uint16_t>(vs_, plane(scale_bytes_) / 2);
         s.wk   = read<std::int8_t>(wk_, window(kDim));
         s.wv   = read<std::int8_t>(wv_, window(kDim));
@@ -184,7 +192,12 @@ public:
         const int bytes     = role == 0 ? key_bytes_ : value_bytes_;
         const auto& codes   = role ? s.v : s.k;
         std::array<double, kDim> out{};
-        if (nvfp4_) {
+        if (role == 0 && key_bytes_ == 256) {
+            const double scale = vq::f16_to_f32(s.ks[r]);
+            for (int d = 0; d < kDim; ++d) { out[d] = e4m3_signed(codes[r * bytes + d]) * scale; }
+            return out;
+        }
+        if (position_tags_) {
             const auto* groups = reinterpret_cast<const std::uint8_t*>((role ? s.vs : s.ks).data()) + 16 * r;
             for (int d = 0; d < kDim; ++d) {
                 out[d] = e2m1((codes[r * bytes + d / 2] >> (4 * (d & 1))) & 0xfU) * e4m3(groups[d / 16]);
@@ -220,7 +233,7 @@ public:
             (static_cast<std::size_t>(window_slot(row)) * kv_heads_ + head) * kSlots +
             vq::window_slot(position);
         std::uint32_t tag = 2U * static_cast<std::uint32_t>(position) + 1U;
-        if (!nvfp4_) {
+        if (!position_tags_) {
             const std::size_t r = page_row(row, head, position);
             const int bytes     = role == 0 ? key_bytes_ : value_bytes_;
             const auto& codes   = role ? s.v : s.k;
@@ -249,7 +262,9 @@ public:
         }
     }
 
-    bool nvfp4() const { return nvfp4_; }
+    const char* name() const { return kv_cache_cli_name(storage_); }
+    bool fp8_keys() const { return key_bytes_ == 256; }
+    bool position_tags() const { return position_tags_; } // a tag names its slot's position alone
     int kv_heads() const { return kv_heads_; }
     int window_slot(int row) const { return rows_ - 1 - row; }
 
@@ -266,8 +281,9 @@ private:
     std::size_t window(int bytes) const {
         return static_cast<std::size_t>(bytes) * kSlots * kv_heads_ * rows_;
     }
-    Tensor scales(GuardedDeviceBuffer& buffer) {
-        return Tensor(buffer.data(), nvfp4_ ? DType::U8 : DType::FP16, {nvfp4_ ? 16 : 1, kPage, kv_heads_, physical_});
+    Tensor scales(GuardedDeviceBuffer& buffer, int bytes) {
+        return Tensor(buffer.data(), bytes == 16 ? DType::U8 : DType::FP16,
+                      {bytes == 16 ? 16 : 1, kPage, kv_heads_, physical_});
     }
     std::size_t page_row(int row, int head, int position) const {
         const int page = tables_[static_cast<std::size_t>(row) * logical_ + position / kPage];
@@ -291,8 +307,8 @@ private:
     }
 
     KvCacheStorage storage_;
-    bool nvfp4_;
-    int kv_heads_, key_bytes_, value_bytes_, scale_bytes_, logical_, rows_, physical_;
+    bool position_tags_;
+    int kv_heads_, key_bytes_, value_bytes_, key_scale_bytes_, scale_bytes_, logical_, rows_, physical_;
     std::vector<std::int32_t> tables_;
     DeviceBuffer d_tables_, d_slots_;
     GuardedDeviceBuffer k_, v_, ks_, vs_, wk_, wv_, wks_, wvs_, wtags_;
@@ -363,8 +379,8 @@ int run_call(const Geometry& g, KvCacheStorage storage, const Call& c, const std
     const int capacity   = std::max(max_prefix + width + 70, c.envelope_keys);
     VqCache cache(storage, g.kv_heads, capacity, batch);
     for (int b = 0; b < batch; ++b) write_history(cache, b, c.prefix[b], c.seed * 131 + b);
-    if (stale_window && cache.nvfp4()) {
-        // Slots that hold no key: NVFP4's tag names a position, whose slot every append writes.
+    if (stale_window && cache.position_tags()) {
+        // Slots that hold no key: the tag names a position, whose slot every append writes.
         cache.clear_slots(0, c.prefix[0] - 500, c.prefix[0] - 100);
     } else if (stale_window) {
         // Rewrite pages [prefix - 500, prefix - 100) of row 0 without touching its window.
@@ -472,8 +488,9 @@ int run_call(const Geometry& g, KvCacheStorage storage, const Call& c, const std
         vq::hadamard(y);
         return int8_row(y);
     };
-    // NVFP4's wide calls stage every exact row, a key without a slot as the INT8-G64 row of its decoded codes.
-    const bool stages_codes = cache.nvfp4() && width > 192;
+    // NVFP4's and K8V4's wide calls stage every exact row, a key without a slot as the INT8-G64 row of its decoded
+    // codes.
+    const bool stages_codes = cache.position_tags() && width > (cache.fp8_keys() ? 80 : 192);
 
     // Oracle over evenly spaced valid columns of every row.
     std::vector<double> got, ref;
@@ -504,7 +521,8 @@ int run_call(const Geometry& g, KvCacheStorage storage, const Call& c, const std
                     // tag matches, and the codes otherwise.
                     if (!cache.slot_row(before, b, role, head, key, r)) {
                         r = cache.stored_row(after, b, role, head, key);
-                        if (stages_codes) {
+                        // K8V4 scores a key without its slot as that row at every width.
+                        if (stages_codes || (role == 0 && cache.fp8_keys())) {
                             std::array<float, kDim> decoded{};
                             for (int d = 0; d < kDim; ++d) decoded[d] = static_cast<float>(r[d]);
                             r = int8_row(decoded);
@@ -562,9 +580,11 @@ int run_call(const Geometry& g, KvCacheStorage storage, const Call& c, const std
             }
         }
     }
-    const std::string label = name + " " + g.name + (cache.nvfp4() ? " nvfp4" : " k4v2");
-    int failures = verify_reduction(label, got, ref,
-                                    !cache.nvfp4() ? kCriterion : c.prompt_pv8 ? kNvfp4Pv8Criterion : kNvfp4Criterion);
+    const std::string label = name + " " + g.name + " " + cache.name();
+    const ReductionCriterion criterion = !cache.position_tags() ? kCriterion
+                                         : c.prompt_pv8         ? kNvfp4Pv8Criterion
+                                                                : kNvfp4Criterion;
+    int failures = verify_reduction(label, got, ref, criterion);
     failures += dout.verify_guards((label + " output").c_str());
     failures += workspace_buffer.verify_guards((label + " workspace").c_str());
     if (workspace.used() != 0 || workspace.peak_used() > workspace_bytes) {
@@ -616,13 +636,14 @@ INFERNIX_OP_TEST(vq_attention) {
             only = "?";
         }
     }
-    if (!only.empty() && only != "k4v2" && only != "nvfp4") {
-        std::cerr << "usage: infernix_vq_attention_test [--kv k4v2|nvfp4] [--quick]\n";
+    if (!only.empty() && only != "k4v2" && only != "nvfp4" && only != "k8v4") {
+        std::cerr << "usage: infernix_vq_attention_test [--kv k4v2|nvfp4|k8v4] [--quick]\n";
         return 2;
     }
     int failures = 0;
-    for (const auto storage : {KvCacheStorage::Q4KeyVq2Value, KvCacheStorage::Nvfp4Group16}) {
-        const std::string format = storage == KvCacheStorage::Nvfp4Group16 ? "nvfp4" : "k4v2";
+    for (const auto storage :
+         {KvCacheStorage::Q4KeyVq2Value, KvCacheStorage::Nvfp4Group16, KvCacheStorage::Fp8KeyNvfp4Value}) {
+        const std::string format = kv_cache_cli_name(storage);
         if (!only.empty() && only != format) continue;
         for (const auto& g : kGeometries) {
             // Grouped decode: sinks only, inside the window, beyond the window, page crossings.

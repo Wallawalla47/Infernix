@@ -1,6 +1,6 @@
 #pragma once
 
-// Exact recent-key window of the K4V2 and NVFP4 KV formats (core/paged_kv_storage.h): slot addressing, the read
+// Exact recent-key window of the K4V2, NVFP4 and K8V4 KV formats (core/paged_kv_storage.h): slot addressing, the read
 // rule, the slot tags and the INT8-G64 row codec of a window slot.
 //
 // A slot of role r (0 = K, 1 = V) and position p holds INT8-G64 codes of the rotated row R*x
@@ -9,10 +9,10 @@
 //   * K4V2: kv_window_tag(p, persistent code words of that row, its FP16 scale bits). A reader recomputes it from the
 //     paged row it would otherwise decode and uses the slot only when both agree, so a slot left behind by another
 //     history, a rejected or compacted draft, or a trimmed tail is never read: no lifecycle event has to clear slots.
-//   * NVFP4: kv_window_position_tag(p). Its readers stage a slot in place of the row's codes, not beside them, so they
-//     check which position it holds. That the slot holds the position's current row follows from the order of writes: a
-//     position is appended, slot included, by the call that makes it live, after any draft that held it, and tree
-//     compaction moves slots with their rows (speculative_tree_compact_kv).
+//   * NVFP4 and K8V4: kv_window_position_tag(p). Their readers stage a slot in place of the row's codes, not beside
+//     them, so they check which position it holds. That the slot holds the position's current row follows from the
+//     order of writes: a position is appended, slot included, by the call that makes it live, after any draft that held
+//     it, and tree compaction moves slots with their rows (speculative_tree_compact_kv).
 // Either way a slot that does not match falls back to the row's codes.
 
 #include "core/paged_kv_storage.h"
@@ -87,7 +87,7 @@ __device__ __forceinline__ std::uint32_t kv_window_tag(int position, const std::
     return kv_window_tag_finish(hash, scale_bits);
 }
 
-// NVFP4's tag of a slot that holds `position`.
+// NVFP4's and K8V4's tag of a slot that holds `position`.
 __device__ __forceinline__ std::int32_t kv_window_position_tag(int position) { return position * 2 + 1; }
 
 // The read rule: query position `query` reads key `key` from its exact INT8-G64 row (a window slot,
@@ -168,7 +168,7 @@ __device__ __forceinline__ void kv_window_store_row(const KVWindowRow& row, std:
     }
 }
 
-// Writes the NVFP4 window slot of `position` (role 0 = K, 1 = V) in window row `window_row`.
+// Writes the NVFP4 or K8V4 window slot of `position` (role 0 = K, 1 = V) in window row `window_row`.
 template <int KVHeads>
 __device__ __forceinline__ void kv_window_store_slot(const KVWindowPlanes& window, int window_row, int kv_head,
                                                      int position, int role, const KVWindowRow& row, int lane) {

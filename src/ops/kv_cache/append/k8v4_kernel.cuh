@@ -2,11 +2,13 @@
 
 // Asymmetric K8V4 append kernel. K uses the existing row-256 E4M3 cache codec; V uses the
 // group-16 packed E2M1 cache codec. Both operands receive the fixed FP32 D256 Hadamard rotation.
+// With a window the rows' exact INT8-G64 copies go to their slot or stage rows (window_append.cuh).
 
 #include "ops/common/memory.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/kernel/paged_kv_address.cuh"
 #include "ops/kv_cache/append/geometry.cuh"
+#include "ops/kv_cache/append/window_append.cuh"
 #include "ops/kv_cache/fp8_e4m3_row_codec.cuh"
 #include "ops/kv_cache/hadamard_d256.cuh"
 #include "ops/kv_cache/nvfp4_group16_codec.cuh"
@@ -23,8 +25,9 @@ template <typename Geometry>
 __device__ __forceinline__ void kv_cache_append_full_k8v4_row(
     const __nv_bfloat16* __restrict__ k, const __nv_bfloat16* __restrict__ v,
     std::uint8_t* __restrict__ cache_k, std::uint8_t* __restrict__ cache_v,
-    __half* __restrict__ scale_k, std::uint8_t* __restrict__ scale_v, int token, int kv_head,
-    int physical_page, int page_offset, int lane, float* scratch) {
+    __half* __restrict__ scale_k, std::uint8_t* __restrict__ scale_v, const KVCacheAppendWindow& window,
+    int batch, int token, int tokens, int kv_head, int physical_page, int position, int lane, float* scratch) {
+    const int page_offset = position & kPagedKVPageMask;
     constexpr unsigned FullMask = 0xffffffffU;
     float values[8];
     float local_absmax = 0.0F;
@@ -47,6 +50,7 @@ __device__ __forceinline__ void kv_cache_append_full_k8v4_row(
         scale_k[kv_cache_fp8_scale_index<Geometry>(physical_page, kv_head, page_offset)] =
             k_quant.scale;
     }
+    kv_cache_store_window<Geometry::KVHeads>(window, batch, values, token, tokens, kv_head, position, 0, lane);
 
 #pragma unroll
     for (int r = 0; r < 8; ++r) {
@@ -65,6 +69,7 @@ __device__ __forceinline__ void kv_cache_append_full_k8v4_row(
         scale_v[kv_cache_nvfp4_scale_index<Geometry>(physical_page, kv_head, lane, page_offset)] =
             quantized.scale;
     }
+    kv_cache_store_window<Geometry::KVHeads>(window, batch, values, token, tokens, kv_head, position, 1, lane);
 }
 
 template <typename Geometry, typename Metadata, bool MultiBatch = false>
@@ -75,9 +80,11 @@ __launch_bounds__(256) __global__
                                           Metadata metadata, std::uint8_t* __restrict__ cache_k,
                                           std::uint8_t* __restrict__ cache_v,
                                           __half* __restrict__ scale_k,
-                                          std::uint8_t* __restrict__ scale_v, std::int32_t width) {
+                                          std::uint8_t* __restrict__ scale_v, std::int32_t width,
+                                          KVCacheAppendWindow window) {
+    int batch = 0;
     if constexpr (MultiBatch) {
-        const int batch = blockIdx.z;
+        batch = blockIdx.z;
         metadata.table_rows += batch;
         if (metadata.valid_columns) metadata.valid_columns += batch;
         const auto offset = static_cast<std::int64_t>(batch) * width * 256 * Geometry::KVHeads;
@@ -101,9 +108,8 @@ __launch_bounds__(256) __global__
     const std::int32_t* block_table = metadata.block_table();
     int physical_page               = lane == 0 ? paged_kv_physical_page(block_table, position) : 0;
     physical_page                   = __shfl_sync(FullMask, physical_page, 0);
-    kv_cache_append_full_k8v4_row<Geometry>(k, v, cache_k, cache_v, scale_k, scale_v, token,
-                                            kv_head, physical_page, position & kPagedKVPageMask,
-                                            lane, scratch[warp]);
+    kv_cache_append_full_k8v4_row<Geometry>(k, v, cache_k, cache_v, scale_k, scale_v, window, batch, token, tokens,
+                                            kv_head, physical_page, position, lane, scratch[warp]);
 }
 
 template <typename Geometry, typename Metadata>
@@ -111,7 +117,8 @@ __launch_bounds__(256) __global__ void kv_cache_append_full_k8v4_page_kernel(
     const __nv_bfloat16* __restrict__ k, const __nv_bfloat16* __restrict__ v,
     const std::int32_t* __restrict__ positions, Metadata metadata,
     std::uint8_t* __restrict__ cache_k, std::uint8_t* __restrict__ cache_v,
-    __half* __restrict__ scale_k, std::uint8_t* __restrict__ scale_v, std::int32_t width) {
+    __half* __restrict__ scale_k, std::uint8_t* __restrict__ scale_v, std::int32_t width,
+    KVCacheAppendWindow window) {
     constexpr int Warps         = 8;
     constexpr int TokensPerTile = 8;
     constexpr unsigned FullMask = 0xffffffffU;
@@ -131,9 +138,8 @@ __launch_bounds__(256) __global__ void kv_cache_append_full_k8v4_page_kernel(
     int physical_page  = lane == 0 ? block_table[tile_position >> kPagedKVPageShift] : 0;
     physical_page      = __shfl_sync(FullMask, physical_page, 0);
     const int position = base_position + token;
-    kv_cache_append_full_k8v4_row<Geometry>(k, v, cache_k, cache_v, scale_k, scale_v, token,
-                                            kv_head, physical_page, position & kPagedKVPageMask,
-                                            lane, scratch[warp]);
+    kv_cache_append_full_k8v4_row<Geometry>(k, v, cache_k, cache_v, scale_k, scale_v, window, 0, token, tokens,
+                                            kv_head, physical_page, position, lane, scratch[warp]);
 }
 
 } // namespace infernix::ops

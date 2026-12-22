@@ -15,10 +15,10 @@ void kv_cache_append_launch(const Tensor& k, const Tensor& v, const Tensor& posi
 void kv_cache_append_nvfp4_launch(const Tensor& k, const Tensor& v, const Tensor& positions,
                                   PagedKVLayerView cache, cudaStream_t stream);
 
-// The NVFP4 appends also write the exact window rows of the call's sinks and last kKVWindowRingTokens columns, when the
-// cache has a window. With `stage` (one sequence) every column's row goes to its stage row instead; the wide call then
-// fills the rest of the stage with kv_window_stage_nvfp4_launch, attends, and moves its rows into their slots with
-// kv_window_commit_nvfp4_launch.
+// The NVFP4 and K8V4 appends also write the exact window rows of the call's sinks and last kKVWindowRingTokens columns,
+// when the cache has a window. With `stage` (one sequence) every column's row goes to its stage row instead; the wide
+// call then fills the rest of the stage with kv_window_stage_launch, attends, and moves its rows into their slots with
+// kv_window_commit_launch.
 void kv_cache_append_nvfp4_batch_launch(const Tensor& k, const Tensor& v, const Tensor& positions,
                                         const Tensor& valid_columns, const Tensor& table_rows,
                                         PagedKVBatchLayerView cache, cudaStream_t stream,
@@ -26,13 +26,13 @@ void kv_cache_append_nvfp4_batch_launch(const Tensor& k, const Tensor& v, const 
 
 // `own_columns`: also the call's own keys, which an earlier append wrote (a cached call). valid_columns and table_rows
 // may be empty.
-void kv_window_stage_nvfp4_launch(const Tensor& positions, const Tensor& valid_columns, const Tensor& table_rows,
-                                  const PagedKVBatchLayerView& cache, const KVWindowStage& stage, std::int32_t width,
-                                  bool own_columns, cudaStream_t stream);
+void kv_window_stage_launch(const Tensor& positions, const Tensor& valid_columns, const Tensor& table_rows,
+                            const PagedKVBatchLayerView& cache, const KVWindowStage& stage, std::int32_t width,
+                            bool own_columns, cudaStream_t stream);
 
-void kv_window_commit_nvfp4_launch(const Tensor& positions, const Tensor& valid_columns, const Tensor& table_rows,
-                                   const PagedKVBatchLayerView& cache, const KVWindowStage& stage,
-                                   std::int32_t width, cudaStream_t stream);
+void kv_window_commit_launch(const Tensor& positions, const Tensor& valid_columns, const Tensor& table_rows,
+                             const PagedKVBatchLayerView& cache, const KVWindowStage& stage, std::int32_t width,
+                             cudaStream_t stream);
 
 void kv_cache_append_k8v4_launch(const Tensor& k, const Tensor& v, const Tensor& positions,
                                  PagedKVLayerView cache, cudaStream_t stream);
@@ -48,7 +48,8 @@ void kv_cache_append_bf16p_batch_launch(const Tensor& k, const Tensor& v, const 
 
 void kv_cache_append_k8v4_batch_launch(const Tensor& k, const Tensor& v, const Tensor& positions,
                                        const Tensor& valid_columns, const Tensor& table_rows,
-                                       PagedKVBatchLayerView cache, cudaStream_t stream);
+                                       PagedKVBatchLayerView cache, cudaStream_t stream,
+                                       const KVWindowStage* stage = nullptr);
 
 // Per-call window staging of a vector-quantized append: every column's INT8-G64 window row
 // ([256, width, Hkv, batch] codes and [4, width, Hkv, batch] scales per role) and its K/V tags

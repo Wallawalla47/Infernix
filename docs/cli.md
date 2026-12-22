@@ -674,7 +674,7 @@ Qwen3.8-27B NVFP4, YaRN 4 decoded 106 against 207 tok/s with it, YaRN 2 135 agai
 `--max-context`; generation stops at the remaining context capacity when necessary.
 Per token and KV head, K+V take 1024 bytes as `bf16`, 528 as `int8`, 516 as `fp8`, 402 as `k8v4`,
 288 as `nvfp4` and 196 as `k4v2`. `k4v2` stores 4-bit K and 2-bit vector-quantized V (one
-16-bit code per 8 rotated values). `nvfp4` and `k4v2` read the attention
+16-bit code per 8 rotated values). `nvfp4`, `k8v4` and `k4v2` read the attention
 sinks (the first 64 keys) and the most recent 768 keys from a per-sequence INT8 window, about 40 MB per state
 slot for the 27B models, which every running request and every Device snapshot slot holds; a prefix-cache snapshot in
 RAM or on the SSD takes 30 MB of it. Inkling 2 and Muse Glimmer 1.5 have their own KV layouts and no such window.

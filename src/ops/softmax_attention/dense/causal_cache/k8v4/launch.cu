@@ -51,7 +51,18 @@ void k8v4_kv_append_attention(const Tensor& q, const Tensor& k, const Tensor& v,
     if (tree != nullptr && plan.family == K8V4KvFamily::Tiled)
         throw std::invalid_argument("K8V4 attention: a verification tree needs the "
                                     "grouped routes");
-    if (plan.family != K8V4KvFamily::Grouped) {
+    if (plan.family == K8V4KvFamily::Tiled && cache.window.present()) {
+        // The call reads its exact keys from one stage: the slots' rows, and its own, which replace slots only once
+        // the attention has read them.
+        const auto p     = make_causal_operands(q, positions, out, scale, envelope.max_visible_keys);
+        const auto view  = make_quantized_causal_cache_view<K8V4KvCacheView<false>>(cache, &valid, &rows);
+        auto scope       = workspace.scope();
+        const auto stage = allocate_kv_window_stage(workspace, q.ne[2], cache.num_kv_heads);
+        kv_cache_append_k8v4_batch_launch(k, v, positions, valid, rows, cache, stream, &stage);
+        kv_window_stage_launch(positions, valid, rows, cache, stage, q.ne[2], false, stream);
+        k8v4_kv_window_prompt_attention(p, view, stage, envelope, workspace, execution);
+        kv_window_commit_launch(positions, valid, rows, cache, stage, q.ne[2], stream);
+    } else if (plan.family != K8V4KvFamily::Grouped) {
         kv_cache_append_batch_launch(k, v, positions, valid, rows, cache, stream);
         const auto p = make_causal_operands(q, positions, out, scale, envelope.max_visible_keys);
         auto view = make_quantized_causal_cache_view<K8V4KvCacheView<false>>(cache, &valid, &rows);
@@ -77,12 +88,18 @@ void k8v4_kv_cached_attention(const Tensor& q, const Tensor& positions, float sc
     const auto plan =
         make_k8v4_kv_causal_plan(q.ne[1], q.ne[2], 1, envelope, execution.multiprocessor_count);
     const auto view = single_row_paged_kv_batch_view(cache);
-    if (plan.family == K8V4KvFamily::Tiled)
-        k8v4_kv_tiled_attention(
-            make_causal_operands(q, positions, out, scale, envelope.max_visible_keys),
-            make_quantized_causal_cache_view<K8V4KvCacheView<false>>(view), plan.partition,
-            envelope.fast_prompt_pv8, workspace, stream);
-    else if (plan.family == K8V4KvFamily::ParallelGrouped)
+    if (plan.family == K8V4KvFamily::Tiled) {
+        auto scope        = workspace.scope();
+        const auto p      = make_causal_operands(q, positions, out, scale, envelope.max_visible_keys);
+        const auto cached = make_quantized_causal_cache_view<K8V4KvCacheView<false>>(view);
+        if (view.window.present()) {
+            const auto stage = allocate_kv_window_stage(workspace, q.ne[2], view.num_kv_heads);
+            kv_window_stage_launch(positions, Tensor{}, Tensor{}, view, stage, q.ne[2], true, stream);
+            k8v4_kv_window_prompt_attention(p, cached, stage, envelope, workspace, execution);
+        } else {
+            k8v4_kv_tiled_attention(p, cached, plan.partition, envelope.fast_prompt_pv8, workspace, stream);
+        }
+    } else if (plan.family == K8V4KvFamily::ParallelGrouped)
         execute_parallel(make_causal_operands(q, positions, out, scale, envelope.max_visible_keys),
                          make_quantized_causal_cache_view<K8V4KvCacheView<false>>(view), plan,
                          workspace, stream);

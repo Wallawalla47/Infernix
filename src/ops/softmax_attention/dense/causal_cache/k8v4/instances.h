@@ -12,7 +12,7 @@ struct K8V4KvGroupedInstance {
                                               kRowTiles == 4   ? 16
                                                               : kRowTiles == 3 ? 12
                                                                                : 8,
-                                              Tokens == 1 ? 32 : 64, Tokens == 1 ? 2 : 1>;
+                                              Tokens == 1 ? 32 : 64, Tokens == 1 ? 2 : 1, kRowTiles < 4>;
     using Merge                    = K8V4KvMergeSchedule;
 };
 

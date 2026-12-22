@@ -1,6 +1,7 @@
 // A chain is a different physical execution of the same sampled requests.
 // Compare to the public plain route, including across a page boundary.
 #include "infernix/engine.h"
+#include "core/paged_kv_storage.h"
 #include "core/weight_view.h"
 #include "models/mistral5/program/program.h"
 #include "runtime/contract/execution.h"
@@ -274,7 +275,7 @@ void concurrent_chain(EngineOptions options, KvCacheStorage storage, unsigned de
     options.kv_cache = storage;
     options.max_concurrency = 1;
     options.prefill_chunk = 128;
-    const bool window = storage == KvCacheStorage::Q4KeyVq2Value;
+    const bool window = kv_storage_has_exact_window(storage); // the ring wraps
     if (window) { options.max_context = 1152; }
     Trial wrap;
     std::vector<ConstrainedDraw> reference;
@@ -521,12 +522,13 @@ void draft_rows(const char* path) {
     options.speculative.ngram_draft_tokens = 7;
     options.speculative.ngram_tree_nodes = 16;
     models::mistral5::testing::set_always_trees(true);
-    // K4V2 and NVFP4 have an exact window, whose rows each path keeps to itself until one is accepted.
-    constexpr std::array<std::pair<KvCacheStorage, int>, 5> kTrees{{{KvCacheStorage::Int8Group64, 1},
+    // K4V2, NVFP4 and K8V4 have an exact window, whose rows each path keeps to itself until one is accepted.
+    constexpr std::array<std::pair<KvCacheStorage, int>, 6> kTrees{{{KvCacheStorage::Int8Group64, 1},
                                                                     {KvCacheStorage::Int8Group64, 2},
                                                                     {KvCacheStorage::Q4KeyVq2Value, 2},
                                                                     {KvCacheStorage::Nvfp4Group16, 1},
-                                                                    {KvCacheStorage::Nvfp4Group16, 2}}};
+                                                                    {KvCacheStorage::Nvfp4Group16, 2},
+                                                                    {KvCacheStorage::Fp8KeyNvfp4Value, 2}}};
     for (const auto& [kv, lanes] : kTrees) {
         options.kv_cache = kv;
         options.max_concurrency = lanes;

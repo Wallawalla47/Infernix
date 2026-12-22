@@ -175,11 +175,11 @@ infernix_add_real_case(infernix_qwen3_5_resume_cold_real_test
   LIBRARIES infernix_engine
   ARGS mtp dflash2)
 
-# The KV formats with an exact window (k4v2, nvfp4), no drafter. hybrid_prefix: a generation prompt's trimmed last layer
+# The KV formats with an exact window (k4v2, nvfp4, k8v4), no drafter. hybrid_prefix: a generation prompt's trimmed last layer
 # stores its skipped columns through the batched append, which finds the window's row by slot (it failed every such
 # prompt from 2026-11-12 to 11-17), and pair windows (hybrid spec §7.10). hybrid_restore: a snapshot, which holds only
 # the window rows a resume reads, restores exactly.
-foreach(kv k4v2 nvfp4)
+foreach(kv k4v2 nvfp4 k8v4)
   infernix_add_real_case(infernix_qwen3_5_hybrid_prefix_${kv}_real_test FAMILY qwen3_5 MEMBER hybrid_prefix SOLO)
   set_tests_properties(infernix_qwen3_5_hybrid_prefix_${kv}_real_test PROPERTIES
     ENVIRONMENT "INFERNIX_HYBRID_KV_DTYPE=${kv};INFERNIX_HYBRID_REAL_SCENARIO=pair-window")

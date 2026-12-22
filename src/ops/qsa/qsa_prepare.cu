@@ -81,7 +81,7 @@ struct PrepareArgs {
     void* v_scales;
     bf16* pooled;
     std::int32_t* unpackable; // packed BF16: one flag a table row (QsaKVLayer::kv), or null
-    KVCacheNvfp4Window window; // NVFP4: where the rows' exact copies go
+    KVCacheAppendWindow window; // NVFP4 and K8V4: where the rows' exact copies go
     QsaPageSpaces spaces;
     std::int32_t table_stride;
     std::int32_t columns;
@@ -287,10 +287,8 @@ __device__ __forceinline__ void prepare_kv(const PrepareArgs& a, int column, int
             store_nvfp4_row<Geometry>(value, static_cast<std::uint8_t*>(a.v_pages),
                                       static_cast<std::uint8_t*>(a.v_scales), page, head, slot, lane, scratch);
             const int token = column - sequence * a.width;
-            kv_cache_nvfp4_store_window<Geometry::KVHeads>(a.window, sequence, key, token, a.width, head, position, 0,
-                                                           lane);
-            kv_cache_nvfp4_store_window<Geometry::KVHeads>(a.window, sequence, value, token, a.width, head, position,
-                                                           1, lane);
+            kv_cache_store_window<Geometry::KVHeads>(a.window, sequence, key, token, a.width, head, position, 0, lane);
+            kv_cache_store_window<Geometry::KVHeads>(a.window, sequence, value, token, a.width, head, position, 1, lane);
         } else {
             static_assert(Storage == KvCacheStorage::Fp8KeyNvfp4Value, "a storage without a fused prepare");
             store_fp8_row<Geometry>(key, static_cast<std::uint8_t*>(a.k_pages), static_cast<__half*>(a.k_scales),
@@ -298,6 +296,9 @@ __device__ __forceinline__ void prepare_kv(const PrepareArgs& a, int column, int
             normalized_hadamard_d256_inplace(value, lane);
             store_nvfp4_row<Geometry>(value, static_cast<std::uint8_t*>(a.v_pages),
                                       static_cast<std::uint8_t*>(a.v_scales), page, head, slot, lane, scratch);
+            const int token = column - sequence * a.width;
+            kv_cache_store_window<Geometry::KVHeads>(a.window, sequence, key, token, a.width, head, position, 0, lane);
+            kv_cache_store_window<Geometry::KVHeads>(a.window, sequence, value, token, a.width, head, position, 1, lane);
         }
     }
 }
@@ -589,7 +590,7 @@ void qsa_prepare(const QsaPrepareInputs& inputs, const QsaPrepareNorms& norms, T
     args.v_scales         = layer.kv.v_scale_pages.data;
     args.pooled           = static_cast<bf16*>(layer.pooled_pages.data);
     args.unpackable       = layer.kv.unpackable;
-    if (storage == KvCacheStorage::Nvfp4Group16 && layer.kv.window.present()) {
+    if (kv_storage_has_exact_window(storage) && layer.kv.window.present()) {
         require(dense(layer.kv.window.slots, DType::I32, {batch.batch}),
                 "the window's slots give each sequence's window row");
         args.window.planes = make_kv_window_planes(layer.kv.window);
