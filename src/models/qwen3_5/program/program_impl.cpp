@@ -776,6 +776,10 @@ ScoreResult ProgramImpl::causal_score(PreparedPromptData&& prompt, std::uint32_t
                 0,
                 nullptr};
             schedule_state.hidden_states = hidden_sink ? &*hidden_sink : nullptr;
+            // --dynamic-lora: raw tokens meet no gate, so they run the stock model.
+            if (parameters.model.options().dynamic_lora) {
+                schedule_state.ablate_cut_call = execution::AblateCutCall::None;
+            }
             mark_workspace_usage(workspace_plan.text_prefill);
             // Offloaded experts: each scored pass is a prompt pass of lane 0.
             execution::OffloadedCall offload_call;

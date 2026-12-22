@@ -233,6 +233,8 @@ infernix_add_real_case(infernix_qwen3_5_lossless_real_test
   FAMILY qwen3_5
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_engine_lossless_real.cpp"
   LIBRARIES infernix_engine)
+# A wide prompt call's logged experts on the offloaded artifact (the 122B-A10B).
+infernix_add_real_case(infernix_qwen3_5_lossless_offloaded_real_test FAMILY qwen3_5 MEMBER lossless ARGS offloaded SOLO)
 
 infernix_add_real_case(infernix_qwen3_5_lossless_generation_real_test
   FAMILY qwen3_5
@@ -488,6 +490,12 @@ add_test(NAME infernix_qwen3_5_tool_schema_oracle_test
     "INFERNIX_TOOL_PROBE=$<TARGET_FILE:infernix_qwen3_5_tool_constraints_test>"
     ${Python3_EXECUTABLE} -B "${CMAKE_CURRENT_LIST_DIR}/test_tool_schema.py")
 set_property(TEST infernix_qwen3_5_tool_schema_oracle_test APPEND PROPERTY LABELS cpu)
+
+# --lora's down_proj term on a feed-forward with a Q6 gate/up (synthetic weights).
+infernix_add_test(infernix_qwen3_5_ffn_lora_test GPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ffn_lora.cpp"
+  LIBRARIES infernix_model_runtime infernix_ops)
+set_tests_properties(infernix_qwen3_5_ffn_lora_test PROPERTIES SKIP_RETURN_CODE 77)
 
 infernix_add_test(infernix_qwen3_5_text_qk_norm_rope_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_text_qk_norm_rope.cpp"

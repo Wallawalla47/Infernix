@@ -3,20 +3,134 @@
 // positions bit-identically to a longer one (so no output depends on the call's width: the
 // projections' 512-column chunks and the MLP/MoE 4,096-column passes are crossed); log-probabilities
 // are valid and a repeated text is predicted well.
+//
+// `offloaded` (INFERNIX_TEST_OFFLOADED_ARTIFACT, the 122B-A10B): a call wider than the MoE's 4,096-column passes logs
+// every column's experts, not its last pass's: the route trace of a 5,000-token prompt in one call holds the experts of
+// the same prompt in calls of 4,096, and the next token is the same.
 
 #include "real_family.h"
+#include "real_test_artifact.h"
+#include "test_temp_path.h"
 #include "models/engine_host.h"
 #include "infernix/engine.h"
 
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
 #include <iostream>
+#include <iterator>
+#include <optional>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
-INFERNIX_REAL_TEST(lossless) {
+namespace {
+
+// The experts each prompt column chose, [layer][column * top_k], from a route trace (runtime/expert_offload/route_trace.h).
+std::vector<std::vector<std::int32_t>> prompt_routes(const std::filesystem::path& path) {
+    std::ifstream in(path, std::ios::binary);
+    const std::vector<char> bytes{std::istreambuf_iterator<char>(in), std::istreambuf_iterator<char>()};
+    const auto word = [&](std::size_t at) {
+        std::uint32_t value = 0;
+        if (at + 4 > bytes.size()) { throw std::runtime_error("the route trace is cut short"); }
+        std::memcpy(&value, bytes.data() + at, 4);
+        return value;
+    };
+    if (bytes.size() < 64 || std::memcmp(bytes.data(), "NRTRACE1", 8) != 0) { throw std::runtime_error("no route trace was written"); }
+    const std::size_t layers = word(12), top_k = word(20);
+    std::vector<std::vector<std::int32_t>> out(layers);
+    for (std::size_t at = 64; at < bytes.size();) {
+        const std::uint32_t kind = word(at), columns = word(at + 4), rows = word(at + 8);
+        at += 32;
+        if (kind > 3) { continue; } // a graph or a phase: no payload
+        at += 4ULL * rows + (columns + 3ULL) / 4 * 4;
+        const std::size_t count = top_k * columns;
+        for (std::size_t layer = 0; layer < layers; ++layer, at += 4 * count) {
+            if (kind != 0) { continue; }
+            if (at + 4 * count > bytes.size()) { throw std::runtime_error("the route trace is cut short"); }
+            const std::size_t before = out[layer].size();
+            out[layer].resize(before + count);
+            std::memcpy(out[layer].data() + before, bytes.data() + at, 4 * count);
+        }
+    }
+    return out;
+}
+
+int logged_routes(const char* artifact) {
+    constexpr std::uint32_t kTokens = 5000;
+    std::vector<std::vector<std::vector<std::int32_t>>> routes;
+    std::vector<std::vector<infernix::TokenId>> replies;
+    for (const std::uint32_t chunk : {4096U, 8192U}) {
+        const std::filesystem::path trace = infernix::test::unique_temp_path("infernix-lossless-routes");
+        infernix::EngineOptions options;
+        options.artifact_path    = artifact;
+        options.max_context      = 8192;
+        options.kv_capacity      = infernix::KvCapacityPolicy::explicit_capacity(8192);
+        options.context_cache.enabled = false;
+        options.prefill_chunk    = chunk;
+        options.kv_cache         = infernix::KvCacheStorage::BFloat16;
+        options.fast_paths       = false;
+        options.lossless         = true;
+        options.route_trace_path = trace;
+        std::optional<infernix::Engine> engine(infernix::test::start_engine(options));
+        std::string text;
+        std::vector<infernix::TokenId> tokens;
+        for (int i = 0; tokens.size() < kTokens; ++i) {
+            text += "Entry " + std::to_string(i) + ": the survey team logged " + std::to_string(3 * i + 7) + " birds near marker " +
+                    std::to_string(i % 17) + ", and wrote the count into the station's book before the wind turned.\n";
+            if (i % 40 == 39) { tokens = engine->tokenize_text(text); }
+        }
+        tokens.resize(kTokens);
+        infernix::RequestOptions greedy;
+        greedy.execution.requested_output_tokens = 2;
+        greedy.execution.sampling.temperature    = 0.0F;
+        greedy.stop.include_model_defaults       = false;
+        replies.push_back(engine->generate(engine->prepare_tokens(tokens), greedy).generated_token_ids);
+        engine.reset(); // writes the trace's end
+        routes.push_back(prompt_routes(trace));
+        std::error_code ignored;
+        std::filesystem::remove(trace, ignored);
+    }
+    if (replies[0].size() != 2 || replies[0] != replies[1]) {
+        std::cerr << "FAIL a lossless reply depends on the prompt call's width\n";
+        return 1;
+    }
+    std::size_t compared = 0, differ = 0;
+    for (std::size_t layer = 0; layer < routes[0].size(); ++layer) {
+        const auto &split = routes[0][layer], &whole = routes[1][layer];
+        if (split.size() != whole.size()) {
+            std::cerr << "FAIL layer " << layer << " logged " << split.size() << " and " << whole.size() << " experts\n";
+            return 1;
+        }
+        for (std::size_t i = 0; i < split.size(); ++i) {
+            if (split[i] < 0 || whole[i] < 0) { continue; } // a trimmed last layer's skipped columns
+            ++compared;
+            differ += split[i] != whole[i] ? 1U : 0U;
+        }
+    }
+    std::cout << "lossless: " << differ << " of " << compared << " logged experts of a " << kTokens
+              << "-token call differ from those of its 4,096-token calls\n";
+    return compared == 0 || differ != 0 ? 1 : 0;
+}
+
+} // namespace
+
+INFERNIX_REAL_TEST_REPEATABLE(lossless) {
+    if (argc > 1 && std::string_view(argv[1]) == "offloaded") {
+        const char* offloaded = infernix::test::real_test_artifact(infernix::test::kOffloadedArtifactVariable);
+        if (offloaded == nullptr) { return 77; }
+        try {
+            return logged_routes(offloaded);
+        } catch (const std::exception& error) {
+            std::cerr << "FAIL " << error.what() << '\n';
+            return 1;
+        }
+    }
     const char* artifact = std::getenv("INFERNIX_TEST_ARTIFACT");
     if (artifact == nullptr || *artifact == '\0') {
         std::cout << "SKIP: INFERNIX_TEST_ARTIFACT is not set\n";

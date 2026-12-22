@@ -2,7 +2,8 @@
 // with SSD-only experts (GitHub issue #5): the walk's steps run while the other lane decodes, and
 // each decode round closes the SSD tier's round when it settles. Every walk step must run inside an
 // open tier round (its fetch requests are answered only then), so both requests complete with the
-// greedy ids each gives alone, and no call reports a silent host.
+// greedy ids each gives alone, and no call reports a silent host. The same with a decoding request whose thinking budget
+// closes meanwhile: its forced tokens run between two steps of the walk, which keeps its pins and stream slots.
 // Skips (77) unless INFERNIX_QWEN4_ARTIFACT names a Qwen4 artifact.
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.ninfer [INFERNIX_QWEN4_NGRAM=out.ninfer.ngram] infernix_qwen4_walk_interleave_real_test
@@ -36,14 +37,14 @@ void check(bool ok, const std::string& what) {
     if (!ok) { ++failures; }
 }
 
-infernix::PromptInput story() {
+infernix::PromptInput story(bool thinking = false) {
     infernix::PromptInput input;
     infernix::ChatMessage message;
     message.role = infernix::ChatRole::User;
     message.parts.push_back({.kind = infernix::MessagePartKind::Text,
                              .text = "Write a long story about a lighthouse keeper who befriends a seagull."});
     input.messages.push_back(std::move(message));
-    input.options.enable_thinking = false;
+    input.options.enable_thinking = thinking;
     return input;
 }
 
@@ -115,10 +116,10 @@ private:
 
 // A greedy request streamed into `line` with live timings.
 std::vector<infernix::TokenId> observed(infernix::Engine& engine, infernix::PreparedPrompt prompt,
-                                        std::uint32_t tokens, Timeline& line) {
+                                        infernix::RequestOptions request, Timeline& line) {
     infernix::GenerationObservationOptions observation;
     observation.live_timings = true;
-    return engine.submit(std::move(prompt), greedy(tokens), infernix::OutputConsumerMode::Streaming, observation)
+    return engine.submit(std::move(prompt), std::move(request), infernix::OutputConsumerMode::Streaming, observation)
         .wait(&line)
         .generated_token_ids;
 }
@@ -174,13 +175,13 @@ INFERNIX_REAL_TEST(walk_interleave) {
         std::string story_error, answer_error;
         std::thread decoder([&] {
             try {
-                story_ids = observed(engine, engine.prepare(story()), kStoryTokens, story_line);
+                story_ids = observed(engine, engine.prepare(story()), greedy(kStoryTokens), story_line);
             } catch (const std::exception& error) { story_error = error.what(); }
         });
         while (story_line.generated() < 8 && story_error.empty()) { std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
         const auto admitted = Clock::now();
         try {
-            answer_ids = observed(engine, engine.prepare_tokens(long_prompt), kAnswerTokens, answer_line);
+            answer_ids = observed(engine, engine.prepare_tokens(long_prompt), greedy(kAnswerTokens), answer_line);
         } catch (const std::exception& error) { answer_error = error.what(); }
         decoder.join();
         check(story_error.empty(), "the decoding request completed" + (story_error.empty() ? "" : ": " + story_error));
@@ -207,6 +208,35 @@ INFERNIX_REAL_TEST(walk_interleave) {
         const auto answer_alone = engine.generate(engine.prepare_tokens(long_prompt), greedy(kAnswerTokens)).generated_token_ids;
         check(story_ids && *story_ids == story_alone, "the decoding request's ids equal its solo run");
         check(answer_ids && *answer_ids == answer_alone, "the walked request's ids equal its solo run");
+
+        // A thinking budget that closes while the other lane's prompt walks: the control's tokens are a call of their own
+        // between two steps. Two budgets, since how many tokens decode before the walk's first step varies.
+        for (const std::uint32_t budget : {14U, 30U}) {
+            auto thinking = greedy(120);
+            thinking.execution.thinking.budget = budget;
+            Timeline budgeted, walked;
+            std::optional<std::vector<infernix::TokenId>> ids, walked_ids;
+            std::string error_text;
+            std::thread beside([&] {
+                try {
+                    ids = observed(engine, engine.prepare(story(true)), thinking, budgeted);
+                } catch (const std::exception& error) { error_text = error.what(); }
+            });
+            while (budgeted.generated() < 4 && error_text.empty()) { std::this_thread::sleep_for(std::chrono::milliseconds(2)); }
+            const auto from = Clock::now();
+            try {
+                walked_ids = observed(engine, engine.prepare_tokens(long_prompt), greedy(kAnswerTokens), walked);
+            } catch (const std::exception& error) { error_text += error.what(); }
+            beside.join();
+            const std::string what = "a thinking budget of " + std::to_string(budget);
+            check(error_text.empty(), what + " closed beside a walk" + (error_text.empty() ? "" : ": " + error_text));
+            if (!error_text.empty()) { break; }
+            const auto walk_end = walked.first();
+            check(walk_end && budgeted.between(from, *walk_end) > 0, what + ": it decoded while the prompt walked");
+            const auto alone = engine.generate(engine.prepare(story(true)), thinking);
+            check(alone.thinking.applied && ids && *ids == alone.generated_token_ids && walked_ids && *walked_ids == answer_alone,
+                  what + ": both requests' ids equal their solo runs");
+        }
     } catch (const std::exception& error) {
         std::printf("FAIL: %s\n", error.what());
         return 1;

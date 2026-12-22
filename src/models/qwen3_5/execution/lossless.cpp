@@ -485,9 +485,11 @@ void offloaded_moe(A& a, const OffloadedMoeParameters& p, const Tensor& h, Tenso
             ops::lossless_router(logits, E, k, weights, ids, s);
             ops::MoeRouting routing{ids, weights, gate};
             ops::MoeDispatch dispatch = ops::carve_moe_dispatch(dispatch_bytes.data, E + sj, entries);
-            std::int32_t* route_log   = experts->route_log != nullptr && static_cast<std::size_t>(k) * n <= experts->route_stride
-                                            ? experts->route_log + static_cast<std::size_t>(p.layer) * experts->route_stride
-                                            : nullptr;
+            // The slice's columns are the call's from c0 on, and the log holds the call's.
+            const auto logged       = static_cast<std::size_t>(k) * static_cast<std::size_t>(c0);
+            std::int32_t* route_log = experts->route_log != nullptr && logged + static_cast<std::size_t>(k) * n <= experts->route_stride
+                                          ? experts->route_log + static_cast<std::size_t>(p.layer) * experts->route_stride + logged
+                                          : nullptr;
             ops::moe_dispatch(routing, E, dispatch, route_log, s, /*shared_job=*/sj == 1);
             ops::MoeExpertSource source = experts->sources.at(p.layer);
             source.cpu      = ops::MoeCpuChannel{}; // the lossless pass computes every expert on the GPU

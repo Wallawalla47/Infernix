@@ -305,7 +305,7 @@ void Forward::bind_draft_taps() {
         // DSpine2: the mixer inputs of its seven layers, then its final hidden and index-query rows.
         taps                 = dspine2_round_config(*config.dspine2);
         dspine2_             = true;
-        dspine2_index_first_ = config_.compact_layer_indices.at(23);
+        dspine2_index_first_ = config_.compact_layer_indices.at(config_.visit_of(23));
     }
     if (!taps) { return; }
     draft_taps_   = taps->target_layer_ids;

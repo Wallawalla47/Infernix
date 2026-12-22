@@ -450,7 +450,8 @@ std::vector<SourceCandidate> ProgramImpl::hybrid_sources(const RequestBasePlan& 
     std::erase_if(match.candidates, [&](const pc::MatchCandidate& candidate) {
         return candidate.filling_blocks != 0 || candidate.frontier >= n ||
                candidate.frontier > maximum_frontier || inside_vision(candidate.frontier, ranges) ||
-               !ablation_source_allowed(keyed_gate(plan, resume), candidate.frontier);
+               !ablation_source_allowed(keyed_gate(plan, resume), candidate.frontier) ||
+               !short_source_allowed(*plan.prompt, candidate.frontier);
     });
     const pc::AdmissionChoice choice = index.choose(match, n);
     // The shared rules (runtime/prefix_cache/source_policy.h): a resumed request's deepest source
@@ -553,7 +554,8 @@ std::optional<std::uint32_t> ProgramImpl::hybrid_prefetch(const RequestBasePlan&
         prompt.vision_items.empty() ? std::vector<VisionTokenRange>{} : vision_ranges(prompt);
     std::erase_if(match.candidates, [&](const pc::MatchCandidate& candidate) {
         return candidate.filling_blocks != 0 || candidate.frontier >= n ||
-               inside_vision(candidate.frontier, ranges) || !ablation_source_allowed(base.impl_->ablation, candidate.frontier);
+               inside_vision(candidate.frontier, ranges) || !ablation_source_allowed(base.impl_->ablation, candidate.frontier) ||
+               !short_source_allowed(prompt, candidate.frontier);
     });
     const pc::AdmissionChoice choice = index.choose(match, n);
     if (!choice.candidate) { return 0U; }
@@ -893,7 +895,8 @@ ProgramImpl::start_hybrid_binding(const RequestBasePlan& base, std::uint32_t lan
         resume && resume_ledger(*resume).size() > prompt.token_ids.size() ? resume_ledger(*resume)
                                                                          : std::span<const TokenId>(prompt.token_ids);
     const auto n = static_cast<std::uint32_t>(history.size());
-    if (reuse >= n || (resume && reuse > resume->frontier()) || !ablation_source_allowed(keyed_gate(*keyed, resume), reuse)) {
+    if (reuse >= n || (resume && reuse > resume->frontier()) || !ablation_source_allowed(keyed_gate(*keyed, resume), reuse) ||
+        !short_source_allowed(prompt, reuse)) {
         return {.source_valid = false};
     }
     pc::PrefixCacheIndex* const cache = hybrid_ ? &hybrid_->index() : nullptr;
@@ -1300,14 +1303,14 @@ void ProgramImpl::complete_hybrid_binding(ContextTransaction& tx, ContextProgres
                                             : std::span<const std::uint32_t>(),
                              exclusions, hybrid_->taps());
     }
-    // --dynamic-ablation: a cut lane takes no snapshot inside its first block (ablation_source_allowed).
-    if (prompt.ablation_cut) {
+    // A marked prompt (a cut one, another loop depth) takes no snapshot inside its first block (short_source_allowed).
+    if (prompt.marked()) {
         std::erase_if(taps, [](const pc::PlannedTap& tap) { return tap.position < kBlock; });
     }
     const std::uint32_t full    = reuse / kBlock;
     HybridLaneState& lane_state = hybrid_lanes_[lane];
     lane_state                  = HybridLaneState{};
-    lane_state.ablation_cut     = prompt.ablation_cut;
+    lane_state.marked           = prompt.marked();
     lane_state.taps.swap(taps);
     lane_state.exclusions.swap(exclusions);
     lane_state.prompt_extras = prompt.block_extras;
@@ -1451,8 +1454,8 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
                 tail_source = own;
             }
         }
-        // A cut lane's snapshot inside its first block would be keyed by its tokens alone (ablation_source_allowed).
-        const bool publishable = anchored && (tail == 0 || tail_source) && (!lane.ablation_cut || full != 0);
+        // A marked lane's snapshot inside its first block would be keyed by its tokens alone (short_source_allowed).
+        const bool publishable = anchored && (tail == 0 || tail_source) && (!lane.marked || full != 0);
         if (!publishable && !finishing) { return; }
         lane.pending.erase(lane.pending.begin());
         StateSlotHold image(*state_store, tap.image);
@@ -1916,7 +1919,7 @@ pc::SnapshotRef ProgramImpl::hybrid_publish_endpoint(SequenceState& sequence, bo
             // Device snapshot slot at its finish; only its own pause keeps a resume point.
             if (endpoint && (lane_state.publish_endpoint || pausing) &&
                 (!execution_schedule.grid_cache || grid_state) && backend_caught_up &&
-                frontier != 0 && far_enough && (!lane_state.ablation_cut || anchor_blocks != 0) &&
+                frontier != 0 && far_enough && (!lane_state.marked || anchor_blocks != 0) &&
                 frontier <= sequence.ledger.size() && lane_state.path.size() >= anchor_blocks &&
                 sequence.state.read == sequence.state.write &&
                 state_store->role(sequence.state.write) == StateImageRole::ActiveMutable) {

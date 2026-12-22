@@ -113,6 +113,8 @@ void table() {
 void persistence() {
     const ab::Gate g = make_gate(64);
     ab::GateTable t;
+    // Bytes of its own would let an idle run's save replace a good cache file with an empty one (RX-1196 keeps it).
+    check(ab::save_gate_scores(g, t).empty(), "a table without a scored turn saves nothing");
     t.put(11, 0.5);
     t.put(22, -3.25);
     t.put(33, 9.0);

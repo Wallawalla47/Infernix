@@ -289,6 +289,7 @@ runtime::ExecutionTiming ProgramImpl::append_forced_tokens(
                     dflash_prefill_host_ingress};
                 schedule_state.rope_delta        = sequence.rope_delta; // by name: see PrefillContext
                 schedule_state.prefill_gpu_timer = &prefill_gpu_timer_;
+                schedule_state.ablate_cut_call   = prompt_cut_call(lane);
                 mark_workspace_usage(speculative_backend == SpeculativeBackend::Mtp
                                          ? workspace_plan.mtp_prefill
                                          : workspace_plan.text_prefill);

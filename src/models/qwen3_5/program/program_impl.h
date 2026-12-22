@@ -377,9 +377,9 @@ struct HybridLaneState {
     bool publish = false;
     // RequestPlanSummary::publish_endpoint: false, its finish publishes no endpoint.
     bool publish_endpoint = true;
-    // --dynamic-ablation: the lane runs a cut prompt (PreparedPromptData::ablation_cut), which publishes no snapshot
-    // inside its first block (ProgramImpl::ablation_source_allowed).
-    bool ablation_cut = false;
+    // The lane runs a marked prompt (PreparedPromptData::marked: a --dynamic-ablation cut, another loop depth), which
+    // publishes no snapshot inside its first block (ProgramImpl::short_source_allowed).
+    bool marked = false;
     // Root path of full blocks this sequence pins, in prompt order. Blocks past the reuse
     // frontier are appended as the sequence commits them.
     std::vector<runtime::prefix_cache::NodeRef> path;
@@ -859,10 +859,15 @@ public:
     // The gate a binding admits by: a resumed request's own (its probes may have advanced or cut it), else its plan's.
     [[nodiscard]] static const ablate::RequestGate& keyed_gate(const RequestBasePlanImpl& plan,
                                                                const ResumeState* resume) noexcept;
-    // Whether a source at `frontier` serves a request with `gate`: a cut request's is the root or past its first block
-    // (a snapshot inside the first block is keyed by its tokens alone, which a stock request reads; a cut lane takes and
-    // publishes none there); an undecided one's lies at or before its next unread user message's end (its stock pass
-    // must compute that column for the probe).
+    // Whether a source at `frontier` serves `prompt`: a marked prompt's is the root or past its first block (a snapshot
+    // inside the first block is keyed by its tokens alone, which an unmarked request reads; a marked lane takes and
+    // publishes none there).
+    [[nodiscard]] static bool short_source_allowed(const PreparedPromptData& prompt, std::uint32_t frontier) noexcept {
+        return !prompt.marked() || frontier == 0 || frontier >= runtime::prefix_cache::kBlockTokens;
+    }
+    // Whether a source at `frontier` serves a request with `gate`: a cut request's as short_source_allowed says; an
+    // undecided one's lies at or before its next unread user message's end (its stock pass must compute that column for
+    // the probe).
     [[nodiscard]] static bool ablation_source_allowed(const ablate::RequestGate& gate, std::uint32_t frontier) noexcept {
         if (gate.cut() && frontier != 0 && frontier < runtime::prefix_cache::kBlockTokens) { return false; }
         const std::optional<std::uint32_t> limit = gate.limit();
@@ -902,6 +907,8 @@ public:
     [[nodiscard]] ResumeState complete_pause(ContextTransaction&);
     void install_resume_sampling(SequenceState&, RequestControl&);
     void initialize_prefill(std::uint32_t lane, std::uint32_t base);
+    // The images and videos the pass from staged.base on needs: those that end past it.
+    static void plan_vision_uses(RequestControl::Prefill& staged);
     void preencode_overlay_vision(execution::VisionPrefillSession&, const PreparedPromptData&,
                                   const VisionPrefillPlan&, std::uint32_t base);
     [[nodiscard]] SequenceHandle sequence_handle(std::uint32_t lane) const noexcept;

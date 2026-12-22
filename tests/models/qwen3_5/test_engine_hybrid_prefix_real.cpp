@@ -164,6 +164,63 @@ Observed device_restore_reference(const char* artifact, infernix::SpeculativeBac
     return runs.back().second;
 }
 
+// A looped model's requests at two depths (INFERNIX_TEST_LOOP_ADAPTER) under one short system block: the state at the
+// block's end lies inside the first 64 tokens, where a snapshot is found by its tokens alone, so only the default depth
+// may keep and reuse it.
+int exercise_loop_depths(const char* artifact) {
+    const char* adapter = std::getenv("INFERNIX_TEST_LOOP_ADAPTER");
+    if (adapter == nullptr || *adapter == '\0') {
+        std::cout << "loop-depths: left out (set INFERNIX_TEST_LOOP_ADAPTER)\n";
+        return 0;
+    }
+    infernix::EngineOptions options = hybrid_options(artifact, infernix::SpeculativeBackend::None, 8192, 512ULL << 20, 4);
+    options.loop_adapter_path     = adapter;
+    options.loop_passes           = 3;
+    infernix::Engine engine         = infernix::test::start_engine(std::move(options));
+    int failures                  = 0;
+    const auto run                = [&](const std::string& system, const std::string& user, std::uint32_t depth, bool reuse) {
+        infernix::PromptInput input;
+        for (const auto& [role, text] : {std::pair{infernix::ChatRole::System, system}, std::pair{infernix::ChatRole::User, user}}) {
+            infernix::ChatMessage message;
+            message.role = role;
+            message.parts.push_back({.kind = infernix::MessagePartKind::Text, .text = text});
+            input.messages.push_back(std::move(message));
+        }
+        input.context_cache.markers.push_back({.after_message_count = 1}); // the client's breakpoint at the block's end
+        input.options.enable_thinking      = false;
+        input.options.loop_passes          = depth;
+        infernix::RequestOptions request     = greedy(12);
+        request.execution.allow_prefix_reuse = reuse;
+        return engine.generate(engine.prepare(input), request);
+    };
+    const std::string first = "You answer questions about geography in one short sentence, and you never guess.";
+    const std::string second = "You answer questions about music in one short sentence, and you never guess.";
+    const std::string river = "Name a river in France.", mountain = "Name a mountain in Japan.", lake = "Name a lake in Italy.";
+    // At the default depth another question resumes at the block's end: what another depth must not find.
+    (void)run(first, river, 3, true);
+    const infernix::GenerationResult again = run(first, mountain, 3, true);
+    const infernix::GenerationResult other = run(first, lake, 2, true);
+    const infernix::GenerationResult cold  = run(first, lake, 2, false);
+    std::cout << "loop-depths: " << again.prompt.prompt_tokens << "-token prompt, reused " << again.reused_prompt_tokens
+              << " at its own depth, " << other.reused_prompt_tokens << " at another\n";
+    if (again.reused_prompt_tokens == 0 || again.reused_prompt_tokens >= kBlock) {
+        std::cerr << "loop-depths: nothing was reused inside one block, so the case shows nothing\n";
+        ++failures;
+    }
+    if (other.reused_prompt_tokens != 0 || other.generated_token_ids != cold.generated_token_ids) {
+        std::cerr << "loop-depths: a request at depth 2 resumed a state of depth 3\n";
+        ++failures;
+    }
+    // The other way round: a shallower request leaves nothing there for the default depth.
+    (void)run(second, river, 2, true);
+    const infernix::GenerationResult deeper = run(second, mountain, 3, true);
+    if (deeper.reused_prompt_tokens != 0) {
+        std::cerr << "loop-depths: a request at depth 3 resumed a state of depth 2\n";
+        ++failures;
+    }
+    return failures;
+}
+
 // GitHub #29: after a ladder of long prompts with repeats on a small Host tier, the cache stopped
 // reusing for the rest of the session (identical repeats and continued turns prefilled from zero,
 // endpoints_created frozen). A tap or endpoint superseded the lineage's previous snapshot before it
@@ -2371,7 +2428,8 @@ INFERNIX_REAL_TEST(hybrid_prefix) {
     }
     const char* selected            = std::getenv("INFERNIX_HYBRID_REAL_SCENARIO");
     const std::string_view scenario = selected != nullptr && *selected != '\0' ? selected : "all";
-    constexpr std::array<std::string_view, 34> kScenarios{"all",
+    constexpr std::array<std::string_view, 35> kScenarios{"all",
+                                                          "loop-depths",
                                                           "decision-lanes",
                                                           "pair-window",
                                                           "pair-window-restore",
@@ -2412,6 +2470,7 @@ INFERNIX_REAL_TEST(hybrid_prefix) {
     try {
         const bool all = scenario == "all";
         if (all || scenario == "issue29") { failures += exercise_issue29(artifact); }
+        if (all || scenario == "loop-depths") { failures += exercise_loop_depths(artifact); }
         if (all || scenario == "restore-exact") {
             failures += exercise_restore_exact(artifact, infernix::SpeculativeBackend::None);
         }

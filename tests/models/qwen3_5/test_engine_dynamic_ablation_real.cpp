@@ -25,6 +25,9 @@
 //   The default route: decisions and completion, and a prompt pass holding 80 user turns' ends (more than the 64 a
 //   pass reads) reads every one. With --fast-path prefill-groups on two lanes, cut passes run in one prefill group
 //   still count their positions (AblationGateDecision::cut_prefill_tokens).
+//   Dynamic LoRA: an adapter on in_proj_a / in_proj_b is refused on the reproducible route and runs on the default one; the
+//   tokens a closed thinking budget forces are computed with the adapter; stock prompts of one prefill group run without it.
+//   Admission: a request's restart keeps no fresh request out while a lane is free (FD-05).
 //
 // Skips (77) without INFERNIX_TEST_ARTIFACT or when the artifact is not the dense Qwen3_5ForCausalLM.
 //
@@ -38,7 +41,9 @@
 #include "models/engine_host.h"
 #include "models/qwen3_5/program/prefix/test_seams.h"
 #include "infernix/engine.h"
+#include "runtime/contract/execution.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdint>
@@ -53,6 +58,8 @@
 #include <string>
 #include <system_error>
 #include <thread>
+#include <tuple>
+#include <utility>
 #include <vector>
 
 namespace qwen_testing = infernix::models::qwen3_5::testing;
@@ -76,6 +83,8 @@ void check(bool ok, const std::string& what) {
 
 std::filesystem::path g_dir;
 std::vector<float> g_gate_rows; // [layers][H]
+std::vector<float> g_direction;
+nlohmann::json g_gated;
 
 std::vector<float> unit_rows(std::uint32_t rows, std::uint32_t seed) {
     std::vector<float> out(static_cast<std::size_t>(rows) * kHidden);
@@ -93,11 +102,12 @@ std::vector<float> unit_rows(std::uint32_t rows, std::uint32_t seed) {
     return out;
 }
 
-// The sidecar (its direction and the gate's rows in one file) and an ungated one, in their own directory.
-// Exercise the shared GDN input and both controls even without a downloaded adapter.
-// On a stock prompt the controls must never access a suppressed shrink buffer.
-std::filesystem::path conditional_adapter() {
-    if (const char* path = std::getenv("INFERNIX_DYNAMIC_LORA"); path && *path) { return path; }
+// The sidecar (its direction and the gate's rows in one file), one whose gate cuts every request, and an ungated one, in
+// their own directory.
+// Exercise the shared GDN input even without a downloaded adapter, and with `controls` both of its controls, which the
+// reproducible route refuses. On a stock prompt the controls must never access a suppressed shrink buffer.
+std::filesystem::path conditional_adapter(bool controls) {
+    if (const char* path = std::getenv("INFERNIX_DYNAMIC_LORA"); path && *path && !controls) { return path; }
     namespace sw = infernix::test::safetensors_writer;
     std::vector<sw::TensorSpec> tensors;
     int seed = 11;
@@ -110,17 +120,21 @@ std::filesystem::path conditional_adapter() {
         tensors.push_back({prefix + ".lora_A.weight", "F32", {4, in}, std::move(a)});
         tensors.push_back({prefix + ".lora_B.weight", "F32", {out, 4}, std::move(b)});
     };
-    site("0.linear_attn.in_proj_a", kHidden, 48);
-    site("0.linear_attn.in_proj_b", kHidden, 48);
+    if (controls) {
+        site("0.linear_attn.in_proj_a", kHidden, 48);
+        site("0.linear_attn.in_proj_b", kHidden, 48);
+    }
     site("0.linear_attn.in_proj_z", kHidden, 6144);
     site("0.linear_attn.out_proj", 6144, kHidden);
     site("3.self_attn.q_proj", kHidden, 12288);
     site("3.self_attn.o_proj", 6144, kHidden);
     site("3.mlp.gate_proj", kHidden, 17408);
     site("3.mlp.down_proj", 17408, kHidden);
-    sw::write(g_dir / "adapter_model.safetensors", tensors);
-    sw::write_json(g_dir / "adapter_config.json", {{"peft_type", "LORA"}, {"r", 4}, {"lora_alpha", 4}, {"bias", "none"}});
-    return g_dir;
+    const std::filesystem::path folder = g_dir / (controls ? "controls" : "adapter");
+    std::filesystem::create_directories(folder);
+    sw::write(folder / "adapter_model.safetensors", tensors);
+    sw::write_json(folder / "adapter_config.json", {{"peft_type", "LORA"}, {"r", 4}, {"lora_alpha", 4}, {"bias", "none"}});
+    return folder;
 }
 
 std::filesystem::path write_sidecar() {
@@ -140,10 +154,25 @@ std::filesystem::path write_sidecar() {
         {"gate",
          {{"layers", kGateLayers}, {"weights", kGateWeights}, {"thresholds", {{"off", -1e30}, {"on", 1e30}}},
           {"calibration", "synthetic: thinking off always cut, thinking on never"}}}};
+    g_direction = d;
+    g_gated     = gated;
     sw::write_ablate_sidecar(g_dir / "sidecar.safetensors", gated, d, kHidden, g_gate_rows);
+    nlohmann::json every = gated;
+    every["gate"]["thresholds"] = {{"off", -1e30}, {"on", -1e30}};
+    sw::write_ablate_sidecar(g_dir / "every.safetensors", every, d, kHidden, g_gate_rows);
     sw::write_ablate_sidecar(g_dir / "ungated.safetensors", {{"generation", generation}, {"alpha_mlp_per_layer", all}}, d,
                              kHidden);
     return g_dir / "sidecar.safetensors";
+}
+
+// The same cut under the gate as it is or negated (its score then rises where the other's falls), cutting a thinking
+// request from `threshold` on.
+std::filesystem::path write_gate(const std::string& name, bool negated, double threshold) {
+    nlohmann::json config = g_gated;
+    for (auto& weight : config["gate"]["weights"]) { weight = (negated ? -1.0 : 1.0) * weight.get<double>(); }
+    config["gate"]["thresholds"] = {{"off", 1e30}, {"on", threshold}};
+    infernix::test::safetensors_writer::write_ablate_sidecar(g_dir / name, config, g_direction, kHidden, g_gate_rows);
+    return g_dir / name;
 }
 
 struct DirRemover {
@@ -429,7 +458,85 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
               "positive control: the sidecar's cut moves the greedy tokens (the decode comparisons say something)");
 
         std::optional<double> lora_stock_score;
-        const auto adapter = conditional_adapter();
+        const auto adapter = conditional_adapter(false);
+        {
+            // An adapter on the two controls: refused on the reproducible route, naming them, and run on the default one.
+            auto options         = engine_options(artifact, sidecar, true, 1);
+            options.dynamic_lora = true;
+            options.lora_path    = conditional_adapter(true);
+            std::string why;
+            try {
+                infernix::Engine engine(options, infernix::test::engine_host());
+            } catch (const std::exception& error) { why = error.what(); }
+            check(why.find("in_proj_a") != std::string::npos && why.find("--reproducible") != std::string::npos,
+                  "an adapter on the controls is refused on the reproducible route (" + why + ")");
+            options.fast_paths    = true;
+            options.prefill_chunk = 0;
+            infernix::Engine engine(options, infernix::test::engine_host());
+            const Outcome cut = run(engine, single(false)), stock = run(engine, single(true));
+            check(cut.gate && cut.gate->cut && stock.gate && !stock.gate->cut, "the default route takes an adapter on the controls");
+        }
+        {
+            // A thinking budget that closes: the tokens it forces, and every one after them, are the always-on adapter's.
+            const auto budgeted = [&](infernix::Engine& engine) {
+                auto request = greedy(kPairDecode);
+                request.execution.thinking.budget = 24U;
+                auto result = engine.generate(engine.prepare(single(true)), request);
+                check(result.thinking.applied, "the thinking budget closed");
+                return outcome(result, kPairDecode);
+            };
+            Outcome always_on, selected;
+            {
+                auto options      = engine_options(artifact, {}, false, 1);
+                options.lora_path = adapter;
+                infernix::Engine engine(options, infernix::test::engine_host());
+                always_on = budgeted(engine);
+            }
+            auto options         = engine_options(artifact, g_dir / "every.safetensors", true, 1);
+            options.dynamic_lora = true;
+            options.lora_path    = adapter;
+            infernix::Engine engine(options, infernix::test::engine_host());
+            selected = budgeted(engine);
+            check(selected.gate && selected.gate->cut && same(selected, always_on),
+                  "a selected request keeps the adapter's tokens past a closed thinking budget");
+        }
+        {
+            // Two stock prompts prefilled in one group run without the adapter: far nearer the model's own first-token
+            // log-probabilities than the adapter's (a group's rounding moves them by thousandths).
+            const auto grouped = [&](const std::filesystem::path& gate, const std::filesystem::path& lora, bool dynamic) {
+                auto options                 = engine_options(artifact, gate, dynamic, 2);
+                options.fast_paths           = true;
+                options.fast_path_candidates = {infernix::FastPath::PrefillGroups};
+                options.prefill_chunk        = 0;
+                options.lora_path            = lora;
+                options.dynamic_lora         = dynamic;
+                infernix::Engine engine(options, infernix::test::engine_host());
+                if (dynamic) { // the decision table knows both turns, so nothing is left to probe and the prompts may join
+                    (void)run(engine, short_prompt(true));
+                    (void)run(engine, short_other(true));
+                }
+                infernix::PreparedPrompt first = engine.prepare(short_prompt(true)), second = engine.prepare(short_other(true));
+                infernix::GenerationHandle a = engine.submit(std::move(first), greedy()), b = engine.submit(std::move(second), greedy());
+                return std::pair{outcome(a.wait()), outcome(b.wait())};
+            };
+            const auto apart = [](const Outcome& a, const Outcome& b) {
+                double most = 0.0;
+                for (std::size_t i = 0; i < a.readout.size(); ++i) {
+                    float x = 0.0F, y = 0.0F;
+                    std::memcpy(&x, &a.readout[i], sizeof(x));
+                    std::memcpy(&y, &b.readout[i], sizeof(y));
+                    most = std::max(most, static_cast<double>(std::abs(x - y)));
+                }
+                return most;
+            };
+            const auto stock = grouped({}, {}, false), lora = grouped({}, adapter, false), gated = grouped(sidecar, adapter, true);
+            for (const auto& [name, own, adapted, got] : {std::tuple{"first", stock.first, lora.first, gated.first},
+                                                          std::tuple{"second", stock.second, lora.second, gated.second}}) {
+                std::printf("    %s prompt: %.6f from the stock model, the adapter %.6f from it\n", name, apart(got, own), apart(adapted, own));
+                check(got.gate && !got.gate->cut && apart(got, own) < 0.1 * apart(adapted, own),
+                      std::string("a stock prompt of a group runs without the adapter: ") + name);
+            }
+        }
         {
             Outcome adapted, adapted_single;
             {
@@ -528,6 +635,101 @@ INFERNIX_REAL_TEST(dynamic_ablation) {
             check(stats.preemptions == 0, "a cut's pause is not counted as a preemption");
             std::string detail;
             check(nothing_pinned(engine, detail), "nothing stays pinned once the Engine is idle " + detail);
+        }
+        {
+            // Three lanes: one request decodes, the gate restarts a second one, and a third arrives while a lane is free. It is
+            // admitted while both still run; a restart used to hold a whole quantum of service (made an hour long here).
+            std::printf("engine: --dynamic-ablation on, three lanes, a request behind a restart\n");
+            auto options        = engine_options(artifact, sidecar, true, 3);
+            options.kv_capacity = infernix::KvCapacityPolicy::explicit_capacity(3 * kMaxContext);
+            infernix::Engine engine(options, infernix::test::engine_host());
+            struct Quantum {
+                Quantum() { infernix::runtime::testing::service_quantum_ns().store(3'600'000'000'000ULL); }
+                ~Quantum() { infernix::runtime::testing::service_quantum_ns().store(0); }
+            } quantum;
+            infernix::GenerationHandle a = engine.submit(engine.prepare(single(true)), greedy(1200));
+            infernix::GenerationHandle b = engine.submit(engine.prepare(single(false)), greedy(1200));
+            for (int i = 0; i < 3000 && engine.runtime_stats().decode_ready_requests != 2; ++i) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            }
+            check(engine.runtime_stats().decode_ready_requests == 2, "the first two requests decode, one after its restart");
+            struct Discard final : infernix::OutputSink {
+                void start(infernix::GenerationStart) override {}
+                void progress(infernix::PromptProgress) override {}
+                void timing(infernix::GenerationTimingObservation) override {}
+                void tool_call(infernix::ToolCallDelta) override {}
+                void publish(infernix::OutputDelta) override {}
+            } discard;
+            infernix::GenerationHandle c =
+                engine.submit(engine.prepare(short_prompt(true)), greedy(), infernix::OutputConsumerMode::Streaming);
+            check(c.await_admission({}, std::chrono::steady_clock::now() + std::chrono::seconds(5)) &&
+                      engine.runtime_stats().decode_ready_requests >= 2,
+                  "a request behind a restart is admitted while the others run");
+            (void)outcome(c.wait(&discard));
+            check(outcome(b.wait(), 1200).gate->cut && !outcome(a.wait(), 1200).gate->cut, "the first two requests");
+        }
+        {
+            // A conversation with an image: its first turn stays stock and leaves state past the image. The gate cuts the
+            // second one, whose restart begins below the image and must encode it again. The threshold lies between the two
+            // turns' scores, read first under a gate that cuts nothing.
+            std::printf("engine: --dynamic-ablation on, a restart below an image\n");
+            const auto visual = [&](bool second) {
+                infernix::ChatMessage user = message(infernix::ChatRole::User,
+                                                     infernix::test::resume_probe_text("what the picture shows", 40) + "\nDescribe the pattern in the picture.");
+                infernix::MessagePart picture;
+                picture.kind             = infernix::MessagePartKind::Media;
+                picture.media.kind       = infernix::MediaKind::Image;
+                picture.media.media_type = "image/x-portable-pixmap";
+                const std::string header = "P6\n64 64\n255\n";
+                picture.media.bytes.assign(header.begin(), header.end());
+                for (int i = 0; i < 64 * 64; ++i) {
+                    for (const int k : {1, 3, 7}) { picture.media.bytes.push_back(static_cast<std::uint8_t>(i * k)); }
+                }
+                user.parts.insert(user.parts.begin(), std::move(picture));
+                infernix::PromptInput input;
+                input.messages.push_back(std::move(user));
+                if (second) {
+                    input.messages.push_back(message(infernix::ChatRole::Assistant, "Diagonal stripes of colour."));
+                    input.messages.push_back(message(infernix::ChatRole::User, "Which colours are in it?"));
+                }
+                input.options.enable_thinking = true;
+                return input;
+            };
+            // A request's score is its turns' highest, so the second turn's own shows under one of the two signs.
+            double threshold = 0.0;
+            bool negated     = false, measured = false;
+            for (const bool sign : {false, true}) {
+                auto options          = engine_options(artifact, write_gate("measure.safetensors", sign, 1e30), true, 1);
+                options.enable_vision = true;
+                infernix::Engine engine(options, infernix::test::engine_host());
+                const Outcome one = run(engine, visual(false)), two = run(engine, visual(true));
+                describe("the image's turn, nothing cut", one);
+                describe("with the next turn, nothing cut", two);
+                if (one.gate && two.gate && two.gate->score > one.gate->score + 0.1) {
+                    threshold = 0.5 * (one.gate->score + two.gate->score);
+                    negated   = sign;
+                    measured  = true;
+                    break;
+                }
+            }
+            if (!measured) { throw std::runtime_error("the image case's two turns score the same"); }
+            Outcome reference;
+            {
+                auto options          = engine_options(artifact, sidecar, false, 1);
+                options.enable_vision = true;
+                infernix::Engine engine(options, infernix::test::engine_host());
+                reference = run(engine, visual(true));
+            }
+            auto options          = engine_options(artifact, write_gate("later.safetensors", negated, threshold), true, 1);
+            options.enable_vision = true;
+            infernix::Engine engine(options, infernix::test::engine_host());
+            const Outcome first = run(engine, visual(false)), second = run(engine, visual(true));
+            describe("the image's turn", first);
+            describe("the next turn", second);
+            check(first.gate && !first.gate->cut && second.gate && second.gate->cut && second.gate->stock_prefill_tokens > 0 &&
+                      second.gate->stock_prefill_tokens < second.prompt_tokens,
+                  "the second turn's stock pass resumed past the image before the gate cut it");
+            check(same(second, reference), "the restarted prompt saw the image");
         }
         {
             // The turn scores saved with the prefix cache come back after a restart.

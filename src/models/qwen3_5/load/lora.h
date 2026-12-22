@@ -80,6 +80,11 @@ struct LoraBinding {
 
 [[nodiscard]] LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text);
 
+// --dynamic-lora on the reproducible route: refuses (artifact::ArtifactError) an adapter on in_proj_a or in_proj_b. They
+// run other kernels than the unadapted model (execution/gdn.cpp), so a request the gate leaves alone would change beside a
+// selected one, whose round runs them for every column.
+void require_invariant_lora(const LoraBinding& binding);
+
 // A loop adapter's updates (`loop`, a binding over the visits or depth variants, load/loop.h) together with a --lora
 // adapter (`user`, bound to the stored layers): binding layer i takes stored layer layer_of[i]'s --lora modules beside
 // its own updates. A projection both adapt becomes one module whose rank holds the update first (its factors, scale and

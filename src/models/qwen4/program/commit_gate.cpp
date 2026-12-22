@@ -33,7 +33,8 @@ void ProgramImpl::run(std::int32_t batch, std::int32_t width, std::int32_t logit
                   s);
     if (cpu_service_) { cpu_service_->wake(); } // its first request comes within this call
     settle_round(); // a deferred update precedes the next forward
-    residency_->before_round(s);
+    // Forced tokens can run between the steps of another lane's layer walk, which keeps its pins and stream slots.
+    residency_->before_round(s, /*landing=*/false, /*walking=*/walk_.active);
     // Declared first, so it outlives the stream's end and the route download; built after the stream begins.
     std::optional<WideWork> wide;
     // A call the CPU can share (design §19.3.12) gates the stream on each layer's routing.

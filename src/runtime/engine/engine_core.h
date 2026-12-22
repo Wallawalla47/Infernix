@@ -2028,6 +2028,7 @@ private:
                     request->paused_ns += elapsed_ns(*request->paused_at, Clock::now());
                 }
                 request->paused_at.reset();
+                scheduler_.restored(request->id);
                 observe_scheduling(request, GenerationSchedulingTransition::Restored);
             } else {
                 request->initial_binding_ns = elapsed_ns(*request->admitted_at, Clock::now());
@@ -2135,10 +2136,9 @@ private:
             if (!request || !request->ablation_pause_due || !request->sequence) { continue; }
             if (request->cancelled.load(std::memory_order_acquire)) { continue; } // its cancellation releases it
             if (!pause_resident(lane, false)) { return false; } // one context transaction at a time
-            // Paused requests are restored by the service turns (Scheduler::progress_owner), which run only under
-            // pressure: the request takes the turn (or, during another's, waits for the turns to reach it), so its
-            // resume follows without any resource shortage.
-            scheduler_.require_progress(request->id);
+            // Paused requests are restored by the service turns (Scheduler::progress_owner): the request takes one that
+            // ends with its restore, so fresh requests wait for no quantum of service nobody is short for.
+            scheduler_.require_restart(request->id);
             return true;
         }
         return false;
@@ -2163,6 +2163,7 @@ private:
         if (preemption) {
             ++request->preemption_count;
             ++cumulative_stats_.preemptions;
+            scheduler_.preempted();
         }
         request->recovery_route = GenerationRecoveryRoute::None;
         observe_scheduling(request, GenerationSchedulingTransition::PauseStarted, pause_started);
@@ -2960,22 +2961,6 @@ private:
         }
     }
 
-    // The group this cycle's round runs among the ready rows: the next one after `last`, the group the same kind of
-    // round ran last (in key order, wrapping), so no group waits behind another for more than one round each.
-    template <class Ready, class Group>
-    static std::uint32_t choose_round_group(std::uint32_t& last, std::size_t rows, Ready&& ready, Group&& group_of) {
-        std::optional<std::uint32_t> next, first;
-        for (std::size_t row = 0; row < rows; ++row) {
-            if (!ready(row)) { continue; }
-            const std::uint32_t group = group_of(row);
-            if (!first || group < *first) { first = group; }
-            if (group > last && (!next || group < *next)) { next = group; }
-        }
-        const std::uint32_t chosen = next ? *next : first.value_or(0);
-        if (first) { last = chosen; }
-        return chosen;
-    }
-
     void run_decode_round(const RoundMembership& membership,
                           const std::array<bool, kMaximumConcurrency>& cancelled_at_unit_start) {
         nvtx::ScopedRange decode_range(nvtx::Name::Decode, nvtx::Category::Decode,
@@ -3670,27 +3655,12 @@ private:
                     continue;
                 }
                 const auto cancelled = snapshot_cancellations();
-                auto controls = scheduler_.build_control_membership(slots_, max_concurrency_);
-                ControlMembership selected_control;
-                selected_control.row_stride = controls.row_stride;
-                const auto control_ready = [&](std::size_t row) {
-                    return runnable_units_[controls.lanes[row]] &&
-                           !slots_[controls.lanes[row]]->cancelled.load(std::memory_order_acquire);
-                };
-                const std::uint32_t control_group = choose_round_group(
-                    last_control_group_, controls.size, [&](std::size_t row) { return control_ready(row); },
-                    [&](std::size_t row) { return round_group_of(controls.sequences[row]); });
-                for (std::size_t row = 0; row < controls.size; ++row) {
-                    if (!control_ready(row) || round_group_of(controls.sequences[row]) != control_group) {
-                        continue;
-                    }
-                    selected_control.lanes[selected_control.size]       = controls.lanes[row];
-                    selected_control.sequences[selected_control.size++] = controls.sequences[row];
-                    const auto begin = controls.tokens.begin() + row * controls.row_stride;
-                    selected_control.tokens.insert(selected_control.tokens.end(), begin,
-                                                   begin + controls.row_stride);
-                }
-                controls = std::move(selected_control);
+                const ControlMembership controls = scheduler_.build_control_membership(
+                    slots_, max_concurrency_,
+                    [&](std::uint32_t lane) {
+                        return runnable_units_[lane] && !slots_[lane]->cancelled.load(std::memory_order_acquire);
+                    },
+                    [&](SequenceHandle sequence) { return round_group_of(sequence); });
                 finish_engine_phase(boundary, EngineHostPhase::Boundary);
                 if (!controls.empty()) {
                     set_host_work_class(HostWorkClass::Control);
@@ -3713,7 +3683,7 @@ private:
                                          decode.lanes[row]) == controls.lane_span().end();
                     };
                     // A round's rows share one round group (a loop adapter's depth): the others wait a cycle.
-                    const std::uint32_t decode_group = choose_round_group(
+                    const std::uint32_t decode_group = Scheduling::choose_group(
                         last_decode_group_, decode.size, [&](std::size_t row) { return decode_ready(row); },
                         [&](std::size_t row) { return round_group_of(decode.sequences[row]); });
                     for (std::size_t row = 0; row < decode.size; ++row) {
@@ -3953,10 +3923,9 @@ private:
     // order"): lanes whose whole remaining prompt joins the permit's prompt call. Empty without one.
     std::optional<std::uint32_t> prefill_primary_;
     std::vector<std::uint32_t> prefill_companions_;
-    // The round group the last control round and the last decode round ran (choose_round_group): apart, so a group
-    // that keeps control rows does not decide which group decodes.
-    std::uint32_t last_control_group_ = 0;
-    std::uint32_t last_decode_group_  = 0;
+    // The round group the last decode round ran (Scheduler::choose_group). The control rounds keep their own
+    // (Scheduler::build_control_membership), so a group that keeps control rows does not decide which group decodes.
+    std::uint32_t last_decode_group_ = 0;
     std::atomic<bool> admission_check_pending_{false};
     // worker: a queued request's last quote had no source because it waits for a prefilling sibling's
     // snapshot; every prefill boundary then re-arms admission (hybrid-prefix-cache-spec §12.2).

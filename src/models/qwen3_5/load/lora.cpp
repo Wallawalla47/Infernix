@@ -329,4 +329,13 @@ std::string LoraBinding::describe() const {
     return text;
 }
 
+void require_invariant_lora(const LoraBinding& binding) {
+    if (std::none_of(binding.layers.begin(), binding.layers.end(), [](const LoraLayer& layer) { return layer.gdn_control(); })) {
+        return;
+    }
+    throw artifact::ArtifactError("LoRA adapter " + binding.source.string() + " is refused: --dynamic-lora with --reproducible "
+                                  "takes none on in_proj_a or in_proj_b, which run other kernels than the unadapted model, so a "
+                                  "request the gate leaves alone would change beside a selected one; use the default route or --lora");
+}
+
 } // namespace infernix::models::qwen3_5

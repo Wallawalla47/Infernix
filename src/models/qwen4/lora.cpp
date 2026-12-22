@@ -1,6 +1,7 @@
 #include "models/qwen4/lora.h"
 
 #include "artifact/schema.h"
+#include "infernix/ops/lora.h"
 
 #include <algorithm>
 #include <charconv>
@@ -260,6 +261,18 @@ std::vector<LoraSiteLayout> LoraBinding::site_layout(std::uint64_t* bytes) const
     }
     if (bytes != nullptr) { *bytes = size; }
     return sites;
+}
+
+void require_lora_widths(const LoraBinding& binding, const TextConfig& text) {
+    const std::uint32_t width = text.moe.shared_intermediate;
+    if (width % static_cast<std::uint32_t>(ops::kLoraShrinkChunk) == 0 ||
+        std::none_of(binding.layers.begin(), binding.layers.end(),
+                     [](const LoraLayer& layer) { return layer.shared_down.has_value(); })) {
+        return;
+    }
+    throw artifact::ArtifactError("LoRA adapter " + binding.source().string() + " is refused: it adapts the shared expert's down_proj, whose " +
+                                  std::to_string(width) + " inputs on this model are no multiple of " +
+                                  std::to_string(ops::kLoraShrinkChunk) + ", which Infernix's LoRA kernels need; --lossless takes it");
 }
 
 std::string LoraBinding::describe() const {

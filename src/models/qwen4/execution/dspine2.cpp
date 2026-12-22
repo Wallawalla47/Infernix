@@ -25,6 +25,8 @@ namespace {
 
 constexpr std::int32_t H = ops::kDSpine2Hidden;
 constexpr std::int32_t R = ops::kDSpine2Rows; // a block's proposals
+// The target's stored layers the drafter reads. With a loop adapter (docs/looped-qwen.md) their K/V and states are
+// those of their last visit (TextConfig::visit_of), as the taps' are.
 constexpr std::array<std::uint32_t, 5> kQsaLayers{23, 27, 31, 35, 39};
 constexpr std::array<std::uint32_t, 2> kGdnLayers{34, 38};
 
@@ -110,7 +112,7 @@ DSpine2::DSpine2(const Parameters& parameters, const DSpine2Config& config, Devi
     }
     block_tables_ = kv.block_tables;
     for (const std::uint32_t layer : kQsaLayers) {
-        const ops::QsaKVLayer& l = kv.layers.at(c.compact_layer_indices.at(layer));
+        const ops::QsaKVLayer& l = kv.layers.at(c.compact_layer_indices.at(c.visit_of(layer)));
         // The reader decodes every storage but the vector-quantized one (ops::dspine2_qsa_attention) at the
         // target's geometry, from device pages.
         if (l.kv.storage == KvCacheStorage::Q4KeyVq2Value || l.kv.head_dim != 256 || l.kv.num_kv_heads != 2 || l.spaces.host_pages != 0) {
@@ -121,7 +123,7 @@ DSpine2::DSpine2(const Parameters& parameters, const DSpine2Config& config, Devi
         qsa_.push_back(ops::DSpine2TargetKV{.kv = l.kv, .block_tables = kv.block_tables, .table_rows = {}});
     }
     for (std::size_t g = 0; g < kGdnLayers.size(); ++g) {
-        const std::uint32_t index = c.compact_layer_indices.at(kGdnLayers[g]);
+        const std::uint32_t index = c.compact_layer_indices.at(c.visit_of(kGdnLayers[g]));
         const LinearAttentionStateLayerView view = gdn.layer_view(index);
         // FP32 states, or FP16 ones (--fast-path fp16-gdn-state).
         const bool fp16 = view.recurrent.dtype == DType::FP16;

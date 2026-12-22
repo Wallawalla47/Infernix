@@ -185,6 +185,9 @@ struct PreparedPromptData {
     // else 0.
     std::uint32_t loop_passes = 0;
     std::uint32_t loop_mark   = 0;
+    // Whether the prompt's states differ from those the same tokens leave by default: its blocks' extra keys say so
+    // (prompt_identity_extra), and a snapshot inside its first block, keyed by its tokens alone, could not.
+    [[nodiscard]] bool marked() const noexcept { return loop_cd_off || loop_mark != 0 || ablation_cut; }
     // --dynamic-ablation: a prompt the Program runs with the sidecar's cut (its gate cut the request). Never set by the
     // frontend: the Program keys a copy with it (prompt_block_keys), so a cut request's blocks share no cached state
     // with a stock one's.

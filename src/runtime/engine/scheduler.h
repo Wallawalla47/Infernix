@@ -91,10 +91,30 @@ public:
         return membership;
     }
 
-    template <class Slots>
-    [[nodiscard]] ControlMembership build_control_membership(const Slots& slots,
-                                                             std::uint32_t max_concurrency) const {
-        ControlMembership membership;
+    // The group a unit runs among the ready rows: the next one after `last`, the group the same kind of unit ran last (in
+    // key order, wrapping), so no group waits behind another for more than one unit each.
+    template <class Key, class Ready, class Group>
+    [[nodiscard]] static Key choose_group(Key& last, std::size_t rows, Ready&& ready, Group&& group_of) {
+        std::optional<Key> next, first;
+        for (std::size_t row = 0; row < rows; ++row) {
+            if (!ready(row)) { continue; }
+            const Key group = group_of(row);
+            if (!first || group < *first) { first = group; }
+            if (group > last && (!next || group < *next)) { next = group; }
+        }
+        const Key chosen = next ? *next : first.value_or(Key{});
+        if (first) { last = chosen; }
+        return chosen;
+    }
+
+    // The control spans one unit commits: those of the rows `ready(lane)` accepts that share a round group
+    // (`group_of(sequence)`) and a length. A family may close its reasoning in more than one way (Muse Glimmer's second
+    // close opens the answer too), so the spans due in one cycle can differ: the rows of another group or length stay
+    // control-ready, and the next cycle's unit is theirs.
+    template <class Slots, class Ready, class Group>
+    [[nodiscard]] ControlMembership build_control_membership(const Slots& slots, std::uint32_t max_concurrency, Ready&& ready,
+                                                             Group&& group_of) {
+        std::array<std::uint64_t, kMaximumConcurrency> keys{}; // the round group, then the span's length; 0: no ready row
         for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
             const auto& request = slots[lane];
             if (request == nullptr || !request->is_control_ready()) { continue; }
@@ -105,15 +125,21 @@ public:
             if (control.empty() || control.size() > request->budget->remaining()) {
                 throw std::logic_error("control-ready request has no admissible control span");
             }
-            if (membership.row_stride == 0) {
-                membership.row_stride = static_cast<std::uint32_t>(control.size());
-                membership.tokens.reserve(static_cast<std::size_t>(membership.row_stride) *
-                                          max_concurrency);
-            } else if (control.size() != membership.row_stride) {
-                throw std::logic_error("compact control membership has ragged target spans");
-            }
+            if (!ready(lane)) { continue; }
+            keys[lane] = std::uint64_t{group_of(*request->sequence)} << 32U | static_cast<std::uint32_t>(control.size());
+        }
+        const std::uint64_t chosen = choose_group(
+            last_control_key_, max_concurrency, [&](std::size_t lane) { return keys[lane] != 0; },
+            [&](std::size_t lane) { return keys[lane]; });
+        ControlMembership membership;
+        if (chosen == 0) { return membership; }
+        membership.row_stride = static_cast<std::uint32_t>(chosen);
+        membership.tokens.reserve(static_cast<std::size_t>(membership.row_stride) * max_concurrency);
+        for (std::uint32_t lane = 0; lane < max_concurrency; ++lane) {
+            if (keys[lane] != chosen) { continue; }
+            const std::span<const TokenId> control = slots[lane]->output.pending_control_tokens();
             membership.lanes[membership.size]     = lane;
-            membership.sequences[membership.size] = *request->sequence;
+            membership.sequences[membership.size] = *slots[lane]->sequence;
             membership.tokens.insert(membership.tokens.end(), control.begin(), control.end());
             ++membership.size;
         }
@@ -392,6 +418,29 @@ public:
         contended_ = false;
     }
 
+    // `request` paused itself (a model's own restart: --dynamic-ablation cut its prompt), and nothing is short. It takes
+    // the turn to be restored, and that turn ends once it is resident again (restored), not after a quantum of service:
+    // fresh requests are not admitted during a turn, and there is no pressure they would add to. A request that comes short
+    // meanwhile, or a pause made for one, turns it into an ordinary turn. During an ordinary turn the restart waits for the
+    // turns to reach it, as any paused request does.
+    void require_restart(std::uint64_t request) {
+        if (pressure_ && !restart_turn_) {
+            contended_ = true;
+            return;
+        }
+        if (!pressure_) {
+            require_progress(request);
+            restart_turn_ = true;
+        }
+        restarts_.push_back(request);
+    }
+
+    // A paused request is resident again.
+    void restored(std::uint64_t request) noexcept { std::erase(restarts_, request); }
+
+    // A resident was paused for another request's capacity.
+    void preempted() noexcept { end_restart_turn(); }
+
     // An executed unit with committed new progress for `request` (Replay and waiting for a grant
     // are not service).
     void served(std::uint64_t request, std::uint64_t elapsed_ns) noexcept {
@@ -411,9 +460,23 @@ public:
     // At a cycle boundary with no context transaction: ends the turn once its owner has served
     // max(service_quantum_ns, its recovery cost), never while a recovery is pending. Pressure
     // ends when nothing is paused and no other request contended during the turn; otherwise the
-    // next admitted request takes the turn. Returns whether the turn ended.
+    // next admitted request takes the turn. Returns whether the turn ended. A restart's turn
+    // (require_restart) ends with its restore: another restart takes the next, else pressure ends.
     bool advance_service(bool have_paused, bool recovering) noexcept {
-        if (!pressure_ || recovering || !served_) { return false; }
+        if (!pressure_ || recovering) { return false; }
+        if (restart_turn_ && contended_) { end_restart_turn(); }
+        if (restart_turn_ && std::find(restarts_.begin(), restarts_.end(), service_order_.front()) == restarts_.end()) {
+            if (restarts_.empty()) {
+                pressure_ = restart_turn_ = false;
+                begin_admission_scan();
+            } else {
+                std::rotate(service_order_.begin(), std::find(service_order_.begin(), service_order_.end(), restarts_.front()),
+                            service_order_.end());
+            }
+            reset_service();
+            return true;
+        }
+        if (!served_) { return false; }
         if (service_ns_ < std::max(service_quantum(), recovery_ns_) && service_order_.size() > 1) {
             return false;
         }
@@ -432,8 +495,12 @@ public:
     void finished(std::uint64_t request) noexcept {
         const bool owner = progress_owner() == request;
         std::erase(service_order_, request);
+        std::erase(restarts_, request);
         if (owner) { reset_service(); }
-        if (service_order_.empty()) { pressure_ = false; }
+        if (service_order_.empty()) {
+            pressure_ = false;
+            end_restart_turn();
+        }
         begin_admission_scan();
     }
 
@@ -503,6 +570,7 @@ private:
         return 2 * remaining - static_cast<std::int64_t>(std::min(waited, kMaximumWaited));
     }
 
+    std::uint64_t last_control_key_    = 0; // the round group and span length the last control unit ran
     std::uint32_t prefill_cursor_      = 0;
     // Per lane: the request that has waited for prefill units there, and the tokens other lanes
     // prefilled meanwhile (next_prefill's ageing).
@@ -513,11 +581,18 @@ private:
     std::vector<std::uint64_t> admission_scan_remaining_;
     bool admission_scan_requested_ = false;
     std::deque<std::uint64_t> service_order_;
+    std::deque<std::uint64_t> restarts_; // the restarts a restart's turn has still to see restored, oldest first
+    bool restart_turn_         = false;  // the turn is a restart's: nothing is short (require_restart)
     bool pressure_             = false;
     bool contended_            = false;
     bool served_               = false;
     std::uint64_t service_ns_  = 0;
     std::uint64_t recovery_ns_ = 0;
+
+    void end_restart_turn() noexcept {
+        restart_turn_ = false;
+        restarts_.clear();
+    }
 
     void reset_service() noexcept {
         served_      = false;

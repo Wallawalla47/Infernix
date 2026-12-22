@@ -876,6 +876,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     if (!options.lora.empty()) {
         out->lora                   = bind_lora(options.lora, out->config.text);
         out->config.text.lora_rank = lora_padded_rank(out->lora->max_rank);
+        if (!options.lossless) { require_lora_widths(*out->lora, out->config.text); }
     }
     if (!options.ablate.empty() && options.loop_adapter.empty()) {
         // With a loop adapter the sidecar is bound once the loop's passes are known (below).
@@ -1135,7 +1136,8 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         };
         const auto blocks = [&](WeightId id) { return is_ggml_matrix_layout(stored(id).layout) ? 1U : 0U; };
         bool gdn_seen = false;
-        for (const auto& layer : out->weights.layers) {
+        for (std::size_t index = 0; index < out->weights.layers.size(); ++index) {
+            const auto& layer = out->weights.layers[index];
             if (const auto* gdn = std::get_if<GdnWeights>(&layer.mixer)) {
                 if (!gdn_seen) { out->config.text.dense_format = stored(gdn->query).format; }
                 gdn_seen = true;
@@ -1146,6 +1148,14 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
             }
             if (layer.moe.shared_gate.valid()) {
                 out->config.text.ggml_projections += blocks(layer.moe.shared_gate) + blocks(layer.moe.shared_down);
+                // A BF16 shared expert decodes gate_proj and up_proj in a SwiGLU that never rounds them; adapted, they are
+                // rounded for their terms (execution::Forward's shared_swiglu, docs/lora.md).
+                if (options.dynamic_lora_invariant && out->lora && stored(layer.moe.shared_gate).format == QType::BF16 &&
+                    (out->lora->layers[index].shared_gate || out->lora->layers[index].shared_up)) {
+                    throw ArtifactError("--dynamic-lora with --reproducible takes no adapter on the shared expert's gate_proj or "
+                                        "up_proj where the artifact stores them in BF16: a request the gate leaves alone would "
+                                        "change beside a selected one; use the default route or --lora");
+                }
             }
         }
     }
