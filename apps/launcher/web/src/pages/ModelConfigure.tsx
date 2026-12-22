@@ -69,7 +69,7 @@ import type {
   ModelConfigPatch,
   ServeOption,
 } from "@/lib/api-types";
-import { argsToCommandLine, argsToText, getFlagString, hasFlag, sameArgs, setConditionalAdapter, setFlag, tokenize } from "@/lib/args";
+import { argsToCommandLine, argsToText, getFlagString, hasFlag, sameArgs, setConditionalAdapter, setDrafter, setFlag, tokenize } from "@/lib/args";
 import {
   cleanEnv,
   configPath,
@@ -104,7 +104,7 @@ import {
   type Control,
   type FormContext,
 } from "@/pages/configure/controls";
-import { FORM_FLAGS, FORM_SECTIONS } from "@/pages/configure/options";
+import { controlFor, FORM_FLAGS, FORM_SECTIONS } from "@/pages/configure/options";
 
 /** The unsaved edits; the model id and name are saved on their own. */
 interface Draft {
@@ -478,17 +478,10 @@ function DrafterField({ model, form, library }: { model: ModelArtifact; form: Fo
   const dspine2 = model.family === "qwen4-35b-a3b";
   const label = dspine ? "DSpine drafter" : dspine2 ? "DSpine2 drafter" : "DFlash2 drafter";
   const kindOf = (path: string) => compatible.find((drafter) => drafter.path === path)?.kind ?? "";
-  // On the 27B naming a DSpine drafter selects --spec dspine, on the 35B naming a DSpine2 drafter does, and clearing
-  // it returns to --spec auto.
-  const choose = (next: string) => {
-    let args = setFlag(form.args, "--draft-model", next === UNSET ? null : next, form.takesValue);
-    const spine = dspine || (dspine2 && (next === UNSET ? kindOf(current) === "dspine2" : kindOf(next) === "dspine2"));
-    if (spine) {
-      args = setFlag(args, "--spec", next === UNSET ? "auto" : "dspine", form.takesValue);
-      args = withDSpine(args, next !== UNSET, form);
-    }
-    form.setArgs(args);
-  };
+  // On the 27B naming a DSpine drafter selects --spec dspine, on the 35B naming a DSpine2 drafter does; a DFlash2
+  // companion or none returns to --spec auto.
+  const choose = (next: string) =>
+    form.setArgs(setDrafter(form.args, next === UNSET ? null : next, dspine || (dspine2 && kindOf(next) === "dspine2"), form.takesValue));
   return (
     <FieldShell
       form={form}
@@ -1095,7 +1088,7 @@ export function ModelConfigurePage() {
   const formSections = FORM_SECTIONS.map((section) => {
       const controls = section.controls.filter((control) => shown(control.flag)).map((control) => {
         if (control.flag !== "--kv-dtype" || control.kind !== "select" || model.option_support.fp8_blocked) {
-          return control;
+          return controlFor(control, model.model_type);
         }
         return { ...control, options: control.options.filter((option) => option.value !== "fp8-blocked") };
       });

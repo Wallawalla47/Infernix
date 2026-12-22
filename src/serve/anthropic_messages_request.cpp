@@ -28,11 +28,6 @@ using Json = RequestJson;
 // as "activate_fallback_mcp_<server>_<tool>", past 64 bytes.
 constexpr std::size_t kMaxToolNameLength = kMaximumToolNameLength;
 
-enum class ParsePurpose {
-    Messages,
-    CountTokens,
-};
-
 [[noreturn]] void invalid_tool_history(std::string message) {
     bad_request(std::move(message), "messages", "invalid_tool_history");
 }
@@ -2079,12 +2074,12 @@ bool thinking_display_hidden(const Json& body) {
            (thinking.at("display") == "omitted" || thinking.at("display") == "updates");
 }
 
-void parse_effort(const Json& body, GenerationRequest& request, ParsePurpose purpose) {
+void parse_output_config(const Json& body, GenerationRequest& request) {
     if (!body.contains("output_config") || body.at("output_config").is_null()) { return; }
     const Json& config = body.at("output_config");
     if (!config.is_object()) { bad_request("output_config must be an object", "output_config"); }
-    if (purpose == ParsePurpose::Messages && config.contains("format") &&
-        !config.at("format").is_null()) {
+    // Count Tokens reads the format too: a model whose prompt carries the schema (Mistral 5 Nano) counts it.
+    if (config.contains("format") && !config.at("format").is_null()) {
         parse_json_output_format(config["format"], request, "output_config.format",
                                  JsonFormatProtocol::Anthropic);
     }
@@ -2216,7 +2211,6 @@ void validate_tool_choice(const GenerationRequest& request) {
 }
 
 std::vector<AnthropicToolSearch> parse_common_prompt(const Json& body, GenerationRequest& request,
-                                                     ParsePurpose purpose,
                                                      ClaudeCodePrompt claude_code_prompt) {
     std::vector<AnthropicToolSearch> searches;
     lower_tools(body, request, searches, messages_add_tools(body));
@@ -2230,7 +2224,7 @@ std::vector<AnthropicToolSearch> parse_common_prompt(const Json& body, Generatio
         timeline.finalize(request);
         validate_tool_choice(request);
         parse_thinking(body, request);
-        parse_effort(body, request, purpose);
+        parse_output_config(body, request);
         if (message_effort) { request.reasoning_effort = *message_effort; }
     }
     // Anthropic's effort applies "with or without thinking": with thinking off (disabled, or between_tools on a user
@@ -2280,8 +2274,7 @@ AnthropicMessagesRequest parse_anthropic_messages_request(const Json& body,
         result.generation.max_tokens = limits.default_max_tokens;
     }
 
-    result.tool_searches = parse_common_prompt(body, result.generation, ParsePurpose::Messages,
-                                               limits.claude_code_prompt);
+    result.tool_searches = parse_common_prompt(body, result.generation, limits.claude_code_prompt);
     result.hide_thinking = thinking_display_hidden(body);
     parse_generation_fields(body, result.generation);
     parse_loop_passes(body, result.generation);
@@ -2316,8 +2309,7 @@ AnthropicCountTokensRequest parse_anthropic_count_tokens_request(const Json& bod
     AnthropicCountTokensRequest result;
     result.model                           = parse_model(body);
     result.generation.tool_name_max_length = kMaxToolNameLength;
-    (void)parse_common_prompt(body, result.generation, ParsePurpose::CountTokens,
-                              limits.claude_code_prompt);
+    (void)parse_common_prompt(body, result.generation, limits.claude_code_prompt);
     validate_citations(result.generation);
     return result;
 }

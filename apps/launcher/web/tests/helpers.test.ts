@@ -9,12 +9,23 @@ import { formatSeconds } from "@/lib/format";
 import { routeOfHref } from "@/lib/leave-guard";
 import { adapterFolderName, hasDrafterFor, hasNgramVolumeFor, preselectsDrafter } from "@/lib/library";
 import { cleanPath, parseRepo, pathCrumbs } from "@/lib/utils";
+import { controlFor, FORM_SECTIONS } from "@/pages/configure/options";
 
 export function run(): string[] {
   const failures: string[] = [];
   const check = (ok: boolean, what: string) => {
     if (!ok) failures.push(what);
   };
+
+  // A number's limits are the model's (src/product/launch_model_limits.h, RX-1446).
+  const limits = (flag: string, modelType: string) => {
+    const control = FORM_SECTIONS.flatMap((section) => section.controls).find((entry) => entry.flag === flag);
+    const own = control ? controlFor(control, modelType) : undefined;
+    return own?.kind === "number" ? [own.min, own.max, own.step].join() : "none";
+  };
+  check(limits("--top-k", "muse_glimmer_text") === "0,64,", `Muse's top-k: ${limits("--top-k", "muse_glimmer_text")}`);
+  check(limits("--prefill-chunk", "muse_glimmer_text") === "1,2048,1", `Muse's prefill chunk: ${limits("--prefill-chunk", "muse_glimmer_text")}`);
+  check(limits("--top-k", "qwen3_5_text") === "0,20," && limits("--prefill-chunk", "qwen3_5_text") === "128,,128", "the other models' limits");
 
   // U-3: rounded to whole seconds before minutes and hours are split, so 59.96 s is never "60.0 s" or "0m 60s".
   const seconds: [number, string][] = [

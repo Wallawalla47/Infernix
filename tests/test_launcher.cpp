@@ -2248,6 +2248,15 @@ void test_library_adapters() {
     check(adapter_matches(qwen4, adapter) && adapter_matches(qwen4_fp8, adapter),
           "an adapter of Qwen4-35B-A3B fits its artifacts, experts resident or offloaded");
     check(!adapter_matches(moe, adapter) && !adapter_matches(qwen38, adapter), "and not the Qwen3.6-35B-A3B or a 27B");
+    // The Qwen3.5 MoE models and Flash-Next, whose attention projections --lora adapts (docs/lora.md).
+    ScannedModel next = moe;
+    next.model_type   = "qwen4_exp_text";
+    next.family       = "qwen3.8-flash-next";
+    adapter.config.base_model = "Qwen/Qwen3.6-35B-A3B";
+    check(adapter_matches(moe, adapter) && !adapter_matches(next, adapter) && !adapter_matches(qwen38, adapter),
+          "an adapter of Qwen3.6-35B-A3B fits its artifacts alone");
+    adapter.config.base_model = "Qwen/Qwen3.8-Flash-Next";
+    check(adapter_matches(next, adapter) && !adapter_matches(moe, adapter), "an adapter of Qwen3.8-Flash-Next fits its artifacts alone");
     std::filesystem::remove_all(root, ignored);
 
     // The Hub's model list: only repositories with both files at their root.

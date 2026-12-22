@@ -1174,7 +1174,9 @@ bool adapter_matches(const ScannedModel& model, const ScannedAdapter& adapter) {
     if (model.model_type == "qwen4_moe_text") {
         return lower(*adapter.config.base_model).find("qwen4-35b-a3b") != std::string::npos;
     }
-    if (model.model_type != "qwen3_5_text" || model.num_experts) { return false; }
+    if (model.model_type != "qwen3_5_text" && model.model_type != "qwen3_5_moe_text" && model.model_type != "qwen4_exp_text") {
+        return false;
+    }
     if (model.family != "qwen3.8-27b" && model.family != "qwen3.6-27b" &&
         model.family != "qwen3.8-flash-next" && model.family != "qwen3.6-35b-a3b" &&
         model.family != "qwen3.5-122b-a10b") { return false; }

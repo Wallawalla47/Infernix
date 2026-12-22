@@ -397,6 +397,21 @@ int main() {
         failures += check(rejected, "--tolerant-tool-calls accepted a value other than on or off");
     }
     {
+        // Mistral 5 always reasons: thinking off for every request would refuse them all.
+        const auto start = [&](const char* architecture, std::vector<std::string> arguments) {
+            try {
+                infernix::serve::refuse_unsupported_options(parse(arguments), architecture);
+            } catch (const std::invalid_argument& error) { return std::string(error.what()); }
+            return std::string();
+        };
+        failures += check(start("MistralLarge5ForCausalLM", {"infernix-serve", "model.infernix", "--no-thinking"})
+                                  .find("--reasoning-effort low") != std::string::npos,
+                          "Mistral 5 started with --no-thinking");
+        failures += check(start("MistralLarge5ForCausalLM", {"infernix-serve", "model.infernix"}).empty() &&
+                              start("Qwen3_5ForCausalLM", {"infernix-serve", "model.infernix", "--no-thinking"}).empty(),
+                          "a start without --no-thinking, or of another model, was refused");
+    }
+    {
         // A model without saved rates refuses an explicit selection.
         const auto refused_for = [&](const char* architecture, std::vector<std::string> arguments) {
             try {

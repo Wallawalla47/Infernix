@@ -178,6 +178,15 @@ export function setFlag(
   return entriesToArgs(rest);
 }
 
+/** Names a drafter artifact (`path` null: none) and the --spec that reads it. `spine`: the named one is a DSpine or DSpine2
+ * drafter, which only --spec dspine reads and which drafts from the full head, so a forced proposal head goes. Any other
+ * artifact, or none, ends a --spec dspine: Auto then picks the named companion, or the model's own drafter. */
+export function setDrafter(args: readonly string[], path: string | null, spine: boolean, takesValue: TakesValue): string[] {
+  const named = setFlag(args, "--draft-model", path, takesValue);
+  if (path !== null && spine) return setFlag(setFlag(named, "--spec", "dspine", takesValue), "--lm-head-draft", null, takesValue);
+  return getFlagString(named, "--spec", takesValue) === "dspine" ? setFlag(named, "--spec", "auto", takesValue) : named;
+}
+
 /** Every value of a repeatable flag (`--no-fast-path A --no-fast-path B`), in order. */
 export function getFlagValues(args: readonly string[], flag: string, takesValue: TakesValue): string[] {
   const values: string[] = [];
