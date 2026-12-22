@@ -1,7 +1,7 @@
 """Writes tests/fixtures/media/video_extra.h: tiny clips for tests/test_media_decode.cpp (defect-fix round DR-2026-12-16:
 DR-393 eight frames sampled to four, RX-588 a container duration below the real frame count, DR-473 a long audio track
 beside a short video, DR-598 a stream whose size changes, DR-700 a 30-degree display matrix, DR-285 a BT.2020
-constant-luminance tag, DR-834 an H.264 frame-side orientation).
+constant-luminance tag, DR-834 an H.264 frame-side orientation, FD-39 an MP4 trimmed by a stream copy).
 
 py -3.11 -I tests/fixtures/media/make_video_extra.py tests/fixtures/media/video_extra.h    (ffmpeg 8.1 on PATH)
 
@@ -67,6 +67,11 @@ def build(directory):
     run(*source("0x2060c0", "64x32", 2, 2), "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p",
         "-bsf:v", "h264_metadata=display_orientation=insert:rotate=90", *BITEXACT, str(directory / "sei.mp4"))
     out["h264_frame_rotation_mp4"] = (directory / "sei.mp4").read_bytes()
+    # FD-39: twelve frames at ten per second trimmed from 0.55 s on without encoding again: the MP4 keeps and counts all
+    # twelve, and its edit list shows the last six.
+    run(*source("0x2060c0", "16x16", 12, 10), "-c:v", "mpeg4", "-g", "12", "-bf", "0", *BITEXACT, str(directory / "whole.mp4"))
+    run("-ss", "0.55", "-i", str(directory / "whole.mp4"), "-c", "copy", *BITEXACT, str(directory / "trimmed.mp4"))
+    out["trimmed_mp4"] = (directory / "trimmed.mp4").read_bytes()
     return out
 
 

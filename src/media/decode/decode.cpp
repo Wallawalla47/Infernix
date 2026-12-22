@@ -478,6 +478,9 @@ public:
     Decoder& operator=(const Decoder&) = delete;
 
     [[nodiscard]] AVStream* stream() const noexcept { return stream_; }
+    // The stream's packets read so far that the container hides from the presentation (an MP4 edit list): the decoder reads
+    // them and delivers no frame for them.
+    [[nodiscard]] int hidden_packets() const noexcept { return hidden_packets_; }
 
     // The decoder reads one still image: its frame keeps the coded geometry and takes the high byte of a 16-bit RGB
     // sample, as the native PNG path and Pillow do (RX-1426, RX-1416).
@@ -544,6 +547,7 @@ public:
             if (rc == AVERROR_EOF) { break; }
             if (rc < 0) { throw_invalid_media("failed while reading media: " + av_error(rc)); }
             if (packet_->stream_index == stream_index_) {
+                if ((packet_->flags & AV_PKT_FLAG_DISCARD) != 0) { ++hidden_packets_; }
                 const int send = avcodec_send_packet(codec_, packet_);
                 if (send < 0 && send != AVERROR(EAGAIN)) {
                     av_packet_unref(packet_);
@@ -844,6 +848,7 @@ private:
     AVIOContext* io_         = nullptr;
     AVCodecContext* codec_   = nullptr;
     AVPacket* packet_        = nullptr;
+    int hidden_packets_      = 0;
     AVFrame* frame_          = nullptr;
     AVStream* stream_        = nullptr;
     SwsContext* sws_         = nullptr;
@@ -1055,6 +1060,7 @@ struct VideoPlan {
     // total_frames came from the container's duration and nominal frame rate, not from a stored or counted number of
     // frames: provisional until the decoder has reached the end (candidates RX-267).
     bool estimated             = false;
+    bool hidden_removed        = false; // total_frames leaves out the frames the container hides
     int minimum_frames         = 0;
     double fps                 = 0.0;
     double duration            = 0.0;
@@ -1128,9 +1134,19 @@ struct VideoScan {
     ImageInfo first_frame;
     int sampled_frames = 0;
     int decoded_frames = 0;
+    // Frames the stream holds and the container hides (an MP4 trimmed by a stream copy keeps them behind its edit list);
+    // whole once the scan reached the end.
+    int hidden_frames = 0;
     // The decoder ran to the end of the stream (the scan did not stop on its last wanted index).
     bool reached_end = false;
 };
+
+// Whether the scan showed the planned frame count to be wrong for a reason that is no damage: an estimate the stream does
+// not have, or a stored count that includes the frames the container hides. A stream cut short is neither.
+bool replans(const VideoPlan& plan, const VideoScan& scan) {
+    if (!scan.reached_end || scan.decoded_frames == plan.total_frames) { return false; }
+    return plan.estimated || (!plan.hidden_removed && scan.hidden_frames > 0 && scan.hidden_frames < plan.total_frames);
+}
 
 // One pass over the decoder's frames, retaining the planned ones. A suffix it never reaches is accepted once the
 // minimum is kept (a container longer than its video, as with a longer audio track).
@@ -1190,8 +1206,10 @@ VideoScan scan_once(std::span<const std::uint8_t> bytes, const Policy& policy, V
         return plan.estimated || wanted != plan.indices.size();
     });
     scan.reached_end = plan.estimated || wanted != plan.indices.size();
-    // An estimated count the stream fell short of is replanned by scan_video, not judged here.
-    if (plan.estimated && scan.reached_end && scan.decoded_frames != plan.total_frames) { return scan; }
+    scan.hidden_frames = decoder.hidden_packets();
+    // An estimated count the stream fell short of, or a stored one that counts hidden frames, is replanned by scan_video,
+    // not judged here.
+    if (replans(plan, scan)) { return scan; }
     if (over_budget) {
         throw Error(ErrorKind::BudgetExceeded, "sampled source video pixels exceed processor limit");
     }
@@ -1219,16 +1237,18 @@ VideoScan scan_once(std::span<const std::uint8_t> bytes, const Policy& policy, V
 
 // Scans the stream for the planned frames. A frame count that was only estimated (the container stores none) is
 // replaced by the decoder's own once the stream ends short of it, and the sampling is planned again on the real count
-// (candidates RX-267: a five-frame variable-rate clip estimated at 91 frames kept one of its seven planned targets).
+// (candidates RX-267: a five-frame variable-rate clip estimated at 91 frames kept one of its seven planned targets). A
+// stored count that includes hidden frames is planned again without them; what is then missing is damage.
 // `reset` discards what `retain` collected before the second pass.
 template <typename Retain, typename Reset>
 VideoScan scan_video(std::span<const std::uint8_t> bytes, const Policy& policy, VideoPlan& plan, Retain&& retain,
                      Reset&& reset) {
     VideoScan scan = scan_once(bytes, policy, plan, retain);
-    if (plan.estimated && scan.reached_end && scan.decoded_frames != plan.total_frames) {
+    if (replans(plan, scan)) {
         if (scan.decoded_frames == 0) { throw_invalid_media("video contains no decoded frame"); }
-        plan.total_frames = scan.decoded_frames;
-        plan.estimated    = false;
+        plan.total_frames   = plan.estimated ? scan.decoded_frames : plan.total_frames - scan.hidden_frames;
+        plan.estimated      = false;
+        plan.hidden_removed = true;
         plan_indices(plan);
         reset();
         scan = scan_once(bytes, policy, plan, retain);
