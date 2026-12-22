@@ -23,13 +23,20 @@ void Program::Stage::start() {
     for (auto& event : events) { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
 }
 
+// Each bank where the device reads it, the only address a batched copy
+// may take (core/copy_batch.h). A tier's banks hold no records.
+static std::vector<const std::uint8_t*> copy_sources(const TextTrunk& model) {
+    std::vector<const std::uint8_t*> banks;
+    for (const auto& layer : model.layers) {
+        if (layer.bank) { banks.push_back(reinterpret_cast<const std::uint8_t*>(layer.bank->device_records)); }
+    }
+    return banks;
+}
+
 void Program::start_ahead() {
     if (model_.lossless) { return; }
     const auto shape = expert_layout(static_cast<std::uint32_t>(sources_.size()), false);
-    std::vector<const std::uint8_t*> banks;
-    for (const auto& layer : model_.layers) {
-        if (layer.bank) { banks.push_back(reinterpret_cast<const std::uint8_t*>(layer.bank->records)); }
-    }
+    const auto banks = copy_sources(model_);
     const auto stride = ops::offloaded_moe::mxfp4_record_bytes(ops::offloaded_moe::kMistral5Shape);
     likely_.assign(static_cast<std::size_t>(shape.layers) * shape.experts, 0);
     ahead_ = std::make_unique<runtime::expert_offload::ExpertStream>(
@@ -93,18 +100,17 @@ void Program::start_cache(std::uint32_t frames, VramBudgetSource& vram, runtime:
         throw std::logic_error("invalid Mistral 5 frame cache start");
     }
     const auto shape = expert_layout(static_cast<std::uint32_t>(sources_.size()), model_.lossless);
-    std::vector<const std::uint8_t*> banks;
     const auto stride = ops::offloaded_moe::mxfp4_record_bytes(ops::offloaded_moe::kMistral5Shape);
     for (const auto& layer : model_.layers) {
         if (!layer.bank) { continue; }
         const auto& bank = *layer.bank;
-        if ((!bank.records && !model_.expert_store) || bank.experts != shape.experts || bank.record_stride != stride) {
+        if ((!bank.device_records && !model_.expert_store) || bank.experts != shape.experts ||
+            bank.record_stride != stride) {
             throw std::logic_error("Mistral 5 frame and pinned record geometry differ");
         }
-        banks.push_back(reinterpret_cast<const std::uint8_t*>(bank.records));
     }
     auto cache = std::make_unique<runtime::expert_offload::ExpertResidency>(
-        shape, std::move(banks), stride, plan_.columns(), device_.device);
+        shape, copy_sources(model_), stride, plan_.columns(), device_.device);
     const auto grown = cache->resize(frames, device_.stream, vram, limit);
     // A failed growth may still leave the pinned miss path usable
     // for text. Do not advertise a vision budget we can no longer lend.

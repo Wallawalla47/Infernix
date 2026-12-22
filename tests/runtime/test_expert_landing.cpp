@@ -1,11 +1,14 @@
 // Landing a staged record avoids a second transfer, but the round
 // only owns the experts of columns that actually committed.
 #include "core/device.h"
+#include "core/host_memory.h"
 #include "core/vram_budget.h"
 #include "runtime/expert_offload/expert_residency.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
+#include <cstring>
 #include <stdexcept>
 #include <vector>
 
@@ -60,6 +63,47 @@ void run() {
     CUDA_CHECK(cudaStreamSynchronize(stream));
     check(table[1] == frames[0] && table[2] == -1 && table[3] == frames[2], "wrong published landing frames");
 }
+
+// A warm start copies registered records from their device address. The
+// host address is refused where the two differ, since only some drivers
+// copy from it (issue #120).
+void run_registered() {
+    DeviceContext device(0);
+    const auto stream = device.stream;
+    auto budget = open_vram_budget_source(0);
+    constexpr std::size_t stride = 128 * 1024;
+    constexpr std::uint32_t experts = 64;
+    const ExpertLayout layout{.layers = 1, .experts = experts, .top_k = 2};
+    RegisteredHostBuffer bank(experts * stride);
+    for (std::uint32_t e = 0; e < experts; ++e) {
+        std::memset(bank.data() + e * stride, static_cast<int>(e + 1), stride);
+    }
+    bank.pin();
+    const auto address = [](const std::byte* p) { return reinterpret_cast<const std::uint8_t*>(p); };
+    if (bank.data() != bank.device_data()) {
+        bool refused = false;
+        try {
+            const ExpertResidency host(layout, {address(bank.data())}, stride, 2, 0);
+        } catch (const std::invalid_argument&) { refused = true; }
+        check(refused, "a bank was accepted at a host address the device maps elsewhere");
+    } else {
+        std::puts("host and device addresses are equal here, the refusal is not checked");
+    }
+    ExpertResidency cache(layout, {address(bank.device_data())}, stride, 2, 0);
+    check(cache.resize(8, stream, *budget).frames == 8, "no frames for the warm start");
+    const ExpertResidency::SavedState state{.counts = std::vector<std::uint32_t>(experts, 1), .ranked = {5, 63, 0}};
+    check(cache.warm_start(state, 16, 8, stream) == 3, "the warm start loaded another number of experts");
+    std::vector<std::uint8_t> frame(stride);
+    for (const std::uint32_t e : state.ranked) {
+        const int at = cache.host_table()[e];
+        check(at >= 0, "a warm-started expert has no frame");
+        CUDA_CHECK(cudaMemcpyAsync(frame.data(), cache.frame_base(0) + at * cache.frame_pitch(0), stride,
+                                   cudaMemcpyDeviceToHost, stream));
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        check(std::all_of(frame.begin(), frame.end(), [&](std::uint8_t b) { return b == e + 1; }),
+              "a frame holds other bytes than its record");
+    }
+}
 } // namespace
 
 int main() {
@@ -67,7 +111,8 @@ int main() {
     if (cudaGetDeviceCount(&devices) != cudaSuccess || !devices) { return 77; }
     try {
         run();
-        std::puts("PASS abandoned, rejected, shared and accepted expert landings");
+        run_registered();
+        std::puts("PASS abandoned, rejected, shared and accepted expert landings, registered banks");
         return 0;
     } catch (const std::exception& e) {
         std::fprintf(stderr, "%s\n", e.what());

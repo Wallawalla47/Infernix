@@ -8,8 +8,9 @@
 // driver batch run in no particular order, so a copy whose destination overlaps an earlier pending
 // one first enqueues the pending copies as a batch: the stream-order result (the later copy wins)
 // is kept. A source in registered host memory is passed at its device address
-// (cudaHostGetDevicePointer): the batch faults on the host address where the device maps the
-// memory elsewhere (WDDM), and copies from the device address at the full link rate.
+// (cudaHostGetDevicePointer): the batch may fault on the host address where the device maps the
+// memory elsewhere (WDDM), and copies from the device address at the full link rate. It faulted on
+// 2026-10-09 and not with driver 621.47, so a copy that works on one PC proves nothing.
 
 #include <cuda_runtime.h>
 
@@ -23,6 +24,9 @@ namespace infernix {
 // The address the device reaches Host memory at `host` by, the operand a batch names it with; null for memory the
 // driver does not map.
 [[nodiscard]] std::byte* host_device_address(const std::byte* host) noexcept;
+
+// Whether `address` is the host's address of memory that the device reaches at another one, so no batch may take it.
+[[nodiscard]] bool mapped_elsewhere(const void* address) noexcept;
 
 class CopyBatch {
 public:

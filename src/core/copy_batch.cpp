@@ -15,6 +15,16 @@ std::byte* host_device_address(const std::byte* host) noexcept {
     return attributes.type == cudaMemoryTypeHost ? static_cast<std::byte*>(attributes.devicePointer) : nullptr;
 }
 
+bool mapped_elsewhere(const void* address) noexcept {
+    cudaPointerAttributes attributes{};
+    if (cudaPointerGetAttributes(&attributes, address) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return attributes.type == cudaMemoryTypeHost && attributes.hostPointer == address &&
+           attributes.devicePointer != nullptr && attributes.devicePointer != address;
+}
+
 bool CopyBatch::pending(const void* destination, std::size_t bytes) const {
     if (bytes == 0) { return false; }
     const auto begin = reinterpret_cast<std::uintptr_t>(destination), end = begin + bytes;

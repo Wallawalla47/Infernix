@@ -121,10 +121,11 @@ public:
     std::uint32_t warm_start(const SavedState& state, std::uint32_t count_cap, std::uint32_t max_keys,
                              cudaStream_t compute);
 
-    // banks[l]: layer l's pinned host records (null entries with a tier); host_strides[l]: their
-    // record stride, each at most record_stride (empty: every layer's is record_stride). The layers
-    // of one stride share a pool of frames of that pitch. max_columns: the most columns one round
-    // routes. The cache starts with no frames: resize() backs them.
+    // banks[l]: layer l's pinned host records at the address the device reads them
+    // (WeightParent::device; a host address mapped elsewhere is refused), null entries with a tier;
+    // host_strides[l]: their record stride, each at most record_stride (empty: every layer's is
+    // record_stride). The layers of one stride share a pool of frames of that pitch. max_columns: the
+    // most columns one round routes. The cache starts with no frames: resize() backs them.
     // The VRAM cache's promotion policy: the LFRU's budgeted admission, or Basalt's adaptive tier (decayed live route
     // counts, swaps that lead by a margin; adaptive_round).
     enum class VramPolicy : std::uint8_t { Lfru, Adaptive };

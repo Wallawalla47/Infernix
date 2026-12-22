@@ -74,6 +74,10 @@ ExpertResidency::ExpertResidency(const ExpertLayout& layout, std::vector<const s
         throw std::invalid_argument("expert residency: too many prefill landing slots");
     }
     if (banks_.size() != layers_) { throw std::invalid_argument("expert residency: one bank per layer"); }
+    // A batched copy from a host address works on some PCs and faults on others (issue #120), so all refuse it.
+    if (std::any_of(banks_.begin(), banks_.end(), [](const std::uint8_t* bank) { return bank && mapped_elsewhere(bank); })) {
+        throw std::invalid_argument("expert residency: a bank is given at its host address, not the device's");
+    }
     if (stride_ == 0) { throw std::invalid_argument("expert residency: empty records"); }
     if (host_strides_.empty()) { host_strides_.assign(layers_, stride_); }
     if (host_strides_.size() != layers_ ||
