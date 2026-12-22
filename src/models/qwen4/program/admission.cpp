@@ -304,6 +304,7 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
         lane.counted_tokens = resume->impl_->counted;
     }
     ablation_bind(lane, index, b, paused);
+    if (resume != nullptr) { prefix_resume_published(lane, *resume->impl_); }
     transaction_lane_ = index;
     replaying_        = false;
     ++revision_;

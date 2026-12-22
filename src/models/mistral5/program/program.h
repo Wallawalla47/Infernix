@@ -299,7 +299,8 @@ private:
     Lane& lane(SequenceHandle);
     bool valid(SequenceHandle) const noexcept;
     void reset_lane(int index);
-    void release_prefix(Lane& lane) noexcept;
+    // `paused`: the request pauses, and its record of what it published goes there.
+    void release_prefix(Lane& lane, runtime::paged_prefix::CacheLedger::Paused* paused = nullptr) noexcept;
     // Whether requests may use the cache now. One whose bookkeeping failed
     // is rebuilt empty here once no lane maps its pages.
     bool cache_usable() noexcept;

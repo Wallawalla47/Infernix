@@ -12,7 +12,17 @@ namespace infernix::runtime::paged_prefix {
 
 namespace pc = runtime::prefix_cache;
 
-CacheLedger::Settled CacheLedger::settle(PrefixCache& cache, Publication& publication, bool keep_captures) {
+CacheLedger::Paused CacheLedger::pause(const Publication& publication) {
+    if (publication.withdraw) { return {}; }
+    return {.publication = publication, .captures = paused_.keep(publication.captures)};
+}
+
+Publication CacheLedger::resume(Paused&& paused) noexcept {
+    paused_.resumed(paused.captures);
+    return std::move(paused.publication);
+}
+
+CacheLedger::Settled CacheLedger::settle(PrefixCache& cache, Publication& publication, bool paused) {
     Settled out;
     std::vector<pc::SnapshotRef> superseded;
     if (publication.withdraw && (!publication.published.empty() || !publication.captures.empty())) {
@@ -38,9 +48,10 @@ CacheLedger::Settled CacheLedger::settle(PrefixCache& cache, Publication& public
     for (const pc::SnapshotRef snapshot : superseded) {
         if (cache.index().valid(snapshot)) { cache.index().unsupersede(snapshot); }
     }
-    if (!keep_captures) {
+    if (!paused || out.withdrew) {
         for (const std::uint64_t id : publication.captures) { cache.forget_capture(id); }
     }
+    sweep(cache);
     out.waiting = withdrawal_.nodes.size() + withdrawal_.snapshots.size();
     return out;
 }
@@ -57,7 +68,8 @@ std::string CacheLedger::describe(const Settled& settled) {
 
 void CacheLedger::rebuild(PrefixCache& cache) noexcept {
     cache.clear();
-    withdrawal_ = {}; // its references would name the rebuilt index's entries
+    withdrawal_ = {}; // none of its references names an entry of the rebuilt index
+    paused_.clear();
     failed_     = false;
 }
 

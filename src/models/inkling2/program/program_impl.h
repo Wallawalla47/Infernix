@@ -542,9 +542,7 @@ struct ResumeStateImpl {
     std::uint32_t target  = 0;
     bool generated        = false;
     std::uint64_t capture = 0;
-    // Keeps the Program's record of the lane's capture ids (ProgramImpl::paused_captures_) for as long as this state
-    // lives; null when the lane captured nothing.
-    std::shared_ptr<const void> captures_owner;
+    runtime::paged_prefix::CacheLedger::Paused published; // what the request has put into the prefix cache
 };
 
 class ProgramImpl {
@@ -924,20 +922,8 @@ private:
             drop_prefill_events(lanes_[index]);
             lanes_[index] = Lane{};
             clear_failed_prefix();
-            sweep_paused_captures();
             inkling2::testing::record_known_captures(prefix_ ? prefix_->known_captures() : 0U);
         }
-    }
-    // The capture ids of paused requests whose ResumeState is gone (the Engine dropped a request cancelled while
-    // paused): forgotten (paused_captures_).
-    void sweep_paused_captures() noexcept {
-        std::erase_if(paused_captures_, [&](const PausedCaptures& p) {
-            if (!p.owner.expired()) { return false; }
-            if (prefix_) {
-                for (const std::uint64_t id : p.ids) { prefix_->forget_capture(id); }
-            }
-            return true;
-        });
     }
     // bf16p: forgets a lane's rows with no packed form (a new request, or rejected draft rows the next calls overwrite).
     // A fresh lane's quantized windows (BF16 windows are zeroed with its image).
@@ -1233,7 +1219,6 @@ private:
             return;
         }
         ledger_.rebuild(*prefix_);
-        paused_captures_.clear(); // the rebuilt cache knows no capture id
     }
 
     // The Forward over the uploaded call, its head over columns [head_first, head_first + head_columns); `after_embed`
@@ -2031,15 +2016,6 @@ private:
     bool prefix_ssd_wait_      = false; // a quote is reading its source from the SSD tier (hybrid_source_pending)
     // Withdrawals, a failed cache's rebuild (clear_failed_prefix) and --prefix-cache-file (attach_prefix_cache_file).
     runtime::paged_prefix::CacheLedger ledger_;
-    // The capture ids a paused request's ResumeState keeps (for a withdrawal after its resume), each with a token the
-    // ResumeState holds: the Engine drops a cancelled paused request's state without telling the Program, so an
-    // expired token's ids are forgotten at the next pause, binding or release (sweep_paused_captures). A resume's
-    // binding takes its ids back (its lane forgets them at its release).
-    struct PausedCaptures {
-        std::weak_ptr<const void> owner;
-        std::vector<std::uint64_t> ids;
-    };
-    std::vector<PausedCaptures> paused_captures_;
     // bf16p: device [kMaximumConcurrency], each lane's lowest appended position with no packed form, and its last
     // reading.
     static constexpr std::uint32_t kNoPosition = 0xFFFFFFFFU;

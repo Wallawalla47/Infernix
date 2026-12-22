@@ -1,4 +1,5 @@
 #include "runtime/prefix_cache/block_hash.h"
+#include "runtime/prefix_cache/paused_captures.h"
 #include "runtime/prefix_cache/prefix_holds.h"
 #include "runtime/prefix_cache/prefix_index.h"
 #include "runtime/prefix_cache/tap_planner.h"
@@ -642,6 +643,61 @@ void test_withdrawal() {
 
 // A withdrawal whose allocation fails (host pressure, RX-1062: the retry another lane's release makes) leaves the index
 // whole and the entries pending, and a later call withdraws them all: every allocation of the call fails in turn.
+// A cache rebuilt empty: the references kept over the rebuild (a paused request's record) name none of its entries, so a
+// withdrawal by them removes nothing.
+void test_rebuilt_generations() {
+    const auto tokens        = make_tokens(64 * 2, 71);
+    PrefixIndexConfig config = small_config();
+    Withdrawal kept;
+    {
+        RecordingBackend backend;
+        PrefixCacheIndex index(config, backend);
+        kept.nodes = insert_sequence(index, backend, tokens);
+        kept.snapshots.push_back(publish_tap(index, kept.nodes.back()));
+        index.release_path(kept.nodes);
+        config.first_generation = index.next_generation();
+    }
+    RecordingBackend backend;
+    PrefixCacheIndex rebuilt(config, backend);
+    const auto path         = insert_sequence(rebuilt, backend, tokens);
+    const SnapshotRef fresh = publish_tap(rebuilt, path.back());
+    rebuilt.release_path(path);
+    require(path[0].index == kept.nodes[0].index && fresh.index == kept.snapshots[0].index,
+            "the rebuilt index gives out other entries than the old one: the test shows nothing");
+    require(!rebuilt.valid(kept.nodes[0]) && !rebuilt.valid(kept.snapshots[0]),
+            "a reference of the old index names an entry of the rebuilt one");
+    require(rebuilt.withdraw(kept) == 0 && kept.empty() && rebuilt.valid(path[0]) && rebuilt.valid(fresh),
+            "a withdrawal by old references removed a new entry");
+    rebuilt.check_invariants();
+}
+
+// The capture ids of paused requests: known while the request's state lives, forgotten once it is dropped, and the lane's
+// own again after a resume.
+void test_paused_captures() {
+    struct Cache {
+        std::vector<std::uint64_t> forgotten;
+        void forget_capture(std::uint64_t id) { forgotten.push_back(id); }
+    } cache;
+    PausedCaptures paused;
+    require(paused.keep({}) == nullptr, "a request without captures got a token");
+    PausedCaptures::Token first = paused.keep(std::vector<std::uint64_t>{1, 2});
+    PausedCaptures::Token other = paused.keep(std::vector<std::uint64_t>{3});
+    paused.sweep(cache);
+    require(cache.forgotten.empty(), "a living request's captures were forgotten");
+    other.reset(); // cancelled while paused
+    paused.sweep(cache);
+    require(cache.forgotten == std::vector<std::uint64_t>{3}, "a dropped request's captures are not the ones forgotten");
+    paused.resumed(first);
+    require(first == nullptr, "a resumed request kept its token");
+    paused.sweep(cache);
+    require(cache.forgotten.size() == 1, "a resumed request's captures were forgotten under its lane");
+    PausedCaptures::Token rebuilt = paused.keep(std::vector<std::uint64_t>{4});
+    paused.clear();
+    rebuilt.reset();
+    paused.sweep(cache);
+    require(cache.forgotten.size() == 1, "a capture of the cache before its rebuild was forgotten in the new one");
+}
+
 void test_withdrawal_allocation_faults() {
     for (long fail_at = 1;; ++fail_at) {
         RecordingBackend backend;
@@ -3563,6 +3619,8 @@ int main() {
         test_host_only_reattach();
         test_resident_duplicate_replacement();
         test_withdrawal();
+        test_rebuilt_generations();
+        test_paused_captures();
         test_withdrawal_allocation_faults();
         test_tail_device_fill();
         test_persistence_roundtrip();

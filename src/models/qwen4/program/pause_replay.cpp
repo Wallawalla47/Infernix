@@ -228,6 +228,7 @@ BindingReservation ProgramImpl::bind_replay(const BasePlanImpl& b, std::uint32_t
     // compute stream waits here for the whole restore, which the lane's first round reads.
     if (!lane.replay && lane.prefix.restore) { prefix_->order_after_restore(*lane.prefix.restore, device_.stream); }
     if (!lane.replay && lane.vision) { vision_release(lane); }
+    prefix_resume_published(lane, r);
     transaction_lane_ = index;
     replaying_        = lane.replay;
     ++revision_;
@@ -288,6 +289,16 @@ bool ProgramImpl::start_pause(SequenceHandle sequence) {
     // A replaying lane short of its frontier publishes what it has rebuilt so far.
     if (!walking) { prefix_finish(lane, index, true); }
     saved->capture = lane.prefix.capture;
+    if (prefix_ && !lane.prefix.withdraw) {
+        // Its captures stay known for a withdrawal after its resume. The slot goes on naming the latest: its copy-out has to
+        // land before the slot is written again.
+        saved->published = std::move(static_cast<PrefixPublished&>(lane.prefix));
+        if (std::exchange(lane.prefix.captured, false)) {
+            saved->published.captures.push_back(lane.prefix.capture);
+            lane.prefix.capture_lent = true;
+        }
+        saved->captures_token = paused_captures_.keep(saved->published.captures);
+    }
     release(index);
     pause_.emplace(ResumeState(std::move(saved)));
     ++revision_;

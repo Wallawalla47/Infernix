@@ -41,6 +41,7 @@
 #include "runtime/expert_offload/elastic_frames.h"
 #include "runtime/expert_offload/elastic_kv.h"
 #include "runtime/expert_offload/prefix_pressure.h"
+#include "runtime/prefix_cache/paused_captures.h"
 #include "models/qwen4/program/ngram_volume.h"
 #include "models/qwen4/program/prefix/call_plan.h"
 #include "models/qwen4/program/prefix/pause_capture.h"
@@ -156,8 +157,20 @@ struct PrefixSelection {
     prefix::CallPlan plan;               // the suffix's prefill calls and taps from `frontier`
 };
 
+// What a request published that a non-finite failure withdraws (prefix_withdraw; hybrid-prefix-cache-spec §7.8), from its
+// first binding on: a pause hands it to the resume, so a failure after the resume withdraws what was published before the
+// pause too.
+struct PrefixPublished {
+    std::vector<runtime::prefix_cache::NodeRef> owned; // the blocks whose Device copy is its page
+    std::vector<std::uint64_t> captures;               // its captures before a lane's latest (LanePrefix::capture)
+    // The snapshots the first capture of a binding superseded: the withdrawal restores them (superseded snapshots are
+    // evicted first), so a resend resumes from them.
+    std::vector<runtime::prefix_cache::SnapshotRef> superseded;
+    std::uint64_t saves = 0; // the cache file's saves at its admission
+};
+
 // One lane's prefix-cache state.
-struct LanePrefix {
+struct LanePrefix : PrefixPublished {
     bool reuse = false;
     // ResolvedExecutionOptions::publish_endpoint: a /v1/decide request's finish leaves no endpoint (its blocks and taps
     // still publish); a pause's own resume point is captured regardless (RX-1280).
@@ -195,19 +208,12 @@ struct LanePrefix {
     // restore copied back from the Host tier.
     std::uint32_t cached_tokens  = 0;
     std::uint64_t restored_bytes = 0;
-    // What the current request published that a non-finite failure withdraws (prefix_withdraw;
-    // hybrid-prefix-cache-spec §7.8): the blocks whose Device copy is its page, and its captures
-    // before the latest (`capture`). `withdraw` marks that failure (set by the commit that releases
-    // its row); `saves` counts the cache file's saves at admission.
-    std::vector<runtime::prefix_cache::NodeRef> owned;
-    std::vector<std::uint64_t> captures;
-    // The resume snapshot its first capture superseded: the withdrawal restores it (superseded snapshots are
-    // evicted first), so a resend resumes from it.
-    std::optional<runtime::prefix_cache::SnapshotRef> superseded;
+    // Its logits went non-finite (set by the commit that releases its row): the release withdraws what it published.
     bool withdraw       = false;
+    // `capture` belongs to a request that paused on this lane (PrefixPublished::captures): the lane never forgets it.
+    bool capture_lent   = false;
     // The request was cancelled or failed before its end: its endpoint is no state its conversation continues.
     bool abandoned      = false;
-    std::uint64_t saves = 0;
 };
 
 struct QuoteImpl {
@@ -543,6 +549,8 @@ struct ResumeStateImpl {
     // blocks), and the capture the pause published.
     std::vector<std::uint64_t> hashes;
     std::uint64_t capture = 0;
+    PrefixPublished published;
+    runtime::prefix_cache::PausedCaptures::Token captures_token; // keeps the results of published.captures known
     // What the request's first binding learnt of its conversation (LanePrefix::follow, lineage_echo). The pause's
     // resume point is published as an endpoint, which says nothing about the client: a resume keeps these.
     PrefixFollow follow = PrefixFollow::Unknown;
@@ -2798,6 +2806,12 @@ private:
     // Entries withdrawn after a non-finite failure that another lane or a transfer still pinned
     // (hybrid-prefix-cache-spec §7.8): every later lane release retries them.
     runtime::prefix_cache::Withdrawal prefix_withdrawal_;
+    runtime::prefix_cache::PausedCaptures paused_captures_;
+    // Forgets the lane's latest capture, unless a paused request's record names it.
+    void prefix_forget_latest(Lane& lane) noexcept;
+    // The last step of a resumed request's binding, of its prompt or of its ledger: the lane goes on with the request's record
+    // and forgets its captures at its release.
+    void prefix_resume_published(Lane& lane, ResumeStateImpl& r) noexcept;
     // The cumulative Vision key of every item of the prompt: the key of each block after it.
     [[nodiscard]] static std::uint64_t prefix_trailing_extra(const qwen3_5::PreparedPromptData& prompt);
     // Every Vision item's token span: no tap and no resume lies strictly inside one.

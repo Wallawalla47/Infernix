@@ -4,7 +4,6 @@ namespace infernix::models::inkling2::detail {
 
 bool ProgramImpl::start_pause(SequenceHandle sequence) {
     if (binding_ || pause_ || pending_) { return false; }
-    sweep_paused_captures();
     const std::uint32_t index = lane_of(sequence);
     Lane& lane                = lanes_[index];
     {
@@ -28,10 +27,8 @@ bool ProgramImpl::start_pause(SequenceHandle sequence) {
     saved->lane.prefix.restore.reset();
     saved->lane.prefix.capture = 0;
     saved->lane.constraint_round.clear();
-    if (prefix_ && !saved->lane.prefix.captures.empty()) {
-        saved->captures_owner = std::make_shared<const int>(0);
-        paused_captures_.push_back({saved->captures_owner, saved->lane.prefix.captures});
-    }
+    if (prefix_) { saved->published = ledger_.pause(lane.prefix); }
+    static_cast<runtime::paged_prefix::Publication&>(saved->lane.prefix) = {};
     release(index, true);
     const std::uint32_t frontier = saved->target;
     pause_.emplace(ContractAccess::resume(std::move(saved), frontier));

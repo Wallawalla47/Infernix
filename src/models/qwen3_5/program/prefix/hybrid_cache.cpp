@@ -984,6 +984,7 @@ void HybridPrefixCache::clear() noexcept {
         if (image.valid() && states_->valid(image)) { (void)states_->release(image); }
         image = {};
     }
+    config_.first_generation = index_->next_generation();
     index_.reset();
     try {
         index_.emplace(config_, *this);

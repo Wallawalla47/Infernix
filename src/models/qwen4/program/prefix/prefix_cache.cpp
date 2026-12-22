@@ -911,6 +911,7 @@ void PrefixCache::clear() noexcept {
     // A resize's copies land first; the new index gets the slabs the Host tier holds now, not its startup size.
     store_.abandon();
     pc::PrefixIndexConfig config = index_->config();
+    config.first_generation      = index_->next_generation();
     index_.reset();
     blocks_.clear();
     free_blocks_.clear();

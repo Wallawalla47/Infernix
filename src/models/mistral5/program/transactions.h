@@ -115,6 +115,7 @@ struct Lane {
 
 struct ResumeState {
     Lane saved;
+    runtime::paged_prefix::CacheLedger::Paused published; // what the request has put into the prefix cache
     // A pause inside a replay still owes the tokens up to its end.
     [[nodiscard]] std::uint32_t frontier() const noexcept { return std::max(saved.processed, saved.replay_end); }
 };

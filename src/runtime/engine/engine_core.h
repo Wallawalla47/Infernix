@@ -1806,7 +1806,10 @@ private:
                 request->ablation_pause_due = true; // paused at the next cycle's boundary (start_ablation_pauses)
             }
         }
-        if (!progress.complete) { return; }
+        if (!progress.complete) {
+            if (testing::take_prompt_pause(request->computed_prompt_tokens)) { request->ablation_pause_due = true; }
+            return;
+        }
         if (!request->lane || grouped == progress.pending.has_value()) {
             throw std::logic_error("completed prefill has no lane or pending token");
         }

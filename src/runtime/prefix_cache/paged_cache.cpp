@@ -719,6 +719,7 @@ void PrefixCache::clear() noexcept {
     if (ssd_) { ssd_->abandon(); } // the new index holds no SSD slab: transfers are waited for and forgotten
     store_.abandon();
     pc::PrefixIndexConfig config = index_->config();
+    config.first_generation      = index_->next_generation();
     index_.reset();
     blocks_.clear();
     free_blocks_.clear();

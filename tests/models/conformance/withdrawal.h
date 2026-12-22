@@ -7,7 +7,8 @@
 //            nothing and equals a cache-off run, and its repeat resumes from that run's entries.
 //   decode   a later token fails: the same.
 //   shared   request A fails while B, which has A's prompt and a long tail, is still prefilling: B equals its cache-off
-//            run and resumes from its own entries.
+//            run, and its prompt is served by the cache again (from B's own entries at once where they do not hang below
+//            A's, FamilyRecord::neighbour_kept).
 //   file     a clean prompt was saved to the cache file before the failures: a second Engine resumes it from the file,
 //            and the prompt that failed last resumes from nothing.
 //
@@ -96,7 +97,8 @@ inline int withdrawal(const FamilyRecord& family, const char* artifact) {
                                             std::to_string(before.blocks) + " blocks; now " + std::to_string(after.snapshots) + ", " +
                                             std::to_string(after.blocks) + ")");
             const Run retry = generate(engine, p, outputs, true);
-            failures += check(retry.reused == 0, "the same prompt resumes from nothing (reused " + std::to_string(retry.reused) + ")");
+            failures += check(retry.reused == 0 && retry.blocks == 0, "the same prompt resumes from nothing (reused " + std::to_string(retry.reused) +
+                                                                          ", cached blocks " + std::to_string(retry.blocks) + ")");
             failures += check(retry.tokens == cold, "the retry equals the cache-off run");
             const Run again = generate(engine, p, outputs, true);
             failures += check(again.reused > 0 && again.tokens == cold,
@@ -124,8 +126,11 @@ inline int withdrawal(const FamilyRecord& family, const char* artifact) {
         failures += check(failed, "request A fails at its first token");
         failures += check(second.wait().generated_token_ids == cold_b, "request B, beside the failure, equals its cache-off run");
         const Run b_again = generate(engine, b, 4, true);
-        failures += check(b_again.reused > 0 && b_again.tokens == cold_b,
-                          "B's prompt resumes from B's own entries (reused " + std::to_string(b_again.reused) + ")");
+        failures += check(b_again.tokens == cold_b && (b_again.reused > 0 || !family.neighbour_kept),
+                          std::string("B's prompt equals its cache-off run") + (family.neighbour_kept ? " and resumes from B's own entries" : "") +
+                              " (reused " + std::to_string(b_again.reused) + ")");
+        const Run b_third = generate(engine, b, 4, true);
+        failures += check(b_third.tokens == cold_b && b_third.reused > 0, "its repeat resumes (reused " + std::to_string(b_third.reused) + ")");
         failures += check(generate(engine, a, kOutputs, true).tokens == cold_a, "A's prompt equals its cache-off run");
 
         failures += check(fails_nonfinite(engine, last, kOutputs, 1), "the last request fails with non-finite logits");

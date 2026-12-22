@@ -385,7 +385,7 @@ void Program::capture_state(Lane& l, std::uint32_t slot, pc::SnapshotKind kind) 
     }
 }
 
-void Program::release_prefix(Lane& l) noexcept {
+void Program::release_prefix(Lane& l, paged::CacheLedger::Paused* paused) noexcept {
     auto& p = l.prefix;
     if (prefix_) {
         try {
@@ -393,7 +393,8 @@ void Program::release_prefix(Lane& l) noexcept {
             // after its blocks were published.
             p.withdraw = p.withdraw || (flags_ && static_cast<const int*>(flags_->data())[&l - lanes_.data()] != 0);
             if (!p.path.empty()) { prefix_->index().release_path(p.path); }
-            if (const auto settled = ledger_.settle(*prefix_, p); settled.withdrew) {
+            if (paused) { *paused = ledger_.pause(p); }
+            if (const auto settled = ledger_.settle(*prefix_, p, paused != nullptr); settled.withdrew) {
                 expert_diagnostic(DiagnosticLevel::Warning, "Mistral 5: " + paged::CacheLedger::describe(settled));
             }
         } catch (...) { ledger_.fail(); }

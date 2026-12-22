@@ -51,6 +51,9 @@ bool ProgramImpl::start_pause(SequenceHandle handle, runtime::ExecutionTiming* o
     // The lane's committed blocks stay in the prefix cache, with its pause snapshot where one was
     // published; the resume binding restores the deepest cached state up to the frontier and
     // replays the rest of the ledger.
+    if (hybrid_ && lane < max_concurrency) {
+        saved->published = std::move(static_cast<HybridPublished&>(hybrid_lanes_[lane]));
+    }
     hybrid_release_lane(state.lane);
     release_sequence_kv(state);
     release_sequence_state(state);

@@ -233,7 +233,7 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
         }
         ResumeStateImpl* r = ContractAccess::resume_impl(resume);
         if (resume != nullptr && r == nullptr) { throw std::logic_error("Inkling 2: a resume carries no state"); }
-        sweep_paused_captures();
+        if (prefix_) { ledger_.sweep(*prefix_); }
         namespace pc            = runtime::prefix_cache;
         const BasePlanImpl& b   = *base.impl_;
         const std::uint32_t idx = lane_id.value;
@@ -296,15 +296,10 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
         reserve_pages(idx, own);
         Lane& lane = lanes_[lane_id.value];
         if (r != nullptr) {
-            // The request as its pause left it: its ledger, sampling, constraint, timings and speculative counters.
-            // Its capture ids are the lane's again (forgotten at its release), so the Program's record of them goes.
-            if (r->captures_owner) {
-                std::erase_if(paused_captures_, [&](const PausedCaptures& p) {
-                    return !p.owner.owner_before(r->captures_owner) && !r->captures_owner.owner_before(p.owner);
-                });
-                r->captures_owner.reset();
-            }
+            // The request as its pause left it: its ledger, sampling, constraint, timings and speculative counters, and
+            // what it had published.
             lane                = r->lane;
+            static_cast<runtime::paged_prefix::Publication&>(lane.prefix) = ledger_.resume(std::move(r->published));
             lane.prefix.path    = {};
             lane.prefix.taps    = {};
             lane.prefix.restore.reset();

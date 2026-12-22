@@ -197,7 +197,6 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         (!resume || (!next.gate.undecided() && next.gate.cut() == base.gate.cut()))) {
         auto& p = next.prefix;
         p.identity = base.prompt;
-        p.saves = ledger_.saves();
         p.path.reserve(next.prompt / pc::kBlockTokens);
         if (target < next.prompt) { p.taps = pc::plan_taps(next.prompt, source.reused_tokens, base.prompt->tap_hints, {},
                                base.prompt->media_exclusions, prefix_->taps()); }
@@ -232,6 +231,9 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         pins.release();
         if (resume && next.processed == target) { next.replay_end = 0; } // nothing to replay
     }
+    // From the first binding on: a resume goes on with its request's record. Last, since the restore can throw.
+    static_cast<runtime::paged_prefix::Publication&>(next.prefix) =
+        resume ? ledger_.resume(std::move(resume->published)) : runtime::paged_prefix::Publication{.saves = ledger_.saves()};
     next.epoch = ++epoch_;
     next.active = true;
     lanes_[id.value] = std::move(next);
@@ -259,11 +261,12 @@ ContextProgress Program::poll_context(runtime::CancellationFlagView cancel) {
         result.kind = ContextProgress::Kind::Pause;
         auto& l = lane(*pause_);
         if (result.published) { capture_generated(l, pause_->lane, 1); }
-        release_prefix(l);
+        runtime::paged_prefix::CacheLedger::Paused published;
+        release_prefix(l, result.published ? &published : nullptr);
         if (result.published) {
             l.pages.clear();
             l.permit.release();
-            result.paused.emplace(ResumeState{std::move(l)});
+            result.paused.emplace(ResumeState{std::move(l), std::move(published)});
         }
         l = {};
         pause_.reset();

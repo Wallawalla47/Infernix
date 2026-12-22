@@ -89,6 +89,9 @@ struct PrefixIndexConfig {
     // restore without, as stale-but-finite data (Qwen4's DFlash2 ring, which only steers drafts):
     // a promotion fills them with zeros.
     std::uint32_t ssd_image_slabs = 0;
+    // The generation of every entry's first reference. A cache rebuilt empty starts past its predecessor's
+    // (PrefixCacheIndex::next_generation), so a reference kept over the rebuild (a paused request's) names nothing.
+    std::uint32_t first_generation = 0;
     CacheCostModel cost;
 };
 
@@ -689,6 +692,8 @@ public:
         return snapshot.index < snapshots_.size() && snapshots_[snapshot.index].occupied &&
                snapshots_[snapshot.index].generation == snapshot.generation;
     }
+    // One past every reference this index has given out (PrefixIndexConfig::first_generation).
+    [[nodiscard]] std::uint32_t next_generation() const noexcept;
     [[nodiscard]] NodeView node(NodeRef node) const;
     [[nodiscard]] SnapshotView snapshot(SnapshotRef snapshot) const;
     [[nodiscard]] std::optional<SnapshotRef> slot_owner(std::uint32_t slot) const;

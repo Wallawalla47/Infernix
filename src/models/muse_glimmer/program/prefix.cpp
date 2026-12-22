@@ -174,7 +174,6 @@ void Program::plan_prefix(Lane& next, std::uint32_t reused, std::uint32_t target
     if (!prefix_ || !ledger_.usable() || !next.source->reusable || !next.options.allow_prefix_reuse || target >= next.prompt) { return; }
     LanePrefix& p = next.prefix;
     p.identity    = next.source;
-    p.saves       = ledger_.saves();
     p.path.reserve(next.prompt / pc::kBlockTokens);
     p.taps = pc::plan_taps(next.prompt, reused, next.source->tap_hints, {}, next.source->media_exclusions, prefix_->taps());
     std::erase_if(p.taps, [&](const pc::PlannedTap& tap) { return tap.position <= target; });
@@ -308,7 +307,7 @@ void Program::capture(Lane& l, std::uint32_t slot, std::uint32_t frontier, pc::S
     for (const cudaEvent_t event : prefix_->capture_events(id)) { CUDA_CHECK(cudaStreamWaitEvent(device_.stream, event, 0)); }
 }
 
-void Program::release_prefix(Lane& l) noexcept {
+void Program::release_prefix(Lane& l, paged::CacheLedger::Paused* paused) noexcept {
     LanePrefix& p = l.prefix;
     if (prefix_ && l.active) {
         try {
@@ -316,7 +315,8 @@ void Program::release_prefix(Lane& l) noexcept {
             p.withdraw = p.withdraw || unpackable_at(static_cast<std::uint32_t>(&l - lanes_.data())).has_value();
             if (!p.path.empty()) { prefix_->index().release_path(p.path); }
             prefix_->poll();
-            if (const auto settled = ledger_.settle(*prefix_, p); settled.withdrew && diagnostics_.callback) {
+            if (paused != nullptr) { *paused = ledger_.pause(p); }
+            if (const auto settled = ledger_.settle(*prefix_, p, paused != nullptr); settled.withdrew && diagnostics_.callback) {
                 diagnostics_.callback(Diagnostic{.level   = DiagnosticLevel::Warning,
                                                  .message = "Muse Glimmer 1.5: " + paged::CacheLedger::describe(settled)});
             }

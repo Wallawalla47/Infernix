@@ -6,7 +6,10 @@
 //                it superseded is its lineage's resume point again.
 //   completed    the same request without a failure keeps both, the older one superseded.
 //   held         an entry another lane maps stays until that lane releases it.
-//   rebuilt      a cache whose bookkeeping failed is unusable until it is rebuilt empty.
+//   paused       a request that fails after a pause and a resume leaves nothing it published before the pause either; one
+//                dropped while paused keeps its entries and no capture result.
+//   rebuilt      a cache whose bookkeeping failed is unusable until it is rebuilt empty; a request paused before that and
+//                failing after it removes none of the new entries.
 
 #include "core/arena.h"
 #include "core/device.h"
@@ -23,6 +26,7 @@
 #include <optional>
 #include <span>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -110,6 +114,18 @@ struct Fixture {
         cache->index().release_path(request.path);
         return ledger.settle(*cache, request.publication);
     }
+    // The lane goes; what it published stays, on record for the resume.
+    paged::CacheLedger::Paused pause(Request& request) {
+        cache->index().release_path(request.path);
+        paged::CacheLedger::Paused paused = ledger.pause(request.publication);
+        (void)ledger.settle(*cache, request.publication, true);
+        return paused;
+    }
+    // The request on a lane again, from its deepest cached block.
+    Request resume(paged::CacheLedger::Paused&& paused, std::vector<pc::NodeRef> path) {
+        cache->index().acquire_path(path);
+        return {.path = std::move(path), .publication = ledger.resume(std::move(paused)), .pages = {}};
+    }
 };
 
 void superseded(bool failed) {
@@ -157,19 +173,62 @@ void held() {
     check(stats.nodes == 0 && stats.snapshots == 0, "the cache is empty");
 }
 
+void paused() {
+    std::printf("== paused\n");
+    Fixture f;
+    {
+        Fixture::Request request;
+        f.publish_block(request);
+        const pc::SnapshotRef before = f.publish_snapshot(request, std::nullopt);
+        const auto path              = request.path;
+        auto record                  = f.pause(request);
+        check(f.cache->index().valid(before), "a pause leaves the cache what the request published");
+        paged::Publication other;
+        (void)f.ledger.settle(*f.cache, other); // another lane's release meanwhile
+        Fixture::Request resumed = f.resume(std::move(record), path);
+        f.publish_block(resumed);
+        (void)f.publish_snapshot(resumed, std::nullopt);
+        const auto settled = f.release(resumed, true);
+        const auto stats   = f.cache->index().stats();
+        check(settled.withdrew && settled.waiting == 0 && stats.nodes == 0 && stats.snapshots == 0,
+              "a failure after the resume takes back what was published before the pause");
+        check(f.cache->known_captures() == 0, "no capture result is kept");
+    }
+    {
+        Fixture::Request request;
+        f.publish_block(request);
+        const pc::SnapshotRef kept = f.publish_snapshot(request, std::nullopt);
+        {
+            const auto record = f.pause(request);
+            check(f.cache->known_captures() == 1, "a paused request's capture result is known");
+        } // cancelled while paused
+        f.ledger.sweep(*f.cache);
+        check(f.cache->index().valid(kept) && f.cache->known_captures() == 0, "a request dropped while paused keeps its entries alone");
+    }
+}
+
 void rebuilt() {
     std::printf("== rebuilt\n");
     Fixture f;
     Fixture::Request request;
     f.publish_block(request);
     (void)f.publish_snapshot(request, std::nullopt);
-    (void)f.release(request, false);
+    auto record = f.pause(request);
     f.ledger.fail();
     check(!f.ledger.usable(), "a failed cache is unusable");
     f.ledger.rebuild(*f.cache);
     const auto stats = f.cache->index().stats();
     check(f.ledger.usable() && stats.nodes == 0 && stats.snapshots == 0, "the rebuilt cache is empty and usable");
     check(f.pool->allocated_pages() == 0, "its pages are the pool's again");
+
+    Fixture::Request fresh; // the same block, and the same entries of the index
+    f.publish_block(fresh);
+    const pc::SnapshotRef kept = f.publish_snapshot(fresh, std::nullopt);
+    (void)f.release(fresh, false);
+    Fixture::Request resumed = f.resume(std::move(record), {});
+    const auto settled       = f.release(resumed, true);
+    check(settled.removed == 0 && settled.waiting == 0 && f.cache->index().valid(kept),
+          "a request paused before the rebuild takes none of the new entries with it");
 }
 
 } // namespace
@@ -179,6 +238,7 @@ int main() {
         superseded(true);
         superseded(false);
         held();
+        paused();
         rebuilt();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());

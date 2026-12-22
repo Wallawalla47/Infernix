@@ -518,6 +518,9 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         indexes_[id.value]->clear();
         next.indexed = 0;
     }
+    // From the first binding on: a resume goes on with its request's record. Last, since the restore can throw.
+    static_cast<runtime::paged_prefix::Publication&>(next.prefix) =
+        resume != nullptr ? ledger_.resume(std::move(resume->published)) : runtime::paged_prefix::Publication{.saves = ledger_.saves()};
     next.epoch       = ++epoch_;
     next.active      = true;
     lanes_[id.value] = std::move(next);
@@ -555,12 +558,13 @@ ContextProgress Program::poll_context(runtime::CancellationFlagView cancel) {
     } else if (pause_) {
         result.kind = ContextProgress::Kind::Pause;
         Lane& l     = lane(*std::exchange(pause_, std::nullopt));
-        release_prefix(l);
+        runtime::paged_prefix::CacheLedger::Paused published;
+        release_prefix(l, result.published ? &published : nullptr);
         if (result.published) {
             l.pages.clear();
             l.mapped.clear(); // the resumed lane maps its own
             l.permit.release();
-            result.paused.emplace(ResumeState{std::move(l)});
+            result.paused.emplace(ResumeState{std::move(l), std::move(published)});
         }
         l = {};
     } else {

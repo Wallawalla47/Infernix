@@ -364,7 +364,8 @@ private:
     // After a prompt call: its full blocks enter the cache, and the snapshots it reached are taken.
     void publish_prefix(Lane& l, std::uint32_t slot);
     void capture(Lane& l, std::uint32_t slot, std::uint32_t frontier, runtime::prefix_cache::SnapshotKind kind);
-    void release_prefix(Lane& l) noexcept;
+    // `paused`: the request pauses, and its record of what it published goes there.
+    void release_prefix(Lane& l, runtime::paged_prefix::CacheLedger::Paused* paused = nullptr) noexcept;
     // Whether requests may use the cache now. One whose bookkeeping failed is rebuilt empty here once no lane maps its pages.
     [[nodiscard]] bool cache_usable() noexcept;
     [[nodiscard]] bool make_room(std::uint32_t pages);

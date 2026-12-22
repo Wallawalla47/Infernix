@@ -231,7 +231,8 @@ struct RequestRecord {
     std::string admission_trace;
     bool recovery_pending                  = false;
     // --dynamic-ablation on Qwen3.8-27B (PrefillProgress::ablation_restart): the gate cut its prompt; the Engine pauses
-    // its lane (no preemption) once no context transaction is open, and its resume restarts the prompt with the cut.
+    // its lane (no preemption) once no context transaction is open, and its resume restarts the prompt with the cut. A test
+    // pauses a prompt the same way (testing::prompt_pause_tokens); its resume goes on with it.
     bool ablation_pause_due                = false;
     std::uint64_t committed_decode_tokens  = 0;
     GenerationRecoveryRoute recovery_route = GenerationRecoveryRoute::None;

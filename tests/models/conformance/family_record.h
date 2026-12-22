@@ -42,36 +42,35 @@ struct FamilyRecord {
     std::optional<KvCacheStorage> kv;     // empty: the family's default on the reproducible route
     // Publishes blocks of a request's output on the reproducible route too, so a decode failure has some to withdraw.
     bool free_resume = false;
+    // A prompt publishes at its end, so what a neighbour with the same beginning published hangs below no entry of a failed
+    // request and its withdrawal leaves it. Elsewhere it may go with the failed request's (hybrid-prefix-cache-spec §7.8).
+    bool neighbour_kept = false;
+    bool pause_is_fast_path = false; // the reproducible route holds a request's whole extent unless FastPath::Preemption runs
     HostCounts host_counts = HostCounts::Unreported;
     memory_exhausted::Coverage memory_coverage = {}; // what the memory scenario's sweep must reach
     std::span<const Absence> absent            = {};
 };
 
-// An open defect: these Programs forget at a pause what the request had published, so a later failure withdraws only what
-// it published after its resume.
-inline constexpr Absence kPausedOpen     = {"paused", "open defect: a pause forgets what the request had published"};
-inline constexpr Absence kQwen35Absent[] = {kPausedOpen, {"memory", "infernix_qwen3_5_memory_exhausted_real_test runs its steps"}};
-inline constexpr Absence kQwen4Absent[]  = {kPausedOpen, {"memory", "infernix_qwen4_memory_exhausted_real_test runs its steps"}};
-inline constexpr Absence kPagedAbsent[]  = {kPausedOpen};
+inline constexpr Absence kQwen35Absent[] = {{"memory", "infernix_qwen3_5_memory_exhausted_real_test runs its steps"}};
+inline constexpr Absence kQwen4Absent[]  = {{"memory", "infernix_qwen4_memory_exhausted_real_test runs its steps"}};
 
 inline constexpr FamilyRecord kFamilies[] = {
-    {.name = "qwen3_5", .artifact_variable = "INFERNIX_TEST_ARTIFACT", .absent = kQwen35Absent},
+    {.name = "qwen3_5", .artifact_variable = "INFERNIX_TEST_ARTIFACT", .pause_is_fast_path = true, .absent = kQwen35Absent},
     {.name              = "qwen4",
      .artifact_variable = "INFERNIX_QWEN4_ARTIFACT",
      .ngram_variable    = "INFERNIX_QWEN4_NGRAM",
      .kv                = KvCacheStorage::Int8Group64,
      .free_resume       = true,
+     .pause_is_fast_path = true,
      .absent            = kQwen4Absent},
-    {.name = "inkling2", .artifact_variable = "INFERNIX_INKLING2_ARTIFACT", .kv = KvCacheStorage::BFloat16},
+    {.name = "inkling2", .artifact_variable = "INFERNIX_INKLING2_ARTIFACT", .kv = KvCacheStorage::BFloat16, .neighbour_kept = true},
     {.name              = "mistral5",
      .artifact_variable = "INFERNIX_TEST_MISTRAL5_FULL",
      .kv                = KvCacheStorage::BFloat16,
-     .host_counts       = HostCounts::Rebuilds,
-     .absent            = kPagedAbsent},
+     .host_counts       = HostCounts::Rebuilds},
     {.name              = "muse_glimmer",
      .artifact_variable = "INFERNIX_TEST_MUSE_TARGET_ARTIFACT",
-     .host_counts       = HostCounts::EveryDraw,
-     .absent            = kPagedAbsent},
+     .host_counts       = HostCounts::EveryDraw},
 };
 
 inline constexpr std::uint32_t kContext = 8192;
@@ -132,11 +131,12 @@ inline RequestOptions greedy(std::uint32_t outputs, bool reuse) {
 struct Run {
     Tokens tokens;
     std::uint32_t reused = 0;
+    std::uint32_t blocks = 0; // the prompt's tokens in cached blocks at its admission, resumed from or not
 };
 
 inline Run generate(Engine& engine, const Tokens& ids, std::uint32_t outputs, bool reuse) {
     const GenerationResult result = engine.generate(engine.prepare_tokens(ids), greedy(outputs, reuse));
-    return {result.generated_token_ids, result.reused_prompt_tokens};
+    return {result.generated_token_ids, result.reused_prompt_tokens, result.cached_block_tokens};
 }
 
 } // namespace infernix::test::conformance

@@ -11,6 +11,7 @@
 
 #include "infernix/types.h"
 #include "runtime/prefix_cache/paged_cache.h"
+#include "runtime/prefix_cache/paused_captures.h"
 #include "runtime/prefix_cache/persist_result.h"
 #include "runtime/prefix_cache/prefix_index.h"
 
@@ -27,7 +28,8 @@
 
 namespace infernix::runtime::paged_prefix {
 
-// What one request has published since its binding: a lane's record, ended by CacheLedger::settle.
+// What one request has published since its first binding: a lane's record, ended by CacheLedger::settle. A pause hands it to
+// the resume (CacheLedger::pause, resume), so a failure after the resume takes back what was published before the pause too.
 struct Publication {
     std::vector<runtime::prefix_cache::NodeRef> published; // blocks whose Device copy was the lane's page
     std::vector<std::uint64_t> captures;                   // the ids of its accepted captures, oldest first
@@ -48,9 +50,22 @@ public:
     // Ends a released lane's publication. A marked one is withdrawn: its captures land, the blocks and snapshots it
     // created leave the cache, and the snapshots its captures superseded are their lineages' resume points again. The
     // attached file is rewritten at its next save, and deleted now when a save since the binding may hold the entries.
-    // `keep_captures`: the capture results stay known (a paused request's, for a withdrawal after its resume).
+    // `paused`: its capture results stay known for a withdrawal after its resume (pause()).
     // A throw leaves the cache in doubt: the caller then calls fail().
-    Settled settle(PrefixCache& cache, Publication& publication, bool keep_captures = false);
+    Settled settle(PrefixCache& cache, Publication& publication, bool paused = false);
+
+    // A paused request's record: `publication` as its lane left it, and the token its capture results stay known by.
+    struct Paused {
+        Publication publication;
+        runtime::prefix_cache::PausedCaptures::Token captures;
+    };
+    // Takes the record of a request about to pause; its lane's settle(paused = true) follows. A record marked for
+    // withdrawal keeps its mark on the lane and leaves nothing to a resume.
+    [[nodiscard]] Paused pause(const Publication& publication);
+    // The resumed request's lane has the record again.
+    [[nodiscard]] Publication resume(Paused&& paused) noexcept;
+    // Forgets the captures of requests dropped while paused. settle() does it too.
+    void sweep(PrefixCache& cache) noexcept { paused_.sweep(cache); }
     // "withdrew 3 prefix-cache entries a failed request published; 1 goes once other requests release it"
     [[nodiscard]] static std::string describe(const Settled& settled);
 
@@ -83,6 +98,7 @@ private:
     [[nodiscard]] static runtime::prefix_cache::SsdTier* kept_tier(PrefixCache& cache) noexcept;
 
     runtime::prefix_cache::Withdrawal withdrawal_; // entries a withdrawal found held
+    runtime::prefix_cache::PausedCaptures paused_;
     bool failed_ = false;
     std::filesystem::path file_;
     std::string fingerprint_;

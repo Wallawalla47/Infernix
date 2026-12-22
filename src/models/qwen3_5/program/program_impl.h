@@ -329,12 +329,33 @@ struct RequestControl {
     std::optional<Prefill> replay;
 };
 
+// A snapshot a lane superseded on the way to a deeper one (its resume snapshot, or its previous
+// tap), so that the deeper one's slot could come from the lineage. If the deeper snapshot is not
+// published after all, the supersession is undone (hybrid_undo_supersession).
+struct HybridSuperseded {
+    runtime::prefix_cache::SnapshotRef snapshot; // invalid: nothing was superseded
+    std::uint32_t frontier = 0;
+    bool index_changed     = false; // the index marked it superseded (not already, not shared)
+};
+
+// What a request published that a non-finite failure withdraws (spec §7.8), from its first binding on: a pause hands it
+// to the resume, so a failure after the resume withdraws what was published before the pause too.
+struct HybridPublished {
+    std::vector<runtime::prefix_cache::NodeRef> owned; // the blocks whose Device copy is its page
+    std::vector<runtime::prefix_cache::SnapshotRef> created;
+    // The snapshots its captures superseded: the withdrawal restores those still cached, so a resend resumes
+    // from what was cached before it (superseded snapshots are evicted first).
+    std::vector<HybridSuperseded> superseded;
+    std::uint64_t saves = 0; // the cache file's saves at its admission
+};
+
 // A paused request: its ledger, frontier and request-level state. Its lane's state and KV were
 // released at the pause.
 struct ResumeStateImpl {
     SequenceState sequence;
     RequestControl control;
     std::uint32_t frontier = 0;
+    HybridPublished published;
 };
 
 // Hybrid prefix cache admission decision (docs/maintainer/hybrid-prefix-cache-spec.md §6): the
@@ -349,15 +370,6 @@ struct HybridQuoteImpl {
 // A prefill tap whose StateImage is captured but whose snapshot waits for the blocks it anchors
 // on: a frontier inside a block needs that block complete, and an MTP backend trails the text
 // frontier by one token, so even a page-aligned frontier waits for its last block's backend page.
-// A snapshot a lane superseded on the way to a deeper one (its resume snapshot, or its previous
-// tap), so that the deeper one's slot could come from the lineage. If the deeper snapshot is not
-// published after all, the supersession is undone (hybrid_undo_supersession).
-struct HybridSuperseded {
-    runtime::prefix_cache::SnapshotRef snapshot; // invalid: nothing was superseded
-    std::uint32_t frontier = 0;
-    bool index_changed     = false; // the index marked it superseded (not already, not shared)
-};
-
 struct HybridSupersession {
     HybridSuperseded resume;
     HybridSuperseded tap;
@@ -372,7 +384,7 @@ struct HybridPendingTap {
 };
 
 // Per-lane hybrid bookkeeping for the active sequence.
-struct HybridLaneState {
+struct HybridLaneState : HybridPublished {
     bool active  = false;
     bool publish = false;
     // RequestPlanSummary::publish_endpoint: false, its finish publishes no endpoint.
@@ -425,16 +437,8 @@ struct HybridLaneState {
     // position prefill reached (state computed on the grid equals any other request's cold
     // computation of the same prefix). Unbounded otherwise.
     std::uint32_t publish_frontier = std::numeric_limits<std::uint32_t>::max();
-    // What this sequence published that a non-finite failure withdraws (spec §7.8): the blocks
-    // whose Device copy is its page and the snapshots it created. `withdraw` marks that failure
-    // (set by the commit that discards its row); `saves` counts the cache file's saves at admission.
-    std::vector<runtime::prefix_cache::NodeRef> owned;
-    std::vector<runtime::prefix_cache::SnapshotRef> created;
-    // The snapshots its captures superseded: the withdrawal restores those still cached, so a resend resumes
-    // from what was cached before it (superseded snapshots are evicted first).
-    std::vector<HybridSuperseded> superseded;
-    bool withdraw      = false;
-    std::uint64_t saves = 0;
+    // Its logits went non-finite (set by the commit that discards its row): the release withdraws what it published.
+    bool withdraw = false;
 };
 
 class ProgramImpl {

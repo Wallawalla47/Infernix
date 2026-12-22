@@ -30,7 +30,8 @@ struct Scenario {
     std::string_view name;
     int (*run)(const FamilyRecord&, const char* artifact);
 };
-constexpr Scenario kScenarios[] = {{"withdrawal", withdrawal}, {"requests", requests}, {"paused", paused}, {"memory", memory}};
+constexpr Scenario kScenarios[] = {{"withdrawal", withdrawal}, {"requests", requests}, {"paused", paused}, {"paused_prompt", paused_prompt},
+                                   {"memory", memory}};
 
 } // namespace
 

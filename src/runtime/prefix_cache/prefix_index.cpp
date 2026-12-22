@@ -39,6 +39,10 @@ PrefixCacheIndex::PrefixCacheIndex(const PrefixIndexConfig& config, PrefixIndexB
     for (std::uint32_t i = 0; i < config.max_snapshots; ++i) {
         free_snapshots_[i] = config.max_snapshots - 1U - i;
     }
+    if (config.first_generation != 0) {
+        for (Node& node : nodes_) { node.generation = config.first_generation; }
+        for (Snapshot& snapshot : snapshots_) { snapshot.generation = config.first_generation; }
+    }
     lru_links_.resize(static_cast<std::size_t>(config.max_nodes) + config.max_snapshots);
     // A min-heap: allocation always takes the lowest free slab, so a batch of single-slab
     // allocations comes out ascending and mostly consecutive and its copies coalesce into runs.
@@ -1901,6 +1905,13 @@ std::uint32_t PrefixCacheIndex::withdraw(Withdrawal& withdrawal) {
 }
 
 // ---- views -------------------------------------------------------------------------------------
+
+std::uint32_t PrefixCacheIndex::next_generation() const noexcept {
+    std::uint32_t latest = config_.first_generation;
+    for (const Node& node : nodes_) { latest = std::max(latest, node.generation); }
+    for (const Snapshot& snapshot : snapshots_) { latest = std::max(latest, snapshot.generation); }
+    return latest + 1U;
+}
 
 NodeView PrefixCacheIndex::node(NodeRef ref) const {
     const Node& node = require(ref);

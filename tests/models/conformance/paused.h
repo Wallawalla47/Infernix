@@ -1,11 +1,14 @@
 #pragma once
 
-// A request paused for room, resumed and then failed leaves nothing it published before its pause either
-// (hybrid-prefix-cache-spec §7.8). Two requests outgrow a KV pool of one context, so the Engine pauses one of them; once the
-// other has completed and the paused one is restored, its next row reports non-finite logits. Its prompt then resumes from
-// nothing and equals its cache-off run, and the other request's entries still serve its own prompt.
+// A request paused, resumed and then failed leaves nothing it published before its pause either (hybrid-prefix-cache-spec
+// §7.8): its prompt then finds no block and no snapshot of its own in the cache, and equals its cache-off run.
 //
-// The Engine picks which request it pauses; the scheduling observer says which.
+//   paused         inside its reply. Two requests outgrow a KV pool of one context, so the Engine pauses one of them (it picks
+//                  which); once the other has completed and the paused one is restored, its next row reports non-finite
+//                  logits. The other request's entries still serve its own prompt.
+//   paused_prompt  inside its prompt, which a Program may resume another way (runtime::testing::prompt_pause_tokens: pressure
+//                  gets there only by timing). First without a failure: its reply is its cache-off run's and its entries serve
+//                  its prompt again.
 
 #include "models/conformance/family_record.h"
 #include "models/conformance/withdrawal.h"
@@ -14,6 +17,7 @@
 #include <array>
 #include <atomic>
 #include <cstddef>
+#include <cstdint>
 #include <exception>
 #include <string>
 #include <thread>
@@ -21,68 +25,108 @@
 
 namespace infernix::test::conformance {
 
-inline int paused(const FamilyRecord& family, const char* artifact) {
-    constexpr std::uint32_t kPool = 4096, kPrompt = 1500, kOutputs = 1200; // two of them: 5,400 tokens
-    EngineOptions options = start_options(family, artifact, 2);
-    options.max_context   = kPool;
-    options.kv_capacity   = KvCapacityPolicy::explicit_capacity(kPool);
-    Engine engine         = start_engine(std::move(options));
+inline Engine paused_engine(const FamilyRecord& family, const char* artifact) {
+    constexpr std::uint32_t kPool = 4096;
+    EngineOptions options         = start_options(family, artifact, 2);
+    options.max_context           = kPool;
+    options.kv_capacity           = KvCapacityPolicy::explicit_capacity(kPool);
+    if (family.pause_is_fast_path) { options.fast_path_candidates.push_back(FastPath::Preemption); }
+    return start_engine(std::move(options));
+}
 
+inline int left_nothing(Engine& engine, const Tokens& lost) {
+    const Run retry = generate(engine, lost, 16, true);
+    int failures    = check(retry.reused == 0 && retry.blocks == 0, "its prompt finds nothing of it (reused " + std::to_string(retry.reused) +
+                                                                        ", cached blocks " + std::to_string(retry.blocks) + ")");
+    failures += check(retry.tokens == generate(engine, lost, 16, false).tokens, "the retry equals the cache-off run");
+    return failures;
+}
+
+inline int paused(const FamilyRecord& family, const char* artifact) {
+    Engine engine = paused_engine(family, artifact);
     struct Side {
-        Tokens prompt, cold;
+        Tokens prompt;
         std::atomic<bool> restored{false}, completed{false}, failed{false};
         std::string error;
     };
-    std::array<Side, 2> sides;
-    for (std::size_t i = 0; i < sides.size(); ++i) {
-        sides[i].prompt = prompt(engine, kPrompt, 900 + static_cast<int>(i) * 100);
-        sides[i].cold   = generate(engine, sides[i].prompt, 16, false).tokens;
-    }
+    std::array<Side, 2> sides; // 1,500 tokens and 1,200 outputs each: 5,400
+    for (std::size_t i = 0; i < sides.size(); ++i) { sides[i].prompt = prompt(engine, 1500, 900 + static_cast<int>(i) * 100); }
 
-    // Armed once, by whichever side is alone and restored: the row that fails is then its own.
+    // Armed once, when one side is restored and the other has completed: the row that fails is then the restored side's own.
+    // Asked at both events, whichever comes last: an aggregate wait() wakes for its observations and its end alone.
     std::atomic<bool> armed{false};
     const auto arm = [&](std::size_t i) {
         if (sides[i].restored && sides[1 - i].completed && !armed.exchange(true)) { runtime::testing::set_nonfinite_fault(1); }
     };
-    {
-        std::array<GenerationHandle, 2> handles;
-        for (std::size_t i = 0; i < sides.size(); ++i) {
-            GenerationObservationOptions observation;
-            observation.scheduling = [&, i](const GenerationSchedulingObservation& at) {
-                if (at.transition == GenerationSchedulingTransition::RecoveryComplete) { sides[i].restored = true; }
-            };
-            handles[i] = engine.submit(engine.prepare_tokens(sides[i].prompt), greedy(kOutputs, true), OutputConsumerMode::Aggregate, observation);
-        }
-        const auto wait = [&](std::size_t i) {
-            try {
-                // The cancellation is asked for at every wakeup of wait(): a place to arm from, never a cancellation.
-                (void)handles[i].wait(nullptr, CancellationView([&, i] {
-                    arm(i);
-                    return false;
-                }));
-                sides[i].completed = true;
-            } catch (const std::exception& error) {
-                sides[i].error  = error.what();
-                sides[i].failed = true;
-            }
+    std::array<GenerationHandle, 2> handles;
+    for (std::size_t i = 0; i < sides.size(); ++i) {
+        GenerationObservationOptions observation;
+        observation.scheduling = [&, i](const GenerationSchedulingObservation& at) {
+            if (at.transition != GenerationSchedulingTransition::Restored) { return; } // a Replay that follows samples no row
+            sides[i].restored = true;
+            arm(i);
         };
-        std::thread other(wait, 1);
-        wait(0);
-        other.join();
+        handles[i] = engine.submit(engine.prepare_tokens(sides[i].prompt), greedy(1200, true), OutputConsumerMode::Aggregate, observation);
     }
+    const auto wait = [&](std::size_t i) {
+        try {
+            (void)handles[i].wait();
+            sides[i].completed = true;
+            arm(1 - i);
+        } catch (const std::exception& error) {
+            sides[i].error  = error.what();
+            sides[i].failed = true;
+        }
+    };
+    std::thread other(wait, 1);
+    wait(0);
+    other.join();
     runtime::testing::set_nonfinite_fault(0);
 
-    int failures = check(armed, "one request was paused, and restored after the other completed");
-    if (failures != 0) { return failures; }
+    if (const int failures = check(armed, "one request was paused, and restored after the other completed")) { return failures; }
     const std::size_t victim = sides[0].failed ? 0 : 1;
     const Side &lost = sides[victim], &kept = sides[1 - victim];
-    failures += check(lost.failed && kept.completed && lost.error.find("non-finite") != std::string::npos,
-                      "the restored request fails with non-finite logits" + (lost.error.empty() ? std::string() : " (" + lost.error + ")"));
-    const Run retry = generate(engine, lost.prompt, 16, true);
-    failures += check(retry.reused == 0, "its prompt resumes from nothing (reused " + std::to_string(retry.reused) + ")");
-    failures += check(retry.tokens == lost.cold, "the retry equals the cache-off run");
+    int failures = check(lost.failed && kept.completed && lost.error.find("non-finite") != std::string::npos,
+                         "the restored request fails with non-finite logits" + (lost.error.empty() ? std::string() : " (" + lost.error + ")"));
+    failures += left_nothing(engine, lost.prompt);
     const Run again = generate(engine, kept.prompt, 16, true);
-    failures += check(again.tokens == kept.cold, "the other request's prompt equals its cache-off run (reused " + std::to_string(again.reused) + ")");
+    failures += check(again.blocks != 0 && again.tokens == generate(engine, kept.prompt, 16, false).tokens,
+                      "the other request's entries serve its prompt, which equals its cache-off run (reused " + std::to_string(again.reused) +
+                          ", cached blocks " + std::to_string(again.blocks) + ")");
+    return failures;
+}
+
+inline int paused_prompt(const FamilyRecord& family, const char* artifact) {
+    Engine engine = paused_engine(family, artifact);
+    int failures  = 0;
+    for (const bool fails : {false, true}) {
+        const Tokens p = prompt(engine, 2500, fails ? 3100 : 3000);
+        bool in_prompt = false, restored = false, failed = false;
+        GenerationObservationOptions observation;
+        observation.scheduling = [&](const GenerationSchedulingObservation& at) {
+            in_prompt = in_prompt || (at.transition == GenerationSchedulingTransition::PauseStarted && at.request_decode_tokens == 0);
+            if (at.transition != GenerationSchedulingTransition::Restored) { return; }
+            restored = true;
+            if (fails) { runtime::testing::set_nonfinite_fault(1); }
+        };
+        Tokens tokens;
+        runtime::testing::prompt_pause_tokens() = 1000;
+        try {
+            tokens = engine.submit(engine.prepare_tokens(p), greedy(16, true), OutputConsumerMode::Aggregate, observation).wait().generated_token_ids;
+        } catch (const std::exception& error) { failed = failed_nonfinite(error); }
+        runtime::testing::prompt_pause_tokens() = 0;
+        runtime::testing::set_nonfinite_fault(0);
+        failures += check(in_prompt && restored, "the request was paused inside its prompt and restored");
+        failures += check(failed == fails, fails ? "it fails with non-finite logits" : "it completes");
+        if (failures != 0) { return failures; }
+        if (fails) {
+            failures += left_nothing(engine, p);
+        } else {
+            failures += check(tokens == generate(engine, p, 16, false).tokens, "its reply equals its cache-off run");
+            const Run again = generate(engine, p, 16, true);
+            failures += check(again.reused != 0 && again.tokens == tokens, "its entries serve its prompt (reused " + std::to_string(again.reused) + ")");
+        }
+    }
     return failures;
 }
 

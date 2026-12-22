@@ -1330,6 +1330,7 @@ void ProgramImpl::complete_hybrid_binding(ContextTransaction& tx, ContextProgres
     lane_state.restore_ticket   = ticket;
     lane_state.restore_layers_pending = ticket != 0;
     lane_state.saves            = hybrid_saves_;
+    if (tx.resume != nullptr) { static_cast<HybridPublished&>(lane_state) = std::move(tx.resume->impl_->published); }
     if (execution_schedule.grid_cache) { lane_state.publish_frontier = reuse; }
 
     HybridCacheCounters& counters = hybrid_->counters();

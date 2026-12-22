@@ -300,6 +300,7 @@ void ProgramImpl::release(std::uint32_t index) noexcept {
         try { device_.synchronize(); } catch (...) {}
         prefix_->clear();
         prefix_withdrawal_       = {};
+        paused_captures_.clear();
         clear_prefix_on_release_ = false;
     }
 }

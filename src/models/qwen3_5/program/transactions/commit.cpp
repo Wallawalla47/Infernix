@@ -655,8 +655,8 @@ void ProgramImpl::hybrid_reset_cache() noexcept {
     if (!hybrid_) { return; }
     if (device.transfer_stream != nullptr) { (void)cudaStreamSynchronize(device.transfer_stream); }
     hybrid_->clear();
-    // Everything that names an entry of the old index goes with it: a rebuilt index restarts its generations, so a
-    // stale reference could alias a new entry (a tool-call hold would hold the wrong snapshot until its deadline).
+    // Everything that names an entry of the old index goes with it (a paused request's references stay, and name nothing
+    // in the rebuilt one: PrefixIndexConfig::first_generation).
     hybrid_withdrawal_         = {};
     hybrid_finished_sources_   = {};
     hybrid_tool_holds_changed_ = !hybrid_tool_holds_.empty();
