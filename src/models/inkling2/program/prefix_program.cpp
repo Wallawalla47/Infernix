@@ -1,75 +1,26 @@
 #include "models/inkling2/program/program_impl.h"
-#include "runtime/prefix_cache/periodic_save.h"
 
 namespace infernix::models::inkling2::detail {
 
 runtime::prefix_cache::PersistResult ProgramImpl::attach_prefix_cache_file(const std::filesystem::path& path, std::string fingerprint, const StartupObserver& observer) {
         if (!prefix_) { return {.message = "the prefix cache is not enabled"}; }
-        if (path.empty()) { throw std::invalid_argument("prefix cache file path is empty"); }
         // The turn scores of --dynamic-ablation come back with the cache (gate_scores): the conversations it holds need no
         // probe of the turns they were read for.
-        runtime::prefix_cache::PersistResult loaded = prefix_->load(
-            path, fingerprint, observer, [this](std::span<const std::byte> bytes) { take_gate_scores(bytes); });
-        prefix_file_         = path;
-        prefix_fingerprint_  = std::move(fingerprint);
-        prefix_saved_writes_ = prefix_->counters().host_write_bytes;
-        return loaded;
+        return ledger_.attach(*prefix_, path, std::move(fingerprint), observer,
+                              [this](std::span<const std::byte> bytes) { take_gate_scores(bytes); });
     }
 
 std::optional<runtime::prefix_cache::PersistResult> ProgramImpl::save_prefix_cache_now(const CancellationView& abandoned) {
-    runtime::prefix_cache::SsdTier* const kept =
-        prefix_ && prefix_->ssd() != nullptr && prefix_->ssd()->kept() ? prefix_->ssd() : nullptr;
-    if (!prefix_ || prefix_file_.empty() ||
-        !runtime::prefix_cache::periodic_save_due(prefix_->counters().host_write_bytes, prefix_saved_writes_, kept)) {
-        return std::nullopt;
-    }
-    CUDA_CHECK(cudaStreamSynchronize(device_.stream));
-    prefix_->drain();
-    // Withdrawn entries another lane pinned never reach the file (hybrid-prefix-cache-spec §7.8): the SSD transfers
-    // land first (their pins drop), then the withdrawal is retried. An entry a lane still pins defers the save; the
-    // cache stays dirty for the next one.
-    if (!runtime::prefix_cache::settle_for_save(prefix_->index(), prefix_->ssd(), prefix_withdrawal_)) {
-        return std::nullopt;
-    }
-    const std::uint64_t written  = prefix_->counters().host_write_bytes;
-    const std::uint64_t manifest = kept != nullptr ? kept->manifest_revision() : 0;
-    runtime::prefix_cache::PersistResult saved =
-        prefix_->save(prefix_file_, prefix_fingerprint_, abandoned, gate_scores());
-    if (saved.ok) {
-        prefix_saved_writes_ = written;
-        if (kept != nullptr) { kept->manifest_committed(manifest); }
-        ++prefix_saves_;
-    }
-    return saved;
+    if (!prefix_) { return std::nullopt; }
+    return ledger_.save_due(*prefix_, device_.stream, abandoned, [this] { return gate_scores(); });
 }
 
 void ProgramImpl::save_prefix_cache_for_shutdown() noexcept {
-    if (!prefix_ || prefix_file_.empty()) { return; }
-    try {
-        CUDA_CHECK(cudaStreamSynchronize(device_.stream));
-        prefix_->drain();
-        (void)runtime::prefix_cache::settle_for_save(prefix_->index(), prefix_->ssd(), prefix_withdrawal_);
-        const PrefixCacheSaveControl& control = o_.prefix_save;
-        if (!control.begin()) {
-            prefix_shutdown_save_ = runtime::prefix_cache::PersistResult{.message = "abandoned before it began"};
-            return;
-        }
-        struct Ended {
-            const PrefixCacheSaveControl& control;
-            bool saved = false;
-            ~Ended() { control.end(saved); }
-        } ended{control};
-        prefix_shutdown_save_ =
-            prefix_->save(prefix_file_, prefix_fingerprint_, CancellationView([&control] { return control.abandoned(); }),
-                          gate_scores());
-        ended.saved = prefix_shutdown_save_->ok;
-    } catch (const std::exception& error) {
-        prefix_shutdown_save_ = runtime::prefix_cache::PersistResult{.message = error.what()};
-    } catch (...) { prefix_shutdown_save_ = runtime::prefix_cache::PersistResult{.message = "unknown error"}; }
+    if (prefix_) { ledger_.save_at_shutdown(*prefix_, device_.stream, o_.prefix_save, [this] { return gate_scores(); }); }
 }
 
 void ProgramImpl::hold_queue(std::span<const RequestBasePlan* const> queue, std::span<const ResumeState* const> resumes) {
-    if (!prefix_ || prefix_failed_) { return; }
+    if (!prefix_ || !ledger_.usable()) { return; }
     if (resumes.size() != queue.size()) { throw std::logic_error("Inkling 2: queue holds need one resume entry a request"); }
     namespace pc                = runtime::prefix_cache;
     pc::PrefixCacheIndex& index = prefix_->index();
@@ -156,7 +107,7 @@ void ProgramImpl::publish_prefill(std::uint32_t idx) {
     Lane& lane = lanes_[idx];
     namespace pc     = runtime::prefix_cache;
     Lane::Prefix& p  = lane.prefix;
-    if (!prefix_ || !p.reuse || prefix_failed_) { return; }
+    if (!prefix_ || !p.reuse || !ledger_.usable()) { return; }
     const std::uint32_t end = lane.processed;
     publish_blocks(idx, end);
     if (!p.reuse) { return; }
@@ -284,43 +235,15 @@ void ProgramImpl::release_prefix(std::uint32_t idx, bool pausing) noexcept {
         // hold the incomplete expert output, so it goes too (the word stays set for check_moe_error, which fails
         // the other lanes the call may have reached).
         if (moe_error_ != nullptr && *static_cast<volatile std::uint32_t*>(moe_error_) != 0) { p.withdraw = true; }
-        if (p.withdraw && (!p.published.empty() || !p.captures.empty())) {
-            // What another lane still maps stays in prefix_withdrawal_ and goes at a later release or save; the
-            // cache file is rewritten at its next save, and deleted now when a save since the binding may hold
-            // what the request published (as Flash-Next's and Qwen3.5's withdrawals).
-            prefix_->drain();
-            prefix_withdrawal_.nodes.insert(prefix_withdrawal_.nodes.end(), p.published.begin(), p.published.end());
-            for (const std::uint64_t id : p.captures) {
-                if (const auto r = prefix_->capture_result(id); r && r->created) {
-                    prefix_withdrawal_.snapshots.push_back(r->snapshot);
-                }
-            }
-            if (!prefix_file_.empty()) {
-                prefix_saved_writes_ = ~std::uint64_t{0};
-                if (prefix_saves_ != p.saves) {
-                    std::error_code ignored;
-                    std::filesystem::remove(prefix_file_, ignored);
-                }
-            }
-        }
-        const bool withdrew = p.withdraw && (!p.published.empty() || !p.captures.empty());
-        const std::uint32_t removed =
-            prefix_withdrawal_.empty() ? 0U : prefix_->index().withdraw(prefix_withdrawal_);
-        if (withdrew && o_.diagnostics.callback) {
-            const std::size_t waiting = prefix_withdrawal_.nodes.size() + prefix_withdrawal_.snapshots.size();
-            const std::string text = "Inkling 2: withdrew " + std::to_string(removed) +
-                                     " prefix-cache entries a failed request published" +
-                                     (waiting != 0 ? "; " + std::to_string(waiting) +
-                                                         " go once other requests release them"
-                                                   : std::string());
+        // A paused request keeps its capture ids for a withdrawal after its resume.
+        const auto settled = ledger_.settle(*prefix_, p, pausing);
+        if (settled.withdrew && o_.diagnostics.callback) {
+            const std::string text = "Inkling 2: " + runtime::paged_prefix::CacheLedger::describe(settled);
             report(DiagnosticLevel::Warning, text.c_str()); // never throws (RX-1000)
-        }
-        if (!pausing) {
-            for (const std::uint64_t id : p.captures) { prefix_->forget_capture(id); }
         }
     } catch (...) {
         // Emptied once no lane maps it (release); until then nothing is reused or published.
-        prefix_failed_ = true;
+        ledger_.fail();
     }
     p = Lane::Prefix{};
 }

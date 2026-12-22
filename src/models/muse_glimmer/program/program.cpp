@@ -1,4 +1,5 @@
 #include "models/muse_glimmer/program/program.h"
+#include "runtime/contract/output_ledger.h"
 #include "runtime/prefix_cache/prefix_holds.h"
 
 #include "infernix/ops/sampling.h"
@@ -310,6 +311,12 @@ void Program::count(std::uint32_t slot, std::span<const TokenId> tokens) {
         upload_pinned(ids.data, unit.data(), unit.size_bytes(), device_.stream);
         ops::increment_token_counts(ids, counts, device_.stream);
     }
+    runtime::testing::penalty_counted().fetch_add(tokens.size(), std::memory_order_relaxed);
+}
+
+void Program::recount(std::uint32_t slot) {
+    const Lane& l = lanes_[slot];
+    if (penalized(l.options.sampling)) { count(slot, runtime::sampled_outputs(l.tokens, l.prompt, l.forced)); }
 }
 
 // ---- --dynamic-ablation ------------------------------------------------------------------------------
@@ -620,8 +627,8 @@ runtime::ExecutionTiming Program::append_forced_tokens(std::span<const SequenceH
     for (std::size_t i = 0; i < rows.size(); ++i) {
         const auto span = tokens.subspan(i * stride, stride);
         Lane& l         = lane(rows[i]);
+        for (std::uint32_t j = 0; j < stride; ++j) { l.forced.push_back(static_cast<std::uint32_t>(l.tokens.size()) + j); }
         l.tokens.insert(l.tokens.end(), span.begin(), span.end());
-        count(rows[i].lane, span);
     }
     return time.finish();
 }

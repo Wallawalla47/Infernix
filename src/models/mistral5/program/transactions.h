@@ -74,7 +74,7 @@ struct PrefixQuote {
     std::vector<runtime::prefix_cache::NodeRef> path;
 };
 
-struct LanePrefix {
+struct LanePrefix : runtime::paged_prefix::Publication {
     std::shared_ptr<const PreparedPromptData> identity;
     // A previously unknown gate can choose the cut after starting
     // stock. Preserve the original shared prompt for queued Replay.
@@ -83,7 +83,6 @@ struct LanePrefix {
     std::optional<runtime::prefix_cache::SnapshotRef> resume;
     std::vector<runtime::prefix_cache::PlannedTap> taps;
     std::uint32_t base = 0, captured = 0;
-    std::uint64_t latest = 0; // its last capture's id, for a tool-call hold
 };
 
 struct Lane {
@@ -99,6 +98,7 @@ struct Lane {
     // across its pauses.
     std::uint32_t reused = 0, cached = 0;
     std::vector<TokenId> tokens;
+    std::vector<std::uint32_t> forced; // the positions in `tokens` of forced control, which no penalty counts
     runtime::ResolvedExecutionOptions options;
     std::vector<ConstrainedDraw> draws;
     SpeculativeStats speculation;

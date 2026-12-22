@@ -192,10 +192,12 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     switch_cut(id.value, next.gate.cut());
     // A resume captures what its prompt still has to compute, under the
     // keys of its first binding. A cut the gate chose later has others.
-    if (prefix_ && base.prompt->reusable && base.options.allow_prefix_reuse && (target < next.prompt || plan_.free_resume) &&
+    if (prefix_ && ledger_.usable() && base.prompt->reusable && base.options.allow_prefix_reuse &&
+        (target < next.prompt || plan_.free_resume) &&
         (!resume || (!next.gate.undecided() && next.gate.cut() == base.gate.cut()))) {
         auto& p = next.prefix;
         p.identity = base.prompt;
+        p.saves = ledger_.saves();
         p.path.reserve(next.prompt / pc::kBlockTokens);
         if (target < next.prompt) { p.taps = pc::plan_taps(next.prompt, source.reused_tokens, base.prompt->tap_hints, {},
                                base.prompt->media_exclusions, prefix_->taps()); }
@@ -228,15 +230,14 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     if (source.quote) {
         restore_prefix(next, id.value, source, resume != nullptr);
         pins.release();
-        if (resume && next.processed == target) {
-            // Nothing to replay. The penalties still count its output.
-            next.replay_end = 0;
-            if (target >= next.prompt) { count(id.value, std::span<const TokenId>(next.tokens).subspan(next.prompt)); }
-        }
+        if (resume && next.processed == target) { next.replay_end = 0; } // nothing to replay
     }
     next.epoch = ++epoch_;
     next.active = true;
     lanes_[id.value] = std::move(next);
+    // The penalties still count the output of a resume without a replay.
+    // They are read from the lane, so it is in place first.
+    if (resume && !lanes_[id.value].replay_end) { recount(static_cast<int>(id.value)); }
     binding_ = SequenceHandle{this, id.value, epoch_};
     return {.reserved = true};
 }
@@ -306,7 +307,7 @@ ReplayProgress Program::advance_replay(SequenceHandle s, runtime::ExecutionTimin
     const bool complete = l.processed == l.replay_end;
     if (complete) {
         l.replay_end = 0;
-        count(s.lane, std::span<const TokenId>(l.tokens).subspan(l.prompt));
+        recount(static_cast<int>(s.lane));
     }
     sync();
     if (route_columns_) { settle_experts(); }
@@ -591,8 +592,8 @@ runtime::ExecutionTiming Program::append_forced_tokens(std::span<const SequenceH
     for (std::size_t i = 0; i < rows.size(); ++i) {
         auto& l = lane(rows[i]);
         const auto span = tokens.subspan(i * stride, stride);
+        for (std::uint32_t j = 0; j < stride; ++j) { l.forced.push_back(static_cast<std::uint32_t>(l.tokens.size()) + j); }
         l.tokens.insert(l.tokens.end(), span.begin(), span.end());
-        count(rows[i].lane, span);
     }
     return elapsed(start);
 }
@@ -683,6 +684,9 @@ CommitResult Program::commit(PendingBatch&& pending, std::span<const runtime::Co
         }
         row.speculative_counters = {stats.rounds, stats.drafted_tokens, stats.accepted_tokens, stats.fallback_steps};
         if (d.cancelled || d.failed) {
+            // Non-finite state, or rows with no packed form, may lie in what the request published.
+            l.prefix.withdraw = pending.failures_[i] == runtime::PendingRowFailure::NonFiniteLogits ||
+                                pending.failures_[i] == runtime::PendingRowFailure::UnpackableKv;
             row.speculative = std::move(stats);
             row.disposition = d.cancelled ? runtime::CommitDisposition::CancelledReleased
                                           : runtime::CommitDisposition::FailedReleased;
@@ -752,8 +756,13 @@ FinishResult Program::finish(SequenceHandle s) noexcept {
         catch (const std::exception& e) {
             expert_diagnostic(DiagnosticLevel::Warning, std::string("Mistral 5 did not cache a reply: ") + e.what());
         }
+        // The last capture's result stays known for a tool-call hold.
         if (finished_capture_) { prefix_->forget_capture(finished_capture_); }
-        finished_capture_ = std::exchange(l.prefix.latest, 0);
+        finished_capture_ = 0;
+        if (auto& captures = l.prefix.captures; !captures.empty()) {
+            finished_capture_ = captures.back();
+            captures.pop_back();
+        }
     }
     release_prefix(l);
     if (l.cached) { result.cache_created_prompt_tokens = l.cached; }

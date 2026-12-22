@@ -2,7 +2,6 @@
 
 #include "core/kv_window_image.h"
 #include "runtime/prefix_cache/block_hash.h"
-#include "runtime/prefix_cache/periodic_save.h"
 #include "runtime/prefix_cache/prefix_holds.h"
 #include "runtime/prefix_cache/ssd_write_budget.h"
 
@@ -127,10 +126,19 @@ std::uint32_t Program::source_limit(const RequestBasePlan& base, const ResumeSta
                ? static_cast<std::uint32_t>(resume->saved.tokens.size()) : base.limits.prompt_tokens;
 }
 
+bool Program::cache_usable() noexcept {
+    if (!prefix_ || ledger_.usable()) { return prefix_ != nullptr; }
+    if (std::any_of(lanes_.begin(), lanes_.end(), [](const Lane& l) { return l.active; })) { return false; }
+    tool_holds_.clear(); // their captures go with the cache
+    finished_capture_ = 0;
+    ledger_.rebuild(*prefix_);
+    return true;
+}
+
 std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base, const ResumeState* resume) {
     SourceCandidate root;
     waiting_for_ssd_ = false;
-    if (!prefix_) { return {root}; }
+    if (!cache_usable()) { return {root}; }
     // Retire device transfers only. A sibling's promotion may have
     // landed during this scan and must wake the next one.
     prefix_->poll();
@@ -166,7 +174,7 @@ std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base
 }
 
 std::optional<std::uint32_t> Program::hybrid_prefetch(const RequestBasePlan& base, bool spare_only) {
-    if (!prefix_ || !base.prompt) { return 0; }
+    if (!cache_usable() || !base.prompt) { return 0; }
     if (has_context_transaction() || prefix_->restore_open()) { return {}; }
     prefix_->poll();
     if (prefix_->prefetch_landing()) { return {}; }
@@ -188,7 +196,7 @@ std::optional<std::uint32_t> Program::hybrid_prefetch(const RequestBasePlan& bas
 
 void Program::hybrid_hold_queue(std::span<const RequestBasePlan* const> queue,
                                 std::span<const ResumeState* const> resumes) {
-    if (!prefix_) { return; }
+    if (!cache_usable()) { return; }
     if (queue.size() != resumes.size()) { throw std::logic_error("missing Nano queue resume entries"); }
     auto& index = prefix_->index();
     std::array<pc::SnapshotRef, pc::kMaxQueueHolds> holds;
@@ -332,7 +340,7 @@ void Program::capture_generated(Lane& l, std::uint32_t slot, std::uint32_t gain)
 
 void Program::capture_state(Lane& l, std::uint32_t slot, pc::SnapshotKind kind) {
     auto& p = l.prefix;
-    if (flags_ && static_cast<int*>(flags_->data())[slot]) { return; }
+    if (!ledger_.usable() || (flags_ && static_cast<int*>(flags_->data())[slot])) { return; }
     prefix_->poll();
     auto& index = prefix_->index();
     const auto k = l.processed / pc::kBlockTokens;
@@ -345,7 +353,9 @@ void Program::capture_state(Lane& l, std::uint32_t slot, pc::SnapshotKind kind) 
         const auto r = prefix_->insert_block(parent, hashes[i], block,
                                              extras.empty() ? 0 : extras[i], l.pages[i]);
         p.path.push_back(r.node);
-        if (!r.device_attached && index.node(r.node).device == pc::CopyState::Resident) {
+        if (r.device_attached) {
+            p.published.push_back(r.node);
+        } else if (index.node(r.node).device == pc::CopyState::Resident) {
             const auto shared = prefix_->page(index.node(r.node).device_id);
             const int page = static_cast<int>(pool_->page_number(shared));
             auto* row = static_cast<int*>(plan_.pages.bind(backing_).data) + slot * plan_.pages_per_lane;
@@ -371,17 +381,26 @@ void Program::capture_state(Lane& l, std::uint32_t slot, pc::SnapshotKind kind) 
         for (auto event : prefix_->capture_events(id)) {
             CUDA_CHECK(cudaStreamWaitEvent(device_.stream, event, 0));
         }
-        if (p.latest) { prefix_->forget_capture(p.latest); }
-        p.latest = id;
+        p.captures.push_back(id);
     }
 }
 
 void Program::release_prefix(Lane& l) noexcept {
-    if (!l.prefix.path.empty()) { prefix_->index().release_path(l.prefix.path); }
-    if (l.prefix.latest) { prefix_->forget_capture(l.prefix.latest); }
-    const auto captured = std::min(l.prefix.captured, l.prompt); // prompt tokens only
-    if (captured > l.prefix.base) { l.cached += captured - l.prefix.base; }
-    l.prefix = {};
+    auto& p = l.prefix;
+    if (prefix_) {
+        try {
+            // Rows with no packed form may lie in what the request published, whatever ended it: a call can report one
+            // after its blocks were published.
+            p.withdraw = p.withdraw || (flags_ && static_cast<const int*>(flags_->data())[&l - lanes_.data()] != 0);
+            if (!p.path.empty()) { prefix_->index().release_path(p.path); }
+            if (const auto settled = ledger_.settle(*prefix_, p); settled.withdrew) {
+                expert_diagnostic(DiagnosticLevel::Warning, "Mistral 5: " + paged::CacheLedger::describe(settled));
+            }
+        } catch (...) { ledger_.fail(); }
+        const auto captured = std::min(p.captured, l.prompt); // prompt tokens only
+        if (captured > p.base && !p.withdraw) { l.cached += captured - p.base; }
+    }
+    p = {};
 }
 
 CacheStats Program::hybrid_stats() const noexcept {
@@ -433,51 +452,20 @@ std::vector<std::byte> Program::gate_scores() const {
 pc::PersistResult Program::attach_prefix_file(const std::filesystem::path& path, std::string fingerprint,
                                                const StartupObserver& observer) {
     if (!prefix_) { throw std::logic_error("prefix persistence requires a host cache"); }
-    const auto result = prefix_->load(path, fingerprint, observer, [this](std::span<const std::byte> bytes) noexcept {
+    return ledger_.attach(*prefix_, path, std::move(fingerprint), observer, [this](std::span<const std::byte> bytes) noexcept {
         if (plan_.dynamic_ablation) { (void)ablate::load_gate_scores(*model_.gate, bytes, gate_table_); }
     });
-    prefix_file_ = path;
-    fingerprint_ = std::move(fingerprint);
-    saved_writes_ = prefix_->counters().host_write_bytes;
-    return result;
 }
 
 std::optional<pc::PersistResult> Program::save_prefix_cache_now(const CancellationView& abandoned) {
-    if (!prefix_ || prefix_file_.empty()) { return {}; }
-    auto* ssd = prefix_->ssd();
-    if (ssd && !ssd->kept()) { ssd = nullptr; }
-    if (!pc::periodic_save_due(prefix_->counters().host_write_bytes, saved_writes_, ssd)) { return {}; }
-    CUDA_CHECK(cudaStreamSynchronize(device_.stream));
-    prefix_->drain();
-    const auto writes = prefix_->counters().host_write_bytes;
-    const auto revision = ssd ? ssd->manifest_revision() : 0;
-    auto result = prefix_->save(prefix_file_, fingerprint_, abandoned, gate_scores());
-    if (result.ok) {
-        saved_writes_ = writes;
-        if (ssd) { ssd->manifest_committed(revision); }
-    }
-    return result;
+    if (!prefix_) { return {}; }
+    return ledger_.save_due(*prefix_, device_.stream, abandoned, [this] { return gate_scores(); });
 }
 
 void Program::shutdown_cleanup() noexcept {
     fail_all_cleanup();
     save_expert_state(true);
-    if (!prefix_ || prefix_file_.empty() || saved_prefix_) { return; }
-    if (!save_control_.begin()) {
-        saved_prefix_ = pc::PersistResult{.message = "abandoned before it began"};
-        return;
-    }
-    try {
-        CUDA_CHECK(cudaStreamSynchronize(device_.stream));
-        prefix_->drain();
-        saved_prefix_ = prefix_->save(prefix_file_, fingerprint_,
-                                      CancellationView([this] { return save_control_.abandoned(); }), gate_scores());
-    } catch (const std::exception& e) {
-        saved_prefix_ = pc::PersistResult{.message = e.what()};
-    } catch (...) {
-        saved_prefix_ = pc::PersistResult{.message = "prefix cache shutdown failed"};
-    }
-    save_control_.end(saved_prefix_->ok);
+    if (cache_usable()) { ledger_.save_at_shutdown(*prefix_, device_.stream, save_control_, [this] { return gate_scores(); }); }
 }
 
 } // namespace infernix::models::mistral5

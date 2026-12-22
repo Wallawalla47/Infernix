@@ -458,6 +458,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
     instance.program = std::make_unique<Program>(instance.trunk, plan_program(spec), device, std::move(drafter), std::move(encoder));
     Program& program = *instance.program;
     program.set_weight_bytes(weights, draft_weights);
+    program.set_diagnostics(options.diagnostic_observer);
     const std::vector<TokenId> user = instance.frontend.tokenize_text("user");
     if (user.size() != 1) { throw std::runtime_error("Muse Glimmer 1.5: the tokenizer has no token for a user message's header"); }
     program.set_turn_tokens({.open = kMessageStart, .user = user.front(), .end = kEndTurn});

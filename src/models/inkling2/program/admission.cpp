@@ -71,11 +71,11 @@ std::vector<SourceCandidate> ProgramImpl::sources(const RequestBasePlan& base, c
     SourceCandidate root;
     const BasePlanImpl& b = *base.impl_;
     prefix_ssd_wait_ = false;
-    if (!prefix_ || !b.reuse || prefix_failed_) {
+    if (!prefix_ || !b.reuse || !ledger_.usable()) {
         // A request that reuses nothing still retires the Host writes and captures that have landed, as every
         // admission does in the Qwen3.5 family: until then their blocks count as unevictable
         // (RuntimeStats::hybrid_evictable_blocks), however long only such requests come.
-        if (prefix_ && !prefix_failed_) { prefix_->poll(); }
+        if (prefix_ && ledger_.usable()) { prefix_->poll(); }
         return {root};
     }
     namespace pc = runtime::prefix_cache;
@@ -323,7 +323,7 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
             lane.counted       = frontier;
             lane.timed         = frontier;
             lane.prefix.reuse  = b.reuse;
-            lane.prefix.saves  = prefix_saves_;
+            lane.prefix.saves  = ledger_.saves();
             lane.prefix.hashes = b.block_hashes;
             lane.prefix.extras = b.block_extras;
             lane.gate_thinking     = b.gate_thinking;

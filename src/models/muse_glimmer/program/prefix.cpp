@@ -12,13 +12,11 @@
 #include "models/muse_glimmer/execution/dflash2_drafter.h"
 #include "models/muse_glimmer/program/program.h"
 #include "runtime/prefix_cache/block_hash.h"
-#include "runtime/prefix_cache/periodic_save.h"
 #include "runtime/prefix_cache/prefix_holds.h"
 #include "runtime/prefix_cache/ssd_write_budget.h"
 
 #include <algorithm>
 #include <stdexcept>
-#include <system_error>
 
 namespace infernix::models::muse_glimmer {
 
@@ -88,7 +86,7 @@ pc::MatchResult Program::usable_prefixes(const RequestBasePlan& base, const Resu
     const PreparedPromptData& prompt = resume != nullptr ? *resume->saved.source : *base.prompt;
     const ablate::RequestGate& gate  = resume != nullptr ? resume->saved.gate : base.gate;
     const auto unread                = gate.limit();
-    if (!prefix_ || !prompt.reusable || !base.options.allow_prefix_reuse) { return {}; }
+    if (!cache_usable() || !prompt.reusable || !base.options.allow_prefix_reuse) { return {}; }
     auto match = prefix_->index().match(prompt.token_ids, prompt.block_hashes, prompt.block_extras, base.limits.prompt_tokens);
     std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
         return c.filling_blocks != 0 || !prompt.can_restore(c.frontier) || (unread && c.frontier > *unread) ||
@@ -98,10 +96,17 @@ pc::MatchResult Program::usable_prefixes(const RequestBasePlan& base, const Resu
     return match;
 }
 
+bool Program::cache_usable() noexcept {
+    if (!prefix_ || ledger_.usable()) { return prefix_ != nullptr; }
+    if (std::ranges::any_of(lanes_, [](const Lane& l) { return l.active; })) { return false; }
+    ledger_.rebuild(*prefix_);
+    return true;
+}
+
 std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base, const ResumeState* resume) {
     SourceCandidate root;
     waiting_for_ssd_ = false;
-    if (!prefix_) { return {root}; }
+    if (!cache_usable()) { return {root}; }
     // Device transfers only: a promotion that landed during this scan wakes the next one.
     prefix_->poll();
     auto& index = prefix_->index();
@@ -130,7 +135,7 @@ std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base
 }
 
 void Program::hybrid_hold_queue(std::span<const RequestBasePlan* const> queue, std::span<const ResumeState* const> resumes) {
-    if (!prefix_) { return; }
+    if (!cache_usable()) { return; }
     if (queue.size() != resumes.size()) { throw std::logic_error("Muse Glimmer: a queue without its resume entries"); }
     auto& index = prefix_->index();
     std::array<pc::SnapshotRef, pc::kMaxQueueHolds> holds;
@@ -166,10 +171,10 @@ bool Program::make_room(std::uint32_t pages) {
 void Program::plan_prefix(Lane& next, std::uint32_t reused, std::uint32_t target) {
     next.prefix = {};
     // A resume captures only what its prompt still has to compute.
-    if (!prefix_ || !next.source->reusable || !next.options.allow_prefix_reuse || target >= next.prompt) { return; }
+    if (!prefix_ || !ledger_.usable() || !next.source->reusable || !next.options.allow_prefix_reuse || target >= next.prompt) { return; }
     LanePrefix& p = next.prefix;
     p.identity    = next.source;
-    p.saves       = saves_;
+    p.saves       = ledger_.saves();
     p.path.reserve(next.prompt / pc::kBlockTokens);
     p.taps = pc::plan_taps(next.prompt, reused, next.source->tap_hints, {}, next.source->media_exclusions, prefix_->taps());
     std::erase_if(p.taps, [&](const pc::PlannedTap& tap) { return tap.position <= target; });
@@ -241,7 +246,7 @@ std::uint32_t Program::next_chunk(const Lane& l) const noexcept {
 
 void Program::publish_prefix(Lane& l, std::uint32_t slot) {
     LanePrefix& p = l.prefix;
-    if (!p.identity) { return; }
+    if (!p.identity || !ledger_.usable()) { return; }
     prefix_->poll();
     auto& index               = prefix_->index();
     const std::uint32_t end   = l.processed;
@@ -311,26 +316,13 @@ void Program::release_prefix(Lane& l) noexcept {
             p.withdraw = p.withdraw || unpackable_at(static_cast<std::uint32_t>(&l - lanes_.data())).has_value();
             if (!p.path.empty()) { prefix_->index().release_path(p.path); }
             prefix_->poll();
-            if (p.withdraw && (!p.published.empty() || !p.captures.empty())) {
-                // What another lane still maps goes at a later release or save. The cache file is rewritten at its next
-                // save, and deleted now when a save since the binding may hold what the request published.
-                prefix_->drain();
-                withdrawal_.nodes.insert(withdrawal_.nodes.end(), p.published.begin(), p.published.end());
-                for (const std::uint64_t id : p.captures) {
-                    if (const auto r = prefix_->capture_result(id); r && r->created) { withdrawal_.snapshots.push_back(r->snapshot); }
-                }
-                if (!prefix_file_.empty()) {
-                    saved_writes_ = ~std::uint64_t{0};
-                    if (saves_ != p.saves) {
-                        std::error_code ignored;
-                        std::filesystem::remove(prefix_file_, ignored);
-                    }
-                }
+            if (const auto settled = ledger_.settle(*prefix_, p); settled.withdrew && diagnostics_.callback) {
+                diagnostics_.callback(Diagnostic{.level   = DiagnosticLevel::Warning,
+                                                 .message = "Muse Glimmer 1.5: " + paged::CacheLedger::describe(settled)});
             }
-            if (!withdrawal_.empty()) { (void)prefix_->index().withdraw(withdrawal_); }
-            for (const std::uint64_t id : p.captures) { prefix_->forget_capture(id); }
         } catch (...) {
-            prefix_->clear(); // nothing a half-released request published is reused
+            // Other lanes may map the cache's pages: it is emptied once none does (cache_usable).
+            ledger_.fail();
         }
         if (p.captured > p.base && !p.withdraw) { l.cached += p.captured - p.base; }
     }
@@ -382,50 +374,17 @@ pc::PersistResult Program::attach_prefix_file(const std::filesystem::path& path,
     if (gate_) {
         scores = [this](std::span<const std::byte> bytes) { (void)ablate::load_gate_scores(*gate_, bytes, gate_table_); };
     }
-    auto result   = prefix_->load(path, fingerprint, observer, std::move(scores));
-    prefix_file_  = path;
-    fingerprint_  = std::move(fingerprint);
-    saved_writes_ = prefix_->counters().host_write_bytes;
-    return result;
+    return ledger_.attach(*prefix_, path, std::move(fingerprint), observer, std::move(scores));
 }
 
 std::optional<pc::PersistResult> Program::save_prefix_cache_now(const CancellationView& abandoned) {
-    if (!prefix_ || prefix_file_.empty()) { return {}; }
-    pc::SsdTier* const kept = prefix_->ssd() != nullptr && prefix_->ssd()->kept() ? prefix_->ssd() : nullptr;
-    if (!pc::periodic_save_due(prefix_->counters().host_write_bytes, saved_writes_, kept)) { return {}; }
-    CUDA_CHECK(cudaStreamSynchronize(device_.stream));
-    prefix_->drain();
-    if (!pc::settle_for_save(prefix_->index(), prefix_->ssd(), withdrawal_)) { return {}; }
-    const auto written  = prefix_->counters().host_write_bytes;
-    const auto manifest = kept != nullptr ? kept->manifest_revision() : 0;
-    auto result         = prefix_->save(prefix_file_, fingerprint_, abandoned, gate_scores());
-    if (result.ok) {
-        saved_writes_ = written;
-        ++saves_;
-        if (kept != nullptr) { kept->manifest_committed(manifest); }
-    }
-    return result;
+    if (!prefix_) { return {}; }
+    return ledger_.save_due(*prefix_, device_.stream, abandoned, [this] { return gate_scores(); });
 }
 
 void Program::shutdown_cleanup() noexcept {
     fail_all_cleanup();
-    if (!prefix_ || prefix_file_.empty() || saved_prefix_) { return; }
-    if (!save_control_.begin()) {
-        saved_prefix_ = pc::PersistResult{.message = "abandoned before it began"};
-        return;
-    }
-    try {
-        CUDA_CHECK(cudaStreamSynchronize(device_.stream));
-        prefix_->drain();
-        (void)pc::settle_for_save(prefix_->index(), prefix_->ssd(), withdrawal_);
-        saved_prefix_ = prefix_->save(prefix_file_, fingerprint_,
-                                      CancellationView([this] { return save_control_.abandoned(); }), gate_scores());
-    } catch (const std::exception& e) {
-        saved_prefix_ = pc::PersistResult{.message = e.what()};
-    } catch (...) {
-        saved_prefix_ = pc::PersistResult{.message = "the prefix cache could not be saved"};
-    }
-    save_control_.end(saved_prefix_->ok);
+    if (cache_usable()) { ledger_.save_at_shutdown(*prefix_, device_.stream, save_control_, [this] { return gate_scores(); }); }
 }
 
 } // namespace infernix::models::muse_glimmer

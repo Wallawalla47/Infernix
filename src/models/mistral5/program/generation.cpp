@@ -6,6 +6,7 @@
 #include "infernix/ops/vocabulary_filter.h"
 #include "infernix/ops/embedding.h"
 #include "models/score_logits.h"
+#include "runtime/contract/output_ledger.h"
 
 #include <algorithm>
 #include <atomic>
@@ -22,6 +23,14 @@ void Program::count(int index, std::span<const TokenId> tokens) {
     auto ids = plan_.ids.bind(backing_).slice(0, 0, static_cast<int>(tokens.size()));
     upload_pinned(ids.data, tokens.data(), tokens.size_bytes(), device_.stream);
     ops::increment_token_counts(ids, counts, device_.stream);
+    runtime::testing::penalty_counted().fetch_add(tokens.size(), std::memory_order_relaxed);
+}
+
+void Program::recount(int index) {
+    const auto& l = lanes_[index];
+    const auto& s = l.options.sampling;
+    if (s.presence_penalty == 0 && s.frequency_penalty == 0) { return; }
+    count(index, runtime::sampled_outputs(l.tokens, l.prompt, l.forced));
 }
 
 // Main and draft pages belong to the same lease. Every compact row

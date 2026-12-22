@@ -27,6 +27,7 @@
 #include "models/inkling2/execution/forward.h"
 #include "models/inkling2/execution/lossless.h"
 #include "models/inkling2/execution/vision.h"
+#include "runtime/prefix_cache/cache_ledger.h"
 #include "runtime/prefix_cache/paged_cache.h"
 #include "models/inkling2/program/test_taps.h"
 #include "runtime/speculative/ngram_proposer.h"
@@ -492,7 +493,7 @@ struct Lane {
     // first: pinned for the lane), the taps still to take, the snapshot frontiers on its path, what it published
     // (withdrawn when its logits go non-finite), the restore its first call waits for and the capture its next call's
     // image writes wait for.
-    struct Prefix {
+    struct Prefix : runtime::paged_prefix::Publication {
         bool reuse = false;
         std::vector<std::uint64_t> hashes, extras;
         std::uint64_t salt = 0; // 0: no decode-route key yet (pause_keys)
@@ -504,12 +505,8 @@ struct Lane {
         // it then serves only requests diverging before that capture, so a full Host tier gives it up before the
         // lineage's newer state (hybrid-prefix-cache-spec §9.3). Empty for a root start or once superseded.
         std::optional<runtime::prefix_cache::SnapshotRef> resume;
-        std::vector<runtime::prefix_cache::NodeRef> published;
-        std::vector<std::uint64_t> captures;
         std::optional<runtime::paged_prefix::RestoreTicket> restore;
         std::uint64_t capture = 0;
-        bool withdraw = false;
-        std::uint64_t saves = 0; // the cache file's saves at the binding (prefix_saves_)
         std::uint32_t deepest_capture = 0; // the deepest frontier the lane's own accepted captures took
     } prefix;
     // --dynamic-ablation (docs/ablate.md): Undecided while a user turn of the prompt is still to be probed, then Stock or
@@ -1153,7 +1150,7 @@ public:
     void save_prefix_cache_for_shutdown() noexcept;
 
     [[nodiscard]] std::optional<runtime::prefix_cache::PersistResult> prefix_shutdown_save() const {
-        return prefix_shutdown_save_;
+        return ledger_.shutdown_save();
     }
 
     [[nodiscard]] std::uint64_t prefix_epoch() const noexcept { return prefix_ ? prefix_->index().hold_revision() : 0U; }
@@ -1227,14 +1224,12 @@ private:
 
     // A cache whose bookkeeping failed is rebuilt empty once the last lane that maps it is released.
     void clear_failed_prefix() noexcept {
-        if (!prefix_ || !prefix_failed_ ||
+        if (!prefix_ || ledger_.usable() ||
             std::any_of(lanes_.begin(), lanes_.end(), [](const Lane& l) { return l.bound; })) {
             return;
         }
-        prefix_->clear();
-        prefix_withdrawal_ = {}; // its references would name the rebuilt index's entries
-        paused_captures_.clear(); // and so would the capture ids (the cleared cache knows none)
-        prefix_failed_     = false;
+        ledger_.rebuild(*prefix_);
+        paused_captures_.clear(); // the rebuilt cache knows no capture id
     }
 
     // The Forward over the uploaded call, its head over columns [head_first, head_first + head_columns); `after_embed`
@@ -2029,16 +2024,9 @@ private:
     // The prefix cache (ProgramOptions::prefix_cache): destroyed before the pool its blocks' leases return to.
     std::unique_ptr<runtime::paged_prefix::PrefixCache> prefix_;
     std::uint64_t capture_ids_ = 0;
-    bool prefix_failed_        = false; // clear_failed_prefix
     bool prefix_ssd_wait_      = false; // a quote is reading its source from the SSD tier (hybrid_source_pending)
-    // --prefix-cache-file (attach_prefix_cache_file): the file, its fingerprint, the Host bytes written at the last
-    // save, and the shutdown save's result.
-    std::filesystem::path prefix_file_;
-    std::string prefix_fingerprint_;
-    std::uint64_t prefix_saved_writes_ = 0;
-    std::uint64_t prefix_saves_        = 0; // saves of the cache file that succeeded
-    // Entries a withdrawal found pinned by another lane: withdrawn at a later release or before a save.
-    runtime::prefix_cache::Withdrawal prefix_withdrawal_;
+    // Withdrawals, a failed cache's rebuild (clear_failed_prefix) and --prefix-cache-file (attach_prefix_cache_file).
+    runtime::paged_prefix::CacheLedger ledger_;
     // The capture ids a paused request's ResumeState keeps (for a withdrawal after its resume), each with a token the
     // ResumeState holds: the Engine drops a cancelled paused request's state without telling the Program, so an
     // expired token's ids are forgotten at the next pause, binding or release (sweep_paused_captures). A resume's
@@ -2048,7 +2036,6 @@ private:
         std::vector<std::uint64_t> ids;
     };
     std::vector<PausedCaptures> paused_captures_;
-    std::optional<runtime::prefix_cache::PersistResult> prefix_shutdown_save_;
     // bf16p: device [kMaximumConcurrency], each lane's lowest appended position with no packed form, and its last
     // reading.
     static constexpr std::uint32_t kNoPosition = 0xFFFFFFFFU;

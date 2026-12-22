@@ -350,7 +350,7 @@ ReplayProgress Program::advance_replay(SequenceHandle s, runtime::ExecutionTimin
     if (l.processed == l.replay_end) {
         l.replay_end    = 0;
         result.complete = true;
-        if (l.tokens.size() > l.prompt) { count(s.lane, std::span<const TokenId>(l.tokens).subspan(l.prompt)); }
+        recount(s.lane);
     }
     sync();
     result.timing = unit.finish();

@@ -73,8 +73,8 @@ std::uint32_t ProgramImpl::restart_cut(std::uint32_t index) {
     release_pages(index);
     const std::span<const TokenId> prompt(lane.tokens.data(), lane.prompt_tokens);
     lane.prefix.resume.reset(); // the stock pass's source: the cut pass resumes from its own (bind_cut_source)
-    lane.prefix.reuse  = reuse && prefix_ != nullptr && !prefix_failed_;
-    lane.prefix.saves  = prefix_saves_;
+    lane.prefix.reuse  = reuse && prefix_ != nullptr && ledger_.usable();
+    lane.prefix.saves  = ledger_.saves();
     lane.prefix.extras = cut_extras(std::move(extras), lane.prompt_tokens);
     lane.prefix.hashes = pc::block_lookup_hashes(prompt, lane.prefix.extras);
     lane.prefix.base   = 0;
@@ -101,7 +101,7 @@ std::uint32_t ProgramImpl::restart_cut(std::uint32_t index) {
 bool ProgramImpl::bind_cut_source(std::uint32_t index) {
     namespace pc = runtime::prefix_cache;
     Lane& lane   = lanes_[index];
-    if (!prefix_ || prefix_failed_) { return false; }
+    if (!prefix_ || !ledger_.usable()) { return false; }
     prefix_->poll();
     pc::PrefixCacheIndex& cache = prefix_->index();
     const std::span<const TokenId> prompt(lane.tokens.data(), lane.prompt_tokens);

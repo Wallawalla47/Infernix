@@ -194,7 +194,12 @@ public:
     // publishes them; returns whether it waited.
     [[nodiscard]] bool await_extended_capture(std::span<const runtime::prefix_cache::NodeRef> path,
                                               std::span<const TokenId> tokens);
-    [[nodiscard]] std::optional<runtime::prefix_cache::PublishResult> capture_result(std::uint64_t id) const;
+    // A landed capture's publication, and the snapshot it superseded with it (a withdrawal undoes that:
+    // CacheLedger::settle).
+    struct CaptureResult : runtime::prefix_cache::PublishResult {
+        std::optional<runtime::prefix_cache::SnapshotRef> superseded;
+    };
+    [[nodiscard]] std::optional<CaptureResult> capture_result(std::uint64_t id) const;
     // Drops a capture's result, or, for one still copying, the result it would publish (a released lane forgets its
     // last capture before it lands).
     void forget_capture(std::uint64_t id) noexcept;
@@ -338,7 +343,7 @@ private:
     std::vector<std::uint32_t> free_blocks_;
     std::deque<PendingCapture> captures_;
     std::deque<PendingWrite> writes_;
-    std::unordered_map<std::uint64_t, runtime::prefix_cache::PublishResult> published_;
+    std::unordered_map<std::uint64_t, CaptureResult> published_;
     RestoreBatch restore_;
     std::deque<RestoreBatch> landing_;
     std::uint64_t prefetch_ticket_ = 0; // 0: none

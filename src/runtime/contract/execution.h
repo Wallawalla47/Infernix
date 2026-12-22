@@ -90,6 +90,12 @@ inline std::atomic<bool>& units_held() noexcept {
     return held;
 }
 inline void hold_units(bool held) noexcept { units_held().store(held); }
+// The output tokens Mistral 5's and Muse's Programs have added to a penalised lane's counts from the host (committed
+// drafts, resumes' rebuilds), for the test that forced control is never among them. Process-wide.
+inline std::atomic<std::uint64_t>& penalty_counted() noexcept {
+    static std::atomic<std::uint64_t> tokens{0};
+    return tokens;
+}
 // A pressure turn's service in nanoseconds instead of Scheduler::service_quantum_ns (30 s), for engine-level tests
 // of the turn mechanics (rotation, recovery, the queue deadline under pressure) within a test's time; 0 keeps the
 // built-in turn. Read at every turn check. Process-wide.

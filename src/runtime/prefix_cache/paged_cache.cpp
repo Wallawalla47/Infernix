@@ -403,15 +403,14 @@ void PrefixCache::poll() {
         const cudaError_t status = cudaEventQuery(c.done);
         if (status == cudaErrorNotReady) { break; }
         CUDA_CHECK(status);
-        const pc::PublishResult result = index_->publish_host_snapshot(c.capture.anchor, c.capture.frontier,
-                                                                       c.capture.tail, std::nullopt, std::move(c.image),
-                                                                       c.capture.kind);
+        CaptureResult result{index_->publish_host_snapshot(c.capture.anchor, c.capture.frontier, c.capture.tail,
+                                                           std::nullopt, std::move(c.image), c.capture.kind)};
         if (result.created) { ++counters_.taps_created; }
         // Only a published snapshot replaces the source: a publication that made none leaves the source its lineage's
         // resume point.
         if (c.capture.supersedes && result.snapshot.valid() && index_->valid(*c.capture.supersedes) &&
-            *c.capture.supersedes != result.snapshot) {
-            (void)index_->supersede(*c.capture.supersedes);
+            *c.capture.supersedes != result.snapshot && index_->supersede(*c.capture.supersedes)) {
+            result.superseded = c.capture.supersedes;
         }
         if (c.capture.anchor.valid()) { index_->unretain_node(c.capture.anchor); }
         if (!c.forgotten) { published_[c.capture.id] = result; }
@@ -517,7 +516,7 @@ bool PrefixCache::await_extended_capture(std::span<const pc::NodeRef> path, std:
     return true;
 }
 
-std::optional<pc::PublishResult> PrefixCache::capture_result(std::uint64_t id) const {
+std::optional<PrefixCache::CaptureResult> PrefixCache::capture_result(std::uint64_t id) const {
     const auto found = published_.find(id);
     if (found == published_.end()) { return std::nullopt; }
     return found->second;

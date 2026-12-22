@@ -498,7 +498,11 @@ families counted forced tokens (a thinking budget's close, inserted control) tow
 penalties; like Inkling 2 they now count only the tokens the sampler chose, live and in a resumed request's
 rebuilt counts. A request whose penalties are non-zero (the registered presets' presence penalty 1.5 included:
 every Qwen model's non-thinking mode, and Qwen3.6-35B-A3B's thinking mode) and whose output holds forced tokens
-changes its tokens after the first forced one, on every route; every other request keeps its bits. The prefix cache's
+changes its tokens after the first forced one, on every route; every other request keeps its bits. **The same rule on
+Mistral 5 Nano and Muse Glimmer, 2026-12-22:** both had counted forced tokens; they now follow it, live and after a
+resume, with the same change to penalised output that holds forced tokens. On Nano, a penalised request resumed exactly
+where it was paused had also lost its counts, and drew its later tokens without them; it now gives the tokens it gives
+unpaused. The prefix cache's
 file records the route, so a lossless Engine never resumes another route's state.
 
 Attention's key ranges: a call with few CTAs (decode) splits each query's keys into ranges over more

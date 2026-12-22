@@ -7,6 +7,7 @@
 #include "runtime/contract/execution.h"
 #include "runtime/contract/resources.h"
 #include "runtime/contract/timing.h"
+#include "runtime/prefix_cache/cache_ledger.h"
 #include "runtime/prefix_cache/persist_result.h"
 #include "runtime/prefix_cache/prefix_index.h"
 #include "runtime/prefix_cache/ssd_stats.h"
@@ -53,17 +54,12 @@ struct PrefixQuote {
 };
 
 // What a lane shares with the prefix cache.
-struct LanePrefix {
+struct LanePrefix : runtime::paged_prefix::Publication {
     std::shared_ptr<const PreparedPromptData> identity; // null: the request neither reuses nor publishes
     std::vector<runtime::prefix_cache::NodeRef> path;   // pinned blocks, root first
     std::optional<runtime::prefix_cache::SnapshotRef> resume;
     std::vector<runtime::prefix_cache::PlannedTap> taps;
     std::uint32_t base = 0, captured = 0; // the frontier the lane started from; its deepest snapshot
-    // What the request published, withdrawn when its state turns out non-finite (hybrid-prefix-cache-spec §7.8).
-    std::vector<runtime::prefix_cache::NodeRef> published;
-    std::vector<std::uint64_t> captures;
-    std::uint64_t saves = 0; // the cache file's saves at the binding
-    bool withdraw       = false;
 };
 
 struct Lane {
@@ -80,6 +76,7 @@ struct Lane {
     std::uint32_t replay_end = 0; // a resumed lane recomputes up to here first
     std::uint32_t reused = 0, cached = 0; // prompt tokens the first binding reused; those the request cached
     std::vector<TokenId> tokens;
+    std::vector<std::uint32_t> forced; // the positions in `tokens` of forced control, which no penalty counts
     std::size_t indexed = 0; // the tokens its lane's copy index holds
     // Where the last copy of the session's archive would go on (its source, 0: none, and offset), at so many tokens of the lane.
     std::uint64_t copy_source = 0;

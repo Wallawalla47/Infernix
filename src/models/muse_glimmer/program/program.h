@@ -112,6 +112,7 @@ public:
 
     // The chat template's tokens around a user message: where the gate, and a score's hidden states, read.
     void set_turn_tokens(const ablate::TurnTokens& tokens) noexcept { turn_tokens_ = tokens; }
+    void set_diagnostics(DiagnosticObserver observer) { diagnostics_ = std::move(observer); }
     // --dynamic-ablation (docs/ablate.md): every request starts on the stock model and is cut once a user message's score
     // reaches the gate's threshold. Before the prefix cache and its file.
     void start_gate(ablate::Gate gate);
@@ -123,7 +124,7 @@ public:
     void start_pressure(std::uint64_t reserve, bool trim, DiagnosticObserver observer);
     runtime::prefix_cache::PersistResult attach_prefix_file(const std::filesystem::path& path, std::string fingerprint,
                                                             const StartupObserver& observer);
-    [[nodiscard]] const auto& prefix_shutdown_save() const noexcept { return saved_prefix_; }
+    [[nodiscard]] const auto& prefix_shutdown_save() const noexcept { return ledger_.shutdown_save(); }
 
     [[nodiscard]] RequestBasePlan plan_request(PreparedPrompt&&, const runtime::ResolvedExecutionOptions&);
     [[nodiscard]] BindingReservation start_binding(const RequestBasePlan&, runtime::LaneId, const SourceCandidate&,
@@ -229,6 +230,8 @@ private:
     void sync();
     void clear_counts(std::uint32_t slot);
     void count(std::uint32_t slot, std::span<const TokenId> tokens);
+    // A resumed lane's counts, from its ledger.
+    void recount(std::uint32_t slot);
 
     // ---- calls ---------------------------------------------------------------------------------------
     // Maps every page a lane's rows [0, end) touch and uploads the new table entries.
@@ -361,6 +364,8 @@ private:
     void publish_prefix(Lane& l, std::uint32_t slot);
     void capture(Lane& l, std::uint32_t slot, std::uint32_t frontier, runtime::prefix_cache::SnapshotKind kind);
     void release_prefix(Lane& l) noexcept;
+    // Whether requests may use the cache now. One whose bookkeeping failed is rebuilt empty here once no lane maps its pages.
+    [[nodiscard]] bool cache_usable() noexcept;
     [[nodiscard]] bool make_room(std::uint32_t pages);
 
     const TextTrunk& trunk_;
@@ -378,12 +383,9 @@ private:
     std::unique_ptr<runtime::paged_prefix::HostPressure> pressure_; // resizes prefix_'s Host tier
     std::uint64_t next_capture_ = 0;
     bool waiting_for_ssd_       = false;
-    std::filesystem::path prefix_file_;
-    std::string fingerprint_;
-    std::uint64_t saved_writes_ = 0, saves_ = 0;
-    runtime::prefix_cache::Withdrawal withdrawal_; // entries of failed requests another lane still maps
+    runtime::paged_prefix::CacheLedger ledger_; // withdrawals and the cache file
     PrefixCacheSaveControl save_control_;
-    std::optional<runtime::prefix_cache::PersistResult> saved_prefix_;
+    DiagnosticObserver diagnostics_;
 
     std::vector<Lane> lanes_;
     // The last window a score computed: its keys and values stay in lane 0's pages and rings, for a window with the same beginning.

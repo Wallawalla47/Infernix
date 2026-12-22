@@ -196,7 +196,7 @@ public:
     void start_prefix_pressure(const EngineOptions& options, bool automatic);
     runtime::prefix_cache::PersistResult attach_prefix_file(const std::filesystem::path& path,
         std::string fingerprint, const StartupObserver& observer);
-    const auto& prefix_shutdown_save() const noexcept { return saved_prefix_; }
+    const auto& prefix_shutdown_save() const noexcept { return ledger_.shutdown_save(); }
     [[nodiscard]] MemorySummary memory_summary() const;
     void reset_memory_peaks() noexcept;
     [[nodiscard]] ScoreResult causal_score(PreparedPrompt&& prompt, std::uint32_t first, const ScoreOptions& options);
@@ -300,6 +300,9 @@ private:
     bool valid(SequenceHandle) const noexcept;
     void reset_lane(int index);
     void release_prefix(Lane& lane) noexcept;
+    // Whether requests may use the cache now. One whose bookkeeping failed
+    // is rebuilt empty here once no lane maps its pages.
+    bool cache_usable() noexcept;
     void restore_prefix(Lane& lane, std::uint32_t slot, const SourceCandidate& source, bool resumed);
     // The cached prefixes a binding can start from, undecided or uncached
     // requests excluded. A resume restores up to its paused frontier.
@@ -384,6 +387,8 @@ private:
     void save_expert_state(bool shutdown) noexcept;
     void expert_diagnostic(DiagnosticLevel level, const std::string& message) const noexcept;
     void count(int lane, std::span<const TokenId> tokens);
+    // A resumed lane's counts, from its ledger.
+    void recount(int lane);
 
     std::uint64_t epoch_ = 0, serial_ = 0, pending_ = 0;
     std::optional<SequenceHandle> binding_, pause_;
@@ -425,11 +430,8 @@ private:
     std::uint64_t finished_capture_ = 0;
     std::uint64_t tool_call_holds_ = 0;
     bool waiting_for_ssd_ = false;
-    std::filesystem::path prefix_file_;
-    std::string fingerprint_;
-    std::uint64_t saved_writes_ = 0;
+    runtime::paged_prefix::CacheLedger ledger_; // withdrawals and the cache file
     PrefixCacheSaveControl save_control_;
-    std::optional<runtime::prefix_cache::PersistResult> saved_prefix_;
     std::vector<Lane> lanes_;
     std::vector<std::unique_ptr<runtime::speculative::NgramProposer>> proposers_; // one a lane
     runtime::speculative::CopyPolicy copy_policy_;
