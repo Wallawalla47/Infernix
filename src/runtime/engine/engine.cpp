@@ -472,6 +472,23 @@ public:
         });
     }
 
+    // Every family's `f` returns one type; an Engine with no model (a start that threw) has none to ask. Above its users,
+    // whose return type is deduced from it.
+    template <class Model, class F>
+    static decltype(auto) visit_model(Model& model, F&& f) {
+        using First = std::variant_alternative_t<1, std::remove_const_t<Model>>;
+        using Asked = std::conditional_t<std::is_const_v<Model>, const First, First>;
+        using Result = std::invoke_result_t<F&, Asked&>;
+        return std::visit(
+            [&]<class S>(S& started) -> Result {
+                if constexpr (std::is_same_v<std::remove_const_t<S>, std::monostate>) {
+                    throw std::logic_error("Engine core is unavailable");
+                } else {
+                    return f(started);
+                }
+            },
+            model);
+    }
     // `f(started)` for the family that started.
     template <class F>
     decltype(auto) with_model(F&& f) const {
@@ -561,24 +578,6 @@ public:
     // device_memory(): its own source, opened at the first reading.
     std::mutex vram_mutex;
     std::unique_ptr<VramBudgetSource> vram_source;
-
-private:
-    // Every family's `f` returns one type; an Engine with no model (a start that threw) has none to ask.
-    template <class Model, class F>
-    static decltype(auto) visit_model(Model& model, F&& f) {
-        using First = std::variant_alternative_t<1, std::remove_const_t<Model>>;
-        using Asked = std::conditional_t<std::is_const_v<Model>, const First, First>;
-        using Result = std::invoke_result_t<F&, Asked&>;
-        return std::visit(
-            [&]<class S>(S& started) -> Result {
-                if constexpr (std::is_same_v<std::remove_const_t<S>, std::monostate>) {
-                    throw std::logic_error("Engine core is unavailable");
-                } else {
-                    return f(started);
-                }
-            },
-            model);
-    }
 };
 
 class EngineHost::Impl {
