@@ -750,8 +750,8 @@ infernix_add_family_op_test(infernix_offloaded_moe_layer_test FAMILY offloaded_m
   ARGS --no-idle)
 
 # The grouped causal-cache planners (FP8, INT8, K8V4, NVFP4) pinned to their plans and workspaces (CU-06): host
-# planning only, no GPU.
-infernix_add_test(infernix_causal_cache_plans_test CPU
+# planning only, no kernel, but a planner asks CUDA for its current device.
+infernix_add_test(infernix_causal_cache_plans_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_causal_cache_plans.cpp"
   NEEDS_SOURCE_DIR
   LIBRARIES infernix_ops)
