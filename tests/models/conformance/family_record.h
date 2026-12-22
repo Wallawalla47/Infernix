@@ -47,6 +47,7 @@ struct FamilyRecord {
     bool neighbour_kept = false;
     bool pause_is_fast_path = false; // the reproducible route holds a request's whole extent unless FastPath::Preemption runs
     HostCounts host_counts = HostCounts::Unreported;
+    bool cancel_aborts     = false; // Program::abort issues device work when a decoding request is cancelled: a fault there must fire
     memory_exhausted::Coverage memory_coverage = {}; // what the memory scenario's sweep must reach
     std::span<const Absence> absent            = {};
 };
@@ -63,7 +64,11 @@ inline constexpr FamilyRecord kFamilies[] = {
      .free_resume       = true,
      .pause_is_fast_path = true,
      .absent            = kQwen4Absent},
-    {.name = "inkling2", .artifact_variable = "INFERNIX_INKLING2_ARTIFACT", .kv = KvCacheStorage::BFloat16, .neighbour_kept = true},
+    {.name              = "inkling2",
+     .artifact_variable = "INFERNIX_INKLING2_ARTIFACT",
+     .kv                = KvCacheStorage::BFloat16,
+     .neighbour_kept    = true,
+     .cancel_aborts     = true},
     {.name              = "mistral5",
      .artifact_variable = "INFERNIX_TEST_MISTRAL5_FULL",
      .kv                = KvCacheStorage::BFloat16,
