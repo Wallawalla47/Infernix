@@ -2,7 +2,9 @@
 // artifact. A family is a record in family_record.h; a scenario it does not support is named there with its reason and
 // reported as absent. Skips (77) without the family's artifact variable.
 //
-//   infernix_conformance_real_test FAMILY [SCENARIO...]     (no scenario: all of them)
+//   infernix_conformance_real_test FAMILY [SCENARIO...]     (no scenario: all of them but the absent ones)
+//
+// A scenario named here runs even where the record calls it absent: how an open defect is seen to fail.
 //
 // Everything runs on the reproducible route, where a request's tokens depend on nothing but the request.
 
@@ -57,7 +59,8 @@ int main(int argc, char** argv) {
     for (const Scenario& scenario : kScenarios) {
         if (!asked(scenario.name)) { continue; }
         const std::string name(scenario.name);
-        if (const auto absent = std::ranges::find(family->absent, scenario.name, &Absence::scenario); absent != family->absent.end()) {
+        const auto absent = std::ranges::find(family->absent, scenario.name, &Absence::scenario);
+        if (absent != family->absent.end() && args.size() == 1) {
             std::printf("-- %s: absent, %s\n", name.c_str(), std::string(absent->reason).c_str());
             continue;
         }
