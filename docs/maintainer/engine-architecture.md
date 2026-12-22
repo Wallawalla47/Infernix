@@ -110,11 +110,18 @@ resuming can acquire a different lane.
 EngineCore requires one contract of every family's Program beyond its rounds and transactions,
 `runtime::EngineProgramContract` (`src/runtime/contract/program.h`), and `static_assert`s it: maintenance
 outside rounds and its waker, the round thread's CPU placement, the prefix cache's SSD polling, idle
-write-back and resume grid, the periodic save, the expert cache's totals, and what a finished or refused
-request reports. A family without a feature implements its member as a no-op (Flash-Next places no round
+write-back and resume grid, the periodic save, the expert cache's totals, prefill groups, and what a finished
+or refused request reports. A family without a feature implements its member as a no-op (Flash-Next places no round
 thread, which then runs on a hybrid CPU's fast cores like every round thread its Program does not place;
 Qwen3.5's binding never refuses on its own), so a new family's Program that lacks one fails
 to compile instead of silently losing SSD polling, resizes or a periodic save.
+
+Where the Engine takes another path without a feature (round groups, a finish held beside an open
+transaction, a cancellable media binding, ...), each family's `RuntimeTypes::kFeatures`
+(`src/runtime/contract/program_features.h`) says `kBuilt` or `absent("why")` for every one. The Engine branches
+on that word, and `ProgramFeatureCheck` compares it with the Program's members at compile time: a feature that
+was forgotten, built without being declared or lost to a changed signature fails to compile. No `requires` at a
+point of use decides a feature.
 
 ### 2.3 HybridResourceManager
 
@@ -380,8 +387,8 @@ prompt, which bounds its wait. A prefilling or replaying decision goes ahead of 
 that is not a decision has passed that bound (resource-scheduling §5.4). Only the order of chunks changes:
 each request keeps its own chunk grid, so no output bit depends on it.
 
-**Prefill groups.** A Program whose prompt calls take several lanes (Inkling 2, Qwen3.8-Flash-Next and Qwen3.5:
-`prefill_joins`, `advance_prefill_group`) runs the permit's unit with companions: each other prefilling lane
+**Prefill groups.** Every family's Program can take several lanes in one prompt call
+(`prefill_joins`, `advance_prefill_group`) and runs the permit's unit with companions: each other prefilling lane
 whose whole remaining prompt is one unit the Program admits joins the permit's prompt call, on a unit
 reservation of its own taken after the cycle's other rows'. A companion never reclaims, pauses or waits for
 capacity, and none joins during a service turn or a hand-over; a Replay, the next-turn pass and a lane
@@ -410,6 +417,12 @@ companions: one prompt a call.
   width (`ops/linear.h`), so groups form only with the request-coupling `prefill-groups` fast path; the last layer
   runs untrimmed and one head samples every finishing lane. A pair window without room cuts that lane's pass at its
   tap, as alone, and the lane stays prefilling (`infernix_qwen3_5_prefill_group_real_test`).
+- Mistral 5 Nano, with the `prefill-groups` fast path only, admits a lane's last prompt call without a tap, an image
+  or a gate probe in it, the group within 128 columns (its resident scratch, so no group borrows expert frames). Every
+  request's mixers run on its own columns and state (`src/models/mistral5/program/prefill_group.cpp`).
+- Muse Glimmer admits short prompts, and the short ends of prompts a cached prefix covers, at most 256 tokens a lane.
+  Every column takes the kernels a decode round does, so its bits are the ones it has alone
+  (`src/models/muse_glimmer/program/prompt_group.h`).
 
 The Program's `reserve_units` atomically acquires the typed incremental demand of one call set; the
 Engine calls it row by row to form the runnable subset. One row lacking resources does not stop other
@@ -659,7 +672,7 @@ structure that the table above describes:
   never include `runtime` or `models` (they reach a model through the public Engine).
 - In `src/runtime`, only the Engine's model instances (`src/runtime/engine`) include model
   headers.
-- A model family (`src/models/qwen3_5`, `qwen4`, `inkling2`) includes another family only where
+- A model family (a directory of `src/models` with a `program/`) includes another family only where
   `tools/source_rules/source_rules_allowlist.json` lists that include with its reason. The list may
   only shrink: an entry whose include is gone fails the check until it is removed. Code that two
   families share and that needs nothing family-specific moves to a shared area instead (the n-gram

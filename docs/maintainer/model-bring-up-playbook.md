@@ -455,6 +455,14 @@ Group identical rows with the reason and evidence for equivalence. Link back to 
 
 - Every row whose "existing tuned entry" is *generic*, *fallback* or *none* is work for Phase 4. It must not be left
   for a profile to find.
+- Start from `infernix_kernel_routes ARTIFACT` ([source](../../tools/kernel_routes/kernel_routes.cpp), built beside the
+  tests): it lists the stored projections by format and shape, and says whether `linear()` has the shape registered, runs it
+  on the format's runtime-shape kernels (Q8, BF16 and packed BF16 do so without saying it), or computes
+  `--reproducible` decode one column a call. It reads the
+  artifact's directory alone, so it runs as soon as a converter does. It lists stored objects, not calls: a binding that
+  slices or joins objects gives `linear()` another shape, a vocabulary head's FP32 logits take the runtime-shape kernels
+  unless its shape has a head of its own, and rows of other Ops (fused projections, routed experts, attention) still come
+  from the instance's dispatch.
 - Include the drafters' Ops (MTP layer, DFlash2 drafter, proposal and screened heads), vision, LoRA sites and ablation
   cut sites.
 - **Grep for geometry literals and architecture keys** in the instance, loader, load options, launcher, fast-path
@@ -467,7 +475,10 @@ Map each new requirement onto the existing family, Program and Ops: reuse, templ
 mode inside the existing Program to a duplicate: the 35B design §5.1 counted 450 lines of change against
 5,500-6,500 of duplication. Follow [engine architecture](engine-architecture.md) for ownership.
 
-For a new family, compile against [EngineProgramContract](../../src/runtime/contract/program.h) early
+For a new family, compile against [EngineProgramContract](../../src/runtime/contract/program.h) early,
+answer every row of [ProgramFeatures](../../src/runtime/contract/program_features.h) (built, or absent and why),
+add the family to [ModelFamilies](../../src/runtime/engine/model_families.h) and its kind to
+[kModelKinds](../../include/infernix/model_kinds.h),
 and use the [shared startup functions](../../src/runtime/engine/instance_common.h). Check scheduling,
 cache maintenance and lifecycle behaviour through the Engine. A compile-time check alone cannot verify them.
 
@@ -567,7 +578,9 @@ its test as its dependencies become available, including the speculation work in
 5. **State and recovery.** Exercise grouped prompts, decode widths, startup capture, prefix restore, cold
    resume and preemption with Replay on routes that admit it. Prove the event occurred. Check cancellation
    and lane reuse, pressure at the memory boundary and a successful request after a recoverable failure.
-   Include adapter and media cache separation where applicable.
+   Include adapter and media cache separation where applicable. Add the family's record to the Engine conformance suite
+   ([family_record.h](../../tests/models/conformance/family_record.h)) with the first runnable Engine: its scenarios
+   (withdrawal after a failure, forced tokens, cancellation, concurrent requests) then need no test of the family's own.
 6. **Profile early.** Trace the first runnable prefill and decode. Compare stage times and totals with
    §3.2, flag unexpected dispatch, synchronisation between chunks and resident-path staging immediately.
    Feed discrepancies to the responsible workstream while the remaining features are being built.
