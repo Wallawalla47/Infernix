@@ -292,7 +292,8 @@ bool VisionTower::unpark(const std::shared_ptr<const std::vector<PromptMedia>>& 
     if (holds) {
         const std::size_t bytes = (at->run.rows - at->run.next) * kTargetHiddenSize * sizeof(*projected_);
         CUDA_CHECK(cudaMemcpyAsync(projected_ + at->run.next * kTargetHiddenSize, at->rows.data(), bytes, cudaMemcpyHostToDevice, stream));
-        held_ = at->run;
+        held_      = at->run;
+        held_.from = held_.next;
     }
     CUDA_CHECK(cudaStreamSynchronize(stream)); // the copies of the rows being dropped
     parked_.erase(at);
@@ -321,7 +322,8 @@ void VisionTower::overlay(const std::shared_ptr<const std::vector<PromptMedia>>&
             const auto run          = static_cast<std::uint32_t>(row / run_tokens) * run_groups;
             const std::size_t base  = std::size_t{run} * layout.tokens_per_group;
             const std::size_t until = std::min(end, base + run_tokens);
-            if (held_.media.lock() != media || held_.index != i || held_.group != run) {
+            // A prompt computed again from further back may want rows the held run came back without.
+            if (held_.media.lock() != media || held_.index != i || held_.group != run || row - base < held_.from) {
                 park(stream);
                 held_ = {}; // a failed encode holds nothing
                 const std::uint32_t groups = std::min(run_groups, layout.grid_t - run);

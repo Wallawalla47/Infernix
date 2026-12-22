@@ -240,7 +240,8 @@ MuseGlimmerInstance::MuseGlimmerInstance(artifact::MaterializedArtifact&& target
                                .grammar_cache_bytes     = options.grammar_cache_bytes,
                                .vision                  = options.enable_vision,
                                .media_live_bytes        = options.media_live_bytes,
-                               .ngram_archive           = options.speculative.ngram_archive_bytes != 0}),
+                               .ngram_archive           = options.speculative.ngram_archive_bytes != 0,
+                               .exact_budget            = !options.fast_paths}),
       capacity(options.max_context) {}
 
 ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, DeviceContext& device, EnginePlan* output) {

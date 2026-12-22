@@ -49,12 +49,13 @@ public:
 private:
     class Stream;
     void encode(const PromptMedia& item, std::uint32_t first_group, std::uint32_t groups, cudaStream_t stream);
-    // A run by its media, item and first group, and its projected rows not read yet.
+    // A run by its media, item and first group, and its projected rows not read yet: [next, rows).
     struct Run {
         std::weak_ptr<const std::vector<PromptMedia>> media;
         std::size_t index   = 0;
         std::uint32_t group = 0;
         std::size_t next = 0, rows = 0;
+        std::size_t from = 0; // the first row the device holds: a parked run comes back without the rows read before
     };
     struct ParkedRun {
         Run run;

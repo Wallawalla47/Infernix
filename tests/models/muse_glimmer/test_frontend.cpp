@@ -1,4 +1,4 @@
-#include "media/decode/decode.h"
+
 #include "models/muse_glimmer/frontend/frontend.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/prefix_cache/tap_planner.h"
@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <iterator>
 #include <nlohmann/json.hpp>
@@ -273,6 +274,24 @@ void reasoning_loop(const muse::Frontend& f) {
         const auto stats           = session.thinking_stats();
         require(last.finish_reason == FinishReason::OutputLimit && stats.loop_detected && stats.loop_thinking_tokens % 512 < 3 &&
                     stats.loop_coverage >= 0.25F && !stats.applied, "stop ends a looping turn");
+    }
+    {
+        // Rounds as the Engine licenses them end at the check, so the guard acts at one token whatever their width.
+        auto ids = generated(f, " to=self<|message|>");
+        for (const TokenId id : generated(f, looped)) { ids.push_back(id); }
+        const auto fires = [&](std::size_t width) {
+            auto s = f.make_output_session(prepared, {}, {}, {.loop = ReasoningLoopAction::Stop});
+            for (std::size_t at = 0; at < ids.size();) {
+                const std::size_t n = std::min({width, ids.size() - at, static_cast<std::size_t>(s.model_token_budget_remaining(1 << 20))});
+                const auto step     = s.preview_model(std::span(ids).subspan(at, n), 1 << 20, FinishReason::OutputLimit);
+                (void)s.commit_preview();
+                at += step.accepted_tokens;
+                if (step.finished()) { return at; }
+            }
+            return std::size_t{0};
+        };
+        const std::size_t alone = fires(1);
+        require(alone != 0 && fires(3) == alone && fires(8) == alone && fires(100) == alone, "a round's width moved the loop guard");
     }
     auto [session, last] = run(looped, ReasoningLoopAction::Conclude);
     const auto conclude  = [&](std::string_view with) {
@@ -617,8 +636,8 @@ void media_prompts(const Path& root, const Json& golden) {
     try {
         (void)f.prepare(other);
         require(false, "a broken image accepted");
-    } catch (const infernix::media::decode::Error& error) {
-        require(error.kind() == infernix::media::decode::ErrorKind::InvalidInput, "a broken image is not the request's fault");
+    } catch (const RequestError& error) {
+        require(error.kind() == RequestErrorKind::InvalidMedia, "a broken image is not the request's fault");
     }
     // The long side's cap applies before the processor's own resize, which gives a small image at least one token.
     other                                                    = visual;
@@ -626,6 +645,191 @@ void media_prompts(const Path& root, const Json& golden) {
     const auto capped                                        = f.prepare(other);
     require(capped.summary().media[0] == MediaGeometry{28, 28} && capped.data().media->at(0).positions.size() == 1,
             "a capped image");
+}
+
+std::string atem(std::string_view name, std::string_view lines) {
+    return " to=" + std::string(name) + "<|message|><atem:function_calls>\n<atem:invoke name=\"" + std::string(name) + "\">\n" +
+           std::string(lines) + "</atem:invoke>\n</atem:function_calls>";
+}
+
+PromptInput asked(std::string text, std::vector<std::string> tools = {}) {
+    PromptInput input;
+    input.messages.push_back({.role = ChatRole::User, .parts = {{.text = std::move(text)}}});
+    input.options.tool_jsons = std::move(tools);
+    return input;
+}
+
+constexpr ToolChoice kFree{.constraints = ToolConstraintMode::Automatic};
+
+// The template writes a string argument bare, so the schema alone says that `007` or `true` is one.
+void argument_types(const muse::Frontend& f) {
+    const auto prepared = f.prepare(asked("Go", {
+        R"({"type":"function","function":{"name":"set","parameters":{"type":"object","$defs":{"id":{"type":"string"}},"properties":{)"
+        R"("plain":{"type":"string"},"nullable":{"type":["string","null"]},"unit":{"enum":["1","2"]},"either":{"anyOf":[{"type":"string"},{"type":"null"}]},)"
+        R"("named":{"$ref":"#/$defs/id"},"count":{"type":"integer"},"flag":{"type":"boolean"},"loose":{}}}}})"}));
+    const auto value = [&](std::string_view name, std::string_view body) {
+        auto session   = f.make_output_session(prepared, {}, {}, {}, {}, kFree);
+        const auto got = walk(f, session, atem("set", "<atem:parameter name=\"" + std::string(name) + "\">" + std::string(body) +
+                                                          "</atem:parameter>\n") + "<|eot|>");
+        require(got.calls.size() == 1, "the call was not read");
+        return Json::parse(got.calls[0].arguments_json).at(std::string(name));
+    };
+    for (const char* name : {"plain", "nullable", "either", "named"}) {
+        for (const char* body : {"007", "true", R"({"a": 1})", "[1]"}) {
+            require(value(name, body) == Json(body), std::string(name) + ": a string that looks like JSON changed its type");
+        }
+    }
+    require(value("unit", "1") == Json("1"), "an enum of strings took a number");
+    require(value("plain", "null") == Json("null") && value("nullable", "null").is_null() && value("either", "null").is_null(), "null");
+    require(value("count", "3") == Json(3) && value("flag", "true") == Json(true), "a number or a boolean became text");
+    require(value("loose", "3") == Json(3) && value("other", "[1]") == Json::array({1}), "an untyped argument takes JSON");
+}
+
+// A call that is not UTF-8 cannot be JSON: the reply keeps it as text, U+FFFD for the broken character.
+void broken_utf8(const muse::Frontend& f) {
+    const auto prepared = f.prepare(asked("Go", {R"({"type":"function","function":{"name":"set","parameters":{"type":"object"}}})"}));
+    TokenId lead = -1; // a token of one byte, the first of a two-byte character
+    for (TokenId id = 0; id < 200000 && lead < 0; ++id) {
+        if (f.detokenize_bytes({&id, 1}) == "\xC3") { lead = id; }
+    }
+    require(lead >= 0, "the vocabulary has no such byte");
+    auto ids = generated(f, " to=set<|message|><atem:function_calls>\n<atem:invoke name=\"set\">\n<atem:parameter name=\"a\">x");
+    ids.push_back(lead);
+    for (const TokenId id : generated(f, "</atem:parameter>\n</atem:invoke>\n</atem:function_calls><|eot|>")) { ids.push_back(id); }
+    auto session = f.make_output_session(prepared, {}, {}, {}, {}, kFree);
+    std::string text;
+    bool finished = false;
+    for (const TokenId id : ids) {
+        finished = session.preview_model({&id, 1}, 4096, FinishReason::OutputLimit).finished();
+        for (const auto& delta : session.commit_preview()) { text += delta.text; }
+    }
+    require(finished && !session.has_tool_calls() && text.find("x\xEF\xBF\xBD") != std::string::npos, "a call with a broken character");
+}
+
+// ignore_eos (no default stops): an end token ends its message, and the reply goes on.
+void ignored_end(const muse::Frontend& f) {
+    const auto prepared = f.prepare(asked("Go"));
+    const auto run      = [&](bool defaults, std::string_view turn) {
+        auto session = f.make_output_session(prepared, {.include_model_defaults = defaults}, {});
+        return walk(f, session, turn);
+    };
+    require(run(true, " to=user<|message|>One<|eot|>").finished, "the reply's end token did not end it");
+    const auto on = run(false, " to=user<|message|>One<|eot|><|start|>assistant to=user<|message|>Two");
+    require(!on.finished && on.content == "One\n\nTwo", "ignore_eos ended the reply");
+}
+
+// Where the thinking budget closes does not depend on how many tokens a round holds, reasoning after an answer included; what a
+// control injects is not the model's thinking.
+void budget_rounds(const Path& root) {
+    const auto with = [&](bool exact, std::string message) {
+        return muse::Frontend({read(root / "tokenizer.json"), read(root / "tokenizer_config.json"), read(root / "generation_config.json"),
+                               read(root / "chat_template.jinja")},
+                              {.max_context = 4096, .thinking_budget_message = std::move(message), .exact_budget = exact});
+    };
+    const auto exact = with(true, "Enough."), fast = with(false, "");
+    const auto prepared = exact.prepare(asked("Why?"));
+    const auto ids = generated(exact, " to=user<|message|>Hello<|eom|><|start|>assistant to=self<|message|>one two three four five six seven eight nine");
+    // The tokens accepted when the budget asks for its control, in rounds of at most `width`.
+    const auto closes = [&](std::size_t width) {
+        auto session = exact.make_output_session(prepared, {}, {}, {.budget = 4});
+        for (std::size_t at = 0; at < ids.size();) {
+            const std::size_t n = std::min({width, ids.size() - at, static_cast<std::size_t>(session.model_token_budget_remaining(512))});
+            const auto step     = session.preview_model(std::span(ids).subspan(at, n), 512, FinishReason::OutputLimit);
+            (void)session.commit_preview();
+            at += step.accepted_tokens;
+            if (step.continuation == runtime::ContinuationAction::ApplyTargetControl) { return at; }
+        }
+        return std::size_t{0};
+    };
+    const std::size_t alone = closes(1);
+    require(alone != 0, "the budget never closed");
+    for (std::size_t width = 2; width <= 12; ++width) { require(closes(width) == alone, "a round's width moved the budget's close"); }
+
+    const auto after = [&](const muse::Frontend& f) {
+        auto session    = f.make_output_session(f.prepare(asked("Why?")), {}, {}, {.budget = 4});
+        const auto feed = [&](std::string_view text) {
+            for (const TokenId id : generated(f, text)) {
+                (void)session.preview_model({&id, 1}, 512, FinishReason::OutputLimit);
+                (void)session.commit_preview();
+                if (!session.pending_control_tokens().empty()) { break; }
+            }
+        };
+        feed(" to=self<|message|>one two three four five");
+        const std::vector<TokenId> control(session.pending_control_tokens().begin(), session.pending_control_tokens().end());
+        (void)session.preview_control(control, 512);
+        (void)session.commit_preview();
+        require(session.thinking_stats().model_thinking_tokens == 4, "an injected message counted as the model's thinking");
+        feed(" to=user<|message|>Because");
+        return session.model_token_budget_remaining(512);
+    };
+    require(after(fast) == 512, "the default route drafts an answer freely after a control");
+    require(after(exact) < 16, "the reproducible route's rounds after a control hold no more than an opener");
+}
+
+// Tools a message loads are declared in it, and every later turn of the conversation is accepted.
+void loaded_tools(const muse::Frontend& f) {
+    const std::string late = R"({"type":"function","function":{"name":"late_tool","description":"Runs late.","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}})";
+    auto input = asked("Find it", {R"({"type":"function","function":{"name":"search","parameters":{"type":"object"}}})"});
+    input.messages.push_back({.role = ChatRole::Assistant, .tool_calls = {{"c1", "search", "{}"}}});
+    input.messages.push_back({.role = ChatRole::Tool, .parts = {{.text = "One match."}}, .tool_call_id = "c1"});
+    MessagePart part;
+    part.kind       = MessagePartKind::LoadedTools;
+    part.tool_jsons = {late};
+    input.messages.back().parts.push_back(part);
+    input.options.deferred_tool_jsons = {late};
+    const auto text = f.render(input).text;
+    const auto found = text.find("One match.\n\nThese functions are now also available");
+    require(found != std::string::npos && text.find("\"name\": \"late_tool\"", found) != std::string::npos, "a loaded tool is not declared");
+    input.messages.push_back({.role = ChatRole::Assistant, .parts = {{.text = "Done."}}});
+    input.messages.push_back({.role = ChatRole::User, .parts = {{.text = "Again"}}});
+    require(!f.prepare(input).token_ids().empty(), "a later turn");
+    auto session = f.make_output_session(f.prepare(input), {}, {});
+    const auto got = walk(f, session, atem("late_tool", "<atem:parameter name=\"q\">x</atem:parameter>\n") + "<|eot|>");
+    require(got.legal && got.calls.size() == 1, "a loaded tool cannot be called");
+}
+
+// The efforts the model lacks run as the nearest it has, and null members of a tool are absent ones.
+void lenient_options(const muse::Frontend& f) {
+    const auto tokens = [&](std::optional<ReasoningEffort> effort) {
+        auto input                    = asked("Hi");
+        input.options.reasoning_effort = effort;
+        const auto prepared           = f.prepare(input);
+        return std::vector<TokenId>(prepared.token_ids().begin(), prepared.token_ids().end());
+    };
+    const auto low = tokens(ReasoningEffort::Low), xhigh = tokens(ReasoningEffort::XHigh);
+    require(tokens(ReasoningEffort::None) == low && tokens(ReasoningEffort::Minimal) == low && tokens(ReasoningEffort::Max) == xhigh && low != xhigh,
+            "efforts the model lacks");
+    const auto nulls  = f.prepare(asked("Hi", {R"({"type":"function","function":{"name":"t","description":null,"parameters":null,"strict":null}})"}));
+    auto session      = f.make_output_session(nulls, {}, {});
+    require(walk(f, session, atem("t", "") + "<|eot|>").calls.size() == 1, "a tool with null members");
+}
+
+// A client that keeps tools of its own (open_tool_names) gets calls to any name; a declared strict tool keeps its schema, and a choice
+// that names tools, or none, admits no other. A JSON answer beside tools leaves the calls open whatever the constraint mode.
+void open_names(const muse::Frontend& f) {
+    auto input = asked("Go", {R"({"type":"function","function":{"name":"mcp__a__b","strict":true,"parameters":{"type":"object","properties":{)"
+                              R"("n":{"type":"integer"}},"required":["n"],"additionalProperties":false}}})"});
+    const auto closed = f.prepare(input);
+    input.options.open_tool_names = true;
+    const auto open = f.prepare(input);
+    const auto turn = [](std::string_view name, std::string_view lines) { return std::string(kThink) + atem(name, lines) + "<|eot|>"; };
+    const std::string any = "<atem:parameter name=\"q\">x</atem:parameter>\n", good = "<atem:parameter name=\"n\">3</atem:parameter>\n";
+    const auto legal = [&](const muse::PreparedPrompt& prompt, const ToolChoice& choice, const std::string& text,
+                           const std::optional<OutputConstraint>& answer = {}) {
+        auto session   = f.make_output_session(prompt, {}, {}, {}, answer, choice);
+        const auto got = walk(f, session, text);
+        return got.legal && got.finished && got.calls.size() == 1;
+    };
+    for (const char* name : {"mcp__a__c", "mcp__a", "mcp__a__bc", "Bash", "x"}) {
+        require(legal(open, {}, turn(name, any)), std::string("an undeclared tool cannot be called: ") + name);
+        require(!legal(closed, {}, turn(name, any)), std::string("a closed set admits another name: ") + name);
+    }
+    require(legal(open, {}, turn("mcp__a__b", good)) && !legal(open, {}, turn("mcp__a__b", any)), "a strict tool lost its schema");
+    require(legal(open, {.mode = ToolChoiceMode::Required}, turn("Bash", any)), "a required call to an undeclared tool");
+    require(!legal(open, {.allowed_names = std::vector<std::string>{"mcp__a__b"}}, turn("Bash", any)), "a named choice called another tool");
+    require(!legal(open, {.mode = ToolChoiceMode::None}, turn("Bash", any)), "tool choice none called");
+    const auto json = OutputConstraint::json_object();
+    require(legal(closed, kFree, turn("mcp__a__b", good), json) && legal(open, kFree, turn("Bash", any), json), "a JSON answer took the calls away");
 }
 
 } // namespace
@@ -663,6 +867,21 @@ int main() {
 
         replaced_template_and_archive(root);
         shared_beginnings(root);
+        const std::pair<const char*, std::function<void()>> behaviours[] = {
+            {"argument types", [&] { argument_types(f); }}, {"broken UTF-8", [&] { broken_utf8(f); }},
+            {"ignored end", [&] { ignored_end(f); }},       {"budget rounds", [&] { budget_rounds(root); }},
+            {"loaded tools", [&] { loaded_tools(f); }},     {"lenient options", [&] { lenient_options(f); }},
+            {"open names", [&] { open_names(f); }}};
+        std::string failed; // each on its own, so one failure does not hide the rest
+        for (const auto& [name, run] : behaviours) {
+            try {
+                run();
+            } catch (const std::exception& error) {
+                std::cerr << name << ": " << error.what() << '\n';
+                failed += std::string(failed.empty() ? "" : ", ") + name;
+            }
+        }
+        require(failed.empty(), "failed: " + failed);
         auto p = prompt(golden["chat"][1]);
         const auto chat = f.tokenize_chat(p);
         require(chat.generated_marked && !chat.generated.empty() && chat.generated[0] == 0,
