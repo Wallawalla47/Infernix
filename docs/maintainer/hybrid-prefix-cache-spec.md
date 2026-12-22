@@ -1294,7 +1294,10 @@ Nano and Muse Glimmer through `CacheLedger::settle`, `runtime/prefix_cache/cache
    evicted first and give up their Device slots first.
 3. An entry another sequence or a transfer still pins stays in the Program's pending withdrawal; the
    unpinned snapshots below a pinned node go at once, so no admission resumes from them. Every later
-   lane release, and every save of the cache file, retries the rest (stale references are dropped). A
+   lane release, and every save of the cache file, retries the rest (stale references are dropped). The
+   release lands the transfers in flight before it retries: its own lane's last copies run over the blocks
+   it shares with the pending entries, and until 2026-12-22 they kept them pending, so each request over
+   that prefix lost its snapshots at its own release. A
    save first lands every SSD transfer (a write-back pins its entries until then) and only then retries,
    so a transfer's pin never carries a failed entry into the file; an entry a live lane still pins defers
    a periodic save (the cache stays dirty) until the release removes it (`settle_for_save`).

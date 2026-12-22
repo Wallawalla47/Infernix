@@ -43,7 +43,12 @@ CacheLedger::Settled CacheLedger::settle(PrefixCache& cache, Publication& public
             }
         }
     }
-    if (!withdrawal_.empty()) { out.removed = cache.index().withdraw(withdrawal_); }
+    if (!withdrawal_.empty()) {
+        // The lane's own copies are in flight over the blocks it shares with an earlier request's entries: they land first,
+        // else each request over that prefix would leave the entries pending and lose its own snapshots with them.
+        if (!out.withdrew) { cache.drain(); }
+        out.removed = cache.index().withdraw(withdrawal_);
+    }
     // After the removal, so none is valued against a snapshot that is going. One of the request's own is gone already.
     for (const pc::SnapshotRef snapshot : superseded) {
         if (cache.index().valid(snapshot)) { cache.index().unsupersede(snapshot); }

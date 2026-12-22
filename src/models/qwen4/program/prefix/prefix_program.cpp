@@ -1329,12 +1329,15 @@ void ProgramImpl::prefix_release(Lane& lane) noexcept {
         prefix_withdraw(lane);
     } else {
         for (const std::uint64_t id : lane.prefix.captures) { prefix_->forget_capture(id); }
-    }
-    // Entries an earlier withdrawal found pinned go once nothing pins them.
-    if (!prefix_withdrawal_.empty()) {
-        try {
-            (void)prefix_->index().withdraw(prefix_withdrawal_);
-        } catch (...) { clear_prefix_on_release_ = true; }
+        // Entries an earlier withdrawal found pinned go once no lane pins them. The copies of this lane's own finish are in
+        // flight over the blocks it shares with them, so they land first: else each request over that prefix would leave
+        // the entries pending and lose its own snapshots with them.
+        if (!prefix_withdrawal_.empty()) {
+            try {
+                prefix_->drain();
+                (void)prefix_->index().withdraw(prefix_withdrawal_);
+            } catch (...) { clear_prefix_on_release_ = true; }
+        }
     }
     lane.prefix.owned.clear();
     lane.prefix.captures.clear();

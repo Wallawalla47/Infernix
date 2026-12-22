@@ -1818,12 +1818,17 @@ void ProgramImpl::hybrid_release_lane(std::uint32_t lane) noexcept {
             }
             index.release_path(state.path);
         }
-        if (state.withdraw) { hybrid_withdraw(state); }
-        // Entries an earlier withdrawal found pinned go once nothing pins them. Another lane's withdrawal retried here
-        // is not this lane's to finish (RX-1062): an allocation failing under host pressure leaves the index whole (its
-        // removals allocate before they change anything) and the entries pending, retried at the next release.
-        if (!hybrid_withdrawal_.empty()) {
+        if (state.withdraw) {
+            hybrid_withdraw(state);
+        } else if (!hybrid_withdrawal_.empty()) {
+            // Entries an earlier withdrawal found pinned go once no lane pins them. The Host writes started above are in
+            // flight over the blocks this lane shares with them, so they land first: else each request over that prefix
+            // would leave the entries pending and lose its own snapshots with them. Another lane's withdrawal retried
+            // here is not this lane's to finish (RX-1062): an allocation failing under host pressure leaves the index
+            // whole (its removals allocate before they change anything) and the entries pending, retried at the next
+            // release.
             try {
+                hybrid_->drain();
                 (void)index.withdraw(hybrid_withdrawal_);
             } catch (...) {}
         }
