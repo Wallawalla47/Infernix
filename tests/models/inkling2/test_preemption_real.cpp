@@ -20,12 +20,14 @@
 //    tree taken and every third wide copy's first draft rejected, so side paths win: a request runs its tree rounds alone
 //    while the other is paused, and again once resumed (its new binding syncs the shadow lanes whole; a stale shadow
 //    would show as a side path's wrong tokens). With the prefix cache, and without it (the resume replays its ledger).
+// 10. A --thinking-budget-message of more tokens than one call takes of a lane (16): the budget closes, the Engine goes on,
+//    and the reply beside another request is the one it gets alone.
 // Reported: preemptions, snapshot restores, replays, replayed tokens and the time paused per case.
 //
 //   INFERNIX_INKLING2_ARTIFACT   an artifact converted with the inkling2_mini recipe (with its DSpark drafter and the
 //                                vision tower)
 //   INFERNIX_INKLING2_NO_OWNER_CONFIG / INFERNIX_INKLING2_NO_SCALE_CASE  skip 7 / 6
-//   INFERNIX_INKLING2_ONLY_CANCEL_CASE                                    run 8 alone
+//   INFERNIX_INKLING2_ONLY_CANCEL_CASE / INFERNIX_INKLING2_ONLY_CONTROL_CASE  run 8 / 10 alone
 
 #include "real_test_env.h"
 #include "infernix/engine.h"
@@ -282,6 +284,34 @@ void owner_configuration(const std::filesystem::path& artifact) {
     std::cout << "owner configuration: started and served a request\n";
 }
 
+void long_control(const std::filesystem::path& artifact) {
+    const auto chat = [](const std::string& text) {
+        infernix::PromptInput input;
+        infernix::ChatMessage user;
+        user.role = infernix::ChatRole::User;
+        user.parts.push_back({.text = text});
+        input.messages.push_back(std::move(user));
+        input.options.reasoning_effort = infernix::ReasoningEffort::Low;
+        return input;
+    };
+    infernix::EngineOptions options   = options_for(artifact, 2, 8192, {});
+    options.thinking_budget_message = "I have used the time I was given for thinking about this question. I will stop here, "
+                                      "take the best of what I have found so far, and write the answer for the reader now.";
+    infernix::Engine engine       = infernix::test::start_engine(options);
+    infernix::RequestOptions turn = greedy(160);
+    turn.output.raw                = false; // a budget counts the reasoning channel
+    turn.execution.thinking.budget = 6;
+    const auto question = chat("Plan a three-day trip to Rome.");
+    const auto alone    = engine.generate(engine.prepare(question), turn);
+    std::cout << "a control of " << alone.thinking.injected_tokens << " tokens, then " << alone.generated_token_ids.size()
+              << " in all\n";
+    require(alone.thinking.applied && alone.thinking.injected_tokens > 2 * 16, "the long control was not injected");
+    auto beside = engine.submit(engine.prepare(chat("What is 2 + 2? Answer briefly.")), greedy(120));
+    auto again  = engine.submit(engine.prepare(question), turn);
+    require(again.wait().generated_token_ids == alone.generated_token_ids, "a long control beside another request changed the reply");
+    (void)beside.wait();
+}
+
 } // namespace
 
 int main() {
@@ -291,6 +321,11 @@ int main() {
         return 77;
     }
     try {
+        long_control(artifact);
+        if (::infernix::test::test_env("INFERNIX_INKLING2_ONLY_CONTROL_CASE") != nullptr) {
+            std::cout << "PASS (case 10 only)\n";
+            return 0;
+        }
         std::vector<Job> two, three, penalised, prompts, long_two;
         {
             Setup probe;
