@@ -224,7 +224,8 @@ void Program::prompt_call(SequenceHandle s, std::uint32_t count, std::uint32_t l
     call.tables = static_cast<const int*>(plan_.state.tables.bind(backing_).data);
     call.last   = first;
     const bool prompt = first < l.prompt; // a replay's generated tokens keep the decode route's bits
-    call.terms        = plan_.spec.prompt_terms && prompt;
+    call.terms        = plan_.spec.terms;
+    call.head_terms   = plan_.spec.head_terms;
     call.int8_scores  = plan_.spec.int8_scores && prompt;
     call.pv8          = plan_.spec.pv8 && prompt;
     if (logit_rows != 0) { call.logits = logits(logit_rows); }
@@ -271,6 +272,8 @@ void Program::enqueue_decode(std::uint32_t batch, std::uint32_t width, bool repl
     call.winners  = static_cast<ops::HeadWinner*>(plan_.winners.bind(backing_).data);
     call.taps     = taps();
     call.nodes    = tree;
+    call.terms    = plan_.spec.terms;
+    call.head_terms = plan_.spec.head_terms;
     call.cut_lanes = cut_lanes();
     call.selection = stock ? TrunkCall::Selection::Stock : TrunkCall::Selection::ByLane;
     call.begin     = begin;
@@ -307,7 +310,7 @@ Program::Drawn Program::chain_call(std::span<const SequenceHandle> rows, std::sp
         const auto ban    = masks != nullptr ? masks->reasoning_ban(r) : runtime::ReasoningBan{};
         // Past the first column only the drafts, still on the device, tell whether the reasoning is closed.
         drawn.kinds[r] = draw_kind(l, masks != nullptr && masks->constrained(r));
-        const bool head = !plan_.spec.lossless && drawn.columns >= static_cast<std::uint32_t>(ops::kHeadWinnerMinColumns) && (width == 1 || !ban.active());
+        const bool head = !plan_.spec.lossless && writes_winners(drawn.columns, plan_.spec.head_terms) && (width == 1 || !ban.active());
         if (drawn.kinds[r] == DrawKind::Winner && !head) { drawn.kinds[r] = DrawKind::Greedy; }
         for (std::uint32_t c = 0; c < width; ++c) { stage_head(host, drawn.first[r] + c, drawn.kinds[r] == DrawKind::Winner, ban, false); }
     }
@@ -468,7 +471,8 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
     call.batch       = group.rows;
     call.width       = group.width;
     call.aligned     = group.aligned;
-    call.terms       = plan_.spec.prompt_terms;
+    call.terms       = plan_.spec.terms;
+    call.head_terms  = plan_.spec.head_terms;
     call.int8_scores = plan_.spec.int8_scores;
     call.pv8         = plan_.spec.pv8;
     call.words       = {static_cast<int*>(plan_.prompt_words.bind(backing_).data), columns};

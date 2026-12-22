@@ -20,6 +20,7 @@
 #include <filesystem>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 
 namespace infernix::models::muse_glimmer {
@@ -62,6 +63,10 @@ struct LoraBinding {
 // Reads the adapter's configuration and shapes; refuses, naming it, every module that is not one of the projections above in
 // a layer of the target, with its shape.
 [[nodiscard]] LoraBinding bind_lora(const std::filesystem::path& path);
+
+// The most the adapter's term adds to a value of layer `layer`'s v_proj, for the inputs kernels::projection_bound takes:
+// |s| max_i |B_i| |A (1 + gain)| sqrt(K), in Euclidean and Frobenius norms. 0 where the adapter leaves the values alone.
+[[nodiscard]] float lora_value_bound(const LoraBinding& binding, std::uint32_t layer, std::span<const float> gain);
 
 // The device factors, and the terms of a call of up to kColumns columns.
 class LoraTerms {

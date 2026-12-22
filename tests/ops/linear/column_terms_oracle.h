@@ -1,7 +1,7 @@
 #pragma once
 
-// The activations an NVFP4 product represents, computed in FP64: a group's 4-bit code under a quantizer's step, and the two terms of a
-// column under AllowA4Residual, whose step is the column's own.
+// The activations an NVFP4 product represents, computed in FP64: a group's 4-bit code under a quantizer's step, and the terms of a
+// column under AllowA4Residual (two) and in rg16_head_terms (three), whose step is the column's own.
 
 #include <algorithm>
 #include <array>
@@ -40,17 +40,21 @@ inline void represented_group(const float* x, double s, float* out) {
     }
 }
 
-// The two terms of a column of k values: the second represents what the first leaves.
-inline void represented_terms(const float* x, int k, float* first, float* second) {
+// The terms of a column of k values, each representing what the ones before it leave.
+template <std::size_t N>
+void represented_terms(const float* x, int k, const std::array<float*, N>& terms) {
     float top = 0;
     for (int i = 0; i < k; ++i) { top = std::max(top, std::abs(x[i])); }
     const double scale = top == 0 ? 1.0 : std::ldexp(1.0, std::ilogb(top) - 10);
     for (int g = 0; g < k; g += 16) {
         std::array<float, 16> left;
-        represented_group(x + g, scale, first + g);
-        for (int j = 0; j < 16; ++j) { left[static_cast<std::size_t>(j)] = x[g + j] - first[g + j]; }
-        represented_group(left.data(), scale, second + g);
+        std::copy_n(x + g, 16, left.begin());
+        for (float* const term : terms) {
+            represented_group(left.data(), scale, term + g);
+            for (int j = 0; j < 16; ++j) { left[static_cast<std::size_t>(j)] -= term[g + j]; }
+        }
     }
 }
+inline void represented_terms(const float* x, int k, float* first, float* second) { represented_terms(x, k, std::array{first, second}); }
 
 } // namespace infernix::test::linear

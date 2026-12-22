@@ -56,7 +56,7 @@ ProgramLayout plan_program(const ProgramSpec& spec) {
     if (spec.lanes == 0 || spec.lanes > kMaxLanes || spec.context == 0 || spec.context > kTargetMaxContext ||
         spec.chunk == 0 || spec.chunk > spec.context || spec.drafts >= kMaxDraftWidth ||
         ((spec.int8_scores || spec.pv8) && spec.kv != KvCacheStorage::Int8Group64) ||
-        (spec.lossless && (spec.drafts != 0 || spec.copies != 0 || spec.prompt_terms || spec.gated ||
+        (spec.lossless && (spec.drafts != 0 || spec.copies != 0 || spec.terms || spec.head_terms || spec.gated ||
                            spec.kv != KvCacheStorage::BFloat16)) ||
         spec.copies > kMaxCopies || (spec.copies != 0 && spec.drafts != 0 && !spec.adaptive) || spec.pages < minimum_pages(spec) ||
         spec.lane_columns < 2 * kRowColumns || spec.lane_columns > kMaxLaneColumns || spec.lane_columns % kRowColumns != 0) {

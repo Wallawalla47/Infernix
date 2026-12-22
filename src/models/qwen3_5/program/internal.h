@@ -6,6 +6,8 @@ namespace infernix::models::qwen3_5::execution {
 // Whether ops::linear_add registers a DSpine drafter projection's problem (execution/draft.cpp); the
 // others project into a workspace column block, then add.
 [[nodiscard]] bool dspine_fused_add(const Weight& w);
+// Whether a DSpine block of `columns` columns, all rows together, runs its gate/up with two 4-bit terms (ops::linear_swiglu_terms).
+[[nodiscard]] bool dspine_gate_up_terms(const Weight& w, std::int32_t columns);
 } // namespace infernix::models::qwen3_5::execution
 
 #include "models/qwen3_5/execution/lossless.h"
@@ -38,7 +40,7 @@ inline constexpr std::int64_t kA8SubsetMinColumns = 65;
 // LinearPolicy::A16ColumnInvariant (without it, a8_decode and a4_decode let wide rounds of FP8 and
 // NVFP4 projections take the artifact's 8- or 4-bit activations, a8_subset_decode the 8-bit ones in
 // rounds of kA8SubsetMinColumns or more for the input and MLP gate/up projections only, a8_residual_decode the
-// FP8 projections the A8 residual profile and a4_residual_decode the NVFP4 MLP projections the A4
+// FP8 projections the A8 residual profile and a4_residual_decode the layers' NVFP4 projections the A4
 // residual profile, else they stay at 16 bits), except calls of one column under
 // single_column_decode (batched_columns);
 // row_invariant_partition sizes

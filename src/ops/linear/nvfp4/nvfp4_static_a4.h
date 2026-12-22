@@ -1,6 +1,7 @@
 #pragma once
 #include "core/tensor.h"
 #include "core/weight.h"
+#include "ops/linear/nvfp4/nvfp4_a4_plan.h"
 #include "ops/linear/nvfp4/nvfp4_layout.h"
 
 #include <cuda_runtime.h>
@@ -30,4 +31,7 @@ inline bool nvfp4_static_a4_every_width(std::int32_t, std::int32_t) { return tru
 inline Nvfp4ScaleLayout nvfp4_n6656_k19968_tma_layout(std::int32_t tokens) {
     return tokens <= 1152 ? Nvfp4ScaleLayout::Tiled128 : Nvfp4ScaleLayout::Tiled256;
 }
+
+// ops::linear under AllowA4 on the calibrated [6656,19968] over row-major activations that are encoded already, of at most 128 columns.
+void launch_nvfp4_n6656_k19968(const Nvfp4A4Workspace& x, const Weight& w, Tensor& y, cudaStream_t stream);
 } // namespace infernix::ops::detail

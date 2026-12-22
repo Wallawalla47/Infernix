@@ -23,6 +23,7 @@
 #include "ops/common/mma.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/inkling2/kv_codec.cuh"
+#include "ops/linear/nvfp4/nvfp4_column_encode.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -393,8 +394,13 @@ __device__ __forceinline__ std::uint32_t output_pair(const Args& a, int row, int
 // warp has one head, a lane four of its values. A value's time is its loads' latency, so kAhead segments' are issued
 // together. The folds are the ones an unsplit CTA does in registers, in the same order.
 constexpr int kCombineHeads = 4, kAhead = 16;
+struct OutputTerms { // TargetAttentionCall::terms
+    ops::detail::Nvfp4ColumnTerms to;
+    float scale;
+    bool tiled;
+};
 template <bool Rotated, bool Nodes>
-__global__ void __launch_bounds__(kCombineHeads * 32, 4) combine_kernel(Args a) {
+__global__ void __launch_bounds__(kCombineHeads * 32, 4) combine_kernel(Args a, OutputTerms terms) {
     static_assert(kD == 4 * 32 && kMaxSegments <= 2 * 32);
     __shared__ float2 stats[kCombineHeads][kMaxSegments]; // each segment's maximum and sum; sum 0: it lies before the row's window
     pdl::enter();
@@ -446,7 +452,11 @@ __global__ void __launch_bounds__(kCombineHeads * 32, 4) combine_kernel(Args a) 
     float y[4]          = {sum.x * inverse, sum.y * inverse, sum.z * inverse, sum.w * inverse};
     if constexpr (Rotated) { ops::inkling2::detail::kv_hadamard128(y, lane, 0x1p-4F); }
     auto* target = reinterpret_cast<uint2*>(a.out + (static_cast<std::size_t>(row) * kHeads + head) * kD) + lane;
-    *target = make_uint2(output_pair(a, row, column, y[0], y[1]), output_pair(a, row, column + 2, y[2], y[3]));
+    const uint2 values = make_uint2(output_pair(a, row, column, y[0], y[1]), output_pair(a, row, column + 2, y[2], y[3]));
+    *target            = values;
+    if (terms.scale == 0.F) { return; }
+    ops::detail::store_nvfp4_column_quad<kHeads * kD, ops::detail::kNvfp4ColumnTerms>(terms.to, terms.tiled, row, column, values, terms.scale);
+    if (column == 0) { terms.to.inverse[row] = ops::detail::inverse_power_of_two(terms.scale); }
 }
 
 // C: the history's codec. Two further modes of INT8-G64: Q8, the scores on integer tensor cores over the key codes, the query as int8
@@ -989,10 +999,10 @@ Cut cut_blocks(int blocks, int round, int rows, int units, int segments) {
 }
 
 template <bool Nodes>
-void launch_combine(const Args& args, bool rotated, int rows, cudaStream_t stream) {
+void launch_combine(const Args& args, const OutputTerms& terms, bool rotated, int rows, cudaStream_t stream) {
     const dim3 heads(kHeads / kCombineHeads, static_cast<unsigned>(rows));
     CUDA_CHECK(pdl::launch_consumer({heads, dim3(kCombineHeads * 32), 0, stream},
-                                    rotated ? combine_kernel<true, Nodes> : combine_kernel<false, Nodes>, args));
+                                    rotated ? combine_kernel<true, Nodes> : combine_kernel<false, Nodes>, args, terms));
 }
 
 } // namespace
@@ -1006,7 +1016,7 @@ std::size_t target_attention_scratch_bytes(std::uint32_t rows) noexcept {
     return std::size_t{std::min<std::uint32_t>(rows, kMaxSplitCall)} * kHeads * kMaxSegments * kRecordFloats * sizeof(float);
 }
 
-void target_attention(const TargetAttentionCall& call, void* scratch, std::size_t scratch_bytes, cudaStream_t stream) {
+bool target_attention(const TargetAttentionCall& call, void* scratch, std::size_t scratch_bytes, cudaStream_t stream) {
     const auto aligned = [](const void* p) { return p && reinterpret_cast<std::uintptr_t>(p) % 16 == 0; };
     if (!aligned(call.q) || !aligned(call.out) || !aligned(call.history_k) || !aligned(call.history_v) ||
         (call.codec == KvCodec::Bf16) != (call.history_ks == nullptr) || (call.history_ks == nullptr) != (call.history_vs == nullptr) ||
@@ -1019,6 +1029,10 @@ void target_attention(const TargetAttentionCall& call, void* scratch, std::size_
         call.ring_slots % kUnit != 0 || call.ring_slots < kTargetWindow || (call.batch > 1 && call.lane_rows < call.ring_slots) ||
         (call.ring && (!call.window || (!call.trial_k && call.rows > call.ring_slots - kTargetWindow + 1)))) {
         throw std::invalid_argument("Muse target attention: invalid operands or extent");
+    }
+    const OutputTerms terms{call.terms, call.terms_scale, call.terms_tiled};
+    if (call.terms_scale != 0.F && (!(call.terms_scale > 0.F) || !call.terms.codes || !call.terms.scales || !call.terms.inverse)) {
+        throw std::invalid_argument("Muse target attention: no planes for the encoded output");
     }
     const int sms    = sm_count();
     if (call.nodes != nullptr) {
@@ -1039,8 +1053,8 @@ void target_attention(const TargetAttentionCall& call, void* scratch, std::size_
                         call.window, call.ring, call.nodes, call.lasts, call.ancestors};
         const dim3 grid(static_cast<unsigned>(args.splits + kBlockTokens), kKvHeads, static_cast<unsigned>(blocks));
         CUDA_CHECK(pdl::launch_consumer({grid, dim3(kThreads), kNodeSharedBytes, stream}, nodes_kernel(call.codec), args));
-        launch_combine<true>(args, ops::inkling2::detail::rotated(call.codec), blocks * kBlockTokens, stream);
-        return;
+        launch_combine<true>(args, terms, ops::inkling2::detail::rotated(call.codec), blocks * kBlockTokens, stream);
+        return terms.scale != 0.F;
     }
     const int first  = static_cast<int>(call.first), rows = static_cast<int>(call.rows);
     const int batch  = static_cast<int>(call.batch);
@@ -1081,7 +1095,7 @@ void target_attention(const TargetAttentionCall& call, void* scratch, std::size_
         const dim3 grid(static_cast<unsigned>(a.splits), kKvHeads, static_cast<unsigned>(lane_blocks));
         CUDA_CHECK(pdl::launch_consumer({grid, dim3(kThreads), kSharedBytes, stream},
                                         kernel_for(a.splits > 1, call), a));
-        if (a.splits > 1) { launch_combine<false>(a, ops::inkling2::detail::rotated(call.codec), combined, stream); }
+        if (a.splits > 1) { launch_combine<false>(a, terms, ops::inkling2::detail::rotated(call.codec), combined, stream); }
     };
     const int cut = tail.groups != 0 ? tail.blocks : 0;
     if (batch * blocks > cut) { launch(args, batch * blocks - cut, batch * rows); }
@@ -1097,6 +1111,7 @@ void target_attention(const TargetAttentionCall& call, void* scratch, std::size_
         part.partials      = static_cast<float*>(scratch);
         launch(part, to - from, row(to) - row(from));
     }
+    return terms.scale != 0.F && splits > 1;
 }
 
 } // namespace infernix::models::muse_glimmer

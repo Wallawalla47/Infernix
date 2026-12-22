@@ -41,6 +41,10 @@ void nvfp4_gdn_input_small_t_launch(const Tensor& x, const Weight& weight, Tenso
 void nvfp4_gdn_input_a4_launch(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
                                Nvfp4A4Workspace workspace, cudaStream_t stream, const LoraAddend* lora = nullptr);
 
+// AllowA4Residual: x as two NVFP4 terms under the parent's divisor (nvfp4_a4_plan.h), the planes of `workspace`.
+void nvfp4_gdn_input_a4_residual_launch(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
+                                        Nvfp4A4Workspace workspace, cudaStream_t stream, const LoraAddend* lora = nullptr);
+
 void nvfp4_gdn_input_dispatch(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
                               LinearPolicy policy, WorkspaceArena* workspace, cudaStream_t stream,
                               const LoraAddend* lora = nullptr);

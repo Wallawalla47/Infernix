@@ -37,24 +37,9 @@ void launch_a16(const Tensor& x, const Weight& w, Tensor& y, cudaStream_t stream
     select_a16(x.ne[1])(x, w, y, stream);
 }
 
-// AllowA4Residual (nvfp4_column_terms.cuh): the DFlash2 drafter's blocks of several lanes.
-void launch_residual(const Tensor& x, const Weight& w, Tensor& y, WorkspaceArena& workspace, cudaStream_t stream) {
-    refuse_nvfp4_static_a4_as_a16(w);
-    constexpr int K  = Geometry::kInputRows;
-    const int tokens = x.ne[1];
-    auto scope       = workspace.scope();
-    const auto terms = allocate_nvfp4_column_terms(workspace, tokens, K, kNvfp4ColumnTerms);
-    if (tokens > 64) {
-        launch_nvfp4_column_terms_encode<K, kNvfp4ColumnTerms, kNvfp4ColumnTermsTiled>(x, terms, stream);
-        return launch_nvfp4_column_terms_tma(w, terms, y, stream);
-    }
-    launch_nvfp4_column_terms_encode<K, kNvfp4ColumnTerms>(x, terms, stream);
-    launch_nvfp4_column_terms_gemm<K, Nvfp4TermsTile<kNvfp4ColumnTerms, 64, 64, 256, 4, 2, 2, 1>>(w, terms, y, stream);
-}
-std::size_t residual_bytes(std::int32_t tokens) {
-    WorkspaceLayoutBuilder layout;
-    (void)allocate_nvfp4_column_terms(layout, tokens, Geometry::kInputRows, kNvfp4ColumnTerms);
-    return layout.peak_bytes(1);
+// AllowA4Residual (nvfp4_column_terms.h): the DFlash2 drafter's blocks of several lanes.
+void launch_terms(const Weight& w, const Nvfp4ColumnTerms& x, Tensor& y, cudaStream_t stream) {
+    launch_nvfp4_column_terms_tile<Geometry::kInputRows, 64, 64, 256, 4, 2, 2, 1>(w, x, y, stream);
 }
 
 Nvfp4A4Route select_a4(std::int32_t tokens) {
@@ -70,5 +55,5 @@ Nvfp4A4Route select_a4(std::int32_t tokens) {
 } // namespace
 
 const Nvfp4LinearShape kNvfp4N39936K6656{39936, 6656, launch_a16, launch_nvfp4_a4<select_a4>,
-                                         nvfp4_static_a4_every_width, nullptr, false, launch_residual, residual_bytes};
+                                         nvfp4_static_a4_every_width, nullptr, false, launch_terms, 64};
 } // namespace infernix::ops::detail

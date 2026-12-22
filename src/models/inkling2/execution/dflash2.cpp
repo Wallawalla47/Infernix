@@ -116,7 +116,8 @@ models::dflash2::Geometry geometry_of(const TextConfig& text, const DFlash2Confi
             .rope_theta    = d.rope_theta,
             .mask_token_id = dim(d.mask_token_id),
             .mask          = ops::SlidingWindowMask::Symmetric,
-            .nvfp4_gate_up = models::dflash2::Nvfp4GateUp::LinearThenSwiGlu};
+            .nvfp4_gate_up = models::dflash2::Nvfp4GateUp::LinearThenSwiGlu,
+            .terms_from    = {.gate_up = 8, .down = 33}};
 }
 
 // The workspace of a context call over `cells` = width x rows columns and of a draft of `lanes` rows, from the

@@ -17,10 +17,11 @@ void launch(const Nvfp4A4Operands& operands, const Nvfp4ColumnTerms& x, Tensor& 
 } // namespace
 
 void launch_nvfp4_column_terms_tma(const Weight& w, const Nvfp4ColumnTerms& x, Tensor& y, cudaStream_t stream) {
-    const Nvfp4A4Operands operands = nvfp4_column_terms_operands(w, x, y.ne[1], kNvfp4ColumnTerms, kNvfp4ColumnTermsTiled);
+    const Nvfp4A4Operands operands = nvfp4_column_terms_operands(w, x, y.ne[1], kNvfp4ColumnTermsTiled);
     switch (w.k) {
     case 4096: return launch<4096>(operands, x, y, stream);
     case 6656: return launch<6656>(operands, x, y, stream);
+    case 6912: return launch<6912>(operands, x, y, stream);
     case 19968: return launch<19968>(operands, x, y, stream);
     case 33280: return launch<33280>(operands, x, y, stream);
     default: throw std::invalid_argument("nvfp4 column terms: no tensor-map instance for this K");

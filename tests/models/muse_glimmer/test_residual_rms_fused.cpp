@@ -4,6 +4,7 @@
 #include "infernix/ops/rmsnorm.h"
 #include "models/muse_glimmer/execution/text_kernels.h"
 
+#include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
@@ -14,6 +15,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -251,6 +253,55 @@ struct Scenario {
         }
     }
 
+    // `next` as the activations of the projection behind it, beside the same values: the bytes of that projection's own encoder.
+    void encoded(DeviceContext& device) {
+        namespace od    = infernix::ops::detail;
+        using Form      = mr::NextPlanes::Form;
+        const int rows  = static_cast<int>(input.ne[1]);
+        const auto want = [&] {
+            reset();
+            fused(device.stream);
+            device.synchronize();
+            return std::pair{fused_residual.read(), fused_next.read()};
+        }();
+        Weight calibrated;
+        calibrated.k                   = h;
+        calibrated.input_scale_divisor = 5.25F;
+        const std::size_t bytes = std::max(od::nvfp4_column_terms_bytes(rows, h), od::nvfp4_a4_workspace_capacity_bytes(rows, h));
+        const DeviceBuffer fused_planes(bytes), own(bytes);
+        for (const Form form : {Form::Terms, Form::TiledTerms, Form::Codes}) {
+            CUDA_CHECK(cudaMemset(fused_planes.p, 0, bytes));
+            CUDA_CHECK(cudaMemset(own.p, 0, bytes));
+            CUDA_CHECK(cudaDeviceSynchronize()); // the kernels run on another stream
+            const auto planes = [&](const DeviceBuffer& in) {
+                WorkspaceArena arena(DeviceSpan{in.p, in.bytes});
+                mr::NextPlanes out;
+                out.form = form;
+                if (form == Form::Codes) {
+                    out.codes = od::allocate_nvfp4_a4_workspace(arena, rows, h), out.divisor = calibrated.input_scale_divisor;
+                } else {
+                    out.terms = od::allocate_nvfp4_column_terms(arena, rows, h);
+                }
+                return out;
+            };
+            reset();
+            (void)mr::try_fused(input, post, fast_r, gain, fast_y, 120, device.stream, {}, planes(fused_planes));
+            const auto other = planes(own);
+            if (form == Form::Codes) {
+                od::launch_nvfp4_a4_quantize(fast_y, calibrated, other.codes, od::Nvfp4ScaleLayout::RowMajor, device.stream, true);
+            } else {
+                od::encode_nvfp4_column_terms(fast_y, other.terms, form == Form::Terms ? od::Nvfp4ScaleLayout::RowMajor : od::kNvfp4ColumnTermsTiled, 0.F, device.stream);
+            }
+            device.synchronize();
+            require(fused_residual.read() == want.first && fused_next.read() == want.second, "the encoding instance changed the residual or the norm");
+            std::vector<std::uint8_t> a(bytes), b(bytes);
+            CUDA_CHECK(cudaMemcpy(a.data(), fused_planes.p, bytes, cudaMemcpyDeviceToHost));
+            CUDA_CHECK(cudaMemcpy(b.data(), own.p, bytes, cudaMemcpyDeviceToHost));
+            require(a == b, "the residual kernel's planes differ from the projection's own encoder's");
+            require(std::ranges::any_of(a, [](std::uint8_t v) { return v != 0; }), "the residual kernel wrote no planes");
+        }
+    }
+
     void bench(DeviceContext& device) {
         constexpr unsigned repeats = 96;
         CudaEventTimer clock(device);
@@ -282,10 +333,11 @@ int main() {
         if (cudaGetDeviceCount(&count) != cudaSuccess || count < 1) { return 77; }
         DeviceContext device;
         if (device.compute_capability() != 120) { return 77; }
-        for (int rows : {1, 2, 4, 5, 8, 9, 16, 31, 32}) {
+        for (int rows : {1, 2, 4, 5, 8, 9, 16, 31, 32, 100, 128}) {
             Scenario s(rows);
             s.parity(device);
             s.cut(device);
+            s.encoded(device);
             if (enabled("INFERNIX_BENCH_MUSE_RESIDUAL_RMS_FUSED")) { s.bench(device); }
         }
         std::cout << "PASS: Muse fused residual/next RMS bit-exact to three eager CUDA operators\n";

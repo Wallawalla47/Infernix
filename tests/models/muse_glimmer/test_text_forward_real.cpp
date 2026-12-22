@@ -2,8 +2,9 @@
 //   - its 16 best tokens' log probabilities against the BF16 checkpoint's (fixtures/muse_reference_top16.json). The
 //     distance holds the NVFP4 quantization, so the limit is set between the correct arithmetic's and the nearest defect
 //     seen: 0.31 over these cases, and 0.48 with the final norm's gain read as 1 + weight;
-//   - on either prompt route (16-bit activations, or prompt-a4-residual's 4-bit terms) a call's columns have the bits of one-column calls at every width, narrow and wide, so a
-//     prompt's logits do not depend on how the prefix cache cut it.
+//   - with 16-bit activations, with attention-a4-residual's 4-bit terms and with head-a4-residual-3's beside them (the default) a call's
+//     columns have the bits of one-column calls at every width, narrow and wide, so logits do not depend on how the prefix cache cut a
+//     prompt, nor on a round's width.
 
 #include "models/muse_glimmer/execution/dflash2_drafter.h"
 #include "runtime/engine/muse_glimmer_instance.h"
@@ -31,10 +32,16 @@ using namespace infernix::models::muse_glimmer;
 constexpr double kTopLimit       = 0.39;
 constexpr std::uint32_t kContext = 4096;
 
+struct Route {
+    const char* name;
+    bool terms = false, head_terms = false;
+};
+constexpr Route kRoutes[] = {{"16 bits"}, {"4-bit terms in the attention projections", true}, {"4-bit terms there and in the head", true, true}};
+
 // The logits of positions first - 1 on (the last token is a target only), computed in calls of `width` tokens.
 std::vector<float> logits_of(const MuseGlimmerInstance& instance, DeviceContext& device, const std::vector<TokenId>& ids,
-                             std::uint32_t width, std::uint32_t first, bool terms) {
-    ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = width, .score_rows = std::min(width, 64U), .prompt_terms = terms};
+                             std::uint32_t width, std::uint32_t first, const Route& route) {
+    ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = width, .score_rows = std::min(width, 64U), .terms = route.terms, .head_terms = route.head_terms};
     spec.pages = minimum_pages(spec);
     Program program(instance.trunk, plan_program(spec), device);
     ScoreOptions options;
@@ -135,18 +142,17 @@ int main(int argc, char** argv) {
         const auto load = construct_muse_glimmer(options, device);
 
         bool ok = true;
-        for (const bool terms : {false, true}) {
-            const char* const route = terms ? "4-bit terms, " : "16 bits, ";
-            double total            = 0;
+        for (const Route& route : kRoutes) {
+            double total = 0;
             for (const auto& c : fixture.at("cases")) {
                 auto ids = c.at("token_ids").get<std::vector<TokenId>>();
                 ids.push_back(0); // a target only: every real token is an input
-                const double d = top_distance(c, logits_of(*load.instance, device, ids, 16, 1, terms));
-                std::cout << route << c.at("name").get<std::string>() << ": best tokens' log probabilities " << d << " from the reference\n";
+                const double d = top_distance(c, logits_of(*load.instance, device, ids, 16, 1, route));
+                std::cout << route.name << ", " << c.at("name").get<std::string>() << ": best tokens' log probabilities " << d << " from the reference\n";
                 total += d;
             }
             const double mean = total / static_cast<double>(fixture.at("cases").size());
-            std::cout << route << "mean " << mean << " (limit " << kTopLimit << ")\n";
+            std::cout << route.name << ", mean " << mean << " (limit " << kTopLimit << ")\n";
             if (!(mean < kTopLimit)) {
                 std::cerr << "FAILED: the target's distribution is too far from the reference\n";
                 ok = false;
@@ -165,19 +171,19 @@ int main(int argc, char** argv) {
             std::vector<TokenId> ids;
             for (std::size_t i = 0; i < length + 1; ++i) { ids.push_back(seed[i % seed.size()]); }
             const auto first = static_cast<std::uint32_t>(length + 1 - kRows);
-            std::vector<float> exact;
-            for (const bool terms : {false, true}) {
-                const auto base  = logits_of(*load.instance, device, ids, 16, first, terms);
-                if (terms && base == exact) { throw std::runtime_error("prompt-a4-residual did not run"); }
-                exact = base;
+            std::vector<float> before;
+            for (const Route& route : kRoutes) {
+                const auto base = logits_of(*load.instance, device, ids, 16, first, route);
+                if (base == before) { throw std::runtime_error(std::string("the route did not run: ") + route.name); }
+                before = base;
                 const auto widths = length < 100 ? std::vector<std::uint32_t>{1, 2, 3, 5, 8, 9, 15, 17, 33, 64, 90}
                                                  : std::vector<std::uint32_t>{65, 640, 1024, 2048};
                 for (const std::uint32_t width : widths) {
-                    const auto got = logits_of(*load.instance, device, ids, width, first, terms);
+                    const auto got = logits_of(*load.instance, device, ids, width, first, route);
                     for (std::size_t p = 0; p < kRows; ++p) {
                         if (std::memcmp(&got[p * kTargetVocabSize], &base[p * kTargetVocabSize], kTargetVocabSize * sizeof(float)) != 0) {
                             std::cerr << "FAILED: " << length << " tokens, position " << first - 1 + p
-                                      << " has other logits in calls of " << width << " than of 16" << (terms ? " with 4-bit terms\n" : "\n");
+                                      << " has other logits in calls of " << width << " than of 16: " << route.name << '\n';
                             ok = false;
                             break;
                         }

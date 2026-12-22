@@ -8,6 +8,9 @@
 #include "infernix/ops/rmsnorm.h"
 #include "models/muse_glimmer/execution/residual_rms_fused.h"
 #include "models/muse_glimmer/execution/text_kernels.h"
+#include "ops/common/canonical_math.h"
+#include "ops/linear/nvfp4/nvfp4_column_terms.h"
+#include "ops/linear_swiglu/nvfp4/nvfp4_rounded_mlp_fused.h"
 
 #include <algorithm>
 #include <cmath>
@@ -29,6 +32,22 @@ constexpr int kTapFirst = 1, kTapStep = 12, kTaps = 5;
 constexpr int kBriefShare = std::max((2 * I + QKVG - 1) / QKVG, (I + Q - 1) / Q);
 
 using Policy = ops::LinearPolicy;
+using Terms  = ops::detail::Nvfp4ColumnTerms;
+using Layout = ops::detail::Nvfp4ScaleLayout;
+
+// The widest call whose attention output and MLP input the kernels that compute them encode: every decode and verification call.
+constexpr int kEncodedRows = ops::detail::kRoundedMlpEncodedTokens;
+
+// The scale of every column of the attention's output as terms: the largest power of two under which none can pass the most a
+// group holds, 6 * 448. An output is a mean of the rows' values, each at most `value`, times a gate of at most 1; the factor 2
+// is for the KV codecs' and the kernels' rounding. An adapter that adds at most `added` to a value leaves the scale as it is where
+// that still holds with a quarter for the rounding: a zero one changes no bit.
+float output_scale(float value, float added) {
+    constexpr float kMost = 6.F * 448.F;
+    const auto under      = [&](float bound) { return std::exp2(std::floor(std::log2(kMost / (2.F * bound)))); };
+    const float stock     = under(value);
+    return 1.25F * (value + added) * stock <= kMost ? stock : under(value + added);
+}
 
 Weight checked(Weight weight, QuantLayout layout, const char* what) {
     if (weight.layout != layout || !std::isfinite(weight.weight_multiplier) || weight.weight_multiplier <= 0.F) {
@@ -57,6 +76,14 @@ Tensor norm(const artifact::MaterializedArtifact& storage, const artifact::Param
     return weight_tensor(artifact::bind_view(ref, storage), {H});
 }
 
+std::vector<float> host_values(const Tensor& bf16) {
+    std::vector<std::uint16_t> bits(static_cast<std::size_t>(bf16.ne[0]));
+    CUDA_CHECK(cudaMemcpy(bits.data(), bf16.data, bits.size() * 2, cudaMemcpyDeviceToHost));
+    std::vector<float> values(bits.size());
+    std::ranges::transform(bits, values.begin(), ops::canon::bf16_to_f32);
+    return values;
+}
+
 // The static 4-bit activation scale: ops::linear encodes with fl32(1 / s) and scales its sums by fl32(s * multiplier).
 void calibrate(Weight& weight, float scale) {
     const float alpha = scale * weight.weight_multiplier;
@@ -77,12 +104,9 @@ std::size_t linear_bytes(int rows) {
     };
     return std::max({bytes(QType::NVFP4, 2 * I, H, Policy::AllowA4), bytes(QType::NVFP4, H, I, Policy::AllowA4),
                      bytes(QType::NVFP4, QKVG, H, Policy::AllowA4Residual), bytes(QType::NVFP4, H, Q, Policy::AllowA4Residual),
-                     bytes(QType::NVFP4_MUL, V, H, Policy::A16Only), ops::rounded_mlp_fused_nvfp4_workspace_bytes(rows)});
+                     bytes(QType::NVFP4_MUL, V, H, Policy::A16Only), ops::rounded_mlp_fused_nvfp4_workspace_bytes(rows),
+                     ops::rg16_head_terms_workspace_bytes(rows)});
 }
-
-// Whether a call of `rows` columns runs the MLP's two projections and the SwiGLU between them as separate launches: an
-// adapter's terms need the values between them.
-bool split_mlp(std::uint32_t rows, bool lora) { return lora || rows < static_cast<std::uint32_t>(ops::kRoundedMlpFusedMinTokens); }
 
 Scratch layout(std::uint32_t rows, std::size_t attention_bytes, bool lora) {
     if (rows == 0 || rows > static_cast<std::uint32_t>(residual_rms::kMaxRows)) {
@@ -101,8 +125,8 @@ Scratch layout(std::uint32_t rows, std::size_t attention_bytes, bool lora) {
     s.x               = columns(H);
     s.norm            = columns(H);
     s.branch          = columns(H);
-    const bool split  = split_mlp(rows, lora);
-    s.pack            = columns(split ? 2 * I : QKVG); // Q/K/V/gate (smaller) and gate/up are never both live
+    // An adapter's terms need the values between the MLP's two projections and the SwiGLU: they run as separate launches.
+    s.pack            = columns(lora ? 2 * I : QKVG); // Q/K/V/gate (smaller) and gate/up are never both live
     s.query           = columns(Q);
     if (rows > kRingSpareRows) { // a wide prompt call's local keys and values, stored after the attention
         s.key   = columns(KV);
@@ -110,7 +134,7 @@ Scratch layout(std::uint32_t rows, std::size_t attention_bytes, bool lora) {
     }
     s.context   = columns(Q);
     s.rope      = columns(kTargetHeadDim);
-    s.activated = split ? columns(I) : cursor;
+    s.activated = lora ? columns(I) : cursor;
     s.linear    = take(linear_bytes(static_cast<int>(rows)) + kAlignment);
     s.bytes     = cursor;
     return s;
@@ -144,6 +168,10 @@ TextTrunk::TextTrunk(const TextBindings& binding, const artifact::MaterializedAr
         layer.down                = matrix(storage, ref.mlp_down, QuantLayout::BlockScaleK16M128x4);
         calibrate(layer.gate_up, binding.mlp_calibration[i].gate_up);
         calibrate(layer.down, binding.mlp_calibration[i].down);
+        if (!route.lossless) {
+            const float value = kernels::projection_bound(layer.qkvg, Q + KV, KV, layer.input_norm, nullptr);
+            layer.output_scale = output_scale(value, lora != nullptr ? lora_value_bound(*lora, static_cast<std::uint32_t>(i), host_values(layer.input_norm)) : 0.F);
+        }
     }
     if (lora != nullptr && route.lossless) { lossless_lora_.emplace(*lora); }
     if (lora != nullptr && !route.lossless) { lora_.emplace(*lora); }
@@ -155,10 +183,8 @@ TextTrunk::TextTrunk(const TextBindings& binding, const artifact::MaterializedAr
 std::size_t TextTrunk::workspace_bytes(std::uint32_t rows, std::uint32_t split_rows, bool lora) {
     // A prompt's last call may be as narrow as a verification: it splits its attention too.
     const std::uint32_t narrow = std::max(split_rows, 16U);
-    const std::uint32_t apart  = std::min(rows, static_cast<std::uint32_t>(ops::kRoundedMlpFusedMinTokens) - 1);
     const std::size_t tail     = target_attention_scratch_bytes(kTargetTailRows);
-    return std::max({layout(rows, tail, lora).bytes, layout(apart, tail, lora).bytes,
-                     layout(narrow, target_attention_scratch_bytes(narrow), lora).bytes});
+    return std::max({layout(rows, tail, lora).bytes, layout(narrow, target_attention_scratch_bytes(narrow), lora).bytes});
 }
 
 void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, DeviceSpan backing, DeviceSpan workspace,
@@ -198,7 +224,7 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
     const CallWords& w = call.words;
     const float eps    = static_cast<float>(config_.rms_norm_eps);
     WorkspaceArena scratch(DeviceSpan{p + s.linear, s.bytes - s.linear});
-    const Policy dense = call.terms ? Policy::AllowA4Residual : Policy::A16ColumnInvariant; // as fast as A16Only at every width
+    const Policy dense = Policy::A16ColumnInvariant; // as fast as A16Only at every width
     const bool apply_lora = lora_ && (!dynamic_lora_ || call.selection != TrunkCall::Selection::Stock);
     ops::LoraLaneMask lanes{};
     if (dynamic_lora_ && call.selection == TrunkCall::Selection::ByLane) {
@@ -221,11 +247,27 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
         }
         return cut;
     };
-    // x <- x + post-norm(branch); normed <- the next block's norm of it.
-    const auto residual = [&](const Tensor& post, const Tensor& next, const ops::DirectionCut& cut) {
-        if (residual_rms::try_fused(branch, post, x, next, normed, 120, stream, cut).route != residual_rms::Route::Fused) {
+    // x <- x + post-norm(branch); normed <- the next block's norm of it, and `planes` its encoding.
+    const auto residual = [&](const Tensor& post, const Tensor& next, const ops::DirectionCut& cut, const residual_rms::NextPlanes& planes) {
+        if (residual_rms::try_fused(branch, post, x, next, normed, 120, stream, cut, planes).route != residual_rms::Route::Fused) {
             throw std::logic_error("Muse Glimmer: the residual norm refused its registered shape");
         }
+    };
+    // The attention projections' inputs as terms (AllowA4Residual), written by the kernels that compute them: the residual norm's and, of
+    // a call of up to kEncodedRows columns, the attention's. The output's columns share a scale of their layer's. The planes lie at the
+    // beginning of `scratch`, where nothing else is before the projection has read them.
+    const auto terms_layout = [&](const Weight& w, int columns) {
+        return columns > ops::detail::nvfp4_column_terms_row_major(w) ? ops::detail::kNvfp4ColumnTermsTiled : Layout::RowMajor;
+    };
+    const auto terms_of = [&](int width) {
+        auto scope = scratch.scope();
+        return ops::detail::allocate_nvfp4_column_terms(scratch, rows, width);
+    };
+    const auto project = [&](const Tensor& from, const Weight& w, Tensor& to, float scale) { // the encoding a launch of its own
+        auto scope           = scratch.scope();
+        const Terms planes   = ops::detail::allocate_nvfp4_column_terms(scratch, from.ne[1], w.k);
+        ops::detail::encode_nvfp4_column_terms(from, planes, terms_layout(w, from.ne[1]), scale, stream);
+        ops::detail::linear_nvfp4_column_terms(planes, w, to, stream);
     };
 
     if (call.begin == 0) {
@@ -237,13 +279,20 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
         if (call.embedded != nullptr) { (*call.embedded)(x); }
         kernels::prepare_rope_at(rope, w.positions(), static_cast<float>(config_.layers[0].rope_theta), stream);
         ops::rmsnorm(x, layers_[0].input_norm, eps, true, normed, stream);
+        if (call.terms) {
+            ops::detail::encode_nvfp4_column_terms(normed, terms_of(H), terms_layout(layers_[0].qkvg, rows), 0.F, stream);
+        }
     }
     for (std::uint32_t i = call.begin; i < call.end; ++i) {
         const Layer& layer   = layers_[i];
         const bool global    = target_global_layer(i);
         const bool trial     = wide && !global;
         const TargetPlanes h = state.planes(backing, i);
-        ops::linear(normed, layer.qkvg, part, dense, scratch, stream);
+        if (call.terms) {
+            ops::detail::linear_nvfp4_column_terms(terms_of(H), layer.qkvg, part, stream);
+        } else {
+            ops::linear(normed, layer.qkvg, part, dense, scratch, stream);
+        }
         adapt(i, LoraSite::AttentionInput, normed, part);
         // The call's keys and values go straight to their history rows, but a wide call's local ones would overwrite
         // history its first rows still read: those wait beside it.
@@ -304,29 +353,57 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
         attention.int8_scores    = codec == ops::inkling2::KvCodec::Int8G64 && call.int8_scores;
         attention.pv8            = codec == ops::inkling2::KvCodec::Int8G64 && call.pv8;
         if (call.nodes) { attention.nodes = w.positions(), attention.lasts = w.lasts(), attention.ancestors = w.ancestors(); }
-        target_attention(attention, p + s.attention, s.attention_bytes, stream);
+        if (call.terms && rows <= kEncodedRows) {
+            attention.terms       = terms_of(Q);
+            attention.terms_tiled = terms_layout(layer.output, static_cast<int>(live)) != Layout::RowMajor;
+            attention.terms_scale = layer.output_scale;
+        }
+        const bool output_encoded = target_attention(attention, p + s.attention, s.attention_bytes, stream);
         if (trial) { // only the ring's last positions can be read again
             const int kept = std::min(rows, static_cast<int>(kTargetRingSlots)), from = rows - kept;
             kernels::store_rows(key.slice(1, from, kept), value.slice(1, from, kept), w.ring_rows() + from, h.key, h.value,
                                 stream);
         }
-        ops::linear(context, layer.output, branch, dense, scratch, stream);
-        adapt(i, LoraSite::AttentionOutput, context, branch);
-        residual(layer.post_attention_norm, layer.mlp_norm, cut_of(i, Lane::Attn));
-        if (!split_mlp(live, apply_lora)) {
-            ops::rounded_mlp_fused_nvfp4(normed, layer.gate_up, layer.down, branch, scratch, stream);
+        if (output_encoded) {
+            ops::detail::linear_nvfp4_column_terms(attention.terms, layer.output, branch, stream);
+        } else if (call.terms) {
+            project(context, layer.output, branch, layer.output_scale);
         } else {
-            ops::linear(normed, layer.gate_up, gate_up, Policy::AllowA4, scratch, stream);
-            adapt(i, LoraSite::MlpInput, normed, gate_up);
-            kernels::swiglu(gate_up, activated, stream);
-            ops::linear(activated, layer.down, branch, Policy::AllowA4, scratch, stream);
-            adapt(i, LoraSite::MlpOutput, activated, branch);
+            ops::linear(context, layer.output, branch, dense, scratch, stream);
+        }
+        adapt(i, LoraSite::AttentionOutput, context, branch);
+        {
+            const bool coded = !apply_lora && rows <= kEncodedRows;
+            auto scope       = scratch.scope(); // ends before the next input's planes are placed
+            residual_rms::NextPlanes codes;
+            if (coded) {
+                codes.form    = residual_rms::NextPlanes::Form::Codes;
+                codes.codes   = ops::detail::allocate_nvfp4_a4_workspace(scratch, rows, H);
+                codes.divisor = layer.gate_up.input_scale_divisor;
+            }
+            residual(layer.post_attention_norm, layer.mlp_norm, cut_of(i, Lane::Attn), codes);
+            if (coded) {
+                ops::detail::rounded_mlp_fused_nvfp4_encoded(codes.codes, layer.gate_up, layer.down, branch, scratch, stream);
+            } else if (!apply_lora) {
+                ops::rounded_mlp_fused_nvfp4(normed, layer.gate_up, layer.down, branch, scratch, stream);
+            } else {
+                ops::linear(normed, layer.gate_up, gate_up, Policy::AllowA4, scratch, stream);
+                adapt(i, LoraSite::MlpInput, normed, gate_up);
+                kernels::swiglu(gate_up, activated, stream);
+                ops::linear(activated, layer.down, branch, Policy::AllowA4, scratch, stream);
+                adapt(i, LoraSite::MlpOutput, activated, branch);
+            }
         }
         const ops::DirectionCut cut = cut_of(i, Lane::Mlp);
         if (i + 1 < kTargetLayers) {
-            residual(layer.post_mlp_norm, layers_[i + 1].input_norm, cut);
+            residual_rms::NextPlanes next;
+            if (call.terms) {
+                next.form  = terms_layout(layers_[i + 1].qkvg, rows) == Layout::RowMajor ? residual_rms::NextPlanes::Form::Terms : residual_rms::NextPlanes::Form::TiledTerms;
+                next.terms = terms_of(H);
+            }
+            residual(layer.post_mlp_norm, layers_[i + 1].input_norm, cut, next);
         } else if (cut.active()) {
-            residual(layer.post_mlp_norm, final_norm_, cut); // only x is read
+            residual(layer.post_mlp_norm, final_norm_, cut, {}); // only x is read
         } else {
             ops::rmsnorm(branch, layer.post_mlp_norm, static_cast<float>(config_.post_norm_eps), true, normed, stream);
             kernels::add(x, normed, stream);
@@ -366,26 +443,29 @@ void TextTrunk::enqueue(const TrunkCall& call, const TargetStateLayout& state, D
             from = branch.slice(1, 0, columns);
             kernels::take_rows(x, call.logit_rows, from, stream);
         }
-        if (call.winners != nullptr && call.logit_rows == nullptr && columns == rows && columns >= ops::kHeadWinnerMinColumns) {
+        if (call.winners != nullptr && call.logit_rows == nullptr && columns == rows && writes_winners(row_count, call.head_terms)) {
             ops::rmsnorm(from, final_norm_, static_cast<float>(config_.rms_norm_eps), false, last, stream);
-            ops::rg16_head(last, head_, {static_cast<float>(config_.output_multiplier), static_cast<float>(config_.final_logit_softcap), route_.bf16_logits},
-                           w.head(), logits, call.winners, scratch, stream);
+            (call.head_terms ? ops::rg16_head_terms : ops::rg16_head)(last, head_, cap(), w.head(), logits, call.winners, scratch, stream);
             return;
         }
-        head(from, last, logits, scratch, stream);
+        head(from, last, logits, call.head_terms, scratch, stream);
     }
 }
 
-void TextTrunk::head(const Tensor& columns, Tensor& normed, Tensor& logits, WorkspaceArena& scratch, cudaStream_t stream) const {
+ops::HeadCap TextTrunk::cap() const {
+    return {static_cast<float>(config_.output_multiplier), static_cast<float>(config_.final_logit_softcap), route_.bf16_logits};
+}
+
+void TextTrunk::head(const Tensor& columns, Tensor& normed, Tensor& logits, bool terms, WorkspaceArena& scratch, cudaStream_t stream) const {
     if (route_.lossless) { return head_lossless(columns, normed, logits, scratch, stream); }
     // The final norm's gain is its stored weight; the blocks' norms use 1 + weight.
     ops::rmsnorm(columns, final_norm_, static_cast<float>(config_.rms_norm_eps), false, normed, stream);
+    if (terms) { return ops::rg16_head_terms(normed, head_, cap(), nullptr, logits, nullptr, scratch, stream); }
     ops::linear(normed, head_, logits, Policy::A16Only, scratch, stream);
-    kernels::softcap_fp32(logits, static_cast<float>(config_.output_multiplier),
-                          static_cast<float>(config_.final_logit_softcap), route_.bf16_logits, stream);
+    kernels::softcap_fp32(logits, cap().multiplier, cap().cap, cap().bf16, stream);
 }
 
-void TextTrunk::head(const Tensor& columns, Tensor& logits, DeviceSpan workspace, cudaStream_t stream) const {
+void TextTrunk::head(const Tensor& columns, Tensor& logits, bool terms, DeviceSpan workspace, cudaStream_t stream) const {
     const std::size_t normed_bytes = (columns.bytes() + kAlignment - 1) / kAlignment * kAlignment;
     if (!workspace.data || workspace.bytes < normed_bytes || reinterpret_cast<std::uintptr_t>(workspace.data) % kAlignment != 0 ||
         columns.ne[0] != H || logits.ne[1] != columns.ne[1]) {
@@ -394,7 +474,7 @@ void TextTrunk::head(const Tensor& columns, Tensor& logits, DeviceSpan workspace
     auto* const base = static_cast<std::byte*>(workspace.data);
     Tensor normed(base, DType::BF16, {H, columns.ne[1]});
     WorkspaceArena scratch(DeviceSpan{base + normed_bytes, workspace.bytes - normed_bytes}); // throws where it falls short
-    head(columns, normed, logits, scratch, stream);
+    head(columns, normed, logits, terms, scratch, stream);
 }
 
 } // namespace infernix::models::muse_glimmer

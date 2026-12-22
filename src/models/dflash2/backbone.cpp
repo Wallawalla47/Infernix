@@ -21,6 +21,7 @@ namespace {
 constexpr std::size_t kSlack = 256; // an arena allocation's alignment
 constexpr auto kQ8           = QType::Q8_G32_FP16;
 constexpr auto kA16          = ops::LinearPolicy::A16Only;
+constexpr auto kTerms        = ops::LinearPolicy::AllowA4Residual;
 
 // The norm and dynamic-conv prepare in an arena of its own carved from `work` and released on return, so the branch's
 // later buffers reuse it (block_terms counts the larger of it and the next scratch); a call that needs no scratch (H
@@ -91,17 +92,22 @@ Tensor block(const Operands& operands, const Geometry& geometry, Tensor& residua
             Tensor v = work.alloc(DType::BF16, {D, Hk, W, B});
             {
                 Tensor qf = q.view({D * Hq, columns}), kf = k.view({D * Hk, columns}), vf = v.view({D * Hk, columns});
-                ops::attn_input_proj(prepared.view({H, columns}), layer.query_key_value, qf, kf, vf, s);
+                if (geometry.attention_terms(layer.query_key_value.qtype, columns)) {
+                    ops::attn_input_proj_terms(prepared.view({H, columns}), layer.query_key_value, qf, kf, vf, work, s);
+                } else {
+                    ops::attn_input_proj(prepared.view({H, columns}), layer.query_key_value, qf, kf, vf, s);
+                }
             }
             ops::rmsnorm_rope(layer.rotate ? positions : origin, layer.query_norm, layer.key_norm, operands.rope, q, k, s,
                               geometry.rms_norm_eps);
             Tensor attention = work.alloc(DType::BF16, {D, Hq, W, B});
             ops::sliding_window_attention(q, k, v, positions, valid, slots, {D, Hq, Hk}, ring[l].capacity, geometry.mask,
                                           scale, ring[l], envelope, work, attention, s);
+            const ops::LinearPolicy policy = geometry.attention_terms(layer.output.qtype, columns) ? kTerms : kA16;
             WorkspaceArena scratch(work.alloc_bytes(
-                ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, D * Hq, W, W, B, B, layer.output.qtype)));
+                ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, D * Hq, W, W, B, B, layer.output.qtype, policy)));
             ops::linear_dynamic_grouped_conv_add(attention.view({D * Hq, W, B}), layer.output, layer.attention_base,
-                                                 delta, residual, scratch, s);
+                                                 delta, residual, scratch, s, policy);
         }
         {
             // MLP: prepare, SwiGLU(gate, up), then down, conv finish and residual add.
@@ -113,20 +119,21 @@ Tensor block(const Operands& operands, const Geometry& geometry, Tensor& residua
             Tensor product = work.alloc(DType::BF16, {I, W, B});
             {
                 Tensor flat = product.view({I, columns});
-                if (layer.gate_up.qtype == QType::NVFP4 && geometry.nvfp4_gate_up == Nvfp4GateUp::LinearThenSwiGlu) {
+                if (geometry.gate_up_terms(layer.gate_up.qtype, columns)) {
+                    ops::linear_swiglu_terms(prepared.view({H, columns}), layer.gate_up, flat, work, s);
+                } else if (layer.gate_up.qtype == QType::NVFP4 && geometry.nvfp4_gate_up == Nvfp4GateUp::LinearThenSwiGlu) {
                     // The NVFP4 linear's A16 route over the stacked parent, then SwiGLU of its gate rows [0, I) and
                     // up rows [I, 2I).
                     auto inner     = work.scope();
                     Tensor gate_up = work.alloc(DType::BF16, {2 * I, columns});
-                    ops::linear(prepared.view({H, columns}), layer.gate_up, gate_up, geometry.mlp_policy(columns, layer.gate_up_policy),
-                                work, s);
+                    ops::linear(prepared.view({H, columns}), layer.gate_up, gate_up, layer.gate_up_policy, work, s);
                     ops::silu_mul(gate_up.slice(0, 0, I), gate_up.slice(0, I, I), flat, s);
                 } else {
                     // The fused SwiGLU of the Q8 or NVFP4 parent (gate rows [0, I), up rows [I, 2I)).
                     ops::linear_swiglu(prepared.view({H, columns}), layer.gate_up, flat, layer.gate_up_policy, work, s);
                 }
             }
-            const ops::LinearPolicy down = geometry.mlp_policy(columns);
+            const ops::LinearPolicy down = geometry.down_terms(layer.down.qtype, columns) ? kTerms : kA16;
             WorkspaceArena scratch(work.alloc_bytes(
                 ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, I, W, W, B, B, layer.down.qtype, down)));
             ops::linear_dynamic_grouped_conv_add(product, layer.down, layer.mlp_base, delta, residual, scratch, s, down);
@@ -157,17 +164,29 @@ BlockTerms block_terms(const Geometry& geometry, std::int32_t w, std::int32_t b,
     t.prepare       = ops::rmsnorm_dynamic_grouped_conv_prepare_workspace_capacity_bytes(H, w, w, b, b);
     t.window        = ops::sliding_window_attention_workspace_capacity_bytes(
         {geometry.head_dim, geometry.heads, geometry.kv_heads}, geometry.window, {0, max_context}, w, w, b);
-    t.add_attention = ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, q, w, w, b, b, geometry.outputs);
+    // A call of `cells` columns, or a narrower one with 16-bit activations.
+    const auto add_bytes = [&](std::int32_t input, QType stored, bool terms) {
+        const auto bytes = [&](ops::LinearPolicy policy) {
+            return ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, input, w, w, b, b, stored, policy);
+        };
+        return terms ? std::max(bytes(kTerms), bytes(kA16)) : bytes(kA16);
+    };
+    const auto gate_up_bytes = [&](QType stored, auto&& a16) {
+        if (!geometry.gate_up_terms(stored, cells)) { return a16(cells); }
+        return std::max(ops::linear_swiglu_terms_workspace_bytes(H, cells), a16(std::min(cells, geometry.terms_from.gate_up)));
+    };
+    t.add_attention = add_bytes(q, geometry.outputs, geometry.attention_terms(geometry.outputs, cells));
+    if (geometry.attention_terms(geometry.projections, cells)) { t.window = std::max(t.window, ops::attn_input_proj_terms_workspace_bytes(H, cells)); }
     if (bound != nullptr) {
         if (geometry.nvfp4_gate_up != Nvfp4GateUp::FusedSwiGlu) {
             throw std::invalid_argument("DFlash2: bound operands size the fused SwiGLU only");
         }
         for (const LayerOperands& layer : bound->layers) {
-            t.swiglu  = std::max(t.swiglu, ops::linear_swiglu_workspace_capacity_bytes(
-                                                layer.gate_up.qtype, layer.gate_up.n, layer.gate_up.k,
-                                                layer.gate_up_policy, 1, cells));
-            t.add_mlp = std::max(t.add_mlp, ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(
-                                                 H, I, w, w, b, b, layer.down.qtype));
+            t.swiglu  = std::max(t.swiglu, gate_up_bytes(layer.gate_up.qtype, [&](std::int32_t columns) {
+                                     return ops::linear_swiglu_workspace_capacity_bytes(layer.gate_up.qtype, layer.gate_up.n, layer.gate_up.k, layer.gate_up_policy, 1,
+                                                                                        columns);
+                                 }));
+            t.add_mlp = std::max(t.add_mlp, add_bytes(I, layer.down.qtype, geometry.down_terms(layer.down.qtype, cells)));
         }
         return t;
     }
@@ -179,17 +198,18 @@ BlockTerms block_terms(const Geometry& geometry, std::int32_t w, std::int32_t b,
         if (geometry.nvfp4_gate_up == Nvfp4GateUp::LinearThenSwiGlu) {
             // The [2I] product, then the linear's scratch; its Ops register every shape this form is used at, so an
             // unregistered one fails the plan.
-            const ops::LinearPolicy policy = geometry.mlp_policy(cells);
-            return {(2 * static_cast<std::size_t>(I) * static_cast<std::size_t>(cells) * 2 + kSlack) +
-                        ops::linear_workspace_capacity_bytes(QType::NVFP4, 2 * I, H, policy, 1, cells),
-                    ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, I, w, w, b, b, QType::NVFP4, policy)};
+            return {gate_up_bytes(QType::NVFP4, [&](std::int32_t columns) {
+                        return (2 * static_cast<std::size_t>(I) * static_cast<std::size_t>(columns) * 2 + kSlack) +
+                               ops::linear_workspace_capacity_bytes(QType::NVFP4, 2 * I, H, kA16, 1, columns);
+                    }),
+                    add_bytes(I, QType::NVFP4, geometry.down_terms(QType::NVFP4, cells))};
         }
         // The fused SwiGLU registers NVFP4 only at the shapes of the drafters that have an NVFP4 MLP (Qwen4-35B-A3B's,
         // where the finish has its NVFP4 route); elsewhere (Flash-Next's drafter, Q8 only) nothing is planned for it.
         // Asked, not caught: any other refusal is a planning error and propagates (candidates RX-101).
         if (!ops::linear_dynamic_grouped_conv_add_supported(H, I, QType::NVFP4)) { return {}; }
-        return {ops::linear_swiglu_workspace_capacity_bytes(QType::NVFP4, 2 * I, H, kA16, 1, cells),
-                ops::linear_dynamic_grouped_conv_add_workspace_capacity_bytes(H, I, w, w, b, b, QType::NVFP4)};
+        return {gate_up_bytes(QType::NVFP4, [&](std::int32_t columns) { return ops::linear_swiglu_workspace_capacity_bytes(QType::NVFP4, 2 * I, H, kA16, 1, columns); }),
+                add_bytes(I, QType::NVFP4, geometry.down_terms(QType::NVFP4, cells))};
     }();
     if (geometry.outputs == QType::NVFP4) { // no Q8 form of the drafter
         t.add_mlp = nvfp4.add;

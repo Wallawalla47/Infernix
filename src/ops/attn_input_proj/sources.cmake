@@ -32,5 +32,6 @@ target_sources(infernix_ops PRIVATE
 
 target_sources(infernix_ops PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4/nvfp4_attn_input_a4_tma.cu"
+  "${CMAKE_CURRENT_LIST_DIR}/nvfp4/nvfp4_dflash2_attn_input_terms.cu"
   "${CMAKE_CURRENT_LIST_DIR}/nvfp4/nvfp4_attn_input_a8_ring.cu"
 )

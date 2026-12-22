@@ -550,8 +550,9 @@ void make_invariant(LinearParameters& p) {
 
 // Keeps the projection's low-precision permission only where its format's class is permitted; a
 // projection permitted its class's one-term activations may take its residual profile instead
-// (the NVFP4 one, `a4_residual_here`, is registered for the MLP only).
-void limit_precision(LinearParameters& p, DecodePrecision precision, bool a4_residual_here) {
+// (the NVFP4 one is registered for the MLP, the GDN input and the mixers' output projections; an NVFP4
+// attention input projection has none and runs 16 bits).
+void limit_precision(LinearParameters& p, DecodePrecision precision) {
     // `--a8-activations`: the projection's 8-bit route at every width, decode and verification included.
     if (ops::a8_only(p.policy)) { return; }
     const bool fp8   = is_fp8_row(p.weight.qtype);
@@ -562,7 +563,7 @@ void limit_precision(LinearParameters& p, DecodePrecision precision, bool a4_res
     if (fp8 && p.weight.qtype == QType::FP8_E4M3FN_ROW_BF16 && precision.a8_residual &&
         ops::allows_a8(p.policy)) {
         p.policy = ops::LinearPolicy::AllowA8Residual;
-    } else if (nvfp4 && a4_residual_here && precision.a4_residual && ops::allows_a4(p.policy)) {
+    } else if (nvfp4 && precision.a4_residual && ops::allows_a4(p.policy)) {
         p.policy = ops::LinearPolicy::AllowA4Residual;
     } else {
         p.policy = ops::LinearPolicy::A16Only;
@@ -571,7 +572,7 @@ void limit_precision(LinearParameters& p, DecodePrecision precision, bool a4_res
 
 void limit_precision(ops::ProjectionWeights& projection, DecodePrecision precision) {
     if (auto* single = std::get_if<ops::SingleProjectionWeight>(&projection)) {
-        limit_precision(*single, precision, false);
+        limit_precision(*single, precision);
     }
 }
 
@@ -738,28 +739,33 @@ models::dflash2::Geometry dflash2_geometry(const TextConfig& target, const Draft
             .rope_theta    = draft.rope_theta,
             .mask_token_id = dimension(draft.mask_token_id),
             .mask          = ops::SlidingWindowMask::Symmetric,
-            .nvfp4_gate_up = models::dflash2::Nvfp4GateUp::FusedSwiGlu};
+            .nvfp4_gate_up = models::dflash2::Nvfp4GateUp::FusedSwiGlu,
+            .terms_from    = {.gate_up = 8}}; // its down has no such route
 }
 
 TextParameters precision_decode_text(const TextParameters& text, DecodePrecision precision) {
     TextParameters out = text;
     // The vocabulary head keeps 16-bit activations unless its class's one-term profile is on.
-    limit_precision(out.output_head, {precision.a8, precision.a4, false, false}, false);
+    limit_precision(out.output_head, {precision.a8, precision.a4, false, false});
+    // An NVFP4 head's residual profile has three terms, 16 bits' precision, so its 16-bit Use admits it; a head without one runs A16.
+    if (precision.a4_residual && out.output_head.weight.qtype == QType::NVFP4 && out.output_head.policy == ops::LinearPolicy::A16Only) {
+        out.output_head.policy = ops::LinearPolicy::AllowA4Residual;
+    }
     const DecodePrecision input = a8_subset_projection(precision);
     for (std::vector<BlockParameters>* blocks : {&out.layers, &out.loop_blocks}) {
     for (BlockParameters& block : *blocks) {
         // A sparse MoE runs A16 at every policy.
         if (auto* dense = std::get_if<DenseParameters>(&block.ffn)) {
-            limit_precision(dense->gate_up, input, true);
-            limit_precision(dense->down, precision, true);
+            limit_precision(dense->gate_up, input);
+            limit_precision(dense->down, precision);
         }
         if (auto* attention = std::get_if<AttentionParameters>(&block.mixer)) {
             limit_precision(attention->projection, input);
-            limit_precision(attention->output, precision, false);
+            limit_precision(attention->output, precision);
         } else {
             auto& gdn = std::get<GdnParameters>(block.mixer);
             limit_precision(gdn.projection, input);
-            limit_precision(gdn.output, precision, false);
+            limit_precision(gdn.output, precision);
         }
     }
     }

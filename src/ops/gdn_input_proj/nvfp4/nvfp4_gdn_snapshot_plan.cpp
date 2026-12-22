@@ -48,7 +48,7 @@ Nvfp4GdnConvPlan nvfp4_gdn_conv_resolve_plan(LinearPolicy policy, std::int32_t t
     if (batch_size > 1 || column_invariant(policy)) { return {Nvfp4GdnConvScheduleId::Materialized}; }
     // A8Only: the projection's 8-bit tiles at every width, then the convolution (no fused 8-bit form).
     if (a8_only(policy)) { return {Nvfp4GdnConvScheduleId::Materialized}; }
-    // The residual profiles are registered for the NVFP4 MLP and FP8 projections only.
+    // The residual profile's projection takes its two terms from nine columns on (nvfp4_gdn_input_plan.cpp), materialized.
     if (policy == LinearPolicy::A16Only || policy == LinearPolicy::AllowA8 ||
         allows_residual(policy)) {
         if (tokens == 1) { return {Nvfp4GdnConvScheduleId::DecodeFusedA16}; }

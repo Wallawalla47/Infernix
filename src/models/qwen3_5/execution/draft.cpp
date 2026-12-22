@@ -296,6 +296,12 @@ bool dspine_fused_add(const Weight& w) {
     return ops::linear_add_supported(w.qtype, w.layout, static_cast<std::int32_t>(w.n), static_cast<std::int32_t>(w.k));
 }
 
+bool dspine_gate_up_terms(const Weight& w, std::int32_t columns) {
+    constexpr std::int32_t kFrom = 8; // narrower blocks run 16 bits at the matrix's memory speed
+    return w.qtype == QType::NVFP4 && w.input_scale == 0.F && columns >= kFrom &&
+           ops::linear_swiglu_terms_supported(static_cast<std::int32_t>(w.n), static_cast<std::int32_t>(w.k));
+}
+
 namespace {
 
 void dspine_project_add(const Tensor& input, const LinearParameters& p, Tensor& residual, WorkspaceArena& work,
@@ -594,7 +600,11 @@ void propose_dspine_rows(DFlashBatchContext& state, qwen3_5::DFlashDecodeState& 
             Tensor x            = work.alloc(DType::BF16, {h, columns});
             Tensor intermediate = work.alloc(DType::BF16, {dimension(config.intermediate_size), columns});
             ops::rmsnorm(residual_flat, layer.post_attention_norm, eps, false, x, stream);
-            project_swiglu(x, layer.mlp.gate_up, intermediate, work, stream);
+            if (dspine_gate_up_terms(layer.mlp.gate_up.weight, columns)) {
+                ops::linear_swiglu_terms(x, layer.mlp.gate_up.weight, intermediate, work, stream);
+            } else {
+                project_swiglu(x, layer.mlp.gate_up, intermediate, work, stream);
+            }
             dspine_project_add(intermediate, layer.mlp.down, residual_flat, work, stream);
         }
         {

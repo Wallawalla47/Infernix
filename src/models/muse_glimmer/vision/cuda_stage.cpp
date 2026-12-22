@@ -17,6 +17,7 @@ namespace infernix::models::muse_glimmer::vision {
 namespace {
 constexpr std::uint32_t H = kCudaVisionHidden, F = 8960, adapter = 4096, llm = 6656;
 constexpr std::uint32_t kMlpRows = 4096; // an MLP runs in slices, so its wide activations stay this small
+constexpr std::uint32_t kTermsRows = 512; // cuda_tower_layer()
 
 std::int32_t dim(std::uint32_t value) {
     if (!value || value > std::numeric_limits<std::int32_t>::max()) {
@@ -166,12 +167,15 @@ void cuda_tower_layer(const CudaTowerLayer& l, std::uint16_t* residual, const Cu
     launch_mx(l.attention_out, attended, out, rows, mx, codec, stream);
     ops::residual_add(out_t, x, stream);
 
-    // The Q/K/V rows are done with: their place is the MLP's.
+    // The Q/K/V rows are done with: their place is the MLP's, and the attention's that of the first matrix's inputs as 4-bit terms
+    // (three, 16 bits' precision; a call of fewer rows has no room for their planes and little to gain).
+    const bool terms = rows >= kTermsRows;
     norm_cuda(l.norm2, x, normed_t, stream);
     for (std::uint32_t at = 0; at < rows; at += kMlpRows) {
         const auto n = std::min(kMlpRows, rows - at);
         auto mid     = matrix(qkv_or_ff, F, n);
-        ops::linear(matrix(normed + std::size_t(at) * H, H, n), l.fc1.matrix, mid, stream);
+        WorkspaceArena planes(DeviceSpan{attended, h * sizeof(std::uint16_t)});
+        ops::linear(matrix(normed + std::size_t(at) * H, H, n), l.fc1.matrix, mid, terms ? ops::LinearPolicy::AllowA4Residual : ops::LinearPolicy::A16Only, planes, stream);
         cuda_vision_bias_gelu(qkv_or_ff, l.fc1.bias, n, F, stream);
         launch_mx(l.fc2, qkv_or_ff, out + std::size_t(at) * H, n, mx, codec, stream);
     }

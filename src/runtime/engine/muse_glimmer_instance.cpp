@@ -40,10 +40,10 @@ void refuse(bool condition, const char* what) {
     if (condition) { throw std::invalid_argument(std::string("Muse Glimmer 1.5: ") + what); }
 }
 
-// The fast paths, all of prompt calls: the two over an INT8 history need one.
-constexpr std::array kPaths{FastPath::PromptA4Residual, FastPath::PromptInt8Scores, FastPath::PromptPv8};
+// The fast paths: the attention projections' and the head's, of every call, and two of prompt calls over an INT8 history, which need one.
+constexpr std::array kPaths{FastPath::AttentionA4Residual, FastPath::HeadA4Residual3, FastPath::PromptInt8Scores, FastPath::PromptPv8};
 bool applies(FastPath path, const EngineOptions& o) {
-    return !o.lossless && (path == FastPath::PromptA4Residual || o.kv_cache == KvCacheStorage::Int8Group64);
+    return !o.lossless && (path == FastPath::AttentionA4Residual || path == FastPath::HeadA4Residual3 || o.kv_cache == KvCacheStorage::Int8Group64);
 }
 bool listed(const std::vector<FastPath>& paths, FastPath path) { return std::ranges::find(paths, path) != paths.end(); }
 
@@ -135,7 +135,7 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled) {
     for (const auto* paths : {&o.fast_path_candidates, &o.fast_path_exclusions}) {
         for (const FastPath path : *paths) {
             refuse(std::ranges::find(kPaths, path) == kPaths.end(),
-                   "its fast paths are prompt-a4-residual and, with --kv-dtype int8, prompt-int8-scores and prompt-pv8");
+                   "its fast paths are attention-a4-residual, head-a4-residual-3 and, with --kv-dtype int8, prompt-int8-scores and prompt-pv8");
             refuse(!applies(path, o), "--fast-path and --no-fast-path take prompt-int8-scores and prompt-pv8 with --kv-dtype int8 only");
         }
     }
@@ -317,7 +317,8 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
                          .copies     = options.speculative.ngram_draft_tokens,
                          .copy_match = options.speculative.ngram_min_match,
                          .score_rows = scoring ? kScoreRows : 0,
-                         .prompt_terms = runs(FastPath::PromptA4Residual, options),
+                         .terms = runs(FastPath::AttentionA4Residual, options),
+                         .head_terms = runs(FastPath::HeadA4Residual3, options),
                          .int8_scores  = runs(FastPath::PromptInt8Scores, options),
                          .pv8          = runs(FastPath::PromptPv8, options),
                          .lossless     = options.lossless,
@@ -463,7 +464,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
     if (options.dynamic_ablation && !scoring) { program.start_gate(*ablate->sidecar.gate); } // a score is the stock model's
 
     LoadSummary& load = out.load;
-    load.prefill_signature = spec.lossless ? "muse-lossless-1" : spec.prompt_terms ? "muse-a4-terms-2" : "muse-a16-invariant";
+    load.prefill_signature = spec.lossless ? "muse-lossless-1" : spec.terms ? "muse-a4-terms-3" : "muse-a16-invariant";
     if (spec.int8_scores) { load.prefill_signature += "+int8-scores"; }
     if (spec.pv8) { load.prefill_signature += "+pv8"; }
     if (options.reference) { load.prefill_signature += "+reference"; }
@@ -521,9 +522,9 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
     load.weight_formats    = {"bf16", "fp32", "nvfp4_mul"};
     load.prefill_chunk     = spec.chunk;
     load.draft_head_screen = drafted && options.head_screens;
-    // With a fast path a cached turn's generated tokens hold the decode route's bits and a prompt's its own: what a
-    // later request reuses decides which of the two a token has.
-    load.request_invariant   = !(spec.prompt_terms || spec.int8_scores || spec.pv8);
+    // With a prompt's own attention arithmetic a cached turn's generated tokens hold the decode route's bits and a prompt's its own:
+    // what a later request reuses decides which of the two a token has.
+    load.request_invariant   = !(spec.int8_scores || spec.pv8);
     load.fast_paths_disabled = !options.fast_paths;
     load.fast_paths_applicable = names(options, applies);
     load.fast_paths            = names(options, runs);

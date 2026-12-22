@@ -8,6 +8,7 @@
 #include "ops/attn_input_proj/q8/q8_attn_input_plan.h"
 #include "ops/linear/fp8/fp8_geometry.h"
 #include "ops/linear/fp8/fp8_format.h"
+#include "ops/linear/nvfp4/nvfp4_column_terms.h"
 #include "ops/linear/nvfp4/nvfp4_layout.h"
 #include "ops/linear/nvfp4/nvfp4_format.h"
 #include "ops/linear/q8/q8_dual_int8_ops.h"
@@ -368,21 +369,36 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_gate_value_weight,
                            nullptr, stream);
 }
 
+namespace {
+// Muse Glimmer 1.5's DFlash2 drafter: 32 query and 8 K/V heads over H 6656.
+void require_nvfp4_drafter(const Tensor& x, const Weight& weight, const Tensor& q, const Tensor& k, const Tensor& v) {
+    detail::validate_nvfp4_weight(weight, "nvfp4 attn_input_proj");
+    if (weight.n != 6144 || weight.k != 6656) { throw std::invalid_argument("nvfp4 attn_input_proj: unsupported Q/K/V parent"); }
+    require_matrix(x, 6656, x.ne[1], "x");
+    require_matrix(q, 4096, x.ne[1], "q");
+    require_matrix(k, 1024, x.ne[1], "k");
+    require_matrix(v, 1024, x.ne[1], "v");
+}
+} // namespace
+
+std::size_t attn_input_proj_terms_workspace_bytes(std::int32_t input_rows, std::int32_t max_tokens) {
+    return detail::nvfp4_column_terms_bytes(max_tokens, input_rows);
+}
+
+void attn_input_proj_terms(const Tensor& x, const Weight& query_key_value_weight, Tensor& q, Tensor& k, Tensor& v, WorkspaceArena& workspace,
+                           cudaStream_t stream) {
+    if (x.ne[1] <= 0) { throw std::invalid_argument("attn_input_proj: T must be positive"); }
+    require_nvfp4_drafter(x, query_key_value_weight, q, k, v);
+    detail::nvfp4_dflash2_attn_input_terms_launch(x, query_key_value_weight, q, k, v, workspace, stream);
+}
+
 void attn_input_proj(const Tensor& x, const Weight& query_key_value_weight, Tensor& q, Tensor& k,
                      Tensor& v, cudaStream_t stream) {
     const std::int32_t hidden      = x.ne[0];
     const std::int32_t cols        = x.ne[1];
     if (cols <= 0) { throw std::invalid_argument("attn_input_proj: T must be positive"); }
     if (query_key_value_weight.qtype == QType::NVFP4) {
-        // Muse Glimmer 1.5's DFlash2 drafter: 32 query and 8 K/V heads over H 6656.
-        detail::validate_nvfp4_weight(query_key_value_weight, "nvfp4 attn_input_proj");
-        if (query_key_value_weight.n != 6144 || query_key_value_weight.k != 6656) {
-            throw std::invalid_argument("nvfp4 attn_input_proj: unsupported Q/K/V parent");
-        }
-        require_matrix(x, 6656, cols, "x");
-        require_matrix(q, 4096, cols, "q");
-        require_matrix(k, 1024, cols, "k");
-        require_matrix(v, 1024, cols, "v");
+        require_nvfp4_drafter(x, query_key_value_weight, q, k, v);
         detail::nvfp4_dflash2_attn_input_launch(x, query_key_value_weight, q, k, v, stream);
         return;
     }

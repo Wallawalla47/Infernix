@@ -35,6 +35,7 @@ struct HeadCase {
     std::int32_t k;
     std::uint32_t seed;
     bool column_invariant; // the format registers an A16ColumnInvariant route for the head
+    bool terms = false;    // and one under AllowA4Residual: three terms, 16 bits' precision, so the same criterion
 };
 
 // BF16 [t][k] activations, standard normal before rounding.
@@ -88,10 +89,18 @@ int run_case(const HeadCase& head) {
             calls.emplace_back(t, ops::LinearPolicy::A16ColumnInvariant);
         }
     }
+    if (head.terms) {
+        for (const std::int32_t t : {16, 17, 24, 32, 33, 48, 64, 65, 96, 128, 129, 256}) { calls.emplace_back(t, ops::LinearPolicy::AllowA4Residual); }
+        if (ops::linear_workspace_capacity_bytes(weight.qtype, head.n, head.k, ops::LinearPolicy::AllowA4Residual, 1, 17) == 0 ||
+            ops::linear_workspace_capacity_bytes(weight.qtype, head.n, head.k, ops::LinearPolicy::AllowA4Residual, 1, 16) != 0) {
+            std::cerr << "FAIL: " << head.label << ": the terms begin at 17 columns\n";
+            ++failures;
+        }
+    }
     double worst = 0.0;
     for (const auto& [t, policy] : calls) {
         const std::string label = std::string(head.label) + " T=" + std::to_string(t) +
-                                  (policy == ops::LinearPolicy::A16ColumnInvariant ? " invariant" : "");
+                                  (policy == ops::LinearPolicy::A16ColumnInvariant ? " invariant" : policy == ops::LinearPolicy::AllowA4Residual ? " terms" : "");
         const std::size_t capacity =
             ops::linear_workspace_capacity_bytes(weight.qtype, head.n, head.k, policy, t, t);
         DeviceArena workspace(std::max<std::size_t>(capacity, 256));
@@ -166,7 +175,7 @@ INFERNIX_OP_TEST(linear_fp32_head) {
                                      HeadCase{"FP8 [248320,5120]", make_fp8_weight, 248320, 5120, 619U, true},
                                      HeadCase{"FP8 row-F32 [248320,3072]", make_fp8_f32_weight, 248320, 3072, 623U, true},
                                      // NVIDIA's NVFP4-QAD 27B head: nvfp4_mul, its multiplier as stored.
-                                     HeadCase{"NVFP4 [248320,5120]", make_nvfp4_mul_weight, 248320, 5120, 627U, true},
+                                     HeadCase{"NVFP4 [248320,5120]", make_nvfp4_mul_weight, 248320, 5120, 627U, true, true},
                                      HeadCase{"BF16 [24832,5120]", make_bf16_weight, 24832, 5120, 631U, false}}) {
             failures += run_case(head);
         }

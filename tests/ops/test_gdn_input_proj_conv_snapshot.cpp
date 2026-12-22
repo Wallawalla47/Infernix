@@ -1006,13 +1006,15 @@ int run_nvfp4() {
         const std::size_t workspace_bytes =
             ops::gdn_input_proj_conv_snapshot_workspace_capacity_bytes(QType::NVFP4, kRows, kHidden,
                                                                        policy, batch, width, width);
-        const bool a4 = policy == ops::LinearPolicy::AllowA4;
+        const bool a4       = policy == ops::LinearPolicy::AllowA4;
+        const bool residual = policy == ops::LinearPolicy::AllowA4Residual;
         return run_batched_case(
-            std::string("NVFP4 ") + (a4 ? "A4" : "A16") + " B=" + std::to_string(batch) +
+            std::string("NVFP4 ") + (residual ? "A4 residual" : a4 ? "A4" : "A16") + " B=" + std::to_string(batch) +
                 " W=" + std::to_string(width) + " masked",
             kHidden, kValueRows, kZRows, width, batch, std::move(valid_columns), conv_weight,
             workspace_bytes,
-            a4 ? kGdnInputProjConvSnapshotA4Tolerance : kGdnInputProjConvSnapshotA16Tolerance,
+            // The two terms are qualified in infernix_gdn_input_proj_test, on activations of their range; here their composition.
+            residual || a4 ? kGdnInputProjConvSnapshotA4Tolerance : kGdnInputProjConvSnapshotA16Tolerance,
             [&](std::int32_t row, std::int32_t flat_column, const std::vector<float>& activation) {
                 return quantized_weight::dot_fp64(
                     parent.host, row,
@@ -1032,6 +1034,8 @@ int run_nvfp4() {
             });
     };
     failures += run_batched(6, 3, {6, 3, 1}, ops::LinearPolicy::AllowA4, 829U);
+    failures += run_batched(8, 2, {8, 5}, ops::LinearPolicy::AllowA4Residual, 837U);
+    failures += run_batched(16, 4, {16, 9, 16, 1}, ops::LinearPolicy::AllowA4Residual, 839U);
     // Batched ngram copy rounds above 16 columns.
     failures += run_batched(32, 2, {32, 19}, ops::LinearPolicy::AllowA4, 831U);
     failures += run_batched(64, 4, {64, 40, 17, 1}, ops::LinearPolicy::AllowA4, 833U);

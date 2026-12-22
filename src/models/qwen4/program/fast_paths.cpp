@@ -1005,7 +1005,8 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // fp8_expert_a8.cuh's tiles are built for, Qwen4-35B-A3B FP8's 2,048 / 512. Flash-Next's official FP8 import
     // (2,560 / 512) has no such tiles.
     case FastPath::ExpertFp8Pair: return configuration.fp8_experts && configuration.hidden == kQwen4MoeHidden;
-    case FastPath::PromptA4Residual: return false; // Muse Glimmer 1.5's
+    case FastPath::AttentionA4Residual:
+    case FastPath::HeadA4Residual3: return false; // Muse Glimmer 1.5's
     case FastPath::Q8DualInt8Input: return false; // Qwen3.6-35B-A3B only (the Qwen3.5 family's input projections)
     case FastPath::Bf16PromptMma:
     case FastPath::Mxfp4Bf16Prompt: return false; // Mistral 5 only

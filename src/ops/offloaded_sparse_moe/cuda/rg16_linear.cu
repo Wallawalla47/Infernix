@@ -33,8 +33,7 @@
 #include "core/layout.h"
 #include "core/pdl.cuh"
 #include "ops/common/canonical_math.h"
-#include "ops/common/softcap.cuh"
-#include "ops/kernel/sampling_device.cuh"
+#include "ops/offloaded_sparse_moe/cuda/rg16_head.cuh"
 #include "ops/offloaded_sparse_moe/cuda/wide_expert_a16.cuh"
 
 #include <cuda_bf16.h>
@@ -470,12 +469,7 @@ template <class D>
 constexpr bool kTiled = std::is_same_v<D, MuseHead>;
 constexpr int kTileMinColumns = kHeadWinnerMinColumns;
 
-// What rg16_head adds to a tile's epilogue.
-struct HeadArgs {
-    HeadCap cap;
-    const HeadColumn* columns;  // [n]
-    unsigned long long* best;   // [CTAs][n]
-};
+using HeadArgs = detail::Rg16HeadArgs; // what rg16_head adds to a tile's epilogue
 
 // F32: FP32 outputs. Capped: rg16_head's, FP32 after the softcap.
 template <class D, class Shape, bool F32, bool Capped>
@@ -606,11 +600,7 @@ __global__ void __launch_bounds__(Shape::kThreads, 1)
                             y = make_float2(softcapped(y.x, head.cap.multiplier, head.cap.cap, head.cap.bf16),
                                             softcapped(y.y, head.cap.multiplier, head.cap.cap, head.cap.bf16));
                             const int token = static_cast<int>(row) + 8 * r;
-                            const auto key  = [&](float value, int id) {
-                                const bool out_of_play = id == asked.excluded[0] || id == asked.excluded[1] || id == asked.excluded[2] || id == asked.excluded[3];
-                                return out_of_play ? 0ULL : sampling_greedy_key(sampling_sort_key(value, id));
-                            };
-                            best = max(best, max(key(y.x, token), key(y.y, token + 1)));
+                            best = max(best, max(detail::rg16_head_key(asked, y.x, token), detail::rg16_head_key(asked, y.y, token + 1)));
                             if (asked.stored == 0) { continue; }
                         }
                         *reinterpret_cast<float2*>(static_cast<float*>(out) + at + 8 * r) = y;
@@ -639,17 +629,6 @@ __global__ void __launch_bounds__(Shape::kThreads, 1)
             head.best[static_cast<std::size_t>(blockIdx.x) * n + column] = best;
         }
     }
-}
-
-// Each column's winner over the CTAs' (HeadWinner), a CTA a column.
-constexpr int kWinnerThreads = 256;
-__global__ void __launch_bounds__(kWinnerThreads) winner_kernel(const unsigned long long* best, int ctas, int n, HeadWinner* winners) {
-    __shared__ unsigned long long warps[kWinnerThreads / 32];
-    const int column = static_cast<int>(blockIdx.x);
-    unsigned long long key = 0ULL;
-    for (int cta = static_cast<int>(threadIdx.x); cta < ctas; cta += kWinnerThreads) { key = max(key, best[static_cast<std::size_t>(cta) * n + column]); }
-    key = sampling_block_max_key(key, warps);
-    if (threadIdx.x == 0) { winners[column] = {key == 0ULL ? 0.F : sampling_key_float(key), key == 0ULL ? -1 : sampling_key_index(key)}; }
 }
 
 struct TilePlan {
@@ -687,7 +666,7 @@ void launch_tile(const TilePlan& plan, const std::uint16_t* x, const Weight& wei
                                                                                  weight.weight_multiplier, n, out, head);
     check_launch("tile");
     if constexpr (Capped) {
-        winner_kernel<<<n, kWinnerThreads, 0, stream>>>(plan.best, ctas, n, winners);
+        detail::rg16_winner_kernel<><<<n, detail::kRg16WinnerThreads, 0, stream>>>(plan.best, ctas, n, winners);
         check_launch("winner");
     }
 }

@@ -157,4 +157,14 @@ void attn_input_proj(const Tensor& x, const Weight& query_key_gate_value_weight,
 void attn_input_proj(const Tensor& x, const Weight& query_key_value_weight, Tensor& q, Tensor& k,
                      Tensor& v, cudaStream_t stream);
 
+/**
+ * The three-output projection of an NVFP4 parent (Muse Glimmer 1.5's DFlash2 drafter, [6144,6656]) with 4-bit activations: each
+ * column as the two NVFP4 terms of LinearPolicy::AllowA4Residual under a scale of its own (ops/linear/nvfp4/nvfp4_column_terms.h),
+ * at every T with the same bits. Less precise than attn_input_proj()'s 16 bits, which only a drafter's drafts may show; faster from
+ * about 17 columns on.
+ */
+[[nodiscard]] std::size_t attn_input_proj_terms_workspace_bytes(std::int32_t input_rows, std::int32_t max_tokens);
+void attn_input_proj_terms(const Tensor& x, const Weight& query_key_value_weight, Tensor& q, Tensor& k, Tensor& v, WorkspaceArena& workspace,
+                           cudaStream_t stream);
+
 } // namespace infernix::ops

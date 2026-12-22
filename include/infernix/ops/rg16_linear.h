@@ -71,4 +71,20 @@ inline constexpr std::int32_t kHeadWinnerMinColumns = 3;
 void rg16_head(const Tensor& x, const Weight& weight, const HeadCap& cap, const HeadColumn* columns, Tensor& logits, HeadWinner* winners,
                WorkspaceArena& workspace, cudaStream_t stream);
 
+/**
+ * The same logits and winners with 4-bit activations, on the 4-bit tensor cores: each column as kHeadTerms NVFP4 terms under the
+ * power of two that puts its largest magnitude in [2^10, 2^11), a term holding what the ones before it left (as
+ * LinearPolicy::AllowA4Residual's two, ops/linear/nvfp4/nvfp4_column_terms.h),
+ *
+ *   logits[n, t] = cap tanh(multiplier y / cap),  y = m sum_k W[n, k] (x1 + x2 + x3)[k, t] in FP32.
+ *
+ * Three terms leave about a thousandth of a column's values, less than the BF16 they are given in. x: [6656, T] at every T, a
+ * column's bits the same at each; one with an Inf or NaN gives NaN logits and no winner. `columns` and `winners` as rg16_head's, or
+ * both null: every logit is stored. The time is that of the matrix's bytes up to 64 columns.
+ */
+inline constexpr std::int32_t kHeadTerms = 3;
+[[nodiscard]] std::size_t rg16_head_terms_workspace_bytes(std::int32_t columns);
+void rg16_head_terms(const Tensor& x, const Weight& weight, const HeadCap& cap, const HeadColumn* columns, Tensor& logits, HeadWinner* winners,
+                     WorkspaceArena& workspace, cudaStream_t stream);
+
 } // namespace infernix::ops

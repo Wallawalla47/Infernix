@@ -165,7 +165,7 @@ int run_shape(std::int32_t n, std::int32_t k, std::uint32_t seed) {
         Invocation{1024, ops::LinearPolicy::AllowA4},
         Invocation{1025, ops::LinearPolicy::AllowA4},
         Invocation{1088, ops::LinearPolicy::AllowA4},
-        // The A4 residual profile: A16 below 5 columns, then each residual tile and a ragged
+        // The A4 residual profile: A16 below 5 columns (9 at K = 6144), then each residual tile and a ragged
         // last tile; 128 also replays under a CUDA Graph.
         Invocation{4, ops::LinearPolicy::AllowA4Residual},
         Invocation{5, ops::LinearPolicy::AllowA4Residual},
@@ -249,6 +249,7 @@ int run_shape(std::int32_t n, std::int32_t k, std::uint32_t seed) {
 
         const bool a4           = invocation.policy == ops::LinearPolicy::AllowA4;
         const bool a4_residual  = invocation.policy == ops::LinearPolicy::AllowA4Residual;
+        const int residual_from = k == 6144 ? 9 : 5; // below, A16 and its criterion
         const std::string label = "NVFP4 linear_add [" + std::to_string(n) + "," +
                                   std::to_string(k) + "] " +
                                   (a4 ? "A4" : (a4_residual ? "A4 residual" : "A16")) +
@@ -262,7 +263,7 @@ int run_shape(std::int32_t n, std::int32_t k, std::uint32_t seed) {
 
         std::vector<std::uint16_t> actual_bits(output_words);
         output.copy_to_host(actual_bits.data(), output.bytes());
-        const bool statistical = a4 || (a4_residual && invocation.tokens >= 5);
+        const bool statistical = a4 || (a4_residual && invocation.tokens >= residual_from);
         const std::vector<std::int32_t>& check_rows = statistical ? a4_rows : rows;
         const std::vector<float>& check_weight      = statistical ? a4_weight : materialized_weight;
         std::vector<std::int32_t> tokens;
@@ -295,7 +296,7 @@ int run_shape(std::int32_t n, std::int32_t k, std::uint32_t seed) {
         }
         failures += verify_reduction(label, actual, expected,
                                      a4 ? kA4Tolerance
-                                        : (a4_residual && invocation.tokens >= 5 ? kA4ResidualTolerance
+                                        : (a4_residual && invocation.tokens >= residual_from ? kA4ResidualTolerance
                                                                                  : kA16Tolerance));
         // Repeat and compare with a copy streaming beside the calls (op-development.md: pipelined routes): the A4
         // MMA tiles (16, 257) and the TMA tile from 513 columns (513, 1088). The add is in place, so each run starts

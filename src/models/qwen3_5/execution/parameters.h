@@ -342,9 +342,9 @@ struct DecodePrecision {
 // `text` with each FP8 projection's policy LinearPolicy::A16Only unless `a8` (or `a8_subset` and
 // the projection is an input projection or an MLP gate/up), and each NVFP4 projection's unless `a4`;
 // with `a8_residual` an FP8 projection permitted 8-bit activations and not given one term takes
-// LinearPolicy::AllowA8Residual, and with `a4_residual` (and not `a4`) an NVFP4 MLP projection
-// permitted 4-bit activations takes LinearPolicy::AllowA4Residual (others and the GDN control keep
-// their own).
+// LinearPolicy::AllowA8Residual, and with `a4_residual` (and not `a4`) an NVFP4 projection of
+// a layer permitted 4-bit activations takes LinearPolicy::AllowA4Residual (the GDN control keeps
+// its own), and an NVFP4 head its three-term form of it.
 [[nodiscard]] TextParameters precision_decode_text(const TextParameters& text,
                                                    DecodePrecision precision);
 

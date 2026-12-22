@@ -34,7 +34,9 @@ Nvfp4LinearAddRoute resolve_route(std::int32_t output_rows, std::int32_t input_r
         // From 5 tokens: in warm single-request DFlash2 verification rounds of 5-8 columns (RTX
         // 5090, 2026-10-28) the two-term routes of the MLP saved 0.7-1.2 ms per round against A16,
         // and greedy agreement with the lossless reference stayed at A16's (98.7 % against 98.4 %).
-        return tokens >= 5 ? Nvfp4LinearAddRoute::A4Residual : Nvfp4LinearAddRoute::A16;
+        // The mixers' output projection (K = 6144) from 9: 14.0 against 20.0 us at 16 columns, 13.8 against 15.1 at 8 and level at 5
+        // (2026-12-22), so narrower calls keep 16 bits.
+        return tokens >= (input_rows == 6144 ? 9 : 5) ? Nvfp4LinearAddRoute::A4Residual : Nvfp4LinearAddRoute::A16;
     }
     if (!allows_a4(policy)) { throw std::invalid_argument("nvfp4 linear_add: unsupported policy"); }
     // With the three-stage A4 tile, K=6144 is ahead of A16 from 8 tokens too: 21.1 us against

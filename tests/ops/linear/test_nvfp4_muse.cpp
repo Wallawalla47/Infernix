@@ -22,6 +22,8 @@
 #include "core/arena.h"
 #include "core/device.h"
 #include "infernix/ops/linear_swiglu.h"
+#include "ops/linear/nvfp4/nvfp4_column_terms.h"
+#include "ops/linear_swiglu/nvfp4/nvfp4_rounded_mlp_fused.h"
 
 #include <cuda_runtime.h>
 
@@ -257,6 +259,37 @@ int run_terms(std::int32_t n, std::int32_t k, std::uint32_t seed, WeightGenerato
             }
         }
     }
+    // Under a scale fixed beforehand: a column's own, given as that, has its own's bits, and a coarser one still meets the
+    // criterion's reach, as the scale only bounds how far below it a group keeps its precision.
+    for (const int c : {0, 6}) { // of magnitude 2^3 or a little more
+        const Tensor x(static_cast<std::uint16_t*>(input.p) + static_cast<std::size_t>(c) * k, DType::BF16, {k, 1});
+        std::vector<std::uint16_t> column(bits.begin() + static_cast<std::ptrdiff_t>(c) * k, bits.begin() + static_cast<std::ptrdiff_t>(c + 1) * k);
+        float top = 0;
+        for (const std::uint16_t v : column) { top = std::max(top, std::abs(bf16_to_f32(v))); }
+        const float own = std::ldexp(1.F, 10 - std::ilogb(top));
+        for (const float scale : {own, own / 64.F}) {
+            Tensor y(output.p, DType::BF16, {n, 1});
+            arena.reset();
+            const auto planes = ops::detail::allocate_nvfp4_column_terms(arena, 1, k);
+            const bool tiled  = ops::detail::nvfp4_column_terms_row_major(p.weight) < 1;
+            ops::detail::encode_nvfp4_column_terms(x, planes, tiled ? ops::detail::kNvfp4ColumnTermsTiled : ops::detail::Nvfp4ScaleLayout::RowMajor, scale, nullptr);
+            ops::detail::linear_nvfp4_column_terms(planes, p.weight, y, nullptr);
+            cuda_check(cudaDeviceSynchronize(), "fixed scale");
+            std::vector<std::uint16_t> got(static_cast<std::size_t>(n));
+            cuda_check(cudaMemcpy(got.data(), output.p, got.size() * 2, cudaMemcpyDeviceToHost), "read");
+            double difference = 0, size = 0;
+            for (int r = 0; r < n; ++r) {
+                const double a = bf16_to_f32(got[static_cast<std::size_t>(r)]), b = bf16_to_f32(widest[static_cast<std::size_t>(c) * n + static_cast<std::size_t>(r)]);
+                difference += (a - b) * (a - b), size += b * b;
+            }
+            const double distance = std::sqrt(difference / size);
+            std::cout << label << " column " << c << " under scale " << scale << ": relative L2 " << distance << " from its own scale's\n";
+            if (scale == own ? distance != 0.0 : !(distance < 1.0 / 256.0)) {
+                std::cerr << "FAIL: " << label << ": a scale fixed beforehand\n";
+                ++failures;
+            }
+        }
+    }
     return failures + check_widths(label, p.weight, input, output, arena, policy, widths, widest);
 }
 
@@ -284,12 +317,19 @@ int run_fused_mlp(std::uint32_t seed) {
     product.copy_from_host(activated.data(), product.bytes);
     const auto want = run(down.weight, product, output, arena, ops::LinearPolicy::AllowA4, 0, kWidest);
     int failures    = 0;
-    for (const int t : {256, 300, 1024, 1152, 1153, kWidest}) {
+    std::vector<std::pair<int, std::vector<std::uint16_t>>> narrow;
+    for (const int t : {1, 2, 15, 16, 17, 32, 33, 64, 65, 100, 128, 129, 192, 193, 255, 256, 300, 1024, 1152, 1153, kWidest}) {
         const Tensor x(input.p, DType::BF16, {kH, t});
         Tensor y(output.p, DType::BF16, {kH, t});
         cuda_check(cudaMemset(output.p, 0xff, output.bytes), "poison");
         arena.reset();
-        ops::rounded_mlp_fused_nvfp4(x, gate_up.weight, down.weight, y, arena, nullptr);
+        if (t % 2 == 0 && t <= ops::detail::kRoundedMlpEncodedTokens) { // an input encoded beforehand
+            const auto codes = ops::detail::allocate_nvfp4_a4_workspace(arena, t, kH);
+            ops::detail::launch_nvfp4_a4_quantize(x, gate_up.weight, codes, ops::detail::Nvfp4ScaleLayout::RowMajor, nullptr, true);
+            ops::detail::rounded_mlp_fused_nvfp4_encoded(codes, gate_up.weight, down.weight, y, arena, nullptr);
+        } else {
+            ops::rounded_mlp_fused_nvfp4(x, gate_up.weight, down.weight, y, arena, nullptr);
+        }
         cuda_check(cudaDeviceSynchronize(), "fused MLP");
         std::vector<std::uint16_t> got(std::size_t{kH} * t);
         cuda_check(cudaMemcpy(got.data(), output.p, got.size() * 2, cudaMemcpyDeviceToHost), "read");
@@ -298,6 +338,16 @@ int run_fused_mlp(std::uint32_t seed) {
         for (std::size_t i = 0; i < got.size(); ++i) {
             const double a = bf16_to_f32(got[i]), b = bf16_to_f32(want[i]);
             difference += (a - b) * (a - b), size += b * b, differing += got[i] != want[i];
+        }
+        if (t < 256) { // every width has the bits of the widest one, whose tile the product's comparison above covers
+            narrow.emplace_back(t, got);
+        } else if (t == 256) {
+            for (const auto& [width, bits] : narrow) {
+                if (!std::equal(bits.begin(), bits.end(), got.begin())) {
+                    std::cerr << "FAIL: the fused MLP's bits at T=" << width << " depend on the call's width\n";
+                    ++failures;
+                }
+            }
         }
         const double distance = std::sqrt(difference / size);
         std::cout << "muse fused MLP T=" << t << ": " << differing << " of " << got.size() << " outputs differ, relative L2 " << distance << '\n';
@@ -320,6 +370,9 @@ int run_drafter(std::int32_t n, std::int32_t k, std::uint32_t seed, int widest) 
     std::vector<Invocation> calls;
     for (int t : {1, 2, 3, 8, 9, 15, 16, 17, 32, 33, 48, 64, 65, 112, 128, 129, 300, 1025}) {
         if (t <= widest) { calls.push_back({t, CallForm::Policy, ops::LinearPolicy::A16Only}); }
+    }
+    if (n == 8960) { // three 4-bit terms from 129 columns: 16 bits' precision, so their criterion
+        for (int t : {128, 129, 255, 256, 257, 1000, 1024, 1025}) { calls.push_back({t, CallForm::Policy, ops::LinearPolicy::AllowA4Residual}); }
     }
     int failures = 0;
     for (const auto pattern : {ActivationPattern::Dense, ActivationPattern::KTail}) {

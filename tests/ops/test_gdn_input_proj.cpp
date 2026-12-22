@@ -33,6 +33,7 @@ constexpr ReductionCriterion kFp8GdnInputProjA8Tolerance{0.04, 1.0 / 256.0, 0.06
 // Two E4M3 terms put the A8 residual profile near A16; one term (A8's error) fails it.
 constexpr ReductionCriterion kFp8GdnInputProjA8ResidualTolerance{1.0e-2, 1.0 / 256.0, 2.0e-2};
 constexpr ReductionCriterion kGdnInputProjA4Tolerance{0.16, 4.0e-3, 0.16};
+constexpr ReductionCriterion kGdnInputProjA4ResidualTolerance{2.5e-2, 4.0e-3, 5.0e-2}; // linear_add's
 constexpr std::int32_t kA8SampleRows = 31;
 
 int verify_output_range(std::string_view label, const GuardedBf16Tensor& output,
@@ -752,7 +753,11 @@ int run_nvfp4_case(DevicePackedWeight& parent, std::int32_t tokens, ops::LinearP
     constexpr std::int32_t kQkvRows     = 10240;
     constexpr std::int32_t kZRows       = 6144;
     constexpr std::int32_t kRows        = kQkvRows + kZRows;
-    const std::vector<float> activation = make_bf16_activation(kHidden, tokens, 601U + tokens);
+    std::vector<float> activation = make_bf16_activation(kHidden, tokens, 601U + tokens);
+    if (policy == ops::LinearPolicy::AllowA4Residual) {
+        // Of a calibrated layer's size: at 0.01 the second term's scales would lie below E4M3's smallest.
+        for (float& v : activation) { v *= 128.0F; }
+    }
     const std::vector<std::uint16_t> activation_bits = bf16_bits(activation);
     DeviceBuffer device_activation                   = to_device(activation_bits);
     GuardedBf16Tensor qkv(kQkvRows, tokens);
@@ -766,11 +771,16 @@ int run_nvfp4_case(DevicePackedWeight& parent, std::int32_t tokens, ops::LinearP
     ops::gdn_input_proj(x, parent.view(), qkv_output, z_output, policy, workspace, nullptr);
     cuda_synchronize();
 
-    const bool a4                       = policy == ops::LinearPolicy::AllowA4;
-    const ReductionCriterion& criterion = a4 ? kGdnInputProjA4Tolerance : kGdnInputProjA16Tolerance;
+    const bool residual                 = policy == ops::LinearPolicy::AllowA4Residual && tokens >= 9;
+    const bool a4                       = policy == ops::LinearPolicy::AllowA4 || residual;
+    const ReductionCriterion& criterion = residual ? kGdnInputProjA4ResidualTolerance : a4 ? kGdnInputProjA4Tolerance : kGdnInputProjA16Tolerance;
     const std::string suffix =
-        std::string(" NVFP4 ") + (a4 ? "A4" : "A16") + " T=" + std::to_string(tokens);
+        std::string(" NVFP4 ") + (residual ? "A4 residual" : a4 ? "A4" : "A16") + " T=" + std::to_string(tokens);
     int failures = qkv.verify_guards("gdn qkv" + suffix);
+    if (residual && capacity <= ops::gdn_input_proj_workspace_capacity_bytes(QType::NVFP4, kRows, kHidden, ops::LinearPolicy::AllowA4, tokens, tokens)) {
+        std::cerr << "gdn workspace" << suffix << ": no room for a second term\n";
+        ++failures;
+    }
     failures += z.verify_guards("gdn z" + suffix);
     failures += qkv.verify_fully_written("gdn qkv" + suffix);
     failures += z.verify_fully_written("gdn z" + suffix);
@@ -823,6 +833,10 @@ int run_nvfp4() {
     // tile holds a single real token: the emptiest grid this route runs).
     for (const std::int32_t tokens : {128, 129, 130, 256, 257, 400, 512, 513, 700, 1023, 1024, 1025}) {
         failures += run_nvfp4_case(parent, tokens, ops::LinearPolicy::AllowA4);
+    }
+    // The A4 residual route: 16 bits below nine columns, then each tile full and ragged.
+    for (const std::int32_t tokens : {4, 8, 9, 15, 16, 17, 32, 33, 64, 65, 96, 128, 129}) {
+        failures += run_nvfp4_case(parent, tokens, ops::LinearPolicy::AllowA4Residual);
     }
     return failures;
 }

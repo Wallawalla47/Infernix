@@ -65,6 +65,12 @@ infernix_add_family_op_test(infernix_linear_nvfp4_muse_test FAMILY linear
   LIBRARIES infernix_linear_test_support)
 set_tests_properties(infernix_linear_nvfp4_muse_test PROPERTIES SKIP_RETURN_CODE 77)
 
+# The DFlash2 drafters' gate/up and Q/K/V projections with their activations as two 4-bit terms.
+infernix_add_family_op_test(infernix_linear_nvfp4_drafter_terms_test FAMILY linear
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nvfp4_drafter_terms.cpp"
+  LIBRARIES infernix_linear_test_support)
+set_tests_properties(infernix_linear_nvfp4_drafter_terms_test PROPERTIES SKIP_RETURN_CODE 77)
+
 # Back-to-back TMA staging race probe for both the plain Linear and fused LinearSwiGLU routes:
 # distinct weights fired without inter-launch sync, each checked against an isolated reference.
 infernix_add_family_op_test(infernix_nvfp4_tma_staging_race_test FAMILY linear

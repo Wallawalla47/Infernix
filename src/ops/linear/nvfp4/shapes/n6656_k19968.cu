@@ -17,6 +17,8 @@ using C2 = Nvfp4A16SimtSchedule<4, 1, 2, 16, 2, 1, Nvfp4SimtActivationAccess::To
 using T16R64            = Nvfp4A4MmaSchedule<16, 64, 256, 1, 4, 2, 2>;
 using T32R64            = Nvfp4A4MmaSchedule<32, 64, 256, 2, 4, 2, 2>;
 using T32R128           = Nvfp4A4MmaSchedule<32, 128, 256, 2, 4, 2, 1>;
+using T64R64            = Nvfp4A4MmaSchedule<64, 64, 256, 4, 2, 3, 1>;
+using T128R64           = Nvfp4A4MmaSchedule<128, 64, 256, 4, 2, 3, 1>;
 using T64R128           = Nvfp4A4MmaSchedule<64, 128, 256, 4, 2, 2, 1>;
 
 // The DFlash2 drafter's uncalibrated matrix of the same shape, 16-bit activations at every width.
@@ -36,30 +38,19 @@ void launch_a16(const Tensor& x, const Weight& w, Tensor& y, cudaStream_t stream
     select_a16(x.ne[1])(x, w, y, stream);
 }
 
-// AllowA4Residual (nvfp4_column_terms.cuh): the DFlash2 drafter's blocks of several lanes.
-void launch_residual(const Tensor& x, const Weight& w, Tensor& y, WorkspaceArena& workspace, cudaStream_t stream) {
-    refuse_nvfp4_static_a4_as_a16(w);
-    constexpr int K  = Geometry::kInputRows;
-    const int tokens = x.ne[1];
-    auto scope       = workspace.scope();
-    const auto terms = allocate_nvfp4_column_terms(workspace, tokens, K, kNvfp4ColumnTerms);
-    if (tokens > 64) {
-        launch_nvfp4_column_terms_encode<K, kNvfp4ColumnTerms, kNvfp4ColumnTermsTiled>(x, terms, stream);
-        return launch_nvfp4_column_terms_tma(w, terms, y, stream);
-    }
-    launch_nvfp4_column_terms_encode<K, kNvfp4ColumnTerms>(x, terms, stream);
-    launch_nvfp4_column_terms_gemm<K, Nvfp4TermsTile<kNvfp4ColumnTerms, 64, 64, 256, 4, 2, 2, 1>>(w, terms, y, stream);
-}
-std::size_t residual_bytes(std::int32_t tokens) {
-    WorkspaceLayoutBuilder layout;
-    (void)allocate_nvfp4_column_terms(layout, tokens, Geometry::kInputRows, kNvfp4ColumnTerms);
-    return layout.peak_bytes(1);
+// AllowA4Residual (nvfp4_column_terms.h): the DFlash2 drafter's blocks of several lanes.
+void launch_terms(const Weight& w, const Nvfp4ColumnTerms& x, Tensor& y, cudaStream_t stream) {
+    launch_nvfp4_column_terms_tile<Geometry::kInputRows, 64, 64, 256, 4, 2, 2, 1>(w, x, y, stream);
 }
 
 Nvfp4A4Route select_a4(std::int32_t tokens) {
     if (tokens <= 16) return nvfp4_a4_mma_route<Geometry, T16R64>();
-    if (tokens <= 64) return nvfp4_a4_mma_route<Geometry, T32R64>();
-    if (tokens <= 128) return nvfp4_a4_mma_route<Geometry, T32R128>();
+    // One read of the matrix for all the columns and three stages (RTX 5090, 2026-12-22): 45.9 against 52.5 us for 32-column blocks at 64
+    // columns, 62.5 against 80.2 at 128; at 96 those of 32 columns and 128 rows stay ahead, 54.8 against 60.2.
+    if (tokens <= 32) return nvfp4_a4_mma_route<Geometry, T32R64>();
+    if (tokens <= 64) return nvfp4_a4_mma_route<Geometry, T64R64>();
+    if (tokens <= 96) return nvfp4_a4_mma_route<Geometry, T32R128>();
+    if (tokens <= 128) return nvfp4_a4_mma_route<Geometry, T128R64>();
     if (tokens <= 192) return nvfp4_a4_mma_route<Geometry, T64R128>();
     if (nvfp4_n6656_k19968_tma_layout(tokens) == Nvfp4ScaleLayout::Tiled128) {
         return nvfp4_a4_tma_route<Nvfp4GeometryId::N6656K19968, Nvfp4ScaleLayout::Tiled128, true>();
@@ -68,6 +59,12 @@ Nvfp4A4Route select_a4(std::int32_t tokens) {
 }
 } // namespace
 
+void launch_nvfp4_n6656_k19968(const Nvfp4A4Workspace& x, const Weight& w, Tensor& y, cudaStream_t stream) {
+    const Nvfp4A4Route route = select_a4(y.ne[1]);
+    if (route.scales != Nvfp4ScaleLayout::RowMajor) throw std::invalid_argument("nvfp4 [6656,19968]: too many columns for a row-major input");
+    route.launch(w, y, x, y.ne[1], stream);
+}
+
 const Nvfp4LinearShape kNvfp4N6656K19968{6656, 19968, launch_a16, launch_nvfp4_a4<select_a4>,
-                                         nvfp4_static_a4_every_width, nullptr, false, launch_residual, residual_bytes};
+                                         nvfp4_static_a4_every_width, nullptr, false, launch_terms, 64};
 } // namespace infernix::ops::detail

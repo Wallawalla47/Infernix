@@ -3,6 +3,7 @@
 #include "core/tensor.h"
 #include "infernix/ops/direction_cut.h"
 #include "models/muse_glimmer/geometry.h"
+#include "ops/linear/nvfp4/nvfp4_column_terms.h"
 
 #include <cuda_runtime_api.h>
 
@@ -13,6 +14,20 @@ namespace infernix::models::muse_glimmer::residual_rms {
 enum class Route : std::uint8_t { Fused, ShapeFallback, DeviceFallback };
 inline constexpr std::int32_t kMaxRows = static_cast<std::int32_t>(kTargetWindow);
 inline constexpr float kPostEps = 1e-8F, kNextEps = 1e-5F;
+
+// `next` as the activations of the NVFP4 projection that reads it, written beside its values: the bits of the encoder that
+// projection would launch.
+struct NextPlanes {
+    enum class Form : std::uint8_t {
+        None,
+        Terms,      // ops::detail::encode_nvfp4_column_terms, every column under its own scale, row-major
+        TiledTerms, // the same in kNvfp4ColumnTermsTiled; the last tile's padding is left as it was, which no stored output reads
+        Codes,      // a calibrated matrix's 4-bit activations, row-major (ops::detail::launch_nvfp4_a4_quantize, reciprocal)
+    } form = Form::None;
+    ops::detail::Nvfp4ColumnTerms terms;
+    ops::detail::Nvfp4A4Workspace codes;
+    float divisor = 0.F; // of `codes`: the matrix's Weight::input_scale_divisor
+};
 
 struct Receipt {
     Route route;
@@ -37,6 +52,6 @@ struct Receipt {
 // unrounded. It is an instance of its own; a column whose lane is not cut (lane_on) keeps the plain instance's bits.
 [[nodiscard]] Receipt try_fused(const Tensor& branch, const Tensor& post_gain, Tensor& residual,
                                 const Tensor& next_gain, Tensor& next, int capability, cudaStream_t stream,
-                                const ops::DirectionCut& cut = {});
+                                const ops::DirectionCut& cut = {}, const NextPlanes& planes = {});
 
 } // namespace infernix::models::muse_glimmer::residual_rms

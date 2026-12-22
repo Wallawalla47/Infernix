@@ -25,6 +25,11 @@
 // column's winner the best of its own logits, tokens excluded and NaN ones passed over, whether they are stored or not; a column
 // that stores none leaves them as they were.
 //
+// rg16_head_terms: the logits of sampled rows against cap tanh(m y / cap) in FP64, y the product of the independently decoded
+// weights with the columns' three terms, which linear/column_terms_oracle.h encodes in FP64; the first two terms alone must miss that
+// criterion, and the unquantized activations are within the terms' own error. A column's bits are the same at every width, wherever
+// the call begins, and with and without winners; the winners as rg16_head's.
+//
 // linear_topk over the head (its NVFP4 profile): every column's sixteen best rows below
 // valid_rows (248077) of the exact oracle, in descending score with ties to the lower row, ids
 // exactly and scores bit for bit, at the widths of a DFlash2 proposal (16 columns per request) and
@@ -33,7 +38,9 @@
 #include "ops/op_family.h"
 #include "infernix/ops/linear_topk.h"
 #include "infernix/ops/rg16_linear.h"
+#include "core/device.h"
 #include "ops/common/canonical_math.h"
+#include "ops/linear/column_terms_oracle.h"
 #include "ops/offloaded_moe_fixtures.h"
 #include "ops/offloaded_sparse_moe/cpu/w4a16_expert.h"
 #include "ops/offloaded_sparse_moe/csf_record.h"
@@ -48,6 +55,7 @@
 #include <cstdio>
 #include <cstring>
 #include <functional>
+#include <numeric>
 #include <random>
 #include <stdexcept>
 #include <string>
@@ -209,24 +217,28 @@ double bf16_value(std::uint16_t h) {
     return static_cast<double>(f);
 }
 
-// W[n][k] decoded from the units (storage layouts §6: byte 32q + 4j + t of unit (g, b) holds rows
+// W[n][k] of the given rows decoded from the units (storage layouts §6: byte 32q + 4j + t of unit (g, b) holds rows
 // 16g + j (low nibble) and 16g + 8 + j (high nibble) at k = 16b + 4q + t; bytes 128 + r the scales).
-std::vector<double> decode_weights(const Matrix& m) {
-    std::vector<double> w(static_cast<std::size_t>(m.rows) * m.k);
-    parallel(m.groups(), [&](int g) {
+std::vector<double> decode_weights(const Matrix& m, const std::vector<int>& rows) {
+    std::vector<double> w(rows.size() * m.k);
+    parallel(static_cast<int>(rows.size()), [&](int i) {
+        const int g = rows[static_cast<std::size_t>(i)] / 16, r = rows[static_cast<std::size_t>(i)] % 16;
         for (int b = 0; b < m.blocks(); ++b) {
             const std::uint8_t* unit = &m.units[(static_cast<std::size_t>(g) * m.blocks() + b) * moe::kUnitBytes];
-            for (int r = 0; r < 16; ++r) {
-                const double scale = e4m3_value(unit[128 + r]) * static_cast<double>(m.multiplier);
-                for (int j = 0; j < 16; ++j) {
-                    const std::uint8_t byte = unit[32 * (j / 4) + 4 * (r & 7) + j % 4];
-                    const unsigned code     = r < 8 ? byte & 15U : byte >> 4;
-                    w[static_cast<std::size_t>(16 * g + r) * m.k + 16 * b + j] = e2m1_value(code) * scale;
-                }
+            const double scale       = e4m3_value(unit[128 + r]) * static_cast<double>(m.multiplier);
+            for (int j = 0; j < 16; ++j) {
+                const std::uint8_t byte = unit[32 * (j / 4) + 4 * (r & 7) + j % 4];
+                const unsigned code     = r < 8 ? byte & 15U : byte >> 4;
+                w[static_cast<std::size_t>(i) * m.k + 16 * b + j] = e2m1_value(code) * scale;
             }
         }
     });
     return w;
+}
+std::vector<double> decode_weights(const Matrix& m) {
+    std::vector<int> rows(static_cast<std::size_t>(m.rows));
+    std::iota(rows.begin(), rows.end(), 0);
+    return decode_weights(m, rows);
 }
 
 // The BF16 outputs of one call against the FP64 oracle (finite columns only).
@@ -331,16 +343,19 @@ void run(const Matrix& m, int columns, bool with_inf, std::mt19937& rng, const s
     cudaFree(d_x);
 }
 
-void run_head(const Matrix& head, int columns, bool bf16, std::mt19937& rng) {
-    constexpr float kMultiplier = 0.25F, kCap = 30.0F;
+constexpr float kMultiplier = 0.25F, kCap = 30.0F;
+
+// `terms`: rg16_head_terms, whose logits run_head_terms checks.
+void run_head(const Matrix& head, int columns, bool bf16, bool terms, std::mt19937& rng) {
     auto x = fixtures::wide_range_activations(rng, columns, head.k);
     for (std::size_t i = 0; i < x.size(); ++i) { x[i] = static_cast<std::uint16_t>(x[i] & 0x807F) | static_cast<std::uint16_t>((124 + rng() % 5) << 7); } // outputs of a head's size
     if (columns > 5) { x[static_cast<std::size_t>(5) * head.k + 77] = 0x7F80; }                                                                   // one column without a winner
-    const auto exact = exact_oracle(head, x, columns);
+    const auto exact = terms ? std::vector<float>(static_cast<std::size_t>(head.rows) * columns) : exact_oracle(head, x, columns);
     std::uint16_t* d_x = nullptr;
     float* d_logits    = nullptr;
     void *d_columns = nullptr, *d_winners = nullptr, *d_workspace = nullptr;
-    const std::size_t ws = infernix::ops::rg16_linear_workspace_bytes(head.rows, head.k, columns), T = static_cast<std::size_t>(columns);
+    const std::size_t ws = terms ? infernix::ops::rg16_head_terms_workspace_bytes(columns) : infernix::ops::rg16_linear_workspace_bytes(head.rows, head.k, columns);
+    const std::size_t T  = static_cast<std::size_t>(columns);
     cuda_check(cudaMalloc(&d_x, x.size() * 2), "cudaMalloc");
     cuda_check(cudaMemcpy(d_x, x.data(), x.size() * 2, cudaMemcpyHostToDevice), "cudaMemcpy");
     cuda_check(cudaMalloc(&d_logits, exact.size() * 4), "cudaMalloc");
@@ -355,15 +370,16 @@ void run_head(const Matrix& head, int columns, bool bf16, std::mt19937& rng) {
         cuda_check(cudaMemset(d_logits, 0xFF, exact.size() * 4), "cudaMemset");
         cuda_check(cudaMemcpy(d_columns, asked.data(), T * sizeof(asked[0]), cudaMemcpyHostToDevice), "cudaMemcpy");
         Tensor out(d_logits, DType::FP32, {head.rows, columns});
-        infernix::ops::rg16_head(Tensor(d_x, DType::BF16, {head.k, columns}), weight_of(head), {kMultiplier, kCap, bf16},
-                                 static_cast<const infernix::ops::HeadColumn*>(d_columns), out, static_cast<infernix::ops::HeadWinner*>(d_winners), arena, nullptr);
+        (terms ? infernix::ops::rg16_head_terms : infernix::ops::rg16_head)(
+            Tensor(d_x, DType::BF16, {head.k, columns}), weight_of(head), {kMultiplier, kCap, bf16}, static_cast<const infernix::ops::HeadColumn*>(d_columns), out,
+            static_cast<infernix::ops::HeadWinner*>(d_winners), arena, nullptr);
         cuda_check(cudaDeviceSynchronize(), "rg16_head");
         cuda_check(cudaMemcpy(into.data(), d_logits, into.size() * 4, cudaMemcpyDeviceToHost), "cudaMemcpy");
         cuda_check(cudaMemcpy(winners.data(), d_winners, T * sizeof(winners[0]), cudaMemcpyDeviceToHost), "cudaMemcpy");
     };
     call(logits);
     std::size_t far = 0, wrong = 0, written = 0;
-    for (std::size_t i = 0; i < exact.size(); ++i) {
+    for (std::size_t i = 0; !terms && i < exact.size(); ++i) {
         const float y     = bf16 && !std::isnan(exact[i]) ? static_cast<float>(bf16_value(canon::f32_to_bf16_rn(exact[i]))) : exact[i];
         const double want = static_cast<double>(kCap) * std::tanh(static_cast<double>(kMultiplier) * y / static_cast<double>(kCap));
         far += std::isnan(y) ? !std::isnan(logits[i]) : !(std::fabs(logits[i] - want) <= std::ldexp(std::fabs(want), -21) + 1e-30);
@@ -395,12 +411,99 @@ void run_head(const Matrix& head, int columns, bool bf16, std::mt19937& rng) {
         written += f32_bits(again[i]) != (asked[i / static_cast<std::size_t>(head.rows)].stored != 0 ? f32_bits(logits[i]) : 0xFFFFFFFFU) &&
                            !(std::isnan(again[i]) && std::isnan(logits[i])) ? 1 : 0;
     }
-    const std::string where = "rg16_head T " + std::to_string(columns) + (bf16 ? " (BF16)" : "");
+    if (columns > 5) {
+        const auto nan = std::count_if(logits.begin() + static_cast<std::ptrdiff_t>(5) * head.rows, logits.begin() + static_cast<std::ptrdiff_t>(6) * head.rows,
+                                       [](float v) { return std::isnan(v); });
+        far += static_cast<std::size_t>(head.rows - nan) + (winners[5].token != -1 ? 1 : 0);
+    }
+    const std::string where = (terms ? "rg16_head_terms T " : "rg16_head T ") + std::to_string(columns) + (bf16 ? " (BF16)" : "");
     std::printf("%s: %zu logits off, %zu winners wrong, %zu written or kept wrongly\n", where.c_str(), far, wrong, written);
     check(far == 0, where + ": the soft-capped logits of the exact outputs");
     check(wrong == 0, where + ": the greedy winners");
     check(written == 0, where + ": the columns stored");
     for (void* p : {static_cast<void*>(d_x), static_cast<void*>(d_logits), d_columns, d_winners, d_workspace}) { cudaFree(p); }
+}
+
+// Three terms against the FP64 oracle, and every width against the widest call.
+void run_head_terms(const Matrix& head, std::mt19937& rng) {
+    constexpr int kWidest = 143; // past one pass, with a ragged second
+    constexpr double kCriterion = 1.0 / 4096.0; // relative L2 of a column's logits
+    const auto k = static_cast<std::size_t>(head.k), rows = static_cast<std::size_t>(head.rows);
+    // Groups of ten binades, columns of three magnitudes.
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    std::uniform_int_distribution<int> binade(-7, 2);
+    std::vector<std::uint16_t> x(k * kWidest);
+    for (std::size_t g = 0; g < x.size(); g += 16) {
+        const auto column = g / k;
+        const float gain  = std::ldexp(1.0F, binade(rng) + (column % 7 == 3 ? -9 : column % 7 == 5 ? 2 : 0));
+        for (std::size_t j = 0; j < 16; ++j) { x[g + j] = canon::f32_to_bf16_rn(normal(rng) * gain); }
+    }
+    const std::size_t ws = infernix::ops::rg16_head_terms_workspace_bytes(kWidest);
+    infernix::DeviceBuffer input(x.size() * 2), output(rows * kWidest * 4), columns(kWidest * sizeof(infernix::ops::HeadColumn)),
+        winners(kWidest * sizeof(infernix::ops::HeadWinner)), workspace(ws);
+    input.copy_from_host(x.data(), input.bytes);
+    const std::vector<infernix::ops::HeadColumn> asked(kWidest);
+    columns.copy_from_host(asked.data(), columns.bytes);
+    const auto call = [&](int first, int count, bool drawn) {
+        cuda_check(cudaMemset(output.p, 0xFF, rows * count * 4), "cudaMemset");
+        infernix::WorkspaceArena arena(infernix::DeviceSpan{workspace.p, infernix::ops::rg16_head_terms_workspace_bytes(count)}); // what it asks for, no more
+        Tensor out(output.p, DType::FP32, {head.rows, count});
+        infernix::ops::rg16_head_terms(Tensor(static_cast<std::uint16_t*>(input.p) + first * k, DType::BF16, {head.k, count}), weight_of(head), {kMultiplier, kCap, false},
+                                       drawn ? static_cast<const infernix::ops::HeadColumn*>(columns.p) : nullptr, out,
+                                       drawn ? static_cast<infernix::ops::HeadWinner*>(winners.p) : nullptr, arena, nullptr);
+        cuda_check(cudaDeviceSynchronize(), "rg16_head_terms");
+        std::vector<float> logits(rows * count);
+        cuda_check(cudaMemcpy(logits.data(), output.p, logits.size() * 4, cudaMemcpyDeviceToHost), "cudaMemcpy");
+        return logits;
+    };
+    const auto widest = call(0, kWidest, false);
+
+    std::vector<int> sampled; // whole row groups: the first, the last and between them, every tile's edges among them
+    for (int i = 0; i < 60; ++i) {
+        const int group = static_cast<int>((head.groups() - 1LL) * i / 59);
+        for (int r = 0; r < 16; ++r) { sampled.push_back(group * 16 + r); }
+    }
+    const auto w = decode_weights(head, sampled);
+    std::array<double, 3> worst{}; // three terms, two, the unquantized activations against the terms
+    double nearest_two = 1.0;
+    for (int c = 0; c < kWidest; ++c) {
+        std::vector<float> plain(k);
+        std::array<std::vector<float>, 3> terms{std::vector<float>(k), std::vector<float>(k), std::vector<float>(k)};
+        for (std::size_t i = 0; i < k; ++i) { plain[i] = static_cast<float>(bf16_value(x[static_cast<std::size_t>(c) * k + i])); }
+        infernix::test::linear::represented_terms(plain.data(), head.k, std::array{terms[0].data(), terms[1].data(), terms[2].data()});
+        std::vector<std::array<double, 4>> parts(sampled.size()); // squares: the oracle, and the distances to it
+        parallel(static_cast<int>(sampled.size()), [&](int i) {
+            double two = 0, three = 0, whole = 0;
+            for (std::size_t j = 0; j < k; ++j) {
+                const double weight = w[static_cast<std::size_t>(i) * k + j], pair = static_cast<double>(terms[0][j]) + terms[1][j];
+                two += weight * pair, three += weight * (pair + terms[2][j]), whole += weight * plain[j];
+            }
+            const auto logit  = [](double y) { return static_cast<double>(kCap) * std::tanh(static_cast<double>(kMultiplier) * y / static_cast<double>(kCap)); };
+            const auto square = [](double v) { return v * v; };
+            const double want = logit(three), got = widest[static_cast<std::size_t>(c) * rows + static_cast<std::size_t>(sampled[static_cast<std::size_t>(i)])];
+            parts[static_cast<std::size_t>(i)] = {square(want), square(got - want), square(logit(two) - want), square(logit(whole) - want)};
+        });
+        std::array<double, 4> sum{};
+        for (const auto& p : parts) {
+            for (std::size_t j = 0; j < 4; ++j) { sum[j] += p[j]; }
+        }
+        for (std::size_t j = 0; j < 3; ++j) { worst[j] = std::max(worst[j], std::sqrt(sum[j + 1] / sum[0])); }
+        if (std::isnan(sum[1])) { worst[0] = 1.0; }
+        nearest_two = std::min(nearest_two, std::sqrt(sum[2] / sum[0]));
+    }
+    std::printf("rg16_head_terms: relative L2 of a column's logits from three terms in FP64: at most %.3e; of two terms %.3e to %.3e; of the unquantized activations at most %.3e\n",
+                worst[0], nearest_two, worst[1], worst[2]);
+    check(worst[0] <= kCriterion, "rg16_head_terms: the logits of the three terms");
+    check(nearest_two > kCriterion, "rg16_head_terms: the criterion tells two terms from three");
+    check(worst[2] <= 1.0 / 256.0, "rg16_head_terms: three terms within a BF16 value's rounding of the activations"); // 2^-8
+    for (const int count : {1, 2, 3, 8, 15, 16, 17, 24, 32, 33, 48, 63, 64, 65, 80, 81, 96, 112, 127, 128, 129}) {
+        for (const bool drawn : {false, true}) {
+            const int first   = std::min(5, kWidest - count);
+            const auto logits = call(first, count, drawn);
+            const bool same   = std::memcmp(logits.data(), widest.data() + static_cast<std::size_t>(first) * rows, logits.size() * 4) == 0;
+            check(same, "rg16_head_terms T " + std::to_string(count) + (drawn ? " with winners" : "") + ": the columns' bits at the widest call");
+        }
+    }
 }
 
 // linear_topk's NVFP4 profile on the head and the same exact outputs.
@@ -487,7 +590,9 @@ INFERNIX_OP_TEST(rg16_linear) {
         Matrix head = make_matrix("Muse head [202048, 6656]", 202048, 6656, 7.3e-5F, rng);
         for (const int columns : {1, 2, 3, 5, 8, 15, 16, 17, 24, 32, 33, 48, 64, 65, 66, 97, 128}) { run(head, columns, false, rng); }
         for (const int columns : {1, 16, 32, 64}) { run(head, columns, true, rng); }
-        for (const int columns : {3, 8, 16, 17, 32, 40, 64, 80, 128}) { run_head(head, columns, columns == 40, rng); }
+        for (const int columns : {3, 8, 16, 17, 32, 40, 64, 80, 128}) { run_head(head, columns, columns == 40, false, rng); }
+        for (const int columns : {1, 3, 16, 17, 40, 64, 80, 128, 140}) { run_head(head, columns, columns == 40, true, rng); }
+        run_head_terms(head, rng);
         run(head, 4, true, rng);
         run(head, 9, true, rng);
         cudaFree(head.device);

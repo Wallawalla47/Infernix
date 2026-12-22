@@ -170,15 +170,13 @@ __device__ __forceinline__ std::uint32_t pack_nvfp4_e2m1x4(float2 a, float2 b) {
 }
 
 // quantize_nvfp4_terms_k16 (below) by the four lanes of a quad, the same bytes: lane q = lane & 3 holds the group's
-// elements 4q..4q+3 (`source` points at them; 8-byte aligned) and returns their two code bytes per term (bytes 2q and
+// elements 4q..4q+3 (`packed`: their BF16 values, two a word) and returns their two code bytes per term (bytes 2q and
 // 2q+1 of the group's eight) and every term's scale. The group's max reduces over the quad (a maximum is exact in any
 // order); each lane divides and packs its own four values, a quarter of the one-lane form's latency. `mask` names the
 // quad's lanes, which all take part. Reciprocal: one term, the codes of quantize_nvfp4_k16<true>.
 template <int Terms, bool Reciprocal = false>
-__device__ __forceinline__ void quantize_nvfp4_terms_k16_quad(const __nv_bfloat16* source, float input_scale_divisor,
-                                                              unsigned mask, std::uint16_t (&codes)[Terms],
-                                                              std::uint8_t (&scales)[Terms]) {
-    const uint2 packed = load_vec<uint2>(source);
+__device__ __forceinline__ void quantize_nvfp4_terms_quad(uint2 packed, float input_scale_divisor, unsigned mask,
+                                                          std::uint16_t (&codes)[Terms], std::uint8_t (&scales)[Terms]) {
     const float2 first = bf16x2_bits_to_float2(packed.x), second = bf16x2_bits_to_float2(packed.y);
     float2 remainder[2] = {make_float2(__fmul_rn(first.x, input_scale_divisor), __fmul_rn(first.y, input_scale_divisor)),
                            make_float2(__fmul_rn(second.x, input_scale_divisor),
@@ -218,6 +216,14 @@ __device__ __forceinline__ void quantize_nvfp4_terms_k16_quad(const __nv_bfloat1
             remainder[pair].y = __fsub_rn(remainder[pair].y, __fmul_rn(code.y, scale));
         }
     }
+}
+
+// The same with the lane's elements at `source` (8-byte aligned).
+template <int Terms, bool Reciprocal = false>
+__device__ __forceinline__ void quantize_nvfp4_terms_k16_quad(const __nv_bfloat16* source, float input_scale_divisor,
+                                                              unsigned mask, std::uint16_t (&codes)[Terms],
+                                                              std::uint8_t (&scales)[Terms]) {
+    quantize_nvfp4_terms_quad<Terms, Reciprocal>(load_vec<uint2>(source), input_scale_divisor, mask, codes, scales);
 }
 
 // The A4 residual profile: one K16 group as a sum of NVFP4 terms. The remainder starts at the

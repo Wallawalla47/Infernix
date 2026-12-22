@@ -8,6 +8,7 @@
 #include "ops/inkling2/kv_codec.cuh"
 #include "ops/kv_cache/int8_g64_codec.cuh"
 #include "ops/linear/nvfp4/nvfp4_codec.cuh"
+#include "ops/linear/nvfp4/nvfp4_format.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -18,6 +19,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <stdexcept>
+#include <vector>
 
 namespace infernix::models::muse_glimmer::kernels {
 namespace {
@@ -316,11 +318,43 @@ __global__ void softcap_fp32_kernel(float* logits, int n, float multiplier, floa
     if (i < n) { logits[i] = ops::softcapped(logits[i], multiplier, cap, bf16); }
 }
 
+__global__ void projection_bound_kernel(const std::uint8_t* codes, const std::uint8_t* scales, const Bf* gain, float* out, int first, int k) {
+    __shared__ float parts[threads];
+    const int tid = threadIdx.x, row = first + static_cast<int>(blockIdx.x);
+    float sum = 0.F;
+    for (int byte = tid; byte < k / 2; byte += threads) {
+        const float2 code = ops::detail::decode_nvfp4_e2m1x2(codes[static_cast<std::int64_t>(row) * (k / 2) + byte]);
+        const float scale = ops::detail::decode_nvfp4_e4m3(scales[ops::detail::nvfp4_scale_byte_offset(row, byte / 8, k)]);
+        const float low = code.x * scale * (1.F + as_float(gain[2 * byte])), high = code.y * scale * (1.F + as_float(gain[2 * byte + 1]));
+        sum += low * low + high * high;
+    }
+    parts[tid] = sum;
+    __syncthreads();
+    if (tid == 0) {
+        for (int i = 1; i < threads; ++i) { sum += parts[i]; }
+        out[blockIdx.x] = sum;
+    }
+}
+
 int blocks(int n) { return (n + threads - 1) / threads; }
 const Bf* in(const Tensor& x) { return static_cast<const Bf*>(x.data); }
 Bf* out(Tensor& x) { return static_cast<Bf*>(x.data); }
 
 } // namespace
+
+float projection_bound(const Weight& w, int first, int rows, const Tensor& gain, cudaStream_t stream) {
+    if (w.layout != QuantLayout::BlockScaleK16M128x4 || first < 0 || rows <= 0 || first + rows > w.n || gain.ne[0] != w.k) {
+        throw std::invalid_argument("Muse Glimmer: a projection bound of other rows");
+    }
+    const DeviceBuffer squares(static_cast<std::size_t>(rows) * sizeof(float));
+    projection_bound_kernel<<<rows, threads, 0, stream>>>(static_cast<const std::uint8_t*>(w.qdata), static_cast<const std::uint8_t*>(w.scales), in(gain),
+                                                          static_cast<float*>(squares.p), first, w.k);
+    CUDA_CHECK(cudaGetLastError());
+    std::vector<float> host(static_cast<std::size_t>(rows));
+    CUDA_CHECK(cudaMemcpyAsync(host.data(), squares.p, squares.bytes, cudaMemcpyDeviceToHost, stream));
+    CUDA_CHECK(cudaStreamSynchronize(stream));
+    return std::sqrt(*std::ranges::max_element(host) * static_cast<float>(w.k)) * ops::detail::nvfp4_a16_alpha(w);
+}
 
 void embedding(const int* ids, const Weight& w, Tensor& result, cudaStream_t stream) {
     embedding_kernel<<<result.ne[1], threads, 0, stream>>>(

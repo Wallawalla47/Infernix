@@ -1,8 +1,9 @@
 // The Program on the real artifacts (INFERNIX_TEST_MUSE_TARGET_ARTIFACT, INFERNIX_TEST_MUSE_DFLASH2_ARTIFACT).
 //
-// On the default route (prompt-a4-residual), a step-constrained request draws only its steps' tokens, and its logits keep
-// their bits after a pause that recomputes its prompt and what it generated, and in other prompt calls; they are not the
-// reproducible route's.
+// On the default route (attention-a4-residual, head-a4-residual-3), a step-constrained request draws only its steps' tokens, and its
+// logits keep their bits after a pause that recomputes its prompt and what it generated, in other prompt calls, and where a prompt holds
+// what it generated; they are not the reproducible route's. An INT8 history's integer attention, of prompts alone, ends the last of these.
+// A request's tokens are the same drafted beside others and plain alone.
 //
 // On the reproducible route a request's tokens, greedy or sampled, are the same
 //   - drafted and plain, through captured graphs and eager calls;
@@ -125,13 +126,20 @@ int main(int argc, char** argv) {
                 steps.constraint.steps.push_back({one, other == one ? one + 1 : other});
             }
             steps.constraint.capture_logits = true;
-            const auto generate = [&](bool terms, std::uint32_t chunk, int pause, KvCacheStorage kv = KvCacheStorage::BFloat16, bool integers = false) {
-                ProgramSpec spec{.lanes = 2, .context = kContext, .chunk = chunk, .prompt_terms = terms, .int8_scores = integers, .pv8 = integers, .kv = kv};
+            constexpr int kMade = 25;
+            const auto generate = [&](bool terms, std::uint32_t chunk, int pause, KvCacheStorage kv = KvCacheStorage::BFloat16, bool integers = false,
+                                      const Request* made = nullptr) {
+                ProgramSpec spec{.lanes = 2, .context = kContext, .chunk = chunk, .terms = terms, .head_terms = terms, .int8_scores = integers, .pv8 = integers, .kv = kv};
                 spec.pages = minimum_pages(spec) * 2;
                 Program program(load.instance->trunk, plan_program(spec), device);
                 if (program.memory_summary().kv_cache != kv) { throw std::runtime_error("the memory summary names another KV format"); }
                 Driver driver(program, frontend);
                 Request r = steps;
+                if (made != nullptr) { // goes on from the first kMade tokens that one generated, as its prompt's
+                    r.ids.insert(r.ids.end(), made->out.begin(), made->out.begin() + kMade);
+                    r.constraint.steps.erase(r.constraint.steps.begin(), r.constraint.steps.begin() + kMade);
+                    r.tokens -= kMade;
+                }
                 driver.start(r, 0);
                 Request* const row = &r;
                 for (int n = 0; n < pause; ++n) { driver.round({&row, 1}); }
@@ -148,7 +156,7 @@ int main(int argc, char** argv) {
             for (const Request* r : {&whole, &paused, &cut, &exact, &coded, &coded_paused, &summed, &summed_paused}) {
                 if (r->draws.size() != steps.tokens) { throw std::runtime_error("a constrained request lost its draws"); }
             }
-            if (exact.draws[0].logits == whole.draws[0].logits) { throw std::runtime_error("prompt-a4-residual did not run"); }
+            if (exact.draws[0].logits == whole.draws[0].logits) { throw std::runtime_error("the 4-bit terms did not run"); }
             if (coded.draws[0].logits == whole.draws[0].logits) { throw std::runtime_error("the INT8 history did not run"); }
             if (summed.draws[0].logits == coded.draws[0].logits) { throw std::runtime_error("prompt-int8-scores and prompt-pv8 did not run"); }
             std::size_t legal = 0, equal = 0, coded_equal = 0;
@@ -162,8 +170,22 @@ int main(int argc, char** argv) {
             }
             std::cout << "steps: " << legal << " of " << steps.tokens << " draws legal, " << equal
                       << " with the same logits after a pause and in other prompt calls, " << coded_equal << " with INT8 keys and values\n";
+            { // A cached answer holds the bits its tokens have in a prompt, and so changes nothing, but where prompts sum in integers.
+                const auto goes_on = [&](const Request& made, KvCacheStorage kv, bool integers) {
+                    const Request r   = generate(true, 640, 0, kv, integers, &made);
+                    std::size_t found = 0;
+                    for (std::size_t i = 0; i < r.draws.size(); ++i) { found += r.draws[i].logits == made.draws[kMade + i].logits ? 1U : 0U; }
+                    return found;
+                };
+                const std::size_t all = steps.tokens - kMade, plain_rows = goes_on(whole, KvCacheStorage::BFloat16, false),
+                                  coded_rows = goes_on(coded, KvCacheStorage::Int8Group64, false), summed_rows = goes_on(summed, KvCacheStorage::Int8Group64, true);
+                std::cout << "generated tokens in a prompt: of " << all << " draws after them the same logits in " << plain_rows << ", with INT8 keys and values "
+                          << coded_rows << ", with prompts summed in integers " << summed_rows << '\n';
+                if (plain_rows != all || coded_rows != all) { throw std::runtime_error("generated tokens have other bits in a prompt"); }
+                if (summed_rows == all) { throw std::runtime_error("the comparison does not see a prompt's integer attention"); }
+            }
             { // The same steps recorded on the device, with tokens observed, against the host's records of the same logits.
-                ProgramSpec spec{.lanes = 2, .context = kContext, .chunk = 640, .prompt_terms = true};
+                ProgramSpec spec{.lanes = 2, .context = kContext, .chunk = 640, .terms = true, .head_terms = true};
                 spec.pages = minimum_pages(spec) * 2;
                 Program program(load.instance->trunk, plan_program(spec), device);
                 Driver driver(program, frontend);
@@ -188,7 +210,7 @@ int main(int argc, char** argv) {
                 if (!agree || !(worst < 1e-4)) { throw std::runtime_error("a step's record on the device differs from the host's"); }
             }
             { // A readout, on the device, against FP64 log-probabilities of the logits the same prompt call gave above.
-                ProgramSpec spec{.lanes = 2, .context = kContext, .chunk = 640, .prompt_terms = true};
+                ProgramSpec spec{.lanes = 2, .context = kContext, .chunk = 640, .terms = true, .head_terms = true};
                 spec.pages = minimum_pages(spec) * 2;
                 Program program(load.instance->trunk, plan_program(spec), device);
                 Driver driver(program, frontend);
@@ -215,7 +237,7 @@ int main(int argc, char** argv) {
         }
         { // Scoring windows that share a beginning give what each gives after an unrelated window.
             for (const KvCacheStorage kv : {KvCacheStorage::Int8Group64, KvCacheStorage::BFloat16}) {
-                ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = 640, .score_rows = 64, .prompt_terms = true, .kv = kv};
+                ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = 640, .score_rows = 64, .terms = true, .head_terms = true, .kv = kv};
                 spec.pages = minimum_pages(spec);
                 Program program(load.instance->trunk, plan_program(spec), device);
                 const auto window = [&](std::size_t shared, std::size_t tail, std::size_t salt) {
@@ -684,6 +706,38 @@ int main(int argc, char** argv) {
             chained.run(live);
             for (std::size_t i = 0; i < now.size(); ++i) { same(plain[i], now[i], std::string(names[i]) + ", in rounds of seven drafts"); }
             if (now[0].accepted == 0 || chains.instance->program->tree_rounds() != 0) { throw std::runtime_error("the rounds verified no chains"); }
+        }
+        { // The default route: every fast path over INT8 keys and values. Drafted, three side by side, as each plain and alone.
+            EngineOptions usual         = options;
+            usual.fast_paths            = true;
+            usual.kv_cache              = KvCacheStorage::Int8Group64;
+            usual.context_cache.enabled = false;
+            const auto shipped          = construct_muse_glimmer(usual, device);
+            std::vector<Request> want{requests[0], requests[1], requests[2], copying[0], copying[1]}, got = want;
+            {
+                ProgramSpec spec{.lanes = 1, .context = kContext, .chunk = 640, .terms = true, .head_terms = true, .int8_scores = true, .pv8 = true, .kv = KvCacheStorage::Int8Group64};
+                spec.pages = minimum_pages(spec);
+                Program eager(shipped.instance->trunk, plan_program(spec), device);
+                Driver one(eager, shipped.instance->frontend);
+                for (Request& r : want) {
+                    Request* const row = &r;
+                    one.start(r, 0);
+                    one.run({&row, 1});
+                }
+            }
+            if (want[0].out == plain[0].out && want[1].out == plain[1].out && want[2].out == plain[2].out) { throw std::runtime_error("the default route did not run"); }
+            Driver together(*shipped.instance->program, shipped.instance->frontend);
+            std::uint64_t accepted_drafts = 0;
+            for (const std::vector<std::size_t>& group : {std::vector<std::size_t>{0, 1, 2}, std::vector<std::size_t>{3, 4}}) {
+                std::vector<Request*> live;
+                for (const std::size_t i : group) { together.start(got[i], static_cast<std::uint32_t>(live.size())), live.push_back(&got[i]); }
+                together.run(live);
+            }
+            for (std::size_t i = 0; i < got.size(); ++i) {
+                same(want[i], got[i], std::string(i < 3 ? names[i] : copiers[i - 3]) + ", on the default route, drafted beside others");
+                accepted_drafts += got[i].accepted;
+            }
+            if (accepted_drafts == 0) { throw std::runtime_error("the default route's rounds accepted no draft"); }
         }
         std::cout << (failed ? "FAIL" : "OK") << " Muse Program\n";
         return failed ? 1 : 0;

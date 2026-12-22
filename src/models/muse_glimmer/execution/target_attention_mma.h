@@ -21,6 +21,7 @@
 // one column, a verification round, any prompt chunk, and one or several CTAs a row.
 
 #include "infernix/ops/inkling2_attention.h"
+#include "ops/linear/nvfp4/nvfp4_column_terms.h"
 
 #include <cuda_runtime_api.h>
 
@@ -77,6 +78,12 @@ struct TargetAttentionCall {
     const int* nodes              = nullptr;
     const int* lasts              = nullptr;
     const std::uint8_t* ancestors = nullptr;
+    // `out` as 4-bit terms too, for the projection that reads it: the bits ops::detail::encode_nvfp4_column_terms gives it under
+    // the fixed scale `terms_scale`. Only a call whose rows' segments are combined by a launch of their own writes them
+    // (target_attention says whether); in the tiled layout the last tile's padding is left as it was, which no stored output reads.
+    ops::detail::Nvfp4ColumnTerms terms;
+    bool terms_tiled  = false;
+    float terms_scale = 0.F; // 0: none
 };
 
 // A node call's greatest depth and one; also the most columns of a lane.
@@ -96,6 +103,7 @@ inline constexpr std::uint32_t kTargetTailRows = 8;
 // Scratch for calls of up to `rows` rows over all lanes, 256-byte aligned.
 [[nodiscard]] std::size_t target_attention_scratch_bytes(std::uint32_t rows) noexcept;
 
-void target_attention(const TargetAttentionCall& call, void* scratch, std::size_t scratch_bytes, cudaStream_t stream);
+// Whether call.terms were written.
+bool target_attention(const TargetAttentionCall& call, void* scratch, std::size_t scratch_bytes, cudaStream_t stream);
 
 } // namespace infernix::models::muse_glimmer

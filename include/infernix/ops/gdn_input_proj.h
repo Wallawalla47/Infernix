@@ -101,7 +101,7 @@ void gdn_input_proj(const Tensor& x, const Weight& qk_weight, const Weight& valu
  * The first three ranges are written contiguously to qkv and the final range is written to z.
  * Q8 uses A16 under every policy. Under A16ColumnInvariant a column's outputs do not depend on the
  * call's width (gdn_input_proj_column_invariant_route). NVFP4 uses A16 under A16Only/AllowA8;
- * AllowA4 permits
+ * AllowA4Residual takes two NVFP4 terms from nine columns; AllowA4 permits
  * private activation quantization at every positive T. FP8 accepts all policies; AllowA8/AllowA4
  * selects A16 through T=7 and private activation quantization followed by A8 Tensor Core
  * contraction at every T>=8. Every route writes the two independent final allocations directly.

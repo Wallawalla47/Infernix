@@ -129,8 +129,8 @@ enum class FastPath : std::uint8_t {
     // With batched-decode, wide decode and verify rounds of NVFP4 projections take the artifact's
     // 4-bit activations (the MLP gate/up from 5 columns, down from 8). Without it they stay at 16 bits.
     BatchedA4Decode,
-    // With batched-decode, decode and verify rounds of 9 or more columns take the A4 residual
-    // profile in the NVFP4 MLP projections where the artifact permits 4-bit activations: each
+    // With batched-decode, decode and verify rounds of 5 or more columns (9 for the mixers) take the A4 residual
+    // profile in the NVFP4 MLP, GDN input and mixer output projections where the artifact permits 4-bit activations: each
     // column as a sum of NVFP4 terms, each encoding what the earlier ones left
     // (ops::LinearPolicy::AllowA4Residual). batched-a4-decode takes precedence. Without either they
     // stay at 16 bits.
@@ -337,14 +337,16 @@ enum class FastPath : std::uint8_t {
     // with one FP32 sum over K, instead of exact integer sums of 16-bit fixed-point inputs. A column's result depends on
     // neither the call's width nor its other columns. Decode, verification and replayed output tokens stay exact.
     Mxfp4Bf16Prompt,
-    // Muse Glimmer 1.5: the prompt calls' W4A16 attention projections take each column's activations as two NVFP4 terms
-    // under the column's own power-of-two scale, on the FP4 Tensor Cores (ops::LinearPolicy::AllowA4Residual), at every
-    // width. Decoding, verification and the replay of generated tokens keep 16 bits, so a token's bits depend on whether it
-    // was the prompt's; the prefix-cache signature names the route.
-    PromptA4Residual,
+    // Muse Glimmer 1.5: the W4A16 attention projections take each column's activations as two NVFP4 terms under a power-of-two scale,
+    // on the FP4 Tensor Cores (ops/linear/nvfp4/nvfp4_column_terms.h), in every call and at every width: a token's bits do not
+    // depend on the call. The prefix-cache signature names the route.
+    AttentionA4Residual,
+    // Muse Glimmer 1.5: the output head's activations as three NVFP4 terms under the column's own power-of-two scale, on the FP4 Tensor
+    // Cores (ops::rg16_head_terms) instead of exact 16-bit sums, in every call: a token's logits do not depend on the call.
+    HeadA4Residual3,
 };
 
-inline constexpr std::array<FastPath, 51> kFastPaths{
+inline constexpr std::array<FastPath, 52> kFastPaths{
     FastPath::PromptPv8,           FastPath::DecodeSplit64,
     FastPath::Q8SlicedK,           FastPath::GdnConvFused,
     FastPath::QsaPrepareFused,     FastPath::Fp8A8Pair,
@@ -372,7 +374,8 @@ inline constexpr std::array<FastPath, 51> kFastPaths{
     FastPath::PrefillGroups,       FastPath::PromptPv16,
     FastPath::PromptInt8Scores,    FastPath::Q8DualInt8,
     FastPath::Q8DualInt8Input,     FastPath::Bf16PromptMma,
-    FastPath::Mxfp4Bf16Prompt,     FastPath::PromptA4Residual};
+    FastPath::Mxfp4Bf16Prompt,     FastPath::AttentionA4Residual,
+    FastPath::HeadA4Residual3};
 
 [[nodiscard]] constexpr const char* fast_path_name(FastPath path) noexcept {
     switch (path) {
@@ -426,7 +429,8 @@ inline constexpr std::array<FastPath, 51> kFastPaths{
     case FastPath::Q8DualInt8Input: return "q8-dual-int8-input";
     case FastPath::Bf16PromptMma: return "bf16-prompt-mma";
     case FastPath::Mxfp4Bf16Prompt: return "mxfp4-bf16-prompt";
-    case FastPath::PromptA4Residual: return "prompt-a4-residual";
+    case FastPath::AttentionA4Residual: return "attention-a4-residual";
+    case FastPath::HeadA4Residual3: return "head-a4-residual-3";
     }
     return "unknown";
 }

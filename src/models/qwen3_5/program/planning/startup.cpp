@@ -1248,6 +1248,9 @@ WorkspacePlan build_workspace_plan(const SequencePlanImpl& plan) {
                             widest        = std::max(widest, ops::linear_swiglu_workspace_capacity_bytes(
                                                           p.weight.qtype, p.weight.n, p.weight.k, p.policy,
                                                           tokens, tokens));
+                            if (execution::dspine_gate_up_terms(p.weight, tokens)) {
+                                widest = std::max(widest, ops::linear_swiglu_terms_workspace_bytes(p.weight.k, tokens));
+                            }
                             const auto& down = block.mlp.down;
                             widest = std::max(widest, execution::dspine_fused_add(down.weight)
                                                           ? ops::linear_add_workspace_capacity_bytes(

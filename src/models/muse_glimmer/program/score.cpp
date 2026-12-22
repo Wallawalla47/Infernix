@@ -154,7 +154,7 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
                 Tensor out                = logits(count);
                 const Tensor from(static_cast<std::uint16_t*>(columns.p) + static_cast<std::size_t>(c) * kTargetHiddenSize, DType::BF16,
                                   {static_cast<int>(kTargetHiddenSize), static_cast<int>(count)});
-                trunk_.head(from, out, plan_.workspace.bind(backing_), device_.stream);
+                trunk_.head(from, out, plan_.spec.head_terms, plan_.workspace.bind(backing_), device_.stream);
                 ops::flag_invalid_logit_columns(out, kVocab, static_cast<std::int32_t*>(invalid.p), device_.stream);
                 for (const Columns* given : {&targets, &candidates}) {
                     if (given->rows == 0) { continue; }

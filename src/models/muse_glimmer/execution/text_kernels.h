@@ -13,6 +13,10 @@
 
 namespace infernix::models::muse_glimmer::kernels {
 
+// The most a value of rows [first, first + rows) of W x can reach, for any x = g * u with u a column of `gain`'s width whose mean
+// square is at most 1 and g = 1 + gain, as an offset RMS norm gives: max over the rows of sqrt(K) |w (1 + gain)|. Waits for the device.
+[[nodiscard]] float projection_bound(const Weight& w, int first, int rows, const Tensor& gain, cudaStream_t stream);
+
 // Rows ids[t] of the RG16 table, BF16.
 void embedding(const int* ids, const Weight& w, Tensor& out, cudaStream_t stream);
 void scale_free_rms(const Tensor& x, Tensor& out, float eps, cudaStream_t stream);

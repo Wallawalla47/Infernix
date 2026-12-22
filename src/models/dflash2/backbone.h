@@ -72,13 +72,18 @@ struct Geometry {
     // The format of the Q/K/V rows, which the context writer reads too, and of the feature and attention output
     // projections. NVFP4 outputs come with an NVFP4 MLP, and the Q8 Ops lack those drafters' shapes.
     QType projections = QType::Q8_G32_FP16, outputs = QType::Q8_G32_FP16;
-    // An NVFP4 MLP (Nvfp4GateUp::LinearThenSwiGlu) runs calls of at least this many columns, all rows together, with its
-    // activations in two 4-bit terms (LinearPolicy::AllowA4Residual) instead of 16 bits; 0: never.
-    std::int32_t mlp_terms_from = 0;
+    // The NVFP4 projections of the MLP, and of the attention, run calls of at least this many columns, all rows together, with their
+    // activations in two 4-bit terms (LinearPolicy::AllowA4Residual) instead of 16 bits: where that is faster. 0: never.
+    struct TermsFrom {
+        std::int32_t gate_up = 0, down = 0, attention = 0;
+    } terms_from;
 
-    [[nodiscard]] ops::LinearPolicy mlp_policy(std::int32_t columns, ops::LinearPolicy narrow = ops::LinearPolicy::A16Only) const noexcept {
-        return mlp_terms_from != 0 && columns >= mlp_terms_from ? ops::LinearPolicy::AllowA4Residual : narrow;
+    [[nodiscard]] static bool terms(QType stored, std::int32_t columns, std::int32_t from) noexcept {
+        return stored == QType::NVFP4 && from != 0 && columns >= from;
     }
+    [[nodiscard]] bool gate_up_terms(QType stored, std::int32_t columns) const noexcept { return terms(stored, columns, terms_from.gate_up); }
+    [[nodiscard]] bool down_terms(QType stored, std::int32_t columns) const noexcept { return terms(stored, columns, terms_from.down); }
+    [[nodiscard]] bool attention_terms(QType stored, std::int32_t columns) const noexcept { return terms(stored, columns, terms_from.attention); }
 };
 
 // Committed target features into the ring: `features` BF16 [F, width * rows] (row r's columns at r * width) through the

@@ -55,7 +55,8 @@ struct ProgramSpec {
     std::uint32_t copy_match = 12; // the fewest tokens a copy's source must share with the lane's end
     std::uint32_t pages  = 0; // of the global layers' pool
     std::uint32_t score_rows = 0; // the rows with logits a scoring Program computes at a time; 0: generation only
-    bool prompt_terms        = false; // prompt-a4-residual: a prompt's columns take TrunkCall::terms
+    bool terms               = false; // attention-a4-residual: TrunkCall::terms
+    bool head_terms          = false; // head-a4-residual-3: TrunkCall::head_terms
     bool int8_scores         = false; // prompt-int8-scores, over an INT8 history: TrunkCall::int8_scores
     bool pv8                 = false; // prompt-pv8, the same: TrunkCall::pv8
     bool lossless            = false; // --lossless: the trunk's exact route, every call eager

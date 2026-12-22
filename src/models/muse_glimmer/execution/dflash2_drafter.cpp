@@ -42,7 +42,7 @@ constexpr models::dflash2::Geometry kGeometry{.hidden        = H,
                                               .nvfp4_gate_up = models::dflash2::Nvfp4GateUp::LinearThenSwiGlu,
                                               .projections   = QType::NVFP4,
                                               .outputs       = QType::NVFP4,
-                                              .mlp_terms_from = 17}; // up to 16 columns 16 bits run at memory speed too
+                                              .terms_from    = {.gate_up = 16, .down = 17, .attention = 17}};
 
 Weight matrix(const artifact::MaterializedArtifact& storage, const artifact::ParameterReference& ref) {
     return device_native_weight(artifact::bind_view(ref, storage), 1.F);

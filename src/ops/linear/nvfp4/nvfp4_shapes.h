@@ -1,6 +1,8 @@
 #pragma once
+#include "infernix/ops/linear.h"
 #include "ops/linear/nvfp4/nvfp4_launch.h"
 #include "ops/linear/nvfp4/nvfp4_a4_plan.h"
+#include "ops/linear/nvfp4/nvfp4_column_terms.h"
 
 namespace infernix::ops::detail {
 struct Nvfp4LinearShape {
@@ -12,9 +14,16 @@ struct Nvfp4LinearShape {
     Nvfp4Launch invariant = nullptr;
     // Writes FP32 as well as BF16 outputs (a vocabulary head's logits).
     bool fp32_output = false;
-    // AllowA4Residual at every width (nvfp4_column_terms.cuh; null: that policy runs A16), and its workspace.
-    void (*residual)(const Tensor&, const Weight&, Tensor&, WorkspaceArena&, cudaStream_t) = nullptr;
-    std::size_t (*residual_bytes)(std::int32_t max_tokens)                                 = nullptr;
+    // AllowA4Residual (nvfp4_column_terms.h): the tiles over the row-major planes of up to `terms_row_major` columns. Wider calls
+    // take the tensor-map tile; below 0 the policy runs A16.
+    void (*terms)(const Weight&, const Nvfp4ColumnTerms&, Tensor&, cudaStream_t) = nullptr;
+    std::int32_t terms_row_major                                                 = -1;
+    std::int32_t terms_from = 1; // narrower calls run A16
+    int term_count          = kNvfp4ColumnTerms;
+
+    [[nodiscard]] bool takes_terms(LinearPolicy policy, std::int32_t tokens) const noexcept {
+        return allows_a4_residual(policy) && terms_row_major >= 0 && tokens >= terms_from;
+    }
 };
 
 // Nano MTP including the two history-only projections.
@@ -35,7 +44,7 @@ extern const Nvfp4LinearShape kNvfp4N16384K5120;
 extern const Nvfp4LinearShape kNvfp4N34816K5120;
 extern const Nvfp4LinearShape kNvfp4N5120K6144;
 extern const Nvfp4LinearShape kNvfp4N5120K17408;
-// The 27B output head (NVIDIA's NVFP4-QAD artifact): FP32 or BF16 logits, A16 only.
+// The 27B output head (NVIDIA's NVFP4-QAD artifact): FP32 or BF16 logits, 16-bit activations or three terms.
 extern const Nvfp4LinearShape kNvfp4N248320K5120;
 // A DSpine drafter's NVFP4 projections beyond the target's shapes (the 27B's: attention output, feature
 // projection), A16 only.
@@ -55,7 +64,7 @@ extern const Nvfp4LinearShape kNvfp4N39936K6656;
 extern const Nvfp4LinearShape kNvfp4N6656K19968;
 // Its DFlash2 drafter's feature projection, A16 only.
 extern const Nvfp4LinearShape kNvfp4N6656K33280;
-// Its vision tower's MLP up projection, A16 only.
+// Its vision tower's MLP up projection: 16-bit activations or three terms.
 extern const Nvfp4LinearShape kNvfp4N8960K1536;
 // Qwen4-35B-A3B's DSpine2 drafter's NVFP4 projections (recipe qwen4_35b_a3b_dspine2_nvfp4), A16 only.
 extern const Nvfp4LinearShape kNvfp4N8192K2048;

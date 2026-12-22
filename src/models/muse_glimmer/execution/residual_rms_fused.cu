@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "core/pdl.cuh"
 #include "ops/kernel/rmsnorm.cuh"
+#include "ops/linear/nvfp4/nvfp4_column_encode.cuh"
 
 #include <array>
 #include <cstddef>
@@ -12,6 +13,7 @@ namespace infernix::models::muse_glimmer::residual_rms {
 namespace {
 
 using BF = __nv_bfloat16;
+using Form = NextPlanes::Form;
 constexpr int threads = 256;
 constexpr int h = static_cast<int>(kTargetHiddenSize);
 constexpr int features_per_thread = h / threads;
@@ -22,11 +24,11 @@ static_assert(h % threads == 0 && sizeof(BF) == 2);
 // scratch trees prevent a fast warp overwriting the first tree before a slow warp reads it.
 //
 // Cut (--ablate): the normed branch y loses fl32(alpha c) d before the add, c = d . y summed in the same order.
-template <bool Cut>
+template <bool Cut, Form Planes>
 __global__ __launch_bounds__(threads)
 void post_residual_next(const BF* __restrict__ branch, const BF* __restrict__ post_gain,
                         BF* __restrict__ residual, const BF* __restrict__ next_gain,
-                        BF* __restrict__ next, int d, float post_eps, float next_eps, ops::DirectionCut cut) {
+                        BF* __restrict__ next, int d, float post_eps, float next_eps, ops::DirectionCut cut, NextPlanes planes) {
     pdl::enter();
     const auto tid = static_cast<int>(threadIdx.x);
     const auto base = static_cast<std::size_t>(blockIdx.x) * h;
@@ -81,9 +83,40 @@ void post_residual_next(const BF* __restrict__ branch, const BF* __restrict__ po
 #pragma unroll
     for (int j = 0; j < features_per_thread; ++j) {
         const int feature = tid + j * threads;
-        next[base + feature] = __float2bfloat16_rn(ops::rmsnorm_epilogue<ops::RmsEpilogue::Offset>(
+        hold[j] = __float2bfloat16_rn(ops::rmsnorm_epilogue<ops::RmsEpilogue::Offset>(
             __bfloat162float(hold[j]), next_inv, __bfloat162float(next_gain[feature]), 0.F));
+        next[base + feature] = hold[j];
     }
+    if constexpr (Planes != Form::None) {
+        __shared__ __align__(16) BF row[h]; // a group's values are 16 threads'
+#pragma unroll
+        for (int j = 0; j < features_per_thread; ++j) { row[tid + j * threads] = hold[j]; }
+        __syncthreads();
+        if constexpr (Planes == Form::Codes) {
+            const auto token = static_cast<std::int64_t>(blockIdx.x);
+            for (int group = tid; group < h / 16; group += threads) {
+                const auto code = ops::detail::quantize_nvfp4_k16<true>(row + group * 16, planes.divisor);
+                ops::store_vec(planes.codes.codes + token * (h / 2) + group * 8, make_uint2(code.codes_lo, code.codes_hi));
+                planes.codes.scales[token * (h / 16) + group] = code.scale;
+            }
+        } else {
+            constexpr auto layout = Planes == Form::Terms ? ops::detail::Nvfp4ScaleLayout::RowMajor : ops::detail::kNvfp4ColumnTermsTiled;
+            ops::detail::encode_nvfp4_column<h, ops::detail::kNvfp4ColumnTerms, layout>(
+                planes.terms, static_cast<int>(blockIdx.x), 0.F, [&](int group, std::uint32_t(&words)[8]) {
+                    const uint4 low = ops::load_vec<uint4>(row + group * 16), high = ops::load_vec<uint4>(row + group * 16 + 8);
+                    words[0] = low.x, words[1] = low.y, words[2] = low.z, words[3] = low.w;
+                    words[4] = high.x, words[5] = high.y, words[6] = high.z, words[7] = high.w;
+                });
+        }
+    }
+}
+
+template <bool Cut>
+auto kernel_for(Form form) {
+    return form == Form::None    ? post_residual_next<Cut, Form::None>
+           : form == Form::Terms ? post_residual_next<Cut, Form::Terms>
+           : form == Form::Codes ? post_residual_next<Cut, Form::Codes>
+                                 : post_residual_next<Cut, Form::TiledTerms>;
 }
 
 bool shape(const Tensor& t, int width, int rows) {
@@ -100,7 +133,7 @@ bool overlaps(const Tensor& a, const Tensor& b) {
 } // namespace
 
 Receipt try_fused(const Tensor& branch, const Tensor& post_gain, Tensor& residual, const Tensor& next_gain,
-                  Tensor& next, int capability, cudaStream_t stream, const ops::DirectionCut& cut) {
+                  Tensor& next, int capability, cudaStream_t stream, const ops::DirectionCut& cut, const NextPlanes& planes) {
     const auto rows = branch.ne[1];
     const auto route = select(branch.ne[0], rows, capability);
     if (route != Route::Fused) { return {route}; }
@@ -121,11 +154,15 @@ Receipt try_fused(const Tensor& branch, const Tensor& post_gain, Tensor& residua
                          !(cut.alpha <= 4.F) || cut.width < 1 || (cut.lane_on != nullptr && cut.slots == nullptr))) {
         throw std::invalid_argument("Muse fused residual RMS: an invalid cut");
     }
-    const auto kernel = cut.active() ? post_residual_next<true> : post_residual_next<false>;
+    if (planes.form == Form::Codes ? !planes.codes.codes || !planes.codes.scales || planes.codes.terms != 1 || !(planes.divisor > 0.F)
+                                   : planes.form != Form::None && (!planes.terms.codes || !planes.terms.scales || !planes.terms.inverse)) {
+        throw std::invalid_argument("Muse fused residual RMS: no planes for the encoded output");
+    }
+    const auto kernel = cut.active() ? kernel_for<true>(planes.form) : kernel_for<false>(planes.form);
     CUDA_CHECK(pdl::launch_consumer({dim3(rows), dim3(threads), 0, stream}, kernel,
         static_cast<const BF*>(branch.data), static_cast<const BF*>(post_gain.data),
         static_cast<BF*>(residual.data), static_cast<const BF*>(next_gain.data),
-        static_cast<BF*>(next.data), static_cast<int>(branch.ne[0]), kPostEps, kNextEps, cut));
+        static_cast<BF*>(next.data), static_cast<int>(branch.ne[0]), kPostEps, kNextEps, cut, planes));
     return {Route::Fused, static_cast<std::uint32_t>(rows), 1};
 }
 

@@ -9,6 +9,27 @@
 namespace infernix::models::muse_glimmer {
 using namespace lora_layout;
 
+float lora_value_bound(const LoraBinding& binding, std::uint32_t layer, std::span<const float> gain) {
+    constexpr std::size_t kValue = 2;
+    static_assert(kLoraProjections[kValue].first_row == (kTargetQueryHeads + kTargetKvHeads) * kTargetHeadDim);
+    if (!binding.layers.at(layer)[kValue]) { return 0.F; }
+    const artifact::PeftLoraModule& m = binding.adapter->modules()[*binding.layers[layer][kValue]];
+    const std::vector<float> a = binding.adapter->file().read_f32(m.a_tensor), b = binding.adapter->file().read_f32(m.b_tensor);
+    const std::size_t in = kLoraProjections[kValue].in;
+    if (gain.size() != in) { throw std::logic_error("--lora: a value bound under another norm's gain"); }
+    double shrink = 0.0, widest = 0.0;
+    for (std::size_t i = 0; i < a.size(); ++i) {
+        const double v = static_cast<double>(a[i]) * (1.0 + gain[i % in]);
+        shrink += v * v;
+    }
+    for (std::size_t row = 0; row < b.size() / m.rank; ++row) {
+        double sum = 0.0;
+        for (std::size_t j = 0; j < m.rank; ++j) { sum += static_cast<double>(b[row * m.rank + j]) * b[row * m.rank + j]; }
+        widest = std::max(widest, sum);
+    }
+    return static_cast<float>(std::fabs(static_cast<double>(m.scale)) * std::sqrt(widest * shrink * static_cast<double>(in)));
+}
+
 LoraTerms::LoraTerms(const LoraBinding& binding) : memory_(binding.device_bytes()) {
     auto* const base   = static_cast<std::byte*>(memory_.p);
     std::size_t cursor = 0;

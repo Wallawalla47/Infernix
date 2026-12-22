@@ -4,7 +4,6 @@
 #include "ops/linear/nvfp4/nvfp4_shapes.h"
 #include "ops/linear/nvfp4/nvfp4_launch.cuh"
 #include "ops/linear/nvfp4/nvfp4_instances.cuh"
-#include "ops/linear/nvfp4/nvfp4_column_terms.cuh"
 
 namespace infernix::ops::detail {
 namespace {
@@ -32,22 +31,9 @@ void launch_a16(const Tensor& x, const Weight& w, Tensor& y, cudaStream_t stream
     select_a16(x.ne[1])(x, w, y, stream);
 }
 
-// The tensor-map GEMM at every width: only prompt widths gain by it.
-void launch_residual(const Tensor& x, const Weight& w, Tensor& y, WorkspaceArena& workspace, cudaStream_t stream) {
-    constexpr int K  = Geometry::kInputRows;
-    auto scope       = workspace.scope();
-    const auto terms = allocate_nvfp4_column_terms(workspace, x.ne[1], K, kNvfp4ColumnTerms);
-    launch_nvfp4_column_terms_encode<K, kNvfp4ColumnTerms, kNvfp4ColumnTermsTiled>(x, terms, stream);
-    launch_nvfp4_column_terms_tma(w, terms, y, stream);
-}
-std::size_t residual_bytes(std::int32_t tokens) {
-    WorkspaceLayoutBuilder layout;
-    (void)allocate_nvfp4_column_terms(layout, tokens, Geometry::kInputRows, kNvfp4ColumnTerms);
-    return layout.peak_bytes(1);
-}
-
 bool uses_a4(std::int32_t, std::int32_t) { return false; }
 } // namespace
 
-const Nvfp4LinearShape kNvfp4N6656K33280{6656, 33280, launch_a16, nullptr, uses_a4, nullptr, false, launch_residual, residual_bytes};
+const Nvfp4LinearShape kNvfp4N6656K33280{6656, 33280, launch_a16, nullptr, uses_a4, nullptr, false, nullptr,
+                                         0}; // AllowA4Residual on the tensor-map tile at every width: only prompt widths gain by it
 } // namespace infernix::ops::detail

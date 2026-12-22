@@ -6,6 +6,7 @@
 #include "ops/linear/nvfp4/nvfp4_shapes.h"
 #include "ops/linear/nvfp4/nvfp4_launch.cuh"
 #include "ops/linear/nvfp4/nvfp4_instances.cuh"
+#include "ops/linear/nvfp4/nvfp4_column_terms.cuh"
 
 namespace infernix::ops::detail {
 namespace {
@@ -28,8 +29,16 @@ void launch_a16(const Tensor& x, const Weight& w, Tensor& y, cudaStream_t stream
     select_a16(x.ne[1])(x, w, y, stream);
 }
 
+// AllowA4Residual (nvfp4_column_terms.h): the drafter's blocks of several lanes.
+void launch_terms(const Weight& w, const Nvfp4ColumnTerms& x, Tensor& y, cudaStream_t stream) {
+    constexpr int K = Geometry::kInputRows;
+    if (y.ne[1] <= 16) return launch_nvfp4_column_terms_tile<K, 16, 64, 256, 1, 4, 3, 2>(w, x, y, stream);
+    if (y.ne[1] <= 32) return launch_nvfp4_column_terms_tile<K, 32, 64, 256, 2, 4, 3, 2>(w, x, y, stream);
+    launch_nvfp4_column_terms_tile<K, 64, 64, 256, 4, 2, 3, 1>(w, x, y, stream);
+}
+
 bool uses_a4(std::int32_t, std::int32_t) { return false; }
 } // namespace
 
-const Nvfp4LinearShape kNvfp4N2304K6912{2304, 6912, launch_a16, nullptr, uses_a4};
+const Nvfp4LinearShape kNvfp4N2304K6912{2304, 6912, launch_a16, nullptr, uses_a4, nullptr, false, launch_terms, 128};
 } // namespace infernix::ops::detail
