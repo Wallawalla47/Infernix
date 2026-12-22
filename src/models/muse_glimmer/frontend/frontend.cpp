@@ -54,8 +54,47 @@ std::string_view role_name(ChatRole role) {
     throw std::invalid_argument("unknown Muse Glimmer chat role");
 }
 
-bool effort_ok(std::string_view effort) {
-    return effort == "low" || effort == "medium" || effort == "high" || effort == "xhigh";
+// The template's effort for one the client may name: the nearest it takes (docs/serving.md; it raises for any other). It always
+// reasons, so no reasoning is its lowest effort, as enable_thinking false is.
+std::string template_effort(std::string_view effort) {
+    if (effort == "none" || effort == "minimal") { return "low"; }
+    if (effort == "max") { return "xhigh"; }
+    if (effort != "low" && effort != "medium" && effort != "high" && effort != "xhigh") {
+        throw std::invalid_argument("Muse supports low, medium, high, xhigh reasoning effort");
+    }
+    return std::string(effort);
+}
+
+// JSON as the template's tojson writes it: a space after each comma and colon.
+std::string spaced_json(const Json& value) {
+    if (!value.is_structured() || value.empty()) { return value.dump(); }
+    std::string out;
+    for (const auto& [key, item] : value.items()) {
+        out += out.empty() ? "" : ", ";
+        if (value.is_object()) { out += Json(key).dump() + ": "; }
+        out += spaced_json(item);
+    }
+    return value.is_object() ? "{" + out + "}" : "[" + out + "]";
+}
+
+// The declarations a message loads (MessagePartKind::LoadedTools), a line each as the template's own tool section writes one
+// (fn_line). That section stands in the system turn alone, so tools that arrive later are declared in the message that brings them.
+std::string loaded_tools(const MessagePart& part) {
+    std::string out = "These functions are now also available, in JSONSchema format:";
+    for (const std::string& raw : part.tool_jsons) {
+        const Json tool = object(raw, "Muse Glimmer tool declaration");
+        const Json& fn  = tool.contains("function") ? tool["function"] : tool;
+        const auto given = [&](const char* key, Json otherwise) {
+            const auto at = fn.find(key);
+            return at == fn.end() || at->is_null() ? std::move(otherwise) : *at;
+        };
+        Json line{{"name", given("name", "")}, {"description", given("description", "")}, {"parameters", given("parameters", Json::object())}};
+        Json& parameters = line["parameters"];
+        if (parameters.is_object() && parameters.empty()) { parameters = {{"type", "object"}, {"properties", Json::object()}}; }
+        if (parameters.is_object() && !parameters.contains("additionalProperties")) { parameters["additionalProperties"] = false; }
+        out += "\n" + spaced_json(line);
+    }
+    return out;
 }
 
 bool valid_date(std::string_view value) {
@@ -113,11 +152,13 @@ void register_tool(ToolDeclarations& out, const Json& entry, std::size_t index, 
     }
     const auto name = std::string(prefix) + short_name;
     if (std::ranges::find(withdrawn, name) != withdrawn.end()) { return; }
-    const auto schema = fn.contains("parameters") ? fn["parameters"].dump() : std::string{};
+    // A null member is an absent one: the API takes such tools and passes the client's own object on.
+    const auto schema = fn.contains("parameters") && !fn["parameters"].is_null() ? fn["parameters"].dump() : std::string{};
     if (!out.schemas.emplace(name, schema).second) {
         throw std::invalid_argument("duplicate Muse Glimmer callable tool " + name);
     }
-    out.tools.push_back({name, schema, fn.value("strict", false), index});
+    const bool strict = fn.contains("strict") && fn["strict"].is_boolean() && fn["strict"].get<bool>();
+    out.tools.push_back({name, schema, strict, index});
 }
 
 Json rendered_message(const ChatMessage& message, const PromptOptions& opts,
@@ -148,12 +189,17 @@ Json rendered_message(const ChatMessage& message, const PromptOptions& opts,
             typed_content.push_back({{"type", type}});
             continue;
         }
-        if (part.kind == MessagePartKind::LoadedTools) { unsupported("mid-conversation tool loading"); }
+        std::string loaded;
+        if (part.kind == MessagePartKind::LoadedTools) {
+            loaded = (typed ? !typed_content.empty() : !content.empty()) ? "\n\n" : ""; // apart from what the message already says
+            loaded += loaded_tools(part);
+        }
+        const std::string& text = part.kind == MessagePartKind::LoadedTools ? loaded : part.text;
         if (typed) {
-            typed_content.push_back({{"type", "text"}, {"text", part.text}});
+            typed_content.push_back({{"type", "text"}, {"text", text}});
             source.media.emplace_back();
         } else {
-            content += part.text;
+            content += text;
             source.ends.push_back(content.size());
         }
     }
@@ -213,17 +259,13 @@ Document context(const PromptInput& input, bool add_generation, std::vector<cons
         }
     }
     if (opts.reasoning_effort) {
-        const auto name = reasoning_effort_name(*opts.reasoning_effort);
-        if (!effort_ok(name)) { throw std::invalid_argument("Muse supports low, medium, high, xhigh reasoning effort"); }
-        variables["reasoning_effort"] = name;
+        variables["reasoning_effort"] = reasoning_effort_name(*opts.reasoning_effort);
     } else if (opts.enable_thinking == false && !variables.contains("reasoning_effort")) {
-        variables["reasoning_effort"] = "low"; // the template has no effort without reasoning
+        variables["reasoning_effort"] = "none";
     }
     if (variables.contains("reasoning_effort")) {
-        const auto& effort = variables["reasoning_effort"];
-        if (!effort.is_string() || !effort_ok(effort.get_ref<const std::string&>())) {
-            throw std::invalid_argument("Muse supports low, medium, high, xhigh reasoning effort");
-        }
+        auto& effort = variables["reasoning_effort"];
+        effort       = template_effort(effort.is_string() ? effort.get<std::string>() : std::string());
     }
     variables["bos_token"] = "<|begin_of_text|>";
     variables["add_generation_prompt"] = add_generation && opts.continuation == PromptContinuationMode::NewAssistantTurn;
@@ -337,6 +379,10 @@ auto media_step(F&& step) {
         return step();
     } catch (const RequestError&) {
         throw;
+    } catch (const media::decode::Error& error) {
+        throw RequestError(error.kind() == media::decode::ErrorKind::BudgetExceeded ? RequestErrorKind::MediaBudgetExceeded
+                                                                                    : RequestErrorKind::InvalidMedia,
+                           std::string("Muse Glimmer media: ") + error.what());
     } catch (const std::length_error& error) {
         throw RequestError(RequestErrorKind::MediaBudgetExceeded, std::string("Muse Glimmer media: ") + error.what());
     } catch (const std::invalid_argument& error) {
@@ -375,7 +421,8 @@ struct Frontend::Impl {
     StopPolicy defaults{{kEos, kEndTurn}, {}, true, false};
     std::shared_ptr<const std::vector<TokenId>> thinking_close, thinking_answer;
     std::vector<TokenId> system_role, developer_role; // their headers
-    std::uint32_t thinking_open_tokens = 0;
+    std::uint32_t thinking_open_tokens = 0, reasoning_opener_tokens = 0;
+    bool exact_budget;
     std::size_t grammar_cache_bytes;
     bool vision;
     std::size_t media_live_bytes;
@@ -396,7 +443,7 @@ struct Frontend::Impl {
               source.tokenizer_json, source.tokenizer_config_json, source.generation_config_json,
               text::TokenizerPipeline::MuseGlimmer})),
           prompt_template(source.chat_template, "Muse Glimmer 1.5 chat_template.jinja"),
-          max_context(options.max_context), grammar_cache_bytes(options.grammar_cache_bytes),
+          max_context(options.max_context), exact_budget(options.exact_budget), grammar_cache_bytes(options.grammar_cache_bytes),
           vision(options.vision), media_live_bytes(options.media_live_bytes),
           ngram_archive(options.ngram_archive) {
         if (max_context == 0 || max_context > 1048576 || !tokenizer->has_exact_token_domain(202048)) {
@@ -437,6 +484,7 @@ struct Frontend::Impl {
         thinking_close       = std::make_shared<const std::vector<TokenId>>(std::move(close));
         thinking_answer      = std::make_shared<const std::vector<TokenId>>(std::move(answer));
         thinking_open_tokens = static_cast<std::uint32_t>(plain(" to=self").size()) + 1;
+        reasoning_opener_tokens = static_cast<std::uint32_t>(plain("assistant to=self").size()) + 3; // and <|eom|>, <|start|>, <|message|>
         system_role          = plain("system");
         developer_role       = plain("developer");
     }
@@ -865,7 +913,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
         const std::optional<OutputConstraint>& constraint, const ToolChoice& tool_choice) const {
     if (output.tolerant_tool_calls) { unsupported("tolerant tool-call parsing"); }
     const auto& data = prompt.data();
-    const auto tools = data.raw_prompt ? std::nullopt : select_tool_policy(data.tools.get(), tool_choice);
+    const auto tools = data.raw_prompt ? std::nullopt : select_tool_policy(data.tools.get(), tool_choice, constraint.has_value());
     if (data.answer_opened && (constraint || tools)) {
         // The grammars frame a whole turn; a prompt that opened the answer takes token constraints only.
         throw std::invalid_argument("a prompt that opens the answer takes no output constraint or tool policy");
@@ -911,6 +959,8 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
                           .thinking_close       = impl_->thinking_close,
                           .thinking_answer      = impl_->thinking_answer,
                           .thinking_open_tokens = impl_->thinking_open_tokens,
+                          .reasoning_opener_tokens = impl_->reasoning_opener_tokens,
+                          .exact_budget         = impl_->exact_budget,
                           .grammar              = std::move(matcher)});
 }
 

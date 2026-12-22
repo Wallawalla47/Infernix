@@ -56,6 +56,8 @@ public:
         // reasons again all the same, the same markers and the answer's opener.
         std::shared_ptr<const std::vector<TokenId>> thinking_close, thinking_answer;
         std::uint32_t thinking_open_tokens = 0; // of ` to=self<|message|>`
+        std::uint32_t reasoning_opener_tokens = 0; // of `<|eom|><|start|>assistant to=self<|message|>`: what opens it inside another message
+        bool exact_budget = false; // the reproducible route: where the budget closes never depends on a round's drafts
         // The turn's matcher (constraints.h), or null: the turn is free. It reads every token the session commits.
         std::shared_ptr<text::GrammarSession> grammar;
     };

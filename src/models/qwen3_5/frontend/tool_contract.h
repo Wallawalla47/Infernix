@@ -71,7 +71,8 @@ struct ToolCallOutputContract {
     bool required    = false;
     bool parallel    = true;
     // The client knows tools the request does not declare (PromptOptions::open_tool_names): a
-    // well-formed call to an undeclared name is the client's to judge, so the parser keeps it a call.
+    // well-formed call to an undeclared name is the client's to judge, so the parser keeps it a call, and the
+    // constrained route lets the model write one: any name, then parameters as a non-strict tool's.
     bool open_names  = false;
     // PromptOptions::declared_parameter_names: on the constrained route a non-strict tool that declares
     // parameters names only those, each once and in any order, and a raw value keeps a

@@ -329,6 +329,54 @@ struct Frontend::Impl {
         return out;
     }
 
+    // The messages as the encoding takes them; nothing when it takes them as they are. A media part of a copy keeps its
+    // kind alone (the encoding reads the image's grid).
+    //   - Tools a message loads (MessagePartKind::LoadedTools) become text: [AVAILABLE_TOOLS] stands once, before the first
+    //     user message, so later declarations are written where they arrive, in that block's JSON.
+    //   - The native encoding (the reference's validation) takes no system message after a reply or a tool result: such a
+    //     one keeps its text and place under the user role (docs/serving.md, mid-conversation system messages).
+    [[nodiscard]] std::vector<ChatMessage> adapted(const std::vector<ChatMessage>& messages) const {
+        std::vector<ChatMessage> out;
+        const auto copy = [&](std::size_t i) -> ChatMessage& {
+            if (out.empty()) {
+                out.reserve(messages.size());
+                for (const ChatMessage& m : messages) {
+                    ChatMessage& target     = out.emplace_back();
+                    target.role             = m.role;
+                    target.reasoning_content = m.reasoning_content;
+                    target.tool_calls       = m.tool_calls;
+                    target.tool_call_id     = m.tool_call_id;
+                    for (const MessagePart& part : m.parts) {
+                        MessagePart& kept = target.parts.emplace_back();
+                        kept.kind         = part.kind;
+                        kept.text         = part.text;
+                        kept.media.kind   = part.media.kind;
+                    }
+                }
+            }
+            return out[i];
+        };
+        for (std::size_t i = 0; i < messages.size(); ++i) {
+            const ChatMessage& message = messages[i];
+            for (std::size_t p = 0; p < message.parts.size(); ++p) {
+                if (message.parts[p].kind != MessagePartKind::LoadedTools) { continue; }
+                MessagePart& part = copy(i).parts[p];
+                const bool apart  = std::any_of(message.parts.begin(), message.parts.begin() + static_cast<std::ptrdiff_t>(p),
+                                                [](const MessagePart& before) {
+                                                   return before.kind != MessagePartKind::Text || !before.text.empty();
+                                               });
+                part.kind = MessagePartKind::Text;
+                part.text = (apart ? "\n\n" : "") + std::string("These tools are now also available:\n") +
+                            available_tools_json(message.parts[p].tool_jsons);
+            }
+            const bool instruction = message.role == ChatRole::System || message.role == ChatRole::Developer;
+            if (tmpl || !instruction || i == 0) { continue; }
+            const ChatRole previous = out.empty() ? messages[i - 1].role : out[i - 1].role;
+            if (previous == ChatRole::Assistant || previous == ChatRole::Tool) { copy(i).role = ChatRole::User; }
+        }
+        return out;
+    }
+
     // The request's ids and generated flags. Next-turn history (the Engine's idle prefill of a finished turn): the
     // messages end with the reply, and probe messages follow it as the next request will (one empty tool result per call
     // when the reply calls tools, else an empty user message); the ids are cut after the probe's opener, [TOOL_RESULTS]
@@ -354,7 +402,9 @@ struct Frontend::Impl {
                 found.media.push_back(&part.media);
             }
         }
-        ChatRequest request{.messages   = input.messages,
+        const std::vector<ChatMessage> changed    = adapted(input.messages);
+        const std::vector<ChatMessage>& messages  = changed.empty() ? input.messages : changed;
+        ChatRequest request{.messages   = messages,
                             .tool_jsons = options.tool_jsons,
                             .effort     = resolve_effort(options),
                             .whole_chat = whole_chat,
@@ -377,7 +427,7 @@ struct Frontend::Impl {
             if (input.messages.empty() || input.messages.back().role != ChatRole::Assistant) {
                 throw std::invalid_argument("next-turn history requires messages ending with an assistant reply");
             }
-            probed = input.messages;
+            probed = messages;
             const ChatMessage reply = probed.back();
             if (reply.tool_calls.empty()) {
                 probed.push_back(ChatMessage{.role = ChatRole::User, .parts = {MessagePart{.text = {}}}});
@@ -726,7 +776,9 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
     const std::shared_ptr<const PromptTools>& tools = prompt.data().tools;
     // The constrained route (constraints.h): a content constraint, a tool policy, or both.
     const std::vector<DeclaredTool> none;
-    const std::optional<ToolPolicy> policy = select_tool_policy(tools != nullptr ? tools->tools : none, tool_choice);
+    const std::optional<ToolPolicy> policy = select_tool_policy(tools != nullptr ? tools->tools : none,
+                                                                tools != nullptr && tools->open, tool_choice,
+                                                                constraint.has_value());
     std::shared_ptr<text::GrammarSession> matcher;
     if ((constraint || policy) && prompt.data().answer_opened) {
         // The grammars frame a whole turn, reasoning first; an opened answer (/v1/decide) takes token constraints only.

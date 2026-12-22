@@ -28,6 +28,7 @@ struct FrontendOptions {
     bool vision                  = false; // images and videos are accepted
     std::size_t media_live_bytes = 2ULL << 30; // the patches of one prompt's media
     bool ngram_archive           = false; // prompts name their messages for the session's copy archive
+    bool exact_budget            = false; // OutputSession::Settings::exact_budget
 };
 
 struct PreparedPromptData {

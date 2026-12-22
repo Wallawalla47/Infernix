@@ -281,6 +281,64 @@ int main() {
             check(frontend.prepare(PromptInput{.messages = hi}).data().tools == nullptr, "no tools, nothing callable");
         }
 
+        // Tools a message loads are written where they arrive, in [AVAILABLE_TOOLS]' JSON, and later turns are accepted.
+        {
+            const std::string late = R"({"type": "function", "function": {"name": "late_tool", "description": "Runs late.", "parameters": {"type": "object"}}})";
+            PromptInput input{.messages = {msg(ChatRole::User, "q"), call_reply("abc123def", "get_weather"), tool_result("abc123def", "one match")},
+                              .options  = {.tool_jsons = {kWeather}, .deferred_tool_jsons = {late}}};
+            const auto before = frontend.encode(input).ids;
+            infernix::MessagePart part;
+            part.kind       = infernix::MessagePartKind::LoadedTools;
+            part.tool_jsons = {late};
+            input.messages.back().parts.push_back(part);
+            const m5::Frontend custom({.tokenizer = tokenizer}, {.max_context = 4096, .chat_template = kTemplate});
+            for (const m5::Frontend* f : {&frontend, &custom}) {
+                const auto ids  = f->encode(input).ids;
+                const auto text = f->detokenize_bytes(ids);
+                check(text.find("one match\n\nThese tools are now also available:\n[{\"type\": \"function\", \"function\": {\"name\": "
+                                "\"late_tool\", \"description\": \"Runs late.\"") != std::string::npos,
+                      "a loaded tool is declared in the message that brings it");
+                check(std::equal(before.begin(), before.end() - 1, ids.begin()), "a loaded tool changed the prompt before it");
+                PromptInput next = input;
+                next.messages.push_back(msg(ChatRole::Assistant, "Done.", "ok"));
+                next.messages.push_back(msg(ChatRole::User, "again"));
+                check(is_prefix(ids, f->encode(next).ids), "a later turn continues the prompt");
+            }
+        }
+
+        // A system or developer message after a tool result or a reply keeps its text and place under the user role; elsewhere it
+        // stays a system message.
+        {
+            const auto body = [&](std::vector<ChatMessage> messages) {
+                return frontend.encode(PromptInput{.messages = std::move(messages), .options = {.tool_jsons = {kWeather}}}).ids;
+            };
+            const std::vector<ChatMessage> called{msg(ChatRole::User, "q"), call_reply("abc123def", "get_weather"), tool_result("abc123def", "sunny")};
+            const std::vector<ChatMessage> replied{msg(ChatRole::User, "q"), msg(ChatRole::Assistant, "A.", "r")};
+            for (const auto& history : {called, replied}) {
+                for (const ChatRole role : {ChatRole::System, ChatRole::Developer}) {
+                    auto with = history, as_user = history;
+                    with.push_back(msg(role, "Mind the budget."));
+                    as_user.push_back(msg(ChatRole::User, "Mind the budget."));
+                    check(body(with) == body(as_user), "an instruction after a tool result or a reply is a user message");
+                    with.push_back(msg(ChatRole::User, "Go on."));
+                    as_user.push_back(msg(ChatRole::User, "Go on."));
+                    check(body(with) == body(as_user), "a user message after it");
+                }
+            }
+            const auto kept = body({msg(ChatRole::User, "q"), msg(ChatRole::System, "Mind the budget.")});
+            check(std::find(kept.begin(), kept.end(), t.system) != kept.end(), "an instruction after a user message stays one");
+        }
+
+        // Null members of a tool are absent ones.
+        {
+            const auto with = [&](const std::string& tool) {
+                return frontend.encode(PromptInput{.messages = hi, .options = {.tool_jsons = {tool}}}).ids;
+            };
+            check(with(R"({"type": "function", "function": {"name": "t", "description": null, "parameters": null, "strict": null}})") ==
+                      with(R"({"type": "function", "function": {"name": "t"}})"),
+                  "null members of a tool");
+        }
+
         // Refusals of what later slices build, and the context limit.
         {
             // The answer opener (/v1/decide; owner decision 2026-12-18): the empty [THINK][/THINK] ends the prompt;

@@ -1,10 +1,12 @@
 // Inkling 2's turn grammar validates a supplied JSON answer schema under every tool policy (RX-424), on a synthetic
 // vocabulary (CPU only, no artifact): a required (or named) tool choice never answers, yet an invalid schema is still the
-// request's error, the same one auto reports; a valid schema is accepted under each policy.
+// request's error, the same one auto reports; a valid schema is accepted under each policy. The policy selection: open tool names
+// admit calls to any other name, and a JSON answer beside tools leaves the calls open in either constraint mode.
 
 #include "models/inkling2/frontend/constraints.h"
 
 #include <iostream>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -47,6 +49,68 @@ Outcome compile(infernix::text::GrammarCompiler& compiler, const ink::OutputMark
     return outcome;
 }
 
+// Whether the turn's grammar takes `text`, its markers written as single letters after a backslash.
+bool takes(infernix::text::GrammarCompiler& compiler, const ink::OutputMarkers& markers, const ink::ToolPolicy& policy,
+           const std::optional<OutputConstraint>& answer, const std::string& text) {
+    const auto session = ink::compile_turn_grammar(compiler, markers, answer, &policy, infernix::text::GrammarCompiler::Compile::Now);
+    std::vector<std::int32_t> tokens;
+    for (std::size_t i = 0; i < text.size(); ++i) {
+        if (text[i] != '\\') { tokens.push_back(static_cast<unsigned char>(text[i])); continue; }
+        switch (text[++i]) {
+        case 'm': tokens.push_back(markers.message_model); break;
+        case 'c': tokens.push_back(markers.tool_call); break;
+        case 'e': tokens.push_back(markers.end_message); break;
+        default: tokens.push_back('\\'); tokens.push_back(static_cast<unsigned char>(text[i])); break;
+        }
+    }
+    tokens.push_back(markers.end_of_turn);
+    std::vector<std::uint32_t> words(session->mask_words());
+    for (const std::int32_t token : tokens) {
+        if (session->masks({}, words) != 0 || (words[token / 32] >> (token % 32) & 1U) == 0) { return false; }
+        session->accept(token);
+        session->confirm();
+    }
+    return true;
+}
+
+void open_names(infernix::text::GrammarCompiler& compiler, const ink::OutputMarkers& markers) {
+    ink::ToolNames declared;
+    declared.declared = {"look", "lookup"};
+    declared.tools.push_back({.name = "look"});
+    declared.tools.push_back({.name = "lookup", .strict = true, .declaration_index = 1});
+    declared.tools.back().parameters = R"({"type":"object","properties":{"n":{"type":"integer"}},"required":["n"],"additionalProperties":false})";
+    const auto call = [](const std::string& name, const std::string& args, const std::string& header = {}) {
+        return "\\m" + header + "\\c{\"name\": \"" + name + "\", \"args\": " + args + "}\\e";
+    };
+    const infernix::ToolChoice basic, automatic{.constraints = infernix::ToolConstraintMode::Automatic};
+    const auto closed = ink::select_tool_policy(&declared, basic, false);
+    declared.open     = true;
+    const auto open   = ink::select_tool_policy(&declared, basic, false);
+    check(closed && !closed->open && open && open->open, "the policies");
+    const std::string any = R"({"q": [1, {"b": null}]})";
+    for (const char* name : {"mcp__a__b", "loo", "looks", "lookups", "x"}) {
+        check(takes(compiler, markers, *open, {}, call(name, any)) && takes(compiler, markers, *open, {}, call(name, any, name)),
+              std::string("an undeclared tool cannot be called: ") + name);
+        check(!takes(compiler, markers, *closed, {}, call(name, any)), std::string("a closed set admits another name: ") + name);
+    }
+    check(takes(compiler, markers, *open, {}, call("look", any)) && takes(compiler, markers, *open, {}, call("lookup", R"({"n": 3})")),
+          "a declared tool beside open names");
+    check(!takes(compiler, markers, *open, {}, call("lookup", any)), "a strict tool lost its schema to an open name");
+    check(!takes(compiler, markers, *open, {}, call("", any)) && !takes(compiler, markers, *open, {}, call("a b", any)), "a malformed name");
+    infernix::ToolChoice named;
+    named.allowed_names = std::vector<std::string>{"look"};
+    infernix::ToolChoice never;
+    never.mode = infernix::ToolChoiceMode::None;
+    check(!ink::select_tool_policy(&declared, named, false)->open && !ink::select_tool_policy(&declared, never, false)->open,
+          "a choice that names tools, or none, leaves no open name");
+    declared.open = false;
+    declared.tools.pop_back(); // the strict one, whose calls no mode leaves free
+    check(!ink::select_tool_policy(&declared, automatic, false), "free calls without a constrained answer");
+    const auto beside = ink::select_tool_policy(&declared, automatic, true);
+    check(beside && takes(compiler, markers, *beside, OutputConstraint::json_object(), call("look", any)),
+          "a JSON answer took the calls away");
+}
+
 } // namespace
 
 int main() {
@@ -86,6 +150,7 @@ int main() {
         const Outcome after_valid = compile(compiler, markers, other_invalid, true);
         check(after_valid.refused && after_valid.pointer == "/properties/a/type",
               "required: an invalid schema after a cached valid one is refused at its own location");
+        open_names(compiler, markers);
     } catch (const std::exception& error) {
         std::cerr << "FAIL: unexpected exception: " << error.what() << '\n';
         ++failures;

@@ -52,7 +52,7 @@ def check(run, log=print) -> int:
     carried = [f for f, _ in prod.by_kind(SF.CARRY)]
     dropped = [f for f, _ in prod.by_kind(SF.DROP)]
     say(None, f"carried from production: {' '.join(carried) or '(nothing)'}")
-    say(None, f"set by the tool: --max-context {run.context} --max-concurrency 1 --spec off --expert-state <run>/expert.state "
+    say(None, f"set by the tool: --max-context {run.context} --max-concurrency 1 (probes: 4 on Nano, 8 on Muse Glimmer 1.5) --spec off --expert-state <run>/expert.state "
               f"(not on Inkling 2 or Muse Glimmer 1.5) (production's {' '.join(f for f, _ in prod.by_kind(SF.OWNED)) or 'none'} replaced)")
     if dropped:
         say(None, f"left out: {' '.join(dropped)}")

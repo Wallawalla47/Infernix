@@ -138,8 +138,9 @@ infernix-serve $model --spec dflash2 --draft-tokens auto --vision --max-concurre
 - **Less VRAM.** `--vision-offload on` keeps the vision tower in RAM and frees 1.42 GiB; an image of 4,096 tokens then takes
   795 ms to encode instead of 790. `--embedding-host` keeps the token embedding there (0.71 GiB). Neither changes the output.
 - **Images and video.** `--vision` loads the artifact's vision tower. Without it, requests with media are refused.
-- **Reasoning.** The model always reasons: its efforts are `low`, `medium`, `high` and `xhigh`, and `--no-thinking` means
-  `low` unless the request names an effort. `/v1/decide` reads its answer without reasoning.
+- **Reasoning.** The model always reasons: its efforts are `low`, `medium`, `high` and `xhigh`. A request's `none` or `minimal`
+  runs as `low` and `max` as `xhigh`, and `--no-thinking` means `low` unless the request names an effort. `/v1/decide` reads
+  its answer without reasoning.
 - **Adapters.** `--lora` applies a PEFT adapter to the attention and MLP projections ([LoRA adapters](lora.md#muse-glimmer-15)),
   and `--ablate` a sidecar that cuts one direction from the layers' outputs ([ablation sidecars](ablate.md)). With
   `--dynamic-ablation on` only the conversations the sidecar's gate selects are cut. They work together
@@ -150,8 +151,10 @@ infernix-serve $model --spec dflash2 --draft-tokens auto --vision --max-concurre
   ([fast paths](maintainer/model-quality.md#67-fast-path-registry) `attention-a4-residual` and `head-a4-residual-3`), in prompts
   and decoding alike. With INT8 KV, the default, one thing can still change an output: whether the prefix cache held an earlier
   answer that the prompt now contains. Two more fast paths, `prompt-int8-scores` and `prompt-pv8`, compute a prompt's attention
-  over the 8-bit history in integers, and decoding does not. `--reproducible` leaves all four out, and then the prefix cache
-  changes nothing either. `--lossless` computes every operation exactly and rounds it once
+  over the 8-bit history in integers, and decoding does not. A model that reasons again after a thinking budget closed its
+  reasoning may, with a drafter, write a few more reasoning tokens before the budget closes it again. `--reproducible` leaves
+  all four paths out and closes the budget at the same token with or without a drafter, and then the prefix cache changes
+  nothing either. `--lossless` computes every operation exactly and rounds it once
   ([definition](maintainer/lossless-route.md#2c-muse-glimmer-15-operations)): much slower, for text with `--kv-dtype bf16`,
   without a drafter. `--lora` works with it.
 

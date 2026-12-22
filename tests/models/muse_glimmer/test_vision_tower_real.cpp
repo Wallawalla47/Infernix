@@ -316,6 +316,27 @@ int main() {
             const std::uint64_t encoded = tower.encoded_runs() - before - needed;
             std::cout << "alternating prompts: " << encoded << " runs encoded, " << needed << " needed\n";
             ok = ok && encoded == needed;
+            // The second prompt (one image, one run) computed again from its first token while the device holds only the end
+            // of its run: the first prompt's rows lie before it (RX-1449).
+            const std::shared_ptr<const std::vector<PromptMedia>> again = std::make_shared<std::vector<PromptMedia>>(*other);
+            const auto& at            = again->back().positions;
+            const std::uint32_t split = at[at.size() - 2]; // all but the run's last two rows, then one of them
+            DeviceBuffer rewound(alone.size() * 2);
+            CUDA_CHECK(cudaMemcpy(rewound.p, std::vector<std::uint16_t>(alone.size(), kUntouched).data(), rewound.bytes, cudaMemcpyHostToDevice));
+            const auto read = [&](const std::shared_ptr<const std::vector<PromptMedia>>& of, std::uint32_t from, std::uint32_t until, DeviceBuffer& into) {
+                tower.overlay(of, from, until - from, static_cast<std::uint16_t*>(into.p) + std::size_t{from} * kTargetHiddenSize, device.stream);
+            };
+            read(again, 0, split, rewound);
+            read(prompts[0], 0, tokens, rows[0]);
+            read(again, split, split + 1, rewound);
+            read(again, 0, others, rewound);
+            CUDA_CHECK(cudaStreamSynchronize(device.stream));
+            std::vector<std::uint16_t> got(alone.size());
+            CUDA_CHECK(cudaMemcpy(got.data(), rewound.p, rewound.bytes, cudaMemcpyDeviceToHost));
+            if (got != alone) {
+                std::cerr << "FAILED: a prompt computed again from further back takes another prompt's media rows\n";
+                ok = false;
+            }
         }
         // Weights streamed from pinned RAM give the same rows.
         artifact::Binder pinned_binder(reader);

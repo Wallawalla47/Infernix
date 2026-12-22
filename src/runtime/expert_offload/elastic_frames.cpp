@@ -128,13 +128,21 @@ bool ElasticFrames::fund(std::uint64_t bytes, const std::function<bool()>& map,
     };
     // The frames give bytes their pools actually unmap (ExpertResidency::shrink_bytes): after a grow that stopped part
     // way the pools are uneven, and frames at the average frame freed less than the growth, or nothing.
+    // Below the floor they give nothing: another use must always be able to borrow that many.
+    const std::uint64_t kept = floor_frames_ != 0 ? residency_.bytes_for_frames(floor_frames_) : 0;
     bool grown = false;
     for (const std::uint64_t free_bytes : {spare_bytes, std::uint64_t{0}}) {
         if (free_bytes == 0 && spare_bytes != 0) { funding_retry_count.fetch_add(1, std::memory_order_relaxed); }
         const std::uint64_t covered = free_bytes + freed;
         const std::uint64_t want    = bytes > covered ? bytes - covered : 0;
-        if (want > residency_.pool_bytes()) {
+        const std::uint64_t pool = residency_.pool_bytes();
+        if (want > pool) {
             refuse("the expert cache is smaller than the growth", want, "");
+            break;
+        }
+        const auto floor_detail = [&] { return "; it keeps at least " + std::to_string(floor_frames_) + " frames"; };
+        if (want != 0 && want + kept > pool) {
+            refuse("the growth would take frames the expert cache must keep", want, floor_detail());
             break;
         }
         if (want != 0) {
@@ -145,6 +153,10 @@ bool ElasticFrames::fund(std::uint64_t bytes, const std::function<bool()>& map,
                                    : "the expert cache could not give the growth",
                        want, "; it gave " + std::to_string(shrunk.freed >> 20) + " MiB, keeps " +
                                  std::to_string(shrunk.frames) + " frames");
+                break;
+            }
+            if (shrunk.frames < floor_frames_) { // whole chunks went, past the bytes asked for
+                refuse("the growth would take frames the expert cache must keep", want, floor_detail());
                 break;
             }
         }

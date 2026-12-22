@@ -51,6 +51,26 @@ struct ResumeProbe {
     }
 };
 
+// The mean |values[i] - exact[i * stride]|. Throws on a value that is not finite, a missing one, or none at all: a NaN
+// compares below every bound, and a gate over the mean would pass on it. `what` names the measurement.
+inline double mean_abs_error(const std::vector<float>& values, const std::vector<float>& exact, std::size_t stride,
+                             const std::string& what) {
+    if (values.empty()) { throw std::runtime_error(what + ": nothing was measured"); }
+    if (stride == 0 || (values.size() - 1) * stride >= exact.size()) {
+        throw std::runtime_error(what + ": " + std::to_string(values.size()) + " values for " + std::to_string(exact.size()) + " exact ones");
+    }
+    double sum = 0.0;
+    for (std::size_t i = 0; i < values.size(); ++i) {
+        const double value = values[i], reference = exact[i * stride];
+        if (!std::isfinite(value) || !std::isfinite(reference)) {
+            throw std::runtime_error(what + ": position " + std::to_string(i) + " is not finite (" + std::to_string(value) + " against " +
+                                     std::to_string(reference) + ")");
+        }
+        sum += std::abs(value - reference);
+    }
+    return sum / static_cast<double>(values.size());
+}
+
 inline RequestOptions resume_probe_request(std::uint32_t outputs, bool reuse) {
     RequestOptions options;
     options.execution.requested_output_tokens = outputs;

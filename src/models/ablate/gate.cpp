@@ -75,6 +75,7 @@ std::uint64_t gate_digest(const Gate& gate) {
 
 std::vector<std::byte> save_gate_scores(const Gate& gate, const GateTable& table) {
     std::vector<std::byte> out;
+    if (table.size() == 0) { return out; }
     const auto append = [&out](const auto& value) {
         const auto* bytes = reinterpret_cast<const std::byte*>(&value);
         out.insert(out.end(), bytes, bytes + sizeof(value));

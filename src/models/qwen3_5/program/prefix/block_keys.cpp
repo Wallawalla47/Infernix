@@ -91,7 +91,7 @@ void prompt_block_keys(const PreparedPromptData& prompt, std::vector<std::uint64
             extras[block] = cumulative;
         }
     }
-    if (prompt.loop_cd_off || prompt.loop_mark != 0 || prompt.ablation_cut) {
+    if (prompt.marked()) {
         // Its states differ from the same tokens' with LoopCD-Hidden (or at the full depth, or uncut) from the core on.
         extras.resize(blocks, 0);
         for (std::uint64_t& extra : extras) { extra = prompt_identity_extra(prompt, extra); }

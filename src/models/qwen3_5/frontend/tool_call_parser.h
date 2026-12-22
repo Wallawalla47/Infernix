@@ -215,6 +215,12 @@ parse_qwen_tool_call_output(GeneratedText output, std::size_t max_tool_name_leng
 
 class ConstrainedToolStream;
 
+// A function name's bytes: ASCII letters, digits, `_` and `-`.
+[[nodiscard]] constexpr bool function_name_byte(char byte) noexcept {
+    return (byte >= 'a' && byte <= 'z') || (byte >= 'A' && byte <= 'Z') || (byte >= '0' && byte <= '9') || byte == '_' ||
+           byte == '-';
+}
+
 // Incrementally publishes bytes that are provably outside a possible terminal Qwen tool-call
 // suffix. Constrained output streams its calls as they are generated (take_call_deltas) and at
 // terminal time retains the completed ones across interruptions; free output publishes its calls at

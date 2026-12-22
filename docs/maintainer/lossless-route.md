@@ -502,7 +502,16 @@ changes its tokens after the first forced one, on every route; every other reque
 Mistral 5 Nano and Muse Glimmer, 2026-12-22:** both had counted forced tokens; they now follow it, live and after a
 resume, with the same change to penalised output that holds forced tokens. On Nano, a penalised request resumed exactly
 where it was paused had also lost its counts, and drew its later tokens without them; it now gives the tokens it gives
-unpaused. The prefix cache's
+unpaused.
+**Frontend fixes,
+2026-12-22 (FD-04, FD-06, FD-15, FD-18, FD-40, same rule):** no kernel changed, only what a request may write or where it ends.
+Where the client keeps tools of its own undeclared, the default constraints admit their names, on every model. On Mistral 5
+Nano, Muse Glimmer 1.5 and Inkling 2, `tool_constraints:"auto"` with a JSON answer leaves the calls open, as on Qwen. On
+Muse, `ignore_eos` is honoured, and a thinking budget that a control closed once closes later reasoning at the same token
+with or without a drafter. The reasoning-loop guard acts at its own check, no longer up to a round later with drafts. Every
+other request keeps its bits. **Dynamic LoRA fixes, 2026-12-22 (FD-07, FD-09, FD-32, reproducible route of the Qwen3.5
+family and Qwen4):** a selected request's forced tokens run with the adapter, a restarted prompt keeps its images, and an
+adapter whose projections run other kernels than the unadapted model's is refused. The prefix cache's
 file records the route, so a lossless Engine never resumes another route's state.
 
 Attention's key ranges: a call with few CTAs (decode) splits each query's keys into ranges over more

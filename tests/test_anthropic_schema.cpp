@@ -851,10 +851,14 @@ int test_thinking_and_count_tokens() {
 
     body["max_tokens"]                        = 0;
     body["temperature"]                       = "ignored for counting";
-    body["output_config"]                     = Json{{"format", Json{{"type", "json_schema"}}}};
+    body["output_config"]                     = Json{{"format", Json{{"type", "json_schema"}, {"schema", Json{{"type", "object"}}}}}};
     const AnthropicCountTokensRequest counted = parse_anthropic_count_tokens_request(body);
     failures += check(counted.generation.enable_thinking == true,
                       "Count Tokens did not share prompt-affecting Thinking parsing");
+    // A model whose prompt states the format counts it (Mistral 5 Nano).
+    failures += check(counted.generation.constraint &&
+                          counted.generation.constraint->kind == infernix::OutputConstraintKind::JsonSchema,
+                      "Count Tokens left out the output format");
 
     body             = base_request();
     body["thinking"] = Json{{"type", "disabled"}};

@@ -445,6 +445,10 @@ private:
     // none, switched per column by the lanes' bytes under AblateCutCall::Lanes with the bytes bound.
     [[nodiscard]] ops::DirectionCut lane_cut(std::size_t layer, models::AblateParameters::Lane lane,
                                              std::int32_t columns) const;
+    // --dynamic-lora: a layer's operands as this call runs them (ablate_cut_call_), without the adapter's terms or with
+    // them switched per column by the lanes' bytes. Nothing: `base` as it is.
+    [[nodiscard]] std::optional<BlockParameters> call_operands(const BlockParameters& base, bool prefill,
+                                                               std::int32_t columns) const;
     [[nodiscard]] ops::SparseMoeHints next_projection_hints(int layer) const;
     // Per-request width of a bound sequence batch; an unbatched call is one row of all columns.
     [[nodiscard]] std::int32_t row_width(std::int32_t columns) const noexcept {

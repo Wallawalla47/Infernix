@@ -328,6 +328,10 @@ private:
     // The widest prompt call now: a chunk, or the resident columns while
     // the expert cache cannot lend a chunk's scratch.
     int prompt_limit() const noexcept;
+    // Whether prompts have a route of their own. Generated tokens fed again then run the exact one, in a
+    // workspace planned for narrow calls (plan_program), and one call holds generated_limit() of them.
+    bool prompt_route() const noexcept;
+    int generated_limit() const noexcept;
     void run(std::span<const SequenceHandle> rows, int width, bool decode, bool head, bool verify = false,
              runtime::TokenMaskProvider* masks = nullptr, bool copied = false,
                  const DraftPaths* paths = nullptr, std::span<const PinnedUpload> beside = {});

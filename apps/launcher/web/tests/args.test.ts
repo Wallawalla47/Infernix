@@ -1,7 +1,9 @@
 // The launch parameters' text form (lib/args.ts): the text view and the argv array must be inverse operations, an open
 // quote is an error and not a silent swallow of the lines after it (RX-569, RX-570), and a flag the server knows to take
 // a value takes the next argument whatever it looks like (DR-386). Run by `npm test` (scripts/test.mjs).
-import { argsToText, dynamicLoraPair, getFlagString, makeTakesValue, quoteArg, setConditionalAdapter, setFlag, tokenize } from "@/lib/args";
+import {
+  argsToText, dynamicLoraPair, getFlagString, makeTakesValue, quoteArg, setConditionalAdapter, setDrafter, setFlag, tokenize,
+} from "@/lib/args";
 
 export function run(): string[] {
   const failures: string[] = [];
@@ -21,6 +23,16 @@ export function run(): string[] {
     ["--vision", null],
   ]);
   const takesValue = makeTakesValue(optionArgs);
+  {
+    // Another kind of drafter artifact takes another --spec (RX-1444).
+    const spine = setDrafter(["--lm-head-draft", "--draft-model", "d.infernix"], "s.infernix", true, takesValue);
+    check(same(spine, ["--draft-model", "s.infernix", "--spec", "dspine"]), `a DSpine2 drafter runs under --spec dspine: ${spine.join(" ")}`);
+    const flash = setDrafter(spine, "d.infernix", false, takesValue);
+    check(same(flash, ["--draft-model", "d.infernix", "--spec", "auto"]), `a DFlash2 companion ends --spec dspine: ${flash.join(" ")}`);
+    check(same(setDrafter(flash, "s.infernix", true, takesValue), spine), "and back");
+    check(same(setDrafter(spine, null, false, takesValue), ["--spec", "auto"]), "clearing it returns to Auto");
+    check(same(setDrafter(["--spec", "mtp"], null, false, takesValue), ["--spec", "mtp"]), "another --spec stays");
+  }
   {
     const exact = { path: "exact", gated: true, fitted_models: ["id"] };
     const other = { path: "other", gated: true, fitted_models: ["other-id"] };

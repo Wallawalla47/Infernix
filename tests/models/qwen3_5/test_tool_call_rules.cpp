@@ -406,8 +406,9 @@ void check_tables(const Vocabulary& vocabulary, bool every_depth) {
 // --- The companion ------------------------------------------------------------------------------------------------
 
 // `joined`: the chat template joins calls directly (Qwen4's), as ToolCallOutputContract::joined_calls.
+// `open`: the client keeps tools the request does not declare (PromptOptions::open_tool_names).
 std::shared_ptr<const frontend::ToolCallOutputContract> contract(bool declared_names, infernix::ToolChoice choice,
-                                                                 bool joined = false) {
+                                                                 bool joined = false, bool open = false) {
     const std::vector<std::string> definitions{
         Json{{"type", "function"},
              {"function",
@@ -426,7 +427,7 @@ std::shared_ptr<const frontend::ToolCallOutputContract> contract(bool declared_n
                 {{"type", "object"}, {"properties", {{"a", {{"type", "string"}}}, {"b", {{"type", "string"}}}}}}}}}}
             .dump()};
     return frontend::select_tool_call_contract(
-        frontend::build_tool_call_output_contract(definitions, {}, false, declared_names, {}, joined), choice);
+        frontend::build_tool_call_output_contract(definitions, {}, open, declared_names, {}, joined), choice);
 }
 
 // MN-01: serve passes an OpenAI Chat tool through as the client sent it, so `strict` may be null or not a boolean; only
@@ -548,6 +549,7 @@ std::vector<Walk> walks() {
     const auto declared = contract(true, automatic);
     const auto single   = contract(false, required_single());
     const auto joined   = contract(false, automatic, true);
+    const auto unlisted = contract(false, automatic, false, true), unlisted_declared = contract(true, automatic, false, true);
     const std::string note_call = "<tool_call>\n<function=note>\n<parameter=a>\nv\n</parameter>\n</function>\n</tool_call>";
     const std::string json_z = R"({"a": [1, {"b": "}\"\n"}], "c": {}})";
     return {
@@ -569,6 +571,11 @@ std::vector<Walk> walks() {
          "</parameter>\n<parameter=y>\n2\n</parameter>\n</function>\n</tool_call>\n<tool_call>\n<function=ping>\n"
          "</function>\n</tool_call>\nend\n<tool_call>\n<function=call>\n<parameter=x>\nsnip\n</parameter>\n"
          "<parameter=b>\nB\n</parameter>\n</function>\n</tool_call>"},
+        {"open tool names: an undeclared call, then a strict and a declared one", unlisted, false, false,
+         "Looking.\n<tool_call>\n<function=mcp__docs__search-2>\n<parameter=q>\nhi </parameter> there\n</parameter>\n"
+         "<parameter=n>\n3\n</parameter>\n</function>\n</tool_call>\n" + strict_call("v", "1", "{}") + "\n" + note_call},
+        {"open tool names with declared parameter names", unlisted_declared, false, true,
+         "plan</think>\n\n<tool_call>\n<function=notes>\n<parameter=zz>\nv\n</parameter>\n</function>\n</tool_call>\n" + note_call},
         // Qwen4's template: the reasoning closes with no separator, and calls are joined directly (the framing also
         // reads the next call after a `\n`).
         {"Qwen4: reasoning with no separator, then calls joined directly and after a line break", joined, false, true,
@@ -1002,6 +1009,55 @@ void check_decisions(const Vocabulary& vocabulary, infernix::text::GrammarCompil
     std::cout << vocabulary.name << ": decisions checked\n";
 }
 
+// A client that keeps tools of its own gets calls to any well-formed name (PromptOptions::open_tool_names), read by the
+// constrained decoder as the free route reads them; a declared strict tool keeps its schema, and a choice that names tools, or
+// none, admits no other.
+void check_open_names(const Vocabulary& vocabulary, infernix::text::GrammarCompiler& compiler) {
+    const infernix::ToolChoice automatic;
+    const Walk open{"open names", contract(false, automatic, false, true)};
+    const Walk closed{"closed names", contract(false, automatic)};
+    const auto byte   = [&](unsigned char value) { return vocabulary.bytes[value]; };
+    const auto allows = [&](const Walk& walk, std::string_view prefix, std::int32_t token) {
+        return allowed(vocabulary, compiler, walk, prefix, token);
+    };
+    const std::string head = "<tool_call>\n<function=";
+    require(allows(open, head, byte('m')) && allows(open, head + "call", byte('s')) && allows(open, head + "cal", byte('>')),
+            "an undeclared tool's name was refused");
+    require(!allows(closed, head, byte('m')) && !allows(closed, head + "call", byte('s')) && !allows(closed, head + "cal", byte('>')),
+            "a closed set of tools allowed another name");
+    require(!allows(open, head, byte('>')) && !allows(open, head + "a", byte(' ')) && !allows(open, head + "a", byte('<')),
+            "a malformed name was allowed");
+    require(!allows(open, head + "call>\n<parameter=", byte('y')), "a strict tool lost its schema to an open name");
+    require(allows(open, head + "calls>\n<parameter=", byte('y')), "an undeclared tool's parameter was refused");
+    infernix::ToolChoice named;
+    named.allowed_names = std::vector<std::string>{"note"};
+    require(!allows({"named", contract(false, named, false, true)}, head, byte('m')), "a named choice allowed another tool");
+    infernix::ToolChoice never;
+    never.mode = infernix::ToolChoiceMode::None;
+    require(!contract(false, never, false, true)->open_names, "tool choice none left the names open");
+
+    // The same arguments as the free route gives.
+    infernix::ToolChoice free_choice;
+    free_choice.constraints = infernix::ToolConstraintMode::Automatic;
+    const std::vector<std::string> note{
+        Json{{"type", "function"}, {"function", {{"name", "note"}, {"parameters", {{"type", "object"}}}}}}.dump()};
+    const auto free = frontend::select_tool_call_contract(frontend::build_tool_call_output_contract(note, {}, true), free_choice);
+    require(free && !free->constrained, "the free contract is constrained");
+    const auto call = [](std::string_view lines) {
+        return "<tool_call>\n<function=mcp__docs__search>\n" + std::string(lines) + "</function>\n</tool_call>";
+    };
+    for (const std::string& text : {call(""), call("<parameter=q>\nhi\n</parameter>\n<parameter=n>\n3\n</parameter>\n"),
+                                    call("<parameter=arguments>\n{\"q\": 1}\n</parameter>\n"), call("<parameter=l>\n[1, 2]\n</parameter>\n")}) {
+        const auto constrained = decoded(open.contract, text), loose = decoded(free, text);
+        require(constrained && loose && constrained->size() == 1 && loose->size() == 1 &&
+                    constrained->front().name == "mcp__docs__search" && loose->front().name == constrained->front().name &&
+                    Json::parse(constrained->front().arguments_json) == Json::parse(loose->front().arguments_json),
+                "the constrained decoder reads an undeclared call otherwise than the free one: " + escaped(text));
+        require(!decoded(closed.contract, text), "the constrained decoder took an undeclared call without open names");
+    }
+    std::cout << vocabulary.name << ": open names checked\n";
+}
+
 void check(const Vocabulary& vocabulary, bool every_depth) {
     check_tables(vocabulary, every_depth);
     infernix::text::GrammarCompiler compiler(vocabulary.tokens, vocabulary.eos, 32 * 1024 * 1024);
@@ -1010,6 +1066,7 @@ void check(const Vocabulary& vocabulary, bool every_depth) {
     check_template_joins(vocabulary, compiler);
     check_held_masks(vocabulary, compiler);
     check_decisions(vocabulary, compiler);
+    check_open_names(vocabulary, compiler);
 }
 
 } // namespace

@@ -585,7 +585,9 @@ void ProgramImpl::walk_moe(std::size_t g, std::uint32_t l) {
         execution::ForwardBatch chunk = walk_batch(c);
         Tensor chunk_residual         = walk_residual(c, c + 1);
         forward_->begin_call(chunk, logits_here ? &logits : nullptr);
-        forward_->finish(chunk, chunk_residual, logits_here ? &logits : nullptr);
+        // DSpine2's drafter reads the final mixer's output at the prompt's last token too.
+        const std::optional<execution::MixerCapture> capture = dflash2_walk_capture(c);
+        forward_->finish(chunk, chunk_residual, logits_here ? &logits : nullptr, capture ? &*capture : nullptr);
         if (logits_here) { round_logits(1, device_.stream); }
         walk_capture(walk_, c, L); // the chunk's end in the MTP block
     }

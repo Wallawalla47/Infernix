@@ -92,19 +92,9 @@ std::uint32_t ProgramImpl::pause_replay_tokens(SequenceHandle sequence) const no
     return target > cached ? target - cached : 0U;
 }
 
-ReplayProgress ProgramImpl::advance_replay(SequenceHandle sequence) {
-    const auto start = Clock::now();
-    if (pending_) { throw std::logic_error("Inkling 2: a pending batch awaits its commit"); }
-    const std::uint32_t index = lane_of(sequence);
+void ProgramImpl::continue_lane(std::uint32_t index, std::uint32_t end) {
     Lane& lane                = lanes_[index];
-    if (!lane.replay || lane.processed >= lane.replay_target) {
-        throw std::logic_error("Inkling 2: replay on a lane that is not replaying");
-    }
-    const bool prompt = lane.processed < lane.prompt_tokens;
-    const std::uint32_t end =
-        prompt ? std::min({lane.prompt_tokens, lane.processed + o_.prefill_chunk, lane.replay_target})
-               : std::min(lane.replay_target,
-                          lane.processed + static_cast<std::uint32_t>(ops::inkling2::kMaxAttentionLaneColumns));
+    const bool prompt         = lane.processed < lane.prompt_tokens;
     const std::uint32_t width = end - lane.processed;
     CallPlan call;
     call.first.assign(index + 1, 0);
@@ -130,8 +120,24 @@ ReplayProgress ProgramImpl::advance_replay(SequenceHandle sequence) {
     index_copies(index, end); // while the device runs the call
     lane.processed = end;
     publish_prefill(index);
+}
+
+ReplayProgress ProgramImpl::advance_replay(SequenceHandle sequence) {
+    const auto start = Clock::now();
+    if (pending_) { throw std::logic_error("Inkling 2: a pending batch awaits its commit"); }
+    const std::uint32_t index = lane_of(sequence);
+    Lane& lane                = lanes_[index];
+    if (!lane.replay || lane.processed >= lane.replay_target) {
+        throw std::logic_error("Inkling 2: replay on a lane that is not replaying");
+    }
+    const bool prompt = lane.processed < lane.prompt_tokens;
+    const std::uint32_t end =
+        prompt ? std::min({lane.prompt_tokens, lane.processed + o_.prefill_chunk, lane.replay_target})
+               : std::min(lane.replay_target,
+                          lane.processed + static_cast<std::uint32_t>(ops::inkling2::kMaxAttentionLaneColumns));
     ReplayProgress out;
-    out.processed_tokens = width;
+    out.processed_tokens = end - lane.processed;
+    continue_lane(index, end);
     out.complete         = end == lane.replay_target;
     if (out.complete) { lane.replay = false; }
     out.timing = timing_since(start); // the Engine counts a replay's time and tokens apart from the prefill's

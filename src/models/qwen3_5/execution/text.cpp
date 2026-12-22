@@ -1555,6 +1555,38 @@ void TextContext::mlp_write(const BlockParameters& weights, Tensor& x, Phase ph,
         offloaded.experts != nullptr ? &offloaded : nullptr);
 }
 
+std::optional<BlockParameters> TextContext::call_operands(const BlockParameters& base, bool prefill,
+                                                          std::int32_t columns) const {
+    if (!parameters_.model.options().dynamic_lora || ablate_cut_call_ == AblateCutCall::All) { return std::nullopt; }
+    if (prefill && ablate_cut_call_ == AblateCutCall::Lanes) {
+        throw std::logic_error("a prompt pass under --dynamic-lora runs with the adapter or without it");
+    }
+    // Only the small operand descriptors are local to a call. Never change Model data or
+    // bake a request decision into a captured graph.
+    BlockParameters selected = base;
+    const auto select = [&](std::optional<LoraSiteParameters>& site) {
+        if (!site) { return; }
+        if (ablate_cut_call_ == AblateCutCall::None) {
+            site.reset();
+            return;
+        }
+        const Tensor& slots = active_kv_table_rows_ ? *active_kv_table_rows_ : io_.text_kv_table_row;
+        site->a.lanes = {static_cast<const std::uint8_t*>(io_.ablate_lane_on.data),
+                         static_cast<const std::int32_t*>(slots.data), row_width(columns)};
+    };
+    std::visit([&](auto& mixer) {
+        select(mixer.lora_input);
+        select(mixer.lora_output);
+    }, selected.mixer);
+    // The decay and beta terms share U with the GDN input. A stock pass has neither.
+    if (auto* gdn = std::get_if<GdnParameters>(&selected.mixer); gdn && !gdn->lora_input) { gdn->lora_control = {}; }
+    if (auto* dense = std::get_if<DenseParameters>(&selected.ffn)) {
+        select(dense->lora_gate_up);
+        select(dense->lora_down);
+    }
+    return selected;
+}
+
 template <class Tap>
 void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
     const bool prefill = ph == Phase::Prefill;
@@ -1601,34 +1633,7 @@ void TextContext::run_layers(Tensor& x, Phase ph, Tap& tap) {
         const LoopStep* const step = schedule != nullptr ? &schedule->steps[index] : nullptr;
         const std::size_t layer    = step != nullptr ? step->visit : index;
         const auto& base = step != nullptr ? text.block(*step) : text.layers[layer];
-        // Only the small operand descriptors are local to a call. Never change Model data or
-        // bake a request decision into a captured graph. Prompt groups already agree on mode.
-        std::optional<BlockParameters> selected;
-        if (parameters_.model.options().dynamic_lora && ablate_cut_call_ != AblateCutCall::All) {
-            selected.emplace(base);
-            const auto select = [&](std::optional<LoraSiteParameters>& site) {
-                if (!site) { return; }
-                if (ablate_cut_call_ == AblateCutCall::None || prefill) {
-                    site.reset();
-                    return;
-                }
-                const Tensor& slots = active_kv_table_rows_ ? *active_kv_table_rows_ : io_.text_kv_table_row;
-                site->a.lanes = {static_cast<const std::uint8_t*>(io_.ablate_lane_on.data),
-                                 static_cast<const std::int32_t*>(slots.data), row_width(x.ne[1])};
-            };
-            std::visit([&](auto& mixer) {
-                select(mixer.lora_input);
-                select(mixer.lora_output);
-            }, selected->mixer);
-            // The decay and beta terms share U with the GDN input. A stock pass has neither.
-            if (auto* gdn = std::get_if<GdnParameters>(&selected->mixer); gdn && !gdn->lora_input) {
-                gdn->lora_control = {};
-            }
-            if (auto* dense = std::get_if<DenseParameters>(&selected->ffn)) {
-                select(dense->lora_gate_up);
-                select(dense->lora_down);
-            }
-        }
+        const std::optional<BlockParameters> selected = call_operands(base, prefill, x.ne[1]);
         const auto& block = selected ? *selected : base;
         const bool full            = config_.layer_types[layer] == MixerKind::FullAttention;
         const auto compact         = dimension(config_.compact_layer_indices[layer]);
@@ -2497,7 +2502,9 @@ runtime::ExecutionTiming TextContext::prefill_group(std::span<const PrefillGroup
 
     const TextParameters& text = parameters_.text;
     for (std::size_t layer = 0; layer < text.layers.size(); ++layer) {
-        const auto& block  = text.layers[layer];
+        // The group's lanes share one cut call (prefill_text_group), so one set of operands.
+        const std::optional<BlockParameters> selected = call_operands(text.layers[layer], true, T);
+        const auto& block  = selected ? *selected : text.layers[layer];
         const bool full    = config_.layer_types[layer] == MixerKind::FullAttention;
         const auto compact = dimension(config_.compact_layer_indices[layer]);
         nvtx::ScopedRange layer_range(full ? nvtx::Name::PrefillLayerFull : nvtx::Name::PrefillLayerGdn,

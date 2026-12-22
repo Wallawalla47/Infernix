@@ -43,6 +43,19 @@ void ProgramImpl::preencode_overlay_vision(execution::VisionPrefillSession& sess
     session.set_preencoded(std::move(preencoded), window_stats);
 }
 
+void ProgramImpl::plan_vision_uses(RequestControl::Prefill& staged) {
+    VisionPrefillPlan& vision = *staged.vision_plan;
+    vision.uses.clear();
+    vision.max_merged_count = 0;
+    for (std::uint32_t i = 0; i < vision.control_plan->items.size(); ++i) {
+        const auto& item = vision.control_plan->items[i];
+        if (item.token_end <= staged.base) { continue; }
+        const auto begin = staged.prepare_mtp && item.token_begin ? item.token_begin - 1U : item.token_begin;
+        vision.uses.push_back({begin, item.token_end, i, i});
+        vision.max_merged_count = std::max(vision.max_merged_count, item.merged_count);
+    }
+}
+
 void ProgramImpl::initialize_prefill(std::uint32_t lane, std::uint32_t base) {
     // Offloaded experts: the new prompt's routes credit the cache from zero.
     if (offload) { offload->engine().clear_prompt_uses(lane); }
@@ -64,14 +77,7 @@ void ProgramImpl::initialize_prefill(std::uint32_t lane, std::uint32_t base) {
         vision.control_plan = plan.vision_control_plan;
         vision.control      = std::make_shared<VisionControl>(
             build_vision_control(staged.prompt, *vision.control_plan, 0));
-        for (std::uint32_t i = 0; i < vision.control_plan->items.size(); ++i) {
-            const auto& item = vision.control_plan->items[i];
-            if (item.token_end <= base) { continue; }
-            const auto begin =
-                staged.prepare_mtp && item.token_begin ? item.token_begin - 1U : item.token_begin;
-            vision.uses.push_back({begin, item.token_end, i, i});
-            vision.max_merged_count = std::max(vision.max_merged_count, item.merged_count);
-        }
+        plan_vision_uses(staged);
         if (!vision.uses.empty()) {
             staged.vision = std::make_unique<execution::VisionPrefillSession>(
                 device, parameters,
@@ -236,6 +242,8 @@ void ProgramImpl::install_binding(ContextTransaction& tx) {
             staged.mtp_bridge = !staged.prepare_mtp || !staged.base          ? MtpBridgeMode::None
                                 : staged.base == staged.prompt_tokens         ? MtpBridgeMode::AfterExactHit
                                                                               : MtpBridgeMode::BeforeSuffix;
+            // The stock pass left out the images its own source covered; this one may start below them.
+            if (staged.vision_plan) { plan_vision_uses(staged); }
         }
         state.text_kv_valid           = tx.reuse_frontier;
         state.mtp_kv_valid            = tx.backend_frontier;

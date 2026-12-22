@@ -748,7 +748,7 @@ OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const 
                                             const ToolChoice& tool_choice) const {
     if (!prompt) { throw std::invalid_argument("output session needs a prepared prompt"); }
     // The constrained route (constraints.h): a content constraint, a tool policy, or both.
-    const std::optional<ToolPolicy> tools = select_tool_policy(prompt.data().tools.get(), tool_choice);
+    const std::optional<ToolPolicy> tools = select_tool_policy(prompt.data().tools.get(), tool_choice, constraint.has_value());
     if (prompt.data().answer_opened && (constraint || tools)) {
         // The grammars frame a whole turn; a prompt that opened the answer (/v1/decide) takes token constraints only.
         throw std::invalid_argument("a prompt that opens the answer takes no output constraint or tool policy");

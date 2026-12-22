@@ -399,10 +399,10 @@ return decode_tree(sequences[0], tree.row, tree.drafts,
         for (const std::uint32_t index : order) {
             Lane& lane = lanes_[index];
             if (lane.processed >= lane.tokens.size()) { throw std::logic_error("Inkling 2: a decode row has no input"); }
+            // Forced tokens past what one call takes of a lane (a long --thinking-budget-message) run first.
+            constexpr auto widest = static_cast<std::uint32_t>(ops::inkling2::kMaxAttentionLaneColumns);
+            while (lane.tokens.size() - lane.processed > widest) { continue_lane(index, lane.processed + widest); }
             const auto inputs = static_cast<std::uint32_t>(lane.tokens.size() - lane.processed);
-            if (inputs > static_cast<std::uint32_t>(ops::inkling2::kMaxAttentionLaneColumns)) {
-                throw std::logic_error("Inkling 2: more than 16 unprocessed tokens in a lane");
-            }
             uniform = uniform && inputs == 1;
             for (std::uint32_t i = 0; i < inputs; ++i) {
                 call.tokens.push_back(lane.tokens[lane.processed + i]);

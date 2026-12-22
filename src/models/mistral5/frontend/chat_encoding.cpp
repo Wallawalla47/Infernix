@@ -337,7 +337,8 @@ std::string tools_json(std::span<const std::string> tool_jsons) {
         if (!parsed || parsed->kind != pyjson::Value::Kind::Object) { refuse("a tool declaration is not a JSON object"); }
         const auto member = [](const pyjson::Value& object, std::string_view name) -> const pyjson::Value* {
             for (const auto& [key, value] : object.members) {
-                if (key == name) { return &value; }
+                // OpenAI clients write null for a member they leave out.
+                if (key == name) { return value.kind == pyjson::Value::Kind::Null ? nullptr : &value; }
             }
             return nullptr;
         };
@@ -537,6 +538,8 @@ Effort effort_from_name(std::string_view name) {
     if (name == "max") { return Effort::Max; }
     refuse("reasoning_effort should be one of ['low', 'high', 'max'].");
 }
+
+std::string available_tools_json(std::span<const std::string> tool_jsons) { return tools_json(tool_jsons); }
 
 std::vector<int> encode_chat(const text::Tokenizer& tokenizer, const ChatTokens& tokens, const ChatRequest& request,
                              std::vector<std::uint8_t>* generated, std::vector<ImageSpan>* images) {

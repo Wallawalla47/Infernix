@@ -416,6 +416,13 @@ infernix_add_real_case(infernix_qwen4_wide_plan_a4_real_test FAMILY qwen4 MEMBER
 infernix_add_real_case(infernix_qwen4_wide_plan_dflash2_real_test FAMILY qwen4 MEMBER wide_plan ARGS dflash2)
 # dspine2 needs Qwen4-35B-A3B's FP8 artifact and INFERNIX_QWEN4_DSPINE2.
 infernix_add_real_case(infernix_qwen4_wide_plan_dspine2_real_test FAMILY qwen4 MEMBER wide_plan ARGS dspine2 SOLO)
+# DSpine2's inputs (INFERNIX_QWEN4_DSPINE2): each layer's last visit under a loop adapter, and a walked prompt's last row
+# (offloaded experts: the FP8 artifact).
+infernix_add_real_case(infernix_qwen4_dspine2_drafts_real_test
+  FAMILY qwen4
+  SOLO
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_dspine2_drafts_real.cpp"
+  LIBRARIES infernix_engine)
 
 # The reproducible route with the routed experts resident in VRAM against offloaded to RAM: the same bits. It needs an
 # NVFP4 Qwen4-35B-A3B artifact, whose experts fit the card, and skips on every other.

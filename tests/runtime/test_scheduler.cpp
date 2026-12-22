@@ -321,6 +321,57 @@ void test_recovery_cost_does_not_lengthen_a_turn() {
     require(scheduler.advance_service(true, false), "recovery cost leaked into another turn");
 }
 
+// A model's own restart (--dynamic-ablation cut the prompt) pauses its lane with nothing short. Its turn ends with its
+// restore: it held fresh admission until the restarted request had 30 seconds of service.
+void test_a_restart_holds_no_quantum_of_service() {
+    Scheduler scheduler;
+    Slots slots{};
+    auto a = slots[0] = request(1, Request::Phase::Decode);
+    auto b = request(2), c = request(3), d = request(4);
+    for (const auto& value : {a, b, c, d}) { admit(scheduler, value); }
+    scheduler.require_restart(b->id);
+    require(scheduler.progress_owner() == b->id && !scheduler.advance_service(true, false),
+            "a restarted request did not take the turn that restores it");
+    scheduler.restored(b->id);
+    require(!scheduler.advance_service(false, true) && scheduler.progress_owner() == b->id,
+            "a restart's turn ended under its Native recovery");
+    require(scheduler.advance_service(false, false) && !scheduler.progress_owner(),
+            "a restored restart kept its turn, and with it fresh admission waiting");
+
+    // Two restarts: the second takes the turn as soon as the first is restored.
+    scheduler.require_restart(b->id);
+    scheduler.require_restart(d->id);
+    scheduler.restored(b->id);
+    require(scheduler.advance_service(true, false) && scheduler.progress_owner() == d->id,
+            "a second restart waited for the first one's service");
+    scheduler.finished(d->id); // cancelled while it was paused
+    require(scheduler.advance_service(false, false) && !scheduler.progress_owner(),
+            "a restart that ended while it was paused left a turn behind");
+
+    // A request that comes short during a restart's turn, or a pause made for one, makes it an ordinary turn.
+    scheduler.require_restart(b->id);
+    scheduler.restored(b->id);
+    scheduler.require_progress(a->id);
+    require(!scheduler.advance_service(false, false) && scheduler.progress_owner() == b->id,
+            "a restart's turn ignored a request that came short");
+    scheduler.served(b->id, Scheduler::service_quantum_ns);
+    require(scheduler.advance_service(false, false) && scheduler.progress_owner().has_value(),
+            "contention during a restart's turn was forgotten");
+
+    Scheduler other;
+    for (const auto& value : {a, b}) { admit(other, value); }
+    other.require_restart(b->id);
+    other.preempted(); // a resident gave its capacity to the restore
+    other.restored(b->id);
+    require(!other.advance_service(true, false) && other.progress_owner() == b->id,
+            "a paused victim's turn was skipped");
+    other.served(b->id, Scheduler::service_quantum_ns);
+    require(other.advance_service(true, false) && other.progress_owner() == a->id, "the paused victim got no turn");
+    // Within an ordinary turn a restart waits like any paused request.
+    other.require_restart(b->id);
+    require(other.progress_owner() == a->id, "a restart took over an ordinary turn");
+}
+
 void test_bounded_service_under_continuous_contention() {
     Scheduler scheduler;
     std::array<RequestPtr, 4> requests{request(1), request(2), request(3), request(4)};
@@ -515,11 +566,36 @@ void test_decode_and_control_membership() {
     slots[0]->output.control = {7, 8, 9};
     slots[2]->phase          = Request::Phase::Control;
     slots[2]->output.control = {10, 11, 12};
-    const auto control       = scheduler.build_control_membership(slots, 4);
+    const auto every     = [](std::uint32_t) { return true; };
+    const auto one_group = [](std::uint64_t) { return 0U; };
+    const auto control   = scheduler.build_control_membership(slots, 4, every, one_group);
     require(control.size == 2 && control.row_stride == 3 &&
                 control.tokens == std::vector<infernix::TokenId>({7, 8, 9, 10, 11, 12}) &&
                 control.sequences[0] == 1 && control.sequences[1] == 2,
             "compact control membership changed committed control spans or request order");
+
+    // Spans of two lengths due in one cycle (Muse Glimmer: one request closes its reasoning for the first time, another
+    // closes a second one and opens its answer): a unit takes those of one length and the next unit the others. This
+    // threw, and the worker ended the Engine.
+    slots[1]                 = request(4, Request::Phase::Control);
+    slots[1]->output.control = {20, 21, 22, 23, 24};
+    const auto shared        = scheduler.build_control_membership(slots, 4, every, one_group);
+    require(shared.size == 1 && shared.row_stride == 5 && shared.lanes[0] == 1 && shared.sequences[0] == 4 &&
+                shared.tokens == std::vector<infernix::TokenId>({20, 21, 22, 23, 24}),
+            "a longer control span did not take the unit after the shorter ones'");
+    const auto others = scheduler.build_control_membership(slots, 4, every, one_group);
+    require(others.size == 2 && others.row_stride == 3 && others.lanes[0] == 0 && others.lanes[1] == 2,
+            "the shorter control spans did not follow the longer one");
+    // A row that cannot run now neither joins a unit nor decides which length runs.
+    const auto runnable = scheduler.build_control_membership(slots, 4, [](std::uint32_t lane) { return lane == 0; }, one_group);
+    require(runnable.size == 1 && runnable.row_stride == 3 && runnable.lanes[0] == 0,
+            "a control row that is not runnable held back or joined the one that is");
+    require(scheduler.build_control_membership(slots, 4, [](std::uint32_t) { return false; }, one_group).empty(),
+            "a control unit was built of rows that cannot run");
+    // Rows of two round groups share no unit, whatever their lengths.
+    const auto grouped = scheduler.build_control_membership(slots, 4, [](std::uint32_t lane) { return lane != 1; },
+                                                            [](std::uint64_t sequence) { return sequence == 1 ? 1U : 2U; });
+    require(grouped.size == 1, "two round groups shared a control unit");
 }
 
 void test_decisions_queue_first() {
@@ -837,6 +913,7 @@ int main() {
         test_scan_progress_and_waiter_barrier();
         test_scan_keeps_unexamined_candidates();
         test_pressure_handoff_and_fair_service();
+        test_a_restart_holds_no_quantum_of_service();
         test_recovery_cost_does_not_lengthen_a_turn();
         test_bounded_service_under_continuous_contention();
         test_prefill_order();

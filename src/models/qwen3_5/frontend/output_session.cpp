@@ -73,7 +73,8 @@ struct DecoderState {
     // `<function` or `<invoke`: a document showing the format) ends at its own `</tool_call>`, the calls it quotes in
     // turn nested, as the decoder reads it (quoted_call_at, quoted_call_end), so its closer does not end the open
     // call. Closing lines a value spells without a token stay the forward reading: they end the call there (the
-    // decoder tells them apart by what follows, which a stream has not seen). Read only when the policy has stop
+    // decoder tells them apart by what follows, which a stream has not seen). A `</think>` token inside a call is that
+    // call's text too, and stray framing outside one. Read when the turn may hold calls or the policy has stop
     // strings (`calls` empty otherwise). `call_close` is the open call's closer (empty: none open), `call_tail` its
     // last bytes, enough to see a closer split by tokens; `quoted_calls` the quoted calls open inside it,
     // `quote_skip` the bytes left of a `<tool_call>` token inside it, and `quote_probe` the bytes after that token
@@ -404,7 +405,7 @@ public:
         state.in_reasoning            = split_reasoning;
         state.exact_reasoning_framing = grammar && split_reasoning;
         state.reasoning_line_break    = reasoning_format.line_break();
-        if (!policy.strings.empty()) { state.calls = tool_call_output.call_markers(); }
+        if (!policy.strings.empty() || withhold_tool_call) { state.calls = tool_call_output.call_markers(); }
         semantic.budget      = thinking.budget;
         semantic.loop        = thinking.loop;
         end_turn_in_thinking = thinking.end_turn_in_thinking;
@@ -680,8 +681,10 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         // The close token after the reasoning has closed (or in a turn without reasoning) is the model's stray
         // framing, not answer text: it publishes nothing unless special tokens are preserved (raw output), and so it
         // never enters the history a client sends back (NU-08; NVIDIA flare #162 measured it in 11-14 of 373 GLM-5.3
-        // replies). Its spelling in ordinary tokens stays text, as everywhere.
-        const bool stray_close = reasoning_close && !impl_->preview_state.in_reasoning && !impl_->preserve_special;
+        // replies). Its spelling in ordinary tokens stays text, as everywhere. Inside a tool call it is what the call
+        // quotes (an edit of a chat template), which the constrained route's masks read as the value's text too.
+        const bool stray_close = reasoning_close && !impl_->preview_state.in_reasoning && !impl_->preserve_special &&
+                                 impl_->preview_state.call_close.empty();
         const std::string_view bytes =
             stray_close || (!impl_->preserve_special && decoded.special) ? std::string_view{} : decoded.bytes;
         feed_token(impl_->preview_state, framing, token == impl_->markers.tool_call, bytes, impl_->policy,
@@ -729,16 +732,19 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
 std::uint32_t
 OutputSession::model_token_budget_remaining(std::uint32_t total_budget_remaining) const noexcept {
     if (impl_ != nullptr && impl_->semantic.control_pending) { return 0; } // a budget's or the loop guard's
-    if (impl_ == nullptr || !impl_->semantic.budget || !impl_->framing.reasoning() ||
-        impl_->semantic.applied) {
-        return total_budget_remaining;
+    if (impl_ == nullptr || !impl_->framing.reasoning() || impl_->semantic.applied) { return total_budget_remaining; }
+    const SemanticThinkingState& semantic = impl_->semantic;
+    std::uint32_t remaining               = total_budget_remaining;
+    if (semantic.budget) {
+        if (semantic.model_thinking_tokens >= *semantic.budget) { return 0; }
+        remaining = std::min(remaining, *semantic.budget - semantic.model_thinking_tokens);
     }
-    if (impl_->semantic.control_pending ||
-        impl_->semantic.model_thinking_tokens >= *impl_->semantic.budget) {
-        return 0;
+    // The loop guard reads the thinking at the end of a round: one that crossed its next check would move it with the
+    // drafts, and speculation may not change a request's output (--reproducible).
+    if (semantic.loop != ReasoningLoopAction::Off && !semantic.guard.detected) {
+        remaining = std::min(remaining, tokens_to_loop_check(semantic.guard.next_check, semantic.model_thinking_tokens));
     }
-    return std::min(total_budget_remaining,
-                    *impl_->semantic.budget - impl_->semantic.model_thinking_tokens);
+    return remaining;
 }
 
 std::span<const TokenId> OutputSession::pending_control_tokens() const noexcept {

@@ -10,6 +10,7 @@
 #include <cstdlib>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace {
@@ -105,15 +106,90 @@ void pressure(const char* file, const char* label, KvCacheStorage kv, int drafts
     // A cached block keeps its page, a finished request keeps none.
     require(cache || !stats.device_main_kv_occupied_pages, std::string(label) + ": pages leaked");
 }
+// A request paused with its state at a whole number of pages resumes from the cache with nothing to replay
+// (free-cache-resume) and only borrows those pages. Its history repeats, so its first round, alone, verifies copies without a
+// drafter; that round must not look for the drafter's row before it, in a page the request does not own. The other
+// request's shortage pauses it a few tokens past its prompt, so the prompt's length is varied to let a pause fall there.
+void copies_after_resume(const char* file) {
+    EngineOptions o;
+    o.artifact_path = file;
+    o.max_concurrency = 2;
+    o.max_context = 512;
+    o.prefill_chunk = 128;
+    o.kv_capacity = KvCapacityPolicy::explicit_capacity(512);
+    o.kv_cache = KvCacheStorage::Int8Group64;
+    o.expert_state_off = true;
+    o.context_cache.host_capacity_bytes = 1ULL << 30;
+    o.fast_path_candidates = {FastPath::FreeCacheResume};
+    o.speculative.ngram_draft_tokens = 4;
+    o.speculative.ngram_min_match = 4;
+    Engine engine(o);
+    const auto line = engine.tokenize_text("one two three four five six seven eight nine ten, ");
+    TokenId opening = 2000; // each prompt its own, so none shares a page with another
+    const auto prompt = [&](int tokens) {
+        std::vector<TokenId> ids{opening++};
+        for (int i = 1; i < tokens; ++i) { ids.push_back(line[i % line.size()]); }
+        return ids;
+    };
+    std::uint64_t pauses = 0, drafts = 0;
+    for (int tokens = 164; tokens <= 179; ++tokens) {
+        // The second reaches the end of its fourth page while the first, a few tokens past its prompt, holds the last one.
+        auto a = engine.submit(engine.prepare_tokens(prompt(tokens)), greedy(60));
+        auto b = engine.submit(engine.prepare_tokens(prompt(246)), greedy(60));
+        const auto first = a.wait(), second = b.wait();
+        require(first.generated_token_ids.size() == 60 && second.generated_token_ids.size() == 60, "a request ended early");
+        for (const auto* r : {&first, &second}) {
+            if (r->scheduling.preemptions && !r->scheduling.replayed_tokens) { ++pauses; }
+            drafts += r->speculative.ngram_drafted_tokens;
+        }
+    }
+    std::printf("copies after a resume: %llu of 16 pairs paused without a replay, %llu copied drafts\n",
+                static_cast<unsigned long long>(pauses), static_cast<unsigned long long>(drafts));
+    require(pauses && drafts, "no request was paused and resumed without a replay");
+}
+
+// A --thinking-budget-message of more tokens than the resident prompt columns (128): its forced tokens run the exact experts in
+// calls their workspace holds.
+void long_message(const char* file) {
+    EngineOptions o;
+    o.artifact_path = file;
+    o.max_concurrency = 2;
+    o.max_context = 4096;
+    o.kv_capacity = KvCapacityPolicy::explicit_capacity(8192);
+    o.kv_cache = KvCacheStorage::Int8Group64; // with the prompt route's own kernels
+    o.expert_state_off = true;
+    for (int i = 0; i < 16; ++i) {
+        o.thinking_budget_message += "I have used the time I was given and will now write the best answer I have found. ";
+    }
+    Engine engine(o);
+    PromptInput input;
+    input.messages.push_back({.role = ChatRole::User, .parts = {{.text = "Plan a three-day trip to Rome."}}});
+    RequestOptions r;
+    r.execution.requested_output_tokens = 400;
+    r.execution.sampling.temperature = 0.0F;
+    r.execution.thinking.budget = 8;
+    auto beside = engine.submit(engine.prepare_tokens(engine.tokenize_text("A river crosses a bridge.")), greedy(200));
+    const auto got = engine.generate(engine.prepare(input), r);
+    std::printf("a control of %u tokens, %zu tokens in all\n", got.thinking.injected_tokens, got.generated_token_ids.size());
+    require(got.thinking.applied && got.thinking.injected_tokens > 200, "the long control was not injected");
+    require(beside.wait().generated_token_ids.size() == 200, "a request beside the long control failed");
+}
 } // namespace
 
-int main() {
+// One case by name: pressure, copies or message; without one, all.
+int main(int argc, char** argv) {
     const auto* file = std::getenv("INFERNIX_TEST_MISTRAL5_FULL");
     if (!file || !*file) { return 77; }
+    const std::string_view only = argc > 1 ? argv[1] : "";
+    const auto runs = [&](std::string_view name) { return only.empty() || only == name; };
     try {
-        pressure(file, "plain INT8, two lanes", KvCacheStorage::Int8Group64, 0, false, 2);
-        pressure(file, "MTP 3 INT8 with prefixes, three lanes", KvCacheStorage::Int8Group64, 3, true, 3);
-        pressure(file, "MTP 1 BF16, three lanes", KvCacheStorage::BFloat16, 1, false, 3);
+        if (runs("pressure")) {
+            pressure(file, "plain INT8, two lanes", KvCacheStorage::Int8Group64, 0, false, 2);
+            pressure(file, "MTP 3 INT8 with prefixes, three lanes", KvCacheStorage::Int8Group64, 3, true, 3);
+            pressure(file, "MTP 1 BF16, three lanes", KvCacheStorage::BFloat16, 1, false, 3);
+        }
+        if (runs("copies")) { copies_after_resume(file); }
+        if (runs("message")) { long_message(file); }
         std::puts("PASS preemption and replay");
         return 0;
     } catch (const std::exception& e) {

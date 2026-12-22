@@ -132,6 +132,7 @@ std::size_t ffn_workspace_bytes(const FfnParameters& parameters, std::int32_t fi
             (void)layout.alloc_bytes(ops::linear_workspace_capacity_bytes(
                 down.qtype, down.n, down.k, p.down.policy, first, last));
         } else {
+            if (p.lora_down) { (void)layout.alloc(DType::BF16, {p.lora_down->a.rows, last}); }
             auto scope = layout.scope();
             (void)layout.alloc_bytes(ops::linear_add_workspace_capacity_bytes(
                 down.qtype, down.n, down.k, p.down.policy, first, last));
@@ -214,7 +215,16 @@ void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual
     const auto& p    = std::get<DenseParameters>(parameters);
     const auto& gu   = p.gate_up.weight;
     const auto& down = p.down.weight;
-    if (mtp || gu.qtype == QType::Q6_G64_FP16) {
+    // --lora: each projection's term over U = A x of its own input (ffn_workspace_bytes mirrors the allocations).
+    std::optional<ops::LoraAddend> gate_up_lora, down_lora;
+    const auto shrink_down = [&](const Tensor& activation) {
+        if (!p.lora_down) { return; }
+        Tensor u = workspace.alloc(DType::BF16, {p.lora_down->a.rows, columns});
+        ops::lora_shrink(activation, p.lora_down->a, u, stream);
+        down_lora    = p.lora_down->addend;
+        down_lora->u = u.data;
+    };
+    if (mtp || gu.qtype == QType::Q6_G64_FP16) { // no adapter takes a Q6 gate/up (Parameters::prepare_lora)
         Tensor gate_up = workspace.alloc(DType::BF16, {gu.n, columns});
         {
             auto call = workspace.scope();
@@ -229,12 +239,12 @@ void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual
             ops::residual_add(delta, residual, stream);
             return;
         }
-        ops::linear_add(activation, down, residual, p.down.policy, workspace, stream);
+        shrink_down(activation);
+        ops::linear_add(activation, down, residual, p.down.policy, workspace, stream, ops::LinearRoutes::Exact,
+                        down_lora ? &*down_lora : nullptr);
         return;
     }
     Tensor activation = workspace.alloc(DType::BF16, {gu.n / 2, columns});
-    // --lora: each projection's term over U = A x of its own input (ffn_workspace_bytes mirrors the allocations).
-    std::optional<ops::LoraAddend> gate_up_lora, down_lora;
     if (p.lora_gate_up) {
         Tensor u = workspace.alloc(DType::BF16, {p.lora_gate_up->a.rows, columns});
         ops::lora_shrink(hidden, p.lora_gate_up->a, u, stream);
@@ -246,12 +256,7 @@ void ffn(const Tensor& hidden, const FfnParameters& parameters, Tensor& residual
         ops::linear_swiglu(hidden, gu, activation, p.gate_up.policy, workspace, stream,
                            gate_up_routes, gate_up_lora ? &*gate_up_lora : nullptr);
     }
-    if (p.lora_down) {
-        Tensor u = workspace.alloc(DType::BF16, {p.lora_down->a.rows, columns});
-        ops::lora_shrink(activation, p.lora_down->a, u, stream);
-        down_lora    = p.lora_down->addend;
-        down_lora->u = u.data;
-    }
+    shrink_down(activation);
     ops::linear_add(activation, down, residual,
                     residual_projection_policy(p.down, wide_verification), workspace, stream,
                     down_routes, down_lora ? &*down_lora : nullptr);

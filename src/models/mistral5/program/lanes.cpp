@@ -290,17 +290,23 @@ bool Program::start_pause(SequenceHandle s, runtime::ExecutionTiming*) {
     return true;
 }
 
+bool Program::prompt_route() const noexcept {
+    return plan_.prompt_experts != PromptExperts::A16 || plan_.bf16_prompt_mma || model_.prompt_tiles;
+}
+
+int Program::generated_limit() const noexcept {
+    return prompt_route() ? std::min(prompt_limit(), kResidentPromptColumns) : prompt_limit();
+}
+
 ReplayProgress Program::advance_replay(SequenceHandle s, runtime::ExecutionTiming*) {
     const auto start = Clock::now();
     wait_ns_ = 0;
     auto& l = lane(s);
     if (pending_ || l.replay_end <= l.processed) { throw std::logic_error("invalid Mistral 5 replay"); }
     auto n = std::min<std::uint32_t>(prompt_limit(), l.replay_end - l.processed);
-    if (plan_.prompt_experts != PromptExperts::A16 || plan_.bf16_prompt_mma || model_.prompt_tiles) {
-        // Prompt tokens repeat the prompt route, generated ones the exact
-        // route, in a workspace planned for narrow calls (plan_program).
+    if (prompt_route()) { // prompt tokens repeat it, generated ones the exact one
         n = l.processed < l.prompt ? std::min<std::uint32_t>(n, l.prompt - l.processed)
-                                   : std::min<std::uint32_t>(n, kResidentPromptColumns);
+                                   : std::min<std::uint32_t>(n, static_cast<std::uint32_t>(generated_limit()));
     }
     run({&s, 1}, n, false, false);
     l.processed += n;
@@ -483,7 +489,7 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
         auto& l = lane(s);
         // A control row can have additional committed input tokens.
         while (l.processed + 1 < l.tokens.size()) {
-            const auto n = std::min<std::size_t>(prompt_limit(), l.tokens.size() - 1 - l.processed);
+            const auto n = std::min<std::size_t>(static_cast<std::size_t>(generated_limit()), l.tokens.size() - 1 - l.processed);
             run({&s, 1}, static_cast<int>(n), false, false);
             if (route_columns_) {
                 sync();

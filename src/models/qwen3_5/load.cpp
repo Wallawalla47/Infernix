@@ -133,6 +133,7 @@ AblateSidecarBinding bind_intervention(const LoadOptions& options, const TextCon
     const auto hidden = static_cast<std::uint32_t>(text.hidden_size);
     if (!options.dynamic_lora) { return bind_ablate(options.ablate, layers, hidden); }
     if (!adapter) { throw artifact::ArtifactError("--dynamic-lora requires a PEFT adapter"); }
+    if (options.dynamic_lora_invariant) { require_invariant_lora(*adapter); }
     return bind_gate(options.ablate, layers, hidden);
 }
 

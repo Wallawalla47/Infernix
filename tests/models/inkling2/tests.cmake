@@ -109,7 +109,7 @@ set_tests_properties(infernix_inkling2_prefix_cache_real_test PROPERTIES SKIP_RE
 
 # The shared KV pool on a real artifact: requests that outgrow a one-context pool pause and resume, and each gives its
 # tokens alone (plain, DSpark, INT8 KV, sampled at C = 3, a presence penalty, no prefix cache, two long prompts, n-gram
-# trees with forced side wins), and the
+# trees with forced side wins), a thinking control longer than one call takes, and the
 # owner's 240,000-token four-lane launcher configuration starts; skips without INFERNIX_INKLING2_ARTIFACT.
 infernix_add_test(infernix_inkling2_preemption_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_preemption_real.cpp"

@@ -501,6 +501,26 @@ def test_rebuild_heads_without_reencoding_mtp(tmp_path):
     assert not refused.exists()
 
 
+def test_a_rebuild_without_a_device_takes_the_default(tmp_path, monkeypatch):
+    # The rebuild gets the device the option's default stands for, as a conversion does, not the unset option.
+    import importlib
+
+    command = importlib.import_module("tools.convert.__main__")
+    _checkpoint(tmp_path / "source")
+    start = tmp_path / "start.infernix"
+    _main(tmp_path, start)
+    seen = {}
+
+    def rebuild(*_, device, **__):
+        seen["device"] = device
+        return {"rebuild": {"objects": [], "formats": {}, "seconds": 0.0}}
+
+    monkeypatch.setattr(command, "rebuild_component", rebuild)
+    command.main(["--model", str(tmp_path / "source"), "--recipe", "mistral5_nano", "--components", "text,mtp,vision", "--out",
+                  str(tmp_path / "rebuilt.infernix"), "--rebuild-component", f"mtp={start}"])
+    assert seen == {"device": "cuda"}
+
+
 def test_a_component_rebuild_changes_the_mtp_forms_alone(tmp_path):
     # Gate 1 (design §6.2): a cross-format rebuild, Q2 to Q4 experts and Q8 to Q4 projections.
     _checkpoint(tmp_path / "source")

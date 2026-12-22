@@ -1,6 +1,7 @@
 #include "models/muse_glimmer/frontend/constraints.h"
 
 #include "text/json_schema.h"
+#include "text/open_tool_name.h"
 #include "text/tokenizer.h"
 
 #include <xgrammar/xgrammar.h>
@@ -108,6 +109,19 @@ private:
                                 b_.AddByteString("<atem:function_calls>\n<atem:invoke name=\"" + tool.name + "\">\n"),
                                 b_.AddRuleRef(lines), b_.AddByteString("</atem:invoke>\n</atem:function_calls>")}));
         }
+        if (policy.open) {
+            // Any other name but the channels'. A grammar cannot hold the invocation to the recipient's name: a call that
+            // gives another is published as text.
+            std::vector<std::string> taken{"self", "commentary", "user"};
+            for (const DeclaredTool& tool : policy.tools) { taken.push_back(tool.name); }
+            const std::int32_t name  = text::open_tool_name(b_, std::move(taken));
+            const std::int32_t lines = xgrammar::SubGrammarAdder::Apply(&b_, parameters(DeclaredTool{}));
+            alternatives.push_back(
+                b_.AddSequence({b_.AddByteString(" to="), b_.AddRuleRef(name), token(kMessageBody),
+                                b_.AddByteString("<atem:function_calls>\n<atem:invoke name=\""), b_.AddRuleRef(name),
+                                b_.AddByteString("\">\n"), b_.AddRuleRef(lines),
+                                b_.AddByteString("</atem:invoke>\n</atem:function_calls>")}));
+        }
         const std::int32_t call = rule("call", b_.AddChoices(alternatives));
         if (!policy.parallel) { return call; }
         const std::int32_t next = rule("next_call", b_.AddSequence({token(kEndMessage), token(kMessageStart),
@@ -136,7 +150,7 @@ std::unique_ptr<text::GrammarCompiler> make_grammar_compiler(const text::Tokeniz
     return std::make_unique<text::GrammarCompiler>(std::move(vocabulary), std::move(eos), cache_bytes, markers());
 }
 
-std::optional<ToolPolicy> select_tool_policy(const ToolDeclarations* declared, const ToolChoice& choice) {
+std::optional<ToolPolicy> select_tool_policy(const ToolDeclarations* declared, const ToolChoice& choice, bool answer) {
     const std::vector<DeclaredTool> none;
     const std::vector<DeclaredTool>& tools = declared != nullptr ? declared->tools : none;
     const auto names = [&](const std::vector<std::string>& list, const std::string& name) {
@@ -151,12 +165,14 @@ std::optional<ToolPolicy> select_tool_policy(const ToolDeclarations* declared, c
     }
     const bool strict = std::ranges::any_of(tools, [](const DeclaredTool& t) { return t.strict; });
     if (choice.mode == ToolChoiceMode::Auto && choice.parallel && !choice.allowed_names &&
-        choice.constraints == ToolConstraintMode::Automatic && !strict) {
+        choice.constraints == ToolConstraintMode::Automatic && !strict && !answer) {
         return std::nullopt;
     }
     ToolPolicy policy;
     policy.required = choice.mode == ToolChoiceMode::Required;
     policy.parallel = choice.parallel;
+    policy.open     = declared != nullptr && declared->allow_undeclared && !choice.allowed_names &&
+                      choice.mode != ToolChoiceMode::None;
     if (choice.mode != ToolChoiceMode::None) {
         for (const DeclaredTool& tool : tools) {
             if (!choice.allowed_names || names(*choice.allowed_names, tool.name)) { policy.tools.push_back(tool); }
@@ -184,7 +200,7 @@ std::unique_ptr<text::GrammarSession> compile_turn_grammar(text::GrammarCompiler
         throw RequestError(text::constraint_error_kind(content->kind),
                            "active tools can be combined with JSON output constraints");
     }
-    Json identity{{"muse_tools", Json::array()}, {"required", tools->required}, {"parallel", tools->parallel}};
+    Json identity{{"muse_tools", Json::array()}, {"required", tools->required}, {"parallel", tools->parallel}, {"open", tools->open}};
     if (content) { identity["content"] = {{"kind", static_cast<int>(content->kind)}, {"source", content->source}}; }
     for (const DeclaredTool& tool : tools->tools) {
         Json entry{{"name", tool.name}, {"strict", tool.strict}};

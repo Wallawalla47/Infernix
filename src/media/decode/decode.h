@@ -103,7 +103,8 @@ Video decode_video(std::span<const std::uint8_t> bytes, const Policy& policy, do
 
 // A model-specific ordinal picker. The decoder still owns size, duration, timestamp,
 // frame count and pixel budget validation. A picker returns sorted, distinct valid
-// ordinals; it can be called again if the source's count initially had to be estimated.
+// ordinals; it can be called again if the source's count initially had to be estimated, or includes frames the
+// container hides.
 // Exact ordinal routes do not accept truncation that loses one of the selected frames.
 using VideoFrameSelection = std::function<std::vector<int>(int total_frames, double nominal_fps)>;
 Video decode_selected_video(std::span<const std::uint8_t> bytes, const Policy& policy,

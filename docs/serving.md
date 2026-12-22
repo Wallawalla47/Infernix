@@ -75,7 +75,8 @@ records split across part files. The [Nano memory options](cli.md#mistral-5-nano
 describe RAM caps, the exclusive layout and optional expert stripes.
 For prompt reuse Nano supports the SSD context tier and
 `--prefix-cache-file` with host caching. The cache reserves no device
-snapshot slots and has no tool-call holds. MTP shares a full page only
+snapshot slots, and holds nothing after a tool call unless
+`--cache-tool-hold-secs` asks for it. MTP shares a full page only
 when the following token also agrees. Requests resume before the last
 prompt token to recompute logits. Scoring always starts from the root.
 
@@ -843,7 +844,8 @@ their spelling. Generated reasoning ends at the model's `</think>` token whereve
 without a following line break, and `<tool_call>` opens a call only as the model's `<tool_call>`
 token, on both the constrained and the unconstrained route and in the recovery from unclosed
 thinking. A `</think>` token after the reasoning has closed (or in a turn without reasoning) is
-stray framing and publishes nothing, so it never enters the history a client sends back; the CLI's raw
+stray framing and publishes nothing, so it never enters the history a client sends back (inside a tool
+call it is text of the call, such as a parameter value that quotes a chat template); the CLI's raw
 output (`--raw-output`, preserved special tokens; the server has none) keeps its bytes. The same spellings written with ordinary text
 tokens (for example while the model discusses a chat template) stay text in their channel. The model writes the marker tokens when it
 quotes them too: a quoted `<tool_call>` token stays text by the Markdown code rule above, inside a
@@ -1108,8 +1110,8 @@ not promise that the model will emit nonempty content or a tool call after the m
 `--reasoning-loop off|stop|conclude` (default `off`) guards thinking-enabled requests without a token
 constraint against a model that keeps rewriting the same passages in its thinking, which token
 penalties do not catch because every pass varies a little.
-- **Check.** Every 512 model-origin thinking tokens, at the end of a decode round, the thinking is
-  split into words (letters, digits and non-ASCII bytes; ASCII case folded) and punctuation marks.
+- **Check.** Every 512 model-origin thinking tokens (a decode round ends there, so drafts do not move
+  the check), the thinking is split into words (letters, digits and non-ASCII bytes; ASCII case folded) and punctuation marks.
   The guard fires when at least 25 % of the last 2,000 words lie inside a 12-word passage that
   occurs at least three times in the last 30,000 words. A passage repeated twice (a recap) does not
   count. The thresholds are those of Strata's measured `reasoning_loop_recovery`. A counting loop
@@ -2023,7 +2025,8 @@ returned `tool_use` input is read as a JSON value, so a number beyond binary64 c
 
 `POST /v1/messages/count_tokens` uses the artifact's tokenizer, chat template, and media expansion
 without generation. It shares the same prompt normalization, tools, Thinking mode, Assistant
-prefill, media processing, and cache-marker interpretation as Messages; output-only sampling and
+prefill, media processing, `output_config.format` (Mistral 5 Nano's prompt states the schema), and
+cache-marker interpretation as Messages; output-only sampling and
 streaming fields do not affect the count:
 
 ```bash
@@ -2236,8 +2239,11 @@ Such a client may know tools it does not declare at all: Claude Code declares on
 `DeferredToolPlaceholder` and lists its MCP tools by name in a system reminder until its search
 loads them. A request with a deferred tool and no tool search tool therefore takes a model's direct
 call to an undeclared name as a `tool_use` for the client to judge (Claude Code runs a deferred MCP
-tool called this way) instead of turning it into text; with a tool search tool every deferred tool
-is declared, and a call outside the declared names stays text under the default parser.
+tool called this way) instead of turning it into text. The default constraints
+(`tool_constraints:"basic"`) then admit any name of ASCII letters, digits, `_` and `-`, with free
+arguments, beside the declared tools; a `tool_choice` that names tools still admits those alone. With
+a tool search tool every deferred tool is declared, and a call outside the declared names stays text
+under the default parser.
 
 ### OpenAI Responses
 

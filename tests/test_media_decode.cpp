@@ -508,6 +508,25 @@ void test_underestimated_frame_count() {
     }
 }
 
+// FD-39: an MP4 trimmed by a stream copy states twelve frames and shows six. It is sampled on the six, by a picker that
+// wants the last one too.
+void test_trimmed_frame_count() {
+    namespace md = infernix::media::decode;
+    const auto clip          = decode_base64(video_extra_fixtures::trimmed_mp4);
+    const md::VideoInfo info = md::inspect_video(clip, {}, 10.0, 4, 768);
+    if (info.total_frames != 6 || info.indices.empty() || info.indices.back() != 5) {
+        throw std::runtime_error("a trimmed clip was sampled on the frames it hides: " + std::to_string(info.total_frames) +
+                                 " frames, last sampled " + std::to_string(info.indices.empty() ? -1 : info.indices.back()));
+    }
+    if (md::decode_video(clip, {}, 10.0, 4, 768).indices != info.indices) {
+        throw std::runtime_error("decode and inspect disagree on a trimmed clip");
+    }
+    const auto ends = md::decode_selected_video(clip, {}, [](int total, double) { return std::vector<int>{0, total - 1}; }, 2);
+    if (ends.indices != std::vector<int>{0, 5} || ends.frames.size() != 2) {
+        throw std::runtime_error("a picker's last frame of a trimmed clip");
+    }
+}
+
 // DR-473: five seconds of audio beside one second of video do not exceed a two-second video limit.
 void test_audio_does_not_extend_video_duration() {
     namespace md = infernix::media::decode;
@@ -1716,6 +1735,7 @@ int main() {
         attempt("webp_exif_orientation", test_webp_exif_orientation);
         attempt("frame_sampling_rounding_mode", test_frame_sampling_rounding_mode);
         attempt("underestimated_frame_count", test_underestimated_frame_count);
+        attempt("trimmed_frame_count", test_trimmed_frame_count);
         attempt("audio_does_not_extend_video_duration", test_audio_does_not_extend_video_duration);
         attempt("changing_resolution_budget", test_changing_resolution_budget);
         attempt("unrepresentable_media_and_frame_orientation", test_unrepresentable_media_and_frame_orientation);

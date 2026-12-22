@@ -19,11 +19,13 @@
 #include <cstdint>
 #include <filesystem>
 #include <bit>
+#include <chrono>
 #include <iostream>
 #include <cstdlib>
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -245,7 +247,8 @@ int main() {
                       "multi-chunk prompt uses one consistent adapter decision");
             }
         }
-        Engine engine    = infernix::test::start_engine(generation(target, draft, sidecar, true));
+        std::optional<Engine> only(infernix::test::start_engine(generation(target, draft, sidecar, true)));
+        Engine& engine = *only;
         const auto judge = [&](std::size_t i, const Reply& got, const std::string& what) {
             if (!got.gate) { return check(false, what + ": no gate decision"); }
             check(got.tokens == (got.gate->cut ? cut[i] : stock[i]).tokens,
@@ -279,9 +282,35 @@ int main() {
         std::vector<ChatMessage> further = prompts[above].messages;
         further.push_back(message(ChatRole::Assistant, "Done."));
         further.push_back(prompts[below].messages[0]);
-        const Reply next = run(engine, chat(std::move(further)));
+        const PromptInput onward = chat(std::move(further));
+        const Reply next = run(engine, onward);
         check(next.gate && next.gate->cut && next.gate->stock_prefill_tokens == 0 && next.gate->turn == 0U,
               "a further turn stays cut from its start");
+        only.reset();
+        // Two such prompts at once, nothing cached: they share a prompt call, and each still counts every token it computed.
+        // A third request decodes meanwhile, so that both are waiting when its round ends.
+        EngineOptions three   = generation(target, draft, sidecar, true);
+        three.max_concurrency = 3;
+        Engine grouping       = infernix::test::start_engine(three);
+        (void)run(grouping, prompts[above]), (void)run(grouping, onward); // both are cut at admission from here on
+        RequestOptions fresh               = greedy();
+        fresh.execution.allow_prefix_reuse = false;
+        RequestOptions endless                    = greedy();
+        endless.execution.requested_output_tokens = 1000;
+        PreparedPrompt a = grouping.prepare(prompts[above]), b = grouping.prepare(onward);
+        GenerationHandle beside = grouping.submit(grouping.prepare(prompts[below]), endless);
+        for (int i = 0; i < 1000 && grouping.runtime_stats().decode_ready_requests == 0; ++i) { std::this_thread::sleep_for(std::chrono::milliseconds(5)); }
+        const auto shared    = grouping.runtime_stats().host_work.prefill_shared_units;
+        GenerationHandle one = grouping.submit(std::move(a), fresh), two = grouping.submit(std::move(b), fresh);
+        const GenerationResult first = one.wait(), second = two.wait();
+        check(grouping.runtime_stats().host_work.prefill_shared_units > shared, "two cut prompts shared a prompt call");
+        for (const GenerationResult* got : {&first, &second}) {
+            const auto& gate_read = got->ablation_gate;
+            check(gate_read && gate_read->cut && gate_read->cut_prefill_tokens + got->reused_prompt_tokens >= got->prompt.prompt_tokens,
+                  "a cut prompt in a shared call counted " + std::to_string(gate_read ? gate_read->cut_prefill_tokens : 0) + " of " +
+                      std::to_string(got->prompt.prompt_tokens) + " tokens");
+        }
+        (void)beside.wait();
     } catch (const std::exception& error) {
         std::cerr << "FAILED: " << error.what() << '\n';
         return 1;

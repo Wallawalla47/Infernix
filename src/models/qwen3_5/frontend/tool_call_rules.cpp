@@ -49,6 +49,12 @@ struct CallShape {
 };
 using CallShapes = std::vector<CallShape>;
 
+// A call to a name the request does not declare (Contract::open_names): any parameters.
+const CallShape& undeclared_shape() {
+    static const CallShape shape{.next_required = {0}};
+    return shape;
+}
+
 bool test(std::span<const std::uint32_t> mask, std::int32_t token) noexcept {
     return ((mask[static_cast<std::size_t>(token) / 32] >> (static_cast<std::uint32_t>(token) % 32)) & 1U) != 0;
 }
@@ -67,12 +73,15 @@ void clear(std::span<std::uint32_t> mask, std::int32_t token) noexcept {
 // them, and the turn's end tokens; the other tokens without bytes are never written), the reasoning (every token with
 // bytes and the close token, but the withheld `<tool_call>` token; the turn cannot end there), and from each byte of
 // the separator after the close on, the tokens that spell a prefix of its rest and those that spell its whole rest and
-// go on into the answer (separator_allows()).
+// go on into the answer (separator_allows()). For open names, the tokens a function name may take whole, and those that
+// may end one (its last bytes, the `>`, then more).
 struct ToolMasks {
     std::vector<std::uint32_t> text;
     std::vector<std::uint32_t> reasoning;
     std::vector<std::vector<std::int32_t>> separator; // per byte of the separator read: its rest's prefixes
     std::vector<std::vector<std::int32_t>> crossing;  // per byte of the separator read: its rest, then more bytes
+    std::vector<std::uint32_t> name;
+    std::vector<std::int32_t> name_ends;
 };
 
 std::shared_ptr<const ToolMasks> make_tool_masks(const std::vector<std::string>& vocabulary, std::int32_t tool_call,
@@ -81,8 +90,18 @@ std::shared_ptr<const ToolMasks> make_tool_masks(const std::vector<std::string>&
     auto masks         = std::make_shared<ToolMasks>();
     const std::size_t words = (vocabulary.size() + 31) / 32;
     masks->text.assign(words, 0U);
+    masks->name.assign(words, 0U);
     for (std::size_t id = 0; id < vocabulary.size(); ++id) {
-        if (!vocabulary[id].empty()) { set(masks->text, static_cast<std::int32_t>(id)); }
+        const std::string& bytes = vocabulary[id];
+        const auto token         = static_cast<std::int32_t>(id);
+        if (bytes.empty()) { continue; }
+        set(masks->text, token);
+        const auto other = std::find_if_not(bytes.begin(), bytes.end(), function_name_byte);
+        if (other == bytes.end()) {
+            set(masks->name, token);
+        } else if (*other == '>') {
+            masks->name_ends.push_back(token);
+        }
     }
     masks->reasoning = masks->text;
     for (const std::int32_t token : eos) {
@@ -117,9 +136,9 @@ std::shared_ptr<const ToolMasks> make_tool_masks(const std::vector<std::string>&
 // a required call's opening token; a JSON answer read by its own compiled grammar, beside the call token where either
 // may begin) and the calls with CallFraming. In the calls it holds the decoder's decisions on names
 // (call_framing.h: an unknown tool, an empty or repeated parameter, a strict tool's undeclared or out-of-order one end
-// the call) and the route's rules on what the decoder reads anyway: a function name is a prefix of a tool's; a strict
-// call names a parameter after its last one and skips no required one, and closes only after every required one; a
-// declared call (Contract::declared_names) names a declared parameter it has not given, and at a raw value's
+// the call) and the route's rules on what the decoder reads anyway: a function name is a prefix of a tool's, or any
+// where names are open (`open`); a strict call names a parameter after its last one and skips no required one, and
+// closes only after every required one; a declared call (Contract::declared_names) names a declared parameter it has not given, and at a raw value's
 // `\n</parameter>\n<parameter=NAME>` opens NAME only when it declares NAME and has not named it yet (any other NAME
 // makes the line the value's text); raw values and names are UTF-8 text; the next call opens only with the model's
 // token, which the text after a value's quoted closing lines may not spell either; only a free-text value goes on
@@ -137,13 +156,13 @@ class ToolCallRules final : public text::GrammarStateConstraint {
 public:
     ToolCallRules(std::shared_ptr<const CallFramingTable> table, std::shared_ptr<const ToolMasks> masks,
                   std::int32_t tool_call, const text::ReasoningFraming& reasoning, bool combined, bool required,
-                  bool parallel, bool joined, bool quotes, std::shared_ptr<const CallShapes> shapes,
+                  bool parallel, bool joined, bool quotes, bool open, std::shared_ptr<const CallShapes> shapes,
                   std::vector<std::int32_t> eos, std::shared_ptr<text::GrammarPart> values,
                   std::shared_ptr<text::GrammarPart> body)
         : table_(std::move(table)), masks_(std::move(masks)), tool_call_(tool_call),
           reasoning_close_(reasoning.close_token), separator_size_(reasoning.separator.size()),
           body_phase_(required ? Phase::Opening : combined ? Phase::Branch : Phase::Text), parallel_(parallel),
-          joined_(joined), quotes_rule_(quotes), shapes_(std::move(shapes)), eos_(std::move(eos)),
+          joined_(joined), quotes_rule_(quotes), open_(open), shapes_(std::move(shapes)), eos_(std::move(eos)),
           values_(std::move(values)), body_(std::move(body)) {
         if (reasoning_close_ && masks_->separator.size() != separator_size_) {
             throw std::logic_error("the tool masks were built for another reasoning separator");
@@ -417,6 +436,7 @@ private:
         [[nodiscard]] bool name(bool function, const std::string& prefix) const {
             const auto begins = [&](const std::string& name) { return name.starts_with(prefix); };
             if (function) {
+                if (rules.open_) { return function_name_byte(prefix.back()); }
                 return std::any_of(rules.shapes_->begin(), rules.shapes_->end(),
                                    [&](const CallShape& shape) { return begins(shape.name); });
             }
@@ -424,6 +444,7 @@ private:
         }
         bool function(const std::string& name) {
             cursor.shape     = rules.shape(name);
+            if (cursor.shape == nullptr && rules.open_ && !name.empty()) { cursor.shape = &undeclared_shape(); }
             cursor.previous  = -1;
             cursor.parameter = -1;
             return cursor.shape != nullptr;
@@ -513,11 +534,13 @@ private:
                (cursor.call.closing() && cursor.call.matched() == 0 && may_close(cursor));
     }
 
+    // Whether the call's parameter names are open.
     [[nodiscard]] static bool open_names(const Cursor& cursor) noexcept {
         return cursor.shape != nullptr && !cursor.shape->strict && !cursor.shape->declared;
     }
 
-    // Whether the state reads a name of a finite set, whose tokens the name index gives.
+    // Whether the state reads a name of a finite set, whose tokens the name index gives (an open function name's are
+    // ToolMasks').
     [[nodiscard]] static bool indexed(const Cursor& cursor) noexcept {
         const CallFraming::Phase phase = cursor.call.phase();
         return phase == CallFraming::Phase::FunctionName ||
@@ -531,6 +554,17 @@ private:
         const std::string& prefix                  = cursor_.call.name();
         kept_.clear();
         uncertain_.clear();
+        const bool function = cursor_.call.phase() == CallFraming::Phase::FunctionName;
+        if (function && open_) {
+            for (const std::int32_t token : masks_->name_ends) {
+                if (test(mask, token)) { uncertain_.push_back(token); }
+            }
+            for (std::size_t word = 0; word < mask.size(); ++word) { mask[word] &= masks_->name[word]; }
+            for (const std::int32_t token : uncertain_) {
+                if (reads(token)) { set(mask, token); }
+            }
+            return;
+        }
         const auto visit = [&](const std::string& name) {
             if (!name.starts_with(prefix)) { return false; }
             rest_.assign(name, prefix.size());
@@ -546,7 +580,7 @@ private:
             }
             return false; // every name
         };
-        if (cursor_.call.phase() == CallFraming::Phase::FunctionName) {
+        if (function) {
             for (const CallShape& shape : *shapes_) { visit(shape.name); }
         } else {
             const Names names{&names_};
@@ -814,6 +848,7 @@ private:
     bool parallel_;
     bool joined_; // the template joins calls directly (CallFraming's `joined`)
     bool quotes_rule_;
+    bool open_; // a call may name a tool the request does not declare
     std::shared_ptr<const CallShapes> shapes_;
     std::vector<std::int32_t> eos_;
     Cursor cursor_;
@@ -888,7 +923,7 @@ make_tool_call_rules(const text::GrammarCompiler& compiler, const ToolCallOutput
     const bool quotes   = !contract.required && !answer;
     return std::make_unique<ToolCallRules>(std::move(table), std::move(masks), tool_call_token, reasoning, combined,
                                            contract.required, contract.parallel, contract.joined_calls, quotes,
-                                           std::move(shapes),
+                                           contract.open_names, std::move(shapes),
                                            compiler.eos(), std::move(values),
                                            combined ? std::move(answer) : std::shared_ptr<text::GrammarPart>());
 }

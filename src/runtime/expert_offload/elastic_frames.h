@@ -36,8 +36,8 @@ public:
 
     // What the startup sizing kept free: the bound of every grow until start().
     void set_startup_limit(GrowthLimit limit) noexcept { startup_limit_ = limit; }
-    // Starts the monitor over the frames as sized now. `demand` is that sizing's. A pressure shrink keeps at least
-    // `floor_frames` (frames another use must always be able to borrow; 0: none).
+    // Starts the monitor over the frames as sized now. `demand` is that sizing's. A pressure shrink and fund() keep at
+    // least `floor_frames` (frames another use must always be able to borrow; 0: none).
     void start(const VramDemand& demand, int device, double grow_delay_seconds, std::uint32_t floor_frames = 0);
 
     // At a boundary (nothing in flight): resizes the frames to the control law's target. `idle`: no
@@ -51,7 +51,7 @@ public:
     // fund: `map` maps `bytes` more of the other pool (`mapped` reads its bytes). Memory the sizing would give the
     // frames anyway is taken as free first, and the frames give the rest, in bytes their pools unmap. The device may
     // refuse a chunk in memory it reports free (Windows, at 85 MiB free with nothing running): the frames then give all
-    // of it and `map` runs again. False when a lease holds the frames or they cannot cover it: what `map` had mapped
+    // of it and `map` runs again. False when a lease holds the frames or those above the floor cannot cover it: what `map` had mapped
     // stays with the other pool and the frames get the rest back. `refused` hears why, with the figures, and whether
     // the growth goes on.
     using Refused = std::function<void(const char* why, const std::string& detail, bool retry)>;

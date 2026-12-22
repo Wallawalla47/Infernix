@@ -107,6 +107,14 @@ void conditional_writers() {
     flash.architecture_name = "Qwen4ExpForCausalLM";
     const auto binding = bind_lora(dir.path, flash);
     require(binding.layers.size() == flash.num_hidden_layers, "Flash-Next conditional adapter");
+    // The shared expert's down_proj reads its input in chunks of 256: Qwen4-35B-A3B's 512 values, not Flash-Next's 640.
+    flash.moe.shared_intermediate = 512;
+    require_lora_widths(binding, flash);
+    flash.moe.shared_intermediate = 640;
+    rejects([&] { require_lora_widths(binding, flash); }, "down_proj", "a shared down of 640 inputs");
+    LoraBinding without = binding;
+    for (auto& layer : without.layers) { layer.shared_down.reset(); }
+    require_lora_widths(without, flash);
 }
 
 void binds_every_projection() {

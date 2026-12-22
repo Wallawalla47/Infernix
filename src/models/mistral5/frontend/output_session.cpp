@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <stdexcept>
 #include <utility>
 
@@ -114,9 +115,13 @@ public:
         if (after == Phase::Name && before != Phase::Name) { state.opened_call = true; }
     }
 
-    // The turn ends: `turn_ended` (its end token) closes an open call; a limit or a cancellation makes it text.
-    void terminalize(State& state, PublishedOutput& emitted, bool turn_ended) const {
+    // The turn ends: `turn_ended` (its end token) closes an open call; a limit or a cancellation makes it text. The parser
+    // held the text's last white space until here: with `stops` a stop string in it still ends the text there (true).
+    bool terminalize(State& state, PublishedOutput& emitted, bool turn_ended, bool stops = true) const {
         ReplyText out;
+        const Phase before = state.parser.phase();
+        stops              = stops && before != Phase::Name && before != Phase::Args; // a call's text matches none
+        StopMatch match;
         state.parser.finish(out, turn_ended);
         if (raw) {
             if (!state.raw_utf8.empty()) {
@@ -125,12 +130,25 @@ public:
             }
         } else {
             for (const OutputDelta& delta : out.deltas) {
-                state.channels.feed(delta.channel, delta.text, s.policy, emitted, 0, nullptr);
+                state.channels.feed(delta.channel, delta.text, s.policy, emitted, 0, stops ? &match : nullptr);
             }
+        }
+        state.terminal = true;
+        if (match.found) {
+            stop_at(state, match, emitted);
+            return true;
         }
         state.channels.flush(OutputChannel::Reasoning, emitted);
         state.channels.flush(OutputChannel::Content, emitted);
+        return false;
+    }
+
+    // The text ends at a stop string: calls closed before it stay, an open one is cut.
+    static void stop_at(State& state, StopMatch& match, PublishedOutput& emitted) {
+        state.matched_stop_order = match.declaration_order;
+        state.channels.drop();
         state.terminal = true;
+        emitted        = std::move(match.output);
     }
 
     void begin_preview() {
@@ -213,8 +231,8 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         }
         if (m.stop_token(token)) {
             if (m.s.policy.publish_stop_token) { m.feed_token(state, token, m.preview_output, count, nullptr); }
-            m.terminalize(state, m.preview_output, true);
-            return complete(count, FinishReason::StopToken);
+            const bool stopped = m.terminalize(state, m.preview_output, true);
+            return complete(count, stopped ? FinishReason::StopString : FinishReason::StopToken);
         }
         StopMatch match;
         m.feed_token(state, token, m.preview_output, count, &match);
@@ -222,24 +240,21 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
             state.spent = true;
         }
         if (match.found) {
-            state.matched_stop_order = match.declaration_order;
-            state.channels.drop();
-            state.terminal           = true; // calls closed before the match stay; an open one is cut
-            m.preview_output         = std::move(match.output);
+            m.stop_at(state, match, m.preview_output);
             return complete(match.committed_tokens, FinishReason::StopString);
         }
     }
     const auto count = static_cast<std::uint32_t>(tokens.size());
     if (tokens.size() == total_budget_remaining) {
-        m.terminalize(state, m.preview_output, false);
-        return complete(count, limit_reason);
+        const bool stopped = m.terminalize(state, m.preview_output, false);
+        return complete(count, stopped ? FinishReason::StopString : limit_reason);
     }
     if (budget && !state.applied && !state.spent && state.parser.phase() == Phase::Reasoning &&
         state.model_thinking_tokens == *budget) {
         // The control and one model token after it must fit the output budget; otherwise the turn ends at its limit.
         const std::uint64_t remaining = total_budget_remaining - count;
         if (remaining < m.s.thinking_control->size() + 1U) {
-            m.terminalize(state, m.preview_output, false);
+            m.terminalize(state, m.preview_output, false, false);
             return complete(count, limit_reason);
         }
         state.control_pending = true;
@@ -252,7 +267,7 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
             state.control_pending = true;
             return complete(count, FinishReason::None, runtime::ContinuationAction::ApplyTargetControl);
         }
-        m.terminalize(state, m.preview_output, false);
+        m.terminalize(state, m.preview_output, false, false);
         return complete(count, FinishReason::OutputLimit);
     }
     return complete(count, FinishReason::None);
@@ -263,10 +278,16 @@ std::uint32_t OutputSession::model_token_budget_remaining(std::uint32_t total_bu
     const State& state = impl_->committed;
     if (state.control_pending) { return 0; }
     const std::optional<std::uint32_t> budget = impl_->s.thinking.budget;
-    if (!budget || state.applied || state.spent || impl_->raw) { return total_budget_remaining; }
-    // A round may open the reasoning ([THINK], not a thinking token) and then fill what is left of the budget.
-    const std::uint32_t left = *budget - std::min(*budget, state.model_thinking_tokens);
-    const std::uint64_t cap  = state.parser.phase() == Phase::Reasoning ? left : std::uint64_t{left} + 1U;
+    const bool budgeted = budget && !state.applied && !state.spent && !impl_->raw;
+    const bool guarded  = impl_->guards(state);
+    if (!budgeted && !guarded) { return total_budget_remaining; }
+    std::uint32_t left = std::numeric_limits<std::uint32_t>::max();
+    if (budgeted) { left = *budget - std::min(*budget, state.model_thinking_tokens); }
+    // The loop guard reads the reasoning at the end of a round: one that crossed its next check would move it with the
+    // drafts, and speculation may not change a request's output (--reproducible).
+    if (guarded) { left = std::min(left, tokens_to_loop_check(state.loop.next_check, state.canonical_reasoning_tokens)); }
+    // A round may open the reasoning ([THINK], not a thinking token) and then fill what is left.
+    const std::uint64_t cap = state.parser.phase() == Phase::Reasoning ? left : std::uint64_t{left} + 1U;
     return static_cast<std::uint32_t>(std::min<std::uint64_t>(total_budget_remaining, cap));
 }
 
@@ -331,7 +352,7 @@ runtime::OutputDecision OutputSession::preview_terminal(FinishReason reason) {
     }
     m.begin_preview();
     m.preview.control_pending = false;
-    m.terminalize(m.preview, m.preview_output, false);
+    m.terminalize(m.preview, m.preview_output, false, false);
     m.preview_finish_reason = reason;
     m.preview_ready         = true;
     return runtime::OutputDecision{.accepted_tokens = 0, .finish_reason = reason};

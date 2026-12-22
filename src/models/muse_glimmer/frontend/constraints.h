@@ -39,12 +39,15 @@ struct ToolPolicy {
     std::vector<DeclaredTool> tools; // empty: the turn may call none
     bool required = false;
     bool parallel = true;
+    bool open     = false; // a call may also name a tool the request does not declare, with any arguments
 };
 
-// The tool route `choice` selects over `declared` (null: the prompt declares none): nullopt when the turn's calls are free.
+// The tool route `choice` selects over `declared` (null: the prompt declares none), with a content constraint for the turn's
+// `answer` (whose grammar alone would leave no call): nullopt when the turn's calls are free.
 // Throws RequestError (InvalidToolConstraint) for a choice that names an undeclared tool, or a required choice with no
 // callable tool.
-[[nodiscard]] std::optional<ToolPolicy> select_tool_policy(const ToolDeclarations* declared, const ToolChoice& choice);
+[[nodiscard]] std::optional<ToolPolicy> select_tool_policy(const ToolDeclarations* declared, const ToolChoice& choice,
+                                                           bool answer);
 
 // The turn's matcher: `content` as its answer, `tools` as its calls, or both (`content` then JSON). Throws RequestError for an
 // invalid constraint or tool schema.

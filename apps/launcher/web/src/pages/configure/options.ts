@@ -33,7 +33,7 @@ import type { Control } from "./controls";
 
 // Which of these a model shows is the server side's to say (the Engine's option table from infernix-serve
 // --option-table and the artifact's facts, src/launcher/option_support.cpp, sent as the model's option_support):
-// nothing here gates by model type.
+// nothing here gates by model type. A number's limits do differ by model (controlFor).
 
 export const KV_OPTIONS = [
   { value: "int8", label: "INT8 (recommended)" },
@@ -63,6 +63,27 @@ export interface FormSection {
   /** Options the page renders with a field of its own at the top of the section. */
   fields?: string[];
   controls: Control[];
+}
+
+// A model's own limits for a number (src/product/launch_model_limits.h, which the server checks), over the control's.
+const MUSE_LIMITS: Record<string, Pick<Extract<Control, { kind: "number" }>, "help" | "min" | "max" | "step">> = {
+  "--prefill-chunk": {
+    help: "Tokens per prefill step, 1-2048 on Muse Glimmer 1.5 (default 1024).",
+    min: 1,
+    max: 2048,
+    step: 1,
+  },
+  "--top-k": {
+    help: "Sample only from the K most likely tokens (0-64 on Muse Glimmer 1.5). 0 is no limit of its own: the top-64 cap. Unset: the model's preset.",
+    min: 0,
+    max: 64,
+  },
+};
+
+/** The control as a model takes it. */
+export function controlFor(control: Control, modelType: string): Control {
+  const own = control.kind === "number" && modelType === "muse_glimmer_text" ? MUSE_LIMITS[control.flag] : undefined;
+  return own ? ({ ...control, ...own } as Control) : control;
 }
 
 const CONTEXT: FormSection = {

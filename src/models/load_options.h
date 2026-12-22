@@ -62,6 +62,9 @@ struct LoadOptions {
     // Every model: the ablation sidecar applied at runtime (EngineOptions::ablate_sidecar_path), empty for none.
     std::filesystem::path ablate;
     bool dynamic_lora = false;
+    // dynamic_lora on the reproducible route: a request the gate leaves alone keeps its bits beside a selected one, so
+    // an adapter module that moves the call's other columns to another kernel is refused.
+    bool dynamic_lora_invariant = false;
     // Qwen4: the artifact's 2-bit screens (--screen-heads), each bound when present for its consumer (an
     // artifact without them loads as before): the MTP or DSpine2 drafter's proposal head (Generation with
     // --lm-head-draft; a DFlash2 companion leaves it unbound) and the LM head (Generation with fast paths, where
@@ -189,6 +192,7 @@ struct LoadOptions {
             .loop_prompt_split        = options.loop_prompt_split,
             .ablate                   = options.ablate_sidecar_path,
             .dynamic_lora             = options.dynamic_lora,
+            .dynamic_lora_invariant   = options.dynamic_lora && !options.fast_paths,
             // The screens are Qwen4's (a Qwen3.5 Program compares these options with its loaded ones).
             .proposal_head_screen     = architecture == Architecture::Qwen4 &&
                                     options.purpose == EnginePurpose::Generation &&

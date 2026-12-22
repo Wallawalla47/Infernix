@@ -1,6 +1,7 @@
 #include "models/mistral5/frontend/constraints.h"
 
 #include "text/json_schema.h"
+#include "text/open_tool_name.h"
 #include "text/tokenizer.h"
 
 #include <xgrammar/xgrammar.h>
@@ -242,13 +243,20 @@ private:
                     b_.AddSequence({free_text("open_thinking_text"), token(m_.think_end), blocks}));
     }
 
-    // One call of any callable tool; then, when parallel, more.
+    // One call of any callable tool, or with open names of any other; then, when parallel, more.
     std::int32_t calls_rule(const ToolPolicy& policy) {
         std::vector<std::int32_t> alternatives;
         for (const DeclaredTool& tool : policy.tools) {
             const std::int32_t args = xgrammar::SubGrammarAdder::Apply(&b_, call_arguments(tool));
             alternatives.push_back(
                 b_.AddSequence({token(m_.tool_calls), b_.AddByteString(tool.name), token(m_.args), ref(args)}));
+        }
+        if (policy.open) {
+            std::vector<std::string> declared;
+            for (const DeclaredTool& tool : policy.tools) { declared.push_back(tool.name); }
+            const std::int32_t args = xgrammar::SubGrammarAdder::Apply(&b_, call_arguments(DeclaredTool{}));
+            alternatives.push_back(b_.AddSequence({token(m_.tool_calls), ref(text::open_tool_name(b_, std::move(declared))),
+                                                   token(m_.args), ref(args)}));
         }
         const std::int32_t call = rule("call", b_.AddChoices(alternatives));
         const std::int32_t more = policy.parallel ? star("more_calls", ref(call)) : b_.AddEmptyStr();
@@ -289,7 +297,8 @@ std::unique_ptr<text::GrammarCompiler> make_grammar_compiler(const text::Tokeniz
                                                    std::move(reserved));
 }
 
-std::optional<ToolPolicy> select_tool_policy(const std::vector<DeclaredTool>& tools, const ToolChoice& choice) {
+std::optional<ToolPolicy> select_tool_policy(const std::vector<DeclaredTool>& tools, bool open, const ToolChoice& choice,
+                                             bool answer) {
     if (choice.allowed_names) {
         for (const std::string& name : *choice.allowed_names) {
             if (std::none_of(tools.begin(), tools.end(), [&](const DeclaredTool& t) { return t.name == name; })) {
@@ -299,12 +308,13 @@ std::optional<ToolPolicy> select_tool_policy(const std::vector<DeclaredTool>& to
     }
     const bool strict = std::any_of(tools.begin(), tools.end(), [](const DeclaredTool& t) { return t.strict; });
     if (choice.mode == ToolChoiceMode::Auto && choice.parallel && !choice.allowed_names &&
-        choice.constraints == ToolConstraintMode::Automatic && !strict) {
+        choice.constraints == ToolConstraintMode::Automatic && !strict && !answer) {
         return std::nullopt;
     }
     ToolPolicy policy;
     policy.required = choice.mode == ToolChoiceMode::Required;
     policy.parallel = choice.parallel;
+    policy.open     = open && !choice.allowed_names && choice.mode != ToolChoiceMode::None;
     if (choice.mode != ToolChoiceMode::None) {
         for (const DeclaredTool& tool : tools) {
             if (!choice.allowed_names || std::find(choice.allowed_names->begin(), choice.allowed_names->end(),
@@ -344,6 +354,7 @@ std::unique_ptr<text::GrammarSession> compile_turn_grammar(text::GrammarCompiler
     Json identity{{"mistral5_tools", Json::array()},
                   {"required", tools->required},
                   {"parallel", tools->parallel},
+                  {"open", tools->open},
                   {"reasoning_opened", reasoning_opened},
                   {"markers", grammar_markers(markers)}};
     if (content) { identity["content"] = {{"kind", static_cast<int>(content->kind)}, {"source", content->source}}; }

@@ -68,6 +68,21 @@ def test_another_mathematics_is_refused(change):
         dspine2.component_config(raw)
 
 
+def test_acceptance_replays_dumps_of_one_target_only():
+    # RX-1445: the reference holds one target's embedding and head, so another target's dump is refused.
+    from types import SimpleNamespace
+
+    from tools.dspine2.accept import require_same_target
+
+    torch.manual_seed(5)
+    embed, head = (torch.randn(6, 4).to(torch.bfloat16) for _ in range(2))
+    held = SimpleNamespace(embed=embed, head=head)
+    require_same_target(held, embed.clone(), head.clone(), "second")
+    for name, tables in (("embedding", (embed + 1, head)), ("output head", (embed, head + 1)), ("output head", (embed, head[:3]))):
+        with pytest.raises(ValueError, match=f"second: its {name} is not the first dump's"):
+            require_same_target(held, *tables, "second")
+
+
 def test_a_row_fold_scales_each_output_row_by_its_own_scale_and_rounds_once():
     torch.manual_seed(7)
     weight = torch.randn(5, 9).to(torch.bfloat16)

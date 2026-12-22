@@ -722,6 +722,10 @@ public:
     // One call of the resumed lane's ledger toward its paused frontier, without sampling (see Program::advance_replay).
     ReplayProgress advance_replay(SequenceHandle sequence);
 
+    // The lane's tokens from its frontier to `end` as one call without a sample: a prompt's or, past it, at most
+    // kMaxAttentionLaneColumns generated ones.
+    void continue_lane(std::uint32_t index, std::uint32_t end);
+
     // ---------------------------------------------------------------- prefill timing
     // A request's prefill time is its prompt calls' time on the device: each call is bracketed by a pair of timing events
     // on the compute stream, where the lanes' calls run one at a time. Host time misses it: a prompt call returns once

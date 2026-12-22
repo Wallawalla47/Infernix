@@ -61,14 +61,17 @@ struct ToolPolicy {
     std::vector<DeclaredTool> tools; // empty: the turn may call none
     bool required = false;
     bool parallel = true;
+    bool open     = false; // a call may also name a tool the request does not declare, with any arguments
 };
 
-// The tool route `choice` selects over `declared` (in declaration order): nullopt when the turn's calls are free (an
-// auto choice of non-strict tools under ToolConstraintMode::Automatic, or no tools); else the constrained policy.
+// The tool route `choice` selects over `declared` (in declaration order), with `open` names (PromptOptions::
+// open_tool_names) and a content constraint for the turn's `answer`: nullopt when the turn's calls are free (an auto
+// choice of non-strict tools under ToolConstraintMode::Automatic without a constrained answer, whose grammar would leave
+// no call, or no tools); else the constrained policy.
 // Throws RequestError (InvalidToolConstraint) for a choice that names an undeclared tool, or a required choice with no
 // callable tool.
-[[nodiscard]] std::optional<ToolPolicy> select_tool_policy(const std::vector<DeclaredTool>& declared,
-                                                           const ToolChoice& choice);
+[[nodiscard]] std::optional<ToolPolicy> select_tool_policy(const std::vector<DeclaredTool>& declared, bool open,
+                                                           const ToolChoice& choice, bool answer);
 
 // The turn's matcher: `content` inside the turn's framing, `tools` (with callable tools) as calls, or both (`content`
 // then JSON). `reasoning_opened`: the prompt left [THINK] open. Throws RequestError for an invalid constraint or tool

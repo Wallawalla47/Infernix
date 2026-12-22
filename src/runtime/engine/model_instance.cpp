@@ -347,6 +347,11 @@ std::string hybrid_cache_fingerprint(const EngineOptions& options, const std::st
     // saved with them on holds grouped histories a server with them off would not compute (RX-1332). The exact routes
     // are request-invariant, so grouping cannot change their bits.
     if (!options.prefill_groups && options.fast_paths && !options.lossless) { out += ";prefill_groups_off"; }
+    // The split workspace decides how many ranges a prompt-attention call sums its keys in, and so its rounding. Named
+    // where it is not the default's, so files saved with the default still load.
+    if (options.prefill_split_workspace_mib != kDefaultPrefillSplitWorkspaceMiB) {
+        out += ";split_mib=" + std::to_string(options.prefill_split_workspace_mib);
+    }
     // The original prompt-attention kernels accumulate differently from the fast ones (RX-1310): where one applies, the
     // states a prompt leaves are its own.
     if (options.kv_cache == KvCacheStorage::Nvfp4Group16 && options.original_nvfp4_prefill_kernel) {

@@ -25,7 +25,7 @@ reject the entire adapter. This includes routed expert banks, embeddings and the
 |---|---|
 | Dense Qwen3.5 family | The regular attention, linear attention and MLP LoRA targets |
 | Qwen3.5 MoE | Attention and linear attention projections only |
-| Qwen4-35B-A3B and Flash-Next | Attention and linear attention, indexer and supported shared expert projections. Shared down requires a dense shared expert and supported input width |
+| Qwen4-35B-A3B and Flash-Next | Attention and linear attention, indexer and supported shared expert projections. Shared down requires a dense shared expert and an input width that is a multiple of 256: Qwen4-35B-A3B's 512 is, Flash-Next's 640 is not, and an adapter with it is refused there except on the lossless route |
 | Inkling 2 Mini | `self_attn.o_proj.linear`, including the original `model.llm.layers.N.attn.wo_ud` spelling |
 | Mistral 5 Nano | Regular Nano LoRA targets. NemoChonk PEFT paths `model.language_model.layers.N.{mixer.o_proj,ffn.shared_w2,ffn.routed_expert_up_proj}` use logical block indices |
 | Muse Glimmer 1.5 | All eight text attention and MLP projections listed below |
@@ -48,6 +48,11 @@ turn rules, prefix separation, progress counters and request diagnostics apply. 
 when the batch has no selected rows. This costs extra graph memory and startup capture time.
 Mixed batches still perform adapter work. In shared graphs the engine masks unselected columns
 at the low-rank intermediate or, on Inkling, skips writing their output.
+
+On the reproducible route (`--reproducible`) a request the gate leaves alone keeps the stock model's bits whatever runs
+beside it. A Qwen model therefore refuses, at the start, an adapter whose modules would move such a request to other
+kernels in a mixed round: `in_proj_a` or `in_proj_b` on the Qwen3.5 family, and the shared expert's `gate_proj` or
+`up_proj` on a Qwen4 artifact that stores them in BF16. The default route and plain `--lora` take them.
 
 Leave `--lora`, `--ablate`, `--dynamic-ablation`, `--loop-adapter` and `--lossless` unset.
 Combining ordinary `--lora` with dynamic direction cuts continues to apply that adapter to every request.

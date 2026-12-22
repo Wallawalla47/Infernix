@@ -174,6 +174,15 @@ void binds_gdn_projections() {
             "layer 0's modules");
     require(l0.gdn_projection() && l0.gdn_control() && l0.gdn_input(), "layer 0's GDN sites");
     require(binding.module(*l0.gdn_a).module == "model.layers.0.linear_attn.in_proj_a", "in_proj_a placed");
+    // --dynamic-lora on the reproducible route takes no adapter on the two controls, and any other.
+    bool refused = false;
+    try {
+        require_invariant_lora(binding);
+    } catch (const artifact::ArtifactError& error) { refused = std::string(error.what()).find("in_proj_a or in_proj_b") != std::string::npos; }
+    require(refused, "an adapter on the controls passed for the reproducible route's dynamic LoRA");
+    LoraBinding uncontrolled = binding;
+    for (LoraLayer& layer : uncontrolled.layers) { layer.gdn_a.reset(), layer.gdn_b.reset(); }
+    require_invariant_lora(uncontrolled);
     require(binding.module(*l0.gdn_output).module == kL0 + "linear_attn.out_proj", "out_proj placed");
     require(binding.layers[3].output && !binding.layers[3].gdn_input(), "layer 3's attention");
     require(binding.padded_rank == 48, "the largest rank (40) rounds up to 48");

@@ -30,6 +30,10 @@
 namespace infernix::models {
 
 inline constexpr std::uint32_t kLoopCheckTokens   = 512;   // reasoning tokens between two checks
+// The reasoning tokens a round may still hold before the guard's next check, at least one.
+[[nodiscard]] constexpr std::uint32_t tokens_to_loop_check(std::uint32_t next, std::uint32_t tokens) noexcept {
+    return next > tokens ? next - tokens : 1U;
+}
 inline constexpr std::size_t kLoopPassageWords    = 12;    // words in one passage
 inline constexpr std::uint32_t kLoopRepeats       = 3;     // occurrences that make a passage repeated
 inline constexpr std::size_t kLoopWindowWords     = 2000;  // the recent words whose coverage is measured
@@ -110,7 +114,7 @@ struct LoopGuard {
 class LoopHistory {
 public:
     // Whether the reasoning loops after `reasoning_tokens` of them: looked at once per kLoopCheckTokens, at the end of a
-    // round, and noted in `guard` with what fired.
+    // round (which ends there: tokens_to_loop_check), and noted in `guard` with what fired.
     [[nodiscard]] bool loops(LoopGuard& guard, std::uint32_t reasoning_tokens) const;
     // Takes a committed round's words. `open` false (the reasoning closed, or the guard is done): drops every word.
     void commit(LoopGuard& guard, bool open);

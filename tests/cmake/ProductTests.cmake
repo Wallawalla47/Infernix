@@ -124,6 +124,11 @@ infernix_add_test(infernix_tool_loop_guard_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_tool_loop_guard.cpp"
   LIBRARIES infernix_serve)
 
+# The resume gates' mean error (tests/models/resume_cold_probe.h): a value that is not finite is an error (CPU only).
+infernix_add_test(infernix_resume_cold_probe_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../models/test_resume_cold_probe.cpp"
+  LIBRARIES infernix_engine)
+
 # Inkling 2's launch options: refused by flag, never ignored; the callers' configurations start (CPU only).
 infernix_add_test(infernix_inkling2_options_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_inkling2_options.cpp"

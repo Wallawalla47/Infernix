@@ -507,6 +507,9 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
             }
         }
         l.processed += counts[r];
+        if (l.gate.cut()) {
+            l.gate.cut_tokens = std::max(l.gate.cut_tokens, std::min(l.processed, l.prompt) - l.prefix.base);
+        }
         index_tokens(l, rows[r].lane, 1U << 15U);
         publish_prefix(l, rows[r].lane);
         PrefillProgress& progress             = result.lanes[r];

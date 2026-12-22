@@ -76,8 +76,8 @@ Keep these ownership boundaries visible when selecting a design:
   It can instead attach read-only to an `infernix-serve` it did not start (stats, log and routing; it
   never stops or restarts that server and loads no other model while attached).
   It links neither the Engine nor CUDA; what it shows of a server comes from the server's own HTTP
-  endpoints and log. Its Ablation page runs `tools/ablate` (Python) as a child that starts its own
-  `infernix-serve` engines; the launcher holds model loads off while that run has the GPU.
+  endpoints and log. Its Ablation page sets up a model's dynamic LoRA (`--dynamic-lora` with
+  `--ablation-gate`); it runs nothing itself.
 - Core owns physical primitives and raw transfers; artifact owns generic framing and
   materialization; Ops own closed mathematical and state-transition implementations.
 - Models own fixed mathematics, config interpretation, logical parameter binding, frontend

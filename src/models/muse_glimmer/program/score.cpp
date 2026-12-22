@@ -83,6 +83,9 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
     const Columns targets(o.argmax_only ? 0 : 1, plan_.spec.chunk), candidates(o.candidates_per_position, plan_.spec.chunk),
         tops(o.argmax_only ? 1 : o.top_k, plan_.spec.chunk);
     const DeviceBuffer invalid(4), columns(static_cast<std::size_t>(plan_.spec.chunk) * kTargetHiddenSize * 2);
+    constexpr std::size_t kHiddenValues = std::size_t{kTargetLayers} * kTargetHiddenSize;
+    DeviceBuffer hidden;
+    if (o.prompt_hidden_states) { hidden = DeviceBuffer(kHiddenValues * sizeof(std::uint16_t)); }
     CUDA_CHECK(cudaMemsetAsync(invalid.p, 0, 4, device_.stream));
     ScoreLogitsCursor cursor(o.logits_positions);
     std::vector<ScoreLogitsRun> selected;
@@ -105,27 +108,24 @@ ScoreResult Program::causal_score(PreparedPrompt&& prompt, std::uint32_t first, 
     const std::size_t held = last.pages.size(), needed = pages_through(inputs);
     Lane& l = lanes_.front();
     l       = {};
-    if (needed > held) {
-        const auto more = static_cast<std::uint32_t>(needed - held);
-        auto permit     = make_room(more) ? pool_->reserve(more) : std::nullopt;
-        if (!permit) { throw runtime::RecoverableExecutionError("Muse Glimmer: no pages for the scoring window"); }
-        l.permit = std::move(*permit);
-    }
-    l.pages     = std::move(last.pages);
-    l.mapped    = std::move(last.mapped);
-    l.processed = resumed;
-    l.tokens.assign(tokens.begin(), tokens.end() - 1);
-    l.prompt = inputs;
-    l.media  = data->media;
-    l.epoch  = ++epoch_;
-    l.active = true;
-    const SequenceHandle s{this, 0, l.epoch};
-    clear_unpackable(0);
-    constexpr std::size_t kHiddenValues = std::size_t{kTargetLayers} * kTargetHiddenSize;
-    DeviceBuffer hidden;
-    if (o.prompt_hidden_states) { hidden = DeviceBuffer(kHiddenValues * sizeof(std::uint16_t)); }
-    auto* const rings = static_cast<std::byte*>(plan_.state.rings.bind(backing_).data); // lane 0's
-    try {
+    try { // whatever fails from here on leaves no active lane, which would refuse every later score
+        if (needed > held) {
+            const auto more = static_cast<std::uint32_t>(needed - held);
+            auto permit     = make_room(more) ? pool_->reserve(more) : std::nullopt;
+            if (!permit) { throw runtime::RecoverableExecutionError("Muse Glimmer: no pages for the scoring window"); }
+            l.permit = std::move(*permit);
+        }
+        l.pages     = std::move(last.pages);
+        l.mapped    = std::move(last.mapped);
+        l.processed = resumed;
+        l.tokens.assign(tokens.begin(), tokens.end() - 1);
+        l.prompt = inputs;
+        l.media  = data->media;
+        l.epoch  = ++epoch_;
+        l.active = true;
+        const SequenceHandle s{this, 0, l.epoch};
+        clear_unpackable(0);
+        auto* const rings = static_cast<std::byte*>(plan_.state.rings.bind(backing_).data); // lane 0's
         if (resumed != 0 && !in_place) { CUDA_CHECK(cudaMemcpyAsync(rings, scored_.rings->data(), kRingLaneBytes, cudaMemcpyHostToDevice, device_.stream)); }
         const std::uint32_t begin = first - 1; // the input whose logits score the first target
         while (l.processed < inputs) {

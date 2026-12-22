@@ -298,6 +298,9 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
         }
         const auto& trees = o.speculative;
         const auto nodes = trees.draft_tree_nodes[0];
+        if (trees.draft_tree_auto) {
+            throw std::invalid_argument("Mistral 5 --draft-tree-nodes takes a size of 4-32, not auto");
+        }
         if (!nodes && std::any_of(trees.draft_tree_nodes.begin(), trees.draft_tree_nodes.end(), [](auto n) { return n != 0; })) {
             throw std::invalid_argument("Mistral 5 --draft-tree-nodes needs a size for one request, the only rounds with trees");
         }
@@ -329,7 +332,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
                 const auto depth = !paced && single_draft ? 1U : 3U;
                 spec.draft_tokens = std::min(spec.draft_tokens ? std::min(spec.draft_tokens, depth) : depth, o.max_context - 1);
             }
-            spec.backend_auto = spec.draft_tree_auto = false;
+            spec.backend_auto = false;
             spec.draft_tokens_auto = paced;
             if (spec.proposal_head == ProposalHead::Auto) {
                 // Indexed proposals change the distribution used by the confidence cut.
@@ -384,6 +387,8 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
         if (!scoring) {
             copies.ngram_draft_tokens = o.speculative.ngram_draft_tokens;
             copies.ngram_min_match = o.speculative.ngram_min_match;
+            copies.ngram_tree_nodes = o.speculative.ngram_tree_nodes;
+            copies.draft_tree_paths = o.speculative.draft_tree_paths;
         }
         o.speculative = std::move(copies);
     }

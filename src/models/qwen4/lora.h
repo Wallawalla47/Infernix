@@ -104,6 +104,11 @@ struct LoraBinding {
 
 [[nodiscard]] LoraBinding bind_lora(const std::filesystem::path& path, const TextConfig& text);
 
+// The routes but the lossless one: refuses (artifact::ArtifactError) an adapter on the shared expert's down_proj where its
+// input is no whole number of the shrink's chunks (ops::kLoraShrinkChunk): Flash-Next's 640. The lossless route has a
+// product of its own, for any width.
+void require_lora_widths(const LoraBinding& binding, const TextConfig& text);
+
 // q_proj's lora_B [2 * heads * head_dim, rank] in Hugging Face's row order (per head its query rows, then its gate rows)
 // put into the converter's: every head's query rows, then every head's gate rows (the query and gate parents).
 [[nodiscard]] std::vector<float> lora_query_rows(const std::vector<float>& b, std::uint32_t heads, std::uint32_t head_dim,
