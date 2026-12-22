@@ -39,7 +39,7 @@ endfunction()
 #
 # infernix / infernix-serve (and fully-linked test binaries) statically import the
 # FFmpeg + libjpeg + libcurl runtime DLLs (avutil/avcodec/avformat/swscale/swresample/jpeg62/libcurl
-# plus their own deps, e.g. z.dll). The vcpkg IMPORTED_LINK_DEPENDENT_LIBRARIES hook
+# plus their own deps, e.g. zlib). The vcpkg IMPORTED_LINK_DEPENDENT_LIBRARIES hook
 # does not reliably stage them into the output tree, and the Windows loader will not
 # search the vcpkg bin dir when the exe is launched directly -- it only searches the
 # exe's own directory, system dirs, and PATH. An unresolved import aborts the process
@@ -52,7 +52,7 @@ function(infernix_runtime_dll_list out_var)
   if(WIN32 AND DEFINED FFMPEG_VCPKG_TREE)
     foreach(_infernix_dll_glob
       "avutil-*.dll" "avcodec-*.dll" "avformat-*.dll" "swscale-*.dll"
-      "swresample-*.dll" "libcurl*.dll" "z.dll" "jpeg62.dll")
+      "swresample-*.dll" "libcurl*.dll" "z.dll" "libz.dll" "jpeg62.dll")
       # CONFIGURE_DEPENDS: a library replaced by a different file name (a new FFmpeg major, a curl version in the
       # name) re-runs CMake on the next build instead of leaving the staging bound to the old name.
       file(GLOB _infernix_dlls CONFIGURE_DEPENDS "${FFMPEG_VCPKG_TREE}/bin/${_infernix_dll_glob}")

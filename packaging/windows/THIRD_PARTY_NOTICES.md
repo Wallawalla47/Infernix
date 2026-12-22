@@ -27,7 +27,7 @@ package, under the file name given here.
 |---|---|---|---|
 | `avcodec-*.dll`, `avformat-*.dll`, `avutil-*.dll`, `swresample-*.dll`, `swscale-*.dll` | [FFmpeg](https://ffmpeg.org), built by vcpkg without GPL or non-free components | LGPL-2.1-or-later | `FFmpeg-LICENSE.txt` |
 | `libcurl.dll` | [curl](https://curl.se) (TLS through Windows Schannel) | curl licence (MIT-style) | `curl-LICENSE.txt` |
-| `z.dll` | [zlib](https://zlib.net) | zlib licence | `zlib-LICENSE.txt` |
+| `z.dll` or `libz.dll` | [zlib](https://zlib.net) | zlib licence | `zlib-LICENSE.txt` |
 | `jpeg62.dll` | [libjpeg-turbo](https://libjpeg-turbo.org) (JPEG image decoding) | IJG licence, BSD-3-Clause and zlib licence | `libjpeg-turbo-LICENSE.txt` |
 | `pdfium.dll` | [PDFium](https://pdfium.googlesource.com/pdfium/) (PDF documents), the build of [bblanchon/pdfium-binaries](https://github.com/bblanchon/pdfium-binaries) without V8 and XFA; it contains FreeType, HarfBuzz, ICU, Little CMS, libjpeg-turbo, OpenJPEG, libpng, zlib, Abseil, Highway, simdutf, fast_float, Dragonbox, AGG and LLVM libc code | BSD-3-Clause (PDFium); MIT (the packaging); each contained component's own | `pdfium\` (one file per component, and `pdfium-binaries-LICENSE.txt`) |
 
