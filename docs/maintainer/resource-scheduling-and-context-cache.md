@@ -231,6 +231,11 @@ pressure holds, fresh requests wait in the queue under their queue deadline inst
 space that a turn's owner would need next. (This replaced an age order, 2026-11-03 to 11-04, under
 which a request paused behind long older generations waited for all of them.)
 
+A restart of the model's own (`--dynamic-ablation` cut a prompt) pauses its lane with nothing short. Its request
+takes a turn only to be restored: the turn ends once it is resident again, and fresh admission goes on
+(`Scheduler::require_restart`; until 2026-12-22 it held fresh requests for a whole turn of service). If another
+request comes short meanwhile, or a resident is paused for the restore, it is an ordinary turn.
+
 A pause happens at a stable Native commit boundary and does not interrupt a kernel. Other permitted
 requests keep executing; the whole batch does not need to fit before running.
 

@@ -498,7 +498,15 @@ families counted forced tokens (a thinking budget's close, inserted control) tow
 penalties; like Inkling 2 they now count only the tokens the sampler chose, live and in a resumed request's
 rebuilt counts. A request whose penalties are non-zero (the registered presets' presence penalty 1.5 included:
 every Qwen model's non-thinking mode, and Qwen3.6-35B-A3B's thinking mode) and whose output holds forced tokens
-changes its tokens after the first forced one, on every route; every other request keeps its bits. The prefix cache's
+changes its tokens after the first forced one, on every route; every other request keeps its bits. **Frontend fixes,
+2026-12-22 (FD-04, FD-06, FD-15, FD-18, FD-40, same rule):** no kernel changed, only what a request may write or where it ends.
+Where the client keeps tools of its own undeclared, the default constraints admit their names, on every model. On Mistral 5
+Nano, Muse Glimmer 1.5 and Inkling 2, `tool_constraints:"auto"` with a JSON answer leaves the calls open, as on Qwen. On
+Muse, `ignore_eos` is honoured, and a thinking budget that a control closed once closes later reasoning at the same token
+with or without a drafter. The reasoning-loop guard acts at its own check, no longer up to a round later with drafts. Every
+other request keeps its bits. **Dynamic LoRA fixes, 2026-12-22 (FD-07, FD-09, FD-32, reproducible route of the Qwen3.5
+family and Qwen4):** a selected request's forced tokens run with the adapter, a restarted prompt keeps its images, and an
+adapter whose projections run other kernels than the unadapted model's is refused. The prefix cache's
 file records the route, so a lossless Engine never resumes another route's state.
 
 Attention's key ranges: a call with few CTAs (decode) splits each query's keys into ranges over more
