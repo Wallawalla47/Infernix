@@ -4,6 +4,7 @@
 #include "models/muse_glimmer/vision/media_tokens.h"
 #include "models/muse_glimmer/vision/video_codec.h"
 
+#include "models/media_cache.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "text/jinja.h"
 #include "text/json_input.h"
@@ -34,12 +35,8 @@ constexpr ModelSamplingDefaults kSampling{.thinking = kPreset, .non_thinking = k
     throw std::invalid_argument("Muse Glimmer text frontend does not yet support " + std::string(what));
 }
 
-void checkpoint(const PreparationControl& control) {
-    if (control.cancellation.requested()) { throw std::runtime_error("Muse Glimmer prompt preparation cancelled"); }
-    if (control.deadline != Clock::time_point{} && Clock::now() >= control.deadline) {
-        throw std::runtime_error("Muse Glimmer prompt preparation deadline exceeded");
-    }
-}
+// A cancelled or expired request stops at the next stage boundary with its own error kind, as in every frontend.
+void checkpoint(const PreparationControl& control) { check_preparation_control(control, "prompt preparation"); }
 
 Json object(std::string_view source, std::string_view context) {
     if (!text::json_object_text(source)) { throw std::invalid_argument(std::string(context) + " must be a JSON object"); }
@@ -96,14 +93,16 @@ Json tool_definition(std::string_view raw, bool deferred) {
     return tool;
 }
 
-void register_tool(ToolDeclarations& out, const Json& entry, std::size_t index, std::string_view prefix = {}) {
+// `withdrawn`: the callable names this declaration no longer offers.
+void register_tool(ToolDeclarations& out, const Json& entry, std::size_t index, std::span<const std::string> withdrawn = {},
+                   std::string_view prefix = {}) {
     const std::string type = entry.value("type", std::string("function"));
     if (type == "namespace") {
         const auto ns = entry.value("name", std::string{});
         if (ns.empty() || !entry.contains("tools") || !entry["tools"].is_array() || !prefix.empty()) {
             throw std::invalid_argument("invalid Muse Glimmer tool namespace");
         }
-        for (const auto& fn : entry["tools"]) { register_tool(out, fn, index, ns + "."); }
+        for (const auto& fn : entry["tools"]) { register_tool(out, fn, index, withdrawn, ns + "."); }
         return;
     }
     if (type != "function") { unsupported("nested non-function tools"); }
@@ -113,6 +112,7 @@ void register_tool(ToolDeclarations& out, const Json& entry, std::size_t index, 
         throw std::invalid_argument("invalid Muse Glimmer tool name");
     }
     const auto name = std::string(prefix) + short_name;
+    if (std::ranges::find(withdrawn, name) != withdrawn.end()) { return; }
     const auto schema = fn.contains("parameters") ? fn["parameters"].dump() : std::string{};
     if (!out.schemas.emplace(name, schema).second) {
         throw std::invalid_argument("duplicate Muse Glimmer callable tool " + name);
@@ -192,9 +192,8 @@ Document context(const PromptInput& input, bool add_generation, std::vector<cons
             throw std::invalid_argument("a continued assistant message must be the last one and hold answer text alone");
         }
     }
-    if (opts.loop_passes || opts.add_vision_id ||
-            opts.declared_parameter_names || !opts.withdrawn_tool_names.empty()) {
-        unsupported("loop/media controls or tool-policy overrides");
+    if (opts.loop_passes || opts.add_vision_id || opts.declared_parameter_names) {
+        unsupported("loop passes, media ids or declared tool parameter names");
     }
     Document doc;
     Json variables = opts.chat_template_kwargs_json.empty() ? Json::object() :
@@ -230,13 +229,21 @@ Document context(const PromptInput& input, bool add_generation, std::vector<cons
     variables["add_generation_prompt"] = add_generation && opts.continuation == PromptContinuationMode::NewAssistantTurn;
     variables["tools"] = Json::array();
     doc.declarations->allow_undeclared = opts.open_tool_names;
+    // A tool the conversation withdrew or redefined (PromptOptions::withdrawn_tool_names) stays listed as it was first seen,
+    // so the prompt's beginning does not change, and is not callable. Its newer definition, when there is one, is among the
+    // deferred declarations: callable, and shown by the message that carries it, not by the tool section.
+    const auto redefines = [&](const Json& tool) {
+        const auto& fn = tool.contains("function") ? tool["function"] : tool;
+        return fn.is_object() && std::ranges::find(opts.withdrawn_tool_names, fn.value("name", std::string{})) != opts.withdrawn_tool_names.end();
+    };
     std::size_t declaration = 0;
     for (const bool deferred : {false, true}) {
         const auto& defs = deferred ? opts.deferred_tool_jsons : opts.tool_jsons;
         for (const auto& raw : defs) {
             auto tool = tool_definition(raw, deferred);
-            register_tool(*doc.declarations, tool, declaration++);
-            variables["tools"].push_back(std::move(tool));
+            register_tool(*doc.declarations, tool, declaration++,
+                          deferred ? std::span<const std::string>{} : std::span<const std::string>(opts.withdrawn_tool_names));
+            if (!deferred || !redefines(tool)) { variables["tools"].push_back(std::move(tool)); }
         }
     }
 

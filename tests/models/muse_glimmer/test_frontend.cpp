@@ -326,6 +326,66 @@ void opened_answers(const muse::Frontend& f) {
     require(std::ranges::equal(continued.token_ids().last(tail.size()), tail), "a continued message stays open");
 }
 
+// A request cancelled or expired while its prompt is prepared ends as it does on every family (PreparationControl), with or
+// without media: the server answers it by its kind, not as an internal error.
+void preparation_control(const muse::Frontend& f) {
+    PromptInput input;
+    input.messages.push_back({.role = ChatRole::User, .parts = {{.text = "Hello"}}});
+    const auto kind = [&](const PreparationControl& control, bool count) {
+        try {
+            if (count) {
+                (void)f.count_tokens(input, control);
+            } else {
+                (void)f.prepare(input, control);
+            }
+        } catch (const RequestError& error) { return std::optional(error.kind()); }
+        return std::optional<RequestErrorKind>{};
+    };
+    PreparationControl cancelled, expired;
+    cancelled.cancellation = CancellationView([] { return true; });
+    expired.deadline       = std::chrono::steady_clock::now() - std::chrono::seconds(1);
+    for (const bool count : {false, true}) {
+        require(kind(cancelled, count) == RequestErrorKind::Cancelled, "a cancelled preparation has another kind of error");
+        require(kind(expired, count) == RequestErrorKind::QueueTimeout, "an expired preparation has another kind of error");
+    }
+}
+
+// Tools the conversation withdrew or redefined (PromptOptions::withdrawn_tool_names): the prompt stays as it was, and only what
+// is still offered can be called.
+void withdrawn_tools(const muse::Frontend& f) {
+    const auto tool = [](std::string_view name, std::string_view field) {
+        return R"({"type":"function","function":{"name":")" + std::string(name) +
+               R"(","description":"d","parameters":{"type":"object","properties":{")" + std::string(field) +
+               R"(":{"type":"string"}}}}})";
+    };
+    PromptInput input;
+    input.messages.push_back({.role = ChatRole::User, .parts = {{.text = "Hello"}}});
+    input.options.tool_jsons = {tool("weather", "city"), tool("clock", "zone")};
+    const auto listed        = f.prepare(input);
+    const auto named = [&](const muse::PreparedPrompt& prompt, const char* name) {
+        ToolChoice choice;
+        choice.mode          = ToolChoiceMode::Required;
+        choice.allowed_names = std::vector<std::string>{name};
+        (void)f.make_output_session(prompt, {}, {}, {}, {}, choice);
+    };
+    named(listed, "weather");
+    input.options.withdrawn_tool_names = {"weather"};
+    const auto removed                 = f.prepare(input);
+    require(std::ranges::equal(removed.token_ids(), listed.token_ids()), "a withdrawn tool changed the prompt");
+    named(removed, "clock");
+    bool refused = false;
+    try {
+        named(removed, "weather");
+    } catch (const std::exception&) { refused = true; }
+    require(refused, "a withdrawn tool can still be named");
+    input.options.deferred_tool_jsons = {tool("weather", "place")};
+    const auto redefined              = f.prepare(input);
+    require(std::ranges::equal(redefined.token_ids(), listed.token_ids()), "a redefined tool changed the prompt");
+    named(redefined, "weather");
+    const auto& tools = redefined.data().tools->schemas;
+    require(tools.size() == 2 && tools.at("weather").find("place") != std::string::npos, "a redefined tool kept its first schema");
+}
+
 // Whatever the model writes is a turn: garbled headers, missing ends and stray control tokens are text or nothing.
 void garbled_turns(const muse::Frontend& f, const muse::PreparedPrompt& prompt) {
     const auto content = [&](std::string_view turn) {
@@ -663,6 +723,8 @@ int main() {
 
         replaced_template_and_archive(root);
         shared_beginnings(root);
+        preparation_control(f);
+        withdrawn_tools(f);
         auto p = prompt(golden["chat"][1]);
         const auto chat = f.tokenize_chat(p);
         require(chat.generated_marked && !chat.generated.empty() && chat.generated[0] == 0,
