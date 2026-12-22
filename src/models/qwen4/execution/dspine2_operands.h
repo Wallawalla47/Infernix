@@ -8,6 +8,7 @@
 #include "core/weight.h"
 #include "infernix/ops/dspine2.h"
 #include "infernix/ops/linear.h"
+#include "infernix/ops/q8_g32.h"
 
 #include <array>
 #include <optional>
@@ -16,9 +17,14 @@
 
 namespace infernix::models::qwen4::execution {
 
-// The device bytes of the DSpine2 drafter's tables (Parameters derives them beside the weights): the bridge's core head
-// and embedding rows, BF16 [8192, 2048] each, and the token embedding's Q8_G32 rows [vocab, 2048].
-[[nodiscard]] std::uint64_t dspine2_table_bytes(std::uint32_t vocab);
+// The device bytes of the DSpine2 drafter's tables, all Q8_G32 (Parameters derives them beside the weights): the bridge's core
+// head rows [8192, H] and core embedding rows transposed [H, 8192], and the token embedding's rows [vocab, H]. The load plan
+// counts them too.
+[[nodiscard]] inline std::uint64_t dspine2_table_bytes(std::uint32_t vocab) {
+    const auto aligned = [](std::uint64_t bytes) { return (bytes + 255) / 256 * 256; };
+    return aligned(ops::q8_g32_bytes(8192, ops::kDSpine2Hidden)) + aligned(ops::q8_g32_bytes(ops::kDSpine2Hidden, 8192)) +
+           aligned(ops::q8_g32_bytes(static_cast<std::int32_t>(vocab), ops::kDSpine2Hidden));
+}
 
 struct DSpine2LayerOperands {
     Tensor input_norm, post_norm;

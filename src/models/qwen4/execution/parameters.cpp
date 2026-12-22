@@ -415,17 +415,6 @@ private:
 // Round to the nearest BF16, ties to even; a finite value that overflows to infinity is refused (RX-943).
 std::uint16_t bf16_rn(float value) { return artifact::peft_factor_to_bf16(value); }
 
-} // namespace
-
-std::uint64_t dspine2_table_bytes(std::uint32_t vocab) {
-    const auto aligned = [](std::uint64_t bytes) { return (bytes + 255) / 256 * 256; };
-    // The core head rows Q8 [8192, H] and the core embedding rows transposed, Q8 [H, 8192], then the embedding's rows.
-    return aligned(ops::q8_g32_bytes(8192, ops::kDSpine2Hidden)) + aligned(ops::q8_g32_bytes(ops::kDSpine2Hidden, 8192)) +
-           aligned(ops::q8_g32_bytes(static_cast<std::int32_t>(vocab), ops::kDSpine2Hidden));
-}
-
-namespace {
-
 Weight bf16_matrix(void* data, std::int32_t n, std::int32_t k) {
     Weight w;
     w.payload       = data;
