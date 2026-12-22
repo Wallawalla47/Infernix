@@ -235,6 +235,8 @@ void thinking_budget(const muse::Frontend& f) {
     for (const TokenId id : generated(f, " to=user<|message|>Because")) { (void)feed({&id, 1}); }
     require(session.thinking_stats().applied && session.reasoning_tokens() == 4 && session.model_token_budget_remaining(512) == 512,
             "the answer runs free after the control");
+    // Raw output counts no reasoning, so a budget there would never act: refused, not ignored.
+    rejects([&] { (void)f.make_output_session(prepared, {}, {.raw = true}, {.budget = 4}); }, "raw output took a thinking budget");
 }
 
 // Reasoning that rewrites one passage: stop ends the turn, conclude closes the reasoning, and reasoning opened again after

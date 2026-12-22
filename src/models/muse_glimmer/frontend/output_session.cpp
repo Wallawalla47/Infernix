@@ -181,6 +181,10 @@ struct OutputSession::Impl {
 
     explicit Impl(Settings s) : settings(std::move(s)) {
         if (!settings.tokenizer) { throw std::invalid_argument("Muse Glimmer output has no tokenizer"); }
+        // Raw output is one content channel without reasoning accounting: refused rather than ignored.
+        if (settings.output.raw && settings.thinking.budget) {
+            throw std::invalid_argument("Muse Glimmer 1.5: a thinking budget needs split output; raw output does not count thinking");
+        }
         if (plain() || settings.answer_opened) { state.phase = Phase::User; state.header.clear(); }
     }
 
