@@ -391,7 +391,8 @@ public:
           withhold_tool_call(!output.raw && tool_call_output_ != nullptr && markers_.tool_call >= 0),
           tool_call_output(output.raw ? nullptr : std::move(tool_call_output_),
                            output.tool_name_max_length, output.tolerant_tool_calls),
-          grammar(std::move(grammar_)), combined(combined_) {
+          grammar(std::move(grammar_)), combined(combined_),
+          constrained_content(grammar && (combined_ || !tool_call_output.constrained())) {
         if (thinking.budget && *thinking.budget == 0) {
             throw std::invalid_argument("thinking budget must be positive");
         }
@@ -497,6 +498,8 @@ public:
     FinishReason preview_finish_reason = FinishReason::None;
     TurnGrammar grammar;
     bool combined                 = false;
+    // The grammar constrains the answer's text (alone, or beside tools), not only its tool calls.
+    bool constrained_content      = false;
     bool saw_content              = false;
     ConstraintOutputBranch branch = ConstraintOutputBranch::Undecided;
 };
@@ -682,9 +685,10 @@ runtime::OutputDecision OutputSession::preview_model(std::span<const TokenId> to
         // framing, not answer text: it publishes nothing unless special tokens are preserved (raw output), and so it
         // never enters the history a client sends back (NU-08; NVIDIA flare #162 measured it in 11-14 of 373 GLM-5.3
         // replies). Its spelling in ordinary tokens stays text, as everywhere. Inside a tool call it is what the call
-        // quotes (an edit of a chat template), which the constrained route's masks read as the value's text too.
+        // quotes (an edit of a chat template), which the constrained route's masks read as the value's text too; so do
+        // the masks of a constrained answer (a JSON string, a regex or a choice that holds it).
         const bool stray_close = reasoning_close && !impl_->preview_state.in_reasoning && !impl_->preserve_special &&
-                                 impl_->preview_state.call_close.empty();
+                                 impl_->preview_state.call_close.empty() && !impl_->constrained_content;
         const std::string_view bytes =
             stray_close || (!impl_->preserve_special && decoded.special) ? std::string_view{} : decoded.bytes;
         feed_token(impl_->preview_state, framing, token == impl_->markers.tool_call, bytes, impl_->policy,

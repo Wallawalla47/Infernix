@@ -3577,6 +3577,58 @@ int test_reasoning_close_inside_a_call(const Frontend& frontend) {
     return failures;
 }
 
+// IC-D9: a constraint on the answer admits the close token as text, so it publishes as generated (it was dropped, and the
+// answer no longer met its constraint). With thinking, only the token that ends the reasoning is framing. A turn whose
+// grammar covers its tool calls only keeps the rule for free text.
+int test_reasoning_close_in_a_constrained_answer(const Frontend& frontend) {
+    infernix::PromptInput input;
+    input.options.enable_thinking = false;
+    input.messages.push_back({.role  = infernix::ChatRole::User,
+                              .parts = {{.kind = infernix::MessagePartKind::Text, .text = "x"}}});
+    const auto answer = [](std::string_view before, std::string_view after) {
+        std::vector<infernix::TokenId> tokens = fixture_tokens(before);
+        tokens.push_back(kFixtureThinkCloseToken);
+        const auto rest = fixture_tokens(after);
+        tokens.insert(tokens.end(), rest.begin(), rest.end());
+        return tokens;
+    };
+    int failures          = 0;
+    const auto plain      = frontend.prepare(input);
+    const auto json       = infernix::OutputConstraint::json_schema(
+        R"({"type":"object","properties":{"text":{"type":"string"}},"required":["text"],"additionalProperties":false})");
+    const auto thinking   = thinking_prompt(frontend);
+    input.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"record","strict":true,"parameters":{"type":"object","properties":{"x":{"type":"string"}},"required":["x"],"additionalProperties":false}}})");
+    const auto with_tools = frontend.prepare(input);
+    infernix::ToolChoice automatic;
+    automatic.constraints = infernix::ToolConstraintMode::Automatic;
+    for (const std::size_t round : {0U, 1U, 3U}) {
+        const Published chosen = publish_rounds(
+            [&] { return frontend.make_output_session(plain, {}, {}, {}, infernix::OutputConstraint::choice({"a</think>b", "c"})); },
+            answer("a", "b"), round);
+        failures += check(chosen.content == "a</think>b", (std::string("a choice lost its close token: ") + chosen.content).c_str());
+        const Published object = publish_rounds([&] { return frontend.make_output_session(plain, {}, {}, {}, json); },
+                                                answer(R"({"text":"end )", R"( here"})"), round);
+        failures += check(object.content == R"({"text":"end </think> here"})", (std::string("a JSON answer lost its close token: ") + object.content).c_str());
+        std::vector<infernix::TokenId> thought = answer("thought", R"(
+
+{"text":"end )");
+        const auto tail = answer("", R"( here"})");
+        thought.insert(thought.end(), tail.begin(), tail.end());
+        const Published reasoned = publish_rounds([&] { return frontend.make_output_session(thinking, {}, {}, {}, json); }, thought, round);
+        failures += check(reasoned.reasoning == "thought" && reasoned.content == R"({"text":"end </think> here"})",
+                          (std::string("a JSON answer after thinking lost its close token: ") + reasoned.content).c_str());
+        const Published beside = publish_rounds(
+            [&] { return frontend.make_output_session(with_tools, {}, {}, {}, json, automatic); },
+            answer(R"({"text":"end )", R"( here"})"), round);
+        failures += check(beside.content == R"({"text":"end </think> here"})", (std::string("a JSON answer beside tools lost its close token: ") + beside.content).c_str());
+        const Published free = publish_rounds(
+            [&] { return frontend.make_output_session(with_tools, {}, {}, {}, {}, automatic); }, answer("end ", "here"), round);
+        failures += check(free.content == "end here", (std::string("a tool grammar published a stray close token in free text: ") + free.content).c_str());
+    }
+    return failures;
+}
+
 // A reply in open thinking reports its end-of-turn exclusion (the close token and the model's default stop tokens)
 // until it commits the close; a reply that starts outside thinking, or allows the end there, reports none.
 int test_reasoning_ban(const Frontend& frontend) {
@@ -5925,6 +5977,7 @@ int main() try {
     failures += test_reasoning_split(frontend);
     failures += test_reasoning_close_by_token_identity(frontend);
     failures += test_stray_reasoning_close_is_dropped(frontend);
+    failures += test_reasoning_close_in_a_constrained_answer(frontend);
     failures += test_reasoning_close_inside_a_call(frontend);
     failures += test_reasoning_close_resolves_at_terminal(frontend);
     failures += test_thinking_tokens_without_budget(frontend);

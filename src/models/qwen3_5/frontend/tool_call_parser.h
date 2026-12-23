@@ -241,6 +241,8 @@ public:
     ToolCallOutputDecoder(ToolCallOutputDecoder&&) noexcept;
     ToolCallOutputDecoder& operator=(ToolCallOutputDecoder&&) noexcept;
 
+    // Whether a grammar constrains the calls (the constrained tool route).
+    [[nodiscard]] bool constrained() const noexcept { return contract_ && contract_->constrained; }
     [[nodiscard]] bool in_tool_region() const noexcept { return saw_tool_marker_ || markers_.held_marker() != 0; }
     // A reader of where calls open as this decoder reads them, from the start of the output.
     [[nodiscard]] CallMarkers call_markers() const noexcept {
