@@ -189,7 +189,8 @@ void classify_family(ScannedModel& model) {
     if (model.model_type == "muse_glimmer_text") {
         model.family              = "muse-glimmer-30b";
         model.family_label        = "Muse Glimmer 1.5 30B";
-        model.accepts_draft_model = !model.has_dflash2; // one converted without its DFlash2 drafter takes it as a companion
+        // Meta's 4-bit text converted without its DFlash2 drafter takes it as a companion; 8-bit text takes only one of its own.
+        model.accepts_draft_model = !model.has_dflash2 && !muse_eight_bit(model);
         return;
     }
     model.family       = "unknown";
@@ -308,6 +309,7 @@ constexpr WeightFamily kWeightFamilies[] = {
     {"q5_g64_fp16", "Q5", 5.25},
     {"q6_g64_fp16", "Q6", 6.25},
     {"q8_g32_fp16", "Q8", 8.5},
+    {"q8_g128_fp16", "Q8", 8.125},
     {"ggml_q2_0", "Q2_0", 2.5},
     {"ggml_q4_k", "Q4_K", 4.5},
     {"ggml_q5_k", "Q5_K", 5.5},
@@ -1121,6 +1123,10 @@ Json to_json(const AdapterConfigFacts& facts) {
             {"alpha", optional(facts.alpha)},
             {"target_modules", facts.target_modules},
             {"rslora", facts.rslora}};
+}
+
+bool muse_eight_bit(const ScannedModel& model) {
+    return model.model_type == "muse_glimmer_text" && model.quantization && model.quantization->starts_with("Q8");
 }
 
 bool drafter_fits(const ScannedModel& model, const ScannedDrafter& drafter) {

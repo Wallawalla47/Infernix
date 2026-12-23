@@ -1018,7 +1018,7 @@ const VISION: FormSection = {
       kind: "select",
       flag: "--vision-offload",
       label: "Vision encoder in RAM",
-      help: "Keeps the vision tower in pinned RAM and borrows VRAM only while an image is encoded, adding no steady-state VRAM. auto (the default): on for models with offloaded experts, otherwise off. on requires Vision.",
+      help: "Keeps the vision tower in pinned RAM and borrows VRAM only while an image is encoded, adding no steady-state VRAM. auto (the default): on for models with offloaded experts and for Muse Glimmer 1.5 with 8-bit weights, otherwise off. on requires Vision.",
       usage: "Use on to keep VRAM for context when images come only now and then. Leave auto on models with offloaded experts.",
       options: [
         { value: "auto", label: "auto" },
@@ -1096,7 +1096,7 @@ const ROUTES: FormSection = {
       flag: "--a8-activations",
       label: "8-bit activations (approximate)",
       help: "Runs projections and experts on 8-bit activations where that measured faster (which ones depends on the model). Changes the output slightly. Refused where the artifact has no such route, and with the reproducible and lossless routes. Off by default, except on Qwen4-35B-A3B Dense8, whose default route already takes it.",
-      usage: "Mainly for GGUF imports, where it is faster. On NVIDIA's W4A4 Dense8 it decodes 5-9 % faster but reads long prompts 28 % slower; on the NVFP4 27Bs it is for precision comparisons, not speed. Qwen4-35B-A3B Dense8 reads prompts 23-28 % faster with it (its default; the 16-bit activations switch turns it off).",
+      usage: "Mainly for GGUF imports, where it is faster. On NVIDIA's W4A4 Dense8 it decodes 5-9 % faster but reads long prompts 28 % slower; on the NVFP4 27Bs it is for precision comparisons, not speed. Qwen4-35B-A3B Dense8 reads prompts 23-28 % faster with it (its default; the 16-bit activations switch turns it off). Muse Glimmer 1.5 with 8-bit weights starts to answer a long prompt 30 % sooner.",
     },
     {
       kind: "select",

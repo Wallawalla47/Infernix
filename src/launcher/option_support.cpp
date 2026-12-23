@@ -95,6 +95,8 @@ bool supports_option(const OptionTable& table, const ScannedModel& model, std::s
         return kind == ModelKind::FlashNext && (fp4_local(model) || qwen4_35b_nvfp4(model));
     }
     if (flag == "--a16-activations") { return takes_a16(model); }
+    // Of Muse Glimmer 1.5's two forms the one with 8-bit weights; the NVFP4 checkpoint fixes its arithmetic.
+    if (flag == "--a8-activations" && kind == ModelKind::MuseGlimmer) { return muse_eight_bit(model); }
     // YaRN raises the context ceiling to the native length times its factor, at most the Engine's 1,048,576 positions
     // (qwen4 TextConfig::context_ceiling): a model whose native length is already that (Qwen4-35B-A3B) has nothing to
     // gain from it.

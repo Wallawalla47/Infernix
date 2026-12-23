@@ -946,6 +946,11 @@ void test_option_support() {
     check(spec_values(drafting) == std::vector<std::string>{"off", "auto", "dflash2"} &&
               !supports_option(serve_table(), drafting, "--draft-model") && supports_option(serve_table(), drafting, "--draft-tokens"),
           "Muse Glimmer with its drafter in the artifact needs no companion");
+    ScannedModel eight_bit = drafting; // the text in 8 bits
+    eight_bit.quantization = "Q8";
+    muse.quantization      = "NVFP4";
+    check(muse_eight_bit(eight_bit) && !muse_eight_bit(muse) && supports_option(serve_table(), eight_bit, "--a8-activations"),
+          "Muse Glimmer with 8-bit weights takes --a8-activations");
     for (const char* flag : {"--kv-dtype", "--lossless", "--lora", "--ablate", "--ngram-draft-tokens", "--dynamic-ablation", "--embedding-host",
                              "--draft-tree-nodes", "--ngram-archive-mib", "--logits-dtype", "--reasoning-loop"}) {
         check(supports_option(serve_table(), muse, flag), (std::string("Muse Glimmer takes ") + flag).c_str());
@@ -1059,6 +1064,7 @@ void test_option_support() {
             continue; // these also ask the artifact (above)
         }
         for (const ScannedModel* model : std::array<const ScannedModel*, 6>{&dense, &moe, &moe_off, &next, &inkling, &muse}) {
+            if (model == &muse && option.flag == "--a8-activations") { continue; } // of its 8-bit form alone (above)
             const std::string name(serve_table().kind_name(model->model_type, model->offloaded_experts));
             const bool listed = std::find(option.applies.begin(), option.applies.end(), name) != option.applies.end();
             check(supports_option(serve_table(), *model, option.flag) == listed, ("the table's row: " + option.flag + " on " + name).c_str());

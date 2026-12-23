@@ -213,6 +213,9 @@ struct ParsedEntry {
 // such as Qwen3.8-Flash-Next) and every target dimension the drafter records equal to the model's.
 [[nodiscard]] bool drafter_fits(const ScannedModel& model, const ScannedDrafter& drafter);
 
+// Muse Glimmer 1.5 with its text in 8 bits (q8_g128_fp16), not Meta's NVFP4 form.
+[[nodiscard]] bool muse_eight_bit(const ScannedModel& model);
+
 // Whether an adapter was trained on this model's base: a dense Qwen3.5-architecture model whose family (Qwen3.8-27B,
 // Qwen3.6-27B) the adapter's base_model_name_or_path names, or Inkling 2 Mini, which it names as such (the --lora models).
 [[nodiscard]] bool adapter_matches(const ScannedModel& model, const ScannedAdapter& adapter);
