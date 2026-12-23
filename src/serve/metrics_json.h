@@ -164,6 +164,16 @@ struct MetricsJsonSnapshot {
     std::uint32_t max_context     = 0;
     std::uint32_t max_concurrency = 0;
     MetricsAblationMode ablation  = MetricsAblationMode::None;
+    // What decides a reply besides the request: the executable, the artifact's file, the route and the adapters.
+    // Constant while the server runs; a client that keeps results by server compares them (infernix-eval).
+    std::string build;    // ServeOptions::build_identity (empty: null)
+    std::string artifact; // the entry file's name, size and modification time (empty: null)
+    std::string prefill_signature;
+    std::vector<std::string> fast_paths;
+    bool lossless = false;
+    std::string lora_adapter;   // empty: null, as the two below
+    std::string loop_adapter;
+    std::string ablate_sidecar;
     infernix::RuntimeStats stats{};
     // `memory`: the parts are stats.memory; the device's and the host's totals and this process's use are these
     // readings (GenerationBackend::device_memory, host_memory_snapshot), taken with the snapshot.

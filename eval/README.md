@@ -232,8 +232,8 @@ run to measure with other versions). One process works on a run directory at a t
 Jobs whose stored result is `completed` and belongs to that job are skipped; a damaged or foreign
 result file, and a failed, cancelled or unfinished job, run again. An incomplete EvalScope job reuses
 its own prediction cache only when the served model's live identity is the one that made the cache
-(an unknown or different one starts the job again, the earlier predictions kept beside as
-`predictions-other-model`). A report left in a job directory by an earlier attempt is never reused: it
+(an unknown or different one starts the job again with a warning, the earlier predictions kept beside as
+`predictions-other-model`, then `-2` and so on). A report left in a job directory by an earlier attempt is never reused: it
 is moved to `reports-previous` before the attempt starts. A relative `dataset_dir` or
 `dataset_args.local_path` is resolved against the configuration file's directory when it is loaded.
 
@@ -244,7 +244,13 @@ taken before the sample-retention policy prunes any record, so it does not depen
 A cancelled run dispatches no further jobs to the backend.
 
 Each completed job records the live identity of the served model, read from the target's
-`GET /models` listing (for `infernix-serve`, the `meta` build facts beside the alias). `summary.json`
+`GET /models` listing and, for `infernix-serve`, the `engine` object of its `/metrics?format=json`: the
+executable, the artifact file, the KV format, the drafter, the route and the adapters. A rebuilt server, one
+started with another KV format and another conversion of the same model are therefore different identities; the
+same server restarted with the same options is the same one. An `infernix-serve` from before 2026-12-23 does
+not report its build, and the launcher's port does not either: their results are `unverified`, and a resume starts
+an unfinished job again. A run interrupted before then has no such identity recorded, so its unfinished jobs start
+again too. `summary.json`
 and `summary.md` carry a run-level `provenance`: `verified` (one identity throughout), `mixed`
 (results from different identities, for example a resume after the model behind the alias
 changed) or `unverified` (a backend or server that reports no identity; the alias alone is never

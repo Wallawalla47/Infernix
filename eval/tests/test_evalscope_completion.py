@@ -4,6 +4,7 @@ EvalScope itself is not installed here: a stub module stands in for ``run_task``
 production ``run`` and ``normalize`` code paths execute against files it writes.
 """
 
+import http.server
 import importlib.machinery
 import json
 import logging
@@ -422,7 +423,11 @@ class AttemptBindingTest(unittest.TestCase):
             run_job(root, self.job(), 30, run_task, resume=True, identity="model-B")   # the alias moved
             run_job(root, self.job(), 30, run_task, resume=True, identity="model-B")
             run_job(root, self.job(), 30, run_task, resume=True, identity=None)        # not verifiable
+            # Each set aside under a name of its own, and said.
             self.assertTrue((root / "backends" / "aime" / "predictions-other-model").exists())
+            self.assertTrue((root / "backends" / "aime" / "predictions-other-model-2").exists())
+            log = (root / "events.jsonl").read_text(encoding="utf-8")
+            self.assertEqual(log.count("the job starts again and they are kept beside it"), 2)
         self.assertEqual(seen, [False, False, True, False])
 
     def test_a_progress_file_of_the_wrong_shape_does_not_stop_the_poller(self):
@@ -476,6 +481,59 @@ class IdentityTest(unittest.TestCase):
         changed = dict(entry, meta={"size": 124, "n_params": 7})
         self.assertIsNotNone(first)
         self.assertNotEqual(first, self.identify({"data": [changed]}))
+
+    @contextmanager
+    def infernix_server(self, engine):
+        """An infernix-serve stand-in whose /v1/models entry never changes; `engine` is what /metrics reports."""
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                if self.path == "/v1/models":
+                    body = {"object": "list", "data": [{"id": "m", "object": "model", "owned_by": "infernix", "created": 1,
+                                                        "meta": {"size": 123, "n_params": 7, "ftype": "nvfp4"}}]}
+                elif self.path == "/metrics?format=json" and engine is not None:
+                    body = {"schema": "infernix.telemetry/1", "time": time.time(), "engine": engine}
+                else:
+                    self.send_error(404)
+                    return
+                data = json.dumps(body).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            def log_message(self, *_args):
+                pass
+
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield ResolvedTarget(TargetConfig("api", "openai_chat", f"http://127.0.0.1:{server.server_port}/v1", "m",
+                                              None, 1, RequestConfig()), None)
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(5)
+
+    def test_an_infernix_server_is_identified_by_its_build_artifact_and_options(self):
+        """IC-D28: the /v1/models entry of a rebuilt server, or of one with another KV format, is the same."""
+        job = JobConfig("j", "evalscope", "aime25", "api", 1, None, 1, {}, {})
+        engine = {"model": "m", "kv": "int8", "build": "a;size=1;mtime=2", "artifact": "m.infernix;size=3;mtime=4"}
+
+        def identity(facts):
+            with self.infernix_server(facts) as target:
+                return EvalScopeBackend().identify(job, target)
+
+        first = identity(engine)
+        self.assertIsNotNone(first)
+        self.assertEqual(first, identity(dict(engine)))  # restarted: another port and start time, the same server
+        for change in ({"build": "b;size=1;mtime=5"}, {"kv": "nvfp4"}, {"artifact": "m.infernix;size=3;mtime=9"}):
+            self.assertNotEqual(first, identity({**engine, **change}), change)
+        # An older server, one that does not know its build, and one without the endpoint cannot be verified.
+        self.assertIsNone(identity({"model": "m", "kv": "int8"}))
+        self.assertIsNone(identity({**engine, "build": None}))
+        self.assertIsNone(identity(None))
 
     def test_alias_only_listing_is_unverified(self):
         self.assertIsNone(self.identify({"data": [{"id": "m", "object": "model"}]}))

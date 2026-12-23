@@ -347,6 +347,23 @@ int main() {
     failures += check(root["engine"]["kv"] == "nvfp4", "engine.kv");
     failures += check(root["engine"]["max_context"] == 200000, "engine.max_context");
     failures += check(root["engine"]["ablation"].is_null(), "engine.ablation: null without a sidecar");
+    failures += check(root["engine"]["build"].is_null() && root["engine"]["artifact"].is_null() &&
+                          root["engine"]["lora_adapter"].is_null() && root["engine"]["fast_paths"].is_array(),
+                      "engine: what is not known or not used reads as null");
+    {
+        MetricsJsonSnapshot known = snapshot;
+        known.build               = "v1-dirty;size=10;mtime=20";
+        known.artifact            = "m.infernix;size=30;mtime=40";
+        known.prefill_signature   = "signature";
+        known.fast_paths          = {"a", "b"};
+        known.lossless            = true;
+        known.lora_adapter        = "adapter";
+        const Json engine         = Json::parse(render_metrics_json(known))["engine"];
+        failures += check(engine["build"] == known.build && engine["artifact"] == known.artifact &&
+                              engine["prefill_signature"] == "signature" && engine["fast_paths"] == Json{"a", "b"} &&
+                              engine["lossless"] == true && engine["lora_adapter"] == "adapter",
+                          "engine: the executable, the artifact, the route and the adapters");
+    }
     {
         MetricsJsonSnapshot always = snapshot;
         always.ablation            = MetricsAblationMode::Always;

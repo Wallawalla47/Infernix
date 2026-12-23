@@ -170,6 +170,8 @@ private:
     ServeOptions options_;
     std::string public_model_id_;
     infernix::ModelMetadata model_metadata_;
+    // The artifact's entry file as the server loaded it (its name, size and modification time): /metrics' engine.artifact.
+    std::string artifact_identity_;
     // Probed once through the attached service's prompt path (/v1/models chat_template_caps).
     ChatTemplateCaps chat_template_caps_;
     // /v1/decide answer labels, computed from the loaded tokenizer when the service attaches.
