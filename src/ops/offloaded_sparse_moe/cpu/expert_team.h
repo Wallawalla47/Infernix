@@ -25,7 +25,9 @@
 // where it measured -0.16..-0.50 % (Dense8 MTP-3 decode).
 //
 // MXFP4 rounds (Mistral 5's banks) wait per job too, and encode each distinct input column once: a token's ten experts
-// read the same column. Their claims shrink towards the end of a phase, since most rounds are of one to three jobs.
+// read the same column. Their claims shrink towards the end of a phase, since most rounds are of one to three jobs. In
+// such a round several workers encode a column's h, in slices, and a worker that waits fetches the records of the claim
+// it holds into its L2: the round is bounded by the records' way from memory.
 
 #include "ops/offloaded_sparse_moe/cpu/a4r_expert.h"
 #include "ops/offloaded_sparse_moe/cpu/ggml_expert.h"
@@ -50,6 +52,9 @@ struct CpuExpertJob {
     const std::uint32_t* csf   = nullptr; // an NVFP4 record's CSF table (csf_record.h), or null: expanded
     ExpertScales scales{};
     GgmlExpertFormat ggml{};                // a GGUF bank's record (ggml_expert.h); scales unused
+    // An MXFP4 record whose down matrix is in the tall form (mxfp4_tall.h): its rows' references [H]. Null: as stored.
+    // Every job of a round has it or none.
+    const std::uint8_t* refs = nullptr;
     // A job of a call on the 8-bit activation route (MissRequest::a8): a GGUF job takes ggml_expert.h's a8
     // functions, an NVFP4 W4A16 job (activation kA16) w4a8_expert.h's. Every job of a round has the same value.
     bool a8   = false;
@@ -98,6 +103,7 @@ public:
         // (mxfp8_round).
         bool mxfp4 = false;
         float mxfp4_clamp = 16.0F;
+        bool mxfp4_tall = false; // MXFP4 jobs may have down matrices in the tall form (CpuExpertJob::refs)
         // Every job's expert geometry: Flash-Next's for every bank, or another registered one
         // (w4a4_expert.h) for NVFP4 A16 banks and an fp8_shape one for block-FP8 banks (ggml).
         ExpertShape shape = kFlashNextShape;
@@ -132,6 +138,7 @@ private:
     void work_ggml(int w);
     void work_ggml_a8(int w);
     void work_mxfp4(int w);
+    void down_tall(int w);
     // The GGUF rounds' driver: x items (x_per_job per job), then unit items (units_per_job), each job's
     // h once its units are done (h_job, by the worker completing its last unit), then down items
     // (down_per_job), with per-job waits instead of barriers. Every item callable takes the item index.
@@ -184,7 +191,15 @@ private:
     // the distinct columns.
     std::vector<const std::uint16_t*> inputs_;
     std::vector<std::int32_t> input_of_;
-    std::vector<std::atomic<int>> h_left_;
+    std::vector<std::atomic<int>> h_left_; // h_slices_ a column
+    std::vector<std::atomic<int>> h_peak_; // [job][col]: the largest magnitude bits of the h its up claims wrote
+    int h_slices_ = 1;
+    // Rounds whose down matrices are in the tall form: per job its live hidden units and its parts not yet packed, and per
+    // band of its rows the sums of each part of the blocks and the parts not yet summed.
+    bool tall_ = false;
+    std::vector<tall::LiveUnits> live_;            // [job]
+    std::vector<tall::BandSums> band_sums_;        // [job][band][part][col]
+    std::vector<std::atomic<int>> live_left_, band_left_; // [job], [job][band]
     // NVFP4 rounds' per-column phases hand out only the round's real columns (set by run()): every column as
     // job * kMaxColumns + col, and the A4 round's x encodes as (job * kMaxColumns + col) * 2 + up (up only for
     // an expert whose up input scale differs from its gate's). Walking every job's kMaxColumns slots instead
@@ -199,6 +214,7 @@ private:
     alignas(64) std::atomic<int> next_quantize_{0};
     alignas(64) std::atomic<int> next_unit_{0};
     alignas(64) std::atomic<int> next_encode_h_{0};
+    alignas(64) std::atomic<int> next_live_{0};
     alignas(64) std::atomic<int> next_rows_{0};
     alignas(64) std::atomic<int> inputs_left_{0}; // MXFP4 rounds: distinct inputs not yet encoded
     alignas(64) std::atomic<bool> stop_{false};

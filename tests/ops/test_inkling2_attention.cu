@@ -2,8 +2,8 @@
 //
 // One call of 31 columns: lane 0 at positions 1100-1103 (its window starts inside unit 1), lane 1 at 60-81 (crossing
 // a unit boundary, history from position 0; two attention groups of 16 and 6), a padding column, lane 2 at 4095-4096
-// (sliding: 16- and 17-unit windows; full: rows of 64 units in 32 splits of 2 and of 65 in 22 splits of 3, so the
-// in-split merge runs and one group's rows differ in split count: its upper splits hold row 0 alone) and lane 3 at
+// (sliding: 16- and 17-unit windows; full: rows of 64 units in 16 splits of 4 and of 65 in 17, on a grid of 21 splits, so the
+// in-split merge runs and one group's rows differ in split count: its last split holds one row alone) and lane 3 at
 // 9000-9001 with its first position 8013 inside
 // its lowest unit (keys and conv history below it masked; full visits' tau above 1); the full visit again, BF16 and
 // INT8 pools, with lane 3 at 131,000-131,001 (first position 130,013: a row of 2,048 units, 64 a split). Every earlier

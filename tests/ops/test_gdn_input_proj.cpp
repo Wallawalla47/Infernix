@@ -5,6 +5,7 @@
 #include "infernix/ops/gdn_input_proj.h"
 #include "infernix/ops/linear.h"
 
+#include "ops/common/canonical_math.h"
 #include "ops/input_projection_test_common.h"
 
 #include <cuda_runtime.h>
@@ -16,6 +17,7 @@
 #include <utility>
 #include <cstring>
 #include <iostream>
+#include <random>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -234,6 +236,39 @@ int run_q8_case(DevicePackedWeight& parent, std::int32_t tokens,
     return failures;
 }
 
+// The column-invariant route gives a column the same bits whatever the call's width. Over random weights: the patterned ones' sums are
+// exact in any order, so a route that adds them in another one would pass.
+int run_q8_widths() {
+    constexpr std::int32_t kHidden = 2048, kQkvRows = 8192, kZRows = 4096, kMost = 33;
+    std::mt19937 rng(20261222U);
+    std::normal_distribution<float> normal(0.0F, 1.0F);
+    std::vector<float> rows(static_cast<std::size_t>(kQkvRows + kZRows) * kHidden);
+    for (float& value : rows) { value = 0.02F * normal(rng); }
+    const DevicePackedWeight parent(quantized_weight::pack_q8_g32_row_split(rows, kQkvRows + kZRows, kHidden));
+    std::vector<std::uint16_t> columns(static_cast<std::size_t>(kMost) * kHidden);
+    for (std::uint16_t& value : columns) { value = ops::canon::f32_to_bf16_rn(normal(rng)); }
+    const DeviceBuffer device_activation = to_device(columns);
+    const auto call = [&](std::int32_t tokens) {
+        GuardedBf16Tensor qkv(kQkvRows, tokens), z(kZRows, tokens);
+        const Tensor x(device_activation.p, DType::BF16, {kHidden, tokens});
+        Tensor qkv_output = qkv.tensor(), z_output = z.tensor();
+        WorkspaceArena workspace(256);
+        ops::gdn_input_proj(x, parent.view(), qkv_output, z_output, ops::LinearPolicy::A16ColumnInvariant, workspace, nullptr);
+        cuda_synchronize();
+        return std::pair{qkv.bits(), z.bits()};
+    };
+    const auto widest = call(kMost);
+    int failures      = 0;
+    for (std::int32_t tokens = 1; tokens < kMost; ++tokens) {
+        const auto [qkv, z] = call(tokens);
+        if (!std::equal(qkv.begin(), qkv.end(), widest.first.begin()) || !std::equal(z.begin(), z.end(), widest.second.begin())) {
+            std::cerr << "gdn qkv/z Q8 invariant T=" << tokens << ": other bits than in a call of " << kMost << " columns\n";
+            ++failures;
+        }
+    }
+    return failures;
+}
+
 int run_q8() {
     constexpr std::int32_t kHidden = 2048;
     DevicePackedWeight parent(
@@ -241,9 +276,10 @@ int run_q8() {
     int failures = 0;
     for (const std::int32_t tokens : {1, 2, 97}) { failures += run_q8_case(parent, tokens); }
     // The column-invariant route: one column, the exact instances' range and its 32-column slices.
-    for (const std::int32_t tokens : {1, 2, 32, 33, 64, 65, 512}) {
+    for (const std::int32_t tokens : {1, 2, 9, 16, 32, 33, 64, 65, 512}) {
         failures += run_q8_case(parent, tokens, ops::LinearPolicy::A16ColumnInvariant);
     }
+    failures += run_q8_widths();
     return failures;
 }
 

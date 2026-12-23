@@ -18,13 +18,12 @@
 namespace infernix::ops {
 namespace {
 
-constexpr int kTop     = 2048;
-constexpr int kShard   = 8192;
-constexpr int kFan     = 16;
-constexpr int kThreads = 512;
-constexpr int kWarps   = kThreads / kWarpSize;
-constexpr int kMax     = 1 << 20;
-static_assert(kMax <= kShard * kFan * kFan);
+constexpr int kTop      = 2048;
+constexpr int kShard    = 8192;
+constexpr int kMergeFan = 4; // the lists a merge takes: 32 KiB of scores (a kernel's static shared memory ends at 48)
+constexpr int kThreads  = 512;
+constexpr int kWarps    = kThreads / kWarpSize;
+constexpr int kMax      = 1 << 20;
 
 struct alignas(8) Winner {
     unsigned score;
@@ -35,7 +34,24 @@ struct Tile {
     const unsigned* scores;
     int first;
 
-    __device__ Winner operator[](int i) const { return {scores[i], first + i}; }
+    __device__ unsigned score(int i) const { return scores[i]; }
+    __device__ int id(int i) const { return first + i; }
+};
+
+struct Lists {
+    const Winner* winners;
+
+    __device__ unsigned score(int i) const { return winners[i].score; }
+    __device__ int id(int i) const { return winners[i].id; }
+};
+
+// Lists whose scores were read into shared memory; only a selected winner's id is read again.
+struct StagedLists {
+    const unsigned* scores;
+    const Winner* winners;
+
+    __device__ unsigned score(int i) const { return scores[i]; }
+    __device__ int id(int i) const { return winners[i].id; }
 };
 
 struct Output {
@@ -66,7 +82,7 @@ template <class Source>
 __device__ void select_top(Source src, int n, Output dst, Search& s) {
     const int tid = threadIdx.x;
     if (n <= kTop) {
-        for (int i = tid; i < n; i += kThreads) { dst.write(i, src[i]); }
+        for (int i = tid; i < n; i += kThreads) { dst.write(i, {src.score(i), src.id(i)}); }
         return;
     }
 
@@ -76,7 +92,7 @@ __device__ void select_top(Source src, int n, Output dst, Search& s) {
         if (tid < 256) { s.bins[tid] = 0; }
         __syncthreads();
         for (int i = tid; i < n; i += kThreads) {
-            const unsigned x = src[i].score;
+            const unsigned x = src.score(i);
             if ((x & mask) == prefix) { atomicAdd(&s.bins[(x >> shift) & 255], 1); }
         }
         __syncthreads();
@@ -94,15 +110,15 @@ __device__ void select_top(Source src, int n, Output dst, Search& s) {
     }
 
     // One contiguous stripe per warp. Scan both counts at once. Neither
-    // field carries into its neighbour, even for 16 full winner lists.
-    static_assert(kFan * kTop < 65536);
+    // field carries into its neighbour, even for a full shard or kMergeFan full lists.
+    static_assert(kShard < 65536 && kMergeFan * kTop < 65536);
     const int lane  = tid % kWarpSize;
     const int rows  = (n + kThreads - 1) / kThreads;
     const int begin = (tid / kWarpSize) * rows * kWarpSize;
     const int end   = min(begin + rows * kWarpSize, n);
     unsigned totals = 0;
     for (int i = begin + lane; i < end; i += kWarpSize) {
-        const unsigned x = src[i].score;
+        const unsigned x = src.score(i);
         totals += ((x > prefix) << 16) + (x == prefix);
     }
     int preceding;
@@ -110,13 +126,14 @@ __device__ void select_top(Source src, int n, Output dst, Search& s) {
     const unsigned base = __shfl_sync(kFullWarpMask, static_cast<unsigned>(preceding), 0);
     int greater = base >> 16, equal = base & 65535;
     for (int i = begin; i < end; i += kWarpSize) {
-        const Winner w       = i + lane < end ? src[i + lane] : Winner{0, 0};
-        const unsigned high  = __ballot_sync(kFullWarpMask, w.score > prefix);
-        const unsigned tied  = __ballot_sync(kFullWarpMask, w.score == prefix);
+        const unsigned x     = i + lane < end ? src.score(i + lane) : 0;
+        const unsigned high  = __ballot_sync(kFullWarpMask, x > prefix);
+        const unsigned tied  = __ballot_sync(kFullWarpMask, x == prefix);
         const unsigned lower = (1u << lane) - 1;
         const int eq         = equal + __popc(tied & lower);
-        if (w.score > prefix || (w.score == prefix && eq < need)) {
-            dst.write(greater + __popc(high & lower) + min(eq, need), w);
+        // The padding past the end scores 0, the least key: a tie with it lies after every real one.
+        if (i + lane < end && (x > prefix || (x == prefix && eq < need))) {
+            dst.write(greater + __popc(high & lower) + min(eq, need), {x, src.id(i + lane)});
         }
         greater += __popc(high);
         equal += __popc(tied);
@@ -233,23 +250,27 @@ __global__ void __launch_bounds__(kThreads)
     select_top(Tile{scores, first}, n, dst, search);
 }
 
-// Each list is already in ascending id order. Every omitted key has at
-// least kTop predecessors in its own shard. Only the final list can be
-// short, and its live extent follows from the position, even on replay.
+// The top of at most kMergeFan lists. Each is in ascending id order, and every key it leaves out has at least kTop before it in its own
+// span; the last one alone can be short, and its extent follows from the position, even on replay. The scores fit shared memory, where
+// each pass of the selection reads them, so the lists cross the device memory once.
 __global__ void __launch_bounds__(kThreads)
-    merge_lists(const int* positions, int start, const Winner* src, int lists, int span,
-                Winner* next, int* ids) {
+    merge_lists(const int* positions, int start, const Winner* src, int lists, int span, Winner* next, int* ids) {
+    __shared__ unsigned scores[kMergeFan * kTop];
     __shared__ Search search;
     pdl::enter();
     const int column  = start + blockIdx.y;
     const int visible = positions[column] + 1;
-    const int first   = blockIdx.x * kFan;
-    if (visible <= kTop || first * span >= visible) { return; }
-    const int length = min(kFan * span, visible - first * span);
-    const int n      = (length / span) * kTop + min(kTop, length % span);
-    const Output dst{next ? next + (blockIdx.y * gridDim.x + blockIdx.x) * kTop : nullptr,
+    const int first   = blockIdx.x * kMergeFan;
+    if (visible <= kTop || first >= lists || static_cast<long long>(first) * span >= visible) { return; }
+    const int left      = visible - first * span;
+    const int whole     = min(left / span, kMergeFan);
+    const int n         = whole * kTop + (whole < kMergeFan ? min(kTop, left % span) : 0);
+    const Winner* lists_here = src + (static_cast<std::size_t>(blockIdx.y) * lists + first) * kTop;
+    for (int i = threadIdx.x; i < n; i += kThreads) { scores[i] = lists_here[i].score; }
+    __syncthreads();
+    const Output dst{next ? next + (static_cast<std::size_t>(blockIdx.y) * gridDim.x + blockIdx.x) * kTop : nullptr,
                      ids + static_cast<std::size_t>(column) * kTop};
-    select_top(src + (blockIdx.y * lists + first) * kTop, n, dst, search);
+    select_top(StagedLists{scores, lists_here}, n, dst, search);
 }
 
 __global__ void pack_mask(const int* selected, const int* counts, unsigned* mask, int words) {
@@ -273,30 +294,35 @@ bool dense(const Tensor& t, DType type, int x, int y = 1, int z = 1, int w = 1) 
 
 struct Plan {
     int shards;
-    int partials;
     int group;
     std::size_t bytes;
 };
+
+// Every level's lists but the last, which goes to the ids: `shards` leaves, then a list for every kMergeFan below.
+constexpr int merge_inputs(int shards) {
+    int total = 0;
+    for (int lists = shards; lists > 1; lists = (lists + kMergeFan - 1) / kMergeFan) { total += lists; }
+    return total;
+}
 
 Plan plan(int columns, int bound) {
     if (columns < 1 || bound < 1 || bound > kMax) {
         throw std::invalid_argument("FP8 selection: invalid column or context extent");
     }
     const int shards   = (bound + kShard - 1) / kShard;
-    const int partials = shards > kFan ? (shards + kFan - 1) / kFan : 0;
-    // Keep the worst case at 16 queries x 136 lists at one million
-    // keys. Shorter contexts fit more independent queries per launch.
+    // At most 34 MiB: 12 queries x 170 lists at one million keys.
+    // Shorter contexts fit more independent queries per launch.
     // Size for all lists up to the cap, including a possible unused
     // remainder. Rounding the allocation down to a multiple of the
     // live list count would break monotonic sizing at tighter bounds.
-    constexpr int max_shards = (kMax + kShard - 1) / kShard;
-    constexpr int max_lists = 16 * (max_shards + (max_shards + kFan - 1) / kFan);
-    if (shards == 1) { return {1, 0, std::min(columns, 65535), 0}; }
-    const int per_query = shards + partials;
+    constexpr int max_lists = 2176;
+    static_assert(max_lists >= merge_inputs((kMax + kShard - 1) / kShard));
+    if (shards == 1) { return {1, std::min(columns, 65535), 0}; }
+    const int per_query = merge_inputs(shards);
     const int group = std::min(columns, max_lists / per_query);
     const auto bytes = sizeof(Winner) * kTop *
                        std::min<std::size_t>(max_lists, std::size_t(columns) * per_query);
-    return {shards, partials, group, bytes};
+    return {shards, group, bytes};
 }
 
 } // namespace
@@ -346,22 +372,24 @@ static void select_index(const Tensor& queries, const Tensor& factors, const Ten
                     stride};
     auto* ids      = static_cast<int*>(selected.data);
     auto* leaves   = p.shards > 1 ? static_cast<Winner*>(scratch) : nullptr;
-    auto* partials = p.partials ? leaves + p.group * p.shards * kTop : nullptr;
     for (int start = 0; start < columns;) {
         const int size = std::min(p.group, columns - start);
         CUDA_CHECK(pdl::launch_consumer({dim3(p.shards, size), dim3(kThreads), 0, stream},
                                         score_shards<Exact>, in, start, leaves, ids,
                                         static_cast<int*>(counts.data)));
-        if (partials) {
-            CUDA_CHECK(pdl::launch_consumer({dim3(p.partials, size), dim3(kThreads), 0, stream},
-                                            merge_lists, in.positions, start, leaves, p.shards,
-                                            kShard, partials, ids));
-        }
-        if (leaves) {
-            CUDA_CHECK(pdl::launch_consumer(
-                {dim3(1, size), dim3(kThreads), 0, stream}, merge_lists, in.positions, start,
-                partials ? partials : leaves, partials ? p.partials : p.shards,
-                partials ? kFan * kShard : kShard, static_cast<Winner*>(nullptr), ids));
+        // One merge level after another, each into the scratch after its lists, the last into the ids.
+        const Winner* source = leaves;
+        Winner* free         = leaves ? leaves + static_cast<std::size_t>(size) * p.shards * kTop : nullptr;
+        int span             = kShard;
+        for (int lists = p.shards; lists > 1;) {
+            const int merged = (lists + kMergeFan - 1) / kMergeFan;
+            Winner* next     = merged > 1 ? free : nullptr;
+            CUDA_CHECK(pdl::launch_consumer({dim3(merged, size), dim3(kThreads), 0, stream},
+                                            merge_lists, in.positions, start, source, lists, span, next, ids));
+            source = next;
+            if (next) { free += static_cast<std::size_t>(size) * merged * kTop; }
+            lists = merged;
+            span *= kMergeFan;
         }
         start += size;
     }

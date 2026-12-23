@@ -1,8 +1,27 @@
 #pragma once
 
+#include "core/weight.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
 
 namespace infernix::ops {
+
+// A short call's way from its block's input to its routed experts, in one kernel: the router's FP32 logits and
+// moe_route_sigmoid, the latent projection (x BF16 [768,T]), moe_dispatch with its route log, and what
+// moe_experts(x, ..., cpu_planned = true, x_prepared = true) with these source, max_jobs, workspace and outputs expects to
+// have run: the encoding of x and, where the source's CPU channel serves the call, the plan of the CPU's jobs. Every output
+// is the separate calls' (the entries of one expert in column order).
+//
+// router: BF16 [512,3072]. down: BF16 or Q8_G32_FP16 [768,3072]. exchange: latent_front_exchange_bytes() of device memory
+// that the caller fills with 0xFF bytes once and keeps for these calls alone. A call leaves it as it found it, so calls
+// that share it follow each other. latent_front_admits says whether a call can take it: at most kLatentFrontColumns columns
+// of a pinned MXFP4 bank on the exact 16-bit route.
+inline constexpr int kLatentFrontColumns = 8;
+[[nodiscard]] std::size_t latent_front_exchange_bytes() noexcept;
+[[nodiscard]] bool latent_front_admits(const Weight& router, const Weight& down, const MoeExpertSource& source,
+                                       std::int32_t columns);
+void latent_front(const Tensor& input, const Weight& router, const Weight& down, const Tensor& bias, float scale, void* exchange,
+                  MoeRouting& routing, MoeDispatch& dispatch, std::int32_t* route_log, Tensor& x, const MoeExpertSource& source,
+                  std::int32_t max_jobs, void* workspace, const Tensor& outputs, cudaStream_t stream);
 
 // Mistral 5: logits FP32 [512,T], bias FP32 [512]. Select the ten largest
 // sigmoid(logit)+bias, ties to the lower expert id. NaN ranks as -inf.

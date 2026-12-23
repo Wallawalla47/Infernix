@@ -7,13 +7,14 @@
 #include "ops/linear/q8/q8_operands.h"
 
 namespace infernix::ops::detail {
-template <class Schedule, bool Full, bool FullK, bool TriggerPdl, bool JoinPdl, bool Dependent,
+template <class Schedule, bool Full, bool FullK, bool TriggerPdl, bool JoinPdl, bool Dependent, bool WeightsFirst,
           class Output, class Epilogue>
 void launch_q8_a16_simt_slice(const Q8LinearOperands& operands, Output output, Epilogue epilogue,
                               int token_begin, int tokens, cudaStream_t stream) {
     // A programmatic launch of a staged SIMT kernel that does not join reads x (the producer's output) with no
     // wait: it only waits at the end (JoinPdl). Its callers read x early by design only with JoinPdl.
     static_assert(!Dependent || JoinPdl, "a Dependent staged SIMT launch must join (JoinPdl)");
+    static_assert(!WeightsFirst || !(Dependent || JoinPdl), "a WeightsFirst launch waits for x itself");
     const dim3 grid(div_up(operands.rows, Schedule::kBlockRows),
                     div_up(tokens, Schedule::kBlockTokens));
     const dim3 block(Schedule::kThreads);
@@ -22,6 +23,12 @@ void launch_q8_a16_simt_slice(const Q8LinearOperands& operands, Output output, E
         CUDA_CHECK(pdl::launch_dependent(
             {grid, block, 0, stream},
             q8_a16_simt_kernel<Schedule, Full, FullK, Output, Epilogue, TriggerPdl, JoinPdl>, x,
+            operands.codes, operands.scales, output, epilogue, operands.rows, operands.k, tokens,
+            operands.padded_k, token_begin));
+    } else if constexpr (WeightsFirst) {
+        CUDA_CHECK(pdl::launch_consumer(
+            {grid, block, 0, stream},
+            q8_a16_simt_kernel<Schedule, Full, FullK, Output, Epilogue, TriggerPdl, JoinPdl, WeightsFirst>, x,
             operands.codes, operands.scales, output, epilogue, operands.rows, operands.k, tokens,
             operands.padded_k, token_begin));
     } else {
@@ -34,7 +41,7 @@ void launch_q8_a16_simt_slice(const Q8LinearOperands& operands, Output output, E
 }
 
 template <class Schedule, bool TriggerPdl = false, bool JoinPdl = false, bool Dependent = false,
-          class Output, class Epilogue>
+          bool WeightsFirst = false, class Output, class Epilogue>
 void launch_q8_a16_simt(const Q8LinearOperands& operands, Output output, Epilogue epilogue,
                         cudaStream_t stream) {
     validate_q8_operands(operands);
@@ -46,7 +53,7 @@ void launch_q8_a16_simt(const Q8LinearOperands& operands, Output output, Epilogu
         const bool full = !Schedule::kPredicated && operands.rows % Schedule::kBlockRows == 0 &&
                           count % Schedule::kBlockTokens == 0;
         dispatch_simt_tiles(full, full_k, [&]<bool Full, bool FullK>() {
-            launch_q8_a16_simt_slice<Schedule, Full, FullK, TriggerPdl, JoinPdl, Dependent>(
+            launch_q8_a16_simt_slice<Schedule, Full, FullK, TriggerPdl, JoinPdl, Dependent, WeightsFirst>(
                 operands, output, epilogue, offset, count, stream);
         });
     });

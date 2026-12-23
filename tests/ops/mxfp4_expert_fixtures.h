@@ -87,6 +87,22 @@ inline Plain random_matrix(int rows, int k, int wide, std::mt19937& rng) {
     return m;
 }
 
+// The sign that aligned columns and rows share at element j (true: negative).
+inline bool shared_sign(int j) { return ((static_cast<std::uint32_t>(j) * 2654435761U) >> 16 & 1U) != 0; }
+
+// Turns one row in `every` of an up matrix along the shared signs and the others against them: a column that has them
+// leaves about one hidden unit in `every` live. The routed experts leave one in seven.
+inline void align_rows(Plain& up, int every, std::mt19937& rng) {
+    for (int r = 0; r < up.rows; ++r) {
+        const bool along = rng() % static_cast<unsigned>(every) == 0;
+        for (int j = 0; j < up.k; ++j) {
+            const auto bit = static_cast<std::uint8_t>(j % 2 == 0 ? 0x08U : 0x80U);
+            auto& codes    = up.codes[static_cast<std::size_t>(r) * up.k / 2 + j / 2];
+            codes          = static_cast<std::uint8_t>(shared_sign(j) == along ? codes | bit : codes & ~bit);
+        }
+    }
+}
+
 // One matrix of a checkpoint fixture (up.bin, down.bin): int32 rows, int32 k, the codes, the scale words.
 inline bool read_plain(const std::string& path, Plain& m) {
     std::ifstream in(path, std::ios::binary);

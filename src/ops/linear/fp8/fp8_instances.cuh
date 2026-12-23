@@ -47,4 +47,7 @@ template <int Tokens, int Warps, int Stages>
 using Fp8SlicedInstance = Fp8A16SlicedKMmaSchedule<
     Warps, Tokens, (Stages * (16 * Warps * 64 + Warps * Tokens * 128) > 48 * 1024 ? 1 : 2),
     Cache::ca, Cache::cg, Fp8ActivationStage::PaddedZero, Stages>;
+// RowTiles rows of 16 a block over one copy of the activations, each in the one-tile instance's reduction order.
+template <int Tokens, int Warps, int Stages, int RowTiles, int PerSm>
+using Fp8SlicedRowsInstance = Fp8A16SlicedKMmaSchedule<Warps, Tokens, PerSm, Cache::ca, Cache::cg, Fp8ActivationStage::PaddedZero, Stages, RowTiles>;
 } // namespace infernix::ops::detail

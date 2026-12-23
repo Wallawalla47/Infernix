@@ -49,6 +49,59 @@ __device__ __forceinline__ unsigned pack_f16x2_rn(float lo, float hi) {
     return out;
 }
 
+// One value head's control chunk from a warp's gates: lane r < 16 brings step r's log decay `g` and `step_beta` (zero past the
+// call's last step). kk_dot and qk_dot are the chunk's dot(K_r, K_c) and dot(Q_r, K_c) with the rows' factors applied; gate, beta and
+// lower are the warp's scratch. Every lane calls it.
+__device__ __forceinline__ void control_chunk(ControlChunk& control, float (&gate)[kChunkSize], float (&beta)[kChunkSize],
+                                              float (&lower)[kChunkSize * kChunkSize], const float* kk_dot, const float* qk_dot,
+                                              const float* k_norm, const float* q_norm, float g, float step_beta, int lane) {
+    if (lane < kChunkSize) {
+        beta[lane] = step_beta;
+#pragma unroll
+        for (int offset = 1; offset < kChunkSize; offset <<= 1) {
+            const float previous = __shfl_up_sync(0xffffU, g, offset, kChunkSize);
+            if (lane >= offset) g += previous;
+        }
+        gate[lane]                 = g;
+        const float prefix         = exp2_approx(g * kLog2E);
+        const float last           = __shfl_sync(0xffffU, g, kChunkSize - 1, kChunkSize);
+        control.prefix[lane]       = prefix;
+        control.suffix[lane]       = exp2_approx((last - g) * kLog2E) * k_norm[lane];
+        control.key_prefix[lane]   = prefix * k_norm[lane];
+        control.query_prefix[lane] = prefix * q_norm[lane];
+    }
+    __syncwarp();
+#pragma unroll
+    for (int i = 0; i < kChunkSize * kChunkSize / 32; ++i) {
+        const int e = i * 32 + lane, r = e / kChunkSize, c = e % kChunkSize;
+        // Do not evaluate upper-triangle exponentials: g can be strongly negative.
+        const float decay = r >= c ? exp2_approx((gate[r] - gate[c]) * kLog2E) : 0.0F;
+        const float kk    = r >= c ? kk_dot[e] * decay : 0.0F;
+        lower[e]          = r > c ? beta[r] * kk : 0.0F;
+        control.mqk[control_fragment_index(r, c)] = r >= c ? qk_dot[e] * decay : 0.0F;
+    }
+    __syncwarp();
+    // solve = (I + L)^-1 diag(beta) by forward substitution, one column a lane (held in registers),
+    // stored in fragment order.
+    {
+        const int c = lane & 15;
+        float column[kChunkSize];
+#pragma unroll
+        for (int r = 0; r < kChunkSize; ++r) {
+            float value = r == c ? 1.0F : 0.0F;
+#pragma unroll
+            for (int j = 0; j < r; ++j) value = fmaf(-lower[r * kChunkSize + j], column[j], value);
+            column[r] = value;
+        }
+        if (lane < 16) {
+            const float scale = beta[c];
+#pragma unroll
+            for (int r = 0; r < kChunkSize; ++r)
+                control.solve[control_fragment_index(r, c)] = column[r] * scale;
+        }
+    }
+}
+
 // Publishes the chunk's FP16 Q/K packet (shared by both arithmetics: each row scaled by a power of two, below)
 // and every value head's control chunk, whose rows carry the packet rows' remaining factors. Every thread of the
 // block calls it; it ends with a block barrier after the last control store.
@@ -156,53 +209,10 @@ __device__ __forceinline__ void prepare_chunk(const Arguments& args, QkChunk* __
     if (warp < head_warps) {
         PrepareHead& hs = sm.head[warp];
         for (int head = qh * group + warp; head < (qh + 1) * group; head += head_warps) {
-            if (lane < kChunkSize) {
-                const auto off = static_cast<std::int64_t>(start + lane) * args.value_heads + head;
-                float g        = lane < length ? args.g[off] : 0.0F;
-                hs.beta[lane]  = lane < length ? args.beta[off] : 0.0F;
-#pragma unroll
-                for (int offset = 1; offset < kChunkSize; offset <<= 1) {
-                    const float previous = __shfl_up_sync(0xffffU, g, offset, kChunkSize);
-                    if (lane >= offset) g += previous;
-                }
-                hs.gate[lane]                 = g;
-                const float prefix            = exp2_approx(g * kLog2E);
-                const float last              = __shfl_sync(0xffffU, g, kChunkSize - 1, kChunkSize);
-                hs.control.prefix[lane]       = prefix;
-                hs.control.suffix[lane]       = exp2_approx((last - g) * kLog2E) * sm.k_norm[lane];
-                hs.control.key_prefix[lane]   = prefix * sm.k_norm[lane];
-                hs.control.query_prefix[lane] = prefix * sm.q_norm[lane];
-            }
-            __syncwarp();
-#pragma unroll
-            for (int i = 0; i < kChunkSize * kChunkSize / 32; ++i) {
-                const int e = i * 32 + lane, r = e / kChunkSize, c = e % kChunkSize;
-                // Do not evaluate upper-triangle exponentials: g can be strongly negative.
-                const float decay = r >= c ? exp2_approx((hs.gate[r] - hs.gate[c]) * kLog2E) : 0.0F;
-                const float kk    = r >= c ? sm.kk[e] * decay : 0.0F;
-                hs.lower[e]       = r > c ? hs.beta[r] * kk : 0.0F;
-                hs.control.mqk[control_fragment_index(r, c)] = r >= c ? sm.qk_dot[e] * decay : 0.0F;
-            }
-            __syncwarp();
-            // solve = (I + L)^-1 diag(beta) by forward substitution, one column a lane (held in registers),
-            // stored in fragment order.
-            {
-                const int c = lane & 15;
-                float column[kChunkSize];
-#pragma unroll
-                for (int r = 0; r < kChunkSize; ++r) {
-                    float value = r == c ? 1.0F : 0.0F;
-#pragma unroll
-                    for (int j = 0; j < r; ++j) value = fmaf(-hs.lower[r * kChunkSize + j], column[j], value);
-                    column[r] = value;
-                }
-                if (lane < 16) {
-                    const float beta = hs.beta[c];
-#pragma unroll
-                    for (int r = 0; r < kChunkSize; ++r)
-                        hs.control.solve[control_fragment_index(r, c)] = column[r] * beta;
-                }
-            }
+            const auto off   = static_cast<std::int64_t>(start + lane) * args.value_heads + head;
+            const bool valid = lane < length;
+            control_chunk(hs.control, hs.gate, hs.beta, hs.lower, sm.kk, sm.qk_dot, sm.k_norm, sm.q_norm,
+                          valid ? args.g[off] : 0.0F, valid ? args.beta[off] : 0.0F, lane);
             __syncwarp();
             auto* dst =
                 reinterpret_cast<uint4*>(control_workspace + static_cast<std::int64_t>(head) * chunks + chunk);

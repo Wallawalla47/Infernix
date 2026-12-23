@@ -17,7 +17,7 @@ using Key = std::uint64_t;
 constexpr int kThreads = 256;
 constexpr int kTile = 4 * kThreads;
 constexpr int kMaxTokens = kTile * kThreads;
-constexpr int kColumns = 8;
+constexpr int kColumns = 16;
 
 struct Maximum {
     __device__ float operator()(float a, float b) const { return fmaxf(a, b); }

@@ -106,8 +106,9 @@ q8_simt_consume_stage(const __nv_bfloat16* __restrict__ x, std::int32_t k, int c
 
 // Warps split a row at scale-pair boundaries. With one warp per row the
 // original warp-local pipeline is retained and the CTA reduction compiles out.
+// WeightsFirst: a programmatic dependent that has its first stages of weights on the way before it waits for x.
 template <class Schedule, bool Full, bool FullK, class Output, class Epilogue,
-          bool TriggerPdl = false, bool JoinPdl = false>
+          bool TriggerPdl = false, bool JoinPdl = false, bool WeightsFirst = false>
 __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void q8_a16_simt_kernel(
     const __nv_bfloat16* __restrict__ x, const std::uint8_t* __restrict__ codes,
     const std::uint8_t* __restrict__ scales, Output output, Epilogue epilogue, int rows, int k,
@@ -138,7 +139,10 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
     const int split     = warp % W;
     const int row       = static_cast<int>(blockIdx.x) * R + local_row;
     if constexpr (W == 1 && !Full) {
-        if (row >= rows) return;
+        if (row >= rows) {
+            if constexpr (WeightsFirst) { pdl::wait_for_dependencies(); }
+            return;
+        }
     }
     const int safe_row      = row < rows ? row : 0;
     int group_begin         = 0;
@@ -155,7 +159,10 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
     const std::int64_t group0 = static_cast<std::int64_t>(safe_row) * (padded_k / 32) + group_begin;
     const auto* code_row      = codes + group0 * 32;
     const auto* scale_row     = scales + group0 * 2;
-    const auto* warp_x        = x + group_begin * 32;
+    // Weights first: plain (coherent) loads. A `const __restrict__` load is non-coherent, and in the [3072, 6144] instance the
+    // compiler moved the first column's above the wait, so Mistral 5's drafter read some of the step before.
+    const auto* warp_x = x + group_begin * 32;
+    if constexpr (WeightsFirst) { asm volatile("" : "+l"(warp_x)); }
     auto& stage_codes         = shared.staging.codes;
     auto& stage_scales        = shared.staging.scales;
     float acc[T]              = {};
@@ -169,6 +176,7 @@ __global__ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void
             cp_commit();
         }
     }
+    if constexpr (WeightsFirst) { pdl::wait_for_dependencies(); }
 #pragma unroll 1
     for (int stage = 0; stage < stages; ++stage) {
         const int fetch = stage + S - 1;

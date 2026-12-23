@@ -37,6 +37,8 @@ public:
         const std::uint32_t* csf = nullptr;
         const ExpertScales* scales  = nullptr; // host [E] (NVFP4 banks; none for GGUF, block-FP8 and MXFP4 banks)
         GgmlExpertFormat ggml{};               // a GGUF bank: its records' formats (ggml_expert.h)
+        // An MXFP4 bank whose down matrices are in the tall form (mxfp4_tall.h): its rows' references, host [E][H].
+        const std::uint8_t* refs = nullptr;
         // Options::a16_requests: a W4A4 bank's W4A16 scalars (alpha = the stored multipliers), host [E], which its
         // 16-bit requests (MissRequest::a16) read in place of `scales`.
         const ExpertScales* decode_scales = nullptr;
@@ -103,8 +105,8 @@ public:
     // Bytes in the aligned request, BF16 input/output buffers
     // and host completion line. Does not include the device sequence.
     [[nodiscard]] static constexpr std::size_t mapped_bytes(ExpertShape shape, int max_jobs, bool wide) {
-        return sizeof(MissRequest) + 64 + sizeof(std::uint16_t) * shape.hidden *
-                   (kMaxCpuXColumns + (wide ? kMaxCpuJobs : max_jobs) * kMaxCpuColumns);
+        return (1 + kMessageBuffers) * sizeof(MissRequest) + 64 + sizeof(std::uint16_t) * shape.hidden *
+                   (kMaxCpuXColumns + kMessageBuffers * kMessageColumns + (wide ? kMaxCpuJobs : max_jobs) * kMaxCpuColumns);
     }
 
     CpuMissService(std::vector<Layer> layers, Options options);
@@ -152,6 +154,8 @@ private:
     Options options_;
     MissRequest* request_ = nullptr; // mapped
     std::uint16_t* x_     = nullptr; // mapped BF16 [H, kMaxCpuXColumns], H = options_.shape.hidden
+    MissRequest* message_ = nullptr; // mapped [kMessageBuffers]
+    std::uint16_t* message_x_ = nullptr; // mapped BF16 [H, kMessageColumns, kMessageBuffers]
     std::uint16_t* y_     = nullptr; // mapped BF16 [H, max(max_jobs, wide_jobs) * kMaxCpuColumns]
     int jobs_             = 0;       // max(max_jobs, wide_jobs)
     std::uint32_t* done_  = nullptr; // mapped

@@ -2910,6 +2910,21 @@ void run_vq_part(KvCacheStorage storage) {
         if (!codes_part || c.window) { test_vq_attention(storage, c, seed); }
         ++seed;
     }
+    if (!codes_part) { return; }
+    // 8 query heads a KV head (Qwen4-35B-A3B): the exact window's edge within a call, and draft trees.
+    kHeads          = 16;
+    kGeometry.heads = 16;
+    const VqCase cases16[] = {{"16 heads prompt W=191 B=1 window dense", 191, {0}, true},
+                              {"16 heads prompt W=192 B=1 window boundary", 192, {1960}, true},
+                              {"16 heads prompt W=193 B=1 window", 193, {6000}, true},
+                              {"16 heads prompt W=100 B=2 window", 100, {3000, 7000}, true},
+                              {"16 heads prompt W=300 B=1 window staged", 300, {5000}, true},
+                              {"16 heads prompt W=1024 B=1 window staged", 1024, {3584}, true},
+                              {"16 heads paths W=16 R=3", 16, {4094, 4094, 4094}, true, true},
+                              {"16 heads paths W=16 R=3 sinks", 16, {62, 62, 62}, true, true}};
+    for (const auto& c : cases16) { test_vq_attention(storage, c, seed++); }
+    kHeads          = 24;
+    kGeometry.heads = 24;
 }
 
 // Hand off device IDs directly. The old prefix is zero. Every fresh index

@@ -216,8 +216,9 @@ int distribution_case(std::mt19937& rng) {
 // the same 16 candidates, its support those 16), every draft must then be the target's own draw: the chain
 // accepts all K. The same drafter drawing with its proposal uniform (a row without gumbel_max at the selector)
 // is a draw from the same law that the verification accepts only by chance; its count is printed for
-// comparison, not checked.
-int coupled_case(int k, int batch, std::mt19937& rng) {
+// comparison, not checked. `cuts`: the rows also have a top-p, a top-k or a min-p that leaves out some of the sixteen.
+// The selector then has to leave out the same ones, or a draft is a token the target cannot draw.
+int coupled_case(int k, int batch, std::mt19937& rng, bool cuts = false) {
     constexpr int kRows = 248320, kVocab = 248077, kRank = 256, kCandidates = 16;
     std::normal_distribution<float> normal(0.0F, 1.5F);
     const std::size_t lattice = static_cast<std::size_t>(kCandidates) * k * batch;
@@ -236,6 +237,11 @@ int coupled_case(int k, int batch, std::mt19937& rng) {
         ops::SamplingConfig c = gumbel_config(4000 + 29 * b);
         c.top_k               = kCandidates; // the target's support: exactly the drafter's candidates
         c.top_p               = 1.0F;
+        if (cuts) {
+            c.top_k = b % 3 == 1 ? 4 : kCandidates;
+            c.top_p = b % 3 == 0 ? 0.7F : b % 3 == 1 ? 0.75F : 0.9F;
+            c.min_p = b % 3 == 2 ? 0.15F : 0.0F;
+        }
         coupled.push_back(c);
         c.gumbel_max = false;
         plain_rows.push_back(c);
@@ -302,7 +308,7 @@ int coupled_case(int k, int batch, std::mt19937& rng) {
             std::cerr << "FAIL coupled drafts row " << b << ": accepted " << coupled_accepted[b] << " of " << k << "\n";
         }
     }
-    std::cout << "coupled drafts K=" << k << " B=" << batch << ": accepted " << coupled_total << " of " << k * batch
+    std::cout << "coupled drafts K=" << k << " B=" << batch << (cuts ? " cut" : "") << ": accepted " << coupled_total << " of " << k * batch
               << " (proposal-uniform drafts of the same law: " << plain_total << ")\n";
     return failures;
 }
@@ -731,6 +737,8 @@ INFERNIX_OP_TEST(gumbel_speculation) {
         failures += distribution_case(rng);
         failures += coupled_case(7, 6, rng);
         failures += coupled_case(15, 2, rng);
+        failures += coupled_case(7, 6, rng, true);
+        failures += coupled_case(15, 3, rng, true);
         failures += coupled_draws_case(7, 8, false, true, rng);
         failures += coupled_draws_case(7, 5, true, true, rng);
         failures += coupled_draws_case(7, 8, false, false, rng);

@@ -12,6 +12,20 @@ namespace infernix::ops {
 
 __device__ __forceinline__ float silu(float x) { return x / (1.0f + expf(-x)); }
 
+// silu(x), bit for bit, without the division's test of its operands' exponents, which keeps the compiler from running several quotients side
+// by side: the same steps, the reciprocal refined once and the quotient corrected once by its residual d q - x (this way round a zero keeps
+// its sign). Sets `special` where the quotient needs that test
+// (x below -80, an infinity, NaN); the result is then silu's to give. test_silu_in_range.cu compares every float.
+__device__ __forceinline__ float silu_in_range(float x, bool& special) {
+    special       = special || !(x >= -80.0f && x <= 3.4028234663852886e38f);
+    const float d = 1.0f + expf(-x);
+    float r;
+    asm("rcp.approx.ftz.f32 %0, %1;" : "=f"(r) : "f"(d));
+    r             = fmaf(r, fmaf(-d, r, 1.0f), r);
+    const float q = x * r;
+    return fmaf(r, -fmaf(d, q, -x), q);
+}
+
 __device__ __forceinline__ float sigmoid(float x) { return 1.0f / (1.0f + expf(-x)); }
 
 // Fast tanh-based profile; saturation and rounding differ from sigmoid's expf path.

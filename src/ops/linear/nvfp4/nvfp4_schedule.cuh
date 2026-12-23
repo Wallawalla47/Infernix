@@ -242,13 +242,19 @@ struct Nvfp4A16InterleavedMmaSchedule : Tile {
 
 enum class Nvfp4ActivationStage : std::uint8_t { ActiveOnly, PaddedZero };
 
+// WeightStages > Stages keeps that many K blocks' weights staged over Stages of activations: the weights come from the memory
+// and are what the kernel waits for, the activations are in the L2 cache and take most of the shared memory (at 8 columns 8 KB
+// a K block beside 4.6 KB of weights). Half of the warps then copies the one and half the other, since a thread's copies
+// complete in their order. The K blocks are computed in order either way: the depths change no bit.
 template <int KWarps, int TileTokens, int MinBlocksPerSm, Cache ActivationCache = Cache::ca,
           Cache WeightCache                    = Cache::cg,
-          Nvfp4ActivationStage ActivationStage = Nvfp4ActivationStage::ActiveOnly, int Stages = 1, int RowTiles = 1>
+          Nvfp4ActivationStage ActivationStage = Nvfp4ActivationStage::ActiveOnly, int Stages = 1, int RowTiles = 1,
+          int WeightStages = Stages>
 struct Nvfp4A16SlicedKMmaSchedule {
     static_assert(KWarps == 2 || KWarps == 4 || KWarps == 8 || KWarps == 16);
     static_assert(TileTokens > 0 && TileTokens % 8 == 0);
     static_assert(Stages == 1 || Stages == 2);
+    static_assert(WeightStages >= Stages && WeightStages <= 6);
     static_assert(MinBlocksPerSm > 0);
     static constexpr int kStaticK           = 0;
     static constexpr int kTokenCapacity     = TileTokens;
@@ -259,7 +265,8 @@ struct Nvfp4A16SlicedKMmaSchedule {
     static constexpr auto kActivationCache  = ActivationCache;
     static constexpr auto kWeightCache      = WeightCache;
     static constexpr auto kActivationStage  = ActivationStage;
-    static constexpr int kStages            = Stages;
+    static constexpr int kStages            = Stages; // of activations
+    static constexpr int kWeightStages      = WeightStages;
     static constexpr int kThreads           = KWarps * 32;
     static constexpr int kTileKPerWarp      = 64;
     static constexpr int kBlockK            = KWarps * kTileKPerWarp;
@@ -267,7 +274,7 @@ struct Nvfp4A16SlicedKMmaSchedule {
     static constexpr int kBlockRows         = 16 * RowTiles;
     static constexpr int kRowsPerLoaderWarp = kBlockRows / KWarps;
     static constexpr int kStagingBytes =
-        Stages * (kBlockRows * (kBlockK / 2 + kBlockK / 16) + KWarps * TileTokens * 64 * 2);
+        WeightStages * kBlockRows * (kBlockK / 2 + kBlockK / 16) + Stages * KWarps * TileTokens * 64 * 2;
     static constexpr int kPartialBytes = KWarps * RowTiles * (TileTokens / 8) * 32 * 4 * 4;
     static constexpr int kSharedBytes =
         kStagingBytes > kPartialBytes ? kStagingBytes : kPartialBytes;

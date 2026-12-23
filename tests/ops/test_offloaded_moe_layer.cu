@@ -1899,8 +1899,9 @@ void test_service_column_bound() {
         auto* y = const_cast<std::uint16_t*>(channel.y);
         const std::size_t y_elements = static_cast<std::size_t>(moe::kHidden) * moe::kMaxCpuColumns;
         std::fill(y, y + y_elements, std::uint16_t{0xABCD});
-        const auto publish = [&](std::uint32_t sequence, std::int32_t columns) -> std::uint32_t {
-            moe::MissRequest& request = *channel.request;
+        const auto publish = [&](std::uint32_t number, std::int32_t columns) -> std::uint32_t {
+            const std::uint32_t sequence = number << 1U; // not a message (miss_request.h)
+            moe::MissRequest& request    = *channel.request;
             request.layer             = 0;
             request.jobs              = 1;
             request.tiered            = 0;
@@ -1969,7 +1970,7 @@ void test_service_failure_reported() {
         request.ncols[0]                           = 1;
         for (int c = 0; c < moe::kMaxCpuColumns; ++c) { request.column[0][c] = 0; }
         std::atomic_thread_fence(std::memory_order_release);
-        *reinterpret_cast<volatile std::uint32_t*>(&request.sequence) = 1;
+        *reinterpret_cast<volatile std::uint32_t*>(&request.sequence) = moe::next_request(0, false);
         const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(30);
         while (reports.load() == 0 && std::chrono::steady_clock::now() < until) { std::this_thread::yield(); }
         const std::string why = service.failure();

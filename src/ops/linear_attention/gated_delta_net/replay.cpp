@@ -388,14 +388,14 @@ void gated_delta_net_replay_record_conv(const Tensor& qkv, const Tensor& conv_we
                                         const Tensor& a, const Tensor& b, const Tensor& A_log, const Tensor& dt_bias,
                                         bool a_direct, float scale, const Tensor& ssm_states,
                                         const Tensor& initial_state_slots, Tensor& key_record, Tensor& value_record,
-                                        Tensor& gate_record, Tensor& out, cudaStream_t stream) {
+                                        Tensor& gate_record, Tensor& out, cudaStream_t stream, const GdnHeadNorm* norm) {
     validate_replay_record_conv(qkv, conv_weight, conv_states, a, b, A_log, dt_bias, scale, ssm_states,
                                 initial_state_slots, key_record, value_record, gate_record, out);
     const detail::gated_delta_net::RecordConvInputs inputs{qkv, conv_weight, conv_states, a, b, A_log, dt_bias,
                                                            a_direct};
     detail::gated_delta_net::launch_recurrent_record_conv(inputs, key_record.ne[1], scale, ssm_states,
                                                           initial_state_slots, key_record, value_record, gate_record,
-                                                          out, stream);
+                                                          out, stream, norm);
 }
 
 void gated_delta_net_replay_record(const Tensor& q, const Tensor& k, const Tensor& v,

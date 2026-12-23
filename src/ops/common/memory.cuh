@@ -103,6 +103,31 @@ __device__ __forceinline__ void cp_async_zfill(void* smem_dst, const void* gmem_
     }
 }
 
+// The L2 policy of a kernel's weight copies (cp_async_hint): evict-first for a streamed matrix (Weight::streamed), else the
+// one a copy without a hint has.
+__device__ __forceinline__ std::uint64_t l2_weight_policy(bool streamed) {
+    std::uint64_t first, normal;
+    asm volatile("createpolicy.fractional.L2::evict_first.b64 %0, 1.0;" : "=l"(first));
+    asm volatile("createpolicy.fractional.L2::evict_normal.b64 %0, 1.0;" : "=l"(normal));
+    return streamed ? first : normal;
+}
+
+// cp_async with an L2 policy.
+template <int Bytes, Cache Policy = Cache::ca>
+__device__ __forceinline__ void cp_async_hint(void* smem_dst, const void* gmem_src, std::uint64_t policy) {
+    static_assert(Bytes == 4 || Bytes == 8 || Bytes == 16, "cp_async_hint supports 4, 8, or 16 bytes");
+    if constexpr (Policy == Cache::cg) {
+        static_assert(Bytes == 16, "cp.async.cg requires a 16-byte copy");
+        asm volatile("cp.async.cg.shared.global.L2::cache_hint [%0], [%1], 16, %2;\n"
+                     :
+                     : "r"(smem_addr(smem_dst)), "l"(gmem_src), "l"(policy));
+    } else {
+        asm volatile("cp.async.ca.shared.global.L2::cache_hint [%0], [%1], %2, %3;\n"
+                     :
+                     : "r"(smem_addr(smem_dst)), "l"(gmem_src), "n"(Bytes), "l"(policy));
+    }
+}
+
 __device__ __forceinline__ void cp_commit() { asm volatile("cp.async.commit_group;\n"); }
 
 template <int Groups>

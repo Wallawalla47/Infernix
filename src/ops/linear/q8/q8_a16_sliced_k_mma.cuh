@@ -53,6 +53,14 @@ struct Q8SlicedKPrefetch<Epilogue, std::void_t<typename Epilogue::Prefetched>> :
     using type = typename Epilogue::Prefetched;
 };
 
+// An epilogue whose dependents may start as soon as the grid is resident (kTriggersEarly): for a successor that fetches weights of its own
+// into the SMs this grid leaves free, where the grid's are in L2 or on their way.
+template <class Epilogue, class = void>
+struct Q8SlicedKEarlyTrigger : std::false_type {};
+
+template <class Epilogue>
+struct Q8SlicedKEarlyTrigger<Epilogue, std::enable_if_t<Epilogue::kTriggersEarly>> : std::true_type {};
+
 struct Q8SlicedKIdentityRows {
     static constexpr int kOutputRowsPerCta = 16;
 
@@ -92,7 +100,7 @@ union alignas(16) Q8SlicedKSharedStorage {
                                                       : 1];
     } staging[Schedule::kStages];
 
-    float partial[Schedule::kKWarps * Schedule::kRowTiles * (Schedule::kBlockTokens / 8) * 32 * 4];
+    float partial[Schedule::kKWarps * Schedule::kChains * Schedule::kRowTiles * (Schedule::kBlockTokens / 8) * 32 * 4];
 };
 
 struct Q8IdentityColumns {
@@ -190,6 +198,7 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
             lora_prefetch_b_rows(epilogue.lora, kRowTiles * 16, [&](int i) { return min(cta_row0 + i, last_row); },
                                  tid, kWarps * 32);
         }
+        if constexpr (Q8SlicedKEarlyTrigger<Epilogue>::value) { pdl::trigger_dependents(); }
         pdl::enter_streaming();
     };
 
@@ -323,21 +332,29 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
             }
         }
     };
-    float acc[kRowTiles][kNt][4];
+    // Block b adds to sum b % kChains: warp w's sums are those of the slices w and w + kWarps of kSlices.
+    constexpr int kChains = Schedule::kChains, kSlices = kWarps * kChains;
+    static_assert(kChains == 1 || (Schedule::kStaticK > 0 && Schedule::kStaticK <= 6144 && Schedule::kStaticK % (kChains * kGroupK) == 0),
+                  "several sums need every K block unrolled");
+    float sums[kChains][kRowTiles][kNt][4];
 #pragma unroll
-    for (int tile = 0; tile < kRowTiles; ++tile) {
+    for (int chain = 0; chain < kChains; ++chain) {
 #pragma unroll
-        for (int ni = 0; ni < kNt; ++ni) {
-            acc[tile][ni][0] = 0.0f;
-            acc[tile][ni][1] = 0.0f;
-            acc[tile][ni][2] = 0.0f;
-            acc[tile][ni][3] = 0.0f;
+        for (int tile = 0; tile < kRowTiles; ++tile) {
+#pragma unroll
+            for (int ni = 0; ni < kNt; ++ni) {
+                sums[chain][tile][ni][0] = 0.0f;
+                sums[chain][tile][ni][1] = 0.0f;
+                sums[chain][tile][ni][2] = 0.0f;
+                sums[chain][tile][ni][3] = 0.0f;
+            }
         }
     }
 
     // One K block's MMAs and scale FMAs: block group_index, staged in `slot`. Every schedule's pipeline below runs the
     // blocks in K order through it, so the staging depth changes no output bit.
     const auto compute_block = [&](int group_index, int slot) {
+        auto& acc          = sums[group_index % kChains];
         const int group_k0 = group_index * kGroupK;
         auto& code_shared  = shared.staging[slot].codes;
         auto& b_shared     = shared.staging[slot].activations;
@@ -510,7 +527,7 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
         }
     }
     // The weights have streamed; a dependent launched as a programmatic consumer may start.
-    pdl::trigger_dependents();
+    if constexpr (!Q8SlicedKEarlyTrigger<Epilogue>::value) { pdl::trigger_dependents(); }
 
     __syncthreads();
     auto* partial            = shared.partial;
@@ -519,30 +536,13 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
     };
     if ((k_split & 1) != 0) {
 #pragma unroll
-        for (int tile = 0; tile < kRowTiles; ++tile) {
+        for (int chain = 0; chain < kChains; ++chain) {
+            const auto& acc = sums[chain];
 #pragma unroll
-            for (int ni = 0; ni < kNt; ++ni) {
-                store_vec(partial + partial_index(warp, tile, ni),
-                          make_float4(acc[tile][ni][0], acc[tile][ni][1], acc[tile][ni][2],
-                                      acc[tile][ni][3]));
-            }
-        }
-    }
-    __syncthreads();
-
-    if ((k_split & 1) == 0) {
+            for (int tile = 0; tile < kRowTiles; ++tile) {
 #pragma unroll
-        for (int tile = 0; tile < kRowTiles; ++tile) {
-#pragma unroll
-            for (int ni = 0; ni < kNt; ++ni) {
-                const float4 partner =
-                    load_vec<float4>(partial + partial_index(warp + 1, tile, ni));
-                acc[tile][ni][0] += partner.x;
-                acc[tile][ni][1] += partner.y;
-                acc[tile][ni][2] += partner.z;
-                acc[tile][ni][3] += partner.w;
-                if (k_split != 0) {
-                    store_vec(partial + partial_index(warp, tile, ni),
+                for (int ni = 0; ni < kNt; ++ni) {
+                    store_vec(partial + partial_index(warp + chain * kWarps, tile, ni),
                               make_float4(acc[tile][ni][0], acc[tile][ni][1], acc[tile][ni][2],
                                           acc[tile][ni][3]));
                 }
@@ -550,6 +550,32 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
         }
     }
     __syncthreads();
+
+    if ((k_split & 1) == 0) {
+#pragma unroll
+        for (int chain = 0; chain < kChains; ++chain) {
+            auto& acc = sums[chain];
+#pragma unroll
+            for (int tile = 0; tile < kRowTiles; ++tile) {
+#pragma unroll
+                for (int ni = 0; ni < kNt; ++ni) {
+                    const float4 partner =
+                        load_vec<float4>(partial + partial_index(warp + chain * kWarps + 1, tile, ni));
+                    acc[tile][ni][0] += partner.x;
+                    acc[tile][ni][1] += partner.y;
+                    acc[tile][ni][2] += partner.z;
+                    acc[tile][ni][3] += partner.w;
+                    if (k_split != 0 || chain != 0) {
+                        store_vec(partial + partial_index(warp + chain * kWarps, tile, ni),
+                                  make_float4(acc[tile][ni][0], acc[tile][ni][1], acc[tile][ni][2],
+                                              acc[tile][ni][3]));
+                    }
+                }
+            }
+        }
+    }
+    __syncthreads();
+    const auto& acc = sums[0];
 
     if constexpr (kLoraEpilogue<Epilogue>) {
         // --lora (include/infernix/ops/lora.h): the reduced FP32 sums take the epilogue, then the canonical term
@@ -563,7 +589,7 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
                     float4 sum = make_float4(acc[tile][ni][0], acc[tile][ni][1], acc[tile][ni][2],
                                              acc[tile][ni][3]);
 #pragma unroll
-                    for (int split = 2; split < kWarps; split += 2) {
+                    for (int split = 2; split < kSlices; split += 2) {
                         const float4 value = load_vec<float4>(partial + partial_index(split, tile, ni));
                         sum.x += value.x;
                         sum.y += value.y;
@@ -609,7 +635,7 @@ __device__ __forceinline__ void q8_a16_sliced_k_mma(Q8LinearOperands operands, O
                 float4 sum = make_float4(acc[tile][ni][0], acc[tile][ni][1], acc[tile][ni][2],
                                          acc[tile][ni][3]);
 #pragma unroll
-                for (int split = 2; split < kWarps; split += 2) {
+                for (int split = 2; split < kSlices; split += 2) {
                     const float4 value = load_vec<float4>(partial + partial_index(split, tile, ni));
                     sum.x += value.x;
                     sum.y += value.y;

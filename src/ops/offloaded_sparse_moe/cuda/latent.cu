@@ -5,6 +5,7 @@
 #include "ops/lossless/cr_math.cuh"
 #include "ops/lossless/noise_scalar.cuh"
 #include "ops/lossless/wide.cuh"
+#include "ops/offloaded_sparse_moe/cuda/latent_route.cuh"
 #include "ops/offloaded_sparse_moe/cuda/passes.h"
 
 #include <cuda_bf16.h>
@@ -16,12 +17,40 @@ namespace {
 
 constexpr unsigned kWarp = 0xffffffffU;
 
-// Positive ordered keys, with zero reserved for experts already selected.
-// Signed zeros tie. Non-finite columns still yield distinct, valid IDs.
-__device__ __forceinline__ unsigned rank_key(float x) {
-    if (isnan(x)) { return 0x007fffffU; }
-    const unsigned bits = x == 0.0F ? 0U : __float_as_uint(x);
-    return bits >> 31 ? ~bits : bits ^ 0x80000000U;
+using latent_route::rank_key;
+
+// A column's route on 256 threads (latent_route.cuh), for calls of at most kNarrowRouteColumns columns. The native route only.
+constexpr int kNarrowRouteColumns = 64;
+
+__global__ void __launch_bounds__(latent_route::kThreads)
+    narrow_route_kernel(const float* logits, const float* bias, float scale, int* ids, float* weights, float* gate) {
+    __shared__ latent_route::Candidates candidates[1];
+    pdl::enter();
+    const int col = static_cast<int>(blockIdx.x), t = static_cast<int>(threadIdx.x), lane = t % 32;
+    float logit[2], offset[2], prob[1][2];
+    unsigned key[1][2];
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        logit[j]  = logits[static_cast<std::size_t>(col) * latent_route::kExperts + t + latent_route::kThreads * j];
+        offset[j] = bias[t + latent_route::kThreads * j];
+    }
+#pragma unroll
+    for (int j = 0; j < 2; ++j) {
+        prob[0][j] = canon::sigmoid_c(logit[j]);
+        key[0][j]  = rank_key(canon::add_rn(prob[0][j], offset[j]));
+    }
+    latent_route::first_ten(prob, key, 1, candidates);
+    __syncthreads();
+    if (t >= 32) { return; }
+    int expert;
+    float selected, sum;
+    latent_route::merge(candidates[0], expert, selected, sum);
+    if (lane < latent_route::kTop) {
+        const std::size_t at = static_cast<std::size_t>(col) * latent_route::kTop + lane;
+        ids[at]     = expert;
+        weights[at] = canon::mul_rn(canon::div_rn(selected, sum), scale);
+    }
+    if (lane == 0) { gate[col] = 1.0F; }
 }
 
 template <bool Exact>
@@ -116,9 +145,12 @@ __global__ void __launch_bounds__(256) latent_stripes_kernel(const __nv_bfloat16
                                                              const __nv_bfloat16* norm, MoeColumnMask mask,
                                                              __nv_bfloat16* out) {
     __shared__ float sums[24];
-    pdl::enter();
     const int t = blockIdx.x;
     const int d = threadIdx.x;
+    __nv_bfloat16 gain[3]; // immutable, so before the wait; between the stores below each would wait for the one before it
+#pragma unroll
+    for (int s = 0; s < 3; ++s) { gain[s] = norm[d + 256 * s]; }
+    pdl::enter();
     __nv_bfloat16* to = out + static_cast<std::size_t>(t) * 768 + d;
     if (mask.valid && t % mask.width >= mask.valid[t / mask.width]) {
 #pragma unroll
@@ -148,7 +180,7 @@ __global__ void __launch_bounds__(256) latent_stripes_kernel(const __nv_bfloat16
     const float total = warp_sum(lane < 24 ? sums[lane] : 0.0F);
     const float scale = rsqrtf(total / 768.0F + 1e-5F);
 #pragma unroll
-    for (int s = 0; s < 3; ++s) { to[256 * s] = __hmul(__float2bfloat16_rn(x[s] * scale), norm[d + 256 * s]); }
+    for (int s = 0; s < 3; ++s) { to[256 * s] = __hmul(__float2bfloat16_rn(x[s] * scale), gain[s]); }
 }
 
 void require(const Tensor& x, DType type, int n, int columns) {
@@ -170,6 +202,13 @@ static void route(const Tensor& logits, const Tensor& bias, float scale, MoeRout
     require(routing.weights, DType::FP32, 10, n);
     require(routing.shared_gate, DType::FP32, n, 1);
     if (!std::isfinite(scale) || scale <= 0) { throw std::invalid_argument("invalid routed scale"); }
+    if (!Exact && n <= kNarrowRouteColumns) {
+        const auto launched = pdl::launch_consumer({dim3(n), dim3(latent_route::kThreads), 0, stream}, narrow_route_kernel,
+            static_cast<const float*>(logits.data), static_cast<const float*>(bias.data), scale, static_cast<int*>(routing.ids.data),
+            static_cast<float*>(routing.weights.data), static_cast<float*>(routing.shared_gate.data));
+        if (launched != cudaSuccess) { throw std::runtime_error(cudaGetErrorString(launched)); }
+        return;
+    }
     const pdl::LaunchConfig config{dim3((unsigned(n) + 3) / 4), dim3(128), 0, stream};
     const auto error = pdl::launch_consumer(config, sigmoid_route_kernel<Exact>, static_cast<const float*>(logits.data),
         static_cast<const float*>(bias.data), n, scale, static_cast<int*>(routing.ids.data),

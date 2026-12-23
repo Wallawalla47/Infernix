@@ -3,7 +3,7 @@
 //
 //   infernix_mxfp4_team_bench [--records 256] [--workers 16] [--jobs 1,2,4,8,16] [--columns 1,3,8] [--shared 0|1]
 //                             [--live 0.144] [--spread 0.8] [--a8 0|1] [--ms 400] [--trials 5] [--prefetch BYTES]
-//                             [--isa avxvnni] [--fixture FILE] [--phases 0|1] [--cpu N]
+//                             [--isa avxvnni] [--fixture FILE] [--phases 0|1] [--cpu N] [--tall 0|1]
 //
 // The records' codes and scale words are random, with each up row leaning against the inputs' common direction so that
 // on average --live of a column's 4,096 activations pass the ReLU (--spread: how unevenly that share falls on the
@@ -11,6 +11,9 @@
 // of zero activations and of all-zero groups of 4, 8, 16 and 32 consecutive ones over the bench's own columns.
 // --shared 1: a round's jobs all take the same input columns (one token's experts). A small --records keeps the
 // records in the caches (the arithmetic's own limit); 256 read DRAM, as decode does.
+//
+// --tall 1: the records' down matrices in the tall form (mxfp4_tall.h), as Nano's program loads them. The hash is the stored
+// form's.
 //
 // --fixture: real experts and their real inputs in place of the random ones. A file of
 // little-endian int32 "MXT1", records R, inputs J; R records; then J times int32 record, int32 columns n and n columns
@@ -28,6 +31,7 @@
 #include "bench_io.h"
 #include "ops/common/canonical_math.h"
 #include "ops/offloaded_sparse_moe/cpu/expert_team.h"
+#include "ops/offloaded_sparse_moe/mxfp4_tall.h"
 
 #include <algorithm>
 #include <array>
@@ -294,7 +298,7 @@ void phases(moe::CpuIsa isa, const Records& bank, const std::vector<Input>& inpu
 
 int main(int argc, char** argv) {
     int records = 256, workers = 16, ms = 400, trials = 5, prefetch = moe::kDefaultPrefetchBytes, cpu = -1;
-    bool shared = true, a8 = false, by_phase = false;
+    bool shared = true, a8 = false, by_phase = false, tall = false;
     double live = 0.144, spread = 0.8;
     std::string isa_name, fixture;
     std::vector<int> jobs = {1, 2, 4, 8, 16}, columns = {1, 3, 8};
@@ -321,11 +325,13 @@ int main(int argc, char** argv) {
             else if (key == "--fixture") { fixture = value; }
             else if (key == "--phases") { by_phase = number(key, value, 0) != 0; }
             else if (key == "--cpu") { cpu = number(key, value, 0); }
+            else if (key == "--tall") { tall = number(key, value, 0) != 0; }
             else { throw std::invalid_argument("unknown option " + key); }
         }
         for (const int j : jobs) { if (j < 1 || j > 16) { throw std::invalid_argument("--jobs: 1 to 16"); } }
         for (const int c : columns) { if (c < 1 || c > moe::kMaxColumns) { throw std::invalid_argument("--columns: 1 to 8"); } }
         if (live <= 0 || live >= 1) { throw std::invalid_argument("--live: a share between 0 and 1"); }
+        if (tall && by_phase) { throw std::invalid_argument("--phases times the stored form alone"); }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "infernix_mxfp4_team_bench: %s\n", error.what());
         return 2;
@@ -362,10 +368,17 @@ int main(int argc, char** argv) {
         for (int k = 0; k < records; ++k) { inputs.push_back({k, moe::kMaxColumns, k % (kColumns / moe::kMaxColumns) * moe::kMaxColumns}); }
     }
     records = bank.count;
+    std::vector<std::uint8_t> refs(tall ? static_cast<std::size_t>(records) * kHidden : 0);
+    if (tall) {
+        const std::size_t bytes = moe::mxfp4_record_bytes(moe::kMistral5Shape);
+        for (std::size_t k = 0; k < static_cast<std::size_t>(records); ++k) {
+            moe::tall::raise_down_matrix(moe::kMistral5Shape, bank.base + k * bytes, &refs[k * kHidden]);
+        }
+    }
     std::vector<std::uint16_t> y(static_cast<std::size_t>(16 * moe::kMaxColumns) * kHidden);
 
     moe::CpuExpertTeam team({.workers = workers, .isa = isa, .max_jobs = 16, .prefetch_bytes = prefetch,
-                             .activation = moe::ExpertActivation::kA16, .mxfp4 = true, .mxfp4_clamp = 16.0F,
+                             .activation = moe::ExpertActivation::kA16, .mxfp4 = true, .mxfp4_clamp = 16.0F, .mxfp4_tall = tall,
                              .shape = moe::kMistral5Shape});
     { // The activations' zeros, over 64 record-column pairs.
         std::vector<std::uint16_t> relu2(65536), h(kIntermediate);
@@ -414,6 +427,7 @@ int main(int argc, char** argv) {
                     const auto pick = [&](int k) { return wide[static_cast<std::size_t>(k) * 37 % wide.size()]; };
                     const Input own = pick(iteration * j + i), columns_of = shared ? pick(iteration * j) : own;
                     job.record = bank.at(own.record);
+                    job.refs   = tall ? &refs[static_cast<std::size_t>(own.record) * kHidden] : nullptr;
                     job.ncols  = n;
                     job.a8     = a8;
                     for (int c = 0; c < n; ++c) {

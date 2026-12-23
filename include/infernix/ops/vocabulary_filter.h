@@ -5,7 +5,7 @@
 namespace infernix::ops {
 
 // Largest transient extent over both filtering routes. One sequence
-// at a time, from one target to eight verification columns. No state.
+// at a time, from one target to sixteen verification columns. No state.
 [[nodiscard]] std::size_t vocabulary_filter_workspace_bytes(int tokens);
 
 // Adjust contiguous FP32 logits [tokens, width] in place for a top_k=0,

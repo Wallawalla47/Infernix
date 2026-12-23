@@ -166,6 +166,9 @@ struct Weight {
     // bf16_p12: the parent's escape list (qdata, qhigh and scales address this matrix's first row of
     // their planes; the row words index this list from the parent's first escape).
     const void* escapes = nullptr;
+    // A matrix of a chain that reads more in one call than L2 holds (a dense target's layers): its lines are of no use once
+    // read and may leave L2 before what other kernels read again. A hint to the kernels that take one; no bit depends on it.
+    bool streamed = false;
 };
 
 } // namespace infernix

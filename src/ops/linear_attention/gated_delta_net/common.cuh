@@ -121,6 +121,9 @@ struct head_map {
         return h_v / group_size();
 #endif
     }
+
+    // Whether h_v is the first value head of its q/k head: the one whose blocks record the head's keys.
+    INFERNIX_KERNELS_HOST_DEVICE bool leads(int h_v) const { return h_v == 0 || qk_head(h_v - 1) != qk_head(h_v); }
 };
 
 } // namespace infernix::ops::detail::gated_delta_net

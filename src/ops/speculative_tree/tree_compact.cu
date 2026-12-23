@@ -19,8 +19,8 @@ constexpr int kCompactThreads   = 256;
 constexpr int kMaxCompactLayers = 64;
 constexpr int kMaxCompactPlanes = 4;
 
-// One block per (layer, active row). Each accepted path column c_i != i is copied onto column i;
-// by the tree layout c_i > main depth >= i, so no copied column is also a destination.
+// One block per (layer, active row). Each accepted path column c_i != i is copied onto column i. The path ascends and
+// c_i >= i, and one thread moves a word of every column in the order of i, so no column is overwritten before its read.
 __global__ __launch_bounds__(kCompactThreads) void tree_compact_columns_kernel(
     uint4* data, std::int32_t vectors_per_column, std::int32_t data_columns,
     std::int32_t rows_per_layer, const std::int32_t* row_outer, std::int32_t path_width,
@@ -170,7 +170,7 @@ __device__ void move_window_slot(const KvCompactArgs& args, int layer, int row, 
     }
 }
 
-// One block per (layer, row). Sources (columns after the main chain) are never destinations.
+// One block per (layer, row), in the order of i as tree_compact_columns_kernel.
 __global__ __launch_bounds__(kCompactThreads) void tree_compact_kv_kernel(
     const __grid_constant__ KvCompactArgs args, const std::int32_t* verify_positions,
     const std::int32_t* table_rows, const std::int32_t* accepted_path,

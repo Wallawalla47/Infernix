@@ -499,6 +499,10 @@ infernix_add_family_op_test(infernix_gated_delta_net_replay_record_conv_test FAM
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gated_delta_net_replay_record_conv.cpp"
   LIBRARIES infernix_ops)
 
+infernix_add_family_op_test(infernix_silu_in_range_test FAMILY recurrent
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_silu_in_range.cu"
+  LIBRARIES infernix_ops)
+
 infernix_add_family_op_test(infernix_gdn_replay_fold_test FAMILY recurrent
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gdn_replay_fold.cpp"
   LIBRARIES infernix_ops)
@@ -669,6 +673,22 @@ infernix_add_family_op_test(infernix_mxfp4_exact_test FAMILY offloaded_moe
 infernix_add_family_op_test(infernix_offloaded_moe_mxfp4_test FAMILY offloaded_moe
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_offloaded_moe_mxfp4.cu"
   LIBRARIES infernix_ops)
+# Mistral 5's way from a block's input to its routed experts in one kernel (latent_front), bit-equal to the calls it stands
+# for, eagerly and captured, with staged and with CPU-served misses.
+infernix_add_family_op_test(infernix_latent_front_test FAMILY offloaded_moe
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_latent_front.cpp"
+  LIBRARIES infernix_ops)
+# Qwen4-35B-A3B's way from the MoE's input to its experts in one kernel (moe_front), bit-equal to the calls it stands for,
+# eagerly and captured, over a bank read in place and one in frames.
+infernix_add_family_op_test(infernix_moe_front_test FAMILY offloaded_moe
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_moe_front.cpp"
+  LIBRARIES infernix_ops)
+# The lines l2_prefetch is asked for are in L2 behind it and others are not, by the time of a load of each; RUN_SERIAL: another
+# test's traffic would push them out.
+infernix_add_family_op_test(infernix_l2_prefetch_test FAMILY projection
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_l2_prefetch.cu"
+  LIBRARIES infernix_ops)
+set_tests_properties(infernix_l2_prefetch_test PROPERTIES RUN_SERIAL TRUE)
 # The CPU route of MXFP4 expert banks (Mistral 5) on every ISA and width 1-8, bit-equal to the exact expert and within
 # its bounds of an FP64 oracle; checkpoint experts with INFERNIX_MXFP4_EXPERT_FIXTURE; host-only.
 infernix_add_family_op_test(infernix_offloaded_moe_mxfp4_cpu_test FAMILY offloaded_moe

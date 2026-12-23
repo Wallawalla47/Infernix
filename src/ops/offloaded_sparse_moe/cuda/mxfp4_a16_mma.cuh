@@ -8,15 +8,39 @@ using G = Mxfp4Geometry;
 static_assert(G::kIntermediate / 16 == kThreads);
 static_assert(G::kIntermediate / 16 * sizeof(A16Act) == G::kHRowElements * 2);
 
+// Where a row group's unit of 32 elements keeps its codes and scale words: an RG16 unit, or (Tall, the down matrix of a
+// record in the load's tall form, mxfp4_tall.h) its 16 rows, group `a` of a band's eight, of a tall unit.
+template <bool Tall>
+struct Rows {
+    int a = 0;
+    static constexpr int kBytes = Tall ? moe::tall::kUnitBytes : G::kUnitBytes;
+
+    __device__ __forceinline__ const std::uint8_t* scales(const std::uint8_t* unit) const {
+        return unit + (Tall ? moe::tall::kScales + 16 * a : 256);
+    }
+    // The codes of elements 4 quad .. 4 quad + 3 of rows i (low nibbles) and i + 8 (high nibbles).
+    __device__ __forceinline__ unsigned quad(const std::uint8_t* unit, int i, int quad) const {
+        if constexpr (Tall) {
+            const auto* line = unit + moe::tall::kLineBytes * 4 * quad + moe::tall::line_byte(a, i);
+            return static_cast<unsigned>(line[0]) | static_cast<unsigned>(line[moe::tall::kLineBytes]) << 8 |
+                   static_cast<unsigned>(line[2 * moe::tall::kLineBytes]) << 16 |
+                   static_cast<unsigned>(line[3 * moe::tall::kLineBytes]) << 24;
+        } else {
+            return reinterpret_cast<const unsigned*>(unit)[quad * 8 + i];
+        }
+    }
+};
+
 // A warp handles 16 rows by one or more 8-column tiles. Its four lanes for
 // each row pair inspect disjoint blocks, then share the two references.
-// Stay on the fast scale-only scan if even dead words fit in int64.
-template <int Groups>
-__device__ __forceinline__ bool references(const std::uint8_t* matrix, int i, int q, int& e0, int& e1) {
+// Stay on the fast scale-only scan if even dead words fit in int64. In the
+// tall form no dead word lies outside its row's span.
+template <int Groups, bool Tall>
+__device__ __forceinline__ bool references(const std::uint8_t* matrix, Rows<Tall> rows, int i, int q, int& e0, int& e1) {
     int lo0 = 255, lo1 = 255, hi0 = 0, hi1 = 0;
 #pragma unroll 4
     for (int g = q; g < Groups; g += 4) {
-        const auto* scales = matrix + g * G::kUnitBytes + 256;
+        const auto* scales = rows.scales(matrix + g * Rows<Tall>::kBytes);
         const int a = scales[i], b = scales[i + 8];
         lo0 = min(lo0, a);
         hi0 = max(hi0, a);
@@ -32,7 +56,8 @@ __device__ __forceinline__ bool references(const std::uint8_t* matrix, int i, in
     }
     e0 = lo0;
     e1 = lo1;
-    if (!__any_sync(0xffffffffU, max(hi0 - lo0, hi1 - lo1) > kMxfp4Int64Spread)) { return false; }
+    const bool beyond = __any_sync(0xffffffffU, max(hi0 - lo0, hi1 - lo1) > kMxfp4Int64Spread);
+    if (Tall || !beyond) { return beyond; }
     // A dead block may have an arbitrary scale. It cannot force
     // the row outside the live-spread bounds of the artifact.
     Mxfp4Span a, b;
@@ -55,22 +80,22 @@ __device__ __forceinline__ bool references(const std::uint8_t* matrix, int i, in
 
 // Reuse the same decoded RG16 fragment for multiple 16x8
 // products. The exponent deltas depend only on the weight row.
-template <bool Wide, int Groups, int Tiles>
-__device__ __forceinline__ void multiply(const std::uint8_t* matrix, const A16Act* const* x,
+template <bool Wide, int Groups, int Tiles, bool Tall>
+__device__ __forceinline__ void multiply(const std::uint8_t* matrix, Rows<Tall> rows, const A16Act* const* x,
                                          int i, int q, int e0, int e1, exact::I128 (*out)[4]) {
     std::int64_t sum[Tiles][4]{};
 #pragma unroll 2
     for (int g = 0; g < Groups; ++g) {
-        const auto* unit = matrix + g * G::kUnitBytes;
-        const auto* quads = reinterpret_cast<const unsigned*>(unit) + q * 8 + i;
-        const unsigned p0 = quads[0], p1 = quads[32];
+        const auto* unit = matrix + g * Rows<Tall>::kBytes;
+        const auto* words = rows.scales(unit);
+        const unsigned p0 = rows.quad(unit, i, q), p1 = rows.quad(unit, i, q + 4);
         const unsigned a0 = canon::e2m1_x2_quad(p0 & 0x0f0f0f0fU);
         const unsigned a1 = canon::e2m1_x2_quad((p0 >> 4) & 0x0f0f0f0fU);
         const unsigned a2 = canon::e2m1_x2_quad(p1 & 0x0f0f0f0fU);
         const unsigned a3 = canon::e2m1_x2_quad((p1 >> 4) & 0x0f0f0f0fU);
         // Clamp scales on dead blocks too. Their exact dot is zero.
-        const int scale0 = 1 << min(max(int(unit[256 + i]) - e0, 0), kMxfp4Int64Spread);
-        const int scale1 = 1 << min(max(int(unit[264 + i]) - e1, 0), kMxfp4Int64Spread);
+        const int scale0 = 1 << min(max(int(words[i]) - e0, 0), kMxfp4Int64Spread);
+        const int scale1 = 1 << min(max(int(words[i + 8]) - e1, 0), kMxfp4Int64Spread);
 #pragma unroll
         for (int tile_id = 0; tile_id < Tiles; ++tile_id) {
             const auto& b0 = x[tile_id][2 * g];
@@ -88,7 +113,7 @@ __device__ __forceinline__ void multiply(const std::uint8_t* matrix, const A16Ac
                     (static_cast<unsigned>(mid[j]) << 8) + (static_cast<unsigned>(hi[j]) << 16));
                 if constexpr (Wide) {
                     if (p) {
-                        const int shift = unit[256 + i + (j / 2) * 8] - (j < 2 ? e0 : e1);
+                        const int shift = words[i + (j / 2) * 8] - (j < 2 ? e0 : e1);
                         mxfp4::add_block(out[tile_id][j], p, shift);
                     }
                 } else {
@@ -106,9 +131,10 @@ __device__ __forceinline__ void multiply(const std::uint8_t* matrix, const A16Ac
     }
 }
 
-template <bool Up, int Tiles>
+template <bool Up, int Tiles, bool Tall>
 __global__ void __launch_bounds__(kWarpsPerBlock * 32)
 tile(Mxfp4Args a, const int* h_emax) {
+    static_assert(!(Up && Tall)); // the up matrix keeps the stored form
     constexpr int groups = Up ? G::kUpBlocks : G::kDownBlocks;
     const int job = a.job_base + blockIdx.y;
     if (job >= *a.dispatch.job_count || (a.cpu_flags && a.cpu_flags[job])) { return; }
@@ -121,9 +147,12 @@ tile(Mxfp4Args a, const int* h_emax) {
     if (start >= count) { return; }
     const int lane = threadIdx.x % 32, i = lane / 4, q = lane % 4;
     const int group = blockIdx.x * kWarpsPerBlock + threadIdx.x / 32;
-    const auto* matrix = record + (Up ? 0 : G::kUpBytes) + group * groups * G::kUnitBytes;
+    // The row group's units, or the band's that holds it.
+    const auto* matrix = record + (Up ? 0 : G::kUpBytes) +
+                         (Tall ? group / moe::tall::kGroups * moe::tall::kGroups : group) * groups * G::kUnitBytes;
+    const Rows<Tall> rows{Tall ? group % moe::tall::kGroups : 0};
     int e0, e1;
-    const bool wide = references<groups>(matrix, i, q, e0, e1);
+    const bool wide = references<groups>(matrix, rows, i, q, e0, e1);
     const auto* acts = reinterpret_cast<const A16Act*>(Up ? a.x_rows : reinterpret_cast<const std::uint8_t*>(a.h_rows));
     for (int c = start; c < count; c += 8 * Tiles * gridDim.z) {
         const A16Act* x[Tiles];
@@ -137,10 +166,10 @@ tile(Mxfp4Args a, const int* h_emax) {
         if (wide) {
 #pragma unroll
             for (int u = 0; u < Tiles; ++u) {
-                if (c + u * 8 < count) { multiply<true, groups, 1>(matrix, x + u, i, q, e0, e1, result + u); }
+                if (c + u * 8 < count) { multiply<true, groups, 1>(matrix, rows, x + u, i, q, e0, e1, result + u); }
             }
         } else {
-            multiply<false, groups, Tiles>(matrix, x, i, q, e0, e1, result);
+            multiply<false, groups, Tiles>(matrix, rows, x, i, q, e0, e1, result);
         }
 #pragma unroll
         for (int u = 0; u < Tiles; ++u) {
@@ -189,24 +218,26 @@ __global__ void __launch_bounds__(kThreads) encode_hidden(Mxfp4Args a, int* h_em
 }
 
 template <int Tiles>
-void launch_tiles(Mxfp4Args a, int* h_emax, int jobs, int columns, cudaStream_t stream) {
+void launch_tiles(Mxfp4Args a, int* h_emax, int jobs, int columns, bool tall, cudaStream_t stream) {
     constexpr int threads = kWarpsPerBlock * 32;
     const int slices = std::min(16, 1 + (columns * a.top_k - 1) / (8 * Tiles * 512));
-    tile<true, Tiles><<<dim3(G::kUpRowGroups / kWarpsPerBlock, jobs, slices), threads, 0, stream>>>(a, h_emax);
+    tile<true, Tiles, false><<<dim3(G::kUpRowGroups / kWarpsPerBlock, jobs, slices), threads, 0, stream>>>(a, h_emax);
     check_launch("MXFP4 integer MMA up");
     encode_hidden<<<dim3(std::min(128, columns), jobs), kThreads, 0, stream>>>(a, h_emax);
     check_launch("MXFP4 encode hidden");
-    tile<false, Tiles><<<dim3(G::kDownRowGroups / kWarpsPerBlock, jobs, slices), threads, 0, stream>>>(a, h_emax);
+    const dim3 grid(G::kDownRowGroups / kWarpsPerBlock, jobs, slices);
+    if (tall) { tile<false, Tiles, true><<<grid, threads, 0, stream>>>(a, h_emax); }
+    else { tile<false, Tiles, false><<<grid, threads, 0, stream>>>(a, h_emax); }
     check_launch("MXFP4 integer MMA down");
 }
 
-void launch(Mxfp4Args a, int* h_emax, int jobs, int columns, cudaStream_t stream) {
+void launch(Mxfp4Args a, int* h_emax, int jobs, int columns, bool tall, cudaStream_t stream) {
     // On a 5090, extra tiles help resident experts much earlier
     // than they help full requests with concurrent transfers. Keep
     // one tile through the 4K case (Nano design §9.8).
-    if (columns >= 16384) { return launch_tiles<4>(a, h_emax, jobs, columns, stream); }
-    if (columns >= 8192) { return launch_tiles<2>(a, h_emax, jobs, columns, stream); }
-    launch_tiles<1>(a, h_emax, jobs, columns, stream);
+    if (columns >= 16384) { return launch_tiles<4>(a, h_emax, jobs, columns, tall, stream); }
+    if (columns >= 8192) { return launch_tiles<2>(a, h_emax, jobs, columns, tall, stream); }
+    launch_tiles<1>(a, h_emax, jobs, columns, tall, stream);
 }
 
 } // namespace nano_integer

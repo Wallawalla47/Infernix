@@ -52,21 +52,31 @@ struct UnitRows {
     std::uint32_t scales;
 };
 
-__device__ __forceinline__ UnitRows rows_load_unit(const std::uint8_t* unit, int i) {
+// Read once a call: under an L2 policy (l2_weight_policy).
+__device__ __forceinline__ UnitRows rows_load_unit(const std::uint8_t* unit, int i, std::uint64_t policy) {
     UnitRows w;
-#pragma unroll
-    for (int q = 0; q < 4; ++q) { w.codes[q] = __ldg(reinterpret_cast<const unsigned*>(unit + 32 * q + 4 * i)); }
-    w.scales = static_cast<std::uint32_t>(__ldg(unit + 128 + i)) | (static_cast<std::uint32_t>(__ldg(unit + 136 + i)) << 8);
+    asm("ld.global.nc.L2::cache_hint.u32 %0, [%4], %5;\n"
+        "ld.global.nc.L2::cache_hint.u32 %1, [%4+32], %5;\n"
+        "ld.global.nc.L2::cache_hint.u32 %2, [%4+64], %5;\n"
+        "ld.global.nc.L2::cache_hint.u32 %3, [%4+96], %5;\n"
+        : "=r"(w.codes[0]), "=r"(w.codes[1]), "=r"(w.codes[2]), "=r"(w.codes[3])
+        : "l"(unit + 4 * i), "l"(policy));
+    std::uint32_t low, high;
+    asm("ld.global.nc.L2::cache_hint.u8 %0, [%2], %3;\n"
+        "ld.global.nc.L2::cache_hint.u8 %1, [%2+8], %3;\n"
+        : "=r"(low), "=r"(high)
+        : "l"(unit + 128 + i), "l"(policy));
+    w.scales = low | high << 8;
     return w;
 }
 
 // The lane's units j = 4 step + s of the warp (block base + j of `matrix`), all in flight at once.
 template <int Steps>
-__device__ __forceinline__ void rows_load_warp(const std::uint8_t* matrix, int base, UnitRows (&w)[Steps]) {
+__device__ __forceinline__ void rows_load_warp(const std::uint8_t* matrix, int base, std::uint64_t policy, UnitRows (&w)[Steps]) {
     const int lane = static_cast<int>(threadIdx.x) % 32, s = lane >> 3, i = lane & 7;
 #pragma unroll
     for (int step = 0; step < Steps; ++step) {
-        w[step] = rows_load_unit(matrix + static_cast<std::size_t>(base + 4 * step + s) * moe::kUnitBytes, i);
+        w[step] = rows_load_unit(matrix + static_cast<std::size_t>(base + 4 * step + s) * moe::kUnitBytes, i, policy);
     }
 }
 
@@ -153,6 +163,7 @@ struct RowsGateUpShared {
     std::int64_t partial[kWarps][16];
     std::int32_t scaled[256];
     std::uint16_t y[16];
+    alignas(16) uint4 line[kScaledLineVectors];
 };
 
 // One CTA per (gate/up row group, job): gate rows even, up rows odd, so it gives h elements 8 g .. 8 g + 7 of each of
@@ -164,23 +175,19 @@ __global__ void __launch_bounds__(kThreads, MinCtas) gate_up_rows_kernel(RowsArg
     // after its job's count below is complete. The trigger stays first on every path: a dependent grid launches only
     // once every CTA of this grid has triggered or exited, so every CTA a spinning down CTA waits for is resident.
     pdl::trigger_dependents();
-    const MoeDispatch& dispatch = a.dispatch;
-    const int job = a.job_base + static_cast<int>(blockIdx.y);
-    if (job >= *dispatch.job_count || (a.cpu_flags != nullptr && a.cpu_flags[job] != 0)) { return; }
-    const int expert           = dispatch.jobs[job];
-    const std::uint8_t* record = pass_record(a.phase, a.source, expert, a.job_records, job);
-    if (record == nullptr) { return; }
-    const moe::ExpertScales scales = a.source.scales[expert];
-    const int first = dispatch.offsets[expert], count = dispatch.offsets[expert + 1] - first;
-    if (moe::wide_route(moe::route_count(dispatch, expert), scales)) { return; }
+    const int job      = a.job_base + static_cast<int>(blockIdx.y);
+    const PassJob work = pass_job(a, job, sm.line);
+    if (work.record == nullptr) { return; }
+    const int first = work.first, count = work.count;
     const int g    = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x) % 32, warp = static_cast<int>(threadIdx.x) / 32;
     UnitRows w[RowsShape<G>::kWarpSteps];
-    rows_load_warp(record + static_cast<std::size_t>(g) * G::kGateUpBlocks * moe::kUnitBytes, warp * RowsShape<G>::kWarpUnits, w);
+    rows_load_warp(work.record + static_cast<std::size_t>(g) * G::kGateUpBlocks * moe::kUnitBytes, warp * RowsShape<G>::kWarpUnits,
+                   l2_weight_policy(kExpertsLeaveL2), w);
     rows_fill_scaled(sm.scaled);
     for (int c = 0; c < count; ++c) {
         if (c > 0) { __syncthreads(); } // every warp has read the previous column's acts and y
-        const int token = moe::wide::entry_column(dispatch.entries[first + c], a.top_k, dispatch.shared_first);
+        const int token = moe::wide::entry_column(work.entry(c), a.top_k, a.dispatch.shared_first);
         stage_async(a.x_rows + static_cast<std::size_t>(token) * RowsShape<G>::kXRowBytes,
                     reinterpret_cast<std::uint8_t*>(sm.acts), static_cast<int>(sizeof(sm.acts)));
         stage_wait();
@@ -197,7 +204,7 @@ __global__ void __launch_bounds__(kThreads, MinCtas) gate_up_rows_kernel(RowsArg
             std::int64_t total = 0;
 #pragma unroll
             for (int v = 0; v < kWarps; ++v) { total += sm.partial[v][row]; }
-            sm.y[row] = canon::a16_row_output(total, a.x_emax[token], (row & 1) == 0 ? scales.alpha_gate : scales.alpha_up);
+            sm.y[row] = canon::a16_row_output(total, a.x_emax[token], (row & 1) == 0 ? work.alpha_gate : work.alpha_up);
         }
         __syncthreads();
         if (threadIdx.x < 8) {
@@ -277,6 +284,7 @@ struct RowsDownShared {
     int emax;
     unsigned key[kWarps];
     int ready;
+    alignas(16) uint4 line[kScaledLineVectors];
 };
 
 // One CTA per (kRowsDownGroups down row groups, job): warps 2 r and 2 r + 1 take row group kRowsDownGroups tile + r,
@@ -285,27 +293,17 @@ struct RowsDownShared {
 template <class G, int MinCtas>
 __global__ void __launch_bounds__(kThreads, MinCtas) down_rows_kernel(RowsArgs a) {
     __shared__ RowsDownShared<G> sm;
-    const MoeDispatch& dispatch = a.dispatch;
     const int job  = a.job_base + static_cast<int>(blockIdx.y);
     const int tile = static_cast<int>(blockIdx.x);
     const int lane = static_cast<int>(threadIdx.x) % 32, warp = static_cast<int>(threadIdx.x) / 32;
-    int expert = 0, first = 0, count = 0;
-    const std::uint8_t* record = nullptr;
-    if (job < *dispatch.job_count && (a.cpu_flags == nullptr || a.cpu_flags[job] == 0)) {
-        expert = dispatch.jobs[job];
-        record = pass_record(a.phase, a.source, expert, a.job_records, job);
-    }
-    moe::ExpertScales scales{};
-    if (record != nullptr) {
-        scales = a.source.scales[expert];
-        first  = dispatch.offsets[expert];
-        count  = dispatch.offsets[expert + 1] - first;
-        if (moe::wide_route(moe::route_count(dispatch, expert), scales)) { record = nullptr; }
-    }
+    const PassJob work         = pass_job(a, job, sm.line);
+    const std::uint8_t* record = work.record;
+    const int first = work.first, count = work.count;
     const int group = kRowsDownGroups * tile + warp / 2, base = (warp % 2) * RowsShape<G>::kWarpUnits;
     UnitRows w[RowsShape<G>::kWarpSteps];
     if (record != nullptr) {
-        rows_load_warp(record + G::kGateUpBytes + static_cast<std::size_t>(group) * G::kDownBlocks * moe::kUnitBytes, base, w);
+        rows_load_warp(record + G::kGateUpBytes + static_cast<std::size_t>(group) * G::kDownBlocks * moe::kUnitBytes, base,
+                       l2_weight_policy(kExpertsLeaveL2), w);
     }
     rows_fill_scaled(sm.scaled); // read after the barriers below
     if (a.job_wait != 0) {
@@ -336,8 +334,8 @@ __global__ void __launch_bounds__(kThreads, MinCtas) down_rows_kernel(RowsArgs a
         if (threadIdx.x < 16 * kRowsDownGroups) {
             const int row = static_cast<int>(threadIdx.x), r = row / 16, k = row % 16;
             const std::int64_t total = sm.partial[2 * r][k] + sm.partial[2 * r + 1][k];
-            out[static_cast<std::size_t>(dispatch.entries[first + c]) * G::kHidden + 16 * kRowsDownGroups * tile + row] =
-                canon::a16_row_output(total, sm.emax, scales.alpha_down);
+            out[static_cast<std::size_t>(work.entry(c)) * G::kHidden + 16 * kRowsDownGroups * tile + row] =
+                canon::a16_row_output(total, sm.emax, work.alpha_down);
         }
     }
 }
@@ -356,7 +354,7 @@ void launch_prepare_a16_rows(const Tensor& x, const moe::ExpertShape& shape, int
 
 // One pass of the row-pair kernels: a gate/up CTA per row group and a down CTA per kRowsDownGroups output row groups
 // of each job.
-void launch_expert_pass_a16_rows(const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,
+void launch_expert_pass_a16_rows(int columns, const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,
                                  const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
                                  const moe::wide::ExpertsWorkspace& layout, bf16* outputs, cudaStream_t stream,
                                  PassPhase phase, PassPart part) {

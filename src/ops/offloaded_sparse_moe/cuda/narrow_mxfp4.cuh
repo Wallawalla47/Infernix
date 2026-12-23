@@ -5,7 +5,8 @@
 //
 // - The call's x is encoded once (mxfp4_prepare_kernel) into the workspace's x rows as A16Act blocks with its column
 //   exponents, and the jobs' h counts are cleared.
-// - Up: one CTA per kMxfp4UpGroups up row groups of a job, a warp per row group (24 units of 32 elements). Lane
+// - Up, in calls of at most eight columns: narrow_mxfp4_stream.cuh.
+// - Up, wider: one CTA per kMxfp4UpGroups up row groups of a job, a warp per row group (24 units of 32 elements). Lane
 //   l = 8 s + i holds rows i and i + 8 of units s, s + 4, ..., s + 20: eight code words and two scale words a unit,
 //   loaded once and kept in registers for every column of the job. A unit's block product against the column's two
 //   A16 blocks is three dp4a chains a row, wrapping in 32 bits to the exact P_b (|P_b| < 2^30).
@@ -15,7 +16,8 @@
 //   int128 (mxfp4::add_block). Exact either way, so the choice changes no bit.
 // - An up row's BF16 output goes through the bank's clamped ReLU² table (MoeGgmlBank::relu2) into the entry's h row,
 //   counted (red.release) only for short calls with overlapping up and down grids.
-// - Down: one CTA per down row group of a job, warp w taking units 16 w .. 16 w + 15 (lane l = 8 s + i: units
+// - Down, for records in the load's tall form: narrow_mxfp4_tall.cuh.
+// - Down, as stored: one CTA per down row group of a job, warp w taking units 16 w .. 16 w + 15 (lane l = 8 s + i: units
 //   16 w + s + 4 t), its rows' references from every warp's scale words. The CTA waits for its job's h count (the
 //   intermediate size per column), encodes each column's h under its own exponent in shared memory, and writes the
 //   outputs.
@@ -190,6 +192,68 @@ struct Mxfp4Args {
     PassPhase phase;
     int job_wait;               // 1: down CTAs wait for their job's h count; 0: the PDL wait
 };
+
+// A job as a pass reads it: its record (null: another pass's or the CPU's), its entries and, in calls of at most kJobLineColumns
+// columns, the column of each.
+struct Mxfp4Job {
+    const std::uint8_t* record = nullptr;
+    int job = 0, first = 0, count = 0;
+    std::uint32_t columns = 0;
+    __device__ __forceinline__ int column(int entry) const { return static_cast<int>(columns >> (4 * min(entry, count - 1)) & 15U); }
+};
+
+// The jobs of a pass, numbered from 0: with job lines the resident ones or the others alone, else those from job_base on.
+__device__ __forceinline__ int mxfp4_pass_jobs(const Mxfp4Args& a, int jobs) {
+    if (a.dispatch.job_lines == nullptr) { return min(jobs, *a.dispatch.job_count - a.job_base); }
+    const uint2 head = *reinterpret_cast<const uint2*>(a.dispatch.job_lines);
+    const int all = static_cast<int>(head.x), home = static_cast<int>(head.y);
+    return a.phase == PassPhase::Resident ? home : a.phase == PassPhase::Staged ? all - home : min(jobs, all - a.job_base);
+}
+
+// The line of a pass's job i. The load leaves here, whatever reads it: a caller asks for a line a tile before it needs it.
+__device__ __forceinline__ uint4 mxfp4_job_line(const Mxfp4Args& a, int jobs, int i) {
+    const auto* lines = reinterpret_cast<const uint4*>(a.dispatch.job_lines);
+    const uint4* line = a.phase == PassPhase::Resident ? lines + 1 + jobs + i
+                        : a.phase == PassPhase::Staged ? lines + 2 * jobs - i
+                                                       : lines + 1 + a.job_base + i;
+    uint4 v;
+    asm volatile("ld.global.v4.u32 {%0, %1, %2, %3}, [%4];" : "=r"(v.x), "=r"(v.y), "=r"(v.z), "=r"(v.w) : "l"(line));
+    return v;
+}
+
+__device__ __forceinline__ Mxfp4Job mxfp4_lined_job(const Mxfp4Args& a, const uint4& line) {
+    const int frame = static_cast<int>(line.x);
+    Mxfp4Job out;
+    out.job     = static_cast<int>(line.w >> 16);
+    out.first   = static_cast<int>(line.y & 0xFFFFU);
+    out.count   = static_cast<int>(line.y >> 16);
+    out.columns = line.z;
+    if (frame >= 0) { // the CPU's plan names absent experts only
+        out.record = a.source.frame_base + static_cast<std::uint64_t>(frame) * frame_pitch(a.source);
+    } else if (a.cpu_flags == nullptr || a.cpu_flags[out.job] == 0) {
+        out.record = a.job_records[out.job];
+    }
+    return out;
+}
+
+// The same from the tables. Columns: the entries' columns too.
+template <bool Columns>
+__device__ __forceinline__ Mxfp4Job mxfp4_listed_job(const Mxfp4Args& a, int i) {
+    Mxfp4Job out;
+    out.job = a.job_base + i;
+    if (a.cpu_flags != nullptr && a.cpu_flags[out.job] != 0) { return out; }
+    const MoeDispatch& dispatch = a.dispatch;
+    const int expert            = dispatch.jobs[out.job];
+    out.record                  = pass_record(a.phase, a.source, expert, a.job_records, out.job);
+    out.first                   = dispatch.offsets[expert];
+    out.count                   = dispatch.offsets[expert + 1] - out.first;
+    if constexpr (Columns) {
+        for (int k = 0; k < min(out.count, kJobLineColumns); ++k) {
+            out.columns |= static_cast<std::uint32_t>(moe::wide::entry_column(dispatch.entries[out.first + k], a.top_k, dispatch.shared_first)) << (4 * k);
+        }
+    }
+    return out;
+}
 
 // Every token's x blocks and exponent (CTA t < columns), and the jobs' h counts cleared (CTA `columns`).
 __global__ void __launch_bounds__(kThreads)
@@ -426,6 +490,9 @@ __global__ void __launch_bounds__(kThreads) mxfp4_down_kernel(Mxfp4Args a) {
     }
 }
 
+#include "ops/offloaded_sparse_moe/cuda/narrow_mxfp4_tall.cuh"
+#include "ops/offloaded_sparse_moe/cuda/narrow_mxfp4_stream.cuh"
+
 // Encodes the call's x blocks and clears its jobs' h counts (once per call, before its passes).
 void launch_prepare_mxfp4(const Tensor& x, int max_jobs, const moe::wide::ExpertsWorkspace& layout, cudaStream_t stream) {
     const int columns = static_cast<int>(x.ne[1]);
@@ -443,15 +510,17 @@ void launch_encode_mxfp4(const Tensor& x, std::uint8_t* codes, cudaStream_t stre
     nano_mx::prepare4(x, codes, stream);
 }
 
-// One pass: an up CTA per kMxfp4UpGroups row groups and a down CTA per row group of each job.
+// One pass: an up CTA per kMxfp4UpGroups row groups and a down CTA per row group of each job, or per 64 rows of a record in
+// the tall form (MoeGgmlBank::tall_down).
 void launch_pass_mxfp4(const MoeDispatch& dispatch, const MoeExpertSource& source, int top_k,
                        const std::uint8_t* const* job_records, const std::int32_t* flags, int base, int jobs,
                        const moe::wide::ExpertsWorkspace& layout, bf16* outputs, cudaStream_t stream, PassPhase phase,
                        PassPart part, int columns) {
-    const bool a4 = source.activation == moe::ExpertActivation::kA4;
+    const bool a4 = source.activation == moe::ExpertActivation::kA4, tall = source.ggml.tall_down;
     if (a4 || source.wide_a16 == moe::WideA16::kA8) {
+        if (tall) { throw std::invalid_argument("MXFP4 experts on 4- and 8-bit activations read their records as stored"); }
         const auto bytes = static_cast<std::size_t>(columns) * (nano_mx::kX / (a4 ? 2 : 1));
-        const nano_mx::Arguments p{dispatch, source, job_records, layout.x_limbs, layout.x_limbs + bytes,
+        const nano_mx::Arguments p{dispatch, source, job_records, flags, layout.x_limbs, layout.x_limbs + bytes,
                                     layout.h_rows, outputs, base, top_k, phase};
         if (a4) { nano_mx::launch<true>(p, jobs, columns, stream, part); }
         else { nano_mx::launch<false>(p, jobs, columns, stream, part); }
@@ -462,14 +531,16 @@ void launch_pass_mxfp4(const MoeDispatch& dispatch, const MoeExpertSource& sourc
     // The exact 16x8 tiles amortize their activation encoding
     // at 128 columns (§9.8). Split passes keep BF16 h until down.
     if (columns >= 128 && part == PassPart::Both) {
-        nano_integer::launch(args, layout.h_emax, jobs, columns, stream);
+        nano_integer::launch(args, layout.h_emax, jobs, columns, tall, stream);
         return;
     }
     // At 16 columns and up the counter traffic costs more than
     // overlapping the two grids saves (§9.8). A split down pass
     // already follows its up pass through a stream event.
     args.job_wait = part != PassPart::Down && columns < 16;
-    if (part != PassPart::Down) {
+    if (part != PassPart::Down && columns <= nano_stream::kColumns) {
+        nano_stream::launch(args, jobs, columns, stream);
+    } else if (part != PassPart::Down) {
         const auto up = args.job_wait ? mxfp4_up_kernel<true> : mxfp4_up_kernel<false>;
         CUDA_CHECK(pdl::launch_with(pdl::Dependency::Serialized,
                                     {dim3(Mxfp4Geometry::kUpRowGroups / kMxfp4UpGroups, jobs), dim3(kThreads), 0, stream},
@@ -477,8 +548,9 @@ void launch_pass_mxfp4(const MoeDispatch& dispatch, const MoeExpertSource& sourc
         check_launch("MXFP4 up");
     }
     if (part == PassPart::GateUp) { return; }
+    const auto down = tall ? mxfp4_tall_down_kernel : mxfp4_down_kernel;
     CUDA_CHECK(pdl::launch_with(args.job_wait ? pdl::Dependency::Programmatic : pdl::Dependency::Serialized,
-                                {dim3(Mxfp4Geometry::kDownRowGroups, jobs), dim3(kThreads), 0, stream},
-                                mxfp4_down_kernel, args));
+                                {dim3(tall ? kTallCtas : Mxfp4Geometry::kDownRowGroups, jobs), dim3(kThreads), 0, stream},
+                                down, args));
     check_launch("MXFP4 down");
 }

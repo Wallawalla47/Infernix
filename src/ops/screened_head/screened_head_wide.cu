@@ -17,8 +17,11 @@
 //             5,120 bytes would leave no room for the ring in 99 KB. At four tiles the eight warps' partial sums take
 //             the item's own ring stage once every warp has read it (the ring, the column scales and a buffer of their
 //             own would not fit). Per column it keeps the CTA's best kListLength rows.
-//   topk      one CTA per column of the call: the rows to rescore (select_rows), their exact scores (FP32 sums of the
-//             decoded head row times the column, a warp per row), and the sixteen best by (score, lower row).
+//   rescore   up to eight CTAs per column of the call: each finds the rows to rescore (select_rows) and gives its share of
+//             them their exact scores (FP32 sums of the decoded head row times the column, a warp per row). A row of the
+//             grouped NVFP4 head lies in 416 units of 144 bytes, 66 KB of sectors: one CTA a column asked for its
+//             64 rows a few words after another and took 71 us of a Muse Glimmer proposal (trace of 20 December 2026).
+//   rank      one warp per column: the sixteen best by (score, lower row).
 // The fit (screened_head_fit): one thread per 64-weight group of a decoded head row: the binary16 scale of least
 // squared error over a sweep of the group's max-abs times [0.3, 1] in both signs (and the least-squares scale of the
 // max-abs codes), its codes in {-2, -1, 0, 1}, then the scale stretched to keep the group's norm (the converter's
@@ -295,7 +298,7 @@ __global__ void __launch_bounds__(kThreads, 1) wide_screen_kernel(WideScreenPara
 
 // ---- The head's rows, decoded
 
-enum class HeadRows : std::int32_t { Fp8Bf16, Fp8F32, Q8, Nvfp4, Rg16 };
+enum class HeadRows : std::int32_t { Fp8Bf16, Fp8F32, Q8, Nvfp4, Rg16, Bf16 }; // Bf16: the fit's alone
 
 struct HeadView {
     const std::uint8_t* codes;
@@ -315,33 +318,52 @@ __device__ __forceinline__ float row_scale(const HeadView& h, std::int64_t row) 
                                        : static_cast<const float*>(h.scales)[row];
 }
 
-// Eight consecutive weights of `row` from element k (a multiple of 8): FP8 codes times the row scale, q8 codes
-// times their group scale, or NVFP4 E2M1 codes (low nibble first) times their 16-weight block's E4M3 scale (exact
-// in FP32), then times the matrix coefficient (one rounded product). An RG16 head's block b of row r is in the 144-byte unit
+// Eight consecutive weights of a row as they are stored: their codes, and the bits of the scale they share.
+struct Stored8 {
+    uint2 codes;
+    std::uint32_t scale;
+};
+
+// Those of `row` from element k (a multiple of 8): FP8 codes and the row scale, q8 codes and their group scale, or NVFP4 E2M1
+// codes (low nibble first) and their 16-weight block's E4M3 scale byte. An RG16 head's block b of row r is in the 144-byte unit
 // (r / 16, b): element j's code the low (r % 16 < 8) or high nibble of byte 32 (j / 4) + 4 (r % 8) + j % 4, its scale byte
 // 128 + r % 16.
-__device__ __forceinline__ void decode8(const HeadView& h, std::int64_t row, int k, float (&w)[8]) {
-    if (h.kind == HeadRows::Nvfp4) {
-        const std::uint32_t packed = __ldg(reinterpret_cast<const std::uint32_t*>(h.codes + row * h.pitch + k / 2));
-        const float scale          = detail::decode_nvfp4_e4m3(static_cast<const std::uint8_t*>(
-            h.scales)[detail::nvfp4_scale_byte_offset(static_cast<int>(row), k / 16, h.k)]);
+template <HeadRows Kind>
+__device__ __forceinline__ Stored8 fetch8(const HeadView& h, std::int64_t row, int k) {
+    if constexpr (Kind == HeadRows::Nvfp4) {
+        return {make_uint2(__ldg(reinterpret_cast<const std::uint32_t*>(h.codes + row * h.pitch + k / 2)), 0U),
+                __ldg(static_cast<const std::uint8_t*>(h.scales) + detail::nvfp4_scale_byte_offset(static_cast<int>(row), k / 16, h.k))};
+    } else if constexpr (Kind == HeadRows::Rg16) {
+        const std::uint8_t* unit = h.codes + (row / 16 * (h.k / 16) + k / 16) * 144;
+        const int in_group       = static_cast<int>(row % 16);
+        const auto* words        = reinterpret_cast<const std::uint32_t*>(unit + 32 * (k % 16 / 8 * 2) + 4 * (in_group % 8));
+        return {make_uint2(__ldg(words), __ldg(words + 8)), __ldg(unit + 128 + in_group)};
+    } else if constexpr (Kind == HeadRows::Q8) {
+        return {__ldg(reinterpret_cast<const uint2*>(h.codes + row * h.pitch + k)),
+                __ldg(static_cast<const std::uint16_t*>(h.scales) + row * (h.pitch / 32) + k / 32)};
+    } else {
+        return {__ldg(reinterpret_cast<const uint2*>(h.codes + row * h.pitch + k)),
+                static_cast<std::uint32_t>(__float_as_int(row_scale(h, row)))};
+    }
+}
+
+// Their values: the codes times their scale (exact in FP32 for NVFP4, then times the matrix coefficient, one rounded product).
+template <HeadRows Kind>
+__device__ __forceinline__ void values8(const HeadView& h, std::int64_t row, const Stored8& stored, float (&w)[8]) {
+    if constexpr (Kind == HeadRows::Nvfp4) {
+        const float scale = detail::decode_nvfp4_e4m3(static_cast<std::uint8_t>(stored.scale));
 #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            const float2 pair = detail::decode_nvfp4_e2m1x2(static_cast<std::uint8_t>(packed >> (8 * j)));
+            const float2 pair = detail::decode_nvfp4_e2m1x2(static_cast<std::uint8_t>(stored.codes.x >> (8 * j)));
             w[2 * j]          = __fmul_rn(__fmul_rn(pair.x, scale), h.alpha);
             w[2 * j + 1]      = __fmul_rn(__fmul_rn(pair.y, scale), h.alpha);
         }
-        return;
-    }
-    if (h.kind == HeadRows::Rg16) {
-        const std::uint8_t* unit = h.codes + (row / 16 * (h.k / 16) + k / 16) * 144;
-        const int in_group = static_cast<int>(row % 16), shift = in_group < 8 ? 0 : 4;
-        const float scale = detail::decode_nvfp4_e4m3(__ldg(unit + 128 + in_group));
+    } else if constexpr (Kind == HeadRows::Rg16) {
+        const int shift   = static_cast<int>(row % 16) < 8 ? 0 : 4;
+        const float scale = detail::decode_nvfp4_e4m3(static_cast<std::uint8_t>(stored.scale));
 #pragma unroll
         for (int q = 0; q < 2; ++q) {
-            const std::uint32_t stored =
-                __ldg(reinterpret_cast<const std::uint32_t*>(unit + 32 * (k % 16 / 8 * 2 + q) + 4 * (in_group % 8)));
-            const std::uint32_t word = (stored >> shift) & 0x0F0F0F0Fu;
+            const std::uint32_t word = ((q == 0 ? stored.codes.x : stored.codes.y) >> shift) & 0x0F0F0F0Fu;
 #pragma unroll
             for (int j = 0; j < 2; ++j) {
                 const std::uint32_t codes = word >> (16 * j);
@@ -350,41 +372,68 @@ __device__ __forceinline__ void decode8(const HeadView& h, std::int64_t row, int
                 w[4 * q + 2 * j + 1] = __fmul_rn(__fmul_rn(pair.y, scale), h.alpha);
             }
         }
-        return;
-    }
-    const uint2 packed = __ldg(reinterpret_cast<const uint2*>(h.codes + row * h.pitch + k));
-    if (h.kind == HeadRows::Q8) {
-        const float scale = __half2float(static_cast<const __half*>(h.scales)[row * (h.pitch / 32) + k / 32]);
+    } else if constexpr (Kind == HeadRows::Q8) {
+        const float scale = __half2float(__ushort_as_half(static_cast<unsigned short>(stored.scale)));
 #pragma unroll
-        for (int j = 0; j < 8; ++j) { w[j] = static_cast<float>(signed_byte_of(packed, j)) * scale; }
+        for (int j = 0; j < 8; ++j) { w[j] = static_cast<float>(signed_byte_of(stored.codes, j)) * scale; }
     } else {
-        const float scale = row_scale(h, row);
+        const float scale = __int_as_float(static_cast<int>(stored.scale));
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-            w[j] = fp8_value(static_cast<std::uint8_t>((j < 4 ? packed.x : packed.y) >> (8 * (j & 3)))) * scale;
+            w[j] = fp8_value(static_cast<std::uint8_t>((j < 4 ? stored.codes.x : stored.codes.y) >> (8 * (j & 3)))) * scale;
         }
     }
 }
 
+__device__ __forceinline__ void decode8(const HeadView& h, std::int64_t row, int k, float (&w)[8]) {
+    switch (h.kind) {
+    case HeadRows::Nvfp4: values8<HeadRows::Nvfp4>(h, row, fetch8<HeadRows::Nvfp4>(h, row, k), w); break;
+    case HeadRows::Rg16: values8<HeadRows::Rg16>(h, row, fetch8<HeadRows::Rg16>(h, row, k), w); break;
+    case HeadRows::Q8: values8<HeadRows::Q8>(h, row, fetch8<HeadRows::Q8>(h, row, k), w); break;
+    case HeadRows::Fp8Bf16: values8<HeadRows::Fp8Bf16>(h, row, fetch8<HeadRows::Fp8Bf16>(h, row, k), w); break;
+    case HeadRows::Fp8F32: values8<HeadRows::Fp8F32>(h, row, fetch8<HeadRows::Fp8F32>(h, row, k), w); break;
+    }
+}
+
 // The exact score of `row` for the column in `x` (shared memory): lane l sums chunks l, l + 32, ... of eight weights
-// in order with fmaf, then the xor butterfly.
-template <int K>
-__device__ __forceinline__ float exact_row(const HeadView& h, std::int64_t row, const bf16* x, int lane) {
+// in order with fmaf, then the xor butterfly. Half of the lane's words are asked for before the first is used: they come
+// from all over the head, a round trip to memory each.
+template <int K, HeadRows Kind>
+__device__ __forceinline__ float exact_row_as(const HeadView& h, std::int64_t row, const bf16* x, int lane) {
+    constexpr int kChunks = K / 8 / 32, kBatch = kChunks / 2;
+    static_assert(kChunks % 2 == 0);
     float sum = 0.0f;
-#pragma unroll 4
-    for (int i = 0; i < K / 8 / 32; ++i) {
-        const int chunk = lane + 32 * i;
-        float w[8];
-        decode8(h, row, chunk * 8, w);
-        const uint4 xp = *reinterpret_cast<const uint4*>(x + chunk * 8);
-        const bf16* xv = reinterpret_cast<const bf16*>(&xp);
+#pragma unroll 1
+    for (int half = 0; half < 2; ++half) {
+        Stored8 stored[kBatch];
 #pragma unroll
-        for (int j = 0; j < 8; ++j) { sum = fmaf(w[j], __bfloat162float(xv[j]), sum); }
+        for (int i = 0; i < kBatch; ++i) { stored[i] = fetch8<Kind>(h, row, (lane + 32 * (half * kBatch + i)) * 8); }
+#pragma unroll
+        for (int i = 0; i < kBatch; ++i) {
+            float w[8];
+            values8<Kind>(h, row, stored[i], w);
+            const uint4 xp = *reinterpret_cast<const uint4*>(x + (lane + 32 * (half * kBatch + i)) * 8);
+            const bf16* xv = reinterpret_cast<const bf16*>(&xp);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { sum = fmaf(w[j], __bfloat162float(xv[j]), sum); }
+        }
     }
     return warp_butterfly(sum);
 }
+template <int K>
+__device__ __forceinline__ float exact_row(const HeadView& h, std::int64_t row, const bf16* x, int lane) {
+    switch (h.kind) {
+    case HeadRows::Nvfp4: return exact_row_as<K, HeadRows::Nvfp4>(h, row, x, lane);
+    case HeadRows::Rg16: return exact_row_as<K, HeadRows::Rg16>(h, row, x, lane);
+    case HeadRows::Q8: return exact_row_as<K, HeadRows::Q8>(h, row, x, lane);
+    case HeadRows::Fp8Bf16: return exact_row_as<K, HeadRows::Fp8Bf16>(h, row, x, lane);
+    default: return exact_row_as<K, HeadRows::Fp8F32>(h, row, x, lane);
+    }
+}
 
-// ---- Selection, rescore and the sixteen (one CTA per column)
+// ---- Selection and rescore (up to kRescoreParts CTAs per column), then the sixteen (a warp per column)
+
+constexpr int kRescoreParts = 8;
 
 struct TopkParams {
     const bf16* x;
@@ -393,23 +442,21 @@ struct TopkParams {
     std::int32_t grid;
     float margin;
     std::int32_t cap;
-    std::int32_t* ids;   // [16, T]
-    float* scores;       // [16, T]
+    float2* rescored; // [cap, T]: (exact score, row bits), row INT_MAX past the column's rows
 };
 
 template <int K>
 struct TopkShared {
     SelectShared select;
     __align__(16) bf16 x[K];
-    float exact[kMaxRescored];
-    int taken[kMaxRescored];
 };
 
+// Block (column, part): every block of a column finds the same rows, each rescores its own.
 template <int K>
-__global__ void __launch_bounds__(kSelectThreads) wide_topk_kernel(TopkParams p) {
+__global__ void __launch_bounds__(kSelectThreads) wide_rescore_kernel(TopkParams p) {
     __shared__ TopkShared<K> s;
     const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
-    const int column = static_cast<int>(blockIdx.x);
+    const int column = static_cast<int>(blockIdx.x), part = static_cast<int>(blockIdx.y), parts = static_cast<int>(gridDim.y);
     pdl::enter();
     for (int i = tid; i < K / 8; i += kSelectThreads) {
         reinterpret_cast<uint4*>(s.x)[i] =
@@ -418,47 +465,60 @@ __global__ void __launch_bounds__(kSelectThreads) wide_topk_kernel(TopkParams p)
     const int n = select_rows(p.lists + static_cast<std::size_t>(column) * p.grid * kListLength, p.grid, p.margin,
                               kScreenedTopkCandidates, p.cap, s.select);
     __syncthreads();
-    for (int e = warp; e < n; e += kSelectWarps) {
-        const float v = exact_row<K>(p.head, s.select.rows[e], s.x, lane);
-        if (lane == 0) {
-            s.exact[e] = v;
-            s.taken[e] = 0;
-        }
+    float2* const rescored = p.rescored + static_cast<std::size_t>(column) * p.cap;
+    for (int e = part + parts * warp; e < p.cap; e += parts * kSelectWarps) { // entry e is one warp's
+        const int row  = e < n ? s.select.rows[e] : INT_MAX;
+        const float v  = e < n ? exact_row<K>(p.head, row, s.x, lane) : negative_infinity();
+        if (lane == 0) { rescored[e] = make_float2(v, __int_as_float(row)); }
     }
-    __syncthreads();
-    if (warp == 0) {
-        // The sixteen among the rescored rows: the larger score, on ties the lower row; a column with fewer than
-        // sixteen rescored rows (a small valid_rows: each CTA keeps at most 8 rows a column) repeats its last with a
-        // score of minus infinity (screened_head.h, Supported domain).
-        int last = s.select.rows[0];
-        for (int j = 0; j < kScreenedTopkCandidates; ++j) {
-            float v = negative_infinity();
-            int row = INT_MAX, at = -1;
-            for (int e = lane; e < n; e += 32) {
-                if (!s.taken[e] && ranks_above(s.exact[e], s.select.rows[e], v, row)) {
-                    v   = s.exact[e];
-                    row = s.select.rows[e];
-                    at  = e;
-                }
-            }
+}
+
+// The sixteen among a column's rescored rows: the larger score, on ties the lower row; a column with fewer than
+// sixteen rescored rows (a small valid_rows: each CTA of the screen keeps at most 8 rows a column) repeats its last with a
+// score of minus infinity (screened_head.h, Supported domain).
+__global__ void __launch_bounds__(32) wide_rank_kernel(const float2* rescored, int cap, std::int32_t* ids, float* scores) {
+    pdl::enter();
+    const int lane = static_cast<int>(threadIdx.x), column = static_cast<int>(blockIdx.x);
+    constexpr int kOwn = kMaxRescored / 32;
+    float v[kOwn];
+    int row[kOwn]; // INT_MAX: none, or taken already
 #pragma unroll
-            for (int offset = 16; offset > 0; offset >>= 1) {
-                const float ov = __shfl_xor_sync(0xffffffffu, v, offset);
-                const int orow = __shfl_xor_sync(0xffffffffu, row, offset);
-                const int oat  = __shfl_xor_sync(0xffffffffu, at, offset);
-                if (ranks_above(ov, orow, v, row)) {
-                    v   = ov;
-                    row = orow;
-                    at  = oat;
-                }
+    for (int i = 0; i < kOwn; ++i) {
+        const int e = lane + 32 * i;
+        const float2 entry = e < cap ? __ldcg(rescored + static_cast<std::size_t>(column) * cap + e)
+                                     : make_float2(negative_infinity(), __int_as_float(INT_MAX));
+        v[i]   = entry.x;
+        row[i] = __float_as_int(entry.y);
+    }
+    int last = 0;
+#pragma unroll 1
+    for (int j = 0; j < kScreenedTopkCandidates; ++j) {
+        float best = negative_infinity();
+        int best_row = INT_MAX;
+#pragma unroll
+        for (int i = 0; i < kOwn; ++i) {
+            if (row[i] != INT_MAX && ranks_above(v[i], row[i], best, best_row)) {
+                best     = v[i];
+                best_row = row[i];
             }
-            if (at >= 0) { last = row; }
-            if (lane == 0) {
-                p.ids[static_cast<std::size_t>(column) * kScreenedTopkCandidates + j]    = at >= 0 ? row : last;
-                p.scores[static_cast<std::size_t>(column) * kScreenedTopkCandidates + j] = v;
-                if (at >= 0) { s.taken[at] = 1; }
+        }
+#pragma unroll
+        for (int offset = 16; offset > 0; offset >>= 1) {
+            const float ov = __shfl_xor_sync(0xffffffffu, best, offset);
+            const int orow = __shfl_xor_sync(0xffffffffu, best_row, offset);
+            if (ranks_above(ov, orow, best, best_row)) {
+                best     = ov;
+                best_row = orow;
             }
-            __syncwarp();
+        }
+#pragma unroll
+        for (int i = 0; i < kOwn; ++i) { // a column's rows are distinct
+            if (row[i] == best_row) { row[i] = INT_MAX; }
+        }
+        if (best_row != INT_MAX) { last = best_row; }
+        if (lane == 0) {
+            ids[static_cast<std::size_t>(column) * kScreenedTopkCandidates + j]    = last;
+            scores[static_cast<std::size_t>(column) * kScreenedTopkCandidates + j] = best;
         }
     }
 }
@@ -506,7 +566,14 @@ __global__ void __launch_bounds__(128) wide_fit_kernel(FitParams p) {
 #pragma unroll
     for (int c = 0; c < 8; ++c) {
         float v[8];
-        decode8(p.head, row, group * 64 + c * 8, v);
+        if (p.head.kind == HeadRows::Bf16) {
+            const uint4 stored = __ldg(reinterpret_cast<const uint4*>(p.head.codes + row * p.head.pitch) + group * 8 + c);
+            const bf16* values = reinterpret_cast<const bf16*>(&stored);
+#pragma unroll
+            for (int j = 0; j < 8; ++j) { v[j] = __bfloat162float(values[j]); }
+        } else {
+            decode8(p.head, row, group * 64 + c * 8, v);
+        }
 #pragma unroll
         for (int j = 0; j < 8; ++j) { w[c * 8 + j] = v[j]; }
     }
@@ -669,9 +736,16 @@ void launch_passes(const WideScreenParams& call, int grid, cudaStream_t stream) 
     }
 }
 
+// The screen's lists and the rescored rows of a call.
+struct TopkScratch {
+    Tensor lists, rescored;
+};
 template <class Allocator>
-Tensor allocate_lists(Allocator& allocator, std::int32_t columns) {
-    return allocator.alloc(DType::FP32, {2 * kListLength, kMaxGrid, columns}, 256);
+TopkScratch allocate_topk(Allocator& allocator, std::int32_t columns, std::int32_t cap) {
+    TopkScratch s;
+    s.lists    = allocator.alloc(DType::FP32, {2 * kListLength, kMaxGrid, columns}, 256);
+    s.rescored = allocator.alloc(DType::FP32, {2, cap, columns}, 256);
+    return s;
 }
 
 void validate_topk_policy(const ScreenedHeadPolicy& policy) {
@@ -685,7 +759,7 @@ void validate_topk_policy(const ScreenedHeadPolicy& policy) {
 std::size_t screened_head_screen_bytes(std::int32_t rows, std::int32_t width) {
     if (rows <= 0 || rows % kItemRows != 0 || !screened_head_fit_width(width)) {
         throw std::invalid_argument("screened_head_screen_bytes: rows a positive multiple of 16 and a screened width "
-                                    "(6,656, 5,120, 3,072, 2,560 or 2,048)");
+                                    "(6,656, 5,120, 3,072, 2,560, 2,304 or 2,048)");
     }
     return align256(static_cast<std::size_t>(rows) * (width / 4)) +
            align256(static_cast<std::size_t>(rows) * (width / 64) * 2);
@@ -695,7 +769,7 @@ Weight screened_head_screen(void* storage, std::int32_t rows, std::int32_t width
     if (storage == nullptr || !aligned16(storage) || rows <= 0 || rows % kItemRows != 0 ||
         !screened_head_fit_width(width)) {
         throw std::invalid_argument("screened_head_screen: aligned storage, rows a positive multiple of 16 and a "
-                                    "screened width (6,656, 5,120, 3,072, 2,560 or 2,048)");
+                                    "screened width (6,656, 5,120, 3,072, 2,560, 2,304 or 2,048)");
     }
     const std::size_t code_bytes = align256(static_cast<std::size_t>(rows) * (width / 4));
     Weight w;
@@ -719,8 +793,12 @@ Weight screened_head_screen(void* storage, std::int32_t rows, std::int32_t width
 }
 
 void screened_head_fit(const Weight& head, const Weight& screen, cudaStream_t stream) {
-    require(screened_head_fit_width(head.k), "the head's width must be 6,656, 5,120, 3,072, 2,560 or 2,048");
-    const HeadView view = head_view(head, head.k);
+    require(screened_head_fit_width(head.k), "the head's width must be 6,656, 5,120, 3,072, 2,560, 2,304 or 2,048");
+    const bool rows = head.qtype == QType::BF16;
+    require(!rows || (head.layout == QuantLayout::Contiguous && head.qdata != nullptr && aligned16(head.qdata)),
+            "a BF16 head must be contiguous, aligned rows");
+    const HeadView view = rows ? HeadView{static_cast<const std::uint8_t*>(head.qdata), nullptr, HeadRows::Bf16, 2 * head.k, 1.0f, head.k}
+                               : head_view(head, head.k);
     validate_screen(screen, head.n, head.k);
     const FitParams p{.head   = view,
                       .rows   = head.n,
@@ -736,7 +814,7 @@ std::size_t screened_head_topk_workspace_bytes(std::int32_t max_columns, const S
     validate_topk_policy(policy);
     if (max_columns < 1) { throw std::invalid_argument("screened_head_topk workspace: columns must be positive"); }
     WorkspaceLayoutBuilder layout;
-    (void)allocate_lists(layout, max_columns);
+    (void)allocate_topk(layout, max_columns, policy.rescored);
     return layout.peak_bytes();
 }
 
@@ -761,7 +839,7 @@ void screened_head_topk(const Tensor& x, const Weight& head, const Weight& scree
             "candidate_ids and candidate_scores must be contiguous I32 / FP32 [16, T]");
     require(kScreenedTopkCandidates <= policy.rescored, "the policy must rescore at least sixteen rows");
     auto scope        = workspace.scope();
-    const Tensor lists = allocate_lists(workspace, T);
+    const auto [lists, rescored] = allocate_topk(workspace, T, policy.rescored);
     const int grid     = wide_screen_grid(R / kItemRows);
     const WideScreenParams params{.x          = static_cast<const bf16*>(x.data),
                                   .codes      = static_cast<const std::uint8_t*>(screen.qdata),
@@ -776,16 +854,19 @@ void screened_head_topk(const Tensor& x, const Weight& head, const Weight& scree
     } else {
         launch_passes<kScreenedTopkWideHidden>(params, grid, stream);
     }
-    const TopkParams top{.x      = static_cast<const bf16*>(x.data),
-                         .head   = view,
-                         .lists  = static_cast<const float2*>(lists.data),
-                         .grid   = grid,
-                         .margin = policy.margin,
-                         .cap    = policy.rescored,
-                         .ids    = static_cast<std::int32_t*>(candidate_ids.data),
-                         .scores = static_cast<float*>(candidate_scores.data)};
-    const auto rescore = narrow ? wide_topk_kernel<kScreenedTopkHidden> : wide_topk_kernel<kScreenedTopkWideHidden>;
-    CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kSelectThreads), 0, stream}, rescore, top));
+    const TopkParams top{.x        = static_cast<const bf16*>(x.data),
+                         .head     = view,
+                         .lists    = static_cast<const float2*>(lists.data),
+                         .grid     = grid,
+                         .margin   = policy.margin,
+                         .cap      = policy.rescored,
+                         .rescored = static_cast<float2*>(rescored.data)};
+    // One wave of the device's SMs where the columns leave room for it; the scores do not depend on the parts.
+    const int parts    = std::clamp(grid / T, 1, kRescoreParts);
+    const auto rescore = narrow ? wide_rescore_kernel<kScreenedTopkHidden> : wide_rescore_kernel<kScreenedTopkWideHidden>;
+    CUDA_CHECK(pdl::launch_consumer({dim3(T, parts), dim3(kSelectThreads), 0, stream}, rescore, top));
+    CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(32), 0, stream}, wide_rank_kernel, top.rescored, top.cap,
+                                    static_cast<std::int32_t*>(candidate_ids.data), static_cast<float*>(candidate_scores.data)));
 }
 
 } // namespace infernix::ops

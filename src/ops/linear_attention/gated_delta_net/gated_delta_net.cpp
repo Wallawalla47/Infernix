@@ -244,14 +244,15 @@ void gated_delta_net_batch_update(const Tensor& q, const Tensor& k, const Tensor
 void gated_delta_net_batch_update_gating(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& a,
                                          const Tensor& b, const Tensor& A_log, const Tensor& dt_bias, float scale,
                                          bool normalize_qk, Tensor& ssm_states, const Tensor& source_state_slots,
-                                         const Tensor& destination_state_slots, Tensor& out, cudaStream_t stream) {
+                                         const Tensor& destination_state_slots, Tensor& out, cudaStream_t stream,
+                                         const GdnHeadNorm* norm) {
     const Geometry geometry =
         validate_batch_update_core(q, k, v, scale, ssm_states, source_state_slots, destination_state_slots, out);
     validate_batch_update_gating(geometry, q.ne[3], a, b, A_log, dt_bias);
     const detail::gated_delta_net::BatchUpdateGating gating{a, b, A_log, dt_bias};
     detail::gated_delta_net::launch_recurrent_batch_update(q, k, v, Tensor{}, Tensor{}, scale, normalize_qk,
                                                            ssm_states, source_state_slots, destination_state_slots,
-                                                           out, stream, &gating);
+                                                           out, stream, &gating, norm);
 }
 
 void gated_delta_net(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g,

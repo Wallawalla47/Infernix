@@ -59,6 +59,7 @@ struct Arguments {
     MoeDispatch dispatch;
     MoeExpertSource source;
     const std::uint8_t* const* job_records;
+    const std::int32_t* flags; // the jobs the CPU takes (null: none): they have no record
     const std::uint8_t* x;
     const std::uint8_t* x_scales;
     std::uint8_t* h;
@@ -140,7 +141,7 @@ __global__ void __launch_bounds__(32 * kWarpsPerBlock) product(Arguments p) {
     constexpr int groups = (Up ? kX : kH) / 32;
     constexpr int divisor = A4 ? 2 : 1;
     const int job = p.base + blockIdx.y;
-    if (job >= *p.dispatch.job_count) { return; }
+    if (job >= *p.dispatch.job_count || (p.flags != nullptr && p.flags[job] != 0)) { return; }
     const int expert = p.dispatch.jobs[job];
     const auto* record = pass_record(p.phase, p.source, expert, p.job_records, job);
     if (!record) { return; }

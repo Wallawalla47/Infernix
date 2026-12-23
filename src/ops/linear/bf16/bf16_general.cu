@@ -21,6 +21,9 @@ constexpr std::int32_t kSkinnySmallNPreload = 16; // chunks per lane: K <= 4096
 // K <= 4608 (Inkling 2's message-gate downs [64, 4608]): the default instance would give them 4 CTAs. A separate
 // instance, so the shapes above keep theirs.
 constexpr std::int32_t kSkinnySmallNPreloadWide = 18;
+// Mistral 5's read-outs [3072, 768] and [3072, 1536] in BF16: each follows a kernel of a few blocks on its block's critical
+// path (shapes/mistral5.cu holds the Q8 pair), so its weights leave before that kernel ends.
+constexpr std::int32_t kReadOutRows = 3072, kReadOutPreload = 6;
 
 template <int Tokens>
 void bf16_skinny_gemv(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
@@ -28,6 +31,8 @@ void bf16_skinny_gemv(const Tensor& x, const Weight& weight, Tensor& out, cudaSt
         launch_bf16_skinny_gemv<Tokens, 2, 1, kSkinnySmallNPreload>(x, weight, out, stream);
     } else if (weight.n <= kSkinnySmallNRows && weight.k <= 8 * 32 * kSkinnySmallNPreloadWide) {
         launch_bf16_skinny_gemv<Tokens, 2, 1, kSkinnySmallNPreloadWide>(x, weight, out, stream);
+    } else if (weight.n == kReadOutRows && weight.k <= 8 * 32 * kReadOutPreload && out.dtype == DType::BF16) {
+        launch_bf16_skinny_gemv<Tokens, 8, 2, kReadOutPreload, true>(x, weight, out, stream);
     } else {
         launch_bf16_skinny_gemv<Tokens, 8, 2, 0>(x, weight, out, stream);
     }

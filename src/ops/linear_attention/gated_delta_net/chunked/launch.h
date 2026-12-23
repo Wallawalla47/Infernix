@@ -117,5 +117,8 @@ void launch_recurrence(const Arguments& args, const QkChunk* qk, const ControlCh
 void launch_chunked(const Arguments& args, QkChunk* qk, ControlChunk* control, int* ready, bool normalize_qk,
                     DeviceExecutionView execution, GdnChunkArithmetic arithmetic);
 int value_tile(int value_heads, int multiprocessor_count);
+// Mistral 5's Gated DeltaProduct (product.cu): `args` with one key head a value head, `tokens` tokens of three steps, k and v
+// [steps, heads, tokens] rows, a head's state [64 value rows][128 keys] FP32. No workspace.
+void launch_product(const Arguments& args, cudaStream_t stream);
 
 } // namespace infernix::ops::detail::gated_delta_net::chunked

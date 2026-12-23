@@ -284,6 +284,9 @@ struct ResidualTerms {
 // not timed.
 inline constexpr int kGgmlStageDecodeMinColumns = 512;
 
+// The words of a call's job lines (pass_common.cuh): a head, and a line a job in two orders.
+INFERNIX_WIDE_HD constexpr std::size_t job_line_words(std::size_t max_jobs) { return 4 * (1 + 2 * max_jobs); }
+
 // The layout of moe_experts' workspace, the single place that defines it. The bookkeeping comes
 // first, so its offsets depend only on max_jobs and entries; the activation planes follow.
 struct ExpertsWorkspace {
@@ -309,6 +312,7 @@ struct ExpertsWorkspace {
                                   // or a W4A4 call's tensor-core narrow gate/up CTAs per job (calls of at most
                                   // kMaxColumns columns);
                                   // cleared by the call's x encoder
+    std::uint32_t* job_lines;     // [job_line_words(max_jobs)]: an MXFP4 bank's job lines (pass_common.cuh)
     // W4A16, A4 residual (h_rows holds the BF16 h; x_emax and h_emax serve a ring call's narrow experts)
     std::uint8_t* x_terms_plane;  // [entries][x_terms_row_bytes(shape, x terms)]; the 8-bit route's A8 codes (a8_x_rows);
                                   // a block-FP8 bank's MXFP8 wide call: [columns][fp8_a8_x_row_bytes(hidden)] MXFP8 x

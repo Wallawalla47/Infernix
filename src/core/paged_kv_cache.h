@@ -287,9 +287,8 @@ public:
     // check that compares pages (the Qwen4 tree test's copy-back check). `into` is pageable, so the call returns once
     // the bytes are in it.
     void read_page(DeviceKVPageHandle page, std::vector<std::byte>& into, cudaStream_t stream) const;
-    // copy_page for each (source, destination) pair, in stream order. Page-major planes copy in one driver
-    // batch of every plane's pages; head-major planes page by page. The destinations are distinct and none
-    // is another pair's source.
+    // copy_page for each (source, destination) pair, in stream order: one launch over every plane's pages
+    // (copy_device_ranges). The destinations are distinct and none is another pair's source.
     TransferWork copy_pages(std::span<const std::pair<DeviceKVPageHandle, DeviceKVPageHandle>> pairs,
                             cudaStream_t stream) const;
 

@@ -55,7 +55,7 @@ void launch_recurrent_batch_update_fixed(const Tensor& q, const Tensor& k, const
                                          const Tensor& g, const Tensor& beta, float scale,
                                          Tensor& ssm_states, const Tensor& source_state_slots,
                                          const Tensor& destination_state_slots, Tensor& out,
-                                         cudaStream_t stream, const BatchUpdateGating* gating) {
+                                         cudaStream_t stream, const BatchUpdateGating* gating, const GdnHeadNorm* norm) {
     const auto heads = head_map::of(q.ne[1], v.ne[1]);
     const dim3 grid(static_cast<unsigned>(v.ne[1]), static_cast<unsigned>(q.ne[3]),
                     static_cast<unsigned>(kStateDim / kBlockDv));
@@ -89,6 +89,7 @@ void launch_recurrent_batch_update_fixed(const Tensor& q, const Tensor& k, const
         access.a_log     = static_cast<const float*>(gating->a_log.data);
         access.dt_bias   = static_cast<const float*>(gating->dt_bias.data);
     }
+    access.head_norm = HeadNormAccess::of(norm, out);
     CUDA_CHECK(pdl::launch_consumer({grid, block, 0, stream}, recurrent_batch_update_kernel<NormalizeInputs, State>,
                                     access));
 }
@@ -214,16 +215,16 @@ void launch_recurrent_batch_update(const Tensor& q, const Tensor& k, const Tenso
                                    bool normalize_qk, Tensor& ssm_states,
                                    const Tensor& source_state_slots,
                                    const Tensor& destination_state_slots, Tensor& out,
-                                   cudaStream_t stream, const BatchUpdateGating* gating) {
+                                   cudaStream_t stream, const BatchUpdateGating* gating, const GdnHeadNorm* norm) {
     with_state_type(ssm_states, [&]<class State>() {
         if (normalize_qk) {
             launch_recurrent_batch_update_fixed<true, State>(q, k, v, g, beta, scale, ssm_states,
                                                              source_state_slots, destination_state_slots,
-                                                             out, stream, gating);
+                                                             out, stream, gating, norm);
         } else {
             launch_recurrent_batch_update_fixed<false, State>(q, k, v, g, beta, scale, ssm_states,
                                                               source_state_slots, destination_state_slots,
-                                                              out, stream, gating);
+                                                              out, stream, gating, norm);
         }
     });
 }
@@ -248,7 +249,7 @@ void launch_recurrent_record(const Tensor& q, const Tensor& k, const Tensor& v, 
 
 void launch_recurrent_record_conv(const RecordConvInputs& inputs, std::int32_t qk_heads, float scale,
                                   const Tensor& ssm_states, const Tensor& initial_state_slots, Tensor& key_record,
-                                  Tensor& value_record, Tensor& gate_record, Tensor& out, cudaStream_t stream) {
+                                  Tensor& value_record, Tensor& gate_record, Tensor& out, cudaStream_t stream, const GdnHeadNorm* norm) {
     const std::int32_t value_heads = out.ne[1], width = out.ne[2], rows = out.ne[3];
     const auto heads               = head_map::of(qk_heads, value_heads);
     const dim3 grid(static_cast<unsigned>(value_heads), static_cast<unsigned>(rows),
@@ -289,6 +290,7 @@ void launch_recurrent_record_conv(const RecordConvInputs& inputs, std::int32_t q
             static_cast<const float*>(inputs.a_log.data),
             static_cast<const float*>(inputs.dt_bias.data),
             inputs.qkv.ne[0],
+            HeadNormAccess::of(norm, out),
         };
         if (inputs.a_direct) {
             CUDA_CHECK(pdl::launch_consumer({grid, block, 0, stream}, recurrent_record_conv_kernel<true, State>,

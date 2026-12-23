@@ -442,7 +442,11 @@ __device__ __forceinline__ RowUnits row_units(bool full, int pos, int first) {
     const int lo = full ? first / kKeyUnit : max(first, max(pos - (kWindow - 1), 0)) / kKeyUnit;
     return {lo, pos / kKeyUnit};
 }
-__device__ __forceinline__ int full_split_units(int n) { return (n + kFullSplits - 1) / kFullSplits; }
+// The units of one of a full row's splits, a grid's x blocks.
+__device__ __forceinline__ int full_split_units(int n) {
+    const int splits = static_cast<int>(gridDim.x);
+    return (n + splits - 1) / splits;
+}
 
 // Form: the lean instance of an int8 G64 or a bf16p pool or window ring (new_kv's: both planes of that form, its piece
 // decoder and its encoder). The int8 instance is staged: a unit's codes are copied into the code stage (cp.async) while
@@ -706,25 +710,49 @@ __global__ void __launch_bounds__(kThreads, 1) attention_kernel(const AttentionA
         }
         __syncthreads();
 
-        // The unit's softmax and the split's merge scalars: a warp per row.
-        for (int row = warp; row < rows; row += kWarps) {
-            RowState& r = s.rows[row];
-            if (b < r.start || b > r.end) {
-                if (wl == 0) { r.act = 0; }
-                continue;
-            }
-            float t0 = s.p[row * kKeyUnit + wl], t1 = s.p[row * kKeyUnit + wl + 32];
-            float mu = t0 > t1 ? t0 : t1;
-            // fmaxf ignores a NaN in either operand, so every lane ends on the same maximum and the branch below is
-            // warp-uniform (a NaN score cannot leave lanes behind at the full-mask shuffles that follow); on finite
-            // scores it is the select's maximum (a zero's sign aside, which no later value sees).
+        // The unit's softmax and the split's merge scalars: a warp per row. A warp's later rows (a group of more than five
+        // columns has rows past 16) go beside its first, every reduction step of all of them before the next step, so they
+        // cost their instructions and not another chain of them (each row's own operations keep their order, and its bits).
+        const int own = warp < rows ? (rows - warp + kWarps - 1) / kWarps : 0; // this warp's rows, at most kRowTiles
+        float s0[kRowTiles], s1[kRowTiles], top[kRowTiles];
+        bool on[kRowTiles]; // warp-uniform: the row reads this unit, then: and sees a key in it
 #pragma unroll
-            for (int offset = 16; offset >= 1; offset >>= 1) { mu = fmaxf(mu, __shfl_xor_sync(kAll, mu, offset)); }
-            if (mu == neg_inf()) {
+        for (int m = 0; m < kRowTiles; ++m) {
+            on[m] = false;
+            s0[m] = s1[m] = top[m] = neg_inf();
+            if (m >= own) { continue; }
+            const int row     = warp + m * kWarps;
+            const RowState& r = s.rows[row];
+            on[m]             = b >= r.start && b <= r.end;
+            if (!on[m]) { continue; }
+            s0[m]  = s.p[row * kKeyUnit + wl];
+            s1[m]  = s.p[row * kKeyUnit + wl + 32];
+            top[m] = s0[m] > s1[m] ? s0[m] : s1[m];
+        }
+        // fmaxf ignores a NaN in either operand, so every lane ends on the same maximum and the test below is
+        // warp-uniform (a NaN score cannot leave lanes behind at the full-mask shuffles that follow); on finite
+        // scores it is the select's maximum (a zero's sign aside, which no later value sees).
+#pragma unroll
+        for (int offset = 16; offset >= 1; offset >>= 1) {
+#pragma unroll
+            for (int m = 0; m < kRowTiles; ++m) {
+                if (m < own) { top[m] = fmaxf(top[m], __shfl_xor_sync(kAll, top[m], offset)); }
+            }
+        }
+        float sum[kRowTiles];
+#pragma unroll
+        for (int m = 0; m < kRowTiles; ++m) {
+            sum[m] = 0.0F;
+            on[m]  = on[m] && top[m] != neg_inf();
+            if (m >= own) { continue; }
+            const int row = warp + m * kWarps;
+            RowState& r   = s.rows[row];
+            if (!on[m]) {
                 if (wl == 0) { r.act = 0; }
                 continue;
             }
-            const float p0 = ex2(canon::add_rn(t0, -mu)), p1 = ex2(canon::add_rn(t1, -mu));
+            const float mu = top[m];
+            const float p0 = ex2(canon::add_rn(s0[m], -mu)), p1 = ex2(canon::add_rn(s1[m], -mu));
             {
                 // p = hi + lo: hi = fp16(p), lo = fp16(p - hi) (the difference exact in FP32), p to about 2^-22 of itself
                 // (2^-25 absolute where lo is subnormal) against hi's 2^-12.
@@ -735,19 +763,29 @@ __global__ void __launch_bounds__(kThreads, 1) attention_kernel(const AttentionA
                 ph[kKeyUnit + wl]      = __half_as_ushort(__float2half_rn(canon::add_rn(p0, -__half2float(h0))));
                 ph[kKeyUnit + wl + 32] = __half_as_ushort(__float2half_rn(canon::add_rn(p1, -__half2float(h1))));
             }
-            float lu = canon::add_rn(p0, p1);
+            sum[m] = canon::add_rn(p0, p1);
+        }
 #pragma unroll
-            for (int offset = 16; offset >= 1; offset >>= 1) { lu = canon::add_rn(lu, __shfl_xor_sync(kAll, lu, offset)); }
-            if (wl == 0) {
+        for (int offset = 16; offset >= 1; offset >>= 1) {
+#pragma unroll
+            for (int m = 0; m < kRowTiles; ++m) {
+                if (m < own) { sum[m] = canon::add_rn(sum[m], __shfl_xor_sync(kAll, sum[m], offset)); }
+            }
+        }
+#pragma unroll
+        for (int m = 0; m < kRowTiles; ++m) {
+            if (wl == 0 && m < own && on[m]) {
+                RowState& r    = s.rows[warp + m * kWarps];
+                const float mu = top[m], lu = sum[m];
                 if (r.m == neg_inf()) {
                     r.m = mu, r.l = lu, r.act = 1;
                 } else {
-                    const float m = mu > r.m ? mu : r.m;
-                    r.c           = ex2(canon::add_rn(r.m, -m));
-                    r.cu          = ex2(canon::add_rn(mu, -m));
-                    r.l           = canon::fma_rn(lu, r.cu, canon::mul_rn(r.l, r.c));
-                    r.m           = m;
-                    r.act         = 2;
+                    const float most = mu > r.m ? mu : r.m;
+                    r.c              = ex2(canon::add_rn(r.m, -most));
+                    r.cu             = ex2(canon::add_rn(mu, -most));
+                    r.l              = canon::fma_rn(lu, r.cu, canon::mul_rn(r.l, r.c));
+                    r.m              = most;
+                    r.act            = 2;
                 }
             }
         }
@@ -1075,7 +1113,7 @@ void attention(const AttentionArgs& a, cudaStream_t stream) {
         return true;
     }();
     (void)attribute;
-    const unsigned splits = l.full ? kFullSplits : kSlidingSplits;
+    const unsigned splits = static_cast<unsigned>(l.full ? kFullRuns : kSlidingSplits);
     const bool quantized  = detail::quantized_pool(a);
     const bool rotated    = detail::rotated_pool(a);
     const bool int8       = a.kv.codec == KvCodec::Int8G64;

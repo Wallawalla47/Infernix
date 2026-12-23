@@ -6,6 +6,7 @@
 // width without changing bits.
 
 #include "core/device.h"
+#include "core/pdl.cuh"
 #include "core/tensor.h"
 #include "core/weight.h"
 #include "ops/linear/bf16/bf16_launch.h"
@@ -52,13 +53,16 @@ __device__ __forceinline__ void skinny_accumulate(const __nv_bfloat16* __restric
 // instance (2 warps, 1 row per warp, Preload = chunks per lane) serves weights of at most
 // kSkinnySmallNRows rows, such as the Qwen4 GDN control [96, 2560]: its grid spreads over N / 2
 // CTAs instead of N / 16, and each lane issues all of its chunk loads before the first FMA.
-template <int Tokens, int Warps, int RowsPerWarp, int Preload, class Out>
+//
+// WeightsFirst (with Preload): a programmatic dependent that issues those loads before it waits for x.
+template <int Tokens, int Warps, int RowsPerWarp, int Preload, class Out, bool WeightsFirst = false>
 // One block an SM for the 8-warp instances only (whole-program ptxas otherwise gave them 39 against 48 registers at
 // one token, 74-80 against 94-116 wider: offloaded_sparse_moe/cuda/ggml_expert.cuh). The 2-warp instances keep the
 // plain bound (a 0 emits no .minnctapersm): with the hint <1,2,1,16> ran 3.1 % slower on Qwen4-35B-A3B Dense8.
 __global__ void __launch_bounds__(Warps * 32, Warps == 8 ? 1 : 0)
     bf16_skinny_gemv_kernel(const __nv_bfloat16* __restrict__ x, const __nv_bfloat16* __restrict__ weight,
                             Out* __restrict__ out, std::int32_t N, std::int32_t K) {
+    static_assert(!WeightsFirst || Preload > 0);
     const std::int32_t lane   = static_cast<std::int32_t>(threadIdx.x % 32);
     const std::int32_t warp   = static_cast<std::int32_t>(threadIdx.x / 32);
     const std::int32_t chunks = K / 8;
@@ -80,6 +84,7 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 8 ? 1 : 0)
                 for (int r = 0; r < RowsPerWarp; ++r) { loaded[i][r] = __ldcs(rows[r] + chunk); }
             }
         }
+        if constexpr (WeightsFirst) { pdl::wait_for_dependencies(); }
 #pragma unroll
         for (int i = 0; i < Preload; ++i) {
             const std::int32_t chunk = lane + 32 * i;
@@ -110,12 +115,18 @@ __global__ void __launch_bounds__(Warps * 32, Warps == 8 ? 1 : 0)
     }
 }
 
-template <int Tokens, int Warps, int RowsPerWarp, int Preload>
+template <int Tokens, int Warps, int RowsPerWarp, int Preload, bool WeightsFirst = false>
 void launch_bf16_skinny_gemv(const Tensor& x, const Weight& weight, Tensor& out, cudaStream_t stream) {
     constexpr std::int32_t rows_per_block = Warps * RowsPerWarp;
     const dim3 grid(static_cast<unsigned>((weight.n + rows_per_block - 1) / rows_per_block));
     const auto* xs = static_cast<const __nv_bfloat16*>(x.data);
     const auto* ws = static_cast<const __nv_bfloat16*>(weight.qdata);
+    if constexpr (WeightsFirst) { // BF16 output
+        CUDA_CHECK(pdl::launch_consumer({grid, dim3(Warps * 32), 0, stream},
+                                        bf16_skinny_gemv_kernel<Tokens, Warps, RowsPerWarp, Preload, __nv_bfloat16, true>, xs, ws,
+                                        static_cast<__nv_bfloat16*>(out.data), weight.n, weight.k));
+        return;
+    }
     // FP32 output: a vocabulary head's logits (the runtime-shape fallback is its BF16 route).
     if (out.dtype == DType::FP32) {
         bf16_skinny_gemv_kernel<Tokens, Warps, RowsPerWarp, Preload><<<grid, Warps * 32, 0, stream>>>(

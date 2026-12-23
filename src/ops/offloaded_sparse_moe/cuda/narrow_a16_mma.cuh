@@ -126,8 +126,8 @@ struct Nmma16Args {
     bf16* outputs;               // [entries][hidden]
     PassPhase phase;
     // 1: each down CTA waits for its own job's h (job_ctas reaching kGateUpCtas + 1) instead of the whole gate/up
-    // grid's PDL wait (calls of at most moe::kMaxColumns columns; launch_expert_pass_a16_nmma).
-    int job_wait = 0;
+    // grid's PDL wait (calls whose jobs hold at most moe::kMaxColumns entries each; launch_expert_pass_a16_nmma).
+    int job_wait    = 0;
 };
 
 // A gate/up CTA's warps: KSplit warps a row group, each streaming 1 / KSplit of K through a Depth-stage ring.
@@ -143,6 +143,7 @@ template <class G, int KSplit>
 struct Nmma16GateUpShared {
     using W = Nmma16GateUpWarps<KSplit>;
     std::int32_t scaled[256];
+    alignas(16) uint4 line[kScaledLineVectors];
     alignas(16) std::uint8_t x[kNmma16SharedX][kNmma16RowStride<Nmma16Shape<G>::kXRowBytes>];
     // The rings; after the K loop the later K parts' sums ([part - 1][row group][lane][4]) reuse them.
     alignas(16) std::uint8_t ring[W::kWarps][W::kDepth][Nmma16Shape<G>::kStageBytes];
@@ -161,15 +162,10 @@ __global__ void __launch_bounds__(Nmma16GateUpWarps<KSplit>::kThreads) gate_up_n
     // The down pass (a programmatic dependent in captured graphs) may launch and start its weight copies now: it
     // reads h only after its PDL wait.
     pdl::trigger_dependents();
-    const MoeDispatch& dispatch = a.dispatch;
-    const int job = a.job_base + static_cast<int>(blockIdx.y);
-    if (job >= *dispatch.job_count || (a.cpu_flags != nullptr && a.cpu_flags[job] != 0)) { return; }
-    const int expert           = dispatch.jobs[job];
-    const std::uint8_t* record = pass_record(a.phase, a.source, expert, a.job_records, job);
-    if (record == nullptr) { return; }
-    const moe::ExpertScales scales = a.source.scales[expert];
-    const int first = dispatch.offsets[expert], count = dispatch.offsets[expert + 1] - first;
-    if (moe::wide_route(moe::route_count(dispatch, expert), scales)) { return; }
+    const int job      = a.job_base + static_cast<int>(blockIdx.y);
+    const PassJob work = pass_job(a, job, sm.line);
+    if (work.record == nullptr) { return; }
+    const int first = work.first, count = work.count;
     const int lane = static_cast<int>(threadIdx.x) % 32, warp = static_cast<int>(threadIdx.x) / 32;
     const int g = lane / 4, t = lane % 4;
     // This warp's row group in the CTA and its part of K (blocks [part, part + 1) * kPartStages * kNmma16StageUnits).
@@ -177,8 +173,8 @@ __global__ void __launch_bounds__(Nmma16GateUpWarps<KSplit>::kThreads) gate_up_n
     const int group = static_cast<int>(blockIdx.x) * kNmma16Warps + rg;
     const int b0    = part * kPartStages * kNmma16StageUnits;
     const std::uint8_t* units =
-        record + (static_cast<std::size_t>(group) * G::kGateUpBlocks + static_cast<std::size_t>(b0)) * moe::kUnitBytes;
-    const auto token = [&](int c) { return moe::wide::entry_column(dispatch.entries[first + c], a.top_k, dispatch.shared_first); };
+        work.record + (static_cast<std::size_t>(group) * G::kGateUpBlocks + static_cast<std::size_t>(b0)) * moe::kUnitBytes;
+    const auto token = [&](int c) { return moe::wide::entry_column(work.entry(c), a.top_k, a.dispatch.shared_first); };
     const bool shared_x = count <= kNmma16SharedX;
     if (shared_x) {
         constexpr int kChunks = S::kXRowBytes / 16;
@@ -189,9 +185,12 @@ __global__ void __launch_bounds__(Nmma16GateUpWarps<KSplit>::kThreads) gate_up_n
     }
     ggml::tile::cp_async_commit();
     auto& ring = sm.ring[warp];
+    const std::uint64_t policy = l2_weight_policy(kExpertsLeaveL2);
     const auto issue = [&](int stage) {
         const std::uint8_t* src = units + static_cast<std::size_t>(stage) * S::kStageBytes;
-        for (int i = lane; i < S::kStageBytes / 16; i += 32) { ggml::tile::cp_async16(ring[stage % W::kDepth] + 16 * i, src + 16 * i, 16); }
+        for (int i = lane; i < S::kStageBytes / 16; i += 32) {
+            cp_async_hint<16, Cache::cg>(ring[stage % W::kDepth] + 16 * i, src + 16 * i, policy);
+        }
     };
 #pragma unroll
     for (int k = 0; k < W::kDepth - 1; ++k) {
@@ -215,7 +214,7 @@ __global__ void __launch_bounds__(Nmma16GateUpWarps<KSplit>::kThreads) gate_up_n
 #pragma unroll
             for (int u = 0; u < kNmma16StageUnits; ++u) {
                 const int b = b0 + st * kNmma16StageUnits + u;
-                moe::wide::a16_unit<kGlobal ? moe::wide::LimbLoad::Nc : moe::wide::LimbLoad::Shared>(
+                moe::wide::a16_unit<kGlobal ? moe::wide::LimbLoad::Plain : moe::wide::LimbLoad::Shared>(
                     stage + u * moe::kUnitBytes, limbs + moe::wide::a16_block_offset(b, t), sm.scaled, g, t, s);
             }
             __syncwarp(); // every lane is done with this stage before a later issue refills it
@@ -253,7 +252,7 @@ __global__ void __launch_bounds__(Nmma16GateUpWarps<KSplit>::kThreads) gate_up_n
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const int c = 2 * t + (i & 1);
-            y[i] = canon::a16_row_output(s[i], a.x_emax[token(min(c, count - 1))], gate ? scales.alpha_gate : scales.alpha_up);
+            y[i] = canon::a16_row_output(s[i], a.x_emax[token(min(c, count - 1))], gate ? work.alpha_gate : work.alpha_up);
         }
         std::uint16_t up[4];
 #pragma unroll
@@ -293,6 +292,7 @@ template <class G>
 struct Nmma16DownShared {
     std::int32_t scaled[256];
     int emax[moe::kMaxColumns];
+    alignas(16) uint4 line[kScaledLineVectors];
     alignas(16) std::uint8_t units[kNmma16Warps][Nmma16Shape<G>::kDownBytes];
     alignas(16) std::uint8_t h[1][kNmma16RowStride<Nmma16Shape<G>::kHRowBytes>]; // [columns] at launch
 };
@@ -307,29 +307,19 @@ __global__ void __launch_bounds__(kNmma16Threads, 1) down_nmma16_kernel(Nmma16Ar
     using S = Nmma16Shape<G>;
     extern __shared__ __align__(16) unsigned char nmma16_shared[];
     auto& sm = *reinterpret_cast<Nmma16DownShared<G>*>(nmma16_shared);
-    const MoeDispatch& dispatch = a.dispatch;
     const int job = a.job_base + static_cast<int>(blockIdx.y);
     // Only h_rows and h_emax are read after the wait (the job's last gate/up CTA encoded its h); the weights do not
     // depend on it, so their copies start first.
-    int expert = 0, first = 0, count = 0;
-    const std::uint8_t* record = nullptr;
-    moe::ExpertScales scales{};
-    if (job < *dispatch.job_count && (a.cpu_flags == nullptr || a.cpu_flags[job] == 0)) {
-        expert = dispatch.jobs[job];
-        record = pass_record(a.phase, a.source, expert, a.job_records, job);
-    }
-    if (record != nullptr) {
-        scales = a.source.scales[expert];
-        first  = dispatch.offsets[expert];
-        count  = dispatch.offsets[expert + 1] - first;
-        if (moe::wide_route(moe::route_count(dispatch, expert), scales)) { record = nullptr; }
-    }
+    const PassJob work         = pass_job(a, job, sm.line);
+    const std::uint8_t* record = work.record;
+    const int first = work.first, count = work.count;
     const int lane = static_cast<int>(threadIdx.x) % 32, warp = static_cast<int>(threadIdx.x) / 32;
     const int g = lane / 4, t = lane % 4;
     const int group = static_cast<int>(blockIdx.x) * kNmma16Warps + warp;
     if (record != nullptr) {
         const std::uint8_t* src = record + G::kGateUpBytes + static_cast<std::size_t>(group) * S::kDownBytes;
-        for (int i = lane; i < S::kDownBytes / 16; i += 32) { ggml::tile::cp_async16(sm.units[warp] + 16 * i, src + 16 * i, 16); }
+        const std::uint64_t policy = l2_weight_policy(kExpertsLeaveL2);
+        for (int i = lane; i < S::kDownBytes / 16; i += 32) { cp_async_hint<16, Cache::cg>(sm.units[warp] + 16 * i, src + 16 * i, policy); }
     }
     ggml::tile::cp_async_commit();
     if (a.job_wait != 0) {
@@ -370,8 +360,7 @@ __global__ void __launch_bounds__(kNmma16Threads, 1) down_nmma16_kernel(Nmma16Ar
         const int c = 2 * t + (i & 1);
         if (c < count) {
             const int row = group * 16 + g + (i < 2 ? 0 : 8);
-            out[static_cast<std::size_t>(dispatch.entries[first + c]) * G::kHidden + row] =
-                canon::a16_row_output(s[i], sm.emax[c], scales.alpha_down);
+            out[static_cast<std::size_t>(work.entry(c)) * G::kHidden + row] = canon::a16_row_output(s[i], sm.emax[c], work.alpha_down);
         }
     }
 }
@@ -403,7 +392,9 @@ void launch_expert_pass_a16_nmma(int columns, const MoeDispatch& dispatch, const
         // Measured against the grid-wide wait (2026-11-08, FP4-Local, DFlash2 and n-gram auto, BF16 KV, three ABBA blocks
         // of fresh processes, the same tokens): conv 213.6 -> 215.4 tok/s (0.6-1.1 % in each block), struct 474.8 ->
         // 477.7 (0.4-0.8 %); the GGUF kernels' twin on IQ3_S, struct 420.5 -> 428.6 (1.5-2.1 %).
-        args.job_wait = part != PassPart::Down && columns <= moe::kMaxColumns ? 1 : 0;
+        // A split call's jobs are those calls' (at most kMaxColumns entries each), so its down CTAs wait for their own job too.
+        const bool own_wait = columns <= moe::kMaxColumns || dispatch.split_columns != 0;
+        args.job_wait       = part != PassPart::Down && own_wait ? 1 : 0;
         if (part != PassPart::Down) {
             // Calls of kNmma16SplitColumns columns or more split each row group's K over two warps; narrower ones keep one
             // warp a group (op bench, FP4-Local's geometry, frames, cold L2, three interleaved runs, 2026-11-03: split

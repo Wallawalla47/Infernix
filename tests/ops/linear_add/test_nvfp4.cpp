@@ -136,6 +136,7 @@ int run_shape(std::int32_t n, std::int32_t k, std::uint32_t seed) {
         Invocation{5, ops::LinearPolicy::A16ColumnInvariant},
         Invocation{9, ops::LinearPolicy::A16ColumnInvariant},
         Invocation{17, ops::LinearPolicy::A16ColumnInvariant},
+        Invocation{32, ops::LinearPolicy::A16ColumnInvariant},
         Invocation{33, ops::LinearPolicy::A16ColumnInvariant},
         Invocation{40, ops::LinearPolicy::A16ColumnInvariant},
         Invocation{65, ops::LinearPolicy::A16ColumnInvariant},

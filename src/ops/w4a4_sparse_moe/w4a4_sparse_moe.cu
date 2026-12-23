@@ -19,6 +19,7 @@
 #include "core/device.h"
 #include "core/pdl.cuh"
 #include "ops/common/canonical_math.h"
+#include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/ggml/ggml_tile.cuh"
 #include "ops/offloaded_sparse_moe/cuda/a16_limbs.cuh"
@@ -151,6 +152,10 @@ struct Args {
     Workspace ws;
     std::uint16_t* outputs;
 };
+
+// The experts' weights leave L2 before anything else (l2_weight_policy): no other call of a round reads them, and what the next visit's
+// projections had brought ahead (ops::l2_prefetch) stays.
+constexpr bool kExpertsLeaveL2 = true;
 
 struct JobView {
     int expert = 0, first = 0, count = 0;
@@ -359,6 +364,8 @@ __global__ void __launch_bounds__(kRouteThreads, 1) route_kernel(const std::uint
             w[j] = *reinterpret_cast<const uint4*>(router + static_cast<std::size_t>(row) * Inkling::kHidden + 8 * (lane + 32 * j));
         }
     }
+    float lane_bias[detail::kSelectPerLane]; // for the CTA that selects, any of them
+    detail::load_lane_bias(bias, experts, lane, lane_bias);
     pdl::wait_for_dependencies();
     pdl::trigger_dependents();
     const int t0 = static_cast<int>(blockIdx.y) * per_cta, t1 = min(columns, t0 + per_cta);
@@ -381,19 +388,16 @@ __global__ void __launch_bounds__(kRouteThreads, 1) route_kernel(const std::uint
             if (lane == 0) { ws.logits[static_cast<std::size_t>(t) * experts + row] = acc; }
         }
     }
-    // The last CTA selects every column and dispatches the call.
+    // The last CTA selects every column and dispatches the call. One thread's release, behind a barrier, stands for all its CTA's logits,
+    // and its acquire, before one, for all their reads.
     __syncthreads();
-    if (tid == 0) {
-        __threadfence();
-        last = acq_rel_add(ws.route_done) == gridDim.x * gridDim.y - 1U ? 1 : 0;
-    }
+    if (tid == 0) { last = acq_rel_add(ws.route_done) == gridDim.x * gridDim.y - 1U ? 1 : 0; }
     __syncthreads();
     if (last == 0) { return; }
-    __threadfence();
     // A narrow call's slots also kept in shared memory: its dispatch reads them there, not back through L2.
     const bool kept = columns <= kRouteNarrowCalls;
     for (int t = warp; t < columns; t += kRouteWarps) {
-        detail::select_column(ws.logits + static_cast<std::size_t>(t) * experts, bias, experts, route_scale, lane,
+        detail::select_column(ws.logits + static_cast<std::size_t>(t) * experts, lane_bias, experts, route_scale, lane,
                               ws.routed + t * kTopK, ws.gamma + t * kTopK, kept ? routed + t * kTopK : nullptr);
     }
     __syncthreads();
@@ -965,6 +969,7 @@ __global__ void __launch_bounds__(kB16Threads, 3) gate_up_b16_kernel(Args a) {
         v.record + (static_cast<std::size_t>(group) * S::kGateUpBlocks + static_cast<std::size_t>(k_half) * S::kHalfBlocks) * S::kUnit;
     static_assert(S::kStages >= kB16Depth && S::kStageUnits % 2 == 0, "a full ring; whole block pairs a stage");
     auto& ring       = sm.ring[warp];
+    const std::uint64_t policy = ops::l2_weight_policy(kExpertsLeaveL2);
     const auto issue = [&](int stage) {
         const std::uint8_t* src = units + static_cast<std::size_t>(stage) * S::kStageBytes;
         constexpr int kChunks   = S::kStageBytes / 16;
@@ -972,7 +977,7 @@ __global__ void __launch_bounds__(kB16Threads, 3) gate_up_b16_kernel(Args a) {
         for (int j = 0; j < (kChunks + 31) / 32; ++j) {
             const int i = lane + 32 * j;
             if (kChunks % 32 == 0 || j < kChunks / 32 || i < kChunks) {
-                tile::cp_async16(ring[stage % kB16Depth] + 16 * i, src + 16 * i, 16);
+                ops::cp_async_hint<16, ops::Cache::cg>(ring[stage % kB16Depth] + 16 * i, src + 16 * i, policy);
             }
         }
     };
@@ -1112,9 +1117,12 @@ __global__ void __launch_bounds__(kB16DnThreads) down_b16_kernel(Args a) {
     constexpr int kHalf   = S::kDownBlocks / 2;              // 36
     static_assert(kStages >= kB16DnDepth && S::kDownBlocks % S::kStageUnits == 0 && kHalf % 2 == 0, "whole stages; a full ring");
     auto& ring       = sm.ring[warp];
+    const std::uint64_t policy = ops::l2_weight_policy(kExpertsLeaveL2);
     const auto issue = [&](int stage) {
         const std::uint8_t* src = units + static_cast<std::size_t>(stage) * S::kStageBytes;
-        for (int i = lane; i < S::kStageBytes / 16; i += 32) { tile::cp_async16(ring[stage % kB16DnDepth] + 16 * i, src + 16 * i, 16); }
+        for (int i = lane; i < S::kStageBytes / 16; i += 32) {
+            ops::cp_async_hint<16, ops::Cache::cg>(ring[stage % kB16DnDepth] + 16 * i, src + 16 * i, policy);
+        }
     };
     // The weights do not depend on h: the first stages start before the wait.
 #pragma unroll
@@ -1282,10 +1290,12 @@ __global__ void __launch_bounds__(kRouteThreads) select_kernel(const float* __re
                                                                const float* __restrict__ bias, int experts,
                                                                float route_scale, Workspace ws) {
     const int lane = static_cast<int>(threadIdx.x) % 32, warp = static_cast<int>(threadIdx.x) / 32;
+    float lane_bias[detail::kSelectPerLane];
+    detail::load_lane_bias(bias, experts, lane, lane_bias);
     pdl::wait_for_dependencies();
     const int t = static_cast<int>(blockIdx.x) * kRouteWarps + warp;
     if (t >= columns) { return; }
-    detail::select_column(logits + static_cast<std::size_t>(t) * experts, bias, experts, route_scale, lane,
+    detail::select_column(logits + static_cast<std::size_t>(t) * experts, lane_bias, experts, route_scale, lane,
                           ws.routed + t * kTopK, ws.gamma + t * kTopK);
 }
 } // namespace

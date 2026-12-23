@@ -2,7 +2,7 @@
 // head [131072, 2560] (q4_g64_fp16, the top form) and the LM head [248320, 2560] (BF16 and q8_g32_fp16,
 // the logits form), each with a 2-bit screen (q2_g64_fp16) fitted as the converter fits it (MSE codes,
 // each group's scale stretched to keep its norm). Also Qwen4-35B-A3B at width 2,048 and Nano
-// at width 3,072 with 262,144 target rows.
+// at width 3,072 with 262,144 target rows, and Inkling 2 Mini at width 2,304 (200,058 rows, whose exact head is ops::linear's GEMV).
 //
 // Checks, against an FP64 oracle of the screen (the copy's decoded codes and scales times the column's
 // int8 copy as the contract defines it) and against projection_fp32 (the exact head the Op mirrors):
@@ -235,6 +235,18 @@ struct DeviceMatrix {
     DeviceMatrix& operator=(const DeviceMatrix&) = delete;
 };
 
+// BF16 rows [rows, K] as a weight.
+Weight bf16_weight(const std::uint16_t* data, std::int32_t rows) {
+    Weight w;
+    w.qtype    = QType::BF16;
+    w.layout   = QuantLayout::Contiguous;
+    w.ndim     = 2;
+    w.shape[0] = w.padded_shape[0] = w.n = rows;
+    w.shape[1] = w.padded_shape[1] = w.k = K;
+    w.qdata    = data;
+    return w;
+}
+
 Weight row_split(QType qtype, std::int32_t rows, const DeviceMatrix& m) {
     Weight w;
     w.qtype           = qtype;
@@ -267,6 +279,30 @@ template <class T> struct DeviceArray {
         std::vector<T> out(n);
         cuda(cudaMemcpy(out.data(), p, n * sizeof(T), cudaMemcpyDeviceToHost), "copy back");
         return out;
+    }
+};
+
+// BF16 rows [n, K] packed to bf16_p12.
+struct P12Matrix {
+    std::unique_ptr<DeviceArray<std::uint8_t>> planes;
+    Weight weight;
+    P12Matrix() = default;
+    P12Matrix(const std::uint16_t* rows, std::int32_t n) {
+        DeviceArray<std::uint8_t> scratch(infernix::ops::bf16_p12_pack_scratch_bytes(n));
+        DeviceArray<std::uint32_t> count(std::size_t{1});
+        infernix::ops::bf16_p12_count(rows, n, K, scratch.p, count.p, nullptr);
+        cuda(cudaDeviceSynchronize(), "bf16_p12_count");
+        const auto escapes  = count.host().front();
+        const auto geometry = infernix::bf16_p12_geometry(n, K, escapes);
+        planes              = std::make_unique<DeviceArray<std::uint8_t>>(geometry.bytes + 256);
+        auto* base = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(planes->p) + 255) / 256 * 256);
+        infernix::ops::bf16_p12_pack(rows, n, K, escapes, scratch.p, base, nullptr);
+        cuda(cudaDeviceSynchronize(), "bf16_p12_pack");
+        infernix::WeightParent parent;
+        parent.geometry = geometry;
+        parent.data = parent.device = reinterpret_cast<const std::byte*>(base);
+        weight = infernix::native_weight(infernix::WeightView{{static_cast<std::uint64_t>(n), static_cast<std::uint64_t>(K)},
+                                                              {{&parent, 0, static_cast<std::uint64_t>(n) * K}}});
     }
 };
 
@@ -413,16 +449,11 @@ double log_normalizer(const std::vector<float>& logits, std::size_t rows, std::i
     return peak + std::log(sum);
 }
 
-// The exact head's FP32 logits [rows, T] (projection_fp32).
-std::vector<float> exact_logits(const Tensor& x, const Weight* quantized, const Tensor* bf16_head, std::int32_t rows) {
+// A quantized head's FP32 logits [rows, T] (projection_fp32).
+std::vector<float> exact_logits(const Tensor& x, const Weight& quantized, std::int32_t rows) {
     DeviceArray<float> out(static_cast<std::size_t>(rows) * x.ne[1]);
     Tensor o(out.p, DType::FP32, {rows, x.ne[1]});
-    if (quantized != nullptr) {
-        infernix::ops::projection_fp32(x, *quantized, o, nullptr);
-    } else {
-        const Tensor* heads[] = {bf16_head};
-        infernix::ops::projection_fp32(x, heads, o, nullptr);
-    }
+    infernix::ops::projection_fp32(x, quantized, o, nullptr);
     cuda(cudaDeviceSynchronize(), "projection_fp32");
     return out.host();
 }
@@ -458,6 +489,26 @@ struct LogitsHead {
     Packed q8;
     std::unique_ptr<DeviceMatrix> q8_device;
     Weight q8_weight;
+    P12Matrix gemv; // the BF16 rows packed, at kScreenedGemvHidden alone
+
+    // The exact head's FP32 logits: projection_fp32's, or at kScreenedGemvHidden ops::linear's.
+    void exact_into(const Tensor& x, Tensor& logits) const {
+        if (gemv.planes) {
+            infernix::ops::linear(x, gemv.weight, logits, nullptr);
+        } else if (bf16_rows) {
+            const Tensor* heads[] = {&bf16_tensor};
+            infernix::ops::projection_fp32(x, heads, logits, nullptr);
+        } else {
+            infernix::ops::projection_fp32(x, q8_weight, logits, nullptr);
+        }
+    }
+    std::vector<float> exact(const Tensor& x) const {
+        DeviceArray<float> out(static_cast<std::size_t>(rows) * x.ne[1]);
+        Tensor logits(out.p, DType::FP32, {rows, x.ne[1]});
+        exact_into(x, logits);
+        cuda(cudaDeviceSynchronize(), "the exact head");
+        return out.host();
+    }
 };
 
 std::vector<float> run_logits(const LogitsHead& head, const Tensor& x, const infernix::ops::ScreenedHeadPolicy& policy,
@@ -478,8 +529,7 @@ void check_logits_call(const LogitsHead& head, const std::vector<std::uint16_t>&
     DeviceArray<std::uint16_t> dx(std::vector<std::uint16_t>(xbits.begin(), xbits.begin() + static_cast<std::ptrdiff_t>(K) * T));
     const Tensor x(dx.p, DType::BF16, {K, T});
     const auto got   = run_logits(head, x, policy, work);
-    const auto exact = exact_logits(x, head.bf16_rows ? nullptr : &head.q8_weight, head.bf16_rows ? &head.bf16_tensor : nullptr,
-                                    head.rows);
+    const auto exact = head.exact(x);
     const std::size_t R = static_cast<std::size_t>(head.rows);
     long outside = 0, missed = 0, extra = 0;
     double worst = 0.0;
@@ -708,10 +758,9 @@ void logits_case(LogitsHead& head, std::uint64_t seed) {
         int unused = 0;
         check_logits_call(head, columns, 4, wide_margin, work, head.label + " margin 1000 T=4", {0, 3}, unused);
         const auto got   = run_logits(head, Tensor(dx.p, DType::BF16, {K, 1}), wide_margin, work);
-        const auto exact = exact_logits(Tensor(dx.p, DType::BF16, {K, 1}), head.bf16_rows ? nullptr : &head.q8_weight,
-                                        head.bf16_rows ? &head.bf16_tensor : nullptr, head.rows);
+        const auto exact = head.exact(Tensor(dx.p, DType::BF16, {K, 1}));
         long rescored = 0;
-        for (std::int32_t r = 0; r < head.rows; ++r) { rescored += std::memcmp(&got[r], &exact[r], 4) == 0; }
+        for (std::int32_t r = 0; r < head.valid; ++r) { rescored += std::memcmp(&got[r], &exact[r], 4) == 0; }
         check(rescored == 64, head.label + ": a wide margin rescores exactly `rescored` rows");
     }
     // Informational: the 1- and 8-column calls against the exact head.
@@ -724,19 +773,82 @@ void logits_case(LogitsHead& head, std::uint64_t seed) {
                                                 head.bf16_rows ? Weight{} : head.q8_weight, head.screen_weight, head.valid,
                                                 policy, logits, work, nullptr);
         });
-        const double exact = time_us([&] {
-            if (head.bf16_rows) {
-                const Tensor* heads[] = {&head.bf16_tensor};
-                infernix::ops::projection_fp32(x, heads, logits, nullptr);
-            } else {
-                infernix::ops::projection_fp32(x, head.q8_weight, logits, nullptr);
-            }
-        });
+        const double exact = time_us([&] { head.exact_into(x, logits); });
         std::cout << head.label << " T=" << T << ": screened " << screened << " us, exact head " << exact << " us\n";
     }
 }
 
 // ---- The top form (the proposal head)
+
+// screened_head_candidates on sixteen columns: sixteen rows a column with the exact head's own bits, in their order, mapped by `ids` (empty: the
+// rows themselves); an exact row left out is one the selection excludes. `exact` holds the head's logits [rows, 16], oracle(t) column t's screen.
+void check_candidates(const std::string& label, const Weight& head, const Weight& screen, std::int32_t rows,
+                      const std::vector<std::uint16_t>& xbits, const std::vector<float>& exact, const std::vector<std::int32_t>& ids, int grid,
+                      const std::function<const ColumnScreen&(std::int32_t)>& oracle, WorkspaceArena& work) {
+    constexpr std::int32_t kIds = 248320;
+    DeviceArray<std::uint16_t> dx(xbits);
+    std::unique_ptr<DeviceArray<std::int32_t>> map;
+    if (!ids.empty()) { map = std::make_unique<DeviceArray<std::int32_t>>(ids); }
+    const Tensor row_ids = map ? Tensor(map->p, DType::I32, {rows}) : Tensor{};
+    std::vector<std::int32_t> row_of(kIds, -1);
+    for (std::int32_t r = 0; r < rows; ++r) { row_of[ids.empty() ? r : ids[r]] = r; }
+    const infernix::ops::ScreenedHeadPolicy policy{};
+    for (const auto& p : {policy, infernix::ops::ScreenedHeadPolicy{.margin = 1000.0F, .rescored = 64}}) {
+        std::vector<std::int32_t> first_ids;
+        std::vector<float> first_scores;
+        int unmapped = 0, bits = 0, unordered = 0, missing = 0, unexplained = 0, width_differs = 0;
+        for (const std::int32_t T : {16, 9, 7, 1}) {
+            DeviceArray<std::int32_t> out(static_cast<std::size_t>(16) * T);
+            DeviceArray<float> score(static_cast<std::size_t>(16) * T);
+            Tensor o(out.p, DType::I32, {16, T}), v(score.p, DType::FP32, {16, T});
+            infernix::ops::screened_head_candidates(Tensor(dx.p, DType::BF16, {K, T}), head, screen, p, row_ids, o, v, work, nullptr);
+            cuda(cudaDeviceSynchronize(), "screened_head_candidates");
+            const auto got   = out.host();
+            const auto value = score.host();
+            if (T == 16) {
+                first_ids    = got;
+                first_scores = value;
+            }
+            width_differs += !std::equal(got.begin(), got.end(), first_ids.begin()) ||
+                             std::memcmp(value.data(), first_scores.data(), value.size() * sizeof(float)) != 0;
+        }
+        for (std::int32_t t = 0; t < 16; ++t) {
+            std::vector<int> listed;
+            for (int j = 0; j < 16; ++j) {
+                const int id = first_ids[t * 16 + j], row = id >= 0 && id < kIds ? row_of[id] : -1;
+                listed.push_back(row);
+                if (row < 0) {
+                    ++unmapped;
+                    continue;
+                }
+                const float e = exact[static_cast<std::size_t>(t) * rows + row], g = first_scores[t * 16 + j];
+                bits += std::memcmp(&e, &g, sizeof(float)) != 0;
+                if (j > 0) {
+                    const float before = first_scores[t * 16 + j - 1];
+                    unordered += !(before > g || (before == g && listed[static_cast<std::size_t>(j) - 1] < row));
+                }
+            }
+            std::vector<int> best(static_cast<std::size_t>(rows));
+            std::iota(best.begin(), best.end(), 0);
+            const auto* column = exact.data() + static_cast<std::size_t>(t) * rows;
+            std::partial_sort(best.begin(), best.begin() + 16, best.end(), [&](int a, int b) {
+                return column[a] > column[b] || (column[a] == column[b] && a < b);
+            });
+            for (int j = 0; j < 16; ++j) {
+                if (std::find(listed.begin(), listed.end(), best[static_cast<std::size_t>(j)]) != listed.end()) { continue; }
+                ++missing;
+                unexplained += !selection_excludes(oracle(t), best[static_cast<std::size_t>(j)], grid, p);
+            }
+        }
+        std::cout << label << ", margin " << p.margin << ": " << missing << " of 256 exact rows left out, " << unexplained
+                  << " not explained\n";
+        check(unmapped == 0 && bits == 0, label + ": rows of the head with its own bits (" + std::to_string(unmapped) + ", " +
+                                              std::to_string(bits) + ")");
+        check(unordered == 0, label + ": in the exact logits' order");
+        check(unexplained == 0, label + ": the selection explains every exact row left out");
+        check(width_differs == 0, label + ": a column does not depend on the call's width");
+    }
+}
 
 void top_case(std::uint64_t seed) {
     constexpr std::int32_t R = 131072;
@@ -807,7 +919,7 @@ void top_case(std::uint64_t seed) {
         TopStats stats;
         DeviceArray<std::uint16_t> dx(std::vector<std::uint16_t>(xbits.begin(), xbits.begin() + static_cast<std::ptrdiff_t>(K) * T));
         const Tensor x(dx.p, DType::BF16, {K, T});
-        const auto exact = exact_logits(x, &head, nullptr, R);
+        const auto exact = exact_logits(x, head, R);
         std::vector<std::int32_t> rows4, rows1, unused, tokens;
         std::vector<float> logprobs4, logprobs1;
         run(x, 4, false, p, rows4, logprobs4, unused);
@@ -887,7 +999,7 @@ void top_case(std::uint64_t seed) {
             const int slot = xbits == &columns ? 0 : 16;
             DeviceArray<std::uint16_t> dx(*xbits);
             const Tensor x(dx.p, DType::BF16, {K, 16});
-            const auto exact = exact_logits(x, &head, nullptr, R);
+            const auto exact = exact_logits(x, head, R);
             std::vector<std::int32_t> rows4, rows, unused, one;
             std::vector<float> lp4, lp, lp1;
             run(x, 4, false, policy, rows4, lp4, unused);
@@ -921,6 +1033,13 @@ void top_case(std::uint64_t seed) {
             check(std::equal(one.begin(), one.end(), rows.begin()) && std::memcmp(lp1.data(), lp.data(), ranks * 4) == 0,
                   "top form: a longer list does not depend on the call's width");
         }
+    }
+    for (const auto* xbits : {&columns, &flat}) {
+        const int slot = xbits == &columns ? 0 : 16;
+        DeviceArray<std::uint16_t> dx(*xbits);
+        const auto exact = exact_logits(Tensor(dx.p, DType::BF16, {K, 16}), head, R);
+        check_candidates(slot ? "candidates, flat" : "candidates", head, copy, R, *xbits, exact, ids, grid,
+                         [&](std::int32_t t) -> const ColumnScreen& { return oracle(*xbits, slot, t); }, work);
     }
     // Column invariance, determinism and graph replay of the 8-column top form.
     {
@@ -974,22 +1093,8 @@ void nonfinite_case(const LogitsHead& head, const Weight& packed);
 // queried size, eagerly and for each width the Program uses.
 void packed_case(LogitsHead& head, std::uint64_t seed) {
     const std::int32_t n = head.rows;
-    DeviceArray<std::uint8_t> scratch(infernix::ops::bf16_p12_pack_scratch_bytes(n));
-    DeviceArray<std::uint32_t> count(std::size_t{1});
-    infernix::ops::bf16_p12_count(head.bf16_rows->p, n, K, scratch.p, count.p, nullptr);
-    cuda(cudaDeviceSynchronize(), "bf16_p12_count");
-    const auto escapes  = count.host().front();
-    const auto geometry = infernix::bf16_p12_geometry(n, K, escapes);
-    DeviceArray<std::uint8_t> planes(geometry.bytes + 256);
-    auto* base = reinterpret_cast<std::uint8_t*>((reinterpret_cast<std::uintptr_t>(planes.p) + 255) / 256 * 256);
-    infernix::ops::bf16_p12_pack(head.bf16_rows->p, n, K, escapes, scratch.p, base, nullptr);
-    cuda(cudaDeviceSynchronize(), "bf16_p12_pack");
-    infernix::WeightParent parent;
-    parent.geometry = geometry;
-    parent.data = parent.device = reinterpret_cast<const std::byte*>(base);
-    const auto elements = static_cast<std::uint64_t>(n) * K;
-    const Weight packed = infernix::native_weight(
-        infernix::WeightView{{static_cast<std::uint64_t>(n), static_cast<std::uint64_t>(K)}, {{&parent, 0, elements}}});
+    const P12Matrix own  = head.gemv.planes ? P12Matrix{} : P12Matrix(head.bf16_rows->p, n);
+    const Weight packed  = head.gemv.planes ? head.gemv.weight : own.weight;
     const infernix::ops::ScreenedHeadPolicy policy{};
     const auto columns = make_columns(head.values, head.rows, 16, seed, false);
     DeviceArray<std::uint16_t> dx(columns);
@@ -1026,7 +1131,13 @@ void packed_case(LogitsHead& head, std::uint64_t seed) {
             infernix::ops::screened_head_logits(x, head.bf16_tensor, {}, head.screen_weight, head.valid, policy, logits, plain,
                                                 nullptr);
         });
-        const double full_us = time_us([&] { infernix::ops::projection_fp32(x, packed, logits, nullptr); });
+        const double full_us = time_us([&] {
+            if (head.gemv.planes) {
+                head.exact_into(x, logits);
+            } else {
+                infernix::ops::projection_fp32(x, packed, logits, nullptr);
+            }
+        });
         std::cout << "packed head K=" << K << " T=" << T << ": screened " << packed_us << " us, over BF16 rows " << rows_us
                   << " us, full packed head " << full_us << " us\n";
     }
@@ -1098,6 +1209,181 @@ void support_case(const LogitsHead& head, std::uint64_t seed) {
     }
 }
 
+// ScreenedHeadDraw: one captured call whose device word chooses its form at each replay. Word 0 gives the plain call's bits (a
+// smaller cap than the draw's included), word 1 screened_head_support's under the draw's policy, and a draw keeps at least its
+// ranks of rows where the margin alone keeps fewer.
+void draw_case(const LogitsHead& head, std::uint64_t seed) {
+    const auto columns = make_columns(head.values, head.rows, 16, seed, false);
+    DeviceArray<std::uint16_t> dx(columns);
+    const infernix::ops::ScreenedHeadPolicy own{5.0F, 64}, drawn{20.0F, 128};
+    const auto bf16 = head.bf16_rows ? head.bf16_tensor : Tensor{};
+    const auto q8   = head.bf16_rows ? Weight{} : head.q8_weight;
+    WorkspaceArena work(infernix::ops::screened_head_workspace_bytes(head.rows, 16, drawn));
+    for (const std::int32_t T : {1, 8, 13}) {
+        const Tensor x(dx.p, DType::BF16, {K, T});
+        const std::string tag = head.label + " draw T=" + std::to_string(T);
+        DeviceArray<float> out(static_cast<std::size_t>(head.rows) * T), reference(static_cast<std::size_t>(head.rows) * T);
+        DeviceArray<std::int32_t> word(1), sizes(T);
+        Tensor logits(out.p, DType::FP32, {head.rows, T}), support(reference.p, DType::FP32, {head.rows, T}),
+            counts(sizes.p, DType::I32, {T});
+        const infernix::ops::ScreenedHeadDraw draw{Tensor(word.p, DType::I32, {1}), drawn, 1};
+        cudaStream_t stream = nullptr;
+        cudaGraph_t graph   = nullptr;
+        cudaGraphExec_t executable = nullptr;
+        cuda(cudaStreamCreate(&stream), "stream");
+        cuda(cudaStreamBeginCapture(stream, cudaStreamCaptureModeThreadLocal), "begin capture");
+        infernix::ops::screened_head_logits(x, bf16, q8, head.screen_weight, head.valid, own, logits, work, stream, &draw);
+        cuda(cudaStreamEndCapture(stream, &graph), "end capture");
+        cuda(cudaGraphInstantiate(&executable, graph, 0), "instantiate");
+        const auto replay = [&](std::int32_t value) {
+            cuda(cudaMemcpy(word.p, &value, sizeof(value), cudaMemcpyHostToDevice), "draw word");
+            cuda(cudaGraphLaunch(executable, stream), "replay");
+            cuda(cudaStreamSynchronize(stream), "replay");
+            return out.host();
+        };
+        const auto plain = replay(0);
+        const auto whole = run_logits(head, x, own, work);
+        check(std::memcmp(plain.data(), whole.data(), whole.size() * 4) == 0, tag + ": word 0 gives the plain call's bits");
+        const auto sampled = replay(1);
+        infernix::ops::screened_head_support(x, bf16, q8, head.screen_weight, head.valid, drawn, support, counts, work, nullptr);
+        cuda(cudaDeviceSynchronize(), "screened_head_support");
+        const auto want = reference.host();
+        check(std::memcmp(sampled.data(), want.data(), want.size() * 4) == 0,
+              tag + ": word 1 gives screened_head_support's bits under the draw's policy");
+        check(std::memcmp(plain.data(), sampled.data(), plain.size() * 4) != 0, tag + ": the word changes the call");
+        const auto again = replay(0);
+        check(std::memcmp(again.data(), plain.data(), plain.size() * 4) == 0, tag + ": the word can be taken back");
+        cuda(cudaGraphExecDestroy(executable), "destroy executable");
+        cuda(cudaGraphDestroy(graph), "destroy graph");
+        cuda(cudaStreamDestroy(stream), "destroy stream");
+
+        // A margin of zero keeps the best row (and its ties); the ranks fill the support up.
+        const infernix::ops::ScreenedHeadDraw floor{Tensor(word.p, DType::I32, {1}), {0.0F, 64}, 32};
+        const std::int32_t one = 1;
+        cuda(cudaMemcpy(word.p, &one, sizeof(one), cudaMemcpyHostToDevice), "draw word");
+        infernix::ops::screened_head_logits(x, bf16, q8, head.screen_weight, head.valid, own, logits, work, nullptr, &floor);
+        cuda(cudaDeviceSynchronize(), "draw ranks");
+        const auto kept = out.host();
+        for (std::int32_t t = 0; t < T; ++t) {
+            const auto from = kept.begin() + static_cast<std::ptrdiff_t>(t) * head.rows;
+            const auto finite = std::count_if(from, from + head.rows, [](float v) { return std::isfinite(v); });
+            check(finite >= 32 && finite <= 64, tag + ": a draw keeps its ranks (" + std::to_string(finite) + " rows)");
+        }
+    }
+}
+
+// The width whose head is ops::linear's GEMV over BF16 rows: Inkling 2 Mini's 200,058, no whole number of the screen's items. The screen is the load-time
+// fit's from the rows themselves; every form reads the rows or bf16_p12 and gives ops::linear's own FP32 bits.
+void gemv_case(std::uint64_t seed) {
+    K                        = infernix::ops::kScreenedGemvHidden;
+    Groups                   = K / 64;
+    constexpr std::int32_t V = 200058, R = 200064;
+    std::cout << "-- head width " << K << '\n';
+    LogitsHead head;
+    head.label = "GEMV head";
+    head.rows  = R;
+    head.valid = V;
+    auto bits  = make_head(V, seed);
+    bits.resize(static_cast<std::size_t>(R) * K, 0); // the screen's last item: rows of zeros, never valid
+    head.values.resize(bits.size());
+    parallel_for(bits.size(), [&](std::size_t b, std::size_t e) {
+        for (std::size_t i = b; i < e; ++i) { head.values[i] = qw::bf16_to_f32(bits[i]); }
+    });
+    head.bf16_rows   = std::make_unique<DeviceArray<std::uint16_t>>(bits);
+    head.bf16_tensor = Tensor(head.bf16_rows->p, DType::BF16, {K, R});
+    head.gemv        = P12Matrix(head.bf16_rows->p, R);
+    DeviceArray<std::uint8_t> storage(infernix::ops::screened_head_screen_bytes(R, K));
+    const Weight fitted = infernix::ops::screened_head_screen(storage.p, R, K);
+    infernix::ops::screened_head_fit(bf16_weight(head.bf16_rows->p, R), fitted, nullptr);
+    cuda(cudaDeviceSynchronize(), "screened_head_fit");
+    head.screen.codes.resize(static_cast<std::size_t>(R) * K / 4);
+    head.screen.scales.resize(static_cast<std::size_t>(R) * Groups);
+    cuda(cudaMemcpy(head.screen.codes.data(), fitted.qdata, head.screen.codes.size(), cudaMemcpyDeviceToHost), "codes");
+    cuda(cudaMemcpy(head.screen.scales.data(), fitted.scales, head.screen.scales.size() * 2, cudaMemcpyDeviceToHost), "scales");
+    head.screen_weight = fitted;
+    logits_case(head, seed + 303);
+    packed_case(head, seed + 303);
+    support_case(head, seed + 303);
+    draw_case(head, seed + 303);
+
+    // The head's own rows: V of them under the screen's R.
+    const Weight rows = bf16_weight(head.bf16_rows->p, V);
+    const P12Matrix p12(head.bf16_rows->p, V);
+    WorkspaceArena work(infernix::ops::screened_head_workspace_bytes(R, infernix::ops::kScreenedHeadMaxColumns, {}, K));
+    int sms = 0;
+    cuda(cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, 0), "SM count");
+    const int grid = std::clamp(sms, 1, 256);
+    for (const bool flat : {false, true}) {
+        const auto columns = make_columns(head.values, V, 16, seed + 5 + flat, flat);
+        DeviceArray<std::uint16_t> dx(columns);
+        const Tensor x(dx.p, DType::BF16, {K, 16});
+        DeviceArray<float> out(static_cast<std::size_t>(V) * 16);
+        Tensor logits(out.p, DType::FP32, {V, 16});
+        infernix::ops::linear(x, p12.weight, logits, nullptr);
+        cuda(cudaDeviceSynchronize(), "linear");
+        const auto exact = out.host();
+        std::vector<std::unique_ptr<ColumnScreen>> screens(16);
+        const auto oracle = [&](std::int32_t t) -> const ColumnScreen& {
+            auto& c = screens[static_cast<std::size_t>(t)];
+            if (!c) { c = std::make_unique<ColumnScreen>(column_screen(head.screen, V, columns.data() + static_cast<std::size_t>(t) * K)); }
+            return *c;
+        };
+        for (const Weight& form : {rows, p12.weight}) {
+            check_candidates(std::string("GEMV head's candidates over ") + (form.qtype == QType::BF16 ? "its rows" : "bf16_p12") + (flat ? ", flat" : ""),
+                             form, fitted, V, columns, exact, {}, grid, oracle, work);
+        }
+        // The logits form over V rows: the R-row call's first V, from either storage; its support likewise.
+        for (const std::int32_t T : {1, 7, 8, 16}) {
+            const Tensor some(dx.p, DType::BF16, {K, T});
+            const auto whole = run_logits(head, some, {}, work);
+            for (const bool packed : {false, true}) {
+                DeviceArray<float> own(static_cast<std::size_t>(V) * T + 16);
+                cuda(cudaMemset(own.p, 0x55, own.n * sizeof(float)), "memset");
+                DeviceArray<std::int32_t> kept(T);
+                Tensor v_logits(own.p, DType::FP32, {V, T}), counts(kept.p, DType::I32, {T});
+                const Tensor tensor = packed ? Tensor{} : Tensor(head.bf16_rows->p, DType::BF16, {K, V});
+                const Weight weight = packed ? p12.weight : Weight{};
+                infernix::ops::screened_head_logits(some, tensor, weight, fitted, V, {}, v_logits, work, nullptr);
+                cuda(cudaDeviceSynchronize(), "screened_head_logits");
+                const auto got = own.host();
+                bool same = true;
+                for (std::int32_t t = 0; t < T; ++t) {
+                    same = same && std::memcmp(got.data() + static_cast<std::size_t>(t) * V, whole.data() + static_cast<std::size_t>(t) * R, V * 4ULL) == 0;
+                }
+                const std::string tag = "GEMV head's own rows, " + std::string(packed ? "bf16_p12" : "BF16") + " T=" + std::to_string(T);
+                check(same, tag + ": the padded call's bits");
+                std::uint32_t guard = 0;
+                std::memcpy(&guard, got.data() + static_cast<std::size_t>(V) * T, 4);
+                check(guard == 0x55555555U, tag + ": nothing written past the logits");
+                infernix::ops::screened_head_support(some, tensor, weight, fitted, V, {}, v_logits, counts, work, nullptr);
+                cuda(cudaDeviceSynchronize(), "screened_head_support");
+                const auto support = own.host();
+                const auto n       = kept.host();
+                long finite = 0, wrong = 0;
+                for (std::int32_t t = 0; t < T; ++t) {
+                    for (std::int32_t r = 0; r < V; ++r) {
+                        const std::size_t at = static_cast<std::size_t>(t) * V + r;
+                        if (!std::isfinite(support[at])) { continue; }
+                        ++finite;
+                        wrong += std::memcmp(&support[at], &exact[at], 4) != 0;
+                    }
+                }
+                check(finite == std::accumulate(n.begin(), n.end(), 0L) && wrong == 0, tag + ": the support is the listed rows, exact");
+            }
+        }
+        if (!flat) {
+            Tensor seven(dx.p, DType::BF16, {K, 7}), out7(out.p, DType::FP32, {V, 7});
+            DeviceArray<std::int32_t> ids(16 * 7);
+            DeviceArray<float> scores(16 * 7);
+            Tensor i7(ids.p, DType::I32, {16, 7}), s7(scores.p, DType::FP32, {16, 7});
+            const double screened =
+                time_us([&] { infernix::ops::screened_head_candidates(seven, p12.weight, fitted, {}, Tensor{}, i7, s7, work, nullptr); });
+            const double whole = time_us([&] { infernix::ops::linear(seven, p12.weight, out7, nullptr); });
+            std::cout << "GEMV head's candidates T=7: screened " << screened << " us, the whole packed head " << whole << " us\n";
+        }
+    }
+}
+
 void width_cases(int width, std::uint64_t seed) {
     K      = width;
     Groups = width / 64;
@@ -1122,6 +1408,7 @@ void width_cases(int width, std::uint64_t seed) {
         logits_case(head, seed + 303);
         packed_case(head, seed + 303);
         support_case(head, seed + 303);
+        draw_case(head, seed + 303);
     }
     {
         // Recipe B / C's 8-bit LM head; the screen fits its represented values.
@@ -1147,6 +1434,8 @@ void width_cases(int width, std::uint64_t seed) {
         head.q8_device     = std::make_unique<DeviceMatrix>(head.q8);
         head.q8_weight     = row_split(QType::Q8_G32_FP16, head.rows, *head.q8_device);
         logits_case(head, seed + 505);
+        // The 35B Dense8's head: the listed rows go through the tensor-core rescore.
+        draw_case(head, seed + 505);
     }
 }
 
@@ -1162,10 +1451,13 @@ INFERNIX_OP_TEST(screened_head) {
             K      = 3072;
             Groups = K / 64;
             top_case(2101);
+        } else if (argc == 2 && std::string(argv[1]) == "--inkling2") { // Inkling 2 Mini's head alone
+            gemv_case(3000);
         } else {
             width_cases(2560, 0);
             width_cases(2048, 1000);
             width_cases(3072, 2000);
+            gemv_case(3000);
         }
     } catch (const std::exception& e) {
         std::cerr << "FAIL: " << e.what() << "\n";

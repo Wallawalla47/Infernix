@@ -129,6 +129,7 @@ inline constexpr int kMaxHidden = Qwen3_5_122BExperts::kHidden;
 // methods (gate_up_row_groups, record_bytes, ...) are the gated NVFP4 record's: an MXFP4 bank uses mxfp4_*_bytes.
 inline constexpr ExpertShape kMistral5Shape{768, 4096};
 inline constexpr std::size_t kMxfp4UnitBytes = 272;
+[[nodiscard]] constexpr int mxfp4_blocks(int elements) { return elements / 32; } // scale words a row
 [[nodiscard]] constexpr std::size_t mxfp4_up_bytes(const ExpertShape& shape) {
     return static_cast<std::size_t>(shape.intermediate / 16) * (shape.hidden / 32) * kMxfp4UnitBytes;
 }
@@ -243,8 +244,10 @@ enum class WideA16 : std::uint8_t {
 // on where it is computed. Wide calls follow WideA16. kA8 (--a8-activations, LOSSY, opt-in; NVFP4 W4A16
 // banks off the lossless route): a call of at most nvfp4_a8::kMaxCallColumns columns runs every job on the
 // 8-bit activation kernels (../nvfp4_a8.h; the CPU engine's w4a8_expert.h for its misses, MissRequest::a8),
-// whatever its column count; wider calls keep kExact's routes, or WideA16::kA8's.
-enum class NarrowA16 : std::uint8_t { kExact, kA4Residual, kA8 };
+// whatever its column count; wider calls keep kExact's routes, or WideA16::kA8's. kBf16 (NVFP4 W4A16 banks at Qwen4-35B-A3B's
+// geometry, every record in VRAM, WideA16::kExact): x and h as their BF16 rows on BF16 tensor cores (cuda/narrow_b16_mma.cuh), in
+// calls whose every job holds at most kMaxColumns columns; no CPU form.
+enum class NarrowA16 : std::uint8_t { kExact, kA4Residual, kA8, kBf16 };
 
 // The design reference's routed-expert activations (kLossless only; docs/maintainer/lossless-route.md §3b):
 // none (the lossless route's x as stored), or a W4A4 bank's declared A4 inputs, each column quantized with

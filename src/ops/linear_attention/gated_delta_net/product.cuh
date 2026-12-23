@@ -20,18 +20,25 @@ static_assert(kGdpKeyDim == kStateDim && kGdpValueDim % kBlockDv == 0);
 // One delta step: with Decay, S = alpha S + beta (v - alpha S k) k^T; without, S = S + beta (v - S k) k^T. Every
 // product and sum is an explicit FMA (no contraction left to the compiler), so Decay with alpha = 1 gives the step
 // without it bit for bit.
+//
+// The lanes that end with a row's sum (scatter_sums) work out its delta and hand it to every lane.
 template <bool Decay, int Rows>
-__device__ __forceinline__ void apply_gdp_step(float (&state)[Rows][kQkPerLane], const float (&key)[kQkPerLane],
+__device__ __forceinline__ void apply_gdp_step(float (&state)[Rows][kQkPerLane], const float (&key)[kQkPerLane], int lane,
                                                float v_local, float alpha, float beta) {
+    constexpr int kShare = kWarpSize / Rows;
+    float partial[Rows];
 #pragma unroll
     for (int r = 0; r < Rows; ++r) {
-        float partial = 0.0f;
+        partial[r] = 0.0f;
 #pragma unroll
-        for (int c = 0; c < kQkPerLane; ++c) { partial = fmaf(state[r][c], key[c], partial); }
-        partial = warp_sum<kWarpSize>(partial);
-
-        const float v_r   = __shfl_sync(kFullWarpMask, v_local, r, kWarpSize);
-        const float delta = beta * (Decay ? fmaf(-alpha, partial, v_r) : v_r - partial);
+        for (int c = 0; c < kQkPerLane; ++c) { partial[r] = fmaf(state[r][c], key[c], partial[r]); }
+    }
+    const float sum   = scatter_sums(partial, lane);
+    const float v_row = __shfl_sync(kFullWarpMask, v_local, lane / kShare);
+    const float own   = beta * (Decay ? fmaf(-alpha, sum, v_row) : v_row - sum);
+#pragma unroll
+    for (int r = 0; r < Rows; ++r) {
+        const float delta = __shfl_sync(kFullWarpMask, own, kShare * r);
 #pragma unroll
         for (int c = 0; c < kQkPerLane; ++c) {
             state[r][c] = fmaf(delta, key[c], Decay ? alpha * state[r][c] : state[r][c]);
@@ -39,67 +46,85 @@ __device__ __forceinline__ void apply_gdp_step(float (&state)[Rows][kQkPerLane],
     }
 }
 
-// A token's raw inputs for this lane: its three keys (four elements a lane), its value rows (lanes below kDvPerWarp)
-// and its gates.
+// A token's inputs for this lane: its three keys and, where it is read out, its query (four elements a lane, their stored bits beside the
+// values, which normalize_gdp_token scales), its value rows (lanes below kDvPerWarp) and its gates.
 struct GdpTokenInputs {
     RawQkLane key[kGdpSteps];
+    RawQkLane query;
     RawValueLane value[kGdpSteps];
     float beta[kGdpSteps];
     float g;
 };
 
-template <class Access>
+template <bool Query, class Access>
 __device__ __forceinline__ GdpTokenInputs load_gdp_token(const Access& access, const RecurrentCoordinates& coord,
                                                          std::int32_t token) {
-    GdpTokenInputs in;
+    GdpTokenInputs in{};
     access.gates(coord, token, in.g, in.beta);
 #pragma unroll
     for (int j = 0; j < kGdpSteps; ++j) {
         in.key[j]   = load_raw_qk_lane(access.key_ptr(coord, token, j), coord.dqk_base);
         in.value[j] = load_value_lane(access.value_ptr(coord, token, j), coord.lane, coord.dv_base);
     }
+    if constexpr (Query) { in.query = load_raw_qk_lane(access.query_ptr(coord, token), coord.dqk_base); }
     return in;
 }
 
-// The forms' side effects: observe_token sees a token's raw inputs before its steps (what a record stores), and
-// publish_output runs after its last step.
-struct GdpOutputEffects {
-    template <class Access>
-    __device__ __forceinline__ static void observe_token(const Access&, const RecurrentCoordinates&, std::int32_t,
-                                                         const GdpTokenInputs&) {}
-
-    template <class Access>
-    __device__ __forceinline__ static void publish_output(float (&state)[kDvPerWarp][kQkPerLane], const Access& access,
-                                                          const RecurrentCoordinates& coord, std::int32_t token) {
-        readout_and_store<true>(state, access, coord, token);
-    }
-};
-
-// One token's transition: its three steps, the decay on the first. Each key is normalized just before its step. (All
-// three reductions ahead of the steps gives the same bits but was measured 17 % slower on the direct form at T = 64
-// and 1,024, 2026-12-18.)
-__device__ __forceinline__ void apply_gdp_token(float (&state)[kDvPerWarp][kQkPerLane], GdpTokenInputs& in, int lane) {
-    normalize_qk_lane<true>(in.key[0].value, lane);
-    apply_gdp_step<true>(state, in.key[0].value, in.value[0].value, expf(in.g), in.beta[0]);
+// A token's keys and, with Query, its query normalised in place, their four sums of squares in one fold: lane 8 i holds what
+// qk_inverse_norm's lane 0 does.
+template <bool Query>
+__device__ __forceinline__ void normalize_gdp_token(RawQkLane (&key)[kGdpSteps], RawQkLane& query, int lane) {
+    static_assert(kGdpSteps == 3);
+    const float squares[4] = {qk_lane_squares(key[0].value), qk_lane_squares(key[1].value), qk_lane_squares(key[2].value),
+                              Query ? qk_lane_squares(query.value) : 0.0f};
+    const float inverse    = rsqrtf(scatter_sums(squares, lane) + kQkL2NormEps);
 #pragma unroll
-    for (int j = 1; j < kGdpSteps; ++j) {
-        normalize_qk_lane<true>(in.key[j].value, lane);
-        apply_gdp_step<false>(state, in.key[j].value, in.value[j].value, 1.0f, in.beta[j]);
+    for (int i = 0; i < (Query ? 4 : 3); ++i) {
+        const float scale = __shfl_sync(kFullWarpMask, inverse, 8 * i);
+        float(&value)[kQkPerLane] = i < kGdpSteps ? key[i].value : query.value;
+#pragma unroll
+        for (int c = 0; c < kQkPerLane; ++c) { value[c] *= scale; }
     }
 }
 
-// Tokens 0 .. valid - 1 from the state tile in registers. The next token's inputs are loaded before this token's
-// readout, so their latency overlaps it.
+// The forms' side effects: whether they read the state out, and observe_token, which sees a token's stored inputs (what a record keeps).
+struct GdpOutputEffects {
+    static constexpr bool kReadsOut = true;
+
+    template <class Access>
+    __device__ __forceinline__ static void observe_token(const Access&, const RecurrentCoordinates&, std::int32_t,
+                                                         const GdpTokenInputs&) {}
+};
+
+// One token's transition by its normalised keys: three steps, the decay on the first.
+__device__ __forceinline__ void apply_gdp_token(float (&state)[kDvPerWarp][kQkPerLane], const GdpTokenInputs& in, int lane) {
+    apply_gdp_step<true>(state, in.key[0].value, lane, in.value[0].value, expf(in.g), in.beta[0]);
+#pragma unroll
+    for (int j = 1; j < kGdpSteps; ++j) {
+        apply_gdp_step<false>(state, in.key[j].value, lane, in.value[j].value, 1.0f, in.beta[j]);
+    }
+}
+
+// Tokens 0 to valid - 1 from the state tile in registers; none leaves everything as it is. A token's read-out runs beside the next one's
+// loads and norms, which do not wait for the state.
 template <class Effects, class Access>
 __device__ __forceinline__ void run_gdp_sequence(float (&state)[kDvPerWarp][kQkPerLane], const Access& access,
                                                  const RecurrentCoordinates& coord, std::int32_t valid) {
-    GdpTokenInputs in = load_gdp_token(access, coord, 0);
-    for (std::int32_t token = 0; token < valid; ++token) {
+    constexpr bool kQuery = Effects::kReadsOut;
+    if (valid <= 0) { return; }
+    GdpTokenInputs in = load_gdp_token<kQuery>(access, coord, 0);
+    normalize_gdp_token<kQuery>(in.key, in.query, coord.lane);
+    Effects::observe_token(access, coord, 0, in);
+    apply_gdp_token(state, in, coord.lane);
+    for (std::int32_t token = 1; token < valid; ++token) {
+        const RawQkLane query = in.query;
+        in                    = load_gdp_token<kQuery>(access, coord, token);
+        if constexpr (kQuery) { store_readout(state, query.value, access.scale, coord, access.output_ptr(coord, token - 1)); }
+        normalize_gdp_token<kQuery>(in.key, in.query, coord.lane);
         Effects::observe_token(access, coord, token, in);
         apply_gdp_token(state, in, coord.lane);
-        if (token + 1 < valid) { in = load_gdp_token(access, coord, token + 1); }
-        Effects::publish_output(state, access, coord, token);
     }
+    if constexpr (kQuery) { store_readout(state, in.query.value, access.scale, coord, access.output_ptr(coord, valid - 1)); }
 }
 
 // Where a form's CTA finds its column `column(coord, token)`'s inputs; the state bases are the forms' own.
@@ -351,15 +376,11 @@ struct GdpRecordView {
 };
 
 struct GdpRecordEffects {
+    static constexpr bool kReadsOut = true;
+
     __device__ __forceinline__ static void observe_token(const GdpRecordView& view, const RecurrentCoordinates& coord,
                                                          std::int32_t token, const GdpTokenInputs& in) {
         view.record.store_token(coord, token, in);
-    }
-
-    __device__ __forceinline__ static void publish_output(float (&state)[kDvPerWarp][kQkPerLane],
-                                                          const GdpRecordView& view, const RecurrentCoordinates& coord,
-                                                          std::int32_t token) {
-        readout_and_store<true>(state, view, coord, token);
     }
 };
 
@@ -372,7 +393,8 @@ __device__ __forceinline__ void gdp_replay_root_path(float (&state)[kDvPerWarp][
     for (int at = node; at >= 0; at = row.parent[at]) { path[length++] = at; }
     load_state_tile(state, view.record.state_read_base(coord), coord);
     for (int i = length - 1; i >= 0; --i) {
-        GdpTokenInputs in = load_gdp_token(view, coord, path[i]);
+        GdpTokenInputs in = load_gdp_token<false>(view, coord, path[i]);
+        normalize_gdp_token<false>(in.key, in.query, coord.lane);
         apply_gdp_token(state, in, coord.lane);
     }
 }
@@ -490,13 +512,11 @@ struct GdpFoldAccess {
 };
 
 struct GdpFoldEffects {
+    static constexpr bool kReadsOut = false;
+
     template <class Access>
     __device__ __forceinline__ static void observe_token(const Access&, const RecurrentCoordinates&, std::int32_t,
                                                          const GdpTokenInputs&) {}
-
-    template <class Access>
-    __device__ __forceinline__ static void publish_output(float (&)[kDvPerWarp][kQkPerLane], const Access&,
-                                                          const RecurrentCoordinates&, std::int32_t) {}
 };
 
 } // namespace infernix::ops::detail::gated_delta_net

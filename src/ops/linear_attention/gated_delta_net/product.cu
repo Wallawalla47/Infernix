@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/pdl.cuh"
+#include "ops/linear_attention/gated_delta_net/chunked/launch.h"
 #include "ops/linear_attention/gated_delta_net/product.cuh"
 
 #include <cuda_bf16.h>
@@ -70,22 +71,24 @@ __global__ void __launch_bounds__(kWarpSize * Warps, 8 / Warps)
             const int t = start + col;
             if (t >= width) { continue; }
             auto& in = input[col];
+            normalize_gdp_token<true>(in.key, in.q, coord.lane);
 #pragma unroll
             for (int j = 0; j < kGdpSteps; ++j) {
-                normalize_qk_lane<true>(in.key[j].value, coord.lane);
-                if (j == 0) { apply_gdp_step<true>(state, in.key[j].value, in.v[j], expf(in.g), in.beta[j]); }
-                else { apply_gdp_step<false>(state, in.key[j].value, in.v[j], 1.0f, in.beta[j]); }
+                if (j == 0) { apply_gdp_step<true>(state, in.key[j].value, coord.lane, in.v[j], expf(in.g), in.beta[j]); }
+                else { apply_gdp_step<false>(state, in.key[j].value, coord.lane, in.v[j], 1.0f, in.beta[j]); }
             }
-            normalize_qk_lane<true>(in.q.value, coord.lane);
+            float partial[Rows];
 #pragma unroll
             for (int r = 0; r < Rows; ++r) {
                 float sum = 0.0f;
 #pragma unroll
                 for (int c = 0; c < kQkPerLane; ++c) { sum += state[r][c] * in.q.value[c]; }
-                sum = warp_sum<kWarpSize>(sum);
-                if (coord.lane == 0) {
-                    access.output_ptr(coord, t)[coord.dv_base + r] = __float2bfloat16(sum * access.scale);
-                }
+                partial[r] = sum;
+            }
+            constexpr int kShare = kWarpSize / Rows;
+            const float sum      = scatter_sums(partial, coord.lane);
+            if (coord.lane % kShare == 0) {
+                access.output_ptr(coord, t)[coord.dv_base + coord.lane / kShare] = __float2bfloat16(sum * access.scale);
             }
         }
     };
@@ -125,7 +128,7 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     load_state_tile(state, access.state_read_base(coord), coord);
     __syncthreads();
     const GdpRecordView view{access, staged, access.scale};
-    if (valid > 0) { run_gdp_sequence<GdpRecordEffects>(state, view, coord, valid); }
+    run_gdp_sequence<GdpRecordEffects>(state, view, coord, valid);
     zero_output_suffix(view, coord, valid, access.width);
 }
 
@@ -160,7 +163,8 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     const int count = walk.count;
     if (count > 0) {
         TreeWalkStep step = walk.steps[0];
-        GdpTokenInputs in = load_gdp_token(view, coord, step.column);
+        GdpTokenInputs in = load_gdp_token<true>(view, coord, step.column);
+        normalize_gdp_token<true>(in.key, in.query, coord.lane);
         for (int i = 0; i < count; ++i) {
             const int column = step.column;
             if (step.restore >= 0) {
@@ -171,11 +175,13 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
             access.store_token(coord, column, in);
             apply_gdp_token(state, in, coord.lane);
             if (step.save >= 0) { save_state_tile(state, walk.saved[step.save], thread); }
+            const RawQkLane query = in.query;
             if (i + 1 < count) {
                 step = walk.steps[i + 1];
-                in   = load_gdp_token(view, coord, step.column);
+                in   = load_gdp_token<true>(view, coord, step.column);
+                normalize_gdp_token<true>(in.key, in.query, coord.lane);
             }
-            readout_and_store<true>(state, view, coord, column);
+            store_readout(state, query.value, view.scale, coord, view.output_ptr(coord, column));
         }
     }
     zero_output_suffix(view, coord, live, access.width);
@@ -422,13 +428,22 @@ void gdp_gating(const GdpGating& gating, Tensor& g, Tensor& beta, cudaStream_t s
 }
 
 void gated_delta_product(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g, const Tensor& beta,
-                         float scale, const Tensor& state_in, Tensor& state_out, Tensor& out, cudaStream_t stream) {
+                         float scale, const Tensor& state_in, Tensor& state_out, Tensor& out, cudaStream_t stream,
+                         GdpArithmetic arithmetic) {
     const std::int32_t tokens = q.ne[2];
     const std::int32_t heads  = require_operands(q, k, v, scale, out, tokens, 1);
     require(g, DType::FP32, heads, tokens, 1, 1, "g");
     require(beta, DType::FP32, kGdpSteps, heads, tokens, 1, "beta");
     require(state_in, DType::FP32, kGdpKeyDim, kGdpValueDim, heads, 1, "state_in");
     require(state_out, DType::FP32, kGdpKeyDim, kGdpValueDim, heads, 1, "state_out");
+    if (arithmetic == GdpArithmetic::Chunked && heads == kGdpHeads && tokens >= kGdpChunkedMinTokens) {
+        const auto rows = [](const Tensor& t) { return static_cast<const __nv_bfloat16*>(t.data); };
+        gdp::chunked::launch_product({rows(q), rows(k), rows(v), static_cast<const float*>(g.data),
+                                      static_cast<const float*>(beta.data), state_in.data, state_out.data,
+                                      static_cast<__nv_bfloat16*>(out.data), heads, heads, tokens, scale},
+                                     stream);
+        return;
+    }
     const gdp::GdpDirectAccess access{gdp::column_access(q, k, v, out),
                                       {static_cast<const float*>(g.data), static_cast<const float*>(beta.data)},
                                       static_cast<const float*>(state_in.data), static_cast<float*>(state_out.data),
