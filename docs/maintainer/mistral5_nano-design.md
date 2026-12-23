@@ -183,6 +183,22 @@ memory. The rest of the context's holds experts until a request needs it. The KV
 
 ## 8. Performance
 
+**23 December 2026** (main `da1511742` with prefix-cache changes that Nano does not run; `infernix_bench` with the prompts and
+settings of the table below, seed 5, a warm-up and four runs, RTX 5090; mean and standard deviation of the runs):
+
+| Prompt | `dense8` | `mixed8` | `exact` |
+|---|---:|---:|---:|
+| Explanation with thinking, decode | 379.8 ± 4.3 tok/s | 338.4 ± 9.0 | 244.1 ± 4.0 |
+| New code, decode | 538.9 ± 36.5 tok/s | 485.1 ± 17.0 | 365.7 ± 26.0 |
+| Summary, decode | 457.6 ± 15.9 tok/s | | |
+| Text to JSON, decode | 699.2 ± 4.9 tok/s | | |
+
+First token with `dense8`, a warm-up and then the same prompt again and again: 1.66, 1.54, 1.50, 1.41, 1.34 s after 4,096 tokens and 1.64,
+1.54, 1.51, 1.48, 1.44 s after 16,384 (the second of two starts was within 0.02 s). The guide gives the median of the first three, as on 20
+December. An earlier start of the same evening, three runs each, had 1.88, 1.76, 1.69 s and 1.78, 1.67, 1.64 s; why is not known.
+
+**20 December 2026**, before the pass of 21 December ([section 16.6](#166-the-pass-of-21-december)) and the kernels of 22 December:
+
 | Prompt | `dense8` | `mixed8` | `exact` |
 |---|---:|---:|---:|
 | Explanation with thinking, decode | 303.0 tok/s | 274.0 | 218.5 |
@@ -199,7 +215,6 @@ memory. The rest of the context's holds experts until a request needs it. The KV
 - **A larger context.** With 262,144 tokens in place of 8,192 and `--max-concurrency 1` the cache starts with 40 fewer frames, and decode was
   0.6 % slower on the thinking prompt, within the spread. With more lanes all of the KV takes its memory at startup, 492 frames of it. That
   had made decode 1.5 % slower on the thinking prompt and 2.5 % on code (one request, two pairs each).
-- **Later changes.** The table is from before the pass of 21 December ([section 16.6](#166-the-pass-of-21-december)).
 - **One million tokens.** All five codes hidden in a prompt of 1,039,413 tokens were found, one run each way. With INT8 KV and drafting the
   first token took 6 min 51 s and the reply ran at 193.3 tok/s. With BF16 KV and no drafts it was about 11 minutes and 128.5 tok/s.
 

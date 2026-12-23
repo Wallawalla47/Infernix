@@ -38,9 +38,9 @@ These were the fastest settings measured. All but the KV format are the defaults
 
   | `--weights` | In 8 bits | In 16 bits | Decode, thinking / code | Mean KL from the exact model |
   | --- | --- | --- | ---: | ---: |
-  | `dense8` (default) | all large dense matrices | routers and small gates | 303 / 403 tok/s | 0.035 |
-  | `mixed8` | attention and feed-forward | recurrent layers, expert in/out projections, output head | 274 / 375 tok/s | 0.031 |
-  | `exact` | none | everything, as published | 218 / 305 tok/s | 0.030 |
+  | `dense8` (default) | all large dense matrices | routers and small gates | 380 / 539 tok/s | 0.035 |
+  | `mixed8` | attention and feed-forward | recurrent layers, expert in/out projections, output head | 338 / 485 tok/s | 0.031 |
+  | `exact` | none | everything, as published | 244 / 366 tok/s | 0.030 |
 
   The routed experts stay in Mistral's MXFP4 in every set. The exact model is `--lossless`: the published weights with every
   operation rounded once. A lower KL is closer ([quality](#quality)).
@@ -58,28 +58,27 @@ new. The model rounds a reply's state differently from a prompt that repeats it,
 
 ## Speed
 
-RTX 5090 on PCIe Gen5 x8, Windows 11, one request, INT8 KV, the settings above (20 December 2026).
+RTX 5090 on PCIe Gen5 x8, Windows 11, one request, INT8 KV, the settings above (23 December 2026; the long
+prompt on 20 December).
 
 | Prompt | First token |
 |---|---:|
-| 4,096 tokens | 1.54 s |
-| 16,384 tokens | 1.75 s |
+| 4,096 tokens | 1.55 s |
+| 16,384 tokens | 1.54 s |
 | 1,039,413 tokens | 6 min 51 s |
 
 | Reply of up to 384 tokens, sampled at Mistral's settings | Decode, 8K context |
 |---|---:|
-| Text to JSON | 533 tok/s |
-| New code | 403 tok/s |
-| Summary | 360 tok/s |
-| Explanation with thinking | 303 tok/s |
+| Text to JSON | 699 tok/s |
+| New code | 539 tok/s |
+| Summary | 458 tok/s |
+| Explanation with thinking | 380 tok/s |
 
 A prompt of 4K tokens takes nearly as long as one of 16K because both bring most of the experts over PCIe once. With
 `--max-concurrency 1` a context of 262,144 tokens costs next to nothing until it fills: the KV cache starts small and its memory
 holds experts meanwhile. With more requests at once it is all reserved at startup, which took 1.5 to 2.5 % off decode.
 
-These figures are from before the changes of 21 December. Side by side with that build, decode is 2 to 8 % faster and the first
-reply to a served prompt of 12,500 tokens starts after 2.9 s in place of 5.5 s. The first token after 4,096 tokens comes up to
-4 % later ([all results](maintainer/mistral5_nano-design.md#166-the-pass-of-21-december)).
+The first tokens are the median of three reads after a warm-up; by the fifth read of the same prompt it is 1.34 and 1.44 s. One of three starts was slower: 1.76 and 1.67 s ([all results](maintainer/mistral5_nano-design.md#8-performance)).
 
 ## Long contexts
 
