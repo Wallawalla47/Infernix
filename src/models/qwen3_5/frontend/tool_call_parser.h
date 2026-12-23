@@ -46,8 +46,9 @@ struct ParsedToolCallOutput {
 // tool-call marker inside code is a quoted example and stays text; a marker at the start of a line or
 // of a container's content (after at most three columns of indentation) is outside any span opened on
 // an earlier line, whose run may never close. The model's `<tool_call>` token straight after a fence run
-// is no quote (quotes_token()). Only the text before a marker decides, so streamed and whole outputs
-// agree; the state is fixed-size, so a copy costs nothing.
+// is no quote (quotes_token()). Only the text before a marker decides here, so streamed and whole outputs
+// agree; what follows a call written inside a code span still open settles that call later (SpanCall). The
+// state is fixed-size, so a copy costs nothing.
 class MarkdownCodeTracker {
 public:
     void feed(std::string_view text);
@@ -60,6 +61,8 @@ public:
     // its code on the call's line (a Qwen4-35B-A3B output closed a file it had shown that way), and a quoted
     // example puts the token on the next line or in a code span: the token opens a call there.
     [[nodiscard]] bool quotes_token() const noexcept;
+    // Whether only a code span still open quotes that token (quotes_token() holds): no fence and no indented code.
+    [[nodiscard]] bool token_in_open_span() const noexcept;
     // The model's token at the next byte opened a call straight after the text read, and reading resumes after
     // the call: a fence run right before it opens no fence, or closes the open one, and opens no code span.
     void enter_call() noexcept;
@@ -138,6 +141,49 @@ private:
     bool escaped_                = false; // the previous byte was a backslash outside a span
 };
 
+// The calls the model wrote inside a code span that was still open (`` the stray ` here:<tool_call> ``), read as they
+// go on. A backtick run that never closes is text (CommonMark), so such a call may be real; a quoted example is
+// followed by the backticks that close its span. What follows tells them apart: the bytes from the `<tool_call>` token
+// on are SpanCalls while they are calls in the model's own form (`<function=NAME>`, then its parameters, up to the
+// first `</tool_call>`; then white space, or the next call's token), and any other byte ends the reading: a quoted
+// example. A backtick inside a value ends nothing (a shell command holds them). It only watches: the bytes are text
+// until the caller, at the end of the output or at a call that opens outside code, takes the calls instead.
+class SpanCalls {
+public:
+    // The token's first byte is the next one, after `lead` bytes of white space, which a call taken drops.
+    void open(std::size_t lead) noexcept;
+    // Another call's token begins at the next byte, after complete().
+    void open_next() noexcept;
+    void step(char byte) noexcept;
+    void clear() noexcept { *this = {}; }
+
+    [[nodiscard]] bool active() const noexcept { return state_ != State::None; }
+    // The bytes read are whole calls, then at most white space.
+    [[nodiscard]] bool complete() const noexcept { return state_ == State::Closed; }
+    // Past a call's `<function=NAME>` and the tag after it, before its `</tool_call>`.
+    [[nodiscard]] bool inside() const noexcept { return state_ == State::Body; }
+    // The bytes read, the white space before the first token (lead()) included.
+    [[nodiscard]] std::size_t size() const noexcept { return size_; }
+    [[nodiscard]] std::size_t lead() const noexcept { return lead_; }
+
+private:
+    enum class State : std::uint8_t {
+        None,
+        Token,    // the `<tool_call>` token's own bytes
+        Function, // white space, then `<function=`
+        Name,     // NAME, up to its `>`
+        Tag,      // white space, then `<parameter` or `</function>`
+        Body,     // up to `</tool_call>`
+        Closed,   // white space after it
+    };
+
+    State state_          = State::None;
+    bool closing_         = false; // Tag: `</` was read
+    std::uint8_t matched_ = 0;     // bytes of the state's literal read
+    std::size_t lead_     = 0;
+    std::size_t size_     = 0;
+};
+
 // The one reader of where a call opens in generated text: the model's `<tool_call>` token, unless it is quoted in
 // Markdown code; on free output also the wrapper-less agent-harness openers spelled in the text (`<function=`,
 // `<invoke `, `<function_calls>` and their variants), unless quoted in code or right after a `<tool_call>` that is text
@@ -183,14 +229,24 @@ public:
     // A token straight after a fence run (nothing held) took that run (MarkdownCodeTracker::enter_call).
     void enter_call() noexcept;
 
+    // The calls inside an open code span that the bytes stepped so far end with. They stay complete() where step()
+    // returns Open::Token: a call outside code follows them.
+    [[nodiscard]] const SpanCalls& span_calls() const noexcept { return span_calls_; }
+    // The code state before them (before their lead()).
+    [[nodiscard]] const MarkdownCodeTracker& span_calls_code() const noexcept { return span_calls_code_; }
+    // They are text: the caller no longer asks for them.
+    void clear_span_calls() noexcept { span_calls_.clear(); }
+
 private:
     void release(std::string_view bytes, std::string* text);
     void release_held(std::string* text);
-    // Whether the marker at the held bytes' end is quoted in Markdown code: the model's token (`token`) or a bare one.
-    [[nodiscard]] bool quoted(bool token) const;
+    // The code state at the marker at the held bytes' end.
+    [[nodiscard]] MarkdownCodeTracker code_before_marker() const;
     [[nodiscard]] bool after_text_wrapper() const noexcept;
 
     MarkdownCodeTracker code_;
+    MarkdownCodeTracker span_calls_code_;
+    SpanCalls span_calls_;
     std::string held_;
     std::size_t marker_ = 0;
     // The last released bytes, enough to see a `<tool_call>` that is text.
@@ -206,7 +262,9 @@ private:
 // behavior. A `<tool_call>` wrapper opens a call only where the model wrote its token. Free output
 // also reads the wrapper-less agent-harness openers (`<function=...>`, `<invoke ...>`,
 // `<function_calls>`), which have no token of their own, by their spelling; a marker inside
-// Markdown code is text there, and `code` is the code state of the text before `output`.
+// Markdown code is text there, and `code` is the code state of the text before `output`. Calls the model wrote inside
+// a code span still open (SpanCalls) are calls when they parse strictly and nothing but calls follows: the model
+// ended its turn after them, or a call opened outside code.
 // `cut_short`: the generation was cut short (output or context budget, cancellation) rather than
 // ended by the model. Tolerant mode keeps a final call the end left inside its arguments only
 // then; otherwise such a call is returned as text with a truncated-tail diagnostic.
@@ -226,7 +284,9 @@ class ConstrainedToolStream;
 // Incrementally publishes bytes that are provably outside a possible terminal Qwen tool-call
 // suffix. Constrained output streams its calls as they are generated (take_call_deltas) and at
 // terminal time retains the completed ones across interruptions; free output publishes its calls at
-// terminal time and restores malformed regions verbatim.
+// terminal time and restores malformed regions verbatim. On both routes calls inside an open code span
+// wait for what follows them (SpanCalls): no grammar constrained them, so on the constrained route they
+// are calls only where the contract asks for nothing a grammar has to enforce (span_calls_failure).
 class ToolCallOutputDecoder {
 public:
     struct Terminal {
@@ -265,12 +325,22 @@ public:
 
 private:
     void append_region(GeneratedText content, std::size_t from);
+    // Appends the bytes a step released to `visible`, but for those of calls inside an open code span, which wait in
+    // span_text_; `token`: the step was at the model's `<tool_call>` token, quoted there.
+    void publish(std::string_view released, bool token, std::string& visible);
+    // A call opened outside code: the calls waiting in span_text_ right before it are calls too (they join its region,
+    // or on the constrained route its stream), or they are text and join `visible`.
+    void settle_span_calls(std::string& visible);
 
     std::shared_ptr<const ToolCallOutputContract> contract_;
     // The constrained route's calls, read as they arrive from the region's first token.
     std::unique_ptr<ConstrainedToolStream> stream_;
     // Where a call opens in the fed text (the bytes it holds publish as text or begin the region).
     CallMarkers markers_;
+    // The text from the calls inside an open code span on (CallMarkers::span_calls), withheld until what follows
+    // settles them, and the offsets in it at which a `<tool_call>` token starts.
+    std::string span_text_;
+    std::vector<std::size_t> span_tokens_;
     std::string tool_region_;
     // Offsets in tool_region_ at which a `<tool_call>` token starts.
     std::vector<std::size_t> region_tool_calls_;

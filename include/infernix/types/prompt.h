@@ -63,6 +63,9 @@ enum class ToolCallParseFallbackReason : std::uint8_t {
     // call whose closing tags were cut off at the region end. A structured response was still
     // produced, so this is surfaced for transparency, not as a fallback-to-text failure.
     TruncatedTail,
+    // A complete call inside a code span the model never closed, where the tool constraint did not hold, to a strict
+    // tool or beyond the one call the request allows: text, as nothing checked it.
+    UnconstrainedCall,
 };
 
 [[nodiscard]] inline constexpr const char*
@@ -82,6 +85,8 @@ tool_call_parse_fallback_reason_name(ToolCallParseFallbackReason reason) noexcep
         return "trailing_content";
     case ToolCallParseFallbackReason::TruncatedTail:
         return "truncated_tail";
+    case ToolCallParseFallbackReason::UnconstrainedCall:
+        return "unconstrained_call";
     }
     return "malformed_structure";
 }

@@ -768,9 +768,21 @@ a fence inside it), unless it continues the container's paragraph. Up to eight n
 read (consecutive quotes count as one); deeper ones are text. A marker at the start of a line or of a
 container's content (after at most three columns of indentation) is never inside a span opened on an
 earlier line: a response cannot know that such a backtick run is never closed (CommonMark then makes
-it text), and a stray backtick in a sentence before the call must not turn the call into text. Only
-the text before the marker decides, so streamed and complete responses agree. A marker after a closed
-fence, or after a sentence on the same line, still opens a call. So does the model's `<tool_call>` token
+it text), and a stray backtick in a sentence before the call must not turn the call into text. A marker
+after a closed fence, or after a sentence on the same line, still opens a call.
+
+The model's `<tool_call>` token after text on its line, inside a code span still open (``the stray ` first:<tool_call>``),
+waits for what follows it, since only a span that closes makes the call a quoted example. When the model ends its turn right
+after the complete call, or after more calls, they are calls; when its closing backticks, or any other text, come after
+the call's `</tool_call>`, everything is content, and so is a call the output limit, a stop string or a cancellation
+ended the response at. These calls are read strictly, with or without `--tolerant-tool-calls`, and need the model's own
+form (`<function=NAME>`, then its parameters). A stream sends nothing from the token on until this is settled, then the
+whole calls or the withheld text. No constraint held such a call while it was written, so on the constrained route
+below it stays content where it names a `strict` tool or is one more than a request without parallel calls takes. A call
+at the end of the response that stays content for one of these reasons, or because it does not parse, is logged at
+Warning severity.
+
+The model's `<tool_call>` token also opens a call
 straight after a fence's run (three or more backticks or tildes starting the line, nothing between), whether
 that run would open a fence or close the open one: the model closes its code on the call's line (a
 Qwen4-35B-A3B output closed a file it had shown that way, and its call was published as text), while a
@@ -921,7 +933,8 @@ while all declarations retain their original order in the prompt. Requests with 
 **basic structural constraints by default**, including ordinary `auto` calls without `strict`.
 The model can answer normally or start a tool call; a call must use the model's tool framing and a
 declared function name. A `<tool_call>` token inside Markdown code of the answer (the rules above)
-is a quoted example: the answer goes on as text and the token's spelling publishes as content.
+is a quoted example: the answer goes on as text and the token's spelling publishes as content, unless
+the code span around it never closes and the response ends with the call.
 While the model is thinking, the constraint refuses the `<tool_call>` token: a call written inside
 the thinking would never run, and the turn cannot end before the thinking closes, so the model
 closes its thinking first and calls after it.
@@ -3202,7 +3215,9 @@ On the unconstrained route a parameter named more than once in one call keeps it
 JSON object syntax, and counts once in `duplicate_parameters_repaired` for each repeat instead of
 demoting the call to text (a constrained call cannot repeat a name).
 Fallback reasons are `none`, `malformed_structure`, `invalid_tool_name`, `undeclared_tool`,
-`trailing_content`, and `truncated_tail`. `truncated_tail` occurs only with `--tolerant-tool-calls on`:
+`trailing_content`, `unconstrained_call`, and `truncated_tail`. `unconstrained_call` is a complete call inside a code
+span the model never closed, to a `strict` tool or beyond the one call the request allows, returned as text.
+`truncated_tail` occurs only with `--tolerant-tool-calls on`:
 with a nonzero `structured_call_count` the recovered calls were returned structurally (a discarded
 suffix or a call cut at the region end, a cut value without any part of its closer, or a cut inside
 the tag after a complete value), and with none the region was returned as text.

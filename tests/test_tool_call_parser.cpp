@@ -1819,8 +1819,6 @@ int test_markdown_quoted_calls() {
     const std::vector<std::string> quoted{
         "Format:\n```xml\n" + call + "\n```\nDone.", "Format:\n~~~\n" + call + "\n~~~\nDone.",
         "Use `" + call + "` like this.", "```\n" + call,
-        // A stray backtick on the call's own line still opens a span there.
-        "Let me use `run_commands " + call,
         "Text\n\n```python\nx = 1\n```\n```\n" + call,
         // A shorter run, or a run with an info string, does not close a fence (Strata #4702).
         "````markdown\n```xml\n" + call + "\n```\n````\nDone.", "```\n```python\n" + call + "\n```",
@@ -1916,6 +1914,172 @@ int test_markdown_quoted_calls() {
         const Outcome both      = outcome(contract, mixed, tolerant);
         failures += check(both.first == 1 && both.second.starts_with("Example:\n```\n<tool_call>"),
                           "a quoted example before a real call was not kept as text" + route);
+    }
+    return failures;
+}
+
+// A call after a stray backtick on its own line (GitHub #123: the model quoted code that holds a backtick, then called)
+// is inside a code span only if the span closes. It is a call when the model ends its turn right after it, or after
+// more calls, and text when anything else follows: its closing backticks, prose, a cut. Every chunking of the free and
+// the constrained route agrees with the whole output, and no byte of what stays text is lost.
+int test_calls_in_open_code_span() {
+    const std::vector<std::string> definitions = {
+        tool_definition("write", Json{{"path", Json{{"type", "string"}}}})};
+    const auto free_contract = contract_from_definitions(definitions);
+    const auto constrained   = fi::select_tool_call_contract(free_contract, infernix::ToolChoice{});
+    const auto call          = tool_call("write", {{"path", "/tmp/a.txt"}});
+    const auto second        = tool_call("write", {{"path", "/tmp/b.txt"}});
+    using Contract           = std::shared_ptr<const fi::ToolCallOutputContract>;
+    using Finish             = infernix::FinishReason;
+    struct Outcome {
+        std::string content;
+        std::vector<std::string> paths; // each call's path argument
+        std::string reason;
+
+        bool operator==(const Outcome&) const = default;
+    };
+    const auto outcome_of = [](std::string content, const std::vector<infernix::GeneratedToolCall>& calls,
+                               const infernix::ToolCallParseDiagnostics& diagnostics) {
+        Outcome out{std::move(content), {}, infernix::tool_call_parse_fallback_reason_name(diagnostics.fallback_reason)};
+        for (const auto& made : calls) { out.paths.push_back(Json::parse(made.arguments_json).value("path", "")); }
+        return out;
+    };
+    const auto run = [&](const Contract& contract, const std::string& text, bool tolerant, std::size_t width,
+                         Finish finish = Finish::StopToken) {
+        fi::ToolCallOutputDecoder decoder(contract, 64, tolerant);
+        std::string content;
+        std::vector<std::string> streamed; // the constrained route's steps, per call
+        const auto take = [&] {
+            for (const auto& delta : decoder.take_call_deltas()) {
+                if (delta.index == streamed.size()) { streamed.emplace_back(); }
+                streamed.at(delta.index) += delta.arguments;
+            }
+        };
+        for (std::size_t at = 0; at < text.size(); at += width) {
+            content += feed(decoder, text, at, width);
+            take();
+        }
+        auto terminal = decoder.finish(finish);
+        take();
+        // Streamed calls are the result's, in order (the protocol encoders require it).
+        bool matches = streamed.empty() || streamed.size() == terminal.tool_calls.size();
+        for (std::size_t at = 0; matches && at < streamed.size(); ++at) {
+            matches = streamed[at] == terminal.tool_calls[at].arguments_json;
+        }
+        Outcome out = outcome_of(content + terminal.content, terminal.tool_calls, terminal.diagnostics);
+        if (!matches) { out.reason = "streamed calls differ"; }
+        return out;
+    };
+    int failures         = 0;
+    const auto describe  = [](const Outcome& out) {
+        std::string text = "[" + out.content + "] " + out.reason;
+        for (const std::string& path : out.paths) { text += " " + path; }
+        return text;
+    };
+    // The whole parse and every chunking give `wanted`.
+    const auto expect = [&](const Contract& contract, bool tolerant, const std::string& text, const Outcome& wanted) {
+        const std::string route = contract->constrained ? " (constrained): " : tolerant ? " (tolerant): " : " (strict): ";
+        const auto whole  = parse(text, 64, *contract, tolerant);
+        const Outcome got = outcome_of(whole.content, whole.tool_calls, whole.diagnostics);
+        failures += check(got == wanted, "whole output" + route + text + "\n  gave " + describe(got));
+        for (const std::size_t width : {std::size_t{1}, std::size_t{2}, std::size_t{5}, std::size_t{11}, std::size_t{64}, text.size()}) {
+            const Outcome part = run(contract, text, tolerant, width);
+            failures += check(part == wanted, "chunks of " + std::to_string(width) + route + text + "\n  gave " + describe(part));
+        }
+    };
+    const std::string a = "/tmp/a.txt", b = "/tmp/b.txt";
+    // The text before the call, as reported and in other shapes: an unpaired run after a pair, a run alone, one right
+    // before the token, a longer run, one opened on an earlier line, one inside a list item.
+    const std::vector<std::string> before{
+        "4. Need to check the suspicious content on line 435 (`\\`b_int`) - probably a read artifact, but let's verify:",
+        "I will check the stray ` on line 435 now:", "`", "Then ``run it:", "Let me use `run_commands",
+        "Let me use `run_commands to check.\nNow:", "- Step `one:"};
+    const std::vector<std::pair<Contract, bool>> routes{{free_contract, false}, {free_contract, true}, {constrained, false}};
+    for (const auto& [contract, tolerant] : routes) {
+        for (const std::string& text : before) {
+            expect(contract, tolerant, text + call, {text, {a}, "none"});
+            expect(contract, tolerant, text + "  " + call + "\n", {text, {a}, "none"});
+            // More calls: joined on the line (inside the span too), or on the next one (outside any span).
+            expect(contract, tolerant, text + call + second, {text, {a, b}, "none"});
+            expect(contract, tolerant, text + call + "\n" + second, {text, {a, b}, "none"});
+        }
+        const std::string stray = "Fix the ` first:";
+        // A backtick in a value closes no quoted example: the call goes on, and the turn ends after it.
+        expect(contract, tolerant, stray + tool_call("write", {{"path", "`date`.txt"}}), {stray, {"`date`.txt"}, "none"});
+        // A quoted example, then the real call.
+        const std::string example = "Use `" + call + "` like this. Now for real:";
+        expect(contract, tolerant, example + second, {example, {b}, "none"});
+        expect(contract, tolerant, example + "\n" + second, {example, {b}, "none"});
+        expect(contract, tolerant, "Write `<tool_call>` before a call:" + call, {"Write `<tool_call>` before a call:", {a}, "none"});
+        // What follows makes it text again: its closing backticks, prose, a fence's end.
+        for (const std::string& text :
+             std::vector<std::string>{"Use `" + call + "`", "Use `" + call + "`.", stray + call + " Done.", stray + call + "\n\nDone.",
+              "Write `<tool_call>` before a call.", "```\n" + call, "``` " + call, "Example:\n\n    " + call}) {
+            expect(contract, tolerant, text, {text, {}, "none"});
+        }
+        // A call the span leaves unfinished, or to no declared tool, stays text and says why.
+        const std::string cut = stray + call.substr(0, call.find("</function>"));
+        expect(contract, tolerant, cut, {cut, {}, "malformed_structure"});
+        const std::string unknown = stray + tool_call("remove", {{"path", a}});
+        expect(contract, tolerant, unknown, {unknown, {}, "undeclared_tool"});
+        // Only the model's own end shows that no closing backticks were to come.
+        for (const Finish finish : {Finish::OutputLimit, Finish::ContextCapacity, Finish::Cancelled, Finish::StopString}) {
+            for (const std::size_t width : {std::size_t{1}, std::size_t{7}, std::size_t{4096}}) {
+                const Outcome got = run(contract, stray + call, tolerant, width, finish);
+                failures += check(got == Outcome{stray + call, {}, "none"}, "a cut turn's call in a span: " + describe(got));
+            }
+        }
+        // The text before the call streams; from the call's token on it waits, and a refuted call comes back whole.
+        fi::ToolCallOutputDecoder decoder(contract, 64, tolerant);
+        failures += check(feed(decoder, stray) == stray && feed(decoder, call).empty() && feed(decoder, "`.") == call + "`.",
+                          "a call in an open span was published before what follows it settled it");
+    }
+    // The constrained route's grammar did not hold such a call: a request that takes one call takes the one call it
+    // makes, and the one its grammar held over one in a span.
+    infernix::ToolChoice single;
+    single.parallel       = false;
+    const auto one        = fi::select_tool_call_contract(free_contract, single);
+    const std::string say = "Fix the ` first:";
+    expect(one, false, say + call, {say, {a}, "none"});
+    expect(one, false, say + call + second, {say + call + second, {}, "unconstrained_call"});
+    for (const std::size_t width : {std::size_t{1}, std::size_t{7}, std::size_t{4096}}) {
+        const Outcome got = run(one, say + call + "\n" + second, false, width);
+        failures += check(got == Outcome{say + call, {b}, "unconstrained_call"}, "a second call without parallel calls: " + describe(got));
+    }
+    // A strict tool's values were promised to match its schema, which nothing checked here.
+    const auto strict = fi::select_tool_call_contract(
+        contract_from_definitions({Json{{"type", "function"},
+                                        {"function", Json{{"name", "write"},
+                                                          {"strict", true},
+                                                          {"parameters", Json{{"type", "object"},
+                                                                              {"properties", Json{{"path", Json{{"type", "string"}}}}},
+                                                                              {"required", Json::array({"path"})},
+                                                                              {"additionalProperties", false}}}}}}
+                                       .dump()}),
+        infernix::ToolChoice{});
+    expect(strict, false, say + call, {say + call, {}, "unconstrained_call"});
+    for (const std::size_t width : {std::size_t{1}, std::size_t{7}, std::size_t{4096}}) {
+        const Outcome got = run(strict, say + call + "\n" + second, false, width);
+        failures += check(got == Outcome{say + call, {b}, "unconstrained_call"}, "a strict call after one in a span: " + describe(got));
+    }
+    // An answer the client began: the call its prefix left open in a span is completed, its bytes published once at
+    // most; whole calls in the prefix are the client's text and never run.
+    for (const auto& contract : {free_contract, constrained}) {
+        const std::string opened = say + call.substr(0, call.find("a.txt"));
+        const std::string rest   = call.substr(call.find("a.txt"));
+        for (const std::string& tail : {std::string(), std::string("` is the format.")}) {
+            fi::ToolCallOutputDecoder decoder(contract, 64);
+            decoder.initialize_continuation(opened);
+            std::string content = feed(decoder, rest + tail);
+            const auto terminal = decoder.finish();
+            content += terminal.content;
+            failures += check(tail.empty() ? content.empty() && terminal.tool_calls.size() == 1
+                                           : content == rest + tail && terminal.tool_calls.empty(),
+                              "a call the prefix left open in a span: [" + content + "]");
+        }
+        fi::ToolCallOutputDecoder decoder(contract, 64);
+        decoder.initialize_continuation(say + call);
+        failures += check(decoder.finish().tool_calls.empty(), "a whole call of the client's prefix ran");
     }
     return failures;
 }
@@ -3033,6 +3197,7 @@ int run_tests() {
     failures += test_damaged_parameter_opener();
     failures += test_open_reasoning_recovery();
     failures += test_markdown_quoted_calls();
+    failures += test_calls_in_open_code_span();
     failures += test_quoted_call_closers();
     failures += test_quoted_calls_in_a_value_never_run();
     failures += test_closing_lines_then_a_quoted_call();

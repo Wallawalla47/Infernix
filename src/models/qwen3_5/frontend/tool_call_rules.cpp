@@ -151,7 +151,8 @@ std::shared_ptr<const ToolMasks> make_tool_masks(const std::vector<std::string>&
 // index gives a finite name set's tokens, and the tokens either leaves to the request's state are read here.
 // `quotes`: in the answer's free text, a `<tool_call>` token inside Markdown code is a quoted example
 // (MarkdownCodeTracker::quotes_token, as the parser reads it): the text goes on; elsewhere, straight after a fence run
-// included, it opens a call. Masking the token there instead would change what the model writes.
+// included, it opens a call. Masking the token there instead would change what the model writes. A call written after
+// a token quoted by a code span that never closes is read by the decoder alone (SpanCalls): its bytes are free text here.
 class ToolCallRules final : public text::GrammarStateConstraint {
 public:
     ToolCallRules(std::shared_ptr<const CallFramingTable> table, std::shared_ptr<const ToolMasks> masks,

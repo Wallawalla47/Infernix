@@ -22,7 +22,6 @@ using NormalizationPolicy = Contract::NormalizationPolicy;
 using SchemaType          = Contract::SchemaType;
 using TypeSet             = Contract::TypeSet;
 
-constexpr std::string_view kToolClose     = "</tool_call>";
 // The closers of the calls bare markers open (CallMarkers::bare_close names the one for its marker).
 constexpr std::string_view kFunctionClose      = "</function>";
 constexpr std::string_view kInvokeClose        = "</invoke>";
@@ -1345,6 +1344,9 @@ ParsedToolCallOutput fallback(std::string_view text, ToolCallParseDiagnostics di
 // tokenizer encodes a literal `<tool_call>` as the token, so a document or a command that quotes a call holds one,
 // and a value the output cut runs to its end. Retrying there ran the quoted call. A call the model abandoned inside
 // a value and wrote again is text too: the abandoned value holds it.
+// Calls inside a code span still open (SpanCalls) are a candidate of their own, span(), where nothing but white space
+// separates them from the next opener outside code or from the output's end; the opener is the next candidate. A call
+// such a span left unfinished at the output's end is one too, so that its failure is reported.
 class CallCandidates {
 public:
     CallCandidates(GeneratedText output, CallMarkers markers) : output_(output), markers_(std::move(markers)) {}
@@ -1356,16 +1358,21 @@ public:
             while (token_ < tokens.size() && tokens[token_] < pos_) { ++token_; }
             const bool token = token_ < tokens.size() && tokens[token_] == pos_;
             open_            = markers_.step(output_.text[pos_], token, nullptr);
-            if (open_ == CallMarkers::Open::Token) { return pos_; }
+            if (open_ == CallMarkers::Open::Token) { return span_or(pos_); }
             if (open_ == CallMarkers::Open::Bare) { return pos_ + 1 - markers_.held_marker(); }
         }
-        return std::string_view::npos;
+        return span_or(std::string_view::npos);
     }
+
+    // Whether the last candidate is calls inside an open code span, and the opener after them (npos: the output ends).
+    [[nodiscard]] bool span() const noexcept { return span_; }
+    [[nodiscard]] std::size_t opener() const noexcept { return opener_; }
 
     // Declines the last candidate, whose region read the parameter values `values`, and returns the next one outside
     // every value a declined region read; `bare`: whether bare openers are still candidates.
     std::size_t retry(bool bare, std::span<const ValueSpan> values) {
-        quoted_.insert(quoted_.end(), values.begin(), values.end());
+        // What a span's calls read says nothing about the opener after them, which is no part of the span.
+        if (!span_) { quoted_.insert(quoted_.end(), values.begin(), values.end()); }
         std::size_t candidate = decline(bare);
         while (candidate != std::string_view::npos &&
                std::any_of(quoted_.begin(), quoted_.end(),
@@ -1376,7 +1383,20 @@ public:
     }
 
 private:
+    std::size_t span_or(std::size_t opener) {
+        const SpanCalls& calls = markers_.span_calls();
+        span_ = calls.complete() || (calls.inside() && opener == std::string_view::npos);
+        if (!span_) { return opener; }
+        opener_ = opener;
+        return pos_ - calls.size() + calls.lead();
+    }
+
     std::size_t decline(bool bare) {
+        if (span_) {
+            span_ = false;
+            markers_.clear_span_calls();
+            return opener_;
+        }
         if (open_ == CallMarkers::Open::Token) {
             const std::string_view token = output_.text.substr(pos_, kToolCallOpen.size());
             markers_.decline(bare, token, nullptr);
@@ -1393,6 +1413,8 @@ private:
     std::vector<ValueSpan> quoted_; // the values declined regions read
     std::size_t pos_            = 0;
     std::size_t token_          = 0;
+    std::size_t opener_         = std::string_view::npos;
+    bool span_                  = false;
     CallMarkers::Open open_     = CallMarkers::Open::None;
 };
 
@@ -1418,6 +1440,24 @@ void publish_structured_calls(ParsedToolCallOutput& out, const std::vector<RawTo
     out.diagnostics.required_arguments_missing    = calls_missing_required(contract, out.tool_calls);
     out.diagnostics.structured_call_count = static_cast<std::uint32_t>(out.tool_calls.size());
     out.is_tool_call_response             = true;
+}
+
+// Why the calls the model wrote inside a code span still open stay text (None: they are calls). `region` is theirs
+// alone and starts `base` bytes into the text the offsets `tokens` count from; `more`: another call follows them. They
+// parse strictly. On the constrained route no grammar held them, so a strict tool's call stays text (its values were
+// promised to match its schema), and so do more calls than a request without parallel calls takes.
+FallbackReason span_calls_failure(std::string_view region, std::span<const std::size_t> tokens, std::size_t base,
+                                  std::size_t max_tool_name_length, const Contract& contract, bool more) {
+    std::vector<RawToolCall> calls;
+    const FallbackReason failure =
+        QwenToolRegionParser(region, tokens, base, max_tool_name_length, contract, false).parse(calls);
+    if (failure != FallbackReason::None || !contract.constrained) { return failure; }
+    const bool strict = std::any_of(calls.begin(), calls.end(), [&](const RawToolCall& call) {
+        const Contract::Tool* tool = find_tool_contract(contract, call.name);
+        return tool != nullptr && tool->strict;
+    });
+    return strict || (!contract.parallel && (more || calls.size() > 1)) ? FallbackReason::UnconstrainedCall
+                                                                        : FallbackReason::None;
 }
 
 // A turn that ended inside its thinking can hold the calls it meant to make. Accept the earliest
@@ -1455,20 +1495,90 @@ void append_json_string_body(std::string& out, std::string_view text) {
 
 } // namespace
 
+void SpanCalls::open(std::size_t lead) noexcept {
+    clear();
+    state_ = State::Token;
+    lead_  = lead;
+    size_  = lead;
+}
+
+void SpanCalls::open_next() noexcept {
+    state_   = State::Token;
+    matched_ = 0;
+}
+
+void SpanCalls::step(char byte) noexcept {
+    if (state_ == State::None) { return; }
+    ++size_;
+    // Reads `literal`, after white space where nothing of it is read yet: true once it is whole.
+    const auto literal = [&](std::string_view text) {
+        if (matched_ == 0 && is_format_whitespace(byte)) { return false; }
+        if (byte != text[matched_]) {
+            clear();
+            return false;
+        }
+        return ++matched_ == text.size();
+    };
+    const auto enter = [&](State state) {
+        state_   = state;
+        matched_ = 0;
+    };
+    switch (state_) {
+    case State::None: return;
+    case State::Token:
+        if (++matched_ == kToolCallOpen.size()) { enter(State::Function); }
+        return;
+    case State::Function:
+        if (literal("<function=")) { enter(State::Name); }
+        return;
+    case State::Name:
+        if (function_name_byte(byte)) {
+            matched_ = 1; // the name is not empty
+        } else if (byte == '>' && matched_ != 0) {
+            enter(State::Tag);
+            closing_ = false;
+        } else {
+            clear();
+        }
+        return;
+    case State::Tag:
+        if (matched_ == 1) { closing_ = byte == '/'; }
+        if (literal(closing_ ? kFunctionClose : std::string_view("<parameter"))) { enter(State::Body); }
+        return;
+    case State::Body:
+        // `<` starts the closer and occurs nowhere else in it.
+        matched_ = byte == kToolClose[matched_] ? static_cast<std::uint8_t>(matched_ + 1) : byte == '<' ? 1 : 0;
+        if (matched_ == kToolClose.size()) { enter(State::Closed); }
+        return;
+    case State::Closed:
+        if (!is_format_whitespace(byte)) { clear(); }
+        return;
+    }
+}
+
 CallMarkers::Open CallMarkers::step(char byte, bool token, std::string* text) {
     if (token) {
         // The model's `<tool_call>` token: a bare-marker prefix held before it was text.
         if (marker_ != 0) { release_held(text); }
-        if (!quoted(true)) { return Open::Token; }
-        // Quoted: its bytes continue as ordinary text below.
+        if (!quotes_) { return Open::Token; }
+        const MarkdownCodeTracker before = code_before_marker();
+        if (!before.quotes_token()) { return Open::Token; }
+        // Quoted: its bytes continue as ordinary text below. Inside a code span still open they may be a call's.
+        if (span_calls_.complete()) {
+            span_calls_.open_next();
+        } else if (!span_calls_.inside() && before.token_in_open_span()) {
+            span_calls_.open(held_.size());
+            span_calls_code_ = code_;
+        }
     }
+    span_calls_.step(byte);
     if (marker_ != 0) {
         held_.push_back(byte);
         ++marker_;
         const std::string_view tag = std::string_view(held_).substr(held_.size() - marker_);
         if (matches_bare_marker(tag)) {
             // Quoted, or inside a `<tool_call>` that is text: text.
-            if (quoted(false) || after_text_wrapper()) {
+            if ((quotes_ && code_before_marker().in_code()) || after_text_wrapper()) {
                 release_held(text);
                 return Open::None;
             }
@@ -1492,6 +1602,7 @@ CallMarkers::Open CallMarkers::step(char byte, bool token, std::string* text) {
 }
 
 void CallMarkers::decline(bool bare, std::string_view token_bytes, std::string* text) {
+    span_calls_.clear();
     release_held(text);
     release(token_bytes, text);
     if (!token_bytes.empty()) { tail_size_ = 0; }
@@ -1528,11 +1639,10 @@ void CallMarkers::release_held(std::string* text) {
     marker_ = 0;
 }
 
-bool CallMarkers::quoted(bool token) const {
-    if (!quotes_) { return false; }
-    MarkdownCodeTracker before_marker = code_;
-    before_marker.feed(std::string_view(held_).substr(0, held_.size() - marker_));
-    return token ? before_marker.quotes_token() : before_marker.in_code();
+MarkdownCodeTracker CallMarkers::code_before_marker() const {
+    MarkdownCodeTracker before = code_;
+    before.feed(std::string_view(held_).substr(0, held_.size() - marker_));
+    return before;
 }
 
 bool CallMarkers::after_text_wrapper() const noexcept {
@@ -1547,6 +1657,7 @@ std::string_view CallMarkers::bare_close() const noexcept {
 
 void CallMarkers::enter_call() noexcept {
     if (quotes_ && held_.empty()) { code_.enter_call(); }
+    span_calls_.clear();
     held_.clear();
     marker_    = 0;
     tail_size_ = 0;
@@ -1568,6 +1679,18 @@ public:
 
     explicit ConstrainedToolStream(const Contract& contract)
         : contract_(contract), framing_(contract.joined_calls) {}
+
+    // Calls right before the region, read without it (SpanCalls): each is published whole, before the region's first.
+    void prepend(ParsedToolCallOutput calls) {
+        for (GeneratedToolCall& call : calls.tool_calls) {
+            deltas_.push_back(ToolCallDelta{.index     = static_cast<std::uint32_t>(calls_.size()),
+                                            .name      = call.name,
+                                            .arguments = call.arguments_json,
+                                            .complete  = true});
+            calls_.push_back(std::move(call));
+        }
+        diagnostics_ = calls.diagnostics;
+    }
 
     // The next region bytes; the region starts at its first `<tool_call>` token, and `tokens` are the
     // offsets in `bytes` at which a `<tool_call>` token starts.
@@ -1821,7 +1944,6 @@ ParsedToolCallOutput parse_qwen_tool_call_output(GeneratedText output,
     if (candidate == std::string::npos) { return fallback(source); }
 
     ParsedToolCallOutput out;
-    out.diagnostics.marker_seen = true;
 
     // Generated prose can quote a tool-call marker before the real turn. Try the first marker, then
     // each later `<tool_call>` token, and accept the first region that parses; earlier markers
@@ -1834,10 +1956,26 @@ ParsedToolCallOutput parse_qwen_tool_call_output(GeneratedText output,
     FallbackReason first_failure           = FallbackReason::MalformedStructure;
     bool first_failure_recorded            = false;
     while (candidate != std::string::npos) {
+        // Calls inside a code span still open are calls when nothing but calls follows, read strictly: the model ended
+        // its turn after them (a cut leaves open whether the span's closing backticks came next), or a call opened
+        // outside code.
+        const bool span         = candidates.span();
+        const std::size_t after = candidates.opener();
+        if (span && after == std::string::npos && cut_short) {
+            candidate = candidates.retry(false, {});
+            continue;
+        }
+        out.diagnostics.marker_seen = true;
         std::vector<RawToolCall> calls;
         QwenToolRegionParser parser(source.substr(candidate), output.tool_call_tokens, candidate,
-                                    max_tool_name_length, contract, tolerant, cut_short);
-        const FallbackReason failure = parser.parse(calls);
+                                    max_tool_name_length, contract, tolerant && !span, cut_short);
+        FallbackReason failure = FallbackReason::None;
+        if (span) {
+            const std::size_t end = std::min(after, source.size());
+            failure = span_calls_failure(source.substr(candidate, end - candidate), output.tool_call_tokens, candidate,
+                                         max_tool_name_length, contract, after != std::string::npos);
+        }
+        if (failure == FallbackReason::None) { failure = parser.parse(calls); }
         if (failure == FallbackReason::None ||
             (failure == FallbackReason::TruncatedTail && !calls.empty())) {
             accepted          = candidate;
@@ -1855,6 +1993,7 @@ ParsedToolCallOutput parse_qwen_tool_call_output(GeneratedText output,
         // quotes) must not re-read a truncated call.
         candidate = candidates.retry(false, parser.value_spans());
     }
+    if (!out.diagnostics.marker_seen) { return fallback(source); }
     if (accepted == std::string::npos) {
         // No region parsed. A truncated tail that kept no call carries no arguments either, so
         // the response is returned as text with the first region's reason recorded.
@@ -1895,6 +2034,52 @@ void ToolCallOutputDecoder::append_region(GeneratedText content, std::size_t fro
     tool_region_.append(content.text.substr(from));
 }
 
+void ToolCallOutputDecoder::publish(std::string_view released, bool token, std::string& visible) {
+    const SpanCalls& calls = markers_.span_calls();
+    if (!calls.active() && span_text_.empty()) {
+        visible.append(released);
+        return;
+    }
+    span_text_.append(released);
+    // The calls' bytes released so far stay (the ones still held follow them); any before them are text.
+    const std::size_t keep = calls.active() ? calls.size() - markers_.held().size() : 0;
+    if (const std::size_t text = span_text_.size() - keep; text != 0) {
+        visible.append(span_text_, 0, text);
+        span_text_.erase(0, text);
+        std::erase_if(span_tokens_, [&](std::size_t at) { return at < text; });
+        for (std::size_t& at : span_tokens_) { at -= text; }
+    }
+    // The token's first byte is the last one stepped, released or (on free output, where `<` may begin a bare marker) held.
+    if (token && calls.active()) { span_tokens_.push_back(calls.size() - 1); }
+}
+
+void ToolCallOutputDecoder::settle_span_calls(std::string& visible) {
+    std::string text                = std::exchange(span_text_, {});
+    std::vector<std::size_t> tokens = std::exchange(span_tokens_, {});
+    if (markers_.span_calls().complete()) {
+        if (!contract_->constrained) {
+            // The parse at the output's end reads them with the call that follows.
+            region_code_       = markers_.span_calls_code();
+            tool_region_       = std::move(text);
+            region_tool_calls_ = std::move(tokens);
+            return;
+        }
+        ParsedToolCallOutput calls;
+        calls.diagnostics.fallback_reason = FallbackReason::UnconstrainedCall; // one call is taken: the one that opened
+        if (contract_->parallel) {
+            text.append(markers_.held());
+            calls = parse_qwen_tool_call_output({text, tokens}, max_tool_name_length_, *contract_, false,
+                                                markers_.span_calls_code());
+            text.resize(text.size() - markers_.held().size());
+        }
+        const bool taken = calls.is_tool_call_response;
+        stream_          = std::make_unique<ConstrainedToolStream>(*contract_);
+        stream_->prepend(std::move(calls)); // no calls, but why, where they are text
+        if (taken) { return; }
+    }
+    visible.append(text);
+}
+
 std::string ToolCallOutputDecoder::feed(GeneratedText content) {
     if (finished_) { throw std::logic_error("tool-call output decoder is already finished"); }
     const std::string_view text = content.text;
@@ -1911,14 +2096,18 @@ std::string ToolCallOutputDecoder::feed(GeneratedText content) {
     // Markdown code is quoted text on both routes: the constrained grammar's companion keeps such a `<tool_call>`
     // token in the answer text (tool_call_rules.cpp).
     std::string visible;
+    std::string released;
     auto token = content.tool_call_tokens.begin();
     for (std::size_t index = 0; index < text.size(); ++index) {
         while (token != content.tool_call_tokens.end() && *token < index) { ++token; }
         const bool at_token = token != content.tool_call_tokens.end() && *token == index;
-        const CallMarkers::Open open = markers_.step(text[index], at_token, &visible);
+        released.clear();
+        const CallMarkers::Open open = markers_.step(text[index], at_token, &released);
+        publish(released, at_token && open == CallMarkers::Open::None, visible);
         if (open == CallMarkers::Open::None) { continue; }
-        region_code_     = markers_.code();
-        tool_region_     = markers_.take_held();
+        region_code_ = markers_.code();
+        settle_span_calls(visible);
+        tool_region_ += markers_.take_held();
         saw_tool_marker_ = true;
         if (open == CallMarkers::Open::Bare) {
             append_region(content, index + 1);
@@ -1927,7 +2116,7 @@ std::string ToolCallOutputDecoder::feed(GeneratedText content) {
         append_region(content, index);
         // A constrained region opens only at the token its grammar emits.
         if (contract_->constrained) {
-            stream_ = std::make_unique<ConstrainedToolStream>(*contract_);
+            if (!stream_) { stream_ = std::make_unique<ConstrainedToolStream>(*contract_); }
             const std::size_t first = region_tool_calls_.front();
             std::vector<std::size_t> tokens;
             for (const std::size_t at : region_tool_calls_) { tokens.push_back(at - first); }
@@ -1973,7 +2162,14 @@ void ToolCallOutputDecoder::initialize_continuation(std::string_view prefix) {
             throw RequestError(RequestErrorKind::InvalidToolConstraint,
                                "tool continuation must contain no completed calls");
     }
-    continuation_withheld_bytes_ = markers_.held().size() + tool_region_.size();
+    // Whole calls the client wrote inside an open code span are the text of the answer it continues, never the model's
+    // calls; one it left open there may be.
+    if (markers_.span_calls().complete()) {
+        markers_.clear_span_calls();
+        span_text_.clear();
+        span_tokens_.clear();
+    }
+    continuation_withheld_bytes_ = markers_.held().size() + span_text_.size() + tool_region_.size();
 }
 
 ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish(FinishReason reason,
@@ -2017,9 +2213,18 @@ ToolCallOutputDecoder::Terminal ToolCallOutputDecoder::finish(FinishReason reaso
 
     // A call the end left inside its arguments is a truncation only when the generation was cut
     // short; a turn the model ended there (a stop token or a stop string) wrote no complete call.
-    const bool cut_short = reason == FinishReason::OutputLimit ||
-                           reason == FinishReason::ContextCapacity ||
-                           reason == FinishReason::Cancelled;
+    bool cut_short = reason == FinishReason::OutputLimit ||
+                     reason == FinishReason::ContextCapacity ||
+                     reason == FinishReason::Cancelled;
+    // Calls inside an open code span that the output ends with are its only region, on both routes, and only the end
+    // of the model's own turn makes them calls.
+    if (!saw_tool_marker_ && markers_.span_calls().active()) {
+        region_code_       = markers_.span_calls_code();
+        tool_region_       = std::exchange(span_text_, {}) + markers_.take_held();
+        region_tool_calls_ = std::exchange(span_tokens_, {});
+        saw_tool_marker_   = true;
+        cut_short          = reason != FinishReason::StopToken;
+    }
     ParsedToolCallOutput parsed =
         parse_qwen_tool_call_output({tool_region_, region_tool_calls_}, max_tool_name_length_,
                                     *contract_, tolerant_, region_code_, cut_short);

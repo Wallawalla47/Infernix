@@ -4345,6 +4345,44 @@ int test_tool_call_marker_by_token_identity() {
     return failures;
 }
 
+// A turn that ends right after a call behind a stray backtick on its line publishes the call (GitHub #123), on both
+// routes and in rounds of any width; a `</think>` token in the call's value is the value's, as in any call.
+int test_call_in_open_code_span() {
+    const Frontend frontend = make_frontend(resources());
+    infernix::PromptInput input;
+    input.messages.push_back({.role  = infernix::ChatRole::User,
+                              .parts = {{.kind = infernix::MessagePartKind::Text, .text = "x"}}});
+    input.options.enable_thinking = false;
+    input.options.tool_jsons.push_back(
+        R"({"type":"function","function":{"name":"bash","parameters":{"type":"object","properties":{"command":{"type":"string"}}}}})");
+    const auto prompt           = frontend.prepare(std::move(input));
+    const infernix::TokenId eos = frontend.default_stop_policy().token_ids.front();
+    const std::string before    = "Check line 435 (`\\`b_int`) first:";
+
+    int failures = 0;
+    for (const auto mode : {infernix::ToolConstraintMode::Automatic, infernix::ToolConstraintMode::Basic}) {
+        infernix::ToolChoice choice;
+        choice.constraints      = mode;
+        const auto make_session = [&] {
+            return frontend.make_output_session(prompt, {}, infernix::OutputOptions{.tool_name_max_length = 64}, {}, {},
+                                                choice);
+        };
+        std::vector<infernix::TokenId> tokens = fixture_tokens(before);
+        const auto append = [&](const std::vector<infernix::TokenId>& more) { tokens.insert(tokens.end(), more.begin(), more.end()); };
+        append(fixture_tokenizer().encode("<tool_call>\n<function=bash>\n<parameter=command>\ngrep "));
+        tokens.push_back(kFixtureThinkCloseToken);
+        append(fixture_tokenizer().encode(" t.jinja\n</parameter>\n</function>\n</tool_call>"));
+        tokens.push_back(eos);
+        for (const std::size_t round : {0U, 1U, 3U}) {
+            const Published turn = publish_rounds(make_session, tokens, round);
+            failures += check(turn.content == before &&
+                                  turn.calls == std::vector<std::string>{R"(bash {"command":"grep </think> t.jinja"})"},
+                              ("a call after a stray backtick on its line was published as text: [" + turn.content + "]").c_str());
+        }
+    }
+    return failures;
+}
+
 int test_thinking_budget_control(const Frontend& frontend) {
     auto prompt = thinking_prompt(frontend);
     infernix::StopPolicy stop;
@@ -5971,6 +6009,7 @@ int main() try {
     failures += test_tool_marker_after_quoted_marker();
     failures += test_open_reasoning_tool_recovery();
     failures += test_tool_call_marker_by_token_identity();
+    failures += test_call_in_open_code_span();
     failures += test_stop_strings_skip_tool_calls();
     failures += test_stop_strings_follow_call_openers();
     failures += test_stop_strings_skip_quoted_calls();

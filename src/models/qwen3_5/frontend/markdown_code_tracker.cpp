@@ -389,6 +389,18 @@ bool MarkdownCodeTracker::quotes_token() const noexcept {
     return !next.after_fence_run() && next.leaf_in_code();
 }
 
+bool MarkdownCodeTracker::token_in_open_span() const noexcept {
+    MarkdownCodeTracker next = *this;
+    (void)next.structure('<');
+    if (next.fence_ != '\0' || next.after_fence_run() || !next.leaf_in_code()) { return false; }
+    switch (next.line_) {
+    case Line::Indent:
+    case Line::Indented: return false;
+    case Line::Info: return next.run_char_ != '~' && next.info_backtick_;
+    default: return true;
+    }
+}
+
 void MarkdownCodeTracker::enter_call() noexcept {
     if (!after_fence_run()) { return; }
     // The run is no fence and no code span (its backticks were counted as a span's run), or it closed the
