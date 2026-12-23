@@ -22,7 +22,7 @@ import time
 import numpy as np
 import torch
 
-from .files import publish_json, refuse_inputs_as_output
+from .files import model_inputs, publish_json, refuse_inputs_as_output
 from .weights import Weights
 
 
@@ -69,7 +69,7 @@ def main(argv: list[str] | None = None) -> int:
         torch.set_num_threads(args.threads)
     capture_meta = Path(str(args.capture) + ".json")
     if args.out:
-        refuse_inputs_as_output(args.out, [capture_meta, Path(str(args.capture) + ".f32"),
+        refuse_inputs_as_output(args.out, [capture_meta, Path(str(args.capture) + ".f32"), *model_inputs(args.artifact),
                                            *(p for p in args.dump.glob("*") if p.is_file())])
     meta = json.loads(capture_meta.read_text(encoding="utf-8"))
     if not meta["sequences"] or meta["sequences"][0]["index"] != args.sequence:
