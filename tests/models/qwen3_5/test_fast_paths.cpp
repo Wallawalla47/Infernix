@@ -792,6 +792,23 @@ int main() {
                                                           GateUpFormat::Nvfp4} &&
                               orcarouter == nvidia && nvidia_16 == nvfp4_16 && ninfer_16 == nvfp4_16,
                           "the NVFP4 27Bs are configurations of NVFP4 gate/up");
+        // IC-D35: automatic DFlash2 lengths take trees on this configuration, but only once the start resolved them; its first
+        // selection, before that, refused --no-fast-path gdn-tree-closed-form as not selected.
+        {
+            infernix::EngineOptions drafted       = options;
+            drafted.fast_paths                    = true;
+            drafted.speculative.backend           = infernix::SpeculativeBackend::DFlash2;
+            drafted.speculative.draft_tokens_auto = true;
+            drafted.fast_path_exclusions          = {FastPath::GdnTreeClosedForm};
+            const auto refused = [&](const infernix::EngineOptions& options) {
+                try {
+                    return q::select_fast_paths(nvidia, options).selected(FastPath::GdnTreeClosedForm);
+                } catch (const std::invalid_argument&) { return true; }
+            };
+            failures += check(!refused(drafted), "automatic lengths' trees can leave out gdn-tree-closed-form");
+            drafted.speculative.draft_trees_off = true;
+            failures += check(refused(drafted), "gdn-tree-closed-form is refused as an exclusion where no round verifies a tree");
+        }
         failures += check(q6_recipe == other_16 && gguf_q8_0 == other_16,
                           "a 16-bit 27B of a Q6 or Q8 gate/up is not the NVFP4 27B's configuration");
         // The 35B-A3B (16 heads, no dense MLP) against a dense 16-head model of an unmeasured gate/up format: the

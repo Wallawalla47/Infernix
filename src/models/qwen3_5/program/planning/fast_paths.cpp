@@ -644,6 +644,20 @@ FastPathConfiguration configuration_of(const ConfigurationWeights& weights, cons
             .q8_dense          = q8_dense};
 }
 
+namespace {
+// Whether the start will turn automatic trees on by itself (resolve_auto_draft_length: automatic lengths on a configuration
+// whose free trees were measured faster), which happens after the first selection of the fast paths has read --no-fast-path.
+bool takes_free_trees(const FastPathConfiguration& configuration, const EngineOptions& options) {
+    const SpeculativeOptions& s = options.speculative;
+    if (!options.fast_paths || !s.draft_tokens_auto || s.draft_trees_off || dflash_trees(configuration, s.backend).columns == 0) {
+        return false;
+    }
+    return std::ranges::all_of(std::array{FastPath::AdaptiveSpeculation, FastPath::AdaptiveDFlash}, [&](FastPath path) {
+        return fast_path_qualified(path, configuration) && std::ranges::find(options.fast_path_exclusions, path) == options.fast_path_exclusions.end();
+    });
+}
+} // namespace
+
 bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration,
                        const EngineOptions& options) {
     switch (path) {
@@ -769,7 +783,7 @@ bool fast_path_applies(FastPath path, const FastPathConfiguration& configuration
     // Every engine with tree rounds, fixed or automatic: only their GDN records change. Qualified on the
     // NVFP4 27B and the 35B-A3B (kQualified).
     case FastPath::GdnTreeClosedForm:
-        return options.speculative.draft_tree_auto ||
+        return options.speculative.draft_tree_auto || takes_free_trees(configuration, options) ||
                std::any_of(options.speculative.draft_tree_nodes.begin(),
                            options.speculative.draft_tree_nodes.end(), [](std::uint32_t n) { return n != 0; });
     // MTP rounds: sampled drafts verified by equality with the target's Gumbel-max draw, drawn under the same
