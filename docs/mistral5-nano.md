@@ -51,7 +51,10 @@ These were the fastest settings measured. All but the KV format are the defaults
   [other formats](serving.md) work, and `fp8-blocked` is the format Mistral's engine uses.
 - **Sampling.** Requests without settings of their own use Mistral's: temperature 1.0, top-p 1.0 and min-p 0.005.
 
-`--max-concurrency` takes 1 to 8 requests at once. They share one pool of context memory and the prefix cache.
+`--max-concurrency` takes 1 to 8 requests at once. They share one pool of context memory and the prefix cache, which keeps prompts
+and, by default, replies: a next turn that sends the last reply back as the model wrote it, reasoning included, computes only what is
+new. The model rounds a reply's state differently from a prompt that repeats it, so an output can then depend on what the cache holds.
+`--no-fast-path free-cache-resume` keeps prompts alone, as `--reproducible` and `--lossless` do.
 
 ## Speed
 

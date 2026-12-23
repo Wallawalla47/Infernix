@@ -290,24 +290,19 @@ void Program::capture_generated(Lane& l, std::uint32_t slot, std::uint32_t gain)
     p.cut_extras = p.identity->ledger_extras(ledger, plan_.mtp);
     p.cut_hashes = pc::block_lookup_hashes(ledger, p.cut_extras);
     capture_state(l, slot, pc::SnapshotKind::Endpoint);
-    // The lane's pages go back to the pool next.
-    prefix_->order_page_reuse(l.pages);
 }
 
 void Program::capture_state(Lane& l, std::uint32_t slot, pc::SnapshotKind kind) {
     auto& p = l.prefix;
     if (!ledger_.usable() || (flags_ && static_cast<int*>(flags_->data())[slot])) { return; }
-    prefix_->poll();
-    const std::span<const TokenId> tokens(l.tokens);
-    const pc::PromptKeys keys{tokens, p.cut_hashes.empty() ? p.identity->block_hashes : p.cut_hashes,
+    const pc::PromptKeys keys{l.tokens, p.cut_hashes.empty() ? p.identity->block_hashes : p.cut_hashes,
                               p.cut_extras.empty() ? p.identity->block_extras : p.cut_extras};
-    paged::publish_blocks(*prefix_, p, p.path, l.pages, keys, l.processed / pc::kBlockTokens, [&](std::size_t i, DeviceKVPageHandle shared) {
+    (void)paged::capture_ledger(*prefix_, p, keys, l.pages, {.id = ++next_capture_, .lane = slot, .frontier = l.processed, .kind = kind, .ends = kind == pc::SnapshotKind::Endpoint},
+                                device_.stream, [&](std::size_t i, DeviceKVPageHandle shared) {
         const int page = static_cast<int>(pool_->page_number(shared));
         auto* row = static_cast<int*>(plan_.pages.bind(backing_).data) + slot * plan_.pages_per_lane;
         upload_pinned(row + i, &page, sizeof(page), device_.stream);
     });
-    (void)paged::capture_lane(*prefix_, p, {.id = ++next_capture_, .lane = slot, .frontier = l.processed, .kind = kind}, tokens, l.pages,
-                              device_.stream);
 }
 
 void Program::release_prefix(Lane& l, paged::CacheLedger::Paused* paused) noexcept {

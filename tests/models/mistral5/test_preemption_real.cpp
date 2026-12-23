@@ -42,8 +42,12 @@ RequestOptions sampled(std::uint32_t outputs, std::uint64_t seed, float presence
     return r;
 }
 
+// What the prefix cache keeps: nothing without one, prompts alone (--no-fast-path free-cache-resume: a pause replays what it had
+// generated), or replies and paused states too (the default: it goes on from there).
+enum class Cache { None, Prompts, Replies };
+
 // The pool holds one full context. Two of these jobs together do not fit.
-void pressure(const char* file, const char* label, KvCacheStorage kv, int drafts, bool cache, std::uint32_t lanes) {
+void pressure(const char* file, const char* label, KvCacheStorage kv, int drafts, Cache cache, std::uint32_t lanes) {
     EngineOptions o;
     o.artifact_path = file;
     o.max_concurrency = lanes;
@@ -52,11 +56,12 @@ void pressure(const char* file, const char* label, KvCacheStorage kv, int drafts
     o.kv_capacity = KvCapacityPolicy::explicit_capacity(512);
     o.kv_cache = kv;
     o.expert_state_off = true;
-    o.context_cache.enabled = cache;
+    o.context_cache.enabled = cache != Cache::None;
+    if (cache == Cache::Prompts) { o.fast_path_exclusions = {FastPath::FreeCacheResume}; }
     if (std::getenv("INFERNIX_TEST_MISTRAL5_FAST")) {
         o.fast_path_candidates = {FastPath::Bf16PromptMma, FastPath::Mxfp4Bf16Prompt, FastPath::Q8DualInt8};
     }
-    if (cache) { o.context_cache.host_capacity_bytes = 1ULL << 30; }
+    if (cache != Cache::None) { o.context_cache.host_capacity_bytes = 1ULL << 30; }
     if (drafts) {
         o.speculative.backend = SpeculativeBackend::Mtp;
         o.speculative.draft_tokens = static_cast<std::uint32_t>(drafts);
@@ -102,9 +107,11 @@ void pressure(const char* file, const char* label, KvCacheStorage kv, int drafts
                 static_cast<unsigned long long>(total.preemptions),
                 static_cast<unsigned long long>(total.replay_restores),
                 static_cast<unsigned long long>(total.replayed_tokens), total.paused_ns * 1e-6);
-    require(total.preemptions && total.replayed_tokens, std::string(label) + ": the pool was never short");
+    require(total.preemptions != 0, std::string(label) + ": the pool was never short");
+    require(cache == Cache::Replies ? total.replay_restores < total.preemptions : total.replayed_tokens != 0,
+            std::string(label) + (cache == Cache::Replies ? ": every pause was replayed" : ": no pause was replayed"));
     // A cached block keeps its page, a finished request keeps none.
-    require(cache || !stats.device_main_kv_occupied_pages, std::string(label) + ": pages leaked");
+    require(cache != Cache::None || !stats.device_main_kv_occupied_pages, std::string(label) + ": pages leaked");
 }
 // A request paused with its state at a whole number of pages resumes from the cache with nothing to replay
 // (free-cache-resume) and only borrows those pages. Its history repeats, so its first round, alone, verifies copies without a
@@ -184,9 +191,10 @@ int main(int argc, char** argv) {
     const auto runs = [&](std::string_view name) { return only.empty() || only == name; };
     try {
         if (runs("pressure")) {
-            pressure(file, "plain INT8, two lanes", KvCacheStorage::Int8Group64, 0, false, 2);
-            pressure(file, "MTP 3 INT8 with prefixes, three lanes", KvCacheStorage::Int8Group64, 3, true, 3);
-            pressure(file, "MTP 1 BF16, three lanes", KvCacheStorage::BFloat16, 1, false, 3);
+            pressure(file, "plain INT8, two lanes", KvCacheStorage::Int8Group64, 0, Cache::None, 2);
+            pressure(file, "MTP 3 INT8 with prefixes, three lanes", KvCacheStorage::Int8Group64, 3, Cache::Prompts, 3);
+            pressure(file, "MTP 3 INT8 with replies, three lanes", KvCacheStorage::Int8Group64, 3, Cache::Replies, 3);
+            pressure(file, "MTP 1 BF16, three lanes", KvCacheStorage::BFloat16, 1, Cache::None, 3);
         }
         if (runs("copies")) { copies_after_resume(file); }
         if (runs("message")) { long_message(file); }

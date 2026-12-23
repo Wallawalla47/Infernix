@@ -62,23 +62,36 @@ void select_target_screen(EngineOptions& o, const artifact::Reader& reader) {
     }
 }
 
+// free-cache-resume, on every weight set and KV format (design §16.2), ahead
+// of its gate: the next turn resumes from its reply as it was decoded, its
+// first token after 32 ms in place of 234.
+bool replies_registered(const EngineOptions& o) {
+    return o.fast_paths && !o.lossless && !o.reference && o.purpose == EnginePurpose::Generation && o.context_cache.enabled &&
+           o.context_cache.host_capacity_bytes != 0;
+}
+
 // The default route's selection joins the named candidates, so every
 // later reader sees one list.
-void select_prompt_paths(EngineOptions& o) {
+void select_default_paths(EngineOptions& o) {
     const bool registered = prompt_paths_registered(o);
     const auto& out = o.fast_path_exclusions;
     for (const auto path : out) {
         const bool prompt = prompt_path_applies(o, path) &&
                             std::find(std::begin(kPromptPaths), std::end(kPromptPaths), path) != std::end(kPromptPaths);
         const bool screen = path == FastPath::ScreenedLmHead && target_screen_registered(o);
-        if (!registered || candidate(o, path) || !(prompt || screen)) {
+        const bool replies = path == FastPath::FreeCacheResume && replies_registered(o);
+        if (candidate(o, path) || !(replies || (registered && (prompt || screen)))) {
             throw std::invalid_argument(std::string("Mistral 5 --no-fast-path ") + fast_path_name(path) +
                                         ": the default route of this configuration does not select it");
         }
     }
+    const auto excluded = [&](FastPath path) { return std::find(out.begin(), out.end(), path) != out.end(); };
+    if (replies_registered(o) && !candidate(o, FastPath::FreeCacheResume) && !excluded(FastPath::FreeCacheResume)) {
+        o.fast_path_candidates.push_back(FastPath::FreeCacheResume);
+    }
     if (!registered) { return; }
     for (const auto path : kPromptPaths) {
-        if (prompt_path_applies(o, path) && !candidate(o, path) && std::find(out.begin(), out.end(), path) == out.end()) {
+        if (prompt_path_applies(o, path) && !candidate(o, path) && !excluded(path)) {
             o.fast_path_candidates.push_back(path);
         }
     }
@@ -205,7 +218,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     if (o.expert_a4_activations && (o.lossless || !o.fast_paths || o.expert_a16_activations)) {
         throw std::invalid_argument("Mistral 5 --expert-a4-activations excludes lossless, reproducible and A16");
     }
-    select_prompt_paths(o);
+    select_default_paths(o);
     const bool target_screen = candidate(o, FastPath::ScreenedLmHead);
     const bool sampled = candidate(o, FastPath::SampledMtpDrafts);
     const bool prompt_mma = candidate(o, FastPath::Bf16PromptMma);
@@ -874,7 +887,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         summary.fast_paths.emplace_back("free-cache-resume");
         summary.prefill_signature += "-free-cache-resume";
         publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
-                           "Mistral 5 free-cache-resume candidate: replies and pauses resume from their decoded state");
+                           "Mistral 5 free-cache-resume: replies and pauses resume from their decoded state");
     }
     if (candidate(o, FastPath::SampledMtpDrafts)) {
         summary.request_invariant = false;

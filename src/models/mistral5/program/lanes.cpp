@@ -180,6 +180,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     next.source = base.prompt;
     next.pages.reserve(pages_through(extent));
     next.permit = std::move(*permit);
+    if (prefix_) { prefix_->order_lane_reuse(id.value); } // the last request's end may still be copied out of the lane
     reset_lane(id.value);
     switch_cut(id.value, next.gate.cut());
     // A resume captures what its prompt still has to compute, under the
@@ -783,8 +784,11 @@ FinishResult Program::finish(SequenceHandle s) noexcept {
     result.constrained_draws = std::move(l.draws);
     if (prefix_) {
         // The next turn repeats this reply, so it resumes at its end. An
-        // image is worth copying for a page of tokens or more.
-        try { capture_generated(l, s.lane, pc::kBlockTokens); }
+        // image is worth copying for a page of tokens or more. A decision
+        // (publish_endpoint) has no next turn.
+        try {
+            if (l.options.publish_endpoint) { capture_generated(l, s.lane, pc::kBlockTokens); }
+        }
         catch (const std::exception& e) {
             expert_diagnostic(DiagnosticLevel::Warning, std::string("Mistral 5 did not cache a reply: ") + e.what());
         }

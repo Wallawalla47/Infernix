@@ -523,8 +523,11 @@ or verification. The limits were set before the first measurement, as the change
   faster on five others.
 - **Prefill groups** (`--fast-path prefill-groups`) give every logit of the solo prompt. Four 30-token prompts waited 103 ms for a first
   token in place of 84, and the total time was level, so they are off.
-- **Free-cache resume** (`--fast-path free-cache-resume`) keeps decoded state for the next turn. Decode and prompt rows round differently
-  and no quality gate has run, so it is off.
+- **Free-cache resume** (`free-cache-resume`) keeps decoded state for the next turn. Decode and prompt rows round differently, so an output
+  can depend on what the cache holds. It is on by default since 23 December 2026, ahead of its quality gate, as on the Qwen and Inkling
+  models. After a reply of up to 400 tokens sent back whole, the next turn's first token takes 32 ms in place of 234 to 240. Four clients
+  with requests nobody continues: 256.2 tok/s against 257.4, less than the spread between starts. The idle next-turn prefill stays off
+  until it is timed on this model.
 - **Trees.** Trees of copies gave no more than copies. MTP trees gave +13 to +14 % on one prompt and −22 % on another.
 - **Eight requests** run plain. Mean request time still rose 12.8 % with the drafter loaded, because its memory costs expert frames.
   `--spec auto` therefore loads it for up to four lanes.
