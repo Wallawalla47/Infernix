@@ -250,6 +250,11 @@ void PrefixCacheIndex::keep_behind(SnapshotRef snapshot, SnapshotRef source) {
     update_priority(snapshot.index);
 }
 
+SnapshotRef PrefixCacheIndex::kept_source(SnapshotRef snapshot) const {
+    const SnapshotRef source = require(snapshot).behind;
+    return source.valid() && valid(source) ? source : SnapshotRef{};
+}
+
 bool PrefixCacheIndex::kept_behind(const Snapshot& snapshot) const noexcept {
     return !snapshot.superseded && snapshot.kept_for.valid() && valid(snapshot.kept_for) && !snapshots_[snapshot.kept_for.index].superseded;
 }

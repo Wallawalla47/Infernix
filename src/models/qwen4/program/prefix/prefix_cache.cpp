@@ -565,7 +565,12 @@ void PrefixCache::poll() {
             } else if (c.capture.keeps_source && !c.capture.source_superseded) {
                 index_->keep_behind(result.snapshot, *c.capture.supersedes);
             } else if (*c.capture.supersedes != result.snapshot) {
+                // The endpoint of a turn that paused while it wrote: the turn's start passes from the pause's snapshot to it.
+                const pc::SnapshotRef start = c.capture.kind == pc::SnapshotKind::Endpoint
+                                                  ? index_->kept_source(*c.capture.supersedes)
+                                                  : pc::SnapshotRef{};
                 index_->supersede(*c.capture.supersedes, c.capture.continuation);
+                if (start.valid()) { index_->keep_behind(result.snapshot, start); }
             }
         }
         // A lineage that resumes at endpoints does not read this turn's opener tap, unless the turn is asked for again.

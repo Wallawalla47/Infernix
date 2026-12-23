@@ -1644,9 +1644,9 @@ leaves the conversation where it is). So a conversation holds two images between
 first a full Host tier gave up, and a repeated last turn then recomputed most of its conversation. Of the pair the source
 is the cheaper: a kept endpoint is valued at a quarter of what it saves (`kRepeatShare`; 2 to 4 % of recorded agent turns
 were repeated), without its hits and never above the new endpoint, and that endpoint as if the source were gone. It gives
-way at once where the endpoint would otherwise find no room, and to a paused request's own snapshot: a turn that paused while it wrote loses its start in
-a full tier, as before. The link is not saved in the cache file: after a restart the source is an ordinary retained
-snapshot.
+way at once where the endpoint would otherwise find no room. A turn that pauses while it writes keeps its start behind the
+pause's snapshot, and its endpoint takes it over (`kept_source`). The link is not saved in the cache file: after a restart
+the source is an ordinary retained snapshot.
 
 **Passed endpoints.** When a lineage supersedes the snapshot it resumed from, every `Endpoint`
 whose nearest snapshot above it is that one, that has never been resumed from, and whose path the

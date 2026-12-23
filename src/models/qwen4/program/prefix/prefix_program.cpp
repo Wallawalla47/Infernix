@@ -1110,7 +1110,6 @@ bool ProgramImpl::prefix_capture(Lane& lane, std::uint32_t index, pc::SnapshotKi
         // Its claim displaces what it must, and the paused turn is not over: it replaces nothing of its lineage yet.
         c.replaces_source.reset();
         c.replaces_opener = 0;
-        c.keeps_source    = false;
     }
     const std::uint64_t id = c.id;
     if (!prefix_->capture(index, std::move(c), device_.stream)) { return false; }
@@ -1203,8 +1202,9 @@ prefix::PrefixCache::Capture ProgramImpl::prefix_capture_at(Lane& lane, std::uin
     // its system-block boundary are where edits and side calls over the history diverge (§19.3.1).
     if (!lane.prefix.captured && lane.prefix.resume) {
         c.supersedes   = *lane.prefix.resume;
-        // Where a repeated turn starts: not a paused turn's own resume point past its prompt.
-        c.keeps_source = kind == pc::SnapshotKind::Endpoint && prefix_->index().valid(*lane.prefix.resume) &&
+        // Where a repeated turn starts: not a paused turn's own resume point past its prompt, which passes on what it kept
+        // itself (PrefixCache::poll). A pause inside the prompt leaves a deeper start.
+        c.keeps_source = kind == pc::SnapshotKind::Endpoint && F >= lane.prompt_tokens && prefix_->index().valid(*lane.prefix.resume) &&
                          prefix_->index().snapshot(*lane.prefix.resume).frontier < lane.prompt_tokens;
     }
     if (lane.prefix.resume && prefix_->index().valid(*lane.prefix.resume)) {

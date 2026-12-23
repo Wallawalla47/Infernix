@@ -2393,6 +2393,23 @@ void test_endpoint_keeps_its_source() {
     index.note_hit(source); // asked for again after all
     index.note_hit(end);
     require(!index.snapshot(source).superseded, "one hit supersedes the source once");
+    // A turn paused while it writes: its start is kept behind the pause's snapshot, whose resume does not release it, and passes on
+    // to the turn's endpoint.
+    {
+        const auto whole = make_tokens(256, 312);
+        const SnapshotRef start = host_endpoint(index, backend, {whole.begin(), whole.begin() + 64});
+        const SnapshotRef pause = host_endpoint(index, backend, {whole.begin(), whole.begin() + 128});
+        index.keep_behind(pause, start);
+        index.note_hit(pause, false);
+        require(index.kept_source(pause) == start && !index.kept_source(start).valid(), "the pause's snapshot keeps the turn's start");
+        const SnapshotRef done = host_endpoint(index, backend, {whole.begin(), whole.begin() + 192});
+        (void)index.supersede(pause);
+        index.keep_behind(done, index.kept_source(pause));
+        require(!index.snapshot(start).superseded && index.kept_source(done) == start, "the endpoint takes the start over");
+        index.note_hit(done);
+        require(index.snapshot(start).superseded && !index.kept_source(done).valid(), "the next turn releases it");
+        index.check_invariants();
+    }
     // The lineage's next turn on: its source is the endpoint before.
     const SnapshotRef last = host_endpoint(index, backend, longest);
     index.keep_behind(last, end);

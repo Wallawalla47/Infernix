@@ -1942,11 +1942,16 @@ pc::SnapshotRef ProgramImpl::hybrid_publish_endpoint(SequenceState& sequence, bo
                 // lineage before another conversation's snapshot. Undone if no endpoint results. A turn that took
                 // no snapshot of its own starts again at that source, which then stays until the next turn resumes
                 // at the endpoint (keep_behind) and gives way only where the endpoint finds no room otherwise.
-                // Not a paused turn's own resume point past its prompt: a repeated turn cannot start there.
-                const pc::SnapshotRef kept =
-                    kind == pc::SnapshotKind::Endpoint && !pausing && lane_state.resume_frontier < lane_state.prompt_tokens
-                        ? lane_state.resume_snapshot
-                        : pc::SnapshotRef{};
+                // Not a paused turn's own resume point past its prompt: a repeated turn cannot start there, and the start
+                // that one kept passes to this endpoint.
+                pc::SnapshotRef kept, start;
+                if (kind == pc::SnapshotKind::Endpoint && lane_state.resume_snapshot.valid() && index.valid(lane_state.resume_snapshot)) {
+                    if (lane_state.resume_frontier < lane_state.prompt_tokens) {
+                        kept = lane_state.resume_snapshot;
+                    } else {
+                        start = index.kept_source(lane_state.resume_snapshot);
+                    }
+                }
                 HybridSupersession superseded;
                 if (!kept.valid()) { superseded.resume = hybrid_supersede_resume(lane_state, frontier, sequence.ledger); }
                 bool endpoint_published = false;
@@ -2050,6 +2055,8 @@ pc::SnapshotRef ProgramImpl::hybrid_publish_endpoint(SequenceState& sequence, bo
                             }
                             if (lane_state.resume_snapshot.valid() && index.valid(lane_state.resume_snapshot)) {
                                 index.keep_behind(published.snapshot, std::exchange(lane_state.resume_snapshot, pc::SnapshotRef{}));
+                            } else if (start.valid() && index.valid(start)) {
+                                index.keep_behind(published.snapshot, start);
                             }
                         } else if (published.device_adopted) {
                             // The identical snapshot had lost its Device image and took this one's slot: the

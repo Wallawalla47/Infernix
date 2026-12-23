@@ -364,6 +364,9 @@ public:
     // saves and never above `snapshot`, and that one as if the other were not there: the pair gives up the one the next
     // turn hardly ever needs.
     void keep_behind(SnapshotRef snapshot, SnapshotRef source);
+    // What keep_behind set for the snapshot and no hit has released; invalid: nothing. A turn paused while it writes keeps
+    // its start behind the pause's snapshot, and its endpoint takes it over from there.
+    [[nodiscard]] SnapshotRef kept_source(SnapshotRef snapshot) const;
     // A lineage that resumed from `snapshot`, or captured it as a tap, has published a deeper
     // snapshot on the same path, so its next request resumes from that one: `snapshot` now serves
     // only requests that diverge before it. Superseded snapshots are evicted before every retained

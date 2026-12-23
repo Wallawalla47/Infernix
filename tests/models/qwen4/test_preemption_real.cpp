@@ -52,6 +52,7 @@
 #include "infernix/engine.h"
 
 #include <algorithm>
+#include <array>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -404,6 +405,62 @@ int run_penalty_pause(const char* artifact, const char* ngram) {
 //            Dense8's weights, and the start was refused while the pool asked for them. The plan must fit with a pool
 //            of at least one context and report at least that context, and a start must serve four requests at once.
 //            Offloaded experts keep --max-context x --max-concurrency (their pool grows into the expert cache): skip.
+// A turn that is paused while it writes and then asked for again (IC-D63): it starts where it began, at the end of the reply
+// before it, although the Host tier has filled meanwhile. The pause's snapshot lies inside the reply and cannot serve it.
+int run_pause_keeps_start(const char* artifact, const char* ngram) {
+    std::printf("== a turn paused while it writes, then asked for again\n");
+    infernix::EngineOptions options;
+    options.artifact_path = artifact;
+    if (ngram != nullptr) { options.ngram_volume_path = ngram; }
+    options.max_context          = 2560;
+    options.kv_capacity          = infernix::KvCapacityPolicy::explicit_capacity(2560); // both replies do not fit (run_mode)
+    options.prefill_chunk        = 512;
+    options.kv_cache             = infernix::KvCacheStorage::Int8Group64;
+    options.max_concurrency      = 2;
+    options.max_pending_requests = 4;
+    options.fast_paths           = true;
+    options.context_cache.host_capacity_bytes = 560ULL << 20; // six state images, their blocks and little more
+    infernix::Engine engine(options, infernix::test::engine_host());
+    const auto ask = [&](const std::vector<infernix::TokenId>& prompt, std::uint32_t outputs) {
+        infernix::RequestOptions request          = greedy(true);
+        request.execution.requested_output_tokens = outputs;
+        return engine.submit(engine.prepare_tokens(prompt), request);
+    };
+    // Two chats at their second turn, side by side: the pool pauses one of them, whichever the Engine picks.
+    struct Chat {
+        std::vector<infernix::TokenId> turn;
+        std::uint32_t start = 0; // where its second turn begins: the state behind the first reply's last token
+        infernix::GenerationResult result;
+    };
+    std::array<Chat, 2> chats;
+    for (std::uint32_t c = 0; c < 2; ++c) {
+        std::vector<infernix::TokenId>& turn   = chats[c].turn;
+        turn                                   = synthetic_tokens(700, 31U + c);
+        const infernix::GenerationResult first = ask(turn, 80).wait();
+        turn.insert(turn.end(), first.generated_token_ids.begin(), first.generated_token_ids.end());
+        chats[c].start  = static_cast<std::uint32_t>(turn.size()) - 1U;
+        const auto next = synthetic_tokens(100, 33U + c);
+        turn.insert(turn.end(), next.begin(), next.end());
+    }
+    {
+        auto a = ask(chats[0].turn, kOutputs), b = ask(chats[1].turn, kOutputs);
+        chats[0].result = a.wait();
+        chats[1].result = b.wait();
+    }
+    const Chat& chat = chats[0].result.scheduling.preemptions != 0 ? chats[0] : chats[1];
+    int failures     = check(chat.result.scheduling.preemptions >= 1, "the shared pool pauses a turn while it writes");
+    failures += check(chat.result.reused_prompt_tokens == chat.start, "the turn began at the end of the reply before it");
+    // Two short prompts, worth less than any snapshot of the chats: they take the room of what is superseded.
+    for (std::uint32_t k = 0; k < 2; ++k) { (void)ask(synthetic_tokens(100, 40U + k), 2).wait(); }
+    const infernix::GenerationResult again = ask(chat.turn, 8).wait();
+    const std::uint64_t evictions          = engine.runtime_stats().hybrid_host_snapshot_evictions;
+    std::printf("        prompt %zu, began at %u, paused %llu times, again at %u; Host snapshot evictions %llu\n", chat.turn.size(), chat.start,
+                static_cast<unsigned long long>(chat.result.scheduling.preemptions), again.reused_prompt_tokens,
+                static_cast<unsigned long long>(evictions));
+    failures += check(evictions != 0, "the Host tier was full");
+    return failures + check(again.reused_prompt_tokens == chat.start, "asked for again, it starts where it began");
+}
+
 int run_auto_pool(const char* artifact, const char* ngram) {
     std::printf("== --kv-capacity auto with resident experts: 262,144 tokens, four lanes, INT8 KV\n");
     constexpr std::uint32_t kContext = 262144;
@@ -499,6 +556,7 @@ INFERNIX_REAL_TEST(preemption) {
         if (auto_pool) { failures += run_auto_pool(artifact, ngram); }
         if (plain) {
             failures += run_mode(artifact, ngram, Mode::Plain);
+            failures += run_pause_keeps_start(artifact, ngram);
             failures += run_prompt_pause(artifact, ngram);
         }
         if (penalties) { failures += run_penalty_pause(artifact, ngram); }
