@@ -165,7 +165,7 @@ export interface ModelConfig {
   env: EnvVar[];
   /** Unload after this many minutes without requests; null = Settings.idle_unload_min; 0 = never. */
   idle_unload_min: number | null;
-  /** args, env or alias differ from the defaults (named configurations: always true). */
+  /** args, env, alias, listing or idle unload differ from the defaults (named configurations: always true). */
   customized: boolean;
   /** Effective --max-context (8192 when absent); with --max-context auto, the loaded server's resolved
    * context, or the model's own before it loads. */

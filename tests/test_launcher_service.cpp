@@ -464,6 +464,39 @@ void test_relayed_answers_have_one_cors_origin() {
     }
 }
 
+// IC-D52: "Restore defaults" restores the listing too, as its dialog says, and a hidden configuration is not shown as
+// one with the defaults.
+void test_restore_defaults_lists_again() {
+    const fs::path data = fresh_dir("infernix-launcher-service-restore");
+    {
+        Service service(data, Json::object());
+        const std::string model = service.model();
+        const Answer hidden     = service.put(model + "/config", {{"listed", false}});
+        check(hidden.status == 200 && hidden.body["listed"] == false && hidden.body["customized"] == true,
+              "a hidden Default configuration differs from the defaults");
+        const Answer idle = service.put(model + "/config", {{"listed", true}, {"idle_unload_min", 5}});
+        check(idle.status == 200 && idle.body["customized"] == true, "...and so does one with an idle limit of its own");
+        (void)service.put(model + "/config", {{"listed", false}});
+        const Answer restored = service.post(model + "/config/reset", Json::object());
+        check(restored.status == 200 && restored.body["listed"] == true && restored.body["idle_unload_min"].is_null() &&
+                  restored.body["customized"] == false,
+              "IC-D52: restored to the defaults it is listed again, got " + restored.body.dump());
+
+        const Answer named = service.post(model + "/configs", {{"name", "Second"}});
+        check(named.status == 200, "a named configuration is created");
+        if (named.status == 200) {
+            const std::string path = "/launcher/api/models/" + named.body["id"].get<std::string>() + "/config";
+            (void)service.put(path, {{"listed", false}});
+            const Answer again = service.post(path + "/reset", Json::object());
+            check(again.status == 200 && again.body["listed"] == true && again.body["name"] == "Second" &&
+                      again.body["alias"] == named.body["alias"],
+                  "IC-D52: a named one too; it keeps its name and model id");
+        }
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
 } // namespace
 
 int main() {
@@ -474,6 +507,7 @@ int main() {
         {"loading", test_a_load_is_not_a_pending_switch},
         {"usage", test_usage_of_an_attached_server},
         {"cors", test_relayed_answers_have_one_cors_origin},
+        {"restore defaults", test_restore_defaults_lists_again},
     };
     for (const auto& [name, test] : tests) {
         try {

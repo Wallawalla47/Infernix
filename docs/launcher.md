@@ -334,7 +334,9 @@ artifact's id with the name appended, `Qwen3.8-27B-long-context`), launch parame
 and idle unload, so one artifact can be served as several models (a long-context one and a
 two-request one, say). Loading another configuration of the loaded artifact restarts the server
 with its parameters. A named configuration can be renamed or deleted; the default one can only be
-restored to the defaults.
+restored to the defaults. **Restore defaults** returns the launch parameters, environment, idle unload and listing
+(a hidden configuration is listed again) to the defaults, and the default configuration's model id; a named one keeps
+its name and model id.
 
 **Environment.** Variables set for the configuration's `infernix-serve` only (`CUDA_VISIBLE_DEVICES`,
 `INFERNIX_*` switches), on top of the launcher's own environment.

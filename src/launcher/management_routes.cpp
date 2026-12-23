@@ -478,8 +478,7 @@ void Launcher::register_config_routes(const std::string& api) {
                          if (!is_named_config(ref.id) && stored && stored->alias) {
                              check_alias(config_default_alias(ref.id, *ref.model, scan), ref.id, scan);
                          }
-                         StoredModelConfig reset;
-                         reset.listed     = stored ? stored->listed : true;
+                         StoredModelConfig reset; // listed, as every configuration is by default
                          reset.updated_at = now_ms();
                          if (is_named_config(ref.id)) {
                              // A named configuration keeps its name and model id, with the defaults.

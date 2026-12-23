@@ -701,7 +701,8 @@ Json Launcher::model_config_json(const std::string& config_id, const ScannedMode
             {"default_args", defaults},
             {"env", env},
             {"idle_unload_min", stored && stored->idle_unload_min ? Json(*stored->idle_unload_min) : Json(nullptr)},
-            {"customized", named || args != defaults || alias != def_alias || !env.empty()},
+            {"customized", named || args != defaults || alias != def_alias || !env.empty() ||
+                               (stored && (!stored->listed || stored->idle_unload_min))},
             {"context_length", advertised_context(config_id, model, args)},
             {"context_auto", context_auto(args)},
             {"vision", model.has_vision && has_flag(args, "--vision")},
