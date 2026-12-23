@@ -9,8 +9,8 @@ namespace infernix::test::conformance {
 
 inline int memory(const FamilyRecord& family, const char* artifact) {
     EngineOptions options        = start_options(family, artifact, 1);
-    options.max_context          = 4096;
-    options.kv_capacity          = KvCapacityPolicy::explicit_capacity(4608);
+    options.max_context          = 4608; // room for the steps' requests beside cached blocks, in a pool one lane can fill (Nano takes no larger)
+    options.kv_capacity          = KvCapacityPolicy::explicit_capacity(options.max_context);
     options.max_pending_requests = 2;
     Engine engine                = start_engine(std::move(options));
     // Where the family's record does not claim it, a cancelled request's release may issue no device work, nor a finish on
