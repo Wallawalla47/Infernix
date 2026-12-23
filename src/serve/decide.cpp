@@ -376,16 +376,18 @@ DecideRequest parse_decide_request(const RequestJson& body, std::size_t alphabet
     const auto images = static_cast<std::size_t>(
         std::count_if(request.parts.begin(), request.parts.end(),
                       [](const ContentPart& part) { return part.kind == ContentKind::Image; }));
-    const auto videos = static_cast<std::size_t>(
-        std::count_if(request.parts.begin(), request.parts.end(),
-                      [](const ContentPart& part) { return part.kind == ContentKind::Video; }));
+    // A PDF counts: its pages enter the prompt as images of their own sizes (IC-D10).
+    const bool other_media = std::any_of(request.parts.begin(), request.parts.end(), [](const ContentPart& part) {
+        return part.kind == ContentKind::Video || part.kind == ContentKind::Document;
+    });
     for (const DecideQuestion& question : request.questions) {
         const bool spatial =
             question.kind == DecideKind::Point || question.kind == DecideKind::Box;
-        if (spatial && (images != 1 || videos != 0)) {
-            // The answer is in the submitted image's pixels, so there must be exactly one, and no video whose
+        if (spatial && (images != 1 || other_media)) {
+            // The answer is in the submitted image's pixels, so there must be exactly one, and no video or PDF whose
             // size the media list could be read as.
-            refuse(question.id, "a point or box is answered over a state carrying exactly one image and no video",
+            refuse(question.id,
+                   "a point or box is answered over a state carrying exactly one image and no video or PDF",
                    "spatial_needs_one_image");
         }
     }

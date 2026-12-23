@@ -2368,7 +2368,7 @@ curl http://127.0.0.1:8080/v1/decide -H 'Content-Type: application/json' -d '{
   - `point` and `box`: a position (`x`, `y`) or bounding box (`x0`, `y0`, `x1`, `y1`) on a
     0-`10^digits - 1` scale over the state's one image (`digits` 1-6, default 3), answered in that
     image's own `pixels` (each axis rescaled by its own side) beside the `normalized` reading, with
-    `method: "chain"`. A state without exactly one image, or with a video beside it, is refused (`spatial_needs_one_image`). A `box` whose top-left corner lies past its bottom-right answers the per-question error `inverted_box`.
+    `method: "chain"`. A state without exactly one image, or with a video or a PDF beside it, is refused (`spatial_needs_one_image`). A `box` whose top-left corner lies past its bottom-right answers the per-question error `inverted_box`.
   Their prompts are ignis's texts (`point` at three digits is the one its pointing measurements
   used); `answer_mass` is the lowest share of the distribution any chosen step's tokens held.
   The primitives spell a number one digit a step. A model whose tokenizer writes digits in groups

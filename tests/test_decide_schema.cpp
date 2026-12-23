@@ -351,6 +351,22 @@ void test_generated_validation() {
         {Json{{"type", "video_url"}, {"video_url", {{"url", "data:video/mp4;base64,AAAA"}}}},
          Json{{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,AAAA"}}}}});
     check(api_code(point) == "spatial_needs_one_image", "a point over a video and an image is refused");
+    // IC-D10: a PDF's pages become images of the prompt, so the answer's pixels could be scaled to a page.
+    const Json image = Json{{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,AAAA"}}}};
+    const Json pdf   = Json{{"type", "file"}, {"file", {{"file_data", "data:application/pdf;base64,JVBERi0xLjQK"}}}};
+    for (const char* type : {"point", "box"}) {
+        Json spatial                      = number;
+        spatial["questions"]["q"]["type"] = type;
+        for (const Json& state : {Json::array({pdf, image}), Json::array({image, pdf})}) {
+            spatial["state"] = state;
+            check(api_code(spatial) == "spatial_needs_one_image",
+                  std::string("a ") + type + " over a PDF and an image is refused");
+        }
+    }
+    // The other question types take a PDF beside an image.
+    Json counted     = number;
+    counted["state"] = Json::array({pdf, image});
+    check(api_code(counted).empty(), "a number over a PDF and an image is served");
 }
 
 // RX-589 and RX-590: a misspelt noul criteria key and conflicting aliases are refused, not silently dropped.
