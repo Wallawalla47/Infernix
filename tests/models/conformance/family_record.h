@@ -46,6 +46,8 @@ struct FamilyRecord {
     // request and its withdrawal leaves it. Elsewhere it may go with the failed request's (hybrid-prefix-cache-spec §7.8).
     bool neighbour_kept = false;
     bool pause_is_fast_path = false; // the reproducible route holds a request's whole extent unless FastPath::Preemption runs
+    // A token has the same bits in a prompt and in a reply, so the cache keeps replies on the reproducible route too.
+    bool replies_exact = false;
     HostCounts host_counts = HostCounts::Unreported;
     bool cancel_aborts     = false; // Program::abort issues device work when a decoding request is cancelled: a fault there must fire
     memory_exhausted::Coverage memory_coverage = {}; // what the memory scenario's sweep must reach
@@ -75,6 +77,7 @@ inline constexpr FamilyRecord kFamilies[] = {
      .host_counts       = HostCounts::Rebuilds},
     {.name              = "muse_glimmer",
      .artifact_variable = "INFERNIX_TEST_MUSE_TARGET_ARTIFACT",
+     .replies_exact     = true,
      .host_counts       = HostCounts::EveryDraw},
 };
 
@@ -143,6 +146,20 @@ struct Run {
 inline Run generate(Engine& engine, const Tokens& ids, std::uint32_t outputs, bool reuse) {
     const GenerationResult result = engine.generate(engine.prepare_tokens(ids), greedy(outputs, reuse));
     return {result.generated_token_ids, result.reused_prompt_tokens, result.cached_block_tokens, result.cache_created_prompt_tokens};
+}
+
+// The same of a conversation, with its prompt's length.
+struct ChatRun {
+    Run run;
+    std::uint32_t prompt = 0;
+};
+inline ChatRun generate_chat(Engine& engine, PromptInput input, std::uint32_t outputs, bool reuse = true) {
+    PreparedPrompt prepared        = engine.prepare(std::move(input));
+    const std::uint32_t tokens     = prepared.summary().prompt_tokens;
+    RequestOptions options         = greedy(outputs, reuse);
+    options.stop.include_model_defaults = true; // declared tools need them
+    const GenerationResult result = engine.generate(std::move(prepared), options);
+    return {{result.generated_token_ids, result.reused_prompt_tokens, result.cached_block_tokens, result.cache_created_prompt_tokens}, tokens};
 }
 
 } // namespace infernix::test::conformance

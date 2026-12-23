@@ -6,11 +6,13 @@
 //
 // A scenario named here runs even where the record calls it absent: how an open defect is seen to fail.
 //
-// Everything runs on the reproducible route, where a request's tokens depend on nothing but the request.
+// Everything runs on the reproducible route, where a request's tokens depend on nothing but the request; `reply` and `next_turn` begin on
+// the default one, where every family keeps replies.
 
 #include "models/conformance/family_record.h"
 #include "models/conformance/memory.h"
 #include "models/conformance/paused.h"
+#include "models/conformance/reply.h"
 #include "models/conformance/requests.h"
 #include "models/conformance/withdrawal.h"
 
@@ -31,7 +33,7 @@ struct Scenario {
     int (*run)(const FamilyRecord&, const char* artifact);
 };
 constexpr Scenario kScenarios[] = {{"withdrawal", withdrawal}, {"requests", requests}, {"paused", paused}, {"paused_prompt", paused_prompt},
-                                   {"memory", memory}};
+                                   {"memory", memory},         {"reply", reply},       {"next_turn", next_turn}};
 
 } // namespace
 
