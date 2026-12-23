@@ -1,8 +1,7 @@
 #pragma once
 
 // The host side of the fused multiplicity miss planner: hardware cost calibration from measured
-// link bandwidth and settled CPU rates, and between-round closed-loop cost updates into pinned
-// mapped memory (without graph re-capture).
+// link bandwidth and settled CPU rates, and closed-loop cost updates between rounds.
 
 #include "infernix/ops/expert_miss_plan.h"
 
@@ -45,7 +44,7 @@ public:
     // factor, so GPU staging absorbs more pinned misses; a faster one (below 1, or a startup reading that came out low)
     // raises it. The link price follows the team's speed, the inverse of the time ratio, within [0.55, 1.80] of its
     // startup value.
-    void update_from_cpu_time_ratio(double time_ratio, ops::offloaded_moe::MissCostParams* h_mapped_params);
+    void update_from_cpu_time_ratio(double time_ratio, ops::offloaded_moe::MissCostParams* costs);
 
 private:
     ops::offloaded_moe::MissCostParams base_;

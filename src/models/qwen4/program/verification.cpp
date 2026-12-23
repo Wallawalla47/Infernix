@@ -74,7 +74,7 @@ PendingBatch ProgramImpl::verify(std::span<const SequenceHandle> sequences, std:
         }
     };
     const std::uint32_t word = next_gate_word();
-    const bool screened = screened_round(lanes, batch * W);
+    const bool screened = stage_head(lanes, batch * W);
     DecodeGraph& graph  = verify_graph(batch, W, screened);
     const bool gated    = graph.executable.ready();
     if (!gated) {
@@ -84,11 +84,11 @@ PendingBatch ProgramImpl::verify(std::span<const SequenceHandle> sequences, std:
     // A graphed commit's gate word goes up with the round's inputs (CommitGate).
     const bool commit_early = commit_ahead(batch, W);
     if (!c_.lossless) { stage_commit_gate(batch, W); }
+    stage_miss_costs();
     upload_pinned(io_device_.p, io_host_.data(), io_layout_.ngram, s);
     upload_pinned(spec_device_.p, spec_host_.data(), 4ULL * spec_layout_.licensed, s);
     if (cpu_service_) { cpu_service_->wake(); } // its first request comes within this round
     settle_round(); // a deferred update precedes the next forward
-    update_mult_plan_skew();
     residency_->before_round(s, /*landing=*/true, /*walking=*/walk_.active);
     replay(graph, [&] { verify_graph_body(batch, W, screened); });
     if (gated) { read_behind_gate(lanes_[lanes[0]], word, io_prefix(batch * W) - io_layout_.ngram, read_rows); }
@@ -190,7 +190,7 @@ PendingBatch ProgramImpl::verify(std::span<const SequenceHandle> sequences, std:
                                               token_domain_, static_cast<const ops::SamplingConfig*>(configs_.p),
                                               *work_, s);
     }
-    if (sparse) {
+    if (sparse && std::any_of(configs, configs + batch, [](const ops::SamplingConfig& c) { return c.token_counts != nullptr; })) {
         // The sparse acceptance leaves token counts to the caller (the greedy-draft Op counts each licensed token
         // itself): each row's licensed tokens count before the next round's penalties.
         ops::increment_licensed_token_counts(licensed, counts,
@@ -264,6 +264,7 @@ PendingBatch ProgramImpl::verify(std::span<const SequenceHandle> sequences, std:
             ++stats.ngram_rounds;
             stats.ngram_drafted_tokens += n;
             stats.ngram_accepted_tokens += static_cast<std::uint64_t>(A);
+            lane.copy_cooldown.observe(static_cast<std::uint32_t>(n), static_cast<std::uint32_t>(A));
             // The bucket's acceptance per position.
             if (ngram_bucket_[b] >= 0) {
                 double& a = lane.ngram_accept[static_cast<std::size_t>(ngram_bucket_[b])];

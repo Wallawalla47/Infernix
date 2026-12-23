@@ -8,11 +8,18 @@
 // the Engine selects with them: until 2026-12-14 the fit was judged from config.json alone, so the default route on
 // NVIDIA NVFP4 Dense8 fitted no screen and never ran the registered path. Skips without the artifact and where the
 // head has no screen.
+//
+// Then eight replies of one lane with seven fixed DFlash2 drafts, greedy and drawn, each with and without the presence penalty of
+// 1.5 that the Qwen models ask for without thinking: a round of such rows takes the screened head (ProgramImpl::
+// screened_round), whose 128 rescored rows a column hold every row a draw or a penalised argmax reads, so the tokens are the whole
+// head's. Resident experts only (Qwen4-35B-A3B): offloaded ones are placed by measured times.
 
 #include "real_family.h"
 #include "real_test_env.h"
 #include "kv_cache_storage.h"
+#include "resident_experts.h"
 #include "artifact/reader.h"
+#include "models/engine_host.h"
 #include "models/load_options.h"
 #include "models/qwen4/load.h"
 #include "models/qwen4/program/fast_paths.h"
@@ -23,6 +30,8 @@
 #include <cstdio>
 #include <exception>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace {
 
@@ -38,6 +47,40 @@ infernix::EngineOptions base_options(const char* artifact) {
     options.max_context = 8192;
     options.kv_capacity = infernix::KvCapacityPolicy::explicit_capacity(8192);
     return options;
+}
+
+infernix::PreparedPrompt ask(const infernix::Engine& engine, const char* text) {
+    infernix::PromptInput input;
+    infernix::ChatMessage user;
+    user.role = infernix::ChatRole::User;
+    user.parts.push_back(infernix::MessagePart{.kind = infernix::MessagePartKind::Text, .text = text, .media = {}});
+    input.messages.push_back(std::move(user));
+    input.options.enable_thinking = false;
+    return engine.prepare(std::move(input));
+}
+
+std::vector<std::vector<infernix::TokenId>> replies(infernix::EngineOptions options, bool screened) {
+    options.speculative.backend      = infernix::SpeculativeBackend::DFlash2;
+    options.speculative.draft_tokens = 7;
+    if (!screened) { options.fast_path_exclusions = {infernix::FastPath::ScreenedLmHead}; }
+    infernix::Engine engine(options, infernix::test::engine_host());
+    std::vector<std::vector<infernix::TokenId>> out;
+    for (const char* text : {"Explain how a B-tree differs from an LSM tree, with a worked example of each.", "Write an essay on the Odyssey."}) {
+        for (const float temperature : {0.0F, 0.8F}) {
+            for (const float penalty : {0.0F, 1.5F}) {
+                infernix::RequestOptions request;
+                request.execution.requested_output_tokens   = 384;
+                request.execution.sampling.temperature      = temperature;
+                request.execution.sampling.top_p            = 0.95F;
+                request.execution.sampling.presence_penalty = penalty;
+                request.execution.sampling.seed             = 40 + out.size();
+                request.execution.allow_prefix_reuse        = false;
+                out.push_back(engine.generate(ask(engine, text), request).generated_token_ids);
+            }
+        }
+    }
+    engine.stop();
+    return out;
 }
 
 } // namespace
@@ -100,6 +143,15 @@ INFERNIX_REAL_TEST(head_screen) {
         } catch (const std::exception& error) {
             std::printf("FAIL: --no-fast-path screened-lm-head refused (%s)\n", error.what());
             ++failures;
+        }
+        if (infernix::test::resident_experts(options)) {
+            const auto with = replies(options, true), without = replies(options, false);
+            for (std::size_t i = 0; i < with.size(); ++i) {
+                const bool same = with[i] == without[i];
+                std::printf("%s reply %zu, %zu tokens (%s, presence penalty %s)\n", same ? "  ok  " : "  FAIL", i, with[i].size(),
+                            i / 2 % 2 == 0 ? "greedy" : "drawn", i % 2 == 0 ? "0" : "1.5");
+                failures += same ? 0 : 1;
+            }
         }
         if (failures == 0) { std::printf("PASS: the default route holds the registered path's screen\n"); }
         return failures == 0 ? 0 : 1;

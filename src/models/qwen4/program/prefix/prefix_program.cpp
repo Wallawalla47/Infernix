@@ -672,11 +672,14 @@ bool ProgramImpl::prefix_await_sibling(const qwen3_5::PreparedPromptData& prompt
             wait = Wait{.lane = i, .target = aligned, .plan_tap = true};
         }
         // An exact tap the lane already plans near the divergence serves instead, unless prefilling
-        // the tokens between it and the new tap costs more than the split.
+        // the tokens between it and the new tap costs more than the split. (With resident experts the tokens join a
+        // call this request makes anyway, so their call is not counted.)
+        const double own_call = cost.call_route_fraction <= 0.0 ? cost.chunk_seconds : 0.0;
         for (const pc::PlannedTap& tap : lane.prefix.taps) {
             if (tap.position > shared) { break; }
             if (tap.placement != pc::TapPlacement::Exact || !realizable(tap.position) || tap.position <= reuse) { continue; }
-            if (tap.position >= aligned || cost.prefill_seconds(tap.position, aligned - tap.position) <= cost.chunk_seconds) {
+            if (tap.position >= aligned ||
+                cost.prefill_seconds(tap.position, aligned - tap.position) - own_call <= cost.chunk_seconds) {
                 wait = Wait{.lane = i, .target = tap.position, .plan_tap = false};
             }
         }
@@ -869,9 +872,6 @@ void ProgramImpl::prefix_activate(Lane& lane, std::uint32_t index, const PrefixS
         lane.dflash_frontier = std::min(meta.draft_frontier, s.frontier);
         // A snapshot's ring is complete up to its draft frontier (below).
         lane.dflash_run = std::min(3U, lane.dflash_frontier);
-        // Penalty counts restart with the request; the lane's state came from the snapshot.
-        CUDA_CHECK(cudaMemsetAsync(static_cast<std::int32_t*>(token_counts_.p) + index * static_cast<std::size_t>(token_domain_),
-                                   0, 4ULL * token_domain_, stream));
     }
     // Taps for this prompt beyond the resume frontier, realized at the plan's call boundaries.
     lane.prefix.taps = s.plan.taps;

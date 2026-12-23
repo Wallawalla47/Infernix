@@ -189,10 +189,10 @@ void ProgramImpl::return_stream_lease() {
 void ProgramImpl::run_decode(std::int32_t batch, std::int32_t position, DecodeGraph& graph, bool screened) {
     const cudaStream_t s = device_.stream;
     if (one_column_divisor() != 0) { *reinterpret_cast<std::int32_t*>(host_io() + io_layout_.divisor) = plain_divisor(position); }
+    stage_miss_costs();
     upload_pinned(io_device_.p, io_host_.data(), io_layout_.ngram, s);
     if (cpu_service_) { cpu_service_->wake(); } // its first request comes within this round
     settle_round(); // a deferred update precedes the next forward
-    update_mult_plan_skew();
     residency_->before_round(s, /*landing=*/true, /*walking=*/walk_.active);
     // The lossless route runs eagerly (its experts' pass reads job counts on the host).
     if (c_.lossless) {
@@ -207,12 +207,23 @@ bool ProgramImpl::screened_round(std::span<const std::uint32_t> lanes, std::int3
     for (std::size_t b = 0; b < lanes.size(); ++b) {
         const Lane& lane              = lanes_[lanes[b]];
         const ops::SamplingConfig& sc = lane.sampling;
-        if (sc.temperature > 0.0F || sc.presence_penalty != 0.0F || sc.frequency_penalty != 0.0F ||
-            lane.constraint != nullptr || (grammar_ != nullptr && grammar_->constrained(b))) {
+        if ((sc.temperature > 0.0F && sc.full_vocabulary) || sc.presence_penalty < 0.0F ||
+            sc.presence_penalty > kScreenedPresencePenalty || sc.frequency_penalty != 0.0F || lane.constraint != nullptr ||
+            (grammar_ != nullptr && grammar_->constrained(b))) {
             return false;
         }
     }
     return true;
+}
+
+bool ProgramImpl::stage_head(std::span<const std::uint32_t> lanes, std::int32_t columns) {
+    const bool screened = screened_round(lanes, columns);
+    const bool draws    = screened && std::any_of(lanes.begin(), lanes.end(), [this](std::uint32_t index) {
+        const ops::SamplingConfig& sc = lanes_[index].sampling;
+        return sc.temperature > 0.0F || sc.presence_penalty > 0.0F;
+    });
+    *reinterpret_cast<std::int32_t*>(host_io() + io_layout_.draw) = draws ? 1 : 0;
+    return screened;
 }
 
 } // namespace infernix::models::qwen4::detail

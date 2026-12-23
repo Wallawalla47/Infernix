@@ -192,6 +192,18 @@ double ProgramImpl::cycle_seconds(CycleKind kind, std::int32_t columns) const no
     };
     std::int32_t below = 0, above = 0;
     nearest(kind, below, above);
+    // A kernel change between the two measured columns: the nearer in kind is the one of this width's class, scaled by
+    // the width model and held between the two. Offloaded experts keep the interpolation they were measured with: their cycles follow
+    // the experts a round misses.
+    if (options_.resident_experts && below > 0 && above > 0 && column_class(below) != column_class(above)) {
+        const std::int32_t alike =
+            column_class(columns) == column_class(below) ? below : column_class(columns) == column_class(above) ? above : 0;
+        if (alike != 0) {
+            const double low = cycle_at(kind, below), high = cycle_at(kind, above);
+            return std::clamp(cycle_at(kind, alike) * width_model(columns) / width_model(alike), std::min(low, high),
+                              std::max(low, high));
+        }
+    }
     if (below > 0 && above > 0) {
         const double t = static_cast<double>(columns - below) / static_cast<double>(above - below);
         return (1.0 - t) * cycle_at(kind, below) + t * cycle_at(kind, above);
@@ -553,7 +565,7 @@ void ProgramImpl::mtp_catch_up(std::span<const SequenceHandle> rows, std::int32_
     }
 }
 
-void ProgramImpl::sample(std::span<const std::uint32_t> lanes, std::span<const std::int32_t> positions) {
+void ProgramImpl::sample(std::span<const std::uint32_t> lanes, std::span<const std::int32_t> positions, bool prompts) {
     const cudaStream_t s = device_.stream;
     const auto batch     = static_cast<std::int32_t>(lanes.size());
     // The sampler reads the FP32 logits, or BF16 (design §16.5); a constraint masks them in place (the prompt
@@ -579,6 +591,9 @@ void ProgramImpl::sample(std::span<const std::uint32_t> lanes, std::span<const s
                     ops::kSamplePurposeDecode, *work_, s);
     }
     CUDA_CHECK(cudaMemcpyAsync(host_sampled_.data(), sampled_.p, 4ULL * batch, cudaMemcpyDeviceToHost, s));
+    if (prompts) { // the device has all its work: a short prompt's last call may already be done, and then waited for its sampler
+        for (const std::uint32_t lane : lanes) { build_proposer(lanes_[lane]); }
+    }
     device_.synchronize();
     check_device_error();
     const auto* tokens = static_cast<const std::int32_t*>(host_sampled_.data());

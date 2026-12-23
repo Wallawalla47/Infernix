@@ -17,6 +17,7 @@ void ProgramImpl::save_request(const Lane& lane, ResumeStateImpl& r) const {
     r.mtp_cumulative          = lane.mtp_cumulative;
     r.dflash_calibration      = lane.dflash_calibration;
     r.ngram_accept            = lane.ngram_accept;
+    r.copy_cooldown           = lane.copy_cooldown;
     r.drafter_tokens          = lane.drafter_tokens;
     r.drafter_columns         = lane.drafter_columns;
     r.drafter_rounds          = lane.drafter_rounds;
@@ -50,6 +51,7 @@ void ProgramImpl::restore_request(Lane& lane, const ResumeStateImpl& r) {
     lane.mtp_cumulative          = r.mtp_cumulative;
     lane.dflash_calibration      = r.dflash_calibration;
     lane.ngram_accept            = r.ngram_accept;
+    lane.copy_cooldown           = r.copy_cooldown;
     lane.drafter_tokens          = r.drafter_tokens;
     lane.drafter_columns         = r.drafter_columns;
     lane.drafter_rounds          = r.drafter_rounds;
@@ -201,16 +203,15 @@ BindingReservation ProgramImpl::bind_replay(const BasePlanImpl& b, std::uint32_t
     clear_prompt_uses(lane);
     // A lane that decodes at once needs its proposer now; a replay's is built at its last call (build_proposer).
     lane.proposer.reset();
+    lane.prompt = b.prompt; // whose listings the proposer indexes
     if (lane.state_tokens >= r.target) { build_proposer(lane); }
     lane.sampling = b.sampling;
-    lane.sampling.token_counts =
-        static_cast<std::int32_t*>(token_counts_.p) + static_cast<std::size_t>(index) * token_domain_;
+    bind_token_counts(lane, index);
     *nonfinite_flag(index)  = 0;
     *unpackable_flag(index) = 0;
     lane.sampling.nonfinite = nonfinite_flag(index);
     rebuild_token_counts(lane);
     lane.readout.clear(); // the prompt's readout was delivered before the pause
-    lane.prompt     = b.prompt;
     lane.constraint = b.constraint;
     lane.constraint_round.clear();
     lane.epoch = ++next_epoch_;
@@ -237,12 +238,9 @@ BindingReservation ProgramImpl::bind_replay(const BasePlanImpl& b, std::uint32_t
 }
 
 void ProgramImpl::rebuild_token_counts(const Lane& lane) {
+    if (lane.sampling.presence_penalty == 0.0F && lane.sampling.frequency_penalty == 0.0F) { return; }
     const cudaStream_t s = device_.stream;
     auto* counts         = lane.sampling.token_counts;
-    if (lane.sampling.presence_penalty == 0.0F && lane.sampling.frequency_penalty == 0.0F) {
-        CUDA_CHECK(cudaMemsetAsync(counts, 0, 4ULL * token_domain_, s));
-        return;
-    }
     // A pinned table read by the SMs (upload_pinned), so the upload never waits on the copy engine.
     const std::size_t bytes = 4ULL * static_cast<std::size_t>(token_domain_);
     if (penalty_host_.size() < bytes) { penalty_host_ = PinnedHostBuffer(bytes); }

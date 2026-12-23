@@ -147,6 +147,8 @@ models::qwen3_5::FrontendOptions frontend_options(const EngineOptions& options, 
             .media_live_bytes         = options.media_live_bytes,
             .media_preprocess_threads = options.media_preprocess_threads,
             .vision_max_merged_tokens = options.vision_max_merged_tokens,
+            .ngram_sources_enabled    = options.speculative.ngram_draft_tokens != 0,
+            .ngram_index_enabled      = false, // ProgramImpl::build_proposer indexes them
             .thinking_budget_message  = options.thinking_budget_message,
             .loop_max_passes          = loop_passes,
             .loop_fixed_depth         = !options.loop_adapter_path.empty()};
@@ -330,8 +332,8 @@ void validate(const EngineOptions& options, const std::string& label) {
     // into copy-on-write pages, which the packed BF16 storage's per-row flags do not follow. K4V2 is refused as its
     // greedy answers with trees passed the real test's regret limit by one token (docs/maintainer/tree-verification.md).
     if (options.speculative.ngram_tree_nodes != 0) {
-        if (options.speculative.ngram_draft_tokens == 0) {
-            throw std::invalid_argument("--ngram-tree-nodes needs n-gram copies (--ngram-draft-tokens)");
+        if (options.speculative.ngram_draft_tokens == 0 && !options.speculative.ngram_draft_tokens_auto) {
+            throw std::invalid_argument("--ngram-tree-nodes needs n-gram copies (--ngram-draft-tokens N)");
         }
         if (options.speculative.ngram_tree_nodes < 4 || options.speculative.ngram_tree_nodes > 32) {
             throw std::invalid_argument("--ngram-tree-nodes must be 0 or in [4,32]");
@@ -355,7 +357,8 @@ void validate(const EngineOptions& options, const std::string& label) {
                                         "--max-context");
         }
         if (options.enable_vision || options.speculative.backend != SpeculativeBackend::None ||
-            options.speculative.ngram_draft_tokens != 0 || !options.speculative.draft_model.empty()) {
+            options.speculative.ngram_draft_tokens != 0 || options.speculative.ngram_draft_tokens_auto ||
+            !options.speculative.draft_model.empty()) {
             throw std::invalid_argument("the lossless route takes text without speculation or the vision tower");
         }
         if (options.purpose == EnginePurpose::Generation &&
@@ -531,6 +534,29 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // nothing to act on there, so asking for one keeps the offloaded mode.
     const bool resident_experts = resident_allowed && resident_expert_banks(options, plan, device);
     if (resident_experts) { plan = models::qwen4::plan_load(reader, qwen4_load(false, true)); }
+    // --ngram-draft-tokens auto, and --spec auto without that option: copies of up to kAutoCopies tokens. Resident experts only:
+    // on Dense8 (INT8 KV, RTX 5090, 2026-12-22) edits of a file the request holds decode 3 to 113 % faster than without copies
+    // (28 to 35 % faster than with copies of seven) and other text as fast. Rounds of several requests copy no more than they
+    // draft. Offloaded experts pay a wrong copy's columns over the link, and no other drafter was measured: no copies there.
+    if (options.speculative.ngram_draft_tokens_auto) {
+        const bool copies = resident_experts && options.purpose == EnginePurpose::Generation &&
+                            options.speculative.backend == SpeculativeBackend::DFlash2;
+        if (!copies && options.speculative.ngram_tree_nodes != 0) {
+            throw std::invalid_argument("--ngram-tree-nodes needs n-gram copies, and --ngram-draft-tokens auto takes none with this artifact and "
+                                        "drafter: name their length (1 to 15)");
+        }
+        options.speculative.ngram_draft_tokens      = copies ? models::qwen4::kAutoCopies : 0U;
+        options.speculative.ngram_draft_tokens_auto = false;
+        if (copies) {
+            report(options, DiagnosticLevel::Info,
+                   "--ngram-draft-tokens auto: copy proposals of up to " + std::to_string(models::qwen4::kAutoCopies) +
+                       " drafts, minimum match " + std::to_string(options.speculative.ngram_min_match));
+        } else if (options.speculative.ngram_draft_tokens_set) {
+            report(options, DiagnosticLevel::Info,
+                   "--ngram-draft-tokens auto: no copy window was measured faster for this artifact and drafter, so copy "
+                   "proposals are off");
+        }
+    }
     // DFlash2 trees: with the experts resident a tree round's paths verify up to 16 columns together and replay CUDA
     // Graphs captured at startup; on offloaded banks (Flash-Next; a Qwen4-35B-A3B kept off the card) up to 8, DFlash2's
     // widest chain verification (models::qwen4::kOffloadedTreeColumns), launched eagerly, so a second path fits only
@@ -758,6 +784,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     // exact limbs, the bits of offloaded experts: a start falls back to those when other programs hold the VRAM, which
     // must not change a request's output. The lossless route runs its own Forward.
     program_options.fast_paths.expert_b16_prompt = resident_experts && options.fast_paths;
+    program_options.fast_paths.expert_b16_decode = resident_experts && options.fast_paths;
     program_options.free_cache_resume            = fast.selected(FastPath::FreeCacheResume);
     program_options.preemption                   = fast.selected(FastPath::Preemption);
     program_options.prefill_groups               = fast.selected(FastPath::PrefillGroups);
@@ -865,6 +892,19 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
         program_options.prefix_span_seconds                = 1.67;
         program_options.prefix_cost.h2d_bytes_per_second   = 27.5e9; // the reference link, until measured
         program_options.prefix_cost.transfer_batch_seconds = 20.0e-6;
+        if (program_options.resident_experts) {
+            // Resident experts cross no link: a cut costs little and nothing walks. Fitted to 792 recorded prompts of the
+            // agentic A/B (Qwen4-35B-A3B Dense8, INT8 KV, two lanes, RTX 5090, 2026-12-18; 29 to 88,625 new tokens over
+            // up to 71K cached ones): time to first output less the queue wait = 36 ms a prompt + 31 us a token within
+            // 7 % (median), nothing measurable for a further call or for the context before it. The offloaded prices
+            // charged the median prompt of 1,024-2,048 new tokens 241 ms where it took 73-88. A cut keeps a price, so
+            // equal choices take the one without it.
+            program_options.prefix_cost.chunk_seconds          = 5.0e-3;
+            program_options.prefix_cost.token_seconds          = 3.1e-5;
+            program_options.prefix_cost.attention_pair_seconds = 0.0;
+            program_options.prefix_cost.call_route_fraction    = 0.0;
+            program_options.prefix_span_seconds                = 0.0;
+        }
         program_options.prefix_save                        = cache.hybrid.persistent_save;
         // A request waiting for a sibling's snapshot stays in the FIFO, so the predicted wait is
         // kept well inside its queue timeout.

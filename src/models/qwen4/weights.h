@@ -141,7 +141,7 @@ struct ProposalWeights {
     WeightId head;      // [rows, H]; invalid where DSpine2 drafts from the screen alone
     WeightId token_ids; // I32 [rows]: each row's token id
     // The converter's 2-bit copy of its rows (screen/proposal_head, q2_g64_fp16 [rows, H]), bound for the
-    // MTP and DSpine2 drafters when present (LoadOptions::proposal_head_screen); invalid otherwise.
+    // MTP, DFlash2 and DSpine2 drafters when present (LoadOptions::proposal_head_screen); invalid otherwise.
     WeightId screen;
 };
 

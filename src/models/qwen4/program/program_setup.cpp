@@ -211,7 +211,9 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
     d.io.columns        = align(d.io.rows + 4ULL * io_rows);
     d.io.gate           = align(d.io.columns + 4ULL * columns);
     d.io.divisor        = d.io.gate + 4; // I32: plain decode's one-column CPU divisor this round
-    d.io.ngram          = align(d.io.divisor + 4);
+    d.io.draw           = d.io.divisor + 4; // I32: whether a screened round samples (ForwardBatch::head_draw)
+    d.io.costs          = (d.io.draw + 4 + 63) / 64 * 64; // ops::offloaded_moe::MissCostParams, on its boundary
+    d.io.ngram          = align(d.io.costs + sizeof(ops::offloaded_moe::MissCostParams));
     d.io.mtp_ids        = align(d.io.ngram + row_bytes * heads * columns);
     d.io.mtp_cells      = align(d.io.mtp_ids + 4ULL * (columns + 1));
     d.io.mtp_rope       = align(d.io.mtp_cells + 4ULL * (columns + 1));
@@ -607,6 +609,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     max_width_     = plan_.max_width;
     chain_width_   = plan_.chain_width;
     row_speculation_ = row_rounds(options_, plan_, plan_.lanes);
+    rows_wide_       = rows_wide(options_, plan_);
     columns_       = plan_.columns;
     kv_pages_      = plan_.kv_pages;
     width_         = dim(c_.residual_width());
@@ -622,7 +625,9 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
                    DiagnosticLevel::Warning);
     }
     dflash_process_calibration_.reset();
-    screened_head_ = options_.screened_lm_head;
+    // The reproducible route keeps its present width choices.
+    dflash_process_calibration_.by_position = options_.free_cache_resume;
+    screened_head_  = options_.screened_lm_head;
     if (screened_head_ && !parameters_.output_head_screen) {
         throw std::logic_error("Qwen4: screened-lm-head needs the LM head's bound screen");
     }
@@ -729,6 +734,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     }
     allocate(constraint_, constraint_bytes(lanes, max_width_), allocated);
     constraint_pinned_ = PinnedHostBuffer(constraint_bytes(lanes, max_width_));
+    readout_host_      = PinnedHostBuffer(sizeof(ReadoutRecord) * static_cast<std::size_t>(lanes));
     allocate(grammar_masks_, grammar_mask_bytes(token_domain_, lanes, max_width_), allocated);
     grammar_host_ = PinnedHostBuffer(grammar_mask_bytes(token_domain_, lanes, max_width_));
     grammar_held_.assign(static_cast<std::size_t>(lanes) * static_cast<std::size_t>(max_width_), nullptr);
@@ -902,6 +908,20 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     experts.shared_stream = overlap_.shared_stream;
     experts.shared_events = overlap_.shared_events;
     experts.shared_early  = options_.shared_expert_early;
+    if (options_.resident_experts) {
+        const std::size_t bytes = ops::moe_front_exchange_bytes();
+        CUDA_CHECK(cudaMalloc(&overlap_.front_exchange, bytes));
+        clear_front_exchange();
+        experts.front_exchange = overlap_.front_exchange;
+    }
+    // Resident experts only. An offloaded model's uploads push the lines out again and its rounds wait for the link: Flash-Next's next
+    // parent took 25 to 28 us instead of 18.6 behind the same requests.
+    if (options_.resident_experts) {
+        CUDA_CHECK(cudaStreamCreateWithPriority(&overlap_.ahead_stream, cudaStreamNonBlocking, least_priority));
+        for (auto& event : overlap_.ahead_events) { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
+        experts.ahead_stream = overlap_.ahead_stream;
+        experts.ahead_events = overlap_.ahead_events;
+    }
     // The stream on which a forked call's staged misses compute (their down rows stage beside the gate/up pass;
     // Dense8 MTP decode +6.7 / +1.3 / +10.3 %, Ornith +1.6 / +8.0 / +4.6 %, IQ3_S within spread, 2026-10-27).
     {

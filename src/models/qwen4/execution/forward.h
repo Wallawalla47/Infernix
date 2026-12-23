@@ -110,6 +110,13 @@ struct ForwardExperts {
     // [0..3] the shared expert's and the routed experts' encoding forks and joins; [4], [5] the GDN control
     // projection's fork and join (the stream is idle then).
     std::array<cudaEvent_t, 6> shared_events{};
+    // Device memory ops::moe_front keeps between calls (its moe_front_exchange_bytes()); null: the MoE's steps before its experts are
+    // kernels of their own.
+    void* front_exchange = nullptr;
+    // The stream on which decode and verification calls bring the weights they read next into L2 (Forward::weights_ahead), its fork
+    // (recorded again by every layer) and the call's join. Null: none is brought.
+    cudaStream_t ahead_stream = nullptr;
+    std::array<cudaEvent_t, 2> ahead_events{};
     // The shared expert forks onto shared_stream at the layer's input (after the routed experts' early encoding,
     // where the call has one), beside the router and the route's plan, instead of after the plan beside the routed
     // experts (ProgramOptions::shared_expert_early).
@@ -244,6 +251,9 @@ struct ForwardBatch {
     // The screened-lm-head fast path's round (Parameters::output_head_screen bound, at most 16 logit
     // columns): the head's logits come from ops::screened_head_logits.
     bool screened_head = false;
+    // Device I32 [1] with screened_head: nonzero in a round that samples (ops::ScreenedHeadDraw: the rows the head did not
+    // rescore take no part in the draw). Null: every screened round is greedy.
+    const std::int32_t* head_draw = nullptr;
     Tensor residual_out;                   // when set: BF16 [S*H, T] copy of the final residual
     // A prompt's hidden states (ScoreOptions::prompt_hidden_states; --dynamic-ablation's gate probes): for each call
     // column hidden_columns[c] (ascending, inside the call), the call writes layer L + 1's mixer input into hidden_out's
@@ -842,6 +852,8 @@ private:
     // `streams`: the call's residual streams as x was mixed from them (before this MoE's inject), the copy-ahead's guess
     // input; a gated call without them copies nothing ahead.
     void wait_layer(const ForwardBatch& batch, std::size_t entry);
+    void weights_ahead(std::uint32_t layer, std::int32_t columns);
+    bool ahead_open_ = false; // the call has forked ForwardExperts::ahead_stream
     // mtp_block_impl: the MTP block over `rows` (BF16 [S*H, columns]); a plan covers its K/V-only form.
     // The dense projections' route flags for the current call: ForwardFastPaths::prefill_routes
     // (ggml-bf16-prefill, f16-accumulate-prefill, --a8-activations' prefill routes) only in eager calls
@@ -881,6 +893,7 @@ private:
     // The low-rank updates of the visit whose mixer and MoE layer_impl runs (LoopVisitParameters::updates), else null:
     // set around those two calls only, so the MTP block's attention after the last layer never reads them.
     const LowRankUpdates* updates_ = nullptr;
+    bool experts_marked_ = false; // moe_impl recorded ahead_events[0] behind its experts, for the next weights_ahead
     // A prompt call's MoE combine left for the next layer's attention mix (ops::hyper_connection_combine_mix), which
     // folds it into its norm: the residual streams are read and written once. The buffers live for the whole
     // Forward::run_impl call (beyond a layer's workspace scope) and each layer's MoE writes its outputs into them in
@@ -910,6 +923,9 @@ private:
     // masked) and the guessed columns.
     PinnedHostBuffer split_offsets_{1};
     cudaEvent_t split_ready_ = nullptr;
+    // GdnHeadNorm::arrivals of the recurrence calls, for up to kGdnArrivalRows sequences.
+    static constexpr std::int32_t kGdnArrivalRows = 64;
+    DeviceBuffer gdn_arrivals_;
     std::vector<std::int32_t> split_columns_;
     std::vector<std::uint8_t> split_cpu_;
     std::vector<std::int32_t> split_priced_;

@@ -1066,7 +1066,8 @@ Each exchange has the same structure:
 **Ordering rules.**
 
 - **Device → host.** The writer thread stores the payload, executes `fence.sc.sys`
-  (`__threadfence_system()`), then `st.release.sys` of `seq`.
+  (`__threadfence_system()`), then `st.release.sys` of `seq`. A miss request of at most 32 columns goes out
+  without the fence, as a *message* (§19.3.59).
 - **Payload written by several threads of one CTA.** The writers need no fence of their own: after
   a barrier of the writers, the publishing thread's one `fence.sc.sys` is cumulative over the
   stores it synchronized with, so it covers them (the CPU miss plan, `cpu_plan_body`; its earlier
@@ -3609,8 +3610,9 @@ roughly halve the miss stall.
 1. One GPU kernel picks up to `cpu_expert_jobs` non-resident experts. It takes all but
    misses / d of them (§19.3.12; d = 1 in a GGUF import's one-column calls without speculation), the fewest-column ones
    first, each with at most 8 columns.
-2. It writes x and a request into mapped host memory (`offloaded_moe::MissRequest`), fences at
-   system scope, and publishes a device-counted sequence number. Graph replays stay valid.
+2. It writes x and a request into mapped host memory (`offloaded_moe::MissRequest`) and publishes a
+   device-counted sequence number, behind a system-scope fence or, up to 32 columns, as a message without one
+   (§19.3.59). Graph replays stay valid.
 3. A host service thread (`CpuMissService`, worker 0 of the existing `CpuExpertTeam`) computes
    those experts from the pinned bank into mapped memory. Meanwhile the GPU stages the remaining
    misses and computes everything else.
@@ -14190,6 +14192,54 @@ prefill nearly stops on every arm, planner off included (the prefill holds the G
 **Unmeasured:** PCIe 5.0 x16 in the default layout; the fast-link floor above 47.9 GB/s; recipe A and NVIDIA Dense8 (on by kernel class: the same NVFP4 W4A4
 banks and CPU route as QAD Dense8); PCIe 4.0 x8; other banks keep the divisor plan (`INFERNIX_TMP_MULT_MISS_PLAN=on`
 runs the planner on them, `=off` keeps the divisor plan everywhere).
+
+### 19.3.59 The miss request without a fence, and a plan that waits for nothing twice (2026-12-22; same bits; default)
+
+**What was found.** In a decode round's first third the promotions of the round before still cross the link. Beside such a
+copy `route_dispatch_plan_kernel` took 20.3 µs, alone 8.2 (RTX 5090 at PCIe 5.0 x8, Dense8, DFlash2, node timelines), and every
+layer's CPU experts and GPU passes start behind it. Two reads over the link were in it: the multiplicity planner's costs lay in
+mapped host memory, and the system-scope fence before the request's sequence is itself a round trip that queues behind the copy
+(0.8 µs on an idle link, 5.6 beside a copy).
+
+**What changed.**
+
+- The costs go up with each round's inputs (`IoLayout::costs`, `MissCosts`), and the block's last threads read them beside the
+  router's logits. The plan reads the dispatch from the block's own shared memory (`HeldTables`), not back from the device's
+  memory: eight trips that waited for one another before.
+- **A message** (`miss_request.h`). The host fills a request it has served, and its x columns, with a word that means "not there
+  yet" (all ones), and takes a word of the next one only when it holds something else. The device stores every word once, never
+  that value (two BF16 NaNs of all ones become two others), and in any order, the sequence among them, so it needs no fence. Two
+  buffers serve in turn: the host empties one before it answers the next request, and the device sends the one after that only
+  behind this answer. x leaves once the plan has chosen CPU jobs, from registers loaded beside the logits, not before the routing
+  as since 2026-10-29. Calls above 32 columns keep the fence and the large buffers. Nano's front (`latent_front`) and the 122B use
+  the same path.
+
+The block: 6.5 µs alone, 8.2 beside a copy. The command line's decode of one conversation: 246.7 → 252.2 tok/s (+2.2 %, ahead in
+three of three pairs); Nano +0.4 % (level). The texts of three greedy prompts are the old build's on the default and the
+reproducible route. `offloaded_moe_plan` holds the plan to its oracle byte for byte and plays a device whose words land in any
+order, some of them after the answer; five planted faults of the protocol all fail it.
+
+**The recurrence** (§8 of the kernels, shared with Qwen4-35B-A3B): `gated_delta_net`'s columns run with fewer and shorter chains of
+shuffles, a column's read-out beside the next column's transition, SiLU without branches and every read before the first write.
+Same bits.
+
+**Against main of 21 December,** the whole set of changes: one request, 512-token replies, two pairs of servers in both orders, every start
+with the same saved reading of the CPU's rates: conversation 184.6 → 200.1 tok/s (+8.4 %), JSON 201.7 → 212.3 (+5.2 %), an essay
+147.4 → 156.0 (+5.8 %); sampled +0.2, +6.5 and +4.6 %; first tokens −4 to +4 %. The second server of a pair ran 2 to 9 % faster whichever build it
+was, so only the mean of both orders counts. Servers that read other CPU rates at their start (41.9 + 6.6 against 44.8 + 5.2 µs a
+column) differ by as much as the builds do.
+
+**Tried and dropped.**
+
+- *Copies out of the CPU's phase.* Layers with a promotion copy beside them read 30 to 110 µs longer, but at the same place of the
+  round the difference was the plan block's 7 µs alone; that is gone with the message. Promotions stay at the round's start (paced
+  ones lost on 26 and 27 October).
+- *A compact plan kernel for the ordinary decode call* (6,328 → 2,752 instructions): level. A probe had put a jump over 240
+  instructions that are not in the instruction cache at 235 to 590 cycles; in the engine nothing of it shows.
+- *Predicted experts read into the CPU's caches (option H2, §10.4).* Not built; the measurements behind it (one bench, i9-13900K, records of 2.76 MB, 4-bit activations, one column): an expert takes six workers 41.9 µs from
+  memory. Read before into the caches by whichever worker came first it takes 31, since its lines then sit in another core's L2; read by the worker that computes the same part, 19.6 (two experts 78.0, 56.9 with one of them read before,
+  39.9 with both). The reading takes 38 µs an expert, and the team idles about 70 µs between two layers' requests. On Qwen4-35B-A3B a guess made before the experts of the layer before names 77 to 82 % of a round's experts. Open: how many of Flash-Next's
+  *misses* such a guess names. It needs that guess on the device, a hint to the service and fixed parts in the team.
 
 ## 20. Documentation and authority changes
 

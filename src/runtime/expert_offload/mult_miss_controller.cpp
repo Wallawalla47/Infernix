@@ -1,7 +1,6 @@
 #include "mult_miss_controller.h"
 
 #include <algorithm>
-#include <atomic>
 #include <cmath>
 
 namespace infernix::runtime::expert_offload {
@@ -51,16 +50,14 @@ ops::offloaded_moe::MissCostParams calibrate_mult_cost_params(std::uint64_t reco
 }
 
 void LayerSkewController::update_from_cpu_time_ratio(double time_ratio,
-                                                     ops::offloaded_moe::MissCostParams* h_mapped_params) {
+                                                     ops::offloaded_moe::MissCostParams* costs) {
     if (reproducible_ || !std::isfinite(time_ratio) || time_ratio <= 0.0) { return; }
 
     const float target = std::clamp(static_cast<float>(1.0 / time_ratio), 0.55f, 1.80f); // the team's speed
     scale_             = std::clamp(0.90f * scale_ + 0.10f * target, 0.55f, 1.80f);
 
     live_.pcie_expert_us = base_.pcie_expert_us * scale_;
-    if (h_mapped_params != nullptr) {
-        std::atomic_ref<float>(h_mapped_params->pcie_expert_us).store(live_.pcie_expert_us, std::memory_order_release);
-    }
+    if (costs != nullptr) { costs->pcie_expert_us = live_.pcie_expert_us; }
 }
 
 } // namespace infernix::runtime::expert_offload

@@ -9,7 +9,6 @@
 
 #include "infernix/ops/expert_miss_plan.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
-#include "models/qwen4/program/mult_miss_plan.h"
 #include "ops/offloaded_sparse_moe/cpu/cpu_speed.h"
 #include "ops/offloaded_sparse_moe/cpu/miss_service.h"
 #include "ops/offloaded_sparse_moe/cpu/record_provider.h"
@@ -32,7 +31,6 @@ namespace {
 
 using infernix::DType;
 using infernix::Tensor;
-using infernix::models::qwen4::MultMissPlanBuffers;
 using infernix::ops::MoeCpuChannel;
 using infernix::ops::MoeDispatch;
 using infernix::ops::MoeExpertSource;
@@ -131,7 +129,7 @@ void test_skew_controller() {
     check(std::abs(live.pcie_expert_us - 0.60f * base.pcie_expert_us) < 1e-2f,
           "a slow CPU (time ratio 1/0.6) lowers pcie_expert_us to 0.6 of its startup value");
     check(live.max_cpu_jobs == 16 && live.max_cpu_job_columns == 8,
-          "atomic pcie_expert_us update leaves cap fields untouched");
+          "the pcie_expert_us update leaves cap fields untouched");
 
     live = base;
     LayerSkewController speed_fast(base, false);
@@ -213,7 +211,10 @@ void test_fused_multiplicity_plan() {
     cuda_check(cudaMemset(d_cpu_seq, 0, sizeof(std::uint32_t)), "zero cpu_seq");
     cuda_check(cudaMemset(d_fetch_seq, 0, sizeof(std::uint32_t)), "zero fetch_seq");
 
-    MissRequest* h_req          = nullptr;
+    MissRequest* h_channel      = nullptr; // the channel's request: a message's sequence
+    MissRequest* h_messages     = nullptr;
+    std::uint16_t* h_message_x  = nullptr;
+    MissRequest* h_req          = nullptr; // what the last case sent (run_case)
     std::uint16_t* h_cpu_x      = nullptr;
     std::uint16_t* h_cpu_y      = nullptr;
     std::uint32_t* h_cpu_done   = nullptr;
@@ -221,7 +222,15 @@ void test_fused_multiplicity_plan() {
     FetchResponse* h_fetch_resp = nullptr;
     std::uint64_t* h_fetch_cons = nullptr;
     std::uint32_t* h_fetch_beat = nullptr;
-    cuda_check(cudaHostAlloc(reinterpret_cast<void**>(&h_req), sizeof(MissRequest), cudaHostAllocMapped), "alloc req");
+    cuda_check(cudaHostAlloc(reinterpret_cast<void**>(&h_channel), sizeof(MissRequest), cudaHostAllocMapped), "alloc req");
+    cuda_check(cudaHostAlloc(reinterpret_cast<void**>(&h_messages), sizeof(MissRequest) * infernix::ops::offloaded_moe::kMessageBuffers,
+                             cudaHostAllocMapped),
+               "alloc messages");
+    cuda_check(cudaHostAlloc(reinterpret_cast<void**>(&h_message_x),
+                             sizeof(std::uint16_t) * H * infernix::ops::offloaded_moe::kMessageColumns *
+                                 infernix::ops::offloaded_moe::kMessageBuffers,
+                             cudaHostAllocMapped),
+               "alloc message x");
     cuda_check(cudaHostAlloc(reinterpret_cast<void**>(&h_cpu_x), sizeof(std::uint16_t) * H * 64, cudaHostAllocMapped),
                "alloc cpu_x");
     cuda_check(cudaHostAlloc(reinterpret_cast<void**>(&h_cpu_y), sizeof(std::uint16_t) * H * 80 * 8, cudaHostAllocMapped),
@@ -233,7 +242,6 @@ void test_fused_multiplicity_plan() {
                "alloc fetch_resp");
     cuda_check(cudaHostAlloc(reinterpret_cast<void**>(&h_fetch_cons), 64, cudaHostAllocMapped), "alloc fetch_cons");
     cuda_check(cudaHostAlloc(reinterpret_cast<void**>(&h_fetch_beat), 64, cudaHostAllocMapped), "alloc fetch_beat");
-    std::memset(h_req, 0, sizeof(MissRequest));
     std::memset(h_fetch_req, 0, sizeof(FetchRequest));
     *h_fetch_beat = 1;
 
@@ -279,7 +287,9 @@ void test_fused_multiplicity_plan() {
                    "copy logits");
         cuda_check(cudaMemset(d_x, 0, static_cast<std::size_t>(H) * T * sizeof(std::uint16_t)), "zero x");
 
-        MultMissPlanBuffers plan_bufs(cost, /*reproducible=*/true);
+        MissCostParams* d_costs = nullptr;
+        cuda_check(cudaMalloc(&d_costs, sizeof(cost)), "alloc costs");
+        cuda_check(cudaMemcpy(d_costs, &cost, sizeof(cost), cudaMemcpyHostToDevice), "copy costs");
 
         Tensor logits(d_logits, DType::FP32, {E + 1, T});
         Tensor x(d_x, DType::BF16, {H, T});
@@ -297,9 +307,11 @@ void test_fused_multiplicity_plan() {
         source.activation       = infernix::ops::offloaded_moe::ExpertActivation::kA16;
         source.staging_slots    = 32;
         source.tail_skip_rank   = tail_skip_rank;
-        source.plan_cost_params = plan_bufs.cost_params();
+        source.plan_cost_params = d_costs;
 
-        source.cpu.request         = h_req;
+        source.cpu.request         = h_channel;
+        source.cpu.message         = h_messages;
+        source.cpu.message_x       = h_message_x;
         source.cpu.x               = h_cpu_x;
         source.cpu.y               = h_cpu_y;
         source.cpu.done            = h_cpu_done;
@@ -316,7 +328,8 @@ void test_fused_multiplicity_plan() {
         source.fetch.sequence  = d_fetch_seq;
         source.fetch.layer     = 5;
 
-        std::memset(h_req, 0, sizeof(MissRequest));
+        std::memset(static_cast<void*>(h_channel), 0, sizeof(MissRequest));
+        std::memset(static_cast<void*>(h_messages), 0, sizeof(MissRequest) * infernix::ops::offloaded_moe::kMessageBuffers);
         std::memset(h_fetch_req, 0, sizeof(FetchRequest));
 
         const bool planned = infernix::ops::moe_route_dispatch_plan(
@@ -324,6 +337,9 @@ void test_fused_multiplicity_plan() {
         check(planned, "moe_route_dispatch_plan executes fused path");
         cuda_check(cudaGetLastError(), "moe_route_dispatch_plan launch");
         cuda_check(cudaDeviceSynchronize(), "moe_route_dispatch_plan sync");
+        // The call sent a message (miss_request.h); its sequence stands in the channel's request.
+        h_req           = h_messages + infernix::ops::offloaded_moe::message_buffer(h_channel->sequence);
+        h_req->sequence = h_channel->sequence;
 
         cuda_check(cudaFree(d_logits), "free logits");
         cuda_check(cudaFree(d_ids), "free ids");
@@ -335,6 +351,7 @@ void test_fused_multiplicity_plan() {
         cuda_check(cudaFree(d_dispatch), "free dispatch");
         cuda_check(cudaFree(d_ws), "free ws");
         cuda_check(cudaFree(d_rlog), "free rlog");
+        cuda_check(cudaFree(d_costs), "free costs");
     };
 
     // Case 1: width 4, the link cheaper than the CPU, max_forced_cpu_jobs = 4.
@@ -451,7 +468,9 @@ void test_fused_multiplicity_plan() {
     cuda_check(cudaFree(d_dummy_frame_base), "free frame_base");
     cuda_check(cudaFree(d_cpu_seq), "free cpu_seq");
     cuda_check(cudaFree(d_fetch_seq), "free fetch_seq");
-    cuda_check(cudaFreeHost(h_req), "free req");
+    cuda_check(cudaFreeHost(h_channel), "free req");
+    cuda_check(cudaFreeHost(h_messages), "free messages");
+    cuda_check(cudaFreeHost(h_message_x), "free message x");
     cuda_check(cudaFreeHost(h_cpu_x), "free cpu_x");
     cuda_check(cudaFreeHost(h_cpu_y), "free cpu_y");
     cuda_check(cudaFreeHost(h_cpu_done), "free cpu_done");
@@ -597,7 +616,10 @@ void test_unfused_wide_multiplicity_plan() {
     cuda_check(cudaMemset(d_x, 0, static_cast<std::size_t>(H) * T * sizeof(std::uint16_t)), "zero x");
     cuda_check(cudaMemset(d_out, 0, static_cast<std::size_t>(H) * K * T * sizeof(std::uint16_t)), "zero out");
 
-    MultMissPlanBuffers plan_bufs(MissCostParams{50.0f, 2.0f, 100.0f, 20.0f, 80, 8, 0}, /*reproducible=*/true);
+    const MissCostParams cost{50.0f, 2.0f, 100.0f, 20.0f, 80, 8, 0};
+    MissCostParams* d_costs = nullptr;
+    cuda_check(cudaMalloc(&d_costs, sizeof(cost)), "alloc costs");
+    cuda_check(cudaMemcpy(d_costs, &cost, sizeof(cost), cudaMemcpyHostToDevice), "copy costs");
 
     Tensor logits(d_logits, DType::FP32, {E + 1, T});
     Tensor x(d_x, DType::BF16, {H, T});
@@ -616,7 +638,7 @@ void test_unfused_wide_multiplicity_plan() {
     source.staging_base     = d_staging_base;
     source.staging_slots    = 16;
     source.cpu              = service.channel(0);
-    source.plan_cost_params = plan_bufs.cost_params();
+    source.plan_cost_params = d_costs;
 
     const bool planned = infernix::ops::moe_route_dispatch_plan(
         logits, K, routing, dispatch, d_rlog, x, source, max_jobs, d_ws, outputs, 0);
@@ -661,6 +683,7 @@ void test_unfused_wide_multiplicity_plan() {
     cuda_check(cudaFree(d_dispatch), "free dispatch");
     cuda_check(cudaFree(d_ws), "free ws");
     cuda_check(cudaFree(d_rlog), "free rlog");
+    cuda_check(cudaFree(d_costs), "free costs");
     cuda_check(cudaFreeHost(pinned_record), "free pinned_record");
 }
 

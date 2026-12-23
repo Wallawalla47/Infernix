@@ -39,7 +39,6 @@ target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/program/graph_set.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/cpu_rates.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/constraint.cpp"
-  "${CMAKE_CURRENT_LIST_DIR}/program/mult_miss_plan.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/score.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/dynamic_ablation.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/program/elastic_kv.cpp"

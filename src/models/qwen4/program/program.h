@@ -395,6 +395,9 @@ inline constexpr std::uint32_t kNgramTreeMaximumPaths = 3;
 // stayed within 3.2 on that prompt (2026-12-08); past 8 columns the dense routes leave their column-invariant SIMT
 // instances (design 11.3). A second path fits only beside a chain of at most kOffloadedTreeColumns / 2 - 1 drafts.
 inline constexpr std::int32_t kOffloadedTreeColumns = 8;
+// --ngram-draft-tokens auto: the longest copies there are (ProgramOptions::ngram_draft_tokens). A round takes the part of a copy
+// that pays (ProgramImpl::copy_choice).
+inline constexpr std::uint32_t kAutoCopies = 15;
 
 struct ProgramOptions {
     std::uint32_t max_context     = 0;

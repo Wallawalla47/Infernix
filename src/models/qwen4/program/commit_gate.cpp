@@ -70,8 +70,8 @@ bool ProgramImpl::gather_beside(const std::vector<std::int32_t>& history, std::i
     return true;
 }
 
-void ProgramImpl::run_rows_behind(Lane& lane, std::int32_t begin, std::int32_t width, const execution::MtpChunk* chunk,
-                         const execution::VisionInput* vision, bool streamed, std::byte* rows,
+void ProgramImpl::run_rows_behind(Lane& lane, std::int32_t begin, std::int32_t width, std::int32_t logit_columns,
+                         const execution::MtpChunk* chunk, const execution::VisionInput* vision, bool streamed, std::byte* rows,
                          CudaCompletionEvent* done) {
     const std::uint32_t word = next_gate_word();
     const execution::NgramRowGate gate{
@@ -92,7 +92,7 @@ void ProgramImpl::run_rows_behind(Lane& lane, std::int32_t begin, std::int32_t w
         publish_pinned_word(gate_ready(), word);
     });
     try {
-        run(1, width, scoring_ && !c_.lossless ? 0 : 1, chunk, vision, streamed, &gate);
+        run(1, width, logit_columns, chunk, vision, streamed, &gate);
     } catch (...) {
         reader.join();
         if (done != nullptr) { done->record(device_.stream); }

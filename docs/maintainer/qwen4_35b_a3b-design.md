@@ -637,6 +637,14 @@ bounds.
   plain inject's bits (§15A). The cost is measured in P2.
 - **Template.** Flash-Next's fused 2560 mixer (`hyper_connection_mix_fused.cu`), templated on H, chunk count and
   shared bytes. It is instantiated at 2048/256 and its tests are extended from 2560/320 (`test_hyper_connection.cpp:64`).
+- **Decode on tensor cores (Q8 matrices, one to sixteen columns; `hyper_connection_mix_mma.cu`, 2026-12-22).** Dense8's
+  mixers, here and on Flash-Next. The fused route held Rn in 64 to 80 KB of shared memory and up to 184 registers a thread,
+  so no block of the next kernel fitted beside one of its own. Now every value is formed where it is read, a block holds
+  21 to 37 KB, and the weights leave for it before the wait. x and m are BF16 pairs, a group of 32 codes is two exact products
+  an operand, and a cluster of eight blocks sums W_down's rows over all of K, so the second kernel reads 8 KB at 8 columns, not
+  33. A column's bits are the same in every call of 1 to 16 columns. The fused route's criteria against the FP64 oracle hold
+  (`infernix_hyper_connection_test`, both widths). In a drafted round the mixers' own time on the critical path fell from 711 to
+  440 µs of 4.4 ms (node trace, RTX 5090). BF16 and `bf16_p12` matrices keep the fused route.
 - **Oracle.** An FP64 mixer reference with the BF16 rounding points of Flash-Next §16.5.
 - **Bench.** `infernix_hyper_connection_bench` at 2048/256, T = 1-8 and the prefill widths. The target is ≤ 4 µs of
   non-bandwidth time a mixer at T = 1. Above that, §8's predictions drop by up to 0.13 ms a token.
@@ -755,8 +763,39 @@ bounds.
   (`gated_delta_net_replay_record_conv`).
 - **Output.** `out_proj` [2,048, 4,096] with the combine epilogue (§9.1).
 - **Oracle.** Today's GDN and replay tests at 16/32.
+- **The heads' norm in the recurrence's kernel (`GdnHeadNorm`, 2026-12-22).** A decode or verification call's recurrence kernel ends with the
+  gated RMSNorm of its own heads, joined over the blocks that hold a column's heads, and gives `gated_rmsnorm`'s bits. The norm's kernel took
+  3.3 µs of each of the 30 recurrence layers at four columns.
+- **The input projection at 9 to 16 columns (2026-12-22).** The sliced-K tile of eight K warps ran four blocks of 16,384 registers an SM, which
+  filled the register file, so the gating projection launched beside it waited 9 to 19 µs for a place. A tile of four warps that keeps two
+  sums a warp (`Q8A16SlicedKMmaSchedule`'s `Chains`) gives the eight K slices' bits with half the registers: 18.4 against 20.2 µs cold, 14.3
+  against 16.4 with its weights in L2, and the layer 2 to 2.7 µs shorter (four requests, node timelines, RTX 5090).
 
 ### 9.4 MoE (D3)
+
+- **One kernel in front of the experts (`moe_front`, 2026-12-22).** In a call of at most 16 columns on resident experts the router, the shared
+  expert's score, the top 8, the dispatch and the experts' encoded input come from one grid, with the bits of the four kernels it replaces:
+  33 blocks for each eight columns take the router's rows, one plans, one a column encodes (none where the experts read x as it is). One block
+  of rows for all 16 columns was slower than the separate kernels (11.6 against 8.8 µs). The planner also writes a
+  64-byte line a job, its record, scales and columns, so an expert block reads one line where it read five tables. Wider calls, adapters that
+  add to the router's logits, and offloaded banks keep the separate kernels.
+- **Weights ahead of the chain (`l2_prefetch`, 2026-12-22).** Between a recurrence layer's input projection and its experts the memory idles for
+  about half of the layer: the recurrence, the mixers and the router read little. So from the end of a layer's experts on, eight blocks of
+  `prefetch.global.L2` instructions on a stream of their own bring what the next layer's chain reads once its input projection is through: its
+  mixer's output projection and the input projection of the layer after it, 36 of the layer's 49 MB of dense weights. A small kernel's own reads
+  queue behind a prefetch that is under way, so from five columns on the mixers' small matrices, the router and the gating projection come with
+  it; up to four the experts are over too soon for more. The experts' weights leave L2 first (an evict-first policy on their copies), else
+  they push these out. The prefetch is itself a consumer that waits for the experts, which starts it about a microsecond sooner than an event.
+  Started behind the mixers instead it lost (81 to 103 µs a layer at 5 to 7 columns), and twelve or sixteen blocks lengthened every width. The
+  same step did not pay on Flash-Next (uploads push the lines out), on the 27B and Nano (their projections compute for as long as the memory
+  takes) or on Muse (2 % longer rounds beside its 4-bit terms).
+- **The recurrence's serial steps (2026-12-22).** A decode or verification column's update, norm and read-out waited on one long chain of shuffles. A
+  transition's sums fold together, a column's read-out runs beside the next column's transition, a query's and a key's norms take one fold of
+  four, SiLU has no branch on the values that occur, and every read of the state comes before the first write (the compiler moves no load across
+  a store). The down pass of the experts and the input projection let their successor's blocks take their places early. The same bits.
+- **A recurrence layer** of 1 to 8 columns after all of this, median µs of node timelines (RTX 5090): 50.1 55.7 59.6 63.5 67.5 72.8 80.4 84.0; before the
+  last three points 52.5 57.3 63.0 66.7 71.5 76.7 84.3 87.9, and without the prefetch 55.5 / 64.2 / 77.9 / 99.1 at 1, 2, 4 and 8. With four requests, 16
+  columns: 149.5 → 139.7.
 
 - **Router.** [257, 2,048], 256 experts plus the shared-gate row, in FP32 (`projection_fp32`). Top-8, renormalization
   and the shared sigmoid run in one CTA, router weights loaded before the PDL wait (L14).
@@ -975,7 +1014,16 @@ and battery.
 - **Arithmetic A16 (the predicted decode default; `--a16-activations` for prompts too; the reproducible and lossless
   routes).**
   - **Decode and verify kernels.** Flash-Next's exact W4A16: x and h as 21-bit fixed point per column, exact integer
-    tensor-core sums. The same bits at every width and on every kernel.
+    tensor-core sums. The same bits at every width and on every kernel. `--reproducible`, `--lossless` and offloaded experts take them in every
+    call, the default route with resident experts past 32 columns (and past 8 where the call cannot split its larger experts).
+  - **Resident experts' decode and verify kernels on the default route (`NarrowA16::kBf16`, `cuda/narrow_b16_mma.cuh`, 2026-12-22).** The exact
+    gate/up kernel issues 509 instructions a warp for eight 144-byte units, 16 of them tensor-core products, and took 26 µs for the 24 experts
+    of four columns, whose weights are there in 16. On BF16 tensor cores a unit is one product: x and h as stored, a weight exactly c · S in
+    BF16, an output's 16-element blocks in four FP32 chains, by half and by parity of K, added in a fixed order. So a column's bits depend
+    neither on its job's other columns nor on the call's width up to 32 columns. Two blocks an SM with a ring of three stages up to three
+    columns, three with two stages from four on. A recurrence layer of 2 / 4 / 6 columns: 57.6 / 67.3 / 77.3 µs against 59.1 / 71.9 / 81.7
+    exact (node timelines, RTX 5090). Served replies of 512 tokens, one request, the same engine with and without them (A B B A): JSON 1,644 to 1,710 tok/s, an
+    essay 543 to 577, conversation 652 to 658; sampled, 1,656 to 1,688, 520 to 579 and 641 to 715 (the texts differ). Oracle and model-level check: model-quality.md §6.8.
   - **Prompt calls.** Under `--reproducible` (since 2026-12-20) the same exact sums, resident or offloaded. On the default route with resident experts and without the A4 terms: BF16 tensor cores with one chain over K's 16-blocks in order (Inkling 2's `b16.cu` form), built
     2026-12-05 as `WideA16::kBf16` (`ops/offloaded_sparse_moe/cuda/wide_expert_b16.cu`, templated on the expert
     geometry, instantiated at 2048/512). Every job of a prompt call takes it, whatever its column count (the shared
@@ -1402,8 +1450,17 @@ and battery.
     workloads: greedy against sampled; unconfirmed like for like): every multi-row round pays per-row costs.
     Widening the narrow routes to 16 columns would let rounds of 3-4 rows verify 2-3 drafts and rounds of 5-8 rows
     draft at all (phase-2 kernel work; done for the FP8 artifact's offloaded experts on 2026-12-06, §6.1, where rounds
-    of five to eight rows take one draft a row; resident experts' narrow routes are unchanged). Auto at 4 and 8 lanes was 1.3-2.4 % slower than plain without drafting;
+    of five to eight rows take one draft a row, and for resident experts on 2026-12-22, below). Auto at 4 and 8 lanes was 1.3-2.4 % slower than plain without drafting;
     attributed to the drafter's per-round catch-up by inference only.
+  - **Rounds of up to eight rows and 16 columns on resident experts (2026-12-22, DFlash2 with `--draft-tokens auto`).**
+    Past 8 columns a call left its decode form in three places, and none does now. The mixers run on tensor cores to 16
+    columns (§9.1). The GDN control rows keep their narrow kernel: the prompt tile is one block for the 64 rows, which could
+    not start before the parent projection's blocks had left and ended 18.7 µs after them. An NVFP4 expert that more than 8
+    columns take gets several jobs of at most 8 (`moe_split_columns`), so the call plans no wide tiles, stages nothing and runs one
+    pass with the narrow kernels' bits. Every row count may take 16 columns, priced by its own measured cycles. Served
+    (Dense8, INT8 KV, greedy replies of 256 tokens, two servers an arm against the release before, with that day's other
+    changes in it): four requests +12 to +15 %, eight +17 to +21 % (1,156 → 1,384 and 1,208 → 1,434 tok/s). Rounds past 8
+    columns still take other kernels in attention, so a greedy reply may part from plain decoding's at a near-tie.
   - **With Qwen's new MTP heads (2026-12-08): DFlash2 stays the auto choice at every lane count.** Build 6e56de6db
     plus the family rename, `infernix_decode_quality_gen`, 16 segments of 512 prompt and 256 new tokens from English
     reference text and Infernix code, prefill chunk 4,096, the artifacts' n-gram tables, greedy and sampled (temperature

@@ -500,9 +500,9 @@ constexpr std::array kQualified{
     // against the exact head (RTX 5090, 2026-12-05, INT8 KV, DFlash2 auto with the proposal head, decode_quality_gen
     // 16 x (512 + 256), two rounds in reversed order; decode-phase seconds summed over requests): one lane greedy
     // 7.058 / 7.071 -> 6.950 / 6.950 (-1.5 %, -1.7 %), eight lanes greedy 25.67 / 25.75 -> 24.92 / 24.86 (-2.9 %,
-    // -3.5 %), the greedy ids identical in all four; sampled rounds take the exact head (one, two, four and eight lanes
-    // level). The formats below INT8's precision by the owner's rule of 2026-11-01 (the head's kernels do not read the
-    // KV cache).
+    // -3.5 %), the greedy ids identical in all four. Rounds that draw, or whose rows have a presence penalty, since
+    // 2026-12-22 (docs/maintainer/model-quality.md 6.7). The formats below INT8's precision by the owner's rule of
+    // 2026-11-01 (the head's kernels do not read the KV cache).
     Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, false, KvCacheStorage::Int8Group64, kQwen4MoeHidden}},
     Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, false, KvCacheStorage::Fp8E4M3Row256, kQwen4MoeHidden}},
     Qualification{FastPath::ScreenedLmHead, {DenseKernels::Q8, false, KvCacheStorage::Nvfp4Group16, kQwen4MoeHidden}},

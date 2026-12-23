@@ -90,7 +90,7 @@ std::vector<ProgramImpl::VerifiedShape> ProgramImpl::verified_shapes(const Progr
     const std::int32_t pair_width = 1 + std::min(kPairMaxDrafts, drafts);
     if (row_rounds(o, d, lanes)) {
         for (std::int32_t rows = 2; rows <= d.verify_rows; ++rows) {
-            const std::int32_t ceiling = rows_drafts(drafts, rows);
+            const std::int32_t ceiling = rows_drafts(drafts, rows, rows_wide(o, d));
             if (ceiling > 0) { out.push_back({.rows = rows, .widest = 1 + ceiling, .drafts = ceiling}); }
         }
     } else if (o.pair_speculation && pair_width > 1 && lanes >= 2 && (d.mtp || d.dflash2)) {
@@ -417,6 +417,9 @@ void ProgramImpl::forward_call(std::int32_t batch, std::int32_t width, std::int3
     }
     fb.decode_round  = decode_round;
     fb.screened_head = screened_head;
+    if (screened_head) {
+        fb.head_draw = reinterpret_cast<const std::int32_t*>(static_cast<std::byte*>(io_device_.p) + io_layout_.draw);
+    }
     fb.ngram_gate    = gate;
     fb.verify        = verify;
     fb.mtp_chunk     = chunk;
@@ -457,9 +460,11 @@ void ProgramImpl::forward_call(std::int32_t batch, std::int32_t width, std::int3
         const auto* positions = reinterpret_cast<const std::int32_t*>(host_io() + io_layout_.positions);
         fb.context_bound      = *std::max_element(positions, positions + cols) + 1;
     }
-    // RX-304: a scored prompt's call (logit_columns 0, set only with scoring_) exports its residuals and projects no
+    // RX-304, RX-1346: a prompt call whose logits nothing reads (logit_columns 0: prompt_logit_columns) projects no
     // head: an empty logits tensor is Forward::run's null-logits finish.
-    if (logit_columns == 0 && !scoring_) { throw std::logic_error("Qwen4: only a scored prompt's call runs without logits"); }
+    if (logit_columns == 0 && (decode_round || verify != nullptr)) {
+        throw std::logic_error("Qwen4: only a prompt's call runs without logits");
+    }
     Tensor logits = logit_columns > 0 ? head_logits(logit_columns) : Tensor{};
     forward_->run(fb, logits);
     round_logits(logit_columns, device_.stream);

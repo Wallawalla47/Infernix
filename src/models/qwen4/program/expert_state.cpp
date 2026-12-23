@@ -51,8 +51,9 @@ void ProgramImpl::init_mult_miss_plan(execution::ForwardExperts& experts) {
     // CPU reads them through the tier (HostExpertTier::demand).
     calibrated.max_forced_cpu_jobs = static_cast<std::uint16_t>(
         std::min<std::uint32_t>(options_.cpu_expert_jobs, ops::offloaded_moe::kMaxCpuJobs));
-    mult_plans_              = std::make_unique<MultMissPlanBuffers>(calibrated, options_.reproducible);
-    experts.mult_cost_params = mult_plans_->cost_params();
+    miss_costs_              = std::make_unique<MissCosts>(calibrated, options_.reproducible);
+    experts.mult_cost_params = reinterpret_cast<const ops::offloaded_moe::MissCostParams*>(
+        static_cast<const std::byte*>(io_device_.p) + io_layout_.costs);
     char msg[256];
     std::snprintf(msg, sizeof(msg),
                   "expert misses split by the multiplicity planner: link %.1f us/expert (factor %.2f at %.1f GB/s), "
@@ -237,10 +238,19 @@ std::uint32_t ProgramImpl::warm_start_frames(const expert_cache::ExpertStateLoad
     return loaded;
 }
 
+void ProgramImpl::clear_front_exchange() {
+    if (overlap_.front_exchange == nullptr) { return; }
+    CUDA_CHECK(cudaMemsetAsync(overlap_.front_exchange, 0xFF, ops::moe_front_exchange_bytes(), device_.stream));
+}
+
 void ProgramImpl::check_device_error() {
     auto* word           = static_cast<volatile std::uint32_t*>(device_error_.data());
     std::uint32_t value  = *word;
-    if (value == 0 && runtime::expert_offload::testing::take_expert_fault()) { value = EIO; } // layer 0
+    if (value == 0 && runtime::expert_offload::testing::take_expert_fault()) {
+        value = EIO; // layer 0
+        // With it what a stalled front kernel may leave: the logits its planner gave up on, stored after that (clear_front_exchange).
+        if (overlap_.front_exchange != nullptr) { CUDA_CHECK(cudaMemsetAsync(overlap_.front_exchange, 0x7E, ops::moe_front_exchange_bytes(), device_.stream)); }
+    }
     if (value == 0) { return; }
     *word                    = 0;
     clear_prefix_on_release_ = true;
