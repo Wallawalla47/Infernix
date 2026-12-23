@@ -102,6 +102,10 @@ void Program::hybrid_hold_queue(std::span<const RequestBasePlan* const> queue,
                                 std::span<const ResumeState* const> resumes) {
     impl_->hybrid_hold_queue(queue, resumes);
 }
+void Program::hybrid_hold_continuation(std::chrono::steady_clock::time_point deadline) noexcept {
+    impl_->hybrid_hold_continuation(deadline);
+}
+bool Program::hybrid_holds_stale() const noexcept { return impl_->hybrid_holds_stale(); }
 std::uint64_t Program::hybrid_cache_epoch() const noexcept { return impl_->hybrid_cache_epoch(); }
 
 bool Program::hybrid_poll_storage() { return impl_->hybrid_poll_storage(); }

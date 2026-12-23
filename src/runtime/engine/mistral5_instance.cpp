@@ -381,7 +381,7 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
         throw std::invalid_argument("Mistral 5 --cache-tool-hold-secs must not be negative");
     }
     cache.hybrid.device_snapshot_slots = 0;
-    if (!cache.hybrid.tool_call_hold || !cache.enabled) { cache.hybrid.tool_call_hold = std::chrono::milliseconds{0}; }
+    cache.hybrid.tool_call_hold = cache.enabled ? cache.hybrid.tool_call_hold.value_or(kDefaultToolCallHold) : std::chrono::milliseconds{0};
     // Off until the idle pass is measured to shorten the next turn.
     auto& quiet = cache.hybrid.next_turn_prefill_quiet;
     if (!quiet || !cache.enabled) { quiet = std::chrono::milliseconds{0}; }

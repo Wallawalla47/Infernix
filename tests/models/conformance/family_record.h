@@ -46,6 +46,7 @@ struct FamilyRecord {
     // request and its withdrawal leaves it. Elsewhere it may go with the failed request's (hybrid-prefix-cache-spec §7.8).
     bool neighbour_kept = false;
     bool pause_is_fast_path = false; // the reproducible route holds a request's whole extent unless FastPath::Preemption runs
+    bool always_reasons = false; // the model has no turn without reasoning: a test asks for its least
     // A token has the same bits in a prompt and in a reply, so the cache keeps replies on the reproducible route too.
     bool replies_exact = false;
     HostCounts host_counts = HostCounts::Unreported;
@@ -56,6 +57,8 @@ struct FamilyRecord {
 
 inline constexpr Absence kQwen35Absent[] = {{"memory", "infernix_qwen3_5_memory_exhausted_real_test runs its steps"}};
 inline constexpr Absence kQwen4Absent[]  = {{"memory", "infernix_qwen4_memory_exhausted_real_test runs its steps"}};
+
+inline constexpr Absence kInklingAbsent[] = {{"waiting", "its Program does not load a waiting request's blocks ahead of its lane"}};
 
 inline constexpr FamilyRecord kFamilies[] = {
     {.name = "qwen3_5", .artifact_variable = "INFERNIX_TEST_ARTIFACT", .pause_is_fast_path = true, .absent = kQwen35Absent},
@@ -70,10 +73,12 @@ inline constexpr FamilyRecord kFamilies[] = {
      .artifact_variable = "INFERNIX_INKLING2_ARTIFACT",
      .kv                = KvCacheStorage::BFloat16,
      .neighbour_kept    = true,
-     .cancel_aborts     = true},
+     .cancel_aborts     = true,
+     .absent            = kInklingAbsent},
     {.name              = "mistral5",
      .artifact_variable = "INFERNIX_TEST_MISTRAL5_FULL",
      .kv                = KvCacheStorage::BFloat16,
+     .always_reasons    = true,
      .host_counts       = HostCounts::Rebuilds},
     {.name              = "muse_glimmer",
      .artifact_variable = "INFERNIX_TEST_MUSE_TARGET_ARTIFACT",

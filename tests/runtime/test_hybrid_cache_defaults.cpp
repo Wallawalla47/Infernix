@@ -306,10 +306,10 @@ int main() {
                               qwen35.hybrid.tap_ladder_tokens == 4096U &&
                               qwen35.hybrid.tap_min_gap_tokens == 1024U,
                           "Qwen3.5 prefill chunk or ladder defaults changed");
-        // Tool-call holds: on by default for Qwen3.5, absent for Qwen3.8-Flash-Next, explicit
-        // values (zero turns them off) kept, and a disabled cache has none.
+        // Tool-call holds: on by default, explicit values (zero turns them off) kept, and a disabled
+        // cache has none.
         failures += check(qwen35.hybrid.tool_call_hold == infernix::kDefaultToolCallHold &&
-                              qwen4.hybrid.tool_call_hold == std::chrono::milliseconds{0},
+                              qwen4.hybrid.tool_call_hold == infernix::kDefaultToolCallHold,
                           "tool-call hold defaults are wrong");
         EngineOptions off = options;
         off.context_cache.hybrid.tool_call_hold = std::chrono::milliseconds{0};
@@ -456,13 +456,12 @@ int main() {
         }
     }
     // Qwen3.8-Flash-Next refuses what its binding cannot serve: no Host tier, Device snapshot
-    // slots, a tool-call hold and a packed Host state.
-    for (int variant = 0; variant < 4; ++variant) {
+    // slots and a packed Host state.
+    for (int variant = 0; variant < 3; ++variant) {
         EngineOptions options;
         if (variant == 0) { options.context_cache.host_capacity_bytes = 0; }
         if (variant == 1) { options.context_cache.hybrid.device_snapshot_slots = 1; }
-        if (variant == 2) { options.context_cache.hybrid.tool_call_hold = std::chrono::seconds(30); }
-        if (variant == 3) {
+        if (variant == 2) {
             options.context_cache.hybrid.host_state_precision = infernix::HybridHostStatePrecision::Fp24;
         }
         bool rejected = false;

@@ -265,11 +265,11 @@ muse-glimmer	--device-snapshot-slots 2	refused: Muse Glimmer 1.5: --device-snaps
 qwen35-dense	--cache-tool-hold-secs 30	ok
 qwen35-moe	--cache-tool-hold-secs 30	ok
 qwen35-moe-offloaded	--cache-tool-hold-secs 30	ok
-flash-next	--cache-tool-hold-secs 30	refused: Qwen3.8-Flash-Next's prefix cache has no tool-call holds
-qwen4-moe	--cache-tool-hold-secs 30	refused: Qwen3.8-Flash-Next's prefix cache has no tool-call holds
-inkling2	--cache-tool-hold-secs 30	refused: Inkling 2: --cache-tool-hold-secs is not built for this model: its prefix cache has no tool-call holds
+flash-next	--cache-tool-hold-secs 30	ok
+qwen4-moe	--cache-tool-hold-secs 30	ok
+inkling2	--cache-tool-hold-secs 30	ok
 mistral5	--cache-tool-hold-secs 30	ok
-muse-glimmer	--cache-tool-hold-secs 30	refused: Muse Glimmer 1.5: --cache-tool-hold-secs is not built for this model: its prefix cache has no tool-call holds
+muse-glimmer	--cache-tool-hold-secs 30	ok
 qwen35-dense	--context-cost-presets presets.json	ok
 qwen35-moe	--context-cost-presets presets.json	ok
 qwen35-moe-offloaded	--context-cost-presets presets.json	ok

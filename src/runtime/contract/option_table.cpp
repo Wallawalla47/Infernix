@@ -118,18 +118,14 @@ constexpr std::array kRules = {
                "calibrates the Qwen3.5 prefix cache's measured cost model; this model weighs a prefix read against a "
                "re-prefill with a fixed fit of its own rates, which presets do not calibrate",
                [](const EngineOptions& o) { return !o.context_cost.preset_path.empty(); }},
-    // Only the Qwen3.5 cache has Device snapshot slots and rounded Host state. The Qwen4 family refuses these, and
-    // tool-call holds, in its own words.
+    // Only the Qwen3.5 cache has Device snapshot slots and rounded Host state. The Qwen4 family refuses these in its own
+    // words.
     OptionRule{"--cache-host-state", kQwen35Models, kInkling | kMistral5 | kMuse,
                "rounds the Qwen3.5 prefix cache's Host state; this model's keeps snapshot state exact (fp32)",
                [](const EngineOptions& o) { return o.context_cache.hybrid.host_state_precision != HybridHostStatePrecision::Fp32; }},
     OptionRule{"--device-snapshot-slots", kQwen35Models, kInkling | kMistral5 | kMuse,
                "sizes the Qwen3.5 prefix cache's Device snapshots; this model's cache has no Device snapshot slots",
                [](const EngineOptions& o) { return o.context_cache.hybrid.device_snapshot_slots.value_or(0U) != 0; }},
-    OptionRule{"--cache-tool-hold-secs", kQwen35Models | kMistral5, kInkling | kMuse, "is not built for this model: its prefix cache has no tool-call holds",
-               [](const EngineOptions& o) {
-                   return o.context_cache.hybrid.tool_call_hold.value_or(std::chrono::milliseconds{0}).count() != 0;
-               }},
     // The media pipeline (models/media_cache.h).
     OptionRule{"--media-cache-mib", kQwenModels | kMistral5, kInkling | kMuse, kMediaPipeline,
                [](const EngineOptions& o) { return o.media_cache_bytes != kDefaultMediaCacheBytes; }},

@@ -1005,15 +1005,8 @@ EngineOptions normalize_engine_options(EngineOptions options, models::Architectu
                 throw std::invalid_argument(
                     "Qwen3.8-Flash-Next's prefix cache keeps snapshot state exact on the Host tier");
             }
-            // Its endpoints publish asynchronously, after the lane that captured them may be
-            // reused; holding them needs a capture-to-snapshot handover it does not have.
-            if (hybrid.tool_call_hold.value_or(std::chrono::milliseconds{0}).count() != 0) {
-                throw std::invalid_argument(
-                    "Qwen3.8-Flash-Next's prefix cache has no tool-call holds");
-            }
         }
-        hybrid.tool_call_hold =
-            hybrid.tool_call_hold.value_or(qwen4 ? std::chrono::milliseconds{0} : kDefaultToolCallHold);
+        hybrid.tool_call_hold = hybrid.tool_call_hold.value_or(kDefaultToolCallHold);
         // Idle-time prefill of finished turns (hybrid-prefix-cache-spec §7.9). Qwen3.8-Flash-Next: off by default
         // (its default route already resumes 94 % of agentic turns at the reply's end), and refused on the
         // reproducible route, where a turn resumed from the pass's grid snapshot inside a cold run's call differed

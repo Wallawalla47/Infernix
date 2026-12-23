@@ -786,6 +786,7 @@ ConstructedQwen4 construct_qwen4(const EngineOptions& requested, DeviceContext& 
     program_options.fast_paths.expert_b16_prompt = resident_experts && options.fast_paths;
     program_options.fast_paths.expert_b16_decode = resident_experts && options.fast_paths;
     program_options.free_cache_resume            = fast.selected(FastPath::FreeCacheResume);
+    program_options.tool_call_holds              = options.context_cache.hybrid.tool_call_hold.value_or(std::chrono::milliseconds{0}).count() > 0;
     program_options.preemption                   = fast.selected(FastPath::Preemption);
     program_options.prefill_groups               = fast.selected(FastPath::PrefillGroups);
     program_options.sampled_mtp_drafts           = fast.selected(FastPath::SampledMtpDrafts);

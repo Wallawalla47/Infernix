@@ -216,6 +216,7 @@ for (const DSparkStatePart& part : dflash2_->snapshot_parts()) {
     images.parts.push_back({reinterpret_cast<std::byte*>(part.base), bytes, bytes});
 }
             }
+            tool_holds_.enable(o_.tool_call_holds);
             if (plan_.capture_stage != 0) {
                 if (images.image_bytes() != plan_.capture_stage) { throw std::logic_error("Inkling 2: a snapshot's size and its plan disagree"); }
                 capture_stage_       = DeviceBuffer(plan_.capture_stage);

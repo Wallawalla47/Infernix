@@ -792,13 +792,7 @@ FinishResult Program::finish(SequenceHandle s) noexcept {
         catch (const std::exception& e) {
             expert_diagnostic(DiagnosticLevel::Warning, std::string("Mistral 5 did not cache a reply: ") + e.what());
         }
-        // The last capture's result stays known for a tool-call hold.
-        if (finished_capture_) { prefix_->forget_capture(finished_capture_); }
-        finished_capture_ = 0;
-        if (auto& captures = l.prefix.captures; !captures.empty()) {
-            finished_capture_ = captures.back();
-            captures.pop_back();
-        }
+        l.prefix.finished = true;
     }
     release_prefix(l);
     result.cache_created_prompt_tokens = l.cached;

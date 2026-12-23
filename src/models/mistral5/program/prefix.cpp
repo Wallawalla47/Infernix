@@ -58,6 +58,7 @@ void Program::start_prefix(const ContextCacheOptions& o) {
     config.index.cost.h2d_bytes_per_second = 22e9;
     snapshot_seconds_ = 2.0 * static_cast<double>(images.image_bytes()) / config.index.cost.h2d_bytes_per_second;
     prefix_ = std::make_unique<paged::PrefixCache>(config, *pool_, images, *o.host_capacity_bytes, device_.stream);
+    tool_holds_.enable(o.hybrid.tool_call_hold.value_or(std::chrono::milliseconds{0}).count() > 0);
 }
 
 void Program::start_prefix_pressure(const EngineOptions& o, bool automatic) {
@@ -119,8 +120,6 @@ std::uint32_t Program::source_limit(const RequestBasePlan& base, const ResumeSta
 bool Program::cache_usable() noexcept {
     if (!prefix_ || ledger_.usable()) { return prefix_ != nullptr; }
     if (std::any_of(lanes_.begin(), lanes_.end(), [](const Lane& l) { return l.active; })) { return false; }
-    tool_holds_.clear(); // their captures go with the cache
-    finished_capture_ = 0;
     ledger_.rebuild(*prefix_);
     return true;
 }
@@ -180,18 +179,7 @@ std::optional<std::uint32_t> Program::hybrid_prefetch(const RequestBasePlan& bas
     if (prefix_->prefetch_landing()) { return {}; }
     auto match = usable_prefixes(base, nullptr);
     std::erase_if(match.candidates, [](const pc::MatchCandidate& c) { return c.filling_blocks != 0; });
-    const auto chosen = prefix_->index().choose(match, base.limits.prompt_tokens).candidate;
-    if (!chosen) { return 0; }
-    const auto& c = match.candidates[*chosen];
-    if (c.ssd_bytes) {
-        // Its Device copy follows once the promotion has landed.
-        const auto promotion = prefix_->promote(c.snapshot);
-        if (promotion == pc::SsdTier::Promotion::Pending) { return {}; }
-        if (promotion == pc::SsdTier::Promotion::Unavailable) { return 0; }
-    }
-    if (!c.host_only_blocks) { return 0; }
-    constexpr std::uint32_t kBatchPages = 256; // about 70 MB on INT8 KV
-    return prefix_->prefetch(std::span(match.path).first(c.path_blocks), kBatchPages, spare_only);
+    return paged::prefetch_source(*prefix_, match, prefix_->index().choose(match, base.limits.prompt_tokens).candidate, spare_only);
 }
 
 void Program::hybrid_hold_queue(std::span<const RequestBasePlan* const> queue,
@@ -199,7 +187,7 @@ void Program::hybrid_hold_queue(std::span<const RequestBasePlan* const> queue,
     if (!cache_usable()) { return; }
     if (queue.size() != resumes.size()) { throw std::logic_error("missing Nano queue resume entries"); }
     auto& index = prefix_->index();
-    paged::QueueHolds holds;
+    pc::QueueHolds holds;
     for (std::size_t i = 0; i < queue.size() && !holds.full(); ++i) {
         const auto* base = queue[i];
         if (!base || !base->prompt) { continue; }
@@ -208,37 +196,8 @@ void Program::hybrid_hold_queue(std::span<const RequestBasePlan* const> queue,
             holds.add(match.candidates[*chosen].snapshot);
         }
     }
-    const auto now = std::chrono::steady_clock::now();
-    std::erase_if(tool_holds_, [&](const ToolHold& hold) {
-        if (hold.deadline <= now) { prefix_->forget_capture(hold.capture); }
-        return hold.deadline <= now;
-    });
-    for (auto& hold : tool_holds_) {
-        const auto result = prefix_->capture_result(hold.capture);
-        hold.applied = result.has_value();
-        if (result && index.valid(result->snapshot)) { holds.add(result->snapshot); }
-    }
+    tool_holds_.apply(*prefix_, plan_.free_resume, holds);
     index.set_queue_holds(holds.refs());
-}
-
-void Program::hybrid_hold_continuation(std::chrono::steady_clock::time_point deadline) {
-    const auto capture = std::exchange(finished_capture_, 0);
-    if (!prefix_ || !capture) { return; }
-    const auto at = std::find_if(tool_holds_.begin(), tool_holds_.end(),
-                                 [&](const ToolHold& hold) { return hold.deadline > deadline; });
-    tool_holds_.insert(at, ToolHold{.capture = capture, .deadline = deadline});
-    if (tool_holds_.size() > pc::kMaxQueueHolds) {
-        prefix_->forget_capture(tool_holds_.back().capture);
-        tool_holds_.pop_back();
-    }
-    ++tool_call_holds_;
-}
-
-bool Program::hybrid_holds_stale() const noexcept {
-    const auto now = std::chrono::steady_clock::now();
-    return std::any_of(tool_holds_.begin(), tool_holds_.end(), [&](const ToolHold& hold) {
-        return hold.deadline <= now || (!hold.applied && prefix_->capture_result(hold.capture));
-    });
 }
 
 bool Program::hybrid_reclaim(runtime::ContextResourceUsage shortage) {
@@ -265,6 +224,8 @@ void Program::restore_prefix(Lane& l, std::uint32_t slot, const SourceCandidate&
     auto* row = static_cast<int*>(plan_.pages.bind(backing_).data) + slot * plan_.pages_per_lane;
     upload_pinned(row, numbers.data(), numbers.size() * sizeof(int), device_.stream);
     l.processed = l.prefix.base;
+    // Its conversation is back; the Engine's idle pass over it is no client.
+    if (!l.options.background) { tool_holds_.resumed(*prefix_, source.quote->snapshot); }
 }
 
 void Program::capture_prefix(Lane& l, std::uint32_t slot) {
@@ -311,7 +272,7 @@ void Program::release_prefix(Lane& l, paged::CacheLedger::Paused* paused) noexce
         // Rows with no packed form may lie in what the request published, whatever ended it: a call can report one
         // after its blocks were published.
         p.withdraw = p.withdraw || (flags_ && static_cast<const int*>(flags_->data())[&l - lanes_.data()] != 0);
-        const std::uint32_t created = paged::release_lane(*prefix_, ledger_, p, l.prompt, paused, [this](const std::string& line) {
+        const std::uint32_t created = paged::release_lane(*prefix_, ledger_, tool_holds_, p, l.prompt, paused, [this](const std::string& line) {
             expert_diagnostic(DiagnosticLevel::Warning, "Mistral 5: " + line);
         });
         if (l.cached) { *l.cached += created; }
@@ -322,7 +283,7 @@ void Program::release_prefix(Lane& l, paged::CacheLedger::Paused* paused) noexce
 CacheStats Program::hybrid_stats() const noexcept {
     if (!prefix_) { return {}; }
     CacheStats out      = paged::cache_stats(*prefix_);
-    out.tool_call_holds = tool_call_holds_;
+    out.tool_call_holds = tool_holds_.placed();
     return out;
 }
 

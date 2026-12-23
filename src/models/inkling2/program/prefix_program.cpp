@@ -24,8 +24,8 @@ void ProgramImpl::hold_queue(std::span<const RequestBasePlan* const> queue, std:
     if (resumes.size() != queue.size()) { throw std::logic_error("Inkling 2: queue holds need one resume entry a request"); }
     namespace pc                = runtime::prefix_cache;
     pc::PrefixCacheIndex& index = prefix_->index();
-    std::vector<pc::SnapshotRef> holds;
-    for (std::size_t entry = 0; entry < queue.size() && holds.size() < pc::kMaxQueueHolds; ++entry) {
+    pc::QueueHolds holds;
+    for (std::size_t entry = 0; entry < queue.size() && !holds.full(); ++entry) {
         const RequestBasePlan* base = queue[entry];
         if (base == nullptr || base->impl_ == nullptr || !base->impl_->reuse) { continue; }
         const BasePlanImpl& b    = *base->impl_;
@@ -43,16 +43,20 @@ void ProgramImpl::hold_queue(std::span<const RequestBasePlan* const> queue, std:
                                                   [](const pc::MatchCandidate& a, const pc::MatchCandidate& c) {
                                                       return a.frontier < c.frontier;
                                                   });
-            holds.push_back(deepest->snapshot);
+            holds.add(deepest->snapshot);
         } else if (const pc::AdmissionChoice choice = index.choose(match, n); choice.candidate) {
-            holds.push_back(match.candidates[*choice.candidate].snapshot);
+            holds.add(match.candidates[*choice.candidate].snapshot);
         }
     }
-    index.set_queue_holds(holds);
+    tool_holds_.apply(*prefix_, o_.reply_cache, holds);
+    index.set_queue_holds(holds.refs());
 }
 
 HybridPrefixCacheStats ProgramImpl::prefix_stats() const noexcept {
-    return prefix_ ? runtime::paged_prefix::cache_stats(*prefix_) : HybridPrefixCacheStats{};
+    if (!prefix_) { return {}; }
+    HybridPrefixCacheStats out = runtime::paged_prefix::cache_stats(*prefix_);
+    out.tool_call_holds        = tool_holds_.placed();
+    return out;
 }
 
 void ProgramImpl::order_after_cache(const CallPlan& call) {
@@ -187,6 +191,11 @@ void ProgramImpl::release_prefix(std::uint32_t idx, bool pausing) noexcept {
         // hold the incomplete expert output, so it goes too (the word stays set for check_moe_error, which fails
         // the other lanes the call may have reached).
         if (moe_error_ != nullptr && *static_cast<volatile std::uint32_t*>(moe_error_) != 0) { p.withdraw = true; }
+        if (p.finished && p.withdraw) {
+            tool_holds_.finished_without_state(*prefix_);
+        } else if (p.finished) {
+            tool_holds_.finished(*prefix_, p.captures, p.source); // the captures it leaves are forgotten below
+        }
         // A paused request keeps its capture ids for a withdrawal after its resume.
         const auto settled = ledger_.settle(*prefix_, p, pausing);
         if (settled.withdrew && o_.diagnostics.callback) {

@@ -134,6 +134,9 @@ pause inside a reply, whose resume then computes nothing again. The state is the
 K/V on the default route, where prompts add their attention in integers: there it is the fast path `free-cache-resume`. The
 idle next-turn prefill (`--cache-next-turn-ms`) stays off by default: it renders the reply with its reasoning, which is what the snapshot
 already holds. A client that leaves the reasoning out finds neither (2026-12-23: 143 of 3,021 tokens to compute with it and without it).
+After a tool call the last two snapshots of the request are held for the client's return
+([§9.7](hybrid-prefix-cache-spec.md#97-tool-call-holds)), and while a request waits for a lane its Host-only blocks are copied to
+spare pages ([§6.6](hybrid-prefix-cache-spec.md#66-prefetching-for-waiting-requests)).
 
 Snapshots of a prompt are planned where later prompts are likely to leave this one: at the generation opener, at the end of a leading system turn of 64
 tokens or more (with its tools), behind the last image or video, and at the client's cache breakpoints, `/v1/decide`'s behind its evidence
@@ -159,10 +162,14 @@ from a host copy (84 MB) that the first repeat of 1,024 tokens or more saves (`S
 
 **Constrained turns.** A turn is a chain of messages to a recipient: the model itself (reasoning), commentary, the user, or a
 tool. Schemas, strict tools and forced tool choice compile to one grammar over that chain. Tool calls use the model's own XML
-form (`JSONFormat::kAtemXML` in the vendored xgrammar). Anything the model writes outside the form becomes text.
+form (`JSONFormat::kAtemXML` in the vendored xgrammar). Anything the model writes outside the form becomes text, but for what
+`--tolerant-tool-calls` recovers (`frontend/tool_calls.h`, [serving](../serving.md#tool-calls-of-muse-glimmer-15)).
 Commentary is published as content, which the release's own response template drops.
 
-**Media.** The frontend decodes, resizes (Lanczos) and cuts patches on the CPU, and keeps them as bytes, a still image's single frame once. The
+**Media.** The frontend decodes, resizes (Lanczos) and cuts patches on the CPU, and keeps them as bytes, a still image's single frame once.
+The shared media cache (`models/media_cache.h`) holds them for later prompts by the encoded bytes and the request's long side. A prompt's
+images build side by side. Its videos build one after the other, because a video's size is known only once it is decoded, and a prompt must not
+wait for live bytes it holds itself. The
 tower normalizes them on the GPU, where a still's patch gets its second frame, encodes an item when a prompt call first needs its rows, and writes the rows over the text embeddings before layer 0. The
 tower never attends across frame groups, so a video is encoded in runs of groups within the buffers of one image. Where prompts with
 media alternate, the rows of a run not read yet wait in host memory, so no run is encoded twice. With `--vision-offload on` its weights

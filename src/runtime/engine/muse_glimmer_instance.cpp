@@ -204,6 +204,9 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled) {
         cache.host_capacity_bytes = 0;
     }
     cache.hybrid.device_snapshot_slots = 0U; // resolved: the metrics and the request log read it
+    auto& hold = cache.hybrid.tool_call_hold;
+    hold       = cache.enabled ? hold.value_or(kDefaultToolCallHold) : std::chrono::milliseconds{0};
+    refuse(hold->count() < 0, "--cache-tool-hold-secs must not be negative");
     if (scoring) {
         o.max_concurrency = 1;
         o.decision_lanes  = 0;

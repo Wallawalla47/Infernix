@@ -800,6 +800,7 @@ FinishResult ProgramImpl::finish_lane(SequenceHandle sequence, bool release_lane
         report_cache(lanes_[index]);
         report_ngram(lanes_[index]);
         prefix_finish(lanes_[index], index);
+        prefix_note_finished(lanes_[index]);
         // The prompt tokens past the reused prefix that this request's accepted captures made
         // reusable for a later request (Anthropic's cache_creation_input_tokens).
         if (const Lane& lane = lanes_[index]; prefix_ && lane.prefix.reuse) {

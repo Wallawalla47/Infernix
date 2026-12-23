@@ -357,6 +357,7 @@ struct ProgramOptions {
     // free-cache-resume: the prefix cache keeps the state after a reply, and a paused reply's, under the keys of a later prompt that holds
     // the reply. It was computed on the decode route, whose bits differ from the prompt route's; without it no other request finds such state.
     bool reply_cache            = false;
+    bool tool_call_holds        = false; // --cache-tool-hold-secs: a reply that ends in a tool call holds what its next turn resumes from
     // --lora: the adapter's padded rank (0: none), which sizes its per-call workspace on the route the Program runs.
     std::uint32_t lora_rank     = 0;
     // --dynamic-ablation on (with --ablate and a sidecar gate, docs/ablate.md): each request starts stock; its gate scores
@@ -547,11 +548,12 @@ public:
     // hold, once they land) until it is covered; whether any page was freed.
     [[nodiscard]] bool hybrid_reclaim(runtime::ContextResourceUsage shortage);
     [[nodiscard]] std::uint64_t hybrid_cache_epoch() const noexcept;
-    [[nodiscard]] bool hybrid_holds_stale() const noexcept { return false; }
+    [[nodiscard]] bool hybrid_holds_stale() const noexcept;
     // The snapshot each queued request would resume from now is held in queue order (hybrid-prefix-cache-spec §9.6): a
     // paused request's over its ledger (its pause's endpoint), a fresh one's as its admission would choose it.
     void hybrid_hold_queue(std::span<const RequestBasePlan* const> queue, std::span<const ResumeState* const> resumes);
-    void hybrid_hold_continuation(std::chrono::steady_clock::time_point) {}
+    // Keeps what the turn after the request finished last resumes from, behind every waiting request's, until `deadline` (§9.7).
+    void hybrid_hold_continuation(std::chrono::steady_clock::time_point deadline) noexcept;
     // ---- pause and replay ----
     // The tokens a pause of `sequence` now would recompute on its resume: none where the pause captures the lane's
     // state at its frontier, else the frontier past the deepest cached state of its ledger.

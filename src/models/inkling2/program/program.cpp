@@ -208,6 +208,8 @@ bool Program::hybrid_reclaim(runtime::ContextResourceUsage shortage) { return im
 void Program::hybrid_hold_queue(std::span<const RequestBasePlan* const> queue, std::span<const ResumeState* const> resumes) {
     impl_->hold_queue(queue, resumes);
 }
+bool Program::hybrid_holds_stale() const noexcept { return impl_->holds_stale(); }
+void Program::hybrid_hold_continuation(std::chrono::steady_clock::time_point deadline) noexcept { impl_->hold_continuation(deadline); }
 std::uint32_t Program::pause_replay_tokens(SequenceHandle sequence) const noexcept {
     return impl_->pause_replay_tokens(sequence);
 }

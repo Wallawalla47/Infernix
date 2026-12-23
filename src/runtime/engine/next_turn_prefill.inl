@@ -90,6 +90,8 @@ void EngineCore<Instance>::next_turn_prepare_loop() noexcept {
                         }
                         return !current();
                     })};
+                const auto& messages       = turn->input.messages;
+                const bool after_tool_call = !messages.empty() && !messages.back().tool_calls.empty();
                 const Clock::time_point started = Clock::now();
                 PreparedPrompt prompt = instance_.frontend.prepare(std::move(turn->input), control);
                 const ResolvedRequestOptions options = next_turn_options();
@@ -111,6 +113,7 @@ void EngineCore<Instance>::next_turn_prepare_loop() noexcept {
                                                               .summary         = summary,
                                                               .prepare_seconds = seconds,
                                                               .order           = order,
+                                                              .after_tool_call = after_tool_call,
                                                               .registered      = turn->registered});
                         ++next_turn_serial_;
                         accepted = true;
@@ -158,6 +161,7 @@ bool EngineCore<Instance>::start_next_turn_locked() noexcept {
             candidate->summary, candidate->prepare_seconds, next_turn_options(), OutputConsumerMode::Aggregate,
             GenerationObservationOptions{}, Clock::time_point::max(), Clock::now());
         request->background        = true;
+        request->after_tool_call   = candidate->after_tool_call;
         request->consumer_released = true;
         request->capacity_released = true;
         pending_.push_back(request);

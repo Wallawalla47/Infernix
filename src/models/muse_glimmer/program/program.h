@@ -190,10 +190,16 @@ public:
     [[nodiscard]] std::uint32_t hybrid_resume_grid() const noexcept { return 1; }
     [[nodiscard]] std::optional<ExpertCacheTotals> expert_cache_totals() const noexcept { return {}; }
     [[nodiscard]] CacheStats hybrid_stats() const noexcept;
+    // A waiting request's blocks that lie only on the Host or the SSD tier go to spare pages while it waits.
+    [[nodiscard]] std::optional<std::uint32_t> hybrid_prefetch(const RequestBasePlan& base, bool spare_only);
+    [[nodiscard]] std::uint32_t hybrid_prefetch_room() const noexcept { return prefix_ ? prefix_->prefetch_room() : 0; }
     [[nodiscard]] std::uint64_t hybrid_cache_epoch() const noexcept { return prefix_ ? prefix_->index().hold_revision() : 0; }
-    [[nodiscard]] bool hybrid_holds_stale() const noexcept { return false; }
+    [[nodiscard]] bool hybrid_holds_stale() const noexcept { return prefix_ && tool_holds_.stale(*prefix_); }
     void hybrid_hold_queue(std::span<const RequestBasePlan* const>, std::span<const ResumeState* const>);
-    void hybrid_hold_continuation(std::chrono::steady_clock::time_point) noexcept {}
+    // Keeps what the turn after the request finished last resumes from, behind every waiting request's, until `deadline`.
+    void hybrid_hold_continuation(std::chrono::steady_clock::time_point deadline) noexcept {
+        if (prefix_) { tool_holds_.place(*prefix_, deadline); }
+    }
     [[nodiscard]] std::optional<runtime::prefix_cache::PersistResult> save_prefix_cache_now(const CancellationView&);
     void maintain() {
         (void)hybrid_poll_storage();
@@ -406,6 +412,7 @@ private:
     std::uint64_t next_capture_ = 0;
     bool waiting_for_ssd_       = false;
     runtime::paged_prefix::CacheLedger ledger_; // withdrawals and the cache file
+    runtime::prefix_cache::ToolHolds tool_holds_;
     double coalesce_wait_       = 0.0;
     double snapshot_seconds_    = 0.0; // a snapshot's way to the Host and back
     [[nodiscard]] bool await_sibling(const RequestBasePlan& base, std::uint32_t reuse);
@@ -470,7 +477,7 @@ struct RuntimeTypes {
         .score_lookahead      = runtime::absent("not built"),
         .tap_retries          = runtime::absent("not built: a tap refused for room is skipped"),
         .device_snapshots     = runtime::absent("snapshots are taken straight to the Host"),
-        .queue_prefetch       = runtime::absent("not built: a binding restores what only the Host holds"),
+        .queue_prefetch       = runtime::kBuilt,
     };
     using Frontend               = muse_glimmer::Frontend;
     using PreparedPrompt         = muse_glimmer::PreparedPrompt;

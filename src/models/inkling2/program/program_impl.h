@@ -508,6 +508,8 @@ struct Lane {
         // it then serves only requests diverging before that capture, so a full Host tier gives it up before the
         // lineage's newer state (hybrid-prefix-cache-spec §9.3). Empty for a root start or once superseded.
         std::optional<runtime::prefix_cache::SnapshotRef> resume;
+        std::optional<runtime::prefix_cache::SnapshotRef> source; // the same, for the whole binding
+        bool finished = false; // the request came to its end: a tool-call hold may keep what it leaves (release_prefix)
         std::optional<runtime::paged_prefix::RestoreTicket> restore;
         std::uint64_t capture = 0;
         std::uint32_t deepest_capture = 0; // the deepest frontier the lane's own accepted captures took
@@ -931,7 +933,7 @@ private:
             drop_prefill_events(lanes_[index]);
             lanes_[index] = Lane{};
             clear_failed_prefix();
-            inkling2::testing::record_known_captures(prefix_ ? prefix_->known_captures() : 0U);
+            inkling2::testing::record_known_captures(prefix_ ? prefix_->known_captures() - tool_holds_.known(*prefix_) : 0U);
         }
     }
     // bf16p: forgets a lane's rows with no packed form (a new request, or rejected draft rows the next calls overwrite).
@@ -1158,6 +1160,10 @@ public:
     // deepest state of its ledger up to its frontier, as its resume binds it (its pause's endpoint while cached), a fresh
     // one's as its admission chooses.
     void hold_queue(std::span<const RequestBasePlan* const> queue, std::span<const ResumeState* const> resumes);
+    [[nodiscard]] bool holds_stale() const noexcept { return prefix_ && tool_holds_.stale(*prefix_); }
+    void hold_continuation(std::chrono::steady_clock::time_point deadline) noexcept {
+        if (prefix_) { tool_holds_.place(*prefix_, deadline); }
+    }
     bool prefix_poll_storage() { return prefix_ && prefix_->poll_ssd(); }
     [[nodiscard]] bool prefix_ssd_wait() const noexcept { return prefix_ssd_wait_; }
     [[nodiscard]] bool prefix_storage_due() const noexcept { return prefix_ && prefix_->ssd_due(); }
@@ -2069,6 +2075,7 @@ private:
     bool prefix_ssd_wait_      = false; // a quote is reading its source from the SSD tier (hybrid_source_pending)
     // Withdrawals, a failed cache's rebuild (clear_failed_prefix) and --prefix-cache-file (attach_prefix_cache_file).
     runtime::paged_prefix::CacheLedger ledger_;
+    runtime::prefix_cache::ToolHolds tool_holds_;
     // bf16p: device [kMaximumConcurrency], each lane's lowest appended position with no packed form, and its last
     // reading.
     static constexpr std::uint32_t kNoPosition = 0xFFFFFFFFU;

@@ -280,11 +280,13 @@ public:
     std::optional<std::uint32_t> hybrid_prefetch(const RequestBasePlan& base, bool spare_only);
     std::uint32_t hybrid_prefetch_room() const noexcept { return prefix_ ? prefix_->prefetch_room() : 0; }
     std::uint64_t hybrid_cache_epoch() const noexcept { return prefix_ ? prefix_->index().hold_revision() : 0; }
-    bool hybrid_holds_stale() const noexcept;
+    bool hybrid_holds_stale() const noexcept { return prefix_ && tool_holds_.stale(*prefix_); }
     void hybrid_hold_queue(std::span<const RequestBasePlan* const>, std::span<const ResumeState* const>);
     // Keeps what the turn after the last finished request resumes from,
     // ranked behind every queued request, until `deadline`.
-    void hybrid_hold_continuation(std::chrono::steady_clock::time_point deadline);
+    void hybrid_hold_continuation(std::chrono::steady_clock::time_point deadline) noexcept {
+        if (prefix_) { tool_holds_.place(*prefix_, deadline); }
+    }
     void maintain() {
         hybrid_poll_storage();
         if (pressure_) { pressure_->maintain(true); }
@@ -453,14 +455,7 @@ private:
     std::unique_ptr<runtime::paged_prefix::PrefixCache> prefix_;
     std::uint64_t next_capture_ = 0;
     // Captures publish as their copies land, so a hold names its capture.
-    struct ToolHold {
-        std::uint64_t capture = 0;
-        std::chrono::steady_clock::time_point deadline;
-        bool applied = false;
-    };
-    std::vector<ToolHold> tool_holds_; // soonest deadline first
-    std::uint64_t finished_capture_ = 0;
-    std::uint64_t tool_call_holds_ = 0;
+    runtime::prefix_cache::ToolHolds tool_holds_;
     bool waiting_for_ssd_ = false;
     runtime::paged_prefix::CacheLedger ledger_; // withdrawals and the cache file
     double coalesce_wait_ = 0.0;

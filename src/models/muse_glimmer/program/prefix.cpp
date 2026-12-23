@@ -59,6 +59,7 @@ void Program::start_prefix(const ContextCacheOptions& options) {
     config.index.cost.h2d_bytes_per_second   = 22e9;
     snapshot_seconds_ = 2.0 * static_cast<double>(images.image_bytes()) / config.index.cost.h2d_bytes_per_second;
     prefix_ = std::make_unique<paged::PrefixCache>(config, *pool_, images, *options.host_capacity_bytes, device_.stream);
+    tool_holds_.enable(options.hybrid.tool_call_hold.value_or(std::chrono::milliseconds{0}).count() > 0);
 }
 
 void Program::start_pressure(std::uint64_t reserve, bool trim, DiagnosticObserver observer) {
@@ -153,11 +154,20 @@ bool Program::await_sibling(const RequestBasePlan& base, std::uint32_t reuse) {
                                 [&](std::uint32_t lane) -> auto& { return lanes_[lane].prefix.taps; });
 }
 
+std::optional<std::uint32_t> Program::hybrid_prefetch(const RequestBasePlan& base, bool spare_only) {
+    if (!cache_usable() || !base.prompt) { return 0; }
+    if (has_context_transaction() || prefix_->restore_open()) { return {}; }
+    prefix_->poll();
+    if (prefix_->prefetch_landing()) { return {}; }
+    const auto match = usable_prefixes(base, nullptr); // none whose blocks are still landing
+    return paged::prefetch_source(*prefix_, match, prefix_->index().choose(match, base.limits.prompt_tokens).candidate, spare_only);
+}
+
 void Program::hybrid_hold_queue(std::span<const RequestBasePlan* const> queue, std::span<const ResumeState* const> resumes) {
     if (!cache_usable()) { return; }
     if (queue.size() != resumes.size()) { throw std::logic_error("Muse Glimmer: a queue without its resume entries"); }
     auto& index = prefix_->index();
-    paged::QueueHolds holds;
+    pc::QueueHolds holds;
     for (std::size_t i = 0; i < queue.size() && !holds.full(); ++i) {
         if (queue[i] == nullptr || !queue[i]->prompt) { continue; }
         const auto match = usable_prefixes(*queue[i], resumes[i]);
@@ -166,6 +176,7 @@ void Program::hybrid_hold_queue(std::span<const RequestBasePlan* const> queue, s
             holds.add(match.candidates[*chosen].snapshot);
         }
     }
+    tool_holds_.apply(*prefix_, plan_.spec.replies, holds);
     index.set_queue_holds(holds.refs());
 }
 
@@ -204,6 +215,8 @@ void Program::restore_prefix(Lane& l, std::uint32_t slot, const SourceCandidate&
     l.mapped = paged::restore_source(*prefix_, *pool_, source, l.prefix, l.permit, l.pages, slot, device_.stream, resumed);
     upload_pinned(page_table(slot), l.mapped.data(), l.mapped.size() * sizeof(int), device_.stream);
     l.processed = l.prefix.base;
+    // Its conversation is back; the Engine's idle pass over it is no client.
+    if (!l.options.background) { tool_holds_.resumed(*prefix_, source.quote->snapshot); }
 }
 
 std::uint32_t Program::next_chunk(const Lane& l) const noexcept {
@@ -280,7 +293,7 @@ void Program::release_prefix(Lane& l, paged::CacheLedger::Paused* paused) noexce
         try { // rows with no packed form may lie in what the request published, whatever ended it
             p.withdraw = p.withdraw || unpackable_at(static_cast<std::uint32_t>(&l - lanes_.data())).has_value();
         } catch (...) { ledger_.fail(); }
-        const std::uint32_t created = paged::release_lane(*prefix_, ledger_, p, l.prompt, paused, [this](const std::string& line) {
+        const std::uint32_t created = paged::release_lane(*prefix_, ledger_, tool_holds_, p, l.prompt, paused, [this](const std::string& line) {
             if (diagnostics_.callback) {
                 diagnostics_.callback(Diagnostic{.level = DiagnosticLevel::Warning, .message = "Muse Glimmer 1.5: " + line});
             }
@@ -290,7 +303,12 @@ void Program::release_prefix(Lane& l, paged::CacheLedger::Paused* paused) noexce
     p = {};
 }
 
-CacheStats Program::hybrid_stats() const noexcept { return prefix_ ? paged::cache_stats(*prefix_) : CacheStats{}; }
+CacheStats Program::hybrid_stats() const noexcept {
+    if (!prefix_) { return {}; }
+    CacheStats out      = paged::cache_stats(*prefix_);
+    out.tool_call_holds = tool_holds_.placed();
+    return out;
+}
 
 pc::PersistResult Program::attach_prefix_file(const std::filesystem::path& path, std::string fingerprint,
                                               const StartupObserver& observer) {

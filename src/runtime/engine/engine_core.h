@@ -1319,9 +1319,10 @@ private:
                 ++next_turn_counters_.completed;
             }
             // A reply that hands the client a tool call is followed by the conversation's next
-            // turn once the tool has run: what that turn resumes from is held meanwhile.
+            // turn once the tool has run: what that turn resumes from is held meanwhile, and so is what
+            // the idle pass over such a turn leaves for it.
             if (tool_call_hold_.count() > 0 && reason != FinishReason::Cancelled &&
-                !request->background && request->output.has_tool_calls()) {
+                (request->background ? request->after_tool_call : request->output.has_tool_calls())) {
                 // Applied by the next admission pass's queue holds.
                 resources_.hold_continuation(*instance_.program, Clock::now() + tool_call_hold_);
             }
@@ -2226,8 +2227,8 @@ private:
                 scratch.resumes.clear();
             }
         } const clear{scratch};
-        scratch.queue.assign(paused_.begin(), paused_.end());
-        {
+        if (queue_holds_) {
+            scratch.queue.assign(paused_.begin(), paused_.end());
             std::lock_guard lock(queue_mutex_);
             scratch.queue.insert(scratch.queue.end(), pending_.begin(), pending_.end());
         }
@@ -3950,6 +3951,7 @@ private:
         PromptSummary summary;
         double prepare_seconds = 0.0;
         std::uint64_t order    = 0; // its NextTurnInput's
+        bool after_tool_call   = false;
         Clock::time_point registered;
     };
     struct NextTurnCounters {

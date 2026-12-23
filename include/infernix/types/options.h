@@ -141,7 +141,7 @@ struct HybridPrefixCacheOptions {
     // Tool-call holds: after a request ends with a tool call, the snapshot its next turn resumes
     // from and its path are held like a queued request's (after every queued one) for this long,
     // since the client usually returns within the tool's run time. Zero disables them. Default
-    // kDefaultToolCallHold on Qwen3.5; Qwen3.8-Flash-Next has none.
+    // kDefaultToolCallHold.
     std::optional<std::chrono::milliseconds> tool_call_hold;
     // Idle-time prefill of a finished turn (hybrid-prefix-cache-spec §7.9): once the Engine has had
     // nothing to run for this long after Engine::prefill_next_turn, it prefills that conversation's

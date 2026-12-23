@@ -443,8 +443,11 @@ void ProgramImpl::bind_snapshot(std::uint32_t idx, const QuoteImpl& quote, std::
     lane.prefix.path    = quote.path;
     lane.prefix.base    = quote.frontier;
     lane.prefix.resume  = quote.snapshot;
+    lane.prefix.source  = quote.snapshot;
     lane.processed      = quote.frontier;
     index.note_hit(quote.snapshot);
+    // Its conversation is back; the Engine's idle pass over it is no client.
+    if (!lane.options.background) { tool_holds_.resumed(*prefix_, quote.snapshot); }
     ++prefix_->counters().admissions;
     prefix_->counters().reused_tokens += quote.frontier;
 }

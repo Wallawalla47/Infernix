@@ -30,6 +30,7 @@ RequestBasePlan ProgramImpl::plan_request(PreparedPrompt&& prompt, const runtime
     base->reuse                           = prefix_ != nullptr && options.allow_prefix_reuse && data.identity.reusable;
     base->summary.publish_continuation    = base->reuse;
     base->summary.publish_endpoint        = options.publish_endpoint;
+    base->summary.background              = options.background;
     base->vision   = std::move(vision);
     base->sampling            = translate(options.sampling);
     base->sampling.gumbel_max = options_.gumbel_sampling;
@@ -203,6 +204,8 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
         stage = BindingStage::Activating;
         prefix_activate(lane, index, *selection, *reservation, q.pages, resume != nullptr);
         stage = BindingStage::Activated;
+        // Its conversation is back; the Engine's idle pass over it is no client.
+        if (selection->snapshot && !q.summary.background) { tool_holds_.resumed(*this, *selection->snapshot); }
         lane.prefix.cached_tokens  = selection->cached_tokens;
         lane.prefix.restored_bytes = prefix_->counters().host_restore_bytes - restored;
         lane.reservation    = std::move(*reservation);

@@ -39,6 +39,11 @@ infernix_add_test(infernix_ssd_tier_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_ssd_tier.cpp"
   LIBRARIES infernix_runtime_support)
 
+# What the prefix cache keeps for a conversation expected back after a tool call.
+infernix_add_test(infernix_queue_holds_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_queue_holds.cpp"
+  LIBRARIES infernix_engine)
+
 # A request that waits for the snapshot of a lane computing the same beginning.
 infernix_add_test(infernix_sibling_wait_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_sibling_wait.cpp"

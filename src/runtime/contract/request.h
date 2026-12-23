@@ -104,6 +104,7 @@ struct RequestPlanSummary {
     // ResolvedExecutionOptions::publish_endpoint, as Qwen3.5's and Qwen4's Programs plan it. The others read the
     // request's own options at its finish.
     bool publish_endpoint                 = true;
+    bool background                       = false; // ResolvedExecutionOptions::background, as Qwen4's Program plans it
 };
 
 } // namespace infernix::runtime

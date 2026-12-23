@@ -62,7 +62,7 @@ be positive, §17); every other value is derived from the rest of the configurat
 | §11.2 KV transfer Op | copy-engine path only: a restore enqueues one copy per block and plane as one `cudaMemcpyBatchAsync` per model layer; write-through moves runs of consecutive pages and slabs as one `cudaMemcpy2DAsync` per plane |
 | §6.3 persistent backfill proof | not issued: a blocked FIFO head is never overtaken (a proof with a growth reserve was tried and reverted, §16.3) |
 | §12 optional features other than 12.1 and 12.2, §13.2 Op qualification | not implemented |
-| §5.6 Host state precision, §9.7 tool-call holds | implemented 2026-10-12 with branch-point taps and pause snapshots, measured by agentic A/B (§16.8); tool-call holds on by default (30 s) since 2026-10-13, packed Host state an option (default `fp32`), branch-point taps and pause snapshots removed; pause snapshots back since 2026-11-14 with ledger resumes (§16.10). An Op test for the state codec, a state-image test, option tests and a `cache-replay` preemption real scenario |
+| §5.6 Host state precision, §9.7 tool-call holds | implemented 2026-10-12 with branch-point taps and pause snapshots, measured by agentic A/B (§16.8); tool-call holds on by default (30 s) since 2026-10-13, in every family since 2026-12-23 (measured on Qwen3.5 alone), packed Host state an option (default `fp32`), branch-point taps and pause snapshots removed; pause snapshots back since 2026-11-14 with ledger resumes (§16.10). An Op test for the state codec, a state-image test, option tests and a `cache-replay` preemption real scenario |
 | §13.3 real-artifact scenarios | `infernix_qwen3_5_hybrid_prefix_real_test`: Host vs Device restore exactness (with and without MTP), generation-opener and system-block reuse, Device-only mode, protocol cache hints, Vision, persistence across a restart, cancellation mid-prefill (with and without DFlash2); `INFERNIX_HYBRID_KV_DTYPE` runs them for every KV storage (bf16, int8, fp8, nvfp4, k8v4 pass). `infernix_qwen3_5_prefix_real_test`, `infernix_ngram_concurrent_real` and the other real tests run on the cache as well |
 
 ## 0. Summary
@@ -987,7 +987,7 @@ behind it. A waiting request usually waited seconds to minutes for a lane or for
 so its restore can happen during the wait instead.
 
 - While requests wait, the Engine asks a Program that declares `queue_prefetch`
-  (`runtime/contract/program_features.h`: Qwen3.5, Qwen4 and Mistral 5 Nano) to prefetch for them
+  (`runtime/contract/program_features.h`: every family but Inkling 2) to prefetch for them
   (`HybridResourceManager::prefetch_waiting`), in the order they bind: the FIFO head, then the
   request behind it (hybrid mode does not backfill, §6.3). The Program matches as a quote would,
   takes the source admission would choose, and copies up to 256 of its Host-only path blocks into
@@ -1799,7 +1799,7 @@ Queue holds (§9.6) know only the requests already queued. An agent whose reply 
 returns with the next turn once the tool has run, typically seconds later, while other
 conversations' admissions push its blocks off the Device (KVFlow, NeurIPS 2025; Continuum, ICLR
 2026, which pins a request's KV across tool calls). `--cache-tool-hold-secs N`
-(`HybridPrefixCacheOptions::tool_call_hold`, Qwen3.5 only; default 30 s, `0` turns it off):
+(`HybridPrefixCacheOptions::tool_call_hold`, every family since 2026-12-23; default 30 s, `0` turns it off):
 
 - When a finished request produced tool calls (`OutputSession::has_tool_calls`), the Engine holds
   what its next turn resumes from: the endpoint the finish published (an echoing client) and the
@@ -1811,9 +1811,14 @@ conversations' admissions push its blocks off the Device (KVFlow, NeurIPS 2025; 
   evicted after every unheld entry, and a held snapshot is never a Host victim. A hold ends when
   the conversation's next request binds from one of its snapshots, or at its deadline; it never
   blocks an admission or a unit reservation.
-- Qwen3.8-Flash-Next publishes endpoints asynchronously, after the lane may have been reused, so
-  it has no tool-call holds: its default is zero and `normalize_engine_options` refuses another
-  value.
+- The idle pass over such a turn (§7.9) computes the history the client may send instead. What it
+  leaves is held the same way (`EngineCore`: `Request::after_tool_call`).
+- Every family but Qwen3.5 takes its snapshots straight to the Host, and they publish once their
+  copies land, after the lane may have been reused. `ToolHolds` (`runtime/prefix_cache/queue_holds.h`)
+  therefore keeps the ids of a finished request's last two captures and holds each as it lands. The
+  idle pass does not end a hold when it binds from it: a pass that yields leaves nothing in its place.
+  Qwen4's lane slot may still hold the image of a held capture (`resident_capture`), so the hold
+  gives the capture's result back to the lane at its end.
 - A hold changes which snapshot a conversation's next turn resumes from, not how any computation
   runs, but a different resume point is a different prefill decomposition and can move a greedy
   near-tie (§13.3), like any change of cache contents.

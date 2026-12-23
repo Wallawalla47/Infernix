@@ -166,6 +166,7 @@ void ProgramImpl::create_prefix_cache() {
     config.ssd_write_bytes_per_hour = options_.prefix_ssd_write_bytes_per_hour;
     config.ssd_kept_file            = options_.prefix_ssd_kept_file;
     config.host_ceiling_bytes       = options_.prefix_host_growth_bytes;
+    tool_holds_.enable(options_.tool_call_holds);
     prefix_           = std::make_unique<prefix::PrefixCache>(config, *pool_, kv_geometry_, *lane_image_,
                                                             options_.prefix_host_bytes, device_.stream);
     if (mtp_) {
@@ -565,9 +566,8 @@ void ProgramImpl::hybrid_hold_queue(std::span<const RequestBasePlan* const> queu
     if (!prefix_) { return; }
     if (resumes.size() != queue.size()) { throw std::logic_error("queue holds need one resume entry per request"); }
     pc::PrefixCacheIndex& index = prefix_->index();
-    std::vector<pc::SnapshotRef> holds;
-    for (std::size_t entry = 0; entry < queue.size(); ++entry) {
-        if (holds.size() == pc::kMaxQueueHolds) { break; }
+    pc::QueueHolds holds;
+    for (std::size_t entry = 0; entry < queue.size() && !holds.full(); ++entry) {
         const RequestBasePlan* base = queue[entry];
         if (base == nullptr || base->impl_ == nullptr || !base->impl_->reuse || !base->impl_->prompt) { continue; }
         ResumeStateImpl* resume = resumes[entry] ? resumes[entry]->impl_.get() : nullptr;
@@ -583,7 +583,7 @@ void ProgramImpl::hybrid_hold_queue(std::span<const RequestBasePlan* const> queu
             });
             // bind_replay's choice (source_policy.h): the deepest.
             const std::vector<std::size_t> order = pc::source_order(match, std::nullopt, true);
-            if (!order.empty()) { holds.push_back(match.candidates[order.front()].snapshot); }
+            if (!order.empty()) { holds.add(match.candidates[order.front()].snapshot); }
             continue;
         }
         const auto n          = static_cast<std::uint32_t>(prompt.token_ids.size());
@@ -591,9 +591,20 @@ void ProgramImpl::hybrid_hold_queue(std::span<const RequestBasePlan* const> queu
         std::erase_if(match.candidates,
                       [&](const pc::MatchCandidate& c) { return prefix::inside_exclusion(c.frontier, spans); });
         const pc::AdmissionChoice choice = index.choose(match, n);
-        if (choice.candidate) { holds.push_back(match.candidates[*choice.candidate].snapshot); }
+        if (choice.candidate) { holds.add(match.candidates[*choice.candidate].snapshot); }
     }
-    index.set_queue_holds(holds);
+    tool_holds_.apply(*this, options_.free_cache_resume, holds);
+    index.set_queue_holds(holds.refs());
+}
+
+void ProgramImpl::forget_capture(std::uint64_t id) noexcept {
+    for (Lane& lane : lanes_) {
+        if (lane.prefix.capture == id && lane.prefix.capture_lent) {
+            lane.prefix.capture_lent = false;
+            return;
+        }
+    }
+    prefix_->forget_capture(id);
 }
 
 std::uint64_t ProgramImpl::hybrid_cache_epoch() const noexcept {
@@ -961,6 +972,7 @@ HybridPrefixCacheStats ProgramImpl::prefix_stats() const noexcept {
     out.host_snapshot_evictions = index.host_snapshot_evictions;
     out.host_dead_reclaims      = index.host_dead_reclaims;
     out.unbacked_node_losses    = index.unbacked_node_losses;
+    out.tool_call_holds         = tool_holds_.placed();
     out.held_snapshots          = index.held_snapshots;
     out.held_device_evictions   = index.held_device_evictions;
     out.held_snapshot_losses    = index.held_snapshot_losses;
@@ -1290,6 +1302,25 @@ void ProgramImpl::prefix_finish(Lane& lane, std::uint32_t index, bool pausing) {
     lane.prefix.resident_capture = lane.prefix.deepest == F ? lane.prefix.capture : 0;
 }
 
+void ProgramImpl::prefix_note_finished(Lane& lane) {
+    if (!prefix_) { return; }
+    if (!lane.prefix.reuse || lane.prefix.withdraw) {
+        tool_holds_.finished_without_state(*this);
+        return;
+    }
+    // The lane's latest capture is lent, as to a paused request; the others kept leave the lane's list.
+    std::vector<std::uint64_t>& captures = lane.prefix.captures;
+    const bool latest                    = lane.prefix.captured && !lane.prefix.capture_lent;
+    if (latest) { captures.push_back(lane.prefix.capture); }
+    tool_holds_.finished(*this, captures, lane.prefix.resume);
+    if (!latest) { return; }
+    if (!captures.empty() && captures.back() == lane.prefix.capture) {
+        captures.pop_back(); // no holds: it stays the lane's
+    } else {
+        lane.prefix.capture_lent = true;
+    }
+}
+
 // The endpoint this lane published at its last finish, while its slot still holds that image: only
 // a snapshot the capture created (a duplicate's image came from another lineage).
 std::uint64_t ProgramImpl::prefix_trailing_extra(const qwen3_5::PreparedPromptData& prompt) {
@@ -1359,7 +1390,7 @@ void ProgramImpl::prefix_release(Lane& lane) noexcept {
     lane.prefix.follow         = PrefixFollow::Unknown;
     lane.prefix.lineage_echo   = false;
     paused_captures_.sweep(*prefix_);
-    testing::record_known_captures(prefix_->known_captures());
+    testing::record_known_captures(prefix_->known_captures() - tool_holds_.known(*this));
 }
 
 // After a non-finite failure, once the lane's pins are released (hybrid-prefix-cache-spec §7.8):

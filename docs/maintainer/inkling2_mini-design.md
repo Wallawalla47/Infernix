@@ -702,7 +702,8 @@ form Qwen3.8-Flash-Next's binding takes:
   call behind it in the stream, waits until its state has been read. Four clients with requests of about 820 + 154 tokens, 16 starts
   in one run: 825 tok/s with both and replies kept, 825 with both and no replies, 798 without the staging area, 797 before either. Either change
   alone gained at most 0.6 %, because the other wait took as long.
-- **Not built yet**: tool-call holds and prefetching for waiting requests.
+- **Tool-call holds** ([§9.7](hybrid-prefix-cache-spec.md#97-tool-call-holds)), on by default for 30 s.
+- **Not built yet**: prefetching for waiting requests.
 
 Sizes: an image is 190 MiB with BF16 windows, 107 MiB with INT8 windows (by default every profile but `bf16` and
 `bf16p`) and 158 MiB with `bf16p` windows, plus 9 MiB of drafter rings; restoring a BF16 one takes ~8 ms over the PCIe link,

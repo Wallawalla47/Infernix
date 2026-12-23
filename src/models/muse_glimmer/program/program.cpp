@@ -762,6 +762,7 @@ FinishResult Program::end(SequenceHandle s, bool keep) noexcept {
     if (gate_) { result.ablation_gate = ablate::gate_decision(l.gate, *gate_); }
     // A block's worth of tokens pays for the snapshot's copy. A decision (publish_endpoint) has no next turn.
     if (keep && l.options.publish_endpoint && captures_reply(l, runtime::prefix_cache::kBlockTokens)) { capture_reply(l, s.lane); }
+    l.prefix.finished = keep;
     release_prefix(l);
     result.cache_created_prompt_tokens = l.cached;
     l = {};

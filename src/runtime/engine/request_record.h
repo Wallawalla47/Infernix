@@ -215,6 +215,7 @@ struct RequestRecord {
     // The Engine's own idle-time prefill of a finished turn (hybrid-prefix-cache-spec §7.9): no
     // consumer, no outstanding capacity, and cancelled as soon as a real request needs the Engine.
     bool background = false;
+    bool after_tool_call = false; // such a pass over a turn that ended in a tool call: what it leaves is held (§9.7)
     EngineRequestState model_state = EngineRequestState::Waiting;
     std::optional<FinishReason> terminal_reason;
     // Completed (its final event sent) beside an open context transaction while the Program still holds its

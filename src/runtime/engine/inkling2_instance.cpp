@@ -167,6 +167,7 @@ models::inkling2::ProgramOptions program_options(const EngineOptions& options, s
             .prompt_int8_scores = selects(options, FastPath::PromptInt8Scores),
             .reply_cache       = options.context_cache.enabled && options.purpose == EnginePurpose::Generation &&
                            selects(options, FastPath::FreeCacheResume),
+            .tool_call_holds   = options.context_cache.hybrid.tool_call_hold.value_or(std::chrono::milliseconds{0}).count() > 0,
             .lora_rank         = lora_rank,
             .dynamic_ablation  = options.dynamic_ablation,
             .vision            = options.enable_vision,
@@ -493,7 +494,8 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
         refuse(cache.host_capacity_bytes && *cache.host_capacity_bytes == 0,
                "the prefix cache keeps its snapshots in the Host tier: --host-context-mib must be positive");
         hybrid.device_snapshot_slots   = 0U;
-        hybrid.tool_call_hold          = std::chrono::milliseconds{0};
+        hybrid.tool_call_hold          = hybrid.tool_call_hold.value_or(kDefaultToolCallHold);
+        refuse(hybrid.tool_call_hold->count() < 0, "--cache-tool-hold-secs must not be negative");
         // Idle-time prefill of finished turns (hybrid-prefix-cache-spec §7.9): the cache keeps prompt-computed state
         // only, so a next turn would otherwise prefill the previous reply again; the pass prefills it on the prompt
         // route, whose bits do not depend on where a call starts, so a turn resumed from it equals an uncached run. The

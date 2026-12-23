@@ -44,6 +44,7 @@
 #include "runtime/expert_offload/elastic_kv.h"
 #include "runtime/expert_offload/prefix_pressure.h"
 #include "runtime/prefix_cache/paused_captures.h"
+#include "runtime/prefix_cache/queue_holds.h"
 #include "models/qwen4/program/ngram_volume.h"
 #include "models/qwen4/program/packed_round.h"
 #include "models/qwen4/program/prefix/call_plan.h"
@@ -213,7 +214,8 @@ struct LanePrefix : PrefixPublished {
     std::uint64_t restored_bytes = 0;
     // Its logits went non-finite (set by the commit that releases its row): the release withdraws what it published.
     bool withdraw       = false;
-    // `capture` belongs to a request that paused on this lane (PrefixPublished::captures): the lane never forgets it.
+    // `capture` belongs to a request that paused on this lane (PrefixPublished::captures) or to a tool-call hold: the
+    // lane never forgets it.
     bool capture_lent   = false;
     // The request was cancelled or failed before its end: its endpoint is no state its conversation continues.
     bool abandoned      = false;
@@ -2890,6 +2892,17 @@ public:
     [[nodiscard]] std::uint32_t hybrid_prefetch_room() const noexcept;
     void hybrid_hold_queue(std::span<const RequestBasePlan* const> queue,
                            std::span<const ResumeState* const> resumes);
+    void hybrid_hold_continuation(std::chrono::steady_clock::time_point deadline) noexcept {
+        if (prefix_) { tool_holds_.place(*this, deadline); }
+    }
+    [[nodiscard]] bool hybrid_holds_stale() const noexcept { return prefix_ && tool_holds_.stale(*this); }
+    // The cache as ToolHolds sees it. A lane whose slot still holds the image of a hold's capture (resident_capture) needs
+    // that capture's result: a hold gives it back to the lane.
+    [[nodiscard]] std::optional<runtime::prefix_cache::PublishResult> capture_result(std::uint64_t id) const {
+        return prefix_->capture_result(id);
+    }
+    void forget_capture(std::uint64_t id) noexcept;
+    [[nodiscard]] const runtime::prefix_cache::PrefixCacheIndex& index() const noexcept { return prefix_->index(); }
     [[nodiscard]] std::uint64_t hybrid_cache_epoch() const noexcept;
     // Without free cache resume a request resumes only from prefill state on the prefill-chunk grid.
     [[nodiscard]] std::uint32_t hybrid_resume_grid() const noexcept { return resume_grid(); }
@@ -2946,6 +2959,8 @@ private:
     void prefix_after_prefill_call(Lane& lane, std::uint32_t index, bool last);
     // `pausing`: the lane is paused (start_pause), so its frontier is its resume point.
     void prefix_finish(Lane& lane, std::uint32_t index, bool pausing = false);
+    // After a request's prefix_finish, at its end: what it leaves its conversation's next turn, for a tool-call hold.
+    void prefix_note_finished(Lane& lane);
     // Releases the lane's pins; a lane marked `withdraw` withdraws what it published (prefix_withdraw).
     void prefix_release(Lane& lane) noexcept;
     void prefix_withdraw(Lane& lane) noexcept;
@@ -2953,6 +2968,7 @@ private:
     // (hybrid-prefix-cache-spec §7.8): every later lane release retries them.
     runtime::prefix_cache::Withdrawal prefix_withdrawal_;
     runtime::prefix_cache::PausedCaptures paused_captures_;
+    runtime::prefix_cache::ToolHolds tool_holds_; // tool-call holds (hybrid-prefix-cache-spec §9.7)
     // Forgets the lane's latest capture, unless a paused request's record names it.
     void prefix_forget_latest(Lane& lane) noexcept;
     // The last step of a resumed request's binding, of its prompt or of its ledger: the lane goes on with the request's record

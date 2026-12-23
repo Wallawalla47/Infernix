@@ -555,6 +555,7 @@ struct ProgramOptions {
     // eight rows into up to 16 columns, every row its own number of drafts (packed_round.h).
     bool row_speculation   = false;
     bool free_cache_resume = false;
+    bool tool_call_holds   = false; // --cache-tool-hold-secs: a reply that ends in a tool call holds what its next turn resumes from
     bool preemption        = false;
     // prefill-groups (FastPath::PrefillGroups): prompts admitted together prefill their last units in one call also
     // where its routed-expert jobs take their kernels by their entry counts (Program::prefill_joins); without it only
@@ -769,13 +770,10 @@ public:
     // deepest source of its ledger, its pause's capture while that is cached.
     void hybrid_hold_queue(std::span<const RequestBasePlan* const> queue,
                            std::span<const ResumeState* const> resumes);
-    // No tool-call holds (HybridPrefixCacheOptions::tool_call_hold is zero for this architecture
-    // and normalize_engine_options refuses another value), so the queue holds go stale only with
-    // the queue or the snapshots.
-    void hybrid_hold_continuation(std::chrono::steady_clock::time_point) {
-        throw std::logic_error("Qwen4: the prefix cache has no tool-call holds");
-    }
-    [[nodiscard]] bool hybrid_holds_stale() const noexcept { return false; }
+    // Keeps what the turn after the request finished last resumes from, behind every waiting request's, until
+    // `deadline` (hybrid-prefix-cache-spec §9.7).
+    void hybrid_hold_continuation(std::chrono::steady_clock::time_point deadline) noexcept;
+    [[nodiscard]] bool hybrid_holds_stale() const noexcept;
     // Changes when a queued request's choice of snapshot may have changed.
     [[nodiscard]] std::uint64_t hybrid_cache_epoch() const noexcept;
     // The SSD tier (hybrid-prefix-cache-spec §5.7): applies landed transfers and starts write-backs;
