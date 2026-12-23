@@ -9,11 +9,13 @@
 // ring costs acceptance, never output.
 
 #include "models/qwen4/program/program_impl.h"
+#include "core/pinned_upload.h"
 
 #include "models/qwen4/program/ngram_tree_testing.h"
 
 #include "core/dtype.h"
 
+#include <array>
 #include <algorithm>
 #include <cmath>
 #include <cstring>
@@ -143,10 +145,10 @@ runtime::speculative::NgramTree ProgramImpl::dflash2_tree(std::uint32_t index, s
         .laws              = Tensor(dflash_device(dflash_io_.q), DType::FP32, {C, D, 1}),
         .chain             = Tensor(dflash_device(dflash_io_.drafts), DType::I32, {D, 1})};
     drafter_->build_tree(call);
-    CUDA_CHECK(cudaMemcpyAsync(host_words + io.drafts, tree_word(io.drafts), 4ULL * static_cast<std::size_t>(N - 1),
-                               cudaMemcpyDeviceToHost, s));
-    CUDA_CHECK(cudaMemcpyAsync(host_words + io.row, tree_word(io.row), sizeof(ops::SpeculativeTreeRow),
-                               cudaMemcpyDeviceToHost, s));
+    const std::array<PinnedResult, 2> tree_words{
+        PinnedResult{host_words + io.drafts, tree_word(io.drafts), 4ULL * static_cast<std::size_t>(N - 1)},
+        PinnedResult{host_words + io.row, tree_word(io.row), sizeof(ops::SpeculativeTreeRow)}};
+    store_pinned_group(tree_words, s);
     device_.synchronize();
     check_device_error();
     runtime::speculative::NgramTree tree;
@@ -236,9 +238,9 @@ void ProgramImpl::dflash2_propose(std::span<const std::uint32_t> lanes, const st
     upload_pinned(configs_.p, configs, sizeof(ops::SamplingConfig) * batch, s);
     run_proposal(batch);
     // The drafts and their probabilities (adjacent regions) in one copy.
-    CUDA_CHECK(cudaMemcpyAsync(dflash_host(dflash_io_.drafts), dflash_device(dflash_io_.drafts),
-                               4ULL * (dflash_io_.confidence - dflash_io_.drafts + static_cast<std::size_t>(K) * batch),
-                               cudaMemcpyDeviceToHost, s));
+    const PinnedResult drafted{dflash_host(dflash_io_.drafts), dflash_device(dflash_io_.drafts),
+                               4ULL * (dflash_io_.confidence - dflash_io_.drafts + static_cast<std::size_t>(K) * batch)};
+    store_pinned_group({&drafted, 1}, s);
     if (while_drafting) {
         device_.flush();
         while_drafting();

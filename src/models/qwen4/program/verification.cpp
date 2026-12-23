@@ -1,6 +1,9 @@
 // Speculative verification: ProgramImpl's members declared in program_impl.h.
 
 #include "models/qwen4/program/program_impl.h"
+#include "core/pinned_upload.h"
+
+#include <array>
 
 namespace infernix::models::qwen4::detail {
 
@@ -238,8 +241,8 @@ PendingBatch ProgramImpl::verify(std::span<const SequenceHandle> sequences, std:
         ops::increment_licensed_token_counts(licensed, counts,
                                              static_cast<const ops::SamplingConfig*>(configs_.p), s);
     }
-    CUDA_CHECK(cudaMemcpyAsync(spec_host(spec_layout_.licensed), licensed.data,
-                               4ULL * (spec_layout_.commit - spec_layout_.licensed), cudaMemcpyDeviceToHost, s));
+    const PinnedResult accepted_words{spec_host(spec_layout_.licensed), licensed.data, 4ULL * (spec_layout_.commit - spec_layout_.licensed)};
+    store_pinned_group({&accepted_words, 1}, s); // not behind the promotions on the copy engine (IC-48)
     if (commit_early) {
         // The commit waits behind its gate (CommitGate); the host waits for the results only.
         results_ready_.record(s);

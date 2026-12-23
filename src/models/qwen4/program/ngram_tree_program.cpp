@@ -14,6 +14,7 @@
 // recursive rejection with their laws (ops::candidate_selector_tree, which leaves them in the tree io).
 
 #include "models/qwen4/program/ngram_tree_testing.h"
+#include "core/pinned_upload.h"
 #include "models/qwen4/program/program_impl.h"
 
 #include "core/dtype.h"
@@ -636,8 +637,8 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
     if (configs[0].token_counts != nullptr) {
         ops::increment_licensed_token_counts(licensed, counts, static_cast<const ops::SamplingConfig*>(configs_.p), s);
     }
-    CUDA_CHECK(cudaMemcpyAsync(host_words + io.licensed, tree_word(io.licensed), 4ULL * (io.words - io.licensed),
-                               cudaMemcpyDeviceToHost, s));
+    const PinnedResult accepted_words{host_words + io.licensed, tree_word(io.licensed), 4ULL * (io.words - io.licensed)};
+    store_pinned_group({&accepted_words, 1}, s);
     device_.synchronize();
     check_device_error();
 

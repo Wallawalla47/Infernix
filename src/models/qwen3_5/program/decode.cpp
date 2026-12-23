@@ -1,4 +1,5 @@
 #include "models/qwen3_5/program/program_impl.h"
+#include "core/pinned_upload.h"
 #include "models/qwen3_5/program/context_work.h"
 #include "models/qwen3_5/program/execution_context.h"
 #include "models/qwen3_5/program/graph_execution.h"
@@ -37,9 +38,10 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
         }
 
         qwen3_5::OrdinaryDecodeState& ordinary = state.frame;
-        CUDA_CHECK(cudaMemcpyAsync(ordinary.ingress.data, &state.host_ingress,
-                                   sizeof(qwen3_5::OrdinaryDecodeIngress), cudaMemcpyHostToDevice,
-                                   state.execution.device.stream));
+        // By the SMs, as every round's inputs and results: the one copy engine serves both directions in order, so behind a
+        // snapshot on its way to the Host (190 MiB on the 27B) a copy of a few bytes waits milliseconds (IC-48).
+        upload_pinned(ordinary.ingress.data, &state.host_ingress, sizeof(qwen3_5::OrdinaryDecodeIngress),
+                      state.execution.device.stream);
 
         TextContext card(state.execution.device, state.execution.parameters, state.execution.work,
                          {}, state.execution.state_images, state.execution.io,
@@ -70,9 +72,8 @@ auto ordinary_batch_body(OrdinaryBatchContext& state, std::int32_t batch_size,
                     dimension(state.execution.parameters.model.resources().public_token_count),
                     ordinary.sampling, cache_positions, ops::kSamplePurposeDecode,
                     state.execution.work, state.execution.device.stream);
-        CUDA_CHECK(cudaMemcpyAsync(&state.host_egress, ordinary.egress.data,
-                                   sizeof(qwen3_5::OrdinaryDecodeEgress), cudaMemcpyDeviceToHost,
-                                   state.execution.device.stream));
+        const PinnedResult egress{&state.host_egress, ordinary.egress.data, sizeof(qwen3_5::OrdinaryDecodeEgress)};
+        store_pinned_group({&egress, 1}, state.execution.device.stream);
     };
 }
 
@@ -319,9 +320,7 @@ void ProgramImpl::install_sampling(SequenceState& sequence, RequestControl& requ
     *nonfinite_flag(sequence.lane)  = 0;
     request.sampling_host.nonfinite = nonfinite_flag(sequence.lane);
     Tensor config_lane = sampling_config.slice(1, static_cast<std::int32_t>(sequence.lane), 1);
-    CUDA_CHECK(cudaMemcpyAsync(config_lane.data, &request.sampling_host,
-                               sizeof(request.sampling_host), cudaMemcpyHostToDevice,
-                               device.stream));
+    upload_pinned(config_lane.data, &request.sampling_host, sizeof(request.sampling_host), device.stream);
 }
 
 void ProgramImpl::copy_tail(SequenceState& sequence, const Tensor& source) {
@@ -336,8 +335,8 @@ void ProgramImpl::copy_tail(SequenceState& sequence, const Tensor& source) {
 }
 
 void ProgramImpl::copy_round_token() {
-    CUDA_CHECK(cudaMemcpyAsync(host_tokens, io.token.data, sizeof(TokenId), cudaMemcpyDeviceToHost,
-                               device.stream));
+    const PinnedResult token{host_tokens, io.token.data, sizeof(TokenId)};
+    store_pinned_group({&token, 1}, device.stream);
 }
 
 void ProgramImpl::mark_workspace_usage(std::size_t phase_bytes) noexcept {
@@ -435,9 +434,7 @@ void ProgramImpl::enqueue_dflash_context_append(std::span<const std::uint32_t> l
     }
 
     qwen3_5::DFlashDecodeState& frame = *io.dflash_decode;
-    CUDA_CHECK(cudaMemcpyAsync(frame.ingress.data, dflash_host_ingress,
-                               sizeof(qwen3_5::DFlashDecodeIngress), cudaMemcpyHostToDevice,
-                               device.stream));
+    upload_pinned(frame.ingress.data, dflash_host_ingress, sizeof(qwen3_5::DFlashDecodeIngress), device.stream);
     const auto batch                = static_cast<std::int32_t>(lanes.size());
     Tensor active_lane_tensor       = frame.active_lanes.slice(0, 0, batch);
     Tensor state_destination_tensor = frame.state_destination_slots.slice(0, 0, batch);

@@ -1,5 +1,7 @@
 #include "models/qwen3_5/program/graph_execution.h"
+#include "core/pinned_upload.h"
 #include "models/qwen3_5/execution/linear.h"
+#include <array>
 #include <cmath>
 #include "models/qwen3_5/program/internal.h"
 #include "models/qwen3_5/program/execution_context.h"
@@ -1026,8 +1028,8 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
                 ngram_tree    ? sizeof(qwen3_5::DFlashDecodeIngress)
                 : state.ngram ? offsetof(qwen3_5::DFlashDecodeIngress, ngram_tree_rows)
                               : offsetof(qwen3_5::DFlashDecodeIngress, ngram_tokens);
-            CUDA_CHECK(cudaMemcpyAsync(frame.ingress.data, &state.host_ingress, ingress_bytes,
-                                       cudaMemcpyHostToDevice, state.execution.device.stream));
+            // Not behind a snapshot's copy on the one copy engine (IC-48), as the results below.
+            upload_pinned(frame.ingress.data, &state.host_ingress, ingress_bytes, state.execution.device.stream);
         }
 
         Tensor anchors            = frame.anchors.slice(0, 0, batch_size);
@@ -1094,12 +1096,10 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
             Tensor confidence   = frame.block_confidence;
             propose_batch_impl(state, block, batch_size, k, envelopes, nullptr, &confidence);
             const auto count = static_cast<std::size_t>(k) * batch_size;
-            CUDA_CHECK(cudaMemcpyAsync(state.host_drafts.data(), frame.block_drafts.data,
-                                       count * sizeof(TokenId), cudaMemcpyDeviceToHost,
-                                       state.execution.device.stream));
-            CUDA_CHECK(cudaMemcpyAsync(state.host_confidence.data(), frame.block_confidence.data,
-                                       count * sizeof(float), cudaMemcpyDeviceToHost,
-                                       state.execution.device.stream));
+            const std::array<PinnedResult, 2> proposal{
+                PinnedResult{state.host_drafts.data(), frame.block_drafts.data, count * sizeof(TokenId)},
+                PinnedResult{state.host_confidence.data(), frame.block_confidence.data, count * sizeof(float)}};
+            store_pinned_group(proposal, state.execution.device.stream);
             if (capturing) {
                 state.drafts_ready.record_external(state.execution.device.stream);
             } else {
@@ -1199,9 +1199,8 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
             if (state.host_drafts.size() < draft_count) {
                 throw std::logic_error("DFlash host draft buffer is too small");
             }
-            CUDA_CHECK(cudaMemcpyAsync(state.host_drafts.data(), drafts.data,
-                                       draft_count * sizeof(TokenId), cudaMemcpyDeviceToHost,
-                                       state.execution.device.stream));
+            const PinnedResult proposal{state.host_drafts.data(), drafts.data, draft_count * sizeof(TokenId)};
+            store_pinned_group({&proposal, 1}, state.execution.device.stream);
             if (capturing) {
                 state.drafts_ready.record_external(state.execution.device.stream);
             } else {
@@ -1279,9 +1278,8 @@ auto dflash_decode_batch_body(DFlashBatchContext& state, std::int32_t batch_size
             }
             target_accept(state.execution, state.continuation_hidden_store, card, verify_view);
         }
-        CUDA_CHECK(cudaMemcpyAsync(&state.host_egress, frame.egress.data,
-                                   sizeof(qwen3_5::DFlashDecodeEgress), cudaMemcpyDeviceToHost,
-                                   state.execution.device.stream));
+        const PinnedResult egress{&state.host_egress, frame.egress.data, sizeof(qwen3_5::DFlashDecodeEgress)};
+        store_pinned_group({&egress, 1}, state.execution.device.stream);
     };
 }
 

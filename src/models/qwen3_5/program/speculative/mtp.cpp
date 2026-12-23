@@ -1,4 +1,5 @@
 #include "infernix/ops/candidate_selector.h"
+#include "core/pinned_upload.h"
 #include "infernix/ops/speculative_round.h"
 #include "infernix/ops/speculative_tree.h"
 #include "models/qwen3_5/program/graph_execution.h"
@@ -8,6 +9,7 @@
 #include "infernix/ops/mtp_round.h"
 #include "infernix/ops/scatter.h"
 #include "infernix/ops/scalar.h"
+#include <array>
 #include <cuda_runtime.h>
 #include <cstddef>
 #include <limits>
@@ -39,9 +41,7 @@ void mtp_bridge_and_propose(PrefillContext& state, const Tensor& next_token,
     Tensor logits             = mtp_draft_logits(state.execution.io);
     Tensor draft0             = state.execution.io.mtp->draft_tokens.slice(0, 0, 1);
     Tensor rope_position_view = state.execution.work.alloc(DType::I32, {1, 3});
-    CUDA_CHECK(cudaMemcpyAsync(rope_position_view.data, rope_position.data(),
-                               rope_position.size_bytes(), cudaMemcpyHostToDevice,
-                               state.execution.device.stream));
+    upload_pinned(rope_position_view.data, rope_position.data(), rope_position.size_bytes(), state.execution.device.stream);
     const auto bridge_visible = static_cast<std::uint32_t>(position + 1);
     const ops::CausalAttentionExecutionEnvelope bridge_envelope{bridge_visible, bridge_visible};
     card.mtp_forward_batch(next_token, previous_hidden, position_view, bridge_envelope, mtp_hidden,
@@ -212,8 +212,7 @@ public:
                               sizeof(float) * kMtpSparseSlots * k_ * static_cast<std::size_t>(batch_)
             : sampled_ ? offsetof(qwen3_5::MtpDecodeIngress, ngram_tree_rows)
                        : offsetof(qwen3_5::MtpDecodeIngress, current_candidates);
-        CUDA_CHECK(cudaMemcpyAsync(frame_.ingress.data, &state_.host_ingress, ingress, cudaMemcpyHostToDevice,
-                                   stream()));
+        upload_pinned(frame_.ingress.data, &state_.host_ingress, ingress, stream()); // not behind a snapshot's copy (IC-48)
         if (tree_) {
             // Each tree row's chain gains its side leaves; the columns' candidates and laws go to
             // the tree planes the acceptance reads.
@@ -287,7 +286,8 @@ public:
         // An n-gram tree round's accepted path and branch (after the sparse planes) are read with them.
         const std::size_t egress = sampled_ || ngram_tree_ ? sizeof(qwen3_5::MtpDecodeEgress)
                                                            : offsetof(qwen3_5::MtpDecodeEgress, next_candidates);
-        CUDA_CHECK(cudaMemcpyAsync(&state_.host_egress, frame_.egress.data, egress, cudaMemcpyDeviceToHost, stream()));
+        const PinnedResult result{&state_.host_egress, frame_.egress.data, egress};
+        store_pinned_group({&result, 1}, stream());
     }
 
     // Every Finish piece in order (eager runs and unchained captures).

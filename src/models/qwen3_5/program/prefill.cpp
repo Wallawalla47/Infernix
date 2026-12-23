@@ -1,4 +1,5 @@
 #include "models/qwen3_5/program/program_impl.h"
+#include "core/pinned_upload.h"
 #include "models/qwen3_5/program/context_work.h"
 #include "models/qwen3_5/program/execution_context.h"
 #include "models/qwen3_5/program/prefix/test_seams.h"
@@ -59,9 +60,8 @@ DFlashFeatureSink make_dflash_prefill_sink(PrefillContext& state) {
                     .state_destination_slot = state.state_destination_slot,
                     .full_kv_table_row      = state.dflash_kv_table_row,
                 };
-                CUDA_CHECK(cudaMemcpyAsync(frame.ingress.data, state.dflash_prefill_host_ingress,
-                                           sizeof(qwen3_5::DFlashPrefillIngress),
-                                           cudaMemcpyHostToDevice, state.execution.device.stream));
+                upload_pinned(frame.ingress.data, state.dflash_prefill_host_ingress, sizeof(qwen3_5::DFlashPrefillIngress),
+                              state.execution.device.stream);
             } else {
                 // A pair window's tail (the window's second append): the pinned ingress may not have been read yet
                 // by the first append's copy, so the bindings are written on the device in stream order.
@@ -245,8 +245,7 @@ void mtp_bridge_multimodal(PrefillContext& state, const PreparedPromptData& prom
 
     Tensor bridge_token = state.execution.io.mtp->target_input_ids.slice(0, 0, 1);
     const TokenId token = prompt.token_ids[state.text_kv_base];
-    CUDA_CHECK(cudaMemcpyAsync(bridge_token.data, &token, sizeof(token), cudaMemcpyHostToDevice,
-                               state.execution.device.stream));
+    upload_pinned(bridge_token.data, &token, sizeof(token), state.execution.device.stream);
 
     Tensor visual_embedding;
     const Tensor* composed_embedding = nullptr;
@@ -298,9 +297,7 @@ void sample_from_hidden(PrefillContext& state, const Tensor& hidden, std::int32_
         state.execution.io, logits, nullptr,
         dimension(state.execution.parameters.model.resources().public_token_count),
         state.execution.device.stream);
-    CUDA_CHECK(cudaMemcpyAsync(state.execution.io.pos.data, &absolute_position,
-                               sizeof(absolute_position), cudaMemcpyHostToDevice,
-                               state.execution.device.stream));
+    upload_pinned(state.execution.io.pos.data, &absolute_position, sizeof(absolute_position), state.execution.device.stream);
     ops::sample(logits, state.execution.io.token,
                 dimension(state.execution.parameters.model.resources().public_token_count),
                 state.sampling, state.execution.io.pos, purpose, state.execution.work,
@@ -465,8 +462,7 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle handle,
             config.mask        = fill_grammar_mask(masks, 0, {});
             bind_reasoning_ban(masks, 0, config);
             Tensor config_lane = sampling_config.slice(1, static_cast<std::int32_t>(lane), 1);
-            CUDA_CHECK(cudaMemcpyAsync(config_lane.data, &config, sizeof(config),
-                                       cudaMemcpyHostToDevice, device.stream));
+            upload_pinned(config_lane.data, &config, sizeof(config), device.stream);
         };
     }
     // The step samples once (its final pass, or the zero-suffix sample), so the hook runs at most once.
@@ -695,9 +691,7 @@ runtime::ExecutionTiming ProgramImpl::resolve_pending_raw(
             } else {
                 throw std::logic_error("partial speculative commit has no target frame");
             }
-            CUDA_CHECK(cudaMemcpyAsync(selector_tensor.data, hidden_selectors.data(),
-                                       lanes.size() * sizeof(std::int32_t), cudaMemcpyHostToDevice,
-                                       device.stream));
+            upload_pinned(selector_tensor.data, hidden_selectors.data(), lanes.size() * sizeof(std::int32_t), device.stream);
             ops::speculative_select_accepted_hidden(hidden, selector_tensor, selected,
                                                     device.stream);
             ops::scatter(selected, destinations, state_images->continuation_hidden_store(),
@@ -978,8 +972,7 @@ runtime::PrefillStepResult ProgramImpl::advance_prefill(SequenceState& sequence,
             } else {
                 Tensor bridge_token = io.mtp->target_input_ids.slice(0, 0, 1);
                 const TokenId token = staged.prompt.token_ids[staged.base];
-                CUDA_CHECK(cudaMemcpyAsync(bridge_token.data, &token, sizeof(token),
-                                           cudaMemcpyHostToDevice, device.stream));
+                upload_pinned(bridge_token.data, &token, sizeof(token), device.stream);
                 execution::mtp_bridge_and_propose(schedule_state, bridge_token, previous_hidden,
                                                   bridge.position, bridge.rope_position, false);
             }

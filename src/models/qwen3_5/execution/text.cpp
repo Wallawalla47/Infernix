@@ -1,4 +1,5 @@
 #include "models/qwen3_5/program/internal.h"
+#include "core/pinned_upload.h"
 #include "models/qwen3_5/execution/text.h"
 #include "models/qwen3_5/execution/attention.h"
 #include "models/qwen3_5/execution/gdn.h"
@@ -44,6 +45,7 @@
 #include "infernix/ops/silu_mul.h"
 #include "infernix/ops/softmax_attention.h"
 
+#include <array>
 #include <cuda_runtime.h>
 
 #include <algorithm>
@@ -72,8 +74,8 @@ void copy_i32(const std::int32_t* source, Tensor& destination, cudaStream_t stre
         destination.data == nullptr) {
         throw std::invalid_argument("copy_i32: invalid host source or I32 destination");
     }
-    CUDA_CHECK(cudaMemcpyAsync(destination.data, source, destination.bytes(),
-                               cudaMemcpyHostToDevice, stream));
+    // A prompt call's ids and positions: not behind the blocks the call before it writes to the Host (IC-48).
+    upload_pinned(destination.data, source, destination.bytes(), stream);
 }
 
 void require_tensor_shape(const Tensor& t, DType dtype, std::initializer_list<std::int32_t> shape,
@@ -1780,12 +1782,13 @@ void enqueue_prompt_readout(PromptReadoutSlot& slot, const Tensor& logits, std::
     Tensor top_id      = work.alloc(DType::I32, {1, 1});
     Tensor top_logprob = work.alloc(DType::FP32, {1, 1});
     PromptReadoutHost& host = *slot.host;
-    CUDA_CHECK(cudaMemcpyAsync(ids.data, host.ids, ids.bytes(), cudaMemcpyHostToDevice, stream));
+    upload_pinned(ids.data, host.ids, ids.bytes(), stream);
     ops::target_logprobs(logits, ids, public_tokens, logprobs, stream);
     ops::top_logprobs(logits, public_tokens, top_id, top_logprob, stream);
-    CUDA_CHECK(cudaMemcpyAsync(host.logprobs, logprobs.data, logprobs.bytes(), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaMemcpyAsync(&host.top_token, top_id.data, sizeof(TokenId), cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaMemcpyAsync(&host.top_logprob, top_logprob.data, sizeof(float), cudaMemcpyDeviceToHost, stream));
+    const std::array<PinnedResult, 3> results{PinnedResult{host.logprobs, logprobs.data, logprobs.bytes()},
+                                              PinnedResult{&host.top_token, top_id.data, sizeof(TokenId)},
+                                              PinnedResult{&host.top_logprob, top_logprob.data, sizeof(float)}};
+    store_pinned_group(results, stream);
     slot.enqueued = true;
 }
 
@@ -2460,8 +2463,7 @@ runtime::ExecutionTiming TextContext::prefill_group(std::span<const PrefillGroup
     Tensor x         = roots.residual;
     // Each lane's attention table row (the workspace plan holds them after the roots).
     Tensor kv_rows = work_.alloc(DType::I32, {static_cast<std::int32_t>(N)});
-    CUDA_CHECK(cudaMemcpyAsync(kv_rows.data, host.kv_table_rows.data(), sizeof(std::int32_t) * N,
-                               cudaMemcpyHostToDevice, s));
+    upload_pinned(kv_rows.data, host.kv_table_rows.data(), sizeof(std::int32_t) * N, s);
     std::array<Tensor, kMaximumConcurrency> xs{}, lane_rows{};
     for (std::size_t i = 0; i < N; ++i) {
         const PrefillGroupLane& lane = lanes[i];
@@ -2584,12 +2586,13 @@ runtime::ExecutionTiming TextContext::prefill_group(std::span<const PrefillGroup
         Tensor keys    = work_.alloc(DType::I32, {rows});
         Tensor tokens  = work_.alloc(DType::I32, {rows});
         const auto n   = static_cast<std::size_t>(rows);
-        CUDA_CHECK(cudaMemcpyAsync(configs.data, host.configs.data(), sizeof(ops::SamplingConfig) * n,
-                                   cudaMemcpyHostToDevice, s));
-        CUDA_CHECK(cudaMemcpyAsync(keys.data, host.positions.data(), sizeof(std::int32_t) * n, cudaMemcpyHostToDevice, s));
+        const std::array<PinnedUpload, 2> inputs{PinnedUpload{configs.data, host.configs.data(), sizeof(ops::SamplingConfig) * n},
+                                                 PinnedUpload{keys.data, host.positions.data(), sizeof(std::int32_t) * n}};
+        upload_pinned_group(inputs, s);
         ops::sample(logits, tokens, vocab, static_cast<const ops::SamplingConfig*>(configs.data), keys,
                     ops::kSamplePurposePrefill, work_, s);
-        CUDA_CHECK(cudaMemcpyAsync(host.tokens.data(), tokens.data, sizeof(TokenId) * n, cudaMemcpyDeviceToHost, s));
+        const PinnedResult sampled{host.tokens.data(), tokens.data, sizeof(TokenId) * n};
+        store_pinned_group({&sampled, 1}, s);
     }
     // Each lane's drafter takes its columns (prefill_impl's consumer); the drafter's pinned ingress is one image, so a
     // lane's append waits for the one before it to have read it.
