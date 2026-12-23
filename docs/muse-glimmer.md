@@ -127,7 +127,8 @@ infernix-serve $model --spec dflash2 --draft-tokens auto --ngram-draft-tokens au
   ([measurements](ngram.md#automatic-window)). `--spec auto` copies by itself on one to four lanes; with eight requests at once other text
   loses 2.2 %. `--ngram-draft-tokens 0` turns it off. `--ngram-archive-mib` also copies from the session's earlier requests.
 - **Requests at once.** `--max-concurrency` takes 1 to 8. The requests share one pool of context memory and the prefix cache
-  (`--no-prefix-reuse` turns the cache off).
+  (`--no-prefix-reuse` turns the cache off). The cache keeps prompts, not replies: a conversation's next turn computes the
+  model's last reply once more, as part of its prompt.
 - **Context.** Up to 1,048,576 tokens (`--max-context`), as far as the GPU's memory allows; `infernix-serve` with
   `--plan -` prints what fits without loading the model.
 - **KV cache.** `--kv-dtype int8` is the default. It takes 6,864 bytes a token instead of `bf16`'s 13,312 in the 13 layers

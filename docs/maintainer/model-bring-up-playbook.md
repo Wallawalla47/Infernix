@@ -479,7 +479,10 @@ For a new family, compile against [EngineProgramContract](../../src/runtime/cont
 answer every row of [ProgramFeatures](../../src/runtime/contract/program_features.h) (built, or absent and why),
 add the family to [ModelFamilies](../../src/runtime/engine/model_families.h) and its kind to
 [kModelKinds](../../include/infernix/model_kinds.h),
-and use the [shared startup functions](../../src/runtime/engine/instance_common.h). Check scheduling,
+and use the [shared startup functions](../../src/runtime/engine/instance_common.h). When a cache block is one page of the KV
+pool and a snapshot one lane image, a Program binds, publishes and releases through
+[lane_cache.h](../../src/runtime/prefix_cache/lane_cache.h). A frontend starts from the shared parts in `src/models`
+(published output, turn grammar, tool policy, reasoning-loop guard). Check scheduling,
 cache maintenance and lifecycle behaviour through the Engine. A compile-time check alone cannot verify them.
 
 A model in a new family still takes the engine's standard contracts from the first version, never a model-local

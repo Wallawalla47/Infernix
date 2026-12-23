@@ -117,7 +117,9 @@ not become Infernix's public contract.
 | Gateway / CLI | file acquisition, protocol field translation, protocol errors and response encoding |
 
 The generic adapter lives in `src/text/`; Qwen output semantics in `src/models/qwen3_5/frontend/`, Inkling 2's in
-`src/models/inkling2/frontend/` (`constraints.cpp`, §4.4). The
+`src/models/inkling2/frontend/` (`constraints.cpp`, §4.4), Mistral 5 Nano's and Muse Glimmer's beside them in the same
+file of their own. What those three share is in `src/models/tool_policy.*`: the calls a tool choice allows, the compiler over
+a vocabulary with markers, and a tool schema's errors. The
 execution data contract belongs to `src/runtime/contract/`; the physical consumers are owned by the
 Programs and Ops.
 

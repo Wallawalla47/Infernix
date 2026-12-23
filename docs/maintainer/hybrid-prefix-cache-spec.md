@@ -986,7 +986,8 @@ For a short turn the first prefill pass waits for those copies, and other lanes'
 behind it. A waiting request usually waited seconds to minutes for a lane or for pages before that,
 so its restore can happen during the wait instead.
 
-- While requests wait, the Engine asks the Program to prefetch for them
+- While requests wait, the Engine asks a Program that declares `queue_prefetch`
+  (`runtime/contract/program_features.h`: Qwen3.5, Qwen4 and Mistral 5 Nano) to prefetch for them
   (`HybridResourceManager::prefetch_waiting`), in the order they bind: the FIFO head, then the
   request behind it (hybrid mode does not backfill, §6.3). The Program matches as a quote would,
   takes the source admission would choose, and copies up to 256 of its Host-only path blocks into

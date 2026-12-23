@@ -646,15 +646,19 @@ no cached prefix that external requests could hit.
 |---|---|
 | Public Engine facade | `include/infernix/engine.h`, `src/runtime/engine/engine.cpp` |
 | Request lifecycle, scheduling and observation | `src/runtime/engine/engine_core.h`, `request_record.h`, `scheduler.h`, `engine_metrics.inl`, `next_turn_prefill.inl` |
-| Instance construction | each family's own start-up sequence: `src/runtime/engine/model_instance.*` (Qwen3.5 family), `qwen4_instance.*`, `inkling2_instance.*`; the steps they share as plain functions, no base class: `instance_common.*` (companion search, prefix-cache signature and restore record, load summary, shared refusals and reports), `engine_plan.*`, `expert_memory.*`, `kv_capacity.*`, `model_shelf.*` |
+| The model families the Engine runs | `src/runtime/engine/model_families.*` (one list: start, plan and dispatch), `include/infernix/model_kinds.h` (what the front ends know of each kind) |
+| Instance construction | each family's own start-up sequence: `src/runtime/engine/model_instance.*` (Qwen3.5 family), `qwen4_instance.*`, `inkling2_instance.*`, `mistral5_instance.*`, `muse_glimmer_instance.*`; the steps they share as plain functions, no base class: `instance_common.*` (companion search, prefix-cache signature and restore record, load summary, shared refusals and reports), `engine_plan.*`, `expert_memory.*`, `kv_capacity.*`, `model_shelf.*` |
 | Engine connection to the prefix cache | `src/runtime/engine/context_cache/` |
 | Model-agnostic prefix index, tap planner and cost model | `src/runtime/prefix_cache/` |
+| The paged prefix cache of Inkling 2, Mistral 5 Nano and Muse Glimmer: its store, a lane's use of it (sources, blocks, snapshots, release), and withdrawals and the cache file | `src/runtime/prefix_cache/paged_cache.*`, `lane_cache.*`, `cache_ledger.*`. Qwen3.5 and Qwen4 keep stores of their own in `program/prefix/` |
 | Model-agnostic speculative policies and sources (the block drafters' calibrated draft length; the n-gram archive, proposer and tree) | `src/runtime/speculative/` |
-| Public request, execution and resource contracts | `src/runtime/contract/` |
-| Model config, binding and read-only data | `src/models/qwen3_5/config.*`, `load/`, `model.*` |
-| Native parameters and fixed model calls | `src/models/qwen3_5/execution/` |
-| Program planning, stores, context and model transactions | `src/models/qwen3_5/program/` |
-| Frontend and model state layout | `src/models/qwen3_5/frontend/`, `state/` |
+| Public request, execution and resource contracts | `src/runtime/contract/`; `program_features.h` is each family's word on every feature it may leave out |
+| The Engine's public types | `include/infernix/types.h`, whose parts are `include/infernix/types/*.h`: a header inside the engine includes the parts it uses |
+| Model config, binding and read-only data | each family's `config.*`, `load/` and `model.*` in `src/models/<family>` (`qwen3_5`, `qwen4`, `inkling2`, `mistral5`, `muse_glimmer`) |
+| Native parameters and fixed model calls | the family's `execution/` |
+| Program planning, stores, context and model transactions | the family's `program/` |
+| Frontend and model state layout | the family's `frontend/`, and `state/` where it has one |
+| What the frontends share | `src/models/*.h`: published output and stop strings (`published_output.*`), a turn's matcher (`turn_grammar.*`), tool choice and marker grammars (`tool_policy.*`), the reasoning-loop guard (`reasoning_loop.*`), the media cache |
 | Tensors, arenas, graphs, physical KV and raw transfers | `src/core/` |
 | Generic artifact framing and materialization | `src/artifact/` |
 | Closed compute and state-transition Ops | `src/ops/`, `include/infernix/ops/` |
