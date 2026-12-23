@@ -5,7 +5,7 @@
 // runs, and the lane's release. Each Program keeps what differs: its image, its cost figures, which positions a request may
 // resume at (gates, media, a drafter's rows), where its snapshots fall and how its execution table is written.
 //
-// Host work, at most once a binding or a prompt call: no decode round comes here.
+// Host work, at most once a binding, a prompt call, a pause or a reply's end: no decode round comes here.
 
 #include "core/paged_kv_cache.h"
 #include "infernix/types/basic.h"
@@ -31,6 +31,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 namespace infernix::runtime::paged_prefix {
@@ -158,15 +159,28 @@ void publish_blocks(PrefixCache& cache, Publication& publication, std::vector<pr
 }
 
 // Takes a snapshot of the lane's image at `frontier`, whose full blocks are on its path. False when the Host tier has no room
-// for it at its value. Otherwise later work on `stream` waits for the copies that read the image and the partial page.
+// for it at its value. Otherwise later work on `stream` waits for the copies that read the image and the partial page, but where
+// the request `ends` with it: the cache then keeps the partial page, and the lane's next binding calls
+// PrefixCache::order_lane_reuse before it writes the image.
 struct CaptureAt {
     std::uint64_t id       = 0;
     std::uint32_t lane     = 0;
     std::uint32_t frontier = 0;
     prefix_cache::SnapshotKind kind = prefix_cache::SnapshotKind::Tap;
+    bool ends = false;
 };
 bool capture_lane(PrefixCache& cache, LaneUse& use, const CaptureAt& at, std::span<const TokenId> tokens,
-                  std::span<const DeviceKVPageLease> pages, cudaStream_t stream);
+                  std::span<DeviceKVPageLease> pages, cudaStream_t stream);
+
+// Everything a later request needs to start at `at.frontier`: every full block before it that is not on the lane's path yet, then the
+// snapshot. `keys`: the whole ledger's, as that request's prompt will have them; `remap`: publish_blocks'.
+template <class Remap>
+bool capture_ledger(PrefixCache& cache, LaneUse& use, const prefix_cache::PromptKeys& keys, std::span<DeviceKVPageLease> pages,
+                    const CaptureAt& at, cudaStream_t stream, Remap&& remap) {
+    cache.poll();
+    publish_blocks(cache, use, use.path, pages, keys, at.frontier / prefix_cache::kBlockTokens, std::forward<Remap>(remap));
+    return capture_lane(cache, use, at, keys.tokens, pages, stream);
+}
 
 // Ends the lane's use of the cache: its pins go and what it published is settled (CacheLedger::settle), or handed to `paused`
 // for the request's resume. `report` takes the line about a withdrawal. A failure marks the cache unusable until no lane maps

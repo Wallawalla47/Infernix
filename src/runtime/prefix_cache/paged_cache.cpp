@@ -1,5 +1,7 @@
 #include "runtime/prefix_cache/paged_cache.h"
 
+#include "core/range_batch.h"
+
 #include "core/device.h"
 #include "runtime/prefix_cache/prefix_holds.h"
 
@@ -109,8 +111,9 @@ PrefixCache::~PrefixCache() {
         }
     }
     for (PendingCapture& c : captures_) {
-        if (c.read != nullptr) { (void)cudaEventDestroy(c.read); }
-        if (c.done != nullptr) { (void)cudaEventDestroy(c.done); }
+        for (const cudaEvent_t event : {c.read, c.tail, c.done}) {
+            if (event != nullptr) { (void)cudaEventDestroy(event); }
+        }
     }
     for (PendingWrite& w : writes_) {
         if (w.done != nullptr) { (void)cudaEventDestroy(w.done); }
@@ -168,31 +171,55 @@ std::size_t PrefixCache::copy_image(std::uint32_t lane, std::span<const std::uin
                                     cudaStream_t stream, ImagePath path) const {
     // The image is its parts back to back over the slabs: a range's bytes go to (or come from) the slabs that hold
     // it, a run of consecutive slabs at consecutive addresses (one chunk) in one copy.
+    std::vector<DeviceRangeCopy> staged; // LaneToStage: one launch for all of them
+    // Where the image's byte `at` lies on the Host, and how many follow it at consecutive addresses, `wanted` at most.
+    const auto host_run = [&](std::size_t at, std::size_t wanted) {
+        const std::size_t first  = at / host_.slab_bytes;
+        const std::size_t within = at % host_.slab_bytes;
+        std::size_t run          = 1;
+        // Slabs of one chunk only: each chunk is its own page-locked registration, and a copy across two aborts.
+        while (run * host_.slab_bytes - within < wanted && first + run < slabs.size() &&
+               slab_group(slabs[first + run]) == slab_group(slabs[first]) &&
+               slab(slabs[first + run]) == slab(slabs[first]) + run * host_.slab_bytes) {
+            ++run;
+        }
+        return std::pair{slab(slabs[first]) + within, std::min(run * host_.slab_bytes - within, wanted)};
+    };
     const auto copy = [&](std::byte* device, std::size_t image_at, std::size_t bytes_of) {
         if (path == ImagePath::LaneToStage) {
-            CUDA_CHECK(cudaMemcpyAsync(stage_ + image_at, device, bytes_of, cudaMemcpyDeviceToDevice, stream));
+            staged.push_back({stage_ + image_at, device, bytes_of});
             return;
         }
         if (path == ImagePath::StageToHost) { device = stage_ + image_at; }
-        std::size_t done = 0;
-        while (done < bytes_of) {
-            const std::size_t at     = image_at + done;
-            const std::size_t first  = at / host_.slab_bytes;
-            const std::size_t within = at % host_.slab_bytes;
-            std::size_t run          = 1;
-            // Slabs of one chunk only: each chunk is its own page-locked registration, and a copy across two aborts.
-            while (first + run < slabs.size() && slab_group(slabs[first + run]) == slab_group(slabs[first]) &&
-                   slab(slabs[first + run]) == slab(slabs[first]) + run * host_.slab_bytes) {
-                ++run;
-            }
-            const std::size_t bytes = std::min(run * host_.slab_bytes - within, bytes_of - done);
-            std::byte* const host   = slab(slabs[first]) + within;
+        for (std::size_t done = 0; done < bytes_of;) {
+            const auto [host, bytes] = host_run(image_at + done, bytes_of - done);
             if (to_host) {
                 CUDA_CHECK(cudaMemcpyAsync(host, device + done, bytes, cudaMemcpyDeviceToHost, stream));
             } else {
                 CUDA_CHECK(cudaMemcpyAsync(device + done, host, bytes, cudaMemcpyHostToDevice, stream));
             }
             done += bytes;
+        }
+    };
+    // The first `take` bytes of `rows` parts alike, `pitch` apart on the device as in the image. A copy call holds the host
+    // about 7.5 us, and the parts of an image may be over a hundred (Muse Glimmer's rings, one a layer and plane).
+    const auto copy_rows = [&](std::byte* device, std::size_t image_at, std::size_t take, std::size_t pitch, std::size_t rows) {
+        if (path == ImagePath::StageToHost) { device = stage_ + image_at; }
+        for (std::size_t row = 0; row < rows;) {
+            const std::size_t at     = image_at + row * pitch;
+            const auto [host, bytes] = host_run(at, (rows - row - 1) * pitch + take);
+            if (path == ImagePath::LaneToStage || bytes < pitch + take) { // one row, which may lie across two runs of slabs
+                copy(device + row * pitch, at, take);
+                ++row;
+                continue;
+            }
+            const std::size_t count = (bytes - take) / pitch + 1;
+            if (to_host) {
+                CUDA_CHECK(cudaMemcpy2DAsync(host, pitch, device + row * pitch, pitch, take, count, cudaMemcpyDeviceToHost, stream));
+            } else {
+                CUDA_CHECK(cudaMemcpy2DAsync(device + row * pitch, pitch, host, pitch, take, count, cudaMemcpyHostToDevice, stream));
+            }
+            row += count;
         }
     };
     const auto live = [&](const LaneImagePart& part) {
@@ -204,25 +231,32 @@ std::size_t PrefixCache::copy_image(std::uint32_t lane, std::span<const std::uin
     // Each part alone is a copy of its own: whole images go where little would be left out.
     constexpr std::size_t kWorthParting = 16ULL << 20U;
     const bool whole                    = host_.image_bytes - std::min<std::size_t>(needed, host_.image_bytes) < kWorthParting;
+    const auto on_device = [&](const LaneImagePart& part) { return part.device + static_cast<std::size_t>(lane) * part.lane_stride; };
+    const auto taken     = [&](const LaneImagePart& part) { return whole ? part.bytes : live(part); };
     std::size_t image_at = 0, copied = 0;
-    std::byte* device = nullptr; // the run of parts not copied yet, consecutive on the device and in the image
-    std::size_t first = 0, bytes = 0;
-    for (const LaneImagePart& part : lanes_.parts) {
-        std::byte* const at    = part.device + static_cast<std::size_t>(lane) * part.lane_stride;
-        const std::size_t take = whole ? part.bytes : live(part);
-        if (bytes != 0 && (device + bytes != at || first + bytes != image_at)) {
-            copy(device, first, bytes);
-            bytes = 0;
+    for (std::size_t p = 0; p < lanes_.parts.size();) {
+        const LaneImagePart& part = lanes_.parts[p];
+        std::byte* const at       = on_device(part);
+        const std::size_t take    = taken(part);
+        // The parts from here on that lie side by side, as all do in the staging area: whole ones of any size, or cut ones of the same.
+        std::size_t bytes = part.bytes, rows = 1;
+        for (; p + rows < lanes_.parts.size(); ++rows) {
+            const LaneImagePart& next = lanes_.parts[p + rows];
+            const bool alike          = take == part.bytes ? taken(next) == next.bytes : next.bytes == part.bytes && taken(next) == take;
+            if (!alike || (path != ImagePath::StageToHost && on_device(next) != at + bytes)) { break; }
+            bytes += next.bytes;
         }
-        if (bytes == 0) {
-            device = at;
-            first  = image_at;
+        if (take == part.bytes) {
+            copy(at, image_at, bytes);
+            copied += bytes;
+        } else {
+            copy_rows(at, image_at, take, part.bytes, rows);
+            copied += rows * take;
         }
-        bytes += take;
-        copied += take;
-        image_at += part.bytes;
+        image_at += bytes;
+        p += rows;
     }
-    copy(device, first, bytes);
+    if (!staged.empty()) { copy_device_ranges(staged, stream); }
     if (!lanes_.windows.empty()) {
         std::vector<KVWindowHostImage> windows;
         windows.reserve(lanes_.windows.size());
@@ -298,12 +332,14 @@ bool PrefixCache::capture(std::uint32_t lane, Capture&& capture, std::span<const
     // The anchor must outlive the copy: the capturing lane may release its path before it lands.
     pc::NodeRetention anchor;
     if (capture.anchor.valid()) { anchor = pc::NodeRetention(*index_, capture.anchor); }
-    PendingCapture pending{std::move(capture), {}, nullptr};
+    PendingCapture pending{.capture = std::move(capture), .image = {}, .lane = lane, .page = {}};
     cudaEvent_t start   = nullptr;
     std::size_t written = 0;
-    // The staging area serves one capture at a time: a landed one has left captures_ or does so at the next poll.
-    const bool staged = stage_ != nullptr && std::none_of(captures_.begin(), captures_.end(),
-                                                          [](const PendingCapture& c) { return c.read != nullptr; });
+    // The staging area serves one capture at a time. A landed one no longer holds it, though it stays in captures_ until the next
+    // poll, which comes with the next request: a prompt's would otherwise keep its reply's out.
+    const bool staged = stage_ != nullptr && std::none_of(captures_.begin(), captures_.end(), [](const PendingCapture& c) {
+        return c.read != nullptr && cudaEventQuery(c.done) != cudaSuccess;
+    });
     try {
         const std::span<const std::uint32_t> slabs(image.get().slabs);
         if (staged) {
@@ -320,6 +356,10 @@ bool PrefixCache::capture(std::uint32_t lane, Capture&& capture, std::span<const
             const std::uint32_t groups[1]        = {slab_group(t)};
             const DeviceKVPageHandle pages[1]    = {*pending.capture.tail_page};
             (void)pool_->copy_to_host_records(pages, records, groups, host_.page, transfer_);
+            if (!staged) {
+                pending.tail = take_event();
+                CUDA_CHECK(cudaEventRecord(pending.tail, transfer_));
+            }
         }
         if (staged) {
             pending.read = take_event();
@@ -334,8 +374,7 @@ bool PrefixCache::capture(std::uint32_t lane, Capture&& capture, std::span<const
         (void)cudaStreamSynchronize(producer);
         (void)cudaStreamSynchronize(transfer_);
         if (start != nullptr) { recycle(start); }
-        if (pending.read != nullptr) { recycle(pending.read); }
-        if (pending.done != nullptr) { recycle(pending.done); }
+        for (const cudaEvent_t event : {pending.read, pending.tail, pending.done}) { recycle(event); }
         throw;
     }
     captures_.back().image = image.release(); // poll publishes it
@@ -359,8 +398,23 @@ void PrefixCache::order_page_reuse(std::span<const DeviceKVPageLease> pages) con
         const bool reads = std::any_of(pages.begin(), pages.end(), [&](const DeviceKVPageLease& page) {
             return page.valid() && page.handle() == *c.capture.tail_page;
         });
-        if (reads) { CUDA_CHECK(cudaStreamWaitEvent(compute_, c.reusable(), 0)); }
+        if (reads) { CUDA_CHECK(cudaStreamWaitEvent(compute_, c.tail != nullptr ? c.tail : c.reusable(), 0)); }
     }
+}
+
+void PrefixCache::order_lane_reuse(std::uint32_t lane) const {
+    for (const PendingCapture& c : captures_) {
+        // A staged image was copied on the compute stream itself.
+        if (c.lane == lane && c.read == nullptr) { CUDA_CHECK(cudaStreamWaitEvent(compute_, c.done, 0)); }
+    }
+}
+
+void PrefixCache::hold_tail(std::uint64_t id, DeviceKVPageLease&& page) noexcept {
+    for (PendingCapture& c : captures_) {
+        if (c.capture.id == id) { c.page = std::move(page); }
+    }
+    // One nothing holds goes back to the pool here: its copy has landed.
+    const DeviceKVPageLease landed = std::move(page);
 }
 
 void PrefixCache::write_blocks(std::span<const pc::NodeRef> nodes, cudaStream_t producer) {
@@ -435,9 +489,8 @@ void PrefixCache::poll() {
         }
         if (c.capture.anchor.valid()) { index_->unretain_node(c.capture.anchor); }
         if (!c.forgotten) { published_[c.capture.id] = result; }
-        recycle(c.read);
-        recycle(c.done);
-        captures_.pop_front();
+        for (const cudaEvent_t event : {c.read, c.tail, c.done}) { recycle(event); }
+        captures_.pop_front(); // a held tail page goes back to the pool
     }
     while (!writes_.empty()) {
         PendingWrite& w          = writes_.front();
@@ -734,8 +787,7 @@ void PrefixCache::clear() noexcept {
     for (RestoreBatch& batch : landing_) { recycle(std::exchange(batch.done, nullptr)); }
     landing_.clear();
     for (PendingCapture& c : captures_) {
-        recycle(std::exchange(c.read, nullptr));
-        recycle(std::exchange(c.done, nullptr));
+        for (const cudaEvent_t event : {c.read, c.tail, c.done}) { recycle(event); }
     }
     for (PendingWrite& w : writes_) { recycle(std::exchange(w.done, nullptr)); }
     captures_.clear();

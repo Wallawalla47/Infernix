@@ -8,6 +8,10 @@
 //   held         an entry another lane maps stays until that lane releases it.
 //   paused       a request that fails after a pause and a resume leaves nothing it published before the pause either; one
 //                dropped while paused keeps its entries and no capture result.
+//   ended        the snapshot a request ends with holds up no other lane, holds what the image held although the lane's next
+//                request writes it at once, and keeps the partial page out of the pool until it has been copied.
+//   parts        an image of many rings holds each ring's rows up to its frontier, wherever its slabs lie and through the staging
+//                area too.
 //   rebuilt      a cache whose bookkeeping failed is unusable until it is rebuilt empty; a request paused before that and
 //                failing after it removes none of the new entries.
 
@@ -16,8 +20,10 @@
 #include "core/paged_kv_cache.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/prefix_cache/cache_ledger.h"
+#include "runtime/prefix_cache/lane_cache.h"
 #include "runtime/prefix_cache/paged_cache.h"
 
+#include <algorithm>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
@@ -49,14 +55,14 @@ struct Fixture {
     DeviceContext device{0};
     std::optional<DeviceArena> arena;
     std::optional<DeviceKVPagePool> pool;
-    DeviceBuffer image{kImageBytes};
+    DeviceBuffer image;
     std::unique_ptr<paged::PrefixCache> cache;
     paged::CacheLedger ledger;
     std::uint64_t captures = 0;
     std::vector<TokenId> tokens;
     std::vector<std::uint64_t> hashes;
 
-    Fixture() {
+    explicit Fixture(std::size_t image_bytes = kImageBytes, std::uint64_t host_bytes = std::uint64_t{8} << 20U) : image(image_bytes) {
         LayoutBuilder builder;
         const DeviceKVPagePoolLayout layout = plan_device_kv_page_pool(
             builder, {.page_group_count = kPages,
@@ -65,11 +71,11 @@ struct Fixture {
         arena.emplace(builder.finish(256));
         pool.emplace(DeviceSpan{arena->base(), arena->capacity()}, layout);
         paged::LaneImages images;
-        images.parts.push_back({.device = static_cast<std::byte*>(image.p), .lane_stride = 0, .bytes = kImageBytes});
+        images.parts.push_back({.device = static_cast<std::byte*>(image.p), .lane_stride = 0, .bytes = image_bytes});
         paged::PrefixCacheConfig config;
         config.model_name = "test";
         config.kv_pages   = kPages;
-        cache             = std::make_unique<paged::PrefixCache>(config, *pool, images, std::uint64_t{8} << 20U, device.stream);
+        cache             = std::make_unique<paged::PrefixCache>(config, *pool, images, host_bytes, device.stream);
         for (std::uint32_t i = 0; i < 4 * pc::kBlockTokens; ++i) { tokens.push_back(static_cast<TokenId>(1000 + i)); }
         hashes = pc::block_lookup_hashes(tokens, {});
     }
@@ -207,6 +213,130 @@ void paused() {
     }
 }
 
+void ended(bool staged) {
+    std::printf("== ended, %s\n", staged ? "through the staging area" : "straight to the Host");
+    constexpr std::size_t kImage = std::size_t{128} << 20U; // some milliseconds over PCIe, a fraction of one on the device
+    Fixture f(kImage, std::uint64_t{600} << 20U);
+    std::optional<DeviceBuffer> stage;
+    if (staged) {
+        stage.emplace(kImage);
+        paged::LaneImages images;
+        images.parts.push_back({.device = static_cast<std::byte*>(f.image.p), .lane_stride = 0, .bytes = kImage});
+        paged::PrefixCacheConfig config;
+        config.model_name    = "test";
+        config.kv_pages      = kPages;
+        config.capture_stage = static_cast<std::byte*>(stage->p);
+        f.cache              = std::make_unique<paged::PrefixCache>(config, *f.pool, images, std::uint64_t{600} << 20U, f.device.stream);
+    }
+    CUDA_CHECK(cudaMemsetAsync(f.image.p, 0x5A, kImage, f.device.stream));
+    Fixture::Request request;
+    f.publish_block(request);
+    auto reservation = f.pool->reserve(1);
+    std::vector<DeviceKVPageLease> pages(2); // the block's is the cache's now
+    pages[1]        = f.pool->materialize_one(*reservation);
+    const auto free = f.pool->available_pages();
+    paged::LaneUse use;
+    use.path = request.path;
+    // The snapshot of the request's prompt: it has landed, and no poll has taken note of it.
+    check(paged::capture_lane(*f.cache, use, {.id = 7, .lane = 0, .frontier = pc::kBlockTokens + 3, .kind = pc::SnapshotKind::Boundary}, f.tokens, pages,
+                              f.device.stream),
+          "the prompt leaves a snapshot");
+    CUDA_CHECK(cudaDeviceSynchronize());
+    const bool taken = paged::capture_lane(*f.cache, use, {.id = 1, .lane = 0, .frontier = pc::kBlockTokens + 5, .kind = pc::SnapshotKind::Endpoint, .ends = true},
+                                           f.tokens, pages, f.device.stream);
+    CUDA_CHECK(cudaStreamSynchronize(f.device.stream)); // another lane's round would run here
+    check(taken && f.cache->transfers_pending() && !f.cache->capture_result(1), "the compute stream goes on while the image is copied");
+    check(!pages[1].valid() && f.pool->available_pages() == free, "the partial page is not free yet");
+    f.cache->order_lane_reuse(0);
+    CUDA_CHECK(cudaMemsetAsync(f.image.p, 0xC3, kImage, f.device.stream)); // the lane's next request
+    if (staged) {
+        CUDA_CHECK(cudaStreamSynchronize(f.device.stream));
+        f.cache->poll();
+        check(!f.cache->capture_result(1), "the lane's next request does not wait for the copy to the Host");
+    }
+    f.cache->drain();
+    const auto result = f.cache->capture_result(1);
+    check(result && result->created && f.pool->available_pages() == free + 1, "it is once the copy has landed");
+    if (!result) { return; }
+    CUDA_CHECK(cudaStreamSynchronize(f.device.stream));
+    f.cache->open_restore(f.device.stream);
+    f.cache->restore_image(result->snapshot, 0);
+    f.cache->order_after_restore(f.cache->submit_restore(), f.device.stream);
+    std::vector<unsigned char> bytes(kImage);
+    CUDA_CHECK(cudaMemcpyAsync(bytes.data(), f.image.p, kImage, cudaMemcpyDeviceToHost, f.device.stream));
+    CUDA_CHECK(cudaStreamSynchronize(f.device.stream));
+    f.cache->drain();
+    check(std::all_of(bytes.begin(), bytes.end(), [](unsigned char byte) { return byte == 0x5A; }), "the snapshot holds what the request left");
+    f.cache->index().release_path(request.path);
+}
+
+// 41 rings alike of 1 MiB, 40 side by side and one apart, and a whole part between: of 256 positions each, cut at 69. That leaves out 30 MiB;
+// the cache copies an image whole where a cut would save less than 16.
+void parts(bool staged) {
+    std::printf("== parts, %s\n", staged ? "through the staging area" : "straight to the Host");
+    constexpr std::size_t kRow = 4096, kRing = 256 * kRow, kRings = 40, kPlain = 3 * kRow + 64, kApart = std::size_t{48} << 20U;
+    constexpr std::size_t kBytes = kRings * kRing + kPlain + kRing;
+    constexpr std::uint32_t kFrontier = pc::kBlockTokens + 5;
+    Fixture f;
+    const DeviceBuffer lane(kApart + kRing);
+    std::optional<DeviceBuffer> stage;
+    auto* const at = static_cast<std::byte*>(lane.p);
+    paged::LaneImages images;
+    for (std::size_t r = 0; r < kRings; ++r) { images.parts.push_back({at + r * kRing, 0, kRing, kRow}); }
+    images.parts.push_back({at + kRings * kRing, 0, kPlain});
+    images.parts.push_back({at + kApart, 0, kRing, kRow});
+    paged::PrefixCacheConfig config;
+    config.model_name = "test";
+    config.kv_pages   = kPages;
+    if (staged) { config.capture_stage = static_cast<std::byte*>(stage.emplace(kBytes).p); }
+    f.cache = std::make_unique<paged::PrefixCache>(config, *f.pool, images, std::uint64_t{256} << 20U, f.device.stream);
+    // What the image must bring back: every byte of the plain part, a ring's below its frontier.
+    std::vector<unsigned char> written(kApart + kRing), read(written.size());
+    for (std::size_t i = 0; i < written.size(); ++i) { written[i] = static_cast<unsigned char>((i * 2654435761U) >> 13U); }
+    const auto kept = [&](std::size_t i) {
+        if (i >= kRings * kRing && i < kRings * kRing + kPlain) { return true; }
+        const bool ring = i < kRings * kRing || i >= kApart;
+        return ring && (i < kApart ? i % kRing : i - kApart) < kFrontier * kRow;
+    };
+    bool same = true, untouched = true;
+    for (int round = 0; round < 3; ++round) { // later snapshots lie on slabs the earlier ones left
+        CUDA_CHECK(cudaMemcpyAsync(lane.p, written.data(), written.size(), cudaMemcpyHostToDevice, f.device.stream));
+        Fixture::Request request;
+        f.publish_block(request);
+        auto reservation = f.pool->reserve(1);
+        std::vector<DeviceKVPageLease> pages(2);
+        pages[1] = f.pool->materialize_one(*reservation);
+        paged::LaneUse use;
+        use.path      = request.path;
+        const auto id = static_cast<std::uint64_t>(round + 1);
+        if (!paged::capture_lane(*f.cache, use, {.id = id, .lane = 0, .frontier = kFrontier, .kind = pc::SnapshotKind::Endpoint, .ends = true}, f.tokens, pages,
+                                 f.device.stream)) {
+            throw std::runtime_error("the test's Host tier is too small");
+        }
+        f.cache->order_lane_reuse(0);
+        CUDA_CHECK(cudaMemsetAsync(lane.p, 0, written.size(), f.device.stream));
+        f.cache->drain();
+        const auto result = f.cache->capture_result(id);
+        if (!result || !result->snapshot.valid()) { throw std::runtime_error("the capture published nothing"); }
+        CUDA_CHECK(cudaStreamSynchronize(f.device.stream));
+        f.cache->open_restore(f.device.stream);
+        f.cache->restore_image(result->snapshot, 0);
+        f.cache->order_after_restore(f.cache->submit_restore(), f.device.stream);
+        CUDA_CHECK(cudaMemcpyAsync(read.data(), lane.p, read.size(), cudaMemcpyDeviceToHost, f.device.stream));
+        CUDA_CHECK(cudaStreamSynchronize(f.device.stream));
+        f.cache->drain();
+        for (std::size_t i = 0; i < read.size(); ++i) {
+            same      = same && (!kept(i) || read[i] == written[i]);
+            untouched = untouched && (kept(i) || read[i] == 0);
+        }
+        f.cache->index().release_path(request.path);
+        for (TokenId& token : f.tokens) { token += 7; } // the next round's own block and snapshot
+        f.hashes = pc::block_lookup_hashes(f.tokens, {});
+    }
+    check(same, "every ring's rows below the frontier, and the whole part, come back");
+    check(untouched, "nothing else is written: no row past the frontier, nothing between the parts");
+}
+
 void rebuilt() {
     std::printf("== rebuilt\n");
     Fixture f;
@@ -239,6 +369,10 @@ int main() {
         superseded(false);
         held();
         paused();
+        ended(false);
+        ended(true);
+        parts(false);
+        parts(true);
         rebuilt();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "FAIL: %s\n", error.what());

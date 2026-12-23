@@ -14,6 +14,9 @@
 //   compute stream's queued work, and the restored lane's first call waits for it (one event a batch).
 // - A tap's tail is the lane's own partial page read on the transfer stream: a page that returns to the pool while
 //   such a copy is pending orders the compute stream, where its next writer runs, after the copy (order_page_reuse).
+// - The capture a request ends with makes no other lane wait: its tail page stays out of the pool until the copy has
+//   landed (hold_tail), and the compute stream waits for the image's only when the lane is bound again
+//   (order_lane_reuse).
 
 #include "core/host_kv_arena.h"
 #include "core/kv_window_image.h"
@@ -183,6 +186,11 @@ public:
     // Orders the compute stream after every pending capture whose tail is one of `pages`, before those pages return to
     // the pool. Free once the copies have landed.
     void order_page_reuse(std::span<const DeviceKVPageLease> pages) const;
+    // Orders the compute stream after every pending copy that reads the image of `lane`: before anything of the lane's
+    // next request writes it. Free once they have landed, and for a capture that went through the staging area.
+    void order_lane_reuse(std::uint32_t lane) const;
+    // Keeps the tail page of capture `id` until its copy has landed; one that has lets it go at once.
+    void hold_tail(std::uint64_t id, DeviceKVPageLease&& page) noexcept;
     // Copies every Device-only node of `nodes` to a Host slab, after `producer`'s queued work.
     void write_blocks(std::span<const runtime::prefix_cache::NodeRef> nodes, cudaStream_t producer);
     // Publishes landed captures and writes and retires landed restores. Non-blocking.
@@ -294,6 +302,9 @@ private:
         runtime::prefix_cache::HostImageReservation image;
         cudaEvent_t done = nullptr;
         cudaEvent_t read = nullptr; // a staged capture's: the lane and its tail page have been read, before `done`
+        cudaEvent_t tail = nullptr; // a direct one's: its tail page has been read, before its image
+        std::uint32_t lane = 0;
+        DeviceKVPageLease page;     // hold_tail
         bool forgotten   = false;   // forget_capture before it landed: published without a capture_result
         [[nodiscard]] const cudaEvent_t& reusable() const noexcept { return read != nullptr ? read : done; }
     };

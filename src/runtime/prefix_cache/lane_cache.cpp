@@ -152,7 +152,7 @@ std::vector<int> restore_source(PrefixCache& cache, DeviceKVPagePool& pool, cons
     return mapped;
 }
 
-bool capture_lane(PrefixCache& cache, LaneUse& use, const CaptureAt& at, std::span<const TokenId> tokens, std::span<const DeviceKVPageLease> pages,
+bool capture_lane(PrefixCache& cache, LaneUse& use, const CaptureAt& at, std::span<const TokenId> tokens, std::span<DeviceKVPageLease> pages,
                   cudaStream_t stream) {
     const std::size_t blocks = at.frontier / pc::kBlockTokens;
     PrefixCache::Capture c;
@@ -171,6 +171,10 @@ bool capture_lane(PrefixCache& cache, LaneUse& use, const CaptureAt& at, std::sp
     use.captured = at.frontier;
     use.resume.reset();
     use.captures.push_back(at.id);
+    if (at.ends) {
+        if (!tail.empty() && pages[blocks].valid()) { cache.hold_tail(at.id, std::move(pages[blocks])); }
+        return true;
+    }
     // The path's blocks no longer change: their transfers may overlap what follows.
     for (const cudaEvent_t event : cache.capture_events(at.id)) { CUDA_CHECK(cudaStreamWaitEvent(stream, event, 0)); }
     return true;
