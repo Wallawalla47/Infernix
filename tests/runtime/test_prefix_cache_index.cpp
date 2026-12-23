@@ -2425,6 +2425,14 @@ void test_ssd_write_back_and_demotion() {
                 candidate.ssd_bytes == (1U << 20U) + (4U << 20U),
             "the candidate reads one block and the image from the SSD");
     require(candidate.ssd_unread_bytes == candidate.ssd_bytes, "nothing of it is being read yet");
+    // The rate a read has measured outlives a new cost model (a restore that times the link brings one), IC-D64.
+    {
+        const CacheCostModel before = index.config().cost;
+        index.set_ssd_rate(7.0e9);
+        index.set_cost(before);
+        require(index.config().cost.ssd_bytes_per_second == 7.0e9, "a new cost model keeps the measured SSD rate");
+        index.set_ssd_rate(before.ssd_bytes_per_second);
+    }
     index.release_host_image(std::move(*image));
     index.release_host_image(std::move(*more));
     index.check_invariants();

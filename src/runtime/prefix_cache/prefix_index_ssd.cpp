@@ -177,7 +177,9 @@ std::uint64_t PrefixCacheIndex::host_lossless_slabs() const noexcept {
 }
 
 void PrefixCacheIndex::set_ssd_rate(double bytes_per_second) noexcept {
-    if (bytes_per_second > 0.0) { config_.cost.ssd_bytes_per_second = bytes_per_second; }
+    if (!(bytes_per_second > 0.0)) { return; }
+    config_.cost.ssd_bytes_per_second = bytes_per_second;
+    ssd_rate_measured_                = true;
 }
 
 std::optional<SsdJob> PrefixCacheIndex::begin_ssd_write(const std::function<bool(const SsdWriteCandidate&)>& admit) {

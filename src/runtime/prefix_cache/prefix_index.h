@@ -336,7 +336,7 @@ public:
     [[nodiscard]] const PrefixIndexConfig& config() const noexcept { return config_; }
 
     // Replaces the machine model used by choose() and snapshot valuation. Existing priorities
-    // are refreshed.
+    // are refreshed. An SSD rate a read has measured (set_ssd_rate) stays.
     void set_cost(const CacheCostModel& cost);
 
     // ---- lookup and choice (§6.1, §6.2) -------------------------------------------------------
@@ -1040,6 +1040,7 @@ private:
     void update_priority(std::uint32_t snapshot);
 
     PrefixIndexConfig config_;
+    bool ssd_rate_measured_      = false; // set_ssd_rate
     PrefixIndexBackend* backend_ = nullptr;
 
     std::vector<Node> nodes_;

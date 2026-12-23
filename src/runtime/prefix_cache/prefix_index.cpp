@@ -64,7 +64,9 @@ PrefixCacheIndex::PrefixCacheIndex(const PrefixIndexConfig& config, PrefixIndexB
 }
 
 void PrefixCacheIndex::set_cost(const CacheCostModel& cost) {
-    config_.cost = cost;
+    const double ssd_rate = config_.cost.ssd_bytes_per_second;
+    config_.cost          = cost;
+    if (ssd_rate_measured_) { config_.cost.ssd_bytes_per_second = ssd_rate; }
     for (std::uint32_t index = 0; index < snapshots_.size(); ++index) {
         if (snapshots_[index].occupied) { update_priority(index); }
     }
