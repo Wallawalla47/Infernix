@@ -4,6 +4,7 @@
 #include "models/muse_glimmer/vision/media_tokens.h"
 #include "models/muse_glimmer/vision/video_codec.h"
 
+#include "models/digest.h"
 #include "models/media_cache.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/speculative/ngram_listings.h"
@@ -13,6 +14,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <chrono>
 #include <cstring>
 #include <functional>
@@ -332,14 +334,18 @@ constexpr std::uint64_t mix64(std::uint64_t state, std::uint64_t value) noexcept
     return state ^ (state >> 32);
 }
 
-// The prefix cache's key of the media through `item`: its place, its size and its patches.
-std::uint64_t media_key(std::uint64_t through, const PromptMedia& item) {
+// The prefix cache's key of the media through `item`: its place, its size and its patches (`patches`: their patch_key).
+std::uint64_t media_key(std::uint64_t through, const PromptMedia& item, std::uint64_t patches) {
     std::uint64_t key = mix64(through == 0 ? 0x6d757365676c696dULL : through, item.positions.front());
     for (const std::uint32_t side : {item.layout.grid_t, item.layout.grid_h, item.layout.grid_w,
                                      static_cast<std::uint32_t>(item.layout.kind)}) {
         key = mix64(key, side);
     }
-    const auto& bytes = *item.patches;
+    return mix64(key, patches);
+}
+
+std::uint64_t patch_key(std::span<const std::uint8_t> bytes) {
+    std::uint64_t key = bytes.size();
     std::size_t i     = 0;
     for (; i + 8 <= bytes.size(); i += 8) {
         std::uint64_t word;
@@ -391,12 +397,52 @@ auto media_step(F&& step) {
     }
 }
 
+// An image or a video, ready for a prompt: what the media cache keeps of it.
 struct Processed {
+    vision::Layout layout{};
+    std::vector<std::uint8_t> patches;
+    std::vector<TokenId> tokens; // its expansion
+    MediaGeometry source;
+    std::uint64_t key = 0; // patch_key
+};
+
+struct MediaTraits {
+    // The encoded bytes, how they are read, and the request's long side where it shrinks an image (0: it does not).
+    struct Key {
+        Sha256Digest digest{};
+        MediaKind kind          = MediaKind::Image;
+        std::uint32_t long_side = 0;
+        [[nodiscard]] bool operator==(const Key&) const noexcept = default;
+    };
+    struct KeyHash {
+        [[nodiscard]] std::size_t operator()(const Key& key) const noexcept {
+            std::uint64_t head = 0;
+            std::memcpy(&head, key.digest.data(), sizeof(head));
+            return static_cast<std::size_t>(mix64(head, std::uint64_t{key.long_side} << 8 | static_cast<std::uint64_t>(key.kind)));
+        }
+    };
+    using Media = std::shared_ptr<const Processed>;
+    [[nodiscard]] static std::size_t bytes(const Media& item) {
+        if (!item) { throw std::logic_error("Muse Glimmer: prepared media without patches"); }
+        return item->patches.size();
+    }
+    // A video over what the request's other media left of the budget: another request may have room for it.
+    [[nodiscard]] static bool producer_error(const std::exception_ptr& error) noexcept {
+        try {
+            std::rethrow_exception(error);
+        } catch (const RequestError& e) {
+            return e.kind() == RequestErrorKind::MediaBudgetExceeded;
+        } catch (...) { return false; }
+    }
+};
+using PreparedMediaCache = MediaCache<MediaTraits>;
+
+struct Prepared {
     vision::PreparedMedia media;
     MediaGeometry source;
 };
 
-Processed process(const OwnedMedia& item, std::size_t patch_budget, const std::function<void()>& checkpoint) {
+Prepared process(const OwnedMedia& item, std::size_t patch_budget, const std::function<void()>& checkpoint) {
     const media::decode::Policy policy{.checkpoint = checkpoint};
     const vision::CpuMediaLimits limits{.max_patch_bytes = patch_budget};
     if (item.kind == MediaKind::Video) { return {vision::prepare_encoded_video(item.bytes, policy, limits), {}}; }
@@ -426,7 +472,7 @@ struct Frontend::Impl {
     bool exact_budget;
     std::size_t grammar_cache_bytes;
     bool vision;
-    std::size_t media_live_bytes;
+    std::shared_ptr<PreparedMediaCache> media_cache; // with `vision`
     bool ngram_archive;
     bool listings;
     mutable std::once_flag grammar_once;
@@ -446,10 +492,18 @@ struct Frontend::Impl {
               text::TokenizerPipeline::MuseGlimmer})),
           prompt_template(source.chat_template, "Muse Glimmer 1.5 chat_template.jinja"),
           max_context(options.max_context), exact_budget(options.exact_budget), grammar_cache_bytes(options.grammar_cache_bytes),
-          vision(options.vision), media_live_bytes(options.media_live_bytes),
+          vision(options.vision),
           ngram_archive(options.ngram_archive), listings(options.listings) {
         if (max_context == 0 || max_context > 1048576 || !tokenizer->has_exact_token_domain(202048)) {
             throw std::invalid_argument("Muse frontend context/token domain differs from the release");
+        }
+        if (vision) {
+            // The most one prompt's media take, a context full of video rows: requests prepare together only while theirs fit the live
+            // bytes side by side, so none waits for bytes another one preparing holds.
+            constexpr std::uint64_t kTokenBytes = std::uint64_t{vision::kVideoPoolEdge * vision::kVideoPoolEdge * vision::kMerge * vision::kMerge} * vision::kPatchElements;
+            media_cache = std::make_shared<PreparedMediaCache>(
+                options.media_cache_bytes, options.media_live_bytes, options.media_preprocess_threads,
+                static_cast<std::size_t>(std::min<std::uint64_t>(max_context * kTokenBytes, options.media_live_bytes)));
         }
         const auto marker = [&](std::string_view spelling, TokenId expected) {
             const auto* tok = tokenizer->find_added_token(spelling);
@@ -547,6 +601,101 @@ struct Frontend::Impl {
         return slots;
     }
 
+    // The prompt's media, in its order, each built once or taken from the cache. Images build side by side. A video's size is known
+    // only once it is decoded, so videos build one after the other, each with what the rest leave of the live bytes: a request never
+    // waits for bytes it holds itself.
+    std::vector<MediaTraits::Media> prepare_media(std::span<const OwnedMedia* const> media, const PreparationControl& control,
+                                                  PromptPreparationStats& stats) const {
+        const auto check = std::function<void()>([&] { checkpoint(control); });
+        std::vector<MediaTraits::Key> keys;
+        std::vector<bool> repeated;
+        std::uint64_t taken = 0; // by the images, then by the videos built so far, a repeated one once
+        for (const OwnedMedia* item : media) {
+            MediaTraits::Key key{.digest = sha256(item->bytes, check), .kind = item->kind};
+            std::uint64_t bytes = 0;
+            if (item->kind == MediaKind::Image) {
+                const auto [layout, shrunk] = image_geometry(*item, check);
+                key.long_side               = shrunk ? item->image_max_long_side : 0;
+                bytes                       = layout.packed_bytes();
+            }
+            repeated.push_back(std::ranges::find(keys, key) != keys.end());
+            taken += repeated.back() ? 0 : bytes;
+            keys.push_back(key);
+        }
+        const std::uint64_t most = media_cache->live_capacity_bytes();
+        const auto over          = [&] {
+            return RequestError(RequestErrorKind::MediaBudgetExceeded,
+                                "Muse Glimmer media: the prompt's images and videos take more than " + std::to_string(most >> 20U) +
+                                    " MiB once processed, the server's limit (--media-live-mib)");
+        };
+        if (taken > most) { throw over(); }
+        const MediaPreparationPermit permit = media_cache->acquire_request(control);
+        // The builds read this frame and the request's media: on every exit those this request started are stopped and waited for.
+        std::atomic<bool> stop{false};
+        PreparationControl worker = control;
+        worker.cancellation = CancellationView([&] { return stop.load(std::memory_order_relaxed) || control.cancellation.requested(); });
+        std::vector<PreparedMediaCache::Pending> pending(media.size());
+        struct Owned {
+            const PreparedMediaCache& cache;
+            std::atomic<bool>& stop;
+            const std::vector<PreparedMediaCache::Pending>& pending;
+            ~Owned() {
+                stop.store(true, std::memory_order_relaxed);
+                for (const auto& item : pending) { cache.settle(item); }
+            }
+        } const owned{*media_cache, stop, pending};
+        const auto begin = [&](std::size_t i) {
+            const std::size_t budget = static_cast<std::size_t>(media[i]->kind == MediaKind::Image ? most : most - taken);
+            pending[i] = media_cache->begin_prepare(keys[i], worker, [this, &worker, item = media[i], budget] {
+                return build(*item, budget, worker);
+            });
+        };
+        MediaCacheRequestStats cached;
+        std::vector<MediaTraits::Media> out(media.size());
+        const auto finish = [&](std::size_t i) {
+            while (!out[i]) {
+                try {
+                    out[i] = media_cache->await(pending[i], control, cached);
+                } catch (const MediaFlightAbandoned&) { begin(i); } // the request it waited on gave up: built here
+            }
+        };
+        for (std::size_t i = 0; i < media.size(); ++i) {
+            if (media[i]->kind == MediaKind::Image) { begin(i); }
+        }
+        for (std::size_t i = 0; i < media.size(); ++i) {
+            if (media[i]->kind == MediaKind::Image) { continue; }
+            begin(i);
+            finish(i);
+            taken += repeated[i] ? 0 : out[i]->patches.size();
+            if (taken > most) { throw over(); } // one the cache held
+        }
+        for (std::size_t i = 0; i < media.size(); ++i) { finish(i); }
+        stats.media_cache_hits              = cached.hits;
+        stats.media_cache_misses            = cached.misses;
+        stats.media_singleflight_waits      = cached.singleflight_waits;
+        stats.built_patch_bytes             = cached.built_patch_bytes;
+        stats.reused_patch_bytes            = cached.reused_patch_bytes;
+        stats.media_preprocess_work_seconds = cached.build_seconds;
+        return out;
+    }
+
+    // On a worker thread of the cache.
+    MediaTraits::Media build(const OwnedMedia& item, std::size_t budget, const PreparationControl& control) const {
+        const auto check = std::function<void()>([&] { checkpoint(control); });
+        return media_step([&]() -> MediaTraits::Media {
+            Prepared done = process(item, budget, check);
+            auto out      = media_cache->allocate<Processed>(done.media.patches.size(), control, [] { return std::make_unique<Processed>(); });
+            out->layout   = done.media.layout;
+            out->patches  = std::move(done.media.patches);
+            out->tokens   = tokenizer->encode(done.media.expansion, {.parse_added_tokens = true});
+            out->source   = done.source != MediaGeometry{} ? done.source
+                                                           : MediaGeometry{static_cast<std::int32_t>(out->layout.target_width),
+                                                                           static_cast<std::int32_t>(out->layout.target_height)};
+            out->key      = patch_key(out->patches);
+            return out;
+        });
+    }
+
     // Processes the prompt's media and expands its markers, moving `marks` with them.
     void expand(PreparedPromptData& data, std::span<const OwnedMedia* const> media, std::span<std::optional<std::size_t>> marks,
                 const PreparationControl& control) const {
@@ -556,36 +705,26 @@ struct Frontend::Impl {
         // The images' sizes first: an overlong prompt fails before any pixel is resized.
         std::uint64_t length = data.token_ids.size();
         for (const OwnedMedia* item : media) {
-            if (item->kind == MediaKind::Image) { length += 1 + image_tokens(*item, check); }
+            if (item->kind == MediaKind::Image) { length += 1 + image_geometry(*item, check).layout.projected_tokens(); }
         }
         if (length > max_context) {
             throw RequestError(ContextLengthDetails{.prompt_tokens = length, .max_context = max_context, .exact = false});
         }
-        std::vector<std::vector<TokenId>> expansions;
+        const std::vector<MediaTraits::Media> built = prepare_media(media, control, data.stats);
         std::vector<vision::MediaTokenSlot> placed;
-        auto items         = std::make_shared<std::vector<PromptMedia>>();
-        std::size_t room   = media_live_bytes;
-        for (const OwnedMedia* item : media) {
-            checkpoint(control);
-            auto done = media_step([&] { return process(*item, room, check); });
-            room -= done.media.patches.size();
-            expansions.push_back(tokenizer->encode(done.media.expansion, {.parse_added_tokens = true}));
-            data.stats.media_bytes += item->bytes.size();
-            data.stats.raw_patches += done.media.layout.patch_rows();
-            data.stats.vision_tokens += done.media.layout.projected_tokens();
-            data.stats.patch_bytes += done.media.patches.size();
-            if (done.source == MediaGeometry{}) {
-                done.source = {static_cast<std::int32_t>(done.media.layout.target_width),
-                               static_cast<std::int32_t>(done.media.layout.target_height)};
-            }
-            items->push_back({.layout  = done.media.layout,
-                              .patches = std::make_shared<const std::vector<std::uint8_t>>(std::move(done.media.patches)),
-                              .source  = done.source});
+        auto items = std::make_shared<std::vector<PromptMedia>>();
+        for (std::size_t i = 0; i < media.size(); ++i) {
+            const Processed& done = *built[i];
+            data.stats.media_bytes += media[i]->bytes.size();
+            data.stats.raw_patches += done.layout.patch_rows();
+            data.stats.vision_tokens += done.layout.projected_tokens();
+            data.stats.patch_bytes += done.patches.size();
+            items->push_back({.layout = done.layout, .patches = {built[i], &done.patches}, .source = done.source});
+            placed.push_back({slots[i], done.layout, done.tokens});
         }
-        for (std::size_t i = 0; i < items->size(); ++i) { placed.push_back({slots[i], (*items)[i].layout, expansions[i]}); }
         for (auto& mark : marks) {
             for (std::size_t i = slots.size(); mark && i-- > 0;) { // from the last one, whose marker every earlier one's tokens leave in place
-                if (slots[i] < *mark) { *mark += expansions[i].size() - 1; }
+                if (slots[i] < *mark) { *mark += built[i]->tokens.size() - 1; }
             }
         }
         auto joined = vision::associate_media_tokens(data.token_ids, placed, max_context);
@@ -594,9 +733,9 @@ struct Frontend::Impl {
         // Each full block's key holds every item begun before the block's end.
         data.block_extras.resize(data.token_ids.size() / runtime::prefix_cache::kBlockTokens);
         std::uint64_t through = 0;
-        for (const PromptMedia& item : *items) {
-            checkpoint(control);
-            data.media_keys.push_back(through = media_key(through, item));
+        for (std::size_t i = 0; i < items->size(); ++i) {
+            const PromptMedia& item = (*items)[i];
+            data.media_keys.push_back(through = media_key(through, item, built[i]->key));
             data.media_exclusions.push_back(
                 runtime::prefix_cache::media_exclusion(item.positions.front(), item.positions.back() + 1));
         }
@@ -608,16 +747,21 @@ struct Frontend::Impl {
             }
             data.block_extras[block] = next == 0 ? 0 : data.media_keys[next - 1];
         }
-        data.media                               = std::move(items);
-        data.stats.media_items                   = media.size();
-        data.stats.media_preprocess_seconds      = std::chrono::duration<double>(Clock::now() - started).count();
-        data.stats.media_preprocess_work_seconds = data.stats.media_preprocess_seconds;
+        data.media                          = std::move(items);
+        data.stats.media_items              = media.size();
+        data.stats.media_preprocess_seconds = std::chrono::duration<double>(Clock::now() - started).count();
     }
 
-    std::uint64_t image_tokens(const OwnedMedia& item, const std::function<void()>& check) const {
-        return media_step([&] {
+    // From its header alone. `shrunk`: by the request's long side, before the processor's own resize.
+    struct ImageGeometry {
+        vision::Layout layout;
+        bool shrunk = false;
+    };
+    ImageGeometry image_geometry(const OwnedMedia& item, const std::function<void()>& check) const {
+        return media_step([&]() -> ImageGeometry {
             const auto info = media::decode::inspect_image(item.bytes, {.checkpoint = check});
-            return image_layout(item, capped({info.width, info.height}, item.image_max_long_side)).projected_tokens();
+            const MediaGeometry source{info.width, info.height}, size = capped(source, item.image_max_long_side);
+            return {image_layout(item, size), size != source};
         });
     }
 
@@ -920,7 +1064,6 @@ ChatTokens Frontend::tokenize_chat(PromptInput input) const {
 OutputSession Frontend::make_output_session(const PreparedPrompt& prompt, const StopPolicy& caller,
         const OutputOptions& output, const ThinkingControlOptions& thinking,
         const std::optional<OutputConstraint>& constraint, const ToolChoice& tool_choice) const {
-    if (output.tolerant_tool_calls) { unsupported("tolerant tool-call parsing"); }
     const auto& data = prompt.data();
     const auto tools = data.raw_prompt ? std::nullopt : select_tool_policy(data.tools.get(), tool_choice, constraint.has_value());
     if (data.answer_opened && (constraint || tools)) {
@@ -977,6 +1120,10 @@ std::uint32_t Frontend::thinking_close_tokens() const noexcept {
     return impl_->thinking_open_tokens + static_cast<std::uint32_t>(impl_->thinking_close->size()) + 1;
 }
 void Frontend::warm_constraints() const { (void)impl_->grammars(); }
+
+MediaCacheSummary Frontend::media_cache_summary() const {
+    return impl_->media_cache ? models::media_cache_summary(impl_->media_cache->stats()) : MediaCacheSummary{};
+}
 
 VisionImageBudget Frontend::vision_image_budget() const noexcept {
     if (!impl_->vision) { return {}; }

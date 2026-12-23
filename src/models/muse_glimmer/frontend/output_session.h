@@ -4,6 +4,7 @@
 #include "infernix/types/generation.h"
 #include "infernix/types/prompt.h"
 #include "infernix/types/request.h"
+#include "models/muse_glimmer/frontend/tool_calls.h"
 #include "models/published_output.h"
 #include "runtime/contract/request.h"
 
@@ -12,7 +13,6 @@
 #include <optional>
 #include <span>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace infernix::text {
@@ -28,20 +28,6 @@ inline constexpr TokenId kEndMessage = 200007;
 inline constexpr TokenId kEndTurn = 200008;
 inline constexpr TokenId kMessageStart = 200022;
 inline constexpr TokenId kMessageBody = 200023;
-
-struct DeclaredTool {
-    std::string name;       // canonical: a namespace's functions as NAMESPACE.NAME
-    std::string parameters; // the JSON schema; empty: none
-    bool strict                   = false;
-    std::size_t declaration_index = 0;
-};
-
-struct ToolDeclarations {
-    std::vector<DeclaredTool> tools; // in declaration order
-    // Canonical function name -> JSON parameter schema. Empty string means no schema.
-    std::unordered_map<std::string, std::string> schemas;
-    bool allow_undeclared = false;
-};
 
 using models::PublishedOutput;
 

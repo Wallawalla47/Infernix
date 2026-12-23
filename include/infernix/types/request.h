@@ -181,8 +181,8 @@ struct OutputOptions {
     // Presentation constraint supplied by the protocol adapter. It bounds only Qwen's emitted
     // function-name grammar; it does not require the name to match a currently declared tool.
     std::uint32_t tool_name_max_length = 128;
-    // Opt-in recovery of complete Qwen calls whose wrapper or suffix markup is malformed; see the
-    // tool-call parser tolerant mode. Off preserves the strict all-or-nothing behavior.
+    // Opt-in recovery of complete calls whose wrapper or suffix markup is malformed; see each model's
+    // tool-call parser. Off preserves the strict all-or-nothing behavior.
     bool tolerant_tool_calls = false;
 };
 

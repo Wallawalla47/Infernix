@@ -25,7 +25,7 @@ constexpr OptionModels kOffload = kMoeOff | kFlash | kQwen4Moe | kMistral5;
 
 constexpr std::string_view kOffloadedExperts = "applies to models with offloaded experts";
 constexpr std::string_view kQwenPromptKernel = "selects a Qwen3.5 prompt-attention kernel";
-constexpr std::string_view kMediaPipeline    = "sizes the Qwen and Mistral 5 media pipeline";
+constexpr std::string_view kMediaPipeline    = "sizes the media pipeline of the Qwen models, Mistral 5 and Muse Glimmer 1.5";
 constexpr std::string_view kNgramVolume      = "configures the Qwen4 models' n-gram embedding volume";
 constexpr std::string_view kNgramArchive =
     "sizes the cross-request n-gram archive, which this model does not have (its copies come from the request's own "
@@ -127,11 +127,11 @@ constexpr std::array kRules = {
                "sizes the Qwen3.5 prefix cache's Device snapshots; this model's cache has no Device snapshot slots",
                [](const EngineOptions& o) { return o.context_cache.hybrid.device_snapshot_slots.value_or(0U) != 0; }},
     // The media pipeline (models/media_cache.h).
-    OptionRule{"--media-cache-mib", kQwenModels | kMistral5, kInkling | kMuse, kMediaPipeline,
+    OptionRule{"--media-cache-mib", kQwenModels | kMistral5 | kMuse, kInkling, kMediaPipeline,
                [](const EngineOptions& o) { return o.media_cache_bytes != kDefaultMediaCacheBytes; }},
     OptionRule{"--media-live-mib", kQwenModels | kMistral5 | kMuse, kInkling, kMediaPipeline,
                [](const EngineOptions& o) { return o.media_live_bytes != kDefaultMediaLiveBytes; }},
-    OptionRule{"--media-preprocess-threads", kQwenModels | kMistral5, kInkling | kMuse, kMediaPipeline,
+    OptionRule{"--media-preprocess-threads", kQwenModels | kMistral5 | kMuse, kInkling, kMediaPipeline,
                [](const EngineOptions& o) { return o.media_preprocess_threads != 0; }},
     // Qwen4's n-gram embedding volume.
     OptionRule{"--ngram-volume", kQwen4Models, kInkling | kMistral5 | kMuse, kNgramVolume,
@@ -188,11 +188,11 @@ constexpr std::array kRules = {
                [](const EngineOptions& o) { return o.speculative.ngram_tree_nodes != 0; }},
     OptionRule{"--ablate", kAll, 0, "", nullptr},
     // infernix-serve's own (thinking and tools), which it checks (serve::refuse_unsupported_options): Inkling 2's and
-    // Muse Glimmer's templates have an effort instead of preserve_thinking, and their parsers no tolerant mode or
-    // parameter-name policy. Mistral 5's encoding always keeps the history's reasoning.
+    // Muse Glimmer's templates have an effort instead of preserve_thinking, and their parsers no parameter-name policy
+    // (Inkling 2's no tolerant mode either). Mistral 5's encoding always keeps the history's reasoning.
     OptionRule{"--preserve-thinking", kQwenModels, kInkling | kMuse, "is a Qwen chat template option", nullptr, kMistral5},
-    OptionRule{"--tolerant-tool-calls", kQwenModels | kMistral5, kInkling | kMuse,
-               "on recovers malformed Qwen tool calls; this model's tool-call parser has no tolerant mode", nullptr},
+    OptionRule{"--tolerant-tool-calls", kAll & ~kInkling, kInkling,
+               "on recovers malformed tool calls; this model's tool-call parser has no tolerant mode", nullptr},
     OptionRule{"--tool-parameter-names", kQwenModels | kMistral5, kInkling | kMuse,
                "declared limits the constrained tool route's parameter names; this model's has no such policy", nullptr},
     OptionRule{"--reasoning-loop", kAll & ~kInkling, kInkling, "stop and conclude: this model has no reasoning-loop guard (use off)", nullptr},

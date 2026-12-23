@@ -29,7 +29,9 @@ struct FrontendOptions {
     std::string thinking_budget_message; // what a used-up thinking budget writes before it closes the reasoning
     std::size_t grammar_cache_bytes = 256ULL << 20;
     bool vision                  = false; // images and videos are accepted
-    std::size_t media_live_bytes = 2ULL << 30; // the patches of one prompt's media
+    std::size_t media_cache_bytes = kDefaultMediaCacheBytes; // processed images and videos kept for later prompts
+    std::size_t media_live_bytes  = kDefaultMediaLiveBytes;  // those and every request's together; one prompt's fit in it
+    std::uint32_t media_preprocess_threads = 0;              // 0: automatic
     bool ngram_archive           = false; // prompts name their messages for the session's copy archive
     bool exact_budget            = false; // OutputSession::Settings::exact_budget
     bool listings                = false; // prompts carry their numbered tool listings for copy drafting
@@ -106,7 +108,7 @@ public:
     [[nodiscard]] const ModelSamplingDefaults& sampling_defaults() const noexcept;
     [[nodiscard]] ChatTemplateRoleSupport chat_template_role_support() const noexcept { return {}; }
     [[nodiscard]] VisionImageBudget vision_image_budget() const noexcept;
-    [[nodiscard]] MediaCacheSummary media_cache_summary() const noexcept { return {}; }
+    [[nodiscard]] MediaCacheSummary media_cache_summary() const;
     // The output positions a thinking budget needs past itself: the reasoning's opener, the control and one model token.
     [[nodiscard]] std::uint32_t thinking_close_tokens() const noexcept;
     void warm_constraints() const;

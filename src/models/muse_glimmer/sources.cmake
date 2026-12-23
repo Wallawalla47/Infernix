@@ -12,6 +12,7 @@ target_sources(infernix_model_runtime PRIVATE
   "${CMAKE_CURRENT_LIST_DIR}/frontend/constraints.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/frontend.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/frontend/output_session.cpp"
+  "${CMAKE_CURRENT_LIST_DIR}/frontend/tool_calls.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/dflash2_drafter.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/lora.cpp"
   "${CMAKE_CURRENT_LIST_DIR}/execution/lossless.cpp"

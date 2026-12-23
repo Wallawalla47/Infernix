@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
@@ -16,6 +17,8 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <thread>
+#include <vector>
 
 namespace {
 
@@ -728,6 +731,61 @@ void media_prompts(const Path& root, const Json& golden) {
     const auto capped                                        = f.prepare(other);
     require(capped.summary().media[0] == MediaGeometry{28, 28} && capped.data().media->at(0).positions.size() == 1,
             "a capped image");
+
+    // The media cache: a later prompt with the same image or video takes it from there, whatever else the prompt holds.
+    const auto fresh = assets({.max_context = 4096, .vision = true, .media_preprocess_threads = 2});
+    const auto first = fresh.prepare(visual), second = fresh.prepare(visual);
+    const auto counts = [](const muse::PreparedPrompt& p) {
+        const auto& s = p.data().stats;
+        return std::array{s.media_cache_misses, s.media_cache_hits, s.media_singleflight_waits};
+    };
+    const auto same = [](const muse::PreparedPrompt& a, const muse::PreparedPrompt& b) {
+        return std::ranges::equal(a.token_ids(), b.token_ids()) && a.data().block_extras == b.data().block_extras &&
+               std::ranges::equal(*a.data().media, *b.data().media, [](const auto& x, const auto& y) { return *x.patches == *y.patches && x.positions == y.positions; });
+    };
+    require(counts(first) == std::array<std::size_t, 3>{2, 0, 0} && counts(second) == std::array<std::size_t, 3>{0, 2, 0}, "a repeated prompt's media were built again");
+    require(same(first, prepared) && same(second, prepared) && second.data().media->at(1).patches == first.data().media->at(1).patches &&
+                second.data().stats.reused_patch_bytes == image.patches->size() + video.patches->size() && second.data().stats.built_patch_bytes == 0,
+            "the cache changed a prompt");
+    require(counts(fresh.prepare(other)) == std::array<std::size_t, 3>{1, 1, 0}, "a capped image is another one, the video is not");
+    auto twice                         = visual;
+    twice.messages.back().parts[3]     = twice.messages.back().parts[1];
+    require(counts(fresh.prepare(twice)) == std::array<std::size_t, 3>{0, 2, 0}, "an image twice in a prompt");
+    const auto summary_of = fresh.media_cache_summary();
+    require(summary_of.entries == 3 && summary_of.misses == 3 && summary_of.hits == 5 && summary_of.inflight == 0 && summary_of.preprocess_threads == 2,
+            "the cache's summary");
+    // Several requests at once build each of them once, and each gets the prompt it gets alone.
+    const auto shared = assets({.max_context = 4096, .vision = true});
+    std::atomic<int> right{0};
+    {
+        std::vector<std::jthread> clients;
+        for (int i = 0; i < 8; ++i) { clients.emplace_back([&] { right += same(shared.prepare(visual), prepared) ? 1 : 0; }); }
+    }
+    require(right == 8 && shared.media_cache_summary().misses == 2, "requests at once");
+    // Switched off it keeps nothing; a broken item fails its prompt alone; media over the limit are refused.
+    const auto none = assets({.max_context = 4096, .vision = true, .media_cache_bytes = 0});
+    (void)none.prepare(visual);
+    require(same(none.prepare(visual), prepared) && none.media_cache_summary().retained_bytes == 0, "a cache of no bytes");
+    auto broken                               = visual;
+    broken.messages.back().parts[3].media.bytes = {1, 2, 3};
+    const auto refusal = [](const muse::Frontend& frontend, const PromptInput& input) {
+        try {
+            (void)frontend.prepare(input);
+        } catch (const RequestError& error) { return std::optional(error.kind()); }
+        return std::optional<RequestErrorKind>();
+    };
+    require(refusal(fresh, broken) == RequestErrorKind::InvalidMedia && same(fresh.prepare(visual), prepared), "a broken video beside an image");
+    const std::size_t bytes = image.patches->size() + video.patches->size();
+    require(!refusal(assets({.max_context = 4096, .vision = true, .media_live_bytes = bytes}), visual) &&
+                refusal(assets({.max_context = 4096, .vision = true, .media_live_bytes = bytes - 1}), visual) == RequestErrorKind::MediaBudgetExceeded &&
+                refusal(assets({.max_context = 4096, .vision = true, .media_live_bytes = image.patches->size() - 1}), visual) == RequestErrorKind::MediaBudgetExceeded,
+            "the limit of a prompt's media");
+    // One the cache holds counts too: the image, then the same prompt with less room than both take.
+    const auto tight = assets({.max_context = 4096, .vision = true, .media_live_bytes = bytes - 1});
+    auto alone       = visual;
+    alone.messages.back().parts.resize(3); // before the video
+    require(!refusal(tight, alone) && refusal(tight, visual) == RequestErrorKind::MediaBudgetExceeded && !refusal(tight, alone),
+            "a cached image beside a video over the limit");
 }
 
 std::string atem(std::string_view name, std::string_view lines) {
@@ -766,6 +824,127 @@ void argument_types(const muse::Frontend& f) {
     require(value("plain", "null") == Json("null") && value("nullable", "null").is_null() && value("either", "null").is_null(), "null");
     require(value("count", "3") == Json(3) && value("flag", "true") == Json(true), "a number or a boolean became text");
     require(value("loose", "3") == Json(3) && value("other", "[1]") == Json::array({1}), "an untyped argument takes JSON");
+}
+
+// --tolerant-tool-calls: what a badly framed call means, and what stays text all the same. Strict, each of them is text.
+void tolerant_calls(const muse::Frontend& f) {
+    using Reason        = ToolCallParseFallbackReason;
+    const auto prepared = f.prepare(asked("Go", {
+        R"({"type":"function","function":{"name":"set","parameters":{"type":"object","properties":{"city":{"type":"string"},"days":{"type":"integer"}}}}})",
+        R"({"type":"function","function":{"name":"note","parameters":{"type":"object","properties":{"text":{"type":"string"}}}}})"}));
+    const auto session = [&](bool tolerant, bool end_in_thinking = false) {
+        return f.make_output_session(prepared, {}, {.tolerant_tool_calls = tolerant}, {.end_turn_in_thinking = end_in_thinking}, {}, kFree);
+    };
+    const std::string open = "<atem:function_calls>\n<atem:invoke name=\"set\">\n", close = "</atem:invoke>\n</atem:function_calls>";
+    const std::string city = "<atem:parameter name=\"city\">Paris</atem:parameter>\n", days = "<atem:parameter name=\"days\">3</atem:parameter>\n";
+    const std::string both = R"(set{"city":"Paris","days":3};)";
+    struct Case {
+        std::string_view name;
+        std::string body, calls; // no calls: text
+        Reason reason = Reason::None;
+        std::string_view recipient = "set";
+    };
+    const Case cases[] = {
+        {"no wrapper", "<atem:invoke name=\"set\">\n" + city + days + "</atem:invoke>", both},
+        {"no closing wrapper", open + city + days + "</atem:invoke>", both},
+        {"no closing invocation", open + city + days + "</atem:function_calls>", both},
+        {"no invocation opener", "<atem:function_calls>\n" + city + days + close, both},
+        {"single quotes and none", "<atem:function_calls><atem:invoke name='set'><atem:parameter name=city>Paris</atem:parameter>" + days + close, both},
+        {"two calls", open + city + "</atem:invoke>\n<atem:invoke name=\"note\">\n<atem:parameter name=\"text\">x</atem:parameter>\n" + close,
+         R"(set{"city":"Paris"};note{"text":"x"};)"},
+        {"JSON", R"({"city":"Paris","days":3})", both},
+        {"the tag names the tool", "<atem:function_calls><atem:invoke name=\"note\">" + close, "note{};", Reason::None, "nota"},
+        {"the header names the tool", "<atem:function_calls><atem:invoke name=\"sett\">" + city + close, R"(set{"city":"Paris"};)"},
+        {"an undeclared tool", "<atem:function_calls><atem:invoke name=\"other\">" + close, "other{};", Reason::None, "other"},
+        {"every closing tag skipped", open + "<atem:parameter name=\"city\">Paris\n<atem:parameter name=\"days\">3\n" + close, both},
+        {"the last closing tag skipped", open + days + "<atem:parameter name=\"city\">Paris\n" + close, R"(set{"days":3,"city":"Paris"};)"},
+        {"text after it", open + city + close + "\nDone.", R"(set{"city":"Paris"};)", Reason::TruncatedTail},
+        {"a broken second call", open + city + "</atem:invoke>\n<atem:invoke name=\"note\">\n<atem:para", R"(set{"city":"Paris"};)", Reason::TruncatedTail},
+        // A whole call is read as it stands, also where a value quotes the format.
+        {"a quoted parameter", open + "<atem:parameter name=\"city\">see\n<atem:parameter name=\"days\">3</atem:parameter>\n" + close,
+         R"(set{"city":"see\n<atem:parameter name=\"days\">3"};)"},
+        {"ended inside a value", open + "<atem:parameter name=\"city\">Par", "", Reason::TruncatedTail},
+        {"ended after a value", open + city, "", Reason::TruncatedTail},
+        {"a repeated parameter", open + city + city + close, "", Reason::MalformedStructure},
+        {"prose", "Paris, three days", "", Reason::MalformedStructure},
+        {"a list", R"(["Paris"])", "", Reason::MalformedStructure},
+    };
+    const auto joined = [](const std::vector<GeneratedToolCall>& calls) {
+        std::string out;
+        for (const auto& call : calls) { out += call.name + call.arguments_json + ";"; }
+        return out;
+    };
+    for (const Case& c : cases) {
+        const std::string name(c.name), turn = " to=" + std::string(c.recipient) + "<|message|>" + c.body + "<|eot|>";
+        auto strict     = session(false);
+        const auto text = walk(f, strict, turn);
+        const bool whole = name == "a quoted parameter";
+        require(text.finished && (whole ? joined(text.calls) == c.calls : text.calls.empty() && text.content == c.body), name + ": strict");
+        auto tolerant  = session(true);
+        const auto got = walk(f, tolerant, turn);
+        const auto d   = tolerant.tool_call_parse_diagnostics();
+        require(joined(got.calls) == c.calls, name + ": " + joined(got.calls));
+        require(got.finished && got.content == (c.calls.empty() ? c.body : std::string()) && d.fallback_reason == c.reason &&
+                    d.tolerant_recovered == (!whole && !c.calls.empty()) && d.structured_call_count == got.calls.size(),
+                name + ": the text or the diagnostics");
+    }
+
+    // Wherever the output's limit falls, the call keeps the values it has, each a beginning of the whole one's.
+    const std::string whole = " to=set<|message|>" + open + "<atem:parameter name=\"city\">a <b> \xC3\xA9\n</atem:parameter>\n" + days + close;
+    const auto ids          = generated(f, whole);
+    std::size_t kept        = 0;
+    for (std::size_t n = 1; n <= ids.size(); ++n) {
+        auto cut       = session(true);
+        const auto end = cut.preview_model(std::span(ids).first(n), static_cast<std::uint32_t>(n), FinishReason::OutputLimit);
+        (void)cut.commit_preview();
+        const auto calls = cut.take_tool_calls();
+        require(end.finish_reason == FinishReason::OutputLimit && calls.size() <= 1, "a cut call");
+        if (calls.empty()) {
+            require(kept == 0, "a longer output lost the call");
+            continue;
+        }
+        ++kept;
+        const auto args = Json::parse(calls[0].arguments_json);
+        const std::string value = args.value("city", std::string());
+        require(calls[0].name == "set" && std::string_view("a <b> \xC3\xA9\n").starts_with(value) &&
+                    (!args.contains("days") || (args["days"] == Json(3) && value.size() == 9)),
+                "a cut call's values: " + calls[0].arguments_json);
+        require(n != ids.size() || (value.size() == 9 && args.contains("days")), "the whole call at the limit");
+        const bool ended = f.detokenize_bytes(std::span(ids).first(n)).find("</atem:invoke>") != std::string::npos; // nothing of it is lost
+        require(cut.tool_call_parse_diagnostics().fallback_reason == (ended ? Reason::None : Reason::TruncatedTail), "a cut call's reason");
+    }
+    require(kept > 10, "no cut call was kept");
+    const auto cut_at = [&](const std::string& body) {
+        auto s         = session(true);
+        const auto cut = generated(f, " to=set<|message|>" + open + body);
+        (void)s.preview_model(cut, static_cast<std::uint32_t>(cut.size()), FinishReason::ContextCapacity);
+        (void)s.commit_preview();
+        return joined(s.take_tool_calls());
+    };
+    require(cut_at(city + "<atem:parameter name=\"days\">3") == R"(set{"city":"Paris"};)" && cut_at(city + "<atem:parameter name=\"days\">") == R"(set{"city":"Paris"};)" &&
+                cut_at("<atem:parameter name=\"city\">") == "set{};" && cut_at("<atem:parameter name=\"other\">12") == R"(set{"other":"12"};)",
+            "a cut value that is no text");
+    // Cut inside its second value, with the first one's closing tag skipped: it reads two ways.
+    const auto two  = generated(f, " to=set<|message|>" + open + "<atem:parameter name=\"city\">Paris\n<atem:parameter name=\"days\">3");
+    auto either     = session(true);
+    (void)either.preview_model(two, static_cast<std::uint32_t>(two.size()), FinishReason::OutputLimit);
+    require(!either.commit_preview().empty() && !either.has_tool_calls(), "a call that reads two ways was guessed at");
+
+    // Calls in a reasoning the turn ends in, where it may.
+    const std::string call = open + city + close;
+    const auto thought     = [&](const std::string& reasoning, bool allowed = true, const std::string& before = "") {
+        auto s = session(true, allowed);
+        auto out = walk(f, s, before + " to=self<|message|>" + reasoning + "<|eot|>");
+        require(out.reasoning == reasoning, "the reasoning's text");
+        return joined(out.calls);
+    };
+    const std::string one = R"(set{"city":"Paris"};)";
+    require(thought("I set it.\n" + call) == one && thought(call + "\n" + call) == one + one, "a call at a reasoning's end");
+    require(thought("First " + call + " and then\n" + call) == one, "only what ends the reasoning counts");
+    require(thought(call, false).empty() && thought(call + "\nor not").empty() && thought("The tag <atem:function_calls> opens calls.").empty() &&
+                thought(open + "<atem:parameter name=\"city\">" + call).empty() && thought("<atem:function_calls><atem:invoke name=\"other\">" + close).empty(),
+            "a reasoning that ends otherwise");
+    require(thought(call, true, " to=user<|message|>Hi<|eom|><|start|>assistant").empty(), "a turn that answered");
 }
 
 // A call that is not UTF-8 cannot be JSON: the reply keeps it as text, U+FFFD for the broken character.
@@ -991,6 +1170,7 @@ int main() {
         shared_beginnings(root);
         const std::pair<const char*, std::function<void()>> behaviours[] = {
             {"argument types", [&] { argument_types(f); }}, {"broken UTF-8", [&] { broken_utf8(f); }},
+            {"tolerant calls", [&] { tolerant_calls(f); }},
             {"ignored end", [&] { ignored_end(f); }},       {"budget rounds", [&] { budget_rounds(root); }},
             {"loaded tools", [&] { loaded_tools(f); }},     {"lenient options", [&] { lenient_options(f); }},
             {"open names", [&] { open_names(f); }},         {"preparation control", [&] { preparation_control(f); }},

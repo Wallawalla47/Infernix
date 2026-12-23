@@ -292,7 +292,7 @@ const PREFIX_CACHE: FormSection = {
       kind: "number",
       flag: "--cache-tool-hold-secs",
       label: "Hold after a tool call (s)",
-      help: "After a reply that ends in a tool call, keeps that conversation's cached prefix ahead of other cache entries this long (default 30; 0 turns it off), so the tool's result finds it. Mistral 5 Nano holds only with a value here. Qwen3.8-Flash-Next and Qwen4-35B-A3B hold none (default 0).",
+      help: "After a reply that ends in a tool call, keeps that conversation's cached prefix ahead of other cache entries this long (default 30; 0 turns it off), so the tool's result finds it.",
       usage: "Raise it if your tools take longer than 30 s to answer (builds, test runs), so the cache is still there when the result comes back.",
       placeholder: "30 (default)",
       min: 0,

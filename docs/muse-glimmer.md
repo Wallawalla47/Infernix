@@ -130,6 +130,8 @@ infernix-serve $model --spec dflash2 --draft-tokens auto --ngram-draft-tokens au
   (`--no-prefix-reuse` turns the cache off). The cache keeps prompts and replies: a next turn that sends the last reply back as the
   model wrote it, reasoning included, computes only what is new. A client that leaves the reasoning out has the answer computed
   again, as part of its next prompt.
+  After a reply that calls a tool the conversation's state is kept for 30 seconds ahead of everything that waits for nobody
+  (`--cache-tool-hold-secs`). A request that waits for its turn has its cached context loaded back into VRAM meanwhile.
 - **Context.** Up to 1,048,576 tokens (`--max-context`), as far as the GPU's memory allows; `infernix-serve` with
   `--plan -` prints what fits without loading the model.
 - **KV cache.** `--kv-dtype int8` is the default. It takes 6,864 bytes a token instead of `bf16`'s 13,312 in the 13 layers
@@ -141,7 +143,10 @@ infernix-serve $model --spec dflash2 --draft-tokens auto --ngram-draft-tokens au
   ([measurements](maintainer/muse-glimmer-1.5-bring-up.md#5-measurements)).
 - **Less VRAM.** `--vision-offload on` keeps the vision tower in RAM and frees 1.42 GiB; an image of 4,096 tokens then takes
   795 ms to encode instead of 790. `--embedding-host` keeps the token embedding there (0.71 GiB). Neither changes the output.
-- **Images and video.** `--vision` loads the artifact's vision tower. Without it, requests with media are refused.
+- **Images and video.** `--vision` loads the artifact's vision tower. Without it, requests with media are refused. A processed image or
+  video is kept for later requests, up to `--media-cache-mib` (1,024) in RAM; `--media-live-mib` bounds what all requests hold.
+- **Tool calls.** `--tolerant-tool-calls on` also reads calls the model framed badly or the output limit cut
+  ([what it reads](serving.md#tool-calls-of-muse-glimmer-15)). Without it they are text.
 - **Reasoning.** The model always reasons: its efforts are `low`, `medium`, `high` and `xhigh`. A request's `none` or `minimal`
   runs as `low` and `max` as `xhigh`, and `--no-thinking` means `low` unless the request names an effort. `/v1/decide` reads
   its answer without reasoning.

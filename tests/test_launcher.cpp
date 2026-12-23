@@ -952,7 +952,7 @@ void test_option_support() {
     }
     // Its start refuses the two tree options: a round's tree already holds its copies, and as many paths as pay.
     for (const char* flag : {"--a8-activations", "--a16-activations", "--expert-ram-mib", "--preserve-thinking",
-                             "--tolerant-tool-calls", "--vision", "--ngram-tree-nodes", "--draft-tree-paths"}) {
+                             "--vision", "--ngram-tree-nodes", "--draft-tree-paths"}) {
         check(!supports_option(serve_table(), muse, flag), (std::string("Muse Glimmer does not take ") + flag).c_str());
     }
     // One row each of what the Engine accepts and refuses.

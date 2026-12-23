@@ -403,9 +403,9 @@ qwen35-moe	--tolerant-tool-calls on	ok
 qwen35-moe-offloaded	--tolerant-tool-calls on	ok
 flash-next	--tolerant-tool-calls on	ok
 qwen4-moe	--tolerant-tool-calls on	ok
-inkling2	--tolerant-tool-calls on	refused: Inkling 2: --tolerant-tool-calls on recovers malformed Qwen tool calls; this model's tool-call parser has no tolerant mode
+inkling2	--tolerant-tool-calls on	refused: Inkling 2: --tolerant-tool-calls on recovers malformed tool calls; this model's tool-call parser has no tolerant mode
 mistral5	--tolerant-tool-calls on	ok
-muse-glimmer	--tolerant-tool-calls on	refused: Muse Glimmer 1.5: --tolerant-tool-calls on recovers malformed Qwen tool calls; this model's tool-call parser has no tolerant mode
+muse-glimmer	--tolerant-tool-calls on	ok
 qwen35-dense	--tool-parameter-names declared	ok
 qwen35-moe	--tool-parameter-names declared	ok
 qwen35-moe-offloaded	--tool-parameter-names declared	ok
@@ -427,15 +427,15 @@ qwen35-moe	--media-cache-mib 256	ok
 qwen35-moe-offloaded	--media-cache-mib 256	ok
 flash-next	--media-cache-mib 256	ok
 qwen4-moe	--media-cache-mib 256	ok
-inkling2	--media-cache-mib 256	refused: Inkling 2: --media-cache-mib sizes the Qwen and Mistral 5 media pipeline
+inkling2	--media-cache-mib 256	refused: Inkling 2: --media-cache-mib sizes the media pipeline of the Qwen models, Mistral 5 and Muse Glimmer 1.5
 mistral5	--media-cache-mib 256	ok
-muse-glimmer	--media-cache-mib 256	refused: Muse Glimmer 1.5: --media-cache-mib sizes the Qwen and Mistral 5 media pipeline
+muse-glimmer	--media-cache-mib 256	ok
 qwen35-dense	--media-live-mib 256	ok
 qwen35-moe	--media-live-mib 256	ok
 qwen35-moe-offloaded	--media-live-mib 256	ok
 flash-next	--media-live-mib 256	ok
 qwen4-moe	--media-live-mib 256	ok
-inkling2	--media-live-mib 256	refused: Inkling 2: --media-live-mib sizes the Qwen and Mistral 5 media pipeline
+inkling2	--media-live-mib 256	refused: Inkling 2: --media-live-mib sizes the media pipeline of the Qwen models, Mistral 5 and Muse Glimmer 1.5
 mistral5	--media-live-mib 256	ok
 muse-glimmer	--media-live-mib 256	ok
 qwen35-dense	--media-preprocess-threads 2	ok
@@ -443,9 +443,9 @@ qwen35-moe	--media-preprocess-threads 2	ok
 qwen35-moe-offloaded	--media-preprocess-threads 2	ok
 flash-next	--media-preprocess-threads 2	ok
 qwen4-moe	--media-preprocess-threads 2	ok
-inkling2	--media-preprocess-threads 2	refused: Inkling 2: --media-preprocess-threads sizes the Qwen and Mistral 5 media pipeline
+inkling2	--media-preprocess-threads 2	refused: Inkling 2: --media-preprocess-threads sizes the media pipeline of the Qwen models, Mistral 5 and Muse Glimmer 1.5
 mistral5	--media-preprocess-threads 2	ok
-muse-glimmer	--media-preprocess-threads 2	refused: Muse Glimmer 1.5: --media-preprocess-threads sizes the Qwen and Mistral 5 media pipeline
+muse-glimmer	--media-preprocess-threads 2	ok
 qwen35-dense	--ablate sidecar.safetensors --dynamic-ablation on	ok
 qwen35-moe	--ablate sidecar.safetensors --dynamic-ablation on	ok
 qwen35-moe-offloaded	--ablate sidecar.safetensors --dynamic-ablation on	ok
