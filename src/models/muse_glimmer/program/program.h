@@ -189,8 +189,6 @@ public:
     [[nodiscard]] std::uint32_t hybrid_resume_grid() const noexcept { return 1; }
     [[nodiscard]] std::optional<ExpertCacheTotals> expert_cache_totals() const noexcept { return {}; }
     [[nodiscard]] CacheStats hybrid_stats() const noexcept;
-    [[nodiscard]] std::optional<std::uint32_t> hybrid_prefetch(const RequestBasePlan&, bool) const { return {}; }
-    [[nodiscard]] std::uint32_t hybrid_prefetch_room() const noexcept { return 0; }
     [[nodiscard]] std::uint64_t hybrid_cache_epoch() const noexcept { return prefix_ ? prefix_->index().hold_revision() : 0; }
     [[nodiscard]] bool hybrid_holds_stale() const noexcept { return false; }
     void hybrid_hold_queue(std::span<const RequestBasePlan* const>, std::span<const ResumeState* const>);
@@ -456,6 +454,7 @@ struct RuntimeTypes {
         .score_lookahead      = runtime::absent("not built"),
         .tap_retries          = runtime::absent("not built: a tap refused for room is skipped"),
         .device_snapshots     = runtime::absent("snapshots are taken straight to the Host"),
+        .queue_prefetch       = runtime::absent("not built: a binding restores what only the Host holds"),
     };
     using Frontend               = muse_glimmer::Frontend;
     using PreparedPrompt         = muse_glimmer::PreparedPrompt;

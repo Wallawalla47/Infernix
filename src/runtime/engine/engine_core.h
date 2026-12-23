@@ -2185,25 +2185,27 @@ private:
     // they grow into, and two such requests then paused each other in turn (§16.14). A target is prefetched for
     // once an admission scan has planned it.
     void prefetch_waiting() {
-        if (instance_.program->has_context_transaction()) { return; }
-        std::array<std::shared_ptr<Request>, kPrefetchTargets> waiting;
-        std::size_t count = 0;
-        {
-            std::lock_guard lock(queue_mutex_);
-            for (const auto& request : pending_) {
-                if (count == kPrefetchTargets) { break; }
-                if (request->cancelled.load(std::memory_order_acquire)) { continue; }
-                waiting[count++] = request;
+        if constexpr (kFeatures.queue_prefetch.built) {
+            if (instance_.program->has_context_transaction()) { return; }
+            std::array<std::shared_ptr<Request>, kPrefetchTargets> waiting;
+            std::size_t count = 0;
+            {
+                std::lock_guard lock(queue_mutex_);
+                for (const auto& request : pending_) {
+                    if (count == kPrefetchTargets) { break; }
+                    if (request->cancelled.load(std::memory_order_acquire)) { continue; }
+                    waiting[count++] = request;
+                }
             }
+            std::array<typename ResourceManagement::PrefetchTarget, kPrefetchTargets> targets;
+            std::size_t planned = 0;
+            for (std::size_t index = 0; index < count; ++index) {
+                const auto& request = waiting[index];
+                if (!request->base_plan) { continue; }
+                targets[planned++] = {.id = request->id, .base = &*request->base_plan, .position = index};
+            }
+            resources_.prefetch_waiting(*instance_.program, std::span(targets.data(), planned));
         }
-        std::array<typename ResourceManagement::PrefetchTarget, kPrefetchTargets> targets;
-        std::size_t planned = 0;
-        for (std::size_t index = 0; index < count; ++index) {
-            const auto& request = waiting[index];
-            if (!request->base_plan) { continue; }
-            targets[planned++] = {.id = request->id, .base = &*request->base_plan, .position = index};
-        }
-        resources_.prefetch_waiting(*instance_.program, std::span(targets.data(), planned));
     }
 
     // Hybrid prefix cache: the sources of the requests waiting for admission are evicted last, the

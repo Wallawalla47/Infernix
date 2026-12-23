@@ -13,6 +13,7 @@ struct RuntimeTypes {
         .score_lookahead      = runtime::absent("not built"),
         .tap_retries          = runtime::kBuilt,
         .device_snapshots     = runtime::kBuilt,
+        .queue_prefetch       = runtime::kBuilt,
     };
     using Frontend          = qwen3_5::Frontend;
     using PreparedPrompt    = qwen3_5::PreparedPrompt;

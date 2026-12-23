@@ -268,6 +268,7 @@ struct RuntimeTypes {
         .score_lookahead      = runtime::kBuilt,
         .tap_retries          = runtime::absent("not built: a tap refused for room is skipped"),
         .device_snapshots     = runtime::absent("snapshots are taken straight to the Host"),
+        .queue_prefetch       = runtime::kBuilt,
     };
     using NgramArchive = runtime::speculative::NgramArchive;
     using HybridPrefixCacheStats = CacheStats;

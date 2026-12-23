@@ -897,6 +897,7 @@ struct RuntimeTypes {
         .score_lookahead      = runtime::absent("not built"),
         .tap_retries          = runtime::kBuilt,
         .device_snapshots     = runtime::absent("its prefix cache has no Device snapshot slots"),
+        .queue_prefetch       = runtime::kBuilt,
     };
     using Frontend          = qwen4::Frontend;
     using PreparedPrompt    = qwen4::PreparedPrompt;

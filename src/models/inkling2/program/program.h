@@ -539,11 +539,6 @@ public:
     [[nodiscard]] std::optional<ExpertCacheTotals> expert_cache_totals() const noexcept { return std::nullopt; }
     [[nodiscard]] HybridPrefixCacheStats hybrid_stats() const noexcept;
     [[nodiscard]] PhysicalUsageSnapshot physical_usage() const noexcept;
-    // No prefetch or tool-call hold is built.
-    [[nodiscard]] std::optional<std::uint32_t> hybrid_prefetch(const RequestBasePlan&, bool = false) {
-        return std::nullopt;
-    }
-    [[nodiscard]] std::uint32_t hybrid_prefetch_room() const noexcept { return 0; }
     // The Engine's reclaim for a shortage: the cache's unpinned Device blocks go (and those only in-flight Host writes
     // hold, once they land) until it is covered; whether any page was freed.
     [[nodiscard]] bool hybrid_reclaim(runtime::ContextResourceUsage shortage);
@@ -579,6 +574,7 @@ struct RuntimeTypes {
         .score_lookahead      = runtime::absent("not built"),
         .tap_retries          = runtime::absent("not built: a tap refused for room is skipped"),
         .device_snapshots     = runtime::absent("snapshots are taken straight to the Host"),
+        .queue_prefetch       = runtime::absent("not built: a binding restores what only the Host holds"),
     };
     using Frontend           = inkling2::Frontend;
     using PreparedPrompt     = inkling2::PreparedPrompt;

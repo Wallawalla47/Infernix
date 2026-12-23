@@ -13,6 +13,7 @@
 
 #include <concepts>
 #include <cstdint>
+#include <optional>
 #include <string_view>
 #include <utility>
 
@@ -42,6 +43,9 @@ struct ProgramFeatures {
     Feature tap_retries;
     // The prefix cache keeps snapshots in Device slots, with the counters of their refusals and evictions.
     Feature device_snapshots;
+    // Cached blocks that only the Host holds are copied to spare Device pages for a request still in the queue
+    // (hybrid_prefetch, hybrid_prefetch_room).
+    Feature queue_prefetch;
 };
 
 namespace detail {
@@ -64,6 +68,7 @@ struct ProgramFeatureCheck {
     using Program = typename Types::Program;
     using Handle  = typename Types::SequenceHandle;
     using Prompt  = typename Types::PreparedPrompt;
+    using Base    = typename Types::RequestBasePlan;
     using Stats   = decltype(std::declval<const Program&>().hybrid_stats());
 
     static constexpr const ProgramFeatures& kDeclared = Types::kFeatures;
@@ -91,6 +96,10 @@ struct ProgramFeatureCheck {
                   "the prefix cache has some of the Device slot counters: they would silently read 0");
     static_assert(detail::agrees(kDeclared.device_snapshots, detail::kDeviceSlotCounters<Stats> == 9),
                   "kFeatures.device_snapshots and the prefix cache's Device slot counters disagree");
+    static_assert(detail::agrees(kDeclared.queue_prefetch, requires(Program& p, const Base& base) {
+                      { p.hybrid_prefetch(base, true) } -> std::same_as<std::optional<std::uint32_t>>;
+                      { p.hybrid_prefetch_room() } -> std::same_as<std::uint32_t>;
+                  }), "kFeatures.queue_prefetch and Program::hybrid_prefetch disagree");
     static constexpr bool value = true;
 };
 
