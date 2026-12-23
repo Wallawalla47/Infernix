@@ -22,6 +22,11 @@ from urllib.parse import quote
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from tools.bench.artifact_parts import declared_parts  # noqa: E402
+
 MANIFEST_PATH = REPO_ROOT / "examples/cli/manifest.json"
 
 SPECULATIVE_MODES = {
@@ -766,10 +771,50 @@ def unmeasured_reason(record: dict[str, Any]) -> str | None:
     return None
 
 
+def executable_identity(serve: Path) -> dict[str, Any]:
+    """The infernix-serve a row was measured with, by content: the same build copied or touched is still the same, and
+    one rebuilt at the same path is not. (Everything of the product but the runtime DLLs is linked into it.)"""
+    digest = hashlib.sha256()
+    with serve.open("rb") as handle:
+        while block := handle.read(1 << 20):
+            digest.update(block)
+    return {"path": str(serve), "sha256": digest.hexdigest()}
+
+
+def artifact_identity(artifact: Path) -> list[dict[str, Any]]:
+    """The artifact's files, every continuation part its entry declares, by name, size and modification time."""
+    out = []
+    for path in [artifact, *(declared_parts(artifact) or [])]:
+        try:
+            stat = path.stat()
+        except OSError as exc:
+            raise CampaignError(f"cannot read the artifact's file {path}: {exc}") from exc
+        out.append({"name": path.name, "bytes": stat.st_size, "mtime_ns": stat.st_mtime_ns})
+    return out
+
+
+def foreign_reason(record: dict[str, Any], measured_with: dict[str, Any]) -> str | None:
+    """Why a stored row was not measured with this command's executable and artifact files, or None."""
+    recorded = record.get("measured_with")
+    if not isinstance(recorded, dict):
+        return "it does not record which infernix-serve and artifact files it was measured with"
+    serve = recorded.get("serve") or {}
+    if serve.get("sha256") != measured_with["serve"]["sha256"]:
+        return (f"it was measured with another infernix-serve ({serve.get('path')}, SHA-256 "
+                f"{str(serve.get('sha256'))[:12]}; now {measured_with['serve']['path']}, "
+                f"{measured_with['serve']['sha256'][:12]})")
+    if recorded.get("artifact_files") != measured_with["artifact_files"]:
+        return "it was measured with other artifact files (name, size, modification time)"
+    return None
+
+
 def load_existing_records(
     path: Path,
     expected_specs: dict[tuple[str, str, str, str, int], RunSpec],
+    measured_with: dict[str, dict[str, Any]] | None = None,
 ) -> dict[tuple[str, str, str, str, int], dict[str, Any]]:
+    """The finished rows of an earlier run of this campaign. `measured_with` is what the command measures each target
+    with now: a row of another build or artifact is refused, never pooled with new ones or reported as theirs."""
     records: dict[tuple[str, str, str, str, int], dict[str, Any]] = {}
     if not path.exists():
         return records
@@ -806,6 +851,13 @@ def load_existing_records(
                     raise CampaignError(
                         f"{path}:{line_number}: artifact path differs from the current command"
                     )
+                if measured_with is not None:
+                    foreign = foreign_reason(record, measured_with[spec.target])
+                    if foreign is not None:
+                        raise CampaignError(
+                            f"{path}:{line_number}: this result cannot be continued: {foreign}; use a new output "
+                            "directory (this one was not changed)"
+                        )
                 # The stored request is what was sent: a fixture edited under an unchanged name (its messages, output
                 # limit or thinking switch) is another workload, and its old rows must not stand in for it.
                 if record.get("request") != request_payload(spec.model_id, spec.fixture, spec.seed):
@@ -947,8 +999,13 @@ def run_block(
     records: dict[tuple[str, str, str, str, int], dict[str, Any]],
     completed_before_block: int,
     total: int,
+    measured_with: dict[str, Any] | None = None,
 ) -> None:
     first = block_specs[0]
+    if measured_with is not None and measured_with != {
+        "serve": executable_identity(serve), "artifact_files": artifact_identity(first.artifact)
+    }:
+        raise CampaignError(f"{serve} or {first.artifact} was replaced while the campaign ran: use a new output directory")
     server_log = (
         output_dir
         / "server"
@@ -1003,6 +1060,7 @@ def run_block(
                 last_request_id = request_id
                 record = build_result_record(spec, prefill_signature, payload, response, request_done)
                 record["artifact_size_bytes"] = artifact_bytes
+                record["measured_with"] = measured_with
                 append_record(run_handle, record)
                 records[spec.key] = record
                 completed = completed_before_block + block_index
@@ -1418,8 +1476,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     output_dir = args.output.expanduser().resolve()
     (output_dir / "server").mkdir(parents=True, exist_ok=True)
     run_path = output_dir / "run.jsonl"
+    serve_identity = executable_identity(serve)
+    measured_with = {
+        target: {"serve": serve_identity, "artifact_files": artifact_identity(path)} for target, path in artifacts
+    }
     with campaign_lock(output_dir):
-        records = load_existing_records(run_path, expected_specs)
+        records = load_existing_records(run_path, expected_specs, measured_with)
         print(f"resume state: {len(records)}/{total} formal request(s) complete", flush=True)
         end_open_line(run_path)
 
@@ -1447,6 +1509,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         records,
                         len(records),
                         total,
+                        measured_with[target],
                     )
 
     missing = set(expected_specs) - set(records)

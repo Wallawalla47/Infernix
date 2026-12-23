@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import dataclasses
+import os
 from pathlib import Path
 from argparse import Namespace
 import json
@@ -504,6 +505,65 @@ def test_resume_refuses_to_mix_rows_of_a_replaced_artifact(tmp_path: Path, monke
     old["artifact_size_bytes"] = 1000
     with pytest.raises(corpus.CampaignError, match="1000 bytes.*new output directory"):
         corpus.run_block(Path("serve"), [other], {}, tmp_path, 1, 0, None, {spec.key: old}, 1, 2)
+
+
+def test_an_output_directory_is_continued_only_by_the_build_and_artifact_that_filled_it(tmp_path, monkeypatch,
+                                                                                       capsys) -> None:
+    """IC-D27: a finished directory printed "block complete" for a new build and rewrote the summary from the old
+    build's rows."""
+    spec, payload, response, event, _ = result_fixture(tmp_path)
+    serve, artifact = tmp_path / "infernix-serve.exe", tmp_path / "m.infernix"
+    serve.write_bytes(b"build one")
+    artifact.write_bytes(b"weights")
+    spec = dataclasses.replace(spec, artifact=artifact.resolve())
+    second = dataclasses.replace(spec, seed=8)
+    measured, summaries = [], []
+
+    def run_block(serve_, block, fixtures, out, port, device, handle, records, done, total, measured_with=None):
+        for item in block:
+            record = build_result_record(spec, "sig", payload, response, event)
+            record.update(seed=item.seed, measured_with=measured_with,
+                          request=corpus.request_payload(item.model_id, item.fixture, item.seed))
+            if len(measured) == stop_after[0]:
+                raise corpus.CampaignError("interrupted")
+            measured.append(item.seed)
+            corpus.append_record(handle, record)
+            records[item.key] = record
+
+    monkeypatch.setattr(corpus, "run_block", run_block)
+    monkeypatch.setattr(corpus, "load_fixtures", dict)
+    monkeypatch.setattr(corpus, "build_specs", lambda *_a: [spec, second])
+    monkeypatch.setattr(corpus, "build_summary_rows", lambda *_a: [])
+    monkeypatch.setattr(corpus, "write_summaries", lambda *_a: summaries.append(1))
+    monkeypatch.setattr(corpus.os, "access", lambda *_a: True)
+    out = tmp_path / "out"
+    command = ["--serve", str(serve), "--artifact", f"{spec.target}={artifact}", "--output", str(out), "--mode",
+               spec.speculative_mode, "--sampling", spec.sampling_mode, "--kv-dtype", spec.kv_dtype]
+
+    stop_after = [1]
+    with pytest.raises(corpus.CampaignError, match="interrupted"):
+        corpus.main(command)
+    stop_after[0] = -1
+    os.utime(serve, ns=(1, 1))  # the same build, touched
+    assert corpus.main(command) == 0  # resumes: only the missing request is measured
+    assert measured == [spec.seed, 8] and len(summaries) == 1
+    assert corpus.main(command) == 0 and measured == [spec.seed, 8]
+    rows = (out / "run.jsonl").read_bytes()
+
+    serve.write_bytes(b"build two")
+    with pytest.raises(corpus.CampaignError, match="another infernix-serve.*new output directory"):
+        corpus.main(command)
+    serve.write_bytes(b"build one")
+    artifact.write_bytes(b"weights converted again")
+    with pytest.raises(corpus.CampaignError, match="other artifact files.*new output directory"):
+        corpus.main(command)
+    assert (out / "run.jsonl").read_bytes() == rows and len(summaries) == 2
+
+    # A directory of an earlier version does not say what it measured.
+    stripped = [{k: v for k, v in json.loads(line).items() if k != "measured_with"} for line in rows.splitlines()]
+    (out / "run.jsonl").write_text("".join(json.dumps(r) + "\n" for r in stripped), encoding="utf-8")
+    with pytest.raises(corpus.CampaignError, match="does not record which infernix-serve"):
+        corpus.main(command)
 
 
 def point_fixture(tmp_path: Path, concurrency_level: int = 2):

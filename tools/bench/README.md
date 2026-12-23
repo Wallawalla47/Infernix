@@ -271,7 +271,10 @@ Run commands with a selected Python 3.11 interpreter, as in the model-page repro
 Both serving runners accept `--kv-dtype bf16|int8|fp8|nvfp4|k8v4` (default: `int8`).
 Specify it explicitly when recording a new campaign; the Qwen3.8 performance profile uses
 `--kv-dtype fp8`. The runner verifies the loaded KV representation and records the selection in
-its results. A serial run cannot resume records collected with a different KV dtype.
+its results. An existing `--output` directory is continued: finished requests are not measured again. Each row records
+the `infernix-serve` it was measured with (by content) and the artifact's files (name, size, modification time), and a
+directory whose rows name another executable, other artifact files or another KV dtype, or name none (written before
+2026-12-23), is refused and left as it is. Use a new directory for another build.
 
 The serial runner writes `run.jsonl`, `summary.csv`, `summary.md`, and per-server logs under
 `server/`. JSONL contains the completed requests and responses; CSV/Markdown contain fixture and
