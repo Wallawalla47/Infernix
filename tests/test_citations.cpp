@@ -15,14 +15,19 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstddef>
+#include <cstdint>
 #include <cstdio>
 #include <functional>
 #include <iostream>
+#include <limits>
 #include <memory>
+#include <optional>
 #include <span>
 #include <string>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -823,6 +828,202 @@ int test_pdf() {
     return failures;
 }
 
+// The page images of a resolved request as "WxH", in prompt order, from the raw RGB container's header (decode.h).
+std::vector<std::string> page_sizes(const DocumentResolution& resolution) {
+    std::vector<std::string> sizes;
+    for (const ChatTurn& turn : resolution.request->messages) {
+        for (const ContentPart& part : turn.content) {
+            if (part.source.media_type != kPdfPageImageMediaType) { continue; }
+            const auto side = [&](std::size_t at) {
+                std::uint32_t value = 0;
+                for (std::size_t i = 0; i < 4; ++i) { value |= std::uint32_t{part.source.bytes.at(at + i)} << (8U * i); }
+                return value;
+            };
+            sizes.push_back(std::to_string(side(8)) + "x" + std::to_string(side(12)));
+        }
+    }
+    return sizes;
+}
+
+// A user turn with one image or video of these bytes.
+ChatTurn media_turn(ContentKind kind, std::vector<std::uint8_t> bytes) {
+    ContentPart part;
+    part.kind              = kind;
+    part.type_raw          = kind == ContentKind::Image ? "image_url" : "video_url";
+    part.source.kind       = infernix::product::media_acquire::SourceKind::Bytes;
+    part.source.media_type = kind == ContentKind::Image ? "image/png" : "video/mp4";
+    part.source.bytes      = std::move(bytes);
+    ChatTurn turn;
+    turn.role = infernix::ChatRole::User;
+    turn.content.push_back(std::move(part));
+    return turn;
+}
+
+// The start of a PNG of width x height: its headers, which are all the sizing reads.
+std::vector<std::uint8_t> png_header(std::uint32_t width, std::uint32_t height) {
+    std::vector<std::uint8_t> bytes{0x89, 'P', 'N', 'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, 'I', 'H', 'D', 'R'};
+    for (const std::uint32_t side : {width, height}) {
+        for (int shift = 24; shift >= 0; shift -= 8) { bytes.push_back(static_cast<std::uint8_t>(side >> shift)); }
+    }
+    return bytes;
+}
+
+// IC-D1: a long PDF's pages keep their sizes while the request's media fit the prompt's vision tokens, and make room
+// for the other images and videos where they do not, in steps. The limits are the Qwen models': 32,768 vision tokens a
+// prompt at a context of 131,072. A 1920 x 1080 screenshot takes 2,040 of them, 32 Letter pages 32,256.
+int test_pdf_pages_beside_media() {
+    if (!infernix::media::pdf::available()) { return 0; }
+    constexpr std::uint64_t kVisionTokens = 32'768;
+    constexpr std::uint64_t kContext      = 131'072;
+    using Sizes                           = std::vector<std::string>;
+    infernix::serve::PdfCache cache(infernix::serve::kPdfCacheBytes);
+    int acquired = 0;
+    const auto options_with = [&](bool limited, std::uint64_t page_token_limit) {
+        DocumentResolveOptions options = pdf_options(kVisionTokens, kContext);
+        options.cache                  = &cache;
+        options.page_token_limit       = page_token_limit;
+        options.acquire                = [&](const infernix::product::media_acquire::Source& source) {
+            ++acquired;
+            return source.bytes;
+        };
+        if (limited) {
+            options.vision.image_tokens = [](const infernix::VisionImageBudget& budget, int width, int height,
+                                             std::uint32_t) {
+                const auto cells = [&](int side) {
+                    return (static_cast<std::uint64_t>(side) + budget.token_edge / 2U) / budget.token_edge;
+                };
+                return cells(width) * cells(height);
+            };
+        }
+        return options;
+    };
+    constexpr std::uint64_t kNoLimit = std::numeric_limits<std::uint64_t>::max();
+    const auto resolve = [&](const GenerationRequest& request) {
+        return resolve_documents(request, options_with(true, kNoLimit));
+    };
+    // The sizes without the rule: what the pages get by what precedes them alone.
+    const auto unshrunk = [&](const GenerationRequest& request) {
+        return page_sizes(resolve_documents(request, options_with(false, kNoLimit)));
+    };
+    int failures                         = 0;
+    const GenerationRequest alone        = pdf_request({make_pdf(std::vector<std::string>(32, "Page."))}, false);
+    const std::vector<std::uint8_t> icon = png_header(256, 256);
+    const std::vector<std::uint8_t> shot = png_header(1920, 1080);
+
+    // Alone, and beside media that fit, before or after it: the sizes stay.
+    acquired                      = 0;
+    const DocumentResolution only = resolve(alone);
+    failures += check(page_sizes(only) == Sizes(32, "896x1152") && only.page_tokens == 32'256 && acquired == 1,
+                      "a PDF alone did not keep its page sizes, or read more than the PDF");
+    GenerationRequest icon_after = alone;
+    icon_after.messages.push_back(media_turn(ContentKind::Image, icon));
+    failures += check(page_sizes(resolve(icon_after)) == Sizes(32, "896x1152"),
+                      "an image that fits beside a PDF changed the PDF's page sizes");
+    GenerationRequest icon_before = alone;
+    icon_before.messages.insert(icon_before.messages.begin(), media_turn(ContentKind::Image, icon));
+    const Sizes before = page_sizes(resolve(icon_before));
+    failures += check(before.size() == 32 && before == unshrunk(icon_before),
+                      "an image that fits before a PDF changed the PDF's page sizes");
+
+    // A screenshot in a later turn makes the pages shrink instead of taking the prompt over its vision tokens. Its bytes
+    // are read once, and the translation takes them.
+    GenerationRequest with_shot = alone;
+    with_shot.messages.push_back(media_turn(ContentKind::Image, shot));
+    acquired                       = 0;
+    const DocumentResolution shrunk = resolve(with_shot);
+    const ContentPart& kept         = shrunk.request->messages.back().content.back();
+    failures += check(page_sizes(shrunk) == Sizes(32, "832x1088") && shrunk.page_tokens == 28'288 &&
+                          shrunk.page_tokens + 2'040 <= kVisionTokens && !shrunk.unsized_media,
+                      "a screenshot after a long PDF did not make its pages shrink to fit");
+    failures += check(acquired == 2 && kept.charged && kept.source.bytes == shot,
+                      "the screenshot was not read once and handed on");
+    // Large screenshots before the PDF, which its budget counts at 1,024 tokens each: twelve of them take 24,480.
+    GenerationRequest shots_before = alone;
+    for (int shot_index = 0; shot_index < 12; ++shot_index) {
+        shots_before.messages.insert(shots_before.messages.begin(), media_turn(ContentKind::Image, shot));
+    }
+    const DocumentResolution fitted = resolve(shots_before);
+    failures += check(page_sizes(fitted).size() == 32 && fitted.page_tokens + 12 * 2'040 <= kVisionTokens,
+                      "screenshots before a long PDF leave the prompt over its vision tokens");
+
+    // One more screenshot every turn: the sizes change on every second turn, down to the smallest page, and stay when
+    // not even that fits (the processor then refuses the prompt).
+    GenerationRequest conversation = alone;
+    Sizes last                     = page_sizes(only);
+    int changes                    = 0;
+    for (int turn = 1; turn <= 16; ++turn) {
+        conversation.messages.push_back(media_turn(ContentKind::Image, shot));
+        const DocumentResolution step = resolve(conversation);
+        const Sizes sizes             = page_sizes(step);
+        const bool fits = step.page_tokens + static_cast<std::uint64_t>(turn) * 2'040 <= kVisionTokens;
+        failures += check(sizes.size() == 32 && fits == (turn <= 15),
+                          "turn " + std::to_string(turn) + ": " + std::to_string(step.page_tokens) + " page tokens");
+        if (turn == 15) { failures += check(sizes == Sizes(32, "256x256"), "the last pages are not the smallest"); }
+        if (turn == 16) { failures += check(sizes == page_sizes(only), "pages shrank although they cannot fit"); }
+        if (turn <= 15 && sizes != last) { ++changes; }
+        last = sizes;
+    }
+    failures += check(changes == 8, "15 screenshots changed the page sizes " + std::to_string(changes) + " times, not 8");
+
+    // Without a PDF nothing is read, nor for a model without a vision limit of its own.
+    GenerationRequest text_document;
+    text_document.messages.push_back(media_turn(ContentKind::Image, shot));
+    ContentPart note;
+    note.kind     = ContentKind::Document;
+    note.document = std::make_shared<DocumentSource>(DocumentSource{.text = "A note."});
+    text_document.messages.back().content.push_back(note);
+    acquired = 0;
+    (void)resolve(text_document);
+    failures += check(acquired == 0, "an image beside a text document was read to size pages");
+    acquired = 0;
+    failures += check(unshrunk(with_shot) == Sizes(32, "896x1152") && acquired == 1,
+                      "a model without a vision limit had its pages shrunk, or its image read twice");
+
+    // A video, whose tokens only the processor knows: the prompt is prepared again a step smaller until it fits.
+    GenerationRequest with_video = alone;
+    with_video.messages.push_back(media_turn(ContentKind::Video, {1, 2, 3}));
+    int attempts = 0;
+    const auto prepare_beside = [&](std::uint64_t video_tokens) {
+        attempts = 0;
+        return infernix::serve::prepare_with_fitting_pages(
+            [&](std::uint64_t limit) { return resolve_documents(with_video, options_with(true, limit)); },
+            [&](const DocumentResolution& documents) {
+                ++attempts;
+                const std::uint64_t total = documents.page_tokens + video_tokens;
+                if (total > kVisionTokens) {
+                    throw infernix::RequestError(infernix::ContextLengthDetails{
+                        .prompt_tokens = total - 1U, .max_context = kVisionTokens, .exact = false, .vision = true});
+                }
+                return documents.page_tokens;
+            });
+    };
+    failures += check(prepare_beside(500) == 32'256 && attempts == 1, "a video that fits changed the pages");
+    const std::uint64_t beside_video = prepare_beside(9'000);
+    failures += check(beside_video == 19'712 && attempts == 4,
+                      "pages beside a video of 9,000 tokens took " + std::to_string(beside_video) + " tokens after " +
+                          std::to_string(attempts) + " attempts");
+    std::optional<infernix::ContextLengthDetails> refused;
+    try {
+        (void)prepare_beside(32'700);
+    } catch (const infernix::RequestError& error) { refused = error.context_length(); }
+    failures += check(refused && refused->vision && attempts == 9,
+                      "a video that leaves no room for the smallest pages: " + std::to_string(attempts) + " attempts");
+    // Another refusal is not retried.
+    attempts     = 0;
+    bool overrun = false;
+    try {
+        (void)infernix::serve::prepare_with_fitting_pages(
+            [&](std::uint64_t limit) { return resolve_documents(with_video, options_with(true, limit)); },
+            [&](const DocumentResolution&) -> int {
+                ++attempts;
+                throw infernix::RequestError(
+                    infernix::ContextLengthDetails{.prompt_tokens = 200'000, .max_context = 131'072});
+            });
+    } catch (const infernix::RequestError&) { overrun = true; }
+    failures += check(overrun && attempts == 1, "a prompt over the context was prepared again with smaller pages");
+    return failures;
+}
+
 // DR-057, 144, 145, 220, 221, 264, 281, 677 and 936: empty and reversed ranges, Unicode whitespace, blank-line and
 // CR-only paragraph breaks, a quotation the document no longer holds, and CJK punctuation inside a cite tag.
 int test_citation_boundaries() {
@@ -904,6 +1105,7 @@ int main() {
     failures += test_history_identity();
     failures += test_render_size();
     failures += test_pdf();
+    failures += test_pdf_pages_beside_media();
     failures += test_pdf_cache_concurrent_render();
     if (failures != 0) {
         std::cerr << failures << " citation check(s) failed\n";

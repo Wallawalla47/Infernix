@@ -173,7 +173,7 @@ struct PreparedRequest {
     double acquisition_seconds = 0.0;
     PromptPreparationStats preparation;
     int prompt_tokens    = 0;
-    // Display size of each submitted media item, in prompt order.
+    // Display size of each image and video the client sent, in prompt order (a PDF's page images are not among them).
     std::vector<infernix::MediaGeometry> media;
     bool enable_thinking = true;
     std::optional<std::uint32_t> thinking_budget;

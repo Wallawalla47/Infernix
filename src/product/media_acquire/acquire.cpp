@@ -159,8 +159,9 @@ bool private_address(const sockaddr* address) {
 
 struct UrlParts {
     std::string scheme;
-    std::string host;
+    std::string host; // an IPv6 address without the URL's brackets
     std::string port;
+    bool ipv6_literal = false;
 };
 
 std::string curlu_part(CURLU* url, CURLUPart part, unsigned flags = 0) {
@@ -186,6 +187,11 @@ UrlParts parse_url(std::string_view value) {
     if ((out.scheme != "http" && out.scheme != "https") || out.host.empty() || out.port.empty() ||
         !user.empty()) {
         throw std::invalid_argument("media URL must be credential-free HTTP(S)");
+    }
+    // libcurl gives an IPv6 address in the URL's brackets, which glibc's getaddrinfo does not take (IC-D43).
+    if (out.host.size() > 2 && out.host.front() == '[' && out.host.back() == ']') {
+        out.host         = out.host.substr(1, out.host.size() - 2);
+        out.ipv6_literal = true;
     }
     return out;
 }
@@ -217,8 +223,9 @@ std::vector<std::string> resolve_public(const UrlParts& url, const Policy& polic
         addrinfo* raw  = nullptr;
     };
     const auto lookup = std::make_shared<Lookup>();
-    std::thread([lookup, host = url.host, port = url.port] {
+    std::thread([lookup, host = url.host, port = url.port, numeric = url.ipv6_literal] {
         addrinfo hints{};
+        hints.ai_flags    = numeric ? AI_NUMERICHOST : 0;
         hints.ai_family   = AF_UNSPEC;
         hints.ai_socktype = SOCK_STREAM;
         addrinfo* found   = nullptr;
@@ -356,16 +363,18 @@ std::vector<std::uint8_t> fetch_url(std::string url, const Policy& policy) {
         const std::vector<std::string> ips = resolve_public(parts, policy);
         check_control(policy);
         // libcurl connects to these addresses only, trying the next when one cannot be reached, within the transfer's
-        // own connect and total limits.
-        std::string resolve = parts.host + ":" + parts.port + ":";
-        for (std::size_t i = 0; i < ips.size(); ++i) {
-            if (i != 0) { resolve += ","; }
-            resolve += ips[i].find(':') == std::string::npos ? ips[i] : "[" + ips[i] + "]";
+        // own connect and total limits. A URL that holds an IPv6 address names no host to pin: libcurl connects to
+        // that address, which resolve_public checked, and a libcurl before 8.13 takes no such host in this list.
+        std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> resolve_list(nullptr, curl_slist_free_all);
+        if (!parts.ipv6_literal) {
+            std::string resolve = parts.host + ":" + parts.port + ":";
+            for (std::size_t i = 0; i < ips.size(); ++i) {
+                if (i != 0) { resolve += ","; }
+                resolve += ips[i].find(':') == std::string::npos ? ips[i] : "[" + ips[i] + "]";
+            }
+            resolve_list.reset(curl_slist_append(nullptr, resolve.c_str()));
+            if (!resolve_list) { throw std::bad_alloc(); }
         }
-        curl_slist* resolve_list = curl_slist_append(nullptr, resolve.c_str());
-        if (resolve_list == nullptr) { throw std::bad_alloc(); }
-        std::unique_ptr<curl_slist, decltype(&curl_slist_free_all)> resolve_guard(
-            resolve_list, curl_slist_free_all);
         std::unique_ptr<CURL, decltype(&curl_easy_cleanup)> curl(curl_easy_init(),
                                                                  curl_easy_cleanup);
         if (!curl) { throw std::runtime_error("failed to create libcurl handle"); }
@@ -385,7 +394,7 @@ std::vector<std::uint8_t> fetch_url(std::string url, const Policy& policy) {
         curl_easy_setopt(curl.get(), CURLOPT_SSL_VERIFYPEER, 1L);
         curl_easy_setopt(curl.get(), CURLOPT_SSL_VERIFYHOST, 2L);
         curl_easy_setopt(curl.get(), CURLOPT_PROXY, "");
-        curl_easy_setopt(curl.get(), CURLOPT_RESOLVE, resolve_list);
+        if (resolve_list) { curl_easy_setopt(curl.get(), CURLOPT_RESOLVE, resolve_list.get()); }
         curl_easy_setopt(curl.get(), CURLOPT_WRITEFUNCTION, curl_write);
         curl_easy_setopt(curl.get(), CURLOPT_WRITEDATA, &transfer);
         curl_easy_setopt(curl.get(), CURLOPT_NOPROGRESS, 0L);

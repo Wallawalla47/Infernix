@@ -3,6 +3,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -88,6 +89,10 @@ VideoInfo inspect_video(std::span<const std::uint8_t> bytes, const Policy& polic
                         double target_fps, int min_frames, int max_frames);
 
 Image decode_image(std::span<const std::uint8_t> bytes, const Policy& policy);
+
+// The displayed size of a PNG or JPEG from its headers alone, nothing decoded or validated: inspect_image's for every
+// image that one accepts. nullopt for another format or a header that gives no size.
+[[nodiscard]] std::optional<ImageInfo> read_image_size(std::span<const std::uint8_t> bytes);
 
 // Uncompressed RGB in Infernix's own container, for an image a caller renders itself (a PDF page): the 8 bytes
 // "IFXRGB24", the width and the height (32-bit little-endian), then width * height * 3 bytes, row-major.

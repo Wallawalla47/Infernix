@@ -19,6 +19,7 @@
 #include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -278,9 +279,11 @@ infernix::OwnedMedia acquire_media(const ContentPart& part, Clock::time_point de
                                    std::size_t& remaining_bytes,
                                    std::uint32_t retry_after_seconds) {
     // A rendered PDF page is bounded by the vision budget; the PDF's own bytes were charged already.
-    std::size_t derived_budget = infernix::kMaximumPromptMediaBytes;
+    // So were those of an image or video resolve_documents read.
+    std::size_t uncharged_budget           = infernix::kMaximumPromptMediaBytes;
     std::vector<std::uint8_t> source_bytes = acquire_source_bytes(
-        part.source, deadline, is_cancelled, part.derived ? derived_budget : remaining_bytes, retry_after_seconds);
+        part.source, deadline, is_cancelled, part.derived || part.charged ? uncharged_budget : remaining_bytes,
+        retry_after_seconds);
     infernix::OwnedMedia media;
     media.kind =
         part.kind == ContentKind::Image ? infernix::MediaKind::Image : infernix::MediaKind::Video;
@@ -324,18 +327,37 @@ void check_preparation_control(Clock::time_point deadline,
     }
 }
 
+// What a request's remote and file sources held, by source, kept while the request may be resolved again
+// (prepare_with_fitting_pages), so that each is fetched once.
+using FetchedSources = std::unordered_map<const infernix::product::media_acquire::Source*, std::vector<std::uint8_t>>;
+
 // The request's documents resolved (documents.h): their bytes charged to the media budget, PDF pages read
-// under the deadline and cancellation.
+// under the deadline and cancellation, their images within `page_token_limit`.
 DocumentResolution resolve_request_documents(const GenerationRequest& request, const infernix::Engine& engine,
                                              PdfCache& cache, Clock::time_point deadline,
                                              const std::function<bool()>& is_cancelled,
-                                             std::size_t& remaining_media_bytes, std::uint32_t retry_after_seconds) {
+                                             std::size_t& remaining_media_bytes, std::uint32_t retry_after_seconds,
+                                             std::uint64_t page_token_limit, FetchedSources& fetched) {
     if (!has_documents(request)) { return {}; }
     DocumentResolveOptions options;
-    options.vision      = engine.vision_image_budget();
-    options.max_context = engine.options().max_context;
-    options.acquire = [&](const infernix::product::media_acquire::Source& source) {
-        return acquire_source_bytes(source, deadline, is_cancelled, remaining_media_bytes, retry_after_seconds);
+    options.vision           = engine.vision_image_budget();
+    options.max_context      = engine.options().max_context;
+    options.page_token_limit = page_token_limit;
+    // Only a request with media of its own beside its PDFs is ever resolved twice.
+    const bool keep = options.vision.image_tokens != nullptr && request.media_item_count() != 0;
+    options.acquire = [&, keep](const infernix::product::media_acquire::Source& source) {
+        using infernix::product::media_acquire::SourceKind;
+        if (!keep || (source.kind != SourceKind::Url && source.kind != SourceKind::Path)) {
+            return acquire_source_bytes(source, deadline, is_cancelled, remaining_media_bytes, retry_after_seconds);
+        }
+        if (const auto held = fetched.find(&source); held != fetched.end()) {
+            remaining_media_bytes -= std::min(remaining_media_bytes, held->second.size());
+            return held->second;
+        }
+        return fetched
+            .emplace(&source, acquire_source_bytes(source, deadline, is_cancelled, remaining_media_bytes,
+                                                   retry_after_seconds))
+            .first->second;
     };
     options.checkpoint = [&] { check_preparation_control(deadline, is_cancelled, retry_after_seconds); };
     options.cache      = &cache;
@@ -672,41 +694,49 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
 
     try {
         const auto acquisition_started = Clock::now();
-        std::size_t remaining_media_bytes =
-            std::min(options_.max_request_bytes, infernix::kMaximumPromptMediaBytes);
-        DocumentResolution documents =
-            resolve_request_documents(request, *engine_, *pdf_cache_, prepared.lifetime->deadline, is_cancelled,
-                                      remaining_media_bytes, queue_retry_after_seconds());
-        prepared.citations             = std::move(documents.citations);
-        const GenerationRequest& lowered = documents.request ? *documents.request : request;
-        const bool lowered_has_media     = lowered.media_item_count() != 0;
-        infernix::PromptInput input =
-            to_prompt_input(lowered, semantics, [&](const ContentPart& part) {
-                return acquire_media(part, prepared.lifetime->deadline, is_cancelled,
-                                     remaining_media_bytes, queue_retry_after_seconds());
-            });
-        prepared.acquisition_seconds =
-            std::chrono::duration<double>(Clock::now() - acquisition_started).count();
-        check_preparation_control(prepared.lifetime->deadline, is_cancelled,
-                                  queue_retry_after_seconds());
-        // Idle-time prefill of the finished turn (hybrid-prefix-cache-spec §7.9): a text chat whose
-        // next request appends to it keeps its lowered conversation for run().
-        const auto& cache = engine_->options().context_cache;
-        if (cache_participation == CacheParticipation::ReadWrite && cache.enabled &&
-            cache.hybrid.next_turn_prefill_quiet.value_or(std::chrono::milliseconds{0}).count() > 0 &&
-            request.continuation == infernix::PromptContinuationMode::NewAssistantTurn &&
-            !lowered_has_media && request.readout_tokens.empty() &&
-            request.token_constraint.empty() && !request.ignore_eos && request.max_tokens > 0) {
-            // Optional: a copy refused for memory leaves only the warming out, never the request (RX-1259).
-            try {
-                prepared.next_turn = input;
-            } catch (const std::bad_alloc&) { prepared.next_turn.reset(); }
-        }
-        const PreparationControl control{
-            .deadline     = prepared.lifetime->deadline,
-            .cancellation = CancellationView(is_cancelled),
+        std::size_t remaining_media_bytes = 0;
+        FetchedSources fetched;
+        const auto resolve = [&](std::uint64_t page_token_limit) {
+            remaining_media_bytes = std::min(options_.max_request_bytes, infernix::kMaximumPromptMediaBytes);
+            return resolve_request_documents(request, *engine_, *pdf_cache_, prepared.lifetime->deadline, is_cancelled,
+                                             remaining_media_bytes, queue_retry_after_seconds(), page_token_limit,
+                                             fetched);
         };
-        infernix::PreparedPrompt prompt = engine_->prepare(std::move(input), control);
+        const auto prepare_prompt = [&](const DocumentResolution& documents) {
+            prepared.citations               = documents.citations;
+            const GenerationRequest& lowered = documents.request ? *documents.request : request;
+            const bool lowered_has_media     = lowered.media_item_count() != 0;
+            infernix::PromptInput input =
+                to_prompt_input(lowered, semantics, [&](const ContentPart& part) {
+                    return acquire_media(part, prepared.lifetime->deadline, is_cancelled,
+                                         remaining_media_bytes, queue_retry_after_seconds());
+                });
+            prepared.acquisition_seconds =
+                std::chrono::duration<double>(Clock::now() - acquisition_started).count();
+            check_preparation_control(prepared.lifetime->deadline, is_cancelled,
+                                      queue_retry_after_seconds());
+            // Idle-time prefill of the finished turn (hybrid-prefix-cache-spec §7.9): a text chat whose
+            // next request appends to it keeps its lowered conversation for run().
+            const auto& cache = engine_->options().context_cache;
+            if (cache_participation == CacheParticipation::ReadWrite && cache.enabled &&
+                cache.hybrid.next_turn_prefill_quiet.value_or(std::chrono::milliseconds{0}).count() > 0 &&
+                request.continuation == infernix::PromptContinuationMode::NewAssistantTurn &&
+                !lowered_has_media && request.readout_tokens.empty() &&
+                request.token_constraint.empty() && !request.ignore_eos && request.max_tokens > 0) {
+                // Optional: a copy refused for memory leaves only the warming out, never the request (RX-1259).
+                try {
+                    prepared.next_turn = input;
+                } catch (const std::bad_alloc&) { prepared.next_turn.reset(); }
+            }
+            const PreparationControl control{
+                .deadline     = prepared.lifetime->deadline,
+                .cancellation = CancellationView(is_cancelled),
+            };
+            infernix::PreparedPrompt prompt = engine_->prepare(std::move(input), control);
+            prepared.media                  = submitted_media(lowered, prompt.summary().media);
+            return prompt;
+        };
+        infernix::PreparedPrompt prompt = prepare_with_fitting_pages(resolve, prepare_prompt);
         check_preparation_control(prepared.lifetime->deadline, is_cancelled,
                                   queue_retry_after_seconds());
         const SettledThinking thinking =
@@ -740,7 +770,6 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
                     prepared.prompt_4grams.end());
             }
         }
-        prepared.media                   = prompt.summary().media;
         prepared.preparation             = prompt.preparation_stats();
         prepared.service_prepare_seconds = std::max(
             0.0, std::chrono::duration<double>(Clock::now() - prepared.lifetime->started).count() -
@@ -802,22 +831,29 @@ int GenerationService::count_prompt_tokens(const GenerationRequest& request,
     const Clock::time_point deadline        = lifetime->deadline;
     const ResolvedPromptSemantics semantics = resolve_prompt_semantics(request, options_);
     try {
-        std::size_t remaining_media_bytes =
-            std::min(options_.max_request_bytes, infernix::kMaximumPromptMediaBytes);
-        const DocumentResolution documents = resolve_request_documents(
-            request, *engine_, *pdf_cache_, deadline, is_cancelled, remaining_media_bytes, queue_retry_after_seconds());
-        infernix::PromptInput input =
-            to_prompt_input(documents.request ? *documents.request : request, semantics, [&](const ContentPart& part) {
-                return acquire_media(part, deadline, is_cancelled, remaining_media_bytes,
-                                     queue_retry_after_seconds());
-            });
-        check_preparation_control(deadline, is_cancelled, queue_retry_after_seconds());
-        const PreparationControl control{
-            .deadline     = deadline,
-            .cancellation = CancellationView(is_cancelled),
+        std::size_t remaining_media_bytes = 0;
+        FetchedSources fetched;
+        const auto resolve = [&](std::uint64_t page_token_limit) {
+            remaining_media_bytes = std::min(options_.max_request_bytes, infernix::kMaximumPromptMediaBytes);
+            return resolve_request_documents(request, *engine_, *pdf_cache_, deadline, is_cancelled,
+                                             remaining_media_bytes, queue_retry_after_seconds(), page_token_limit,
+                                             fetched);
         };
-        const int prompt_tokens =
-            static_cast<int>(engine_->count_tokens(std::move(input), control));
+        const auto count = [&](const DocumentResolution& documents) {
+            infernix::PromptInput input = to_prompt_input(
+                documents.request ? *documents.request : request, semantics, [&](const ContentPart& part) {
+                    return acquire_media(part, deadline, is_cancelled, remaining_media_bytes,
+                                         queue_retry_after_seconds());
+                });
+            check_preparation_control(deadline, is_cancelled, queue_retry_after_seconds());
+            const PreparationControl control{
+                .deadline     = deadline,
+                .cancellation = CancellationView(is_cancelled),
+            };
+            return static_cast<int>(engine_->count_tokens(std::move(input), control));
+        };
+        // The pages as Messages would send them, so the count is that prompt's.
+        const int prompt_tokens = prepare_with_fitting_pages(resolve, count);
         check_preparation_control(deadline, is_cancelled, queue_retry_after_seconds());
         return prompt_tokens;
     } catch (const ApiException&) { throw; } catch (const infernix::RequestError& exception) {

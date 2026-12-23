@@ -290,6 +290,10 @@ void expect_image(std::span<const std::uint8_t> encoded, int width, int height,
         image.height != height || image.rgb.size() != expected.size()) {
         throw std::runtime_error(std::string(name) + ": JPEG geometry mismatch");
     }
+    const auto header = infernix::media::decode::read_image_size(encoded);
+    if (!header || header->width != width || header->height != height) {
+        throw std::runtime_error(std::string(name) + ": the size read from the JPEG's headers differs");
+    }
     for (std::size_t i = 0; i < expected.size(); ++i) {
         if (image.rgb[i] != expected[i]) {
             throw std::runtime_error(std::string(name) + ": JPEG RGB mismatch at byte " +
@@ -1401,6 +1405,13 @@ void test_png_exif_orientation() {
         const Image image    = decode_image(bytes, {});
         if (info.width != width || info.height != height || image.width != width || image.height != height) {
             throw std::runtime_error(label + ": wrong geometry");
+        }
+        const auto header = read_image_size(bytes);
+        if (!header || header->width != width || header->height != height) {
+            throw std::runtime_error(label + ": the size read from the headers differs");
+        }
+        if (read_image_size(bytes.first(20))) {
+            throw std::runtime_error(label + ": a PNG cut inside its header gave a size");
         }
         const auto& pixels = expected[static_cast<std::size_t>(orientation - 1)];
         if (image.rgb.size() != pixels.size() || !std::equal(pixels.begin(), pixels.end(), image.rgb.begin())) {

@@ -106,7 +106,10 @@ struct PartWriter {
 struct PdfInput {
     std::vector<std::uint8_t> bytes;
     std::shared_ptr<const std::vector<media::pdf::PageText>> text;
-    std::vector<PdfPageImage> images; // per page, null for a page without an image
+    std::vector<media::pdf::RenderSize> sizes; // per page, 0 x 0 for a page without an image
+    std::vector<PdfPageImage> images;          // per page, null for a page without an image
+    std::size_t media_before = 0;              // the images and videos ahead of it in the request
+    std::uint64_t uses       = 1;              // the parts that hold it
 };
 
 void append_header(std::string& text, const DocumentSource& document, std::string_view title) {
@@ -154,7 +157,10 @@ void append_blocks(std::string& out, const std::vector<std::string>& blocks, Cit
 // The page-image budget, spent in request order (documents.h).
 class PageImageBudget {
 public:
-    explicit PageImageBudget(const DocumentResolveOptions& options) : vision_(options.vision) {
+    // `limit`: the most the pages may take together, whatever stands before them.
+    explicit PageImageBudget(const DocumentResolveOptions& options,
+                             std::uint64_t limit = std::numeric_limits<std::uint64_t>::max())
+        : vision_(options.vision), limit_(limit) {
         if (vision_.prompt_tokens == 0 || vision_.token_edge == 0) { return; }
         token_pixels_ = std::uint64_t{vision_.token_edge} * vision_.token_edge;
         min_tokens_   = std::max<std::uint64_t>(1, (vision_.min_pixels + token_pixels_ - 1U) / token_pixels_);
@@ -169,51 +175,134 @@ public:
     std::vector<media::pdf::RenderSize> allocate(const std::vector<media::pdf::PageText>& pages) {
         std::vector<media::pdf::RenderSize> sizes(pages.size());
         if (token_pixels_ == 0 || pages.empty()) { return sizes; }
+        std::uint64_t remaining = std::min(remaining_, limit_);
         std::vector<std::size_t> chosen(pages.size());
         for (std::size_t page = 0; page < pages.size(); ++page) { chosen[page] = page; }
         std::size_t page_quota = chosen.size(); // pages that may be rendered, counted as they are accepted
-        std::uint64_t tokens = std::min(kPdfPageVisionTokens, remaining_ / pages.size());
+        std::uint64_t tokens = std::min(kPdfPageVisionTokens, remaining / pages.size());
         if (tokens < min_tokens_) {
             // Too little for every page: the pages without a text layer first, the others none.
             chosen.erase(std::remove_if(chosen.begin(), chosen.end(),
                                         [&](std::size_t page) { return !is_blank(pages[page].text); }),
                          chosen.end());
             if (chosen.empty()) { return sizes; }
-            tokens = std::min(kPdfPageVisionTokens, remaining_ / chosen.size());
+            tokens = std::min(kPdfPageVisionTokens, remaining / chosen.size());
             if (tokens < min_tokens_) {
                 // Only so many pages fit at the least size; they are the first that can be rendered at all, so
                 // a page whose geometry gives no size does not spend a place.
-                page_quota = remaining_ / min_tokens_;
+                page_quota = remaining / min_tokens_;
                 tokens     = min_tokens_;
             }
         }
         if (vision_.max_pixels != 0) { tokens = std::min(tokens, vision_.max_pixels / token_pixels_); }
         if (tokens < min_tokens_) { return sizes; }
-        const media::pdf::RenderPolicy policy{.max_pixels       = tokens * token_pixels_,
-                                              .min_pixels       = vision_.min_pixels,
-                                              .edge_multiple    = vision_.token_edge,
-                                              .max_points_scale = 2.0};
         std::size_t accepted = 0;
         for (const std::size_t page : chosen) {
             if (accepted >= page_quota) { break; }
-            const media::pdf::RenderSize size =
-                media::pdf::render_size(pages[page].width_points, pages[page].height_points, policy);
-            const std::uint64_t used =
-                (static_cast<std::uint64_t>(size.width) * static_cast<std::uint64_t>(size.height)) / token_pixels_;
-            if (size.width == 0 || used > remaining_) { continue; }
+            const media::pdf::RenderSize size = page_size(pages[page], tokens);
+            const std::uint64_t used          = tokens_of(size);
+            if (size.width == 0 || used > remaining) { continue; }
             sizes[page] = size;
+            remaining -= used;
             remaining_ -= used;
+            limit_ -= used;
             ++accepted;
         }
         return sizes;
     }
 
+    // The least size a page can have, 0 x 0 when its shape allows none.
+    [[nodiscard]] media::pdf::RenderSize smallest(const media::pdf::PageText& page) const {
+        return page_size(page, min_tokens_);
+    }
+
+    [[nodiscard]] std::uint64_t tokens_of(const media::pdf::RenderSize& size) const noexcept {
+        if (token_pixels_ == 0) { return 0; }
+        return (static_cast<std::uint64_t>(size.width) * static_cast<std::uint64_t>(size.height)) / token_pixels_;
+    }
+
 private:
+    [[nodiscard]] media::pdf::RenderSize page_size(const media::pdf::PageText& page, std::uint64_t tokens) const {
+        const media::pdf::RenderPolicy policy{.max_pixels       = tokens * token_pixels_,
+                                              .min_pixels       = vision_.min_pixels,
+                                              .edge_multiple    = vision_.token_edge,
+                                              .max_points_scale = 2.0};
+        return media::pdf::render_size(page.width_points, page.height_points, policy);
+    }
+
     VisionImageBudget vision_;
+    std::uint64_t limit_        = 0; // what is left of the limit
     std::uint64_t token_pixels_ = 0;
     std::uint64_t min_tokens_   = 0;
     std::uint64_t remaining_    = 0;
 };
+
+// Shrinks the page images of `pdfs` (in request order) where they and the request's other images and videos `others`
+// do not fit the prompt's vision tokens together (documents.h). Gives the media's bytes, in request order.
+std::vector<std::vector<std::uint8_t>> fit_pages_beside_media(const std::vector<PdfInput*>& pdfs,
+                                                              const std::vector<const ContentPart*>& others,
+                                                              const DocumentResolveOptions& options,
+                                                              bool& unsized_media) {
+    const VisionImageBudget& vision = options.vision;
+    std::vector<std::vector<std::uint8_t>> bytes;
+    bytes.reserve(others.size());
+    std::uint64_t media_tokens = 0;
+    for (const ContentPart* part : others) {
+        if (options.checkpoint) { options.checkpoint(); }
+        bytes.push_back(options.acquire(part->source));
+        const std::optional<media::decode::ImageInfo> size =
+            part->kind == ContentKind::Image ? media::decode::read_image_size(bytes.back()) : std::nullopt;
+        if (size) {
+            media_tokens += vision.image_tokens(vision, size->width, size->height, part->image_max_long_side);
+        } else {
+            unsized_media = true;
+        }
+    }
+
+    using Sizes = std::vector<std::vector<media::pdf::RenderSize>>; // per PDF, per page
+    const PageImageBudget geometry(options);
+    const auto total = [&](const Sizes& sizes) {
+        std::uint64_t tokens = 0;
+        for (std::size_t pdf = 0; pdf < sizes.size(); ++pdf) {
+            for (const media::pdf::RenderSize& size : sizes[pdf]) { tokens += pdfs[pdf]->uses * geometry.tokens_of(size); }
+        }
+        return tokens;
+    };
+    Sizes current;
+    for (const PdfInput* pdf : pdfs) { current.push_back(pdf->sizes); }
+    const std::uint64_t limit =
+        std::min(options.page_token_limit, vision.prompt_tokens - std::min(vision.prompt_tokens, media_tokens));
+    if (total(current) <= limit) { return bytes; }
+
+    // The PDFs' share cut to a whole step, as their pages divide it alone.
+    Sizes shared;
+    PageImageBudget budget(options, limit / kPageTokenStep * kPageTokenStep);
+    std::size_t media_seen = 0;
+    for (const PdfInput* pdf : pdfs) {
+        for (; media_seen < pdf->media_before; ++media_seen) { budget.other_media(); }
+        shared.push_back(budget.allocate(*pdf->text));
+    }
+    Sizes smallest = current;
+    for (std::size_t pdf = 0; pdf < pdfs.size(); ++pdf) {
+        for (std::size_t page = 0; page < smallest[pdf].size(); ++page) {
+            if (smallest[pdf][page].width != 0) { smallest[pdf][page] = geometry.smallest((*pdfs[pdf]->text)[page]); }
+        }
+    }
+    const auto keeps_every_image = [&](const Sizes& sizes) {
+        for (std::size_t pdf = 0; pdf < sizes.size(); ++pdf) {
+            for (std::size_t page = 0; page < sizes[pdf].size(); ++page) {
+                if (current[pdf][page].width != 0 && sizes[pdf][page].width == 0) { return false; }
+            }
+        }
+        return true;
+    };
+    for (const Sizes* sizes : {&shared, &smallest}) {
+        if (!keeps_every_image(*sizes) || total(*sizes) > limit) { continue; }
+        for (std::size_t pdf = 0; pdf < pdfs.size(); ++pdf) { pdfs[pdf]->sizes = (*sizes)[pdf]; }
+        break;
+    }
+    return bytes;
+}
 
 } // namespace
 
@@ -329,6 +418,23 @@ bool has_documents(const GenerationRequest& request) noexcept {
     return false;
 }
 
+std::vector<infernix::MediaGeometry> submitted_media(const GenerationRequest& resolved,
+                                                     std::vector<infernix::MediaGeometry> media) {
+    std::vector<bool> page_images; // per media item of the request
+    for (const ChatTurn& turn : resolved.messages) {
+        for (const ContentPart& part : turn.content) {
+            if (part.kind == ContentKind::Image || part.kind == ContentKind::Video) { page_images.push_back(part.derived); }
+        }
+    }
+    if (std::find(page_images.begin(), page_images.end(), true) == page_images.end()) { return media; }
+    if (page_images.size() != media.size()) { return {}; }
+    std::vector<infernix::MediaGeometry> submitted;
+    for (std::size_t index = 0; index < media.size(); ++index) {
+        if (!page_images[index]) { submitted.push_back(media[index]); }
+    }
+    return submitted;
+}
+
 DocumentResolution resolve_documents(const GenerationRequest& request, const DocumentResolveOptions& options) {
     DocumentResolution resolution;
     if (!has_documents(request)) { return resolution; }
@@ -337,13 +443,19 @@ DocumentResolution resolve_documents(const GenerationRequest& request, const Doc
 
     // The PDFs in request order: their bytes and text, then their page images from the budget as it stands there.
     std::unordered_map<const DocumentSource*, PdfInput> pdfs;
+    std::vector<PdfInput*> pdf_order;
+    std::vector<const ContentPart*> other_media;
     PageImageBudget budget(options);
     std::uint32_t total_pages = 0;
     for (const ChatTurn& turn : request.messages) {
         for (const ContentPart& part : turn.content) {
-            if (part.kind == ContentKind::Image || part.kind == ContentKind::Video) { budget.other_media(); }
-            if (part.kind != ContentKind::Document || part.document->format != DocumentSource::Format::Pdf ||
-                pdfs.contains(part.document.get())) {
+            if (part.kind == ContentKind::Image || part.kind == ContentKind::Video) {
+                budget.other_media();
+                other_media.push_back(&part);
+            }
+            if (part.kind != ContentKind::Document || part.document->format != DocumentSource::Format::Pdf) { continue; }
+            if (const auto read = pdfs.find(part.document.get()); read != pdfs.end()) {
+                ++read->second.uses;
                 continue;
             }
             if (!media::pdf::available()) {
@@ -364,24 +476,13 @@ DocumentResolution resolve_documents(const GenerationRequest& request, const Doc
                                    "pdf_too_many_pages");
                 }
                 total_pages += static_cast<std::uint32_t>(input.text->size());
-                const std::vector<media::pdf::RenderSize> sizes = budget.allocate(*input.text);
-                std::vector<media::pdf::RenderRequest> requests;
-                for (std::size_t page = 0; page < sizes.size(); ++page) {
-                    if (sizes[page].width != 0) {
-                        requests.push_back(media::pdf::RenderRequest{.number = (*input.text)[page].number,
-                                                                     .size   = sizes[page]});
-                    }
-                }
-                const std::vector<PdfPageImage> images = cache.images(input.bytes, requests, options.checkpoint);
-                input.images.resize(sizes.size());
-                for (std::size_t index = 0; index < requests.size(); ++index) {
-                    input.images[requests[index].number - 1U] = images[index];
-                }
             } catch (const media::pdf::Error& error) { pdf_error(error); }
+            input.sizes        = budget.allocate(*input.text);
+            input.media_before = other_media.size();
             const bool has_text = std::any_of(input.text->begin(), input.text->end(),
                                               [](const media::pdf::PageText& page) { return !is_blank(page.text); });
-            const bool has_images = std::any_of(input.images.begin(), input.images.end(),
-                                                [](const PdfPageImage& image) { return image != nullptr; });
+            const bool has_images = std::any_of(input.sizes.begin(), input.sizes.end(),
+                                                [](const media::pdf::RenderSize& size) { return size.width != 0; });
             if (!has_text && !has_images) {
                 document_error(options.vision.prompt_tokens == 0
                                    ? "the PDF has no text layer (a scanned document?), and this server has no vision "
@@ -390,14 +491,46 @@ DocumentResolution resolve_documents(const GenerationRequest& request, const Doc
                                      "request's vision budget for its pages as images",
                                "pdf_no_text");
             }
-            pdfs.emplace(part.document.get(), std::move(input));
+            pdf_order.push_back(&pdfs.emplace(part.document.get(), std::move(input)).first->second);
         }
+    }
+    const auto page_tokens = [&] {
+        std::uint64_t tokens = 0;
+        for (const PdfInput* pdf : pdf_order) {
+            for (const media::pdf::RenderSize& size : pdf->sizes) { tokens += pdf->uses * budget.tokens_of(size); }
+        }
+        return tokens;
+    };
+    resolution.page_tokens = page_tokens();
+    // The other media's bytes, in request order, once read; empty where the pages need not make room for them.
+    std::vector<std::vector<std::uint8_t>> media_bytes;
+    if (options.vision.image_tokens != nullptr && !other_media.empty() && resolution.page_tokens != 0) {
+        media_bytes            = fit_pages_beside_media(pdf_order, other_media, options, resolution.unsized_media);
+        resolution.page_tokens = page_tokens();
+    }
+    for (PdfInput* pdf : pdf_order) {
+        std::vector<media::pdf::RenderRequest> requests;
+        for (std::size_t page = 0; page < pdf->sizes.size(); ++page) {
+            if (pdf->sizes[page].width != 0) {
+                requests.push_back(
+                    media::pdf::RenderRequest{.number = (*pdf->text)[page].number, .size = pdf->sizes[page]});
+            }
+        }
+        pdf->images.resize(pdf->sizes.size());
+        if (requests.empty()) { continue; }
+        try {
+            const std::vector<PdfPageImage> images = cache.images(pdf->bytes, requests, options.checkpoint);
+            for (std::size_t index = 0; index < requests.size(); ++index) {
+                pdf->images[requests[index].number - 1U] = images[index];
+            }
+        } catch (const media::pdf::Error& error) { pdf_error(error); }
     }
 
     auto registry = std::make_shared<CitationRegistry>();
     GenerationRequest out = request;
     std::size_t document_index = 0;
     std::size_t search_index   = 0;
+    std::size_t media_index    = 0;
     bool instructed            = false;
     for (ChatTurn& turn : out.messages) {
         std::vector<ContentPart> parts;
@@ -414,6 +547,13 @@ DocumentResolution resolve_documents(const GenerationRequest& request, const Doc
                     }
                     if (!ids.empty()) { part.text = cite_open_tag(ids) + part.text + std::string(kCiteCloseTag); }
                     part.citations.clear();
+                }
+                if (!media_bytes.empty() && (part.kind == ContentKind::Image || part.kind == ContentKind::Video)) {
+                    // Read once: the translation takes these bytes. A URL or path stays as the source's name.
+                    if (part.source.kind == product::media_acquire::SourceKind::Data) { part.source.value.clear(); }
+                    part.source.kind  = product::media_acquire::SourceKind::Bytes;
+                    part.source.bytes = std::move(media_bytes[media_index++]);
+                    part.charged      = true;
                 }
                 parts.push_back(std::move(part));
                 continue;

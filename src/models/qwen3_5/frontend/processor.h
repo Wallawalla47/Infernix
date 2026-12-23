@@ -157,6 +157,12 @@ struct ProcessorOptions {
     bool video_keeps_wrapper = false;
 };
 
+// The merged tokens an image of `height` x `width` takes, on the canvas its preparation resizes it to (max_long_side:
+// OwnedMedia::image_max_long_side). Throws as the preparation does for a size it refuses. Reads only the image limits
+// and max_item_tokens of `options`.
+[[nodiscard]] std::uint64_t image_vision_tokens(int height, int width, const ProcessorOptions& options,
+                                                std::uint32_t max_long_side);
+
 struct ProcessedInput {
     bool starts_in_reasoning = false;
     std::string continuation_content;

@@ -239,6 +239,46 @@ void test_http_failover() {
     listener.join();
 }
 
+// IC-D43: a URL that holds an IPv6 address instead of a name. glibc's getaddrinfo takes no brackets, so on Linux such a
+// URL ended with "failed to resolve media URL host" (Windows takes them).
+void test_ipv6_literal() {
+    media::Policy policy;
+    policy.max_bytes = 16;
+    media::Source source;
+    source.kind = media::SourceKind::Url;
+    // The private-address check covers these addresses, an IPv4 one in IPv6 form included. Needs no IPv6 network.
+    for (const char* host : {"[::1]", "[fe80::1]", "[fd00::1]", "[::ffff:127.0.0.1]"}) {
+        source.value          = std::string("http://") + host + ":9/ok";
+        const std::string got = acquired(source, policy);
+        const std::string what = std::string("the private address ") + host + " was not refused as one: " + got;
+        check(got == "<error: media URL resolves only to disallowed network addresses>", what.c_str());
+    }
+
+    httplib::Server server;
+    int port = 0;
+    server.Get("/ok", [](const httplib::Request&, httplib::Response& res) { res.set_content("hello", "application/octet-stream"); });
+    server.Get("/redirect", [&port](const httplib::Request&, httplib::Response& res) {
+        res.status = 302;
+        res.set_header("Location", "http://[::1]:" + std::to_string(port) + "/ok");
+    });
+    port = server.bind_to_any_port("::1");
+    if (port <= 0) {
+        std::cout << "skip: no IPv6 loopback to listen on\n";
+        return;
+    }
+    std::thread listener([&server] { server.listen_after_bind(); });
+    server.wait_until_ready();
+    policy.allow_private_network = true;
+    for (const char* path : {"/ok", "/redirect"}) {
+        source.value           = "http://[::1]:" + std::to_string(port) + path;
+        const std::string got  = acquired(source, policy);
+        const std::string what = std::string("a URL with an IPv6 address was not fetched from ") + path + ": " + got;
+        check(got == "hello", what.c_str());
+    }
+    server.stop();
+    listener.join();
+}
+
 } // namespace
 
 int main() {
@@ -247,6 +287,7 @@ int main() {
     test_paths();
     test_http();
     test_http_failover();
+    test_ipv6_literal();
     if (failures != 0) { return 1; }
     std::cout << "ok\n";
     return 0;

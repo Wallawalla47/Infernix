@@ -912,9 +912,10 @@ Inkling 2 applies the same choices to its own call blocks (JSON in `<|content_in
 [its guide](inkling2-mini.md#constrained-output-and-tool-calls)); the `<tool_call>`, parameter and streaming rules below
 are the Qwen models', and an Inkling 2 call arrives whole when its block closes.
 
-OpenAI `allowed_tools` supports `auto` and `required`; on Chat Completions an entry resolves by tool name whatever kind
-it was declared as; on Responses an entry naming a tool as the other kind (a
-declared function as `custom`, or the reverse) is a 400 `invalid_tool_choice`. Selection changes generation permissions,
+OpenAI `allowed_tools` supports `auto` and `required`; on Chat Completions an entry is
+`{"type":"function","function":{"name":...}}` (a `custom` one likewise; the Responses form, `name` on the entry itself,
+is taken too) and resolves by tool name whatever kind it was declared as; on Responses an entry naming a tool as the
+other kind (a declared function as `custom`, or the reverse) is a 400 `invalid_tool_choice`. Selection changes generation permissions,
 while all declarations retain their original order in the prompt. Requests with tools enable
 **basic structural constraints by default**, including ordinary `auto` calls without `strict`.
 The model can answer normally or start a tool call; a call must use the model's tool framing and a
@@ -1535,6 +1536,7 @@ wire response contains typed `output` Items.
 | `tools` | direct function and free-form `custom` definitions, or namespace groups containing them; see below |
 | `tool_choice` | `auto`, `none`, `required`, a named function or `custom` tool, or `allowed_tools` of function and custom entries with mode `auto`/`required`; namespaced selection carries both `namespace` and `name` |
 | `parallel_tool_calls` | `true` by default; `false` enforces at most one call |
+| `tool_constraints` | Infernix extension: `basic` (default) or `auto`; see [tool constraints](#tool-constraints) |
 | `max_tool_calls` | non-negative integer: once the Response's hosted `tool_search` calls reach it, no further generation runs and the Response ends `completed` after that generation's searches, which all run ([tool search](#deferred-tools-and-tool-search)); Infernix executes no other hosted tool |
 | `truncation` | omitted or `disabled`; overlong input fails instead of silently dropping Items |
 | `top_logprobs` | omitted or `0` |
@@ -1791,8 +1793,8 @@ Resource behavior:
 | `POST /v1/responses/compact` | explicitly fails with `compaction_not_supported` |
 
 Each query parameter of these routes takes one value: a repeated one fails with `repeated_parameter`.
-A request the route refuses (cancel, an invalid page query) does not refresh the Response's place in the
-store's LRU order.
+A request the route refuses (cancel, an invalid page query, a continuation whose prompt is over the context)
+does not refresh the Response's place in the store's LRU order.
 
 `store:false` Responses cannot be retrieved or used as `previous_response_id`. LRU eviction and
 explicit deletion also make an ID unavailable. A stored request whose input alone (the context it
@@ -2087,8 +2089,12 @@ them, and enters the prompt as an image,
 sized to the processor's 32-pixel grid so it is not resized again: at most 1,024 vision tokens a page
 (about a million pixels), out of a budget of `min(32768, --max-context / 4)` tokens that the
 request's PDFs spend in request order, less 1,024 for each image or video before them, so a page's
-size depends only on what precedes it. A PDF whose pages cannot all get the processor's smallest
-image (64 tokens, 256 x 256 pixels; about 256 pages at `--max-context 65536`) gives its remaining
+size depends only on what precedes it. On a Qwen model with a context above 32,768, where the pages and the
+request's other images and videos do not fit the 32,768-token vision envelope together (a long PDF in the
+history and a later screenshot), the pages shrink to make room: the PDFs share the largest multiple of 4,096
+tokens that fits, or else take the smallest page size, and the prompt is refused only when that does not fit
+either. A turn on which the page sizes change computes the prompt again from the first PDF on. A PDF whose
+pages cannot all get the processor's smallest image (64 tokens, 256 x 256 pixels; about 256 pages at `--max-context 65536`) gives its remaining
 budget to its pages without a text layer, and the others stay text only. A page left with neither
 text nor an image carries a fixed note saying so, so the model knows it was not read. Without
 `--vision` a PDF is text only, and one with no text layer at all (a scanned document) is refused with
@@ -2391,7 +2397,7 @@ curl http://127.0.0.1:8080/v1/decide -H 'Content-Type: application/json' -d '{
   - `point` and `box`: a position (`x`, `y`) or bounding box (`x0`, `y0`, `x1`, `y1`) on a
     0-`10^digits - 1` scale over the state's one image (`digits` 1-6, default 3), answered in that
     image's own `pixels` (each axis rescaled by its own side) beside the `normalized` reading, with
-    `method: "chain"`. A state without exactly one image, or with a video beside it, is refused (`spatial_needs_one_image`). A `box` whose top-left corner lies past its bottom-right answers the per-question error `inverted_box`.
+    `method: "chain"`. A state without exactly one image, or with a video beside it, is refused (`spatial_needs_one_image`); a PDF may stand before or after the image, and `pixels` are still the image's. A `box` whose top-left corner lies past its bottom-right answers the per-question error `inverted_box`.
   Their prompts are ignis's texts (`point` at three digits is the one its pointing measurements
   used); `answer_mass` is the lowest share of the distribution any chosen step's tokens held.
   The primitives spell a number one digit a step. A model whose tokenizer writes digits in groups

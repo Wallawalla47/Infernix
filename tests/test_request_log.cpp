@@ -233,15 +233,16 @@ int main() {
         check(k8v4_server.at("engine").at("kv_cache") == "k8v4", "K8V4 KV report name missing");
     for (const auto& [storage, name] :
          {std::pair{infernix::KvCacheStorage::Q4KeyVq2Value, "k4v2"},
-          std::pair{infernix::KvCacheStorage::Bf16Packed, "bf16p"}}) {
+          std::pair{infernix::KvCacheStorage::Bf16Packed, "bf16p"},
+          std::pair{infernix::KvCacheStorage::Fp8Blocked, "fp8-blocked"}}) {
         options.kv_cache        = storage;
         engine_options.kv_cache = storage;
         memory.kv_cache         = storage;
-        const Json vq_server    = Json::parse(format_server_start_json(
+        const Json named_server = Json::parse(format_server_start_json(
             "serve-test", 1000, options, engine_options, sampling_defaults, "deployment-alias",
             load, memory, environment, std::uint64_t{123456}));
-        failures += check(vq_server.at("engine").at("kv_cache") == name,
-                          "vector-quantized KV report name missing");
+        failures += check(named_server.at("engine").at("kv_cache") == name,
+                          (std::string("the server record does not name the KV format ") + name).c_str());
     }
     failures += check(server.at("engine").at("vision") == false, "Vision state missing");
     failures += check(server.at("engine").at("speculative_backend") == "mtp",
@@ -499,6 +500,23 @@ int main() {
                           rejected.at("error").at("param") == "messages" &&
                           rejected.at("error").at("message") == preparation_error.message,
                       "preparation rejection API error missing");
+    // IC-D45: every tool choice has its name in the start and the rejection record (a named tool and Anthropic's
+    // `any` and `tool` are Required).
+    for (const auto& [mode, name] : {std::pair{infernix::ToolChoiceMode::Auto, "auto"},
+                                     std::pair{infernix::ToolChoiceMode::None, "none"},
+                                     std::pair{infernix::ToolChoiceMode::Required, "required"}}) {
+        GenerationRequest choosing = request;
+        choosing.tool_choice.mode  = mode;
+        const Json start           = Json::parse(format_request_start_json(
+            "serve-test", 2000, make_request_log_context(10, "openai_chat_completions", choosing, metadata, prepared)));
+        const Json refusal = Json::parse(format_request_rejected_json(
+            "serve-test", 2500,
+            make_request_rejection_log_context(11, "anthropic_messages", choosing, rejected_metadata,
+                                               preparation_error)));
+        failures += check(start.at("request").at("tool_choice") == name &&
+                              refusal.at("request").at("tool_choice") == name,
+                          (std::string("the request records do not name the tool choice ") + name).c_str());
+    }
     const OperationalRecord client_rejection = render_request_rejected(rejected_context);
     failures += check(
         client_rejection.severity == OperationalSeverity::Info &&

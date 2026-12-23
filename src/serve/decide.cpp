@@ -384,7 +384,8 @@ DecideRequest parse_decide_request(const RequestJson& body, std::size_t alphabet
             question.kind == DecideKind::Point || question.kind == DecideKind::Box;
         if (spatial && (images != 1 || videos != 0)) {
             // The answer is in the submitted image's pixels, so there must be exactly one, and no video whose
-            // size the media list could be read as.
+            // size the media list could be read as. A PDF may stand beside it: its page images are not in that list
+            // (PreparedRequest::media).
             refuse(question.id, "a point or box is answered over a state carrying exactly one image and no video",
                    "spatial_needs_one_image");
         }
