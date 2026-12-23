@@ -60,6 +60,8 @@ struct ServeOptions {
     // the plan to FILE as JSON (serve/plan_report.h) and exit.
     std::filesystem::path plan_path;
     std::string artifact_path;
+    // This executable (build id, size, modification time), set by main; empty: not known.
+    std::string build_identity;
     // --lora PATH: a LoRA adapter applied at runtime (EngineOptions::lora_path).
     std::filesystem::path lora_path;
     // --loop-adapter PATH, --loop-passes N (EngineOptions::loop_adapter_path, loop_passes).

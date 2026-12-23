@@ -86,6 +86,82 @@ def test_ranking_must_record_the_final_tokenizers_vocabulary(tmp_path):
     add_proposal(Recipe(_proposal_model(head)), ranking=_ranking(tmp_path), rows=3)
 
 
+# Two vocabularies of one size whose sampled tokens (0 and 1) agree and whose tail does not.
+_TAIL_SWAPPED = {**_TOKENIZER, "model": {"vocab": {**{str(i): i for i in range(5)}, "3": 4, "4": 3}}}
+
+
+def _unbound(tmp_path, **record):
+    ranking = _ranking(tmp_path, fingerprint=False)
+    manifest = tmp_path / "ranking.manifest.json"
+    manifest.write_text(json.dumps(record), encoding="utf-8")
+    return ranking, manifest
+
+
+def _tokenizer_file(directory, tokenizer):
+    directory.mkdir()
+    (directory / "tokenizer.json").write_text(json.dumps(tokenizer), encoding="utf-8")
+    (directory / "tokenizer_config.json").write_text(json.dumps(_CONFIG), encoding="utf-8")
+    return directory / "tokenizer.json"
+
+
+def test_a_ranking_bound_by_its_top_tokens_is_unverified_and_never_rebound(tmp_path, capsys):
+    """RX-746: two vocabularies that agree on the sampled tokens both passed the binding, and the second one replaced
+    the first one's fingerprint."""
+    from tools.freq_corpus.bind_ranking import bind
+
+    ranking, manifest = _unbound(tmp_path, top_tokens=[{"id": 0, "token": "0"}, {"id": 1, "token": "1"}])
+    own, other = _tokenizer_file(tmp_path / "own", _TOKENIZER), _tokenizer_file(tmp_path / "other", _TAIL_SWAPPED)
+    bound = bind(manifest, own)
+    before = manifest.read_bytes()
+    with pytest.raises(ValueError, match="already records vocabulary " + bound):
+        bind(manifest, other)
+    assert json.loads(before)["vocabulary_evidence"] == "top_tokens"
+    assert bind(manifest, own) == bound and manifest.read_bytes() == before
+    head = torch.zeros(8, 4, dtype=torch.bfloat16)
+    add_proposal(Recipe(_proposal_model(head)), ranking=ranking, rows=3)
+    assert "its vocabulary is unverified" in capsys.readouterr().err
+    # A manifest that lists nothing to compare is not bound by assertion alone.
+    _, empty = _unbound(_sub(tmp_path, "empty"), counts_file="x")
+    with pytest.raises(ValueError, match="nothing ties its counts to a tokenizer"):
+        bind(empty, own)
+
+
+def test_a_ranking_is_bound_to_the_tokenizer_of_the_artifact_it_was_measured_with(tmp_path, capsys):
+    from tools.artifact.schema import ResourceSpec, TensorSpec
+    from tools.artifact.writer import ArtifactWriter
+    from tools.freq_corpus.bind_ranking import _head_hash, bind_artifact
+
+    def artifact(name, tokenizer):
+        resources = _resources(tokenizer)
+        path = tmp_path / name
+        with ArtifactWriter(
+                path, [*(ResourceSpec(key, len(data)) for key, data in resources.items()),
+                       TensorSpec("w", (1, 1), "bf16", "contiguous_le_v1")],
+                components={"text": {"config": {}, "resources": {key.rsplit("/", 1)[1]: key for key in resources}}},
+                bindings={"text/w": {"object": "w"}}, uses=[]) as writer:
+            for key, data in resources.items():
+                writer.write_object(key, data)
+            writer.write_object("w", bytes(2))
+        return path
+
+    model, other = artifact("m.infernix", _TOKENIZER), artifact("other.infernix", _TAIL_SWAPPED)
+    # As infernix_token_ranking records it.
+    source = {"artifact": model.name, "artifact_bytes": model.stat().st_size, "artifact_head_hash": _head_hash(model)}
+    ranking, manifest = _unbound(tmp_path, measured_from=source)
+    with pytest.raises(ValueError, match="measured from another file"):
+        bind_artifact(manifest, other)
+    assert bind_artifact(manifest, model) == vocabulary_fingerprint(_TOKENIZER, _CONFIG)
+    assert json.loads(manifest.read_text(encoding="utf-8"))["vocabulary_evidence"] == "measured"
+    head = torch.zeros(8, 4, dtype=torch.bfloat16)
+    add_proposal(Recipe(_proposal_model(head)), ranking=ranking, rows=3)
+    assert "unverified" not in capsys.readouterr().err
+    with pytest.raises(ValueError, match="another vocabulary"):
+        add_proposal(Recipe(_proposal_model(head, _TAIL_SWAPPED)), ranking=ranking, rows=3)
+    _, unnamed = _unbound(_sub(tmp_path, "unnamed"), top_tokens=[])
+    with pytest.raises(ValueError, match="does not record the artifact"):
+        bind_artifact(unnamed, model)
+
+
 def test_official_proposal_follows_the_head_the_recipe_finally_has(tmp_path):
     from tools.convert.proposal import add_official_proposal
 

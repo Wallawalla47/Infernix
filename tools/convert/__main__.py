@@ -181,7 +181,8 @@ def main(argv=None):
         "--refresh",
         metavar="COMPONENTS=ARTIFACT",
         help="convert only these components (comma-separated, e.g. mtp) again and copy every other object of "
-        "ARTIFACT byte for byte (tools/convert/refresh.py); give the recipe and options ARTIFACT was converted with",
+        "ARTIFACT byte for byte (tools/convert/refresh.py); give the recipe and options ARTIFACT was converted with. "
+        "text takes the copies of its head with it (the proposal head and the 2-bit screens)",
     )
     parser.add_argument(
         "--rebuild-component",

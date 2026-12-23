@@ -100,6 +100,16 @@ same scored mask. This option does not bound whole candidate arms
 or acquire a GPU reservation. A plan alone cannot qualify the model.
 The independent whole-capture G1 comparison is required.
 
+For every family, the certificate is of one build and one set of
+artifact files. The G1 capture is made by the run's build in
+`RUN/conformance`, and the shadow's result counts only for that
+capture. The store's references record the artifact files they were
+made from. An artifact converted again under the same path is refused
+with the stored items named. Move those folders away or use another
+`--store`. A functional suite fails when a selected test skips,
+unless the plan expects that skip for the artifact. The check's
+detail names the tests that did not run.
+
 Nano decode arms with `--spec mtp` use the Engine's automatic head
 selection. Specify `--lm-head-draft` for a stored shortlist or
 `--no-lm-head-draft` for the full-head control. Check

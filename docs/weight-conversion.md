@@ -183,7 +183,9 @@ the artifact was converted with (its `.conversion.json` records them): every ref
 keep its id, format, layout and shape, and each refreshed parameter its binding and Uses, or nothing
 is written. An object a kept parameter or kept Use also reads (an activation divisor shared between the
 drafter and the main model, for example) cannot be refreshed alone: name every component that reads
-it. The new artifact keeps the existing directory, n-gram binding and grafts, records the
+it. `--refresh text=ARTIFACT` also converts the copies of the text head again, the proposal head and the
+2-bit head screens, and is refused without the `--proposal` and `--screen-heads` options they were made
+with. The new artifact keeps the existing directory, n-gram binding and grafts, records the
 refresh under `provenance.refreshed`, and gets its own `artifact_id`. Several components are named
 with commas (`--refresh mtp,dflash2=ARTIFACT`); each must also be in `--components`.
 For NVIDIA's QAD 27B, whose export keeps the MTP decoder layer but omits its stem (`mtp.fc` and the

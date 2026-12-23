@@ -310,9 +310,101 @@ def test_pairs_that_tie_are_counted_and_never_called_worse():
     assert abba.verdict(row, True, 0.05) == "identical in every pair"
     row = paired([100.0, 100.0, 99.0, 98.0], [100.0] * 4)
     assert (row["better"], row["worse"], row["ties"]) == (0, 2, 2)
-    assert abba.verdict(row, True, 0.05) == "no resolved difference"  # two ties are not "worse in every pair"
+    # Two ties are not "worse in every pair", and four pairs can decide nothing either way.
+    assert abba.verdict(row, True, 0.05) == "**undecidable: 4 pairs are too few**"
     row = paired([99.0] * 3, [100.0] * 3)
-    assert abba.verdict(row, True, 0.05) == "worse in every pair (not significant)"
+    assert abba.verdict(row, True, 0.05) == "worse in every pair, **undecidable: 3 pairs are too few**"
+    row = paired([100.0] * 6 + [99.0, 98.0], [100.0] * 8)
+    assert abba.verdict(row, True, 0.05) == "no resolved difference"  # eight pairs could have decided
+
+
+def interleaved(factors, blocks, noise="base-again"):
+    """analyse() and the written files of a run with the noise arm, each arm at a fixed factor of the control."""
+    arms = {"base": abba.Arm("base"), **{name: abba.Arm(name) for name in factors}, noise: abba.Arm(noise)}
+    samples = []
+    for block in range(blocks):
+        base = 100.0 + block
+        # The noise arm wanders to both sides of the control, as a quiet pair does.
+        values = {"base": base, noise: base + (0.1 if block % 2 else -0.1) * (block + 1),
+                  **{name: base * factor for name, factor in factors.items()}}
+        samples += [abba.Sample(name, block, i, machine_report(decode=value), "", 0, 1.0)
+                    for i, (name, value) in enumerate(values.items())]
+    return abba.analyse(samples, arms, "base", [{"name": "decode_output_tok_s"}], None, 0.15, noise=noise)
+
+
+def test_the_noise_arm_does_not_cost_the_real_arm_its_significance():
+    """IC-D26: six agreeing pairs give p = 0.031; counted beside the noise arm that became 0.0625, so no arm could
+    ever be called better or worse."""
+    rows = {r["arm"]: r for r in interleaved({"slow": 0.9}, 6)["metrics"]["decode_output_tok_s"]["arms"]}
+    assert math.isclose(rows["slow"]["p_holm"], 2 / 64)
+    assert abba.verdict(rows["slow"], True, 0.05) == "worse"
+    assert rows["base-again"]["p_holm"] == rows["base-again"]["p"]
+    assert abba.verdict(rows["base-again"], True, 0.05) == "no resolved difference"
+    # The real arms still share the correction among themselves.
+    rows = {r["arm"]: r for r in interleaved({"slow": 0.9, "fast": 1.1}, 8)["metrics"]["decode_output_tok_s"]["arms"]}
+    assert math.isclose(rows["slow"]["p_holm"], 2 * 2 / 256)
+    assert abba.verdict(rows["slow"], True, 0.05) == "worse" and abba.verdict(rows["fast"], True, 0.05) == "better"
+
+
+def test_a_noise_arm_that_differs_marks_the_run_noisy(tmp_path):
+    results = interleaved({"slow": 0.9, "slower": 0.8}, 6, noise="base-again")
+    noise = next(r for r in results["metrics"]["decode_output_tok_s"]["arms"] if r["arm"] == "base-again")
+    noise.update(p=2 / 64, p_holm=2 / 64, better=6, worse=0, rank_balance=10.5)
+    abba.write_report(tmp_path, results, {"control": "base"}, "base-again", 0.05)
+    assert "this run is noisy" in (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))["noisy"] is True
+
+
+def test_a_run_with_too_few_pairs_says_first_that_it_decides_nothing(tmp_path):
+    results = interleaved({"slow": 0.9}, 5)
+    abba.write_report(tmp_path, results, {"control": "base"}, "base-again", 0.05)
+    report = (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert report.index("THIS RUN CANNOT DECIDE") < report.index("## decode_output_tok_s")
+    assert "`slow` on decode_output_tok_s (5 pairs)" in report and "need 6 blocks" in report
+    assert "worse in every pair, **undecidable: 5 pairs are too few**" in report
+    # Neither the arm nor the noise arm is reported as showing no difference.
+    assert "no resolved difference" not in report and "cannot show that it is quiet" in report
+    summary = json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))
+    assert {u["arm"] for u in summary["undecidable"]} == {"slow", "base-again"}
+
+    results = interleaved({"slow": 0.9}, 6)
+    abba.write_report(tmp_path, results, {"control": "base"}, "base-again", 0.05)
+    assert "CANNOT DECIDE" not in (tmp_path / "report.md").read_text(encoding="utf-8")
+    assert json.loads((tmp_path / "summary.json").read_text(encoding="utf-8"))["undecidable"] == []
+
+
+def test_blocks_needed_is_the_smallest_even_count_that_can_decide():
+    assert [abba.blocks_needed(n, 0.05) for n in (1, 2, 3, 6, 7)] == [6, 8, 8, 8, 10]
+    for tests in range(1, 12):
+        blocks = abba.blocks_needed(tests, 0.05)
+        assert abba.smallest_p(blocks, tests) < 0.05 <= abba.smallest_p(blocks - 2, tests)
+        # It is what the test itself gives when every pair agrees and the other arms show nothing.
+        p = abba.wilcoxon_signed_rank([float(i + 1) for i in range(blocks)])
+        assert math.isclose(min(abba.holm([p] + [1.0] * (tests - 1))), abba.smallest_p(blocks, tests))
+
+
+def test_the_default_run_resolves_a_slower_arm_and_a_short_one_warns_before_it_starts(tmp_path, monkeypatch, capsys):
+    arms_file = tmp_path / "arms.json"
+    arms_file.write_text(json.dumps({"bench": "infernix_bench", "control": "base",
+                                     "arms": [{"name": "base"}, {"name": "slow"}],
+                                     "metrics": [{"name": "decode_output_tok_s"}]}), encoding="utf-8")
+    started = []
+
+    def stub(arm, config, out, tag, extra, timeout):
+        if not started:
+            started.append(capsys.readouterr().err)  # what the user had been told when the first process started
+        block = int(tag.split("-")[0][1:]) if tag.startswith("b") else 0
+        value = 100.0 + block + {"slow": -1.0, "base": 0.0}.get(arm.name, 0.01 * (-1) ** block * (block + 1))
+        return abba.Sample(arm.name, block, 0, machine_report(decode=value), "", 0, 1.0)
+
+    monkeypatch.setattr(abba, "run_sample", stub)
+    assert abba.main([str(arms_file), "--out", str(tmp_path / "default")]) == 0
+    assert started.pop() == ""
+    assert "| slow | 8 | 0 | 8 |" in (tmp_path / "default" / "report.md").read_text(encoding="utf-8")
+    assert "| worse |" in (tmp_path / "default" / "report.md").read_text(encoding="utf-8")
+    assert abba.main([str(arms_file), "--out", str(tmp_path / "short"), "--blocks", "4"]) == 0
+    assert "4 blocks cannot resolve any difference of 1 arm(s)" in started[0] and "--blocks 6" in started[0]
+    capsys.readouterr()
 
 
 def test_signed_replay_measurements_with_a_zero_pooled_control_mean_use_differences():
@@ -400,7 +492,7 @@ def test_a_run_whose_every_process_fails_keeps_its_diagnostics_and_exits_nonzero
     # With comparisons the run still exits zero, and a measured quiet control says so.
     monkeypatch.setattr(abba, "run_sample", lambda arm, config, out, tag, extra, timeout: abba.Sample(
         arm.name, -1, -1, machine_report(decode=100.0), "", 0, 1.0))
-    assert abba.main([str(arms_file), "--out", str(tmp_path / "ok"), "--blocks", "2"]) == 0
+    assert abba.main([str(arms_file), "--out", str(tmp_path / "ok"), "--blocks", "6"]) == 0
     assert "no resolved difference" in (tmp_path / "ok" / "report.md").read_text(encoding="utf-8")
     capsys.readouterr()
 

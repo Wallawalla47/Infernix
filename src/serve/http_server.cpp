@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <exception>
+#include <filesystem>
 #include <functional>
 #include <memory>
 #include <mutex>
@@ -23,6 +24,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 
 namespace infernix::serve {
@@ -30,6 +32,18 @@ namespace {
 
 void write_exception(httplib::Response& res, const std::exception& ex) {
     write_openai_error(res, internal_server_error(ex));
+}
+
+// A file as `<name>;size=<bytes>;mtime=<file clock count>`, what can be read of it.
+std::string file_identity(const std::string& file) {
+    const std::filesystem::path path(file);
+    std::string out = path.filename().string();
+    std::error_code error;
+    const auto size = std::filesystem::file_size(path, error);
+    if (!error) { out += ";size=" + std::to_string(size); }
+    const auto time = std::filesystem::last_write_time(path, error);
+    if (!error) { out += ";mtime=" + std::to_string(time.time_since_epoch().count()); }
+    return out;
 }
 
 bool is_anthropic_path(std::string_view path) {
@@ -390,6 +404,14 @@ std::string HttpServer::metrics_json_body() const {
     snapshot.ablation            = engine.ablate_sidecar_path.empty() ? MetricsAblationMode::None
                                    : engine.dynamic_ablation          ? MetricsAblationMode::Dynamic
                                                                       : MetricsAblationMode::Always;
+    snapshot.build               = options_.build_identity;
+    snapshot.artifact            = artifact_identity_;
+    snapshot.prefill_signature   = load.prefill_signature;
+    snapshot.fast_paths          = load.fast_paths;
+    snapshot.lossless            = engine.lossless;
+    snapshot.lora_adapter        = load.lora_adapter;
+    snapshot.loop_adapter        = load.loop_adapter;
+    snapshot.ablate_sidecar      = load.ablate_sidecar;
     snapshot.stats               = service_->runtime_stats();
     snapshot.device_memory       = service_->device_memory();
     snapshot.host_memory         = host_memory_snapshot();
@@ -783,6 +805,7 @@ void HttpServer::attach(GenerationBackend& service) {
     const infernix::RuntimeStats baseline = service.runtime_stats();
     public_model_id_                    = resolve_public_model_id(options_, load.model_name);
     model_metadata_                     = service.model_metadata();
+    artifact_identity_                  = file_identity(options_.artifact_path);
     chat_template_caps_ = probe_chat_template_caps([&service](const GenerationRequest& request) {
         return service.count_prompt_tokens(request);
     });

@@ -243,40 +243,69 @@ class EvalScopeBackend:
         )
 
     def identify(self, job: JobConfig, target: ResolvedTarget | None) -> str | None:
-        """Identity of the served model from the target's own ``/models`` listing.
+        """Identity of what answers behind the alias, from the server's own reports.
 
-        The entry for the configured alias is returned as canonical JSON, including
-        any build facts the server reports (for Infernix: ``meta`` with the weight
-        size, parameter count, format and context). A server that reports nothing
-        beyond the alias, or cannot be reached, gives None: its provenance is then
-        unverified, never assumed from the alias alone.
+        The ``/models`` entry for the configured alias is returned as canonical JSON.
+        For Infernix that entry holds the model's shape and format only, which a rebuilt
+        server, another KV format and another conversion of the same model all share, so
+        the constant ``engine`` object of its ``/metrics?format=json`` is part of the
+        identity: the executable, the artifact file, the KV format, the drafter, the
+        route and the adapters. A server that reports nothing beyond the alias, an
+        Infernix server that does not report its build (an older one, or one reached
+        through the launcher), or one that cannot be reached gives None: its provenance
+        is then unverified, never assumed.
         """
         del job
         if target is None:
             return None
-        request = urllib.request.Request(f"{target.config.base_url}/models")
-        if target.api_key:
-            request.add_header("Authorization", f"Bearer {target.api_key}")
-        try:
-            with urllib.request.urlopen(request, timeout=10) as response:
-                listing = json.loads(response.read().decode("utf-8"))
-            entries = listing.get("data") or []
-        except (OSError, ValueError, AttributeError):
-            return None
-        for entry in entries:
+        base_url = target.config.base_url.rstrip("/")
+        listing = self._get_json(f"{base_url}/models", target.api_key)
+        for entry in (listing or {}).get("data") or []:
             if isinstance(entry, dict) and entry.get("id") == target.config.model:
                 facts = {k: v for k, v in entry.items() if k not in {"created"}}
                 if set(facts) <= {"id", "object", "owned_by"}:
                     return None  # an alias alone does not identify a build
+                if entry.get("owned_by") == "infernix":
+                    # beside the API root, not below it
+                    metrics = self._get_json(f"{base_url.removesuffix('/v1')}/metrics?format=json", target.api_key)
+                    engine = (metrics or {}).get("engine")
+                    if not isinstance(engine, dict) or not engine.get("build") or not engine.get("artifact"):
+                        return None
+                    facts = {"model": facts, "engine": engine}
                 return json.dumps(facts, sort_keys=True, ensure_ascii=False)
         return None
+
+    @staticmethod
+    def _get_json(url: str, api_key: str | None) -> dict[str, Any] | None:
+        request = urllib.request.Request(url)
+        if api_key:
+            request.add_header("Authorization", f"Bearer {api_key}")
+        try:
+            with urllib.request.urlopen(request, timeout=10) as response:
+                value = json.loads(response.read().decode("utf-8"))
+        except (OSError, ValueError):
+            return None
+        return value if isinstance(value, dict) else None
 
     def run(self, context: RunContext, events: EventSink) -> BackendRun:
         if importlib.util.find_spec("evalscope") is None:
             raise RuntimeError("EvalScope is not installed")
         from evalscope import TaskConfig, run_task
 
+        earlier_predictions = context.resume and (context.job_dir / "predictions").exists()
         use_cache = self._prepare_attempt(context)
+        if earlier_predictions and not use_cache:
+            events.emit(
+                RunEvent(
+                    kind="retry",
+                    run_id=context.run_id,
+                    job_id=context.job.id,
+                    message="the earlier predictions are not known to come from the server that answers now (its "
+                    "build, artifact, KV format or options differ, or it does not report them): the job starts "
+                    "again and they are kept beside it as predictions-other-model*",
+                    level="warning",
+                )
+            )
         task_dict = self._task_dict(context, use_cache)
         task_path = context.job_dir / "evalscope-task.json"
         safe_task = dict(task_dict)
@@ -386,13 +415,15 @@ class EvalScopeBackend:
                 pass
             cache = recorded is not None and recorded == context.identity
             if not cache:
+                # Under a number of their own: a second rebuild does not delete what the first one set aside.
+                suffix, number = "-other-model", 1
+                while any((job_dir / f"{name}{suffix}").exists() for name in ("predictions", "reviews")):
+                    number += 1
+                    suffix = f"-other-model-{number}"
                 for dirname in ("predictions", "reviews"):
                     path = job_dir / dirname
                     if path.exists():
-                        discarded = job_dir / f"{dirname}-other-model"
-                        if discarded.exists():
-                            shutil.rmtree(discarded)
-                        path.rename(discarded)
+                        path.rename(job_dir / f"{dirname}{suffix}")
         stamp.write_text(json.dumps({"identity": context.identity}) + "\n", encoding="utf-8")
         return cache
 

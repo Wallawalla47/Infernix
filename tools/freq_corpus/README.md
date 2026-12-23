@@ -44,13 +44,20 @@ Bind the counts to the vocabulary they were measured under. `python -m tools.con
 whose manifest records no `vocabulary_fingerprint`, or one that differs from the artifact's final tokenizer:
 
 ```powershell
-py -3.11 -m tools.freq_corpus.bind_ranking --manifest OUT/ranking.train.manifest.json --tokenizer tokenizer.json
+py -3.11 -m tools.freq_corpus.bind_ranking --manifest OUT/ranking.train.manifest.json --artifact MODEL.infernix
 ```
 
-A Mistral 5 ranking binds to the checkpoint's `tekken.json` the same way (`--tokenizer tekken.json`, read alone).
-It checks the manifest's `top_tokens` against the tokenizer first, then records the fingerprint (FNV-1a 64 over each token
-id's bytes with their u32 lengths, the rule of the perplexity tool's vocabulary fingerprint). The shipped `fixtures/ranking`
-manifests were bound with the Qwen3.8-27B tokenizer resources (all 128 top tokens agree; the Qwen3.6-27B directory they were
+`MODEL.infernix` is the artifact the ranking was measured with: the manifest records it (`measured_from`), another file is
+refused, and the fingerprint is that of the tokenizer it holds (FNV-1a 64 over each token id's bytes with their u32
+lengths, the rule of the perplexity tool's vocabulary fingerprint), recorded with `vocabulary_evidence: measured`. A
+recorded fingerprint is never replaced by another.
+
+A manifest that names no artifact but lists `top_tokens` can be bound with `--tokenizer tokenizer.json` (or
+`tekken.json`). Only those tokens are checked, and another vocabulary can agree on them and differ further down, so the
+converter then warns that the vocabulary is unverified. One with neither has to be measured again.
+
+The shipped `fixtures/ranking` manifests were bound by their top tokens, so they are unverified in this sense and every
+conversion with the default ranking prints the warning. They were bound with the Qwen3.8-27B tokenizer resources (all 128 top tokens agree; the Qwen3.6-27B directory they were
 measured from is not available, and the Qwen3.8-27B, Qwen4-35B-A3B and q27 resources give the same fingerprint).
 
 ### Mistral 5 Nano assistant text counts
@@ -60,12 +67,11 @@ existing corpus with the checkpoint's own encoder. This measures corpus
 frequencies. The Engine command above measures teacher-forced predictions.
 Keep both results in separate directories. Use a prepared train and
 held-out split with disjoint first user prompts. Run the count in a
-Python 3.11 environment with NumPy and `mistral-common`, then bind the
-training manifest in the converter environment.
+Python 3.11 environment with NumPy and `mistral-common`. It records the
+fingerprint of its `tekken.json` in the manifests, so no binding follows.
 
 ```powershell
 py -3.11 -m tools.freq_corpus.tekken_counts --corpus CORPUS_DIR --tokenizer tekken.json --out OUT
-py -3.11 -m tools.freq_corpus.bind_ranking --manifest OUT/ranking.train.manifest.json --tokenizer tekken.json
 ```
 
 Each assistant message is encoded independently without BOS, EOS or chat

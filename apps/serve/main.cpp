@@ -191,9 +191,10 @@ void install_stop_handlers() {
 }
 #endif
 
-// Identity of this exact binary for the persisted prefix cache: the build id alone repeats for
-// every uncommitted build, so the executable's size and modification time are included and any
-// rebuild invalidates a saved cache whose bytes it may compute differently.
+// Identity of this exact binary for the persisted prefix cache and for clients that keep results by
+// server (`engine.build` of GET /metrics?format=json): the build id alone repeats for every uncommitted
+// build, so the executable's size and modification time are included and any rebuild invalidates a
+// saved cache whose bytes it may compute differently.
 std::string binary_identity(const char* argv0) {
     std::string out;
 #ifdef INFERNIX_BUILD_ID
@@ -314,8 +315,9 @@ int main(int argc, char** argv) {
         std::cout << infernix::option_table_json() << '\n';
         return 0;
     }
+    options.build_identity = binary_identity(argv[0]);
     if (!options.context_cache.hybrid.persistent_file.empty()) {
-        options.context_cache.hybrid.persistent_identity = binary_identity(argv[0]);
+        options.context_cache.hybrid.persistent_identity = options.build_identity;
     }
     install_stop_handlers();
     // Token/level colouring is opt-in (--log-colours on); the default keeps the log plain.

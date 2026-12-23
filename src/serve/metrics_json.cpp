@@ -52,6 +52,8 @@ void add_part(Json& parts, const char* key, std::uint64_t bytes, std::optional<s
     parts.push_back(std::move(part));
 }
 
+Json text_or_null(const std::string& text) { return text.empty() ? Json(nullptr) : Json(text); }
+
 Json bytes_or_null(std::uint64_t bytes) { return bytes != 0 ? Json(bytes) : Json(nullptr); }
 
 Json ablation_mode_json(MetricsAblationMode mode) {
@@ -463,7 +465,15 @@ std::string render_metrics_json(const MetricsJsonSnapshot& s) {
               {"speculative_backend", s.speculative_backend},
               {"max_context", s.max_context},
               {"max_concurrency", s.max_concurrency},
-              {"ablation", ablation_mode_json(s.ablation)}}},
+              {"ablation", ablation_mode_json(s.ablation)},
+              {"build", text_or_null(s.build)},
+              {"artifact", text_or_null(s.artifact)},
+              {"prefill_signature", s.prefill_signature},
+              {"fast_paths", s.fast_paths},
+              {"lossless", s.lossless},
+              {"lora_adapter", text_or_null(s.lora_adapter)},
+              {"loop_adapter", text_or_null(s.loop_adapter)},
+              {"ablate_sidecar", text_or_null(s.ablate_sidecar)}}},
         {"live",
          Json{{"state", state_name(s.stats)},
               {"running", s.stats.running_requests},

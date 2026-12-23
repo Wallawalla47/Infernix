@@ -3,7 +3,8 @@
 Upstream sometimes republishes one part of a checkpoint (Qwen4-35B-A3B's MTP drafter on 2026-12-07) while every
 other tensor keeps its bytes. A refresh converts only the named components' objects with the recipe, exactly as a
 full conversion would, and copies every other object byte for byte from the existing artifact, so the rest of the
-artifact (and the qualification evidence that rests on its bytes) is unchanged.
+artifact (and the qualification evidence that rests on its bytes) is unchanged. With ``text`` the copies of its head
+are converted again too, though they belong to no component: the proposal head and the 2-bit head screens.
 
 The existing artifact must be what this recipe and these options produce: every refreshed object keeps its id,
 format, layout and shape, and each refreshed parameter keeps its binding and Uses; anything else is refused rather
@@ -63,8 +64,16 @@ def _object_ids(binding: dict) -> list[str]:
     return [part["object"] for part in binding["parts"]]
 
 
+# The parameters outside the text component whose values are the text head's (tools/convert/proposal.py, screen.py): the
+# proposal head's rows with the ids that select them, and the 2-bit screens the screened heads choose their rows by.
+TEXT_HEAD_COPIES = ("proposal/head", "proposal/token_ids", "screen/output_head", "screen/proposal_head")
+
+
 def _in(name: str, components: Sequence[str]) -> bool:
-    return any(name.startswith(component + "/") for component in components)
+    """Whether converting ``components`` again converts this parameter: it is one of theirs, or the text head's copy
+    when text is among them. A screen of another head would hide the new head's best rows from the engine."""
+    return any(name.startswith(component + "/") for component in components) or (
+        "text" in components and name in TEXT_HEAD_COPIES)
 
 
 EXECUTION_SETTINGS = ("expert_a4_activations",)
@@ -193,8 +202,10 @@ def refresh(
     names = {name for name in model.parameters if _in(name, components)}
     old_names = {name for name in old.bindings if _in(name, components)}
     if names != old_names:
+        heads = " (--proposal and --screen-heads as the artifact was converted: they copy the refreshed text head)" \
+            if (names ^ old_names) & set(TEXT_HEAD_COPIES) else ""
         raise ValueError(f"refreshed parameters differ from the artifact's (missing {sorted(old_names - names)[:4]}, "
-                         f"extra {sorted(names - old_names)[:4]})")
+                         f"extra {sorted(names - old_names)[:4]}){heads}")
     for name in sorted(names):
         if prepared.bindings.get(name) != old.bindings[name]:
             raise ValueError(f"{name}: its binding differs from the artifact's")

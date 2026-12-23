@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import io
 import json
 import random
 import statistics
@@ -139,7 +140,10 @@ def wait_healthy(url: str, seconds: float) -> None:
 
 def run(args: argparse.Namespace) -> int:
     rng = random.Random(args.seed)
-    text = Path(args.corpus).read_text(encoding="utf-8", errors="replace")
+    # One read: the prompts, the size and the digest are of the same bytes, whatever replaces the file while the server
+    # starts. Decoded as a text file is (any line ending is a newline).
+    corpus = Path(args.corpus).read_bytes()
+    text = io.TextIOWrapper(io.BytesIO(corpus), encoding="utf-8", errors="replace").read()
     doc_chars, question_chars = int(args.doc_tokens * CHARS_PER_TOKEN), int(args.question_tokens * CHARS_PER_TOKEN)
     if len(text) < doc_chars + question_chars:
         raise SystemExit("the corpus is shorter than one pair")
@@ -179,9 +183,9 @@ def run(args: argparse.Namespace) -> int:
     out.parent.mkdir(parents=True, exist_ok=True)
     # What a row measured: rows of different workloads must never be pooled into one baseline.
     experiment = {"model": model, "doc_tokens": args.doc_tokens, "question_tokens": args.question_tokens,
-                  "corpus": Path(args.corpus).name, "corpus_bytes": Path(args.corpus).stat().st_size,
+                  "corpus": Path(args.corpus).name, "corpus_bytes": len(corpus),
                   # The bytes themselves: a rewritten corpus of the same name and size is another workload.
-                  "corpus_sha256": hashlib.sha256(Path(args.corpus).read_bytes()).hexdigest()}
+                  "corpus_sha256": hashlib.sha256(corpus).hexdigest()}
     if out.exists() and out.stat().st_size > 0:
         if not args.append:
             raise SystemExit(f"{out} already has rows: write a new file, or pass --append to add to it")

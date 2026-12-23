@@ -76,7 +76,7 @@ class SafetensorsSource:
         self._headers: dict[Path, dict[str, TensorInfo]] = {}
         self._identities: dict[Path, tuple[int, int, int, int]] = {}
         self._fds: OrderedDict[Path, int] = OrderedDict()
-        self._snapshots: dict[Path, tuple[int, int]] = {}
+        self._snapshots: dict[Path, tuple[int, int, int, int]] = {}
         self.bytes_read = 0
         # The shards of a relative path are opened later, lazily: anchor them where the index was read.
         self._anchor = Path.cwd()
@@ -98,14 +98,16 @@ class SafetensorsSource:
                     name: index.parent / file
                     for name, file in data["weight_map"].items()
                 }
-                # Shards are first read lazily, possibly hours later: note the size and time of every shard that
-                # exists now, so a refresh of the model directory cannot mix generations.
+                # Shards are first read lazily, possibly hours later: note which file every shard that exists now
+                # is, so a refresh of the model directory cannot mix generations. Size and time alone do not tell: a
+                # download that keeps the publisher's timestamps replaces a shard by one of the same size and time.
+                # Read through a handle, as the header's identity is.
                 for shard in set(self.weight_map.values()):
                     try:
-                        status = self._open_path(shard).stat()
+                        with self._open_path(shard).open("rb") as stream:
+                            self._snapshots[shard] = _identity(os.fstat(stream.fileno()))
                     except OSError:
                         continue
-                    self._snapshots[shard] = (status.st_size, status.st_mtime_ns)
             else:
                 file = self.root / "model.safetensors"
                 if file.is_file():
@@ -167,7 +169,7 @@ class SafetensorsSource:
             if begin < previous_end:
                 raise ValueError(f"{file}: tensors {previous!r} and {name!r} overlap in the data region")
         snapshot = self._snapshots.get(file)
-        if snapshot is not None and snapshot != (status.st_size, status.st_mtime_ns):
+        if snapshot is not None and snapshot != _identity(status):
             raise ValueError(f"{file}: shard changed after the source index was read")
         self._headers[file] = result
         self._identities[file] = _identity(status)

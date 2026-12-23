@@ -182,6 +182,40 @@ def test_pooling_needs_one_comparison_and_distinct_seeds(tmp_path):  # DR-212
         analyze.aggregate(str(tmp_path), dirs)
 
 
+def test_the_combined_report_keeps_each_runs_validity_warnings(tmp_path, capsys):
+    """IC-D58: a seed whose client log is short, or whose context guard fired, was averaged without a word."""
+    dirs = []
+    for seed, missing in ((1, False), (2, True)):
+        run_dir = tmp_path / ("seed%d" % seed)
+        cfg = {"model": "m.infernix", "max_context": 100000, "bat_max_context": 100000, "scale": 1.0, "corpus_commit": "c",
+               "seed": seed, "agent_max_tokens": 100, "control_exe": "old.exe", "treatment_exe": "new.exe"}
+        requests = [11, 12, 13]
+        plan = {"actors": [{"steps": [{"op": "request", "seed": s} for s in requests]}]}
+        run_dir.mkdir()
+        (run_dir / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+        (run_dir / "plan.json").write_text(json.dumps(plan), encoding="utf-8")
+        for arm in ("control", "treatment"):
+            sent = requests[:2] if missing and arm == "treatment" else requests
+            clients = [client_row(s, arm=arm, t_send=100.0 * s, t_first=100.0 * s + 1, t_done=100.0 * s + 11) for s in sent]
+            if missing and arm == "control":
+                clients.append({"arm": arm, "actor": "A", "event": "context_guard"})
+            make_arm(run_dir, arm, clients, [done_event(s) for s in sent])
+        analyze.main([str(run_dir)])
+        dirs.append(str(run_dir))
+    capsys.readouterr()
+    analyze.main(["--aggregate", str(tmp_path), *dirs])
+    report = (tmp_path / "report.md").read_text(encoding="utf-8")
+    warnings = next(line for line in report.splitlines() if line.startswith("**Validity warnings:**"))
+    assert "seed 2 treatment: client log has 2 of the plan's 3 request seeds" in warnings
+    assert "seed 2 control: the client context guard fired 1 time(s)" in warnings and "seed 1" not in warnings
+    # A summary written before the warnings were kept says so instead of looking clean.
+    summary = json.loads((tmp_path / "seed1" / "summary.json").read_text(encoding="utf-8"))
+    del summary["validity_warnings"]
+    (tmp_path / "seed1" / "summary.json").write_text(json.dumps(summary), encoding="utf-8")
+    analyze.main(["--aggregate", str(tmp_path), *dirs])
+    assert "does not record whether its arms sent the same requests" in (tmp_path / "report.md").read_text(encoding="utf-8")
+
+
 # ---------------------------------------------------------------------------------------
 # runner.py: parsing and bookkeeping
 # ---------------------------------------------------------------------------------------

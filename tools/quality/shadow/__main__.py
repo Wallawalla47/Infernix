@@ -25,7 +25,8 @@ import time
 import numpy as np
 import torch
 
-from .files import check_capture_artifact, publish_json, read_capture_rows, refuse_inputs_as_output
+from .files import (capture_digest, check_capture_artifact, model_inputs, publish_json, read_capture_rows,
+                    refuse_inputs_as_output)
 from .weights import Weights
 
 
@@ -84,7 +85,11 @@ def main(argv: list[str] | None = None) -> int:
     if args.threads:
         torch.set_num_threads(args.threads)
     capture_meta, capture_rows = Path(str(args.capture) + ".json"), Path(str(args.capture) + ".f32")
-    refuse_inputs_as_output(args.out, [capture_meta, capture_rows])
+    inputs = [capture_meta, capture_rows, *model_inputs(args.artifact, args.ngram_volume)]
+    if args.mistral_checkpoint:  # read on a resume, and written after each block
+        refuse_inputs_as_output(args.mistral_checkpoint, inputs, "--mistral-checkpoint")
+        inputs.append(args.mistral_checkpoint)
+    refuse_inputs_as_output(args.out, inputs)
     meta = json.loads(capture_meta.read_text(encoding="utf-8"))
     check_capture_artifact(meta, args.artifact)
     vocab = int(meta["vocab"])
@@ -92,6 +97,7 @@ def main(argv: list[str] | None = None) -> int:
     if not sequences or not all(s["positions"] for s in sequences):
         raise SystemExit("the capture names no sequence, or one keeps no positions: nothing to compare")
     rows = read_capture_rows(capture_rows, vocab, sum(len(s["positions"]) for s in meta["sequences"]))
+    compared = capture_digest(args.capture)  # the certificate takes this result for these bytes only
     started = time.time()
     weights = Weights(args.artifact)
     model_type = weights.config.get("model_type", "")
@@ -113,8 +119,6 @@ def main(argv: list[str] | None = None) -> int:
         from . import mistral5
         if not args.mistral_fork or args.ngram_volume:
             raise SystemExit("Nano requires --mistral-fork and no n-gram volume")
-        if args.mistral_checkpoint:
-            refuse_inputs_as_output(args.out, [args.mistral_checkpoint])
         logits = mistral5.run(weights, tokens, positions, log, args.mistral_fork,
                               checkpoint=args.mistral_checkpoint)
         oracle = {"mistral_fork": mistral5.FORK, "oracle_source_sha256": mistral5.FILES}
@@ -137,7 +141,8 @@ def main(argv: list[str] | None = None) -> int:
         oracle["transformers"] = transformers.__version__
     result = {"passed": passed, "matched": matched, "complete": complete, "sequences_compared": len(sequences),
               "sequences_captured": len(meta["sequences"]), **total, "sequences": results,
-              **oracle, "artifact": args.artifact, "seconds": time.time() - started,
+              **oracle, "artifact": args.artifact, "capture_sha256": compared, "capture_build": meta.get("build"),
+              "seconds": time.time() - started,
               "detail": (f"{total['elements']} logits of {total['rows']} positions ({coverage}) bit-identical to the "
                          f"publisher's code in exact arithmetic ({source})"
                          + ("" if complete else "; a partial comparison, not a conformance result") if matched else

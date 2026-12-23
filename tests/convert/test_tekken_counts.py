@@ -27,7 +27,7 @@ def test_assistant_counts_and_heldout(tmp_path):
         (tmp_path / f"{split}.jsonl").write_text(json.dumps(record) + "\n", encoding="utf-8")
 
     def run():
-        write_counts(tmp_path, tmp_path, Encoder(), lambda i: " aß中"[i].encode(), "test")
+        write_counts(tmp_path, tmp_path, Encoder(), lambda i: " aß中"[i].encode(), "test", "0123456789abcdef")
 
     write("train", "u", "aaßa")
     write("heldout", "v", "中中中中")
@@ -38,6 +38,7 @@ def test_assistant_counts_and_heldout(tmp_path):
     assert path.read_bytes() == expected.tobytes()
     assert np.fromfile(tmp_path / "ranking.heldout.counts.i64", dtype="<i8")[:4].tolist() == [0, 0, 1, 4]
     info = json.loads((tmp_path / "ranking.train.manifest.json").read_text(encoding="utf-8"))
+    assert (info["vocabulary_fingerprint"], info["vocabulary_evidence"]) == ("0123456789abcdef", "measured")
     assert info["top_tokens"] == [{"id": 1, "token": "a", "count": 3}, {"id": 2, "token": "ß", "count": 2}]
     write("train", "u", "中")
     write("heldout", "u", "a")

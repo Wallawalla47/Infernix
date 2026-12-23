@@ -466,6 +466,62 @@ def test_a_capture_is_compared_whole_and_by_its_own_model_and_never_overwritten(
         files.check_capture_artifact({}, str(other))
 
 
+def sharded_artifact(tmp_path):
+    """A v3 artifact of an entry and continuation parts: the shadow reads all of them."""
+    from tools.artifact.schema import TensorSpec
+    from tools.artifact.writer import ArtifactWriter
+
+    names = [f"w{i}" for i in range(3)]
+    entry = tmp_path / "m.infernix"
+    with ArtifactWriter(entry, [TensorSpec(n, (64, 64), "bf16", "contiguous_le_v1") for n in names],
+                        components={"text": {"config": {"model_type": "qwen4_moe_text"}}},
+                        bindings={f"text/{n}": {"object": n} for n in names}, uses=[], max_file_bytes=16384) as writer:
+        for n in names:
+            writer.write_object(n, bytes(2 * 64 * 64))
+    return entry
+
+
+@pytest.mark.parametrize("command", ["shadow", "bisect"])
+def test_a_report_never_replaces_the_model_or_a_file_beside_it(tmp_path, monkeypatch, command):
+    """RX-1428: only the capture was guarded, so --out could replace the weights or the n-gram volume with JSON, and the
+    fixed staging name RESULT.tmp overwrote whatever had it."""
+    import json
+
+    from tools.quality.shadow import __main__ as main_module
+    from tools.quality.shadow import bisect, files
+
+    entry = sharded_artifact(tmp_path)
+    parts = files.model_inputs(str(entry))
+    assert len(parts) > 1 and parts[0] == entry
+    volume = tmp_path / "m.ngram"
+    volume.write_bytes(b"rows")
+    capture = tmp_path / "c"
+    (tmp_path / "c.json").write_text(json.dumps({"vocab": 4, "artifact": str(entry), "sequences": []}), encoding="utf-8")
+    (tmp_path / "c.f32").write_bytes(b"")
+    (tmp_path / "dump").mkdir()
+
+    def run(out):
+        if command == "shadow":
+            main_module.main([str(capture), "--artifact", str(entry), "--ngram-volume", str(volume), "--out", str(out)])
+        else:
+            bisect.main(["--artifact", str(entry), "--capture", str(capture), "--dump", str(tmp_path / "dump"), "--out",
+                         str(out)])
+
+    before = {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+    for target in [*parts, tmp_path / "." / entry.name, *([volume] if command == "shadow" else [])]:
+        with pytest.raises(SystemExit, match="also an input"):
+            run(target)
+    assert {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == before
+
+    # A capture kept under the old staging name survives the report's publication.
+    foreign = tmp_path / "result.json.tmp"
+    foreign.write_bytes(b"a capture's logits")
+    files.publish_json(tmp_path / "result.json", {"passed": True})
+    assert foreign.read_bytes() == b"a capture's logits"
+    assert json.loads((tmp_path / "result.json").read_text(encoding="utf-8")) == {"passed": True}
+    assert sorted(p.name for p in tmp_path.iterdir() if "result.json" in p.name) == ["result.json", "result.json.tmp"]
+
+
 def test_bisect_pairs_the_dump_only_with_the_captures_first_sequence(tmp_path, monkeypatch):
     # RX-902
     import json
