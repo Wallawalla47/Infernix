@@ -63,6 +63,8 @@ public:
 
     // The lane state a prefix-cache snapshot copies with the target's image: every layer's K and V ring.
     [[nodiscard]] std::vector<DSparkStatePart> snapshot_parts() const;
+    // Those parts' bytes of one lane, from the configuration alone.
+    [[nodiscard]] static std::size_t snapshot_bytes(const Config& config);
 
     // ---- context (committed columns of the forward's last call) ----
     // One lane's sequential columns [first, first + count): their last window (earlier ones would be overwritten

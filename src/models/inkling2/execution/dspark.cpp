@@ -1,6 +1,7 @@
 #include "models/inkling2/execution/dspark.h"
 
 #include "core/device.h"
+#include "core/pinned_upload.h"
 #include "infernix/ops/inkling2_visit.h"
 #include "models/inkling2/execution/draft_buckets.h"
 
@@ -305,8 +306,7 @@ void Drafter::draft(std::int32_t steps, cudaStream_t stream, std::int32_t rows, 
     if (full_launch_splits < 0 || full_launch_splits > full_splits_) {
         throw std::invalid_argument("inkling2 dspark: the full layer's launch width is 1 .. its splits");
     }
-    CUDA_CHECK(cudaMemcpyAsync(round_, host_round_, static_cast<std::size_t>(rows) * sizeof(ik::DSparkRound),
-                               cudaMemcpyHostToDevice, stream));
+    upload_pinned(round_, host_round_, static_cast<std::size_t>(rows) * sizeof(ik::DSparkRound), stream);
     draft_blocks(rows, steps, stream, full_launch_splits);
 }
 
@@ -482,16 +482,10 @@ void Drafter::draft_blocks(std::int32_t blocks, std::int32_t steps, cudaStream_t
 }
 
 void Drafter::download(std::int32_t steps, cudaStream_t stream, std::int32_t rows) {
-    if (rows == 1) { // one row: its steps only
-        CUDA_CHECK(cudaMemcpyAsync(host_tokens_, tokens_, static_cast<std::size_t>(steps) * 4, cudaMemcpyDeviceToHost, stream));
-        CUDA_CHECK(cudaMemcpyAsync(host_probabilities_, probabilities_, static_cast<std::size_t>(steps) * 4,
-                                   cudaMemcpyDeviceToHost, stream));
-        return;
-    }
-    // Several rows: their whole slots, in one copy each.
-    const std::size_t bytes = static_cast<std::size_t>(rows) * kB * 4;
-    CUDA_CHECK(cudaMemcpyAsync(host_tokens_, tokens_, bytes, cudaMemcpyDeviceToHost, stream));
-    CUDA_CHECK(cudaMemcpyAsync(host_probabilities_, probabilities_, bytes, cudaMemcpyDeviceToHost, stream));
+    // One row: its steps only. Several: their whole slots.
+    const std::size_t bytes      = static_cast<std::size_t>(rows == 1 ? steps : rows * kB) * 4;
+    const PinnedResult results[] = {{host_tokens_, tokens_, bytes}, {host_probabilities_, probabilities_, bytes}};
+    store_pinned_group(results, stream); // by the SMs: a snapshot on its way to the Host may hold the copy engine for milliseconds
 }
 
 } // namespace infernix::models::inkling2

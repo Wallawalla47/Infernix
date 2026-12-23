@@ -96,6 +96,13 @@ ProgramDevicePlan Program::plan_device(const ProgramOptions& options, const Conf
         const runtime::paged_prefix::PrefixHostLayout host = runtime::paged_prefix::plan_prefix_host_layout(kv.pool.spec.geometry, image, 0);
         out.prefix_slab_bytes               = host.slab_bytes;
         out.prefix_image_slabs              = host.image_slabs;
+        // Copied here first, a snapshot is out of the lanes' way in a fraction of a millisecond. The copy over the link takes
+        // about 7 ms, which the lane's next call, and every call behind it in the stream, waited out. --lossless calls take
+        // far longer than that.
+        if (options.prefix_cache && !options.lossless) {
+            out.capture_stage = image + (options.dspark ? Drafter::kSnapshotBytes : 0U) +
+                                (options.dflash2 && config.dflash2 ? DFlash2Drafter::snapshot_bytes(config) : 0U);
+        }
     }
     out.io        = static_cast<std::uint64_t>(config.text.vocab_size) * 4 * lanes * 2 +
              detail::mask_bytes(options, config.text.vocab_size) + detail::constraint_bytes(options);

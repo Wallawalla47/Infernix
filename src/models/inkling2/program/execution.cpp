@@ -616,6 +616,7 @@ FinishResult ProgramImpl::finish(SequenceHandle sequence) noexcept {
     out.speculative   = std::move(stats.speculative);
     out.ablation_gate = gate_decision(lanes_[index]);
     report_rounds(lanes_[index]);
+    keep_reply(index);
     // The prompt tokens past the reused prefix that this request's accepted captures made reusable for a later
     // request (Anthropic's cache_creation_input_tokens), as the other families report them.
     if (const Lane& lane = lanes_[index]; prefix_ && lane.prefix.reuse) {

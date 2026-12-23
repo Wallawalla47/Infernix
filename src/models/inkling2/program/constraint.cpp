@@ -120,15 +120,17 @@ void ProgramImpl::constrain_staged(float* logits, std::size_t rows) {
     Tensor observed(device + w.observed, DType::FP32, {ops::kTokenObserveRecord, columns});
     ops::constrain_logits(in, nullptr, descriptors, choices, counts, vocab_, records, &observe, &observed,
                           device_.stream);
+    auto* const host             = static_cast<std::int32_t*>(constraint_host_->data());
+    const PinnedResult results[] = {{host + w.records, device + w.records, 4 * rows * ops::kTokenConstraintRecord},
+                                    {host + w.observed, device + w.observed, 4 * rows * ops::kTokenObserveRecord}};
+    store_pinned_group(results, device_.stream);
 }
 
 void ProgramImpl::take_constraint_draws(std::size_t rows) {
     const ConstraintWords w = constraint_words(static_cast<std::uint32_t>(lanes_.size()));
-    std::vector<float> records(rows * ops::kTokenConstraintRecord), observed(rows * ops::kTokenObserveRecord);
-    CUDA_CHECK(cudaMemcpy(records.data(), static_cast<const std::int32_t*>(constraint_.p) + w.records,
-                          4ULL * records.size(), cudaMemcpyDeviceToHost));
-    CUDA_CHECK(cudaMemcpy(observed.data(), static_cast<const std::int32_t*>(constraint_.p) + w.observed,
-                          4ULL * observed.size(), cudaMemcpyDeviceToHost));
+    const auto* const host = static_cast<const float*>(constraint_host_->data()); // finish_sample has waited for the stream
+    const std::span<const float> records(host + w.records, rows * ops::kTokenConstraintRecord);
+    const std::span<const float> observed(host + w.observed, rows * ops::kTokenObserveRecord);
     for (std::size_t row = 0; row < rows; ++row) {
         const std::int32_t d = staged_descriptors_[row];
         if (d == -1) { continue; }
@@ -184,7 +186,9 @@ void ProgramImpl::launch_sample(std::size_t rows, std::span<const std::int32_t> 
             ops::sample(in, out, vocab_, static_cast<const ops::SamplingConfig*>(configs_.p) + first, positions, purpose,
  sampling_, device_.stream, !o_.lossless);
         }
-        CUDA_CHECK(cudaMemcpyAsync(host_sampled_, sampled_.p, 4 * rows, cudaMemcpyDeviceToHost, device_.stream));
+        // By the SMs: a snapshot on its way to the Host may hold the copy engine for milliseconds.
+        const PinnedResult result{host_sampled_, sampled_.p, 4 * rows};
+        store_pinned_group({&result, 1}, device_.stream);
     }
 
 void ProgramImpl::check_moe_error() {
@@ -207,14 +211,20 @@ void ProgramImpl::check_moe_error() {
         "); the call's expert output is incomplete");
 }
 
+void ProgramImpl::synchronize_seen() {
+    if (unpackable_.p != nullptr) {
+        const PinnedResult result{host_unpackable_, unpackable_.p, 4 * kMaximumConcurrency};
+        store_pinned_group({&result, 1}, device_.stream);
+    }
+    CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+    if (unpackable_.p != nullptr) { std::copy_n(host_unpackable_, kMaximumConcurrency, unpackable_seen_.begin()); }
+}
+
 void ProgramImpl::finish_sample(std::size_t rows, bool verify) {
     const auto wait = Clock::now();
-    CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+    synchronize_seen();
     wait_ns_ += elapsed_ns(wait);
     check_moe_error();
-    if (unpackable_.p != nullptr) {
-        CUDA_CHECK(cudaMemcpy(unpackable_seen_.data(), unpackable_.p, 4 * kMaximumConcurrency, cudaMemcpyDeviceToHost));
-    }
     for (std::size_t row = 0; row < rows; ++row) {
         sampled_tokens_[row] = host_sampled_[row];
         const bool unpackable = !verify && unpackable_seen_[sample_lanes_[row]] != kNoPosition;
@@ -420,8 +430,8 @@ void ProgramImpl::enqueue_readouts(std::span<const std::uint32_t> lanes) {
     Tensor work(device + w.readout_work, DType::FP32, {ops::kReadoutTileWords * tiles, columns});
     Tensor records(device + w.readout_records, DType::FP32, {ops::kReadoutRecord, columns});
     ops::readout_logits(logits, id_tensor, count_tensor, vocab_, work, records, device_.stream);
-    CUDA_CHECK(cudaMemcpyAsync(host + w.readout_records, device + w.readout_records,
-                               4ULL * ops::kReadoutRecord * lanes.size(), cudaMemcpyDeviceToHost, device_.stream));
+    const PinnedResult result{host + w.readout_records, device + w.readout_records, 4ULL * ops::kReadoutRecord * lanes.size()};
+    store_pinned_group({&result, 1}, device_.stream);
 }
 
 PromptReadout ProgramImpl::take_readout(const Lane& lane, std::size_t column) const {

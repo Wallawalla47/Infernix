@@ -28,6 +28,7 @@ RequestBasePlan ProgramImpl::plan_request(PreparedPrompt&& prompt, const runtime
     base->reuse        = prefix_ != nullptr && options.allow_prefix_reuse && data->reusable;
     base->block_hashes = std::move(data->block_hashes);
     base->block_extras = std::move(data->block_extras);
+    base->image_key    = data->image_prefix_keys.empty() ? 0U : data->image_prefix_keys.back();
     base->tap_hints    = std::move(data->tap_hints);
     // --dynamic-ablation: the gate reads the end of every user message (tool results, an assistant prefill or the
     // answer's opener are not the user's): one that reaches the threshold keeps the conversation cut. The turns a
@@ -302,6 +303,7 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
             lane               = Lane{};
             lane.tokens        = base.impl_->tokens;
             lane.images        = base.impl_->images;
+            lane.image_key     = base.impl_->image_key;
             lane.listings      = base.impl_->listings;
             lane.prompt_tokens = base.impl_->summary.prompt_tokens;
             lane.options       = base.impl_->options;
@@ -346,6 +348,7 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
         } else if (lane.penalties) {
             CUDA_CHECK(cudaMemsetAsync(lane_counts(idx), 0, static_cast<std::size_t>(vocab_) * 4, device_.stream));
         }
+        if (prefix_) { prefix_->order_lane_reuse(idx); } // the lane's last request may still be copied out of its image
         if (quote == nullptr) {
             zero_lane_state(idx); // a fresh state
         } else {
@@ -395,9 +398,7 @@ void ProgramImpl::rebuild_counts(std::uint32_t idx) {
         const TokenId token = lane.tokens[p];
         if (token >= 0 && token < vocab_) { ++penalty_host_[static_cast<std::size_t>(token)]; }
     }
-    // A pageable source: the call returns once the counts are staged, in the compute stream's order.
-    CUDA_CHECK(cudaMemcpyAsync(lane_counts(idx), penalty_host_.data(), penalty_host_.size() * 4, cudaMemcpyHostToDevice,
-                               device_.stream));
+    upload_pinned(lane_counts(idx), penalty_host_.data(), penalty_host_.size() * 4, device_.stream);
 }
 
 void ProgramImpl::bind_snapshot(std::uint32_t idx, const QuoteImpl& quote, std::uint32_t k) {

@@ -354,6 +354,9 @@ struct ProgramOptions {
     // --fast-path prompt-pv16 and prompt-int8-scores (Forward::set_prompt_paths).
     bool prompt_pv16            = false;
     bool prompt_int8_scores     = false;
+    // free-cache-resume: the prefix cache keeps the state after a reply, and a paused reply's, under the keys of a later prompt that holds
+    // the reply. It was computed on the decode route, whose bits differ from the prompt route's; without it no other request finds such state.
+    bool reply_cache            = false;
     // --lora: the adapter's padded rank (0: none), which sizes its per-call workspace on the route the Program runs.
     std::uint32_t lora_rank     = 0;
     // --dynamic-ablation on (with --ablate and a sidecar gate, docs/ablate.md): each request starts stock; its gate scores
@@ -423,6 +426,7 @@ struct ProgramDevicePlan {
     std::uint64_t state         = 0; // the lanes' state images
     std::uint64_t workspace     = 0; // the Forward's call buffers and the sampling workspace
     std::uint64_t io            = 0; // per-call inputs, logits rows and sampling arrays
+    std::uint64_t capture_stage = 0; // one snapshot image on its way to the Host; 0 without the prefix cache and on --lossless
     std::uint32_t graph_bound   = 0;
     // The CUDA graph executables the Program instantiates (every round's at startup, the rounds of several rows' past
     // kRowsGraphs on first use): kGraphDriverBytes, kGraphLaneBytes a lane and kGraphExecutableBytes each.
@@ -432,7 +436,7 @@ struct ProgramDevicePlan {
     // at least image_slabs + 2 slabs (PrefixCache's constructor); 0 for scoring, where there is no prefix cache.
     std::uint64_t prefix_slab_bytes  = 0;
     std::uint32_t prefix_image_slabs = 0;
-    [[nodiscard]] std::uint64_t fixed_bytes() const noexcept { return kv + state + workspace + io + graphs; }
+    [[nodiscard]] std::uint64_t fixed_bytes() const noexcept { return kv + state + workspace + io + capture_stage + graphs; }
 };
 
 class Program {

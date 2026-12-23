@@ -179,11 +179,8 @@ public:
 
     // Uploads the call's tokens and column map (synchronous copies) and fixes the call's width.
     void prepare(const CallPlan& call);
-    // The same through `staging` (pinned, upload_words() words, unused by any copy still in flight) on `stream`.
-    void upload(const CallPlan& call, std::int32_t* staging, cudaStream_t stream);
-    [[nodiscard]] std::size_t upload_words() const noexcept {
-        return 3 * static_cast<std::size_t>(capacity_) + ops::inkling2::kMaxAttentionLanes + 3 * static_cast<std::size_t>(max_groups_);
-    }
+    // The same on `stream`, read by the SMs: the GPU has one copy engine, and a snapshot on its way to the Host may hold it for 7 ms.
+    void upload(const CallPlan& call, cudaStream_t stream);
     // The columns a call may have (decode and verify calls: at most kMaxForwardColumns).
     [[nodiscard]] std::int32_t capacity() const noexcept { return capacity_; }
     // The device memory a forward of these lanes and capacity allocates.

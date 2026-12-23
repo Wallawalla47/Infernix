@@ -78,6 +78,8 @@ infernix::EngineOptions cache_options(const std::filesystem::path& artifact, inf
     options.context_cache.enabled               = true;
     options.context_cache.host_capacity_bytes   = std::size_t{6} << 30U;
     options.speculative.backend                 = infernix::SpeculativeBackend::None;
+    // Resumed requests equal cold ones where the cache holds the state of prompts alone. The conformance suite's `reply` has the rest.
+    options.fast_path_exclusions = {infernix::FastPath::FreeCacheResume};
     options.diagnostic_observer.callback = [](const infernix::Diagnostic& d) {
         if (d.level >= infernix::DiagnosticLevel::Info) { std::cerr << "[engine] " << d.message << '\n'; }
     };
@@ -279,6 +281,7 @@ void next_turn(const std::filesystem::path& artifact, int route) {
     } else if (route == 2) {
         options.expert_a16_activations = true;
         options.fast_paths             = false;
+        options.fast_path_exclusions.clear();
     }
     infernix::Engine engine = infernix::test::start_engine(options);
     const auto text = [](infernix::ChatRole role, std::string value) {
@@ -646,6 +649,7 @@ int main() {
             if (arm == 0) {
                 options.expert_a16_activations = true;
                 options.fast_paths             = false;
+                options.fast_path_exclusions.clear();
             } else {
                 options.q8_weights = true;
             }

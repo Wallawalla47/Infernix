@@ -2,7 +2,7 @@
 
 namespace infernix::models::inkling2::detail {
 
-ProgramImpl::ProgramImpl(const Parameters& parameters, DeviceContext& device, ProgramOptions options) : p_(parameters), c_(parameters.model.config().text), device_(device), o_(std::move(options)), plan_(Program::plan_device(o_, parameters.model.config())), shadows_(tree_shadow_lanes(o_)), physical_lanes_(o_.max_concurrency + shadows_), forward_(parameters, static_cast<std::int32_t>(physical_lanes_), forward_capacity(o_), expert_activation(o_), o_.a8, o_.window_codec, o_.bf16_logits), vocab_(static_cast<std::int32_t>(c_.vocab_size)), lanes_(o_.max_concurrency), sampling_(ops::sampling_workspace_capacity_bytes(vocab_, 1, static_cast<std::int32_t>(kMaximumConcurrency)) + 4096), host_(align_256(forward_.upload_words() * 4 * kStagingSlots) + align_256(sizeof(ops::SamplingConfig) * kMaxSampleRows) + 3 * align_256(4 * kMaxSampleRows) + align_256(4)) {
+ProgramImpl::ProgramImpl(const Parameters& parameters, DeviceContext& device, ProgramOptions options) : p_(parameters), c_(parameters.model.config().text), device_(device), o_(std::move(options)), plan_(Program::plan_device(o_, parameters.model.config())), shadows_(tree_shadow_lanes(o_)), physical_lanes_(o_.max_concurrency + shadows_), forward_(parameters, static_cast<std::int32_t>(physical_lanes_), forward_capacity(o_), expert_activation(o_), o_.a8, o_.window_codec, o_.bf16_logits), vocab_(static_cast<std::int32_t>(c_.vocab_size)), lanes_(o_.max_concurrency), sampling_(ops::sampling_workspace_capacity_bytes(vocab_, 1, static_cast<std::int32_t>(kMaximumConcurrency)) + 4096), host_(align_256(sizeof(ops::SamplingConfig) * kMaxSampleRows) + 3 * align_256(4 * kMaxSampleRows) + align_256(4) + align_256(4 * kMaximumConcurrency)) {
         forward_.set_prompt_paths(o_.prompt_pv16, o_.prompt_int8_scores);
         const StateLayout& layout = forward_.layout();
         const std::uint32_t pages = pages_per_lane(o_.max_context);
@@ -97,8 +97,6 @@ view_.side_v.push_back(static_cast<std::uint8_t*>(pool_->plane(at + 3).data));
             constraint_host_.emplace(bytes);
         }
         auto* base         = static_cast<std::byte*>(host_.data());
-        staging_           = reinterpret_cast<std::int32_t*>(base);
-        base += align_256(forward_.upload_words() * 4 * kStagingSlots);
         host_configs_ = reinterpret_cast<ops::SamplingConfig*>(base);
         base += align_256(sizeof(ops::SamplingConfig) * kMaxSampleRows);
         host_positions_ = reinterpret_cast<std::int32_t*>(base);
@@ -112,6 +110,8 @@ view_.side_v.push_back(static_cast<std::uint8_t*>(pool_->plane(at + 3).data));
         moe_error_  = reinterpret_cast<std::uint32_t*>(base);
         *moe_error_ = 0;
         forward_.set_moe_error_word(moe_error_);
+        base += align_256(4);
+        host_unpackable_ = reinterpret_cast<std::uint32_t*>(base);
         if (o_.kv_codec == ops::inkling2::KvCodec::Bf16Packed || o_.window_codec == ops::inkling2::KvCodec::Bf16Packed) {
             // bf16p pools or rings: each lane's lowest appended position with no packed form (atomicMin; 0xFFFFFFFF:
             // none).
@@ -215,6 +215,11 @@ for (const DSparkStatePart& part : dflash2_->snapshot_parts()) {
     const std::size_t bytes = static_cast<std::size_t>(part.lane_words) * 2;
     images.parts.push_back({reinterpret_cast<std::byte*>(part.base), bytes, bytes});
 }
+            }
+            if (plan_.capture_stage != 0) {
+                if (images.image_bytes() != plan_.capture_stage) { throw std::logic_error("Inkling 2: a snapshot's size and its plan disagree"); }
+                capture_stage_       = DeviceBuffer(plan_.capture_stage);
+                config.capture_stage = static_cast<std::byte*>(capture_stage_.p);
             }
             prefix_ = std::make_unique<runtime::paged_prefix::PrefixCache>(config, *pool_, images, o_.prefix_host_bytes, device_.stream);
         }

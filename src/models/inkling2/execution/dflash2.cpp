@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/layout.h"
+#include "core/pinned_upload.h"
 #include "infernix/ops/candidate_selector.h"
 #include "infernix/ops/inkling2_projections.h"
 #include "infernix/ops/context_kv_materialize.h"
@@ -306,6 +307,13 @@ DFlash2Drafter::DFlash2Drafter(const Parameters& parameters, const Forward& forw
 
 DFlash2Drafter::~DFlash2Drafter() = default;
 
+std::size_t DFlash2Drafter::snapshot_bytes(const Config& config) {
+    const DFlash2Config& d = *config.dflash2;
+    LayoutBuilder ring;
+    const CyclicKVCacheLayout layout = plan_cyclic_kv_cache(ring, d.layers, d.window, dim(d.kv_heads), dim(d.head_dim), 1);
+    return std::size_t{2} * d.layers * 2 * static_cast<std::size_t>(layout.head_dim) * layout.padded_capacity * static_cast<std::size_t>(layout.num_kv_heads);
+}
+
 std::vector<DSparkStatePart> DFlash2Drafter::snapshot_parts() const {
     std::vector<DSparkStatePart> out;
     for (const CyclicKVCacheLayerView& layer : layers_) {
@@ -389,7 +397,7 @@ void DFlash2Drafter::stage_commit(std::span<const std::int32_t> counts, std::spa
 void DFlash2Drafter::commit_rows(std::int32_t rows, cudaStream_t s) {
     if (rows < 1 || rows > lanes_) { throw std::invalid_argument("inkling2 dflash2: a commit's context of 1 .. lanes rows"); }
     const std::size_t P = IoLayout(lanes_, 0).P;
-    CUDA_CHECK(cudaMemcpyAsync(commit_, host_commit_, 3 * P * 4, cudaMemcpyHostToDevice, s));
+    upload_pinned(commit_, host_commit_, 3 * P * 4, s);
     const ForwardBuffers& fb = forward_.buffers();
     const auto F             = static_cast<std::int32_t>(config_.feature_width(p_.model.config().text.hidden_size));
     ik::dflash2_gather_columns(fb.features, F, fb.position, commit_, static_cast<std::int32_t>(P), rows, kWidth, gathered_,
@@ -453,7 +461,7 @@ void DFlash2Drafter::draft(cudaStream_t s, std::int32_t rows) {
     const std::int32_t H = dim(text.hidden_size), W = kWidth, B = rows, K = kDrafts, columns = W * B;
     // The round words (anchors, frontiers, valid columns and slots of every lane) and the selector configs from pinned
     // memory.
-    CUDA_CHECK(cudaMemcpyAsync(anchors_, host_words_, 4 * IoLayout(lanes_, 0).round, cudaMemcpyHostToDevice, s));
+    upload_pinned(anchors_, host_words_, 4 * IoLayout(lanes_, 0).round, s);
     work_->reset();
     const Tensor anchors(anchors_, DType::I32, {B}), frontiers(frontiers_, DType::I32, {B});
     const Tensor valid(valid_, DType::I32, {B}), slots(slots_, DType::I32, {B});
@@ -508,7 +516,7 @@ void DFlash2Drafter::build_tree(std::int32_t depth, std::int32_t nodes, std::int
     // (row 0's: position j's candidates at j * 16, its projection at j * rank) and the build, under the row's staged draw
     // (the draft's: configs_[0]), with the drafts' softcap and coupled draws, so the main chain is the draft's.
     host_tree_drafts_[0] = N - 1;
-    CUDA_CHECK(cudaMemcpyAsync(tree_extent_, host_tree_drafts_, 4, cudaMemcpyHostToDevice, s));
+    upload_pinned(tree_extent_, host_tree_drafts_, 4, s);
     work_->reset();
     const Tensor candidates(candidates_, DType::I32, {kCandidates, D, 1});
     const Tensor scores(lattice_scores_, DType::FP32, {kCandidates, D, 1});
@@ -525,9 +533,10 @@ void DFlash2Drafter::build_tree(std::int32_t depth, std::int32_t nodes, std::int
                                  frontiers, extents, configs_, {.nodes = N, .main_depth = D, .paths = paths},
                                  drafts, column_candidates, q, rows, masks, valid, *work_, s,
                                  config_.softcap_after_correction ? config_.softcap : 0.0F, /*couple_draws=*/true);
-    CUDA_CHECK(cudaMemcpyAsync(host_tree_row_, tree_row_, sizeof(ops::SpeculativeTreeRow), cudaMemcpyDeviceToHost, s));
-    CUDA_CHECK(cudaMemcpyAsync(host_tree_drafts_, tree_drafts_, 4 * static_cast<std::size_t>(N - 1),
-                               cudaMemcpyDeviceToHost, s));
+    // By the SMs: a snapshot on its way to the Host may hold the copy engine for milliseconds.
+    const PinnedResult results[] = {{host_tree_row_, tree_row_, sizeof(ops::SpeculativeTreeRow)},
+                                    {host_tree_drafts_, tree_drafts_, 4 * static_cast<std::size_t>(N - 1)}};
+    store_pinned_group(results, s);
 }
 
 void DFlash2Drafter::context_into(std::int32_t first, std::int32_t count, const std::int32_t* lanes, cudaStream_t s) {
@@ -550,8 +559,8 @@ void DFlash2Drafter::download_candidates(std::int32_t row, std::int32_t step, st
 
 void DFlash2Drafter::download(cudaStream_t s, std::int32_t rows) {
     const std::size_t bytes = static_cast<std::size_t>(rows) * kDrafts * 4;
-    CUDA_CHECK(cudaMemcpyAsync(host_drafts_, drafts_, bytes, cudaMemcpyDeviceToHost, s));
-    CUDA_CHECK(cudaMemcpyAsync(host_confidence_, confidence_, bytes, cudaMemcpyDeviceToHost, s));
+    const PinnedResult results[] = {{host_drafts_, drafts_, bytes}, {host_confidence_, confidence_, bytes}};
+    store_pinned_group(results, s);
 }
 
 } // namespace infernix::models::inkling2

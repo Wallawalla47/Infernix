@@ -87,6 +87,7 @@ std::uint32_t ProgramImpl::restart_cut(std::uint32_t index) {
         CUDA_CHECK(cudaMemsetAsync(lane_counts(index), 0, static_cast<std::size_t>(vocab_) * 4, device_.stream));
     }
     // An earlier cut turn's state (a conversation the gate cut before) serves as a resume's would; else a root start.
+    if (prefix_) { prefix_->order_lane_reuse(index); } // a snapshot of the stock pass may still be copied out
     if (!(lane.prefix.reuse && bind_cut_source(index))) { zero_lane_state(index); }
     if (lane.prefix.reuse) {
         plan_lane_taps(index, prompt, lane.prefix.hashes, lane.prefix.extras, lane.tap_hints, lane.images);
@@ -158,11 +159,7 @@ void ProgramImpl::upload(const CallPlan& call, bool map) {
         map_call_pages(call);
         if (prefix_) { order_after_cache(call); }
     }
-    slot_ = (slot_ + 1) % kStagingSlots;
-    if (slot_used_[slot_]) { CUDA_CHECK(cudaEventSynchronize(slot_events_[slot_])); }
-    forward_.upload(call, staging_ + slot_ * forward_.upload_words(), device_.stream);
-    CUDA_CHECK(cudaEventRecord(slot_events_[slot_], device_.stream));
-    slot_used_[slot_] = true;
+    forward_.upload(call, device_.stream);
 }
 
 } // namespace infernix::models::inkling2::detail

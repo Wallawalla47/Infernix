@@ -1,6 +1,7 @@
 #include "models/inkling2/execution/forward.h"
 
 #include "core/device.h"
+#include "core/pinned_upload.h"
 #include "core/temporary_switches.h"
 #include "core/tensor.h"
 #include "infernix/ops/inkling2_projections.h"
@@ -423,16 +424,12 @@ void Forward::prepare(const CallPlan& call) {
     copy(b_.first, call.first), copy(b_.groups, groups);
 }
 
-void Forward::upload(const CallPlan& call, std::int32_t* staging, cudaStream_t stream) {
+void Forward::upload(const CallPlan& call, cudaStream_t stream) {
     const std::vector<std::int32_t> groups = layout_call(call);
-    std::int32_t* at = staging;
-    const auto copy = [&](void* dst, const std::vector<std::int32_t>& src) {
-        std::copy(src.begin(), src.end(), at);
-        CUDA_CHECK(cudaMemcpyAsync(dst, at, src.size() * 4, cudaMemcpyHostToDevice, stream));
-        at += src.size();
-    };
-    copy(b_.tokens, call.tokens), copy(b_.lane, call.lane), copy(b_.position, call.position);
-    copy(b_.first, call.first), copy(b_.groups, groups);
+    const auto words = [](void* dst, const std::vector<std::int32_t>& src) { return PinnedUpload{dst, src.data(), src.size() * 4}; };
+    const PinnedUpload uploads[] = {words(b_.tokens, call.tokens), words(b_.lane, call.lane), words(b_.position, call.position),
+                                    words(b_.first, call.first), words(b_.groups, groups)};
+    upload_pinned_group(uploads, stream);
 }
 
 ik::ColumnMap Forward::column_map() const { return {b_.lane, b_.position, b_.first, columns_}; }

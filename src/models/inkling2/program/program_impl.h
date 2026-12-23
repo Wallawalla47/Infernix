@@ -13,6 +13,7 @@
 #include "core/device.h"
 #include "core/layout.h"
 #include "core/paged_kv_cache.h"
+#include "core/pinned_upload.h"
 #include "core/vram_budget.h"
 #include "infernix/ops/argmax.h"
 #include "infernix/ops/inkling2_attention.h"
@@ -90,6 +91,7 @@ struct BasePlanImpl {
     std::shared_ptr<const ConstraintPlan> constraint; // null: unconstrained
     std::vector<TokenId> tokens;
     std::shared_ptr<const std::vector<PromptImage>> images; // null: a text prompt
+    std::uint64_t image_key = 0;                            // the key of all of them, as the frontend's block extras carry it
     std::shared_ptr<const std::vector<std::vector<TokenId>>> listings; // PreparedPromptData::listings; null: none
     runtime::RequestPlanSummary summary;
     runtime::ResolvedExecutionOptions options;
@@ -439,6 +441,7 @@ struct Lane {
     std::vector<TokenId> tokens;       // the prompt, then the committed output and forced tokens
     std::vector<std::uint32_t> forced; // the positions in `tokens` of forced tokens (the penalties count sampled ones)
     std::shared_ptr<const std::vector<PromptImage>> images; // the prompt's images (null: none)
+    std::uint64_t image_key = 0;                            // the key of all of them (BasePlanImpl)
     std::shared_ptr<const std::vector<std::vector<TokenId>>> listings; // the prompt's numbered tool listings (null: none)
     std::uint32_t prompt_tokens = 0;
     std::uint32_t processed     = 0; // positions whose state the lane holds
@@ -489,14 +492,14 @@ struct Lane {
     // The drafts the calibration observed and those accepted, by probability decile (report_rounds, Debug).
     std::array<std::uint32_t, runtime::speculative::DraftCalibration::kBins> decile_verified{}, decile_accepted{};
     // The prefix cache: whether the request reuses and publishes, its keys (a block past the prompt's full blocks under
-    // `salt`, a decode-route key only resumes ask for: pause_keys), the blocks its row maps from the cache (path, root
+    // `salt`: ledger_keys), the blocks its row maps from the cache (path, root
     // first: pinned for the lane), the taps still to take, the snapshot frontiers on its path, what it published
     // (withdrawn when its logits go non-finite), the restore its first call waits for and the capture its next call's
     // image writes wait for.
     struct Prefix : runtime::paged_prefix::Publication {
         bool reuse = false;
         std::vector<std::uint64_t> hashes, extras;
-        std::uint64_t salt = 0; // 0: no decode-route key yet (pause_keys)
+        std::uint64_t salt = 0; // the extra key of the blocks past the prompt's (ledger_keys)
         std::vector<runtime::prefix_cache::NodeRef> path;
         std::vector<runtime::prefix_cache::PlannedTap> taps;
         std::vector<std::uint32_t> frontiers;
@@ -697,8 +700,9 @@ public:
     // ---------------------------------------------------------------- pause and replay
     // Pauses a resident at its committed boundary. Its prompt-computed blocks are the cache's as at any release; past the
     // prompt's full blocks its blocks, and its state at the frontier, go in under the request's private key
-    // (pause_keys), so only its resume finds them: decode-computed state is never another request's prefix (a resumed
-    // request's output equals a cold one's). The lane is then released and the Engine receives the ResumeState.
+    // (ledger_keys), so only its resume finds them: decode-computed state is never another request's prefix (a resumed
+    // request's output equals a cold one's) but with free-cache-resume. The lane is then released and the Engine receives
+    // the ResumeState.
     bool start_pause(SequenceHandle sequence);
 
     // The keys of the lane's ledger: its prompt's full blocks as the frontend keyed them (extras zero without images),
@@ -706,12 +710,17 @@ public:
     // state (from the prompt's end on), which a request whose prompt covers them computes on the prompt route: only a
     // resume asks for them (a fresh prompt's keys carry no salt). Their bits are those of any request with the same
     // ledger and prompt length (decode is lane- and width-invariant), so the key need not name the request.
-    void pause_keys(Lane& lane);
+    // With free-cache-resume they take the extra keys a later prompt with the reply has instead, and serve it.
+    void ledger_keys(Lane& lane);
 
-    // A pause's publication: the lane's full blocks through its frontier F (pause_keys) and its endpoint at F when the
+    // free-cache-resume: the state after a finished reply, at least a block past the lane's deepest snapshot, for the conversation's next
+    // turn. Before the lane's release; a failure costs the snapshot alone.
+    void keep_reply(std::uint32_t idx) noexcept;
+
+    // A pause's publication: the lane's full blocks through its frontier F (ledger_keys) and its endpoint at F when the
     // snapshot's key is private or prompt-computed (a frontier past the prompt inside the prompt's last block would be
-    // keyed by the shared anchor: no endpoint then, and the resume replays from the deepest snapshot). The capture id,
-    // or 0.
+    // keyed by the shared anchor: no endpoint then but with free-cache-resume, and the resume replays from the deepest
+    // snapshot). The capture id, or 0.
     std::uint64_t pause_publish(std::uint32_t idx);
 
     // The tokens a pause now would recompute on its resume.
@@ -1196,7 +1205,7 @@ private:
 
     // After a prompt (or replay) call: the lane's full blocks the call completed are published, then each tap the call
     // reached is captured. Shared keys hold prompt-computed state only (a resumed request's output equals a cold one's);
-    // a replay's decode-route blocks take their private keys (pause_keys).
+    // a replay's decode-route blocks take the ledger's (ledger_keys).
     void publish_prefill(std::uint32_t idx);
 
     // The lane's full blocks below `end` not yet on its path, each keyed by its block hash (the cache takes the lane's
@@ -1845,10 +1854,9 @@ private:
                                                                    ? lane.processed
                                                                    : static_cast<std::uint32_t>(lane.tokens.size()) - 1U);
         }
-        CUDA_CHECK(cudaMemcpyAsync(configs_.p, host_configs_, sizeof(ops::SamplingConfig) * lanes.size(),
-                                   cudaMemcpyHostToDevice, device_.stream));
-        CUDA_CHECK(cudaMemcpyAsync(positions_.p, host_positions_, 4 * lanes.size(), cudaMemcpyHostToDevice,
-                                   device_.stream));
+        const PinnedUpload draws[] = {{configs_.p, host_configs_, sizeof(ops::SamplingConfig) * lanes.size()},
+                                      {positions_.p, host_positions_, 4 * lanes.size()}};
+        upload_pinned_group(draws, device_.stream);
         // A verify call's columns are drafting rows', and a token-constrained row never drafts (dspark_round,
         // dspark_rows_round).
         if (verify) {
@@ -1903,6 +1911,8 @@ private:
     // `verify`: a DSpark verify call, whose rows with no packed form fail the request only at accepted positions
     // (decode_dspark decides once the accepted prefix is known).
     void finish_sample(std::size_t rows, bool verify = false);
+    // Waits for the compute stream; with bf16p K and V unpackable_seen_ then holds the lanes' words.
+    void synchronize_seen();
 
     // A uniform decode round (every lane one input) as the graph of its (lanes, columns), captured on first use; the
     // call plan, configs and positions are uploaded before the launch.
@@ -2008,6 +2018,7 @@ private:
     std::int32_t vocab_ = 0;
     std::vector<Lane> lanes_;
     DeviceBuffer images_, counts_, configs_, positions_, sampled_, gathered_;
+    DeviceBuffer capture_stage_; // ProgramDevicePlan::capture_stage
     DeviceBuffer score_hidden_; // ScoreOptions::prompt_hidden_states: BF16 [layers][H]
     // --dynamic-ablation: the sidecar's gate, the lanes' cut bytes, the probe's pinned rows ([lanes][H] BF16), whether
     // the uploaded call holds a cut lane (upload) and a scoring window's choice.
@@ -2020,7 +2031,6 @@ private:
     StateView view_;
     WorkspaceArena sampling_;
     PinnedHostBuffer host_;
-    std::int32_t* staging_                = nullptr;
     ops::SamplingConfig* host_configs_    = nullptr;
     std::int32_t* host_positions_         = nullptr;
     std::int32_t* host_sampled_           = nullptr;
@@ -2065,6 +2075,7 @@ private:
     DeviceBuffer unpackable_;
     DeviceBuffer window_codes_, window_side_; // quantized windows: [lanes][planes][kWindowRows][bytes] (StateView)
     DeviceBuffer score_ids_; // ScoreOptions::argmax_only: a head slice's top token ids
+    std::uint32_t* host_unpackable_ = nullptr; // unpackable_ on its way to unpackable_seen_ (synchronize_seen)
     std::array<std::uint32_t, kMaximumConcurrency> unpackable_seen_ = [] {
         std::array<std::uint32_t, kMaximumConcurrency> a{};
         a.fill(kNoPosition);
@@ -2100,20 +2111,6 @@ private:
     // here.
     std::array<TokenId, kMaxSampleRows> round_tokens_{};
     std::map<std::uint64_t, DecodeGraphExecutable> graphs_;
-    static constexpr int kStagingSlots = 4;
-    struct Events {
-        std::array<cudaEvent_t, kStagingSlots> events{};
-        Events() {
-            for (auto& e : events) { CUDA_CHECK(cudaEventCreateWithFlags(&e, cudaEventDisableTiming)); }
-        }
-        ~Events() {
-            for (auto e : events) { cudaEventDestroy(e); }
-        }
-        Events(const Events&)            = delete;
-        Events& operator=(const Events&) = delete;
-        cudaEvent_t operator[](int i) const { return events[static_cast<std::size_t>(i)]; }
-    } slot_events_;
-    std::array<bool, kStagingSlots> slot_used_{};
     // A DSpark round's timing: before the draft, after it, before the verify call, after it (timing events).
     struct RoundEvents {
         std::array<cudaEvent_t, 4> events{};
@@ -2127,7 +2124,6 @@ private:
         RoundEvents& operator=(const RoundEvents&) = delete;
         cudaEvent_t operator[](int i) const { return events[static_cast<std::size_t>(i)]; }
     } round_events_;
-    int slot_ = 0;
     std::optional<std::uint32_t> binding_;
     std::optional<ResumeState> pause_;   // a pause the Engine has not polled yet (start_pause)
     // The CUDA graphs instantiated so far and the device memory they took (instantiate_graph).

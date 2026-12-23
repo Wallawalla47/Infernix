@@ -99,9 +99,7 @@ void ProgramImpl::publish_blocks(std::uint32_t idx, std::uint32_t end) {
     namespace pc     = runtime::prefix_cache;
     Lane::Prefix& p  = lane.prefix;
     if (unpackable_.p != nullptr) {
-        CUDA_CHECK(cudaMemcpyAsync(&unpackable_seen_[idx], static_cast<std::uint32_t*>(unpackable_.p) + idx, 4,
-                                   cudaMemcpyDeviceToHost, device_.stream));
-        CUDA_CHECK(cudaStreamSynchronize(device_.stream));
+        synchronize_seen();
         if (unpackable_seen_[idx] != kNoPosition) {
             p.reuse = false;
             return;
@@ -158,9 +156,13 @@ void ProgramImpl::capture_tap(std::uint32_t idx, std::uint32_t F, runtime::prefi
         if (supersedes) { p.resume.reset(); }
         p.capture = id;
         p.captures.push_back(id);
+        // An endpoint ends the lane's request: its own partial page goes back to the pool once it has been copied.
+        if (kind == pc::SnapshotKind::Endpoint && F % pc::kBlockTokens != 0 && kv_lanes_[idx].pages[k].valid()) {
+            prefix_->hold_tail(id, std::move(kv_lanes_[idx].pages[k]));
+        }
         p.frontiers.push_back(F);
         // cache_created_prompt_tokens counts the prompt a later request can resume from: a pause's endpoint past
-        // the prompt is keyed for its own resume only (pause_keys), so it makes none of the prompt reusable.
+        // the prompt is keyed for its own resume only (ledger_keys), so it makes none of the prompt reusable.
         if (!resume_point || F <= lane.prompt_tokens) { p.deepest_capture = std::max(p.deepest_capture, F); }
     }
 }
@@ -170,16 +172,13 @@ void ProgramImpl::release_prefix(std::uint32_t idx, bool pausing) noexcept {
     if (!prefix_) { return; }
     Lane::Prefix& p = lane.prefix;
     try {
-        // Only the lane's next call waits for its copies (order_after_cache), and a lane released before one (a
-        // request cancelled or failed after its binding, or one that ends at its prompt call) may still have a
-        // restore landing in its image and tail page or a capture reading its image: the next binding of the lane
-        // writes the image on the compute stream (the cold start's zeroing, a restore that follows the compute
-        // stream, its first call) and its pages go back to the pool below, so the compute stream waits for both
-        // here (free once they have landed), as Qwen3.5's and Flash-Next's lane releases do.
+        // Only the lane's next call waits for its restore (order_after_cache), and a lane released before one (a
+        // request cancelled or failed after its binding, or one that ends at its prompt call) may still have it landing
+        // in its image and tail page. The next binding of the lane writes the image on the compute stream (the cold
+        // start's zeroing, a restore that follows the compute stream, its first call) and its pages go back to the pool
+        // below, so the compute stream waits for it here (free once it has landed), as Qwen3.5's and Flash-Next's lane
+        // releases do. A capture that still reads the image holds up that binding alone (order_lane_reuse).
         if (p.restore) { prefix_->order_after_restore(*p.restore, device_.stream); }
-        for (const cudaEvent_t event : prefix_->capture_events(p.capture)) {
-            CUDA_CHECK(cudaStreamWaitEvent(device_.stream, event, 0));
-        }
         if (!p.path.empty()) { prefix_->index().release_path(p.path); }
         // The Host writes and captures that have landed since (an earlier request's, which a request that reuses
         // nothing never polled before its release) publish now, as Qwen4's lane release does.

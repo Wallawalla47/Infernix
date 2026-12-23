@@ -77,6 +77,9 @@ public:
         return {DSparkStatePart{cache_k_[0], lane_words_[0]}, DSparkStatePart{cache_v_[0], lane_words_[0]},
                 DSparkStatePart{cache_k_[2], lane_words_[2]}, DSparkStatePart{cache_v_[2], lane_words_[2]}};
     }
+    // Those parts' bytes of one lane.
+    static constexpr std::size_t kSnapshotBytes = std::size_t{4} * 2 * ops::inkling2::kDSparkKvHeads * ops::inkling2::kDSparkRing *
+                                                  ops::inkling2::kDSparkHeadDim;
 
     // The lane state a tree round copies from the accepted path's shadow lane to its row's (ops::inkling2::LaneRing): the
     // sliding layers' K and V rings ([lanes][8][ring][128] BF16) and the Markov ring ([lanes][16][H] BF16).

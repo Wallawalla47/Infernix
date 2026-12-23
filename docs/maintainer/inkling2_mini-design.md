@@ -690,6 +690,18 @@ form Qwen3.8-Flash-Next's binding takes:
   the reply 53-87 ms at 150 ms against 141-155 ms at 1 s, 50-53 ms either way 1.1 s and 3 s after. A turn arriving
   just as the pass starts still waits for its unit (~130 ms for 1K tokens; not measured). The gain reaches clients
   that send the reply back as rendered (its reasoning included). Off by default on `--lossless`.
+- **Replies** (`free-cache-resume`, on by default since 2026-12-23): a finished reply's state is captured at its last committed
+  position when that is a block or more past the lane's deepest snapshot (`keep_reply`), and the blocks past the prompt take the keys
+  a later prompt with the reply has (`ledger_keys`) instead of `pause_keys`' private ones, at a pause too. That state is the decode
+  route's, so a next turn's output can differ from an uncached run's; `--reproducible` and `--lossless` keep the private keys and capture
+  no reply. After a reply of up to 400 tokens sent back whole, the next turn's first token takes 33 ms in place of 53.
+- **Snapshots beside other requests** (2026-12-23). A snapshot's copy to the Host takes 7 ms of the RTX 5090's one copy engine, which
+  serves both directions: a 1 KiB copy to the GPU or from it, 28 and 26 µs alone, then took 6 ms. So a round of this model copies nothing
+  on it: its inputs and results go through `upload_pinned_group` and `store_pinned_group` (50 and 38 µs beside the snapshot). The snapshot
+  itself is copied to a staging area in VRAM first (`ProgramDevicePlan::capture_stage`), since the lane's next call, and every
+  call behind it in the stream, waits until its state has been read. Four clients with requests of about 820 + 154 tokens, 16 starts
+  in one run: 825 tok/s with both and replies kept, 825 with both and no replies, 798 without the staging area, 797 before either. Either change
+  alone gained at most 0.6 %, because the other wait took as long.
 - **Not built yet**: tool-call holds and prefetching for waiting requests.
 
 Sizes: an image is 190 MiB with BF16 windows, 107 MiB with INT8 windows (by default every profile but `bf16` and
@@ -714,7 +726,7 @@ request's whole extent.
   decode's bits (decode = verify, any lanes beside). A prompt's positions were computed on the prompt route and its
   reply's on the decode route, from the prompt's end on.
 - **Pause** (`start_pause`, at a committed boundary): the lane's full blocks through its frontier F are published, its
-  prompt's full blocks under the frontend's keys and every later block under `pause_keys`'s: the chained lookup hash
+  prompt's full blocks under the frontend's keys and every later block under `ledger_keys`' private one (without `free-cache-resume`): the chained lookup hash
   with an extra key of the prompt's length alone (high bit set, never an image key), which no fresh prompt carries.
   Their bits are those of any request with the same ledger and prompt length, so the key need not name the request.
   The endpoint at F is captured with the resume-point claim when its key is the prompt's (F within the prompt) or

@@ -12,7 +12,7 @@ MemoryUsage ProgramImpl::memory_usage() const noexcept {
     out.device.prefix    = cached * plan_.page_bytes;
     out.device.kv        = plan_.kv > out.device.prefix ? plan_.kv - out.device.prefix : 0U;
     out.device.kv_used   = std::uint64_t{request_pages()} * plan_.page_bytes;
-    out.device.state     = plan_.state + plan_.io;
+    out.device.state     = plan_.state + plan_.io + plan_.capture_stage;
     out.device.workspace = plan_.workspace;
     out.device.adapter   = p_.adapter_bytes(); // --lora's factors and --ablate's direction (0 without them)
     out.device.cuda_graphs = graph_bytes_.load(std::memory_order_relaxed);

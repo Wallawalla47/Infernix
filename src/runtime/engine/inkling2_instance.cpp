@@ -70,8 +70,12 @@ models::inkling2::FrontendOptions frontend_options(const models::inkling2::Model
 // the A16 prompt experts -1.39e-4 [-2.26e-4, -5.8e-5], perplexity and same-top not distinguishable; prompt calls 17-22 % faster). The
 // 8-bit and Q8-weight routes and the lossless and reference routes register none. screened-lm-head (generation, every KV format: it reads none;
 // not with --no-head-screens): a round's head from its 2-bit screen and 128 exact rows.
+// free-cache-resume (generation with the prefix cache, every weight and KV format; 2026-12-23, ahead of its gate): replies resume from their
+// decoded state, a next turn's first token 53 -> 33 ms.
 bool registered(const EngineOptions& options, FastPath path) {
-    if (options.lossless || options.reference || options.a8_activations || options.q8_weights) { return false; }
+    if (options.lossless || options.reference) { return false; }
+    if (path == FastPath::FreeCacheResume) { return options.purpose == EnginePurpose::Generation && options.context_cache.enabled; }
+    if (options.a8_activations || options.q8_weights) { return false; }
     if (path == FastPath::ScreenedLmHead) { return options.purpose == EnginePurpose::Generation && options.head_screens; }
     if (path == FastPath::ExpertA4Residual3) { return options.expert_a16_activations; }
     return path == FastPath::PromptInt8Scores && options.kv_cache == KvCacheStorage::Int8Group64 && !options.expert_a16_activations;
@@ -161,6 +165,8 @@ models::inkling2::ProgramOptions program_options(const EngineOptions& options, s
             .screened_lm_head   = options.purpose == EnginePurpose::Generation && selects(options, FastPath::ScreenedLmHead),
             .prompt_pv16        = selects(options, FastPath::PromptPv16),
             .prompt_int8_scores = selects(options, FastPath::PromptInt8Scores),
+            .reply_cache       = options.context_cache.enabled && options.purpose == EnginePurpose::Generation &&
+                           selects(options, FastPath::FreeCacheResume),
             .lora_rank         = lora_rank,
             .dynamic_ablation  = options.dynamic_ablation,
             .vision            = options.enable_vision,
@@ -276,10 +282,13 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
     refuse_inapplicable_options(options, option_models(OptionModel::Inkling2), model_kind(OptionModel::Inkling2).refusal_prefix);
     for (const FastPath path : options.fast_path_candidates) {
         refuse_option(path != FastPath::PromptPv16 && path != FastPath::PromptInt8Scores && path != FastPath::ExpertA4Residual3 &&
-                          path != FastPath::ScreenedLmHead,
+                          path != FastPath::ScreenedLmHead && path != FastPath::FreeCacheResume,
                       "--fast-path",
-                      "names a path of another model; Inkling 2's are screened-lm-head, prompt-pv16, prompt-int8-scores and (with "
-                      "--a16-activations) expert-a4-residual-3 (and its approximate routes --q8-weights and --a8-activations)");
+                      "names a path of another model; Inkling 2's are screened-lm-head, free-cache-resume, prompt-pv16, prompt-int8-scores and "
+                      "(with --a16-activations) expert-a4-residual-3 (and its approximate routes --q8-weights and --a8-activations)");
+        if (path == FastPath::FreeCacheResume && (!options.context_cache.enabled || options.purpose != EnginePurpose::Generation)) {
+            throw std::invalid_argument("--fast-path free-cache-resume needs the prefix cache");
+        }
         if (path == FastPath::ScreenedLmHead && (options.lossless || options.q8_weights || options.a8_activations)) {
             throw std::invalid_argument("--fast-path screened-lm-head reads the head's exact weights: it excludes --lossless, --q8-weights and "
                                         "--a8-activations");
@@ -300,6 +309,9 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
                         : path == FastPath::ScreenedLmHead
                             ? "Inkling 2: --fast-path screened-lm-head: rounds score the vocabulary on a 2-bit copy of the head and give the "
                               "128 best rows their exact logits (a token could differ only where the exact choice is not among them)"
+                        : path == FastPath::FreeCacheResume
+                            ? "Inkling 2: --fast-path free-cache-resume: a conversation's next turn resumes from its reply as it was decoded "
+                              "(a prompt that repeats the reply would round it differently)"
                         : path == FastPath::PromptInt8Scores
                             ? "Inkling 2: --fast-path prompt-int8-scores: prompts compute full attention's scores on the INT8 KV pool's "
                               "own key codes with the queries rounded to 8 bits (changes the output; no measurable quality change)"
@@ -309,8 +321,9 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
     }
     for (const FastPath path : options.fast_path_exclusions) {
         refuse_option(!options.fast_paths || !registered(options, path) || listed(options.fast_path_candidates, path), "--no-fast-path",
-                      "leaves out a fast path this configuration registers; Inkling 2 registers screened-lm-head, prompt-int8-scores on the "
-                      "default route with --kv-dtype int8 and expert-a4-residual-3 with --a16-activations");
+                      "leaves out a fast path this configuration registers; Inkling 2 registers free-cache-resume with the prefix cache, "
+                      "screened-lm-head, prompt-int8-scores on the default route with --kv-dtype int8 and expert-a4-residual-3 with "
+                      "--a16-activations");
     }
     if (selects(options, FastPath::PromptInt8Scores) && !listed(options.fast_path_candidates, FastPath::PromptInt8Scores)) {
         report(options, "Inkling 2: prompt-int8-scores (registered for --kv-dtype int8): prompts compute full attention's scores on the "
@@ -1092,6 +1105,7 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         // The prompt attention's paths change the KV and state that prompts write.
         signature += ";prompt=" + std::to_string(program.prompt_pv16 ? 1 : 0) + std::to_string(program.prompt_int8_scores ? 1 : 0);
         signature += ";window=" + std::to_string(static_cast<int>(program.window_codec)); // the windows' storage
+        if (program.reply_cache) { signature += ";replies=decoded"; }
         // A DFlash2 drafter's rings ride in every snapshot: they belong to that companion artifact.
         append_draft_signature(signature, instance->model->info().draft_artifact_id);
         const runtime::prefix_cache::PersistResult loaded = instance->program->attach_prefix_cache_file(
@@ -1119,7 +1133,8 @@ ConstructedInkling2 construct_inkling2(const EngineOptions& requested, DeviceCon
         if (selects(options, path)) { summary.fast_paths.push_back(fast_path_name(path)); }
         if (registered(options, path)) { summary.fast_paths_applicable.push_back(fast_path_name(path)); }
     }
-    summary.request_invariant    = true; // every route is column-invariant and the decode rows independent
+    // Every route is column-invariant and the decode rows independent; a cached reply holds the decode route's bits.
+    summary.request_invariant    = !program.reply_cache;
     summary.prefix_cache         = std::move(restore);
     if (const auto* lora = instance->model->lora()) {
         summary.lora_adapter = lora->adapter->weights_path().parent_path().string() + ": " + lora->describe();
