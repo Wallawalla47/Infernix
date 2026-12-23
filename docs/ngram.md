@@ -2,7 +2,9 @@
 
 Ngram proposals accelerate repeated text, such as copying source code from a tool result into
 an edit. They supplement the selected neural drafter; they are not an external knowledge store,
-a model quantization mode, or a change to thinking settings. The feature is disabled by default.
+a model quantization mode, or a change to thinking settings. `--spec auto`, the default, turns them on
+for the models under [Automatic window](#automatic-window). With any other `--spec`, and on every other
+model, they are off until you ask for them.
 
 ## Enable
 
@@ -33,6 +35,7 @@ This example is not a memory-sizing recommendation.
 | none (Qwen3.8-Flash-Next, Qwen4-35B-A3B) | — | 1..15 | 1..15 |
 | Inkling 2: DSpark, DFlash2 companion or none | 1..7 | 1..15 | 1..15 (a request's copy at most 7) |
 | Muse Glimmer 1.5: DFlash2 companion or none | 1..15 | 1..63 | 1..63 |
+| Mistral 5 Nano: MTP or none | 1..7 | 1..15 | none |
 
 Qwen3.8-Flash-Next verifies copy proposals without a neural drafter. Each verified column routes its
 own experts, so wide rounds pay off only at high acceptance (repeated code or text). A one-request
@@ -53,13 +56,48 @@ token for token. It has the [archive](#retain-sources-through-compaction) and n-
 
 ## Automatic window
 
-`--ngram-draft-tokens auto` (Qwen3.8-27B and Qwen3.6-35B-A3B) lets startup choose the window and
-the minimum match the configuration was measured fastest with, and logs the result. Beside the
-NVFP4 27B's `--spec dflash2 --draft-tokens auto` it copies up to 63 drafts, up to 31 in rounds of
-several requests, at a minimum match of 12. Everywhere else it leaves copy proposals off: the
-35B-A3B's DFlash rounds gained nothing from them, and with fixed speculation (`--reproducible`, or
-a configuration without `adaptive-speculation`) every round would verify the whole window.
-`Engine::options()` and the request log's `server_start` record report the resolved window.
+`--ngram-draft-tokens auto` lets startup choose the window and the minimum match (12) the configuration was
+measured fastest with, and logs the result. `--spec auto`, the default, takes it by itself unless
+`--ngram-draft-tokens` is given; `0` turns copies off.
+
+| Model | Copies of up to | Where |
+|---|---:|---|
+| Qwen3.8-27B NVFP4 | 63 drafts, 31 in rounds of several requests | beside `--spec dflash2 --draft-tokens auto` |
+| Qwen4-35B-A3B | 15 | beside DFlash2, with the experts in VRAM |
+| Muse Glimmer 1.5 | 63 | with or without its drafter; `--spec auto` takes them on one to four lanes |
+| Mistral 5 Nano | 7 | one request, INT8 KV |
+
+Everywhere else copies stay off. The Qwen3.6-35B-A3B's DFlash rounds gained nothing from them. Offloaded experts
+pay a wrong copy's columns over PCIe. On the Qwen3.5 family's fixed speculation (`--reproducible`, or a
+configuration without `adaptive-speculation`) every round would verify the whole window. With eight requests at
+once Muse decodes other text 2.2 % slower with copies. `Engine::options()` and the request log's `server_start`
+record report the resolved window.
+
+Files edited through a tool call or reprinted with a change, measured on 2026-12-22 (RTX 5090, INT8 KV, one
+request, greedy, 3,000 to 12,000 tokens of prompt, tok/s of the reply, one server each):
+
+| Model | Without copies | With `--spec auto` |
+|---|---:|---:|
+| Qwen3.8-27B NVFP4: three texts reprinted with their dates changed | 519, 457, 475 | 1,574, 595, 1,658 |
+| the same model: four edits of source files through a tool call | 731, 579, 789, 807 | 1,107, 624, 1,518, 1,126 |
+| Qwen4-35B-A3B: the three texts | 1,201, 905, 1,120 | 2,393, 1,281, 2,391 |
+| the four edits | 1,191, 790, 1,216, 1,159 | 1,312, 816, 1,783, 1,569 |
+| Muse Glimmer 1.5: the three texts | 752, 441, 595 | 3,480, 1,038, 1,622 |
+| the four edits | 822, 438, 832, 806 | 988, 560, 1,934, 1,324 |
+
+Text with nothing to copy (a conversation, a JSON list, an essay, a summary) is as fast with copies as without:
+Muse Glimmer 1.5 −0.7 to +3.3 % and Qwen4-35B-A3B −1.5 to +0.8 % over two pairs of servers (copies of 15 there
+−0.9 to +0.5 % against copies of 7), the 27B −0.7 to 0 %
+where the text was the same. The texts are the same on Muse; on the other two a round of another width can round
+differently.
+
+**Copies rest where they do not pay** (Qwen3.5 family, since 2026-12-22). A copy takes the drafter's round, so
+one that keeps fewer tokens than the request's drafter keeps on average is a miss. From the second miss in a row
+the request copies nothing for 2 rounds, then 4, up to 32; one good copy ends that, and so does a match of 48
+tokens. In a JSON list of records the last record always matches and then goes on with another number. With the
+rules before, 13 copies of up to 63 tokens kept 37, and a list of 200 records decoded at 707 tok/s, not 959.
+Beside a drafter that keeps nine or more tokens a round, a request's first copy therefore waits for a match of
+48 tokens: now 952.
 
 Measured 2026-10-22 on an RTX 5090 (INT8 KV, `infernix_decode_quality_gen`). The copy workload is
 24 of this repository's source files at e1507ff9, each followed by the header of the same file with one
@@ -206,6 +244,10 @@ tokens to select a source. A proposal
 copies a contiguous span from that source. Hash collisions and overwritten positions cannot
 license target output. Short or absent matches fall back to the selected neural drafter.
 
+A text copied with changes (an edit's new lines, a renamed call) leaves its source for a few tokens and goes on close to where
+it left. There, within 64 tokens ahead of that place and 32 behind it, four equal tokens resume the copy; anywhere else the
+minimum match stands, because short matches everywhere cost ordinary code 3.6 % through wrong copies.
+
 Source endings can need different surrounding text, such as tool-call framing.
 Admission looks ahead by two extra CPU tokens, leaving the last source token beyond
 the target's bonus for a neural round. Useful partial spans remain eligible; a short
@@ -221,6 +263,8 @@ admission on the Engine worker only moves the index into the request; the worker
 committed output as it is generated. The default index has about 36 MiB of token and bucket
 storage per prepared or active request (queued requests hold theirs too), plus bounded
 proposal-only sources in the prepared prompt. This index is released with the request.
+Qwen4, Muse Glimmer 1.5, Mistral 5 Nano and Inkling 2 keep a lane's index instead: they build it once the prompt's last call
+is on its way, and a conversation's next turn finds the index that holds most of its history and adds only its new tokens.
 Optional session retention uses a separate bounded CPU archive, described below; unrelated
 clients never share it.
 The prompt is indexed before derived tool sources. The larger index retains useful old
@@ -230,6 +274,8 @@ for every previous span.
 Tool results containing at least three consecutively numbered lines can provide an additional
 de-numbered source. Recognized separators include colon-space, tab, an arrow and pipe-space;
 an optional `L` prefix is supported. Indentation, CRLF and terminal newlines are preserved.
+Every model family takes them; Mistral 5 Nano and Inkling 2, whose tool calls carry JSON arguments, take them spelled as a JSON
+string.
 Like message content in the prompt, the source is tokenized as ordinary text: a control-token
 spelling in it stays text.
 The original tool message, target tokens, positions and prefix-cache identity are unchanged.

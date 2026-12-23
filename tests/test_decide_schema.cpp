@@ -164,7 +164,7 @@ void test_messages() {
     body["questions"]["q"]["criteria"]["billing"] = "Money coming in";
     const DecideRequest request = parse_decide_request(body, 300);
     const std::vector<DecideLabel> labels{{"A", 10}, {"B", 11}};
-    const std::vector<ChatTurn> messages = decide_messages(request, request.questions[0], labels);
+    const std::vector<ChatTurn> messages = decide_messages(request, request.questions[0], labels, decide_evidence(request));
     check(messages.size() == 2 && messages[0].role == infernix::ChatRole::System &&
               messages[1].role == infernix::ChatRole::User,
           "a JSON state is asked as a system and a user turn");
@@ -186,7 +186,7 @@ void test_messages() {
     swapped["questions"]["q"]["criteria"]["billing"] = "Money coming in";
     swapped["questions"]["q"]["criteria"]["payouts"] = "Money leaving";
     const DecideRequest reordered = parse_decide_request(swapped, 300);
-    check(decide_messages(reordered, reordered.questions[0], labels)[1].content[0].text !=
+    check(decide_messages(reordered, reordered.questions[0], labels, decide_evidence(reordered))[1].content[0].text !=
               messages[1].content[0].text,
           "option order is part of the prompt");
 
@@ -199,10 +199,11 @@ void test_messages() {
     check(parts.has_parts() && parts.parts.size() == 2 &&
               parts.parts[0].kind == ContentKind::Image,
           "content-part evidence is read as parts");
-    const std::vector<ChatTurn> visual = decide_messages(parts, parts.questions[0], labels);
+    const std::vector<ChatTurn> visual = decide_messages(parts, parts.questions[0], labels, decide_evidence(parts));
     check(visual[0].content[0].text == kDecideSystemInstruction && visual[1].content.size() == 3 &&
               visual[1].content[0].kind == ContentKind::Image,
           "content-part evidence leads the user turn, the system turn is the instruction alone");
+    check(infernix::serve::decide_evidence(parts).empty(), "content-part evidence has no text for the system turn");
     check(visual[1].content[1].cache_boundary_after.has_value() &&
               !visual[1].content[2].cache_boundary_after.has_value(),
           "the evidence parts end at a prefix-cache boundary, the question does not");
@@ -381,7 +382,7 @@ void test_generated_prompts() {
     body["questions"]["q"]["type"]         = "point";
     body["questions"]["q"]["instructions"] = "the Save button";
     const DecideRequest request            = parse_decide_request(body, 300);
-    const std::vector<ChatTurn> messages   = decide_messages(request, request.questions[0], {});
+    const std::vector<ChatTurn> messages   = decide_messages(request, request.questions[0], {}, decide_evidence(request));
     check(messages[0].content[0].text ==
               "You are given a screenshot and an instruction. Answer with the position on the "
               "screen the instruction refers to. Use a 0-999 scale on each axis, where x=0 is the "

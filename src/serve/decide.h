@@ -112,10 +112,14 @@ struct DecideRequest {
 // The chat turns one question is asked as. JSON evidence rides in the system message after the
 // instruction, so questions over one state share it as a prompt prefix only when their instructions
 // match (it differs by question type and a generated type's digits, RX-59); content parts stay
-// in the user turn, ahead of the question.
+// in the user turn, ahead of the question. `evidence`: decide_evidence(request), one string for all its questions.
 [[nodiscard]] std::vector<ChatTurn> decide_messages(const DecideRequest& request,
                                                     const DecideQuestion& question,
-                                                    std::span<const DecideLabel> labels);
+                                                    std::span<const DecideLabel> labels,
+                                                    std::string_view evidence);
+
+// The system message's evidence after the instruction: the JSON state's text (nothing for content parts).
+[[nodiscard]] std::string decide_evidence(const DecideRequest& request);
 
 // The answer object for one question from its options' log-probabilities, in option order.
 [[nodiscard]] RequestJson decide_answer(const DecideQuestion& question,

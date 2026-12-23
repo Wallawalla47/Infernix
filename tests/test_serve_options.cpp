@@ -559,6 +559,11 @@ int main() {
                       "a single tree entry did not apply to every batch size");
     const auto tree_auto = parse({"infernix-serve", "model.ninfer", "--spec", "dflash2",
                                   "--draft-tokens", "7", "--draft-tree-nodes", "auto"});
+    const auto tree_off = parse({"infernix-serve", "model.ninfer", "--spec", "dflash2", "--draft-tokens", "auto", "--draft-tree-nodes", "0"});
+    failures += check(tree_off.speculative.draft_trees_off && !tree_off.speculative.draft_tree_auto &&
+                          tree_off.speculative.draft_tree_nodes == TreeTable{} && !tree_auto.speculative.draft_trees_off &&
+                          !table.speculative.draft_trees_off,
+                      "--draft-tree-nodes 0 asks for chains");
     failures += check(tree_auto.speculative.draft_tree_auto &&
                           tree_auto.speculative.draft_tree_nodes == TreeTable{},
                       "auto did not select automatic tree widths");

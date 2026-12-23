@@ -158,11 +158,12 @@ parse_draft_tree_nodes(std::string_view value) {
 }
 
 // Applies a --draft-tree-nodes value: "auto" selects automatic tree widths, anything else is a
-// per-batch-size table (parse_draft_tree_nodes).
+// per-batch-size table (parse_draft_tree_nodes); one of zeros keeps every round on chains.
 inline void apply_draft_tree_nodes(SpeculativeOptions& options, std::string_view value) {
     options.draft_tree_auto  = value == "auto";
     options.draft_tree_nodes = {};
     if (!options.draft_tree_auto) { options.draft_tree_nodes = parse_draft_tree_nodes(value); }
+    options.draft_trees_off = !options.draft_tree_auto && std::ranges::all_of(options.draft_tree_nodes, [](std::uint32_t n) { return n == 0; });
 }
 
 [[nodiscard]] inline bool draft_tree_enabled(const SpeculativeOptions& options) noexcept {

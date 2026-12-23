@@ -14,6 +14,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -29,10 +30,10 @@ RequestJson error_answer(const std::string& code, const std::string& message) {
 }
 
 GenerationRequest question_request(const DecideRequest& request, const DecideQuestion& question,
-                                   std::span<const DecideLabel> labels,
+                                   std::span<const DecideLabel> labels, std::string_view evidence,
                                    const std::optional<DecideSchedule>& schedule) {
     GenerationRequest generation;
-    generation.messages        = decide_messages(request, question, labels);
+    generation.messages        = decide_messages(request, question, labels, evidence);
     generation.enable_thinking = false;
     // The decision is read, and a primitive generated, where the answer starts: on a model that writes its own reply
     // header (Inkling 2) the prompt ends with it.
@@ -114,9 +115,10 @@ void HttpServer::handle_decide(const httplib::Request& req, httplib::Response& r
     };
     const auto disconnected = [&req] { return client_disconnected(req); };
     std::vector<QuestionRun> runs(request.questions.size());
+    const std::string evidence = decide_evidence(request);
     for (std::size_t q = 0; q < runs.size(); ++q) {
         runs[q].generation =
-            question_request(request, request.questions[q], decide_labels_, schedules[q]);
+            question_request(request, request.questions[q], decide_labels_, evidence, schedules[q]);
         runs[q].generation.pending_deadline = deadline;
     }
 
