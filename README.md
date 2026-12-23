@@ -159,6 +159,9 @@ and video):
 infernix-serve.exe Muse-Glimmer-1.5-30B-NVFP4-Infernix.infernix --max-context auto --kv-dtype int8 --spec dflash2 --draft-tokens auto
 ```
 
+The 8-bit version, `Muse-Glimmer-1.5-30B-INT8-Infernix.infernix`, takes the same options. It is closer to Meta's 16-bit model and
+slower ([comparison](#muse-glimmer-15-30b)).
+
 **Mistral 5 Nano** (experts in about 46 GiB of RAM; needs a build from `main` or a release after
 `windows-2026.12.15`; add `--vision` for images):
 
@@ -299,11 +302,13 @@ DSpark on short prompts and slower on long contexts and in agentic use
 ### Muse Glimmer 1.5 30B
 
 Meta's dense model, resident in VRAM ([guide](docs/muse-glimmer.md)). It needs a build from `main` of 20 December 2026
-or later, or a release after `windows-2026.12.15`.
+or later, or a release after `windows-2026.12.15`; the 8-bit version needs a build of 24 December or later. Choose NVFP4 for speed and
+long contexts, and INT8 to stay as close as possible to Meta's 16-bit model.
 
 | Repository | From | Notes |
 |---|---|---|
-| **[Muse-Glimmer-1.5-30B-NVFP4-Infernix](https://huggingface.co/wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix)** | [meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | Meta's NVFP4 weights unchanged, with the vision tower and Meta's [DFlash2 drafter](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant); one file of 19.3 GB |
+| **[Muse-Glimmer-1.5-30B-NVFP4-Infernix](https://huggingface.co/wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix)** | [meta-models/Muse-Glimmer-1.5-30B-NVFP4](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4) | Meta's NVFP4 weights unchanged, with the vision tower and Meta's [DFlash2 drafter](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B-NVFP4-assistant); one file of 19.3 GB. 447 tok/s with the drafter, up to 1,048,576 tokens of context |
+| [Muse-Glimmer-1.5-30B-INT8-Infernix](https://huggingface.co/wallawalla47/Muse-Glimmer-1.5-30B-INT8-Infernix) | [meta-models/Muse-Glimmer-1.5-30B](https://huggingface.co/meta-models/Muse-Glimmer-1.5-30B) | [8-bit weights](docs/muse-glimmer.md#8-bit-weights) from Meta's BF16 release: perplexity 5.003 against BF16's 5.000 and NVFP4's 5.177. The same vision tower and drafter; one file of 33.2 GB. 257 tok/s with the drafter, up to 354,497 tokens of context |
 
 ### Mistral 5 Nano
 

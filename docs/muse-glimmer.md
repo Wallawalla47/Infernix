@@ -1,17 +1,23 @@
-# Muse Glimmer 1.5 30B NVFP4
+# Muse Glimmer 1.5 30B
 
-The converted artifact is published as [Muse-Glimmer-1.5-30B-NVFP4-Infernix](https://huggingface.co/wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix):
-one file of 19.3 GB with the text model, its vision tower and its DFlash2 drafter. Download it and go to [Run](#run):
+Two artifacts are published. Both hold the text model, its vision tower and its DFlash2 drafter in one file:
+
+| Artifact | For | Size |
+|---|---|---:|
+| [Muse-Glimmer-1.5-30B-NVFP4-Infernix](https://huggingface.co/wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix) | speed and long contexts | 19.3 GB |
+| [Muse-Glimmer-1.5-30B-INT8-Infernix](https://huggingface.co/wallawalla47/Muse-Glimmer-1.5-30B-INT8-Infernix) | quality: almost exactly the BF16 model's answers, at 0.55 to 0.7 times the speed ([8-bit weights](#8-bit-weights)) | 33.2 GB |
+
+This guide describes the NVFP4 one; [8-bit weights](#8-bit-weights) lists what differs for the other. The NVFP4 one holds
+Meta's own quantization, only packed for Infernix. Download it and go to [Run](#run):
 
 ```text
 hf download wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix Muse-Glimmer-1.5-30B-NVFP4-Infernix.infernix --local-dir <dir>
 ```
 
-Infernix runs this model from Meta's NVFP4 release only. The BF16 release (`meta-models/Muse-Glimmer-1.5-30B`) does not
-run, with or without vision: its text weights alone take 55.7 GB, and this model's weights stay in VRAM. The converter's
-`muse_glimmer_1_5_bf16` recipe writes them, text only, but the engine refuses the artifact at startup.
+The BF16 release (`meta-models/Muse-Glimmer-1.5-30B`) does not run as it is, with or without vision: its text weights alone take
+55.7 GB, and this model's weights stay in VRAM. The 8-bit artifact is made from it.
 
-To make the same artifact yourself, follow the next three sections. This workflow prepares the pinned [Meta NVFP4 release][target] and the matching
+To make the NVFP4 artifact yourself, follow the next three sections. This workflow prepares the pinned [Meta NVFP4 release][target] and the matching
 [official DFlash2 assistant][assistant]. It validates downloaded bytes before
 conversion, then reopens and audits the resulting Infernix v3 artifact: one file with
 the text model, its vision tower and its DFlash2 drafter.
@@ -171,6 +177,45 @@ infernix-serve $model --spec dflash2 --draft-tokens auto --ngram-draft-tokens au
   nothing either. `--lossless` computes every operation exactly and rounds it once
   ([definition](maintainer/lossless-route.md#2c-muse-glimmer-15-operations)): much slower, for text with `--kv-dtype bf16`,
   without a drafter. `--lora` works with it.
+
+## 8-bit weights
+
+The second form of this model has its text matrices in 8 bits, from the BF16 release, instead of Meta's 4-bit ones. It is for quality
+([measurements](maintainer/muse-glimmer-1.5-bring-up.md#55-the-8-bit-weights)):
+
+| | 8-bit | 4-bit (Meta's NVFP4) |
+|---|---:|---:|
+| Perplexity (the BF16 weights: 5.000) | 5.003 | 5.177 |
+| Distance from the BF16 weights (mean KL) | 0.0008 | 0.0475 |
+| The same most likely token as BF16 | 99.0 % | 91.9 % |
+| Decoding with the drafter, one request | 257 tok/s | 447 tok/s |
+| Decoding without it | 57 tok/s | 98 tok/s |
+| First token after 32,768 tokens | 5.8 s, or 4.1 s with `--a8-activations` | 2.4 s |
+| Longest context with the drafter | 354,497 tokens, or 255,937 with vision | 1,048,576 |
+
+Download it and run it as the other one:
+
+```text
+hf download wallawalla47/Muse-Glimmer-1.5-30B-INT8-Infernix Muse-Glimmer-1.5-30B-INT8-Infernix.infernix --local-dir <dir>
+```
+
+All its options and answers are as above but for these:
+
+- **Making it yourself.** The text needs the whole BF16 release (59.6 GB). The vision tower and the drafter are those of the NVFP4 release, whose
+  configuration, index and fifth shard, and assistant repository, suffice. Leave out what you do not need of `vision` and `dflash2`,
+  with its source:
+
+  ```sh
+  python -m tools.convert --recipe muse_glimmer_1_5_int8 --model BF16_DIR --components text,vision,dflash2 \
+    --source vision=NVFP4_DIR --source dflash2=ASSISTANT_DIR --out Muse-Glimmer-1.5-30B-INT8.infernix
+  ```
+
+- **Activations.** Every matrix takes its input in 16 bits, in prompts and in decoding alike, and `attention-a4-residual` and
+  `head-a4-residual-3` do not apply. `--a8-activations` reads prompts with 8-bit inputs instead: a long prompt 30 % sooner, at a
+  distance from BF16 of 0.0022 instead of 0.0008. What is generated is computed as without it. A cached reply then differs from the same text in a prompt, as with `prompt-int8-scores`.
+- **Memory.** The token embedding stays in RAM (2.7 GB, pinned), whatever `--embedding-host` says, and with `--vision` the tower
+  too unless you give `--vision-offload off`: in VRAM it leaves 34,241 tokens of context.
+- **Drafter.** It is the one converted with the artifact: `--draft-model` files are for the NVFP4 weights.
 
 `--chat-template FILE` replaces the artifact's template; the replacement must write Meta's message markers, which the reply is read by.
 Loop adapters are not supported. The program names any option it refuses.
