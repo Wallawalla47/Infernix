@@ -105,6 +105,8 @@ The built-in recipes are ordinary Python functions in
 | Recipe | Main representation choices | Additional source |
 |---|---|---|
 | `mistral5_nano` | BF16 text matrices, checkpoint MXFP8 scales and native MXFP4 routed experts | None |
+| `muse_glimmer_1_5_nvfp4` | Meta's NVFP4 release as stored, with its MXFP8 vision tower and DFlash2 drafter ([guide](muse-glimmer.md)) | `dflash2` for the drafter |
+| `muse_glimmer_1_5_bf16` | Meta's BF16 text weights as stored; the engine does not run this artifact | None |
 | `qwen3_6_27b` | Q4/Q5 projections, Q6 vocabulary weights | None |
 | `qwen3_8_27b` | Q4/Q5 projections, Q8 vocabulary weights | None |
 | `qwen3_8_27b_q6` | Q4/Q5 projections, Q6 MLP gate/up, Q8 vocabulary weights | None |

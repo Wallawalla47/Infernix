@@ -7,6 +7,10 @@ one file of 19.3 GB with the text model, its vision tower and its DFlash2 drafte
 hf download wallawalla47/Muse-Glimmer-1.5-30B-NVFP4-Infernix Muse-Glimmer-1.5-30B-NVFP4-Infernix.infernix --local-dir <dir>
 ```
 
+Infernix runs this model from Meta's NVFP4 release only. The BF16 release (`meta-models/Muse-Glimmer-1.5-30B`) does not
+run, with or without vision: its text weights alone take 55.7 GB, and this model's weights stay in VRAM. The converter's
+`muse_glimmer_1_5_bf16` recipe writes them, text only, but the engine refuses the artifact at startup.
+
 To make the same artifact yourself, follow the next three sections. This workflow prepares the pinned [Meta NVFP4 release][target] and the matching
 [official DFlash2 assistant][assistant]. It validates downloaded bytes before
 conversion, then reopens and audits the resulting Infernix v3 artifact: one file with

@@ -329,13 +329,19 @@ def main(argv=None):
                 overrides, graft_paths, refreshed, args.override, args.gguf, args.mmproj, args.proposal,
                 args.token_rank, args.screen_heads, args.ngram_out, args.ngram_reuse,
             )):
-                raise ValueError("Muse Glimmer converts its pinned BF16 text, or its ModelOpt NVFP4 text with or without "
-                                 "its vision tower and drafter (--components text,vision,dflash2 "
+                raise ValueError("Muse Glimmer converts its pinned ModelOpt NVFP4 text with or without its vision tower "
+                                 "and drafter (--components text,vision,dflash2 "
                                  "--source dflash2=PINNED_ASSISTANT_DIRECTORY), with "
-                                 f"--recipe {muse_glimmer.RECIPE} or {muse_glimmer_nvfp4.RECIPE}; "
+                                 f"--recipe {muse_glimmer_nvfp4.RECIPE}, or its pinned BF16 text, which the engine does "
+                                 f"not run, with --recipe {muse_glimmer.RECIPE}; "
                                  "no other source, no resource, graft, refresh, GGUF, proposal or n-gram overrides")
             if not args.model.is_dir():
                 raise ValueError("Muse Glimmer: --model must be the complete pinned checkpoint directory")
+            if muse_recipe is muse_glimmer:
+                # Said before the weights are hashed and written, not at the first start (GitHub #122).
+                say(f"warning: Infernix does not run what --recipe {muse_glimmer.RECIPE} writes (BF16 text, 55.7 GB). To run "
+                    f"Muse Glimmer 1.5, convert Meta's NVFP4 release with --recipe {muse_glimmer_nvfp4.RECIPE}, or download "
+                    "the converted file (docs/muse-glimmer.md)")
         elif muse_recipe is not None or muse_assistant:
             raise ValueError(f"{args.recipe} requires its pinned Muse Glimmer 1.5 30B release")
         if inkling2_loop.is_inkling2_loop(base.config):

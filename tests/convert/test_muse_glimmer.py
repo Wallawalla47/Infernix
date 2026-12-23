@@ -80,7 +80,7 @@ def test_release_refuses_shape_precision_and_policy_drift(mutate):
         m.text_config(source)
 
 
-def test_public_converter_rejects_wrong_recipe_components_and_version(tmp_path):
+def test_public_converter_rejects_wrong_recipe_components_and_version(tmp_path, capsys):
     source = tmp_path / "source"
     source.mkdir()
     raw = _raw()
@@ -88,19 +88,24 @@ def test_public_converter_rejects_wrong_recipe_components_and_version(tmp_path):
     config_path.write_text(json.dumps(raw), encoding="utf-8")
     output = tmp_path / "nonexistent.infernix"
     args = ["--model", str(source), "--out", str(output), "--device", "cpu"]
-    with pytest.raises(ValueError, match="Muse Glimmer converts its pinned BF16 text"):
+    refusal = "Muse Glimmer converts its pinned ModelOpt NVFP4 text .* BF16 text, which the engine does not run"
+    with pytest.raises(ValueError, match=refusal):
         main([*args, "--recipe", "inkling2_mini"])
     with pytest.raises(ValueError, match="pinned index"):
         main([*args, "--recipe", m.RECIPE])
     (source / "model.safetensors.index.json").write_text('{"weight_map":{}}', encoding="utf-8")
-    with pytest.raises(ValueError, match="Muse Glimmer converts its pinned BF16 text"):
+    with pytest.raises(ValueError, match=refusal):
         main([*args, "--recipe", m.RECIPE, "--components", "text,vision"])
-    with pytest.raises(ValueError, match="Muse Glimmer converts its pinned BF16 text"):
+    with pytest.raises(ValueError, match=refusal):
         main([*args, "--recipe", m.RECIPE, "--override", "untrusted-config.py"])
+    assert "does not run" not in capsys.readouterr().out
     raw["text_config"]["num_hidden_layers"] = 51
     config_path.write_text(json.dumps(raw), encoding="utf-8")
     with pytest.raises(ValueError, match="text_config.num_hidden_layers"):
         main([*args, "--recipe", m.RECIPE])
+    # The engine refuses the BF16 artifact: the converter says so, and what to use, before it reads any weight.
+    said = capsys.readouterr().out
+    assert f"does not run what --recipe {m.RECIPE} writes" in said and "--recipe muse_glimmer_1_5_nvfp4" in said
     assert not output.exists()
 
 

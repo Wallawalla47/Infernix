@@ -267,7 +267,10 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
     auto& cache          = options.context_cache;
 
     const auto config = parse_text_config(reader.directory());
-    refuse(config.weight_precision != WeightPrecision::Nvfp4ModelOpt, "only the NVFP4 release runs");
+    refuse(config.weight_precision != WeightPrecision::Nvfp4ModelOpt,
+           "this artifact holds the BF16 weights, which Infernix does not run (55.7 GB of text weights); it runs Meta's NVFP4 "
+           "release: download the converted file or convert that release with --recipe muse_glimmer_1_5_nvfp4 "
+           "(docs/muse-glimmer.md)");
     artifact::Binder binder(reader);
     const auto embedding = options.embedding_host ? artifact::Residency::HostPinned : artifact::Residency::Device;
     const TextBindings bindings = bind_nvfp4_text(binder, embedding);
