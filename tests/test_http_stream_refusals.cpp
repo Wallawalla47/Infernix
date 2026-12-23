@@ -1,9 +1,12 @@
+#include "http_loopback_harness.h"
 #include "serve/http_server.h"
 
+#include <httplib.h>
 #include <nlohmann/json.hpp>
 #include <spdlog/logger.h>
 #include <spdlog/sinks/null_sink.h>
 
+#include <atomic>
 #include <chrono>
 #include <cstdint>
 #include <functional>
@@ -302,6 +305,86 @@ int test_context_overflow(RefusingBackend& backend, httplib::Client& client) {
     return failures;
 }
 
+// Answers every request, or while `refusing` refuses it at preparation as over the context.
+class ContextLimitBackend final : public test::LoopbackBackend {
+public:
+    ContextLimitBackend() : LoopbackBackend(kModel) {}
+
+    std::atomic<bool> refusing{false};
+
+    PreparedRequest prepare(const GenerationRequest& request, GenerationConsumerMode mode,
+                            infernix::GenerationObservationOptions observation,
+                            std::function<bool()> cancelled) const override {
+        if (refusing.load()) {
+            throw ApiException(request_error_to_api_error(infernix::RequestError(
+                infernix::ContextLengthDetails{.prompt_tokens = 9000, .max_context = 8192})));
+        }
+        return LoopbackBackend::prepare(request, mode, std::move(observation), std::move(cancelled));
+    }
+
+    GenerationOutcome run(PreparedRequest& prepared, const StreamSink*, std::function<bool()>) override {
+        GenerationOutcome outcome;
+        outcome.prompt_tokens           = prepared.prompt_tokens;
+        outcome.computed_prefill_tokens = static_cast<std::uint32_t>(prepared.prompt_tokens);
+        outcome.text                    = "ok";
+        outcome.completion_tokens       = 1;
+        outcome.finish_reason           = infernix::FinishReason::StopToken;
+        return outcome;
+    }
+};
+
+// RX-764: a continuation refused at preparation leaves its parent's place in the store's eviction order; one that is
+// answered makes its parent the most recently used. The store holds two Responses: A, then B; after the continuation
+// of A, storing C evicts the older of the two.
+int test_continuation_recency() {
+    enum class Continuation { Refused, RefusedStream, Answered };
+    int failures = 0;
+    for (const Continuation kind : {Continuation::Refused, Continuation::RefusedStream, Continuation::Answered}) {
+        const std::string what = kind == Continuation::Refused         ? "a refused continuation"
+                                 : kind == Continuation::RefusedStream ? "a refused streamed continuation"
+                                                                       : "an answered continuation";
+        ContextLimitBackend backend;
+        const test::LoopbackServer server(backend, kTimeout,
+                                          [](ServeOptions& options) { options.response_store_max_records = 2; });
+        const auto stored = [&](const char* input) {
+            const httplib::Result result = server.post("/v1/responses", Json{{"model", kModel}, {"input", input}});
+            const Json body = result ? Json::parse(result->body, nullptr, false) : Json(nullptr);
+            failures += check(result && result->status == 200 && body.is_object() && body.contains("id"),
+                              what + ": the Response '" + input + "' was not answered");
+            return body.is_object() ? body.value("id", "") : std::string();
+        };
+        const std::string a = stored("first");
+        const std::string b = stored("second");
+
+        const bool streamed = kind == Continuation::RefusedStream;
+        backend.refusing    = kind != Continuation::Answered;
+        const httplib::Result continued =
+            server.post("/v1/responses", Json{{"model", kModel},
+                                              {"input", "and then?"},
+                                              {"previous_response_id", a},
+                                              {"store", false},
+                                              {"stream", streamed}});
+        backend.refusing = false;
+        const bool refused = continued && continued->body.find("context_length_exceeded") != std::string::npos;
+        failures += check(continued && continued->status == (kind == Continuation::Refused ? 400 : 200) &&
+                              refused == (kind != Continuation::Answered),
+                          what + ": unexpected answer " + (continued ? continued->body : std::string("(none)")));
+
+        const std::string c = stored("third");
+        httplib::Client client("127.0.0.1", server.port());
+        const auto status = [&](const std::string& id) {
+            const httplib::Result result = client.Get("/v1/responses/" + id);
+            return result ? result->status : -1;
+        };
+        const bool keeps_parent = kind == Continuation::Answered;
+        failures += check(status(a) == (keeps_parent ? 200 : 404) && status(b) == (keeps_parent ? 404 : 200) &&
+                              status(c) == 200,
+                          what + (keeps_parent ? ": its parent was evicted before an older Response"
+                                               : ": its parent was kept over a more recently used Response"));
+    }
+    return failures;
+}
+
 int free_loopback_port() {
     httplib::Server probe;
     const int port = probe.bind_to_any_port("127.0.0.1");
@@ -338,6 +421,7 @@ int main() try {
 
     server.stop();
     listener.join();
+    failures += test_continuation_recency();
     if (failures == 0) { std::cout << "http stream refusal tests passed\n"; }
     return failures == 0 ? 0 : 1;
 } catch (const std::exception& error) {

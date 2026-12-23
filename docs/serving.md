@@ -1770,8 +1770,8 @@ Resource behavior:
 | `POST /v1/responses/compact` | explicitly fails with `compaction_not_supported` |
 
 Each query parameter of these routes takes one value: a repeated one fails with `repeated_parameter`.
-A request the route refuses (cancel, an invalid page query) does not refresh the Response's place in the
-store's LRU order.
+A request the route refuses (cancel, an invalid page query, a continuation whose prompt is over the context)
+does not refresh the Response's place in the store's LRU order.
 
 `store:false` Responses cannot be retrieved or used as `previous_response_id`. LRU eviction and
 explicit deletion also make an ID unavailable. A stored request whose input alone (the context it

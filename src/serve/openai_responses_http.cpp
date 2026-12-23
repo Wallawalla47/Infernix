@@ -395,8 +395,6 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
             openai_responses_store_.check_input_capacity(resolved.parent, request.prompt.input_turns,
                                                          request.prompt.input_items);
         }
-        // The continuation is accepted: its parent is the most recently used response now (RX-764).
-        if (request.prompt.previous_response_id) { (void)openai_responses_store_.get(*request.prompt.previous_response_id); }
     } catch (const ApiException& exception) {
         write_openai_error(res, responses_error(exception.error()));
         return;
@@ -450,6 +448,9 @@ void HttpServer::handle_responses(const httplib::Request& req, httplib::Response
         write_openai_error(res, error);
         return;
     }
+    // The continuation is accepted (a prompt over the context or a full queue is refused above): its parent is the most
+    // recently used response now (RX-764).
+    if (request.prompt.previous_response_id) { (void)openai_responses_store_.get(*request.prompt.previous_response_id); }
 
     const std::int64_t created = unix_time_now();
     auto lifecycle             = begin_request(make_request_log_context(
