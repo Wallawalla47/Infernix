@@ -13,13 +13,18 @@ namespace unicode {
 enum class Case;
 }
 
+// The item number of text written for more than one tracked item (string_part::item).
+inline constexpr std::uint32_t mixed_items = UINT32_MAX;
+
 // Optional origins locate input regions. Literal bytes remain ordinary content even when a
-// transformation loses that location; neither property changes Jinja string equality or text.
+// transformation loses that location; no property here changes Jinja string equality or text.
 struct string_part {
     std::uint32_t origin = 0;
     std::string val;
     std::optional<std::size_t> source_offset = 0;
     bool literal                             = false;
+    // The tracked input item the text was written for (render_state::track_items): 0 for none.
+    std::uint32_t item = 0;
     // For strip() annotations, val is empty and [source_offset, collapsed_source_end]
     // is an inclusive range of source boundaries folded to this output position.
     std::optional<std::size_t> collapsed_source_end;
@@ -46,8 +51,11 @@ struct string {
     bool is_uppercase() const;
     bool is_lowercase() const;
     string& append(const string& other);
-    // The same as append(string(text)): ordinary bytes without an origin.
-    string& append_plain(std::string_view text);
+    // Ordinary bytes without an origin, written for `item`: append(string(text)) when it is 0.
+    string& append_plain(std::string_view text, std::uint32_t item = 0);
+    // The text is written for `item`: a part without an item takes it, a part written for another
+    // one becomes mixed_items.
+    void write_for(std::uint32_t item) noexcept;
     string cut_bytes(std::size_t begin, std::size_t end) const;
     string slice(std::optional<std::int64_t> start, std::optional<std::int64_t> stop,
                  std::int64_t step = 1) const;

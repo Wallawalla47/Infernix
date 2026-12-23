@@ -5732,30 +5732,102 @@ int test_next_turn_history() {
 }
 
 // RX-1057: two images bind to their placeholders by position, so a template that renders them in another order is
-// refused; in order, and a single image under any order, they render.
+// refused; in order, and a single image under any order, they render. The request's own render decides: a template that
+// orders an image-only message in another way than one with text is refused for the first and accepted for the second.
 int test_media_order_is_proven() {
-    const auto source = [](const char* items) {
-        return std::string("{%- for m in messages %}<|im_start|>{{ m.role }}\n{%- if m.content is string %}"
-                           "{{ m.content }}{% else %}{% for c in ") +
-               items +
-               " %}{% if c.type == 'image' %}<|vision_start|><|image_pad|><|vision_end|>{% elif c.type == 'text' %}"
-               "{{ c.text }}{% endif %}{% endfor %}{% endif %}<|im_end|>\n{% endfor %}"
-               "{%- if add_generation_prompt %}<|im_start|>assistant\n{% endif %}";
+    // A template that writes a message's content items with `content`, over the messages of `list`.
+    const auto source = [](const std::string& content, const std::string& list = "messages") {
+        return "{%- macro show(items) %}{% for c in items %}{% if c.type == 'image' %}<|vision_start|><|image_pad|><|vision_end|>"
+               "{% elif c.type == 'text' %}{{ c.text }}{% endif %}{% endfor %}{% endmacro %}{%- for m in " +
+               list + " %}{{ '<|im_start|>' + m.role + '\\n' }}{% if m.content is string %}{{ m.content }}{% else %}" + content +
+               "{% endif %}{{ '<|im_end|>\\n' }}{% endfor %}"
+               "{%- if add_generation_prompt %}{{ '<|im_start|>assistant\\n' }}{% endif %}";
     };
-    const auto in_order = fi::CompiledChatTemplate::resolve(source("m.content"));
-    const auto reversed = fi::CompiledChatTemplate::resolve(source("m.content | reverse"));
-    fi::ChatMessage two = chat_message(infernix::ChatRole::User, "compare");
+    const auto loop = [](const std::string& items) {
+        return "{% for c in " + items + " %}{% if c.type == 'image' %}<|vision_start|><|image_pad|><|vision_end|>{% elif c.type == 'text' %}"
+               "{{ c.text }}{% endif %}{% endfor %}";
+    };
+    fi::ChatMessage two = chat_message(infernix::ChatRole::User, " compare ");
     two.parts.push_back(fi::ChatPart::image({}));
     two.parts.push_back(fi::ChatPart::image({}));
+    fi::ChatMessage images = two;
+    images.parts.erase(images.parts.begin());
     fi::ChatMessage one = chat_message(infernix::ChatRole::User, "describe");
     one.parts.push_back(fi::ChatPart::image({}));
-    int failures = 0;
-    failures += check(in_order.render({two}).media_placeholders.size() == 2,
-                      "a template rendering two images in order was not accepted");
-    failures += check(throws_invalid_argument([&] { (void)reversed.render({two}); }),
-                      "a template rendering two images in reverse order was accepted");
-    failures += check(reversed.render({one}).media_placeholders.size() == 1,
-                      "a single image under a reordering template was refused");
+    fi::ChatMessage reply = one;
+    reply.role            = infernix::ChatRole::Assistant;
+
+    int failures       = 0;
+    const auto accepts = [&](const std::string& tmpl, const std::vector<fi::ChatMessage>& messages, std::size_t media, const char* what) {
+        try {
+            failures += check(fi::CompiledChatTemplate::resolve(tmpl).render(messages).media_placeholders.size() == media, what);
+        } catch (const std::invalid_argument& error) {
+            std::cerr << error.what() << '\n';
+            failures += check(false, what);
+        }
+    };
+    const auto refuses = [&](const std::string& tmpl, const std::vector<fi::ChatMessage>& messages, const char* what) {
+        failures += check(throws_invalid_argument([&] { (void)fi::CompiledChatTemplate::resolve(tmpl).render(messages); }), what);
+    };
+    const std::string in_order = source(loop("m.content")), reversed = source(loop("m.content | reverse"));
+    accepts(in_order, {two}, 2, "a template rendering two images in order was not accepted");
+    accepts(in_order, {one, reply}, 2, "a template rendering two messages' images in order was not accepted");
+    refuses(reversed, {two}, "a template rendering two images in reverse order was accepted");
+    accepts(reversed, {one}, 1, "a single image under a reordering template was refused");
+    const std::string branches =
+        source(loop("(m.content if m.content | selectattr('type', 'equalto', 'text') | list else m.content | reverse)"));
+    refuses(branches, {images}, "an image-only message rendered newest first was accepted");
+    accepts(branches, {two}, 2, "a message with text rendered in order was refused");
+    refuses(source(loop("m.content"), "messages | sort(attribute='role')"), {one, reply}, "messages sorted by role were accepted");
+    accepts(source("{{ show(m.content) | trim }}"), {two}, 2, "a macro rendering two images in order was refused");
+    refuses(source("{{ show(m.content | reverse) | trim }}"), {two}, "a macro rendering two images in reverse order was accepted");
+    accepts(source("{% set body %}" + loop("m.content") + "{% endset %}{{ body | trim }}"), {two}, 2,
+            "a captured block with two images in order was refused");
+    refuses(source("{% set ns = namespace(body='') %}{% for i in m.content %}{% set part %}{{ show([i]) }}{% endset %}"
+                   "{% set ns.body = part + ns.body %}{% endfor %}{{ ns.body }}"),
+            {two}, "captured blocks joined in reverse order were accepted");
+    // Where the render does not know each placeholder's image, the marked render alone decides.
+    const std::string pad   = "<|vision_start|><|image_pad|><|vision_end|>";
+    const std::string texts = "{% for c in m.content %}{% if c.type == 'text' %}{{ c.text }}{% endif %}{% endfor %}";
+    const std::string found = "m.content | selectattr('type', 'equalto', 'image') | list";
+    accepts(source(texts + "{% if " + found + " %}" + pad + "{% endif %}"), {one, reply}, 2,
+            "a placeholder written after the text by a flag was refused");
+    accepts(source(texts + "{% for n in range(" + found + " | length) %}" + pad + "{% endfor %}"), {one, reply}, 2,
+            "a placeholder written after the text by a count was refused");
+    refuses(source(texts + "{% for n in range(" + found + " | length) %}" + pad + "{% endfor %}"), {two},
+            "two placeholders written after both images' markers were accepted");
+    accepts(source("{% set ns = namespace(open=false) %}{% for c in m.content %}{% if ns.open %}" + pad +
+                   "{% endif %}{% set ns.open = c.type == 'image' %}{% if c.type == 'text' %}{{ c.text }}{% endif %}{% endfor %}{% if ns.open %}" +
+                   pad + "{% endif %}"),
+            {two}, 2, "placeholders in order, each written in the next item's turn, were refused");
+    refuses(source("{% set ns = namespace(kinds=[]) %}{% for c in m.content %}"
+                   "{% set ns.kinds = ['image' if c.type == 'image' else 'text'] + ns.kinds %}{% endfor %}"
+                   "{% for c in m.content %}{% if ns.kinds[loop.index0] == 'image' %}" +
+                   pad + "{% elif c.type == 'text' %}{{ c.text }}{% endif %}{% endfor %}"),
+            {images}, "placeholders written by a reversed list of flags were accepted");
+
+    // The maintained templates, with the text around the images trimmed and the images numbered.
+    fi::ChatMessage again = chat_message(infernix::ChatRole::User, "and ");
+    again.parts.push_back(fi::ChatPart::image({}));
+    again.parts.push_back(fi::ChatPart::video({}));
+    again.parts.push_back(fi::ChatPart::image({}));
+    again.parts.push_back(fi::ChatPart::text_part(" these? "));
+    for (const char* name : {"qwen3_6", "qwen3_8", "reasoning_effort_froggeric_v225_chat_template"}) {
+        const auto compiled = fi::CompiledChatTemplate::resolve(
+            read_template_fixture((std::string(INFERNIX_SOURCE_DIR "/tools/chat_templates/") + name + ".jinja").c_str()));
+        for (const bool numbered : {false, true}) {
+            try {
+                const auto rendered = compiled.render({two, chat_message(infernix::ChatRole::Assistant, "They differ."), again},
+                                                      {.add_vision_id = numbered});
+                failures += check(rendered.media_placeholders.size() == 5 &&
+                                      (rendered.text.find("Picture 4: <|vision_start|><|image_pad|>") != std::string::npos) == numbered,
+                                  "a maintained template lost an image");
+            } catch (const std::invalid_argument& error) {
+                std::cerr << name << ": " << error.what() << '\n';
+                failures += check(false, "a maintained template was refused for several images");
+            }
+        }
+    }
     return failures;
 }
 

@@ -88,11 +88,37 @@ private:
 struct render_state {
     std::shared_ptr<const std::string> src; // for error reporting
     std::time_t current_time = 0;           // for functions that need current time
+
+    // Which tracked input item the output is written for. The caller numbers items of the input
+    // (value_t::input_item, on the item and every value inside it) and sets track_items; each
+    // string part then names the item it was written for (string_part::item). That is the item the
+    // innermost loop iteration is at, or the one its expressions read; an iteration that meets a
+    // second item is at mixed_items from there on. An iteration over anything else stays at the
+    // item of the loop around it, and otherwise begins at none. Text keeps its item through
+    // macros, captured blocks and string operations.
+    struct item_turn {
+        std::uint32_t item = 0;
+        bool looped        = false; // a loop is at the item; otherwise an expression read it
+    };
+    item_turn turn; // stays at none in a render that does not track
+    bool track_items = false;
+
     std::function<void()> checkpoint;
     visitor_fn visitor;
     // Macro definition scopes stay alive for the render. Callables refer back weakly, so a scope
     // that holds its own macro does not form an ownership cycle.
     std::vector<std::shared_ptr<scope_frame>> captured_scopes;
+
+    // An expression gave `val`: the iteration reads its item, if it has one.
+    void read(const value& val) noexcept {
+        if (track_items) [[unlikely]] {
+            if (!val || val->input_item == 0) return;
+            if (turn.item == 0)
+                turn.item = val->input_item;
+            else if (turn.item != val->input_item)
+                turn.item = mixed_items;
+        }
+    }
 };
 
 struct context {
@@ -491,11 +517,15 @@ struct string_literal : public expression {
 
     std::string type() const override { return "StringLiteral"; }
 
-    value execute_impl(context&) override { return mk_val<value_string>(val); }
+    value execute_impl(context& ctx) override {
+        auto text = mk_val<value_string>(val);
+        if (const auto item = ctx.state().turn.item; item != 0) [[unlikely]] text->val_str.write_for(item);
+        return text;
+    }
 
     // Template text: ordinary bytes appended without an intermediate value.
-    flow render_impl(context&, string& out) override {
-        out.append_plain(val);
+    flow render_impl(context& ctx, string& out) override {
+        out.append_plain(val, ctx.state().turn.item);
         return flow::next;
     }
 };
@@ -712,6 +742,7 @@ struct select_expression : public expression {
 
     value execute_impl(context& ctx) override {
         auto predicate = test->execute_impl(ctx);
+        ctx.state().read(predicate); // as execute() does
         if (!predicate->as_bool()) { return mk_val<value_undefined>(); }
         return lhs->execute_impl(ctx);
     }

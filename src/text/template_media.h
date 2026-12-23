@@ -9,10 +9,20 @@
 // the input's order, placeholder k lies after marker k and before marker k + 1. A template that cannot be shown to do
 // so is refused for requests with two or more items of one modality; one item, or one of each modality, binds
 // unambiguously (the placeholders' modalities are checked) and is never probed.
+//
+// The markers are text items, so a template that branches on the items' types or their number can take another branch in
+// the probe than in the request's own render. That render therefore reports which item each piece of its output was
+// written for (TemplateRenderOptions::items), and a request whose placeholders it shows in another order is refused
+// too. It only ever refuses: where it does not know every placeholder's item, the probe alone decides. Neither sees a
+// template that branches on the added text and also hides the items it writes placeholders for (by a list of flags it
+// built itself, say).
+
+#include "text/jinja.h"
 
 #include <nlohmann/json.hpp>
 
 #include <cstddef>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -64,6 +74,47 @@ inline std::size_t mark_media_items(nlohmann::ordered_json& messages) {
         if (k + 1 < count && placeholders[k] >= marks[k + 1]) { return false; }
     }
     return true;
+}
+
+// JSON Pointers, in a template context, to the items mark_media_items would mark, in the same order: the request's own
+// render reports what it writes for each (TemplateRenderOptions::items).
+[[nodiscard]] inline std::vector<std::string> media_item_pointers(const nlohmann::ordered_json& messages) {
+    std::vector<std::string> items;
+    if (!messages.is_array()) { return items; }
+    for (std::size_t i = 0; i < messages.size(); ++i) {
+        if (!messages[i].is_object()) { continue; }
+        const auto content = messages[i].find("content");
+        if (content == messages[i].end() || !content->is_array()) { continue; }
+        for (std::size_t j = 0; j < content->size(); ++j) {
+            const auto& item = (*content)[j];
+            if (!item.is_object()) { continue; }
+            const auto type = item.find("type");
+            if (type == item.end() || !type->is_string() || (*type != "image" && *type != "video")) { continue; }
+            items.push_back("/messages/" + std::to_string(i) + "/content/" + std::to_string(j));
+        }
+    }
+    return items;
+}
+
+// Whether the request's own render, given those `count` items, shows its placeholders (in output order) in another order
+// than the items': each placeholder was written for one item, no two for the same, and not in the items' order.
+//
+// One placeholder written for another item than its position's is no such proof. A template may write an image's
+// placeholder at the start of the next item's turn, or keep the placeholder's text from an earlier turn and write it
+// again; both can be in order, and then some item has two placeholders or some placeholder has no item.
+[[nodiscard]] inline bool media_shown_out_of_order(const TemplateOutput& output, std::size_t count,
+                                                   std::span<const ByteSpan> placeholders) {
+    if (placeholders.size() != count) { return false; }
+    std::vector<bool> seen(count, false);
+    bool in_order = true;
+    auto span     = output.item_spans.begin();
+    for (std::size_t k = 0; k < count; ++k) {
+        while (span != output.item_spans.end() && span->end < placeholders[k].end) { ++span; }
+        if (span == output.item_spans.end() || span->begin > placeholders[k].begin || seen.at(span->item)) { return false; }
+        seen[span->item] = true;
+        in_order         = in_order && span->item == k;
+    }
+    return !in_order;
 }
 
 [[nodiscard]] inline const char* media_order_refusal() {

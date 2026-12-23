@@ -70,7 +70,7 @@ void string::append_boundary(std::uint32_t origin, std::size_t begin, std::size_
             return;
         }
     }
-    parts.push_back({origin, {}, begin, false, end});
+    parts.push_back({origin, {}, begin, false, 0, end});
 }
 
 string& string::append(const string& other) {
@@ -82,7 +82,7 @@ string& string::append(const string& other) {
         }
         if (!parts.empty()) {
             auto& last = parts.back();
-            if (!last.collapsed_source_end && last.literal == part.literal &&
+            if (!last.collapsed_source_end && last.literal == part.literal && last.item == part.item &&
                 ((!last.origin && !part.origin) ||
                  (last.origin == part.origin && last.source_offset && part.source_offset &&
                   *last.source_offset + last.val.size() == *part.source_offset))) {
@@ -95,16 +95,26 @@ string& string::append(const string& other) {
     return *this;
 }
 
-string& string::append_plain(std::string_view text) {
+string& string::append_plain(std::string_view text, std::uint32_t item) {
     if (!parts.empty()) {
         auto& last = parts.back();
-        if (!last.collapsed_source_end && !last.literal && !last.origin) {
+        if (!last.collapsed_source_end && !last.literal && !last.origin && last.item == item) {
             last.val += text;
             return *this;
         }
     }
-    parts.push_back({0, std::string(text), 0, false});
+    parts.push_back({0, std::string(text), 0, false, item});
     return *this;
+}
+
+void string::write_for(std::uint32_t item) noexcept {
+    if (item == 0) return;
+    for (auto& part : parts) {
+        if (part.item == 0)
+            part.item = item;
+        else if (part.item != item)
+            part.item = mixed_items;
+    }
 }
 
 string string::cut_bytes(std::size_t begin, std::size_t end) const {
@@ -136,7 +146,7 @@ string string::cut_bytes(std::size_t begin, std::size_t end, bool collapse_remov
             const auto local_begin = std::max(begin, offset) - offset;
             const auto local_end   = std::min(end, next) - offset;
             string_part output{part.origin, part.val.substr(local_begin, local_end - local_begin),
-                               std::nullopt, part.literal};
+                               std::nullopt, part.literal, part.item};
             if (part.source_offset)
                 output.source_offset = *part.source_offset + local_begin;
             else if (local_begin != 0 || local_end != part.val.size())

@@ -529,6 +529,22 @@ int main() {
             }
             check(placed && count == 16, "each image's placeholder expands to its cells' tokens after <|content_image|>");
             check(images.size() == 2 && images[0].first_token < images[1].first_token, "images keep their order");
+            // RX-1057: a template that renders the images in another order is refused for two of them, not for one.
+            {
+                std::string source          = chat_template;
+                const std::string_view list = "for part in message.content";
+                const auto at               = source.find(list);
+                check(at != std::string::npos, "the template's loop over a message's parts");
+                if (at != std::string::npos) { source.insert(at + list.size(), " | reverse"); }
+                auto reversing                = resources;
+                reversing.chat_template_jinja = source;
+                const ink::Frontend reversed(reversing, {.max_context = 4096, .vision = vision, .vision_max_cells = 32768});
+                PromptInput one = pictures;
+                one.messages.back().parts.pop_back();
+                check(throws([&] { (void)reversed.prepare(pictures); }) && throws([&] { (void)reversed.count_tokens(pictures); }),
+                      "two images rendered in reverse order are refused");
+                check(!throws([&] { (void)reversed.prepare(one); }), "one image under a reordering template is accepted");
+            }
             // The key of the images through each (what --dynamic-ablation's decision keys add): its image and every one
             // before it.
             {

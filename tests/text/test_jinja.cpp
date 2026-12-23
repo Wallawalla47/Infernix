@@ -1,5 +1,7 @@
 #include "text/jinja.h"
+#include "text/template_media.h"
 
+#include <algorithm>
 #include <atomic>
 #include <cstdint>
 #include <future>
@@ -944,6 +946,146 @@ int final_conditions() {
     }
     return failures;
 }
+
+// Which of the messages' images each `*` of the output was written for: "0,1", with "?" where that is not known. The
+// output is otherwise that of a render which tracks nothing.
+std::string written_for(const std::string& source, const Json& context) {
+    const JinjaTemplate compiled(source, "item-spans");
+    const auto items  = infernix::text::media_item_pointers(context.at("messages"));
+    const auto plain  = compiled.render(context);
+    const auto output = compiled.render(context, {.items = items});
+    if (output.text != plain.text || output.before_last_statement != plain.before_last_statement ||
+        output.literal_spans.size() != plain.literal_spans.size() || !plain.item_spans.empty()) {
+        return "another output";
+    }
+    std::string result;
+    for (auto at = output.text.find('*'); at != std::string::npos; at = output.text.find('*', at + 1)) {
+        const auto span = std::find_if(output.item_spans.begin(), output.item_spans.end(),
+                                       [&](const auto& s) { return s.begin <= at && at < s.end; });
+        if (!result.empty()) result += ',';
+        result += span == output.item_spans.end() ? "?" : std::to_string(span->item);
+    }
+    return result;
+}
+
+// RX-1057: a placeholder is known to be an item's only where the template wrote it in that item's turn, however the
+// template reaches the item and wherever the text then goes.
+int item_spans() {
+    const Json images = Json::parse(R"({"messages":[{"role":"user","content":[{"type":"image"},{"type":"image"}]}]})");
+    const Json mixed  = Json::parse(R"({"messages":[{"role":"user","content":[
+        {"type":"text","text":" a "},{"type":"image"},{"type":"image"},{"type":"text","text":" b "}]}]})");
+    const Json turns  = Json::parse(R"({"messages":[
+        {"role":"user","content":[{"type":"text","text":" a "},{"type":"image"}]},
+        {"role":"assistant","content":[{"type":"image"},{"type":"text","text":" b "}]}]})");
+    const std::string content = "messages[0].content";
+    const std::string mark    = "{% if i.type == 'image' %}*{% else %}{{ i.text }}{% endif %}";
+    const auto walk           = [&](const std::string& list) { return "{% for i in " + list + " %}" + mark + "{% endfor %}"; };
+    const auto conversation   = [&](const std::string& list) { return "{% for m in " + list + " %}" + walk("m.content") + "{% endfor %}"; };
+    const std::string branches =
+        "{% set texts = " + content + "|selectattr('type', 'equalto', 'text')|list %}" + walk("(" + content + " if texts else " + content + "|reverse)");
+    const std::string captured = "{% set ns = namespace(parts=[]) %}{% for i in " + content + " %}{% set part %}" + mark + "{% endset %}";
+    const auto rebuilt         = [&](const std::string& position) {
+        return "{% set o = namespace(messages=[], pending=[]) %}{% for m in messages %}{% set o.pending = o.pending + [{'position': " + position +
+               ", 'message': m}] %}{% endfor %}{% for p in o.pending|sort(attribute='position') %}{% set o.messages = o.messages + [p.message] %}"
+               "{% endfor %}" + conversation("o.messages");
+    };
+    struct Example {
+        std::string source;
+        const Json& context;
+        const char* expected;
+    };
+    const Example examples[]{
+        {walk(content), images, "0,1"},
+        {walk(content), mixed, "0,1"},
+        {conversation("messages"), turns, "0,1"},
+        // the branch taken depends on the items' types: each request is judged by its own render
+        {branches, mixed, "0,1"},
+        {branches, images, "1,0"},
+        // reversed, sliced, sorted and filtered lists
+        {walk(content + "|reverse"), mixed, "1,0"},
+        {walk(content + "[::-1]"), mixed, "1,0"},
+        {walk(content + "[2:]"), mixed, "1"},
+        {walk(content + "|sort(attribute='type', reverse=true)"), mixed, "0,1"},
+        {conversation("messages|sort(attribute='role')"), turns, "1,0"},
+        {conversation("messages[::-1]"), turns, "1,0"},
+        {"{% for i in " + content + "|selectattr('type', 'equalto', 'image') %}*{% endfor %}", mixed, "0,1"},
+        {"{% for i in " + content + " if i.type == 'image' %}{% if not loop.last %}-{% endif %}*{% endfor %}", mixed, "0,1"},
+        // the messages rebuilt as Qwen4's template does
+        {rebuilt("loop.index0"), turns, "0,1"},
+        {rebuilt("loop.revindex0"), turns, "1,0"},
+        // macros and call blocks
+        {"{% macro show(items) %}" + walk("items") + "{% endmacro %}{{ show(" + content + ") }}", mixed, "0,1"},
+        {"{% macro show(items) %}" + walk("items") + "{% endmacro %}{{ show(" + content + "|reverse) }}", mixed, "1,0"},
+        {"{% macro show(i) %}" + mark + "{% endmacro %}{% for i in " + content + "|reverse %}{{ show(i) }}{% endfor %}", mixed, "1,0"},
+        {"{% macro wrap() %}<{{ caller() }}>{% endmacro %}{% for i in " + content + " %}{% call wrap() %}" + mark + "{% endcall %}{% endfor %}",
+         mixed, "0,1"},
+        // captured text keeps its item wherever it is written, through string operations too
+        {"{% set body %}" + walk(content) + "{% endset %}[{{ body|trim }}]", mixed, "0,1"},
+        {captured + "{% set ns.parts = ns.parts + [part] %}{% endfor %}{{ ns.parts|join }}", mixed, "0,1"},
+        {captured + "{% set ns.parts = [part] + ns.parts %}{% endfor %}{{ ns.parts|join }}", mixed, "1,0"},
+        {"{% set ns = namespace(t='') %}{% for i in " + content +
+             " %}{% if i.type == 'image' %}{% set ns.t = ns.t ~ ' <*> ' %}{% endif %}{% endfor %}"
+             "{{ (ns.t.split('|')|join('')|trim|replace('<', '['))[1:] }}",
+         mixed, "0,1"},
+        {"{% for i in " + content + " %}{% filter upper %}" + mark + "{% endfilter %}{% endfor %}", mixed, "0,1"},
+        // items reached by an index, their values, their types alone, their members
+        {"{% for n in range(" + content + "|length) %}{% set i = " + content + "[n] %}" + mark + "{% endfor %}", mixed, "0,1"},
+        {"{% for n in range(" + content + "|length) %}{% set i = " + content + "[loop.revindex0] %}" + mark + "{% endfor %}", mixed, "1,0"},
+        {"{% for t in " + content + "|map(attribute='type') %}{% if t == 'image' %}*{% endif %}{% endfor %}", mixed, "0,1"},
+        {"{% for i in " + content + " %}{% for k, v in i|items %}{% if v == 'image' %}*{% endif %}{% endfor %}{% endfor %}", mixed, "0,1"},
+        {"{% for i in " + content + "|reverse %}{{ '*' if i.type == 'image' }}{% endfor %}", mixed, "1,0"},
+        // a counter, and a loop over something else inside the item's turn
+        {"{% set ns = namespace(n=0) %}{% for i in " + content +
+             " %}{% if i.type == 'image' %}{% set ns.n = ns.n + 1 %}{{ 'Picture ' ~ ns.n ~ ': *' }}{% endif %}{% endfor %}",
+         mixed, "0,1"},
+        {"{% for i in " + content + " %}{% if i.type == 'image' %}{% for s in ['*'] %}{{ s }}{% endfor %}{% endif %}{% endfor %}", mixed, "0,1"},
+        // a turn that reads another image is no one image's
+        {"{% for j in " + content + " %}{% set i = " + content + "[loop.revindex0] %}" + mark + "{% endfor %}", images, "?,?"},
+        {"{% set types = " + content + "|map(attribute='type')|list %}{% for i in " + content +
+             " %}{% if types[loop.revindex0] == 'image' %}*{% endif %}{% endfor %}",
+         images, "?,?"},
+        {"{% for i in " + content + " %}{% if loop.previtem is defined and loop.previtem.type == 'image' %}*{% endif %}{% endfor %}", mixed, "?,1"},
+        {"{% for i in " + content + " %}{% for j in " + content + "|reverse %}{% if loop.first %}*{% endif %}{% endfor %}{% endfor %}", images, "?,1"},
+        // no turn at all
+        {"{% for n in range(" + content + "|length) %}*{% endfor %}", images, "?,?"},
+        {"{{ '*' * 2 }}", images, "?,?"},
+    };
+    int failures = 0;
+    for (const auto& example : examples) {
+        const std::string got = written_for(example.source, example.context);
+        if (got == example.expected) continue;
+        std::cerr << "item spans: got " << got << ", expected " << example.expected << ": " << example.source << '\n';
+        ++failures;
+    }
+
+    const auto pointers = [](const char* messages) { return infernix::text::media_item_pointers(Json::parse(messages)); };
+    failures += check(pointers(R"([{"content":"text"},{"content":[{"type":"video"},{"type":"text","text":"x"}]},{"content":[{"type":"image"},{"type":"video"}]}])") ==
+                          std::vector<std::string>{"/messages/1/content/0", "/messages/2/content/0", "/messages/2/content/1"},
+                      "the pointers are not to the messages' media items in order");
+
+    // The order is wrong only where every placeholder has an item of its own: `items` holds each one's, -1 for none.
+    const auto wrong = [](const std::vector<int>& items, std::size_t count) {
+        infernix::text::TemplateOutput output;
+        std::vector<infernix::text::ByteSpan> placeholders;
+        for (std::size_t k = 0; k < items.size(); ++k) {
+            const std::size_t begin = 10 * k;
+            placeholders.push_back({begin + 2, begin + 5});
+            if (items[k] >= 0) output.item_spans.push_back({static_cast<std::size_t>(items[k]), begin + 1, begin + 6});
+        }
+        return infernix::text::media_shown_out_of_order(output, count, placeholders);
+    };
+    failures += check(wrong({1, 0}, 2) && wrong({2, 1, 0}, 3) && wrong({0, 2, 1}, 3), "placeholders in another order passed");
+    failures += check(!wrong({0, 1}, 2) && !wrong({0, 1, 2}, 3), "placeholders in order were called wrong");
+    failures += check(!wrong({1, -1}, 2) && !wrong({2, 1, -1}, 3) && !wrong({-1, -1}, 2), "a placeholder without an item gave a verdict");
+    failures += check(!wrong({1, 1}, 2) && !wrong({0, 1, 0}, 3), "two placeholders of one item gave a verdict");
+    failures += check(!wrong({1, 0}, 3), "a missing placeholder gave a verdict");
+    // A placeholder that begins outside its item's output has no item.
+    infernix::text::TemplateOutput cut;
+    cut.item_spans = {{1, 1, 3}, {0, 3, 6}};
+    const std::vector<infernix::text::ByteSpan> halves{{0, 3}, {3, 6}};
+    failures += check(!infernix::text::media_shown_out_of_order(cut, 2, halves), "a placeholder written in two turns gave a verdict");
+    return failures;
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -968,7 +1110,7 @@ int main(int argc, char** argv) {
         const int failures = language_semantics() + loops_and_scopes() + jinja2_parity() +
                              jinja2_language_parity() + context_and_output_cancellation() + numeric_range_cases() +
                              origins_and_requests() +
-                             literal_content() + final_conditions();
+                             literal_content() + final_conditions() + item_spans();
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
