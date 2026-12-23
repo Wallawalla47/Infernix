@@ -285,7 +285,7 @@ For Nano's IQS-2 G1 check use the pinned Mistral vLLM checkout
 `tools.quality.certify`. From a Python 3.11 environment run
 
 ```bash
-python -m tools.quality.shadow STORE/mistral5/conformance --artifact ART --mistral-fork CHECKOUT --out RUN/checks/shadow-mistral5.json
+python -m tools.quality.shadow RUN/conformance/mistral5 --artifact ART --mistral-fork CHECKOUT --out RUN/checks/shadow-mistral5.json
 ```
 
 The CPU shadow verifies the source digests, extracts the publisher's

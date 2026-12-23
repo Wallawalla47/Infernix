@@ -693,7 +693,8 @@ def run_certificate(plan_path: Path, out: Path, policy: Policy) -> int:
     """A run plan: {"provenance": {...}, "decisions": [{"label", "arm", "twin" (optional)}],
     "disclosures": [{"label", "arm", "kv" (absent: a declared activation quantization)}],
     "checks": [{"name", "result": path to a JSON with "passed" and optionally "detail", "require" (optional: fields
-    the result must hold, as G1's {"complete": true})}]}; paths relative to the plan. An arm or twin is one prefix or
+    the result must hold, as G1's {"complete": true}), "capture" (optional: the prefix of the capture the result must
+    record having compared)}]}; paths relative to the plan. An arm or twin is one prefix or
     a list of parts holding disjoint windows."""
     plan = json.loads(plan_path.read_text(encoding="utf-8"))
     base = plan_path.parent
@@ -730,8 +731,18 @@ def run_certificate(plan_path: Path, out: Path, policy: Policy) -> int:
         unmet = [f"{key}={json.dumps(value)}" for key, value in item.get("require", {}).items()
                  if type(result.get(key)) is not type(value) or result.get(key) != value]
         detail = str(result.get("detail", "")) + (f"; does not record {', '.join(unmet)}" if unmet else "")
+        # A conformance result speaks for the capture it compared, not for one made since by another build.
+        foreign = False
+        if item.get("capture"):
+            from tools.quality.shadow.files import capture_digest
+
+            digest = capture_digest(base / item["capture"])
+            foreign = digest is None or result.get("capture_sha256") != digest
+            if foreign:
+                detail += (f"; not a comparison of the capture {base / item['capture']} as it is now: run the shadow on "
+                           "it again")
         certificate["checks"].append({"name": item["name"], "detail": detail,
-                                      "passed": result.get("passed") is True and not unmet})
+                                      "passed": result.get("passed") is True and not unmet and not foreign})
     if not (plan.get("decisions") or plan.get("disclosures") or plan.get("checks")):
         certificate["unusable"].append({"label": str(plan_path), "error": "the plan lists no decision, disclosure or "
                                                                           "check: nothing was certified"})

@@ -8,7 +8,10 @@ import os
 import sys
 from pathlib import Path
 
-from tools.quality import certify
+import pytest
+
+from tools.quality import certify, iqs
+from tools.quality.shadow.files import capture_digest
 
 
 def plan(tmp_path: Path, keys: tuple[str, ...], mode: str = "full", extra: tuple[str, ...] = (),
@@ -21,6 +24,27 @@ def plan(tmp_path: Path, keys: tuple[str, ...], mode: str = "full", extra: tuple
                          "--store", str(tmp_path / "store"), "--out", str(run), "--mode", mode, *extra]) == 0
     return (json.loads((run / "steps.json").read_text(encoding="utf-8")),
             json.loads((run / "plan.json").read_text(encoding="utf-8")))
+
+
+def write_capture(prefix: Path, logits: bytes = b"\0" * 32) -> Path:
+    """A complete G1 capture at a prefix: two rows of a four-token vocabulary, the metadata written last."""
+    prefix.parent.mkdir(parents=True, exist_ok=True)
+    Path(str(prefix) + ".f32").write_bytes(logits)
+    Path(str(prefix) + ".json").write_text(json.dumps({"vocab": 4, "sequences": [{"positions": [15, 31]}]}),
+                                           encoding="utf-8")
+    return prefix
+
+
+def write_arm(prefix: Path, windows, positions: int = 4) -> Path:
+    """A finished prefill arm as infernix-certify writes it, over these windows."""
+    prefix.parent.mkdir(parents=True, exist_ok=True)
+    rows = [f"{w},-1,{p + 1},0.001,0.95,0,0.001" for w in windows for p in range(positions)]
+    Path(str(prefix) + ".positions.csv").write_text(
+        "\n".join(["window,segment,position,kl,top_mass,flip,dnll", *rows]) + "\n", encoding="utf-8")
+    Path(str(prefix) + ".json").write_text(json.dumps(
+        {"route": "default", "kv_dtype": "bf16", "arm": "prefill", "rows": len(rows), "nonfinite": 0, "reference": [],
+         "window_identity": [{"index": w, "id": f"doc{w}", "domain": "prose"} for w in windows]}), encoding="utf-8")
+    return prefix
 
 
 def test_every_input_is_made_before_it_is_read(tmp_path: Path) -> None:
@@ -142,13 +166,20 @@ def test_reuse_needs_the_files_the_earlier_result_was_made_from(tmp_path: Path) 
 
     planned("earlier")
     earlier = tmp_path / "earlier"
-    (earlier / "checks" / "shadow-q27gw.json").write_text('{"passed": true}', encoding="utf-8")
+    capture = write_capture(earlier / "conformance" / "q27gw")
+    (earlier / "checks" / "shadow-q27gw.json").write_text(
+        json.dumps({"passed": True, "capture_sha256": capture_digest(capture)}), encoding="utf-8")
     (earlier / "checks" / "e2e-q27gw-identity.json").write_text('{"passed": true}', encoding="utf-8")
-    (earlier / "arms" / "q27gw-main-bf16-prefill-default.json").write_text("{}", encoding="utf-8")
+    write_arm(earlier / "arms" / "q27gw-main-bf16-prefill-default", range(certify.main_windows()))
     names, same = planned("same", "--reuse", str(earlier))
     assert "e2e-q27gw-identity" not in names and "arm-q27gw-main-bf16-prefill-default" not in names
     reused = next(c for c in same["checks"] if c["name"].startswith("B q27gw reference conformance (G1, from"))
     assert reused["require"] == {"complete": True}, "a reused G1 result is not held to whole coverage"
+    assert reused["capture"] == str(capture)
+    # A result that does not say it compared the earlier run's own capture is not reused (IC-D25).
+    (earlier / "checks" / "shadow-q27gw.json").write_text('{"passed": true}', encoding="utf-8")
+    _, unbound = planned("unbound", "--reuse", str(earlier))
+    assert any(c["name"] == "B q27gw reference conformance (G1)" for c in unbound["checks"])
     Path(local["q27gw"]["path"]).write_bytes(b"other weights")
     names, replaced = planned("replaced", "--reuse", str(earlier))
     assert "e2e-q27gw-identity" in names, "an end-to-end result of the replaced artifact was reused"
@@ -296,7 +327,7 @@ def test_reuse_takes_the_unchanged_checks_and_the_single_request_arms_earlier_wi
     plan(tmp_path, ("q27gw",), mode="release", out="earlier")  # records its inputs
     for name in ("q27gw-main-bf16-prefill-default", "q27gw-main-bf16-decode-default-one",
                  "q27gw-main-bf16-decode-default-stress"):
-        (earlier / "arms" / f"{name}.json").write_text("{}", encoding="utf-8")
+        write_arm(earlier / "arms" / name, range(32))  # a run from before the corpus grew
     (earlier / "checks" / "e2e-q27gw-identity.json").write_text('{"passed": true}', encoding="utf-8")
     steps, plan_json = plan(tmp_path, ("q27gw",), mode="release", extra=("--reuse", str(earlier)))
     by_name = {s["name"]: s for s in steps}
@@ -316,6 +347,274 @@ def test_reuse_takes_the_unchanged_checks_and_the_single_request_arms_earlier_wi
     assert names["F q27gw identity (from earlier)"] == str(earlier / "checks" / "e2e-q27gw-identity.json")
     # release spot checks: one lossless reference per attention family
     assert [n for n in by_name if n.startswith("verify-")] == [f"verify-q27gw-main-lossless-s{certify.SCORING}"]
+
+
+@pytest.mark.parametrize("held, made", [
+    (range(64), []),                                                       # an ordinary run: every window in one arm
+    (range(32), [list(range(32, 64))]),                                    # from before the corpus grew
+    (range(4, 60), [[0, 1, 2, 3], [60, 61, 62, 63]]),                      # any other share
+])
+def test_a_reused_arm_and_its_new_parts_hold_every_window_once(tmp_path: Path, held, made) -> None:
+    """IC-D30: the plan took a 64-window arm for windows 0 to 31 and scored 32 to 63 again; load_arm then refused the
+    repeated windows and the certificate could never pass."""
+    plan(tmp_path, ("q27gw",), out="earlier")
+    write_arm(tmp_path / "earlier" / "arms" / "q27gw-main-bf16-prefill-default", held)
+    steps, plan_json = plan(tmp_path, ("q27gw",), extra=("--reuse", str(tmp_path / "earlier")))
+    parts = next(d for d in plan_json["decisions"] if d["label"] == "q27gw main bf16 prefill-default")["arm"]
+    planned = [s["argv"] for s in steps if s["name"].startswith("arm-q27gw-main-bf16-prefill-default")]
+    assert [sorted(windows_of(argv)) for argv in planned] == made
+    for argv in planned:  # what the run would then measure
+        write_arm(Path(argv[argv.index("--out") + 1]), sorted(windows_of(argv)))
+    arm = iqs.load_arm([Path(p) for p in parts])
+    assert sorted(set(arm.window.tolist())) == list(range(certify.main_windows()))
+
+
+def test_an_earlier_arm_that_does_not_say_its_windows_is_measured_again(tmp_path: Path) -> None:
+    plan(tmp_path, ("q27gw",), out="earlier")
+    arm = write_arm(tmp_path / "earlier" / "arms" / "q27gw-main-bf16-prefill-default", range(64))
+    Path(str(arm) + ".positions.csv").unlink()  # an interrupted arm: metadata alone is no measurement either
+    steps, _ = plan(tmp_path, ("q27gw",), extra=("--reuse", str(tmp_path / "earlier")))
+    argv = next(s["argv"] for s in steps if s["name"] == "arm-q27gw-main-bf16-prefill-default")
+    assert "--windows" not in argv
+
+
+def planned_steps(tmp_path: Path, build: str = "build", out: str = "run", mode: str = "full"):
+    """A plan over a q27gw artifact and a build that exist as (small) files, or the exit code of a refused one."""
+    model = tmp_path / "models" / "q27gw.infernix"
+    model.parent.mkdir(exist_ok=True)
+    if not model.exists():
+        model.write_bytes(b"weights")
+    exe = tmp_path / build / "apps" / "Release" / "infernix-certify.exe"
+    exe.parent.mkdir(parents=True, exist_ok=True)
+    if not exe.exists():
+        exe.write_bytes(build.encode())
+    (tmp_path / "local.json").write_text(json.dumps({"q27gw": {"path": str(model)}}), encoding="utf-8")
+    code = certify.main(["plan", "--artifacts", str(tmp_path / "local.json"), "--build", str(tmp_path / build), "--store",
+                         str(tmp_path / "store"), "--out", str(tmp_path / out), "--mode", mode])
+    return code or certify.load_plan((tmp_path / out).resolve())[0]
+
+
+def would_run(tmp_path: Path, capsys, out: str = "run") -> set[str]:
+    capsys.readouterr()
+    assert certify.main(["run", str(tmp_path / out), "--dry-run"]) == 0
+    return {line.split("] ", 1)[1].split(":", 1)[0] for line in capsys.readouterr().out.splitlines() if "] " in line}
+
+
+def test_a_new_build_makes_its_own_conformance_capture(tmp_path: Path, monkeypatch, capsys) -> None:
+    """IC-D25: the capture lay in the store under the artifact's name, so a second build's certificate took the first
+    one's logits for its own lossless route."""
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(certify, "certificate_command", lambda args: 0)
+
+    def measure(step, run):
+        if step.name.startswith("capture-"):
+            write_capture(Path(step.outputs[0][:-len(".json")]), Path(step.argv[0]).read_bytes().ljust(32)[:32])
+        return 0, 1.0
+
+    monkeypatch.setattr(certify, "run_step", measure)
+    for build in ("first", "second"):
+        planned_steps(tmp_path, build, out=f"run-{build}")
+        assert "capture-q27gw" in would_run(tmp_path, capsys, f"run-{build}"), build
+        certify.run_command(SimpleNamespace(run=str(tmp_path / f"run-{build}"), blocks="B", dry_run=False,
+                                            retry_failed=False))
+        assert "capture-q27gw" not in would_run(tmp_path, capsys, f"run-{build}"), "the same build does not resume"
+    # The same run folder with its build rebuilt in place.
+    (tmp_path / "second" / "apps" / "Release" / "infernix-certify.exe").write_bytes(b"rebuilt binary")
+    assert "capture-q27gw" in would_run(tmp_path, capsys, "run-second")
+
+
+def test_every_conformance_artifact_is_held_to_its_stored_reference_in_both_modes(tmp_path: Path) -> None:
+    keys = ("q27gw", "q35", "fp8", "q4m", "rc")
+    for mode, expected in (("full", {"q27gw", "q35", "fp8", "q4m"}), ("release", set(keys))):
+        steps, plan_json = plan(tmp_path, keys, mode=mode, out=mode)
+        assert {s["name"].split("-")[1] for s in steps if s["block"] == "C0" and s["name"].startswith("verify-")} == expected
+        assert {c["name"].split()[1] for c in plan_json["checks"] if c["name"].startswith("C0 ")} == expected
+
+
+def test_a_conformance_result_counts_only_for_the_capture_it_compared(tmp_path: Path) -> None:
+    capture = write_capture(tmp_path / "conformance" / "q27gw")
+    result = tmp_path / "shadow.json"
+    result.write_text(json.dumps({"passed": True, "complete": True, "detail": "equal",
+                                  "capture_sha256": capture_digest(capture)}), encoding="utf-8")
+    (tmp_path / "plan.json").write_text(json.dumps({"checks": [
+        {"name": "G1", "result": "shadow.json", "require": {"complete": True}, "capture": str(capture)}]}), encoding="utf-8")
+
+    def decide() -> tuple[int, dict]:
+        code = iqs.run_certificate(tmp_path / "plan.json", tmp_path / "certificate", iqs.POLICY)
+        return code, json.loads((tmp_path / "certificate" / "certificate.json").read_text(encoding="utf-8"))["checks"][0]
+
+    assert decide()[0] == 0
+    write_capture(capture, b"\1" * 32)  # another build captured since
+    code, check = decide()
+    assert code == 1 and not check["passed"] and "run the shadow on it again" in check["detail"]
+
+
+def stored(step, tmp_path: Path, *, artifact: Path, record: bool = True) -> None:
+    """The store's item of a reference or twin step, recording its artifact as infernix-certify does."""
+    out = Path(step.argv[step.argv.index("--out") + 1])
+    out.parent.mkdir(parents=True, exist_ok=True)
+    stat = artifact.stat()
+    modified = max(certify.recorded_time(stat.st_mtime_ns)) if os.name != "nt" else \
+        next(iter(certify.recorded_time(stat.st_mtime_ns)))
+    files = {"artifact": [{"name": artifact.name, "bytes": stat.st_size, "modified": modified}], "ngram_volume": None}
+    references = [step.argv[i + 1] for i, a in enumerate(step.argv) if a == "--reference"]
+    for output in step.outputs:
+        text = json.dumps({"artifact": str(artifact), "reference": references, **({"files": files} if record else {})})
+        Path(output).write_text(text if output.endswith(".json") else "payload", encoding="utf-8")
+    assert out.parent.is_dir()
+
+
+def test_a_store_made_from_another_artifact_is_refused_and_left_alone(tmp_path: Path, capsys) -> None:
+    """IC-D57: an artifact converted again under its path was judged by the old one's references."""
+    steps = {s.name: s for s in planned_steps(tmp_path)}
+    model = tmp_path / "models" / "q27gw.infernix"
+    stored(steps["ref-q27gw-lossless"], tmp_path, artifact=model)
+    # The same files: the reference is done and the plan, the run and a second plan go on.
+    assert "ref-q27gw-lossless" not in would_run(tmp_path, capsys)
+    assert isinstance(planned_steps(tmp_path, out="again"), list)
+    before = {p: p.read_bytes() for p in (tmp_path / "store").rglob("*") if p.is_file()}
+    model.write_bytes(b"weights converted again")
+    capsys.readouterr()
+    assert planned_steps(tmp_path, out="third") == 2
+    message = capsys.readouterr().err
+    assert "main-lossless" in message and "other artifact files" in message and "--store" in message
+    assert certify.main(["run", str(tmp_path / "run")]) == 2 and certify.main(["certificate", str(tmp_path / "run")]) == 2
+    assert not (tmp_path / "third").exists()
+    assert {p: p.read_bytes() for p in (tmp_path / "store").rglob("*") if p.is_file()} == before
+
+
+def test_a_twin_that_records_no_files_is_judged_by_its_references(tmp_path: Path, capsys) -> None:
+    steps = {s.name: s for s in planned_steps(tmp_path)}
+    model = tmp_path / "models" / "q27gw.infernix"
+    reference, twin = steps["ref-q27gw-lossless"], steps["twin-q27gw"]
+    stored(reference, tmp_path, artifact=model)
+    stored(twin, tmp_path, artifact=model, record=False)
+    made = Path(reference.outputs[-1]).stat().st_mtime_ns
+    for output in twin.outputs:
+        os.utime(output, ns=(made + 10**9, made + 10**9))
+    assert "twin-q27gw" not in would_run(tmp_path, capsys)
+    for output in twin.outputs:  # the reference was made again after it
+        os.utime(output, ns=(made - 10**9, made - 10**9))
+    assert certify.main(["run", str(tmp_path / "run"), "--dry-run"]) == 2
+    assert "measured against an earlier" in capsys.readouterr().err
+
+
+def test_a_run_planned_with_the_capture_in_the_store_is_refused_and_left_alone(tmp_path: Path, capsys) -> None:
+    """A run folder of an earlier version: its certificate says nothing about a build, and planning over it would
+    have its finished arms measured again in place."""
+    planned_steps(tmp_path)
+    run = tmp_path / "run"
+    steps = json.loads((run / "steps.json").read_text(encoding="utf-8"))
+    for step in steps:
+        if step["name"] == "capture-q27gw":
+            step["outputs"] = [str(tmp_path / "store" / "q27gw" / f"conformance{s}") for s in (".json", ".f32")]
+    certify.publish_plan(run, [{k: v for k, v in s.items() if k not in ("junit", "may_skip")} for s in steps],
+                         json.loads((run / "plan.json").read_text(encoding="utf-8")))
+    before = {p: p.read_bytes() for p in run.rglob("*") if p.is_file()}
+    capsys.readouterr()
+    assert certify.main(["run", str(run)]) == 2 and certify.main(["certificate", str(run)]) == 2
+    assert planned_steps(tmp_path) == 2
+    assert capsys.readouterr().err.count("new --out folder") == 3
+    assert {p: p.read_bytes() for p in run.rglob("*") if p.is_file()} == before
+
+
+def test_an_arm_is_measured_again_when_its_artifact_or_build_changed(tmp_path: Path) -> None:
+    build = (tmp_path / "build").resolve()
+    (build / "tests").mkdir(parents=True)
+    program = build / "tests" / "infernix_qwen4_real_cases.exe"
+    program.write_bytes(b"one")
+    model = tmp_path / "m.infernix"
+    model.write_bytes(b"weights")
+    corpus = tmp_path / "manifest.json"
+    corpus.write_text("{}", encoding="utf-8")
+    arm = certify.Step("D", "arm", ["certify", "prefill", str(model), "--corpus", str(corpus)], ["o"], 1)
+    suite = certify.Step("F", "suite", ["ctest", "--test-dir", str(build)], ["o"], 1,
+                         env={"INFERNIX_QWEN4_ARTIFACT": str(model)})
+    first = [certify.step_fingerprint(s, build) for s in (arm, suite)]
+    os.utime(corpus, ns=(1, 1))  # a checkout touches the corpus and changes nothing
+    assert [certify.step_fingerprint(s, build) for s in (arm, suite)] == first
+    program.write_bytes(b"rebuilt")
+    assert certify.step_fingerprint(arm, build) == first[0] and certify.step_fingerprint(suite, build) != first[1]
+    model.write_bytes(b"converted again")
+    assert certify.step_fingerprint(arm, build) != first[0]
+
+
+def test_the_recorded_time_is_the_file_clocks() -> None:
+    # 2026-01-01T00:00:00Z on each implementation's clock.
+    ns = 1_767_225_600 * 10**9
+    if os.name == "nt":
+        assert certify.recorded_time(ns) == {134_116_992_000_000_000}
+    else:
+        assert certify.recorded_time(ns) == {-4_670_438_400 * 10**9, ns}
+
+
+def test_the_group_pattern_takes_exactly_the_group_entries(tmp_path: Path) -> None:
+    import re
+
+    root = Path(__file__).resolve().parents[2] / "tests" / "models"
+    text = "".join((root / family / "tests.cmake").read_text(encoding="utf-8") for family in ("qwen3_5", "qwen4"))
+    groups = [n for n in re.findall(r"infernix_add_real_group\((\S+)", text) if "_artifact_pass_" not in n]
+    cases = re.findall(r"infernix_add_real_case\((\S+)", text)
+    assert len(groups) >= 9 and len(cases) > 60
+    assert [n for n in groups if not re.search(certify.GROUPED, n)] == []
+    assert [n for n in cases if re.search(certify.GROUPED, n)] == []
+    # Each pattern of tests allowed to skip names tests that exist, apart from the ones a suite leaves out anyway.
+    names = cases + re.findall(r"infernix_add_test\((\S+)", text)
+    for suite, pattern in certify.MAY_SKIP.items():
+        family = "infernix_qwen4_" if "qwen4" in suite else "infernix_qwen3_5_"
+        assert [n for n in names if n.startswith(family) and re.search(pattern, n)], suite
+    assert len([n for n in cases if n.startswith("infernix_qwen4_") and re.search(certify.NO_DRAFTER, n)]) == 5
+
+
+def ctest_suite(tmp_path: Path, tests: dict[str, int], may_skip: str) -> dict:
+    """The result certify records for a CTest suite whose tests exit with these codes (77 skips)."""
+    from types import SimpleNamespace
+
+    build = tmp_path / "suite"
+    build.mkdir()
+    python = Path(sys.executable).as_posix()
+    (build / "exit.py").write_text("import sys\nsys.exit(int(sys.argv[1]))\n", encoding="utf-8")
+    (build / "CTestTestfile.cmake").write_text("".join(
+        f'add_test({name} "{python}" "{(build / "exit.py").as_posix()}" "{code}")\n'
+        f"set_tests_properties({name} PROPERTIES SKIP_RETURN_CODE 77)\n" for name, code in tests.items()), encoding="utf-8")
+    run = tmp_path / "suite-run"
+    (run / "logs").mkdir(parents=True)
+    result, junit = run / "checks" / "f.json", run / "checks" / "f.junit.xml"
+    step = certify.Step("F", "f", [certify.ctest_exe(), "--test-dir", str(build), "--no-tests=error", "--output-junit",
+                                   str(junit)], [str(result)], 2, check=str(result), junit=str(junit), may_skip=may_skip)
+    certify.publish_plan(run, [certify.asdict(step)], {"provenance": {}})
+    certify.run_command(SimpleNamespace(run=str(run), blocks=None, dry_run=False, retry_failed=False))
+    return json.loads(result.read_text(encoding="utf-8"))
+
+
+@pytest.mark.skipif(not Path(certify.ctest_exe()).is_file(), reason="needs ctest")
+@pytest.mark.parametrize("tests, passed, unexpected", [
+    ({"a_plain_test": 0, "a_dflash2_test": 77}, False, ["a_dflash2_test"]),
+    ({"a_plain_test": 0, "a_golden_test": 77}, True, []),
+    ({"a_plain_test": 1, "a_golden_test": 77}, False, []),
+])
+def test_a_suite_whose_test_skipped_passes_only_where_the_skip_is_expected(tmp_path: Path, monkeypatch, tests, passed,
+                                                                           unexpected) -> None:
+    """IC-D54: CTest exits 0 when a test skips, and the certificate counted the suite as passed."""
+    monkeypatch.setattr(certify, "certificate_command", lambda args: 0)
+    result = ctest_suite(tmp_path, tests, "_golden_")
+    assert result["passed"] is passed and result["unexpected_skips"] == unexpected
+    assert all(name in result["detail"] for name, code in tests.items() if code == 77)
+
+
+def test_the_rc_suite_without_a_drafter_says_what_it_leaves_out(tmp_path: Path) -> None:
+    (tmp_path / "local.json").write_text(json.dumps({"rc": {"path": "/m/rc.infernix"}}), encoding="utf-8")
+    assert certify.main(["plan", "--artifacts", str(tmp_path / "local.json"), "--build", str(tmp_path / "b"),
+                         "--store", str(tmp_path / "s"), "--out", str(tmp_path / "r"), "--only", "rc"]) == 0
+    plan_json = json.loads((tmp_path / "r" / "plan.json").read_text(encoding="utf-8"))
+    assert any("functional-qwen4-rc without its DFlash2 cases" in c["name"] for c in plan_json["checks"])
+    step = next(s for s in certify.load_plan(tmp_path / "r")[0] if s.name == "functional-qwen4-rc")
+    assert "_dflash2_" in step.may_skip and "_group_" in step.argv[step.argv.index("-E") + 1]
+    _, with_drafter = plan(tmp_path, ("rc",), out="with")
+    assert any(c["name"] == "F functional-qwen4-rc" for c in with_drafter["checks"])
+    step = next(s for s in certify.load_plan(tmp_path / "with")[0] if s.name == "functional-qwen4-rc")
+    assert "_dflash2_" not in step.may_skip
 
 
 def test_a_declared_design_discloses_its_shipped_routes_against_lossless(tmp_path: Path) -> None:

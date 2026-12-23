@@ -610,6 +610,16 @@ std::filesystem::path effective_ngram_volume(const Options& options) {
     return std::filesystem::is_regular_file(sidecar, error) ? sidecar : std::filesystem::path();
 }
 
+// The files this run evaluates (`files` in every stored item's metadata): the artifact's and the n-gram volume the
+// Engine reads with it, null for none.
+json evaluated_files(const Options& options) {
+    json artifact = json::array();
+    for (const std::filesystem::path& file : artifact_files(options.artifact)) { artifact.push_back(file_identity(file)); }
+    const std::filesystem::path volume = effective_ngram_volume(options);
+    return json{{"artifact", std::move(artifact)},
+                {"ngram_volume", volume.empty() ? json(nullptr) : file_identity(volume)}};
+}
+
 // An identity as parts compare it: a part written before identities named the n-gram volume has no
 // "ngram_volume", which is the same as one recording none (null).
 json comparable_identity(json identity) {
@@ -621,15 +631,11 @@ json comparable_identity(json identity) {
 
 json reference_identity(const Options& options, const infernix::Engine& engine) {
     const auto load = engine.load_summary();
-    json files = json::array();
-    for (const std::filesystem::path& file : artifact_files(options.artifact)) { files.push_back(file_identity(file)); }
-    json identity{{"artifact", files},
+    const json files = evaluated_files(options);
+    json identity{{"artifact", files.at("artifact")},
                 // The n-gram volume the reference was scored with: --ngram-volume or the artifact's own sidecar
                 // (effective_ngram_volume); null: none.
-                {"ngram_volume", [&] {
-                     const std::filesystem::path volume = effective_ngram_volume(options);
-                     return volume.empty() ? json(nullptr) : file_identity(volume);
-                 }()},
+                {"ngram_volume", files.at("ngram_volume")},
                 {"route", options.design ? "design" : "lossless"},
                 {"kv_dtype", options.design ? effective_kv(options, engine) : std::string("bf16")},
                 {"logits_dtype", options.logits},
@@ -708,6 +714,26 @@ std::vector<json> reference_metadata(const Options& options) {
     return metas;
 }
 
+// A reference judges the artifact it was made from: one converted again under the same name, or another file, has
+// other exact logits, and an arm scored against the old ones measures the difference of the two artifacts. Parts
+// without a recorded identity cannot be checked (reference_metadata says so); one written before the volume was
+// recorded is checked on its artifact.
+void require_same_files(const Options& options, const std::vector<json>& metas) {
+    const json files = evaluated_files(options);
+    for (std::size_t i = 0; i < metas.size(); ++i) {
+        if (!metas[i].contains("identity")) { continue; }
+        const json& identity = metas[i].at("identity");
+        for (const char* key : {"artifact", "ngram_volume"}) {
+            if (identity.contains(key) && identity.at(key) != files.at(key)) {
+                throw std::invalid_argument("reference " + options.references[i].string() + " was made from other " +
+                                            (std::string_view(key) == "artifact" ? "artifact files" : "n-gram volume files") +
+                                            " than this run's (name, size, modification time): " + identity.at(key).dump() +
+                                            " against " + files.at(key).dump() + "; write the reference again");
+            }
+        }
+    }
+}
+
 // The stored windows of a reference, which may be in parts (each file holds the windows it was written with,
 // e.g. a corpus layer added later): indexed like `windows`, filled for the windows this run selects. Every
 // stored window must carry the tokens this corpus gives it, and every selected window must be in one part.
@@ -724,6 +750,7 @@ std::vector<perplexity::ReferenceWindow> read_reference(const Options& options, 
     std::vector<perplexity::ReferenceWindow> out(windows.size());
     std::vector<bool> found(windows.size(), false);
     const auto metas = reference_metadata(options);
+    require_same_files(options, metas);
     if (nano_baseline && !metas.empty() && metas.front().contains("identity") &&
         metas.front().at("identity").contains("mistral5")) {
         // Preserve the operands this arm saw even if a path is reused later.
@@ -1175,6 +1202,7 @@ int run_mask(const Options& options) {
     Options exact                = options;
     exact.design                 = false;
     infernix::Engine engine(reference_engine(exact, 128U)); // only its tokenizer is used: the smallest chunk
+    const json files = evaluated_files(options);
     const std::vector<certify::Window> windows = certify::load_windows(engine, corpus);
     json entries                               = json::array();
     for (const certify::Window& window : windows) {
@@ -1195,6 +1223,7 @@ int run_mask(const Options& options) {
                            {"positions", window.generated.size() - 1}, {"scored", scored}, {"runs", runs}});
     }
     json meta         = provenance(options, &corpus);
+    meta["files"]     = files;
     meta["windows"]   = entries;
     write_json(options.out, meta);
     return 0;
@@ -1224,6 +1253,7 @@ int run_prefill(const Options& options) {
     const std::vector<certify::Window> windows = certify::load_windows(engine, corpus);
     json baseline;
     const auto references = read_reference(options, corpus, windows, engine_vocabulary(engine), &baseline);
+    const json files      = evaluated_files(options);
     if (options.noise_seed && engine.load_summary().weights_converted_at_load) {
         Options clean = options;
         clean.noise_seed = 0;
@@ -1255,6 +1285,7 @@ int run_prefill(const Options& options) {
     rows.finish();
     json meta                = provenance(options, &corpus);
     meta["arm"]              = "prefill";
+    meta["files"]            = files;
     meta["route"]            = options.lossless ? (options.noise_seed != 0 ? "noise_twin" : (options.design ? "design" : "lossless"))
                                                 : (options.reproducible ? "reproducible" : "default");
     meta["noise_seed"]       = options.noise_seed;
@@ -1308,6 +1339,7 @@ int run_decode(const Options& options) {
     const std::vector<certify::Window> windows = certify::load_windows(engine, corpus);
     json baseline;
     const auto references = read_reference(options, corpus, windows, engine_vocabulary(engine), &baseline);
+    const json files      = evaluated_files(options);
 
     // Window-major: a window's segments run together, so in a prefix-reuse run they resume from its warm prefix.
     std::vector<Segment> segments;
@@ -1425,6 +1457,7 @@ int run_decode(const Options& options) {
     const infernix::RuntimeStats stats = engine.runtime_stats();
     json meta                    = provenance(options, &corpus);
     meta["arm"]                  = "decode";
+    meta["files"]                = files;
     meta["route"]                = options.reproducible ? "reproducible" : "default";
     meta["kv_dtype"]             = options.kv;
     meta["logits_dtype"]         = options.logits;

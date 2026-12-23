@@ -7,18 +7,24 @@ steps on one machine, decided into one certificate.
 
 `plan` writes RUN/steps.json (every command in run order, its outputs and watchdog) and RUN/plan.json (what the
 certificate decides); `run` executes the steps not yet done, in order, logging each to RUN/logs and RUN/status.jsonl,
-then writes RUN/certificate/certificate.{json,html}. A run resumes where it stopped: a step whose outputs exist is
-skipped (a capture's logits only at the length its metadata declares). References and noise twins live in STORE, keyed
-by artifact, set, route, KV format and scoring generation (SCORING); within a generation the lossless route, the
-design reference and the noise twin never change their bits, so later runs reuse them, and a scoring fix that changes
-them raises SCORING, so the next run makes them again beside the old ones. --reuse EARLIER takes an earlier run's
-check results and single-request arms only where its plan.json recorded the same input files (path, size and time,
-every part) and, for an arm, the same generation. The main set is stored in
+then writes RUN/certificate/certificate.{json,html}. A run resumes where it stopped: a step of the same command, build
+and input files whose outputs exist is skipped (a capture's logits only at the length its metadata declares).
+References and noise twins live in STORE, keyed by artifact, set, route, KV format and scoring generation (SCORING);
+within a generation the lossless route, the design reference and the noise twin should never change their bits, so
+later runs reuse them (the C0 checks re-score a window of the lossless ones with the run's own build), and a scoring
+fix that changes them raises SCORING, so the next run makes them again beside the old ones. A stored item records the
+artifact files it was made from: when they are not the ones LOCAL.json names now (converted again under the same path,
+say), plan, run and certificate refuse and name the items; nothing in the store is rewritten. --reuse EARLIER takes an
+earlier run's check results and single-request arms only where its plan.json recorded the same input files (path, size
+and time, every part) and, for an arm, the same generation; such an arm runs only the windows EARLIER did not score.
+The main set is stored in
 layers of 32 windows (the corpus grows a layer at a time): each layer of a reference or twin is its own part, so a
 larger corpus makes only its new layers, and the arms, which measure the shipped default route, run on every window.
 The reproducible route has no quality arms: its promise (bit-exact, request-invariant) is tested bitwise (block F).
---mode release adds the C0 spot check (re-score window 0 of every stored
-reference, bit for bit); a missing reference is made in either mode.
+Both modes run the C0 spot check (window 0 of the stored lossless reference re-scored bit for bit by this build) for
+the conformance artifacts; --mode release adds the KV representatives. A missing reference is made in either mode.
+A functional suite passes only if every selected test ran, but for those its artifact skips by design (MAY_SKIP),
+which its check names.
 
 LOCAL.json maps each artifact key to this machine's files:
   {"q27": {"path": "E:/.../qwen3_8_27b_nvfp4-official.ninfer"},
@@ -28,9 +34,9 @@ LOCAL.json maps each artifact key to this machine's files:
    "mistral5": {"path": ".../mistral5-nano.infernix"}}
 Keys absent from LOCAL.json (or excluded by --only) are left out of the plan, and the certificate says so.
 
-G1 (block B): the run captures the lossless route's logits (STORE/<artifact>/conformance); the CPU comparison
-  python -m tools.quality.shadow STORE/<artifact>/conformance --artifact ART --out RUN/checks/shadow-<artifact>.json
-runs beside or after the GPU blocks, before the certificate.
+G1 (block B): the run captures this build's lossless logits (RUN/conformance/<artifact>); the CPU comparison
+  python -m tools.quality.shadow RUN/conformance/<artifact> --artifact ART --out RUN/checks/shadow-<artifact>.json
+runs beside or after the GPU blocks, before the certificate, which takes its result only for the capture now in RUN.
 
 Blocks (standard section 5.2): C1 references (lossless; design reference where the artifact declares activation
 quantization), C2 noise twins (every main-set window; for a KV format the twin of its design), C3 exact-codec
@@ -44,12 +50,14 @@ import argparse
 import datetime as dt
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
+from xml.etree import ElementTree
 
 ROOT = Path(__file__).resolve().parents[2]
 CORPUS = ROOT / "eval" / "corpora" / "iqs-1" / "manifest.json"
@@ -74,6 +82,21 @@ SCORING = 3
 # (2: GSM8K answers parse whole numbers only, RX-1336; the task gate takes Newcombe's paired bound, RX-1339;
 # specdist's homogeneity is a permutation test, RX-1341).
 E2E_SCORING = 2
+# The grouped entries of the real families (infernix_add_real_group): each runs every case of its group whatever -E
+# names, so the functional suites take the single cases instead. The prefill_group cases are no such entries.
+GROUPED = "_(dense|trees|long|moe|core|hooks|fp4|dflash2)_group_"
+# The tests of each functional suite that skip on its artifact by design (no other artifact's variable, exported
+# tokenizer directory or drafter is given to them). A certificate names those that did.
+MAY_SKIP = {
+    "functional-qwen3_5-q27": "_offloaded_|_dspine_|_dflash_(ngram_)?tree_|_(tokenizer|video)_golden_",
+    "functional-qwen3_5-q35": "_offloaded_|_dynamic_ablation_|_(tokenizer|video)_golden_",
+    "functional-qwen4-rc": "_(tokenizer|chat)_golden_|_reply_echo_|_lora_real_|_wide_plan_(a4|dspine2)_|"
+                           "_dspine2_drafts_|_expert_placement_|_prefill_group_candidate_|_fork_route_rows_",
+}
+NO_DRAFTER = "_dflash2_|_shared_rounds_"  # beside them, for the Qwen4 suite without a DFlash2 drafter
+# How a functional result was judged, recorded with its inputs: raised when that changes, so --reuse makes it again
+# (2: a skipped test fails the suite unless MAY_SKIP names it).
+SUITE_JUDGEMENT = 2
 TWIN_SEED = 20261022
 # The one-request decode arms: a window's segments run in order, each resuming from the previous segment's
 # cached prompt (the prefix cache), so a window prefills about 3,840 tokens instead of 7,168.
@@ -150,6 +173,10 @@ class Step:
     # Files the step reads that another step makes: while one is missing or incomplete the step is not run, and a
     # check records itself blocked (retried by the next run), not failed (RX-1327).
     needs: list[str] = field(default_factory=list)
+    # A CTest step: the JUnit report it writes, which names the tests that did not run (CTest itself exits 0 when they
+    # skip), and the pattern of those that may skip on this artifact. Any other skipped test fails the check.
+    junit: str | None = None
+    may_skip: str | None = None
 
 
 def compared(design: Path) -> list[Path]:
@@ -348,8 +375,7 @@ class Planner:
         for c in artifacts.values():
             if c.artifact in CONFORMANCE:
                 self.capture(c)
-        if self.mode == "release":
-            self.spot_checks()
+        self.spot_checks()
         for c in self.configs:
             self.bf16_arms(c)
         for c in self.configs:
@@ -407,22 +433,30 @@ class Planner:
     def capture(self, c: Config) -> None:
         """G1: the lossless route's whole logits rows, which tools/quality/shadow compares bit for bit
         with the publisher's model code in exact arithmetic (on the CPU, after the GPU blocks)."""
-        out = self.store / c.artifact / "conformance"
+        # In the run, never the store: these logits are what this build's lossless route computes, the very thing G1
+        # certifies, so a capture an earlier build left says nothing about it.
+        out = conformance_capture(self.run, c.artifact)
         # Both members of the pair: complete() holds the logits to the length the metadata declares (RX-138).
         self.certify_step("B", f"capture-{c.artifact}", "capture", c, list(CAPTURE), out, 30,
                           outputs=[Path(str(out) + ".json"), Path(str(out) + ".f32")])
-        if earlier := self.reused(f"shadow-{c.artifact}", self.entry_files(c.artifact)[:2]):
+        # Either result counts only for the capture it records having compared.
+        if (earlier := self.reused(f"shadow-{c.artifact}", self.entry_files(c.artifact)[:2])) and \
+                compared_capture(earlier, conformance_capture(self.reuse, c.artifact)):
             self.checks.append({"name": f"B {c.artifact} reference conformance (G1, from {self.reuse.name})",
-                                "result": str(earlier), "require": G1_COVERAGE})
+                                "result": str(earlier), "require": G1_COVERAGE,
+                                "capture": str(conformance_capture(self.reuse, c.artifact))})
             return
         self.checks.append({"name": f"B {c.artifact} reference conformance (G1)",
-                            "result": str(self.run / "checks" / f"shadow-{c.artifact}.json"), "require": G1_COVERAGE})
+                            "result": str(self.run / "checks" / f"shadow-{c.artifact}.json"), "require": G1_COVERAGE,
+                            "capture": str(out)})
 
     def spot_checks(self) -> None:
-        """C0: window 0 of the lossless reference of each attention family's representative, re-scored bit for bit
-        (every lossless kernel serves every artifact of its family)."""
+        """C0: window 0 of the stored lossless reference re-scored bit for bit by this build. The references come from
+        the store, so an earlier build may have made them; the arms' decisions rest on this build's route being the
+        same. In both modes for every conformance artifact, in release mode for the KV representatives too."""
         artifacts = {c.artifact: c for c in self.configs}
-        refs = [(c, self.lossless(c.artifact)) for c in artifacts.values() if c.artifact in KV_REPRESENTATIVES]
+        checked = {*CONFORMANCE, *(KV_REPRESENTATIVES if self.mode == "release" else ())}
+        refs = [(c, self.lossless(c.artifact)) for c in artifacts.values() if c.artifact in checked]
         for c, ref in refs:
             name = f"verify-{ref.parent.name}-{ref.stem}"
             result = self.run / "checks" / f"{name}.json"
@@ -433,8 +467,9 @@ class Planner:
 
     def arm_steps(self, c: Config, kv: str, block: str, arms: list[tuple[str, str, list[str]]],
                   set_name: str = "main", decide: bool = True) -> list[list[Path]]:
-        """Each arm's parts: with --reuse, a single-request main-set arm takes its earlier windows from the earlier run
-        and runs its later layers here; every other arm runs on all its set's windows in this run."""
+        """Each arm's parts: with --reuse, a single-request main-set arm takes the windows the earlier run scored from
+        there and runs only the others here (none when it scored them all); every other arm runs on all its set's
+        windows in this run."""
         reference = self.lossless(c.artifact, set_name) if set_name != "main" else self.reference(c, kv)
         common = [*self.reference_args(reference, set_name), "--kv-dtype", kv]
         minutes = 90 if set_name == "main" else 120
@@ -445,13 +480,16 @@ class Planner:
             single = set_name == "main" and name in SINGLE_REQUEST_ARMS
             # Scored against the stored reference: the same scoring generation as well as the same files (RX-139/141).
             same = single and self.same_inputs(step, self.entry_files(c.artifact), scoring=True)
-            if single and same and earlier and Path(str(earlier) + ".json").is_file():
-                # windows 0-31 from the earlier run, the later layers in this one
-                parts = [earlier] + [layer_path(self.arm(c, kv, name, set_name), k, legacy=False)
-                                     for k in range(1, self.layers)]
-                for k, part in enumerate(parts[1:], start=1):
-                    self.certify_step(block, self.layer_name(step, k), command, c,
-                                      [*common, *args, "--windows", window_list(k)], part, minutes)
+            scored = scored_windows(earlier) if single and same and earlier else set()
+            if scored and scored <= set(range(self.layers * LAYER)):
+                # A window two parts hold makes the arm unusable (iqs.load_arm), so only what is missing runs.
+                parts = [earlier]
+                for k in range(self.layers):
+                    missing = [w for w in range(k * LAYER, (k + 1) * LAYER) if w not in scored]
+                    if missing:
+                        parts.append(layer_path(self.arm(c, kv, name, set_name), k, legacy=False))
+                        self.certify_step(block, self.layer_name(step, k), command, c,
+                                          [*common, *args, "--windows", ",".join(map(str, missing))], parts[-1], minutes)
             else:
                 parts = [self.arm(c, kv, name, set_name)]
                 self.certify_step(block, step, command, c, [*common, *args], parts[0], minutes, set_name=set_name)
@@ -521,7 +559,7 @@ class Planner:
         suites = []
         if "q27" in keys:
             suites.append(("functional-qwen3_5-q27", ctest + ["-R", "^infernix_qwen3_5_",
-                                                               "-E", "_group_|lossless|moe_real|dflash_real|"
+                                                               "-E", f"{GROUPED}|lossless|moe_real|dflash_real|"
                                                                      "dflash_block_greedy"],
                            {**none, "INFERNIX_TEST_ARTIFACT": self.local["q27"]["path"]}, 240))
         if "q35" in keys:
@@ -529,7 +567,7 @@ class Planner:
             env = {**none, "INFERNIX_TEST_ARTIFACT": self.local["q35"]["path"],
                    "INFERNIX_TEST_MOE_ARTIFACT": self.local["q35"]["path"]}
             suites.append(("functional-qwen3_5-q35", ctest + ["-R", "^infernix_qwen3_5_", "-E",
-                                                               "_group_|lossless|dflash2|tree|hybrid_prefix|"
+                                                               f"{GROUPED}|prefill_group|lossless|dflash2|tree|hybrid_prefix|"
                                                                "speculation_invariance|constraint|prefix_real|"
                                                                "dflash_prefill"], env, 180))
             suites.append(("functional-qwen3_5-q35-dflash-prefill",
@@ -545,19 +583,26 @@ class Planner:
             # Always set, blank without a drafter (the tests read blank as unset): an INFERNIX_QWEN4_DFLASH2 in
             # certify's own environment must not reach the suite unrecorded by its reuse identity (RX-719).
             env["INFERNIX_QWEN4_DFLASH2"] = draft or ""
-            suites.append(("functional-qwen4-rc", ctest + ["-L", "real", "-R", "^infernix_qwen4_",
-                                                                "-E", "lossless"], env, 240))
+            suites.append(("functional-qwen4-rc", ctest + ["-R", "^infernix_qwen4_", "-E", f"{GROUPED}|lossless"],
+                           env, 240))
         if "mistral5" in keys:
             env = {"INFERNIX_TEST_MISTRAL5_FULL": self.local["mistral5"]["path"]}
             suites.append(("functional-mistral5-generation",
                            [test_exe(self.build, "infernix_mistral5_generation_real_test")], env, 30))
         for name, argv, env, minutes in suites:
-            if earlier := self.reused(name, [v for v in env.values() if v]):
-                self.checks.append({"name": f"F {name} (from {self.reuse.name})", "result": str(earlier)})
+            label = f"F {name}"
+            may_skip = MAY_SKIP.get(name)
+            if env.get("INFERNIX_QWEN4_DFLASH2") == "":
+                may_skip = f"{may_skip}|{NO_DRAFTER}"
+                label += " without its DFlash2 cases (LOCAL.json names no drafter)"
+            if earlier := self.reused(name, [v for v in env.values() if v], {"judgement": SUITE_JUDGEMENT}):
+                self.checks.append({"name": f"{label} (from {self.reuse.name})", "result": str(earlier)})
                 continue
             result = self.run / "checks" / f"{name}.json"
-            self.add(Step("F", name, argv, [str(result)], minutes, env=env, check=str(result)))
-            self.checks.append({"name": f"F {name}", "result": str(result)})
+            junit = str(self.run / "checks" / f"{name}.junit.xml") if name in MAY_SKIP else None
+            self.add(Step("F", name, argv + (["--output-junit", junit] if junit else []), [str(result)], minutes,
+                          env=env, check=str(result), junit=junit, may_skip=may_skip if junit else None))
+            self.checks.append({"name": label, "result": str(result)})
 
     def entry_files(self, key: str) -> list[str]:
         """The files an artifact key names: the artifact, its n-gram volume and its draft model."""
@@ -626,6 +671,33 @@ class Planner:
             self.add(Step("F", f"e2e-{c.key}-{check}", [*base, check, *common, "--out", str(result), *args],
                           [str(result)], minutes))
             self.checks.append({"name": f"F {c.key} {check}", "result": str(result)})
+
+
+def conformance_capture(run: Path, artifact: str) -> Path:
+    """The prefix of a run's G1 capture of an artifact (PREFIX.json, PREFIX.f32)."""
+    return run / "conformance" / artifact
+
+
+def compared_capture(result: Path, capture: Path) -> bool:
+    """Whether a shadow result records having compared exactly the capture now at this prefix."""
+    from tools.quality.shadow.files import capture_digest
+
+    try:
+        recorded = json.loads(result.read_text(encoding="utf-8")).get("capture_sha256")
+    except (OSError, ValueError, AttributeError):
+        return False
+    return recorded is not None and recorded == capture_digest(capture)
+
+
+def scored_windows(arm: Path) -> set[int]:
+    """The windows a finished arm's metadata says it scored; none when the arm is incomplete or does not say."""
+    meta_path = Path(str(arm) + ".json")
+    if not complete(meta_path) or not complete(Path(str(arm) + ".positions.csv")):
+        return set()
+    try:
+        return {int(entry["index"]) for entry in json.loads(meta_path.read_text(encoding="utf-8"))["window_identity"]}
+    except (KeyError, TypeError, ValueError):
+        return set()
 
 
 def input_identity(files: list[str]) -> list[dict]:
@@ -731,6 +803,17 @@ def plan_command(args) -> int:
                       args.reference_windows)
     planner.plan()
     run = planner.run
+    try:
+        check_plan(planner.steps, run)
+        try:
+            earlier = [Step(**s) for s in json.loads((run / "steps.json").read_text(encoding="utf-8"))]
+        except (OSError, ValueError, TypeError):
+            earlier = []
+        if captures_in_store(earlier, run):
+            check_plan(earlier, run)  # planning over it would have its finished arms measured again in place
+    except PlanError as exc:
+        print(exc, file=sys.stderr)
+        return 2
     (run / "logs").mkdir(parents=True, exist_ok=True)
     (run / "checks").mkdir(parents=True, exist_ok=True)
     (run / "arms").mkdir(parents=True, exist_ok=True)
@@ -789,6 +872,33 @@ def run_step(step: Step, run: Path) -> tuple[int, float]:
     return code, time.time() - started
 
 
+def tests_not_run(junit: Path) -> list[str]:
+    """The selected tests a CTest JUnit report says did not run: skipped (their skip return code), disabled or not
+    started."""
+    cases = ElementTree.parse(junit).getroot().iter("testcase")
+    return [c.get("name", "?") for c in cases
+            if c.get("status") in ("notrun", "disabled") or c.find("skipped") is not None]
+
+
+def judge_skips(step: Step, result: dict) -> None:
+    """Holds a CTest suite's result to the tests that ran: CTest exits 0 when a test skips, but a skipped test checked
+    nothing. One the step does not expect to skip fails the check; the expected ones are named in its detail."""
+    try:
+        skipped = tests_not_run(Path(step.junit))
+    except (OSError, ElementTree.ParseError) as exc:
+        result["passed"] = False
+        result["detail"] += f"; no readable CTest report, so skipped tests are not known ({exc})"
+        return
+    unexpected = [name for name in skipped if not (step.may_skip and re.search(step.may_skip, name))]
+    expected = [name for name in skipped if name not in unexpected]
+    result["skipped"], result["unexpected_skips"] = skipped, unexpected
+    if unexpected:
+        result["passed"] = False
+        result["detail"] += f"; {len(unexpected)} test(s) did not run: {', '.join(unexpected)}"
+    if expected:
+        result["detail"] += f"; not covered, as this artifact and its entry allow: {', '.join(expected)}"
+
+
 def rerun(step: Step, retry_failed: bool) -> bool:
     """A pass/fail step whose recorded result is a failure to run (the watchdog killed it) is run again by the next
     `run`; one that ran and failed (the check's own verdict) only with --retry-failed. The earlier attempt stays in
@@ -803,34 +913,125 @@ def rerun(step: Step, retry_failed: bool) -> bool:
 
 
 def step_fingerprint(step: Step, build: Path | None) -> str:
-    """What a step's result was made by: its command line, its environment and every file of the build it names (path,
-    size, time). A run folder planned again on another build keeps its old results under the same names (RX-1334)."""
+    """What a step's result was made by and from: its command line, its environment and every file they name. A run
+    folder planned again on another build, or resumed after its artifact was converted again, keeps its old results
+    under the same names (RX-1334, IC-D57). The build's files, the artifact (every part) and its volume, the references
+    and other large files count by path, size and time; a small file (the corpus manifest, a golden) by its content,
+    which a checkout does not change with its time."""
     import hashlib
 
+    from tools.quality.engine_compare import _artifact_files
+
     files = []
-    if build is not None:
-        for token in step.argv:
+    tokens = [*step.argv, *step.env.values()]
+    if build is not None and str(build) in step.argv:
+        # CTest names the build's folder, not what it runs there: the products and the real tests' programs.
+        tokens += [exe(build, "infernix-serve"), exe(build, "infernix-certify")]
+        tokens += sorted(str(p) for folder in (build / "tests", build / "tests" / "Release")
+                         for p in folder.glob("infernix_*real*") if p.suffix in ("", ".exe"))
+    for token in tokens:
+        if token.startswith("--") and "=" in token:
+            token = token.split("=", 1)[1]  # --server-arg=PATH: the n-gram volume an end-to-end check's server reads
+        try:
             path = Path(token)
-            try:
-                if path.is_file() and path.resolve().is_relative_to(build):
-                    stat = path.stat()
-                    files.append([str(path.resolve()), stat.st_size, stat.st_mtime_ns])
-            except (OSError, ValueError):
+            if not path.is_file():
                 continue
+            in_build = build is not None and path.resolve().is_relative_to(build)
+            for part in _artifact_files(token) if path.suffix in (".infernix", ".ninfer") else [path]:
+                stat = part.stat()
+                files.append([str(part.resolve()), stat.st_size, stat.st_mtime_ns] if in_build or stat.st_size > 1 << 20
+                             else [str(part.resolve()), content_digest(part)])
+        except (OSError, ValueError):
+            continue
     text = json.dumps({"argv": step.argv, "env": step.env, "files": files}, sort_keys=True)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 def in_run(step: Step, run: Path) -> bool:
-    """The step's results are this run's own (the store's design references and noise twins are build-independent and
-    shared by later runs on purpose)."""
+    """The step's results are this run's own (the store's references and noise twins are shared by later runs on
+    purpose: the C0 checks hold this build to them)."""
     return all(Path(o).resolve().is_relative_to(run) for o in step.outputs)
+
+
+def recorded_time(mtime_ns: int) -> set[int]:
+    """A file's modification time as infernix-certify records it (std::filesystem's file clock, `modified`)."""
+    if os.name == "nt":
+        return {mtime_ns // 100 + 116_444_736_000_000_000}  # 100 ns ticks since 1601
+    return {mtime_ns - 6_437_664_000 * 10**9, mtime_ns}  # libstdc++ counts from 2174, libc++ from 1970
+
+
+def made_from_others(files: dict, artifact: str, ngram_volume: str | None) -> str | None:
+    """What of the files a stored item records ({"artifact": [...], "ngram_volume": ...}, by name, size and time)
+    differs from the files now given, or None."""
+    from tools.quality.engine_compare import _artifact_files
+
+    def differs(recorded: dict, path: Path) -> bool:
+        try:
+            stat = path.stat()
+        except OSError:
+            return True
+        return (recorded.get("name"), recorded.get("bytes")) != (path.name, stat.st_size) or \
+            recorded.get("modified") not in recorded_time(stat.st_mtime_ns)
+
+    now = _artifact_files(artifact)
+    recorded = files.get("artifact") or []
+    if len(recorded) != len(now) or any(differs(r, p) for r, p in zip(recorded, now)):
+        return f"other artifact files than {artifact} now names"
+    # The volume the Engine reads: the one named, else the artifact's own sidecar.
+    volume = Path(ngram_volume) if ngram_volume else Path(artifact + ".ngram")
+    volume = volume if ngram_volume or volume.is_file() else None
+    if "ngram_volume" not in files:
+        return None  # written before the volume was recorded
+    stored = files["ngram_volume"]
+    if (stored is None) != (volume is None) or (volume is not None and differs(stored, volume)):
+        return f"another n-gram volume than {volume or 'none'}"
+    return None
+
+
+def stored_problem(step: Step, run: Path) -> str | None:
+    """Why a finished item of the store is not this plan's (made from an artifact since converted again, or from
+    another file under its key), or None. The store is keyed by configuration name, so the item's own record of its
+    files decides. A noise twin or mask of a build that recorded none is judged by the references it names: made
+    again since, they are not the ones it was measured against."""
+    if in_run(step, run) or len(step.argv) < 3 or step.argv[1] not in ("mask", "reference", "prefill") or \
+            not Path(step.argv[2]).is_file() or not all(complete(Path(o)) for o in step.outputs):
+        return None
+    volume = step.argv[step.argv.index("--ngram-volume") + 1] if "--ngram-volume" in step.argv else None
+    for output in (Path(o) for o in step.outputs if o.endswith(".json")):
+        meta = json.loads(output.read_text(encoding="utf-8"))
+        if files := meta.get("files") or meta.get("identity"):
+            if problem := made_from_others(files, step.argv[2], volume):
+                return f"{output} was made from {problem}"
+            continue
+        for reference in meta.get("reference") or []:
+            made = Path(str(reference) + ".json")
+            if made.is_file() and made.stat().st_mtime_ns > output.stat().st_mtime_ns:
+                return f"{output} was measured against an earlier {reference} than the one now stored"
+    return None
+
+
+def captures_in_store(steps: list[Step], run: Path) -> list[str]:
+    return [s.name for s in steps if s.name.startswith("capture-") and not in_run(s, run)]
+
+
+def check_plan(steps: list[Step], run: Path) -> None:
+    """Refuses a plan whose results would stand for another build or artifact. Nothing stored is changed: what an
+    earlier run left is the user's to keep or move."""
+    if old := captures_in_store(steps, run):
+        raise PlanError(f"{run}: planned when the conformance capture was kept in the store ({', '.join(old)}), where "
+                        "it does not say which build it shows, so its certificate proves nothing about a build; plan "
+                        "into a new --out folder (this one was not changed)")
+    if problems := [p for s in steps if (p := stored_problem(s, run))]:
+        raise PlanError("the store holds results of other files than this plan's:\n  " + "\n  ".join(problems) +
+                        "\nMove those folders of the store away (every folder of the configurations concerned) or plan "
+                        "with another --store; nothing was changed")
 
 
 def run_command(args) -> int:
     run = Path(args.run).resolve()
     try:
         steps, plan = load_plan(run)
+        check_plan(steps, run)
     except PlanError as exc:
         print(exc, file=sys.stderr)
         return 2
@@ -873,14 +1074,16 @@ def run_command(args) -> int:
             print(f"[{step.block}] {step.name} blocked: {', '.join(missing)} missing", flush=True)
             continue
         print(f"[{step.block}] {step.name} ...", flush=True)
+        if step.junit:
+            Path(step.junit).unlink(missing_ok=True)  # an earlier attempt's report must not speak for this one
         code, seconds = run_step(step, run)
         if step.check:
             tail = (run / "logs" / f"{step.name}.log").read_text(encoding="utf-8", errors="replace")[-1500:]
-            Path(step.check).write_text(json.dumps({"passed": code == 0, "exit": code,
-                                                    "retryable": code == TIMED_OUT,
-                                                    "detail": f"exit {code}; " + tail.strip().splitlines()[-1]
-                                                    if tail.strip() else f"exit {code}"}, indent=1) + "\n",
-                                        encoding="utf-8")
+            result = {"passed": code == 0, "exit": code, "retryable": code == TIMED_OUT,
+                      "detail": f"exit {code}; " + tail.strip().splitlines()[-1] if tail.strip() else f"exit {code}"}
+            if step.junit:
+                judge_skips(step, result)
+            Path(step.check).write_text(json.dumps(result, indent=1) + "\n", encoding="utf-8")
         if in_run(step, run):
             # Results made now are this command line's and this build's; an incomplete one is not stamped.
             if all(complete(Path(o)) for o in step.outputs):
@@ -900,6 +1103,11 @@ def run_command(args) -> int:
 def certificate_command(args) -> int:
     from tools.quality import iqs
     run = Path(args.run).resolve()
+    try:
+        check_plan(load_plan(run)[0], run)
+    except PlanError as exc:
+        print(exc, file=sys.stderr)
+        return 2
     return iqs.run_certificate(run / "plan.json", run / "certificate", iqs.POLICY)
 
 
