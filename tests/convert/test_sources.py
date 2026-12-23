@@ -289,6 +289,26 @@ def test_a_shard_replaced_before_its_first_header_read_is_refused_under_an_index
             store.describe("b")
 
 
+def test_an_unread_shard_replaced_by_one_of_the_same_size_and_time_is_refused(tmp_path):
+    """RX-1430: a refresh that keeps the publisher's timestamps passed the size and time check, and the artifact held
+    both generations. Untouched shards read as before."""
+    for name, value in (("a", 7), ("b", 9)):
+        save_file({name: torch.tensor([value], dtype=torch.int32)}, str(tmp_path / f"{name}.safetensors"))
+    (tmp_path / "model.safetensors.index.json").write_text(
+        '{"weight_map": {"a": "a.safetensors", "b": "b.safetensors"}}', encoding="utf-8")
+    with SafetensorsSource(tmp_path) as store:
+        assert store.read_flat("a").tolist() == [7] and store.read_flat("b").tolist() == [9]
+    before = (tmp_path / "b.safetensors").stat()
+    with SafetensorsSource(tmp_path) as store:
+        assert store.read_flat("a").tolist() == [7]
+        _replace_shard(tmp_path, "b.safetensors", {"b": torch.tensor([5], dtype=torch.int32)})
+        os.utime(tmp_path / "b.safetensors", ns=(before.st_atime_ns, before.st_mtime_ns))
+        after = (tmp_path / "b.safetensors").stat()
+        assert (after.st_size, after.st_mtime_ns) == (before.st_size, before.st_mtime_ns)
+        with pytest.raises(ValueError, match="shard changed"):
+            store.read_flat("b")
+
+
 def test_overlapping_tensor_spans_in_a_header_are_refused(tmp_path):
     """RX-756: two tensors never share data bytes; touching spans and empty tensors are fine."""
     def write(name, spans):
