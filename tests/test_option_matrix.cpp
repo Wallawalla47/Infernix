@@ -91,6 +91,8 @@ const std::vector<std::vector<std::string>> kRows = {
     {"--spec", "mtp", "--draft-tokens", "4", "--spec-min-p", "0.1"},
     {"--spec", "dflash2", "--draft-tokens", "8", "--spec-min-p", "0.1"},
     {"--ngram-draft-tokens", "8", "--ngram-tree-nodes", "8"},
+    {"--spec", "dflash2", "--draft-tokens", "auto", "--draft-model", "drafter.infernix", "--draft-tree-nodes", "0"}, // chains: refused where trees are the only choice
+    {"--no-prefix-reuse"},
     {"--spec", "mtp", "--draft-tokens", "3", "--draft-tree-nodes", "auto"},
     {"--no-thinking"},
     {"--ngram-draft-tokens", "8", "--ngram-archive-mib", "64", "--ngram-session-mib", "8"},
@@ -156,6 +158,10 @@ std::string outcome(const Kind& kind, std::vector<std::string> arguments) {
         } else if (kind.architecture == models::Architecture::Inkling2Loop) {
             const EngineOptions resolved = runtime::normalize_inkling2_options(std::move(engine), true, {});
             (void)runtime::normalize_inkling2_options(resolved, true);
+            // The metrics and the request log read it, with the prefix cache off too.
+            if (!resolved.context_cache.hybrid.device_snapshot_slots) {
+                throw std::logic_error("Inkling 2's snapshot slots are not resolved");
+            }
         } else if (kind.architecture == models::Architecture::MuseGlimmer) {
             // Without --kv-dtype INT8, and BF16 where the route needs it; a format that was named stays.
             const KvCacheStorage kv = !options.kv_cache_auto ? options.kv_cache

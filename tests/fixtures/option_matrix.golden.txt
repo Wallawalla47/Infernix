@@ -334,6 +334,22 @@ qwen4-moe	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
 inkling2	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
 mistral5	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
 muse-glimmer	--ngram-draft-tokens 8 --ngram-tree-nodes 8	refused: Muse Glimmer 1.5: --ngram-tree-nodes sizes a tree of copies alone; this model's trees already hold them
+qwen35-dense	--spec dflash2 --draft-tokens auto --draft-model drafter.infernix --draft-tree-nodes 0	ok
+qwen35-moe	--spec dflash2 --draft-tokens auto --draft-model drafter.infernix --draft-tree-nodes 0	ok
+qwen35-moe-offloaded	--spec dflash2 --draft-tokens auto --draft-model drafter.infernix --draft-tree-nodes 0	ok
+flash-next	--spec dflash2 --draft-tokens auto --draft-model drafter.infernix --draft-tree-nodes 0	ok
+qwen4-moe	--spec dflash2 --draft-tokens auto --draft-model drafter.infernix --draft-tree-nodes 0	ok
+inkling2	--spec dflash2 --draft-tokens auto --draft-model drafter.infernix --draft-tree-nodes 0	ok
+mistral5	--spec dflash2 --draft-tokens auto --draft-model drafter.infernix --draft-tree-nodes 0	refused: Mistral 5 drafts with its bundled MTP (--spec mtp)
+muse-glimmer	--spec dflash2 --draft-tokens auto --draft-model drafter.infernix --draft-tree-nodes 0	refused: Muse Glimmer 1.5: --draft-tree-nodes 0 has no meaning here: --draft-tokens N verifies chains of N drafts instead of trees
+qwen35-dense	--no-prefix-reuse	ok
+qwen35-moe	--no-prefix-reuse	ok
+qwen35-moe-offloaded	--no-prefix-reuse	ok
+flash-next	--no-prefix-reuse	ok
+qwen4-moe	--no-prefix-reuse	ok
+inkling2	--no-prefix-reuse	ok
+mistral5	--no-prefix-reuse	ok
+muse-glimmer	--no-prefix-reuse	ok
 qwen35-dense	--spec mtp --draft-tokens 3 --draft-tree-nodes auto	ok
 qwen35-moe	--spec mtp --draft-tokens 3 --draft-tree-nodes auto	ok
 qwen35-moe-offloaded	--spec mtp --draft-tokens 3 --draft-tree-nodes auto	ok

@@ -181,6 +181,7 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled) {
            "--draft-tokens needs the DFlash2 drafter");
     // A round that chooses verifies a tree a request, of the drafter's candidates and of copies together.
     const auto& table = spec.draft_tree_nodes;
+    refuse(spec.draft_trees_off, "--draft-tree-nodes 0 has no meaning here: --draft-tokens N verifies chains of N drafts instead of trees");
     refuse(std::ranges::any_of(table, [&](auto n) { return n != table[0]; }) || (spec.draft_tree_auto && table[0] != 0),
            "--draft-tree-nodes takes one number, the most columns a request takes of a round, or auto");
     refuse(table[0] != 0 && (table[0] < 2 * kRowColumns || table[0] > kMaxLaneColumns || table[0] % kRowColumns != 0),

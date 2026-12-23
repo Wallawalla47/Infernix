@@ -517,7 +517,10 @@ EngineOptions normalize_inkling2_options(EngineOptions options, bool bundled_dra
         hybrid.tap_ladder_tokens = hybrid.tap_ladder_tokens.value_or(std::max<std::uint32_t>(4096U, 2U * options.prefill_chunk));
         hybrid.tap_min_gap_tokens = hybrid.tap_min_gap_tokens.value_or(std::max<std::uint32_t>(1024U, options.prefill_chunk));
     } else {
-        cache.host_capacity_bytes = 0U;
+        cache.host_capacity_bytes            = 0U;
+        cache.hybrid.device_snapshot_slots   = 0U; // resolved without the cache too: the metrics and the request log read it
+        cache.hybrid.tool_call_hold          = std::chrono::milliseconds{0};
+        cache.hybrid.next_turn_prefill_quiet = std::chrono::milliseconds{0};
     }
     SpeculativeOptions& spec = options.speculative;
     if (spec.backend_auto) {
