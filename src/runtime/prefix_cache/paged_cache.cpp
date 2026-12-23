@@ -65,6 +65,7 @@ PrefixCache::PrefixCache(const PrefixCacheConfig& config, DeviceKVPagePool& pool
                                     " GiB");
     }
     if (ssd_slabs > pc::kNoId / 4U) { throw std::invalid_argument("paged prefix cache: the SSD tier is too large"); }
+    stage_                      = lanes_.windows.empty() ? config.capture_stage : nullptr;
     pc::PrefixIndexConfig index = config.index;
     index.max_nodes             = config.kv_pages + host_.slabs + static_cast<std::uint32_t>(ssd_slabs) + 1U;
     index.max_snapshots         = (host_.slabs + static_cast<std::uint32_t>(ssd_slabs)) / host_.image_slabs + 1U;
@@ -108,6 +109,7 @@ PrefixCache::~PrefixCache() {
         }
     }
     for (PendingCapture& c : captures_) {
+        if (c.read != nullptr) { (void)cudaEventDestroy(c.read); }
         if (c.done != nullptr) { (void)cudaEventDestroy(c.done); }
     }
     for (PendingWrite& w : writes_) {
@@ -163,10 +165,15 @@ void PrefixCache::recycle(cudaEvent_t event) noexcept {
 }
 
 std::size_t PrefixCache::copy_image(std::uint32_t lane, std::span<const std::uint32_t> slabs, std::uint32_t frontier, bool to_host,
-                                    cudaStream_t stream) const {
+                                    cudaStream_t stream, ImagePath path) const {
     // The image is its parts back to back over the slabs: a range's bytes go to (or come from) the slabs that hold
     // it, a run of consecutive slabs at consecutive addresses (one chunk) in one copy.
     const auto copy = [&](std::byte* device, std::size_t image_at, std::size_t bytes_of) {
+        if (path == ImagePath::LaneToStage) {
+            CUDA_CHECK(cudaMemcpyAsync(stage_ + image_at, device, bytes_of, cudaMemcpyDeviceToDevice, stream));
+            return;
+        }
+        if (path == ImagePath::StageToHost) { device = stage_ + image_at; }
         std::size_t done = 0;
         while (done < bytes_of) {
             const std::size_t at     = image_at + done;
@@ -294,13 +301,19 @@ bool PrefixCache::capture(std::uint32_t lane, Capture&& capture, std::span<const
     PendingCapture pending{std::move(capture), {}, nullptr};
     cudaEvent_t start   = nullptr;
     std::size_t written = 0;
+    // The staging area serves one capture at a time: a landed one has left captures_ or does so at the next poll.
+    const bool staged = stage_ != nullptr && std::none_of(captures_.begin(), captures_.end(),
+                                                          [](const PendingCapture& c) { return c.read != nullptr; });
     try {
+        const std::span<const std::uint32_t> slabs(image.get().slabs);
+        if (staged) {
+            (void)copy_image(lane, slabs.first(host_.image_slabs), pending.capture.frontier, /*to_host=*/true, producer,
+                             ImagePath::LaneToStage);
+        }
         start = take_event();
         CUDA_CHECK(cudaEventRecord(start, producer));
         CUDA_CHECK(cudaStreamWaitEvent(transfer_, start, 0));
         recycle(std::exchange(start, nullptr));
-        const std::span<const std::uint32_t> slabs(image.get().slabs);
-        written = copy_image(lane, slabs.first(host_.image_slabs), pending.capture.frontier, /*to_host=*/true, transfer_);
         if (tail) {
             const std::uint32_t t                = slabs.back();
             std::byte* const records[1]          = {slab(t)};
@@ -308,12 +321,20 @@ bool PrefixCache::capture(std::uint32_t lane, Capture&& capture, std::span<const
             const DeviceKVPageHandle pages[1]    = {*pending.capture.tail_page};
             (void)pool_->copy_to_host_records(pages, records, groups, host_.page, transfer_);
         }
+        if (staged) {
+            pending.read = take_event();
+            CUDA_CHECK(cudaEventRecord(pending.read, tail ? transfer_ : producer)); // without a tail the lane has been read here
+        }
+        written = copy_image(lane, slabs.first(host_.image_slabs), pending.capture.frontier, /*to_host=*/true, transfer_,
+                             staged ? ImagePath::StageToHost : ImagePath::Direct);
         pending.done = take_event();
         CUDA_CHECK(cudaEventRecord(pending.done, transfer_));
         captures_.push_back(std::move(pending));
     } catch (...) {
+        (void)cudaStreamSynchronize(producer);
         (void)cudaStreamSynchronize(transfer_);
         if (start != nullptr) { recycle(start); }
+        if (pending.read != nullptr) { recycle(pending.read); }
         if (pending.done != nullptr) { recycle(pending.done); }
         throw;
     }
@@ -327,7 +348,7 @@ bool PrefixCache::capture(std::uint32_t lane, Capture&& capture, std::span<const
 
 std::span<const cudaEvent_t> PrefixCache::capture_events(std::uint64_t id) const noexcept {
     for (const PendingCapture& c : captures_) {
-        if (c.capture.id == id) { return {&c.done, 1}; }
+        if (c.capture.id == id) { return {&c.reusable(), 1}; }
     }
     return {};
 }
@@ -338,7 +359,7 @@ void PrefixCache::order_page_reuse(std::span<const DeviceKVPageLease> pages) con
         const bool reads = std::any_of(pages.begin(), pages.end(), [&](const DeviceKVPageLease& page) {
             return page.valid() && page.handle() == *c.capture.tail_page;
         });
-        if (reads) { CUDA_CHECK(cudaStreamWaitEvent(compute_, c.done, 0)); }
+        if (reads) { CUDA_CHECK(cudaStreamWaitEvent(compute_, c.reusable(), 0)); }
     }
 }
 
@@ -414,6 +435,7 @@ void PrefixCache::poll() {
         }
         if (c.capture.anchor.valid()) { index_->unretain_node(c.capture.anchor); }
         if (!c.forgotten) { published_[c.capture.id] = result; }
+        recycle(c.read);
         recycle(c.done);
         captures_.pop_front();
     }
@@ -711,7 +733,10 @@ void PrefixCache::clear() noexcept {
     } catch (...) {}
     for (RestoreBatch& batch : landing_) { recycle(std::exchange(batch.done, nullptr)); }
     landing_.clear();
-    for (PendingCapture& c : captures_) { recycle(std::exchange(c.done, nullptr)); }
+    for (PendingCapture& c : captures_) {
+        recycle(std::exchange(c.read, nullptr));
+        recycle(std::exchange(c.done, nullptr));
+    }
     for (PendingWrite& w : writes_) { recycle(std::exchange(w.done, nullptr)); }
     captures_.clear();
     writes_.clear();

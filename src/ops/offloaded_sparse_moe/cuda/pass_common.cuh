@@ -220,6 +220,106 @@ __device__ __forceinline__ const std::uint8_t* pass_record(PassPhase phase, cons
     return resident != nullptr ? resident : job_records[job];
 }
 
+// Job lines (MoeDispatch::job_lines): what a narrow pass of at most kJobLineColumns columns reads of a job, in one load. The
+// tables take three that depend on each other, and beside a stream of weights such a trip costs 2 to 3 us (Mistral 5 Nano's
+// decode, timelines of 2026-12-22: 5 trips at the start of every tile of an up pass). latent_front writes them.
+//   line 0:                the call's jobs, and how many of them have a frame
+//   lines 1 .. M:          the jobs in order (M: the call's max_jobs)
+//   lines M + 1 .. 2 M:    the jobs with a frame from the first line on, the others from the last one back, so that a pass over
+//                          either kind numbers its own jobs alone
+// A line: the expert's frame or -1; its first entry | its entries << 16; the column of entry k in bits 4 k; the expert | the job << 16.
+constexpr int kJobLineColumns = 8;
+
+__device__ __forceinline__ uint4 job_line(int frame, int first, int count, std::uint32_t columns, int expert, int job) {
+    return make_uint4(static_cast<unsigned>(frame), static_cast<unsigned>(first) | static_cast<unsigned>(count) << 16, columns,
+                      static_cast<unsigned>(expert) | static_cast<unsigned>(job) << 16);
+}
+
+// The 16-bit NVFP4 passes' job lines (moe_front.cuh), kScaledLineVectors a job, 64 bytes on a 64-byte boundary:
+//   the record's address (null: no such job), first entry | entries << 16, the expert; the entries, 16 bits each; alpha_gate, alpha_up,
+//   alpha_down; unused
+constexpr int kScaledLineVectors = 4;
+
+__device__ __forceinline__ void store_scaled_line(uint4* lines, int job, const std::uint8_t* record, int expert, int first, int count,
+                                                  std::uint64_t low, std::uint64_t high, const moe::ExpertScales& scales) {
+    static_assert(kJobLineColumns == 8, "two 64-bit words hold the entries");
+    const auto at = reinterpret_cast<std::uint64_t>(record);
+    uint4* to     = lines + kScaledLineVectors * job;
+    to[0] = make_uint4(static_cast<unsigned>(at), static_cast<unsigned>(at >> 32), static_cast<unsigned>(first) | static_cast<unsigned>(count) << 16,
+                       static_cast<unsigned>(expert));
+    to[1] = make_uint4(static_cast<unsigned>(low), static_cast<unsigned>(low >> 32), static_cast<unsigned>(high), static_cast<unsigned>(high >> 32));
+    to[2] = make_uint4(__float_as_uint(scales.alpha_gate), __float_as_uint(scales.alpha_up), __float_as_uint(scales.alpha_down), 0U);
+}
+
+// A job's expert and its entries [first, first + count): an expert's whole run, or its part of a split dispatch
+// (MoeDispatch::split_columns). `whole` is false for a part, whose route is the narrow one whatever its expert's count.
+struct JobEntries {
+    int expert, first, count;
+    bool whole;
+};
+__device__ __forceinline__ JobEntries job_entries(const MoeDispatch& dispatch, int job) {
+    const int word   = dispatch.jobs[job];
+    const int expert = word & 0xFFFF;
+    JobEntries out{expert, dispatch.offsets[expert], 0, dispatch.split_columns == 0};
+    out.count = dispatch.offsets[expert + 1] - out.first;
+    if (!out.whole) {
+        const int skip = (word >> 16) * dispatch.split_columns;
+        out.first += skip;
+        out.count = min(out.count - skip, static_cast<int>(dispatch.split_columns));
+    }
+    return out;
+}
+
+// What a block of a 16-bit NVFP4 narrow pass reads of its job, from the job lines (one trip) or the dispatch's tables (four that depend
+// on each other). No record: nothing to compute (no such job, a CPU or wide job, or one of another pass).
+struct PassJob {
+    const std::uint8_t* record = nullptr;
+    int first = 0, count = 0;
+    float alpha_gate = 0.0F, alpha_up = 0.0F, alpha_down = 0.0F;
+    const std::int32_t* table = nullptr;       // the entries, or null:
+    std::uint64_t low = 0, high = 0;           // entries 0 to 3 and 4 to 7, 16 bits each
+    __device__ __forceinline__ int entry(int c) const {
+        return table != nullptr ? table[first + c] : static_cast<int>(((c < 4 ? low : high) >> (16 * (c & 3))) & 0xFFFFU);
+    }
+};
+
+// Args: RowsArgs or Nmma16Args. `line` is shared memory of the block. All blocks of a grid read their lines at once, dozens of them the same
+// one, and an L2 slice answers a request a cycle: so one warp asks for a block's line, whole (another grid wrote it: not from L1).
+template <class Args>
+__device__ __forceinline__ PassJob pass_job(const Args& a, int job, uint4 (&line)[kScaledLineVectors]) {
+    PassJob out;
+    const MoeDispatch& dispatch = a.dispatch;
+    if (dispatch.job_lines != nullptr) {
+        const int t = static_cast<int>(threadIdx.x);
+        if (t < kScaledLineVectors) { line[t] = __ldcg(reinterpret_cast<const uint4*>(dispatch.job_lines) + kScaledLineVectors * job + t); }
+        __syncthreads();
+        const uint4 v0 = line[0], v1 = line[1], v2 = line[2];
+        out.record     = reinterpret_cast<const std::uint8_t*>(static_cast<std::uint64_t>(v0.x) | static_cast<std::uint64_t>(v0.y) << 32);
+        out.first      = static_cast<int>(v0.z & 0xFFFFU);
+        out.count      = static_cast<int>(v0.z >> 16);
+        out.low        = static_cast<std::uint64_t>(v1.x) | static_cast<std::uint64_t>(v1.y) << 32;
+        out.high       = static_cast<std::uint64_t>(v1.z) | static_cast<std::uint64_t>(v1.w) << 32;
+        out.alpha_gate = __uint_as_float(v2.x);
+        out.alpha_up   = __uint_as_float(v2.y);
+        out.alpha_down = __uint_as_float(v2.z);
+        return out;
+    }
+    if (job >= *dispatch.job_count || (a.cpu_flags != nullptr && a.cpu_flags[job] != 0)) { return out; }
+    const JobEntries entries       = job_entries(dispatch, job);
+    const std::uint8_t* record     = pass_record(a.phase, a.source, entries.expert, a.job_records, job);
+    if (record == nullptr) { return out; }
+    const moe::ExpertScales scales = a.source.scales[entries.expert];
+    if (entries.whole && moe::wide_route(moe::route_count(dispatch, entries.expert), scales)) { return out; }
+    out.record     = record;
+    out.first      = entries.first;
+    out.count      = entries.count;
+    out.table      = dispatch.entries;
+    out.alpha_gate = scales.alpha_gate;
+    out.alpha_up   = scales.alpha_up;
+    out.alpha_down = scales.alpha_down;
+    return out;
+}
+
 // ------------------------------------------------------------ call bookkeeping, fetch channel
 
 // Device bookkeeping of a call's CPU jobs, in the caller's workspace.
@@ -306,6 +406,24 @@ __device__ inline bool wait_job_count(const MoeExpertSource& source, const std::
     }
 }
 
+// A front kernel's word (MoeDispatch::lines_ready: latent_front's) once its planner and its `columns` encoders are
+// through; 0, with kErrorDownStalled in the call's error word, when the bound passes first.
+__device__ __forceinline__ std::uint32_t wait_front(const MoeDispatch& dispatch, const MoeExpertSource& source, int columns) {
+    const auto parts = static_cast<std::uint32_t>(columns) + 1U;
+    std::uint32_t v  = load_acquire_gpu(dispatch.lines_ready);
+    if ((v & 0xFFU) == parts) { return v; }
+    const std::uint64_t entered = global_ns();
+    for (;;) {
+        __nanosleep(64);
+        v = load_acquire_gpu(dispatch.lines_ready);
+        if ((v & 0xFFU) == parts) { return v; }
+        if (global_ns() - entered > source.down_ready_timeout_ns) {
+            report_error(source, moe::kErrorDownStalled);
+            return 0U;
+        }
+    }
+}
+
 // The fetch index of `job` in the call's request, or -1 when the job is not fetch-served.
 __device__ __forceinline__ int fetch_index(const FetchCall* call, int job) {
     if (call == nullptr || call->pending == 0 || job < call->first || job >= call->first + call->count) { return -1; }
@@ -386,6 +504,17 @@ inline bool a16_nmma_call(const MoeExpertSource& source, int columns, const moe:
            source.wide_a16 != moe::WideA16::kA8 && moe::nmma_shape(source.shape) &&
            moe::wide::a16_nmma_columns(columns) && layout.x_limbs != nullptr && layout.job_ctas != nullptr &&
            layout.x_acts == nullptr;
+}
+
+// The narrow 16-bit passes' weights leave L2 before anything else (l2_weight_policy): nothing reads an expert twice in a round, and the
+// dense weights brought ahead of their projections (ops::l2_prefetch) stay.
+constexpr bool kExpertsLeaveL2 = true;
+
+// Whether a call's jobs run on BF16 tensor cores (NarrowA16::kBf16, narrow_b16_mma.cuh), one arithmetic at every width the route takes.
+inline bool b16_narrow_call(const MoeExpertSource& source, const moe::wide::ExpertsWorkspace& layout) {
+    return source.narrow_a16 == moe::NarrowA16::kBf16 && source.activation == moe::ExpertActivation::kA16 && !ggml_bank(source) &&
+           source.wide_a16 == moe::WideA16::kExact && source.shape == moe::kQwen4_35BShape && layout.job_ctas != nullptr &&
+           layout.h_rows != nullptr && layout.x_acts == nullptr;
 }
 
 // Calls of at most this many columns take these kernels. Op bench, the call as the engine replays it (a CUDA graph,

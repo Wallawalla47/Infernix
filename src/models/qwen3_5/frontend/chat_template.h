@@ -9,9 +9,13 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
+#include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -161,7 +165,17 @@ public:
 
 private:
     CompiledChatTemplate(text::JinjaTemplate compiled, nlohmann::ordered_json special_tokens)
-        : compiled_(std::move(compiled)), special_tokens_(std::move(special_tokens)) {}
+        : compiled_(std::move(compiled)), special_tokens_(std::move(special_tokens)), turns_(std::make_shared<OpenTurns>()) {}
+
+    // Whether a next user turn leaves the messages from `query` on as they are written now, or rewrites them (a template that
+    // drops an answered turn's reasoning). It depends on the template, the request's options and the shape of those messages,
+    // not on their text, so it is read from a conversation of one short message a shape and remembered. None where the
+    // template does not render that conversation.
+    struct OpenTurns {
+        std::mutex mutex;
+        std::unordered_map<std::string, std::optional<bool>> retained;
+    };
+    [[nodiscard]] std::optional<bool> open_turn_retained(const nlohmann::ordered_json& context, std::span<const ChatMessage> tail) const;
 
     text::JinjaTemplate compiled_;
     nlohmann::ordered_json special_tokens_;
@@ -176,6 +190,7 @@ private:
     ReasoningFormat reasoning_format_;
     // Measured by rendering one two-call turn at resolve; see calls_joined().
     bool calls_joined_ = false;
+    std::shared_ptr<OpenTurns> turns_;
 };
 
 // Rewrites the instruction roles the active template cannot render where they arrived: a leading

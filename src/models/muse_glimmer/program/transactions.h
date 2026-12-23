@@ -78,6 +78,7 @@ struct Lane {
     std::vector<TokenId> tokens;
     std::vector<std::uint32_t> forced; // the positions in `tokens` of forced control, which no penalty counts
     std::size_t indexed = 0; // the tokens its lane's copy index holds
+    bool fresh_index    = false; // the index still has the lane's last request (index_tokens)
     // Where the last copy of the session's archive would go on (its source, 0: none, and offset), at so many tokens of the lane.
     std::uint64_t copy_source = 0;
     std::uint32_t copy_offset = 0;

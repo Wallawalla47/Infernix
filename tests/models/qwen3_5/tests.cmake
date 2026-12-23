@@ -1,5 +1,6 @@
 infernix_add_test(infernix_ngram_proposer_test CPU
-  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_proposer.cpp")
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_proposer.cpp"
+  LIBRARIES infernix::json)
 
 # The per-request index's lazy, recycled storage (Qwen3.5) proposes exactly what eagerly written storage does.
 infernix_add_test(infernix_ngram_storage_test CPU
@@ -298,9 +299,16 @@ foreach(kv IN ITEMS k8v4 nvfp4 k4v2)
     MEMBER dflash2_tree_greedy ARGS ${kv})
 endforeach()
 # The same oracle for adaptive-dflash block rounds (--draft-tokens auto, the Engine's ceiling): a
-# DFlash2 artifact (the 27B) and a DFlash one (the 35B-A3B).
+# DFlash2 artifact (the 27B, whose block rounds verify free trees, on every KV format with an accepted path to move, and its
+# chains) and a DFlash one (the 35B-A3B).
 infernix_add_real_case(infernix_qwen3_5_dflash2_block_greedy_real_test FAMILY qwen3_5 MEMBER dflash2_tree_greedy
   ARGS int8 block 160 0 dflash2)
+foreach(kv IN ITEMS k8v4 nvfp4 k4v2)
+  infernix_add_real_case(infernix_qwen3_5_dflash2_block_greedy_${kv}_real_test FAMILY qwen3_5 MEMBER dflash2_tree_greedy
+    ARGS ${kv} block 160 0 dflash2)
+endforeach()
+infernix_add_real_case(infernix_qwen3_5_dflash2_chains_greedy_real_test FAMILY qwen3_5 MEMBER dflash2_tree_greedy
+  ARGS int8 chains 160 0 dflash2)
 infernix_add_real_case(infernix_qwen3_5_dflash_block_greedy_real_test FAMILY qwen3_5 MEMBER dflash2_tree_greedy
   ARGS int8 block 160 0 dflash)
 # Block rounds beside n-gram copy rounds (15 drafts), as the 27B serving command runs them.
@@ -436,6 +444,10 @@ infernix_add_real_group(infernix_qwen3_5_trees_group_real_test FAMILY qwen3_5 CA
   "dflash2_tree_greedy nvfp4"
   "dflash2_tree_greedy k4v2"
   "dflash2_tree_greedy int8 block 160 0 dflash2"
+  "dflash2_tree_greedy k8v4 block 160 0 dflash2"
+  "dflash2_tree_greedy nvfp4 block 160 0 dflash2"
+  "dflash2_tree_greedy k4v2 block 160 0 dflash2"
+  "dflash2_tree_greedy int8 chains 160 0 dflash2"
   "dflash2_tree_greedy int8 block 160 0 dflash2 15"
   "dflash2_tree_greedy int8 block 160 0 dflash2 auto 2"
   "dflash2_tree_greedy int8 8 160 3 mtp"

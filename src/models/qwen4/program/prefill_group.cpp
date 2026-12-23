@@ -397,14 +397,17 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
         p.processed_prompt_tokens = lane.state_tokens > lane.counted_tokens ? lane.state_tokens - lane.counted_tokens : 0U;
         lane.counted_tokens       = std::max(lane.counted_tokens, lane.state_tokens);
         // The readout reads the logits before the sampler's constraints mask them.
-        if (!lane.readout.empty()) { p.readout = read_prompt_frontier(lane, static_cast<std::int32_t>(i)); }
+        if (!lane.readout.empty()) { enqueue_prompt_readout(lane, static_cast<std::int32_t>(i)); }
         out.lanes.push_back(std::move(p));
         out.completed.push_back(static_cast<std::uint32_t>(i));
         lanes.push_back(group[i].index);
         positions.push_back(static_cast<std::int32_t>(lane.state_tokens) - 1);
     }
-    for (const Member& m : group) { build_proposer(lanes_[m.index]); } // while the device runs (sample waits for it)
-    sample(lanes, positions);
+    sample(lanes, positions, /*prompts=*/true); // builds the lanes' proposers while the device runs
+    for (std::size_t i = 0; i < group.size(); ++i) {
+        const Lane& lane = lanes_[group[i].index];
+        if (!lane.readout.empty()) { out.lanes[i].readout = take_prompt_readout(lane, static_cast<std::int32_t>(i)); }
+    }
     {
         const nvtx::ScopedRange residency_range(nvtx::Name::PrefillResidency, nvtx::Category::Moe,
                                                 static_cast<std::uint64_t>(T));

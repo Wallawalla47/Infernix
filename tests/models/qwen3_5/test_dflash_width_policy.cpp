@@ -96,6 +96,15 @@ int main() {
         } catch (const std::logic_error&) { refused = true; }
         check(refused, "a one-row policy refuses rounds of several rows");
     }
+    // Beside free trees one row chooses among the coarse widths.
+    {
+        DFlashWidthPolicy coarse(15, 2, {.proposal = 0.1, .per_draft = 0.01, .per_draft_wide = 0.01}, false, false, true);
+        check(coarse.widths(1) == std::vector<std::uint32_t>{2, 4, 8, 16} && coarse.widths(2).empty(), "a coarse policy's widths");
+        DFlashLaneDraftState state;
+        const std::vector<float> sure(15, 0.97F);
+        DFlashPolicyRow row{sure, &state, 5};
+        check(coarse.choose(std::span<const DFlashPolicyRow>(&row, 1)) == 8, "a limit of five drafts takes the width that holds them");
+    }
 
     const DFlashWidthCosts costs{.proposal = 0.1, .per_draft = 0.1, .per_draft_wide = 0.1};
     // Confident drafts take the whole block, doubtful ones the narrowest width.

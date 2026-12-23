@@ -20,8 +20,11 @@ constexpr int features_per_thread = h / threads;
 static_assert(h % threads == 0 && sizeof(BF) == 2);
 
 // Preserve the production offset-RMS kernel's thread i, i+256, ... accumulation order,
-// shared 256-float tree, runtime-width division, rsqrt, epilogue and BF16 casts. Separate
+// 256-float tree, runtime-width division, rsqrt, epilogue and BF16 casts. Separate
 // scratch trees prevent a fast warp overwriting the first tree before a slow warp reads it.
+//
+// Every operand is in registers before the first sum, so a row waits for memory once: the gains (weights, which no
+// kernel writes) are read before the dependency wait, the branch and the residual together behind it.
 //
 // Cut (--ablate): the normed branch y loses fl32(alpha c) d before the add, c = d . y summed in the same order.
 template <bool Cut, Form Planes>
@@ -29,19 +32,34 @@ __global__ __launch_bounds__(threads)
 void post_residual_next(const BF* __restrict__ branch, const BF* __restrict__ post_gain,
                         BF* __restrict__ residual, const BF* __restrict__ next_gain,
                         BF* __restrict__ next, int d, float post_eps, float next_eps, ops::DirectionCut cut, NextPlanes planes) {
-    pdl::enter();
     const auto tid = static_cast<int>(threadIdx.x);
     const auto base = static_cast<std::size_t>(blockIdx.x) * h;
     __shared__ float post_tree[threads], next_tree[threads];
+    BF post_weight[features_per_thread], next_weight[features_per_thread];
+#pragma unroll
+    for (int j = 0; j < features_per_thread; ++j) {
+        post_weight[j] = post_gain[tid + j * threads];
+        next_weight[j] = next_gain[tid + j * threads];
+    }
+    pdl::enter();
+    BF hold[features_per_thread], before[features_per_thread]; // the branch, its norm and the new residual in turn; the old one
+#pragma unroll
+    for (int j = 0; j < features_per_thread; ++j) {
+        hold[j]   = branch[base + tid + j * threads];
+        before[j] = residual[base + tid + j * threads];
+    }
     float post_sq = 0.F;
 #pragma unroll
     for (int j = 0; j < features_per_thread; ++j) {
-        const float x = __bfloat162float(branch[base + tid + j * threads]);
+        const float x = __bfloat162float(hold[j]);
         post_sq += x * x;
     }
     const float post_inv = ops::rmsnorm_generic_inv(post_sq, post_tree, d, post_eps);
-    BF hold[features_per_thread];
-    float next_sq = 0.F;
+#pragma unroll
+    for (int j = 0; j < features_per_thread; ++j) {
+        hold[j] = __float2bfloat16_rn(ops::rmsnorm_epilogue<ops::RmsEpilogue::Offset>(
+            __bfloat162float(hold[j]), post_inv, __bfloat162float(post_weight[j]), 0.F));
+    }
     float removed = 0.F; // fl32(alpha c)
     if constexpr (Cut) {
         __shared__ float cut_tree[threads];
@@ -49,32 +67,21 @@ void post_residual_next(const BF* __restrict__ branch, const BF* __restrict__ po
             float dot = 0.F;
 #pragma unroll
             for (int j = 0; j < features_per_thread; ++j) {
-                const int feature = tid + j * threads;
-                hold[j] = __float2bfloat16_rn(ops::rmsnorm_epilogue<ops::RmsEpilogue::Offset>(
-                    __bfloat162float(branch[base + feature]), post_inv, __bfloat162float(post_gain[feature]), 0.F));
-                dot += cut.direction[feature] * __bfloat162float(hold[j]);
+                dot += cut.direction[tid + j * threads] * __bfloat162float(hold[j]);
             }
-            cut_tree[tid] = dot;
-            __syncthreads();
-            for (int stride = threads / 2; stride > 0; stride >>= 1) {
-                if (tid < stride) { cut_tree[tid] += cut_tree[tid + stride]; }
-                __syncthreads();
-            }
-            removed = cut.alpha * cut_tree[0];
+            removed = cut.alpha * ops::rmsnorm_tree_sum(dot, cut_tree);
         }
     }
+    float next_sq = 0.F;
 #pragma unroll
     for (int j = 0; j < features_per_thread; ++j) {
         const int feature = tid + j * threads;
-        const auto i = base + feature;
-        const BF post = __float2bfloat16_rn(ops::rmsnorm_epilogue<ops::RmsEpilogue::Offset>(
-            __bfloat162float(branch[i]), post_inv, __bfloat162float(post_gain[feature]), 0.F));
-        float added = __bfloat162float(post);
+        float added = __bfloat162float(hold[j]);
         if constexpr (Cut) {
             if (removed != 0.F) { added = fmaf(-removed, cut.direction[feature], added); }
         }
-        const BF sum = __float2bfloat16_rn(__bfloat162float(residual[i]) + added);
-        residual[i] = sum;
+        const BF sum = __float2bfloat16_rn(__bfloat162float(before[j]) + added);
+        residual[base + feature] = sum;
         hold[j] = sum;
         const float x = __bfloat162float(sum);
         next_sq += x * x;
@@ -84,7 +91,7 @@ void post_residual_next(const BF* __restrict__ branch, const BF* __restrict__ po
     for (int j = 0; j < features_per_thread; ++j) {
         const int feature = tid + j * threads;
         hold[j] = __float2bfloat16_rn(ops::rmsnorm_epilogue<ops::RmsEpilogue::Offset>(
-            __bfloat162float(hold[j]), next_inv, __bfloat162float(next_gain[feature]), 0.F));
+            __bfloat162float(hold[j]), next_inv, __bfloat162float(next_weight[j]), 0.F));
         next[base + feature] = hold[j];
     }
     if constexpr (Planes != Form::None) {

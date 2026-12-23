@@ -168,7 +168,8 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
     }
     const bool mtp = !scoring && o.speculative.backend == SpeculativeBackend::Mtp;
     if (auto_copies && !o.speculative.ngram_draft_tokens) {
-        // The tokens are plain decoding's either way.
+        // The tokens are plain decoding's either way. Copies of up to m::kMaxCopies on request only: on three edits of files they were -5 to
+        // +8 % faster over three pairs of servers and the answers behind them 0.7 % slower (2026-12-22), for 27 fewer expert frames.
         o.speculative.ngram_draft_tokens = drafted && mtp ? std::min<std::uint32_t>(m::kMaxDrafts, o.max_context - 2) : 0;
         o.speculative.ngram_draft_tokens_auto = false;
     }
@@ -251,9 +252,8 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
         throw std::invalid_argument("invalid Mistral 5 weights");
     }
     if (o.prefill_chunk > m::kMaxPrefillChunk) { throw std::invalid_argument("Mistral 5 chunk exceeds 16384"); }
-    if (o.prefill_chunk > 4096 && (scoring || o.max_concurrency != 1 || o.lossless ||
-                                  o.kv_cache != KvCacheStorage::Int8Group64)) {
-        throw std::invalid_argument("Mistral 5 chunks above 4096 require a single lane and INT8 KV");
+    if (o.prefill_chunk > 4096 && (scoring || o.lossless || o.kv_cache != KvCacheStorage::Int8Group64)) {
+        throw std::invalid_argument("Mistral 5 chunks above 4096 require INT8 KV");
     }
     o.prefill_chunk = std::min(o.max_context, o.prefill_chunk);
     if (scoring && (o.max_concurrency > 1 || o.enable_vision || !o.context_cache.hybrid.persistent_file.empty() ||
@@ -284,9 +284,9 @@ EngineOptions normalize_mistral5_options(EngineOptions o, bool q2_draft, bool in
         }
         const SpeculativeOptions defaults;
         if (const auto& copies = o.speculative; copies.ngram_draft_tokens) {
-            if (o.lossless || copies.ngram_draft_tokens_auto || copies.ngram_draft_tokens > m::kMaxDrafts ||
+            if (o.lossless || copies.ngram_draft_tokens_auto || copies.ngram_draft_tokens > m::kMaxCopies ||
                 copies.ngram_min_match < 4 || copies.ngram_min_match > 64) {
-                throw std::invalid_argument("Mistral 5 --ngram-draft-tokens copies 1-7 drafts with a minimum match "
+                throw std::invalid_argument("Mistral 5 --ngram-draft-tokens copies 1-15 drafts with a minimum match "
                                             "of 4-64 tokens, without --lossless");
             }
         } else if (copies.ngram_draft_tokens_auto || copies.ngram_min_match != defaults.ngram_min_match) {
@@ -533,7 +533,8 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         static_cast<int>(o.speculative.ngram_draft_tokens), static_cast<int>(o.max_context),
         o.speculative.ngram_tree_nodes || o.speculative.draft_tree_nodes[0]
             ? std::clamp(static_cast<int>(o.speculative.draft_tree_paths), 2, m::kMaxPaths) : 0,
-        static_cast<int>(std::max(o.speculative.ngram_tree_nodes ? o.speculative.ngram_draft_tokens : 0U,
+        static_cast<int>(std::max(o.speculative.ngram_tree_nodes
+                                      ? std::min(o.speculative.ngram_draft_tokens, static_cast<std::uint32_t>(m::kMaxDrafts)) : 0U,
                                   o.speculative.draft_tree_nodes[0] ? o.speculative.draft_tokens : 0U)),
         o.speculative.draft_tokens_auto && plan.draft
             ? m::proposal_stages(static_cast<int>(o.speculative.draft_tokens)) : 0, o.dynamic_lora)) : 0U;
@@ -561,16 +562,29 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         // requested context still fits with room for the expert
         // tables and one cache allocation.
         o.prefill_chunk = std::min(o.max_context, 128U);
-        if (!o.lossless && o.max_context >= 4096 &&
-            (o.kv_cache == KvCacheStorage::Int8Group64 || o.kv_cache == KvCacheStorage::BFloat16)) {
-            // One INT8 lane may take a whole 16K prompt at once. Beside
-            // other lanes that call would hold their decode too long.
-            // Scoring's calls end at 4096.
-            const bool widest = o.purpose == EnginePurpose::Generation && o.max_concurrency == 1 &&
-                                o.kv_cache == KvCacheStorage::Int8Group64;
+        // The blocked FP8 rows are the reference's.
+        const bool wide_kv = o.kv_cache != KvCacheStorage::Fp8Blocked;
+        if (!o.lossless && o.max_context >= 4096 && wide_kv) {
+            // INT8 KV may take a whole 16K prompt at once. Several lanes
+            // take such calls only where the expert cache lends their
+            // scratch with every lane's KV mapped: resident, it would
+            // cost all of them their frames. Scoring's calls end at 4096.
+            const bool widest = o.purpose == EnginePurpose::Generation && o.kv_cache == KvCacheStorage::Int8Group64 &&
+                                (o.max_concurrency == 1 || (shape.layers && !streamed));
+            const auto lendable = [&] {
+                const auto kv = o.kv_capacity.mode == KvCapacityMode::Explicit
+                                    ? std::max(minimum, (o.kv_capacity.explicit_tokens + 63) / 64) : maximum;
+                const auto wide = m::plan_program(geometry, o, kv, {.vision = false, .prompt = true});
+                const auto used = wide.device_bytes() + Cache::table_bytes(shape, wide.columns());
+                if (used >= budget) { return false; }
+                const auto held = std::min<std::uint64_t>((budget - used) / stride, Cache::max_frames(shape));
+                const std::vector<std::uint64_t> pitches(shape.layers, stride);
+                return expert_offload::lend_capacity(pitches, 512, static_cast<std::uint32_t>(held)).lends(wide.prompt_required);
+            };
             for (const auto size : {16384U, 8192U, 4096U, 2048U, 1024U, 512U}) {
                 if (size > o.max_context || (size > 4096 && !widest)) { continue; }
                 o.prefill_chunk = size;
+                if (size > 4096 && o.max_concurrency > 1 && !lendable()) { continue; }
                 const auto wide = m::plan_program(geometry, o, minimum);
                 if (wide.device_bytes() + Cache::table_bytes(shape, wide.columns()) + Cache::kChunkBytes < budget) { break; }
                 o.prefill_chunk = 128;
@@ -914,6 +928,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     std::unique_ptr<m::TextTrunk> model;
     if (shelf_key) {
         shelf_key->load.stream_experts = streamed;
+        shelf_key->load.tall_experts   = plan.tall_experts;
         model = shelf->take_mistral5(lease, *shelf_key);
     }
     const bool reused = model != nullptr;
@@ -938,7 +953,8 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
                                       .vision_max_cells = o.vision_max_merged_tokens,
                                       .media_cache_bytes = o.media_cache_bytes,
                                       .media_live_bytes = o.media_live_bytes,
-                                      .media_preprocess_threads = o.media_preprocess_threads});
+                                      .media_preprocess_threads = o.media_preprocess_threads,
+                                      .listings = o.speculative.ngram_draft_tokens != 0});
     frontend_phase.complete();
     auto& metadata = out.metadata;
     metadata = base_metadata(summary.model_name, tokenizer->vocab_size(), geometry.config.hidden,
@@ -962,6 +978,10 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
         conversion.seconds = model->conversion_seconds;
     }
     summary.weights_converted_at_load = conversion;
+    if (!reused && !model->expert_refs.empty()) {
+        publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Debug,
+                           "Mistral 5 experts' output matrices ordered by hidden unit in %.2f s", model->raise_seconds);
+    }
     if (!reused && conversion.matrices) {
         publish_diagnostic(o.diagnostic_observer, DiagnosticLevel::Info,
                            "Converted BF16 weights at load in %.3f s, %llu parameters to MXFP8 with "
@@ -1012,6 +1032,7 @@ ConstructedMistral5 construct_mistral5(EngineOptions& o, DeviceContext& device, 
     }
     if (cache.enabled) {
         out.instance->program->start_prefix(cache);
+        out.instance->program->set_coalesce_wait(prefix_coalesce_wait_seconds(o));
         if (!cache.hybrid.persistent_file.empty()) {
             // Weight selection and the effective arithmetic matter even
             // when two starts read the same checkpoint payloads.

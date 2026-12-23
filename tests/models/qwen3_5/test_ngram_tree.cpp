@@ -181,7 +181,13 @@ int main() {
             check_layout(tree, candidates, infernix::runtime::speculative::NgramTreeLimits{.depth = 6, .nodes = 12, .paths = 2});
             require(tree.columns == 1 + 6 + 4, "the second source branches after their two shared drafts");
             require(proposer.propose_candidates(context, 6, 12, 1).size() == 1, "the limit bounds the candidates");
-            require(proposer.propose_candidates(context, 6, 40, 8).empty(), "the minimum match applies");
+            infernix::runtime::speculative::NgramProposer untouched(1U << 12, 1U << 10);
+            untouched.ingest(first);
+            untouched.ingest(second);
+            require(untouched.propose_candidates(context, 6, 40, 8).empty(), "the minimum match applies");
+            // A source that a draft came from goes on where the text comes back to it, whatever the minimum (resume()).
+            const auto resumed = proposer.propose_candidates(context, 6, 40, 8);
+            require(resumed.size() == 1 && resumed.front().tokens == best.tokens, "the last source is resumed");
         }
         std::cout << "ngram tree tests passed\n";
         return 0;

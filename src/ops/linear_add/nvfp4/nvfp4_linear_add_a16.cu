@@ -8,6 +8,17 @@
 
 namespace infernix::ops::detail {
 namespace {
+// [5120, 6144], us at 24, 32, 48, 64 and 128 columns by itself with cold weights (RTX 5090, 22 December 2026): one row tile a block
+// took 33.5, 33.4, 55.9 and 64.7, the 64-row tile 69.6 at 128; these take 23.3, 27.2, 35.8, 37.8 and 54.1. Up to 16 columns one
+// row tile stays: two were faster by themselves and slower in the 27B's rounds (15.3 against 13.2 us at 8 columns, 18.8 against
+// 17.2 at 16), which these kernels share with others of little shared memory.
+using OutputTile8  = Nvfp4SlicedInstance<8, 8, 2>;
+using OutputTile16 = Nvfp4SlicedInstance<16, 8, 2>;
+using OutputTile24 = Nvfp4SlicedRowsInstance<24, 8, 2, 2, 1, 3>;
+using OutputTile32 = Nvfp4SlicedRowsInstance<32, 4, 2, 2, 2>;
+using OutputRing64 = Nvfp4A16SliceRingSchedule<8, 64, 32, 4, 1, 8, 1>;
+using OutputRing   = Nvfp4A16SliceRingSchedule<8, 128, 32, 8, 1, 8, 1>;
+
 template <int K>
 void launch_matrix(const Tensor& x, const Weight& weight, Tensor& residual, bool wide_k, cudaStream_t stream,
                    const LoraAddend* lora) {
@@ -18,48 +29,12 @@ void launch_matrix(const Tensor& x, const Weight& weight, Tensor& residual, bool
         LinearResidualAddEpilogue{{static_cast<__nv_bfloat16*>(residual.data), weight.n}};
     with_lora_epilogue(lora, base_epilogue, [&](auto epilogue) {
     if constexpr (K == 6144) {
-        if (tokens <= 8) {
-            launch_nvfp4_a16_sliced_k_mma<
-                Nvfp4ScheduleInstance<Nvfp4SlicedInstance<8, 8, 2>, 6144>>(p, output, epilogue,
-                                                                           stream);
-            return;
-        }
-        if (tokens <= 16) {
-            launch_nvfp4_a16_sliced_k_mma<
-                Nvfp4ScheduleInstance<Nvfp4SlicedInstance<16, 8, 2>, 6144>>(p, output, epilogue,
-                                                                            stream);
-            return;
-        }
-        if (tokens <= 24) {
-            launch_nvfp4_a16_sliced_k_mma<
-                Nvfp4ScheduleInstance<Nvfp4SlicedInstance<32, 8, 1>, 6144>>(p, output, epilogue,
-                                                                            stream);
-            return;
-        }
-        if (tokens <= 32) {
-            launch_nvfp4_a16_sliced_k_mma<
-                Nvfp4ScheduleInstance<Nvfp4SlicedInstance<32, 4, 2>, 6144>>(p, output, epilogue,
-                                                                            stream);
-            return;
-        }
-        if (tokens <= 48) {
-            launch_nvfp4_a16_sliced_k_mma<
-                Nvfp4ScheduleInstance<Nvfp4SlicedInstance<32, 2, 2>, 6144>>(p, output, epilogue,
-                                                                            stream);
-            return;
-        }
-        if (tokens <= 64) {
-            launch_nvfp4_a16_sliced_k_mma<
-                Nvfp4ScheduleInstance<Nvfp4SlicedInstance<64, 2, 2>, 6144>>(p, output, epilogue,
-                                                                            stream);
-            return;
-        }
-        if (tokens <= 128) {
-            launch_nvfp4_a16_mma_any<
-                Nvfp4ScheduleInstance<Nvfp4A16MmaSchedule<64, 64, 128, 32, 16, 2, 1>, 6144>>(
-                p, output, epilogue, stream);
-            return;
-        }
+        if (tokens <= 8) { return launch_nvfp4_a16_sliced_k_mma<Nvfp4ScheduleInstance<OutputTile8, 6144>>(p, output, epilogue, stream); }
+        if (tokens <= 16) { return launch_nvfp4_a16_sliced_k_mma<Nvfp4ScheduleInstance<OutputTile16, 6144>>(p, output, epilogue, stream); }
+        if (tokens <= 24) { return launch_nvfp4_a16_sliced_k_mma<Nvfp4ScheduleInstance<OutputTile24, 6144>>(p, output, epilogue, stream); }
+        if (tokens <= 48) { return launch_nvfp4_a16_sliced_k_mma<Nvfp4ScheduleInstance<OutputTile32, 6144>>(p, output, epilogue, stream); }
+        if (tokens <= 64) { return launch_nvfp4_a16_slice_ring_mma<Nvfp4ScheduleInstance<OutputRing64, 6144>>(p, output, epilogue, stream); }
+        if (tokens <= 128) { return launch_nvfp4_a16_slice_ring_mma<Nvfp4ScheduleInstance<OutputRing, 6144>>(p, output, epilogue, stream); }
         {
             launch_nvfp4_a16_mma_any<
                 Nvfp4ScheduleInstance<Nvfp4A16MmaSchedule<64, 128, 64, 64, 16, 2, 2>, 6144>>(
@@ -137,10 +112,10 @@ void launch_matrix(const Tensor& x, const Weight& weight, Tensor& residual, bool
 
 void nvfp4_linear_add_invariant_launch(const Tensor& x, const Weight& weight, Tensor& residual,
                                        cudaStream_t stream, const LoraAddend* lora) {
-    // The slice-major ring tile, bit-identical to the sliced-K tiles, where it is faster (2026-10-25): [5120,6144]
-    // from 17 columns (0.45-0.68x), [5120,17408] from 32 (1.23x at 17, 1.06x at 24, 0.93x at 32, 0.52-0.85x
-    // beyond); the reproducible route's DFlash2 decode +19 %.
-    if (x.ne[1] >= (weight.k == 17408 ? 32 : 17)) {
+    // The slice-major ring tile, bit-identical to the sliced-K tiles, where it is faster: [5120,17408] from 32 columns
+    // (1.23x at 17, 1.06x at 24, 0.93x at 32, 0.52-0.85x beyond, 2026-10-25), [5120,6144] from 33 (against two row tiles a
+    // block, 2026-12-22; against one, from 17).
+    if (x.ne[1] >= (weight.k == 17408 ? 32 : 33)) {
         nvfp4_linear_add_invariant_ring_launch(x, weight, residual, stream, lora);
         return;
     }
@@ -156,6 +131,12 @@ void launch_invariant_ring(const Tensor& x, const Weight& weight, Tensor& residu
     const auto base_epilogue =
         LinearResidualAddEpilogue{{static_cast<__nv_bfloat16*>(residual.data), weight.n}};
     with_lora_epilogue(lora, base_epilogue, [&](auto epilogue) {
+    if constexpr (K == 6144) {
+        if (x.ne[1] > 32) { // tiles of 32 columns, eight stages deep
+            if (x.ne[1] <= 64) { return launch_nvfp4_a16_slice_ring_mma<Nvfp4ScheduleInstance<OutputRing64, K>>(p, output, epilogue, stream); }
+            return launch_nvfp4_a16_slice_ring_mma<Nvfp4ScheduleInstance<OutputRing, K>>(p, output, epilogue, stream);
+        }
+    }
     // N=5120: 32-row tiles give 160 CTAs a token tile, two an SM; above 64 columns 64-row tiles
     // keep 160 CTAs over two token tiles with half the activation reads.
     if (x.ne[1] <= 32) {
@@ -199,14 +180,13 @@ void nvfp4_linear_add_invariant_sliced_launch(const Tensor& x, const Weight& wei
     }
     with_lora_epilogue(lora, base_epilogue, [&](auto epilogue) {
     if (weight.k == 6144) {
-        if (tokens <= 8)
-            return launch_nvfp4_a16_sliced_k_mma<
-                Nvfp4ScheduleInstance<Nvfp4SlicedInstance<8, 8, 2>, 6144>>(p, output, epilogue,
-                                                                           stream);
-        if (tokens <= 16)
-            return launch_nvfp4_a16_sliced_k_mma<
-                Nvfp4ScheduleInstance<Nvfp4SlicedInstance<16, 8, 2>, 6144>>(p, output, epilogue,
-                                                                            stream);
+        if (tokens <= 8) { return launch_nvfp4_a16_sliced_k_mma<Nvfp4ScheduleInstance<OutputTile8, 6144>>(p, output, epilogue, stream); }
+        if (tokens <= 16) { return launch_nvfp4_a16_sliced_k_mma<Nvfp4ScheduleInstance<OutputTile16, 6144>>(p, output, epilogue, stream); }
+        if (tokens <= 24) { return launch_nvfp4_a16_sliced_k_mma<Nvfp4ScheduleInstance<OutputTile24, 6144>>(p, output, epilogue, stream); }
+        if (tokens <= 32) {
+            return launch_nvfp4_a16_sliced_k_mma<Nvfp4ScheduleInstance<Nvfp4SlicedRowsInstance<32, 8, 2, 2, 1, 3>, 6144>>(p, output, epilogue,
+                                                                                                                          stream);
+        }
         return launch_nvfp4_a16_sliced_k_mma<
             Nvfp4ScheduleInstance<Nvfp4SlicedInstance<64, 8, 1>, 6144>>(p, output, epilogue,
                                                                         stream);

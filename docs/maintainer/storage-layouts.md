@@ -542,6 +542,10 @@ Mistral 5's `[512, 768, 4096]` a record is 3,342,336 bytes, already a multiple o
 checkpoint's codes re-paired (the source packs two K elements of one row a byte) and the scales its words, refused
 outside `[3, 246]` ([`tools/artifact/codecs/mxfp4_expert.py`](../../tools/artifact/codecs/mxfp4_expert.py)).
 
+**In memory.** The engine may re-order a record's down matrix by hidden unit when it loads it
+(`ops/offloaded_sparse_moe/mxfp4_tall.h`; [design](mistral5_nano-design.md) section 9.8): the same codes and scale words in the same
+number of bytes. The file always holds the form above.
+
 ## 10. `raw_bytes_v1`
 
 `raw_bytes_v1` is a resource encoding, not a tensor layout. Its enclosing object payload is

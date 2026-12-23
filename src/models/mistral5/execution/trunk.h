@@ -40,15 +40,24 @@ struct TrunkCall {
     bool q8_dual_int8 = false; // with `prompt`
     bool prompt = false; // prompt or scoring, not generated tokens
     const GdnReplayRecords* records = nullptr; // verification, source slots only
+    // Decode and verification: the stream and events the recurrence gates' projection takes beside the block's input
+    // projection (GdpOperands::beside). Null: it follows on the call's stream.
+    const ExpertStream* gates = nullptr;
+    // Decode and verification: the device memory ops::latent_front keeps between calls. Null: its steps are kernels of their
+    // own.
+    void* exchange = nullptr;
     // Several requests' prompt columns, in column order. Each one's
     // mixers run on its own columns and state, in place of `recurrent`
-    // and `sparse`. Empty: the call is one sequence or batch.
+    // and `sparse`. Successive chunks of one request name the same
+    // state: each layer runs them in order. Empty: the call is one
+    // sequence or batch.
     struct Segment {
         int first = 0, columns = 0;
         std::span<GdpState> recurrent;
         SparseMqaCall sparse;
     };
     std::span<const Segment> segments;
+    int widest_segment = 0; // workspace plan only: the mixers' most columns (0: the call's)
     // Optional BF16 [3072,layers] next-mixer features (last: final
     // readout) at one input column, for score_tokens hidden readout.
     Tensor readout;
@@ -68,7 +77,8 @@ struct TrunkCall {
 [[nodiscard]] TrunkWorkspace trunk_workspace_bytes(const TextTrunk& trunk, int max_columns, int max_context,
                                                     KvCacheStorage storage,
                                                     PromptExperts prompt_experts = PromptExperts::A16,
-                                                    bool bf16_prompt_mma = false, bool q8_dual_int8 = false);
+                                                    bool bf16_prompt_mma = false, bool q8_dual_int8 = false,
+                                                    int widest_segment = 0);
 
 void vocabulary_logits(const TextTrunk& trunk, const Tensor& hidden, Tensor& logits,
                        WorkspaceArena& work, cudaStream_t stream);

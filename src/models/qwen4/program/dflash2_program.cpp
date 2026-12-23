@@ -100,7 +100,7 @@ execution::DFlash2ProposalCall ProgramImpl::dflash2_proposal_call(std::int32_t b
 
 runtime::speculative::NgramTree ProgramImpl::dflash2_tree(std::uint32_t index, std::int32_t extent, NeuralTreeShape shape) {
     const cudaStream_t s     = device_.stream;
-    const Lane& lane         = lanes_[index];
+    Lane& lane               = lanes_[index];
     constexpr std::int32_t C = ops::kSparseSpeculativeCandidates;
     const std::int32_t D = extent, N = shape.nodes, K = proposal_drafts(1);
     if (D < 1 || D > K || N < D + 2 || N > plan_.tree_nodes || shape.paths < 2 || shape.paths > plan_.neural_tree_paths ||
@@ -153,6 +153,12 @@ runtime::speculative::NgramTree ProgramImpl::dflash2_tree(std::uint32_t index, s
     if (tree.row.nodes < 1 || tree.row.nodes > N || tree.row.paths < 1 || tree.row.paths > shape.paths ||
         tree.row.main_depth != D) {
         throw std::logic_error("Qwen4: the DFlash2 tree builder returned a row outside its shape");
+    }
+    // A sampled request's top-k, top-p and min-p can leave one token at every node: no branch grows. The round then verifies its
+    // chain, and the lane learns that a tree brought nothing (neural_tree_choice).
+    if (tree.row.paths < 2) {
+        lane.neural_tree_gain = (1.0 - kAcceptanceWeight) * lane.neural_tree_gain + kAcceptanceWeight;
+        return {};
     }
     tree.drafts.assign(host_words + io.drafts, host_words + io.drafts + (tree.columns - 1));
     // The main chain (columns 1..D) is the proposal's first D drafts, bit for bit (candidate_selector_tree).
@@ -261,9 +267,9 @@ std::pair<std::size_t, std::size_t> ProgramImpl::dflash2_verify_planes(std::int3
     constexpr std::int32_t C = ops::kSparseSpeculativeCandidates;
     bool copies              = false;
     for (std::int32_t b = 0; b < batch; ++b) { copies = copies || (from_ngram_[b] && !drafts_[b].empty()); }
-    // Row b's plane j stands at (b * K + j) * C in both layouts when K is the proposal's.
+    // Row b's plane j stands at (b * K + j) * C in both layouts when K is the proposal's, and row 0's at any K.
     const std::int32_t proposed = proposal_drafts(batch);
-    if (!copies && K == proposed) { return {dflash_io_.candidates, dflash_io_.q}; }
+    if (!copies && (K == proposed || batch == 1)) { return {dflash_io_.candidates, dflash_io_.q}; }
     std::int32_t* host_candidates = dflash_host(dflash_io_.verify_candidates);
     auto* host_q                  = reinterpret_cast<float*>(dflash_host(dflash_io_.verify_q));
     for (std::int32_t b = 0; b < batch; ++b) {
@@ -437,6 +443,10 @@ std::int32_t ProgramImpl::rows_max_columns() noexcept {
     return columns;
 }
 
+bool ProgramImpl::rows_wide(const ProgramOptions& o, const DeviceLayout& d) noexcept {
+    return o.resident_experts && o.auto_draft_length && d.dflash2 && !d.dspine2 && !d.mtp;
+}
+
 void ProgramImpl::record_rows_cycle(std::int32_t rows, std::int32_t width, double seconds) {
     RowsCycles& c = rows_cycles_[static_cast<std::size_t>(rows)];
     auto& mean    = c.seconds[static_cast<std::size_t>(width)];
@@ -573,7 +583,7 @@ std::int32_t ProgramImpl::mtp_rows_length(std::span<const std::uint32_t> lanes) 
 void ProgramImpl::report_rows(std::int32_t rows) {
     RowsCycles& c = rows_cycles_[static_cast<std::size_t>(rows)];
     std::string widths, cycles;
-    for (std::int32_t w = 1; w <= rows_columns(rows) / rows; ++w) {
+    for (std::int32_t w = 1; w <= rows_columns(rows, rows_wide_) / rows; ++w) {
         const auto at = static_cast<std::size_t>(w);
         if (c.widths[at] != 0) { widths += " W" + std::to_string(w) + ":" + std::to_string(c.widths[at]); }
         if (c.samples[at] != 0) {

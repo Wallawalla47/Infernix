@@ -29,6 +29,8 @@
 
 #include "ops/linear_attention/gated_delta_net/recurrent.cuh"
 
+#include <type_traits>
+
 namespace infernix::ops::detail::gated_delta_net {
 
 // The closed form's widest row; wider rows walk.
@@ -165,28 +167,59 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 6)
     load_state_tile(state, access.state_read_base(coord), coord);
     __syncthreads();
     pdl::enter_streaming();
-    // A: each column's raw inputs and records, its key and query bits with their scales, and its gate.
-    const bool key_records =
-        coord.state_tile == 0 && static_cast<int>(coord.value_head) % access.heads.group_size() == 0;
-    for (int c = coord.warp; c < count; c += kNumWarps) {
-        const std::int64_t column = access.column(coord, c);
-        const RawQkLane key       = load_raw_qk_lane(access.key_ptr(coord, c), coord.dqk_base);
-        if (key_records) {
-            store_vec(access.key_record + (column * access.heads.H_qk + coord.qk_head) * kStateDim + coord.dqk_base,
-                      key.bits);
+    // A: each column's raw inputs and records, its key and query bits with their scales, and its gate; a warp takes every fourth column.
+    // Every read goes out before the first sum, and one fold gives four columns' norms, lane 8 i holding what qk_inverse_norm's lane 0 does.
+    constexpr int kOwn     = kTreeClosedFormColumns / kNumWarps;
+    const bool key_records = coord.state_tile == 0 && access.heads.leads(static_cast<int>(coord.value_head));
+    // Phase C's lanes: (slot, r) for columns slot + 8 m and tile row 4 w + r.
+    const int slot         = lane >> 2;
+    const int tile_row     = coord.warp * kDvPerWarp + (lane & 3);
+    const std::uint32_t dv = coord.dv_base + static_cast<std::uint32_t>(lane & 3);
+    __nv_bfloat16 value_bits[kChunks];
+    {
+        static_assert(kOwn == 4, "one fold");
+        RawQkLane key[kOwn]{}, query[kOwn]{};
+        RawGatePair gate[kOwn]{};
+#pragma unroll
+        for (int i = 0; i < kOwn; ++i) {
+            const int c = coord.warp + kNumWarps * i;
+            if (c >= count) { continue; }
+            key[i]   = load_raw_qk_lane(access.key_ptr(coord, c), coord.dqk_base);
+            query[i] = load_raw_qk_lane(access.query_ptr(coord, c), coord.dqk_base);
+            if (lane == 0) { gate[i] = access.load_gate(coord, c); }
         }
-        const float key_scale     = qk_inverse_norm(key.value, lane);
-        shared.key[c][lane]       = key.bits;
-        const RawQkLane query     = load_raw_qk_lane(access.query_ptr(coord, c), coord.dqk_base);
-        const float query_scale   = qk_inverse_norm(query.value, lane);
-        shared.query[c][lane]     = query.bits;
-        if (lane == 0) {
-            shared.key_scale[c]    = key_scale;
-            shared.query_scale[c]  = query_scale;
-            const RawGatePair gate = access.load_gate(coord, c);
-            if (coord.state_tile == 0) { access.gate_record[column * access.heads.H_v + coord.value_head] = gate.bits; }
-            shared.g[c]    = gate.g;
-            shared.beta[c] = gate.beta;
+#pragma unroll
+        for (int m = 0; m < kChunks; ++m) {
+            value_bits[m] = __float2bfloat16(0.0f);
+            if (slot + 8 * m < count) { value_bits[m] = access.value_ptr(coord, slot + 8 * m)[dv]; }
+        }
+        float key_squares[kOwn], query_squares[kOwn];
+#pragma unroll
+        for (int i = 0; i < kOwn; ++i) {
+            key_squares[i]   = qk_lane_squares(key[i].value);
+            query_squares[i] = qk_lane_squares(query[i].value);
+        }
+        const float key_sum = scatter_sums(key_squares, lane), query_sum = scatter_sums(query_squares, lane);
+        const int summed = coord.warp + kNumWarps * (lane >> 3);
+        if ((lane & 7) == 0 && summed < count) {
+            shared.key_scale[summed]   = rsqrtf(key_sum + kQkL2NormEps);
+            shared.query_scale[summed] = rsqrtf(query_sum + kQkL2NormEps);
+        }
+#pragma unroll
+        for (int i = 0; i < kOwn; ++i) {
+            const int c = coord.warp + kNumWarps * i;
+            if (c >= count) { continue; }
+            const std::int64_t column = access.column(coord, c);
+            if (key_records) {
+                store_vec(access.key_record + (column * access.heads.H_qk + coord.qk_head) * kStateDim + coord.dqk_base, key[i].bits);
+            }
+            shared.key[c][lane]   = key[i].bits;
+            shared.query[c][lane] = query[i].bits;
+            if (lane == 0) {
+                if (coord.state_tile == 0) { access.gate_record[column * access.heads.H_v + coord.value_head] = gate[i].bits; }
+                shared.g[c]    = gate[i].g;
+                shared.beta[c] = gate[i].beta;
+            }
         }
     }
     __syncthreads();
@@ -269,21 +302,34 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 6)
         }
     }
     __syncthreads();
+    // acc + the sum over a path's first `terms` entries, in its order, of weights[i] times the entry's delta; Subtract: acc - it. Four
+    // terms' reads go out together.
+    const auto along_path = [&]<bool Subtract>(std::bool_constant<Subtract>, float acc, const float* weights, const std::int8_t* path, int terms) {
+        for (int first = 0; first < terms; first += 4) {
+            float weight[4], delta[4];
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                const int i = first + j < terms ? first + j : first;
+                weight[j]   = weights[i];
+                delta[j]    = shared.u[path[i]][tile_row];
+            }
+#pragma unroll
+            for (int j = 0; j < 4; ++j) {
+                if (first + j < terms) { acc = fmaf(Subtract ? -weight[j] : weight[j], delta[j], acc); }
+            }
+        }
+        return acc;
+    };
     // C: the warp's rows' deltas, one depth level at a time (a column's ancestors lie on earlier levels
-    // and in the same rows), lane (slot, r) for columns slot + 8m and tile row 4w + r.
-    const int slot         = lane >> 2;
-    const int tile_row     = coord.warp * kDvPerWarp + (lane & 3);
-    const std::uint32_t dv = coord.dv_base + static_cast<std::uint32_t>(lane & 3);
-    const int levels       = __reduce_max_sync(kFullWarpMask, lane < count ? shared.depth[lane] : -1) + 1;
+    // and in the same rows).
+    const int levels = __reduce_max_sync(kFullWarpMask, lane < count ? shared.depth[lane] : -1) + 1;
     float value[kChunks];
 #pragma unroll
     for (int m = 0; m < kChunks; ++m) {
         const int c = slot + 8 * m;
-        value[m]    = 0.0f;
+        value[m]    = __bfloat162float(value_bits[m]);
         if (c < count) {
-            const __nv_bfloat16 bits = access.value_ptr(coord, c)[dv];
-            access.value_record[(access.column(coord, c) * access.heads.H_v + coord.value_head) * kStateDim + dv] = bits;
-            value[m] = __bfloat162float(bits);
+            access.value_record[(access.column(coord, c) * access.heads.H_v + coord.value_head) * kStateDim + dv] = value_bits[m];
         }
     }
     for (int level = 0; level < levels; ++level) {
@@ -292,9 +338,8 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 6)
             const int c = slot + 8 * m;
             if (c >= count || shared.depth[c] != level) { continue; }
             // exp(G_c) s_0 k_c rounds once before the subtraction.
-            float acc = value[m] - __fmul_rn(expf(shared.gamma[c]), sk[m]);
-            for (int i = 0; i < level; ++i) { acc -= shared.kk[c][i] * shared.u[shared.path[c][i]][tile_row]; }
-            shared.u[c][tile_row] = shared.beta[c] * acc;
+            const float acc = value[m] - __fmul_rn(expf(shared.gamma[c]), sk[m]);
+            shared.u[c][tile_row] = shared.beta[c] * along_path(std::true_type{}, acc, shared.kk[c], shared.path[c], level);
         }
         __syncwarp();
     }
@@ -303,9 +348,7 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 6)
     for (int m = 0; m < kChunks; ++m) {
         const int c = slot + 8 * m;
         if (c >= count) { continue; }
-        float acc       = __fmul_rn(expf(shared.gamma[c]), sq[m]);
-        const int depth = shared.depth[c];
-        for (int i = 0; i <= depth; ++i) { acc += shared.qk[c][i] * shared.u[shared.path[c][i]][tile_row]; }
+        const float acc = along_path(std::false_type{}, __fmul_rn(expf(shared.gamma[c]), sq[m]), shared.qk[c], shared.path[c], shared.depth[c] + 1);
         access.output_ptr(coord, c)[dv] = __float2bfloat16(acc * access.scale);
     }
     for (int c = count + slot; c < access.width; c += 8) { access.output_ptr(coord, c)[dv] = __float2bfloat16(0.0f); }

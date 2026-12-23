@@ -12,6 +12,7 @@
 #include "ops/linear/nvfp4/nvfp4_operands.h"
 #include "ops/linear/nvfp4/nvfp4_shared.cuh"
 #include "ops/lora/lora_device.cuh"
+#include "core/pdl.cuh"
 
 #include <cuda_bf16.h>
 
@@ -48,14 +49,17 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
     constexpr int kBlockTokens   = Schedule::kBlockTokens;
     constexpr int kTokenMmas     = kBlockTokens / 8;
     constexpr int kRowTiles      = Schedule::kRowTiles;
+    constexpr int kWeightStages  = Schedule::kWeightStages;
+    constexpr bool kSplitCopies  = kWeightStages > Schedule::kStages; // half of the warps copies the weights, half the activations
+    // launch_nvfp4_a16_sliced_k_mma takes the one-row tile for an adapter.
     static_assert(kRowTiles == 1 || (!RowPolicy::kPaired && !kLoraEpilogue<Epilogue>));
     static_assert(ActiveTokens >= 1 && ActiveTokens <= kBlockTokens);
     static_assert((kWarps & 1) == 0);
 
     union SharedStorage {
         struct {
-            std::uint8_t codes[Schedule::kStages][kBlockRows][kBlockK / 2];
-            std::uint8_t scales[Schedule::kStages][kBlockRows][kBlockK / 16];
+            std::uint8_t codes[kWeightStages][kBlockRows][kBlockK / 2];
+            std::uint8_t scales[kWeightStages][kBlockRows][kBlockK / 16];
             __nv_bfloat16 activations[Schedule::kStages][kWarps][kBlockTokens * kTileK];
         } staging;
 
@@ -79,48 +83,63 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
     const int live_columns =
         MaskedColumns ? min(ActiveTokens, operands.tokens - token_begin) : ActiveTokens;
 
+    constexpr int kWeightThreads = kSplitCopies ? Schedule::kThreads / 2 : Schedule::kThreads;
+    const bool copies_weights    = !kSplitCopies || tid < kWeightThreads;
     const auto stage_activation = [&](int stage, int group_k0) {
         constexpr auto kActivationCache = Schedule::kActivationCache;
         constexpr bool kPadded     = Schedule::kActivationStage == Nvfp4ActivationStage::PaddedZero;
         constexpr int kStageTokens = kPadded ? kBlockTokens : ActiveTokens;
         constexpr int kItems       = kStageTokens * (kTileK / 8);
-        for (int item = lane; item < kItems; item += 32) {
-            const int token = item / (kTileK / 8);
-            const int k8    = item - token * (kTileK / 8);
+        const auto copy            = [&](int slice, int token, int k8) {
             auto* destination =
-                &x_shared[stage][warp][token * kTileK + nvfp4_a16_shared_col_64(token, k8 * 8)];
+                &x_shared[stage][slice][token * kTileK + nvfp4_a16_shared_col_64(token, k8 * 8)];
             if constexpr (!MaskedColumns && (!kPadded || ActiveTokens == kBlockTokens)) {
                 cp_async<16, kActivationCache>(
                     destination, x + static_cast<std::int64_t>(token_begin + token) * kHidden +
-                                     group_k0 + warp * kTileK + k8 * 8);
+                                     group_k0 + slice * kTileK + k8 * 8);
             } else {
                 const int source_token = token < live_columns ? token : 0;
                 cp_async_zfill<16, kActivationCache>(
                     destination,
                     x + static_cast<std::int64_t>(token_begin + source_token) * kHidden + group_k0 +
-                        warp * kTileK + k8 * 8,
+                        slice * kTileK + k8 * 8,
                     token < live_columns ? 16 : 0);
+            }
+        };
+        if constexpr (kSplitCopies) { // every K slice, a warp's lanes on four tokens' 128 bytes
+            for (int item = tid - kWeightThreads; item < kWarps * kItems; item += Schedule::kThreads - kWeightThreads) {
+                const int slice = item / kItems, rest = item - slice * kItems, token = rest / (kTileK / 8);
+                copy(slice, token, rest - token * (kTileK / 8));
+            }
+        } else {
+            for (int item = lane; item < kItems; item += 32) {
+                const int token = item / (kTileK / 8);
+                copy(warp, token, item - token * (kTileK / 8));
             }
         }
     };
 
     constexpr int kCodeChunks  = kBlockK / 32;
     constexpr int kCodeSwizzle = kCodeChunks < 8 ? kCodeChunks - 1 : 7;
+    const std::uint64_t policy = l2_weight_policy(operands.streamed);
     const auto stage_codes     = [&](int stage, int group_k0) {
-        if constexpr (kRowTiles > 1) { // a warp's rows and their chunks over all of its lanes
-            const auto row_at = [&](int ri) { return warp * Schedule::kRowsPerLoaderWarp + ri; };
-            for (int item = lane; item < Schedule::kRowsPerLoaderWarp * kCodeChunks; item += 32) {
+        if constexpr (kRowTiles > 1 || kSplitCopies) { // rows and their chunks over all of a warp's lanes
+            constexpr int kRows    = kSplitCopies ? kBlockRows : Schedule::kRowsPerLoaderWarp;
+            constexpr int kThreads = kSplitCopies ? kWeightThreads : 32;
+            const int thread       = kSplitCopies ? tid : lane;
+            const auto row_at      = [&](int ri) { return kSplitCopies ? ri : warp * Schedule::kRowsPerLoaderWarp + ri; };
+            for (int item = thread; item < kRows * kCodeChunks; item += kThreads) {
                 const int row = row_at(item / kCodeChunks), chunk = item % kCodeChunks;
-                cp_async<16, Schedule::kWeightCache>(
+                cp_async_hint<16, Schedule::kWeightCache>(
                     &code_shared[stage][row][(chunk ^ (row & kCodeSwizzle)) * 16],
                     weight_codes + static_cast<std::int64_t>(row_policy.weight_row(row0, row, operands.rows)) * (kHidden / 2) +
-                        group_k0 / 2 + chunk * 16);
+                        group_k0 / 2 + chunk * 16, policy);
             }
-            for (int item = lane; item < Schedule::kRowsPerLoaderWarp * (kBlockK / 64); item += 32) {
+            for (int item = thread; item < kRows * (kBlockK / 64); item += kThreads) {
                 const int row = row_at(item / (kBlockK / 64)), tile = item % (kBlockK / 64);
-                cp_async<4>(&scale_shared[stage][row][tile * 4],
-                            weight_scales + nvfp4_scale_byte_offset(row_policy.weight_row(row0, row, operands.rows),
-                                                                    group_k0 / 16 + tile * 4, kHidden));
+                cp_async_hint<4>(&scale_shared[stage][row][tile * 4],
+                                 weight_scales + nvfp4_scale_byte_offset(row_policy.weight_row(row0, row, operands.rows),
+                                                                         group_k0 / 16 + tile * 4, kHidden), policy);
             }
         } else {
 #pragma unroll
@@ -128,15 +147,15 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
                 const int row    = warp * Schedule::kRowsPerLoaderWarp + ri;
                 const int parent = row_policy.weight_row(row0, row, operands.rows);
                 for (int chunk = lane; chunk < kCodeChunks; chunk += 32) {
-                    cp_async<16, Schedule::kWeightCache>(
+                    cp_async_hint<16, Schedule::kWeightCache>(
                         &code_shared[stage][row][(chunk ^ (row & kCodeSwizzle)) * 16],
                         weight_codes + static_cast<std::int64_t>(parent) * (kHidden / 2) +
-                            group_k0 / 2 + chunk * 16);
+                            group_k0 / 2 + chunk * 16, policy);
                 }
                 for (int tile = lane; tile < kBlockK / 64; tile += 32) {
-                    cp_async<4>(&scale_shared[stage][row][tile * 4],
+                    cp_async_hint<4>(&scale_shared[stage][row][tile * 4],
                                 weight_scales +
-                                    nvfp4_scale_byte_offset(parent, group_k0 / 16 + tile * 4, kHidden));
+                                    nvfp4_scale_byte_offset(parent, group_k0 / 16 + tile * 4, kHidden), policy);
                 }
             }
         }
@@ -147,6 +166,17 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
     const int warp_k0                 = warp * kTileK;
     float tiles[kRowTiles][kTokenMmas][4] = {};
     auto& accumulators                    = tiles[0];
+    // The first stages' weights, which no kernel writes, are on their way before the wait for the activations.
+    if (copies_weights) {
+#pragma unroll
+        for (int stage = 0; stage < kWeightStages; ++stage) {
+            if (stage < kGroups) {
+                stage_codes(stage, stage * kBlockK);
+                cp_commit();
+            }
+        }
+    }
+    pdl::enter_streaming();
     if constexpr (kLoraEpilogue<Epilogue>) {
         if (warp == 0) {
             int rows16[16];
@@ -156,21 +186,31 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
         }
     }
 
+    // A thread's copies complete in the order of their groups: with kStages - 1 of them open, the first stage's activations
+    // are there, and so is what was copied before them; with split copies, each half waits for its own.
+    if (!kSplitCopies || !copies_weights) {
 #pragma unroll
-    for (int stage = 0; stage < Schedule::kStages; ++stage) {
-        if (stage < kGroups) {
-            stage_codes(stage, stage * kBlockK);
-            stage_activation(stage, stage * kBlockK);
-            cp_commit();
+        for (int stage = 0; stage < Schedule::kStages; ++stage) {
+            if (stage < kGroups) {
+                stage_activation(stage, stage * kBlockK);
+                cp_commit();
+            }
         }
     }
-#pragma unroll
-    for (int group_index = 0; group_index < kGroups; ++group_index) {
-        const int stage = group_index % Schedule::kStages;
-        if (group_index + Schedule::kStages - 1 < kGroups)
-            cp_wait<Schedule::kStages - 1>();
+    const auto await_copies = [&]<int Stages>(int group_index) {
+        if (group_index + Stages - 1 < kGroups)
+            cp_wait<Stages - 1>();
         else
             cp_wait<0>();
+    };
+#pragma unroll
+    for (int group_index = 0; group_index < kGroups; ++group_index) {
+        const int stage        = group_index % Schedule::kStages;
+        const int weight_stage = group_index % kWeightStages;
+        if (kSplitCopies && copies_weights)
+            await_copies.template operator()<kWeightStages>(group_index);
+        else
+            await_copies.template operator()<Schedule::kStages>(group_index);
         __syncthreads();
 #pragma unroll
         for (int k_step = 0; k_step < kTileK / 16; ++k_step) {
@@ -178,8 +218,8 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
             const auto load_pair = [&](int row, int col) {
                 const int byte   = (warp_k0 + col) / 2;
                 const int offset = ((byte / 16) ^ (row & kCodeSwizzle)) * 16 + (byte & 15);
-                return nvfp4_scaled_pair_bf16(code_shared[stage][row][offset],
-                                              scale_shared[stage][row][(warp_k0 + col) / 16]);
+                return nvfp4_scaled_pair_bf16(code_shared[weight_stage][row][offset],
+                                              scale_shared[weight_stage][row][(warp_k0 + col) / 16]);
             };
             unsigned b[kTokenMmas][2];
             if constexpr (kRowTiles > 1) { // the activations' fragments once for every row tile
@@ -223,13 +263,26 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a16_
         }
 
         __syncthreads();
-        const int next = group_index + Schedule::kStages;
-        if (next < kGroups) {
-            stage_codes(stage, next * kBlockK);
-            stage_activation(stage, next * kBlockK);
-            cp_commit();
+        if constexpr (kSplitCopies) {
+            if (copies_weights) {
+                if (group_index + kWeightStages < kGroups) {
+                    stage_codes(weight_stage, (group_index + kWeightStages) * kBlockK);
+                    cp_commit();
+                }
+            } else if (group_index + Schedule::kStages < kGroups) {
+                stage_activation(stage, (group_index + Schedule::kStages) * kBlockK);
+                cp_commit();
+            }
+        } else {
+            const int next = group_index + Schedule::kStages;
+            if (next < kGroups) {
+                stage_codes(stage, next * kBlockK);
+                stage_activation(stage, next * kBlockK);
+                cp_commit();
+            }
         }
     }
+    pdl::trigger_dependents(); // the weights are read: what is left takes no memory's rate
 
     __syncthreads();
     auto* partial = shared.partial;

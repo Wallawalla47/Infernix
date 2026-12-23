@@ -77,11 +77,13 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence, runtime::T
     const bool streamed = !walk_.active && stream_chunk(width);
     score_column_       = begin;
     const execution::VisionInput* vision = stage_vision(lane, static_cast<std::uint32_t>(begin), width);
+    const std::int32_t logit_columns     = prompt_logit_columns(lane, last);
     if (rows_gated) {
-        run_rows_behind(lane, begin, width, chunk ? &*chunk : nullptr, vision, false,
+        run_rows_behind(lane, begin, width, logit_columns, chunk ? &*chunk : nullptr, vision, false,
                         static_cast<std::byte*>(gate_rows_host_.data()), &gate_rows_done_);
     } else if (rows_behind && streamed) {
-        run_rows_behind(lane, begin, width, chunk ? &*chunk : nullptr, vision, true, host_io() + io_layout_.ngram);
+        run_rows_behind(lane, begin, width, logit_columns, chunk ? &*chunk : nullptr, vision, true,
+                        host_io() + io_layout_.ngram);
     } else {
         if (rows_behind) {
             const nvtx::ScopedRange rows_range(nvtx::Name::PrefillPleRows, nvtx::Category::Prefill,
@@ -90,7 +92,7 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence, runtime::T
         }
         embed_gathered_ = gathered; // forward_call takes the rows (and clears it)
         try {
-            run(1, width, scoring_ && !c_.lossless ? 0 : 1, chunk ? &*chunk : nullptr, vision, streamed);
+            run(1, width, logit_columns, chunk ? &*chunk : nullptr, vision, streamed);
         } catch (...) {
             embed_gathered_ = false;
             throw;
@@ -247,9 +249,9 @@ PrefillProgress ProgramImpl::prefill_progress(Lane& lane, std::uint32_t index, s
             check_device_error();
         } else {
             // The readout reads the logits before the sampler's constraints mask them.
-            if (!lane.readout.empty()) { out.readout = read_prompt_frontier(lane); }
-            build_proposer(lane); // while the device runs the prompt's last call (sample waits for it)
-            sample(lanes, positions);
+            if (!lane.readout.empty()) { enqueue_prompt_readout(lane); }
+            sample(lanes, positions, /*prompts=*/true); // builds the lane's proposer while the device runs
+            if (!lane.readout.empty()) { out.readout = take_prompt_readout(lane); }
         }
         {
             const nvtx::ScopedRange residency_range(nvtx::Name::PrefillResidency, nvtx::Category::Moe,
@@ -360,7 +362,8 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences, std:
             budgeted   = std::max(budgeted, extents[b]);
         }
         ngram_bucket_[b] = -1;
-        if (speculate && lane.proposer) {
+        const bool rested = lane.copy_cooldown.begin_round();
+        if (speculate && lane.proposer && rested) {
             auto match = lane.proposer->propose(lane.history, limit, options_.ngram_min_match);
             const int bucket   = ngram_bucket(match.matched);
             copy_available_[b] = !match.tokens.empty();
@@ -377,6 +380,7 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences, std:
                 drafts_[b]       = std::move(match.tokens);
                 from_ngram_[b]   = true;
                 ngram_bucket_[b] = bucket;
+                ngram_matched_[static_cast<std::size_t>(b)] = match.matched;
                 extents[b]       = static_cast<std::int32_t>(drafts_[b].size());
             }
         }
@@ -460,10 +464,9 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences, std:
                     }
                     pair_width = std::max(pair_width, 1 + extents[b]);
                 }
-                // The proposal staged row b's columns at b x the earlier width: row 0's stay in
-                // place, row 1's are read again at the round's width.
+                // The proposal staged row b's columns at b x the earlier width: they move to b x the round's.
                 if (pair_width != width) {
-                    for (std::int32_t b = 1; b < batch; ++b) { staged[b] = 0; }
+                    restage_verify_ngram(std::span<std::int32_t>(staged.data(), rows), width, pair_width);
                     width = pair_width;
                 }
             }
@@ -517,7 +520,7 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences, std:
     // and releases them to the gate before ple_embed (design §12.3, n-gram S4b); a round that
     // warms or captures its graph reads them first.
     // A round whose rows are all in the host cache reads nothing, so it stages them first.
-    const bool screened = screened_round(round_lanes, batch);
+    const bool screened = stage_head(round_lanes, batch);
     DecodeGraph& graph  = decode_graph(batch, screened);
     const bool gated    = graph.executable.ready() && !decode_rows_cached(round_lanes, round_positions);
     stage_decode(round_lanes, round_positions);
@@ -599,7 +602,8 @@ runtime::ExecutionTiming ProgramImpl::append_forced(std::span<const SequenceHand
         const auto begin = static_cast<std::int32_t>(lane.state_tokens);
         stage_sequence(index, begin, static_cast<std::int32_t>(stride), lane.history);
         const auto chunk = stage_mtp_chunk(lane, index, begin, static_cast<std::int32_t>(stride));
-        run(1, static_cast<std::int32_t>(stride), 1, chunk ? &*chunk : nullptr);
+        // The last forced token is the next decode input: no logits of this call are read.
+        run(1, static_cast<std::int32_t>(stride), unread_logit_columns(), chunk ? &*chunk : nullptr);
         timing.begin_wait();
         device_.synchronize();
         timing.end_wait();
@@ -857,6 +861,7 @@ bool ProgramImpl::recover_after_failure() noexcept {
         round_width_         = 1;
         deferred_.pending    = false; // the failed round's cache update
         device_.synchronize();
+        clear_front_exchange();
         if (prefix_) {
             prefix_->drain();
             if (clear_prefix_on_release_) {

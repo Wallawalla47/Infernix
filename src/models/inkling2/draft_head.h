@@ -8,6 +8,7 @@
 
 #include "core/arena.h"
 #include "core/weight.h"
+#include "infernix/ops/screened_head.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -29,6 +30,19 @@ struct DraftHead {
     const std::uint16_t* fold_bias   = nullptr; // BF16 [rows]
     const std::int32_t* token_ids    = nullptr; // [rows], ascending
 };
+
+// The target head's 2-bit screen (ops/screened_head.h), fitted at load from its BF16 rows: a DFlash2 drafter without a shortlist finds its
+// candidates in it and reads their rows alone.
+struct HeadScreen {
+    DeviceBuffer storage;
+    Weight screen; // q2_g64_fp16 [V rounded up to 16, H]; rows of zeros past the vocabulary
+};
+// What the rounds and the drafts read of the head under it: each column's 128 best screen rows, whatever their distance (the softcap draws
+// distant logits together).
+inline constexpr ops::ScreenedHeadPolicy kHeadScreenPolicy{.margin = 1.0e6F, .rescored = 128};
+// The screen's rows for a vocabulary, and the screen of its BF16 head (contiguous rows).
+[[nodiscard]] constexpr std::int32_t head_screen_rows(std::int32_t vocabulary) noexcept { return (vocabulary + 15) / 16 * 16; }
+[[nodiscard]] HeadScreen build_head_screen(const Weight& head, DeviceContext& device);
 
 // The tokens a draft head of the artifact's ranking holds, ascending. `rank` must be a permutation of the vocabulary.
 [[nodiscard]] std::vector<std::int32_t> draft_head_ids(std::span<const std::int32_t> rank);

@@ -87,10 +87,12 @@ CpuMissService::CpuMissService(std::vector<Layer> layers, Options options)
             options_.tier_csf_pitch != 0 ||
             std::any_of(layers_.begin(), layers_.end(), [&](const Layer& l) {
                 return (!l.records && !options_.records) || l.csf != nullptr || l.ggml.valid() || l.scales != nullptr ||
-                       l.decode_scales != nullptr || l.record_stride < mxfp4_record_bytes(shape);
+                       l.decode_scales != nullptr || l.record_stride < mxfp4_record_bytes(shape) ||
+                       (l.refs != nullptr) != (layers_.front().refs != nullptr) || (l.refs != nullptr && options_.records);
             })) {
             throw std::invalid_argument(
-                "CPU miss service: MXFP4 needs exact A16, Mistral 5 geometry and pinned or tiered RG16 records");
+                "CPU miss service: MXFP4 needs exact A16, Mistral 5 geometry and pinned or tiered RG16 records, all "
+                "pinned banks' down matrices in one form");
         }
     } else if (!registered_shape(shape) || (shape != kFlashNextShape && options_.activation != ExpertActivation::kA16)) {
         throw std::invalid_argument("CPU miss service: this expert geometry is registered for A16 banks only");
@@ -138,6 +140,11 @@ CpuMissService::CpuMissService(std::vector<Layer> layers, Options options)
     // (MoeCpuChannel::wide_jobs, set per call) may rise to kMaxCpuJobs.
     jobs_    = options_.wide_jobs > 0 ? kMaxCpuJobs : options_.max_jobs;
     x_       = static_cast<std::uint16_t*>(mapped(sizeof(std::uint16_t) * shape.hidden * kMaxCpuXColumns));
+    const std::size_t message_x_bytes = sizeof(std::uint16_t) * shape.hidden * kMessageColumns * kMessageBuffers;
+    message_   = static_cast<MissRequest*>(mapped(sizeof(MissRequest) * kMessageBuffers));
+    message_x_ = static_cast<std::uint16_t*>(mapped(message_x_bytes));
+    std::memset(static_cast<void*>(message_), 0xFF, sizeof(MissRequest) * kMessageBuffers); // kMissingWord
+    std::memset(message_x_, 0xFF, message_x_bytes);
     y_       = static_cast<std::uint16_t*>(mapped(sizeof(std::uint16_t) * shape.hidden * jobs_ * kMaxCpuColumns));
     done_    = static_cast<std::uint32_t*>(mapped(64));
     status_  = done_ + 1;
@@ -171,11 +178,15 @@ void CpuMissService::release() noexcept {
     cudaFree(sequence_); // null-safe, as cudaFreeHost
     cudaFreeHost(done_);
     cudaFreeHost(y_);
+    cudaFreeHost(message_x_);
+    cudaFreeHost(message_);
     cudaFreeHost(x_);
     cudaFreeHost(request_);
     sequence_ = nullptr;
     done_     = nullptr;
     y_        = nullptr;
+    message_x_ = nullptr;
+    message_  = nullptr;
     x_        = nullptr;
     request_  = nullptr;
 }
@@ -237,6 +248,8 @@ MoeCpuChannel CpuMissService::channel(int layer) const {
     out.status      = status_;
     out.heartbeat   = heartbeat_;
     out.sequence    = sequence_;
+    out.message     = message_;
+    out.message_x   = message_x_;
     out.layer       = layer;
     out.max_jobs    = options_.max_jobs;
     out.max_columns  = options_.max_columns;
@@ -288,6 +301,7 @@ void CpuMissService::serve() {
                             .a16_jobs   = options_.a16_requests,
                             .mxfp4      = options_.mxfp4,
                             .mxfp4_clamp = options_.mxfp4_clamp,
+                            .mxfp4_tall = options_.mxfp4 && !layers_.empty() && layers_.front().refs != nullptr,
                             .shape      = options_.shape,
                             .cpus       = options_.cpus});
         const std::size_t hidden = static_cast<std::size_t>(options_.shape.hidden);
@@ -330,6 +344,56 @@ void CpuMissService::serve() {
         constexpr auto kIdleQuiet               = std::chrono::milliseconds(20);
         constexpr auto kIdleDeep                = std::chrono::milliseconds(1000);
         bool idle                               = false;
+        // Waits for a message's words in [p, p + bytes), which land in any order; false when the service stops first.
+        const auto landed = [&](const void* p, std::size_t bytes) {
+            const auto* words = static_cast<const std::uint32_t*>(p);
+            for (std::uint32_t looks = 1;; ++looks) {
+                std::atomic_signal_fence(std::memory_order_seq_cst); // every look reads the memory
+                std::uint32_t missing = 0;
+                for (std::size_t i = 0; i < bytes / sizeof(std::uint32_t); ++i) { missing |= words[i] == kMissingWord ? 1U : 0U; }
+                if (missing == 0) { break; }
+                relax();
+                if (looks % 4096 == 0) {
+                    *volatile_beat = ++beat;
+                    if (stop_.load(std::memory_order_acquire)) { return false; }
+                }
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            return true;
+        };
+        const std::size_t x_column = sizeof(std::uint16_t) * hidden;
+        // The fields a message writes for itself, from layer to columns (its sequence stands in request_).
+        constexpr std::size_t kHeader = offsetof(MissRequest, columns) + sizeof(MissRequest::columns) - offsetof(MissRequest, layer);
+        // A message whose fields and used x columns have landed.
+        const auto message_landed = [&](const MissRequest& r, const std::uint16_t* x) {
+            if (!landed(&r.layer, kHeader)) { return false; }
+            if (r.jobs < 0 || r.jobs > jobs_ || r.columns < 0 || r.columns > kMessageColumns) {
+                throw std::runtime_error("a message of " + std::to_string(r.jobs) + " jobs and " + std::to_string(r.columns) + " columns");
+            }
+            const auto count = static_cast<std::size_t>(r.jobs);
+            if (!landed(r.expert, count * 4) || !landed(r.ncols, count * 4) || !landed(r.record, count * 8)) { return false; }
+            std::uint32_t used = 0;
+            for (std::size_t j = 0; j < count; ++j) {
+                const int columns = std::clamp(r.ncols[j], 0, kMaxCpuColumns);
+                if (!landed(r.column[j], static_cast<std::size_t>(columns) * 4)) { return false; }
+                for (int c = 0; c < columns; ++c) { used |= 1U << (r.column[j][c] & 31); }
+            }
+            for (int t = 0; t < kMessageColumns; ++t) {
+                if ((used >> t & 1U) != 0U && !landed(x + static_cast<std::size_t>(t) * hidden, x_column)) { return false; }
+            }
+            return true;
+        };
+        // Empties a served message for the one after the next (miss_request.h), once its unused columns have landed too.
+        const auto empty = [&](MissRequest& r, std::uint16_t* x) {
+            const std::size_t count = static_cast<std::size_t>(r.jobs), bytes = static_cast<std::size_t>(r.columns) * x_column;
+            if (!landed(x, bytes)) { return; }
+            std::memset(x, 0xFF, bytes);
+            std::memset(r.expert, 0xFF, count * sizeof(r.expert[0]));
+            std::memset(r.ncols, 0xFF, count * sizeof(r.ncols[0]));
+            std::memset(r.record, 0xFF, count * sizeof(r.record[0]));
+            std::memset(r.column, 0xFF, count * sizeof(r.column[0]));
+            std::memset(static_cast<void*>(&r.layer), 0xFF, kHeader);
+        };
         while (!stop_.load(std::memory_order_acquire)) {
             const std::uint32_t sequence = *volatile_sequence;
             *volatile_beat = ++beat;
@@ -352,7 +416,11 @@ void CpuMissService::serve() {
             }
             std::atomic_thread_fence(std::memory_order_acquire);
             seen = sequence;
-            const MissRequest& r = *request_;
+            const bool message = is_message(sequence);
+            const int buffer   = message_buffer(sequence);
+            MissRequest& r     = message ? message_[buffer] : *request_;
+            std::uint16_t* const x = message ? message_x_ + static_cast<std::size_t>(buffer) * kMessageColumns * hidden : x_;
+            if (message && !message_landed(r, x)) { break; }
             serving_layer        = r.layer;
             serving_jobs         = r.jobs;
             const Layer& layer   = layers_.at(static_cast<std::size_t>(r.layer));
@@ -368,6 +436,7 @@ void CpuMissService::serve() {
             for (int j = 0; j < count; ++j) {
                 CpuExpertJob& job = jobs[static_cast<std::size_t>(j)];
                 const auto expert = static_cast<std::uint64_t>(r.expert[j]);
+                job.refs = r.tiered == 0 && layer.refs != nullptr ? layer.refs + expert * hidden : nullptr;
                 // A tiered request's records are the tier's (tagged when compressed); the bank's may be CSF records.
                 if (r.tiered != 0) {
                     if (!tiered_record(job, reinterpret_cast<const std::uint8_t*>(r.record[j]))) {
@@ -407,7 +476,7 @@ void CpuMissService::serve() {
                     continue;
                 }
                 for (int c = 0; c < job.ncols; ++c) {
-                    job.x[c] = x_ + static_cast<std::size_t>(r.column[j][c]) * hidden;
+                    job.x[c] = x + static_cast<std::size_t>(r.column[j][c]) * hidden;
                     job.y[c] = y_ + (static_cast<std::size_t>(j) * kMaxCpuColumns + c) * hidden;
                 }
                 if (job.record != nullptr) {
@@ -452,6 +521,7 @@ void CpuMissService::serve() {
             *volatile_status = status;
             std::atomic_thread_fence(std::memory_order_release);
             *volatile_done = sequence;
+            if (message) { empty(r, x); }
             served_.fetch_add(1, std::memory_order_relaxed);
             experts_.fetch_add(static_cast<std::uint64_t>(count), std::memory_order_relaxed);
             serving_layer = -1;

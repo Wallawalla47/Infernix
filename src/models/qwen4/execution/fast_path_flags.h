@@ -15,6 +15,11 @@ struct ForwardFastPaths {
     // the call. Decode and verification keep the exact route. The Engine sets it (resident banks, the default route):
     // an offloaded bank's prompts take the exact limbs, and the reproducible route must not depend on the placement.
     bool expert_b16_prompt = false;
+    // Likewise without a name, the same class in decode and verification: a Program of resident NVFP4 W4A16 banks at Qwen4-35B-A3B's
+    // geometry computes their experts on BF16 tensor cores (ops::offloaded_moe::NarrowA16::kBf16) instead of in exact integers, in the
+    // calls whose jobs hold at most eight columns (up to 32 columns, moe_split_columns; wider ones stay exact). A column's bits do not
+    // depend on the call's width up to there. The reproducible route keeps the exact sums, which its prompt and replay calls give too.
+    bool expert_b16_decode = false;
     // The dense projections' fast-route flags of every call: q8-sliced-k (GDN q/k/v/z, GDN and QSA output),
     // fp8-a8-pair or fp8-a8-pair-block32 (recipe C's FP8 rows) and --a8-activations' GgmlA8 (a GGUF import's
     // calls of 1-31 columns). Each flag reaches only the problems that register it.

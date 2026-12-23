@@ -112,6 +112,9 @@ struct PrefixCacheConfig {
     std::filesystem::path ssd_directory;
     std::uint64_t ssd_write_bytes_per_hour = 0;
     std::filesystem::path ssd_kept_file;
+    // A device area of one image (LaneImages::image_bytes()), or null; unused where the lanes have windows. A capture copies
+    // the lane's image into it on the producer's stream and to the Host from there, so the lane waits for no bus transfer.
+    std::byte* capture_stage = nullptr;
     // An automatic Host tier's growth room (--host-context-mib auto with --ram-resize auto): the index is sized for this
     // many bytes, of which the start page-locks its size; a growth links the rest once RAM frees. 0: none.
     std::uint64_t host_ceiling_bytes = 0;
@@ -173,7 +176,7 @@ public:
     // Returns false when no slabs could be reserved for its claim (the capture is skipped).
     [[nodiscard]] bool capture(std::uint32_t lane, Capture&& capture, std::span<const runtime::prefix_cache::NodeRef> path,
                                cudaStream_t producer);
-    // The capture's copy-out event (recorded once the image and tail have been read); empty once it has landed.
+    // The event after which the lane may write its image and tail again; empty once the capture has landed.
     [[nodiscard]] std::span<const cudaEvent_t> capture_events(std::uint64_t id) const noexcept;
     // Orders the compute stream after every pending capture whose tail is one of `pages`, before those pages return to
     // the pool. Free once the copies have landed.
@@ -288,8 +291,12 @@ private:
         Capture capture;
         runtime::prefix_cache::HostImageReservation image;
         cudaEvent_t done = nullptr;
-        bool forgotten   = false; // forget_capture before it landed: published without a capture_result
+        cudaEvent_t read = nullptr; // a staged capture's: the lane and its tail page have been read, before `done`
+        bool forgotten   = false;   // forget_capture before it landed: published without a capture_result
+        [[nodiscard]] const cudaEvent_t& reusable() const noexcept { return read != nullptr ? read : done; }
     };
+    // How copy_image moves a lane's image: between lane and slabs, or a capture's two halves through `stage_`.
+    enum class ImagePath { Direct, LaneToStage, StageToHost };
     struct PendingWrite {
         std::vector<runtime::prefix_cache::NodeRef> nodes;
         cudaEvent_t done = nullptr;
@@ -319,7 +326,9 @@ private:
     void recycle(cudaEvent_t event) noexcept;
     // The lane's image between its device bytes and the image slabs, runs of consecutive slabs as one copy.
     // Returns the bytes it copied: what a snapshot at `frontier` needs of the image, whose other bytes stay unspecified.
-    std::size_t copy_image(std::uint32_t lane, std::span<const std::uint32_t> slabs, std::uint32_t frontier, bool to_host, cudaStream_t stream) const;
+    std::size_t copy_image(std::uint32_t lane, std::span<const std::uint32_t> slabs, std::uint32_t frontier, bool to_host, cudaStream_t stream,
+                           ImagePath path = ImagePath::Direct) const;
+    std::byte* stage_ = nullptr; // PrefixCacheConfig::capture_stage
     void finish_restore(RestoreBatch& batch) noexcept;
     // Before a capture takes `slabs` Host slabs (its image, its tail and its path's blocks): while the Host tier cannot
     // free them without losing unwritten content, lands the captures and block writes in flight (a snapshot is written

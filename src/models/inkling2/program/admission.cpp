@@ -17,6 +17,9 @@ RequestBasePlan ProgramImpl::plan_request(PreparedPrompt&& prompt, const runtime
         check_images(data->images, n);
         base->images = std::make_shared<const std::vector<PromptImage>>(std::move(data->images));
     }
+    if (!data->listings.empty()) {
+        base->listings = std::make_shared<const std::vector<std::vector<TokenId>>>(std::move(data->listings));
+    }
     base->tokens                          = std::move(data->token_ids);
     base->options                         = options;
     // A request that may not reuse history also publishes none. A background request (the Engine's idle next-turn
@@ -215,15 +218,22 @@ bool ProgramImpl::await_sibling(const BasePlanImpl& b, std::uint32_t reuse) {
 
 void ProgramImpl::index_copies(std::uint32_t index, std::size_t end) {
     if (proposers_.empty()) { return; }
-    Lane& lane                               = lanes_[index];
-    runtime::speculative::NgramProposer& proposer = *proposers_[index];
+    Lane& lane = lanes_[index];
     if (proposer_fresh_[index]) {
-        proposer.clear();
         proposer_fresh_[index] = false;
-        lane.ngram_indexed     = 0;
+        lane.ngram_indexed     = static_cast<decltype(lane.ngram_indexed)>(
+            runtime::speculative::begin_history(proposers_, index, lane.tokens, [&](std::size_t i) { return !lanes_[i].bound; }));
     }
+    runtime::speculative::NgramProposer& proposer = *proposers_[index];
     end = std::min(end, lane.tokens.size());
-    for (; lane.ngram_indexed < end; ++lane.ngram_indexed) { proposer.append(lane.tokens[lane.ngram_indexed]); }
+    if (lane.ngram_indexed >= end) { return; }
+    if (lane.listings && lane.ngram_indexed < lane.prompt_tokens && end >= lane.prompt_tokens) { // the prompt's end: its listings follow it
+        proposer.append(std::span<const TokenId>(lane.tokens).subspan(lane.ngram_indexed, lane.prompt_tokens - lane.ngram_indexed));
+        proposer.ingest_latest(*lane.listings, lane.tokens.size());
+        lane.ngram_indexed = lane.prompt_tokens;
+    }
+    proposer.append(std::span<const TokenId>(lane.tokens).subspan(lane.ngram_indexed, end - lane.ngram_indexed));
+    lane.ngram_indexed = static_cast<decltype(lane.ngram_indexed)>(end);
 }
 
 BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runtime::LaneId lane_id, const SourceCandidate& source, ResumeState* resume) {
@@ -309,6 +319,7 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
             lane               = Lane{};
             lane.tokens        = base.impl_->tokens;
             lane.images        = base.impl_->images;
+            lane.listings      = base.impl_->listings;
             lane.prompt_tokens = base.impl_->summary.prompt_tokens;
             lane.options       = base.impl_->options;
             lane.constraint    = base.impl_->constraint;
@@ -341,7 +352,8 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
         lane.processed = 0;
         lane.replay    = false;
         // The lane's proposer indexes this request's history from its start (a resumed one's too: its pause kept no
-        // proposer), emptied at its first indexing (index_copies), which a call's device time hides.
+        // proposer), or from where a free lane's last history stops being its beginning, at its first indexing (index_copies), which a
+        // call's device time hides.
         lane.ngram_indexed = 0;
         if (!proposers_.empty()) { proposer_fresh_[idx] = true; }
         set_gate_byte(idx, lane.gate == Lane::Gate::Cut); // a resumed Cut request is cut from its first call

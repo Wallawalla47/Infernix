@@ -119,6 +119,8 @@ public:
         std::size_t bytes = 0;
     };
     [[nodiscard]] std::vector<LanePlane> lane_planes() const;
+    // lane_planes()' bytes: a key and a value a position of the window, in each layer.
+    static constexpr std::size_t kLaneRingBytes = std::size_t{2} * kDraftLayers * kTargetWindow * kDraftKvWidth * sizeof(std::uint16_t);
     [[nodiscard]] std::size_t ring_bytes() const noexcept { return ring_bytes_; }
     [[nodiscard]] std::size_t allocated_bytes() const noexcept { return memory_.bytes; }
 

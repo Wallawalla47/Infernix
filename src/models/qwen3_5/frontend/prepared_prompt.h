@@ -154,8 +154,8 @@ struct PreparedPromptData {
     std::vector<TokenId> ngram_boundaries;
     std::vector<runtime::speculative::NgramSourceView> ngram_archive_sources;
     std::shared_ptr<const runtime::speculative::NgramSnapshot> ngram_snapshot;
-    // The request's live ngram index over token_ids and ngram_sources, present whenever ngram
-    // drafting is enabled. Preparation builds it so admission only moves it into the request.
+    // The request's live ngram index over token_ids and ngram_sources, present with
+    // FrontendOptions::ngram_index_enabled. Preparation builds it so admission only moves it into the request.
     PreparedNgramIndexSlot ngram_index;
     // Hybrid prefix-cache lookup keys over token_ids (program/prefix/block_keys.h): one chained
     // hash per full 64-token block and, with media, one cumulative Vision key per block.

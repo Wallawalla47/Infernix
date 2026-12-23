@@ -1,5 +1,6 @@
 add_library(infernix_text STATIC
   unicode.cpp
+  encoded_span_cache.cpp
   tokenizer.cpp
   ${PROJECT_SOURCE_DIR}/third_party/utf8proc/utf8proc.c
 )

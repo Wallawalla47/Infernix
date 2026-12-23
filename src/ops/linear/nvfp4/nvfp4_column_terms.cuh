@@ -32,7 +32,8 @@ inline Nvfp4A4Operands nvfp4_column_terms_operands(const Weight& w, const Nvfp4C
             layout,
             x.terms,
             x.code_plane,
-            x.scale_plane};
+            x.scale_plane,
+            w.streamed};
 }
 
 template <int K, int BlockTokens, int BlockRows, int BlockK, int WarpsTokens, int WarpsRows, int Stages, int PerSm, int Terms = kNvfp4ColumnTerms>

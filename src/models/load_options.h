@@ -41,6 +41,8 @@ struct LoadOptions {
     // and are read in place by the SSD expert tier (Flash-Next design §19.3.7) instead of being
     // pinned in host memory.
     bool stream_experts = false;
+    // Mistral 5: the routed experts' down matrices are in the load's tall form (ops/offloaded_sparse_moe/mxfp4_tall.h).
+    bool tall_experts = false;
     // Qwen4 whose routed expert banks fit the device beside everything else (Qwen4-35B-A3B; the Engine decides it):
     // the banks are bound device-resident, every expert read in place from VRAM, with no expert cache, host bank, CPU
     // engine or SSD tier (the Program's resident expert mode).
@@ -66,12 +68,11 @@ struct LoadOptions {
     // an adapter module that moves the call's other columns to another kernel is refused.
     bool dynamic_lora_invariant = false;
     // Qwen4: the artifact's 2-bit screens (--screen-heads), each bound when present for its consumer (an
-    // artifact without them loads as before): the MTP or DSpine2 drafter's proposal head (Generation with
-    // --lm-head-draft; a DFlash2 companion leaves it unbound) and the LM head (Generation with fast paths, where
-    // screened-lm-head may be selected; the Qwen4 instance clears it with a KV format where the path is qualified in
-    // no configuration).
-    // screened_lm_head (the fast path asked for as a candidate) needs the LM head's screen: an artifact
-    // without it is refused.
+    // artifact without them loads as before): the MTP, DFlash2 or DSpine2 drafter's proposal head (Generation with
+    // --lm-head-draft) and the LM head (Generation with fast paths, where screened-lm-head may be selected; the Qwen4
+    // instance clears it with a KV format where the path is qualified in no configuration).
+    // screened_lm_head: Qwen4, the fast path asked for as a candidate: an artifact without the LM head's screen is
+    // refused. Inkling 2, where the path runs: the load fits the head's screen.
     bool proposal_head_screen = false;
     bool lm_head_screen       = false;
     bool screened_lm_head     = false;
@@ -79,8 +80,8 @@ struct LoadOptions {
     // is a row-split q8_g32_fp16 one (models::qwen4::fits_head_screen): set by the Qwen4 instance only where
     // screened-lm-head will run (asked for, or qualified in the configuration), so no unused screen takes VRAM.
     bool fit_lm_head_screen = false;
-    // EngineOptions::head_screens: false binds and fits no head screen (Qwen4's above, and the Qwen3.5 drafter's
-    // screened full head).
+    // EngineOptions::head_screens: false binds and fits no head screen (Qwen4's above, the Qwen3.5 drafter's
+    // screened full head, and Inkling 2's).
     bool head_screens = true;
     // Qwen3.5 and Inkling 2 (EngineOptions::embedding_host): the token embedding stays in pinned host memory,
     // gathered zero-copy, as an artifact with offloaded experts already keeps it.
@@ -197,6 +198,7 @@ struct LoadOptions {
             .proposal_head_screen     = architecture == Architecture::Qwen4 &&
                                     options.purpose == EnginePurpose::Generation &&
                                     (options.speculative.backend == SpeculativeBackend::Mtp ||
+                                     options.speculative.backend == SpeculativeBackend::DFlash2 ||
                                      !options.speculative.draft_model.empty()) &&
                                     options.speculative.proposal_head == ProposalHead::Optimized && options.head_screens,
             .lm_head_screen           = architecture == Architecture::Qwen4 &&

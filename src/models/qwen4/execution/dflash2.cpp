@@ -11,6 +11,7 @@
 #include "infernix/ops/ggml_linear.h"
 #include "infernix/ops/prepare_masked_block.h"
 #include "infernix/ops/projection_fp32.h"
+#include "infernix/ops/screened_head.h"
 #include "infernix/ops/speculative_round.h"
 
 #include <algorithm>
@@ -26,6 +27,9 @@ std::int32_t dim(std::uint64_t v) { return static_cast<std::int32_t>(v); }
 
 // The drafter's top-16 candidates per position (the selector's lattice).
 constexpr std::int32_t kCandidates = 16;
+
+// A screened proposal's rows: the screen's 64 best, whatever lies near the first, since the selector's pairs can lift a low one.
+constexpr ops::ScreenedHeadPolicy kCandidatePolicy{.margin = 1000.0F, .rescored = 64};
 
 // Token rows: BF16 (packed at load or not), or a GGUF import's IQ4_XS rows decoded exactly (as Forward embeds them).
 void embed_tokens(const Tensor& ids, const Weight& table, Tensor& out, cudaStream_t s, std::uint32_t* error) {
@@ -131,7 +135,11 @@ void DFlash2::head_candidates(const Tensor& hidden, Tensor& ids, Tensor& scores)
     const std::int32_t columns = hidden.ne[1];
     const auto& head           = parameters_.draft_head;
     if (config_.fused_head) {
-        if (head_ == ProposalHead::Optimized) {
+        if (head_ == ProposalHead::Optimized && head.screen && ops::screened_head_width(head.rows->weight.k) &&
+            columns <= ops::kScreenedHeadMaxColumns) {
+            ops::screened_head_candidates(hidden, head.rows->weight, *head.screen, kCandidatePolicy, head.token_ids, ids, scores,
+                                          work_, s);
+        } else if (head_ == ProposalHead::Optimized) {
             ops::linear_topk(hidden, head.rows->weight, head.token_ids, ids, scores, work_, s);
         } else {
             ops::linear_topk(hidden, parameters_.output_head_weight->weight,
@@ -273,6 +281,10 @@ std::size_t DFlash2::workspace_bytes(const TextConfig& text, const DFlash2Config
     if (config.fused_head) {
         head = ops::linear_topk_workspace_capacity_bytes(config.head_rows == 131072U ? QType::Q4_G64_FP16 : kQ8,
                                                          dim(config.head_rows), dim(H), 1, dim(masks));
+        if (config.head_rows == 131072U) {
+            head = std::max(head, ops::screened_head_workspace_bytes(dim(config.head_rows), ops::kScreenedHeadMaxColumns,
+                                                                     kCandidatePolicy));
+        }
     } else {
         // The FP32 logits, then either the GGUF head's decode scratch or logits_topk's selection scratch (the
         // projection's scratch is released before the selection allocates).

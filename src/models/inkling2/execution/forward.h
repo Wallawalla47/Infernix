@@ -126,6 +126,9 @@ struct ForwardBuffers {
     // (5, 23, 41) and its final-normed state, BF16 [columns][4][H]; null without the drafter.
     std::uint16_t* features = nullptr;
     float* logits = nullptr;          // [columns][V]
+    // head() through the screen (Forward::set_screened): the Op's workspace and the rows it keeps of each of sixteen columns.
+    std::uint8_t* screen        = nullptr;
+    std::int32_t* screen_counts = nullptr;
     // The experts' scratch: prompt calls' (carved for the prompt activation at the forward's capacity) and decode and
     // verify calls' (carved for A16 at kMaxForwardColumns; the same workspace when prompts run A16 too).
     ops::w4a4_moe::Workspace moe;
@@ -204,6 +207,11 @@ public:
     // in row r of buffers().logits for columns[r]: a prompt call of several lanes, each lane's last column. It moves
     // those columns' final hidden rows to rows 0.., overwriting the rows before them.
     void head_rows(std::span<const std::int32_t> columns, cudaStream_t stream);
+    // While set, head() goes through the 2-bit screen of the target's head (Model::head_screen, which must hold one): of a column, the
+    // rows kHeadScreenPolicy keeps carry the head's own logits and every other row -infinity.
+    void set_screened(bool screened) noexcept { screened_ = screened; }
+    // That form of columns [first, first + count) of a call whose head ran whole over every column: logits row c is column c's.
+    void screened_columns(std::int32_t first, std::int32_t count, cudaStream_t stream);
     // The head's raw products W_head x (FP32, no softcap) of `count` BF16 rows x [count][H] (at most
     // kMaxForwardColumns) into out [count][V]: the DSpark drafter's base logits. With x8 (count 8-bit input rows of
     // ops::inkling2::projection_a8_column_words(H) words) a Q8 head runs on 8-bit inputs: tensor cores at the block's
@@ -271,6 +279,7 @@ private:
     // Columns [from, from + columns) (-1: through the last) of x through w.
     void project(const std::uint16_t* x, const Weight& w, void* out, bool fp32, cudaStream_t stream,
                  std::int32_t from = 0, std::int32_t columns = -1) const;
+    void screened(const std::uint16_t* x, std::int32_t count, float* out, cudaStream_t stream);
     // A visit's conv ring (kind: 0 K input, 1 V input, 2 W_o output, 3 MLP output), with its history on a wide call.
     [[nodiscard]] ops::inkling2::Ring ring(const StateView& s, std::uint32_t visit, int kind) const;
     [[nodiscard]] ops::inkling2::ColumnMap column_map() const;
@@ -303,6 +312,8 @@ private:
     bool prompt_pv16_        = false;
     bool prompt_int8_scores_ = false;
     bool bf16_logits_        = false;
+    bool screened_           = false;
+    std::unique_ptr<WorkspaceArena> screen_work_; // over ForwardBuffers::screen
     ops::inkling2::KvCodec window_codec_ = ops::inkling2::KvCodec::Bf16;
     std::int32_t max_groups_ = 0;
     std::int32_t staging_pages_ = 0;
@@ -350,9 +361,9 @@ public:
 private:
     // The prefetch's two side streams and the events that fork and join them (created with the forward).
     struct SideStreams {
-        cudaStream_t guess = nullptr, prefetch = nullptr;
-        cudaEvent_t x = nullptr, k2 = nullptr, guessed = nullptr, join_guess = nullptr, join_prefetch = nullptr;
-        bool forked_guess = false, forked_prefetch = false; // the current call's
+        cudaStream_t guess = nullptr, prefetch = nullptr, ahead = nullptr;
+        cudaEvent_t x = nullptr, k2 = nullptr, guessed = nullptr, experts = nullptr, join_guess = nullptr, join_prefetch = nullptr, join_ahead = nullptr;
+        bool forked_guess = false, forked_prefetch = false, forked_ahead = false; // the current call's
         SideStreams();
         SideStreams(const SideStreams&)            = delete;
         SideStreams& operator=(const SideStreams&) = delete;

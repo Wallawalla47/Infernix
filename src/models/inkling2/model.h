@@ -85,11 +85,13 @@ public:
     }
     [[nodiscard]] std::uint64_t device_weight_bytes() const noexcept {
         return backing_.stats().device_capacity_bytes + packed_.storage.bytes + q8_.storage.bytes +
-               (draft_head_ ? draft_head_->storage.bytes : 0) +
+               (draft_head_ ? draft_head_->storage.bytes : 0) + (head_screen_ ? head_screen_->storage.bytes : 0) +
                (draft_backing_ ? draft_backing_->stats().device_capacity_bytes : 0);
     }
     // --lm-head-draft: the drafter's shortlist tables, built at load.
     [[nodiscard]] const std::optional<DraftHead>& draft_head() const noexcept { return draft_head_; }
+    // The target head's 2-bit screen, for DFlash2 drafts from the whole vocabulary; empty otherwise.
+    [[nodiscard]] const std::optional<HeadScreen>& head_screen() const noexcept { return head_screen_; }
     // The matrices packed to bf16_p12 at load (LoadOptions::pack_bf16), which the bound views address.
     [[nodiscard]] const PackedWeights& packed() const noexcept { return packed_; }
     // The matrices converted to 8-bit weights at load (LoadOptions::q8_weights), which the bound views address.
@@ -114,6 +116,7 @@ private:
     PackedWeights packed_;
     Q8Weights q8_;
     std::optional<DraftHead> draft_head_;
+    std::optional<HeadScreen> head_screen_;
     Config config_;
     LoadOptions options_;
     TextWeights weights_;

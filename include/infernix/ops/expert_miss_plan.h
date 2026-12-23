@@ -18,9 +18,10 @@
 
 namespace infernix::ops::offloaded_moe {
 
-// Pinned mapped cost rates read by the planner (`cpu_plan_body`). Initialized from the engine's startup link probe
+// The cost rates the planner (`cpu_plan_body`) reads at a fixed address. Initialized from the engine's startup link probe
 // (times the link factor, runtime/expert_offload/mult_miss_controller.h) and settled CPU rates; between rounds (off
-// --reproducible), `pcie_expert_us` is scaled from `CpuMissService::speed_ratio()` without graph re-capture.
+// --reproducible), `pcie_expert_us` is scaled from `CpuMissService::time_ratio()`. Keep them in device memory: every layer's
+// plan reads them, and a read over the link waits behind the expert copies there (Flash-Next: up to 15 us a layer).
 struct alignas(64) MissCostParams {
     float         pcie_expert_us;         // link cost of one staged expert record
     float         gpu_mma_per_col_us;     // marginal GPU compute per routed column
@@ -29,7 +30,7 @@ struct alignas(64) MissCostParams {
     std::uint16_t max_cpu_jobs;           // 0: channel's cap; else upper bound on CPU jobs
     std::uint16_t max_cpu_job_columns;    // 0: channel's max_job_columns (<= 8)
     std::uint16_t max_forced_cpu_jobs;    // 0: the job cap; else the cap of the misses outside pinned RAM
-    std::uint16_t pad;                    // keeps every byte of the mapped line written
+    std::uint16_t pad;                    // no byte of the line stays unwritten
 };
 static_assert(sizeof(MissCostParams) == 64);
 

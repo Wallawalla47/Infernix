@@ -28,6 +28,10 @@ inline constexpr int kSpeculativeTreeMaxPathLength = 16;
  * first_child/next_sibling (-1 terminates); a main column's main-chain child is its first child,
  * and sibling_index is a column's position among its siblings.
  *
+ * In a free tree (SpeculativeTreeShape::free_chain) no column range is the main chain and main_depth is 0: columns are
+ * numbered in the order they were chosen, so a path's columns still ascend and the first w columns are the tree a budget
+ * of w would have given.
+ *
  * paths lists every root-to-leaf column sequence in increasing leaf column order, so the main
  * chain is path 0. A column belongs to the first path that contains it: path p owns
  * path_columns[p][owned_from[p] .. path_length[p]-1].
@@ -70,7 +74,7 @@ static_assert(sizeof(SpeculativeTreeRow) % sizeof(std::int32_t) == 0);
 
 /**
  * Static limits of an engine's tree rounds: every tree row verifies at most `nodes` columns
- * (2+main_depth .. kSpeculativeTreeMaxNodes) whose leaves number at most `paths`
+ * (2+main_depth .. kSpeculativeTreeMaxNodes, a free tree 2 .. kSpeculativeTreeMaxNodes) whose leaves number at most `paths`
  * (1..kSpeculativeTreeMaxPaths). main_depth is the drafter's proposal count K (1..15).
  */
 struct SpeculativeTreeShape {
@@ -80,6 +84,10 @@ struct SpeculativeTreeShape {
     // Sampled tree rows are built for UniVer verification (SpeculativeTreeRow::transport; the
     // univer-trees fast path) instead of by without-replacement draws. Greedy rows are unchanged.
     bool transport = false;
+    // The main chain competes for its columns: every column is chosen best first, so `nodes` columns hold the likeliest
+    // proposals of the whole block, one long chain on predictable text and side branches elsewhere. A row whose extent is
+    // below the tree's verifies its chain. Not with transport.
+    bool free_chain = false;
 };
 
 /** Throws std::invalid_argument unless the shape is within the limits above. */
@@ -148,8 +156,8 @@ void speculative_prepare_tree_verify_inputs(const Tensor& anchors, const Tensor&
  *
  * Outputs follow speculative_accept_sparse_drafts along the accepted path c_0=0,c_1..c_A:
  * licensed_tokens[0:A] = drafts[c_i-1], then the terminal token; accepted_path[i,b] = c_i for
- * i<=A and -1 beyond; accepted_branch[b] is the first i with c_i != i when the path leaves the main
- * chain (its drafts i..A lie on a side branch), 0 when it stays on it, and -1 for a chain row.
+ * i<=A and -1 beyond; accepted_branch[b] is the first i whose column c_i is not its parent's first child when the path
+ * leaves the main chain there (its drafts i..A lie on a side branch), 0 when it stays on it, and -1 for a chain row.
  * Non-finite logits are reported as speculative_accept_sparse_drafts reports them, over the
  * path's columns c_0..c_A.
  */
@@ -170,8 +178,8 @@ void speculative_accept_sparse_tree(const Tensor& target_tokens, const Tensor& l
  * layers*rows_per_layer. Row b of a layer is outer index layer*rows_per_layer+r, with r =
  * row_outer[b] when row_outer (I32 [B]) is given and r = b otherwise. For each row b and each i
  * in [1, accepted_drafts[b]] with c = accepted_path[i,b] != i, column c is copied onto column i.
- * Every such c lies after the main chain and every i within it, so sources and destinations are
- * disjoint. accepted_path is I32 [W,B]; inner*element size must be a multiple of 16 bytes.
+ * A path's columns ascend and c >= i, so copying in the order of i overwrites no column still to be read.
+ * accepted_path is I32 [W,B]; inner*element size must be a multiple of 16 bytes.
  */
 void speculative_tree_compact_columns(Tensor& data, std::int32_t rows_per_layer,
                                       const Tensor& row_outer, const Tensor& accepted_path,

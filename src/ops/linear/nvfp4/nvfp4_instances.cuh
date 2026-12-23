@@ -11,8 +11,11 @@ using Nvfp4SlicedInstance =
                                     ? 2
                                     : 1),
                                Cache::ca, Cache::cg, Nvfp4ActivationStage::PaddedZero, Stages>;
-// Several row tiles a block, each row in the one-tile instance's reduction order.
-template <int Tokens, int Warps, int Stages, int RowTiles, int PerSm>
+// RowTiles rows of 16 a block over one copy of the activations, each in the one-tile instance's reduction order. From about eight
+// columns a tile reads more activations from the L2 cache than weights from the memory (at 16 columns 16 KB a K block of 512
+// beside 4.6 KB), which held one-tile blocks to 0.8-1.1 TB/s; two or four tiles a block read them half or a quarter as often. Not
+// for parents so short that the blocks no longer fill the SMs. WeightStages > Stages: split copies (nvfp4_schedule.cuh).
+template <int Tokens, int Warps, int Stages, int RowTiles, int PerSm, int WeightStages = Stages>
 using Nvfp4SlicedRowsInstance = Nvfp4A16SlicedKMmaSchedule<Warps, Tokens, PerSm, Cache::ca, Cache::cg, Nvfp4ActivationStage::PaddedZero,
-                                                           Stages, RowTiles>;
+                                                           Stages, RowTiles, WeightStages>;
 } // namespace infernix::ops::detail

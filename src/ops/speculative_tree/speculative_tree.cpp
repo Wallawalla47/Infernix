@@ -10,9 +10,12 @@ void validate_speculative_tree_shape(SpeculativeTreeShape shape) {
     if (shape.main_depth < 1 || shape.main_depth > kSpeculativeTreeMaxPathLength - 1) {
         throw std::invalid_argument("speculative tree: main depth must be in [1,15]");
     }
-    if (shape.nodes < shape.main_depth + 2 || shape.nodes > kSpeculativeTreeMaxNodes) {
+    if (shape.free_chain && shape.transport) {
+        throw std::invalid_argument("speculative tree: a transport tree keeps its whole main chain");
+    }
+    if (shape.nodes < (shape.free_chain ? 2 : shape.main_depth + 2) || shape.nodes > kSpeculativeTreeMaxNodes) {
         throw std::invalid_argument(
-            "speculative tree: nodes must exceed the main chain and be at most 32");
+            "speculative tree: nodes must exceed the main chain (a free tree's: at least 2) and be at most 32");
     }
     if (shape.paths < 2 || shape.paths > kSpeculativeTreeMaxPaths) {
         throw std::invalid_argument("speculative tree: paths must be in [2,8]");

@@ -83,6 +83,10 @@ ProgramLayout plan_program(const ProgramSpec& spec) {
         plan.taps = layout.add(DFlash2Drafter::kFeatureRowBytes * std::max(spec.chunk, columns), 256, "Muse drafter features");
     }
     plan.winners = layout.add(sizeof(ops::HeadWinner) * columns, 256, "Muse head winners");
+    if (spec.snapshots) {
+        plan.capture_stage = layout.add(kRingLaneBytes + (spec.drafts != 0 ? DFlash2Drafter::kLaneRingBytes : 0), 256,
+                                        "Muse snapshot on its way to the Host");
+    }
     if (!rows.empty()) { plan.moves = layout.add(sizeof(kernels::RowMoves) * kMaxLanes * (kMaxLaneColumns / kernels::kMoveRows), 256, "Muse row moves"); }
     plan.call_words       = layout.add_tensor(DType::I32, {static_cast<int>(CallWords::node_words(columns))}, 256, "Muse decode call words");
     plan.prompt_words     = layout.add_tensor(DType::I32, {static_cast<int>(CallWords::words(spec.chunk))}, 256, "Muse prompt call words");
@@ -515,8 +519,8 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         pins.release(); // the lane's path holds them now
     }
     if (!indexes_.empty()) {
-        indexes_[id.value]->clear();
-        next.indexed = 0;
+        next.indexed     = 0;
+        next.fresh_index = true;
     }
     // From the first binding on: a resume goes on with its request's record. Last, since the restore can throw.
     static_cast<runtime::paged_prefix::Publication&>(next.prefix) =

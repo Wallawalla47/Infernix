@@ -13,29 +13,38 @@
 // of the M host-memory misses, the SSD-only misses of at most max_job_columns columns first up to the
 // cap, then want = min(cap - n, M - M / d) host-memory ones, the fewest-column ones first and in job
 // order within a width; the chosen jobs flagged 1 (tail-skipped ones 2), listed in call->job and the
-// request (expert, record, width, columns by their index); every x column published at its index
-// (whether or not the call has CPU jobs); the request's header and sequence. Every byte of the mapped request,
-// the published x columns, cpu_flags and the call's bookkeeping must equal it exactly, in both runs.
+// request (expert, record, width, columns by their index); with a CPU job every x column at its index in the
+// message's buffer, its header, and the sequence in the channel's request; without one nothing at all. Every byte of the
+// mapped buffers, cpu_flags and the call's bookkeeping must equal it exactly, in both runs.
 // Where both runs produced the same dispatch (always at one column), their bytes are compared directly.
+//
+// The host's side of a message (CpuMissService) against a device that writes its words in any order: test_messages.
 
 #include "ops/op_family.h"
 #include "infernix/ops/offloaded_sparse_moe.h"
+#include "ops/offloaded_moe_fixtures.h"
 #include "ops/offloaded_sparse_moe/cpu/miss_request.h"
+#include "ops/offloaded_sparse_moe/cpu/miss_service.h"
+#include "ops/offloaded_sparse_moe/cpu/w4a4_expert.h"
 #include "ops/offloaded_sparse_moe/cuda/wide_expert.h"
 #include "ops/op_tester.h"
 
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <random>
 #include <string>
+#include <thread>
 #include <vector>
 
-namespace moe = infernix::ops::offloaded_moe;
+namespace fixtures = infernix::test::offloaded_moe;
+namespace moe      = infernix::ops::offloaded_moe;
 using infernix::DType;
 using infernix::Tensor;
 using infernix::test::cuda_check;
@@ -99,7 +108,7 @@ struct Case {
 
 // What one run left in the buffers.
 struct Run {
-    std::vector<std::uint8_t> request, x, flags, call, routing;
+    std::vector<std::uint8_t> request, messages, x, flags, call, routing; // messages and x: both buffers
     std::vector<std::int32_t> counts, offsets, entries, jobs;
     std::int32_t job_count = 0;
     std::uint32_t sequence_before = 0;
@@ -114,6 +123,7 @@ void oracle(const Geometry& g, const Case& k, int columns, int max_jobs, const s
     const int shared_first  = g.shared_job ? columns * K : 0x7FFFFFFF;
     const auto& ch          = k.channel;
     want.request.assign(sizeof(moe::MissRequest), kRequestFill);
+    want.messages.assign(run.messages.size(), kRequestFill);
     want.x.assign(run.x.size(), kXFill);
     std::vector<std::int32_t> flags(static_cast<std::size_t>(max_jobs), 0);
     PlanCall call;
@@ -165,13 +175,19 @@ void oracle(const Geometry& g, const Case& k, int columns, int max_jobs, const s
         }
     }
     call.jobs = static_cast<std::int32_t>(chosen.size());
-    // The fused route publishes every x column at its own index, whether or not the call has CPU jobs.
-    const std::size_t row = static_cast<std::size_t>(g.shape.hidden) * sizeof(std::uint16_t);
-    std::memcpy(want.x.data(), x.data(), static_cast<std::size_t>(columns) * row);
     if (chosen.empty()) {
         call.pending = 0;
     } else {
-        auto* request = reinterpret_cast<moe::MissRequest*>(want.request.data());
+        // A message: every x column at its own index in the message's buffer, a word that would read as missing as two other NaNs;
+        // the fields beside it, and the sequence in the channel's request.
+        const std::uint32_t sequence = moe::next_request(run.sequence_before, true);
+        const auto buffer            = static_cast<std::size_t>(moe::message_buffer(sequence));
+        const std::size_t row        = static_cast<std::size_t>(g.shape.hidden) * sizeof(std::uint16_t);
+        std::vector<std::uint32_t> words(static_cast<std::size_t>(columns) * row / sizeof(std::uint32_t));
+        std::memcpy(words.data(), x.data(), static_cast<std::size_t>(columns) * row);
+        for (auto& w : words) { w = w == moe::kMissingWord ? 0x7FFF7FFFU : w; }
+        std::memcpy(want.x.data() + buffer * moe::kMessageColumns * row, words.data(), static_cast<std::size_t>(columns) * row);
+        auto* request = reinterpret_cast<moe::MissRequest*>(want.messages.data()) + buffer;
         const auto column_of = [&](int entry) { return moe::wide::entry_column(entry, K, shared_first); };
         for (std::size_t s = 0; s < chosen.size(); ++s) {
             const int j = chosen[s], e = run.jobs[j];
@@ -187,11 +203,10 @@ void oracle(const Geometry& g, const Case& k, int columns, int max_jobs, const s
         request->jobs   = static_cast<std::int32_t>(chosen.size());
         request->tiered = k.table.empty() ? 0 : 1;
         request->a8     = 0; // these banks have no 8-bit activation route
-        request->a16    = g.activation == moe::ExpertActivation::kA16 ? 1 : 0;
-        std::uint32_t sequence = run.sequence_before + 1U;
-        if (sequence == 0) { sequence = run.sequence_before + 2U; }
-        request->sequence = sequence;
-        call.pending      = static_cast<std::int32_t>(sequence);
+        request->a16     = g.activation == moe::ExpertActivation::kA16 ? 1 : 0;
+        request->columns = columns;
+        reinterpret_cast<moe::MissRequest*>(want.request.data())->sequence = sequence;
+        call.pending = static_cast<std::int32_t>(sequence);
     }
     want.flags.resize(flags.size() * sizeof(std::int32_t));
     std::memcpy(want.flags.data(), flags.data(), want.flags.size());
@@ -239,15 +254,17 @@ void test_geometry(const Geometry& g, int columns, int cases, std::uint32_t seed
         std::memset(p, 0, bytes);
         return p;
     };
-    auto* request = static_cast<moe::MissRequest*>(mapped(sizeof(moe::MissRequest)));
-    const std::size_t x_bytes = sizeof(std::uint16_t) * H * columns; // at most `columns` columns are published
-    auto* cx   = static_cast<std::uint16_t*>(mapped(sizeof(std::uint16_t) * H * moe::kMaxCpuXColumns));
+    auto* request  = static_cast<moe::MissRequest*>(mapped(sizeof(moe::MissRequest)));
+    auto* messages = static_cast<moe::MissRequest*>(mapped(sizeof(moe::MissRequest) * moe::kMessageBuffers));
+    const std::size_t x_bytes = sizeof(std::uint16_t) * H * moe::kMessageColumns * moe::kMessageBuffers;
+    auto* mx   = static_cast<std::uint16_t*>(mapped(x_bytes));
+    auto* cx   = static_cast<std::uint16_t*>(mapped(64)); // the large requests' x: never written here
     auto* cy   = static_cast<std::uint16_t*>(mapped(64));
     auto* done = static_cast<std::uint32_t*>(mapped(64));
     std::uint32_t* d_sequence = nullptr;
     cuda_check(cudaMalloc(&d_sequence, sizeof(std::uint32_t)), "cudaMalloc");
-    // Start near the wrap, so that the counter's skip of 0 is crossed.
-    const std::uint32_t start = 0xFFFFFFFFU - static_cast<std::uint32_t>(cases / 2);
+    // Start near the wrap, so that the number's step over it is crossed.
+    const std::uint32_t start = (0x7FFFFFFFU - static_cast<std::uint32_t>(cases / 2)) << 1U;
     cuda_check(cudaMemcpy(d_sequence, &start, sizeof(start), cudaMemcpyHostToDevice), "cudaMemcpy");
 
     std::normal_distribution<float> normal(0.0F, 1.0F);
@@ -269,6 +286,11 @@ void test_geometry(const Geometry& g, int columns, int cases, std::uint32_t seed
         cuda_check(cudaMemcpy(d_logits, logits.data(), logits.size() * sizeof(float), cudaMemcpyHostToDevice), "cudaMemcpy");
         std::vector<std::uint16_t> x(static_cast<std::size_t>(H) * columns);
         for (auto& v : x) { v = static_cast<std::uint16_t>(rng()); }
+        for (int n = 0; n < 5; ++n) { // words of all ones, and halves of one
+            const int at  = 2 * pick(0, H * columns / 2 - 1);
+            x[at]         = 0xFFFF;
+            x[at + n % 2] = 0xFFFF;
+        }
         cuda_check(cudaMemcpy(d_x, x.data(), x.size() * sizeof(std::uint16_t), cudaMemcpyHostToDevice), "cudaMemcpy");
 
         Case k;
@@ -288,6 +310,8 @@ void test_geometry(const Geometry& g, int columns, int cases, std::uint32_t seed
         k.tail_skip_rank = unit(rng) < 0.2 ? pick(1, K - 1) : 0;
         auto& ch         = k.channel;
         ch.request       = request;
+        ch.message       = messages;
+        ch.message_x     = mx;
         ch.x             = cx;
         ch.y             = cy;
         ch.done          = done;
@@ -342,8 +366,9 @@ void test_geometry(const Geometry& g, int columns, int cases, std::uint32_t seed
             source.shared_record  = g.shared_job ? d_dummy : nullptr;
             source.tail_skip_rank = k.tail_skip_rank;
             source.cpu            = ch;
-            std::memset(request, kRequestFill, sizeof(moe::MissRequest));
-            std::memset(cx, kXFill, x_bytes);
+            std::memset(static_cast<void*>(request), kRequestFill, sizeof(moe::MissRequest));
+            std::memset(static_cast<void*>(messages), kRequestFill, sizeof(moe::MissRequest) * moe::kMessageBuffers);
+            std::memset(mx, kXFill, x_bytes);
             cuda_check(cudaMemset(layout.cpu_flags, kFlagFill, sizeof(std::int32_t) * max_jobs), "cudaMemset");
             cuda_check(cudaMemset(layout.cpu_call, kCallFill, moe::wide::kCpuCallBytes), "cudaMemset");
             Run& run = runs[arm];
@@ -363,7 +388,9 @@ void test_geometry(const Geometry& g, int columns, int cases, std::uint32_t seed
             check(planned, std::string(g.name) + ": decode and verification widths take the fused plan");
             run.request.assign(reinterpret_cast<const std::uint8_t*>(request),
                                reinterpret_cast<const std::uint8_t*>(request) + sizeof(moe::MissRequest));
-            run.x.assign(reinterpret_cast<const std::uint8_t*>(cx), reinterpret_cast<const std::uint8_t*>(cx) + x_bytes);
+            run.messages.assign(reinterpret_cast<const std::uint8_t*>(messages),
+                                reinterpret_cast<const std::uint8_t*>(messages + moe::kMessageBuffers));
+            run.x.assign(reinterpret_cast<const std::uint8_t*>(mx), reinterpret_cast<const std::uint8_t*>(mx) + x_bytes);
             run.flags = host_copy(reinterpret_cast<const std::uint8_t*>(layout.cpu_flags), sizeof(std::int32_t) * max_jobs);
             run.call  = host_copy(static_cast<const std::uint8_t*>(layout.cpu_call), moe::wide::kCpuCallBytes);
             const auto ids     = host_copy(reinterpret_cast<const std::uint8_t*>(d_ids), sizeof(std::int32_t) * routed);
@@ -382,8 +409,9 @@ void test_geometry(const Geometry& g, int columns, int cases, std::uint32_t seed
             oracle(g, k, columns, max_jobs, x, run, want);
             const std::string where = std::string(g.name) + " T " + std::to_string(columns) + " case " +
                                       std::to_string(index) + (arm == 1 ? " (run 2)" : " (run 1)");
-            check(run.request == want.request, where + ": every byte of the mapped request equals the oracle's");
-            check(run.x == want.x, where + ": the published x columns (and the rest of the region) equal the oracle's");
+            check(run.request == want.request, where + ": the channel's request holds the sequence and nothing else");
+            check(run.messages == want.messages, where + ": every byte of both messages equals the oracle's");
+            check(run.x == want.x, where + ": the message's x columns (and the rest of both buffers) equal the oracle's");
             check(run.flags == want.flags, where + ": cpu_flags equal the oracle's");
             check(run.call == want.call, where + ": the call's bookkeeping equals the oracle's");
             if (arm == 0) {
@@ -399,12 +427,16 @@ void test_geometry(const Geometry& g, int columns, int cases, std::uint32_t seed
               where + ": both runs route and count identically");
         if (runs[0].entries == runs[1].entries) {
             ++same_dispatch;
-            // The requests and calls differ only in the sequence each published (the counter advanced in
-            // between); the oracle checked each run's own.
-            std::vector<std::uint8_t> ra = runs[0].request, rb = runs[1].request;
-            std::memset(ra.data() + offsetof(moe::MissRequest, sequence), 0, sizeof(std::uint32_t));
-            std::memset(rb.data() + offsetof(moe::MissRequest, sequence), 0, sizeof(std::uint32_t));
-            check(ra == rb && runs[0].x == runs[1].x && runs[0].flags == runs[1].flags,
+            // The second run's message is the other buffer's (a run without a request leaves both alone).
+            const auto same = [](const std::vector<std::uint8_t>& a, const std::vector<std::uint8_t>& b, bool swapped) {
+                const std::size_t half = a.size() / 2;
+                return swapped ? std::equal(a.begin(), a.begin() + half, b.begin() + half) &&
+                                     std::equal(a.begin() + half, a.end(), b.begin())
+                               : a == b;
+            };
+            const bool sent = reinterpret_cast<const PlanCall*>(runs[0].call.data())->pending != 0;
+            check(same(runs[0].messages, runs[1].messages, sent) && same(runs[0].x, runs[1].x, sent) &&
+                      runs[0].flags == runs[1].flags,
                   where + ": on the same dispatch both runs write identical bytes");
             std::vector<std::uint8_t> a = runs[0].call, b = runs[1].call;
             std::memset(a.data(), 0, sizeof(std::int32_t));
@@ -425,8 +457,153 @@ void test_geometry(const Geometry& g, int columns, int cases, std::uint32_t seed
                     static_cast<void*>(d_sequence)}) {
         cuda_check(cudaFree(p), "cudaFree");
     }
-    for (void* p : {static_cast<void*>(request), static_cast<void*>(cx), static_cast<void*>(cy), static_cast<void*>(done)}) {
+    for (void* p : {static_cast<void*>(request), static_cast<void*>(messages), static_cast<void*>(mx), static_cast<void*>(cx),
+                    static_cast<void*>(cy), static_cast<void*>(done)}) {
         cuda_check(cudaFreeHost(p), "cudaFreeHost");
+    }
+}
+
+// The host's side of a message (miss_request.h) against a device that writes its words in any order: a thread shuffles them, the
+// sequence among them or before all of them, and pauses between some; the x words of a column that no job reads land after the answer
+// at times. Large requests come between, which use the other buffers. Every output equals the CPU engine's; and when a request is
+// answered, the message before it holds only missing words again.
+void test_messages(int requests, std::uint32_t seed) {
+    std::mt19937 rng(seed);
+    const auto pick = [&](int lo, int hi) { return std::uniform_int_distribution<int>(lo, hi)(rng); };
+    constexpr int kBank = 4;
+    std::vector<fixtures::Expert> bank;
+    std::vector<moe::ExpertScales> scales;
+    std::uint8_t* records = nullptr;
+    cuda_check(cudaHostAlloc(reinterpret_cast<void**>(&records), kBank * moe::kRecordBytes, cudaHostAllocMapped), "cudaHostAlloc");
+    for (int e = 0; e < kBank; ++e) {
+        bank.push_back(fixtures::random_expert(rng, false));
+        scales.push_back(bank.back().scales);
+        std::memcpy(records + e * moe::kRecordBytes, bank.back().record.data(), moe::kRecordBytes);
+    }
+    struct Word {
+        void* at;
+        std::uint32_t value;
+    };
+    const auto write = [](const Word& w) { *static_cast<volatile std::uint32_t*>(w.at) = w.value; };
+    const auto pause = [](int microseconds) {
+        const auto until = std::chrono::steady_clock::now() + std::chrono::microseconds(microseconds);
+        while (std::chrono::steady_clock::now() < until) {}
+    };
+    int messages = 0, first = 0, held_back = 0;
+    {
+        const std::vector<moe::CpuMissService::Layer> layers{{.records = records, .record_stride = moe::kRecordBytes, .scales = scales.data()}};
+        moe::CpuMissService service(layers, {.workers = 2, .max_jobs = 4, .max_columns = 64, .cpus = {}});
+        const auto channel = service.channel(0);
+        const auto x_of = [&](std::uint32_t sequence) {
+            return moe::is_message(sequence) ? channel.message_x + static_cast<std::size_t>(moe::message_buffer(sequence)) * moe::kMessageColumns * moe::kHidden
+                                             : channel.x;
+        };
+        std::uint32_t last = 0;
+        for (int n = 0; n < requests; ++n) {
+            const bool message           = n % 7 != 3 && n % 7 != 4;
+            const std::uint32_t sequence = moe::next_request(last, message);
+            const int columns = pick(1, 6), jobs = pick(1, 4);
+            const auto x = fixtures::random_activations(rng, columns);
+            auto& request = message ? channel.message[moe::message_buffer(sequence)] : *channel.request;
+            std::vector<Word> words;
+            const auto put = [&](auto& field, std::uint32_t v) { words.push_back({&field, v}); };
+            put(request.layer, 0); put(request.jobs, static_cast<std::uint32_t>(jobs)); put(request.tiered, 0);
+            put(request.a8, 0); put(request.a16, 0); put(request.columns, static_cast<std::uint32_t>(columns));
+            std::vector<std::vector<int>> of(static_cast<std::size_t>(jobs));
+            std::vector<Word> late;
+            std::uint32_t read = 0; // the columns the jobs read
+            const int unread   = columns > 1 && pick(0, 2) == 0 ? pick(0, columns - 2) : -1;
+            for (int j = 0; j < jobs; ++j) {
+                auto& mine = of[static_cast<std::size_t>(j)];
+                for (int t = 0; t < columns; ++t) {
+                    if (t != unread && (pick(0, 2) != 0 || (t == columns - 1 && mine.empty()))) { mine.push_back(t); }
+                }
+                for (const int t : mine) { read |= 1U << t; }
+                put(request.expert[j], static_cast<std::uint32_t>(j)); put(request.ncols[j], static_cast<std::uint32_t>(mine.size()));
+                auto* record = reinterpret_cast<std::uint32_t*>(&request.record[j]);
+                put(record[0], 0); put(record[1], 0);
+                for (std::size_t c = 0; c < mine.size(); ++c) { put(request.column[j][c], static_cast<std::uint32_t>(mine[c])); }
+            }
+            auto* to = reinterpret_cast<std::uint32_t*>(x_of(sequence));
+            std::vector<std::uint32_t> values(x.size() / 2);
+            std::memcpy(values.data(), x.data(), x.size() * sizeof(std::uint16_t));
+            for (std::size_t i = 0; i < values.size(); ++i) {
+                const bool behind = message && (read >> (2 * i / moe::kHidden) & 1U) == 0;
+                (behind ? late : words).push_back({&to[i], values[i]});
+            }
+            held_back += late.empty() ? 0 : 1;
+            const Word start{&channel.request->sequence, sequence};
+            if (message) {
+                std::shuffle(words.begin(), words.end(), rng);
+                const bool before = pick(0, 2) != 0;
+                words.insert(before ? words.begin() : words.begin() + pick(0, static_cast<int>(words.size())), start);
+                first += before ? 1 : 0;
+                ++messages;
+                const int stop = pick(0, static_cast<int>(words.size()) - 1);
+                for (int i = 0; i < static_cast<int>(words.size()); ++i) {
+                    write(words[static_cast<std::size_t>(i)]);
+                    if ((i == 0 && before) || i == stop) { pause(pick(1, 60)); }
+                }
+            } else {
+                for (const auto& w : words) { write(w); }
+                std::atomic_thread_fence(std::memory_order_release);
+                write(start);
+            }
+            const auto until = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+            while (*reinterpret_cast<const volatile std::uint32_t*>(channel.done) != sequence && std::chrono::steady_clock::now() < until) {
+                std::this_thread::yield();
+            }
+            std::atomic_thread_fence(std::memory_order_acquire);
+            const std::string where = "request " + std::to_string(n) + (message ? " (a message)" : "");
+            if (*reinterpret_cast<const volatile std::uint32_t*>(channel.done) != sequence) {
+                check(false, where + ": answered; the service says: " + service.failure());
+                break;
+            }
+            check(*reinterpret_cast<const volatile std::uint32_t*>(channel.status) == 0, where + ": served without an error");
+            for (int j = 0; j < jobs; ++j) {
+                for (std::size_t c = 0; c < of[static_cast<std::size_t>(j)].size(); ++c) {
+                    std::vector<std::uint16_t> want(moe::kHidden);
+                    const std::uint16_t* xp[1] = {x.data() + static_cast<std::size_t>(of[static_cast<std::size_t>(j)][c]) * moe::kHidden};
+                    std::uint16_t* yp[1]       = {want.data()};
+                    const auto& e              = bank[static_cast<std::size_t>(j)];
+                    moe::expert_forward(moe::best_cpu_isa(), e.record.data(), e.scales, 1, xp, yp);
+                    const std::uint16_t* y = channel.y + (static_cast<std::size_t>(j) * moe::kMaxCpuColumns + c) * moe::kHidden;
+                    check(std::equal(want.begin(), want.end(), y),
+                          where + ": job " + std::to_string(j) + " column " + std::to_string(c) + " equals the CPU engine's");
+                }
+            }
+            pause(late.empty() ? 0 : 30);
+            for (const auto& w : late) { write(w); }
+            if (last != 0 && moe::is_message(last)) {
+                const auto& before = channel.message[moe::message_buffer(last)];
+                const auto empty   = [](const void* p, std::size_t bytes) {
+                    const auto* b = static_cast<const std::uint8_t*>(p);
+                    return std::all_of(b, b + bytes, [](std::uint8_t v) { return v == 0xFF; });
+                };
+                check(empty(&before, sizeof(before)) &&
+                          empty(x_of(last), sizeof(std::uint16_t) * moe::kHidden * moe::kMessageColumns),
+                      where + ": the message before it is empty again when it is answered");
+            }
+            last = sequence;
+        }
+        check(service.failure().empty(), "the service still serves: " + service.failure());
+    }
+    cuda_check(cudaFreeHost(records), "cudaFreeHost");
+    check(messages > requests / 2 && first > messages / 3 && held_back > messages / 8, "messages, sequences that land first, late words");
+    std::printf("messages: %d of %d requests, %d of them behind their sequence, %d with words that land after the answer\n", messages, requests,
+                first, held_back);
+}
+
+void test_sequences() {
+    std::uint32_t last = 0;
+    for (const std::uint32_t at : {0U, 0x7FFFFFFDU << 1U}) {
+        last = at;
+        for (int n = 0; n < 8; ++n) {
+            const std::uint32_t next = moe::next_request(last, n % 3 != 0);
+            check(next != 0 && next != moe::kMissingWord - 1U && moe::is_message(next) == (n % 3 != 0), "a sequence says what it is");
+            check(last == 0 || moe::message_buffer(next) != moe::message_buffer(last), "consecutive requests use the two buffers in turn");
+            last = next;
+        }
     }
 }
 
@@ -438,6 +615,8 @@ INFERNIX_OP_TEST(offloaded_moe_plan) {
         return 77;
     }
     try {
+        test_sequences();
+        test_messages(700, 77);
         const Geometry geometries[] = {
             {"Qwen3.5-122B-A10B (256 experts, top-8, shared job)", 256, 8, true, infernix::ops::RouterLogits::kBf16,
              moe::kQwen3_5_122BShape, moe::ExpertActivation::kA16},

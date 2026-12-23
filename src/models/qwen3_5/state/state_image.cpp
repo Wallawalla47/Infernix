@@ -1,6 +1,7 @@
 #include "models/qwen3_5/state/state_image.h"
 
 #include "core/device.h"
+#include "core/range_batch.h"
 #include "infernix/ops/state_codec.h"
 
 #include <algorithm>
@@ -10,6 +11,7 @@
 #include <stdexcept>
 #include <string>
 #include <utility>
+#include <vector>
 
 namespace infernix::models::qwen3_5 {
 namespace {
@@ -417,10 +419,12 @@ void StateImageDevicePool::zero_slot(std::int32_t slot, cudaStream_t stream) {
         }
     }
     // A zero tag never matches (tags are odd), so clearing the tags empties the window.
+    std::vector<DeviceRange> cleared;
     for (std::uint32_t layer = 0; kv_window_ && layer < kv_window_layers_; ++layer) {
         const Tensor tags = kv_window_slot_view(layer, slot).tags;
-        CUDA_CHECK(cudaMemsetAsync(tags.data, 0, tags.bytes(), stream));
+        cleared.push_back({tags.data, tags.bytes()});
     }
+    zero_device_ranges(cleared, stream);
 }
 
 void StateImageDevicePool::zero_all(cudaStream_t stream) {
@@ -456,15 +460,17 @@ void StateImageDevicePool::copy_slot(std::int32_t source, std::int32_t destinati
 
 void StateImageDevicePool::copy_kv_window(std::int32_t source, std::int32_t destination,
                                           cudaStream_t stream) {
+    std::vector<DeviceRangeCopy> copies;
     for (std::uint32_t layer = 0; kv_window_ && layer < kv_window_layers_; ++layer) {
         const PagedKVWindowView from = kv_window_slot_view(layer, source);
         const PagedKVWindowView to   = kv_window_slot_view(layer, destination);
         for (const auto& [f, t] : {std::pair{from.k_codes, to.k_codes}, std::pair{from.v_codes, to.v_codes},
                                    std::pair{from.k_scales, to.k_scales},
                                    std::pair{from.v_scales, to.v_scales}, std::pair{from.tags, to.tags}}) {
-            CUDA_CHECK(cudaMemcpyAsync(t.data, f.data, t.bytes(), cudaMemcpyDeviceToDevice, stream));
+            copies.push_back({t.data, f.data, t.bytes()});
         }
     }
+    copy_device_ranges(copies, stream);
 }
 
 void StateImageDevicePool::copy_fork_local(std::int32_t source, std::int32_t destination,

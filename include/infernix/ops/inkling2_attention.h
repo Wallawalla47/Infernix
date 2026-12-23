@@ -29,7 +29,7 @@
 // l and acc times ex2(m_s - m) in split order, then l += ex2(sink * log2 e - m), a = bf16(acc / l).
 //
 // Units are the absolute KV pages [64u, 64u + 64). A sliding row's splits are its window's units (at most 17), a full
-// row's are kFullSplits runs of ceil(units / kFullSplits) units of its own key count, so a row's arithmetic depends only
+// row's are kFullRuns runs of ceil(units / kFullRuns) units of its own key count, so a row's arithmetic depends only
 // on its position and lane: a column gives the same bits alone or in any call. Keys below the lane's first position are
 // masked; a lane may have at most kMaxAttentionLaneColumns columns a call (and the conv rings' kMaxLaneColumns).
 
@@ -57,7 +57,8 @@ inline constexpr float kLogScalingFloor       = 8192.0F;
 inline constexpr std::int32_t kKeyUnit                = 64;  // a unit of keys: one KV page
 inline constexpr std::int32_t kWindowRingPages        = 17;  // a sliding visit's ring: 17 pages, 1088 positions
 inline constexpr std::int32_t kSlidingSplits          = 18;  // the units a group's columns can touch
-inline constexpr std::int32_t kFullSplits             = 32;
+inline constexpr std::int32_t kFullRuns               = 21;  // with the eight KV heads 168 blocks a lane: one wave of 170 SMs
+inline constexpr std::int32_t kFullSplits             = 32;  // the statistics' records a row
 // The prompt route's full rows fold their keys in fixed absolute segments of this many units (8,192 keys), merged in
 // order (attention_prompt.cu): a row's bits depend on its position alone, and a narrow call's segments run side by side.
 inline constexpr std::int32_t kPromptSegmentUnits     = 128;

@@ -552,10 +552,10 @@ struct SpeculativeOptions {
     // ngram_draft_tokens); --ngram-draft-tokens auto sets it where a wide copy costs a batch's other
     // rows more than it saves. Qwen3.5 family only.
     std::uint32_t ngram_batch_draft_tokens = 0;
-    // --ngram-draft-tokens was given, 0 included. Without it --spec auto may choose a window (Mistral 5
-    // Nano: as auto does).
+    // --ngram-draft-tokens was given, 0 included. Without it --spec auto chooses a window as auto does, beside
+    // DFlash2 and Mistral 5 Nano's MTP (Muse Glimmer: on one to four lanes).
     bool ngram_draft_tokens_set = false;
-    // --ngram-draft-tokens auto (Qwen3.8-27B / Qwen3.6-35B-A3B, Mistral 5 Nano): startup sets ngram_draft_tokens
+    // --ngram-draft-tokens auto (every family but Inkling 2): startup sets ngram_draft_tokens
     // and ngram_min_match to the configuration's measured copy window and minimum match for its
     // drafter, or 0 (no copies) where none was measured faster, including wherever speculation is
     // fixed (every round would verify the n-gram window). Engine::options() then reports false and
@@ -578,6 +578,9 @@ struct SpeculativeOptions {
     // same-text acceptance favour at its batch size and context length. A target whose GDN input
     // projections cannot verify trees resolves this to false (chain verification).
     bool draft_tree_auto = false;
+    // Chains also where automatic draft lengths would verify trees by themselves (Qwen3.8-27B NVFP4 with DFlash2): a table of
+    // zeros asked for by name.
+    bool draft_trees_off = false;
     // Most root-to-leaf paths a tree row may hold, 2..8 (neural and n-gram trees alike).
     std::uint32_t draft_tree_paths = 8;
     // N-gram trees (docs/maintainer/tree-verification.md, "N-gram trees"): the columns, anchor
@@ -1051,7 +1054,8 @@ struct EngineOptions {
     // (the screened-lm-head fast path, artifacts converted with --screen-heads). False: every head is computed whole.
     // A drafter's screen never changes the output (verification decides), only its speed; without the LM head's
     // screen the default route does not select screened-lm-head, and asking for it (--fast-path) is refused.
-    // Mistral 5 can screen indexed proposals without a confidence cut. Inkling 2 has no screens and refuses false.
+    // Mistral 5 can screen indexed proposals without a confidence cut. Inkling 2's is its LM head's, fitted at load: for
+    // screened-lm-head, and for a DFlash2 drafter without a shortlist.
     bool head_screens                  = true;
     // Run every fast path qualified for this configuration (model geometry, activation precision
     // and KV format): routes whose arithmetic differs from the reproducible route but whose measured cost

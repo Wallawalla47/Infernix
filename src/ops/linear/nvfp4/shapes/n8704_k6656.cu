@@ -15,18 +15,20 @@ using C2 = Nvfp4A16SimtSchedule<8, 1, 2, 16, 2, 1, Nvfp4SimtActivationAccess::Sh
                                 Nvfp4ScaleAccess::Direct, Nvfp4CodeCache::Default, 1,
                                 Nvfp4SimtBlockOrder::RowsContiguous, 1>;
 
+// Cold L2, us at 8, 16, 24, 32, 64 and 128 columns (RTX 5090, 22 December 2026): 23.5, 25.5, 36.4, 39.9, 58.1 and 100.4.
+using Tile8  = Nvfp4SlicedRowsInstance<8, 8, 2, 4, 1, 3>;
+using Tile16 = Nvfp4SlicedRowsInstance<16, 8, 2, 4, 1>;
+using Tile24 = Nvfp4SlicedRowsInstance<24, 8, 2, 4, 1>;
+
 Nvfp4Launch select_a16(int tokens) {
     if (tokens == 1) return nvfp4_linear_a16_gemv<Geometry, Gemv>;
     if (tokens <= 2) return nvfp4_linear_a16_simt<Geometry, 2, C2, true>;
-    if (tokens <= 8) return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedRowsInstance<8, 8, 2, 2, 2>>;
-    if (tokens <= 16) return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedRowsInstance<16, 8, 2, 4, 1>>;
-    if (tokens <= 24) return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedInstance<32, 4, 1>>;
-    if (tokens <= 32)
-        return nvfp4_linear_a16_mma<Geometry, Nvfp4A16MmaSchedule<32, 32, 128, 16, 16, 2, 2>>;
-    if (tokens <= 64)
-        return nvfp4_linear_a16_mma<Geometry, Nvfp4A16MmaSchedule<32, 64, 128, 16, 16, 1, 3>>;
-    if (tokens <= 128)
-        return nvfp4_linear_a16_mma<Geometry, Nvfp4A16MmaSchedule<64, 64, 64, 32, 16, 2, 2>>;
+    if (tokens <= 8) return nvfp4_linear_a16_sliced_k<Geometry, Tile8>;
+    if (tokens <= 16) return nvfp4_linear_a16_sliced_k<Geometry, Tile16>;
+    if (tokens <= 24) return nvfp4_linear_a16_sliced_k<Geometry, Tile24>;
+    if (tokens <= 32) return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedRowsInstance<32, 4, 2, 2, 2>>;
+    if (tokens <= 64) return nvfp4_linear_a16_ring<Geometry, 8, 128, 32, 8, 1, 8, 1>;
+    if (tokens <= 128) return nvfp4_linear_a16_ring<Geometry, 8, 128, 64, 8, 2, 6, 1>;
     return nvfp4_linear_a16_mma<Geometry, Nvfp4A16MmaSchedule<64, 128, 64, 64, 16, 2, 2>>;
 }
 
@@ -41,9 +43,12 @@ using Wide = Nvfp4A16InterleavedMmaSchedule<Nvfp4A16MmaSchedule<Rows, Tokens, 64
 // reduction order, whatever the call's other columns.
 void launch_invariant(const Tensor& x, const Weight& w, Tensor& y, cudaStream_t stream) {
     const int tokens = x.ne[1];
-    if (tokens <= 8) return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedRowsInstance<8, 8, 2, 2, 2>>(x, w, y, stream);
-    if (tokens <= 16) return nvfp4_linear_a16_sliced_k<Geometry, Nvfp4SlicedRowsInstance<16, 8, 2, 4, 1>>(x, w, y, stream);
-    if (tokens <= 128) return nvfp4_linear_invariant_ring<Geometry, 8>(x, w, y, stream);
+    if (tokens <= 8) return nvfp4_linear_a16_sliced_k<Geometry, Tile8>(x, w, y, stream);
+    if (tokens <= 16) return nvfp4_linear_a16_sliced_k<Geometry, Tile16>(x, w, y, stream);
+    if (tokens <= 24) return nvfp4_linear_a16_sliced_k<Geometry, Tile24>(x, w, y, stream);
+    if (tokens <= 32) return nvfp4_linear_a16_ring<Geometry, 8, 32, 32, 2, 2, 4, 2>(x, w, y, stream);
+    if (tokens <= 64) return nvfp4_linear_a16_ring<Geometry, 8, 128, 32, 8, 1, 8, 1>(x, w, y, stream);
+    if (tokens <= 128) return nvfp4_linear_a16_ring<Geometry, 8, 128, 64, 8, 2, 6, 1>(x, w, y, stream);
     if (tokens <= 768) return nvfp4_linear_a16_mma<Geometry, Wide<64, 64, 32, 16, 2>>(x, w, y, stream);
     nvfp4_linear_a16_mma<Geometry, Wide<64, 64, 32, 32, 2>>(x, w, y, stream);
 }

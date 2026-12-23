@@ -1346,6 +1346,7 @@ __global__ void softcap_kernel(float* logits, std::int64_t count, float cap, boo
     pdl::enter();
     const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
     for (std::int64_t i = static_cast<std::int64_t>(blockIdx.x) * blockDim.x + threadIdx.x; i < count; i += stride) {
+        if (logits[i] == -INFINITY) { continue; } // a row a screened head leaves out of the draw
         const float x = bf16_input ? canon::bf16_to_f32(canon::f32_to_bf16_rn(logits[i])) : logits[i];
         logits[i]     = canon::softcap_c(x, cap);
     }

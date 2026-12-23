@@ -153,6 +153,12 @@ struct ExecutionSchedule {
     // Every main-head logits buffer's dtype (EngineOptions::logits_dtype): FP32, or BF16.
     DType logits = DType::FP32;
 
+    // Whether each row of a DFlash or DSpine round runs its drafter by itself, at a width and an attention route that no other
+    // row moves: a sampled request verified by the rejection rule takes its text from its drafts' law too. With Gumbel-max
+    // draws, as for a greedy request, a draft is only compared with the token the target draws: whatever the
+    // drafter proposes, the text is plain decoding's, so the rows draft in one call.
+    [[nodiscard]] bool rows_draft_alone() const noexcept { return column_invariant_decode && !gumbel_sampling; }
+
     // Whether a decode or verification call of `columns` columns runs batched-decode's route: its
     // projections' column-count routes (Parameters::decode_text without column invariance) and the
     // MLP down projections' tiles (ops::LinearRoutes::WideDownTile).

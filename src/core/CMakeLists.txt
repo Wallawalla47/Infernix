@@ -27,6 +27,7 @@ add_library(infernix_core STATIC
   io_priority.cpp
   link_probe.cu
   power_throttling.cpp
+  range_batch.cu
   temporary_switches.cpp
   temporary_sibling.cpp
   vram_budget.cpp

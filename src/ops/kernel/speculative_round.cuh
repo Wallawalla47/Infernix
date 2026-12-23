@@ -997,7 +997,7 @@ __device__ __forceinline__ int speculative_tree_pick(int token, float weight, in
 // Stores the licensed prefix along the accepted path held one column per lane (path[i] in lane
 // i, -1 beyond A), the terminal token and the row counters.
 __device__ __forceinline__ void
-speculative_tree_warp_store(const int* drafts, int row, int columns, int accepted_count,
+speculative_tree_warp_store(const SpeculativeTreeRow& tree, const int* drafts, int row, int columns, int accepted_count,
                             int path_reg, int terminal, int* lengths, int* anchors,
                             int* licensed_tokens, int* licensed_counts, int* accepted,
                             int* accepted_path, int* accepted_branch) {
@@ -1013,8 +1013,9 @@ speculative_tree_warp_store(const int* drafts, int row, int columns, int accepte
                                                                    : 0;
         accepted_path[row * columns + i]   = i <= accepted_count && base == 0 ? path_reg : -1;
     }
-    // The path leaves the main chain at its first column c_i != i (path[0] is the anchor, so i>=1).
-    const unsigned side = __ballot_sync(0xffffffffU, lane <= accepted_count && path_reg != lane);
+    // The path leaves the main chain at its first column that is not its parent's first child (path[0] is the anchor).
+    const unsigned side =
+        __ballot_sync(0xffffffffU, lane != 0 && lane <= accepted_count && tree.sibling_index[path_reg] != 0);
     if (lane == 0) {
         licensed_counts[row] = accepted_count + 1;
         accepted[row]        = accepted_count;
@@ -1054,7 +1055,7 @@ speculative_tree_warp_greedy(const SpeculativeTreeRow& tree, TargetAt target_at,
         ++a;
         if (lane == a) path_reg = next;
     }
-    speculative_tree_warp_store(drafts, row, columns, a, path_reg, terminal, lengths, anchors,
+    speculative_tree_warp_store(tree, drafts, row, columns, a, path_reg, terminal, lengths, anchors,
                                 licensed_tokens, licensed_counts, accepted, accepted_path,
                                 accepted_branch);
     if (row_logits != nullptr && nonfinite != nullptr) { // uniform across the warp
@@ -1166,7 +1167,7 @@ speculative_tree_warp_accept(SamplingWorkspace workspace, const SpeculativeTreeR
         terminal      = speculative_tree_pick(token, w, n, u);
         break;
     }
-    speculative_tree_warp_store(drafts, row, columns, a, path_reg, terminal, lengths, anchors,
+    speculative_tree_warp_store(tree, drafts, row, columns, a, path_reg, terminal, lengths, anchors,
                                 licensed_tokens, licensed_counts, accepted, accepted_path,
                                 accepted_branch);
 }
@@ -1357,7 +1358,7 @@ speculative_tree_warp_transport(SamplingWorkspace workspace, const SpeculativeTr
         const float u      = sampling_uniform(cfg.seed, old_length + a_count + 1, kSamplePurposeSpeculativeCorrection, 0);
         terminal           = speculative_tree_pick(node.token, weight, node.n, u);
     }
-    speculative_tree_warp_store(drafts, row, columns, a_count, path_reg, terminal, lengths, anchors,
+    speculative_tree_warp_store(tree, drafts, row, columns, a_count, path_reg, terminal, lengths, anchors,
                                 licensed_tokens, licensed_counts, accepted, accepted_path, accepted_branch);
 }
 

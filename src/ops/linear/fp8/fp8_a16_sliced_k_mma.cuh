@@ -27,9 +27,11 @@ __global__
 __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_sliced_k_mma_kernel(
     Fp8A16OperandsT<Scale> operands, Output output, Epilogue epilogue, RowPolicy row_policy,
     int token_offset) {
-    // Streams its weights through the main loop: wait for the producer first, and let dependents
-    // launch only once that loop is done.
-    pdl::enter_streaming();
+    // Streams its weights through the main loop: the first stages' weights, which no kernel writes, are fetched before the
+    // wait for the producer, and dependents launch only once that loop is done. An output projection waits first: beside the
+    // short norm in front of it its early blocks cost both kernels more than they fetched (3 us a layer of the 27B).
+    constexpr bool kWaitFirst = Schedule::kStaticK == 6144;
+    if constexpr (kWaitFirst) { pdl::enter_streaming(); }
     const auto* __restrict__ x            = operands.x;
     const auto* __restrict__ weight_codes = operands.codes;
     const auto* __restrict__ row_scales   = operands.scales;
@@ -125,6 +127,15 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void fp8_a16_sl
     for (int stage = 0; stage < Schedule::kStages; ++stage) {
         if (stage < kGroups) {
             stage_codes(stage, stage * kBlockK);
+            cp_commit();
+        }
+    }
+    if constexpr (!kWaitFirst) { pdl::enter_streaming(); }
+    // The copies' groups complete in order: with kStages - 1 of them open, every stage's weights and the first stage's
+    // activations are there.
+#pragma unroll
+    for (int stage = 0; stage < Schedule::kStages; ++stage) {
+        if (stage < kGroups) {
             stage_activation(stage, stage * kBlockK);
             cp_commit();
         }

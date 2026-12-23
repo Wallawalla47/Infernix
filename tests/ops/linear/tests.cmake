@@ -23,6 +23,11 @@ infernix_add_family_op_test(infernix_linear_q8_a16_test FAMILY linear
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_a16.cpp"
   LIBRARIES infernix_linear_test_support)
 
+# Projections that start beside the kernel which writes their input, in captured graphs behind a deliberately late one.
+infernix_add_family_op_test(infernix_late_producer_test FAMILY linear
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_late_producer.cu"
+  LIBRARIES infernix_linear_test_support)
+
 infernix_add_family_op_test(infernix_linear_nvfp4_a16_test FAMILY linear
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_nvfp4_a16.cpp"
   LIBRARIES infernix_linear_test_support)

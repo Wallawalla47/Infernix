@@ -2,10 +2,12 @@
 
 #include "core/device.h"
 #include "core/gdn_replay_records.h"
+#include "infernix/ops/gated_delta_product.h"
 #include "infernix/ops/linear.h"
 
 namespace infernix::models::mistral5 {
 
+struct ExpertStream; // execution/trunk.h
 struct LoraLayer;
 
 struct GdpOperands {
@@ -16,8 +18,12 @@ struct GdpOperands {
     float eps;
     ops::LinearPolicy policy = ops::LinearPolicy::A16Only;
     ops::LinearRoutes routes = ops::LinearRoutes::Exact; // prompt calls' Q8 route, set by the call
+    ops::GdpArithmetic arithmetic = ops::GdpArithmetic::Direct; // prompt calls' recurrence, set by the call
     bool lossless = false;
     const LoraLayer* lora = nullptr;
+    // A stream for the gates' 96 rows, which read the block's input alone: 5.5 us at four columns behind the input
+    // projection, on the block's critical path. Batched native calls without an adapter, set by the call.
+    const ExpertStream* beside = nullptr;
 };
 
 struct GdpState {

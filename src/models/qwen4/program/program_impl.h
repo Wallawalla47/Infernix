@@ -16,19 +16,21 @@
 #include "core/nvtx.h"
 #include "core/paged_kv_cache.h"
 #include "core/paged_kv_storage.h"
+#include "core/range_batch.h"
 #include "core/tensor.h"
 #include "core/vram_budget.h"
 #include "core/weight_view.h"
 #include "models/ablate/gate.h"
 #include "models/ablate/request_gate.h"
 #include "models/qwen3_5/frontend/prepared_prompt.h"
+#include "runtime/speculative/copy_cooldown.h"
 #include "runtime/speculative/ngram_proposer.h"
 #include "runtime/speculative/ngram_tree.h"
 #include "models/qwen4/execution/dflash2.h"
 #include "models/qwen4/execution/dspine2.h"
 #include "models/qwen4/execution/forward.h"
 #include "models/qwen4/program/ngram_tree_testing.h"
-#include "models/qwen4/program/mult_miss_plan.h"
+#include "models/qwen4/program/miss_costs.h"
 #include "models/qwen4/program/prefix/test_taps.h"
 #include "runtime/speculative/draft_length.h"
 #include "models/qwen4/execution/parameters.h"
@@ -297,10 +299,10 @@ inline std::size_t align(std::size_t v) { return (v + 255) / 256 * 256; }
 // [columns, 3] axis-major RoPE positions, `block_rope` its [batch, 3] block starts; `mtp_rope` and
 // `mtp_block_rope` the MTP chunk's per sub-chunk (execution::MtpChunk). `gate` is the U32 a gated
 // verification round's rows wait for (design §12.3): it precedes `ngram`, so the round uploads it
-// with the prefix and its rows go through the gate instead.
+// with the prefix and its rows go through the gate instead. `costs` is the multiplicity planner's MissCostParams.
 struct IoLayout {
     std::size_t ids = 0, positions = 0, rope = 0, block_rope = 0, slots = 0, rows = 0, columns = 0, gate = 0, divisor = 0,
-                ngram = 0,
+                draw = 0, costs = 0, ngram = 0,
                 mtp_ids = 0, mtp_cells = 0, mtp_rope = 0, mtp_block_rope = 0, vision_columns = 0,
                 mtp_vision_columns = 0, bytes = 0;
 };
@@ -534,6 +536,9 @@ struct MtpCumulative {
     }
 };
 
+// The match-length buckets a copy's acceptance is learned in (ProgramImpl::ngram_bucket).
+inline constexpr std::size_t kNgramBuckets = 5;
+
 // A paused request (design §19.3.13): what its lane held besides model state. The pause published
 // the state at `target` to the prefix cache (a request the cache publishes); a resume binds the
 // ledger from the deepest cached state up to `target` and replays the rest without sampling.
@@ -566,7 +571,8 @@ struct ResumeStateImpl {
     std::uint64_t mtp_policy_rounds = 0;
     MtpCumulative mtp_cumulative;
     runtime::speculative::DraftCalibration dflash_calibration; // DFlash2: acceptance by selector-probability decile
-    std::array<double, 4> ngram_accept{}; // the n-gram copies' acceptance per match-length bucket
+    std::array<double, kNgramBuckets> ngram_accept{}; // the n-gram copies' acceptance per match-length bucket
+    runtime::speculative::CopyCooldown copy_cooldown;
     double drafter_tokens = 0.0, drafter_columns = 0.0, tree_gain = 0.0; // copy_choice / tree_score inputs
     double neural_tree_gain = 0.0; // neural_tree_choice
     std::uint64_t drafter_rounds = 0;
@@ -671,7 +677,8 @@ public:
         runtime::speculative::DraftCalibration dflash_calibration;
         // Conditional acceptance of an n-gram copy
         // position by the proposal's match length (kNgramBuckets).
-        std::array<double, 4> ngram_accept{};
+        std::array<double, kNgramBuckets> ngram_accept{};
+        runtime::speculative::CopyCooldown copy_cooldown; // rests the copies after consecutive misses (RX-1465)
         // The drafter's one-row rounds (copy_choice): EWMAs of their tokens and verified columns, over
         // `drafter_rounds` rounds, and over the `copyable_rounds` of them in which a copy was available (text a
         // copy covers is text the drafter predicts better than its average); and an n-gram tree round's tokens
@@ -766,7 +773,7 @@ public:
     static std::int32_t verify_columns(const ProgramOptions& o, const DeviceLayout& d, std::int32_t lanes) noexcept {
         if (d.max_width <= 1) { return 0; }
         const std::int32_t drafts = d.mtp ? d.mtp_k : d.dflash_k;
-        const std::int32_t rounds = row_rounds(o, d, lanes)    ? rows_columns(verify_rows(o, d, lanes))
+        const std::int32_t rounds = row_rounds(o, d, lanes)    ? rows_columns(verify_rows(o, d, lanes), rows_wide(o, d))
                                     : pair_rounds(o, d, lanes) ? 2 * (1 + std::min(kPairMaxDrafts, drafts))
                                                                : 0;
         return std::max(d.max_width, rounds);
@@ -960,13 +967,30 @@ public:
     BindingReservation bind_replay(const BasePlanImpl& b, std::uint32_t index, ResumeStateImpl& r, const QuoteImpl& quote);
 
     // The lane's n-gram copy proposer over its whole history: O(context) host work, so it runs once the prompt's (or
-    // a replay's) last call is enqueued and the device is busy with it, not inside the binding before the first
-    // call. Its first readers are the first decode round's proposal and the commits' appends (forced tokens append
+    // a replay's) last call and its sampler are enqueued and the device is busy with them, not inside the binding before
+    // the first call. Its memory comes from the proposers earlier requests released (lazy storage), their pages touched
+    // already: a fresh 18 MiB (a 262,144-token context) cost 2.5 ms a request to allocate and fill. Its first readers are the first decode round's proposal and the commits' appends (forced tokens append
     // only to a proposer that exists), all after that call; nothing before it reads the proposer.
     void build_proposer(Lane& lane) {
         if (max_width_ <= 1 || options_.ngram_draft_tokens == 0 || lane.proposer) { return; }
-        lane.proposer = std::make_unique<runtime::speculative::NgramProposer>(proposer_tokens_, proposer_tokens_ / 2);
-        for (const auto token : lane.history) { lane.proposer->append(token); }
+        // The one of a finished request that holds the most of this history (the conversation's last turn), else any, else a new one.
+        std::size_t best = kept_proposers_.size(), most = 0;
+        for (std::size_t i = 0; i < kept_proposers_.size(); ++i) {
+            if (const std::size_t n = kept_proposers_[i]->shared(lane.history); best == kept_proposers_.size() || n > most) { best = i, most = n; }
+        }
+        if (best < kept_proposers_.size()) {
+            lane.proposer = std::move(kept_proposers_[best]);
+            kept_proposers_.erase(kept_proposers_.begin() + static_cast<std::ptrdiff_t>(best));
+        } else {
+            lane.proposer = std::make_unique<runtime::speculative::NgramProposer>(proposer_tokens_, proposer_tokens_ / 2, /*lazy_storage=*/true);
+        }
+        const std::size_t held = lane.proposer->begin(lane.history);
+        lane.proposer->append(std::span<const std::int32_t>(lane.history).subspan(held));
+        // Then the prompt's numbered tool listings without their numbers (PreparedPromptData::ngram_sources), at which a
+        // copy of listed code would end line by line.
+        if (lane.prompt) {
+            lane.proposer->ingest_latest(qwen3_5::PreparedPromptAccess::view(*lane.prompt).ngram_sources, lane.history.size());
+        }
     }
 
     // Penalty counts over the request's sampled output so far (the sampler counts the tokens it draws; Lane::forced
@@ -974,6 +998,9 @@ public:
     // table at the call (its staging ring), so the next lane's binding rewrites penalty_host_ without waiting for
     // the device: no stream synchronization holds the Engine thread behind the queued rounds.
     void rebuild_token_counts(const Lane& lane);
+    // The lane's penalty counts, zeroed, for the sampling parameters it holds; none for a request with neither penalty
+    // (the samplers count nothing where the table is null).
+    void bind_token_counts(Lane& lane, std::uint32_t index);
 
     // Pauses a resident at its committed boundary (design §19.3.13): the prefix cache receives the
     // lane's blocks and its state at the frontier, exactly as a consistent abort leaves them, the
@@ -1161,7 +1188,7 @@ private:
         std::uint64_t bytes = 0;
         for (const PinnedHostBuffer* buffer :
              {&score_host_, &gate_probe_host_, &nonfinite_flags_, &unpackable_flags_, &grammar_host_, &io_host_, &host_sampled_, &host_configs_,
-              &pair_host_, &penalty_host_, &constraint_pinned_, &tree_host_, &device_error_, &walk_host_, &mtp_host_,
+              &pair_host_, &penalty_host_, &constraint_pinned_, &readout_host_, &tree_host_, &device_error_, &walk_host_, &mtp_host_,
               &dflash_host_, &spec_host_, &gate_host_, &gate_rows_host_, &embed_ids_host_, &commit_gate_host_, &flush_host_}) {
             bytes += buffer->size();
         }
@@ -1408,6 +1435,9 @@ public:
     // requests fail and the engine keeps serving (no device trap: the context survives). Prefix-cache
     // entries the round may have published are dropped when the lanes are released.
     void check_device_error();
+    // Every word of ops::moe_front's exchange missing again, on the device stream: at the start, and after a failed round, whose
+    // blocks may have given up waiting and left a value the next call would take for its own.
+    void clear_front_exchange();
 
 public:
     // Writes the saved state (at stop, and from maintain_expert_state). Never throws.
@@ -1740,6 +1770,20 @@ private:
         read_ngram(lane, to - from, b * static_cast<std::size_t>(W) + static_cast<std::size_t>(from));
     }
 
+    // A round of several rows that narrows from `before` to `after` columns a row keeps the n-gram rows it has staged
+    // (`staged[b]` columns of row b, whose tokens do not depend on the width): each row's move down to its new place, in
+    // order, so none is overwritten before it has moved.
+    void restage_verify_ngram(std::span<std::int32_t> staged, std::int32_t before, std::int32_t after) {
+        const std::size_t column = hash_.heads() * ngram_table().row_bytes;
+        std::byte* const rows    = host_io() + io_layout_.ngram;
+        for (std::size_t b = 0; b < staged.size(); ++b) {
+            staged[b] = std::min(staged[b], after);
+            if (b == 0 || staged[b] == 0) { continue; }
+            std::memmove(rows + b * static_cast<std::size_t>(after) * column, rows + b * static_cast<std::size_t>(before) * column,
+                         static_cast<std::size_t>(staged[b]) * column);
+        }
+    }
+
     // Reads the rows of the `count` positions whose tokens (with their context) are in window_ into
     // io columns from `column`.
     void read_ngram(Lane& lane, std::int32_t count, std::size_t column) {
@@ -1826,9 +1870,23 @@ private:
     // its bound fails the round with kErrorRowGateTimeout and the context survives).
     void read_behind_gate(Lane& lane, std::uint32_t word, std::size_t bytes, const std::function<void()>& read);
 
+    // The logit columns of a prompt's chunk-major call: its last's one, from which the first token is drawn. An inner
+    // call's logits, and a replay's (its next input is known), are read by nothing, nor are a scored prompt's off the
+    // lossless route (candidates RX-304, RX-1346). A DSpine2 drafter's features take the final mixer's output, formed
+    // with the head's columns, at the last committed position: a replay's end, or the last forced token but one.
+    [[nodiscard]] std::int32_t prompt_logit_columns(const Lane& lane, bool last) const {
+        if (scoring_ && !c_.lossless) { return 0; }
+        return last && !lane.replay ? 1 : unread_logit_columns();
+    }
+    // A prompt call's (or forced tokens') whose logits nothing reads.
+    [[nodiscard]] std::int32_t unread_logit_columns() const {
+        return plan_.dspine2 ? 1 : 0;
+    }
+
     // Runs one eager Forward call over the staged inputs (prefill chunks, forced tokens); logits of
-    // `logit_columns` columns land in logits32_. With `gate` the n-gram rows are not staged yet: the call
-    // uploads the rest of the layout, and ple.layer's upload takes the rows once the gate's word is published.
+    // `logit_columns` columns land in logits32_ (0: nothing reads them, and no head runs). With `gate` the n-gram rows
+    // are not staged yet: the call uploads the rest of the layout, and ple.layer's upload takes the rows once the
+    // gate's word is published.
     void run(std::int32_t batch, std::int32_t width, std::int32_t logit_columns,
              const execution::MtpChunk* chunk = nullptr, const execution::VisionInput* vision = nullptr,
              bool streamed = false, const execution::NgramRowGate* gate = nullptr);
@@ -1851,8 +1909,8 @@ private:
     // discarded with its error). The same rows and the same arithmetic: no bit changes.
     // `rows`: the pinned image the rows are read into and the gated copy reads (the io image's rows, or
     // gate_rows_host_ for a call without the stream); `done`, when set, is recorded after the call is enqueued.
-    void run_rows_behind(Lane& lane, std::int32_t begin, std::int32_t width, const execution::MtpChunk* chunk,
-                         const execution::VisionInput* vision, bool streamed, std::byte* rows,
+    void run_rows_behind(Lane& lane, std::int32_t begin, std::int32_t width, std::int32_t logit_columns,
+                         const execution::MtpChunk* chunk, const execution::VisionInput* vision, bool streamed, std::byte* rows,
                          CudaCompletionEvent* done = nullptr);
 
     // ---- prefill expert streaming (design §19.3.8 F2, F3) ----
@@ -2169,20 +2227,29 @@ private:
     // later rounds replay it.
     // `position`: the first sequence's (a one-column round's context, for the plain divisor). `graph`: the
     // round kind's graph for this batch (graphs_, or screened_graphs_ for a screened round).
-    void update_mult_plan_skew() {
-        if (mult_plans_ == nullptr || cpu_service_ == nullptr) { return; }
-        // Zero-overhead closed-loop balance from CpuMissService::time_ratio() (no-op under --reproducible).
-        mult_plans_->update_from_cpu_time(cpu_service_->time_ratio());
+    // The multiplicity planner's costs of a decode or verification round, before the round's inputs go up: balanced by
+    // CpuMissService::time_ratio() (frozen under --reproducible).
+    void stage_miss_costs() {
+        if (miss_costs_ == nullptr || cpu_service_ == nullptr) { return; }
+        miss_costs_->update_from_cpu_time(cpu_service_->time_ratio());
+        std::memcpy(host_io() + io_layout_.costs, &miss_costs_->costs(), sizeof(ops::offloaded_moe::MissCostParams));
     }
 
     struct DecodeGraph; // below, with the graphs
     void run_decode(std::int32_t batch, std::int32_t position, DecodeGraph& graph, bool screened);
 
     // screened-lm-head: whether a round of these rows and `columns` logit columns takes the screened head.
-    // Every row must be greedy (only the argmax of its logits is read), without presence or frequency
-    // penalties (they move rows that the screen ranked below its margin), a grammar or a token
-    // constraint (masked or observed logits); and the round at most ops::kScreenedHeadMaxColumns wide.
+    // Every row must read only the best of its logits (a greedy row its argmax, a sampled one its twenty best:
+    // SamplingConfig::top_k), without a grammar or a token constraint (masked or observed logits); and the round at
+    // most ops::kScreenedHeadMaxColumns wide. A presence penalty of up to kScreenedPresencePenalty lowers the tokens
+    // already written by that much: a row outside a draw's 128 rescored ones would enter the twenty best only where more than a
+    // hundred of them lie within the penalty of the twentieth. A negative one, and a frequency penalty (it grows with a
+    // token's count), move rows without such a bound and take the whole head.
+    static constexpr float kScreenedPresencePenalty = 2.0F;
     [[nodiscard]] bool screened_round(std::span<const std::uint32_t> lanes, std::int32_t columns) const;
+    // screened_round, with the round's draw word (IoLayout::draw) staged for it, set where a row draws or has a penalty:
+    // before the round's inputs go up.
+    bool stage_head(std::span<const std::uint32_t> lanes, std::int32_t columns);
 
     struct DecodeGraph {
         DecodeGraphDefinition definition;
@@ -2313,11 +2380,11 @@ private:
     // its logits: not with MTP (its cells read every column) or a scored prompt (it exports them).
     [[nodiscard]] bool trims_last_layer() const noexcept { return !mtp_ && !scoring_; }
     // Whether a prefill call or forced tokens' call (run(): neither a decode nor a verification round) of `batch` rows
-    // trims it: one row whose logits are its last column's alone, with no MTP chunk. io_batch sets the flag by it and
-    // planned_call plans the call by it.
+    // trims it: one row whose logits are its last column's alone, or none, with no MTP chunk. forward_call sets the
+    // flag by it and planned_call plans the call by it.
     [[nodiscard]] bool prompt_call_trims(std::int32_t batch, std::int32_t logit_columns,
                                          const execution::MtpChunk* chunk) const noexcept {
-        return trims_last_layer() && batch == 1 && logit_columns == 1 && chunk == nullptr;
+        return trims_last_layer() && batch == 1 && logit_columns <= 1 && chunk == nullptr;
     }
 
     // The head's logits of `columns` columns as the Forward writes them: FP32 (logits32_), or with BF16 logits on
@@ -2671,7 +2738,9 @@ private:
     void mtp_catch_up(std::span<const SequenceHandle> rows, std::int32_t W, const std::int32_t* commit);
 
     // Samples the next token of each row from read_logits (row b = column b) into pending_tokens_.
-    void sample(std::span<const std::uint32_t> lanes, std::span<const std::int32_t> positions);
+    // `prompts`: the rows are prompts' last columns, whose lanes' copy proposers are built while the device computes
+    // them and draws.
+    void sample(std::span<const std::uint32_t> lanes, std::span<const std::int32_t> positions, bool prompts = false);
 
     const execution::Parameters& parameters_;
     // Each stored layer's parameters, in layer order. With a loop adapter parameters_.layers holds one entry a visit
@@ -3267,8 +3336,16 @@ private:
     [[nodiscard]] std::vector<float> captured_row(std::size_t column) const;
     // Moves the first `accepted` draws of the pending round into the lane's trace.
     static void commit_constraint_draws(Lane& lane, std::size_t accepted);
-    // The readout of the lane's prompt from its last prefill call's logits (`column`: a prefill group's row).
-    [[nodiscard]] PromptReadout read_prompt_frontier(const Lane& lane, std::int32_t column = 0);
+    // The readout of the lane's prompt from its last prefill call's logits (`column`: a prefill group's row): enqueued
+    // before the sampler, whose constraints mask those logits, and taken once the sample has synchronized.
+    void enqueue_prompt_readout(const Lane& lane, std::int32_t column = 0);
+    [[nodiscard]] PromptReadout take_prompt_readout(const Lane& lane, std::int32_t column = 0) const;
+    struct ReadoutRecord {
+        TokenId top_token;
+        float top_logprob;
+        float logprobs[kMaximumReadoutTokens];
+    };
+    [[nodiscard]] ReadoutRecord& readout_record(std::int32_t column) const;
     // ---- Constrained decoding (GBNF, JSON, JSON Schema, choice, regex, tool calls) ----
     // The Engine's grammar matchers fill packed vocabulary masks for a row's positions 0..drafts
     // (TokenMaskProvider); the sampler and draft acceptance read them through the row's sampling
@@ -3340,7 +3417,9 @@ private:
     DeviceBuffer pair_io_;
     PinnedHostBuffer pair_host_{1};
     PinnedHostBuffer penalty_host_{1};    // a lane's penalty counts, staged for upload_pinned
-    PinnedHostBuffer constraint_pinned_{1}; // constraint_'s image: the staged parts, for upload_pinned
+    PinnedHostBuffer constraint_pinned_{1}; // constraint_'s image: the staged parts, for upload_pinned, and the records back
+    bool constraint_observes_ = false;      // the staged round observes tokens
+    PinnedHostBuffer readout_host_{1};      // a ReadoutRecord a lane
     IoLayout io_layout_;
     std::unique_ptr<LinearAttentionStatePool> gdn_;
     prefix::KvPageGeometry kv_geometry_;
@@ -3384,7 +3463,7 @@ private:
     // The fused multiplicity miss planner: whether it runs (mult_miss_plan, resolved once) and its 64-byte pinned cost
     // parameters, which exist only when it runs (init_mult_miss_plan).
     std::optional<bool> mult_miss_plan_;
-    std::unique_ptr<MultMissPlanBuffers> mult_plans_;
+    std::unique_ptr<MissCosts> miss_costs_;
     // The drafter pool (candidates §22 VM-01): the MTP drafter's pooled experts (their memory is
     // declared first, so the pool, whose copies write it, goes first) and when it last reported.
     DeviceBuffer drafter_pool_memory_;
@@ -3634,6 +3713,11 @@ private:
             for (auto event : split_events) {
                 if (event != nullptr) { cudaEventDestroy(event); }
             }
+            for (auto event : ahead_events) {
+                if (event != nullptr) { cudaEventDestroy(event); }
+            }
+            if (ahead_stream != nullptr) { cudaStreamDestroy(ahead_stream); }
+            if (front_exchange != nullptr) { cudaFree(front_exchange); }
             for (auto event : commit_events) {
                 if (event != nullptr) { cudaEventDestroy(event); }
             }
@@ -3651,6 +3735,9 @@ private:
         std::array<cudaEvent_t, 5> events{};
         cudaStream_t shared_stream = nullptr;
         std::array<cudaEvent_t, 6> shared_events{};
+        void* front_exchange = nullptr; // ForwardExperts::front_exchange
+        cudaStream_t ahead_stream = nullptr; // ForwardExperts::ahead_stream
+        std::array<cudaEvent_t, 2> ahead_events{};
         cudaStream_t split_stream = nullptr;         // forked calls' staged misses
         std::array<cudaEvent_t, 2> split_events{};
         cudaStream_t commit_stream = nullptr;        // a graphed DFlash2 commit's fold, tails and PLE commit
@@ -3710,10 +3797,14 @@ private:
     std::array<bool, kMaximumConcurrency> from_ngram_{};
     std::array<bool, kMaximumConcurrency> copy_available_{}; // per row: the round's proposer found a copy
     // Copy proposals are chosen against the MTP drafts by expected tokens per round time, their
-    // acceptance learned per match-length bucket (4-7, 8-11, 12-15, 16+ tokens; Strata's priors).
+    // acceptance learned per match-length bucket (4-7, 8-11, 12-15, 16-31, 32+ tokens; Strata's priors, whose last
+    // bucket began at 16: a long history holds accidental matches of 16 to 31 tokens, a file's own run is longer).
     // IQ3_S import, 4K + 512 tokens, MTP 4 and 7 n-gram drafts: 190.2 -> 194.2 tok/s (2026-10-15).
-    static int ngram_bucket(std::uint32_t matched) { return matched < 8 ? 0 : matched < 12 ? 1 : matched < 16 ? 2 : 3; }
-    static constexpr std::array<double, 4> kNgramAcceptancePriors{0.75, 0.88, 0.93, 0.96};
+    int ngram_bucket(std::uint32_t matched) const {
+        return matched < 8 ? 0 : matched < 12 ? 1 : matched < 16 ? 2 : matched < 32 ? 3 : 4;
+    }
+    static constexpr std::array<double, kNgramBuckets> kNgramAcceptancePriors{0.75, 0.88, 0.93, 0.96, 0.96};
+    std::array<std::uint32_t, kMaximumConcurrency> ngram_matched_{}; // per row: the copied match's length
     std::array<int, kMaximumConcurrency> ngram_bucket_{};
     // DFlash2's acceptance per probability decile learned across the process's requests with the
     // requests' own EWMA (candidates VS-2 / D11's draft half): a new request starts from it rather than
@@ -3863,7 +3954,8 @@ private:
     // (side rows writing copy-on-write pages), tree acceptance over the gathered columns, then the accepted path's
     // row as row 0 of a one-row round of the round's width (promote_path_row), committed by commit_verified.
     // A one-row DFlash2 round's tree (ops::candidate_selector_tree over the proposal's kept lattice, its first
-    // `extent` positions) into the tree io, with its row and drafts on the host (dflash2_program.cpp).
+    // `extent` positions) into the tree io, with its row and drafts on the host (dflash2_program.cpp). No tree where the
+    // request's sampling leaves no node a second child.
     [[nodiscard]] runtime::speculative::NgramTree dflash2_tree(std::uint32_t index, std::int32_t extent, NeuralTreeShape shape);
     PendingBatch verify_paths(std::span<const SequenceHandle> sequences, std::uint32_t index, std::int32_t position,
                               const runtime::speculative::NgramTree& tree, Clock::time_point start, bool neural);
@@ -4005,6 +4097,11 @@ private:
     // A rows round's column cap: kRowsMaxColumns. TEMPORARY (INFERNIX_TMP_ROWS_MAX_COLUMNS=N, 2..16): N instead, to
     // measure and profile rounds past the narrow routes' 8 columns.
     static std::int32_t rows_max_columns() noexcept;
+    // Rounds of up to kRowsColumnLimit columns and kRowsRowLimit rows: resident experts with DFlash2 and --draft-tokens auto. The
+    // 13.6 and 17.4 ms above were calls that left their decode form past 8 columns. Since then the GDN control rows keep their
+    // narrow kernel there and an expert of more than 8 columns holds several narrow jobs (execution/forward.cpp, 2026-12-21).
+    // Every width is priced by its own cycles once it has them (rows_cost).
+    static bool rows_wide(const ProgramOptions& o, const DeviceLayout& d) noexcept;
     // Resident experts (Qwen4-35B-A3B Dense8 and the bit-exact artifact) with --draft-tokens auto: rounds of up to six
     // rows, one draft a row past rows_max_columns() / 2 (the offloaded experts' form), each row count's drafting gated
     // by its measured cycles (rows_propose: a row count with no prior measures its plain cycle first). Rounds of seven
@@ -4026,14 +4123,18 @@ private:
         if (o.resident_experts) {
             if (d.dspine2 && o.auto_draft_length && !d.mtp) { return kRowsDSpine2MaxRows; }
             // The rows rounds are mtp-rows' wherever MTP is bound (ProgramImpl::mtp_ before dflash2_).
+            if (rows_wide(o, d)) { return kRowsRowLimit; }
             return o.auto_draft_length && d.dflash2 && !d.mtp ? std::max(rows_max_columns() / 2, kRowsResidentMaxRows)
                                                               : rows_max_columns() / 2;
         }
         return std::max(rows_max_columns() / 2,
-                        d.fork_columns >= rows_columns(kRowsRowLimit) ? kRowsRowLimit : kRowsOffloadedMaxRows);
+                        d.fork_columns >= rows_columns(kRowsRowLimit, false) ? kRowsRowLimit : kRowsOffloadedMaxRows);
     }
     // A round of `rows` rows' column cap: rows_max_columns(), and past rows_max_columns() / 2 rows one draft a row.
-    static std::int32_t rows_columns(std::int32_t rows) noexcept { return std::max(rows_max_columns(), 2 * rows); }
+    // A wide configuration's rounds take kRowsColumnLimit at every row count (rows_wide).
+    static std::int32_t rows_columns(std::int32_t rows, bool wide) noexcept {
+        return std::max(wide ? kRowsColumnLimit : rows_max_columns(), 2 * rows);
+    }
     // A row count whose rounds expect drafting not to pay (their long-run expected speed-up below kRowsGainFloor) drafts
     // every kRowsProbe-th round to re-measure. The speed-up's average is slow: a weight of 0.1 let a short run of
     // low-confidence rounds gate rounds of four rows, and with only a probe in 16 updating it, half of them stayed plain
@@ -4054,6 +4155,16 @@ private:
         {0.0, 1.0, 1.36, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0},
         {0.0, 1.0, 1.44, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0},
     }};
+    // The same where rounds take 16 columns (rows_wide). Estimated, until each width's own cycles replace it: verification graphs
+    // of 3.6 ms at 4 columns and 0.26 ms a column to 8 (traced 2026-12-17), 0.30 a column past them, 0.95 ms for the proposal,
+    // commit and host, over plain rounds of 3.75, 4.15 and 4.45 ms at two, three and four rows.
+    static constexpr std::array<std::array<double, kRowsColumnLimit + 1>, kRowsRowLimit + 1> kRowsWideCostPrior{{
+        {},
+        {},
+        {0.0, 1.0, 1.21, 1.36, 1.50, 1.66, 1.82, 1.98, 2.14},
+        {0.0, 1.0, 1.23, 1.44, 1.65, 1.87, 0.0, 0.0, 0.0},
+        {0.0, 1.0, 1.27, 1.54, 1.81, 0.0, 0.0, 0.0, 0.0},
+    }};
     struct RowsCycles {
         std::array<double, kRowsColumnLimit + 1> seconds{};        // [W]: a round's cycle, W = 1 a plain round's
         std::array<std::uint32_t, kRowsColumnLimit + 1> samples{};
@@ -4065,14 +4176,20 @@ private:
     };
     std::array<RowsCycles, kRowsRowLimit + 1> rows_cycles_{};
     bool row_speculation_ = false;
+    bool rows_wide_       = false; // rows_wide
+    [[nodiscard]] const std::array<double, kRowsColumnLimit + 1>& rows_priors(std::int32_t rows) const noexcept {
+        return (rows_wide_ ? kRowsWideCostPrior : kRowsCostPrior)[static_cast<std::size_t>(rows)];
+    }
     // The round just formed, whose cycle the next round of as many rows measures (observe_round).
     std::int32_t rows_last_ = 0, rows_last_width_ = 0;
     bool rows_last_drafted_ = false;
 
     // The most drafts a row of a round of `rows` rows verifies: rows_columns(rows) / rows columns a row.
-    [[nodiscard]] std::int32_t rows_ceiling(std::int32_t rows) const noexcept { return rows_drafts(neural_k(), rows); }
-    static std::int32_t rows_drafts(std::int32_t drafts, std::int32_t rows) noexcept {
-        return std::max(0, std::min(drafts, rows_columns(rows) / rows - 1));
+    [[nodiscard]] std::int32_t rows_ceiling(std::int32_t rows) const noexcept {
+        return rows_drafts(neural_k(), rows, rows_wide_);
+    }
+    static std::int32_t rows_drafts(std::int32_t drafts, std::int32_t rows, bool wide) noexcept {
+        return std::max(0, std::min(drafts, rows_columns(rows, wide) / rows - 1));
     }
     // A round of `rows` rows at `width` columns a row, in plain rounds of as many rows: its measured cycles once both
     // widths have kTimeSamples, else the prior (and past the prior's widths a column a row of 0.45).
@@ -4080,10 +4197,17 @@ private:
         if (width <= 1) { return 1.0; }
         const RowsCycles& c = rows_cycles_[static_cast<std::size_t>(rows)];
         const auto w        = static_cast<std::size_t>(width);
+        if (options_.resident_experts && rows_prior(rows)) {
+            return rows_round_cost({.seconds = c.seconds,
+                                    .samples = c.samples,
+                                    .prior   = rows_priors(rows),
+                                    .enough  = kTimeSamples},
+                                   rows, width);
+        }
         if (c.samples[1] >= kTimeSamples && c.samples[w] >= kTimeSamples && c.seconds[1] > 0.0) {
             return c.seconds[w] / c.seconds[1];
         }
-        const double prior = rows_prior(rows) ? kRowsCostPrior[static_cast<std::size_t>(rows)][w] : 0.0;
+        const double prior = rows_prior(rows) ? rows_priors(rows)[w] : 0.0;
         return (prior > 0.0 ? prior : 1.0 + 0.45 * static_cast<double>(width - 1)) + dspine2_rows_surcharge(rows);
     }
     void record_rows_cycle(std::int32_t rows, std::int32_t width, double seconds);
@@ -4097,7 +4221,7 @@ private:
     // Whether kRowsCostPrior has a round of `rows` rows (two to four rows, DFlash2's measured table): with DSpine2 none
     // has, so every row count probes its plain cycle and prices its rounds on its own measured cycles.
     bool rows_prior(std::int32_t rows) const noexcept {
-        return !plan_.dspine2 && kRowsCostPrior[static_cast<std::size_t>(rows)][2] > 0.0;
+        return !plan_.dspine2 && rows_priors(rows)[2] > 0.0;
     }
     // Whether a round of `rows` rows proposes: always with a fixed --draft-tokens; with auto unless the row count's
     // drafted rounds expected, in the long run, less than kRowsGainFloor of a plain round's tokens per time, then every
@@ -4132,6 +4256,9 @@ private:
     std::int32_t chain_width_ = 1; // DeviceLayout::chain_width: every chain's and copy's widest round
     std::int32_t round_width_ = 1;
     std::size_t proposer_tokens_ = 0;
+    // Copy indexes of finished requests, the last max_concurrency of them, for their conversations' next turns (build_proposer).
+    std::vector<std::unique_ptr<runtime::speculative::NgramProposer>> kept_proposers_;
+    void keep_proposer(Lane& lane) noexcept;
     DeviceBuffer records_backing_, ple_records_, qsa_records_, spec_device_;
     PinnedHostBuffer spec_host_{1};
     SpecLayout spec_layout_;

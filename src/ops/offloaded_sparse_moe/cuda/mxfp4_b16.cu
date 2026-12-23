@@ -3,9 +3,9 @@
 //
 //   A operand, activations: the column's BF16 x (up, by token) or the entry's BF16 h (down, by dispatch position),
 //     64 elements of each row a stage (cp.async.bulk) in padded shared rows.
-//   B operand, weights: the record's 272-byte units (16 rows x 32 E2M1 codes, a UE8M0 byte a row) as stored. A consumer
-//     forms c * 2^(s - 127) * 2^-40 in BF16, exact up to scale byte kMaxScale. A block of zero codes is zero
-//     under any scale.
+//   B operand, weights: the record's 272-byte units (16 rows x 32 E2M1 codes, a UE8M0 byte a row) as stored, or eight row
+//     groups' as one unit of the load's tall form (Tall down matrices, mxfp4_tall.h). A consumer forms
+//     c * 2^(s - 127) * 2^-40 in BF16, exact up to scale byte kMaxScale. A block of zero codes is zero under any scale.
 //   Per output one FP32 chain over the 16-element blocks in ascending K from +0, then one BF16 rounding of 2^40 times
 //     the sum. Up outputs take the bank's clamped ReLU squared table.
 //
@@ -16,6 +16,7 @@
 #include "ops/offloaded_sparse_moe/cuda/nvfp4_bf16_weights.cuh"
 #include "ops/offloaded_sparse_moe/cuda/passes.h"
 #include "ops/offloaded_sparse_moe/cuda/wide_expert.cuh"
+#include "ops/offloaded_sparse_moe/mxfp4_tall.h"
 
 #include "core/device.h"
 #include "ops/common/mbarrier.cuh"
@@ -32,6 +33,7 @@ namespace infernix::ops::moe_nvfp4 {
 namespace {
 
 namespace wide = offloaded_moe::wide;
+namespace tall = offloaded_moe::tall;
 using wide::bulk_load;
 using bf16 = __nv_bfloat16;
 
@@ -120,8 +122,12 @@ __device__ __forceinline__ unsigned scale_splat(unsigned s) {
     return ((min(s, static_cast<unsigned>(kMaxScale)) + 86U) << 7) * 0x00010001U;
 }
 
-template <bool Up, class S>
+template <bool Up, bool Tall, class S>
 __global__ void __launch_bounds__(S::kThreads, S::kPerSm) mxfp4_b16_kernel(const Args p) {
+    static_assert(!Tall || (!Up && S::kRowGroups % tall::kGroups == 0));
+    // A stage's weights arrive a row group at a time, or a band of eight.
+    constexpr int kLoads     = S::kRowGroups / (Tall ? tall::kGroups : 1);
+    constexpr int kLoadRows  = S::kRowGroups / kLoads; // its row groups
     constexpr int kK         = Up ? kX : kH;
     constexpr int kRows      = Up ? kH : kX;
     constexpr int kKTiles    = kK / kStageK;
@@ -188,9 +194,11 @@ __global__ void __launch_bounds__(S::kThreads, S::kPerSm) mxfp4_b16_kernel(const
                                   rows[i] + static_cast<std::size_t>(k) * kRowBytes, kRowBytes, &shared.full[stage]);
                     }
                 }
-                if (lane < S::kRowGroups) {
-                    bulk_load(shared.b[stage] + lane * kRun, matrix + lane * kRowGroupSize + static_cast<std::size_t>(k) * kRun,
-                              kRun, &shared.full[stage]);
+                if (lane < kLoads) {
+                    bulk_load(shared.b[stage] + lane * kLoadRows * kRun,
+                              matrix + static_cast<std::size_t>(lane * kLoadRows) * kRowGroupSize +
+                                  static_cast<std::size_t>(k * kLoadRows) * kRun,
+                              kLoadRows * kRun, &shared.full[stage]);
                 }
             }
         }
@@ -201,7 +209,9 @@ __global__ void __launch_bounds__(S::kThreads, S::kPerSm) mxfp4_b16_kernel(const
     const int lane = consumer & 31, warp = consumer >> 5;
     const int g = lane >> 2, t = lane & 3;
     const int a_row = lane & 15, a_piece = 16 * (lane >> 4);
-    const int code = 32 * (t >> 1) + 4 * g + 2 * (t & 1); // elements 2t, 2t + 1 of rows g (low nibbles) and g + 8
+    // Elements 2t, 2t + 1 of rows g (low nibbles) and g + 8 in a stored unit; the warp's row group of a band.
+    [[maybe_unused]] const int code    = 32 * (t >> 1) + 4 * g + 2 * (t & 1);
+    [[maybe_unused]] const int a_group = warp % kLoadRows;
     int it = 0;
 #pragma unroll 1
     for (int w = static_cast<int>(blockIdx.x); w < work; w += static_cast<int>(gridDim.x)) {
@@ -221,7 +231,7 @@ __global__ void __launch_bounds__(S::kThreads, S::kPerSm) mxfp4_b16_kernel(const
                 const int stage = it % S::kStages;
                 cta_mbarrier_wait(&shared.full[stage], (static_cast<unsigned>(it) / S::kStages) & 1U);
                 const auto* rows  = shared.a[stage];
-                const auto* units = shared.b[stage] + warp * kRun;
+                const auto* units = shared.b[stage] + (Tall ? warp / kLoadRows * kLoadRows : warp) * kRun;
 #pragma unroll
                 for (int u = 0; u < kStageK / 16; ++u) {
                     unsigned a[L][4];
@@ -230,11 +240,22 @@ __global__ void __launch_bounds__(S::kThreads, S::kPerSm) mxfp4_b16_kernel(const
                         ldmatrix_x4(a[m][0], a[m][1], a[m][2], a[m][3],
                                     smem_addr(rows + (m * 16 + a_row) * kRowStride + a_piece + 32 * u));
                     }
-                    const auto* unit  = units + (u >> 1) * kUnit;
-                    const auto* half  = unit + 128 * (u & 1) + code;
-                    const unsigned w0 = *reinterpret_cast<const std::uint16_t*>(half);
-                    const unsigned w1 = *reinterpret_cast<const std::uint16_t*>(half + 64);
-                    const unsigned s0 = scale_splat(unit[256 + g]), s1 = scale_splat(unit[264 + g]);
+                    unsigned w0, w1, s0, s1;
+                    if constexpr (Tall) {
+                        const auto* unit = units + (u >> 1) * tall::kUnitBytes;
+                        const auto* line = unit + tall::kLineBytes * (16 * (u & 1) + 2 * t) + tall::line_byte(a_group, g);
+                        w0 = line[0] | static_cast<unsigned>(line[tall::kLineBytes]) << 8;
+                        w1 = line[8 * tall::kLineBytes] | static_cast<unsigned>(line[9 * tall::kLineBytes]) << 8;
+                        s0 = scale_splat(unit[tall::kScales + 16 * a_group + g]);
+                        s1 = scale_splat(unit[tall::kScales + 16 * a_group + g + 8]);
+                    } else {
+                        const auto* unit = units + (u >> 1) * kUnit;
+                        const auto* half = unit + 128 * (u & 1) + code;
+                        w0 = *reinterpret_cast<const std::uint16_t*>(half);
+                        w1 = *reinterpret_cast<const std::uint16_t*>(half + 64);
+                        s0 = scale_splat(unit[256 + g]);
+                        s1 = scale_splat(unit[264 + g]);
+                    }
                     namespace bf16w = offloaded_moe::bf16w;
                     const unsigned b[2][2] = {
                         {bf16w::pair_weights((w0 | (w0 << 8)) & 0x000F000FU, s0),
@@ -288,10 +309,10 @@ __global__ void __launch_bounds__(S::kThreads, S::kPerSm) mxfp4_b16_kernel(const
     }
 }
 
-template <bool Up, class S>
+template <bool Up, bool Tall, class S>
 void launch(const Args& args, cudaStream_t stream) {
     constexpr int bytes = static_cast<int>(sizeof(typename S::Storage));
-    static constexpr auto kernel = mxfp4_b16_kernel<Up, S>;
+    static constexpr auto kernel = mxfp4_b16_kernel<Up, Tall, S>;
     static const bool configured = [] {
         CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, bytes));
         CUDA_CHECK(cudaFuncSetAttribute(kernel, cudaFuncAttributePreferredSharedMemoryCarveout,
@@ -305,9 +326,10 @@ void launch(const Args& args, cudaStream_t stream) {
 }
 
 template <class S>
-void run(const Args& args, cudaStream_t stream) {
-    launch<true, S>(args, stream);
-    launch<false, S>(args, stream);
+void run(const Args& args, bool raised, cudaStream_t stream) {
+    launch<true, false, S>(args, stream);
+    if (raised) { launch<false, true, S>(args, stream); }
+    else { launch<false, false, S>(args, stream); }
 }
 
 } // namespace
@@ -322,8 +344,8 @@ void launch_pass_mxfp4_b16(const bf16* x, const MoeDispatch& dispatch, const Moe
     CUDA_CHECK(cudaGetLastError());
     const Args args{dispatch, job_records, x, reinterpret_cast<std::uint16_t*>(layout.h_rows),
                     reinterpret_cast<std::uint16_t*>(outputs), source.ggml.relu2, layout.tiles, layout.pass_tiles, top_k};
-    if (tile == NarrowTile::kColumns) { run<NarrowTile>(args, stream); }
-    else { run<WideTile>(args, stream); }
+    if (tile == NarrowTile::kColumns) { run<NarrowTile>(args, source.ggml.tall_down, stream); }
+    else { run<WideTile>(args, source.ggml.tall_down, stream); }
 }
 
 } // namespace infernix::ops::moe_nvfp4

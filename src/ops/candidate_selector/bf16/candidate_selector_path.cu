@@ -29,6 +29,13 @@ struct DeviceArgs {
     bool couple_draws = false; // the drafts are verified by equality with sample()'s draws (couple_mode)
 };
 
+// What a sampled row's request leaves of its law of the sixteen candidates (SamplingConfig's top_k, top_p, min_p).
+struct Cuts {
+    int top_k   = kCandidates;
+    float top_p = 1.0F, min_p = 0.0F;
+    bool any    = false; // they can leave a candidate out
+};
+
 struct alignas(16) SelectorShared {
     __nv_bfloat16 successors[kCandidates * kRank];
     float product[kRank];
@@ -37,6 +44,9 @@ struct alignas(16) SelectorShared {
     float temperature;
     unsigned long long seed;
     int couple;
+    int top_k; // Cuts, a member each (shared memory takes no initializers)
+    float top_p, min_p;
+    bool cut;
 };
 
 // How a sampled row's draws couple with its verification's draws: not at all (the proposal's own uniform), or as a
@@ -49,6 +59,42 @@ enum Couple : int { kUncoupled = 0, kCoupledGumbel = 1, kCoupledFull = 2 };
 __device__ __forceinline__ int couple_mode(const SamplingConfig& c, bool draws) {
     if (draws && sampling_full(c)) { return kCoupledFull; }
     return c.gumbel_max ? kCoupledGumbel : kUncoupled;
+}
+
+// A greedy row and one that samples the whole vocabulary have no cuts.
+__device__ __forceinline__ Cuts cuts_of(const SamplingConfig& c, int couple) {
+    Cuts out;
+    out.any = c.temperature > 0.0F && couple != kCoupledFull &&
+              ((c.top_k > 0 && c.top_k < kCandidates) || c.top_p < 1.0F || c.min_p > 0.0F);
+    if (out.any) {
+        out.top_k = c.top_k > 0 ? c.top_k : kCandidates;
+        out.top_p = c.top_p;
+        out.min_p = c.min_p;
+    }
+    return out;
+}
+
+// `weight` = exp((edge - max) / T) where the row's request leaves the candidate, else 0 (a warp-wide call). sample() keeps
+// the top_k best, and of those in descending order the ones whose weight is at least min_p of the largest's, until their mass
+// has reached top_p of the top_k's (sampling_normalize_support): the same cuts, equal weights by rank.
+__device__ __forceinline__ float left_weight(float weight, const Cuts& cuts) {
+    if (!cuts.any) { return weight; }
+    const int lane = threadIdx.x & 31;
+    float ahead    = 0.0F; // the candidates before this one: their mass and their number
+    int before     = 0;
+#pragma unroll
+    for (int step = 1; step < kCandidates; ++step) {
+        const int from    = (lane + step) & (kCandidates - 1);
+        const float other = __shfl_sync(kFullWarpMask, weight, from);
+        if (other > weight || (other == weight && from < lane)) {
+            ahead += other;
+            ++before;
+        }
+    }
+    const float total = warp_sum(before < cuts.top_k ? weight : 0.0F);
+    const bool left   = before == 0 || (before < cuts.top_k && weight >= cuts.min_p &&
+                                      (cuts.top_p >= 1.0F || ahead < cuts.top_p * total));
+    return lane < kCandidates && left ? weight : 0.0F;
 }
 
 // A Gumbel-max row's coupled draw (candidates ZH-01): the available rank maximizing
@@ -98,7 +144,7 @@ __device__ __forceinline__ int coupled_full_rank(float edge, float temperature, 
 // row's draw (`couple`, couple_mode) is coupled_rank's or coupled_full_rank's at base + step + 1 over the
 // lanes' `token`s.
 __device__ int draw_rank(float edge, float temperature, unsigned long long seed, int base, int step,
-                         float* q, int couple = kUncoupled, int token = 0) {
+                         float* q, const Cuts& cuts, int couple = kUncoupled, int token = 0) {
     const int position = base + step;
     const int lane      = threadIdx.x & 31;
     const float maximum = warp_max(edge);
@@ -109,7 +155,7 @@ __device__ int draw_rank(float edge, float temperature, unsigned long long seed,
         if (lane < kCandidates) q[lane] = lane == selected ? 1.0F : 0.0F;
         return selected;
     }
-    const float weight      = lane < kCandidates ? __expf((edge - maximum) / temperature) : 0.0F;
+    const float weight      = left_weight(lane < kCandidates ? __expf((edge - maximum) / temperature) : 0.0F, cuts);
     const float probability = weight / warp_sum(weight);
     if (lane < kCandidates) q[lane] = probability;
     if (couple == kCoupledFull) {
@@ -168,16 +214,16 @@ __device__ __forceinline__ void write_confidence(float edge, int selected, float
     if (lane == 0) *out = chosen / total;
 }
 
-// The pilot's confidence at a row (RX-01): the mean, over the row's temperature-T draw, of the drawn rank's
+// The pilot's confidence at a row (RX-01): the mean, over the row's draw at temperature T (its cuts applied), of the drawn rank's
 // temperature-1 softmax, sum_r q_T(r) q_1(r): the drawn token's confidence in expectation, read without a draw. The
 // best edge's own q_1, the first pilot, overstated a sampled draft's acceptance: the automatic length verified more
 // drafts (Qwen3.8-27B 2.6 % slower sampled than main over 24 seeds, this 0.15 %, 2026-12-13). Lane 0 writes it
 // (a warp-wide call).
-__device__ __forceinline__ void write_expected_confidence(float edge, float temperature, float* out) {
+__device__ __forceinline__ void write_expected_confidence(float edge, float temperature, const Cuts& cuts, float* out) {
     const int lane      = threadIdx.x & 31;
     const float maximum = warp_max(edge);
     const float one     = lane < kCandidates ? __expf(edge - maximum) : 0.0F;
-    const float drawn   = lane < kCandidates ? __expf((edge - maximum) / temperature) : 0.0F;
+    const float drawn   = left_weight(lane < kCandidates ? __expf((edge - maximum) / temperature) : 0.0F, cuts);
     const float cross   = warp_sum(one * drawn);
     const float total1  = warp_sum(one);
     const float totalT  = warp_sum(drawn);
@@ -228,10 +274,16 @@ __global__ __launch_bounds__(512, 1) void selector_walk_kernel(DeviceArgs a) {
         shared.temperature   = a.configs[batch].temperature;
         shared.seed          = a.configs[batch].seed;
         shared.couple        = couple_mode(a.configs[batch], a.couple_draws);
+        const Cuts row       = cuts_of(a.configs[batch], shared.couple);
+        shared.top_k         = row.top_k;
+        shared.top_p         = row.top_p;
+        shared.min_p         = row.min_p;
+        shared.cut           = row.any;
         pilot                = a.anchors[batch];
         diverged             = false;
     }
     __syncthreads();
+    const Cuts cuts{shared.top_k, shared.top_p, shared.min_p, shared.cut};
     const bool follow_pilot = a.confidence != nullptr && pilot_confidence(shared.temperature, shared.couple);
 #pragma unroll 1
     for (int step = 0; step < a.steps; ++step) {
@@ -247,7 +299,7 @@ __global__ __launch_bounds__(512, 1) void selector_walk_kernel(DeviceArgs a) {
             if (warp == 0) {
                 const float edge = lane < kCandidates ? shared.edge[lane] : -CUDART_INF_F;
                 const int best   = best_rank(edge);
-                write_expected_confidence(edge, shared.temperature, a.confidence + column);
+                write_expected_confidence(edge, shared.temperature, cuts, a.confidence + column);
                 if (lane == 0) {
                     pilot              = a.ids[column * kCandidates + best];
                     shared.predecessor = drawn;
@@ -259,13 +311,13 @@ __global__ __launch_bounds__(512, 1) void selector_walk_kernel(DeviceArgs a) {
             const float edge   = lane < kCandidates ? shared.edge[lane] : -CUDART_INF_F;
             const int token    = lane < kCandidates ? a.ids[column * kCandidates + lane] : 0;
             const int selected = draw_rank(edge, shared.temperature, shared.seed, shared.base_position, step,
-                                           a.q + column * kCandidates, shared.couple, token);
+                                           a.q + column * kCandidates, cuts, shared.couple, token);
             if (a.confidence != nullptr && !(follow_pilot && diverged)) {
                 // On the drawn chain: the pilot's expected confidence (its best edge leads on), a greedy or coupled
                 // row's its draw's.
                 const int best = follow_pilot ? best_rank(edge) : selected;
                 if (follow_pilot) {
-                    write_expected_confidence(edge, shared.temperature, a.confidence + column);
+                    write_expected_confidence(edge, shared.temperature, cuts, a.confidence + column);
                 } else {
                     write_confidence(edge, best, a.confidence + column);
                 }
@@ -303,6 +355,7 @@ __global__ __launch_bounds__(32) void selector_lattice_walk_kernel(DeviceArgs a,
     const auto seed         = a.configs[batch].seed;
     const float temperature = a.configs[batch].temperature;
     const int couple        = couple_mode(a.configs[batch], a.couple_draws);
+    const Cuts cuts         = cuts_of(a.configs[batch], couple);
     const int position      = a.positions[batch];
     const bool follow_pilot = a.confidence != nullptr && pilot_confidence(temperature, couple);
     int predecessor_rank    = 0;
@@ -317,14 +370,14 @@ __global__ __launch_bounds__(32) void selector_lattice_walk_kernel(DeviceArgs a,
                         lane]
                 : -CUDART_INF_F;
         const int token = lane < kCandidates ? a.ids[column * kCandidates + lane] : 0;
-        int selected = draw_rank(edge, temperature, seed, position, step, a.q + column * kCandidates, couple, token);
+        int selected = draw_rank(edge, temperature, seed, position, step, a.q + column * kCandidates, cuts, couple, token);
         if (follow_pilot) {
             const float pilot_edge =
                 lane < kCandidates
                     ? edges[(static_cast<std::int64_t>(column) * kCandidates + pilot_rank) * kCandidates + lane]
                     : -CUDART_INF_F;
             pilot_rank = best_rank(pilot_edge);
-            write_expected_confidence(pilot_edge, temperature, a.confidence + column);
+            write_expected_confidence(pilot_edge, temperature, cuts, a.confidence + column);
         } else if (a.confidence != nullptr) {
             write_confidence(edge, selected, a.confidence + column);
         }
@@ -347,7 +400,8 @@ struct TreeArgs {
     int steps;
     int width;
     int max_paths;
-    bool transport; // SpeculativeTreeShape::transport
+    bool transport;  // SpeculativeTreeShape::transport
+    bool free_chain; // SpeculativeTreeShape::free_chain
     // candidate_selector_tree's couple_draws: a full-vocabulary row's draws couple with sample()'s (couple_mode).
     bool couple_draws = false;
 };
@@ -360,11 +414,11 @@ __device__ void publish_tree_row(const TreeArgs& a, int row, int nodes, bool tre
 // The law a node's children are drawn from and scored by, one candidate rank per lane: the
 // proposal q at the row's temperature (bit-identical to draw_rank's) for sampled rows, and the
 // temperature-1 softmax of the edges for greedy rows, which only use it to rank branches.
-__device__ __forceinline__ float child_law(float edge, float temperature) {
+__device__ __forceinline__ float child_law(float edge, float temperature, const Cuts& cuts) {
     const int lane          = threadIdx.x & 31;
     const float scale       = temperature > 0.0F ? temperature : 1.0F;
     const float maximum     = warp_max(edge);
-    const float weight      = lane < kCandidates ? __expf((edge - maximum) / scale) : 0.0F;
+    const float weight      = left_weight(lane < kCandidates ? __expf((edge - maximum) / scale) : 0.0F, cuts);
     const float probability = weight / warp_sum(weight);
     return lane < kCandidates ? probability : 0.0F;
 }
@@ -438,7 +492,8 @@ __device__ __forceinline__ int draw_untaken(float edge, float law, unsigned take
 // product of the law values on v's path. The winner's next child is drawn without replacement
 // from its law with a counter index unique to (parent, sibling), so draws at one position never
 // share a uniform. Children never exceed depth K and leaves never exceed max_paths; a row stops
-// early when no node can take another child.
+// early when no node can take another child. A free tree (a.free_chain) starts from the anchor alone, so its
+// main chain is as long as its columns are the best ones left.
 //
 // Independent: `edges` is FP32 [16,K,B], one edge row per position whatever the predecessor's rank
 // (candidate_tree), instead of the lattice's [16,16,K,B].
@@ -490,8 +545,10 @@ __global__ __launch_bounds__(32) void selector_tree_build_kernel(TreeArgs a, con
     // target's own draw, so it builds no transport shape: its children are its coupled scores' top ranks.
     const int couple          = greedy ? kUncoupled : couple_mode(a.configs[row], a.couple_draws);
     const bool transport      = a.transport && !greedy && couple == kUncoupled && tree_row;
-    // A transport row's shape takes each node's best untaken rank, as a greedy row's does.
+    // A transport row's shape takes each node's best untaken rank, as a greedy row's does, so its law keeps all sixteen:
+    // a child past the cuts would have no mass, which its verification needs.
     const bool shape_greedy   = greedy || transport;
+    const Cuts cuts           = transport ? Cuts{} : cuts_of(a.configs[row], couple);
     const std::int64_t q_base = static_cast<std::int64_t>(row) * drafts;
     __syncwarp();
     if (lane == 0) score[0] = 1.0F;
@@ -512,12 +569,14 @@ __global__ __launch_bounds__(32) void selector_tree_build_kernel(TreeArgs a, con
         if (lane == 0) a.drafts[q_base + column - 1] = a.ids[lattice * kCandidates + selected];
     };
 
-    // Main chain.
+    // Main chain. A free tree's row has none of its own; a chain row beside one stops at the round's last column.
+    const bool free_row = a.free_chain && tree_row;
+    const int chain     = free_row ? 0 : k < drafts ? k : drafts;
 #pragma unroll 1
-    for (int step = 0; step < k; ++step) {
+    for (int step = 0; step < chain; ++step) {
         const int column = step + 1, from = step;
         const float edge = lattice_edge(step, rank[from]);
-        const float p    = child_law(edge, temperature);
+        const float p    = child_law(edge, temperature, cuts);
         if (lane < kCandidates) law[from][lane] = p;
         int selected = 0;
         if (transport) {
@@ -525,7 +584,7 @@ __global__ __launch_bounds__(32) void selector_tree_build_kernel(TreeArgs a, con
         } else {
             const int token = lane < kCandidates ? a.ids[(row * k + step) * kCandidates + lane] : 0;
             selected = draw_rank(edge, temperature, seed, position, step, a.q + (q_base + column - 1) * kCandidates,
-                                 couple, token);
+                                 cuts, couple, token);
             publish_column(column, step, selected, nullptr);
         }
         __syncwarp();
@@ -542,12 +601,17 @@ __global__ __launch_bounds__(32) void selector_tree_build_kernel(TreeArgs a, con
         __syncwarp();
     }
 
-    int nodes = k + 1;
+    int nodes = chain + 1;
     if (tree_row) {
+        if (free_row) {
+            const float p = child_law(lattice_edge(0, 0), temperature, cuts);
+            if (lane < kCandidates) law[0][lane] = p;
+            __syncwarp();
+        }
         // Lane v keeps node v's next-child priority.
         float priority = -CUDART_INF_F;
 #pragma unroll 1
-        for (int v = 0; v < k; ++v) {
+        for (int v = 0; v < (free_row ? 1 : chain); ++v) {
             const float e = next_child_expectation(lane < kCandidates ? law[v][lane] : 0.0F, taken[v],
                                                    shape_greedy);
             if (lane == v) priority = e > -CUDART_INF_F ? score[v] * e : -CUDART_INF_F;
@@ -603,7 +667,7 @@ __global__ __launch_bounds__(32) void selector_tree_build_kernel(TreeArgs a, con
             float first = -CUDART_INF_F;
             if (depth[column] < k) {
                 const float child_edge = lattice_edge(depth[column], selected);
-                const float c          = child_law(child_edge, temperature);
+                const float c          = child_law(child_edge, temperature, cuts);
                 if (lane < kCandidates) law[column][lane] = c;
                 const float e = next_child_expectation(c, 0U, shape_greedy);
                 first         = e > -CUDART_INF_F ? score[column] * e : -CUDART_INF_F;
@@ -614,7 +678,7 @@ __global__ __launch_bounds__(32) void selector_tree_build_kernel(TreeArgs a, con
         }
     } else {
         const int extent = a.extents[row];
-        nodes            = (extent < 0 ? 0 : (extent > k ? k : extent)) + 1;
+        nodes            = (extent < 0 ? 0 : (extent > chain ? chain : extent)) + 1;
     }
     std::uint32_t sampled = 0U;
     if (transport) {
@@ -625,7 +689,7 @@ __global__ __launch_bounds__(32) void selector_tree_build_kernel(TreeArgs a, con
             if (children[v] == 0) continue; // uniform: shared
             const int step   = depth[v];
             const float edge = lattice_edge(step, rank[v]);
-            const float p    = child_law(edge, temperature);
+            const float p    = child_law(edge, temperature, cuts);
             if (lane < kCandidates) law[v][lane] = p;
             __syncwarp();
             unsigned used = 0U;
@@ -668,7 +732,7 @@ __device__ void publish_tree_row(const TreeArgs& a, int row, int nodes, bool tre
     SpeculativeTreeRow& out = a.rows[row];
     if (lane == 0) {
         out.nodes       = nodes;
-        out.main_depth  = k;
+        out.main_depth  = a.free_chain && tree_row ? 0 : k;
         out.tree        = tree_row ? 1 : 0;
         out.transport   = transport ? 1 : 0;
         out.sampled     = transport ? sampled : 0U;
@@ -779,7 +843,7 @@ __global__ __launch_bounds__(32) void chain_tree_build_kernel(ChainTreeArgs c) {
             const float s = lane < c.score_ranks
                                 ? c.scores[lattice * c.score_ranks + lane]
                                 : -CUDART_INF_F;
-            p = child_law(s, 0.0F);
+            p = child_law(s, 0.0F, Cuts{});
         }
         if (lane < kCandidates) {
             law[from][lane] = p;
@@ -905,6 +969,7 @@ void candidate_selector_tree_launch(const Tensor& candidate_ids, const Tensor& u
                              shape.nodes,
                              shape.paths,
                              shape.transport,
+                             shape.free_chain,
                              couple_draws};
     CUDA_CHECK(pdl::launch_consumer({dim3(candidate_ids.ne[2]), dim3(32), 0, stream},
                                     selector_tree_build_kernel<false>, tree_args,
@@ -931,7 +996,9 @@ void candidate_tree_launch(const Tensor& candidate_ids, const Tensor& unary_scor
                              candidate_ids.ne[1],
                              shape.nodes,
                              shape.paths,
-                             shape.transport};
+                             shape.transport,
+                             shape.free_chain,
+                             false};
     CUDA_CHECK(pdl::launch_consumer({dim3(candidate_ids.ne[2]), dim3(32), 0, stream},
                                     selector_tree_build_kernel<true>, tree_args,
                                     static_cast<const float*>(unary_scores.data)));

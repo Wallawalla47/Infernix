@@ -1919,6 +1919,12 @@ Uncalibrated terms keep the index's generic defaults. No separate calibration ru
      the head stops waiting once the sibling passes the target, finishes or is cancelled. So a missing
      snapshot never blocks it for long. (Until 2026-11-15 only the sibling's completion re-armed it: a
      follower waited out the leader's whole prompt.)
+   - Muse Glimmer and Mistral 5 Nano decide by one host-tested rule (`runtime/prefix_cache/sibling_wait.h`,
+     2026-12-22). The two prompts share at least 256 tokens more than the cache serves now. The lane's
+     deepest planned tap in the shared part serves, unless the tokens behind it cost the request more
+     than another cut costs the lane. The request waits only when the prompt time it saves exceeds that
+     cut and a snapshot's way to the Host and back, and when twice the lane's prompt time up to the
+     target is within the wait limit.
    - Gate: total prefill tokens reduced on the concurrent-shared-prefix trace, with no TTFT
      regression for other requests.
 3. **Output-boundary snapshots** (not implemented). The Frontend's output parser signals structural boundaries

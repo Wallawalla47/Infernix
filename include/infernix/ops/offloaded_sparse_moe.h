@@ -116,7 +116,7 @@ struct MoeDispatch {
     std::int32_t* offsets = nullptr; // [E + 1]
     std::int32_t* cursor  = nullptr; // [E] scratch
     std::int32_t* entries = nullptr; // [k*T]: t * k + slot, grouped by expert
-    std::int32_t* jobs    = nullptr; // [E]: experts with entries, ascending id
+    std::int32_t* jobs    = nullptr; // [job_slots]: experts with entries, ascending id
     std::int32_t* job_count = nullptr; // [1]
     // A dispatch with a shared job (shared_job of moe_dispatch): expert E (one past the routed ones)
     // holds entries shared_first + t for every column t, after the k*T routed entries
@@ -129,6 +129,17 @@ struct MoeDispatch {
     // (every wide route computes an entry from its own column alone). Null: this call's counts. Jobs still compute
     // only this call's entries.
     const std::int32_t* route_offsets = nullptr;
+    // Set by the caller before the dispatch (moe_split_columns): the most entries a job may hold. An expert with more then has
+    // several jobs: jobs[j] = expert | part << 16, part p the entries [offsets[expert] + p * split_columns, + split_columns) of it,
+    // and job_count counts parts. 0: one job an expert, jobs[j] = expert.
+    std::int32_t split_columns = 0;
+    // The words `jobs` holds (carve_moe_dispatch: its `experts`). A split dispatch may need one an entry.
+    std::int32_t job_slots = 0;
+    // Set by latent_front, null after every other dispatch call: what a narrow pass reads of a job as one line of four words, in
+    // the experts' workspace (ops/offloaded_sparse_moe/cuda/pass_common.cuh, "job lines").
+    const std::uint32_t* job_lines = nullptr;
+    // With them: the word that kernel counts up as it writes the lines and the experts' input, for a pass that starts beside it.
+    const std::uint32_t* lines_ready = nullptr;
 };
 
 [[nodiscard]] std::size_t moe_dispatch_bytes(std::int32_t experts, std::int32_t entries);
@@ -141,6 +152,21 @@ struct MoeDispatch {
 /// route log keeps the routed ids only).
 void moe_dispatch(const MoeRouting& routing, std::int32_t experts, MoeDispatch& dispatch,
                   std::int32_t* route_log, cudaStream_t stream, bool shared_job = false);
+/// projection_fp32 of the router and the shared expert's score, moe_route_dispatch and moe_experts_prepare in one kernel, for a call
+/// of at most kMoeFrontColumns columns on a Qwen4-35B-A3B bank whose experts all lie in VRAM: the same routing, dispatch and experts'
+/// input (NarrowA16::kBf16 reads x as given), bit for bit, and with them the jobs' lines, from which the narrow passes read what they need of a job at once. `x` BF16
+/// [H, T] is the MoE's input, `router` BF16 [H, E], `score` BF16 [H, 1]. `exchange` is device memory of moe_front_exchange_bytes()
+/// that the caller keeps between calls and fills with 0xFF bytes before the first; two calls may not use it at once. The call's moe_experts
+/// follows on the same stream with x_prepared. A call of more than eight columns must split its larger experts (moe_split_columns, set in
+/// `dispatch`): a job's line holds eight entries.
+struct MoeExpertSource;
+inline constexpr std::int32_t kMoeFrontColumns = 16;
+[[nodiscard]] std::size_t moe_front_exchange_bytes() noexcept;
+[[nodiscard]] bool moe_front_admits(const Tensor& x, const Tensor& router, const Tensor& score, const MoeExpertSource& source, std::int32_t top_k,
+                                    std::int32_t max_jobs, void* workspace, const Tensor& outputs);
+void moe_front(const Tensor& x, const Tensor& router, const Tensor& score, std::int32_t top_k, void* exchange, MoeRouting& routing,
+               MoeDispatch& dispatch, std::int32_t* route_log, const MoeExpertSource& source, std::int32_t max_jobs, void* workspace,
+               const Tensor& outputs, cudaStream_t stream);
 /// moe_route then moe_dispatch (experts = E of the logits), in one kernel for decode and
 /// verification widths.
 void moe_route_dispatch(const Tensor& logits, std::int32_t top_k, MoeRouting& routing, MoeDispatch& dispatch,
@@ -178,7 +204,11 @@ struct MoeCpuChannel {
     // record could not be read). Null for services without one.
     const std::uint32_t* status         = nullptr;
     const std::uint32_t* heartbeat      = nullptr; // mapped; changes at least every few ms while the host is alive
-    std::uint32_t* sequence             = nullptr; // device counter of published requests
+    std::uint32_t* sequence             = nullptr; // device: the last request's MissRequest::sequence
+    // Calls of at most offloaded_moe::kMessageColumns columns (miss_request.h): [kMessageBuffers] mapped requests, and their x,
+    // BF16 [H, kMessageColumns, kMessageBuffers].
+    offloaded_moe::MissRequest* message = nullptr;
+    std::uint16_t* message_x            = nullptr;
     std::int32_t layer                  = 0;
     std::int32_t max_jobs               = 0;       // 0 disables
     std::int32_t max_columns            = 0;
@@ -280,6 +310,9 @@ struct MoeGgmlBank {
     // Optional on kLossless, which keeps full BF16 operands, rounds both linear outputs directly to BF16,
     // and uses correctly rounded FP32 tanh with a BF16 cast before the routed square.
     const std::uint16_t* relu2 = nullptr;
+    // An MXFP4 bank whose records, frames and landings hold their down matrices in the load's tall form
+    // (src/ops/offloaded_sparse_moe/mxfp4_tall.h): kExact and kBf16 calls of kA16 experts. The same outputs either way.
+    bool tall_down = false;
 };
 
 struct MoeExpertSource {
@@ -345,7 +378,8 @@ struct MoeExpertSource {
     // column count (no wide route, no narrow ring, the shared job included), so an expert's output depends
     // on neither its placement nor its column count; wider calls keep wide_a16's routes (WideA16::kA8: the 8-bit
     // wide route). The workspace is
-    // the one wide_a16 sizes; a CPU channel must carry the same choice. W4A4 experts ignore it.
+    // the one wide_a16 sizes; a CPU channel must carry the same choice. W4A4 experts ignore it. kBf16: a call of at most
+    // kMaxColumns columns, or one whose dispatch splits its larger experts (moe_split_columns), on a bank that lies in VRAM.
     offloaded_moe::NarrowA16 narrow_a16 = offloaded_moe::NarrowA16::kExact;
     // The reference call's column count (with MoeDispatch::route_offsets): every route choice made from the call's
     // width (a wide call, ggml-bf16-prefill's BF16 tiles, the 8-bit wide route) takes it instead of this call's. The
@@ -462,6 +496,14 @@ struct MoeExpertSource {
 /// and block-FP8 integer tiles) give the narrow kernels' bits; the BF16 prompt route (WideA16::kBf16) gives every job
 /// one arithmetic at every width.
 [[nodiscard]] bool moe_routes_by_width(const MoeExpertSource& source, std::int32_t columns);
+
+/// The most entries a job may hold in a call of `columns` columns and `entries` routed entries whose dispatch splits its larger
+/// experts (MoeDispatch::split_columns), or 0 where the call keeps one job an expert. It is 8 for a call of 9 to 32 columns on a
+/// resident NVFP4 W4A16 bank (every record readable where it is, no CPU or fetch channel, no shared job) whose narrow and wide
+/// routes are both exact and whose narrow kernels are the tensor-core ones: every part takes them, which give an entry the wide
+/// route's bits, so the call plans no wide tiles, stages nothing and runs one pass, as a call of at most 8 columns does. Under
+/// NarrowA16::kBf16 likewise: every part takes that route's passes, whose bits a call of at most 8 columns gives too.
+[[nodiscard]] std::int32_t moe_split_columns(const MoeExpertSource& source, std::int32_t columns, std::int32_t entries);
 
 /// The widest moe_experts call of a bank of this gate/up plane format under this wide route whose every job takes the
 /// narrow kernels: 16 columns for a block-FP8 bank on its exact route (its narrow kernels give the integer tiles' bits)

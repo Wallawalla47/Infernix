@@ -153,7 +153,8 @@ std::vector<SpeculativeRoundShape> speculative_round_shapes(const EngineOptions&
         const bool plain_batches = batch_drafts != 0 && options.max_concurrency > 1;
         const std::vector<std::uint32_t> batch =
             plain_batches ? std::vector<std::uint32_t>{} : dflash_policy_widths(spec.draft_tokens, true);
-        for (const std::uint32_t width : dflash_policy_widths(spec.draft_tokens, false)) {
+        // Beside free trees the chains serve a round with a constrained row, or a request's last tokens: the coarse widths do.
+        for (const std::uint32_t width : dflash_policy_widths(spec.draft_tokens, tree_widths.free_chain)) {
             const bool batches = std::find(batch.begin(), batch.end(), width) != batch.end();
             shapes.push_back({.kind          = SpeculativeRoundKind::Neural,
                               .verify_drafts = width - 1U,
@@ -2007,6 +2008,13 @@ std::uint32_t resolve_auto_draft_length_impl(const execution::Parameters& parame
         }
     }
     const ExecutionSchedule schedule = execution_schedule(parameters, options);
+    // Automatic lengths take automatic trees where the configuration measured them faster (dflash_trees).
+    if (options.speculative.draft_tokens_auto && schedule.adaptive_dflash && !options.speculative.draft_trees_off &&
+        !options.speculative.draft_tree_auto &&
+        !tree_table_enabled(options.speculative.draft_tree_nodes) && tree_verification_supported(parameters) &&
+        dflash_trees(select_fast_paths(parameters.model, options).configuration, options.speculative.backend).columns != 0) {
+        options.speculative.draft_tree_auto = true;
+    }
     if (!options.speculative.draft_tokens_auto || schedule.adaptive_mtp || schedule.adaptive_dflash) {
         return 0;
     }
@@ -2100,14 +2108,26 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
     }
     const bool adaptive_mtp    = execution_schedule(parameters, options).adaptive_mtp;
     const bool adaptive_dflash = execution_schedule(parameters, options).adaptive_dflash;
+    const FastPathConfiguration configuration = select_fast_paths(parameters.model, options).configuration;
     // adaptive-dflash verifies its policy's chain widths. Automatic trees of K + 5 and K + 9 columns
-    // on its 15-draft block ran slower than the chain they replace (2026-10-22, NVFP4 27B, one
-    // request: 20 and 24 columns -1.0 to -1.9 % by the same-text estimate), and the tree controller
-    // times the chain only when the policy verifies the whole block, so automatic widths resolve to
-    // chains there.
+    // on its 15-draft block, whose main chain took all fifteen, ran slower than the chain they replace
+    // (2026-10-22, NVFP4 27B, one request: 20 and 24 columns -1.0 to -1.9 % by the same-text estimate),
+    // so automatic widths are not those there.
     if (adaptive_dflash) {
         tree_widths.automatic.clear();
         tree_widths.automatic_max_batch = 0;
+        // Where the configuration lists free trees (resolve_auto_draft_length_impl asked for them), they take the chains' place.
+        if (options.speculative.draft_tree_auto && tree_verification_supported(parameters)) {
+            const DFlashTrees trees = dflash_trees(configuration, options.speculative.backend);
+            if (trees.columns != 0) {
+                tree_widths.automatic = {trees.columns};
+                if (options.max_context > trees.long_context) { tree_widths.automatic.insert(tree_widths.automatic.begin(), trees.long_columns); }
+                tree_widths.automatic_max_batch = std::min(trees.rows, options.max_concurrency);
+                tree_widths.long_context        = trees.long_context;
+                if (options.max_concurrency > trees.rows) { tree_widths.batch_columns = trees.batch_columns; }
+                tree_widths.free_chain          = true;
+            }
+        }
     }
     // MTP trees extend each chain over its drafts' sparse proposals, which only sampled-mtp-drafts
     // publishes (the confidence schedules of offloaded experts, the cut and the calibrated extents
@@ -2131,7 +2151,6 @@ make_sequence_planner_impl(const execution::Parameters& parameters, DeviceContex
         throw std::logic_error("--draft-tokens auto reached planning without its policy; "
                                "resolve_auto_draft_length was not applied");
     }
-    const FastPathConfiguration configuration = select_fast_paths(parameters.model, options).configuration;
     const std::vector<SpeculativeRoundShape> round_shapes = speculative_round_shapes(
         options, tree_widths, adaptive_mtp, adaptive_dflash,
         dflash_batch_drafts(configuration, options.speculative.backend));

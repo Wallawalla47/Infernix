@@ -20,7 +20,7 @@ constexpr float excluded = -std::numeric_limits<float>::infinity();
 
 void run(int n, int width, float temp, float top, float floor, bool ties = false) {
     const int stride = (n + 31) / 32;
-    std::vector<int> drafts{5, 7, 5, 0, 7, 5, 1}, counts(n);
+    std::vector<int> drafts{5, 7, 5, 0, 7, 5, 1, 0, 12, 5, 7, 1, 12, 0, 5}, counts(n);
     std::vector<unsigned> mask(width * stride, ~0U);
     std::vector<float> values(n * width), expected(n * width, excluded);
     for (int id = 0; id < n; ++id) { counts[id] = ties ? 0 : (id % 5); }
@@ -167,6 +167,9 @@ INFERNIX_OP_TEST(vocabulary_filter) {
     nonfinite();
     run(31, 1, 1, 1, 0.005F);
     run(1025, 8, 0.75F, 0.91F, 0.025F);
+    run(1025, 16, 0.75F, 0.91F, 0.025F); // Mistral 5 Nano's longest copy and the target's own column
+    run(131072, 16, 0.8F, 1, 0.01F);
+    run(131072, 9, 0.8F, 0.95F, 0);
     run(262144, 8, 1, 1, 0.005F);
     run(262144, 3, 0.6F, 0.98F, 0);
     run(262144, 8, 1, 1, 1, true);

@@ -3,6 +3,7 @@
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/tensor.h"
+#include "infernix/ops/gated_rmsnorm.h"
 #include "infernix/ops/speculative_tree.h"
 
 #include <cuda_runtime.h>
@@ -22,6 +23,17 @@ namespace infernix::ops {
                                                                    std::int32_t value_heads,
                                                                    std::int32_t min_tokens,
                                                                    std::int32_t max_tokens);
+
+/// gated_rmsnorm of a recurrence's output in the recurrence's own kernel: normed holds that Op's bits for (out, weight, gate, kind, eps),
+/// with no launch between the recurrence and the reader of its normalized rows. The last block to end a value head's rows normalises them,
+/// so out stays an operand: written, then read back.
+///   weight BF16 [128]; gate (z) and normed BF16 of out's shape; arrivals I32 [Hv, B], zero before the first call and after every one,
+///   for one call at a time. All contiguous, BF16 on four bytes, eps positive.
+struct GdnHeadNorm {
+    Tensor weight, gate, normed, arrivals;
+    RmsGate kind = RmsGate::Silu;
+    float eps    = 0.0F;
+};
 
 // The chunked route's arithmetic (T at or above its minimum; shorter calls run the recurrent route
 // either way). Compensated is the documented route below. Fp16Accumulate (the gdn-f16-accumulate fast
@@ -109,7 +121,8 @@ void gated_delta_net_batch_update(const Tensor& q, const Tensor& k, const Tensor
 void gated_delta_net_batch_update_gating(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& a,
                                          const Tensor& b, const Tensor& A_log, const Tensor& dt_bias, float scale,
                                          bool normalize_qk, Tensor& ssm_states, const Tensor& source_state_slots,
-                                         const Tensor& destination_state_slots, Tensor& out, cudaStream_t stream);
+                                         const Tensor& destination_state_slots, Tensor& out, cudaStream_t stream,
+                                         const GdnHeadNorm* norm = nullptr);
 
 /**
  * Op: gated_delta_net_replay_record
@@ -155,7 +168,8 @@ void gated_delta_net_replay_record_conv(const Tensor& qkv, const Tensor& conv_we
                                         const Tensor& a, const Tensor& b, const Tensor& A_log, const Tensor& dt_bias,
                                         bool a_direct, float scale, const Tensor& ssm_states,
                                         const Tensor& initial_state_slots, Tensor& key_record, Tensor& value_record,
-                                        Tensor& gate_record, Tensor& out, cudaStream_t stream);
+                                        Tensor& gate_record, Tensor& out, cudaStream_t stream,
+                                        const GdnHeadNorm* norm = nullptr);
 
 // How the tree form of gated_delta_net_replay_record computes its outputs.
 enum class GdnTreeRecordRoute : std::uint8_t {

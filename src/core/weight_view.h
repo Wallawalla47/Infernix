@@ -139,6 +139,9 @@ struct ExpertBankPlanes {
     QType down_format            = QType::NVFP4_MUL;
     std::uint64_t gate_row_bytes = 0;
     std::uint64_t down_row_bytes = 0;
+    // An MXFP4 bank whose down matrices the load rewrote in the tall form (ops/offloaded_sparse_moe/mxfp4_tall.h;
+    // runtime/expert_offload/expert_bank.h raise_down_matrices): [experts][hidden] row references. Null: as stored.
+    const std::uint8_t* tall_refs = nullptr;
 };
 [[nodiscard]] ExpertBankPlanes expert_bank_planes(const WeightParent& parent);
 // The layout of a bank whose records are not resident (read in place by the SSD tier): records is

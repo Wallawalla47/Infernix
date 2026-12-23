@@ -1,10 +1,12 @@
 #include "core/linear_attention_state.h"
 
 #include "core/device.h"
+#include "core/range_batch.h"
 
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace infernix {
 namespace {
@@ -215,30 +217,26 @@ void LinearAttentionStatePool::copy_slot(std::int32_t src, std::int32_t dst, cud
     validate_layer_slot(*this, 0, src, "LinearAttentionStatePool copy_slot source");
     validate_layer_slot(*this, 0, dst, "LinearAttentionStatePool copy_slot destination");
     if (src == dst) { return; }
+    std::vector<DeviceRangeCopy> copies;
+    copies.reserve(2ULL * layer_count());
     for (std::uint32_t layer = 0; layer < layer_count(); ++layer) {
-        const Tensor source      = conv_slot(layer, src);
-        const Tensor destination = conv_slot(layer, dst);
-        CUDA_CHECK(cudaMemcpyAsync(destination.data, source.data, source.bytes(),
-                                   cudaMemcpyDeviceToDevice, stream));
+        const Tensor conv = conv_slot(layer, src), recurrent = recurrent_slot(layer, src);
+        copies.push_back({conv_slot(layer, dst).data, conv.data, conv.bytes()});
+        copies.push_back({recurrent_slot(layer, dst).data, recurrent.data, recurrent.bytes()});
     }
-    for (std::uint32_t layer = 0; layer < layer_count(); ++layer) {
-        const Tensor source      = recurrent_slot(layer, src);
-        const Tensor destination = recurrent_slot(layer, dst);
-        CUDA_CHECK(cudaMemcpyAsync(destination.data, source.data, source.bytes(),
-                                   cudaMemcpyDeviceToDevice, stream));
-    }
+    copy_device_ranges(copies, stream);
 }
 
 void LinearAttentionStatePool::zero_slot(std::int32_t slot, cudaStream_t stream) {
     validate_layer_slot(*this, 0, slot, "LinearAttentionStatePool zero_slot");
+    std::vector<DeviceRange> cleared;
+    cleared.reserve(2ULL * layer_count());
     for (std::uint32_t layer = 0; layer < layer_count(); ++layer) {
-        const Tensor state = conv_slot(layer, slot);
-        CUDA_CHECK(cudaMemsetAsync(state.data, 0, state.bytes(), stream));
+        const Tensor conv = conv_slot(layer, slot), recurrent = recurrent_slot(layer, slot);
+        cleared.push_back({conv.data, conv.bytes()});
+        cleared.push_back({recurrent.data, recurrent.bytes()});
     }
-    for (std::uint32_t layer = 0; layer < layer_count(); ++layer) {
-        const Tensor state = recurrent_slot(layer, slot);
-        CUDA_CHECK(cudaMemsetAsync(state.data, 0, state.bytes(), stream));
-    }
+    zero_device_ranges(cleared, stream);
 }
 
 void LinearAttentionStatePool::zero_all(cudaStream_t stream) {

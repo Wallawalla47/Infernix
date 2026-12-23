@@ -14,6 +14,7 @@ struct Nvfp4A16Operands {
     const std::uint8_t* scales;
     int rows, k, tokens;
     float alpha;
+    bool streamed = false; // Weight::streamed
 };
 
 struct Nvfp4A4Operands {
@@ -28,6 +29,7 @@ struct Nvfp4A4Operands {
     int terms                = 1;
     std::int64_t code_plane  = 0;
     std::int64_t scale_plane = 0;
+    bool streamed            = false; // Weight::streamed
 };
 
 inline Nvfp4A16Operands nvfp4_a16_operands(const Tensor& x, const Weight& w) {
@@ -37,7 +39,8 @@ inline Nvfp4A16Operands nvfp4_a16_operands(const Tensor& x, const Weight& w) {
             w.n,
             w.k,
             x.ne[1],
-            nvfp4_a16_alpha(w)};
+            nvfp4_a16_alpha(w),
+            w.streamed};
 }
 
 inline Nvfp4A4Operands nvfp4_a4_operands(const Weight& w, Nvfp4A4Workspace x, int tokens,
@@ -53,7 +56,8 @@ inline Nvfp4A4Operands nvfp4_a4_operands(const Weight& w, Nvfp4A4Workspace x, in
             layout,
             x.terms,
             static_cast<std::int64_t>(x.code_plane),
-            static_cast<std::int64_t>(x.scale_plane)};
+            static_cast<std::int64_t>(x.scale_plane),
+            w.streamed};
 }
 
 template <class Schedule, class Operands>

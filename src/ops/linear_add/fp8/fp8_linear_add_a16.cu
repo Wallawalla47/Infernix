@@ -45,6 +45,13 @@ void launch_matrix(const Tensor& x, const Operands& operands, const Weight& weig
         if (x.ne[1] <= 8) return sliced.template operator()<8, 8, 2>();
     }
     if (x.ne[1] <= 16) return sliced.template operator()<16, 8, 2>();
+    if constexpr (K == 6144) {
+        // Two rows of tiles over one copy of the activations: 25.3 and 27.2 us at 24 and 32 columns, the ring below 31 at 32 (cold L2,
+        // RTX 5090, 22 December 2026).
+        if (x.ne[1] <= 32) {
+            return launch_fp8_a16_sliced_k_mma<Fp8ScheduleInstance<Fp8SlicedRowsInstance<32, 4, 2, 2, 2>, K>>(operands, output, epilogue, stream);
+        }
+    }
     // Wider verification rows stream both operands through the ring GEMM's consumers. 32-column tiles keep every
     // SM busy through 192 columns, where the stream rather than BF16 Tensor Core work sets the time; the
     // 64-column tile then holds the Tensor Core limit beyond 192, except where its tile count
@@ -70,8 +77,8 @@ void launch_matrix(const Tensor& x, const Operands& operands, const Weight& weig
 
 void fp8_linear_add_invariant_launch(const Tensor& x, const Weight& weight, Tensor& residual,
                                      cudaStream_t stream, const LoraAddend* lora) {
-    // The tiles run 8 K-warps over the same K slices and reduce them in the same order, and the
-    // MMA's columns are independent; wider calls run as 64-column slices.
+    // The tiles run 8 K-warps over the same K slices and reduce them in the same order, whatever their rows, and the
+    // MMA's columns are independent; past 16 columns two rows of tiles share a block's activations, 32 columns a slice.
     auto* data          = static_cast<__nv_bfloat16*>(residual.data);
     const LinearBf16Output output{data, weight.n};
     if (weight.k != 6144 && weight.k != 17408) {
@@ -86,8 +93,9 @@ void fp8_linear_add_invariant_launch(const Tensor& x, const Weight& weight, Tens
             return launch_fp8_a16_sliced_k_mma<
                 Fp8ScheduleInstance<Fp8SlicedInstance<16, 8, 2>, K>>(operands, output, epilogue,
                                                                     stream);
-        launch_fp8_a16_sliced_k_mma<Fp8ScheduleInstance<Fp8SlicedInstance<64, 8, 1>, K>>(
-            operands, output, epilogue, stream);
+        if (x.ne[1] <= 24)
+            return launch_fp8_a16_sliced_k_mma<Fp8ScheduleInstance<Fp8SlicedRowsInstance<24, 8, 2, 2, 1>, K>>(operands, output, epilogue, stream);
+        launch_fp8_a16_sliced_k_mma<Fp8ScheduleInstance<Fp8SlicedRowsInstance<32, 8, 2, 2, 1>, K>>(operands, output, epilogue, stream);
     };
     if (weight.k == 6144) {
         return with_fp8_a16_operands(

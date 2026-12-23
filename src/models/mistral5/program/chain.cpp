@@ -39,8 +39,8 @@ SparseMqaCall Program::draft_call(std::span<const SequenceHandle> rows, int shif
 // Input t supplies the successor embedding of hidden[t-1]. At a
 // committed frontier N, draft rows [0,N-1) are valid and carry contains
 // hidden[N-1]. Later provisional rows are overwritten before any use.
-void Program::record_history(SequenceHandle s, int offset, int width, bool first_ready, Tensor embedded) {
-    const int start = static_cast<int>(lane(s).processed);
+void Program::record_history(SequenceHandle s, int offset, int width, bool first_ready, Tensor embedded, int at) {
+    const int start = static_cast<int>(lane(s).processed) + at;
     const auto stream = device_.stream;
     auto carry = plan_.carry.bind(backing_).slice(1, static_cast<int>(s.lane), 1);
     const auto hidden = prompt_rows(PromptRows::Hidden, offset + width).slice(1, offset, width);
@@ -66,7 +66,7 @@ void Program::record_history(SequenceHandle s, int offset, int width, bool first
         const auto ids = plan_.ids.bind(backing_).slice(0, offset + skip, n);
         auto embedding = embedded.data ? embedded.slice(1, skip, n) : prompt_rows(PromptRows::Embeddings, n);
         if (!embedded.data) { ops::embedding(ids, model_.embedding, embedding, stream); }
-        mtp_history(model_.draft->stem, embedding, previous, *state_.draft, draft_call({&s, 1}, skip - 1, n),
+        mtp_history(model_.draft->stem, embedding, previous, *state_.draft, draft_call({&s, 1}, at + skip - 1, n),
                     main_, stream);
     }
     CUDA_CHECK(cudaMemcpyAsync(carry.data, hidden.slice(1, width - 1, 1).data, carry.bytes(),
@@ -496,7 +496,7 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
                 ops::vocabulary_rejection(values, prefix, support, q, cfg.temperature, cfg.seed, start + 1,
                                           selected, work, stream);
             } else {
-                std::array<ops::SamplingConfig, kMaxDrafts + 1> draws{};
+                std::array<ops::SamplingConfig, kMaxCopies + 1> draws{};
                 for (int i = 0; i < reachable; ++i) {
                     draws[i].temperature = cfg.temperature;
                     draws[i].seed = cfg.seed;
@@ -535,10 +535,12 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
         auto* counts = drawn + columns;
         auto* failed = counts + batch;
         auto* kept = failed + batch + columns;
-        const std::array<PinnedResult, 5> told{{
+        auto* leads = kept + kSupportColumns;
+        const std::array<PinnedResult, 6> told{{
             {drawn, out.data, out.bytes()}, {counts, licensed.data, licensed.bytes()}, {failed, faults.data, faults.bytes()},
             {failed + batch, flags_ ? plan_.packed_failures.bind(backing_).data : nullptr, flags_ ? columns * sizeof(int) : 0},
-            {kept, support_ ? plan_.support.bind(backing_).data : nullptr, support_ * sizeof(int)}}};
+            {kept, support_ ? plan_.support.bind(backing_).data : nullptr, support_ * sizeof(int)},
+            {leads, leads_ ? plan_.leads.bind(backing_).data : nullptr, leads_ * sizeof(int)}}};
         read_results(told);
         std::copy_n(drawn, columns, result.tokens_.begin());
         std::copy_n(counts, batch, result.licensed_.begin());
@@ -548,6 +550,11 @@ PendingBatch Program::speculate(std::span<const SequenceHandle> rows, std::span<
         bool cut = false;
         for (int b = 0; b < batch && support_; ++b) {
             for (int j = 0; j < result.licensed_[b]; ++j) { cut |= kept[b * width + j] >= kSupportRows; }
+        }
+        for (int b = 0; b < batch && leads_; ++b) {
+            const auto reached = static_cast<std::size_t>(std::clamp(result.licensed_[b], 0, width));
+            cut |= banned_lead(provider->reasoning_ban(seat(b)), {leads + b * width, reached},
+                               std::span(result.tokens_).subspan(b * width, reached));
         }
         if (whole || !cut) { break; }
         whole_head(columns);

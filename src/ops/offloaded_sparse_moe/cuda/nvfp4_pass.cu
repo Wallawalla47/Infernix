@@ -2,12 +2,17 @@
 // two-term A4 kernels below, then the narrow ring, the tensor-core narrow kernels and the row pairs; and the MXFP4
 // banks' kernels (Mistral 5), which share the row pairs' A16 encoding.
 
+#include "ops/offloaded_sparse_moe/cuda/nvfp4_bf16_weights.cuh"
 #include "ops/mxfp4/mxfp4_exact.h"
 #include "ops/offloaded_sparse_moe/cuda/pass_common.cuh"
+#include "ops/offloaded_sparse_moe/mxfp4_tall.h"
+#include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
 #include "ops/common/four_over_six.cuh"
 
 #include <cuda_fp8.h>
+
+#include <type_traits>
 
 namespace infernix::ops::moe_nvfp4 {
 
@@ -1029,6 +1034,7 @@ void launch_expert_pass_a4r(const bf16* x, const MoeDispatch& dispatch, const Mo
 
 #include "ops/offloaded_sparse_moe/cuda/narrow_ring_a16.cuh"
 #include "ops/offloaded_sparse_moe/cuda/narrow_a16_mma.cuh"
+#include "ops/offloaded_sparse_moe/cuda/narrow_b16_mma.cuh"
 #include "ops/offloaded_sparse_moe/cuda/narrow_rows_a16.cuh"
 #include "ops/offloaded_sparse_moe/cuda/narrow_mxfp4.cuh"
 #include "ops/offloaded_sparse_moe/cuda/narrow_a4_mma.cuh"
@@ -1045,8 +1051,12 @@ void launch_pass_nvfp4(int columns, const bf16* x, const MoeDispatch& dispatch, 
                          phase, part);
         return;
     }
+    if (b16_narrow_call(source, layout)) {
+        launch_expert_pass_b16(x, columns, dispatch, source, top_k, job_records, flags, base, jobs, layout, outputs, stream, phase, part);
+        return;
+    }
     if (a16_rows_call(source, columns, layout)) {
-        launch_expert_pass_a16_rows(dispatch, source, top_k, job_records, flags, base, jobs, layout, outputs, stream,
+        launch_expert_pass_a16_rows(columns, dispatch, source, top_k, job_records, flags, base, jobs, layout, outputs, stream,
                                     phase, part);
         return;
     }

@@ -14,6 +14,7 @@
 // vector ISAs, wider ones in int128. Every ISA returns the same bits.
 
 #include "ops/offloaded_sparse_moe/cpu/w4a16_expert.h"
+#include "ops/offloaded_sparse_moe/mxfp4_tall.h"
 
 #include <cstddef>
 #include <cstdint>
@@ -52,5 +53,42 @@ void mxfp4_up(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, 
 void mxfp4_down(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const A16CpuBlock* const* h,
                 const std::uint8_t* const* h_flags, const int* h_emax, int ncols, int rg_begin, int rg_end,
                 std::uint16_t* const* y, int prefetch_bytes = kDefaultPrefetchBytes);
+
+// The down rows of a record in the tall form (mxfp4_tall.h), in three steps with mxfp4_down's bits: the job's live hidden
+// units packed once, each band's sums over any split of its blocks, and one rounding of their total.
+namespace tall {
+
+// A job's live hidden units: per 32-element block those whose X is not zero in one of the job's columns, in quads. The
+// spare places of a block's last quad repeat its last unit with X = 0.
+struct LiveUnits {
+    std::uint8_t quads[mxfp4_blocks(kMistral5Shape.intermediate)]; // 0..8 a block
+    alignas(32) std::uint8_t unit[mxfp4_blocks(kMistral5Shape.intermediate)][32];
+    struct alignas(32) Limbs { // of the units' X (A16CpuBlock's canonical limbs), a word a quad
+        std::uint32_t lo[8], mid[8], hi[8];
+        std::int32_t bias; // 12 x the high limbs' sum
+    };
+    Limbs limbs[kMaxColumns][mxfp4_blocks(kMistral5Shape.intermediate)];
+};
+
+// One column's exact sums of a band's rows, in the kernels' lane order.
+struct alignas(32) BandSums {
+    std::int64_t lane[kRows];
+};
+
+// Packs blocks [begin, end) of a job's `ncols` encoded columns h[c] (I / 16 blocks each).
+void pack_live(CpuIsa isa, const A16CpuBlock* const* h, int ncols, int begin, int end, LiveUnits& out);
+
+// sums[c]: the products of `band`'s rows with blocks [begin, end) of the packed columns, relative to refs[row] (a record's
+// refs, raise_down_matrix; a kWideRow row's sums have no meaning).
+void band_sums(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const std::uint8_t* refs,
+               const LiveUnits& live, int ncols, int band, int begin, int end, BandSums* sums);
+
+// y[c][row] for the rows of `band` from the `parts` sums that cover its blocks: parts[p * kMaxColumns + c] is part p's
+// column c. A kWideRow row is summed here, in int128, from h.
+void round_band(CpuIsa isa, const ExpertShape& shape, const std::uint8_t* record, const std::uint8_t* refs,
+                const A16CpuBlock* const* h, const int* h_emax, int ncols, int band, const BandSums* parts, int n_parts,
+                std::uint16_t* const* y);
+
+} // namespace tall
 
 } // namespace infernix::ops::offloaded_moe

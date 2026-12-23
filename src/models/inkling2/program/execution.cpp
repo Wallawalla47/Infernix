@@ -169,7 +169,9 @@ PrefillGroupProgress ProgramImpl::advance_prefill_group(std::span<const Sequence
             dflash2_->context(static_cast<std::int32_t>(u.column), static_cast<std::int32_t>(u.chunk), device_.stream);
         }
     }
-    for (const Unit& u : units) { index_copies(u.index, lanes_[u.index].processed + u.chunk); } // while the call runs
+    for (const Unit& u : units) { // while the call runs; a prompt's last tokens once its first token's draw is launched (sample)
+        if (!u.last) { index_copies(u.index, lanes_[u.index].processed + u.chunk); }
+    }
     // The probes decide before the heads: a Cut lane's prompt is not complete (it prefills again with the cut).
     if (!probed.empty()) { (void)decide_gates(probed); }
     const auto restarting = [&](const Unit& u) {
@@ -303,7 +305,7 @@ PrefillProgress ProgramImpl::advance_prefill(SequenceHandle sequence, runtime::T
         if (dflash2_) { dflash2_->context(0, static_cast<std::int32_t>(chunk), device_.stream); }
     }
     if (timed) { CUDA_CHECK(cudaEventRecord(events[1], device_.stream)); }
-    index_copies(index, lane.processed + chunk); // while the device runs the call
+    if (!last) { index_copies(index, lane.processed + chunk); } // while the device runs the call (the last: sample)
     lane.processed += chunk;
     const std::size_t captured = lane.prefix.captures.size();
     publish_prefill(index);

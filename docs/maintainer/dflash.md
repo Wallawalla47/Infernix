@@ -218,8 +218,9 @@ reproducible route a request's tokens are unchanged, greedy and sampled (verific
 are its Gumbel-max draws); on the default route, whose verification is not invariant to the draft width, changed
 drafts can change greedy text, as any change of drafts can there, and sampled requests keep the target distribution
 (the drafts' own q is what the acceptance test reads) though their tokens may differ. A column's candidates depend on
-that column alone; on the reproducible route every row drafts alone (at most 15 mask columns), so a request's drafts
-never depend on the batch. The screen runs in passes of up to 32 columns, each streaming the whole copy (since
+that column alone. On the reproducible route a row whose drafts can move its text drafts alone (at most 15 mask columns):
+a sampled one verified by the rejection rule. Greedy rows and Gumbel-max draws compare a draft only with the token the target
+gives, so those rows draft in one call. The screen runs in passes of up to 32 columns, each streaming the whole copy (since
 2026-11-27): a batched round of up to four requests drafting seven tokens is one pass, eight requests two. Before,
 the op took at most 16 columns a call, a batched round of 17-32 mask columns took two calls (2026-11-12, candidates
 ZK-07: serving three lanes, such a round's head took 559 against 894 us for the full head's, Nsight Systems kernel
@@ -748,10 +749,11 @@ round more than any width saves there. The policy then chooses for one row only,
 graphs serve one row. A copy round's batched rows without a copy propose the batch length too, and
 a copy replaces the neural proposal of a batch when it offers more drafts than that length (of one
 row, more than the block); the narrower copy families lie above the lower of the two. Rounds with
-a copy proposal keep their families. Automatic DFlash2 trees (`--draft-tree-nodes auto`) resolve to
-chains beside the policy: trees of K + 5 and K + 9 columns on the 15-draft block verified slower
-than its chains, and the tree controller would time the chain only when the policy verifies the
-whole block; a fixed tree table still runs. The 35B-A3B (no batch length) chooses its batched
+a copy proposal keep their families. On the NVFP4 27B with DFlash2, rounds of one or two requests
+verify [free trees](tree-verification.md#free-trees) of 16 columns (8 from 65,536 tokens of context) in
+the place of these chains, proposal and verification in one graph; the chains stay for a round with a
+constrained row, at 2, 4, 8 or 16 columns, and for `--draft-tree-nodes 0`. A fixed tree table still
+runs. The 35B-A3B (no batch length) chooses its batched
 widths too. Where the path does not run (the groupwise 27B, `--reproducible`), `auto` verifies the
 configuration's fastest single fixed length every round (`auto_fixed_draft_tokens`: 7 on the 27B,
 3 on the 35B-A3B). Measurements and the registration are in

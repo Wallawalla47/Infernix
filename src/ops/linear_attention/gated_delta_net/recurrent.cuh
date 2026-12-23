@@ -5,12 +5,14 @@
 #include "ops/linear_attention/gated_delta_net/common.cuh"
 #include "ops/linear_attention/gated_delta_net/launch.h"
 #include "ops/kernel/gdn_gate_values.cuh"
+#include "ops/kernel/rmsnorm.cuh"
 #include "infernix/ops/speculative_tree.h"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
 #include <cstdint>
+#include <stdexcept>
 
 namespace infernix::ops::detail::gated_delta_net {
 
@@ -61,6 +63,33 @@ __device__ __forceinline__ void store_qk_lane(const float (&reg)[kQkPerLane], __
 
 inline constexpr float kQkL2NormEps = 1.0e-6f;
 
+// Four sums over a warp, each warp_sum's value (the xor tree 16, 8, 4, 2, 1; x + y = y + x, so every lane of a pair holds the same bits),
+// by a reduce-scatter in that order: at 16 a lane keeps two of the sums and trades the other two with its partner, at 8 one of the two;
+// 4, 2 and 1 then fold within the quarter. The eight lanes of quarter i, 8 i to 8 i + 7, end with sum i: 6 shuffles instead of 20.
+__device__ __forceinline__ float scatter_sums(const float (&partial)[4], int lane) {
+    const bool upper16 = (lane & 16) != 0, upper8 = (lane & 8) != 0;
+    const float h0 = (upper16 ? partial[2] : partial[0]) +
+                     __shfl_xor_sync(kFullWarpMask, upper16 ? partial[0] : partial[2], 16);
+    const float h1 = (upper16 ? partial[3] : partial[1]) +
+                     __shfl_xor_sync(kFullWarpMask, upper16 ? partial[1] : partial[3], 16);
+    float s = (upper8 ? h1 : h0) + __shfl_xor_sync(kFullWarpMask, upper8 ? h0 : h1, 8);
+    s += __shfl_xor_sync(kFullWarpMask, s, 4);
+    s += __shfl_xor_sync(kFullWarpMask, s, 2);
+    s += __shfl_xor_sync(kFullWarpMask, s, 1);
+    return s;
+}
+
+// Two such sums, one for each half of the warp: 5 shuffles instead of 10.
+__device__ __forceinline__ float scatter_sums(const float (&partial)[2], int lane) {
+    const bool upper = (lane & 16) != 0;
+    float s          = (upper ? partial[1] : partial[0]) + __shfl_xor_sync(kFullWarpMask, upper ? partial[0] : partial[1], 16);
+    s += __shfl_xor_sync(kFullWarpMask, s, 8);
+    s += __shfl_xor_sync(kFullWarpMask, s, 4);
+    s += __shfl_xor_sync(kFullWarpMask, s, 2);
+    s += __shfl_xor_sync(kFullWarpMask, s, 1);
+    return s;
+}
+
 struct RawQkLane {
     Bf16x4Pack bits;
     float value[kQkPerLane];
@@ -90,12 +119,17 @@ __device__ __forceinline__ RawQkLane load_raw_qk_lane(const __nv_bfloat16* base,
     return out;
 }
 
-// The sum of squares of a warp's 128 values, reduced to lane 0 (warp_reduce_sum's shfl_down order).
-__device__ __forceinline__ float qk_squared_norm(const float (&value)[kQkPerLane]) {
+// A lane's part of the sum of squares of a warp's 128 values.
+__device__ __forceinline__ float qk_lane_squares(const float (&value)[kQkPerLane]) {
     float sum = 0.0f;
 #pragma unroll
     for (int i = 0; i < kQkPerLane; ++i) { sum += value[i] * value[i]; }
-    return warp_reduce_sum(sum);
+    return sum;
+}
+
+// The sum of squares of a warp's 128 values, reduced to lane 0 (warp_reduce_sum's shfl_down order).
+__device__ __forceinline__ float qk_squared_norm(const float (&value)[kQkPerLane]) {
+    return warp_reduce_sum(qk_lane_squares(value));
 }
 
 // The L2 normalization's scale of a warp's 128 values, 1 / sqrt(sum of squares + eps), in every lane.
@@ -112,6 +146,23 @@ __device__ __forceinline__ void publish_qk_inverse_norm(uint2 bits, int lane, fl
     const float value[kQkPerLane] = {lo.x, lo.y, hi.x, hi.y};
     const float sum               = qk_squared_norm(value);
     if (lane == 0) { *destination = rsqrtf(sum + kQkL2NormEps); }
+}
+
+// The scales of up to four such columns at once, row(i) and destination(i) of the first `count`, by one fold (scatter_sums): lane 8 i holds
+// what publish_qk_inverse_norm's lane 0 does, the same tree with its pairs swapped.
+template <class Row, class Destination>
+__device__ __forceinline__ void publish_qk_inverse_norms(int count, int lane, const Row& row, const Destination& destination) {
+    float squares[4];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        squares[i] = 0.0f;
+        if (i >= count) { continue; }
+        const uint2 bits = load_vec<uint2>(row(i) + lane * kQkPerLane);
+        const float2 lo = bf16x2_bits_to_float2(bits.x), hi = bf16x2_bits_to_float2(bits.y);
+        squares[i] = qk_lane_squares({lo.x, lo.y, hi.x, hi.y});
+    }
+    const float sum = scatter_sums(squares, lane);
+    if ((lane & 7) == 0 && (lane >> 3) < count) { *destination(lane >> 3) = rsqrtf(sum + kQkL2NormEps); }
 }
 
 template <bool Normalize>
@@ -161,24 +212,40 @@ __device__ __forceinline__ RawGatePair load_record_gate(const uint2* gate, std::
     return {bits, __uint_as_float(bits.x), __uint_as_float(bits.y)};
 }
 
-__device__ __forceinline__ void apply_gdn_transition(float (&state)[kDvPerWarp][kQkPerLane],
-                                                     const float (&key)[kQkPerLane], float v_local,
-                                                     float g, float beta) {
-    const float alpha = expf(g);
-
+// A lane's part of the products of the warp's four rows with a key or a query.
+__device__ __forceinline__ void row_products(const float (&state)[kDvPerWarp][kQkPerLane], const float (&x)[kQkPerLane],
+                                             float (&partial)[kDvPerWarp]) {
 #pragma unroll
     for (int r = 0; r < kDvPerWarp; ++r) {
-        float partial = 0.0f;
+        float sum = 0.0f;
 #pragma unroll
-        for (int c = 0; c < kQkPerLane; ++c) { partial += state[r][c] * key[c]; }
-        partial = warp_sum<kWarpSize>(partial);
+        for (int c = 0; c < kQkPerLane; ++c) { sum += state[r][c] * x[c]; }
+        partial[r] = sum;
+    }
+}
 
-        const float v_r   = __shfl_sync(0xffffffff, v_local, r, kWarpSize);
-        const float delta = beta * (v_r - alpha * partial);
-
+// S = alpha S + delta k^T with delta_r = beta (v_r - alpha S_r k), from the rows' products with the key: the quarter of the warp that ends
+// with a row's sum works out its delta and hands it to every lane.
+__device__ __forceinline__ void apply_gdn_update(float (&state)[kDvPerWarp][kQkPerLane], const float (&key)[kQkPerLane],
+                                                 const float (&partial)[kDvPerWarp], int lane, float v_local, float g, float beta) {
+    static_assert(kDvPerWarp == 4 && kWarpSize == 32);
+    const float alpha = expf(g);
+    const float sum   = scatter_sums(partial, lane);
+    const float v_row = __shfl_sync(kFullWarpMask, v_local, lane >> 3);
+    const float own   = beta * (v_row - alpha * sum);
+#pragma unroll
+    for (int r = 0; r < kDvPerWarp; ++r) {
+        const float delta = __shfl_sync(kFullWarpMask, own, 8 * r);
 #pragma unroll
         for (int c = 0; c < kQkPerLane; ++c) { state[r][c] = alpha * state[r][c] + delta * key[c]; }
     }
+}
+
+__device__ __forceinline__ void apply_gdn_transition(float (&state)[kDvPerWarp][kQkPerLane], const float (&key)[kQkPerLane], int lane,
+                                                     float v_local, float g, float beta) {
+    float partial[kDvPerWarp];
+    row_products(state, key, partial);
+    apply_gdn_update(state, key, partial, lane, v_local, g, beta);
 }
 
 struct RecurrentCoordinates {
@@ -193,41 +260,21 @@ struct RecurrentCoordinates {
     std::uint32_t dqk_base;
 };
 
-// The four readout sums of a warp's rows, each warp_sum's value (the xor tree 16, 8, 4, 2, 1; x + y = y + x, so
-// every lane of a pair holds the same bits), by a reduce-scatter in that order: at 16 a lane keeps two of the
-// sums and trades the other two with its partner, at 8 one of the two; 4, 2 and 1 then fold within the quarter.
-// Lanes 0, 8, 16 and 24 end with sums 0, 1, 2 and 3: 6 shuffles instead of 20.
-__device__ __forceinline__ float scatter_readout_sums(const float (&partial)[kDvPerWarp], int lane) {
-    const bool upper16 = (lane & 16) != 0, upper8 = (lane & 8) != 0;
-    const float h0 = (upper16 ? partial[2] : partial[0]) +
-                     __shfl_xor_sync(kFullWarpMask, upper16 ? partial[0] : partial[2], 16);
-    const float h1 = (upper16 ? partial[3] : partial[1]) +
-                     __shfl_xor_sync(kFullWarpMask, upper16 ? partial[1] : partial[3], 16);
-    float s = (upper8 ? h1 : h0) + __shfl_xor_sync(kFullWarpMask, upper8 ? h0 : h1, 8);
-    s += __shfl_xor_sync(kFullWarpMask, s, 4);
-    s += __shfl_xor_sync(kFullWarpMask, s, 2);
-    s += __shfl_xor_sync(kFullWarpMask, s, 1);
-    return s;
+// The warp's four rows read out with a normalised query; the first lane of each quarter stores its row.
+__device__ __forceinline__ void store_readout(const float (&state)[kDvPerWarp][kQkPerLane], const float (&query)[kQkPerLane], float scale,
+                                              const RecurrentCoordinates& coord, __nv_bfloat16* output) {
+    float partial[kDvPerWarp];
+    row_products(state, query, partial);
+    const float sum = scatter_sums(partial, coord.lane);
+    if ((coord.lane & 7) == 0) { output[coord.dv_base + (coord.lane >> 3)] = __float2bfloat16(sum * scale); }
 }
 
 template <bool Normalize, class Access>
 __device__ __forceinline__ void readout_and_store(float (&state)[kDvPerWarp][kQkPerLane], const Access& access,
                                                   const RecurrentCoordinates& coord, std::int32_t token) {
-    const int lane = coord.lane;
-    RawQkLane q    = load_raw_qk_lane(access.query_ptr(coord, token), coord.dqk_base);
-    normalize_input<Normalize, true>(q.value, access, lane, token);
-    __nv_bfloat16* output = access.output_ptr(coord, token);
-
-    float partial[kDvPerWarp];
-#pragma unroll
-    for (int r = 0; r < kDvPerWarp; ++r) {
-        float sum = 0.0f;
-#pragma unroll
-        for (int c = 0; c < kQkPerLane; ++c) { sum += state[r][c] * q.value[c]; }
-        partial[r] = sum;
-    }
-    const float sum = scatter_readout_sums(partial, lane);
-    if ((lane & 7) == 0) { output[coord.dv_base + (lane >> 3)] = __float2bfloat16(sum * access.scale); }
+    RawQkLane q = load_raw_qk_lane(access.query_ptr(coord, token), coord.dqk_base);
+    normalize_input<Normalize, true>(q.value, access, coord.lane, token);
+    store_readout(state, q.value, access.scale, coord, access.output_ptr(coord, token));
 }
 
 __device__ __forceinline__ RecurrentCoordinates make_coordinates(std::int32_t batch,
@@ -363,6 +410,84 @@ struct DirectAccess {
     }
 };
 
+// GdnHeadNorm's operands; no weight: none.
+struct HeadNormAccess {
+    const __nv_bfloat162* weight = nullptr;
+    const __nv_bfloat162* gate   = nullptr;
+    __nv_bfloat162* normed       = nullptr;
+    std::int32_t* arrivals       = nullptr;
+    float eps                    = 0.0f;
+    bool sigmoid                 = false;
+
+    static HeadNormAccess of(const GdnHeadNorm* norm, const Tensor& out) {
+        if (norm == nullptr) { return {}; }
+        const auto rows = [&](const Tensor& t) {
+            return t.data != nullptr && t.dtype == DType::BF16 && t.is_contiguous() && t.numel() == out.numel() &&
+                   reinterpret_cast<std::uintptr_t>(t.data) % 4 == 0 && t.data != out.data;
+        };
+        const auto& [weight, gate, normed, arrivals, kind, eps] = *norm;
+        if (!rows(gate) || !rows(normed) || gate.data == normed.data || !out.is_contiguous() || weight.data == nullptr ||
+            weight.dtype != DType::BF16 || weight.numel() != kStateDim || reinterpret_cast<std::uintptr_t>(weight.data) % 4 != 0 ||
+            arrivals.data == nullptr || arrivals.dtype != DType::I32 || arrivals.numel() < static_cast<std::int64_t>(out.ne[1]) * out.ne[3] ||
+            !(eps > 0.0f)) {
+            throw std::invalid_argument("gated_delta_net: the head norm needs BF16 [128] weights, a gate and an output of the recurrence's "
+                                        "output shape, I32 [Hv, B] arrivals and a positive eps");
+        }
+        return {static_cast<const __nv_bfloat162*>(norm->weight.data), static_cast<const __nv_bfloat162*>(norm->gate.data),
+                static_cast<__nv_bfloat162*>(norm->normed.data), static_cast<std::int32_t*>(norm->arrivals.data), norm->eps,
+                norm->kind == RmsGate::Sigmoid};
+    }
+};
+
+// Behind a block's last output store. A head's rows come from kStateDim / kBlockDv blocks, each of which counts itself in; the one that
+// comes last reads the head's columns back, a warp a column, and normalises them with rmsnorm_warp_bf16x2_kernel's arithmetic in its order.
+// `last` is shared memory of the block.
+__device__ __forceinline__ void normalise_head(const HeadNormAccess& norm, const __nv_bfloat16* out, const RecurrentCoordinates& coord,
+                                               const head_map& heads, std::int32_t width, std::int32_t& last) {
+    if (norm.weight == nullptr) { return; }
+    constexpr int kPairs = kStateDim / 2, kLanePairs = kPairs / kWarpSize;
+    __syncthreads(); // every warp has stored its rows
+    if (coord.warp == 0 && coord.lane == 0) {
+        std::int32_t* count = norm.arrivals + static_cast<std::int64_t>(coord.batch) * heads.H_v + coord.value_head;
+        std::int32_t before;
+        asm volatile("atom.acq_rel.gpu.global.add.s32 %0, [%1], 1;" : "=r"(before) : "l"(count) : "memory");
+        last = before == kStateDim / kBlockDv - 1 ? 1 : 0;
+        if (last != 0) { asm volatile("st.relaxed.gpu.global.s32 [%0], 0;" ::"l"(count) : "memory"); }
+    }
+    __syncthreads();
+    if (last == 0) { return; }
+    for (std::int32_t token = coord.warp; token < width; token += kNumWarps) {
+        const std::int64_t row  = (static_cast<std::int64_t>(coord.batch) * width + token) * heads.H_v + coord.value_head;
+        const std::int64_t base = row * kPairs + coord.lane;
+        __nv_bfloat162 values[kLanePairs], weights[kLanePairs], gates[kLanePairs];
+#pragma unroll
+        for (int k = 0; k < kLanePairs; ++k) {
+            const unsigned int word = __ldcg(reinterpret_cast<const unsigned int*>(out) + base + k * kWarpSize); // other blocks wrote it: through L2
+            values[k]       = *reinterpret_cast<const __nv_bfloat162*>(&word);
+            weights[k]      = norm.weight[coord.lane + k * kWarpSize];
+            gates[k]        = norm.gate[base + k * kWarpSize];
+        }
+        float sum = 0.0f;
+#pragma unroll
+        for (int k = 0; k < kLanePairs; ++k) {
+            const float2 xf = __bfloat1622float2(values[k]);
+            sum += xf.x * xf.x + xf.y * xf.y;
+        }
+        sum       = warp_reduce_sum(sum);
+        float inv = coord.lane == 0 ? rsqrtf(sum / static_cast<float>(kStateDim) + norm.eps) : 0.0f;
+        inv       = __shfl_sync(kFullWarpMask, inv, 0);
+#pragma unroll
+        for (int k = 0; k < kLanePairs; ++k) {
+            const float2 xf = __bfloat1622float2(values[k]), wf = __bfloat1622float2(weights[k]), zf = __bfloat1622float2(gates[k]);
+            norm.normed[base + k * kWarpSize] =
+                norm.sigmoid ? __floats2bfloat162_rn(rmsnorm_epilogue<RmsEpilogue::SigmoidGated>(xf.x, inv, wf.x, zf.x),
+                                                     rmsnorm_epilogue<RmsEpilogue::SigmoidGated>(xf.y, inv, wf.y, zf.y))
+                             : __floats2bfloat162_rn(rmsnorm_epilogue<RmsEpilogue::Gated>(xf.x, inv, wf.x, zf.x),
+                                                     rmsnorm_epilogue<RmsEpilogue::Gated>(xf.y, inv, wf.y, zf.y));
+        }
+    }
+}
+
 template <class State>
 struct BatchUpdateAccess {
     const __nv_bfloat16* q;
@@ -385,6 +510,7 @@ struct BatchUpdateAccess {
     std::int64_t gate_b_ld      = 0;
     const float* a_log          = nullptr;
     const float* dt_bias        = nullptr;
+    HeadNormAccess head_norm{};
 
     __device__ __forceinline__ RecurrentCoordinates coordinates() const {
         return make_coordinates(static_cast<std::int32_t>(blockIdx.y), 0,
@@ -512,8 +638,7 @@ struct RecordAccess {
 
     __device__ __forceinline__ void store_key(const RecurrentCoordinates& coord, std::int32_t token,
                                               const RawQkLane& raw) const {
-        if (coord.state_tile == 0 && coord.warp == 0 &&
-            static_cast<int>(coord.value_head) % heads.group_size() == 0) {
+        if (coord.state_tile == 0 && coord.warp == 0 && heads.leads(static_cast<int>(coord.value_head))) {
             __nv_bfloat16* destination =
                 key_record + (column(coord, token) * heads.H_qk + coord.qk_head) * kStateDim;
             store_vec(destination + coord.dqk_base, raw.bits);
@@ -553,6 +678,7 @@ struct RecordConvAccess {
     const float* a_log;
     const float* dt_bias;
     std::int32_t conv_channels;
+    HeadNormAccess head_norm;
 };
 
 struct RecordConvShared {
@@ -565,6 +691,7 @@ struct RecordConvShared {
     // Each column's inverse L2 norms of its q and k, as qk_inverse_norm computes them.
     float query_scale[kRecordConvMaxWidth];
     float key_scale[kRecordConvMaxWidth];
+    std::int32_t last; // normalise_head
 };
 
 // run_recurrent_sequence's view of the CTA's inputs in shared memory (evaluated by the record_conv kernel, or
@@ -633,15 +760,25 @@ __device__ __forceinline__ ConvChannel load_conv_channel(const __nv_bfloat16* we
             history[2 * channels + c]};
 }
 
-// causal_conv1d_from_states_kernel's output for one column from its four inputs, oldest first.
-__device__ __forceinline__ __nv_bfloat16 conv_column(const ConvChannel& ch, __nv_bfloat16 s0, __nv_bfloat16 s1,
-                                                     __nv_bfloat16 s2, __nv_bfloat16 x0) {
+// causal_conv1d_from_states_kernel's sum for one column from its four inputs, oldest first; its output is the BF16 of silu(sum).
+__device__ __forceinline__ float conv_sum(const ConvChannel& ch, __nv_bfloat16 s0, __nv_bfloat16 s1, __nv_bfloat16 s2,
+                                          __nv_bfloat16 x0) {
     float acc = 0.0f;
     acc += ch.w0 * __bfloat162float(s0);
     acc += ch.w1 * __bfloat162float(s1);
     acc += ch.w2 * __bfloat162float(s2);
     acc += ch.w3 * __bfloat162float(x0);
-    return __float2bfloat16_rn(silu(acc));
+    return acc;
+}
+
+// Column `column`'s inputs of channel c, oldest first: x where the call has the column, the history before it.
+__device__ __forceinline__ void conv_inputs(const ConvChannel& ch, const __nv_bfloat16* x, std::int64_t channels, std::int64_t c,
+                                            std::int32_t column, __nv_bfloat16 (&in)[4]) {
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        const std::int32_t source = column - 3 + j;
+        in[j] = source >= 0 ? x[source * channels + c] : source == -3 ? ch.s0 : source == -2 ? ch.s1 : ch.s2;
+    }
 }
 
 template <int Layers, int QkHeads, int ValueHeads, int ConvChannels>
@@ -836,30 +973,42 @@ __device__ __forceinline__ void store_state_tile(const float (&state)[kDvPerWarp
     }
 }
 
+// What a column's transition reads: its key, normalised as asked, its value row and its gates.
+struct TransitionInputs {
+    RawQkLane key;
+    RawValueLane value;
+    RawGatePair gate;
+};
+
+template <bool NormalizeInputs, class Effects, class Access>
+__device__ __forceinline__ TransitionInputs load_transition(const Access& access, const RecurrentCoordinates& coord, std::int32_t token) {
+    TransitionInputs in;
+    in.key = load_raw_qk_lane(access.key_ptr(coord, token), coord.dqk_base);
+    Effects::observe_key(access, coord, token, in.key);
+    normalize_input<NormalizeInputs, false>(in.key.value, access, coord.lane, token);
+    in.gate  = access.load_gate(coord, token);
+    in.value = load_value_lane(access.value_ptr(coord, token), coord.lane, coord.dv_base);
+    Effects::observe_value_gate(access, coord, token, in.value, in.gate);
+    return in;
+}
+
+// Columns 0 to valid - 1 from the state tile in registers; none leaves everything as it is. A column's read-out and the next column's
+// transition both start from the state the column leaves, so the shuffles of one do not wait for the other's.
 template <bool NormalizeInputs, class Effects, class Access>
 __device__ __forceinline__ void
 run_recurrent_sequence(float (&state)[kDvPerWarp][kQkPerLane], const Access& access,
                        const RecurrentCoordinates& coord, std::int32_t valid) {
-    RawQkLane key = load_raw_qk_lane(access.key_ptr(coord, 0), coord.dqk_base);
-    Effects::observe_key(access, coord, 0, key);
-    normalize_input<NormalizeInputs, false>(key.value, access, coord.lane, 0);
-
-    for (std::int32_t token = 0; token < valid; ++token) {
-        const RawGatePair gate = access.load_gate(coord, token);
-        const RawValueLane value =
-            load_value_lane(access.value_ptr(coord, token), coord.lane, coord.dv_base);
-        Effects::observe_value_gate(access, coord, token, value, gate);
-
-        apply_gdn_transition(state, key.value, value.value, gate.g, gate.beta);
-
-        if (token + 1 < valid) {
-            key = load_raw_qk_lane(access.key_ptr(coord, token + 1), coord.dqk_base);
-            Effects::observe_key(access, coord, token + 1, key);
-            normalize_input<NormalizeInputs, false>(key.value, access, coord.lane, token + 1);
-        }
-
-        Effects::template publish_output<NormalizeInputs>(state, access, coord, token);
+    if (valid <= 0) { return; }
+    TransitionInputs in = load_transition<NormalizeInputs, Effects>(access, coord, 0);
+    apply_gdn_transition(state, in.key.value, coord.lane, in.value.value, in.gate.g, in.gate.beta);
+    for (std::int32_t token = 1; token < valid; ++token) {
+        in = load_transition<NormalizeInputs, Effects>(access, coord, token);
+        float partial[kDvPerWarp];
+        row_products(state, in.key.value, partial);
+        Effects::template publish_output<NormalizeInputs>(state, access, coord, token - 1);
+        apply_gdn_update(state, in.key.value, partial, coord.lane, in.value.value, in.gate.g, in.gate.beta);
     }
+    Effects::template publish_output<NormalizeInputs>(state, access, coord, valid - 1);
 }
 
 template <class Access>
@@ -899,8 +1048,12 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     // from the round's ingress, so it loads before waiting on the kernels that feed q/k/v and the gates.
     load_state_tile(state, access.state_read_base(coord), coord);
     pdl::enter_streaming();
+    // The reader of the normalized rows may take its places and load its weights now.
+    if (access.head_norm.weight != nullptr) { pdl::trigger_dependents(); }
     run_recurrent_sequence<NormalizeInputs, OutputEffects>(state, access, coord, 1);
     store_state_tile(state, access.state_write_base(coord), coord);
+    __shared__ std::int32_t last;
+    normalise_head(access.head_norm, access.out, coord, access.heads, 1, last);
 }
 
 // The record kernel's inputs for its CTA in shared memory (candidates QJ-01): q and k of its qk head, its state
@@ -984,9 +1137,7 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
         stage_record_inputs(access, coord, valid, shared);
         __syncthreads();
         const RecordConvSharedAccess<RecordAccess<Masked, State>> inputs{access, shared, access.scale};
-        // A row with no valid column stages nothing: the sequence would record shared memory never written as its
-        // first key. Nothing reads that record (no column commits), so the row is skipped.
-        if (valid > 0) { run_recurrent_sequence<true, RecordEffects>(state, inputs, coord, valid); }
+        run_recurrent_sequence<true, RecordEffects>(state, inputs, coord, valid);
     } else {
         run_recurrent_sequence<true, RecordEffects>(state, access, coord, valid);
     }
@@ -1019,9 +1170,12 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     const ConvChannel kch = load_conv_channel(access.conv_weight, history, C, kc);
     const ConvChannel vch = load_conv_channel(access.conv_weight, history, C, vc);
     pdl::enter_streaming();
+    if (access.head_norm.weight != nullptr) { pdl::trigger_dependents(); } // as in recurrent_batch_update_kernel
 
-    const __nv_bfloat16* x = access.qkv + static_cast<std::int64_t>(coord.batch) * width * C;
-    __nv_bfloat16 xq[kRecordConvMaxWidth], xk[kRecordConvMaxWidth];
+    // Every global read comes before the first sum, so that no two wait for each other.
+    constexpr int kValuePasses = kRecordConvMaxWidth * kBlockDv / (kWarpSize * kNumWarps);
+    const __nv_bfloat16* x     = access.qkv + static_cast<std::int64_t>(coord.batch) * width * C;
+    __nv_bfloat16 xq[kRecordConvMaxWidth], xk[kRecordConvMaxWidth], xv[kValuePasses][4];
 #pragma unroll
     for (int t = 0; t < kRecordConvMaxWidth; ++t) {
         if (t < width) {
@@ -1029,12 +1183,31 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
             xk[t] = x[t * C + kc];
         }
     }
+    const int value_column = thread / kBlockDv; // and every eighth from there
+#pragma unroll
+    for (int p = 0; p < kValuePasses; ++p) {
+        if (value_column + p * (kStateDim / kBlockDv) < width) { conv_inputs(vch, x, C, vc, value_column + p * (kStateDim / kBlockDv), xv[p]); }
+    }
+    const int gate_column = thread - (kNumWarps - 1) * kWarpSize;
+    const bool gates      = gate_column >= 0 && gate_column < width;
+    __nv_bfloat16 a = __float2bfloat16(0.0f), b = a;
+    float a_log = 0.0f, dt_bias = 0.0f;
+    if (gates) {
+        const std::int64_t column = record.column(coord, gate_column);
+        const int h               = static_cast<int>(coord.value_head);
+        a                         = access.gate_a[column * access.gate_a_ld + h];
+        b                         = access.gate_b[column * access.gate_b_ld + h];
+        a_log                     = access.a_log[h];
+        dt_bias                   = access.dt_bias[h];
+    }
+
+    bool special     = false; // a sum whose quotient silu_in_range leaves to silu
     __nv_bfloat16 q0 = qch.s0, q1 = qch.s1, q2 = qch.s2, k0 = kch.s0, k1 = kch.s1, k2 = kch.s2;
 #pragma unroll
     for (int t = 0; t < kRecordConvMaxWidth; ++t) {
         if (t < width) {
-            shared.query[t][thread] = conv_column(qch, q0, q1, q2, xq[t]);
-            shared.key[t][thread]   = conv_column(kch, k0, k1, k2, xk[t]);
+            shared.query[t][thread] = __float2bfloat16_rn(silu_in_range(conv_sum(qch, q0, q1, q2, xq[t]), special));
+            shared.key[t][thread]   = __float2bfloat16_rn(silu_in_range(conv_sum(kch, k0, k1, k2, xk[t]), special));
             q0 = q1;
             q1 = q2;
             q2 = xq[t];
@@ -1043,41 +1216,41 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
             k2 = xk[t];
         }
     }
-    for (std::int32_t column = thread / kBlockDv; column < width; column += kStateDim / kBlockDv) {
-        __nv_bfloat16 in[4];
 #pragma unroll
-        for (int j = 0; j < 4; ++j) {
-            const std::int32_t source = column - 3 + j;
-            in[j] = source >= 0   ? x[source * C + vc]
-                    : source == -3 ? vch.s0
-                    : source == -2 ? vch.s1
-                                   : vch.s2;
+    for (int p = 0; p < kValuePasses; ++p) {
+        const int column = value_column + p * (kStateDim / kBlockDv);
+        if (column < width) {
+            shared.value[column][value_row] =
+                __float2bfloat16_rn(silu_in_range(conv_sum(vch, xv[p][0], xv[p][1], xv[p][2], xv[p][3]), special));
         }
-        shared.value[column][value_row] = conv_column(vch, in[0], in[1], in[2], in[3]);
     }
-    const int gate_column = thread - (kNumWarps - 1) * kWarpSize;
-    if (gate_column >= 0 && gate_column < width) {
-        const std::int64_t column = record.column(coord, gate_column);
-        const int h               = static_cast<int>(coord.value_head);
-        gdn_gate_values<ADirect>(access.gate_a[column * access.gate_a_ld + h],
-                                 access.gate_b[column * access.gate_b_ld + h], access.a_log[h], access.dt_bias[h],
-                                 shared.g[gate_column], shared.beta[gate_column]);
+    if (special) {
+        const auto again = [&](const ConvChannel& ch, std::int64_t c, std::int32_t column) {
+            __nv_bfloat16 in[4];
+            conv_inputs(ch, x, C, c, column, in);
+            return __float2bfloat16_rn(silu(conv_sum(ch, in[0], in[1], in[2], in[3])));
+        };
+#pragma unroll 1
+        for (std::int32_t t = 0; t < width; ++t) {
+            shared.query[t][thread] = again(qch, qc, t);
+            shared.key[t][thread]   = again(kch, kc, t);
+            if (t % (kStateDim / kBlockDv) == value_column) { shared.value[t][value_row] = again(vch, vc, t); }
+        }
+    }
+    if (gates) { gdn_gate_values<ADirect>(a, b, a_log, dt_bias, shared.g[gate_column], shared.beta[gate_column]); }
+    __syncthreads();
+    // The 2 * width scales, four to a warp's pass, published with a second barrier.
+    for (int first = 4 * coord.warp; first < 2 * width; first += 4 * kNumWarps) {
+        const auto query  = [&](int i) { return first + i >= width; };
+        const auto column = [&](int i) { return first + i - (query(i) ? width : 0); };
+        publish_qk_inverse_norms(
+            min(4, 2 * width - first), coord.lane, [&](int i) { return query(i) ? shared.query[column(i)] : shared.key[column(i)]; },
+            [&](int i) { return query(i) ? &shared.query_scale[column(i)] : &shared.key_scale[column(i)]; });
     }
     __syncthreads();
-    {
-        // The 2 * width scales divided among the warps (a warp: whole columns, four bf16 a lane, as the
-        // recurrence's own reduction), published with a second barrier.
-        for (int item = coord.warp; item < 2 * width; item += kNumWarps) {
-            const bool is_query = item >= width;
-            const int column    = is_query ? item - width : item;
-            const __nv_bfloat16* row = is_query ? shared.query[column] : shared.key[column];
-            publish_qk_inverse_norm(load_vec<uint2>(row + coord.dqk_base), coord.lane,
-                                    is_query ? &shared.query_scale[column] : &shared.key_scale[column]);
-        }
-        __syncthreads();
-    }
     const RecordConvSharedAccess<RecordAccess<false, State>> inputs{record, shared, record.scale};
     run_recurrent_sequence<true, RecordEffects>(state, inputs, coord, width);
+    normalise_head(access.head_norm, record.out, coord, record.heads, width, shared.last);
 }
 
 // One step of a verification-tree walk: the column it computes, where its starting state comes
@@ -1200,7 +1373,7 @@ __device__ void replay_root_path(float (&state)[kDvPerWarp][kQkPerLane],
         const RawGatePair gate = access.load_gate(coord, path[i]);
         const RawValueLane value =
             load_value_lane(access.value_ptr(coord, path[i]), coord.lane, coord.dv_base);
-        apply_gdn_transition(state, key.value, value.value, gate.g, gate.beta);
+        apply_gdn_transition(state, key.value, coord.lane, value.value, gate.g, gate.beta);
     }
 }
 
@@ -1251,7 +1424,7 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 4)
             const RawValueLane value =
                 load_value_lane(access.value_ptr(coord, column), coord.lane, coord.dv_base);
             RecordEffects::observe_value_gate(access, coord, column, value, gate);
-            apply_gdn_transition(state, key.value, value.value, gate.g, gate.beta);
+            apply_gdn_transition(state, key.value, coord.lane, value.value, gate.g, gate.beta);
             if (step.save >= 0) { save_state_tile(state, shared.saved[step.save], thread); }
             if (i + 1 < count) {
                 step = shared.steps[i + 1];

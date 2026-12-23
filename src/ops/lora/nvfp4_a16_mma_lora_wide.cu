@@ -7,10 +7,6 @@ using lora_a16::Mma;
 } // namespace
 
 // linear_add (nvfp4_linear_add_a16.cu): the output projection (K 6144) and down projection (K 17408).
-template void launch_nvfp4_a16_mma_lora<Mma<64, 64, 128, 32, 16, 2, 1, 6144>, LinearBf16Output,
-                                        LoraEpilogueWide<LinearResidualAddEpilogue>, Nvfp4IdentityRows>(
-    const Nvfp4A16Operands&, LinearBf16Output, LoraEpilogueWide<LinearResidualAddEpilogue>, cudaStream_t,
-    Nvfp4IdentityRows);
 template void launch_nvfp4_a16_mma_lora<Mma<64, 128, 64, 64, 16, 2, 2, 6144>, LinearBf16Output,
                                         LoraEpilogueWide<LinearResidualAddEpilogue>, Nvfp4IdentityRows>(
     const Nvfp4A16Operands&, LinearBf16Output, LoraEpilogueWide<LinearResidualAddEpilogue>, cudaStream_t,
@@ -25,18 +21,6 @@ template void launch_nvfp4_a16_mma_lora<Mma<64, 128, 64, 64, 16, 2, 2, 17408>, L
     Nvfp4IdentityRows);
 
 // attn_input_proj (nvfp4_attn_input_a16.cu): the single parent's q, k, gate and v.
-template void launch_nvfp4_a16_mma_lora<Mma<32, 32, 128, 16, 16, 2, 2, 5120>, Nvfp4AttentionInputOutput,
-                                        LoraEpilogueWide<LinearIdentityEpilogue>, Nvfp4IdentityRows>(
-    const Nvfp4A16Operands&, Nvfp4AttentionInputOutput, LoraEpilogueWide<LinearIdentityEpilogue>, cudaStream_t,
-    Nvfp4IdentityRows);
-template void launch_nvfp4_a16_mma_lora<Mma<32, 64, 128, 16, 16, 1, 3, 5120>, Nvfp4AttentionInputOutput,
-                                        LoraEpilogueWide<LinearIdentityEpilogue>, Nvfp4IdentityRows>(
-    const Nvfp4A16Operands&, Nvfp4AttentionInputOutput, LoraEpilogueWide<LinearIdentityEpilogue>, cudaStream_t,
-    Nvfp4IdentityRows);
-template void launch_nvfp4_a16_mma_lora<Mma<64, 64, 64, 32, 16, 2, 2, 5120>, Nvfp4AttentionInputOutput,
-                                        LoraEpilogueWide<LinearIdentityEpilogue>, Nvfp4IdentityRows>(
-    const Nvfp4A16Operands&, Nvfp4AttentionInputOutput, LoraEpilogueWide<LinearIdentityEpilogue>, cudaStream_t,
-    Nvfp4IdentityRows);
 template void launch_nvfp4_a16_mma_lora<Mma<64, 128, 64, 64, 16, 2, 2, 5120>, Nvfp4AttentionInputOutput,
                                         LoraEpilogueWide<LinearIdentityEpilogue>, Nvfp4IdentityRows>(
     const Nvfp4A16Operands&, Nvfp4AttentionInputOutput, LoraEpilogueWide<LinearIdentityEpilogue>, cudaStream_t,

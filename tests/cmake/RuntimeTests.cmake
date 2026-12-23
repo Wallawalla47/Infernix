@@ -39,6 +39,11 @@ infernix_add_test(infernix_ssd_tier_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_ssd_tier.cpp"
   LIBRARIES infernix_runtime_support)
 
+# A request that waits for the snapshot of a lane computing the same beginning.
+infernix_add_test(infernix_sibling_wait_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../runtime/test_sibling_wait.cpp"
+  LIBRARIES infernix_engine)
+
 # The block drafters' draft-length policy (--draft-tokens auto with DFlash or DFlash2): the calibrated
 # length, the expected tokens of a prefix and the calibration's updates.
 infernix_add_test(infernix_copy_policy_test CPU

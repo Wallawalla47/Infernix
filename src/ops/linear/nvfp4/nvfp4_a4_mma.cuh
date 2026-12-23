@@ -112,7 +112,7 @@ __device__ __forceinline__ void
 stage_nvfp4_a4_weight(const std::uint8_t* __restrict__ codes,
                       const std::uint8_t* __restrict__ scales,
                       Nvfp4A4SharedStorage<Schedule>& shared, int stage, int k_tile, int row_begin,
-                      RowPolicy row_policy, int rows, int input_rows) {
+                      RowPolicy row_policy, int rows, int input_rows, std::uint64_t policy) {
     const int k              = Schedule::kStaticK ? Schedule::kStaticK : input_rows;
     constexpr int kCodeTasks = Schedule::kBlockRows * Schedule::kSegmentsPerRow;
     for (int task = static_cast<int>(threadIdx.x); task < kCodeTasks; task += Schedule::kThreads) {
@@ -123,7 +123,7 @@ stage_nvfp4_a4_weight(const std::uint8_t* __restrict__ codes,
         auto* destination = shared.b_codes[stage] + row * Schedule::kCodeRowBytes + physical_byte;
         const auto* input = codes + static_cast<std::int64_t>(weight_row) * (k / 2) +
                             k_tile * Schedule::kCodeRowBytes + logical_segment * 16;
-        cp_async<16, Schedule::kWeightCache>(destination, input);
+        cp_async_hint<16, Schedule::kWeightCache>(destination, input, policy);
     }
 
     if constexpr (RowPolicy::kContiguous &&
@@ -150,7 +150,7 @@ stage_nvfp4_a4_weight(const std::uint8_t* __restrict__ codes,
             const auto* input =
                 scales + static_cast<std::int64_t>(persistent_tile * (k / 64) + global_k64) * 512 +
                 row_mod32 * 16 + first_quartile * 4;
-            cp_async<kScaleBytesPerTask>(destination, input);
+            cp_async_hint<kScaleBytesPerTask>(destination, input, policy);
         }
     } else {
         constexpr int kScaleTasks = Schedule::kBlockRows * Schedule::kK64PerStage;
@@ -169,7 +169,7 @@ stage_nvfp4_a4_weight(const std::uint8_t* __restrict__ codes,
             const auto* input =
                 scales + static_cast<std::int64_t>(persistent_tile * (k / 64) + global_k64) * 512 +
                 row_mod32 * 16 + row_quartile * 4;
-            cp_async<4>(destination, input);
+            cp_async_hint<4>(destination, input, policy);
         }
     }
 }
@@ -180,10 +180,9 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_m
     const std::uint8_t* __restrict__ x, const std::uint8_t* __restrict__ x_scales,
     const std::uint8_t* __restrict__ weight_codes, const std::uint8_t* __restrict__ weight_scales,
     int rows, int input_rows, std::int64_t code_plane, std::int64_t scale_plane, float alpha,
-    OutputPolicy output, Epilogue epilogue, RowPolicy row_policy, int token_offset, int count) {
-    // Streams its weights through the K loop: wait for the producer (the activation quantizer),
-    // and let dependents launch only once that loop is done.
-    pdl::enter_streaming();
+    OutputPolicy output, Epilogue epilogue, RowPolicy row_policy, int token_offset, int count, bool streamed) {
+    // Streams its weights through the K loop: the first stages' weights, which no kernel writes, are fetched before the wait
+    // for the producer (the activation quantizer), and dependents launch only once that loop is done.
     constexpr bool PairRows = RowPolicy::kPaired;
     const int k             = Schedule::kStaticK ? Schedule::kStaticK : input_rows;
     const int tokens        = token_offset + count;
@@ -194,6 +193,16 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_m
     const int row_begin         = static_cast<int>(blockIdx.x) * kRowsPerBlock;
     const int kKTiles           = k / Schedule::kBlockK;
     constexpr int kWaitGroups   = Schedule::kStages - 1;
+    const std::uint64_t policy  = l2_weight_policy(streamed);
+#pragma unroll
+    for (int stage = 0; stage < Schedule::kStages; ++stage) {
+        if (stage < kKTiles) {
+            stage_nvfp4_a4_weight<Schedule>(weight_codes, weight_scales, shared, stage, stage,
+                                            row_begin, row_policy, rows, k, policy);
+            cp_commit();
+        }
+    }
+    pdl::enter_streaming();
     if constexpr (kLoraEpilogue<Epilogue>) {
         lora_prefetch_tile(
             epilogue.lora, Schedule::kBlockRows, [&](int i) { return row_policy.weight_row(row_begin, i, rows); },
@@ -201,13 +210,13 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_m
             Schedule::kThreads);
     }
 
+    // The copies' groups complete in order: with kStages - 1 of them open, every stage's weights and the first stage's
+    // activations are there.
 #pragma unroll
     for (int stage = 0; stage < Schedule::kStages; ++stage) {
         if (stage < kKTiles) {
             stage_nvfp4_a4_activation<Schedule>(x, x_scales, k, code_plane, scale_plane, shared,
                                                 stage, stage, token_begin, tokens);
-            stage_nvfp4_a4_weight<Schedule>(weight_codes, weight_scales, shared, stage, stage,
-                                            row_begin, row_policy, rows, k);
             cp_commit();
         }
     }
@@ -313,7 +322,7 @@ __launch_bounds__(Schedule::kThreads, Schedule::kMinBlocksPerSm) void nvfp4_a4_m
             stage_nvfp4_a4_activation<Schedule>(x, x_scales, k, code_plane, scale_plane, shared,
                                                 stage, next_k_tile, token_begin, tokens);
             stage_nvfp4_a4_weight<Schedule>(weight_codes, weight_scales, shared, stage, next_k_tile,
-                                            row_begin, row_policy, rows, k);
+                                            row_begin, row_policy, rows, k, policy);
         }
         cp_commit();
     }

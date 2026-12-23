@@ -1,4 +1,10 @@
-// The 16-bit experts' BF16 prompt route (WideA16::kBf16, cuda/wide_expert_b16.cu) at Qwen4-35B-A3B's expert geometry
+// The 16-bit experts' BF16 routes at Qwen4-35B-A3B's expert geometry: the prompt route below, and the narrow passes of decode and
+// verification calls (NarrowA16::kBf16, cuda/narrow_b16_mma.cuh) at 1 to 32 columns over the same bank and without the shared job, under the
+// same criteria, but that R's second placement is the bank read in place without frames and that I takes sub-calls of 1 to 24 of 32
+// columns: a call of more than eight columns splits its larger experts into jobs of at most eight, so a column's jobs hold other columns
+// in every one of them.
+//
+// The prompt route (WideA16::kBf16, cuda/wide_expert_b16.cu)
 // (H 2048, I 512; NVFP4 W4A16 banks with the shared expert as the call's last job; docs/maintainer/qwen4_35b_a3b-design.md
 // §9.4), through the layer route (moe_route at BF16 logits, moe_dispatch with the shared job, moe_experts) at 9, 16, 24,
 // 160, 300, 1,024, 4,096 and 16,384 columns over 32 experts of skewed popularity (top 8): every job of the call takes
@@ -81,6 +87,9 @@ constexpr moe::ExpertShape kShape = moe::kShapeOf<G>;
 constexpr int H = G::kHidden, I = G::kIntermediate;
 constexpr int kExperts = 32, kTopK = 8;
 constexpr int kRoutedSamples = 192, kSharedSamples = 32;
+
+enum class Route { Prompt, Narrow };
+constexpr int entries_a_token(Route route) { return route == Route::Prompt ? kTopK + 1 : kTopK; }
 
 double bf16_value(std::uint16_t v) { return static_cast<double>(canon::bf16_to_f32(v)); }
 double bf16_round(double v) { return bf16_value(canon::f32_to_bf16_rn(static_cast<float>(v))); }
@@ -240,9 +249,11 @@ struct CallResult {
     std::vector<int> expert_of, token_of, position_of;
 };
 
-// Routes and runs one call of `columns` columns (x [columns][H], logits [columns][E + 1]) on the BF16 prompt route.
-CallResult run_call(const Bank& bank, const std::vector<std::uint16_t>& x, const std::vector<float>& logits, int columns,
-                    bool staged, bool keep_h) {
+// Routes and runs one call of `columns` columns (x [columns][H], logits [columns][E + 1]) on `route`; `other_place`: every record staged
+// through device slots (the prompt route), or read in place without frames (the narrow one).
+CallResult run_call(Route route, const Bank& bank, const std::vector<std::uint16_t>& x, const std::vector<float>& logits, int columns,
+                    bool other_place, bool keep_h) {
+    const bool narrow = route == Route::Narrow, staged = other_place && !narrow, frameless = other_place && narrow;
     auto* d_logits = device_copy(logits);
     auto* d_x      = device_copy(x);
     std::int32_t* d_ids = nullptr;
@@ -254,44 +265,53 @@ CallResult run_call(const Bank& bank, const std::vector<std::uint16_t>& x, const
                                       Tensor(d_weights, DType::FP32, {kTopK, columns}), Tensor(d_gate, DType::FP32, {columns})};
     infernix::ops::moe_route(Tensor(d_logits, DType::FP32, {kExperts + 1, columns}), kTopK, routing, nullptr,
                              infernix::ops::RouterLogits::kBf16);
-    const int entries = (kTopK + 1) * columns;
+    infernix::ops::MoeExpertSource source{.frame_base    = frameless ? nullptr : bank.d_frames_memory,
+                                          .frames        = other_place ? bank.d_no_frames : bank.d_frames,
+                                          .host_records  = frameless ? bank.d_frames_memory : bank.host_device,
+                                          .record_stride = bank.stride,
+                                          .scales        = bank.d_scales,
+                                          .staging_base  = bank.d_staging,
+                                          .staging_slots = staged ? 64 : 0};
+    source.activation    = moe::ExpertActivation::kA16;
+    source.wide_a16      = narrow ? moe::WideA16::kExact : moe::WideA16::kBf16;
+    source.narrow_a16    = narrow ? moe::NarrowA16::kBf16 : moe::NarrowA16::kExact;
+    source.shape         = kShape;
+    source.shared_expert = narrow ? -1 : kExperts;
+    source.shared_record = narrow ? nullptr : bank.d_shared_record;
+    const int entries = entries_a_token(route) * columns;
     void* d_dispatch  = nullptr;
-    cuda_check(cudaMalloc(&d_dispatch, infernix::ops::moe_dispatch_bytes(kExperts + 1, entries)), "cudaMalloc");
-    auto dispatch = infernix::ops::carve_moe_dispatch(d_dispatch, kExperts + 1, entries);
-    infernix::ops::moe_dispatch(routing, kExperts, dispatch, nullptr, nullptr, /*shared_job=*/true);
-    const int max_jobs = std::min(kExperts, kTopK * columns) + 1;
+    cuda_check(cudaMalloc(&d_dispatch, infernix::ops::moe_dispatch_bytes(std::max(kExperts + 1, entries), entries)), "cudaMalloc");
+    auto dispatch = infernix::ops::carve_moe_dispatch(d_dispatch, std::max(kExperts + 1, entries), entries);
+    if (narrow) {
+        dispatch.split_columns = infernix::ops::moe_split_columns(source, columns, entries);
+        check(dispatch.split_columns == (columns > moe::kMaxColumns ? moe::kMaxColumns : 0), "a narrow call of more than eight columns splits");
+    }
+    infernix::ops::moe_dispatch(routing, kExperts, dispatch, nullptr, nullptr, /*shared_job=*/!narrow);
+    const int max_jobs = narrow ? (dispatch.split_columns != 0 ? entries : std::min(kExperts, entries)) : std::min(kExperts, kTopK * columns) + 1;
     const std::size_t workspace_bytes = infernix::ops::moe_experts_workspace_bytes(
-        kShape, max_jobs, entries, columns, moe::ExpertActivation::kA16, moe::WideA16::kBf16);
+        kShape, max_jobs, entries, columns, moe::ExpertActivation::kA16, source.wide_a16);
     check(workspace_bytes <= infernix::ops::moe_experts_workspace_bytes(kShape, max_jobs, entries, columns,
                                                                         moe::ExpertActivation::kA16, moe::WideA16::kExact),
           "the BF16 prompt route's workspace fits the exact route's");
     void* d_workspace = nullptr;
     cuda_check(cudaMalloc(&d_workspace, workspace_bytes), "cudaMalloc");
     const moe::wide::ExpertsWorkspace layout = moe::wide::carve_experts_workspace(
-        d_workspace, kShape, max_jobs, entries, columns, moe::ExpertActivation::kA16, moe::WideA16::kBf16);
+        d_workspace, kShape, max_jobs, entries, columns, moe::ExpertActivation::kA16, source.wide_a16);
     std::uint16_t* d_out = nullptr;
     const std::size_t out_elements = static_cast<std::size_t>(H) * entries;
     cuda_check(cudaMalloc(&d_out, out_elements * sizeof(std::uint16_t)), "cudaMalloc");
     cuda_check(cudaMemset(d_out, 0xFF, out_elements * sizeof(std::uint16_t)), "cudaMemset");
-    infernix::ops::MoeExpertSource source{.frame_base    = bank.d_frames_memory,
-                                          .frames        = staged ? bank.d_no_frames : bank.d_frames,
-                                          .host_records  = bank.host_device,
-                                          .record_stride = bank.stride,
-                                          .scales        = bank.d_scales,
-                                          .staging_base  = bank.d_staging,
-                                          .staging_slots = staged ? 64 : 0};
-    source.activation    = moe::ExpertActivation::kA16;
-    source.wide_a16      = moe::WideA16::kBf16;
-    source.shape         = kShape;
-    source.shared_expert = kExperts;
-    source.shared_record = bank.d_shared_record;
     Tensor tx(d_x, DType::BF16, {H, columns});
     Tensor out(d_out, DType::BF16, {H, entries});
     infernix::ops::moe_experts(tx, dispatch, source, kTopK, max_jobs, d_workspace, out, nullptr);
     cuda_check(cudaDeviceSynchronize(), "moe_experts");
     CallResult r;
     r.out = host_copy(d_out, out_elements);
-    if (keep_h) { r.h = host_copy(reinterpret_cast<const std::uint16_t*>(layout.h_rows), static_cast<std::size_t>(I) * entries); }
+    if (keep_h) { // the narrow passes' rows lie further apart
+        const std::size_t pitch = narrow ? moe::wide::A16Planes<G>::kHRowElements : I;
+        const auto rows         = host_copy(reinterpret_cast<const std::uint16_t*>(layout.h_rows), pitch * entries);
+        for (int p = 0; p < entries; ++p) { r.h.insert(r.h.end(), rows.begin() + static_cast<std::ptrdiff_t>(pitch * p), rows.begin() + static_cast<std::ptrdiff_t>(pitch * p + I)); }
+    }
     const auto ids       = host_copy(d_ids, static_cast<std::size_t>(kTopK) * columns);
     const auto positions = host_copy(dispatch.entries, static_cast<std::size_t>(entries));
     r.expert_of.resize(static_cast<std::size_t>(entries));
@@ -314,32 +334,33 @@ CallResult run_call(const Bank& bank, const std::vector<std::uint16_t>& x, const
     return r;
 }
 
-// The output columns of token t in a call of `columns` columns: its k routed ones, then its shared one.
-std::vector<int> token_outputs(int t, int columns) {
+// The output columns of token t in a call of `columns` columns: its k routed ones, then the prompt route's shared one.
+std::vector<int> token_outputs(Route route, int t, int columns) {
     std::vector<int> out;
     for (int k = 0; k < kTopK; ++k) { out.push_back(t * kTopK + k); }
-    out.push_back(kTopK * columns + t);
+    if (route == Route::Prompt) { out.push_back(kTopK * columns + t); }
     return out;
 }
 
-void run(const Bank& bank, int columns, std::mt19937& rng) {
-    const std::string where = "35B BF16 prompt route T " + std::to_string(columns);
+void run(Route route, const Bank& bank, int columns, std::mt19937& rng) {
+    const bool prompt       = route == Route::Prompt;
+    const std::string where = std::string(prompt ? "35B BF16 prompt route T " : "35B BF16 narrow passes T ") + std::to_string(columns);
     std::printf("== %s\n", where.c_str());
-    const bool nonfinite = columns == 160;
+    const bool nonfinite = columns == (prompt ? 160 : 6) || (!prompt && columns == 24);
     const auto logits    = routing_logits(rng, columns);
     const auto x         = fixtures::wide_range_activations(rng, columns, H);
     auto x_run           = x;
     if (nonfinite) { x_run[5] = 0x7F80U; } // +Inf in column 0
-    const int entries = (kTopK + 1) * columns;
+    const int entries = entries_a_token(route) * columns;
 
     // R: the first run, a rerun and every record staged give the same bits.
-    const CallResult first = run_call(bank, x_run, logits, columns, false, true);
+    const CallResult first = run_call(route, bank, x_run, logits, columns, false, true);
     for (const bool staged : {false, true}) {
-        const CallResult again = run_call(bank, x_run, logits, columns, staged, false);
+        const CallResult again = run_call(route, bank, x_run, logits, columns, staged, false);
         long differing         = 0;
         for (std::size_t i = 0; i < again.out.size(); ++i) { differing += again.out[i] != first.out[i]; }
         std::printf("   R %-18s: %ld outputs differ from the first run (fnv1a %016llx)\n",
-                    staged ? "64 staging slots" : "frames, rerun", differing,
+                    !staged ? "frames, rerun" : prompt ? "64 staging slots" : "without frames", differing,
                     static_cast<unsigned long long>(fnv1a(again.out.data(), again.out.size())));
         check(differing == 0, where + ": outputs bit-identical on a rerun and with staged records");
     }
@@ -433,9 +454,9 @@ void run(const Bank& bank, int columns, std::mt19937& rng) {
     check(y_worst <= 1.0, where + ": every sampled output within its bound of the FP64 down product over the route's h");
     check(rms_ratio <= 1.1, where + ": the outputs' RMS error at most 1.1 x the exact route's");
 
-    // I: sub-calls of 1, 5 and 24 of the call's columns give those columns the full call's bits.
-    if (columns >= 4096) {
-        for (const int n : {1, 5, 24}) {
+    // I: sub-calls of 1, 5 and 24 (the narrow passes: 1, 2, 5, 8 and 24) of the call's columns give those columns the full call's bits.
+    if (columns >= (prompt ? 4096 : 32)) {
+        for (const int n : prompt ? std::vector<int>{1, 5, 24} : std::vector<int>{1, 2, 5, 8, 24}) {
             std::vector<int> picked;
             for (int j = 0; j < n; ++j) { picked.push_back(static_cast<int>((static_cast<long long>(j) * 7919 + 13) % columns)); }
             std::vector<std::uint16_t> sub_x;
@@ -446,18 +467,18 @@ void run(const Bank& bank, int columns, std::mt19937& rng) {
                 sub_logits.insert(sub_logits.end(), logits.begin() + static_cast<std::ptrdiff_t>(t) * (kExperts + 1),
                                   logits.begin() + static_cast<std::ptrdiff_t>(t + 1) * (kExperts + 1));
             }
-            const CallResult sub = run_call(bank, sub_x, sub_logits, n, false, false);
+            const CallResult sub = run_call(route, bank, sub_x, sub_logits, n, false, false);
             long differing = 0;
             for (int j = 0; j < n; ++j) {
-                const std::vector<int> full_cols = token_outputs(picked[static_cast<std::size_t>(j)], columns);
-                const std::vector<int> sub_cols  = token_outputs(j, n);
+                const std::vector<int> full_cols = token_outputs(route, picked[static_cast<std::size_t>(j)], columns);
+                const std::vector<int> sub_cols  = token_outputs(route, j, n);
                 for (std::size_t c = 0; c < full_cols.size(); ++c) {
                     differing += std::memcmp(&first.out[static_cast<std::size_t>(full_cols[c]) * H],
                                              &sub.out[static_cast<std::size_t>(sub_cols[c]) * H], H * 2) != 0;
                 }
             }
             std::printf("   I a %2d-column sub-call: %ld of %d output columns differ from the full call's\n", n, differing,
-                        n * (kTopK + 1));
+                        n * entries_a_token(route));
             check(differing == 0, where + ": a column's outputs are the same in a sub-call of " + std::to_string(n) +
                                       " columns as in the full call");
         }
@@ -466,23 +487,23 @@ void run(const Bank& bank, int columns, std::mt19937& rng) {
     // F: the Inf column's outputs are the canonical NaN; every other column's are those of the call without it.
     if (nonfinite) {
         int nan_entries = 0;
-        for (const int i : token_outputs(0, columns)) {
+        for (const int i : token_outputs(route, 0, columns)) {
             bool all_nan = true;
             for (int r = 0; r < H; ++r) { all_nan = all_nan && first.out[static_cast<std::size_t>(i) * H + r] == 0x7FC0U; }
             nan_entries += all_nan ? 1 : 0;
         }
-        const CallResult clean = run_call(bank, x, logits, columns, false, false);
+        const CallResult clean = run_call(route, bank, x, logits, columns, false, false);
         long differing         = 0;
         for (int t = 1; t < columns; ++t) {
-            for (const int i : token_outputs(t, columns)) {
+            for (const int i : token_outputs(route, t, columns)) {
                 differing += std::memcmp(&first.out[static_cast<std::size_t>(i) * H],
                                          &clean.out[static_cast<std::size_t>(i) * H], H * 2) != 0;
             }
         }
         std::printf("   F the Inf column's outputs: %d of %d wholly canonical NaN; other columns differing from the "
                     "call without it: %ld\n",
-                    nan_entries, kTopK + 1, differing);
-        check(nan_entries == kTopK + 1, where + ": the non-finite column's outputs are the canonical NaN");
+                    nan_entries, entries_a_token(route), differing);
+        check(nan_entries == entries_a_token(route), where + ": the non-finite column's outputs are the canonical NaN");
         check(differing == 0, where + ": a non-finite column changes no other column's outputs");
     }
 }
@@ -498,7 +519,8 @@ INFERNIX_OP_TEST(offloaded_moe_b16) {
     try {
         std::mt19937 rng(20261205);
         Bank bank = make_bank(rng);
-        for (const int columns : {9, 16, 24, 160, 300, 1024, 4096, 16384}) { run(bank, columns, rng); }
+        for (const int columns : {9, 16, 24, 160, 300, 1024, 4096, 16384}) { run(Route::Prompt, bank, columns, rng); }
+        for (const int columns : {1, 2, 3, 4, 6, 8, 9, 16, 24, 32}) { run(Route::Narrow, bank, columns, rng); }
         free_bank(bank);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
@@ -508,6 +530,6 @@ INFERNIX_OP_TEST(offloaded_moe_b16) {
         std::fprintf(stderr, "%d check(s) failed\n", g_failures);
         return 1;
     }
-    std::printf("the 16-bit experts' BF16 prompt route at Qwen4-35B-A3B's geometry: all checks passed\n");
+    std::printf("the 16-bit experts' BF16 routes at Qwen4-35B-A3B's geometry: all checks passed\n");
     return 0;
 }

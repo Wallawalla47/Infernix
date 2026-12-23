@@ -409,7 +409,7 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
         // The tree call's head (screened_round of its R x W columns), so the logits compare bit for bit: a W-column
         // call alone may take the screened head where the tree's columns exceed ops::kScreenedHeadMaxColumns.
         const std::array<std::uint32_t, 1> one{index};
-        const bool screened_one = screened_round(one, R * W);
+        const bool screened_one = stage_head(one, R * W);
         references.resize(static_cast<std::size_t>(R));
         for (std::int32_t r = 0; r < R; ++r) {
             for (std::int32_t j = 0; j < W; ++j) {
@@ -501,13 +501,13 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
     publish_pinned_word(gate_ready(), next_gate_word());
     // The commit is the accepted path's one-row round, launched by commit_verified.
     if (!c_.lossless) { stage_commit_gate(1, W); }
+    const bool screened = stage_head(path_lanes, R * W);
+    stage_miss_costs();
     upload_pinned(io_device_.p, io_host_.data(), io_layout_.ngram, s);
     upload_pinned(spec_device_.p, spec_host_.data(), 4ULL * spec_layout_.licensed, s);
     if (cpu_service_) { cpu_service_->wake(); }
     settle_round();
-    update_mult_plan_skew();
     residency_->before_round(s, /*landing=*/true, /*walking=*/walk_.active);
-    const bool screened = screened_round(path_lanes, R * W);
     // On resident experts the shape's graph (tree_graph: the startup set holds every shape the plan allows); on
     // offloaded experts eagerly, as their graphs' memory would take expert frames from every round.
     if (!tree_graphs_.empty() && testing::tree_capture()) {
@@ -633,7 +633,9 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
                                             static_cast<const ops::SamplingConfig*>(configs_.p), *work_, s);
     }
     // The sparse acceptance leaves token counts to the caller (the next round's penalties).
-    ops::increment_licensed_token_counts(licensed, counts, static_cast<const ops::SamplingConfig*>(configs_.p), s);
+    if (configs[0].token_counts != nullptr) {
+        ops::increment_licensed_token_counts(licensed, counts, static_cast<const ops::SamplingConfig*>(configs_.p), s);
+    }
     CUDA_CHECK(cudaMemcpyAsync(host_words + io.licensed, tree_word(io.licensed), 4ULL * (io.words - io.licensed),
                                cudaMemcpyDeviceToHost, s));
     device_.synchronize();
@@ -847,6 +849,7 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
         ++stats.ngram_tree_side_rounds;
         stats.ngram_tree_side_accepted_tokens += static_cast<std::uint64_t>(A - branch_at + 1);
     }
+    lane.copy_cooldown.observe(static_cast<std::uint32_t>(N - 1), static_cast<std::uint32_t>(A));
     // The copy's bucket learns its main chain's acceptance (the drafts it held before the path left it).
     double accept                 = 0.0;
     if (ngram_bucket_[0] >= 0) {

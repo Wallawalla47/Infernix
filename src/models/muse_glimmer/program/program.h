@@ -51,6 +51,7 @@ struct ProgramSpec {
     std::uint32_t lanes = 1, context = 0, chunk = 0;
     std::uint32_t shared_chunk = 0; // a prompt call's columns while other lanes are active; 0: chunk
     std::uint32_t drafts = 0; // the most positions of the drafter's block a round verifies; 0: no drafter
+    bool snapshots       = false; // the prefix cache takes snapshots of the lanes
     bool adaptive        = false; // each round chooses what it verifies (draft_policy.h); false: always a chain of `drafts`
     std::uint32_t copies = 0;     // the most tokens copied from a lane's own history a round verifies; 0: none
     std::uint32_t copy_match = 12; // the fewest tokens a copy's source must share with the lane's end
@@ -80,6 +81,7 @@ struct ProgramLayout {
     LayoutRegion workspace, sample, sample_top, configs, taps;
     LayoutRegion winners; // ops::HeadWinner a column of a decode call
     LayoutRegion moves;   // kernels::RowMoves of a tree round
+    LayoutRegion capture_stage; // one lane's snapshot image, on its way to the Host
     TensorRegion call_words, prompt_words, sample_positions, sampled, nonfinite, count_ids;
     TensorRegion readout_ids, readout_counts, readout_work, readout_record; // ops::readout_logits of a column a lane
     TensorRegion constraint_words, constraint_record; // ops::constrain_logits of a lane's column: ConstraintWords, then its records
@@ -178,6 +180,8 @@ public:
     [[nodiscard]] bool hybrid_reclaim(runtime::ContextResourceUsage);
     [[nodiscard]] bool hybrid_poll_storage();
     [[nodiscard]] bool hybrid_source_pending() const noexcept { return waiting_for_ssd_; }
+    // The longest wait for another lane's prompt to reach the point where a request parts from it (0: none).
+    void set_coalesce_wait(double seconds) noexcept { coalesce_wait_ = seconds; }
     [[nodiscard]] bool hybrid_storage_due() const noexcept { return prefix_ && prefix_->ssd_due(); }
     [[nodiscard]] std::optional<std::chrono::steady_clock::time_point> hybrid_storage_retry_at() const {
         return prefix_ ? prefix_->ssd_retry_at() : std::nullopt;
@@ -269,6 +273,7 @@ private:
         return l.prefix.identity && !l.prefix.taps.empty() && l.prefix.taps.front().position <= l.processed + count;
     }
     // Adds up to `most` of the lane's tokens its copy index does not hold yet.
+    static constexpr std::size_t kIndexedPerCall = std::size_t{1} << 15; // a prompt call's share
     void index_tokens(Lane& l, std::uint32_t slot, std::size_t most);
     // Up to `most` tokens that followed the lane's last ones earlier in its own text or, where it matches more of them, in the
     // session's earlier requests.
@@ -386,6 +391,9 @@ private:
     std::uint64_t next_capture_ = 0;
     bool waiting_for_ssd_       = false;
     runtime::paged_prefix::CacheLedger ledger_; // withdrawals and the cache file
+    double coalesce_wait_       = 0.0;
+    double snapshot_seconds_    = 0.0; // a snapshot's way to the Host and back
+    [[nodiscard]] bool await_sibling(const RequestBasePlan& base, std::uint32_t reuse);
     PrefixCacheSaveControl save_control_;
     DiagnosticObserver diagnostics_;
 

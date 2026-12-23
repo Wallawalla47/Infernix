@@ -113,19 +113,30 @@ template <class Publish>
 void launch(const Tensor& projected, const Tensor& conv_weight, const Tensor& conv_states,
             const Tensor& valid_columns, const Tensor& initial_slot, Tensor& query, Tensor& key,
             Tensor& value, Publish publish, cudaStream_t stream) {
-    constexpr int kWarpsPerCta = 32;
     constexpr int kBlockTokens = 8;
     constexpr int kBlocks      = kGdnChannels / 32;
-    nvfp4_gdn_conv_post_kernel<kWarpsPerCta, kBlockTokens>
-        <<<kBlocks, kWarpsPerCta * 32, 0, stream>>>(
-            static_cast<const __nv_bfloat16*>(projected.data),
-            static_cast<const __nv_bfloat16*>(conv_weight.data),
-            static_cast<const __nv_bfloat16*>(conv_states.data),
-            static_cast<const std::int32_t*>(initial_slot.data),
-            valid_columns.data == nullptr ? nullptr
-                                          : static_cast<const std::int32_t*>(valid_columns.data),
-            static_cast<__nv_bfloat16*>(query.data), static_cast<__nv_bfloat16*>(key.data),
-            static_cast<__nv_bfloat16*>(value.data), projected.ne[1], publish);
+    const auto run             = [&]<int WarpsPerCta>() {
+        nvfp4_gdn_conv_post_kernel<WarpsPerCta, kBlockTokens>
+            <<<kBlocks, WarpsPerCta * 32, 0, stream>>>(
+                static_cast<const __nv_bfloat16*>(projected.data),
+                static_cast<const __nv_bfloat16*>(conv_weight.data),
+                static_cast<const __nv_bfloat16*>(conv_states.data),
+                static_cast<const std::int32_t*>(initial_slot.data),
+                valid_columns.data == nullptr ? nullptr
+                                              : static_cast<const std::int32_t*>(valid_columns.data),
+                static_cast<__nv_bfloat16*>(query.data), static_cast<__nv_bfloat16*>(key.data),
+                static_cast<__nv_bfloat16*>(value.data), projected.ne[1], publish);
+    };
+    // A warp a token tile: in blocks of 32 warps one worked at the decode widths, and the kernel took 5.5 us a layer.
+    if (projected.ne[1] <= kBlockTokens) {
+        run.template operator()<1>();
+    } else if (projected.ne[1] <= 2 * kBlockTokens) {
+        run.template operator()<2>();
+    } else if (projected.ne[1] <= 4 * kBlockTokens) {
+        run.template operator()<4>();
+    } else {
+        run.template operator()<32>();
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

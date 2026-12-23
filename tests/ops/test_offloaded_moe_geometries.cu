@@ -404,6 +404,98 @@ void run(int columns, std::mt19937& rng) {
         check(bad == 0, where + ": every routed and shared output equals the CPU engine's bits");
     }
 
+    // A resident call of 9 to 32 columns whose dispatch gives an expert of more than 8 columns several jobs
+    // (moe_split_columns, MoeDispatch::split_columns), without a shared job, on the routing above and on a skewed one
+    // (three experts chosen by every column). The jobs partition every expert's entries, none holds more than 8, and every
+    // output has the CPU engine's bits.
+    for (const bool skewed : {false, true}) {
+        if (columns <= moe::kMaxColumns || columns > 32 || !(kShape == moe::kQwen4_35BShape)) { break; }
+        const int routed = kTopK * columns;
+        std::vector<float> steep = logits;
+        for (int t = 0; skewed && t < columns; ++t) {
+            for (const int e : {3, 7, 11}) {
+                steep[static_cast<std::size_t>(t) * (kExperts + 1) + static_cast<std::size_t>(e)] = 60.0F + static_cast<float>(e);
+            }
+        }
+        auto* d_steep = device_copy(steep);
+        const Tensor steep_tensor(d_steep, DType::FP32, {kExperts + 1, columns});
+        infernix::ops::MoeExpertSource source{.frame_base    = nullptr,
+                                              .frames        = d_no_frames,
+                                              .host_records  = d_bank,
+                                              .record_stride = stride,
+                                              .scales        = d_scales};
+        source.activation   = moe::ExpertActivation::kA16;
+        source.frame_stride = pitch;
+        source.shape        = kShape;
+        const std::string where = "T " + std::to_string(columns) + (skewed ? ", skewed" : "") + ", split jobs";
+        // Words for a job an entry: the bank's few experts have more parts than there are experts.
+        const int slots = std::max(kExperts, routed);
+        void *d_split = nullptr, *d_split_workspace = nullptr;
+        cuda_check(cudaMalloc(&d_split, infernix::ops::moe_dispatch_bytes(slots, routed)), "cudaMalloc");
+        cuda_check(cudaMalloc(&d_split_workspace, infernix::ops::moe_experts_workspace_bytes(kShape, routed, routed, columns,
+                                                                                            moe::ExpertActivation::kA16)),
+                   "cudaMalloc");
+        auto split          = infernix::ops::carve_moe_dispatch(d_split, slots, routed);
+        split.split_columns = infernix::ops::moe_split_columns(source, columns, routed);
+        check(split.split_columns == moe::kMaxColumns, where + ": a resident exact call splits its larger experts");
+        infernix::ops::moe_route_dispatch(steep_tensor, kTopK, routing, split, nullptr, nullptr,
+                                          infernix::ops::RouterLogits::kBf16);
+        cuda_check(cudaMemset(d_out, 0xFF, expected.size() * sizeof(std::uint16_t)), "cudaMemset");
+        Tensor tx(d_x, DType::BF16, {H, columns});
+        Tensor out(d_out, DType::BF16, {H, routed});
+        infernix::ops::moe_experts(tx, split, source, kTopK, routed, d_split_workspace, out, nullptr);
+        cuda_check(cudaDeviceSynchronize(), "moe_experts (split)");
+
+        std::vector<std::int32_t> chosen(static_cast<std::size_t>(routed)), offsets(static_cast<std::size_t>(kExperts) + 1);
+        std::int32_t job_count = 0;
+        cuda_check(cudaMemcpy(chosen.data(), d_ids, chosen.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost), "cudaMemcpy");
+        cuda_check(cudaMemcpy(offsets.data(), split.offsets, offsets.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost),
+                   "cudaMemcpy");
+        cuda_check(cudaMemcpy(&job_count, split.job_count, sizeof(job_count), cudaMemcpyDeviceToHost), "cudaMemcpy");
+        std::vector<std::int32_t> jobs(static_cast<std::size_t>(std::clamp(job_count, 0, slots)));
+        cuda_check(cudaMemcpy(jobs.data(), split.jobs, jobs.size() * sizeof(std::int32_t), cudaMemcpyDeviceToHost), "cudaMemcpy");
+        std::vector<int> covered(static_cast<std::size_t>(routed), 0);
+        int widest = 0, parted = 0;
+        for (const std::int32_t word : jobs) {
+            const int e = word & 0xFFFF, part = word >> 16;
+            const int from = offsets[static_cast<std::size_t>(e)] + part * moe::kMaxColumns;
+            const int to   = std::min(from + moe::kMaxColumns, offsets[static_cast<std::size_t>(e) + 1]);
+            widest         = std::max(widest, to - from);
+            parted += part > 0 ? 1 : 0;
+            for (int i = std::max(from, 0); i < std::min(to, routed); ++i) { ++covered[static_cast<std::size_t>(i)]; }
+        }
+        check(job_count <= routed && widest <= moe::kMaxColumns &&
+                  std::all_of(covered.begin(), covered.end(), [](int n) { return n == 1; }) && (!skewed || parted >= 3),
+              where + ": the jobs partition the entries into runs of at most 8");
+
+        std::vector<std::uint16_t> want(static_cast<std::size_t>(H) * routed), got(want.size());
+        for (int i = 0; i < routed; ++i) {
+            const std::uint16_t* xp[1] = {&x[static_cast<std::size_t>(i / kTopK) * H]};
+            std::uint16_t* yp[1]       = {&want[static_cast<std::size_t>(i) * H]};
+            const fixtures::Expert& e  = bank[static_cast<std::size_t>(chosen[static_cast<std::size_t>(i)])];
+            moe::expert_forward_a16(moe::best_cpu_isa(), kShape, e.record.data(), e.scales, 1, xp, yp);
+        }
+        cuda_check(cudaMemcpy(got.data(), d_out, got.size() * sizeof(std::uint16_t), cudaMemcpyDeviceToHost), "cudaMemcpy");
+        std::size_t bad = 0;
+        for (std::size_t i = 0; i < got.size(); ++i) { bad += got[i] != want[i]; }
+        std::printf("%s: %zu of %zu outputs differ from the CPU engine (%d jobs, %d of them later parts)\n", where.c_str(), bad,
+                    got.size(), job_count, parted);
+        check(bad == 0, where + ": every output equals the CPU engine's bits");
+        // Fewer job words than entries are refused.
+        auto small          = infernix::ops::carve_moe_dispatch(d_split, kExperts, routed);
+        small.split_columns = split.split_columns;
+        bool refused        = false;
+        try {
+            infernix::ops::moe_route_dispatch(steep_tensor, kTopK, routing, small, nullptr, nullptr, infernix::ops::RouterLogits::kBf16);
+        } catch (const std::invalid_argument&) { refused = true; }
+        check(refused || routed <= kExperts, where + ": a dispatch without a job word an entry is refused");
+        cudaFree(d_steep);
+        cudaFree(d_split);
+        cudaFree(d_split_workspace);
+        // The checks below read the first routing.
+        infernix::ops::moe_route(logits_tensor, kTopK, routing, nullptr, infernix::ops::RouterLogits::kBf16);
+    }
+
     // A verification round's column mask (MoeColumnMask): rows of `width` columns, row r live in its
     // first valid[r] columns. A masked column routes nowhere (no dispatch entry, routed or shared, so
     // no output is written) and combines to 0; live columns keep every bit;
@@ -671,8 +763,8 @@ INFERNIX_OP_TEST(offloaded_moe_geometries) {
     // Decode (1), MTP and verification widths (2, 3, 5, 8: the narrow ring's 1-, 2-, 4- and 8-column
     // variants), mixed calls (24 and 64, the ring's widest: some experts above eight columns, others
     // below; the shared job wide), 65 (narrow experts on the one-pass kernels) and a prefill chunk (160:
-    // every expert on the wide route; the large dispatch path).
-    for (const int columns : {1, 2, 3, 5, 8, 24, 64, 65, 160}) { run(columns, rng); }
+    // every expert on the wide route; the large dispatch path). 9, 12, 16, 24 and 32 also run split dispatches.
+    for (const int columns : {1, 2, 3, 5, 8, 9, 12, 16, 24, 32, 64, 65, 160}) { run(columns, rng); }
     }
     if (g_failures != 0) {
         std::fprintf(stderr, "%d failure(s)\n", g_failures);

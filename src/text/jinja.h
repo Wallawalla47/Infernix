@@ -51,6 +51,8 @@ struct TemplateOutput {
     std::vector<ByteSpan> literal_spans;
     std::vector<TemplateOutputRegion> regions;
     std::vector<TemplateBoundaryMapping> boundary_mappings;
+    // The length of `text` before the template's last statement (JinjaTemplate::final_condition).
+    std::size_t before_last_statement = 0;
 };
 
 // The one region of `tag`; none where it was rendered not at all or in several pieces.
@@ -64,6 +66,10 @@ public:
     explicit JinjaTemplate(std::string source, std::string source_name);
     TemplateOutput render(const nlohmann::ordered_json& context,
                           const TemplateRenderOptions& options = {}) const;
+    // NAME, where the template's last statement is `{% if NAME %}...{% endif %}` and its source writes NAME nowhere else;
+    // empty otherwise. Nothing before that statement can depend on NAME, so the text a render writes before it
+    // (TemplateOutput::before_last_statement) is the whole text of the same render with NAME false.
+    [[nodiscard]] const std::string& final_condition() const noexcept;
 
 private:
     struct Impl;

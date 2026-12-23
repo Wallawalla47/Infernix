@@ -21,11 +21,17 @@
 // The run prints the worst ratio to each bound, the largest share of a bound the A16 term takes, and the outputs'
 // relative L2 error against the FP64 chain (u rounded to BF16, the clamped ReLU², the FP64 down product).
 //
+// The tall form (mxfp4_tall.h). Every code and live scale word of a raised down matrix lies where the format says, with
+// each row's reference. The down rows from it (pack_live, band_sums over uneven parts of the blocks, round_band) give the
+// same oracle's bits on every ISA at every width, over h as the route leaves it and over columns of which one unit in
+// seven, and none, is live.
+//
 // MXFP8 inputs. mxfp8_round against a search of every E4M3 value.
 //
 // Team. The worker team's MXFP4 round (CpuExpertTeam::Options::mxfp4) at 1, 3 and 16 workers gives the kernels'
 // bits for eight jobs of 1-8 columns over three experts, some reading the same input columns in another order or one of
-// them twice, as given and rounded to MXFP8, two rounds in a row. It refuses MXFP4 at another
+// them twice, as given and rounded to MXFP8, two rounds in a row, with the down matrices as stored and in the tall
+// form. It refuses MXFP4 at another
 // geometry and Mistral 5's
 // geometry without MXFP4.
 //
@@ -210,7 +216,11 @@ void check_fp64(const Plain& up, const Plain& down, const std::vector<std::vecto
 
 // ---------------------------------------------------------------------------- the route
 
-// The whole expert on every ISA at widths 1..8 against the exact expert (h and y bits), then the FP64 criteria.
+void check_tall(const moe::ExpertShape& shape, const Plain& down, const std::vector<std::vector<std::uint16_t>>& h,
+                const std::string& label);
+
+// The whole expert on every ISA at widths 1..8 against the exact expert (h and y bits), then the FP64 criteria and the
+// down matrix in the tall form.
 void check_expert(const moe::ExpertShape& shape, const Plain& up, const Plain& down, const std::string& label,
                   const std::vector<std::uint16_t>& relu2, std::mt19937& rng, const std::vector<std::uint8_t>* stored) {
     std::vector<std::uint8_t> record(moe::mxfp4_record_bytes(shape));
@@ -265,7 +275,85 @@ void check_expert(const moe::ExpertShape& shape, const Plain& up, const Plain& d
         }
     }
     std::printf("%s: %d ISAs x widths 1-8 checked against the exact expert\n", label.c_str(), isas);
+    check_tall(shape, down, h_ref, label);
+    auto sparse = make_columns(shape.intermediate, moe::kMaxColumns, rng);
+    for (auto& column : sparse) {
+        for (auto& v : column) {
+            if (rng() % 7 != 0) { v = 0; }
+        }
+    }
+    std::fill(sparse[2].begin(), sparse[2].end(), std::uint16_t{0});
+    check_tall(shape, down, sparse, label + ", sparse columns");
     check_fp64(up, down, xs, h_last, y_last, relu2, label);
+}
+
+// The tall form of one down matrix: where its bytes lie, and its rows' products with `h`'s columns against `want`.
+void check_tall(const moe::ExpertShape& shape, const Plain& down, const std::vector<std::vector<std::uint16_t>>& h,
+                const std::string& label) {
+    namespace tall = moe::tall;
+    std::vector<std::uint8_t> record(moe::mxfp4_record_bytes(shape), 0x5A), refs(shape.hidden, 0x5A);
+    pack(down, record.data() + moe::mxfp4_up_bytes(shape));
+    tall::raise_down_matrix(shape, record.data(), refs.data());
+    check(std::all_of(record.begin(), record.begin() + static_cast<std::ptrdiff_t>(moe::mxfp4_up_bytes(shape)),
+                      [](std::uint8_t v) { return v == 0x5A; }), label + ": raising the down matrix changed the up matrix");
+    const int blocks = shape.intermediate / 32;
+    int codes = 0, words = 0, wrong_refs = 0, wides = 0;
+    for (int r = 0; r < shape.hidden; ++r) {
+        const std::uint8_t* band = record.data() + moe::mxfp4_up_bytes(shape) + static_cast<std::size_t>(r / 128) * blocks * 2176;
+        int least = 255, most = 0;
+        for (int b = 0; b < blocks; ++b) {
+            const std::uint8_t* unit = band + b * 2176;
+            bool live = false;
+            for (int k = 0; k < 32; ++k) {
+                const int a = r % 128 / 16, i = r % 8; // line byte: 32 (a / 4) + 16 (i / 4) + 4 (a % 4) + i % 4
+                const unsigned byte = unit[64 * k + 32 * (a / 4) + 16 * (i / 4) + 4 * (a % 4) + i % 4];
+                const unsigned code = down.code(r, 32 * b + k);
+                codes += (r % 16 < 8 ? byte & 15U : byte >> 4) != code;
+                live = live || (code & 7U) != 0;
+            }
+            const int stored = down.scales[static_cast<std::size_t>(r) * blocks + b], word = unit[2048 + r % 128];
+            if (live) {
+                words += word != stored;
+                least = std::min(least, stored);
+                most  = std::max(most, stored);
+            }
+        }
+        const bool wide = most - least > 26 && least <= most;
+        wides += wide;
+        int all_most = 0;
+        for (int b = 0; b < blocks; ++b) { all_most = std::max<int>(all_most, band[b * 2176 + 2048 + r % 128]); }
+        wrong_refs += wide ? refs[r] != tall::kWideRow : refs[r] > least || (least <= most && all_most - refs[r] > 26) || refs[r] == tall::kWideRow;
+    }
+    check(codes == 0 && words == 0, label + ": " + std::to_string(codes) + " codes and " + std::to_string(words) + " live scale words misplaced");
+    check(wrong_refs == 0, label + ": " + std::to_string(wrong_refs) + " wrong row references");
+
+    std::vector<std::vector<std::uint16_t>> want;
+    for (const auto& column : h) { want.push_back(exact_rows(down, column)); }
+    const int parts[] = {0, blocks / 3, blocks / 3 + 1, blocks};
+    std::vector<tall::LiveUnits> live(1);
+    std::vector<tall::BandSums> sums(3 * moe::kMaxColumns);
+    int differ = 0;
+    for (const moe::CpuIsa isa : {moe::CpuIsa::kScalar, moe::CpuIsa::kAvx2, moe::CpuIsa::kAvxVnni, moe::CpuIsa::kAvx512Vnni}) {
+        if (!moe::cpu_isa_supported(isa)) { continue; }
+        for (int n = 1; n <= static_cast<int>(h.size()); ++n) {
+            const Encoded he = encode(h, n, true);
+            std::memset(static_cast<void*>(live.data()), 0xA5, sizeof(tall::LiveUnits)); // a round before this one's
+            for (int p = 0; p < 3; ++p) { tall::pack_live(isa, he.ptrs.data(), n, parts[p], parts[p + 1], live.front()); }
+            std::vector<std::vector<std::uint16_t>> y(n, std::vector<std::uint16_t>(shape.hidden));
+            std::vector<std::uint16_t*> yp;
+            for (auto& v : y) { yp.push_back(v.data()); }
+            for (int band = 0; band < shape.hidden / tall::kRows; ++band) {
+                for (int p = 0; p < 3; ++p) {
+                    tall::band_sums(isa, shape, record.data(), refs.data(), live.front(), n, band, parts[p], parts[p + 1],
+                                    &sums[static_cast<std::size_t>(p) * moe::kMaxColumns]);
+                }
+                tall::round_band(isa, shape, record.data(), refs.data(), he.ptrs.data(), he.emax.data(), n, band, sums.data(), 3, yp.data());
+            }
+            for (int c = 0; c < n; ++c) { differ += y[c] != want[c]; }
+        }
+    }
+    check(differ == 0, label + ", tall form: " + std::to_string(differ) + " columns differ from the exact expert");
+    std::printf("%s: tall form, %d wide rows\n", label.c_str(), wides);
 }
 
 // mxfp8_round against every E4M3 value: per 32 elements the smallest power-of-two scale under which no magnitude exceeds
@@ -315,13 +403,15 @@ void check_mxfp8_round(std::mt19937& rng) {
     check(std::equal(v, v + 32, out), "a group with Inf must pass unchanged");
 }
 
-void check_team(const std::vector<std::uint16_t>& relu2, std::mt19937& rng, bool a8) {
+void check_team(const std::vector<std::uint16_t>& relu2, std::mt19937& rng, bool a8, bool raised) {
     const moe::ExpertShape shape = moe::kMistral5Shape;
     const moe::CpuIsa isa        = moe::best_cpu_isa();
     std::vector<std::vector<std::uint8_t>> records;
     for (const int wide : {2, 32, 27}) {
         records.emplace_back(moe::mxfp4_record_bytes(shape));
-        pack(random_matrix(shape.intermediate, shape.hidden, wide, rng), records.back().data());
+        Plain up = random_matrix(shape.intermediate, shape.hidden, wide, rng);
+        if (wide == 2) { align_rows(up, 7, rng); }
+        pack(up, records.back().data());
         pack(random_matrix(shape.hidden, shape.intermediate, wide, rng), records.back().data() + moe::mxfp4_up_bytes(shape));
     }
     const int widths[] = {1, 3, 8, 2, 5, 1, 8, 3};
@@ -358,6 +448,11 @@ void check_team(const std::vector<std::uint16_t>& relu2, std::mt19937& rng, bool
             jobs[static_cast<std::size_t>(j)].x[c] = j > 5 ? xs[2][source(c)].data() : xs[static_cast<std::size_t>(j)][c].data();
         }
     }
+    std::vector<std::vector<std::uint8_t>> refs(records.size(), std::vector<std::uint8_t>(shape.hidden));
+    if (raised) { // the kernels' bits above are the stored form's
+        for (std::size_t r = 0; r < records.size(); ++r) { moe::tall::raise_down_matrix(shape, records[r].data(), refs[r].data()); }
+        for (int j = 0; j < kJobs; ++j) { jobs[static_cast<std::size_t>(j)].refs = refs[static_cast<std::size_t>(j) % refs.size()].data(); }
+    }
     for (const int workers : {1, 3, 16}) {
         moe::CpuExpertTeam::Options options;
         options.workers    = workers;
@@ -366,6 +461,7 @@ void check_team(const std::vector<std::uint16_t>& relu2, std::mt19937& rng, bool
         options.activation = moe::ExpertActivation::kA16;
         options.shape      = shape;
         options.mxfp4      = true;
+        options.mxfp4_tall = raised;
         moe::CpuExpertTeam team(options);
         std::vector<std::vector<std::uint16_t>> out(static_cast<std::size_t>(kJobs) * moe::kMaxColumns,
                                                     std::vector<std::uint16_t>(shape.hidden, 0xFFFFU));
@@ -375,20 +471,37 @@ void check_team(const std::vector<std::uint16_t>& relu2, std::mt19937& rng, bool
         team.run(std::span<const moe::CpuExpertJob>(jobs).subspan(5)); // another round first: its state must not stay
         for (auto& v : out) { std::fill(v.begin(), v.end(), std::uint16_t{0xFFFFU}); }
         team.run(jobs);
-        int bad = 0;
-        for (int j = 0; j < kJobs; ++j) {
-            for (int c = 0; c < widths[j]; ++c) {
-                bad += out[static_cast<std::size_t>(j) * moe::kMaxColumns + c] != want[static_cast<std::size_t>(j)][c];
+        const auto wrong = [&](int first, int last) {
+            int bad = 0;
+            for (int j = first; j < last; ++j) {
+                for (int c = 0; c < widths[j]; ++c) {
+                    bad += out[static_cast<std::size_t>(j) * moe::kMaxColumns + c] != want[static_cast<std::size_t>(j)][c];
+                }
             }
-        }
+            return bad;
+        };
+        const int bad = wrong(0, kJobs);
         check(bad == 0, "the team's MXFP4 round at " + std::to_string(workers) + " workers differs from the kernels in " +
                             std::to_string(bad) + " columns");
+        // One job a round: with few columns several workers share a column's encoding (a NaN column among them).
+        for (int j = 0; j < kJobs; ++j) {
+            for (int repeat = 0; repeat < 20; ++repeat) {
+                for (auto& v : out) { std::fill(v.begin(), v.end(), std::uint16_t{0xFFFFU}); }
+                team.run(std::span<const moe::CpuExpertJob>(jobs).subspan(static_cast<std::size_t>(j), 1));
+                const int alone = wrong(j, j + 1);
+                check(alone == 0, "job " + std::to_string(j) + " alone at " + std::to_string(workers) + " workers differs in " +
+                                      std::to_string(alone) + " columns");
+            }
+        }
     }
-    std::printf("team: the MXFP4 round at 1, 3 and 16 workers gives the kernels' bits%s\n", a8 ? " on MXFP8 inputs" : "");
+    std::printf("team: the MXFP4 round at 1, 3 and 16 workers gives the kernels' bits, whole and a job alone%s%s\n",
+                a8 ? " on MXFP8 inputs" : "", raised ? ", down matrices in the tall form" : "");
 }
 
 void check_team(const std::vector<std::uint16_t>& relu2, std::mt19937& rng) {
-    for (const bool a8 : {false, true}) { check_team(relu2, rng, a8); }
+    for (const bool a8 : {false, true}) {
+        for (const bool raised : {false, true}) { check_team(relu2, rng, a8, raised); }
+    }
     const auto refused = [](moe::CpuExpertTeam::Options options) {
         try {
             moe::CpuExpertTeam team(options);
@@ -403,6 +516,30 @@ void check_team(const std::vector<std::uint16_t>& relu2, std::mt19937& rng) {
     plain.activation = moe::ExpertActivation::kA16;
     plain.shape      = moe::kMistral5Shape;
     check(refused(plain), "Mistral 5's geometry without MXFP4 must be refused");
+    // A team that was not set up for the tall form, and a round of both forms.
+    std::vector<std::uint8_t> record(moe::mxfp4_record_bytes(moe::kMistral5Shape)), refs(768, 127);
+    std::vector<std::uint16_t> x(768), y(768);
+    moe::CpuExpertJob jobs[2];
+    for (auto& job : jobs) {
+        job.record = record.data();
+        job.ncols  = 1;
+        job.x[0]   = x.data();
+        job.y[0]   = y.data();
+    }
+    jobs[0].refs = refs.data();
+    for (const bool raised : {false, true}) {
+        moe::CpuExpertTeam::Options options;
+        options.activation = moe::ExpertActivation::kA16;
+        options.shape      = moe::kMistral5Shape;
+        options.mxfp4      = true;
+        options.mxfp4_tall = raised;
+        moe::CpuExpertTeam team(options);
+        bool threw = false;
+        try {
+            team.run(std::span<const moe::CpuExpertJob>(jobs, raised ? 2 : 1));
+        } catch (const std::invalid_argument&) { threw = true; }
+        check(threw, raised ? "a round of jobs in both forms must be refused" : "a tall job of a team without them must be refused");
+    }
 }
 
 void check_refusals(const std::vector<std::uint16_t>& relu2) {

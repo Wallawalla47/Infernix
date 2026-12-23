@@ -3,6 +3,7 @@
 #include "models/inkling2/frontend/constraints.h"
 #include "models/output_text.h"
 #include "runtime/prefix_cache/block_hash.h"
+#include "runtime/speculative/ngram_listings.h"
 #include "text/grammar.h"
 #include "text/jinja.h"
 #include "text/template_media.h"
@@ -235,7 +236,7 @@ struct Frontend::Impl {
         : tokenizer(resources.tokenizer),
           tmpl(std::string(resources.chat_template_jinja), "chat_template.jinja"),
           max_context(options.max_context), vision(options.vision), max_cells(options.vision_max_cells),
-          grammar_cache_bytes(options.grammar_cache_bytes) {
+          grammar_cache_bytes(options.grammar_cache_bytes), listings(options.listings) {
         if (tokenizer == nullptr) { throw std::invalid_argument("inkling2 frontend: no tokenizer"); }
         if (max_context == 0) { throw std::invalid_argument("frontend max_context must be nonzero"); }
         const auto id = [&](const char* spelling) {
@@ -493,6 +494,7 @@ struct Frontend::Impl {
         return *grammar_compiler;
     }
     std::size_t grammar_cache_bytes = 0;
+    bool listings                   = false; // FrontendOptions::listings
     mutable std::once_flag grammar_once;
     mutable std::unique_ptr<text::GrammarCompiler> grammar_compiler;
 
@@ -635,6 +637,13 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         }
         data->block_hashes = pc::block_lookup_hashes(data->token_ids, data->block_extras);
         data->tap_hints    = impl_->tap_hints(data->token_ids);
+    }
+    if (impl_->listings) {
+        check_control(&control, "copy sources");
+        data->listings = runtime::speculative::tool_listings(
+            input.messages, impl_->max_context, runtime::speculative::ListingText::JsonString, [&](std::string_view text, std::size_t most) {
+                return impl_->tokenizer->encode(text, {.parse_added_tokens = false, .max_tokens = most});
+            });
     }
     data->stats.seconds          = std::chrono::duration<double>(Clock::now() - start).count();
     data->stats.tokenize_seconds = std::chrono::duration<double>(encoded - start).count();

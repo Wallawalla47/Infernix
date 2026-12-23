@@ -1,5 +1,5 @@
 // The Program's host rules (CPU only): where a prompt's snapshots fall between its calls (place_taps) against a walk of
-// the prompt.
+// the prompt, and which screened rounds draw again because a banned token led (banned_lead).
 
 #include "models/mistral5/program/program.h"
 #include "models/mistral5/program/prompt_taps.h"
@@ -108,11 +108,32 @@ void test_taps() {
     }
 }
 
+// A screened round keeps the rows near each column's best one. While reasoning is open its end-of-turn token may not be
+// drawn, so where that token leads a column the draw reached, the kept rows may miss an allowed one.
+void test_banned_lead() {
+    using Ids = std::vector<int>;
+    const infernix::runtime::ReasoningBan open{.close = 7, .ends = {2, -1}, .withheld = 9};
+    const auto again = [](const infernix::runtime::ReasoningBan& ban, const Ids& leads, const Ids& tokens) {
+        return m::banned_lead(ban, leads, tokens);
+    };
+    require(!again(open, {5, 6, 8}, {5, 6, 8}), "no banned token leads");
+    require(again(open, {2}, {5}), "the end-of-turn token leads the only column");
+    require(again(open, {5, 6, 2}, {5, 6, 8}), "it leads the last reached column");
+    require(again(open, {5, 9}, {5, 6}), "the withheld token leads");
+    require(!again(open, {5, 7, 2}, {5, 7, 2}), "behind the close token the turn may end");
+    require(again(open, {2, 7}, {7, 7}), "the ban still holds in the column that writes the close token");
+    require(!again(open, {7}, {7}), "the close token itself is allowed");
+    require(!again({}, {2, -1}, {2, 3}), "a row without a ban");
+    require(!again(open, {-1}, {3}), "an unused end (-1) matches nothing");
+    require(!again(open, {}, {}), "a row that reached no column");
+}
+
 } // namespace
 
 int main() {
     try {
         test_taps();
+        test_banned_lead();
     } catch (const std::exception& e) {
         std::fprintf(stderr, "FAIL: %s\n", e.what());
         return 1;

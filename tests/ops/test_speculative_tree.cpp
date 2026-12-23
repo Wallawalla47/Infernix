@@ -17,6 +17,7 @@
 #include "core/arena.h"
 #include "core/device.h"
 #include "core/paged_kv_storage.h"
+#include "ops/candidate_cuts.h"
 #include "ops/op_tester.h"
 
 #include <algorithm>
@@ -291,8 +292,8 @@ int compact_columns_case(bool with_row_outer) {
     const int batch      = 3;
     const int rows_per   = with_row_outer ? 4 : batch;
     const std::vector<int> row_outer{2, 0, 3};
-    // Side path from the anchor, the main chain, and a side path below main column 1.
-    const std::vector<PathRow> rows{{{0, 5, 6}}, {{0, 1, 2, 3}}, {{0, 1, 7, 8}}};
+    // A free tree's path, whose columns 2 and 3 are also written, the main chain, and a side path below main column 1.
+    const std::vector<PathRow> rows{{{0, 2, 3, 5, 6}}, {{0, 1, 2, 3}}, {{0, 1, 7, 8}}};
     std::vector<int> accepted_path, accepted;
     encode_paths(rows, n, accepted_path, accepted);
     const std::size_t elements = static_cast<std::size_t>(inner) * width * layers * rows_per;
@@ -356,7 +357,7 @@ int compact_kv_case(KvCacheStorage storage) {
          layout.value.scale_dtype, layout.value.scale_leading_extent}};
     const std::vector<int> tables{4, 1, 5, 0, 3, 2}; // [stride, 2 table rows]
     const std::vector<int> table_rows{1, 0};
-    const std::vector<PathRow> rows{{{0, 5, 6}}, {{0, 1, 7, 8}}};
+    const std::vector<PathRow> rows{{{0, 2, 3, 5, 6}}, {{0, 1, 7, 8}}}; // the first a free tree's, across a page boundary
     const std::vector<int> bases{60, 120};
     std::vector<int> positions(static_cast<std::size_t>(n) * 2);
     for (int b = 0; b < 2; ++b)
@@ -1525,6 +1526,7 @@ struct TreeBuildCase {
     int width = 0, max_paths = 0, steps = 0, batch = 0;
     std::vector<int> ids, positions, extents, valid_in;
     std::vector<ops::SamplingConfig> configs;
+    bool free = false; // SpeculativeTreeShape::free_chain: every column of a tree row is replayed, none is the main chain's
 };
 
 struct TreeBuildOutputs {
@@ -1711,11 +1713,12 @@ int check_tree_rows(const std::string& label, const TreeBuildCase& t, const Tree
             return got.q[(static_cast<std::size_t>(r) * columns + c - 1) * kCandidates + j];
         };
         const int nodes = row.nodes;
-        bool shape_ok   = nodes >= 1 && nodes <= width && row.main_depth == kSteps &&
+        const int kMain = t.free && tree_row ? 0 : kSteps;
+        bool shape_ok   = nodes >= 1 && nodes <= width && row.main_depth == kMain &&
                           row.tree == (tree_row ? 1 : 0);
         std::vector<int> parent;
         for (int c = 0; shape_ok && c < nodes; ++c) parent.push_back(row.parent[c]);
-        shape_ok = shape_ok && same_row(row, host_row(parent, kSteps, tree_row));
+        shape_ok = shape_ok && same_row(row, host_row(parent, kMain, tree_row));
         failures += expect(shape_ok, row_label + " topology");
         if (!shape_ok) continue;
         const auto masks = host_masks(row, width);
@@ -1734,7 +1737,7 @@ int check_tree_rows(const std::string& label, const TreeBuildCase& t, const Tree
         }
         bool layout_ok = true;
         for (int c = 1; c < nodes; ++c) {
-            if (c <= kSteps) {
+            if (c <= kMain) {
                 layout_ok = layout_ok && row.parent[c] == c - 1;
             } else {
                 layout_ok = layout_ok && row.parent[c] < c && row.depth[c] <= kSteps;
@@ -1770,7 +1773,7 @@ int check_tree_rows(const std::string& label, const TreeBuildCase& t, const Tree
         // Replay the side columns in creation order.
         std::vector<unsigned> taken(static_cast<std::size_t>(nodes), 0U);
         std::vector<int> children(static_cast<std::size_t>(nodes), 0);
-        for (int c = 1; c <= kSteps; ++c) {
+        for (int c = 1; c <= kMain; ++c) {
             taken[static_cast<std::size_t>(c - 1)] |= 1U << rank_of(c);
             children[static_cast<std::size_t>(c - 1)] = 1;
         }
@@ -1791,7 +1794,7 @@ int check_tree_rows(const std::string& label, const TreeBuildCase& t, const Tree
             const double expectation = greedy ? best : (mass > 0.0 ? square / mass : 0.0);
             return score[static_cast<std::size_t>(v)] * expectation;
         };
-        for (int c = kSteps + 1; c <= nodes; ++c) {
+        for (int c = kMain + 1; c <= nodes; ++c) {
             double best = -std::numeric_limits<double>::infinity();
             for (int v = 0; v < c; ++v) best = std::max(best, priority(v));
             if (c == nodes) {
@@ -1926,8 +1929,12 @@ struct TreeBuildBuffers {
 // `coupled` (Inkling 2's DFlash2 trees) every row sets full_vocabulary and the build runs with
 // Inkling's edge softcap (30, after the correction) and couple_draws, as does its path walk: the
 // main chain is the coupled walk's bit for bit and the sampled rows' side columns are the coupled
-// scores' top untaken ranks (check_tree_rows' `coupled`).
-int selector_case(int width, int max_paths, bool transport = false, bool coupled = false) {
+// scores' top untaken ranks (check_tree_rows' `coupled`). With `cuts` the sampled rows have a top-p, a top-k or a min-p,
+// which their laws take, but for a transport tree's. With `free` the tree rows are free trees: check_tree_rows replays all
+// their columns from the anchor, and only the chain row has a main chain, cut at the round's last column. With `single` the
+// cuts leave a sampled row one token at every node: its tree is the main chain alone.
+int selector_case(int width, int max_paths, bool transport = false, bool coupled = false, bool cuts = false,
+                  bool free = false, bool single = false) {
     constexpr float kSoftcap = 30.0F;
     constexpr int kSteps = 7, batch = 5;
     std::vector<int> ids(static_cast<std::size_t>(kCandidates) * kSteps * batch);
@@ -1959,6 +1966,12 @@ int selector_case(int width, int max_paths, bool transport = false, bool coupled
         configs[static_cast<std::size_t>(r)].temperature     = temperature[static_cast<std::size_t>(r)];
         configs[static_cast<std::size_t>(r)].seed            = 77U + 13U * static_cast<unsigned>(r);
         configs[static_cast<std::size_t>(r)].full_vocabulary = coupled;
+        if (cuts) {
+            auto& c = configs[static_cast<std::size_t>(r)];
+            c.top_p = r == 0 ? 0.7F : r == 2 || r == 4 ? 0.8F : 1.0F;
+            c.top_k = single ? 1 : r == 2 ? 3 : 20;
+            c.min_p = r == 3 ? 0.25F : 0.0F;
+        }
     }
     const float softcap   = coupled ? kSoftcap : 0.0F;
     const auto pred_value = [](int token, int rank) {
@@ -2018,7 +2031,7 @@ int selector_case(int width, int max_paths, bool transport = false, bool coupled
     const auto ref_q =
         read_buffer<float>(path_q, static_cast<std::size_t>(kCandidates) * kSteps * batch);
 
-    TreeBuildCase t{width, max_paths, kSteps, batch, ids, positions, extents, {}, configs};
+    TreeBuildCase t{width, max_paths, kSteps, batch, ids, positions, extents, {}, configs, free};
     t.valid_in.resize(static_cast<std::size_t>(batch));
     for (int r = 0; r < batch; ++r)
         t.valid_in[static_cast<std::size_t>(r)] = extents[static_cast<std::size_t>(r)] + 1;
@@ -2036,23 +2049,30 @@ int selector_case(int width, int max_paths, bool transport = false, bool coupled
         Tensor masks(out.masks.data(), DType::I32, {width, batch});
         Tensor valid(out.valid.data(), DType::I32, {batch});
         ops::candidate_selector_tree(tids, tunary, thidden, tanchors, tpred, tsucc, tpositions,
-                                     textents, cfg, {width, kSteps, max_paths, transport}, drafts,
+                                     textents, cfg, {width, kSteps, max_paths, transport, free}, drafts,
                                      column_candidates, q, tree_rows, masks, valid, workspace,
                                      nullptr, softcap, coupled);
         cuda_synchronize();
     }
     const TreeBuildOutputs got = out.read();
 
-    const std::string label = std::string(transport ? "transport " : "") + (coupled ? "coupled " : "") +
+    const std::string label = std::string(transport ? "transport " : "") + (coupled ? "coupled " : "") + (cuts ? "cut " : "") + (free ? "free " : "") +
+                              (single ? "to one token " : "") +
                               "candidate_selector_tree W=" + std::to_string(width) + " paths=" +
                               std::to_string(max_paths);
     int failures            = 0;
+    for (int r = 0; r < batch && single; ++r) {
+        if (!(temperature[static_cast<std::size_t>(r)] > 0.0F) || extents[static_cast<std::size_t>(r)] != columns) { continue; }
+        const ops::SpeculativeTreeRow& row = got.rows[static_cast<std::size_t>(r)];
+        failures += expect(row.tree == 1 && row.paths == 1 && row.nodes == std::min(kSteps, columns) + 1,
+                           label + " row " + std::to_string(r) + ": the main chain alone, one path");
+    }
     // Main chain: the path walk, bit for bit (a UniVer row's main chain is its token fill).
     for (int r = 0; r < batch; ++r) {
-        if (transport && temperature[static_cast<std::size_t>(r)] > 0.0F &&
+        if ((free || (transport && temperature[static_cast<std::size_t>(r)] > 0.0F)) &&
             extents[static_cast<std::size_t>(r)] == columns)
             continue;
-        for (int c = 1; c <= kSteps; ++c) {
+        for (int c = 1; c <= std::min(kSteps, columns); ++c) {
             const std::size_t at      = static_cast<std::size_t>(r) * columns + c - 1;
             const std::size_t lattice = static_cast<std::size_t>(r) * kSteps + c - 1;
             bool ok                   = got.drafts[at] == ref_drafts[lattice];
@@ -2097,6 +2117,7 @@ int selector_case(int width, int max_paths, bool transport = false, bool coupled
             total += law[static_cast<std::size_t>(c)];
         }
         for (auto& value : law) value /= total;
+        if (!greedy && !transport && !coupled) { (void)cut_law(law, configs[static_cast<std::size_t>(r)]); }
         return law;
     };
     failures += check_tree_rows(label, t, got, law_of, false, {}, transport, false, coupled ? &edges_of : nullptr);
@@ -2490,6 +2511,13 @@ std::vector<ops::SpeculativeTreeRow> nested_gdn_rows() {
             host_row({-1, 0, 1, 2, 3, 4, 5, 6, 0, 8, 8, 10, 10, 12, 5, 14}, 7, true)};
 }
 
+// Free trees (SpeculativeTreeShape::free_chain), numbered in the order their columns were chosen, so no column range is a chain: branches
+// that grow in turn, a star with short ends, and a tree that stayed one chain.
+std::vector<ops::SpeculativeTreeRow> free_gdn_rows() {
+    return {host_row({-1, 0, 1, 0, 2, 3, 1, 4, 5, 7, 3, 8, 9, 4, 12, 11}, 0, true), host_row({-1, 0, 0, 0, 1, 0, 1, 2, 0}, 0, true),
+            host_row({-1, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14}, 0, true)};
+}
+
 // Rows wider than 16 columns, which the closed form's route walks: a 24-column K=15 tree with side
 // chains below main columns 0, 2 and 5 and below a side column, and a 20-column chain row.
 std::vector<ops::SpeculativeTreeRow> wide_gdn_rows() {
@@ -2804,8 +2832,18 @@ INFERNIX_OP_TEST(speculative_tree) {
         failures += selector_case(32, 8);
         failures += selector_case(24, 2);
         failures += selector_case(16, 8, true);
+        failures += selector_case(16, 4, false, false, true);
+        failures += selector_case(32, 8, false, false, true);
+        failures += selector_case(16, 8, true, false, true);
+        failures += selector_case(16, 3, false, false, true, false, true);
+        failures += selector_case(16, 3, false, false, true, true, true);
         failures += selector_case(16, 3, false, true); // Inkling 2's DFlash2 trees: softcap and coupled draws
         failures += selector_case(12, 2, false, true);
+        failures += selector_case(6, 8, false, false, false, true); // free trees: narrower than the block, wider, cut, coupled
+        failures += selector_case(16, 8, false, false, false, true);
+        failures += selector_case(32, 4, false, false, false, true);
+        failures += selector_case(16, 3, false, false, true, true);
+        failures += selector_case(16, 8, false, true, false, true);
         failures += candidate_tree_case(16, 4);
         failures += candidate_tree_case(32, 8);
         failures += candidate_tree_case(24, 2);
@@ -2819,12 +2857,15 @@ INFERNIX_OP_TEST(speculative_tree) {
         failures += gdn_conv_case(6144);
         failures += gdn_conv_case(4096);
         failures += gdn_conv_case(6144, ngram_gdn_rows(), 16);
+        failures += gdn_conv_case(6144, free_gdn_rows(), 16);
         failures += gdn_record_case(48, gdn_rows(4, 9), 9);
         failures += gdn_record_case(32, gdn_rows(4, 9), 9);
         failures += gdn_record_case(48, nested_gdn_rows(), 16);
         failures += gdn_record_case(48, wide_gdn_rows(), 24);
         failures += gdn_record_case(32, wide_gdn_rows(), 24);
         failures += gdn_record_case(48, ngram_gdn_rows(), 16);
+        failures += gdn_record_case(48, free_gdn_rows(), 16);
+        failures += gdn_record_case(32, free_gdn_rows(), 16);
     } catch (const std::exception& error) {
         std::cerr << "speculative tree test threw: " << error.what() << '\n';
         return 1;

@@ -17,6 +17,7 @@
 
 #include <array>
 #include <cstdint>
+
 #include <stdexcept>
 #include <utility>
 
@@ -58,18 +59,31 @@ struct Q8GdnSplitKConvEpilogue {
     }
 };
 
+// The tile's plain store, its dependents free to start once the grid is resident: the recurrence reads its state, which this kernel does not
+// write, before it waits.
+struct AheadIdentityEpilogue : LinearIdentityEpilogue {
+    static constexpr bool kTriggersEarly = true;
+};
+
+// Nine to sixteen columns: the default schedule's eight K slices by four warps, each of which keeps two sums and takes its K blocks for
+// them in turn. The same bits; six such blocks fit an SM where three of eight warps do (a layer of 16 columns in Qwen4-35B-A3B's
+// rounds: 2 to 2.7 us less, RTX 5090, 22 December 2026).
+using FourWarps = Q8A16SlicedKMmaSchedule<16, 4, 1, 6, Q8ScaleAccess::Shared, Cache::ca, Cache::cg, Q8ActivationStage::ActiveOnly, 0, 16, false,
+                                          1, 2>;
+
 template <int ActiveCols>
 void launch_active_cols(const Tensor& x, const Weight& weight, Tensor& qkv, Tensor& z,
                         cudaStream_t stream) {
     constexpr int TileCols =
         ActiveCols <= 8 ? 8 : (ActiveCols <= 16 ? 16 : (ActiveCols <= 24 ? 24 : 32));
     using Geometry = Q8LinearGeometry<kRows, kHidden>;
-    using Schedule = Q8SlicedKDefault<TileCols, ActiveCols>;
+    using Schedule = std::conditional_t<TileCols == 16, FourWarps, Q8SlicedKDefault<TileCols, ActiveCols>>;
+    using Epilogue = std::conditional_t<ActiveCols <= 16, AheadIdentityEpilogue, LinearIdentityEpilogue>;
     static_assert((8192 % kRowsPerCta) == 0 && (4096 % kRowsPerCta) == 0);
     const Output output{static_cast<__nv_bfloat16*>(qkv.data), static_cast<__nv_bfloat16*>(z.data)};
     launch_q8_a16_sliced_k_mma<
         typename Schedule::template with_problem<Geometry::kInputRows, ActiveCols, true>>(
-        q8_linear_operands(x, weight), output, LinearIdentityEpilogue{}, stream, {}, kDependency);
+        q8_linear_operands(x, weight), output, Epilogue{}, stream, {}, kDependency);
 }
 
 template <int ActiveCols, class Publish>

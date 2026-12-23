@@ -12,6 +12,7 @@
 #include <iterator>
 #include <map>
 #include <stdexcept>
+#include <unordered_map>
 #include <utility>
 #include <vector>
 
@@ -469,6 +470,122 @@ std::size_t lower_unsupported_instruction_roles(ChatTemplateRoleSupport support,
     return lowered;
 }
 
+std::optional<bool> CompiledChatTemplate::open_turn_retained(const Json& context, std::span<const ChatMessage> tail) const {
+    // The shape of a message is what the family's templates tell apart in it: whether a string is empty, blank or neither,
+    // whether the content carries reasoning markers or is a wrapped tool result, how many calls it makes and which roles
+    // stand beside it. What lies between two messages of one shape, the second included, adds nothing where each of its shapes
+    // stands elsewhere too, and without it every message has the neighbours it had: a long tool loop comes down to one round.
+    const auto blankness = [](std::string_view text) {
+        std::size_t at = 0;
+        while (at < text.size()) {
+            const auto cp = text::unicode_internal::utf8_codepoint_at(text, at, "message content");
+            if (!text::unicode_internal::is_whitespace(cp.value)) return '2';
+            at += cp.length;
+        }
+        return text.empty() ? '0' : '1';
+    };
+    constexpr std::array<std::string_view, 3> kText{"", "\n", "x"};
+    struct Kept {
+        std::size_t index = 0;
+        std::string shape;
+        bool opens = false, closes = false;
+    };
+    std::vector<Kept> kept;
+    std::unordered_map<std::string, int> count; // of a shape among the kept
+    for (std::size_t i = 0; i < tail.size(); ++i) {
+        const ChatMessage& message = tail[i];
+        if (message.has_media()) return std::nullopt;
+        std::string joined;
+        if (message.parts.size() > 1) {
+            for (const auto& part : message.parts) joined += part.text;
+        }
+        const std::string_view content = message.parts.size() == 1 ? std::string_view(message.parts.front().text) : std::string_view(joined);
+        // What a template reads as the content's reasoning (up to the first closing marker) and as its answer (behind the last).
+        const std::size_t closed      = content.rfind("</think>");
+        const bool closes             = closed != std::string_view::npos;
+        const std::string_view before = content.substr(0, content.find("</think>"));
+        const std::size_t opened      = before.rfind("<think>");
+        const bool opens              = opened != std::string_view::npos;
+        const std::string_view thought = closes ? before.substr(opens ? opened + std::string_view("<think>").size() : 0) : std::string_view{};
+        const std::string_view answer  = closes ? content.substr(closed + std::string_view("</think>").size()) : content;
+        std::string shape;
+        shape += static_cast<char>('a' + static_cast<int>(message.role));
+        shape += blankness(answer);
+        shape += blankness(message.reasoning_content);
+        shape += blankness(thought);
+        shape += static_cast<char>('0' + (opens ? 1 : 0) + (closes ? 2 : 0));
+        shape += static_cast<char>('0' + std::min<std::size_t>(message.tool_calls.size(), 2));
+        shape += i == 0 ? '-' : static_cast<char>('a' + static_cast<int>(tail[i - 1].role));
+        shape += i + 1 == tail.size() ? '-' : static_cast<char>('a' + static_cast<int>(tail[i + 1].role));
+        kept.push_back({i, shape, opens, closes});
+        if (++count[shape] < 2) continue;
+        std::size_t from = kept.size() - 1; // behind the last one of the shape
+        while (kept[from - 1].shape != shape) --from;
+        std::unordered_map<std::string_view, int> inside;
+        bool repeated = true;
+        for (std::size_t k = from; k < kept.size(); ++k) repeated = repeated && ++inside[kept[k].shape] < count[kept[k].shape];
+        if (!repeated) continue;
+        for (std::size_t k = from; k < kept.size(); ++k) --count[kept[k].shape];
+        kept.resize(from);
+    }
+    std::string key;
+    Json conversation = Json::array({Json{{"role", "user"}, {"content", "x"}}});
+    for (const auto& [index, shape, opens, closes] : kept) {
+        const ChatMessage& message = tail[index];
+        key += shape;
+        Json value{{"role", role_name(message.role)}};
+        // A user message of the tail is a wrapped tool result: a real user turn would be the query, before the tail.
+        value["content"] = message.role == ChatRole::User
+                               ? std::string("<tool_response>x</tool_response>")
+                               : std::string(opens ? "<think>\n" : "") +
+                                     (closes ? std::string(kText[static_cast<std::size_t>(shape[3] - '0')]) + "\n</think>\n\n" : "") +
+                                     std::string(kText[static_cast<std::size_t>(shape[1] - '0')]);
+        if (!message.reasoning_content.empty()) value["reasoning_content"] = kText[static_cast<std::size_t>(shape[2] - '0')];
+        for (std::size_t c = 0; c < std::min<std::size_t>(message.tool_calls.size(), 2); ++c) {
+            value["tool_calls"].push_back(Json{{"id", "call"}, {"type", "function"}, {"function", {{"name", "x"}, {"arguments", {{"x", "x"}}}}}});
+        }
+        if (!message.tool_call_id.empty()) value["tool_call_id"] = "call";
+        conversation.push_back(std::move(value));
+    }
+    const bool tools = context.contains("tools");
+    Json small = Json::object();
+    for (const auto& item : context.items()) {
+        if (item.key() != "messages" && item.key() != "tools") small[item.key()] = item.value();
+    }
+    key += tools ? "|t" : "|";
+    key += small.dump();
+    {
+        const std::lock_guard lock(turns_->mutex);
+        if (const auto it = turns_->retained.find(key); it != turns_->retained.end()) return it->second;
+    }
+    if (tools) {
+        small["tools"] = Json::array({Json{{"type", "function"},
+                                           {"function", {{"name", "x"}, {"description", ""},
+                                                        {"parameters", {{"type", "object"}, {"properties", Json::object()}}}}}}});
+    }
+    small["messages"]              = std::move(conversation);
+    small["add_generation_prompt"] = false;
+    std::vector<std::string> control_variables;
+    for (const auto& item : special_tokens_.items()) control_variables.push_back(item.key());
+    const text::TemplateRenderOptions execution{.control_variables = control_variables};
+    std::optional<bool> retained;
+    try {
+        const auto now = compiled_.render(small, execution);
+        small["messages"].push_back({{"role", "user"}, {"content", ""}});
+        try {
+            retained = same_prefix(compiled_.render(small, execution), now, now.text.size());
+        } catch (const std::invalid_argument&) {
+            retained = false; // as the whole conversation's probe would find
+        }
+    } catch (const std::invalid_argument&) { /* asked of the request's own conversation */
+    }
+    constexpr std::size_t kRemembered = 256;
+    const std::lock_guard lock(turns_->mutex);
+    if (turns_->retained.size() >= kRemembered) turns_->retained.clear();
+    turns_->retained.emplace(std::move(key), retained);
+    return retained;
+}
+
 RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messages,
                                           ChatRenderOptions options,
                                           const PreparationControl& control) const {
@@ -673,20 +790,25 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     result.cache_boundaries.resize(options.cache_markers.size());
 
     // Only requested/structural boundaries need proof, independent of history length.
+    const bool prompted = options.add_generation_prompt && !continuation && !history_only; // `output` ends in a generation prompt
     std::map<std::size_t, std::optional<std::size_t>> prefix_cache;
     auto prefix = [&](std::size_t count) -> std::optional<std::size_t> {
         if (count > messages.size()) return std::nullopt;
         if (const auto it = prefix_cache.find(count); it != prefix_cache.end()) return it->second;
         std::optional<std::size_t> boundary;
-        ProbeContext probe(context);
-        probe.keep(count);
-        try {
-            const auto rendered = compiled_.render(probe.context(), execution);
-            if (same_prefix(output, rendered, rendered.text.size()))
-                boundary = rendered.text.size();
-        } catch (const RequestError&) {
-            throw;
-        } catch (const std::invalid_argument&) { /* This subset has no independent serialization. */
+        if (count == messages.size() && prompted && compiled_.final_condition() == "add_generation_prompt") {
+            boundary = output.before_last_statement; // the whole history without its generation prompt, already rendered
+        } else {
+            ProbeContext probe(context);
+            probe.keep(count);
+            try {
+                const auto rendered = compiled_.render(probe.context(), execution);
+                if (same_prefix(output, rendered, rendered.text.size()))
+                    boundary = rendered.text.size();
+            } catch (const RequestError&) {
+                throw;
+            } catch (const std::invalid_argument&) { /* This subset has no independent serialization. */
+            }
         }
         prefix_cache.emplace(count, boundary);
         result.message_boundaries[count] = boundary;
@@ -697,6 +819,16 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     std::vector<std::optional<std::size_t>> message_blocks(messages.size());
     std::vector<std::optional<text::ByteSpan>> content_regions(messages.size());
     std::vector<std::size_t> block_users(layout.messages.size());
+    std::vector<std::optional<text::ByteSpan>> extents(next_tag); // each input's output, from its first byte to its last
+    for (const auto& region : output.regions) {
+        auto& extent = extents.at(region.tag);
+        if (!extent) {
+            extent = text::ByteSpan{region.begin, region.end};
+        } else {
+            extent->begin = std::min(extent->begin, region.begin);
+            extent->end   = std::max(extent->end, region.end);
+        }
+    }
     for (std::size_t i = 0; i < sources.size(); ++i) {
         const auto& origin = sources[i];
         std::optional<text::ByteSpan> extent;
@@ -708,13 +840,12 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
                 extent->end   = std::max(extent->end, bytes.end);
             }
         };
-        for (const auto& region : output.regions) {
-            if (region.tag == origin.tag || region.tag == origin.reasoning_tag ||
-                std::find(origin.part_tags.begin(), origin.part_tags.end(), region.tag) !=
-                    origin.part_tags.end()) {
-                include({region.begin, region.end});
-            }
-        }
+        const auto include_input = [&](std::uint32_t input) { // tag 0: no such input
+            if (extents[input]) include(*extents[input]);
+        };
+        include_input(origin.tag);
+        include_input(origin.reasoning_tag);
+        for (const auto part : origin.part_tags) include_input(part);
         for (const auto index : origin.part_media) {
             if (index) include(layout.media_placeholders[*index].bytes);
         }
@@ -750,9 +881,8 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         result.message_boundaries.back() = *history_end;
     else if (!options.add_generation_prompt && !continuation)
         result.message_boundaries.back() = output.text.size();
-    std::optional<std::size_t> first_tail_assistant;
+    std::optional<std::size_t> first_tail_assistant, query_message;
     if (!continuation && !history_only) {
-        std::optional<std::size_t> query_message;
         for (std::size_t i = messages.size(); i > 0; --i) {
             if (real_user(messages[i - 1])) {
                 query_message = i - 1;
@@ -776,7 +906,14 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
     // templates whose defaults or aliases differ from the typed request hint. This only chooses
     // the checkpoint to retain: subsequent requests still require exact token/state identity.
     bool retain_open_turn = context.value("preserve_thinking", false);
-    if (first_tail_assistant && layout.messages[*first_tail_assistant].closed) {
+    std::optional<bool> known;
+    if (first_tail_assistant && layout.messages[*first_tail_assistant].closed && real_user(messages[*query_message]) &&
+        (generation_begin || !options.add_generation_prompt)) {
+        known = open_turn_retained(context, std::span(messages).subspan(*query_message + 1));
+    }
+    if (known) {
+        retain_open_turn = *known;
+    } else if (first_tail_assistant && layout.messages[*first_tail_assistant].closed) {
         ProbeContext probe(context);
         probe.append({{"role", "user"}, {"content", ""}});
         auto probe_options    = execution;

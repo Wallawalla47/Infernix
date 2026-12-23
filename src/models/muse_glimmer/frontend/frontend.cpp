@@ -6,6 +6,7 @@
 
 #include "models/media_cache.h"
 #include "runtime/prefix_cache/block_hash.h"
+#include "runtime/speculative/ngram_listings.h"
 #include "text/jinja.h"
 #include "text/json_input.h"
 #include "text/tokenizer.h"
@@ -427,6 +428,7 @@ struct Frontend::Impl {
     bool vision;
     std::size_t media_live_bytes;
     bool ngram_archive;
+    bool listings;
     mutable std::once_flag grammar_once;
     mutable std::unique_ptr<text::GrammarCompiler> grammar_compiler;
 
@@ -445,7 +447,7 @@ struct Frontend::Impl {
           prompt_template(source.chat_template, "Muse Glimmer 1.5 chat_template.jinja"),
           max_context(options.max_context), exact_budget(options.exact_budget), grammar_cache_bytes(options.grammar_cache_bytes),
           vision(options.vision), media_live_bytes(options.media_live_bytes),
-          ngram_archive(options.ngram_archive) {
+          ngram_archive(options.ngram_archive), listings(options.listings) {
         if (max_context == 0 || max_context > 1048576 || !tokenizer->has_exact_token_domain(202048)) {
             throw std::invalid_argument("Muse frontend context/token domain differs from the release");
         }
@@ -812,6 +814,13 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     if (!media.empty()) { impl_->expand(*data, media, out.marks, control); }
     impl_->find_shared_ends(*data, doc, markers, out.marks);
     if (impl_->ngram_archive) { data->copy_sources = impl_->copy_sources(data->token_ids); }
+    if (impl_->listings) {
+        checkpoint(control);
+        data->listings = runtime::speculative::tool_listings(
+            input.messages, impl_->max_context, runtime::speculative::ListingText::Raw, [&](std::string_view text, std::size_t most) {
+                return impl_->tokenizer->encode(text, {.parse_added_tokens = false, .max_tokens = most});
+            });
+    }
     data->identify();
     data->stats.seconds = std::chrono::duration<double>(Clock::now() - started).count();
     data->stats.tokenize_seconds = std::chrono::duration<double>(now - prepared).count();

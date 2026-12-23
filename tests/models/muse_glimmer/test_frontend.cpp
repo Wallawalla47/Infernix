@@ -614,6 +614,27 @@ void shared_beginnings(const Path& root) {
     }
 }
 
+// Copy drafting's sources: a numbered tool listing without its numbers, beside an unchanged prompt.
+void listed_files(const Path& root) {
+    const auto with = [&](bool listings) {
+        return muse::Frontend({read(root / "tokenizer.json"), read(root / "tokenizer_config.json"),
+                               read(root / "generation_config.json"), read(root / "chat_template.jinja")},
+                              {.max_context = 4096, .listings = listings});
+    };
+    PromptInput input;
+    input.messages.push_back({.role = ChatRole::User, .parts = {{.text = "1: read\n2: the\n3: file"}}});
+    input.messages.push_back({.role = ChatRole::Assistant, .tool_calls = {{.id = "a", .name = "read", .arguments_json = "{}"}}});
+    input.messages.push_back({.role = ChatRole::Tool,
+                              .parts = {{.text = "   9\tdef f():\n  10\t    x = \"<|eot|>\"\n  11\t    return x\n"}}, .tool_call_id = "a"});
+    const muse::Frontend plain = with(false), listed = with(true);
+    const auto a = plain.prepare(input), b = listed.prepare(input);
+    require(a.data().token_ids == b.data().token_ids && a.data().block_hashes == b.data().block_hashes, "listings changed the prompt");
+    require(a.data().listings.empty() && b.data().listings.size() == 1 &&
+                listed.detokenize(b.data().listings[0]) == "def f():\n    x = \"<|eot|>\"\n    return x\n" &&
+                std::ranges::count(b.data().listings[0], muse::kEos) == 0,
+            "a numbered listing's source");
+}
+
 // Prompts with images and videos: the official template's tokens, each marker's expansion, and the prefix cache's keys.
 void media_prompts(const Path& root, const Json& golden) {
     const auto assets = [&](muse::FrontendOptions options) {
@@ -969,6 +990,7 @@ int main() {
         rejects([&] { (void)f.prepare(visual); }, "a text frontend accepted media");
         rejects([&] { (void)f.render(visual); }, "a text frontend rendered media");
         media_prompts(root, golden);
+        listed_files(root);
 
         const auto raw = golden["raw"]["text"].get<std::string>();
         const auto raw_ids = golden["raw"]["ids"].get<std::vector<TokenId>>();

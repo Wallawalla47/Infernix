@@ -4,17 +4,19 @@
 // row-scaled FP8 head's 1.27 GB, the bytes a decode or verification call streams.
 //
 // The column-invariant route (A16ColumnInvariant) streams the matrix once per call through the sliced-K tiles with
-// eight K-warps at every width, which reduce K in one order whatever the call's width (the MMA's columns are
-// independent), wider calls as 64-column slices. The A16 route (linear_topk's grouped selection on the default
-// route, CausalScoring) takes the same tiles through 16 columns and above that the K = 5120 schedule of the 34816-row
-// gate/up (four K-warps through 32 columns, then the tensor-core GEMM): the eight-K-warp tiles took 1.08, 1.87 and
-// 2.49 ms at 24, 33 and 64 columns against the FP8 head's fused 0.89, 0.90 and 1.13 ms (linear_topk, 2026-11-19).
+// eight K-warps, which reduce K in one order whatever the call's width (the MMA's columns are independent), four rows of
+// tiles a block over one copy of the activations; past 32 columns through the slice ring, whose bits are theirs, 64 columns a
+// slice. The A16 route (linear_topk's grouped selection on the default route, CausalScoring) takes the same tiles through 24
+// columns and above that two K-warps, then the tensor-core GEMM. Cold L2, us at 8, 16, 24, 32, 48 and 64 columns (RTX 5090,
+// 22 December 2026): 406, 429, 550, 620, 923 and 1,004 against 489, 662, 860, 984, 1,198 and 1,271 with one row of tiles and
+// the 32-row GEMM; the invariant route 674 at 32 and 1,005 at 64 against 1,046 and 2,172.
 //
 // AllowA4Residual, from 17 columns: the columns as three 4-bit terms (nvfp4_column_terms.h), 16 bits' precision to about a BF16
 // value's rounding, whose tensor cores keep up with the matrix's bytes at these widths.
 #include "ops/linear/nvfp4/nvfp4_shapes.h"
 #include "ops/linear/nvfp4/nvfp4_launch.cuh"
 #include "ops/linear/nvfp4/nvfp4_instances.cuh"
+#include "ops/linear/nvfp4/nvfp4_a16_slice_ring_mma.cuh"
 #include "ops/linear/common/output.cuh"
 #include "ops/linear/nvfp4/nvfp4_column_terms.cuh"
 
@@ -23,7 +25,6 @@
 namespace infernix::ops::detail {
 namespace {
 using Geometry = Nvfp4Geometry<248320, 5120>;
-constexpr int kSlicedTokens = 64;
 
 template <class Instance>
 void sliced(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
@@ -42,22 +43,24 @@ void mma(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
     });
 }
 
-// Eight K-warps at every width (a column's reduction order); the stage count only pipelines the K slices, two
-// where both fit in shared memory (the 64-token tile's 70 KB stage fits once).
+// Eight K slices at every width, side by side in a tile's warps and in turn in the ring (a column's reduction order).
 void launch_invariant(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
     const int tokens = x.ne[1];
-    if (tokens <= 8) return sliced<Nvfp4SlicedInstance<8, 8, 2>>(x, w, out, stream);
-    if (tokens <= 16) return sliced<Nvfp4SlicedInstance<16, 8, 2>>(x, w, out, stream);
-    if (tokens <= 32) return sliced<Nvfp4SlicedInstance<32, 8, 2>>(x, w, out, stream);
-    sliced<Nvfp4SlicedInstance<kSlicedTokens, 8, 1>>(x, w, out, stream);
+    if (tokens <= 8) return sliced<Nvfp4SlicedRowsInstance<8, 8, 2, 4, 1>>(x, w, out, stream);
+    if (tokens <= 16) return sliced<Nvfp4SlicedRowsInstance<16, 8, 2, 4, 1, 3>>(x, w, out, stream);
+    if (tokens <= 24) return sliced<Nvfp4SlicedRowsInstance<24, 8, 2, 4, 1>>(x, w, out, stream);
+    if (tokens <= 32) return sliced<Nvfp4SlicedRowsInstance<32, 8, 1, 4, 1, 2>>(x, w, out, stream);
+    with_linear_output(out, Geometry::kOutputRows, [&](auto output) {
+        launch_nvfp4_a16_slice_ring_mma<Nvfp4ScheduleInstance<Nvfp4A16SliceRingSchedule<8, 128, 64, 8, 2, 6, 1>, Geometry::kInputRows>>(
+            nvfp4_a16_operands(x, w), output, LinearIdentityEpilogue{}, stream);
+    });
 }
 
 void launch_a16(const Tensor& x, const Weight& w, Tensor& out, cudaStream_t stream) {
     const int tokens = x.ne[1];
-    if (tokens <= 16) return launch_invariant(x, w, out, stream);
-    if (tokens <= 24) return sliced<Nvfp4SlicedInstance<32, 4, 1>>(x, w, out, stream);
-    if (tokens <= 32) return sliced<Nvfp4SlicedInstance<32, 4, 2>>(x, w, out, stream);
-    if (tokens <= 64) return mma<Nvfp4A16MmaSchedule<32, 64, 128, 16, 16, 1, 3>>(x, w, out, stream);
+    if (tokens <= 24) return launch_invariant(x, w, out, stream);
+    if (tokens <= 32) return sliced<Nvfp4SlicedRowsInstance<32, 2, 2, 4, 2, 4>>(x, w, out, stream);
+    if (tokens <= 64) return sliced<Nvfp4SlicedRowsInstance<64, 2, 2, 4, 2>>(x, w, out, stream);
     if (tokens <= 96) return mma<Nvfp4A16MmaSchedule<64, 96, 128, 64, 16, 1, 2>>(x, w, out, stream);
     mma<Nvfp4A16MmaSchedule<64, 128, 64, 64, 16, 2, 2>>(x, w, out, stream);
 }

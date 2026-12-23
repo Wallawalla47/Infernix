@@ -6,6 +6,7 @@
 #include "artifact/views.h"
 #include "core/device.h"
 #include "core/weight_view.h"
+#include "infernix/ops/screened_head.h"
 
 #include <algorithm>
 #include <initializer_list>
@@ -483,6 +484,7 @@ struct LoadPlan::Impl {
     std::uint64_t packed_bytes = 0;
     std::vector<std::int32_t> draft_ids; // --lm-head-draft: the shortlist's tokens, ascending
     std::uint64_t draft_bytes = 0;
+    std::uint64_t screen_bytes = 0; // the target head's 2-bit screen (build_head_screen); 0: none
     std::vector<models::Q8Object> q8_objects; // --q8-weights' and the drafter's: loaded transient, converted at load
     std::uint64_t q8_bytes = 0;
     artifact::MaterializationPlan materialization;
@@ -510,12 +512,12 @@ const LoraBinding* LoadPlan::lora() const { return impl_->lora ? &*impl_->lora :
 const AblateSidecarBinding* LoadPlan::ablate() const { return impl_->ablate ? &*impl_->ablate : nullptr; }
 std::uint64_t LoadPlan::device_bytes() const {
     return impl_->materialization.device_capacity_bytes + impl_->packed_bytes + impl_->q8_bytes + impl_->draft_bytes +
-           (impl_->draft_materialization ? impl_->draft_materialization->device_capacity_bytes : 0);
+           impl_->screen_bytes + (impl_->draft_materialization ? impl_->draft_materialization->device_capacity_bytes : 0);
 }
 std::vector<std::uint64_t> LoadPlan::device_allocations() const {
     std::vector<std::uint64_t> out;
     for (const std::uint64_t bytes :
-         {impl_->materialization.device_capacity_bytes, impl_->packed_bytes, impl_->q8_bytes, impl_->draft_bytes,
+         {impl_->materialization.device_capacity_bytes, impl_->packed_bytes, impl_->q8_bytes, impl_->draft_bytes, impl_->screen_bytes,
           impl_->draft_materialization ? impl_->draft_materialization->device_capacity_bytes : 0}) {
         if (bytes != 0) { out.push_back(bytes); }
     }
@@ -589,6 +591,11 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         out->draft_bytes = draft_head_bytes(
             static_cast<std::int32_t>(out->draft_ids.size()), static_cast<std::int32_t>(out->config.text.hidden_size),
             out->config.dspark ? static_cast<std::int32_t>(out->config.dspark->markov_rank) : 0);
+    }
+    // The target head's screen: for screened-lm-head, and for DFlash2 drafts from the whole vocabulary. None with --no-head-screens.
+    if (options.head_screens && (options.screened_lm_head || (out->config.dflash2 && !options.proposal_enabled() && !options.q8_weights))) {
+        out->screen_bytes = ops::screened_head_screen_bytes(head_screen_rows(static_cast<std::int32_t>(out->config.text.vocab_size)),
+                                                            static_cast<std::int32_t>(out->config.text.hidden_size));
     }
     if (out->config.vision) {
         // --vision-offload on: the tower in pinned host memory, staged through the tower's device slots per encode.
@@ -706,6 +713,9 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
             draft_head = build_draft_head(head, nullptr, nullptr, data->draft_ids, device);
         }
     }
+    // Likewise from the stored BF16 rows.
+    std::optional<HeadScreen> head_screen;
+    if (data->screen_bytes != 0) { head_screen = build_head_screen(native_weight(bound.at(data->weights.output_head.index).view), device); }
     if (!data->packed_objects.empty() || !data->q8_objects.empty()) {
         for (auto& weight : bound) {
             models::repoint(weight.view, packed);
@@ -725,8 +735,9 @@ std::unique_ptr<Model> materialize_model(LoadPlan&& plan, DeviceContext& device,
                                                   std::move(bound), std::move(data->resources), std::move(data->info),
                                                   std::move(backing), std::move(draft_backing), std::move(packed),
                                                   std::move(q8), std::move(draft_head), std::move(data->vision_host)));
-    model->lora_   = std::move(data->lora);
-    model->ablate_ = std::move(data->ablate);
+    model->lora_        = std::move(data->lora);
+    model->ablate_      = std::move(data->ablate);
+    model->head_screen_ = std::move(head_screen);
     return model;
 }
 

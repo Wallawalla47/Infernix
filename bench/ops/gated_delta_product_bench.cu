@@ -26,7 +26,7 @@ constexpr int kValue = ops::kGdpValueDim;
 constexpr int kSteps = ops::kGdpSteps;
 constexpr int kGatingRows = kHeads + kSteps * kHeads;
 
-enum class Form { BatchUpdate, Direct, Gating };
+enum class Form { BatchUpdate, Direct, Chunked, Gating };
 
 struct Options {
     int warmup = 20, repeat = 100;
@@ -69,7 +69,7 @@ struct Fixture {
         return std::size_t{kKey} * kValue * kHeads * sequences;
     }
 
-    void direct(cudaStream_t stream) {
+    void direct(cudaStream_t stream, ops::GdpArithmetic arithmetic) {
         Tensor qt(q.p, DType::BF16, {kKey, kHeads, columns});
         Tensor kt(k.p, DType::BF16, {kSteps * kKey, kHeads, columns});
         Tensor vt(v.p, DType::BF16, {kSteps * kValue, kHeads, columns});
@@ -77,7 +77,7 @@ struct Fixture {
         Tensor bt(beta.p, DType::FP32, {kSteps, kHeads, columns});
         Tensor ot(out.p, DType::BF16, {kValue, kHeads, columns});
         Tensor st(state.p, DType::FP32, {kKey, kValue, kHeads});
-        ops::gated_delta_product(qt, kt, vt, gt, bt, 1.0F / std::sqrt(128.0F), st, st, ot, stream);
+        ops::gated_delta_product(qt, kt, vt, gt, bt, 1.0F / std::sqrt(128.0F), st, st, ot, stream, arithmetic);
     }
 
     void batch_update(cudaStream_t stream) {
@@ -105,7 +105,9 @@ struct Fixture {
     double input_bytes(Form form) const {
         switch (form) {
         case Form::BatchUpdate: return static_cast<double>(q.bytes + k.bytes + v.bytes + gating.bytes + out.bytes);
-        case Form::Direct: return static_cast<double>(q.bytes + k.bytes + v.bytes + g.bytes + beta.bytes + out.bytes);
+        case Form::Direct:
+        case Form::Chunked:
+            return static_cast<double>(q.bytes + k.bytes + v.bytes + g.bytes + beta.bytes + out.bytes);
         case Form::Gating: return static_cast<double>(gating.bytes + g.bytes + beta.bytes);
         }
         return 0.0;
@@ -120,7 +122,8 @@ void run(Form form, int columns, int sequences, const Options& o, DeviceContext&
     const auto body = [&](cudaStream_t s) {
         switch (form) {
         case Form::BatchUpdate: f.batch_update(s); break;
-        case Form::Direct: f.direct(s); break;
+        case Form::Direct: f.direct(s, ops::GdpArithmetic::Direct); break;
+        case Form::Chunked: f.direct(s, ops::GdpArithmetic::Chunked); break;
         case Form::Gating: f.prepare_gates(s); break;
         }
     };
@@ -140,10 +143,14 @@ void run(Form form, int columns, int sequences, const Options& o, DeviceContext&
     graph.capture(ctx.stream, body);
     const ColdTiming t = measure_cold_graph_prepared(reset, graph, flush, ctx.stream, o.warmup, o.repeat);
     const double bytes = f.state_bytes(form) + f.input_bytes(form);
-    const char* label  = form == Form::BatchUpdate ? "batch-update" : form == Form::Direct ? "direct" : "gdp-gating";
+    const bool sequence = form == Form::Direct || form == Form::Chunked;
+    const char* label   = form == Form::BatchUpdate ? "batch-update"
+                          : form == Form::Direct    ? "direct"
+                          : form == Form::Chunked   ? "chunked"
+                                                    : "gdp-gating";
     std::printf("%-12s %5s=%-5d median %8.2f us  min %8.2f  p95 %8.2f  state %6.2f MiB + inputs %6.2f MiB  "
                 "%7.1f GB/s  fnv %016llx\n",
-                label, form == Form::BatchUpdate ? "B" : form == Form::Direct ? "T" : "C", columns, t.median_us,
+                label, form == Form::BatchUpdate ? "B" : sequence ? "T" : "C", columns, t.median_us,
                 t.min_us, t.p95_us, f.state_bytes(form) / (1 << 20), f.input_bytes(form) / (1 << 20),
                 bytes / (t.median_us * 1.0e3), static_cast<unsigned long long>(fnv));
 }
@@ -156,8 +163,8 @@ int main(int argc, char** argv) {
         for (int i = 1; i < argc; ++i) {
             const std::string_view a(argv[i]);
             if (a == "--help") {
-                std::puts("GDP recurrence bench: batch updates B = 1, 2, 4, 8, the direct form T = 1 .. 16384 and\n"
-                          "gdp_gating C = 1, 8, 128, 1024\n"
+                std::puts("GDP recurrence bench: batch updates B = 1, 2, 4, 8, the direct form T = 1 .. 16384, the\n"
+                          "chunked form T = 32 .. 16384 and gdp_gating C = 1, 8, 128, 1024\n"
                           "  --warmup N --repeat N   defaults 20, 100");
                 return 0;
             }
@@ -177,6 +184,7 @@ int main(int argc, char** argv) {
         for (const int b : {1, 2, 4, 8}) { run(Form::BatchUpdate, b, b, o, ctx, flush); }
         for (const int t : {1, 2, 4, 7, 8, 9, 15, 16, 17, 32, 64, 256, 1024, 4096, 16384}) {
             run(Form::Direct, t, 1, o, ctx, flush);
+            if (t >= ops::kGdpChunkedMinTokens) { run(Form::Chunked, t, 1, o, ctx, flush); }
         }
         for (const int c : {1, 8, 128, 1024}) { run(Form::Gating, c, 1, o, ctx, flush); }
         return 0;

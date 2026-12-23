@@ -4,6 +4,7 @@
 
 #include "core/device.h"
 #include "core/host_kv_arena.h"
+#include "core/range_batch.h"
 
 #include <algorithm>
 #include <limits>
@@ -693,22 +694,8 @@ TransferWork DeviceKVPagePool::copy_page(DeviceKVPageHandle source, DeviceKVPage
     const std::int32_t source_index      = physical_index(source);
     const std::int32_t destination_index = physical_index(destination);
     if (source_index == destination_index) { return {}; }
-    for (const Tensor& plane : planes_) {
-        auto* base = static_cast<unsigned char*>(plane.data);
-        if (spec_.geometry.device_plane_order == PagedKVPlaneOrder::PageMajor) {
-            CUDA_CHECK(
-                cudaMemcpyAsync(base + static_cast<std::int64_t>(destination_index) * plane.nb[3],
-                                base + static_cast<std::int64_t>(source_index) * plane.nb[3],
-                                plane.nb[3], cudaMemcpyDeviceToDevice, stream));
-        } else {
-            CUDA_CHECK(cudaMemcpy2DAsync(
-                base + static_cast<std::int64_t>(destination_index) * plane.nb[2], plane.nb[3],
-                base + static_cast<std::int64_t>(source_index) * plane.nb[2], plane.nb[3],
-                plane.nb[2], static_cast<std::size_t>(plane.ne[3]), cudaMemcpyDeviceToDevice,
-                stream));
-        }
-    }
-    return device_copy_work(1);
+    const std::pair pair{source, destination};
+    return copy_pages({&pair, 1}, stream);
 }
 
 void DeviceKVPagePool::read_page(DeviceKVPageHandle page, std::vector<std::byte>& into, cudaStream_t stream) const {
@@ -742,26 +729,22 @@ void DeviceKVPagePool::read_page(DeviceKVPageHandle page, std::vector<std::byte>
 TransferWork DeviceKVPagePool::copy_pages(std::span<const std::pair<DeviceKVPageHandle, DeviceKVPageHandle>> pairs,
                                           cudaStream_t stream) const {
     if (pairs.empty()) { return {}; }
-    if (spec_.geometry.device_plane_order != PagedKVPlaneOrder::PageMajor) {
-        for (const auto& [source, destination] : pairs) { (void)copy_page(source, destination, stream); }
-        return device_copy_work(static_cast<std::uint32_t>(pairs.size()));
-    }
-    std::vector<std::pair<std::int32_t, std::int32_t>> indices;
-    indices.reserve(pairs.size());
+    const bool page_major = spec_.geometry.device_plane_order == PagedKVPlaneOrder::PageMajor;
+    std::vector<DeviceRangeCopy> copies;
     for (const auto& [source, destination] : pairs) {
-        indices.emplace_back(physical_index(source), physical_index(destination));
-    }
-    CopyBatch batch(stream);
-    for (const Tensor& plane : planes_) {
-        auto* base       = static_cast<unsigned char*>(plane.data);
-        const auto bytes = static_cast<std::size_t>(plane.nb[3]);
-        for (const auto& [source, destination] : indices) {
-            if (source == destination) { continue; }
-            batch.add(base + static_cast<std::int64_t>(destination) * plane.nb[3],
-                      base + static_cast<std::int64_t>(source) * plane.nb[3], bytes);
+        const std::int64_t from = physical_index(source), to = physical_index(destination);
+        if (from == to) { continue; }
+        for (const Tensor& plane : planes_) {
+            // A page-major plane holds the page in nb[3] bytes, a head-major one in ne[3] rows of nb[2], nb[3] apart.
+            auto* base             = static_cast<unsigned char*>(plane.data);
+            const std::int64_t row = page_major ? plane.nb[3] : plane.nb[2];
+            for (std::int64_t head = 0; head < (page_major ? 1 : plane.ne[3]); ++head) {
+                auto* rows = base + (page_major ? 0 : head * plane.nb[3]);
+                copies.push_back({rows + to * row, rows + from * row, static_cast<std::size_t>(row)});
+            }
         }
     }
-    batch.flush();
+    copy_device_ranges(copies, stream);
     return device_copy_work(static_cast<std::uint32_t>(pairs.size()));
 }
 

@@ -238,6 +238,18 @@ void count_ngram_round(SpeculativeStats& stats, const runtime::speculative::Ngra
     }
 }
 
+// What a row's round tells of the request's copies (RequestControl::copy_cooldown).
+void judge_round(RequestControl& request, const runtime::speculative::NgramProposer::Match& match, std::uint32_t drafted,
+                 std::int32_t accepted) {
+    if (drafted == 0) { return; }
+    if (match.tokens.empty()) {
+        request.drafter_rounds = std::min(request.drafter_rounds + 1U, 8U);
+        request.drafter_kept += (static_cast<float>(accepted) - request.drafter_kept) / static_cast<float>(request.drafter_rounds);
+        return;
+    }
+    request.copy_cooldown.observe(drafted, static_cast<std::uint32_t>(accepted), static_cast<std::uint32_t>(request.drafter_kept));
+}
+
 // A row that verified its round's draft tree: the width controller learns its accepted path (the `accepted` + 1 of
 // the round's `width` columns from `path`), and a path that left the main chain at column `branch` (> 0) counts its
 // side tokens. A branch past the accepted path is invalid metadata (`invalid`, the backend's message).
@@ -697,6 +709,7 @@ runtime::speculative::NgramProposer::Match ProgramImpl::propose_ngram_one(std::u
     // alone, and the round verifies only the drafts the budget admits. A budget-limited final
     // round therefore has the arithmetic of an unlimited one.
     const auto maximum = std::min(window, room);
+    const bool rested = request.copy_cooldown.begin_round();
     // The neural path still validates decode readiness. No draft fits an anchor-only tail.
     if (maximum == 0 || budget.generated_tokens_remaining <= 1) { return {}; }
     if (!request.ngram || request.ngram_indexed > ledger.size()) {
@@ -730,6 +743,7 @@ runtime::speculative::NgramProposer::Match ProgramImpl::propose_ngram_one(std::u
             }
         }
     }
+    if (!execution_schedule.fixed_speculation && !request.copy_cooldown.admits(rested, match.matched, request.drafter_kept)) { match = {}; }
     match = runtime::speculative::NgramProposer::finish_round(std::move(match), maximum, neural_drafts);
     // A cursor is only a candidate. Next round rechecks it against committed ledger
     // tokens, including correction/bonus/control tokens, before skipping lookup.
@@ -1160,6 +1174,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
                                       static_cast<std::uint32_t>(matches[row].tokens.size()));
             }
             count_ngram_round(request.speculative_stats, matches[row], pcur, accepted_i);
+            judge_round(request, matches[row], pcur, accepted_i);
             pend_speculative_round(request, base_E, base_S, count_i, verify_drafts, tree_round || ngram_tree_round,
                                    seconds, share);
         }
@@ -1263,6 +1278,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
     } else if (!any_ngram && !constrained && tree_controller) {
         const std::uint32_t columns = tree_controller->choose(batch_rows, maximum_frontier);
         tree_nodes                  = columns == neural_draft_window + 1U ? 0U : columns;
+    } else if (!any_ngram && !constrained && tree_widths.free_chain) {
+        tree_nodes = tree_widths.free_columns(batch_rows, maximum_frontier);
     } else if (!any_ngram && !constrained) {
         tree_nodes = tree_widths.fixed[batch_rows - 1U];
     }
@@ -1275,7 +1292,8 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
     const bool block_round =
         dflash_width_policy.has_value() && !fixed_width && !any_ngram && !tree_round && !plain_batch;
     // The drafts the drafter proposes for a row that runs it this round.
-    const std::uint32_t proposal_drafts = plain_batch ? dflash_batch_drafts : neural_draft_window;
+    const bool batch_tree               = tree_round && tree_widths.free_chain && batch_rows > tree_widths.automatic_max_batch;
+    const std::uint32_t proposal_drafts = plain_batch || batch_tree ? dflash_batch_drafts : neural_draft_window;
     SpeculativeRoundFamily* family = nullptr;
     if (fixed_width) {
         family = &(ngram_draft_window != 0
@@ -1352,9 +1370,11 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
             std::min({row_copy ? static_cast<std::uint32_t>(matches[row].tokens.size())
                                : (drafter_runs ? proposal_drafts : 0U),
                       max_by_budget, capacity - frontier - 1U, verify_drafts});
-        // A constrained row verifies its chain: the constraint names one step per chain column.
-        if (tree_round && extent == neural_draft_window &&
-            capacity - frontier - 1U >= verify_drafts && constraint_plan(lanes[row]) == nullptr) {
+        // A constrained row verifies its chain: the constraint names one step per chain column. An extent of verify_drafts names a tree
+        // (here and on the device), and a free tree is no longer than the block, so such a row leaves its last draft out.
+        if (tree_round && constraint_plan(lanes[row]) != nullptr) { return std::min(extent, verify_drafts - 1U); }
+        // (A tree narrower than the block, a free one, is at most verify_drafts deep.)
+        if (tree_round && extent == std::min(neural_draft_window, verify_drafts) && capacity - frontier - 1U >= verify_drafts) {
             return verify_drafts;
         }
         return extent;
@@ -1374,7 +1394,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
         DecodeGraphExecutable* forward       = nullptr;
         DecodeGraphExecutable* finish        = nullptr;
         DecodeGraphExecutable* propose       = nullptr;
-        const bool invariant_drafts          = execution_schedule.column_invariant_decode;
+        const bool invariant_drafts          = execution_schedule.rows_draft_alone();
         execution::DFlashEnvelopes envelopes =
             dflash_envelopes(0, maximum_frontier, invariant_drafts, capacity);
         auto target_envelope                 = target_envelope_for(maximum_frontier);
@@ -1474,6 +1494,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
             state.neural_proposal_drafts = proposal_drafts;
             state.tree                   = tree_round;
             state.tree_paths             = draft_tree_paths;
+            state.tree_free              = tree_widths.free_chain;
             state.ngram_tree             = ngram_tree_round;
             return state;
         };
@@ -1611,6 +1632,7 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_dflash_batch(
                     static_cast<std::uint32_t>(accepted_i));
             }
             count_ngram_round(request.speculative_stats, matches[row], extent, accepted_i);
+            judge_round(request, matches[row], extent, accepted_i);
             if (ngram_trees[row].tree()) {
                 record_ngram_tree_row(request, dflash_host_egress->accepted_branch[row], accepted_i,
                                       static_cast<std::uint32_t>(ngram_trees[row].row.main_depth),

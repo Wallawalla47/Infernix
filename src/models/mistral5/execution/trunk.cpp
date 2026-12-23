@@ -3,13 +3,16 @@
 #include "core/layout.h"
 #include "infernix/ops/cast.h"
 #include "infernix/ops/embedding.h"
+#include "infernix/ops/l2_prefetch.h"
 #include "infernix/ops/projection_fp32.h"
 #include "models/mistral5/execution/block.h"
 #include "models/mistral5/execution/projection.h"
 
 #include <algorithm>
+#include <functional>
 #include <stdexcept>
 #include <type_traits>
+#include <vector>
 
 namespace infernix::models::mistral5 {
 namespace {
@@ -18,12 +21,16 @@ namespace moe = ops::offloaded_moe;
 constexpr int kExperts = 512, kTop = 10, kLatent = 768;
 constexpr auto kPolicy = ops::LinearPolicy::A16ColumnInvariant;
 
+// A prompt call's recurrence in chunks of 16 delta steps, beside a fast prompt route alone: a token's bits then depend on where its
+// call starts, modulo 16 tokens, which the reproducible route does not allow.
+bool chunked_recurrence(const TrunkCall& call) { return call.prompt && (call.bf16_prompt_mma || call.q8_dual_int8); }
+
 template <class Arena>
 void routed_branch(const LayerParameters& layer, const std::uint16_t* table, const ops::MoeExpertSource* residency,
                    int n, const Tensor& shortcut, Tensor& routed, Arena& work, cudaStream_t stream,
                    PromptExperts prompt, bool prompt_mma, std::int32_t* route_log = nullptr,
                    runtime::expert_offload::ExpertStream* ahead = nullptr, std::uint32_t index = 0,
-                   const LoraLayer* adapter = nullptr) {
+                   const LoraLayer* adapter = nullptr, void* exchange = nullptr) {
     constexpr bool run = std::is_same_v<Arena, WorkspaceArena>;
     auto p = *layer.latent;
     if constexpr (run) { p.lora = adapter; }
@@ -40,8 +47,21 @@ void routed_branch(const LayerParameters& layer, const std::uint16_t* table, con
     {
         auto experts = work.scope();
         auto input = work.alloc(DType::BF16, {kLatent, n});
+        [[maybe_unused]] ops::MoeExpertSource source;
+        [[maybe_unused]] bool front = false; // one kernel takes the call to its experts
         if constexpr (run) {
-            latent_route(p, shortcut, routing, input, work, stream);
+            const auto& bank = *layer.bank;
+            source = *residency;
+            source.host_records = reinterpret_cast<const std::uint8_t*>(bank.device_records);
+            source.record_stride = bank.record_stride;
+            source.activation = activation;
+            source.shape = moe::kMistral5Shape;
+            source.wide_a16 = arithmetic;
+            if (p.lossless && layer.mxfp8_experts) { source.lossless_design = moe::LosslessExpertDesign::kMxfp8; }
+            source.ggml = {.gate_up_format = bank.gate_up_format, .down_format = bank.down_format,
+                           .record_bytes = bank.record_bytes, .relu2 = table, .tall_down = bank.tall_refs != nullptr};
+            front = exchange && !p.lora && !p.lossless && !ahead && ops::latent_front_admits(p.router, p.down, source, n);
+            if (!front) { latent_route(p, shortcut, routing, input, work, stream); }
         } else {
             auto route = work.scope();
             (void)work.alloc_bytes(latent_workspace_bytes(p, n));
@@ -51,17 +71,12 @@ void routed_branch(const LayerParameters& layer, const std::uint16_t* table, con
             moe::kMistral5Shape, jobs, entries, n, activation, arithmetic));
         if constexpr (run) {
             auto batch = ops::carve_moe_dispatch(dispatch.data, kExperts, entries);
-            ops::moe_dispatch(routing, kExperts, batch, route_log, stream);
-            const auto& bank = *layer.bank;
-            auto source = *residency;
-            source.host_records = reinterpret_cast<const std::uint8_t*>(bank.device_records);
-            source.record_stride = bank.record_stride;
-            source.activation = activation;
-            source.shape = moe::kMistral5Shape;
-            source.wide_a16 = arithmetic;
-            if (p.lossless && layer.mxfp8_experts) { source.lossless_design = moe::LosslessExpertDesign::kMxfp8; }
-            source.ggml = {.gate_up_format = bank.gate_up_format, .down_format = bank.down_format,
-                           .record_bytes = bank.record_bytes, .relu2 = table};
+            if (front) {
+                ops::latent_front(shortcut, p.router, p.down, p.bias, p.scale, exchange, routing, batch, route_log, input, source, jobs,
+                                  scratch.data, results, stream);
+            } else {
+                ops::moe_dispatch(routing, kExperts, batch, route_log, stream);
+            }
             const bool copied = ahead && ahead->active();
             if (copied) {
                 source.prefetched = ahead->slots(index);
@@ -69,7 +84,7 @@ void routed_branch(const LayerParameters& layer, const std::uint16_t* table, con
                 source.prefetch_stride = ahead->pitch();
                 ahead->before_experts(index, stream);
             }
-            ops::moe_experts(input, batch, source, kTop, jobs, scratch.data, results, stream);
+            ops::moe_experts(input, batch, source, kTop, jobs, scratch.data, results, stream, true, front, front);
             if (copied) { ahead->after_experts(index, stream); }
         }
     }
@@ -108,6 +123,7 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
     // width share one reduction order. Decode and verification have
     // their own.
     const bool prompt_mma = call.bf16_prompt_mma;
+    [[maybe_unused]] const int mixed = call.widest_segment ? std::min(n, call.widest_segment) : n;
     const auto q8_routes = call.prompt && call.q8_dual_int8 ? ops::LinearRoutes::Q8DualInt8 : ops::LinearRoutes::Exact;
     for (std::size_t i = 0; i < trunk.layers.size(); ++i) {
         const auto& layer = trunk.layers[i];
@@ -134,7 +150,7 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
                 auto* log = call.route_log ? call.route_log + bank * call.route_stride : nullptr;
                 routed_branch(layer, trunk.expert_activation, &call.residency[bank], n, shortcut, routed,
                               expert_work, experts->stream, call.prompt_experts, prompt_mma, log, call.ahead,
-                              static_cast<std::uint32_t>(bank), adapter);
+                              static_cast<std::uint32_t>(bank), adapter, call.exchange);
                 ++bank;
                 experts->done.record(experts->stream);
             } else {
@@ -147,6 +163,8 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
             if (trunk.dynamic_lora) { p.lora = adapter; }
             p.policy = prompt_mma ? ops::LinearPolicy::A16Only : kPolicy;
             p.routes = q8_routes;
+            p.arithmetic = chunked_recurrence(call) ? ops::GdpArithmetic::Chunked : ops::GdpArithmetic::Direct;
+            p.beside = call.gates;
             if constexpr (run) {
                 auto& state = call.recurrent[recurrent++];
                 if (!call.segments.empty()) {
@@ -165,7 +183,7 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
                 }
             } else {
                 auto scope = work.scope();
-                (void)work.alloc_bytes(gdp_workspace_bytes(p, n));
+                (void)work.alloc_bytes(gdp_workspace_bytes(p, mixed));
             }
         } else {
             auto p = std::get<SparseMqaOperands>(layer.mixer);
@@ -185,7 +203,7 @@ void forward(const TextTrunk& trunk, int n, int context, KvCacheStorage storage,
                 if (call.segments.empty()) { sparse_mqa(p, x, cache, call.sparse, update, work, stream); }
             } else {
                 auto scope = work.scope();
-                (void)work.alloc_bytes(sparse_mqa_workspace_bytes(p, n, context, storage));
+                (void)work.alloc_bytes(sparse_mqa_workspace_bytes(p, mixed, context, storage));
             }
         }
         auto branch = layer.ffn;
@@ -268,13 +286,14 @@ void vocabulary_logits(const TextTrunk& trunk, const Tensor& hidden, Tensor& log
 
 TrunkWorkspace trunk_workspace_bytes(const TextTrunk& trunk, int max_columns, int max_context, KvCacheStorage storage,
                                      PromptExperts prompt_experts,
-                                     bool bf16_prompt_mma, bool q8_dual_int8) {
+                                     bool bf16_prompt_mma, bool q8_dual_int8, int widest_segment) {
     WorkspaceLayoutBuilder plan, experts;
     Tensor hidden;
     TrunkCall call;
     call.bf16_prompt_mma = bf16_prompt_mma;
     call.prompt = call.q8_dual_int8 = q8_dual_int8;
     call.prompt_experts = prompt_experts;
+    call.widest_segment = widest_segment;
     forward(trunk, max_columns, max_context, storage, {}, call, hidden, plan, experts, {}, nullptr);
     if (trunk.lossless) {
         const int n = std::min(16, max_columns);
@@ -324,7 +343,7 @@ void trunk_forward(const TextTrunk& trunk, const Tensor& ids, TrunkCall& call, T
             next += part.columns;
         }
         if (next != n || batch.batch != 1 || !call.prompt || call.records || call.source_slots.data ||
-            call.embedded.data || call.readout.data || call.cut_switch) {
+            call.readout.data || call.cut_switch) {
             throw std::invalid_argument("Mistral 5 prompt group mismatch");
         }
     }

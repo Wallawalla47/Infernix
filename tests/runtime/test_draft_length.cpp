@@ -33,7 +33,7 @@ int brute_force(const DraftCalibration& c, const std::vector<float>& p, int most
         double tokens = 1.0;
         for (int j = 1; j <= k; ++j) {
             double reach = 1.0;
-            for (int i = 0; i < j; ++i) { reach *= c.accept[DraftCalibration::bin(p[static_cast<std::size_t>(i)])]; }
+            for (int i = 0; i < j; ++i) { reach *= c.rate(p[static_cast<std::size_t>(i)], static_cast<std::size_t>(i)); }
             tokens += reach;
         }
         const double score = tokens / (1.0 + f + v + w * k);
@@ -254,7 +254,7 @@ int main() {
                 double direct = 1.0;
                 for (int j = 1; j <= std::min(k, 7); ++j) {
                     double reach = 1.0;
-                    for (int i = 0; i < j; ++i) { reach *= c.accept[DraftCalibration::bin(p[static_cast<std::size_t>(i)])]; }
+                    for (int i = 0; i < j; ++i) { reach *= c.rate(p[static_cast<std::size_t>(i)], static_cast<std::size_t>(i)); }
                     direct += reach;
                 }
                 require(std::abs(expected_draft_tokens(c, p, k) - direct) < 1e-12,
@@ -274,6 +274,46 @@ int main() {
         u.observe(probabilities, 2, 2, 0.5);
         require(u.accept[9] > 0.95 && u.accept[7] > 0.75 && u.accept[5] == 0.55,
                 "an all-accepted round raises every verified draft's decile and nothing past it");
+
+        // Position groups: drafts of one probability whose early ones are kept more often than their later ones, learned
+        // only through each round's first rejection. The pooled rate misses both; the groups' rates find them, and the
+        // expected tokens of a whole block follow the realized ones.
+        {
+            constexpr double kEarly = 0.95, kLate = 0.45;
+            const std::vector<float> same(7, 0.85F);
+            DraftCalibration pooled, split;
+            pooled.reset();
+            split.reset();
+            split.by_position = true;
+            const auto draw = [&state] {
+                state = state * 1664525U + 1013904223U;
+                return static_cast<double>(state >> 8) / static_cast<double>(1U << 24);
+            };
+            for (int round = 0; round < 6000; ++round) {
+                std::uint32_t kept = 0;
+                while (kept < 7 && draw() < (kept < DraftCalibration::kEarlyDrafts ? kEarly : kLate)) { ++kept; }
+                pooled.observe(same, 7, kept, 0.05);
+                split.observe(same, 7, kept, 0.05);
+            }
+            double realized = 1.0, reach = 1.0;
+            for (std::size_t j = 0; j < 7; ++j) { realized += reach *= j < DraftCalibration::kEarlyDrafts ? kEarly : kLate; }
+            const double by_pool = expected_draft_tokens(pooled, same, 7), by_group = expected_draft_tokens(split, same, 7);
+            require(std::abs(split.rate(0.85F, 0) - kEarly) < 0.05 && std::abs(split.rate(0.85F, 5) - kLate) < 0.12,
+                    "a group's rate follows its own drafts (" + std::to_string(split.rate(0.85F, 0)) + ", " +
+                        std::to_string(split.rate(0.85F, 5)) + ")");
+            require(std::abs(by_group - realized) < 0.5 * std::abs(by_pool - realized),
+                    "the groups predict a block's tokens better than the pool (" + std::to_string(realized) + ": " +
+                        std::to_string(by_group) + " against " + std::to_string(by_pool) + ")");
+            require(pooled.accept == split.accept, "the pooled rates do not depend on the switch");
+            require(split.rate(0.15F, 0) == split.accept[1], "a bin without samples of its own keeps the pooled rate");
+            // One sample of its own moves a bin by a thirty-third of the way, not to its value.
+            DraftCalibration few;
+            few.reset();
+            few.by_position = true;
+            few.observe(std::array<float, 1>{0.55F}, 1, 0, 0.05);
+            require(few.rate(0.55F, 0) > 0.95 * few.accept[5] && few.rate(0.55F, 0) < few.accept[5],
+                    "a single rejection barely moves a group");
+        }
 
         // Two-row rounds (dflash2-pairs): two confident rows verify both drafts, two doubtful rows none,
         // and a copy row's whole proposal bounds the width from below.

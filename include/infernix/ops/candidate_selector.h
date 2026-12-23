@@ -40,7 +40,12 @@ namespace infernix::ops {
  *
  * A row with configs[b].temperature<=0 selects the lowest candidate rank attaining max(edge) and
  * writes its exact one-hot distribution. A positive-temperature row writes the FP32 softmax of
- * edge/temperature, then draws a candidate with counter key
+ * edge/temperature over the candidates its request leaves, 0 at the others: in descending order of
+ * the edges (equal ones by rank) the first top_k (top_k >= 1), and of these the ones before which
+ * those ahead hold less than top_p of the first top_k's mass (top_p < 1) and whose weight is at least
+ * min_p times the largest's (min_p > 0); the first always. These are sample()'s cuts on its
+ * own law, so a draft is not spent on a token the target's draw would leave out. It then draws a
+ * candidate with counter key
  * (configs[b].seed,base_positions[b]+i,kSamplePurposeDFlash2Proposal,i): the step i keeps a later
  * round's draft at the same position (a smaller step) off this uniform, which block verification's
  * outcome depends on. A positive-temperature row with configs[b].gumbel_max (verified by equality with
@@ -54,9 +59,9 @@ namespace infernix::ops {
  * configs[b].full_vocabulary (whatever gumbel_max says, as in sample()) takes the candidate maximizing
  * edge/temperature + g, g that draw's noise at (seed, base_positions[b]+i+1, candidate id) (sampling.h):
  * the draft is the target's draw whenever that token is a candidate and the edges order it as the logits
- * do. It is an exact draw from q (Gumbel-max), so proposal_q is unchanged; other rows draw as above. The
- * selected global id is written to drafts[i,b] and becomes the next predecessor. The Op ignores all other
- * SamplingConfig fields and never updates token_counts.
+ * do. It is an exact draw from q (Gumbel-max), so proposal_q is unchanged; other rows draw as above. The cuts
+ * do not apply to it. The selected global id is written to drafts[i,b] and becomes the next predecessor. The Op
+ * ignores all other SamplingConfig fields (the penalties and the mask) and never updates token_counts.
  *
  * drafts is contiguous I32 [K,B] and proposal_q is contiguous FP32 [16,K,B]. Both outputs are
  * completely overwritten. When `confidence` is non-null (contiguous FP32 [K,B]), it receives a
@@ -64,7 +69,7 @@ namespace infernix::ops {
  * row, the FP32 temperature-1 softmax over that position's 16 edges at the selected rank (the
  * drafter's own probability of draft i given the path before it); for a sampled uncoupled row, the
  * pilot's: at the row reached by taking the best edge at every step from the anchor, sum_r q_T(r)
- * q_1(r) over its 16 edges (q_T the row's temperature-T softmax, q_1 the temperature-1 one: the
+ * q_1(r) over its 16 edges (q_T the row's law of proposal_q, q_1 the temperature-1 softmax: the
  * drawn rank's q_1 in expectation over the draw), a function of the context alone, so a width
  * chosen from it never depends on the draws it verifies (RX-01). Inputs, outputs, codebooks, and
  * the config array must be pairwise non-overlapping. The Op has no persistent state or internal
@@ -117,7 +122,9 @@ void candidate_selector_lattice(const Tensor& candidate_ids, const Tensor& unary
  * counter key (seed, base+i-1, kSamplePurposeDFlash2Proposal, ((v+1) << 5) | j) for sibling j;
  * greedy rows take the best untaken rank. A child never exceeds depth K and a row never exceeds
  * shape.paths leaves. Since a child's priority is fixed before it is drawn, the tree's shape never
- * depends on a column's own token, which keeps recursive rejection sampling exact. A
+ * depends on a column's own token, which keeps recursive rejection sampling exact. With shape.free_chain a tree
+ * row starts from the anchor alone and every column 1..W-1 is chosen so, a node's first child too (sibling 0 of the
+ * counter key above), and a row below the tree's extent draws its main chain to that extent's column at most. A
  * positive-temperature row with configs[b].gumbel_max draws its main chain as candidate_selector_path's
  * gumbel_max rows do, and node v's next child is its law's untaken rank of the highest Gumbel score at the
  * child's verification key (seed, base+i, kSamplePurposeGumbel, candidate id) for a child at depth i: the
@@ -129,7 +136,9 @@ void candidate_selector_lattice(const Tensor& candidate_ids, const Tensor& unary
  * highest edge/temperature + g, g that draw's noise at (seed, base+i, candidate id) for a child at depth i
  * (sampling.h, candidate_selector_path's coupled key): the targets' likeliest draws in order, a draw
  * without replacement from q_v; such a row builds no transport shape. Without couple_draws a row without
- * gumbel_max draws with the proposal's counter keys whatever its full_vocabulary says.
+ * gumbel_max draws with the proposal's counter keys whatever its full_vocabulary says. q_v has
+ * candidate_selector_path's cuts, but for a transport row, whose children may have to pass them.
+ * Where they leave no node a second child, the row is its main chain: one path, tree still 1.
  *
  * Outputs: drafts I32 [W-1,B]; column_candidates I32 [16,W-1,B] (the lattice candidates of the
  * column's position); proposal_q FP32 [16,W-1,B] holding the full q of the column's parent (a

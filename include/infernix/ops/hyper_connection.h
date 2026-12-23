@@ -38,15 +38,15 @@ namespace infernix::ops {
 /// is formed in FP32 either way), W_down [rank (+ S), S*H] and W_up [S*H, rank]; when inject is not null,
 /// down carries the S injection rows and inject receives FP32 [S, T]. eps > 0.
 ///
-/// Routes (private, chosen from the weights and T only): Q8_G32_FP16 RowSplit weights of the
-/// registered geometry (S = 4, H = 2560, rank a multiple of 8 up to 512) at T <= 16 run two fused
-/// kernels with every intermediate (Rn, z, m, u) in FP32, so a column's result does not depend on
-/// T within 1..16. Other weights and wider calls run the norm, linear (with `policy`), gates,
-/// linear and collapse steps with BF16 intermediates; with a Q8_G32_FP16 RowSplit W_up and 4 streams,
-/// calls of more than 96 columns
-/// compute the up linear and the collapse in one kernel that keeps u on chip, with the same bits as the
-/// separate steps. `workspace` is caller-owned transient
-/// storage of hyper_connection_mix_workspace_capacity_bytes; it must not overlap any operand.
+/// Routes (private, chosen from the weights and T only): at T <= 16 and a registered geometry (S = 4, H = 2560 or
+/// 2048, rank a multiple of 8 up to 512), Q8_G32_FP16 RowSplit, BF16 and bf16_p12 weights run two kernels that round
+/// only x, so a column's result does not depend on T within 1..16. They hold every intermediate (Rn, z, m, u) in FP32;
+/// with Q8_G32_FP16 RowSplit weights of rank H / 8 they run on tensor cores, where the GEMMs' operands (R (1 + w) and m)
+/// are pairs of BF16 values that hold them to 2^-16 of themselves and every sum is FP32. Other weights and wider calls
+/// run the norm, linear (with `policy`), gates, linear and collapse steps with BF16 intermediates; with a Q8_G32_FP16
+/// RowSplit W_up and 4 streams, calls of more than 96 columns compute the up linear and the collapse in one kernel that
+/// keeps u on chip, with the same bits as the separate steps. `workspace` is caller-owned transient storage of
+/// hyper_connection_mix_workspace_capacity_bytes; it must not overlap any operand.
 ///
 /// Qwen4-35B-A3B's geometry (S = 4, H = 2048, rank 256) past 96 columns, with Q8_G32_FP16 RowSplit, BF16 or bf16_p12
 /// matrices, takes the prefill route (three kernels, every intermediate private in FP32 but the GEMMs' operands): one

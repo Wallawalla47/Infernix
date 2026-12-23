@@ -123,9 +123,11 @@ bool ProgramImpl::stage_constraints(std::span<const std::uint32_t> lanes, std::i
     // Every constrained round stages its observe lists: -1 where the step observes nothing.
     std::int32_t* observe = pinned + observe_offset();
     std::fill(observe, observe + columns * kObserve, -1);
+    constraint_observes_ = false;
     for (std::size_t row = 0; row < lanes.size(); ++row) {
         const Lane& lane = lanes_[lanes[row]];
         if (!lane.constraint || lane.constraint->observe.empty()) { continue; }
+        constraint_observes_    = true;
         const std::size_t first = lane.history.size() - lane.prompt_tokens;
         for (std::size_t j = 0; j < static_cast<std::size_t>(width) && first + j < lane.constraint->observe.size();
              ++j) {
@@ -186,6 +188,13 @@ void ProgramImpl::constrain(Tensor& logits, Tensor* argmax) {
     }
     ops::constrain_logits(logits, argmax, descriptors, choices, counts, token_domain_, records, &observe, &observed,
                           device_.stream);
+    // The records and observations land in the buffer's pinned image with the round's results (take_constraint_draws).
+    auto* const image = static_cast<std::byte*>(constraint_pinned_.data());
+    for (const Tensor* const written : {&records, &observed}) {
+        if (written == &observed && !constraint_observes_) { continue; }
+        CUDA_CHECK(cudaMemcpyAsync(image + (static_cast<const std::byte*>(written->data) - static_cast<const std::byte*>(constraint_.p)),
+                                   written->data, written->bytes(), cudaMemcpyDeviceToHost, device_.stream));
+    }
 }
 
 std::vector<float> ProgramImpl::captured_row(std::size_t column) const {
@@ -213,19 +222,12 @@ void ProgramImpl::take_constraint_draws(Lane& lane, std::size_t first_column, st
         throw std::logic_error("Qwen4: constraint records are outside the round");
     }
     const std::size_t sets_total = static_cast<std::size_t>(options_.max_concurrency) * kSets;
-    const auto* records = reinterpret_cast<const float*>(static_cast<const std::int32_t*>(constraint_.p) +
-                                                         sets_total * (kChoices + 1) + constraint_host_.size()) +
-                          first_column * kRecord;
-    std::vector<float> host(tokens.size() * kRecord);
-    CUDA_CHECK(cudaMemcpy(host.data(), records, 4ULL * host.size(), cudaMemcpyDeviceToHost));
-    std::vector<float> observed;
-    if (!plan.observe.empty()) {
-        observed.resize(tokens.size() * kObserved);
-        const auto* values = reinterpret_cast<const float*>(static_cast<const std::int32_t*>(constraint_.p) +
-                                                            observe_offset() + constraint_host_.size() * kObserve) +
-                             first_column * kObserved;
-        CUDA_CHECK(cudaMemcpy(observed.data(), values, 4ULL * observed.size(), cudaMemcpyDeviceToHost));
-    }
+    // Copied by constrain(), before the round's results the caller waited for.
+    const auto* const image = static_cast<const std::int32_t*>(constraint_pinned_.data());
+    const auto* const host  = reinterpret_cast<const float*>(image + sets_total * (kChoices + 1) + constraint_host_.size()) +
+                             first_column * kRecord;
+    const auto* const observed = reinterpret_cast<const float*>(image + observe_offset() + constraint_host_.size() * kObserve) +
+                                 first_column * kObserved;
     const std::size_t first = lane.history.size() - lane.prompt_tokens;
     lane.constraint_round.clear();
     for (std::size_t i = 0; i < tokens.size(); ++i) {
@@ -234,13 +236,13 @@ void ProgramImpl::take_constraint_draws(Lane& lane, std::size_t first_column, st
         }
         const std::int32_t d     = plan.steps[first + i];
         const std::size_t count  = d >= 0 ? plan.sets[static_cast<std::size_t>(d)].size() : 1U;
-        const float* record      = host.data() + i * kRecord;
+        const float* record      = host + i * kRecord;
         ConstrainedDraw draw{.token         = tokens[i],
                              .probabilities = std::vector<float>(record, record + count),
                              .mass          = record[kChoices],
                              .log_mass      = record[kChoices + 1]};
         if (!plan.observe.empty()) {
-            const float* values = observed.data() + i * kObserved;
+            const float* values = observed + i * kObserved;
             draw.observed_logprobs.assign(values, values + plan.observe[first + i].size());
             draw.top_logprob = values[kObserve];
         }
@@ -259,7 +261,7 @@ void ProgramImpl::commit_constraint_draws(Lane& lane, std::size_t accepted) {
     lane.constraint_round.clear();
 }
 
-PromptReadout ProgramImpl::read_prompt_frontier(const Lane& lane, std::int32_t column) {
+void ProgramImpl::enqueue_prompt_readout(const Lane& lane, std::int32_t column) {
     const std::size_t n = lane.readout.size();
     if (n == 0 || n > kMaximumReadoutTokens) { throw std::invalid_argument("prompt readout names an invalid token count"); }
     const cudaStream_t s = device_.stream;
@@ -271,16 +273,29 @@ PromptReadout ProgramImpl::read_prompt_frontier(const Lane& lane, std::int32_t c
     Tensor logprobs     = work_->alloc(DType::FP32, {count, 1});
     Tensor top_id       = work_->alloc(DType::I32, {1, 1});
     Tensor top_logprob  = work_->alloc(DType::FP32, {1, 1});
-    CUDA_CHECK(cudaMemcpyAsync(ids.data, lane.readout.data(), 4ULL * n, cudaMemcpyHostToDevice, s));
+    upload_pinned(ids.data, lane.readout.data(), 4ULL * n, s);
     ops::target_logprobs(logits, ids, token_domain_, logprobs, s);
     ops::top_logprobs(logits, token_domain_, top_id, top_logprob, s);
+    ReadoutRecord& record = readout_record(column);
+    CUDA_CHECK(cudaMemcpyAsync(record.logprobs, logprobs.data, 4ULL * n, cudaMemcpyDeviceToHost, s));
+    CUDA_CHECK(cudaMemcpyAsync(&record.top_token, top_id.data, sizeof(TokenId), cudaMemcpyDeviceToHost, s));
+    CUDA_CHECK(cudaMemcpyAsync(&record.top_logprob, top_logprob.data, sizeof(float), cudaMemcpyDeviceToHost, s));
+}
+
+PromptReadout ProgramImpl::take_prompt_readout(const Lane& lane, std::int32_t column) const {
+    const ReadoutRecord& record = readout_record(column);
     PromptReadout readout;
-    readout.logprobs.resize(n);
-    CUDA_CHECK(cudaMemcpyAsync(readout.logprobs.data(), logprobs.data, 4ULL * n, cudaMemcpyDeviceToHost, s));
-    CUDA_CHECK(cudaMemcpyAsync(&readout.top_token, top_id.data, sizeof(TokenId), cudaMemcpyDeviceToHost, s));
-    CUDA_CHECK(cudaMemcpyAsync(&readout.top_logprob, top_logprob.data, sizeof(float), cudaMemcpyDeviceToHost, s));
-    device_.synchronize();
+    readout.logprobs.assign(record.logprobs, record.logprobs + lane.readout.size());
+    readout.top_token   = record.top_token;
+    readout.top_logprob = record.top_logprob;
     return readout;
+}
+
+ProgramImpl::ReadoutRecord& ProgramImpl::readout_record(std::int32_t column) const {
+    if (column < 0 || static_cast<std::uint32_t>(column) >= options_.max_concurrency) {
+        throw std::logic_error("Qwen4: a prompt readout names a row past the lanes");
+    }
+    return static_cast<ReadoutRecord*>(readout_host_.data())[column];
 }
 
 ops::SamplingMask ProgramImpl::grammar_mask(std::size_t row, std::span<const TokenId> drafts) {

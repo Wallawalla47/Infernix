@@ -381,6 +381,9 @@ struct ProgramOptions {
     // the head and the NVFP4 layers' routed experts (Forward's a8; the experts' ExpertActivation::A8, two-term 4-bit rows);
     // decode and verify calls keep 16-bit activations on the same weights.
     bool a8                     = false;
+    // screened-lm-head: decode and verification rounds draw over the target head's 2-bit screen (Forward::set_screened; the Model must hold one), a
+    // greedy row and one of at most 20 candidates, without penalties or a mask. Every other row, and prompts, take the whole head.
+    bool screened_lm_head       = false;
     // --fast-path prompt-pv16 and prompt-int8-scores (Forward::set_prompt_paths).
     bool prompt_pv16            = false;
     bool prompt_int8_scores     = false;

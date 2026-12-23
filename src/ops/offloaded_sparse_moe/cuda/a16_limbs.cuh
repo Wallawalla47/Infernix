@@ -93,7 +93,8 @@ __device__ __forceinline__ int a16_emax(unsigned key) {
 
 // How a unit's B operand (a column's limb row) is read: shared memory; the non-coherent path (rows complete before the
 // kernel's dependency wait); or L2 (rows another grid of the same call writes, read after an acquire).
-enum class LimbLoad { Shared, Nc, Cg };
+// Plain: rows that another grid may write while the reading one is already running (behind its acquire), so never a non-coherent load.
+enum class LimbLoad { Shared, Plain, Nc, Cg };
 
 template <LimbLoad L>
 __device__ __forceinline__ std::uint32_t limb_word(const std::uint8_t* p) {

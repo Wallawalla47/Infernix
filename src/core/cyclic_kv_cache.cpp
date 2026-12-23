@@ -1,11 +1,14 @@
 #include "core/cyclic_kv_cache.h"
 
 #include "core/device.h"
+#include "core/range_batch.h"
 
 #include <array>
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace infernix {
 namespace {
@@ -161,16 +164,15 @@ void CyclicKVCache::copy_slot_from(const CyclicKVCache& source, std::int32_t sou
         throw std::out_of_range("Cyclic KV destination slot is out of range");
     }
     if (&source == this && source_slot == destination_slot) { return; }
+    std::vector<DeviceRangeCopy> copies;
+    copies.reserve(2 * k_.size());
     for (std::size_t layer = 0; layer < k_.size(); ++layer) {
-        Tensor destination_k = k_[layer].slice(3, destination_slot, 1);
-        Tensor destination_v = v_[layer].slice(3, destination_slot, 1);
-        Tensor source_k      = source.k_[layer].slice(3, source_slot, 1);
-        Tensor source_v      = source.v_[layer].slice(3, source_slot, 1);
-        CUDA_CHECK(cudaMemcpyAsync(destination_k.data, source_k.data, destination_k.bytes(),
-                                   cudaMemcpyDeviceToDevice, stream));
-        CUDA_CHECK(cudaMemcpyAsync(destination_v.data, source_v.data, destination_v.bytes(),
-                                   cudaMemcpyDeviceToDevice, stream));
+        for (const auto& [to, from] : {std::pair{&k_[layer], &source.k_[layer]}, std::pair{&v_[layer], &source.v_[layer]}}) {
+            const Tensor destination = to->slice(3, destination_slot, 1);
+            copies.push_back({destination.data, from->slice(3, source_slot, 1).data, destination.bytes()});
+        }
     }
+    copy_device_ranges(copies, stream);
 }
 
 } // namespace infernix

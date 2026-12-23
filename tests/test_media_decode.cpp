@@ -413,7 +413,14 @@ void test_jpeg_marker_fill_bytes() {
     }
 }
 
-void expect_throws_invalid_argument(std::function<void()> fn, const char* what);
+void expect_throws_invalid_argument(std::function<void()> fn, const char* what) {
+    try {
+        fn();
+    } catch (const std::invalid_argument&) {
+        return;
+    }
+    throw std::runtime_error(std::string("expected invalid_argument, got success: ") + what);
+}
 
 // DR-976: the Exif APP1 behind more than 1 MiB of other APP segments still orients the image (segments are skipped by
 // their lengths), in the probe and the decode.
@@ -970,15 +977,6 @@ std::span<const std::uint8_t> sp(const std::uint8_t* arr, std::size_t n) {
 void expect_exact(const infernix::media::decode::Image& image, int x, int y,
                   std::array<int, 3> expected) {
     expect_pixel(image, x, y, expected, 0);
-}
-
-void expect_throws_invalid_argument(std::function<void()> fn, const char* what) {
-    try {
-        fn();
-    } catch (const std::invalid_argument&) {
-        return;
-    }
-    throw std::runtime_error(std::string("expected invalid_argument, got success: ") + what);
 }
 
 void expect_throws_invalid(std::function<void()> fn, const char* what) {

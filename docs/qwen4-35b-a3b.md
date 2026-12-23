@@ -283,8 +283,10 @@ DFlash2 gave no gain
 On Dense8 with its head screens, greedy rounds score the LM head through its 2-bit screen and rescore the closest rows
 exactly (the `screened-lm-head` fast path, on by default since 2026-12-05). Against the exact head (INT8 KV, DFlash2
 auto with the proposal head, 16 requests of 512 + 256 tokens, two rounds, decode phase): one lane 6.95 s against
-7.06-7.07 (-1.5 %), eight lanes 24.86-24.92 against 25.67-25.75 (-3 %), the same tokens in all four runs; sampled
-rounds keep the exact head (one, two, four and eight lanes level). The drafter on the full text head (`full-head`, in
+7.06-7.07 (-1.5 %), eight lanes 24.86-24.92 against 25.67-25.75 (-3 %), the same tokens in all four runs. Since 2026-12-22 sampled
+rounds take the screen too, and so do requests with a presence penalty of up to 2 (the model's own setting without
+thinking is 1.5): each column's 128 best rows get the exact head's logits, the others leave the draw. With thinking on, sampled replies decode 3.2 % faster (2.3 and 4.1 % in two pairs of servers).
+With the penalty it is 3.0 % (3.2 and 2.8 %). All 48 replies, 24,256 tokens, are the whole head's, token for token. A frequency penalty, a negative presence penalty and a grammar read the whole head. The drafter on the full text head (`full-head`, in
 place of the proposal head) was mixed in the same runs: one lane greedy 1.5 % slower, two lanes sampled 2 % faster,
 four lanes 0.5 % slower, eight level; the proposal head stays.
 
@@ -397,7 +399,8 @@ requests as the batch drains, at the seven-lane saving a round (0.6-0.9 ms over 
 and the cost check at one and four requests with 113 slots (eight lanes take 128). The time of every step in one A/B
 against the engine before 2026-12-06 was not measured.
 
-N-gram copies (`--ngram-draft-tokens`, alone or beside DFlash2) and their trees (`--ngram-tree-nodes`) run as on
+N-gram copies (`--ngram-draft-tokens`, alone or beside DFlash2; with the experts in VRAM `--spec auto` and `auto` copy up to
+15 tokens, [measurements](ngram.md#automatic-window)) and their trees (`--ngram-tree-nodes`) run as on
 Qwen3.8-Flash-Next ([n-gram trees](ngram.md#n-gram-trees)); with the experts in VRAM their tree rounds replay CUDA
 Graphs captured at startup, as DFlash2 trees' do. `--draft-tree-nodes N` (with `--spec dflash2`, `N` from
 `draft tokens + 2` to 32) or `auto` lets a one-request round verify a tree of DFlash2 drafts in place of its chain: the

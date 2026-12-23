@@ -2,6 +2,7 @@
 #include "ops/op_family.h"
 #include "infernix/ops/gdn_gating.h"
 
+#include "core/device.h"
 #include "ops/gdn_ref.h"
 #include "ops/op_tester.h"
 
@@ -828,7 +829,34 @@ int batch_update_gating_case(int batch, std::uint32_t seed) {
         from_device<float>(split_states, states.size()) == from_device<float>(fused_states, states.size());
     std::cout << "batch update gating B=" << batch << ": out " << (same_out ? "bit-equal" : "DIFFERS")
               << ", states " << (same_states ? "bit-equal" : "DIFFER") << " to gdn_gating + batch update\n";
-    return same_out && same_states ? 0 : 1;
+    // GdnHeadNorm: the same call with the gated norm in it gives gated_rmsnorm's bits and leaves its arrivals at zero.
+    std::vector<float> weights(kStateDim), z(v.size());
+    fill_uniform(weights, generator, 0.2f, 1.8f);
+    fill_uniform(z, generator, -6.0f, 6.0f);
+    DeviceContext device;
+    DeviceBuffer dweights = to_device_bf16(weights), dz = to_device_bf16(z), joined_states = to_device_f32(states);
+    DeviceBuffer want(sizeof(std::uint16_t) * v.size()), normed(sizeof(std::uint16_t) * v.size()), joined_out(sizeof(std::uint16_t) * v.size());
+    DeviceBuffer arrivals(sizeof(std::int32_t) * value_heads * batch);
+    arrivals.fill(0);
+    const std::vector<std::int32_t> none(static_cast<std::size_t>(value_heads) * batch, 0);
+    const Tensor tw(dweights.p, DType::BF16, {kStateDim}), tz(dz.p, DType::BF16, {kStateDim, value_heads * batch});
+    Tensor twant(want.p, DType::BF16, {kStateDim, value_heads * batch});
+    ops::gated_rmsnorm(Tensor(split_out.p, DType::BF16, {kStateDim, value_heads * batch}), tw, tz, ops::RmsGate::Silu, 1e-6f, twant,
+                       device.execution_view().on_stream(nullptr));
+    const ops::GdnHeadNorm norm{tw, tz, Tensor(normed.p, DType::BF16, {kStateDim, value_heads * batch}),
+                                Tensor(arrivals.p, DType::I32, {value_heads, batch}), ops::RmsGate::Silu, 1e-6f};
+    Tensor joined_state_tensor(joined_states.p, DType::FP32, {kStateDim, kStateDim, value_heads, slots});
+    Tensor joined_out_tensor(joined_out.p, DType::BF16, {kStateDim, value_heads, 1, batch});
+    ops::gated_delta_net_batch_update_gating(tq, tk, tv, ta, tb, ta_log, tdt, scale, true, joined_state_tensor, tsource, tdestination,
+                                             joined_out_tensor, nullptr, &norm);
+    cuda_synchronize();
+    const bool same_norm = from_device<std::uint16_t>(normed, v.size()) == from_device<std::uint16_t>(want, v.size()) &&
+                           from_device<std::uint16_t>(joined_out, v.size()) == from_device<std::uint16_t>(split_out, v.size()) &&
+                           from_device<float>(joined_states, states.size()) == from_device<float>(split_states, states.size()) &&
+                           from_device<std::int32_t>(arrivals, none.size()) == none;
+    std::cout << "batch update gating with the head norm B=" << batch << ": " << (same_norm ? "bit-equal" : "DIFFERS")
+              << " to batch update + gated_rmsnorm\n";
+    return same_out && same_states && same_norm ? 0 : 1;
 }
 
 // fp16-gdn-state: the state stored as FP16. From an initial state that FP16 represents exactly, every form

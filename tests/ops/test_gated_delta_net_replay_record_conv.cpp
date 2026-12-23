@@ -7,6 +7,7 @@
 
 #include "ops/op_tester.h"
 
+#include <algorithm>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -21,7 +22,8 @@ using namespace infernix::test;
 
 // gated_delta_net_replay_record_conv against its definition: causal_conv1d_silu_from_states_split, gdn_gating
 // (gdn_gating_direct) and gated_delta_net_replay_record, bit for bit in the output and all three records,
-// eagerly and as a captured programmatic dependent of the kernel that writes its convolution input.
+// eagerly and as a captured programmatic dependent of the kernel that writes its convolution input; with GdnHeadNorm also
+// gated_rmsnorm's bits, read by a dependent of the recurrence, over repeated calls.
 
 namespace {
 
@@ -176,6 +178,70 @@ int run_case(const Case& c, std::uint32_t seed) {
     verify("graph");
     CUDA_CHECK(cudaGraphExecDestroy(executable));
     CUDA_CHECK(cudaGraphDestroy(graph));
+
+    // GdnHeadNorm: gated_rmsnorm of the composed output, from the recurrence's own kernel.
+    {
+        DeviceContext device;
+        const auto execution    = device.execution_view().on_stream(stream);
+        const ops::RmsGate kind = c.a_direct ? ops::RmsGate::Sigmoid : ops::RmsGate::Silu;
+        DeviceBuffer norm_weight = to_device(bf16_bits(kDim, seed + 7, 0.2F, 1.8F));
+        DeviceBuffer gate        = to_device(bf16_bits(value_elements, seed + 8, -6.0F, 6.0F));
+        DeviceBuffer want(value_elements * 2), normed(value_elements * 2), copy(value_elements * 2);
+        DeviceBuffer arrivals(static_cast<std::size_t>(kValueHeads) * B * 4);
+        arrivals.fill(0);
+        const Tensor rows(ref.out.p, DType::BF16, {kDim, kValueHeads * T}), z(gate.p, DType::BF16, {kDim, kValueHeads * T});
+        const Tensor w(norm_weight.p, DType::BF16, {kDim});
+        Tensor want_rows(want.p, DType::BF16, {kDim, kValueHeads * T});
+        ops::gated_rmsnorm(rows, w, z, kind, 1e-6F, want_rows, execution);
+        const ops::GdnHeadNorm norm{w, z, Tensor(normed.p, DType::BF16, {kDim, kValueHeads * T}), Tensor(arrivals.p, DType::I32, {kValueHeads, B}), kind, 1e-6F};
+        const auto joined = [&] {
+            ops::gated_delta_net_replay_record_conv(t_qkv, t_weight, t_history, t_a, t_b, t_a_log, t_dt, c.a_direct, scale, t_states, t_initial,
+                                                    got_t[1], got_t[2], got_t[3], got_t[0], stream, &norm);
+        };
+        const auto check_norm = [&](const std::string& pass) {
+            verify(pass);
+            if (from_device<std::uint16_t>(normed, value_elements) != from_device<std::uint16_t>(want, value_elements)) {
+                std::cerr << label << " (" << pass << "): the normalized heads differ from gated_rmsnorm's bits\n";
+                ++failures;
+            }
+            const auto left = from_device<std::int32_t>(arrivals, static_cast<std::size_t>(kValueHeads) * B);
+            if (std::any_of(left.begin(), left.end(), [](std::int32_t v) { return v != 0; })) {
+                std::cerr << label << " (" << pass << "): the arrivals are not back at zero\n";
+                ++failures;
+            }
+        };
+        for (int round = 0; round < 3; ++round) {
+            poison(got);
+            CUDA_CHECK(cudaMemsetAsync(normed.p, 0xff, normed.bytes, stream));
+            joined();
+            check_norm("joined norm, eager " + std::to_string(round));
+        }
+        // Captured, behind its producer and in front of a dependent that copies the normalized rows (gated_rmsnorm with weights of one and a gate
+        // that sigmoid saturates would do; the convolution kernel reads them as its input here).
+        CUDA_CHECK(cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal));
+        produce();
+        joined();
+        Tensor copy_rows(copy.p, DType::BF16, {kDim, kValueHeads * T});
+        ops::gated_rmsnorm(norm.normed, w, z, kind, 1e-6F, copy_rows, execution);
+        CUDA_CHECK(cudaStreamEndCapture(stream, &graph));
+        CUDA_CHECK(cudaGraphInstantiate(&executable, graph, nullptr, nullptr, 0));
+        ops::gated_rmsnorm(want_rows, w, z, kind, 1e-6F, copy_rows, execution);
+        CUDA_CHECK(cudaStreamSynchronize(stream));
+        const auto copy_want = from_device<std::uint16_t>(copy, value_elements);
+        for (int round = 0; round < 3; ++round) {
+            CUDA_CHECK(cudaMemsetAsync(qkv.p, 0xff, qkv.bytes, stream));
+            CUDA_CHECK(cudaMemsetAsync(normed.p, 0xff, normed.bytes, stream));
+            poison(got);
+            CUDA_CHECK(cudaGraphLaunch(executable, stream));
+            check_norm("joined norm, graph " + std::to_string(round));
+            if (from_device<std::uint16_t>(copy, value_elements) != copy_want) {
+                std::cerr << label << ": a dependent read the normalized heads too soon\n";
+                ++failures;
+            }
+        }
+        CUDA_CHECK(cudaGraphExecDestroy(executable));
+        CUDA_CHECK(cudaGraphDestroy(graph));
+    }
     CUDA_CHECK(cudaStreamDestroy(stream));
 
     if (from_device<std::uint16_t>(history, history_bits.size()) != history_bits ||

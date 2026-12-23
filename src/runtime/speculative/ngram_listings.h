@@ -1,15 +1,24 @@
 #pragma once
 
+// A file read through an agent's tool usually comes back with its lines numbered, and what the model then writes (an edit's
+// old and new text) copies the lines without the numbers: a copy from the prompt ends at every line. The listings without
+// their numbers are copy sources of their own, never part of the prompt.
+
+#include "infernix/types.h"
+
+#include <nlohmann/json.hpp>
+
 #include <charconv>
 #include <cstdint>
 #include <limits>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <utility>
 #include <vector>
 
-namespace infernix::models::qwen3_5::frontend {
+namespace infernix::runtime::speculative {
 
 // Called only for tool-result text. Recognize consecutive numbered runs, never
 // rewrite target messages. Preserve code indentation after exactly one separator.
@@ -68,4 +77,34 @@ inline std::vector<std::string> ngram_numbered_sources(std::string_view text) {
     return sources;
 }
 
-} // namespace infernix::models::qwen3_5::frontend
+// How the model writes a tool call's text arguments, which the sources must spell alike.
+enum class ListingText : std::uint8_t { Raw, JsonString };
+
+// The numbered listings of a conversation's tool messages, tokenized by `encode(text, most)` (at most `most` tokens), at
+// most `most` tokens in all.
+template <class Encode>
+[[nodiscard]] std::vector<std::vector<TokenId>> tool_listings(std::span<const ChatMessage> messages, std::size_t most,
+                                                              ListingText spelling, Encode&& encode) {
+    std::vector<std::vector<TokenId>> out;
+    for (const ChatMessage& message : messages) {
+        if (message.role != ChatRole::Tool) { continue; }
+        for (const MessagePart& part : message.parts) {
+            if (part.kind != MessagePartKind::Text) { continue; }
+            for (std::string& text : ngram_numbered_sources(part.text)) {
+                if (most == 0) { return out; }
+                if (spelling == ListingText::JsonString) {
+                    // The string's inside; bytes that are not UTF-8 have no JSON spelling to copy.
+                    text = nlohmann::json(std::move(text)).dump(-1, ' ', false, nlohmann::json::error_handler_t::ignore);
+                    text = text.substr(1, text.size() - 2);
+                }
+                std::vector<TokenId> tokens = encode(std::string_view(text), most);
+                if (tokens.empty()) { continue; }
+                most -= tokens.size();
+                out.push_back(std::move(tokens));
+            }
+        }
+    }
+    return out;
+}
+
+} // namespace infernix::runtime::speculative

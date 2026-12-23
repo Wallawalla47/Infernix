@@ -65,7 +65,7 @@ The product supports `Inkling2LoopForConditionalGeneration` through the public E
 - the reproducible route (`--reproducible`: deterministic and request-invariant), the default route and the
   lossless route (`--lossless`);
 - the bundled DSpark drafter as a speculative backend (`--spec dspark`, chosen by `--spec auto`) with the
-  calibrated per-request draft length (n-gram copy proposals are refused);
+  calibrated per-request draft length, and n-gram copy proposals (`--ngram-draft-tokens`);
 - the existing KV profiles where they apply to 128-wide heads, `int8` and `bf16` first ([§7.6](#76-kv-profiles));
 - the hybrid prefix cache, preemption with Replay, one to eight lanes;
 - the Inkling chat format: reasoning effort, thinking channel, tool declarations and JSON tool calls in the
@@ -359,7 +359,7 @@ from the first implementation.
 | L15 | Decode attention over a small key set is latency-bound: 45 → 18.2 µs from cp.async 64-key tiles, parallel exps, 512 threads, vectorized query loads, register accumulators; tensor-core decode attention pays from ~8 query rows per KV row; 64-key splits beat 128 at short context (FN §19.3.14, §19.3.22) | the window attention starts from that shape ([§9.2](#92-decode-and-verify-t--16)) |
 | L16 | Width-dependent routes change bits and broke speculation/plain equality and prefix restores; the exact route's one arithmetic class per width band costs ~10 % at C = 1 on the 27B; Q8 MMA at T = 9-64 was a cliff (FN §19.3.3; [model quality §6](model-quality.md#6-numerical-acceptance-policy-and-fast-paths)) | one column-invariant schedule per decode Op for T ≤ 16 on the reproducible route; width-specialized routes are fast paths |
 | L17 | Megakernels lost in the model (-1.8 to -9 %) despite microbenchmark wins: the prototype fused only the latency-bound MoE front (mix, router, route, dispatch), serialized the mix and lost the overlap the separate kernels had; co-residency (register-full CTAs, mismatched shared-memory carveouts, 1,024-thread CTAs) (FN §19.3.33-34) | the PDL chain first; a per-visit persistent kernel is an M8 experiment that removes those causes ([§8.5](#85-the-persistent-visit-kernel-experiment)) |
-| L18 | L2 bulk prefetches compete with a kernel's own stream (self-prefetch +29 % slower); weights re-read soon come from L2 at 2.28 TB/s (FN §19.3.20c, §19.3.3) | no next-weight prefetching; the drafter's per-step matrices are sized to stay in L2 ([§13.6](#136-drafter-storage)) |
+| L18 | L2 bulk prefetches compete with a kernel's own stream (self-prefetch +29 % slower); weights re-read soon come from L2 at 2.28 TB/s (FN §19.3.20c, §19.3.3) | the next visit's dense weights only while the memory is idle, from a side stream ([§10.6](#106-dense-weights-ahead-of-a-visit)); the drafter's per-step matrices are sized to stay in L2 ([§13.6](#136-drafter-storage)) |
 | L19 | ~99 KB shared memory per CTA; above ~50 KB a CTA runs alone on its SM (-16..-23 % on a fused gate/up); a 2 KB static `__shared__` dropped a grid to 1 CTA/SM; spills 22-31 % slower; `cp.async.bulk` to `shared::cluster` raised the stack to 14 KB a thread | shared-memory budgets per kernel in §9-§10; `shared::cta` only; spills only as recorded in `cuda_stack_allowlist.json` (2026-12-01: the prompt attention) |
 | L20 | TMA producers raced generic-proxy readers (19/20 corrupted) without `fence.proxy.async.shared::cta` | every TMA ring fences; qualification runs `verify_repeatable` with a side stream |
 | L21 | On MoE models verifying all drafts every round lost to MTP; a per-request length calibrated by confidence deciles won +8-11 %; device-side IF nodes stopping drafting past the confidence cut +2.2 %; trees and copies lost on the Flash-Next MoE (FN §19.2, [DFlash](dflash.md), [tree verification](tree-verification.md)) | calibrated length from day one; IF nodes for the Markov steps; trees deferred ([§13.4](#134-draft-length-and-verification)) |
@@ -990,9 +990,12 @@ the attention output; the cached K/V values are an observable boundary (the KV c
   177.8 and 176.6 (+7 %); four and one ~2K-token requests level (−0.3 to +0.6 %).
 - **Packing.** Per KV head, the 3 query heads × T columns form the rows (3T ≤ 48), so K/V tiles are read once per KV head.
 - **Splits.** Units are fixed absolute 64-key pages, so a query's arithmetic depends only on its own position and lane
-  (sliding: one split per unit of its window, ≤ 17; full: 32 splits of ⌈units / 32⌉ units of the row's own key count,
-  folded in order inside the split), never on B or T (L16). Grids are (18 or 32) × 8 × lanes; the CTA completing a
-  (lane, KV head) counter combines each row's splits in split order and resets the counter.
+  (sliding: one split per unit of its window, ≤ 17; full: 21 splits of ⌈units / 21⌉ units of the row's own key count,
+  folded in order inside the split), never on B or T (L16). Grids are (18 or 21) × 8 × lanes; the CTA completing a
+  (lane, KV head) counter combines each row's splits in split order and resets the counter. Until 2026-12-22 a full row had
+  32 splits, 256 blocks a lane: a wave and a half on the RTX 5090's 170 SMs, where 168 make one. With each warp's rows
+  joining their shuffles, a round after 100,000 tokens takes 9.37 ms instead of 9.79 (one request, DFlash2), after 30,000 the
+  same as before.
 - **Route per width.** The reproducible route runs one column-invariant schedule at every T ≤ 16 (each column's score,
   softmax and P×V in a fixed order whatever the other columns). Its MMAs are column-invariant too (an output reads
   only its own row of q or p), so the tensor cores serve every width, one column included, and there is no separate
@@ -1226,6 +1229,29 @@ hit rate). infernix_bench tg128 / pp10000+tg128 (tok/s): default 193.0 / 179.4-1
 its ±15, prose within its ±0.7). Prefetched experts that miss cost bus time: a decoy (the same bytes of other
 experts) ran 0.21-0.33 ms a round slower than none, and sixteen guesses at two columns lost (a8: 6.04 → 6.27 ms).
 
+### 10.6 Dense weights ahead of a visit
+
+Built 2026-12-21/22; decode and verification calls of at most 8 columns; same bits. The memory falls idle when a visit's experts end:
+the entry, the attention and the mixes behind them read little, and K2 (31 MB) and W_o (14 MB) then read everything at once. From
+that moment a side stream (`Forward::SideStreams::ahead`) asks for this visit's W_o, then for what the next visit reads before its own
+experts: its message gates and router, then K2 (`ops::l2_prefetch`, 8 blocks, joined to the call's stream once at the end). The
+expert kernels let their own weights leave L2 first, so what was asked for is still there.
+
+| Prefetch, median µs a visit (RTX 5090, INT8 KV, DFlash2 rounds, node timelines) | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 columns |
+|---|---|---|---|---|---|---|---|---|
+| behind W_o, as first built (12 blocks) | 76.4 | 96.9 | 107.2 | 115.4 | 123.0 | 131.6 | 138.7 | 151.7 |
+| **behind the experts, 8 blocks** | **73.1** | **87.8** | **96.8** | **107.0** | **115.8** | **123.6** | **130.3** | **143.8** |
+| the same, 6 blocks | 82.1 | 90.7 | 101.7 | 108.9 | 116.7 | 124.6 | 131.0 | 144.6 |
+| the same, 12 blocks | 83.5 | 92.0 | 102.7 | 110.5 | 119.2 | 127.5 | 134.6 | 146.8 |
+| W_o behind the experts, the rest behind W_o, 8 blocks | 71.1 | 92.0 | 102.3 | 110.9 | 118.7 | 127.4 | 134.6 | 147.6 |
+
+A small kernel's own reads queue behind a prefetch that is under way, so the gates and the router come with it. The prefetch is
+a consumer that waits for the experts itself, which starts it a microsecond sooner than an event would.
+
+**The route kernel** (`w4a4_moe::route`) reads the bias before it waits for the router's logits, takes each lane's maximum and
+the lowest expert that holds it by two hardware reductions, and ends without a fence that nothing needed: 8.0 → 5.6 µs, the same
+experts and weights.
+
 ---
 
 ## 11. Dense projections and the head
@@ -1247,6 +1273,16 @@ experts) ran 0.21-0.33 ms a round slower than none, and sixteen guesses at two c
   from those counts) ~14 % of the matrix loads before the PDL wait instead of ~42 %. With 4-warp CTAs (three an SM; same bits) packed K2 saves 1.1 % at one column but
   costs 1.6 % at 2 and 4.4 % at 8, the widths of decode at C ≥ 2 and of DSpark's verify, so K2 stays BF16. Why W_o
   loses is not established.
+- **Screened (`screened-lm-head`; built 2026-12-22, [model-quality.md](model-quality.md) §6.7).** The packed head took 398 µs of a 7.8 ms
+  drafted round at every width up to 8 (DRAM-bound), and DFlash2's seven columns as much again. At load `ops::screened_head_fit` makes a
+  2-bit copy of the BF16 rows (`models/inkling2/draft_head.*`, 130 MB; the vocabulary's 200,058 rows are padded to whole 16-row items). A
+  round's columns are scored on the copy, and each column's 128 best rows get the exact head's logits in the decode GEMV's sums, straight
+  from the packed planes (`screened_head_support` at `kScreenedGemvHidden`); every other row is -infinity, which the softcap keeps. The
+  128 are the best whatever their distance: the softcap draws distant logits together, so a margin would not bound a probability. A row
+  takes the screen by its own sampling alone (greedy, or at most 20 candidates; no penalty, mask or whole-vocabulary draw): a round with
+  another kind of row reads the whole head, and the screened rows then take their form on top (`ProgramImpl::sample_behind`). The graphs
+  that draw hold the screened head; rounds that draw outside them run the forward-only graphs with the whole one. DFlash2's candidates
+  without the shortlist are `screened_head_candidates`' sixteen. The screen takes 88 µs where the head took 398, once for the drafts and once for the round (node timeline).
 - **8-bit weights (`--q8-weights`, approximate, opt-in).** At load (`models/q8_weights.h`) the K2 parents, the
   sink/taps parents and the head become Q8_G32_FP16 RowSplit (`ops/q8_g32.h`: int8 codes, an FP16 scale fl16(max / 127)
   per 32 values) and their BF16 copies are freed; the head is then not packed. The fused projections read Q8 storage
@@ -1502,7 +1538,8 @@ equals the target's own draw at its position, so speculation never changes the o
   at M6; device-side IF nodes skip the remaining Markov steps once the confidence falls below the calibrated cut.
 - Verification: chains. Trees lost on the Flash-Next MoE (L21) and the expert union makes them costlier here; they are
   measured after M6, not built first.
-- Reproducible route: Gumbel-max sampling, so a draft is accepted exactly when it equals the token plain decoding draws,
+- Sampled rows draw by Gumbel-max on every route (on the default route rows with top-k, top-p or min-p since 2026-12-22, by
+  the inverse CDF before), so a draft is accepted exactly when it equals the token plain decoding draws,
   and speculation does not change output ([model quality §6.1](model-quality.md#61-the-reproducible-route-and-the-fast-paths)).
   This needs verify columns bit-equal to decode columns: every decode Op is column-invariant (L16), and attention reads
   the verify columns' own keys as stored codec values ([§9.2](#92-decode-and-verify-t--16)).
@@ -1764,8 +1801,8 @@ the real vocabulary (the checkpoint's codebooks are its 201,024-row padded stora
 
 - **Ops.** The Flash-Next drafter's backbone (`models/dflash2/backbone.cpp`, from `execution/dflash2.cpp`) and fused
   Ops at Inkling 2 Mini's widths: the context materializer, the dynamic convolutions' prepare and finish, the Q/K/V projection, SwiGLU, sliding-window attention,
-  the final norm over the mask columns, the selector path; the head is the target's (`Forward::project_head`, on 8-bit
-  inputs where the head is 8-bit) with `logits_topk`; the selector's hidden projection Inkling's `projections_dmma`.
+  the final norm over the mask columns, the selector path; the head is the target's through its 2-bit screen
+  ([§11](#11-dense-projections-and-the-head)), or whole (`Forward::project_head`, on 8-bit inputs) with `logits_topk` where the head is 8-bit; the selector's hidden projection Inkling's `projections_dmma`.
 - **Context.** Each lane's five rings (BF16 K, FP16 V, 2,048 slots: exactly the window, 40 MiB a lane) hold committed
   positions only: a ring slot a rejected verify column overwrote would be one the next block still reads (DSpark's rings
   keep 128 slots of slack, DFlash2's none). A prefill call's columns and a plain round's are all committed and write
@@ -1776,8 +1813,9 @@ the real vocabulary (the checkpoint's codebooks are its 201,024-row padded stora
 - **Rounds.** §13.4 and §13.7's rounds unchanged: verification keeps a draft only when it equals the target's own draw
   at its position, so speculation never changes the output; the calibrated length reads the selector's confidence. The
   drafter always drafts its whole block (7 drafts at one cost), so no step cap applies; one graph per row count. A
-  whole-vocabulary row's drafts are coupled with its verify columns' Gumbel noise (`couple_draws`,
-  [DFlash](dflash.md#inkling-2-mini)); greedy and top-20 rows draft the selector's greedy path. A one-row round's
+  sampled row's drafts are coupled with its verify columns' Gumbel noise (`couple_draws`,
+  [DFlash](dflash.md#inkling-2-mini)), over the candidates its own top-k, top-p and min-p leave; greedy rows draft the
+  selector's greedy path. A one-row round's
   costs follow its context (`kDFlash2ContextCosts`: to 4,096 tokens 0.12 a verified draft and 0.16 the proposal, in
   plain rounds; fitted at ~26K and ~122K, where a draft costs more; [DFlash](dflash.md#inkling-2-mini)).
 - **`--lm-head-draft`.** The 65,536-row shortlist of §13.6 without DSpark's Fold: the head's rows alone, 8-bit, their

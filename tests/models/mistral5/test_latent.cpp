@@ -7,7 +7,9 @@
 
 namespace {
 
-void exercise(int n, DeviceContext& device) {
+// Returns the selected weights: the first columns' do not depend on the call's width, whose narrow and wide calls take
+// different kernels.
+std::vector<float> exercise(int n, DeviceContext& device) {
     constexpr int E = 512, K = 10, D = 768;
     constexpr float scale = 3.16F;
     std::vector<float> logits(E * n), bias(E);
@@ -96,6 +98,7 @@ void exercise(int n, DeviceContext& device) {
     std::printf("latent T=%d max weight error %.9g L2=%.9g max=%.9g peak=%.9g\n", n, max_weight_error,
                 std::sqrt(err / ref_norm), gross, peak);
     check(ref_norm > 0 && std::sqrt(err / ref_norm) <= 0.0028 && gross <= 0.001 + 0.01 * peak, "latent combine");
+    return gamma;
 }
 
 void artifact_case(const artifact::Reader& reader, DeviceContext& device, m::WeightSet set, bool draft) {
@@ -184,7 +187,11 @@ int main() {
     try {
         if (t::cuda_unavailable()) { return 77; }
         DeviceContext device;
-        for (int n : {1, 8, 17, 256}) { exercise(n, device); }
+        const auto wide = exercise(256, device);
+        for (int n : {1, 2, 8, 17, 64, 65}) {
+            const auto narrow = exercise(n, device);
+            check(std::equal(narrow.begin(), narrow.end(), wide.begin()), "selected weights depend on the call's width");
+        }
         const auto* path = std::getenv("INFERNIX_TEST_MISTRAL5_ARTIFACT");
         if (path && *path) {
             artifact::Reader reader(path);

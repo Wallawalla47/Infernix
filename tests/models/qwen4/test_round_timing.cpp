@@ -11,9 +11,12 @@
 //    one five-row round, then 160 more with a six-row round after every Nth. With N = 8 every probe fell before a
 //    six-row round and all 20 were lost; a lost probe now brings the next one earlier (three cycles in four probes).
 //    Rows that change after every probe stop probing after kAttempts.
+// 3. rows_round_cost: a row count's widths priced on their own cycles, with and without a measured plain round, and what
+//    a width without cycles takes from its neighbours.
 
 #include "models/qwen4/program/round_timing.h"
 
+#include <array>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -24,6 +27,7 @@ namespace {
 
 using infernix::models::qwen4::PlainCycleProbe;
 using infernix::models::qwen4::RoundCostFit;
+using infernix::models::qwen4::rows_round_cost;
 using infernix::models::qwen4::rows_round_drafted;
 
 void require(bool condition, const std::string& message) {
@@ -157,6 +161,45 @@ void rows_round_drafting() {
     require(!rows_round_drafted(false, 0, 0), "DFlash2: no length, no proposal");
 }
 
+// RX-1459. Two rows, whose drafted widths cost 1.37, 1.55 and 1.89 plain rounds by the prior.
+void rows_costs() {
+    const std::array<double, 9> prior{0.0, 1.0, 1.37, 1.55, 1.89, 0.0, 0.0, 0.0, 0.0};
+    std::array<double, 9> seconds{};
+    std::array<std::uint32_t, 9> samples{};
+    const auto cost = [&](std::int32_t rows, std::int32_t width) {
+        return rows_round_cost({.seconds = seconds, .samples = samples, .prior = prior, .enough = 3}, rows, width);
+    };
+    const auto close = [](double a, double b) { return std::fabs(a - b) < 1e-12; };
+    require(close(cost(2, 1), 1.0) && close(cost(2, 3), 1.55), "nothing measured: the prior");
+    require(close(cost(2, 5), 2.8), "past the prior's widths: 0.45 a column");
+
+    // Three and four columns a row measured, no plain round: wider rounds cost what they measured against each other,
+    // where the prior alone kept 1.89 / 1.55 whatever they took.
+    seconds[3] = 6.2e-3, samples[3] = 40;
+    seconds[4] = 9.3e-3, samples[4] = 5;
+    require(close(cost(2, 3), 1.55), "the most sampled width stands for its prior's cost");
+    require(close(cost(2, 4) / cost(2, 3), 9.3 / 6.2), "measured widths compare by their cycles: " +
+                                                           std::to_string(cost(2, 4)));
+    require(close(cost(2, 2), 1.37), "a narrower width without cycles keeps its prior");
+    // Two samples do not measure a width.
+    samples[4] = 2;
+    require(close(cost(2, 4), 1.89), "a width short of samples keeps its prior");
+
+    // A measured plain round replaces the anchor: 4 ms, so three columns cost 1.55 and four (12 ms) cost 3.
+    seconds[1] = 4e-3, samples[1] = 3;
+    seconds[4] = 12e-3, samples[4] = 3;
+    require(close(cost(2, 3), 1.55) && close(cost(2, 4), 3.0), "measured against the plain cycle");
+
+    // Four columns a row unmeasured, three a row 20 % over its prior: corrected alike within one kernel class (6 and 8
+    // columns), not across a change (three rows: 9 and 12 columns share one, 6 and 9 do not).
+    samples[4] = 0;
+    seconds[3] = 1.2 * 1.55 * 4e-3;
+    require(close(cost(2, 4), 1.2 * 1.89), "a neighbour of the same kernels corrects the prior: " + std::to_string(cost(2, 4)));
+    require(close(cost(3, 4), 1.2 * 1.89), "9 and 12 columns share their kernels");
+    seconds[2] = 2.0 * 1.37 * 4e-3, samples[2] = 9, samples[3] = 0;
+    require(close(cost(3, 3), 1.55), "a neighbour of other kernels does not: " + std::to_string(cost(3, 3)));
+}
+
 } // namespace
 
 int main() {
@@ -164,6 +207,7 @@ int main() {
         round_cost_fit();
         plain_cycle_probe();
         rows_round_drafting();
+        rows_costs();
     } catch (const std::exception& error) {
         std::fprintf(stderr, "round timing test: %s\n", error.what());
         return 1;

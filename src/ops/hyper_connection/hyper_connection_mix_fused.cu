@@ -23,16 +23,11 @@
 // columns share the call. Calls of two or more columns run the same arithmetic with Strata v4's read
 // scheduling (hc_down_partials_v4 / hc_up_collapse_v4 below).
 
-#include "ops/hyper_connection/hyper_connection_mix_fused.h"
+#include "ops/hyper_connection/hyper_connection_mix_common.cuh"
 
 #include "core/pdl.cuh"
-#include "ops/common/math.cuh"
-#include "ops/common/memory.cuh"
-#include "ops/ggml/ggml_a8.h"
-#include "ops/ggml/ggml_dp4a.cuh"
 #include "ops/linear/bf16_p12/bf16_p12_kernels.cuh"
 
-#include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
 
@@ -44,13 +39,8 @@
 namespace infernix::ops::detail {
 namespace {
 
-namespace cg = cooperative_groups;
-using bf16   = __nv_bfloat16;
+using namespace hc_mix;
 
-constexpr int kStreams      = 4;
-// The hidden widths the route serves (Qwen3.8-Flash-Next's 2560, Qwen4-35B-A3B's 2048): every kernel and launch
-// below takes it as its template parameter kHidden.
-constexpr bool registered_hidden(int hidden) { return hidden == 2560 || hidden == 2048; }
 template <int Hidden>
 inline constexpr int kChunksOf = Hidden / 256; // a lane's 8-weight chunks per stream slice
 constexpr int kMaxRank      = 512;
@@ -61,58 +51,6 @@ constexpr int kUpFeatures   = 16; // features d per CTA (a d per warp)
 constexpr int kUpThreads    = kUpFeatures * 32;
 template <int Hidden>
 inline constexpr std::size_t kDownSharedBytesOf = static_cast<std::size_t>(kPassColumns) * Hidden * sizeof(float);
-
-void check_launch(cudaError_t error, const char* what) {
-    if (error != cudaSuccess) {
-        throw std::runtime_error(std::string("hyper_connection_mix ") + what + ": " + cudaGetErrorString(error));
-    }
-}
-
-__device__ __forceinline__ float sigmoidf(float x) { return 1.0F / (1.0F + expf(-x)); }
-
-// The norm weight w is BF16, or FP32 (NVIDIA FP4-Local's trained norms); every kernel forms 1 + w in
-// FP32 from the represented value.
-__device__ __forceinline__ float norm_value(bf16 w) { return __bfloat162float(w); }
-__device__ __forceinline__ float norm_value(float w) { return w; }
-
-__device__ __forceinline__ void bf16x8_bits_to_floats(const uint4& bits, float (&v)[8]) {
-    const float2 a = bf16x2_bits_to_float2(bits.x), b = bf16x2_bits_to_float2(bits.y);
-    const float2 c = bf16x2_bits_to_float2(bits.z), d = bf16x2_bits_to_float2(bits.w);
-    v[0] = a.x, v[1] = a.y, v[2] = b.x, v[3] = b.y, v[4] = c.x, v[5] = c.y, v[6] = d.x, v[7] = d.y;
-}
-
-// Eight consecutive norm weights as the v4 kernels stage them: one 16-byte vector of BF16 words, or
-// two of FP32 words.
-template <class Norm>
-struct NormGroup;
-
-template <>
-struct NormGroup<bf16> {
-    uint4 bits;
-    __device__ static NormGroup load(const bf16* p) { return {load_ldg<uint4>(p)}; }
-    __device__ static NormGroup zero() { return {make_uint4(0U, 0U, 0U, 0U)}; }
-    __device__ void floats(float (&w)[8]) const { bf16x8_bits_to_floats(bits, w); }
-};
-
-template <>
-struct NormGroup<float> {
-    float4 low, high;
-    __device__ static NormGroup load(const float* p) { return {load_ldg<float4>(p), load_ldg<float4>(p + 4)}; }
-    __device__ static NormGroup zero() { return {make_float4(0.F, 0.F, 0.F, 0.F), make_float4(0.F, 0.F, 0.F, 0.F)}; }
-    __device__ void floats(float (&w)[8]) const {
-        w[0] = low.x, w[1] = low.y, w[2] = low.z, w[3] = low.w, w[4] = high.x, w[5] = high.y, w[6] = high.z,
-        w[7] = high.w;
-    }
-};
-
-__device__ __forceinline__ float warp_sum(float value) {
-    for (int offset = 16; offset > 0; offset >>= 1) { value += __shfl_xor_sync(0xFFFFFFFFU, value, offset); }
-    return value;
-}
-
-__device__ __forceinline__ float half_bits_to_float(std::uint16_t bits) {
-    return __half2float(__ushort_as_half(static_cast<unsigned short>(bits)));
-}
 
 // A codec reads a row's 8-weight chunk (load: the chunk at row `row`, columns k..k+7) with the row's state (row(), loaded
 // once a row) and widens it to 8 floats (widen()). A decoding codec (its Ready differs from its Chunk: kDecodesEarly)
@@ -774,14 +712,6 @@ constexpr int kUpV4Warps   = 8;
 constexpr int kUpV4Threads = kUpV4Warps * 32;
 constexpr int kUpV4Rows    = 8; // a warp's rows: features warp and warp + 8, 4 streams each
 
-// x's 8-bit copy (null: none): column t's words at words + t * stride (ggml_linear_a8's layout; slice sums with
-// `sums`).
-struct UpA8Columns {
-    std::int32_t* words = nullptr;
-    int stride          = 0;
-    int sums            = 0;
-};
-
 // The v4 collapse's 16-byte norm-weight loads, and with them the v4 kernels, need this.
 bool v4_norm(const Tensor& norm_weight) noexcept { return reinterpret_cast<std::uintptr_t>(norm_weight.data) % 16 == 0; }
 
@@ -1014,48 +944,12 @@ __global__ __launch_bounds__(kUpV4Threads, 1) void hc_up_collapse_v4_kernel(
         out = __float2bfloat16_rn(sum * inv_streams);
         x[static_cast<std::int64_t>(te) * kHidden + de] = out;
     }
-    // 5. The 8-bit copy: the 16 threads of column te (a half-warp) hold half `half_of` of slice blockIdx.x / 2,
-    // quantized as ggml_linear_a8's encode_kernel quantizes the slice (the same key, scale, codes and code sum, so the
-    // same words). Every thread passes the shuffles and both cluster barriers; each half-warp reduces within itself.
+    // 5. The 8-bit copy.
     if constexpr (kA8) {
-        namespace a8 = ggml::a8;
         __shared__ unsigned partner_key[kHcMixFusedMaxColumns]; // written by the other CTA
         __shared__ int partner_sum[kHcMixFusedMaxColumns];      // rank 0's: written by rank 1
-        cg::cluster_group cluster = cg::this_cluster();
-        const unsigned half_of    = cluster.block_rank();
-        const bool live           = te < columns;
-        const auto bits           = __bfloat16_as_ushort(out);
-        unsigned key              = bits & 0x7FFFU;
-#pragma unroll
-        for (int o = 8; o >= 1; o >>= 1) { key = max(key, __shfl_xor_sync(0xFFFFFFFFU, key, o)); }
-        asm volatile("barrier.cluster.wait.aligned;" : : : "memory"); // both CTAs of the cluster have started
-        if (live && fe == 0) { *cluster.map_shared_rank(&partner_key[te], half_of ^ 1U) = key; }
-        cluster.sync();
-        if (live) { key = max(key, partner_key[te]); }
-        const a8::SliceScale sc = a8::slice_scale(key);
-        const int code          = live ? a8::code(bits, sc.inv) : 0;
-        const int c1 = __shfl_down_sync(0xFFFFFFFFU, code, 1), c2 = __shfl_down_sync(0xFFFFFFFFU, code, 2),
-                  c3 = __shfl_down_sync(0xFFFFFFFFU, code, 3);
-        int sum = code;
-#pragma unroll
-        for (int o = 8; o >= 1; o >>= 1) { sum += __shfl_xor_sync(0xFFFFFFFFU, sum, o); }
-        const int slice      = static_cast<int>(blockIdx.x) / 2;
-        std::int32_t* column = a8_columns.words + static_cast<std::int64_t>(te) * a8_columns.stride;
-        if (live && (fe & 3) == 0) {
-            column[slice * a8::kSliceWords + static_cast<int>(half_of) * 4 + fe / 4] = ggml::fast::pack4(code, c1, c2, c3);
-        }
-        if (live && fe == 0 && half_of == 1) { *cluster.map_shared_rank(&partner_sum[te], 0U) = sum; }
-        cluster.sync(); // no access to the other CTA's shared memory follows
-        if (live && fe == 0 && half_of == 0) {
-            reinterpret_cast<float*>(column + a8::scales_offset(kHidden))[slice] = sc.d;
-            if (a8_columns.sums != 0) { column[a8::sums_offset(kHidden) + slice] = sum + partner_sum[te]; }
-        }
+        write_a8_copy<kHidden>(out, te, fe, te < columns, a8_columns, partner_key, partner_sum);
     }
-}
-
-bool q8_rowsplit(const Weight& w) noexcept {
-    return w.qtype == QType::Q8_G32_FP16 && w.layout == QuantLayout::RowSplit && w.qdata != nullptr &&
-           w.scales != nullptr && w.padded_shape[1] % 128 == 0 && w.padded_shape[1] >= w.k;
 }
 
 int bf16_stride(const Weight& w) noexcept { return w.padded_shape[1] >= w.k ? w.padded_shape[1] : w.k; }
@@ -1263,6 +1157,10 @@ void hc_mix_fused(const Tensor& residual, const Tensor& norm_weight, const Weigh
     }
     if (a8.words != nullptr && !hc_mix_fused_a8_supported(norm_weight, residual.ne[1])) {
         throw std::invalid_argument("hyper_connection_mix: an 8-bit copy of x needs 2-16 columns and aligned norm weights");
+    }
+    if (reinterpret_cast<std::uintptr_t>(partials) % 16 == 0 && hc_mix_mma_supported(norm_weight, down, up, x.ne[0], rank)) {
+        hc_mix_mma(residual, norm_weight, down, up, eps, x, inject, partials, stream, a8);
+        return;
     }
     const UpA8Columns columns{a8.words, a8.stride, a8.sums ? 1 : 0};
     const auto run = [&]<int kHidden>() {

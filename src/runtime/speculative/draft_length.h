@@ -21,9 +21,35 @@ struct DraftCalibration {
     // Conditional acceptance of a draft whose probability falls in decile i.
     std::array<double, kBins> accept{};
 
+    // The same of the block's early drafts and of its later ones: a block drafter's later drafts are proposed from
+    // less context, so equal probabilities need not mean equal acceptance. A group's rate counts by its samples
+    // against kPooledSamples of the pooled one, so a bin with few of its own stays at the pooled estimate.
+    static constexpr std::size_t kGroups       = 2;
+    static constexpr std::size_t kEarlyDrafts  = 3;
+    static constexpr double kPooledSamples     = 32.0;
+    static constexpr double kGroupSampleLimit  = 256.0;
+    struct Group {
+        std::array<double, kBins> accept{};
+        std::array<double, kBins> samples{};
+        bool operator==(const Group&) const = default;
+    };
+    std::array<Group, kGroups> groups{};
+    bool by_position = false; // whether rate() reads the groups; observe() keeps them either way
+
     // Each decile's centre: a probability's face value until the request's rounds say otherwise.
     void reset() noexcept {
         for (std::size_t i = 0; i < kBins; ++i) { accept[i] = (static_cast<double>(i) + 0.5) / kBins; }
+        for (Group& group : groups) { group = Group{.accept = accept}; }
+    }
+
+    [[nodiscard]] static std::size_t group(std::size_t position) noexcept { return position < kEarlyDrafts ? 0 : 1; }
+
+    // The acceptance of draft `position` (from 0), given the earlier ones', at `probability`.
+    [[nodiscard]] double rate(float probability, std::size_t position) const noexcept {
+        const std::size_t i = bin(probability);
+        if (!by_position) { return accept[i]; }
+        const Group& own = groups[group(position)];
+        return (own.samples[i] * own.accept[i] + kPooledSamples * accept[i]) / (own.samples[i] + kPooledSamples);
     }
 
     [[nodiscard]] static std::size_t bin(float probability) noexcept {
@@ -36,8 +62,13 @@ struct DraftCalibration {
     void observe(std::span<const float> probabilities, std::uint32_t verified, std::uint32_t accepted,
                  double weight) noexcept {
         for (std::uint32_t j = 0; j < verified && j <= accepted && j < probabilities.size(); ++j) {
-            double& a = accept[bin(probabilities[j])];
-            a         = (1.0 - weight) * a + weight * (j < accepted ? 1.0 : 0.0);
+            const std::size_t i = bin(probabilities[j]);
+            const double kept   = j < accepted ? 1.0 : 0.0;
+            accept[i]           = (1.0 - weight) * accept[i] + weight * kept;
+            // A group's own mean, exponential once it holds kGroupSampleLimit samples.
+            Group& own     = groups[group(j)];
+            own.samples[i] = std::min(own.samples[i] + 1.0, kGroupSampleLimit);
+            own.accept[i] += (kept - own.accept[i]) / own.samples[i];
         }
     }
 
@@ -52,7 +83,7 @@ struct DraftCalibration {
     double reach = 1.0, tokens = 1.0;
     const auto limit = std::min<std::int32_t>(k, static_cast<std::int32_t>(probabilities.size()));
     for (std::int32_t j = 0; j < limit; ++j) {
-        reach *= calibration.accept[DraftCalibration::bin(probabilities[static_cast<std::size_t>(j)])];
+        reach *= calibration.rate(probabilities[static_cast<std::size_t>(j)], static_cast<std::size_t>(j));
         tokens += reach;
     }
     return tokens;
@@ -70,7 +101,7 @@ struct DraftCalibration {
     double best_score = 1.0 / (1.0 + proposal), reach = 1.0, tokens = 1.0;
     const auto limit = std::min<std::int32_t>(most, static_cast<std::int32_t>(probabilities.size()));
     for (std::int32_t k = 1; k <= limit; ++k) {
-        reach *= calibration.accept[DraftCalibration::bin(probabilities[static_cast<std::size_t>(k - 1)])];
+        reach *= calibration.rate(probabilities[static_cast<std::size_t>(k - 1)], static_cast<std::size_t>(k - 1));
         tokens += reach;
         const double score = tokens / (1.0 + proposal + verify + per_draft * k);
         if (score > best_score) {

@@ -72,11 +72,19 @@ __device__ __forceinline__ void boundary(Pack* streams, const Pack* input, const
     const std::size_t base = col * (3 * kThreads) + threadIdx.x;
     const Read reads[]     = {first, second};
 
+    // Every read goes out before the first write, which the compiler would not move one across; the norm weights, immutable, before the wait.
+    Pack weights[N];
+#pragma unroll
+    for (int r = 0; r < N; ++r) { weights[r] = reads[r].weight[threadIdx.x]; }
     pdl::enter();
-    Pack u;
+    Pack u, v, x[3];
     if constexpr (A != Action::Read) { u = input[at]; }
+    if constexpr (A == Action::AddUpdate) { v = extra[at]; }
+    if constexpr (A != Action::Expand) {
+#pragma unroll
+        for (int s = 0; s < 3; ++s) { x[s] = streams[base + s * kThreads]; }
+    }
     if constexpr (A == Action::AddUpdate) {
-        Pack v = extra[at];
 #pragma unroll
         for (int i = 0; i < 4; ++i) { u.pair(i) = __hadd2_rn(u.pair(i), v.pair(i)); }
     }
@@ -109,15 +117,9 @@ __device__ __forceinline__ void boundary(Pack* streams, const Pack* input, const
         }
     }
 
-    Pack x[3];
 #pragma unroll
     for (int s = 0; s < 3; ++s) {
-        const auto offset = base + s * kThreads;
-        if constexpr (A == Action::Expand) {
-            x[s] = u;
-        } else {
-            x[s] = streams[offset];
-        }
+        if constexpr (A == Action::Expand) { x[s] = u; }
         if constexpr (A == Action::Update || A == Action::AddUpdate) {
             const auto retention = broadcast(write.retention[s]);
             const float scale    = __bfloat162float(__ushort_as_bfloat16(write.scale[s]));
@@ -131,7 +133,7 @@ __device__ __forceinline__ void boundary(Pack* streams, const Pack* input, const
                                                               __fmaf_rn(update.y, scale, retained.y));
             }
         }
-        if constexpr (A != Action::Read) { streams[offset] = x[s]; }
+        if constexpr (A != Action::Read) { streams[base + s * kThreads] = x[s]; }
     }
 
     Pack z[N];
@@ -158,13 +160,12 @@ __device__ __forceinline__ void boundary(Pack* streams, const Pack* input, const
     reduce_columns(sums);
 #pragma unroll
     for (int r = 0; r < N; ++r) {
-        Pack weight = reads[r].weight[threadIdx.x];
         Pack out;
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
             const float2 v    = __bfloat1622float2(z[r].pair(i));
             const auto normed = __floats2bfloat162_rn(v.x * sums[r], v.y * sums[r]);
-            out.pair(i)       = __hmul2_rn(normed, weight.pair(i));
+            out.pair(i)       = __hmul2_rn(normed, weights[r].pair(i));
         }
         reads[r].output[at] = out;
     }

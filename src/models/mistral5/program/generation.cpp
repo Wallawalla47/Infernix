@@ -2,6 +2,8 @@
 
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/cast.h"
+#include "infernix/ops/argmax.h"
+#include "infernix/ops/readout_logits.h"
 #include "infernix/ops/screened_head.h"
 #include "infernix/ops/vocabulary_filter.h"
 #include "infernix/ops/embedding.h"
@@ -229,7 +231,7 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
     }
     TrunkCall call{.recurrent = recurrent, .attention = state_.attention, .residency = sources_};
     call.prompt = prompt_math;
-    if (prompt_math) { call.prompt_experts = plan_.prompt_experts; }
+    if (prompt_math) { call.prompt_experts = prompt_experts(n); }
     call.bf16_prompt_mma = plan_.bf16_prompt_mma && prompt_math;
     call.q8_dual_int8 = plan_.q8_dual_int8;
     auto expert_call = expert_.scope();
@@ -241,7 +243,11 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
         const auto staging = borrowed.data ? borrowed : plan_.staging.bind(backing_);
         for (std::size_t i = 0; i < sources_.size(); ++i) {
             auto& source = sources_[i];
-            if (cpu_) { source.cpu = decode ? cpu_->channel(static_cast<int>(i)) : ops::MoeCpuChannel{}; }
+            const bool shared = cpu_ && !decode && n <= cpu_prompt_columns_ && call.prompt_experts == PromptExperts::A16;
+            if (cpu_) {
+                source.cpu = decode ? cpu_->channel(static_cast<int>(i)) : shared ? prompt_channel(i) : ops::MoeCpuChannel{};
+            }
+            source.plan_cost_params = shared ? prompt_costs_device_ : nullptr;
             source.landing_slots = landing_slots;
             source.tail_skip_rank = decode ? plan_.tail_skip_rank : 0;
             // Decode forks only one-pass jobs. The prompt path
@@ -283,6 +289,10 @@ void Program::forward_body(const SparseMqaCall& sparse, std::span<GdpState> recu
         call.source_slots = tree ? plan_.path_slots.bind(backing_).slice(0, 0, batch) : selectors;
         call.records = &records;
     } else if (decode) { call.source_slots = call.destination_slots = selectors; }
+    // Not the experts' second stream: a block's staged pass is submitted before its mixer.
+    const ExpertStream gates{stage_.gates, gates_ready_, gates_done_};
+    if (decode && stage_.gates) { call.gates = &gates; }
+    if (decode && plan_.exchange.bytes) { call.exchange = plan_.exchange.bind(backing_).data; }
     auto hidden = prompt_rows(PromptRows::Hidden, n);
     trunk_forward(model_, ids, call, hidden, nullptr, main_, expert_, device_.execution_view(),
                   experts_beside());
@@ -303,15 +313,18 @@ void Program::decode_head(std::span<const SequenceHandle> rows, int width, runti
     const auto stream = device_.stream;
     const auto hidden = plan_.hidden.bind(backing_).slice(1, 0, n);
     auto logits = plan_.logits.bind(backing_).slice(1, 0, n);
-    support_ = 0;
+    support_ = leads_ = 0;
     bool eligible = n <= ops::kScreenedHeadMaxColumns;
+    bool banned = false;
     bool sampled = plan_.support.region.bytes && n <= kSupportColumns && !plan_.sampled_drafts;
     float margin = 0;
     for (std::size_t i = 0; (eligible || sampled) && i < rows.size(); ++i) {
         const auto& request = lane(rows[i]).options;
         const auto& s = request.sampling;
+        const bool held  = masks && masks->reasoning_ban(i).active();
         const bool plain = !s.presence_penalty && !s.frequency_penalty && request.constraint.empty() &&
-                           !(masks && (masks->constrained(i) || masks->reasoning_ban(i).close >= 0));
+                           !(masks && masks->constrained(i));
+        banned |= held;
         eligible &= plain && s.temperature == 0;
         sampled &= plain && s.temperature > 0 && !s.top_k && s.top_p >= 1 && s.min_p > 0;
         // The rows min_p keeps lie within T log(1 / min_p) of the best logit. The rest is for the screen's error.
@@ -319,6 +332,13 @@ void Program::decode_head(std::span<const SequenceHandle> rows, int width, runti
         sampled &= wanted <= 12.0F && (!i || wanted == margin);
         margin = wanted;
     }
+    // The draw takes a banned token out itself, but the screen's rows reach only so far below it (banned_lead).
+    const auto read_leads = [&] {
+        if (!banned) { return; }
+        auto top = plan_.leads.bind(backing_).slice(0, 0, n);
+        ops::argmax(logits, top, model_.head.n, stream);
+        leads_ = n;
+    };
     if (sampled) {
         const auto& head = model_.head;
         WorkspaceArena work(plan_.sample.bind(backing_));
@@ -329,6 +349,7 @@ void Program::decode_head(std::span<const SequenceHandle> rows, int width, runti
                                    {margin, kSupportRows}, logits, counts, work, stream);
         if (model_.bf16_logits) { ops::round_bf16_in_place(logits, stream); }
         support_ = n;
+        read_leads();
         return;
     }
     if (!eligible) {
@@ -344,10 +365,11 @@ void Program::decode_head(std::span<const SequenceHandle> rows, int width, runti
         ops::screened_head_logits(hidden, {}, head, *model_.target_screen, head.n, {}, logits, work, stream);
     }
     if (model_.bf16_logits) { ops::round_bf16_in_place(logits, stream); }
+    read_leads();
 }
 
 void Program::whole_head(int columns) {
-    support_ = 0;
+    support_ = leads_ = 0;
     auto logits = plan_.logits.bind(backing_).slice(1, 0, columns);
     vocabulary_logits(model_, plan_.hidden.bind(backing_).slice(1, 0, columns), logits, main_, device_.stream);
 }
@@ -371,9 +393,18 @@ Tensor Program::prompt_rows(PromptRows which, int n) const {
 }
 
 int Program::prompt_limit() const noexcept {
-    const bool lent = !plan_.prompt_required ||
-                      (prompt_loans && cache_ && cache_->lendable_bytes() >= plan_.prompt_required);
-    return lent ? plan_.chunk : std::min(plan_.chunk, plan_.resident_columns);
+    const std::uint64_t lendable = prompt_loans && cache_ ? cache_->lendable_bytes() : 0;
+    // Beside lanes that decode a prompt takes its whole chunk too: they wait once for 16,384 columns, not four times for
+    // 4,096, and each of those four calls would bring most of the experts over PCIe again.
+    if (!plan_.prompt_required || lendable >= plan_.prompt_required) { return plan_.chunk; }
+    if (plan_.fallback_columns && lendable >= plan_.fallback_required) { return plan_.fallback_columns; }
+    return std::min(plan_.chunk, plan_.resident_columns);
+}
+
+int Program::pair_limit(const Lane& l) const noexcept {
+    const bool fits = plan_.pair_columns && !l.media && !l.gate.limit() && prompt_loans && cache_ &&
+                      cache_->lendable_bytes() >= plan_.pair_required;
+    return fits ? plan_.pair_columns : 0;
 }
 
 void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, bool head, bool verify,
@@ -383,7 +414,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     const int n = batch * width;
     if (batch < 1 || batch > (paths ? plan_.paths : plan_.lanes) || width < 1 ||
         (verify ? (!decode || !head || width < 2 || width > (paths ? plan_.tree_drafts() : copied ? plan_.ready_drafts() : plan_.drafts) + 1)
-                : (width > plan_.chunk || (decode ? width != 1 : batch != 1)))) {
+                : (width > plan_.prompt_step() || (decode ? width != 1 : batch != 1)))) {
         throw std::logic_error("Mistral 5 generation batch");
     }
     const auto stream = device_.stream;
@@ -399,7 +430,8 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
     // Verification already has packed anchors and proposals on device.
     const PinnedUpload tokens{ids.data, input.data(), ids.bytes()};
     if (decode && !verify) { beside = {&tokens, 1}; }
-    const auto sparse = paths ? path_call(rows.front(), *paths) : page_call(rows, 0, width, verify, 0, 0, beside);
+    const int lead = decode ? width : std::min(width, plan_.chunk); // a pair's first chunk, or the whole call
+    auto sparse = paths ? path_call(rows.front(), *paths) : page_call(rows, 0, lead, verify, 0, 0, beside);
     std::array<GdpState, 32> sequence;
     std::span<GdpState> recurrent = state_.recurrent;
     if (!decode) {
@@ -413,8 +445,18 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
         }
         recurrent = std::span(sequence).first(recurrent.size());
     }
+    std::array<TrunkCall::Segment, 2> pair;
+    if (lead < width) {
+        // In each layer the second chunk starts from the state and the KV the first one leaves.
+        pair[0] = {.first = 0, .columns = lead, .recurrent = recurrent, .sparse = sparse};
+        pair[1] = {.first = lead, .columns = width - lead, .recurrent = recurrent,
+                   .sparse = page_call(rows, lead, width - lead, false, 0, lead)};
+        sparse.batch.width = width;
+        sparse.batch.context_bound = pair[1].sparse.batch.context_bound;
+    }
+    const auto segments = std::span<const TrunkCall::Segment>(pair).first(lead < width ? 2 : 0);
     Tensor embedded = !decode && model_.vision ? image_input(rows.front(), ids) : Tensor{};
-    if (cpu_ && decode) { cpu_->wake(); }
+    if (cpu_ && (decode || n <= cpu_prompt_columns_)) { cpu_->wake(); }
     using Cache = runtime::expert_offload::ExpertResidency;
     Cache::LeaseHold hold;
     // A wide prompt call runs in arenas inside the loan. They go back
@@ -447,24 +489,26 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
         ~AheadSpan() { end(); }
     } ahead{ahead_.get(), stream};
     const bool wide = !decode && n > plan_.resident_columns;
-    if (!decode && cache_ && (wide || (stage_.transfer && n >= 512))) {
+    // A call of 129 columns or more routes to more experts of a bank than the 32 fixed slots hold, so its records come in two
+    // buffers, one filling while the other computes.
+    if (!decode && cache_ && (wide || (stage_.transfer && n > kResidentPromptColumns))) {
         const auto available = cache_->lendable_bytes();
         const auto pitch = cache_->lend_pitch();
         TrunkWorkspace need{};
         if (wide) {
-            need = prompt_workspace_bytes(model_, n, plan_.context, plan_.state.spec.storage, plan_.prompt_experts,
-                                          plan_.bf16_prompt_mma, plan_.q8_dual_int8);
+            need = prompt_workspace_bytes(model_, n, plan_.context, plan_.state.spec.storage, prompt_experts(n),
+                                          plan_.bf16_prompt_mma, plan_.q8_dual_int8, lead < width ? lead : 0);
         }
         const auto scratch = wide ? prompt_loan_bytes(need) + prompt_rows_bytes(n) : 0;
         std::size_t staging = 0;
-        if (stage_.transfer && n >= 512) {
+        if (stage_.transfer && n > kResidentPromptColumns) {
             // Only the full pinned bank uses this stream. All of its
             // frames have the same pitch. After an image window has
             // returned, lend before reserving any landing destinations.
             // Two 128-job buffers won at 512 and 1024 tokens,
             // two 64-job buffers at 2048 and 4096. Fall back to
             // the smaller loan, then the fixed serial buffer.
-            for (int slots = n < 2048 ? 256 : 128; pitch && slots >= 128; slots /= 2) {
+            for (int slots = n >= 512 && n < 2048 ? 256 : 128; pitch && slots >= 128; slots /= 2) {
                 if (slots * pitch + scratch > available) { continue; }
                 staging = slots * pitch;
                 break;
@@ -513,7 +557,7 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
             // them stays on it (advance_replay splits its calls there).
             const bool prompt_math = !decode && l.processed < l.prompt;
             forward_body(sparse, recurrent, decode, head, cache_ ? static_cast<int>(cache_->reserved_per_layer()) : 0,
-                         embedded, staged, probe, prompt_math, copied, {}, paths != nullptr, l.gate.cut(), stock);
+                         embedded, staged, probe, prompt_math, copied, segments, paths != nullptr, l.gate.cut(), stock);
         } catch (...) {
             ahead.end();
             if (hold.get().valid()) {
@@ -528,9 +572,14 @@ void Program::run(std::span<const SequenceHandle> rows, int width, bool decode, 
             throw;
         }
     }
-    support_ = 0;
+    support_ = leads_ = 0;
     if (decode && head && model_.target_screen) { decode_head(rows, width, masks, batch); }
-    if (plan_.drafts && !verify) {
+    if (plan_.drafts && !verify && !segments.empty()) {
+        for (const auto& part : segments) {
+            record_history(rows[0], part.first, part.columns, false,
+                           embedded.data ? embedded.slice(1, part.first, part.columns) : Tensor{}, part.first);
+        }
+    } else if (plan_.drafts && !verify) {
         for (int i = 0; i < batch; ++i) { record_history(rows[i], i * width, width, false, embedded); }
     }
     // All expert branches and the draft history have joined compute. The
@@ -607,6 +656,22 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, bool decode, ru
     std::array<int, kMaxLanes> position{}, failed{};
     const int stride = (vocab + 31) / 32;
     bool full = false;
+    // One prompt's readout, of the logits as the head wrote them: its record lands with the draw below. The lossless
+    // route's, and one beside a step's record, come from the host's copy of the row.
+    const std::span<const TokenId> asked = readout ? std::span<const TokenId>(lane(rows[0]).options.readout_tokens)
+                                                   : std::span<const TokenId>{};
+    const bool read_on_device = readout && lane(rows[0]).options.constraint.empty() && !model_.lossless &&
+                                asked.size() <= static_cast<std::size_t>(ops::kReadoutIds);
+    if (read_on_device) {
+        const auto ids = plan_.read_ids.bind(backing_), count = plan_.read_count.bind(backing_);
+        auto work = plan_.read_work.bind(backing_), record = plan_.read_record.bind(backing_);
+        const int tokens = static_cast<int>(asked.size());
+        upload_pinned_group(std::array<PinnedUpload, 2>{{{ids.data, asked.data(), asked.size_bytes()},
+                                                         {count.data, &tokens, sizeof(tokens)}}}, stream);
+        ops::readout_logits(logits.slice(1, 0, 1), ids, count, vocab, work, record, stream);
+        CUDA_CHECK(cudaMemcpyAsync(read_back_->data(), record.data, (2 + asked.size()) * sizeof(float),
+                                   cudaMemcpyDeviceToHost, stream));
+    }
     for (int i = 0; i < n; ++i) {
         auto& l = lane(rows[i]);
         const auto& s = l.options.sampling;
@@ -642,7 +707,7 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, bool decode, ru
         }
         const auto& constraint = l.options.constraint;
         draws_[i] = {};
-        if (!constraint.empty() || readout) {
+        if (!constraint.empty() || (readout && !read_on_device)) {
             host_logits_.resize(vocab);
             sync();
             CUDA_CHECK(cudaMemcpy(host_logits_.data(), static_cast<const float*>(logits.data) + i * vocab,
@@ -687,15 +752,28 @@ PendingBatch Program::draw(std::span<const SequenceHandle> rows, bool decode, ru
     WorkspaceArena workspace(plan_.sample.bind(backing_));
     ops::sample(logits, out, vocab, configs, positions, decode ? ops::kSamplePurposeDecode : ops::kSamplePurposePrefill,
                 workspace, stream, full);
+    if (!decode) { // while the device computes the prompts' last call and draws
+        for (const auto& s : rows) { index_copies(s.lane, lane(s).processed); }
+    }
     auto* drawn = static_cast<int*>(results_->data());
-    const std::array<PinnedResult, 3> told{{{drawn, out.data, n * sizeof(int)}, {drawn + n, faults.data, n * sizeof(int)},
+    const std::array<PinnedResult, 4> told{{{drawn, out.data, n * sizeof(int)}, {drawn + n, faults.data, n * sizeof(int)},
                                             {drawn + 2 * n, support_ ? plan_.support.bind(backing_).data : nullptr,
-                                             support_ * sizeof(int)}}};
+                                             support_ * sizeof(int)},
+                                            {drawn + 3 * n, leads_ ? plan_.leads.bind(backing_).data : nullptr,
+                                             leads_ * sizeof(int)}}};
     read_results(told);
-    if (support_ && std::any_of(drawn + 2 * n, drawn + 3 * n, [](int kept) { return kept >= kSupportRows; })) {
+    bool cut = support_ && std::any_of(drawn + 2 * n, drawn + 3 * n, [](int kept) { return kept >= kSupportRows; });
+    for (int i = 0; i < leads_; ++i) { cut |= banned_lead(provider->reasoning_ban(i), {drawn + 3 * n + i, 1}, {drawn + i, 1}); }
+    if (cut) {
         // A support may have been cut: the round draws again from the whole head.
         whole_head(n);
         return draw(rows, decode, provider, readout);
+    }
+    if (read_on_device) {
+        const auto* const record = static_cast<const float*>(read_back_->data());
+        readout->top_logprob = record[0];
+        readout->top_token = static_cast<TokenId>(record[1]);
+        readout->logprobs.assign(record + 2, record + 2 + asked.size());
     }
     std::copy_n(drawn, n, result.tokens_.begin());
     std::copy_n(drawn + n, n, failed.begin());

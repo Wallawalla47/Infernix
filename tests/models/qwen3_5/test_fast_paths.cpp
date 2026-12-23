@@ -394,6 +394,13 @@ int main() {
                           q::dflash_auto_ceiling({16, ActivationClass::A16, KvCacheStorage::Int8Group64},
                                                  SpeculativeBackend::DFlash) == 7,
                       "a block round proposes the configuration's block");
+    // Free trees: the NVFP4 27B's DFlash2 rounds of one and two requests; the other drafter and the 35B-A3B verify chains.
+    const q::DFlashTrees trees_27b = q::dflash_trees(int8_24, SpeculativeBackend::DFlash2);
+    failures += check(trees_27b.columns == 16 && trees_27b.long_columns == 8 && trees_27b.long_context == 65536 && trees_27b.rows == 2 &&
+                          trees_27b.batch_columns == 8 &&
+                          q::dflash_trees(int8_24, SpeculativeBackend::DFlash).columns == 0 &&
+                          q::dflash_trees({16, ActivationClass::A16, KvCacheStorage::Int8Group64}, SpeculativeBackend::DFlash2).columns == 0,
+                      "free trees are the NVFP4 27B's with DFlash2");
     failures += check(q::dflash_batch_drafts(int8_24, SpeculativeBackend::DFlash2) == 7 &&
                           q::dflash_batch_drafts({16, ActivationClass::A16, KvCacheStorage::Int8Group64},
                                                  SpeculativeBackend::DFlash) == 0,

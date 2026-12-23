@@ -2,10 +2,17 @@
 // before an ordinary round is timed, long copies where they are accepted and cheap, none where they are rejected or cost
 // more than they give, contexts timed apart, and both rounds still probed while copies win.
 
+#include "runtime/speculative/batch_draft_gate.h"
+#include "runtime/speculative/copy_cooldown.h"
 #include "runtime/speculative/copy_policy.h"
+#include "runtime/speculative/copy_pressure.h"
 
+#include <algorithm>
+#include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
+#include <span>
 #include <stdexcept>
 #include <string>
 
@@ -15,6 +22,137 @@ namespace {
 
 void require(bool ok, const std::string& what) {
     if (!ok) { throw std::runtime_error(what); }
+}
+
+// BatchDraftGate: both kinds of round are timed first, the better one by tokens a millisecond follows, the other is still
+// timed now and then, row counts are apart, and rejected drafts end the drafting.
+void test_batch_gate() {
+    using infernix::runtime::speculative::BatchDraftGate;
+    // Rounds of `rows` requests with acceptance `p` until the gate settled, then the share that drafted.
+    const auto share = [](BatchDraftGate& gate, std::size_t rows, double p, double plain_ms, double drafted_ms) {
+        std::array<double, 8> accepts{};
+        accepts.fill(p);
+        int drafted = 0;
+        for (int i = 0; i < 1024; ++i) {
+            const bool drafts = gate.choose(std::span(accepts).first(rows));
+            gate.observe_round(rows, drafts, drafts ? drafted_ms : plain_ms);
+            drafted += drafts;
+        }
+        return drafted / 1024.0;
+    };
+    BatchDraftGate gate;
+    require(share(gate, 4, 0.7, 20, 26) > 0.97, "drafts that return more than they cost are not made");
+    require(share(gate, 3, 0.2, 20, 26) < 0.03, "drafts that cost more than they return are made");
+    require(std::abs(gate.cost_ms(4, false) - 20) < 1e-9 && std::abs(gate.cost_ms(4, true) - 26) < 1e-9,
+            "a round's cost is not its row count's own");
+    // 4 + sum(p) against 4 rows: the break-even acceptance here is 26/20 - 1 = 0.3.
+    require(share(gate, 4, 0.35, 20, 26) > 0.97 && share(gate, 4, 0.25, 20, 26) < 0.03, "the break-even point is off");
+    // A drafted round that became cheap is found again by the probes.
+    const double cheaper = share(gate, 4, 0.25, 20, 21);
+    require(cheaper > 0.2, "probes do not find a cost that changed: " + std::to_string(cheaper));
+    // One stall does not turn the choice round.
+    gate = {};
+    (void)share(gate, 2, 0.7, 20, 26);
+    gate.observe_round(2, true, 5000);
+    const std::array<double, 2> two{0.7, 0.7};
+    int kept = 0;
+    for (int i = 0; i < 60; ++i) {
+        const bool drafts = gate.choose(two);
+        gate.observe_round(2, drafts, drafts ? 26 : 20);
+        kept += drafts;
+    }
+    require(kept >= 58, "one stalled round ends the drafting");
+    BatchDraftGate::Request request;
+    for (int i = 0; i < 200; ++i) { BatchDraftGate::observe_row(request, i % 4 == 0); }
+    require(request.accept > 0.15 && request.accept < 0.35, "a request's acceptance is not the share it kept");
+    const std::array<double, 1> one{0.0};
+    require(gate.choose(one), "a round of one request is not this gate's");
+}
+
+// CopyPressure: the long cap needs both warm experts and copies kept whole, and either's loss ends it at once or within a
+// few rounds.
+void test_pressure() {
+    using infernix::runtime::speculative::CopyPressure;
+    CopyPressure p(7, 15);
+    require(p.cap() == 7, "a cold cache keeps the usual cap");
+    for (int i = 0; i < 40; ++i) { p.observe_round(1000, 990); }
+    require(p.cap() == 7, "warm experts alone do not lengthen a copy");
+    p.observe_copy(7, 7);
+    require(p.cap() == 7, "nor does one copy kept whole");
+    p.observe_copy(7, 7);
+    require(p.cap() == 15, "two do");
+    p.observe_copy(15, 3);
+    require(p.cap() == 7, "a rejected draft ends it");
+    p.observe_copy(7, 7), p.observe_copy(7, 7);
+    require(p.cap() == 15, "and two whole copies bring it back");
+    p.observe_round(1000, 960); // between the thresholds: no change
+    require(p.cap() == 15, "one round near the threshold changes nothing");
+    int rounds = 0;
+    while (p.cap() == 15 && rounds < 100) { p.observe_round(1000, 700), ++rounds; }
+    require(rounds >= 1 && rounds <= 3, "misses end it within three rounds, not " + std::to_string(rounds));
+    for (int i = 0; i < 40; ++i) { p.observe_round(1000, 955); }
+    require(p.cap() == 7, "it returns only below the lower threshold");
+    for (int i = 0; i < 40; ++i) { p.observe_round(1000, 1000); }
+    require(p.cap() == 15, "where it does return");
+    p.start_request();
+    require(p.cap() == 7, "a new request starts at the usual cap");
+    p.observe_round(0, 0);
+    require(p.miss() < 0.01, "a round that routed nothing is no sample");
+    CopyPressure fixed(7, 7);
+    for (int i = 0; i < 40; ++i) { fixed.observe_round(10, 10), fixed.observe_copy(7, 7); }
+    require(fixed.cap() == 7, "equal caps never change");
+}
+
+// One miss rests nothing (an edit), consecutive ones rest twice as long each up to the limit, a kept copy ends it, and
+// rounds without a copy count the rest down.
+void test_cooldown() {
+    using infernix::runtime::speculative::CopyCooldown;
+    CopyCooldown rest;
+    const auto refused = [&rest] {
+        std::uint32_t rounds = 0;
+        while (!rest.begin_round()) { ++rounds; }
+        return rounds;
+    };
+    require(refused() == 0, "a new request rests");
+    rest.observe(7, 0);
+    require(refused() == 0, "a single miss rests the copies");
+    std::uint32_t expected = 2;
+    for (int miss = 0; miss < 40; ++miss) {
+        rest.observe(7, 0);
+        require(refused() == expected, "consecutive miss " + std::to_string(miss + 2) + " does not rest " + std::to_string(expected));
+        expected = std::min(2 * expected, CopyCooldown::kLongest);
+    }
+    rest.observe(7, 1);
+    rest.observe(7, 0);
+    require(refused() == 0, "a kept copy does not end the misses");
+    rest.observe(0, 0);
+    require(refused() == 0, "a round without copied drafts counts as a miss");
+
+    // Where a copy takes the drafter's round it has to keep what the drafter keeps, or all of its own drafts.
+    rest = {};
+    rest.observe(63, 3, 14);
+    require(refused() == 0, "a single short copy rests the copies");
+    rest.observe(63, 13, 14);
+    require(refused() == 2, "two copies below the drafter do not rest");
+    rest.observe(63, 14, 14);
+    rest.observe(63, 3, 14);
+    require(refused() == 0, "a copy as good as the drafter does not end the misses");
+    rest.observe(5, 5, 14);
+    rest.observe(63, 3, 14);
+    require(refused() == 0, "a short copy kept whole counts as a miss");
+    rest = {};
+    rest.observe(7, 1, 0);
+    rest.observe(7, 1, 0);
+    require(refused() == 0, "without a drafter's mean one kept draft is not enough");
+
+    // Beside a drafter that keeps nearly its whole block, a first copy waits for a long match; behind a good copy any match will do,
+    // and a rest holds back all but the long ones.
+    rest = {};
+    require(rest.admits(true, 12, 8.0F) && !rest.admits(true, 12, 14.0F) && rest.admits(true, 48, 14.0F), "a first copy beside a strong drafter");
+    rest.observe(63, 40, 14);
+    require(rest.admits(true, 4, 14.0F) && !rest.admits(false, 4, 2.0F) && rest.admits(false, 48, 14.0F), "a copy behind a good one");
+    rest.observe(63, 3, 14);
+    require(!rest.admits(true, 47, 14.0F) && rest.admits(true, 12, 2.0F), "a copy behind a miss");
 }
 
 void test_first_round() {
@@ -114,6 +252,9 @@ void test_expected_tokens() {
 
 int main() {
     try {
+        test_cooldown();
+        test_pressure();
+        test_batch_gate();
         test_first_round();
         test_rejected();
         test_accepted();

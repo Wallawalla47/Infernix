@@ -25,7 +25,29 @@ constexpr int kWorkers = 16;
 // drafting between two rounds' expert layers (+2.3 % decode).
 constexpr int kSpins = 1 << 19;
 
-using ProbeRecords = std::span<const std::uint8_t* const>;
+// The widest prompt call the team shares. A prompt call of 30 to 1,500 columns misses hundreds of experts that few of its columns
+// read, 121 us each on the link, while the team, 43 us for one column and 127 for eight, sat idle.
+constexpr int kSharedPromptColumns = 1535;
+static_assert(kSharedPromptColumns <= moe::kMaxCpuCallColumns);
+
+// What a miss costs on either side. The team streams a one-column expert at the memory's speed when it runs alone; beside the
+// link's copies it gets what they leave.
+moe::MissCostParams prompt_costs(double record, double link, double experts, double columns) {
+    const double alone = record * experts, beside = std::max(alone - link, alone / 4);
+    const double one = 1e6 * record / beside, eight = std::max(1e6 * moe::kMaxCpuColumns / columns, one);
+    const double column = (eight - one) / (moe::kMaxCpuColumns - 1);
+    moe::MissCostParams costs{};
+    costs.pcie_expert_us = static_cast<float>(1e6 * record / link);
+    costs.cpu_base_us    = static_cast<float>(one - column);
+    costs.cpu_per_col_us = static_cast<float>(column);
+    return costs;
+}
+
+struct ProbeRecord {
+    const std::uint8_t* record = nullptr;
+    const std::uint8_t* refs   = nullptr; // its row references when its down matrix is in the tall form
+};
+using ProbeRecords = std::span<const ProbeRecord>;
 
 eo::CpuRateReading measure(ProbeRecords records, const eo::CpuPlacement& placement, float clamp, bool a8) {
     // Use the same expert code, team and placement as the live
@@ -35,6 +57,7 @@ eo::CpuRateReading measure(ProbeRecords records, const eo::CpuPlacement& placeme
     constexpr int rounds = 8;
     moe::CpuExpertTeam team({.workers = static_cast<int>(placement.workers), .max_jobs = kJobs,
                              .activation = moe::ExpertActivation::kA16, .mxfp4 = true, .mxfp4_clamp = clamp,
+                             .mxfp4_tall = records.front().refs != nullptr,
                              .shape = moe::kMistral5Shape, .cpus = placement.cpus});
     ScopedThreadCpus pin(placement.cpus.empty() ? 0 : placement.cpus.front());
     std::vector<std::uint16_t> x(hidden * moe::kMaxCpuColumns), y(x.size() * kJobs);
@@ -43,7 +66,9 @@ eo::CpuRateReading measure(ProbeRecords records, const eo::CpuPlacement& placeme
     auto batch = [&](int iteration, int width) {
         for (int j = 0; j < kJobs; ++j) {
             auto& job = jobs[j];
-            job.record = records[(iteration * 131 + j * 37) % records.size()];
+            const auto& probed = records[(iteration * 131 + j * 37) % records.size()];
+            job.record = probed.record;
+            job.refs = probed.refs;
             job.ncols = width;
             job.a8 = a8;
             for (int c = 0; c < width; ++c) {
@@ -75,8 +100,9 @@ eo::CpuRateReading measure(ProbeRecords records, const eo::CpuPlacement& placeme
 eo::SettledCpuRates rates(const EngineOptions& options, std::string identity,
                           const eo::CpuPlacement& placement, ProbeRecords records, float clamp) {
     const auto path = cpu_rate_path(options);
-    // kernels=2: the 2026-12-21 team. A rate saved for an older one no longer describes this one.
-    std::string key = eo::cpu_rate_machine_key() + " | " + identity + "|kernels=2" +
+    // kernels=2: the 2026-12-21 team, 3: over down matrices in the tall form. A rate saved for another one does not
+    // describe this one.
+    std::string key = eo::cpu_rate_machine_key() + " | " + identity + (records.front().refs ? "|kernels=3" : "|kernels=2") +
                       (options.a8_activations ? "|a8-team=" : "|a16-team=") + std::to_string(placement.workers);
     for (auto mask : placement.cpus) { key += "," + std::to_string(mask); }
     const auto prior = path.empty() ? std::nullopt : eo::load_cpu_rate_reference(path, key);
@@ -107,7 +133,7 @@ bool cpu_assist_requested(const EngineOptions& o) {
 }
 
 std::uint64_t cpu_channel_bytes() {
-    return Service::mapped_bytes(moe::kMistral5Shape, kJobs, false) + sizeof(std::uint32_t);
+    return Service::mapped_bytes(moe::kMistral5Shape, kJobs, true) + sizeof(std::uint32_t) + sizeof(moe::MissCostParams);
 }
 
 std::filesystem::path cpu_rate_path(const EngineOptions& o) {
@@ -118,6 +144,7 @@ std::filesystem::path cpu_rate_path(const EngineOptions& o) {
 }
 
 void Program::start_expert_status() {
+    if (expert_error_) { return; }
     expert_error_ = std::make_unique<PinnedHostBuffer>(sizeof(std::uint32_t));
     *static_cast<std::uint32_t*>(expert_error_->data()) = 0;
     void* error = nullptr;
@@ -134,7 +161,7 @@ void Program::start_cpu_assist(const EngineOptions& options, const std::string& 
     for (const auto& layer : model_.layers) {
         if (layer.bank) {
             layers.push_back({.records = reinterpret_cast<const std::uint8_t*>(layer.bank->records),
-                              .record_stride = layer.bank->record_stride});
+                              .record_stride = layer.bank->record_stride, .refs = layer.bank->tall_refs});
         }
     }
     if (layers.empty() || layers.size() != sources_.size() || !placement.workers) {
@@ -142,33 +169,62 @@ void Program::start_cpu_assist(const EngineOptions& options, const std::string& 
     }
     const auto stride = layers.front().record_stride;
     const auto staging = plan_.staging.bind(backing_);
-    std::vector<const std::uint8_t*> records;
+    std::vector<ProbeRecord> records;
     if (tier_) {
         for (std::uint32_t key = 0; key < tier_->keys(); ++key) {
-            if (auto* p = tier_->record(key)) { records.push_back(p); }
+            if (auto* p = tier_->record(key)) { records.push_back({p}); }
         }
     } else {
         for (const auto& layer : layers) {
-            for (int e = 0; e < 512; ++e) { records.push_back(layer.records + e * stride); }
+            for (int e = 0; e < 512; ++e) {
+                records.push_back({layer.records + e * stride,
+                                   layer.refs ? layer.refs + e * std::size_t{moe::kMistral5Shape.hidden} : nullptr});
+            }
         }
     }
     if (records.empty()) { throw std::runtime_error("no resident records for MXFP4 calibration"); }
     // A tier slot may be the last in its allocation. The full bank
     // is contiguous for at least the staging window.
-    const auto link = measure_h2d_bytes_per_second(records.front(), staging.data,
+    const auto link = measure_h2d_bytes_per_second(records.front().record, staging.data,
                                                    tier_ ? stride : staging.bytes, 3);
     const auto cpu = rates(options, identity, placement, records, clamp);
     const auto share = eo::link_share_256(switches, link, cpu.experts, static_cast<double>(stride));
+    // The tier reads an expert that is not in RAM from the SSD first: its prompt calls stay on the GPU. So do those whose experts round
+    // their inputs to MXFP8 (--a8-activations): sharing was measured with 16-bit experts. A prompt call that borrows
+    // no workspace has the exact route's up to kResidentPromptColumns (plan_program).
+    const bool rounded = std::any_of(model_.layers.begin(), model_.layers.end(), [](const auto& layer) { return layer.mxfp8_experts; });
+    const int prompts = tier_ || rounded ? 0 : plan_.prompt_required ? kSharedPromptColumns : std::min(kSharedPromptColumns, kResidentPromptColumns);
     cpu_ = std::make_unique<Service>(std::move(layers), Service::Options{
         .workers = static_cast<int>(placement.workers), .max_jobs = kJobs, .max_columns = kMaxVerifyColumns,
-        .pcie_share = share, .spin_iterations = kSpins, .cpus = placement.cpus, .activation = moe::ExpertActivation::kA16,
+        .pcie_share = share, .wide_from = prompts ? kMaxVerifyColumns + 1 : 0, .wide_jobs = prompts ? moe::kMaxCpuJobs : 0,
+        .spin_iterations = kSpins, .cpus = placement.cpus, .activation = moe::ExpertActivation::kA16,
         .mxfp4 = true, .mxfp4_clamp = clamp, .shape = moe::kMistral5Shape, .records = tier_.get()});
     cpu_->set_reference_rates(cpu.experts, cpu.columns);
+    if (prompts) {
+        prompt_costs_ = std::make_unique<PinnedHostBuffer>(sizeof(moe::MissCostParams));
+        const auto costs = prompt_costs(static_cast<double>(stride), link, cpu.experts, cpu.columns);
+        *static_cast<moe::MissCostParams*>(prompt_costs_->data()) = costs;
+        void* device = nullptr;
+        CUDA_CHECK(cudaHostGetDevicePointer(&device, prompt_costs_->data(), 0));
+        prompt_costs_device_ = static_cast<const moe::MissCostParams*>(device);
+        cpu_prompt_columns_  = prompts;
+        char line[200];
+        std::snprintf(line, sizeof(line), "Mistral 5 prompt calls of up to %d tokens share missing experts with the CPU: link %.0f us, "
+                      "CPU %.0f + %.1f us a column", prompts, costs.pcie_expert_us, costs.cpu_base_us, costs.cpu_per_col_us);
+        expert_diagnostic(DiagnosticLevel::Debug, line);
+    }
     char msg[320];
     std::snprintf(msg, sizeof(msg), "Mistral 5 CPU decode assist, %u workers, %.1f GB/s PCIe, %.0f experts/s, "
                   "%.0f columns/s, %d/256 link share, %s", placement.workers, link / 1.e9, cpu.experts,
                   cpu.columns, share, cpu.note.c_str());
     expert_diagnostic(DiagnosticLevel::Info, msg + cpu.readings_text());
+}
+
+ops::MoeCpuChannel Program::prompt_channel(std::size_t bank) const {
+    auto channel        = cpu_->channel(static_cast<int>(bank));
+    channel.max_columns = cpu_prompt_columns_;
+    channel.wide_from   = 1; // whatever its width: up to wide_jobs experts, the narrow decode cap does not apply
+    return channel;
 }
 
 void Program::check_expert_status() const {

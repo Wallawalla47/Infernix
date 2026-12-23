@@ -5,12 +5,15 @@
 #include "core/tensor.h"
 #include "infernix/ops/inkling2_projections.h"
 #include "infernix/ops/inkling2_visit.h"
+#include "infernix/ops/l2_prefetch.h"
 #include "infernix/ops/linear.h"
+#include "infernix/ops/screened_head.h"
 
 #include <algorithm>
 #include <cstddef>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace infernix::models::inkling2 {
 namespace {
@@ -59,6 +62,35 @@ std::size_t align(std::size_t v) { return (v + 255) / 256 * 256; }
 
 // A matrix of 8-bit weights (Q8_G32_FP16 RowSplit, include/infernix/ops/q8_g32.h).
 bool q8(const Weight& w) { return w.qtype == QType::Q8_G32_FP16 && w.layout == QuantLayout::RowSplit; }
+
+// Blocks of the prefetch of a visit's dense weights. Visits of one / two / four / eight columns took 82 / 91 / 109 / 145 us with 6 of them,
+// 73 / 88 / 107 / 144 with 8, 84 / 92 / 111 / 147 with 12 and 76 / 97 / 115 / 152 without it here (RTX 5090, node timelines, 22 December 2026).
+constexpr int kWeightsAheadBlocks = 8;
+
+// A matrix into L2 whole, by its rows.
+void ask(std::vector<ops::L2Span>& spans, const Weight& w) {
+    if (w.qdata == nullptr) { return; }
+    if (w.qtype == QType::BF16 && w.layout == QuantLayout::Contiguous) {
+        spans.push_back({w.qdata, static_cast<std::size_t>(w.n) * static_cast<std::size_t>(w.k) * 2});
+    } else {
+        ops::append_weight(spans, w);
+    }
+}
+
+// A visit's small matrices: its router and, on a pass with messages, its four gates, each read by a kernel that the others wait for.
+void ask_small(std::vector<ops::L2Span>& spans, const LayerOperands& op, bool messages) {
+    if (messages) {
+        for (const GateOperands& gate : op.gates) {
+            ask(spans, gate.down);
+            ask(spans, gate.forget_gain);
+        }
+    }
+    spans.push_back({op.router, static_cast<std::size_t>(op.bank.experts) * kH * 2});
+}
+
+void ask_inputs(std::vector<ops::L2Span>& spans, const AttentionOperands& a) {
+    for (const Weight* w : {&a.query, &a.relative, &a.gate, &a.sink, &a.key, &a.value, &a.key_taps, &a.value_taps}) { ask(spans, *w); }
+}
 
 // A BF16, bf16_p12 or Q8 matrix as one segment of a fused projection launch.
 void add_segment(ik::ProjectionArgs& args, const Weight& w, std::int32_t input, void* out) {
@@ -175,6 +207,8 @@ void walk_buffers(const TextConfig& c, std::int32_t max_lanes, std::int32_t capa
     add(b.gate_input, 3 * T * 2 * kH * 2), add(b.z, 3 * T * rank * 2);
     if (a8) { add(b.x8, T * a8_column_words() * 4); }
     add(b.final_hidden, row16), add(b.logits, std::size_t{kMaxForwardColumns} * V * 4);
+    add(b.screen, ops::screened_head_workspace_bytes(head_screen_rows(static_cast<std::int32_t>(V)), ops::kScreenedHeadMaxColumns, kHeadScreenPolicy));
+    add(b.screen_counts, ops::kScreenedHeadMaxColumns * 4);
     if (features) { add(b.features, 4 * row16); }
     add(moe_base, moe::workspace_bytes(static_cast<std::int32_t>(c.experts), static_cast<std::int32_t>(c.intermediate),
                                        capacity, activation));
@@ -285,6 +319,8 @@ Forward::Forward(const Parameters& parameters, std::int32_t max_lanes, std::int3
     b_.guess        = moe::carve_workspace(guess_base, static_cast<std::int32_t>(c_.experts),
                                            static_cast<std::int32_t>(c_.intermediate), kGuessColumns);
     side_           = std::make_unique<SideStreams>();
+    screen_work_    = std::make_unique<WorkspaceArena>(DeviceSpan{
+        b_.screen, ops::screened_head_workspace_bytes(head_screen_rows(static_cast<std::int32_t>(c_.vocab_size)), ops::kScreenedHeadMaxColumns, kHeadScreenPolicy)});
     if (p_.lora && !p_.lora->lossless) { lora_ = std::make_unique<LoraForward>(*p_.lora, c_, capacity); }
     // conv_history's descriptors: every visit's four rings.
     std::vector<std::int64_t> rings;
@@ -300,7 +336,8 @@ Forward::SideStreams::SideStreams() {
     try {
         CUDA_CHECK(cudaStreamCreateWithFlags(&guess, cudaStreamNonBlocking));
         CUDA_CHECK(cudaStreamCreateWithFlags(&prefetch, cudaStreamNonBlocking));
-        for (cudaEvent_t* e : {&x, &k2, &guessed, &join_guess, &join_prefetch}) {
+        CUDA_CHECK(cudaStreamCreateWithFlags(&ahead, cudaStreamNonBlocking));
+        for (cudaEvent_t* e : {&x, &k2, &guessed, &experts, &join_guess, &join_prefetch, &join_ahead}) {
             CUDA_CHECK(cudaEventCreateWithFlags(e, cudaEventDisableTiming));
         }
     } catch (...) {
@@ -312,11 +349,11 @@ Forward::SideStreams::SideStreams() {
 Forward::SideStreams::~SideStreams() { release(); }
 
 void Forward::SideStreams::release() noexcept {
-    for (cudaEvent_t* e : {&x, &k2, &guessed, &join_guess, &join_prefetch}) {
+    for (cudaEvent_t* e : {&x, &k2, &guessed, &experts, &join_guess, &join_prefetch, &join_ahead}) {
         if (*e != nullptr) { (void)cudaEventDestroy(*e); }
         *e = nullptr;
     }
-    for (cudaStream_t* s : {&guess, &prefetch}) {
+    for (cudaStream_t* s : {&guess, &prefetch, &ahead}) {
         if (*s != nullptr) { (void)cudaStreamDestroy(*s); }
         *s = nullptr;
     }
@@ -665,6 +702,22 @@ void Forward::visit(std::uint32_t v, const StateView& s, const VisitInputs& in, 
     const std::uint64_t gate_up_bytes =
         moe::gate_up_record_bytes(op.bank.format, kH, static_cast<std::int32_t>(c_.intermediate));
     const std::uint64_t guess_bytes = T == 1 ? op.bank.record_stride : gate_up_bytes;
+    if (!prompt_ && T <= ik::kNarrowColumns) {
+        // The memory falls idle when the last visit's experts end: this visit's W_o into L2, then what the next one reads before its own
+        // experts (31 MB of input projections among it). The experts' weights leave L2 first (their kernels).
+        std::vector<ops::L2Span> spans;
+        if (v == 0) { ask_inputs(spans, op.attention); }
+        ask(spans, op.attention.output);
+        if (v + 1 < c_.visits()) {
+            const LayerOperands& next = p_.layers.at(c_.visit_layer(v + 1));
+            ask_small(spans, next, next.messages && c_.visit_pass(v + 1) > 0);
+            ask_inputs(spans, next.attention);
+        }
+        CUDA_CHECK(cudaEventRecord(side_->experts, stream));
+        CUDA_CHECK(cudaStreamWaitEvent(side_->ahead, side_->experts, 0));
+        ops::l2_prefetch(spans, side_->ahead, kWeightsAheadBlocks);
+        side_->forked_ahead = true;
+    }
     if (v == 0 && wide_conv_) { // before the call's first ring write
         snapshot_history(s, stream);
         mark("conv_history");
@@ -1054,7 +1107,11 @@ void Forward::finish(const StateView& s, const FinalInputs& in, cudaStream_t str
             CUDA_CHECK(cudaEventRecord(side_->join_prefetch, side_->prefetch));
             CUDA_CHECK(cudaStreamWaitEvent(stream, side_->join_prefetch, 0));
         }
-        side_->forked_guess = side_->forked_prefetch = false;
+        if (side_->forked_ahead) {
+            CUDA_CHECK(cudaEventRecord(side_->join_ahead, side_->ahead));
+            CUDA_CHECK(cudaStreamWaitEvent(stream, side_->join_ahead, 0));
+        }
+        side_->forked_guess = side_->forked_prefetch = side_->forked_ahead = false;
     }
 }
 
@@ -1066,6 +1123,11 @@ void Forward::head(std::int32_t first, std::int32_t count, cudaStream_t stream) 
     // The rows go to the buffer's start (row r holds column first + r): a logits row is 8 bytes off 16-byte alignment,
     // so an odd column's own row could not take the head's output.
     const std::uint16_t* x = b_.final_hidden + static_cast<std::size_t>(first) * kH;
+    if (screened_) {
+        screened(x, count, b_.logits, stream);
+        mark("head");
+        return;
+    }
     if (q8(p_.head)) { // ops::linear has no route for Q8 at the head's shape
         ik::ProjectionArgs h{};
         h.columns  = count;
@@ -1085,6 +1147,28 @@ void Forward::head(std::int32_t first, std::int32_t count, cudaStream_t stream) 
     ik::softcap(b_.logits, static_cast<std::int64_t>(count) * c_.vocab_size, c_.final_logit_softcap, bf16_logits_,
                 stream);
     mark("head");
+}
+
+void Forward::screened(const std::uint16_t* x, std::int32_t count, float* out, cudaStream_t stream) {
+    const std::optional<HeadScreen>& screen = p_.model.head_screen();
+    if (!screen) { throw std::logic_error("inkling2 forward: the target's head has no screen"); }
+    const auto V    = static_cast<std::int32_t>(c_.vocab_size);
+    const bool rows = p_.head.qtype == QType::BF16;
+    const Tensor head = rows ? Tensor(const_cast<void*>(p_.head.qdata), DType::BF16, {static_cast<std::int32_t>(kH), V}) : Tensor{};
+    for (std::int32_t from = 0; from < count; from += ops::kScreenedHeadMaxColumns) {
+        const std::int32_t n = std::min(ops::kScreenedHeadMaxColumns, count - from);
+        const Tensor in(const_cast<std::uint16_t*>(x) + static_cast<std::size_t>(from) * kH, DType::BF16, {static_cast<std::int32_t>(kH), n});
+        Tensor logits(out + static_cast<std::size_t>(from) * V, DType::FP32, {V, n}), counts(b_.screen_counts, DType::I32, {n});
+        ops::screened_head_support(in, head, rows ? Weight{} : p_.head, screen->screen, V, kHeadScreenPolicy, logits, counts, *screen_work_, stream);
+    }
+    ik::softcap(out, static_cast<std::int64_t>(count) * V, c_.final_logit_softcap, bf16_logits_, stream);
+}
+
+void Forward::screened_columns(std::int32_t first, std::int32_t count, cudaStream_t stream) {
+    if (first < 0 || count <= 0 || first + count > std::min(columns_, kMaxForwardColumns)) {
+        throw std::invalid_argument("inkling2 forward: screened columns outside the call's logits");
+    }
+    screened(b_.final_hidden + static_cast<std::size_t>(first) * kH, count, b_.logits + static_cast<std::size_t>(first) * c_.vocab_size, stream);
 }
 
 void Forward::head_rows(std::span<const std::int32_t> columns, cudaStream_t stream) {

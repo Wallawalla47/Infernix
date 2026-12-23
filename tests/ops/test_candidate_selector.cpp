@@ -1,6 +1,7 @@
 #include "infernix/ops/candidate_selector.h"
 #include "ops/op_family.h"
 
+#include "ops/candidate_cuts.h"
 #include "ops/op_tester.h"
 #include "core/decode_graph.h"
 
@@ -234,15 +235,19 @@ WalkResult walk_oracle(const std::vector<std::int32_t>& candidate_ids,
                 for (std::int32_t candidate = 1; candidate < kCandidates; ++candidate) {
                     maximum = std::max(maximum, lattice[edge_base + candidate]);
                 }
-                double sum = 0.0;
+                std::array<double, kCandidates> law{};
                 for (std::int32_t candidate = 0; candidate < kCandidates; ++candidate) {
-                    const double probability = std::exp((lattice[edge_base + candidate] - maximum) /
-                                                        configs[batch].temperature);
-                    result.probabilities[candidate_offset(batch, step, candidate)] = probability;
-                    sum += probability;
+                    law[static_cast<std::size_t>(candidate)] =
+                        std::exp((lattice[edge_base + candidate] - maximum) / configs[batch].temperature);
                 }
+                // A cut decided within 1e-5 of the mass could fall the other way in FP32: the fixture's seeds avoid it.
+                result.minimum_decision_margin[batch] =
+                    std::min(result.minimum_decision_margin[batch], 500.0 * cut_law(law, configs[batch]));
+                double sum = 0.0;
+                for (const double p : law) { sum += p; }
                 for (std::int32_t candidate = 0; candidate < kCandidates; ++candidate) {
-                    result.probabilities[candidate_offset(batch, step, candidate)] /= sum;
+                    result.probabilities[candidate_offset(batch, step, candidate)] =
+                        law[static_cast<std::size_t>(candidate)] / sum;
                 }
                 const double uniform =
                     oracle_uniform(configs[batch].seed, base_positions[batch], step);
@@ -297,9 +302,15 @@ WalkResult walk_oracle(const std::vector<std::int32_t>& candidate_ids,
                 double reported = std::exp(lattice[at + selected] - maximum) / sum;
                 if (pilot) {
                     const double temperature = configs[batch].temperature;
+                    std::array<double, kCandidates> law{};
+                    for (std::int32_t c = 0; c < kCandidates; ++c) {
+                        law[static_cast<std::size_t>(c)] = std::exp((lattice[at + c] - maximum) / temperature);
+                    }
+                    result.minimum_decision_margin[batch] =
+                        std::min(result.minimum_decision_margin[batch], 500.0 * cut_law(law, configs[batch]));
                     double sum_t = 0.0, cross = 0.0;
                     for (std::int32_t c = 0; c < kCandidates; ++c) {
-                        const double drawn = std::exp((lattice[at + c] - maximum) / temperature);
+                        const double drawn = law[static_cast<std::size_t>(c)];
                         sum_t += drawn;
                         cross += drawn * std::exp(lattice[at + c] - maximum);
                     }
@@ -314,10 +325,21 @@ WalkResult walk_oracle(const std::vector<std::int32_t>& candidate_ids,
     return result;
 }
 
+// The cuts of the fixture's rows: none, a top-p, a top-k with a top-p of its mass, a min-p with a top-p.
+void set_cuts(std::vector<ops::SamplingConfig>& configs) {
+    for (std::size_t batch = 0; batch < configs.size(); ++batch) {
+        auto& c = configs[batch];
+        c.top_k = batch % 8 == 4 ? 5 : 20;
+        c.top_p = batch % 8 == 2 ? 0.6F : batch % 8 == 4 ? 0.7F : batch % 8 == 6 ? 0.9F : 1.0F;
+        c.min_p = batch % 8 == 6 ? 0.3F : 0.0F;
+    }
+}
+
 std::vector<ops::SamplingConfig> choose_configs(const std::vector<std::int32_t>& candidate_ids,
                                                 const std::vector<double>& lattice,
                                                 const std::vector<std::int32_t>& base_positions) {
     std::vector<ops::SamplingConfig> configs(kMaxBatch);
+    set_cuts(configs);
     for (std::int32_t batch = 0; batch < kMaxBatch; ++batch) {
         if ((batch & 1) != 0) {
             configs[batch].temperature = 0.0F;
@@ -449,14 +471,17 @@ int run(bool ties = false, bool dependent = false) {
             configs[b].temperature = !dependent && (b % 2 == 0) ? 0.75F : 0.0F;
             configs[b].seed        = 1234 + b;
         }
+        set_cuts(configs); // among ties the lower ranks stay
     } else
         configs = choose_configs(candidate_ids, lattice, base_positions);
     std::vector<int> host_counts(kTokenDomain, 7);
     DeviceBuffer counts = to_device(host_counts);
     for (auto& config : configs) {
-        config.top_k             = 1;
-        config.top_p             = 0.01F;
-        config.min_p             = 0.9F;
+        if (config.temperature <= 0.0F) { // the cuts are a sampled row's
+            config.top_k = 1;
+            config.top_p = 0.01F;
+            config.min_p = 0.9F;
+        }
         config.presence_penalty  = 2.0F;
         config.frequency_penalty = 3.0F;
         config.token_counts      = static_cast<int*>(counts.p);

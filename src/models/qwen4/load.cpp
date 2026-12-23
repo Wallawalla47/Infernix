@@ -992,7 +992,8 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
     // lacks its screen.
     // The MTP drafter's proposal head (--lm-head-draft) scores its rows from its screen and rescores the
     // near-best ones exactly (ops::screened_head_top: a row-split q4_g64_fp16 head at the screen kernels'
-    // widths, H 2560 or 2048); its drafts are the exact head's unless the screen misses the best row.
+    // widths, H 2560 or 2048); its drafts are the exact head's unless the screen misses the best row. DFlash2 lists
+    // its candidates from it (ops::screened_head_candidates).
     const auto screenable_proposal = [&] {
         if (!ops::screened_head_width(static_cast<std::int32_t>(out->config.text.hidden_size))) { return false; }
         for (const auto& part : bindings.weights.at(out->weights.proposal->head.index).reference.binding.parts) {
@@ -1004,7 +1005,7 @@ LoadPlan plan_load(const artifact::Reader& reader, LoadOptions options) {
         }
         return true;
     };
-    if (options.proposal_head_screen && out->config.mtp && out->weights.proposal &&
+    if (options.proposal_head_screen && (out->config.mtp || out->config.dflash2) && out->weights.proposal &&
         binder.contains("screen/proposal_head") && screenable_proposal()) {
         out->weights.proposal->screen = bindings.parameter(
             "screen/proposal_head", {out->config.proposal_rows, out->config.text.hidden_size}, {}, QType::Q2_G64_FP16);

@@ -58,6 +58,10 @@ const float kScale   = 1.0f / std::sqrt(static_cast<float>(kKey));
 // most 7.5e-7 (weak decay, T = 33), so its limit is 1e-5.
 constexpr ReductionCriterion kOutCriterion{4.1e-3, 5.0e-6, 5.5e-3};
 constexpr ReductionCriterion kStateCriterion{1.0e-5, 1.0e-5, 3.9e-3};
+// GdpArithmetic::Chunked is the gated delta rule's chunked arithmetic, under its criterion (test_gated_delta_net.cpp's
+// chunked-normalized profile).
+constexpr ReductionCriterion kChunkedOutCriterion{3.5e-3, 5.0e-6, 8.0e-3};
+constexpr ReductionCriterion kChunkedStateCriterion{1.2e-4, 1.0e-5, 9.0e-3};
 // gdp_gating's FP32 gates: gdn_gating's criterion, the same arithmetic (test_gdn_gating.cpp).
 constexpr PointwiseCriterion kGateCriterion{/*absolute=*/1.0e-7, /*relative=*/2.2e-7};
 // The gating projection's rows a column: 24 decay rows, then 72 beta logits (rows h*3 + j).
@@ -189,7 +193,7 @@ gdn_ref::Result oracle(const Inputs& in, int first, int count, const std::vector
 // Per head, so one wrong head is not averaged away: out [64,H,C] columns [first, first + count) of `got` against the
 // oracle's [64,H,count], and a state [128,64,H] against the oracle's final state.
 int compare_out(const std::string& label, const std::vector<double>& got, int first, int count,
-                const std::vector<double>& want) {
+                const std::vector<double>& want, const ReductionCriterion& criterion = kOutCriterion) {
     int failures = 0;
     for (int h = 0; h < kHeads; ++h) {
         std::vector<double> a, b;
@@ -199,18 +203,19 @@ int compare_out(const std::string& label, const std::vector<double>& got, int fi
             a.insert(a.end(), got.begin() + from, got.begin() + from + kValue);
             b.insert(b.end(), want.begin() + to, want.begin() + to + kValue);
         }
-        failures += verify_reduction(label + " out head " + std::to_string(h), a, b, kOutCriterion);
+        failures += verify_reduction(label + " out head " + std::to_string(h), a, b, criterion);
     }
     return failures;
 }
 
-int compare_state(const std::string& label, const std::vector<double>& got, const std::vector<double>& want) {
+int compare_state(const std::string& label, const std::vector<double>& got, const std::vector<double>& want,
+                  const ReductionCriterion& criterion = kStateCriterion) {
     int failures = 0;
     constexpr std::size_t kHead = static_cast<std::size_t>(kKey) * kValue;
     for (int h = 0; h < kHeads; ++h) {
         const std::vector<double> a(got.begin() + h * kHead, got.begin() + (h + 1) * kHead);
         const std::vector<double> b(want.begin() + h * kHead, want.begin() + (h + 1) * kHead);
-        failures += verify_reduction(label + " state head " + std::to_string(h), a, b, kStateCriterion);
+        failures += verify_reduction(label + " state head " + std::to_string(h), a, b, criterion);
     }
     return failures;
 }
@@ -262,7 +267,8 @@ struct Device {
 
 // The direct form over columns [first, first + count) of `device` (C columns in all), state_in -> state_out, out
 // columns written in place.
-void run_direct(const Device& device, int first, int count, void* state_in, void* state_out, void* out) {
+void run_direct(const Device& device, int first, int count, void* state_in, void* state_out, void* out,
+                ops::GdpArithmetic arithmetic = ops::GdpArithmetic::Direct) {
     const auto at = [](const DeviceBuffer& b, std::size_t elements, std::size_t bytes) {
         return static_cast<char*>(b.p) + elements * bytes;
     };
@@ -275,7 +281,7 @@ void run_direct(const Device& device, int first, int count, void* state_in, void
     Tensor o(static_cast<char*>(out) + c * kValue * 2, DType::BF16, {kValue, kHeads, count});
     Tensor s_in(state_in, DType::FP32, {kKey, kValue, kHeads});
     Tensor s_out(state_out, DType::FP32, {kKey, kValue, kHeads});
-    ops::gated_delta_product(q, k, v, g, beta, kScale, s_in, s_out, o, nullptr);
+    ops::gated_delta_product(q, k, v, g, beta, kScale, s_in, s_out, o, nullptr, arithmetic);
 }
 
 std::vector<double> to_double(const std::vector<float>& x) { return {x.begin(), x.end()}; }
@@ -289,21 +295,63 @@ std::vector<std::uint32_t> bits(const std::vector<float>& x) {
 std::size_t state_bytes(int sequences) { return static_cast<std::size_t>(kKey) * kValue * kHeads * sequences * 4; }
 
 // The direct form over T tokens from a state, against the oracle; with `in_place` state_in is state_out.
-int check_direct(int tokens, Pattern pattern, bool in_place, std::uint32_t seed) {
-    const std::string label = "direct T=" + std::to_string(tokens) + " " + name(pattern) + (in_place ? " in-place" : "");
+int check_direct(int tokens, Pattern pattern, bool in_place, std::uint32_t seed,
+                 ops::GdpArithmetic arithmetic = ops::GdpArithmetic::Direct) {
+    const bool chunked      = arithmetic == ops::GdpArithmetic::Chunked;
+    const std::string label = (chunked ? "chunked T=" : "direct T=") + std::to_string(tokens) + " " + name(pattern) +
+                              (in_place ? " in-place" : "");
     const Inputs in = make_inputs(tokens, pattern, seed);
     const std::vector<float> state = make_state(kHeads, pattern, seed + 1);
     const Device device(in);
     DeviceBuffer state_in = to_device_f32(state);
     DeviceBuffer state_out(state_bytes(1));
     DeviceBuffer out(static_cast<std::size_t>(kValue) * kHeads * tokens * 2);
-    run_direct(device, 0, tokens, state_in.p, in_place ? state_in.p : state_out.p, out.p);
+    run_direct(device, 0, tokens, state_in.p, in_place ? state_in.p : state_out.p, out.p, arithmetic);
     cuda_synchronize();
     const gdn_ref::Result want = oracle(in, 0, tokens, state);
     int failures = compare_out(label, from_device_bf16(out, static_cast<std::size_t>(kValue) * kHeads * tokens), 0,
-                               tokens, want.out);
+                               tokens, want.out, chunked ? kChunkedOutCriterion : kOutCriterion);
     failures += compare_state(label, from_device_f32(in_place ? state_in : state_out, state.size()),
-                              want.final_state);
+                              want.final_state, chunked ? kChunkedStateCriterion : kStateCriterion);
+    return failures;
+}
+
+// The chunked arithmetic: a sequence cut at multiples of 16 tokens gives one call's bits (a chunk is 16 steps, so 16 tokens are
+// three whole chunks), and one of fewer than kGdpChunkedMinTokens tokens gives the direct form's.
+int check_chunked_cuts(std::uint32_t seed) {
+    constexpr int kTokens = 229;
+    const Inputs in = make_inputs(kTokens, Pattern::Ordinary, seed);
+    const std::vector<float> state = make_state(kHeads, Pattern::Ordinary, seed + 1);
+    const Device device(in);
+    const std::size_t out_elements = static_cast<std::size_t>(kValue) * kHeads * kTokens;
+    const auto run = [&](const std::vector<int>& calls, ops::GdpArithmetic arithmetic) {
+        DeviceBuffer s = to_device_f32(state);
+        DeviceBuffer o(out_elements * 2);
+        int first = 0;
+        for (const int count : calls) {
+            run_direct(device, first, count, s.p, s.p, o.p, arithmetic);
+            first += count;
+        }
+        cuda_synchronize();
+        return std::pair{from_device<std::uint16_t>(o, static_cast<std::size_t>(kValue) * kHeads * first),
+                         from_device<std::uint32_t>(s, state.size())};
+    };
+    using enum ops::GdpArithmetic;
+    const auto whole = run({kTokens}, Chunked);
+    const auto cut   = run({32, 48, 64, 85}, Chunked);
+    int failures     = verify_exact("chunked cuts out", cut.first, whole.first);
+    failures += verify_exact("chunked cuts state", cut.second, whole.second);
+    const auto again = run({kTokens}, Chunked);
+    failures += verify_exact("chunked repeat out", again.first, whole.first);
+    failures += verify_exact("chunked repeat state", again.second, whole.second);
+    const auto short_direct = run({ops::kGdpChunkedMinTokens - 1}, Direct);
+    const auto short_call   = run({ops::kGdpChunkedMinTokens - 1}, Chunked);
+    failures += verify_exact("short chunked call out", short_call.first, short_direct.first);
+    failures += verify_exact("short chunked call state", short_call.second, short_direct.second);
+    if (run({kTokens}, Direct).second == whole.second) {
+        std::cerr << "chunked cuts: the chunked route gave the direct form's state, so it did not run\n";
+        ++failures;
+    }
     return failures;
 }
 
@@ -1071,6 +1119,17 @@ INFERNIX_OP_TEST(gated_delta_product) {
     }
     failures += check_direct(19, Pattern::Ordinary, true, seed++);
     failures += check_direct(4097, Pattern::Ordinary, true, seed++);
+    // Chunked: every remainder of the 16-step chunks and of the three steps in them, whole and partial last chunks.
+    for (const int tokens : {32, 33, 34, 47, 48, 53, 64, 257}) {
+        failures += check_direct(tokens, Pattern::Ordinary, false, seed++, ops::GdpArithmetic::Chunked);
+    }
+    for (const Pattern pattern : {Pattern::StrongDecay, Pattern::WeakDecay, Pattern::UnitBeta,
+                                  Pattern::NearCollinearKeys, Pattern::ZeroState, Pattern::LargeState}) {
+        failures += check_direct(101, pattern, false, seed++, ops::GdpArithmetic::Chunked);
+    }
+    failures += check_direct(4097, Pattern::Ordinary, true, seed++, ops::GdpArithmetic::Chunked);
+    failures += check_direct(4096, Pattern::WeakDecay, true, seed++, ops::GdpArithmetic::Chunked);
+    failures += check_chunked_cuts(seed++);
     for (const int columns : {1, 8, 257}) { failures += check_gating(columns, Pattern::Ordinary, seed++); }
     for (const Pattern pattern : {Pattern::StrongDecay, Pattern::WeakDecay, Pattern::UnitBeta}) {
         failures += check_gating(33, pattern, seed++);

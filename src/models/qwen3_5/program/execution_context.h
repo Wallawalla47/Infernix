@@ -156,6 +156,9 @@ struct DFlashBatchContext {
     // tree_paths root-to-leaf paths.
     bool tree                = false;
     std::uint32_t tree_paths = 0;
+    // The tree's main chain competes for its columns (ops::SpeculativeTreeShape::free_chain): the round may be narrower than the
+    // drafter's block.
+    bool tree_free = false;
     // An n-gram tree round (an ngram round, tree false): every row verifies the tree row and ancestor
     // masks the host wrote into the ingress (DFlashDecodeIngress::ngram_tree_rows), an n-gram tree or a
     // chain, by tree acceptance; the drafter's proposal stays a chain.

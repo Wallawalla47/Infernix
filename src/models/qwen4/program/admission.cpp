@@ -245,6 +245,7 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
     lane.mtp_cumulative.reset();
     lane.dflash_calibration = dflash_process_calibration_;
     lane.ngram_accept       = kNgramAcceptancePriors;
+    lane.copy_cooldown      = {};
     // A new request's drafter rounds start from the process's (copy_choice), its tree gain from the prior.
     lane.drafter_tokens     = process_drafter_tokens_;
     lane.drafter_columns    = process_drafter_columns_;
@@ -270,8 +271,7 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
     lane.constraint     = b.constraint;
     lane.constraint_round.clear();
     lane.constraint_trace.clear();
-    lane.sampling.token_counts =
-        static_cast<std::int32_t*>(token_counts_.p) + static_cast<std::size_t>(index) * token_domain_;
+    bind_token_counts(lane, index);
     *nonfinite_flag(index)  = 0; // the lane's earlier rounds have completed
     *unpackable_flag(index) = 0;
     lane.sampling.nonfinite = nonfinite_flag(index);

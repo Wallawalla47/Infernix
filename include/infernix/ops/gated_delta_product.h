@@ -39,6 +39,13 @@ struct GdpGating {
  */
 void gdp_gating(const GdpGating& gating, Tensor& g, Tensor& beta, cudaStream_t stream);
 
+/// gated_delta_product's arithmetic. Direct: FP32 fused multiply-adds, a step at a time; a token's bits do not depend on how
+/// calls split the tokens. Chunked: calls of at least kGdpChunkedMinTokens tokens run in chunks of 16 steps from the call's first
+/// token on tensor cores (the gated delta rule's GdnChunkArithmetic::Compensated, under its criterion); shorter calls run
+/// Direct. A sequence cut at multiples of 16 tokens into such calls gives the bits of one call; one cut elsewhere does not.
+enum class GdpArithmetic : std::uint8_t { Direct, Chunked };
+inline constexpr std::int32_t kGdpChunkedMinTokens = 32;
+
 /**
  * Applies the Gated DeltaProduct recurrence independently for each head h (query/key and value heads correspond one to
  * one). Starting from S_h [64 value rows][128 keys], for each token t in increasing order:
@@ -54,7 +61,7 @@ void gdp_gating(const GdpGating& gating, Tensor& g, Tensor& beta, cudaStream_t s
  * and the readout follows the last. Shapes (innermost first), all contiguous: q BF16 [128,H,T]; k BF16 [384,H,T] (a
  * head's three keys in step order, as the checkpoint's `wk` rows h*384 + j*128 + d); v BF16 [192,H,T] (rows
  * h*192 + j*64 + d); g FP32 [H,T], the log decay; beta FP32 [3,H,T] (rows h*3 + j); out BF16 [64,H,T]; states FP32
- * [128,64,H]. `scale` is 1/sqrt(128). The arithmetic is FP32 with the state in registers for the whole call: each
+ * [128,64,H]. `scale` is 1/sqrt(128). The direct arithmetic is FP32 with the state in registers for the whole call: each
  * step's delta and update are explicit FMAs, so a token's bits do not depend on how calls split the tokens, or on the
  * form (gated_delta_product_batch_update runs the same arithmetic). The oracle evaluates the recurrence in FP64 from
  * the represented inputs; the BF16 out is compared with it directly. T may be any positive value. state_in and
@@ -62,7 +69,8 @@ void gdp_gating(const GdpGating& gating, Tensor& g, Tensor& beta, cudaStream_t s
  * programmatic dependents that wait before reading any input.
  */
 void gated_delta_product(const Tensor& q, const Tensor& k, const Tensor& v, const Tensor& g, const Tensor& beta,
-                         float scale, const Tensor& state_in, Tensor& state_out, Tensor& out, cudaStream_t stream);
+                         float scale, const Tensor& state_in, Tensor& state_out, Tensor& out, cudaStream_t stream,
+                         GdpArithmetic arithmetic = GdpArithmetic::Direct);
 
 /**
  * One token of gated_delta_product for B independent state-pool slots, with the same arithmetic. Its gates are

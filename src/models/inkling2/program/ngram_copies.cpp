@@ -142,10 +142,11 @@ PendingBatch ProgramImpl::decode_copy(SequenceHandle sequence, runtime::TokenMas
         dead = mask_dead_[0];
         launch_sample(n, {logit_rows.data(), n}, ops::kSamplePurposeDecode);
     } else if (o_.use_cuda_graph) {
-        verify_graph(index, columns).launch(device_.stream);
+        verify_graph(index, columns, draws_in_graph()).launch(device_.stream);
+        if (!draws_in_graph()) { sample_behind(false, n, {logit_rows.data(), n}); }
     } else {
-        run_decode_call(columns, DraftContext::Commit);
-        launch_sample(n, {logit_rows.data(), n}, ops::kSamplePurposeDecode);
+        run_decode_call(columns, DraftContext::Commit, staged_screened_);
+        sample_behind(staged_screened_, n, {logit_rows.data(), n});
     }
     CUDA_CHECK(cudaEventRecord(round_events_[3], device_.stream));
     finish_sample(n, true);

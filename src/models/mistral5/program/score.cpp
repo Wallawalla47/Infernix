@@ -2,8 +2,10 @@
 
 #include "core/kv_window_rows.h"
 #include "infernix/ops/argmax.h"
+#include "infernix/ops/latent_moe.h"
 #include "infernix/ops/screened_head.h"
 #include "infernix/ops/logits_validity.h"
+#include "infernix/ops/readout_logits.h"
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/vocabulary_filter.h"
 #include "infernix/ops/vocabulary_rejection.h"
@@ -53,14 +55,17 @@ int shared_limit(std::span<const TokenId> tokens, std::uint32_t first, int read_
 } // namespace
 
 TrunkWorkspace prompt_workspace_bytes(const TextTrunk& trunk, int columns, int context, KvCacheStorage storage,
-                                      PromptExperts prompt, bool bf16_prompt_mma, bool q8_dual_int8) {
+                                      PromptExperts prompt, bool bf16_prompt_mma, bool q8_dual_int8, int widest_segment) {
     // Replayed tokens run decode's kernels, the prompt's own its wide ones.
-    auto bytes = trunk_workspace_bytes(trunk, columns, context, storage, prompt, false, q8_dual_int8);
+    auto bytes = trunk_workspace_bytes(trunk, columns, context, storage, prompt, false, q8_dual_int8, widest_segment);
     if (bf16_prompt_mma) {
-        const auto wide = trunk_workspace_bytes(trunk, columns, context, storage, prompt, true, q8_dual_int8);
+        const auto wide = trunk_workspace_bytes(trunk, columns, context, storage, prompt, true, q8_dual_int8, widest_segment);
         bytes = {std::max(bytes.main, wide.main), std::max(bytes.experts, wide.experts)};
     }
-    if (trunk.draft) { bytes.main = std::max(bytes.main, mtp_history_workspace_bytes(trunk.draft->stem, columns)); }
+    if (trunk.draft) {
+        const int history = widest_segment ? std::min(columns, widest_segment) : columns;
+        bytes.main = std::max(bytes.main, mtp_history_workspace_bytes(trunk.draft->stem, history));
+    }
     return bytes;
 }
 
@@ -100,7 +105,7 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
     if (plan.generation && options.speculative.ngram_draft_tokens) {
         plan.copies = static_cast<int>(options.speculative.ngram_draft_tokens);
         plan.copy_match = options.speculative.ngram_min_match;
-        if (plan.copies > kMaxDrafts || plan.lanes < 1 || plan.lanes > kMaxLanes || trunk.lossless) {
+        if (plan.copies > kMaxCopies || plan.lanes < 1 || plan.lanes > kMaxLanes || trunk.lossless) {
             throw std::invalid_argument("invalid Mistral 5 copy layout");
         }
     }
@@ -117,8 +122,9 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
                                            trunk.lossless && options.kv_cache == KvCacheStorage::BFloat16,
                                            elastic_pages});
     if (elastic_pages) {
-        // A lone lane backs 16K tokens at first. Its other pages are expert frames until a request needs them.
-        const int first = plan.lanes == 1 ? std::min(plan.pages_per_lane, 256) : plan.pages_per_lane;
+        // Each lane backs 16K tokens at first, all of them at most one context. The other pages are expert frames until a
+        // request needs them.
+        const int first = std::min(plan.pages_per_lane, 256 * plan.lanes);
         plan.kv_base_pages = std::min(physical_pages, static_cast<std::uint32_t>(first + plan.shadow_pages()));
     }
     LayoutBuilder b;
@@ -143,11 +149,26 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
     auto scratch = trunk_workspace_bytes(trunk, resident, plan.context, options.kv_cache, plan.prompt_experts,
                                          plan.bf16_prompt_mma, plan.q8_dual_int8);
     if (resident < columns) {
-        plan.prompt_required = prompt_loan_bytes(prompt_workspace_bytes(trunk, plan.chunk, plan.context,
-                                                                         options.kv_cache, plan.prompt_experts,
-                                                                         plan.bf16_prompt_mma, plan.q8_dual_int8)) +
-                               prompt_rows_bytes(plan.chunk) +
-                               kPromptStagingSlots * record;
+        const auto loan = [&](int width) {
+            return prompt_loan_bytes(prompt_workspace_bytes(trunk, width, plan.context, options.kv_cache, plan.prompt_experts,
+                                                            plan.bf16_prompt_mma, plan.q8_dual_int8)) +
+                   prompt_rows_bytes(width) + kPromptStagingSlots * record;
+        };
+        plan.prompt_required = loan(plan.chunk);
+        if (plan.chunk > kFallbackPromptColumns) {
+            plan.fallback_columns  = kFallbackPromptColumns;
+            plan.fallback_required = loan(kFallbackPromptColumns);
+        }
+        // A4 experts' kernels go by the call's width, and a gate probe ends a call of its own.
+        if (plan.generation && plan.lanes == 1 && plan.chunk == kMaxPrefillChunk && plan.context > plan.chunk &&
+            !plan.dynamic_ablation && plan.prompt_experts != PromptExperts::A4) {
+            plan.pair_columns  = std::min(2 * plan.chunk, plan.context);
+            plan.pair_required = prompt_loan_bytes(prompt_workspace_bytes(trunk, plan.pair_columns, plan.context,
+                                                                          options.kv_cache, plan.prompt_experts,
+                                                                          plan.bf16_prompt_mma, plan.q8_dual_int8,
+                                                                          plan.chunk)) +
+                                 prompt_rows_bytes(plan.pair_columns) + kPromptStagingSlots * record;
+        }
         narrow = scratch.experts;
         if (plan.lanes == 1 && plan.drafts >= 3) {
             // A verification this wide stages its records beside
@@ -208,6 +229,7 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
     if (plan.generation) {
         const int lanes = plan.lanes, vocab = trunk.head.n, batch = plan.batch_rows();
         plan.rows = b.add_tensor(DType::I32, {batch}, 256, "execution rows");
+        if (!trunk.lossless) { plan.exchange = b.add(ops::latent_front_exchange_bytes(), 256, "expert front exchange"); }
         if (plan.paths) { plan.path_slots = b.add_tensor(DType::I32, {plan.paths}, 256, "paths' state slot"); }
         if (plan.paths && !plan.state.windows.empty()) {
             plan.held_bytes = kv_window_rows_bytes(plan.paths * (plan.tree_drafts() + 1), 1);
@@ -215,7 +237,7 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         }
         plan.slots = b.add_tensor(DType::I32, {lanes}, 256, "state slots");
         // A verification call also carries a step-major draft map.
-        const auto mapped = std::max({columns, lanes * (2 * plan.drafts + 1), 2 * plan.copies + 1, plan.decode_columns()});
+        const auto mapped = std::max({plan.columns(), lanes * (2 * plan.drafts + 1), 2 * plan.copies + 1, plan.decode_columns()});
         plan.locations = b.add_tensor(DType::I32, {mapped}, 256, "positions");
         plan.append = b.add_tensor(DType::I32, {mapped}, 256, "append slots");
         const auto outputs = plan.decode_columns();
@@ -226,6 +248,10 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         plan.counts = b.add_tensor(DType::I32, {vocab, lanes}, 256, "generated token counts");
         plan.masks = b.add_tensor(DType::I32, {(vocab + 31) / 32, outputs}, 256, "legal tokens");
         plan.nonfinite = b.add_tensor(DType::I32, {batch}, 256, "non-finite flags");
+        plan.read_ids = b.add_tensor(DType::I32, {ops::kReadoutIds, 1}, 256, "readout tokens");
+        plan.read_count = b.add_tensor(DType::I32, {1}, 256, "readout count");
+        plan.read_work = b.add_tensor(DType::FP32, {ops::kReadoutTileWords * ops::readout_tiles(vocab), 1}, 256, "readout tiles");
+        plan.read_record = b.add_tensor(DType::FP32, {ops::kReadoutRecord, 1}, 256, "readout record");
         if (plan.window() && plan.state.flag_bytes) {
             plan.packed_failures = b.add_tensor(DType::I32, {outputs}, 256, "verification KV failures");
         }
@@ -243,6 +269,7 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
         }
         if (trunk.target_screen) {
             plan.support = b.add_tensor(DType::I32, {kSupportColumns}, 256, "screened support of a draw");
+            plan.leads = b.add_tensor(DType::I32, {ops::kScreenedHeadMaxColumns}, 256, "top rows of a screened head");
             const int packed = trunk.head.qtype == QType::BF16_P12 ? trunk.head.k : 0;
             sample = std::max(sample, ops::screened_head_workspace_bytes(vocab, std::min(outputs, kSupportColumns),
                                                                          {12.0F, kSupportRows}, packed));
@@ -303,6 +330,9 @@ ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
                 vocab, 1, window, 1, batch));
         }
         plan.sample = b.add(sample, 256, "sampler");
+        if (options.context_cache.enabled && plan.state.windows.empty()) {
+            plan.capture_stage = b.add(plan.prefix_image_bytes(), 256, "snapshot on its way to the Host");
+        }
         plan.bytes = b.finish(256);
         return plan;
     }
@@ -336,7 +366,7 @@ std::size_t ProgramLayout::device_bytes() const {
 Program::Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& device)
     : model_(trunk), plan_(std::move(plan)), device_(device), arena_(plan_.bytes),
       backing_{arena_.p, arena_.bytes}, main_(plan_.main.bind(backing_)), expert_(plan_.experts.bind(backing_)),
-      ready_(device), done_(device) {
+      ready_(device), done_(device), gates_ready_(device), gates_done_(device) {
     if (trunk.vision) { vision_events_.emplace(device); }
     if (plan_.dynamic_ablation && plan_.generation) {
         if (!trunk.gate) { throw std::logic_error("missing Nano ablation gate"); }
@@ -347,6 +377,10 @@ Program::Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& devi
     arena_.copy_from_host(sequence.data(), plan_.positions.region.bytes, plan_.positions.region.offset);
     const std::vector<std::byte> ones(plan_.every_key.region.bytes, std::byte{0xff});
     arena_.copy_from_host(ones.data(), ones.size(), plan_.every_key.region.offset);
+    if (plan_.exchange.bytes) {
+        const std::vector<std::byte> missing(plan_.exchange.bytes, std::byte{0xff});
+        arena_.copy_from_host(missing.data(), missing.size(), plan_.exchange.offset);
+    }
     if (!plan_.generation) {
         arena_.copy_from_host(sequence.data(), plan_.pages.region.bytes, plan_.pages.region.offset);
     }
@@ -377,7 +411,9 @@ Program::Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& devi
         pool_.emplace(pages, plan_.state.page_bundle());
         if (kv_) { pool_->set_backed_pages(kv_->base_pages()); }
         results_ = std::make_unique<PinnedHostBuffer>(
-            (2 * (plan_.decode_columns() + plan_.batch_rows()) + kSupportColumns + 4 * kMaxDrafts) * sizeof(int));
+            (2 * (plan_.decode_columns() + plan_.batch_rows()) + kSupportColumns +
+             ops::kScreenedHeadMaxColumns + 4 * kMaxDrafts) * sizeof(int));
+        read_back_ = std::make_unique<PinnedHostBuffer>(ops::kReadoutRecord * sizeof(float));
         if (const auto shadows = static_cast<std::uint32_t>(plan_.shadow_pages())) {
             auto permit = pool_->reserve(shadows);
             if (!permit) { throw std::logic_error("no pages for Mistral 5 side paths"); }
@@ -386,6 +422,7 @@ Program::Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& devi
         lanes_.resize(plan_.lanes);
         masks_.resize(plan_.masks.region.bytes / 4);
         if (plan_.copies) {
+            copy_pressure_ = {std::min(plan_.copies, kMaxDrafts), plan_.copies};
             // Each index holds a whole context, up to 2^20 tokens.
             const auto tokens = std::min(std::size_t{1} << 20, std::bit_ceil(static_cast<std::size_t>(plan_.context) + 64));
             for (int i = 0; i < plan_.lanes; ++i) {
@@ -399,6 +436,8 @@ Program::Program(const TextTrunk& trunk, ProgramLayout plan, DeviceContext& devi
         src.staging_slots = plan_.staging_slots;
         src.staging_base = static_cast<std::uint8_t*>(plan_.staging.bind(backing_).data);
     }
+    // The front of a decode call reports a value that never came (latent_front), whoever computes the experts.
+    if (plan_.exchange.bytes) { start_expert_status(); }
 }
 
 MemorySummary Program::memory_summary() const {

@@ -180,7 +180,7 @@ namespace {
 struct Offsets {
     std::size_t job_records, cpu_flags, cpu_call, tiles, pass_tiles;
     std::size_t h_blocks, x_plane;                      // W4A4
-    std::size_t x_limbs, h_rows, x_emax, h_emax, job_ctas; // W4A16
+    std::size_t x_limbs, h_rows, x_emax, h_emax, job_ctas, job_lines; // W4A16
     std::size_t x_terms_plane, x_row_scale, x_slot_entries, h_terms_plane, h_row_scale; // W4A16 two-term A4
     std::size_t lossless;                              // kLossless
     std::size_t x_acts, h_acts, ring_jobs, ring_counters; // the narrow ring (ring_call)
@@ -258,6 +258,7 @@ Offsets offsets(const ExpertShape& shape, std::int32_t max_jobs, std::int32_t en
         o.x_emax  = take(t * sizeof(std::int32_t));
         o.h_emax  = take(e * sizeof(std::int32_t));
         o.job_ctas = take(j * sizeof(std::uint32_t));
+        if (shape == kMistral5Shape) { o.job_lines = take(job_line_words(j) * sizeof(std::uint32_t)); }
         // The MXFP8 wide routes at a block-FP8 bank's geometry also encode every token's x as MXFP8 terms (the
         // workspace does not know the bank kind: an NVFP4 W4A16 bank there leaves the plane unused under kA8).
         o.has_fp8_a8 = fp8_a8_route(wide_a16) && fp8_shape(shape);
@@ -714,6 +715,7 @@ ExpertsWorkspace carve_experts_workspace(void* base, const ExpertShape& shape, s
         w.x_emax  = reinterpret_cast<std::int32_t*>(p + o.x_emax);
         w.h_emax  = reinterpret_cast<std::int32_t*>(p + o.h_emax);
         w.job_ctas = reinterpret_cast<std::uint32_t*>(p + o.job_ctas);
+        if (shape == kMistral5Shape) { w.job_lines = reinterpret_cast<std::uint32_t*>(p + o.job_lines); }
         if (o.has_fp8_a8) { w.x_terms_plane = reinterpret_cast<std::uint8_t*>(p + o.x_terms_plane); }
     } else {
         w.h_blocks = reinterpret_cast<canon::A4Block*>(p + o.h_blocks);

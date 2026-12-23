@@ -234,6 +234,16 @@ void ProgramImpl::charge_commit(std::span<const SequenceHandle> rows, Clock::tim
     }
 }
 
+void ProgramImpl::keep_proposer(Lane& lane) noexcept {
+    if (lane.proposer) {
+        try {
+            if (kept_proposers_.size() >= options_.max_concurrency) { kept_proposers_.erase(kept_proposers_.begin()); }
+            kept_proposers_.push_back(std::move(lane.proposer));
+        } catch (...) {} // no memory for the list: the index goes
+    }
+    lane.proposer.reset();
+}
+
 void ProgramImpl::release(std::uint32_t index) noexcept {
     Lane& lane = lanes_[index];
     if (continuing_calls_ != 0) {
@@ -275,7 +285,7 @@ void ProgramImpl::release(std::uint32_t index) noexcept {
     lane.history.shrink_to_fit();
     lane.rope = {};
     if (lane.vision) { vision_release(lane); }
-    lane.proposer.reset();
+    keep_proposer(lane);
     lane.readout.clear();
     lane.constraint.reset();
     lane.prompt.reset();
@@ -320,29 +330,38 @@ std::uint32_t ProgramImpl::kv_grow_pages() const noexcept {
 }
 
 void ProgramImpl::reset_slot(std::uint32_t slot) {
-    const cudaStream_t s = device_.stream;
+    // One launch: a driver call a range held a cold prompt's binding for about 80 of them (Qwen4-35B-A3B).
+    std::vector<DeviceRange> cleared;
+    cleared.reserve(2ULL * c_.gdn_layers + 2ULL * c_.attention_layers + 3U);
     for (std::uint32_t l = 0; l < c_.gdn_layers; ++l) {
-        Tensor conv      = gdn_->conv_slot(l, static_cast<std::int32_t>(slot));
-        Tensor recurrent = gdn_->recurrent_slot(l, static_cast<std::int32_t>(slot));
-        CUDA_CHECK(cudaMemsetAsync(conv.data, 0, conv.bytes(), s));
-        CUDA_CHECK(cudaMemsetAsync(recurrent.data, 0, recurrent.bytes(), s));
+        for (const Tensor& state : {gdn_->conv_slot(l, static_cast<std::int32_t>(slot)),
+                                    gdn_->recurrent_slot(l, static_cast<std::int32_t>(slot))}) {
+            cleared.push_back({state.data, state.bytes()});
+        }
     }
     const std::size_t ple_bytes = static_cast<std::size_t>(width_) * span_ * 2;
-    CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(ple_backing_.p) + slot * ple_bytes, 0, ple_bytes, s));
+    cleared.push_back({static_cast<std::byte*>(ple_backing_.p) + slot * ple_bytes, ple_bytes});
     const auto lanes            = static_cast<std::size_t>(options_.max_concurrency);
     const std::size_t tail_bytes = static_cast<std::size_t>(di_) * (r_ - 1) * 2;
     for (std::uint32_t l = 0; l < c_.attention_layers + (mtp_ ? 1U : 0U); ++l) {
-        CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(tails_backing_.p) + (l * lanes + slot) * tail_bytes, 0,
-                                   tail_bytes, s));
+        cleared.push_back({static_cast<std::byte*>(tails_backing_.p) + (l * lanes + slot) * tail_bytes, tail_bytes});
         if (window_geometry_.present()) { // the window's tags: no earlier history's row is read
             const std::size_t tags = window_geometry_.lane_bytes(4);
-            CUDA_CHECK(cudaMemsetAsync(static_cast<std::byte*>(window_backing_.p) +
-                                           window_geometry_.plane_offset(l, 4) + slot * tags,
-                                       0, tags, s));
+            cleared.push_back({static_cast<std::byte*>(window_backing_.p) + window_geometry_.plane_offset(l, 4) + slot * tags,
+                               tags});
         }
     }
-    CUDA_CHECK(cudaMemsetAsync(static_cast<std::int32_t*>(token_counts_.p) + slot * static_cast<std::size_t>(token_domain_),
-                               0, 4ULL * token_domain_, s));
+    zero_device_ranges(cleared, device_.stream);
+}
+
+void ProgramImpl::bind_token_counts(Lane& lane, std::uint32_t index) {
+    const bool penalties     = lane.sampling.presence_penalty != 0.0F || lane.sampling.frequency_penalty != 0.0F;
+    lane.sampling.token_counts =
+        penalties ? static_cast<std::int32_t*>(token_counts_.p) + static_cast<std::size_t>(index) * token_domain_
+                            : nullptr;
+    if (lane.sampling.token_counts != nullptr) {
+        CUDA_CHECK(cudaMemsetAsync(lane.sampling.token_counts, 0, 4ULL * token_domain_, device_.stream));
+    }
 }
 
 void ProgramImpl::read_ngram_to(Lane& lane, std::int32_t count, std::byte* out) {

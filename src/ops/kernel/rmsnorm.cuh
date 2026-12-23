@@ -296,16 +296,23 @@ __launch_bounds__(512) __global__
 inline constexpr std::int32_t kRmsPreloadMinD = 8192;
 inline constexpr std::int32_t kRmsPreloadMaxD = 16384;
 
-// The generic kernel's reduction: the 256 per-thread sums by a fixed shared tree, then the inverse
-// RMS. Every thread of the CTA calls it with the kernel's 256-float scratch.
-__device__ __forceinline__ float rmsnorm_generic_inv(float sum, float* scratch, std::int32_t d, float eps) {
-    scratch[threadIdx.x] = sum;
+// A 256-thread CTA's sum by a fixed tree, returned to every thread: threads 128 apart first, then 64, 32, 16, 8, 4, 2
+// and 1. The first three levels join one lane's values over the eight warps, which each lane reads after the one
+// barrier; the other five are a warp's shuffles (a + b is b + a, so every lane ends on lane 0's bits).
+// Every thread of the CTA calls it with the kernel's 256-float scratch, which no later call may reuse.
+__device__ __forceinline__ float rmsnorm_tree_sum(float value, float* scratch) {
+    scratch[threadIdx.x] = value;
     __syncthreads();
-    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
-        if (threadIdx.x < stride) { scratch[threadIdx.x] += scratch[threadIdx.x + stride]; }
-        __syncthreads();
-    }
-    return rsqrtf(scratch[0] / static_cast<float>(d) + eps);
+    const float* of = scratch + (threadIdx.x & 31U); // this lane's value of warp w at of[32 w]
+    float sum = ((of[0] + of[128]) + (of[64] + of[192])) + ((of[32] + of[160]) + (of[96] + of[224]));
+#pragma unroll
+    for (int offset = 16; offset >= 1; offset >>= 1) { sum += __shfl_xor_sync(0xffffffffU, sum, offset); }
+    return sum;
+}
+
+// The generic kernel's reduction: the 256 per-thread sums by the fixed tree, then the inverse RMS.
+__device__ __forceinline__ float rmsnorm_generic_inv(float sum, float* scratch, std::int32_t d, float eps) {
+    return rsqrtf(rmsnorm_tree_sum(sum, scratch) / static_cast<float>(d) + eps);
 }
 
 // Functional fallback outside the aligned fast domains. It intentionally favors a simple complete

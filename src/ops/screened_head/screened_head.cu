@@ -34,6 +34,7 @@
 #include "ops/common/bytes.cuh"
 #include "ops/common/memory.cuh"
 #include "ops/common/mma.cuh"
+#include "ops/linear/bf16_p12/bf16_p12_kernels.cuh"
 
 #include <cuda_bf16.h>
 #include <cuda_fp16.h>
@@ -59,7 +60,7 @@ constexpr int kScreenThreads = kScreenWarps * 32;
 constexpr int kItemRows      = 16;               // one m16 row tile
 static_assert(kScreenThreads == 128);
 
-// The geometry of a head width: 3,072 (Nano), 2,560 (Flash-Next) or 2,048 (Qwen4-35B-A3B). Every kernel below
+// The geometry of a head width: 3,072 (Nano), 2,560 (Flash-Next), 2,304 (Inkling 2 Mini) or 2,048 (Qwen4-35B-A3B). Every kernel below
 // takes it as a template parameter and names the constants it reads locally.
 template <int Hidden>
 struct ScreenWidth {
@@ -77,7 +78,9 @@ struct ScreenWidth {
 };
 using Width3072 = ScreenWidth<3072>;
 using Width2560 = ScreenWidth<2560>;
+using Width2304 = ScreenWidth<2304>;
 using Width2048 = ScreenWidth<2048>;
+static_assert(Width2304::kHidden == kScreenedGemvHidden);
 
 template <int Tiles>
 __host__ __device__ constexpr int screen_columns() {
@@ -104,7 +107,8 @@ constexpr int screen_shared_bytes() {
            (reuse_stage<W, Tiles> ? 0 : sums);
 }
 static_assert(screen_shared_bytes<Width3072, 1>() <= 101376 && screen_shared_bytes<Width3072, 2>() == 98560);
-static_assert(screen_shared_bytes<Width2560, 2>() <= 101376 && screen_shared_bytes<Width2048, 2>() <= 101376,
+static_assert(screen_shared_bytes<Width2560, 2>() <= 101376 && screen_shared_bytes<Width2304, 2>() <= 101376 &&
+                  screen_shared_bytes<Width2048, 2>() <= 101376,
               "the screen kernel's ring and columns fit one CTA");
 
 struct ScreenParams {
@@ -114,9 +118,11 @@ struct ScreenParams {
     std::int32_t rows;          // R, a multiple of 16
     std::int32_t valid_rows;
     std::int32_t columns;       // T
-    float* logits;              // [R, T] (the logits form)
+    std::int32_t logit_rows;    // the logits' column length: R, or fewer over a screen padded to whole items
+    float* logits;              // [logit_rows, T] (the logits form)
     float2* lists;              // [T][grid][kListLength]: (score, row bits)
     float2* partials;           // [T][grid]: (max, sum of exp(score - max)) (the top form)
+    const std::int32_t* draw = nullptr; // ScreenedHeadDraw::word (the logits form)
 };
 
 // The column's quantized int8 copy in the MMA's K order. Inside each 16-weight word of a code row,
@@ -207,6 +213,8 @@ __global__ void __launch_bounds__(kScreenThreads, 1) screen_kernel(ScreenParams 
         cp_commit();
     }
     pdl::enter_streaming();
+    // A draw's call (ScreenedHeadDraw) stores no estimate: only the rescored rows take part.
+    [[maybe_unused]] const bool drawing = Logits && p.draw != nullptr && __ldcg(p.draw) != 0;
     quantize_columns<W, Tiles>(p, xq, xs);
 
     // Thread `tid` keeps, per tile, the best rows (descending) and the softmax partial of one (row slot, column)
@@ -288,7 +296,9 @@ __global__ void __launch_bounds__(kScreenThreads, 1) screen_kernel(ScreenParams 
             const float v = ((partial[e] + partial[kItemRows * C + e]) + partial[2 * kItemRows * C + e]) +
                             partial[3 * kItemRows * C + e];
             if (column >= p.columns) { continue; }
-            if constexpr (Logits) { p.logits[static_cast<std::size_t>(column) * p.rows + row] = v; }
+            if constexpr (Logits) {
+                if (row < p.logit_rows) { p.logits[static_cast<std::size_t>(column) * p.logit_rows + row] = drawing ? negative_infinity() : v; }
+            }
             if (row >= p.valid_rows) { continue; }
             list_insert(best[nt], best_row[nt], v, row);
             if constexpr (Softmax) {
@@ -400,7 +410,54 @@ __device__ __forceinline__ float q8_row(const std::int8_t* codes, const __half* 
     return warp_butterfly(sum);
 }
 
+// A head of BF16 rows as ops::linear's decode GEMV sums them: the rows themselves, or packed (bf16_p12's planes).
+struct GemvRows {
+    const bf16* rows                  = nullptr; // [R][K], or null:
+    const uint2* codes                = nullptr; // [R][K / 8]
+    const std::uint32_t* nibbles      = nullptr; // [R][K / 8]
+    const unsigned* words             = nullptr; // [R + 1]
+    const unsigned* escapes           = nullptr;
+};
+
+// Row `row` times `x` (global or shared): every load leaves before the first sum.
+template <class W>
+__device__ __forceinline__ float gemv_row(const GemvRows& head, std::int64_t row, const bf16* x, int lane) {
+    constexpr int kHidden = W::kHidden, kChunks = kHidden / 8 / 32;
+    uint4 w[kChunks];
+    if (head.rows != nullptr) {
+        const auto* from = reinterpret_cast<const uint4*>(head.rows + row * kHidden) + lane;
+#pragma unroll
+        for (int i = 0; i < kChunks; ++i) { w[i] = __ldg(from + 32 * i); }
+    } else {
+        const std::int64_t base = row * (kHidden / 8) + lane;
+        uint2 code[kChunks];
+        std::uint32_t nibbles[kChunks];
+#pragma unroll
+        for (int i = 0; i < kChunks; ++i) {
+            code[i]    = __ldg(head.codes + base + 32 * i);
+            nibbles[i] = __ldg(head.nibbles + base + 32 * i);
+        }
+        const detail::P12Row own = detail::p12_row(head.words, row);
+#pragma unroll
+        for (int i = 0; i < kChunks; ++i) { w[i] = detail::p12_decode_chunk(code[i], nibbles[i], own, lane + 32 * i, head.escapes); }
+    }
+    float sum = 0.0f;
+#pragma unroll
+    for (int i = 0; i < kChunks; ++i) {
+        const uint4 xp = *reinterpret_cast<const uint4*>(x + (lane + 32 * i) * 8);
+        const bf16* wv = reinterpret_cast<const bf16*>(&w[i]);
+        const bf16* xv = reinterpret_cast<const bf16*>(&xp);
+#pragma unroll
+        for (int j = 0; j < 8; ++j) { sum = fmaf(__bfloat162float(wv[j]), __bfloat162float(xv[j]), sum); }
+    }
+    return warp_butterfly(sum);
+}
+
 // ---- The top form's selection, rescore and ranks (one CTA per column)
+
+// What screened_top_kernel gives: log-probabilities of rounded q4 logits (screened_head_top), or the logits themselves and the mapped rows
+// (screened_head_candidates) over a q4 head or BF16 rows.
+enum class TopForm { Logprobs, RawQ4, RawGemv };
 
 struct TopParams {
     const bf16* x;
@@ -416,8 +473,9 @@ struct TopParams {
     std::int32_t ranks;
     std::int32_t* rows_out;  // [ranks, T]
     float* logprobs_out;     // [ranks, T]
-    const std::int32_t* row_ids;
+    const std::int32_t* row_ids; // null in the raw forms: the rows are the ids
     std::int32_t* tokens;
+    GemvRows gemv{};             // RawGemv's head
 };
 
 // The normalizer's tail rows, those at their screen scores, stand for their exact logits at s + v / 2:
@@ -442,9 +500,11 @@ struct TopShared {
     float picked_value[kScreenedHeadMaxRanks];
 };
 
-template <class W>
+// The raw forms are ranked by the logit itself, which they return beside the mapped row, without a normalizer.
+template <class W, TopForm Form>
 __global__ void __launch_bounds__(kSelectThreads) screened_top_kernel(TopParams p) {
     constexpr int kHidden = W::kHidden;
+    constexpr bool Raw    = Form != TopForm::Logprobs;
     __shared__ TopShared<W> s;
     const int tid = static_cast<int>(threadIdx.x), lane = tid & 31, warp = tid >> 5;
     const int column = static_cast<int>(blockIdx.x);
@@ -457,15 +517,20 @@ __global__ void __launch_bounds__(kSelectThreads) screened_top_kernel(TopParams 
                               p.ranks, p.cap, s.select);
     __syncthreads();
     for (int e = warp; e < n; e += kSelectWarps) {
-        const float v = q4_row<W>(p.codes, p.scales, s.select.rows[e], p.padded_k, s.x, lane);
+        float v;
+        if constexpr (Form == TopForm::RawGemv) {
+            v = gemv_row<W>(p.gemv, s.select.rows[e], s.x, lane);
+        } else {
+            v = q4_row<W>(p.codes, p.scales, s.select.rows[e], p.padded_k, s.x, lane);
+        }
         if (lane == 0) {
-            s.rounded[e] = __bfloat162float(__float2bfloat16_rn(v)); // the logit argmax and top_logprobs read
+            s.rounded[e] = Raw ? v : __bfloat162float(__float2bfloat16_rn(v)); // the logit argmax and top_logprobs read
             s.taken[e]   = 0;
         }
     }
     __syncthreads();
     if (warp == 0) {
-        // The ranks among the rescored rows: the larger BF16 logit, on ties the lower row. The first four are
+        // The ranks among the rescored rows: the larger (BF16) logit, on ties the lower row. The first four are
         // taken whatever p.ranks and marked apart from later ones, so the normalizer's residual rows (and with
         // it every log-probability) do not depend on the ranks a call asks for.
         for (int j = 0; j < max(p.ranks, kTailResidualBest); ++j) {
@@ -498,6 +563,14 @@ __global__ void __launch_bounds__(kSelectThreads) screened_top_kernel(TopParams 
         }
     }
     __syncthreads();
+    if constexpr (Raw) {
+        if (tid < p.ranks) {
+            const std::size_t at = static_cast<std::size_t>(column) * p.ranks + tid;
+            p.rows_out[at]       = p.row_ids != nullptr ? p.row_ids[s.picked[tid]] : s.picked[tid];
+            p.logprobs_out[at]   = s.picked_value[tid];
+        }
+        return;
+    }
     // The log-normalizer: the CTAs' partials over every row at its screen score, with the rescored
     // rows' screen terms swapped for their exact BF16 logits and the rest raised by exp(v / 2).
     float top = s.picked_value[0];
@@ -564,14 +637,21 @@ struct ListParams {
     std::int32_t* entries; // [T][cap]
     std::int32_t* counts;  // [T]
     std::int32_t ranks = 1;
+    // ScreenedHeadDraw: under a nonzero word the margin, ranks and `cap` rows of a draw; else at most own_cap rows.
+    const std::int32_t* draw  = nullptr;
+    std::int32_t own_cap      = 0;
+    float draw_margin         = 0.0F;
+    std::int32_t draw_ranks   = 1;
 };
 
 __global__ void __launch_bounds__(kSelectThreads) screened_list_kernel(ListParams p) {
     __shared__ SelectShared s;
     const int tid = static_cast<int>(threadIdx.x), column = static_cast<int>(blockIdx.x);
     pdl::enter();
-    const int n = select_rows(p.lists + static_cast<std::size_t>(column) * p.grid * kListLength, p.grid, p.margin,
-                              p.ranks, p.cap, s);
+    const bool drawing = p.draw != nullptr && __ldcg(p.draw) != 0;
+    const int limit    = p.draw == nullptr || drawing ? p.cap : p.own_cap;
+    const int n        = select_rows(p.lists + static_cast<std::size_t>(column) * p.grid * kListLength, p.grid,
+                                     drawing ? p.draw_margin : p.margin, drawing ? p.draw_ranks : p.ranks, limit, s);
     __syncthreads();
     // Every slot holds a row (the tail repeats the first), so a gathered tile reads only valid rows. A column
     // without a finite score lists none: its slots name row 0.
@@ -604,6 +684,30 @@ __global__ void __launch_bounds__(kSelectThreads) q8_rescore_kernel(Q8RescorePar
     if (column >= p.columns || i >= __ldcg(p.counts + column)) { return; }
     const int row = __ldcg(p.entries + e);
     const float v = q8_row<W>(p.codes, p.scales, row, p.padded_k, p.x + static_cast<std::size_t>(column) * kHidden, lane);
+    if (lane == 0) { p.logits[static_cast<std::size_t>(column) * p.vocab_rows + row] = v; }
+}
+
+// The listed rows of a head of BF16 rows in the decode GEMV's sums, a warp a row.
+struct GemvRescoreParams {
+    const bf16* x;
+    GemvRows head;
+    std::int32_t vocab_rows;
+    std::int32_t columns;
+    std::int32_t cap;
+    const std::int32_t* entries;
+    const std::int32_t* counts;
+    float* logits;
+};
+
+template <class W>
+__global__ void __launch_bounds__(kSelectThreads) gemv_rescore_kernel(GemvRescoreParams p) {
+    const int lane = static_cast<int>(threadIdx.x) & 31;
+    const int e    = static_cast<int>(blockIdx.x) * kSelectWarps + (static_cast<int>(threadIdx.x) >> 5);
+    pdl::enter();
+    const int column = e / p.cap, i = e % p.cap;
+    if (column >= p.columns || i >= __ldcg(p.counts + column)) { return; }
+    const int row = __ldcg(p.entries + e);
+    const float v = gemv_row<W>(p.head, row, p.x + static_cast<std::size_t>(column) * W::kHidden, lane);
     if (lane == 0) { p.logits[static_cast<std::size_t>(column) * p.vocab_rows + row] = v; }
 }
 
@@ -659,12 +763,18 @@ __global__ void __launch_bounds__(kSelectThreads) rows_rescore_kernel(RowsRescor
 
 // ---- Host side
 
-// Every element -infinity, sixteen bytes a store.
-__global__ void nothing_kernel(float* logits, std::int64_t packs) {
+// Every element -infinity: sixteen aligned bytes a store, those of both ends by themselves.
+__global__ void nothing_kernel(float* logits, std::int64_t count) {
     const std::int64_t stride = static_cast<std::int64_t>(gridDim.x) * blockDim.x;
+    const std::int64_t lead   = static_cast<std::int64_t>(reinterpret_cast<std::uintptr_t>(logits) / sizeof(float) % 4);
     const float none = negative_infinity();
-    for (std::int64_t i = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x; i < packs; i += stride) {
-        reinterpret_cast<float4*>(logits)[i] = make_float4(none, none, none, none);
+    for (std::int64_t i = blockIdx.x * static_cast<std::int64_t>(blockDim.x) + threadIdx.x; 4 * i < lead + count; i += stride) {
+        const std::int64_t first = 4 * i - lead;
+        if (first >= 0 && first + 4 <= count) {
+            *reinterpret_cast<float4*>(logits + first) = make_float4(none, none, none, none);
+        } else {
+            for (std::int64_t j = max(first, std::int64_t{0}); j < min(first + 4, count); ++j) { logits[j] = none; }
+        }
     }
 }
 
@@ -683,7 +793,7 @@ void validate_policy(const ScreenedHeadPolicy& policy) {
 void validate_x(const Tensor& x) {
     require(x.data != nullptr && x.dtype == DType::BF16 && x.is_contiguous() && screened_head_width(x.ne[0]) &&
                 x.ne[2] == 1 && x.ne[3] == 1 && x.ne[1] >= 1 && x.ne[1] <= kScreenedHeadMaxColumns && aligned16(x.data),
-            "x must be contiguous, aligned BF16 [3072, 2560 or 2048 by T] with T in [1, 16]");
+            "x must be contiguous, aligned BF16 [3072, 2560, 2304 or 2048 by T] with T in [1, 16]");
 }
 
 void validate_screen(const Weight& screen, std::int32_t hidden) {
@@ -701,9 +811,25 @@ void with_width(std::int32_t hidden, F&& body) {
         body(Width3072{});
     } else if (hidden == Width2560::kHidden) {
         body(Width2560{});
+    } else if (hidden == Width2304::kHidden) {
+        body(Width2304{});
     } else {
         body(Width2048{});
     }
+}
+
+// A head of BF16 rows [V, hidden], contiguous or bf16_p12, under a screen of `rows` rows: V rounded up to whole items.
+GemvRows gemv_rows(const Weight& head, std::int32_t rows, std::int32_t hidden) {
+    const bool packed = head.qtype == QType::BF16_P12 && head.layout == QuantLayout::P12Rows;
+    require((packed || (head.qtype == QType::BF16 && head.layout == QuantLayout::Contiguous)) && head.n <= rows &&
+                rows < head.n + kItemRows && head.k == hidden &&
+                head.qdata != nullptr && aligned16(head.qdata),
+            "the head must be bf16_p12 or contiguous BF16 rows [R, K] matching the screen");
+    if (!packed) { return {.rows = static_cast<const bf16*>(head.qdata)}; }
+    return {.codes   = static_cast<const uint2*>(head.qdata),
+            .nibbles = static_cast<const std::uint32_t*>(head.qhigh),
+            .words   = static_cast<const unsigned*>(head.scales),
+            .escapes = static_cast<const unsigned*>(head.escapes)};
 }
 
 // One CTA per SM, at most kMaxGrid: fixed per device, so a column's lists do not depend on the call.
@@ -764,6 +890,7 @@ ScreenParams screen_params(const Tensor& x, const Weight& screen, std::int32_t v
             .rows       = screen.n,
             .valid_rows = valid_rows,
             .columns    = x.ne[1],
+            .logit_rows = screen.n,
             .logits     = nullptr,
             .lists      = static_cast<float2*>(scratch.lists.data),
             .partials   = static_cast<float2*>(scratch.partials.data)};
@@ -790,6 +917,7 @@ void screened_head_top(const Tensor& x, const Weight& head, const Weight& screen
     validate_policy(policy);
     validate_x(x);
     const std::int32_t hidden = x.ne[0];
+    require(hidden != kScreenedGemvHidden, "the top form serves q4 proposal heads (widths 3,072, 2,560 and 2,048)");
     validate_screen(screen, hidden);
     const std::int32_t T = x.ne[1], R = screen.n;
     require(head.qtype == QType::Q4_G64_FP16 && head.layout == QuantLayout::RowSplit && head.n == R &&
@@ -813,7 +941,8 @@ void screened_head_top(const Tensor& x, const Weight& head, const Weight& screen
     const Scratch scratch = allocate_scratch(workspace, T, policy.rescored);
     const int grid      = screen_grid(R / kItemRows);
     with_width(hidden, [&](auto width) {
-        run_screen<decltype(width), false, true>(screen_params(x, screen, valid_rows, scratch), grid, stream);
+        using W = decltype(width);
+        if constexpr (W::kHidden != kScreenedGemvHidden) { run_screen<W, false, true>(screen_params(x, screen, valid_rows, scratch), grid, stream); }
     });
     const TopParams top{.x            = static_cast<const bf16*>(x.data),
                         .codes        = static_cast<const std::uint8_t*>(head.qdata),
@@ -831,8 +960,61 @@ void screened_head_top(const Tensor& x, const Weight& head, const Weight& screen
                         .row_ids      = mapped ? static_cast<const std::int32_t*>(row_ids.data) : nullptr,
                         .tokens       = mapped ? static_cast<std::int32_t*>(tokens.data) : nullptr};
     with_width(hidden, [&](auto width) {
-        CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kSelectThreads), 0, stream},
-                                        screened_top_kernel<decltype(width)>, top));
+        using W = decltype(width);
+        if constexpr (W::kHidden != kScreenedGemvHidden) {
+            CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kSelectThreads), 0, stream}, screened_top_kernel<W, TopForm::Logprobs>, top));
+        }
+    });
+}
+
+void screened_head_candidates(const Tensor& x, const Weight& head, const Weight& screen, const ScreenedHeadPolicy& policy,
+                              const Tensor& row_ids, Tensor& candidate_ids, Tensor& candidate_scores,
+                              WorkspaceArena& workspace, cudaStream_t stream) {
+    validate_policy(policy);
+    validate_x(x);
+    const std::int32_t hidden = x.ne[0];
+    validate_screen(screen, hidden);
+    const std::int32_t T = x.ne[1], R = screen.n;
+    const bool gemv = hidden == kScreenedGemvHidden;
+    require(gemv || (head.qtype == QType::Q4_G64_FP16 && head.layout == QuantLayout::RowSplit && head.n == R &&
+                     head.k == hidden && head.padded_shape[1] % 64 == 0 && head.padded_shape[1] >= hidden &&
+                     head.qhigh == nullptr && head.qdata != nullptr && head.scales != nullptr && aligned16(head.qdata)),
+            "the head must be a row-split q4_g64_fp16 [R, K] matching the screen");
+    constexpr std::int32_t kRanks = kScreenedTopkCandidates;
+    const auto listed = [&](const Tensor& t, DType dtype) {
+        return t.data != nullptr && t.dtype == dtype && t.is_contiguous() && t.ne[0] == kRanks && t.ne[1] == T &&
+               t.ne[2] == 1 && t.ne[3] == 1;
+    };
+    require(listed(candidate_ids, DType::I32) && listed(candidate_scores, DType::FP32),
+            "the candidates must be contiguous I32 / FP32 [16, T]");
+    require(row_ids.data == nullptr || (row_ids.dtype == DType::I32 && row_ids.numel() == R), "row_ids must be I32 [R] or empty");
+    const GemvRows gemv_head = gemv ? gemv_rows(head, R, hidden) : GemvRows{};
+    auto scope            = workspace.scope();
+    const Scratch scratch = allocate_scratch(workspace, T, policy.rescored);
+    const int grid        = screen_grid(R / kItemRows);
+    ScreenParams params   = screen_params(x, screen, gemv ? head.n : R, scratch);
+    params.partials       = nullptr;
+    const TopParams top{.x            = static_cast<const bf16*>(x.data),
+                        .codes        = gemv ? nullptr : static_cast<const std::uint8_t*>(head.qdata),
+                        .scales       = gemv ? nullptr : static_cast<const __half*>(head.scales),
+                        .padded_k     = head.padded_shape[1],
+                        .lists        = static_cast<const float2*>(scratch.lists.data),
+                        .partials     = nullptr,
+                        .grid         = grid,
+                        .columns      = T,
+                        .margin       = policy.margin,
+                        .cap          = policy.rescored,
+                        .ranks        = kRanks,
+                        .rows_out     = static_cast<std::int32_t*>(candidate_ids.data),
+                        .logprobs_out = static_cast<float*>(candidate_scores.data),
+                        .row_ids      = static_cast<const std::int32_t*>(row_ids.data),
+                        .tokens       = nullptr,
+                        .gemv         = gemv_head};
+    with_width(hidden, [&](auto width) {
+        using W = decltype(width);
+        run_screen<W, false, false>(params, grid, stream);
+        constexpr TopForm form = W::kHidden == kScreenedGemvHidden ? TopForm::RawGemv : TopForm::RawQ4;
+        CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kSelectThreads), 0, stream}, screened_top_kernel<W, form>, top));
     });
 }
 
@@ -841,12 +1023,22 @@ namespace {
 // screened_head_logits, or with `support` (its counts) screened_head_support.
 void rescored_logits(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,
                      std::int32_t valid_rows, const ScreenedHeadPolicy& policy, Tensor& logits, const Tensor* support,
-                     WorkspaceArena& workspace, cudaStream_t stream) {
+                     WorkspaceArena& workspace, cudaStream_t stream, const ScreenedHeadDraw* draw = nullptr) {
     validate_policy(policy);
+    const std::int32_t cap = draw != nullptr ? draw->policy.rescored : policy.rescored;
+    if (draw != nullptr) {
+        validate_policy(draw->policy);
+        require(support == nullptr && draw->word.data != nullptr && draw->word.dtype == DType::I32 && draw->word.numel() == 1 &&
+                    cap >= policy.rescored && draw->ranks >= 1 && draw->ranks <= cap,
+                "a draw needs an I32 [1] word, at least the call's rescored rows and ranks within them");
+    }
     validate_x(x);
     const std::int32_t hidden = x.ne[0];
     validate_screen(screen, hidden);
-    const std::int32_t T = x.ne[1], R = screen.n;
+    const std::int32_t T = x.ne[1], items_rows = screen.n;
+    // The head's rows: the screen's, or at the GEMV's width up to fifteen fewer.
+    const bool padded    = hidden == kScreenedGemvHidden && logits.ne[0] > items_rows - kItemRows && logits.ne[0] < items_rows;
+    const std::int32_t R = padded ? logits.ne[0] : items_rows;
     const bool rows_bf16 = bf16_head.data != nullptr;
     const bool packed    = !rows_bf16 && head.qtype == QType::BF16_P12;
     if (rows_bf16) {
@@ -867,16 +1059,18 @@ void rescored_logits(const Tensor& x, const Tensor& bf16_head, const Weight& hea
                 logits.ne[1] == T && logits.ne[2] == 1 && logits.ne[3] == 1,
             "logits must be contiguous FP32 [R, T]");
     require(support == nullptr || (support->data != nullptr && support->dtype == DType::I32 && support->is_contiguous() &&
-                                   support->numel() == T && aligned16(logits.data)),
-            "counts must be contiguous I32 [T], logits aligned");
+                                   support->numel() == T),
+            "counts must be contiguous I32 [T]");
     auto scope            = workspace.scope();
-    const Scratch scratch = allocate_scratch(workspace, T, policy.rescored);
-    const int grid        = screen_grid(R / kItemRows);
+    const Scratch scratch = allocate_scratch(workspace, T, cap);
+    const int grid        = screen_grid(items_rows / kItemRows);
     ScreenParams params   = screen_params(x, screen, valid_rows, scratch);
+    params.logit_rows     = R;
     params.partials       = nullptr;
+    params.draw           = draw != nullptr ? static_cast<const std::int32_t*>(draw->word.data) : nullptr;
     if (support != nullptr) {
         // Before the screen, which waits for it: the rescore's stores come after both.
-        nothing_kernel<<<512, 256, 0, stream>>>(static_cast<float*>(logits.data), logits.numel() / 4);
+        nothing_kernel<<<512, 256, 0, stream>>>(static_cast<float*>(logits.data), logits.numel());
         CUDA_CHECK(cudaGetLastError());
         with_width(hidden, [&](auto width) { run_screen<decltype(width), false, false>(params, grid, stream); });
     } else {
@@ -886,26 +1080,44 @@ void rescored_logits(const Tensor& x, const Tensor& bf16_head, const Weight& hea
     const ListParams list{.lists   = static_cast<const float2*>(scratch.lists.data),
                           .grid    = grid,
                           .margin  = policy.margin,
-                          .cap     = policy.rescored,
+                          .cap     = cap,
                           .entries = static_cast<std::int32_t*>(scratch.entries.data),
-                          .counts  = static_cast<std::int32_t*>(support ? support->data : scratch.counts.data)};
+                          .counts  = static_cast<std::int32_t*>(support ? support->data : scratch.counts.data),
+                          .ranks   = 1,
+                          .draw    = params.draw,
+                          .own_cap = policy.rescored,
+                          .draw_margin = draw != nullptr ? draw->policy.margin : 0.0F,
+                          .draw_ranks  = draw != nullptr ? draw->ranks : 1};
     CUDA_CHECK(pdl::launch_consumer({dim3(T), dim3(kSelectThreads), 0, stream}, screened_list_kernel, list));
-    if (rows_bf16) {
-        detail::screened_head::bf16_rescore(x, bf16_head.data, R, T, list.entries, list.counts, policy.rescored,
+    if (hidden == kScreenedGemvHidden && (rows_bf16 || packed)) {
+        const GemvRescoreParams rescore{.x          = static_cast<const bf16*>(x.data),
+                                        .head       = rows_bf16 ? GemvRows{.rows = static_cast<const bf16*>(bf16_head.data)}
+                                                              : gemv_rows(head, items_rows, hidden),
+                                        .vocab_rows = R,
+                                        .columns    = T,
+                                        .cap        = cap,
+                                        .entries    = list.entries,
+                                        .counts     = list.counts,
+                                        .logits     = static_cast<float*>(logits.data)};
+        const int warps = T * cap;
+        CUDA_CHECK(pdl::launch_consumer({dim3((warps + kSelectWarps - 1) / kSelectWarps), dim3(kSelectThreads), 0, stream},
+                                        gemv_rescore_kernel<Width2304>, rescore));
+    } else if (rows_bf16) {
+        detail::screened_head::bf16_rescore(x, bf16_head.data, R, T, list.entries, list.counts, cap,
                                             static_cast<float*>(logits.data), false, stream);
     } else if (packed) {
         // Every entry is a row of the head (screened_list_kernel), so the gather reports no fault.
-        const std::int32_t listed = T * policy.rescored;
+        const std::int32_t listed = T * cap;
         const Tensor ids(scratch.entries.data, DType::I32, {listed});
         Tensor rows = workspace.alloc(DType::BF16, {hidden, listed}, 256);
         embedding(ids, head, rows, stream);
-        detail::screened_head::bf16_rescore(x, rows.data, R, T, list.entries, list.counts, policy.rescored,
+        detail::screened_head::bf16_rescore(x, rows.data, R, T, list.entries, list.counts, cap,
                                             static_cast<float*>(logits.data), true, stream);
     } else if (detail::projection_q8_mma_route_supported(R, hidden, head.padded_shape[1], T)) {
         detail::projection_q8_mma_listed(
             static_cast<const bf16*>(x.data), hidden, head.padded_shape[1], T, R,
             static_cast<const std::int8_t*>(head.qdata), static_cast<const __half*>(head.scales), list.entries,
-            list.counts, policy.rescored, static_cast<float*>(logits.data), stream);
+            list.counts, cap, static_cast<float*>(logits.data), stream);
     } else {
         const Q8RescoreParams q8{.x          = static_cast<const bf16*>(x.data),
                                  .codes      = static_cast<const std::int8_t*>(head.qdata),
@@ -913,11 +1125,11 @@ void rescored_logits(const Tensor& x, const Tensor& bf16_head, const Weight& hea
                                  .padded_k   = head.padded_shape[1],
                                  .vocab_rows = R,
                                  .columns    = T,
-                                 .cap        = policy.rescored,
+                                 .cap        = cap,
                                  .entries    = list.entries,
                                  .counts     = list.counts,
                                  .logits     = static_cast<float*>(logits.data)};
-        const int warps = T * policy.rescored;
+        const int warps = T * cap;
         with_width(hidden, [&](auto width) {
             CUDA_CHECK(pdl::launch_consumer(
                 {dim3((warps + kSelectWarps - 1) / kSelectWarps), dim3(kSelectThreads), 0, stream},
@@ -930,8 +1142,8 @@ void rescored_logits(const Tensor& x, const Tensor& bf16_head, const Weight& hea
 
 void screened_head_logits(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,
                           std::int32_t valid_rows, const ScreenedHeadPolicy& policy, Tensor& logits,
-                          WorkspaceArena& workspace, cudaStream_t stream) {
-    rescored_logits(x, bf16_head, head, screen, valid_rows, policy, logits, nullptr, workspace, stream);
+                          WorkspaceArena& workspace, cudaStream_t stream, const ScreenedHeadDraw* draw) {
+    rescored_logits(x, bf16_head, head, screen, valid_rows, policy, logits, nullptr, workspace, stream, draw);
 }
 
 void screened_head_support(const Tensor& x, const Tensor& bf16_head, const Weight& head, const Weight& screen,

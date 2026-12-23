@@ -8,10 +8,6 @@ namespace {
 using lora_a16::Mma;
 } // namespace
 
-template void launch_nvfp4_a16_mma_lora<Mma<64, 64, 64, 32, 16, 2, 2, 5120>, Nvfp4GdnInputOutput,
-                                        LoraEpilogueSplit<LinearIdentityEpilogue>, Nvfp4IdentityRows>(
-    const Nvfp4A16Operands&, Nvfp4GdnInputOutput, LoraEpilogueSplit<LinearIdentityEpilogue>, cudaStream_t,
-    Nvfp4IdentityRows);
 template void launch_nvfp4_a16_mma_lora<Mma<64, 96, 128, 64, 16, 1, 2, 5120>, Nvfp4GdnInputOutput,
                                         LoraEpilogueSplit<LinearIdentityEpilogue>, Nvfp4IdentityRows>(
     const Nvfp4A16Operands&, Nvfp4GdnInputOutput, LoraEpilogueSplit<LinearIdentityEpilogue>, cudaStream_t,

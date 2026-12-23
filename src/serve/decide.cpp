@@ -392,9 +392,16 @@ DecideRequest parse_decide_request(const RequestJson& body, std::size_t alphabet
     return request;
 }
 
+std::string decide_evidence(const DecideRequest& request) {
+    // One blank line, then the evidence: the instruction is the same bytes for every
+    // question over every state, so it leads the shared prefix.
+    return request.has_parts() ? std::string{} : "\n\n{\"evidence\":" + compact(request.state) + "}";
+}
+
 std::vector<ChatTurn> decide_messages(const DecideRequest& request,
                                       const DecideQuestion& question,
-                                      std::span<const DecideLabel> labels) {
+                                      std::span<const DecideLabel> labels,
+                                      std::string_view evidence) {
     if (labels.size() < question.options.size()) {
         throw std::logic_error("decide question has more options than labels");
     }
@@ -414,7 +421,7 @@ std::vector<ChatTurn> decide_messages(const DecideRequest& request,
         ask = "{\"criterion\":" + compact(question.instructions) +
               ",\"options\":" + compact(options) + "}";
     }
-    const std::string instruction = system_text(question);
+    std::string instruction = system_text(question);
     const auto text_part = [](std::string text) {
         return ContentPart{.kind = ContentKind::Text, .text = std::move(text), .type_raw = "text"};
     };
@@ -422,7 +429,7 @@ std::vector<ChatTurn> decide_messages(const DecideRequest& request,
     messages[0].role = ChatRole::System;
     messages[1].role = ChatRole::User;
     if (request.has_parts()) {
-        messages[0].content.push_back(text_part(instruction));
+        messages[0].content.push_back(text_part(std::move(instruction)));
         messages[1].content = request.parts;
         // An explicit boundary after the evidence makes it an exact prefix-cache resume point:
         // every later question over the same parts resumes past their images instead of
@@ -431,10 +438,8 @@ std::vector<ChatTurn> decide_messages(const DecideRequest& request,
         messages[1].content.back().cache_boundary_after = CacheBoundary{};
         messages[1].content.push_back(text_part(ask));
     } else {
-        // One blank line, then the evidence: the instruction is the same bytes for every
-        // question over every state, so it leads the shared prefix.
-        messages[0].content.push_back(
-            text_part(instruction + "\n\n{\"evidence\":" + compact(request.state) + "}"));
+        instruction.append(evidence);
+        messages[0].content.push_back(text_part(std::move(instruction)));
         messages[1].content.push_back(text_part(ask));
     }
     return messages;

@@ -1,17 +1,21 @@
 #include "models/mistral5/program/program.h"
 #include "models/mistral5/program/prompt_taps.h"
 
+#include "core/range_batch.h"
 #include "infernix/ops/sampling.h"
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/prefix_cache/prefix_holds.h"
 
 #include <algorithm>
+#include <atomic>
 #include <stdexcept>
+#include <string>
 
 namespace infernix::models::mistral5 {
 namespace pc = runtime::prefix_cache;
 namespace {
 using Clock = std::chrono::steady_clock;
+std::atomic<bool> long_copies{false};
 
 std::vector<ablate::GateTurn> user_turns(const PreparedPromptData& data) {
     std::vector<ablate::GateTurn> turns;
@@ -37,6 +41,8 @@ runtime::ExecutionTiming elapsed(Clock::time_point begin, std::uint64_t wait = 0
     return time;
 }
 } // namespace
+
+void testing::set_long_copies(bool always) { long_copies = always; }
 
 bool Program::valid(SequenceHandle s) const noexcept {
     return s.owner == this && s.lane < lanes_.size() && lanes_[s.lane].active && lanes_[s.lane].epoch == s.epoch;
@@ -81,21 +87,22 @@ void Program::sync() {
 }
 
 void Program::reset_lane(int index) {
-    auto stream = device_.stream;
+    std::vector<DeviceRange> cleared;
     for (const auto& layer : state_.recurrent) {
         for (const auto& plane : {layer.history.slice(2, index, 1), layer.recurrent.slice(3, index, 1)}) {
-            CUDA_CHECK(cudaMemsetAsync(plane.data, 0, plane.bytes(), stream));
+            cleared.push_back({plane.data, plane.bytes()});
         }
     }
     for (const auto& cache : state_.attention) {
         if (cache.layer.kv.window.present()) {
             const auto tags = cache.layer.kv.window.tags.slice(3, index, 1);
-            CUDA_CHECK(cudaMemsetAsync(tags.data, 0, tags.bytes(), stream));
+            cleared.push_back({tags.data, tags.bytes()});
         }
     }
     if (flags_) { static_cast<int*>(flags_->data())[index] = 0; }
     const auto counts = plan_.counts.bind(backing_).slice(1, index, 1);
-    CUDA_CHECK(cudaMemsetAsync(counts.data, 0, counts.bytes(), stream));
+    cleared.push_back({counts.data, counts.bytes()});
+    zero_device_ranges(cleared, device_.stream);
 }
 
 BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::LaneId id, const SourceCandidate& source,
@@ -109,7 +116,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     // covers each later one. A resumed request holds its whole replay and
     // one round, so it makes new progress before it can be short again.
     std::uint32_t end = std::min(base.limits.prompt_tokens,
-                                 source.reused_tokens + static_cast<std::uint32_t>(plan_.chunk));
+                                 source.reused_tokens + static_cast<std::uint32_t>(plan_.prompt_step()));
     const auto target = resume ? resume->frontier() : 0;
     if (resume) {
         end = std::max(end, target);
@@ -148,7 +155,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         image = pc::SnapshotPin(index, q.snapshot);
     }
     const std::uint32_t needed = pages - borrowed;
-    if (kv_ && plan_.lanes == 1) {
+    if (kv_) {
         // One growth for the whole prompt and its first outputs: each one ends the device's work and unmaps frames.
         // What it cannot get, the calls below and reserve_units ask for again as they need it.
         (void)make_room(pages_through(std::min(extent, std::max(base.limits.prompt_tokens, target) + 1024U)) - borrowed);
@@ -167,6 +174,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         next.replay_end = target;
         next.processed = 0;
     } else {
+        copy_pressure_.start_request();
         next.prompt = base.limits.prompt_tokens;
         next.reused = source.reused_tokens;
         next.cache_at_admission = cache_stats_;
@@ -186,6 +194,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         }
     }
     next.indexed = 0;
+    next.source = base.prompt;
     next.pages.reserve(pages_through(extent));
     next.permit = std::move(*permit);
     reset_lane(id.value);
@@ -220,7 +229,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         std::erase_if(p.taps, [&](const auto& tap) { return tap.position <= target; });
         if (!p.taps.empty()) {
             auto placed = place_taps(p.taps, std::max(source.reused_tokens, target), next.prompt,
-                                     static_cast<std::uint32_t>(plan_.chunk), plan_.mtp, [&](std::uint32_t at) {
+                                     static_cast<std::uint32_t>(plan_.prompt_step()), plan_.mtp, [&](std::uint32_t at) {
                                          return p.identity->can_restore(at) && !(next.gate.cut() && at < pc::kBlockTokens);
                                      });
             p.taps = std::move(placed.taps);
@@ -319,7 +328,7 @@ ReplayProgress Program::advance_replay(SequenceHandle s, runtime::ExecutionTimin
         recount(static_cast<int>(s.lane));
     }
     sync();
-    if (route_columns_) { settle_experts(); }
+    if (route_columns_) { settle_experts({}, !complete); }
     return {n, complete, elapsed(start, wait_ns_)};
 }
 
@@ -330,7 +339,7 @@ runtime::ResourceReservation Program::reserve_units(std::span<const ExecutionUni
         auto end = l.processed;
         switch (u.kind) {
         case ExecutionUnitKind::Prefill:
-            end = std::min(l.prompt, l.processed + static_cast<std::uint32_t>(plan_.chunk));
+            end = std::min(l.prompt, l.processed + static_cast<std::uint32_t>(plan_.prompt_step()));
             break;
         case ExecutionUnitKind::Replay: end = l.replay_end; break;
         case ExecutionUnitKind::Decode:
@@ -406,7 +415,7 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
     wait_ns_ = 0;
     auto& l = lane(s);
     if (pending_ || l.processed >= l.prompt) { throw std::logic_error("invalid Mistral 5 prefill frontier"); }
-    auto n = std::min<std::uint32_t>(prompt_limit(), l.prompt - l.processed);
+    auto n = std::min<std::uint32_t>(std::max(prompt_limit(), pair_limit(l)), l.prompt - l.processed);
     const auto probe = l.gate.limit();
     if (probe) {
         if (*probe < l.processed) { throw std::logic_error("missed Mistral 5 gate probe"); }
@@ -423,7 +432,7 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
     const bool sample = result.complete && l.options.requested_output_tokens != 0;
     run({&s, 1}, n, false, sample);
     l.processed += n;
-    index_copies(s.lane, l.processed); // while the call runs
+    if (!sample) { index_copies(s.lane, l.processed); } // while the call runs; with a first token to draw, once that is launched (draw)
     if (probe) { l.gate.stock_tokens += n; }
     if (l.gate.cut()) { l.gate.cut_tokens += n; }
     const auto advanced = l.processed;
@@ -435,7 +444,7 @@ PrefillProgress Program::advance_prefill(SequenceHandle s, runtime::ExecutionTim
         result.pending.emplace(draw({&s, 1}, false, masks, result.readout ? &*result.readout : nullptr));
     } else {
         sync();
-        if (route_columns_) { settle_experts(); }
+        if (route_columns_) { settle_experts({}, !result.complete); }
         if (!result.complete && !l.gate.undecided()) { capture_prefix(l, s.lane); }
     }
     result.timing = elapsed(start, wait_ns_);
@@ -465,9 +474,20 @@ std::optional<int> Program::draft_extent(const Lane& l, std::uint32_t remaining,
 void Program::index_copies(std::uint32_t slot, std::size_t end) {
     if (!plan_.copies) { return; }
     auto& l = lanes_[slot];
+    if (!l.indexed) {
+        l.indexed = runtime::speculative::begin_history(proposers_, slot, l.tokens, [&](std::size_t i) { return !lanes_[i].active; });
+    }
+    end = std::min(end, l.tokens.size());
+    if (l.indexed >= end) { return; }
     auto& proposer = *proposers_[slot];
-    if (!l.indexed) { proposer.clear(); }
-    for (end = std::min(end, l.tokens.size()); l.indexed < end; ++l.indexed) { proposer.append(l.tokens[l.indexed]); }
+    const std::span<const TokenId> tokens(l.tokens);
+    if (l.indexed < l.prompt && end >= l.prompt) { // the prompt's end: its listings follow it
+        proposer.append(tokens.subspan(l.indexed, l.prompt - l.indexed));
+        proposer.ingest_latest(l.source->listings, l.tokens.size());
+        l.indexed = l.prompt;
+    }
+    proposer.append(tokens.subspan(l.indexed, end - l.indexed));
+    l.indexed = end;
 }
 
 runtime::speculative::NgramMatch Program::find_copy(SequenceHandle s, std::uint32_t remaining) {
@@ -506,6 +526,7 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
     runtime::speculative::NgramMatch copy;
     DraftPaths tree;
     bool ahead = false; // drafted first, the verified prefix chosen then
+    bool gated = false; // batch_gate_ chose whether to draft
     const auto verify_tree = [&] {
         std::array<int, kMaxPaths> extents{};
         for (int p = 0; p < tree.count; ++p) { extents[p] = static_cast<int>(tree.drafts[p].size()); }
@@ -515,9 +536,10 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
         if (copying) {
             auto& l = lane(rows[0]);
             copy = find_copy(rows[0], budgets[0].generated_tokens_remaining);
-            const int n = copy_policy_.choose(l.copies, copy.matched, static_cast<int>(copy.tokens.size()), l.processed);
+            const int held = static_cast<int>(copy.tokens.size());
+            const int n    = long_copies ? held : copy_policy_.choose(l.copies, copy.matched, std::min(held, copy_pressure_.cap()), l.processed);
             if (n) {
-                tree = copy_tree(rows[0], copy, n, budgets[0].generated_tokens_remaining, masks);
+                if (n <= kMaxDrafts) { tree = copy_tree(rows[0], copy, n, budgets[0].generated_tokens_remaining, masks); }
                 if (tree.count) { return verify_tree(); }
                 return speculate(rows, {&n, 1}, n, masks, std::span(copy.tokens).first(n));
             }
@@ -550,6 +572,12 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
         if (ahead) { return speculate(rows, std::span(extents).first(1), drafts, masks, {}, nullptr, true); }
         drafts = std::min(drafts, plan_.chain_drafts());
         for (auto& extent : extents) { extent = std::min(extent, drafts); }
+        if (plan_.auto_drafts && drafts == 1 && rows.size() > 1) {
+            std::array<double, kMaxLanes> accepts{};
+            for (std::size_t i = 0; i < rows.size(); ++i) { accepts[i] = lane(rows[i]).batch_draft.accept; }
+            gated = true;
+            if (!batch_gate_.choose(std::span(accepts).first(rows.size()))) { drafts = 0; }
+        }
         if (drafts && rows.size() == 1 && extents[0] == drafts) {
             tree = draft_tree(rows[0], drafts, masks);
             if (tree.count) { return verify_tree(); }
@@ -559,6 +587,17 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
         return draw(rows, true, masks);
     }();
     batch.timing_ = elapsed(start, wait_ns_);
+    if (copying) { copy_pressure_.observe_round(cache_stats_.decode_routed - paced_routed_, cache_stats_.decode_hits - paced_hits_); }
+    paced_routed_ = cache_stats_.decode_routed;
+    paced_hits_   = cache_stats_.decode_hits;
+    if (gated && std::ranges::none_of(std::span(batch.failures_).first(rows.size()), [](auto f) {
+            return f != runtime::PendingRowFailure::None;
+        })) {
+        batch_gate_.observe_round(rows.size(), batch.width_ > 1, batch.timing_.elapsed_ns() * 1e-6);
+        for (std::size_t i = 0; batch.width_ > 1 && i < rows.size(); ++i) {
+            batch_gate_.observe_row(lane(rows[i]).batch_draft, batch.licensed_[i] > 1);
+        }
+    }
     if (ahead) {
         const int verified = static_cast<int>(batch.width_) - 1;
         depth_policy_.observe(lane(rows[0]).depth, std::span(odds_).first(proposed_), verified,
@@ -576,6 +615,7 @@ PendingBatch Program::decode(std::span<const SequenceHandle> rows, std::span<con
                                       tokens, tree.columns(), l.processed, ms);
         } else if (batch.copied_) {
             copy_policy_.observe_copy(l.copies, copy.matched, batch.extents_[0], tokens - 1, l.processed, ms);
+            copy_pressure_.observe_copy(batch.extents_[0], tokens - 1);
         } else {
             copy_policy_.observe_ordinary(l.copies, !copy.tokens.empty(), batch.extents_[0], tokens, l.processed, ms);
         }

@@ -1456,13 +1456,17 @@ value keyword_argument_expression::execute_impl(context& ctx) {
 
 string runtime::render(const program& prog) {
     string out;
-    for (const auto& stmt : prog.body) {
+    render(prog, 0, prog.body.size(), out);
+    return out;
+}
+
+void runtime::render(const program& prog, size_t begin, size_t end, string& out) {
+    for (size_t i = begin; i < end; ++i) {
         // The parser admits loop control only inside a loop.
-        if (stmt->render(ctx, out) != flow::next) {
+        if (prog.body[i]->render(ctx, out) != flow::next) {
             throw std::runtime_error("loop control outside a loop");
         }
     }
-    return out;
 }
 
 std::string runtime::debug_dump_program(const program& prog, const std::string& src) {

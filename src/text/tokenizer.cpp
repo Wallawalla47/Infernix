@@ -822,11 +822,6 @@ struct BpeCandidate {
     std::uint32_t right_generation = 0;
 };
 
-struct BpeWordEnd {
-    std::size_t normalized_offset = 0;
-    std::size_t token_frontier    = 0;
-};
-
 struct LaterBpeCandidate {
     bool operator()(const BpeCandidate& lhs, const BpeCandidate& rhs) const noexcept {
         if (lhs.rank != rhs.rank) { return lhs.rank > rhs.rank; }
@@ -862,7 +857,7 @@ struct BpeModel {
 bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalized, const BpeModel& bpe,
                                std::size_t max_tokens, BpeScratch& scratch,
                                std::vector<std::size_t>* token_ends = nullptr,
-                               std::vector<BpeWordEnd>* word_ends = nullptr) {
+                               std::vector<EncodedWordEnd>* word_ends = nullptr) {
     if (normalized.empty()) { return true; }
     if (ids.size() == max_tokens) { return false; }
     const BpeMergeTable& merge_rules           = bpe.merge_rules;
@@ -877,7 +872,7 @@ bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalize
                 ids.push_back(whole->second);
                 if (token_ends != nullptr) { token_ends->push_back(end); }
                 if (word_ends != nullptr) {
-                    word_ends->push_back(BpeWordEnd{.normalized_offset = end, .token_frontier = ids.size()});
+                    word_ends->push_back(EncodedWordEnd{.normalized_offset = end, .token_frontier = ids.size()});
                 }
                 begin = end;
                 continue;
@@ -957,7 +952,7 @@ bool append_normalized_bpe_ids(std::vector<int>& ids, std::string_view normalize
         }
         if (word_ends != nullptr) {
             word_ends->push_back(
-                BpeWordEnd{.normalized_offset = end, .token_frontier = ids.size()});
+                EncodedWordEnd{.normalized_offset = end, .token_frontier = ids.size()});
         }
         begin = end;
     }
@@ -971,7 +966,8 @@ struct IndexedByteBoundary {
 
 bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
                           std::size_t text_offset, std::span<const IndexedByteBoundary> boundaries,
-                          const BpeModel& bpe, std::size_t max_tokens, BpeScratch& scratch) {
+                          const BpeModel& bpe, std::size_t max_tokens, BpeScratch& scratch,
+                          EncodedSpanCache* cache) {
     const std::size_t token_base = encoded.input_ids.size();
     if (text.empty()) {
         for (const IndexedByteBoundary boundary : boundaries) {
@@ -981,24 +977,44 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
         return true;
     }
 
-    // Qwen normalizes to NFC; Inkling has no normalizer, so its text is its own normal form.
-    const bool nfc = bpe.pipeline == TokenizerPipeline::Qwen;
-    std::string nfc_text;
-    if (nfc) { nfc_text = uni::normalize_nfc(text); }
-    const std::string_view normalized = nfc ? std::string_view(nfc_text) : text;
     const bool has_internal_boundary =
         std::any_of(boundaries.begin(), boundaries.end(), [&](IndexedByteBoundary boundary) {
             const std::size_t local = boundary.offset - text_offset;
             return local != 0 && local != text.size();
         });
-    std::vector<std::size_t> token_ends;
-    std::vector<BpeWordEnd> word_ends;
-    if (has_internal_boundary) { token_ends.reserve(normalized.size()); }
-    const bool complete =
-        append_normalized_bpe_ids(encoded.input_ids, normalized, bpe, max_tokens, scratch,
-                                  has_internal_boundary ? &token_ends : nullptr,
-                                  has_internal_boundary ? &word_ends : nullptr);
-    const std::size_t token_end = encoded.input_ids.size();
+    // An earlier text's encoding of the same span, taken whole: one that would pass the cap is encoded below, as far
+    // as the cap goes.
+    const bool cacheable = cache != nullptr && cache->accepts(text);
+    std::shared_ptr<const EncodedSpan> known = cacheable ? cache->find(text, has_internal_boundary) : nullptr;
+    if (known && known->ids.size() > max_tokens - std::min(token_base, max_tokens)) { known = nullptr; }
+    // Qwen normalizes to NFC; Inkling has no normalizer, so its text is its own normal form.
+    const bool nfc = bpe.pipeline == TokenizerPipeline::Qwen;
+    std::string nfc_text;
+    if (nfc && (!known || has_internal_boundary)) { nfc_text = uni::normalize_nfc(text); }
+    const std::string_view normalized = nfc ? std::string_view(nfc_text) : text;
+    // The span's own encoding, its ends counted from the span's first token.
+    EncodedSpan fresh;
+    bool complete = true;
+    if (!known) {
+        fresh.has_ends = has_internal_boundary;
+        if (has_internal_boundary) { fresh.token_ends.reserve(normalized.size() / 3U); }
+        complete = append_normalized_bpe_ids(fresh.ids, normalized, bpe, max_tokens - std::min(token_base, max_tokens),
+                                             scratch, has_internal_boundary ? &fresh.token_ends : nullptr,
+                                             has_internal_boundary ? &fresh.word_ends : nullptr);
+        if (complete && cacheable) {
+            fresh.text = text;
+            fresh.ids.shrink_to_fit();
+            fresh.token_ends.shrink_to_fit();
+            fresh.word_ends.shrink_to_fit();
+            known = std::make_shared<const EncodedSpan>(std::move(fresh));
+            cache->insert(known);
+        }
+    }
+    const EncodedSpan& span = known ? *known : fresh;
+    encoded.input_ids.insert(encoded.input_ids.end(), span.ids.begin(), span.ids.end());
+    const std::vector<std::size_t>& token_ends   = span.token_ends;
+    const std::vector<EncodedWordEnd>& word_ends = span.word_ends;
+    const std::size_t token_end                  = encoded.input_ids.size();
     if (!has_internal_boundary) {
         for (const IndexedByteBoundary boundary : boundaries) {
             // A capped text maps only its start; its end lies in the omitted part (DR-321).
@@ -1098,7 +1114,7 @@ bool append_ordinary_text(BoundaryEncodedText& encoded, std::string_view text,
         }
         while (word_cursor < word_ends.size() &&
                word_ends[word_cursor].normalized_offset <= normalized_boundary) {
-            stable_frontier = word_ends[word_cursor].token_frontier;
+            stable_frontier = token_base + word_ends[word_cursor].token_frontier;
             ++word_cursor;
         }
         const bool exact =
@@ -1254,6 +1270,7 @@ void Tokenizer::load_tekken(std::string_view tekken_json) {
 }
 
 Tokenizer::Tokenizer(TokenizerResources resources) {
+    if (resources.span_cache_bytes != 0) { span_cache_ = std::make_shared<EncodedSpanCache>(resources.span_cache_bytes); }
     if (resources.pipeline == TokenizerPipeline::Tekken) {
         load_tekken(resources.tokenizer_json);
         return;
@@ -1378,7 +1395,7 @@ BoundaryEncodedText Tokenizer::encode_with_boundaries(
             append_ordinary_text(encoded, text.substr(begin, end - begin), begin,
                                  std::span<const IndexedByteBoundary>(boundaries)
                                      .subspan(boundary_cursor, request_end - boundary_cursor),
-                                 bpe, options.max_tokens, scratch);
+                                 bpe, options.max_tokens, scratch, span_cache_.get());
         boundary_cursor = request_end;
         return complete;
     };
