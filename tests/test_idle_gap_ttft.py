@@ -4,6 +4,7 @@ No server, no GPU: post_stream/gpu_state/sleep are replaced and the clock is fak
 
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -186,6 +187,37 @@ def test_a_rewritten_corpus_of_the_same_size_is_another_experiment(tmp_path, mon
     run_pairs(tmp_path, monkeypatch, good_pair() * 2, "0")
     with pytest.raises(SystemExit, match="another experiment"):
         run_pairs(tmp_path, monkeypatch, good_pair() * 2, "0", append=True, corpus_text="pord " * 20000)
+
+
+def test_a_corpus_replaced_while_the_server_starts_does_not_name_the_old_prompts(tmp_path, monkeypatch) -> None:
+    """RX-1431: the prompts were read before the health wait and the fingerprint after it, so rows of the old corpus
+    carried the new one's and pooled with its measurements."""
+    first, second = "word " * 20000, "pord " * 20000
+    run_pairs(tmp_path, monkeypatch, good_pair() * 2, "0", corpus_text=second)  # the new corpus's own rows
+    sent = []
+
+    def restart(*_):
+        (tmp_path / "corpus.txt").write_text(second, encoding="utf-8")
+
+    def post(_url, body):
+        sent.append(body["messages"][0]["content"])
+        return good_pair()[len(sent) % 2 - 1]
+
+    monkeypatch.setattr(idle_gap_ttft, "wait_healthy", restart)
+    monkeypatch.setattr(idle_gap_ttft, "post_stream", post)
+    (tmp_path / "corpus.txt").write_text(first, encoding="utf-8")
+    args = Namespace(seed=1, corpus=str(tmp_path / "corpus.txt"), doc_tokens=100, question_tokens=10, gaps="0",
+                     url="http://x", model="m", out=str(tmp_path / "arm.jsonl"), repeats=1, startup_seconds=1.0, gpu="0",
+                     append=True)
+    with pytest.raises(SystemExit, match="another experiment"):
+        idle_gap_ttft.run(args)
+    # Into a file of their own the rows name the corpus their prompts came from.
+    (tmp_path / "corpus.txt").write_text(first, encoding="utf-8")
+    args.out = str(tmp_path / "own.jsonl")
+    assert idle_gap_ttft.run(args) == 0
+    row = json.loads((tmp_path / "own.jsonl").read_text(encoding="utf-8").splitlines()[0])
+    assert row["experiment"]["corpus_sha256"] == hashlib.sha256(first.encode()).hexdigest()
+    assert sent and all("word" in prompt and "pord" not in prompt for prompt in sent)
 
 
 def test_a_gap_the_probe_stretched_is_summarized_apart(tmp_path, monkeypatch, capsys) -> None:
