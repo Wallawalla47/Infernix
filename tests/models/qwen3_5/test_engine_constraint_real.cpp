@@ -5,6 +5,8 @@
 // the rounds generates what it generates alone, and each step's reported distribution matches the
 // CausalScoring oracle (score_tokens over prompt + output with the step's tokens as candidates).
 // A request the Program refuses to plan on the worker fails alone, and the Engine serves on.
+// With n-gram trees on, a constrained request verifies its copies as chains only (a tree's side column is no step).
+// A used-up thinking budget writes the Engine's --thinking-budget-message.
 // Requires INFERNIX_TEST_ARTIFACT (an artifact with a DFlash2 drafter).
 
 #include "real_family.h"
@@ -28,6 +30,7 @@ namespace {
 constexpr std::uint32_t kMaxContext = 2048;
 // BF16 logits from two routes over the same weights; restricted probabilities are compared.
 constexpr double kProbabilityTolerance = 0.03;
+constexpr const char* kBudgetMessage   = " Time is up, so I will answer now with what I have.";
 
 int failures = 0;
 
@@ -63,6 +66,7 @@ infernix::EngineOptions engine_options(const char* artifact, infernix::Speculati
     options.kv_capacity     = infernix::KvCapacityPolicy::explicit_capacity(4 * kMaxContext);
     options.kv_cache        = infernix::KvCacheStorage::BFloat16;
     options.max_concurrency = 2;
+    options.thinking_budget_message = kBudgetMessage;
     // /v1/decide runs on infernix-serve's default cache, whose capacity may exceed the lanes' sum.
     options.speculative.backend = backend;
     if (automatic) {
@@ -162,6 +166,26 @@ INFERNIX_REAL_TEST(constraint) {
                 check_run(name + " after a refused plan", after);
                 check(after.result.generated_token_ids.size() == 5,
                       "the Engine did not serve on after refusing a request's plan");
+
+                infernix::PromptInput question;
+                infernix::ChatMessage user;
+                user.role = infernix::ChatRole::User;
+                user.parts.push_back(infernix::MessagePart{
+                    .kind = infernix::MessagePartKind::Text, .text = "Plan a three-day trip to Rome.", .media = {}});
+                question.messages.push_back(std::move(user));
+                question.options.enable_thinking = true;
+                constexpr std::uint32_t kBudget = 9;
+                infernix::RequestOptions budgeted;
+                budgeted.execution.requested_output_tokens = 96;
+                budgeted.execution.sampling.temperature    = 0.0F;
+                budgeted.execution.thinking.budget         = kBudget;
+                const infernix::GenerationResult thought = engine.generate(engine.prepare(std::move(question)), budgeted);
+                // The close joins the message's last token in no Qwen tokenizer: a line break or a special token follows it.
+                const std::vector<infernix::TokenId> message = engine.tokenize_text(kBudgetMessage);
+                const auto& written = thought.generated_token_ids;
+                check(thought.thinking.applied && written.size() >= kBudget + message.size() &&
+                          std::equal(message.begin(), message.end(), written.begin() + kBudget),
+                      "a used-up thinking budget did not write the Engine's message");
             }
 
             for (std::uint64_t seed = 1; seed <= 3; ++seed) {
@@ -221,6 +245,46 @@ INFERNIX_REAL_TEST(constraint) {
                               }) &&
                       beside_result.constrained_draws.empty(),
                   name + ": an unconstrained neighbour was constrained");
+        }
+
+        // Two lists that part after a common beginning, three numbers into the reply (its first token alone would settle which list it
+        // copies), so that an unconstrained copy of them verifies a tree. The schedule's
+        // neighbouring steps permit different tokens; its two lengths put a tree's side columns at either parity.
+        {
+            infernix::EngineOptions trees = engine_options(artifact, infernix::SpeculativeBackend::DFlash2, false);
+            trees.speculative.ngram_draft_tokens = 31;
+            trees.speculative.ngram_tree_nodes   = 32;
+            infernix::Engine engine = infernix::test::start_engine(trees);
+            std::vector<infernix::TokenId> digits;
+            for (char c = '0'; c <= '9'; ++c) { digits.push_back(single(engine, std::string(1, c)).front()); }
+            const infernix::TokenId comma = single(engine, ",").front();
+            const std::string opening = "3,1,4,1,5,9,2,6,5,", shared = opening + "3,5,8,";
+            const std::string first  = shared + "9,7,9,3,2,3,8,4,6,2,6,4,3,3,8,3,2,7,9,5";
+            const std::string second = shared + "0,0,1,1,2,2,3,3,4,4,5,5,6,6,7,7,8,8,9,9";
+            std::uint64_t free_trees = 0;
+            for (const bool swapped : {false, true}) {
+                const std::vector<infernix::TokenId> prompt = engine.tokenize_text(
+                    "List A: " + (swapped ? second : first) + "\nList B: " + (swapped ? first : second) + "\nList A again: " + opening);
+                infernix::RequestOptions free;
+                free.execution.requested_output_tokens = 24;
+                free.execution.sampling.temperature    = 0.0F;
+                free.stop.include_model_defaults       = false;
+                const infernix::GenerationResult unconstrained = engine.generate(engine.prepare_tokens(prompt), free);
+                free_trees += unconstrained.speculative.ngram_tree_rounds;
+                for (const std::size_t length : {23U, 24U}) {
+                    const std::string label = "n-gram trees, order " + std::to_string(swapped) + ", " + std::to_string(length) + " steps";
+                    infernix::TokenConstraint list;
+                    for (std::size_t i = 0; i < length; ++i) {
+                        list.steps.push_back(i % 2 == 0 ? digits : std::vector<infernix::TokenId>{comma});
+                    }
+                    Run run{prompt, list, engine.generate(engine.prepare_tokens(prompt), constrained(list, 0.0F, 1))};
+                    check_run(label, run);
+                    check(run.result.generated_token_ids.size() == length, label + ": the list is not whole");
+                    check(run.result.speculative.ngram_accepted_tokens > 0, label + ": the constrained request accepted no copy");
+                    check(run.result.speculative.ngram_tree_rounds == 0, label + ": a constrained request verified a tree");
+                }
+            }
+            check(free_trees > 0, "the lists gave an unconstrained request no n-gram tree, so the check above says nothing");
         }
 
         // The oracle: CausalScoring scores each output position with the step's tokens.

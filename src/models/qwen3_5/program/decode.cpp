@@ -150,14 +150,15 @@ void one_hot_proposal(TokenId draft, std::span<TokenId> candidates, std::span<fl
 }
 
 // A copy round's n-gram trees: each copy row whose sources continue differently within its limits gets its tree in
-// `trees`, unless its request's tree rounds have not gained over its copies (ngram_tree_wanted). True when a row has
+// `trees`, unless its request's tree rounds have not gained over its copies (ngram_tree_wanted). A row with a
+// TokenConstraint verifies its copy as a chain: the constraint names one step per chain column. True when a row has
 // one.
 bool choose_ngram_trees(ProgramImpl& program, std::span<const std::uint32_t> lanes,
                         std::span<const runtime::RoundBudget> budgets, std::span<const runtime::speculative::NgramProposer::Match> matches,
                         std::array<runtime::speculative::NgramTree, kMaximumConcurrency>& trees) {
     bool any = false;
     for (std::size_t row = 0; row < lanes.size(); ++row) {
-        if (matches[row].tokens.empty()) { continue; }
+        if (matches[row].tokens.empty() || program.constraint_plan(lanes[row]) != nullptr) { continue; }
         const runtime::speculative::NgramTreeLimits limits =
             program.ngram_tree_limits(program.active_sequence(lanes[row]).execution_frontier, budgets[row]);
         if (limits.depth == 0 || limits.nodes < limits.depth + 2U) { continue; }
@@ -960,10 +961,10 @@ runtime::BatchedGeneratedRound ProgramImpl::decode_mtp_batch(
             // A chained round verifies its family's width, which its extent chose. In a tree round
             // a row whose chain is the whole window (MTP drafts with their sparse proposals) and
             // whose context holds the tree verifies the tree (extent W-1, the device adds each
-            // column's depth to the anchor's RoPE position); any other row its chain.
+            // column's depth to the anchor's RoPE position); any other row, a constrained one included, its chain.
             const std::uint32_t chain_extent =
                 chained ? chained_extent : row_extent(row, tree_round ? neural_draft_window : verify_drafts);
-            const bool tree_row = tree_round && chain_extent == neural_draft_window &&
+            const bool tree_row = tree_round && chain_extent == neural_draft_window && constraint_plan(lanes[row]) == nullptr &&
                                   sequence.mtp_draft_proposals && capacity - frontier - 1U >= verify_drafts;
             const std::uint32_t extent = tree_row ? verify_drafts : chain_extent;
             const runtime::speculative::NgramTree& ngram     = ngram_trees[row];
