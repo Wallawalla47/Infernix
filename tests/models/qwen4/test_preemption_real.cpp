@@ -108,6 +108,9 @@ std::size_t common_prefix(const std::vector<infernix::TokenId>& a, const std::ve
                                     a.begin());
 }
 
+// The most a token after a Replay may lie below a cold prompt's best token, in nats of log-probability.
+constexpr double kReplayMargin = 0.5;
+
 enum class Mode { Plain, Mtp, DFlash2Pairs };
 
 int run_mode(const char* artifact, const char* ngram, Mode mode, const char* drafter = nullptr) {
@@ -201,6 +204,29 @@ int run_mode(const char* artifact, const char* ngram, Mode mode, const char* dra
                     static_cast<unsigned long long>(rb.scheduling.replayed_tokens),
                     common_prefix(rb.generated_token_ids, solo_b));
         failures += check(ra.scheduling.preemptions + rb.scheduling.preemptions >= 1, "the shared pool forces a pause");
+        // The tokens after a Replay: each is the model's own choice after the text before it, as a cold prompt over that text
+        // reads it, to within what the two routes' rounding moves a near-tie (a Replay that rebuilt another state fails).
+        const auto follows = [&](const std::string& label, const std::vector<infernix::TokenId>& prompt,
+                                 const infernix::GenerationResult& result, const std::vector<infernix::TokenId>& solo) {
+            if (result.scheduling.preemptions != 1) { return 0; } // the counts below are one pause's
+            const auto kept = static_cast<std::size_t>(result.scheduling.replayed_tokens - kPrompt);
+            int bad = check(kept > 0 && common_prefix(result.generated_token_ids, solo) >= kept,
+                            label + ", paused, keeps the " + std::to_string(kept) + " tokens committed before its pause");
+            double worst = 0.0;
+            for (std::size_t i = kept; i < std::min<std::size_t>(kept + 12, result.generated_token_ids.size()); ++i) {
+                std::vector<infernix::TokenId> forced = prompt;
+                forced.insert(forced.end(), result.generated_token_ids.begin(), result.generated_token_ids.begin() + static_cast<std::ptrdiff_t>(i));
+                infernix::RequestOptions options          = greedy(false);
+                options.execution.requested_output_tokens = 1;
+                options.execution.readout_tokens          = {result.generated_token_ids[i]};
+                const infernix::GenerationResult read     = engine.generate(engine.prepare_tokens(forced), options);
+                worst = std::max(worst, static_cast<double>(read.readout.value().top_logprob - read.readout->logprobs.at(0)));
+            }
+            std::printf("  replay: %s's 12 tokens after its pause lie at most %.4f nats below a cold prompt's best\n", label.c_str(), worst);
+            return bad + check(worst <= kReplayMargin, label + ", paused, goes on as a cold prompt over its text would");
+        };
+        failures += follows("A", prompt_a, ra, solo_a);
+        failures += follows("B", prompt_b, rb, solo_b);
         for (const auto& [label, result, solo] :
              {std::tuple<const char*, const infernix::GenerationResult&, const std::vector<infernix::TokenId>&>{"A", ra, solo_a},
               std::tuple<const char*, const infernix::GenerationResult&, const std::vector<infernix::TokenId>&>{"B", rb, solo_b}}) {

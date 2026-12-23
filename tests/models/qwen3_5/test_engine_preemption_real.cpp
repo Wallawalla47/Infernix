@@ -843,6 +843,44 @@ void exercise(const std::filesystem::path& artifact, infernix::SpeculativeBacken
 // pressure); the cancelled cohort settles with no membership or physical state left.
 constexpr std::uint32_t kFairnessCapacity = 2048;
 
+// The tokens a request gives after it was paused and replayed from its ledger. On the exact route a Replay takes the
+// original run's calls again (resource-scheduling-and-context-cache.md section 5.3), so both requests equal their runs
+// alone, token for token, whichever was paused. The prompts are text: a constant prompt's reply survives a wrong state.
+void replay_tokens(const std::filesystem::path& artifact, infernix::SpeculativeBackend selected) {
+    infernix::EngineOptions options = engine_options(artifact, selected);
+    options.fast_paths              = false; // with the preemption candidate of engine_options
+    infernix::Engine engine         = infernix::test::start_engine(options);
+    const auto prompt = [&](const char* theme) {
+        std::string text = std::string("Write a careful essay about ") + theme + ". Notes:\n";
+        for (int i = 1; i <= 12; ++i) {
+            text += std::to_string(i) + ". Point " + std::to_string(i) + " about " + theme + " deserves its own paragraph, with an example.\n";
+        }
+        std::vector<infernix::TokenId> ids = engine.tokenize_text(text);
+        require(ids.size() >= kPromptTokens, "the replayed prompts are too short");
+        ids.resize(kPromptTokens);
+        return ids;
+    };
+    const std::array<std::vector<infernix::TokenId>, 2> prompts{prompt("tidal power stations"), prompt("the history of glass")};
+    std::array<std::vector<infernix::TokenId>, 2> alone;
+    for (std::size_t i = 0; i < 2; ++i) {
+        alone[i] = engine.generate(engine.prepare_tokens(prompts[i]), request(kOutputTokens)).generated_token_ids;
+        require(alone[i].size() == kOutputTokens, "a request alone stopped early");
+    }
+    auto first  = engine.submit(engine.prepare_tokens(prompts[0]), request(kOutputTokens));
+    auto second = engine.submit(engine.prepare_tokens(prompts[1]), request(kOutputTokens));
+    const std::array<infernix::GenerationResult, 2> together{first.wait(), second.wait()};
+    std::uint64_t replays = 0;
+    for (std::size_t i = 0; i < 2; ++i) {
+        const auto& got = together[i].generated_token_ids;
+        const auto at   = std::mismatch(got.begin(), got.end(), alone[i].begin(), alone[i].end()).first - got.begin();
+        replays += together[i].scheduling.replay_restores;
+        std::cout << "replay-tokens: request " << i << " paused " << together[i].scheduling.preemptions << " times, replayed "
+                  << together[i].scheduling.replayed_tokens << " tokens, equals its run alone for " << at << " of " << alone[i].size() << '\n';
+        require(got == alone[i], "a request replayed after its pause differs from its run alone");
+    }
+    require(replays > 0, "no request was paused and replayed: the case tests nothing");
+}
+
 void fairness(const std::filesystem::path& artifact, infernix::SpeculativeBackend selected,
               std::string_view backend_name, bool prefix_cache) {
     using Clock  = std::chrono::steady_clock;
@@ -1040,9 +1078,12 @@ INFERNIX_REAL_TEST(preemption) {
                     scenario == "cancel-replay" || scenario == "cache-replay" || scenario == "fairness" ||
                     scenario == "cache-fairness" || scenario == "conversations" || scenario == "shutdown-paused" ||
                     scenario == "late-binding" || scenario == "late-cancel" || scenario == "cancel-paused-faults" ||
-                    scenario == "cancel-replay-faults" || scenario == "late-binding-fault",
+                    scenario == "cancel-replay-faults" || scenario == "late-binding-fault" || scenario == "replay-tokens",
                 "INFERNIX_PREEMPTION_REAL_SCENARIO must be all, replay, cancel-paused, "
-                "cancel-replay, cache-replay, fairness, cache-fairness, conversations, shutdown-paused or late-binding");
+                "cancel-replay, cache-replay, fairness, cache-fairness, conversations, shutdown-paused, late-binding or replay-tokens");
+        if ((scenario == "all" && setting("INFERNIX_TEST_CONSTRAINT", "none") == "none") || scenario == "replay-tokens") {
+            replay_tokens(artifact, selected);
+        }
         if (scenario == "all" || scenario == "shutdown-paused") { shutdown_paused(artifact, selected); }
         if (scenario == "all" || scenario == "late-binding") { late_binding(artifact, selected); }
         if (scenario == "all" || scenario == "late-cancel") { late_cancel(artifact, selected); }
