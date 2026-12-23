@@ -53,8 +53,15 @@ one lane; a fixed `--draft-tokens N` uses width N + 1. The graph is in two parts
 launches the rest (`CallGraph`).
 
 A prompt runs in calls of 2,048 tokens, beside other requests too (a Program can take 1,024 there, `ProgramSpec::shared_chunk`; a server
-starts without it until it is measured, IC-D38). Short
-prompts, or short ends of cached ones, share one call (`prefill_joins`), decisions (`/v1/decide`) among them: up to 64 tokens a lane, or 256
+starts without it). Measured on 23 December 2026 with four clients and prompts of about 5,000 tokens, `--prefill-chunk 1024` against the
+default, four starts each: a reply's longest pause 92 in place of 152 ms, but 8.0 % less text in all and a cold prompt's first token 9 %
+later. The faster setting stays the default (IC-D38).
+
+The drafter's context is filled only near the next snapshot a request plans. One added later for a waiting request that shares the prompt
+can so hold up to 2,048 rows of an earlier request. Filling every column instead made prompts 0.2 to 1.3 % slower (later in 33 of 36
+pairs, median 4.5 ms), and four such requests drafted exactly as well either way. It stays as it is (IC-D44).
+
+Short prompts, or short ends of cached ones, share one call (`prefill_joins`), decisions (`/v1/decide`) among them: up to 64 tokens a lane, or 256
 where they end before position 2,112, so that the ring overwrites nothing. A lane's tokens fill as many short rows as they need and only its
 last row is padded (`program/prompt_group.h`): seven tails of 8 tokens beside one of 64 are 120 columns, not 512. Each request has a readout
 of its own. Neither choice changes a bit. After the last layer's keys and values only the rows the output head
