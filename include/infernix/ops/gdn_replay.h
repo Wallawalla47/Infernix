@@ -3,6 +3,7 @@
 #include "core/gdn_replay_records.h"
 #include "core/linear_attention_state.h"
 #include "core/tensor.h"
+#include "infernix/ops/packed_rows.h"
 
 #include <cuda_runtime.h>
 
@@ -64,8 +65,11 @@ public:
      * the caller keeps the slots distinct. A row whose count is outside [0, T] or whose slot is outside the state's
      * slots folds nothing (no state is read or written). Same bits as execute() with {slots[b], slots[b],
      * commit_columns[b]}.
+     * With `packed` (record_capacity 1, steps 1): the `rows` rows (1..8) share each layer's one record row of T columns, row b's at
+     * [first[b], first[b + 1]), and its count is at most as many.
      */
-    void execute_device(const Tensor& slots, const Tensor& commit_columns, std::int32_t rows, cudaStream_t stream) const;
+    void execute_device(const Tensor& slots, const Tensor& commit_columns, std::int32_t rows, cudaStream_t stream,
+                        const PackedRows* packed = nullptr) const;
 
 private:
     GdnReplayRecords records_;

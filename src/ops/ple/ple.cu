@@ -1,6 +1,7 @@
 #include "infernix/ops/ple.h"
 
 #include "ops/common/fp_codec.cuh"
+#include "ops/common/packed_rows.cuh"
 #include "core/grid_rows.h"
 
 #include <cuda_bf16.h>
@@ -363,18 +364,18 @@ __global__ void conv_kernel(const bf16* __restrict__ gated, const bf16* __restri
                             const bf16* __restrict__ weight, int taps, int dilation, int span,
                             int channels, int width, const bf16* __restrict__ states,
                             const std::int32_t* __restrict__ source_slots, int columns,
-                            bf16* __restrict__ residual) {
+                            bf16* __restrict__ residual, const detail::PackedColumns packed) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     if (c >= channels) { return; }
     for (int t = blockIdx.y; t < columns; t += gridDim.y) {
-        const int sequence = t / width, local = t % width;
+        const int sequence = packed.sequence(t, width), begin = packed.begin(sequence, width), local = t - begin;
         const int slot     = source_slots[sequence];
         float acc          = 0.0F;
         for (int j = 0; j < taps; ++j) {
             const int source = local - (taps - 1 - j) * dilation;
             float x;
             if (source >= 0) {
-                x = __bfloat162float(normalized[(static_cast<std::size_t>(sequence) * width + source) * channels + c]);
+                x = __bfloat162float(normalized[static_cast<std::size_t>(begin + source) * channels + c]);
             } else {
                 x = __bfloat162float(states[(static_cast<std::size_t>(slot) * span + (span + source)) * channels + c]);
             }
@@ -412,18 +413,18 @@ __global__ void state_kernel(const bf16* __restrict__ normalized, int span, int 
 // at b * stride.
 __global__ void commit_kernel(const bf16* __restrict__ normalized, int span, int channels, int stride,
                               const std::int32_t* __restrict__ commit_columns, bf16* __restrict__ states,
-                              const std::int32_t* __restrict__ slots) {
+                              const std::int32_t* __restrict__ slots, const detail::PackedColumns packed) {
     const int c = blockIdx.x * blockDim.x + threadIdx.x;
     const int b = blockIdx.y;
     if (c >= channels) { return; }
     const int n = commit_columns[b];
     if (n <= 0) { return; }
-    const int slot = slots[b];
+    const int slot = slots[b], begin = packed.begin(b, stride);
     for (int k = 0; k < span; ++k) {
         const int index = n - span + k;
         bf16 v;
         if (index >= 0) {
-            v = normalized[static_cast<std::size_t>(b * stride + index) * channels + c];
+            v = normalized[static_cast<std::size_t>(begin + index) * channels + c];
         } else {
             v = states[(static_cast<std::size_t>(slot) * span + (span + index)) * channels + c];
         }
@@ -525,7 +526,8 @@ void ple_gate(const Tensor& key, const Tensor& value, const Tensor& residual,
 
 void ple_conv_inject(const Tensor& gated, const Tensor& normalized, const Tensor& weight,
                      std::int32_t dilation, Tensor& states, const Tensor& source_slots,
-                     const Tensor& destination_slots, Tensor& residual, cudaStream_t stream) {
+                     const Tensor& destination_slots, Tensor& residual, cudaStream_t stream,
+                     const PackedRows* packed) {
     require(contiguous(gated, DType::BF16) && contiguous(normalized, DType::BF16) &&
                 contiguous(weight, DType::BF16) && contiguous(states, DType::BF16) &&
                 contiguous(residual, DType::BF16) && contiguous(source_slots, DType::I32) &&
@@ -536,8 +538,10 @@ void ple_conv_inject(const Tensor& gated, const Tensor& normalized, const Tensor
     const bool update   = destination_slots.data != nullptr;
     require(dilation > 0 && taps > 1 && weight.ne[0] == channels && normalized.ne[0] == channels &&
                 normalized.ne[1] == columns && residual.ne[0] == channels && residual.ne[1] == columns &&
-                sequences > 0 && (!update || destination_slots.ne[0] == sequences) && columns % sequences == 0,
+                sequences > 0 && (!update || destination_slots.ne[0] == sequences) &&
+                (packed != nullptr ? packed->sequences == sequences && !update : columns % sequences == 0),
             "conv shapes disagree");
+    if (packed != nullptr) { require_packed_rows(*packed, columns, columns, "ple_conv_inject"); }
     const int span = (taps - 1) * dilation;
     require(states.ne[0] == channels && states.ne[1] == span, "conv state must be [C, span, slots]");
     const int width = columns / sequences;
@@ -545,7 +549,7 @@ void ple_conv_inject(const Tensor& gated, const Tensor& normalized, const Tensor
         static_cast<const bf16*>(gated.data), static_cast<const bf16*>(normalized.data),
         static_cast<const bf16*>(weight.data), taps, dilation, span, channels, width,
         static_cast<const bf16*>(states.data), static_cast<const std::int32_t*>(source_slots.data),
-        columns, static_cast<bf16*>(residual.data));
+        columns, static_cast<bf16*>(residual.data), detail::PackedColumns::of(packed));
     check_launch("conv");
     if (!update) { return; }
     state_kernel<<<dim3((channels + kThreads - 1) / kThreads, sequences), kThreads, 0, stream>>>(
@@ -556,18 +560,23 @@ void ple_conv_inject(const Tensor& gated, const Tensor& normalized, const Tensor
 }
 
 void ple_conv_commit(const Tensor& normalized, const Tensor& commit_columns, Tensor& states,
-                     const Tensor& slots, cudaStream_t stream) {
+                     const Tensor& slots, cudaStream_t stream, const PackedRows* packed) {
     require(contiguous(normalized, DType::BF16) && contiguous(commit_columns, DType::I32) &&
                 contiguous(states, DType::BF16) && contiguous(slots, DType::I32),
             "commit requires contiguous tensors");
-    const int channels = normalized.ne[0], width = normalized.ne[1], rows = normalized.ne[2];
+    const int channels = normalized.ne[0], width = normalized.ne[1];
+    const int rows     = packed != nullptr ? packed->sequences : normalized.ne[2];
+    if (packed != nullptr) {
+        require_packed_rows(*packed, width, width, "ple_conv_commit");
+        require(normalized.ne[2] == 1, "a packed commit's columns are one row");
+    }
     require(rows > 0 && width > 0 && commit_columns.ne[0] == rows && slots.ne[0] == rows &&
                 states.ne[0] == channels && states.ne[1] > 0,
             "commit shapes disagree");
     commit_kernel<<<dim3((channels + kThreads - 1) / kThreads, rows), kThreads, 0, stream>>>(
         static_cast<const bf16*>(normalized.data), states.ne[1], channels, width,
         static_cast<const std::int32_t*>(commit_columns.data), static_cast<bf16*>(states.data),
-        static_cast<const std::int32_t*>(slots.data));
+        static_cast<const std::int32_t*>(slots.data), detail::PackedColumns::of(packed));
     check_launch("commit");
 }
 

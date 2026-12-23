@@ -118,7 +118,7 @@ void accept_greedy_drafts(const Tensor& target_tokens, const Tensor& logits, con
         speculative_sampling_partial_topk_kernel<Logit>, static_cast<const Logit*>(logits.data),
         static_cast<const std::int32_t*>(drafts.data),
         static_cast<const std::int32_t*>(current_extents.data), configs, token_domain,
-        physical_rows, cols, drafts.ne[0], scratch, layout.bytes));
+        physical_rows, cols, drafts.ne[0], scratch, layout.bytes, PackedColumns{}));
     CUDA_CHECK(cudaGetLastError());
     const dim3 batched_group_grid(static_cast<unsigned int>(groups),
                                   static_cast<unsigned int>(cols),
@@ -133,7 +133,7 @@ void accept_greedy_drafts(const Tensor& target_tokens, const Tensor& logits, con
         static_cast<std::int32_t*>(licensed_tokens.data),
         static_cast<std::int32_t*>(licensed_counts.data), static_cast<std::int32_t*>(accepted.data),
         configs, token_domain, cols, partial_blocks, groups, scratch, layout.bytes,
-        static_cast<const Logit*>(logits.data), physical_rows));
+        static_cast<const Logit*>(logits.data), physical_rows, PackedColumns{}));
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -143,17 +143,24 @@ void accept_sparse_drafts(const Tensor& target_tokens, const Tensor& logits, con
                           Tensor& round_lengths, Tensor& round_anchors, Tensor& licensed_tokens,
                           Tensor& licensed_counts, Tensor& accepted_drafts, std::int32_t token_domain,
                           const SamplingConfig* configs, bool raw_greedy, bool block_verification,
-                          DeviceSpan workspace, cudaStream_t stream) {
-    const std::int32_t batch = drafts.ne[1];
-    const std::int32_t k     = drafts.ne[0];
-    const std::int32_t cols  = k + 1;
+                          DeviceSpan workspace, cudaStream_t stream, const PackedRows* packed) {
+    const std::int32_t batch    = drafts.ne[1];
+    const std::int32_t k        = drafts.ne[0];
+    const std::int32_t cols     = k + 1;
+    const PackedColumns columns = PackedColumns::of(packed);
+    // A block a target column: the rectangle's (column, row), or the packed round's columns.
+    const auto column_grid = [&](std::int32_t blocks) {
+        return packed != nullptr ? dim3(static_cast<unsigned int>(blocks), static_cast<unsigned int>(packed->columns), 1)
+                                 : dim3(static_cast<unsigned int>(blocks), static_cast<unsigned int>(cols),
+                                        static_cast<unsigned int>(batch));
+    };
     if (raw_greedy) {
         speculative_accept_sparse_warp_greedy_kernel<Logit><<<1, 32 * batch, 0, stream>>>(
             static_cast<const int*>(target_tokens.data), static_cast<const Logit*>(logits.data),
             static_cast<const int*>(drafts.data), static_cast<const int*>(current_extents.data),
             static_cast<int*>(round_lengths.data), static_cast<int*>(round_anchors.data),
             static_cast<int*>(licensed_tokens.data), static_cast<int*>(licensed_counts.data),
-            static_cast<int*>(accepted_drafts.data), configs, logits.ne[0], k);
+            static_cast<int*>(accepted_drafts.data), configs, logits.ne[0], k, columns);
         CUDA_CHECK(cudaGetLastError());
         return;
     }
@@ -163,20 +170,15 @@ void accept_sparse_drafts(const Tensor& target_tokens, const Tensor& logits, con
     const std::int32_t partial_blocks = div_up(token_domain, kSamplerPartialTileItems);
     const std::int32_t groups         = sampler_group_count(partial_blocks);
     const SamplingWorkspace scratch   = layout.bind(workspace);
-    const dim3 partial_grid(static_cast<unsigned int>(partial_blocks),
-                            static_cast<unsigned int>(cols), static_cast<unsigned int>(batch));
-    CUDA_CHECK(pdl::launch_consumer({dim3(partial_grid), dim3(kSamplerBlock), 0, stream},
+    CUDA_CHECK(pdl::launch_consumer({column_grid(partial_blocks), dim3(kSamplerBlock), 0, stream},
                                     speculative_sampling_partial_topk_kernel<Logit>,
                                     static_cast<const Logit*>(logits.data),
                                     static_cast<const std::int32_t*>(drafts.data),
                                     static_cast<const std::int32_t*>(current_extents.data), configs,
-                                    token_domain, logits.ne[0], cols, k, scratch, layout.bytes));
+                                    token_domain, logits.ne[0], cols, k, scratch, layout.bytes, columns));
     CUDA_CHECK(cudaGetLastError());
 
-    const dim3 group_grid(static_cast<unsigned int>(groups), static_cast<unsigned int>(cols),
-                          static_cast<unsigned int>(batch));
-
-    CUDA_CHECK(pdl::launch_consumer({dim3(group_grid), dim3(kSamplerGroupBlock), 0, stream},
+    CUDA_CHECK(pdl::launch_consumer({column_grid(groups), dim3(kSamplerGroupBlock), 0, stream},
                                     block_verification
                                         ? speculative_sampling_group_finalize_kernel<Logit, true, true>
                                         : speculative_sampling_group_finalize_kernel<Logit, true, false>,
@@ -192,7 +194,7 @@ void accept_sparse_drafts(const Tensor& target_tokens, const Tensor& logits, con
                                     static_cast<std::int32_t*>(accepted_drafts.data), configs,
                                     token_domain, cols, partial_blocks, groups, scratch,
                                     layout.bytes, static_cast<const Logit*>(logits.data),
-                                    logits.ne[0]));
+                                    logits.ne[0], columns));
 
     CUDA_CHECK(cudaGetLastError());
 }
@@ -222,17 +224,18 @@ void speculative_accept_sparse_drafts_launch(
     const Tensor& candidate_ids, const Tensor& proposal_q, const Tensor& current_extents,
     Tensor& round_lengths, Tensor& round_anchors, Tensor& licensed_tokens, Tensor& licensed_counts,
     Tensor& accepted_drafts, std::int32_t token_domain, const SamplingConfig* configs,
-    bool raw_greedy, bool block_verification, DeviceSpan workspace, cudaStream_t stream) {
+    bool raw_greedy, bool block_verification, DeviceSpan workspace, cudaStream_t stream,
+    const PackedRows* packed) {
     if (logits.dtype == DType::FP32) {
         accept_sparse_drafts<float>(target_tokens, logits, drafts, candidate_ids, proposal_q, current_extents,
                                     round_lengths, round_anchors, licensed_tokens, licensed_counts,
                                     accepted_drafts, token_domain, configs, raw_greedy, block_verification,
-                                    workspace, stream);
+                                    workspace, stream, packed);
     } else {
         accept_sparse_drafts<__nv_bfloat16>(target_tokens, logits, drafts, candidate_ids, proposal_q,
                                             current_extents, round_lengths, round_anchors, licensed_tokens,
                                             licensed_counts, accepted_drafts, token_domain, configs, raw_greedy,
-                                            block_verification, workspace, stream);
+                                            block_verification, workspace, stream, packed);
     }
 }
 

@@ -9,6 +9,7 @@
 // registered full-vocabulary stochastic route uses the sampling partial/group
 // pipeline and caller-owned workspace. Sparse acceptance and emission use one warp per request.
 
+#include "ops/common/packed_rows.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/kernel/sampling_device.cuh"
 
@@ -199,37 +200,50 @@ __device__ __forceinline__ void speculative_check_targets_warp(const int* row_ta
     if (__ballot_sync(0xffffffffU, !finite) != 0U && lane == 0) { *nonfinite = 1; }
 }
 
+// `row_targets`: the row's target tokens, from its first column.
 template <class Logit = __nv_bfloat16>
 __device__ __forceinline__ void speculative_sparse_warp_greedy(
-    const int* target_tokens, const int* drafts, int* lengths, int* anchors, int* licensed_tokens,
+    const int* row_targets, const int* drafts, int* lengths, int* anchors, int* licensed_tokens,
     int* licensed_counts, int* accepted, int row, int extent, int k, const Logit* row_logits = nullptr,
     int physical_rows = 0, std::int32_t* nonfinite = nullptr) {
     const int lane = threadIdx.x & 31;
     int a          = extent;
     for (int base = 0; base < k; base += 32) {
         const int column = base + lane;
-        const bool reject =
-            column < extent && target_tokens[row * (k + 1) + column] != drafts[row * k + column];
+        const bool reject = column < extent && row_targets[column] != drafts[row * k + column];
         const unsigned mask = __ballot_sync(0xffffffffU, reject);
         if (mask) a = min(a, base + __ffs(mask) - 1);
     }
-    const int terminal = target_tokens[row * (k + 1) + a];
+    const int terminal = row_targets[a];
     speculative_sparse_warp_store(drafts, k, row, a, terminal, lengths, anchors, licensed_tokens,
                                   licensed_counts, accepted);
-    speculative_check_targets_warp(target_tokens + row * (k + 1), row_logits, physical_rows, a,
-                                   nonfinite);
+    speculative_check_targets_warp(row_targets, row_logits, physical_rows, a, nonfinite);
+}
+
+// The row and the column in it of a launch over target columns: (z, y) of a rectangle's grid, or column y of a packed round.
+struct SpeculativeColumn {
+    int row, column;
+};
+
+__device__ __forceinline__ SpeculativeColumn speculative_column(const detail::PackedColumns& packed) {
+    const int y = static_cast<int>(blockIdx.y);
+    if (packed.first == nullptr) { return {static_cast<int>(blockIdx.z), y}; }
+    const int row = packed.row[y];
+    return {row, y - packed.first[row]};
 }
 
 template <class Logit>
 __global__ __launch_bounds__(256) void speculative_accept_sparse_warp_greedy_kernel(
     const int* target_tokens, const Logit* logits, const int* drafts,
     const int* current_extents, int* lengths, int* anchors, int* licensed_tokens,
-    int* licensed_counts, int* accepted, const SamplingConfig* configs, int physical_rows, int k) {
+    int* licensed_counts, int* accepted, const SamplingConfig* configs, int physical_rows, int k,
+    detail::PackedColumns packed) {
     const int row    = threadIdx.x / 32;
     const int extent = min(k, max(0, current_extents[row]));
+    const int first  = packed.begin(row, k + 1);
     speculative_sparse_warp_greedy(
-        target_tokens, drafts, lengths, anchors, licensed_tokens, licensed_counts, accepted, row,
-        extent, k, logits + static_cast<std::int64_t>(row) * (k + 1) * physical_rows,
+        target_tokens + first, drafts, lengths, anchors, licensed_tokens, licensed_counts, accepted, row,
+        extent, k, logits + static_cast<std::int64_t>(first) * physical_rows,
         physical_rows, configs[row].nonfinite);
 }
 
@@ -608,10 +622,10 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
     const Logit* logits, const std::int32_t* drafts, const std::int32_t* current_extents,
     const SamplingConfig* configs, std::int32_t token_domain, std::int32_t physical_rows,
     std::int32_t cols, std::int32_t k, SamplingWorkspace workspace,
-    std::size_t workspace_row_stride) {
+    std::size_t workspace_row_stride, detail::PackedColumns packed) {
     pdl::enter();
-    const int row     = static_cast<int>(blockIdx.z);
-    const int col     = static_cast<int>(blockIdx.y);
+    const SpeculativeColumn place = speculative_column(packed);
+    const int row = place.row, col = place.column;
     const int partial = static_cast<int>(blockIdx.x);
     int extent        = current_extents[row];
     extent            = extent < 0 ? 0 : (extent > k ? k : extent);
@@ -632,7 +646,7 @@ __launch_bounds__(kSamplerBlock) __global__ void speculative_sampling_partial_to
     __shared__ unsigned long long greedy_warp_keys[kSamplerBlock / 32];
 
     const int cap                  = greedy ? 1 : sampling_candidate_cap(cfg, token_domain);
-    const std::int64_t base        = (static_cast<std::int64_t>(row) * cols + col) * physical_rows;
+    const std::int64_t base        = (static_cast<std::int64_t>(packed.begin(row, cols)) + col) * physical_rows;
     const std::int32_t* row_drafts = drafts + row * k;
     const int tile_start           = partial * kSamplerPartialTileItems;
     // BF16 logits without penalties: 32-bit tile keys (16 value bits, 16 tile-index bits). FP32
@@ -698,18 +712,19 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
     std::int32_t* licensed_counts, std::int32_t* accepted, const SamplingConfig* configs,
     std::int32_t token_domain, std::int32_t cols, std::int32_t partial_blocks,
     std::int32_t group_count, SamplingWorkspace workspace, std::size_t workspace_row_stride,
-    const Logit* logits, std::int32_t physical_rows) {
+    const Logit* logits, std::int32_t physical_rows, detail::PackedColumns packed) {
     pdl::enter();
-    const int row   = static_cast<int>(blockIdx.z);
+    const SpeculativeColumn place = speculative_column(packed);
+    const int row = place.row, col = place.column;
     const int group = static_cast<int>(blockIdx.x);
-    const int col   = static_cast<int>(blockIdx.y);
     const int tid   = threadIdx.x;
     const int k     = cols - 1;
     int extent      = current_extents[row];
     extent          = extent < 0 ? 0 : (extent > k ? k : extent);
     if (col > extent) { return; }
     const SamplingConfig cfg        = configs[row];
-    const std::int32_t* row_targets = target_tokens + row * cols;
+    const std::int32_t first        = packed.begin(row, cols);
+    const std::int32_t* row_targets = target_tokens + first;
     const std::int32_t* row_drafts  = drafts + row * k;
     std::int32_t* row_tokens        = licensed_tokens + row * cols;
     if (token_domain <= kSamplerTileItems) { return; }
@@ -717,10 +732,10 @@ __launch_bounds__(kSamplerGroupBlock) __global__ void speculative_sampling_group
     const bool penalties = sampling_adjusts(cfg);
 
     if (greedy && !penalties && cfg.mask.words == nullptr) {
-        const Logit* row_logits = logits + static_cast<std::int64_t>(row) * cols * physical_rows;
+        const Logit* row_logits = logits + static_cast<std::int64_t>(first) * physical_rows;
         if constexpr (SparseProposal) {
             if (tid < 32 && col == 0 && group == 0)
-                speculative_sparse_warp_greedy(target_tokens, drafts, lengths, anchors,
+                speculative_sparse_warp_greedy(row_targets, drafts, lengths, anchors,
                                                licensed_tokens, licensed_counts, accepted, row,
                                                extent, k, row_logits, physical_rows,
                                                cfg.nonfinite);
@@ -1392,7 +1407,7 @@ __global__ __launch_bounds__(256) void speculative_accept_tree_warp_greedy_kerne
         return;
     }
     const int chain = min(columns - 1, max(0, current_extents[row]));
-    speculative_sparse_warp_greedy(target_tokens, drafts, lengths, anchors, licensed_tokens,
+    speculative_sparse_warp_greedy(target_tokens + row * columns, drafts, lengths, anchors, licensed_tokens,
                                    licensed_counts, accepted, row, chain, columns - 1, row_logits,
                                    physical_rows, nonfinite);
     speculative_tree_chain_path(row, columns, accepted, accepted_path, accepted_branch);
@@ -1522,7 +1537,7 @@ __launch_bounds__(kSamplerGroupBlock) __global__
                     row, cols, lengths, anchors, licensed_tokens, licensed_counts, accepted,
                     accepted_path, accepted_branch, row_logits, physical_rows, cfg.nonfinite);
             } else {
-                speculative_sparse_warp_greedy(target_tokens, drafts, lengths, anchors,
+                speculative_sparse_warp_greedy(target_tokens + row * cols, drafts, lengths, anchors,
                                                licensed_tokens, licensed_counts, accepted, row,
                                                chain, k, row_logits, physical_rows,
                                                cfg.nonfinite);

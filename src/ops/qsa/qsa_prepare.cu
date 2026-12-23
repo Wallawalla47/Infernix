@@ -18,6 +18,7 @@
 #include "ops/common/rope_angle.cuh"
 #include "ops/common/math.cuh"
 #include "ops/common/memory.cuh"
+#include "ops/common/packed_rows.cuh"
 #include "ops/common/warp.cuh"
 #include "ops/kernel/paged_kv_address.cuh"
 #include "ops/kv_cache/append/geometry.cuh"
@@ -96,6 +97,7 @@ struct PrepareArgs {
     float attention_scale;   // YaRN's cosine/sine scale (one when unscaled)
     bool update_tails;
     double inverse[kPairs];  // FP64 inverse frequencies, YaRN or unscaled (prepare_rope)
+    detail::PackedColumns packed; // QsaBatch::packed: where each column's sequence begins and ends
 };
 
 // ------------------------------------------------------------------------------- rotation
@@ -303,16 +305,16 @@ __device__ __forceinline__ void prepare_kv(const PrepareArgs& a, int column, int
     }
 }
 
-// The pooled key of sequence `sequence`'s block starting at `first` (start: the sequence's first
-// column position): qsa_pool_keys's mean (raw keys before the call from the tails, in position
+// The pooled key of sequence `sequence`'s block starting at `first` (begin: the sequence's first column, start: its
+// position): qsa_pool_keys's mean (raw keys before the call from the tails, in position
 // order, rounded to BF16), then the FP32 normalization and rotation and one BF16 rounding.
-__device__ __forceinline__ void pool_block(const PrepareArgs& a, int sequence, int start, int first, int lane) {
+__device__ __forceinline__ void pool_block(const PrepareArgs& a, int sequence, int begin, int start, int first, int lane) {
     const int ratio = a.ratio;
     const int tail  = a.tail_slots[sequence];
     float sum[4]    = {0.0F, 0.0F, 0.0F, 0.0F};
     for (int q = first; q < first + ratio; ++q) {
         const bf16* raw = q >= start
-                              ? a.index_k + static_cast<std::size_t>(sequence * a.width + (q - start)) * kIndexDim
+                              ? a.index_k + static_cast<std::size_t>(begin + (q - start)) * kIndexDim
                               : a.tails + (static_cast<std::size_t>(tail) * (ratio - 1) + q % ratio) * kIndexDim;
 #pragma unroll
         for (int j = 0; j < 4; ++j) { sum[j] += __bfloat162float(raw[lane + 32 * j]); }
@@ -324,7 +326,7 @@ __device__ __forceinline__ void pool_block(const PrepareArgs& a, int sequence, i
     }
     normalize_row(x, a.index_key_norm, a.eps, lane);
     // The block's first token: a column of this call, or the sequence's block start before it.
-    const int coordinate = first >= start ? column_coordinate(a, sequence * a.width + (first - start), lane)
+    const int coordinate = first >= start ? column_coordinate(a, begin + (first - start), lane)
                                           : a.block_rope[(lane % 3) * a.batch + sequence];
     float c, s;
     rotation_sincos(a, lane, coordinate, c, s);
@@ -364,12 +366,14 @@ __device__ __forceinline__ void write_tails(const PrepareArgs& a, int sequence, 
 // position and completes inside it) reads the tails, so the sequence's first column pools it and
 // only then rewrites the tails: no other task reads them.
 __device__ __forceinline__ void prepare_pool(const PrepareArgs& a, int column, int lane) {
-    const int sequence = column / a.width;
-    const int start    = a.positions[sequence * a.width];
-    if (column % a.width == 0) {
-        const int last  = a.positions[sequence * a.width + a.width - 1];
+    const int sequence = column / a.width; // the column in a packed call, whose operands are given per column
+    const int row      = a.packed.sequence(column, a.width);
+    const int begin    = a.packed.begin(row, a.width);
+    const int start    = a.positions[begin];
+    if (column == begin) {
+        const int last  = a.positions[a.packed.end(row, a.width) - 1];
         const int first = start - start % a.ratio;
-        if (first < start && first + a.ratio - 1 <= last) { pool_block(a, sequence, start, first, lane); }
+        if (first < start && first + a.ratio - 1 <= last) { pool_block(a, sequence, begin, start, first, lane); }
         if (a.update_tails) {
             __syncwarp(); // the carried block's tail reads precede the tail writes
             write_tails(a, sequence, start, lane);
@@ -378,7 +382,7 @@ __device__ __forceinline__ void prepare_pool(const PrepareArgs& a, int column, i
     }
     const int position = a.positions[column];
     const int first    = position - a.ratio + 1;
-    if ((position + 1) % a.ratio == 0 && first >= start) { pool_block(a, sequence, start, first, lane); }
+    if ((position + 1) % a.ratio == 0 && first >= start) { pool_block(a, sequence, begin, start, first, lane); }
 }
 
 template <KvCacheStorage Storage, class Geometry>
@@ -542,6 +546,11 @@ void qsa_prepare(const QsaPrepareInputs& inputs, const QsaPrepareNorms& norms, T
     require(tails.data != nullptr && tails.dtype == DType::BF16 && tails.is_contiguous() &&
                 tails.ne[0] == kIndexDim && tails.ne[1] == geometry.ratio - 1,
             "tails are BF16 [128, R - 1, slots]");
+    if (batch.packed != nullptr) {
+        require_packed_rows(*batch.packed, columns, columns, "qsa_prepare");
+        require(batch.width == 1 && columns <= kQsaPackedColumns && !batch.update_tails && !layer.held.present(),
+                "a packed call holds at most 16 columns of width 1 and leaves the tails");
+    }
 
     // The layer's planes (the storage's layout) and pooled keys.
     require(layer.kv.head_dim == kHeadDim && layer.kv.num_kv_heads == kv_heads, "KV geometry differs");
@@ -611,6 +620,7 @@ void qsa_prepare(const QsaPrepareInputs& inputs, const QsaPrepareNorms& norms, T
     args.ratio            = geometry.ratio;
     args.eps              = geometry.eps;
     args.update_tails     = batch.update_tails;
+    args.packed           = detail::PackedColumns::of(batch.packed);
     {
         // The split rotation's coefficients (ops::rope with the model's prepared operand; the theta-1e7 table).
         const PreparedRope prepared =

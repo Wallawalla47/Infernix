@@ -1,6 +1,7 @@
 #pragma once
 
 #include "core/tensor.h"
+#include "infernix/ops/packed_rows.h"
 #include "infernix/ops/sampling.h"
 
 #include <cuda_runtime.h>
@@ -239,6 +240,10 @@ void speculative_accept_greedy_drafts(const Tensor& target_tokens, const Tensor&
  *   all_rows_greedy_without_penalties=true promises the matching device configs and enables the
  *   raw target_tokens route. A false flag selects the general route and supports mixed rows.
  *
+ * Packed rows:
+ *   With `packed` (B sequences over C columns), target_tokens is I32 [C] and logits [rows,C]: row b's target columns are those of
+ *   sequence b, and current_extents[b] is below their number. Everything else keeps its shape and its K.
+ *
  * Workspace:
  *   Caller-owned transient storage reported by
  *   speculative_accept_sparse_drafts_workspace_capacity_bytes().
@@ -248,7 +253,8 @@ void speculative_accept_sparse_drafts(
     const Tensor& candidate_ids, const Tensor& proposal_q, const Tensor& current_extents,
     Tensor& round_lengths, Tensor& round_anchors, Tensor& licensed_tokens, Tensor& licensed_counts,
     Tensor& accepted_drafts, std::int32_t token_domain, const SamplingConfig* configs,
-    SpeculativeAcceptExecutionEnvelope envelope, WorkspaceArena& workspace, cudaStream_t stream);
+    SpeculativeAcceptExecutionEnvelope envelope, WorkspaceArena& workspace, cudaStream_t stream,
+    const PackedRows* packed = nullptr);
 
 /**
  * Op: speculative_sample_sparse_drafts

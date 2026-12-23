@@ -99,8 +99,8 @@ Tensor allocate_nvfp4_projection(Allocator& allocator, std::int32_t columns, std
     return allocator.alloc(DType::BF16, {16 * kHeadDim, columns, detail::context_kv_nvfp4_group(columns, layers)});
 }
 
-void require_profile(std::int32_t width, std::int32_t batch, std::int32_t most) {
-    if (batch < 1 || batch > most || width < 1) {
+void require_profile(std::int32_t width, std::int32_t batch) {
+    if (batch < 1 || batch > kContextKVMaterializeMaxRows || width < 1) {
         throw std::invalid_argument("context_kv_materialize: invalid W/B");
     }
     if (width <= kBatchedWidth) return;
@@ -108,8 +108,8 @@ void require_profile(std::int32_t width, std::int32_t batch, std::int32_t most) 
     throw std::invalid_argument("context_kv_materialize: unsupported W/B profile");
 }
 
-void require_interval(std::int32_t batch, std::int32_t most, std::int32_t min_width, std::int32_t max_width) {
-    if (batch < 1 || batch > most || min_width < 1 || max_width < min_width) {
+void require_interval(std::int32_t batch, std::int32_t min_width, std::int32_t max_width) {
+    if (batch < 1 || batch > kContextKVMaterializeMaxRows || min_width < 1 || max_width < min_width) {
         throw std::invalid_argument("context_kv_materialize workspace: invalid interval");
     }
     if (batch == 1) {
@@ -158,7 +158,7 @@ std::size_t context_kv_materialize_workspace_capacity_bytes(std::int32_t layers,
     if (!registered_kv_heads(kv_heads)) {
         throw std::invalid_argument("context_kv_materialize workspace: the drafter has 8 or 2 K/V heads");
     }
-    require_interval(batch_size, qtype == QType::NVFP4 ? 16 : 8, min_width, max_width);
+    require_interval(batch_size, min_width, max_width);
     if (qtype == QType::NVFP4) {
         if (kv_heads != 8) { throw std::invalid_argument("context_kv_materialize workspace: NVFP4 has 8 K/V heads"); }
         std::size_t capacity = 0;
@@ -204,7 +204,7 @@ void context_kv_materialize(
     if (!context_kv_materialize_layer_count(layers.size())) {
         throw std::invalid_argument("context_kv_materialize: the drafter has 5 or 6 layers");
     }
-    require_profile(width, batch, hidden == kNvfp4Hidden ? 16 : 8);
+    require_profile(width, batch);
     require_tensor(context, DType::BF16, hidden, width, batch, 1, 16, "context");
     require_tensor(positions, DType::I32, width, batch, 1, 1, alignof(std::int32_t), "positions");
     require_tensor(counts, DType::I32, batch, 1, 1, 1, alignof(std::int32_t), "counts");

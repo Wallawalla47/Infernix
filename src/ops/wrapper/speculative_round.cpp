@@ -334,7 +334,8 @@ void speculative_accept_sparse_drafts(
     const Tensor& candidate_ids, const Tensor& proposal_q, const Tensor& current_extents,
     Tensor& round_lengths, Tensor& round_anchors, Tensor& licensed_tokens, Tensor& licensed_counts,
     Tensor& accepted_drafts, std::int32_t token_domain, const SamplingConfig* configs,
-    SpeculativeAcceptExecutionEnvelope envelope, WorkspaceArena& workspace, cudaStream_t stream) {
+    SpeculativeAcceptExecutionEnvelope envelope, WorkspaceArena& workspace, cudaStream_t stream,
+    const PackedRows* packed) {
     constexpr const char* op = "speculative_accept_sparse_drafts";
     const int physical = sparse_chain_rows(token_domain);
     if (!physical) {
@@ -349,9 +350,18 @@ void speculative_accept_sparse_drafts(
     if (batch < 1 || batch > kSparseMaxBatch) {
         throw std::invalid_argument("speculative_accept_sparse_drafts: B must be 1..8");
     }
-    require_matrix(target_tokens, DType::I32, columns, batch, op, "target_tokens");
     require_logits_dtype(logits, op);
-    require_tensor3(logits, logits.dtype, physical, columns, batch, op, "logits");
+    if (packed != nullptr) {
+        require_packed_rows(*packed, packed->columns, batch, op);
+        if (packed->sequences != batch) {
+            throw std::invalid_argument("speculative_accept_sparse_drafts: a packed round has one sequence a row of drafts");
+        }
+        require_vector(target_tokens, DType::I32, packed->columns, op, "target_tokens");
+        require_matrix(logits, logits.dtype, physical, packed->columns, op, "logits");
+    } else {
+        require_matrix(target_tokens, DType::I32, columns, batch, op, "target_tokens");
+        require_tensor3(logits, logits.dtype, physical, columns, batch, op, "logits");
+    }
     require_matrix(drafts, DType::I32, k, batch, op, "drafts");
     require_tensor3(candidate_ids, DType::I32, kSparseCandidates, k, batch, op, "candidate_ids");
     require_tensor3(proposal_q, DType::FP32, kSparseCandidates, k, batch, op, "proposal_q");
@@ -373,7 +383,7 @@ void speculative_accept_sparse_drafts(
         target_tokens, logits, drafts, candidate_ids, proposal_q, current_extents, round_lengths,
         round_anchors, licensed_tokens, licensed_counts, accepted_drafts, token_domain, configs,
         envelope.all_rows_greedy_without_penalties,
-        envelope.block_verification && !envelope.all_rows_greedy_without_penalties, scratch, stream);
+        envelope.block_verification && !envelope.all_rows_greedy_without_penalties, scratch, stream, packed);
 }
 
 std::size_t speculative_accept_sparse_tree_workspace_capacity_bytes(std::int32_t token_domain,

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "ops/common/bf16_vector.cuh"
+#include "ops/common/packed_rows.cuh"
 #include "core/pdl.cuh"
 #include "ops/linear_attention/gated_delta_net/common.cuh"
 #include "ops/linear_attention/gated_delta_net/launch.h"
@@ -258,6 +259,7 @@ struct RecurrentCoordinates {
     std::uint32_t qk_head;
     std::uint32_t dv_base;
     std::uint32_t dqk_base;
+    std::int32_t first_column = 0; // the row's first column in the call's tensors (the record and fold forms)
 };
 
 // The warp's four rows read out with a normalised query; the first lane of each quarter stores its row.
@@ -419,7 +421,8 @@ struct HeadNormAccess {
     float eps                    = 0.0f;
     bool sigmoid                 = false;
 
-    static HeadNormAccess of(const GdnHeadNorm* norm, const Tensor& out) {
+    // `sequences`: the call's rows, each of which counts its heads in.
+    static HeadNormAccess of(const GdnHeadNorm* norm, const Tensor& out, std::int32_t sequences) {
         if (norm == nullptr) { return {}; }
         const auto rows = [&](const Tensor& t) {
             return t.data != nullptr && t.dtype == DType::BF16 && t.is_contiguous() && t.numel() == out.numel() &&
@@ -428,7 +431,7 @@ struct HeadNormAccess {
         const auto& [weight, gate, normed, arrivals, kind, eps] = *norm;
         if (!rows(gate) || !rows(normed) || gate.data == normed.data || !out.is_contiguous() || weight.data == nullptr ||
             weight.dtype != DType::BF16 || weight.numel() != kStateDim || reinterpret_cast<std::uintptr_t>(weight.data) % 4 != 0 ||
-            arrivals.data == nullptr || arrivals.dtype != DType::I32 || arrivals.numel() < static_cast<std::int64_t>(out.ne[1]) * out.ne[3] ||
+            arrivals.data == nullptr || arrivals.dtype != DType::I32 || arrivals.numel() < static_cast<std::int64_t>(out.ne[1]) * sequences ||
             !(eps > 0.0f)) {
             throw std::invalid_argument("gated_delta_net: the head norm needs BF16 [128] weights, a gate and an output of the recurrence's "
                                         "output shape, I32 [Hv, B] arrivals and a positive eps");
@@ -441,9 +444,9 @@ struct HeadNormAccess {
 
 // Behind a block's last output store. A head's rows come from kStateDim / kBlockDv blocks, each of which counts itself in; the one that
 // comes last reads the head's columns back, a warp a column, and normalises them with rmsnorm_warp_bf16x2_kernel's arithmetic in its order.
-// `last` is shared memory of the block.
+// `last` is shared memory of the block; the row's columns are the `width` from `first`.
 __device__ __forceinline__ void normalise_head(const HeadNormAccess& norm, const __nv_bfloat16* out, const RecurrentCoordinates& coord,
-                                               const head_map& heads, std::int32_t width, std::int32_t& last) {
+                                               const head_map& heads, std::int32_t first, std::int32_t width, std::int32_t& last) {
     if (norm.weight == nullptr) { return; }
     constexpr int kPairs = kStateDim / 2, kLanePairs = kPairs / kWarpSize;
     __syncthreads(); // every warp has stored its rows
@@ -457,7 +460,7 @@ __device__ __forceinline__ void normalise_head(const HeadNormAccess& norm, const
     __syncthreads();
     if (last == 0) { return; }
     for (std::int32_t token = coord.warp; token < width; token += kNumWarps) {
-        const std::int64_t row  = (static_cast<std::int64_t>(coord.batch) * width + token) * heads.H_v + coord.value_head;
+        const std::int64_t row  = (static_cast<std::int64_t>(first) + token) * heads.H_v + coord.value_head;
         const std::int64_t base = row * kPairs + coord.lane;
         __nv_bfloat162 values[kLanePairs], weights[kLanePairs], gates[kLanePairs];
 #pragma unroll
@@ -588,21 +591,24 @@ struct RecordAccess {
     std::int32_t width;
     std::int64_t state_slot_stride;
     float scale;
+    PackedColumns packed{}; // gated_delta_net_replay_record_conv's packed rows
 
     __device__ __forceinline__ RecurrentCoordinates coordinates() const {
-        return make_coordinates(static_cast<std::int32_t>(blockIdx.y), 0,
-                                static_cast<std::int32_t>(blockIdx.z), heads);
+        RecurrentCoordinates coord = make_coordinates(static_cast<std::int32_t>(blockIdx.y), 0,
+                                                      static_cast<std::int32_t>(blockIdx.z), heads);
+        coord.first_column         = packed.begin(coord.batch, width);
+        return coord;
     }
 
     __device__ __forceinline__ std::int32_t
     active_columns(const RecurrentCoordinates& coord) const {
         if constexpr (Masked) { return valid_columns[coord.batch]; }
-        return width;
+        return packed.end(coord.batch, width) - coord.first_column;
     }
 
     __device__ __forceinline__ std::int64_t column(const RecurrentCoordinates& coord,
                                                    std::int32_t token) const {
-        return static_cast<std::int64_t>(coord.batch) * width + token;
+        return static_cast<std::int64_t>(coord.first_column) + token;
     }
 
     __device__ __forceinline__ const State*
@@ -668,7 +674,7 @@ struct RecordAccess {
 template <class State>
 struct RecordConvAccess {
     RecordAccess<false, State> record; // states, initial slots, records, out (q, k, v, g and beta unused)
-    const __nv_bfloat16* qkv;           // [C, width, rows]: q's channels, then k's, then v's
+    const __nv_bfloat16* qkv;           // [C, columns]: q's channels, then k's, then v's
     const __nv_bfloat16* conv_weight;   // [C, 4]
     const __nv_bfloat16* conv_states;   // [C, 3, slots]
     const __nv_bfloat16* gate_a;
@@ -824,12 +830,14 @@ struct FoldAccess {
     const std::int32_t* device_slots  = nullptr;
     const std::int32_t* device_commit = nullptr;
     std::int32_t slot_count           = 0;
+    PackedColumns packed{}; // device rows that share the layer's one record row
 
     __device__ __forceinline__ GdnReplayFoldKernelRow row_of(std::int32_t batch) const {
         if (device_commit == nullptr) { return rows.row[batch]; }
         const std::int32_t slot = __ldg(device_slots + batch);
         std::int32_t commit     = __ldg(device_commit + batch);
-        if (commit < 0 || commit > width || slot < 0 || slot >= slot_count) { commit = 0; }
+        const std::int32_t most = packed.end(batch, width) - packed.begin(batch, width);
+        if (commit < 0 || commit > most || slot < 0 || slot >= slot_count) { commit = 0; }
         return {slot, slot, commit, 0};
     }
 
@@ -852,7 +860,8 @@ struct FoldAccess {
                 value_head,
                 qk_head,
                 dv_base,
-                static_cast<std::uint32_t>(lane * kQkPerLane)};
+                static_cast<std::uint32_t>(lane * kQkPerLane),
+                packed.begin(batch, width)};
     }
 
     __device__ __forceinline__ std::int32_t
@@ -860,8 +869,9 @@ struct FoldAccess {
         return row_of(coord.batch).commit_columns;
     }
 
-    __device__ __forceinline__ std::int64_t record_outer(const RecurrentCoordinates& coord) const {
-        return static_cast<std::int64_t>(coord.layer) * record_capacity + coord.batch;
+    // Column `token` of the row in the record planes: a layer holds record_capacity rows of `width` columns.
+    __device__ __forceinline__ std::int64_t record_column(const RecurrentCoordinates& coord, std::int32_t token) const {
+        return static_cast<std::int64_t>(coord.layer) * record_capacity * width + coord.first_column + token;
     }
 
     __device__ __forceinline__ const State*
@@ -884,20 +894,17 @@ struct FoldAccess {
 
     __device__ __forceinline__ const __nv_bfloat16* key_ptr(const RecurrentCoordinates& coord,
                                                             std::int32_t token) const {
-        const std::int64_t column = record_outer(coord) * width + token;
-        return key_record + (column * Geometry::kQkHeads + coord.qk_head) * kStateDim;
+        return key_record + (record_column(coord, token) * Geometry::kQkHeads + coord.qk_head) * kStateDim;
     }
 
     __device__ __forceinline__ const __nv_bfloat16* value_ptr(const RecurrentCoordinates& coord,
                                                               std::int32_t token) const {
-        const std::int64_t column = record_outer(coord) * width + token;
-        return value_record + (column * Geometry::kValueHeads + coord.value_head) * kStateDim;
+        return value_record + (record_column(coord, token) * Geometry::kValueHeads + coord.value_head) * kStateDim;
     }
 
     __device__ __forceinline__ RawGatePair load_gate(const RecurrentCoordinates& coord,
                                                      std::int32_t token) const {
-        const std::int64_t column = record_outer(coord) * width + token;
-        return load_record_gate(gate_record, column * Geometry::kValueHeads + coord.value_head);
+        return load_record_gate(gate_record, record_column(coord, token) * Geometry::kValueHeads + coord.value_head);
     }
 
     __device__ __forceinline__ void
@@ -928,7 +935,7 @@ struct FoldAccess {
             conv_layer0 + static_cast<std::int64_t>(coord.layer) * conv_layer_stride +
             static_cast<std::int64_t>(row.destination_state_slot) * (3LL * Geometry::kConvChannels) + channel;
         const __nv_bfloat16* record =
-            conv_record + record_outer(coord) * width * Geometry::kConvChannels + channel;
+            conv_record + record_column(coord, 0) * Geometry::kConvChannels + channel;
 
         __nv_bfloat16 h0;
         __nv_bfloat16 h1;
@@ -1053,7 +1060,7 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     run_recurrent_sequence<NormalizeInputs, OutputEffects>(state, access, coord, 1);
     store_state_tile(state, access.state_write_base(coord), coord);
     __shared__ std::int32_t last;
-    normalise_head(access.head_norm, access.out, coord, access.heads, 1, last);
+    normalise_head(access.head_norm, access.out, coord, access.heads, coord.batch, 1, last);
 }
 
 // The record kernel's inputs for its CTA in shared memory (candidates QJ-01): q and k of its qk head, its state
@@ -1153,7 +1160,7 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     __shared__ __align__(16) RecordConvShared shared;
     const RecordAccess<false, State>& record = access.record;
     const RecurrentCoordinates coord         = record.coordinates();
-    const std::int32_t width                 = record.width;
+    const std::int32_t width                 = record.active_columns(coord); // the row's own in a packed call
     const int thread                         = coord.warp * kWarpSize + coord.lane;
     const std::int64_t C                     = access.conv_channels;
     const std::int64_t key_channels          = static_cast<std::int64_t>(record.heads.H_qk) * kStateDim;
@@ -1174,7 +1181,7 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
 
     // Every global read comes before the first sum, so that no two wait for each other.
     constexpr int kValuePasses = kRecordConvMaxWidth * kBlockDv / (kWarpSize * kNumWarps);
-    const __nv_bfloat16* x     = access.qkv + static_cast<std::int64_t>(coord.batch) * width * C;
+    const __nv_bfloat16* x     = access.qkv + coord.first_column * C;
     __nv_bfloat16 xq[kRecordConvMaxWidth], xk[kRecordConvMaxWidth], xv[kValuePasses][4];
 #pragma unroll
     for (int t = 0; t < kRecordConvMaxWidth; ++t) {
@@ -1250,7 +1257,7 @@ __global__ void __launch_bounds__(kWarpSize* kNumWarps, 2)
     __syncthreads();
     const RecordConvSharedAccess<RecordAccess<false, State>> inputs{record, shared, record.scale};
     run_recurrent_sequence<true, RecordEffects>(state, inputs, coord, width);
-    normalise_head(access.head_norm, record.out, coord, record.heads, width, shared.last);
+    normalise_head(access.head_norm, record.out, coord, record.heads, coord.first_column, width, shared.last);
 }
 
 // One step of a verification-tree walk: the column it computes, where its starting state comes

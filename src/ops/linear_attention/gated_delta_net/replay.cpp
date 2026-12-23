@@ -319,21 +319,24 @@ validate_fold_rows(const GdnReplayRecords& records, LinearAttentionStateAllLayer
 }
 
 // gated_delta_net_replay_record_conv: the geometry comes from the records (Hq = 16, Hv = 48 or 32, width 2..16,
-// 1..8 rows); outputs are pairwise disjoint and disjoint from every input.
+// 1..8 rows, or one row of them that a packed call's 1..8 sequences share); outputs are pairwise disjoint and disjoint
+// from every input.
 void validate_replay_record_conv(const Tensor& qkv, const Tensor& conv_weight, const Tensor& conv_states,
                                  const Tensor& a, const Tensor& b, const Tensor& a_log, const Tensor& dt_bias,
                                  float scale, const Tensor& states, const Tensor& initial_slots,
                                  const Tensor& key_record, const Tensor& value_record, const Tensor& gate_record,
-                                 const Tensor& out) {
+                                 const Tensor& out, const PackedRows* packed) {
     constexpr const char* kOp      = "gated_delta_net_replay_record_conv";
     const std::int32_t qk_heads    = key_record.ne[1];
     const std::int32_t value_heads = value_record.ne[1];
     const std::int32_t width       = key_record.ne[2];
     const std::int32_t rows        = key_record.ne[3];
     if (qk_heads != 16 || (value_heads != 48 && value_heads != 32) || width < 2 ||
-        width > detail::gated_delta_net::kRecordConvMaxWidth || rows <= 0 || rows > kMaximumRows) {
+        width > detail::gated_delta_net::kRecordConvMaxWidth || rows <= 0 || rows > kMaximumRows ||
+        (packed != nullptr && rows != 1)) {
         throw std::invalid_argument(std::string(kOp) + ": unsupported geometry");
     }
+    if (packed != nullptr) { require_packed_rows(*packed, width, kMaximumRows, kOp); }
     const std::int32_t channels = kStateDim * (2 * qk_heads + value_heads);
     require_tensor(qkv, DType::BF16, {channels, width, rows}, 2, kOp, "qkv");
     require_tensor(conv_weight, DType::BF16, {channels, 4}, 2, kOp, "convolution weight");
@@ -355,7 +358,7 @@ void validate_replay_record_conv(const Tensor& qkv, const Tensor& conv_weight, c
     }
     if (states.ne[3] <= 0) { throw std::invalid_argument(std::string(kOp) + ": state slot count must be positive"); }
     require_tensor(states, states.dtype, {kStateDim, kStateDim, value_heads, states.ne[3]}, 16, kOp, "states");
-    require_tensor(initial_slots, DType::I32, {rows}, 4, kOp, "initial state slots");
+    require_tensor(initial_slots, DType::I32, {packed != nullptr ? packed->sequences : rows}, 4, kOp, "initial state slots");
     require_tensor(key_record, DType::BF16, {kStateDim, qk_heads, width, rows}, 8, kOp, "key record");
     require_tensor(value_record, DType::BF16, {kStateDim, value_heads, width, rows}, 2, kOp, "value record");
     require_tensor(gate_record, DType::FP32, {2, value_heads, width, rows}, 8, kOp, "gate record");
@@ -388,14 +391,15 @@ void gated_delta_net_replay_record_conv(const Tensor& qkv, const Tensor& conv_we
                                         const Tensor& a, const Tensor& b, const Tensor& A_log, const Tensor& dt_bias,
                                         bool a_direct, float scale, const Tensor& ssm_states,
                                         const Tensor& initial_state_slots, Tensor& key_record, Tensor& value_record,
-                                        Tensor& gate_record, Tensor& out, cudaStream_t stream, const GdnHeadNorm* norm) {
+                                        Tensor& gate_record, Tensor& out, cudaStream_t stream, const GdnHeadNorm* norm,
+                                        const PackedRows* packed) {
     validate_replay_record_conv(qkv, conv_weight, conv_states, a, b, A_log, dt_bias, scale, ssm_states,
-                                initial_state_slots, key_record, value_record, gate_record, out);
+                                initial_state_slots, key_record, value_record, gate_record, out, packed);
     const detail::gated_delta_net::RecordConvInputs inputs{qkv, conv_weight, conv_states, a, b, A_log, dt_bias,
                                                            a_direct};
     detail::gated_delta_net::launch_recurrent_record_conv(inputs, key_record.ne[1], scale, ssm_states,
                                                           initial_state_slots, key_record, value_record, gate_record,
-                                                          out, stream, norm);
+                                                          out, stream, norm, packed);
 }
 
 void gated_delta_net_replay_record(const Tensor& q, const Tensor& k, const Tensor& v,
@@ -445,8 +449,13 @@ void GdnReplayFoldPlan::execute(std::span<const GdnReplayFoldRow> rows, cudaStre
 }
 
 void GdnReplayFoldPlan::execute_device(const Tensor& slots, const Tensor& commit_columns, std::int32_t rows,
-                                       cudaStream_t stream) const {
-    if (rows < 1 || rows > records_.spec.record_capacity) {
+                                       cudaStream_t stream, const PackedRows* packed) const {
+    if (packed != nullptr) {
+        require_packed_rows(*packed, records_.spec.width, kMaximumRows, "gdn_replay_fold");
+        if (records_.spec.record_capacity != 1 || records_.spec.steps != 1 || packed->sequences != rows) {
+            throw std::invalid_argument("gdn_replay_fold: packed rows share the one record row of a Gated DeltaNet layer");
+        }
+    } else if (rows < 1 || rows > records_.spec.record_capacity) {
         throw std::invalid_argument("gdn_replay_fold: active row count is out of range");
     }
     const auto selector = [rows](const Tensor& t, const char* what) {
@@ -457,7 +466,7 @@ void GdnReplayFoldPlan::execute_device(const Tensor& slots, const Tensor& commit
         return static_cast<const std::int32_t*>(t.data);
     };
     const detail::gated_delta_net::GdnReplayFoldDeviceRows device{selector(slots, "slots"),
-                                                                  selector(commit_columns, "commit_columns")};
+                                                                  selector(commit_columns, "commit_columns"), packed};
     detail::gated_delta_net::launch_replay_fold_device(records_, states_, device, rows, stream);
 }
 

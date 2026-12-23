@@ -13,6 +13,7 @@
 #include "core/pdl.cuh"
 #include "ops/common/fp_codec.cuh"
 #include "ops/common/memory.cuh"
+#include "ops/common/packed_rows.cuh"
 #include "ops/common/rope_angle.cuh"
 #include "ops/kernel/paged_kv_address.cuh"
 #include "ops/kv_cache/append/launch.h"
@@ -143,15 +144,15 @@ __global__ void pool_kernel(const bf16* __restrict__ raw, const bf16* __restrict
                             const std::int32_t* __restrict__ tail_slots,
                             const std::int32_t* __restrict__ rope, const std::int32_t* __restrict__ block_rope,
                             int batch, int width, int ratio, int rotary, PreparedRope prepared, float eps,
-                            bf16* __restrict__ pooled, QsaPageSpaces spaces) {
+                            bf16* __restrict__ pooled, QsaPageSpaces spaces, detail::PackedColumns packed) {
     __shared__ float scratch[4];
     __shared__ float normed[kIndexDim];
     pdl::enter(); // launched as a programmatic dependent
     const int t = blockIdx.x, d = threadIdx.x;
     const int p = positions[t];
     if ((p + 1) % ratio != 0) { return; }
-    const int sequence = t / width;
-    const int start    = positions[sequence * width];
+    const int sequence = t / width; // the column in a packed call, whose operands are given per column
+    const int start    = positions[packed.begin(packed.sequence(t, width), width)];
     const int first    = p - ratio + 1;
     float sum          = 0.0F;
     for (int q = first; q <= p; ++q) {
@@ -205,18 +206,19 @@ __global__ void tail_kernel(const bf16* __restrict__ raw, const std::int32_t* __
 __global__ void commit_tail_kernel(const bf16* __restrict__ raw, const std::int32_t* __restrict__ positions,
                                    const std::int32_t* __restrict__ commit_columns,
                                    const std::int32_t* __restrict__ tail_slots, int width, int batch, int ratio,
-                                   int slots, bf16* __restrict__ tails) {
+                                   int slots, bf16* __restrict__ tails, detail::PackedColumns packed) {
     const int sequence = blockIdx.x, layer = blockIdx.y, d = threadIdx.x;
     const int n = commit_columns[sequence];
     if (n <= 0) { return; }
-    const int start = positions[sequence * width];
+    const int begin = packed.begin(sequence, width);
+    const int start = positions[begin];
     const int last  = start + n - 1;
     const int base  = last - last % ratio;
     const int end   = min(last, base + ratio - 2);
     const bf16* layer_raw = raw + static_cast<std::size_t>(layer) * batch * width * kIndexDim;
     bf16* layer_tails     = tails + static_cast<std::size_t>(layer) * slots * (ratio - 1) * kIndexDim;
     for (int q = max(base, start); q <= end; ++q) {
-        const int column = sequence * width + (q - start);
+        const int column = begin + (q - start);
         layer_tails[(static_cast<std::size_t>(tail_slots[sequence]) * (ratio - 1) + (q % ratio)) * kIndexDim + d] =
             layer_raw[static_cast<std::size_t>(column) * kIndexDim + d];
     }
@@ -1310,6 +1312,11 @@ void qsa_pool_keys(const Tensor& raw_keys, const Tensor& norm_weight, Tensor& ta
                 contiguous(batch.block_start_rope, DType::I32) && batch.block_start_rope.ne[0] == batch.batch &&
                 batch.block_start_rope.numel() == 3 * static_cast<std::int64_t>(batch.batch),
             "pool RoPE positions are [T, 3] and block starts [batch, 3]");
+    if (batch.packed != nullptr) {
+        require_packed_rows(*batch.packed, columns, columns, "qsa_pool_keys");
+        require(batch.width == 1 && columns <= kQsaPackedColumns && !batch.update_tails,
+                "a packed call holds at most 16 columns of width 1 and leaves the tails");
+    }
     require(pdl::launch_consumer({dim3(columns), dim3(kIndexDim), 0, stream}, pool_kernel,
         static_cast<const bf16*>(raw_keys.data), static_cast<const bf16*>(norm_weight.data),
         static_cast<const bf16*>(tails.data), static_cast<const std::int32_t*>(batch.block_tables.data),
@@ -1318,7 +1325,7 @@ void qsa_pool_keys(const Tensor& raw_keys, const Tensor& norm_weight, Tensor& ta
         static_cast<const std::int32_t*>(batch.rope_positions.data),
         static_cast<const std::int32_t*>(batch.block_start_rope.data), batch.batch, batch.width, geometry.ratio,
         geometry.rotary_dim, index_rope(geometry), geometry.eps,
-        static_cast<bf16*>(layer.pooled_pages.data), layer.spaces) == cudaSuccess,
+        static_cast<bf16*>(layer.pooled_pages.data), layer.spaces, detail::PackedColumns::of(batch.packed)) == cudaSuccess,
             "pool launch failed");
     check_launch("pool");
     if (!batch.update_tails) { return; }
@@ -1332,19 +1339,22 @@ void qsa_pool_keys(const Tensor& raw_keys, const Tensor& norm_weight, Tensor& ta
 
 void qsa_commit_tails(const Tensor& raw_keys, const Tensor& positions, const Tensor& commit_columns,
                       Tensor& tails, const Tensor& tail_slots, const QsaGeometry& geometry,
-                      cudaStream_t stream) {
+                      cudaStream_t stream, const PackedRows* packed) {
     require_geometry(geometry);
     const int width = raw_keys.ne[1], batch = raw_keys.ne[2], layers = raw_keys.ne[3];
+    if (packed != nullptr) { require_packed_rows(*packed, width, width, "qsa_commit_tails"); }
+    const int sequences = packed != nullptr ? packed->sequences : batch;
     require(contiguous(raw_keys, DType::BF16) && raw_keys.ne[0] == kIndexDim && width > 0 && batch > 0 &&
                 layers > 0 && contiguous(positions, DType::I32) && positions.numel() == std::int64_t(width) * batch &&
-                contiguous(commit_columns, DType::I32) && commit_columns.ne[0] == batch &&
-                contiguous(tail_slots, DType::I32) && tail_slots.ne[0] == batch && contiguous(tails, DType::BF16) &&
-                tails.ne[0] == kIndexDim && tails.ne[1] == geometry.ratio - 1 && tails.ne[3] == layers,
+                contiguous(commit_columns, DType::I32) && commit_columns.ne[0] == sequences &&
+                contiguous(tail_slots, DType::I32) && tail_slots.ne[0] == sequences && contiguous(tails, DType::BF16) &&
+                tails.ne[0] == kIndexDim && tails.ne[1] == geometry.ratio - 1 && tails.ne[3] == layers &&
+                (packed == nullptr || batch == 1),
             "commit tail shapes disagree");
-    commit_tail_kernel<<<dim3(batch, layers), kIndexDim, 0, stream>>>(
+    commit_tail_kernel<<<dim3(sequences, layers), kIndexDim, 0, stream>>>(
         static_cast<const bf16*>(raw_keys.data), static_cast<const std::int32_t*>(positions.data),
         static_cast<const std::int32_t*>(commit_columns.data), static_cast<const std::int32_t*>(tail_slots.data),
-        width, batch, geometry.ratio, tails.ne[2], static_cast<bf16*>(tails.data));
+        width, batch, geometry.ratio, tails.ne[2], static_cast<bf16*>(tails.data), detail::PackedColumns::of(packed));
     check_launch("commit tails");
 }
 
@@ -1402,6 +1412,8 @@ void attention(const Tensor& q, const Tensor& index_q, const QsaKVLayer& layer,
     const bool prepared = append != nullptr && append->k.data == nullptr;
     require(!prepared || (window && !vq), "only a windowed nvfp4 or k8v4 call's K and V may be appended already");
     require(!wide || batch.batch == 1, "a call wider than the inline window width takes one sequence");
+    require(batch.packed == nullptr || (!held && batch.width == 1 && columns <= kQsaPackedColumns),
+            "a packed call holds at most 16 columns of width 1");
     require(!held || (window && layer.held.tags.ne[1] == batch.width && layer.held.tags.ne[2] == geometry.kv_heads &&
                       layer.held.tags.ne[3] == batch.batch),
             "held window rows are [.., width, kv_heads, batch] of a storage with a window");

@@ -9,6 +9,7 @@
 #include "core/paged_kv_cache.h"
 #include "core/pdl.cuh"
 #include "ops/common/mma.cuh"
+#include "ops/common/packed_rows.cuh"
 #include "ops/common/score_id_order.cuh"
 #include "ops/kernel/paged_kv_address.cuh"
 
@@ -212,14 +213,15 @@ __device__ __forceinline__ void score_tile_steps(const float4 (&qs)[kScoreTileCo
 // else of kScoreStepBlocks, one step per warp at a time: the narrow steps put twice the warps on the short
 // rows that leave most SMs idle (one step a warp), the wide ones shuffle less per block where every SM is
 // busy. Each pooled key is read once per tile and scored for every column of the tile that sees it. With
-// `clear`, the CTAs first zero `clear_words` words of selection state (histograms and arrival counters).
+// `clear`, the CTAs first zero `clear_words` words of selection state (histograms and arrival counters). A packed call's
+// tile is a sequence, whose columns only the device knows (`packed`; the call is one group).
 __global__ void __launch_bounds__(kScoreThreads, kScoreCtasPerSm)
     qsa_score_kernel(const bf16* __restrict__ index_q, int index_heads, const bf16* __restrict__ pooled,
                      const std::int32_t* __restrict__ tables, int table_stride,
                      const std::int32_t* __restrict__ table_rows, const std::int32_t* __restrict__ positions,
                      int width, int ratio, int top_blocks, int group_begin, const ScoreTiles tiles,
                      float* __restrict__ scores, int score_stride, std::uint32_t* __restrict__ clear,
-                     int clear_words, QsaPageSpaces spaces) {
+                     int clear_words, QsaPageSpaces spaces, const PackedColumns packed) {
     pdl::enter_streaming();
     if (clear != nullptr) {
         const std::int64_t ctas = static_cast<std::int64_t>(gridDim.x) * gridDim.y;
@@ -231,7 +233,8 @@ __global__ void __launch_bounds__(kScoreThreads, kScoreCtasPerSm)
     __shared__ float4 qs[kScoreTileColumns][kScoreHeadSlots][32]; // lane l: q[h][l + 32 j], j = 0..3
     __shared__ int column_blocks[kScoreTileColumns];
     const int tile = static_cast<int>(blockIdx.y);
-    const int c0 = tiles.first[tile], nc = tiles.columns[tile];
+    const int c0 = packed.first != nullptr ? packed.first[tile] : tiles.first[tile];
+    const int nc = packed.first != nullptr ? packed.first[tile + 1] - c0 : tiles.columns[tile];
     const int t0 = group_begin + c0;
     int tile_blocks = 0;
     for (int c = 0; c < nc; ++c) { tile_blocks = max(tile_blocks, (positions[t0 + c] + 1) / ratio); }
@@ -1365,6 +1368,11 @@ void qsa_select(const Tensor& index_q, const Tensor& pooled_pages, const QsaBatc
     const Layout l = layout(geometry, columns, max_context);
     require(scratch != nullptr && scratch_bytes >= l.total, "scratch is too small");
     const CallPlan plan = plan_call(geometry, l, columns, max_context, batch.context_bound);
+    static_assert(kQsaPackedColumns <= kScoreTileColumns && kQsaPackedColumns <= kQsaSelectGroupColumns);
+    if (batch.packed != nullptr) {
+        require_packed_rows(*batch.packed, columns, columns, "qsa_select");
+        require(batch.width == 1 && columns <= kQsaPackedColumns, "a packed call holds at most 16 columns of width 1");
+    }
 
     const std::int32_t top_blocks = geometry.budget / geometry.ratio;
     // Blocks of the longest column (every column's position + 1 is at most plan.context): the grids and the
@@ -1411,7 +1419,8 @@ void qsa_select(const Tensor& index_q, const Tensor& pooled_pages, const QsaBatc
     // split each column across CTAs (the state holds that many); a larger one gives each column a CTA.
     int screen_pairs = -1, screen_ctas = 1;
     for (std::int32_t begin = 0, n = 0; begin < columns; begin += n) {
-        const ScoreTiles tiles = score_tiles(begin, std::min(plan.capacity, columns - begin), batch.width, n);
+        ScoreTiles tiles = score_tiles(begin, std::min(plan.capacity, columns - begin), batch.width, n);
+        if (batch.packed != nullptr) { tiles.count = batch.packed->sequences; } // in one group, which holds the call
         // Fixed 2 or 4 slices a column (measured with a 512-column state, 2026-12-07) were slower than this rule at 512
         // columns (8K: +10 / +18 %) and mixed at 4,096 (128K: -3 / +2 %).
         const int slices =
@@ -1446,7 +1455,7 @@ void qsa_select(const Tensor& index_q, const Tensor& pooled_pages, const QsaBatc
                                          dim3(kScoreThreads), 0, stream},
                                         qsa_score_kernel, index, geometry.index_heads, pooled, tables, table_stride,
                                         rows, positions, batch.width, geometry.ratio, top_blocks, begin, tiles, scores,
-                                        plan.stride, clear, clear_words, spaces));
+                                        plan.stride, clear, clear_words, spaces, PackedColumns::of(batch.packed)));
         CUDA_CHECK(pdl::launch_consumer({select_grid, dim3(kSelectThreads), smem, stream},
                                         qsa_select_global_kernel<false>, positions, geometry.ratio, top_blocks, begin,
                                         scores, plan.stride, histograms, arrivals, output.selected, output.counts,

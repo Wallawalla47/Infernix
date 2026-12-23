@@ -551,21 +551,26 @@ int run_geometry(int layers, int hidden, double theta, int kv_heads = 8, int que
                 run_case(fixture, "W=" + std::to_string(width) + " B=" + std::to_string(batch),
                          width, batch, counts, slots, positions, 0x701U + width);
         }
-    if (g_qtype == QType::NVFP4) { // A split round's commit: 16 rows of four columns, several of which continue one lane.
-        const std::vector<int> committed{16, 6, 4, 1, 0, 9}, rows{4, 3, 2, 1, 2, 3}; // a lane's tokens, its rows of the call
-        std::vector<int> counts, slots, positions;
+    // The commit of a round whose lanes verify different numbers of columns: 16 rows of `width` columns, several of which continue one
+    // lane. Rows of four columns (Muse Glimmer's split rounds), and of one, each column's count 0 or 1 (Qwen4's packed rounds).
+    const auto split_rows = [&](const std::string& label, int width, const std::vector<int>& committed, const std::vector<int>& rows) {
+        std::vector<int> counts, slots, positions; // a lane's tokens are `committed`, its rows of the call `rows`
         for (std::size_t lane = 0; lane < rows.size(); ++lane) {
             for (int k = 0; k < rows[lane]; ++k) {
-                const int count = std::clamp(committed[lane] - 4 * k, 0, 4);
+                const int count = std::clamp(committed[lane] - width * k, 0, width);
                 counts.push_back(count);
                 slots.push_back(count != 0 ? static_cast<int>(7 - lane) : -1);
-                for (int i = 0; i < 4; ++i) { positions.push_back(i < count ? 2043 + static_cast<int>(lane) * 4096 + 4 * k + i : -12345); }
+                for (int i = 0; i < width; ++i) {
+                    positions.push_back(i < count ? 2043 + static_cast<int>(lane) * 4096 + width * k + i : -12345);
+                }
             }
         }
-        counts.push_back(0), slots.push_back(-1), positions.insert(positions.end(), 4, -12345); // a row no lane takes
+        counts.resize(16, 0), slots.resize(16, -1), positions.resize(static_cast<std::size_t>(16 * width), -12345); // rows no lane takes
         fixture.reset_cache();
-        failures += run_case(fixture, "split rows", 4, static_cast<int>(counts.size()), counts, slots, positions, 0x706U, true);
-    }
+        failures += run_case(fixture, label, width, 16, counts, slots, positions, 0x706U, true);
+    };
+    split_rows("split rows of four", 4, {16, 6, 4, 1, 0, 9}, {4, 3, 2, 1, 2, 3});
+    split_rows("split rows of one", 1, {7, 0, 1, 2}, {8, 1, 1, 4});
     for (int width : widths)
         for (int count : {0, 1, std::max(1, width / 2)}) {
             fixture.reset_cache();

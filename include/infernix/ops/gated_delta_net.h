@@ -4,6 +4,7 @@
 #include "core/device.h"
 #include "core/tensor.h"
 #include "infernix/ops/gated_rmsnorm.h"
+#include "infernix/ops/packed_rows.h"
 #include "infernix/ops/speculative_tree.h"
 
 #include <cuda_runtime.h>
@@ -162,14 +163,17 @@ inline constexpr std::int32_t kGdnReplayConvMaxWidth = 16;
  * conv_states BF16 [C, 3, S] (causal_conv1d's), all contiguous; a and b BF16 [Hv, T B] whose columns are
  * contiguous at any element stride of at least Hv (row slices of one control projection qualify); A_log (A itself
  * when a_direct) and dt_bias FP32 [Hv]. The rest as gated_delta_net_replay_record with no valid_columns. Domain:
- * gdn_gating's Hq = 16 and Hv = 48 (C = 10240), T in [2, kGdnReplayConvMaxWidth], B in [1, 8].
+ * gdn_gating's Hq = 16 and Hv = 48 (C = 10240), or Hv = 32 (C = 8192), T in [2, kGdnReplayConvMaxWidth], B in [1, 8].
+ *
+ * With `packed`, B is 1 and the T columns are those of packed->sequences rows (at most 8), one after another: row b runs over
+ * [first[b], first[b + 1]) from slot initial_state_slots[b] (I32 [sequences]), and GdnHeadNorm::arrivals counts [Hv, sequences].
  */
 void gated_delta_net_replay_record_conv(const Tensor& qkv, const Tensor& conv_weight, const Tensor& conv_states,
                                         const Tensor& a, const Tensor& b, const Tensor& A_log, const Tensor& dt_bias,
                                         bool a_direct, float scale, const Tensor& ssm_states,
                                         const Tensor& initial_state_slots, Tensor& key_record, Tensor& value_record,
                                         Tensor& gate_record, Tensor& out, cudaStream_t stream,
-                                        const GdnHeadNorm* norm = nullptr);
+                                        const GdnHeadNorm* norm = nullptr, const PackedRows* packed = nullptr);
 
 // How the tree form of gated_delta_net_replay_record computes its outputs.
 enum class GdnTreeRecordRoute : std::uint8_t {

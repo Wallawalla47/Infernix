@@ -511,6 +511,11 @@ infernix_add_family_op_test(infernix_gdn_replay_fold_test FAMILY recurrent
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_gdn_replay_fold.cpp"
   LIBRARIES infernix_ops)
 
+# Calls whose sequences hold different numbers of columns (ops/packed_rows.h), over every Op that takes them.
+infernix_add_family_op_test(infernix_packed_rows_test FAMILY recurrent
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_packed_rows.cpp"
+  LIBRARIES infernix_ops)
+
 include("${CMAKE_CURRENT_LIST_DIR}/linear/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/linear_add/tests.cmake")
 include("${CMAKE_CURRENT_LIST_DIR}/linear_pair/tests.cmake")

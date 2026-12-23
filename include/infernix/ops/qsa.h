@@ -3,6 +3,7 @@
 #include "core/paged_kv_cache.h"
 #include "core/tensor.h"
 #include "infernix/kv_format.h"
+#include "infernix/ops/packed_rows.h"
 
 #include <cuda_runtime.h>
 
@@ -115,7 +116,14 @@ struct QsaBatch {
     // start of a long context scores in few launches. Positions are device data a CUDA Graph replays with new
     // values, so only an eager call that knows its largest position sets it; a column past it is out of bounds.
     std::int32_t context_bound = 0;
+    // A packed call of at most kQsaPackedColumns columns: `batch` is its columns and `width` 1, and table_rows, tail_slots,
+    // block_start_rope and the window's slots (PagedKVWindowView::slots) hold each column's sequence's. It leaves the tails as they
+    // were (update_tails false). Null: the rectangle above.
+    const PackedRows* packed = nullptr;
 };
+
+/// The most columns of a packed call: one sequence's score its pooled keys from one read of them.
+inline constexpr std::int32_t kQsaPackedColumns = 16;
 
 /// q: BF16 [Di, index_heads, T] in place: q = RoPE(norm(q; weight), rope_positions), with
 /// rope_positions I32 [T, 3] axis-major (axis a of column t at word a * T + t).
@@ -140,9 +148,11 @@ void qsa_pool_keys(const Tensor& raw_keys, const Tensor& norm_weight, Tensor& ta
 /// become what qsa_pool_keys would leave after a call over that row's first n columns. Pooled
 /// keys are untouched: the verification call already wrote those of every block its committed
 /// columns complete.
+/// With `packed`, B is 1 and the W columns are a packed call's: commit_columns and tail_slots are I32 [sequences], a count at most
+/// its sequence's columns.
 void qsa_commit_tails(const Tensor& raw_keys, const Tensor& positions, const Tensor& commit_columns,
                       Tensor& tails, const Tensor& tail_slots, const QsaGeometry& geometry,
-                      cudaStream_t stream);
+                      cudaStream_t stream, const PackedRows* packed = nullptr);
 
 /// The QSA projection rows of a call's T = batch * width columns, un-normalized and un-rotated:
 /// q BF16 [head_dim, heads, T]; k and v BF16 [head_dim, kv_heads, T]; index_q BF16

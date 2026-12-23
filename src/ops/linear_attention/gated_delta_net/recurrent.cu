@@ -89,7 +89,7 @@ void launch_recurrent_batch_update_fixed(const Tensor& q, const Tensor& k, const
         access.a_log     = static_cast<const float*>(gating->a_log.data);
         access.dt_bias   = static_cast<const float*>(gating->dt_bias.data);
     }
-    access.head_norm = HeadNormAccess::of(norm, out);
+    access.head_norm = HeadNormAccess::of(norm, out, out.ne[3]);
     CUDA_CHECK(pdl::launch_consumer({grid, block, 0, stream}, recurrent_batch_update_kernel<NormalizeInputs, State>,
                                     access));
 }
@@ -162,6 +162,7 @@ void launch_replay_fold_fixed(const GdnReplayRecords& records,
         access.device_slots  = device_rows->slots;
         access.device_commit = device_rows->commit_columns;
         access.slot_count    = states.spec.slot_count;
+        access.packed        = PackedColumns::of(device_rows->packed);
     }
     const dim3 grid(static_cast<unsigned>(Geometry::kValueHeads),
                     static_cast<unsigned>(active_rows),
@@ -249,8 +250,9 @@ void launch_recurrent_record(const Tensor& q, const Tensor& k, const Tensor& v, 
 
 void launch_recurrent_record_conv(const RecordConvInputs& inputs, std::int32_t qk_heads, float scale,
                                   const Tensor& ssm_states, const Tensor& initial_state_slots, Tensor& key_record,
-                                  Tensor& value_record, Tensor& gate_record, Tensor& out, cudaStream_t stream, const GdnHeadNorm* norm) {
-    const std::int32_t value_heads = out.ne[1], width = out.ne[2], rows = out.ne[3];
+                                  Tensor& value_record, Tensor& gate_record, Tensor& out, cudaStream_t stream, const GdnHeadNorm* norm,
+                                  const PackedRows* packed) {
+    const std::int32_t value_heads = out.ne[1], width = out.ne[2], rows = packed != nullptr ? packed->sequences : out.ne[3];
     const auto heads               = head_map::of(qk_heads, value_heads);
     const dim3 grid(static_cast<unsigned>(value_heads), static_cast<unsigned>(rows),
                     static_cast<unsigned>(kStateDim / kBlockDv));
@@ -279,6 +281,7 @@ void launch_recurrent_record_conv(const RecordConvInputs& inputs, std::int32_t q
                 width,
                 state_slot_stride,
                 scale,
+                PackedColumns::of(packed),
             },
             static_cast<const __nv_bfloat16*>(inputs.qkv.data),
             static_cast<const __nv_bfloat16*>(inputs.conv_weight.data),
@@ -290,7 +293,7 @@ void launch_recurrent_record_conv(const RecordConvInputs& inputs, std::int32_t q
             static_cast<const float*>(inputs.a_log.data),
             static_cast<const float*>(inputs.dt_bias.data),
             inputs.qkv.ne[0],
-            HeadNormAccess::of(norm, out),
+            HeadNormAccess::of(norm, out, rows),
         };
         if (inputs.a_direct) {
             CUDA_CHECK(pdl::launch_consumer({grid, block, 0, stream}, recurrent_record_conv_kernel<true, State>,

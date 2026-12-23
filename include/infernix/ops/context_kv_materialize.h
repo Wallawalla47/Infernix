@@ -16,6 +16,8 @@ namespace infernix::ops {
 // The drafters' layer counts: five (Qwen3.8-27B's and Qwen3.8-Flash-Next's DFlash2) or six
 // (Qwen3.5-122B-A10B's).
 inline constexpr std::size_t kContextKVMaterializeMaxLayers = 6;
+// The most rows of a call: a round's requests, or several rows of one request's columns.
+inline constexpr std::int32_t kContextKVMaterializeMaxRows = 16;
 [[nodiscard]] constexpr bool context_kv_materialize_layer_count(std::size_t layers) noexcept {
     return layers == 5 || layers == 6;
 }
@@ -46,7 +48,7 @@ struct ContextKVMaterializeExecutionEnvelope {
  * (Qwen3.8-Flash-Next's), H=3072 (Qwen3.5-122B-A10B's), H=2304 (Inkling 2 Mini's) or H=2048 (Qwen4-35B-A3B's),
  * positions is contiguous device I32
  * [W,B], and counts and state_slots
- * are contiguous device I32 [B]. The registered domains are context blocks W=1..64,B=1..8 and
+ * are contiguous device I32 [B]. The registered domains are context blocks W=1..64,B=1..16 and
  * single-request prefill B=1,W=1..2048. W is the physical context width, independent of the draft
  * width and the device-selected committed prefix. Each layer view contains
  * independent RowSplit Q8_G32_FP16 key/value weights [128 * KV,H], a BF16 key norm weight [128], and
@@ -76,7 +78,8 @@ struct ContextKVMaterializeExecutionEnvelope {
  * The caller guarantees min_count <= counts[b] <= max_count <= W, sequential nonnegative live
  * positions, in-range state slots for live rows, and disjoint live destinations. Each selected
  * lane's old live interval ends immediately before positions[0,b], and advancing it by counts[b]
- * makes every overwritten ring slot dead. Inputs, weights, live workspace, and all cache planes are
+ * makes every overwritten ring slot dead; several rows may hold one lane's columns, each continuing
+ * the row before it. Inputs, weights, live workspace, and all cache planes are
  * mutually non-overlapping. Raw K has no semantic storage cast. Reduction association, projection
  * staging precision, and intermediate arithmetic are implementation details. The Op is safe for
  * CUDA Graph capture and replay over the complete envelope.
