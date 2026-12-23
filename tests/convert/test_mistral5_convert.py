@@ -305,9 +305,9 @@ def _object(artifact: Artifact, name: str):
 
 
 def _tekken_ranking(tmp_path: Path, counts, *, change: str | None = None) -> Path:
-    """PREFIX.counts.i64 with its manifest bound to the source's tekken.json (bind_ranking), or to a tekken.json that
+    """PREFIX.counts.i64 with the manifest tekken_counts writes for the source's tekken.json, or for a tekken.json that
     differs in one special token's name ("special") or swaps two ordinary tokens' bytes ("ordinary")."""
-    from tools.freq_corpus.bind_ranking import bind
+    from tools.convert.proposal import tekken_vocabulary_fingerprint
 
     tekken = tmp_path / "source" / "tekken.json"
     if change is not None:
@@ -322,9 +322,9 @@ def _tekken_ranking(tmp_path: Path, counts, *, change: str | None = None) -> Pat
         tekken.write_text(json.dumps(other), encoding="utf-8")
     ranking = tmp_path / "ranking.counts.i64"
     np.array([counts], dtype="<i8").tofile(ranking)
-    manifest = tmp_path / "ranking.manifest.json"
-    manifest.write_text("{}", encoding="utf-8")
-    bind(manifest, tekken)
+    vocabulary = tekken_vocabulary_fingerprint(json.loads(tekken.read_text(encoding="utf-8")))
+    (tmp_path / "ranking.manifest.json").write_text(
+        json.dumps({"vocabulary_fingerprint": vocabulary, "vocabulary_evidence": "measured"}), encoding="utf-8")
     return ranking
 
 
@@ -421,6 +421,60 @@ def test_a_refresh_converts_one_component_again_and_copies_the_rest(tmp_path, co
     # A kept bank keeps its report entry.
     prefix = _first_bank()
     assert _bank_record(_report(refreshed), prefix) == _bank_record(_report(out), prefix)
+
+
+@pytest.mark.parametrize("option", ["--refresh", "--rebuild-component"])
+def test_a_text_refresh_converts_the_heads_copies_again(tmp_path, option):
+    """IC-D29: the screens and the proposal head kept the old head's values beside the new LM head, so a screened head
+    never considered a row that only the new head ranks high."""
+    copies = ("screen/output_head", "screen/proposal_head", "proposal/head")
+    _checkpoint(tmp_path / "source")
+    old, again, full = (tmp_path / f"{name}.infernix" for name in ("old", "again", "full"))
+    heads = ["--proposal", "--proposal-rows", "16", "--screen-heads", "--ranking",
+             str(_tekken_ranking(tmp_path, [(37 * t) % 64 for t in range(64)]))]
+    _main(tmp_path, old, *heads)
+
+    def new_head(tensors):
+        tensors["output.weight"] = tensors["output.weight"].flip(0).clone()
+
+    _rewrite(tmp_path / "source", new_head)
+    _main(tmp_path, again, *heads, option, f"text={old}")
+    _main(tmp_path, full, *heads)
+    with Artifact(old) as before, Artifact(again) as new, Artifact(full) as oracle:
+        for name in ("text/output_head", *copies):
+            assert _bound(new, new.directory.bindings[name]) == _bound(oracle, oracle.directory.bindings[name]), name
+            assert _bound(new, new.directory.bindings[name]) != _bound(before, before.directory.bindings[name]), name
+        # Everything else is what it was, and the whole artifact holds a full conversion's bytes.
+        assert new.directory.bindings == oracle.directory.bindings and new.directory.uses == oracle.directory.uses
+        assert all(new.read_object(o.id) == oracle.read_object(o.id) for o in oracle.objects)
+        changed = {o.id for o in before.objects if before.read_object(o.id) != new.read_object(o.id)}
+        assert changed == {new.directory.bindings[n]["object"] for n in ("text/output_head", *copies)}
+
+
+def test_a_text_refresh_without_the_heads_options_is_refused(tmp_path):
+    _checkpoint(tmp_path / "source")
+    old, out = tmp_path / "old.infernix", tmp_path / "out.infernix"
+    _main(tmp_path, old, "--screen-heads")
+    with pytest.raises(ValueError, match="screen/output_head.*--screen-heads as the artifact was converted"):
+        _main(tmp_path, out, "--refresh", f"text={old}")
+    assert not out.exists()
+
+
+def test_a_refresh_of_another_component_keeps_the_heads_copies(tmp_path):
+    _checkpoint(tmp_path / "source")
+    old, out = tmp_path / "old.infernix", tmp_path / "out.infernix"
+    heads = ["--proposal", "--proposal-rows", "16", "--screen-heads", "--ranking",
+             str(_tekken_ranking(tmp_path, [(37 * t) % 64 for t in range(64)]))]
+    _main(tmp_path, old, *heads)
+    _rewrite(tmp_path / "source", lambda t: _bump(t, "mtp_layers.0.gate.weight"))
+    _main(tmp_path, out, *heads, "--refresh", f"mtp={old}")
+    with Artifact(old) as before, Artifact(out) as new:
+        owners = {}
+        for name, binding in before.directory.bindings.items():
+            for part in binding.get("parts", [binding]):
+                owners.setdefault(part["object"], set()).add(name)
+        changed = [o.id for o in before.objects if before.read_object(o.id) != new.read_object(o.id)]
+        assert changed and all(name.startswith("mtp/") for o in changed for name in owners[o])
 
 
 def _report(out: Path) -> dict:

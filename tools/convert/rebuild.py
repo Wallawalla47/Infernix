@@ -13,6 +13,7 @@ Uses are new, and everything else must be what the artifact already holds, or no
   whose input the component computes included (the trunk head's Use for the drafter's hidden state), with the bytes
   of the auxiliaries it names;
 - the component's parameters, counting one complete MXFP4 MTP bank as the same experts' up and down pairs.
+A rebuild of the text component converts the copies of its head (the proposal head and the 2-bit screens) with it.
 No object may hold both kept and rebuilt parameters. Once the artifact is written, every kept object is read back from
 it and compared with the artifact's, so the trunk, embedding and head are verified unchanged. A reconversion that keeps
 every format is ``--refresh`` (tools/convert/refresh.py).
