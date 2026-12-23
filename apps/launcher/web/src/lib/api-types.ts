@@ -417,8 +417,17 @@ export interface ModelConfigPatch {
   alias?: string;
   listed?: boolean;
   args?: string[];
+  /** Options to set on the configuration's parameters as they are when the request arrives (after `args`, if both are
+   * given): how a LoadSuggestion is applied without undoing an edit saved meanwhile. */
+  changes?: FlagChange[];
   env?: EnvVar[];
   idle_unload_min?: number | null;
+}
+
+/** An option and the value it is given. */
+export interface FlagChange {
+  flag: string;
+  value: string;
 }
 
 /** POST /launcher/api/scripts/import `{ text, file_name? }`: the infernix-serve (or ninfer-serve)
@@ -562,9 +571,8 @@ export interface Incident {
 export interface LoadSuggestion {
   title: string;
   detail: string;
-  /** The model's full launch parameters with the change made (PUT .../config {args}); null for
-   * advice without a flag (close other programs). */
-  args: string[] | null;
+  /** The options to set (PUT .../config {changes}); empty for advice without a flag (close other programs). */
+  changes: FlagChange[];
 }
 
 // ---------------------------------------------------------------------------------------------

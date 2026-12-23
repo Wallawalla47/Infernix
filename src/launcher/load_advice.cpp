@@ -34,11 +34,6 @@ std::optional<std::uint64_t> number_flag(const Args& args, std::string_view flag
     } catch (const std::exception&) { return std::nullopt; }
 }
 
-Args with_flag(Args args, std::string_view flag, std::string_view value) {
-    set_flag(args, flag, value);
-    return args;
-}
-
 // The KV reservation figures of infernix-serve's plan (bytes).
 struct KvShortfall {
     double minimum   = 0; // the reservation the start needs at this context
@@ -72,7 +67,7 @@ void vram_suggestions(const ScannedModel& model, const Args& args, const PlanFig
                            "At " + thousands(context) + " tokens the KV cache and its workspace need " + gib(kv->minimum) +
                                " beside the weights; " + gib(kv->available - kv->headroom) +
                                " is free after the headroom (--max-context " + std::to_string(fit) + ").",
-                           with_flag(args, "--max-context", std::to_string(fit))});
+                           {{"--max-context", std::to_string(fit)}}});
         }
         if (kv->headroom > 0) {
             const bool enough = kv->minimum <= kv->available;
@@ -81,7 +76,7 @@ void vram_suggestions(const ScannedModel& model, const Args& args, const PlanFig
                                "--vram-headroom-mib 0 gives it to the model" +
                                std::string(enough ? " (enough on its own here)" : "") +
                                ". Only when nothing else draws on this GPU.",
-                           with_flag(args, "--vram-headroom-mib", "0")});
+                           {{"--vram-headroom-mib", "0"}}});
         }
     } else if (context > kMinContext) {
         const std::uint64_t half = std::max<std::uint64_t>(context / 2 / kStep * kStep, kMinContext);
@@ -91,26 +86,26 @@ void vram_suggestions(const ScannedModel& model, const Args& args, const PlanFig
                                                                  "--max-concurrency, and the expert cache takes the rest)"
                                                                : "") +
                            ".",
-                       with_flag(args, "--max-context", std::to_string(half))});
+                       {{"--max-context", std::to_string(half)}}});
     }
     if (lanes > 1) {
         out.push_back({"Serve one request at a time",
                        "Each of the " + std::to_string(lanes) +
                            " lanes keeps its own state and draft buffers (--max-concurrency 1).",
-                       with_flag(args, "--max-concurrency", "1")});
+                       {{"--max-concurrency", "1"}}});
     }
     const std::optional<std::string> kv_dtype = flag_value(args, "--kv-dtype");
     // The lossless route keeps K and V exactly: the Engine refuses any other --kv-dtype there.
     if ((!kv_dtype || *kv_dtype == "bf16") && !has_flag(args, "--lossless")) {
         out.push_back({"Store the KV cache as INT8",
                        "Half the size of the default BF16 cache, and the format Infernix recommends (--kv-dtype int8).",
-                       with_flag(args, "--kv-dtype", "int8")});
+                       {{"--kv-dtype", "int8"}}});
     }
     if (facts.vram_used > (1ull << 30)) {
         out.push_back({"Close other programs using the GPU",
                        "Other programs hold " + gib(static_cast<double>(facts.vram_used)) + " of the GPU's " +
                            gib(static_cast<double>(facts.vram_total)) + ".",
-                       std::nullopt});
+                       {}});
     }
 }
 
@@ -122,13 +117,11 @@ void ram_suggestions(const ScannedModel& model, const Args& args, const PlanFigu
     // Offloaded as the file is, or by an option (a resident model asked to offload its experts).
     const bool offloaded = model.offloaded_experts || keeps_experts_offloaded(args);
     if (offloaded && free_now) {
-        const std::uint64_t more     = *free_now + 8192;
-        Args changed                 = with_flag(args, "--ram-free-mib", std::to_string(more));
-        set_flag(changed, "--expert-ram-mib", "auto");
+        const std::uint64_t more = *free_now + 8192;
         out.push_back({"Leave more RAM free",
                        "--ram-free-mib " + std::to_string(more) + " with --expert-ram-mib auto: the experts then take " +
                            "8 GiB less RAM and the rest are read from the SSD as needed (slower on misses).",
-                       changed});
+                       {{"--ram-free-mib", std::to_string(more)}, {"--expert-ram-mib", "auto"}}});
     }
     // The size given, else (auto) what the plan sized it to.
     const std::optional<std::uint64_t> given = number_flag(args, "--host-context-mib");
@@ -140,13 +133,13 @@ void ram_suggestions(const ScannedModel& model, const Args& args, const PlanFigu
                        "--host-context-mib " + std::to_string(smaller) + ": it pins " + (given ? "" : "about ") +
                            std::to_string(*host) + " MiB of RAM for cached conversations now" +
                            (given ? "." : " (the automatic size the plan chose)."),
-                       with_flag(args, "--host-context-mib", std::to_string(smaller))});
+                       {{"--host-context-mib", std::to_string(smaller)}}});
     }
     if (facts.ram_total > 0) {
         out.push_back({"Close other programs",
                        gib(static_cast<double>(facts.ram_available)) + " of " + gib(static_cast<double>(facts.ram_total)) +
                            " of RAM is free now.",
-                       std::nullopt});
+                       {}});
     }
 }
 
@@ -172,9 +165,11 @@ PlanFigures plan_figures(const Json& report) {
 }
 
 Json to_json(const LoadSuggestion& suggestion) {
-    return {{"title", suggestion.title},
-            {"detail", suggestion.detail},
-            {"args", suggestion.args ? Json(*suggestion.args) : Json(nullptr)}};
+    Json changes = Json::array();
+    for (const FlagChange& change : suggestion.changes) {
+        changes.push_back({{"flag", change.flag}, {"value", change.value}});
+    }
+    return {{"title", suggestion.title}, {"detail", suggestion.detail}, {"changes", changes}};
 }
 
 std::optional<std::string> classify_load_failure(std::string_view error) {
@@ -199,7 +194,7 @@ std::vector<LoadSuggestion> suggest_port_fixes(int port, bool fixed) {
         out.push_back({"Let the launcher choose the server's port",
                        "Settings → infernix-serve → Server port 0 picks a free port for every start; port " + number +
                            " is held by another program.",
-                       std::nullopt});
+                       {}});
     }
 #ifdef _WIN32
     const std::string owners = "netstat -ano lists the owner's process id";
@@ -208,12 +203,12 @@ std::vector<LoadSuggestion> suggest_port_fixes(int port, bool fixed) {
 #endif
     out.push_back({"Stop the program that holds port " + number,
                    "Another server, an infernix-serve started from a script say, is listening on it (" + owners + ").",
-                   std::nullopt});
+                   {}});
 #ifdef _WIN32
     out.push_back({"Check Windows' reserved port ranges",
                    "A port inside a range Windows reserves cannot be used even when free: netsh int ipv4 show "
                    "excludedportrange protocol=tcp.",
-                   std::nullopt});
+                   {}});
 #endif
     return out;
 }

@@ -223,11 +223,45 @@ void test_kept_prefix_cache_needs_a_host_tier() {
     fs::remove_all(data, ignored);
 }
 
+// IC-D20: a suggestion of the "did not fit" banner is saved as its change, on the configuration's parameters as they are
+// when it is applied: a second one, and an edit saved in between, undo nothing.
+void test_changes_keep_the_other_parameters() {
+    const fs::path data = fresh_dir("infernix-launcher-service-changes");
+    {
+        Service service(data, Json::object());
+        const std::string config = service.model() + "/config";
+        const Json failed = Json::array({"--max-context", "262144", "--max-concurrency", "2"});
+        check(service.put(config, {{"args", failed}}).status == 200, "the configuration is saved");
+        const auto change = [](const char* flag, const char* value) {
+            return Json{{"changes", Json::array({Json{{"flag", flag}, {"value", value}}})}};
+        };
+        check(service.put(config, change("--max-context", "131072")).status == 200, "the first suggestion is applied");
+        Json edited = service.get(config).body["args"];
+        edited.push_back("--pending-timeout-ms");
+        edited.push_back("5000");
+        check(service.put(config, {{"args", edited}}).status == 200, "an edit is saved");
+        check(service.put(config, change("--kv-dtype", "int8")).status == 200, "the second suggestion is applied");
+        const Json expected = Json::array({"--max-context", "131072", "--max-concurrency", "2", "--pending-timeout-ms",
+                                           "5000", "--kv-dtype", "int8"});
+        const Json saved = service.get(config).body["args"];
+        check(saved == expected, "IC-D20: both suggestions and the edit hold, got " + saved.dump());
+        for (const Json& bad : {Json("x"), Json::array({"--kv-dtype"}), Json::array({Json{{"flag", "kv"}, {"value", "1"}}}),
+                                Json::array({Json{{"flag", "--kv-dtype"}}}),
+                                Json::array({Json{{"flag", "--kv-dtype=int8"}, {"value", "1"}}})}) {
+            check(service.put(config, {{"changes", bad}}).status == 400, "refused: changes " + bad.dump());
+        }
+        check(service.get(config).body["args"] == expected, "...and nothing was saved of them");
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
 } // namespace
 
 int main() {
     const std::vector<std::pair<const char*, void (*)()>> tests = {
         {"kept prefix cache", test_kept_prefix_cache_needs_a_host_tier},
+        {"changes", test_changes_keep_the_other_parameters},
     };
     for (const auto& [name, test] : tests) {
         try {

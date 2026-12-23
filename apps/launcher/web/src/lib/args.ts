@@ -178,6 +178,15 @@ export function setFlag(
   return entriesToArgs(rest);
 }
 
+/** The parameters with each change made (a LoadSuggestion's). */
+export function applyChanges(
+  args: readonly string[],
+  changes: readonly { flag: string; value: string }[],
+  takesValue: TakesValue,
+): string[] {
+  return changes.reduce<string[]>((current, { flag, value }) => setFlag(current, flag, value, takesValue), [...args]);
+}
+
 /** Names a drafter artifact (`path` null: none) and the --spec that reads it. `spine`: the named one is a DSpine or DSpine2
  * drafter, which only --spec dspine reads and which drafts from the full head, so a forced proposal head goes. Any other
  * artifact, or none, ends a --spec dspine: Auto then picks the named companion, or the model's own drafter. */

@@ -713,7 +713,8 @@ load starts; the suggestions show a second or so after the error, and a plan not
 the estimate), giving up the 1 GiB of VRAM headroom, one request at a time, INT8 KV
 when it was BF16; for RAM, more RAM left free with automatic expert sizing (`--ram-free-mib`,
 `--expert-ram-mib auto`) and a smaller Host prefix cache (`--host-context-mib`); and how much other
-programs hold. **Apply** saves a change into the model's parameters; **Apply and load** also loads it.
+programs hold. **Apply** makes a change in the configuration's parameters as they are then, so several can be applied
+one after the other and an edit saved since the failure stays; **Apply and load** also loads it.
 
 A GPU that fills up is normal for models with offloaded experts (their expert cache takes the VRAM
 the rest leaves), so the launcher does not judge VRAM by how full the GPU is; the server sizes its

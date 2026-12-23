@@ -2,7 +2,7 @@
 // quote is an error and not a silent swallow of the lines after it (RX-569, RX-570), and a flag the server knows to take
 // a value takes the next argument whatever it looks like (DR-386). Run by `npm test` (scripts/test.mjs).
 import {
-  argsToText, dynamicLoraPair, getFlagString, makeTakesValue, quoteArg, setConditionalAdapter, setDrafter, setFlag, tokenize,
+  applyChanges, argsToText, dynamicLoraPair, getFlagString, makeTakesValue, quoteArg, setConditionalAdapter, setDrafter, setFlag, tokenize,
 } from "@/lib/args";
 
 export function run(): string[] {
@@ -50,6 +50,20 @@ export function run(): string[] {
     const ready = pair("--ablation-gate", "my gate", "--dynamic-lora", "my adapter");
     check(!ready.missing && ready.adapter === "my adapter" && ready.gate === "my gate", "a complete pair can be sized");
     check(!pair("--chat-template", "--dynamic-lora").missing, "a flag-like filename is not a conditional adapter");
+  }
+
+  // IC-D20: a suggestion is its changes: applied one after the other they all hold, and what was edited since stays.
+  {
+    const failed = ["--max-context", "262144", "--kv-dtype", "bf16", "--vision"];
+    const lower = [{ flag: "--max-context", value: "131072" }];
+    const ram = [{ flag: "--ram-free-mib", value: "12288" }, { flag: "--expert-ram-mib", value: "auto" }];
+    const first = applyChanges(failed, lower, takesValue);
+    const both = applyChanges(setFlag(first, "--threads", "4", takesValue), ram, takesValue);
+    check(
+      same(both, ["--max-context", "131072", "--kv-dtype", "bf16", "--vision", "--threads", "4", "--ram-free-mib", "12288", "--expert-ram-mib", "auto"]),
+      `two suggestions and an edit between them all hold: ${both.join(" ")}`,
+    );
+    check(same(failed, ["--max-context", "262144", "--kv-dtype", "bf16", "--vision"]), "the given parameters are not changed in place");
   }
 
   // RX-569: a directory with a space that ends in a backslash, followed by another option, round-trips.

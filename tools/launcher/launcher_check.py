@@ -601,7 +601,7 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         check("a plan that does not fit, with the largest context that fits first",
               status == 200 and plan.get("fits") is False and all(isinstance(s, dict) for s in suggestions)
               and f"{plan.get('max_context'):,}" in first.get("title", "")
-              and str(plan.get("max_context")) in (first.get("args") or []),
+              and first.get("changes") == [{"flag": "--max-context", "value": str(plan.get("max_context"))}],
               "; ".join(str(s.get("title") if isinstance(s, dict) else s) for s in suggestions))
 
     with section("Launch preview: an option given without the one it needs"):
@@ -1163,9 +1163,22 @@ def watchdog(launcher: Launcher, port: int, data: Path, skip_ram: bool) -> None:
     check("a VRAM shortfall refuses the request with the server's reason", status == 503 and "KV capacity" in json.dumps(body),
           str(body)[:160])
     check("...and is reported with suggested changes", len(suggestions) >= 2, "; ".join(s["title"] for s in suggestions))
-    lower = next((s for s in suggestions if s["args"] and "--max-context" in s["args"]), None)
+    lower = next((s for s in suggestions if any(c["flag"] == "--max-context" for c in s["changes"])), None)
     check("one suggestion lowers the context to what the server's plan fits",
           bool(lower) and lower is suggestions[0] and "225,280" in lower["title"], lower and lower["title"])
+    # IC-D20: applied one after the other, as the banner's Apply does, every suggestion holds, and so does an edit saved
+    # since the failure.
+    call(port, "PUT", f"/launcher/api/models/{key}/config", {"args": failing + ["--log-level", "debug"]})
+    wanted = [c for s in suggestions for c in s["changes"]]
+    saved: dict = {}
+    for suggestion in suggestions:
+        if suggestion["changes"]:
+            status, saved = call(port, "PUT", f"/launcher/api/models/{key}/config", {"changes": suggestion["changes"]})
+    args = saved.get("args", [])
+    held = [args[i + 1] == c["value"] for c in wanted for i, a in enumerate(args[:-1]) if a == c["flag"]]
+    check("the suggestions applied one after the other all hold, with an edit saved since the failure",
+          status == 200 and len(wanted) >= 2 and len(held) == len(wanted) and all(held) and "--log-level" in args,
+          f"{wanted} in {args}")
 
     # infernix-serve binds its port exclusively. An automatic port another program takes in the
     # moment before the server binds it (the stand-in refuses its port once) is retried, unreported.

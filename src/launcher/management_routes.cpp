@@ -269,6 +269,20 @@ void Launcher::register_config_routes(const std::string& api) {
         strip_managed_flags(args, [&serve](std::string_view f) { return serve.takes_value(f); });
         return args;
     };
+    // Options to set on a configuration's own parameters (LoadSuggestion::changes).
+    const auto parse_changes = [](const Json& value) {
+        if (!value.is_array()) { throw std::invalid_argument("changes must be an array of {flag, value}"); }
+        std::vector<FlagChange> changes;
+        for (const Json& change : value) {
+            const std::string flag = json_or<std::string>(change, "flag", "");
+            if (!flag.starts_with("--") || flag.size() == 2 || flag.find_first_of("= \t\r\n") != std::string::npos ||
+                !change.contains("value") || !change["value"].is_string()) {
+                throw std::invalid_argument("changes must be an array of {flag, value}");
+            }
+            changes.push_back({flag, change["value"].get<std::string>()});
+        }
+        return changes;
+    };
     const auto parse_env = [](const Json& value) {
         if (!value.is_array()) { throw std::invalid_argument("env must be an array of {name, value}"); }
         EnvVars env;
@@ -313,11 +327,14 @@ void Launcher::register_config_routes(const std::string& api) {
                     });
                 }));
     server_.Put(api + config_path + "/config",
-                admin([this, with_config, parse_args, parse_env, check_alias, config_changed](const Request& q,
-                                                                                                       Response& s) {
+                admin([this, with_config, parse_args, parse_changes, parse_env, check_alias,
+                       config_changed](const Request& q, Response& s) {
                     const Json patch = body_json(q);
-                    const std::optional<Args> patch_args =
+                    std::optional<Args> patch_args =
                         patch.contains("args") ? std::optional<Args>(parse_args(patch["args"])) : std::nullopt;
+                    const std::vector<FlagChange> changes =
+                        patch.contains("changes") ? parse_changes(patch["changes"]) : std::vector<FlagChange>{};
+                    const ServeOptions serve = changes.empty() ? ServeOptions{} : serve_options(); // may run --help
                     Json config;
                     with_config(q, [&](const ConfigRef& ref, const LibraryScan& scan) {
                         const ScannedModel& m    = *ref.model;
@@ -341,6 +358,12 @@ void Launcher::register_config_routes(const std::string& api) {
                             }
                         }
                         if (patch.contains("listed")) { stored.listed = json_or<bool>(patch, "listed", true); }
+                        if (!changes.empty()) {
+                            // On the parameters as they are now, not as whoever asks last saw them.
+                            if (!patch_args) { patch_args = effective_args(ref.id, m, scan); }
+                            for (const FlagChange& change : changes) { set_flag(*patch_args, change.flag, change.value); }
+                            strip_managed_flags(*patch_args, [&serve](std::string_view f) { return serve.takes_value(f); });
+                        }
                         if (patch_args) {
                             // The default configuration follows the defaults until it differs; a named
                             // one keeps its own.

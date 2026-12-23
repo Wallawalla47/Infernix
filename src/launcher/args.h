@@ -26,6 +26,11 @@ using TakesValue = std::function<std::optional<bool>(std::string_view flag)>;
 [[nodiscard]] std::optional<std::string> flag_value(const Args& args, std::string_view flag);
 // Replaces every occurrence of `flag` with one `flag value` (appended when absent).
 void set_flag(Args& args, std::string_view flag, std::string_view value);
+// An option and the value set_flag gives it.
+struct FlagChange {
+    std::string flag;
+    std::string value;
+};
 // Adds a valueless flag when absent.
 void set_switch(Args& args, std::string_view flag);
 // Gives each bare occurrence of a former infernix-serve switch that now takes a value the value its bare form meant
