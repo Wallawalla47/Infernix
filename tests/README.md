@@ -58,7 +58,9 @@ The suite is safe to run concurrently on one GPU. `tests/CMakeLists.txt` applies
 every registered entry after all registrations: an entry whose name contains `_real` (it loads a
 real artifact and holds most of the device and its pinned host memory) gets `RUN_SERIAL`, the
 `gpu;real` labels and skip code 77, and every entry without its own `TIMEOUT` gets one (900 s, or
-3600 s for `_real` entries), so a hung wait fails its entry instead of stalling the run.
+3600 s for `_real` entries), so a hung wait fails its entry instead of stalling the run. A `_real` entry registered `CPU`
+reads a real model's resource files and no device (Nano's and Inkling 2's tokenizer, frontend and grammar tests): it is
+labelled `cpu;real`, so `ctest -L cpu` runs it too, and it skips without its files.
 `ctest -LE real` runs everything else. Every entry is labelled `cpu` or `gpu` (`infernix_add_test`'s
 required `CPU` / `GPU`; an entry added with `add_test` appends its label, and the op families' entries are
 `gpu`), and configuring fails on an entry with neither: `ctest -L cpu` (or `-LE gpu`) runs only entries that need no
@@ -322,15 +324,15 @@ test support library. Both those libraries and the Op test executables receive t
 `-fno-fast-math` and `-ffp-contract=off` options on GNU/Clang C++ compilers.
 
 Run the native Python suites with the project Python environment from the repository root
-(`pytest.ini` lists them: `tests/artifact`, `tests/convert`, `tests/bench/ttft`, `tests/quality` and
-the root `tests/test_*.py` files; it keeps collection out of `.claude/worktrees` and build trees):
+(`pytest.ini` collects every `test_*.py` under `tests` except those CTest runs itself, which it names;
+`tests/test_test_registration.py` fails when a test file would run in neither place):
 
 ```bash
 python3 -m pytest
 ```
 
 With `pytest-xdist` installed, `python3 -m pytest -n auto` runs them in parallel. The suites under
-`tests/text` and `tests/models` drive built probe binaries and run through CTest.
+`tests/text` and `tests/models/qwen3_5` drive built probe binaries and run through CTest.
 
 The Python suites exercise conversion, encoded output and measurement tools without model inference.
 The maintained environment uses Python 3.11 with the dependencies for those suites. C++ binding and Engine tests
@@ -339,7 +341,8 @@ cover consumption of their resulting representation.
 The launcher's web UI checks its pure helpers (duration formatting, the routes' wildcard rule, repository
 links) with `npm test` in `apps/launcher/web`, after `npm ci` there; no browser is needed.
 
-The real loading test accepts an explicit artifact path and optional component selection:
+The real loading test reads `INFERNIX_TEST_ARTIFACT`, or accepts an explicit artifact path and optional component
+selection:
 
 ```bash
 ./build/tests/infernix_qwen3_5_loading_real_test \
@@ -413,8 +416,14 @@ the dense path the QAD artifact skips) runs `ctest -L artifact_pass` instead: th
 memory forecasts, and `infernix_qwen4_expert_store_real_test` (that artifact's own expert records).
 Scheduling, lifecycle and test-switch cases run on the first artifact only.
 
-They cover the forward pass against the FP64 reference, the SSD tier's records, the route trace, VRAM
-pressure, the prefix cache, preemption, `/v1/decide` and recovery from a failed expert read.
+They cover the forward pass (decoding against the prompt route, a decode row's bits at one to eight rows a call, a prompt's
+trimmed last layer), scoring through the Engine against the forward's own logits, the SSD tier's records, the route
+trace, VRAM pressure, the prefix cache, preemption, `/v1/decide` and recovery from a failed expert read. The forward and
+scoring entries read their text from `tests/fixtures/qwen4/forward.ids`; the reference the scoring entry compares with
+(0.3 GB) is written by a fixture entry before it and removed after it. Against the FP64 reference the forward is compared
+by hand: the program's `--logits` with `tools/flash_next/reference.py` and `compare_logits.py`. The route trace entry
+needs offloaded experts: it runs on Qwen3.8-Flash-Next and on Qwen4-35B-A3B's FP8 artifact, and skips on the NVFP4
+artifacts of Qwen4-35B-A3B, whose experts all stay in VRAM.
 `infernix_qwen4_vision_lend_real_test` (an artifact with the vision tower) uses a test hook that limits the
 expert frames a Vision window may be lent (the image request waits or is refused alone with
 `media_budget_exceeded`). The hybrid prefix test's `pair-window`,

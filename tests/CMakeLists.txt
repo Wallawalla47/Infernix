@@ -22,6 +22,8 @@ include(${PROJECT_SOURCE_DIR}/tools/kernel_routes/kernel_routes.cmake)
 # - an entry that loads a real artifact (name contains "_real") holds most of the device and its
 #   pinned host memory, so it runs alone (RUN_SERIAL), labelled "gpu;real" (`ctest -LE real`
 #   runs the rest) and skips (77) without its artifact;
+# - one that is registered CPU reads a real model's resource files and no device: it keeps its label ("cpu;real"), so
+#   `ctest -L cpu` runs it, and runs beside others;
 # - every entry has a timeout, so a hung wait fails its entry instead of stalling the run.
 get_property(infernix_registered_tests DIRECTORY PROPERTY TESTS)
 foreach(test_name IN LISTS infernix_registered_tests)
@@ -31,8 +33,12 @@ foreach(test_name IN LISTS infernix_registered_tests)
   get_test_property(${test_name} INFERNIX_OWN_LABELS own_labels)
   if(test_name MATCHES "_real" AND NOT "real_case" IN_LIST test_labels AND NOT "artifact_pass" IN_LIST test_labels
      AND NOT own_labels)
-    set_tests_properties(${test_name} PROPERTIES
-      RUN_SERIAL TRUE LABELS "gpu;real" SKIP_RETURN_CODE 77)
+    if("cpu" IN_LIST test_labels)
+      set_tests_properties(${test_name} PROPERTIES LABELS "cpu;real" SKIP_RETURN_CODE 77)
+    else()
+      set_tests_properties(${test_name} PROPERTIES
+        RUN_SERIAL TRUE LABELS "gpu;real" SKIP_RETURN_CODE 77)
+    endif()
   endif()
   # Every entry says whether it needs a CUDA device (infernix_add_test's CPU / GPU), so `ctest -LE gpu` runs no
   # device test: an unlabelled op test there once crashed two timed A/B arms beside them.

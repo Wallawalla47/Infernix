@@ -3,7 +3,7 @@
 // token ids to equal a run with the trace off (the hook is bit-neutral), and checks the trace
 // against the requests. The trace feeds tools/expert_cache_replay/host_tier.py; its graph records
 // give the device memory of each CUDA graph executable (measurement RM0d). Skips (77) unless
-// INFERNIX_QWEN4_ARTIFACT names a Qwen4 artifact.
+// INFERNIX_QWEN4_ARTIFACT names a Qwen4 artifact whose experts are offloaded.
 //
 //   INFERNIX_QWEN4_ARTIFACT=out.ninfer [INFERNIX_QWEN4_NGRAM=out.ninfer.ngram]
 //   infernix_qwen4_route_trace_real_test PROMPTS.json TRACE.bin [--max-context N] [--mtp K]
@@ -36,7 +36,6 @@
 #include <fstream>
 #include <iostream>
 #include <map>
-#include <set>
 #include <sstream>
 #include <stdexcept>
 #include <string>
@@ -245,7 +244,11 @@ int check_trace(const std::filesystem::path& path, const std::vector<PromptSpec>
         long long bytes      = 0;
     };
     std::vector<Graph> graphs;
-    std::set<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>> graph_slots;
+    // A record names a graph by family, rows and width. The Program keeps several graphs of one such shape, each captured
+    // once: with the whole and with the screened head (decode), these for chains, trees and packed rounds (verify), and
+    // the greedy, sampled and gated drafts (MTP draft).
+    constexpr std::array<std::uint32_t, 4> kForms{2, 6, 3, 1};
+    std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t>, std::uint32_t> graph_slots;
     std::uint64_t records = 0, bytes = sizeof(header);
     std::uint32_t frames_min = 0xFFFFFFFFU, frames_max = 0;
     std::vector<std::uint8_t> live;
@@ -267,8 +270,8 @@ int check_trace(const std::filesystem::path& path, const std::vector<PromptSpec>
             const auto before = static_cast<long long>(head[4] | (static_cast<std::uint64_t>(head[5]) << 32));
             const auto after  = static_cast<long long>(head[6] | (static_cast<std::uint64_t>(head[7]) << 32));
             if (head[1] > 3 || head[2] == 0 || head[2] > lanes || head[3] == 0) { return fail("malformed graph"); }
-            if (!graph_slots.insert({head[1], head[2], head[3]}).second) {
-                return fail("a graph slot was instantiated twice");
+            if (++graph_slots[{head[1], head[2], head[3]}] > kForms[head[1]]) {
+                return fail("a graph was instantiated twice");
             }
             graphs.push_back({head[1], head[2], head[3], before - after});
             ++records;
@@ -289,11 +292,21 @@ int check_trace(const std::filesystem::path& path, const std::vector<PromptSpec>
         routes.resize(static_cast<std::size_t>(layers) * top_k * columns);
         in.read(reinterpret_cast<char*>(routes.data()), static_cast<std::streamsize>(routes.size() * 4));
         if (!in) { return fail("truncated"); }
+        const std::size_t last_layer = static_cast<std::size_t>(layers - 1U) * top_k * columns;
         for (std::size_t i = 0; i < routes.size(); ++i) {
-            if (routes[i] < 0 || static_cast<std::uint32_t>(routes[i]) >= experts) {
-                return fail("routes expert " + std::to_string(routes[i]));
-            }
             const std::size_t first = i - i % top_k;
+            // A prompt call computes only the columns of its last layer that something reads: the others hold -1 throughout.
+            if (routes[i] == -1 && routes[first] == -1 && kind <= 1 && i >= last_layer) {
+                if (std::any_of(routes.begin() + static_cast<std::ptrdiff_t>(first), routes.begin() + static_cast<std::ptrdiff_t>(first + top_k),
+                                [](std::int32_t expert) { return expert != -1; })) {
+                    return fail("a column routes some of its experts only");
+                }
+                continue;
+            }
+            if (routes[i] < 0 || static_cast<std::uint32_t>(routes[i]) >= experts) {
+                return fail("routes expert " + std::to_string(routes[i]) + " in layer " +
+                            std::to_string(i / (static_cast<std::size_t>(top_k) * columns)));
+            }
             for (std::size_t j = first; j < i; ++j) {
                 if (routes[j] == routes[i]) { return fail("routes one expert twice in a column"); }
             }
@@ -445,6 +458,11 @@ int main(int argc, char** argv) {
         }
         const auto prompts = read_prompts(prompts_path);
         const auto options = engine_options(artifact, ngram_volume, config, prompts.size());
+        // Experts that all stay in VRAM (Qwen4-35B-A3B's NVFP4 artifacts) are routed without a trace.
+        if (const auto plan = infernix::Engine::plan(options); plan.fits && plan.vram.expert_frames.value_or(0U) == 0) {
+            std::cerr << "skipped: this artifact's experts are not offloaded, so there is no route trace\n";
+            return 77;
+        }
         const auto start   = std::chrono::steady_clock::now();
 
         std::vector<std::vector<infernix::TokenId>> reference;

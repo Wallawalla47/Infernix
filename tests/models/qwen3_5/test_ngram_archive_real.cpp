@@ -1,4 +1,5 @@
 #include "real_family.h"
+#include "real_test_artifact.h"
 #include "models/engine_host.h"
 
 #include <infernix/engine.h>
@@ -94,8 +95,8 @@ struct Sink : infernix::OutputSink {
 } // namespace
 
 INFERNIX_REAL_TEST(ngram_archive) {
-    const auto* artifact = std::getenv("INFERNIX_NGRAM_TEST_WEIGHTS");
-    if (!artifact || !*artifact) { return 77; }
+    const char* artifact = infernix::test::real_test_artifact(infernix::test::kDenseArtifactVariable);
+    if (artifact == nullptr) { return 77; }
     try {
         const std::string backend = argc > 1 ? argv[1] : "mtp";
         require(argc <= 5,

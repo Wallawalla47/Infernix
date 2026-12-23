@@ -1,4 +1,5 @@
 #include "real_family.h"
+#include "real_test_artifact.h"
 #include "models/engine_host.h"
 #include "infernix/engine.h"
 
@@ -68,8 +69,8 @@ infernix::PromptInput prompt(const std::string& source,
 } // namespace
 
 INFERNIX_REAL_TEST(ngram_stop_chat) {
-    const auto* artifact = std::getenv("INFERNIX_NGRAM_TEST_WEIGHTS");
-    if (!artifact || !*artifact) { return 77; }
+    const char* artifact = infernix::test::real_test_artifact(infernix::test::kDenseArtifactVariable);
+    if (artifact == nullptr) { return 77; }
     try {
         const std::string backend         = argc > 1 ? argv[1] : "mtp";
         const std::string_view width_text = argc > 2 ? argv[2] : "15";
@@ -154,6 +155,7 @@ INFERNIX_REAL_TEST(ngram_stop_chat) {
                   << " content=" << std::quoted(reference.content) << std::endl;
         require(ngram == 0 || reference.speculative.ngram_accepted_tokens > 0,
                 "reference did not exercise ngram");
+        std::size_t first_stop = 1;
         for (const unsigned budget : {1U, 2U}) {
             const auto tail =
                 engine.generate(engine.prepare(prompt(source)), request(budget, true));
@@ -161,7 +163,10 @@ INFERNIX_REAL_TEST(ngram_stop_chat) {
             if (budget == 1U) {
                 std::cout << "prompt snapshot at " << tail.reused_prompt_tokens << " of " << prompt_tokens
                           << " prompt tokens" << std::endl;
-                require(tail.reused_prompt_tokens + kMinimumTapSeparation <= prompt_tokens + 16,
+                // The first stop whose endpoint is published: far enough past that snapshot.
+                const std::size_t published = tail.reused_prompt_tokens + kMinimumTapSeparation;
+                if (published > prompt_tokens + first_stop) { first_stop = published - prompt_tokens; }
+                require(first_stop <= 16,
                         "the prompt's last snapshot lies too close to its end for a stop's endpoint to publish");
             }
             require(tail.generated_token_ids.size() == budget &&
@@ -173,7 +178,7 @@ INFERNIX_REAL_TEST(ngram_stop_chat) {
         }
         unsigned cases = 0, partial_cases = 0, fresh_differences = 0;
         std::uint64_t accepted = 0;
-        for (std::size_t i = 16; i < selection_end && cases < 12; ++i) {
+        for (std::size_t i = first_stop; i < selection_end && cases < 12; ++i) {
             const auto token = reference.generated_token_ids[i];
             if (std::find(reference.generated_token_ids.begin(),
                           reference.generated_token_ids.begin() + i,

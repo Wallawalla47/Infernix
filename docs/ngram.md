@@ -401,7 +401,7 @@ gain to another revision or configuration.
 
 ## Real-Artifact Checks
 
-`infernix_ngram_lifecycle_real` uses `INFERNIX_NGRAM_TEST_WEIGHTS`. For example,
+`infernix_ngram_lifecycle_real` uses `INFERNIX_TEST_ARTIFACT`. For example,
 `63 5 1 1 nvfp4 12 0 mtp` selects NG63, neural K5, CUDA Graphs, optimized proposal
 head, NVFP4 KV, minimum match 12, no additional soak and MTP. It checks retained
 device versus host-restored state, cancellation, queued isolation, output budgets,
@@ -410,7 +410,7 @@ bit-identical fresh-prefill and cached output. That separate diagnostic may retu
 2 on quantized paths, including NInfer without ngram; all retained-state checks
 remain mandatory. It skips without the artifact environment variable.
 
-`infernix_ngram_archive_real` uses `INFERNIX_NGRAM_TEST_WEIGHTS` and takes the backend
+`infernix_ngram_archive_real` uses `INFERNIX_TEST_ARTIFACT` and takes the backend
 (`mtp`, `dflash` or `dflash2`), optional graph mode (`0` or `1`), optional
 concurrency (`1..8`) and an optional route (`default` or `reproducible`; the latter
 also requires the caller's seed on every bound request and a sampled bound request
@@ -422,7 +422,7 @@ distinct sessions, two concurrent forks of one source, a same-identity concurren
 on every lane. This greedy, thinking-disabled contract fixture is not an
 agent-performance benchmark. It skips without the artifact environment variable.
 
-`infernix_ngram_thinking_real` uses `INFERNIX_NGRAM_TEST_WEIGHTS` and accepts a backend,
+`infernix_ngram_thinking_real` uses `INFERNIX_TEST_ARTIFACT` and accepts a backend,
 neural draft size and ngram draft size, for example `mtp 5 15`. It checks output and
 thinking budgets, forced control-token transitions, exact source-prefix answers,
 positive ngram acceptance, and token-identical consecutive cached repeats.
@@ -444,18 +444,18 @@ the separate fresh-prefill identity diagnostic; natural stop tokens are allowed 
 end an answer before its maximum output budget. `--no-cuda-graph` selects eager
 execution. This test also skips without an artifact.
 
-`infernix_ngram_concurrent_real` uses `INFERNIX_NGRAM_TEST_WEIGHTS` and takes a backend
+`infernix_ngram_concurrent_real` uses `INFERNIX_TEST_ARTIFACT` and takes a backend
 (`mtp`, `dflash` or `dflash2`), an ngram draft width, and a concurrency. For example,
 `dflash2 15 5` matches the shipped DFlash2 serving configuration. It checks that a
 single-lane run on a concurrency>1 engine is token-identical to a graph-mode
 single-request reference, that two concurrent copy lanes each reproduce an exact
 source prefix over a long soak, and that two concurrent free-form lanes stay
-non-degenerate over hundreds of tokens. Copy requests stop at the model's end of turn:
-on some artifacts ending the turn is a near-tie inside the synthetic file that moves with
-the verification width's rounding, so an early end of turn passes when the copy before it
-is an exact source prefix of at least 64 tokens (256 in the soak). An artifact whose model
-ends these copies sooner even without speculation fails on that length, not on a prefix
-mismatch. Passing width `0` runs the free-form pair with ngram disabled as a baseline.
+non-degenerate over hundreds of tokens. Copy requests stop at the model's end of turn, however
+early: on some artifacts ending the turn is a near-tie inside the synthetic file. A copy that
+leaves its source passes only when the same request, alone and without n-gram drafting, writes
+the same tokens: that rules out the other lanes and the copies, not the decode route itself. The
+27B NVFP4 artifact with NVFP4 KV has one such copy, whose cause is not established. Passing width
+`0` runs the free-form pair with ngram disabled as a baseline.
 Cross-lane token identity is deliberately not required: batched lanes are prefetched
 independently and need not share every round, so a batch-size change alone can move a
 greedy near-tie (the ngram-disabled baseline diverges the same way).

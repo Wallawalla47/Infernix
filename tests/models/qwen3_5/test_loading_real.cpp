@@ -2,6 +2,7 @@
 #include "artifact/fixture.h"
 #include "artifact/reader.h"
 #include "models/qwen3_5/load.h"
+#include "real_test_artifact.h"
 
 #include <cuda_runtime.h>
 
@@ -240,8 +241,9 @@ int main(int argc, char** argv) {
             }
         }
         if (path.empty()) {
-            std::cout << "SKIP: supply an explicit --artifact\n";
-            return 77;
+            const char* artifact = infernix::test::real_test_artifact(infernix::test::kDenseArtifactVariable);
+            if (artifact == nullptr) { return 77; }
+            path = artifact;
         }
         std::unique_ptr<DeviceContext> device;
         std::unique_ptr<qwen::Model> model;

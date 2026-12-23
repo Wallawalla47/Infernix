@@ -7,7 +7,8 @@
 //   INFERNIX_TEST_QWEN4_TOKENIZER_DIR   tokenizer.json, tokenizer_config.json, generation_config.json and
 //                                       chat_template.jinja (the two generators write them)
 //
-// The golden belongs to one chat_template.jinja (its byte count is recorded); another template skips.
+// The golden is the encoder's, whatever template it is compared with: every chat_template.jinja a release ships has to give it
+// (Qwen4-35B-A3B has shipped two; a check of the first one's size once skipped the second for two weeks).
 
 #include "real_test_env.h"
 #include "models/qwen3_5/frontend/chat_template.h"
@@ -117,10 +118,6 @@ int main() {
         const std::string chat_template    = read_file(root / "chat_template.jinja");
         const Json golden = Json::parse(read_file(std::filesystem::path(INFERNIX_SOURCE_DIR) / "tests" / "fixtures" /
                                                   "qwen4" / "qwen4_chat_golden.json"));
-        if (golden.at("chat_template_bytes").get<std::size_t>() != chat_template.size()) {
-            std::cout << "skip: the chat_template.jinja is not the one the golden was made with\n";
-            return 77;
-        }
         // As the frontend loads it (qwen3_5/frontend/resources.cpp): the pipeline the tokenizer.json selects (Qwen4's).
         const std::string tokenizer_json = read_file(root / "tokenizer.json");
         const infernix::text::Tokenizer tokenizer({.tokenizer_json         = tokenizer_json,

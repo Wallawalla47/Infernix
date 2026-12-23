@@ -1,4 +1,5 @@
 #include "real_family.h"
+#include "real_test_artifact.h"
 #include "models/engine_host.h"
 #include "infernix/engine.h"
 
@@ -6,6 +7,7 @@
 #include <charconv>
 #include <cstdlib>
 #include <iostream>
+#include <memory>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -16,7 +18,11 @@
 // Every part runs on ONE Engine: a single ~20 GiB load serves all parts, so the test can share the
 // GPU with a live serve. The decisive correctness contract is that a multi-request round must not
 // corrupt any lane: at temperature 0 two lanes with the same prompt in the same batch decode to
-// identical tokens, and a copy lane reproduces an exact source prefix up to its end of turn.
+// identical tokens, and a copy lane reproduces an exact source prefix up to its end of turn. A copy that
+// leaves the source passes only when the same request, alone on an Engine without n-gram drafting, writes
+// the same tokens; the test checks that at its end, on a second Engine. That rules out the other lanes and
+// the copies, not the decode route itself. The default route may settle a near-tie differently alone and in a
+// batch, so on another artifact or build a sound lane can fail here: the reproducible route tells them apart.
 namespace {
 void require(bool value, const char* message) {
     if (!value) { throw std::runtime_error(message); }
@@ -70,9 +76,20 @@ infernix::RequestOptions copy_request(unsigned output, bool reuse) {
     return options;
 }
 
-// The copied text must be an exact source prefix. Returns how the copy ended, for the log.
-std::string require_copy(const std::string& source, int seed,
-                         const infernix::GenerationResult& result, const std::string& lane) {
+// A copy that left its source: what repeats the request alone.
+struct Departure {
+    std::string lane;
+    std::string source;
+    int seed        = 0;
+    unsigned output = 0;
+    std::vector<infernix::TokenId> tokens;
+};
+
+// The copied text must be an exact source prefix, or joins `departures` for the check at the end. Returns how the
+// copy ended, for the log.
+std::string require_copy(const std::string& source, int seed, unsigned output,
+                         const infernix::GenerationResult& result, const std::string& lane,
+                         std::vector<Departure>& departures) {
     const std::string produced = assistant_prefix(seed) + result.content;
     if (!source.starts_with(produced)) {
         const std::size_t at   = first_source_difference(source, produced);
@@ -80,7 +97,7 @@ std::string require_copy(const std::string& source, int seed,
         std::cerr << lane << " diverges at byte " << at << " of " << produced.size()
                   << "\n  source:   [" << source.substr(from, 80) << "]\n  produced: ["
                   << produced.substr(from, 80) << "]\n";
-        throw std::runtime_error(lane + " is not an exact source prefix");
+        departures.push_back({lane, source, seed, output, result.generated_token_ids});
     }
     const std::string tokens = std::to_string(result.generated_token_ids.size());
     if (result.finish_reason == infernix::FinishReason::OutputLimit) { return "limit@" + tokens; }
@@ -180,9 +197,8 @@ std::size_t max_token_run(const std::vector<infernix::TokenId>& ids) {
 } // namespace
 
 INFERNIX_REAL_TEST(ngram_concurrent) {
-    const auto* artifact = std::getenv("INFERNIX_NGRAM_TEST_WEIGHTS");
-    if (!artifact || !*artifact) { artifact = std::getenv("INFERNIX_QWEN3_8_27B_DFLASH2_WEIGHTS"); }
-    if (!artifact || !*artifact) { return 77; }
+    const char* artifact = infernix::test::real_test_artifact(infernix::test::kDenseArtifactVariable);
+    if (artifact == nullptr) { return 77; }
     try {
         const std::string backend         = argc > 1 ? argv[1] : "dflash2";
         const std::string_view width_text = argc > 2 ? argv[2] : "15";
@@ -203,9 +219,11 @@ INFERNIX_REAL_TEST(ngram_concurrent) {
                     concurrency >= 2 && concurrency <= 8,
                 "concurrency must be an integer in 2..8");
 
-        infernix::Engine engine = infernix::test::start_engine(options_for(artifact, backend, width, concurrency));
+        std::unique_ptr<infernix::Engine> together(
+            new infernix::Engine(infernix::test::start_engine(options_for(artifact, backend, width, concurrency))));
+        infernix::Engine& engine = *together;
         const std::string source = make_source(0);
-
+        std::vector<Departure> departures;
 
         if (!baseline) {
         // Part 1: single-lane reference on the shared engine.
@@ -215,7 +233,7 @@ INFERNIX_REAL_TEST(ngram_concurrent) {
                 engine.generate(engine.prepare(copy_prompt(source, 0)), copy_request(256, true));
             c1_tokens         = result.generated_token_ids;
             const std::string end =
-                require_copy(source, 0, result, "C1 reference");
+                require_copy(source, 0, 256, result, "C1 reference", departures);
             require(result.speculative.ngram_accepted_tokens > 0,
                     "C1 reference did not engage ngram");
             std::cout << "c1 backend=" << backend << " width=" << width << " end=" << end
@@ -226,7 +244,7 @@ INFERNIX_REAL_TEST(ngram_concurrent) {
         {
             const auto result =
                 engine.generate(engine.prepare(copy_prompt(source, 0)), copy_request(256, true));
-            require_copy(source, 0, result, "C2 single request");
+            require_copy(source, 0, 256, result, "C2 single request", departures);
             require(result.speculative.ngram_accepted_tokens > 0,
                     "C2 single request did not engage ngram");
             require(result.generated_token_ids == c1_tokens,
@@ -247,10 +265,10 @@ INFERNIX_REAL_TEST(ngram_concurrent) {
                                           copy_request(256, true));
             const auto result_a = handle_a.wait();
             const auto result_b = handle_b.wait();
-            const std::string end_a = require_copy(source_a, seed_a, result_a,
-                                                   "concurrent copy lane A");
-            const std::string end_b = require_copy(source_b, seed_b, result_b,
-                                                   "concurrent copy lane B");
+            const std::string end_a = require_copy(source_a, seed_a, 256, result_a,
+                                                   "concurrent copy lane A", departures);
+            const std::string end_b = require_copy(source_b, seed_b, 256, result_b,
+                                                   "concurrent copy lane B", departures);
             const std::uint64_t total = result_a.speculative.ngram_accepted_tokens +
                                         result_b.speculative.ngram_accepted_tokens;
             require(total > 0, "concurrent copy requests did not engage ngram");
@@ -277,8 +295,8 @@ INFERNIX_REAL_TEST(ngram_concurrent) {
                                           request(192, false));
             const auto result_a = handle_a.wait();
             const auto result_b = handle_b.wait();
-            const std::string end_a = require_copy(source_a, seed_a, result_a,
-                                                   "mixed-round copy lane");
+            const std::string end_a = require_copy(source_a, seed_a, 256, result_a,
+                                                   "mixed-round copy lane", departures);
             require(result_a.speculative.ngram_accepted_tokens > 0,
                     "mixed-round copy lane did not engage ngram");
             require(result_b.generated_token_ids.size() >= 64 &&
@@ -362,9 +380,9 @@ INFERNIX_REAL_TEST(ngram_concurrent) {
             const auto result_a = handle_a.wait();
             const auto result_b = handle_b.wait();
             const std::string end_a =
-                require_copy(source_a, seed_a, result_a, "long soak lane A");
+                require_copy(source_a, seed_a, 640, result_a, "long soak lane A", departures);
             const std::string end_b =
-                require_copy(source_b, seed_b, result_b, "long soak lane B");
+                require_copy(source_b, seed_b, 640, result_b, "long soak lane B", departures);
             const std::uint64_t accepted = result_a.speculative.ngram_accepted_tokens +
                                            result_b.speculative.ngram_accepted_tokens;
             require(accepted > 0, "long concurrent copies did not engage ngram");
@@ -399,6 +417,20 @@ INFERNIX_REAL_TEST(ngram_concurrent) {
                     "long free-form soak lost output variety (gibberish drift)");
         }
         } // if (!baseline)
+
+        // The copies that left their source, alone and without n-gram drafting: the same tokens, or a lane was corrupted.
+        if (!departures.empty()) {
+            together.reset();
+            infernix::Engine alone = infernix::test::start_engine(options_for(artifact, backend, 0, 1));
+            for (const Departure& d : departures) {
+                const auto result =
+                    alone.generate(alone.prepare(copy_prompt(d.source, d.seed)), copy_request(d.output, false));
+                const bool same = result.generated_token_ids == d.tokens;
+                std::cout << d.lane << " left its source; alone without n-gram drafting the same tokens="
+                          << (same ? 1 : 0) << "\n";
+                require(same, (d.lane + " is neither an exact source prefix nor what the model writes alone").c_str());
+            }
+        }
 
         std::cout << "ngram concurrent tests passed; backend=" << backend << " width=" << width
                   << " concurrency=" << concurrency << "\n";

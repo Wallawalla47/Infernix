@@ -1,4 +1,5 @@
 #include "real_family.h"
+#include "real_test_artifact.h"
 #include "kv_cache_storage.h"
 #include "infernix/engine.h"
 #include "models/engine_host.h"
@@ -60,9 +61,8 @@ struct Sink : infernix::OutputSink {
 } // namespace
 
 INFERNIX_REAL_TEST(ngram_lifecycle) {
-    const auto* artifact = std::getenv("INFERNIX_NGRAM_TEST_WEIGHTS");
-    if (!artifact || !*artifact) { artifact = std::getenv("INFERNIX_QWEN3_8_27B_DFLASH2_WEIGHTS"); }
-    if (!artifact || !*artifact) { return 77; }
+    const char* artifact = infernix::test::real_test_artifact(infernix::test::kDenseArtifactVariable);
+    if (artifact == nullptr) { return 77; }
     try {
         const bool strict_fresh = argc > 1 && std::string(argv[argc - 1]) == "--strict-fresh";
         if (strict_fresh) { --argc; }

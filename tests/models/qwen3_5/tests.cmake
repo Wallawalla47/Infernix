@@ -360,7 +360,7 @@ infernix_add_real_case(infernix_qwen3_5_dflash_real_test
 
 # The tokenizer against Hugging Face `tokenizers` ids on a real tokenizer.json: skips without
 # INFERNIX_TEST_TOKENIZER_DIR (generate_tokenizer_golden.py writes the directory from an artifact).
-infernix_add_test(infernix_qwen3_5_tokenizer_golden_real_test GPU
+infernix_add_test(infernix_qwen3_5_tokenizer_golden_real_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tokenizer_golden_real.cpp"
   LIBRARIES infernix_engine infernix_model_runtime infernix::json
   NEEDS_SOURCE_DIR)
@@ -368,7 +368,7 @@ set_tests_properties(infernix_qwen3_5_tokenizer_golden_real_test PROPERTIES SKIP
 
 # Video messages against the reference processor's whole prompt ids (candidates VK-03): skips without
 # INFERNIX_TEST_VIDEO_RESOURCES_DIR (generate_video_golden.py writes the directory from an artifact); CPU only.
-infernix_add_test(infernix_qwen3_5_video_golden_real_test GPU
+infernix_add_test(infernix_qwen3_5_video_golden_real_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_video_golden_real.cpp"
   LIBRARIES infernix_engine infernix_model_runtime infernix::json
   NEEDS_SOURCE_DIR)
@@ -412,7 +412,7 @@ set_tests_properties(infernix_qwen3_5_agent_continuation_real_test PROPERTIES
 # The release entries of the qwen3_5 real family (tests/real_family.h): each runs its cases in order in one process,
 # so a case's Engines start on the EngineHost the earlier cases left (the same weights are not read again) without a
 # process start each. Grouped by the artifact the cases read, so a group passes only with its artifact present: the
-# dense 27B (INFERNIX_TEST_ARTIFACT, INFERNIX_NGRAM_TEST_WEIGHTS) in three, the long cases apart, and the 35B-A3B
+# dense 27B (INFERNIX_TEST_ARTIFACT) in three, the long cases apart, and the 35B-A3B
 # (INFERNIX_TEST_MOE_ARTIFACT) in one. The SOLO cases above start processes of their own (scenarios chosen by an
 # environment variable, the DSpine drafter's and the offloaded 122B-A10B's, each of which skips without its own variable,
 # hybrid_prefix's own test switches and memory_exhausted).

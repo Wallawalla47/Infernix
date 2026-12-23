@@ -1,6 +1,6 @@
 # The Qwen4 tokenizer pipeline against tiktoken ids (Qwen4's reference) on the real tokenizer.json: skips without
 # INFERNIX_TEST_QWEN4_TOKENIZER_DIR (generate_qwen4_tokenizer_golden.py writes the directory from an artifact).
-infernix_add_test(infernix_qwen4_tokenizer_golden_real_test GPU
+infernix_add_test(infernix_qwen4_tokenizer_golden_real_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qwen4_tokenizer_golden_real.cpp"
   LIBRARIES infernix_text infernix::json
   NEEDS_SOURCE_DIR)
@@ -8,7 +8,7 @@ set_tests_properties(infernix_qwen4_tokenizer_golden_real_test PROPERTIES SKIP_R
 
 # Qwen4's chat encoding: the compat template through the frontend's renderer and encoder against the reference encoder's
 # text and ids (generate_qwen4_chat_golden.py); skips without INFERNIX_TEST_QWEN4_TOKENIZER_DIR. CPU only.
-infernix_add_test(infernix_qwen4_chat_golden_real_test GPU
+infernix_add_test(infernix_qwen4_chat_golden_real_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qwen4_chat_golden_real.cpp"
   LIBRARIES infernix_engine infernix_core infernix::json
   NEEDS_SOURCE_DIR)
@@ -17,7 +17,7 @@ set_tests_properties(infernix_qwen4_chat_golden_real_test PROPERTIES SKIP_RETURN
 # Qwen4's replies (reasoning, text, calls joined directly, a thinking budget's control) through the real Frontend's
 # output session and back into the next request's history as the same ids, so the prefix cache resumes from a reply's
 # end; skips without INFERNIX_TEST_QWEN4_TOKENIZER_DIR. CPU only.
-infernix_add_test(infernix_qwen4_reply_echo_real_test GPU
+infernix_add_test(infernix_qwen4_reply_echo_real_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_qwen4_reply_echo_real.cpp"
   LIBRARIES infernix_engine infernix_core infernix::json)
 set_tests_properties(infernix_qwen4_reply_echo_real_test PROPERTIES SKIP_RETURN_CODE 77)
@@ -106,18 +106,51 @@ infernix_add_test(infernix_qwen4_ngram_volume_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_volume.cpp"
   LIBRARIES infernix_model_runtime)
 
-# The forward pass on the real artifact (INFERNIX_QWEN4_ARTIFACT) against the FP64 reference.
+# The forward pass on the real artifact (INFERNIX_QWEN4_ARTIFACT): decoding against the prompt route. Its text: 300 ids of
+# bench/fixtures/bench_corpus.ids (the Qwen families share the vocabulary).
+set(infernix_qwen4_forward_ids "@${PROJECT_SOURCE_DIR}/tests/fixtures/qwen4/forward.ids")
+set(infernix_qwen4_score_reference "${CMAKE_CURRENT_BINARY_DIR}/qwen4_score_reference.bin")
+# ARGS is needed: without a text the program skips whatever variable is set.
 infernix_add_test(infernix_qwen4_forward_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_forward_real.cpp"
-  LIBRARIES infernix_model_runtime)
+  LIBRARIES infernix_model_runtime
+  ARGS "${infernix_qwen4_forward_ids}")
 set_tests_properties(infernix_qwen4_forward_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
+# A decode row's bits at one to eight rows a call, and a prompt's trimmed last layer against the whole one.
+foreach(check decode_widths trim_last_layer)
+  string(REPLACE "_" "-" option "--${check}")
+  add_test(NAME infernix_qwen4_forward_${check}_real_test
+    COMMAND infernix_qwen4_forward_real_test "${infernix_qwen4_forward_ids}" ${option})
+  set_tests_properties(infernix_qwen4_forward_${check}_real_test PROPERTIES
+    SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
+endforeach()
 
-# Causal scoring through the Engine against the Forward's teacher-forced logits (a --dump-logits
-# reference of the same ids). Skips without INFERNIX_QWEN4_ARTIFACT and its arguments.
+# Causal scoring through the Engine against the Forward's teacher-forced logits of the same ids. The forward test writes
+# them first (300 rows of the vocabulary, 0.3 GB) and they are removed after it. Skips without INFERNIX_QWEN4_ARTIFACT.
+add_test(NAME infernix_qwen4_score_reference_real_test
+  COMMAND infernix_qwen4_forward_real_test "${infernix_qwen4_forward_ids}"
+          --dump-logits "${infernix_qwen4_score_reference}" --chunk 256 --kv int8)
+set_tests_properties(infernix_qwen4_score_reference_real_test PROPERTIES
+  SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600 FIXTURES_SETUP infernix_qwen4_score_reference)
+add_test(NAME infernix_qwen4_score_reference_removed_real_test
+  COMMAND "${CMAKE_COMMAND}" -E rm -f "${infernix_qwen4_score_reference}")
+set_tests_properties(infernix_qwen4_score_reference_removed_real_test PROPERTIES
+  LABELS "gpu;real" FIXTURES_CLEANUP infernix_qwen4_score_reference)
+# --no-fast-paths: the dump runs none of them (test_score_real.cpp).
 infernix_add_test(infernix_qwen4_score_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_score_real.cpp"
-  LIBRARIES infernix_engine)
-set_tests_properties(infernix_qwen4_score_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
+  LIBRARIES infernix_engine
+  ARGS "${infernix_qwen4_forward_ids}" "${infernix_qwen4_score_reference}" --chunk 256 --no-fast-paths)
+set_tests_properties(infernix_qwen4_score_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600
+  FIXTURES_REQUIRED infernix_qwen4_score_reference)
+# Two checks that read no reference: selected logits rows against the scores, and a result that cannot be reserved.
+foreach(check logits_rows reserve_fault)
+  string(REPLACE "_" "-" option "--${check}")
+  add_test(NAME infernix_qwen4_score_${check}_real_test
+    COMMAND infernix_qwen4_score_real_test "${infernix_qwen4_forward_ids}" none ${option})
+  set_tests_properties(infernix_qwen4_score_${check}_real_test PROPERTIES
+    SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
+endforeach()
 
 # GenerationService::score's preparation control on a real causal-scoring server (cancellation and deadline during
 # preparation, RX-307). Skips without INFERNIX_QWEN4_ARTIFACT.
@@ -149,10 +182,12 @@ set_tests_properties(infernix_qwen4_expert_store_real_test PROPERTIES SKIP_RETUR
 
 # The internal route trace through the public Engine on the real artifact (memory track R0): ids
 # identical with the trace on, the trace consistent with the requests, and the graph executables'
-# device memory. Skips without INFERNIX_QWEN4_ARTIFACT and a prompt list (arguments).
+# device memory. Skips without INFERNIX_QWEN4_ARTIFACT.
 infernix_add_test(infernix_qwen4_route_trace_real_test GPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_route_trace_real.cpp"
-  LIBRARIES infernix_engine infernix_model_runtime infernix::json)
+  LIBRARIES infernix_engine infernix_model_runtime infernix::json
+  ARGS "${PROJECT_SOURCE_DIR}/tests/fixtures/qwen4/route_trace_prompts.json"
+       "${CMAKE_CURRENT_BINARY_DIR}/qwen4_route_trace.bin" --max-context 4096)
 set_tests_properties(infernix_qwen4_route_trace_real_test PROPERTIES SKIP_RETURN_CODE 77 RUN_SERIAL TRUE LABELS "gpu;real" TIMEOUT 3600)
 
 # Engine-level VRAM pressure (memory RT13): the expert cache shrinks and grows under a fake source.

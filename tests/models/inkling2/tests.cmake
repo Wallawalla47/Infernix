@@ -1,6 +1,6 @@
 # The Inkling 2 tokenizer against Hugging Face `tokenizers` ids on the real tokenizer.json: skips without
 # INFERNIX_TEST_INKLING_TOKENIZER_DIR (generate_tokenizer_golden.py writes the directory from a checkpoint or artifact).
-infernix_add_test(infernix_inkling2_tokenizer_golden_real_test GPU
+infernix_add_test(infernix_inkling2_tokenizer_golden_real_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_tokenizer_golden_real.cpp"
   LIBRARIES infernix_text infernix::json
   NEEDS_SOURCE_DIR)
@@ -8,7 +8,7 @@ set_tests_properties(infernix_inkling2_tokenizer_golden_real_test PROPERTIES SKI
 
 # The output session against the response_template's reference parser (transformers) on the real tokenizer (CPU only):
 # skips without INFERNIX_TEST_INKLING_TOKENIZER_DIR.
-infernix_add_test(infernix_inkling2_output_session_real_test GPU
+infernix_add_test(infernix_inkling2_output_session_real_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_output_session_real.cpp"
   LIBRARIES infernix_model_runtime infernix_text infernix::json
   NEEDS_SOURCE_DIR)
@@ -22,7 +22,7 @@ infernix_add_test(infernix_inkling2_output_session_stops_test CPU
 
 # The prompt's ids (template + literal spans) against Hugging Face's, and client text that spells markers (CPU only):
 # skips without INFERNIX_TEST_INKLING_TOKENIZER_DIR.
-infernix_add_test(infernix_inkling2_prompt_real_test GPU
+infernix_add_test(infernix_inkling2_prompt_real_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_prompt_real.cpp"
   LIBRARIES infernix_jinja infernix_text infernix::json
   NEEDS_SOURCE_DIR)
@@ -30,7 +30,7 @@ set_tests_properties(infernix_inkling2_prompt_real_test PROPERTIES SKIP_RETURN_C
 
 # The frontend: requests against Hugging Face's ids, the echo of generated turns, refusals (CPU only): skips without
 # INFERNIX_TEST_INKLING_TOKENIZER_DIR.
-infernix_add_test(infernix_inkling2_frontend_real_test GPU
+infernix_add_test(infernix_inkling2_frontend_real_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_frontend_real.cpp"
   LIBRARIES infernix_model_runtime infernix_text infernix::json
   NEEDS_SOURCE_DIR)
@@ -44,7 +44,7 @@ infernix_add_test(infernix_inkling2_image_geometry_test CPU
 # The constrained route (content constraints, tool policies, both) through the frontend and the output session: seeded
 # walks over the masks end in the declared language, refusals, and the masks' cost (CPU only); skips without
 # INFERNIX_TEST_INKLING_TOKENIZER_DIR.
-infernix_add_test(infernix_inkling2_constraints_real_test GPU
+infernix_add_test(infernix_inkling2_constraints_real_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_constraints_real.cpp"
   LIBRARIES infernix_model_runtime infernix_text infernix::json
   NEEDS_SOURCE_DIR)
@@ -52,7 +52,7 @@ set_tests_properties(infernix_inkling2_constraints_real_test PROPERTIES SKIP_RET
 
 # POST /v1/decide's recipe on the real tokenizer: labels, every generated primitive's schedule, and a prompt that opens
 # the answer (CPU only); skips without INFERNIX_TEST_INKLING_TOKENIZER_DIR.
-infernix_add_test(infernix_inkling2_decide_real_test GPU
+infernix_add_test(infernix_inkling2_decide_real_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_decide_real.cpp"
   LIBRARIES infernix_serve infernix_model_runtime infernix_text infernix::json
   NEEDS_SOURCE_DIR)
@@ -198,7 +198,7 @@ set_tests_properties(infernix_inkling2_adapters_real_test PROPERTIES SKIP_RETURN
   LABELS "gpu;real" TIMEOUT 3600)
 
 # The loader's plan on a real artifact (CPU only): skips without INFERNIX_INKLING2_ARTIFACT.
-infernix_add_test(infernix_inkling2_load_plan_real_test GPU
+infernix_add_test(infernix_inkling2_load_plan_real_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_load_plan_real.cpp"
   LIBRARIES infernix_model_loading)
 set_tests_properties(infernix_inkling2_load_plan_real_test PROPERTIES SKIP_RETURN_CODE 77)

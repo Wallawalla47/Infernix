@@ -1,0 +1,17 @@
+[
+  {
+    "name": "prose",
+    "max_tokens": 48,
+    "messages": [
+      {"role": "user", "content": "In two sentences, explain why the sky is blue at noon and red at sunset."}
+    ]
+  },
+  {
+    "name": "code",
+    "max_tokens": 48,
+    "messages": [
+      {"role": "system", "content": "Answer with code only."},
+      {"role": "user", "content": "Write a Python function that returns the n-th Fibonacci number iteratively."}
+    ]
+  }
+]

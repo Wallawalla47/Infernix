@@ -124,7 +124,7 @@ def main() -> int:
         cases.append({"name": name, "messages": messages, "tools": tools, "controls": controls,
                       "text": "".join(s.text for s in segments), "ids": encoder.to_tokens(segments)})
     args.golden.parent.mkdir(parents=True, exist_ok=True)
-    args.golden.write_text(json.dumps({"chat_template_bytes": len(template), "cases": cases}, ensure_ascii=False,
+    args.golden.write_text(json.dumps({"cases": cases}, ensure_ascii=False,
                                       indent=1) + "\n", encoding="utf-8", newline="\n")
     args.resources.mkdir(parents=True, exist_ok=True)
     (args.resources / "chat_template.jinja").write_bytes(template)
