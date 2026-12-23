@@ -409,7 +409,8 @@ void test_usage_of_an_attached_server() {
         server.add_row("launcher-2");
         const auto counted = [](const Service& service) {
             Json total = {{"requests", 0}, {"prompt_tokens", 0}, {"clients", Json::array()}};
-            for (const Json& row : service.get("/launcher/api/usage").body["rows"]) {
+            const Json rows = service.get("/launcher/api/usage").body["rows"];
+            for (const Json& row : rows) {
                 total["requests"]      = total["requests"].get<int>() + row["requests"].get<int>();
                 total["prompt_tokens"] = total["prompt_tokens"].get<int>() + row["prompt_tokens"].get<int>();
                 total["clients"].push_back(row["client"]);
