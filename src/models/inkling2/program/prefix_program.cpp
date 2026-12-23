@@ -52,38 +52,7 @@ void ProgramImpl::hold_queue(std::span<const RequestBasePlan* const> queue, std:
 }
 
 HybridPrefixCacheStats ProgramImpl::prefix_stats() const noexcept {
-    HybridPrefixCacheStats out;
-    if (!prefix_) { return out; }
-    const runtime::prefix_cache::PrefixIndexStats s = prefix_->index().stats();
-    const runtime::paged_prefix::PrefixCacheCounters& c          = prefix_->counters();
-    out.nodes                   = s.nodes;
-    out.snapshots               = s.snapshots;
-    out.device_resident_blocks  = s.device_resident_blocks;
-    out.device_evictable_blocks = s.device_evictable_blocks;
-    out.host_slabs              = s.host_slab_limit; // in service now (host_free_slabs' bound): a resize moves it
-    out.host_free_slabs         = s.host_free_slabs;
-    out.host_slab_bytes         = prefix_->host_layout().slab_bytes;
-    out.snapshot_hits           = s.snapshot_hits;
-    out.reused_tokens           = c.reused_tokens;
-    out.blocks_inserted         = c.blocks_inserted;
-    out.blocks_reattached       = c.blocks_reattached;
-    out.blocks_duplicate        = c.blocks_duplicate;
-    out.taps_created            = c.taps_created;
-    out.taps_skipped            = c.taps_skipped;
-    out.host_image_writes       = c.host_image_writes;
-    out.host_block_writes       = c.host_block_writes;
-    out.host_image_restores     = c.host_image_restores;
-    out.host_block_restores     = c.host_block_restores;
-    out.host_write_bytes        = c.host_write_bytes;
-    out.host_restore_bytes      = c.host_restore_bytes;
-    out.evicted_blocks          = s.device_block_evictions;
-    out.host_snapshot_evictions = s.host_snapshot_evictions;
-    out.host_dead_reclaims      = s.host_dead_reclaims;
-    out.unbacked_node_losses    = s.unbacked_node_losses;
-    out.host_move_refusals      = s.host_move_refusals;
-    out.ssd = runtime::prefix_cache::ssd_tier_stats(prefix_->ssd(), s, prefix_->host_layout().slab_bytes,
-                                                    prefix_->index().config().ssd_slabs);
-    return out;
+    return prefix_ ? runtime::paged_prefix::cache_stats(*prefix_) : HybridPrefixCacheStats{};
 }
 
 void ProgramImpl::order_after_cache(const CallPlan& call) {
@@ -138,28 +107,12 @@ void ProgramImpl::publish_blocks(std::uint32_t idx, std::uint32_t end) {
             return;
         }
     }
-    LaneKv& kv        = kv_lanes_[idx];
     const auto blocks = std::min<std::size_t>(end / pc::kBlockTokens, p.hashes.size());
-    while (p.path.size() < blocks) {
-        const std::size_t bi     = p.path.size();
-        const pc::NodeRef parent = p.path.empty() ? pc::NodeRef{} : p.path.back();
-        const std::span<const TokenId> tokens(lane.tokens.data() + bi * pc::kBlockTokens, pc::kBlockTokens);
-        const pc::InsertResult r = prefix_->insert_block(parent, p.hashes[bi], tokens,
-                                                         p.extras.empty() ? 0U : p.extras[bi], kv.pages[bi]);
-        p.path.push_back(r.node); // pinned for the lane (insert_block), its Device copy held
-        if (r.device_attached) {
-            p.published.push_back(r.node);
-        } else if (const pc::NodeView view = prefix_->index().node(r.node); view.device == pc::CopyState::Resident) {
-            // An identical block another lane maps (the same key: the same bits): the row names its page and the
-            // lane's own goes back to the pool, so one block never holds two pages. The calls before read the lane's
-            // page; the row's publication runs after them on the compute stream.
-            const DeviceKVPageHandle shared = prefix_->page(view.device_id);
-            tables_->publish(kv_rows_[idx].handle(), static_cast<std::uint32_t>(bi),
-                             std::span<const DeviceKVPageHandle>(&shared, 1), device_.stream);
-            prefix_->order_page_reuse(std::span<const DeviceKVPageLease>(&kv.pages[bi], 1));
-            (void)kv.pages[bi].release();
-        }
-    }
+    runtime::paged_prefix::publish_blocks(*prefix_, p, p.path, kv_lanes_[idx].pages, {lane.tokens, p.hashes, p.extras}, blocks,
+                                          [&](std::size_t block, DeviceKVPageHandle shared) {
+                                              tables_->publish(kv_rows_[idx].handle(), static_cast<std::uint32_t>(block),
+                                                               std::span<const DeviceKVPageHandle>(&shared, 1), device_.stream);
+                                          });
 }
 
 void ProgramImpl::capture_tap(std::uint32_t idx, std::uint32_t F, runtime::prefix_cache::SnapshotKind kind, bool resume_point) {

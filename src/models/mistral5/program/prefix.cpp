@@ -2,9 +2,9 @@
 
 #include "core/kv_window_image.h"
 #include "runtime/prefix_cache/block_hash.h"
+#include "runtime/prefix_cache/lane_cache.h"
 #include "runtime/prefix_cache/prefix_holds.h"
 #include "runtime/prefix_cache/sibling_wait.h"
-#include "runtime/prefix_cache/ssd_write_budget.h"
 
 #include <algorithm>
 #include <array>
@@ -43,24 +43,12 @@ void Program::start_prefix(const ContextCacheOptions& o) {
                                   w.tags.bind(backing_), {}});
     }
     if (images.image_bytes() != plan_.prefix_image_bytes()) { throw std::logic_error("prefix image extent"); }
-    paged::PrefixCacheConfig config;
-    config.model_name = "Mistral 5";
-    config.file_magic = {'N','I','N','F','M','5','N','C'};
-    config.kv_pages = pool_->capacity_pages();
+    paged::PrefixCacheConfig config =
+        paged::lane_cache_config(o, "Mistral 5", {'N', 'I', 'N', 'F', 'M', '5', 'N', 'C'}, pool_->capacity_pages());
     if (plan_.capture_stage.bytes) {
         config.capture_stage = static_cast<std::byte*>(plan_.capture_stage.bind(backing_).data);
     }
-    config.host_ceiling_bytes = o.host_growth_capacity_bytes.value_or(0);
-    config.ssd_bytes = o.ssd_capacity_bytes;
-    config.ssd_directory = o.ssd_directory;
-    config.ssd_write_bytes_per_hour = pc::program_ssd_write_bytes_per_hour(o.ssd_write_bytes_per_hour);
-    if (config.ssd_bytes && !o.hybrid.persistent_file.empty()) {
-        config.ssd_kept_file = pc::kept_ssd_file(o.ssd_directory, o.hybrid.persistent_file);
-    }
     save_control_ = o.hybrid.persistent_save;
-    config.taps = {.max_new_taps = o.hybrid.max_new_taps.value_or(8),
-                   .ladder_tokens = o.hybrid.tap_ladder_tokens.value_or(4096),
-                   .min_gap_tokens = o.hybrid.tap_min_gap_tokens.value_or(1024)};
     // Estimate the fixed transfer cost per call separately from
     // per-token work. A row chooses 10 of 512 experts per bank.
     config.index.cost.chunk_tokens = plan_.chunk;
@@ -94,12 +82,7 @@ void Program::start_prefix_pressure(const EngineOptions& o, bool automatic) {
                                                      automatic, o.diagnostic_observer, std::move(experts));
 }
 
-bool Program::hybrid_poll_storage() {
-    if (!prefix_) { return false; }
-    const auto before = prefix_->index().availability_revision();
-    prefix_->poll();
-    return prefix_->poll_ssd() || before != prefix_->index().availability_revision();
-}
+bool Program::hybrid_poll_storage() { return prefix_ && paged::poll_storage(*prefix_); }
 
 pc::MatchResult Program::usable_prefixes(const RequestBasePlan& base, const ResumeState* resume) {
     const auto& prompt = *base.prompt;
@@ -143,9 +126,8 @@ bool Program::cache_usable() noexcept {
 }
 
 std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base, const ResumeState* resume) {
-    SourceCandidate root;
     waiting_for_ssd_ = false;
-    if (!cache_usable()) { return {root}; }
+    if (!cache_usable()) { return {SourceCandidate{}}; }
     // Retire device transfers only. A sibling's promotion may have
     // landed during this scan and must wake the next one.
     prefix_->poll();
@@ -160,25 +142,10 @@ std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base
         match = usable_prefixes(base, resume);
     }
     std::erase_if(match.candidates, filling);
-    root.cached_block_tokens = static_cast<std::uint32_t>(match.path.size()) * pc::kBlockTokens;
     std::optional<std::size_t> chosen;
     if (!match.candidates.empty()) { chosen = index.choose(match, source_limit(base, resume)).candidate; }
     if (!resume && await_sibling(base, chosen ? match.candidates[*chosen].frontier : 0U)) { return {}; }
-    if (!chosen) { return {root}; }
-    const auto& c = match.candidates[*chosen];
-    if (c.ssd_bytes) {
-        const auto promotion = prefix_->promote(c.snapshot);
-        if (promotion == pc::SsdTier::Promotion::Pending) {
-            waiting_for_ssd_ = true;
-            return {};
-        }
-        if (promotion == pc::SsdTier::Promotion::Unavailable) { return {root}; }
-    }
-    auto quote = std::make_shared<PrefixQuote>();
-    quote->snapshot = c.snapshot;
-    quote->path.assign(match.path.begin(), match.path.begin() + c.path_blocks);
-    return {{.reused_tokens = c.frontier, .reuse_path = PrefixReusePath::HybridSnapshot,
-             .cached_block_tokens = root.cached_block_tokens, .quote = std::move(quote)}, root};
+    return paged::offer_sources(*prefix_, match, chosen, waiting_for_ssd_);
 }
 
 // No sources: the Engine asks again at each of that lane's prompt calls.
@@ -199,18 +166,11 @@ bool Program::await_sibling(const RequestBasePlan& base, std::uint32_t reuse) {
                              .lane = i, .computed = l.processed, .captured = std::max(l.prefix.base, l.prefix.captured),
                              .taps = l.prefix.taps, .placed = true};
     }
-    const auto wait = pc::sibling_wait({prompt.token_ids, prompt.block_hashes, prompt.block_extras}, reuse,
-                                       std::span(siblings).first(count), prefix_->index().config().cost,
-                                       {.limit_seconds = coalesce_wait_, .snapshot_seconds = snapshot_seconds_}, plan_.mtp,
-                                       [&](const pc::SiblingPrompt& lane, std::uint32_t at) {
-                                           const auto& index = prefix_->index();
-                                           const bool tail   = at % pc::kBlockTokens != 0;
-                                           return prompt.can_restore(at) &&
-                                                  index.has_host_image_room(tail, index.estimate_priority(lane.captured, at, tail));
-                                       });
-    if (!wait) { return false; }
-    pc::tap_for_sibling(lanes_[wait->lane].prefix.taps, wait->target);
-    return true;
+    return paged::await_sibling(*prefix_, {prompt.token_ids, prompt.block_hashes, prompt.block_extras}, reuse,
+                                std::span(siblings).first(count),
+                                {.limit_seconds = coalesce_wait_, .snapshot_seconds = snapshot_seconds_}, plan_.mtp,
+                                [&](std::uint32_t at) { return prompt.can_restore(at); },
+                                [&](std::uint32_t lane) -> auto& { return lanes_[lane].prefix.taps; });
 }
 
 std::optional<std::uint32_t> Program::hybrid_prefetch(const RequestBasePlan& base, bool spare_only) {
@@ -239,14 +199,13 @@ void Program::hybrid_hold_queue(std::span<const RequestBasePlan* const> queue,
     if (!cache_usable()) { return; }
     if (queue.size() != resumes.size()) { throw std::logic_error("missing Nano queue resume entries"); }
     auto& index = prefix_->index();
-    std::array<pc::SnapshotRef, pc::kMaxQueueHolds> holds;
-    std::size_t count = 0;
-    for (std::size_t i = 0; i < queue.size() && count < holds.size(); ++i) {
+    paged::QueueHolds holds;
+    for (std::size_t i = 0; i < queue.size() && !holds.full(); ++i) {
         const auto* base = queue[i];
         if (!base || !base->prompt) { continue; }
         const auto match = usable_prefixes(*base, resumes[i]);
         if (const auto chosen = index.choose(match, source_limit(*base, resumes[i])).candidate) {
-            holds[count++] = match.candidates[*chosen].snapshot;
+            holds.add(match.candidates[*chosen].snapshot);
         }
     }
     const auto now = std::chrono::steady_clock::now();
@@ -257,9 +216,9 @@ void Program::hybrid_hold_queue(std::span<const RequestBasePlan* const> queue,
     for (auto& hold : tool_holds_) {
         const auto result = prefix_->capture_result(hold.capture);
         hold.applied = result.has_value();
-        if (result && index.valid(result->snapshot) && count < holds.size()) { holds[count++] = result->snapshot; }
+        if (result && index.valid(result->snapshot)) { holds.add(result->snapshot); }
     }
-    index.set_queue_holds(std::span(holds).first(count));
+    index.set_queue_holds(holds.refs());
 }
 
 void Program::hybrid_hold_continuation(std::chrono::steady_clock::time_point deadline) {
@@ -283,11 +242,7 @@ bool Program::hybrid_holds_stale() const noexcept {
 }
 
 bool Program::hybrid_reclaim(runtime::ContextResourceUsage shortage) {
-    if (!prefix_ || !shortage.main_kv_pages) { return false; }
-    const auto before = pool_->available_pages();
-    prefix_->poll();
-    prefix_->index().evict_device_blocks(shortage.main_kv_pages);
-    return pool_->available_pages() > before;
+    return prefix_ && paged::reclaim_pages(*prefix_, *pool_, shortage.main_kv_pages);
 }
 
 bool Program::make_room(std::uint32_t pages) {
@@ -302,53 +257,14 @@ bool Program::make_room(std::uint32_t pages) {
         }
         if (grow_pages(pages)) { return true; }
     }
-    while (pool_->available_pages() < pages) {
-        if (prefix_ && (hybrid_reclaim({.main_kv_pages = pages - pool_->available_pages()}) ||
-                        prefix_->settle_oldest_transfer())) { continue; }
-        return grow_pages(pages);
-    }
-    return true;
+    return paged::make_room(prefix_.get(), *pool_, pages) || grow_pages(pages);
 }
 
 void Program::restore_prefix(Lane& l, std::uint32_t slot, const SourceCandidate& source, bool resumed) {
-    const auto& quote = *source.quote;
-    auto& index = prefix_->index();
-    const auto frontier = source.reused_tokens;
-    const bool tail = frontier % pc::kBlockTokens != 0;
-    std::vector<int> numbers;
-    numbers.reserve(quote.path.size() + 1);
-    l.pages.resize(quote.path.size()); // borrowed full pages have no private lease
-    prefix_->open_restore(device_.stream);
-    try {
-        for (const auto node : quote.path) {
-            if (index.node(node).device != pc::CopyState::Resident) {
-                prefix_->restore_block(node, pool_->materialize_one(l.permit));
-            }
-        }
-        if (tail) {
-            l.pages.push_back(pool_->materialize_one(l.permit));
-            prefix_->restore_tail_page(quote.snapshot, l.pages.back().handle());
-        }
-        prefix_->restore_image(quote.snapshot, slot);
-        const auto ticket = prefix_->submit_restore();
-        prefix_->order_after_restore(ticket, device_.stream);
-    } catch (...) {
-        prefix_->fail_restore();
-        throw;
-    }
-    for (const auto node : quote.path) {
-        numbers.push_back(static_cast<int>(pool_->page_number(prefix_->page(index.node(node).device_id))));
-    }
-    if (tail) { numbers.push_back(static_cast<int>(pool_->page_number(l.pages.back().handle()))); }
+    const auto numbers = paged::restore_source(*prefix_, *pool_, source, l.prefix, l.permit, l.pages, slot, device_.stream, resumed);
     auto* row = static_cast<int*>(plan_.pages.bind(backing_).data) + slot * plan_.pages_per_lane;
     upload_pinned(row, numbers.data(), numbers.size() * sizeof(int), device_.stream);
-    l.processed = l.prefix.base = frontier;
-    l.prefix.resume = quote.snapshot;
-    l.prefix.path = quote.path;
-    index.note_hit(quote.snapshot, !resumed);
-    if (resumed) { return; }
-    ++prefix_->counters().admissions;
-    prefix_->counters().reused_tokens += frontier;
+    l.processed = l.prefix.base;
 }
 
 void Program::capture_prefix(Lane& l, std::uint32_t slot) {
@@ -364,7 +280,7 @@ bool Program::captures_generated(const Lane& l, std::uint32_t gain) const noexce
     return prefix_ && plan_.free_resume && p.identity && !l.replay_end && l.processed >= l.prompt &&
            l.tokens.size() == l.processed + std::size_t{1} && !l.gate.undecided() && !l.gate.cut() &&
            // A full page still lacks its last draft row (start_binding).
-           !(plan_.mtp && l.processed % pc::kBlockTokens == 0) && l.processed >= std::max(p.base, p.captured) + gain;
+           !(plan_.mtp && l.processed % pc::kBlockTokens == 0) && l.processed >= p.deepest() + gain;
 }
 
 void Program::capture_generated(Lane& l, std::uint32_t slot, std::uint32_t gain) {
@@ -382,106 +298,35 @@ void Program::capture_state(Lane& l, std::uint32_t slot, pc::SnapshotKind kind) 
     auto& p = l.prefix;
     if (!ledger_.usable() || (flags_ && static_cast<int*>(flags_->data())[slot])) { return; }
     prefix_->poll();
-    auto& index = prefix_->index();
-    const auto k = l.processed / pc::kBlockTokens;
-    while (p.path.size() < k) {
-        const auto i = p.path.size();
-        const auto parent = p.path.empty() ? pc::NodeRef{} : p.path.back();
-        const auto block = std::span<const TokenId>(l.tokens).subspan(i * pc::kBlockTokens, pc::kBlockTokens);
-        const auto& extras = p.cut_extras.empty() ? p.identity->block_extras : p.cut_extras;
-        const auto& hashes = p.cut_hashes.empty() ? p.identity->block_hashes : p.cut_hashes;
-        const auto r = prefix_->insert_block(parent, hashes[i], block,
-                                             extras.empty() ? 0 : extras[i], l.pages[i]);
-        p.path.push_back(r.node);
-        if (r.device_attached) {
-            p.published.push_back(r.node);
-        } else if (index.node(r.node).device == pc::CopyState::Resident) {
-            const auto shared = prefix_->page(index.node(r.node).device_id);
-            const int page = static_cast<int>(pool_->page_number(shared));
-            auto* row = static_cast<int*>(plan_.pages.bind(backing_).data) + slot * plan_.pages_per_lane;
-            upload_pinned(row + i, &page, sizeof(page), device_.stream);
-            prefix_->order_page_reuse(std::span<const DeviceKVPageLease>(&l.pages[i], 1));
-            (void)l.pages[i].release();
-        }
-    }
-    paged::PrefixCache::Capture capture;
-    const auto id = capture.id = ++next_capture_;
-    if (k) { capture.anchor = p.path.back(); }
-    capture.frontier = l.processed;
-    capture.tail.assign(l.tokens.begin() + k * pc::kBlockTokens, l.tokens.begin() + l.processed);
-    if (!capture.tail.empty()) { capture.tail_page = l.pages[k].handle(); }
-    capture.kind = kind;
-    capture.claim = index.estimate_priority(std::max(p.base, p.captured), l.processed, !capture.tail.empty());
-    capture.supersedes = p.resume;
-    if (prefix_->capture(slot, std::move(capture), p.path, device_.stream)) {
-        p.captured = l.processed;
-        p.resume.reset();
-        // No later lane write may race the image and partial-page
-        // reads. The remaining immutable block transfers can overlap.
-        for (auto event : prefix_->capture_events(id)) {
-            CUDA_CHECK(cudaStreamWaitEvent(device_.stream, event, 0));
-        }
-        p.captures.push_back(id);
-    }
+    const std::span<const TokenId> tokens(l.tokens);
+    const pc::PromptKeys keys{tokens, p.cut_hashes.empty() ? p.identity->block_hashes : p.cut_hashes,
+                              p.cut_extras.empty() ? p.identity->block_extras : p.cut_extras};
+    paged::publish_blocks(*prefix_, p, p.path, l.pages, keys, l.processed / pc::kBlockTokens, [&](std::size_t i, DeviceKVPageHandle shared) {
+        const int page = static_cast<int>(pool_->page_number(shared));
+        auto* row = static_cast<int*>(plan_.pages.bind(backing_).data) + slot * plan_.pages_per_lane;
+        upload_pinned(row + i, &page, sizeof(page), device_.stream);
+    });
+    (void)paged::capture_lane(*prefix_, p, {.id = ++next_capture_, .lane = slot, .frontier = l.processed, .kind = kind}, tokens, l.pages,
+                              device_.stream);
 }
 
 void Program::release_prefix(Lane& l, paged::CacheLedger::Paused* paused) noexcept {
     auto& p = l.prefix;
     if (prefix_) {
-        try {
-            // Rows with no packed form may lie in what the request published, whatever ended it: a call can report one
-            // after its blocks were published.
-            p.withdraw = p.withdraw || (flags_ && static_cast<const int*>(flags_->data())[&l - lanes_.data()] != 0);
-            if (!p.path.empty()) { prefix_->index().release_path(p.path); }
-            if (paused) { *paused = ledger_.pause(p); }
-            if (const auto settled = ledger_.settle(*prefix_, p, paused != nullptr); settled.withdrew) {
-                expert_diagnostic(DiagnosticLevel::Warning, "Mistral 5: " + paged::CacheLedger::describe(settled));
-            }
-        } catch (...) { ledger_.fail(); }
-        const auto captured = std::min(p.captured, l.prompt); // prompt tokens only
-        if (captured > p.base && !p.withdraw) { l.cached += captured - p.base; }
+        // Rows with no packed form may lie in what the request published, whatever ended it: a call can report one
+        // after its blocks were published.
+        p.withdraw = p.withdraw || (flags_ && static_cast<const int*>(flags_->data())[&l - lanes_.data()] != 0);
+        l.cached += paged::release_lane(*prefix_, ledger_, p, l.prompt, paused, [this](const std::string& line) {
+            expert_diagnostic(DiagnosticLevel::Warning, "Mistral 5: " + line);
+        });
     }
     p = {};
 }
 
 CacheStats Program::hybrid_stats() const noexcept {
-    CacheStats out;
-    if (!prefix_) { return out; }
-    const runtime::prefix_cache::PrefixIndexStats s = prefix_->index().stats();
-    const runtime::paged_prefix::PrefixCacheCounters& c          = prefix_->counters();
-    out.nodes                   = s.nodes;
-    out.snapshots               = s.snapshots;
-    out.device_resident_blocks  = s.device_resident_blocks;
-    out.device_evictable_blocks = s.device_evictable_blocks;
-    out.host_slabs              = s.host_slab_limit; // in service now (host_free_slabs' bound): a resize moves it
-    out.host_free_slabs         = s.host_free_slabs;
-    out.host_slab_bytes         = prefix_->host_layout().slab_bytes;
-    out.snapshot_hits           = s.snapshot_hits;
-    out.reused_tokens           = c.reused_tokens;
-    out.blocks_inserted         = c.blocks_inserted;
-    out.blocks_reattached       = c.blocks_reattached;
-    out.blocks_duplicate        = c.blocks_duplicate;
-    out.taps_created            = c.taps_created;
-    out.taps_skipped            = c.taps_skipped;
-    out.prefetched_blocks       = c.prefetched_blocks;
-    out.tool_call_holds         = tool_call_holds_;
-    out.host_image_writes       = c.host_image_writes;
-    out.host_block_writes       = c.host_block_writes;
-    out.host_image_restores     = c.host_image_restores;
-    out.host_block_restores     = c.host_block_restores;
-    out.host_write_bytes        = c.host_write_bytes;
-    out.host_restore_bytes      = c.host_restore_bytes;
-    out.evicted_blocks          = s.device_block_evictions;
-    out.host_snapshot_evictions = s.host_snapshot_evictions;
-    out.host_dead_reclaims      = s.host_dead_reclaims;
-    out.unbacked_node_losses    = s.unbacked_node_losses;
-    out.host_move_refusals      = s.host_move_refusals;
-    out.held_snapshots          = s.held_snapshots;
-    out.held_device_evictions   = s.held_device_evictions;
-    out.held_snapshot_losses    = s.held_snapshot_losses;
-    out.held_host_refusals      = s.held_host_refusals;
-    out.ssd = runtime::prefix_cache::ssd_tier_stats(prefix_->ssd(), s, prefix_->host_layout().slab_bytes,
-                                                    prefix_->index().config().ssd_slabs);
+    if (!prefix_) { return {}; }
+    CacheStats out      = paged::cache_stats(*prefix_);
+    out.tool_call_holds = tool_call_holds_;
     return out;
 }
 

@@ -23,6 +23,7 @@
 #include "runtime/contract/resources.h"
 #include "runtime/contract/timing.h"
 #include "runtime/prefix_cache/persist_result.h"
+#include "runtime/prefix_cache/lane_cache.h"
 #include "runtime/prefix_cache/ssd_stats.h"
 
 #include <array>
@@ -85,41 +86,7 @@ struct PhysicalUsageSnapshot {
 
 // The prefix cache's statistics, as the Engine reads them (the common hybrid resource manager); all zero here: this
 // slice has no prefix cache.
-struct HybridPrefixCacheStats {
-    std::uint32_t nodes                   = 0;
-    std::uint32_t snapshots               = 0;
-    std::uint32_t device_resident_blocks  = 0;
-    std::uint32_t device_evictable_blocks = 0;
-    std::uint32_t host_slabs              = 0;
-    std::uint32_t host_free_slabs         = 0;
-    std::uint64_t host_slab_bytes         = 0;
-    std::uint64_t snapshot_hits           = 0;
-    std::uint64_t reused_tokens           = 0;
-    std::uint64_t blocks_inserted         = 0;
-    std::uint64_t blocks_reattached       = 0;
-    std::uint64_t blocks_duplicate        = 0;
-    std::uint64_t taps_created            = 0;
-    std::uint64_t taps_skipped            = 0;
-    std::uint64_t endpoints_created       = 0;
-    std::uint64_t host_image_writes       = 0;
-    std::uint64_t host_block_writes       = 0;
-    std::uint64_t host_image_restores     = 0;
-    std::uint64_t host_block_restores     = 0;
-    std::uint64_t prefetched_blocks       = 0;
-    std::uint64_t host_write_bytes        = 0;
-    std::uint64_t host_restore_bytes      = 0;
-    std::uint64_t evicted_blocks          = 0;
-    std::uint64_t host_snapshot_evictions = 0;
-    std::uint64_t host_dead_reclaims      = 0;
-    std::uint64_t unbacked_node_losses    = 0;
-    std::uint32_t held_snapshots          = 0;
-    std::uint64_t held_device_evictions   = 0;
-    std::uint64_t held_snapshot_losses    = 0;
-    std::uint64_t held_host_refusals      = 0;
-    std::uint64_t host_move_refusals      = 0; // Host release moves cancelled: their copy could not be posted
-    std::uint64_t tool_call_holds         = 0;
-    runtime::prefix_cache::SsdTierStats ssd;
-};
+using HybridPrefixCacheStats = runtime::paged_prefix::CacheStats;
 
 class SequenceHandle {
 public:

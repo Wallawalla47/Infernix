@@ -7,7 +7,7 @@
 #include "runtime/contract/execution.h"
 #include "runtime/contract/resources.h"
 #include "runtime/contract/timing.h"
-#include "runtime/prefix_cache/cache_ledger.h"
+#include "runtime/prefix_cache/lane_cache.h"
 #include "runtime/prefix_cache/persist_result.h"
 #include "runtime/prefix_cache/prefix_index.h"
 #include "runtime/prefix_cache/ssd_stats.h"
@@ -47,19 +47,12 @@ struct RequestBasePlan {
     [[nodiscard]] const auto& summary() const noexcept { return limits; }
 };
 
-// A cached prefix a binding can start from: its snapshot and the snapshot's block path.
-struct PrefixQuote {
-    runtime::prefix_cache::SnapshotRef snapshot;
-    std::vector<runtime::prefix_cache::NodeRef> path;
-};
+using PrefixQuote     = runtime::paged_prefix::PrefixQuote;
+using SourceCandidate = runtime::paged_prefix::SourceCandidate;
 
 // What a lane shares with the prefix cache.
-struct LanePrefix : runtime::paged_prefix::Publication {
+struct LanePrefix : runtime::paged_prefix::LaneUse {
     std::shared_ptr<const PreparedPromptData> identity; // null: the request neither reuses nor publishes
-    std::vector<runtime::prefix_cache::NodeRef> path;   // pinned blocks, root first
-    std::optional<runtime::prefix_cache::SnapshotRef> resume;
-    std::vector<runtime::prefix_cache::PlannedTap> taps;
-    std::uint32_t base = 0, captured = 0; // the frontier the lane started from; its deepest snapshot
 };
 
 struct Lane {
@@ -97,13 +90,6 @@ struct ResumeState {
     runtime::paged_prefix::CacheLedger::Paused published; // what the request has put into the prefix cache
     // A pause inside a replay still owes the tokens up to its end.
     [[nodiscard]] std::uint32_t frontier() const noexcept { return std::max(saved.processed, saved.replay_end); }
-};
-
-struct SourceCandidate {
-    std::uint32_t reused_tokens       = 0;
-    PrefixReusePath reuse_path        = PrefixReusePath::Root;
-    std::uint32_t cached_block_tokens = 0;
-    std::shared_ptr<const PrefixQuote> quote;
 };
 
 struct BindingReservation {
@@ -231,17 +217,6 @@ struct PhysicalUsage {
     runtime::ContextResourceUsage occupied, capacity;
 };
 
-// The prefix cache's telemetry in the shared resource manager's terms.
-struct CacheStats {
-    std::uint64_t nodes = 0, snapshots = 0, device_resident_blocks = 0, device_evictable_blocks = 0;
-    std::uint64_t host_slabs = 0, host_free_slabs = 0, host_slab_bytes = 0, snapshot_hits = 0, reused_tokens = 0;
-    std::uint64_t blocks_inserted = 0, blocks_reattached = 0, blocks_duplicate = 0, taps_created = 0, taps_skipped = 0;
-    std::uint64_t endpoints_created = 0, host_image_writes = 0, host_block_writes = 0, host_image_restores = 0;
-    std::uint64_t host_block_restores = 0, prefetched_blocks = 0, host_write_bytes = 0, host_restore_bytes = 0;
-    std::uint64_t evicted_blocks = 0, host_snapshot_evictions = 0, host_dead_reclaims = 0, unbacked_node_losses = 0;
-    std::uint64_t held_snapshots = 0, held_device_evictions = 0, held_snapshot_losses = 0, held_host_refusals = 0;
-    std::uint64_t host_move_refusals = 0, tool_call_holds = 0;
-    runtime::prefix_cache::SsdTierStats ssd;
-};
+using CacheStats = runtime::paged_prefix::CacheStats;
 
 } // namespace infernix::models::muse_glimmer

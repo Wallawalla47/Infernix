@@ -125,36 +125,18 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         }
     }
     const auto pages = pages_through(end);
-    pc::PathPin pins;
-    pc::SnapshotPin image;
-    std::uint32_t borrowed = 0;
+    std::optional<runtime::paged_prefix::QuotePins> pins;
     if (source.quote) {
-        const auto& q = *source.quote;
         if (!prefix_ || !source.reused_tokens ||
             (resume ? source.reused_tokens > target : source.reused_tokens >= base.limits.prompt_tokens) ||
-            q.path.size() != source.reused_tokens / pc::kBlockTokens ||
             (plan_.mtp && source.reused_tokens % pc::kBlockTokens == 0)) {
             return {.source_valid = false};
         }
-        auto& index = prefix_->index();
-        if (!index.valid(q.snapshot)) { return {.source_valid = false}; }
-        const auto view = index.snapshot(q.snapshot);
-        if (view.host != pc::CopyState::Resident || view.frontier != source.reused_tokens ||
-            (q.path.empty() ? view.anchor.valid() : view.anchor != q.path.back())) {
-            return {.source_valid = false};
-        }
-        for (auto node : q.path) {
-            if (!index.valid(node)) { return {.source_valid = false}; }
-            const auto v = index.node(node);
-            if (v.device == pc::CopyState::Resident) { ++borrowed; }
-            else if (v.device == pc::CopyState::Filling || v.host != pc::CopyState::Resident) {
-                return {.source_valid = false};
-            }
-        }
-        pins = pc::PathPin(index, q.path);
-        image = pc::SnapshotPin(index, q.snapshot);
+        pins = runtime::paged_prefix::pin_quote(*prefix_, *source.quote, source.reused_tokens);
+        if (!pins) { return {.source_valid = false}; }
     }
-    const std::uint32_t needed = pages - borrowed;
+    const std::uint32_t borrowed = pins ? pins->resident : 0;
+    const std::uint32_t needed   = pages - borrowed;
     if (kv_) {
         // One growth for the whole prompt and its first outputs: each one ends the device's work and unmaps frames.
         // What it cannot get, the calls below and reserve_units ask for again as they need it.
@@ -237,7 +219,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     }
     if (source.quote) {
         restore_prefix(next, id.value, source, resume != nullptr);
-        pins.release();
+        pins->path.release(); // the lane's path holds them now
         if (resume && next.processed == target) { next.replay_end = 0; } // nothing to replay
     }
     // From the first binding on: a resume goes on with its request's record. Last, since the restore can throw.
@@ -292,7 +274,7 @@ std::uint32_t Program::pause_replay_tokens(SequenceHandle s) const noexcept {
     const auto& l = lanes_[s.lane];
     if (captures_generated(l, 1)) { return 0; }
     const auto end = std::max(l.processed, l.replay_end);
-    const auto kept = std::max(l.prefix.base, l.prefix.captured);
+    const auto kept = l.prefix.deepest();
     return end - (kept < end ? kept : 0);
 }
 

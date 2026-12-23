@@ -247,8 +247,10 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
         namespace pc            = runtime::prefix_cache;
         const BasePlanImpl& b   = *base.impl_;
         const std::uint32_t idx = lane_id.value;
-        // A snapshot source still as quoted: its snapshot, path and image on the Host, nothing of it being filled.
+        // A snapshot source still as quoted. Its pins hold it through the room-making below: a binding never evicts what it
+        // maps.
         const QuoteImpl* quote = source.quote.get();
+        std::optional<runtime::paged_prefix::QuotePins> pins;
         if (quote != nullptr) {
             const auto bad = [&] {
                 BindingReservation out;
@@ -257,30 +259,11 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
             };
             if (!prefix_ || !b.reuse) { return bad(); }
             prefix_->poll();
-            pc::PrefixCacheIndex& index = prefix_->index();
-            if (!index.valid(quote->snapshot)) { return bad(); }
-            const pc::SnapshotView view = index.snapshot(quote->snapshot);
-            const std::uint32_t k       = quote->frontier / pc::kBlockTokens;
-            if (view.frontier != quote->frontier || quote->path.size() != k || view.host != pc::CopyState::Resident ||
-                (k > 0 && view.anchor != quote->path.back()) || (k == 0 && view.anchor.valid())) {
-                return bad();
-            }
-            for (const pc::NodeRef node : quote->path) {
-                if (!index.valid(node)) { return bad(); }
-                const pc::NodeView n = index.node(node);
-                if (n.device == pc::CopyState::Filling || (n.device != pc::CopyState::Resident && n.host != pc::CopyState::Resident)) {
-                    return bad();
-                }
-            }
+            pins = runtime::paged_prefix::pin_quote(*prefix_, *quote, quote->frontier);
+            if (!pins) { return bad(); }
         }
-        const std::uint32_t k = quote != nullptr ? quote->frontier / runtime::prefix_cache::kBlockTokens : 0U;
-        // The path's pins hold its blocks through the room-making below (a binding never evicts what it maps).
-        pc::PathPin pins;
-        if (quote != nullptr && k > 0) { pins = pc::PathPin(prefix_->index(), quote->path); }
-        std::uint32_t host_only = 0;
-        for (std::uint32_t i = 0; i < k; ++i) {
-            host_only += prefix_->index().node(quote->path[i]).device != runtime::prefix_cache::CopyState::Resident ? 1U : 0U;
-        }
+        const std::uint32_t k         = quote != nullptr ? quote->frontier / pc::kBlockTokens : 0U;
+        const std::uint32_t host_only = pins ? k - pins->resident : 0U;
         // The lane's pages past the path's blocks (which it maps from the cache): through its first prompt chunk, or a
         // resume's through its paused frontier and one round, which its replay never outgrows (so a resumed request
         // reaches new progress before it can be short again). The path's Host-only blocks take pages of their own,
@@ -367,7 +350,7 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
             zero_lane_state(idx); // a fresh state
         } else {
             bind_snapshot(idx, *quote, k);
-            (void)pins.release(); // the lane's now (released with it)
+            pins->path.release(); // the lane's now (released with it)
         }
         lane.prefix.base = frontier;
         if (r != nullptr && r->generated) {

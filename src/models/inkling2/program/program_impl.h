@@ -27,7 +27,7 @@
 #include "models/inkling2/execution/forward.h"
 #include "models/inkling2/execution/lossless.h"
 #include "models/inkling2/execution/vision.h"
-#include "runtime/prefix_cache/cache_ledger.h"
+#include "runtime/prefix_cache/lane_cache.h"
 #include "runtime/prefix_cache/paged_cache.h"
 #include "models/inkling2/program/test_taps.h"
 #include "runtime/speculative/ngram_proposer.h"
@@ -114,10 +114,8 @@ struct BasePlanImpl {
 };
 
 // A snapshot source quoted for an admission (Program::hybrid_sources): its snapshot, frontier and anchor path.
-struct QuoteImpl {
-    runtime::prefix_cache::SnapshotRef snapshot;
+struct QuoteImpl : runtime::paged_prefix::PrefixQuote {
     std::uint32_t frontier = 0;
-    std::vector<runtime::prefix_cache::NodeRef> path; // the full blocks below the frontier, root first
 };
 
 struct ContractAccess {

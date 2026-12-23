@@ -362,13 +362,14 @@ private:
     [[nodiscard]] runtime::prefix_cache::MatchResult usable_prefixes(const RequestBasePlan&, const ResumeState*);
     void plan_prefix(Lane& next, std::uint32_t reused, std::uint32_t target);
     void restore_prefix(Lane& l, std::uint32_t slot, const SourceCandidate& source, bool resumed);
+    // The lane's execution table: a physical page a logical one.
+    [[nodiscard]] int* page_table(std::uint32_t slot);
     // The positions before a call's end a snapshot taken after it can still name.
     [[nodiscard]] std::uint32_t capture_reach() const noexcept;
     // The tokens the lane's next prompt call computes: a chunk, cut where a snapshot must be exact.
     [[nodiscard]] std::uint32_t next_chunk(const Lane& l) const noexcept;
     // After a prompt call: its full blocks enter the cache, and the snapshots it reached are taken.
     void publish_prefix(Lane& l, std::uint32_t slot);
-    void capture(Lane& l, std::uint32_t slot, std::uint32_t frontier, runtime::prefix_cache::SnapshotKind kind);
     // `paused`: the request pauses, and its record of what it published goes there.
     void release_prefix(Lane& l, runtime::paged_prefix::CacheLedger::Paused* paused = nullptr) noexcept;
     // Whether requests may use the cache now. One whose bookkeeping failed is rebuilt empty here once no lane maps its pages.

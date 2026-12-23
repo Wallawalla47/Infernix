@@ -444,36 +444,15 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         if (target >= prompt) { end = std::min(extent, target + plan_.width()); }
     }
     const std::uint32_t pages = pages_through(end);
-    pc::PathPin pins;
-    pc::SnapshotPin image;
-    std::uint32_t borrowed = 0;
+    std::optional<runtime::paged_prefix::QuotePins> pins;
     if (source.quote) {
-        const PrefixQuote& q = *source.quote;
-        if (!prefix_ || source.reused_tokens == 0 || source.reused_tokens >= prompt ||
-            (resume != nullptr && source.reused_tokens >= target) ||
-            q.path.size() != source.reused_tokens / pc::kBlockTokens) {
+        if (!prefix_ || source.reused_tokens == 0 || source.reused_tokens >= prompt || (resume != nullptr && source.reused_tokens >= target)) {
             return {.source_valid = false};
         }
-        auto& index = prefix_->index();
-        if (!index.valid(q.snapshot)) { return {.source_valid = false}; }
-        const auto view = index.snapshot(q.snapshot);
-        if (view.host != pc::CopyState::Resident || view.frontier != source.reused_tokens ||
-            (q.path.empty() ? view.anchor.valid() : view.anchor != q.path.back())) {
-            return {.source_valid = false};
-        }
-        for (const auto node : q.path) {
-            if (!index.valid(node)) { return {.source_valid = false}; }
-            const auto block = index.node(node);
-            if (block.device == pc::CopyState::Resident) {
-                ++borrowed;
-            } else if (block.device == pc::CopyState::Filling || block.host != pc::CopyState::Resident) {
-                return {.source_valid = false};
-            }
-        }
-        pins  = pc::PathPin(index, q.path);
-        image = pc::SnapshotPin(index, q.snapshot);
+        pins = runtime::paged_prefix::pin_quote(*prefix_, *source.quote, source.reused_tokens);
+        if (!pins) { return {.source_valid = false}; }
     }
-    const std::uint32_t needed = pages - borrowed;
+    const std::uint32_t needed = pages - (pins ? pins->resident : 0);
     if (!make_room(needed)) {
         return {.capacity_possible = pages_through(extent) <= plan_.spec.pages,
                 .shortage          = {.main_kv_pages = needed - pool_->available_pages()}};
@@ -516,7 +495,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     plan_prefix(next, source.reused_tokens, target);
     if (source.quote) {
         restore_prefix(next, id.value, source, resume != nullptr);
-        pins.release(); // the lane's path holds them now
+        pins->path.release(); // the lane's path holds them now
     }
     if (!indexes_.empty()) {
         next.indexed     = 0;
@@ -582,7 +561,7 @@ std::uint32_t Program::pause_replay_tokens(SequenceHandle s) const noexcept {
     // What the resume is expected to restore: the deepest snapshot below the frontier that this binding used or captured.
     const Lane& l   = lanes_[s.lane];
     const auto end  = std::max(l.processed, l.replay_end);
-    const auto kept = std::max(l.prefix.base, l.prefix.captured);
+    const auto kept = l.prefix.deepest();
     return end - (kept < end ? kept : 0);
 }
 
