@@ -118,11 +118,14 @@ def tiny_artifact(path, architecture):
     return str(path)
 
 
-def test_an_artifact_whose_experts_stay_in_vram_gets_no_expert_state(tmp_path):
-    # infernix-serve refuses --expert-state for Inkling 2 (its experts stay in VRAM); the others take `off` or a file.
+def test_an_artifact_without_offloaded_experts_gets_no_expert_state(tmp_path):
+    # infernix-serve refuses --expert-state for Inkling 2 (its experts stay in VRAM) and Muse Glimmer (it has none); the
+    # others take `off` or a file.
     inkling = tiny_artifact(tmp_path / "inkling.infernix", "Inkling2LoopForCausalLM")
+    muse = tiny_artifact(tmp_path / "muse.infernix", "MuseGlimmerForConditionalGeneration")
     flash_next = tiny_artifact(tmp_path / "fn.infernix", "Qwen4ExpForCausalLM")
     assert not rd.takes_expert_state(inkling)
+    assert not rd.takes_expert_state(muse)
     assert rd.takes_expert_state(flash_next)
     log = tmp_path / "a.jsonl"
     assert "--expert-state" not in rd.serve_argv("serve", inkling, "reproducible", 18431, log, None, [])

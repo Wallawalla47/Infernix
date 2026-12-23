@@ -11,7 +11,7 @@ and its requests at once (--b-concurrent, which needs --max-concurrency in B's a
 requests; they are released together, and the run fails unless B's own log shows two of them in flight at once).
 A process counts as started only once its own request log holds its `server_start` record for its port. Each process gets its
 own copy of --expert-state (or `off`; --b-cold: B always `off`), so no sidecar of the artifact is written; an Inkling 2
-artifact, whose experts stay in VRAM, gets none (infernix-serve refuses the option there).
+artifact, whose experts stay in VRAM, and a Muse Glimmer one, which has none, get none (infernix-serve refuses the option there).
 
 Two builds: --b-serve gives process B another infernix-serve (an engine-wide refactor, build flag or toolchain change
 against the build before it), with the same --a/--b arguments or none. --route lossless runs both processes on the
@@ -243,11 +243,11 @@ def overlapped(path: Path, labels: list[str]) -> bool:
 
 
 def takes_expert_state(model: str) -> bool:
-    """Whether infernix-serve takes --expert-state for the artifact: Inkling 2 keeps its experts in VRAM and refuses
-    it (read from the entry's directory, not its payload)."""
+    """Whether infernix-serve takes --expert-state for the artifact: Inkling 2 keeps its experts in VRAM, Muse Glimmer
+    has none, and both refuse it (read from the entry's directory, not its payload)."""
     with Artifact(model) as artifact:
         config = artifact.directory.components.get("text", {}).get("config", {})
-    return config.get("architectures") != ["Inkling2LoopForCausalLM"]
+    return config.get("architectures") not in (["Inkling2LoopForCausalLM"], ["MuseGlimmerForConditionalGeneration"])
 
 
 def serve_argv(serve: str, model: str, route: str, port: int, log: Path, state: str | None,
