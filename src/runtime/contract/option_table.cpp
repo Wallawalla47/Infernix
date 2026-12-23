@@ -131,10 +131,10 @@ constexpr std::array kRules = {
     OptionRule{"--ngram-native-sessions", kQwen35Models, 0, "", nullptr},
     // Memory: Flash-Next pins no embedding (it reads none on the host), and the offloaded Qwen3.5 pins it anyway.
     OptionRule{"--embedding-host", kDense | kMoe | kInkling | kMuse, 0, "", nullptr},
-    // Numerics and routes. Inkling 2 has no RoPE (it refuses YaRN) and no head screens; the Qwen3.5 MoE heads have no
-    // screen. Inkling 2's fast paths are registered by its configuration, not selected by name in the launcher.
+    // Numerics and routes. Inkling 2 has no RoPE (it refuses YaRN); the Qwen3.5 MoE heads have no screen.
+    // Inkling 2's fast paths are registered by its configuration, not selected by name in the launcher.
     OptionRule{"--rope-yarn-factor", kQwenModels, 0, "", nullptr},
-    OptionRule{"--no-head-screens", kDense | kQwen4Models | kMistral5 | kMuse, 0, "", nullptr},
+    OptionRule{"--no-head-screens", kDense | kQwen4Models | kInkling | kMistral5 | kMuse, 0, "", nullptr},
     OptionRule{"--fast-path", kQwenModels | kMistral5 | kMuse, 0, "", nullptr},
     OptionRule{"--no-fast-path", kQwenModels | kMistral5 | kMuse, 0, "", nullptr},
     // Muse Glimmer's checkpoint fixes its arithmetic (no --a8-activations).

@@ -644,6 +644,52 @@ int main() {
                           << " logits rows equal chunks of 16 byte for byte\n";
             }
         }
+        for (const infernix::SpeculativeBackend backend : {infernix::SpeculativeBackend::None, infernix::SpeculativeBackend::DSpark}) {
+            // 5a. screened-lm-head, registered on the default route: greedy, top-20 and nucleus requests get the whole head's tokens, and each
+            // the same ones beside requests that read the whole head (the whole vocabulary, a presence penalty).
+            const std::string name = std::string("screened-lm-head, ") + (backend == infernix::SpeculativeBackend::None ? "plain" : "DSpark");
+            infernix::EngineOptions options       = engine_options(artifact, 0, true, 4);
+            options.speculative.backend           = backend;
+            options.speculative.draft_tokens_auto = backend != infernix::SpeculativeBackend::None;
+            const auto draw = [](std::size_t i, const std::function<void(infernix::SamplingOverrides&)>& set) {
+                infernix::RequestOptions o = sampled(i);
+                o.execution.requested_output_tokens = 72;
+                set(o.execution.sampling);
+                return o;
+            };
+            const auto quiet = [&](std::size_t i) { // the requests that draw over the screen
+                return i == 0   ? greedy(72)
+                       : i == 1 ? draw(i, [](auto&) {})
+                       : i == 2 ? draw(i, [](auto& s) { s.temperature = 0.7F, s.top_p = 0.9F; })
+                                : draw(i, [](auto& s) { s.top_k = 5; });
+            };
+            std::vector<Tokens> whole;
+            {
+                infernix::EngineOptions without = options;
+                without.fast_path_exclusions    = {infernix::FastPath::ScreenedLmHead};
+                infernix::Engine engine         = infernix::test::start_engine(without);
+                for (std::size_t i = 0; i < texts().size(); ++i) {
+                    whole.push_back(engine.generate(engine.prepare(chat(texts()[i])), quiet(i)).generated_token_ids);
+                }
+            }
+            infernix::Engine engine = infernix::test::start_engine(options);
+            const std::vector<std::string> paths = engine.load_summary().fast_paths;
+            require(std::find(paths.begin(), paths.end(), "screened-lm-head") != paths.end(), name + ": not selected on the default route");
+            for (std::size_t i = 0; i < texts().size(); ++i) {
+                require_same(name + ": request " + std::to_string(i) + " alone against the whole head", whole[i],
+                             engine.generate(engine.prepare(chat(texts()[i])), quiet(i)).generated_token_ids);
+            }
+            for (std::size_t i = 0; i < texts().size(); ++i) {
+                auto vocabulary = engine.submit(engine.prepare(chat(texts()[(i + 1) % 4])), draw(i, [](auto& s) { s.top_k = 0; }));
+                auto penalised  = engine.submit(engine.prepare(chat(texts()[(i + 2) % 4])), draw(i, [](auto& s) { s.presence_penalty = 0.5F; }));
+                auto beside     = engine.submit(engine.prepare(chat(texts()[(i + 3) % 4])), quiet((i + 3) % 4));
+                auto own        = engine.submit(engine.prepare(chat(texts()[i])), quiet(i));
+                require_same(name + ": request " + std::to_string(i) + " beside the whole head's", whole[i], own.wait().generated_token_ids);
+                require_same(name + ": its neighbour", whole[(i + 3) % 4], beside.wait().generated_token_ids);
+                (void)vocabulary.wait(), (void)penalised.wait();
+            }
+            std::cout << name << ": the whole head's tokens, alone and beside requests that read it whole\n";
+        }
         {
             // 6. --q8-weights (8-bit weights: approximate) and --a16-activations (16-bit expert activations: another
             // arithmetic), each giving other tokens than the default's: the variant's own reference (no graphs, chunks of
@@ -687,6 +733,7 @@ int main() {
                                   << reference_tokens[i].size() << " tokens (reported)\n";
                     }
                 }
+                bool same_weights = true; // the start before the next one loaded what that one needs
                 {
                     infernix::EngineOptions strict = make(16, false, 1);
                     strict.fast_paths              = false;
@@ -704,6 +751,10 @@ int main() {
                         }
                     }
                     if (reproducible) {
+                        // The default route's screen of the head (screened-lm-head) belongs to the loaded weights.
+                        const auto& taken = strict.fast_path_candidates;
+                        same_weights      = std::find(reference_paths.begin(), reference_paths.end(), "screened-lm-head") == reference_paths.end() ||
+                                       std::find(taken.begin(), taken.end(), infernix::FastPath::ScreenedLmHead) != taken.end();
                         infernix::Engine engine = infernix::test::start_engine(strict);
                         require_same(name + ", --reproducible: greedy continuation", greedy8,
                                      engine.generate(engine.prepare_tokens(prompt), greedy(8)).generated_token_ids);
@@ -721,9 +772,10 @@ int main() {
                 }
                 {
                     infernix::Engine engine = infernix::test::start_engine(make(16, true, 8));
-                    // The same weights as the reference's: taken from the host, not loaded again.
-                    require(infernix::test::fresh_starts() || engine.load_summary().weights_reused,
-                            name + ", graphs: the start loaded the weights the host kept for it again");
+                    // The same weights as the start's before it: taken from the host, not loaded again.
+                    require(infernix::test::fresh_starts() || engine.load_summary().weights_reused == same_weights,
+                            name + (same_weights ? ", graphs: the start loaded the weights the host kept for it again"
+                                                 : ", graphs: the start took weights without the head's screen from the host"));
                     require_same(name + ", graphs: greedy continuation", greedy8,
                                  engine.generate(engine.prepare_tokens(prompt), greedy(8)).generated_token_ids);
                     require_alone(name + ", graphs alone", engine, reference);

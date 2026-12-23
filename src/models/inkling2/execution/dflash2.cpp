@@ -9,6 +9,7 @@
 #include "infernix/ops/linear.h"
 #include "infernix/ops/linear_topk.h"
 #include "infernix/ops/prepare_masked_block.h"
+#include "infernix/ops/screened_head.h"
 #include "infernix/ops/speculative_round.h"
 #include "models/inkling2/program/test_taps.h"
 
@@ -145,7 +146,8 @@ std::size_t workspace_bytes(const TextConfig& text, const DFlash2Config& d, std:
             g, models::dflash2::block_terms(g, DFlash2Drafter::kWidth, b, max_context), cells);
         const std::size_t head =
             static_cast<std::size_t>(head_rows) * masks * 4 + kSlack +
-            ops::logits_topk_workspace_capacity_bytes(head_rows, 1, dim(masks)) + kSlack;
+            std::max(ops::logits_topk_workspace_capacity_bytes(head_rows, 1, dim(masks)),
+                     ops::screened_head_workspace_bytes(head_screen_rows(head_rows), ops::kScreenedHeadMaxColumns, kHeadScreenPolicy)) + kSlack;
         const std::size_t selector = ops::candidate_selector_path_workspace_capacity_bytes(1, dim(K), 1, b);
         const std::size_t tail = (H * masks * 2 + kSlack) + (kCandidates * masks * 4 + kSlack) +
                                  (d.selector_rank * masks * 2 + kSlack) + std::max(head, selector);
@@ -403,14 +405,18 @@ void DFlash2Drafter::stage(std::span<const ik::DSparkRound> rounds, std::span<co
         host_words_[P + b]     = rounds[b].first;
         host_words_[2 * P + b] = kWidth;
         host_words_[3 * P + b] = rounds[b].lane;
-        // A whole-vocabulary row's drafts coupled with its draws; every other row's greedy (an uncoupled sampled draft
-        // would only lower its acceptance).
+        // A row whose tokens are drawn by Gumbel noise drafts with the same noise; every other row's drafts are greedy (an
+        // uncoupled sampled draft would only lower its acceptance).
         ops::SamplingConfig draw;
         draw.temperature = 0.0F;
-        if (b < draws.size() && draws[b].temperature > 0.0F && draws[b].full_vocabulary) {
+        if (b < draws.size() && draws[b].temperature > 0.0F && (draws[b].full_vocabulary || draws[b].gumbel_max)) {
             draw.temperature     = draws[b].temperature;
             draw.seed            = draws[b].seed;
-            draw.full_vocabulary = true;
+            draw.full_vocabulary = draws[b].full_vocabulary;
+            draw.gumbel_max      = draws[b].gumbel_max;
+            draw.top_k           = draws[b].top_k;
+            draw.top_p           = draws[b].top_p;
+            draw.min_p           = draws[b].min_p;
         }
         host_configs_[b] = draw;
     }
@@ -420,6 +426,15 @@ void DFlash2Drafter::head_candidates(const Tensor& hidden, Tensor& ids, Tensor& 
     const std::optional<DraftHead>& shortlist = p_.model.draft_head(); // --lm-head-draft
     const std::int32_t count                  = hidden.ne[1];
     auto scope                                = work_->scope();
+    if (const std::optional<HeadScreen>& screen = p_.model.head_screen(); screen && !shortlist) {
+        // The best rows of the 2-bit screen under the head itself: about 100 us where the whole head took 400 (seven columns, RTX 5090).
+        for (std::int32_t from = 0; from < count; from += ops::kScreenedHeadMaxColumns) {
+            const std::int32_t n = std::min(ops::kScreenedHeadMaxColumns, count - from);
+            Tensor some_ids = ids.slice(1, from, n), some_scores = scores.slice(1, from, n);
+            ops::screened_head_candidates(hidden.slice(1, from, n), p_.head, screen->screen, kHeadScreenPolicy, Tensor{}, some_ids, some_scores, *work_, s);
+        }
+        return;
+    }
     Tensor logits = work_->alloc(DType::FP32, {head_rows_, count});
     // The head's raw products (no softcap: the selector's own comes after its correction), on 8-bit inputs where the
     // head is 8-bit (drafts only).

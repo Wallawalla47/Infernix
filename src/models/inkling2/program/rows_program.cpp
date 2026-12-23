@@ -391,7 +391,7 @@ std::optional<PendingBatch> ProgramImpl::decode_dspark_rows(std::span<const Sequ
         }
         stage_sample({sample_lanes.data(), T}, {logit_rows.data(), T}, ops::kSamplePurposeDecode, masks,
                      {positions.data(), T}, false, {providers.data(), T});
-        DecodeGraphExecutable& verify = rows_verify_graph(static_cast<std::int32_t>(n), K + 1); // n (K + 1) columns
+        DecodeGraphExecutable& verify = rows_verify_graph(static_cast<std::int32_t>(n), K + 1, staged_screened_); // n (K + 1) columns
         CUDA_CHECK(cudaEventRecord(round_events_[2], device_.stream));
         // The forward's graph, then (a constrained row's masks filled while it runs: column i samples under the mask of
         // its position after its drafts 0 .. i - 1) the sample of every column.
@@ -404,7 +404,7 @@ std::optional<PendingBatch> ProgramImpl::decode_dspark_rows(std::span<const Sequ
                        std::span<const TokenId>(drafts[b].data(), static_cast<std::size_t>(width[b] - 1)));
             dead[r] = mask_dead_[r];
         }
-        launch_sample(T, {logit_rows.data(), T}, ops::kSamplePurposeDecode);
+        sample_behind(staged_screened_, T, {logit_rows.data(), T});
         CUDA_CHECK(cudaEventRecord(round_events_[3], device_.stream));
         finish_sample(T, true);
         float draft_ms = 0, gap_ms = 0, verify_ms = 0;
@@ -559,7 +559,7 @@ DecodeGraphExecutable& ProgramImpl::verify_graph(std::uint32_t lane, std::int32_
         for (std::int32_t i = 0; i < columns; ++i) { identity[static_cast<std::size_t>(i)] = i; }
         DecodeGraphDefinition definition;
         definition.capture(device_.stream, [&] {
-            run_decode_call(columns, DraftContext::Commit);
+            run_decode_call(columns, DraftContext::Commit, sample && o_.screened_lm_head);
             if (sample) { launch_sample(static_cast<std::size_t>(columns), identity, ops::kSamplePurposeDecode); }
         });
         DecodeGraphExecutable exec;

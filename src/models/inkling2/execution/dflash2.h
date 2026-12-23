@@ -14,8 +14,8 @@
 //   columns are written at the round's commit, its committed count each; a prefill call's and a plain round's at once.
 // - Draft: one block a row, [anchor, mask x 7] at F .. F + 7, through the layers against the ring's [F - 2047, F), the
 //   head's top 16 at each mask column and the selector's path: 7 drafts a row and their temperature-1 probabilities
-//   (the selector's confidence), the rows' blocks in one call. A row's path is greedy, or (a staged whole-vocabulary
-//   draw) coupled with the target's own draws: each draft the candidate the target's Gumbel noise at its verify column
+//   (the selector's confidence), the rows' blocks in one call. A row's path is greedy, or (a staged sampled draw)
+//   coupled with the target's own draws: each draft the candidate the target's Gumbel noise at its verify column
 //   ranks first. The drafter decides only proposals: verification keeps a draft only when it equals the target's
 //   own draw.
 
@@ -90,9 +90,9 @@ public:
     void commit_rows(std::int32_t rows, cudaStream_t stream);
 
     // ---- drafts ----
-    // The rounds' words and each row's selector draw: `draws[r]` (empty: every row greedy) is a whole-vocabulary row's
-    // temperature and seed with full_vocabulary set, its drafts coupled with the target's own draws by their Gumbel
-    // noise (candidate_selector_path's couple_draws); any other row drafts greedily.
+    // The rounds' words and each row's selector draw: `draws[r]` (empty: every row greedy) is a sampled row's
+    // temperature, seed and cuts with full_vocabulary (it samples the whole vocabulary) or gumbel_max set, its drafts
+    // coupled with the target's own draws by their Gumbel noise (candidate_selector_path); any other row drafts greedily.
     void stage(const ops::inkling2::DSparkRound& round, const ops::SamplingConfig* draw = nullptr) noexcept {
         stage({&round, 1}, draw != nullptr ? std::span<const ops::SamplingConfig>(draw, 1)
                                            : std::span<const ops::SamplingConfig>());

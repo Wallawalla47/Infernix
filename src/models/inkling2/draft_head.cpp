@@ -3,6 +3,7 @@
 #include "core/device.h"
 #include "infernix/ops/inkling2_dspark.h"
 #include "infernix/ops/q8_g32.h"
+#include "infernix/ops/screened_head.h"
 
 #include <algorithm>
 #include <stdexcept>
@@ -53,6 +54,36 @@ std::uint64_t draft_head_bytes(std::int32_t rows, std::int32_t hidden, std::int3
                                                 : align_256(ops::q8_g32_bytes(rows, markov_rank)) +
                                                       align_256(static_cast<std::size_t>(rows) * 2);
     return align_256(ops::q8_g32_bytes(rows, hidden)) + fold + align_256(static_cast<std::size_t>(rows) * 4);
+}
+
+HeadScreen build_head_screen(const Weight& head, DeviceContext& device) {
+    HeadScreen out;
+    const std::int32_t rows = head_screen_rows(head.n), whole = head.n / 16 * 16;
+    out.storage = DeviceBuffer(ops::screened_head_screen_bytes(rows, head.k));
+    out.screen  = ops::screened_head_screen(out.storage.p, rows, head.k);
+    // Rows [first, first + n) of a matrix of BF16 rows, or of the screen.
+    const auto part = [](Weight w, std::int32_t first, std::int32_t n) {
+        const auto bytes = [&](std::int64_t row) { return static_cast<std::size_t>(first) * static_cast<std::size_t>(row); };
+        const bool bf16  = w.qtype == QType::BF16;
+        w.qdata          = static_cast<const std::byte*>(w.qdata) + bytes(bf16 ? w.k * 2 : w.k / 4);
+        if (!bf16) { w.scales = static_cast<const std::byte*>(w.scales) + bytes(w.k / 64 * 2); }
+        w.n = w.shape[0] = w.padded_shape[0] = n;
+        return w;
+    };
+    if (whole != 0) { ops::screened_head_fit(part(head, 0, whole), part(out.screen, 0, whole), device.stream); }
+    DeviceBuffer last;
+    if (rows != whole) {
+        const std::size_t row = static_cast<std::size_t>(head.k) * 2;
+        last                  = DeviceBuffer(16 * row);
+        CUDA_CHECK(cudaMemsetAsync(last.p, 0, 16 * row, device.stream));
+        CUDA_CHECK(cudaMemcpyAsync(last.p, static_cast<const std::byte*>(head.qdata) + static_cast<std::size_t>(whole) * row,
+                                   static_cast<std::size_t>(head.n - whole) * row, cudaMemcpyDeviceToDevice, device.stream));
+        Weight padded = part(head, 0, 16);
+        padded.qdata  = last.p;
+        ops::screened_head_fit(padded, part(out.screen, whole, 16), device.stream);
+    }
+    device.synchronize(); // the BF16 rows are released once they are packed, the padded item here
+    return out;
 }
 
 DraftHead build_draft_head(const Weight& head, const Weight* fold, const std::uint16_t* fold_bias,

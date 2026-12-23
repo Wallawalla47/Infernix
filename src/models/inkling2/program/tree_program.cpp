@@ -279,14 +279,14 @@ PendingBatch ProgramImpl::decode_tree(SequenceHandle sequence, const ops::Specul
         const runtime::ReasoningBan ban = masks != nullptr ? masks->reasoning_ban(0) : runtime::ReasoningBan{};
         stage_sample({sample_lanes.data(), T}, {logit_rows.data(), T}, ops::kSamplePurposeDecode, masks,
                      {positions.data(), T}, true);
-        DecodeGraphExecutable* verify = o_.use_cuda_graph ? &rows_verify_graph(R, W) : nullptr; // a capture first: untimed
+        DecodeGraphExecutable* verify = o_.use_cuda_graph ? &rows_verify_graph(R, W, staged_screened_) : nullptr; // a capture first: untimed
         CUDA_CHECK(cudaEventRecord(round_events_[2], device_.stream));
         if (verify != nullptr) {
             verify->launch(device_.stream);
         } else {
-            run_decode_call(R * W, DraftContext::Commit);
+            run_decode_call(R * W, DraftContext::Commit, staged_screened_);
         }
-        launch_sample(T, {logit_rows.data(), T}, ops::kSamplePurposeDecode);
+        sample_behind(staged_screened_, T, {logit_rows.data(), T});
         CUDA_CHECK(cudaEventRecord(round_events_[3], device_.stream));
         finish_sample(T, true);
         {

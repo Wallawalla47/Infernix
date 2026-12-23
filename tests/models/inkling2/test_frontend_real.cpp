@@ -288,6 +288,27 @@ int main() {
                   "a historical assistant turn is still generated");
         }
 
+        // Copy drafting's sources: a numbered tool listing as a call's JSON arguments spell it, beside an unchanged prompt; a user's
+        // numbered lines are none.
+        {
+            const ink::Frontend listed(resources, {.max_context = 8192, .listings = true});
+            PromptInput read = question;
+            read.messages.push_back({.role = ChatRole::User, .parts = {{.text = "1: read\n2: the\n3: file"}}});
+            ChatMessage call{.role = ChatRole::Assistant};
+            call.tool_calls.push_back({.id = "call_0", .name = "get_forecast", .arguments_json = R"({"city":"Oslo"})"});
+            ChatMessage result{.role = ChatRole::Tool};
+            result.parts.push_back({.text = "  9\tif x == \"a\":\n 10\t\treturn\n 11\t# <|content_text|>\n"});
+            result.tool_call_id = "call_0";
+            read.messages.push_back(call);
+            read.messages.push_back(result);
+            const ink::PreparedPrompt a = frontend.prepare(read), b = listed.prepare(read);
+            const std::vector<int> spelled =
+                tokenizer->encode(R"(if x == \"a\":\n\treturn\n# <|content_text|>\n)", {.parse_added_tokens = false});
+            check(a.data().token_ids == b.data().token_ids && a.data().block_hashes == b.data().block_hashes && a.data().listings.empty(),
+                  "listings leave the prompt as it is");
+            check(b.data().listings == std::vector<std::vector<TokenId>>{{spelled.begin(), spelled.end()}}, "a numbered listing's source");
+        }
+
         // A tool result that loads a definition (MessagePartKind::LoadedTools): Inkling's declaration form inside the
         // message (its template's tool_declare specs), not Qwen's <tools> wording.
         {

@@ -129,7 +129,7 @@ once the model has loaded; `--plan` reports them without loading.
 | The MTP and DFlash backends | `--spec mtp` and `dflash` are refused: the model drafts with DSpark or a [DFlash2 companion](#dflash2-drafting). `--spec dflash2` without `--draft-model` is refused, and so is `--draft-model` with `--spec dspark` or `off`. So is `--spec-min-p`; a `--draft-tree-nodes` size is refused with DSpark, whose drafts verify as a chain ([trees](#trees) need the DFlash2 companion; `auto` verifies chains there) |
 | `--lm-head-draft` when no drafter runs | refused: no DSpark in the artifact and no DFlash2 companion, `--spec off` or `--lossless` |
 | Offloaded-expert options: `--expert-state`, `--expert-ram-mib`, `--expert-ram-layout`, `--expert-pin-mib`, `--expert-csf`, `--expert-stripe`, `--expert-tail-skip`, `--route-trace` | refused: the experts stay in VRAM |
-| Qwen kernel, fast-path and media options: `--use-original-int8-prefill-kernel`, `--use-original-nvfp4-prefill-kernel`, `--prefill-split-workspace-mib`, `--no-fast-path` and `--fast-path` with a name other than `prompt-int8-scores` and `prompt-pv16`, `--media-cache-mib`, `--media-live-mib`, `--media-preprocess-threads`, `--context-cost-presets` | refused: Inkling has its own prompt route and image path, registers one fast path of its own (`prompt-int8-scores` with `--kv-dtype int8`; `prompt-pv16` is an opt-in, [below](#routes-and-precision)), and its prefix cache weighs a read against a re-prefill with a fixed fit of its own rates, which presets do not calibrate |
+| Qwen kernel, fast-path and media options: `--use-original-int8-prefill-kernel`, `--use-original-nvfp4-prefill-kernel`, `--prefill-split-workspace-mib`, `--no-fast-path` and `--fast-path` with a name other than `screened-lm-head`, `prompt-int8-scores`, `prompt-pv16` and `expert-a4-residual-3`, `--media-cache-mib`, `--media-live-mib`, `--media-preprocess-threads`, `--context-cost-presets` | refused: Inkling has its own prompt route and image path, registers fast paths of its own (`screened-lm-head`, `prompt-int8-scores` with `--kv-dtype int8`, `expert-a4-residual-3` with `--a16-activations`; `prompt-pv16` is an opt-in, [below](#routes-and-precision)), and its prefix cache weighs a read against a re-prefill with a fixed fit of its own rates, which presets do not calibrate |
 | Sizing options that a start would not use: `--vram-headroom-mib` and `--vram-past-budget` without `--max-context auto` or `--kv-capacity auto`; `--ram-free-mib` without the automatic Host tier and without `--ram-resize auto`; `--vision-max-merged` without `--vision` | refused |
 | `--kv-capacity N` below `--max-context` | refused: the pool holds at least one request's whole context |
 | Generation options on a `--causal-scoring` start (`--prefix-cache-file`, `--host-context-mib`, `--ssd-context-gib`, `--lm-head-draft`, the sizing options) | not refused: scoring runs without them, and the start lists them as unused in its log, as the other models do |
@@ -218,10 +218,11 @@ infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtyp
   `--prefix-cache-file` written with another drafter is not restored.
 - `--spec auto` drafts with the companion that `--draft-model` names, otherwise with DSpark ([why](#agentic-replay));
   an artifact converted without DSpark drafts with the only companion of this model lying beside it.
-- A request sampling the whole vocabulary (`top_k: 0`) has its drafts drawn with the noise its own verification draws
-  with (the target's Gumbel noise at each verify column), so a draft is the target's own token far more often than
-  the drafter's likeliest token alone would be; its output is unchanged. Greedy requests and the default top-20
-  sampling draft the selector's likeliest path.
+- A sampled request has its drafts drawn with the noise its own verification draws with (the target's Gumbel noise at
+  each verify column), so a draft is the target's own token far more often than the drafter's likeliest token alone would
+  be; drafting still changes no output. Until 22 December 2026 only `top_k: 0` did: the default top-20 sampling now
+  gives another text for a seed than earlier versions, from the same distribution, and one request runs 2.9 % (a
+  conversation), 10 % (a JSON array) and 5.1 % (an essay) faster. Greedy requests draft the selector's likeliest path.
 
 ### Speed and memory against DSpark
 
@@ -331,7 +332,8 @@ infernix-serve.exe Inkling-2-Mini-Infernix.infernix --max-context auto --kv-dtyp
 - A request with presence or frequency penalties or a token constraint decodes plainly, as with the drafters (one with
   penalties rides beside copying requests when copies are the only drafts, as with the drafters). A request
   under a JSON grammar or the reasoning ban copies: each column samples under its own mask.
-- Sources are the request's own prompt and output; there is no archive shared between requests. The index takes about
+- Sources are the request's own prompt and output, and the numbered file listings in its tool results without their
+  numbers, spelled as a call's JSON arguments hold them; there is no archive shared between requests. The index takes about
   36 bytes a token of the context rounded up to a power of two, in RAM, for each lane (18 MiB a lane at 256K), and
   only when the option is given; the plan and VRAM are unchanged without it.
 - Refused: `--ngram-draft-tokens auto`, more than 15 drafts, `--ngram-min-match` without copies, the archive and session
@@ -393,6 +395,22 @@ the model predicted the text better):
 `--a8-activations` scored better than the default on three of the four text sets and very slightly worse on the
 fourth, so treat it as a small gain on this corpus rather than a guarantee. (Measured 2026-11-23, before prompts ran the NVFP4
 experts on two 4-bit values; a paired 611-chunk run of 2026-12-01 reads the same quality with it.)
+
+**`screened-lm-head`** (on by default since 22 December 2026; `--reproducible` and `--no-fast-path screened-lm-head` leave it out,
+and `--no-head-screens` also computes the DFlash2 companion's drafts from the whole head)
+finds a round's tokens through a 2-bit copy of the output head: the copy, made at load from the exact weights (130 MB of VRAM), names each
+position's 128 best tokens, whose logits then come from the exact head. The whole head is 691 MB, read once a round. Greedy requests and
+requests that draw from at most 20 tokens take it; one with `top_k: 0`, a penalty or a grammar reads the whole head, and so does the first
+token after a prompt. A request's choice does not depend on the requests beside it. Greedy and seeded replies were the whole head's, token for token, in 24 of 24 (8 prompts at temperature 0, 0.6 and 1, up to 512 tokens each). The DFlash2 companion's drafts find their
+candidates the same way (without `--lm-head-draft`), which changes no output. Measured (RTX 5090, INT8 KV, one request, DFlash2):
+
+| Temperature | Whole head, tok/s | Screened, tok/s |
+|---|---:|---:|
+| 0 | 405 | 432 (+6.6 %) |
+| 0.6 | 410 | 445 (+8.6 %) |
+| 1 | 384 | 421 (+9.7 %) |
+
+(means of 8 prompts, 2026-12-22).
 
 Two fast paths change prompt arithmetic. With `--kv-dtype int8` the first is on by default (since 2026-12-02; `--reproducible` and
 `--no-fast-path prompt-int8-scores` leave it out); the second is off unless named with `--fast-path`:

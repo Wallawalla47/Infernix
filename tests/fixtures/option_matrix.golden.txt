@@ -235,7 +235,7 @@ qwen35-moe	--no-head-screens	ok
 qwen35-moe-offloaded	--no-head-screens	ok
 flash-next	--no-head-screens	ok
 qwen4-moe	--no-head-screens	ok
-inkling2	--no-head-screens	refused: Inkling 2: --no-head-screens does not apply: Inkling 2 has no head screens (its DSpark and DFlash2 shortlist is --lm-head-draft)
+inkling2	--no-head-screens	ok
 mistral5	--no-head-screens	ok
 muse-glimmer	--no-head-screens	ok
 qwen35-dense	--no-cuda-graph	ok
@@ -332,7 +332,7 @@ qwen35-moe-offloaded	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
 flash-next	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
 qwen4-moe	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
 inkling2	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
-mistral5	--ngram-draft-tokens 8 --ngram-tree-nodes 8	refused: Mistral 5 --ngram-draft-tokens copies 1-7 drafts with a minimum match of 4-64 tokens, without --lossless
+mistral5	--ngram-draft-tokens 8 --ngram-tree-nodes 8	ok
 muse-glimmer	--ngram-draft-tokens 8 --ngram-tree-nodes 8	refused: Muse Glimmer 1.5: a round's tree already holds its copies (no --ngram-tree-nodes)
 qwen35-dense	--spec mtp --draft-tokens 3 --draft-tree-nodes auto	ok
 qwen35-moe	--spec mtp --draft-tokens 3 --draft-tree-nodes auto	ok
@@ -356,7 +356,7 @@ qwen35-moe-offloaded	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-sessi
 flash-next	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	ok
 qwen4-moe	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	ok
 inkling2	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	refused: Inkling 2: --ngram-archive-mib sizes the cross-request n-gram archive, which Inkling 2 does not have (its copies come from the request's own history: --ngram-draft-tokens)
-mistral5	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	refused: Mistral 5 --ngram-draft-tokens copies 1-7 drafts with a minimum match of 4-64 tokens, without --lossless
+mistral5	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	refused: Mistral 5 copies come from the request's own history, without an archive
 muse-glimmer	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8	ok
 qwen35-dense	--ngram-draft-tokens 8 --ngram-session-mib 8	ok
 qwen35-moe	--ngram-draft-tokens 8 --ngram-session-mib 8	ok
@@ -364,7 +364,7 @@ qwen35-moe-offloaded	--ngram-draft-tokens 8 --ngram-session-mib 8	ok
 flash-next	--ngram-draft-tokens 8 --ngram-session-mib 8	ok
 qwen4-moe	--ngram-draft-tokens 8 --ngram-session-mib 8	ok
 inkling2	--ngram-draft-tokens 8 --ngram-session-mib 8	refused: Inkling 2: --ngram-session-mib sizes the cross-request n-gram archive, which Inkling 2 does not have (its copies come from the request's own history: --ngram-draft-tokens)
-mistral5	--ngram-draft-tokens 8 --ngram-session-mib 8	refused: Mistral 5 --ngram-draft-tokens copies 1-7 drafts with a minimum match of 4-64 tokens, without --lossless
+mistral5	--ngram-draft-tokens 8 --ngram-session-mib 8	ok
 muse-glimmer	--ngram-draft-tokens 8 --ngram-session-mib 8	refused: Muse Glimmer 1.5: --ngram-session-mib needs --ngram-archive-mib
 qwen35-dense	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	ok
 qwen35-moe	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	ok
@@ -372,7 +372,7 @@ qwen35-moe-offloaded	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-sessi
 flash-next	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	ok
 qwen4-moe	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	ok
 inkling2	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	refused: Inkling 2: --ngram-archive-mib sizes the cross-request n-gram archive, which Inkling 2 does not have (its copies come from the request's own history: --ngram-draft-tokens)
-mistral5	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	refused: Mistral 5 --ngram-draft-tokens copies 1-7 drafts with a minimum match of 4-64 tokens, without --lossless
+mistral5	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	refused: Mistral 5 copies come from the request's own history, without an archive
 muse-glimmer	--ngram-draft-tokens 8 --ngram-archive-mib 64 --ngram-session-mib 8 --ngram-native-sessions	ok
 qwen35-dense	--ngram-volume volume.ngram	ok
 qwen35-moe	--ngram-volume volume.ngram	ok
