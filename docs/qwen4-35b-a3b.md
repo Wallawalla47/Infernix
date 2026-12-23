@@ -300,29 +300,25 @@ INT8 KV, wall seconds, two runs an arm: the bit-exact artifact plain at one lane
 requests (verify calls of at most 8 columns; the FP8 artifact's rounds of five to seven requests, up to 14
 columns, were not compared against the exact head). The proposal head's screen (`--screen-heads`) serves MTP with `--lm-head-draft`.
 
-Resident experts' `dflash2-rows` rounds of five and six requests (one draft a request, since 2026-12-08), against
-rounds of at most four requests (five or more decoding plain), Dense8, `decode_quality_gen` 16 x (512 + 256), DFlash2
-with `--draft-tokens auto`, sampled at temperature 1, A B B A on one build, tok/s with the prompts (decode-phase
-seconds summed over the lanes in brackets):
+With the experts in VRAM (the NVFP4 artifacts) and `--draft-tokens auto`, two to eight requests that decode at once
+share *packed* rounds since 2026-12-23: a round verifies up to 16 tokens in all, and each request takes as many of its
+own drafts as are worth verifying, so a request that is easy to predict uses the places a harder one leaves free. Against
+the engine before, which gave every request of a round the same number of drafts, served on Dense8 (INT8 KV, ten prompts,
+half the replies greedy and half drawn at temperature 0.7, two servers an arm, A B B A, RTX 5090):
 
-| Lanes | Rounds of up to four | Rounds of up to six | Rounds of up to eight (not taken) |
-|---:|---|---|---|
-| 5 | 793.2-809.4 (20.59 s) | 823.2-826.5 (19.99 s), +2.9 % | the same rounds as six |
-| 6 | 908.3-908.4 (21.07 s) | 909.7-910.1 (21.10 s), level | the same rounds as six |
-| 7 | 957.7-959.8 (22.43 s) | 956.7-960.2 (22.42 s), level | 930.4-941.4 (23.41 s), -2.3 % |
-| 8 | 1,049.4-1,053.8 (25.53-25.54 s) | 1,048.3-1,049.5 (25.50 s), level | 985.8 (27.20 s, one run), -6.2 % |
+| Requests at once | One number for all | Packed | | A reply's time | In a batch: a reply's | the batch's |
+|---:|---:|---:|---:|---:|---:|---:|
+| 2 | 1,131 tok/s | 1,146 tok/s | +1.4 % | -1.4 % | -2.5 % | -0.1 % |
+| 3 | 1,278 tok/s | 1,311 tok/s | +2.6 % | -3.5 % | -12.3 % | -5.5 % |
+| 4 | 1,441 tok/s | 1,528 tok/s | +6.0 % | -5.5 % | -10.4 % | -0.4 % |
+| 6 | 1,486 tok/s | 1,682 tok/s | +13.2 % | -13.3 % | -20.0 % | -6.2 % |
+| 8 | 1,658 tok/s | 1,722 tok/s | +3.8 % | -7.5 % | -10.0 % | +1.4 % |
 
-(The rows at five and six lanes and the eight-row column ran in one window, the six-row column at seven and eight lanes
-in another, each against its own rounds of up to four.) At seven and eight lanes rounds of five and six requests form
-only while fewer requests decode (a lane prefilling, the last requests finishing). Rounds of seven and
-eight requests drafted about as much as without the per-row-count gate (2,532 against 2,607 drafts at seven lanes),
-so the measured round costs did not stop them; the loss there is not explained. The bit-exact artifact gained with
-rounds of up to eight (807.4 -> 823.4 tok/s at seven lanes, +2.0 %; 883.2 -> 907.1 at eight, +2.7 %) and was level with
-rounds of up to six at eight lanes (an earlier build of the gate); one ceiling serves both artifacts, so it gives up
-those 2-3 %. The bit-exact artifact at five and six lanes and greedy output at five and six lanes were not measured
-with this build. `--reproducible` gave the same tokens with rounds of up to eight as with rounds of up to four at
-eight lanes on both artifacts. The rounds of five and six rows cost, at eight lanes, 8 more startup graphs (64 -> 72,
-106 -> 120 MiB) and 2 MiB more workspace: 34 MiB less VRAM free after startup, which an automatic KV capacity gives up.
+The rates and the first times are under continuous load (as many clients, each asking again once it is answered), the last
+two columns batches of as many requests; times are means over the replies. Requests that are easy to predict gain most:
+beside two to seven others JSON, code and lists decoded 20 to 150 % faster, free prose between 8 % faster and 21 % slower,
+the slow end beside five and seven others. A batch ends with its slowest reply, so as a whole it gains little. One request
+alone is unchanged. The bit-exact artifact takes the same rounds; it was not timed.
 
 On the FP8 artifact (experts in RAM; the Run command of [Experts in RAM](#experts-in-ram), INT8 KV, its own FP8
 n-gram volume, `--draft-tokens auto` and the proposal head), 16 segments of 512 prompt + 256 new tokens of English
@@ -461,15 +457,15 @@ slower on short prompts at one to four requests, and 7 % and 14 % faster after t
   DFlash2 (`dflash2-pairs`) or MTP (`adaptive-speculation`), preemption under KV pressure, and resuming the prefix
   cache at any position (`free-cache-resume`). They are registered ahead of a quality gate, as Flash-Next's were.
   With them a request's output can depend on the requests beside it. Two DFlash2 lanes finish 27 % sooner.
-- A fifth, `dflash2-rows`, drafts rounds of two to four requests with DFlash2: one proposal for all of them and one
-  verify call of at most 8 columns (a ninth column costs about four times another: the calls leave the narrow decode
-  routes), the drafts per request chosen each round from their calibrated probabilities against the rounds'
-  measured cost, and a plain round where drafting would not pay. With resident experts (Dense8, the bit-exact
-  artifact) and `--draft-tokens auto`, since 2026-12-08 rounds of five and six requests take one draft a request (10
-  and 12 columns), each row count drafting only once its own measured plain rounds say it pays; rounds of seven or more
-  requests decode plain (drafting them lost on Dense8: 0.977 of the speed of rounds of at most four at seven lanes,
-  0.938 at eight; the timings are in [Drafting](#drafting)). With a fixed `--draft-tokens`, or MTP as the drafter,
-  rounds of five or more requests decode plain. On the FP8 artifact's offloaded experts (since 2026-12-05) rounds of up to four requests keep
+- A fifth, `dflash2-rows`, drafts rounds of several requests with DFlash2: one proposal for all of them and one
+  verify call, the drafts chosen each round from their calibrated probabilities against the rounds' measured cost, and a
+  plain round where drafting would not pay. With resident experts (Dense8, the bit-exact artifact) and `--draft-tokens
+  auto`, rounds of two to eight requests verify up to 16 columns, every request its own number of drafts (packed rounds,
+  since 2026-12-23: [Drafting](#drafting)). Rounds past 8 columns verify on other kernels of the same 16-bit precision, so
+  a greedy reply can part from plain decoding's at a near-tie; judged by the lossless route both are equally close to the
+  exact model ([measurements](maintainer/qwen4_35b_a3b-design.md#121-the-optimised-auto-configuration-r14-the-fastest-toks)).
+  With a fixed `--draft-tokens`, or MTP as the drafter, rounds of up to four requests verify at most 8 columns, one
+  number of drafts for all, and larger ones decode plain. On the FP8 artifact's offloaded experts (since 2026-12-05) rounds of up to four requests keep
   the 8 columns and rounds of five to seven take one draft a request (up to 14 columns), which measured faster there
   than plain rounds of five to seven, while a single 16-column cap for every row count (more drafts a request at four
   or fewer) lost 1.3 % at four lanes. Since 2026-12-06 its experts' narrow kernels take calls of up to 16 columns, and
@@ -494,20 +490,8 @@ slower on short prompts at one to four requests, and 7 % and 14 % faster after t
   the path by default (its configurations are not registered; shared-length DFlash2 rounds of three or four rows lost
   there, 0.78 times at four); `--fast-path dflash2-rows` now forms these rounds there too, unmeasured. A Dense8 or
   bit-exact artifact whose experts do not fit in VRAM would take the offloaded rule too, also unmeasured. A
-  round's proposal computes only the drafts its rows can verify (three a row in rounds of two, one in rounds of three
-  or four): the drafter is causal within its block, so in exact arithmetic they are the full block's first drafts (at
-  two lanes the drafts accepted were identical; at three and four the rounds' widths, which follow measured costs,
-  differed slightly). Four lanes then finish 3.6-3.9 % sooner than with the full 7-draft block (sampled 5.63 -> 5.41
-  s, greedy 5.52 -> 5.32), three 4.9 % (6.50 -> 6.18) and two 1.3-1.6 % (7.16-7.19 -> 7.08). Against the same build without the path (the full
-  block then; Dense8, INT8 KV, 16 requests of 512 + 256 tokens, wall seconds):
-  - two lanes: sampled at temperature 1 7.51-7.53 -> 7.13-7.18 s, greedy 7.01-7.02 -> 6.49;
-  - three lanes greedy: 7.54-7.55 -> 6.29-6.30;
-  - eight lanes sampled: 4.60 -> 4.59-4.61;
-  - measured before the startup capture held the rows rounds' graphs (the rows arm captured them at their first use):
-    three lanes sampled 7.61-7.65 -> 6.49-6.50, four 6.49-6.51 -> 5.65, four greedy 6.49-6.50 -> 5.55.
-
-  Greedy output equalled plain decode on all 16 measured segments at two, three and four lanes (a request's output can
-  still depend on the requests beside it: see the next point).
+  round's proposal computes only drafts its rows can verify: the drafter is causal within its block, so in exact
+  arithmetic they are the full block's first drafts.
 - A sixth, `mtp-rows` (since 2026-12-08), forms the same rounds with the MTP drafter, within the same caps: every
   row's MTP chain verified in one call, the drafts per request chosen each round from the draft cut's calibrated
   acceptance against the rounds' measured cost, and a plain round where drafting would not pay. Before it MTP drafted

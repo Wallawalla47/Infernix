@@ -45,6 +45,7 @@
 #include "runtime/expert_offload/prefix_pressure.h"
 #include "runtime/prefix_cache/paused_captures.h"
 #include "models/qwen4/program/ngram_volume.h"
+#include "models/qwen4/program/packed_round.h"
 #include "models/qwen4/program/prefix/call_plan.h"
 #include "models/qwen4/program/prefix/pause_capture.h"
 #include "models/qwen4/program/prefix/prefix_cache.h"
@@ -317,10 +318,13 @@ inline constexpr std::size_t kGateStatsBytes     = 16;          // per lane: U64
 inline constexpr std::uint64_t kSlowGatedReadNs  = 100000000;   // a gated round's reads warn past 100 ms
 
 // Device I32 arrays of a verification round, each with room for every lane and width; `gate` is the
-// commit gate's expected word (CommitGate), uploaded with everything before `licensed`.
+// commit gate's expected word (CommitGate), uploaded with everything before `licensed`, `keep_laws` whether a row's draft
+// laws are its proposal's (0: a copy's, one-hot). A packed round's (packed_round.h):
+// `first` and `row`, its ops::PackedRows, `slots`, each request's state slot, and at commit + kPackedRows, behind the
+// requests' counts, whether each column commits (0 or 1).
 struct SpecLayout {
-    std::size_t target = 0, drafts = 0, extents = 0, lengths = 0, anchors = 0, gate = 0, licensed = 0, counts = 0,
-                accepted = 0, commit = 0, words = 0;
+    std::size_t target = 0, drafts = 0, extents = 0, lengths = 0, anchors = 0, gate = 0, keep_laws = 0, first = 0, row = 0,
+                slots = 0, licensed = 0, counts = 0, accepted = 0, commit = 0, words = 0;
 };
 
 // I32/FP32 words of an n-gram tree round's acceptance (one row, N = the tree's most columns): the target
@@ -773,7 +777,7 @@ public:
     static std::int32_t verify_columns(const ProgramOptions& o, const DeviceLayout& d, std::int32_t lanes) noexcept {
         if (d.max_width <= 1) { return 0; }
         const std::int32_t drafts = d.mtp ? d.mtp_k : d.dflash_k;
-        const std::int32_t rounds = row_rounds(o, d, lanes)    ? rows_columns(verify_rows(o, d, lanes), rows_wide(o, d))
+        const std::int32_t rounds = row_rounds(o, d, lanes)    ? (rows_packed(o, d) ? kPackedColumns : rows_columns(verify_rows(o, d, lanes)))
                                     : pair_rounds(o, d, lanes) ? 2 * (1 + std::min(kPairMaxDrafts, drafts))
                                                                : 0;
         return std::max(d.max_width, rounds);
@@ -784,10 +788,11 @@ public:
     // A verifying round the startup capture takes graphs for (capture_graph_set): its rows, its widest verification
     // and, with MTP, the most draft steps a row. One row up to max_width (its drafter's width, past which n-gram
     // copies' widths wait for their first use); with dflash2-rows or mtp-rows two to verify_rows rows at up to
-    // rows_drafts drafts a row; else with pair speculation and a neural drafter two rows at one shared draft length of
-    // at most kPairMaxDrafts.
+    // rows_drafts drafts a row, or in packed rounds of `totals` columns; else with pair speculation and a neural drafter two
+    // rows at one shared draft length of at most kPairMaxDrafts.
     struct VerifiedShape {
         std::int32_t rows = 1, widest = 1, drafts = 0;
+        std::span<const std::int32_t> totals{}; // packed_sizes: no rectangle then
     };
     static std::vector<VerifiedShape> verified_shapes(const ProgramOptions& o, const DeviceLayout& d,
                                                       std::int32_t lanes);
@@ -1107,6 +1112,9 @@ public:
 
     PendingBatch decode(std::span<const SequenceHandle> sequences, std::span<const runtime::RoundBudget> budgets,
                         runtime::TokenMaskProvider* masks);
+    // decode()'s round of one column a row, the rows' frontier tokens.
+    PendingBatch decode_plain(std::span<const SequenceHandle> sequences, std::span<const std::uint32_t> lanes,
+                              std::span<const std::int32_t> positions, Clock::time_point start);
 
     runtime::ExecutionTiming append_forced(std::span<const SequenceHandle> sequences, std::span<const TokenId> tokens,
                                            std::uint32_t stride,
@@ -1251,8 +1259,8 @@ private:
         std::uint32_t tokens  = 0;
         bool live             = false; // only the verification's accepted columns count
         bool pending          = false;
-        std::int32_t width    = 1;     // the round's columns per row
-        std::array<std::int32_t, kMaximumConcurrency> lanes{}; // its rows' lanes
+        std::int32_t width    = 1;     // the round's columns per row (1 in a packed round, whose columns are the rows)
+        std::array<std::int32_t, kPackedColumns> lanes{}; // its rows' lanes
         // A DFlash2 proposal drafted the round (MTP off): its commit leaves the update to the next proposal.
         bool to_proposal      = false;
     };
@@ -1733,6 +1741,14 @@ private:
         stage_rope_value(block_start_rope(lane.rope, first, static_cast<std::uint32_t>(r_)),
                          io_words(io_layout_.block_rope, 3ULL * batch), batch, b);
     }
+    // The same for a packed call of `columns` columns, which holds a block start a column.
+    void stage_packed_rope(const Lane& lane, std::uint32_t first, std::int32_t count, std::int32_t columns,
+                           std::int32_t column) const {
+        stage_rope(lane.rope, first, count, io_words(io_layout_.rope, 3ULL * columns), columns, column);
+        const auto start  = block_start_rope(lane.rope, first, static_cast<std::uint32_t>(r_));
+        const auto starts = io_words(io_layout_.block_rope, 3ULL * columns);
+        for (std::int32_t c = column; c < column + count; ++c) { stage_rope_value(start, starts, columns, c); }
+    }
 
     // The columns a round may give `lane` from its frontier on: those its KV pages hold (reserve_units: one round's,
     // within the request's extent). The block table's entries behind them are an earlier request's.
@@ -1768,26 +1784,30 @@ private:
         return j < d.size() ? d[j] : (d.empty() ? lane.history.back() : d.back());
     }
 
-    // The n-gram rows of verification row b's columns [from, to) (W columns from position p).
-    void stage_verify_ngram(Lane& lane, std::size_t b, std::int32_t p, std::int32_t W, std::int32_t from, std::int32_t to) {
+    // The n-gram rows of verification row b's columns [from, to); its column 0, at position p, is the call's column `first`.
+    void stage_verify_ngram(Lane& lane, std::size_t b, std::int32_t p, std::int32_t first, std::int32_t from, std::int32_t to) {
         if (from >= to) { return; }
         const std::int32_t context = static_cast<std::int32_t>(c_.ple.ngram.ngram_size) - 1;
         window_.clear();
         for (std::int32_t q = p + from - context; q < p + to; ++q) { window_.push_back(verify_token(lane, b, p, q)); }
-        read_ngram(lane, to - from, b * static_cast<std::size_t>(W) + static_cast<std::size_t>(from));
+        read_ngram(lane, to - from, static_cast<std::size_t>(first + from));
     }
 
-    // A round of several rows that narrows from `before` to `after` columns a row keeps the n-gram rows it has staged
-    // (`staged[b]` columns of row b, whose tokens do not depend on the width): each row's move down to its new place, in
-    // order, so none is overwritten before it has moved.
-    void restage_verify_ngram(std::span<std::int32_t> staged, std::int32_t before, std::int32_t after) {
+    // A round of several rows whose columns change from `before` to `after` keeps the n-gram rows it has staged
+    // (`staged[b]` columns of row b, whose tokens do not depend on the round): each row's move to its new place, the first
+    // row first when they move down and the last first when they move up, so none is overwritten before it has moved.
+    void restage_verify_ngram(std::span<std::int32_t> staged, const RoundColumns& before, const RoundColumns& after) {
         const std::size_t column = hash_.heads() * ngram_table().row_bytes;
         std::byte* const rows    = host_io() + io_layout_.ngram;
-        for (std::size_t b = 0; b < staged.size(); ++b) {
-            staged[b] = std::min(staged[b], after);
-            if (b == 0 || staged[b] == 0) { continue; }
-            std::memmove(rows + b * static_cast<std::size_t>(after) * column, rows + b * static_cast<std::size_t>(before) * column,
-                         static_cast<std::size_t>(staged[b]) * column);
+        const auto n             = static_cast<std::int32_t>(staged.size());
+        const bool down          = after.begin(n - 1) <= before.begin(n - 1);
+        for (std::int32_t i = 0; i < n; ++i) {
+            const std::int32_t b = down ? i : n - 1 - i;
+            std::int32_t& kept   = staged[static_cast<std::size_t>(b)];
+            kept                 = std::min(kept, after.count(b));
+            if (kept == 0 || after.begin(b) == before.begin(b)) { continue; }
+            std::memmove(rows + static_cast<std::size_t>(after.begin(b)) * column,
+                         rows + static_cast<std::size_t>(before.begin(b)) * column, static_cast<std::size_t>(kept) * column);
         }
     }
 
@@ -1843,15 +1863,20 @@ private:
     // MTP rounds keep the commit's launch after the results: launched ahead (the same bits, the same text) they
     // measured level, FP4-Local --spec mtp on the struct fixture 351.78 -> 351.90 tok/s, three rotated reps inside
     // their spread (candidates IN-04, 2026-11-04).
-    bool commit_ahead(std::int32_t batch, std::int32_t W) {
-        return !c_.lossless && dflash2_ && !mtp_ && !graph_set_.capturing && commit_graph(batch, W).executable.ready();
+    bool commit_ahead(const RoundColumns& round) {
+        return !c_.lossless && dflash2_ && !mtp_ && !graph_set_.capturing && commit_graph(round).executable.ready();
     }
 
     // A graphed verification's word, staged in spec_layout_.gate with its inputs.
-    void stage_commit_gate(std::int32_t batch, std::int32_t W) {
+    void stage_commit_gate(const RoundColumns& round) {
         if (++commit_gate_sequence_ == 0) { ++commit_gate_sequence_; }
-        commit_gate_ = {.staged = true, .pending = false, .word = commit_gate_sequence_, .batch = batch, .width = W};
+        commit_gate_ = {.staged = true, .pending = false, .word = commit_gate_sequence_, .round = round};
         spec_host(spec_layout_.gate)[0] = static_cast<std::int32_t>(commit_gate_.word);
+    }
+
+    // The bytes of a round's counts at spec_layout_.commit: one a row, and with a packed round's behind them one a column.
+    [[nodiscard]] static std::size_t commit_bytes(const RoundColumns& round) noexcept {
+        return 4ULL * static_cast<std::size_t>(round.packed() ? kPackedRows + round.columns() : round.rows);
     }
 
     // Once the counts at spec_layout_.commit are written.
@@ -1863,7 +1888,7 @@ private:
 
     void abandon_commit_gate() noexcept {
         if (!commit_gate_.pending) { return; }
-        std::memset(spec_host(spec_layout_.commit), 0, 4ULL * static_cast<std::size_t>(commit_gate_.batch));
+        std::memset(spec_host(spec_layout_.commit), 0, commit_bytes(commit_gate_.round));
         release_commit_gate();
     }
 
@@ -2282,6 +2307,31 @@ private:
         const execution::ForwardVerify view = verify_view(batch, W);
         forward_call(batch, W, batch * W, &view, nullptr, nullptr, &gate, false, /*decode_round=*/true, screened);
     }
+    // A packed round's graphs (packed_round.h), one a number of requests and total: its forward and its commit read how the
+    // columns divide from the device (packed_rows).
+    [[nodiscard]] static std::size_t packed_slot(std::int32_t rows, std::int32_t columns) noexcept {
+        return static_cast<std::size_t>(rows - 1) * kPackedColumns + static_cast<std::size_t>(columns - 1);
+    }
+    DecodeGraph& packed_verify_graph(std::int32_t rows, std::int32_t columns, bool screened) {
+        return (screened ? screened_packed_graphs_ : packed_graphs_).at(packed_slot(rows, columns));
+    }
+    DecodeGraph& packed_commit_graph(std::int32_t rows, std::int32_t columns) {
+        return packed_commit_graphs_.at(packed_slot(rows, columns));
+    }
+    [[nodiscard]] ops::PackedRows packed_rows(std::int32_t rows, std::int32_t columns) const;
+    void packed_verify_body(std::int32_t rows, std::int32_t columns, bool screened);
+    void packed_commit_body(std::int32_t rows, std::int32_t columns);
+    DecodeGraph& verify_graph(const RoundColumns& round, bool screened) {
+        return round.packed() ? packed_verify_graph(round.rows, round.columns(), screened)
+                              : verify_graph(round.rows, round.width, screened);
+    }
+    void verify_graph_body(const RoundColumns& round, bool screened) {
+        if (round.packed()) { return packed_verify_body(round.rows, round.columns(), screened); }
+        verify_graph_body(round.rows, round.width, screened);
+    }
+    DecodeGraph& commit_graph(const RoundColumns& round) {
+        return round.packed() ? packed_commit_graph(round.rows, round.columns()) : commit_graph(round.rows, round.width);
+    }
     DecodeGraph& tree_graph(std::int32_t paths, std::int32_t W, bool screened) {
         return (screened ? screened_tree_graphs_ : tree_graphs_)[static_cast<std::size_t>(paths - 1) * max_width_ + (W - 1)];
     }
@@ -2447,9 +2497,15 @@ private:
         if (!plan) { plan.emplace(records_.narrowed(width, replay_rows(width)), gdn_->all_layers_view()); }
         return *plan;
     }
+    // A packed round's: the call's columns are each layer's one record row.
+    const ops::GdnReplayFoldPlan& packed_fold(std::int32_t columns) {
+        auto& plan = packed_folds_.at(static_cast<std::size_t>(columns));
+        if (!plan) { plan.emplace(records_.narrowed(columns, 1), gdn_->all_layers_view()); }
+        return *plan;
+    }
 
-    // One verification round: every row's anchor and drafts (rows with fewer drafts are padded with
-    // filler drafts past their extent), one forward over batch x width columns that leaves all
+    // One verification round: every row's anchor and drafts (a row with more columns is padded with
+    // filler drafts past their extent), one forward over the round's columns that leaves all
     // recurrent state in place, then on-device acceptance. The pending batch licenses each row's
     // accepted drafts and its correction or bonus token; commit folds the accepted prefix in.
     //
@@ -2459,8 +2515,22 @@ private:
     // first and releases the gate before the launch. Every call that writes the landing area
     // ends in a stream sync before the next round stages, so a gate never reads it across calls.
     PendingBatch verify(std::span<const SequenceHandle> sequences, std::span<const std::uint32_t> lanes,
-                        std::span<const std::int32_t> positions, std::int32_t width,
+                        std::span<const std::int32_t> positions, const RoundColumns& round,
                         std::span<const std::int32_t> staged, Clock::time_point start);
+
+    // ---------------------------------------------------------------- packed rounds (packed_program.cpp, packed_round.h)
+    // decode()'s round of two or more rows where rows_packed: proposes, weighs every row's drafts and copy against the
+    // round's measured times and verifies the division that promises the most tokens a second; none when a plain round
+    // does, or when the gate leaves the row count plain (rows_propose): decode() then runs it.
+    std::optional<PendingBatch> packed_round(std::span<const SequenceHandle> sequences, std::span<const std::uint32_t> lanes,
+                                             std::span<const std::int32_t> positions, std::span<const runtime::RoundBudget> budgets,
+                                             Clock::time_point start);
+    // A round of `rows` requests over `columns` columns in plain rounds of as many: its measured cycles, else kPackedCostPrior's.
+    [[nodiscard]] double packed_cost(std::int32_t rows, std::int32_t columns) const noexcept {
+        const RowsCycles& c = rows_cycles_[static_cast<std::size_t>(rows)];
+        return rows_round_cost({.seconds = c.seconds, .samples = c.samples, .prior = rows_priors(rows), .enough = kTimeSamples}, 1, columns);
+    }
+    execution::DFlash2ContextCall dflash2_packed_context_call(std::int32_t columns);
 
     // Commits a verification round: each row keeps its first accepted_tokens licensed tokens, so
     // the model state advances by that many columns (the anchor and the accepted drafts before the
@@ -3329,9 +3399,9 @@ private:
                                   ops::kTokenObserveRecord));
     }
     [[nodiscard]] std::shared_ptr<const ConstraintPlan> compile_constraint(const TokenConstraint& constraint);
-    // Writes the round's descriptors (`width` columns per row, rows in `lanes` order) and the
+    // Writes the round's descriptors (`round`'s columns, rows in `lanes` order) and the
     // constrained lanes' sets; false (and nothing written) when no row is constrained.
-    bool stage_constraints(std::span<const std::uint32_t> lanes, std::int32_t width);
+    bool stage_constraints(std::span<const std::uint32_t> lanes, const RoundColumns& round);
     // The word offset of the observe lists in constraint_ (the observation records follow them).
     [[nodiscard]] std::size_t observe_offset() const noexcept;
     // Masks the staged round's columns of `logits` [vocab, columns] and rewrites `argmax` for them.
@@ -3774,6 +3844,8 @@ private:
     // A tree round's forward by paths and width ((paths - 1) * max_width_ + width - 1; paths 1 unused), and the
     // screened ones: on resident experts with a tree option only (empty otherwise: tree rounds run eagerly).
     std::vector<DecodeGraph> tree_graphs_, screened_tree_graphs_;
+    // A packed round's forward, screened forward and commit (packed_slot); empty without packed rounds.
+    std::vector<DecodeGraph> packed_graphs_, screened_packed_graphs_, packed_commit_graphs_;
     // The startup capture (capture_graph_set, candidates §23 NU-04):
     // whether it is capturing now (graphs upload instead of launching), whether it ran (a later capture is
     // reported), how many graphs it captured and the device memory they took.
@@ -3788,7 +3860,7 @@ private:
     GraphSet graph_set_;
 
     std::array<Lane, kMaximumConcurrency> lanes_{};
-    std::array<std::int32_t, kMaximumConcurrency> host_lanes_{};
+    std::array<std::int32_t, kPackedColumns> host_lanes_{}; // a call's rows' lanes (a packed round's: its columns')
     std::vector<TokenId> pending_tokens_ = std::vector<TokenId>(kMaximumConcurrency, 0);
     std::array<std::int32_t, kMaximumConcurrency> pending_counts_{};
 
@@ -4020,9 +4092,9 @@ private:
     // The stream waits for the prefix cache's copies of the lane's ring in flight (a restore, a copy-out).
     void dflash2_wait_copies(const Lane& lane);
     // A DFlash2 round's verification candidates and laws [16, K, batch] (their io offsets): a DFlash2
-    // row's first drafts' from the proposal, an n-gram row's one-hot at its copied tokens. The
-    // proposal's own planes when every drafting row is DFlash2's and K is the proposal's.
-    std::pair<std::size_t, std::size_t> dflash2_verify_planes(std::int32_t batch, std::int32_t K);
+    // row's first drafts' from the proposal, an n-gram row's one-hot at its copied tokens (`drafts`, the
+    // round's I32 [K, batch] on the device). The proposal's own planes when K is the proposal's.
+    std::pair<std::size_t, std::size_t> dflash2_verify_planes(std::int32_t batch, std::int32_t K, const Tensor& drafts);
     bool dflash2_          = false;
     bool dflash_round_     = false; // this verification's neural drafts are DFlash2's
     std::int32_t dflash_k_ = 0;
@@ -4104,12 +4176,13 @@ private:
     // A rows round's column cap: kRowsMaxColumns. TEMPORARY (INFERNIX_TMP_ROWS_MAX_COLUMNS=N, 2..16): N instead, to
     // measure and profile rounds past the narrow routes' 8 columns.
     static std::int32_t rows_max_columns() noexcept;
-    // Rounds of up to kRowsColumnLimit columns and kRowsRowLimit rows: resident experts with DFlash2 and --draft-tokens auto. The
-    // 13.6 and 17.4 ms above were calls that left their decode form past 8 columns. Since then the GDN control rows keep their
-    // narrow kernel there and an expert of more than 8 columns holds several narrow jobs (execution/forward.cpp, 2026-12-21).
-    // Every width is priced by its own cycles once it has them (rows_cost).
-    static bool rows_wide(const ProgramOptions& o, const DeviceLayout& d) noexcept;
-    // Resident experts (Qwen4-35B-A3B Dense8 and the bit-exact artifact) with --draft-tokens auto: rounds of up to six
+    // Packed rounds (packed_round.h) of up to kPackedColumns columns and kPackedRows rows: resident experts with DFlash2 and
+    // --draft-tokens auto. The 13.6 and 17.4 ms above were calls that left their decode form past 8 columns. Since then the GDN
+    // control rows keep their narrow kernel there and an expert of more than 8 columns holds several narrow jobs
+    // (execution/forward.cpp, 2026-12-21). Every total is priced by its own cycles once it has them (packed_cost).
+    static bool rows_packed(const ProgramOptions& o, const DeviceLayout& d) noexcept;
+    // Resident experts (Qwen4-35B-A3B Dense8 and the bit-exact artifact) with --draft-tokens auto, where rounds are not
+    // packed (rows_packed: a ceiling below seven drafts, a drafter of shorter blocks): rounds of up to six
     // rows, one draft a row past rows_max_columns() / 2 (the offloaded experts' form), each row count's drafting gated
     // by its measured cycles (rows_propose: a row count with no prior measures its plain cycle first). Rounds of seven
     // and eight rows decode plain: drafting them lost on Dense8 even with the gate (2026-12-08, against rounds of at
@@ -4130,18 +4203,15 @@ private:
         if (o.resident_experts) {
             if (d.dspine2 && o.auto_draft_length && !d.mtp) { return kRowsDSpine2MaxRows; }
             // The rows rounds are mtp-rows' wherever MTP is bound (ProgramImpl::mtp_ before dflash2_).
-            if (rows_wide(o, d)) { return kRowsRowLimit; }
+            if (rows_packed(o, d)) { return kPackedRows; }
             return o.auto_draft_length && d.dflash2 && !d.mtp ? std::max(rows_max_columns() / 2, kRowsResidentMaxRows)
                                                               : rows_max_columns() / 2;
         }
         return std::max(rows_max_columns() / 2,
-                        d.fork_columns >= rows_columns(kRowsRowLimit, false) ? kRowsRowLimit : kRowsOffloadedMaxRows);
+                        d.fork_columns >= rows_columns(kRowsRowLimit) ? kRowsRowLimit : kRowsOffloadedMaxRows);
     }
     // A round of `rows` rows' column cap: rows_max_columns(), and past rows_max_columns() / 2 rows one draft a row.
-    // A wide configuration's rounds take kRowsColumnLimit at every row count (rows_wide).
-    static std::int32_t rows_columns(std::int32_t rows, bool wide) noexcept {
-        return std::max(wide ? kRowsColumnLimit : rows_max_columns(), 2 * rows);
-    }
+    static std::int32_t rows_columns(std::int32_t rows) noexcept { return std::max(rows_max_columns(), 2 * rows); }
     // A row count whose rounds expect drafting not to pay (their long-run expected speed-up below kRowsGainFloor) drafts
     // every kRowsProbe-th round to re-measure. The speed-up's average is slow: a weight of 0.1 let a short run of
     // low-confidence rounds gate rounds of four rows, and with only a probe in 16 updating it, half of them stayed plain
@@ -4162,18 +4232,24 @@ private:
         {0.0, 1.0, 1.36, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0},
         {0.0, 1.0, 1.44, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0},
     }};
-    // The same where rounds take 16 columns (rows_wide). Estimated, until each width's own cycles replace it: verification graphs
-    // of 3.6 ms at 4 columns and 0.26 ms a column to 8 (traced 2026-12-17), 0.30 a column past them, 0.95 ms for the proposal,
-    // commit and host, over plain rounds of 3.75, 4.15 and 4.45 ms at two, three and four rows.
-    static constexpr std::array<std::array<double, kRowsColumnLimit + 1>, kRowsRowLimit + 1> kRowsWideCostPrior{{
+    // A packed round's cost by its total columns (packed_sizes), until each total's own cycles replace it: the cycles of
+    // rectangles of as many columns over plain rounds of 3.45, 3.70, 4.10, 4.50, 4.95, 5.35 and 5.75 ms at two to eight rows
+    // (Dense8, INT8 KV, RTX 5090, 2026-12-22), and 7 us for each proposal column more than theirs.
+    static constexpr std::array<std::array<double, kRowsColumnLimit + 1>, kRowsRowLimit + 1> kPackedCostPrior{{
         {},
         {},
-        {0.0, 1.0, 1.21, 1.36, 1.50, 1.66, 1.82, 1.98, 2.14},
-        {0.0, 1.0, 1.23, 1.44, 1.65, 1.87, 0.0, 0.0, 0.0},
-        {0.0, 1.0, 1.27, 1.54, 1.81, 0.0, 0.0, 0.0, 0.0},
+        {0.0, 1.0, 0.0, 0.0, 1.09, 0.0, 1.18, 0.0, 1.29, 0.0, 0.0, 0.0, 1.61, 0.0, 0.0, 0.0, 1.81},
+        {0.0, 1.0, 0.0, 0.0, 0.00, 0.0, 1.18, 0.0, 0.00, 0.0, 0.0, 0.0, 1.57, 0.0, 0.0, 0.0, 1.78},
+        {0.0, 1.0, 0.0, 0.0, 0.00, 0.0, 0.00, 0.0, 1.23, 0.0, 0.0, 0.0, 1.48, 0.0, 0.0, 0.0, 1.66},
+        {0.0, 1.0, 0.0, 0.0, 0.00, 0.0, 0.00, 0.0, 1.20, 0.0, 0.0, 0.0, 1.40, 0.0, 0.0, 0.0, 1.55},
+        {0.0, 1.0, 0.0, 0.0, 0.00, 0.0, 0.00, 0.0, 0.00, 0.0, 0.0, 0.0, 1.34, 0.0, 0.0, 0.0, 1.49},
+        {0.0, 1.0, 0.0, 0.0, 0.00, 0.0, 0.00, 0.0, 0.00, 0.0, 0.0, 0.0, 0.00, 0.0, 0.0, 0.0, 1.39},
+        {0.0, 1.0, 0.0, 0.0, 0.00, 0.0, 0.00, 0.0, 0.00, 0.0, 0.0, 0.0, 0.00, 0.0, 0.0, 0.0, 1.33},
     }};
+    static_assert(kRowsColumnLimit == kPackedColumns && kRowsRowLimit == kPackedRows && kPackedColumns == ops::kQsaPackedColumns);
     struct RowsCycles {
-        std::array<double, kRowsColumnLimit + 1> seconds{};        // [W]: a round's cycle, W = 1 a plain round's
+        // [W]: a round's cycle at W columns a row, or a packed round's at W columns in all; W = 1 a plain round's.
+        std::array<double, kRowsColumnLimit + 1> seconds{};
         std::array<std::uint32_t, kRowsColumnLimit + 1> samples{};
         double gain        = 0.0;                                   // the best drafting width's expected speed-up
         std::uint64_t rounds = 0, gated = 0, plain = 0;            // drafted rounds; gated ones; plain rounds by the gate
@@ -4183,20 +4259,18 @@ private:
     };
     std::array<RowsCycles, kRowsRowLimit + 1> rows_cycles_{};
     bool row_speculation_ = false;
-    bool rows_wide_       = false; // rows_wide
+    bool rows_packed_     = false; // rows_packed
     [[nodiscard]] const std::array<double, kRowsColumnLimit + 1>& rows_priors(std::int32_t rows) const noexcept {
-        return (rows_wide_ ? kRowsWideCostPrior : kRowsCostPrior)[static_cast<std::size_t>(rows)];
+        return (rows_packed_ ? kPackedCostPrior : kRowsCostPrior)[static_cast<std::size_t>(rows)];
     }
     // The round just formed, whose cycle the next round of as many rows measures (observe_round).
     std::int32_t rows_last_ = 0, rows_last_width_ = 0;
     bool rows_last_drafted_ = false;
 
     // The most drafts a row of a round of `rows` rows verifies: rows_columns(rows) / rows columns a row.
-    [[nodiscard]] std::int32_t rows_ceiling(std::int32_t rows) const noexcept {
-        return rows_drafts(neural_k(), rows, rows_wide_);
-    }
-    static std::int32_t rows_drafts(std::int32_t drafts, std::int32_t rows, bool wide) noexcept {
-        return std::max(0, std::min(drafts, rows_columns(rows, wide) / rows - 1));
+    [[nodiscard]] std::int32_t rows_ceiling(std::int32_t rows) const noexcept { return rows_drafts(neural_k(), rows); }
+    static std::int32_t rows_drafts(std::int32_t drafts, std::int32_t rows) noexcept {
+        return std::max(0, std::min(drafts, rows_columns(rows) / rows - 1));
     }
     // A round of `rows` rows at `width` columns a row, in plain rounds of as many rows: its measured cycles once both
     // widths have kTimeSamples, else the prior (and past the prior's widths a column a row of 0.45).
@@ -4225,8 +4299,8 @@ private:
     // greedy, 2026-12-18): 0.31 of a plain round. Three-row rounds take the same share (their proposal estimated at
     // ~1.9 ms over a 4.16 ms plain round: 0.34); rounds of four or more decode plain (rows_propose).
     [[nodiscard]] double dspine2_rows_surcharge(std::int32_t) const noexcept { return plan_.dspine2 ? 0.31 : 0.0; }
-    // Whether kRowsCostPrior has a round of `rows` rows (two to four rows, DFlash2's measured table): with DSpine2 none
-    // has, so every row count probes its plain cycle and prices its rounds on its own measured cycles.
+    // Whether kRowsCostPrior has a round of `rows` rows (two to four rows, DFlash2's measured table): with DSpine2, and with
+    // packed rounds, none has, so every row count probes its plain cycle and prices its rounds on its own measured cycles.
     bool rows_prior(std::int32_t rows) const noexcept {
         return !plan_.dspine2 && rows_priors(rows)[2] > 0.0;
     }
@@ -4261,7 +4335,9 @@ private:
     // Speculative verification (max_width_ > 1).
     std::int32_t max_width_   = 1;
     std::int32_t chain_width_ = 1; // DeviceLayout::chain_width: every chain's and copy's widest round
+    // The verification awaiting its commit: the stride of its rows in pending_tokens_ (1: none), and its columns.
     std::int32_t round_width_ = 1;
+    RoundColumns round_columns_;
     std::size_t proposer_tokens_ = 0;
     // Copy indexes of finished requests, the last max_concurrency of them, for their conversations' next turns (build_proposer).
     std::vector<std::unique_ptr<runtime::speculative::NgramProposer>> kept_proposers_;
@@ -4270,7 +4346,7 @@ private:
     PinnedHostBuffer spec_host_{1};
     SpecLayout spec_layout_;
     GdnReplayRecords records_;
-    std::vector<std::optional<ops::GdnReplayFoldPlan>> folds_;
+    std::vector<std::optional<ops::GdnReplayFoldPlan>> folds_, packed_folds_;
     std::array<std::vector<std::int32_t>, kMaximumConcurrency> drafts_;
     // The n-gram gate of verification rounds (design §12.3): the pinned ready word, its last
     // published value (strictly increasing, never 0) and per-lane device wait statistics.
@@ -4290,7 +4366,7 @@ private:
         bool staged        = false; // the verification staged `word`
         bool pending       = false; // and launched its commit graph behind it
         std::uint32_t word = 0;
-        std::int32_t batch = 0, width = 0;
+        RoundColumns round;
     } commit_gate_;
     // BF16 [1]: NgramTableConfig::fp8_scale, or FP32 [1]: NgramTableConfig::nvfp4_scale, when another
     // volume records it

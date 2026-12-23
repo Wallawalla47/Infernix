@@ -551,7 +551,8 @@ struct ProgramOptions {
     // seven rows). DFlash2: one proposal for every row, its drafts per row chosen from the rows' calibrated draft
     // probabilities against the measured cost of such rounds (rows_width). MTP: one chain length for every row, chosen
     // before drafting from the rows' per-position acceptance against the same costs (mtp_rows_length). It takes over
-    // two-row rounds from pair_speculation.
+    // two-row rounds from pair_speculation. Resident experts with DFlash2 and --draft-tokens auto pack rounds of two to
+    // eight rows into up to 16 columns, every row its own number of drafts (packed_round.h).
     bool row_speculation   = false;
     bool free_cache_resume = false;
     bool preemption        = false;

@@ -57,6 +57,9 @@ std::string ProgramImpl::graph_label(const DecodeGraph& graph) const {
         {"tree", tree_graphs_, max_width_},
         {"screened tree", screened_tree_graphs_, max_width_},
         {"commit", commit_graphs_, max_width_},
+        {"packed verify", packed_graphs_, kPackedColumns}, // requests x columns in all
+        {"screened packed verify", screened_packed_graphs_, kPackedColumns},
+        {"packed commit", packed_commit_graphs_, kPackedColumns},
         {"MTP draft", mtp_draft_graphs_, mtp_k_},
         {"sampled MTP draft", mtp_sampled_graphs_, mtp_k_},
         {"gated MTP draft", mtp_gated_graphs_, mtp_k_},
@@ -89,8 +92,13 @@ std::vector<ProgramImpl::VerifiedShape> ProgramImpl::verified_shapes(const Progr
                    .drafts = d.mtp ? d.mtp_k : 0});
     const std::int32_t pair_width = 1 + std::min(kPairMaxDrafts, drafts);
     if (row_rounds(o, d, lanes)) {
+        const bool packed = rows_packed(o, d) && drafts > 0;
         for (std::int32_t rows = 2; rows <= d.verify_rows; ++rows) {
-            const std::int32_t ceiling = rows_drafts(drafts, rows, rows_wide(o, d));
+            if (packed) {
+                out.push_back({.rows = rows, .totals = packed_sizes(rows)});
+                continue;
+            }
+            const std::int32_t ceiling = rows_drafts(drafts, rows);
             if (ceiling > 0) { out.push_back({.rows = rows, .widest = 1 + ceiling, .drafts = ceiling}); }
         }
     } else if (o.pair_speculation && pair_width > 1 && lanes >= 2 && (d.mtp || d.dflash2)) {
@@ -115,6 +123,7 @@ std::uint32_t ProgramImpl::reachable_graphs(const ProgramOptions& o, const Devic
             n += 2U + (screened && v.rows * W <= screen_cols ? 1U : 0U) + (d.mtp ? 1U : 0U) +
                  (d.mtp && d.dflash2 ? 1U : 0U);
         }
+        for (const std::int32_t columns : v.totals) { n += 2U + (screened && columns <= screen_cols ? 1U : 0U); }
     }
     // A tree option's forwards on resident experts.
     if (d.tree_paths >= 2 && o.resident_experts) { n += tree_shapes(d.tree_paths, d.max_width, screened); }
@@ -180,6 +189,13 @@ void ProgramImpl::capture_graph_set() {
         // catch-up, and with both drafters bound DFlash2's context outside the commit graph.
         for (const VerifiedShape& shape : verified) {
             const std::int32_t batch = shape.rows, widest = shape.widest;
+            for (const std::int32_t columns : shape.totals) {
+                take(packed_verify_graph(batch, columns, false), [&] { packed_verify_body(batch, columns, false); });
+                if (screened_head_ && columns <= ops::kScreenedHeadMaxColumns) {
+                    take(packed_verify_graph(batch, columns, true), [&] { packed_verify_body(batch, columns, true); });
+                }
+                take(packed_commit_graph(batch, columns), [&] { packed_commit_body(batch, columns); });
+            }
             for (std::int32_t W = 2; W <= widest; ++W) {
                 take(verify_graph(batch, W, false), [&] { verify_graph_body(batch, W, false); });
                 if (screened_head_ && batch * W <= ops::kScreenedHeadMaxColumns) {
@@ -380,6 +396,10 @@ void ProgramImpl::trace_graph(const DecodeGraph& graph, std::size_t free_before)
                    (at = route_trace_index(screened_tree_graphs_, &graph)) >= 0)) {
         family = RouteTraceGraph::Verify;
         stride = max_width_;
+    } else if (at < 0 && ((at = route_trace_index(packed_graphs_, &graph)) >= 0 ||
+                          (at = route_trace_index(screened_packed_graphs_, &graph)) >= 0)) {
+        family = RouteTraceGraph::Verify;
+        stride = kPackedColumns;
     } else if (at < 0 && ((at = route_trace_index(mtp_draft_graphs_, &graph)) >= 0 ||
                           (at = route_trace_index(mtp_sampled_graphs_, &graph)) >= 0 ||
                           (at = route_trace_index(mtp_gated_graphs_, &graph)) >= 0)) {

@@ -75,13 +75,15 @@ std::shared_ptr<const ConstraintPlan> ProgramImpl::compile_constraint(const Toke
     return plan;
 }
 
-bool ProgramImpl::stage_constraints(std::span<const std::uint32_t> lanes, std::int32_t width) {
+bool ProgramImpl::stage_constraints(std::span<const std::uint32_t> lanes, const RoundColumns& round) {
     constraint_columns_ = 0;
     if (std::none_of(lanes.begin(), lanes.end(), [&](std::uint32_t l) { return lanes_[l].constraint != nullptr; })) {
         return false;
     }
     const cudaStream_t s = device_.stream;
-    const auto columns   = lanes.size() * static_cast<std::size_t>(width);
+    const auto columns   = static_cast<std::size_t>(round.columns());
+    const auto begin     = [&](std::size_t row) { return static_cast<std::size_t>(round.begin(static_cast<std::int32_t>(row))); };
+    const auto width     = [&](std::size_t row) { return static_cast<std::size_t>(round.count(static_cast<std::int32_t>(row))); };
     if (columns > constraint_host_.size()) { throw std::logic_error("Qwen4: a constrained round is wider than its table"); }
     const std::size_t sets_total = static_cast<std::size_t>(options_.max_concurrency) * kSets;
     auto* const words            = static_cast<std::int32_t*>(constraint_.p);
@@ -111,10 +113,9 @@ bool ProgramImpl::stage_constraints(std::span<const std::uint32_t> lanes, std::i
         }
         // Column j of the row samples output step (generated tokens) + j.
         const std::size_t first = lane.history.size() - lane.prompt_tokens;
-        for (std::size_t j = 0; j < static_cast<std::size_t>(width) && first + j < plan.steps.size(); ++j) {
-            const std::int32_t d = plan.steps[first + j];
-            constraint_host_[row * static_cast<std::size_t>(width) + j] =
-                d >= 0 ? static_cast<std::int32_t>(index * kSets) + d : d;
+        for (std::size_t j = 0; j < width(row) && first + j < plan.steps.size(); ++j) {
+            const std::int32_t d              = plan.steps[first + j];
+            constraint_host_[begin(row) + j] = d >= 0 ? static_cast<std::int32_t>(index * kSets) + d : d;
         }
     }
     std::int32_t* descriptors = pinned + sets_total * (kChoices + 1);
@@ -129,10 +130,9 @@ bool ProgramImpl::stage_constraints(std::span<const std::uint32_t> lanes, std::i
         if (!lane.constraint || lane.constraint->observe.empty()) { continue; }
         constraint_observes_    = true;
         const std::size_t first = lane.history.size() - lane.prompt_tokens;
-        for (std::size_t j = 0; j < static_cast<std::size_t>(width) && first + j < lane.constraint->observe.size();
-             ++j) {
+        for (std::size_t j = 0; j < width(row) && first + j < lane.constraint->observe.size(); ++j) {
             const std::vector<TokenId>& tokens = lane.constraint->observe[first + j];
-            std::copy(tokens.begin(), tokens.end(), observe + (row * static_cast<std::size_t>(width) + j) * kObserve);
+            std::copy(tokens.begin(), tokens.end(), observe + (begin(row) + j) * kObserve);
         }
     }
     upload_pinned(words + observe_offset(), observe, 4ULL * columns * kObserve, s);
@@ -142,8 +142,8 @@ bool ProgramImpl::stage_constraints(std::span<const std::uint32_t> lanes, std::i
         const Lane& lane = lanes_[lanes[row]];
         if (!lane.constraint || !lane.constraint->capture_logits) { continue; }
         const std::size_t first = lane.history.size() - lane.prompt_tokens;
-        for (std::size_t j = 0; j < static_cast<std::size_t>(width) && first + j < lane.constraint->steps.size(); ++j) {
-            capture_columns_[row * static_cast<std::size_t>(width) + j] = 1;
+        for (std::size_t j = 0; j < width(row) && first + j < lane.constraint->steps.size(); ++j) {
+            capture_columns_[begin(row) + j] = 1;
         }
     }
     constraint_columns_ = static_cast<std::int32_t>(columns);

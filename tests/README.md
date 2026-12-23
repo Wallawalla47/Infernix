@@ -169,6 +169,14 @@ gate-slot rule, the visits and every refusal; `infernix_qwen3_5_frontend_test` a
 per-request and a fixed depth; and `infernix_ops_recurrent_test gdn_replay_fold` the replay fold at the looped visit
 counts.
 
+Packed rounds ([design](../docs/maintainer/qwen4_35b_a3b-design.md#121-the-optimised-auto-configuration-r14-the-fastest-toks)):
+`infernix_packed_rows_test` holds every Op that takes a call whose sequences have different numbers of columns to a call of
+each sequence alone, bit for bit, eager and as a captured graph replayed with other divisions; `infernix_qwen4_packed_round_test`
+(host only) the choice and division of a round's columns to an exhaustive search. `infernix_qwen4_shared_rounds_real_test`
+(`INFERNIX_QWEN4_ARTIFACT`, `INFERNIX_QWEN4_DFLASH2`) decodes eight texts alone and two, three, five and eight at once
+(Qwen3.8-Flash-Next: two), scores every stream on its own prefix by the lossless route, and runs short requests that end on a
+KV page's last position beside a long one.
+
 `--ablate` ([Ablation sidecars](../docs/ablate.md)): `infernix_direction_cut_test` checks the cut injects (the plain
 lane form and the fused MoE combine) at Flash-Next's shapes and the single-stream cut after a lane's write
 (`residual_delta_cut`) at the Qwen3.5 family's against an FP64 oracle (the latter also against the lane's ideal

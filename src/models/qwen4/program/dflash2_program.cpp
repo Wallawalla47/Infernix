@@ -64,8 +64,10 @@ void ProgramImpl::create_dflash2_drafter() {
 }
 
 std::int32_t ProgramImpl::proposal_drafts(std::int32_t batch) const noexcept {
-    const bool rows = row_speculation_ && batch >= 2 && batch <= plan_.verify_rows && rows_ceiling(batch) > 0;
-    return rows && plan_.dflash2_config->causal ? rows_ceiling(batch) : dflash_k_;
+    const bool rows = row_speculation_ && batch >= 2 && batch <= plan_.verify_rows && plan_.dflash2_config->causal;
+    if (!rows) { return dflash_k_; }
+    if (rows_packed_) { return std::min(dflash_k_, packed_proposal_drafts(batch)); }
+    return rows_ceiling(batch) > 0 ? rows_ceiling(batch) : dflash_k_;
 }
 
 execution::DFlash2ProposalCall ProgramImpl::dflash2_proposal_call(std::int32_t batch) {
@@ -262,39 +264,37 @@ void ProgramImpl::dflash2_propose(std::span<const std::uint32_t> lanes, const st
     }
 }
 
-std::pair<std::size_t, std::size_t> ProgramImpl::dflash2_verify_planes(std::int32_t batch, std::int32_t K) {
+std::pair<std::size_t, std::size_t> ProgramImpl::dflash2_verify_planes(std::int32_t batch, std::int32_t K, const Tensor& drafts) {
     const cudaStream_t s     = device_.stream;
     constexpr std::int32_t C = ops::kSparseSpeculativeCandidates;
-    bool copies              = false;
-    for (std::int32_t b = 0; b < batch; ++b) { copies = copies || (from_ngram_[b] && !drafts_[b].empty()); }
-    // Row b's plane j stands at (b * K + j) * C in both layouts when K is the proposal's, and row 0's at any K.
-    const std::int32_t proposed = proposal_drafts(batch);
-    if (!copies && (K == proposed || batch == 1)) { return {dflash_io_.candidates, dflash_io_.q}; }
-    std::int32_t* host_candidates = dflash_host(dflash_io_.verify_candidates);
-    auto* host_q                  = reinterpret_cast<float*>(dflash_host(dflash_io_.verify_q));
+    bool copies = false, neural = false;
     for (std::int32_t b = 0; b < batch; ++b) {
-        const auto n = static_cast<std::int32_t>(drafts_[b].size());
-        if (n == 0) { continue; }
-        const std::size_t row = static_cast<std::size_t>(b) * K * C;
-        if (from_ngram_[b]) {
-            for (std::int32_t j = 0; j < n; ++j) {
-                const std::int32_t token = drafts_[b][static_cast<std::size_t>(j)];
-                for (std::int32_t c = 0; c < C; ++c) {
-                    host_candidates[row + j * C + c] = (token + c) % token_domain_;
-                    host_q[row + j * C + c]          = c == 0 ? 1.0F : 0.0F;
-                }
-            }
-            upload_pinned(dflash_device(dflash_io_.verify_candidates + row), host_candidates + row, 4ULL * C * n, s);
-            upload_pinned(dflash_device(dflash_io_.verify_q + row), host_q + row, 4ULL * C * n, s);
-            continue;
-        }
-        const std::size_t from = static_cast<std::size_t>(b) * proposed * C;
-        CUDA_CHECK(cudaMemcpyAsync(dflash_device(dflash_io_.verify_candidates + row), dflash_device(dflash_io_.candidates + from),
-                                   4ULL * C * n, cudaMemcpyDeviceToDevice, s));
-        CUDA_CHECK(cudaMemcpyAsync(dflash_device(dflash_io_.verify_q + row), dflash_device(dflash_io_.q + from),
-                                   4ULL * C * n, cudaMemcpyDeviceToDevice, s));
+        const bool drafting = !drafts_[b].empty();
+        copies              = copies || (drafting && from_ngram_[b]);
+        neural              = neural || (drafting && !from_ngram_[b]);
     }
-    return {dflash_io_.verify_candidates, dflash_io_.verify_q};
+    // Row b's plane j stands at (b * K + j) * C in both layouts when K is the proposal's, and row 0's at any K the proposal's
+    // planes hold: the round reads them there, the copies' laws written over what the proposal left at their rows. At another K
+    // the proposal's rows move to the verification's planes first.
+    const std::int32_t proposed = proposal_drafts(batch);
+    const bool in_place         = K == proposed || (batch == 1 && K <= dflash_k_);
+    const std::size_t at_candidates = in_place ? dflash_io_.candidates : dflash_io_.verify_candidates;
+    const std::size_t at_q          = in_place ? dflash_io_.q : dflash_io_.verify_q;
+    if (!in_place && neural) {
+        const std::size_t kept = 4ULL * C * static_cast<std::size_t>(std::min(K, proposed));
+        for (const auto [from, to] : {std::pair{dflash_io_.candidates, at_candidates}, std::pair{dflash_io_.q, at_q}}) {
+            CUDA_CHECK(cudaMemcpy2DAsync(dflash_device(to), 4ULL * C * static_cast<std::size_t>(K), dflash_device(from),
+                                         4ULL * C * static_cast<std::size_t>(proposed), kept, static_cast<std::size_t>(batch),
+                                         cudaMemcpyDeviceToDevice, s));
+        }
+    }
+    if (copies) {
+        Tensor candidates(dflash_device(at_candidates), DType::I32, {C, K, batch});
+        Tensor q(dflash_device(at_q), DType::FP32, {C, K, batch});
+        ops::speculative_one_hot_proposals(Tensor(spec_device(spec_layout_.keep_laws), DType::I32, {batch}), drafts, token_domain_,
+                                           candidates, q, s);
+    }
+    return {at_candidates, at_q};
 }
 
 execution::DFlash2ContextCall ProgramImpl::dflash2_context_call(std::int32_t batch, std::int32_t W) {
@@ -443,8 +443,9 @@ std::int32_t ProgramImpl::rows_max_columns() noexcept {
     return columns;
 }
 
-bool ProgramImpl::rows_wide(const ProgramOptions& o, const DeviceLayout& d) noexcept {
-    return o.resident_experts && o.auto_draft_length && d.dflash2 && !d.dspine2 && !d.mtp;
+bool ProgramImpl::rows_packed(const ProgramOptions& o, const DeviceLayout& d) noexcept {
+    // The round's arrays hold max_width columns a lane, so a drafter of shorter blocks keeps rectangles.
+    return o.resident_experts && o.auto_draft_length && d.dflash2 && !d.dspine2 && !d.mtp && d.max_width >= kPackedColumns / 2;
 }
 
 void ProgramImpl::record_rows_cycle(std::int32_t rows, std::int32_t width, double seconds) {
@@ -583,12 +584,14 @@ std::int32_t ProgramImpl::mtp_rows_length(std::span<const std::uint32_t> lanes) 
 void ProgramImpl::report_rows(std::int32_t rows) {
     RowsCycles& c = rows_cycles_[static_cast<std::size_t>(rows)];
     std::string widths, cycles;
-    for (std::int32_t w = 1; w <= rows_columns(rows, rows_wide_) / rows; ++w) {
+    // A rectangle's columns a row, or a packed round's in all (T); 1 a plain round.
+    const char* const name = rows_packed_ ? "T" : "W";
+    for (std::int32_t w = 1; w <= (rows_packed_ ? kPackedColumns : rows_columns(rows) / rows); ++w) {
         const auto at = static_cast<std::size_t>(w);
-        if (c.widths[at] != 0) { widths += " W" + std::to_string(w) + ":" + std::to_string(c.widths[at]); }
+        if (c.widths[at] != 0) { widths += " " + std::string(name) + std::to_string(w) + ":" + std::to_string(c.widths[at]); }
         if (c.samples[at] != 0) {
             char cell[48];
-            std::snprintf(cell, sizeof(cell), " W%d %.2f ms", w, 1e3 * c.seconds[at]);
+            std::snprintf(cell, sizeof(cell), " %s%d %.2f ms", name, w, 1e3 * c.seconds[at]);
             cycles += cell;
         }
     }

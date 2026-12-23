@@ -1461,6 +1461,43 @@ and battery.
     (Dense8, INT8 KV, greedy replies of 256 tokens, two servers an arm against the release before, with that day's other
     changes in it): four requests +12 to +15 %, eight +17 to +21 % (1,156 → 1,384 and 1,208 → 1,434 tok/s). Rounds past 8
     columns still take other kernels in attention, so a greedy reply may part from plain decoding's at a near-tie.
+  - **Packed rounds (2026-12-23, resident experts, DFlash2 with `--draft-tokens auto`).** A round of one width gives every
+    row the longest row's columns, so a request whose drafts are safe waits for the others or makes them verify columns that
+    are worth nothing. A packed round's call holds up to 16 columns that each verify something: every request's anchor and
+    drafts follow the previous request's, and every request takes its own number of drafts.
+    - *The call* is a plain round of as many rows: each column has its request's state slot, block table row, window row
+      and position. Only the Ops that need a request's columns together read where they begin
+      ([`packed_rows.h`](../../include/infernix/ops/packed_rows.h)): the GDN's recurrence, head norm and fold, QSA's pooled
+      keys, selection and tail commit, the n-gram convolution and its commit, the draft acceptance. They read it on the
+      device, so one captured graph serves every division of its total. Each request gets the bits of a call of its own
+      (`infernix_ops_recurrent_test packed_rows`; past 8 columns, of a call as wide, whose attention splits its sums alike).
+    - *The totals* are few, so a start captures no more graphs than rectangles took (18 shapes for 19): 4, 6, 8, 12 and 16
+      columns at two requests; 6, 12 and 16 at three; 8, 12 and 16 at four and five; 12 and 16 at six; 16 at seven and eight.
+      Against every possible total they lose at most 0.3 % of the expected speed (3,560 logged rounds).
+    - *The division* (`packed_round.h`): a request offers the tokens it is expected to emit with k drafts, from its drafts'
+      calibrated probabilities or from its copy's bucket. A table over the requests finds the best division of every total
+      exactly, and the round takes the total with the most expected tokens for its measured cycle, a plain round among
+      them. The proposal makes 7 drafts a request up to four requests, then 6, 5, 4 and 3. Expected and emitted tokens a
+      round agree: 5.33 and 5.38 at two requests, 7.70 and 7.79 at three, 14.69 and 14.69 at eight.
+    - *Speed*, served, against the engine before with its rounds of one width (Dense8, INT8 KV, ten prompts, half the
+      replies greedy and half drawn at temperature 0.7, two servers an arm, A B B A, RTX 5090):
+
+      | Requests at once | One width | Packed | | A reply's time | In a batch: a reply's | the batch's |
+      |---:|---:|---:|---:|---:|---:|---:|
+      | 2 | 1,131 tok/s | 1,146 tok/s | +1.4 % | -1.4 % | -2.5 % | -0.1 % |
+      | 3 | 1,278 tok/s | 1,311 tok/s | +2.6 % | -3.5 % | -12.3 % | -5.5 % |
+      | 4 | 1,441 tok/s | 1,528 tok/s | +6.0 % | -5.5 % | -10.4 % | -0.4 % |
+      | 6 | 1,486 tok/s | 1,682 tok/s | +13.2 % | -13.3 % | -20.0 % | -6.2 % |
+      | 8 | 1,658 tok/s | 1,722 tok/s | +3.8 % | -7.5 % | -10.0 % | +1.4 % |
+
+      The rates and the first times are under continuous load (as many clients, each asking again once it is answered; 128
+      replies of up to 384 tokens), the last two columns batches of as many requests (up to 448 tokens); times are means
+      over the replies. The columns go where they are worth most: at three to eight requests JSON, code and lists decoded
+      20 to 150 % faster, explanations and C++ between 11 % slower and 32 % faster, free prose between 8 % faster and 21 %
+      slower (the slow end at six and eight clients). A batch ends with its slowest reply, so as a whole it gains little.
+    - *Quality*, greedy replies of 320 tokens after 144 passages of 512 (books, encyclopaedia, Python, C++), every token
+      judged by the lossless route: plain decoding lies 0.0148 nats a token below its choice and over 1 nat at 3.2 tokens in
+      1,000; rounds of two, three, five and eight requests 0.0126 to 0.0153 nats and at 2.4 to 3.5 in 1,000.
   - **With Qwen's new MTP heads (2026-12-08): DFlash2 stays the auto choice at every lane count.** Build 6e56de6db
     plus the family rename, `infernix_decode_quality_gen`, 16 segments of 512 prompt and 256 new tokens from English
     reference text and Infernix code, prefill chunk 4,096, the artifacts' n-gram tables, greedy and sampled (temperature

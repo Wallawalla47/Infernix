@@ -609,9 +609,13 @@ void Forward::begin_call(const ForwardBatch& batch, const Tensor* logits) {
 
 bool Forward::check_call(const ForwardBatch& batch, const Tensor* logits) const {
     const std::int32_t T = batch.ids.ne[0];
-    if (batch.verify != nullptr && (batch.width < 2 || batch.verify->gdn.spec.width != batch.width ||
-                                    batch.verify->gdn.spec.record_capacity < batch.batch)) {
-        throw std::invalid_argument("Qwen4 forward: verification records do not match the call");
+    if (const ForwardVerify* v = batch.verify) {
+        const bool matches = v->packed != nullptr
+                                 ? batch.width == 1 && v->packed->columns == batch.batch && v->gdn.spec.width == batch.batch &&
+                                       v->sequence_slots.ne[0] == v->packed->sequences
+                                 : batch.width >= 2 && v->gdn.spec.width == batch.width &&
+                                       v->gdn.spec.record_capacity >= batch.batch;
+        if (!matches) { throw std::invalid_argument("Qwen4 forward: verification records do not match the call"); }
     }
     if (batch.batch <= 0 || batch.width <= 0 || batch.batch * batch.width != T ||
         (logits != nullptr && (!head_logits_dtype(*logits) || logits->ne[1] != batch.logit_columns.ne[0] ||
@@ -1692,7 +1696,8 @@ Tensor Forward::mixer_impl(A& a, std::uint32_t layer, const ForwardBatch* batch,
                                  .context_bound    = batch->context_bound,
                                  .index_query_out    = index_out,
                                  .index_query_column = index_column,
-                                 .held               = held};
+                                 .held               = held,
+                                 .packed             = verify != nullptr ? verify->packed : nullptr};
         return attention_impl(a, std::get<AttentionParameters>(block.mixer), xa, &call, attention_shape(call), xa_a8);
     } else {
         (void)batch, (void)capture;
@@ -2132,8 +2137,10 @@ void Forward::ple_impl(A& a, const PleParameters& p, Tensor& residual, const For
     if constexpr (kRuns<A>) {
         ops::ple_gate(key, value, residual, p.key_norm, p.query_norm, p.conv_norm, dim(config_.hc.streams),
                       config_.rms_norm_eps, gated, normalized, s);
+        const ops::PackedRows* const packed = batch->verify != nullptr ? batch->verify->packed : nullptr;
         ops::ple_conv_inject(gated, normalized, p.convolution, dim(config_.ple.conv_dilation), state_.ple_conv,
-                             batch->slots, batch->verify != nullptr ? Tensor{} : batch->slots, residual, s);
+                             packed != nullptr ? batch->verify->sequence_slots : batch->slots,
+                             batch->verify != nullptr ? Tensor{} : batch->slots, residual, s, packed);
     }
 }
 
@@ -2148,8 +2155,12 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
                        DV = dim(g.value_head_dim);
     // A verification call projects its convolution inputs straight into the replay records.
     GdnReplayRecordLayer records;
+    const ops::PackedRows* packed = nullptr; // a packed round: its columns are one record row
     if constexpr (kRuns<A>) {
-        if (shape.verify) { records = batch->verify->gdn.layer(static_cast<std::int32_t>(index), batch->batch); }
+        if (shape.verify) {
+            packed  = batch->verify->packed;
+            records = batch->verify->gdn.layer(static_cast<std::int32_t>(index), packed != nullptr ? 1 : batch->batch);
+        }
         scan_input(x, scan_layer_, ActivationScan::Site::GdnInput);
     } else if (shape.verify || shape.width <= 1) {
         throw std::logic_error("Qwen4 forward: a plan covers prefill calls");
@@ -2379,6 +2390,7 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
     const bool replay_conv = shape.verify && shape.width <= ops::kGdnReplayConvMaxWidth && NK == 16 &&
                              (NV == 48 || NV == 32) &&
                              DK == 128 && DV == 128;
+    if (packed != nullptr && !replay_conv) { throw std::logic_error("Qwen4 GDN: a packed round needs the fused record kernel"); }
     // Verification and prefill chunks evaluate the gates once for their recurrence; decode evaluates
     // them inside the recurrent update, except a GGUF import's (its third input holds A itself), whose
     // decode takes them from gdn_gating_direct too.
@@ -2416,13 +2428,13 @@ Tensor Forward::gdn_impl(A& a, const GdnParameters& p, const Tensor& x, std::uin
         (void)scale, (void)index, (void)x_a8;
         plan_scratch(a, ops::gated_delta_net_workspace_capacity_bytes(NK, NV, T, T)); // the chunked recurrence's
     } else if (replay_conv) {
-        const std::int32_t Wd = batch->width, B = batch->batch;
+        const std::int32_t Wd = packed != nullptr ? T : batch->width, B = packed != nullptr ? 1 : batch->batch;
         auto layer    = state_.gdn->layer_view(index);
         Tensor o_rows = o.view({DV, NV, Wd, B});
         ops::gated_delta_net_replay_record_conv(qkv.view({C, Wd, B}), p.convolution, layer.conv, ab.slice(0, 0, NV),
                                                 ab.slice(0, NV, NV), p.a_log, p.dt_bias, g.a_direct, scale,
-                                                layer.recurrent, batch->slots, records.key, records.value, records.gate,
-                                                o_rows, s, head_norm);
+                                                layer.recurrent, packed != nullptr ? batch->verify->sequence_slots : batch->slots,
+                                                records.key, records.value, records.gate, o_rows, s, head_norm, packed);
     } else if (shape.verify) {
         // Speculative verification: the convolution and recurrence run from the live states
         // without changing them, and the recurrence's inputs are recorded for the commit fold.
@@ -2646,7 +2658,8 @@ Tensor Forward::attention_impl(A& ws, const AttentionParameters& p, const Tensor
                                   .batch            = call->batch,
                                   .width            = call->width,
                                   .update_tails     = call->update_tails,
-                                  .context_bound    = call->context_bound};
+                                  .context_bound    = call->context_bound,
+                                  .packed           = call->packed};
     }
     const std::int32_t KVH          = dim(a.kv_heads);
     const ops::QsaGeometry geometry = qsa_geometry(config_);

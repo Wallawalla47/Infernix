@@ -124,8 +124,10 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
     }
     d.tree_paths    = std::max(d.ngram_tree_paths, d.neural_tree_paths);
     d.tree_nodes    = std::max(d.ngram_tree_nodes, d.neural_tree_nodes);
-    // A prefill group's chunks take a row each, two a lane in a pair call (ProgramImpl::prefill_joins).
-    d.io_rows       = std::max(2 * d.lanes, d.tree_paths);
+    // A prefill group's chunks take a row each, two a lane in a pair call (ProgramImpl::prefill_joins); a packed
+    // round's columns one each.
+    const bool packed = row_rounds(o, d, d.lanes) && rows_packed(o, d);
+    d.io_rows         = std::max({2 * d.lanes, d.tree_paths, packed ? kPackedColumns : 0});
     d.columns       = std::max(d.chunk, d.lanes * d.max_width);
     d.pages_per_row = (dim(o.max_context) + kPagedKVPageSize - 1) / kPagedKVPageSize;
     // Page counts in wide arithmetic: the token sum and its rounding overflow 32 bits at the largest options.
@@ -262,10 +264,11 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
         LayoutBuilder records_builder;
         // GDN replay records hold the verification's simultaneous columns (verify_columns, in rows of the widest W),
         // not verify_rows rows of W: the widest window and the most rows never run together (candidates RX-187). A
-        // width's layer stride is replay_rows(width).
+        // width's layer stride is replay_rows(width). A packed round's columns are one row.
+        const std::int32_t record_width = packed ? std::max(W, kPackedColumns) : W;
         d.records       = plan_gdn_replay_records(records_builder, {.layers          = dim(c.gdn_layers),
-                                                                    .record_capacity = (d.verify_columns + W - 1) / W,
-                                                                    .width           = W,
+                                                                    .record_capacity = (d.verify_columns + record_width - 1) / record_width,
+                                                                    .width           = record_width,
                                                                     .conv_channels   = dim(c.gdn.conv_channels()),
                                                                     .qk_heads        = dim(c.gdn.key_heads),
                                                                     .value_heads     = dim(c.gdn.value_heads),
@@ -287,10 +290,14 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
         d.spec.lengths  = take(lanes);
         d.spec.anchors  = take(lanes);
         d.spec.gate     = take(1);
+        d.spec.keep_laws = take(d.dflash2 ? lanes : 0);
+        d.spec.first    = take(packed ? kPackedRows + 1 : 0);
+        d.spec.row      = take(packed ? kPackedColumns : 0);
+        d.spec.slots    = take(packed ? kPackedRows : 0);
         d.spec.licensed = take(cells);
         d.spec.counts   = take(lanes);
         d.spec.accepted = take(lanes);
-        d.spec.commit   = take(lanes);
+        d.spec.commit   = take(packed ? kPackedRows + kPackedColumns : lanes);
         d.spec.words    = at;
     }
     if (d.tree_paths != 0) {
@@ -609,7 +616,7 @@ ProgramImpl::ProgramImpl(const execution::Parameters& parameters, DeviceContext&
     max_width_     = plan_.max_width;
     chain_width_   = plan_.chain_width;
     row_speculation_ = row_rounds(options_, plan_, plan_.lanes);
-    rows_wide_       = rows_wide(options_, plan_);
+    rows_packed_     = row_speculation_ && rows_packed(options_, plan_);
     columns_       = plan_.columns;
     kv_pages_      = plan_.kv_pages;
     width_         = dim(c_.residual_width());

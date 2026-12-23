@@ -35,6 +35,10 @@ infernix_add_test(infernix_qwen4_tool_calls_test CPU
 infernix_add_test(infernix_qwen4_round_timing_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_round_timing.cpp")
 
+# How a shared round's columns divide among its requests (packed_round.h).
+infernix_add_test(infernix_qwen4_packed_round_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_packed_round.cpp")
+
 infernix_add_test(infernix_qwen4_expert_cache_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_expert_cache.cpp"
   LIBRARIES infernix_qwen4_calibrated_order
@@ -440,6 +444,12 @@ infernix_add_real_case(infernix_qwen4_ngram_tree_real_test
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_ngram_tree_real.cpp"
   LIBRARIES infernix_engine infernix_model_runtime)
 
+# Rounds several requests share, drafting (packed_round.h, dflash2-pairs), against each request alone under the lossless route's judgement.
+infernix_add_real_case(infernix_qwen4_shared_rounds_real_test
+  FAMILY qwen4
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_shared_rounds_real.cpp"
+  LIBRARIES infernix_engine infernix_model_runtime)
+
 # Thinking budgets in drafted rounds: a reached budget commits the control (Qwen's guidance or
 # --thinking-budget-message, closed by the template's close) after exactly the budget's model tokens, in plain,
 # MTP, DFlash2, pair, rows and DFlash2 tree rounds.
@@ -518,7 +528,8 @@ infernix_add_real_group(infernix_qwen4_dflash2_group_real_test FAMILY qwen4 CASE
   "resume_cold dflash2"
   "startup_capture dflash2"
   "fork_route dflash2"
-  "wide_plan dflash2")
+  "wide_plan dflash2"
+  shared_rounds)
 
 # The release suite's pass on a further Flash-Next artifact of another layout (NVIDIA NVFP4 Dense8, whose shared expert
 # takes the dense path QAD's routed-bank layout skips): `ctest -L artifact_pass` runs the cases that compare outputs,

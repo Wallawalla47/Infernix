@@ -581,7 +581,7 @@ void ProgramImpl::sample(std::span<const std::uint32_t> lanes, std::span<const s
     }
     upload_pinned(configs_.p, configs, sizeof(ops::SamplingConfig) * batch, s);
     upload_pinned(sample_pos_.p, sample_positions, 4ULL * batch, s);
-    const bool constrained = stage_constraints(lanes, 1);
+    const bool constrained = stage_constraints(lanes, RoundColumns::rectangle(static_cast<std::int32_t>(lanes.size()), 1));
     if (constrained) { constrain(logits, nullptr); }
     Tensor out(sampled_.p, DType::I32, {batch});
     Tensor logical(sample_pos_.p, DType::I32, {batch});

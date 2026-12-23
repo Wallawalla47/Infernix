@@ -178,6 +178,10 @@ struct ForwardVerify {
     // (core/kv_window_rows.h). Null: the call writes its sequences' windows.
     std::byte* held_rows    = nullptr;
     std::size_t held_stride = 0;
+    // A packed round, whose sequences hold different numbers of columns (ops/packed_rows.h): the call's `batch` is its columns and its
+    // `width` 1, with each column's sequence's slot, table row and block start; the records hold the columns as one row.
+    const ops::PackedRows* packed = nullptr;
+    Tensor sequence_slots; // I32 [sequences], with `packed`: each sequence's state slot
 };
 
 // Visual embeddings of a call's image columns (design §19.3.2): they replace those columns' token
@@ -844,6 +848,7 @@ private:
         Tensor index_query_out;
         std::int32_t index_query_column = 0;
         PagedKVWindowView held; // ops::QsaKVLayer::held
+        const ops::PackedRows* packed = nullptr; // ForwardVerify::packed
     };
     // moe_impl: `route_columns` >= 0: a layer walk's grouped call, whose route log keeps its last that many
     // columns. With inject and residual, the output is injected into the residual streams (and not

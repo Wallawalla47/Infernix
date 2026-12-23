@@ -797,7 +797,7 @@ tables, registrations, tile plans and tests in the census. All new fast-path reg
 |---|---|---|
 | Drafters | MTP, DFlash2, n-gram copies (`--ngram-draft-tokens`, auto), the proposal head (`--lm-head-draft`) | Phase 6 |
 | Lengths and choice | `--draft-tokens auto` with per-request calibrated lengths; `--spec auto/mtp/dflash2/off` measured per lane count; `--spec-min-p` | Phase 6 |
-| Batched rounds | `dflash2-rows` and `mtp-rows` up to 8 requests; 16-column rounds on offloaded experts | envelope §3.4 |
+| Batched rounds | `dflash2-rows` and `mtp-rows` up to 8 requests; 16-column rounds; packed rounds on resident experts (every request its own number of drafts, `ops/packed_rows.h`) | envelope §3.4 |
 | Trees | DFlash2 trees (`--draft-tree-nodes`, `--draft-tree-paths`, auto) as path rows, captured graphs on resident experts and ≤ 8 columns on offloaded ones; n-gram trees (`--ngram-tree-nodes`); MTP trees refused | envelope §3.4 |
 
 ### 10.5 Frontend, serving and tools

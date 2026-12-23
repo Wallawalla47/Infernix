@@ -421,7 +421,7 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
             rows[0]        = static_cast<std::int32_t>(index);
             host_lanes_[0] = static_cast<std::int32_t>(index);
             stage_call_rope(lane, static_cast<std::uint32_t>(p), W, W, 0, 1, 0);
-            // Path r's n-gram rows into the call's columns 0..W-1 (stage_verify_ngram places row b's at b x W).
+            // Path r's n-gram rows into the call's columns 0..W-1.
             const auto context = static_cast<std::int32_t>(c_.ple.ngram.ngram_size) - 1;
             window_.clear();
             for (std::int32_t q = p - context; q < p + W; ++q) {
@@ -494,13 +494,13 @@ PendingBatch ProgramImpl::verify_paths(std::span<const SequenceHandle> sequences
         host_lanes_[static_cast<std::size_t>(r)] = static_cast<std::int32_t>(index);
         round_lanes[static_cast<std::size_t>(r)] = index;
         stage_call_rope(lane, static_cast<std::uint32_t>(p), W, R * W, r * W, R, r);
-        stage_verify_ngram(lane, static_cast<std::size_t>(r), p, W, 0, W);
+        stage_verify_ngram(lane, static_cast<std::size_t>(r), p, r * W, 0, W);
     }
     const std::span<const std::uint32_t> path_lanes(round_lanes.data(), static_cast<std::size_t>(R));
     // The n-gram rows are staged: the gate opens before the launch.
     publish_pinned_word(gate_ready(), next_gate_word());
     // The commit is the accepted path's one-row round, launched by commit_verified.
-    if (!c_.lossless) { stage_commit_gate(1, W); }
+    if (!c_.lossless) { stage_commit_gate(RoundColumns::rectangle(1, W)); }
     const bool screened = stage_head(path_lanes, R * W);
     stage_miss_costs();
     upload_pinned(io_device_.p, io_host_.data(), io_layout_.ngram, s);
@@ -883,7 +883,8 @@ PendingBatch ProgramImpl::finish_paths(std::span<const SequenceHandle> sequences
                                        std::int32_t W, std::int32_t L, std::span<const std::uint32_t> path_lanes,
                                        Clock::time_point start) {
     defer_round(R * W, static_cast<std::uint32_t>(L), true, W, path_lanes);
-    round_width_ = W;
+    round_width_   = W;
+    round_columns_ = RoundColumns::rectangle(1, W);
     runtime::ExecutionTiming timing;
     timing.submit_host_ns = elapsed_ns(start);
     lane.decode_ns += timing.submit_host_ns;

@@ -13,6 +13,13 @@ void ProgramImpl::allocate_verification(std::int32_t lanes, std::uint64_t& alloc
     verify_graphs_.resize(static_cast<std::size_t>(lanes) * max_width_);
     commit_graphs_.resize(static_cast<std::size_t>(lanes) * max_width_);
     if (screened_head_) { screened_verify_graphs_.resize(static_cast<std::size_t>(lanes) * max_width_); }
+    if (rows_packed_ && plan_.verify_rows >= 2) {
+        const std::size_t slots = packed_slot(plan_.verify_rows, kPackedColumns) + 1;
+        packed_graphs_.resize(slots);
+        packed_commit_graphs_.resize(slots);
+        if (screened_head_) { screened_packed_graphs_.resize(slots); }
+        packed_folds_.resize(static_cast<std::size_t>(kPackedColumns) + 1);
+    }
     if (plan_.tree_paths >= 2 && options_.resident_experts) {
         tree_graphs_.resize(static_cast<std::size_t>(plan_.tree_paths) * max_width_);
         if (screened_head_) { screened_tree_graphs_.resize(tree_graphs_.size()); }
@@ -40,11 +47,22 @@ execution::ForwardVerify ProgramImpl::verify_view(std::int32_t batch, std::int32
 }
 
 PendingBatch ProgramImpl::verify(std::span<const SequenceHandle> sequences, std::span<const std::uint32_t> lanes,
-                        std::span<const std::int32_t> positions, std::int32_t width,
+                        std::span<const std::int32_t> positions, const RoundColumns& round,
                         std::span<const std::int32_t> staged, Clock::time_point start) {
     const cudaStream_t s = device_.stream;
     const auto batch     = static_cast<std::int32_t>(lanes.size());
-    const std::int32_t W = width, K = width - 1;
+    if (round.rows != batch) { throw std::logic_error("Qwen4: a verification's columns are not its rows'"); }
+    // The call's columns, and the acceptance's: rows of W licensed tokens over K drafts. A packed round's K is the
+    // proposal's, whose laws the acceptance then reads in place, or a longer copy's.
+    const std::int32_t columns_in_all = round.columns();
+    std::int32_t K = round.width - 1;
+    if (round.packed()) {
+        K = dflash_round_ ? proposal_drafts(batch) : 1;
+        for (std::int32_t b = 0; b < batch; ++b) { K = std::max(K, static_cast<std::int32_t>(drafts_[b].size())); }
+    }
+    const std::int32_t W = K + 1;
+    // Each row's state slot, table row and block start: one a row, or in a packed round one a column.
+    const std::int32_t call_rows = round.packed() ? columns_in_all : batch;
     auto* ids     = reinterpret_cast<std::int32_t*>(host_io() + io_layout_.ids);
     auto* pos     = reinterpret_cast<std::int32_t*>(host_io() + io_layout_.positions);
     auto* columns = reinterpret_cast<std::int32_t*>(host_io() + io_layout_.columns);
@@ -53,54 +71,70 @@ PendingBatch ProgramImpl::verify(std::span<const SequenceHandle> sequences, std:
     for (std::int32_t b = 0; b < batch; ++b) {
         Lane& lane = lanes_[lanes[b]];
         const auto n = static_cast<std::int32_t>(drafts_[b].size());
-        const std::int32_t p = positions[b];
+        const std::int32_t p = positions[b], first = round.begin(b), count = round.count(b);
+        if (n >= count || n > K) { throw std::logic_error("Qwen4: a row drafts more than its columns verify"); }
         // Behind its pages the row's block table names pages of an earlier request, which may be another's by now.
-        if (W > column_room(lane)) { throw std::logic_error("Qwen4: a verification writes past its row's reserved pages"); }
-        for (std::int32_t j = 0; j < W; ++j) {
-            ids[b * W + j]     = verify_token(lane, static_cast<std::size_t>(b), p, p + j);
-            pos[b * W + j]     = p + j;
-            columns[b * W + j] = b * W + j;
+        if (count > column_room(lane)) { throw std::logic_error("Qwen4: a verification writes past its row's reserved pages"); }
+        for (std::int32_t j = 0; j < count; ++j) {
+            ids[first + j]     = verify_token(lane, static_cast<std::size_t>(b), p, p + j);
+            pos[first + j]     = p + j;
+            columns[first + j] = first + j;
         }
-        for (std::int32_t j = 0; j < K; ++j) { spec_host(spec_layout_.drafts)[b * K + j] = ids[b * W + j + 1]; }
-        slots[b]       = static_cast<std::int32_t>(lanes[b]);
-        rows[b]        = static_cast<std::int32_t>(lanes[b]);
-        host_lanes_[b] = static_cast<std::int32_t>(lanes[b]);
-        stage_call_rope(lane, static_cast<std::uint32_t>(p), W, batch * W, b * W, batch, b);
+        for (std::int32_t j = 0; j < K; ++j) {
+            spec_host(spec_layout_.drafts)[b * K + j] = verify_token(lane, static_cast<std::size_t>(b), p, p + 1 + j);
+        }
+        const std::int32_t row_first = round.packed() ? first : b, row_end = round.packed() ? first + count : b + 1;
+        for (std::int32_t r = row_first; r < row_end; ++r) {
+            slots[r]       = static_cast<std::int32_t>(lanes[b]);
+            rows[r]        = static_cast<std::int32_t>(lanes[b]);
+            host_lanes_[r] = static_cast<std::int32_t>(lanes[b]);
+        }
+        if (round.packed()) {
+            stage_packed_rope(lane, static_cast<std::uint32_t>(p), count, columns_in_all, first);
+            spec_host(spec_layout_.first)[b] = first;
+            spec_host(spec_layout_.slots)[b] = static_cast<std::int32_t>(lanes[b]);
+            std::fill_n(spec_host(spec_layout_.row) + first, count, b);
+        } else {
+            stage_call_rope(lane, static_cast<std::uint32_t>(p), W, columns_in_all, first, batch, b);
+        }
         spec_host(spec_layout_.extents)[b] = n;
         spec_host(spec_layout_.lengths)[b] = p;
         spec_host(spec_layout_.anchors)[b] = lane.history.back();
+        if (dflash2_) { spec_host(spec_layout_.keep_laws)[b] = from_ngram_[b] ? 0 : 1; }
     }
+    if (round.packed()) { spec_host(spec_layout_.first)[batch] = columns_in_all; }
     const auto read_rows = [&] {
         for (std::int32_t b = 0; b < batch; ++b) {
-            stage_verify_ngram(lanes_[lanes[b]], static_cast<std::size_t>(b), positions[b], W, staged[b], W);
+            stage_verify_ngram(lanes_[lanes[b]], static_cast<std::size_t>(b), positions[b], round.begin(b), staged[b],
+                               round.count(b));
         }
     };
     const std::uint32_t word = next_gate_word();
-    const bool screened = stage_head(lanes, batch * W);
-    DecodeGraph& graph  = verify_graph(batch, W, screened);
+    const bool screened = stage_head(lanes, columns_in_all);
+    DecodeGraph& graph  = verify_graph(round, screened);
     const bool gated    = graph.executable.ready();
     if (!gated) {
         read_rows();
         publish_pinned_word(gate_ready(), word);
     }
     // A graphed commit's gate word goes up with the round's inputs (CommitGate).
-    const bool commit_early = commit_ahead(batch, W);
-    if (!c_.lossless) { stage_commit_gate(batch, W); }
+    const bool commit_early = commit_ahead(round);
+    if (!c_.lossless) { stage_commit_gate(round); }
     stage_miss_costs();
     upload_pinned(io_device_.p, io_host_.data(), io_layout_.ngram, s);
     upload_pinned(spec_device_.p, spec_host_.data(), 4ULL * spec_layout_.licensed, s);
     if (cpu_service_) { cpu_service_->wake(); } // its first request comes within this round
     settle_round(); // a deferred update precedes the next forward
     residency_->before_round(s, /*landing=*/true, /*walking=*/walk_.active);
-    replay(graph, [&] { verify_graph_body(batch, W, screened); });
-    if (gated) { read_behind_gate(lanes_[lanes[0]], word, io_prefix(batch * W) - io_layout_.ngram, read_rows); }
-    residency_->enqueue_route_download(s, batch * W);
+    replay(graph, [&] { verify_graph_body(round, screened); });
+    if (gated) { read_behind_gate(lanes_[lanes[0]], word, io_prefix(columns_in_all) - io_layout_.ngram, read_rows); }
+    residency_->enqueue_route_download(s, columns_in_all);
 
     // Acceptance on the device, from the logits plain decode samples (FP32, or BF16: design 16.5); the
     // constraints mask them in place.
-    Tensor logits = read_logits(batch * W);
-    Tensor target(spec_device(spec_layout_.target), DType::I32, {batch * W});
-    const bool constrained = stage_constraints(lanes, W);
+    Tensor logits = read_logits(columns_in_all);
+    Tensor target(spec_device(spec_layout_.target), DType::I32, {columns_in_all});
+    const bool constrained = stage_constraints(lanes, round);
     auto* configs          = static_cast<ops::SamplingConfig*>(host_configs_.data());
     bool all_sampled       = true;
     for (std::int32_t b = 0; b < batch; ++b) {
@@ -126,27 +160,33 @@ PendingBatch ProgramImpl::verify(std::span<const SequenceHandle> sequences, std:
     Tensor accepted(spec_device(spec_layout_.accepted), DType::I32, {batch});
     // A sampled row's DFlash2 drafts were drawn from the selector's laws: such a round verifies
     // by sparse rejection sampling with them (greedy rows' laws are one-hot, n-gram rows' copies
-    // one-hot too). A round of greedy rows drafted deterministically and takes the greedy Op.
-    bool dflash_sampled = false;
-    const bool drafted  = dflash_round_; // the round's commit may leave its cache update to the next proposal
-    if (std::exchange(dflash_round_, false)) {
+    // one-hot too). A round of greedy rows drafted deterministically and takes the greedy Op. A packed round takes the
+    // sparse Op, which knows its rows; it reads no greedy row's laws.
+    bool any_sampled   = false;
+    const bool drafted = dflash_round_; // the round's commit may leave its cache update to the next proposal
+    if (std::exchange(dflash_round_, false) || round.packed()) {
         for (std::int32_t b = 0; b < batch; ++b) {
-            dflash_sampled = dflash_sampled || lanes_[lanes[b]].sampling.temperature > 0.0F;
+            any_sampled = any_sampled || lanes_[lanes[b]].sampling.temperature > 0.0F;
         }
     }
     const bool sampled = std::exchange(mtp_sampled_round_, false);
-    const bool sparse  = sampled || dflash_sampled;
-    if (dflash_sampled) {
+    const bool laws    = any_sampled || round.packed();
+    const bool sparse  = sampled || laws;
+    if (laws) {
         constexpr std::int32_t C = ops::kSparseSpeculativeCandidates;
-        const auto [at_candidates, at_q] = dflash2_verify_planes(batch, K);
+        const auto [at_candidates, at_q] =
+            any_sampled ? dflash2_verify_planes(batch, K, drafts) : std::pair{dflash_io_.candidates, dflash_io_.q};
         Tensor candidates(dflash_device(at_candidates), DType::I32, {C, K, batch});
         Tensor q(dflash_device(at_q), DType::FP32, {C, K, batch});
+        std::optional<ops::PackedRows> packed;
+        if (round.packed()) { packed = packed_rows(batch, columns_in_all); }
         auto scope = work_->scope();
-        ops::speculative_accept_sparse_drafts(target.view({W, batch}), logits.view({vocab_, W, batch}), drafts,
+        ops::speculative_accept_sparse_drafts(packed ? target : target.view({W, batch}),
+                                              packed ? logits : logits.view({vocab_, W, batch}), drafts,
                                               candidates, q, extents, lengths, anchors, licensed, counts, accepted,
                                               token_domain_, static_cast<const ops::SamplingConfig*>(configs_.p),
                                               ops::SpeculativeAcceptExecutionEnvelope{.block_verification = options_.block_verification},
-                                              *work_, s);
+                                              *work_, s, packed ? &*packed : nullptr);
     } else if (sampled) {
         // Sampled drafts: each row's 16 candidates and q per verified position, [16, K, batch]: an
         // MTP row's from its draft steps, an n-gram row's one-hot at its copied token.
@@ -203,7 +243,7 @@ PendingBatch ProgramImpl::verify(std::span<const SequenceHandle> sequences, std:
     if (commit_early) {
         // The commit waits behind its gate (CommitGate); the host waits for the results only.
         results_ready_.record(s);
-        commit_graph(batch, W).executable.launch(s);
+        commit_graph(round).executable.launch(s);
         commit_gate_.pending = true;
         device_.flush(); // submitted while the verification still runs
         results_ready_.synchronize();
@@ -221,11 +261,13 @@ PendingBatch ProgramImpl::verify(std::span<const SequenceHandle> sequences, std:
         if (L < 1 || L > W || A != L - 1) { throw std::logic_error("Qwen4: acceptance returned an invalid extent"); }
         for (std::int32_t j = 0; j < W; ++j) {
             pending_tokens_[static_cast<std::size_t>(b * W + j)] = j < L ? licensed_host[b * W + j] : 0;
-            live_[static_cast<std::size_t>(b * W + j)]           = j <= A ? 1 : 0;
+        }
+        for (std::int32_t j = 0; j < round.count(b); ++j) {
+            live_[static_cast<std::size_t>(round.begin(b) + j)] = j <= A ? 1 : 0;
         }
         pending_counts_[b] = L;
         if (constrained) {
-            take_constraint_draws(lane, static_cast<std::size_t>(b * W),
+            take_constraint_draws(lane, static_cast<std::size_t>(round.begin(b)),
                                   std::span<const std::int32_t>(&pending_tokens_[static_cast<std::size_t>(b * W)],
                                                                 static_cast<std::size_t>(L)));
         }
@@ -285,9 +327,14 @@ PendingBatch ProgramImpl::verify(std::span<const SequenceHandle> sequences, std:
     for (std::int32_t b = 0; b < batch; ++b) {
         advanced = std::max<std::uint32_t>(advanced, static_cast<std::uint32_t>(pending_counts_[b]));
     }
-    defer_round(batch * W, advanced, true, W, std::span<const std::uint32_t>(lanes.data(), static_cast<std::size_t>(batch)),
-                drafted && !mtp_);
-    round_width_ = W;
+    std::array<std::uint32_t, kPackedColumns> call_lanes{}; // of the call's rows: a packed round's are its columns
+    for (std::int32_t r = 0; r < call_rows; ++r) {
+        call_lanes[static_cast<std::size_t>(r)] = static_cast<std::uint32_t>(host_lanes_[static_cast<std::size_t>(r)]);
+    }
+    defer_round(columns_in_all, advanced, true, round.packed() ? 1 : W,
+                std::span<const std::uint32_t>(call_lanes.data(), static_cast<std::size_t>(call_rows)), drafted && !mtp_);
+    round_width_   = W;
+    round_columns_ = round;
     runtime::ExecutionTiming timing;
     timing.submit_host_ns = elapsed_ns(start);
     for (std::int32_t b = 0; b < batch; ++b) {
@@ -308,7 +355,8 @@ CommitResult ProgramImpl::commit_verified(PendingBatch&& pending, std::span<cons
     const cudaStream_t s = device_.stream;
     const auto rows      = ContractAccess::rows(pending);
     const auto batch     = static_cast<std::int32_t>(rows.size());
-    const std::int32_t W = round_width_;
+    const std::int32_t W = round_width_; // the rows' stride in pending_tokens_
+    const RoundColumns round = round_columns_;
     CommitResult out;
     out.row_count = rows.size();
     std::array<ops::GdnReplayFoldRow, kMaximumConcurrency> fold_rows{};
@@ -322,9 +370,14 @@ CommitResult ProgramImpl::commit_verified(PendingBatch&& pending, std::span<cons
             throw std::logic_error("Qwen4: commit exceeds the licensed tokens");
         }
         commit[row] = k;
+        // A packed round's columns say themselves whether they commit (the drafter's context takes them as rows of one).
+        for (std::int32_t j = 0; round.packed() && j < round.count(row); ++j) {
+            commit[kPackedRows + round.begin(row) + j] = j < k ? 1 : 0;
+        }
     }
     const bool graphed = !c_.lossless;
-    if (graphed && (!commit_gate_.staged || commit_gate_.batch != batch || commit_gate_.width != W)) {
+    if (graphed && (!commit_gate_.staged || round.rows != batch || commit_gate_.round.packed() != round.packed() ||
+                    commit_gate_.round.first != round.first)) {
         throw std::logic_error("Qwen4: the commit gate is not this round's");
     }
     const bool launched = commit_gate_.pending;
@@ -374,7 +427,13 @@ CommitResult ProgramImpl::commit_verified(PendingBatch&& pending, std::span<cons
         commit_body(batch, W, std::span<const ops::GdnReplayFoldRow>(fold_rows.data(), static_cast<std::size_t>(batch)));
     } else if (!launched) {
         release_commit_gate();
-        replay(commit_graph(batch, W), [&] { commit_body(batch, W); });
+        replay(commit_graph(round), [&] {
+            if (round.packed()) {
+                packed_commit_body(batch, round.columns());
+            } else {
+                commit_body(batch, W);
+            }
+        });
     }
     // The drafter's catch-up on a stream of greater priority beside these commit kernels, with the next
     // round's drafts pre-drafted there (candidates §13 SR-01), measured within chance (removed 2026-10-28).
