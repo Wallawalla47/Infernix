@@ -1987,6 +1987,97 @@ void test_service_failure_reported() {
     std::printf("CPU miss service: a stopped service reports its failure\n");
 }
 
+// A device that gave up on a stalled service goes on sending (its round fails, its later layers' messages do not wait).
+// The recovery's reset leaves both message buffers empty and the service answering the next round, whether the service
+// had not taken a message yet (a later one is served, the skipped one's words stay) or was still serving one (it then
+// empties the buffer of a newer message, and waits for words that never come). The host plays the device here; the
+// service is held in its record provider.
+void test_service_reset_after_a_stall() {
+    struct Held final : moe::RecordProvider {
+        std::atomic<bool> hold{true}, taken{false};
+        const std::uint8_t* record = nullptr;
+        std::uint32_t demand(int, int) noexcept override {
+            taken.store(true);
+            while (hold.load()) { std::this_thread::sleep_for(std::chrono::microseconds(50)); }
+            return 0;
+        }
+        bool landed(std::uint32_t) const noexcept override { return true; }
+        const std::uint8_t* wait(std::uint32_t, std::uint32_t& status) noexcept override {
+            status = 0;
+            return record;
+        }
+        void done(std::uint32_t) noexcept override {}
+    };
+    const auto ensure = [](bool ok, const std::string& what) { check(ok, what.c_str()); };
+    std::mt19937 rng(521);
+    const fixtures::Expert expert = fixtures::random_expert(rng, false);
+    std::uint8_t* host            = nullptr;
+    cuda_check(cudaHostAlloc(reinterpret_cast<void**>(&host), moe::kRecordBytes, cudaHostAllocMapped), "cudaHostAlloc");
+    std::memcpy(host, expert.record.data(), moe::kRecordBytes);
+    const std::vector<moe::ExpertScales> scales{expert.scales};
+    std::vector<moe::CpuMissService::Layer> layers{{.records = host, .record_stride = moe::kRecordBytes, .scales = scales.data()}};
+    enum class Case { kSkipped, kOvertaken };
+    for (const Case which : {Case::kSkipped, Case::kOvertaken}) {
+        const std::string name = which == Case::kSkipped ? "a skipped message" : "an overtaken message";
+        Held provider;
+        provider.record = host;
+        moe::CpuMissService service(layers, {.workers = 2, .max_jobs = 2, .max_columns = 64, .cpus = {}, .records = &provider});
+        const infernix::ops::MoeCpuChannel channel = service.channel(0);
+        const auto x = fixtures::random_activations(rng, 2);
+        std::uint32_t last = 0;
+        // The next message, as the device writes one: `held` leaves its record to the provider.
+        const auto send = [&](int jobs, bool held) {
+            last                 = moe::next_request(last, true);
+            const int buffer     = moe::message_buffer(last);
+            moe::MissRequest& r  = channel.message[buffer];
+            std::memcpy(channel.message_x + static_cast<std::size_t>(buffer) * moe::kMessageColumns * moe::kHidden, x.data(),
+                        sizeof(std::uint16_t) * moe::kHidden * jobs);
+            r.layer = 0, r.jobs = jobs, r.tiered = held ? 1 : 0, r.a8 = 0, r.a16 = 0, r.columns = jobs;
+            for (int j = 0; j < jobs; ++j) {
+                r.record[j] = 0;
+                r.expert[j] = 0;
+                r.ncols[j]  = 1;
+                for (int c = 0; c < moe::kMaxCpuColumns; ++c) { r.column[j][c] = j; }
+            }
+            std::atomic_thread_fence(std::memory_order_seq_cst);
+            *reinterpret_cast<volatile std::uint32_t*>(&channel.request->sequence) = last;
+        };
+        const auto answered = [&](std::uint32_t sequence, std::chrono::milliseconds bound) {
+            const auto until = std::chrono::steady_clock::now() + bound;
+            while (*reinterpret_cast<const volatile std::uint32_t*>(channel.done) != sequence && std::chrono::steady_clock::now() < until) {
+                std::this_thread::yield();
+            }
+            return *reinterpret_cast<const volatile std::uint32_t*>(channel.done) == sequence;
+        };
+        send(2, true); // N, held inside the service
+        while (!provider.taken.load()) { std::this_thread::yield(); }
+        send(2, false);                                    // N + 1: the device gave up on N
+        if (which == Case::kOvertaken) { send(2, false); } // N + 2, into the buffer N is still read from
+        if (which == Case::kSkipped) { send(1, false); send(1, false); } // N + 3 serves the odd buffer with fewer jobs than N + 1 had
+        provider.hold.store(false);
+        std::this_thread::sleep_for(std::chrono::milliseconds(100)); // the service ends N and turns to the newest
+        ensure(service.reset(std::chrono::seconds(10)), name + ": the service resets");
+        const auto* words        = reinterpret_cast<const std::uint32_t*>(channel.message);
+        const auto* x_words      = reinterpret_cast<const std::uint32_t*>(channel.message_x);
+        const std::size_t count  = sizeof(moe::MissRequest) * moe::kMessageBuffers / sizeof(std::uint32_t);
+        const std::size_t x_count = sizeof(std::uint16_t) * moe::kHidden * moe::kMessageColumns * moe::kMessageBuffers / sizeof(std::uint32_t);
+        const auto missing = [](std::uint32_t word) { return word == moe::kMissingWord; };
+        ensure(std::all_of(words, words + count, missing) && std::all_of(x_words, x_words + x_count, missing),
+              name + ": both message buffers are empty after the reset");
+        // The next round: each buffer once, answered in time with the expert's output.
+        const auto want = cpu_column(expert, x.data(), moe::ExpertActivation::kA4);
+        for (int round = 0; round < 3; ++round) {
+            std::fill(const_cast<std::uint16_t*>(channel.y), const_cast<std::uint16_t*>(channel.y) + moe::kHidden, std::uint16_t{0xABCD});
+            send(1, false);
+            ensure(answered(last, std::chrono::seconds(5)) && std::equal(want.begin(), want.end(), channel.y),
+                  name + ": message " + std::to_string(round) + " after the reset is served");
+        }
+        ensure(service.failure().empty(), name + ": the service keeps serving");
+    }
+    cudaFreeHost(host);
+    std::printf("CPU miss service: a reset after a stall empties its channel\n");
+}
+
 // moe_route_pooled (the drafter pool) against its oracle: each column's selection is the
 // first top_k experts with a slot in the unrestricted order (descending logit, lower id first on ties; the logits
 // repeat values), ids their slots, weights and the shared gate the FP64 formula over the selected logits, demand
@@ -2454,6 +2545,7 @@ INFERNIX_OP_TEST(offloaded_moe_layer) {
             test_combine_wide(94080, 8, 4, 96, 311); // the 122B's fitted 94,592-token chunk at INT8 KV's waves
             test_service_column_bound();
             test_service_failure_reported();
+            test_service_reset_after_a_stall();
             test_shared_fetch(331); // a shared job beside every expert of a layer: 513 jobs through the fetch channel
         }
         test_layer(12, 1, 10, 7);  // decode: one column, ten experts

@@ -883,6 +883,7 @@ bool ProgramImpl::recover_after_failure() noexcept {
         deferred_.pending    = false; // the failed round's cache update
         device_.synchronize();
         clear_front_exchange();
+        if (cpu_service_ && !cpu_service_->reset()) { return false; }
         if (prefix_) {
             prefix_->drain();
             if (clear_prefix_on_release_) {

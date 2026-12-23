@@ -618,6 +618,7 @@ bool ProgramImpl::recover_after_failure() noexcept {
     if (offload) {
         offload->drop_round();
         failed_round = offload->engine().take_failed_round();
+        if (!offload->engine().reset_cpu_service()) { return false; }
     }
     // The lanes go first: each releases references into the index (its path, its pins, its snapshots), which a
     // rebuilt index no longer knows (a stale reference throws inside the lane's noexcept release). A lane of a

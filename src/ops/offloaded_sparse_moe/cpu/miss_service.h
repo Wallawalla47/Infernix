@@ -19,6 +19,7 @@
 #include "ops/offloaded_sparse_moe/cpu/record_provider.h"
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <mutex>
@@ -128,6 +129,14 @@ public:
     // high-resolution timer; Linux: a futex on the wake count). A spinning thread is not signalled:
     // it sees the count at its next check, so this costs no system call while the service is busy.
     void wake() const noexcept;
+    // After a failed round, with the device idle (every request it published is visible here): the service thread drops
+    // whatever request or message it still waits for, passes over those it never took and empties both message buffers, so
+    // the next round's messages meet the state miss_request.h promises. A device that gave up on a stalled service leaves
+    // messages the service never served, whose words a later message would be read with. Waits for the thread at most
+    // `bound`; false when it did not answer or has stopped: the channel is then unusable.
+    [[nodiscard]] bool reset(std::chrono::nanoseconds bound = kResetBound) noexcept;
+    // A round's own bound on an answer (kHeartbeatTimeoutNs * kHostAnswerBoundFactor).
+    static constexpr std::chrono::nanoseconds kResetBound = std::chrono::seconds(60);
     // The team's speed against the caller's reference rates (CpuSpeed): each request's experts with their records in
     // memory are timed as the team computes them (tier reads excluded). Before set_reference_rates, 1.
     void set_reference_rates(double expert_rate, double column_rate) noexcept { speed_.set_reference(expert_rate, column_rate); }
@@ -163,6 +172,8 @@ private:
     std::uint32_t* heartbeat_ = nullptr; // mapped, beside status_: advanced while the service thread lives
     std::uint32_t* sequence_ = nullptr; // device
     std::atomic<bool> stop_{false};
+    std::atomic<std::uint32_t> resets_wanted_{0}, resets_done_{0}; // reset(): asked for, and carried out by the thread
+    std::atomic<bool> stopped_{false};                             // the thread serves no more
     // wake() calls the service thread has not seen yet; on Linux also the futex word idle_wait sleeps on.
     mutable std::atomic<std::uint32_t> wakes_{0};
     static_assert(sizeof(std::atomic<std::uint32_t>) == sizeof(std::uint32_t) &&

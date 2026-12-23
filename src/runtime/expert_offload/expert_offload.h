@@ -277,6 +277,10 @@ public:
         return failed;
     }
 
+    // A failed round's recovery, with the device idle: the CPU service forgets what the round left in its channel
+    // (CpuMissService::reset). False when it cannot: no further round may use the experts.
+    [[nodiscard]] bool reset_cpu_service() noexcept { return cpu_service_ == nullptr || cpu_service_->reset(); }
+
     // A round as the route trace records it (ignored without a trace): its kind, `rows` rows of
     // `width` columns from `lanes` (one per row), and a prefill call's first position.
     struct TracedRound {

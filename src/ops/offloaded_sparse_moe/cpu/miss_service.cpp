@@ -239,6 +239,17 @@ void CpuMissService::idle_wait(std::uint32_t microseconds) noexcept {
     sleeping_.store(false, std::memory_order_relaxed);
 }
 
+bool CpuMissService::reset(std::chrono::nanoseconds bound) noexcept {
+    const std::uint32_t wanted = resets_wanted_.fetch_add(1, std::memory_order_acq_rel) + 1U;
+    const auto until           = std::chrono::steady_clock::now() + bound;
+    while (resets_done_.load(std::memory_order_acquire) != wanted) {
+        if (stopped_.load(std::memory_order_acquire) || std::chrono::steady_clock::now() >= until) { return false; }
+        wake();
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+    }
+    return true;
+}
+
 MoeCpuChannel CpuMissService::channel(int layer) const {
     MoeCpuChannel out;
     out.request     = request_;
@@ -281,6 +292,7 @@ void CpuMissService::serve() {
             text += what != nullptr && *what != '\0' ? what : "unknown exception";
         } catch (...) {}
         record_failure(text);
+        stopped_.store(true, std::memory_order_release);
         if (options_.on_failure) {
             try {
                 options_.on_failure(failure());
@@ -344,7 +356,11 @@ void CpuMissService::serve() {
         constexpr auto kIdleQuiet               = std::chrono::milliseconds(20);
         constexpr auto kIdleDeep                = std::chrono::milliseconds(1000);
         bool idle                               = false;
-        // Waits for a message's words in [p, p + bytes), which land in any order; false when the service stops first.
+        const auto reset_wanted = [&] {
+            return resets_wanted_.load(std::memory_order_acquire) != resets_done_.load(std::memory_order_relaxed);
+        };
+        // Waits for a message's words in [p, p + bytes), which land in any order; false when the service stops or is
+        // reset first (a message the device gave up on may never be whole).
         const auto landed = [&](const void* p, std::size_t bytes) {
             const auto* words = static_cast<const std::uint32_t*>(p);
             for (std::uint32_t looks = 1;; ++looks) {
@@ -355,7 +371,7 @@ void CpuMissService::serve() {
                 relax();
                 if (looks % 4096 == 0) {
                     *volatile_beat = ++beat;
-                    if (stop_.load(std::memory_order_acquire)) { return false; }
+                    if (stop_.load(std::memory_order_acquire) || reset_wanted()) { return false; }
                 }
             }
             std::atomic_thread_fence(std::memory_order_acquire);
@@ -395,6 +411,15 @@ void CpuMissService::serve() {
             std::memset(static_cast<void*>(&r.layer), 0xFF, kHeader);
         };
         while (!stop_.load(std::memory_order_acquire)) {
+            if (reset_wanted()) {
+                const std::uint32_t wanted = resets_wanted_.load(std::memory_order_acquire);
+                seen                       = *volatile_sequence;
+                std::memset(static_cast<void*>(message_), 0xFF, sizeof(MissRequest) * kMessageBuffers); // kMissingWord
+                std::memset(message_x_, 0xFF, x_column * kMessageColumns * kMessageBuffers);
+                std::atomic_thread_fence(std::memory_order_seq_cst);
+                resets_done_.store(wanted, std::memory_order_release);
+                continue;
+            }
             const std::uint32_t sequence = *volatile_sequence;
             *volatile_beat = ++beat;
             if (sequence == seen) {
@@ -420,7 +445,7 @@ void CpuMissService::serve() {
             const int buffer   = message_buffer(sequence);
             MissRequest& r     = message ? message_[buffer] : *request_;
             std::uint16_t* const x = message ? message_x_ + static_cast<std::size_t>(buffer) * kMessageColumns * hidden : x_;
-            if (message && !message_landed(r, x)) { break; }
+            if (message && !message_landed(r, x)) { continue; } // stopped or reset
             serving_layer        = r.layer;
             serving_jobs         = r.jobs;
             const Layer& layer   = layers_.at(static_cast<std::size_t>(r.layer));

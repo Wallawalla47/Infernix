@@ -26,7 +26,9 @@ inline constexpr int kMaxLandingSlots   = 32;  // landing frames of one call (Mo
 // words land in any order, the channel's `sequence` among them. The host fills a message it has served with kMissingWord, and
 // takes a word of the next one only when it holds something else; the device writes every word once and never that value.
 // Consecutive messages use the two buffers in turn. The host empties a buffer before it answers the next request, and the
-// device sends the one after that only behind this answer, so nothing is written to a buffer that is not empty.
+// device sends the one after that only behind this answer, so nothing is written to a buffer that is not empty. A device that
+// gave up waiting (kErrorHostSilent, kErrorHostStalled) breaks that: its call's failed round sends on, so the round's recovery
+// empties both buffers (CpuMissService::reset) before the next round.
 inline constexpr int kMessageColumns       = 32;
 inline constexpr int kMessageBuffers       = 2;
 inline constexpr std::uint32_t kMissingWord = 0xFFFFFFFFU;
