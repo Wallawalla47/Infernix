@@ -1,5 +1,6 @@
 #include "serve/score.h"
 
+#include "infernix/types/score.h"
 #include "serve/ablation_gate_json.h"
 #include "serve/openai_chat.h"
 #include "serve/request_validation.h"

@@ -4,7 +4,7 @@
 // object, written to FILE, and the process's exit status. The key names are a consumer contract: the
 // launcher reads them (docs/serving.md, "Sizing a start without loading").
 
-#include "infernix/types.h"
+#include "infernix/types/memory.h"
 
 #include <string>
 #include <string_view>

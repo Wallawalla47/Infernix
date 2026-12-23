@@ -9,7 +9,8 @@
 //
 // The Program owns the cache, its lanes and their pins; it calls settle() once a released lane's pins are dropped.
 
-#include "infernix/types.h"
+#include "infernix/types/cancellation.h"
+#include "infernix/types/diagnostics.h"
 #include "runtime/prefix_cache/paged_cache.h"
 #include "runtime/prefix_cache/paused_captures.h"
 #include "runtime/prefix_cache/persist_result.h"

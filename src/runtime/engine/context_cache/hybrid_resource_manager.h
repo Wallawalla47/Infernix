@@ -1,6 +1,6 @@
 #pragma once
 
-#include "infernix/types.h"
+#include "infernix/types/stats.h"
 #include "runtime/contract/resources.h"
 
 #include <algorithm>

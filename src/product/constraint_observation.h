@@ -1,6 +1,6 @@
 #pragma once
 
-#include "infernix/types.h"
+#include "infernix/types/generation.h"
 #include <nlohmann/json.hpp>
 
 namespace infernix::product {

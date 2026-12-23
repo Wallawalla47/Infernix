@@ -1,7 +1,7 @@
 #pragma once
 
 #include "core/transfer_work.h"
-#include "infernix/types.h"
+#include "infernix/types/stats.h"
 #include "runtime/contract/resources.h"
 
 #include <array>

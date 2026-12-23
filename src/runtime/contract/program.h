@@ -1,6 +1,8 @@
 #pragma once
 
-#include "infernix/types.h"
+#include "infernix/types/cancellation.h"
+#include "infernix/types/generation.h"
+#include "infernix/types/memory.h"
 
 #include <concepts>
 #include <cstdint>

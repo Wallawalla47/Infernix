@@ -3,6 +3,7 @@
 // OpenAI Chat Completions wire adapter. Parsing produces one protocol envelope plus an executable
 // GenerationRequest; response builders consume protocol-neutral GenerationOutcome values.
 
+#include "infernix/types/generation.h"
 #include "serve/request.h"
 #include "serve/request_json.h"
 

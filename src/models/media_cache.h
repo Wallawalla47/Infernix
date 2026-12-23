@@ -10,7 +10,8 @@
 //   static bool producer_error(const std::exception_ptr&) noexcept; // an error of the producing request, not the media
 
 #include "core/host_worker_pool.h"
-#include "infernix/types.h"
+#include "infernix/types/cancellation.h"
+#include "infernix/types/prompt.h"
 
 #include <algorithm>
 #include <chrono>

@@ -11,7 +11,7 @@
 #include "core/layout.h"
 #include "core/paged_kv_cache.h"
 #include "core/vmm_arena.h"
-#include "infernix/types.h"
+#include "infernix/types/diagnostics.h"
 #include "runtime/expert_offload/elastic_frames.h"
 #include "runtime/prefix_cache/prefix_index.h"
 

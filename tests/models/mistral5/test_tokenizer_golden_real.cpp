@@ -11,6 +11,7 @@
 //
 // The golden belongs to one tekken.json (its byte count is recorded); another file skips.
 
+#include "infernix/types/basic.h"
 #include "distribution.h"
 #include "real_test_env.h"
 #include "text/tokenizer.h"
@@ -25,6 +26,7 @@
 #include <iostream>
 #include <span>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <vector>
 

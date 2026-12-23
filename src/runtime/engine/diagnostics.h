@@ -1,8 +1,9 @@
 #pragma once
 
-#include "infernix/types.h"
+#include "infernix/types/diagnostics.h"
 
 #include <cstdarg>
+#include <cstddef>
 #include <cstdio>
 #include <exception>
 #include <string>

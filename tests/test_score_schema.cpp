@@ -1,5 +1,6 @@
 // /v1/score protocol: all-or-nothing validation, the explicit chat-template choice and the response
 // shape. No Engine: the scores themselves come from Engine::score_tokens (perplexity's path).
+#include "infernix/types/score.h"
 #include "models/score_logits.h"
 #include "serve/score.h"
 

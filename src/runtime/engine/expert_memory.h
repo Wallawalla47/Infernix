@@ -7,7 +7,8 @@
 // places the experts in RAM or in the SSD tier, and the VRAM check before the weights are read.
 
 #include "core/vram_budget.h"
-#include "infernix/types.h"
+#include "infernix/types/diagnostics.h"
+#include "infernix/types/options.h"
 #include "runtime/expert_offload/memory_plan.h"
 
 #include <cstdint>

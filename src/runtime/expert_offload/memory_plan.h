@@ -11,7 +11,7 @@
 #include "core/host_memory.h"
 #include "core/page_lock_limit.h"
 #include "core/vram_budget.h"
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
 
 #include <cstddef>
 #include <cstdint>

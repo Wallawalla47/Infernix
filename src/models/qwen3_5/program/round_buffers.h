@@ -6,7 +6,8 @@
 #include "infernix/ops/speculative_round.h"
 #include "infernix/ops/speculative_tree.h"
 #include "infernix/ops/token_constraint.h"
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
+#include "infernix/types/choices.h"
 #include "models/qwen3_5/program/prompt_readout.h"
 
 #include <algorithm>

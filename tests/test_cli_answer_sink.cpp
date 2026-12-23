@@ -1,3 +1,5 @@
+#include "infernix/types/prompt.h"
+#include "infernix/types/request.h"
 #include "answer_sink.h"
 #include "test_temp_path.h"
 

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "infernix/types.h"
+#include "infernix/types/options.h"
 
 #include <array>
 #include <chrono>

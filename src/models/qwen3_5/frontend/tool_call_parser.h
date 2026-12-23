@@ -1,5 +1,7 @@
 #pragma once
 
+#include "infernix/types/generation.h"
+#include "infernix/types/prompt.h"
 #include "models/qwen3_5/frontend/tool_contract.h"
 
 #include <array>

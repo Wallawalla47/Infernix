@@ -8,6 +8,7 @@
 // itself, so request lowering restores it from the returned block. A signature without the Infernix
 // marker stays non-semantic transport metadata.
 
+#include "infernix/types/generation.h"
 #include "serve/citations.h"
 #include "serve/request.h"
 #include "serve/request_json.h"

@@ -10,7 +10,7 @@
 // This is the state machine only: platform code delivers events with the current time, calls
 // expire() when the pending deadline passes, and supplies the console and process actions.
 
-#include "infernix/types.h"
+#include "infernix/types/cancellation.h"
 #include "serve/operational_log.h"
 
 #include <chrono>

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "infernix/types.h"
+#include "infernix/types/diagnostics.h"
 #include "runtime/expert_offload/ram_monitor.h"
 #include "runtime/prefix_cache/host_slab_store.h"
 

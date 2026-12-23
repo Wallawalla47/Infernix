@@ -2,7 +2,7 @@
 
 // Two small rules of the Engine's request path that more than one site applies (candidates RX-451, RX-452).
 
-#include "infernix/types.h"
+#include "infernix/types/generation.h"
 #include "runtime/contract/execution.h"
 
 #include <chrono>

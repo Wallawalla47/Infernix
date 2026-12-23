@@ -10,7 +10,7 @@
 // holds (vision, a proposal head, a drafter) stays the launcher's own question. The kinds: model_kinds.h.
 
 #include "infernix/model_kinds.h"
-#include "infernix/types.h"
+#include "infernix/types/options.h"
 
 #include <cstdint>
 #include <span>

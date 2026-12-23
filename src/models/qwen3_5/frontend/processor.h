@@ -5,7 +5,9 @@
 
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
+#include "infernix/types/cancellation.h"
+#include "infernix/types/prompt.h"
 
 #include <array>
 #include <cstddef>

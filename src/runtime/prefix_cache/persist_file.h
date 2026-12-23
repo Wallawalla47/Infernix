@@ -1,7 +1,8 @@
 #pragma once
 
 #include "core/startup.h"
-#include "infernix/types.h"
+#include "infernix/types/cancellation.h"
+#include "infernix/types/diagnostics.h"
 #include "runtime/prefix_cache/persist_result.h"
 #include "runtime/prefix_cache/prefix_index.h"
 #include "runtime/prefix_cache/ssd_tier.h"

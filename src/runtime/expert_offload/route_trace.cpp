@@ -1,5 +1,6 @@
 #include "runtime/expert_offload/route_trace.h"
 
+#include "infernix/types/choices.h"
 #include <array>
 #include <atomic>
 #include <cstring>

@@ -16,7 +16,8 @@
 // Tool policies (constrained-decoding.md §4.3): auto ends with the answer or with calls, required and named choices with
 // calls, none with the answer; parallel false allows one call.
 
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
+#include "infernix/types/request.h"
 #include "models/muse_glimmer/frontend/output_session.h"
 #include "text/grammar.h"
 

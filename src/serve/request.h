@@ -2,7 +2,9 @@
 
 #include "product/media_acquire/source.h"
 
-#include <infernix/types.h>
+#include "infernix/types/basic.h"
+#include "infernix/types/prompt.h"
+#include "infernix/types/request.h"
 
 // Internal, wire-format-independent representation of a generation request.
 //

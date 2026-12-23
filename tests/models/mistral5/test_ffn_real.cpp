@@ -3,6 +3,8 @@
 #include "infernix/ops/clamped_relu2.h"
 #include "real_matrix.h"
 
+#include <utility>
+
 namespace {
 
 Word activate(double input, bool routed = false) {

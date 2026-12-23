@@ -2,7 +2,7 @@
 
 #include <string>
 #include <string_view>
-#include "infernix/types.h"
+#include "infernix/types/request.h"
 
 namespace xgrammar {
 class Grammar;

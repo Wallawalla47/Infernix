@@ -7,6 +7,7 @@
 //
 // What every family has is in EngineProgramContract (program.h) instead.
 
+#include "infernix/types/score.h"
 #include "runtime/contract/execution.h"
 #include "runtime/contract/request.h"
 

@@ -19,6 +19,7 @@
 #include <exception>
 #include <optional>
 #include <string>
+#include <utility>
 
 using namespace infernix;
 using namespace infernix::models::qwen4;

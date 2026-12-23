@@ -13,7 +13,10 @@
 // itself. A constrained turn's matcher (constraints.h) reads the same tokens in the same transactions: a round's
 // preview advances it, its commit confirms it and its discard rolls it back.
 
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
+#include "infernix/types/generation.h"
+#include "infernix/types/prompt.h"
+#include "infernix/types/request.h"
 #include "models/published_output.h"
 #include "runtime/contract/request.h"
 

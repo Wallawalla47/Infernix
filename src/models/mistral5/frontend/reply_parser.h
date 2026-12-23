@@ -19,7 +19,9 @@
 //
 // The parser is a value: a round's preview steps a copy and commits it by assignment.
 
-#include "infernix/types.h"
+#include "infernix/types/generation.h"
+#include "infernix/types/prompt.h"
+#include "infernix/types/request.h"
 
 #include <cstdint>
 #include <memory>

@@ -14,7 +14,7 @@
 //
 // A chain (`chain`) has one child a node, the likeliest: for a lane whose masks follow one line of text.
 
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
 
 #include <algorithm>
 #include <array>

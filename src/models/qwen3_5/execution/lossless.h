@@ -9,7 +9,6 @@
 #include "core/layout.h"
 #include "core/paged_kv_cache.h"
 #include "core/tensor.h"
-#include "infernix/types.h"
 #include "models/qwen3_5/config.h"
 #include "models/qwen3_5/execution/offloaded_moe.h"
 #include "models/qwen3_5/execution/parameters.h"

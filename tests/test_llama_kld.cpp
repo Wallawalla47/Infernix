@@ -2,6 +2,7 @@
 // evaluation of their definitions: the base row's log-probabilities, each position's KL over the base tokens
 // above -16, the target's NLL and probability change, the top-token rule, and the summary's lines.
 
+#include "infernix/types/basic.h"
 #include "llama_kld.h"
 #include "test_temp_path.h"
 
@@ -18,6 +19,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {

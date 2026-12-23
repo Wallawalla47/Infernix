@@ -5,7 +5,7 @@
 // line; the request JSONL records it whole.
 
 #include "infernix/engine.h"
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
 
 #include <cstddef>
 #include <cstdint>

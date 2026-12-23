@@ -3,7 +3,8 @@
 // A round's published text and the stop strings over it, shared by the output sessions of Inkling 2, Mistral 5 and Muse
 // Glimmer. A session decides which channel a token's text goes to; this decides what of it may be published.
 
-#include "infernix/types.h"
+#include "infernix/types/generation.h"
+#include "infernix/types/request.h"
 
 #include <array>
 #include <cstddef>

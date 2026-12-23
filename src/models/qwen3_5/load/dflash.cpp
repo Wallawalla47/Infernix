@@ -1,5 +1,7 @@
 #include "models/qwen3_5/load/bindings.h"
 
+#include <utility>
+
 namespace infernix::models::qwen3_5::loading {
 
 DraftWeights bind_draft(Bindings& b, const DraftConfig& config, const TextConfig& target,

@@ -7,7 +7,7 @@
 // frames and give them back.
 
 #include "core/vram_budget.h"
-#include "infernix/types.h"
+#include "infernix/types/diagnostics.h"
 #include "runtime/expert_offload/expert_residency.h"
 #include "runtime/expert_offload/memory_plan.h"
 #include "runtime/expert_offload/vram_monitor.h"

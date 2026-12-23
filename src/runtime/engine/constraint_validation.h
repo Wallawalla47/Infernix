@@ -3,7 +3,8 @@
 // The public checks of a TokenConstraint (include/infernix/types.h): Engine::submit runs them before it answers a
 // request, a zero-output one included.
 
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
+#include "infernix/types/request.h"
 
 #include <algorithm>
 #include <cstdint>

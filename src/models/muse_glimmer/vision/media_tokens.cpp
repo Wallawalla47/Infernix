@@ -1,5 +1,6 @@
 #include "models/muse_glimmer/vision/media_tokens.h"
 
+#include "infernix/types/prompt.h"
 #include <cstddef>
 #include <cstdint>
 #include <cstring>

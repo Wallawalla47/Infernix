@@ -1,6 +1,9 @@
 #pragma once
 
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
+#include "infernix/types/cancellation.h"
+#include "infernix/types/prompt.h"
+#include "infernix/types/request.h"
 #include "models/muse_glimmer/vision/prompt_media.h"
 #include "models/muse_glimmer/frontend/output_session.h"
 #include "runtime/prefix_cache/tap_planner.h"

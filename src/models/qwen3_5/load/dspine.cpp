@@ -1,5 +1,7 @@
 #include "models/qwen3_5/load/bindings.h"
 
+#include <utility>
+
 // The code bridge of a standalone DSpine drafter (docs/maintainer/dspine.md, "The artifact"): its
 // projection [3R, C] (the gate, predecessor-gate and value rows, one below the other), the gate's
 // bias [R], each layer's read [C, H] and write [H, R], the last write transposed [R, H], and every

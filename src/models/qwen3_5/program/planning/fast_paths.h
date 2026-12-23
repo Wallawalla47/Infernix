@@ -3,7 +3,9 @@
 #include "models/qwen3_5/model.h"
 #include "models/qwen3_5/program/speculative/dflash_width_policy.h"
 #include "infernix/ops/linear.h"
-#include "infernix/types.h"
+#include "infernix/types/choices.h"
+#include "infernix/types/fast_path.h"
+#include "infernix/types/options.h"
 
 #include <cstdint>
 #include <functional>

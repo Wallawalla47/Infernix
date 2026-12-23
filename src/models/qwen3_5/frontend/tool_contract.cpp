@@ -1,4 +1,5 @@
 #include "models/qwen3_5/frontend/tool_contract.h"
+#include "infernix/types/prompt.h"
 #include "models/output_text.h"
 #include "text/json_schema.h"
 #include "text/json_input.h"

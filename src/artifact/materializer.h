@@ -7,7 +7,8 @@
 #include "core/evictable_weight_pool.h"
 #include "core/host_memory.h"
 #include "core/weight_view.h"
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
+#include "infernix/types/diagnostics.h"
 
 #include <filesystem>
 #include <memory>

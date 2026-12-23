@@ -1,3 +1,10 @@
+#include "infernix/types/basic.h"
+#include "infernix/types/choices.h"
+#include "infernix/types/generation.h"
+#include "infernix/types/memory.h"
+#include "infernix/types/options.h"
+#include "infernix/types/request.h"
+#include "infernix/types/stats.h"
 #include "infernix_bench_support.h"
 
 #include "bench_io.h"

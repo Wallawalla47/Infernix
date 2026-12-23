@@ -16,7 +16,8 @@
 
 #include "artifact/reader.h"
 #include "core/vram_budget.h"
-#include "infernix/types.h"
+#include "infernix/types/choices.h"
+#include "infernix/types/options.h"
 #include "models/registry.h"
 #include "models/load_options.h"
 

@@ -1,6 +1,8 @@
 #pragma once
 
-#include "infernix/types.h"
+#include "infernix/types/diagnostics.h"
+#include "infernix/types/prompt.h"
+#include "infernix/types/stats.h"
 
 #include <memory>
 #include <string_view>

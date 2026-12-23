@@ -1,3 +1,7 @@
+#include "infernix/types/basic.h"
+#include "infernix/types/choices.h"
+#include "infernix/types/fast_path.h"
+#include "infernix/types/options.h"
 #include "test_temp_path.h"
 #include "options.h"
 

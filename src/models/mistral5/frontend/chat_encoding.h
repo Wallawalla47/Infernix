@@ -27,7 +27,7 @@
 // (python_json.h). A request the reference refuses throws ChatEncodingError with the reference's reason. Not ported:
 // the Draft 7 validation of tool parameter and response schemas (an invalid schema is rendered here, refused there).
 
-#include "infernix/types.h"
+#include "infernix/types/prompt.h"
 #include "models/mistral5/frontend/image.h"
 #include "text/tokenizer.h"
 

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "infernix/types.h"
+#include "infernix/types/prompt.h"
 
 #include <filesystem>
 #include <string>

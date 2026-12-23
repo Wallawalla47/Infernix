@@ -1,7 +1,10 @@
 #pragma once
 
 #include "core/device.h"
-#include "infernix/types.h"
+#include "infernix/types/memory.h"
+#include "infernix/types/prompt.h"
+#include "infernix/types/score.h"
+#include "infernix/types/stats.h"
 #include "runtime/contract/program_features.h"
 #include "runtime/engine/kv_capacity.h"
 

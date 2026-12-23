@@ -12,7 +12,10 @@
 // (unless ThinkingControlOptions::end_turn_in_thinking) and [/THINK] is the close; [TOOL_CALLS] keeps its probability
 // (the reference's parser ends reasoning at it). Once a budget is used up, [THINK] takes none for the rest of the turn.
 
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
+#include "infernix/types/generation.h"
+#include "infernix/types/prompt.h"
+#include "infernix/types/request.h"
 #include "models/mistral5/frontend/reply_parser.h"
 #include "models/published_output.h"
 #include "runtime/contract/request.h"

@@ -1,3 +1,4 @@
+#include "infernix/types/prompt.h"
 #include "models/muse_glimmer/vision/media_tokens.h"
 
 #include <array>

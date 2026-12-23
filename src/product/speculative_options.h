@@ -1,6 +1,8 @@
 #pragma once
 
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
+#include "infernix/types/choices.h"
+#include "infernix/types/options.h"
 
 #include <algorithm>
 #include <cstdint>

@@ -1,7 +1,7 @@
 #pragma once
 
 #include "models/q8_weights.h"
-#include "infernix/types.h"
+#include "infernix/types/choices.h"
 
 #include <initializer_list>
 #include <string>

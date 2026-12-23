@@ -8,7 +8,9 @@
 // Host work, at most once a binding or a prompt call: no decode round comes here.
 
 #include "core/paged_kv_cache.h"
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
+#include "infernix/types/generation.h"
+#include "infernix/types/options.h"
 #include "runtime/prefix_cache/cache_ledger.h"
 #include "runtime/prefix_cache/paged_cache.h"
 #include "runtime/prefix_cache/prefix_holds.h"

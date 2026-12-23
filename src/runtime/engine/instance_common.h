@@ -9,7 +9,8 @@
 #include "artifact/framing.h"
 #include "artifact/materializer.h"
 #include "artifact/reader.h"
-#include "infernix/types.h"
+#include "infernix/types/options.h"
+#include "infernix/types/stats.h"
 #include "models/ablate/binding.h"
 #include "runtime/prefix_cache/persist_result.h"
 

@@ -1,6 +1,6 @@
 #pragma once
 
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
 
 #include <array>
 #include <cstddef>

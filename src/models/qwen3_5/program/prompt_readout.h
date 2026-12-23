@@ -11,7 +11,9 @@
 // every field is the bits the separate projection gave. A lane that did not run the head (a group's row, an ablation
 // cut) leaves the slot unenqueued and the Program reads its readout the separate way.
 
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
+#include "infernix/types/generation.h"
+#include "infernix/types/request.h"
 
 #include <atomic>
 #include <cstddef>

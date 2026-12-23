@@ -11,6 +11,7 @@
 #include <iostream>
 #include <map>
 #include <optional>
+#include <utility>
 
 namespace infernix::test {
 void materialization_cuda_errors(DeviceContext& device);

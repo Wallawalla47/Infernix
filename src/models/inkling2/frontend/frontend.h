@@ -13,7 +13,10 @@
 // refuses what later milestones add: video, continuing a final assistant message, the next-turn history prefill and the
 // reasoning-loop guard.
 
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
+#include "infernix/types/cancellation.h"
+#include "infernix/types/prompt.h"
+#include "infernix/types/request.h"
 #include "models/inkling2/frontend/image.h"
 #include "models/inkling2/frontend/output_session.h"
 #include "models/inkling2/model.h"

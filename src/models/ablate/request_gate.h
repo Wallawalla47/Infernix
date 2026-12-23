@@ -5,7 +5,7 @@
 // the stock prefill's probes, reported when it ends. Where a model reads its gate rows, how its prefill reaches a turn's
 // end and how it restarts a cut request stay the model's.
 
-#include "infernix/types.h"
+#include "infernix/types/generation.h"
 #include "models/ablate/gate.h"
 
 #include <cstddef>

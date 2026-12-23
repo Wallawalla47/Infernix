@@ -3,6 +3,7 @@
 #include "artifact/views.h"
 
 #include <cmath>
+#include <utility>
 
 namespace infernix::models::qwen3_5::loading {
 

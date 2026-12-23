@@ -18,7 +18,10 @@
 // each request's long-side cap and the image budget (image.h's request_grid). prepare then decodes each in encoded
 // order, which is not the request's when a turn's tool results are reordered, and keys the prefix cache by its pixels.
 
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
+#include "infernix/types/cancellation.h"
+#include "infernix/types/prompt.h"
+#include "infernix/types/request.h"
 #include "models/mistral5/frontend/chat_encoding.h"
 #include "models/mistral5/frontend/constraints.h"
 #include "models/mistral5/frontend/output_session.h"

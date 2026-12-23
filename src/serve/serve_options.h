@@ -1,6 +1,10 @@
 #pragma once
 
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
+#include "infernix/types/choices.h"
+#include "infernix/types/fast_path.h"
+#include "infernix/types/options.h"
+#include "infernix/types/request.h"
 #include "product/config/config_file.h"
 #include "product/launch_model_limits.h"
 #include "product/logging/logging.h"

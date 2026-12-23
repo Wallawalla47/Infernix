@@ -2,7 +2,8 @@
 
 #include "core/weight.h"
 #include "models/qwen4/execution/fast_path_flags.h"
-#include "infernix/types.h"
+#include "infernix/types/fast_path.h"
+#include "infernix/types/options.h"
 
 #include <cstddef>
 #include <string>

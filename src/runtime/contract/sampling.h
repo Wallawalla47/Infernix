@@ -1,7 +1,7 @@
 #pragma once
 
 #include "infernix/model_kinds.h"
-#include "infernix/types.h"
+#include "infernix/types/request.h"
 
 namespace infernix::runtime {
 

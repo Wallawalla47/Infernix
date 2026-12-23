@@ -4,7 +4,8 @@
 // n-gram drafting: normalize_inkling2_options keeps the archive's bytes 0, so the Engine never constructs one and
 // PreparedPrompt::bind_ngram binds nothing.
 
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
+#include "infernix/types/generation.h"
 
 #include <cstddef>
 #include <cstdint>

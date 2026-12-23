@@ -9,7 +9,7 @@
 // (OwnedMedia::image_max_long_side, OpenAI's detail 'low' = 512) downscales the same way first: to the whole cells
 // whose longer side is at most the cap, the aspect kept.
 
-#include "infernix/types.h"
+#include "infernix/types/prompt.h"
 #include "models/inkling2/config.h"
 
 #include <cstdint>

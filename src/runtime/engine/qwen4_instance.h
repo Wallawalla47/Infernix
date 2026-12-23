@@ -8,7 +8,9 @@
 #include "models/qwen4/execution/parameters.h"
 #include "models/qwen4/model.h"
 #include "models/qwen4/program/program.h"
-#include "infernix/types.h"
+#include "infernix/types/memory.h"
+#include "infernix/types/options.h"
+#include "infernix/types/stats.h"
 #include "runtime/contract/resources.h"
 #include "runtime/engine/model_shelf.h"
 

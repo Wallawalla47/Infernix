@@ -4,7 +4,8 @@
 // old and new text) copies the lines without the numbers: a copy from the prompt ends at every line. The listings without
 // their numbers are copy sources of their own, never part of the prompt.
 
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
+#include "infernix/types/prompt.h"
 
 #include <nlohmann/json.hpp>
 

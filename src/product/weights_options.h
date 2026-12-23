@@ -1,6 +1,6 @@
 #pragma once
 
-#include "infernix/types.h"
+#include "infernix/types/choices.h"
 
 #include <stdexcept>
 #include <string>

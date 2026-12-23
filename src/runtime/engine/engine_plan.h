@@ -8,7 +8,9 @@
 
 #include "core/host_memory.h"
 #include "core/vram_budget.h"
-#include "infernix/types.h"
+#include "infernix/types/choices.h"
+#include "infernix/types/memory.h"
+#include "infernix/types/options.h"
 #include "runtime/contract/resources.h"
 
 #include <cstddef>

@@ -13,7 +13,7 @@
 #include "core/tensor.h"
 #include "infernix/ops/sampling.h"
 #include "infernix/ops/speculative_tree.h"
-#include "infernix/types.h"
+#include "infernix/types/choices.h"
 #include "models/dflash2/backbone.h"
 #include "models/qwen4/config.h"
 #include "models/qwen4/execution/parameters.h"

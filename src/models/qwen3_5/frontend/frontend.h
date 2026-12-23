@@ -1,6 +1,9 @@
 #pragma once
 
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
+#include "infernix/types/cancellation.h"
+#include "infernix/types/prompt.h"
+#include "infernix/types/request.h"
 #include "runtime/speculative/ngram.h"
 #include "models/qwen3_5/frontend/output_session.h"
 #include "models/registry.h"
@@ -9,6 +12,7 @@
 #include <array>
 #include <cstddef>
 #include <cstdint>
+#include <filesystem>
 #include <memory>
 #include <span>
 #include <string>

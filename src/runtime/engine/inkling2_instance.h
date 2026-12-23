@@ -5,7 +5,9 @@
 
 #include "artifact/reader.h"
 #include "core/vram_budget.h"
-#include "infernix/types.h"
+#include "infernix/types/memory.h"
+#include "infernix/types/options.h"
+#include "infernix/types/stats.h"
 #include "models/inkling2/execution/parameters.h"
 #include "models/inkling2/frontend/frontend.h"
 #include "models/inkling2/model.h"

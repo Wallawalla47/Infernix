@@ -3,7 +3,8 @@
 // A turn's grammar matcher as an output session drives it, shared by every family: it takes a round's accepted tokens
 // tentatively with the round's preview, keeps them at its commit and drops them at its discard. Empty for a free turn.
 
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
+#include "infernix/types/generation.h"
 #include "runtime/contract/request.h"
 
 #include <cstddef>

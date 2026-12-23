@@ -8,6 +8,7 @@
 #include <map>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 // Automatic DFlash2 tree widths (TreeWidthController): exact same-text gains of every narrower

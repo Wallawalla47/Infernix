@@ -12,7 +12,7 @@
 // log-probability being s * c + m (codes are 0 for logits more than 16 below the maximum), padded to an even
 // count. All native-endian, as llama.cpp writes it.
 
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
 
 #include <nlohmann/json.hpp>
 

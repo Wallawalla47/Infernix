@@ -5,7 +5,7 @@
 // (rendered null) when no turn's score was finite; `turn` the user turn whose score cut the request (its index among the
 // prompt's user messages), or null.
 
-#include "infernix/types.h"
+#include "infernix/types/generation.h"
 
 namespace infernix::serve {
 

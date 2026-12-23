@@ -1,6 +1,8 @@
 #pragma once
 
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
+#include "infernix/types/generation.h"
+#include "infernix/types/request.h"
 #include <atomic>
 #include <cstdint>
 #include <optional>

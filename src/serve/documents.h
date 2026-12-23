@@ -23,7 +23,7 @@
 // checks exactly. Bytes are bounded by the request body and media budgets. kPdfMaximumPages bounds only the PDFium
 // work a request can ask for before that check (about 1 ms a page for text).
 
-#include "infernix/types.h"
+#include "infernix/types/prompt.h"
 #include "media/pdf/pdf.h"
 #include "product/media_acquire/source.h"
 #include "serve/citations.h"

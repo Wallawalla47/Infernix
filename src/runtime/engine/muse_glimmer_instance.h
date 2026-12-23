@@ -5,7 +5,9 @@
 
 #include "artifact/binder.h"
 #include "artifact/reader.h"
-#include "infernix/types.h"
+#include "infernix/types/memory.h"
+#include "infernix/types/options.h"
+#include "infernix/types/stats.h"
 #include "models/muse_glimmer/execution/trunk.h"
 #include "models/muse_glimmer/frontend/frontend.h"
 #include "models/muse_glimmer/program/program.h"

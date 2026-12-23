@@ -16,7 +16,8 @@
 // RGB PNG's tRNS colour becomes transparency here (Pillow keeps an RGB image as it is); 16-bit and CMYK sources follow
 // the decoder's conversions, not Pillow's.
 
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
+#include "infernix/types/prompt.h"
 #include "models/mistral5/config.h"
 
 #include <cstdint>

@@ -1,5 +1,8 @@
 #pragma once
 
+#include "infernix/types/memory.h"
+#include "infernix/types/score.h"
+#include "infernix/types/stats.h"
 #include "core/decode_graph.h"
 #include "core/pinned_upload.h"
 

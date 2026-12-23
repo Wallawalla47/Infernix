@@ -51,6 +51,7 @@
 #include <windows.h>
 #else
 #include <csignal>
+#include <utility>
 #include <sys/wait.h>
 #include <unistd.h>
 #endif

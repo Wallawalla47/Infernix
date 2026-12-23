@@ -3,7 +3,7 @@
 // --dynamic-ablation on the Qwen chat templates (Qwen3.8-27B, Qwen3.8-Flash-Next, Qwen4-35B-A3B; docs/ablate.md): where
 // a prompt's user messages end, and the decision table's key of the prompt through each.
 
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
 
 #include <algorithm>
 #include <cstdint>

@@ -12,7 +12,6 @@
 #include "infernix/ops/inkling2_attention.h"
 #include "core/layout.h"
 #include "core/paged_kv_cache.h"
-#include "infernix/types.h"
 #include "models/muse_glimmer/execution/target_attention_mma.h"
 #include "models/muse_glimmer/geometry.h"
 

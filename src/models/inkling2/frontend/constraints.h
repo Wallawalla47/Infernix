@@ -24,7 +24,8 @@
 // with the calls, if any; required and named choices allow thinking blocks, then calls; none allows no call; parallel
 // false allows one call. With a JSON content constraint, auto allows the answer or the calls, required the calls.
 
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
+#include "infernix/types/request.h"
 #include "models/inkling2/frontend/output_session.h"
 #include "text/grammar.h"
 

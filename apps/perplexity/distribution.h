@@ -5,7 +5,8 @@
 // KL divergence from them.
 
 #include "evaluation.h"
-#include "infernix/types.h"
+#include "infernix/types/basic.h"
+#include "infernix/types/score.h"
 
 #include <nlohmann/json.hpp>
 

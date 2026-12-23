@@ -15,6 +15,7 @@
 //    against their top tokens; a token dump is written through a staged file; one physical document is one corpus
 //    stream; the report's files and the corpus documents are outputs' collisions.
 
+#include "infernix/types/basic.h"
 #include "corpus.h"
 #include "output_paths.h"
 
@@ -31,6 +32,7 @@
 #include <random>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {

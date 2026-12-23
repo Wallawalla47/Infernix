@@ -5,7 +5,8 @@
 
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/frontend/reasoning_framing.h"
-#include <infernix/types.h>
+#include "infernix/types/cancellation.h"
+#include "infernix/types/prompt.h"
 
 #include <cstddef>
 #include <cstdint>

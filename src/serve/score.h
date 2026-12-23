@@ -8,6 +8,7 @@
 // The chat template is the caller's explicit choice and the response states it: a distribution
 // measured on an untemplated prompt is not the one /v1/chat/completions samples from.
 
+#include "infernix/types/generation.h"
 #include "serve/request.h"
 #include "serve/request_json.h"
 

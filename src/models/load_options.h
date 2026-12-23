@@ -1,7 +1,9 @@
 #pragma once
 
 #include "models/registry.h"
-#include "infernix/types.h"
+#include "infernix/types/choices.h"
+#include "infernix/types/fast_path.h"
+#include "infernix/types/options.h"
 
 #include <algorithm>
 #include <filesystem>
