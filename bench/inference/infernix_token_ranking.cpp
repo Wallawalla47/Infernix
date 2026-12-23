@@ -378,6 +378,7 @@ int run(const Options& o) {
         {"serving_form", "chat-template conversations; the model's argmax at each assistant token, teacher-forced on the corpus"},
         {"corpus", o.corpus.filename().string()},
         {"weights", o.artifact.filename().string()},
+        {"measured_from", print}, // the artifact whose tokenizer the ids belong to (tools/freq_corpus/bind_ranking.py)
         {"counts_file", with_suffix(o.output, ".counts.i64").filename().string()},
         {"counts_layout", "int64 LE; row 0 = total[vocab]; rows 1..5 = strata[vocab] in strata_order"},
         {"counts_rows", rows},

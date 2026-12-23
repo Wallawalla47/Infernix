@@ -2,7 +2,8 @@
 
 These are observed text frequencies, separate from teacher-forced model winners.
 Only the train counts are inputs to proposal selection. The held-out split is for
-coverage measurements. Bind the training manifest before passing it to --ranking.
+coverage measurements. The manifests record the tokenizer's vocabulary, which the
+converter checks when the training counts are passed to --ranking.
 """
 from __future__ import annotations
 
@@ -13,6 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
+from tools.convert.vocabulary import fingerprint, tekken_vocabulary_spellings
 from tools.file_set import FileSet
 
 STRATA = ("en_chat", "zh_chat", "other_chat", "code", "math")
@@ -56,12 +58,15 @@ def count(path: Path, tokenizer, train_prompts: set[bytes], *, heldout: bool):
                     "tokens": counts.sum(axis=1).tolist(), "distinct": int(np.count_nonzero(counts[0]))}
 
 
-def write_counts(corpus: Path, out: Path, tokenizer, spelling, version: str):
+def write_counts(corpus: Path, out: Path, tokenizer, spelling, version: str, vocabulary: str):
+    """`vocabulary`: the fingerprint of the tokenizer that counts (tools/convert/vocabulary.py), recorded with the counts
+    because it cannot be told from them afterwards (RX-746)."""
     prompts: set[bytes] = set()
     with FileSet() as files:
         for split in ("train", "heldout"):
             counts, info = count(corpus / f"{split}.jsonl", tokenizer, prompts, heldout=split == "heldout")
             info["mistral_common"] = version
+            info["vocabulary_fingerprint"], info["vocabulary_evidence"] = vocabulary, "measured"
             top = np.argsort(-counts[0], kind="stable")[:128]
             info["top_tokens"] = [{"id": int(i), "token": spelling(int(i)).decode("utf-8", errors="replace"),
                                    "count": int(counts[0, i])} for i in top if counts[0, i]]
@@ -82,9 +87,10 @@ def main():
     from mistral_common.tokens.tokenizers.base import SpecialTokenPolicy
     from mistral_common.tokens.tokenizers.tekken import Tekkenizer
 
+    vocabulary = fingerprint(tekken_vocabulary_spellings(json.loads(args.tokenizer.read_text(encoding="utf-8"))))
     encoder = Tekkenizer.from_file(str(args.tokenizer))
     write_counts(args.corpus, args.out, encoder, lambda i: encoder.id_to_byte_piece(i, SpecialTokenPolicy.KEEP),
-                 mistral_common.__version__)
+                 mistral_common.__version__, vocabulary)
 
 
 if __name__ == "__main__":
