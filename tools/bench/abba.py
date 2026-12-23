@@ -23,8 +23,12 @@ and/or arguments (--fast-path, options); the bench binary may differ per arm too
 * reports, per metric and arm against the control: pairs where the arm was better, worse and tied, the
   mean paired difference, the median paired ratio, the ratio of pooled means (descriptive: the verdict's
   direction is the signed-rank test's, and a ratio is "n/a" for a zero or signed control), and a two-sided
-  exact Wilcoxon signed-rank p-value with Holm's correction over the arms, so one run decides several
-  arms honestly.
+  exact Wilcoxon signed-rank p-value with Holm's correction over the metric's arms, so one run decides
+  several arms honestly (each metric is its own family). The noise arm is tested by itself, outside that
+  correction;
+* says before it starts, and first in its report, when the pairs are too few for any outcome to be
+  significant: such an arm is "undecidable", never "no resolved difference". n pairs that all agree give
+  p = 2 / 2^n, times the number of arms: 6 blocks can resolve one arm, 8 blocks up to six.
 
 Arm file (JSON):
 
@@ -56,7 +60,7 @@ from each process's log; use them for exact sub-1 % items.
 Several runs of the same arm file, kept in separate --out directories, are compared afterwards with
 `join_reports.py`, which joins stored reports across link widths and builds.
 
-Usage: abba.py ARMS.json --out DIR [--blocks 6] [--timeout 1800] [--expect-width 16]
+Usage: abba.py ARMS.json --out DIR [--blocks 8] [--timeout 1800] [--expect-width 16]
 Writes DIR/report.md and DIR/summary.json (with the inventory of samples and which were accepted), and keeps
 every process's JSON report and logs. Exit status: 0 with at least one arm compared against the control, 4
 when the link guard refuses to start, 5 when no pair was usable (the outputs are still written).
@@ -236,6 +240,21 @@ def holm(p_values: list[float]) -> list[float]:
         running = max(running, min(1.0, (m - rank) * p_values[i]))
         adjusted[i] = running
     return adjusted
+
+
+def smallest_p(pairs: int, tests: int = 1) -> float:
+    """The smallest Holm-adjusted p-value the signed-rank test can give one of `tests` arms over `pairs` pairs
+    while the other arms show nothing: every pair agrees, so only the two extreme sign patterns count."""
+    return min(1.0, tests * 2.0 ** (1 - pairs)) if pairs > 0 else 1.0
+
+
+def blocks_needed(tests: int, alpha: float) -> int:
+    """The fewest blocks with which one of `tests` arms can reach significance by itself, rounded up to an even
+    number: the schedule reverses its order every second block, so only an even count balances drift."""
+    blocks = 2
+    while smallest_p(blocks, tests) >= alpha:
+        blocks += 2
+    return blocks
 
 
 # ---------------------------------------------------------------------------------------------
@@ -448,7 +467,11 @@ def run_sample(arm: Arm, config: dict[str, Any], out: Path, tag: str, extra: lis
 
 
 def analyse(samples: list[Sample], arms: dict[str, Arm], control: str, metrics: list[dict[str, Any]],
-            test: str | None, cpu_tolerance: float, expect_width: int | None = None) -> dict[str, Any]:
+            test: str | None, cpu_tolerance: float, expect_width: int | None = None,
+            noise: str | None = None) -> dict[str, Any]:
+    """Pair every arm with the control per block and test each metric. `noise` names the noise arm: it asks
+    whether the run is quiet, not whether an arm differs, so it is tested by itself and never costs the real
+    arms a share of Holm's correction."""
     link = apply_link_guard(samples, expect_width)
     # The run's median CPU rate comes from the samples still standing; excluded ones are diagnostic only.
     rates = [r for r in (cpu_rate(s) for s in samples if not s.problems) if r]
@@ -520,8 +543,11 @@ def analyse(samples: list[Sample], arms: dict[str, Arm], control: str, metrics: 
                 "control_mean": control_mean,
                 "p": p,
             })
-        for row, adjusted in zip(rows, holm(p_values)):
-            row["p_holm"] = adjusted
+        for family in ([i for i, row in enumerate(rows) if row["arm"] != noise],
+                       [i for i, row in enumerate(rows) if row["arm"] == noise]):
+            for i, adjusted in zip(family, holm([p_values[i] for i in family])):
+                rows[i]["p_holm"] = adjusted
+                rows[i]["smallest_p_holm"] = smallest_p(rows[i]["pairs"], len(family))
         results["metrics"][name] = {"higher_is_better": higher, "arms": rows}
     return results
 
@@ -534,10 +560,11 @@ def verdict(row: dict[str, Any], higher: bool, alpha: float) -> str:
         return "better" if (row["rank_balance"] > 0) == higher else "worse"
     if row["ties"] == row["pairs"]:
         return "identical in every pair"
-    if row["better"] == row["pairs"]:
-        return "better in every pair (not significant)"
-    if row["worse"] == row["pairs"]:
-        return "worse in every pair (not significant)"
+    if row["smallest_p_holm"] >= alpha:
+        # No outcome of this many pairs is significant, so the absence of a verdict says nothing about the arm.
+        side = ("better in every pair, " if row["better"] == row["pairs"]
+                else "worse in every pair, " if row["worse"] == row["pairs"] else "")
+        return f"{side}**undecidable: {row['pairs']} pairs are too few**"
     return "no resolved difference"
 
 
@@ -564,13 +591,27 @@ def write_report(out: Path, results: dict[str, Any], config: dict[str, Any], noi
         if link.get("without_probe"):
             note += f"; {link['without_probe']} report(s) carried no probe"
         lines += [note, ""]
+    # An arm or noise arm with too few valid pairs (too few blocks, or samples dropped) for any outcome to be
+    # significant: said first, because "not significant" would read as "no difference".
+    undecidable = [{"metric": name, "arm": row["arm"], "pairs": row["pairs"]}
+                   for name, metric in results["metrics"].items() for row in metric["arms"]
+                   if row.get("pairs") and row["smallest_p_holm"] >= alpha and row["p_holm"] >= alpha]
+    if undecidable:
+        tested = len({row["arm"] for metric in results["metrics"].values() for row in metric["arms"]} - {noise})
+        lines += ["**THIS RUN CANNOT DECIDE: "
+                  + "; ".join(f"`{u['arm']}` on {u['metric']} ({u['pairs']} pairs)" for u in undecidable)
+                  + f".** Even if every pair agreed, the p-value could not fall below {alpha:g}. It is no evidence "
+                  f"that the arms are equal. {tested} arm(s) under test need {blocks_needed(max(1, tested), alpha)} "
+                  "blocks, none of them dropped.", ""]
     noisy = False
     noise_measured = False
     for name, metric in results["metrics"].items():
         higher = metric["higher_is_better"]
         lines += [f"## {name} ({'higher' if higher else 'lower'} is better)", "",
                   "The verdict follows the paired signed-rank test; the pooled-mean ratio is shown beside it, "
-                  "not decisive. A ratio is `n/a` when a control is zero or negative in some pair.", "",
+                  "not decisive. A ratio is `n/a` when a control is zero or negative in some pair. Holm's correction "
+                  "covers the arms of this metric" + (f", without the noise arm `{noise}`, which is tested by itself."
+                                                      if noise else "."), "",
                   "| Arm | Pairs | Better | Worse | Ties | Mean paired diff | Median ratio | Worst ratio | "
                   "Pooled-mean ratio | p | p (Holm) | Verdict |",
                   "|---|---|---|---|---|---|---|---|---|---|---|---|"]
@@ -597,6 +638,9 @@ def write_report(out: Path, results: dict[str, Any], config: dict[str, Any], noi
         if not noise_measured:
             lines += [f"Noise arm `{noise}` (the control again): **not measured (no valid pairs), so this run "
                       "cannot show that it is quiet.**", ""]
+        elif not noisy and any(u["arm"] == noise for u in undecidable):
+            lines += [f"Noise arm `{noise}` (the control again): **too few pairs to resolve any difference, so this "
+                      "run cannot show that it is quiet.**", ""]
         else:
             lines += [f"Noise arm `{noise}` (the control again): "
                       + ("**a resolved difference: this run is noisy, do not trust its verdicts.**" if noisy
@@ -607,7 +651,7 @@ def write_report(out: Path, results: dict[str, Any], config: dict[str, Any], noi
             lines.append(f"- {item['arm']} block {item['block']}: {'; '.join(item['problems'])}")
         lines.append("")
     (out / "report.md").write_text("\n".join(lines), encoding="utf-8")
-    summary = {"noisy": noisy, **results}
+    summary = {"noisy": noisy, "undecidable": undecidable, **results}
     if noise:
         summary["noise"] = {"arm": noise, "measured": noise_measured, "noisy": noisy}
     # The acceptance inventory decides which samples join_reports admits, so publish it whole or not at all:
@@ -621,7 +665,10 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("arms", type=Path)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--blocks", type=int, default=6)
+    parser.add_argument("--blocks", type=int, default=8,
+                        help="interleaved blocks, one sample of every arm in each (default 8, which can resolve up "
+                             "to six arms at --alpha 0.05; six blocks resolve one arm only if no sample is "
+                             "dropped)")
     parser.add_argument("--timeout", type=float, default=1800.0, help="seconds per process")
     parser.add_argument("--min-link-gbs", type=float, default=None,
                         help="the measured host-to-device rate every process must at least reach (default "
@@ -659,6 +706,11 @@ def main(argv: list[str] | None = None) -> int:
         arms[noise] = Arm(noise, dict(base.env), list(base.args), base.bench, dict(base.expect_switches))
     args.out.mkdir(parents=True, exist_ok=True)
     min_link_gbs = 20.0 if args.min_link_gbs is None else args.min_link_gbs
+    tested = max(1, len(arms) - 1 - (noise is not None))
+    if smallest_p(args.blocks, tested) >= args.alpha:
+        print(f"abba.py: WARNING: {args.blocks} blocks cannot resolve any difference of {tested} arm(s) at alpha "
+              f"{args.alpha:g}, however large; pass --blocks {blocks_needed(tested, args.alpha)} or more",
+              file=sys.stderr, flush=True)
 
     if not args.no_warmup:
         print("warm-up process (discarded)", flush=True)
@@ -685,7 +737,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"block {block} {name}: {sample.seconds:.0f} s, {status}", flush=True)
 
     results = analyse(samples, arms, control, config.get("metrics", [{"name": "decode_output_tok_s"}]),
-                      config.get("test"), args.cpu_rate_tolerance, expect_width)
+                      config.get("test"), args.cpu_rate_tolerance, expect_width, noise)
     write_report(args.out, results, config, noise, args.alpha)
     print((args.out / "report.md").read_text(encoding="utf-8"))
     # The outputs above are the diagnostics; a run that compared no arm with its control is not a result.

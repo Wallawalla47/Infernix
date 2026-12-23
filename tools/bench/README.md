@@ -37,7 +37,11 @@ to. (The probe and the rate are read from the `[engine]` lines `infernix_bench` 
 which include the Engine's debug diagnostics; the width is read from the report's own machine probe.)
 Per metric and arm it reports the pairs better, worse and tied, the mean paired difference, the median
 and worst paired ratio, the ratio of pooled means and an exact Wilcoxon signed-rank p-value with Holm's
-correction. The verdict's direction is the signed-rank test's, not the pooled mean's, and a ratio is `n/a`
+correction over the metric's arms. The noise arm is tested by itself and takes no share of that correction.
+Pairs that all agree give p = 2 / 2^pairs, times the number of arms, so 6 blocks resolve one arm at best and the
+default 8 up to six; use an even number, which balances drift. When the pairs are too few for any outcome to be
+significant (too few blocks, or samples dropped), the run warns before it starts, the report opens with it and
+the arm's verdict is "undecidable", which is no evidence that the arms are equal. The verdict's direction is the signed-rank test's, not the pooled mean's, and a ratio is `n/a`
 when a control is zero or negative in some pair (the signed replay metrics). A resolved difference in the
 noise arm marks the whole run noisy; a noise arm with no valid pair is reported as not measured. A run with
 no usable pair of any arm still writes its report and `summary.json` but exits 5. `summary.json` lists every
@@ -61,7 +65,7 @@ device time less the CPU waits inside them, per round, read from each process's 
 CPU expert leg, acceptance or the cache policy need the ordinary metrics.
 
 ```bash
-python3 tools/bench/abba.py arms.json --out profiles/bench/abba/<name> --blocks 6
+python3 tools/bench/abba.py arms.json --out profiles/bench/abba/<name>
 python3 tools/bench/abba.py arms.json --out profiles/bench/abba/<name> --expect-width 16
 ```
 
