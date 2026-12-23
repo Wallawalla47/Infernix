@@ -129,7 +129,13 @@ A prompt call is cut for a snapshot only where the snapshot lies more than 64 to
 has room for or values above what it holds (`has_host_image_room`); a nearer one is taken from the rings as the call leaves them. The target's ring keeps 64 positions more than its window for that. The drafter's ring does not: the few oldest
 of the 2,048 rows it conditions on may then be newer ones, which can change a draft and never a token.
 
-Snapshots are planned where later prompts are likely to leave this one: at the generation opener, at the end of a leading system turn of 64
+A finished reply leaves a snapshot too (`Program::capture_reply`), under the keys a later prompt that holds the reply has, and so does a
+pause inside a reply, whose resume then computes nothing again. The state is the one a prompt would compute, bit for bit, but with INT8
+K/V on the default route, where prompts add their attention in integers: there it is the fast path `free-cache-resume`. The
+idle next-turn prefill (`--cache-next-turn-ms`) stays off by default: it renders the reply with its reasoning, which is what the snapshot
+already holds. A client that leaves the reasoning out finds neither (2026-12-23: 143 of 3,021 tokens to compute with it and without it).
+
+Snapshots of a prompt are planned where later prompts are likely to leave this one: at the generation opener, at the end of a leading system turn of 64
 tokens or more (with its tools), behind the last image or video, and at the client's cache breakpoints, `/v1/decide`'s behind its evidence
 among them. The template's own system text of about 150 tokens is such a turn, so every request without a system message resumes behind it. A breakpoint inside a message lies before any token its text shares with what follows.
 
@@ -361,6 +367,11 @@ Tried and left out:
   32,768, so there is little to price.
 - A tile of 128 columns and 256 rows for the MLP's gate and up projection in rounds of 65 to 128 columns: 125 µs a layer against 94.
 - Judged from traces, not built: queueing a prompt call behind the one before it (0.15 % of a prompt).
+
+**Replies in the prefix cache, 23 December.** After a reply of up to 400 tokens that the client sends back whole, the next turn's first
+token takes 18 ms in place of 47; without its reasoning nothing changes (18 ms). Four clients with requests nobody continues: 1,714 tok/s with
+replies kept, 1,727 without, 1,690 before (`int8`, four starts each). The gain over the build before comes from the rounds' results, which the
+SMs write to the Host past the copy engine; one request alone gained 0.7 % by it.
 
 **A further pass of 21 and 22 December.** Through `infernix-serve`, `int8`, DFlash2, replies of 512 tokens, one server for each build:
 

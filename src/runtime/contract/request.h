@@ -101,8 +101,8 @@ struct RequestPlanSummary {
     std::uint32_t effective_output_tokens = 0;
     FinishReason effective_limit_reason   = FinishReason::None;
     bool publish_continuation             = true;
-    // ResolvedExecutionOptions::publish_endpoint, as the Program plans it. Qwen3.5's and Qwen4's Programs read
-    // it; Inkling 2's publishes no endpoint at a finish anyway.
+    // ResolvedExecutionOptions::publish_endpoint, as Qwen3.5's and Qwen4's Programs plan it. The others read the
+    // request's own options at its finish.
     bool publish_endpoint                 = true;
 };
 

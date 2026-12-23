@@ -446,7 +446,8 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     const std::uint32_t pages = pages_through(end);
     std::optional<runtime::paged_prefix::QuotePins> pins;
     if (source.quote) {
-        if (!prefix_ || source.reused_tokens == 0 || source.reused_tokens >= prompt || (resume != nullptr && source.reused_tokens >= target)) {
+        // A paused request may find its whole state; a fresh one always computes a token.
+        if (!prefix_ || source.reused_tokens == 0 || (resume != nullptr ? source.reused_tokens > target : source.reused_tokens >= prompt)) {
             return {.source_valid = false};
         }
         pins = runtime::paged_prefix::pin_quote(*prefix_, *source.quote, source.reused_tokens);
@@ -487,6 +488,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     }
     next.pages.reserve(pages_through(extent));
     next.permit = std::move(*permit);
+    if (prefix_) { prefix_->order_lane_reuse(id.value); } // the last request's end may still be copied out of the rings
     if (penalized(next.options.sampling)) { clear_counts(id.value); }
     clear_unpackable(id.value);
     if (gate_) {
@@ -509,6 +511,10 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
     next.active      = true;
     lanes_[id.value] = std::move(next);
     binding_         = SequenceHandle{this, id.value, epoch_};
+    if (Lane& bound = lanes_[id.value]; resume != nullptr && bound.processed == target) { // nothing to replay
+        bound.replay_end = 0;
+        recount(id.value);
+    }
     return {.reserved = true};
 }
 
@@ -541,7 +547,9 @@ ContextProgress Program::poll_context(runtime::CancellationFlagView cancel) {
         }
     } else if (pause_) {
         result.kind = ContextProgress::Kind::Pause;
-        Lane& l     = lane(*std::exchange(pause_, std::nullopt));
+        const auto slot = pause_->lane;
+        Lane& l         = lane(*std::exchange(pause_, std::nullopt));
+        if (result.published && captures_reply(l, 1)) { capture_reply(l, slot); }
         runtime::paged_prefix::CacheLedger::Paused published;
         release_prefix(l, result.published ? &published : nullptr);
         if (result.published) {
@@ -560,7 +568,8 @@ ContextProgress Program::poll_context(runtime::CancellationFlagView cancel) {
 std::uint32_t Program::pause_replay_tokens(SequenceHandle s) const noexcept {
     if (!valid(s)) { return 0; }
     // What the resume is expected to restore: the deepest snapshot below the frontier that this binding used or captured.
-    const Lane& l   = lanes_[s.lane];
+    const Lane& l = lanes_[s.lane];
+    if (captures_reply(l, 1)) { return 0; }
     const auto end  = std::max(l.processed, l.replay_end);
     const auto kept = l.prefix.deepest();
     return end - (kept < end ? kept : 0);
@@ -742,7 +751,7 @@ DiscardResult Program::abort_pending(PendingBatch&& batch) noexcept {
     return {runtime::ConsumeStatus::Consumed, std::exchange(batch.rows_, 0)};
 }
 
-FinishResult Program::finish(SequenceHandle s) noexcept {
+FinishResult Program::end(SequenceHandle s, bool keep) noexcept {
     FinishResult result;
     if (!valid(s)) { return result; }
     Lane& l                  = lanes_[s.lane];
@@ -751,6 +760,8 @@ FinishResult Program::finish(SequenceHandle s) noexcept {
     result.speculative       = std::move(l.speculation);
     result.constrained_draws = std::move(l.draws);
     if (gate_) { result.ablation_gate = ablate::gate_decision(l.gate, *gate_); }
+    // A block's worth of tokens pays for the snapshot's copy. A decision (publish_endpoint) has no next turn.
+    if (keep && l.options.publish_endpoint && captures_reply(l, runtime::prefix_cache::kBlockTokens)) { capture_reply(l, s.lane); }
     release_prefix(l);
     result.cache_created_prompt_tokens = l.cached;
     l = {};

@@ -52,6 +52,7 @@ struct ProgramSpec {
     std::uint32_t shared_chunk = 0; // a prompt call's columns while other lanes are active; 0: chunk
     std::uint32_t drafts = 0; // the most positions of the drafter's block a round verifies; 0: no drafter
     bool snapshots       = false; // the prefix cache takes snapshots of the lanes
+    bool replies         = false; // it keeps the state after a reply and at a pause too (Program::capture_reply)
     bool adaptive        = false; // each round chooses what it verifies (draft_policy.h); false: always a chain of `drafts`
     std::uint32_t copies = 0;     // the most tokens copied from a lane's own history a round verifies; 0: none
     std::uint32_t copy_match = 12; // the fewest tokens a copy's source must share with the lane's end
@@ -159,8 +160,8 @@ public:
     [[nodiscard]] CommitResult commit(PendingBatch&&, std::span<const runtime::CommitDecision>, runtime::CommitObservation,
                                       runtime::ExecutionTiming* = nullptr);
     [[nodiscard]] DiscardResult abort_pending(PendingBatch&&) noexcept;
-    [[nodiscard]] FinishResult finish(SequenceHandle) noexcept;
-    [[nodiscard]] FinishResult abort(SequenceHandle s) noexcept { return finish(s); }
+    [[nodiscard]] FinishResult finish(SequenceHandle s) noexcept { return end(s, true); }
+    [[nodiscard]] FinishResult abort(SequenceHandle s) noexcept { return end(s, false); }
     void fail_all_cleanup() noexcept;
     void shutdown_cleanup() noexcept;
     [[nodiscard]] bool recover_after_failure() noexcept;
@@ -227,6 +228,8 @@ private:
         }
     };
 
+    // Ends a request; `keep`: its reply stays in the prefix cache for the conversation's next turn.
+    [[nodiscard]] FinishResult end(SequenceHandle s, bool keep) noexcept;
     [[nodiscard]] bool valid(SequenceHandle) const noexcept;
     [[nodiscard]] Lane& lane(SequenceHandle);
     void require_idle(const char* what) const;
@@ -368,6 +371,19 @@ private:
     [[nodiscard]] std::uint32_t next_chunk(const Lane& l) const noexcept;
     // After a prompt call: its full blocks enter the cache, and the snapshots it reached are taken.
     void publish_prefix(Lane& l, std::uint32_t slot);
+    // The lane reads block `block` from the cache's page from now on.
+    void map_shared(Lane& l, std::uint32_t slot, std::size_t block, DeviceKVPageHandle page);
+    // The state after a reply, or at a pause past the prompt, under the keys of a later prompt that holds the reply: whether it is worth
+    // keeping, at least `gain` tokens past the lane's deepest snapshot, and the snapshot. A failure costs the snapshot alone.
+    [[nodiscard]] bool captures_reply(const Lane& l, std::uint32_t gain) const noexcept;
+    void capture_reply(Lane& l, std::uint32_t slot) noexcept;
+    // What a request may start from: its prompt, or a reply paused past it, whose last token is pending.
+    [[nodiscard]] bool resumes_reply(const RequestBasePlan& base, const ResumeState* resume) const noexcept {
+        return plan_.spec.replies && resume != nullptr && resume->frontier() >= base.limits.prompt_tokens;
+    }
+    [[nodiscard]] std::span<const TokenId> source_tokens(const RequestBasePlan& base, const ResumeState* resume) const noexcept {
+        return resumes_reply(base, resume) ? std::span<const TokenId>(resume->saved.tokens) : std::span<const TokenId>(base.prompt->token_ids);
+    }
     // `paused`: the request pauses, and its record of what it published goes there.
     void release_prefix(Lane& l, runtime::paged_prefix::CacheLedger::Paused* paused = nullptr) noexcept;
     // Whether requests may use the cache now. One whose bookkeeping failed is rebuilt empty here once no lane maps its pages.

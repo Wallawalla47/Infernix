@@ -41,9 +41,15 @@ void refuse(bool condition, const char* what) {
     if (condition) { throw std::invalid_argument(std::string("Muse Glimmer 1.5: ") + what); }
 }
 
-// The fast paths: the attention projections' and the head's, of every call, and two of prompt calls over an INT8 history, which need one.
-constexpr std::array kPaths{FastPath::AttentionA4Residual, FastPath::HeadA4Residual3, FastPath::PromptInt8Scores, FastPath::PromptPv8};
+// The fast paths: the attention projections' and the head's, of every call; two of prompt calls over an INT8 history, which need one; and
+// where one of those two runs, free-cache-resume (2026-12-23, ahead of its gate; a next turn's first token 47 -> 18 ms): a cached reply then
+// holds the bits of decoding, not those of a prompt that repeats it.
+constexpr std::array kPaths{FastPath::AttentionA4Residual, FastPath::HeadA4Residual3, FastPath::PromptInt8Scores, FastPath::PromptPv8,
+                            FastPath::FreeCacheResume};
+bool runs(FastPath path, const EngineOptions& o);
+bool prompts_differ(const EngineOptions& o) { return runs(FastPath::PromptInt8Scores, o) || runs(FastPath::PromptPv8, o); }
 bool applies(FastPath path, const EngineOptions& o) {
+    if (path == FastPath::FreeCacheResume) { return o.purpose == EnginePurpose::Generation && o.context_cache.enabled && prompts_differ(o); }
     return !o.lossless && (path == FastPath::AttentionA4Residual || path == FastPath::HeadA4Residual3 || o.kv_cache == KvCacheStorage::Int8Group64);
 }
 bool listed(const std::vector<FastPath>& paths, FastPath path) { return std::ranges::find(paths, path) != paths.end(); }
@@ -52,6 +58,9 @@ bool listed(const std::vector<FastPath>& paths, FastPath path) { return std::ran
 bool runs(FastPath path, const EngineOptions& o) {
     return applies(path, o) && (listed(o.fast_path_candidates, path) || (o.fast_paths && !listed(o.fast_path_exclusions, path)));
 }
+// The cache keeps replies on every route: everywhere else a token has the same bits in a prompt and in a reply.
+bool keeps_replies(const EngineOptions& o) { return o.context_cache.enabled && (!prompts_differ(o) || runs(FastPath::FreeCacheResume, o)); }
+
 std::vector<std::string> names(const EngineOptions& o, bool (*chosen)(FastPath, const EngineOptions&)) {
     std::vector<std::string> out;
     for (const FastPath path : kPaths) {
@@ -127,7 +136,11 @@ EngineOptions normalize_muse_glimmer_options(EngineOptions o, bool bundled) {
     for (const auto* paths : {&o.fast_path_candidates, &o.fast_path_exclusions}) {
         for (const FastPath path : *paths) {
             refuse(std::ranges::find(kPaths, path) == kPaths.end(),
-                   "its fast paths are attention-a4-residual, head-a4-residual-3 and, with --kv-dtype int8, prompt-int8-scores and prompt-pv8");
+                   "its fast paths are attention-a4-residual, head-a4-residual-3 and, with --kv-dtype int8, prompt-int8-scores, prompt-pv8 and "
+                   "free-cache-resume");
+            refuse(path == FastPath::FreeCacheResume && !applies(path, o),
+                   "free-cache-resume is a choice only beside prompt-int8-scores or prompt-pv8: without them a cached reply changes no output, and "
+                   "the prefix cache always keeps it");
             refuse(!applies(path, o), "--fast-path and --no-fast-path take prompt-int8-scores and prompt-pv8 with --kv-dtype int8 only");
         }
     }
@@ -305,6 +318,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
                          .shared_chunk = chosen || options.lossless ? 0 : kSharedChunk,
                          .drafts     = drafted ? options.speculative.draft_tokens : 0,
                          .snapshots  = !scoring && options.context_cache.enabled,
+                         .replies    = !scoring && keeps_replies(options),
                          .adaptive   = drafted && options.speculative.draft_tokens_auto,
                          .copies     = options.speculative.ngram_draft_tokens,
                          .copy_match = options.speculative.ngram_min_match,
@@ -460,6 +474,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
     load.prefill_signature = spec.lossless ? "muse-lossless-1" : spec.terms ? "muse-a4-terms-3" : "muse-a16-invariant";
     if (spec.int8_scores) { load.prefill_signature += "+int8-scores"; }
     if (spec.pv8) { load.prefill_signature += "+pv8"; }
+    if (spec.replies && prompts_differ(options)) { load.prefill_signature += "+free-cache-resume"; }
     if (options.reference) { load.prefill_signature += "+reference"; }
     if (cache.enabled) {
         program.start_prefix(cache);
@@ -518,7 +533,7 @@ ConstructedMuseGlimmer construct_muse_glimmer(const EngineOptions& requested, De
     load.draft_head_screen = drafted && options.head_screens;
     // With a prompt's own attention arithmetic a cached turn's generated tokens hold the decode route's bits and a prompt's its own:
     // what a later request reuses decides which of the two a token has.
-    load.request_invariant   = !(spec.int8_scores || spec.pv8);
+    load.request_invariant   = !(spec.replies && prompts_differ(options));
     load.fast_paths_disabled = !options.fast_paths;
     load.fast_paths_applicable = names(options, applies);
     load.fast_paths            = names(options, runs);

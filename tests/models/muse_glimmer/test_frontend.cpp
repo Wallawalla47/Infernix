@@ -871,6 +871,45 @@ void loaded_tools(const muse::Frontend& f) {
     require(got.legal && got.calls.size() == 1, "a loaded tool cannot be called");
 }
 
+// The idle prefill's history (PromptContinuationMode::NextTurnHistory) is the beginning of the next request's prompt, up to that
+// turn's opener. What the model wrote begins that prompt too when the client sends all of it back.
+void next_turns(const muse::Frontend& f) {
+    struct Turn {
+        std::string name, reasoning, text;
+        std::vector<ToolCall> calls;
+        std::string written; // by the model, after the generation prompt
+    };
+    const std::string one = "<atem:parameter name=\"q\">x</atem:parameter>\n";
+    const std::vector<Turn> turns{
+        {"an answer", "", "Forty-two.", {}, " to=user<|message|>Forty-two.<|eot|>"},
+        {"a reasoned answer", "6 times 7", "Forty-two.", {}, " to=self<|message|>6 times 7<|eom|><|start|>assistant to=user<|message|>Forty-two.<|eot|>"},
+        {"a call", "Look first", "", {{"c1", "search", R"({"q":"x"})"}}, " to=self<|message|>Look first<|eom|><|start|>assistant" + atem("search", one) + "<|eot|>"},
+        {"two calls after a remark", "", "Looking.", {{"c1", "search", R"({"q":"x"})"}, {"c2", "search", R"({"q":"y"})"}}, ""}};
+    for (const Turn& turn : turns) {
+        auto input       = asked("What is it?", {R"({"type":"function","function":{"name":"search","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}})"});
+        const auto first = f.prepare(input);
+        ChatMessage reply{.role = ChatRole::Assistant};
+        if (!turn.text.empty()) { reply.parts.push_back({.text = turn.text}); }
+        reply.reasoning_content = turn.reasoning;
+        reply.tool_calls        = turn.calls;
+        input.messages.push_back(reply);
+        auto past                 = input;
+        past.options.continuation = PromptContinuationMode::NextTurnHistory;
+        const auto history        = f.prepare(past);
+        for (const ToolCall& call : turn.calls) { input.messages.push_back({.role = ChatRole::Tool, .parts = {{.text = "Found " + call.id}}, .tool_call_id = call.id}); }
+        if (turn.calls.empty()) { input.messages.push_back({.role = ChatRole::User, .parts = {{.text = "And then?"}}}); }
+        const auto next = f.prepare(input);
+        const auto ids  = history.token_ids(), all = next.token_ids();
+        require(ids.size() < all.size() && std::equal(ids.begin(), ids.end(), all.begin()), turn.name + ": the history is not where the next prompt begins");
+        require(ids.size() > first.token_ids().size() && ids.back() == muse::kEndTurn && all[ids.size()] == muse::kMessageStart,
+                turn.name + ": the history does not end where the next turn begins");
+        if (turn.written.empty()) { continue; }
+        std::vector<TokenId> decoded(first.token_ids().begin(), first.token_ids().end());
+        for (const TokenId id : generated(f, turn.written)) { decoded.push_back(id); }
+        require(std::ranges::equal(decoded, ids), turn.name + ": the next prompt does not repeat what the model wrote");
+    }
+}
+
 // The efforts the model lacks run as the nearest it has, and null members of a tool are absent ones.
 void lenient_options(const muse::Frontend& f) {
     const auto tokens = [&](std::optional<ReasoningEffort> effort) {
@@ -955,7 +994,7 @@ int main() {
             {"ignored end", [&] { ignored_end(f); }},       {"budget rounds", [&] { budget_rounds(root); }},
             {"loaded tools", [&] { loaded_tools(f); }},     {"lenient options", [&] { lenient_options(f); }},
             {"open names", [&] { open_names(f); }},         {"preparation control", [&] { preparation_control(f); }},
-            {"withdrawn tools", [&] { withdrawn_tools(f); }}};
+            {"withdrawn tools", [&] { withdrawn_tools(f); }}, {"next turns", [&] { next_turns(f); }}};
         std::string failed; // each on its own, so one failure does not hide the rest
         for (const auto& [name, run] : behaviours) {
             try {

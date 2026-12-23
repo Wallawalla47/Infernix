@@ -127,8 +127,9 @@ infernix-serve $model --spec dflash2 --draft-tokens auto --ngram-draft-tokens au
   ([measurements](ngram.md#automatic-window)). `--spec auto` copies by itself on one to four lanes; with eight requests at once other text
   loses 2.2 %. `--ngram-draft-tokens 0` turns it off. `--ngram-archive-mib` also copies from the session's earlier requests.
 - **Requests at once.** `--max-concurrency` takes 1 to 8. The requests share one pool of context memory and the prefix cache
-  (`--no-prefix-reuse` turns the cache off). The cache keeps prompts, not replies: a conversation's next turn computes the
-  model's last reply once more, as part of its prompt.
+  (`--no-prefix-reuse` turns the cache off). The cache keeps prompts and replies: a next turn that sends the last reply back as the
+  model wrote it, reasoning included, computes only what is new. A client that leaves the reasoning out has the answer computed
+  again, as part of its next prompt.
 - **Context.** Up to 1,048,576 tokens (`--max-context`), as far as the GPU's memory allows; `infernix-serve` with
   `--plan -` prints what fits without loading the model.
 - **KV cache.** `--kv-dtype int8` is the default. It takes 6,864 bytes a token instead of `bf16`'s 13,312 in the 13 layers
@@ -154,7 +155,8 @@ infernix-serve $model --spec dflash2 --draft-tokens auto --ngram-draft-tokens au
   ([fast paths](maintainer/model-quality.md#67-fast-path-registry) `attention-a4-residual` and `head-a4-residual-3`), in prompts
   and decoding alike. With INT8 KV, the default, one thing can still change an output: whether the prefix cache held an earlier
   answer that the prompt now contains. Two more fast paths, `prompt-int8-scores` and `prompt-pv8`, compute a prompt's attention
-  over the 8-bit history in integers, and decoding does not. A model that reasons again after a thinking budget closed its
+  over the 8-bit history in integers, and decoding does not. `--no-fast-path free-cache-resume` keeps replies out of the cache and
+  removes that as well; with every other `--kv-dtype` a reply has the same bits either way. A model that reasons again after a thinking budget closed its
   reasoning may, with a drafter, write a few more reasoning tokens before the budget closes it again. `--reproducible` leaves
   all four paths out and closes the budget at the same token with or without a drafter, and then the prefix cache changes
   nothing either. `--lossless` computes every operation exactly and rounds it once

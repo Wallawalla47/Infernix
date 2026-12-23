@@ -69,6 +69,21 @@ void Program::start_pressure(std::uint64_t reserve, bool trim, DiagnosticObserve
 
 bool Program::hybrid_poll_storage() { return prefix_ && paged::poll_storage(*prefix_); }
 
+namespace {
+
+// The extra keys of the lane's ledger, a full block each, as a later prompt that holds the reply has them: past the prompt's own, every
+// image and video of the prompt lies before the block.
+std::vector<std::uint64_t> ledger_extras(const Lane& l) {
+    const PreparedPromptData& prompt = *l.source;
+    std::uint64_t past               = prompt.media_keys.empty() ? 0 : prompt.media_keys.back();
+    if (l.gate.cut()) { past = ablate::cut_extra(past); }
+    std::vector<std::uint64_t> extras = prompt.block_extras;
+    if (past != 0 || !extras.empty()) { extras.resize(l.tokens.size() / pc::kBlockTokens, past); }
+    return extras;
+}
+
+} // namespace
+
 pc::MatchResult Program::usable_prefixes(const RequestBasePlan& base, const ResumeState* resume) {
     // A paused lane the gate cut keeps its prompt under the cut's keys. A source past a user message the gate has not read
     // would skip it.
@@ -76,11 +91,18 @@ pc::MatchResult Program::usable_prefixes(const RequestBasePlan& base, const Resu
     const ablate::RequestGate& gate  = resume != nullptr ? resume->saved.gate : base.gate;
     const auto unread                = gate.limit();
     if (!cache_usable() || !prompt.reusable || !base.options.allow_prefix_reuse) { return {}; }
-    auto match = prefix_->index().match(prompt.token_ids, prompt.block_hashes, prompt.block_extras, base.limits.prompt_tokens);
+    pc::MatchResult match;
+    if (resumes_reply(base, resume)) {
+        const std::span<const TokenId> ledger = source_tokens(base, resume);
+        const auto extras                     = ledger_extras(resume->saved);
+        match = prefix_->index().match(ledger, pc::block_lookup_hashes(ledger, extras), extras, static_cast<std::uint32_t>(ledger.size()));
+    } else {
+        match = prefix_->index().match(prompt.token_ids, prompt.block_hashes, prompt.block_extras, base.limits.prompt_tokens);
+    }
     std::erase_if(match.candidates, [&](const pc::MatchCandidate& c) {
         return c.filling_blocks != 0 || !prompt.can_restore(c.frontier) || (unread && c.frontier > *unread) ||
                (gate.cut() && c.frontier < pc::kBlockTokens) || // no block key tells it from a stock request's
-               (resume != nullptr && c.frontier >= resume->frontier());
+               (resume != nullptr && c.frontier > resume->frontier());
     });
     return match;
 }
@@ -99,9 +121,10 @@ std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base
     prefix_->poll();
     auto& index = prefix_->index();
     auto match  = usable_prefixes(base, resume);
-    if (prefix_->await_extended_capture(match.path, base.prompt->token_ids)) { match = usable_prefixes(base, resume); }
+    const std::span<const TokenId> tokens = source_tokens(base, resume);
+    if (prefix_->await_extended_capture(match.path, tokens)) { match = usable_prefixes(base, resume); }
     std::optional<std::size_t> chosen;
-    if (!match.candidates.empty()) { chosen = index.choose(match, base.limits.prompt_tokens).candidate; }
+    if (!match.candidates.empty()) { chosen = index.choose(match, static_cast<std::uint32_t>(tokens.size())).candidate; }
     if (resume == nullptr && await_sibling(base, chosen ? match.candidates[*chosen].frontier : 0U)) { return {}; }
     return paged::offer_sources(*prefix_, match, chosen, waiting_for_ssd_);
 }
@@ -138,7 +161,8 @@ void Program::hybrid_hold_queue(std::span<const RequestBasePlan* const> queue, s
     for (std::size_t i = 0; i < queue.size() && !holds.full(); ++i) {
         if (queue[i] == nullptr || !queue[i]->prompt) { continue; }
         const auto match = usable_prefixes(*queue[i], resumes[i]);
-        if (const auto chosen = index.choose(match, queue[i]->limits.prompt_tokens).candidate) {
+        const auto tokens = static_cast<std::uint32_t>(source_tokens(*queue[i], resumes[i]).size());
+        if (const auto chosen = index.choose(match, tokens).candidate) {
             holds.add(match.candidates[*chosen].snapshot);
         }
     }
@@ -153,11 +177,12 @@ bool Program::make_room(std::uint32_t pages) { return paged::make_room(prefix_.g
 
 void Program::plan_prefix(Lane& next, std::uint32_t reused, std::uint32_t target) {
     next.prefix = {};
-    // A resume captures only what its prompt still has to compute.
-    if (!prefix_ || !ledger_.usable() || !next.source->reusable || !next.options.allow_prefix_reuse || target >= next.prompt) { return; }
+    const bool prompt_left = target < next.prompt;
+    if (!prefix_ || !ledger_.usable() || !next.source->reusable || !next.options.allow_prefix_reuse || (!prompt_left && !plan_.spec.replies)) { return; }
     LanePrefix& p = next.prefix;
     p.identity    = next.source;
     p.path.reserve(next.prompt / pc::kBlockTokens);
+    if (!prompt_left) { return; } // a resume takes snapshots only of what its prompt still has to compute, and of its reply
     p.taps = pc::plan_taps(next.prompt, reused, next.source->tap_hints, {}, next.source->media_exclusions, prefix_->taps());
     std::erase_if(p.taps, [&](const pc::PlannedTap& tap) { return tap.position <= target; });
     // Cutting the prompt for a snapshot takes a call more: only for one the Host store has room for or values above what it holds.
@@ -194,6 +219,11 @@ std::uint32_t Program::next_chunk(const Lane& l) const noexcept {
     return count;
 }
 
+void Program::map_shared(Lane& l, std::uint32_t slot, std::size_t block, DeviceKVPageHandle page) {
+    l.mapped[block] = static_cast<int>(pool_->page_number(page));
+    upload_pinned(page_table(slot) + block, &l.mapped[block], sizeof(int), device_.stream);
+}
+
 void Program::publish_prefix(Lane& l, std::uint32_t slot) {
     LanePrefix& p = l.prefix;
     if (!p.identity || !ledger_.usable()) { return; }
@@ -202,10 +232,7 @@ void Program::publish_prefix(Lane& l, std::uint32_t slot) {
     const auto& hashes       = p.identity->block_hashes;
     const std::size_t blocks = std::min<std::size_t>(end / pc::kBlockTokens, hashes.size());
     paged::publish_blocks(*prefix_, p, p.path, l.pages, {l.tokens, hashes, p.identity->block_extras}, blocks,
-                          [&](std::size_t i, DeviceKVPageHandle shared) {
-                              l.mapped[i] = static_cast<int>(pool_->page_number(shared));
-                              upload_pinned(page_table(slot) + i, &l.mapped[i], sizeof(int), device_.stream);
-                          });
+                          [&](std::size_t i, DeviceKVPageHandle shared) { map_shared(l, slot, i, shared); });
     // A snapshot at its own position when the image serves it, else (a flexible one the call passed) at the call's end;
     // never at the prompt's end, of which one token is always computed.
     while (!p.taps.empty() && p.taps.front().position <= end) {
@@ -218,6 +245,32 @@ void Program::publish_prefix(Lane& l, std::uint32_t slot) {
         }
         const auto kind = tap.boundary ? pc::SnapshotKind::Boundary : pc::SnapshotKind::Tap;
         (void)paged::capture_lane(*prefix_, p, {.id = ++next_capture_, .lane = slot, .frontier = at, .kind = kind}, l.tokens, l.pages, device_.stream);
+    }
+}
+
+bool Program::captures_reply(const Lane& l, std::uint32_t gain) const noexcept {
+    const LanePrefix& p = l.prefix;
+    // The last token is pending: forced tokens the model has not read, a replay or a prompt still to compute leave no such state. A request
+    // of one token never fills the drafter's ring.
+    return plan_.spec.replies && prefix_ && ledger_.usable() && p.identity && !p.withdraw && !l.restart && l.replay_end <= l.processed &&
+           l.processed >= l.prompt && l.tokens.size() == l.processed + std::size_t{1} && l.options.requested_output_tokens > 1 &&
+           l.processed >= p.deepest() + gain && l.source->can_restore(l.processed) &&
+           !(l.gate.cut() && l.processed < pc::kBlockTokens); // no block key would tell it from a stock request's
+}
+
+void Program::capture_reply(Lane& l, std::uint32_t slot) noexcept {
+    try {
+        const std::span<const TokenId> ledger(l.tokens);
+        const auto extras = ledger_extras(l);
+        const auto hashes = pc::block_lookup_hashes(ledger, extras);
+        // Each round's commit gave the drafter's ring its columns, and a round's rejected rows lie within the target's spare unit.
+        (void)paged::capture_ledger(*prefix_, l.prefix, {ledger, hashes, extras}, l.pages,
+                                    {.id = ++next_capture_, .lane = slot, .frontier = l.processed, .kind = pc::SnapshotKind::Endpoint, .ends = true},
+                                    device_.stream, [&](std::size_t block, DeviceKVPageHandle page) { map_shared(l, slot, block, page); });
+    } catch (const std::exception& error) {
+        if (diagnostics_.callback) {
+            diagnostics_.callback(Diagnostic{.level = DiagnosticLevel::Warning, .message = std::string("Muse Glimmer 1.5 did not cache a reply: ") + error.what()});
+        }
     }
 }
 
