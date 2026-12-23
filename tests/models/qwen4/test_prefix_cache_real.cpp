@@ -285,6 +285,41 @@ int run_mode(const char* artifact, const char* ngram, bool mtp) {
     return failures;
 }
 
+// IC-D12: with a prefill chunk below the drafter's sub-chunk (512), a prompt that resumes at an endpoint and goes on with
+// another token than the one that followed there gives the MTP drafter a chunk and one cell before it. Its table of ones held
+// a chunk only, which stopped the Engine. The resumed run gives the tokens of the same resume without a drafter (a cold run computes the
+// reply's rows on the prompt route, which rounds otherwise here).
+int run_small_chunk_divergence(const char* artifact, const char* ngram) {
+    int failures = 0;
+    for (const std::uint32_t chunk : {128U, 384U}) {
+        std::printf("== MTP, prefill chunk %u, a resume that continues differently\n", chunk);
+        std::vector<std::vector<infernix::TokenId>> runs; // without a drafter, with it
+        for (const bool drafts : {false, true}) {
+            infernix::EngineOptions options = base_options(artifact, ngram);
+            options.prefill_chunk           = chunk;
+            options.speculative             = {};
+            if (drafts) {
+                options.speculative.backend      = infernix::SpeculativeBackend::Mtp;
+                options.speculative.draft_tokens = 3;
+            }
+            infernix::Engine engine(std::move(options), infernix::test::engine_host());
+            const std::vector<infernix::TokenId> first = synthetic_tokens(700, 31);
+            const Run reply                            = generate(engine, first, 32, true);
+            std::vector<infernix::TokenId> next        = first;
+            next.insert(next.end(), reply.tokens.begin(), reply.tokens.end());
+            next.back() = next.back() == 1000 ? 1001 : 1000; // where the endpoint ends, another token
+            const auto more = synthetic_tokens(3 * chunk, 32);
+            next.insert(next.end(), more.begin(), more.end());
+            const Run warm = generate(engine, next, 32, true);
+            failures += check(warm.reused == first.size() + reply.tokens.size() - 1U,
+                              std::string(drafts ? "with" : "without") + " drafts the prompt resumes at the endpoint (reused " + std::to_string(warm.reused) + ")");
+            runs.push_back(warm.tokens);
+        }
+        failures += check(runs[0] == runs[1], "the drafter changes no token (" + first_difference(runs[1], runs[0]) + ")");
+    }
+    return failures;
+}
+
 // One context of KV (issue #1: --kv-capacity == --max-context): B shares A's first 2,000 tokens but
 // no snapshot on that path, so it recomputes them from the root while the admission eviction leaves
 // A's shallowest blocks cached. Each recomputed block must replace its unpinned cached copy: pinning
@@ -1107,6 +1142,7 @@ INFERNIX_REAL_TEST(prefix_cache) {
         if (ssd_scale) { failures += run_ssd_scale(artifact, ngram); }
         if (plain) { failures += run_mode(artifact, ngram, false); }
         if (mtp) { failures += run_mode(artifact, ngram, true); }
+        if (mtp) { failures += run_small_chunk_divergence(artifact, ngram); }
         if (mtp) { failures += run_one_context(artifact, ngram); }
         if (mtp) { failures += run_identical_burst(artifact, ngram); }
         if (plain) { failures += run_persistence(artifact, ngram); }

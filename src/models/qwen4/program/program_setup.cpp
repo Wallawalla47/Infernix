@@ -332,7 +332,8 @@ DeviceLayout ProgramImpl::plan_device_pages(const ProgramOptions& o, const Confi
     // The MTP drafter (design 11.2): residual columns, the saved and chain columns, its QSA
     // records, the HC ones and its io.
     if (d.mtp) {
-        d.mtp_columns      = std::max(d.round_columns, std::min(d.chunk, 512));
+        // A prompt call's cells: its columns and, resumed after a differing token, the cell before them (stage_mtp_chunk).
+        d.mtp_columns      = std::max(d.round_columns, std::min(d.chunk + 1, execution::kMtpChunkColumns));
         d.mtp_column_bytes = 2ULL * width;
         d.mtp_ones         = sizeof(float) * c.hc.streams * static_cast<std::size_t>(d.mtp_columns);
         const auto k       = static_cast<std::size_t>(d.mtp_k);
@@ -573,7 +574,7 @@ std::size_t ProgramImpl::workspace_bytes(const TextConfig& c, const ProgramOptio
         bytes += accept;
     }
     if (d.mtp) {
-        bytes += execution::Forward::mtp_workspace_bytes(c, std::max(rounds, std::min(d.chunk, 512)), lanes,
+        bytes += execution::Forward::mtp_workspace_bytes(c, std::max(rounds, std::min(d.chunk + 1, execution::kMtpChunkColumns)), lanes,
                                                          d.head_rows, dim(o.max_context), o.kv_cache);
     }
     // The lossless route's calls: a scored window, or (generation) the cache form over the lanes.
