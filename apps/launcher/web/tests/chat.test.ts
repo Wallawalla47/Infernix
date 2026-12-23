@@ -343,6 +343,80 @@ export async function run(): Promise<string[]> {
       "a reload does not replace an edit made while it read the stored chat",
     );
     await sleep(900); // the edit's own save
+    check(
+      (db.get(id) as { system_prompt?: string } | undefined)?.system_prompt === "typed during the reload",
+      "RX-1429: ...and the edit is still saved, without another one",
+    );
+  }
+
+  // RX-1429: the same when the edit comes while the reload waits for a save in flight, and when that edit's own save
+  // is due before the reload ends.
+  {
+    const id = createDraft();
+    script = () => sse([delta("x"), finish, done]);
+    await converse(id, "to reload while it is saved");
+    slow.put = 200;
+    setChatModel(qc, id, "m1"); // a save in flight
+    slow.get = 20;
+    const reloading = reloadChat(qc, id);
+    await sleep(60);
+    setChatSettings(qc, id, { system_prompt: "typed during the save" });
+    await reloading;
+    slow.get = 0;
+    slow.put = 0;
+    await sleep(900);
+    check(
+      (db.get(id) as { system_prompt?: string } | undefined)?.system_prompt === "typed during the save",
+      "RX-1429: an edit made while a reload waits for a save is saved",
+    );
+  }
+
+  // RX-1429: a stale copy (another tab saved since) that is edited while the stored chat is read is kept, and is still
+  // not saved over the other tab's.
+  {
+    const id = createDraft();
+    script = () => sse([delta("x"), finish, done]);
+    await converse(id, "to go stale");
+    const other = db.get(id) as Stored;
+    other.messages.push({ role: "user", content: "from the other tab", error: null });
+    other.revision += 1;
+    setChatModel(qc, id, "m1"); // refused (409): this copy is stale
+    await sleep(40);
+    slow.get = 60;
+    const reloading = reloadChat(qc, id);
+    await sleep(20);
+    setChatSettings(qc, id, { system_prompt: "typed on the stale copy" });
+    await reloading;
+    slow.get = 0;
+    await sleep(900);
+    check(
+      (chatEntry(id)?.chat as { system_prompt?: string } | undefined)?.system_prompt === "typed on the stale copy" &&
+        db.get(id)?.messages.at(-1)?.content === "from the other tab",
+      "RX-1429: an edit of a stale copy stays on the page and does not replace the stored chat",
+    );
+    await reloadChat(qc, id);
+    check(
+      chatEntry(id)?.chat.messages.at(-1)?.content === "from the other tab" &&
+        (chatEntry(id)?.chat as { system_prompt?: string } | undefined)?.system_prompt !== "typed on the stale copy",
+      "...and a reload without an edit loads the stored chat",
+    );
+    await sleep(900);
+    check(db.get(id)?.messages.at(-1)?.content === "from the other tab", "...with nothing of the dropped copy saved after it");
+  }
+
+  // A rename keeps the settings typed just before it: they are saved with it, not dropped with their timer.
+  {
+    const id = createDraft();
+    script = () => sse([delta("x"), finish, done]);
+    await converse(id, "to edit and rename");
+    setChatSettings(qc, id, { system_prompt: "typed before the rename" });
+    await renameChat(qc, id, "Renamed");
+    await sleep(900);
+    const stored = db.get(id) as (Stored & { system_prompt?: string }) | undefined;
+    check(
+      stored?.title === "Renamed" && stored?.system_prompt === "typed before the rename",
+      `a rename does not cancel the save of an edit made before it (title ${stored?.title}, prompt ${stored?.system_prompt})`,
+    );
   }
 
   // RX-729: a chat whose delete failed comes back with the revision a save in flight made.

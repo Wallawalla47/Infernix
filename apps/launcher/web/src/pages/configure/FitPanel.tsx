@@ -13,7 +13,7 @@ import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/com
 import { Progress } from "@/components/ui/progress";
 import { errorMessage } from "@/lib/api";
 import type { EnvVar, FitPlan, PlanBudget } from "@/lib/api-types";
-import { dynamicLoraPair, getFlagString, sameArgs, setFlag, type TakesValue } from "@/lib/args";
+import { applyChanges, dynamicLoraPair, getFlagString, sameArgs, setFlag, type TakesValue } from "@/lib/args";
 import { cleanEnv, sameEnv, usePlan } from "@/lib/configs";
 import { formatBytes, formatContext, formatGiB, formatInt } from "@/lib/format";
 import { useNow } from "@/lib/hooks";
@@ -108,7 +108,7 @@ function PlanResult({
   args: string[];
   takesValue: TakesValue;
   onSetArgs: (args: string[]) => void;
-  /** The parameters changed since the plan: a suggestion carries the whole old list and would undo those edits. */
+  /** The parameters changed since the plan: its suggestions were worked out for the old ones. */
   stale: boolean;
 }) {
   const [applied, setApplied] = useState<ReadonlySet<number>>(() => new Set());
@@ -221,7 +221,7 @@ function PlanResult({
                   </div>
                   <div className="text-xs text-muted-foreground">{suggestion.detail}</div>
                 </div>
-                {suggestion.args ? (
+                {suggestion.changes.length > 0 ? (
                   <Button
                     size="xs"
                     variant="outline"
@@ -229,8 +229,7 @@ function PlanResult({
                     disabled={stale}
                     title={stale ? "The parameters changed since this check: check again first" : undefined}
                     onClick={() => {
-                      if (!suggestion.args) return;
-                      onSetArgs([...suggestion.args]);
+                      onSetArgs(applyChanges(args, suggestion.changes, takesValue));
                       setApplied((old) => new Set(old).add(index));
                       toast.success(`${suggestion.title}: applied to the launch parameters; save to keep it`);
                     }}

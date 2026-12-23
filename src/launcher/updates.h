@@ -63,12 +63,19 @@ struct UpdateHandOver {
 // failure restores the backup, removes the added files, starts the old launcher and exits 1.
 [[nodiscard]] std::string update_hand_over_script(const UpdateHandOver& hand_over);
 
+// The launcher's command-line arguments (without the program) as the updated launcher gets them: it starts in the
+// install folder, so the folders and files they name (--data-dir, --serve, --ui-dir) are made absolute here, against the
+// folder this launcher was started in.
+[[nodiscard]] std::vector<std::string> restart_arguments(std::vector<std::string> arguments);
+
 class ModelUpdates {
 public:
     struct Hooks {
         std::function<Json()> jobs;            // the download jobs (Downloads::list())
         // A repository's files on `main`; the Hub's listing when absent. May throw std::runtime_error.
         std::function<HfListing(const std::string& repo, const std::atomic<bool>* cancel)> list_files;
+        // Whether a downloaded file is still in its folder; the disk's answer when absent.
+        std::function<bool(const std::filesystem::path& file)> on_disk;
         std::function<std::string()> token;    // Hugging Face token
         std::function<void(const Json&)> changed;
     };
@@ -82,7 +89,8 @@ public:
     // The update for a download job, if any: {repo, target_dir, latest_revision, files[path]}. The files are those
     // listed at latest_revision whose installed copy differs; applying it downloads exactly them from that revision
     // (not from whatever `main` is by then). A folder's installed files are the newest download of each path over all
-    // finished downloads of the repository into it, so a partial update does not hide the files it left alone.
+    // finished downloads of the repository into it, so a partial update does not hide the files it left alone; a file
+    // that is no longer there (deleted with its model, or by hand) is not installed.
     [[nodiscard]] std::optional<Json> update_for(const std::string& job_id) const;
     void shutdown();
 

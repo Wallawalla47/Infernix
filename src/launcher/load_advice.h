@@ -22,8 +22,10 @@ namespace infernix::launcher {
 struct LoadSuggestion {
     std::string title;
     std::string detail;
-    // The model's launch parameters with the change made; none for advice without a flag.
-    std::optional<Args> args;
+    // The launch parameters to set, each with its value, on whatever parameters the configuration has when the change
+    // is applied (it may have been edited, or given another suggestion, since the load failed); empty for advice
+    // without a flag.
+    std::vector<FlagChange> changes;
 };
 
 [[nodiscard]] Json to_json(const LoadSuggestion& suggestion);

@@ -56,7 +56,7 @@ struct LauncherOptions {
     std::optional<std::filesystem::path> ui_dir;
     bool open_browser = true;
     std::string version;
-    // The command-line arguments, for starting again after an update.
+    // The command-line arguments, for starting again after an update (restart_arguments).
     std::vector<std::string> restart_args;
 };
 
@@ -241,7 +241,7 @@ private:
     // A management route's handler behind admin_allowed, its exceptions answered as JSON errors (400 for an
     // invalid argument or invalid JSON, 502 for any other failure).
     [[nodiscard]] httplib::Server::Handler admin(httplib::Server::Handler handler);
-    // The management API: this computer, or (remote management on) anyone while no key exists and
+    // The management API: this computer, or (remote management on since the start) anyone while no key exists and
     // an admin key or its sign-in once one does; always after page_checks. Otherwise the error is written (401 "sign_in" when signing in helps).
     bool admin_allowed(const httplib::Request& request, httplib::Response& response);
     // The checks against other web pages (Origin) and DNS rebinding (Host); writes a 403 when given
@@ -343,6 +343,10 @@ private:
     mutable std::mutex activity_mutex_;
     std::deque<ProxyRecord> activity_;
     std::uint64_t next_activity_ = 1;
+    // The first activity id that a request of the current attachment can have, and when it was asked for (Unix ms):
+    // attach_server.
+    std::uint64_t attached_from_activity_ = 1;
+    std::int64_t attached_since_          = 0;
     // The server's request rows already counted in the usage book ("<instance>:<id>").
     std::set<std::string> counted_rows_;
     std::deque<std::string> counted_order_;
@@ -403,9 +407,10 @@ private:
     httplib::Server server_;
     std::string bound_host_;
     int bound_port_ = 0;
-    // The settings the listener runs with (bind): a save differing from them asks for a restart.
+    // The settings the listener runs with (bind): a save differing from them asks for a restart. Remote management
+    // (remote_admin_open) closes with the save that turns it off and then stays closed until the next start.
     bool applied_cors_         = false;
-    bool applied_remote_admin_ = false;
+    std::atomic<bool> applied_remote_admin_{false};
     [[nodiscard]] bool restart_needed(const Settings& desired) const;
 };
 

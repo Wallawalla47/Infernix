@@ -29,7 +29,7 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Hint } from "@/components/ui/tooltip";
 import { api } from "@/lib/api";
-import type { Incident, IncidentKind } from "@/lib/api-types";
+import type { FlagChange, Incident, IncidentKind } from "@/lib/api-types";
 import { useLive } from "@/lib/events";
 import { formatRelative } from "@/lib/format";
 import { useNow } from "@/lib/hooks";
@@ -109,8 +109,10 @@ export function IncidentBanner({ incident, className }: { incident: Incident; cl
   const { load, dialog, pending: loading } = useLoadModel();
 
   const apply = useMutation({
-    mutationFn: ({ args }: { index: number; args: string[]; andLoad: boolean }) =>
-      api.saveModelConfig(incident.model_key, { args }),
+    // The launcher makes the change on the parameters as they are now: those of the failed load may have been edited
+    // since, or changed by another suggestion.
+    mutationFn: ({ changes }: { index: number; changes: FlagChange[]; andLoad: boolean }) =>
+      api.saveModelConfig(incident.model_key, { changes }),
     onSuccess: (_config, { index, andLoad }) => {
       setApplied((old) => new Set(old).add(index));
       toast.success(`${incident.alias}: ${suggestions[index]?.title ?? "change"} applied`);
@@ -161,7 +163,7 @@ export function IncidentBanner({ incident, className }: { incident: Incident; cl
             {showSuggestions ? (
               <ul className="mt-1.5 flex flex-col gap-1.5">
                 {suggestions.map((suggestion, index) => {
-                  const args = suggestion.args;
+                  const changes = suggestion.changes;
                   return (
                     <li
                       key={`${index}-${suggestion.title}`}
@@ -179,17 +181,17 @@ export function IncidentBanner({ incident, className }: { incident: Incident; cl
                         </div>
                         <div className="text-xs">{suggestion.detail}</div>
                       </div>
-                      {args ? (
+                      {changes.length > 0 ? (
                         <div className="flex shrink-0 gap-1.5">
                           <Button
                             size="xs"
                             variant="outline"
                             disabled={busy}
-                            onClick={() => apply.mutate({ index, args, andLoad: false })}
+                            onClick={() => apply.mutate({ index, changes, andLoad: false })}
                           >
                             Apply
                           </Button>
-                          <Button size="xs" disabled={busy} onClick={() => apply.mutate({ index, args, andLoad: true })}>
+                          <Button size="xs" disabled={busy} onClick={() => apply.mutate({ index, changes, andLoad: true })}>
                             <Play />
                             Apply and load
                           </Button>

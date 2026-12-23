@@ -189,6 +189,9 @@ void Launcher::register_settings_routes(const std::string& api) {
                     // A load that failed may succeed now (the server port, say): only when a setting that decides
                     // how or whether a model loads changed, not for a cosmetic save.
                     if (load_settings_changed(before, after)) { router_->clear_holds(); }
+                    // Turned off, remote management is closed for the rest of this run: turning it on again waits for
+                    // a restart, as it does in a run that started with it off.
+                    if (!after.allow_remote_admin) { applied_remote_admin_ = false; }
                     // Against what this process listens with, not the previous save: putting the old values back
                     // ends the warning.
                     restart_required_ = restart_needed(after);
@@ -269,6 +272,20 @@ void Launcher::register_config_routes(const std::string& api) {
         strip_managed_flags(args, [&serve](std::string_view f) { return serve.takes_value(f); });
         return args;
     };
+    // Options to set on a configuration's own parameters (LoadSuggestion::changes).
+    const auto parse_changes = [](const Json& value) {
+        if (!value.is_array()) { throw std::invalid_argument("changes must be an array of {flag, value}"); }
+        std::vector<FlagChange> changes;
+        for (const Json& change : value) {
+            const std::string flag = json_or<std::string>(change, "flag", "");
+            if (!flag.starts_with("--") || flag.size() == 2 || flag.find_first_of("= \t\r\n") != std::string::npos ||
+                !change.contains("value") || !change["value"].is_string()) {
+                throw std::invalid_argument("changes must be an array of {flag, value}");
+            }
+            changes.push_back({flag, change["value"].get<std::string>()});
+        }
+        return changes;
+    };
     const auto parse_env = [](const Json& value) {
         if (!value.is_array()) { throw std::invalid_argument("env must be an array of {name, value}"); }
         EnvVars env;
@@ -313,11 +330,14 @@ void Launcher::register_config_routes(const std::string& api) {
                     });
                 }));
     server_.Put(api + config_path + "/config",
-                admin([this, with_config, parse_args, parse_env, check_alias, config_changed](const Request& q,
-                                                                                                       Response& s) {
+                admin([this, with_config, parse_args, parse_changes, parse_env, check_alias,
+                       config_changed](const Request& q, Response& s) {
                     const Json patch = body_json(q);
-                    const std::optional<Args> patch_args =
+                    std::optional<Args> patch_args =
                         patch.contains("args") ? std::optional<Args>(parse_args(patch["args"])) : std::nullopt;
+                    const std::vector<FlagChange> changes =
+                        patch.contains("changes") ? parse_changes(patch["changes"]) : std::vector<FlagChange>{};
+                    const ServeOptions serve = changes.empty() ? ServeOptions{} : serve_options(); // may run --help
                     Json config;
                     with_config(q, [&](const ConfigRef& ref, const LibraryScan& scan) {
                         const ScannedModel& m    = *ref.model;
@@ -341,6 +361,12 @@ void Launcher::register_config_routes(const std::string& api) {
                             }
                         }
                         if (patch.contains("listed")) { stored.listed = json_or<bool>(patch, "listed", true); }
+                        if (!changes.empty()) {
+                            // On the parameters as they are now, not as whoever asks last saw them.
+                            if (!patch_args) { patch_args = effective_args(ref.id, m, scan); }
+                            for (const FlagChange& change : changes) { set_flag(*patch_args, change.flag, change.value); }
+                            strip_managed_flags(*patch_args, [&serve](std::string_view f) { return serve.takes_value(f); });
+                        }
                         if (patch_args) {
                             // The default configuration follows the defaults until it differs; a named
                             // one keeps its own.
@@ -380,21 +406,27 @@ void Launcher::register_config_routes(const std::string& api) {
                          body.contains("args") ? std::optional<Args>(parse_args(body["args"])) : std::nullopt;
                      Json config;
                      with_config(q, [&](const ConfigRef& ref, const LibraryScan& scan) {
-                         // A copy of `from` (one of this artifact's configurations), else of the defaults.
-                         std::string from = json_or<std::string>(body, "from", ref.id);
-                         // A source that is named but gone (deleted in another tab) is refused, not replaced by the
-                         // defaults without a word.
-                         if (artifact_key_of(from) != ref.model->key || !find_config_locked(from)) {
-                             if (body.contains("from")) { throw std::invalid_argument("the configuration to copy no longer exists: " + from); }
-                             from = ref.id;
-                         }
                          StoredModelConfig stored;
                          stored.name = name;
-                         stored.args = body_args ? *body_args : effective_args(from, *ref.model, scan);
-                         stored.env  = body.contains("env") ? parse_env(body["env"]) : effective_env(from);
-                         if (const std::optional<StoredModelConfig> source = store_.model_config(from)) {
-                             stored.idle_unload_min = source->idle_unload_min;
+                         if (body.contains("from")) {
+                             // A copy of one of this artifact's configurations, its Default (id: the artifact key)
+                             // among them. A source that is gone (deleted in another tab) is refused, not replaced by
+                             // the defaults without a word.
+                             const std::string from = json_or<std::string>(body, "from", "");
+                             if (artifact_key_of(from) != ref.model->key || !find_config_locked(from)) {
+                                 throw std::invalid_argument("the configuration to copy no longer exists: " + from);
+                             }
+                             stored.args = effective_args(from, *ref.model, scan);
+                             stored.env  = effective_env(from);
+                             if (const std::optional<StoredModelConfig> source = store_.model_config(from)) {
+                                 stored.idle_unload_min = source->idle_unload_min;
+                             }
+                         } else {
+                             // The artifact's computed defaults, whatever its Default configuration was edited to.
+                             stored.args = model_default_args(*ref.model, scan);
                          }
+                         if (body_args) { stored.args = *body_args; }
+                         if (body.contains("env")) { stored.env = parse_env(body["env"]); }
                          const std::string id = new_config_id(ref.model->key);
                          if (const std::string alias = trim(json_or<std::string>(body, "alias", "")); !alias.empty()) {
                              check_alias(alias, id, scan);
@@ -449,8 +481,7 @@ void Launcher::register_config_routes(const std::string& api) {
                          if (!is_named_config(ref.id) && stored && stored->alias) {
                              check_alias(config_default_alias(ref.id, *ref.model, scan), ref.id, scan);
                          }
-                         StoredModelConfig reset;
-                         reset.listed     = stored ? stored->listed : true;
+                         StoredModelConfig reset; // listed, as every configuration is by default
                          reset.updated_at = now_ms();
                          if (is_named_config(ref.id)) {
                              // A named configuration keeps its name and model id, with the defaults.
@@ -679,7 +710,19 @@ void Launcher::register_update_routes(const std::string& api) {
                          throw std::invalid_argument(alias + " is loaded from that folder: unload it first");
                      }
                      Json files = Json::array();
-                     for (const Json& file : update->value("files", Json::array())) { files.push_back(file.value("path", "")); }
+                     for (const Json& file : update->value("files", Json::array())) {
+                         files.push_back(file.value("path", ""));
+                         // Deleted since the check (by hand, or on a disk that is gone): an update replaces files, it
+                         // does not bring a deleted model back.
+                         std::error_code error;
+                         if (!std::filesystem::exists(utf8_path(target) / utf8_path(file.value("path", "")), error)) {
+                             model_updates_->check();
+                             send_error(s, 409, "update_changed",
+                                        file.value("path", "") + " is no longer in " + target +
+                                            ": download the model again from Discover if you want it back");
+                             return;
+                         }
+                     }
                      // Exactly the previewed files at the previewed commit (not `main` as it is by now), into the
                      // folder they are installed in; they replace the installed ones all together once all arrived.
                      const Json job = downloads_->create({{"repo", update->value("repo", "")},
@@ -745,6 +788,7 @@ void Launcher::register_disk_routes(const std::string& api) {
         event(failed.empty() ? "info" : "warn", "settings",
               "deleted " + what + " (" + format_bytes(freed) + " freed)" +
                   (failed.empty() ? "" : "; could not delete: " + failed.front()));
+        if (freed > 0) { model_updates_->check(); } // an update found for a deleted file is none any more
         if (!failed.empty()) { throw std::runtime_error("could not delete " + failed.front()); }
         return freed;
     };

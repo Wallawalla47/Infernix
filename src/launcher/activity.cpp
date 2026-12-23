@@ -133,6 +133,18 @@ void Launcher::absorb_metrics(const Json& metrics) {
             const std::string seen = instance + ":" + std::to_string(row.value("id", std::uint64_t{0}));
             if (!counted_rows_.insert(seen).second) { continue; }
             counted_order_.push_back(seen);
+            const std::optional<std::uint64_t> id = activity_of(row);
+            // An attached server also has the requests it served before the launcher attached and those that reach it
+            // directly: only the launcher's own count, those with an id given since the attach. A row of an earlier
+            // launcher session can carry the same id (they start at 1 again, and a request may wait for the attach to
+            // finish), but it ended before the attach was asked for.
+            if (snapshot.attached) {
+                const double ended = row.value("time", 0.0) * 1000.0;
+                if (!id || *id < attached_from_activity_ || *id >= next_activity_ ||
+                    (ended > 0.0 && ended < static_cast<double>(attached_since_))) {
+                    continue;
+                }
+            }
             sample.t = static_cast<std::int64_t>(row.value("time", 0.0) * 1000.0);
             if (sample.t == 0) { sample.t = now_ms(); }
             const std::string finish = row.value("finish", "");
@@ -151,7 +163,7 @@ void Launcher::absorb_metrics(const Json& metrics) {
             sample.decode_s          = row.value("decode_ms", 0.0) / 1000.0;
             sample.config_id         = serving;
             sample.client            = "unknown";
-            if (const std::optional<std::uint64_t> id = activity_of(row)) {
+            if (id) {
                 for (ProxyRecord& record : activity_) {
                     if (record.id != *id) { continue; }
                     if (record.model_key) { sample.config_id = *record.model_key; }

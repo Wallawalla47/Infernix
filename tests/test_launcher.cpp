@@ -1477,6 +1477,14 @@ void test_router_observer_failure() {
     router.shutdown();
 }
 
+// The value a suggestion gives `flag`; none when it leaves the option alone.
+std::optional<std::string> change_of(const LoadSuggestion& suggestion, std::string_view flag) {
+    for (const FlagChange& change : suggestion.changes) {
+        if (change.flag == flag) { return change.value; }
+    }
+    return std::nullopt;
+}
+
 void test_load_advice() {
     // infernix-serve's words when the official 27B NVFP4 did not fit at 240,000 tokens (RTX 5090).
     const std::string kv_error =
@@ -1494,7 +1502,7 @@ void test_load_advice() {
           "a port in use is a port failure");
     const std::vector<LoadSuggestion> fixed_port = suggest_port_fixes(61000, true);
     check(!fixed_port.empty() && fixed_port.front().title == "Let the launcher choose the server's port" &&
-              std::none_of(fixed_port.begin(), fixed_port.end(), [](const LoadSuggestion& s) { return s.args.has_value(); }),
+              std::none_of(fixed_port.begin(), fixed_port.end(), [](const LoadSuggestion& s) { return !s.changes.empty(); }),
           "a fixed port's advice starts with the automatic port, and changes no launch parameter");
     const std::vector<LoadSuggestion> automatic_port = suggest_port_fixes(61000, false);
     check(!automatic_port.empty() && automatic_port.front().title == "Stop the program that holds port 61000",
@@ -1517,24 +1525,24 @@ void test_load_advice() {
     const std::vector<LoadSuggestion> fixes = suggest_load_fixes("vram", dense, args, figures, facts);
     // Measured: the artifact starts at up to ~196,000 tokens beside the 1 GiB headroom.
     const auto lower = std::find_if(fixes.begin(), fixes.end(), [](const LoadSuggestion& s) {
-        return s.args && flag_value(*s.args, "--max-context") != "240000";
+        return change_of(s, "--max-context").has_value();
     });
     check(lower != fixes.end(), "a smaller context is suggested");
     if (lower != fixes.end()) {
-        const std::uint64_t context = std::stoull(*flag_value(*lower->args, "--max-context"));
+        const std::uint64_t context = std::stoull(*change_of(*lower, "--max-context"));
         check(context >= 160000 && context <= 196000 && context % 4096 == 0, "the suggested context fits, in 4,096 steps");
-        check(flag_value(*lower->args, "--kv-dtype") == "int8", "a suggestion changes one thing");
+        check(lower->changes.size() == 1, "a suggestion changes one thing");
     }
     check(std::any_of(fixes.begin(), fixes.end(),
-                      [](const LoadSuggestion& s) { return s.args && flag_value(*s.args, "--vram-headroom-mib") == "0"; }),
+                      [](const LoadSuggestion& s) { return change_of(s, "--vram-headroom-mib") == "0"; }),
           "the headroom can be given up");
     check(std::any_of(fixes.begin(), fixes.end(),
-                      [](const LoadSuggestion& s) { return s.args && flag_value(*s.args, "--max-concurrency") == "1"; }),
+                      [](const LoadSuggestion& s) { return change_of(s, "--max-concurrency") == "1"; }),
           "one lane is suggested");
     check(std::none_of(fixes.begin(), fixes.end(),
-                       [](const LoadSuggestion& s) { return s.args && flag_value(*s.args, "--kv-dtype") != "int8"; }),
+                       [](const LoadSuggestion& s) { return change_of(s, "--kv-dtype").has_value(); }),
           "INT8 KV is not suggested again");
-    check(std::any_of(fixes.begin(), fixes.end(), [](const LoadSuggestion& s) { return !s.args; }),
+    check(std::any_of(fixes.begin(), fixes.end(), [](const LoadSuggestion& s) { return s.changes.empty(); }),
           "other programs' GPU memory is named");
 
     ScannedModel offloaded;
@@ -1544,22 +1552,21 @@ void test_load_advice() {
         "ram", offloaded, {"--max-context", "262144", "--host-context-mib", "8192"}, figures, facts);
     check(std::any_of(ram.begin(), ram.end(),
                       [](const LoadSuggestion& s) {
-                          return s.args && flag_value(*s.args, "--ram-free-mib") == "12288" &&
-                                 flag_value(*s.args, "--expert-ram-mib") == "auto";
+                          return change_of(s, "--ram-free-mib") == "12288" && change_of(s, "--expert-ram-mib") == "auto";
                       }),
           "more RAM left free with automatic expert sizing");
     check(std::any_of(ram.begin(), ram.end(),
-                      [](const LoadSuggestion& s) { return s.args && flag_value(*s.args, "--host-context-mib") == "4096"; }),
+                      [](const LoadSuggestion& s) { return change_of(s, "--host-context-mib") == "4096"; }),
           "a smaller Host prefix cache");
     // Without the plan's figures: the suggestions that need none (no estimated context, no RAM-free figure guessed).
     const std::vector<LoadSuggestion> blind = suggest_load_fixes("vram", dense, args, PlanFigures{}, facts);
     check(std::none_of(blind.begin(), blind.end(),
-                       [](const LoadSuggestion& s) { return s.args && flag_value(*s.args, "--vram-headroom-mib") == "0"; }),
+                       [](const LoadSuggestion& s) { return change_of(s, "--vram-headroom-mib").has_value(); }),
           "no headroom figure without the plan");
     const std::vector<LoadSuggestion> blind_ram =
         suggest_load_fixes("ram", offloaded, {"--max-context", "262144"}, PlanFigures{}, facts);
     check(std::none_of(blind_ram.begin(), blind_ram.end(),
-                       [](const LoadSuggestion& s) { return s.args && flag_value(*s.args, "--ram-free-mib").has_value(); }),
+                       [](const LoadSuggestion& s) { return change_of(s, "--ram-free-mib").has_value(); }),
           "no --ram-free-mib suggestion without its current figure");
 }
 
@@ -1642,7 +1649,7 @@ void test_round7_option_and_advice() {
     const auto offers_int8 = [&](const Args& args) {
         const std::vector<LoadSuggestion> fixes = suggest_load_fixes("vram", dense, args, PlanFigures{}, facts);
         return std::any_of(fixes.begin(), fixes.end(),
-                           [](const LoadSuggestion& s) { return s.args && flag_value(*s.args, "--kv-dtype") == "int8"; });
+                           [](const LoadSuggestion& s) { return change_of(s, "--kv-dtype") == "int8"; });
     };
     check(offers_int8({"--max-context", "65536"}), "a normal start is offered INT8 KV");
     check(offers_int8({"--max-context", "65536", "--kv-dtype", "bf16"}), "an explicit bf16 start is offered INT8 KV");
@@ -1652,18 +1659,16 @@ void test_round7_option_and_advice() {
     const std::vector<LoadSuggestion> already =
         suggest_load_fixes("vram", dense, {"--max-context", "65536", "--kv-dtype", "int8"}, PlanFigures{}, facts);
     check(!already.empty() && std::none_of(already.begin(), already.end(),
-                                           [](const LoadSuggestion& s) { return s.args && flag_value(*s.args, "--kv-dtype") != "int8"; }),
+                                           [](const LoadSuggestion& s) { return change_of(s, "--kv-dtype").has_value(); }),
           "an INT8 start is not offered a KV change");
     const std::vector<LoadSuggestion> lossless =
         suggest_load_fixes("vram", dense, {"--max-context", "65536", "--max-concurrency", "2", "--lossless"}, PlanFigures{}, facts);
     check(std::any_of(lossless.begin(), lossless.end(),
-                      [](const LoadSuggestion& s) {
-                          return s.args && flag_value(*s.args, "--max-concurrency") == "1" && has_flag(*s.args, "--lossless");
-                      }) &&
+                      [](const LoadSuggestion& s) { return change_of(s, "--max-concurrency") == "1"; }) &&
               std::any_of(lossless.begin(), lossless.end(),
-                          [](const LoadSuggestion& s) {
-                              return s.args && flag_value(*s.args, "--max-context") != "65536" && has_flag(*s.args, "--lossless");
-                          }),
+                          [](const LoadSuggestion& s) { return change_of(s, "--max-context").has_value(); }) &&
+              std::none_of(lossless.begin(), lossless.end(),
+                           [](const LoadSuggestion& s) { return change_of(s, "--lossless").has_value(); }),
           "lossless keeps the context and concurrency suggestions, and --lossless");
 }
 
@@ -2800,6 +2805,7 @@ void test_model_updates() {
         ModelUpdates::Hooks hooks;
         hooks.jobs       = [&] { return jobs; };
         hooks.list_files = [&](const std::string&, const std::atomic<bool>*) { return listing; };
+        hooks.on_disk    = [](const std::filesystem::path&) { return true; };
         ModelUpdates updates(hooks);
         updates.check();
         const auto until = std::chrono::steady_clock::now() + 10s;

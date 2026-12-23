@@ -328,12 +328,15 @@ file name without its part numbering, and any other name can be set (two configu
 share one). A configuration can be hidden from the list.
 
 **Configurations.** An artifact has its default configuration and any number of named ones (**New
-configuration**, copied from the one on screen), each with its own model id (by default the
+configuration** starts from the defaults the launcher computes for the artifact, whatever its default configuration was
+changed to, or from a configuration you choose; **Duplicate** copies the one on screen), each with its own model id (by default the
 artifact's id with the name appended, `Qwen3.8-27B-long-context`), launch parameters, environment
 and idle unload, so one artifact can be served as several models (a long-context one and a
 two-request one, say). Loading another configuration of the loaded artifact restarts the server
 with its parameters. A named configuration can be renamed or deleted; the default one can only be
-restored to the defaults.
+restored to the defaults. **Restore defaults** returns the launch parameters, environment, idle unload and listing
+(a hidden configuration is listed again) to the defaults, and the default configuration's model id; a named one keeps
+its name and model id.
 
 **Environment.** Variables set for the configuration's `infernix-serve` only (`CUDA_VISIBLE_DEVICES`,
 `INFERNIX_*` switches), on top of the launcher's own environment.
@@ -572,7 +575,8 @@ infernix-serve's `/health` does. The event log and the usage page name the key e
 with. Listening on another address than loopback without a key logs a warning.
 
 The web UI and its management API (`/launcher/api`) answer this computer without a key. From
-another computer they need **Manage from other computers** on, and then follow the keys as `/v1`
+another computer they need **Manage from other computers** on since the launcher started (turning it on takes a restart;
+turning it off closes them at once), and then follow the keys as `/v1`
 does: with no key they are open to every computer that reaches the launcher (listening beyond
 loopback with remote management on and no key is that choice); once any key exists they need an
 Admin key, which the UI asks for once and keeps as a sign-in cookie (HttpOnly, SameSite=Strict, 30
@@ -652,7 +656,8 @@ tool has one generation per round). For days saved before 2026-12-04, which kept
 is estimated as the output tokens less one per request. The figures are the server's own for each request, matched to the
 launcher's record by its request label, and are kept in `infernix-launcher-usage.json` (written at
 most every 30 seconds and when the launcher stops). Requests a server ended before they reached its
-records (a crash) are not counted.
+records (a crash) are not counted. Of an [attached server](#attach-to-a-running-server) only the requests that
+came through the launcher count, not those it served before or answers directly.
 
 ## Updates
 
@@ -663,7 +668,8 @@ with the repository on Hugging Face (two minutes after starting, then every 6 ho
 lists the changed files with their size. A file's installed copy is its newest finished download, over all the
 downloads of that repository into the folder, so an update of some files does not stop the others being checked;
 files are compared by LFS SHA-256, git blob id (a configuration file edited to the same length is seen) and size;
-a file whose identity cannot be compared (a git file that became an LFS file) is offered. "Installed later" is the
+a file whose identity cannot be compared (a git file that became an LFS file) is offered; a file that is no longer
+in its folder (its model was deleted, from the launcher or by hand) is not. "Installed later" is the
 order the downloads finished in, not their clocks. An installed file the repository no longer lists (moved or renamed
 there) is shown under `missing_upstream` for you to reconcile by hand; nothing is deleted or fetched under another
 name. **Update** downloads exactly the listed files at the commit the check saw (not at `main` as it is by then), into
@@ -677,7 +683,8 @@ download is not checked.
 (`Wallawalla47/Infernix`) and shows the release notes. **Download** fetches the release zip and
 checks its SHA-256; **Install and restart** stops the loaded model in order, exits, copies the
 release over the launcher's folder (adding and replacing files; `infernix-launcher.json`, logs,
-chats and anything else of yours stay) and starts the new launcher with the same options. A
+chats and anything else of yours stay) and starts the new launcher with the same options (a relative `--data-dir`,
+`--serve` or `--ui-dir` still names the place it named from the folder you started the launcher in). A
 launcher in a folder it cannot write to cannot update itself. On Linux, update from the source.
 
 ## Watchdog
@@ -713,7 +720,8 @@ load starts; the suggestions show a second or so after the error, and a plan not
 the estimate), giving up the 1 GiB of VRAM headroom, one request at a time, INT8 KV
 when it was BF16; for RAM, more RAM left free with automatic expert sizing (`--ram-free-mib`,
 `--expert-ram-mib auto`) and a smaller Host prefix cache (`--host-context-mib`); and how much other
-programs hold. **Apply** saves a change into the model's parameters; **Apply and load** also loads it.
+programs hold. **Apply** makes a change in the configuration's parameters as they are then, so several can be applied
+one after the other and an edit saved since the failure stays; **Apply and load** also loads it.
 
 A GPU that fills up is normal for models with offloaded experts (their expert cache takes the VRAM
 the rest leaves), so the launcher does not judge VRAM by how full the GPU is; the server sizes its
@@ -755,8 +763,8 @@ can be written.
 |---|---|---|
 | Host, port | `127.0.0.1`, `1234` | listen address (applies after a restart) |
 | API keys | none | named keys; with any, `/v1` needs one ([API keys](#api-keys-and-remote-access)) |
-| Manage from other computers | off | the web UI from other computers; an Admin key once any key exists |
-| CORS | on | browser access headers on every answer: any origin, and `infernix-serve`'s request headers (`Authorization` named, which a wildcard does not cover), `api-key` and the rest (applies after a restart) |
+| Manage from other computers | off | the web UI from other computers; an Admin key once any key exists (turning it on applies after a restart, turning it off at once) |
+| CORS | on | browser access headers on every answer: any origin, and `infernix-serve`'s request headers (`Authorization` named, which a wildcard does not cover), `api-key` and the rest; an [attached server](#attach-to-a-running-server)'s own are not passed on (applies after a restart) |
 | llama.cpp endpoints | off | `llama-server`'s router API for llama.cpp providers ([llama.cpp endpoints](#llamacpp-endpoints)) |
 | `infernix-serve` | beside the launcher | the server executable; its `--help` drives the option reference |
 | Server port | automatic | the loopback port of the managed server |
@@ -768,7 +776,7 @@ can be written.
 | Model routes | none | requested-name patterns to configurations |
 | Unknown model names | use the loaded model | or reject them |
 | Default model, load on start | none, off | the model for unknown names when none is loaded; load it (else the last one) at startup |
-| Keep each model's prefix cache | off | adds `--prefix-cache-file` in the data folder for every model |
+| Keep each model's prefix cache | off | adds `--prefix-cache-file` in the data folder for every model, except a configuration that names its own file or keeps no cache to save (`--no-prefix-reuse`, or `--host-context-mib 0`) |
 | Download connections, verify | 8, on | parallel connections per file; hash check |
 | Log folder | the launcher's folder | the event log, the request-content log and `serve-logs/` (the logs apply at once; `serve-logs/` from the next load) |
 | Record request and response contents | off | `infernix-launcher-requests.jsonl` ([Event log](#event-log)) |

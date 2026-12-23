@@ -601,7 +601,7 @@ def features(launcher: Launcher, port: int, data: Path) -> None:
         check("a plan that does not fit, with the largest context that fits first",
               status == 200 and plan.get("fits") is False and all(isinstance(s, dict) for s in suggestions)
               and f"{plan.get('max_context'):,}" in first.get("title", "")
-              and str(plan.get("max_context")) in (first.get("args") or []),
+              and first.get("changes") == [{"flag": "--max-context", "value": str(plan.get("max_context"))}],
               "; ".join(str(s.get("title") if isinstance(s, dict) else s) for s in suggestions))
 
     with section("Launch preview: an option given without the one it needs"):
@@ -1163,9 +1163,22 @@ def watchdog(launcher: Launcher, port: int, data: Path, skip_ram: bool) -> None:
     check("a VRAM shortfall refuses the request with the server's reason", status == 503 and "KV capacity" in json.dumps(body),
           str(body)[:160])
     check("...and is reported with suggested changes", len(suggestions) >= 2, "; ".join(s["title"] for s in suggestions))
-    lower = next((s for s in suggestions if s["args"] and "--max-context" in s["args"]), None)
+    lower = next((s for s in suggestions if any(c["flag"] == "--max-context" for c in s["changes"])), None)
     check("one suggestion lowers the context to what the server's plan fits",
           bool(lower) and lower is suggestions[0] and "225,280" in lower["title"], lower and lower["title"])
+    # IC-D20: applied one after the other, as the banner's Apply does, every suggestion holds, and so does an edit saved
+    # since the failure.
+    call(port, "PUT", f"/launcher/api/models/{key}/config", {"args": failing + ["--log-level", "debug"]})
+    wanted = [c for s in suggestions for c in s["changes"]]
+    saved: dict = {}
+    for suggestion in suggestions:
+        if suggestion["changes"]:
+            status, saved = call(port, "PUT", f"/launcher/api/models/{key}/config", {"changes": suggestion["changes"]})
+    args = saved.get("args", [])
+    held = [args[i + 1] == c["value"] for c in wanted for i, a in enumerate(args[:-1]) if a == c["flag"]]
+    check("the suggestions applied one after the other all hold, with an edit saved since the failure",
+          status == 200 and len(wanted) >= 2 and len(held) == len(wanted) and all(held) and "--log-level" in args,
+          f"{wanted} in {args}")
 
     # infernix-serve binds its port exclusively. An automatic port another program takes in the
     # moment before the server binds it (the stand-in refuses its port once) is retried, unreported.
@@ -1372,6 +1385,8 @@ def attach(launcher: Launcher, port: int, data: Path) -> None:
             call(port, "POST", f"{api}/unload", {})
             wait_for(lambda: instance(port)["state"] in ("idle", "failed"), 30)
         with section("attach: attached"):
+            for _ in range(3):  # served before the attach: not the launcher's
+                call(free, "POST", "/v1/chat/completions", chat("outside-model", 8))
             status, body = call(port, "POST", f"{api}/attach", {"port": free, "log_file": str(outside_log)})
             now = wait_for(lambda: (lambda i: i if i["state"] == "ready" else None)(instance(port)), 40, 0.2) or {}
             check("attach: the outside server is attached and ready",
@@ -1389,6 +1404,15 @@ def attach(launcher: Launcher, port: int, data: Path) -> None:
             routed = [a.get("routed_by") for a in activity(port)]
             check("attach: a request naming no model is served by it", status == 200 and "attached" in routed,
                   f"{status} {routed[:4]}")
+
+            def counted() -> int:
+                rows = call(port, "GET", f"{api}/usage")[1]["rows"]
+                return sum(row["requests"] for row in rows if row["config_id"] == f"attached:{free}")
+
+            wait_for(lambda: counted() >= 2, 10, 0.3)
+            time.sleep(1.5)  # another reading of its rows
+            check("attach: Usage counts the two requests of the launcher, not the three before the attach",
+                  counted() == 2, str(counted()))
             metrics = wait_for(lambda: (lambda m: m if isinstance(m, dict) and m.get("live") else None)(
                 call(port, "GET", f"{api}/metrics")[1]), 10, 0.3)
             check("attach: its metrics reach the dashboard", bool(metrics))

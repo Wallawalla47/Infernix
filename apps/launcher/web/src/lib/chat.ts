@@ -737,10 +737,10 @@ function warnStale(qc: QueryClient, id: string): void {
 /** Replaces the page's copy of a chat with the stored one (what this page held and had not saved is dropped). The
  * stored chat is read first: if that fails the page's copy is kept, since it may be the only one of its turns. */
 export async function reloadChat(qc: QueryClient, id: string): Promise<void> {
+  // An edit made while the saves finish or the stored chat is read is newer than what was asked to be dropped.
+  const generation = editGeneration.get(id) ?? 0;
   stopReply(id);
   await saving.get(id)?.done;
-  // An edit made while the stored chat is read or the saves finish is newer than what was asked to be dropped.
-  const generation = editGeneration.get(id) ?? 0;
   let raw: Chat;
   try {
     raw = await api.chat(id);
@@ -748,12 +748,16 @@ export async function reloadChat(qc: QueryClient, id: string): Promise<void> {
     toast.error(`The saved chat could not be loaded, so this copy is kept: ${errorMessage(error)}`);
     return;
   }
-  cancelSaveTimer(id);
-  await saving.get(id)?.done;
-  if ((editGeneration.get(id) ?? 0) !== generation) {
+  // Without an edit since, a save still due is of what the reload drops. An edit made since has its own save due (or
+  // running), which must stay: this copy is kept, and nothing else would store it.
+  const edited = () => (editGeneration.get(id) ?? 0) !== generation;
+  if (!edited()) cancelSaveTimer(id);
+  while (saving.has(id)) await saving.get(id)?.done;
+  if (edited()) {
     toast.error("The chat was edited while the saved one was loaded, so this copy is kept.");
     return;
   }
+  cancelSaveTimer(id); // the retry of a save that failed meanwhile
   stale.delete(id);
   failedSaves.delete(id);
   putEntry({ chat: normalizeChat(raw, id), saved: true, reply: null });
@@ -920,8 +924,7 @@ async function renameNow(qc: QueryClient, id: string, title: string): Promise<vo
   // A stored chat: only its title changes, on the server, whatever turns another tab has saved since this page read
   // it. (A whole-chat save of this page's copy would replace them.) What this page has to save goes first, so the
   // save that follows is not made from a revision the rename passed.
-  cancelSaveTimer(id);
-  if (saving.has(id) || hasLocalChanges(id, entry)) await persist(qc, id);
+  if (hasLocalChanges(id, entry)) await persist(qc, id); // also ends the timer of a save that is due
   const before = store.entries[id];
   if (!before) return;
   try {

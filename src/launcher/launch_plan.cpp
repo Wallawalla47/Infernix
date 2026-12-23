@@ -204,18 +204,16 @@ Json Launcher::fit_plan_json(const std::string& config_id, const ScannedModel& m
         if (!context_auto(args) && out["max_context"].is_number_unsigned() && out["max_context"].get<std::uint64_t>() < context_length(args) &&
             out["max_context"].get<std::uint64_t>() > 0) {
             const std::uint64_t fit_tokens = out["max_context"].get<std::uint64_t>();
-            Args fitted = args;
-            set_flag(fitted, "--max-context", std::to_string(fit_tokens));
             Json kept = Json::array();
             for (const Json& suggestion : suggestions) {
                 if (!suggestion.value("title", "").starts_with("Lower the context")) { kept.push_back(suggestion); }
             }
             std::string tokens = std::to_string(fit_tokens);
             for (int at = static_cast<int>(tokens.size()) - 3; at > 0; at -= 3) { tokens.insert(static_cast<std::size_t>(at), ","); }
-            const Json fit = {{"title", "Lower the context to " + tokens + " tokens"},
-                              {"detail", "The largest --max-context that fits with these settings, by the server's own sizing."},
-                              {"args", fitted}};
-            kept.insert(kept.begin(), fit);
+            const LoadSuggestion fit{"Lower the context to " + tokens + " tokens",
+                                     "The largest --max-context that fits with these settings, by the server's own sizing.",
+                                     {{"--max-context", std::to_string(fit_tokens)}}};
+            kept.insert(kept.begin(), to_json(fit));
             suggestions = std::move(kept);
         }
         out["suggestions"] = suggestions;

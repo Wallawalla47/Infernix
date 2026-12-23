@@ -329,7 +329,7 @@ bool Launcher::bind(std::string& error) {
 bool Launcher::restart_needed(const Settings& desired) const {
     // A start-up option (--host, --port) wins over the saved value, so the saved one differing from it needs no restart.
     return options_.host.value_or(desired.host) != bound_host_ || options_.port.value_or(desired.port) != bound_port_ ||
-           desired.cors != applied_cors_ || desired.allow_remote_admin != applied_remote_admin_;
+           desired.cors != applied_cors_ || remote_admin_needs_restart(desired.allow_remote_admin, applied_remote_admin_);
 }
 
 std::string Launcher::event_log_file() const { return path_utf8(event_log_.events_file()); }
@@ -701,7 +701,8 @@ Json Launcher::model_config_json(const std::string& config_id, const ScannedMode
             {"default_args", defaults},
             {"env", env},
             {"idle_unload_min", stored && stored->idle_unload_min ? Json(*stored->idle_unload_min) : Json(nullptr)},
-            {"customized", named || args != defaults || alias != def_alias || !env.empty()},
+            {"customized", named || args != defaults || alias != def_alias || !env.empty() ||
+                               (stored && (!stored->listed || stored->idle_unload_min))},
             {"context_length", advertised_context(config_id, model, args)},
             {"context_auto", context_auto(args)},
             {"vision", model.has_vision && has_flag(args, "--vision")},
@@ -833,8 +834,7 @@ std::optional<std::string> Launcher::alias_owner(const std::string& alias) const
 // Model lifecycle
 
 std::optional<std::filesystem::path> Launcher::prefix_cache_file(const std::string& config_id, const Args& args) const {
-    if (!store_.settings().persist_prefix_cache || has_flag(args, "--prefix-cache-file") ||
-        has_flag(args, "--no-prefix-reuse")) {
+    if (!store_.settings().persist_prefix_cache || has_flag(args, "--prefix-cache-file") || !saves_prefix_cache(args)) {
         return std::nullopt;
     }
     std::string name = config_id;
@@ -938,12 +938,21 @@ std::string Launcher::attach_server(int port, const std::filesystem::path& log_f
             prior_entry != attach_entries_.end() ? std::optional<Json>(prior_entry->second) : std::nullopt;
         attach_specs_[spec.model_key]   = spec;
         attach_entries_[spec.model_key] = entry;
+        std::uint64_t first_activity = 0;
+        const std::int64_t since     = now_ms();
+        {
+            std::lock_guard activity(activity_mutex_);
+            first_activity = next_activity_;
+        }
         if (!router_->request_load_if_idle(spec.model_key)) {
             if (kept_spec) { attach_specs_[spec.model_key] = *kept_spec; } else { attach_specs_.erase(spec.model_key); }
             if (kept_entry) { attach_entries_[spec.model_key] = *kept_entry; } else { attach_entries_.erase(spec.model_key); }
             throw std::invalid_argument("a model was loaded while the launcher probed " + where +
                                         ": unload it first; the launcher attaches only while it runs no model of its own");
         }
+        std::lock_guard activity(activity_mutex_);
+        attached_from_activity_ = first_activity;
+        attached_since_         = since;
     }
     event("info", "model", "attach to the infernix-serve on " + where + " (" + alias + ") requested from the launcher",
           {{"model_key", spec.model_key}, {"port", port}});
@@ -1176,7 +1185,7 @@ Json Launcher::instance_json() const {
     const InstanceSnapshot s = supervisor_->snapshot();
     Json memory              = nullptr;
     if (s.usage) { memory = {{"working_set", s.usage->working_set}, {"private_bytes", s.usage->private_bytes}}; }
-    const std::optional<std::string> pending = router_ ? router_->pending_model() : std::nullopt;
+    const std::optional<std::string> pending = router_ ? router_->waiting_switch() : std::nullopt;
     const auto opt_i64 = [](const std::optional<std::int64_t>& v) { return v ? Json(*v) : Json(nullptr); };
     Json incident = nullptr;
     {
@@ -1780,8 +1789,11 @@ bool Launcher::admin_allowed(const Request& request, Response& response) {
     const std::optional<ApiKey> admin = admin_key(request);
     if (!page_checks(request, &response, admin.has_value())) { return false; }
     if (is_loopback(request.remote_addr)) { return true; }
-    if (!settings.allow_remote_admin) {
-        send_error(response, 403, "forbidden", "the launcher's management API answers this computer only (Settings, Server)");
+    if (!remote_admin_open(settings.allow_remote_admin, applied_remote_admin_)) {
+        send_error(response, 403, "forbidden",
+                   settings.allow_remote_admin
+                       ? "remote management was turned on after the launcher started: restart the launcher to open it"
+                       : "the launcher's management API answers this computer only (Settings, Server)");
         return false;
     }
     if (settings.api_keys.empty() || admin) { return true; }

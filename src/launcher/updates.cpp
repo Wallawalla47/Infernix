@@ -14,6 +14,7 @@
 #include <fstream>
 #include <map>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <random>
 #include <regex>
@@ -128,6 +129,17 @@ std::optional<std::filesystem::path> release_root(const std::filesystem::path& d
 }
 
 } // namespace
+
+std::vector<std::string> restart_arguments(std::vector<std::string> arguments) {
+    for (std::size_t i = 0; i + 1 < arguments.size(); ++i) {
+        const std::string& option = arguments[i];
+        const bool path = option == "--data-dir" || option == "--serve" || option == "--ui-dir";
+        if (!path && option != "--host" && option != "--port") { continue; } // takes no value
+        ++i;
+        if (path) { arguments[i] = path_utf8(std::filesystem::absolute(utf8_path(arguments[i]))); }
+    }
+    return arguments;
+}
 
 std::vector<std::string> prepare_update_rollback(const std::filesystem::path& release,
                                                  const std::filesystem::path& install,
@@ -347,6 +359,17 @@ void ModelUpdates::check_now() {
             if (file.value("state", "") == "skipped" && place.installed.contains(file.value("path", ""))) { continue; }
             place.installed[file.value("path", "")] = file;
         }
+    }
+    // The records outlive the files: what was deleted since is not installed, and "updating" it would download it again.
+    // A repository of which nothing is left is not looked up.
+    for (auto place = places.begin(); place != places.end();) {
+        std::erase_if(place->second.installed, [&](const auto& file) {
+            const std::filesystem::path path = utf8_path(place->second.target_dir) / utf8_path(file.first);
+            if (hooks_.on_disk) { return !hooks_.on_disk(path); }
+            std::error_code unreadable;
+            return !std::filesystem::exists(path, unreadable);
+        });
+        place = place->second.installed.empty() ? places.erase(place) : std::next(place);
     }
     Json updates = Json::array();
     std::optional<std::string> error;

@@ -165,7 +165,7 @@ export interface ModelConfig {
   env: EnvVar[];
   /** Unload after this many minutes without requests; null = Settings.idle_unload_min; 0 = never. */
   idle_unload_min: number | null;
-  /** args, env or alias differ from the defaults (named configurations: always true). */
+  /** args, env, alias, listing or idle unload differ from the defaults (named configurations: always true). */
   customized: boolean;
   /** Effective --max-context (8192 when absent); with --max-context auto, the loaded server's resolved
    * context, or the model's own before it loads. */
@@ -417,8 +417,17 @@ export interface ModelConfigPatch {
   alias?: string;
   listed?: boolean;
   args?: string[];
+  /** Options to set on the configuration's parameters as they are when the request arrives (after `args`, if both are
+   * given): how a LoadSuggestion is applied without undoing an edit saved meanwhile. */
+  changes?: FlagChange[];
   env?: EnvVar[];
   idle_unload_min?: number | null;
+}
+
+/** An option and the value it is given. */
+export interface FlagChange {
+  flag: string;
+  value: string;
 }
 
 /** POST /launcher/api/scripts/import `{ text, file_name? }`: the infernix-serve (or ninfer-serve)
@@ -523,7 +532,8 @@ export interface InstanceInfo {
   /** Proxied requests running on the child / waiting for a model. */
   in_flight: number;
   waiting: number;
-  /** Model a pending switch will load once the current one drains. */
+  /** Model a pending switch will load once the current one (ready, or still loading) makes way; null while a model
+   * loads that nothing follows. */
   pending_model: string | null;
   /** model_key is a configuration id; these name the artifact and the configuration. */
   artifact_key: string | null;
@@ -562,9 +572,8 @@ export interface Incident {
 export interface LoadSuggestion {
   title: string;
   detail: string;
-  /** The model's full launch parameters with the change made (PUT .../config {args}); null for
-   * advice without a flag (close other programs). */
-  args: string[] | null;
+  /** The options to set (PUT .../config {changes}); empty for advice without a flag (close other programs). */
+  changes: FlagChange[];
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1328,7 +1337,8 @@ export interface DeleteRequest {
  * files changed since. POST /launcher/api/updates/check re-checks now (it also runs every 6
  * hours); POST /launcher/api/updates/{job id}/apply {latest_revision} queues a download of the changed
  * files into the same folder (refused while that model is loaded, and with 409 when `latest_revision`
- * is not the revision of the update as it stands now: it changed since the page showed it). A folder's installed files are the newest
+ * is not the revision of the update as it stands now: it changed since the page showed it, or when one of
+ * its files was deleted since). Files that are no longer on the disk are not offered. A folder's installed files are the newest
  * download of each file over all its finished downloads, compared with the repository by LFS
  * SHA-256, git blob id or size; the update downloads exactly the listed files at `latest_revision`
  * (not at `main` as it is by then), and replaces the installed files only once all are downloaded

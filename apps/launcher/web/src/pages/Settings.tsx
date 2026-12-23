@@ -279,9 +279,10 @@ export function SettingsPage() {
       {state?.restart_required ? (
         <Alert variant="warning">
           <RotateCw />
-          <AlertTitle>Restart the launcher to apply the new address</AlertTitle>
+          <AlertTitle>Restart the launcher to apply the new settings</AlertTitle>
           <AlertDescription>
-            The listen address, port or remote access changed. Close infernix-launcher and start it again; your settings are kept.
+            The listen address, port or CORS setting changed, or managing from other computers was turned on. Until then the
+            launcher runs with the earlier ones. Close infernix-launcher and start it again; your settings are kept.
           </AlertDescription>
         </Alert>
       ) : null}
@@ -465,7 +466,7 @@ export function SettingsPage() {
             </FieldRow>
             <FieldRow
               label="Manage from other computers"
-              help="Allow this page and its management API from non-loopback addresses; once any API key exists, they sign in with an admin key."
+              help="Allow this page and its management API from non-loopback addresses; once any API key exists, they sign in with an admin key; without a key, everyone who reaches the launcher can manage it. Turning it on takes a restart of the launcher; turning it off applies at once."
             >
               <div className="flex sm:justify-end">
                 <Switch
@@ -527,7 +528,7 @@ export function SettingsPage() {
             </FieldRow>
             <FieldRow
               label="Keep each model's prefix cache"
-              help="Save the prefix cache when a model unloads and restore it at its next load (adds --prefix-cache-file in the launcher folder; several GB per model)."
+              help="Save the prefix cache when a model unloads and restore it at its next load (adds --prefix-cache-file in the launcher folder; several GB per model). A configuration without a Host prefix cache (--host-context-mib 0, --no-prefix-reuse) has none to save."
             >
               <div className="flex sm:justify-end">
                 <Switch
