@@ -304,7 +304,9 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences, std:
         positions[b] = static_cast<std::int32_t>(lane.state_tokens);
     }
     // Proposals: a round verifies 1 + the longest row's drafts; a row may draft at most one token
-    // fewer than it may still emit, so every verified position lies in its reservation. A longer
+    // fewer than it may still emit, so every token it can emit lies in its reservation. Its padding to the
+    // longest row's columns lies there too, because the row with the fewest positions left in its pages bounds
+    // the round (column_room): behind them the block table names an earlier request's pages. A longer
     // n-gram copy proposal replaces a row's MTP drafts. By round size (design 11.3, 19.3.5):
     // - one row: its own draft length, maximizing its expected tokens per round time;
     // - two rows, with the adaptive-speculation fast path: one draft length for both
@@ -347,6 +349,8 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences, std:
     std::array<std::int32_t, kMaximumConcurrency> extents{};
     std::int32_t width    = 1;
     std::int32_t budgeted = 0; // the drafter's longest extent within the rows' output budgets (RX-70)
+    std::int32_t room     = chain_width_;
+    for (std::int32_t b = 0; b < batch && batch > 1; ++b) { room = std::min(room, column_room(lanes_[lanes[b]])); }
     for (std::int32_t b = 0; b < batch && max_width_ > 1; ++b) {
         Lane& lane = lanes_[lanes[b]];
         drafts_[b].clear();
@@ -356,14 +360,14 @@ PendingBatch ProgramImpl::decode(std::span<const SequenceHandle> sequences, std:
             static_cast<std::size_t>(b) < budgets.size() ? budgets[b].generated_tokens_remaining : 0U;
         if (remaining < 2) { continue; }
         auto limit = std::min<std::uint32_t>(static_cast<std::uint32_t>(chain_width_ - 1), remaining - 1U);
-        if (batch > 1) { limit = std::min<std::uint32_t>(limit, static_cast<std::uint32_t>(pair_k)); }
+        if (batch > 1) { limit = std::min<std::uint32_t>(limit, static_cast<std::uint32_t>(std::max(0, std::min(pair_k, room - 1)))); }
         if (drafter_live(lane) && wanted[b] > 0) {
             extents[b] = static_cast<std::int32_t>(std::min<std::uint32_t>(limit, static_cast<std::uint32_t>(wanted[b])));
             budgeted   = std::max(budgeted, extents[b]);
         }
         ngram_bucket_[b] = -1;
         const bool rested = lane.copy_cooldown.begin_round();
-        if (speculate && lane.proposer && rested) {
+        if (speculate && limit > 0 && lane.proposer && rested) {
             auto match = lane.proposer->propose(lane.history, limit, options_.ngram_min_match);
             const int bucket   = ngram_bucket(match.matched);
             copy_available_[b] = !match.tokens.empty();

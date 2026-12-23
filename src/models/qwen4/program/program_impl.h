@@ -1734,6 +1734,13 @@ private:
                          io_words(io_layout_.block_rope, 3ULL * batch), batch, b);
     }
 
+    // The columns a round may give `lane` from its frontier on: those its KV pages hold (reserve_units: one round's,
+    // within the request's extent). The block table's entries behind them are an earlier request's.
+    [[nodiscard]] std::int32_t column_room(const Lane& lane) const noexcept {
+        const auto pages = static_cast<std::int64_t>(lane.prefix.page_base) + static_cast<std::int64_t>(lane.pages.size());
+        return static_cast<std::int32_t>(std::max<std::int64_t>(pages * kPagedKVPageSize - lane.state_tokens, 0));
+    }
+
     // The n-gram rows of `count` positions starting at `begin`, from the tokens before them; the
     // traffic counts toward `lane`'s request.
     void stage_ngram(Lane& lane, const std::vector<std::int32_t>& history, std::int32_t begin, std::int32_t count,
