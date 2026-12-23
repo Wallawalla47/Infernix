@@ -3040,6 +3040,26 @@ void test_tap_planner() {
     require(both.size() == 2 && both[0].position == 2109 && both[1].position == 2115,
             "an explicit breakpoint must not displace an earlier semantic boundary");
 
+    // A conversation whose next turn resumes at this turn's endpoint keeps neither mark of its latest turn; a breakpoint
+    // the client names, the structural boundaries and the message boundaries stay.
+    const std::vector<TapHint> latest_turn{{100, TapHintKind::Structural},
+                                           {2990, TapHintKind::MessageBoundary},
+                                           {2993, TapHintKind::Automatic},
+                                           {2993, TapHintKind::Explicit},
+                                           {2996, TapHintKind::GenerationOpener}};
+    const std::vector<TapHint> kept = without_latest_turn(latest_turn);
+    require(kept.size() == 3 && kept[0].kind == TapHintKind::Structural && kept[0].position == 100 &&
+                kept[1].kind == TapHintKind::MessageBoundary && kept[1].position == 2990 &&
+                kept[2].kind == TapHintKind::Explicit && kept[2].position == 2993,
+            "only the generation opener and the automatic marker mark the latest turn");
+    // Only an endpoint at or past where the latest reply's ids begin shows that the reply came back.
+    const std::vector<std::uint32_t> replies{1200, 5200};
+    require(resumed_past_latest_reply(5200, replies) && resumed_past_latest_reply(5431, replies),
+            "the latest reply's endpoint shows that the client sent the reply back");
+    require(!resumed_past_latest_reply(5199, replies) && !resumed_past_latest_reply(1300, replies),
+            "an endpoint older than the latest reply shows nothing");
+    require(!resumed_past_latest_reply(5431, {}), "a prompt without reply frontiers shows nothing");
+
     // Without an opener near the end the prompt tail is a flexible tap.
     const std::vector<TapHint> plain{{100, TapHintKind::Structural}};
     const auto tail = plan_taps(3000, 0, plain, {}, {}, config);

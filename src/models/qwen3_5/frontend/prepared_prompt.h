@@ -175,6 +175,10 @@ struct PreparedPromptData {
     // reasoning is empty begins inside one token of the rendered history (the "\n\n" of `<think>\n\n</think>`), so
     // its frontier is the first token boundary past that token, which no resume from generated ids reaches.
     std::vector<std::uint32_t> reply_frontiers;
+    // Whether the history shows that the client sends back all the next reply can hold: thinking is off, so that is text
+    // and calls, or some earlier reply holds its reasoning. A reply that had none comes back token for token from a
+    // client that drops reasoning too, which says nothing about the next one.
+    bool returns_reasoning = false;
     std::shared_ptr<const frontend::ToolCallOutputContract> tool_call_output;
     bool starts_in_reasoning = false;
     // A chat prompt with thinking off on a model that runs LoopCD-Hidden (FrontendOptions::loop_cd): it runs without it,

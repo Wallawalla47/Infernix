@@ -331,7 +331,7 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen3_5::Prepare
         // the shared tokens after the frontier again.
         const std::uint32_t branch =
             cached_tokens < n && cached_tokens >= s.frontier + kBranchTapMinTokens ? cached_tokens : 0;
-        s.plan          = plan_prefill(prompt, s.frontier, s.existing, base.reuse, branch, s.follow);
+        s.plan = plan_prefill(prompt, s.frontier, s.existing, base.reuse, branch, s.follow, base.summary.publish_endpoint);
         s.cached_tokens = cached_tokens;
         return s;
     };
@@ -413,7 +413,8 @@ std::optional<PrefixSelection> ProgramImpl::prefix_select(const qwen3_5::Prepare
             if (resumed) {
                 s.follow = resume->follow;
             } else if (index.snapshot(c.snapshot).kind == pc::SnapshotKind::Endpoint) {
-                s.follow = PrefixFollow::Endpoint;
+                const bool echo = prompt.returns_reasoning && pc::resumed_past_latest_reply(c.frontier, prompt.reply_frontiers);
+                s.follow        = echo ? PrefixFollow::Echo : PrefixFollow::Endpoint;
             } else if (prefix_->meta(c.snapshot).opener) {
                 s.follow = PrefixFollow::Opener;
             }
@@ -898,15 +899,24 @@ void ProgramImpl::prefix_activate(Lane& lane, std::uint32_t index, const PrefixS
 // prefix taps beyond the frontier (no tap inside a Vision item), exact ones admitted by their cost.
 prefix::CallPlan ProgramImpl::plan_prefill(const qwen3_5::PreparedPromptData& prompt, std::uint32_t frontier,
                                            std::span<const std::uint32_t> existing, bool taps,
-                                           std::uint32_t branch, PrefixFollow follow) const {
+                                           std::uint32_t branch, PrefixFollow follow, bool endpoint) const {
     const auto n = static_cast<std::uint32_t>(prompt.token_ids.size());
     std::vector<pc::PlannedTap> planned;
     if (taps && prefix_) {
         const std::vector<pc::TapExclusion> spans = prefix_exclusions(prompt);
         // Unless the conversation echoes its generated turns, the next turn resumes at this prompt's
         // generation opener: its snapshot moves forward however close the resume frontier is (ZK-03).
-        const bool opener_forward = options_.free_cache_resume && follow != PrefixFollow::Endpoint;
-        planned = pc::plan_taps(n, frontier, prompt.tap_hints.hints, existing, spans, prefix_->taps(), opener_forward);
+        const bool opener_forward = options_.free_cache_resume && !from_endpoint(follow);
+        // A client that sends replies back token for token resumes its next turn at this one's endpoint, past the
+        // opener and the automatic marker. With resident experts no snapshot is taken there: it costs a call and an
+        // image every turn, and without it a next turn that does not echo after all only computes this turn's tokens
+        // again. With offloaded experts those tokens cost far more than the snapshot, which stays (design §19.3.1,
+        // "Checkpoints").
+        const bool next_at_endpoint = options_.free_cache_resume && options_.resident_experts && endpoint &&
+                                      follow == PrefixFollow::Echo;
+        const std::vector<pc::TapHint> hints =
+            next_at_endpoint ? pc::without_latest_turn(prompt.tap_hints.hints) : prompt.tap_hints.hints;
+        planned = pc::plan_taps(n, frontier, hints, existing, spans, prefix_->taps(), opener_forward);
         // A branch tap, and a test's forced tap (testing::set_forced_tap), as exact boundaries.
         const auto exact_boundary = [&](std::uint32_t position) {
             if (position <= frontier || position >= n || prefix::inside_exclusion(position, spans)) { return; }
@@ -1206,7 +1216,7 @@ prefix::PrefixCache::Capture ProgramImpl::prefix_capture_at(Lane& lane, std::uin
             if (from < F) { c.continuation.assign(lane.history.begin() + from, lane.history.begin() + F); }
         }
     }
-    if (kind == pc::SnapshotKind::Endpoint && lane.prefix.captured && lane.prefix.follow == PrefixFollow::Endpoint &&
+    if (kind == pc::SnapshotKind::Endpoint && lane.prefix.captured && from_endpoint(lane.prefix.follow) &&
         !lane.prefix.abandoned) {
         c.replaces_opener = lane.prefix.capture;
     }

@@ -878,7 +878,12 @@ is read as `<think>` ... `</think>` with calls joined directly; a reply of reaso
 text and a call, of reasoning and an answer (unconstrained), and of a call with thinking off, taken as the next
 request's history holds it, is allowed id by id by the constrained route's masks, read by the output session as that
 reply, and rebuilt from what it published into the same history ids (the reply frontier is the generation prompt's
-end); and a thinking budget's control ends with a bare `</think>` that a call follows directly.
+end); the marks a chat API and the template give the next request lie within its last 8 tokens, and a turn that resumed
+at the reply's endpoint plans no snapshot for them; the history shows whether its client returns reasoning; and a
+thinking budget's control ends with a bare `</think>` that a call follows directly. On the GPU, `infernix_qwen4_real_cases prefix_cache --echo` counts such turns' prefill calls and
+snapshots: on a Qwen4-35B-A3B NVFP4 artifact with its experts in VRAM one call and no snapshot (a snapshot still for a
+client that may drop the next reply's reasoning), and with
+`INFERNIX_EXPERT_RAM_MIB=18600` (experts in RAM), as on Flash-Next, a snapshot every turn.
 
 The agent entry checks multi-turn continuation and branching. The preemption entry exercises
 Replay recovery and cancellation while paused or replaying; `INFERNIX_PREEMPTION_REAL_SCENARIO`

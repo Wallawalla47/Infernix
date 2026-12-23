@@ -1309,6 +1309,39 @@ and battery.
   The host still waits for the call before this one (an event recorded after each such call), so at most two prompt
   calls are in flight and a decode round enqueued next waits behind at most those two.
 - **Last-chunk handoff.** The final chunk's last token goes to the decode graph as Flash-Next does.
+- **An echoing client's turn is one prompt call (2026-12-23).** A turn's last 6 or 7 tokens used to run as a call of
+  their own (below about 600 columns, as one pair call with the head), to leave a snapshot where a client that does not
+  send a reply back token for token resumes its next turn: at the API's automatic marker, which stands for the
+  generation opener ([hybrid prefix cache](hybrid-prefix-cache-spec.md#71-tap-planning), section 7.1). A request that
+  resumed at its latest reply's endpoint, with an earlier reply's reasoning in its history (or thinking off), shows that
+  its client does send replies back so. Its next turn will resume at its own endpoint, and with resident experts it
+  takes no snapshot before that.
+  - **Measured** through `infernix-serve` (Dense8, INT8 KV, `--spec auto --draft-tokens auto --preserve-thinking`, two
+    lanes, one request at a time; a tool-calling conversation of 28 turns, 2.6K to 55K tokens; two starts a build in the
+    order new, old, old, new; RTX 5090, memory at 13,801 MHz under load; the Engine's time to the first token). All 28
+    turns are faster, by 7.2 to 15.9 ms, median 10.7 ms or 12 %:
+
+    | New tokens | Turns | Before | After |
+    |---|---:|---:|---:|
+    | 161-172 | 4 | 45.7 ms | 34.3 ms |
+    | 564-588 | 4 | 60.4 ms | 48.9 ms |
+    | 922-964 | 4 | 67.6 ms | 58.2 ms |
+    | 1,663-1,736 | 8 | 86.7 ms | 76.6 ms |
+    | 2,779-2,898 | 4 | 117.0 ms | 105.6 ms |
+    | 4,866-5,069 | 4 | 186.9 ms | 177.4 ms |
+
+    A client that drops the reasoning (21 turns) keeps its calls and its times: median difference 0.4 ms, -7.9 to 6.4.
+  - **Cost (not timed).** When a reply does not come back as generated after all, or a turn is cancelled and sent again,
+    the next request resumes one turn earlier and computes that turn's new tokens again. In the agent replays of 18
+    December 23 of 1,080 continuing turns (2.1 %) resumed at a snapshot instead of a reply's end, and about 20 of 1,320
+    requests sent a prompt again.
+  - **Reach.** The rule applies to 1,063 of the 1,077 turns of those replays that resumed at a reply's end (the condition
+    applied to their logs). Unchanged: a conversation's first turn, a client that drops reasoning while thinking is on,
+    decisions, breakpoints the client names, and offloaded experts.
+  - **Bits.** On the default route the turn's last tokens now run in its wide call, so its text can change: 50 of 52
+    greedy replies were equal between the builds, 51 between two starts of the old one. `--reproducible` gave the
+    same tokens, resumes and calls in all 36 requests; there, and with `--lossless`, taps sit on the call grid and the
+    rule does not apply.
 
 ## 12. Speculation (D9)
 

@@ -12,6 +12,11 @@
 // directly; reasoning, text and a call; reasoning and a plain answer (unconstrained); thinking off and a call; and a
 // thinking budget's control, which closes with a bare `</think>` the call follows directly.
 //
+// Each case also reads the marks the next request carries when a chat API sends it (check_turn_marks): the automatic
+// marker of the API's default caching and the generation opener, both a few tokens before the prompt's end. A snapshot
+// for either would cut those tokens off the prompt's call; one that resumed at the reply's endpoint plans neither. And
+// it reads whether the history shows that the client returns reasoning (check_returns_reasoning).
+//
 //   INFERNIX_TEST_QWEN4_TOKENIZER_DIR   tokenizer.json, tokenizer_config.json, generation_config.json and
 //                                       chat_template.jinja as a Qwen4-35B-A3B artifact stores them (the converter's
 //                                       normalized tokenizer files, which generate_qwen4_tokenizer_golden.py writes
@@ -25,6 +30,7 @@
 #include "models/qwen3_5/frontend/prepared_prompt.h"
 #include "models/qwen3_5/frontend/resources.h"
 #include "models/registry.h"
+#include "runtime/prefix_cache/tap_planner.h"
 #include "text/tokenizer.h"
 
 #include <nlohmann/json.hpp>
@@ -52,6 +58,7 @@ namespace {
 namespace fs = std::filesystem;
 namespace q  = infernix::models::qwen3_5;
 namespace fi = q::frontend;
+namespace pc = infernix::runtime::prefix_cache;
 using infernix::TokenId;
 using Json = nlohmann::ordered_json;
 
@@ -234,6 +241,65 @@ void check_frontier(const std::string& what, const q::Frontend& frontend, const 
               std::to_string(prompt_size));
 }
 
+// The next request with a long last message, marked as openai_common.cpp marks it by default. `endpoint` is where the
+// reply's own request left its state: every token but the reply's last.
+void check_turn_marks(const std::string& what, const q::Frontend& frontend, infernix::PromptInput echoed, std::uint32_t endpoint) {
+    std::string& text = echoed.messages.back().parts.back().text;
+    for (int line = 0; line < 40; ++line) { text += "\nline " + std::to_string(line) + " of the file"; }
+    echoed.context_cache.allow_engine_automatic_shared_prefixes = false;
+    echoed.context_cache.markers.push_back(infernix::PromptCacheMarker{
+        .after_message_count      = static_cast<std::uint32_t>(echoed.messages.size()),
+        .evidence                 = infernix::SharedCandidateEvidence::DefaultAutomatic,
+        .location                 = infernix::PromptCacheMarkerLocation::MessagePartBoundary,
+        .after_message_part_count = static_cast<std::uint32_t>(echoed.messages.back().parts.size())});
+    const q::PreparedPrompt prepared = frontend.prepare(std::move(echoed));
+    const auto& data                 = q::PreparedPromptAccess::view(prepared);
+    const auto n                     = static_cast<std::uint32_t>(data.token_ids.size());
+    const auto position              = [&](pc::TapHintKind kind) {
+        const auto& hints = data.tap_hints.hints;
+        const auto at     = std::find_if(hints.begin(), hints.end(), [&](const pc::TapHint& hint) { return hint.kind == kind; });
+        return at == hints.end() ? 0U : at->position;
+    };
+    const std::uint32_t marker = position(pc::TapHintKind::Automatic), opener = position(pc::TapHintKind::GenerationOpener);
+    check(marker > endpoint + pc::kMinimumTapSeparation && marker < opener && opener < n && n - marker <= 8,
+          what + ": the turn's marks are at " + std::to_string(marker) + " and " + std::to_string(opener) + " of " +
+              std::to_string(n) + " tokens, not a few tokens before the end");
+    const auto exact_taps = [&](std::span<const pc::TapHint> hints) {
+        std::vector<std::uint32_t> taps;
+        for (const pc::PlannedTap& tap : pc::plan_taps(n, endpoint, hints, std::span(&endpoint, 1), {}, pc::TapPlannerConfig{})) {
+            if (tap.placement == pc::TapPlacement::Exact) { taps.push_back(tap.position); }
+        }
+        return taps;
+    };
+    check(exact_taps(data.tap_hints.hints) == std::vector<std::uint32_t>{marker},
+          what + ": the turn's snapshot is not planned at the API's marker");
+    check(pc::resumed_past_latest_reply(endpoint, data.reply_frontiers) && exact_taps(pc::without_latest_turn(data.tap_hints.hints)).empty(),
+          what + ": a turn that resumed at the reply's endpoint still plans a snapshot of its own end");
+}
+
+// PreparedPromptData::returns_reasoning for the next request as an echoing client sends it, as one that drops the
+// reasoning does, and for a later one whose latest reply had none. With thinking off nothing can be left out.
+void check_returns_reasoning(const std::string& what, const q::Frontend& frontend, infernix::PromptInput echoed) {
+    const auto returns = [&](const infernix::PromptInput& input) {
+        return q::PreparedPromptAccess::view(frontend.prepare(input)).returns_reasoning;
+    };
+    const bool thinking = echoed.options.enable_thinking.value_or(true);
+    check(returns(echoed), what + ": the history does not show that the client sends replies back whole");
+    infernix::PromptInput later = echoed;
+    later.messages.push_back(message(infernix::ChatRole::Assistant, "Done."));
+    later.messages.push_back(message(infernix::ChatRole::User, "Go on."));
+    check(returns(later), what + ": a later reply without reasoning hides that the client returned one");
+    infernix::PromptInput first = echoed;
+    first.messages.erase(std::find_if(first.messages.begin(), first.messages.end(),
+                                      [](const auto& turn) { return turn.role == infernix::ChatRole::Assistant; }),
+                         first.messages.end());
+    check(returns(first) == !thinking, what + ": a history without a reply shows what the client returns");
+    for (infernix::PromptInput* history : {&echoed, &later}) {
+        for (infernix::ChatMessage& turn : history->messages) { turn.reasoning_content.clear(); }
+        check(returns(*history) == !thinking, what + ": a client that drops reasoning is read as one that returns it");
+    }
+}
+
 bool adjacent(std::span<const TokenId> ids, TokenId first, TokenId second) {
     for (std::size_t index = 0; index + 1 < ids.size(); ++index) {
         if (ids[index] == first && ids[index + 1] == second) { return true; }
@@ -276,6 +342,8 @@ void run_case(const q::Frontend& frontend, const Ids& known, const Case& c,
                                                   " then " + std::to_string(second) + " (the case does not test it)");
     }
     check_frontier(c.name, frontend, echoed, prompt.size());
+    check_turn_marks(c.name, frontend, echoed, static_cast<std::uint32_t>(prompt.size() + reply.size() - 1U));
+    check_returns_reasoning(c.name, frontend, echoed);
 
     const q::PreparedPrompt prepared = frontend.prepare(c.opener);
     // The default tool choice: the constrained route (open tools under Automatic take the unconstrained one).

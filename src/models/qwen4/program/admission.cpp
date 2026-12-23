@@ -133,7 +133,7 @@ BindingReservation ProgramImpl::start_binding(const RequestBasePlan& base, runti
             if (resume != nullptr && resume->impl_->follow != PrefixFollow::Unknown) {
                 // A paused request starting over keeps its conversation's evidence (as prefix_select does).
                 selection->follow = resume->impl_->follow;
-                selection->plan   = plan_prefill(data, 0, {}, b.reuse, 0, selection->follow);
+                selection->plan   = plan_prefill(data, 0, {}, b.reuse, 0, selection->follow, b.summary.publish_endpoint);
             }
         }
         prefix_pin(*selection);

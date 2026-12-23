@@ -1170,6 +1170,12 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         assign_text_positions(result);
     }
     (void)checked_token_count(result.token_ids.size());
+    // A reply without its reasoning goes on from this prompt's open reasoning with the close token.
+    result.returns_reasoning =
+        !result.starts_in_reasoning ||
+        std::any_of(result.reply_frontiers.begin(), result.reply_frontiers.end(), [&](std::uint32_t reply) {
+            return reply < result.token_ids.size() && result.token_ids[reply] != impl_->markers.reasoning_close;
+        });
     if (impl_->ngram_archive_enabled) {
         const std::span<const TokenId> tokens(result.token_ids);
         auto add = [&](std::span<const TokenId> span, runtime::speculative::NgramSourceKind kind, int priority) {

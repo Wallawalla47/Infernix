@@ -4523,7 +4523,7 @@ These defaults were set on 2026-10-04, before any measurement; the user may over
 | Prefix | Exactness as NInfer: a resume equals the capturing request's own computation, may differ from an uncached run at near-ties; `--no-prefix-reuse` for strict reproducibility | Cold-run equality: resume only from grid-aligned flexible taps of cold pure-prefill lineages with no exact tap before F (E3) and refuse every other resume, endpoints and exact taps included, so echo turns lose endpoint reuse |
 | Prefix | P7 prefill CPU assist implemented, kept only if prefix M6 shows ≥ 10 % TTFT gain for 64-1,024-token suffixes, no regression ≥ 2,048, tg512 unchanged | No P7 (it changes shared offloaded-MoE Op code) |
 | Prefix | Exact Structural and Explicit taps kept even when they add a call (~1.3 s once per new preamble) | Demote them to flexible when they cost > 0.1 s |
-| Prefix | Generation-opener tap kept after endpoint resumes (~25-40 ms and 116 MB Host per turn), with a fallback counter | Drop it as Qwen3.5 does; revisit if fallbacks stay ≈ 0 |
+| Prefix | Generation-opener tap kept after endpoint resumes with offloaded experts (~25-40 ms and 116 MB Host per turn), with a fallback counter | Drop it as Qwen3.5 does; revisit if fallbacks stay ≈ 0 |
 | Prefix | Not now: a decode-time `</think>` tap; idle-time re-render warming (a product change, ~1-2 s per chat turn, needs preemptible background lane work) | A flexible `</think>` tap (~4.5 ms stall and 116 MB Host per turn); warming designed as a separate product change |
 | Prefix | QSA tails fix in P0 (drafter-only; exact prepends, fixes today's step-0 pooled-key corruption) | Leave it and count stale pooled keys |
 | Prefix | `download_pinned` for per-round readbacks only if prefix M0 confirms D2H FIFO stalls | Pace write-through in ≤ 4 MB pieces |
@@ -4708,7 +4708,7 @@ Where snapshots are taken and what they cost (estimated):
 
 | Checkpoint | Where | Kind | Compute | Copy | Notes |
 |---|---|---|---|---|---|
-| Generation opener | `n − ~5` (`<\|im_start\|>assistant\n<think>\n`), or the first assistant turn of a rewritten tool loop | Exact | With the call before it as one pair call (§19.3.56: its mixers on their own, its MoE with that call's); a CPU-served 5-token call of its own, ~25-40 ms (~0.12 s GPU-staged before P0), where no pair forms | Tail 36 µs + image 4.5 ms, overlapping the tail call (P4) | Kept after endpoint resumes |
+| Generation opener | `n − ~5` (`<\|im_start\|>assistant\n<think>\n`), or the first assistant turn of a rewritten tool loop | Exact | With the call before it as one pair call (§19.3.56: its mixers on their own, its MoE with that call's); a CPU-served 5-token call of its own, ~25-40 ms (~0.12 s GPU-staged before P0), where no pair forms | Tail 36 µs + image 4.5 ms, overlapping the tail call (P4) | Kept after endpoint resumes with offloaded experts. With resident experts (Qwen4-35B-A3B) a request whose client sends replies back whole takes none, nor one at the automatic marker beside it (2026-12-23, hybrid spec §7.1) |
 | Client breakpoint, `cache_control`, structural (end of tools, of the leading system block) | Anywhere | Exact | 0 if no new call, else Δ | Same | Explicit, Structural always kept; Automatic with Δ > 0.1 s become flexible |
 | Prompt tail | Start of the final call | Flexible | 0 | Image 4.5 ms | Absorbed by the opener in chat (proximity rule) |
 | Ladder `n − G·2^k`, G = max(4096, 2·chunk) | First call boundary ≥ p | Flexible | 0 | 4.5 ms + 116 MB Host each | ~log2(n/G) per cold long prompt |
@@ -5070,7 +5070,8 @@ binding) and `prefix/prefix_program.cpp` (the Program side).
   due at the start of the final call. A boundary strictly inside a Vision item realizes nothing
   (its flexible taps wait for the next boundary). Calls of ≤ 8 columns promote at the decode rate
   (`decode_budget`), wider calls 16 per layer.
-- **Opener kept** (no erasure after endpoint resumes, as decided). The image header gained bit 2
+- **Opener kept** with offloaded experts (no erasure after endpoint resumes, as decided; resident experts drop it
+  since 2026-12-23, `plan_prefill`). The image header gained bit 2
   `opener` (a Tap at a GenerationOpener hint); an activation from a snapshot with `opener` and
   `lineage_echo` counts `endpoint_mismatch_fallbacks`.
 - **Vision.** The quote drops candidates whose frontier lies strictly inside an item, then re-plans
@@ -5223,7 +5224,7 @@ M6 gate.
 | Cached ≠ uncached at near-ties (E4) surprises users | NInfer's contract, documented; `--no-prefix-reuse` |
 | Whole-extent reservations evict other conversations' Device blocks | Host-backed (~20 ms per 30K); lease windows deferred |
 | P7 gains less than predicted (DRAM contention) | M6 gate; P7 is independent of P0-P6 |
-| The opener after endpoint resumes costs ~30 ms per agentic turn for nothing if echoes are always exact | Counter; drop later if M1/M7 show ≈ 0 fallbacks |
+| The opener after endpoint resumes costs ~30 ms per agentic turn for nothing if echoes are always exact | Counter; drop later if M1/M7 show ≈ 0 fallbacks. Dropped with resident experts on 2026-12-23, where a fallback recomputes one turn in tens of milliseconds |
 | Duplication with Qwen3.5's binding; persistence invalidated by every rebuild | P9; expected (useful across restarts of one binary) |
 
 #### Decisions and open questions
@@ -5235,7 +5236,7 @@ M6 gate.
 | Exactness contract | **As NInfer** (E1-E6): a resume equals the capturing request's own computation and may differ from an uncached run at near-ties; `--no-prefix-reuse` for strict reproducibility | Cold equality: resume only from grid-aligned flexible taps of cold pure-prefill lineages with no exact tap before F (E3) and refuse every other resume, endpoints and exact taps included (echo turns lose endpoint reuse) |
 | P7 prefill CPU assist (shared offloaded-MoE Op change) | **Implemented, kept only if M6 passes** (≥ 10 % TTFT gain for 64-1,024-token suffixes, no regression ≥ 2,048, tg512 unchanged): it is the main post-hit lever and also speeds short cold prompts | No P7 (it changes shared offloaded-MoE Op code) |
 | Exact Structural/Explicit taps that add a call (~1.3 s once per new preamble) | **Kept** | Demote when Δ > 0.1 s |
-| Generation opener after endpoint resumes | **Kept**: ~25-40 ms + 116 MB Host per turn; it rescues echoes that diverge inside the generated turn, saving the tool result's re-prefill; break-even ~1-3 % mismatches for 1-3K-token results (estimated); each snapshot records `lineage_echo`, and an admission that resumes from an opener snapshot with `lineage_echo` set counts `endpoint_mismatch_fallbacks` (reported by M1 and M7) | Drop as Qwen3.5 does (`hybrid_program.cpp:986-996`, a ~15 ms split on 27B), or later for echo lineages if fallbacks stay ≈ 0 |
+| Generation opener after endpoint resumes | **Kept** with offloaded experts: ~25-40 ms + 116 MB Host per turn; it rescues echoes that diverge inside the generated turn, saving the tool result's re-prefill; break-even ~1-3 % mismatches for 1-3K-token results (estimated); each snapshot records `lineage_echo`, and an admission that resumes from an opener snapshot with `lineage_echo` set counts `endpoint_mismatch_fallbacks` (reported by M1 and M7) | Drop as Qwen3.5 does (`hybrid_program.cpp:986-996`, a ~15 ms split on 27B), or later for echo lineages if fallbacks stay ≈ 0 |
 | Decode-time `</think>` tap | **Not for now** | Flexible tap at `</think>` (~4.5 ms stall + 116 MB Host per turn) for echo mismatches in content or tool calls |
 | QSA tails fix | **In P0** (exact mismatched prepends; fixes today's step-0 pooled-key corruption; drafter-only) | Leave it, count stale prepends |
 | `download_pinned` for per-round readbacks | **Only if M0 confirms D2H FIFO stalls** (decode path, output-neutral) | Write-through pacing |

@@ -47,7 +47,14 @@
 //   small tier   (own Engine) A Host tier smaller than one conversation's blocks and image: every turn still resumes
 //                past the previous turn's prompt (issue #77).
 //
-//   infernix_qwen4_prefix_cache_real_test [--mtp] [--plain] [--next-turn] [--ssd] [--ssd-scale] [--small-tier]
+//   echo         (own Engines, plain and MTP, default route) A chat's turns with the marks a chat API gives them, their
+//                prefill calls and snapshots. With resident experts (Qwen4-35B-A3B NVFP4) a turn that resumed at its
+//                latest reply's endpoint prefills in one call and leaves only its own endpoint, which serves the next
+//                turn. A turn whose client changed the reply keeps the snapshot at its end, and so does one whose client
+//                may drop the next reply's reasoning, and a decision. With offloaded experts every turn keeps it
+//                (INFERNIX_EXPERT_RAM_MIB=18600 runs a Qwen4-35B-A3B NVFP4 artifact so).
+//
+//   infernix_qwen4_prefix_cache_real_test [--mtp] [--plain] [--next-turn] [--ssd] [--ssd-scale] [--small-tier] [--echo]
 //   (default: all but --ssd-scale)
 
 #include "real_test_env.h"
@@ -56,6 +63,7 @@
 #include "test_temp_path.h"
 #include "kv_cache_storage.h"
 #include "dflash2_drafter.h"
+#include "resident_experts.h"
 #include "models/engine_host.h"
 #include "infernix/engine.h"
 #include "models/qwen4/program/prefix/test_taps.h"
@@ -438,11 +446,14 @@ int run_persistence(const char* artifact, const char* ngram) {
                     restore.message.c_str());
         failures += check(restore.restored && restore.snapshots > 0, "Engine 2 restores the saved snapshots");
         // Turn 2 again: Engine 1 left a snapshot at its own generation opener, so the restarted
-        // Engine resumes there and repeats Engine 1's computation of turn 2.
+        // Engine resumes there and repeats Engine 1's computation of turn 2. With resident experts turn 2, whose client
+        // sent reply 1 back, left none (run_echo_turns): it resumes where it did in Engine 1, at that reply's end.
+        const bool resident = infernix::test::resident_experts(options());
         const infernix::GenerationResult after = chat_on(engine, turn2, 32);
-        failures += check(after.reused_prompt_tokens + 16U >= before.prompt.prompt_tokens,
-                          "after the restart turn 2 resumes at its opener (reused " +
-                              std::to_string(after.reused_prompt_tokens) + " of " +
+        failures += check(resident ? before.reused_prompt_tokens > 0 && after.reused_prompt_tokens == before.reused_prompt_tokens
+                                   : after.reused_prompt_tokens + 16U >= before.prompt.prompt_tokens,
+                          std::string("after the restart turn 2 resumes at ") + (resident ? "reply 1's end" : "its opener") +
+                              " (reused " + std::to_string(after.reused_prompt_tokens) + " of " +
                               std::to_string(after.prompt.prompt_tokens) + ")");
         failures += check(after.generated_token_ids == before.generated_token_ids,
                           "the restored resume equals Engine 1's turn 2 (" +
@@ -1101,6 +1112,184 @@ int run_capture_growth(const char* artifact, const char* ngram) {
                                                   std::to_string(after_sixteen) + ")");
 }
 
+// The snapshot of a turn's own end (design §19.3.1, "Checkpoints"): five turns of one chat, each about 700 tokens past
+// the last, then a decision over it, and a chat with thinking on. The requests carry the marks a chat API and the template
+// give the latest turn: the automatic marker of the API's default caching at the end of the last message, and the
+// generation opener after it.
+int run_echo_turns(const char* artifact, const char* ngram, bool mtp) {
+    infernix::EngineOptions options = base_options(artifact, ngram);
+    if (mtp) {
+        options.speculative.backend      = infernix::SpeculativeBackend::Mtp;
+        options.speculative.draft_tokens = 3;
+    }
+    options.max_context             = 8192;
+    options.kv_capacity             = infernix::KvCapacityPolicy::explicit_capacity(8192 + 1024);
+    options.prefill_chunk           = 2048;
+    options.fast_paths              = true;
+    options.fast_path_candidates.clear();
+    if (const char* mib = ::infernix::test::test_env("INFERNIX_EXPERT_RAM_MIB")) { options.expert_ram_bytes = std::stoull(mib) << 20; }
+    const bool resident = infernix::test::resident_experts(options);
+    std::printf("== a chat's turns with the API's marker (%s experts, %s)\n", resident ? "resident" : "offloaded",
+                mtp ? "MTP" : "plain decode");
+    infernix::Engine engine(std::move(options), infernix::test::engine_host());
+    int failures = 0;
+
+    struct Turn {
+        infernix::GenerationResult result;
+        std::uint64_t calls = 0, taps = 0, endpoints = 0; // prefill calls, snapshots of its prompt, of its finish
+        std::uint32_t endpoint = 0;                       // where its state ended: all but the last token
+    };
+    std::vector<infernix::ChatMessage> history{message(infernix::ChatRole::System, "You keep the log of a warehouse.")};
+    const auto log = [](int day) {
+        std::string text = "Day " + std::to_string(day) + ".";
+        for (int i = 0; i < 50; ++i) {
+            text += " Bay " + std::to_string(i % 11) + " received " + std::to_string((i * 37 + day * 13) % 90) + " crates of part " +
+                    std::to_string((i * 7 + day) % 19) + ".";
+        }
+        return text + " Describe the day in detail, in at least 150 words.";
+    };
+    bool thinking = false;
+    const auto request_of = [&] {
+        infernix::PromptInput input;
+        input.messages                = history;
+        input.options.enable_thinking = thinking;
+        input.context_cache.allow_engine_automatic_shared_prefixes = false;
+        input.context_cache.markers.push_back(infernix::PromptCacheMarker{
+            .after_message_count      = static_cast<std::uint32_t>(history.size()),
+            .evidence                 = infernix::SharedCandidateEvidence::DefaultAutomatic,
+            .location                 = infernix::PromptCacheMarkerLocation::MessagePartBoundary,
+            .after_message_part_count = static_cast<std::uint32_t>(history.back().parts.size())});
+        return input;
+    };
+    // `forced`: the reply's tokens, else the model's.
+    const auto run = [&](std::uint32_t outputs, bool decision, const std::vector<infernix::TokenId>& forced = {}) {
+        infernix::RequestOptions request = greedy(outputs, true);
+        request.execution.decision       = decision;
+        for (const infernix::TokenId token : forced) { request.execution.constraint.steps.push_back({token}); }
+        const infernix::RuntimeStats before = engine.runtime_stats();
+        Turn turn;
+        turn.result   = engine.generate(engine.prepare(request_of()), request);
+        turn.endpoint = turn.result.prompt.prompt_tokens + static_cast<std::uint32_t>(turn.result.generated_token_ids.size()) - 1U;
+        turn.calls    = engine.runtime_stats().host_work.prefill_units - before.host_work.prefill_units;
+        // A snapshot counts once its Host copy has landed and the Engine has polled for it, the endpoint's last. An idle
+        // Engine does not poll: a request that shares and publishes nothing makes it (and takes the lane, so the next
+        // turn restores its source from the Host tier). A decision leaves no endpoint to wait for.
+        infernix::RuntimeStats after;
+        for (int i = 0; i < (decision ? 3 : 100); ++i) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            (void)engine.generate(engine.prepare_tokens(synthetic_tokens(8, 99)), greedy(1, false));
+            after = engine.runtime_stats();
+            if (after.hybrid_endpoints_created != before.hybrid_endpoints_created) { break; }
+        }
+        turn.taps      = after.hybrid_taps_created - before.hybrid_taps_created;
+        turn.endpoints = after.hybrid_endpoints_created - before.hybrid_endpoints_created;
+        std::printf("        prompt %u, resumed at %u, %llu prefill calls, %llu snapshots in the prompt, %llu endpoints\n",
+                    turn.result.prompt.prompt_tokens, turn.result.reused_prompt_tokens, static_cast<unsigned long long>(turn.calls),
+                    static_cast<unsigned long long>(turn.taps), static_cast<unsigned long long>(turn.endpoints));
+        return turn;
+    };
+    const auto ask = [&](int day) {
+        history.push_back(message(infernix::ChatRole::User, log(day)));
+        return run(24, false);
+    };
+    const auto echo = [&](const Turn& turn) {
+        history.push_back(message(infernix::ChatRole::Assistant, turn.result.content));
+    };
+    const auto change = [&] { history.push_back(message(infernix::ChatRole::Assistant, "Noted, as every day.")); };
+    const auto keeps = [&](const Turn& turn, const std::string& what) {
+        failures += check(turn.taps == 1 && turn.endpoints == 1, what + " keeps the snapshot of its end beside its endpoint");
+    };
+    // Where turn `next` resumes after a turn with a snapshot of its end, when the reply came back changed.
+    const auto at_end = [](const Turn& next, const Turn& turn) {
+        return next.result.reused_prompt_tokens < turn.result.prompt.prompt_tokens &&
+               next.result.reused_prompt_tokens + 8U >= turn.result.prompt.prompt_tokens;
+    };
+
+    const Turn first = ask(1);
+    failures += check(first.taps >= 1 && first.endpoints == 1, "the first turn keeps the snapshot of its end");
+    echo(first);
+    const Turn second = ask(2);
+    failures += check(second.result.reused_prompt_tokens == first.endpoint, "turn 2 resumes at the end of reply 1 (" +
+                                                                                std::to_string(first.endpoint) + ")");
+    echo(second);
+    const Turn third = ask(3);
+    failures += check(third.result.reused_prompt_tokens == second.endpoint, "turn 3 resumes at the end of reply 2 (" +
+                                                                                std::to_string(second.endpoint) + ")");
+    for (const Turn* turn : {&second, &third}) {
+        const std::string what = turn == &second ? "turn 2" : "turn 3";
+        if (resident) {
+            failures += check(turn->calls == 1 && turn->taps == 0 && turn->endpoints == 1,
+                              what + ", whose client sent the reply back, is one prefill call and leaves its endpoint alone");
+        } else {
+            keeps(*turn, what);
+        }
+    }
+    change();
+    const Turn fourth = ask(4);
+    failures += check(resident ? fourth.result.reused_prompt_tokens == second.endpoint : at_end(fourth, third),
+                      "turn 4, after a changed reply, resumes at the deepest snapshot before it");
+    keeps(fourth, "turn 4");
+    change();
+    const Turn fifth = ask(5);
+    failures += check(at_end(fifth, fourth), "turn 5, after another, resumes at turn 4's end");
+    keeps(fifth, "turn 5");
+    echo(fifth);
+    history.push_back(message(infernix::ChatRole::User, log(6)));
+    const Turn decision = run(1, true);
+    failures += check(decision.result.reused_prompt_tokens == fifth.endpoint && decision.taps == 1 && decision.endpoints == 0,
+                      "a decision after an echoed reply keeps the snapshot of its end, as it leaves no endpoint");
+
+    // Thinking on. Reply 1 holds no reasoning, so it comes back token for token from a client that drops reasoning too:
+    // turn 2 resumes at its end and still keeps its own snapshot, as nothing shows what the client does with reply 2's
+    // reasoning. A client that drops it resumes turn 3 there; one that returns it, at reply 2's end, and its turn 3 needs
+    // no snapshot any more.
+    thinking = true;
+    history  = {message(infernix::ChatRole::System, "You keep the log of a harbour."), message(infernix::ChatRole::User, log(7))};
+    const std::vector<infernix::ChatMessage> opening = history;
+    const infernix::PreparedPrompt prompt            = engine.prepare(request_of());
+    history.push_back(message(infernix::ChatRole::Assistant,
+                              "Noted, the day was quiet and every crate has found its place on the right shelf of the house."));
+    history.push_back(message(infernix::ChatRole::User, log(8)));
+    const std::vector<infernix::ChatMessage> second_turn = history;
+    const infernix::PreparedPrompt rendered              = engine.prepare(request_of());
+    // `</think>` and 15 of the text's tokens: an endpoint is taken from kMinimumForwardTokens past the turn's snapshot.
+    const std::size_t at = prompt.token_ids().size(), reply_tokens = 16;
+    if (rendered.token_ids().size() < at + reply_tokens ||
+        !std::equal(prompt.token_ids().begin(), prompt.token_ids().end(), rendered.token_ids().begin())) {
+        return failures + check(false, "the history holds the prompt that a reply without reasoning answered");
+    }
+    history                = opening;
+    const Turn quiet       = run(static_cast<std::uint32_t>(reply_tokens), false,
+                                 {rendered.token_ids().begin() + static_cast<std::ptrdiff_t>(at),
+                                  rendered.token_ids().begin() + static_cast<std::ptrdiff_t>(at + reply_tokens)});
+    history                = second_turn;
+    const Turn unknown     = run(24, false);
+    failures += check(quiet.result.reasoning.empty() && !unknown.result.reasoning.empty(),
+                      "reply 1 holds no reasoning, reply 2 does");
+    failures += check(unknown.result.reused_prompt_tokens == quiet.endpoint,
+                      "turn 2 resumes at the end of a reply without reasoning (" + std::to_string(quiet.endpoint) + ")");
+    keeps(unknown, "turn 2, whose client may drop reasoning,");
+    history.push_back(message(infernix::ChatRole::Assistant, "Four bays were busy."));
+    history.push_back(message(infernix::ChatRole::User, log(9)));
+    const Turn dropped = run(24, false);
+    failures += check(at_end(dropped, unknown), "turn 3 of a client that dropped it resumes at turn 2's end");
+    keeps(dropped, "turn 3 of a client that dropped it");
+    history = second_turn;
+    history.push_back(message(infernix::ChatRole::Assistant, "Four bays were busy."));
+    history.back().reasoning_content = unknown.result.reasoning;
+    history.push_back(message(infernix::ChatRole::User, log(9)));
+    const Turn returned = run(24, false);
+    failures += check(returned.result.reused_prompt_tokens == unknown.endpoint,
+                      "turn 3 of a client that returned it resumes at the end of reply 2 (" + std::to_string(unknown.endpoint) + ")");
+    if (resident) {
+        failures += check(returned.calls == 1 && returned.taps == 0 && returned.endpoints == 1,
+                          "turn 3 of a client that returned it is one prefill call and leaves its endpoint alone");
+    } else {
+        keeps(returned, "turn 3 of a client that returned it");
+    }
+    return failures;
+}
+
 } // namespace
 
 INFERNIX_REAL_TEST(prefix_cache) {
@@ -1116,14 +1305,15 @@ INFERNIX_REAL_TEST(prefix_cache) {
     }
     const char* ngram = ::infernix::test::test_env("INFERNIX_QWEN4_NGRAM");
     bool plain = true, mtp = true, next_turn = true, ssd = true, ssd_scale = false, small_tier = true;
-    bool growth = true;
+    bool growth = true, echo = true;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv[i];
-        if (arg == "--capture-growth") {
+        if (arg == "--capture-growth" || arg == "--echo") {
             plain = mtp = next_turn = ssd = small_tier = false;
+            (arg == "--echo" ? growth : echo) = false;
             continue;
         }
-        growth = false;
+        growth = echo = false;
         if (arg == "--mtp") { plain = false; next_turn = false; ssd = false; small_tier = false; }
         if (arg == "--plain") { mtp = false; next_turn = false; ssd = false; small_tier = false; }
         if (arg == "--next-turn") { plain = false; mtp = false; ssd = false; small_tier = false; }
@@ -1134,6 +1324,7 @@ INFERNIX_REAL_TEST(prefix_cache) {
     try {
         int failures = 0;
         if (growth) { failures += run_capture_growth(artifact, ngram); }
+        if (echo) { failures += run_echo_turns(artifact, ngram, false) + run_echo_turns(artifact, ngram, true); }
         if (small_tier) { failures += run_small_host_tier(artifact, ngram); }
         if (ssd) { failures += run_ssd_tier(artifact, ngram); }
         if (const char* drafter = ::infernix::test::test_env("INFERNIX_QWEN4_DFLASH2"); ssd && drafter != nullptr) {

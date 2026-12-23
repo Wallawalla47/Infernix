@@ -143,8 +143,14 @@ enum class PrefixCow : std::uint8_t { None, Tail, Anchor };
 // What a resume source shows about the conversation (design §19.3.1, "Forward snapshots"): its prompt
 // continued an endpoint (the client echoes its generated turns, so the next turn resumes after this
 // one's endpoint), continued only a generation opener (it does not: the next turn resumes at this one's
-// opener), or neither (a first turn, a shared boundary, the root).
-enum class PrefixFollow : std::uint8_t { Unknown, Endpoint, Opener };
+// opener), or neither (a first turn, a shared boundary, the root). Echo is the endpoint of the prompt's latest reply,
+// which the client therefore sent back token for token, in a history that shows it returns all a reply can hold
+// (PreparedPromptData::returns_reasoning): so will the next reply come back. Endpoint is any other.
+enum class PrefixFollow : std::uint8_t { Unknown, Endpoint, Echo, Opener };
+
+[[nodiscard]] constexpr bool from_endpoint(PrefixFollow follow) noexcept {
+    return follow == PrefixFollow::Endpoint || follow == PrefixFollow::Echo;
+}
 
 // A resume source chosen by the quote: a snapshot at `frontier` over `path`, or the root.
 struct PrefixSelection {
@@ -3004,11 +3010,12 @@ public:
 private:
     // The prompt's prefill calls from `frontier`, and with `taps` the prefix taps they realize. A
     // nonzero `branch` (past the frontier) adds an exact boundary tap there: where the prompt leaves
-    // a cached path (prefix_select).
+    // a cached path (prefix_select). `endpoint`: the request leaves an endpoint at its finish (a decision does not).
     [[nodiscard]] prefix::CallPlan plan_prefill(const qwen3_5::PreparedPromptData& prompt, std::uint32_t frontier,
                                                 std::span<const std::uint32_t> existing, bool taps,
                                                 std::uint32_t branch = 0,
-                                                PrefixFollow follow = PrefixFollow::Unknown) const;
+                                                PrefixFollow follow = PrefixFollow::Unknown,
+                                                bool endpoint = true) const;
     // A branch tap (prefix_select) needs the prompt to share at least this many cached tokens past
     // its resume frontier: what a later prompt diverging further along re-prefills without it.
     static constexpr std::uint32_t kBranchTapMinTokens = 1024;

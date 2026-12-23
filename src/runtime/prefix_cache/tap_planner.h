@@ -37,6 +37,19 @@ struct TapExclusion {
 // therefore reaches at least to the end of the block the item begins in.
 [[nodiscard]] TapExclusion media_exclusion(std::uint32_t begin, std::uint32_t end) noexcept;
 
+// Whether a request that resumed at an endpoint `frontier` tokens deep shows that its client sent the latest reply back
+// token for token: the endpoint lies at or past where that reply's generated ids begin, the last of the prompt's reply
+// frontiers (ascending). An older endpoint shows nothing. Nor does a prompt without reply frontiers: raw tokens, or an
+// idle next-turn pass (§7.9), whose opener hint is the history's end, the one snapshot the pass exists to leave.
+[[nodiscard]] bool resumed_past_latest_reply(std::uint32_t frontier,
+                                             std::span<const std::uint32_t> reply_frontiers) noexcept;
+
+// The hints of a prompt whose next turn resumes at this request's endpoint, past its end: without the two that mark the
+// conversation's latest turn, the generation opener and the protocol-automatic marker. An API's default caching puts
+// that marker at the end of the last message, a few tokens before the opener. The two form one cluster, which taps its
+// earliest member, so dropping the opener alone leaves the tap (and the call it cuts off) where it was.
+[[nodiscard]] std::vector<TapHint> without_latest_turn(std::span<const TapHint> hints);
+
 // How the prefill loop realizes a tap.
 enum class TapPlacement : std::uint8_t {
     // Split the prefill chunk at `position` and snapshot there: semantic boundaries where a

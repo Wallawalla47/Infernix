@@ -2,6 +2,7 @@
 #include "runtime/prefix_cache/block_hash.h"
 
 #include <algorithm>
+#include <iterator>
 #include <optional>
 
 namespace infernix::runtime::prefix_cache {
@@ -48,6 +49,19 @@ constexpr std::uint32_t distance(std::uint32_t a, std::uint32_t b) noexcept {
 TapExclusion media_exclusion(std::uint32_t begin, std::uint32_t end) noexcept {
     const std::uint32_t block_end = (begin / kBlockTokens + 1U) * kBlockTokens;
     return TapExclusion{begin, std::max(end, block_end)};
+}
+
+bool resumed_past_latest_reply(std::uint32_t frontier, std::span<const std::uint32_t> reply_frontiers) noexcept {
+    return !reply_frontiers.empty() && frontier >= reply_frontiers.back();
+}
+
+std::vector<TapHint> without_latest_turn(std::span<const TapHint> hints) {
+    std::vector<TapHint> kept;
+    kept.reserve(hints.size());
+    std::copy_if(hints.begin(), hints.end(), std::back_inserter(kept), [](const TapHint& hint) {
+        return hint.kind != TapHintKind::GenerationOpener && hint.kind != TapHintKind::Automatic;
+    });
+    return kept;
 }
 
 std::vector<PlannedTap> plan_taps(std::uint32_t prompt_tokens, std::uint32_t base,

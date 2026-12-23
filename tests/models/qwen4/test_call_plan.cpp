@@ -8,7 +8,8 @@
 // between walk-eligible calls, one for a cut that leaves a narrow call inside the walk, one per
 // 65,536 tokens); Δ accounting against an independent enumeration of call widths; determinism;
 // the remaining calls planned again at a narrower chunk (segment_ends) keep the exact taps' ends;
-// refused inputs; Vision span membership. The oracle for
+// refused inputs; Vision span membership; an agent's turn with the marks a chat API and the template give it, one call
+// when its client echoes the replies. The oracle for
 // random plans re-derives the calls from the kept taps with a plain loop and re-runs the admission
 // rule with its own cost sum.
 
@@ -20,6 +21,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <random>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -156,6 +158,49 @@ int main() {
             const pc::PlannedTap taps[] = {flexible(1000), flexible(9000)};
             check(q4::plan_calls(0, 10000, 4096, taps, cost).ends == std::vector<std::uint32_t>{4096, 8192, 10000},
                   "flexible taps leave the calls unchanged");
+        }
+
+        // An agent's turn as a chat API sends it: the automatic marker of its default caching at the end of the last
+        // message, six tokens before the prompt's end after a user message and seven after a tool result, then the
+        // generation opener's four. The two form one cluster, tapped at the marker, and that tap cuts a call off. A
+        // turn that resumed at its latest reply's endpoint plans neither: the plain grid, at any width. Dropping the
+        // opener alone would change nothing.
+        for (const bool resident : {false, true}) {
+            q4::CallCost turn_cost = cost;
+            if (resident) { // every expert in VRAM: a call's fixed cost does not grow with its width
+                turn_cost.model.chunk_seconds       = 0.011;
+                turn_cost.model.token_seconds       = 3.0e-5;
+                turn_cost.model.call_route_fraction = 0.0;
+            }
+            for (const std::uint32_t tail : {6U, 7U}) {
+                for (const std::uint32_t width : {73U, 900U, 9000U}) {
+                    const std::uint32_t F = 52000, n = F + width, marker = n - tail;
+                    const std::uint32_t snapshots[] = {1200, F};
+                    std::vector<pc::TapHint> hints{{1200, pc::TapHintKind::Structural},
+                                                   {F - 310, pc::TapHintKind::MessageBoundary},
+                                                   {F + 2, pc::TapHintKind::MessageBoundary},
+                                                   {marker, pc::TapHintKind::Automatic},
+                                                   {n - 4, pc::TapHintKind::GenerationOpener},
+                                                   {n - 4, pc::TapHintKind::MessageBoundary}};
+                    const auto plan = [&](std::span<const pc::TapHint> planned) {
+                        return q4::plan_calls(F, n, 4096,
+                                              pc::plan_taps(n, F, planned, snapshots, {}, pc::TapPlannerConfig{}), turn_cost);
+                    };
+                    const std::string what = std::to_string(width) + " new tokens, " + std::to_string(tail) + " after the marker: ";
+                    const std::vector<std::uint32_t> cut = oracle_ends(F, n, 4096, {marker}), whole = oracle_ends(F, n, 4096, {});
+                    check(plan(hints).ends == cut, what + "the turn's snapshot cuts its last tokens off");
+                    std::vector<pc::TapHint> no_opener = hints;
+                    std::erase_if(no_opener, [](const pc::TapHint& h) { return h.kind == pc::TapHintKind::GenerationOpener; });
+                    check(plan(no_opener).ends == cut, what + "without the opener the marker still cuts there");
+                    const q4::CallPlan echoed = plan(pc::without_latest_turn(hints));
+                    check(echoed.ends == whole && std::none_of(echoed.taps.begin(), echoed.taps.end(), [](const pc::PlannedTap& tap) {
+                              return tap.placement == pc::TapPlacement::Exact;
+                          }),
+                          what + "an echoing conversation's turn runs the plain grid");
+                    hints.push_back({marker, pc::TapHintKind::Explicit});
+                    check(plan(pc::without_latest_turn(hints)).ends == cut, what + "a breakpoint the client names keeps its cut");
+                }
+            }
         }
 
         // Random plans against the oracle.
