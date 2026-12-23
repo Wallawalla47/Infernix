@@ -708,7 +708,19 @@ void Launcher::register_update_routes(const std::string& api) {
                          throw std::invalid_argument(alias + " is loaded from that folder: unload it first");
                      }
                      Json files = Json::array();
-                     for (const Json& file : update->value("files", Json::array())) { files.push_back(file.value("path", "")); }
+                     for (const Json& file : update->value("files", Json::array())) {
+                         files.push_back(file.value("path", ""));
+                         // Deleted since the check (by hand, or on a disk that is gone): an update replaces files, it
+                         // does not bring a deleted model back.
+                         std::error_code error;
+                         if (!std::filesystem::exists(utf8_path(target) / utf8_path(file.value("path", "")), error)) {
+                             model_updates_->check();
+                             send_error(s, 409, "update_changed",
+                                        file.value("path", "") + " is no longer in " + target +
+                                            ": download the model again from Discover if you want it back");
+                             return;
+                         }
+                     }
                      // Exactly the previewed files at the previewed commit (not `main` as it is by now), into the
                      // folder they are installed in; they replace the installed ones all together once all arrived.
                      const Json job = downloads_->create({{"repo", update->value("repo", "")},
@@ -774,6 +786,7 @@ void Launcher::register_disk_routes(const std::string& api) {
         event(failed.empty() ? "info" : "warn", "settings",
               "deleted " + what + " (" + format_bytes(freed) + " freed)" +
                   (failed.empty() ? "" : "; could not delete: " + failed.front()));
+        if (freed > 0) { model_updates_->check(); } // an update found for a deleted file is none any more
         if (!failed.empty()) { throw std::runtime_error("could not delete " + failed.front()); }
         return freed;
     };

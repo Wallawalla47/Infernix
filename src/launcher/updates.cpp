@@ -14,6 +14,7 @@
 #include <fstream>
 #include <map>
 #include <functional>
+#include <iterator>
 #include <memory>
 #include <random>
 #include <regex>
@@ -347,6 +348,17 @@ void ModelUpdates::check_now() {
             if (file.value("state", "") == "skipped" && place.installed.contains(file.value("path", ""))) { continue; }
             place.installed[file.value("path", "")] = file;
         }
+    }
+    // The records outlive the files: what was deleted since is not installed, and "updating" it would download it again.
+    // A repository of which nothing is left is not looked up.
+    for (auto place = places.begin(); place != places.end();) {
+        std::erase_if(place->second.installed, [&](const auto& file) {
+            const std::filesystem::path path = utf8_path(place->second.target_dir) / utf8_path(file.first);
+            if (hooks_.on_disk) { return !hooks_.on_disk(path); }
+            std::error_code unreadable;
+            return !std::filesystem::exists(path, unreadable);
+        });
+        place = place->second.installed.empty() ? places.erase(place) : std::next(place);
     }
     Json updates = Json::array();
     std::optional<std::string> error;

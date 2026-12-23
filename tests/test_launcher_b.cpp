@@ -638,10 +638,16 @@ Json update_job(const char* id, const char* target, std::int64_t created, std::u
                 {"created_at", created}, {"finish_seq", seq}, {"files", std::move(files)}};
 }
 
-Json check_updates(const Json& jobs, HfListing remote) {
+// `on_disk`: which files are there; without it every one is. `listed` counts the repositories looked up.
+Json check_updates(const Json& jobs, HfListing remote, std::function<bool(const fs::path&)> on_disk = [](const fs::path&) { return true; },
+                   int* listed = nullptr) {
     ModelUpdates::Hooks hooks;
     hooks.jobs       = [&] { return jobs; };
-    hooks.list_files = [&](const std::string&, const std::atomic<bool>*) { return remote; };
+    hooks.on_disk    = std::move(on_disk);
+    hooks.list_files = [&, listed](const std::string&, const std::atomic<bool>*) {
+        if (listed != nullptr) { ++*listed; }
+        return remote;
+    };
     ModelUpdates updates(hooks);
     updates.check();
     const auto until = std::chrono::steady_clock::now() + 10s;
@@ -691,6 +697,33 @@ void test_model_updates_b() {
         const Json state = check_updates(jobs, listing("r2", {remote_file("a.bin", 10, std::nullopt, "blob")}));
         check(state["updates"].size() == 1 && state["updates"][0]["files"].size() == 1,
               "DR-836: a file whose identity cannot be compared is offered");
+    }
+    // IC-D50: the download records outlive the files. A deleted model is not updated (which would download it again),
+    // nor is a deleted file of one that is still there. The files here are real ones: the launcher's own disk check.
+    {
+        const fs::path dir       = fresh_dir("infernix-launcher-b-deleted");
+        const std::string target = path_utf8(dir / "org");
+        const Json jobs = Json::array({update_job("j1", target.c_str(), 1, 1,
+                                                  Json::array({record("a.bin", 10, "old", nullptr), record("sub/b.bin", 5, "old", nullptr)}))});
+        const HfListing newer = listing("r2", {remote_file("a.bin", 10, "new"), remote_file("sub/b.bin", 5, "new")});
+        int listed            = 0;
+        write_text(dir / "org" / "a.bin", "a");
+        write_text(dir / "org" / "sub" / "b.bin", "b");
+        Json state = check_updates(jobs, newer, {}, &listed);
+        check(state["updates"].size() == 1 && state["updates"][0]["files"].size() == 2 && listed == 1,
+              "an installed model whose repository changed is offered whole");
+        std::error_code ignored;
+        fs::remove(dir / "org" / "sub" / "b.bin", ignored);
+        state = check_updates(jobs, newer, {}, &listed);
+        check(state["updates"].size() == 1 && state["updates"][0]["files"].size() == 1 &&
+                  state["updates"][0]["files"][0]["path"] == "a.bin",
+              "IC-D50: a file that was deleted is not offered with the others");
+        fs::remove(dir / "org" / "a.bin", ignored);
+        listed = 0;
+        state  = check_updates(jobs, newer, {}, &listed);
+        check(state["updates"].empty() && state["error"].is_null() && listed == 0,
+              "IC-D50: a deleted model is not offered, and its repository not asked");
+        fs::remove_all(dir, ignored);
     }
     // DR-551: an object that is no release does not replace the last answer.
     check(!parse_release("{}") && !parse_release(R"({"tag_name":"","assets":[]})") && parse_release(R"({"tag_name":"windows-2026.12.16"})"),

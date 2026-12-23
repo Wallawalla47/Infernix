@@ -1337,7 +1337,8 @@ export interface DeleteRequest {
  * files changed since. POST /launcher/api/updates/check re-checks now (it also runs every 6
  * hours); POST /launcher/api/updates/{job id}/apply {latest_revision} queues a download of the changed
  * files into the same folder (refused while that model is loaded, and with 409 when `latest_revision`
- * is not the revision of the update as it stands now: it changed since the page showed it). A folder's installed files are the newest
+ * is not the revision of the update as it stands now: it changed since the page showed it, or when one of
+ * its files was deleted since). Files that are no longer on the disk are not offered. A folder's installed files are the newest
  * download of each file over all its finished downloads, compared with the repository by LFS
  * SHA-256, git blob id or size; the update downloads exactly the listed files at `latest_revision`
  * (not at `main` as it is by then), and replaces the installed files only once all are downloaded

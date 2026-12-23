@@ -2805,6 +2805,7 @@ void test_model_updates() {
         ModelUpdates::Hooks hooks;
         hooks.jobs       = [&] { return jobs; };
         hooks.list_files = [&](const std::string&, const std::atomic<bool>*) { return listing; };
+        hooks.on_disk    = [](const std::filesystem::path&) { return true; };
         ModelUpdates updates(hooks);
         updates.check();
         const auto until = std::chrono::steady_clock::now() + 10s;

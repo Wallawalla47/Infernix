@@ -665,7 +665,8 @@ with the repository on Hugging Face (two minutes after starting, then every 6 ho
 lists the changed files with their size. A file's installed copy is its newest finished download, over all the
 downloads of that repository into the folder, so an update of some files does not stop the others being checked;
 files are compared by LFS SHA-256, git blob id (a configuration file edited to the same length is seen) and size;
-a file whose identity cannot be compared (a git file that became an LFS file) is offered. "Installed later" is the
+a file whose identity cannot be compared (a git file that became an LFS file) is offered; a file that is no longer
+in its folder (its model was deleted, from the launcher or by hand) is not. "Installed later" is the
 order the downloads finished in, not their clocks. An installed file the repository no longer lists (moved or renamed
 there) is shown under `missing_upstream` for you to reconcile by hand; nothing is deleted or fetched under another
 name. **Update** downloads exactly the listed files at the commit the check saw (not at `main` as it is by then), into

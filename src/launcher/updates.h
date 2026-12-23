@@ -69,6 +69,8 @@ public:
         std::function<Json()> jobs;            // the download jobs (Downloads::list())
         // A repository's files on `main`; the Hub's listing when absent. May throw std::runtime_error.
         std::function<HfListing(const std::string& repo, const std::atomic<bool>* cancel)> list_files;
+        // Whether a downloaded file is still in its folder; the disk's answer when absent.
+        std::function<bool(const std::filesystem::path& file)> on_disk;
         std::function<std::string()> token;    // Hugging Face token
         std::function<void(const Json&)> changed;
     };
@@ -82,7 +84,8 @@ public:
     // The update for a download job, if any: {repo, target_dir, latest_revision, files[path]}. The files are those
     // listed at latest_revision whose installed copy differs; applying it downloads exactly them from that revision
     // (not from whatever `main` is by then). A folder's installed files are the newest download of each path over all
-    // finished downloads of the repository into it, so a partial update does not hide the files it left alone.
+    // finished downloads of the repository into it, so a partial update does not hide the files it left alone; a file
+    // that is no longer there (deleted with its model, or by hand) is not installed.
     [[nodiscard]] std::optional<Json> update_for(const std::string& job_id) const;
     void shutdown();
 
