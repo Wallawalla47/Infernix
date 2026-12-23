@@ -161,6 +161,8 @@ inline QuantSpec quant_spec(QType qtype) {
         return {6, 64, 31, -32};
     case QType::Q8_G32_FP16:
         return {8, 32, 127, -127};
+    case QType::Q8_G128_FP16:
+        return {8, 128, 127, -127};
     default:
         throw std::invalid_argument("row-split test packer: unsupported qtype");
     }
@@ -629,7 +631,7 @@ inline PackedWeight make_patterned_weight(QType qtype, std::int32_t n, std::int3
             for (std::uint64_t byte = 0; byte < code_bytes_per_group; ++byte) {
                 std::uint8_t code = static_cast<std::uint8_t>(
                     (row_mix * 37u + group * 29u + byte * 17u + seed) & 0xffu);
-                if (qtype == QType::Q8_G32_FP16 && code == 0x80u) { code = 0x81u; }
+                if (spec.bits == 8 && code == 0x80u) { code = 0x81u; }
                 packed
                     .payload[static_cast<std::size_t>(group_index * code_bytes_per_group + byte)] =
                     code;
@@ -642,14 +644,14 @@ inline PackedWeight make_patterned_weight(QType qtype, std::int32_t n, std::int3
             }
         }
     } else {
-        std::uint8_t code_patterns[256][32]{};
+        std::uint8_t code_patterns[256][128]{};
         std::uint8_t high_patterns[256][16]{};
         for (std::size_t pattern = 0; pattern < 256; ++pattern) {
             std::uint64_t state = detail::mix64(static_cast<std::uint64_t>(seed) << 32 | pattern);
             for (std::size_t byte = 0; byte < code_bytes_per_group; ++byte) {
                 state              = detail::mix64(state + byte);
                 std::uint8_t value = static_cast<std::uint8_t>(state >> 56);
-                if (qtype == QType::Q8_G32_FP16 && value == 0x80U) { value = 0x81U; }
+                if (spec.bits == 8 && value == 0x80U) { value = 0x81U; }
                 code_patterns[pattern][byte] = value;
             }
             for (std::size_t byte = 0; byte < high_bytes_per_group; ++byte) {
@@ -674,7 +676,7 @@ inline PackedWeight make_patterned_weight(QType qtype, std::int32_t n, std::int3
     }
     const std::int32_t partial_group_lanes = k % spec.group_size;
     if (partial_group_lanes != 0) {
-        std::int8_t codes[64]{};
+        std::int8_t codes[128]{};
         const std::int32_t group = logical_groups - 1;
         for (std::int32_t row = 0; row < n; ++row) {
             const std::size_t group_index = static_cast<std::size_t>(row) * kg + group;

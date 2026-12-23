@@ -124,6 +124,8 @@ Q4_G64_FP16 = QuantFormat("q4_g64_fp16", 4, 64, -8, 7)
 Q5_G64_FP16 = QuantFormat("q5_g64_fp16", 5, 64, -16, 15)
 Q6_G64_FP16 = QuantFormat("q6_g64_fp16", 6, 64, -32, 31)
 Q8_G32_FP16 = QuantFormat("q8_g32_fp16", 8, 32, -127, 127)
+# Q8 with a quarter of the scales: 8.125 bits a weight (Muse Glimmer 1.5's 8-bit text weights).
+Q8_G128_FP16 = QuantFormat("q8_g128_fp16", 8, 128, -127, 127)
 NVFP4 = Nvfp4Format("nvfp4", 16)
 FP8_E4M3FN_ROW_BF16 = Fp8RowFormat("fp8_e4m3fn_row_bf16", 2)
 FP8_E4M3FN_ROW_F32 = Fp8RowFormat("fp8_e4m3fn_row_f32", 4)
@@ -148,7 +150,7 @@ MXFP4_E2M1_G32_E8M0 = Fp4GroupFormat("mxfp4_e2m1_g32_e8m0", 32)
 
 DIRECT_FORMATS = MappingProxyType({item.name: item for item in (BF16, FP32, INT32)})
 QUANT_FORMATS = MappingProxyType(
-    {item.name: item for item in (Q2_G64_FP16, Q4_G64_FP16, Q5_G64_FP16, Q6_G64_FP16, Q8_G32_FP16)}
+    {item.name: item for item in (Q2_G64_FP16, Q4_G64_FP16, Q5_G64_FP16, Q6_G64_FP16, Q8_G32_FP16, Q8_G128_FP16)}
 )
 NVFP4_FORMATS = MappingProxyType({NVFP4.name: NVFP4})
 FP8_ROW_FORMATS = MappingProxyType(
@@ -267,6 +269,7 @@ __all__ = [
     "Q5_G64_FP16",
     "Q6_G64_FP16",
     "Q8_G32_FP16",
+    "Q8_G128_FP16",
     "NVFP4",
     "FP8_E4M3FN_ROW_BF16",
     "FP8_E4M3FN_ROW_F32",

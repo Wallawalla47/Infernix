@@ -285,7 +285,7 @@ void screened_head_fit(const Weight& head, const Weight& screen, cudaStream_t st
  *   ops::linear_topk); 16 <= valid_rows <= R.
  *
  * Supported domain:
- *   head: FP8_E4M3FN_ROW_BF16 / FP8_E4M3FN_ROW_F32, row-split Q8_G32_FP16, NVFP4 block_scale_k16_m128x4, or nvfp4_mul
+ *   head: FP8_E4M3FN_ROW_BF16 / FP8_E4M3FN_ROW_F32, row-split Q8_G32_FP16 or Q8_G128_FP16, NVFP4 block_scale_k16_m128x4, or nvfp4_mul
  *   nvfp4_rg16_v1, [R, K];
  *   screen: its screened_head_screen. Tensors and planes 16-byte aligned. x finite.
  *   The sixteen candidates are distinct rows only when P_t holds at least sixteen rows. Each screen CTA keeps at most

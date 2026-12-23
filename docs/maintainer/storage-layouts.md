@@ -12,7 +12,7 @@ The storage registry contains exactly these identities:
 | Identity | Kind | Compatible numeric formats | Logical shape | Object alignment |
 |---|---|---|---|---:|
 | `contiguous_le_v1` | tensor layout | `bf16`, `fp32`, `int32` | rank `0..16` | 256 bytes |
-| `row_split_k128_v1` | tensor layout | `q2_g64_fp16`, `q4_g64_fp16`, `q5_g64_fp16`, `q6_g64_fp16`, `q8_g32_fp16` | rank 2 `[N,K]` | 256 bytes |
+| `row_split_k128_v1` | tensor layout | `q2_g64_fp16`, `q4_g64_fp16`, `q5_g64_fp16`, `q6_g64_fp16`, `q8_g32_fp16`, `q8_g128_fp16` | rank 2 `[N,K]` | 256 bytes |
 | `block_scale_k16_m128x4_v1` | tensor layout | `nvfp4`, `nvfp4_mul` | rank 2 `[N,K]`, `N % 128 == 0`, `K % 64 == 0` | 256 bytes |
 | `row_scale_v1` | tensor layout | `fp8_e4m3fn_row_bf16` | rank 2 `[N,K]` | 256 bytes |
 | `g32_scale_rows16_v1` | tensor layout | `fp8_e4m3fn_g32_e8m0` | rank 2 `[N,K]`, `N % 16 == 0`, `K % 32 == 0` | 256 bytes |
@@ -99,6 +99,7 @@ group size `G`:
 | `q5_g64_fp16` | 5 | 64 | 32 | 8 |
 | `q6_g64_fp16` | 6 | 64 | 32 | 16 |
 | `q8_g32_fp16` | 8 | 32 | 32 | 0 |
+| `q8_g128_fp16` | 8 | 128 | 128 | 0 |
 
 The layout extends the last axis to a multiple of 128:
 
@@ -109,8 +110,8 @@ logical_groups     = ceil_div(K, G)
 physical_group_cnt = N * groups_per_row
 ```
 
-`K_pad` is physical geometry and is not added to the JSON `shape`. Because both registered group
-sizes divide 128, `groups_per_row` is integral.
+`K_pad` is physical geometry and is not added to the JSON `shape`. Because every registered group
+size divides 128, `groups_per_row` is integral.
 
 For the final partially logical group, lanes whose column is at least `K` have signed code zero. Its
 scale remains the scale of the logical group defined by the numeric-format contract. Any complete
@@ -158,7 +159,7 @@ Thus the even lane is in the low nibble and the odd lane is in the high nibble. 
 occupies 32 base bytes.
 
 For Q8, each lane occupies one byte containing its exact 8-bit two's-complement word. Lane `i`
-occupies byte `i`, so every G32 group occupies 32 base bytes. The numeric-format restriction that
+occupies byte `i`, so every G32 group occupies 32 base bytes and every G128 group 128. The numeric-format restriction that
 excludes code `-128` remains in force.
 
 For Q2, four consecutive lanes occupy one base byte, lane `i` in bits `2 * (i mod 4)`:

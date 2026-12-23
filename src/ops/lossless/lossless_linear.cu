@@ -56,6 +56,7 @@ void launch_route(const Call& c, Route route, int first, int count, std::uint8_t
     case Route::Q5: launch_chunk_stage<RowSplitFormat<5>>(c, first, count, base, l, stream, stage); break;
     case Route::Q6: launch_chunk_stage<RowSplitFormat<6>>(c, first, count, base, l, stream, stage); break;
     case Route::Q8: launch_chunk_stage<RowSplitFormat<8>>(c, first, count, base, l, stream, stage); break;
+    case Route::Q8G128: launch_chunk_stage<RowSplitFormat<8, 128>>(c, first, count, base, l, stream, stage); break;
     case Route::Nvfp4: launch_chunk_stage<Nvfp4Format>(c, first, count, base, l, stream, stage); break;
     case Route::Nvfp4Mul: launch_chunk_stage<Nvfp4MulFormat>(c, first, count, base, l, stream, stage); break;
     case Route::Fp8Row: launch_chunk_stage<Fp8RowFormat>(c, first, count, base, l, stream, stage); break;
@@ -156,7 +157,7 @@ Call projection_call(const Tensor& x, const Weight& weight, std::int32_t row_beg
                 (route == Route::Bf16 || route == Route::Ggml || route == Route::Rg16 || weight.scales != nullptr) &&
                 ((route != Route::Q5 && route != Route::Q6) || weight.qhigh != nullptr),
             "the weight's planes are missing");
-    if (route == Route::Q2 || route == Route::Q4 || route == Route::Q5 || route == Route::Q6 || route == Route::Q8) {
+    if (route == Route::Q2 || route == Route::Q4 || route == Route::Q5 || route == Route::Q6 || route == Route::Q8 || route == Route::Q8G128) {
         require(weight.padded_shape[1] >= x.ne[0], "the row-split weight's padded K must cover K");
     }
     require(scale.divisor == 0.0F || (std::isfinite(scale.divisor) && scale.divisor > 0.0F),

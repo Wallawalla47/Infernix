@@ -133,6 +133,17 @@ def test_direct_layout_preserves_exact_little_endian_words(
             b"",
             id="q8",
         ),
+        pytest.param(
+            "q8_g128_fp16",
+            129,
+            128,
+            256,
+            256,
+            (-127, -1, 0, 1, 127),
+            b"\x81\xff\x00\x01\x7f",
+            b"",
+            id="q8-g128",
+        ),
     ],
 )
 def test_row_split_matches_known_packed_bytes(

@@ -242,7 +242,7 @@ std::vector<float> row_values(const qw::PackedWeight& head, int row, int k_ = g_
     } else {
         for (int k = 0; k < k_; ++k) {
             const float scale = qw::detail::f16_to_f32(qw::detail::load_u16_le(
-                head.payload, head.scale_plane_offset + (static_cast<std::size_t>(row) * (k_ / 32) + k / 32) * 2));
+                head.payload, head.scale_plane_offset + (static_cast<std::size_t>(row) * (k_ / head.weight.group) + k / head.weight.group) * 2));
             w[k] = static_cast<float>(static_cast<std::int8_t>(head.payload[static_cast<std::size_t>(row) * k_ + k])) *
                    scale;
         }
@@ -580,6 +580,7 @@ INFERNIX_OP_TEST(screened_head_topk) {
         // Muse Glimmer 1.5's head: 6,656 wide, in nvfp4_rg16_v1; its screen runs two-stage passes of 24 columns.
         g_width = 6656;
         check_head("rg16 head at 6656", rg16_head(kRows, g_width, 0.0123F), make_x());
+        check_head("q8 g128 head at 6656", qw::make_patterned_weight(QType::Q8_G128_FP16, kRows, g_width, 0x45U, q8), make_x()); // its 8-bit form
         // A load-time fit at screened_head_top's widths (Flash-Next's 2,560, Qwen4-35B-A3B's 2,048, Nano's 3,072).
         for (const int k : {2560, 2048, 3072}) {
             const std::string at = " at " + std::to_string(k);

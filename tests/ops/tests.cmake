@@ -167,6 +167,9 @@ infernix_add_test(infernix_linear_route_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/linear/test_linear_route.cpp"
   LIBRARIES infernix_ops)
 
+infernix_add_family_op_test(infernix_q8_g128_test FAMILY projection
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_q8_g128.cu"
+  LIBRARIES infernix_ops)
 infernix_add_family_op_test(infernix_rg16_linear_test FAMILY projection
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/test_rg16_linear.cu"
   LIBRARIES infernix_ops)

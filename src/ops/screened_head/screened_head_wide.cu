@@ -298,7 +298,7 @@ __global__ void __launch_bounds__(kThreads, 1) wide_screen_kernel(WideScreenPara
 
 // ---- The head's rows, decoded
 
-enum class HeadRows : std::int32_t { Fp8Bf16, Fp8F32, Q8, Nvfp4, Rg16, Bf16 }; // Bf16: the fit's alone
+enum class HeadRows : std::int32_t { Fp8Bf16, Fp8F32, Q8, Q8G128, Nvfp4, Rg16, Bf16 }; // Bf16: the fit's alone
 
 struct HeadView {
     const std::uint8_t* codes;
@@ -338,9 +338,10 @@ __device__ __forceinline__ Stored8 fetch8(const HeadView& h, std::int64_t row, i
         const int in_group       = static_cast<int>(row % 16);
         const auto* words        = reinterpret_cast<const std::uint32_t*>(unit + 32 * (k % 16 / 8 * 2) + 4 * (in_group % 8));
         return {make_uint2(__ldg(words), __ldg(words + 8)), __ldg(unit + 128 + in_group)};
-    } else if constexpr (Kind == HeadRows::Q8) {
+    } else if constexpr (Kind == HeadRows::Q8 || Kind == HeadRows::Q8G128) {
+        constexpr int kGroup = Kind == HeadRows::Q8 ? 32 : 128; // values a scale covers
         return {__ldg(reinterpret_cast<const uint2*>(h.codes + row * h.pitch + k)),
-                __ldg(static_cast<const std::uint16_t*>(h.scales) + row * (h.pitch / 32) + k / 32)};
+                __ldg(static_cast<const std::uint16_t*>(h.scales) + row * (h.pitch / kGroup) + k / kGroup)};
     } else {
         return {__ldg(reinterpret_cast<const uint2*>(h.codes + row * h.pitch + k)),
                 static_cast<std::uint32_t>(__float_as_int(row_scale(h, row)))};
@@ -372,7 +373,7 @@ __device__ __forceinline__ void values8(const HeadView& h, std::int64_t row, con
                 w[4 * q + 2 * j + 1] = __fmul_rn(__fmul_rn(pair.y, scale), h.alpha);
             }
         }
-    } else if constexpr (Kind == HeadRows::Q8) {
+    } else if constexpr (Kind == HeadRows::Q8 || Kind == HeadRows::Q8G128) {
         const float scale = __half2float(__ushort_as_half(static_cast<unsigned short>(stored.scale)));
 #pragma unroll
         for (int j = 0; j < 8; ++j) { w[j] = static_cast<float>(signed_byte_of(stored.codes, j)) * scale; }
@@ -390,6 +391,7 @@ __device__ __forceinline__ void decode8(const HeadView& h, std::int64_t row, int
     case HeadRows::Nvfp4: values8<HeadRows::Nvfp4>(h, row, fetch8<HeadRows::Nvfp4>(h, row, k), w); break;
     case HeadRows::Rg16: values8<HeadRows::Rg16>(h, row, fetch8<HeadRows::Rg16>(h, row, k), w); break;
     case HeadRows::Q8: values8<HeadRows::Q8>(h, row, fetch8<HeadRows::Q8>(h, row, k), w); break;
+    case HeadRows::Q8G128: values8<HeadRows::Q8G128>(h, row, fetch8<HeadRows::Q8G128>(h, row, k), w); break;
     case HeadRows::Fp8Bf16: values8<HeadRows::Fp8Bf16>(h, row, fetch8<HeadRows::Fp8Bf16>(h, row, k), w); break;
     case HeadRows::Fp8F32: values8<HeadRows::Fp8F32>(h, row, fetch8<HeadRows::Fp8F32>(h, row, k), w); break;
     }
@@ -426,6 +428,7 @@ __device__ __forceinline__ float exact_row(const HeadView& h, std::int64_t row, 
     case HeadRows::Nvfp4: return exact_row_as<K, HeadRows::Nvfp4>(h, row, x, lane);
     case HeadRows::Rg16: return exact_row_as<K, HeadRows::Rg16>(h, row, x, lane);
     case HeadRows::Q8: return exact_row_as<K, HeadRows::Q8>(h, row, x, lane);
+    case HeadRows::Q8G128: return exact_row_as<K, HeadRows::Q8G128>(h, row, x, lane);
     case HeadRows::Fp8Bf16: return exact_row_as<K, HeadRows::Fp8Bf16>(h, row, x, lane);
     default: return exact_row_as<K, HeadRows::Fp8F32>(h, row, x, lane);
     }
@@ -671,11 +674,12 @@ HeadView head_view(const Weight& head, std::int32_t k) {
         return {static_cast<const std::uint8_t*>(head.qdata), head.scales,
                 head.qtype == QType::FP8_E4M3FN_ROW_BF16 ? HeadRows::Fp8Bf16 : HeadRows::Fp8F32, k, 1.0f, k};
     }
-    require(head.qtype == QType::Q8_G32_FP16 && head.layout == QuantLayout::RowSplit && head.k == k &&
-                head.padded_shape[1] % 32 == 0 && head.padded_shape[1] >= k && head.qhigh == nullptr &&
+    const bool wide = head.qtype == QType::Q8_G128_FP16;
+    require((wide || head.qtype == QType::Q8_G32_FP16) && head.layout == QuantLayout::RowSplit && head.k == k &&
+                head.padded_shape[1] % (wide ? 128 : 32) == 0 && head.padded_shape[1] >= k && head.qhigh == nullptr &&
                 head.qdata != nullptr && head.scales != nullptr && aligned16(head.qdata),
-            "the head must be an FP8 row-scaled, row-split q8_g32_fp16, NVFP4 or nvfp4_rg16_v1 " + shape);
-    return {static_cast<const std::uint8_t*>(head.qdata), head.scales, HeadRows::Q8, head.padded_shape[1], 1.0f, k};
+            "the head must be an FP8 row-scaled, row-split q8_g32_fp16 or q8_g128_fp16, NVFP4 or nvfp4_rg16_v1 " + shape);
+    return {static_cast<const std::uint8_t*>(head.qdata), head.scales, wide ? HeadRows::Q8G128 : HeadRows::Q8, head.padded_shape[1], 1.0f, k};
 }
 
 void validate_screen(const Weight& screen, std::int32_t rows, std::int32_t k) {

@@ -1,6 +1,6 @@
 # Infernix Persistent Tensor Numeric Formats
 
-This reference defines the twenty-seven persistent numeric tensor formats accepted by current `.ninfer`
+This reference defines the twenty-eight persistent numeric tensor formats accepted by current `.ninfer`
 artifacts: their logical words, quantization semantics, canonical reference encoders where
 applicable, and conformance boundaries. [Container framing](artifact-container.md),
 [physical layouts](storage-layouts.md), weight recipes and runtime-state codecs are defined
@@ -8,7 +8,7 @@ separately.
 
 ## 1. Registered formats
 
-Infernix has exactly twenty-two persistent numeric tensor formats in five categories.
+Infernix has exactly twenty-eight persistent numeric tensor formats in five categories.
 
 Direct scalar formats preserve one logical scalar word per tensor element:
 
@@ -27,6 +27,7 @@ Grouped quantized-weight formats preserve signed codes plus one scale per logica
 | `q5_g64_fp16` | 5 | 64 | `[-16, 15]` | one binary16 scale/group | 5.25 |
 | `q6_g64_fp16` | 6 | 64 | `[-32, 31]` | one binary16 scale/group | 6.25 |
 | `q8_g32_fp16` | 8 | 32 | `[-127, 127]` | one binary16 scale/group | 8.50 |
+| `q8_g128_fp16` | 8 | 128 | `[-127, 127]` | one binary16 scale/group | 8.125 |
 
 The block-scaled floating-point weight formats are:
 
@@ -510,7 +511,7 @@ them at its own boundary. A logical encoder produces no physical padding.
 
 ## 5. Grouped signed-integer code domains
 
-All five schemes are zero-point-free, weight-only signed-integer schemes. “Symmetric” in this
+All six schemes are zero-point-free, weight-only signed-integer schemes. “Symmetric” in this
 document means that reconstruction is `scale * signed_code` with zero point zero. It does not mean
 that every legal interval has equal positive and negative magnitude.
 
@@ -539,7 +540,7 @@ logical word and signed value must be exactly those defined here.
 
 ### 5.2 Q8
 
-`q8_g32_fp16` uses an 8-bit two's-complement signed code with the deliberately restricted interval
+`q8_g32_fp16` and `q8_g128_fp16` use an 8-bit two's-complement signed code with the deliberately restricted interval
 `[-127, 127]`. The byte pattern `0x80`, which would represent `-128`, is outside the valid artifact
 language. The project-owned quantizer must never emit it; decoding semantics are defined only for a
 valid code stream.
@@ -613,7 +614,8 @@ This produces the values in Section 1. It excludes partial-group overhead, tenso
 padding, alignment, indexes, integrity data, and layout-specific duplication. It must not be quoted
 as the exact `.ninfer` artifact size.
 
-The 16-bit scale contributes 0.5 bit per weight at G32 and 0.25 bit per weight at G64. The choice
+The 16-bit scale contributes 0.5 bit per weight at G32, 0.25 at G64 and 0.125 at G128. On Muse Glimmer 1.5's BF16
+weights the fourfold group raises Q8's relative error from 0.55 % to 0.68 %; FP8's is 2.65 %. The choice
 of format for a model parameter belongs to its recipe.
 
 ## 7. Grouped signed-integer reference encoder

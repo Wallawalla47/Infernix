@@ -347,9 +347,10 @@ __device__ __forceinline__ int e2m1_twice(std::uint32_t nibble) {
     return (nibble & 8U) != 0 ? -v : v;
 }
 
-// Row-split grouped integers: code times its group's FP16 scale.
-template <int Bits>
+// Row-split grouped integers: code times its group's FP16 scale. Stored: the values a stored scale covers, whole kGroup groups.
+template <int Bits, int Stored = Bits == 8 ? 32 : 64>
 struct RowSplitFormat {
+    static_assert(Stored % (Bits == 8 ? 32 : 64) == 0);
     static constexpr int kPlanes   = 1;
     static constexpr int kGroup    = Bits == 8 ? 32 : 64;
     static constexpr int kUnitBias = 244;
@@ -422,7 +423,7 @@ struct RowSplitFormat {
     }
 
     __device__ static void scale(const WeightView& w, int row, int group, int& m, int& e) {
-        fp16_parts(static_cast<const std::uint16_t*>(w.scales)[static_cast<std::size_t>(row) * w.groups + group], m, e);
+        fp16_parts(static_cast<const std::uint16_t*>(w.scales)[static_cast<std::size_t>(row) * w.groups + group * kGroup / Stored], m, e);
     }
 
     // The fallback's weight: W 2^wexp.
@@ -1926,7 +1927,7 @@ void launch_chunk(const Call& c, std::int32_t first, std::int32_t columns, std::
     }
 }
 
-enum class Route { None, Q2, Q4, Q5, Q6, Q8, Nvfp4, Nvfp4Mul, Fp8Row, Fp8RowF32, Bf16, Mxfp8, Ggml, Rg16, Fp8B128,
+enum class Route { None, Q2, Q4, Q5, Q6, Q8, Q8G128, Nvfp4, Nvfp4Mul, Fp8Row, Fp8RowF32, Bf16, Mxfp8, Ggml, Rg16, Fp8B128,
                    Mxfp8Rg16, Mxfp4Rg16 };
 
 // The GGUF formats' launches (lossless_linear_ggml_k.cu: the K-quants and IQ4; lossless_linear_ggml_i.cu:
@@ -1959,6 +1960,7 @@ inline Route route_of(const Weight& w) noexcept {
     case QType::Q5_G64_FP16: return w.layout == QuantLayout::RowSplit ? Route::Q5 : Route::None;
     case QType::Q6_G64_FP16: return w.layout == QuantLayout::RowSplit ? Route::Q6 : Route::None;
     case QType::Q8_G32_FP16: return w.layout == QuantLayout::RowSplit ? Route::Q8 : Route::None;
+    case QType::Q8_G128_FP16: return w.layout == QuantLayout::RowSplit ? Route::Q8G128 : Route::None;
     case QType::NVFP4:
         // A divisor (nvfp4) or, from an nvfp4_mul parent, a multiplier (weight_scale_divisor 0).
         if (w.layout != QuantLayout::BlockScaleK16M128x4 || w.n % 128 != 0 || w.k % 64 != 0) { return Route::None; }
@@ -1993,6 +1995,7 @@ inline WeightView view_of(const Weight& weight, Route route) {
     case Route::Q5:
     case Route::Q6: v.row_bytes = weight.padded_shape[1] / 2; v.groups = weight.padded_shape[1] / 64; break;
     case Route::Q8: v.row_bytes = weight.padded_shape[1]; v.groups = weight.padded_shape[1] / 32; break;
+    case Route::Q8G128: v.row_bytes = weight.padded_shape[1]; v.groups = weight.padded_shape[1] / 128; break;
     case Route::Nvfp4: {
         v.row_bytes = weight.k / 2;
         v.groups    = weight.k / 16;

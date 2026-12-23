@@ -109,7 +109,7 @@ void e4m3_parts(std::uint32_t bits, int& m, int& e) {
 
 HostWeight make_row_split(QType qtype, int n, int k, std::mt19937& rng, bool wide_scales) {
     HostWeight h;
-    h.name = "q" + std::to_string(bits_of(qtype));
+    h.name = "q" + std::to_string(bits_of(qtype)) + (qtype == QType::Q8_G128_FP16 ? " g128" : "");
     h.n    = n;
     h.k    = k;
     const qwd::QuantSpec spec = qwd::quant_spec(qtype);
@@ -1432,7 +1432,7 @@ INFERNIX_OP_TEST(lossless_linear) {
     try {
         std::mt19937 rng(20261021);
         const QType formats[] = {QType::Q4_G64_FP16, QType::Q5_G64_FP16, QType::Q6_G64_FP16, QType::Q8_G32_FP16,
-                                 QType::Q2_G64_FP16};
+                                 QType::Q8_G128_FP16, QType::Q2_G64_FP16};
         for (const QType q : formats) { suite(make_row_split(q, 200, 640, rng, false), rng); }
         suite(make_nvfp4(256, 640, rng, 2.75e-3F), rng);
         suite(make_nvfp4(128, 640, rng, 3.0F), rng);
@@ -1461,6 +1461,11 @@ INFERNIX_OP_TEST(lossless_linear) {
             const HostWeight w = make_row_split(QType::Q5_G64_FP16, 64, 17408, rng, false);
             const auto x = make_columns(w.k, 13, rng, 5);
             run("q5 k=17408 T=13 fp32", w, x, 13, 0, w.n, w.n, 0, false);
+        }
+        { // Muse Glimmer 1.5's down projection in 8 bits
+            const HostWeight w = make_row_split(QType::Q8_G128_FP16, 64, 19968, rng, true);
+            const auto x = make_columns(w.k, 21, rng, 5);
+            run("q8 g128 k=19968 T=21 wide scales bf16", w, x, 21, 0, w.n, w.n, 0, true);
         }
         {
             const HostWeight w = make_nvfp4(128, 17408, rng, 1.5e-4F);

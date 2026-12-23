@@ -57,6 +57,9 @@ enum class QType : std::uint16_t {
     // and one UE8M0 power-of-two scale per 32 K elements of a row, words in [3, 246] (tensor-formats.md;
     // tools/artifact/codecs/mxfp4_expert.py). Stored only in mxfp4_expert_rg16_v1 banks.
     MXFP4_E2M1_G32_E8M0 = 28,
+    // Q8_G32_FP16 with one FP16 scale per 128 K elements instead of 32 (row_split_k128_v1): Muse Glimmer 1.5's 8-bit
+    // text weights (include/infernix/ops/q8_g128.h).
+    Q8_G128_FP16 = 29,
 };
 
 // Whether `format` is a row-scaled FP8 format (row_scale_v1: BF16 or FP32 row multipliers).
