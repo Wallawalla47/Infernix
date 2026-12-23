@@ -21,6 +21,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <mutex>
@@ -748,6 +749,23 @@ void test_model_updates_b() {
 #endif
 }
 
+// IC-D49: the updated launcher starts in the install folder: what a relative option named must stay the same place.
+void test_restart_arguments() {
+    const auto absolute = [](const char* path) { return path_utf8(fs::absolute(utf8_path(path))); };
+    check(restart_arguments({"--data-dir", "profile", "--port", "1240", "--serve", "bin/infernix-serve", "--no-browser",
+                             "--ui-dir", "../web/dist"}) ==
+              std::vector<std::string>{"--data-dir", absolute("profile"), "--port", "1240", "--serve",
+                                       absolute("bin/infernix-serve"), "--no-browser", "--ui-dir", absolute("../web/dist")},
+          "IC-D49: relative folders and files are restarted with as absolute ones, the other options as they are");
+    const std::string data = absolute("a folder");
+    check(fs::path(utf8_path(data)).is_absolute() && restart_arguments({"--data-dir", data}) == std::vector<std::string>{"--data-dir", data},
+          "an absolute folder stays as it is");
+    check(restart_arguments({"--host", "--data-dir", "--no-browser"}) ==
+              std::vector<std::string>{"--host", "--data-dir", "--no-browser"},
+          "a value that looks like an option is a value, as the launcher reads it");
+    check(restart_arguments({}).empty(), "no arguments");
+}
+
 // ---------------------------------------------------------------------------------------------------------------
 // Library scan
 
@@ -1152,6 +1170,7 @@ int main() {
     test_download_identity();
     test_download_resume_and_commit();
     test_model_updates_b();
+    test_restart_arguments();
     test_scan_caches();
     test_scan_sidecars();
     test_old_sidecars_b();

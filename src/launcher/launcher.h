@@ -56,7 +56,7 @@ struct LauncherOptions {
     std::optional<std::filesystem::path> ui_dir;
     bool open_browser = true;
     std::string version;
-    // The command-line arguments, for starting again after an update.
+    // The command-line arguments, for starting again after an update (restart_arguments).
     std::vector<std::string> restart_args;
 };
 

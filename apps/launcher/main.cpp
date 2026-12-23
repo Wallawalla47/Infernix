@@ -4,6 +4,7 @@
 #include "infernix_build_id.h"
 #include "launcher/launcher.h"
 #include "launcher/store.h"
+#include "launcher/updates.h"
 #include "launcher/util.h"
 
 #include <curl/curl.h>
@@ -113,7 +114,6 @@ int main(int raw_argc, char** raw_argv) {
     const auto argv = [&arguments](int index) -> const std::string& { return arguments[static_cast<std::size_t>(index)]; };
     LauncherOptions options;
     options.version = INFERNIX_BUILD_ID;
-    for (int i = 1; i < argc; ++i) { options.restart_args.emplace_back(argv(i)); }
     std::optional<std::filesystem::path> data_dir;
     for (int i = 1; i < argc; ++i) {
         const std::string arg = argv(i);
@@ -163,6 +163,7 @@ int main(int raw_argc, char** raw_argv) {
             return 1;
         }
     }
+    options.restart_args = infernix::launcher::restart_arguments({arguments.begin() + 1, arguments.end()});
 
     bool data_fallback = false;
     if (data_dir) {

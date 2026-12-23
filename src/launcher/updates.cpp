@@ -130,6 +130,17 @@ std::optional<std::filesystem::path> release_root(const std::filesystem::path& d
 
 } // namespace
 
+std::vector<std::string> restart_arguments(std::vector<std::string> arguments) {
+    for (std::size_t i = 0; i + 1 < arguments.size(); ++i) {
+        const std::string& option = arguments[i];
+        const bool path = option == "--data-dir" || option == "--serve" || option == "--ui-dir";
+        if (!path && option != "--host" && option != "--port") { continue; } // takes no value
+        ++i;
+        if (path) { arguments[i] = path_utf8(std::filesystem::absolute(utf8_path(arguments[i]))); }
+    }
+    return arguments;
+}
+
 std::vector<std::string> prepare_update_rollback(const std::filesystem::path& release,
                                                  const std::filesystem::path& install,
                                                  const std::filesystem::path& backup) {

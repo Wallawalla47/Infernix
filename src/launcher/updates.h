@@ -63,6 +63,11 @@ struct UpdateHandOver {
 // failure restores the backup, removes the added files, starts the old launcher and exits 1.
 [[nodiscard]] std::string update_hand_over_script(const UpdateHandOver& hand_over);
 
+// The launcher's command-line arguments (without the program) as the updated launcher gets them: it starts in the
+// install folder, so the folders and files they name (--data-dir, --serve, --ui-dir) are made absolute here, against the
+// folder this launcher was started in.
+[[nodiscard]] std::vector<std::string> restart_arguments(std::vector<std::string> arguments);
+
 class ModelUpdates {
 public:
     struct Hooks {

@@ -680,7 +680,8 @@ download is not checked.
 (`Wallawalla47/Infernix`) and shows the release notes. **Download** fetches the release zip and
 checks its SHA-256; **Install and restart** stops the loaded model in order, exits, copies the
 release over the launcher's folder (adding and replacing files; `infernix-launcher.json`, logs,
-chats and anything else of yours stay) and starts the new launcher with the same options. A
+chats and anything else of yours stay) and starts the new launcher with the same options (a relative `--data-dir`,
+`--serve` or `--ui-dir` still names the place it named from the folder you started the launcher in). A
 launcher in a folder it cannot write to cannot update itself. On Linux, update from the source.
 
 ## Watchdog
