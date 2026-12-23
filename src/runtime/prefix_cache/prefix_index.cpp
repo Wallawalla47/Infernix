@@ -1265,14 +1265,27 @@ std::optional<std::uint32_t> PrefixCacheIndex::acquire_device_slot(double claim)
     return std::nullopt;
 }
 
-double PrefixCacheIndex::estimate_priority(std::uint32_t base_frontier, std::uint32_t frontier,
-                                           bool tail) const noexcept {
-    // update_priority for a snapshot that has not been published yet: no hits, and the blocks
-    // between its nearest retained snapshot and itself are its own.
+double PrefixCacheIndex::estimate_priority(std::uint32_t base_frontier, std::uint32_t frontier, bool tail,
+                                           std::span<const NodeRef> path) const noexcept {
+    const std::size_t known = std::min<std::size_t>(path.size(), frontier / kBlockTokens);
+    const NodeRef deepest   = known == 0 ? NodeRef{} : path[known - 1];
+    return new_priority(base_frontier, frontier, tail, valid(deepest) ? deepest.index : kNoId);
+}
+
+double PrefixCacheIndex::new_priority(std::uint32_t base_frontier, std::uint32_t frontier, bool tail, std::uint32_t deepest) const noexcept {
+    // update_priority for a snapshot that has not been published yet: no hits, and its own are the blocks past its
+    // nearest retained snapshot that no other retained snapshot keeps.
     if (frontier <= base_frontier) { return inflation_; }
+    std::uint32_t kept = base_frontier / kBlockTokens; // the blocks of the path that stay without it
+    for (std::uint32_t node = deepest; node != kNoId && nodes_[node].depth >= kept; node = nodes_[node].parent) {
+        if (nodes_[node].retained_below != 0) {
+            kept = nodes_[node].depth + 1U;
+            break;
+        }
+    }
     const double saved = config_.cost.prefill_seconds(base_frontier, frontier - base_frontier) -
                          config_.cost.restore_seconds(config_.image_bytes);
-    const std::uint64_t exclusive_blocks = frontier / kBlockTokens - base_frontier / kBlockTokens;
+    const std::uint64_t exclusive_blocks = frontier / kBlockTokens - kept;
     const double size =
         static_cast<double>(config_.image_bytes) +
         static_cast<double>(tail ? config_.block_bytes : 0ULL) +
@@ -1439,8 +1452,8 @@ PublishResult PrefixCacheIndex::publish_image(NodeRef anchor, std::uint32_t fron
         // Make room by evicting a superseded snapshot, otherwise the GDSF minimum, and that one only for a
         // snapshot worth at least as much (GDSF never inserts what it would evict next).
         const std::uint32_t victim = pick_victim(false, kNoId);
-        const double worth         = claim.value_or(estimate_priority(
-            retained_frontier_above(anchor_index, frontier, tail), frontier, !tail.empty()));
+        const double worth         = claim.value_or(new_priority(
+            retained_frontier_above(anchor_index, frontier, tail), frontier, !tail.empty(), anchor_index));
         if (victim == kNoId || (!snapshots_[victim].superseded && snapshots_[victim].priority > worth)) {
             release_image();
             return PublishResult{};

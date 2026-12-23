@@ -1594,7 +1594,7 @@ std::optional<HybridPendingTap> ProgramImpl::hybrid_reserve_tap(SequenceState& s
         .tap    = hybrid_supersede_tap(lane, frontier),
     };
     const std::optional<std::uint32_t> slot = index.acquire_device_slot(
-        index.estimate_priority(lane.last_capture, frontier, frontier % kBlock != 0));
+        index.estimate_priority(lane.last_capture, frontier, frontier % kBlock != 0, lane.path));
     if (!slot) {
         hybrid_undo_supersession(lane, superseded);
         if (!retry) {
@@ -1943,7 +1943,7 @@ pc::SnapshotRef ProgramImpl::hybrid_publish_endpoint(SequenceState& sequence, bo
                 // held, as its Host image is admitted below.
                 const std::optional<std::uint32_t> slot = index.acquire_device_slot(
                     pausing ? pc::kResumePointClaim
-                            : index.estimate_priority(lane_state.deepest_snapshot, frontier, frontier % kBlock != 0));
+                            : index.estimate_priority(lane_state.deepest_snapshot, frontier, frontier % kBlock != 0, lane_state.path));
                 if (!slot) { skipped(); }
                 if (slot) {
                     try {

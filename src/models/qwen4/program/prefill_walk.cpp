@@ -627,7 +627,7 @@ void ProgramImpl::walk_plan_taps(LayerWalk& walk, Lane& lane) {
             const std::uint32_t from = prefix_->index().snapshot(*source).frontier;
             if (from < B) { continuation = std::span<const TokenId>(lane.history.data() + from, B - from); }
         }
-        const auto staged = prefix_->open_staged_capture(tail, prefix_->index().estimate_priority(deepest, B, tail),
+        const auto staged = prefix_->open_staged_capture(tail, prefix_->index().estimate_priority(deepest, B, tail, lane.prefix.path),
                                                          source, continuation);
         if (!staged) {
             prefix_retry_tap(lane, B, forward); // no Host room now: due again at the next chunk's end

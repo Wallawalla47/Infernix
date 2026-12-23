@@ -508,10 +508,13 @@ public:
     // configured, or when every owner is pinned, held or worth more (counted as a refusal).
     [[nodiscard]] std::optional<std::uint32_t>
     acquire_device_slot(double claim = std::numeric_limits<double>::infinity());
-    // GDSF priority of a new snapshot at `frontier` whose nearest retained snapshot on its path
-    // is at `base_frontier` and which alone keeps the blocks between them (§9.3).
-    [[nodiscard]] double estimate_priority(std::uint32_t base_frontier, std::uint32_t frontier,
-                                           bool tail) const noexcept;
+    // GDSF priority of a new snapshot at `frontier` whose nearest retained snapshot on its path is at
+    // `base_frontier` (§9.3), as update_priority will value it. `path`: its blocks in the tree, root first; any past
+    // `frontier` are disregarded, and those not in the tree yet count as its own. A block another retained snapshot
+    // keeps too (conversations that open with the same system prompt or tools) is not charged to it: charged, it
+    // was worth less than every snapshot there, and a full Host tier refused each new conversation for good.
+    [[nodiscard]] double estimate_priority(std::uint32_t base_frontier, std::uint32_t frontier, bool tail,
+                                           std::span<const NodeRef> path) const noexcept;
     void release_device_slot(std::uint32_t slot);
     // Publishes a snapshot whose image is in staging slot `device_slot`. frontier must equal
     // 64 * (anchor depth + 1) + tail.size() (tail.size() for the root anchor). A tail requires
@@ -932,6 +935,8 @@ private:
         return counters_.ssd_by_kind[static_cast<std::size_t>(snapshot.kind)];
     }
 
+    // estimate_priority; `deepest`: the deepest block of the snapshot's path in the tree, kNoId for none.
+    [[nodiscard]] double new_priority(std::uint32_t base_frontier, std::uint32_t frontier, bool tail, std::uint32_t deepest) const noexcept;
     [[nodiscard]] bool take_free_slabs(std::uint32_t count, std::vector<std::uint32_t>& out);
     // Restore: marks SSD slabs held by restored copies; false when one is out of range or held already.
     [[nodiscard]] bool claim_ssd_slabs(std::span<const std::uint32_t> slabs);

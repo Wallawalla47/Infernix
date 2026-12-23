@@ -140,7 +140,7 @@ void ProgramImpl::capture_tap(std::uint32_t idx, std::uint32_t F, runtime::prefi
     for (const std::uint32_t f : p.frontiers) {
         if (f < F) { below = std::max(below, f); }
     }
-    c.claim = resume_point ? pc::kResumePointClaim : prefix_->index().estimate_priority(below, F, !c.tail.empty());
+    c.claim = resume_point ? pc::kResumePointClaim : prefix_->index().estimate_priority(below, F, !c.tail.empty(), p.path);
     // The lane's first accepted prompt capture supersedes the snapshot it resumed from (as Qwen3.8-Flash-Next's
     // binding does), once it publishes (PrefixCache::poll): the lineage resumes from the newer state, and the source
     // serves only a request diverging before it, so it goes first when the Host tier is full. Without this, the

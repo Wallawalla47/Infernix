@@ -1633,7 +1633,11 @@ Allocation of `k` slabs:
 
 A snapshot image write stops at step 3 when the victim is worth more than the new snapshot
 (`H(victim) > H(new)`): GDSF never inserts what it would evict next, and the new snapshot stays
-Device-only (§9.2).
+Device-only (§9.2). `H(new)` charges only for the blocks no other retained snapshot keeps, as `H` of those
+there does (`estimate_priority`). Until 2026-12-23 it charged for all past the snapshot the request resumed
+from. Conversations that share their opening (a system prompt, tools) without a snapshot at its end were then
+each worth less than every one in the tier, and since `L` moves only on an eviction, a full tier refused all
+new ones for good (Nano, a tier of 1 GiB, 45 conversations with one tool: the first 30 stayed and none after them was kept).
 
 A KV block write (write-through) takes a slab only from what no resume needs: free slabs, dead blocks,
 copies the SSD tier also holds and superseded snapshots. It never evicts a retained snapshot. Without an

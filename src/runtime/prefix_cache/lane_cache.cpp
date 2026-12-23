@@ -165,7 +165,7 @@ bool capture_lane(PrefixCache& cache, LaneUse& use, const CaptureAt& at, std::sp
         c.tail_page = pages[blocks].valid() ? pages[blocks].handle() : cache.page(cache.index().node(use.path[blocks]).device_id);
     }
     c.kind       = at.kind;
-    c.claim      = cache.index().estimate_priority(use.deepest(), at.frontier, !c.tail.empty());
+    c.claim      = cache.index().estimate_priority(use.deepest(), at.frontier, !c.tail.empty(), use.path);
     c.supersedes = use.resume; // the lineage resumes from the newer state
     if (!cache.capture(at.lane, std::move(c), std::span<const pc::NodeRef>(use.path).first(blocks), stream)) { return false; }
     use.captured = at.frontier;

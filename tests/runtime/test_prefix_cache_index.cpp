@@ -1068,7 +1068,7 @@ void test_unbacked_slot_values() {
     // Another short request's endpoint may take the short endpoint's slot, never the long one's.
     const auto other      = make_tokens(64 * 2, 52);
     const auto other_path = insert_sequence(index, backend, other);
-    const auto slot       = index.acquire_device_slot(index.estimate_priority(0, 128, false));
+    const auto slot       = index.acquire_device_slot(index.estimate_priority(0, 128, false, other_path));
     require(slot.has_value() && index.valid(long_end) && !index.valid(short_end),
             "the least valuable unbacked snapshot must lose its slot first");
     const SnapshotRef other_end =
@@ -1880,11 +1880,11 @@ void test_host_image_claims() {
     require(held.has_value() && second.has_value() && index.stats().host_free_slabs == 0,
             "free slabs need no eviction");
     index.check_invariants();
-    require(!index.has_host_image_room(false, index.estimate_priority(0, 64, false) * 0.5) &&
+    require(!index.has_host_image_room(false, index.estimate_priority(0, 64, false, {}) * 0.5) &&
                 index.has_host_image_room(false, std::numeric_limits<double>::infinity()) && index.valid(snap_a.snapshot),
             "asking for room answers as a reservation would, and evicts nothing");
     // Every slab is now owned or reserved: a claim below a's value evicts nothing.
-    const double value_a = index.estimate_priority(0, 64, false);
+    const double value_a = index.estimate_priority(0, 64, false, {});
     require(!index.reserve_host_image(false, value_a * 0.5).has_value() && index.valid(snap_a.snapshot),
             "a reservation must not evict a snapshot worth more than its claim");
     index.check_invariants();
@@ -1906,6 +1906,36 @@ void test_host_image_claims() {
     index.release_host_image(std::move(*second));
     index.release_host_image(std::move(*third));
     require(index.stats().host_free_slabs == 12, "all slabs return");
+    index.check_invariants();
+}
+
+// Conversations that open with the same two blocks and go on with two of their own are worth the same, so a full Host tier
+// takes the newest and gives up the oldest.
+void test_claim_shares_blocks() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(small_config(8, 0), backend); // room for two images
+    const auto conversation = [&](std::uint32_t seed) {
+        auto tokens    = make_tokens(128, 80);
+        const auto own = make_tokens(128, seed);
+        tokens.insert(tokens.end(), own.begin(), own.end());
+        return insert_sequence(index, backend, tokens);
+    };
+    std::vector<SnapshotRef> kept;
+    for (const std::uint32_t seed : {81U, 82U}) {
+        const auto path = conversation(seed);
+        auto image      = index.reserve_host_image(false, index.estimate_priority(0, 256, false, path));
+        require(image.has_value(), "the tier has room for the first two");
+        kept.push_back(index.publish_host_snapshot(path[3], 256, {}, std::nullopt, std::move(*image), SnapshotKind::Endpoint).snapshot);
+        index.release_path(path);
+    }
+    require(index.stats().host_free_slabs == 0 && index.valid(kept[0]) && index.valid(kept[1]), "both fill it");
+    const auto path = conversation(83);
+    require(!index.has_host_image_room(false, index.estimate_priority(0, 256, false, {})),
+            "charged for the blocks they share, the third would be worth less than either");
+    auto image = index.reserve_host_image(false, index.estimate_priority(0, 256, false, path));
+    require(image.has_value() && !index.valid(kept[0]) && index.valid(kept[1]), "the third takes the oldest one's room");
+    index.release_host_image(std::move(*image));
+    index.release_path(path);
     index.check_invariants();
 }
 
@@ -3630,6 +3660,7 @@ int main() {
         test_host_tier_resize();
         test_host_born_snapshots();
         test_host_image_claims();
+        test_claim_shares_blocks();
         test_queue_holds();
         test_insert_without_attach();
         test_cost_model();

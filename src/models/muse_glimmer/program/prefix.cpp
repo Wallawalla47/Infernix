@@ -190,7 +190,7 @@ void Program::plan_prefix(Lane& next, std::uint32_t reused, std::uint32_t target
     std::erase_if(p.taps, [&](const pc::PlannedTap& tap) {
         const bool cuts = tap.placement == pc::TapPlacement::Exact && tap.position + capture_reach() < next.prompt;
         const bool tail = tap.position % pc::kBlockTokens != 0;
-        if (cuts && !prefix_->index().has_host_image_room(tail, prefix_->index().estimate_priority(last, tap.position, tail))) { return true; }
+        if (cuts && !prefix_->index().has_host_image_room(tail, prefix_->index().estimate_priority(last, tap.position, tail, {}))) { return true; }
         last = std::max(last, tap.position);
         return false;
     });

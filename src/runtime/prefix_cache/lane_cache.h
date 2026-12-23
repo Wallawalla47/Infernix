@@ -87,7 +87,7 @@ template <class CanRestore, class Taps>
                                                  [&](const prefix_cache::SiblingPrompt& lane, std::uint32_t at) {
                                                      const bool tail = at % prefix_cache::kBlockTokens != 0;
                                                      return can_restore(at) &&
-                                                            index.has_host_image_room(tail, index.estimate_priority(lane.captured, at, tail));
+                                                            index.has_host_image_room(tail, index.estimate_priority(lane.captured, at, tail, {}));
                                                  });
     if (!wait) { return false; }
     prefix_cache::tap_for_sibling(taps(wait->lane), wait->target);

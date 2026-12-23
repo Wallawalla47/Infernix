@@ -1165,7 +1165,7 @@ prefix::PrefixCache::Capture ProgramImpl::prefix_capture_at(Lane& lane, std::uin
         if (hand_over_tail) { c.tail_lease.emplace(std::move(page)); }
     }
     c.kind             = kind;
-    c.claim            = prefix_->index().estimate_priority(lane.prefix.deepest, F, !c.tail.empty());
+    c.claim            = prefix_->index().estimate_priority(lane.prefix.deepest, F, !c.tail.empty(), lane.prefix.path);
     c.meta.frontier    = F;
     c.meta.mtp_written = mtp_written;
     c.meta.mtp_next    = lane.history.size() > F ? lane.history[F] : -1;

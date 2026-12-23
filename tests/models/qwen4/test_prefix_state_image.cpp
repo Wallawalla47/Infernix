@@ -544,7 +544,7 @@ void test_tap_page_reuse(const TextConfig& c) {
         tap.tail.assign(10, 7);
         tap.tail_page = tail_page;
         tap.kind      = pc::SnapshotKind::Tap;
-        tap.claim     = cache.index().estimate_priority(0, 10, true);
+        tap.claim     = cache.index().estimate_priority(0, 10, true, {});
         tap.meta.frontier = 10;
         require(cache.capture(0, std::move(tap), producer), "the tap reserves its Host slabs");
         if (evicted) {
@@ -607,7 +607,7 @@ void test_tap_page_reuse(const TextConfig& c) {
         tap.tail.assign(10, 7);
         tap.tail_page = pages[0].handle();
         tap.kind      = pc::SnapshotKind::Tap;
-        tap.claim     = cache.index().estimate_priority(0, 10, true);
+        tap.claim     = cache.index().estimate_priority(0, 10, true, {});
         tap.meta.frontier = 10;
         require(cache.capture(0, std::move(tap), producer), "the forgotten tap reserves its Host slabs");
         const std::size_t known = cache.known_captures();
