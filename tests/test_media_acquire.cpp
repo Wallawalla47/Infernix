@@ -194,9 +194,26 @@ void test_http() {
     listener.join();
 }
 
+// Whether `localhost` resolves to an IPv6 address too. Ubuntu's hosts file, for one, gives ::1 the name ip6-localhost alone.
+bool localhost_has_ipv6() {
+    addrinfo hints{};
+    hints.ai_family   = AF_UNSPEC;
+    hints.ai_socktype = SOCK_STREAM;
+    addrinfo* found   = nullptr;
+    if (getaddrinfo("localhost", nullptr, &hints, &found) != 0) { return false; }
+    bool ipv6 = false;
+    for (const addrinfo* at = found; at != nullptr; at = at->ai_next) { ipv6 = ipv6 || at->ai_family == AF_INET6; }
+    freeaddrinfo(found);
+    return ipv6;
+}
+
 // RX-707: a host with several allowed addresses is reached through one that answers. `localhost` resolves to
 // 127.0.0.1 and ::1; the server listens on ::1 alone, so the IPv4 address, tried first, refuses the connection.
 void test_http_failover() {
+    if (!localhost_has_ipv6()) {
+        std::cout << "skip: localhost has no IPv6 address here\n";
+        return;
+    }
     httplib::Server server;
     server.Get("/ok", [](const httplib::Request&, httplib::Response& res) { res.set_content("hello", "application/octet-stream"); });
     const int port = server.bind_to_any_port("::1");
