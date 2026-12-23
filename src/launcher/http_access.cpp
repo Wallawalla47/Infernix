@@ -4,6 +4,10 @@
 
 namespace infernix::launcher {
 
+bool remote_admin_open(bool saved, bool at_start) noexcept { return saved && at_start; }
+
+bool remote_admin_needs_restart(bool saved, bool at_start) noexcept { return saved && !at_start; }
+
 bool is_loopback(const std::string& address) {
     return address == "::1" || address.starts_with("127.") || address.starts_with("::ffff:127.") ||
            address == "localhost";

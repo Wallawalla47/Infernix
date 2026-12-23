@@ -329,7 +329,7 @@ bool Launcher::bind(std::string& error) {
 bool Launcher::restart_needed(const Settings& desired) const {
     // A start-up option (--host, --port) wins over the saved value, so the saved one differing from it needs no restart.
     return options_.host.value_or(desired.host) != bound_host_ || options_.port.value_or(desired.port) != bound_port_ ||
-           desired.cors != applied_cors_ || desired.allow_remote_admin != applied_remote_admin_;
+           desired.cors != applied_cors_ || remote_admin_needs_restart(desired.allow_remote_admin, applied_remote_admin_);
 }
 
 std::string Launcher::event_log_file() const { return path_utf8(event_log_.events_file()); }
@@ -1787,8 +1787,11 @@ bool Launcher::admin_allowed(const Request& request, Response& response) {
     const std::optional<ApiKey> admin = admin_key(request);
     if (!page_checks(request, &response, admin.has_value())) { return false; }
     if (is_loopback(request.remote_addr)) { return true; }
-    if (!settings.allow_remote_admin) {
-        send_error(response, 403, "forbidden", "the launcher's management API answers this computer only (Settings, Server)");
+    if (!remote_admin_open(settings.allow_remote_admin, applied_remote_admin_)) {
+        send_error(response, 403, "forbidden",
+                   settings.allow_remote_admin
+                       ? "remote management was turned on after the launcher started: restart the launcher to open it"
+                       : "the launcher's management API answers this computer only (Settings, Server)");
         return false;
     }
     if (settings.api_keys.empty() || admin) { return true; }

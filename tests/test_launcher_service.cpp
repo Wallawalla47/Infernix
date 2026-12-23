@@ -3,6 +3,7 @@
 // artifact file, and a stand-in HTTP server plays the infernix-serve the launcher attaches to. Complements
 // test_launcher.cpp, which checks the parts one by one.
 
+#include "launcher/http_access.h"
 #include "launcher/launcher.h"
 #include "launcher/option_support.h"
 #include "launcher/util.h"
@@ -497,6 +498,37 @@ void test_restore_defaults_lists_again() {
     fs::remove_all(data, ignored);
 }
 
+// IC-D47: "Manage from other computers" does what the page says of a restart: turned on, it opens nothing until the
+// launcher starts again; turned off, it closes at once and asks for no restart.
+void test_remote_management_opens_with_a_restart() {
+    check(!remote_admin_open(true, false), "IC-D47: turned on while the launcher runs, it stays closed");
+    check(!remote_admin_open(false, true), "turned off, it is closed at once");
+    check(remote_admin_open(true, true) && !remote_admin_open(false, false), "otherwise it is what it was at the start");
+    check(remote_admin_needs_restart(true, false) && !remote_admin_needs_restart(false, true) &&
+              !remote_admin_needs_restart(true, true) && !remote_admin_needs_restart(false, false),
+          "only turning it on waits for a restart");
+
+    const fs::path data = fresh_dir("infernix-launcher-service-remote");
+    const auto asks     = [](const Service& service, bool on) {
+        check(service.put("/launcher/api/settings", {{"allow_remote_admin", on}}).status == 200, "the setting is saved");
+        return service.get("/launcher/api/state").body["restart_required"] == true;
+    };
+    {
+        Service service(data, Json::object()); // off at the start
+        check(asks(service, true), "turning it on asks for a restart");
+        check(!asks(service, false), "turning it off again does not");
+        check(asks(service, true), "it is left on");
+    }
+    {
+        Service service(data, Json::object()); // on at the start
+        check(service.get("/launcher/api/state").body["restart_required"] == false, "after the restart nothing is left to apply");
+        check(!asks(service, false), "IC-D47: turning it off applies at once, so no restart is asked for");
+        check(!asks(service, true), "...nor for turning it back on in the same run");
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
 } // namespace
 
 int main() {
@@ -508,6 +540,7 @@ int main() {
         {"usage", test_usage_of_an_attached_server},
         {"cors", test_relayed_answers_have_one_cors_origin},
         {"restore defaults", test_restore_defaults_lists_again},
+        {"remote management", test_remote_management_opens_with_a_restart},
     };
     for (const auto& [name, test] : tests) {
         try {

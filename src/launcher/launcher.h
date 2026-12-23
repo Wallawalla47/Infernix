@@ -241,7 +241,7 @@ private:
     // A management route's handler behind admin_allowed, its exceptions answered as JSON errors (400 for an
     // invalid argument or invalid JSON, 502 for any other failure).
     [[nodiscard]] httplib::Server::Handler admin(httplib::Server::Handler handler);
-    // The management API: this computer, or (remote management on) anyone while no key exists and
+    // The management API: this computer, or (remote management on since the start) anyone while no key exists and
     // an admin key or its sign-in once one does; always after page_checks. Otherwise the error is written (401 "sign_in" when signing in helps).
     bool admin_allowed(const httplib::Request& request, httplib::Response& response);
     // The checks against other web pages (Origin) and DNS rebinding (Host); writes a 403 when given
@@ -405,7 +405,8 @@ private:
     httplib::Server server_;
     std::string bound_host_;
     int bound_port_ = 0;
-    // The settings the listener runs with (bind): a save differing from them asks for a restart.
+    // The settings the listener runs with (bind): a save differing from them asks for a restart (remote management: only
+    // one that turns it on, remote_admin_open).
     bool applied_cors_         = false;
     bool applied_remote_admin_ = false;
     [[nodiscard]] bool restart_needed(const Settings& desired) const;

@@ -28,4 +28,11 @@ namespace infernix::launcher {
 // request carries an admin key, `has_key`).
 [[nodiscard]] std::optional<std::string> page_refusal(std::string_view host, std::string_view origin, bool has_key);
 
+// Whether other computers may reach the management API, from "Manage from other computers" as it is saved now and as it
+// was when the launcher started. Opening it waits for a restart, whose start warns when no API key protects it; closing
+// it holds from the next request.
+[[nodiscard]] bool remote_admin_open(bool saved, bool at_start) noexcept;
+// Whether that setting still waits for a restart: only turning it on does.
+[[nodiscard]] bool remote_admin_needs_restart(bool saved, bool at_start) noexcept;
+
 } // namespace infernix::launcher
