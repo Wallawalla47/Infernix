@@ -1396,6 +1396,47 @@ ImageInfo inspect_image(std::span<const std::uint8_t> bytes, const Policy& polic
     return result;
 }
 
+std::optional<ImageInfo> read_image_size(std::span<const std::uint8_t> bytes) {
+    std::uint32_t width = 0, height = 0;
+    if (is_png(bytes)) {
+        // The IHDR chunk comes first: its length and type, then the width and the height, big-endian.
+        constexpr std::size_t kSize = 16;
+        if (bytes.size() < kSize + 8 || std::memcmp(bytes.data() + 12, "IHDR", 4) != 0) { return std::nullopt; }
+        const auto be32 = [&](std::size_t at) {
+            return std::uint32_t{bytes[at]} << 24U | std::uint32_t{bytes[at + 1]} << 16U |
+                   std::uint32_t{bytes[at + 2]} << 8U | std::uint32_t{bytes[at + 3]};
+        };
+        width  = be32(kSize);
+        height = be32(kSize + 4);
+    } else if (is_jpeg(bytes)) {
+        // The first frame header (SOFn), past the segments before it by their lengths.
+        for (std::size_t position = 2; position + 1 < bytes.size() && bytes[position] == 0xff;) {
+            const std::uint8_t kind = bytes[position + 1];
+            if (kind == 0xff) { // a fill byte before the marker
+                ++position;
+                continue;
+            }
+            position += 2;
+            if (kind == 0x01 || (kind >= 0xd0 && kind <= 0xd7)) { continue; } // markers without a length
+            if (kind == 0xd9 || kind == 0xda || position + 2 > bytes.size()) { break; }
+            const std::size_t length = std::size_t{bytes[position]} << 8U | bytes[position + 1];
+            if (length < 2 || length > bytes.size() - position) { break; }
+            const bool frame = kind >= 0xc0 && kind <= 0xcf && kind != 0xc4 && kind != 0xc8 && kind != 0xcc;
+            if (frame) {
+                if (length < 7) { break; }
+                height = std::uint32_t{bytes[position + 3]} << 8U | bytes[position + 4];
+                width  = std::uint32_t{bytes[position + 5]} << 8U | bytes[position + 6];
+                break;
+            }
+            position += length;
+        }
+    }
+    constexpr auto kLargest = static_cast<std::uint32_t>(std::numeric_limits<int>::max());
+    if (width == 0 || height == 0 || width > kLargest || height > kLargest) { return std::nullopt; }
+    if (exif_orientation(bytes) >= 5) { std::swap(width, height); }
+    return ImageInfo{.width = static_cast<int>(width), .height = static_cast<int>(height)};
+}
+
 VideoInfo inspect_video(std::span<const std::uint8_t> bytes, const Policy& policy,
                         double target_fps, int min_frames, int max_frames) {
     validate_input(bytes, policy);

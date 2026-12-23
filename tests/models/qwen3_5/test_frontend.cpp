@@ -2087,6 +2087,14 @@ int test_image_smart_resize_canvases() {
         const auto& data = FrontendFactory::inspect(prepared);
         const std::uint64_t expected =
             static_cast<std::uint64_t>(c.canvas_width / 32) * static_cast<std::uint64_t>(c.canvas_height / 32);
+        // The rule the frontend hands out for sizing PDF pages beside images (VisionImageBudget::image_tokens).
+        const infernix::VisionImageBudget budget = frontend.vision_image_budget();
+        const bool rule_agrees =
+            budget.image_tokens != nullptr && budget.image_tokens(budget, c.width, c.height, 0) == expected;
+        if (!rule_agrees) {
+            std::cerr << "the image token rule differs from the preparation for " << c.width << "x" << c.height << '\n';
+        }
+        failures += rule_agrees ? 0 : 1;
         const bool matches = data.vision_items.size() == 1 && data.prepare.vision_tokens == expected &&
                              data.prepare.raw_patches == expected * 4;
         if (!matches) {
@@ -2137,6 +2145,14 @@ int test_image_detail_low_canvases() {
         const auto& data          = FrontendFactory::inspect(prepared);
         const std::uint64_t expected =
             static_cast<std::uint64_t>(c.canvas_width / 32) * static_cast<std::uint64_t>(c.canvas_height / 32);
+        const infernix::VisionImageBudget budget = frontend.vision_image_budget();
+        const bool rule_agrees =
+            budget.image_tokens != nullptr && budget.image_tokens(budget, c.width, c.height, c.long_side) == expected;
+        if (!rule_agrees) {
+            std::cerr << "the image token rule differs from the preparation for " << c.width << "x" << c.height << " cap "
+                      << c.long_side << '\n';
+        }
+        failures += rule_agrees ? 0 : 1;
         const bool matches = data.vision_items.size() == 1 && data.prepare.vision_tokens == expected &&
                              data.prepare.raw_patches == expected * 4 && counted == data.token_ids.size();
         if (!matches) {
@@ -2146,6 +2162,15 @@ int test_image_detail_low_canvases() {
         }
         failures += matches ? 0 : 1;
     }
+    // A shape the preparation refuses counts nothing, and a context no larger than the vision limit has no rule.
+    const infernix::VisionImageBudget budget = frontend.vision_image_budget();
+    failures += check(budget.image_tokens != nullptr && budget.image_tokens(budget, 10'000, 10, 0) == 0,
+                      "the image token rule counted an image past the aspect limit");
+    infernix::models::qwen3_5::FrontendOptions narrow;
+    narrow.vision_enabled = true;
+    narrow.max_context    = 32'768;
+    failures += check(make_frontend(owned, narrow).vision_image_budget().image_tokens == nullptr,
+                      "a context no larger than the vision limit has an image token rule");
     return failures;
 }
 

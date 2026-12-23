@@ -794,6 +794,11 @@ std::pair<int, int> video_resize_target(int frames, int height, int width, std::
     return {size.h, size.w};
 }
 
+std::uint64_t image_vision_tokens(int height, int width, const ProcessorOptions& options, std::uint32_t max_long_side) {
+    const Size size = image_canvas(height, width, options, max_long_side);
+    return static_cast<std::uint64_t>(size.h / kFactor) * static_cast<std::uint64_t>(size.w / kFactor);
+}
+
 std::uint64_t merged_token_image_pixels() {
     return static_cast<std::uint64_t>(kFactor) * kFactor;
 }

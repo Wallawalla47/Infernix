@@ -2066,8 +2066,12 @@ them, and enters the prompt as an image,
 sized to the processor's 32-pixel grid so it is not resized again: at most 1,024 vision tokens a page
 (about a million pixels), out of a budget of `min(32768, --max-context / 4)` tokens that the
 request's PDFs spend in request order, less 1,024 for each image or video before them, so a page's
-size depends only on what precedes it. A PDF whose pages cannot all get the processor's smallest
-image (64 tokens, 256 x 256 pixels; about 256 pages at `--max-context 65536`) gives its remaining
+size depends only on what precedes it. On a Qwen model with a context above 32,768, where the pages and the
+request's other images and videos do not fit the 32,768-token vision envelope together (a long PDF in the
+history and a later screenshot), the pages shrink to make room: the PDFs share the largest multiple of 4,096
+tokens that fits, or else take the smallest page size, and the prompt is refused only when that does not fit
+either. A turn on which the page sizes change computes the prompt again from the first PDF on. A PDF whose
+pages cannot all get the processor's smallest image (64 tokens, 256 x 256 pixels; about 256 pages at `--max-context 65536`) gives its remaining
 budget to its pages without a text layer, and the others stay text only. A page left with neither
 text nor an image carries a fixed note saying so, so the model knows it was not read. Without
 `--vision` a PDF is text only, and one with no text layer at all (a scanned document) is refused with

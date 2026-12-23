@@ -19,6 +19,15 @@
 // processor's smallest image, its pages without a text layer get the remainder first and the others none. A page
 // left with neither text nor an image says so in a fixed note, so the model knows the page is there unread.
 //
+// Those sizes stand while the page images and the request's other images and videos, wherever they stand, fit the
+// prompt's vision tokens together. Where they do not (a long PDF of the history and a later turn's screenshot, on a
+// model whose vision tokens are fewer than its context: IC-D1), the pages shrink to fit: the PDFs share the largest
+// multiple of kPageTokenStep that leaves the other media room, so the sizes, and the prefix cache behind them, change
+// only every few images; when no such share keeps every page's image, the pages take the processor's smallest size.
+// When that does not fit either, the sizes stand and the processor refuses the prompt. An image's tokens come from its
+// headers and the model's own rule (VisionImageBudget::image_tokens). Those of a video, or of an image of another
+// format than PNG and JPEG, are known only to the processor: prepare_with_fitting_pages tries again a step smaller.
+//
 // What bounds a PDF is the context: its pages' text (and IDs, and images) must fit the prompt, which the Engine
 // checks exactly. Bytes are bounded by the request body and media budgets. kPdfMaximumPages bounds only the PDFium
 // work a request can ask for before that check (about 1 ms a page for text).
@@ -31,7 +40,9 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <exception>
 #include <functional>
+#include <limits>
 #include <list>
 #include <memory>
 #include <mutex>
@@ -45,6 +56,8 @@ namespace infernix::serve {
 
 // A PDF page's image tokens at most (about a million pixels: 10-point text stays legible).
 inline constexpr std::uint64_t kPdfPageVisionTokens = 1'024;
+// The step of the page images' share once they must shrink beside other images and videos.
+inline constexpr std::uint64_t kPageTokenStep = 4'096;
 // The pages a request's PDFs may hold together.
 inline constexpr std::uint32_t kPdfMaximumPages = 1'000;
 // The server's cache of read PDFs (their bytes, page text and page images).
@@ -107,8 +120,10 @@ struct DocumentResolveOptions {
     infernix::VisionImageBudget vision;
     // The Engine's context, which bounds the page images.
     std::uint64_t max_context = 0;
-    // A PDF source's bytes (inline data or a URL), under the request's media budget, deadline and cancellation.
-    // Throws ApiException.
+    // The most vision tokens the page images may take together (prepare_with_fitting_pages).
+    std::uint64_t page_token_limit = std::numeric_limits<std::uint64_t>::max();
+    // A PDF's bytes (inline data or a URL), or an image's or video's where the pages may have to shrink beside it,
+    // under the request's media budget, deadline and cancellation. Throws ApiException.
     std::function<std::vector<std::uint8_t>(const infernix::product::media_acquire::Source&)> acquire;
     // Called between PDF pages: throws to stop the request.
     std::function<void()> checkpoint;
@@ -121,6 +136,10 @@ struct DocumentResolution {
     std::optional<GenerationRequest> request;
     // The request's citable sources, or null when it has none.
     std::shared_ptr<const CitationRegistry> citations;
+    // The page images' vision tokens. Above DocumentResolveOptions::page_token_limit when no page size fits it.
+    std::uint64_t page_tokens = 0;
+    // The request holds an image or video beside its page images whose vision tokens only the processor knows.
+    bool unsized_media = false;
 };
 
 // Throws ApiException for a PDF that cannot be read (invalid, encrypted, too many pages, a build without PDFium),
@@ -130,5 +149,27 @@ struct DocumentResolution {
 
 // Whether the request holds a document part or a cited history block, so resolve_documents has work to do.
 [[nodiscard]] bool has_documents(const GenerationRequest& request) noexcept;
+
+// prepare(resolve(limit)), where `resolve` gives the DocumentResolution under a page_token_limit. A prompt refused for
+// its vision tokens beside media only the processor can size is prepared again with the pages a step smaller, while
+// they can shrink; then the refusal stands. A prompt that is accepted is prepared once.
+template <typename Resolve, typename Prepare>
+auto prepare_with_fitting_pages(const Resolve& resolve, const Prepare& prepare) {
+    std::uint64_t limit = std::numeric_limits<std::uint64_t>::max();
+    std::exception_ptr refusal;
+    for (;;) {
+        DocumentResolution documents = resolve(limit);
+        if (refusal && documents.page_tokens > limit) { std::rethrow_exception(refusal); }
+        const std::uint64_t page_tokens = documents.page_tokens;
+        const bool may_shrink           = documents.unsized_media && page_tokens != 0;
+        try {
+            return prepare(documents);
+        } catch (const infernix::RequestError& error) {
+            if (!may_shrink || !error.context_length() || !error.context_length()->vision) { throw; }
+            refusal = std::current_exception();
+        }
+        limit = page_tokens - 1U;
+    }
+}
 
 } // namespace infernix::serve

@@ -148,6 +148,8 @@ struct ContentPart {
     // A PDF page image resolve_documents rendered: the vision budget bounds it, so the request's media byte budget,
     // already charged with the PDF, does not count it again.
     bool derived = false;
+    // An image or video whose bytes resolve_documents already read and charged to that budget.
+    bool charged = false;
     // The longest side, in pixels, the image is scaled to before the Vision frontend; 0 = the model's
     // native geometry. OpenAI's detail 'low' sets kLowDetailLongSide (image_detail_long_side).
     std::uint32_t image_max_long_side = 0;
