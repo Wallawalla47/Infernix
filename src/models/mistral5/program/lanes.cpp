@@ -159,6 +159,7 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         copy_pressure_.start_request();
         next.prompt = base.limits.prompt_tokens;
         next.reused = source.reused_tokens;
+        if (prefix_ && base.prompt->reusable && base.options.allow_prefix_reuse) { next.cached = 0; }
         next.cache_at_admission = cache_stats_;
         next.gate = base.gate;
         next.options = base.options;
@@ -796,7 +797,7 @@ FinishResult Program::finish(SequenceHandle s) noexcept {
         }
     }
     release_prefix(l);
-    if (l.cached) { result.cache_created_prompt_tokens = l.cached; }
+    result.cache_created_prompt_tokens = l.cached;
     l = {};
     if (!expert_file_.empty() && std::none_of(lanes_.begin(), lanes_.end(), [](const Lane& x) { return x.active; })) {
         save_expert_state(false);

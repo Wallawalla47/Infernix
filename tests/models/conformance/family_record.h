@@ -137,11 +137,12 @@ struct Run {
     Tokens tokens;
     std::uint32_t reused = 0;
     std::uint32_t blocks = 0; // the prompt's tokens in cached blocks at its admission, resumed from or not
+    std::optional<std::uint32_t> created; // cache_created_prompt_tokens: those past its reuse that it made reusable
 };
 
 inline Run generate(Engine& engine, const Tokens& ids, std::uint32_t outputs, bool reuse) {
     const GenerationResult result = engine.generate(engine.prepare_tokens(ids), greedy(outputs, reuse));
-    return {result.generated_token_ids, result.reused_prompt_tokens, result.cached_block_tokens};
+    return {result.generated_token_ids, result.reused_prompt_tokens, result.cached_block_tokens, result.cache_created_prompt_tokens};
 }
 
 } // namespace infernix::test::conformance

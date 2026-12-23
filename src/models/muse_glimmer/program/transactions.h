@@ -67,7 +67,8 @@ struct Lane {
     std::uint32_t prompt = 0;
     std::uint32_t processed  = 0; // tokens in the K/V state
     std::uint32_t replay_end = 0; // a resumed lane recomputes up to here first
-    std::uint32_t reused = 0, cached = 0; // prompt tokens the first binding reused; those the request cached
+    std::uint32_t reused = 0;            // prompt tokens the first binding reused
+    std::optional<std::uint32_t> cached; // those the request has cached across its pauses; empty: it does not use the cache
     std::vector<TokenId> tokens;
     std::vector<std::uint32_t> forced; // the positions in `tokens` of forced control, which no penalty counts
     std::size_t indexed = 0; // the tokens its lane's copy index holds

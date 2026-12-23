@@ -107,9 +107,10 @@ struct Lane {
     std::vector<DeviceKVPageLease> pages;
     std::uint64_t epoch = 0;
     std::uint32_t prompt = 0, processed = 0, replay_end = 0;
-    // Prompt tokens the first binding reused and the request has cached,
-    // across its pauses.
-    std::uint32_t reused = 0, cached = 0;
+    // Prompt tokens the first binding reused, and those the request has cached across its pauses
+    // (empty: it does not use the cache).
+    std::uint32_t reused = 0;
+    std::optional<std::uint32_t> cached;
     std::vector<TokenId> tokens;
     std::vector<std::uint32_t> forced; // the positions in `tokens` of forced control, which no penalty counts
     runtime::ResolvedExecutionOptions options;

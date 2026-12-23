@@ -471,7 +471,8 @@ BindingReservation Program::start_binding(const RequestBasePlan& base, runtime::
         next.prompt  = prompt;
         next.reused  = source.reused_tokens;
         next.options = base.options;
-        next.media   = base.prompt->media;
+        if (prefix_ && base.prompt->reusable && base.options.allow_prefix_reuse) { next.cached = 0; }
+        next.media = base.prompt->media;
         next.tokens.reserve(static_cast<std::size_t>(prompt) + base.limits.effective_output_tokens);
         next.tokens.assign(base.prompt->token_ids.begin(), base.prompt->token_ids.end());
         next.draws.reserve(next.options.constraint.steps.size());
@@ -751,7 +752,7 @@ FinishResult Program::finish(SequenceHandle s) noexcept {
     result.constrained_draws = std::move(l.draws);
     if (gate_) { result.ablation_gate = ablate::gate_decision(l.gate, *gate_); }
     release_prefix(l);
-    if (l.cached != 0) { result.cache_created_prompt_tokens = l.cached; }
+    result.cache_created_prompt_tokens = l.cached;
     l = {};
     return result;
 }

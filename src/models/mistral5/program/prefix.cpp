@@ -316,9 +316,10 @@ void Program::release_prefix(Lane& l, paged::CacheLedger::Paused* paused) noexce
         // Rows with no packed form may lie in what the request published, whatever ended it: a call can report one
         // after its blocks were published.
         p.withdraw = p.withdraw || (flags_ && static_cast<const int*>(flags_->data())[&l - lanes_.data()] != 0);
-        l.cached += paged::release_lane(*prefix_, ledger_, p, l.prompt, paused, [this](const std::string& line) {
+        const std::uint32_t created = paged::release_lane(*prefix_, ledger_, p, l.prompt, paused, [this](const std::string& line) {
             expert_diagnostic(DiagnosticLevel::Warning, "Mistral 5: " + line);
         });
+        if (l.cached) { *l.cached += created; }
     }
     p = {};
 }
