@@ -154,12 +154,13 @@ std::optional<PendingBatch> ProgramImpl::decode_dspark_rows(std::span<const Sequ
         const bool drafted = drafter && draft_steps >= 1;
         std::int32_t steps = std::min({std::max(draft_steps, copy_steps), room, ik::kMarkovSteps});
         if (steps < 1) { return std::nullopt; }
-        // Each row's block rows F .. F + 7 go to the full layer's pages first; the drafts are rows in the call's order.
+        // Each row's block rows F .. F + 7 go to the full layer's pages first; the drafts are rows in the call's order. Copies
+        // alone write the verify call's columns only, and their lanes have reserved no more (round_positions).
         std::array<ik::DSparkRound, kMaximumConcurrency> rounds{};
         for (std::size_t b = 0; b < n; ++b) {
             const std::uint32_t lane = index[order[b]];
             const auto F             = static_cast<std::int32_t>(lanes_[lane].processed);
-            map_lane_pages(lane, F + ik::kDSparkBlock);
+            map_lane_pages(lane, F + (drafted ? ik::kDSparkBlock : 1 + steps));
             rounds[b] = {F, lanes_[lane].tokens[static_cast<std::size_t>(F)], static_cast<std::int32_t>(lane)};
         }
         if (dflash2_ && drafted) {

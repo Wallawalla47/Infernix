@@ -17,7 +17,8 @@
 // 5. `c2`: two requests at once give their solo tokens: rounds of two rows deal each row's copy (at most 7 drafts, a
 //    row's group) or its drafter's block, by the policy and forced, and the greedy repeat ran copy rounds. With copies
 //    alone, a greedy reply with presence and frequency penalties beside the greedy repeat rides its rounds (CR-C15): its
-//    tokens alone, no drafts of its own, rounds of the two run.
+//    tokens alone, no drafts of its own, rounds of the two run. Copies of at most three drafts alone too, forced: a
+//    round's rows then reserve fewer positions than a drafter's block, across every page boundary.
 // 6. `trees`: n-gram trees (--ngram-tree-nodes 16) and DFlash2 trees (--draft-tree-nodes 16), 3 paths, on the copy
 //    workloads and the two-versions prompt. Every tree that forms (testing::set_tree_policy Always): n-gram trees with
 //    copies as their policy takes them and forced (a rejected wide copy's other source wins), alone (graphs and eager)
@@ -462,6 +463,19 @@ int main() {
                     });
                 }
             }
+            testing::set_copy_everything(true, 3);
+            configuration("copies of three, C = 2", [&] {
+                infernix::EngineOptions options        = with_copies(engine_options(artifact, 2, true), Drafter::None, companion, 4);
+                options.speculative.ngram_draft_tokens = 3;
+                infernix::Engine engine(options);
+                infernix::PromptInput a = all[0].prompt, b = all[1].prompt;
+                auto first  = engine.submit(engine.prepare(std::move(a)), all[0].options);
+                auto second = engine.submit(engine.prepare(std::move(b)), all[1].options);
+                const infernix::GenerationResult one = first.wait(), two = second.wait();
+                check_same("copies of three, C = 2: " + all[0].name, copy_reference[0], one.generated_token_ids);
+                check_same("copies of three, C = 2: " + all[1].name, copy_reference[1], two.generated_token_ids);
+                check(one.speculative.ngram_rounds > 0, "copies of three, C = 2: the greedy repeat ran no copy round");
+            });
             testing::set_copy_everything(false);
         });
 
