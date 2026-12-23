@@ -78,6 +78,11 @@ void PrefixCacheIndex::drop_snapshot_ssd_copy(std::uint32_t index) {
     refresh_tail(index);
 }
 
+bool PrefixCacheIndex::ssd_copy_is_backup(const Snapshot& snapshot) noexcept {
+    return snapshot.warm_counted && (snapshot.host != CopyState::Absent || snapshot.tail_len == 0 ||
+                                     snapshot.tail_device_copy == CopyState::Resident);
+}
+
 bool PrefixCacheIndex::evict_for_ssd(std::uint32_t protect, double claim) {
     // 1. SSD copies of dead blocks: nothing can resume through them.
     if (ssd_dead_head_ != kNoId) {
@@ -93,14 +98,15 @@ bool PrefixCacheIndex::evict_for_ssd(std::uint32_t protect, double claim) {
     }
     // 2. Superseded SSD-only snapshots, oldest first; 3. backups of images still on the Host or the
     // Device worth more than the claim, most valuable first (the last the Host would give up); 4.
-    // retained SSD-only snapshots worth at most the claim, lowest first. Held ones stay (§9.6).
+    // retained SSD-only snapshots worth at most the claim, lowest first. Held ones stay (§9.6). An image in
+    // a Device slot whose tail only the SSD holds is no backup: without that tail nothing resumes it.
     std::uint32_t backup = kNoId, superseded = kNoId, retained = kNoId;
     for (std::uint32_t i = 0; i < snapshots_.size(); ++i) {
         const Snapshot& snapshot = snapshots_[i];
         if (!snapshot.occupied || i == protect || snapshot.ssd != CopyState::Resident || held(snapshot)) {
             continue;
         }
-        if (snapshot.warm_counted) {
+        if (ssd_copy_is_backup(snapshot)) {
             if (snapshot.host != CopyState::Filling && snapshot.priority > claim &&
                 (backup == kNoId || snapshot.priority > snapshots_[backup].priority)) {
                 backup = i;
@@ -143,7 +149,7 @@ std::uint64_t PrefixCacheIndex::ssd_room_for(std::uint32_t protect, double claim
         if (!snapshot.occupied || i == protect || snapshot.ssd != CopyState::Resident || held(snapshot)) {
             continue;
         }
-        const bool yields = snapshot.warm_counted
+        const bool yields = ssd_copy_is_backup(snapshot)
                                 ? snapshot.host != CopyState::Filling && snapshot.priority > claim
                                 : snapshot.hold == kNoHold && (snapshot.superseded || snapshot.priority <= claim);
         if (yields) { room += snapshot.ssd_slabs.size(); }

@@ -4,6 +4,7 @@
 #include "runtime/prefix_cache/prefix_index_internal.h"
 
 #include <algorithm>
+#include <cmath>
 #include <functional>
 #include <utility>
 
@@ -181,6 +182,13 @@ bool PrefixCacheIndex::make_slabs_free(std::uint32_t count, std::uint32_t protec
                 return held_snapshot != kNoId && snapshots_[held_snapshot].host == CopyState::Resident;
             })) {
             ++counters_.held_host_refusals;
+        }
+        // Refused for its value alone: GDSF time rises to the claim, as if the new snapshot had been stored and been the
+        // next victim. Without this a full tier of conversations that were each resumed from once refused every later one of
+        // their size for good, as time rises only with what goes. A claim offered again raises it no further, and every
+        // victim here is worth more than the claim.
+        if (std::isfinite(claim) && host_room_possible(count, protect_snapshot, std::numeric_limits<double>::infinity())) {
+            inflation_ = std::max(inflation_, claim);
         }
         return false;
     }

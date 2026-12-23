@@ -17,6 +17,18 @@ namespace infernix::runtime::prefix_cache {
     return host_write_bytes != saved_writes || (ssd != nullptr && ssd->manifest_dirty());
 }
 
+// A failed request's withdrawal, its captures landed: what only an SSD transfer still pins goes too, once the tier's jobs
+// have landed. Left for a later release, those entries stayed matchable, and the client's resend resumed from the state
+// being withdrawn. What another lane pins stays in `withdrawal`. Returns the entries removed. `ssd` may be null.
+[[nodiscard]] inline std::uint32_t withdraw_failed(PrefixCacheIndex& index, SsdTier* ssd, Withdrawal& withdrawal) {
+    std::uint32_t removed = index.withdraw(withdrawal);
+    if (!withdrawal.empty() && ssd != nullptr && ssd->busy()) {
+        ssd->drain(index);
+        removed += index.withdraw(withdrawal);
+    }
+    return removed;
+}
+
 // Makes the cache ready to be read by a save: every SSD transfer lands first (a write-back holds its entry's
 // pin until then, and a withdrawal leaves a pinned entry pending), then the withdrawal is retried once with
 // those pins gone. False: an entry is still pending, pinned by a live lane, so the cache must not be written

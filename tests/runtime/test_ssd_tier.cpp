@@ -1560,6 +1560,20 @@ void test_save_settles_withdrawal(const std::filesystem::path& directory) {
         index.check_invariants();
     }
     {
+        // IC-D32: the failed request's own withdrawal waits for the write-backs that pin its entries, so nothing of them can
+        // be matched when it returns (the client's resend is often the next request).
+        Backend backend;
+        PrefixCacheIndex index(c, backend);
+        SsdTier tier(directory, 64, kSlabBytes, [&](std::uint32_t slab) { return backend.slab(slab); }, 0, false,
+                     directory / "kept-c.bin");
+        Withdrawal withdrawal;
+        const Conversation a = build(backend, index, tier, withdrawal);
+        require(index.valid(a.endpoint) && !withdrawal.empty(), "a write-back in flight keeps the entries");
+        require(withdraw_failed(index, &tier, withdrawal) != 0 && withdrawal.empty() && !index.valid(a.endpoint),
+                "the withdrawal waited for the write-back and removed the entries");
+        index.check_invariants();
+    }
+    {
         // Control: a lane's pin outlives the transfers. The save is deferred, and the entries go at the release.
         Backend backend;
         PrefixCacheIndex index(c, backend);

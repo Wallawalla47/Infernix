@@ -854,6 +854,8 @@ private:
                (node_backed(node) || (node.pins == 0 && node.io_pins == 0));
     }
     [[nodiscard]] static bool held(const Snapshot& snapshot) noexcept { return snapshot.pins != 0 || snapshot.io_pins != 0; }
+    // Whether a snapshot stays whole without its SSD copy: its image and its tail are on the Host or the Device.
+    [[nodiscard]] static bool ssd_copy_is_backup(const Snapshot& snapshot) noexcept;
     // The Device LRU list of a node (0xff: none). A dead block (no snapshot at or below it, no holder)
     // can serve no request, so it has lists of its own that eviction empties first.
     [[nodiscard]] static std::uint8_t node_lru_list(const Node& node) noexcept {

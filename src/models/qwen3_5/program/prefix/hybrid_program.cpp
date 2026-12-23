@@ -1439,20 +1439,26 @@ void ProgramImpl::hybrid_publish_pending(SequenceState& sequence, bool finishing
         const bool anchored         = lane.path.size() >= full;
         const bool tail_block_ready = tail == 0 || lane.path.size() > full;
         std::optional<HybridBlockPages> tail_source;
+        const auto own_page = [&] {
+            HybridBlockPages own{.text = text_kv_addresses->logical_page(sequence.kv->text, full)};
+            if (sequence.kv->backend) {
+                own.backend = backend_kv_addresses->logical_page(*sequence.kv->backend, full);
+            }
+            return own;
+        };
         if (anchored && tail != 0) {
             if (tail_block_ready) {
-                tail_source = hybrid_->block(index.node(lane.path[full]).device_id);
+                // A node whose Device copy another sequence's restore is still filling has no readable page yet
+                // (nothing orders this stream behind that copy). The lane then kept its own page, which holds the
+                // same tokens and was written on this stream.
+                const pc::NodeView node = index.node(lane.path[full]);
+                tail_source = node.device == pc::CopyState::Resident ? hybrid_->block(node.device_id) : own_page();
             } else if (finishing && sequence.kv && sequence.text_kv_valid >= tap.frontier &&
                        (!sequence.kv->backend ||
                         backend_kv_valid(sequence) >= hybrid_backend_frontier(tap.frontier))) {
                 // The finishing lane's own partial page holds the tail; it is copied before the
                 // lane releases it.
-                HybridBlockPages own{.text =
-                                         text_kv_addresses->logical_page(sequence.kv->text, full)};
-                if (sequence.kv->backend) {
-                    own.backend = backend_kv_addresses->logical_page(*sequence.kv->backend, full);
-                }
-                tail_source = own;
+                tail_source = own_page();
             }
         }
         // A marked lane's snapshot inside its first block would be keyed by its tokens alone (short_source_allowed).
@@ -1846,7 +1852,7 @@ void ProgramImpl::hybrid_withdraw(HybridLaneState& lane) {
     lane.owned.clear();
     lane.created.clear();
     pc::PrefixCacheIndex& index = hybrid_->index();
-    (void)index.withdraw(hybrid_withdrawal_);
+    (void)pc::withdraw_failed(index, hybrid_->ssd(), hybrid_withdrawal_);
     // What its captures superseded serves again (unsupersede is a no-op on one already restored).
     for (const HybridSuperseded& entry : lane.superseded) {
         if (entry.snapshot.valid() && index.valid(entry.snapshot)) { index.unsupersede(entry.snapshot); }

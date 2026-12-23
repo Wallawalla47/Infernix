@@ -1411,7 +1411,7 @@ void ProgramImpl::prefix_withdraw(Lane& lane) noexcept {
         const bool published = !lane.prefix.captures.empty() || !lane.prefix.owned.empty();
         prefix_withdrawal_.nodes.insert(prefix_withdrawal_.nodes.end(), lane.prefix.owned.begin(),
                                         lane.prefix.owned.end());
-        const std::uint32_t removed = prefix_->index().withdraw(prefix_withdrawal_);
+        const std::uint32_t removed = pc::withdraw_failed(prefix_->index(), prefix_->ssd(), prefix_withdrawal_);
         // The snapshots its bindings' first captures superseded serve again.
         for (const pc::SnapshotRef snapshot : lane.prefix.superseded) {
             if (prefix_->index().valid(snapshot)) { prefix_->index().unsupersede(snapshot); }

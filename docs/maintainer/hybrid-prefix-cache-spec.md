@@ -1293,7 +1293,10 @@ Nano and Muse Glimmer through `CacheLedger::settle`, `runtime/prefix_cache/cache
    stays, so a resend resumes from what was cached before it; the snapshots the request's captures
    superseded (its resume source and earlier taps) are unsuperseded, since superseded snapshots are
    evicted first and give up their Device slots first.
-3. An entry another sequence or a transfer still pins stays in the Program's pending withdrawal; the
+   Where entries are left and the SSD tier has jobs in flight (a write-back pins its entries), those
+   land and the removal runs once more: left for a later release, the entries stayed matchable, and a
+   resend resumed from them (`withdraw_failed`).
+3. An entry another sequence still pins stays in the Program's pending withdrawal; the
    unpinned snapshots below a pinned node go at once, so no admission resumes from them. Every later
    lane release, and every save of the cache file, retries the rest (stale references are dropped). The
    release lands the transfers in flight before it retries: its own lane's last copies run over the blocks
@@ -1637,7 +1640,9 @@ Device-only (§9.2). `H(new)` charges only for the blocks no other retained snap
 there does (`estimate_priority`). Until 2026-12-23 it charged for all past the snapshot the request resumed
 from. Conversations that share their opening (a system prompt, tools) without a snapshot at its end were then
 each worth less than every one in the tier, and since `L` moves only on an eviction, a full tier refused all
-new ones for good (Nano, a tier of 1 GiB, 45 conversations with one tool: the first 30 stayed and none after them was kept).
+new ones for good (Nano, a tier of 1 GiB, 45 conversations with one tool: the first 30 stayed and none after them was kept). `L` also
+rises to `H(new)` when a new snapshot is refused for its value, as if it had been stored and evicted next: a conversation resumed
+from `h` times outlasts `h` new ones of its size, not every one.
 
 A KV block write (write-through) takes a slab only from what no resume needs: free slabs, dead blocks,
 copies the SSD tier also holds and superseded snapshots. It never evicts a retained snapshot. Without an

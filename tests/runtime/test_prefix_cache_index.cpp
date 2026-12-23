@@ -1141,6 +1141,37 @@ void test_unsupersede_restores_retention() {
 // A snapshot's Host write only displaces snapshots worth no more than itself (§9.3): a tap just
 // past a conversation's boundary must not push another conversation's boundary out of the Host
 // tier. Rejected, it stays Device-only.
+// IC-D60: a Host tier full of conversations that were each resumed from takes new ones in the end: a conversation resumed from
+// h times outlasts h new ones of its size. A claim offered again counts once.
+void test_refusals_age_the_host_tier() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(small_config(8, 0), backend); // room for two images
+    std::uint32_t seed = 860;
+    const auto offer   = [&](unsigned times) {
+        const auto path = insert_sequence(index, backend, make_tokens(256, seed++));
+        std::optional<SnapshotRef> kept;
+        const double claim = index.estimate_priority(0, 256, false, path);
+        for (unsigned i = 0; i < times && !kept; ++i) {
+            if (auto image = index.reserve_host_image(false, claim)) {
+                kept = index.publish_host_snapshot(path[3], 256, {}, std::nullopt, std::move(*image), SnapshotKind::Endpoint).snapshot;
+            }
+        }
+        index.release_path(path);
+        return kept;
+    };
+    const auto once = offer(1), often = offer(1);
+    require(once && often, "the tier has room for the first two");
+    index.note_hit(*once);
+    for (int i = 0; i < 3; ++i) { index.note_hit(*often); }
+
+    require(!offer(5) && index.valid(*once) && index.valid(*often), "a new conversation is worth less than one resumed from");
+    const auto second = offer(1);
+    require(second && !index.valid(*once) && index.valid(*often), "the second new conversation takes the room of the one resumed from once");
+    unsigned kept = 0;
+    for (int i = 0; i < 8; ++i) { kept += offer(1) ? 1U : 0U; }
+    require(kept >= 7 && !index.valid(*often), "the tier kept " + std::to_string(kept) + " of the next 8 conversations");
+    index.check_invariants();
+}
 void test_host_write_admission() {
     RecordingBackend backend;
     // 4 slabs: one tail-less image.
@@ -2646,6 +2677,41 @@ void test_ssd_device_slots() {
     index.check_invariants();
 }
 
+// IC-D31: a snapshot in a Device slot whose KV tail only the SSD still holds is no backup there. Taken for one (the most
+// valuable goes first), its SSD copy went and the snapshot stayed in its slot, with an image and no tail anywhere: nothing
+// matched it again, and it kept the slot from new snapshots.
+void test_ssd_keeps_a_slots_last_tail() {
+    RecordingBackend backend;
+    PrefixCacheIndex index(ssd_config(14, 8, 1), backend);
+    auto tokens = make_tokens(158, 340); // two blocks and a tail of 30
+    const auto path = insert_sequence(index, backend, tokens);
+    for (const NodeRef node : path) { backup_node(index, node); }
+    const SnapshotRef tap = publish_at(index, backend, path, tokens, 158, SnapshotKind::Tap);
+    backup_snapshot(index, tap);
+    index.release_path(path);
+    write_back(index); // 2 blocks, the image's 4 slabs and the tail's
+    for (int hit = 0; hit < 4; ++hit) { index.note_hit(tap); } // worth more than what follows
+    {
+        std::vector<HostImageReservation> reservations;
+        while (auto image = index.reserve_host_image(false, std::numeric_limits<double>::infinity())) {
+            reservations.push_back(std::move(*image));
+        }
+        for (HostImageReservation& reservation : reservations) { index.release_host_image(std::move(reservation)); }
+    }
+    (void)index.evict_backed_device_blocks(1000);
+    index.check_invariants();
+    const SnapshotView before = index.snapshot(tap);
+    require(index.valid(tap) && before.device_slot != kNoId && before.host == CopyState::Absent &&
+                before.tail_device_copy == CopyState::Absent && before.ssd == CopyState::Resident,
+            "the fixture's snapshot keeps its slot, and its tail is on the SSD only");
+    (void)host_endpoint(index, backend, make_tokens(128, 341)); // 6 slabs, one is free
+    std::optional<SsdJob> job = index.begin_ssd_write();
+    index.check_invariants();
+    require(!job.has_value(), "a cheaper snapshot's write-back displaced a more valuable one's last tail");
+    require(index.valid(tap) && index.snapshot(tap).ssd == CopyState::Resident, "the snapshot lost its last tail");
+    require(match_one(index, tokens).snapshot == tap, "the snapshot no longer matches its prompt");
+}
+
 void test_ssd_random_stress() {
     std::mt19937 rng(4321);
     std::uint64_t completed_writes = 0, completed_promotions = 0, demotions = 0, ssd_evictions = 0;
@@ -3637,7 +3703,8 @@ int main() {
         test_unbacked_slot_values();
         test_unbacked_slot_kept_beside_backed_owner();
         test_unsupersede_restores_retention();
-        test_host_write_admission();
+        test_refusals_age_the_host_tier();
+    test_host_write_admission();
         test_transfer_pins_hold_only_their_block();
         test_infeasible_allocation_evicts_nothing();
         test_host_eviction_operation_counts();
@@ -3672,6 +3739,7 @@ int main() {
         test_ssd_dead_clean_block_counted_once();
         test_ssd_promotion_abort();
         test_ssd_device_slots();
+        test_ssd_keeps_a_slots_last_tail();
         test_ssd_random_stress();
         test_allocation_during_host_shrink();
         test_shrink_counts_held_paths();

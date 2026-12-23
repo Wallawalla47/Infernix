@@ -1038,6 +1038,115 @@ void prefetched_resume(DeviceContext& device, const qwen::execution::Parameters&
               << " planes)\n";
 }
 
+// IC-D6: a tap inside a block that another request is restoring from the Host tier. A conversation's blocks lie on the Host
+// only; one request resumes them (its restore held, so the blocks' Device copies stay unfilled) while another computes the
+// same prompt from its start and takes a tap 40 tokens into one of them. The snapshot's tail must be the page the request
+// computed, byte for byte: taken from the block's Device copy, it held whatever that page held before the restore.
+void tap_beside_a_restore(DeviceContext& device, const qwen::execution::Parameters& parameters, EngineOptions options) {
+    constexpr std::uint32_t kPrompt = 2048, kTapAt = 15 * 64 + 40;
+    const qwen::Frontend frontend =
+        qwen::make_frontend(parameters.model.resources(), {.vision_enabled = false, .max_context = kLongContext});
+    options.max_context                                = kLongContext;
+    options.kv_capacity                                = KvCapacityPolicy::explicit_capacity(2 * kLongContext);
+    options.context_cache.enabled                      = true;
+    options.context_cache.host_capacity_bytes          = 2ULL << 30;
+    options.context_cache.hybrid.device_snapshot_slots = 4;
+    options.context_cache.hybrid.max_new_taps          = 2;
+    options.context_cache.hybrid.tap_ladder_tokens     = 4096;
+    options.context_cache.hybrid.tap_min_gap_tokens    = 1024;
+    auto planner = qwen::detail::make_sequence_planner_impl(parameters, device, options);
+    auto plan    = qwen::detail::finalize_sequence_plan_impl(std::move(planner), 3 * kLongContext / 64U);
+    qwen::detail::ProgramImpl program(parameters, *plan, device, {});
+    require(program.hybrid_ != nullptr && program.hybrid_->host_tier(), "the tap fixture built no Host tier");
+
+    const auto plan_request = [&](std::uint32_t count) {
+        std::vector<TokenId> ids(count, 198);
+        for (std::size_t at = 0; at < ids.size(); at += 5) { ids[at] = 6000 + static_cast<TokenId>(at % 89); }
+        runtime::ResolvedExecutionOptions execution;
+        execution.requested_output_tokens = 16;
+        execution.allow_prefix_reuse      = true;
+        return program.plan_request(qwen::PreparedPromptAccess::take(frontend.prepare_tokens(std::move(ids))), execution);
+    };
+    const auto start = [&](const qwen::RequestBasePlan& base, std::uint32_t lane, bool from_root) {
+        const auto sources = program.hybrid_sources(base, nullptr);
+        const auto source  = std::find_if(sources.begin(), sources.end(), [&](const auto& s) { return (s.reused_tokens == 0) == from_root; });
+        require(source != sources.end(), from_root ? "the tap fixture was quoted no root start" : "the tap fixture was quoted no cached source");
+        require(static_cast<bool>(program.start_binding(base, {lane}, *source, nullptr, qwen::ExecutionUnitKind::Prefill, 0U)),
+                "the tap fixture could not bind");
+    };
+    const auto bound = [&]() {
+        for (unsigned step = 0; step < 8; ++step) {
+            device.synchronize();
+            auto progress = program.poll_context({});
+            if (progress.complete) { return *progress.sequence; }
+        }
+        throw std::runtime_error("the tap fixture's binding did not complete");
+    };
+    const auto prefill = [&](qwen::SequenceHandle sequence) {
+        for (bool complete = false; !complete;) {
+            const std::array<qwen::ExecutionUnit, 1> units{{{sequence, qwen::ExecutionUnitKind::Prefill, 0}}};
+            require(static_cast<bool>(program.reserve_units(units)), "the tap fixture could not reserve a unit");
+            auto step = program.advance_prefill(sequence, nullptr, nullptr);
+            complete  = step.complete;
+            if (complete) {
+                const std::array<runtime::CommitDecision, 1> accepted{{{.accepted_tokens = 1, .terminal = true}}};
+                (void)program.commit(std::move(*step.pending), accepted, runtime::CommitObservation::AllRows, nullptr);
+            }
+        }
+    };
+
+    // The conversation, then on the Host only.
+    const auto first = plan_request(kPrompt);
+    start(first, 0, true);
+    const auto done = bound();
+    prefill(done);
+    require(program.finish(done).status == runtime::ConsumeStatus::Consumed, "the tap fixture's first request did not finish");
+    device.synchronize();
+    program.hybrid_->drain();
+    (void)program.hybrid_->index().evict_backed_device_blocks(kLongContext);
+
+    // The second request is bound before the restore begins, and nothing waits for the whole device while the restore is held.
+    const auto base = plan_request(kPrompt);
+    start(base, 0, true);
+    const auto sequence = bound();
+    struct RestoreDelay {
+        RestoreDelay() { qwen::testing::set_restore_delay(3'000'000U); }
+        ~RestoreDelay() { qwen::testing::set_restore_delay(0); }
+    } delay;
+    const auto resumed_base = plan_request(kPrompt + 256);
+    start(resumed_base, 1, false);
+    namespace pc = runtime::prefix_cache; // the restore has begun; the binding, completed, would order the other lane behind it
+
+    program.hybrid_lanes_[0].taps     = {pc::PlannedTap{.position = kTapAt, .placement = pc::TapPlacement::Exact}};
+    program.hybrid_lanes_[0].next_tap = 0;
+    prefill(sequence);
+    // The lane's own path names the conversation's blocks, which its tokens match.
+    const auto& path = program.hybrid_lanes_[0].path;
+    require(path.size() > kTapAt / 64U && program.hybrid_->index().node(path[kTapAt / 64U]).device == pc::CopyState::Filling,
+            "the tap's block was not being restored when the tap was taken: the fixture tests nothing");
+
+    const auto& created = program.hybrid_lanes_[0].created;
+    const auto tapped   = std::find_if(created.begin(), created.end(), [&](const pc::SnapshotRef& ref) {
+        return program.hybrid_->index().snapshot(ref).frontier == kTapAt;
+    });
+    require(tapped != created.end(), "the request published no snapshot at its tap");
+    const pc::SnapshotView snapshot = program.hybrid_->index().snapshot(*tapped);
+    require(snapshot.tail_len == kTapAt % 64U && snapshot.tail_device != pc::kNoId, "the snapshot has no tail on the Device");
+    const auto& pool = program.text_kv_pages->physical_pool();
+    std::vector<std::byte> tail, own;
+    pool.read_page(program.text_kv_pages->physical(program.hybrid_->block(snapshot.tail_device).text), tail, device.stream);
+    pool.read_page(program.text_kv_pages->physical(program.text_kv_addresses->logical_page(program.sequences[0].kv->text, kTapAt / 64U)),
+                   own, device.stream);
+    std::size_t different = 0;
+    for (std::size_t at = 0; at < own.size(); ++at) { different += tail[at] != own[at] ? 1U : 0U; }
+    require(!own.empty() && tail.size() == own.size() && different == 0,
+            "a tap's tail copied from a block still being restored differs from the request's own page in " +
+                std::to_string(different) + " of " + std::to_string(own.size()) + " bytes");
+    (void)bound(); // the resumed request
+    program.hybrid_->drain();
+    program.shutdown_cleanup();
+}
+
 SpeculativeBackend selected_backend(std::string_view name) {
     if (name == "none") { return SpeculativeBackend::None; }
     if (name == "mtp") { return SpeculativeBackend::Mtp; }
@@ -1082,8 +1191,9 @@ int main(int argc, char** argv) {
         std::cout << "cached pause lifecycle: OK\n";
         host_restore_lifecycle(device, parameters, options);
         prefetched_resume(device, parameters, options);
+        tap_beside_a_restore(device, parameters, options);
         std::cout << "OK native pause, a pause before the first chunk, replay recovery, row failure, the cached "
-                     "pause lifecycle, the Host-restored resume and the prefetched resume\n";
+                     "pause lifecycle, the Host-restored resume, the prefetched resume and a tap beside a restore\n";
         return 0;
     } catch (const std::exception& error) {
         std::cerr << "FAIL native transactions: " << error.what() << '\n';
