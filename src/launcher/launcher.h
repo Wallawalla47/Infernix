@@ -407,10 +407,10 @@ private:
     httplib::Server server_;
     std::string bound_host_;
     int bound_port_ = 0;
-    // The settings the listener runs with (bind): a save differing from them asks for a restart (remote management: only
-    // one that turns it on, remote_admin_open).
+    // The settings the listener runs with (bind): a save differing from them asks for a restart. Remote management
+    // (remote_admin_open) closes with the save that turns it off and then stays closed until the next start.
     bool applied_cors_         = false;
-    bool applied_remote_admin_ = false;
+    std::atomic<bool> applied_remote_admin_{false};
     [[nodiscard]] bool restart_needed(const Settings& desired) const;
 };
 

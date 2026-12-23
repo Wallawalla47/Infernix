@@ -556,7 +556,7 @@ void test_remote_management_opens_with_a_restart() {
         Service service(data, Json::object()); // on at the start
         check(service.get("/launcher/api/state").body["restart_required"] == false, "after the restart nothing is left to apply");
         check(!asks(service, false), "IC-D47: turning it off applies at once, so no restart is asked for");
-        check(!asks(service, true), "...nor for turning it back on in the same run");
+        check(asks(service, true), "...and turning it on again waits for a restart, as it does whenever it is turned on");
     }
     std::error_code ignored;
     fs::remove_all(data, ignored);

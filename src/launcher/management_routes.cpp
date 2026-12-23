@@ -189,6 +189,9 @@ void Launcher::register_settings_routes(const std::string& api) {
                     // A load that failed may succeed now (the server port, say): only when a setting that decides
                     // how or whether a model loads changed, not for a cosmetic save.
                     if (load_settings_changed(before, after)) { router_->clear_holds(); }
+                    // Turned off, remote management is closed for the rest of this run: turning it on again waits for
+                    // a restart, as it does in a run that started with it off.
+                    if (!after.allow_remote_admin) { applied_remote_admin_ = false; }
                     // Against what this process listens with, not the previous save: putting the old values back
                     // ends the warning.
                     restart_required_ = restart_needed(after);
