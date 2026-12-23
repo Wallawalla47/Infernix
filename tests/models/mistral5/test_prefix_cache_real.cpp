@@ -337,7 +337,8 @@ void verify_trace(const std::filesystem::path& path) {
             prompt += kept;
         }
         if (r[0] == 3) {
-            require(r[1] == 2 && r[5] == 1, "trace K1 width");
+            // A round with one draft; its promotions a bank are one for each token it took (at most four).
+            require(r[1] == 2 && r[5] == std::min(4U, r[4]), "trace K1 width");
             ++verify;
         }
         std::vector<int> routes(header[3] * header[5] * r[1]);

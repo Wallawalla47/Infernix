@@ -82,6 +82,12 @@ private:
 // LoadOptions::expert_csf (--expert-csf).
 [[nodiscard]] CsfTables compress_banks(std::span<ExpertBank> banks);
 
+// Rewrites the down matrices of MXFP4 banks the host holds in pinned memory (kMistral5Shape records) in the tall form
+// (ops/offloaded_sparse_moe/mxfp4_tall.h), in place and on every core, sets those planes' tall_refs and returns the memory
+// they point into, which the Model keeps as long as its banks. Every reader of a record, frame or landing then reads that
+// form. The records must be the load's own, not yet read by anything else.
+[[nodiscard]] std::vector<std::uint8_t> raise_down_matrices(std::span<ExpertBankPlanes* const> banks);
+
 // The SSD tier's CSF slots (HostExpertTier::Options::csf): the geometry when every bank is an NVFP4 bank of one
 // registered geometry and record stride, else none. The Programs ask it with --expert-csf.
 [[nodiscard]] std::optional<ops::offloaded_moe::ExpertShape> tier_csf_shape(std::span<const ExpertBank* const> banks);

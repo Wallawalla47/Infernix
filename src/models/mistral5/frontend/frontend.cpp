@@ -5,6 +5,7 @@
 #include "models/digest.h"
 #include "models/media_cache.h"
 #include "runtime/prefix_cache/block_hash.h"
+#include "runtime/speculative/ngram_listings.h"
 #include "text/grammar.h"
 #include "text/tokenizer.h"
 #include "text/unicode.h"
@@ -183,6 +184,7 @@ struct Frontend::Impl {
     ModelSamplingDefaults sampling;
     std::shared_ptr<const std::vector<TokenId>> thinking_control;
     std::uint32_t max_context = 0;
+    bool listings             = false; // FrontendOptions::listings
     std::optional<VisionConfig> vision; // images accepted
     std::uint32_t max_cells = 0;        // an image's budget of cells
     std::shared_ptr<ImageCache> image_cache; // with vision
@@ -195,7 +197,7 @@ struct Frontend::Impl {
     };
 
     Impl(const FrontendResources& resources, const FrontendOptions& options)
-        : tokenizer(resources.tokenizer), max_context(options.max_context), vision(options.vision),
+        : tokenizer(resources.tokenizer), max_context(options.max_context), listings(options.listings), vision(options.vision),
           max_cells(options.vision_max_cells), grammar_cache_bytes(options.grammar_cache_bytes) {
         if (tokenizer == nullptr) { throw std::invalid_argument("mistral5 frontend: no tokenizer"); }
         if (max_context == 0) { throw std::invalid_argument("frontend max_context must be nonzero"); }
@@ -672,6 +674,14 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
         }
     }
     data->block_hashes = runtime::prefix_cache::block_lookup_hashes(data->token_ids, data->block_extras);
+    if (impl_->listings) {
+        check_control(&control, "copy sources");
+        data->listings = runtime::speculative::tool_listings(
+            input.messages, impl_->max_context, runtime::speculative::ListingText::JsonString,
+            [&](std::string_view text, std::size_t most) {
+                return impl_->tokenizer->encode(text, {.parse_added_tokens = false, .max_tokens = most});
+            });
+    }
     data->stats.seconds          = std::chrono::duration<double>(Clock::now() - start).count();
     data->stats.tokenize_seconds = std::chrono::duration<double>(tokenized - start).count();
     return PreparedPrompt(std::move(data));

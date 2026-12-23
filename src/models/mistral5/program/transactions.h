@@ -12,6 +12,7 @@
 #include "runtime/prefix_cache/ssd_stats.h"
 #include "runtime/speculative/copy_policy.h"
 #include "runtime/speculative/draft_depth.h"
+#include "runtime/speculative/batch_draft_gate.h"
 #include "runtime/speculative/ngram.h"
 
 #include <algorithm>
@@ -26,8 +27,10 @@ namespace infernix::models::mistral5 {
 class Program;
 constexpr int kMaxLanes = 8;
 constexpr int kMaxDrafts = 7;
+constexpr int kMaxCopies = 15; // a one-row copy's; its trees keep to kMaxDrafts
 constexpr int kMaxVerifyColumns = kMaxLanes * (kMaxDrafts + 1);
 constexpr int kMaxPaths = 3;
+static_assert(kMaxCopies + 1 <= kMaxPaths * (kMaxDrafts + 1)); // a long copy fits what trees verify
 // A sampled round of up to this many columns draws from its screened head's rows, at most this many a column.
 constexpr int kSupportColumns = 8;
 constexpr int kSupportRows = 256;
@@ -50,6 +53,19 @@ struct DraftPaths {
 inline bool reached_unpackable(std::span<const int> failures, int row, int width, int licensed) noexcept {
     for (const int f : failures.subspan(row * width, licensed)) {
         if (f) { return true; }
+    }
+    return false;
+}
+
+// Whether a banned token leads a reached column of a screened round, whose kept rows then may not reach every token still
+// allowed. `leads`: a row's top token at each of its reached columns. `tokens`: its tokens there. The ban ends behind the
+// column that wrote the close token.
+inline bool banned_lead(const runtime::ReasoningBan& ban, std::span<const int> leads, std::span<const TokenId> tokens) noexcept {
+    if (!ban.active()) { return false; }
+    for (std::size_t j = 0; j < leads.size(); ++j) {
+        const int lead = leads[j];
+        if (lead >= 0 && (lead == ban.ends[0] || lead == ban.ends[1] || lead == ban.withheld)) { return true; }
+        if (tokens[j] == ban.close) { return false; }
     }
     return false;
 }
@@ -90,6 +106,7 @@ struct Lane {
     LanePrefix prefix;
     ablate::RequestGate gate;
     std::shared_ptr<const PreparedPromptData> media;
+    std::shared_ptr<const PreparedPromptData> source; // the request's prompt: its listings
     const PromptImage* projected = nullptr; // valid only in this lane's current binding
     DeviceKVPageReservation permit;
     std::vector<DeviceKVPageLease> pages;
@@ -106,6 +123,7 @@ struct Lane {
     std::size_t indexed = 0;
     runtime::speculative::CopyPolicy::Request copies;
     runtime::speculative::DraftDepthPolicy::Request depth;
+    runtime::speculative::BatchDraftGate::Request batch_draft;
     ExpertCacheStats cache_at_admission;
     GenerationTimings timings;
     bool active = false;

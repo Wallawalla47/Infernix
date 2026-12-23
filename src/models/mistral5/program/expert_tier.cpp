@@ -107,7 +107,7 @@ std::uint64_t Program::host_expert_bytes() const noexcept {
 }
 
 std::uint64_t Program::channel_staging() const noexcept {
-    return (cpu_ ? cpu_channel_bytes() : expert_error_ ? sizeof(std::uint32_t) : 0) +
+    return (cpu_ ? cpu_channel_bytes() : tier_ ? sizeof(std::uint32_t) : 0) +
            (fetch_ ? fetch_channel_bytes() : 0);
 }
 

@@ -4,9 +4,12 @@
 #include "runtime/prefix_cache/block_hash.h"
 #include "runtime/prefix_cache/periodic_save.h"
 #include "runtime/prefix_cache/prefix_holds.h"
+#include "runtime/prefix_cache/sibling_wait.h"
 #include "runtime/prefix_cache/ssd_write_budget.h"
 
 #include <algorithm>
+#include <array>
+#include <optional>
 #include <stdexcept>
 
 namespace infernix::models::mistral5 {
@@ -45,6 +48,9 @@ void Program::start_prefix(const ContextCacheOptions& o) {
     config.model_name = "Mistral 5";
     config.file_magic = {'N','I','N','F','M','5','N','C'};
     config.kv_pages = pool_->capacity_pages();
+    if (plan_.capture_stage.bytes) {
+        config.capture_stage = static_cast<std::byte*>(plan_.capture_stage.bind(backing_).data);
+    }
     config.host_ceiling_bytes = o.host_growth_capacity_bytes.value_or(0);
     config.ssd_bytes = o.ssd_capacity_bytes;
     config.ssd_directory = o.ssd_directory;
@@ -61,8 +67,9 @@ void Program::start_prefix(const ContextCacheOptions& o) {
     config.index.cost.chunk_tokens = plan_.chunk;
     config.index.cost.chunk_seconds = 0.75;
     config.index.cost.call_route_fraction = 10.0 / 512;
-    config.index.cost.token_seconds = 1.0 / 1900;
+    config.index.cost.token_seconds = 4.6e-5;
     config.index.cost.h2d_bytes_per_second = 22e9;
+    snapshot_seconds_ = 2.0 * static_cast<double>(images.image_bytes()) / config.index.cost.h2d_bytes_per_second;
     prefix_ = std::make_unique<paged::PrefixCache>(config, *pool_, images, *o.host_capacity_bytes, device_.stream);
 }
 
@@ -146,8 +153,9 @@ std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base
     }
     std::erase_if(match.candidates, filling);
     root.cached_block_tokens = static_cast<std::uint32_t>(match.path.size()) * pc::kBlockTokens;
-    if (match.candidates.empty()) { return {root}; }
-    const auto chosen = index.choose(match, source_limit(base, resume)).candidate;
+    std::optional<std::size_t> chosen;
+    if (!match.candidates.empty()) { chosen = index.choose(match, source_limit(base, resume)).candidate; }
+    if (!resume && await_sibling(base, chosen ? match.candidates[*chosen].frontier : 0U)) { return {}; }
     if (!chosen) { return {root}; }
     const auto& c = match.candidates[*chosen];
     if (c.ssd_bytes) {
@@ -163,6 +171,38 @@ std::vector<SourceCandidate> Program::hybrid_sources(const RequestBasePlan& base
     quote->path.assign(match.path.begin(), match.path.begin() + c.path_blocks);
     return {{.reused_tokens = c.frontier, .reuse_path = PrefixReusePath::HybridSnapshot,
              .cached_block_tokens = root.cached_block_tokens, .quote = std::move(quote)}, root};
+}
+
+// No sources: the Engine asks again at each of that lane's prompt calls.
+bool Program::await_sibling(const RequestBasePlan& base, std::uint32_t reuse) {
+    const auto& prompt = *base.prompt;
+    if (plan_.lanes < 2 || coalesce_wait_ <= 0.0 || !prompt.reusable || !base.options.allow_prefix_reuse ||
+        base.gate.undecided() || base.gate.cut()) {
+        return false;
+    }
+    std::array<pc::SiblingPrompt, kMaxLanes> siblings;
+    std::size_t count = 0;
+    for (std::uint32_t i = 0; i < lanes_.size(); ++i) {
+        const auto& l = lanes_[i];
+        // A replay plans no snapshot of its prompt, and a gate may still rewind one.
+        if (!l.active || l.replay_end || l.processed >= l.prompt || !l.prefix.identity || l.gate.undecided() || l.gate.cut()) { continue; }
+        const auto& own   = *l.prefix.identity;
+        siblings[count++] = {.keys = {std::span<const TokenId>(l.tokens).first(l.prompt), own.block_hashes, own.block_extras},
+                             .lane = i, .computed = l.processed, .captured = std::max(l.prefix.base, l.prefix.captured),
+                             .taps = l.prefix.taps, .placed = true};
+    }
+    const auto wait = pc::sibling_wait({prompt.token_ids, prompt.block_hashes, prompt.block_extras}, reuse,
+                                       std::span(siblings).first(count), prefix_->index().config().cost,
+                                       {.limit_seconds = coalesce_wait_, .snapshot_seconds = snapshot_seconds_}, plan_.mtp,
+                                       [&](const pc::SiblingPrompt& lane, std::uint32_t at) {
+                                           const auto& index = prefix_->index();
+                                           const bool tail   = at % pc::kBlockTokens != 0;
+                                           return prompt.can_restore(at) &&
+                                                  index.has_host_image_room(tail, index.estimate_priority(lane.captured, at, tail));
+                                       });
+    if (!wait) { return false; }
+    pc::tap_for_sibling(lanes_[wait->lane].prefix.taps, wait->target);
+    return true;
 }
 
 std::optional<std::uint32_t> Program::hybrid_prefetch(const RequestBasePlan& base, bool spare_only) {
@@ -243,9 +283,9 @@ bool Program::hybrid_reclaim(runtime::ContextResourceUsage shortage) {
 }
 
 bool Program::make_room(std::uint32_t pages) {
-    // A lone lane's pool grows out of the expert frames before a cached page without a host copy goes. Pages that a
-    // later hit can restore from the host make way first.
-    if (kv_ && plan_.lanes == 1) {
+    // The pool grows out of the expert frames before a cached page without a host copy goes. Pages that a later hit can
+    // restore from the host make way first.
+    if (kv_) {
         while (prefix_ && pool_->available_pages() < pages) {
             const auto before = pool_->available_pages();
             prefix_->poll();

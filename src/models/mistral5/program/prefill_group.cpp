@@ -74,11 +74,13 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
     }
     const auto inputs = plan_.ids.bind(backing_).slice(0, 0, n);
     upload_pinned(inputs.data, ids.data(), inputs.bytes(), stream);
+    if (cpu_ && n <= cpu_prompt_columns_) { cpu_->wake(); }
     if (cache_) { cache_->before_round(stream, false); }
     auto whole = segments[0].sparse;
     whole.batch.width = n;
     forward_body(whole, segments[0].recurrent, false, false, cache_ ? static_cast<int>(cache_->reserved_per_layer()) : 0,
                  {}, {}, false, true, false, std::span(segments).first(count));
+    support_ = leads_ = 0; // the last decode round's: this draw reads the whole head
     {
         auto scope = main_.scope();
         auto ends = main_.alloc(DType::BF16, {3072, count});
@@ -117,7 +119,6 @@ PrefillGroupProgress Program::advance_prefill_group(std::span<const SequenceHand
         progress.complete = true;
         l.processed = l.prompt;
         if (l.gate.cut()) { l.gate.cut_tokens += segments[i].columns; }
-        index_copies(rows[i].lane, l.processed);
         result.completed.push_back(static_cast<std::uint32_t>(i));
     }
     result.pending.emplace(draw(rows, false, masks));

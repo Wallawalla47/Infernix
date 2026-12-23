@@ -9,17 +9,20 @@
 namespace infernix::models::mistral5 {
 
 bool Program::Stage::drain() const noexcept {
-    return !transfer || cudaStreamSynchronize(transfer) == cudaSuccess;
+    bool drained = true;
+    for (auto stream : {transfer, gates}) { drained = (!stream || cudaStreamSynchronize(stream) == cudaSuccess) && drained; }
+    return drained;
 }
 
 Program::Stage::~Stage() {
     (void)drain();
     for (auto event : events) { if (event) { (void)cudaEventDestroy(event); } }
-    if (transfer) { (void)cudaStreamDestroy(transfer); }
+    for (auto stream : {transfer, gates}) { if (stream) { (void)cudaStreamDestroy(stream); } }
 }
 
 void Program::Stage::start() {
     CUDA_CHECK(cudaStreamCreateWithFlags(&transfer, cudaStreamNonBlocking));
+    CUDA_CHECK(cudaStreamCreateWithFlags(&gates, cudaStreamNonBlocking));
     for (auto& event : events) { CUDA_CHECK(cudaEventCreateWithFlags(&event, cudaEventDisableTiming)); }
 }
 
@@ -329,11 +332,22 @@ void Program::save_expert_state(bool shutdown) noexcept {
     } catch (...) {}
 }
 
-void Program::settle_experts(std::span<const std::uint8_t> live) {
+void Program::settle_experts(std::span<const std::uint8_t> live, bool goes_on) {
     // Adopt completed records first. Bound additional PCIe transfers
-    // to one per bank on decode and up to ten per bank on prefill.
+    // to a few per bank on decode and up to ten per bank on prefill.
     const int columns = std::exchange(route_columns_, 0);
-    const auto budget = route_decode_ ? 1 : std::min(columns, 10);
+    auto budget = route_decode_ ? 1 : std::min(columns, 10);
+    if (route_decode_) {
+        // One a bank for each token the round took: a verified round moves the text on as several plain ones do, and with one
+        // a round the cache fell behind it. Replayed on 20 short texts with three drafts, 7,700 frames: 2.62 absent experts a layer
+        // with one, 2.07 with this (21 December 2026).
+        budget = std::clamp(static_cast<int>(std::count(live.begin(), live.end(), std::uint8_t{1})), 1, 4);
+    } else {
+        // A wide prompt call routes to nearly every expert of a bank, so a promotion behind it would only trade
+        // one of the next call's misses for another. That call's loan waits for the copies (0.94 GB, 37 ms at x8):
+        // they follow the prompt's last call.
+        if (goes_on && ahead_slots(columns) != 0) { budget = 0; }
+    }
     if (trace_) {
         auto& r = trace_round_;
         r.budget = budget;

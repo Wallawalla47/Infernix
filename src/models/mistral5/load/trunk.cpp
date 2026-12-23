@@ -4,6 +4,7 @@
 #include "core/temporary_switches.h"
 #include "infernix/ops/vision_rope.h"
 #include "ops/offloaded_sparse_moe/cpu/mxfp4_expert.h"
+#include "runtime/expert_offload/expert_bank.h"
 
 #include <chrono>
 #include <stdexcept>
@@ -61,6 +62,9 @@ TrunkPlan plan_trunk(const artifact::Reader& reader, WeightSet set, TrunkOptions
     plan.stream_experts = stream_experts;
     plan.mxfp8_inputs = a8 || reference.has_value();
     plan.mxfp8_experts = a8 || reference == Mistral5ReferenceExperts::Mxfp8;
+    // The routed experts' down matrices by hidden unit, which the exact 16-bit and BF16 routes read. The SSD tier reads its
+    // records as the artifact stores them.
+    plan.tall_experts = !lossless && !reference && !a8 && !a4_prompt && !stream_experts;
     auto& cfg = plan.config;
     cfg = parse_text_config(reader.directory().components.at("text").config);
     if (cfg.hidden != 3072 || cfg.blocks.empty() || cfg.dense_intermediate != 12288 ||
@@ -282,6 +286,15 @@ TextTrunk load_trunk(const artifact::Reader& reader, TrunkPlan&& plan, DeviceCon
                 layer.bank = expert_bank_planes(trunk.backing.pinned_parent(*binding.bank));
             }
         }
+    }
+    if (device && plan.tall_experts) {
+        const auto began = std::chrono::steady_clock::now();
+        std::vector<ExpertBankPlanes*> raised;
+        for (auto& layer : trunk.layers) {
+            if (layer.bank) { raised.push_back(&*layer.bank); }
+        }
+        trunk.expert_refs   = runtime::expert_offload::raise_down_matrices(raised);
+        trunk.raise_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - began).count();
     }
     if (plan.stream_experts) {
         namespace eo = runtime::expert_offload;

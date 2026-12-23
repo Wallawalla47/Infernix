@@ -128,6 +128,16 @@ void run(const char* file, const fs::path& dir) {
         mx.expert_state_off = true;
         mx.expert_state_path.clear();
         mx.fast_paths = mx.a8_activations = true;
+        {
+            // A prompt call leaves its misses to the GPU here: sharing them with the CPU was measured with 16-bit experts alone.
+            // An Engine of its own, for the prompt's experts stay in the GPU's frames.
+            Engine cold(mx);
+            auto prompt = r;
+            prompt.execution.constraint = {};
+            prompt.execution.requested_output_tokens = 1;
+            (void)cold.generate(cold.prepare_tokens(ids), prompt);
+            require(!cold.runtime_stats().expert_cache->cpu_served, "an MXFP8 prompt call shared its misses with the CPU");
+        }
         Engine engine(mx);
         const auto distance = [](std::span<const float> a, std::span<const float> b) {
             double d = 0, s = 0;

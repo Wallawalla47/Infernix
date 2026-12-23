@@ -450,15 +450,20 @@ void draft_rows(const char* path) {
     {
         Engine plain(options);
         const auto words = plain.tokenize_text("def area(width, height):\n    return width * height\n\n");
-        for (int i = 0; i < 4; ++i) {
+        const auto lines = plain.tokenize_text("def area(width, height):\n    return width * height\n\n"
+                                               "def rim(width, height):\n    return 2 * (width + height)\n\n");
+        for (int i = 0; i < 5; ++i) {
             Trial t;
-            for (int j = 0; j < 150; ++j) { t.input.push_back(words[j % words.size()]); }
+            const auto& phrase = i == 2 || i == 4 ? lines : words; // a copy ends where its source does
+            for (int j = 0; j < 150; ++j) { t.input.push_back(phrase[j % phrase.size()]); }
             t.request = raw;
             if (i == 1) { t.request.execution.sampling.frequency_penalty = 0.5F; }
-            if (i == 2) {
+            if (i == 2 || i == 4) { // the whole vocabulary: by a floor alone, and by a nucleus with counts
                 t.request.execution.sampling.temperature = 0.7F;
                 t.request.execution.sampling.top_k = 0;
-                t.request.execution.sampling.seed = 5;
+                t.request.execution.sampling.top_p = i == 2 ? 1.0F : 0.9F;
+                t.request.execution.sampling.frequency_penalty = i == 2 ? 0.0F : 0.02F;
+                t.request.execution.sampling.seed = 3 + i;
             }
             if (i == 3) { t.request.execution.requested_output_tokens = 3; }
             auto result = plain.generate(plain.prepare_tokens(t.input), t.request);
@@ -515,6 +520,25 @@ void draft_rows(const char* path) {
         check(grammar.speculative.rounds && free_row.speculative.rounds, "the grammar row stopped its batch drafting");
         check(!engine.runtime_stats().device_main_kv_occupied_pages, "drafted rows leaked pages");
     }
+    // Copies of up to fifteen tokens. A request that draws from the whole vocabulary filters up to sixteen columns then.
+    options.speculative.ngram_draft_tokens = 15;
+    options.use_cuda_graph = true;
+    models::mistral5::testing::set_long_copies(true);
+    {
+        Engine engine(options);
+        for (std::size_t i = 0; i < texts.size(); ++i) {
+            const auto got = engine.generate(engine.prepare_tokens(texts[i].input), texts[i].request);
+            check(equals(texts[i], got), "a long copy's reply differs from plain decoding");
+            const auto& kept = got.speculative.accepted_per_position;
+            const auto whole = kept.size() > 14 ? kept[14] : 0;
+            std::printf("copies of 15, reply %zu: accepted %llu of %llu, whole %llu\n", i,
+                        static_cast<unsigned long long>(got.speculative.ngram_accepted_tokens),
+                        static_cast<unsigned long long>(got.speculative.ngram_drafted_tokens), static_cast<unsigned long long>(whole));
+            check(whole || (i != 2 && i != 4), "no copy of fifteen tokens was kept");
+        }
+    }
+    models::mistral5::testing::set_long_copies(false);
+    options.speculative.ngram_draft_tokens = 7;
     std::puts("PASS row depths, drafted grammar rows and history copies");
 
     // Trees, every one offered. The text has two versions of each line,
@@ -565,29 +589,31 @@ void draft_rows(const char* path) {
         options.speculative.backend = SpeculativeBackend::Mtp;
         options.speculative.draft_tokens = 3;
         options.speculative.draft_tree_nodes.fill(8);
-        Engine engine(options);
-        SpeculativeStats sum;
-        for (const auto& t : forks) {
-            const auto got = engine.generate(engine.prepare_tokens(t.input), t.request);
-            check(equals(t, got), "a tree's reply differs from plain decoding");
-            const auto& s = got.speculative;
-            sum.tree_rounds += s.tree_rounds;
-            sum.tree_side_rounds += s.tree_side_rounds;
-            sum.tree_side_accepted_tokens += s.tree_side_accepted_tokens;
-            sum.ngram_tree_rounds += s.ngram_tree_rounds;
-            sum.ngram_tree_side_rounds += s.ngram_tree_side_rounds;
-            sum.ngram_tree_side_accepted_tokens += s.ngram_tree_side_accepted_tokens;
-        }
         const auto n = [](std::uint64_t v) { return static_cast<unsigned long long>(v); };
-        std::printf("trees, KV %d, %d lanes: MTP %llu rounds, %llu won by a side path (%llu tokens), copies %llu, %llu (%llu)\n", static_cast<int>(kv), lanes,
-                    n(sum.tree_rounds), n(sum.tree_side_rounds), n(sum.tree_side_accepted_tokens), n(sum.ngram_tree_rounds),
-                    n(sum.ngram_tree_side_rounds), n(sum.ngram_tree_side_accepted_tokens));
-        check(sum.tree_rounds && sum.ngram_tree_rounds, "no tree was verified");
-        check(sum.tree_side_rounds + sum.ngram_tree_side_rounds, "no side path ever won");
-        check(!engine.runtime_stats().device_main_kv_occupied_pages, "tree rounds leaked pages");
+        {
+            Engine engine(options);
+            SpeculativeStats sum;
+            for (const auto& t : forks) {
+                const auto got = engine.generate(engine.prepare_tokens(t.input), t.request);
+                check(equals(t, got), "a tree's reply differs from plain decoding");
+                const auto& s = got.speculative;
+                sum.tree_rounds += s.tree_rounds;
+                sum.tree_side_rounds += s.tree_side_rounds;
+                sum.tree_side_accepted_tokens += s.tree_side_accepted_tokens;
+                sum.ngram_tree_rounds += s.ngram_tree_rounds;
+                sum.ngram_tree_side_rounds += s.ngram_tree_side_rounds;
+                sum.ngram_tree_side_accepted_tokens += s.ngram_tree_side_accepted_tokens;
+            }
+            std::printf("trees, KV %d, %d lanes: MTP %llu rounds, %llu won by a side path (%llu tokens), copies %llu, %llu (%llu)\n", static_cast<int>(kv), lanes,
+                        n(sum.tree_rounds), n(sum.tree_side_rounds), n(sum.tree_side_accepted_tokens), n(sum.ngram_tree_rounds),
+                        n(sum.ngram_tree_side_rounds), n(sum.ngram_tree_side_accepted_tokens));
+            check(sum.tree_rounds && sum.ngram_tree_rounds, "no tree was verified");
+            check(sum.tree_side_rounds + sum.ngram_tree_side_rounds, "no side path ever won");
+            check(!engine.runtime_stats().device_main_kv_occupied_pages, "tree rounds leaked pages");
+        }
         if (kv != KvCacheStorage::Int8Group64) { continue; }
-        // The same copies without MTP, whose options kept neither the tree's size nor its paths (RX-1450).
-        engine.stop();
+        // The same copies without MTP, whose options kept neither the tree's size nor its paths (RX-1450). The Engine above is gone
+        // first: a stopped one still holds the experts.
         options.speculative = {};
         options.speculative.backend = SpeculativeBackend::None;
         options.speculative.ngram_draft_tokens = 7;

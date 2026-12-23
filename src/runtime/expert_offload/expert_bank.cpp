@@ -2,6 +2,7 @@
 
 #include "core/device.h"
 #include "core/scoped_threads.h"
+#include "ops/offloaded_sparse_moe/mxfp4_tall.h"
 
 #include <cuda_runtime.h>
 
@@ -145,6 +146,49 @@ CsfTables compress_banks(std::span<ExpertBank> banks) {
     }
     for (const auto& [bank, c] : aliases) { bank->csf = chosen[c]->csf; }
     return tables;
+}
+
+std::vector<std::uint8_t> raise_down_matrices(std::span<ExpertBankPlanes* const> banks) {
+    constexpr moe::ExpertShape shape = moe::kMistral5Shape;
+    std::vector<std::uint64_t> first; // each bank's first record among all
+    std::uint64_t records = 0;
+    for (const ExpertBankPlanes* bank : banks) {
+        if (bank->records == nullptr || bank->gate_up_format != QType::MXFP4_E2M1_G32_E8M0 || bank->tall_refs != nullptr ||
+            static_cast<int>(bank->hidden) != shape.hidden || static_cast<int>(bank->intermediate) != shape.intermediate ||
+            bank->record_stride < moe::mxfp4_record_bytes(shape)) {
+            throw std::invalid_argument("expert banks: the tall form takes Mistral 5's pinned MXFP4 records as stored");
+        }
+        first.push_back(records);
+        records += bank->experts;
+    }
+    const auto hidden = static_cast<std::size_t>(shape.hidden);
+    std::vector<std::uint8_t> refs(records * hidden);
+    std::atomic<std::uint64_t> next{0};
+    std::exception_ptr failure;
+    std::mutex failure_mutex;
+    const auto work = [&] {
+        try {
+            for (std::uint64_t r = next++; r < records; r = next++) {
+                const auto b = static_cast<std::size_t>(std::upper_bound(first.begin(), first.end(), r) - first.begin() - 1);
+                // The load's own materialized records: writable until the Model hands them out.
+                auto* bank = const_cast<std::uint8_t*>(reinterpret_cast<const std::uint8_t*>(banks[b]->records));
+                moe::tall::raise_down_matrix(shape, bank + (r - first[b]) * banks[b]->record_stride, refs.data() + r * hidden);
+            }
+        } catch (...) {
+            const std::lock_guard lock(failure_mutex);
+            if (!failure) { failure = std::current_exception(); }
+            next = records;
+        }
+    };
+    const unsigned threads = cpu_share(1, 1, 32);
+    ScopedThreads pool([&] { next = records; }); // as in compress_banks
+    pool.reserve(threads - 1);
+    for (unsigned i = 1; i < threads; ++i) { pool.start(work); }
+    work();
+    pool.join();
+    if (failure) { std::rethrow_exception(failure); }
+    for (std::size_t b = 0; b < banks.size(); ++b) { banks[b]->tall_refs = refs.data() + first[b] * hidden; }
+    return refs;
 }
 
 std::optional<moe::ExpertShape> tier_csf_shape(std::span<const ExpertBank* const> banks) {

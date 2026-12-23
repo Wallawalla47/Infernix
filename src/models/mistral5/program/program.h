@@ -16,6 +16,7 @@
 #include "runtime/expert_offload/prefix_pressure.h"
 #include "runtime/expert_offload/route_trace.h"
 #include "runtime/prefix_cache/paged_cache.h"
+#include "runtime/speculative/copy_pressure.h"
 #include "runtime/speculative/ngram_proposer.h"
 #include "infernix/ops/gdn_replay.h"
 
@@ -73,6 +74,8 @@ struct WorkspaceLoans {
     bool vision = false, prompt = false;
 };
 inline constexpr int kResidentPromptColumns = 128;
+// The widest call of a prompt whose chunk is wider while the expert cache cannot lend the whole chunk's scratch.
+inline constexpr int kFallbackPromptColumns = 4096;
 
 namespace testing {
 // False refuses every prompt loan, as a cache pinned by other work
@@ -80,12 +83,14 @@ namespace testing {
 void set_prompt_loans(bool available);
 // Every offered tree runs, whatever it costs.
 void set_always_trees(bool always);
+// A round of one request verifies all its copy holds, whatever the experts' misses and the measured times say.
+void set_long_copies(bool always);
 }
 
 struct ProgramLayout {
     StateLayout state;
-    // Pages backed at the start when the KV grows out of the expert
-    // frames: one whole context, so a lone request never waits for it.
+    // Pages backed at the start when the KV grows out of the expert frames. The pages past them are expert frames until a request
+    // needs them, and grow a prompt at a time.
     std::uint32_t kv_base_pages = 0;
     // Device bytes held at the start, backed pages included.
     [[nodiscard]] std::size_t device_bytes() const;
@@ -97,15 +102,28 @@ struct ProgramLayout {
     // with its smaller pair of staging buffers (0: every call fits).
     int resident_columns = 0;
     std::size_t prompt_required = 0;
+    // A narrower call and its loan, for when the cache cannot lend that much (0: the chunk is no wider).
+    int fallback_columns = 0;
+    std::size_t fallback_required = 0;
+    // Two successive chunks of a lone request's prompt in one call, so
+    // both read one copy of each layer's experts, and that call's loan
+    // (0: one chunk a call).
+    int pair_columns = 0;
+    std::size_t pair_required = 0;
+    int prompt_step() const noexcept { return std::max(chunk, pair_columns); }
     TensorRegion ids, positions, every_key, pages, missing, hidden, logits, readout, invalid;
     TensorRegion logprobs, top_ids, top_values, candidates, candidate_values;
     LayoutRegion kept_state; // scoring: the recurrent state after a window's first tokens
+    LayoutRegion exchange;   // ops::latent_front's between decode calls (empty: none)
     TensorRegion rows, slots, locations, append, configs, sampled, counts, masks, nonfinite;
+    TensorRegion read_ids, read_count, read_work, read_record; // ops::readout_logits of a prompt's column
     TensorRegion packed_failures;
     LayoutRegion sample;
+    LayoutRegion capture_stage; // one lane's snapshot image, on its way to the Host
     TensorRegion draft_ids, carry, previous, embeddings, draft_hidden, winners, acceptance, counts_copy;
     TensorRegion confidence; // of one row's drafts, a column each
     TensorRegion support;    // rows the screened head kept for each sampled column
+    TensorRegion leads;      // the top row of each screened column, for a row whose ban is active
     bool dynamic_ablation = false;
     TensorRegion cut_switch;
     TensorRegion draft_candidates, draft_q;
@@ -137,7 +155,7 @@ struct ProgramLayout {
     // Trees: the most paths (0: none), the columns of each kind's tree
     // and the drafts of its longest path.
     int paths = 0, copy_nodes = 0, draft_nodes = 0;
-    int tree_drafts() const noexcept { return std::max(copy_nodes ? copies : 0, draft_nodes ? drafts : 0); }
+    int tree_drafts() const noexcept { return std::max(copy_nodes ? std::min(copies, kMaxDrafts) : 0, draft_nodes ? drafts : 0); }
     int batch_rows() const noexcept { return std::max(lanes, paths); }
     // Side paths write pages of their own, two at most for each.
     int shadow_pages() const noexcept { return 2 * std::max(0, paths - 1); }
@@ -160,7 +178,7 @@ struct ProgramLayout {
     bool q8_dual_int8 = false;
     std::size_t bytes = 0;
     int chunk = 0, context = 0, staging_slots = 0;
-    int columns() const noexcept { return std::max(chunk, decode_columns()); }
+    int columns() const noexcept { return std::max(prompt_step(), decode_columns()); }
     std::size_t prefix_image_bytes() const noexcept;
 };
 
@@ -175,7 +193,7 @@ enum class PromptRows : int { Hidden, Previous, Embeddings, Count };
 }
 [[nodiscard]] TrunkWorkspace prompt_workspace_bytes(const TextTrunk& trunk, int columns, int context,
                                                     KvCacheStorage storage, PromptExperts prompt, bool bf16_prompt_mma,
-                                                    bool q8_dual_int8);
+                                                    bool q8_dual_int8, int widest_segment = 0);
 [[nodiscard]] std::size_t prompt_loan_bytes(const TrunkWorkspace& need) noexcept;
 [[nodiscard]] ProgramLayout plan_program(const TextTrunk& trunk, const EngineOptions& options,
                                          std::uint32_t physical_pages, WorkspaceLoans loans = {},
@@ -244,6 +262,8 @@ public:
     bool hybrid_reclaim(runtime::ContextResourceUsage);
     bool hybrid_poll_storage();
     bool hybrid_source_pending() const noexcept { return waiting_for_ssd_; }
+    // The longest wait for another lane's prompt to reach the point where a request parts from it (0: none).
+    void set_coalesce_wait(double seconds) noexcept { coalesce_wait_ = seconds; }
     bool hybrid_storage_due() const noexcept { return prefix_ && prefix_->ssd_due(); }
     std::optional<std::chrono::steady_clock::time_point> hybrid_storage_retry_at() const {
         return prefix_ ? prefix_->ssd_retry_at() : std::nullopt;
@@ -322,9 +342,11 @@ private:
     static std::uint32_t pages_through(std::uint32_t end) noexcept {
         return (end + kPagedKVPageSize - 1) / kPagedKVPageSize;
     }
-    // The widest prompt call now: a chunk, or the resident columns while
+    // The widest prompt call now: a chunk, or the fallback's or the resident columns while
     // the expert cache cannot lend a chunk's scratch.
     int prompt_limit() const noexcept;
+    // The columns of a paired prompt call of this request, 0 when it cannot make one now.
+    int pair_limit(const Lane& l) const noexcept;
     // Whether prompts have a route of their own. Generated tokens fed again then run the exact one, in a
     // workspace planned for narrow calls (plan_program), and one call holds generated_limit() of them.
     bool prompt_route() const noexcept;
@@ -353,7 +375,8 @@ private:
     // The first `n` columns of one of those rows, lent or resident.
     [[nodiscard]] Tensor prompt_rows(PromptRows which, int n) const;
     DeviceSpan lent_rows_;
-    void record_history(SequenceHandle s, int offset, int width, bool first_ready = false, Tensor embedded = {});
+    // `at`: the first column's position after the lane's processed tokens (a pair's second chunk).
+    void record_history(SequenceHandle s, int offset, int width, bool first_ready = false, Tensor embedded = {}, int at = 0);
     // Its graphs' body: the pairs of columns 1 to width - 1 of the only lane's round, and its carry.
     void store_pairs(const SparseMqaCall& pairs, int width);
     // Drafts one row and reads their confidence: the drafts to verify.
@@ -384,7 +407,8 @@ private:
     PendingBatch draw(std::span<const SequenceHandle> rows, bool decode, runtime::TokenMaskProvider* masks,
                       PromptReadout* readout = nullptr);
     void sync();
-    void settle_experts(std::span<const std::uint8_t> live = {});
+    // `goes_on`: a prompt call whose prompt has another call to come.
+    void settle_experts(std::span<const std::uint8_t> live = {}, bool goes_on = false);
     void save_expert_state(bool shutdown) noexcept;
     void expert_diagnostic(DiagnosticLevel level, const std::string& message) const noexcept;
     void count(int lane, std::span<const TokenId> tokens);
@@ -403,7 +427,7 @@ private:
     DeviceSpan backing_;
     WorkspaceArena main_, expert_;
     std::size_t vision_peak_ = 0, image_peak_ = 0;
-    CudaCompletionEvent ready_, done_;
+    CudaCompletionEvent ready_, done_, gates_ready_, gates_done_;
     std::optional<VisionEvents> vision_events_;
     std::unique_ptr<PinnedHostBuffer> flags_;
     StateViews state_;
@@ -429,6 +453,9 @@ private:
     std::uint64_t finished_capture_ = 0;
     std::uint64_t tool_call_holds_ = 0;
     bool waiting_for_ssd_ = false;
+    double coalesce_wait_ = 0.0;
+    double snapshot_seconds_ = 0.0; // a snapshot's way to the Host and back
+    [[nodiscard]] bool await_sibling(const RequestBasePlan& base, std::uint32_t reuse);
     std::filesystem::path prefix_file_;
     std::string fingerprint_;
     std::uint64_t saved_writes_ = 0;
@@ -437,6 +464,9 @@ private:
     std::vector<Lane> lanes_;
     std::vector<std::unique_ptr<runtime::speculative::NgramProposer>> proposers_; // one a lane
     runtime::speculative::CopyPolicy copy_policy_;
+    runtime::speculative::CopyPressure copy_pressure_;      // the longest copy a round may verify now
+    runtime::speculative::BatchDraftGate batch_gate_;       // a batch's one draft each, or none
+    std::uint64_t paced_routed_ = 0, paced_hits_ = 0;       // cache_stats_ at the last round's end
     runtime::speculative::DraftDepthPolicy depth_policy_;
     std::vector<DeviceKVPageLease> shadow_pages_; // two a side path, kept
     ablate::GateTable gate_table_;
@@ -452,8 +482,21 @@ private:
     // A round's token IDs, counts and faults. Copies to pageable memory
     // would each wait for the device, so these queue before the one wait.
     std::unique_ptr<PinnedHostBuffer> results_;
+    std::unique_ptr<PinnedHostBuffer> read_back_; // a prompt readout's record
     std::unique_ptr<PinnedHostBuffer> expert_error_;
     std::unique_ptr<ops::offloaded_moe::CpuMissService> cpu_;
+    // Prompt calls of at most cpu_prompt_columns_ columns share their missing experts with the CPU team: the narrowest go to it
+    // up to the balance of these costs (ops/expert_miss_plan.h; mapped host memory), the rest over the link.
+    int cpu_prompt_columns_ = 0;
+    std::unique_ptr<PinnedHostBuffer> prompt_costs_;
+    const ops::offloaded_moe::MissCostParams* prompt_costs_device_ = nullptr;
+    // The experts' arithmetic of a prompt call of n columns. A call the CPU shares computes on 16-bit activations exactly, on
+    // both sides, so an expert's outputs do not depend on where it was.
+    [[nodiscard]] PromptExperts prompt_experts(int n) const noexcept {
+        return n <= cpu_prompt_columns_ && plan_.prompt_experts == PromptExperts::Bf16 ? PromptExperts::A16
+                                                                                       : plan_.prompt_experts;
+    }
+    [[nodiscard]] ops::MoeCpuChannel prompt_channel(std::size_t bank) const;
     std::filesystem::path expert_file_;
     std::string expert_identity_;
     DiagnosticObserver expert_observer_;
@@ -468,6 +511,7 @@ private:
     // they captured. No extra staging buffers are needed.
     struct Stage {
         cudaStream_t transfer = nullptr;
+        cudaStream_t gates = nullptr; // the recurrence gates' projection beside its block's input projection
         std::size_t verify_bytes = 0;
         bool fork = false; // decode graphs stage their one-pass jobs here
         cudaEvent_t events[5]{};
@@ -492,6 +536,7 @@ private:
     std::vector<DecodeGraphExecutable> graphs_, stock_graphs_, proposals_, histories_;
     std::array<float, kMaxDrafts> odds_{}; // the last proposal's confidence
     int support_ = 0; // the round's columns drawn from a screened support
+    int leads_ = 0;   // the round's columns whose top row is read back (banned_lead)
     void read_results(std::span<const PinnedResult> results);
     void whole_head(int columns);
     [[nodiscard]] ExpertStream experts_beside() {

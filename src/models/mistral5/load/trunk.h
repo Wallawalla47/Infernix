@@ -34,6 +34,7 @@ struct TrunkPlan {
     bool stream_experts = false;
     std::filesystem::path expert_stripe;
     bool mxfp8_inputs = false, mxfp8_experts = false;
+    bool tall_experts = false; // the load rewrites the routed experts' down matrices by hidden unit
     TextConfig config;
     artifact::MaterializationPlan direct;
     LoadMatrixPlan converted;
@@ -105,6 +106,8 @@ struct TextTrunk {
     Tensor vision_rope;
     std::uint64_t draft_weight_bytes = 0;
     const std::uint16_t* expert_activation = nullptr;
+    std::vector<std::uint8_t> expert_refs; // the banks' tall_refs, when the load raised their down matrices
+    double raise_seconds = 0;
 
     [[nodiscard]] std::uint64_t device_weight_bytes() const noexcept {
         return backing.stats().device_capacity_bytes + converted.storage.bytes + packed.storage.bytes + constants.bytes +

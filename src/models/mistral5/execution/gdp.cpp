@@ -8,6 +8,7 @@
 #include "infernix/ops/lossless_ops.h"
 #include "infernix/ops/rows.h"
 #include "models/mistral5/execution/projection.h"
+#include "models/mistral5/execution/trunk.h"
 
 #include <stdexcept>
 #include <type_traits>
@@ -88,6 +89,17 @@ void mixer(const GdpOperands& p, int n, const Tensor& x, const GdpState& initial
                 k = work.alloc(DType::BF16, {9216, n});
                 v = work.alloc(DType::BF16, {4608, n});
             }
+            // Allocated before the input projection's scratch, beside which it may be written.
+            Tensor logits = work.alloc(DType::BF16, {96, n});
+            const bool beside = p.beside && batch && !p.lossless && !p.lora && !projection_scratch(p.gates, n, p.policy, false);
+            if constexpr (run) {
+                if (beside) {
+                    p.beside->ready.record(stream);
+                    p.beside->ready.wait(p.beside->stream);
+                    project_columns(x, p.gates, logits, n, p.policy, false, work, p.beside->stream);
+                    p.beside->done.record(p.beside->stream);
+                }
+            }
             {
                 auto convolution = work.scope();
                 Tensor qkv = records ? records->conv.view({16896, n}) : work.alloc(DType::BF16, {16896, n});
@@ -139,8 +151,8 @@ void mixer(const GdpOperands& p, int n, const Tensor& x, const GdpState& initial
                     }
                 }
             }
-            Tensor logits = work.alloc(DType::BF16, {96, n});
-            project(x, p.gates, logits, &LoraLayer::gates);
+            if (!beside) { project(x, p.gates, logits, &LoraLayer::gates); }
+            else if constexpr (run) { p.beside->done.wait(stream); }
             Tensor g, beta;
             if (p.lossless || !batch) {
                 g = work.alloc(DType::FP32, {24, n});
@@ -169,7 +181,7 @@ void mixer(const GdpOperands& p, int n, const Tensor& x, const GdpState& initial
                     ops::gdp_gating(gates, g, beta, stream);
                     auto o = readout.view({64, 24, n});
                     ops::gated_delta_product(q.view({128, 24, n}), k.view({384, 24, n}), v.view({192, 24, n}),
-                        g, beta, kScale, initial.recurrent, final_state.recurrent, o, stream);
+                        g, beta, kScale, initial.recurrent, final_state.recurrent, o, stream, p.arithmetic);
                 }
             }
         }

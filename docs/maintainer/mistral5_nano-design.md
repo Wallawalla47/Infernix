@@ -178,7 +178,7 @@ as `weights_converted_at_load`.
 
 With less RAM, or with `--expert-ram-mib`, the engine reads part of the experts from the artifact, and their tails from a stripe on a
 second drive if there is one. A wide prompt borrows its workspace from the expert cache and returns it. Elastic memory control gives
-frames back when another program needs VRAM, and takes them again later. With `--max-concurrency 1` the KV starts with 16,384 tokens of
+frames back when another program needs VRAM, and takes them again later. Each lane's KV starts with 16,384 tokens of
 memory. The rest of the context's holds experts until a request needs it. The KV capacity promised at startup does not change.
 
 ## 8. Performance
@@ -212,7 +212,13 @@ Production kernels are checked against an independent FP32, FP64 or exact oracle
 
 A prompt call runs the recurrence directly over its tokens. From 8 tokens on, a warp holds two state rows and takes eight inputs at a time.
 The three updates of a token are applied in order, with the decay on the first and the readout after the last. A prompt cut into calls
-gives the same bits as one call. A blocked triangular-solve form was considered and not built.
+gives the same bits as one call.
+
+Beside a fast prompt path (section 16.1) the recurrence runs in chunks of 16 delta steps on tensor cores instead (`gated_delta_net/chunked`, the
+Qwen families' solver with this operator's packets): 16,384 tokens of one layer took 9.9 ms and take 2.6. A token's bits then
+depend on where its call begins, modulo 16 tokens, so `--reproducible` keeps the form above. Against the FP64 recurrence the Op keeps the
+limits of the Qwen families' chunked form: a tighter one for the output than the direct form's (3.5e-3 relative against 4.1e-3), a looser
+one for the state (1.2e-4 against 1e-5).
 
 ### 9.2 GDP decode, verify, replay records and trees
 
@@ -264,6 +270,11 @@ loaders.
 The router's logits are FP32. Selection uses σ(l) plus the bias and the weights use σ(l) alone, summed in a fixed order. The ten experts'
 outputs are combined in FP32 and rounded to BF16, normed, and projected back to 3,072.
 
+Calls of up to 8 columns take one kernel from the block's input to its experts (`latent_front`): both projections, the selection, the
+dispatch, the plan of the CPU's jobs and the encoding of the experts' input. As kernels of their own these took 34 to 50 µs of every
+expert layer, and nothing else of the routed branch can start before them. The bits are those of the separate kernels, which adapters, wider calls
+and records on the SSD keep.
+
 ### 9.8 MXFP4 routed experts
 
 **The exact 16-bit operation** (`src/ops/mxfp4/mxfp4_exact.h`). A column is encoded once as integers with a shared exponent. The sum of a
@@ -277,6 +288,14 @@ was 3.0 to 5.2 % slower. The sum is rounded to FP32 and then BF16. The clamped s
 
 Every decode and verification call on 16-bit activations and every CPU-computed miss returns these bits, so it does not matter where an
 expert is. The CPU kernels use AVX2, AVX-VNNI or AVX-512 VNNI.
+
+**The down matrices lie by hidden unit** (`mxfp4_tall.h`). The clamped square leaves 14 % of a column's 4,096 hidden values nonzero, but 43 %
+of the stored groups of four rows hold one. At load the codes one hidden value multiplies are gathered into 64-byte lines, so
+the CPU and the narrow GPU kernels read the live lines alone, about a fifth of the matrix for one column. The records keep their size
+and the outputs their bits. The SSD tier, `--lossless`, `--reference` and the approximate options read the stored form.
+
+**The up matrices stream** at up to 8 columns: one block an SM copies them through a ring of six stages into integer tensor cores, where the
+kernel before held 163 registers a thread and an SM ran one short block at a time.
 
 **Prompts.** By default the experts run on BF16 tensor cores over exactly widened weights (`mxfp4-bf16-prompt`). `--a8-activations` uses MXFP8
 inputs, and `--expert-a4-activations` 4-bit ones in prompts. Both are approximate options.
@@ -339,15 +358,17 @@ projections. The tests compare the output bits with exact arithmetic.
 splits them between CPU and PCIe by measured rates. While a kernel waits for the CPU it warms the L2 cache with the next weights. The
 sampled tokens, counts and faults of a round reach the host in one pinned buffer.
 
-**Prefill.** With INT8 or BF16 KV and a context of at least 4,096 tokens a chunk is 4,096 tokens, and up to 16,384 with one lane and INT8
-KV. A call of 1,536 tokens or more copies each layer's likeliest missing experts ahead of its router, 64 to 384 a layer by width. That
-changes time only.
+**Prefill.** With a context of at least 4,096 tokens a chunk is 4,096 tokens (128 with `fp8-blocked` KV), and up to 16,384 with INT8 KV. A lone
+request's call takes two such chunks where the expert cache can lend its workspace: each layer's experts then cross PCIe once for
+32,768 tokens. A call of 1,536 tokens or more copies each layer's likeliest missing experts ahead of its router, 64 to 384 a layer by
+width. That changes time only. In calls of up to 1,535 tokens the CPU takes the missing experts that few tokens read, by the same measured rates as in
+decoding; such a call computes its experts exactly on both sides, so an expert's place changes no bit.
 
 ## 12. Speculation
 
 - **MTP.** `--spec auto` drafts on one to four lanes with INT8 KV and the bundled drafter. One request gets two drafts a round and a third if
   the first two look good. It verifies the leading drafts that promise the most tokens for the measured time. Rounds of two to four
-  requests verify one draft each, larger ones run plain.
+  requests verify one draft each, or none where the requests' acceptance and the measured times speak against it. Larger ones run plain.
 - **Copies.** In rounds of one request, up to seven tokens copied from the request's own text.
 - **Trees.** `--ngram-tree-nodes` and `--draft-tree-nodes` verify up to three paths, each as a row over the same lane. Both are options. With a KV format that has an exact window (`k4v2`, `nvfp4`, `k8v4`), the paths read the lane's window and keep the exact rows of their own columns apart; the accepted path's go to the window (`commit_path`). `bf16p` takes no trees.
 - **Output.** A draft is kept only if it equals the target's own draw, whose noise depends on the seed and the position. So the tokens are
@@ -366,7 +387,6 @@ changes time only.
 | `nvfp4` | 3,360 | 4,516 | 1.10 | 4.41 |
 | `k8v4` | 4,272 | 5,428 | 1.33 | 5.30 |
 | `k4v2` | 2,624 | 3,780 | 0.92 | 3.69 |
-| `vq2` | 2,112 | 3,268 | 0.80 | 3.19 |
 
 The figures are calculated. They include the index keys and leave out page rounding. The drafter's rows are always 16-bit.
 
@@ -601,6 +621,50 @@ machine.
 faster CPU answers more of the misses while the cache fills, so fewer experts are copied and the next prompt misses 1 to 3 % more. That
 explains about half of it. The stream priority adds 0.4 %, and the rest is not attributed.
 
+### 16.7 The pass of 22 December
+
+Timed against the build of 21 December (`3be1523a7`): `dense8`, INT8 KV, one lane, 512-token replies, two pairs of fresh servers in both
+orders. Greedy texts changed where a prompt's bits did, which the chunked recurrence and the shared prompt calls bring.
+
+| Case | Before → after |
+|---|---:|
+| Conversation, greedy; sampled | 291 → 370 tok/s (+27 %); 291 → 334 (+15 %) |
+| JSON, greedy; sampled | 350 → 457 (+30 %); 349 → 429 (+23 %) |
+| Essay, greedy; sampled | 299 → 387 (+30 %); 293 → 319 (+9 %) |
+| First token after 20 to 100 tokens | 142 to 347 → 63 to 206 ms |
+| after 200 and 400 tokens | 271 to 423 → 206 to 280 ms |
+| after 1,400 and 4,000 tokens | 476 → 419 ms; 646 → 592 |
+| after 16,000 and 48,000 tokens | 1.58 → 1.36 s; 5.09 → 4.40 s |
+| after 4,000 tokens with `nvfp4` KV | 3.7 to 5.9 → 1.2 to 1.3 s |
+| Four lanes: a lone prompt of 16,000 tokens; four at once, all answered | 3.08 → 1.50 s; 10.56 → 5.50 s |
+| Three replies beside a prompt of 16,000 tokens, all done | 6.57 → 4.69 s |
+| `/v1/decide`, four questions on 1,000 and on 6,000 tokens | 0.9 to 1.5 → 0.7 to 1.0 s; 1.4 to 1.5 → 1.0 |
+
+Worse: while four prompts of 16,000 tokens are read, the first to finish decodes at 3.7 tok/s, not 4.5, and the last at 196, not 267.
+
+What did it:
+
+- **Decoding.** The kernels of sections 9.7 and 9.8, and dense kernels that fetch their weights before the kernel in front has ended, with
+  16 to 32 KB on their way an SM. Background copies follow the tokens a round took, up to four a layer, not one.
+- **Short prompts.** The CPU's share of their misses (200 and 400 tokens wait 14 to 54 % longer without it; not with `--a8-activations`), and two staging buffers from 129 tokens on (18 to 29 % longer without them).
+- **Long prompts.** The chunked recurrence (16,000 and 48,000 tokens wait 11 % longer without it), no promotions between a prompt's wide calls (without that rule 4,000 tokens wait 6.8 % longer, 16,000 2.8 and 48,000 0.6).
+- **Several lanes.** Calls of 16,384 tokens there too. A decoding lane waits once for 16,384 tokens, not four times for 4,096, whose calls would
+  each bring most of the experts over PCIe again.
+- **Shared beginnings.** A request whose prompt starts like one that is being read waits for that one's snapshot (four requests over the same 6,000 tokens are done after 1.37 s, not 3.09; over 2,000 and 20,000 tokens level).
+- **Copies.** File listings are sources without their line numbers, and a copy goes on after a change (four edits of source files between 1.8 % slower and 8.7 % faster, one pair).
+
+**The gate of the prompt arithmetic**, against the exact model as in section 16.1, the change from the build of 21 December. Each cell has the
+top choices that differ (limit +0.15 points), clipped KL (+2 %) and the KL without the chats (+3 %):
+
+| | The eight texts of section 16.1 | Eight others, one more of each kind | All sixteen |
+|---|---:|---:|---:|
+| `dense8` | −0.19, −0.8 %, −0.2 % | −0.01, +0.6 %, +2.4 % | −0.10, −0.2 %, +0.9 % |
+| `mixed8` | −0.08, **+2.6 %**, **+4.9 %** | +0.08, +1.3 %, −6.4 % | ±0.00, +1.9 %, +0.2 % |
+| `exact` | ±0.00, −1.1 %, +0.5 % | +0.07, +0.7 %, +2.3 % | +0.04, −0.2 %, +1.2 % |
+
+`mixed8` misses two limits on the first eight texts. The second eight were added for that reason, for every set. It keeps the limits on them and on
+all sixteen, but its clipped KL is probably a little worse (95 % interval +0.3 to +3.6 %).
+
 ## 17. Tried and left out
 
 | Idea | Result |
@@ -631,8 +695,7 @@ explains about half of it. The stream priority adds 0.4 %, and the rest is not a
 - The quality gates of `free-cache-resume`, `--a8-activations` and `--expert-a4-activations`.
 - An ablation sidecar fitted for this model.
 - A run on Linux. It builds there and passes the kernel checks, but the model has run on Windows only.
-- The speed of the changes of 21 December (section 16.6) with several requests at once, and with `mixed8` and `exact`. They were timed
-  with one request and `dense8`.
+- The speed of the changes of 21 and 22 December (sections 16.6 and 16.7) with `mixed8` and `exact`. They were timed with `dense8`.
 - Why the first token after about 4,096 tokens comes later since then. About half of the 3.8 % is explained.
 - Drafts and copies with one or two tokens of context left. The test of a full context starts three tokens before its end.
 - Draws from the screened rows alone in drafted rounds or with the 8-bit head. The version that section 17 lists covered neither.

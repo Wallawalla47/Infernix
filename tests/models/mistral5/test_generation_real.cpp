@@ -64,9 +64,11 @@ void test_pool(EngineOptions opts, const std::vector<TokenId>& prompt) {
     const auto stats = engine.runtime_stats();
     const auto& usage = stats.memory;
     const auto& d = usage.device;
-    check(memory.runtime_reservation_bytes == d.kv + d.prefix + d.state + d.workspace + d.experts + d.staging &&
-          usage.device.expert_frames && memory.expert_cache &&
-          memory.expert_cache->frames == usage.device.expert_frames, "frame memory accounting");
+    const auto parts  = d.kv + d.prefix + d.state + d.workspace + d.experts + d.staging;
+    const auto frames = memory.expert_cache ? memory.expert_cache->frames : 0;
+    check(memory.runtime_reservation_bytes == parts && usage.device.expert_frames && frames == usage.device.expert_frames,
+          ("frame memory accounting: " + std::to_string(memory.runtime_reservation_bytes) + " bytes reserved at the start and " +
+           std::to_string(parts) + " in use, " + std::to_string(frames) + " and " + std::to_string(usage.device.expert_frames) + " frames").c_str());
     std::printf("eight-row rounds %llu, preemptions %llu, occupied %u\n",
                 static_cast<unsigned long long>(stats.execution.decode_by_batch[7].count),
                 static_cast<unsigned long long>(stats.preemptions), stats.device_main_kv_occupied_pages);

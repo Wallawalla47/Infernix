@@ -108,6 +108,19 @@ int main() {
         const m5::ChatTokens t        = m5::ChatTokens::of(*tokenizer);
         const m5::Frontend frontend({.tokenizer = tokenizer}, {.max_context = 4096, .thinking_budget_message = "Done."});
         const std::vector<ChatMessage> hi{msg(ChatRole::User, "hi")};
+        {
+            // Copy drafting's sources: a numbered tool listing as a call's JSON arguments spell it, beside an unchanged prompt.
+            const m5::Frontend listed({.tokenizer = tokenizer},
+                                      {.max_context = 4096, .thinking_budget_message = "Done.", .listings = true});
+            const PromptInput input{.messages = {msg(ChatRole::User, "1: read\n2: the\n3: file"), call_reply("abc123def", "get_weather"),
+                                                 tool_result("abc123def", "  9\tif x == \"a\":\n 10\t\treturn\n 11\t# [ARGS]\n")},
+                                    .options  = {.tool_jsons = {kWeather}}};
+            const auto a = frontend.prepare(input), b = listed.prepare(input);
+            const std::vector<int> spelled = tokenizer->encode(R"(if x == \"a\":\n\treturn\n# [ARGS]\n)", {.parse_added_tokens = false});
+            check(a.data().token_ids == b.data().token_ids && a.data().block_hashes == b.data().block_hashes && a.data().listings.empty(),
+                  "listings leave the prompt as it is");
+            check(b.data().listings == std::vector<std::vector<TokenId>>{spelled}, "a numbered listing's source");
+        }
 
         // The effort mapping: each name gives the ids of its model setting; unset is high.
         const auto ids_at = [&](m5::Effort effort) {
@@ -286,15 +299,16 @@ int main() {
             const std::string late = R"({"type": "function", "function": {"name": "late_tool", "description": "Runs late.", "parameters": {"type": "object"}}})";
             PromptInput input{.messages = {msg(ChatRole::User, "q"), call_reply("abc123def", "get_weather"), tool_result("abc123def", "one match")},
                               .options  = {.tool_jsons = {kWeather}, .deferred_tool_jsons = {late}}};
-            const auto before = frontend.encode(input).ids;
+            const PromptInput without = input;
             infernix::MessagePart part;
             part.kind       = infernix::MessagePartKind::LoadedTools;
             part.tool_jsons = {late};
             input.messages.back().parts.push_back(part);
             const m5::Frontend custom({.tokenizer = tokenizer}, {.max_context = 4096, .chat_template = kTemplate});
             for (const m5::Frontend* f : {&frontend, &custom}) {
-                const auto ids  = f->encode(input).ids;
-                const auto text = f->detokenize_bytes(ids);
+                const auto before = f->encode(without).ids;
+                const auto ids    = f->encode(input).ids;
+                const auto text   = f->detokenize_bytes(ids);
                 check(text.find("one match\n\nThese tools are now also available:\n[{\"type\": \"function\", \"function\": {\"name\": "
                                 "\"late_tool\", \"description\": \"Runs late.\"") != std::string::npos,
                       "a loaded tool is declared in the message that brings it");
