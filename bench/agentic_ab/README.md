@@ -151,7 +151,8 @@ Several workload seeds (`--seeds`) show how much a result depends on the particu
    session loops (0.3 is a quick smoke run), `--dry-run` prints the plans and flags.
    `python analyze.py <run_dir>` re-renders a report from whichever arms the run directory holds;
    every arm is compared with the control. `python analyze.py --aggregate <out> <run_dir>...`
-   re-renders the combined report.
+   re-renders the combined report, with each run's validity warnings (from its `summary.json`; one written
+   before they were kept there is named, and re-rendering that run records them).
 
 | Variable | Default |
 |---|---|

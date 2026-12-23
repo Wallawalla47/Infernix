@@ -774,8 +774,17 @@ def aggregate(out_dir, run_dirs):
              "seed replays the same observations, and each seed replays different ones.\n"
              % (os.path.basename(first["config"]["model"]),
                 ntok(first["config"].get("max_context")), first["control"]["n"]))
-    problems = ["seed %d %s: %d failed request(s)" % (seed, a, s[a]["n_failed"])
-                for seed, (_, s) in zip(seeds, runs) for a in arms if s[a]["n_failed"]]
+    problems = []
+    for seed, (d, s) in zip(seeds, runs):
+        if "validity_warnings" in s:
+            problems += ["seed %d %s" % (seed, problem) for problem in s["validity_warnings"]]
+            continue
+        # Analysed before the warnings were kept: what its figures still show, and that the rest is not known.
+        problems += ["seed %d %s: %d failed request(s)" % (seed, a, s[a]["n_failed"]) for a in arms if s[a]["n_failed"]]
+        problems += ["seed %d %s: the client context guard fired %d time(s)" % (seed, a, s[a]["context_guards"])
+                     for a in arms if s[a].get("context_guards")]
+        problems.append("seed %d: `%s` does not record whether its arms sent the same requests; run analyze.py on it "
+                        "again" % (seed, os.path.join(d, "summary.json")))
     if problems:
         L.append("**Validity warnings:** " + "; ".join(problems) + "\n")
     L.append("## Headline (mean over seeds, min-max in brackets)\n")
@@ -841,7 +850,21 @@ def main(argv):
     cold = matched_cold_seeds(A, arms)
     mismatched = request_identity_problems(A, arms, run_dir)
     ms = {a: metrics(A[a], cold) for a in arms}
-    summary = dict({"config": cfg, "cold_seeds": sorted(cold)}, **ms)
+    problems = []
+    for a in arms:
+        if ms[a]["n_failed"]:
+            problems.append("%s: %d workload request(s) have no request_done record"
+                            % (a, ms[a]["n_failed"]))
+        if ms[a]["context_guards"]:
+            problems.append("%s: the client context guard fired %d time(s)"
+                            % (a, ms[a]["context_guards"]))
+        client_failed = sum(1 for r in A[a]["requests"] if r.get("server_only"))
+        if client_failed:
+            problems.append("%s: %d request(s) completed on the server but failed at the client (counted "
+                            "as failed, not measured)" % (a, client_failed))
+    problems += mismatched
+    # Kept with the figures: the report over several seeds reads only this file, and must warn too.
+    summary = dict({"config": cfg, "cold_seeds": sorted(cold), "validity_warnings": problems}, **ms)
     with open(os.path.join(run_dir, "summary.json"), "w", encoding="utf-8") as f:
         json.dump(summary, f, indent=1)
 
@@ -872,19 +895,6 @@ def main(argv):
         L.append("- %s: `%s`%s - %s" % (LABEL[a], exes[a], extra, server_row(A[a])))
     L.append("- Total benchmark time including model loads: %.1f min.\n"
              % (cfg.get("total_seconds", 0) / 60))
-    problems = []
-    for a in arms:
-        if ms[a]["n_failed"]:
-            problems.append("%s: %d workload request(s) have no request_done record"
-                            % (a, ms[a]["n_failed"]))
-        if ms[a]["context_guards"]:
-            problems.append("%s: the client context guard fired %d time(s)"
-                            % (a, ms[a]["context_guards"]))
-        client_failed = sum(1 for r in A[a]["requests"] if r.get("server_only"))
-        if client_failed:
-            problems.append("%s: %d request(s) completed on the server but failed at the client (counted "
-                            "as failed, not measured)" % (a, client_failed))
-    problems += mismatched
     if problems:
         L.append("**Validity warnings:** " + "; ".join(problems) + "\n")
 
