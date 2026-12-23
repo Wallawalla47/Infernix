@@ -1,6 +1,7 @@
 // /v1/decide protocol: label alphabet, all-or-nothing validation, the measured prompt layout and
 // the answer arithmetic. No Engine: the readout itself is covered by the real-model test.
 #include "serve/decide.h"
+#include "serve/documents.h"
 
 #include <algorithm>
 #include <cmath>
@@ -351,22 +352,61 @@ void test_generated_validation() {
         {Json{{"type", "video_url"}, {"video_url", {{"url", "data:video/mp4;base64,AAAA"}}}},
          Json{{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,AAAA"}}}}});
     check(api_code(point) == "spatial_needs_one_image", "a point over a video and an image is refused");
-    // IC-D10: a PDF's pages become images of the prompt, so the answer's pixels could be scaled to a page.
+    // A PDF beside the image is evidence like text, wherever it stands; without the image there is nothing to point at.
     const Json image = Json{{"type", "image_url"}, {"image_url", {{"url", "data:image/png;base64,AAAA"}}}};
     const Json pdf   = Json{{"type", "file"}, {"file", {{"file_data", "data:application/pdf;base64,JVBERi0xLjQK"}}}};
-    for (const char* type : {"point", "box"}) {
-        Json spatial                      = number;
-        spatial["questions"]["q"]["type"] = type;
-        for (const Json& state : {Json::array({pdf, image}), Json::array({image, pdf})}) {
-            spatial["state"] = state;
-            check(api_code(spatial) == "spatial_needs_one_image",
-                  std::string("a ") + type + " over a PDF and an image is refused");
+    for (const Json& state :
+         {Json::array({pdf, image}), Json::array({image, pdf}), Json::array({pdf, image, pdf})}) {
+        point["state"] = state;
+        check(api_code(point).empty(), "a point over a PDF and an image is served");
+    }
+    point["state"] = Json::array({pdf});
+    check(api_code(point) == "spatial_needs_one_image", "a point over a PDF alone is refused");
+}
+
+// IC-D10: a PDF's pages enter the prompt as images of their own sizes, before or after the submitted one. A point's
+// pixels are the submitted image's, not a page's.
+void test_point_beside_pdf_pages() {
+    const DecideSchedule schedule = decide_schedule(generated(DecideKind::Point, 3), qwen_like);
+    const infernix::MediaGeometry image{640, 480};
+    const infernix::MediaGeometry page{896, 1152};
+    struct Case {
+        const char* name;
+        int pages_before;
+        int pages_after;
+    };
+    for (const Case& c : {Case{"no PDF", 0, 0}, Case{"a PDF before", 2, 0}, Case{"a PDF after", 0, 2},
+                          Case{"a PDF on both sides", 1, 3}}) {
+        // The request as resolve_documents leaves it, and the size of every media item of its prompt.
+        GenerationRequest resolved;
+        resolved.messages.resize(1);
+        std::vector<infernix::MediaGeometry> prompt_media;
+        const auto add = [&](bool derived, const infernix::MediaGeometry& size) {
+            ContentPart text;
+            text.kind = ContentKind::Text;
+            text.text = "text";
+            ContentPart part;
+            part.kind    = ContentKind::Image;
+            part.derived = derived;
+            resolved.messages[0].content.push_back(std::move(text));
+            resolved.messages[0].content.push_back(std::move(part));
+            prompt_media.push_back(size);
+        };
+        for (int i = 0; i < c.pages_before; ++i) { add(true, page); }
+        add(false, image);
+        for (int i = 0; i < c.pages_after; ++i) { add(true, page); }
+        const std::vector<infernix::MediaGeometry> media = submitted_media(resolved, prompt_media);
+        check(media.size() == 1, std::string(c.name) + ": the submitted media are not the image alone");
+        const Json answer = decide_generated_answer(generated(DecideKind::Point, 3), schedule,
+                                                    run_of(schedule, "{\"x\":500,\"y\":999"), media);
+        check(answer.at("type") == "point" && answer.at("pixels").at("x") == 320 && answer.at("pixels").at("y") == 480,
+              std::string(c.name) + ": the point is not in the image's pixels: " + answer.dump());
+        // A list that does not match the request names no size rather than a wrong one.
+        if (c.pages_before + c.pages_after != 0) {
+            prompt_media.pop_back();
+            check(submitted_media(resolved, prompt_media).empty(), std::string(c.name) + ": a short media list was read");
         }
     }
-    // The other question types take a PDF beside an image.
-    Json counted     = number;
-    counted["state"] = Json::array({pdf, image});
-    check(api_code(counted).empty(), "a number over a PDF and an image is served");
 }
 
 // RX-589 and RX-590: a misspelt noul criteria key and conflicting aliases are refused, not silently dropped.
@@ -519,6 +559,7 @@ void test_schedules_and_answers() {
 
 int main() {
     test_generated_validation();
+    test_point_beside_pdf_pages();
     test_criteria_and_aliases();
     test_generated_prompts();
     test_schedules_and_answers();

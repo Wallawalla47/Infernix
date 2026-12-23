@@ -150,6 +150,11 @@ struct DocumentResolution {
 // Whether the request holds a document part or a cited history block, so resolve_documents has work to do.
 [[nodiscard]] bool has_documents(const GenerationRequest& request) noexcept;
 
+// The display sizes of the images and videos the client sent, from those of every media item of the resolved request's
+// prompt (`media`, in prompt order), which also counts the PDF pages. Empty when `media` does not match the request.
+[[nodiscard]] std::vector<infernix::MediaGeometry> submitted_media(const GenerationRequest& resolved,
+                                                                 std::vector<infernix::MediaGeometry> media);
+
 // prepare(resolve(limit)), where `resolve` gives the DocumentResolution under a page_token_limit. A prompt refused for
 // its vision tokens beside media only the processor can size is prepared again with the pages a step smaller, while
 // they can shrink; then the refusal stands. A prompt that is accepted is prepared once.

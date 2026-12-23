@@ -733,7 +733,7 @@ PreparedRequest GenerationService::prepare_impl(const GenerationRequest& request
                 .cancellation = CancellationView(is_cancelled),
             };
             infernix::PreparedPrompt prompt = engine_->prepare(std::move(input), control);
-            prepared.media                  = prompt.summary().media;
+            prepared.media                  = submitted_media(lowered, prompt.summary().media);
             return prompt;
         };
         infernix::PreparedPrompt prompt = prepare_with_fitting_pages(resolve, prepare_prompt);

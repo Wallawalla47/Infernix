@@ -418,6 +418,23 @@ bool has_documents(const GenerationRequest& request) noexcept {
     return false;
 }
 
+std::vector<infernix::MediaGeometry> submitted_media(const GenerationRequest& resolved,
+                                                     std::vector<infernix::MediaGeometry> media) {
+    std::vector<bool> page_images; // per media item of the request
+    for (const ChatTurn& turn : resolved.messages) {
+        for (const ContentPart& part : turn.content) {
+            if (part.kind == ContentKind::Image || part.kind == ContentKind::Video) { page_images.push_back(part.derived); }
+        }
+    }
+    if (std::find(page_images.begin(), page_images.end(), true) == page_images.end()) { return media; }
+    if (page_images.size() != media.size()) { return {}; }
+    std::vector<infernix::MediaGeometry> submitted;
+    for (std::size_t index = 0; index < media.size(); ++index) {
+        if (!page_images[index]) { submitted.push_back(media[index]); }
+    }
+    return submitted;
+}
+
 DocumentResolution resolve_documents(const GenerationRequest& request, const DocumentResolveOptions& options) {
     DocumentResolution resolution;
     if (!has_documents(request)) { return resolution; }
