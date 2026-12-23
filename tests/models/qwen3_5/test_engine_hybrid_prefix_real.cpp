@@ -912,6 +912,21 @@ public:
 // ordinary request of the same shape afterwards publishes one, so the endpoint check is engaged. Both generate four
 // tokens: a request that ends at its first token ends inside its prompt, where its finish is a tap, not an endpoint.
 int exercise_decision_lanes(const char* artifact) {
+    // IC-D36: without a prefix cache, a capacity for every lane is more than the general lanes alone can use; the start
+    // failed at its end, where it only prices the decision lanes for its log.
+    {
+        infernix::EngineOptions uncached = hybrid_options(artifact, infernix::SpeculativeBackend::None, 4096, 0, 0);
+        uncached.context_cache.enabled   = false;
+        uncached.fast_path_candidates.clear(); // free-cache-resume needs the cache
+        uncached.max_concurrency         = 2;
+        uncached.decision_lanes          = 1;
+        uncached.kv_capacity             = infernix::KvCapacityPolicy::explicit_capacity(2 * 4096);
+        infernix::Engine engine          = infernix::test::start_engine(uncached);
+        if (engine.generate(engine.prepare_tokens(synthetic_tokens(300, 20)), greedy(4)).generated_token_ids.size() != 4) {
+            std::cerr << "decision-lanes: an Engine without a prefix cache did not answer\n";
+            return 1;
+        }
+    }
     infernix::EngineOptions options =
         hybrid_options(artifact, infernix::SpeculativeBackend::None, 16384, 1ULL << 30, 8);
     options.max_concurrency      = 3;

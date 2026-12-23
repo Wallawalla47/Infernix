@@ -1129,6 +1129,7 @@ models::qwen3_5::Frontend instance_frontend(const models::qwen3_5::Model& model,
          .vision_max_merged_tokens = options.vision_max_merged_tokens,
          .ngram_sources_enabled    = options.speculative.ngram_draft_tokens != 0,
          .ngram_archive_enabled    = options.speculative.ngram_archive_bytes != 0,
+         .thinking_budget_message  = options.thinking_budget_message,
          .loop_cd                  = model.config().text.loop && model.config().text.loop->contrasts(),
          .loop_max_passes          = model.config().text.loop ? model.config().text.loop->passes : 0U,
          .loop_default_passes      = model.config().text.loop ? model.config().text.loop->default_passes : 0U});
@@ -1209,6 +1210,13 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
     {
         const models::qwen3_5::FastPathConfiguration configuration = models::qwen3_5::fast_path_configuration(plan, options);
         (void)models::qwen3_5::select_fast_paths(configuration, options);
+        // The architecture alone does not say so (validate_engine_options): no sidecar's gate was fitted on or checked
+        // against the family's MoE models.
+        if (options.dynamic_ablation && std::holds_alternative<models::qwen3_5::MoeConfig>(plan.config().text.ffn)) {
+            throw std::invalid_argument("--dynamic-ablation on is not implemented for the Qwen3.5 family's MoE models "
+                                        "(Qwen3.6-35B-A3B, Qwen3.5-122B-A10B): leave it out to run the sidecar's cut on "
+                                        "every request (docs/ablate.md)");
+        }
         if (options.a8_activations && !models::qwen3_5::a8_activation_routes(configuration).any() && !dense_a8) {
             throw std::invalid_argument(
                 "--a8-activations: no 8-bit activation route applies to this artifact (it covers offloaded experts in "
@@ -1938,8 +1946,13 @@ ConstructedModel construct_model(EngineOptions& options, DeviceContext& device, 
         EngineOptions general   = options;
         general.max_concurrency = options.max_concurrency - options.decision_lanes;
         general.decision_lanes  = 0;
+        // Only the curves' minimum and step are read. An explicit capacity may be more than the general lanes can use
+        // alone (no prefix cache), which the planner refuses.
+        general.kv_capacity     = KvCapacityPolicy::automatic();
+        EngineOptions all       = options;
+        all.kv_capacity         = general.kv_capacity;
         const SequenceCapacityCurve with =
-            models::qwen3_5::make_sequence_planner(instance->parameters, device, options)
+            models::qwen3_5::make_sequence_planner(instance->parameters, device, all)
                 .capacity_curve();
         const SequenceCapacityCurve without =
             models::qwen3_5::make_sequence_planner(instance->parameters, device, general)
