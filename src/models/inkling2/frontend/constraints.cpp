@@ -19,24 +19,11 @@ namespace {
 
 using Json = nlohmann::ordered_json;
 
-// A marker's spelling: not UTF-8, so no byte-level rule matches it (constraints.h).
-constexpr char kMarkerSpelling[] = "\xff";
-
-[[noreturn]] void refuse_tools(const std::string& message, std::string pointer = {}) {
-    throw RequestError(RequestErrorKind::InvalidToolConstraint, message, std::move(pointer), RequestErrorSource::Tools);
-}
-
 // A call's JSON: {"name": NAME, "args": ARGS}, ARGS the strict tool's schema (its root an object) or any object.
 xgrammar::Grammar call_json(const DeclaredTool& tool) {
-    const std::string pointer = "/" + std::to_string(tool.declaration_index) + "/parameters";
-    try {
+    return tool_grammar(tool.name, tool.declaration_index, [&](const std::string& pointer) {
         Json args = Json{{"type", "object"}};
-        if (tool.strict) {
-            args = Json::parse(text::prepare_json_schema(tool.parameters));
-            if (!args.is_object() || args.value("type", Json()) != Json("object")) {
-                refuse_tools("tool '" + tool.name + "': a strict tool's parameters must be an object schema", pointer);
-            }
-        }
+        if (tool.strict) { args = Json::parse(strict_tool_schema(tool.name, tool.parameters, pointer)); }
         Json properties     = Json::object();
         properties["name"]  = Json{{"const", tool.name}};
         properties["args"]  = std::move(args);
@@ -48,22 +35,7 @@ xgrammar::Grammar call_json(const DeclaredTool& tool) {
         // Insignificant whitespace in runs of at most 32, as a JSON answer takes it (text/json_schema.cpp).
         return xgrammar::Grammar::FromJSONSchema(call.dump(), /*any_whitespace=*/true, std::nullopt, std::nullopt,
                                                  /*strict_mode=*/false, /*max_whitespace_cnt=*/32, false, false);
-    } catch (const RequestError& error) {
-        if (error.source() == RequestErrorSource::Tools) { throw; }
-        throw RequestError(error.kind(), "tool '" + tool.name + "': " + error.what(), pointer + error.pointer(),
-                           RequestErrorSource::Tools);
-    } catch (const xgrammar::JSONSchemaCompileError& error) {
-        const auto kind = error.kind == xgrammar::SchemaErrorType::kUnsupportedSchema ? RequestErrorKind::UnsupportedJsonSchema
-                          : error.kind == xgrammar::SchemaErrorType::kUnsatisfiableSchema
-                              ? RequestErrorKind::UnsatisfiableJsonSchema
-                              : RequestErrorKind::InvalidJsonSchema;
-        throw RequestError(kind, "tool '" + tool.name + "': " + error.what(), pointer + error.pointer,
-                           RequestErrorSource::Tools);
-    } catch (const xgrammar::LogFatalError& error) {
-        refuse_tools("tool '" + tool.name + "': " + error.what(), pointer);
-    } catch (const nlohmann::json::exception& error) {
-        refuse_tools("tool '" + tool.name + "': " + error.what(), pointer);
-    }
+    });
 }
 
 // One turn's grammar (constraints.h), built rule by rule.
@@ -182,55 +154,12 @@ std::vector<TokenId> grammar_markers(const OutputMarkers& m) {
 std::unique_ptr<text::GrammarCompiler> make_grammar_compiler(const text::Tokenizer& tokenizer,
                                                            const OutputMarkers& markers, std::vector<TokenId> eos,
                                                            std::size_t cache_bytes) {
-    std::vector<std::string> vocabulary(tokenizer.vocab_size());
-    for (std::size_t id = 0; id < vocabulary.size(); ++id) {
-        if (!tokenizer.is_valid_token(static_cast<TokenId>(id))) { continue; }
-        const auto decoded = tokenizer.decoded_token(static_cast<TokenId>(id));
-        if (!decoded.special) { vocabulary[id] = decoded.bytes; }
-    }
-    std::vector<TokenId> reserved = grammar_markers(markers);
-    for (const TokenId id : reserved) {
-        if (id < 0 || static_cast<std::size_t>(id) >= vocabulary.size()) {
-            throw std::invalid_argument("inkling2 grammar: a marker is outside the vocabulary");
-        }
-        vocabulary[static_cast<std::size_t>(id)] = kMarkerSpelling;
-    }
-    return std::make_unique<text::GrammarCompiler>(std::move(vocabulary), std::move(eos), cache_bytes,
-                                                   std::move(reserved));
+    return make_marker_grammar_compiler(tokenizer, grammar_markers(markers), std::move(eos), cache_bytes);
 }
 
 std::optional<ToolPolicy> select_tool_policy(const ToolNames* declared, const ToolChoice& choice, bool answer) {
-    const std::vector<DeclaredTool> none;
-    const std::vector<DeclaredTool>& tools = declared != nullptr ? declared->tools : none;
-    if (choice.allowed_names) {
-        for (const std::string& name : *choice.allowed_names) {
-            if (std::none_of(tools.begin(), tools.end(), [&](const DeclaredTool& t) { return t.name == name; })) {
-                refuse_tools("tool choice refers to undeclared tool: " + name);
-            }
-        }
-    }
-    const bool strict = std::any_of(tools.begin(), tools.end(), [](const DeclaredTool& t) { return t.strict; });
-    if (choice.mode == ToolChoiceMode::Auto && choice.parallel && !choice.allowed_names &&
-        choice.constraints == ToolConstraintMode::Automatic && !strict && !answer) {
-        return std::nullopt;
-    }
-    ToolPolicy policy;
-    policy.required = choice.mode == ToolChoiceMode::Required;
-    policy.parallel = choice.parallel;
-    policy.open     = declared != nullptr && declared->open && !choice.allowed_names && choice.mode != ToolChoiceMode::None;
-    if (choice.mode != ToolChoiceMode::None) {
-        for (const DeclaredTool& tool : tools) {
-            if (!choice.allowed_names || std::find(choice.allowed_names->begin(), choice.allowed_names->end(),
-                                                   tool.name) != choice.allowed_names->end()) {
-                policy.tools.push_back(tool);
-            }
-        }
-    }
-    if (policy.tools.empty()) {
-        if (policy.required) { refuse_tools("required tool choice has no callable tools"); }
-        if (tools.empty()) { return std::nullopt; } // nothing declared: the free route has no call to protect
-    }
-    return policy;
+    static const std::vector<DeclaredTool> none;
+    return models::select_tool_policy(declared != nullptr ? declared->tools : none, declared != nullptr && declared->open, choice, answer);
 }
 
 std::unique_ptr<text::GrammarSession> compile_turn_grammar(text::GrammarCompiler& compiler,
@@ -247,11 +176,7 @@ std::unique_ptr<text::GrammarSession> compile_turn_grammar(text::GrammarCompiler
         return compiler.compile_framed(*content, framing, mode);
     }
     if (tools == nullptr) { throw std::logic_error("inkling2 grammar: nothing to constrain"); }
-    if (calls && content && content->kind != OutputConstraintKind::JsonObject &&
-        content->kind != OutputConstraintKind::JsonSchema) {
-        throw RequestError(text::constraint_error_kind(content->kind),
-                           "active tools can be combined with JSON output constraints");
-    }
+    if (calls && content) { check_answer_beside_calls(*content); }
     Json identity{{"inkling2_tools", Json::array()},
                   {"required", tools->required},
                   {"parallel", tools->parallel},

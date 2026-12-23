@@ -19,6 +19,7 @@
 #include "infernix/types/basic.h"
 #include "infernix/types/request.h"
 #include "models/muse_glimmer/frontend/output_session.h"
+#include "models/tool_policy.h"
 #include "text/grammar.h"
 
 #include <cstddef>
@@ -35,18 +36,9 @@ namespace infernix::models::muse_glimmer {
 [[nodiscard]] std::unique_ptr<text::GrammarCompiler> make_grammar_compiler(const text::Tokenizer& tokenizer,
                                                                          std::vector<TokenId> eos, std::size_t cache_bytes);
 
-// The callable tools of one turn's constrained tool route.
-struct ToolPolicy {
-    std::vector<DeclaredTool> tools; // empty: the turn may call none
-    bool required = false;
-    bool parallel = true;
-    bool open     = false; // a call may also name a tool the request does not declare, with any arguments
-};
+using ToolPolicy = models::ToolPolicy<DeclaredTool>;
 
-// The tool route `choice` selects over `declared` (null: the prompt declares none), with a content constraint for the turn's
-// `answer` (whose grammar alone would leave no call): nullopt when the turn's calls are free.
-// Throws RequestError (InvalidToolConstraint) for a choice that names an undeclared tool, or a required choice with no
-// callable tool.
+// models::select_tool_policy over the prompt's tools; `declared` null: it declares none.
 [[nodiscard]] std::optional<ToolPolicy> select_tool_policy(const ToolDeclarations* declared, const ToolChoice& choice,
                                                            bool answer);
 
