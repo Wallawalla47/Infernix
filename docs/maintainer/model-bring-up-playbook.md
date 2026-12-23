@@ -512,8 +512,7 @@ does not create a configuration. Extend the affected harness early where coverag
 Before spending a GPU window on a speed idea, check the following records where available:
 
 - each design's rejected-alternatives table (checked in)
-- the local candidates list, `.local/improvement-candidates-2026-11-07.md` (§34 onwards hold the 35B-era items), and
-  the external review's tried-before list (§4)
+- the newest local candidates list, `.local/improvement-candidates-<date>.md`: its open rows and its "Tried before" record
 
 **Exit:** the census is complete, with every row assigned (reuse / register / tune / build) and every literal key
 listed.

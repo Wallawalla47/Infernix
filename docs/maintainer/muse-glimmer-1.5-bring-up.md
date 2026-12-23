@@ -52,7 +52,8 @@ Decoding uses width 1. A round that chooses its drafts uses rows of four columns
 one lane; a fixed `--draft-tokens N` uses width N + 1. The graph is in two parts, so the GPU starts the first two layers while the host
 launches the rest (`CallGraph`).
 
-A prompt runs in calls of 2,048 tokens, or of 1,024 while other requests are active, so they wait less for their next token. Short
+A prompt runs in calls of 2,048 tokens, beside other requests too (a Program can take 1,024 there, `ProgramSpec::shared_chunk`; a server
+starts without it until it is measured, IC-D38). Short
 prompts, or short ends of cached ones, share one call (`prefill_joins`), decisions (`/v1/decide`) among them: up to 64 tokens a lane, or 256
 where they end before position 2,112, so that the ring overwrites nothing. A lane's tokens fill as many short rows as they need and only its
 last row is padded (`program/prompt_group.h`): seven tails of 8 tokens beside one of 64 are 120 columns, not 512. Each request has a readout

@@ -44,8 +44,9 @@ use the same architecture, binding and execution path. It also implements `Qwen4
 (Qwen3.8-Flash-Next, model family `qwen4`), whose routed experts are offloaded to host memory or
 the SSD behind a VRAM expert cache; the same family reads `Qwen4MoeForCausalLM` (Qwen4-35B-A3B), whose
 routed experts stay resident in VRAM when they fit; `Inkling2LoopForCausalLM` (Inkling 2 Mini, model family
-`inkling2_loop`), which stays resident in VRAM; and `MuseGlimmerForConditionalGeneration` (Muse Glimmer 1.5 30B, model
-family `muse_glimmer`), which does too. The implementation targets `sm_120a` and is tuned on
+`inkling2_loop`), which stays resident in VRAM; `MuseGlimmerForConditionalGeneration` (Muse Glimmer 1.5 30B, model
+family `muse_glimmer`), which does too; and `MistralLarge5ForCausalLM` (Mistral 5 Nano 95B, model family `mistral5`), whose
+routed experts are offloaded to host memory or the SSD. The implementation targets `sm_120a` and is tuned on
 NVIDIA GeForce RTX 5090.
 
 Generation uses one GPU, one resident model, one to eight resident execution lanes fixed at startup,

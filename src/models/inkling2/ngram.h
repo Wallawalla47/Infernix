@@ -1,7 +1,7 @@
 #pragma once
 
-// The n-gram archive type the EngineCore names (EngineOptions::speculative.ngram_archive_bytes). Inkling 2 has no
-// n-gram drafting: normalize_inkling2_options keeps the archive's bytes 0, so the Engine never constructs one and
+// The n-gram archive type the EngineCore names (EngineOptions::speculative.ngram_archive_bytes). Inkling 2 drafts copies
+// and trees from its own request only, without an archive: normalize_inkling2_options keeps the archive's bytes 0, so the Engine never constructs one and
 // PreparedPrompt::bind_ngram binds nothing.
 
 #include "infernix/types/basic.h"
