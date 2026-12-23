@@ -135,10 +135,16 @@ void Launcher::absorb_metrics(const Json& metrics) {
             counted_order_.push_back(seen);
             const std::optional<std::uint64_t> id = activity_of(row);
             // An attached server also has the requests it served before the launcher attached and those that reach it
-            // directly: only the launcher's own count. A row of an earlier launcher session carries a launcher-<n> too
-            // (the ids start at 1 again), so the id must be one given since the attach: the first reading marks those
-            // rows as seen, before this session's ids can reach theirs.
-            if (snapshot.attached && (!id || *id < attached_from_activity_ || *id >= next_activity_)) { continue; }
+            // directly: only the launcher's own count, those with an id given since the attach. A row of an earlier
+            // launcher session can carry the same id (they start at 1 again, and a request may wait for the attach to
+            // finish), but it ended before the attach was asked for.
+            if (snapshot.attached) {
+                const double ended = row.value("time", 0.0) * 1000.0;
+                if (!id || *id < attached_from_activity_ || *id >= next_activity_ ||
+                    (ended > 0.0 && ended < static_cast<double>(attached_since_))) {
+                    continue;
+                }
+            }
             sample.t = static_cast<std::int64_t>(row.value("time", 0.0) * 1000.0);
             if (sample.t == 0) { sample.t = now_ms(); }
             const std::string finish = row.value("finish", "");

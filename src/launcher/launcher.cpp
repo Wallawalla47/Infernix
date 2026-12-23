@@ -939,6 +939,7 @@ std::string Launcher::attach_server(int port, const std::filesystem::path& log_f
         attach_specs_[spec.model_key]   = spec;
         attach_entries_[spec.model_key] = entry;
         std::uint64_t first_activity = 0;
+        const std::int64_t since     = now_ms();
         {
             std::lock_guard activity(activity_mutex_);
             first_activity = next_activity_;
@@ -951,6 +952,7 @@ std::string Launcher::attach_server(int port, const std::filesystem::path& log_f
         }
         std::lock_guard activity(activity_mutex_);
         attached_from_activity_ = first_activity;
+        attached_since_         = since;
     }
     event("info", "model", "attach to the infernix-serve on " + where + " (" + alias + ") requested from the launcher",
           {{"model_key", spec.model_key}, {"port", port}});

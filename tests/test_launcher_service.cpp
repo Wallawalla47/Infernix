@@ -239,13 +239,13 @@ public:
     StandIn(const StandIn&)            = delete;
     StandIn& operator=(const StandIn&) = delete;
 
-    // A finished request: 10 prompt and 5 output tokens.
-    void add_row(const Json& proxy_id) {
+    // A finished request with 5 output tokens.
+    void add_row(const Json& proxy_id, int prompt_tokens = 10) {
         std::lock_guard lock(mutex_);
         rows_.push_back({{"id", rows_.size() + 1},
                          {"time", static_cast<double>(now_ms()) / 1000.0},
                          {"finish", "stop"},
-                         {"prompt_tokens", 10},
+                         {"prompt_tokens", prompt_tokens},
                          {"output_tokens", 5},
                          {"proxy_id", proxy_id}});
     }
@@ -398,6 +398,18 @@ void test_a_load_is_not_a_pending_switch() {
     fs::remove_all(data, ignored);
 }
 
+// The requests and prompt tokens in Usage, and the client of each of its rows.
+Json counted(const Service& service) {
+    Json total      = {{"requests", 0}, {"prompt_tokens", 0}, {"clients", Json::array()}};
+    const Json rows = service.get("/launcher/api/usage").body["rows"];
+    for (const Json& row : rows) {
+        total["requests"]      = total["requests"].get<int>() + row["requests"].get<int>();
+        total["prompt_tokens"] = total["prompt_tokens"].get<int>() + row["prompt_tokens"].get<int>();
+        total["clients"].push_back(row["client"]);
+    }
+    return total;
+}
+
 // IC-D22: of an attached server's requests, Usage counts those the launcher sent it, once: not those it served before
 // the attach (also not again after a restart of the launcher), nor those that reach it directly.
 void test_usage_of_an_attached_server() {
@@ -407,16 +419,6 @@ void test_usage_of_an_attached_server() {
         server.add_row(nullptr);
         server.add_row("launcher-1"); // an earlier launcher session's, whose ids started at 1 as well
         server.add_row("launcher-2");
-        const auto counted = [](const Service& service) {
-            Json total = {{"requests", 0}, {"prompt_tokens", 0}, {"clients", Json::array()}};
-            const Json rows = service.get("/launcher/api/usage").body["rows"];
-            for (const Json& row : rows) {
-                total["requests"]      = total["requests"].get<int>() + row["requests"].get<int>();
-                total["prompt_tokens"] = total["prompt_tokens"].get<int>() + row["prompt_tokens"].get<int>();
-                total["clients"].push_back(row["client"]);
-            }
-            return total;
-        };
         {
             Service service(data, Json::object());
             check(attach(service, server) && server.read_again(), "the launcher attaches and reads the server's rows");
@@ -435,6 +437,36 @@ void test_usage_of_an_attached_server() {
         Service again(data, Json::object());
         check(attach(again, server) && server.read_again(), "a new launcher attaches to the same server");
         check(counted(again)["requests"] == 2, "IC-D22: nothing is counted a second time, got " + counted(again).dump());
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
+// IC-D22: a request that waits for the attach takes its id before the first reading, which can hold an earlier
+// session's row with the same id: that row is not taken for the request.
+void test_usage_of_a_request_that_waited_for_the_attach() {
+    const fs::path data = fresh_dir("infernix-launcher-service-usage-early");
+    {
+        StandIn server;
+        server.add_row("launcher-1", 1000);
+        std::this_thread::sleep_for(20ms);
+        server.healthy_answers = 1;
+        Service service(data, Json::object());
+        check(service.post("/launcher/api/attach", {{"port", server.port()}}).status == 200, "the attach is accepted");
+        check(wait_until([&] { return service.get("/launcher/api/instance").body.value("state", "") == "starting"; }),
+              "it is starting");
+        int status = 0;
+        std::thread early([&] {
+            status = service.post("/v1/chat/completions", {{"model", StandIn::kModel}, {"messages", Json::array()}}).status;
+        });
+        const bool waits = wait_until([&] { return service.get("/launcher/api/instance").body.value("waiting", 0) == 1; });
+        server.healthy_answers = -1;
+        early.join();
+        check(waits && status == 200, "a request waits for the attach and is served");
+        check(server.read_again(), "the rows are read");
+        const Json after = counted(service);
+        check(after["requests"] == 1 && after["prompt_tokens"] == 10,
+              "IC-D22: the request counts, the earlier session's row with its id does not, got " + after.dump());
     }
     std::error_code ignored;
     fs::remove_all(data, ignored);
@@ -539,6 +571,7 @@ int main() {
         {"new configuration", test_new_configuration_from_the_defaults},
         {"loading", test_a_load_is_not_a_pending_switch},
         {"usage", test_usage_of_an_attached_server},
+        {"usage of an early request", test_usage_of_a_request_that_waited_for_the_attach},
         {"cors", test_relayed_answers_have_one_cors_origin},
         {"restore defaults", test_restore_defaults_lists_again},
         {"remote management", test_remote_management_opens_with_a_restart},
