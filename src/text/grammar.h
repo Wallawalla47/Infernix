@@ -76,6 +76,8 @@ public:
     void prepare();
     // A reading at the grammar's start that has read `prefix` (the grammar must admit it).
     [[nodiscard]] std::unique_ptr<Matcher> matcher(std::string_view prefix);
+    // The same, or null when the grammar does not admit `prefix`.
+    [[nodiscard]] std::unique_ptr<Matcher> try_matcher(std::string_view prefix);
     // How the grammar was obtained (as ConstraintObservation::cache), and its token-mask compile's time once a
     // deferred compile was taken up (0 for a synchronous one, which is part of prepare, and for one another request
     // ran).

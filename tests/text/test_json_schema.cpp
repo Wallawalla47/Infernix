@@ -122,6 +122,46 @@ void reference_bound_and_oneof_fixes(infernix::text::GrammarCompiler& compiler) 
           "a oneOf of a bounded string and null was refused or mis-bounded");
 }
 
+// IC-D15: an optional property, an additional one or a repeated item that admits no value is no alternative: no text the
+// masks allow leads to a state that nothing but blanks can follow. Walks every allowed byte of a small alphabet to a fixed depth.
+void no_dead_ends(infernix::text::GrammarCompiler& compiler) {
+    const std::string alphabet = "{}[]\",: abct1";
+    const auto walk = [&](const char* source, std::string_view goal) {
+        const auto visit = [&](auto&& self, const std::string& prefix, int depth) -> void {
+            auto here = compiler.compile(Constraint::json_schema(source), {}, {});
+            std::vector<std::uint32_t> words(here->mask_words());
+            for (const char byte : prefix) {
+                here->accept(static_cast<unsigned char>(byte));
+                here->confirm();
+            }
+            // Blanks alone are a dead end too: the value they stand before can never be written.
+            bool goes_on = here->masks({}, words) == 0;
+            if (goes_on) {
+                for (const char blank : std::string_view(" \n\r\t")) { words[blank / 32] &= ~(1U << (blank % 32)); }
+                goes_on = std::any_of(words.begin(), words.end(), [](std::uint32_t word) { return word != 0; });
+            }
+            if (!goes_on) { throw std::runtime_error("no value can follow " + prefix + " under " + source); }
+            if (depth == 0) { return; }
+            const std::vector<std::uint32_t> allowed = words;
+            for (const unsigned char byte : alphabet) {
+                if (byte != ' ' && (allowed[byte / 32] >> (byte % 32) & 1U) != 0) { self(self, prefix + static_cast<char>(byte), depth - 1); }
+            }
+        };
+        visit(visit, "{", 7);
+        check(accepts(compiler, Constraint::json_schema(source), std::string(goal)), "a schema with a dead alternative lost its values");
+    };
+    walk(R"({"type":"object","properties":{"a":{"type":"integer"},"b":false},"additionalProperties":false})", R"({"a":1})");
+    walk(R"({"type":"object","properties":{"b":false,"a":{"type":"integer"}},"required":["a"],"additionalProperties":false})", R"({"a":1})");
+    walk(R"({"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"string","minLength":2,"maxLength":1}},"additionalProperties":false})",
+         R"({"a":1})");
+    walk(R"({"allOf":[{"type":"object","properties":{"a":{"type":"integer"}},"additionalProperties":false},{"properties":{"b":{"type":"string"}}}]})",
+         R"({"a":1})");
+    walk(R"({"type":"object","properties":{"a":{"type":"integer"}},"additionalProperties":{"type":"string","minLength":2,"maxLength":1}})",
+         R"({"a":1})");
+    walk(R"({"type":"object","properties":{"a":{"type":"object","properties":{"b":false},"additionalProperties":false}},"additionalProperties":false})",
+         R"({"a":{}})");
+}
+
 void dense_length_masks() {
     std::vector<std::string> vocabulary{"\"", "a\"", "aa\"", "aaaa\"", "\"a"};
     for (char a = 'a'; a <= 'z'; ++a)
@@ -271,6 +311,7 @@ int main(int argc, char** argv) {
             contracts(compiler);
             length_boundaries(compiler);
             reference_bound_and_oneof_fixes(compiler);
+            no_dead_ends(compiler);
             dense_length_masks();
             std::cout << "JSON/schema CPU contracts passed\n";
         }

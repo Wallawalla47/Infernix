@@ -166,8 +166,11 @@ bool HasMultipleInRange(int64_t start, int64_t end, int64_t multiple_of) {
 constexpr const char* kUnsupportedOneOfMessage = "oneOf requires provably disjoint branches";
 
 // A schema can contain impossible branches while still admitting values. Check the final
-// grammar, including recursive references, before accepting an entirely empty output language.
-bool HasProductiveRoot(const Grammar& grammar) {
+// grammar, including recursive references, before accepting an entirely empty output language, and
+// take the alternatives that admit nothing out of it: the masks would let the model write their
+// first bytes (an optional property's name), after which no token is legal. A grammar without such
+// alternatives is left as it is.
+bool PruneUnproductive(Grammar& grammar) {
   using Type = Grammar::Impl::GrammarExprType;
   std::vector<bool> expressions(grammar->NumGrammarExprs(), false);
   std::vector<bool> rules(grammar->NumRules(), false);
@@ -223,7 +226,23 @@ bool HasProductiveRoot(const Grammar& grammar) {
       }
     }
   }
-  return rules[grammar->GetRootRuleId()];
+  if (!rules[grammar->GetRootRuleId()]) return false;
+  for (int i = 0; i < grammar->NumGrammarExprs(); ++i) {
+    if (!expressions[i]) continue; // nothing productive refers to it once this loop is done
+    const auto expr = grammar->GetGrammarExpr(i);
+    // An expression's words are its type, its length, then its data.
+    auto* words = const_cast<int32_t*>(expr.data) - 2;
+    if (expr.type == Type::kChoices) {
+      const auto* end = std::remove_if(
+          words + 2, words + 2 + expr.size(), [&](int child) { return !expressions[child]; }
+      );
+      words[1] = static_cast<int32_t>(end - (words + 2));
+    } else if (expr.type == Type::kRepeat && !rules[expr[0]]) {
+      words[0] = static_cast<int32_t>(Type::kEmptyStr); // none of at least zero
+      words[1] = 0;
+    }
+  }
+  return true;
 }
 
 bool IsSchemaAnnotationKey(const std::string& key) {
@@ -1807,7 +1826,7 @@ Grammar JSONSchemaConverter::Convert(const SchemaSpecPtr& spec) {
     builder_.UpdateRuleBody(root_rule_id, GenerateFromSpec(spec, root_rule_name));
   }
   auto grammar = builder_.Get(root_rule_id);
-  if (!HasProductiveRoot(grammar)) {
+  if (!PruneUnproductive(grammar)) {
     throw JSONSchemaCompileError(SchemaErrorType::kUnsatisfiableSchema,
                                  "schema cannot accept any value");
   }

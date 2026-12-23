@@ -709,6 +709,24 @@ void values_grammar() {
     require(!accepts(compiled, *strict, parameters({{"c", "\"1\""}})), "a string was taken for an integer");
     require(!accepts(compiled, *strict, parameters({{"b", "7"}})), "a strict call closed without a required parameter");
 
+    // IC-D15: optional parameters that admit no value are never named (after their name no token was legal and the
+    // request failed), and the calls without them stay whole. Each reachable state of the walk has a legal token.
+    const Json dead{{"type", "object"},
+                    {"properties",
+                     {{"a", {{"type", "integer"}}},
+                      {"never", false},
+                      {"empty", {{"type", "string"}, {"minLength", 2}, {"maxLength", 1}}},
+                      {"c", {{"type", "integer"}}}}},
+                    {"required", {"c"}},
+                    {"additionalProperties", false}};
+    const auto without = contract(dead, true);
+    require(accepts(compiled, *without, parameters({{"a", "1"}, {"c", "2"}})) && accepts(compiled, *without, parameters({{"c", "2"}})),
+            "a strict call beside parameters without a value was refused");
+    const std::string named = "<tool_call>\n<function=call>\n<parameter=";
+    const auto names        = mask(*without, named);
+    require(allowed(names, 'a') && allowed(names, 'c') && !allowed(names, 'n') && !allowed(names, 'e'),
+            "a strict call could name a parameter that admits no value");
+
     // The observation's cache access covers the values grammar: a request whose session grammar another request
     // compiles (or compiled) but whose values grammar is new built a grammar.
     auto fresh          = compiler();

@@ -543,12 +543,16 @@ ConstraintCacheAccess GrammarPart::cache() const noexcept { return impl_->cache;
 
 double GrammarPart::compile_seconds() const noexcept { return impl_->seconds; }
 
-std::unique_ptr<GrammarPart::Matcher> GrammarPart::matcher(std::string_view prefix) {
+std::unique_ptr<GrammarPart::Matcher> GrammarPart::try_matcher(std::string_view prefix) {
     auto impl = std::make_unique<Matcher::Impl>(Matcher::Impl{xgrammar::GrammarMatcher(impl_->ready()), impl_->vocabulary});
-    if (!prefix.empty() && !impl->matcher.AcceptString(std::string(prefix))) {
-        throw std::logic_error("a grammar part does not admit its reading's prefix");
-    }
+    if (!prefix.empty() && !impl->matcher.AcceptString(std::string(prefix))) { return nullptr; }
     return std::unique_ptr<Matcher>(new Matcher(std::move(impl)));
+}
+
+std::unique_ptr<GrammarPart::Matcher> GrammarPart::matcher(std::string_view prefix) {
+    auto matcher = try_matcher(prefix);
+    if (!matcher) { throw std::logic_error("a grammar part does not admit its reading's prefix"); }
+    return matcher;
 }
 
 GrammarPart::Matcher::Matcher(std::unique_ptr<Impl> impl) : impl_(std::move(impl)) {}

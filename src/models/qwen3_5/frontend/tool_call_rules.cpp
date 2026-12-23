@@ -399,6 +399,7 @@ private:
     };
 
     static constexpr std::int32_t kNoMatcher = -1;
+    static constexpr std::int32_t kNoValue   = -2; // the values grammar admits no value of the parameter
 
     // The current call's names: a token read for a mask reads the committed ones and keeps its own additions.
     struct Names {
@@ -509,7 +510,7 @@ private:
         if (shape.strict) {
             const auto [begin, end] = shape.window(cursor.previous);
             for (std::size_t at = begin; at < end; ++at) {
-                if (visit(shape.parameters[at])) { return true; }
+                if (has_value(shape, at) && visit(shape.parameters[at])) { return true; }
             }
             return false;
         }
@@ -520,6 +521,26 @@ private:
             return false;
         }
         return true;
+    }
+
+    // Whether a strict call's parameter can take a value. An optional one whose schema admits none (`false`, or a
+    // conjunction that contradicts itself) is never named: after its name no token would be legal. A required one always
+    // can (the tool's schema would admit no call, and the request is refused).
+    bool has_value(const CallShape& shape, std::size_t at) const {
+        if (!shape.constrained[at] || shape.next_required[at] == at) { return true; }
+        return start_matcher(static_cast<std::size_t>(&shape - shapes_->data()), at) != kNoValue;
+    }
+
+    // The slot of the matcher that read `<function=T>\n<parameter=P>`, made on its first use, or kNoValue.
+    std::int32_t start_matcher(std::size_t tool, std::size_t parameter) const {
+        std::int32_t& start = starts_[tool][parameter];
+        if (start == kNoMatcher) {
+            const CallShape& shape = (*shapes_)[tool];
+            auto matcher = values_->try_matcher(std::string(kFunctionOpen) + shape.name + ">\n" + std::string(kParameterOpen) +
+                                                shape.parameters[parameter] + ">");
+            start = matcher ? hold(std::move(matcher), false) : kNoValue;
+        }
+        return start;
     }
 
     // Whether the call may close: a strict call has given every required parameter.
@@ -632,13 +653,8 @@ private:
     void start_value(Cursor& cursor, Feed& feed) {
         const auto tool       = static_cast<std::size_t>(cursor.shape - shapes_->data());
         const auto parameter  = static_cast<std::size_t>(cursor.parameter);
-        std::int32_t& start   = starts_[tool][parameter];
-        if (start == kNoMatcher) {
-            const CallShape& shape = (*shapes_)[tool];
-            start = hold(values_->matcher(std::string(kFunctionOpen) + shape.name + ">\n" + std::string(kParameterOpen) +
-                                          shape.parameters[parameter] + ">"),
-                         false);
-        }
+        const auto start      = start_matcher(tool, parameter);
+        if (start == kNoValue) { throw std::logic_error("a tool call named a parameter that admits no value"); }
         const bool fed = feed.live && std::any_of(feed.log->begin(), feed.log->end(),
                                                   [&](const Step& step) { return step.slot == start; });
         if (feed.live && !fed) {
@@ -659,7 +675,7 @@ private:
     }
 
     // A matcher in a free slot; `forked`: a value's own (released at confirm() once no state holds it).
-    std::int32_t hold(std::unique_ptr<text::GrammarPart::Matcher> matcher, bool forked) {
+    std::int32_t hold(std::unique_ptr<text::GrammarPart::Matcher> matcher, bool forked) const {
         std::size_t slot = 0;
         while (slot < matchers_.size() && matchers_[slot]) { ++slot; }
         if (slot == matchers_.size()) {
@@ -864,14 +880,15 @@ private:
     std::vector<std::int32_t> ends_;
     std::string rest_;
     // The values grammar (null without a value it reads); its matchers in slots: per tool and parameter the one that
-    // read `<function=T>\n<parameter=P>` (kNoMatcher until a value or a reading needs it), and each value's fork.
+    // read `<function=T>\n<parameter=P>` (kNoMatcher until a name, a value or a reading needs it, kNoValue without
+    // one), and each value's fork. Mutable: a reading that only asks which names may follow makes them too.
     std::shared_ptr<text::GrammarPart> values_;
     // The JSON answer's grammar beside the calls (null without one) and its matcher's slot (-1 until its first use).
     std::shared_ptr<text::GrammarPart> body_;
     std::int32_t body_slot_ = -1;
-    std::vector<std::vector<std::int32_t>> starts_;
-    std::vector<std::unique_ptr<text::GrammarPart::Matcher>> matchers_;
-    std::vector<bool> forked_;
+    mutable std::vector<std::vector<std::int32_t>> starts_;
+    mutable std::vector<std::unique_ptr<text::GrammarPart::Matcher>> matchers_;
+    mutable std::vector<bool> forked_;
     // The matcher steps of the tokens accepted since the last confirm, and of the reading in progress.
     std::vector<Step> log_;
     std::vector<Step> trial_;
