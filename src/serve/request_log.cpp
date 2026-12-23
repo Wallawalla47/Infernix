@@ -113,6 +113,8 @@ std::string tool_choice_name(const ToolChoice& choice) {
         return "auto";
     case ToolChoiceMode::None:
         return "none";
+    case ToolChoiceMode::Required:
+        return "required"; // a named tool and Anthropic's `any` and `tool` too
     }
     return "unknown";
 }
@@ -138,6 +140,8 @@ const char* kv_cache_json_name(infernix::KvCacheStorage storage) {
         return "k4v2";
     case infernix::KvCacheStorage::Bf16Packed:
         return "bf16p";
+    case infernix::KvCacheStorage::Fp8Blocked:
+        return "fp8-blocked";
     }
     return "unknown";
 }
