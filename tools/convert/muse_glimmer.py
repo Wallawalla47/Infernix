@@ -1,4 +1,9 @@
-"""Pinned Muse Glimmer 1.5 30B BF16 text import. No text arithmetic is performed here."""
+"""Muse Glimmer 1.5 30B with 8-bit text weights, quantized from Meta's pinned BF16 release.
+
+Every text matrix is stored as signed bytes with one FP16 scale per 128 inputs (q8_g128_fp16, absmax scales); the token
+embedding and the norms keep their BF16 words. The vision tower and the DFlash2 drafter come from Meta's NVFP4 releases
+(muse_glimmer_vision.py, muse_glimmer_assistant.py). Other modules use this one's checks of the shared release files.
+"""
 
 from __future__ import annotations
 
@@ -9,6 +14,7 @@ import os
 import struct
 from pathlib import Path
 
+from .methods import grouped_absmax
 from .model import Model, Parameter
 from .resources import strict_json, token_domain
 from .sources.safetensors import SafetensorsSource, tensor_source
@@ -17,7 +23,8 @@ from .sources.safetensors import SafetensorsSource, tensor_source
 ARCHITECTURE = "MuseGlimmerForConditionalGeneration"
 MODEL_TYPE = "muse_glimmer"
 TEXT_TYPE = "muse_glimmer_text"
-RECIPE = "muse_glimmer_1_5_bf16"
+RECIPE = "muse_glimmer_1_5_int8"
+PRECISION = "q8_g128_fp16"  # weight_precision: the text matrices' format
 SOURCE_REPO = "meta-models/Muse-Glimmer-1.5-30B"
 SOURCE_REVISION = "4bc2b4050e6e7ea0d989131dbe55d7eb5b1a72aa"
 SCHEMA_VERSION = 1
@@ -105,7 +112,7 @@ def _same_type_value(value, wanted) -> bool:
 def text_config(config: Mapping) -> dict:
     if "quantization_config" in config:
         raise ValueError("Muse Glimmer: expected BF16, not a quantized release")
-    return _architecture_text_config(config, precision="bf16", revision=SOURCE_REVISION)
+    return _architecture_text_config(config, precision=PRECISION, revision=SOURCE_REVISION)
 
 
 def _architecture_text_config(config: Mapping, *, precision: str, revision: str) -> dict:
@@ -208,6 +215,11 @@ def _text_specs(config: Mapping):
             yield p + "mlp/" + role, f"{source}mlp.{role}_proj.weight", shape, p + use
 
 
+def _quantized(logical: str, shape: tuple[int, ...]) -> bool:
+    """The embedding stays BF16: a token reads one row of it, from RAM, so its precision costs neither time nor VRAM."""
+    return len(shape) == 2 and logical != "text/token_embedding"
+
+
 def _add_weights(model: Model, base: SafetensorsSource) -> None:
     config = model.config
     specs = tuple(_text_specs(config))
@@ -221,7 +233,7 @@ def _add_weights(model: Model, base: SafetensorsSource) -> None:
         if info.dtype != "BF16" or info.shape != shape or info.bytes != 2 * prod(shape):
             raise ValueError(f"{name}: expected BF16 {shape}, got {info.dtype} {info.shape} ({info.bytes} B)")
         model.add(Parameter(logical, shape, tensor_source(base, name, shape), inputs=(use,) if use else ()))
-        model.required_formats[logical] = "bf16"
+        model.required_formats[logical] = PRECISION if _quantized(logical, shape) else "bf16"
     _set_text_groups(model)
 
 
@@ -270,7 +282,7 @@ def verify_shards_and_provenance(root: Path) -> dict:
     pinned_shards = {_shard_name(index): pin for index, pin in enumerate(_SHARDS, 1)}
     files.update(_verify_shards(root, pinned_shards, SOURCE_REVISION))
     return {"repository": SOURCE_REPO, "revision": SOURCE_REVISION, "files": files,
-            "transforms": ["bf16_identity", "qkvg_row_pack", "ffn_gate_up_row_pack"]}
+            "transforms": ["bf16_embedding_and_norm_identity", "q8_g128_absmax", "qkvg_row_pack", "ffn_gate_up_row_pack"]}
 
 
 def _verify_shards(root: Path, pins: Mapping[str, tuple[int, str]], revision: str) -> dict:
@@ -295,6 +307,11 @@ def _verify_shards(root: Path, pins: Mapping[str, tuple[int, str]], revision: st
 
 
 def configure_recipe(model, recipe, sources):
-    """The default selections are BF16 direct copies with A16Only; no approximation permitted."""
-    if model.config.get("architectures") != [ARCHITECTURE] or model.config.get("weight_precision") != "bf16":
-        raise ValueError(f"{RECIPE} requires the pinned Muse Glimmer 1.5 30B BF16 text release")
+    """The text's formats. Its Uses permit 8-bit activations, which only --a8-activations runs, in prompts."""
+    if model.config.get("architectures") != [ARCHITECTURE] or model.config.get("weight_precision") != PRECISION:
+        raise ValueError(f"{RECIPE} requires the pinned Muse Glimmer 1.5 30B BF16 release")
+    for group in model.required_groups:
+        recipe.group(group)
+    for name, parameter in model.parameters.items():
+        if name.startswith("text/") and _quantized(name, parameter.shape):
+            recipe.assign(name, format=PRECISION, layout="row_split_k128_v1", method=grouped_absmax, activation_policy="AllowA8")

@@ -1179,10 +1179,11 @@ def mistral5_nano(model, recipe, sources):
         assign_mtp(model, recipe)
 
 
-def muse_glimmer_1_5_nvfp4(model, recipe, sources):
-    """The release's NVFP4 text, and its vision tower and DFlash2 drafter when converted with it."""
+def muse_glimmer_1_5(model, recipe, sources):
+    """Meta's NVFP4 text or the BF16 one in 8 bits, and the vision tower and DFlash2 drafter when converted with it."""
 
-    muse_glimmer_nvfp4.configure_recipe(model, recipe, sources)
+    release = muse_glimmer if model.config["weight_precision"] == muse_glimmer.PRECISION else muse_glimmer_nvfp4
+    release.configure_recipe(model, recipe, sources)
     if "vision" in model.components:
         muse_glimmer_vision.configure_recipe(model, recipe, sources)
     if "dflash2" in model.components:
@@ -1190,8 +1191,8 @@ def muse_glimmer_1_5_nvfp4(model, recipe, sources):
 
 
 RECIPES = {
-    muse_glimmer.RECIPE: muse_glimmer.configure_recipe,
-    muse_glimmer_nvfp4.RECIPE: muse_glimmer_1_5_nvfp4,
+    muse_glimmer.RECIPE: muse_glimmer_1_5,
+    muse_glimmer_nvfp4.RECIPE: muse_glimmer_1_5,
     muse_glimmer_assistant.RECIPE: muse_glimmer_assistant.configure_recipe,
     "inkling2_mini": inkling2_mini,
     "mistral5_nano": mistral5_nano,

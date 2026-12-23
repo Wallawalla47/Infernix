@@ -13,7 +13,7 @@ from math import prod
 from pathlib import Path
 from typing import Iterator
 
-from . import muse_glimmer_nvfp4 as target_release
+from . import muse_glimmer as int8_release, muse_glimmer_nvfp4 as target_release
 from .methods import import_encoded
 from .model import Model, Parameter
 from .muse_glimmer import _checked_small_file, _load_resources, _verify_shards
@@ -90,12 +90,15 @@ def _external_weight_lineage(target):
 
 
 def companion_config(raw, target):
+    """The drafter's config for a text of either release. Only the NVFP4 text's, whose drafter may be a file of its own, names
+    the source of the embedding and head it borrows; beside the 8-bit text it is always the same file's."""
+    release = int8_release if target.get("weight_precision") == int8_release.PRECISION else target_release
     _check_record(raw, _STATIC | _GEOMETRY, "config")
     _check_record(raw.get("dflash_config"), _DRAFT, "dflash_config")
     _check_record(raw.get("quantization_config"), _POLICY | {"quant_method": "modelopt"}, "quantization_config")
     _check_record(target, {"architectures": [target_release.ARCHITECTURE], "model_type": "muse_glimmer_text",
-                           "schema_version": 1, "weight_precision": target_release.PRECISION,
-                           "source_revision": target_release.SOURCE_REVISION,
+                           "schema_version": 1, "weight_precision": release.PRECISION,
+                           "source_revision": release.SOURCE_REVISION,
                            "hidden_size": raw["hidden_size"], "num_hidden_layers": raw["num_target_layers"],
                            "vocab_size": raw["vocab_size"]}, "target_config")
     return {
@@ -106,7 +109,7 @@ def companion_config(raw, target):
         "dflash_config": {**raw["dflash_config"], "final_logit_softcapping": 0.0,
                           "selector_softcap_mode": "before_correction"},
         "target_config": {name: target[name] for name in TARGET_FIELDS},
-        "external_weight_lineage": _external_weight_lineage(target),
+        **({"external_weight_lineage": _external_weight_lineage(target)} if release is target_release else {}),
     }
 
 
@@ -180,7 +183,11 @@ def _checked_release(base: SafetensorsSource, draft: SafetensorsSource):
         for key in binding["source"]:
             if target_index["weight_map"].get(key) != _EXTERNAL_SHARD:
                 raise ValueError(f"Muse Glimmer assistant: mismatched external target tensor identity for {key}")
+    return target, *_checked_draft(target, draft)
 
+
+def _checked_draft(target, draft: SafetensorsSource):
+    """Checks the drafter's metadata and shard; returns its config for the text config ``target``, and the files."""
     root = Path(draft.root)
     raw = _pinned_json(root, "config.json")
     if raw != draft.config:
@@ -202,7 +209,7 @@ def _checked_release(base: SafetensorsSource, draft: SafetensorsSource):
         info = draft.describe(name)
         if (info.dtype, info.shape, info.bytes) != (dtype, shape, width * prod(shape)):
             raise ValueError(f"Muse Glimmer assistant: {name}: expected {dtype} {shape}, got {info.dtype} {info.shape}")
-    return target, config, verified
+    return config, verified
 
 
 def _add_weights(model: Model, draft: SafetensorsSource, config) -> None:
@@ -233,8 +240,11 @@ def _provenance(verified) -> dict:
 
 
 def add_drafter(model: Model, base: SafetensorsSource, draft: SafetensorsSource) -> dict:
-    """Adds the drafter to the text model ``muse_glimmer_nvfp4.build_model`` made; returns its provenance."""
-    _, config, verified = _checked_release(base, draft)
+    """Adds the drafter to the text model made from ``base``; returns its provenance."""
+    if model.config["weight_precision"] == int8_release.PRECISION:
+        config, verified = _checked_draft(model.config, draft)
+    else:
+        _, config, verified = _checked_release(base, draft)
     model.components["dflash2"] = {"config": config, "target": "text"}
     head = model.parameters["text/output_head"]
     model.parameters["text/output_head"] = replace(head, inputs=(*head.inputs, "dflash2/final_hidden"))

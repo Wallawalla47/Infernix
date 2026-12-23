@@ -1,4 +1,4 @@
-"""Muse converter dispatch, signed BF16 word preservation and grouped binding offsets."""
+"""Muse Glimmer's 8-bit recipe: converter dispatch, the stored codes and scales, kept BF16 words, grouped binding offsets."""
 
 import hashlib
 import json
@@ -7,8 +7,10 @@ import os
 from pathlib import Path
 import struct
 
+import numpy as np
 import pytest
 
+from tools.artifact.codecs.row_split import decode_row_split_codes
 from tools.artifact.reader import Artifact
 from tools.artifact.schema import binding_parts
 from tools.convert import muse_glimmer as m
@@ -45,7 +47,7 @@ def test_full_geometry_census_and_release_config():
     conf = m.text_config(_raw())
     assert conf["architectures"] == ["MuseGlimmerForConditionalGeneration"]
     assert conf["schema_version"] == 1
-    assert conf["weight_precision"] == "bf16"
+    assert conf["weight_precision"] == "q8_g128_fp16"
     assert m.SOURCE_REVISION == conf["source_revision"]
     assert "initializer_range" not in conf
     specs = tuple(m._text_specs(conf))
@@ -80,7 +82,7 @@ def test_release_refuses_shape_precision_and_policy_drift(mutate):
         m.text_config(source)
 
 
-def test_public_converter_rejects_wrong_recipe_components_and_version(tmp_path, capsys):
+def test_public_converter_rejects_wrong_recipe_components_and_version(tmp_path):
     source = tmp_path / "source"
     source.mkdir()
     raw = _raw()
@@ -88,24 +90,20 @@ def test_public_converter_rejects_wrong_recipe_components_and_version(tmp_path, 
     config_path.write_text(json.dumps(raw), encoding="utf-8")
     output = tmp_path / "nonexistent.infernix"
     args = ["--model", str(source), "--out", str(output), "--device", "cpu"]
-    refusal = "Muse Glimmer converts its pinned ModelOpt NVFP4 text .* BF16 text, which the engine does not run"
+    refusal = "Muse Glimmer converts its pinned ModelOpt NVFP4 release .* BF16 release to 8 bits"
     with pytest.raises(ValueError, match=refusal):
         main([*args, "--recipe", "inkling2_mini"])
     with pytest.raises(ValueError, match="pinned index"):
         main([*args, "--recipe", m.RECIPE])
     (source / "model.safetensors.index.json").write_text('{"weight_map":{}}', encoding="utf-8")
     with pytest.raises(ValueError, match=refusal):
-        main([*args, "--recipe", m.RECIPE, "--components", "text,vision"])
+        main([*args, "--recipe", m.RECIPE, "--components", "text,vision"])  # the tower's own source is missing
     with pytest.raises(ValueError, match=refusal):
         main([*args, "--recipe", m.RECIPE, "--override", "untrusted-config.py"])
-    assert "does not run" not in capsys.readouterr().out
     raw["text_config"]["num_hidden_layers"] = 51
     config_path.write_text(json.dumps(raw), encoding="utf-8")
     with pytest.raises(ValueError, match="text_config.num_hidden_layers"):
         main([*args, "--recipe", m.RECIPE])
-    # The engine refuses the BF16 artifact: the converter says so, and what to use, before it reads any weight.
-    said = capsys.readouterr().out
-    assert f"does not run what --recipe {m.RECIPE} writes" in said and "--recipe muse_glimmer_1_5_nvfp4" in said
     assert not output.exists()
 
 
@@ -139,7 +137,14 @@ def _tiny_config():
     }
 
 
-def test_bf16_writer_reopens_exact_words_and_native_parent_ranges(tmp_path):
+def _reference_codes(words: bytes, rows: int, k: int):
+    """The absmax codes and FP16 scales of BF16 rows, a group of 128 (here one padded group a row), in FP64."""
+    values = np.frombuffer(np.frombuffer(words, "<u2").astype("<u4").__lshift__(16).tobytes(), "<f4").astype(np.float64).reshape(rows, k)
+    scales = (np.abs(values).max(axis=1) / 127).astype(np.float16)
+    return np.rint(values / scales.astype(np.float64)[:, None]).astype(np.int8), scales
+
+
+def test_writer_quantizes_the_matrices_and_keeps_the_embedding_and_norms(tmp_path):
     config = _tiny_config()
     words = _weights(tmp_path, config)
     path = tmp_path / "muse.infernix"
@@ -151,7 +156,8 @@ def test_bf16_writer_reopens_exact_words_and_native_parent_ranges(tmp_path):
         convert(model, recipe, path, device="cpu", rows_per_chunk=3)
     with Artifact(path) as artifact:
         assert set(artifact.directory.components) == {"text"}
-        assert artifact.directory.components["text"]["config"]["weight_precision"] == "bf16"
+        assert artifact.directory.components["text"]["config"]["weight_precision"] == "q8_g128_fp16"
+        shapes = {logical: shape for logical, _, shape, _ in m._text_specs(config)}
         assert words.keys() == artifact.directory.bindings.keys()
         decoded = {}
         for logical, binding in artifact.directory.bindings.items():
@@ -159,8 +165,18 @@ def test_bf16_writer_reopens_exact_words_and_native_parent_ranges(tmp_path):
             assert len(parts) == 1
             parent, begin, end = parts[0]
             spec = artifact.by_id[parent]
-            assert (spec.format, spec.layout) == ("bf16", "contiguous_le_v1")
-            assert artifact.read_object(parent)[2 * begin : 2 * end] == words[logical]
+            shape = shapes[logical]
+            if len(shape) == 1 or logical == "text/token_embedding":
+                assert (spec.format, spec.layout) == ("bf16", "contiguous_le_v1")
+                assert artifact.read_object(parent)[2 * begin : 2 * end] == words[logical]
+            else:
+                assert (spec.format, spec.layout) == ("q8_g128_fp16", "row_split_k128_v1")
+                n, k = shape
+                stored_scales, stored = decode_row_split_codes(artifact.read_object(parent), spec.format, tuple(spec.shape))
+                first = begin // k
+                codes, scales = _reference_codes(words[logical], n, k)
+                assert np.array_equal(stored[first : first + n, 0, :k].numpy(), codes) and not stored[:, 0, k:].any()
+                assert np.array_equal(stored_scales[first : first + n, 0].numpy(), scales)
             decoded[logical] = parent, begin, end
         prefix = "text/layers/0/"
         qkv = [decoded[prefix + "attention/" + role] for role in ("query", "key", "value", "gate")]
@@ -170,7 +186,7 @@ def test_bf16_writer_reopens_exact_words_and_native_parent_ranges(tmp_path):
         gate, up = [decoded[prefix + "mlp/" + role] for role in ("gate", "up")]
         assert gate[0] == up[0] and tuple(artifact.by_id[gate[0]].shape) == (24, 8)
         assert gate[1:] == (0, 96) and up[1:] == (96, 192)
-        assert all(u["activation_policy"] == "A16Only" for u in artifact.directory.uses)
+        assert all(u["activation_policy"] == "AllowA8" for u in artifact.directory.uses)
         assert "object" in artifact.directory.bindings["text/token_embedding"]
         assert "object" in artifact.directory.bindings["text/output_head"]
 
@@ -204,8 +220,8 @@ def test_public_cli_converts_synthetic_pinned_release_and_reopens(tmp_path, monk
     out = tmp_path / "muse.infernix"
     main(["--model", str(root), "--out", str(out), "--recipe", m.RECIPE, "--rows-per-chunk", "3"])
     with Artifact(out) as artifact:
-        head, begin, end = binding_parts(artifact.directory.bindings["text/output_head"], artifact.by_id)[0]
-        assert artifact.read_object(head)[2 * begin : 2 * end] == words["text/output_head"]
+        embedding, begin, end = binding_parts(artifact.directory.bindings["text/token_embedding"], artifact.by_id)[0]
+        assert artifact.read_object(embedding)[2 * begin : 2 * end] == words["text/token_embedding"]
     report = json.loads((tmp_path / "muse.infernix.conversion.json").read_bytes())
     assert report["device"] == "cpu"
     assert report["provenance"]["sources"]["base"]["files"][name]["size"] == shard.stat().st_size

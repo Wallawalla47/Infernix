@@ -139,5 +139,5 @@
   "tie_word_embeddings": false,
   "use_cache": true,
   "vocab_size": 202048,
-  "weight_precision": "bf16"
+  "weight_precision": "q8_g128_fp16"
 }

@@ -322,26 +322,21 @@ def main(argv=None):
                 raise ValueError("Muse Glimmer assistant: select --components dflash2, --model PINNED_TARGET_DIRECTORY "
                                  "and --source dflash2=PINNED_ASSISTANT_DIRECTORY; no overrides")
         elif muse:
-            allowed = {("text",)}
-            if muse_recipe is muse_glimmer_nvfp4:
-                allowed |= {("text", "vision"), ("text", "dflash2"), ("text", "vision", "dflash2")}
-            if muse_recipe is None or components not in allowed or set(paths) != {"dflash2"} & set(components) or any((
+            allowed = {("text",), ("text", "vision"), ("text", "dflash2"), ("text", "vision", "dflash2")}
+            # The 8-bit text's vision tower is the NVFP4 release's, so it is a source of its own there.
+            named = {"dflash2"} if muse_recipe is muse_glimmer_nvfp4 else {"dflash2", "vision"}
+            if muse_recipe is None or components not in allowed or set(paths) != named & set(components) or any((
                 overrides, graft_paths, refreshed, args.override, args.gguf, args.mmproj, args.proposal,
                 args.token_rank, args.screen_heads, args.ngram_out, args.ngram_reuse,
             )):
-                raise ValueError("Muse Glimmer converts its pinned ModelOpt NVFP4 text with or without its vision tower "
-                                 "and drafter (--components text,vision,dflash2 "
-                                 "--source dflash2=PINNED_ASSISTANT_DIRECTORY), with "
-                                 f"--recipe {muse_glimmer_nvfp4.RECIPE}, or its pinned BF16 text, which the engine does "
-                                 f"not run, with --recipe {muse_glimmer.RECIPE}; "
+                raise ValueError("Muse Glimmer converts its pinned ModelOpt NVFP4 release with "
+                                 f"--recipe {muse_glimmer_nvfp4.RECIPE}, or its pinned BF16 release to 8 bits with "
+                                 f"--recipe {muse_glimmer.RECIPE}, each with or without its vision tower and drafter "
+                                 "(--components text,vision,dflash2 --source dflash2=PINNED_ASSISTANT_DIRECTORY, and in "
+                                 "8 bits --source vision=PINNED_NVFP4_DIRECTORY); "
                                  "no other source, no resource, graft, refresh, GGUF, proposal or n-gram overrides")
             if not args.model.is_dir():
                 raise ValueError("Muse Glimmer: --model must be the complete pinned checkpoint directory")
-            if muse_recipe is muse_glimmer:
-                # Said before the weights are hashed and written, not at the first start (GitHub #122).
-                say(f"warning: Infernix does not run what --recipe {muse_glimmer.RECIPE} writes (BF16 text, 55.7 GB). To run "
-                    f"Muse Glimmer 1.5, convert Meta's NVFP4 release with --recipe {muse_glimmer_nvfp4.RECIPE}, or download "
-                    "the converted file (docs/muse-glimmer.md)")
         elif muse_recipe is not None or muse_assistant:
             raise ValueError(f"{args.recipe} requires its pinned Muse Glimmer 1.5 30B release")
         if inkling2_loop.is_inkling2_loop(base.config):
@@ -431,7 +426,7 @@ def main(argv=None):
         device = args.device or ("cpu" if muse else "cuda")
         if muse:
             if device != "cpu":
-                raise ValueError("Muse Glimmer is a byte-preserving CPU conversion; use --device cpu")
+                raise ValueError("Muse Glimmer converts on the CPU; use --device cpu")
             report_path = Path(str(args.out) + ".conversion.json")
             if args.out.exists() or report_path.exists():
                 raise FileExistsError(f"conversion output already exists: {args.out} or {report_path}")
@@ -441,9 +436,12 @@ def main(argv=None):
             else:
                 muse_recipe.text_config(base.config)
                 model, base_provenance = muse_recipe.build_model(base)
-                if "vision" in components:
-                    muse_glimmer_vision.add_vision(model, base_provenance, base)
                 muse_provenance = {"base": base_provenance}
+                if "vision" in components and muse_recipe is muse_glimmer_nvfp4:
+                    muse_glimmer_vision.add_vision(model, base_provenance, base)
+                elif "vision" in components:
+                    muse_provenance["vision"] = muse_glimmer_vision.release_record()
+                    muse_glimmer_vision.add_vision(model, muse_provenance["vision"], sources["vision"])
                 if "dflash2" in components:
                     muse_provenance["dflash2"] = muse_glimmer_assistant.add_drafter(model, base, sources["dflash2"])
         elif components == ("dspine",):

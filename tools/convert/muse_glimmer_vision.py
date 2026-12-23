@@ -1,4 +1,4 @@
-"""The vision component of a Muse Glimmer 1.5 NVFP4 artifact, from the release's fifth shard."""
+"""The vision component of a Muse Glimmer 1.5 artifact, from the NVFP4 release's fifth shard."""
 
 from __future__ import annotations
 
@@ -110,8 +110,10 @@ def _stored_signatures(cfg):
 
 
 def add_vision(model, provenance, base: SafetensorsSource) -> None:
-    """Adds the tower to the text model ``muse_glimmer_nvfp4.build_model`` made, which checked the release's metadata."""
+    """Adds the tower of the NVFP4 release ``base`` to a text model; ``provenance``: that release's record."""
     root = Path(base.root)
+    if text_release._pinned_json(root, "config.json") != base.config:
+        raise ValueError("Muse Glimmer vision: config changed after opening the source")
     cfg = vision_config(base.config, model.config)
     index = text_release._pinned_json(root, "model.safetensors.index.json")
     weight_map = index["weight_map"]
@@ -148,9 +150,16 @@ def add_vision(model, provenance, base: SafetensorsSource) -> None:
         for word in ("weight", "bias"):
             model.required_groups.append(tuple(f"{prefix}{role}/{word}" for role in ("query", "key", "value")))
     provenance["files"].update({PROCESSOR: {"sha256": _PROCESSOR_PINS[PROCESSOR]}, **verified})
-    del provenance["excluded_unverified_shards"]
+    provenance.pop("excluded_unverified_shards", None)
     provenance["transforms"] += ["mxfp8_encoded_words", "qkv_row_pack", "qkv_bias_pack"]
     provenance["mxfp8_weight_scale_inv"] = "ue8m0_group32_scale"
+
+
+def release_record() -> dict:
+    """The NVFP4 release's provenance where only its tower is used (a text model of another release)."""
+    return {"repository": text_release.SOURCE_REPO, "revision": text_release.SOURCE_REVISION,
+            "files": {name: {"sha256": text_release._SMALL_FILES[name]} for name in ("config.json", "model.safetensors.index.json")},
+            "transforms": ["bf16_identity", "nvfp4_encoded_words"]}
 
 
 def configure_recipe(model, recipe, sources):
