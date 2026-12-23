@@ -376,9 +376,27 @@ struct Frontend::Impl {
         return out;
     }
 
-    // Refuses a template whose image placeholders cannot be shown to follow the images' order (RX-1057): a probe render
-    // with a marker before each image item; the placeholders are the image token's text outside the input's text.
-    void check_media_order(const Json& ctx, const PreparationControl* control) const {
+    // Where the template wrote its image placeholders: the image token's text outside the input's text.
+    [[nodiscard]] std::vector<text::ByteSpan> written_placeholders(const text::TemplateOutput& rendered) const {
+        std::vector<text::ByteSpan> out;
+        const std::string_view placeholder = vision->image_token;
+        for (std::size_t at = rendered.text.find(placeholder); at != std::string::npos;
+             at = rendered.text.find(placeholder, at + placeholder.size())) {
+            // Input text is literal (its special-token spellings stay text): a placeholder is the template's own.
+            const bool literal = std::any_of(rendered.literal_spans.begin(), rendered.literal_spans.end(),
+                                             [&](const auto& span) { return span.begin <= at && at < span.end; });
+            if (!literal) { out.push_back({at, at + placeholder.size()}); }
+        }
+        return out;
+    }
+
+    // Refuses a template whose image placeholders cannot be shown to follow the images' order (RX-1057): the request's own
+    // render of its `items` shows another order, or a probe render with a marker before each image item does not show it.
+    void check_media_order(const Json& ctx, const text::TemplateOutput& own, std::span<const std::string> items,
+                           const PreparationControl* control) const {
+        if (text::media_shown_out_of_order(own, items.size(), written_placeholders(own))) {
+            throw std::invalid_argument(text::media_order_refusal());
+        }
         Json probe               = ctx;
         const std::size_t marked = text::mark_media_items(probe["messages"]);
         bool ordered             = false;
@@ -387,14 +405,7 @@ struct Frontend::Impl {
             if (control != nullptr) { plain.checkpoint = [control] { check_control(control, "chat template"); }; }
             const text::TemplateOutput rendered = tmpl.render(probe, plain);
             std::vector<std::size_t> offsets;
-            const std::string_view placeholder = vision->image_token;
-            for (std::size_t at = rendered.text.find(placeholder); at != std::string::npos;
-                 at = rendered.text.find(placeholder, at + placeholder.size())) {
-                // Input text is literal (its special-token spellings stay text): a placeholder is the template's own.
-                const bool literal = std::any_of(rendered.literal_spans.begin(), rendered.literal_spans.end(),
-                                                 [&](const auto& span) { return span.begin <= at && at < span.end; });
-                if (!literal) { offsets.push_back(at); }
-            }
+            for (const text::ByteSpan& placeholder : written_placeholders(rendered)) { offsets.push_back(placeholder.begin); }
             ordered = text::media_in_input_order(rendered.text, marked, offsets);
         } catch (const RequestError&) {
             throw;
@@ -409,20 +420,24 @@ struct Frontend::Impl {
                                   const PreparationControl* control = nullptr) const {
         check_control(control, "prompt preparation");
         const Json ctx = context(input, media);
+        // Two or more images bind to placeholders by position: the template must be shown to render them in the
+        // request's order (text/template_media.h, RX-1057). One render more, only for such requests.
+        const bool by_position = media.size() > 1 && vision;
+        std::vector<std::string> image_items;
+        if (by_position) { image_items = text::media_item_pointers(ctx.at("messages")); }
         text::TemplateOutput rendered;
         try {
             // The caller's control is polled inside the render (DR-814), as the Qwen renderer does.
             text::TemplateRenderOptions render_options;
             if (control != nullptr) { render_options.checkpoint = [control] { check_control(control, "chat template"); }; }
-            rendered = tmpl.render(ctx, render_options);
+            render_options.items = image_items;
+            rendered             = tmpl.render(ctx, render_options);
         } catch (const RequestError&) {
             throw;
         } catch (const std::exception& error) {
             throw std::invalid_argument(std::string("chat template: ") + error.what());
         }
-        // Two or more images bind to placeholders by position: the template must be shown to render them in the
-        // request's order (text/template_media.h, RX-1057). One render more, only for such requests.
-        if (media.size() > 1 && vision) { check_media_order(ctx, control); }
+        if (by_position) { check_media_order(ctx, rendered, image_items, control); }
         check_control(control, "tokenization");
         Rendered out;
         // The answer's opener's two tokens follow the rendered text: its encoding takes the rest of `max_tokens`.

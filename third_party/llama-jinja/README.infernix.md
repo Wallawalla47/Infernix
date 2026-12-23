@@ -19,6 +19,12 @@ Values follow Jinja2 3.1.6 where the base did not: `attribute=` filters (`map`, 
 arithmetic that leaves int64 is a template error (Jinja2 would widen it), `int` of a number
 outside int64 gives its default, and an int/float comparison is exact, never through a double.
 
+A render can report which items of its input each piece of output was written for
+(`render_state::track_items`). The caller numbers the items in a field of `value_t` that no template
+can read; the innermost loop iteration is at the item it loops over or reads, and text takes that
+item when it is written. Text and values do not depend on it, and a render that tracks nothing
+only tests that it does not.
+
 Unicode case data is generated from Unicode 17.0.0 `SpecialCasing.txt` and
 `DerivedCoreProperties.txt`, under [UNICODE-LICENSE](UNICODE-LICENSE):
 

@@ -37,12 +37,22 @@ struct TemplateBoundaryMapping {
     std::size_t offset       = 0;
 };
 
+// Output the template wrote while it was at one input item (TemplateRenderOptions::items).
+struct TemplateItemSpan {
+    std::size_t item  = 0;
+    std::size_t begin = 0;
+    std::size_t end   = 0;
+};
+
 struct TemplateRenderOptions {
     std::time_t timestamp = std::time(nullptr);
     std::function<void()> checkpoint;
     std::span<const TemplateInputRegion> regions;
     // Only engine-supplied token variables opt out of ordinary input-string handling.
     std::span<const std::string> control_variables;
+    // JSON Pointers of the input items whose output TemplateOutput::item_spans reports. The template sees nothing of
+    // it, and the text is the same with and without them.
+    std::span<const std::string> items;
 };
 
 struct TemplateOutput {
@@ -51,6 +61,10 @@ struct TemplateOutput {
     std::vector<ByteSpan> literal_spans;
     std::vector<TemplateOutputRegion> regions;
     std::vector<TemplateBoundaryMapping> boundary_mappings;
+    // The output written for one of TemplateRenderOptions::items: in the turn of the innermost loop at that item, or in
+    // one whose expressions read it and no other item. Ordered and disjoint; output written for no item, or in a turn
+    // that met several, lies in none of them.
+    std::vector<TemplateItemSpan> item_spans;
     // The length of `text` before the template's last statement (JinjaTemplate::final_condition).
     std::size_t before_last_statement = 0;
 };

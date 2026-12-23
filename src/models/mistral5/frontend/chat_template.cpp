@@ -134,10 +134,11 @@ std::vector<int> ChatTemplate::encode(const ChatRequest& request, std::vector<st
     context["eos_token"] = spelling(tokens_.eos);
 
     const std::vector<std::string> control_variables{"bos_token", "eos_token"};
-    const auto render = [&](const Json& input) {
+    const auto render = [&](const Json& input, std::span<const std::string> items = {}) {
         text::TemplateRenderOptions options;
         options.checkpoint        = checkpoint;
         options.control_variables = control_variables;
+        options.items             = items;
         try {
             return template_.render(input, options);
         } catch (const RequestError&) {
@@ -153,7 +154,9 @@ std::vector<int> ChatTemplate::encode(const ChatRequest& request, std::vector<st
         }
         return out;
     };
-    const text::TemplateOutput rendered = render(context);
+    std::vector<std::string> image_items; // two or more images: which one each placeholder was written for
+    if (request.images.size() > 1) { image_items = text::media_item_pointers(context["messages"]); }
+    const text::TemplateOutput rendered = render(context, image_items);
     const auto controls = find_controls(rendered, controls_);
     const auto placed = image_offsets(controls);
     if (placed.size() != request.images.size()) {
@@ -161,7 +164,15 @@ std::vector<int> ChatTemplate::encode(const ChatRequest& request, std::vector<st
                                 std::to_string(request.images.size()) + " images");
     }
     if (placed.size() > 1) {
-        // Placeholder k must be image k (template_media.h): shown by a render with a marker before each image.
+        // Placeholder k must be image k (template_media.h): not shown otherwise by this render, and shown by a render with
+        // a marker before each image.
+        std::vector<text::ByteSpan> written;
+        for (const auto& c : controls) {
+            if (c.id == tokens_.img) { written.push_back({c.begin, c.end}); }
+        }
+        if (text::media_shown_out_of_order(rendered, image_items.size(), written)) {
+            throw ChatEncodingError(text::media_order_refusal());
+        }
         Json probe = context;
         const std::size_t marked = text::mark_media_items(probe["messages"]);
         bool ordered = false;

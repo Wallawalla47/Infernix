@@ -109,6 +109,9 @@ struct value_t {
     func_handler val_func;
 
     uint32_t origin = 0; // optional whole-value output origin
+    // The tracked input item the value is, or is a part of (render_state::track_items): 0 for none.
+    // No template can read it, and equality, hashing and text ignore it.
+    uint32_t input_item = 0;
 
     value_t()               = default;
     value_t(const value_t&) = default;

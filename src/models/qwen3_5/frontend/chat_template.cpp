@@ -711,12 +711,22 @@ RenderedChat CompiledChatTemplate::render(const std::vector<ChatMessage>& messag
         .checkpoint        = [&] { check_preparation_control(control, "chat template"); },
         .regions           = regions,
         .control_variables = control_variables};
-    auto output = compiled_.render(context, execution);
-    auto layout = inspect_prompt_layout(output, media, reasoning_format_);
     // Two or more items of one modality bind to placeholders by position: the template must be shown to render them in
     // the request's order (text/template_media.h, RX-1057). One render more, only for such requests.
-    if (std::count(media.begin(), media.end(), Modality::Image) > 1 ||
-        std::count(media.begin(), media.end(), Modality::Video) > 1) {
+    const bool by_position = std::count(media.begin(), media.end(), Modality::Image) > 1 ||
+                             std::count(media.begin(), media.end(), Modality::Video) > 1;
+    std::vector<std::string> media_items;
+    if (by_position) media_items = text::media_item_pointers(context["messages"]);
+    execution.items = media_items;
+    auto output     = compiled_.render(context, execution);
+    execution.items = {}; // the boundary probes below track nothing
+    auto layout     = inspect_prompt_layout(output, media, reasoning_format_);
+    if (by_position) {
+        std::vector<text::ByteSpan> written;
+        for (const auto& placeholder : layout.media_placeholders) written.push_back(placeholder.bytes);
+        if (text::media_shown_out_of_order(output, media_items.size(), written)) {
+            throw std::invalid_argument(text::media_order_refusal());
+        }
         Json probe = context;
         const std::size_t marked = text::mark_media_items(probe["messages"]);
         bool ordered             = false;

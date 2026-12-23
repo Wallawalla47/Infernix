@@ -321,6 +321,41 @@ int main() {
             check(frontend.count_tokens(input) == prompt.token_ids().size(), "reordered results: count_tokens");
         }
 
+        // RX-1057, --chat-template: each [IMG] must be shown to be its own image's. A template that writes a message's
+        // images newest first is refused for two of them, whether or not it does so for a message with text alone.
+        {
+            const auto custom = [&](const std::string& items) {
+                return m5::Frontend({.tokenizer = tokenizer},
+                                    {.max_context   = 16384,
+                                     .chat_template = "{{ bos_token }}{% for m in messages %}[INST]{% if m.content is string %}{{ m.content }}"
+                                                      "{% else %}{% for c in " + items +
+                                                      " %}{% if c.type == 'image' %}[IMG]{% else %}{{ c.text }}{% endif %}{% endfor %}"
+                                                      "{% endif %}[/INST]{% endfor %}",
+                                     .vision        = vision});
+            };
+            ChatMessage images = msg(ChatRole::User, "");
+            images.parts.push_back(image_part(300, 200, 1));
+            images.parts.push_back(image_part(100, 60, 2));
+            ChatMessage mixed = msg(ChatRole::User, "compare");
+            for (const auto& part : images.parts) { mixed.parts.push_back(part); }
+            ChatMessage one = msg(ChatRole::User, "describe");
+            one.parts.push_back(images.parts.front());
+            const auto refused = [](const m5::Frontend& f, const ChatMessage& message) {
+                try {
+                    (void)f.encode(PromptInput{.messages = {message}});
+                } catch (const std::exception&) { return true; }
+                return false;
+            };
+            const auto ordered  = custom("m.content");
+            const auto reversed = custom("m.content | reverse");
+            const auto branches = custom("(m.content if m.content | selectattr('type', 'equalto', 'text') | list else m.content | reverse)");
+            check(!refused(ordered, images) && !refused(ordered, mixed), "a template: two images in order are accepted");
+            check(refused(reversed, images) && refused(reversed, mixed) && !refused(reversed, one),
+                  "a template: two images in reverse order are refused, one is accepted");
+            check(refused(branches, images) && !refused(branches, mixed),
+                  "a template: the order is judged by the request's own render");
+        }
+
         // Same grid, other pixels: the same ids, and the prefix keys differ from the image's block on.
         {
             std::string system;

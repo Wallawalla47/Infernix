@@ -1040,7 +1040,9 @@ tokens, so it cannot open, close or imitate a turn, reasoning block or media ite
 from Hugging Face `apply_chat_template` plus the tokenizer and from vLLM, which turn such spellings
 into control tokens wherever they occur, so a prompt that contains them gets different token ids
 here; a prompt without them encodes exactly as one tokenizer pass over the rendered text. Media
-placeholders come from the template and bind to actual image/video inputs.
+placeholders come from the template and bind to actual image/video inputs, the first placeholder to
+the first image. A request with two or more images, or two or more videos, is therefore refused when
+the template renders them in another order than the request's, or when their order cannot be shown.
 
 `chat_template_kwargs` passes a JSON object to the template in Chat Completions, Responses and
 Anthropic Messages. Values duplicated in typed request fields must agree. Null standard options

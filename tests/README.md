@@ -716,7 +716,8 @@ requires the one-column launch (`moe_single`) to give the separate kernels' rout
 and in graphs interleaving both paths.
 `infernix_inkling2_chat_template_test` (CPU only) renders `tools/chat_templates/inkling2.jinja` (the checkpoint's,
 byte for byte) through the Jinja engine against transformers' `apply_chat_template`
-(`tests/fixtures/inkling2/chat_template_golden.json`, from `generate_chat_template_golden.py`).
+(`tests/fixtures/inkling2/chat_template_golden.json`, from `generate_chat_template_golden.py`), and requires that the
+render shows each of several image placeholders to be its own image's (`src/text/template_media.h`).
 Three CPU tests run on the real tokenizer (`INFERNIX_TEST_INKLING_TOKENIZER_DIR`, as the tokenizer test):
 `infernix_inkling2_prompt_real_test` tokenizes those renders with the Jinja engine's literal spans and requires
 Hugging Face's ids (the golden's `ids`) for every conversation whose client text spells no marker, and for one whose

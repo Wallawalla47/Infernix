@@ -31,10 +31,23 @@ void append_pointer_component(std::string& pointer, std::string_view component) 
     }
 }
 
-using Tags = std::unordered_map<std::string, std::uint32_t>;
+// What a render marks in its input, by JSON Pointer.
+struct Tags {
+    std::unordered_map<std::string, std::uint32_t> regions;
+    std::unordered_map<std::string, std::uint32_t> items; // numbered from 1
+
+    bool empty() const noexcept { return regions.empty() && items.empty(); }
+};
+
+// Numbers an item and every value inside it.
+void number_item(jinja::value_t& input, std::uint32_t item) {
+    input.input_item = item;
+    for (const auto& element : input.val_arr) number_item(*element, item);
+    for (const auto& member : input.val_obj) number_item(*member.second, item);
+}
 
 // `pointer` holds the input's JSON Pointer while it is converted; it is only maintained when the
-// render tags input regions.
+// render tags input regions or items.
 jinja::value convert(const nlohmann::ordered_json& input, std::string& pointer, const Tags& tags,
                      bool literal, const std::function<void()>& poll) {
     if (poll) poll(); // a large unused context is copied element by element: stay cancellable
@@ -78,9 +91,12 @@ jinja::value convert(const nlohmann::ordered_json& input, std::string& pointer, 
     } else
         throw std::invalid_argument("Unsupported template JSON value");
     if (!tags.empty()) {
-        if (const auto it = tags.find(pointer); it != tags.end()) {
+        if (const auto it = tags.regions.find(pointer); it != tags.regions.end()) {
             result->origin = it->second;
             if (is_val<value_string>(result)) result->val_str.tag(it->second);
+        }
+        if (!tags.items.empty()) {
+            if (const auto it = tags.items.find(pointer); it != tags.items.end()) number_item(*result, it->second);
         }
     }
     return result;
@@ -137,7 +153,9 @@ TemplateOutput JinjaTemplate::render(const nlohmann::ordered_json& input,
             };
         }
         Tags tags;
-        for (const auto& region : options.regions) tags.emplace(region.pointer, region.tag);
+        for (const auto& region : options.regions) tags.regions.emplace(region.pointer, region.tag);
+        for (const auto& item : options.items) tags.items.emplace(item, static_cast<std::uint32_t>(tags.items.size() + 1));
+        state.track_items = !tags.items.empty();
         std::string pointer;
         for (const auto& item : input.items()) {
             const bool literal =
@@ -169,6 +187,14 @@ TemplateOutput JinjaTemplate::render(const nlohmann::ordered_json& input,
                     result.literal_spans.back().end = result.text.size();
                 else
                     result.literal_spans.push_back({begin, result.text.size()});
+            }
+            if (part.item != 0 && part.item != jinja::mixed_items && !part.val.empty()) {
+                const std::size_t item = part.item - 1;
+                if (!result.item_spans.empty() && result.item_spans.back().item == item &&
+                    result.item_spans.back().end == begin)
+                    result.item_spans.back().end = result.text.size();
+                else
+                    result.item_spans.push_back({item, begin, result.text.size()});
             }
             if (part.origin)
                 result.regions.push_back(

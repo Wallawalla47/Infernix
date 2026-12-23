@@ -164,7 +164,9 @@ static void ensure_key_type_allowed(const value& val) {
 value statement::execute(context& ctx) {
     ctx.checkpoint();
     try {
-        return execute_impl(ctx);
+        value result = execute_impl(ctx);
+        ctx.state().read(result);
+        return result;
     } catch (const rethrown_exception& /* ex */) {
         throw;
     } catch (const not_implemented_exception& /* ex */) { throw; } catch (const std::exception& e) {
@@ -172,8 +174,23 @@ value statement::execute(context& ctx) {
     }
 }
 
+// Writes `val` to `out` with `append`, for the tracked item the render is at.
+static void write_output(context& ctx, string& out, const value& val,
+                         void (*append)(string&, const value&)) {
+    const std::uint32_t item = ctx.state().turn.item;
+    if (item == 0) [[likely]] {
+        append(out, val);
+        return;
+    }
+    string text;
+    append(text, val);
+    text.write_for(item);
+    out.append(text);
+}
+
 flow statement::render_impl(context& ctx, string& out) {
-    append_output(out, execute_impl(ctx));
+    const value result = execute_impl(ctx);
+    write_output(ctx, out, result, append_output);
     return flow::next;
 }
 
@@ -190,7 +207,8 @@ flow statement::render(context& ctx, string& out) {
 }
 
 flow output_statement::render_impl(context& ctx, string& out) {
-    append_text(out, operand->execute(ctx));
+    const value result = operand->execute(ctx);
+    write_output(ctx, out, result, append_text);
     return flow::next;
 }
 
@@ -636,7 +654,7 @@ flow filter_statement::render_impl(context& ctx, string& out) {
     }
     value filtered = std::move(block);
     for (const auto& filter : filters) filtered = apply_filter(std::move(filtered), filter, ctx);
-    append_output(out, filtered);
+    write_output(ctx, out, filtered, append_output);
     return flow::next;
 }
 
@@ -951,7 +969,12 @@ private:
                 return false;
             }
             bind_target(*condition_scope_, target_, item);
-            if (condition_->execute(*condition_scope_)->as_bool()) return true;
+            // The condition reads elements the loop is not at yet: no iteration reads them.
+            auto& turn         = condition_scope_->state().turn;
+            const auto before  = turn;
+            const bool passing = condition_->execute(*condition_scope_)->as_bool();
+            turn               = before;
+            if (passing) return true;
         }
         return false;
     }
@@ -1045,6 +1068,36 @@ private:
     std::array<value, kAllFields> slots_;
 };
 
+// One loop iteration's turn (render_state::turn): begun at the loop's current element, ended with
+// the turn around it. A loop at an item that contains an iteration at another one is at both.
+class iteration_turn {
+public:
+    iteration_turn(render_state& state, const value& current) noexcept
+        : state_(state.track_items ? &state : nullptr) {
+        if (!state_) return;
+        outer_ = state.turn;
+        if (const std::uint32_t item = current->input_item; item != 0) {
+            const bool both = outer_.looped && outer_.item != item;
+            state.turn      = {both ? mixed_items : item, true};
+        } else if (!outer_.looped) {
+            state.turn = {};
+        }
+    }
+
+    ~iteration_turn() {
+        if (!state_) return;
+        if (outer_.looped && state_->turn.item != outer_.item) outer_.item = mixed_items;
+        state_->turn = outer_;
+    }
+
+    iteration_turn(const iteration_turn&)            = delete;
+    iteration_turn& operator=(const iteration_turn&) = delete;
+
+private:
+    render_state* state_;
+    render_state::item_turn outer_;
+};
+
 } // namespace
 
 flow for_statement::render_impl(context& ctx, string& out) {
@@ -1084,6 +1137,7 @@ flow for_statement::run(context& ctx, value iterable_val, string& out, std::int6
         context scope(ctx);
         scope.set_val("loop", loop);
         bind_target(scope, loopvar, loop->current());
+        const iteration_turn turn(ctx.state(), loop->current());
         const flow result = render_list(body, scope, out);
         if (result == flow::break_loop) break;
         if (result == flow::continue_loop) continue;
