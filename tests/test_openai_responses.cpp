@@ -794,6 +794,35 @@ int test_tools_and_effective_subset() {
                           !disabled.prompt.generation.uses_tools(),
                       "tool_choice none disables generation tools without deleting their echo");
 
+    // IC-D19: tool_constraints selects the constraint mode, as on Chat Completions and Messages, and it survives the
+    // prompt's resolution.
+    {
+        Json plain = body;
+        plain.erase("tool_choice");
+        OpenAIResponsesStore store(8, 1024 * 1024);
+        const auto constrained = [&](const Json& mode) {
+            Json with_mode                = plain;
+            with_mode["tool_constraints"] = mode;
+            const auto parsed             = parse_openai_responses_create_request(with_mode, limits());
+            return resolve_openai_responses_prompt(parsed.prompt, store).generation.constrains_tools();
+        };
+        failures += check(parse_openai_responses_create_request(plain, limits()).prompt.generation.constrains_tools() &&
+                              constrained("basic") && constrained(nullptr),
+                          "ordinary auto tools lost their basic constraints");
+        failures += check(!constrained("auto"), "tool_constraints auto did not select request-driven constraints");
+        for (const Json& bad : {Json("strict"), Json(true)}) {
+            Json malformed                = plain;
+            malformed["tool_constraints"] = bad;
+            failures += check(api_error([&] {
+                                  (void)parse_openai_responses_create_request(malformed, limits());
+                              }).param == "tool_constraints" &&
+                                  api_code([&] {
+                                      (void)parse_openai_responses_create_request(malformed, limits());
+                                  }) != "unknown_parameter",
+                              "tool_constraints " + bad.dump() + " was not refused as a wrong value");
+        }
+    }
+
     const Json ordered = Json::parse(
         R"({"model":"m","input":"probe","tools":[{"type":"function","name":"probe","parameters":{"type":"object","properties":{"zeta":{"type":"string"},"alpha":{"type":"integer"}}}}]})");
     const OpenAIResponsesCreateRequest ordered_request =

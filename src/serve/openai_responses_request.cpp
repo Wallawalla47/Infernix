@@ -1684,6 +1684,7 @@ void validate_common_top_level(const Json& body, bool create) {
                                                                   "thinking_budget_tokens",
                                                                   "thinking_token_budget",
                                                                   "tool_choice",
+                                                                  "tool_constraints",
                                                                   "tools",
                                                                   "top_logprobs",
                                                                   "top_p",
