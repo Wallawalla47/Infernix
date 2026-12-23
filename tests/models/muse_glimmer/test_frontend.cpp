@@ -715,6 +715,38 @@ void media_prompts(const Path& root, const Json& golden) {
     rejects([&] { (void)f.tokenize_chat(visual); }, "media entered chat scoring");
     rejects([&] { (void)assets({.max_context = static_cast<std::uint32_t>(ids.size() - 1), .vision = true}).prepare(visual); },
             "a media prompt past the context accepted");
+    // A count has no limit: a client measures a conversation it means to shorten.
+    const muse::Frontend narrow = assets({.max_context = 16, .vision = true});
+    rejects([&] { (void)narrow.prepare(visual); }, "a media prompt past a short context accepted");
+    require(narrow.count_tokens(visual) == ids.size(), "the count of a media prompt past the context");
+    auto words = visual;
+    words.messages.back().parts = {{.text = "Which of these is the larger one, and by how much? Answer in one short sentence, please."}};
+    require(narrow.count_tokens(words) == f.prepare(words).token_ids().size(), "the count of a text prompt past the context");
+
+    // Two items of a kind bind to the markers by position: the official template keeps their order, in one message or in several,
+    // with text of any kind around them; a template that turns the messages round is refused, and served with one image.
+    auto pair = visual;
+    pair.messages.back().parts.push_back(pair.messages.back().parts[1]);
+    pair.messages.back().parts.back().media.bytes = file("one.jpg");
+    pair.messages.push_back({.role = ChatRole::Assistant, .parts = {{.text = "They look alike."}}});
+    pair.messages.push_back({.role = ChatRole::User, .parts = {pair.messages[pair.messages.size() - 2].parts[1], {.text = "And <|image|> this one?"}}});
+    const auto in_order = f.prepare(pair);
+    require(in_order.data().media->size() == 4 && in_order.token_ids().size() == f.count_tokens(pair), "a prompt of several images");
+    const auto turned = [&](std::string_view messages) {
+        return muse::Frontend({read(root / "tokenizer.json"), read(root / "tokenizer_config.json"), read(root / "generation_config.json"),
+                               "{{ bos_token }}{% for m in " + std::string(messages) +
+                                   " %}<|start|>user<|message|>{% if m.content is string %}{{ m.content }}{% else %}{% for p in m.content %}"
+                                   "{% if p.type == 'text' %}{{ p.text }}{% else %}" + f.detokenize(std::array{v::kImagePatch}) +
+                                   "{% endif %}{% endfor %}{% endif %}<|eot|>{% endfor %}<|start|>assistant"},
+                              {.max_context = 4096, .vision = true});
+    };
+    PromptInput images;
+    images.messages.push_back({.role = ChatRole::User, .parts = {visual.messages.back().parts[1], {.text = "First."}}});
+    require(turned("messages|reverse").prepare(images).data().media->size() == 1, "one image needs no order");
+    images.messages.push_back({.role = ChatRole::User, .parts = {pair.messages[pair.messages.size() - 3].parts.back(), {.text = "Second."}}});
+    require(turned("messages").prepare(images).data().media->size() == 2, "a template that keeps the images' order was refused");
+    rejects([&] { (void)turned("messages|reverse").prepare(images); }, "a template that turns the images round was accepted");
+
     other.messages.back().role = ChatRole::System;
     rejects([&] { (void)f.prepare(other); }, "media in a system message accepted");
     other                                      = visual;

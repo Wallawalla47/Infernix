@@ -10,6 +10,7 @@
 #include "runtime/speculative/ngram_listings.h"
 #include "text/jinja.h"
 #include "text/json_input.h"
+#include "text/template_media.h"
 #include "text/tokenizer.h"
 
 #include <algorithm>
@@ -18,6 +19,7 @@
 #include <chrono>
 #include <cstring>
 #include <functional>
+#include <limits>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
@@ -568,7 +570,7 @@ struct Frontend::Impl {
     }
 
     // Ends a rendered prompt inside the reply's answer: opened after the generation prompt, or the last message left open.
-    void open_answer(Rendered& out, const PromptOptions& options) const {
+    void open_answer(Rendered& out, const PromptOptions& options, std::size_t most) const {
         if (options.open_answer) {
             for (const int id : tokenizer->encode(" to=user", {.parse_added_tokens = false})) { out.ids.push_back(id); }
             out.ids.push_back(kMessageBody);
@@ -581,9 +583,40 @@ struct Frontend::Impl {
             out.ids.pop_back();
             out.text.resize(out.text.size() - end.size());
         }
-        if (out.ids.size() > max_context) {
+        if (out.ids.size() > most) {
             throw RequestError(ContextLengthDetails{.prompt_tokens = out.ids.size(), .max_context = max_context});
         }
+    }
+
+    // Where in the text the template wrote its media markers: their spellings outside the input's own text.
+    std::vector<text::ByteSpan> written_markers(const text::TemplateOutput& rendered) const {
+        std::vector<text::ByteSpan> out;
+        for (const TokenId marker : {vision::kImagePatch, vision::kVideoPatch}) {
+            const std::string spelling = tokenizer->decode_bytes(std::span(&marker, 1), {.skip_special_tokens = false});
+            for (std::size_t at = rendered.text.find(spelling); at != std::string::npos; at = rendered.text.find(spelling, at + spelling.size())) {
+                if (!text::overlaps(rendered.literal_spans, at, at + spelling.size())) { out.push_back({at, at + spelling.size()}); }
+            }
+        }
+        std::ranges::sort(out, {}, &text::ByteSpan::begin);
+        return out;
+    }
+
+    // Two or more items of a kind bind to the template's markers by position: refuses a template that cannot be shown to write them in the
+    // items' order (text/template_media.h). One render more, for such prompts alone.
+    void check_media_order(const Document& doc, const text::TemplateOutput& own, std::size_t items, const PreparationControl& control) const {
+        if (text::media_shown_out_of_order(own, items, written_markers(own))) { throw std::invalid_argument(text::media_order_refusal()); }
+        Json probe               = doc.context;
+        const std::size_t marked = text::mark_media_items(probe["messages"]);
+        bool ordered             = false;
+        try {
+            const auto rendered = prompt_template.render(probe, {.checkpoint = [&] { checkpoint(control); }});
+            std::vector<std::size_t> offsets;
+            for (const text::ByteSpan& marker : written_markers(rendered)) { offsets.push_back(marker.begin); }
+            ordered = text::media_in_input_order(rendered.text, marked, offsets);
+        } catch (const RequestError&) {
+            throw;
+        } catch (const std::exception&) {} // not shown: refused below
+        if (!ordered) { throw std::invalid_argument(text::media_order_refusal()); }
     }
 
     // Where the template wrote each item's one marker.
@@ -798,14 +831,19 @@ struct Frontend::Impl {
         return marks;
     }
 
-    Rendered render(const Document& doc, const PreparationControl& control, std::span<const PromptCacheMarker> markers = {}) const {
+    // `most`: the longest prompt taken.
+    Rendered render(const Document& doc, const PreparationControl& control, std::size_t most, std::span<const PromptCacheMarker> markers = {}) const {
         static const std::array<std::string, 1> controls{"bos_token"};
         checkpoint(control);
         std::vector<text::TemplateInputRegion> regions;
         const auto marks = place_markers(doc, markers, regions);
+        std::vector<std::string> items = text::media_item_pointers(doc.context["messages"]);
+        const auto images = static_cast<std::size_t>(std::ranges::count_if(items, [&](const std::string& item) { return doc.context.at(Json::json_pointer(item))["type"] == "image"; }));
+        if (images < 2 && items.size() - images < 2) { items.clear(); } // each is told by its kind
         text::TemplateRenderOptions render_options{
-            .checkpoint = [&] { checkpoint(control); }, .regions = regions, .control_variables = controls};
+            .checkpoint = [&] { checkpoint(control); }, .regions = regions, .control_variables = controls, .items = items};
         auto out = prompt_template.render(doc.context, render_options);
+        if (!items.empty()) { check_media_order(doc, out, items.size(), control); }
         std::vector<std::size_t> bytes, of; // the marks with a place in the text, and which they are
         for (std::size_t i = 0; i < marks.size(); ++i) {
             if (!marks[i] || marks[i]->media_item) { continue; }
@@ -814,7 +852,7 @@ struct Frontend::Impl {
             if (at) { bytes.push_back(*at), of.push_back(i); }
         }
         // The template writes the BOS. The generic BPE never invokes tokenizer.json's postprocessor.
-        auto encoded = tokenizer->encode_with_boundaries(out.text, bytes, {.max_tokens = std::size_t(max_context) + 1}, out.literal_spans);
+        auto encoded = tokenizer->encode_with_boundaries(out.text, bytes, {.max_tokens = most + 1}, out.literal_spans);
         auto& ids    = encoded.input_ids;
         std::vector<std::optional<std::size_t>> placed(marks.size());
         for (std::size_t i = 0; i < of.size(); ++i) { placed[of[i]] = encoded.boundaries[i].stable_frontier; }
@@ -826,7 +864,7 @@ struct Frontend::Impl {
             }
         }
         checkpoint(control);
-        if (ids.size() > max_context) {
+        if (ids.size() > most) {
             throw RequestError(ContextLengthDetails{.prompt_tokens = ids.size(), .max_context = max_context, .exact = false});
         }
         if (ids.empty() || ids.front() != kBos || std::count(ids.begin(), ids.end(), kBos) != 1) {
@@ -931,9 +969,9 @@ Frontend::Frontend(const FrontendResources& source, FrontendOptions options)
 Frontend::Rendered Frontend::render(const PromptInput& input, bool gen, const PreparationControl& control) const {
     checkpoint(control);
     std::vector<const OwnedMedia*> media;
-    auto out = impl_->render(context(input, gen, impl_->vision ? &media : nullptr), control);
+    auto out = impl_->render(context(input, gen, impl_->vision ? &media : nullptr), control, impl_->max_context);
     if (!media.empty()) { (void)impl_->media_slots(out.ids, media); }
-    if (gen) { impl_->open_answer(out, input.options); }
+    if (gen) { impl_->open_answer(out, input.options, impl_->max_context); }
     return out;
 }
 
@@ -945,8 +983,8 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
     const auto prepared = Clock::now();
     const std::vector<PromptCacheMarker> markers = std::move(input.context_cache.markers);
     if (markers.size() > kMaximumExplicitPromptCacheMarkers) { throw std::invalid_argument("PromptInput supports at most four explicit cache markers"); }
-    auto out = impl_->render(doc, control, markers);
-    impl_->open_answer(out, input.options);
+    auto out = impl_->render(doc, control, impl_->max_context, markers);
+    impl_->open_answer(out, input.options, impl_->max_context);
     const auto now = Clock::now();
     auto data = std::make_unique<PreparedPromptData>();
     data->answer_opened = input.options.open_answer ||
@@ -972,7 +1010,24 @@ PreparedPrompt Frontend::prepare(PromptInput input, const PreparationControl& co
 }
 
 std::uint32_t Frontend::count_tokens(PromptInput input, const PreparationControl& control) const {
-    return prepare(std::move(input), control).summary().prompt_tokens;
+    // Measured whatever the generation context, as the other families do: a client counts a conversation it means to shorten. An image's
+    // tokens follow from its header; a video's only from its frames.
+    constexpr std::size_t kNoLimit = std::numeric_limits<std::uint32_t>::max();
+    checkpoint(control);
+    std::vector<const OwnedMedia*> media;
+    auto out = impl_->render(context(input, true, impl_->vision ? &media : nullptr), control, kNoLimit);
+    impl_->open_answer(out, input.options, kNoLimit);
+    std::size_t total = out.ids.size();
+    if (!media.empty()) { (void)impl_->media_slots(out.ids, media); }
+    PromptPreparationStats unused;
+    for (const OwnedMedia* const& item : media) {
+        if (item->kind == MediaKind::Image) {
+            total += 1 + impl_->image_geometry(*item, [&] { checkpoint(control); }).layout.projected_tokens();
+        } else {
+            total += impl_->prepare_media(std::span(&item, 1), control, unused).front()->tokens.size() - 1;
+        }
+    }
+    return static_cast<std::uint32_t>(std::min(total, kNoLimit));
 }
 
 void PreparedPromptData::identify() {
