@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit, urlunsplit
 
 from . import __version__
 from .backends.base import RunContext
@@ -89,8 +90,11 @@ def _load_reusable(path: Path, job: JobConfig) -> tuple[DatasetResult | None, st
 
 
 def _endpoint(target: TargetConfig) -> str:
-    """What a target's capacity belongs to: the server it addresses, whatever alias names it."""
-    return target.base_url.rstrip("/").casefold()
+    """What a target's capacity belongs to: the server it addresses, whatever alias names it. Only the scheme and
+    the host ignore case; a reverse proxy may send /ModelA/v1 and /modela/v1 to different servers (RX-1439)."""
+    parts = urlsplit(target.base_url.rstrip("/"))
+    credentials, at, host = parts.netloc.rpartition("@")
+    return urlunsplit((parts.scheme.lower(), credentials + at + host.lower(), parts.path, parts.query, parts.fragment))
 
 
 class TargetReservations:

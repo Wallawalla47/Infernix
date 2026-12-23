@@ -478,6 +478,33 @@ runtime:
         with self.assertRaisesRegex(ConfigError, "address one server"):
             self.run_suite(self.two_alias_config(1, 2))
 
+    def test_paths_that_differ_in_case_are_two_servers(self):
+        """RX-1439: a reverse proxy may send /ModelA/v1 and /modela/v1 to different servers."""
+        from infernix_eval.config import RequestConfig, TargetConfig
+        from infernix_eval.coordinator import TargetReservations
+
+        def target(name, url, capacity):
+            return TargetConfig(name, "openai_chat", url, "m", None, capacity, RequestConfig())
+
+        urls = {"one": "http://127.0.0.1:8000/ModelA/v1", "two": "http://127.0.0.1:8000/modela/v1/"}
+        config = self.two_alias_config(1, 2)
+        for name, url in urls.items():
+            object.__setattr__(config.targets[name], "base_url", url)
+        self.assertEqual(self.statuses(self.run_suite(config)), {"a": "completed", "b": "completed"})
+
+        never = threading.Event()
+        pools = TargetReservations({"one": target("one", urls["one"], 1), "two": target("two", urls["two"], 2)})
+        self.assertEqual(pools.acquire("one", 1, never), 1)
+        self.assertEqual(pools.acquire("two", 2, never), 2)  # does not wait for the other server
+        # The host and the scheme ignore case: these are aliases of one server and share its one slot.
+        pools = TargetReservations({"one": target("one", "http://HOST:8000/ModelA/v1", 1),
+                                    "two": target("two", "HTTP://host:8000/ModelA/v1/", 1)})
+        self.assertEqual(pools.acquire("one", 1, never), 1)
+        cancelled = threading.Event()
+        cancelled.set()
+        with self.assertRaises(InterruptedError):
+            pools.acquire("two", 1, cancelled)
+
     def test_a_startup_persistence_failure_releases_the_display(self):
         closed = []
 
