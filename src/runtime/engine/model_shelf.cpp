@@ -177,6 +177,7 @@ ModelShelf::Lease ModelShelf::lease_offloaded(const ModelKey& key) {
     if (key_ && (qwen4_ || mistral5_)) {
         ModelKey kept            = *key_;
         kept.load.stream_experts = key.load.stream_experts;
+        kept.load.tall_experts   = key.load.tall_experts; // follows the placement
         if (kept == key) {
             Lease lease;
             lease.shelf_                = this;

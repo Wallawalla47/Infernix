@@ -910,6 +910,40 @@ int literal_content() {
               "engine token variables and ordinary kwargs were not distinguished");
     return failures;
 }
+
+// The text before a closing `{% if NAME %}` is the render with NAME false, and only such a template says so.
+int final_conditions() {
+    struct Example {
+        const char* source;
+        const char* name;
+    };
+    const Example examples[]{
+        {"{% for x in items %}<{{ x }}>{% endfor %}{% if tail %}[{{ items|length }}]{% endif %}", "tail"},
+        {"{{ items[0] }}\n{%- if tail %}\n  t{% endif %}\n", "tail"}, // the source's last newline is not a statement
+        {"{% if tail %}only{% endif %}", "tail"},
+        {"{{ 'tail' }}{% if tail %}x{% endif %}", ""}, // written elsewhere, if only in a string
+        {"{% if tail %}x{% endif %}{% if tail %}y{% endif %}", ""},
+        {"{{ items[0] }}{% if tail %}x{% else %}y{% endif %}", ""},
+        {"{{ items[0] }}{% if tail and items %}x{% endif %}", ""},
+        {"{{ items[0] }}{% if tail %}x{% endif %}.", ""},
+        {"{% if tail %}x{% endif %}{{ items[0] }}", ""},
+        {"plain", ""},
+        {"", ""},
+    };
+    int failures = 0;
+    for (const auto& example : examples) {
+        const JinjaTemplate compiled(example.source, "final-condition");
+        const Json shown{{"items", {"a<", "é"}}, {"tail", true}}, hidden{{"items", {"a<", "é"}}, {"tail", false}};
+        const auto with = compiled.render(shown);
+        failures += check(compiled.final_condition() == example.name, "a template's final condition was misread");
+        failures += check(with.before_last_statement <= with.text.size(), "a last statement begins past the output");
+        if (*example.name == '\0') continue;
+        failures += check(with.text.substr(0, with.before_last_statement) == compiled.render(hidden).text &&
+                              with.text.size() > with.before_last_statement,
+                          "the text before the final condition is not the render without it");
+    }
+    return failures;
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -934,7 +968,7 @@ int main(int argc, char** argv) {
         const int failures = language_semantics() + loops_and_scopes() + jinja2_parity() +
                              jinja2_language_parity() + context_and_output_cancellation() + numeric_range_cases() +
                              origins_and_requests() +
-                             literal_content();
+                             literal_content() + final_conditions();
         return failures == 0 ? 0 : 1;
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

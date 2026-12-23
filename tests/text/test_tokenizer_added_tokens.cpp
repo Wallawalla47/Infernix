@@ -6,7 +6,9 @@
 #include <nlohmann/json.hpp>
 
 #include <array>
+#include <cstdint>
 #include <iostream>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -54,15 +56,17 @@ Json added(int id, const std::string& content, bool special = true) {
             {"rstrip", false},   {"normalized", false},   {"special", special}};
 }
 
-Tokenizer make(const Json& vocab, const Json& added_tokens, const Json& decoder = Json::object()) {
+Tokenizer make(const Json& vocab, const Json& added_tokens, const Json& decoder = Json::object(),
+               const Json& merges = Json::array(), std::size_t span_cache_bytes = std::size_t{32} << 20U) {
     const std::string tokenizer_json =
-        Json{{"model", {{"type", "BPE"}, {"vocab", vocab}, {"merges", Json::array()}}},
+        Json{{"model", {{"type", "BPE"}, {"vocab", vocab}, {"merges", merges}}},
              {"added_tokens", added_tokens}}
             .dump();
     const std::string config_json = Json{{"added_tokens_decoder", decoder}}.dump();
     return Tokenizer({.tokenizer_json         = tokenizer_json,
                       .tokenizer_config_json  = config_json,
-                      .generation_config_json = R"({"eos_token_id":0})"});
+                      .generation_config_json = R"({"eos_token_id":0})",
+                      .span_cache_bytes       = span_cache_bytes});
 }
 
 bool rejected(const Json& vocab, const Json& added_tokens, const Json& decoder = Json::object()) {
@@ -222,9 +226,105 @@ void test_overlay_decoding() {
 
 } // namespace
 
+// The span cache changes no result: ids and boundaries equal a tokenizer's without one, on texts that repeat and edit
+// earlier ones, at every cap, whatever the entries hold (ends recorded or not) and while a small budget evicts.
+void test_span_cache() {
+    Json vocab = byte_vocab();
+    vocab["ab"] = 300;
+    vocab["abc"] = 301;
+    vocab["de"] = 302;
+    vocab["\xC4\xA0" "a"] = 303; // " a"
+    const Json merges = Json::array({"a b", "ab c", "d e", "\xC4\xA0 a"});
+    const Json tokens = Json::array({added(256, "<m>"), added(257, "<e>")});
+    const Tokenizer cold  = make(vocab, tokens, Json::object(), merges, 0);
+    const Tokenizer warm  = make(vocab, tokens, Json::object(), merges, std::size_t{1} << 20U);
+    const Tokenizer tight = make(vocab, tokens, Json::object(), merges, 4096);
+
+    std::uint64_t state = 7;
+    const auto below    = [&](std::size_t bound) {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        return static_cast<std::size_t>((state >> 33U) % bound);
+    };
+    const std::array<std::string, 12> pieces{"abc", " abab", "de", " a", "\n\n", "  ", "7", "e\xCC\x81", "\xC3\xA9", ", ", "x", "<m"};
+    const auto body = [&] {
+        std::string out;
+        for (std::size_t n = below(90); n > 0; --n) { out += pieces[below(pieces.size())]; }
+        return out;
+    };
+    std::vector<std::string> messages;
+    for (int i = 0; i < 6; ++i) { messages.push_back(body()); }
+    const auto same = [](const BoundaryEncodedText& a, const BoundaryEncodedText& b) {
+        if (a.input_ids != b.input_ids || a.boundaries.size() != b.boundaries.size()) { return false; }
+        for (std::size_t i = 0; i < a.boundaries.size(); ++i) {
+            if (a.boundaries[i].exact_frontier != b.boundaries[i].exact_frontier ||
+                a.boundaries[i].stable_frontier != b.boundaries[i].stable_frontier) {
+                return false;
+            }
+        }
+        return true;
+    };
+    // A text's frontiers count from its first token, so tokens before the added token ahead of it shift each by their
+    // number: both tokenizers above would agree on frontiers that forgot them.
+    const std::string ahead   = "<m>" + messages[0] + "<e>";
+    const std::size_t shifted = cold.encode_with_boundaries(ahead, {}, {}, {}).input_ids.size();
+    int unshifted             = 0;
+    for (int i = 0; i < 200; ++i) {
+        const std::string text = body() + "abc";
+        const std::array<std::size_t, 2> alone{below(text.size()), text.size() - 1};
+        const std::array<std::size_t, 2> after{ahead.size() + alone[0], ahead.size() + alone[1]};
+        const BoundaryEncodedText want = cold.encode_with_boundaries(text, alone, {}, {});
+        for (const Tokenizer* tokenizer : {&cold, &warm}) {
+            const BoundaryEncodedText got = tokenizer->encode_with_boundaries(ahead + text, after, {}, {});
+            for (std::size_t mark = 0; mark < alone.size(); ++mark) {
+                const auto& a = want.boundaries[mark];
+                const auto& b = got.boundaries[mark];
+                if (b.stable_frontier != a.stable_frontier + shifted ||
+                    b.exact_frontier.has_value() != a.exact_frontier.has_value() ||
+                    (a.exact_frontier && *b.exact_frontier != *a.exact_frontier + shifted)) {
+                    ++unshifted;
+                }
+            }
+        }
+    }
+    expect(unshifted == 0, std::to_string(unshifted) + " frontiers did not move with the tokens before their text");
+
+    int differ = 0;
+    for (int turn = 0; turn < 400; ++turn) {
+        if (below(3) == 0) { messages[below(messages.size())] = body(); }
+        if (messages.size() < 14 && below(4) == 0) { messages.push_back(body()); }
+        std::string text;
+        std::vector<infernix::text::ByteSpan> literals;
+        std::vector<std::size_t> marks;
+        for (const std::string& message : messages) {
+            text += "<m>";
+            marks.push_back(text.size());
+            const std::size_t begin = text.size();
+            text += message;
+            if (below(5) == 0) {
+                text += "<e>literal<m>";
+                literals.push_back({begin, text.size()});
+            }
+            if (below(3) == 0 && !message.empty()) { marks.push_back(begin + below(message.size())); }
+            text += "<e>";
+        }
+        std::size_t cap = std::numeric_limits<std::size_t>::max();
+        if (below(3) == 0) { cap = 1 + below(cold.encode_with_boundaries(text, {}, {}, literals).input_ids.size() + 2); }
+        const BoundaryEncodedText want = cold.encode_with_boundaries(text, marks, {.max_tokens = cap}, literals);
+        for (const Tokenizer* tokenizer : {&warm, &tight}) {
+            if (!same(want, tokenizer->encode_with_boundaries(text, marks, {.max_tokens = cap}, literals))) { ++differ; }
+        }
+    }
+    expect(differ == 0, "a tokenizer with a span cache encoded " + std::to_string(differ) + " texts differently");
+    expect(cold.span_cache_stats().hits == 0 && cold.span_cache_stats().entries == 0, "a disabled span cache holds entries");
+    const auto hot = warm.span_cache_stats();
+    expect(hot.hits > hot.misses, "repeated messages did not come from the span cache");
+    const auto small = tight.span_cache_stats();
+    expect(small.bytes <= 4096 && small.entries > 0, "the span cache passed its budget");
+}
+
 int main() {
     for (void (*test)() : {test_longest_added_token, test_vocabulary_overlay, test_seam_keeps_unrelated_boundaries,
-                           test_cap_at_input_end, test_cap_and_interior_boundaries, test_overlay_decoding}) {
+                           test_cap_at_input_end, test_cap_and_interior_boundaries, test_overlay_decoding, test_span_cache}) {
         try {
             test();
         } catch (const std::exception& error) {

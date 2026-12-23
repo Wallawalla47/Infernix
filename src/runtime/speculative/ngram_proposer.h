@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <limits>
+#include <memory>
 #include <mutex>
 #include <new>
 #include <span>
@@ -36,7 +37,7 @@ public:
     }
 
     // lazy_storage (a caller whose proposers are many and short-lived says so: Qwen3.5's per-request index, built
-    // before admission): the ring and the buckets are not written at construction. They are zero pages the OS commits
+    // before admission, and Qwen4's, built at a prompt's last call): the ring and the buckets are not written at construction. They are zero pages the OS commits
     // on first touch, taken from a process-wide pool of the blocks earlier lazy proposers released (BlockPool), so a
     // short history pays only for the pages it reaches and a later request reuses pages an earlier one already
     // touched. A recycled block still holds its earlier owners' bucket entries; every entry carries the generation of
@@ -55,7 +56,7 @@ public:
         gen_ = buckets_.stamp();
     }
 
-    void boundary() { append(-1); }
+    void boundary() { write(Token{-1}); }
 
     // Empties the corpus for a new history over the same storage and boundaries, in O(1): everything before the
     // current end is no longer live (live_begin), so a lookup skips every older bucket entry and the new history's
@@ -64,7 +65,46 @@ public:
     void clear() {
         floor_         = end_;
         segment_start_ = end_;
+        cursor_        = 0;
+        indexed_       = 0;
+        pieces_.clear();
+        sources_.clear();
     }
+
+    // How many tokens of `history`, from its beginning, this index holds: those of the last history (append()) that begin it.
+    [[nodiscard]] std::size_t shared(std::span<const Token> history) const {
+        const auto stored = [&](Token t) { return std::binary_search(boundaries_.begin(), boundaries_.end(), t) ? Token{-1} : t; };
+        std::size_t n = 0;
+        for (const Piece& piece : pieces_) {
+            if (piece.from != n || piece.at < live_begin()) { return n; }
+            for (std::size_t i = 0; i < piece.count; ++i, ++n) {
+                if (n == history.size() || at(piece.at + i) != stored(history[n])) { return n; }
+            }
+        }
+        return n;
+    }
+
+    // Starts a history over this index and returns how many of its tokens it need not be given: a conversation's next turn
+    // begins with the last one's text, at 131,072 tokens some 400,000 inserts (3 to 4 ms; going on takes 0.2). What the last history held beyond that stays as a
+    // source of its own. An index that shares less than kLeastShared tokens, or whose ring the rest and an answer would
+    // overrun, is emptied (0).
+    [[nodiscard]] std::size_t begin(std::span<const Token> history) {
+        const std::size_t kept = shared(history);
+        if (kept < kLeastShared || end_ - live_begin() + (history.size() - kept) + kOutputRoom > tokens_.size()) {
+            clear();
+            return 0;
+        }
+        while (pieces_.back().from >= kept) { pieces_.pop_back(); }
+        pieces_.back().count = kept - pieces_.back().from;
+        indexed_             = kept;
+        cursor_              = 0;
+        boundary(); // what follows here did not follow the last history's text
+        return kept;
+    }
+    static constexpr std::size_t kLeastShared = 1'024, kOutputRoom = 8'192;
+
+    // Every token written so far, boundaries and sources too: tests.
+    [[nodiscard]] std::uint64_t written() const noexcept { return end_; }
 
     // The bucket generation this proposer writes (0 unless lazy; a lazy one's is 1 for the first owner of a block,
     // and an earlier owner's plus one for a recycled one): tests.
@@ -75,19 +115,30 @@ public:
         std::sort(boundaries_.begin(), boundaries_.end());
     }
 
+    // The history's next token, or its next ones.
     void append(Token token) {
+        extend_history(1);
+        write(token);
+    }
+    void append(std::span<const Token> tokens) {
+        if (tokens.empty()) { return; }
+        extend_history(tokens.size());
+        write(tokens);
+    }
+
+private:
+    void write(Token token) {
         if (!store(token)) { return; }
         for (const auto n : widths_) {
             if (insertable(n)) { insert(hash_at(end_ - n, n), n); }
         }
     }
 
-    // Indexes a whole span between boundaries. Each window is hashed once from the input, a few
-    // tokens before its insert, so its bucket line is already on its way; an inserted window
-    // never spans a boundary, so the input holds exactly the tokens the ring then holds, and the
-    // index is the one token-by-token append() builds.
-    void ingest(std::span<const Token> tokens) {
-        boundary();
+    // Writes a whole span: the index is the one token-by-token write() builds. Each window that lies in the span is
+    // hashed once from it, a few tokens before its insert, so its bucket line is already on its way; an inserted window
+    // never spans a boundary, so the input holds exactly the tokens the ring then holds. The first windows reach back
+    // into the segment before the span: those are hashed from the ring.
+    void write(std::span<const Token> tokens) {
         constexpr std::size_t kLookahead = 8;
         std::array<std::array<std::uint64_t, widths_.size()>, kLookahead> ahead{};
         const auto hash_windows = [&](std::size_t end) {
@@ -106,10 +157,41 @@ public:
             if (end + kLookahead <= tokens.size()) { hash_windows(end + kLookahead); }
             if (!store(tokens[end - 1])) { continue; }
             for (std::size_t w = 0; w < widths_.size(); ++w) {
-                if (insertable(widths_[w])) { insert(hashes[w], widths_[w]); }
+                const std::uint32_t n = widths_[w];
+                if (insertable(n)) { insert(end < n ? hash_at(end_ - n, n) : hashes[w], n); }
             }
         }
+    }
+
+public:
+    // Indexes a whole span between boundaries: a source beside the history.
+    void ingest(std::span<const Token> tokens) {
         boundary();
+        write(tokens);
+        boundary();
+    }
+
+    // Indexes the latest of `sources` that leave the ring room for a history of `history` tokens and kOutputRoom of output, in
+    // their order, equal ones once. Those an earlier turn brought are still there (begin()).
+    void ingest_latest(std::span<const std::vector<Token>> sources, std::size_t history) {
+        const std::size_t used = std::max(history, static_cast<std::size_t>(end_ - live_begin()));
+        std::size_t room  = tokens_.size() - std::min(tokens_.size(), used + kOutputRoom);
+        std::size_t first = sources.size();
+        std::vector<char> held(sources.size(), 0);
+        while (first > 0) {
+            const std::vector<Token>& source = sources[first - 1];
+            const std::uint64_t key          = hash(source, static_cast<std::uint32_t>(source.size()));
+            const bool here = std::find(sources_.begin(), sources_.end(), key) != sources_.end() ||
+                              std::find(sources.begin() + static_cast<std::ptrdiff_t>(first), sources.end(), source) != sources.end();
+            if (!here && source.size() + 2 > room) { break; }
+            if (!here) { room -= source.size() + 2; }
+            held[--first] = here ? 1 : 0;
+        }
+        for (; first < sources.size(); ++first) {
+            if (held[first] != 0) { continue; }
+            sources_.push_back(hash(sources[first], static_cast<std::uint32_t>(sources[first].size())));
+            ingest(sources[first]);
+        }
     }
 
     [[nodiscard]] Match propose_for_round(std::span<const Token> history, std::uint32_t maximum,
@@ -140,11 +222,15 @@ public:
     // Every source whose suffix match qualifies, best first by propose()'s order (longer match, then
     // longer draft; the first found among equals), at most `limit`, each with its own continuation of
     // up to `maximum` tokens. Sources are told apart by their end position, so a window found at
-    // several widths counts once. The first is propose()'s choice: an n-gram tree's main chain.
+    // several widths counts once. The first is propose()'s choice: an n-gram tree's main chain (with no
+    // qualifying source, the last one resumed: resume()).
     [[nodiscard]] std::vector<Match> propose_candidates(std::span<const Token> history, std::uint32_t maximum,
                                                         std::uint32_t minimum_match, std::size_t limit) const {
         std::vector<Match> found;
         if (maximum == 0 || limit == 0) { return found; }
+        std::uint32_t longest = 0; // the first choice's match, its draft's length and its source's end
+        std::size_t most      = 0;
+        std::uint64_t source  = 0;
         std::array<std::uint64_t, widths_.size() * 4> ends{};
         std::size_t seen = 0;
         for (const auto n : widths_) {
@@ -185,9 +271,18 @@ public:
                     if (token < 0) { break; }
                     draft.push_back(token);
                 }
-                if (!draft.empty()) { found.push_back({std::move(draft), matched}); }
+                if (draft.empty()) { continue; }
+                if (matched > longest || (matched == longest && draft.size() > most)) {
+                    longest = matched, most = draft.size(), source = entry.end;
+                }
+                found.push_back({std::move(draft), matched});
             }
         }
+        if (found.empty()) {
+            if (Match again = resume(history, maximum); !again.tokens.empty()) { found.push_back(std::move(again)); }
+            return found;
+        }
+        cursor_ = source;
         // propose() keeps the first of equals unless a later one is strictly better: a stable sort
         // by (matched, then draft length) descending puts its choice first.
         std::stable_sort(found.begin(), found.end(), [](const Match& a, const Match& b) {
@@ -197,10 +292,13 @@ public:
         return found;
     }
 
+    // The longest suffix match's continuation; without one of `minimum_match` tokens, the last source's where the history has
+    // come back to it (resume()).
     [[nodiscard]] Match propose(std::span<const Token> history, std::uint32_t maximum,
                                 std::uint32_t minimum_match = 12) const {
         Match best;
         if (maximum == 0) { return best; }
+        std::uint64_t source = 0;
         for (const auto n : widths_) {
             if (history.size() < n) { continue; }
             const auto tail = history.last(n);
@@ -237,12 +335,19 @@ public:
                 }
                 if (!draft.empty() &&
                     (matched > best.matched || draft.size() > best.tokens.size())) {
-                    best = {std::move(draft), matched};
+                    best   = {std::move(draft), matched};
+                    source = entry.end;
                 }
             }
         }
+        if (best.tokens.empty()) { return resume(history, maximum); }
+        cursor_ = source;
         return best;
     }
+
+    // A resumed copy's match (counted up to kResumeCounted) and how far from the last source's place it is looked for, ahead and back.
+    static constexpr std::uint32_t kResumeMatch = 4, kResumeCounted = 64;
+    static constexpr std::uint64_t kResumeAhead = 64, kResumeBack = 32;
 
 private:
     // `gen` (the entry's former padding) is the generation of the proposer that wrote it: see the constructor.
@@ -255,10 +360,11 @@ private:
 
     // Process-wide blocks released by lazy proposers: a block keeps the pages its earlier owners touched, so the next
     // owner pays neither a fill nor first-touch page faults. The bound: at most kPoolBlocks blocks are kept per block
-    // size and the rest are freed. The only lazy caller, Qwen3.5's per-request index, takes a 4 MiB ring (2^20 tokens of
+    // size and the rest are freed. A process takes one size: Qwen3.5's per-request index a 4 MiB ring (2^20 tokens of
     // 4 bytes) and a 32 MiB bucket array (2^19 buckets of 64 bytes), so the pool holds at most 8 x (4 + 32) = 288 MiB
-    // of host memory, of the pages the released owners touched (a short request touches a small part of a block).
-    // Another lazy size would add its own 8 blocks. The pool is never emptied while the process runs.
+    // of host memory, of the pages the released owners touched (a short request touches a small part of a block);
+    // Qwen4's half of that at a 262,144-token context, and no more blocks than it has lanes. Another lazy size would
+    // add its own 8 blocks. The pool is never emptied while the process runs.
     class BlockPool {
     public:
         struct Block {
@@ -378,6 +484,24 @@ private:
     std::uint64_t segment_start_ = 0;
     std::uint64_t floor_         = 0; // the first live position (clear)
     std::uint32_t gen_           = 0; // the bucket generation this proposer writes and accepts
+    // Where the last proposed source goes on: the token behind the last one the history took from it (0: none). A lookup sets it,
+    // store() moves it.
+    mutable std::uint64_t cursor_ = 0;
+    // The history's tokens (append()) as they lie in the ring: `count` from token `from` on at `at`. Sources lie between them.
+    struct Piece {
+        std::size_t from = 0;
+        std::uint64_t at = 0;
+        std::size_t count = 0;
+    };
+    std::vector<Piece> pieces_;
+    std::size_t indexed_ = 0;
+    std::vector<std::uint64_t> sources_; // the hashes of ingest_latest()'s: one the ring has written over left it full, without room for any
+
+    void extend_history(std::size_t count) {
+        if (pieces_.empty() || pieces_.back().at + pieces_.back().count != end_) { pieces_.push_back({indexed_, end_, 0}); }
+        pieces_.back().count += count;
+        indexed_ += count;
+    }
 
     [[nodiscard]] static bool power_of_two(std::size_t value) {
         return value != 0 && (value & (value - 1)) == 0;
@@ -393,9 +517,46 @@ private:
 #endif
     }
 
+    // The last source's continuation once the history has come back to it. A text copied with changes (an edit's new text, a
+    // renamed call) leaves its source for a few tokens and goes on close to where it left; a lookup alone waits for
+    // `minimum_match` equal tokens after every change, some two rounds. Four tokens are enough there, and only there: as a rule for
+    // every source they cost ordinary code 3.6 % through wrong copies. Seven edits of files (2026-12-22): 13.7 -> 15.0 tokens a round
+    // on the 27B, 15.1 -> 15.4 on Muse, the replies on Qwen4-35B-A3B 0 to 2.5 % faster.
+    [[nodiscard]] Match resume(std::span<const Token> history, std::uint32_t maximum) const {
+        if (cursor_ == 0 || history.size() < kResumeMatch) { return {}; }
+        const auto tail = history.last(kResumeMatch);
+        if (std::find_if(tail.begin(), tail.end(), [](Token t) { return t < 0; }) != tail.end()) { return {}; }
+        const auto continued = [&](std::uint64_t end) {
+            Match match;
+            if (end >= end_ || end < live_begin() + kResumeMatch) { return match; }
+            for (std::uint32_t j = 0; j < kResumeMatch; ++j) {
+                if (at(end - kResumeMatch + j) != tail[j]) { return match; }
+            }
+            match.matched = kResumeMatch;
+            while (match.matched < std::min<std::size_t>(history.size(), kResumeCounted) && end - match.matched > live_begin() &&
+                   at(end - match.matched - 1) >= 0 && at(end - match.matched - 1) == history[history.size() - match.matched - 1]) {
+                ++match.matched;
+            }
+            for (std::uint64_t p = end; p < end_ && match.tokens.size() < maximum && at(p) >= 0; ++p) { match.tokens.push_back(at(p)); }
+            return match;
+        };
+        const std::uint64_t from = cursor_;
+        for (std::uint64_t step = 0; step <= kResumeAhead + kResumeBack; ++step) {
+            const bool ahead = step <= kResumeAhead;
+            if (!ahead && step - kResumeAhead >= from) { break; }
+            const std::uint64_t end = ahead ? from + step : from - (step - kResumeAhead);
+            if (Match match = continued(end); !match.tokens.empty()) {
+                cursor_ = end;
+                return match;
+            }
+        }
+        return {};
+    }
+
     // Writes the next ring token; false when it is a boundary, which starts a new segment.
     bool store(Token token) {
         if (std::binary_search(boundaries_.begin(), boundaries_.end(), token)) { token = -1; }
+        if (cursor_ != 0 && token >= 0 && cursor_ < end_ && cursor_ >= live_begin() && at(cursor_) == token) { ++cursor_; }
         tokens_[end_ & token_mask_] = token;
         ++end_;
         if (token < 0) {
@@ -445,5 +606,19 @@ private:
         return finalize_hash(h);
     }
 };
+
+// The index of lane `lane` for a new history: its own, or a free lane's that holds more of it (the conversation's last turn ran
+// there), which changes places with it. Returns how many of the history's tokens it holds (NgramProposer::begin).
+template <class Free>
+[[nodiscard]] std::size_t begin_history(std::span<std::unique_ptr<NgramProposer>> indexes, std::size_t lane,
+                                        std::span<const NgramProposer::Token> history, Free&& free) {
+    std::size_t best = lane, most = indexes[lane]->shared(history);
+    for (std::size_t i = 0; i < indexes.size(); ++i) {
+        if (i == lane || !free(i)) { continue; }
+        if (const std::size_t n = indexes[i]->shared(history); n > most) { best = i, most = n; }
+    }
+    if (best != lane) { std::swap(indexes[lane], indexes[best]); }
+    return indexes[lane]->begin(history);
+}
 
 } // namespace infernix::runtime::speculative

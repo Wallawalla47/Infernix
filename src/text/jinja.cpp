@@ -92,6 +92,7 @@ struct JinjaTemplate::Impl {
     std::string source_name;
     std::shared_ptr<const std::string> source;
     jinja::program program;
+    std::string final_condition;
 
     Impl(std::string text, std::string name) : source_name(std::move(name)) {
         try {
@@ -100,6 +101,13 @@ struct JinjaTemplate::Impl {
             source        = std::make_shared<const std::string>(std::move(tokens.source));
             tokens.source = *source;
             program       = jinja::parse_from_tokens(tokens);
+            if (!program.body.empty()) {
+                const auto* const last = dynamic_cast<const jinja::if_statement*>(program.body.back().get());
+                const auto* const name = last != nullptr && last->alternate.empty()
+                                             ? dynamic_cast<const jinja::identifier*>(last->test.get())
+                                             : nullptr;
+                if (name != nullptr && source->find(name->val) == source->rfind(name->val)) { final_condition = name->val; }
+            }
         } catch (const std::exception& error) {
             throw std::invalid_argument(source_name + ": " + error.what());
         }
@@ -108,6 +116,8 @@ struct JinjaTemplate::Impl {
 
 JinjaTemplate::JinjaTemplate(std::string source, std::string source_name)
     : impl_(std::make_shared<Impl>(std::move(source), std::move(source_name))) {}
+
+const std::string& JinjaTemplate::final_condition() const noexcept { return impl_->final_condition; }
 
 TemplateOutput JinjaTemplate::render(const nlohmann::ordered_json& input,
                                      const TemplateRenderOptions& options) const {
@@ -137,8 +147,13 @@ TemplateOutput JinjaTemplate::render(const nlohmann::ordered_json& input,
             if (!tags.empty()) append_pointer_component(pointer, item.key());
             context.set_val(item.key(), convert(item.value(), pointer, tags, literal, state.checkpoint));
         }
-        const jinja::string rendered = jinja::runtime(context).render(impl_->program);
+        jinja::string rendered;
+        jinja::runtime runtime(context);
+        const std::size_t statements = impl_->program.body.size(), last = statements - std::min<std::size_t>(statements, 1);
+        runtime.render(impl_->program, 0, last, rendered);
         TemplateOutput result;
+        result.before_last_statement = rendered.byte_size();
+        runtime.render(impl_->program, last, statements, rendered);
         result.text.reserve(rendered.byte_size());
         for (const auto& part : rendered.parts) {
             if (state.checkpoint) state.checkpoint(); // output assembly of a large render

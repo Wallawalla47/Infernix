@@ -1,12 +1,14 @@
 #pragma once
 
 #include "text/byte_span.h"
+#include "text/encoded_span_cache.h"
 
 #include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -74,6 +76,9 @@ struct TokenizerResources {
     std::string_view generation_config_json;
     // The family's pipeline: an omitted description in tokenizer.json takes it, a present one must equal it.
     TokenizerPipeline pipeline = TokenizerPipeline::Qwen;
+    // Host memory for the encodings of earlier texts' spans (EncodedSpanCache); 0 encodes every text in full. The ids
+    // are the same either way.
+    std::size_t span_cache_bytes = std::size_t{32} << 20U;
 };
 
 struct BpeMergeRule {
@@ -194,6 +199,11 @@ public:
         return byte_token_ids_[byte];
     }
 
+    // The span cache's counters; zeros without one.
+    [[nodiscard]] EncodedSpanCache::Stats span_cache_stats() const {
+        return span_cache_ ? span_cache_->stats() : EncodedSpanCache::Stats{};
+    }
+
     // Transparent string hashing, so a pre-tokenized word (a view into the input) is looked up without a copy.
     struct WordHash {
         using is_transparent = void;
@@ -217,6 +227,8 @@ private:
     std::vector<AddedToken> added_tokens_;
     std::array<std::vector<std::size_t>, 256> added_token_candidates_;
     std::vector<int> default_stop_token_ids_;
+    // Shared by copies of this Tokenizer: they encode alike.
+    std::shared_ptr<EncodedSpanCache> span_cache_;
 };
 
 } // namespace infernix::text

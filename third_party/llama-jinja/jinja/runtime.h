@@ -912,6 +912,8 @@ struct runtime {
 
     // The program's output, as one string with its parts' origins.
     string render(const program& prog);
+    // Its statements [begin, end) alone, their output appended to `out`.
+    void render(const program& prog, size_t begin, size_t end, string& out);
 
     static std::string debug_dump_program(const program& prog, const std::string& src);
 };
