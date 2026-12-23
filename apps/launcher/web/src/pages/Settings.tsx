@@ -527,7 +527,7 @@ export function SettingsPage() {
             </FieldRow>
             <FieldRow
               label="Keep each model's prefix cache"
-              help="Save the prefix cache when a model unloads and restore it at its next load (adds --prefix-cache-file in the launcher folder; several GB per model)."
+              help="Save the prefix cache when a model unloads and restore it at its next load (adds --prefix-cache-file in the launcher folder; several GB per model). A configuration without a Host prefix cache (--host-context-mib 0, --no-prefix-reuse) has none to save."
             >
               <div className="flex sm:justify-end">
                 <Switch

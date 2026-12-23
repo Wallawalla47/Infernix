@@ -51,6 +51,10 @@ enum class ModelKind {
 // NVFP4 artifacts): --expert-csf, a non-zero --expert-tail-skip, --expert-stripe or an --expert-ram-mib size.
 [[nodiscard]] bool keeps_experts_offloaded(const Args& args);
 
+// Whether these launch parameters leave a prefix cache that --prefix-cache-file can save: infernix-serve refuses that
+// option without prefix reuse (--no-prefix-reuse) and without the Host tier it saves (--host-context-mib 0).
+[[nodiscard]] bool saves_prefix_cache(const Args& args);
+
 // Whether this model, with these launch parameters, takes --max-context auto: offloaded experts (an offloaded model, or
 // keeps_experts_offloaded) share the VRAM the KV pool would take, so infernix-serve refuses it there.
 [[nodiscard]] bool supports_context_auto(const ScannedModel& model, const Args& args = {});

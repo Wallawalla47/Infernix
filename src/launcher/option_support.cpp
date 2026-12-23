@@ -141,6 +141,16 @@ bool keeps_experts_offloaded(const Args& args) {
            (ram && *ram != "auto") || (skip && nonzero_count(*skip));
 }
 
+bool saves_prefix_cache(const Args& args) {
+    if (has_flag(args, "--no-prefix-reuse")) { return false; }
+    // Zero as infernix-serve reads a size in MiB (serve_options.cpp parse_host_context_mib: decimal digits, a fraction
+    // allowed): "0", "00", "0.0". Any other text is a size, `auto`, or left for the server to refuse.
+    const std::optional<std::string> host = flag_value(args, "--host-context-mib");
+    const bool zero = host && host->starts_with('0') && !host->ends_with('.') &&
+                      host->find_first_not_of("0.") == std::string::npos && std::count(host->begin(), host->end(), '.') <= 1;
+    return !zero;
+}
+
 bool supports_context_auto(const ScannedModel& model, const Args& args) {
     // Resident experts (Qwen4-35B-A3B's NVFP4 artifacts) leave the KV pool all the VRAM it may take.
     return model_kind(model) == ModelKind::Unknown || (!model.offloaded_experts && !keeps_experts_offloaded(args));

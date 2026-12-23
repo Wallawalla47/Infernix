@@ -833,8 +833,7 @@ std::optional<std::string> Launcher::alias_owner(const std::string& alias) const
 // Model lifecycle
 
 std::optional<std::filesystem::path> Launcher::prefix_cache_file(const std::string& config_id, const Args& args) const {
-    if (!store_.settings().persist_prefix_cache || has_flag(args, "--prefix-cache-file") ||
-        has_flag(args, "--no-prefix-reuse")) {
+    if (!store_.settings().persist_prefix_cache || has_flag(args, "--prefix-cache-file") || !saves_prefix_cache(args)) {
         return std::nullopt;
     }
     std::string name = config_id;

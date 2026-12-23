@@ -191,6 +191,11 @@ infernix_add_test(infernix_launcher_b_test CPU
   SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_launcher_b.cpp"
   LIBRARIES infernix_launcher infernix_option_table)
 
+# A whole launcher in the test's process, driven through its HTTP routes (no infernix-serve runs).
+infernix_add_test(infernix_launcher_service_test CPU
+  SOURCES "${CMAKE_CURRENT_LIST_DIR}/../test_launcher_service.cpp"
+  LIBRARIES infernix_launcher)
+
 # The launcher's Configure form has a control for every infernix-serve option (it reads the
 # server's option table and the form's option list; nothing is built or run).
 add_test(NAME infernix_launcher_option_coverage_test

@@ -1,0 +1,242 @@
+// The launcher as a whole: a Launcher in this process, on a data folder of its own and a free loopback port, driven
+// through its HTTP routes as the web UI and coding tools drive it. No infernix-serve runs: the library holds one small
+// artifact file, and a stand-in HTTP server plays the infernix-serve the launcher attaches to. Complements
+// test_launcher.cpp, which checks the parts one by one.
+
+#include "launcher/launcher.h"
+#include "launcher/option_support.h"
+#include "launcher/util.h"
+
+#include <httplib.h>
+
+#include <algorithm>
+#include <atomic>
+#include <chrono>
+#include <cstdint>
+#include <cstring>
+#include <filesystem>
+#include <fstream>
+#include <functional>
+#include <iostream>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <utility>
+#include <vector>
+
+namespace {
+
+using namespace infernix::launcher;
+using namespace std::chrono_literals;
+namespace fs = std::filesystem;
+
+int failures = 0;
+
+void check(bool condition, const std::string& message) {
+    if (!condition) {
+        ++failures;
+        std::cerr << "FAILED: " << message << "\n";
+    }
+}
+
+bool wait_until(const std::function<bool()>& done, std::chrono::milliseconds limit = 20s) {
+    const auto end = std::chrono::steady_clock::now() + limit;
+    while (!done()) {
+        if (std::chrono::steady_clock::now() >= end) { return false; }
+        std::this_thread::sleep_for(20ms);
+    }
+    return true;
+}
+
+fs::path fresh_dir(const char* name) {
+    const fs::path dir = fs::temp_directory_path() / name;
+    std::error_code ignored;
+    fs::remove_all(dir, ignored);
+    fs::create_directories(dir, ignored);
+    return dir;
+}
+
+int free_port() {
+    httplib::Server probe;
+    const int port = probe.bind_to_any_port("127.0.0.1");
+    probe.stop();
+    return port;
+}
+
+// The library's one artifact: its id is the bytes 1 to 16, so its key is kKey.
+constexpr const char* kKey = "0102030405060708090a0b0c0d0e0f10";
+
+void write_artifact(const fs::path& path) {
+    const Json directory = {
+        {"components",
+         {{"text",
+           {{"config",
+             {{"architectures", Json::array({"Qwen4ExpForCausalLM"})},
+              {"model_type", "qwen4_exp_text"},
+              {"hidden_size", 2560},
+              {"num_hidden_layers", 48},
+              {"vocab_size", 248320},
+              {"max_position_embeddings", 262144},
+              {"num_experts", 512}}},
+            {"proposal", {{"domain", "indexed"}, {"rows", 131072}}}}}}},
+        {"objects", Json::array({{{"id", "a"}, {"kind", "tensor"}, {"format", "nvfp4"}, {"bytes", 900}}})},
+        {"files", Json::array({{{"path", nullptr}, {"payload_bytes", 1000}}})},
+        {"metadata", {{"name", "Service-Test"}}}};
+    const std::string text = directory.dump();
+    std::string entry(32, '\0');
+    std::memcpy(entry.data(), "NINFER\0\x03", 8);
+    for (int i = 0; i < 8; ++i) { entry[8 + i] = static_cast<char>((text.size() >> (8 * i)) & 0xFF); }
+    for (int i = 0; i < 16; ++i) { entry[16 + i] = static_cast<char>(1 + i); }
+    entry += text;
+    entry.resize((entry.size() + 4095) / 4096 * 4096 + 1000, '\0');
+    fs::create_directories(path.parent_path());
+    std::ofstream(path, std::ios::binary | std::ios::trunc) << entry;
+}
+
+struct Answer {
+    int status = 0; // 0: no answer
+    Json body  = nullptr;
+};
+
+// A launcher serving on `data` (its memory file is written with `settings` when there is none yet) until destroyed.
+class Service {
+public:
+    Service(const fs::path& data, Json settings) {
+        write_artifact(data / "models" / "Service-Test.infernix");
+        const fs::path memory = data / "infernix-launcher.json";
+        if (!fs::exists(memory)) {
+            settings["model_dirs"]   = Json::array({path_utf8(data / "models")});
+            settings["open_browser"] = false;
+            std::ofstream(memory, std::ios::binary) << Json{{"schema", 1}, {"settings", settings}}.dump();
+        }
+        LauncherOptions options;
+        options.data_dir         = data;
+        options.host             = "127.0.0.1";
+        options.serve_executable = data / "no-infernix-serve"; // nothing here starts a server
+        options.open_browser     = false;
+        options.version          = "test";
+        std::string error;
+        for (int attempt = 0; attempt < 5; ++attempt) { // another program may take the port in between
+            port_        = free_port();
+            options.port = port_;
+            launcher_    = std::make_unique<Launcher>(options);
+            if (launcher_->bind(error)) { break; }
+            launcher_->stop();
+            launcher_.reset();
+        }
+        if (!launcher_) { throw std::runtime_error(error); }
+        thread_ = std::thread([this] { (void)launcher_->serve(); });
+        if (!wait_until([this] { return get("/health").status == 200; })) {
+            stop();
+            throw std::runtime_error("the launcher did not answer /health");
+        }
+    }
+    ~Service() { stop(); }
+    Service(const Service&)            = delete;
+    Service& operator=(const Service&) = delete;
+
+    void stop() {
+        if (!launcher_) { return; }
+        launcher_->stop();
+        if (thread_.joinable()) { thread_.join(); }
+        launcher_.reset();
+    }
+
+    [[nodiscard]] httplib::Client client() const {
+        httplib::Client http("127.0.0.1", port_);
+        http.set_read_timeout(30, 0);
+        return http;
+    }
+    Answer get(const std::string& path) const {
+        auto http = client();
+        return answer(http.Get(path));
+    }
+    Answer put(const std::string& path, const Json& body) const {
+        auto http = client();
+        return answer(http.Put(path, body.dump(), "application/json"));
+    }
+    Answer post(const std::string& path, const Json& body) const {
+        auto http = client();
+        return answer(http.Post(path, body.dump(), "application/json"));
+    }
+
+    // The artifact's route prefix, once the first scan has found it.
+    std::string model() const {
+        const bool found = wait_until([this] {
+            const Answer library = get("/launcher/api/library");
+            return library.status == 200 && !library.body["models"].empty();
+        });
+        if (!found) { throw std::runtime_error("the library scan did not find the artifact"); }
+        return std::string("/launcher/api/models/") + kKey;
+    }
+
+private:
+    static Answer answer(const httplib::Result& result) {
+        Answer out;
+        if (!result) { return out; }
+        out.status = result->status;
+        try {
+            out.body = Json::parse(result->body);
+        } catch (const Json::exception&) {}
+        return out;
+    }
+
+    std::unique_ptr<Launcher> launcher_;
+    std::thread thread_;
+    int port_ = 0;
+};
+
+bool holds(const Json& list, const std::string& text) {
+    return std::any_of(list.begin(), list.end(), [&](const Json& item) { return item.is_string() && item.get<std::string>() == text; });
+}
+
+// IC-D16: with "Keep each model's prefix cache" on, a configuration without a Host tier gets no --prefix-cache-file,
+// which infernix-serve refuses beside --host-context-mib 0.
+void test_kept_prefix_cache_needs_a_host_tier() {
+    for (const char* zero : {"0", "00", "0.0", "0.000"}) {
+        check(!saves_prefix_cache({"--host-context-mib", zero}), std::string("no Host tier: --host-context-mib ") + zero);
+        check(!saves_prefix_cache({std::string("--host-context-mib=") + zero}), std::string("...in the = form: ") + zero);
+    }
+    for (const char* size : {"auto", "1", "0.5", "10", "4096", "100"}) {
+        check(saves_prefix_cache({"--host-context-mib", size}), std::string("a Host tier: --host-context-mib ") + size);
+    }
+    check(saves_prefix_cache({}), "the server's default keeps a Host tier");
+    check(!saves_prefix_cache({"--no-prefix-reuse"}), "no prefix cache at all");
+    check(saves_prefix_cache({"--host-context-mib", "0", "--host-context-mib", "8192"}) &&
+              !saves_prefix_cache({"--host-context-mib", "8192", "--host-context-mib", "0"}),
+          "the last occurrence decides, as in infernix-serve");
+
+    const fs::path data = fresh_dir("infernix-launcher-service-prefix-cache");
+    {
+        Service service(data, {{"persist_prefix_cache", true}});
+        const std::string model = service.model();
+        const Answer without = service.post(model + "/preview", {{"args", Json::array({"--host-context-mib", "0"})}});
+        check(without.status == 200 && !holds(without.body["argv"], "--prefix-cache-file"),
+              "IC-D16: the command of a configuration with --host-context-mib 0 names no prefix cache file");
+        const Answer with = service.post(model + "/preview", {{"args", Json::array({"--host-context-mib", "4096"})}});
+        check(with.status == 200 && holds(with.body["argv"], "--prefix-cache-file"),
+              "...and that of one with a Host tier does");
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
+} // namespace
+
+int main() {
+    const std::vector<std::pair<const char*, void (*)()>> tests = {
+        {"kept prefix cache", test_kept_prefix_cache_needs_a_host_tier},
+    };
+    for (const auto& [name, test] : tests) {
+        try {
+            test();
+        } catch (const std::exception& error) { check(false, std::string(name) + ": " + error.what()); }
+    }
+    if (failures != 0) {
+        std::cerr << failures << " launcher service checks failed\n";
+        return 1;
+    }
+    return 0;
+}
