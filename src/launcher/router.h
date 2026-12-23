@@ -148,9 +148,12 @@ public:
 
     [[nodiscard]] int in_flight() const;
     [[nodiscard]] int waiting() const;
-    // The model a queued switch will load next, if any.
+    // The next model to load, the one loading now included: what an attach or a deletion must not come beside.
     [[nodiscard]] std::optional<std::string> pending_model() const;
     [[nodiscard]] std::optional<std::string> loading_model() const;
+    // The model that waits for the one ready or loading now to make way: a switch still ahead. None while a model
+    // loads that nothing follows, or when none is there to wait for.
+    [[nodiscard]] std::optional<std::string> waiting_switch() const;
     // Whether the load in progress was cancelled (request_unload, or a forced load of another model, since it began).
     [[nodiscard]] bool load_cancelled() const;
     void shutdown();

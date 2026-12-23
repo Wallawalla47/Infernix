@@ -1175,7 +1175,7 @@ Json Launcher::instance_json() const {
     const InstanceSnapshot s = supervisor_->snapshot();
     Json memory              = nullptr;
     if (s.usage) { memory = {{"working_set", s.usage->working_set}, {"private_bytes", s.usage->private_bytes}}; }
-    const std::optional<std::string> pending = router_ ? router_->pending_model() : std::nullopt;
+    const std::optional<std::string> pending = router_ ? router_->waiting_switch() : std::nullopt;
     const auto opt_i64 = [](const std::optional<std::int64_t>& v) { return v ? Json(*v) : Json(nullptr); };
     Json incident = nullptr;
     {

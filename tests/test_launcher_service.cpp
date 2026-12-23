@@ -188,6 +188,83 @@ private:
     int port_ = 0;
 };
 
+// The infernix-serve the launcher attaches to: /health, /metrics (its request rows), /v1/models and a chat route that
+// answers at once and adds a row, as infernix-serve does.
+class StandIn {
+public:
+    static constexpr const char* kModel = "outside-model";
+
+    StandIn() {
+        server_.Get("/health", [this](const httplib::Request&, httplib::Response& response) {
+            const int left = healthy_answers;
+            if (left > 0) { healthy_answers = left - 1; }
+            response.status = left == 0 ? 503 : 200;
+            response.set_content("{}", "application/json");
+        });
+        server_.Get("/metrics", [this](const httplib::Request&, httplib::Response& response) {
+            {
+                std::lock_guard lock(mutex_);
+                response.set_content(
+                    Json{{"live", {{"instance_id", "stand-in"}, {"active", Json::array()}}}, {"requests", rows_}}.dump(),
+                    "application/json");
+            }
+            ++metrics_reads;
+        });
+        server_.Get("/v1/models", [](const httplib::Request&, httplib::Response& response) {
+            response.set_content(Json{{"object", "list"}, {"data", Json::array({Json{{"id", kModel}}})}}.dump(),
+                                 "application/json");
+        });
+        server_.Post("/v1/chat/completions", [this](const httplib::Request& request, httplib::Response& response) {
+            const std::string id = request.get_header_value("X-Infernix-Proxy-Id");
+            add_row(id.empty() ? Json(nullptr) : Json(id));
+            response.set_content(R"({"object":"chat.completion"})", "application/json");
+        });
+        port_   = server_.bind_to_any_port("127.0.0.1");
+        thread_ = std::thread([this] { (void)server_.listen_after_bind(); });
+        server_.wait_until_ready();
+    }
+    ~StandIn() {
+        server_.stop();
+        thread_.join();
+    }
+    StandIn(const StandIn&)            = delete;
+    StandIn& operator=(const StandIn&) = delete;
+
+    // A finished request: 10 prompt and 5 output tokens.
+    void add_row(const Json& proxy_id) {
+        std::lock_guard lock(mutex_);
+        rows_.push_back({{"id", rows_.size() + 1},
+                         {"time", static_cast<double>(now_ms()) / 1000.0},
+                         {"finish", "stop"},
+                         {"prompt_tokens", 10},
+                         {"output_tokens", 5},
+                         {"proxy_id", proxy_id}});
+    }
+    // Waits until the launcher has taken in a reading made after this call: the next one may have begun before it, the
+    // one after that did not, and is done with when a third begins.
+    [[nodiscard]] bool read_again() const {
+        const int seen = metrics_reads;
+        return wait_until([&] { return metrics_reads >= seen + 3; });
+    }
+    [[nodiscard]] int port() const { return port_; }
+
+    std::atomic<int> healthy_answers{-1}; // this many more /health answers say 200, then 503; negative: all do
+    std::atomic<int> metrics_reads{0};
+
+private:
+    std::mutex mutex_;
+    Json rows_ = Json::array();
+    httplib::Server server_;
+    std::thread thread_;
+    int port_ = 0;
+};
+
+// Attaches the launcher to the stand-in and waits until it is ready.
+bool attach(const Service& service, const StandIn& server) {
+    return service.post("/launcher/api/attach", {{"port", server.port()}}).status == 200 &&
+           wait_until([&] { return service.get("/launcher/api/instance").body.value("state", "") == "ready"; });
+}
+
 bool holds(const Json& list, const std::string& text) {
     return std::any_of(list.begin(), list.end(), [&](const Json& item) { return item.is_string() && item.get<std::string>() == text; });
 }
@@ -288,6 +365,30 @@ void test_new_configuration_from_the_defaults() {
     fs::remove_all(data, ignored);
 }
 
+// IC-D48: while a model loads, the dashboard is not told of a switch to that same model.
+void test_a_load_is_not_a_pending_switch() {
+    const fs::path data = fresh_dir("infernix-launcher-service-loading");
+    {
+        StandIn server;
+        server.healthy_answers = 1; // the attach's first look; then it is not ready until told so
+        Service service(data, Json::object());
+        check(service.post("/launcher/api/attach", {{"port", server.port()}}).status == 200, "the attach is accepted");
+        Json reported  = nullptr;
+        const auto see = [&] {
+            const Json instance = service.get("/launcher/api/instance").body;
+            if (!instance.value("pending_model", Json(nullptr)).is_null()) { reported = instance["pending_model"]; }
+            return instance.value("state", "");
+        };
+        check(wait_until([&] { return see() == "starting"; }), "it is starting");
+        for (int i = 0; i < 5; ++i) { check(see() == "starting", "it stays so until the server is ready"); }
+        server.healthy_answers = -1;
+        check(wait_until([&] { return see() == "ready"; }), "it is ready");
+        check(reported.is_null(), "IC-D48: no switch is pending while the only model loads, got " + reported.dump());
+    }
+    std::error_code ignored;
+    fs::remove_all(data, ignored);
+}
+
 } // namespace
 
 int main() {
@@ -295,6 +396,7 @@ int main() {
         {"kept prefix cache", test_kept_prefix_cache_needs_a_host_tier},
         {"changes", test_changes_keep_the_other_parameters},
         {"new configuration", test_new_configuration_from_the_defaults},
+        {"loading", test_a_load_is_not_a_pending_switch},
     };
     for (const auto& [name, test] : tests) {
         try {

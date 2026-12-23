@@ -532,7 +532,8 @@ export interface InstanceInfo {
   /** Proxied requests running on the child / waiting for a model. */
   in_flight: number;
   waiting: number;
-  /** Model a pending switch will load once the current one drains. */
+  /** Model a pending switch will load once the current one (ready, or still loading) makes way; null while a model
+   * loads that nothing follows. */
   pending_model: string | null;
   /** model_key is a configuration id; these name the artifact and the configuration. */
   artifact_key: string | null;

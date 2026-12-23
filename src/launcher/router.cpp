@@ -372,6 +372,16 @@ std::optional<std::string> Router::loading_model() const {
     return loading_key_;
 }
 
+std::optional<std::string> Router::waiting_switch() const {
+    std::lock_guard lock(mutex_);
+    const std::string& current = loading_key_.empty() ? ready_key_ : loading_key_;
+    if (current.empty()) { return std::nullopt; }
+    for (const auto& epoch : epochs_) {
+        if (epoch->key != current) { return epoch->key; }
+    }
+    return std::nullopt;
+}
+
 void Router::run() {
     std::unique_lock lock(mutex_);
     while (!stopping_) {

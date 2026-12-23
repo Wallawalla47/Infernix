@@ -763,6 +763,36 @@ void test_router_force_of_the_loading_model_keeps_its_waiters() {
     (void)second.get();
 }
 
+// IC-D48: a model that loads is not a switch still to come; one queued behind it is.
+void test_router_waiting_switch_is_not_the_loading_model() {
+    GatedRouter gated;
+    Router& router = *gated.router;
+    check(!router.waiting_switch(), "nothing loaded, nothing asked for: no switch");
+    gated.set_gate(false);
+    router.request_load("A", false);
+    bool reported = false;
+    check(wait_until([&] {
+              reported = reported || router.waiting_switch().has_value();
+              return router.loading_model() == "A";
+          }),
+          "A is loading");
+    check(!reported && !router.waiting_switch(), "IC-D48: the first model loading is no pending switch");
+    check(router.pending_model() == "A", "...though an attach or a deletion still sees it coming");
+    router.request_load("B", false);
+    check(router.waiting_switch() == "B", "a model queued behind the loading one is");
+    gated.set_gate(true);
+    check(wait_until([&] { return !router.loading_model() && !router.pending_model(); }), "B is loaded");
+    check(!router.waiting_switch(), "a loaded model with nothing queued: no switch");
+    // A real switch, while a request holds the loaded model.
+    Router::Refusal refusal;
+    std::shared_ptr<Router::Lease> running = router.acquire("B", nullptr, refusal);
+    check(running != nullptr, "B serves a request");
+    router.request_load("C", false);
+    check(router.waiting_switch() == "C", "a switch that waits for the running request is reported");
+    running.reset();
+    router.shutdown();
+}
+
 // DR-515, DR-372
 void test_router_targeted_unload_and_restart() {
     GatedRouter gated;
@@ -1018,6 +1048,7 @@ int main(int argc, char** argv) {
     test_plan_report_needs_a_finished_run(argv[0]);
     test_stream_ends_decide_the_exchange();
     test_router_targeted_unload_and_restart();
+    test_router_waiting_switch_is_not_the_loading_model();
     test_event_streams();
     test_store_idle_limit();
     test_log_partial_line_settles();
